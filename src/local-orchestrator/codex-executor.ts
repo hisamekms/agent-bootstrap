@@ -40,6 +40,7 @@ export function codexExecutorOptions(config: Config): CodexOptions | undefined {
     model: config.codex.model,
     catalog: true,
     classifyAuthFailure: true,
+    reportWorkerResult: true,
   };
 }
 

@@ -20,8 +20,12 @@ import {
   type CredentialScanner,
 } from "./credential-scan.ts";
 import {
+  EXECUTOR_PATHS_NOTE_LIMIT_BYTES,
+  EXECUTOR_REPORT_LIMIT_BYTES,
   MAX_REVISIONS,
   VERIFICATION_NOTE_LIMIT_BYTES,
+  isExecutorFailureReason,
+  type ExecutorFailure,
   type IntegrationJournal,
 } from "../integration-journal.ts";
 import { VERIFICATION_TAIL_LIMIT } from "../sandbox-runtime.ts";
@@ -58,7 +62,7 @@ import {
   type ProposalScreenedField,
 } from "./proposal-screening.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
-import { readPathViolations } from "./path-violations.ts";
+import { readPathViolations, type PathViolation } from "./path-violations.ts";
 import { candidateDiffStat, taskJournal } from "./tasks.ts";
 import { permitsPanelAnswer, type OrchestratorStore } from "./store.ts";
 
@@ -972,15 +976,16 @@ export type VerificationRound = {
 
 const verificationRoundLimit = 8;
 
-async function readScreenedVerificationNote(
+async function readScreenedNote(
   journal: IntegrationJournal,
   digest: string | undefined,
   scan: CredentialScanner,
-  displayLimit = VERIFICATION_NOTE_LIMIT_BYTES,
+  noteLimit: number,
+  displayLimit = noteLimit,
 ): Promise<string | undefined> {
   if (!digest) return;
   try {
-    const bytes = await journal.readNote(digest, VERIFICATION_NOTE_LIMIT_BYTES);
+    const bytes = await journal.readNote(digest, noteLimit);
     const note = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     if (bytes.length <= displayLimit) {
       await scan(note, JSON.stringify(note));
@@ -1000,6 +1005,65 @@ async function readScreenedVerificationNote(
   }
 }
 
+export async function screenPathViolations(
+  paths: PathViolation[] | undefined,
+  scan = builtInCredentialScanner,
+): Promise<PathViolation[] | undefined> {
+  if (!paths?.length) return;
+  try {
+    await scan(JSON.stringify(paths), ...paths.map(({ path }) => path));
+    return paths;
+  } catch {
+    // Keep the failure reason visible when paths are withheld.
+  }
+}
+
+export async function readTaskExecutorFailure(
+  directory: string,
+  { id, retries, status }: Pick<Task, "id" | "retries" | "status">,
+  scan = builtInCredentialScanner,
+): Promise<ExecutorFailure | undefined> {
+  if (status !== "failed") return;
+  const journal = taskJournal(directory, id, retries);
+  const events = await journal.read().catch(() => []);
+  const latest = events.findLast(
+    (event) =>
+      (event.kind === "denied" &&
+        (isExecutorFailureReason(event.reason) || event.reason === "worker")) ||
+      event.kind === "revision.requested" ||
+      event.kind === "candidate.created" ||
+      event.kind === "candidate.message-rejected" ||
+      event.kind === "candidate.failed",
+  );
+  if (latest?.kind !== "denied" || !isExecutorFailureReason(latest.reason))
+    return;
+  const [report, paths] = await Promise.all([
+    readScreenedNote(journal, latest.notes, scan, EXECUTOR_REPORT_LIMIT_BYTES),
+    readScreenedNote(
+      journal,
+      latest.paths,
+      scan,
+      EXECUTOR_PATHS_NOTE_LIMIT_BYTES,
+    ),
+  ]);
+  let rejectedPaths: ExecutorFailure["rejectedPaths"];
+  if (paths) {
+    try {
+      rejectedPaths = await screenPathViolations(
+        readPathViolations(JSON.parse(paths)),
+        scan,
+      );
+    } catch {
+      // The reason remains available without a usable paths note.
+    }
+  }
+  return {
+    reason: latest.reason,
+    ...(report && { report }),
+    ...(rejectedPaths && { rejectedPaths }),
+  };
+}
+
 export async function readTaskVerificationNote(
   directory: string,
   { id, retries }: Pick<Task, "id" | "retries">,
@@ -1011,7 +1075,12 @@ export async function readTaskVerificationNote(
       (event) => event.kind === "verification.finished",
     );
     if (latest && latest.review !== "pass")
-      return readScreenedVerificationNote(journal, latest.notes, scan);
+      return readScreenedNote(
+        journal,
+        latest.notes,
+        scan,
+        VERIFICATION_NOTE_LIMIT_BYTES,
+      );
   } catch {
     // A missing or unreadable journal leaves the Task detail available.
   }
@@ -1069,10 +1138,11 @@ async function readVerificationHistory(
       .slice(-verificationRoundLimit)
       .reverse()
       .map(async ({ journal, notes, round }) => {
-        const note = await readScreenedVerificationNote(
+        const note = await readScreenedNote(
           journal,
           notes,
           scan,
+          VERIFICATION_NOTE_LIMIT_BYTES,
           VERIFICATION_TAIL_LIMIT,
         );
         return note ? { ...round, note } : round;
@@ -1081,7 +1151,12 @@ async function readVerificationHistory(
   const latest = results.at(-1);
   const verificationNote =
     latest?.retry === retries && latest.round.verdict !== "pass"
-      ? await readScreenedVerificationNote(latest.journal, latest.notes, scan)
+      ? await readScreenedNote(
+          latest.journal,
+          latest.notes,
+          scan,
+          VERIFICATION_NOTE_LIMIT_BYTES,
+        )
       : undefined;
   return { verificationRounds, ...(verificationNote && { verificationNote }) };
 }
@@ -1094,7 +1169,25 @@ export async function readOperatorTask(
 ) {
   const task = operatorTask(store, key);
   if (!task) return null;
-  return { ...task, ...(await readVerificationHistory(directory, task, scan)) };
+  const [verification, executorFailure] = await Promise.all([
+    readVerificationHistory(directory, task, scan),
+    readTaskExecutorFailure(directory, task, scan),
+  ]);
+  const { failure, ...detail } = task;
+  const rejectedPaths =
+    executorFailure?.reason === "path-violation"
+      ? executorFailure.rejectedPaths
+      : await screenPathViolations(failure?.rejectedPaths, scan);
+  if (failure) {
+    delete failure.rejectedPaths;
+    if (rejectedPaths) failure.rejectedPaths = rejectedPaths;
+  }
+  return {
+    ...detail,
+    ...(failure && { failure }),
+    ...verification,
+    ...(executorFailure && { executorFailure }),
+  };
 }
 
 export function operatorProblems(

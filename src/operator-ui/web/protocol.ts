@@ -68,6 +68,7 @@ export type TaskDetail = NonNullable<
   Awaited<ReturnType<typeof readOperatorTask>>
 >;
 export type VerificationRound = TaskDetail["verificationRounds"][number];
+export type ExecutorFailure = NonNullable<TaskDetail["executorFailure"]>;
 export type Problem = Awaited<ReturnType<typeof readOperatorProblems>>[number];
 export type PanelInboxItem = ReturnType<typeof operatorInbox>[number];
 export type AnswerableProposal = Extract<

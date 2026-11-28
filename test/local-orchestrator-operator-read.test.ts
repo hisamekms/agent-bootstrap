@@ -146,6 +146,21 @@ test("Task detail shows the passing Verification and the preceding failures", as
   );
 });
 
+test("legacy Worker denials still decode without inventing an Executor reason", async () => {
+  using state = orchestratorFixture("lo-read-");
+  const { root, store } = state;
+  const id = setup(store).task("Legacy Worker denial");
+  mkdirSync(join(root, "integrations", id), { recursive: true, mode: 0o700 });
+  const journal = taskJournal(root, id, 0);
+  await journal.append(0, { kind: "denied", reason: "worker" });
+  assert.equal((await journal.read())[0]?.kind, "denied");
+  assert.ok(store.claimTask(id));
+  store.failTask(id, "candidate-failed");
+  const task = await readOperatorTask(store, root, id);
+  assert.equal(task?.status, "failed");
+  assert.equal(task?.executorFailure, undefined);
+});
+
 test("Task detail withholds a credential hit while retaining other Verification results", async () => {
   using state = orchestratorFixture("lo-read-");
   const { root, store } = state;

@@ -1172,6 +1172,30 @@ test("collectTree requests a tree collection under the audited sandbox.collect o
   );
 });
 
+test("Worker collection failure is distinguishable from process failure", async (t) => {
+  const audit = new SqliteAudit(fixture(t));
+  t.after(() => audit.close());
+  const { runtime } = adapter('{"tool":"collect"}');
+  runtime.collect = async () => {
+    throw new Error("fixture collection failure");
+  };
+  const result = await new TrustedHost(audit, runtime, profiles).runWorker(
+    plan,
+  );
+  assert.equal(result.outcome, "failed");
+  assert.equal(result.collectionFailed, true);
+  assert.equal(result.artifacts, undefined);
+  assert.equal(
+    audit
+      .read(result.id)
+      .find(
+        ({ kind, operation }) =>
+          kind === "operation.finished" && operation === "sandbox.collect",
+      )?.outcome,
+    "failed",
+  );
+});
+
 test("collectTree with paths and repository on other roles are refused before any audit write", async (t) => {
   const audit = new SqliteAudit(fixture(t));
   t.after(() => audit.close());

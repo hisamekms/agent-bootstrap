@@ -2,6 +2,7 @@ import { environmentPath } from "./environments/bun.ts";
 import { createHash } from "node:crypto";
 import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { PathViolation } from "./local-orchestrator/path-violations.ts";
 import { VERIFICATION_TAIL_LIMIT } from "./sandbox-runtime.ts";
 import {
   PrivateJournal,
@@ -13,6 +14,28 @@ import {
 /** Review notes are untrusted text; only their digest enters the journal. */
 export const NOTE_LIMIT_BYTES = 2048;
 export const VERIFICATION_NOTE_LIMIT_BYTES = VERIFICATION_TAIL_LIMIT + 128;
+export const EXECUTOR_REPORT_LIMIT_BYTES = 8 * 1024;
+// Twenty escaped paths may exceed the journal's per-event limit.
+export const EXECUTOR_PATHS_NOTE_LIMIT_BYTES = 32 * 1024;
+export const executorFailureReasons = [
+  "no-changes",
+  "path-violation",
+  "executor-failed",
+  "executor-timeout",
+  "collection-failed",
+] as const;
+export type ExecutorFailureReason = (typeof executorFailureReasons)[number];
+export type ExecutorFailure = {
+  reason: ExecutorFailureReason;
+  report?: string;
+  rejectedPaths?: PathViolation[];
+};
+
+export function isExecutorFailureReason(
+  value: unknown,
+): value is ExecutorFailureReason {
+  return executorFailureReasons.some((reason) => reason === value);
+}
 /** Revised candidates allowed after the first one. */
 export const MAX_REVISIONS = 3;
 const sha256 = (data: Uint8Array | string) =>
@@ -27,8 +50,9 @@ const fields = {
   review: /^(pass|revise|concern)$/,
   cleanup: /^(complete|unknown)$/,
   decision: /^(approve|reject)$/,
-  reason:
-    /^(worker|no-approval|stale-base|evidence|verification|human-review-required)$/,
+  reason: new RegExp(
+    `^(worker|no-approval|stale-base|evidence|verification|human-review-required|${executorFailureReasons.join("|")})$`,
+  ),
   round: /^[1-9][0-9]?$/,
   from: /^[a-f0-9]{64}$/,
   notes: /^[a-f0-9]{64}$/,
@@ -66,6 +90,10 @@ type Base = {
 }[Kind];
 type EnvironmentPaths = { readonly changedPaths?: readonly string[] };
 type EventDetails = {
+  denied: {
+    readonly notes?: string;
+    readonly paths?: string;
+  };
   "environment.updated": EnvironmentPaths;
   "environment.executor-base": EnvironmentPaths;
   "environment.resolve-authorized": EnvironmentPaths;
@@ -148,8 +176,10 @@ function decode(value: unknown): IntegrationEvent {
     kind === "verification.finished" && Object.hasOwn(data, "tests");
   const hasTailDigest =
     kind === "verification.finished" && Object.hasOwn(data, "tailDigest");
-  const hasNotes =
+  const hasVerificationNotes =
     kind === "verification.finished" && Object.hasOwn(data, "notes");
+  const hasExecutorNotes = kind === "denied" && Object.hasOwn(data, "notes");
+  const hasExecutorPaths = kind === "denied" && Object.hasOwn(data, "paths");
   const hasCleanupFailedSandboxId =
     kind === "verification.finished" &&
     Object.hasOwn(data, "cleanupFailedSandboxId");
@@ -162,10 +192,18 @@ function decode(value: unknown): IntegrationEvent {
       ((!timedOut && (hasFailure || data.review !== "revise")) ||
         typeof data.tailDigest !== "string" ||
         !fields.digest.test(data.tailDigest))) ||
-    (hasNotes &&
+    (hasVerificationNotes &&
       ((!hasTailDigest && !timedOut) ||
         typeof data.notes !== "string" ||
-        !fields.notes.test(data.notes)))
+        !fields.notes.test(data.notes))) ||
+    (hasExecutorNotes &&
+      (!isExecutorFailureReason(data.reason) ||
+        typeof data.notes !== "string" ||
+        !fields.notes.test(data.notes))) ||
+    (hasExecutorPaths &&
+      (data.reason !== "path-violation" ||
+        typeof data.paths !== "string" ||
+        !fields.notes.test(data.paths)))
   )
     throw new Error("Invalid integration event fields");
   const hasProtectedCount =
@@ -231,7 +269,9 @@ function decode(value: unknown): IntegrationEvent {
     hasFailure,
     hasTests,
     hasTailDigest,
-    hasNotes,
+    hasVerificationNotes,
+    hasExecutorNotes,
+    hasExecutorPaths,
     hasCleanupFailedSandboxId,
     hasProtectedCount,
     hasMessageDigest,
@@ -286,7 +326,7 @@ function decode(value: unknown): IntegrationEvent {
 
 // Reserve space for the initial candidate, a host update or rebase, and
 // integration, plus a possible lock write-back in each revision.
-const eventLimit = 20 + 11 * MAX_REVISIONS;
+const eventLimit = 21 + 12 * MAX_REVISIONS;
 
 export class IntegrationJournal {
   readonly #journal: PrivateJournal<IntegrationEvent>;

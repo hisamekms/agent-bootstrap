@@ -124,6 +124,7 @@ async function fixture(
     journal,
     journalDir,
     host,
+    runtime,
     audit,
     calls,
     policies,
@@ -286,6 +287,38 @@ test("single-file review refuses a multi-file candidate from the Git adapter", a
   assert.deepEqual(calls, ["worker"]);
   assert.equal(await git.head(), base);
 });
+
+for (const [reason, extraFile] of [
+  ["no-changes", false],
+  ["collection-failed", true],
+] as const) {
+  test(`single-file collection records ${reason} before candidate creation`, async (t) => {
+    const { flow, git, journal, runtime, calls } = await fixture(t);
+    const base = await git.head();
+    assert.ok(base);
+    const source = await git.snapshot(base, "hello.txt");
+    runtime.collect = async () => ({
+      files: extraFile
+        ? [
+            { path: "hello.txt", bytes: Buffer.from("changed\n") },
+            { path: "extra.txt", bytes: Buffer.from("extra\n") },
+          ]
+        : [{ path: "hello.txt", bytes: source }],
+    });
+    await assert.rejects(
+      flow.prepare(),
+      /Worker did not produce an eligible change/,
+    );
+    assert.deepEqual(calls, ["worker"]);
+    assert.equal(await git.head(), base);
+    const events = await journal.read();
+    assert.equal(
+      events.some(({ kind }) => kind === "candidate.created"),
+      false,
+    );
+    assert.partialDeepStrictEqual(events.at(-1), { kind: "denied", reason });
+  });
+}
 
 test("a new base after approval is rejected without another ref update", async (t) => {
   const { flow, git, journal, calls } = await fixture(t);

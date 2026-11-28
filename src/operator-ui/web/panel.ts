@@ -51,6 +51,7 @@ import {
   type ActivityRow,
   type AgentDecision,
   type AnswerableProposal,
+  type ExecutorFailure,
   type GoalDetail,
   type GoalSummary,
   type Methods,
@@ -2533,9 +2534,19 @@ function rejectedPaths(
   );
 }
 
+const executorFailureLabels: Record<ExecutorFailure["reason"], string> = {
+  "no-changes": "変更なし",
+  "path-violation": "パス違反",
+  "executor-failed": "Executor の実行エラー",
+  "executor-timeout": "Executor の時間切れ",
+  "collection-failed": "変更の収集に失敗",
+};
+
 function failureCard(task: TaskDetail, command: string | undefined) {
   if (!task.failure) return [];
-  const { code, next, rejectedPaths: paths } = task.failure;
+  const { code, next } = task.failure;
+  const { executorFailure } = task;
+  const paths = executorFailure?.rejectedPaths ?? task.failure.rejectedPaths;
   const retry = command
     ? commandControls(command, "再試行コマンドをコピー", "copy-retry", true)
     : undefined;
@@ -2550,9 +2561,28 @@ function failureCard(task: TaskDetail, command: string | undefined) {
         textElement("code", code, "grow"),
         ...(retry ? [retry.copy, retry.status] : []),
       ),
+      ...(executorFailure
+        ? [
+            textElement(
+              "p",
+              executorFailureLabels[executorFailure.reason],
+              "meta",
+            ),
+          ]
+        : []),
       ...(next ? [textElement("p", next, "meta")] : []),
       ...(paths?.length
         ? [sectionTitle("拒否されたパス"), rejectedPaths(paths)]
+        : []),
+      ...(executorFailure?.report
+        ? [
+            group(
+              "details",
+              "",
+              textElement("summary", "Executor の報告", "meta"),
+              textElement("pre", executorFailure.report, "model-content"),
+            ),
+          ]
         : []),
       ...(retry ? [retry.text] : []),
     ),

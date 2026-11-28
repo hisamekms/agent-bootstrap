@@ -17,10 +17,17 @@ import {
   taskEnvironmentPlan,
   type TaskEnvironmentOptions,
 } from "./task-environment.ts";
-import { codexFailureActions, isCodexFailureCode } from "../codex-exec.ts";
+import {
+  codexFailureActions,
+  isCodexFailureCode,
+  parseCodexWorkerReport,
+} from "../codex-exec.ts";
 import type { DiffSize } from "./delegation.ts";
 import { unsafeInputSymlinkNext } from "../workspace-tree.ts";
-import type { CredentialScanner } from "./credential-scan.ts";
+import {
+  builtInCredentialScanner,
+  type CredentialScanner,
+} from "./credential-scan.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
 import {
   boundedPathViolation,
@@ -91,6 +98,7 @@ type ActorResult = Partial<ReturnType<typeof readClaudeRunMetrics>> & {
   tokens?: number;
   usage?: TokenUsage;
   isError?: boolean;
+  report?: Uint8Array;
   revision?: boolean;
 };
 type CandidateChange = {
@@ -118,7 +126,7 @@ export interface TaskFlow {
   verify?: (id: string, observed: ActorResult) => Promise<boolean>;
   resolve?(id: string): Promise<void>;
   currentCandidate?(): Promise<PinnedCandidate>;
-  reject(candidate: PinnedCandidate): Promise<void>;
+  reject(candidate: PinnedCandidate, paths?: PathViolation[]): Promise<void>;
   changes(candidate: PinnedCandidate): Promise<CandidateChange[]>;
   diffSize?(candidate: PinnedCandidate): Promise<DiffSize>;
   hostChecks?: {
@@ -589,7 +597,9 @@ export function createTaskExecutor(options: {
           workerResult.outcome = run.outcome;
           if (run.code) workerResult.code = run.code;
           workerResult.invocationId = run.id;
-          return run;
+          return run.outcome === "ok" && workerResult.isError
+            ? { ...run, outcome: "failed" }
+            : run;
         },
         async runReviewer(...args) {
           const run = await host.runReviewer(...args);
@@ -640,16 +650,19 @@ export function createTaskExecutor(options: {
         worker: workerCommand,
         reviewer: reviewerCommand,
         workerSandbox: { ...worker.sandbox, profile: task.content.profile },
-        ...(worker.harness === "claude"
-          ? {
-              onWorkerStderr(bytes: Uint8Array) {
-                const result = parseClaudeWorkerResult(bytes);
-                Object.assign(workerResult, reportedUsage(result));
-                Object.assign(workerResult, readClaudeRunMetrics(result));
-                if (result?.isError) workerResult.isError = true;
-              },
-            }
-          : {}),
+        onWorkerStderr(bytes) {
+          if (worker.harness === "codex") {
+            const report = parseCodexWorkerReport(bytes);
+            if (report) workerResult.report = report;
+          } else if (worker.harness === "claude") {
+            const result = parseClaudeWorkerResult(bytes);
+            Object.assign(workerResult, reportedUsage(result));
+            Object.assign(workerResult, readClaudeRunMetrics(result));
+            if (result?.isError) workerResult.isError = true;
+            if (result?.text) workerResult.report = Buffer.from(result.text);
+          }
+        },
+        workerReport: () => workerResult.report,
         reviewerSandbox: reviewer.sandbox,
         reviewerOutput: (response) => taskReviewerOutput(reviewer, response),
         ...(verification
@@ -721,7 +734,8 @@ export function createTaskExecutor(options: {
           resolve: (id: string) => integration.resolveCandidate(id),
         }),
       }),
-      reject: (candidate) => integration.rejectCandidate(candidate),
+      reject: (candidate, paths) =>
+        integration.rejectCandidate(candidate, paths),
       changes: ({ base, candidate }) => git.candidateChanges(base, candidate),
       diffSize: ({ base, candidate }) => git.diffSize(base, candidate),
       ...(declarations.length > 0 && {
@@ -1079,14 +1093,20 @@ export async function runTask(
             }
           }
           if (offendingChanges.length) {
-            await flow.reject(pin);
             const violations = offendingChanges.map(({ path, symlink }) =>
               boundedPathViolation(path, symlink),
             );
-            await scan?.(
-              ...offendingChanges.map(({ path }) => path),
-              JSON.stringify(violations),
-            );
+            try {
+              await (scan ?? builtInCredentialScanner)(
+                ...offendingChanges.map(({ path }) => path),
+                ...violations.map(({ path }) => path),
+                JSON.stringify(violations),
+              );
+            } catch (error) {
+              await flow.reject(pin);
+              throw error;
+            }
+            await flow.reject(pin, violations);
             return {
               value,
               code: "path-violation",
