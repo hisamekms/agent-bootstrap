@@ -40,6 +40,7 @@ import {
   parseVerificationConfig,
 } from "../src/local-orchestrator/verification.ts";
 import { verificationResult } from "../src/reviewed-integration.ts";
+import { verificationShellScript } from "../src/verification-output.ts";
 import {
   VERIFICATION_TAIL_LIMIT,
   VERIFICATION_TAIL_PATH,
@@ -502,8 +503,11 @@ test("verification keeps a bounded combined tail off the fixed verdict channel",
       const [shell, flag, script, ...args] = trial.command.argv;
       const response = execFileSync(
         shell!,
+        // Like the runtime, pick busybox sh or bash: dash cannot close fd 10+.
         [
           flag!,
+          verificationShellScript,
+          "verification-shell",
           script!.replace(VERIFICATION_TAIL_PATH, "./diagnostic/tail"),
           ...args,
         ],

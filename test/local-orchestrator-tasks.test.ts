@@ -2214,8 +2214,11 @@ test(
           });
           assert.equal(unpacked.status, 0, String(unpacked.stderr));
           mkdirSync(join(workspace, "diagnostic"), { mode: 0o700 });
+          // Like the runtime, pick busybox sh or bash: dash cannot close fd 10+.
           const response = command(binary!, workspace, [
             flag!,
+            verificationShellScript,
+            "verification-shell",
             verificationSuFixture +
               script!.replace(VERIFICATION_TAIL_PATH, "./diagnostic/tail"),
             ...args,
