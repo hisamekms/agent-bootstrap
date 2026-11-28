@@ -34,7 +34,9 @@ import {
 } from "../src/local-orchestrator/concierge.ts";
 import { createConciergeTerminalHub } from "../src/local-orchestrator/concierge-terminal.ts";
 import type { ExecutionRequester } from "../src/local-orchestrator/host-api.ts";
+import { goalBranch } from "../src/local-orchestrator/model.ts";
 import { OrchestratorStore } from "../src/local-orchestrator/store.ts";
+import { localMainCommit } from "../src/local-orchestrator/tasks.ts";
 import { MICROSANDBOX_LIMITS } from "../src/microsandbox.ts";
 
 const auth = {
@@ -60,9 +62,11 @@ async function fixture<T>(
     join(existsSync("/private/tmp") ? "/private/tmp" : tmpdir(), "lo-test-"),
   );
   try {
-    const store = OrchestratorStore.open(join(root, "state.db"));
+    const repo = initConfigRepo(join(root, "repo"));
+    const store = OrchestratorStore.open(join(root, "state.db"), () =>
+      localMainCommit(repo, true),
+    );
     try {
-      const repo = initConfigRepo(join(root, "repo"));
       const env = configEnv(root);
       addProject(repo, undefined, env);
       return await run(repo, store, await resolveTarget(repo, repo, env));
@@ -349,6 +353,169 @@ for (const failure of [undefined, ...failures]) {
   );
 }
 
+test(
+  "an active Concierge registers a Goal against local main and the Planner and first Task use its pin",
+  { timeout: 15_000 },
+  async () => {
+    await fixture(async (repoRoot, store, target) => {
+      await writeFile(join(repoRoot, "README.md"), "Original main\n");
+      fixtureGit(repoRoot, "add", "README.md");
+      fixtureGit(repoRoot, "commit", "-m", "Add original README");
+      const original = fixtureGit(repoRoot, "rev-parse", "HEAD");
+      let api: Parameters<NonNullable<ConciergeDeps["listen"]>>[0];
+      let goalId: string;
+      let pinned: string;
+      let planningId: string;
+      let plannerFiles: Record<string, string> | undefined;
+      const workerBase = Promise.withResolvers<string | null | undefined>();
+      const budgets = { maxExecutionMs: 1000, maxRetries: 0, maxTokens: 500 };
+      const task = {
+        title: "Task",
+        description: "",
+        acceptance: ["Pass"],
+        actor: "Executor",
+        profile: "base",
+        paths: ["README.md"],
+        dependsOn: [],
+        budgets,
+      };
+      await startConcierge(
+        {
+          store,
+          config: { version: 1 },
+          baseImage: ALPINE_3_23.reference,
+          auth,
+          install,
+          snapshot: snapshotConciergeRepo,
+          async listen(options) {
+            api = options;
+            return { async close() {} };
+          },
+          host: {
+            async prepareConciergeVolume() {
+              return { reused: false };
+            },
+            async runConcierge(_plan, id, use) {
+              await use({
+                async attach() {
+                  const { sessionId } = api;
+                  const proposal = store.proposeGoal(
+                    {
+                      title: "Goal",
+                      description: "",
+                      acceptance: ["Pass"],
+                      scope: {
+                        paths: task.paths,
+                        profiles: [task.profile],
+                        actors: [task.actor],
+                        maxTasks: 1,
+                        budgets,
+                      },
+                    },
+                    { kind: "actor", actor: "Concierge", sessionId },
+                  );
+                  await writeFile(join(repoRoot, "README.md"), "Pinned main\n");
+                  fixtureGit(repoRoot, "add", "README.md");
+                  fixtureGit(repoRoot, "commit", "-m", "Advance main");
+                  pinned = fixtureGit(repoRoot, "rev-parse", "HEAD");
+                  fixtureGit(repoRoot, "checkout", "-b", "work", original);
+                  const receipt = await store.decideAsync(proposal.id, {
+                    digest: proposal.digest,
+                    decision: "approve",
+                    answerer: { kind: "human", channel: "operator-ui" },
+                  });
+                  assert.ok(receipt.goalId);
+                  goalId = receipt.goalId;
+                  const newer = fixtureGit(
+                    repoRoot,
+                    "commit-tree",
+                    `${pinned}^{tree}`,
+                    "-p",
+                    pinned,
+                    "-m",
+                    "Advance main again",
+                  );
+                  fixtureGit(
+                    repoRoot,
+                    "update-ref",
+                    "refs/heads/main",
+                    newer,
+                    pinned,
+                  );
+                  planningId = await api.requester.requestPlanner({
+                    mode: "task-decomposition",
+                    goalId,
+                    sessionId,
+                    brief: "Plan one Task",
+                  });
+                  await workerBase.promise;
+                  assert.equal(
+                    store.sessionSnapshotCommit(sessionId),
+                    original,
+                  );
+                  return { exitCode: 0 };
+                },
+              });
+              return { id, outcome: "ok" };
+            },
+            async runPlanner(plan, id) {
+              plannerFiles = Object.fromEntries(
+                (plan.sandbox.readOnlyFiles ?? []).map(({ path, bytes }) => [
+                  path,
+                  Buffer.from(bytes).toString(),
+                ]),
+              );
+              return {
+                id: id!,
+                outcome: "ok",
+                response: Buffer.from(
+                  JSON.stringify({
+                    result: JSON.stringify({ tasks: [task] }),
+                  }),
+                ),
+              };
+            },
+            async runWorker(_plan, id) {
+              workerBase.resolve(store.getGoal(goalId)?.baseCommit);
+              return { id: id!, outcome: "failed" };
+            },
+            async runVerification() {
+              throw new Error("Unexpected Verification");
+            },
+            async runReviewer() {
+              throw new Error("Unexpected Reviewer");
+            },
+          },
+        },
+        { repoRoot, target, model },
+      );
+      assert.equal(store.getGoal(goalId!)?.planningCommit, pinned!);
+      const registration = store
+        .listEvents({ subjectId: goalId!, limit: 20 })
+        .find(({ kind }) => kind === "goal.registered");
+      assert.partialDeepStrictEqual(registration?.data, {
+        planningCommit: pinned!,
+      });
+      assert.equal(store.getExecution(planningId!)?.status, "succeeded");
+      assert.equal(
+        JSON.parse(plannerFiles!["request.json"]!).repositoryCommit,
+        pinned!,
+      );
+      assert.equal(plannerFiles!["repo/README.md"], "Pinned main\n");
+      assert.match(plannerFiles!["repo/files.txt"]!, /README\.md/);
+      assert.equal(await workerBase.promise, pinned!);
+      assert.equal(
+        fixtureGit(
+          join(target.directory, "repository.git"),
+          "rev-parse",
+          goalBranch(goalId!),
+        ),
+        pinned!,
+      );
+    });
+  },
+);
+
 for (const autoBuild of [undefined, false, true]) {
   test(`Concierge uses ${autoBuild === undefined ? "the default" : "the explicit"} automatic build setting (${autoBuild === true ? "enabled" : "disabled"}) for Tasks`, async (t) => {
     await fixture(async (repoRoot, store, target) => {
@@ -376,7 +543,7 @@ for (const autoBuild of [undefined, false, true]) {
         },
         { kind: "operator" },
       );
-      const { goalId } = store.decide(goal.id, {
+      const { goalId } = await store.decideAsync(goal.id, {
         decision: "approve",
         digest: goal.digest,
         answerer: { kind: "human" },
@@ -510,7 +677,7 @@ test("Concierge drains a single active Planner and cancels queued work on exit",
         install,
         snapshot: async () => ({
           dir: await mkdtemp(join(repoRoot, "snapshot-")),
-          commit: snapshotCommit,
+          commit: fixtureGit(repoRoot, "rev-parse", "refs/heads/main"),
           files: [],
         }),
         async listen(options) {

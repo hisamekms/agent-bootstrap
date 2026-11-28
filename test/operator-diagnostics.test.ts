@@ -51,7 +51,7 @@ function fixture(t: TestContext) {
     join(realpathSync(tmpdir()), "operator-diagnostics-"),
   );
   const db = join(root, "state.db");
-  const store = OrchestratorStore.open(db);
+  const store = OrchestratorStore.open(db, null);
   t.after(() => {
     store.close();
     rmSync(root, { force: true, recursive: true });

@@ -133,7 +133,7 @@ test("separate simultaneous writers allocate unique goal and task sequences", as
   ).href;
   const script = `
     import { OrchestratorStore } from ${JSON.stringify(module)};
-    const store = OrchestratorStore.open(process.argv[1]);
+    const store = OrchestratorStore.open(process.argv[1], null);
     try {
       const proposal = store.proposeGoal(${JSON.stringify(goalContent)}, { kind: "operator" });
       store.decide(proposal.id, { digest: proposal.digest, decision: "approve", answerer: { kind: "human" } });

@@ -111,6 +111,7 @@ type OperatorGoalDetail = NonNullable<ReturnType<typeof operatorGoal>> & {
   } | null;
   exportBlockReason: ExportBlockReason | null;
   baseUpdatePreview?: { from: string; to: string };
+  planningCommit?: string;
 };
 type ErrorCode =
   | StoreErrorCode
@@ -216,7 +217,7 @@ export async function readOperatorGoal(
     () => ({ head: null, headAvailable: false }),
   );
   const baseUpdate =
-    destination && goal.status === "active" && head.head
+    destination && goal.status === "active" && head.headAvailable
       ? await previewGoalBaseUpdate(
           store,
           destination.target,
@@ -228,6 +229,10 @@ export async function readOperatorGoal(
           )
           .catch(() => ({}))
       : {};
+  const planningCommit =
+    head.headAvailable && head.head === null
+      ? store.getGoal(goal.id)?.planningCommit
+      : null;
   if (destination?.scan && goal.turn.reason.kind === "exportable") {
     try {
       const { branch, from, to } = await previewGoalBranchExport(
@@ -258,6 +263,7 @@ export async function readOperatorGoal(
     ...goal,
     ...head,
     ...baseUpdate,
+    ...(planningCommit && { planningCommit }),
     exportPreview: null,
     exportBlockReason: null,
   };

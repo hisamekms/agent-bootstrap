@@ -234,7 +234,7 @@ export async function answerFromPanel(
       await scan?.(JSON.stringify(preview));
     }
     // The store rechecks the digest, transition and policy under its write lock.
-    store.decide(
+    await store.decideAsync(
       id,
       {
         digest,

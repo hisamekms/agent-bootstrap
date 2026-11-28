@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { OrchestratorStore } from "../src/local-orchestrator/store.ts";
 
 export function openTestStore(filename: string) {
-  const store = OrchestratorStore.open(filename);
+  const store = OrchestratorStore.open(filename, null);
   return { store, [Symbol.dispose]: () => store.close() };
 }
 

@@ -191,6 +191,20 @@ function processExit(child: ReturnType<typeof spawn>) {
   });
 }
 
+const localMainArgs = [
+  "for-each-ref",
+  "--format=%(refname)%00%(symref)%00%(objectname)%00%(objecttype)",
+  "--",
+  "refs/heads/main",
+];
+
+function parseLocalMain(stdout: string): string {
+  const [ref, symbolic, base, type] = stdout.trim().split("\0");
+  if (ref !== "refs/heads/main" || symbolic !== "" || type !== "commit")
+    throw new Error("Invalid local main");
+  return gitCommit(base);
+}
+
 /** Resolve the direct local main ref without consulting remote refs. */
 export async function localMainCommit(
   repoRoot: string,
@@ -204,16 +218,7 @@ export async function localMainCommit(
     ]);
     if (stdout !== "true\n\n") throw new Error("Invalid worktree root");
   }
-  const { stdout } = await git(repoRoot, [
-    "for-each-ref",
-    "--format=%(refname)%00%(symref)%00%(objectname)%00%(objecttype)",
-    "--",
-    "refs/heads/main",
-  ]);
-  const [ref, symbolic, base, type] = stdout.trim().split("\0");
-  if (ref !== "refs/heads/main" || symbolic !== "" || type !== "commit")
-    throw new Error("Invalid local main");
-  return gitCommit(base);
+  return parseLocalMain((await git(repoRoot, localMainArgs)).stdout);
 }
 
 /** Import a pinned commit using a clean bare Git configuration. */
@@ -275,33 +280,44 @@ export async function previewGoalBaseUpdate(
   const goal = store.getGoal(id);
   if (!goal) throw new OrchestratorStoreError("goal-base-ineligible");
   const goalId = goal.id;
-  const recordedBase = store.goalBaseForUpdate(goalId);
   const repository = join(directory, "repository.git");
-  const git = localGit(directory, goalBranch(goalId));
-  const head = await git.branchHead();
-  const from = recordedBase ?? head;
+  const branch = goalBranch(goalId);
+  const git = localGit(directory, branch);
+  const head = await readGoalBranchHead(directory, goalId);
+  const branchless = head === null;
+  const eligibleBase = store.goalBaseForUpdate(goalId, branchless);
+  const kind = branchless
+    ? "branchless"
+    : eligibleBase === null
+      ? "legacy"
+      : "branch";
+  const from = eligibleBase ?? head;
   if (from === null) throw new OrchestratorStoreError("goal-base-ineligible");
-  if (head !== from) throw new GitIntegrationError("stale-base");
+  if (!branchless && head !== from) throw new GitIntegrationError("stale-base");
   const to = await localMainCommit(repoRoot);
   return {
     from,
     to,
     async apply() {
-      store.goalBaseForUpdate(goalId);
+      store.goalBaseForUpdate(goalId, branchless);
       if (
         (await localMainCommit(repoRoot)) !== to ||
-        (await git.branchHead()) !== from
+        (await readGoalBranchHead(directory, goalId)) !== head
       )
         throw new GitIntegrationError("stale-base");
       if (channel === "operator-ui")
-        store.authorizeGoalBaseUpdate(goalId, from, to, recordedBase === null);
+        store.authorizeGoalBaseUpdate(goalId, from, to, kind);
+      if (kind === "branchless") {
+        store.repinBranchlessGoal(goalId, from, to, goal.baseCommit, channel);
+        return;
+      }
       await importGoalBase(repoRoot, repository, to);
       await store.updateGoalBase(
         goalId,
         from,
         to,
         () => git.updateGoalBranch(from, to),
-        recordedBase === null,
+        kind,
         channel,
       );
     },
