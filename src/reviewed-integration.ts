@@ -320,10 +320,7 @@ async function screenedVerificationTail(
   const bytes = Buffer.from(masked.text);
   let start = Math.max(0, bytes.length - VERIFICATION_TAIL_LIMIT);
   while ((bytes[start]! & 0xc0) === 0x80) start++;
-  return (
-    "Verification command exited unsuccessfully.\n\nUntrusted Verification output (tail)\n" +
-    bytes.subarray(start).toString("utf8")
-  );
+  return bytes.subarray(start).toString("utf8");
 }
 
 type Tests = { passed: number; failed: number };
@@ -1551,12 +1548,14 @@ export class ReviewedIntegration {
       }
     }
     const { review: verified, tests } = verificationResult(verification);
+    const timedOut = verification.outcome === "timed-out";
+    const timeoutNote = `Verification timed out after ${plan.command.timeoutMs / 1000} s.`;
     const rawTail = verification.failureTail;
     let tailDigest: string | undefined;
-    let notes: string | undefined;
+    let note = timedOut ? timeoutNote : undefined;
     if (
       plan.captureFailureTail &&
-      verified === "revise" &&
+      (verified === "revise" || timedOut) &&
       rawTail &&
       rawTail.byteLength <= VERIFICATION_TAIL_LIMIT
     ) {
@@ -1566,16 +1565,25 @@ export class ReviewedIntegration {
         this.#plan.scanCandidate,
       );
       if (screened)
-        notes = await this.#journal.saveNote(
-          screened,
-          VERIFICATION_NOTE_LIMIT_BYTES,
-        );
+        note =
+          (timedOut
+            ? timeoutNote
+            : "Verification command exited unsuccessfully.") +
+          "\n\nUntrusted Verification output (tail)\n" +
+          screened;
     }
+    const notes = note
+      ? await this.#journal.saveNote(note, VERIFICATION_NOTE_LIMIT_BYTES)
+      : undefined;
     await append({
       kind: "verification.finished",
       run: verification.id,
       digest: pin.digest,
       review: verified,
+      ...(timedOut ? { failure: "timed-out" as const } : {}),
+      ...(timedOut && verification.cleanupFailedSandboxId
+        ? { cleanupFailedSandboxId: verification.cleanupFailedSandboxId }
+        : {}),
       ...(tests ? { tests } : {}),
       ...(tailDigest ? { tailDigest } : {}),
       ...(notes ? { notes } : {}),

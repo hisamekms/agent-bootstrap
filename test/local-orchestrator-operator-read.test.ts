@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
-import { readdirSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readdirSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
+import { VERIFICATION_NOTE_LIMIT_BYTES } from "../src/integration-journal.ts";
 import { createCredentialScanner } from "../src/local-orchestrator/credential-scan.ts";
 import { goalBranch } from "../src/local-orchestrator/model.ts";
 import {
@@ -8,7 +11,11 @@ import {
   operatorProblems,
   operatorProposal,
   operatorTask,
+  readOperatorProblems,
+  readOperatorTask,
+  readTaskVerificationNote,
 } from "../src/local-orchestrator/operator-read.ts";
+import { taskJournal } from "../src/local-orchestrator/tasks.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
 import { isProposal } from "../src/operator-ui/web/protocol.ts";
 
@@ -26,6 +33,41 @@ const goal = {
 };
 const host = { kind: "host" } as const;
 const base = "a".repeat(40);
+
+function verificationFixture(directory: string, taskId: string, retry = 0) {
+  const root = join(directory, "integrations", taskId);
+  mkdirSync(retry === 0 ? root : join(root, `retry-${retry}`), {
+    recursive: true,
+    mode: 0o700,
+  });
+  const journal = taskJournal(directory, taskId, retry);
+  let count = 0;
+  return async (
+    round: number,
+    review: "pass" | "revise" | "concern",
+    note?: string,
+    timedOut?: true,
+  ) => {
+    const candidate = round.toString(16).repeat(40);
+    const digest = "d".repeat(64);
+    const notes =
+      note && (await journal.saveNote(note, VERIFICATION_NOTE_LIMIT_BYTES));
+    await journal.append(count++, {
+      kind: "verification.authorized",
+      base,
+      candidate,
+      digest,
+    });
+    await journal.append(count++, {
+      kind: "verification.finished",
+      run: randomUUID(),
+      digest,
+      review,
+      ...(timedOut && { failure: "timed-out" }),
+      ...(notes && { notes, tailDigest: "e".repeat(64) }),
+    });
+  };
+}
 
 function setup(store: ReturnType<typeof orchestratorFixture>["store"]) {
   const approve = ({ id, digest }: { id: string; digest: string }) =>
@@ -56,6 +98,181 @@ function setup(store: ReturnType<typeof orchestratorFixture>["store"]) {
   };
   return { approve, goalId, task };
 }
+
+test("Task detail shows the passing Verification and the preceding failures", async () => {
+  using state = orchestratorFixture("lo-read-");
+  const { root, store } = state;
+  const id = setup(store).task("Verification history");
+  const finish = verificationFixture(root, id);
+  await finish(1, "revise", "first failure");
+  await finish(2, "revise", "second failure");
+  await finish(3, "concern", "timeout tail", true);
+  assert.equal(
+    (await readOperatorTask(store, root, id))?.verificationNote,
+    "timeout tail",
+  );
+  await finish(4, "pass");
+
+  const task = await readOperatorTask(store, root, id);
+  assert.ok(task);
+  assert.equal(task.verificationNote, undefined);
+  assert.deepEqual(
+    task.verificationRounds.map(({ totalDurationMs, ...round }) => {
+      assert.ok(totalDurationMs !== undefined && totalDurationMs >= 0);
+      return round;
+    }),
+    [
+      { round: 4, verdict: "pass", candidate: "4".repeat(12) },
+      {
+        round: 3,
+        verdict: "concern",
+        timedOut: true,
+        candidate: "3".repeat(12),
+        note: "timeout tail",
+      },
+      {
+        round: 2,
+        verdict: "revise",
+        candidate: "2".repeat(12),
+        note: "second failure",
+      },
+      {
+        round: 1,
+        verdict: "revise",
+        candidate: "1".repeat(12),
+        note: "first failure",
+      },
+    ],
+  );
+});
+
+test("Task detail withholds a credential hit while retaining other Verification results", async () => {
+  using state = orchestratorFixture("lo-read-");
+  const { root, store } = state;
+  const id = setup(store).task("Screen Verification history");
+  const finish = verificationFixture(root, id);
+  const credential = "sk-ant-" + "x".repeat(24);
+  await finish(1, "revise", "safe tail");
+  await finish(2, "revise", credential + "\n" + "x".repeat(16 * 1024));
+
+  const task = await readOperatorTask(store, root, id);
+  assert.ok(task);
+  assert.deepEqual(
+    task.verificationRounds.map(({ note }) => note),
+    [undefined, "safe tail"],
+  );
+  assert.equal(task.verificationRounds[0]?.verdict, "revise");
+  assert.equal(task.verificationNote, undefined);
+  assert.ok(!JSON.stringify(task).includes(credential));
+
+  const projectToken = "fixture-project-token";
+  await finish(3, "revise", "heading\n" + projectToken.padEnd(16 * 1024, "x"));
+  const scan = createCredentialScanner(
+    { leakPatterns: [`^${projectToken}`] },
+    root,
+    () => {},
+  );
+  const configured = await readOperatorTask(store, root, id, scan);
+  assert.deepEqual(
+    configured?.verificationRounds.map(({ note }) => note),
+    [undefined, undefined, "safe tail"],
+  );
+  assert.equal(
+    configured?.verificationNote,
+    "heading\n" + projectToken.padEnd(16 * 1024, "x"),
+  );
+});
+
+test("Task detail reads and returns at most eight Verification notes of at most 16 KiB each", async () => {
+  using state = orchestratorFixture("lo-read-");
+  const { root, store } = state;
+  const id = setup(store).task("Bounded Verification history");
+  const first = verificationFixture(root, id);
+  for (let round = 1; round <= 5; round++)
+    await first(round, "revise", `older ${round}`);
+  store.claimTask(id);
+  store.failTask(id, "host-error");
+  store.retryTask(id, 0);
+  const second = verificationFixture(root, id, 1);
+  const longNote = "Verification timed out\n" + "検".repeat(5462) + "end";
+  for (let round = 6; round <= 10; round++)
+    await second(round, "revise", longNote + round);
+
+  const scanned: string[] = [];
+  const task = await readOperatorTask(
+    store,
+    root,
+    id,
+    async (note, serialized) => {
+      assert.equal(serialized, JSON.stringify(note));
+      assert.equal(typeof note, "string");
+      scanned.push(note as string);
+    },
+  );
+  assert.ok(task);
+  assert.deepEqual(
+    task.verificationRounds.map(({ round }) => round),
+    [10, 9, 8, 7, 6, 5, 4, 3],
+  );
+  assert.equal(scanned.length, 9);
+  assert.ok(!scanned.includes("older 1") && !scanned.includes("older 2"));
+  for (const { note } of task.verificationRounds) {
+    assert.ok(
+      note && Buffer.byteLength(note) <= 16 * 1024 && !note.includes("�"),
+    );
+  }
+  assert.ok(task.verificationRounds[0]?.note?.endsWith("end10"));
+  assert.equal(task.verificationNote, longNote + "10");
+  assert.equal(
+    task.verificationNote,
+    await readTaskVerificationNote(root, task),
+  );
+});
+
+test("Verification journal decodes a timeout with evidence and requires concern", async () => {
+  using state = orchestratorFixture("lo-read-");
+  const { root, store } = state;
+  const id = setup(store).task("Verification cleanup failed");
+  const directory = join(root, "integrations", id);
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const journal = taskJournal(root, id, 0);
+  const note = "Verification timed out with partial output";
+  const event = {
+    kind: "verification.finished",
+    run: randomUUID(),
+    digest: "d".repeat(64),
+    failure: "timed-out",
+    tailDigest: "e".repeat(64),
+    notes: await journal.saveNote(note),
+    cleanupFailedSandboxId: `bootstrap-${randomUUID()}`,
+  } as const;
+  await assert.rejects(
+    journal.append(0, { ...event, review: "revise" }),
+    /Invalid integration event fields/,
+  );
+  await journal.append(0, { ...event, review: "concern" });
+  const [entry] = await journal.read();
+  assert.ok(entry);
+  const { at, ...decoded } = entry;
+  assert.deepEqual(decoded, { ...event, review: "concern" });
+  assert.ok(at);
+  assert.partialDeepStrictEqual(
+    (await readOperatorTask(store, root, id))?.verificationRounds[0],
+    {
+      verdict: "concern",
+      timedOut: true,
+      cleanupFailedSandboxId: event.cleanupFailedSandboxId,
+      note,
+    },
+  );
+  store.claimTask(id);
+  store.failTask(id, "verification-failed");
+  const [problem] = await readOperatorProblems(store, root);
+  assert.partialDeepStrictEqual(problem, {
+    taskId: id,
+    cleanupFailedSandboxIds: [event.cleanupFailedSandboxId],
+  });
+});
 
 test("proposal detail returns checked scope and screens each model field before escape", async () => {
   using state = orchestratorFixture("lo-read-");

@@ -1296,6 +1296,10 @@ for (const scenario of [
   "truncated without a newline",
   "collection error",
   "masking error",
+  "timeout with truncated tail",
+  "timeout with collection error",
+  "timeout with masking error",
+  "timeout with cleanup failure",
 ] as const) {
   test(
     `Verification revision notes with ${scenario}`,
@@ -1305,6 +1309,9 @@ for (const scenario of [
       const { root, store } = state;
       const { goalId, directory, repoRoot } = goalBaseFixture(state);
       const taskId = task(store, goalId);
+      const timedOut = scenario.startsWith("timeout");
+      const collectionError = scenario.endsWith("collection error");
+      const cleanupFails = scenario.endsWith("cleanup failure");
       const token = `sk-ant-${"f".repeat(32)}`;
       const diagnostic = Buffer.concat([
         Buffer.from(`failure\x00\x1b\x7f\u202e\t${token}\n`),
@@ -1312,7 +1319,10 @@ for (const scenario of [
       ]);
       const tokenSuffix = token.slice("sk-ant-".length);
       let rawTail = diagnostic;
-      if (scenario === "truncated") {
+      if (
+        scenario === "truncated" ||
+        scenario === "timeout with truncated tail"
+      ) {
         rawTail = Buffer.concat([
           Buffer.from(tokenSuffix),
           Buffer.alloc(
@@ -1343,6 +1353,13 @@ for (const scenario of [
             },
             async exec(_handle, command) {
               assert.equal(command.timeoutMs, 300_000);
+              if (timedOut && workerRuns === 1)
+                return {
+                  status: "timed-out",
+                  exitCode: null,
+                  stdout: Buffer.alloc(0),
+                  stderr: Buffer.alloc(0),
+                };
               return {
                 status: "exited",
                 exitCode: 0,
@@ -1357,13 +1374,15 @@ for (const scenario of [
             async collect(_handle, spec) {
               collected = true;
               assert.deepEqual(spec, { verificationTail: true });
-              if (scenario === "collection error")
-                throw new Error("fixture collection error");
+              if (collectionError) throw new Error("fixture collection error");
               return {
                 files: [{ path: VERIFICATION_TAIL_PATH, bytes: rawTail }],
               };
             },
-            async destroy() {},
+            async destroy() {
+              if (cleanupFails && workerRuns === 1)
+                throw new Error("fixture cleanup failure");
+            },
           },
           new ProfileCatalog({
             base: { image: `fixture.invalid/alpine@sha256:${"a".repeat(64)}` },
@@ -1381,7 +1400,7 @@ for (const scenario of [
             argv: ["fixture-verify"],
             timeoutMs: 600_000,
           }),
-          ...(scenario === "masking error" && {
+          ...(scenario.endsWith("masking error") && {
             async scan(...sources) {
               if (
                 sources.some(
@@ -1445,10 +1464,15 @@ for (const scenario of [
         const finish = events.find(
           (event) => event.kind === "verification.finished",
         )!;
-        assert.equal(finish.review, "revise");
+        assert.equal(finish.review, timedOut ? "concern" : "revise");
+        assert.equal(finish.failure, timedOut ? "timed-out" : undefined);
+        assert.equal(
+          finish.cleanupFailedSandboxId,
+          cleanupFails ? "verification-fixture" : undefined,
+        );
         assert.equal(
           finish.tailDigest,
-          scenario === "collection error"
+          collectionError
             ? undefined
             : createHash("sha256").update(rawTail).digest("hex"),
         );
@@ -1460,10 +1484,14 @@ for (const scenario of [
                 event.operation === "sandbox.collect" &&
                 event.kind === "operation.finished",
             )?.outcome,
-          scenario === "collection error" ? "failed" : "ok",
+          collectionError ? "failed" : "ok",
         );
         const note = Buffer.from(revisionNote!).toString();
-        if (scenario === "screened" || scenario === "truncated") {
+        if (
+          scenario === "screened" ||
+          scenario === "truncated" ||
+          scenario === "timeout with truncated tail"
+        ) {
           assert.match(note, /failure\t［伏せ字］\n�/);
           assert.equal(
             (await readOperatorTask(store, directory, taskId))
@@ -1480,7 +1508,7 @@ for (const scenario of [
               ?.verificationNote,
             undefined,
           );
-        } else {
+        } else if (!timedOut) {
           assert.match(note, /verification suite failed/);
           assert.equal(finish.notes, undefined);
           assert.equal(
@@ -1488,6 +1516,24 @@ for (const scenario of [
               ?.verificationNote,
             undefined,
           );
+        }
+        if (timedOut) {
+          const timeoutNote = "Verification timed out after 300 s.";
+          if (scenario === "timeout with truncated tail" || cleanupFails) {
+            assert.ok(
+              note.startsWith(
+                timeoutNote + "\n\nUntrusted Verification output (tail)\n",
+              ),
+            );
+          } else {
+            assert.equal(note, timeoutNote);
+            assert.ok(finish.notes);
+            assert.equal(
+              (await readOperatorTask(store, directory, taskId))
+                ?.verificationNote,
+              note,
+            );
+          }
         }
         assert.ok(!note.includes(tokenSuffix));
       } finally {

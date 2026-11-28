@@ -170,6 +170,7 @@ function task(
     effectiveIntegrationPolicy: { source: "default", policy: "human" },
     tokensUsed: stage === "registered" ? 0 : 4380,
     tokensIncomplete: false,
+    verificationRounds: [],
     executions: [],
     events: [
       {

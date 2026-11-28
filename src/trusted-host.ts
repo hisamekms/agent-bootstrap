@@ -202,6 +202,7 @@ export interface VerificationPlan {
 
 export interface VerificationRun extends ReviewerRun {
   readonly failureTail?: Uint8Array;
+  readonly cleanupFailedSandboxId?: string;
 }
 
 type InvocationCollection = Pick<WorkerPlan, "collectPaths" | "collectTree"> &
@@ -972,34 +973,43 @@ export class TrustedHost {
     const validated =
       context === undefined ? undefined : parseExecutionContext(context);
     const invocationId = id ?? validated?.executionId ?? randomUUID();
-    const { outcome, artifacts, response, code, failureTail } =
-      await this.#invoke({
-        id: invocationId,
-        role,
-        sandbox: plan.sandbox,
-        command: plan.command,
-        plan: {
-          collectPaths: [...plan.collectPaths],
-          ...(plan.collectTree ? { collectTree: plan.collectTree } : {}),
-          ...(role === "Verification" && plan.captureFailureTail
-            ? { captureFailureTail: true }
-            : {}),
-        },
-        context: validated,
-        options,
-      }).finally(async () => {
-        if (options?.secretFile) {
-          options.secretFile.clearScreen();
-          await options.secretFile.close();
-        }
-      });
+    const {
+      outcome,
+      artifacts,
+      response,
+      code,
+      failureTail,
+      cleanupFailedSandboxId,
+    } = await this.#invoke({
+      id: invocationId,
+      role,
+      sandbox: plan.sandbox,
+      command: plan.command,
+      plan: {
+        collectPaths: [...plan.collectPaths],
+        ...(plan.collectTree ? { collectTree: plan.collectTree } : {}),
+        ...(role === "Verification" && plan.captureFailureTail
+          ? { captureFailureTail: true }
+          : {}),
+      },
+      context: validated,
+      options,
+    }).finally(async () => {
+      if (options?.secretFile) {
+        options.secretFile.clearScreen();
+        await options.secretFile.close();
+      }
+    });
     return {
       id: invocationId,
       outcome,
       ...(code ? { code } : {}),
       ...(outcome === "ok" && artifacts ? { artifacts } : {}),
       ...(outcome === "ok" && response ? { response } : {}),
-      ...(outcome === "ok" && failureTail ? { failureTail } : {}),
+      ...(failureTail && (outcome === "ok" || outcome === "timed-out")
+        ? { failureTail }
+        : {}),
+      ...(cleanupFailedSandboxId ? { cleanupFailedSandboxId } : {}),
     };
   }
 
@@ -1009,6 +1019,7 @@ export class TrustedHost {
     artifacts?: CollectedArtifacts;
     response?: Uint8Array;
     failureTail?: Uint8Array;
+    cleanupFailedSandboxId?: string;
     value?: unknown;
   }> {
     const { id, role, options } = input;
@@ -1359,6 +1370,7 @@ export class TrustedHost {
     let artifacts: CollectedArtifacts | undefined;
     let response: Uint8Array | undefined;
     let failureTail: Uint8Array | undefined;
+    let cleanupFailedSandboxId: string | undefined;
     let value: unknown;
     let failure: { error: unknown } | undefined;
     let providerGranted = false;
@@ -1996,7 +2008,11 @@ export class TrustedHost {
           await closeDelivery();
         });
         // Drain network observations before releasing any guest output.
-        if (secretFile) await closeGateway();
+        if (
+          secretFile ||
+          (role === "Verification" && process.outcome === "timed-out")
+        )
+          await closeGateway();
         ensureAudit();
         const durationMs = performance.now() - processStarted;
         const { exit, kind } = process;
@@ -2124,35 +2140,40 @@ export class TrustedHost {
           }
         }
 
+        if (
+          role === "Verification" &&
+          "plan" in input &&
+          input.plan.captureFailureTail &&
+          (outcome === "timed-out" ||
+            (outcome === "ok" &&
+              result &&
+              result.stdout.byteLength ===
+                verificationFailureVerdict.byteLength &&
+              verificationFailureVerdict.equals(result.stdout)))
+        ) {
+          await authorize("sandbox.collect");
+          ensureAudit();
+          try {
+            const { files } = await this.#sandbox.collect(current, {
+              verificationTail: true,
+            });
+            const file = files.length === 1 ? files[0] : undefined;
+            if (
+              file?.path === VERIFICATION_TAIL_PATH &&
+              file.bytes.byteLength <= VERIFICATION_TAIL_LIMIT
+            )
+              failureTail = new Uint8Array(file.bytes);
+          } catch (error) {
+            if (error instanceof HostAuditError) throw error;
+            // Missing diagnostics do not change the verdict.
+          }
+          await finish("sandbox.collect", failureTail ? "ok" : "failed");
+        }
+
         if (outcome === "ok" && result && "plan" in input) {
           const request =
             role === "Worker" ? guestRequest(result.stdout) : "none";
           if (role !== "Worker") response = result.stdout;
-          if (
-            role === "Verification" &&
-            input.plan.captureFailureTail &&
-            result.stdout.byteLength ===
-              verificationFailureVerdict.byteLength &&
-            verificationFailureVerdict.equals(result.stdout)
-          ) {
-            await authorize("sandbox.collect");
-            ensureAudit();
-            try {
-              const { files } = await this.#sandbox.collect(current, {
-                verificationTail: true,
-              });
-              const file = files.length === 1 ? files[0] : undefined;
-              if (
-                file?.path === VERIFICATION_TAIL_PATH &&
-                file.bytes.byteLength <= VERIFICATION_TAIL_LIMIT
-              )
-                failureTail = new Uint8Array(file.bytes);
-            } catch (error) {
-              if (error instanceof HostAuditError) throw error;
-              // Missing diagnostics do not change the verdict.
-            }
-            await finish("sandbox.collect", failureTail ? "ok" : "failed");
-          }
           if (
             request === "collect" &&
             (input.plan.collectPaths.length > 0 || input.plan.collectTree)
@@ -2252,7 +2273,11 @@ export class TrustedHost {
         } catch (error) {
           if (error instanceof HostAuditError) throw error;
           destroyed = "failed";
-          if ("plan" in input || outcome === "ok") outcome = "failed";
+          if (role === "Verification" && outcome === "timed-out") {
+            cleanupFailedSandboxId = handle.id;
+          } else if ("plan" in input || outcome === "ok") {
+            outcome = "failed";
+          }
         }
         await finish("sandbox.destroy", destroyed);
         if (this.#observers.length) {
@@ -2320,6 +2345,7 @@ export class TrustedHost {
         ...(artifacts ? { artifacts } : {}),
         ...(response ? { response } : {}),
         ...(failureTail ? { failureTail } : {}),
+        ...(cleanupFailedSandboxId ? { cleanupFailedSandboxId } : {}),
         ...(value !== undefined ? { value } : {}),
       };
     } catch (error) {

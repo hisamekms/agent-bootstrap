@@ -11,7 +11,7 @@ import {
   SECRET_FILE_TOOL_COUNT,
 } from "./claude-code.ts";
 import { SECRET_FILE_PORT } from "./secret-file.ts";
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, lstatSync, realpathSync } from "node:fs";
 import {
@@ -173,6 +173,8 @@ export const GATEWAY_NET_RULES =
   "allow@dns,deny@host,deny@0.0.0.0/0:tcp:53,deny@[::/0]:tcp:53,deny@0.0.0.0/0:tcp:853,deny@[::/0]:tcp:853,allow@0.0.0.0/0:tcp,allow@[::/0]:tcp";
 
 const METRICS_TIMEOUT_MS = 1000;
+const VERIFICATION_TIMEOUT_REMOVAL_MS = 3000;
+const TIMEOUT_TAIL_MS = 3000;
 const SANDBOX_NAME =
   /^bootstrap-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
@@ -329,6 +331,7 @@ type State = {
   deadline: number;
   interactive: boolean;
   verification: boolean;
+  timedOut?: true;
   environment?: { outputs: readonly string[]; path: string };
   terminal?: { stop(): void; finished: Promise<{ exitCode: number | null }> };
   busy: boolean;
@@ -733,64 +736,83 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         failure: "cancelled",
       });
     return new Promise((resolve) => {
-      const controller = new AbortController();
-      let interrupted: "timed-out" | "cancelled" | undefined;
-      const interrupt = (reason: "timed-out" | "cancelled") => {
-        if (interrupted) return;
-        interrupted = reason;
-        controller.abort();
+      const child = spawn(this.#config.binary, [...args], {
+        env: this.#env(extraEnv),
+        cwd: this.#config.home,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const stdout: Buffer[] = [];
+      const stderr: Buffer[] = [];
+      let settled = false;
+      const finish = (
+        code: number | null,
+        failure?: ProcessResult["failure"],
+      ) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", cancel);
+        resolve({
+          code,
+          stdout: Buffer.concat(stdout),
+          stderr: Buffer.concat(stderr),
+          ...(failure ? { failure } : {}),
+        });
+      };
+      const interrupt = (reason: NonNullable<ProcessResult["failure"]>) => {
+        if (settled) return;
+        finish(null, reason);
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // The backend removal still has to run if signalling the CLI fails.
+        }
+        // A backend descendant can hold the pipes after the CLI has gone.
+        // Do not wait for either the process or stdio close to settle.
+        child.stdout.destroy();
+        child.stderr.destroy();
+        child.unref();
+      };
+      const capture = (pipe: typeof child.stdout, chunks: Buffer[]) => {
+        let size = 0;
+        pipe.on("data", (chunk: Buffer) => {
+          if (settled) return;
+          if (size + chunk.length > maxBuffer) {
+            interrupt("output-limit");
+            return;
+          }
+          chunks.push(chunk);
+          size += chunk.length;
+        });
       };
       const cancel = () => interrupt("cancelled");
       const timer = setTimeout(() => interrupt("timed-out"), timeoutMs);
-      signal?.addEventListener("abort", cancel, { once: true });
-      execFile(
-        this.#config.binary,
-        [...args],
-        {
-          env: this.#env(extraEnv),
-          cwd: this.#config.home,
-          encoding: "buffer",
-          killSignal: "SIGKILL",
-          maxBuffer,
-          signal: controller.signal,
-        },
-        (error, stdout, stderr) => {
-          clearTimeout(timer);
-          signal?.removeEventListener("abort", cancel);
-          const result: ProcessResult = { code: 0, stdout, stderr };
-          if (error) {
-            const code = (error as NodeJS.ErrnoException).code;
-            result.code = typeof code === "number" ? code : null;
-            if (interrupted) result.failure = interrupted;
-            else if (code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")
-              result.failure = "output-limit";
-            else if (typeof code !== "number")
-              result.failure = "backend-failure";
-          }
-          resolve(result);
-        },
+      child.on("error", () => interrupt("backend-failure"));
+      child.once("close", (code) =>
+        finish(code, code === null ? "backend-failure" : undefined),
       );
+      capture(child.stdout, stdout);
+      capture(child.stderr, stderr);
+      signal?.addEventListener("abort", cancel, { once: true });
+      if (signal?.aborted) cancel();
     });
   }
 
   async #checked(
     args: readonly string[],
     extraEnv?: Record<string, string>,
+    timeoutMs: number = MICROSANDBOX_LIMITS.backendTimeoutMs,
   ): Promise<ProcessResult> {
-    const result = await this.#run(
-      args,
-      MICROSANDBOX_LIMITS.backendTimeoutMs,
-      undefined,
-      extraEnv,
-    );
+    const result = await this.#run(args, timeoutMs, undefined, extraEnv);
     if (result.failure || result.code !== 0)
       throw new SandboxRuntimeError(result.failure ?? "backend-failure");
     return result;
   }
 
-  #state(handle: SandboxHandle): State {
+  #state(handle: SandboxHandle, allowTimeoutTail = false): State {
     const state = this.#states.get(handle);
-    if (!state || state.closed) throw new SandboxRuntimeError("unknown-handle");
+    if (!state || state.closed || (state.timedOut && !allowTimeoutTail))
+      throw new SandboxRuntimeError("unknown-handle");
     if (state.busy || state.destruction) throw new SandboxRuntimeError("busy");
     return state;
   }
@@ -1404,6 +1426,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     argv: readonly string[],
     timeoutMs: number,
     signal?: AbortSignal,
+    maxBuffer?: number,
   ): Promise<ExecResult> {
     const remaining = state.deadline - performance.now();
     if (remaining <= 0) throw new SandboxRuntimeError("lifetime-expired");
@@ -1423,6 +1446,8 @@ export class MicrosandboxRuntime implements SandboxRuntime {
       ],
       duration,
       signal,
+      undefined,
+      maxBuffer,
     );
     if (
       result.failure === "backend-failure" ||
@@ -1475,10 +1500,22 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         command.timeoutMs,
         command.signal,
       );
-      if (result.status !== "exited" || result.exitCode !== 0)
+      if (result.status === "timed-out") {
+        state.timedOut = true;
+        // The host may still authorize the fixed diagnostic collection.
+        if (!state.verification) await this.#destroy(state);
+      } else if (result.status !== "exited" || result.exitCode !== 0) {
         await this.#destroy(state);
+      }
       return result;
     } catch (error) {
+      if (state.timedOut)
+        throw new SandboxRuntimeError("timed-out", true, state.id);
+      if (
+        error instanceof SandboxRuntimeError &&
+        error.code === "lifetime-expired"
+      )
+        state.timedOut = true;
       return this.#withCleanup(state, error);
     } finally {
       state.busy = false;
@@ -1693,25 +1730,27 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     handle: SandboxHandle,
     spec: CollectSpec,
   ): Promise<CollectedArtifacts> {
-    const state = this.#state(handle);
+    const tailOnly =
+      !("tree" in spec) &&
+      Object.keys(spec).length === 1 &&
+      Object.hasOwn(spec, "verificationTail");
+    const state = this.#state(handle, tailOnly);
     if ("tree" in spec) {
       if (spec.tree !== true || Object.keys(spec).length !== 1) invalid();
       return this.#collectTree(state);
     }
     if ("verificationTail" in spec) {
-      if (
-        !state.verification ||
-        spec.verificationTail !== true ||
-        Object.keys(spec).length !== 1
-      )
+      if (!state.verification || spec.verificationTail !== true || !tailOnly)
         invalid();
       state.busy = true;
       try {
-        const bytes = await this.#collectDiagnostic(
-          VERIFICATION_TAIL_PATH,
-          VERIFICATION_TAIL_LIMIT,
-          state,
-        );
+        const bytes = state.timedOut
+          ? await this.#collectTimedOutVerification(state)
+          : await this.#collectDiagnostic(
+              VERIFICATION_TAIL_PATH,
+              VERIFICATION_TAIL_LIMIT,
+              state,
+            );
         return {
           files: bytes ? [{ path: VERIFICATION_TAIL_PATH, bytes }] : [],
         };
@@ -1915,6 +1954,37 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     if (bytes.byteLength <= limit) return bytes;
   }
 
+  async #collectTimedOutVerification(
+    state: State,
+  ): Promise<Uint8Array | undefined> {
+    const result = await this.#execute(
+      state,
+      [
+        "/bin/sh",
+        "-ec",
+        `p=${VERIFICATION_TAIL_PATH};
+          [ ! -L "\${p%/*}" ] || exit 3;
+          for file in "$p.full" "$p"; do
+            [ ! -L "$file" ] && [ -f "$file" ] || continue;
+            if (
+              exec 3<"$file" || exit 3;
+              [ -f /proc/self/fd/3 ] || [ -f /dev/fd/3 ] || exit 3;
+              tail -c ${VERIFICATION_TAIL_LIMIT} <&3
+            ); then exit 0; fi
+            exit 3
+          done
+          exit 3`,
+      ],
+      TIMEOUT_TAIL_MS,
+      undefined,
+      VERIFICATION_TAIL_LIMIT,
+    );
+    if (result.status === "exited" && result.exitCode === 3) return;
+    if (result.status !== "exited" || result.exitCode !== 0)
+      throw new SandboxRuntimeError("collection-failed");
+    return result.stdout;
+  }
+
   #destroy(state: State): Promise<void> {
     if (state.destruction) return state.destruction;
     state.closed = true;
@@ -1935,13 +2005,25 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         try {
           // A failed bound create may have collided after the list check.
           // Remove only a sandbox carrying this create attempt's label.
-          await this.#checked([
+          const args = [
             "rm",
             "--force",
             ...(state.cleanupLabel
               ? ["--label", state.cleanupLabel]
               : [state.id]),
-          ]);
+          ];
+          try {
+            await this.#checked(
+              args,
+              undefined,
+              state.timedOut && state.verification
+                ? VERIFICATION_TIMEOUT_REMOVAL_MS
+                : undefined,
+            );
+          } catch (error) {
+            if (!state.timedOut) throw error;
+            await this.#checked(args);
+          }
           state.removed = true;
           if (sample) state.finalSample = sample;
         } catch {

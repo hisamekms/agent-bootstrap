@@ -33,6 +33,7 @@ import {
   INTERACTIVE_MAX_LIFETIME_MS,
   SandboxRuntimeError,
   VERIFICATION_FAILURE_VERDICT,
+  VERIFICATION_TAIL_PATH,
 } from "../src/sandbox-runtime.ts";
 import {
   HostAuditError,
@@ -197,6 +198,44 @@ test("unknown guest actions are denied and timeout remains distinct from failure
   assert.equal(audit.read(timeout.id).at(-1)?.outcome, "timed-out");
   assert.deepEqual(timed.calls, ["create", "exec", "destroy"]);
 });
+
+for (const destroyFails of [false, true]) {
+  test(`Worker maps a thrown timeout with failed cleanup (destroy fails: ${destroyFails})`, async (t) => {
+    const audit = new SqliteAudit(fixture(t));
+    t.after(() => audit.close());
+    const { calls, runtime } = adapter("");
+    const host = new TrustedHost(
+      audit,
+      {
+        ...runtime,
+        async exec(handle) {
+          calls.push("exec");
+          throw new SandboxRuntimeError("timed-out", true, handle.id);
+        },
+        async destroy(handle) {
+          await runtime.destroy(handle);
+          if (destroyFails)
+            throw new SandboxRuntimeError("cleanup-failed", true, handle.id);
+        },
+      },
+      profiles,
+    );
+    const run = await host.runWorker(plan);
+    assert.deepEqual(calls, ["create", "exec", "destroy"]);
+    assert.equal(run.outcome, destroyFails ? "failed" : "timed-out");
+    assert.equal(
+      audit
+        .read(run.id)
+        .find(
+          (event) =>
+            event.operation === "sandbox.exec" &&
+            event.kind === "operation.finished",
+        )?.outcome,
+      "timed-out",
+    );
+    assert.equal(audit.read(run.id).at(-1)?.outcome, run.outcome);
+  });
+}
 
 test("an audit write failure stops the pending operation and later operations", async (t) => {
   const audit = new SqliteAudit(fixture(t));
@@ -855,35 +894,92 @@ test("runVerification refuses provider, tools and hostTcpPort without auditing",
   assert.equal(specs.length, 0);
 });
 
-test("Verification does not collect when its collection authorization audit fails", async (t) => {
+for (const status of ["exited", "timed-out"] as const) {
+  test(`Verification does not collect when its collection authorization audit fails (${status})`, async (t) => {
+    const audit = new SqliteAudit(fixture(t));
+    t.after(() => audit.close());
+    const { calls, runtime } = adapter(VERIFICATION_FAILURE_VERDICT, status);
+    const failing: AuditSink = {
+      append(event) {
+        if (
+          event.operation === "sandbox.collect" &&
+          event.kind === "operation.allowed"
+        )
+          throw new Error("fixture collection authorization write failure");
+        audit.append(event);
+      },
+    };
+    const id = randomUUID();
+    await assert.rejects(
+      new TrustedHost(failing, runtime, profiles).runVerification(
+        { sandbox: {}, ...quick, captureFailureTail: true },
+        id,
+      ),
+      (error) => error instanceof HostAuditError && error.invocationId === id,
+    );
+    assert.deepEqual(calls, ["create", "exec", "destroy"]);
+    assert.deepEqual(
+      audit
+        .read(id)
+        .filter((event) => event.operation === "sandbox.collect")
+        .map((event) => event.kind),
+      ["operation.requested"],
+    );
+  });
+}
+
+test("Verification timeout authorizes tail collection before removal and preserves the timeout", async (t) => {
   const audit = new SqliteAudit(fixture(t));
   t.after(() => audit.close());
-  const { calls, runtime } = adapter(VERIFICATION_FAILURE_VERDICT);
-  const failing: AuditSink = {
-    append(event) {
-      if (
-        event.operation === "sandbox.collect" &&
-        event.kind === "operation.allowed"
-      )
-        throw new Error("fixture collection authorization write failure");
-      audit.append(event);
-    },
-  };
   const id = randomUUID();
-  await assert.rejects(
-    new TrustedHost(failing, runtime, profiles).runVerification(
-      { sandbox: {}, ...quick, captureFailureTail: true },
-      id,
-    ),
-    (error) => error instanceof HostAuditError && error.invocationId === id,
+  const diagnostic = Buffer.from("unfinished work");
+  const { calls, runtime } = adapter('{"review":"pass"}', "timed-out");
+  const host = new TrustedHost(
+    audit,
+    {
+      ...runtime,
+      async collect(_handle, spec) {
+        calls.push("collect");
+        assert.deepEqual(spec, { verificationTail: true });
+        assert.ok(
+          audit
+            .read(id)
+            .some(
+              (event) =>
+                event.operation === "sandbox.exec" &&
+                event.kind === "operation.finished" &&
+                event.outcome === "timed-out",
+            ),
+        );
+        assert.equal(audit.read(id).at(-1)?.kind, "operation.allowed");
+        assert.equal(audit.read(id).at(-1)?.operation, "sandbox.collect");
+        return { files: [{ path: VERIFICATION_TAIL_PATH, bytes: diagnostic }] };
+      },
+      async destroy() {
+        calls.push("destroy");
+        throw new SandboxRuntimeError("cleanup-failed");
+      },
+    },
+    profiles,
   );
-  assert.deepEqual(calls, ["create", "exec", "destroy"]);
-  assert.deepEqual(
+  const run = await host.runVerification(
+    { sandbox: {}, ...quick, captureFailureTail: true },
+    id,
+  );
+  assert.deepEqual(calls, ["create", "exec", "collect", "destroy"]);
+  assert.equal(run.outcome, "timed-out");
+  assert.equal(run.response, undefined);
+  assert.equal(run.cleanupFailedSandboxId, "fixture");
+  assert.deepEqual(Buffer.from(run.failureTail!), diagnostic);
+  assert.ok(
     audit
       .read(id)
-      .filter((event) => event.operation === "sandbox.collect")
-      .map((event) => event.kind),
-    ["operation.requested"],
+      .some(
+        (event) =>
+          event.operation === "sandbox.destroy" &&
+          event.kind === "operation.finished" &&
+          event.outcome === "failed",
+      ),
   );
 });
 
