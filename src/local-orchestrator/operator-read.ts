@@ -518,6 +518,10 @@ export async function screenOperatorProposal(
       budgets: proposal.budgets,
       pathViolations: [],
       reviewExecutionId: review.executionId,
+      ...(proposal.hostChecksPassed && {
+        hostChecksPassed: true as const,
+        verified: proposal.content.verified,
+      }),
       modelText: {
         verdict: review.verdict,
         findings,
@@ -1189,11 +1193,15 @@ export async function readOperatorTask(
     delete failure.rejectedPaths;
     if (rejectedPaths) failure.rejectedPaths = rejectedPaths;
   }
+  const hostChecks = store.hostCheckResults(task.id);
+  const hostCheckJob = store.blockedHostCheck();
   return {
     ...detail,
     ...(failure && { failure }),
     ...verification,
     ...(executorFailure && { executorFailure }),
+    ...(hostChecks.length && { hostChecks }),
+    ...(hostCheckJob && { hostCheckJob }),
   };
 }
 

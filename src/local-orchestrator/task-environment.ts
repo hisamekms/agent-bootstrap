@@ -24,7 +24,11 @@ import {
   checkEnvironmentTree,
   validateEnvironmentArchive,
 } from "../environments/archive.ts";
-import { allowsEmptyLock, bunAdapter } from "../environments/bun.ts";
+import {
+  allowsEmptyLock,
+  bunAdapter,
+  hasBunLayout,
+} from "../environments/bun.ts";
 import {
   buildEnvironmentPlan,
   provisionEnvironment,
@@ -83,7 +87,9 @@ function environmentDigest(
     : workspace;
 }
 
-export function deliveredEnvironmentDigest(environment: SandboxEnvironment) {
+export function deliveredEnvironmentDigest(
+  environment: Pick<SandboxEnvironment, "archive" | "outputs" | "layers">,
+) {
   return environmentDigest(
     environment.outputs.length ? sha256(environment.archive) : null,
     (environment.layers ?? []).map((layer) =>
@@ -94,17 +100,17 @@ export function deliveredEnvironmentDigest(environment: SandboxEnvironment) {
   );
 }
 
-/** Read the candidate cache entries selected by Verification without provisioning them. */
-export async function hostCheckArchiveDigest(
+async function hostCheckEnvironmentPlan(
   options: TaskEnvironmentOptions | undefined,
   repository: string,
   candidate: string,
   verificationProfile: ProfileName | undefined,
-): Promise<string | null> {
+) {
   if (!options || !isBunProfile(verificationProfile)) return null;
   const tree = await LocalGitIntegration.committedTree(repository, candidate);
+  const hasWorkspace = hasBunLayout(tree);
   if (
-    !tree.paths.includes("package.json") &&
+    !hasWorkspace &&
     !options.layers?.mise &&
     !options.layers?.artifacts?.length
   )
@@ -117,13 +123,25 @@ export async function hostCheckArchiveDigest(
     options.layers,
     verificationProfile,
   );
-  const { store } = options.host;
-  const workspace =
-    plan.bun && tree.paths.includes("package.json")
-      ? store.archiveDigest(plan.bun.key)
-      : null;
+  if (!hasWorkspace && !plan.layers.length) return null;
+  return {
+    plan,
+    workspace: hasWorkspace ? plan.bun : undefined,
+    store: options.host.store,
+  };
+}
+
+/** Read the candidate cache entries selected by Verification without provisioning them. */
+export async function hostCheckArchiveDigest(
+  ...args: Parameters<typeof hostCheckEnvironmentPlan>
+): Promise<string | null> {
+  const cached = await hostCheckEnvironmentPlan(...args);
+  if (!cached) return null;
+  const { plan, store, workspace } = cached;
   return environmentDigest(
-    workspace,
+    workspace?.layout.outputs.length
+      ? store.archiveDigest(workspace.key)
+      : null,
     plan.layers.map(({ layer, identity }) => {
       if (layer.kind === "artifact")
         return [
@@ -136,6 +154,55 @@ export async function hostCheckArchiveDigest(
       return ["mise", java, store.archiveDigest(identity.key)];
     }),
   );
+}
+
+type EnvironmentPlan = Awaited<ReturnType<typeof planEnvironment>>;
+type EnvironmentStore = ProvisionerHost["store"];
+
+function readPlannedLayers(
+  plan: EnvironmentPlan,
+  store: EnvironmentStore,
+  size: number,
+) {
+  const layers = plan.layers.map(
+    ({ layer, identity }): SandboxEnvironmentLayer => {
+      const manifest = store.get(identity.key);
+      if (!manifest || (size += manifest.size) > 1024 * 1024 * 1024)
+        throw new EnvironmentError();
+      const archive = store.readArchive(identity.key);
+      if (layer.kind === "artifact")
+        return { kind: "artifact", archive, dest: layer.artifact.dest };
+      const javaVersion = manifest.tools?.java;
+      if (!javaVersion) throw new EnvironmentError("env-missing");
+      return { kind: "mise", archive, javaVersion };
+    },
+  );
+  return { layers, size };
+}
+
+export async function readHostCheckArchive(
+  ...args: Parameters<typeof hostCheckEnvironmentPlan>
+) {
+  const cached = await hostCheckEnvironmentPlan(...args);
+  if (!cached) return null;
+  const { plan, store, workspace } = cached;
+  const { outputs = [], linkTargets = [] } = workspace?.layout ?? {};
+  const keys = [
+    ...(outputs.length && workspace ? [workspace.key] : []),
+    ...plan.layers.map(({ identity }) => identity.key),
+  ];
+  const holds: (() => void)[] = [];
+  try {
+    for (const key of keys) holds.push(store.hold(key));
+    const archive =
+      outputs.length && workspace
+        ? store.readArchive(workspace.key)
+        : new Uint8Array();
+    const { layers } = readPlannedLayers(plan, store, archive.byteLength);
+    return { archive, outputs, linkTargets, layers };
+  } finally {
+    for (const release of holds) release();
+  }
 }
 
 async function withBuildSlot<T>(host: ProvisionerHost, run: () => Promise<T>) {
@@ -259,23 +326,11 @@ export function taskEnvironment(
             linkTargets,
           )
         : new Uint8Array();
-      let size = archive.byteLength;
-      const layers: SandboxEnvironmentLayer[] = [];
-      for (const { layer, identity } of plan.layers) {
-        const manifest = host.store.get(identity.key);
-        if (!manifest || (size += manifest.size) > 1024 * 1024 * 1024)
-          throw new EnvironmentError();
-        const bytes = host.store.readArchive(identity.key);
-        layers.push(
-          layer.kind === "mise"
-            ? {
-                kind: "mise",
-                archive: bytes,
-                javaVersion: manifest.tools!.java!,
-              }
-            : { kind: "artifact", archive: bytes, dest: layer.artifact.dest },
-        );
-      }
+      const { layers, size } = readPlannedLayers(
+        plan,
+        host.store,
+        archive.byteLength,
+      );
       checkTree();
       options.requireAudit(executionId);
       journal.recordTaskEnvironment(executionId, {

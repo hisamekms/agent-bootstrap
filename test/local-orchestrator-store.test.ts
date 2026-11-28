@@ -74,6 +74,36 @@ afterEach(() => {
   rmSync(folder, { recursive: true, force: true });
 });
 
+test("upgrades v10 state without host-check run tables", () => {
+  const id = goalId();
+  const events = store.listEvents({ limit: 20 });
+  store.close();
+  const v10 = new Database(filename);
+  try {
+    v10.exec(`
+      DROP TABLE host_check_results;
+      DROP TABLE host_check_runs;
+      PRAGMA user_version=10;
+    `);
+  } finally {
+    v10.close();
+  }
+  assert.equal(OrchestratorStore.inspectHostCheckJob(filename), null);
+  store = OrchestratorStore.open(filename, null);
+  assert.equal(store.getGoal(id)?.id, id);
+  assert.deepEqual(store.listEvents({ limit: 20 }), events);
+  assert.equal(store.hostCheckJob(), null);
+  const upgraded = new Database(filename);
+  try {
+    assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
+      user_version: 11,
+    });
+    assert.deepEqual(upgraded.query("PRAGMA foreign_key_check").all(), []);
+  } finally {
+    upgraded.close();
+  }
+});
+
 function approve(
   proposal: { id: string; digest: string },
   answerer: Answerer = human,
