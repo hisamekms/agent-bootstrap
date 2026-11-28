@@ -106,9 +106,9 @@ the audit cannot name one image while another boots.
   - `image TEXT CHECK (image IS NULL OR (length(image) = 64 AND image NOT GLOB '*[^0-9a-f]*'))`
 - `AuditInput` gains optional `profile` and `image`. Both are allowed only on
   an `operation.requested` event for `sandbox.create`, and only together.
-- New databases use v7. Opening a v4, v5, or v6 database for writing
-  upgrades it to v7 and preserves its rows and sequence watermark.
-  v7 adds `bun` to the profile CHECK and preserves v6 Concierge details.
+- New databases use v9. Opening a v4 through v8 database for writing
+  upgrades it to v9 and preserves its rows and sequence watermark.
+  v7 added `bun` to the profile CHECK and preserved v6 Concierge details.
 - Versions 1–3 still open and read, but writing `profile`, `image` or role
   `Verification` to them fails closed with `invalid-event` or
   `append-failed`. This is the same pattern v3 used for `provider.egress`.

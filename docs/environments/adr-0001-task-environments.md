@@ -95,10 +95,10 @@ warning. See E8.
 
 ### E4. Two layers
 
-| Layer    | Contents                                     | Form                                                                                                             |
-| -------- | -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| Tools    | mise tools, Rust toolchain                   | A derived image of the role's profile, built with `oci-image.ts` and pinned in a per-target lock                 |
-| Packages | `node_modules`, Cargo registry and git cache | A content-addressed archive, copied into the Task workspace (`node_modules`) or mounted read-only (`CARGO_HOME`) |
+| Layer    | Contents                                     | Form                                                                                                                  |
+| -------- | -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| Tools    | mise tools, Rust toolchain                   | A derived image of the role's profile or a separate tools directory delivered from a tar, pinned in a per-target lock |
+| Packages | `node_modules`, Cargo registry and git cache | A content-addressed archive, copied into the Task workspace (`node_modules`) or mounted read-only (`CARGO_HOME`)      |
 
 Splitting the layers keeps rebuilds cheap, because tools change less
 often than packages.
@@ -266,3 +266,31 @@ human-only. There is one Goal per request, so each update has its own
 5. The Concierge tools, the 「依存の更新」 Goal template, the `deps`
    category and the capability rule condition.
 6. The `cargo` adapter.
+
+## Addendum: pinned artifacts
+
+A target can name an archive and a guest destination in private
+`environment.artifacts`. Each declaration supplies a name, HTTPS source URL,
+archive SHA-256, unpack format, and optional inner regular-file SHA-256 pins
+via the `verify` list. A private `redirectHosts` list can authorize the HTTPS
+asset hosts a source redirects to. Each artifact has its own credential-free
+Provisioner egress policy and inherits no extra package destinations.
+
+The Provisioner verifies the downloaded bytes before they are interpreted
+as a tar. The environment layer validates archive paths, link resolution,
+entry count and decompressed size, then checks the selected files. The host
+stores the canonical tar under its SHA-256 with an immutable per-key cache
+manifest scoped to the target. Build identity also covers the profile,
+adapter recipe, private artifact declaration and SHA-256 of the build argv,
+including its script and flags. Tasks and Verification
+deliver the archive from the cache with their existing network policies.
+
+Destinations must start with literal `$HOME/`. The backend resolves it
+against the Task or Verification user's guest home and installs only
+at a new directory beneath that home. Secret-file Claude stages artifacts in
+`/opt/agent-bootstrap-artifact-home`. Its Bash sandbox masks the private CLI
+home, so a symlink within that home would also be hidden. A command that
+looks for `$HOME/.quint` must set
+`HOME=/opt/agent-bootstrap-artifact-home` for that invocation. Supplemental
+layers live outside the repository workspace and do not enter its collected
+diff.

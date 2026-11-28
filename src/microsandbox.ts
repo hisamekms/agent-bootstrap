@@ -4,6 +4,7 @@ import {
   validateEnvironmentArchive,
 } from "./environments/archive.ts";
 import { environmentPath } from "./environments/bun.ts";
+import { prepareSandboxLayers } from "./environments/delivery.ts";
 import { readTar } from "./oci-image.ts";
 import {
   CLAUDE_MANAGED_PATH,
@@ -54,6 +55,7 @@ import {
   VERIFICATION_TAIL_LIMIT,
   VERIFICATION_TAIL_PATH,
   VERIFICATION_TIMEOUT_LIMIT_MS,
+  CLAUDE_ENVIRONMENT_SETUP,
   WORKER_MESSAGE_LIMIT,
   WORKER_MESSAGE_PATH,
   terminalEnvEntries,
@@ -205,6 +207,7 @@ export const MICROSANDBOX_LIMITS = {
 const COLLECT_GUEST = "/tmp/agent-bootstrap-collect.tar";
 const TREE_GUEST = "/tmp/agent-bootstrap-tree.tar";
 const ENVIRONMENT_GUEST = "/tmp/agent-bootstrap-environment.tar";
+const ENVIRONMENT_SETUP_GUEST = "/tmp/agent-bootstrap-environment.sh";
 
 // Pass literal operands to BusyBox tar. Use bounded batches so a wide
 // checkout cannot exceed the Linux argv limit.
@@ -333,7 +336,7 @@ type State = {
   interactive: boolean;
   verification: boolean;
   timedOut?: true;
-  environment?: { outputs: readonly string[]; path: string };
+  environment?: { outputs: readonly string[]; toolsPath: string; path: string };
   terminal?: { stop(): void; finished: Promise<{ exitCode: number | null }> };
   busy: boolean;
   closed: boolean;
@@ -1139,14 +1142,30 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     )
       invalid();
     let archive: Uint8Array | undefined;
+    let layers: ReturnType<typeof prepareSandboxLayers> | undefined;
     if (environment) {
       try {
-        archive = validateEnvironmentArchive(
-          environment.archive,
-          environment.outputs,
-          undefined,
-          environment.linkTargets,
+        layers = prepareSandboxLayers(
+          environment,
+          verification,
+          secretSocket
+            ? "claude-secret"
+            : spec.claude === true
+              ? "claude"
+              : "root",
         );
+        if (environment.outputs.length || !layers.staged.length)
+          archive = validateEnvironmentArchive(
+            environment.archive,
+            environment.outputs,
+            undefined,
+            environment.linkTargets,
+          );
+        else if (
+          environment.archive.byteLength ||
+          environment.linkTargets.length
+        )
+          invalid();
       } catch {
         throw new SandboxRuntimeError("env-build-failed");
       }
@@ -1305,6 +1324,31 @@ export class MicrosandboxRuntime implements SandboxRuntime {
           );
         }
       }
+      const layerFiles: string[] = [];
+      const layerDirectory = directory;
+      const stageLayerFile = async (
+        name: string,
+        content: string | Uint8Array,
+        guest: string,
+      ) => {
+        const path = join(layerDirectory, name);
+        await writeFile(path, content, { mode: 0o600, flag: "wx" });
+        layerFiles.push("--copy-file", `${path}:${guest}`);
+      };
+      if (layers?.staged.length) {
+        for (const [index, layer] of layers.staged.entries())
+          await stageLayerFile(`layer-${index}.tar`, layer.bytes, layer.guest);
+        const setup = layers.staged
+          .map(({ install }) => `{ ${install}; }`)
+          .join(" &&\n");
+        await stageLayerFile("layer-setup.sh", setup, ENVIRONMENT_SETUP_GUEST);
+        if (layers.claudeSetup)
+          await stageLayerFile(
+            "claude-layer-setup.sh",
+            layers.claudeSetup,
+            CLAUDE_ENVIRONMENT_SETUP,
+          );
+      }
       const current: State = {
         id: sandboxId,
         ...(bound
@@ -1319,6 +1363,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
           ? {
               environment: {
                 outputs: [...environment.outputs],
+                toolsPath: layers?.pathEntries.join(":") ?? "",
                 path: environment.pathEntries
                   .map((path) => "/workspace/" + path)
                   .join(":"),
@@ -1366,6 +1411,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         ...(stagedEnvironment
           ? ["--copy-file", `${stagedEnvironment}:${ENVIRONMENT_GUEST}`]
           : []),
+        ...layerFiles,
         profile.image,
       ];
       await this.#createBackend(
@@ -1388,6 +1434,9 @@ export class MicrosandboxRuntime implements SandboxRuntime {
             `tar -xf ${TREE_GUEST} -C /workspace && rm -f ${TREE_GUEST} && test -d /workspace/.git` +
               (stagedEnvironment
                 ? ` && tar -xf ${ENVIRONMENT_GUEST} -C /workspace && rm -f ${ENVIRONMENT_GUEST}`
+                : "") +
+              (layers?.staged.length
+                ? ` && /bin/sh -e ${ENVIRONMENT_SETUP_GUEST} && rm -f ${ENVIRONMENT_SETUP_GUEST}`
                 : ""),
           ],
           MICROSANDBOX_LIMITS.treeStepTimeoutMs,
@@ -1483,16 +1532,19 @@ export class MicrosandboxRuntime implements SandboxRuntime {
       )
     )
       invalid();
-    const argv = state.environment?.path
-      ? [
-          "/bin/sh",
-          "-ec",
-          'export AGENT_BOOTSTRAP_ENV_PATH="$1"; shift; export PATH="$PATH:/usr/local/bin:$AGENT_BOOTSTRAP_ENV_PATH"; exec "$@"',
-          "environment",
-          state.environment.path,
-          ...command.argv,
-        ]
-      : [...command.argv];
+    const environment = state.environment;
+    const argv =
+      environment && (environment.path || environment.toolsPath)
+        ? [
+            "/bin/sh",
+            "-ec",
+            'export AGENT_BOOTSTRAP_TOOL_PATH="$1" AGENT_BOOTSTRAP_ENV_PATH="$2"; shift 2; export PATH="/usr/local/bin:${AGENT_BOOTSTRAP_TOOL_PATH:+$AGENT_BOOTSTRAP_TOOL_PATH:}/usr/bin:/bin:/usr/sbin:/sbin${AGENT_BOOTSTRAP_ENV_PATH:+:$AGENT_BOOTSTRAP_ENV_PATH}"; exec "$@"',
+            "environment",
+            environment.toolsPath,
+            environment.path,
+            ...command.argv,
+          ]
+        : [...command.argv];
     state.busy = true;
     try {
       const result = await this.#execute(

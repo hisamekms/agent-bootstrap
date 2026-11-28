@@ -62,7 +62,7 @@ contain fixed outcome codes. Keep raw streams out of audit logs.
 
 ## Audit-required networking
 
-`createObservedHost` composes the runtime with writable SQLite v5 in
+`createObservedHost` composes the runtime with writable audit schema v9 in
 required mode. It opens a per-sandbox host gateway for invocations with a
 provider binding or mapped host service. Microsandbox 0.7.16 applies the
 pinned rule set for that gateway.

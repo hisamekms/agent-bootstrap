@@ -101,10 +101,10 @@ observability-disabled run, so there is no measured whole-run overhead.
 
 ## Compatibility
 
-- Audit databases at v1 through v4 can be opened and read. New audited
-  invocations require writable v5. Opening a valid v4 database for writing
-  upgrades it to v5 in one transaction. Draft v5 layouts fail the exact
-  schema check and are refused.
+- Audit databases at v1 through v9 can be opened for reading. New audited
+  invocations require writable v9. Opening a valid v4 through v8 database
+  for writing upgrades it to v9 in one transaction. Draft v5 layouts fail
+  the exact schema check and are refused.
 - The legacy three-argument `TrustedHost` constructor is for offline
   callers. Use the configured host for gateway-backed runs.
 - The direct host-port and provider network modes have been removed from the

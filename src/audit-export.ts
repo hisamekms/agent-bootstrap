@@ -265,6 +265,9 @@ function project(rows: AuditExportRecord[], watermark: AuditSequenceWatermark) {
             protocol: row.protocol,
             qtype: row.qtype,
             answerIps: row.answerIps,
+            ...(row.responseCode === undefined
+              ? {}
+              : { responseCode: row.responseCode }),
           };
           break;
         }

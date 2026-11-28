@@ -664,7 +664,7 @@ test("Coordinator session failures are audited in order and keep their codes", a
   assert.deepEqual(calls, ["create", "destroy"]);
 });
 
-test("a new audit database uses schema 8 and records provider egress", async (t) => {
+test("a new audit database uses schema 9 and records provider egress", (t) => {
   const filename = fixture(t);
   const audit = new SqliteAudit(filename);
   const id = randomUUID();
@@ -683,14 +683,7 @@ test("a new audit database uses schema 8 and records provider egress", async (t)
   const reopened = new SqliteAudit(filename, { readonly: true });
   t.after(() => reopened.close());
   assert.equal(reopened.read(id).at(-1)?.operation, "provider.egress");
-  const version = spawnSync(
-    "/usr/bin/sqlite3",
-    [filename, "PRAGMA user_version"],
-    {
-      encoding: "utf8",
-    },
-  );
-  if (version.status === 0) assert.equal(version.stdout.trim(), "8");
+  assert.equal(reopened.schemaVersion, 9);
 });
 
 const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
@@ -1716,6 +1709,7 @@ test("secret host screens guest network metadata before the gateway audit stores
             policyId: opened.policy.policyId,
             reasonCode: "dns-not-allowlisted",
             answerIps: [],
+            responseCode: "NXDOMAIN",
           }),
         );
         return {

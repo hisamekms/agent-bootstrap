@@ -2,19 +2,30 @@ import { DeclarationError } from "./declarations.ts";
 import { constants } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import { posix, join } from "node:path";
+import { MISE_RELEASE_SHA256 } from "../mise-tools.ts";
 import { readTar } from "../oci-image.ts";
 import type { AuditInput } from "../audit.ts";
 import { EnvironmentError, type EnvironmentStep } from "./adapter.ts";
 import {
   environmentArchiveLimit,
+  toolsArchiveLimit,
   validateEnvironmentArchive,
+  validateLayerArchive,
 } from "./archive.ts";
+
+import {
+  artifactDownloadPath,
+  miseResults,
+  prepareArtifactArchive,
+  shellQuote as quote,
+  toolsRoot,
+  type ProvisionerLayer,
+} from "./layers.ts";
 
 const minute = 60_000;
 const lockLimit = 16 * 1024 * 1024;
 const outputDirectory = "/tmp/environment-result";
 const guestHome = "/tmp/environment-home";
-const quote = (value: string) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
 
 function execArgs(name: string, script: string, timeout: number) {
   return [
@@ -31,7 +42,7 @@ function execArgs(name: string, script: string, timeout: number) {
   ];
 }
 
-async function readOutput(path: string, limit: number) {
+export async function readOutput(path: string, limit: number) {
   if (!(await lstat(path)).isFile()) throw new EnvironmentError();
   const file = await open(
     path,
@@ -41,14 +52,53 @@ async function readOutput(path: string, limit: number) {
     const info = await file.stat();
     if (!info.isFile() || info.size > limit) throw new EnvironmentError();
     const bytes = Buffer.alloc(info.size);
-    const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
-    if (bytesRead !== bytes.length || (await file.stat()).size !== bytes.length)
-      throw new EnvironmentError();
+    for (let offset = 0; offset < bytes.length;) {
+      const { bytesRead } = await file.read(
+        bytes,
+        offset,
+        bytes.length - offset,
+        offset,
+      );
+      if (!bytesRead) throw new EnvironmentError();
+      offset += bytesRead;
+    }
+    if ((await file.stat()).size !== bytes.length) throw new EnvironmentError();
     return bytes;
   } finally {
     await file.close();
   }
 }
+
+type WriteAudit = (event: Omit<AuditInput, "invocationId" | "role">) => void;
+type Run = (args: string[], timeout: number) => Promise<string>;
+
+function auditedGuest(write: WriteAudit, run: Run) {
+  return async (
+    operation: "sandbox.exec" | "sandbox.collect",
+    args: string[],
+    timeout: number,
+  ) => {
+    write({ kind: "operation.requested", operation });
+    write({ kind: "operation.allowed", operation });
+    let outcome: "ok" | "failed" = "failed";
+    try {
+      const output = await run(args, timeout);
+      outcome = "ok";
+      return output;
+    } finally {
+      write({ kind: "operation.finished", operation, outcome });
+    }
+  };
+}
+const asGuest = (script: string) => `cd /tmp/environment-work
+exec su -s /bin/sh nobody -c ${quote(`export HOME=${guestHome}
+${script}`)}`;
+// Open the response as root in a private directory and set a hard
+// file-size limit before dropping privileges for the producer.
+const capture = (script: string, file: string, limit: number) =>
+  `umask 077
+ulimit -f ${limit / 512}
+${asGuest(script)} > ${outputDirectory}/${file}`;
 
 interface GuestOutput {
   archive?: Uint8Array;
@@ -71,22 +121,7 @@ export async function runProvisionerGuest(
   const result: GuestOutput = {};
   const response = join(staging, "outputs.tar");
   const responseLock = join(staging, "bun.lock");
-  const audited = async (
-    operation: "sandbox.exec" | "sandbox.collect",
-    args: string[],
-    timeout: number,
-  ) => {
-    write({ kind: "operation.requested", operation });
-    write({ kind: "operation.allowed", operation });
-    let outcome: "ok" | "failed" = "failed";
-    try {
-      const output = await run(args, timeout);
-      outcome = "ok";
-      return output;
-    } finally {
-      write({ kind: "operation.finished", operation, outcome });
-    }
-  };
+  const audited = auditedGuest(write, run);
   const outputs = roots.map(quote).join(" ");
   const manifests = declarations.map(quote).join(" ");
   const parents = [...new Set(declarations.map((path) => posix.dirname(path)))]
@@ -130,15 +165,6 @@ export async function runProvisionerGuest(
   ].join("\n");
   await audited("sandbox.exec", execArgs(name, setup, minute), minute * 2);
   const command = step.argv.map(quote).join(" ");
-  const asGuest = (script: string) => `cd /tmp/environment-work
-exec su -s /bin/sh nobody -c ${quote(`export HOME=${guestHome}
-${script}`)}`;
-  // Open the response as root in a private directory and set a hard
-  // file-size limit before dropping privileges for the producer.
-  const capture = (script: string, file: string, limit: number) =>
-    `umask 077
-ulimit -f ${limit / 512}
-${asGuest(script)} > ${outputDirectory}/${file}`;
   packagePhase(true);
   try {
     const commandOutput = await audited(
@@ -234,4 +260,63 @@ if [ -f bun.lock ]; then cat bun.lock; fi`,
     }
   }
   return result;
+}
+
+export async function runLayerGuest(
+  name: string,
+  layer: ProvisionerLayer,
+  step: EnvironmentStep,
+  staging: string,
+  write: WriteAudit,
+  run: Run,
+  packagePhase: (active: boolean) => void,
+) {
+  const audited = auditedGuest(write, run);
+  const exec = (script: string, timeout = minute) =>
+    audited("sandbox.exec", execArgs(name, script, timeout), timeout + minute);
+  await exec(
+    [
+      "mkdir -m 0755 /tmp/environment-work",
+      `mkdir -m 0700 ${outputDirectory} ${guestHome}`,
+      `chown nobody ${guestHome}`,
+      "chown root /tmp/environment-input",
+      "chmod 0700 /tmp/environment-input",
+      ...(layer.kind === "mise"
+        ? [
+            "mkdir -m 0755 /tmp/environment-release",
+            `printf '%s  %s\\n' ${quote(MISE_RELEASE_SHA256)} /tmp/environment-input/mise.tar.gz | sha256sum -c -`,
+            "tar -xOzf /tmp/environment-input/mise.tar.gz mise/bin/mise > /tmp/environment-release/mise",
+            "chmod 0755 /tmp/environment-release/mise",
+            `mkdir -m 0755 /tmp/environment-work/${toolsRoot}`,
+            `chown nobody /tmp/environment-work/${toolsRoot}`,
+          ]
+        : []),
+    ].join("\n"),
+  );
+  packagePhase(true);
+  try {
+    await exec(asGuest(`exec ${step.argv.map(quote).join(" ")}`), 10 * minute);
+  } finally {
+    packagePhase(false);
+  }
+  await exec(
+    capture(
+      layer.kind === "mise"
+        ? `tar -cf - -- ${toolsRoot}`
+        : `cat ${artifactDownloadPath}`,
+      "layer-output",
+      toolsArchiveLimit,
+    ),
+  );
+  const output = join(staging, "layer-output");
+  await audited(
+    "sandbox.collect",
+    ["copy", `${name}:${outputDirectory}/layer-output`, output],
+    minute,
+  );
+  const bytes = await readOutput(output, toolsArchiveLimit);
+  if (layer.kind === "artifact")
+    return { archive: prepareArtifactArchive(bytes, layer.artifact) };
+  const archive = validateLayerArchive(bytes, toolsRoot);
+  return { archive, tools: miseResults(archive, layer) };
 }

@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, mkdtemp, open, rm } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { SqliteAudit, type AuditInput, type NetworkEvent } from "../audit.ts";
 import { environmentDestination } from "../config/layers.ts";
 import { EgressGateway, type EgressGatewayOptions } from "../egress-gateway.ts";
 import { EgressPolicy } from "../egress-policy.ts";
 import { withBuildSandbox } from "../image-build-sandbox.ts";
+import { MISE_RELEASE_SHA256 } from "../mise-tools.ts";
 import { publishPrivateFile } from "../private-journal.ts";
 import type { ProfileLockEntry } from "../profile-lock.ts";
 import type { HostGateway } from "../trusted-host.ts";
@@ -23,8 +24,18 @@ import {
   type EnvironmentEvidence,
   type EnvironmentEvent,
 } from "./events.ts";
-import { runProvisionerGuest } from "./provisioner-guest.ts";
+import {
+  readOutput,
+  runLayerGuest,
+  runProvisionerGuest,
+} from "./provisioner-guest.ts";
 import { diffPackages, parseBunLock, summarizePackageDiff } from "./lock.ts";
+import {
+  MISE_STAGE_PATH,
+  sha256,
+  type ProvisionerLayer,
+  type planEnvironment,
+} from "./layers.ts";
 import type { EnvironmentManifest, EnvironmentStore } from "./store.ts";
 
 /** Package managers open many connections at once (Bun up to 16 here, see
@@ -49,12 +60,14 @@ interface ProvisionerInput {
   readonly names?: readonly string[];
   readonly allowMajor?: boolean;
   readonly allow: readonly string[];
+  readonly layer?: ProvisionerLayer;
 }
 
 export interface ProvisionerHost {
   readonly invocationId?: string;
   readonly env: NodeJS.ProcessEnv;
   readonly store: EnvironmentStore;
+  readonly bootstrapRoot?: string;
   readonly run: ProvisionerCommand;
   readonly signal?: AbortSignal;
   readonly openGateway?: (
@@ -63,9 +76,15 @@ export interface ProvisionerHost {
   readonly openAudit?: (path: string) => SqliteAudit;
 }
 
-export function provisionerPolicy(allow: readonly string[]) {
+export function provisionerPolicy(
+  allow: readonly string[],
+  layer?: ProvisionerLayer,
+) {
   return new EgressPolicy({
-    allow: [...bunAdapter.defaultEgress, ...allow.map(environmentDestination)],
+    allow: [
+      ...(layer?.adapter ?? bunAdapter).defaultEgress,
+      ...(layer?.kind === "artifact" ? [] : allow.map(environmentDestination)),
+    ],
   });
 }
 
@@ -80,6 +99,7 @@ function checkInput(input: ProvisionerInput) {
           "names",
           "allowMajor",
           "allow",
+          "layer",
         ].includes(String(key)),
     ) ||
     Reflect.ownKeys(input.profile).some(
@@ -141,17 +161,26 @@ class CommandFailure extends EnvironmentError {
 }
 
 async function prepareProvisioner(
-  { tree, profile, operation, names, allowMajor, allow }: ProvisionerInput,
+  {
+    tree,
+    profile,
+    operation,
+    names,
+    allowMajor,
+    allow,
+    layer,
+  }: ProvisionerInput,
   { store, openAudit }: ProvisionerHost,
 ) {
   try {
-    const policy = provisionerPolicy(allow);
+    const policy = provisionerPolicy(allow, layer);
+    const adapter = layer?.adapter ?? bunAdapter;
     const identity = await identifyEnvironment(
       tree,
       profile.image.slice(-64),
-      bunAdapter,
+      adapter,
     );
-    const step = bunAdapter.command(
+    const step = adapter.command(
       operation,
       identity.lock !== undefined,
       names,
@@ -186,7 +215,7 @@ export async function provisionEnvironment(
   host: ProvisionerHost,
 ) {
   checkInput(input);
-  const { tree, profile, operation } = input;
+  const { tree, profile, operation, layer } = input;
   const { env, store, signal } = host;
   if (signal?.aborted) throw new EnvironmentError();
   const { policy, identity, step, audit } = await prepareProvisioner(
@@ -215,6 +244,7 @@ export async function provisionEnvironment(
   let release: (() => void) | undefined;
   let staging: string | undefined;
   let archive: Uint8Array | undefined;
+  let tools: Readonly<Record<string, string>> | undefined;
   let declarations: ReadonlyMap<string, Uint8Array> | undefined;
   const changedPaths: string[] = [];
   let afterLock: Uint8Array | undefined;
@@ -250,23 +280,31 @@ export async function provisionEnvironment(
     });
     try {
       signal?.throwIfAborted();
-      const before = lock ? parseBunLock(lock) : [];
+      const before = lock && !layer ? parseBunLock(lock) : [];
       packages = cache?.packages ?? before;
       previousPackages =
         operation === "build"
-          ? ((cache ?? store.list()[0])?.packages ?? before)
+          ? ((
+              cache ??
+              store
+                .list()
+                .find(
+                  (entry) => entry.adapter === (layer?.adapter.name ?? "bun"),
+                )
+            )?.packages ?? before)
           : before;
       manifest = cache;
       if (!cache) {
         if (
-          !tree.paths.includes("package.json") ||
-          layout.outputs.some(
-            (output) =>
-              !environmentPath(output) ||
-              tree.paths.some(
-                (path) => path === output || path.startsWith(`${output}/`),
-              ),
-          )
+          !layer &&
+          (!tree.paths.includes("package.json") ||
+            layout.outputs.some(
+              (output) =>
+                !environmentPath(output) ||
+                tree.paths.some(
+                  (path) => path === output || path.startsWith(`${output}/`),
+                ),
+            ))
         )
           throw new EnvironmentError();
         const runDirectory = await mkdtemp(
@@ -276,7 +314,20 @@ export async function provisionEnvironment(
         const source = join(runDirectory, "input");
         if (source.includes(":")) throw new EnvironmentError();
         await mkdir(source, { mode: 0o700 });
-        await tree.pack(join(source, "tree.tar"));
+        if (!layer) await tree.pack(join(source, "tree.tar"));
+        if (layer?.kind === "mise") {
+          if (!host.bootstrapRoot) throw new EnvironmentError();
+          const release = await readOutput(
+            join(host.bootstrapRoot, MISE_STAGE_PATH),
+            128 * 1024 * 1024,
+          );
+          if (sha256(release) !== MISE_RELEASE_SHA256)
+            throw new EnvironmentError();
+          await writeFile(join(source, "mise.tar.gz"), release, {
+            mode: 0o600,
+            flag: "wx",
+          });
+        }
         let packageCommand = false;
         await withBuildSandbox({
           profile: "bun",
@@ -310,15 +361,32 @@ export async function provisionEnvironment(
                 /\b(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|FailedToDownload|ConnectionRefused|ConnectionClosed)\b|failed to (?:download|resolve)/i.test(
                   diagnostic,
                 ) ||
-                  /error: (?:GET|POST) .* - (?:401|403|404|429|5\d\d)\b/.test(
+                  /Artifact download failed|error: (?:GET|POST) .* - (?:401|403|404|429|5\d\d)\b/.test(
                     diagnostic,
                   ),
-                /lockfile had changes|frozen lockfile/i.test(diagnostic),
+                /lockfile had changes|frozen lockfile|^Java archive checksum mismatch$/im.test(
+                  diagnostic,
+                ),
               );
             }
             return result.stdout;
           },
           async use(name, run) {
+            const phase = (active: boolean) => {
+              packageCommand = active;
+            };
+            if (layer) {
+              ({ archive, tools } = await runLayerGuest(
+                name,
+                layer,
+                step,
+                runDirectory,
+                write,
+                run,
+                phase,
+              ));
+              return;
+            }
             ({
               archive,
               lock: afterLock,
@@ -335,9 +403,7 @@ export async function provisionEnvironment(
                 : [],
               write,
               run,
-              (active) => {
-                packageCommand = active;
-              },
+              phase,
             ));
           },
         });
@@ -375,7 +441,9 @@ export async function provisionEnvironment(
         manifest = await store.publish(
           {
             key,
-            adapter: bunAdapter.name,
+            adapter: layer?.adapter.name ?? bunAdapter.name,
+            ...(layer && { archiveSha256: sha256(archive) }),
+            ...(tools && { tools }),
             profileDigest,
             createdAt: new Date().toISOString(),
             size: archive.byteLength,
@@ -451,4 +519,81 @@ export async function provisionEnvironment(
       audit.close();
     }
   }
+}
+
+type LayerBuildRecord = {
+  invocationId: string;
+  key: string;
+  operation: "build";
+  cacheHit: boolean;
+} & (
+  | { kind: "environment.started" }
+  | {
+      kind: "environment.finished";
+      durationMs: number;
+      size: number;
+      failure?: EnvironmentError["code"];
+    }
+);
+
+export async function buildEnvironmentPlan(
+  plan: Awaited<ReturnType<typeof planEnvironment>>,
+  input: Pick<ProvisionerInput, "tree" | "profile" | "allow">,
+  host: ProvisionerHost,
+  recordLayer?: (event: LayerBuildRecord) => void,
+) {
+  let cacheHit = true;
+  let size = 0;
+  let warning: Awaited<ReturnType<typeof provisionEnvironment>>["warning"];
+  const build = async (key: string, layer?: ProvisionerLayer) => {
+    const invocationId = recordLayer ? randomUUID() : host.invocationId;
+    const evidence = recordLayer
+      ? {
+          invocationId: invocationId!,
+          key,
+          operation: "build" as const,
+          cacheHit: !!host.store.get(key),
+        }
+      : undefined;
+    const started = performance.now();
+    if (evidence) recordLayer!({ ...evidence, kind: "environment.started" });
+    let result;
+    try {
+      result = await provisionEnvironment(
+        {
+          ...input,
+          operation: "build",
+          ...(layer && { layer }),
+        },
+        invocationId ? { ...host, invocationId } : host,
+      );
+      if (result.key !== key || !result.manifest) throw new EnvironmentError();
+    } catch (error) {
+      if (evidence)
+        recordLayer!({
+          ...evidence,
+          kind: "environment.finished",
+          durationMs: Math.round(performance.now() - started),
+          size: 0,
+          failure:
+            error instanceof EnvironmentError ? error.code : "env-build-failed",
+        });
+      throw error;
+    }
+    if (evidence)
+      recordLayer!({
+        ...evidence,
+        kind: "environment.finished",
+        durationMs: result.durationMs,
+        cacheHit: result.cacheHit,
+        size: result.size,
+      });
+    cacheHit &&= result.cacheHit;
+    size += result.size;
+    warning ??= result.warning;
+  };
+  if (plan.bun) await build(plan.bun.key);
+  for (const { layer, identity } of plan.layers)
+    await build(identity.key, layer);
+  return { key: plan.key, cacheHit, size, ...(warning && { warning }) };
 }

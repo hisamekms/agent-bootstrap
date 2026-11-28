@@ -190,12 +190,26 @@ export interface SandboxMount {
   readonly readOnly: boolean;
 }
 
-/** Host-validated packages layer for a repository workspace. */
+export type SandboxEnvironmentLayer =
+  | {
+      readonly kind: "mise";
+      readonly archive: Uint8Array;
+      readonly javaVersion: string;
+    }
+  | {
+      readonly kind: "artifact";
+      readonly archive: Uint8Array;
+      readonly dest: string;
+    };
+
+/** Host-validated packages and supplemental layers for a repository workspace. */
 export interface SandboxEnvironment {
   readonly archive: Uint8Array;
   readonly outputs: readonly string[];
   readonly linkTargets: readonly string[];
   readonly pathEntries: readonly string[];
+  readonly layers?: readonly SandboxEnvironmentLayer[];
+  readonly artifactHome?: "root";
 }
 
 export interface SandboxSpec {
@@ -293,6 +307,8 @@ export type CollectSpec =
   | { readonly tree: true }
   | { readonly verificationTail: true };
 
+export const CLAUDE_ENVIRONMENT_SETUP =
+  "/tmp/agent-bootstrap-claude-environment.sh";
 export const WORKER_MESSAGE_PATH = "/tmp/agent-bootstrap/commit-message";
 export const WORKER_MESSAGE_LIMIT = 4096;
 export const VERIFICATION_TIMEOUT_LIMIT_MS = 3_600_000;

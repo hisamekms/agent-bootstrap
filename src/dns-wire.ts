@@ -28,15 +28,16 @@ export interface DnsQuestion {
   readonly edns?: true;
 }
 
+const RESPONSE_CODES = { NOERROR: 0, SERVFAIL: 2, NXDOMAIN: 3, REFUSED: 5 };
+export type DnsResponseCode = keyof typeof RESPONSE_CODES;
+
 export type DnsResponse =
-  | { readonly code: "NXDOMAIN" | "REFUSED" | "SERVFAIL" }
+  | { readonly code: Exclude<DnsResponseCode, "NOERROR"> }
   | {
       readonly code: "NOERROR";
       readonly addresses: readonly string[];
       readonly ttl: number;
     };
-
-const RESPONSE_CODES = { NOERROR: 0, SERVFAIL: 2, NXDOMAIN: 3, REFUSED: 5 };
 
 function viewOf(bytes: Uint8Array): DataView {
   return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);

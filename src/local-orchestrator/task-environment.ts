@@ -19,15 +19,18 @@ import {
   checkEnvironmentTree,
   validateEnvironmentArchive,
 } from "../environments/archive.ts";
+import { allowsEmptyLock, bunAdapter } from "../environments/bun.ts";
 import {
-  allowsEmptyLock,
-  bunAdapter,
-  hasBunLayout,
-} from "../environments/bun.ts";
-import {
+  buildEnvironmentPlan,
   provisionEnvironment,
   type ProvisionerHost,
 } from "../environments/provisioner.ts";
+import { planEnvironment, sha256 } from "../environments/layers.ts";
+import type { EnvironmentLayers } from "../environments/layer-config.ts";
+import type {
+  SandboxEnvironment,
+  SandboxEnvironmentLayer,
+} from "../sandbox-runtime.ts";
 import {
   GitIntegrationError,
   LocalGitIntegration,
@@ -47,11 +50,32 @@ export type TaskEnvironmentOptions = {
   readonly profile: ProfileLockEntry | undefined;
   readonly autoBuild?: boolean;
   readonly allow: readonly string[];
+  readonly layers?: EnvironmentLayers;
   readonly host: ProvisionerHost;
   readonly requireAudit: (executionId: string) => void;
 };
 
-/** Read the candidate cache entry selected by Verification without provisioning it. */
+function environmentDigest(
+  workspace: string | null,
+  layers: readonly (readonly [string, string, string])[],
+) {
+  return layers.length
+    ? sha256(JSON.stringify([workspace, layers]))
+    : workspace;
+}
+
+export function deliveredEnvironmentDigest(environment: SandboxEnvironment) {
+  return environmentDigest(
+    environment.outputs.length ? sha256(environment.archive) : null,
+    (environment.layers ?? []).map((layer) =>
+      layer.kind === "mise"
+        ? ["mise", layer.javaVersion, sha256(layer.archive)]
+        : ["artifact", layer.dest, sha256(layer.archive)],
+    ),
+  );
+}
+
+/** Read the candidate cache entries selected by Verification without provisioning them. */
 export async function hostCheckArchiveDigest(
   options: TaskEnvironmentOptions | undefined,
   repository: string,
@@ -60,14 +84,37 @@ export async function hostCheckArchiveDigest(
 ): Promise<string | null> {
   if (!options || verificationProfile !== "bun") return null;
   const tree = await LocalGitIntegration.committedTree(repository, candidate);
-  if (!hasBunLayout(tree)) return null;
+  if (
+    !tree.paths.includes("package.json") &&
+    !options.layers?.mise &&
+    !options.layers?.artifacts?.length
+  )
+    return null;
   if (!options.profile) throw new EnvironmentError("env-missing");
-  const { key } = await identifyEnvironment(
+  const plan = await planEnvironment(
     tree,
     options.profile.image.slice(-64),
-    bunAdapter,
+    options.layers,
   );
-  return options.host.store.archiveDigest(key);
+  const { store } = options.host;
+  const workspace =
+    plan.bun && tree.paths.includes("package.json")
+      ? store.archiveDigest(plan.bun.key)
+      : null;
+  return environmentDigest(
+    workspace,
+    plan.layers.map(({ layer, identity }) => {
+      if (layer.kind === "artifact")
+        return [
+          "artifact",
+          layer.artifact.dest,
+          store.archiveDigest(identity.key),
+        ];
+      const java = store.get(identity.key)?.tools?.java;
+      if (!java) throw new EnvironmentError("env-missing");
+      return ["mise", java, store.archiveDigest(identity.key)];
+    }),
+  );
 }
 
 async function withBuildSlot<T>(host: ProvisionerHost, run: () => Promise<T>) {
@@ -108,34 +155,51 @@ export function taskEnvironment(
     const started = performance.now();
     let key: string | undefined;
     let cacheHit = false;
-    let release: (() => void) | undefined;
+    const holds: (() => void)[] = [];
+    const release = () => {
+      for (const drop of holds.splice(0)) drop();
+    };
     let recordedStart = false;
     try {
       if (profile !== "bun" || !options.profile) throw new EnvironmentError();
       const tree = await LocalGitIntegration.committedTree(repository, commit);
-      const identity = await identifyEnvironment(
+      const plan = await planEnvironment(
         tree,
         options.profile.image.slice(-64),
-        bunAdapter,
+        options.layers,
       );
-      key = identity.key;
-      const { outputs, linkTargets, pathEntries } = identity.layout;
+      key = plan.key;
+      const { outputs, linkTargets, pathEntries } = plan.bun?.layout ?? {
+        outputs: [],
+        linkTargets: [],
+        pathEntries: [],
+      };
       const checkTree = () =>
         checkEnvironmentTree(
           outputs,
           tree.paths.map((path) => ({ path, directory: false })),
         );
+      const identities = [
+        ...(plan.bun ? [plan.bun] : []),
+        ...plan.layers.map(({ identity }) => identity),
+      ];
       const holdCached = () => {
-        if (!host.store.get(identity.key)) return;
-        try {
-          release = host.store.hold(identity.key);
-          cacheHit = true;
-        } catch (error) {
-          // Pruning can remove the entry between the lookup and the hold.
-          if (host.store.get(identity.key)) throw error;
+        for (const { key } of identities) {
+          if (!host.store.get(key)) {
+            release();
+            return false;
+          }
+          try {
+            holds.push(host.store.hold(key));
+          } catch (error) {
+            release();
+            if (host.store.get(key)) throw error;
+            return false;
+          }
         }
+        return true;
       };
-      holdCached();
+      cacheHit = holdCached();
       journal.recordTaskEnvironment(executionId, {
         kind: "environment.started",
         invocationId,
@@ -148,32 +212,47 @@ export function taskEnvironment(
           throw new EnvironmentError("env-missing");
         checkTree();
         await withBuildSlot(host, async () => {
-          holdCached();
+          cacheHit = holdCached();
           if (!cacheHit) {
             options.requireAudit(executionId);
-            const result = await provisionEnvironment(
-              {
-                tree,
-                profile: options.profile!,
-                operation: "build",
-                allow: options.allow,
-              },
-              { ...host, invocationId },
+            const result = await buildEnvironmentPlan(
+              plan,
+              { tree, profile: options.profile!, allow: options.allow },
+              plan.layers.length ? host : { ...host, invocationId },
+              plan.layers.length
+                ? (event) => journal.recordTaskEnvironment(executionId, event)
+                : undefined,
             );
-            if (result.key !== identity.key || !result.manifest)
-              throw new EnvironmentError();
             cacheHit = result.cacheHit;
-            release = host.store.hold(identity.key);
+            if (!holdCached()) throw new EnvironmentError("env-missing");
           }
         });
       }
-      release ??= host.store.hold(key);
-      const archive = validateEnvironmentArchive(
-        host.store.readArchive(key),
-        outputs,
-        undefined,
-        linkTargets,
-      );
+      const archive = plan.bun
+        ? validateEnvironmentArchive(
+            host.store.readArchive(plan.bun.key),
+            outputs,
+            undefined,
+            linkTargets,
+          )
+        : new Uint8Array();
+      let size = archive.byteLength;
+      const layers: SandboxEnvironmentLayer[] = [];
+      for (const { layer, identity } of plan.layers) {
+        const manifest = host.store.get(identity.key);
+        if (!manifest || (size += manifest.size) > 1024 * 1024 * 1024)
+          throw new EnvironmentError();
+        const bytes = host.store.readArchive(identity.key);
+        layers.push(
+          layer.kind === "mise"
+            ? {
+                kind: "mise",
+                archive: bytes,
+                javaVersion: manifest.tools!.java!,
+              }
+            : { kind: "artifact", archive: bytes, dest: layer.artifact.dest },
+        );
+      }
       checkTree();
       options.requireAudit(executionId);
       journal.recordTaskEnvironment(executionId, {
@@ -182,14 +261,20 @@ export function taskEnvironment(
         key,
         cacheHit,
         durationMs: Math.round(performance.now() - started),
-        size: archive.byteLength,
+        size,
       });
       return {
-        environment: { archive, outputs, linkTargets, pathEntries },
+        environment: {
+          archive,
+          outputs,
+          linkTargets,
+          pathEntries,
+          ...(layers.length && { layers }),
+        },
         release,
       };
     } catch (error) {
-      release?.();
+      release();
       const failure =
         error instanceof EnvironmentError ? error.code : "env-build-failed";
       if (!recordedStart)
@@ -502,7 +587,24 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
             identifyEnvironment(candidate, profileDigest, bunAdapter),
             identifyEnvironment(source, profileDigest, bunAdapter),
           ]);
-          if (next.key === previous.key) return { candidate: pin.candidate };
+          if (next.key === previous.key) {
+            if (verificationProfile !== "bun") {
+              const [oldPlan, newPlan] = await Promise.all([
+                planEnvironment(source, profileDigest, envOptions.layers),
+                planEnvironment(candidate, profileDigest, envOptions.layers),
+              ]);
+              if (oldPlan.key !== newPlan.key && newPlan.layers.length) {
+                const held = await environment({
+                  role: "Verification",
+                  profile: "bun",
+                  commit: pin.candidate,
+                  executionId: id,
+                });
+                held.release();
+              }
+            }
+            return { candidate: pin.candidate };
+          }
           if (
             next.lock ||
             (await allowsEmptyLock(candidate, next.layout.keyFiles.length))

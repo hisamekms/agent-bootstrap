@@ -41,7 +41,10 @@ function fixture(t: TestContext): string {
   return join(directory, "audit.sqlite");
 }
 
-function legacy(filename: string, version: 1 | 2 | 3 | 4 | 5 | 6 | 7): void {
+function legacy(
+  filename: string,
+  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8,
+): void {
   const db = new Database(filename, { create: true });
   try {
     db.exec("PRAGMA journal_mode=WAL");
@@ -128,6 +131,7 @@ const dns = {
   reasonCode: "allowlisted-host",
   policyId: digest,
   answerIps: ["2001:db8::1"],
+  responseCode: "NOERROR",
 } as const satisfies DnsQueryInput;
 const claim = {
   taskId: randomUUID(),
@@ -148,11 +152,11 @@ function v5Appends(audit: SqliteAudit): (() => void)[] {
   ];
 }
 
-test("fresh v8 stores and reopens every kind of evidence", (t) => {
+test("fresh v9 stores and reopens every kind of evidence", (t) => {
   const filename = fixture(t);
   const audit = new SqliteAudit(filename);
   t.after(() => audit.close());
-  assert.equal(audit.schemaVersion, 8);
+  assert.equal(audit.schemaVersion, 9);
   assert.equal(audit.isV5Writable, true);
   audit.append(started);
   audit.claimRequest(claim);
@@ -160,7 +164,13 @@ test("fresh v8 stores and reopens every kind of evidence", (t) => {
   audit.close();
 
   withDb(filename, (db) => {
-    assert.equal(db.query("PRAGMA user_version").get()?.user_version, 8);
+    assert.equal(db.query("PRAGMA user_version").get()?.user_version, 9);
+    assert.equal(
+      db
+        .query("SELECT response_code FROM network_events WHERE phase = 'dns'")
+        .get()?.response_code,
+      dns.responseCode,
+    );
     assert.equal(db.query("PRAGMA journal_mode").get()?.journal_mode, "wal");
     assert.equal(db.query("PRAGMA quick_check").get()?.quick_check, "ok");
   });
@@ -211,6 +221,50 @@ test("fresh v8 stores and reopens every kind of evidence", (t) => {
     Object.values(reader.readExecution(randomUUID())).every(
       (rows) => rows.length === 0,
     ),
+  );
+});
+
+test("v8 DNS rows keep their history when v9 starts recording response codes", (t) => {
+  const filename = fixture(t);
+  legacy(filename, 8);
+  withDb(filename, (db) => {
+    db.query(
+      `
+      INSERT INTO network_events
+        (recorded_at, invocation_id, sandbox_id, flow_id, phase, protocol,
+          hostname, decision, policy_id, reason_code, qtype, answer_ips)
+      VALUES (?, ?, ?, ?, 'dns', 'udp', ?, 'allow', ?, 'allowlisted-host', 28, '[]')
+    `,
+    ).run(
+      new Date().toISOString(),
+      invocationId,
+      sandboxId,
+      dns.queryId,
+      dns.qname,
+      digest,
+    );
+  });
+  const audit = new SqliteAudit(filename);
+  t.after(() => audit.close());
+  audit.appendDnsQuery({
+    ...dns,
+    queryId: randomUUID(),
+    answerIps: [],
+    responseCode: "NOERROR",
+  });
+  audit.close();
+  const reader = new SqliteAudit(filename, { readonly: true });
+  t.after(() => reader.close());
+  assert.deepEqual(
+    reader
+      .readExecution(invocationId)
+      .networkEvents.map((row) =>
+        row.phase === "dns" ? [row.answerIps, row.responseCode] : row.phase,
+      ),
+    [
+      [[], undefined],
+      [[], "NOERROR"],
+    ],
   );
 });
 
@@ -288,7 +342,7 @@ test("read-only v4 is preserved and write-open upgrades without changing existin
 
   const writer = new SqliteAudit(filename);
   t.after(() => writer.close());
-  assert.equal(writer.schemaVersion, 8);
+  assert.equal(writer.schemaVersion, 9);
   assert.deepEqual(writer.readExecution(invocationId), expected);
   assert.equal(writer.claimRequest(claim).replayed, true);
   writer.appendExecutionContext(context);
@@ -626,7 +680,7 @@ test("v5 upgrade preserves existing history, the sequence watermark and append-o
 
   const audit = new SqliteAudit(filename);
   t.after(() => audit.close());
-  assert.equal(audit.schemaVersion, 8);
+  assert.equal(audit.schemaVersion, 9);
   assert.deepEqual(audit.readSince({}), oldRows);
   audit.append({
     invocationId,
@@ -692,7 +746,7 @@ test("v6 upgrade preserves Concierge detail and accepts Bun profile evidence", (
 
   const audit = new SqliteAudit(filename);
   t.after(() => audit.close());
-  assert.equal(audit.schemaVersion, 8);
+  assert.equal(audit.schemaVersion, 9);
   audit.append({
     invocationId,
     kind: "operation.requested",
@@ -719,7 +773,7 @@ test("audit v7 migration preserves evidence and adds Provisioner events", (t) =>
   });
   const audit = new SqliteAudit(filename);
   t.after(() => audit.close());
-  assert.equal(audit.schemaVersion, 8);
+  assert.equal(audit.schemaVersion, 9);
   audit.append({
     invocationId,
     role: "Provisioner",

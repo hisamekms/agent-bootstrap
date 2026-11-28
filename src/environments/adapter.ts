@@ -66,6 +66,7 @@ export interface EnvironmentStep {
 export interface EnvironmentAdapter {
   readonly name: string;
   readonly recipeVersion: number;
+  readonly keyInputs?: readonly string[];
   readonly lockPath: string;
   readonly defaultEgress: readonly HostPort[];
   layout(tree: EnvironmentTree): Promise<EnvironmentLayout>;
@@ -90,6 +91,7 @@ export async function identifyEnvironment(
   hash.update(
     JSON.stringify([profileDigest, adapter.name, adapter.recipeVersion]),
   );
+  if (adapter.keyInputs) hash.update(JSON.stringify(adapter.keyInputs));
   let lock: Uint8Array | undefined;
   for (const path of [...new Set(layout.keyFiles)].sort()) {
     const bytes = await tree.read(path);
