@@ -184,7 +184,10 @@ if (args[0] === '--version') {
   else if (command[0] === '/usr/local/bin/bun' || command[3] === 'environment') { /* capture only */ }
   else if (command[0] === '/bin/sh' && String(command[2]).includes('tar -cf')) { if (mode === 'pack-fail') process.exitCode = 1; }
   else if (command[0] === '/bin/sh' && String(command[2]).includes('for file in "$p.full" "$p";')) {
-    if (mode !== 'verification-timeout-tail') fail();
+    if (mode === 'verification-timeout-tail-stalled') {
+      if (String(command[2]).includes('mode=excerpt;')) await new Promise(resolve => setTimeout(resolve, 30000));
+      else if (!String(command[2]).includes('mode=plain;')) fail();
+    } else if (mode !== 'verification-timeout-tail') fail();
     process.stdout.write(Buffer.alloc(${VERIFICATION_TAIL_LIMIT}, 't'));
   }
   else if (command[0] === '/bin/sh' && (String(command[2]).includes('p=/tmp/agent-bootstrap/commit-message;') || String(command[2]).includes('p=${VERIFICATION_TAIL_PATH};'))) {
@@ -701,9 +704,49 @@ test("Verification timeout leaves only the fixed tail collection available befor
     Buffer.concat([Buffer.from("discard"), lastBytes]),
   );
   await writeFile(tail, "finished tail");
-  assert.deepEqual(readTail(), lastBytes);
+  assert.deepEqual(
+    readTail(),
+    Buffer.concat([Buffer.from("\0T"), lastBytes.subarray(2)]),
+  );
+  await writeFile(
+    `${tail}.full`,
+    `setup\nError: timeout context\n${"pending work\n".repeat(1700)}still running\n`,
+  );
+  const excerpt = readTail();
+  assert.ok(excerpt.byteLength <= VERIFICATION_TAIL_LIMIT);
+  assert.match(
+    text(excerpt),
+    /^\0E== failure excerpt ==\nsetup\nError: timeout context\n/,
+  );
+  assert.match(
+    text(excerpt),
+    /== tail ==\npending work\n[\s\S]*still running\n$/,
+  );
+  assert.equal(
+    text(
+      readTail(
+        'timeout() { [ "$1" = 2 ] && [ -f "${FIXTURE_TAIL%/*}/snapshot" ] || exit 99; touch "$FIXTURE_TAIL.snapshotted"; printf "partial"; return 124; }; ',
+      ),
+    ),
+    "\0T" +
+      text(
+        (await readFile(`${tail}.full`)).subarray(
+          -(VERIFICATION_TAIL_LIMIT - 2),
+        ),
+      ),
+  );
+  assert.ok((await lstat(`${tail}.snapshotted`)).isFile());
+  assert.equal(
+    await lstat(join(dirname(tail), "snapshot")).catch(() => null),
+    null,
+  );
   await rm(`${tail}.full`);
-  assert.equal(text(readTail()), "finished tail");
+  await writeFile(tail, excerpt);
+  assert.deepEqual(
+    readTail('timeout() { touch "$FIXTURE_TAIL.parsed"; return 124; }; '),
+    excerpt,
+  );
+  assert.equal(await lstat(`${tail}.parsed`).catch(() => null), null);
   await writeFile(`${tail}.replacement`, "replacement");
   assert.equal(
     text(
@@ -711,7 +754,17 @@ test("Verification timeout leaves only the fixed tail collection available befor
         'tail() { mv "$FIXTURE_TAIL.replacement" "$FIXTURE_TAIL"; command tail "$@"; }; ',
       ),
     ),
-    "finished tail",
+    text(excerpt),
+  );
+  await f.setMode("verification-timeout-tail-stalled");
+  assert.deepEqual(
+    (await f.runtime.collect(handle, { verificationTail: true })).files,
+    [
+      {
+        path: VERIFICATION_TAIL_PATH,
+        bytes: Buffer.alloc(VERIFICATION_TAIL_LIMIT, "t"),
+      },
+    ],
   );
   await f.runtime.destroy(handle);
   await assertCleanup(f);
