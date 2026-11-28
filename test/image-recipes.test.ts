@@ -15,6 +15,7 @@ import {
   profilePackages,
   recipeDigest,
 } from "../src/image-recipes.ts";
+import { ROLE_PROFILES } from "../src/sandbox-profiles.ts";
 import {
   lockEntry,
   parseProfileLock,
@@ -77,9 +78,45 @@ describe("image recipes", () => {
         "utf8",
       ),
     );
-    for (const name of ["db", "browser", "concierge"]) {
+    for (const name of ["base", "db", "browser", "concierge", "bun"]) {
       assert.equal(recipeDigest(name), lock.profiles[name]?.recipeDigest, name);
     }
+  });
+
+  test("Verification profiles install and smoke-test the same user and home", () => {
+    for (const name of ROLE_PROFILES.Verification) {
+      const script = BUILD_SCRIPT(name);
+      if (name === "browser") {
+        assert.match(script, /groupadd --gid 1000 verify/);
+        assert.match(
+          script,
+          /useradd .*--create-home --home-dir \/home\/verify .*--uid 1000 --gid verify verify/,
+        );
+      } else {
+        assert.match(script, /addgroup -g 1000 verify/);
+        assert.match(
+          script,
+          /adduser -D -u 1000 -G verify -h \/home\/verify -s \/bin\/sh verify/,
+        );
+        assert.match(script, /verify:\[\^:\]\*.*\/etc\/shadow/);
+      }
+      assert.equal(smokeTest(name).script.split("\n")[0], "id -u verify");
+      assert.equal(smokeTest(name).expected[0], "1000");
+    }
+    assert.doesNotMatch(BUILD_SCRIPT("base"), /apk add/);
+    assert.deepEqual(
+      profileCatalog(
+        BASE,
+        parseProfileLock(
+          JSON.stringify({
+            base: BASE,
+            version: 1,
+            profiles: { base: lockEntry("base", DIGEST) },
+          }),
+        ),
+      ).get("base"),
+      { image: lockEntry("base", DIGEST).image },
+    );
   });
 
   test("conflicting digests for one file are rejected", () => {
@@ -110,7 +147,7 @@ describe("image recipes", () => {
       smoke.script.split("\n").at(-1),
       "git --version >/dev/null && echo git-ok",
     );
-    assert.deepEqual(smoke.expected, ["1", "1", "git-ok"]);
+    assert.deepEqual(smoke.expected, ["1000", "1", "1", "git-ok"]);
   });
 
   test("concierge pins the offline vsock relay, zstd, and Git packages", () => {
@@ -175,7 +212,7 @@ describe("image recipes", () => {
   test("bun pins an offline archive, installs Bun and checks Bun, Git and bash", () => {
     assert.deepEqual(PROFILE_RECIPES.bun, {
       base: ALPINE_3_23,
-      features: ["bun", "zstd", "git", "bash"],
+      features: ["bun", "zstd", "git", "bash", "verification-user"],
       memoryMiB: 2048,
       cpus: 2,
     });
@@ -201,9 +238,15 @@ describe("image recipes", () => {
     assert.match(script, /sha256sum -c -\nchmod 0755 \/usr\/local\/bin\/bun/);
     assert.match(script, /ln -s bun \/usr\/local\/bin\/bunx/);
     assert.deepEqual(smokeTest("bun"), {
-      script:
-        "bun --version\ngit --version >/dev/null && echo git-ok\n/bin/bash -c 'echo bash-ok'",
-      expected: ["1.4.5", "git-ok", "bash-ok"],
+      script: [
+        "id -u verify",
+        'test "$(id -g verify)" = 1000',
+        "test -d /home/verify",
+        "bun --version",
+        "git --version >/dev/null && echo git-ok",
+        "/bin/bash -c 'echo bash-ok'",
+      ].join("\n"),
+      expected: ["1000", "1.4.5", "git-ok", "bash-ok"],
     });
     const entry = lockEntry("bun", DIGEST);
     const lock = parseProfileLock(
@@ -376,8 +419,8 @@ describe("browser recipe (Debian snapshot)", () => {
     assert.deepEqual(lines.slice(update + 1, check), [
       "printf '%s  %s\\n' \\",
       `  'bfacad4ca61899ce20d4a0d439f29339f66541561b67506364efb88e27dee870' '${lists}_debian_${ts}_dists_trixie_InRelease' \\`,
-      `  '655abcf3a2226cfd3accdb1ef6500e1b4e02d1d3962e1eb3b2b5dd6258b1c45c' '${lists}_debian_${ts}_dists_trixie-updates_InRelease' \\`,
-      `  '092d249a34e1f705cc3038efbe16f9ae27dd6b9efc84618d2b6ffb0f1c604575' '${lists}_debian-security_${ts}_dists_trixie-security_InRelease' \\`,
+      `  '9949e0d95a74fbe4616981abaae2968dff0fcc97dfe6e4f987d4e406da75d3f2' '${lists}_debian_${ts}_dists_trixie-updates_InRelease' \\`,
+      `  'aec132c45cbba011d41f3ba6704bc971f64e078e9401acc3c60f74be353c9388' '${lists}_debian-security_${ts}_dists_trixie-security_InRelease' \\`,
     ]);
   });
 
@@ -410,6 +453,7 @@ describe("browser recipe (Debian snapshot)", () => {
     assert.ok(script.includes("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1"));
     assert.ok(script.includes("/usr/lib/postgresql/17/bin"));
     assert.deepEqual(smokeTest("browser").expected, [
+      "1000",
       "1",
       "1",
       "browser-ok",

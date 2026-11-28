@@ -37,7 +37,11 @@ import { readPathViolations, type PathViolation } from "./path-violations.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
 import { readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
-import { PROFILE_LOCK_PATH, parseProfileLock } from "../profile-lock.ts";
+import {
+  PROFILE_LOCK_PATH,
+  lockedBaseImage,
+  parseProfileLock,
+} from "../profile-lock.ts";
 import { ALPINE_3_23 } from "../image-recipes.ts";
 import { userStateDirectory } from "../config/layers.ts";
 import { secretTestFacts } from "./secret-test-record.ts";
@@ -752,7 +756,7 @@ async function execute(
               return secretTestFacts(
                 config,
                 userStateDirectory(env),
-                lock.base ?? ALPINE_3_23.reference,
+                lockedBaseImage(ALPINE_3_23.reference, lock),
               );
             },
           },

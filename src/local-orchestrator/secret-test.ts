@@ -29,7 +29,11 @@ import { requireMsbHome } from "../config/msb-home.ts";
 import { ALPINE_3_23 } from "../image-recipes.ts";
 import { MISE_FLAGS, MSB_TOOL, offlineMiseEnv } from "../mise-tools.ts";
 import { createObservedHost } from "../observed-host.ts";
-import { PROFILE_LOCK_PATH, parseProfileLock } from "../profile-lock.ts";
+import {
+  PROFILE_LOCK_PATH,
+  lockedBaseImage,
+  parseProfileLock,
+} from "../profile-lock.ts";
 import { ProfileCatalog } from "../sandbox-profiles.ts";
 import {
   isSafeCredentialVariable,
@@ -655,7 +659,7 @@ export async function runSecretTest(
   const lock = parseProfileLock(
     await readFile(join(checkout, PROFILE_LOCK_PATH), "utf8"),
   );
-  const baseImage = lock.base ?? ALPINE_3_23.reference;
+  const baseImage = lockedBaseImage(ALPINE_3_23.reference, lock);
   const root = await mkdtemp(join(await secretSocketRoot(), "ab-test-"));
   try {
     const value = await readKeychainSecret(definition.keychainService);

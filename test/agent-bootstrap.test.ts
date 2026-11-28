@@ -9,7 +9,6 @@ import { fileURLToPath } from "node:url";
 import { describe, test } from "node:test";
 import { createHash } from "node:crypto";
 import {
-  copyFile,
   mkdir,
   readFile,
   readdir,
@@ -29,6 +28,7 @@ import { runBootstrap, type BootstrapIo } from "../src/onboarding/cli.ts";
 import { type Check, type Host } from "../src/onboarding/prerequisites.ts";
 import { applySetup, setupPlan } from "../src/onboarding/setup.ts";
 import { ALPINE_3_23 } from "../src/image-recipes.ts";
+import { lockEntry } from "../src/profile-lock.ts";
 import { MISE_MSB } from "../src/mise-tools.ts";
 import {
   userStateDirectory,
@@ -40,9 +40,22 @@ import { recordSecretTestPass } from "../src/local-orchestrator/secret-test-reco
 
 const checkout = fileURLToPath(new URL("..", import.meta.url));
 const lockFile = "images/profiles.lock.json";
+const fixtureProfiles = Object.fromEntries(
+  ["base", "bun", "db", "browser", "concierge"].map((name) => [
+    name,
+    lockEntry(name, createHash("sha256").update(name).digest("hex")),
+  ]),
+);
 async function prepareFixture(temp: string) {
   await mkdir(join(temp, "images"));
-  await copyFile(join(checkout, lockFile), join(temp, lockFile));
+  await writeFile(
+    join(temp, lockFile),
+    JSON.stringify({
+      version: 1,
+      base: ALPINE_3_23.reference,
+      profiles: fixtureProfiles,
+    }),
+  );
   await writeFile(join(temp, "package.json"), "{}");
   return temp;
 }
@@ -55,6 +68,7 @@ function fakeHost(root: string, settingsRoot = root) {
   }> = [];
   const images = new Map<string, string>([
     [ALPINE_3_23.reference, ALPINE_3_23.reference.split("@")[1]!],
+    [fixtureProfiles.base!.image, fixtureProfiles.base!.image.split("@")[1]!],
   ]);
   const host: Host = {
     platform: "darwin",
@@ -718,7 +732,12 @@ describe("agent-bootstrap", () => {
       assert.equal(missing.status, "missing");
       assert.match(missing.detail, /Planner, Reviewer.*Self-test/);
       assert.match(missing.fix[0], /secrets test TOOL_TOKEN/);
-      recordSecretTestPass(userStateDirectory(host.env), "TOOL_TOKEN");
+      recordSecretTestPass(
+        userStateDirectory(host.env),
+        "TOOL_TOKEN",
+        undefined,
+        fixtureProfiles.base!.image,
+      );
       const after = await run();
       assert.equal(grant(after.stdout).status, "ok");
       assert.doesNotMatch(
@@ -819,7 +838,7 @@ describe("agent-bootstrap", () => {
     );
     assert.deepEqual(
       plan.images.profiles.map(({ name }: { name: string }) => name),
-      ["concierge", "bun"],
+      ["base", "concierge", "bun"],
     );
     const extended = await invoke(
       ["setup", "--profiles", "--json"],
@@ -830,7 +849,7 @@ describe("agent-bootstrap", () => {
       JSON.parse(extended.stdout).images.profiles.map(
         ({ name }: { name: string }) => name,
       ),
-      ["concierge", "bun", "db", "browser"],
+      ["base", "concierge", "bun", "db", "browser"],
     );
     const refused = await invoke(
       ["setup", "--allow-network", "--json"],
@@ -929,7 +948,7 @@ describe("agent-bootstrap", () => {
     assert.deepEqual(await applySetup(root, host, plan, true), {
       downloaded: [],
       pulled: [plan.images.base],
-      built: ["concierge", "bun"],
+      built: ["base", "concierge", "bun"],
     });
     calls.length = 0;
     assert.deepEqual(await applySetup(root, host, plan, true), {

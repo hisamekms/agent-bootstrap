@@ -29,6 +29,12 @@ import {
   MicrosandboxRuntime,
 } from "../src/microsandbox.ts";
 import { RoutingSandboxRuntime } from "../src/routing-runtime.ts";
+import { configuredVerification } from "../src/local-orchestrator/verification.ts";
+import {
+  verificationDirectScript,
+  verificationSetupScript,
+  verificationShellScript,
+} from "../src/verification-output.ts";
 import { ProfileCatalog } from "../src/sandbox-profiles.ts";
 import {
   SandboxRuntimeError,
@@ -157,7 +163,12 @@ if (args[0] === '--version') {
   log();
   const separator = args.indexOf('--');
   const name = args[separator - 1];
-  const command = args.slice(separator + 1);
+  let command = args.slice(separator + 1);
+  if (command[2] === ${JSON.stringify(verificationShellScript)}) {
+    command = command[4] === ${JSON.stringify(verificationDirectScript)}
+      ? command.slice(6)
+      : ['/bin/sh', '-c', ...command.slice(4)];
+  }
   const workspace = join(guests, name);
   if (!existsSync(workspace)) fail();
   if (args[1] === '-t') {
@@ -177,6 +188,10 @@ if (args[0] === '--version') {
   else if (command[0] === 'fixture-echo') { for await (const line of createInterface({ input: process.stdin })) process.stdout.write('echo:' + line + '\\n'); }
   else if (command[0] === 'fixture-long-line') process.stdout.write(Buffer.alloc(2 * 1024 * 1024, 120));
   else if (command[0] === 'fixture-output-limit') process.stdout.write(Buffer.alloc(2 * 1024 * 1024, 120));
+  else if (command[2] === ${JSON.stringify(verificationSetupScript)}) {
+    if (mode === 'verification-setup-fail') process.exitCode = 1;
+  }
+  else if (command[3] === 'verify' || command[3] === 'verify-root') { /* capture wrapper argv only */ }
   else if (command[0] === '/bin/sh' && String(command[2]).includes('tar -xf')) {
     if (mode === 'extract-fail') { process.exitCode = 1; }
     else cpSync(join(guests, name + '.tree'), join(workspace, 'extracted.tar'));
@@ -681,8 +696,9 @@ test("Verification timeout leaves only the fixed tail collection available befor
     ],
   );
   const execs = (await f.events()).filter(({ args }) => args[0] === "exec");
-  assert.equal(execs.length, 2);
-  const args = execs[1]!.args;
+  assert.equal(execs.length, 3);
+  const args = execs[2]!.args;
+  assert.ok(!args.includes("--user"));
   assert.equal(args[args.indexOf("--timeout") + 1], "5s");
   // Exercise the fixed shell command against local fixture files only.
   const tail = join(f.guests, handle.id, "tail");
@@ -877,16 +893,20 @@ test("Verification adapter allows one hour and collects a bounded diagnostic", a
   });
   assert.equal((await pending).exitCode, 0);
   await f.setMode("verification-tail");
-  assert.deepEqual(
-    (await f.runtime.collect(handle, { verificationTail: true })).files,
-    [
-      {
-        path: VERIFICATION_TAIL_PATH,
-        bytes: Buffer.alloc(VERIFICATION_TAIL_LIMIT, "v"),
-      },
-    ],
-  );
+  let treeProbes = 0;
+  const tailRequest = new Proxy({ verificationTail: true } as const, {
+    has(target, key) {
+      return key === "tree" ? treeProbes++ > 0 : Reflect.has(target, key);
+    },
+  });
+  assert.deepEqual((await f.runtime.collect(handle, tailRequest)).files, [
+    {
+      path: VERIFICATION_TAIL_PATH,
+      bytes: Buffer.alloc(VERIFICATION_TAIL_LIMIT, "v"),
+    },
+  ]);
   await f.setMode("message-swapped");
+  assert.equal(treeProbes, 1);
   assert.deepEqual(
     (await f.runtime.collect(handle, { verificationTail: true })).files,
     [],
@@ -1598,6 +1618,151 @@ async function repoFixture(f: Awaited<ReturnType<typeof fixture>>) {
   return { gitDir: join(base, "git"), tree: join(base, "tree.tar") };
 }
 
+test("Verification prepares the workspace and keeps root exec limited to the fixed wrapper", async (t) => {
+  const f = await fixture(t);
+  const handle = await f.runtime.create({
+    verification: true,
+    readOnlyFiles: [{ path: "suite/check.sh", bytes: bytes("suite") }],
+  });
+  try {
+    const literal = "quote' space\n$(echo injection)";
+    const direct = ["fixture-write", "result.txt", literal];
+    await assert.rejects(
+      f.runtime.openSession(handle, { argv: direct, timeoutMs: 1000 }),
+      /unsupported/,
+    );
+    await assert.rejects(
+      f.runtime.collect(handle, { tree: true }),
+      /unsupported/,
+    );
+    await assert.rejects(
+      f.runtime.collect(handle, { paths: ["result.txt"] }),
+      /unsupported/,
+    );
+    await f.runtime.exec(handle, { argv: direct, timeoutMs: 1000 });
+    const wrapped = configuredVerification({ profile: "base", argv: direct });
+    const captureArgv = [...wrapped.command.argv];
+    let scriptReads = 0;
+    Object.defineProperty(captureArgv, 2, {
+      get: () =>
+        scriptReads++ === 0
+          ? wrapped.command.argv[2]
+          : "unexpected root script",
+    });
+    await f.runtime.exec(handle, { ...wrapped.command, argv: captureArgv });
+    assert.equal(scriptReads, 1);
+    const root = configuredVerification({
+      profile: "base",
+      user: "root",
+      argv: direct,
+    });
+    await f.runtime.exec(handle, root.command);
+    const mismatch = [...root.command.argv];
+    mismatch[3] = "verify";
+    await f.runtime.exec(handle, { ...root.command, argv: mismatch });
+    const events = await f.events();
+    const review = join(
+      dirname(events.find(({ workspace }) => workspace)!.workspace!),
+      "review",
+    );
+    assert.equal((await lstat(review)).mode & 0o777, 0o755);
+    assert.equal((await lstat(join(review, "suite"))).mode & 0o777, 0o755);
+    assert.equal(
+      (await lstat(join(review, "suite", "check.sh"))).mode & 0o777,
+      0o644,
+    );
+    const [setup, raw, capture, rootCapture, rejectedRoot] = events
+      .filter(({ args }) => args[0] === "exec")
+      .map(({ args }) => args);
+    assert.ok(!setup!.includes("--user"));
+    assert.ok(setup!.includes("/bin/sh") && setup!.includes("-ec"));
+    assert.match(
+      setup!.at(-1)!,
+      /test -d \/workspace && test ! -L \/workspace/,
+    );
+    assert.match(setup!.at(-1)!, /chown -hR 1000:1000 -- \/workspace$/);
+    assert.match(
+      setup!.at(-1)!,
+      /mkdir -m 0700 -- \/tmp\/agent-bootstrap-verification/,
+    );
+    assert.equal(raw![raw!.indexOf("--user") + 1], "verify");
+    const shell = [
+      "/bin/sh",
+      "-c",
+      verificationShellScript,
+      "verification-shell",
+    ];
+    assert.deepEqual(raw!.slice(raw!.indexOf("--") + 1), [
+      ...shell,
+      verificationDirectScript,
+      "verification-direct",
+      ...direct,
+    ]);
+    assert.ok(!capture!.includes("--user"));
+    assert.deepEqual(capture!.slice(capture!.indexOf("--") + 1), [
+      ...shell,
+      ...wrapped.command.argv.slice(2),
+    ]);
+    assert.ok(!rootCapture!.includes("--user"));
+    assert.deepEqual(rootCapture!.slice(rootCapture!.indexOf("--") + 1), [
+      ...shell,
+      ...root.command.argv.slice(2),
+    ]);
+    assert.equal(rejectedRoot![rejectedRoot!.indexOf("--user") + 1], "verify");
+  } finally {
+    await f.runtime.destroy(handle);
+  }
+});
+
+test("Non-Verification exec passes the command directly without --user", async (t) => {
+  const f = await fixture(t);
+  const handle = await f.runtime.create({});
+  try {
+    const argv = ["fixture-write", "result.txt", "plain guest"];
+    await f.runtime.exec(handle, { argv, timeoutMs: 1000 });
+    const { args } = (await f.events()).find(({ args }) => args[0] === "exec")!;
+    const separator = args.indexOf("--");
+    assert.ok(!args.slice(0, separator).includes("--user"));
+    assert.deepEqual(args.slice(separator + 1), argv);
+  } finally {
+    await f.runtime.destroy(handle);
+  }
+});
+
+test("Verification refuses escaping candidate links before backend create", async (t) => {
+  const f = await fixture(t);
+  const repository = await repoFixture(f);
+  for (const linkname of ["/tmp/outside", "../outside"]) {
+    await writeFile(
+      repository.tree,
+      writeWorkspaceTar([
+        {
+          path: "escape",
+          type: "symlink",
+          mode: 0o777,
+          linkname,
+          data: new Uint8Array(),
+        },
+      ]),
+    );
+    await assert.rejects(
+      f.runtime.create({ verification: true, repository }),
+      /invalid-input/,
+    );
+  }
+  assert.ok(!(await f.events()).some(({ args }) => args[0] === "create"));
+});
+
+test("Verification destroys the guest when user or workspace setup fails", async (t) => {
+  const f = await fixture(t);
+  await f.setMode("verification-setup-fail");
+  await assert.rejects(
+    f.runtime.create({ verification: true }),
+    /backend-failure/,
+  );
+  await assertCleanup(f);
+});
+
 test("repository staging copies .git and maps the tree tar, then extracts before returning", async (t) => {
   const f = await fixture(t);
   const repository = await repoFixture(f);
@@ -2266,6 +2431,37 @@ test("Microsandbox stages packages after the tree and selects only non-environme
     "./node_modules",
     "./packages/a/node_modules",
   ]);
+
+  const verification = await runtime.create({ ...plan, verification: true });
+  try {
+    const { command } = configuredVerification({
+      profile: "bun",
+      argv: ["bun", "test"],
+    });
+    await runtime.exec(verification, command);
+    const [extract, prepare, capture] = (await f.events())
+      .filter(
+        ({ args }) => args[0] === "exec" && args.includes(verification.id),
+      )
+      .map(({ args }) => args.slice(args.indexOf("--") + 1));
+    assert.match(extract![2]!, /tar -xf .*environment\.tar -C \/workspace/);
+    assert.match(prepare![2]!, /chown -hR 1000:1000 -- \/workspace$/);
+    assert.match(
+      capture![2]!,
+      /AGENT_BOOTSTRAP_ENV_PATH="\$2"; shift 2; exec "\$@"$/,
+    );
+    assert.doesNotMatch(capture![2]!, /export PATH=/);
+    assert.equal(capture![5], commands[1]![5]);
+    assert.deepEqual(capture!.slice(6), [
+      "/bin/sh",
+      "-c",
+      verificationShellScript,
+      "verification-shell",
+      ...command.argv.slice(2),
+    ]);
+  } finally {
+    await runtime.destroy(verification);
+  }
 
   const workspace = join(f.home, "collection-fixture");
   const collection = join(f.home, "collection.tar");

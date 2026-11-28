@@ -55,6 +55,7 @@ import {
   offlineMiseEnv,
 } from "../mise-tools.ts";
 import {
+  lockedBaseImage,
   parseProfileLock,
   PROFILE_LOCK_PATH,
   type ProfileLock,
@@ -414,7 +415,7 @@ export async function doctor(
     ),
   );
 
-  const baseImage = lock?.base ?? ALPINE_3_23.reference;
+  const baseImage = lockedBaseImage(ALPINE_3_23.reference, lock);
   let verifyProfile: string | undefined;
   let layers: ReturnType<typeof loadConfig> | undefined;
   let configurationError = false;

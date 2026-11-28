@@ -167,6 +167,38 @@ test("commit conventions come from the approved declaration or a whole local ove
   );
 });
 
+test("Verification root is available only in private local.json", (t) => {
+  const { repo, env } = fixture(t);
+  const project = addProject(repo, undefined, env);
+  const directory = projectConfigDirectory(project.name, env);
+  const config = {
+    version: 1,
+    verification: { ...verification("test"), user: "root" },
+  };
+  for (const layer of ["user", "approved"] as const) {
+    assert.throws(
+      () => parseConfig(config, layer),
+      /verification\.user.*private local\.json/,
+    );
+  }
+  assert.throws(
+    () =>
+      parseConfig(
+        {
+          ...config,
+          verification: { ...config.verification, user: "verify" },
+        },
+        "local",
+      ),
+    /verification\.user.*Expected "root"/,
+  );
+  writePrivateConfig(join(directory, "local.json"), configRoot(env), config);
+  assert.deepEqual(
+    loadConfig(env, directory).config.verification,
+    config.verification,
+  );
+});
+
 test("actor harness and Codex settings come from private configuration", (t) => {
   const { repo, env } = fixture(t);
   const project = addProject(repo, undefined, env);

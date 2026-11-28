@@ -41,6 +41,10 @@ import {
   VERIFICATION_TAIL_PATH,
 } from "../src/sandbox-runtime.ts";
 import { EnvironmentStore } from "../src/environments/store.ts";
+import {
+  verificationDirectScript,
+  verificationShellScript,
+} from "../src/verification-output.ts";
 import { identifyEnvironment } from "../src/environments/adapter.ts";
 import { bunAdapter } from "../src/environments/bun.ts";
 import {
@@ -1485,21 +1489,34 @@ test(
   },
 );
 
+// Exercise the child shell and its argv without changing the host uid.
+const verificationSuFixture = `
+su() {
+  [ "$1" = -s ] && [ "$2" = /bin/sh ] && [ "$3" = -c ] &&
+    [ "$5" = -- ] && [ "$6" = verify ] && [ "$7" = verification-suite ] || return 2
+  su_shell=$2 su_command=$4
+  shift 6
+  "$su_shell" -c "$su_command" "$@"
+}
+`;
+
 test("Verification wrapper returns while a background child holds stdout", () => {
   using temp = mkdtempDisposableSync(
     join(realpathSync(tmpdir()), "lo-verify-"),
   );
   const tail = join(temp.path, "output", "tail");
+  mkdirSync(join(temp.path, "output"), { mode: 0o700 });
   const [, flag, script, ...argv] = configuredVerification({
     profile: "base",
-    argv: ["/bin/sh", "-c", "printf 'Error: suite output'; sleep 3 & exit 0"],
+    argv: ["/bin/sh", "-c", "printf 'Error: suite output'; sleep 5 & exit 0"],
   }).command.argv;
   const started = performance.now();
   const result = spawnSync(
-    "/bin/sh",
+    "/bin/bash",
     [
       flag!,
-      'timeout() { touch "$VERIFICATION_TEST_TAIL.parsed"; return 1; };\n' +
+      verificationSuFixture +
+        'timeout() { touch "$VERIFICATION_TEST_TAIL.parsed"; return 1; };\n' +
         script!.replace(VERIFICATION_TAIL_PATH, '"$VERIFICATION_TEST_TAIL"'),
       ...argv,
     ],
@@ -1514,40 +1531,138 @@ test("Verification wrapper returns while a background child holds stdout", () =>
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stderr, "");
   assert.equal(result.stdout, '{"review":"pass"}\n');
-  assert.ok(elapsed < 2000, `Verification took ${elapsed} ms`);
+  assert.ok(elapsed < 4000, `Verification took ${elapsed} ms`);
   assert.equal(readFileSync(tail, "utf8"), "\0TError: suite output");
   assert.equal(existsSync(`${tail}.parsed`), false);
   assert.equal(existsSync(`${tail}.full`), false);
 });
 
-function runFailingVerification(command: string, setup = "") {
+function runFailingVerification(
+  command: string,
+  setup = "",
+  args: string[] = [],
+  busybox?: string,
+) {
   using temp = mkdtempDisposableSync(
     join(realpathSync(tmpdir()), "lo-verify-"),
   );
   const tail = join(temp.path, "output", "tail");
-  const [shell, flag, script, ...argv] = configuredVerification({
+  mkdirSync(join(temp.path, "output"), { mode: 0o700 });
+  const fifo = spawnSync("mkfifo", [`${tail}.pipe`]);
+  assert.ifError(fifo.error);
+  assert.equal(fifo.status, 0, fifo.stderr.toString());
+  const [, flag, script, ...argv] = configuredVerification({
     profile: "base",
-    argv: ["/bin/sh", "-c", command],
+    argv: ["/bin/sh", "-c", command, "suite", ...args],
   }).command.argv;
   const result = spawnSync(
-    shell!,
+    busybox ?? "/bin/bash",
     [
+      ...(busybox ? ["sh"] : []),
       flag!,
-      setup +
+      verificationSuFixture +
+        setup +
         script!.replace(VERIFICATION_TAIL_PATH, '"$VERIFICATION_TEST_TAIL"'),
       ...argv,
     ],
-    { env: { ...process.env, VERIFICATION_TEST_TAIL: tail }, timeout: 5000 },
+    {
+      env: { ...process.env, VERIFICATION_TEST_TAIL: tail },
+      input: "unexpected stdin\n",
+      timeout: 5000,
+    },
   );
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr.toString());
   assert.equal(result.stderr.length, 0);
   assert.equal(result.stdout.toString(), VERIFICATION_FAILURE_VERDICT);
   assert.equal(existsSync(`${tail}.full`), false);
+  assert.equal(existsSync(`${tail}.pipe`), false);
   const output = readFileSync(tail);
   assert.ok(output.byteLength <= VERIFICATION_TAIL_LIMIT);
   return output;
 }
+
+function checkVerificationArguments(busybox?: string) {
+  const args = [
+    "",
+    "a'b''c",
+    "spaced value",
+    "line one\nline two\n",
+    '$(printf injected); * "',
+  ];
+  const result = runFailingVerification(
+    'printf "<%s>" "$@"; printf \'{"review":"pass"}\'; exit 13',
+    "",
+    args,
+    busybox,
+  );
+  assert.equal(
+    result.toString(),
+    "\0T" + args.map((arg) => "<" + arg + ">").join("") + '{"review":"pass"}',
+  );
+}
+
+test("Verification quotes every argument across the user switch", () => {
+  checkVerificationArguments();
+});
+
+const busybox = spawnSync("busybox", ["sh", "-c", ":"]).status === 0;
+test(
+  "BusyBox sh preserves Verification argv across the user switch",
+  {
+    skip: busybox ? false : "BusyBox is unavailable on the host",
+  },
+  () => {
+    checkVerificationArguments("busybox");
+  },
+);
+
+test("Verification replaces a stale FIFO and removes it on completion", () => {
+  assert.equal(
+    runFailingVerification("printf fixture; exit 1").toString(),
+    "\0Tfixture",
+  );
+});
+
+const inheritedVerificationDescriptors = "exec 3>&1 9>&1 10>&1 63>&1\n";
+const checkVerificationDescriptors = `
+if IFS= read -r line; then exit 2; fi
+for fd in 3 9 10 63; do
+  if [ -e "/dev/fd/$fd" ]; then
+    printf 'open fd %s' "$fd"
+    exit 2
+  fi
+done
+printf sanitized
+`;
+
+test("Verification closes stdin and inherited low and high descriptors before su", () => {
+  const output = runFailingVerification(
+    checkVerificationDescriptors + "exit 1",
+    inheritedVerificationDescriptors,
+  );
+  assert.equal(output.toString(), "\0Tsanitized");
+});
+
+test("Direct Verification closes stdin and inherited low and high descriptors", () => {
+  const result = spawnSync(
+    "/bin/bash",
+    [
+      "-c",
+      inheritedVerificationDescriptors + verificationShellScript,
+      "verification-shell",
+      verificationDirectScript,
+      "verification-direct",
+      "/bin/sh",
+      "-c",
+      checkVerificationDescriptors,
+    ],
+    { input: "unexpected stdin\n", encoding: "utf8", timeout: 5000 },
+  );
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "sanitized");
+});
 
 test("Verification wrapper merges overlapping marker windows within the byte budget", () => {
   const output = runFailingVerification(`
@@ -2098,9 +2213,14 @@ test(
             cwd: workspace,
           });
           assert.equal(unpacked.status, 0, String(unpacked.stderr));
+          mkdirSync(join(workspace, "diagnostic"), { mode: 0o700 });
+          // Like the runtime, pick busybox sh or bash: dash cannot close fd 10+.
           const response = command(binary!, workspace, [
             flag!,
-            script!.replace(VERIFICATION_TAIL_PATH, "./diagnostic/tail"),
+            verificationShellScript,
+            "verification-shell",
+            verificationSuFixture +
+              script!.replace(VERIFICATION_TAIL_PATH, "./diagnostic/tail"),
             ...args,
           ]);
           return {

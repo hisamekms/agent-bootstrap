@@ -34,6 +34,7 @@ import {
   SECRET_TOOL_DIRS,
 } from "../src/secret-file.ts";
 import { checkSecretWorkspace } from "../src/workspace-tree.ts";
+import { type TarEntryView, writeWorkspaceTar } from "../src/oci-image.ts";
 
 const auth = { mode: "secret-file", variable: "TOOL_TOKEN" } as const;
 
@@ -88,6 +89,10 @@ test("secret-file Claude command stages a restricted launcher and drops privileg
     "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1",
     "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1",
     "CLAUDE_CODE_SKIP_PROMPT_HISTORY=1",
+    'test "$verify_uid" = 1000 && test "$(id -g verify)" = 1000',
+    "deluser verify",
+    "rm -rf -- /home/verify",
+    "adduser -D -H -u 1000 -s /bin/sh agent",
     "claude_config=/home/agent/run/config",
     'TMPDIR="$claude_tmp"',
     "ulimit -Sc 0",
@@ -557,6 +562,37 @@ test("secret workspace rejects absolute and escaping repository symlinks", async
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+// Root runs chown over the Verification tree, so hard links must stay inside it.
+test("secret workspace keeps hard links inside the tree", () => {
+  const entry = (
+    path: string,
+    type: TarEntryView["type"],
+    linkname = "",
+  ): TarEntryView => ({
+    path,
+    type,
+    mode: 0o644,
+    data: Buffer.from(type === "file" ? "fixture" : ""),
+    linkname,
+  });
+  checkSecretWorkspace(
+    writeWorkspaceTar([
+      entry("file", "file"),
+      entry("link", "hardlink", "file"),
+    ]),
+    64 * 1024,
+  );
+  for (const target of ["/etc/shadow", "../etc/passwd", "sub/../../x"])
+    assert.throws(
+      () =>
+        checkSecretWorkspace(
+          writeWorkspaceTar([entry("link", "hardlink", target)]),
+          64 * 1024,
+        ),
+      /absolute workspace entry name|path contains '\.\.'/,
+    );
 });
 
 test("secret-file audit evidence accepts the variable name as delivery metadata", async () => {

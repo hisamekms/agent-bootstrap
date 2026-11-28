@@ -21,7 +21,7 @@ import {
 } from "../image-recipes.ts";
 import { checkDirectory } from "../local-orchestrator/target.ts";
 
-export const defaultProfiles = ["concierge", "bun"] as const;
+export const defaultProfiles = ["base", "concierge", "bun"] as const;
 export const extraProfiles = ["db", "browser"] as const;
 export const allProfiles = [...defaultProfiles, ...extraProfiles];
 const maxBytes = 512 * 1024 * 1024;
