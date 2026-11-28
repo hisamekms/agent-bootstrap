@@ -26,6 +26,14 @@ import {
   type SandboxSpec,
 } from "./sandbox-runtime.ts";
 import { maskCredentials } from "./local-orchestrator/credential-scan.ts";
+import {
+  verificationExcerptFrame,
+  verificationExcerptHeader,
+  verificationGapMarker,
+  verificationPlainFrame,
+  verificationSectionTailBytes,
+  verificationTailHeader,
+} from "./verification-output.ts";
 import type {
   ReviewerRun,
   TrustedHost,
@@ -299,28 +307,104 @@ const sha256 = (data: Uint8Array | string) =>
   createHash("sha256").update(data).digest("hex");
 
 const NO_NOTES = sha256("");
+const verificationOutputHeading = "Untrusted Verification output";
+const verificationHeadings = new Set([
+  verificationOutputHeading,
+  verificationExcerptHeader.trimEnd(),
+  verificationTailHeader.trimEnd(),
+]);
+const guestVerificationHeading = new RegExp(
+  `^[ \\t]*(?:${[...verificationHeadings].join("|")})[ \\t]*$`,
+  "gm",
+);
 
-async function screenedVerificationTail(
+async function screenVerificationSection(
   raw: Uint8Array,
   scan: Plan["scanCandidate"],
 ): Promise<string | undefined> {
-  // A full-sized tail may start partway through a credential.
-  if (raw.byteLength === VERIFICATION_TAIL_LIMIT) {
-    const newline = raw.indexOf(0x0a);
-    if (newline === -1) return;
-    raw = raw.subarray(newline + 1);
-  }
   const text = new TextDecoder()
     .decode(raw)
     .replace(/[\p{Cc}\p{Cf}]/gu, (char) =>
       char === "\n" || char === "\t" ? char : "",
     );
   const masked = await maskCredentials(text, [], scan);
-  if (!masked?.text.trim()) return;
-  const bytes = Buffer.from(masked.text);
-  let start = Math.max(0, bytes.length - VERIFICATION_TAIL_LIMIT);
+  return masked?.text.replace(guestVerificationHeading, "> $&");
+}
+
+function boundVerificationTail(text: string, limit: number): string {
+  const bytes = Buffer.from(text);
+  let start = Math.max(0, bytes.length - limit);
   while ((bytes[start]! & 0xc0) === 0x80) start++;
-  return bytes.subarray(start).toString("utf8");
+  const bounded = bytes.subarray(start).toString("utf8");
+  if (start > 0) {
+    // The byte cap may have removed the quote from the new first line.
+    const newline = bounded.indexOf("\n");
+    const firstLine = newline === -1 ? bounded : bounded.slice(0, newline);
+    if (verificationHeadings.has(firstLine.trim()))
+      return newline === -1 ? "" : bounded.slice(newline + 1);
+  }
+  return bounded;
+}
+
+async function screenedVerificationTail(
+  input: Uint8Array,
+  scan: Plan["scanCandidate"],
+  limit: number,
+): Promise<string | undefined> {
+  const raw = Buffer.from(input);
+  const excerptStart = verificationExcerptFrame + verificationExcerptHeader;
+  if (raw.indexOf(excerptStart) === 0) {
+    const separator = raw.indexOf(
+      "\n" + verificationTailHeader,
+      excerptStart.length,
+    );
+    if (separator !== -1) {
+      const excerpt = await screenVerificationSection(
+        raw.subarray(excerptStart.length, separator + 1),
+        scan,
+      );
+      const tail = await screenVerificationSection(
+        raw.subarray(separator + 1 + verificationTailHeader.length),
+        scan,
+      );
+      if (!excerpt?.trim() || tail === undefined) return;
+      const excerptLimit =
+        limit -
+        verificationSectionTailBytes -
+        verificationExcerptHeader.length -
+        verificationTailHeader.length -
+        1;
+      const bytes = Buffer.from(excerpt);
+      const omission = verificationGapMarker + "\n";
+      let head = excerpt;
+      if (bytes.length > excerptLimit) {
+        const newline = bytes.lastIndexOf(
+          0x0a,
+          excerptLimit - Buffer.byteLength(omission) - 1,
+        );
+        head = bytes.subarray(0, newline + 1).toString("utf8") + omission;
+      }
+      return (
+        verificationExcerptHeader +
+        (head.endsWith("\n") ? head : head + "\n") +
+        verificationTailHeader +
+        boundVerificationTail(tail, verificationSectionTailBytes)
+      );
+    }
+  }
+
+  let start =
+    raw.indexOf(verificationPlainFrame) === 0
+      ? verificationPlainFrame.length
+      : 0;
+  // A full-sized plain tail may start partway through a credential.
+  if (raw.length === VERIFICATION_TAIL_LIMIT) {
+    const newline = raw.indexOf(0x0a, start);
+    if (newline === -1) return;
+    start = newline + 1;
+  }
+  const screened = await screenVerificationSection(raw.subarray(start), scan);
+  return screened?.trim() ? boundVerificationTail(screened, limit) : undefined;
 }
 
 type Tests = { passed: number; failed: number };
@@ -1560,17 +1644,18 @@ export class ReviewedIntegration {
       rawTail.byteLength <= VERIFICATION_TAIL_LIMIT
     ) {
       tailDigest = sha256(rawTail);
+      const prefix =
+        (timedOut
+          ? timeoutNote
+          : "Verification command exited unsuccessfully.") +
+        `\n\n${verificationOutputHeading}\n`;
       const screened = await screenedVerificationTail(
         rawTail,
         this.#plan.scanCandidate,
+        // Verification round history displays at most one tail's worth of bytes.
+        VERIFICATION_TAIL_LIMIT - Buffer.byteLength(prefix),
       );
-      if (screened)
-        note =
-          (timedOut
-            ? timeoutNote
-            : "Verification command exited unsuccessfully.") +
-          "\n\nUntrusted Verification output (tail)\n" +
-          screened;
+      if (screened) note = prefix + screened;
     }
     const notes = note
       ? await this.#journal.saveNote(note, VERIFICATION_NOTE_LIMIT_BYTES)

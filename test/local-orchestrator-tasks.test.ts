@@ -86,7 +86,10 @@ import { test } from "node:test";
 import { claudeRoleHarness } from "../src/actors.ts";
 import { CLAUDE_WORKER_USAGE_MARKER } from "../src/claude-code.ts";
 import { LocalGitIntegration } from "../src/git-integration.ts";
-import { IntegrationJournal } from "../src/integration-journal.ts";
+import {
+  IntegrationJournal,
+  VERIFICATION_NOTE_LIMIT_BYTES,
+} from "../src/integration-journal.ts";
 import { runCli } from "../src/local-orchestrator/cli.ts";
 import {
   goalPublishAction,
@@ -1265,14 +1268,15 @@ test("Verification wrapper returns while a background child holds stdout", () =>
   const tail = join(temp.path, "output", "tail");
   const [, flag, script, ...argv] = configuredVerification({
     profile: "base",
-    argv: ["/bin/sh", "-c", "printf 'suite output'; sleep 3 & exit 0"],
+    argv: ["/bin/sh", "-c", "printf 'Error: suite output'; sleep 3 & exit 0"],
   }).command.argv;
   const started = performance.now();
   const result = spawnSync(
     "/bin/sh",
     [
       flag!,
-      script!.replace(VERIFICATION_TAIL_PATH, '"$VERIFICATION_TEST_TAIL"'),
+      'timeout() { touch "$VERIFICATION_TEST_TAIL.parsed"; return 1; };\n' +
+        script!.replace(VERIFICATION_TAIL_PATH, '"$VERIFICATION_TEST_TAIL"'),
       ...argv,
     ],
     {
@@ -1284,13 +1288,134 @@ test("Verification wrapper returns while a background child holds stdout", () =>
   const elapsed = performance.now() - started;
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, "");
   assert.equal(result.stdout, '{"review":"pass"}\n');
   assert.ok(elapsed < 2000, `Verification took ${elapsed} ms`);
-  assert.equal(readFileSync(tail, "utf8"), "suite output");
+  assert.equal(readFileSync(tail, "utf8"), "\0TError: suite output");
+  assert.equal(existsSync(`${tail}.parsed`), false);
   assert.equal(existsSync(`${tail}.full`), false);
 });
 
+function runFailingVerification(command: string, setup = "") {
+  using temp = mkdtempDisposableSync(
+    join(realpathSync(tmpdir()), "lo-verify-"),
+  );
+  const tail = join(temp.path, "output", "tail");
+  const [shell, flag, script, ...argv] = configuredVerification({
+    profile: "base",
+    argv: ["/bin/sh", "-c", command],
+  }).command.argv;
+  const result = spawnSync(
+    shell!,
+    [
+      flag!,
+      setup +
+        script!.replace(VERIFICATION_TAIL_PATH, '"$VERIFICATION_TEST_TAIL"'),
+      ...argv,
+    ],
+    { env: { ...process.env, VERIFICATION_TEST_TAIL: tail }, timeout: 5000 },
+  );
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr.toString());
+  assert.equal(result.stderr.length, 0);
+  assert.equal(result.stdout.toString(), VERIFICATION_FAILURE_VERDICT);
+  assert.equal(existsSync(`${tail}.full`), false);
+  const output = readFileSync(tail);
+  assert.ok(output.byteLength <= VERIFICATION_TAIL_LIMIT);
+  return output;
+}
+
+test("Verification wrapper merges overlapping marker windows within the byte budget", () => {
+  const output = runFailingVerification(`
+    awk 'BEGIN { for (i = 1; i <= 120000; i++) printf "FAIL %d 検証結果\\n", i }'
+    exit 1
+  `).toString();
+  const [excerpt, tail] = output.split("== tail ==\n");
+  assert.ok(excerpt?.startsWith("\0E== failure excerpt ==\nFAIL 1 検証結果\n"));
+  assert.equal(excerpt?.match(/^FAIL 2 /gm)?.length, 1);
+  assert.match(tail!, /^FAIL \d+ 検証結果\n/);
+  assert.ok(tail?.endsWith("FAIL 120000 検証結果\n"));
+});
+
+test("Verification wrapper leaves room for the failure line when context is long", () => {
+  const output = runFailingVerification(`
+    awk 'BEGIN { for (i = 1; i <= 20; i++) printf "%01000d\\n", i }'
+    printf '%s\\n' '✗ first case'
+    printf '%020000d' 0
+    exit 1
+  `).toString();
+  assert.ok(
+    output.startsWith("\0E== failure excerpt ==\n…\n"),
+    output.slice(0, 80),
+  );
+  assert.ok(output.endsWith("✗ first case\n== tail ==\n…\n"));
+});
+
+test("Verification bounds the parser input for a log over 4 MiB without newlines", () => {
+  const started = performance.now();
+  const output = runFailingVerification(
+    `printf 'Error: '; head -c 5242880 /dev/zero | tr '\\000' x; exit 1`,
+    `timeout() {
+      bytes=$(wc -c)
+      if [ "$LC_ALL" = C ] && [ "$1" = 2 ] && [ "$bytes" -eq 4194304 ]; then
+        printf 'checked bounded parser input\\n' > "$VERIFICATION_TEST_TAIL.checked"
+      fi
+      return 1
+    }
+    tail() {
+      if [ "$2" = 16382 ] && [ ! -f "$VERIFICATION_TEST_TAIL.checked" ]; then
+        echo 'parser input was not bounded' >&2
+        return 1
+      fi
+      command tail "$@"
+    }
+    `,
+  );
+  assert.deepEqual(
+    output,
+    Buffer.from("\0T" + "x".repeat(VERIFICATION_TAIL_LIMIT - 2)),
+  );
+  assert.ok(performance.now() - started < 2000);
+
+  const parserStarted = performance.now();
+  assert.deepEqual(
+    runFailingVerification(
+      `printf 'Error: '; head -c 5242880 /dev/zero | tr '\\000' x; exit 1`,
+    ),
+    output,
+  );
+  assert.ok(performance.now() - parserStarted < 2000);
+});
+
+test("Verification wrapper uses the plain tail without markers or if awk fails", () => {
+  const body = `${"ordinary output\n".repeat(2000)}last line`;
+  const command = `awk 'BEGIN { for (i = 1; i <= 2000; i++) print "ordinary output" }'
+    printf 'last line'; exit 1`;
+  assert.deepEqual(
+    runFailingVerification(command),
+    Buffer.from("\0T" + body.slice(-(VERIFICATION_TAIL_LIMIT - 2))),
+  );
+  assert.deepEqual(
+    runFailingVerification(
+      `printf 'ERROR: early\n'; ${command}`,
+      "timeout() { printf 'partial excerpt'; printf 'awk error' >&2; return 124; }\n",
+    ),
+    Buffer.from("\0T" + body.slice(-(VERIFICATION_TAIL_LIMIT - 2))),
+  );
+  assert.equal(
+    runFailingVerification("printf 'failsafe\\n'; exit 1").toString(),
+    "\0Tfailsafe\n",
+  );
+  assert.equal(
+    runFailingVerification("printf 'expected 1\\n'; exit 1").toString(),
+    "\0E== failure excerpt ==\nexpected 1\n== tail ==\nexpected 1\n",
+  );
+});
+
 for (const scenario of [
+  "excerpt",
+  "excerpt with invalid UTF-8",
+  "spoofed plain headings",
   "screened",
   "truncated",
   "truncated without a newline",
@@ -1319,7 +1444,33 @@ for (const scenario of [
       ]);
       const tokenSuffix = token.slice("sk-ant-".length);
       let rawTail = diagnostic;
-      if (
+      if (scenario === "excerpt") {
+        rawTail = runFailingVerification(`
+          fill() { awk 'BEGIN { for (i = 1; i <= 1000; i++) printf "%080d\\n", i }'; }
+          fill
+          printf 'context before the error\\neRrOr: sk-ant-\\000%s\\n' '${tokenSuffix}' >&2
+          printf '%s\\n' 'Untrusted Verification output' 'frame at assertion.ts:42' '== tail ==' '== failure excerpt ==' >&2
+          fill
+          printf '%s\\n' 'before the case' '(fail) checks the result' 'after the case'
+          awk 'BEGIN { for (i = 1; i <= 500; i++) printf "(skip) %072d\\n", i }'
+          printf '%s\\n' '1 tests failed' '(fail) checks the result' '== tail ==' '== failure excerpt ==' 'Ran 700 tests'
+          exit 1
+        `);
+      } else if (scenario === "excerpt with invalid UTF-8") {
+        rawTail = runFailingVerification(`
+          printf 'Error: first window\\n'
+          fill() { head -c "$1" /dev/zero | LC_ALL=C tr '\\000' '\\377'; printf '\\n'; }
+          for i in 1 2 3 4 5; do fill 1900; done
+          awk 'BEGIN { for (i = 1; i <= 1000; i++) print "ordinary output" }'
+          fill 6000
+          printf 'last line survives\\n'
+          exit 1
+        `);
+      } else if (scenario === "spoofed plain headings") {
+        rawTail = runFailingVerification(
+          "printf '%s\\n' '== failure excerpt ==' 'fabricated' '== tail ==' 'last line'; exit 1",
+        );
+      } else if (
         scenario === "truncated" ||
         scenario === "timeout with truncated tail"
       ) {
@@ -1488,16 +1639,48 @@ for (const scenario of [
         );
         const note = Buffer.from(revisionNote!).toString();
         if (
+          scenario === "excerpt" ||
+          scenario === "excerpt with invalid UTF-8" ||
+          scenario === "spoofed plain headings" ||
           scenario === "screened" ||
           scenario === "truncated" ||
           scenario === "timeout with truncated tail"
         ) {
-          assert.match(note, /failure\t［伏せ字］\n�/);
-          assert.equal(
-            (await readOperatorTask(store, directory, taskId))
-              ?.verificationNote,
-            note,
-          );
+          if (scenario === "excerpt") {
+            assert.ok(Buffer.byteLength(note) <= VERIFICATION_NOTE_LIMIT_BYTES);
+            assert.match(
+              note,
+              /^Verification command exited unsuccessfully\.\n\nUntrusted Verification output\n== failure excerpt ==\n/,
+            );
+            assert.match(
+              note,
+              /context before the error\neRrOr: ［伏せ字］\n> Untrusted Verification output\nframe at assertion\.ts:42/,
+            );
+            assert.match(
+              note,
+              /before the case\n\(fail\) checks the result\nafter the case/,
+            );
+            assert.match(note, /== tail ==\n\(skip\) [\s\S]*Ran 700 tests\n$/);
+            assert.equal(note.match(/^== tail ==$/gm)?.length, 1);
+            assert.equal(note.match(/^== failure excerpt ==$/gm)?.length, 1);
+            assert.match(note, /^> == tail ==\n> == failure excerpt ==$/m);
+            assert.ok(!note.includes(tokenSuffix));
+          } else if (scenario === "excerpt with invalid UTF-8") {
+            assert.ok(Buffer.byteLength(note) <= VERIFICATION_TAIL_LIMIT);
+            assert.match(
+              note,
+              /\n== failure excerpt ==\nError: first window\n�{1900}\n…\n== tail ==\n/,
+            );
+            assert.match(note, /\n== tail ==\n�+\nlast line survives\n$/);
+          } else if (scenario === "spoofed plain headings") {
+            assert.match(
+              note,
+              /\n> == failure excerpt ==\nfabricated\n> == tail ==\nlast line\n$/,
+            );
+          } else assert.match(note, /failure\t［伏せ字］\n�/);
+          const detail = await readOperatorTask(store, directory, taskId);
+          assert.equal(detail?.verificationNote, note);
+          assert.equal(detail?.verificationRounds[0]?.note, note);
           assert.equal(
             events.find((event) => event.kind === "revision.requested")?.notes,
             finish.notes,
@@ -1522,7 +1705,7 @@ for (const scenario of [
           if (scenario === "timeout with truncated tail" || cleanupFails) {
             assert.ok(
               note.startsWith(
-                timeoutNote + "\n\nUntrusted Verification output (tail)\n",
+                timeoutNote + "\n\nUntrusted Verification output\n",
               ),
             );
           } else {

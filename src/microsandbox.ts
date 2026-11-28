@@ -76,6 +76,7 @@ import {
   type TerminalExit,
   type TerminalSink,
 } from "./sandbox-runtime.ts";
+import { verificationOutputScript } from "./verification-output.ts";
 
 interface BunTerminal extends AttachedTerminal {
   close(): void;
@@ -1957,28 +1958,36 @@ export class MicrosandboxRuntime implements SandboxRuntime {
   async #collectTimedOutVerification(
     state: State,
   ): Promise<Uint8Array | undefined> {
-    const result = await this.#execute(
-      state,
-      [
-        "/bin/sh",
-        "-ec",
-        `p=${VERIFICATION_TAIL_PATH};
+    const collect = (plain: boolean) =>
+      this.#execute(
+        state,
+        [
+          "/bin/sh",
+          "-ec",
+          `${verificationOutputScript}
+          p=${VERIFICATION_TAIL_PATH};
+          mode=${plain ? "plain" : "excerpt"};
           [ ! -L "\${p%/*}" ] || exit 3;
           for file in "$p.full" "$p"; do
             [ ! -L "$file" ] && [ -f "$file" ] || continue;
-            if (
-              exec 3<"$file" || exit 3;
-              [ -f /proc/self/fd/3 ] || [ -f /dev/fd/3 ] || exit 3;
-              tail -c ${VERIFICATION_TAIL_LIMIT} <&3
-            ); then exit 0; fi
+            if [ "$mode" = excerpt ] && [ "$file" = "$p.full" ]; then
+              verification_output "$file" && exit 0
+            elif [ "$file" = "$p" ]; then
+              verification_output "$file" saved && exit 0
+            else
+              verification_output "$file" plain && exit 0
+            fi
             exit 3
           done
           exit 3`,
-      ],
-      TIMEOUT_TAIL_MS,
-      undefined,
-      VERIFICATION_TAIL_LIMIT,
-    );
+        ],
+        TIMEOUT_TAIL_MS,
+        undefined,
+        VERIFICATION_TAIL_LIMIT,
+      );
+    let result = await collect(false);
+    // A large or still-growing file may outlast the excerpt collection budget.
+    if (result.status === "timed-out") result = await collect(true);
     if (result.status === "exited" && result.exitCode === 3) return;
     if (result.status !== "exited" || result.exitCode !== 0)
       throw new SandboxRuntimeError("collection-failed");

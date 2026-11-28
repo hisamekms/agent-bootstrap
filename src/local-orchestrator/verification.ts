@@ -3,7 +3,6 @@ import { MICROSANDBOX_LIMITS } from "../microsandbox.ts";
 import type { Verification } from "../reviewed-integration.ts";
 import {
   VERIFICATION_FAILURE_VERDICT,
-  VERIFICATION_TAIL_LIMIT,
   VERIFICATION_TAIL_PATH,
   VERIFICATION_TIMEOUT_LIMIT_MS,
 } from "../sandbox-runtime.ts";
@@ -18,6 +17,7 @@ import {
   readLayer,
   writePrivateConfig,
 } from "../config/layers.ts";
+import { verificationOutputScript } from "../verification-output.ts";
 import { ContractError, fields, integer, oneOf } from "./model.ts";
 
 export interface VerificationConfig {
@@ -85,12 +85,19 @@ fi
 
 // A file keeps background children from delaying the verdict by holding a pipe open.
 const verificationScript = `
+${verificationOutputScript}
 p=${VERIFICATION_TAIL_PATH}
 if mkdir -m 700 -- "\${p%/*}"; then
   output="$p.full"
   ( "$@" ) >"$output" 2>&1 3>&-
   status=$?
-  tail -c ${VERIFICATION_TAIL_LIMIT} "$output" >"$p"
+  if [ ! -L "$output" ] && [ -f "$output" ]; then
+    if [ "$status" = 0 ]; then
+      verification_output "$output" plain >"$p"
+    else
+      verification_output "$output" >"$p"
+    fi
+  fi
   rm -f -- "$output"
 else
   ( "$@" ) >/dev/null 2>&1 3>&-
