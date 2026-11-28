@@ -206,7 +206,7 @@ test("exports a private consistent store snapshot and skips unchanged re-exports
   try {
     const db = join(root, "state.db");
     const obs = join(root, "export");
-    const store = OrchestratorStore.open(db);
+    const store = OrchestratorStore.open(db, null);
     try {
       fixture(store);
       const before = readFileSync(db);
@@ -311,12 +311,15 @@ test("the non-interactive analyzer joins target-local audit and telemetry in Duc
     await prepareTargetDirectory(checkout, target.directory, env);
     await prepareTargetDirectory(checkout, otherDirectory, env);
     const state = join(target.directory, "state.db");
-    const store = OrchestratorStore.open(state);
+    const store = OrchestratorStore.open(state, null);
     const { planner, worker, goalId, taskId } = fixture(store);
     store.close();
     // Duplicate IDs make an accidentally target-blind join visible.
     copyFileSync(state, join(otherDirectory, "state.db"));
-    const otherStore = OrchestratorStore.open(join(otherDirectory, "state.db"));
+    const otherStore = OrchestratorStore.open(
+      join(otherDirectory, "state.db"),
+      null,
+    );
     otherStore.setProjectDefaults({ integration: "human" }, operator);
     otherStore.close();
     const audit = new SqliteAudit(join(target.directory, "audit.sqlite"));
@@ -505,7 +508,7 @@ SELECT CASE WHEN (SELECT count(*) FROM actor_runs) = 12
       stderr,
     );
     assert.doesNotMatch(stdout, /blocked\.example/);
-    const resumed = OrchestratorStore.open(state);
+    const resumed = OrchestratorStore.open(state, null);
     try {
       const execution = resumed.createExecution({
         actor: "Researcher",

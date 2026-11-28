@@ -66,7 +66,7 @@ let store: OrchestratorStore;
 beforeEach(() => {
   folder = mkdtempSync(join(tmpdir(), "local-orchestrator-"));
   filename = join(folder, "state.sqlite");
-  store = OrchestratorStore.open(filename);
+  store = OrchestratorStore.open(filename, null);
 });
 
 afterEach(() => {
@@ -195,7 +195,7 @@ test("persists private WAL state, approvals and immutable read records across re
   const { goalId } = approve(pending);
   assert.ok(goalId);
   store.close();
-  store = OrchestratorStore.open(filename);
+  store = OrchestratorStore.open(filename, null);
   const registered = store.getGoal(goalId!);
   assert.partialDeepStrictEqual(registered, {
     status: "active",
@@ -436,7 +436,7 @@ test("version 7 event migration preserves ordering and accepts a full environmen
   } finally {
     db.close();
   }
-  store = OrchestratorStore.open(filename);
+  store = OrchestratorStore.open(filename, null);
   assert.equal(store.activityRevision(), revision);
   assert.deepEqual(store.listEvents({ limit: 10 }), prior);
   const destinations = Array.from(
@@ -479,7 +479,7 @@ test("opening a current database restores the missing host-check inputs table", 
   } finally {
     db.close();
   }
-  store = OrchestratorStore.open(filename);
+  store = OrchestratorStore.open(filename, null);
   assert.deepEqual(store.waitingHostCheckInputs(), []);
 });
 
@@ -578,7 +578,7 @@ test("host-check migration preserves legacy evidence and constrains the new appr
   } finally {
     oldDb.close();
   }
-  store = OrchestratorStore.open(filename);
+  store = OrchestratorStore.open(filename, null);
   assert.deepEqual(store.listEvents({ limit: 20 }), previous);
   assert.equal(store.getTask("G1-1")?.id, taskId);
   assert.ok(store.claimTask(taskId));
@@ -1369,7 +1369,7 @@ test("schema 6 migration preserves legacy Goal policies over project defaults", 
   } finally {
     db.close();
   }
-  store = OrchestratorStore.open(filename);
+  store = OrchestratorStore.open(filename, null);
   assert.deepEqual(store.policySettings().defaults, {
     "goal-registration": "human",
     ...defaults,

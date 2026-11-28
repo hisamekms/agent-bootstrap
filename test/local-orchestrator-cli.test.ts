@@ -3,12 +3,13 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { test } from "node:test";
+import { addProject } from "../src/config/projects.ts";
 import { runCli } from "../src/local-orchestrator/cli.ts";
 import {
   canonicalJson,
   contentDigest,
 } from "../src/local-orchestrator/model.ts";
-import { configEnv } from "./config-fixture.ts";
+import { configEnv, fixtureGit, initConfigRepo } from "./config-fixture.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
 
 const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
@@ -55,16 +56,18 @@ async function cli(
   {
     isTTY = false,
     answer,
+    target,
   }: {
     isTTY?: boolean;
     answer?: (question: string, stdout: string) => string | undefined;
+    target?: string;
   } = {},
 ) {
   let stdout = "";
   let stderr = "";
   const questions: string[] = [];
   const code = await runCli(
-    ["--db", filename, ...args],
+    ["--db", filename, ...(target ? ["--target", target] : []), ...args],
     {
       stdin: process.stdin,
       stdout: { write: (text) => (stdout += text) },
@@ -79,6 +82,12 @@ async function cli(
     configEnv(root),
   );
   return { code, stdout, stderr, questions };
+}
+
+function cliTarget(root: string) {
+  const target = initConfigRepo(join(root, "repo"));
+  addProject(target, undefined, configEnv(root));
+  return target;
 }
 
 test("discard-goal requires a terminal and a target with a custom database", async () => {
@@ -304,18 +313,37 @@ test("a TTY approval shows the proposal first and records a human answer bound t
   const { store } = state;
   const { id, digest } = store.proposeGoal(goal, origin);
   const phrase = `approve ${digest.slice(0, 12)}`;
+  const untargeted = await cli(state, ["approve", id], { isTTY: true });
+  assert.match(untargeted.stderr, /Goal approval with --db requires --target/);
+  assert.deepEqual(untargeted.questions, []);
+  assert.equal(store.getProposal(id)?.status, "pending");
+  const target = cliTarget(state.root);
+  const initialMain = fixtureGit(target, "rev-parse", "refs/heads/main");
+  fixtureGit(target, "checkout", "-b", "incoming");
+  fixtureGit(target, "commit", "--allow-empty", "-m", "new target main");
+  const nextMain = fixtureGit(target, "rev-parse", "HEAD");
+  fixtureGit(target, "checkout", "-b", "work", initialMain);
   const result = await cli(state, ["approve", id], {
     isTTY: true,
+    target,
     answer(question, stdout) {
       assert.equal(question, `Type "${phrase}" to confirm: `);
       assert.equal(JSON.parse(stdout).digest, digest);
       assert.equal(JSON.parse(stdout).content.description, goal.description);
+      fixtureGit(
+        target,
+        "update-ref",
+        "refs/heads/main",
+        nextMain,
+        initialMain,
+      );
       return phrase;
     },
   });
   assert.equal(result.code, 0);
   assert.doesNotMatch(result.stdout, /delegated/);
   assert.equal(store.getProposal(id)?.status, "approved");
+  assert.equal(store.listGoals()[0]?.planningCommit, nextMain);
   const event = store.listEvents({ subjectId: id, limit: 1 })[0];
   assert.ok(event);
   assert.partialDeepStrictEqual(event, {
@@ -323,6 +351,29 @@ test("a TTY approval shows the proposal first and records a human answer bound t
     data: { decision: "approve", digest, answererKind: "human" },
   });
   assert.doesNotMatch(JSON.stringify(event.data), /"delegated"/);
+});
+
+test("an unreadable target main leaves Goal registration pending", async () => {
+  using state = orchestratorFixture("local-orchestrator-cli-");
+  const { store } = state;
+  const { id, digest } = store.proposeGoal(goal, origin);
+  const target = cliTarget(state.root);
+  const result = await cli(state, ["approve", id], {
+    isTTY: true,
+    target,
+    answer() {
+      fixtureGit(target, "update-ref", "-d", "refs/heads/main");
+      return `approve ${digest.slice(0, 12)}`;
+    },
+  });
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /local-main-unavailable\nnext: Restore/);
+  assert.equal(store.getProposal(id)?.status, "pending");
+  assert.deepEqual(store.listGoals(), []);
+  assert.equal(
+    store.listEvents({ subjectId: id, limit: 1 })[0]?.kind,
+    "goal.proposed",
+  );
 });
 
 test("delegated approvals and rejections use the normal confirmation and display attribution", async () => {
@@ -333,6 +384,7 @@ test("delegated approvals and rejections use the normal confirmation and display
     const phrase = `${decision} ${digest.slice(0, 12)}`;
     const result = await cli(state, [decision, id, ...delegationFlags], {
       isTTY: true,
+      ...(decision === "approve" && { target: cliTarget(state.root) }),
       answer: () => phrase,
     });
     assert.equal(result.code, 0);
@@ -470,6 +522,7 @@ test("a change during confirmation fails with the stale digest message", async (
   const before = store.listEvents({ limit: 10 });
   const result = await cli(state, ["approve", id], {
     isTTY: true,
+    target: cliTarget(state.root),
     answer() {
       const changed = { ...goal, title: "Changed while the operator reviewed" };
       const db = new Database(filename);

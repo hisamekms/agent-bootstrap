@@ -45,7 +45,7 @@ const profile = {
 
 async function fixture(t: TestContext) {
   const root = await mkdtemp(join(await realpath("/tmp"), "lo-env-"));
-  const journal = OrchestratorStore.open(join(root, "state.db"));
+  const journal = OrchestratorStore.open(join(root, "state.db"), null);
   t.after(async () => {
     journal.close();
     await rm(root, { recursive: true, force: true });

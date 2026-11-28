@@ -148,12 +148,14 @@ export type StoreErrorCode =
   | "goal-busy"
   | "goal-discard-record-failed"
   | "goal-base-ineligible"
+  | "goal-base-tasks-pending"
   | "goal-base-stale"
   | "goal-base-record-failed"
   | "goal-export-record-failed"
   | "export-head-mismatch"
   | "task-constraints"
   | "context-mismatch"
+  | "local-main-unavailable"
   | "session-busy"
   | "reconcile-changed"
   | "stale-confirmation"
@@ -718,21 +720,43 @@ type Reconciliation = {
   tasks: string[];
 };
 
+type GoalBaseUpdateKind = "branch" | "legacy" | "branchless";
+type LocalMainReader = (() => Promise<string>) | null;
+type ProposalAnswer = {
+  digest: string;
+  approvalDigest?: string;
+  decision: Decision;
+  answerer: Answerer;
+  reasons?: readonly string[];
+  takeover?: true;
+  integrateOnPass?: { acknowledgeProtected: readonly string[] };
+};
+type ExpectedDecisionRule = {
+  ruleId: string | undefined;
+  ruleName: string | undefined;
+};
+
 export class OrchestratorStore {
   readonly #db: Connection;
+  readonly #readLocalMain: LocalMainReader;
   #closed = false;
   #writeFailed = false;
   #changingGoalBranch = false;
   #publishConfig: PublishConfig = publishDefaults;
 
-  private constructor(db: Connection) {
+  private constructor(db: Connection, readLocalMain: LocalMainReader) {
     this.#db = db;
+    this.#readLocalMain = readLocalMain;
   }
 
-  static open(filename: string): OrchestratorStore {
+  static open(
+    filename: string,
+    readLocalMain: LocalMainReader,
+  ): OrchestratorStore {
     let db: Connection | undefined;
     try {
       if (
+        (readLocalMain !== null && typeof readLocalMain !== "function") ||
         typeof filename !== "string" ||
         filename === "" ||
         filename === ":memory:" ||
@@ -891,7 +915,7 @@ export class OrchestratorStore {
           .get()?.journal_mode !== "wal"
       )
         throw new Error();
-      return new OrchestratorStore(connection);
+      return new OrchestratorStore(connection, readLocalMain);
     } catch {
       try {
         db?.close();
@@ -1538,11 +1562,21 @@ export class OrchestratorStore {
   proposeTask(
     content: unknown,
     origin: Origin,
+    expectedPlanningCommit?: string,
   ): PendingReceipt | RegisteredReceipt {
     const input = validateTaskContent(content);
     const source = parseOrigin(origin);
     return this.#write((at) => {
-      const goalId = required(this.#goal(input.goalId)).id;
+      const {
+        id: goalId,
+        baseCommit,
+        planningCommit,
+      } = required(this.#goal(input.goalId));
+      if (
+        expectedPlanningCommit !== undefined &&
+        (baseCommit ?? planningCommit) !== expectedPlanningCommit
+      )
+        throw new OrchestratorStoreError("context-mismatch");
       this.#assertGoalPrAllowsChanges(goalId);
       const dependsOn = input.dependsOn.map((id) => this.#task(id)?.id ?? id);
       if (new Set(dependsOn).size !== dependsOn.length)
@@ -1608,18 +1642,43 @@ export class OrchestratorStore {
     });
   }
 
+  /** Synchronous decisions for Tasks and fixtures that opt out of reading Git. */
   decide(
     proposalId: string,
-    answer: {
-      digest: string;
-      approvalDigest?: string;
-      decision: Decision;
-      answerer: Answerer;
-      reasons?: readonly string[];
-      takeover?: true;
-      integrateOnPass?: { acknowledgeProtected: readonly string[] };
-    },
-    expectedRule?: { ruleId: string | undefined; ruleName: string | undefined },
+    answer: ProposalAnswer,
+    expectedRule?: ExpectedDecisionRule,
+  ): DecisionReceipt {
+    return this.#decide(proposalId, answer, expectedRule, undefined);
+  }
+
+  async decideAsync(
+    proposalId: string,
+    answer: ProposalAnswer,
+    expectedRule?: ExpectedDecisionRule,
+  ): Promise<DecisionReceipt> {
+    let planningCommit: string | undefined;
+    if (this.#readLocalMain && answer.decision === "approve") {
+      const row = this.#read(() => this.#proposal(identifier(proposalId)));
+      if (
+        row?.kind === "goal" &&
+        row.status === "pending" &&
+        row.digest === answer.digest
+      ) {
+        try {
+          planningCommit = gitCommit(await this.#readLocalMain());
+        } catch {
+          throw new OrchestratorStoreError("local-main-unavailable");
+        }
+      }
+    }
+    return this.#decide(proposalId, answer, expectedRule, planningCommit);
+  }
+
+  #decide(
+    proposalId: string,
+    answer: ProposalAnswer,
+    expectedRule: ExpectedDecisionRule | undefined,
+    localMain: string | undefined,
   ): DecisionReceipt {
     const id = identifier(proposalId);
     const input = fields(answer, [
@@ -1791,6 +1850,13 @@ export class OrchestratorStore {
         const error = this.#taskApprovalError(task, goal!);
         if (error) throw new OrchestratorStoreError(error);
       }
+      if (
+        decision === "approve" &&
+        proposal.kind === "goal" &&
+        this.#readLocalMain !== null &&
+        localMain === undefined
+      )
+        throw new OrchestratorStoreError("local-main-unavailable");
       const status = decision === "approve" ? "approved" : "rejected";
       const approvalId = randomUUID();
       this.#run(
@@ -1927,9 +1993,10 @@ export class OrchestratorStore {
         });
       }
       const planningCommit =
-        origin.kind === "actor" && origin.sessionId
+        localMain ??
+        (origin.kind === "actor" && origin.sessionId
           ? this.#sessionSnapshotCommit(origin.sessionId)
-          : null;
+          : null);
       const goalId = randomUUID();
       this.#run(
         `INSERT INTO goals (id, proposal_id, content_json, digest, status, created_at, planning_commit, ref)
@@ -1948,7 +2015,11 @@ export class OrchestratorStore {
         "goal.registered",
         "goal",
         goalId,
-        { proposalId: id, autoMerge: this.#publishConfig.autoMerge },
+        {
+          proposalId: id,
+          autoMerge: this.#publishConfig.autoMerge,
+          planningCommit,
+        },
         correlation,
       );
       return freeze({ status, goalId, ref: required(this.#goal(goalId)).ref });
@@ -3868,11 +3939,21 @@ export class OrchestratorStore {
     );
   }
 
-  #eligibleGoalBase(id: string): string | null {
+  #eligibleGoalBase(id: string, branchless: boolean): string | null {
     const goal = this.#goal(id);
     this.#assertGoalPrAllowsChanges(id);
     if (goal?.status === "cancelled")
       throw new OrchestratorStoreError("goal-inactive");
+    if (
+      goal?.status === "active" &&
+      branchless &&
+      this.#db
+        .query(
+          "SELECT 1 FROM tasks WHERE goal_id = ? AND status IN ('registered', 'running', 'awaiting-integration', 'awaiting-host-check') LIMIT 1",
+        )
+        .get(id)
+    )
+      throw new OrchestratorStoreError("goal-base-tasks-pending");
     if (
       goal?.status !== "active" ||
       !this.#ownsGoalBranch(id) ||
@@ -3885,10 +3966,11 @@ export class OrchestratorStore {
         .query(
           "SELECT 1 FROM proposals WHERE kind IN ('integration', 'host-check') AND (status = 'pending' OR ? IS NULL) AND json_extract(content_json, '$.goalId') = ? LIMIT 1",
         )
-        .get(goal.baseCommit, id)
+        .get(branchless ? null : goal.baseCommit, id)
     )
       throw new OrchestratorStoreError("goal-base-ineligible");
-    if (goal.baseCommit !== null) return gitCommit(goal.baseCommit);
+    if (!branchless && goal.baseCommit !== null)
+      return gitCommit(goal.baseCommit);
     if (
       this.#db
         .query(
@@ -3901,17 +3983,22 @@ export class OrchestratorStore {
         .get(id) ||
       this.#db
         .query(
-          "SELECT 1 FROM events WHERE subject_id = ? AND subject_kind = 'goal' AND kind = 'goal.base-updated' LIMIT 1",
+          `SELECT 1 FROM events WHERE subject_id = ? AND subject_kind = 'goal'
+             AND kind = 'goal.base-updated' AND json_extract(data, '$.branchless') IS NOT 1
+           LIMIT 1`,
         )
         .get(id)
     )
       throw new OrchestratorStoreError("goal-base-ineligible");
-    return null;
+    const pinned = branchless ? (goal.baseCommit ?? goal.planningCommit) : null;
+    if (branchless && pinned === null)
+      throw new OrchestratorStoreError("goal-base-ineligible");
+    return pinned === null ? null : gitCommit(pinned);
   }
 
-  goalBaseForUpdate(goalId: string): string | null {
+  goalBaseForUpdate(goalId: string, branchless = false): string | null {
     return this.#read(() =>
-      this.#eligibleGoalBase(this.#goalId(identifier(goalId))),
+      this.#eligibleGoalBase(this.#goalId(identifier(goalId)), branchless),
     );
   }
 
@@ -3919,11 +4006,14 @@ export class OrchestratorStore {
     goalId: string,
     from: string,
     to: string,
-    legacyBase: boolean,
+    kind: GoalBaseUpdateKind,
   ) {
     const id = identifier(goalId);
     this.#write((at) => {
-      if (this.#eligibleGoalBase(id) !== (legacyBase ? null : from))
+      if (
+        this.#eligibleGoalBase(id, kind === "branchless") !==
+        (kind === "legacy" ? null : from)
+      )
         throw new OrchestratorStoreError("goal-base-stale");
       this.#event(at, "goal.base-update-authorized", "goal", id, {
         from: gitCommit(from),
@@ -3938,7 +4028,7 @@ export class OrchestratorStore {
     from: string,
     to: string,
     moveRef: () => Promise<void>,
-    legacyBase = false,
+    kind: Exclude<GoalBaseUpdateKind, "branchless"> = "branch",
     channel: "cli" | "operator-ui" = "cli",
   ) {
     const id = this.#read(() => this.#goalId(identifier(goalId)));
@@ -3946,7 +4036,10 @@ export class OrchestratorStore {
     gitCommit(to);
     await this.#changeGoalBranch(
       () => {
-        if (this.#eligibleGoalBase(id) !== (legacyBase ? null : from))
+        if (
+          this.#eligibleGoalBase(id, false) !==
+          (kind === "legacy" ? null : from)
+        )
           throw new OrchestratorStoreError("goal-base-stale");
       },
       moveRef,
@@ -3955,12 +4048,60 @@ export class OrchestratorStore {
         this.#event(at, "goal.base-updated", "goal", id, {
           from,
           to,
-          ...(legacyBase && { legacyBase: true }),
+          ...(kind === "legacy" && { legacyBase: true }),
           ...(channel === "operator-ui" && { origin: channel }),
         });
       },
       "goal-base-record-failed",
     );
+  }
+
+  repinBranchlessGoal(
+    goalId: string,
+    from: string,
+    to: string,
+    recordedBase: string | null,
+    channel: "cli" | "operator-ui",
+  ) {
+    const id = identifier(goalId);
+    gitCommit(from);
+    gitCommit(to);
+    this.#write((at) => {
+      if (
+        this.#eligibleGoalBase(id, true) !== from ||
+        this.#goal(id)?.baseCommit !== recordedBase
+      )
+        throw new OrchestratorStoreError("goal-base-stale");
+      // The first Task will import the new pin and create the Goal ref.
+      this.#run(
+        "UPDATE goals SET planning_commit = ?, base_commit = NULL WHERE id = ?",
+        to,
+        id,
+      );
+      if (from !== to) this.#lapseGoalTaskProposals(id, at);
+      this.#event(at, "goal.base-updated", "goal", id, {
+        from,
+        to,
+        branchless: true,
+        ...(channel === "operator-ui" && { origin: channel }),
+      });
+    });
+  }
+
+  #lapseGoalTaskProposals(goalId: string, at: string) {
+    const lapsed = this.#db
+      .query<{ id: string }>(
+        `UPDATE proposals SET status = 'lapsed', decided_at = ?
+         WHERE kind = 'task' AND status = 'pending'
+           AND json_extract(content_json, '$.goalId') = ?
+         RETURNING id`,
+      )
+      .all(at, goalId);
+    for (const { id } of lapsed)
+      this.#event(at, "proposal.lapsed", "proposal", id, {
+        goalId,
+        reason: "goal-base-updated",
+      });
   }
 
   #eligibleGoalDiscard(id: string, expectedClosedPrNumber?: number): void {

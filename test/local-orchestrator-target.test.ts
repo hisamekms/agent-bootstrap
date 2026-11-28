@@ -391,7 +391,7 @@ test("verification CLI scopes audited config to each target and requires a typed
     assert.equal(existsSync(path), true);
     assert.equal((await cli(bootstrap, clear, accept)).code, 0);
     assert.deepEqual(JSON.parse(await readFile(path, "utf8")), { version: 1 });
-    const store = OrchestratorStore.open(join(directory, "state.db"));
+    const store = OrchestratorStore.open(join(directory, "state.db"), null);
     try {
       assert.deepEqual(
         store

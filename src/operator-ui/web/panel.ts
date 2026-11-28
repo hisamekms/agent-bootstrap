@@ -218,6 +218,8 @@ function answerError(code: string) {
       return "現在のポリシーではパネルから回答できません。";
     case "goal-pr-open":
       return goalPrOpenGuidance;
+    case "local-main-unavailable":
+      return "対象リポジトリのローカル main を読み取れません。main を復元してから再度承認してください。";
     case "not-found":
       return "提案が見つかりません。";
     default:
@@ -2119,7 +2121,7 @@ function goalDetail(
           `${formatDuration(goal.budgets.maxExecutionMs)} / ${formatTokens(goal.budgets.maxTokens)} トークン / 再試行 ${goal.budgets.maxRetries} 回`,
         ],
         ["ブランチ", goal.branch],
-        ["ベースコミット", goal.baseCommit ?? "—"],
+        ["ベースコミット", goal.baseCommit ?? goal.planningCommit ?? "—"],
       ]),
     ),
     ...(goal.description ? [modelBox("説明", [goal.description])] : []),
@@ -2924,6 +2926,9 @@ function confirmedAction(
       status.textContent = `${label}。 ${next}`;
     }
     if (code === "goal-pr-open") status.textContent = goalPrOpenGuidance;
+    if (code === "goal-base-tasks-pending")
+      status.textContent =
+        "未完了の Task があります。先に Task を取り消してください。";
     refresh(status.textContent);
   }
 }

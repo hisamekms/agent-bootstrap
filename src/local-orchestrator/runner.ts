@@ -55,6 +55,7 @@ export interface RunnerDeps {
   readonly executorRequiresBase?: boolean;
   /** Model configured for the Reviewer in the harness. */
   readonly model: string;
+  readonly currentMain?: () => Promise<string>;
   /** Host-selected files with paths relative to the repository root. */
   readonly context: (
     commit: string | null,
@@ -678,6 +679,7 @@ export class ActorRunner {
     const commit =
       base ??
       planningGoal?.planningCommit ??
+      (await this.#deps.currentMain?.()) ??
       store.sessionSnapshotCommit(input.sessionId);
     const context = await this.#deps.context(commit, base != null);
     if (context.length >= MICROSANDBOX_LIMITS.files)
@@ -783,7 +785,12 @@ export class ActorRunner {
           base == null ? "planning" : "base",
         );
       await this.#deps.scan?.(JSON.stringify(drafts));
-      const proposals = this.#submit(id, input.sessionId, drafts);
+      const proposals = this.#submit(
+        id,
+        input.sessionId,
+        drafts,
+        planningGoal && commit !== null ? commit : undefined,
+      );
       return { status: "succeeded", result: { proposals } };
     }
     return { status: "failed", result: { code } };
@@ -793,6 +800,7 @@ export class ActorRunner {
     id: string,
     sessionId: string,
     drafts: { goal: GoalContent } | { tasks: TaskDraft[] },
+    expectedPlanningCommit: string | undefined,
   ) {
     const { store } = this.#deps;
     const origin = {
@@ -820,6 +828,7 @@ export class ActorRunner {
           ),
         },
         origin,
+        expectedPlanningCommit,
       );
       dependencyIds.push(
         receipt.status === "registered" ? receipt.taskId : receipt.id,
@@ -946,7 +955,7 @@ export class ActorRunner {
         status: "succeeded",
         result: { code: "human-approval-required", ...verdict },
       };
-    store.decide(proposalId, {
+    await store.decideAsync(proposalId, {
       digest: proposal.digest,
       decision: verdict.decision,
       reasons: verdict.reasons,

@@ -134,8 +134,10 @@ An eligible Goal with a newer local main has a `baseUpdatePreview` in
 `goal.get`. Submit its full `from` and `to` commits to `goal.updateBase`
 with the Goal `id` and a confirmation such as
 `update-goal-base G12 123456789abc`. The host reuses the CLI eligibility
-and ref checks. It records `goal.base-update-authorized` before changing
-the private repository. A changed preview needs a fresh confirmation.
+and ref checks. It records `goal.base-update-authorized` before applying
+the update. For a Goal without a branch, `goal.get` can expose its
+`planningCommit`. Updating that pin lapses pending Task-registration
+proposals in the same transaction. A changed preview needs a fresh confirmation.
 
 `environment.status` reports the target's environment and the current
 Workplace build result. `environment.buildPreview` lists the destinations,

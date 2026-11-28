@@ -623,7 +623,6 @@ export async function startConcierge(
             repoRoot,
             ...(scan ? { scan } : {}),
             store,
-            snapshotCommit: snapshot.commit,
             host: {
               runWorker: runActor(host.runWorker.bind(host)),
               runReviewer,
@@ -694,6 +693,7 @@ export async function startConcierge(
       ...(planner ? { plannerHarness: planner } : {}),
       ...(executor ? { executorRequiresBase: true } : {}),
       model: options.model,
+      currentMain: () => localMainCommit(repoRoot),
       context: async (commit, goalRepository) => {
         if (commit === null || commit === snapshot.commit) return context;
         const pinned = await deps.snapshot(

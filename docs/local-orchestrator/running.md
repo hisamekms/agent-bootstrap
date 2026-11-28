@@ -112,9 +112,18 @@ and live refresh races. [Sign in with ChatGPT evidence record](../codex-subscrip
 
 ## Start or resume
 
-Update local `main` before starting a session, for example after merging
-PRs. The launcher pins local `main` for the Concierge snapshot and new
-Goal planning, regardless of the branch checked out at launch.
+The launcher pins local `main` for the Concierge's read-only repository
+snapshot. The host reads local `main` again when a Goal is registered and
+records the planning commit in `goal.registered`. The Planner and first Task
+use that pin. You can merge changes to local `main` and register new Goals
+without restarting Workplace. Restart or resume Concierge to refresh its own
+repository snapshot.
+
+Goal design reads current local `main` and stops if it cannot read that ref.
+Goal approval also stops and leaves the proposal pending if local `main`
+cannot be read. Restore the local branch before retrying. The Concierge
+session snapshot is only used for Goal design when it matches the current
+commit.
 
 Register the bootstrap checkout once. From the repository root, preview
 the launch with the direct launcher command. The linked command starts an
@@ -294,9 +303,10 @@ Run the launcher and operator CLI from agent-bootstrap. Use the same
 leading `--target` for operator commands to select the target's state.
 The target must be a registered local SHA-1 Git worktree root with a
 local `main` commit. Relative paths resolve from the operator's current
-working directory. The launcher pins the target's local `main` for the
-Concierge snapshot and seeds new Goals from that commit. Planner context
-includes the target's `AGENTS.md`, `README.md`, and tracked file listing.
+working directory. The launcher uses the target's local `main` regardless of
+the checked-out branch. For Task planning, Planner context comes from the
+Goal's pinned commit and includes the target's `AGENTS.md`, `README.md`,
+and tracked file listing.
 For agent-bootstrap, Planner context also includes its local-orchestrator
 docs.
 
@@ -509,10 +519,9 @@ dependency arguments also take short refs.
 
 ## Update an untouched Goal to local main
 
-Keep your local `main` current before starting the launcher. If an active
-Goal already has a pinned branch and its Tasks need changes from a newer
-local `main`, open Goal detail and choose **ベースを更新する**. Review the
-short hashes for the old and new bases and type the displayed phrase.
+If an active Goal needs changes from a newer local `main`, open Goal detail
+and choose **ベースを更新する**. Review the short hashes for the old and
+new bases and type the displayed phrase.
 If either commit changes before submission, review and confirm again.
 The CLI also accepts the same confirmation format.
 
@@ -526,17 +535,31 @@ a custom `--db <path>`, also pass `--target <path>` for the repository the
 launcher targeted. The command uses that repository's local `main` and performs
 no network fetch.
 
-The Goal branch must still point to its recorded base. A running,
-awaiting-integration, or succeeded Task, or a pending integration proposal
-blocks the update. Failed Tasks stay failed. Use `retry-task <taskId>` to
+Before the Goal branch exists, the command updates the Goal's planning pin.
+Cancel any registered, running, or gate-waiting Tasks before retrying a
+branchless update, or wait for them to finish. A succeeded Task still blocks
+the update.
+Pending Task-registration proposals lapse. Ask Planner to propose Tasks again
+using the new pin. A Planner result still in flight for the old pin is
+discarded. An existing Goal branch must still point to its recorded base.
+A running, awaiting-integration, awaiting-host-check, or succeeded Task,
+or a pending integration proposal blocks the update.
+Failed Tasks stay failed. Use `retry-task <taskId>` to
 start a fresh budget window and a new attempt journal on the updated base.
-Use `show <goalId>` or `get_goal` to read the recorded `baseCommit`.
+Use `show <goalId>` or `get_goal` to read the Goal's effective pin in
+`baseCommit` or, when that is null, `planningCommit`.
 
-The command first moves the Git ref with compare-and-swap, then commits
-the new base and its `goal.base-updated` event together in SQLite. If
-recording fails or the command is interrupted after the ref moves, Git and
-SQLite can disagree. Inspect the private Goal branch and the stored base
-and event before retrying.
+For a branchless update, the host re-reads local `main` and checks for a
+private Goal branch before opening the SQLite writer transaction. SQLite
+checks the recorded pin, base, and Task state again. An independent Git
+change after its ref is read can advance `main` or create a private Goal
+branch before the repin is recorded.
+
+For a Goal with a branch, the command first moves the Git ref with
+compare-and-swap, then commits the new base and its `goal.base-updated`
+event together in SQLite. If recording fails or the command is interrupted
+after the ref moves, Git and SQLite can disagree. Inspect the private Goal
+branch and the stored base and event before retrying.
 
 ## Discard an active Goal
 
@@ -570,8 +593,9 @@ agent-bootstrap approve <proposalId>
 ```
 
 With a custom `--db <path>`, also supply `--target <path>` when
-showing, approving or rejecting an integration proposal. Use the same
-target path the launcher used so the CLI can find its pinned candidate.
+approving a Goal or showing, approving or rejecting an integration proposal.
+Use the same target path the launcher used so the CLI can read local
+`main` at Goal registration and find pinned integration candidates.
 
 Treat the target state, audit, observability files, and persistent Claude
 conversation volume as sensitive.

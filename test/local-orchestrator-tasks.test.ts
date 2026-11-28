@@ -74,6 +74,7 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -798,6 +799,205 @@ test(
       from: f.base,
       to: f.next,
       origin: "operator-ui",
+    });
+  },
+);
+
+test(
+  "Workplace re-pins a branchless Goal, lapses its pending Tasks and fences old Planner results",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-ui-base-");
+    const { store } = state;
+    const f = goalBaseFixture(state, false);
+    rmSync(f.bare, { recursive: true });
+    store.recordGoalCommit(f.goalId, f.base, "planning");
+    const taskId = task(store, f.goalId);
+    const { goalId: _goalId, ...draft } = store.getTask(taskId)!.content;
+    store.setGoalPolicy(f.goalId, "task-registration", "human", "operator-ui");
+    const pending = store.proposeTask({ ...draft, goalId: f.goalId }, planner);
+    assert.equal(pending.status, "pending");
+
+    const target = { target: f.repoRoot };
+    const { ref } = store.getGoal(f.goalId)!;
+    const params = {
+      id: ref,
+      confirm: `update-goal-base ${ref} ${f.next.slice(0, 12)}`,
+      from: f.base,
+      to: f.next,
+    };
+    const read = () => readOperatorGoal(store, f.directory, ref, target);
+    const update = () =>
+      operatorAction(store, f.directory, "goal.updateBase", params, target);
+    assert.ok(store.claimTask(taskId));
+    assert.equal((await read())?.baseUpdatePreview, undefined);
+    assert.deepEqual(await update(), {
+      error: { code: "goal-base-tasks-pending" },
+    });
+    assert.equal(store.getGoal(ref)?.planningCommit, f.base);
+    assert.equal(store.getProposal(pending.id)?.status, "pending");
+    store.failTask(taskId, "review-concern");
+    assert.deepEqual((await read())?.baseUpdatePreview, {
+      from: f.base,
+      to: f.next,
+    });
+
+    const sessionId = store.startSession("Concierge", "runtime").id;
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const commits: (string | null)[] = [];
+    const work = runner(store, fixture().executor, {
+      context: async (commit) => {
+        commits.push(commit);
+        return [];
+      },
+      async runPlanner(_plan, id) {
+        entered.resolve();
+        await resume.promise;
+        return {
+          id,
+          outcome: "ok",
+          response: Buffer.from(
+            JSON.stringify({
+              result: JSON.stringify({ tasks: [draft] }),
+            }),
+          ),
+        };
+      },
+    });
+    const input = {
+      mode: "task-decomposition",
+      goalId: f.goalId,
+      sessionId,
+      brief: "Plan a Task",
+    } as const;
+    const oldExecution = await work.requestPlanner(input);
+    const drain = work.drain();
+    await entered.promise;
+    try {
+      assert.deepEqual(await update(), {
+        result: { id: f.goalId, ref, from: f.base, to: f.next },
+      });
+    } finally {
+      resume.resolve();
+      await drain;
+    }
+    assert.equal(existsSync(f.bare), false);
+    assert.equal(store.getGoal(ref)?.planningCommit, f.next);
+    assert.equal(store.getGoal(ref)?.baseCommit, null);
+    assert.equal((await read())?.planningCommit, f.next);
+    assert.equal(store.getTask(taskId)?.status, "failed");
+    assert.equal(store.getProposal(pending.id)?.status, "lapsed");
+    assert.deepEqual(
+      store.listEvents({ subjectId: pending.id, limit: 1 })[0]?.data,
+      {
+        goalId: f.goalId,
+        reason: "goal-base-updated",
+      },
+    );
+    assert.deepEqual(
+      store
+        .listEvents({ subjectId: f.goalId, limit: 20 })
+        .filter(({ kind }) => kind.startsWith("goal.base-update"))
+        .map(({ kind }) => kind),
+      ["goal.base-updated", "goal.base-update-authorized"],
+    );
+    assert.partialDeepStrictEqual(store.getExecution(oldExecution), {
+      status: "failed",
+      result: { code: "context-mismatch" },
+    });
+    assert.equal(store.listProposals({ status: "pending" }).length, 0);
+
+    const newExecution = await work.requestPlanner(input);
+    await work.drain();
+    assert.equal(store.getExecution(newExecution)?.status, "succeeded");
+    assert.equal(store.listProposals({ status: "pending" }).length, 1);
+    assert.deepEqual(commits, [f.base, f.next]);
+    assert.equal((await read())?.baseUpdatePreview, undefined);
+  },
+);
+
+test(
+  "a branchless repin refuses if local main moves after preview",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-tasks-");
+    const { store } = state;
+    const f = goalBaseFixture(state, false);
+    f.bareGit(["update-ref", "-d", f.ref, f.base]);
+    store.recordGoalCommit(f.goalId, f.base, "planning");
+    const preview = await previewGoalBaseUpdate(
+      store,
+      f.repoRoot,
+      f.directory,
+      f.goalId,
+    );
+    assert.equal(preview.to, f.next);
+    f.git(["update-ref", "refs/heads/main", f.base, f.next]);
+    await assert.rejects(preview.apply(), { code: "stale-base" });
+    assert.equal(store.getGoal(f.goalId)?.planningCommit, f.base);
+    assert.deepEqual(f.events(), []);
+  },
+);
+
+test(
+  "a branchless repin refuses a Task approved during the apply Git reads",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-tasks-");
+    const { store } = state;
+    const f = goalBaseFixture(state, false);
+    f.bareGit(["update-ref", "-d", f.ref, f.base]);
+    store.recordGoalCommit(f.goalId, f.base, "planning");
+    store.setGoalPolicy(f.goalId, "task-registration", "human", "operator-ui");
+    const pending = store.proposeTask(
+      {
+        goalId: f.goalId,
+        title: "Task",
+        description: "",
+        acceptance: ["Valid docs"],
+        actor: "Executor",
+        profile: "base",
+        paths: ["docs/"],
+        dependsOn: [],
+        budgets,
+      },
+      planner,
+    );
+    assert.equal(pending.status, "pending");
+    const preview = await previewGoalBaseUpdate(
+      store,
+      f.repoRoot,
+      f.directory,
+      f.goalId,
+    );
+    const applying = preview.apply();
+    const { taskId } = approve(store, pending);
+    await assert.rejects(applying, { code: "goal-base-tasks-pending" });
+    assert.equal(store.getTask(taskId!)?.status, "registered");
+    assert.equal(store.getGoal(f.goalId)?.planningCommit, f.base);
+    assert.deepEqual(f.events(), []);
+  },
+);
+
+test(
+  "update-goal-base re-pins a recorded base when the first Task did not create a branch",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-tasks-");
+    const { store } = state;
+    const f = goalBaseFixture(state);
+    f.bareGit(["update-ref", "-d", f.ref, f.base]);
+
+    const result = await f.cli(f.args);
+    assert.equal(result.code, 0, result.stderr.join(""));
+    assert.equal(f.bareGit(["for-each-ref", f.ref]), "");
+    assert.equal(store.getGoal(f.goalId)?.planningCommit, f.next);
+    assert.equal(store.getGoal(f.goalId)?.baseCommit, null);
+    assert.deepEqual(f.events()[0]?.data, {
+      from: f.base,
+      to: f.next,
+      branchless: true,
     });
   },
 );
@@ -4398,7 +4598,7 @@ test(
         BEGIN SELECT RAISE(ABORT, 'audit failure'); END
       `);
       // An audit write failure quarantines that store connection.
-      const reopened = OrchestratorStore.open(state.filename);
+      const reopened = OrchestratorStore.open(state.filename, null);
       try {
         assert.deepEqual(
           await operatorAction(

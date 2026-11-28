@@ -53,6 +53,7 @@ import {
   OrchestratorStore,
   OrchestratorStoreError,
 } from "../../src/local-orchestrator/store.ts";
+import { localMainCommit } from "../../src/local-orchestrator/tasks.ts";
 import {
   bootstrapCheckout,
   prepareTargetDirectory,
@@ -433,7 +434,9 @@ async function launchConcierge(
   try {
     workplace?.signal.throwIfAborted();
     if (!volumeShell)
-      store = OrchestratorStore.open(join(directory, "state.db"));
+      store = OrchestratorStore.open(join(directory, "state.db"), () =>
+        localMainCommit(repoRoot, true),
+      );
     console.log(`Audit database ${displayedAuditPath}`);
     if (!volumeShell && !workplace)
       console.log(

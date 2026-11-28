@@ -1070,7 +1070,7 @@ test("C9: migrates default and external state, refuses active sessions, and perm
     JSON.stringify(verification("legacy")),
     { mode: 0o600 },
   );
-  const db = OrchestratorStore.open(join(legacy, "state.db"));
+  const db = OrchestratorStore.open(join(legacy, "state.db"), null);
   const { id } = db.startSession("Concierge", "migration-test");
   assert.throws(() => migrate(repo, [other], env), /A lease or run is active/);
   assert.deepEqual(listProjects(env), []);

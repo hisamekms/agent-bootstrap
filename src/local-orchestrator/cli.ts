@@ -76,6 +76,7 @@ import {
   parseHumanDelegate,
 } from "./store.ts";
 import {
+  localMainCommit,
   previewGoalBaseUpdate,
   previewGoalDiscard,
   previewGoalBranchExport,
@@ -839,6 +840,12 @@ async function execute(
           io,
           "Integration proposals with --db also require --target <path>.",
         );
+      if (
+        proposal.kind === "goal" &&
+        command.kind === "approve" &&
+        directory === undefined
+      )
+        return refuse(io, "Goal approval with --db requires --target <path>.");
       await writeCheckedJson({
         ...(await proposalDecisionPreview(
           directory,
@@ -870,7 +877,7 @@ async function execute(
       if ((await io.prompt(`Type "${phrase}" to confirm: `)) !== phrase)
         return refuse(io, "Confirmation did not match. Operation cancelled.");
       await writeCheckedJson(
-        store.decide(proposal.id, {
+        await store.decideAsync(proposal.id, {
           digest,
           decision: command.kind,
           answerer: {
@@ -1051,7 +1058,13 @@ export async function runCli(
     }
     if (db === undefined)
       await prepareTargetDirectory(bootstrapRoot, directory, env);
-    const store = OrchestratorStore.open(db ?? join(directory!, "state.db"));
+    const store = OrchestratorStore.open(
+      db ?? join(directory!, "state.db"),
+      async () => {
+        if (!target) throw new Error("Goal registration requires a target");
+        return localMainCommit(repoRoot, true);
+      },
+    );
     try {
       const note = (message: string) => io.stderr.write(message + "\n");
       const targetScan = configuredCredentialScanner(
@@ -1104,6 +1117,14 @@ export async function runCli(
       store.close();
     }
   } catch (error) {
+    if (
+      error instanceof OrchestratorStoreError &&
+      error.code === "local-main-unavailable"
+    )
+      return refuse(
+        io,
+        "local-main-unavailable\nnext: Restore the target repository's local main branch, then retry Goal approval.",
+      );
     if (error instanceof ClaudeRunError || error instanceof PublishError)
       return refuse(io, error.code);
     if (
@@ -1170,6 +1191,14 @@ export async function runCli(
         "Integration is still uncertain. Inspect the private Goal branch and integration journal. With a custom --db, pass --target for the launcher target.",
       );
     if (command.kind === "update-goal-base") {
+      if (
+        error instanceof OrchestratorStoreError &&
+        error.code === "goal-base-tasks-pending"
+      )
+        return refuse(
+          io,
+          "Goal base update refused (goal-base-tasks-pending). Cancel the Goal's pending Tasks before retrying.",
+        );
       if (
         error instanceof OrchestratorStoreError &&
         error.code === "goal-base-ineligible"
