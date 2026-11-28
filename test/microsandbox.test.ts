@@ -60,6 +60,7 @@ async function createBound(runtime: MicrosandboxRuntime, spec: SandboxSpec) {
 
 type Event = {
   args: string[];
+  pid?: number;
   envKeys: string[];
   env: { PATH: string; MSB_HOME: string; MSB_BACKEND: string };
   workspace?: string;
@@ -91,6 +92,7 @@ import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSyn
 import { createServer } from "node:net";
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { spawn } from 'node:child_process';
 import { truncateSync } from 'node:fs';
 const require_truncate = (p) => truncateSync(p, 512 * 1024 * 1024 + 1);
 const guests = ${JSON.stringify(guests)};
@@ -151,6 +153,7 @@ if (args[0] === '--version') {
   }
   if (mode === 'partial-create-failure' || mode === 'create-and-cleanup-failure') fail();
 } else if (args[0] === 'exec') {
+  event.pid = process.pid;
   log();
   const separator = args.indexOf('--');
   const name = args[separator - 1];
@@ -165,6 +168,12 @@ if (args[0] === '--version') {
   else if (command[0] === 'fixture-cat') process.stdout.write(readFileSync(join(workspace, command[1])));
   else if (command[0] === 'fixture-fail') { process.stderr.write('synthetic guest failure'); process.exitCode = 7; }
   else if (command[0] === 'fixture-sleep') await new Promise(resolve => setTimeout(resolve, 30000));
+  else if (command[0] === 'fixture-held-pipes' || command[0] === 'fixture-exited-with-pipes') {
+    process.on('SIGTERM', () => {});
+    spawn('/bin/sleep', ['3'], { stdio: 'inherit' }).unref();
+    process.stdout.write('pipe is open\\n');
+    if (command[0] === 'fixture-held-pipes') await new Promise(resolve => setTimeout(resolve, 3000));
+  }
   else if (command[0] === 'fixture-echo') { for await (const line of createInterface({ input: process.stdin })) process.stdout.write('echo:' + line + '\\n'); }
   else if (command[0] === 'fixture-long-line') process.stdout.write(Buffer.alloc(2 * 1024 * 1024, 120));
   else if (command[0] === 'fixture-output-limit') process.stdout.write(Buffer.alloc(2 * 1024 * 1024, 120));
@@ -174,6 +183,10 @@ if (args[0] === '--version') {
   }
   else if (command[0] === '/usr/local/bin/bun' || command[3] === 'environment') { /* capture only */ }
   else if (command[0] === '/bin/sh' && String(command[2]).includes('tar -cf')) { if (mode === 'pack-fail') process.exitCode = 1; }
+  else if (command[0] === '/bin/sh' && String(command[2]).includes('for file in "$p.full" "$p";')) {
+    if (mode !== 'verification-timeout-tail') fail();
+    process.stdout.write(Buffer.alloc(${VERIFICATION_TAIL_LIMIT}, 't'));
+  }
   else if (command[0] === '/bin/sh' && (String(command[2]).includes('p=/tmp/agent-bootstrap/commit-message;') || String(command[2]).includes('p=${VERIFICATION_TAIL_PATH};'))) {
     const limit = Number(command[2].match(/head -c ([0-9]+)/)?.[1]);
     if (!limit) fail();
@@ -217,6 +230,12 @@ if (args[0] === '--version') {
   else console.log(JSON.stringify({ vcpu_time_ns: 123, memory_bytes: 456, net_rx_bytes: null }));
 } else if (args[0] === 'rm') {
   log(); if (args[1] !== '--force' || mode === 'create-and-cleanup-failure') fail();
+  if (mode === 'slow-removal') await new Promise(resolve => setTimeout(resolve, 4000));
+  if (mode === 'retry-removal' || mode === 'verification-slow-removal') {
+    writeFileSync(${JSON.stringify(mode)}, mode === 'retry-removal' ? 'normal' : 'slow-removal');
+    if (mode === 'retry-removal') fail();
+    await new Promise(resolve => setTimeout(resolve, 10_000));
+  }
   const names = args[2] === '--label'
     ? readdirSync(guests, { withFileTypes: true }).filter(entry => {
         if (!entry.isDirectory()) return false;
@@ -553,6 +572,148 @@ test("command timeout terminates its subprocess and cleans the sandbox", async (
   });
   assert.equal(result.status, "timed-out");
   assert.equal(result.exitCode, null);
+  await assertCleanup(f);
+});
+
+for (const command of ["fixture-held-pipes", "fixture-exited-with-pipes"]) {
+  test(`command timeout returns while a descendant holds the backend pipes (${command})`, async (t) => {
+    const f = await fixture(t);
+    const handle = await f.runtime.create({});
+    const started = performance.now();
+    const result = await f.runtime.exec(handle, {
+      argv: [command],
+      timeoutMs: 300,
+    });
+    const elapsed = performance.now() - started;
+    assert.equal(result.status, "timed-out");
+    assert.equal(text(result.stdout), "pipe is open\n");
+    assert.ok(elapsed < 2000, `Timed-out exec took ${elapsed} ms`);
+    const pid = (await f.events()).find(({ args }) =>
+      args.includes(command),
+    )!.pid!;
+    const killDeadline = performance.now() + 500;
+    while (true) {
+      try {
+        process.kill(pid, 0);
+      } catch (error) {
+        assert.equal((error as NodeJS.ErrnoException).code, "ESRCH");
+        break;
+      }
+      assert.ok(
+        performance.now() < killDeadline,
+        "Fixture msb exec survived timeout",
+      );
+      await delay(5);
+    }
+    await assertCleanup(f);
+  });
+}
+
+for (const mode of ["slow-removal", "retry-removal"]) {
+  test(`Worker timeout cleans up with the normal removal budget (${mode})`, async (t) => {
+    const f = await fixture(t);
+    const handle = await f.runtime.create({});
+    await f.setMode(mode);
+    const result = await f.runtime.exec(handle, {
+      argv: ["fixture-sleep"],
+      timeoutMs: 100,
+    });
+    assert.equal(result.status, "timed-out");
+    await assertCleanup(f, mode === "slow-removal" ? 1 : 2);
+  });
+}
+
+test(
+  "Verification retries removal with the normal budget after the short deadline",
+  { timeout: 12_000 },
+  async (t) => {
+    const f = await fixture(t);
+    const handle = await f.runtime.create({ verification: true });
+    const result = await f.runtime.exec(handle, {
+      argv: ["fixture-sleep"],
+      timeoutMs: 100,
+    });
+    assert.equal(result.status, "timed-out");
+    await f.setMode("verification-slow-removal");
+    const started = performance.now();
+    await f.runtime.destroy(handle);
+    const elapsed = performance.now() - started;
+    assert.ok(elapsed < 11_000, `Sandbox removal took ${elapsed} ms`);
+    await assertCleanup(f, 2);
+  },
+);
+
+test("Verification timeout leaves only the fixed tail collection available before removal", async (t) => {
+  const f = await fixture(t);
+  const handle = await createBound(f.runtime, { verification: true });
+  const command = { argv: ["fixture-sleep"], timeoutMs: 100 };
+  assert.equal((await f.runtime.exec(handle, command)).status, "timed-out");
+  await assert.rejects(f.runtime.exec(handle, command), /unknown-handle/);
+  await assert.rejects(
+    f.runtime.collect(handle, { tree: true }),
+    /unknown-handle/,
+  );
+  const disguisedTree = Object.assign(
+    Object.create({ verificationTail: true }),
+    {
+      tree: true,
+    },
+  );
+  await assert.rejects(
+    f.runtime.collect(handle, disguisedTree),
+    /unknown-handle/,
+  );
+  assert.equal(
+    (await f.events()).some(({ args }) => args[0] === "rm"),
+    false,
+  );
+  await f.setMode("verification-timeout-tail");
+  assert.deepEqual(
+    (await f.runtime.collect(handle, { verificationTail: true })).files,
+    [
+      {
+        path: VERIFICATION_TAIL_PATH,
+        bytes: Buffer.alloc(VERIFICATION_TAIL_LIMIT, "t"),
+      },
+    ],
+  );
+  const execs = (await f.events()).filter(({ args }) => args[0] === "exec");
+  assert.equal(execs.length, 2);
+  const args = execs[1]!.args;
+  assert.equal(args[args.indexOf("--timeout") + 1], "5s");
+  // Exercise the fixed shell command against local fixture files only.
+  const tail = join(f.guests, handle.id, "tail");
+  const script = args
+    .at(-1)!
+    .replace(VERIFICATION_TAIL_PATH, '"$FIXTURE_TAIL"');
+  const readTail = (setup = "") => {
+    const result = spawnSync("/bin/sh", ["-ec", setup + script], {
+      env: { PATH: "/usr/bin:/bin", FIXTURE_TAIL: tail },
+      timeout: 1000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, text(result.stderr));
+    return result.stdout;
+  };
+  const lastBytes = Buffer.alloc(VERIFICATION_TAIL_LIMIT, 0xff);
+  await writeFile(
+    `${tail}.full`,
+    Buffer.concat([Buffer.from("discard"), lastBytes]),
+  );
+  await writeFile(tail, "finished tail");
+  assert.deepEqual(readTail(), lastBytes);
+  await rm(`${tail}.full`);
+  assert.equal(text(readTail()), "finished tail");
+  await writeFile(`${tail}.replacement`, "replacement");
+  assert.equal(
+    text(
+      readTail(
+        'tail() { mv "$FIXTURE_TAIL.replacement" "$FIXTURE_TAIL"; command tail "$@"; }; ',
+      ),
+    ),
+    "finished tail",
+  );
+  await f.runtime.destroy(handle);
   await assertCleanup(f);
 });
 

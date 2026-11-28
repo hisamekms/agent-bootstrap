@@ -25,11 +25,11 @@ import type {
   goalStatuses,
   operatorGoalList,
   operatorInbox,
-  operatorProblems,
   operatorProposal,
   operatorActivity,
   operatorStatus,
   operatorTaskList,
+  readOperatorProblems,
   readOperatorTask,
 } from "../../local-orchestrator/operator-read.ts";
 import {
@@ -67,7 +67,8 @@ export type TaskSummary = NonNullable<
 export type TaskDetail = NonNullable<
   Awaited<ReturnType<typeof readOperatorTask>>
 >;
-export type Problem = ReturnType<typeof operatorProblems>[number];
+export type VerificationRound = TaskDetail["verificationRounds"][number];
+export type Problem = Awaited<ReturnType<typeof readOperatorProblems>>[number];
 export type PanelInboxItem = ReturnType<typeof operatorInbox>[number];
 export type AnswerableProposal = Extract<
   PanelInboxItem,

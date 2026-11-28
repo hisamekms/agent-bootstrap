@@ -52,10 +52,10 @@ import {
   operatorGoal,
   operatorGoalList,
   operatorInbox,
-  operatorProblems,
   operatorProposal,
   operatorStatus,
   operatorTaskList,
+  readOperatorProblems,
   readOperatorTask,
 } from "./operator-read.ts";
 import {
@@ -862,7 +862,11 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
             result:
               method === "inbox.list"
                 ? project(includeResolved)
-                : operatorProblems(store, includeResolved),
+                : await readOperatorProblems(
+                    store,
+                    stateDirectory,
+                    includeResolved,
+                  ),
           };
         }
         case "inbox.markSeen": {

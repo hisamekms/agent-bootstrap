@@ -2003,6 +2003,79 @@ test("Workplace preview fixtures render refs, turns, and all Goal tabs", async (
   );
 });
 
+test("Task detail shows Verification verdicts and keeps earlier output collapsed", async (t) => {
+  const { elements, click } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "G1-1" });
+  const tail = "<img src=x onerror=alert(1)> fictional timeout output";
+  task.verificationRounds = [
+    {
+      round: 4,
+      verdict: "pass",
+      totalDurationMs: 2000,
+      candidate: "aaaaaabbbbbb",
+    },
+    {
+      round: 3,
+      verdict: "concern",
+      timedOut: true,
+      totalDurationMs: 120_000,
+      cleanupFailedSandboxId: "sandbox-fixture",
+      note: tail,
+    },
+    { round: 2, verdict: "revise", note: "second failure" },
+  ];
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  host.connect();
+  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  await settle();
+  const goals = elements.get("goal-content")!;
+  click(task.goalId, goals);
+  await settle();
+  click(task.id, goals);
+  await settle();
+
+  const detail = goals.find(
+    (node) =>
+      node.tag === "details" &&
+      node.querySelector(":scope > summary")?.textContent === "Task の詳細",
+  );
+  assert.ok(detail);
+  detail.open = true;
+  const rounds = detail.querySelector("ol")!.children;
+  assert.equal(rounds.length, 3);
+  assert.match(
+    rounds[0]!.visibleText,
+    /検証 4 回目通過（最新）所要（全体） 2 秒aaaaaabbbbbb/,
+  );
+  assert.match(
+    rounds[1]!.visibleText,
+    /検証 3 回目懸念あり時間切れ所要（全体） 2 分/,
+  );
+  assert.match(
+    rounds[1]!.visibleText,
+    /検証サンドボックスの削除に失敗しました。 sandbox-fixture/,
+  );
+  assert.match(rounds[2]!.visibleText, /検証 2 回目要修正/);
+  const output = rounds[1]!.querySelector("details")!;
+  assert.equal(output.open, false);
+  assert.equal(output.visibleText, "検証の出力");
+  output.open = true;
+  assert.equal(output.querySelector("pre")?.visibleText, tail);
+  assert.equal(output.querySelector("img"), undefined);
+});
+
 test("Goal publishing binds the fresh head and refreshes conflicts before accepting another phrase", async (t) => {
   const { click, findAction } = decisionDocument(t);
   const methods = createPreviewMethods(

@@ -57,6 +57,7 @@ import {
   type Proposal,
   type TaskDetail,
   type TaskSummary,
+  type VerificationRound,
 } from "./protocol.ts";
 
 import { icon, visual } from "./icons.ts";
@@ -2495,6 +2496,81 @@ function failureCard(task: TaskDetail, command: string | undefined) {
   ];
 }
 
+const verificationVerdicts = {
+  pass: ["通過", "ok"],
+  revise: ["要修正", "warn"],
+  concern: ["懸念あり", "danger"],
+} as const;
+
+function verificationCleanupFailure(sandboxId: string) {
+  return group(
+    "div",
+    "reason",
+    document.createTextNode("検証サンドボックスの削除に失敗しました。 "),
+    textElement("code", sandboxId),
+  );
+}
+
+function verificationResults(rounds: readonly VerificationRound[]) {
+  return group(
+    "ol",
+    "stack",
+    ...rounds.map(
+      (
+        {
+          round,
+          verdict,
+          timedOut,
+          totalDurationMs,
+          candidate,
+          note,
+          cleanupFailedSandboxId,
+        },
+        index,
+      ) => {
+        const [label, tone] = verificationVerdicts[verdict];
+        const duration =
+          totalDurationMs === undefined
+            ? "—"
+            : totalDurationMs < 1000
+              ? "1 秒未満"
+              : totalDurationMs < 60_000
+                ? `${Math.floor(totalDurationMs / 1000)} 秒`
+                : formatDuration(totalDurationMs);
+        return group(
+          "li",
+          "",
+          group(
+            "div",
+            "rowline",
+            textElement("span", `検証 ${round} 回目`),
+            chip(
+              index === 0 && verdict === "pass" ? "通過（最新）" : label,
+              tone,
+            ),
+            ...(timedOut ? [chip("時間切れ", "warn")] : []),
+            textElement("span", `所要（全体） ${duration}`, "meta"),
+            ...(candidate ? [textElement("code", candidate, "meta")] : []),
+          ),
+          ...(cleanupFailedSandboxId
+            ? [verificationCleanupFailure(cleanupFailedSandboxId)]
+            : []),
+          ...(note
+            ? [
+                group(
+                  "details",
+                  "",
+                  textElement("summary", "検証の出力", "meta"),
+                  textElement("pre", note, "model-content"),
+                ),
+              ]
+            : []),
+        );
+      },
+    ),
+  );
+}
+
 function taskDetail(
   task: TaskDetail,
   delegation: Node,
@@ -2597,12 +2673,22 @@ function taskDetail(
       "details",
       "card",
       textElement("summary", "Task の詳細"),
-      ...(task.verificationNote
+      ...(task.verificationRounds?.length
         ? [
-            sectionTitle("検証の失敗出力"),
-            textElement("pre", task.verificationNote, "model-content"),
+            sectionTitle("検証結果"),
+            verificationResults(task.verificationRounds),
           ]
-        : []),
+        : task.verificationNote
+          ? [
+              sectionTitle("検証の失敗出力"),
+              group(
+                "details",
+                "",
+                textElement("summary", "検証の出力", "meta"),
+                textElement("pre", task.verificationNote, "model-content"),
+              ),
+            ]
+          : []),
       ...(task.category
         ? [modelBox("Planner の申告カテゴリー", [task.category])]
         : []),
@@ -4228,6 +4314,9 @@ function problemCard(
           ? [time(row.at), document.createTextNode(" · ")]
           : []),
         document.createTextNode(row.detail),
+        ...("cleanupFailedSandboxIds" in row
+          ? row.cleanupFailedSandboxIds.map(verificationCleanupFailure)
+          : []),
         ...("rejectedPaths" in row && row.rejectedPaths?.length
           ? [rejectedPaths(row.rejectedPaths)]
           : []),

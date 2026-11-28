@@ -69,10 +69,14 @@ type EventDetails = {
   "environment.resolve-authorized": EnvironmentPaths;
   "verification.finished": {
     readonly failure?:
-      "env-lock-mismatch" | "env-output-collision" | "env-missing";
+      | "env-lock-mismatch"
+      | "env-output-collision"
+      | "env-missing"
+      | "timed-out";
     readonly tests?: { readonly passed: number; readonly failed: number };
     readonly tailDigest?: string;
     readonly notes?: string;
+    readonly cleanupFailedSandboxId?: string;
   };
   "candidate.created": {
     /** Tree mode only. The paths are recomputed from the pinned diff. */
@@ -122,13 +126,16 @@ function decode(value: unknown): IntegrationEvent {
   const hasFailure =
     kind === "verification.finished" && Object.hasOwn(data, "failure");
   const missingEnvironment = hasFailure && data.failure === "env-missing";
+  const timedOut = hasFailure && data.failure === "timed-out";
   if (
     missingEnvironment
       ? data.review !== "failed"
-      : hasFailure &&
-        (data.review !== "revise" ||
-          (data.failure !== "env-lock-mismatch" &&
-            data.failure !== "env-output-collision"))
+      : timedOut
+        ? data.review !== "concern"
+        : hasFailure &&
+          (data.review !== "revise" ||
+            (data.failure !== "env-lock-mismatch" &&
+              data.failure !== "env-output-collision"))
   )
     throw new Error("Invalid integration event fields");
   const hasTests =
@@ -137,14 +144,20 @@ function decode(value: unknown): IntegrationEvent {
     kind === "verification.finished" && Object.hasOwn(data, "tailDigest");
   const hasNotes =
     kind === "verification.finished" && Object.hasOwn(data, "notes");
+  const hasCleanupFailedSandboxId =
+    kind === "verification.finished" &&
+    Object.hasOwn(data, "cleanupFailedSandboxId");
   if (
+    (hasCleanupFailedSandboxId &&
+      (!timedOut ||
+        typeof data.cleanupFailedSandboxId !== "string" ||
+        !/^[a-zA-Z0-9_-]{1,128}$/.test(data.cleanupFailedSandboxId))) ||
     (hasTailDigest &&
-      (hasFailure ||
-        data.review !== "revise" ||
+      ((!timedOut && (hasFailure || data.review !== "revise")) ||
         typeof data.tailDigest !== "string" ||
         !fields.digest.test(data.tailDigest))) ||
     (hasNotes &&
-      (!hasTailDigest ||
+      ((!hasTailDigest && !timedOut) ||
         typeof data.notes !== "string" ||
         !fields.notes.test(data.notes)))
   )
@@ -195,6 +208,7 @@ function decode(value: unknown): IntegrationEvent {
     hasTests,
     hasTailDigest,
     hasNotes,
+    hasCleanupFailedSandboxId,
     hasProtectedCount,
     hasMessageDigest,
     hasProtectedDigest,

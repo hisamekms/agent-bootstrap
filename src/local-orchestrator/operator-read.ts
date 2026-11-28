@@ -21,7 +21,9 @@ import {
 import {
   MAX_REVISIONS,
   VERIFICATION_NOTE_LIMIT_BYTES,
+  type IntegrationJournal,
 } from "../integration-journal.ts";
+import { VERIFICATION_TAIL_LIMIT } from "../sandbox-runtime.ts";
 import {
   inboxLimit,
   projectInbox,
@@ -923,6 +925,46 @@ export function operatorTask(store: OrchestratorStore, key: string) {
   };
 }
 
+export type VerificationRound = {
+  round: number;
+  verdict: "pass" | "revise" | "concern";
+  timedOut?: true;
+  totalDurationMs?: number;
+  candidate?: string;
+  note?: string;
+  cleanupFailedSandboxId?: string;
+};
+
+const verificationRoundLimit = 8;
+
+async function readScreenedVerificationNote(
+  journal: IntegrationJournal,
+  digest: string | undefined,
+  scan: CredentialScanner,
+  displayLimit = VERIFICATION_NOTE_LIMIT_BYTES,
+): Promise<string | undefined> {
+  if (!digest) return;
+  try {
+    const bytes = await journal.readNote(digest, VERIFICATION_NOTE_LIMIT_BYTES);
+    const note = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    if (bytes.length <= displayLimit) {
+      await scan(note, JSON.stringify(note));
+      return note;
+    }
+    // Keep the end of the tail and start on a UTF-8 boundary.
+    let start = bytes.length - displayLimit;
+    while ((bytes[start]! & 0xc0) === 0x80) start++;
+    const tail = new TextDecoder("utf-8", { fatal: true }).decode(
+      bytes.subarray(start),
+    );
+    // Truncation can introduce a match for an anchored credential pattern.
+    await scan(note, JSON.stringify(note), tail, JSON.stringify(tail));
+    return tail;
+  } catch {
+    // A missing or withheld diagnostic leaves the Task detail available.
+  }
+}
+
 export async function readTaskVerificationNote(
   directory: string,
   { id, retries }: Pick<Task, "id" | "retries">,
@@ -933,20 +975,80 @@ export async function readTaskVerificationNote(
     const latest = (await journal.read()).findLast(
       (event) => event.kind === "verification.finished",
     );
-    if (
-      latest?.kind !== "verification.finished" ||
-      latest.review === "pass" ||
-      !latest.notes
-    )
-      return;
-    const note = new TextDecoder("utf-8", { fatal: true }).decode(
-      await journal.readNote(latest.notes, VERIFICATION_NOTE_LIMIT_BYTES),
-    );
-    await scan(note, JSON.stringify(note));
-    return note;
+    if (latest && latest.review !== "pass")
+      return readScreenedVerificationNote(journal, latest.notes, scan);
   } catch {
-    // A missing or withheld diagnostic leaves the Task detail available.
+    // A missing or unreadable journal leaves the Task detail available.
   }
+}
+
+async function readVerificationHistory(
+  directory: string,
+  { id, retries }: Pick<Task, "id" | "retries">,
+  scan = builtInCredentialScanner,
+) {
+  const results: {
+    journal: IntegrationJournal;
+    notes: string | undefined;
+    retry: number;
+    round: VerificationRound;
+  }[] = [];
+  for (let retry = 0; retry <= retries; retry++) {
+    const journal = taskJournal(directory, id, retry);
+    const events = await journal.read().catch(() => []);
+    for (const [index, finished] of events.entries()) {
+      if (finished.kind !== "verification.finished") continue;
+      const authorized = events[index - 1];
+      const pin =
+        authorized?.kind === "verification.authorized" &&
+        authorized.digest === finished.digest
+          ? authorized
+          : undefined;
+      const totalDurationMs =
+        pin && Date.parse(finished.at) - Date.parse(pin.at);
+      results.push({
+        journal,
+        notes: finished.notes,
+        retry,
+        round: {
+          round: results.length + 1,
+          verdict:
+            finished.review === "pass" || finished.review === "revise"
+              ? finished.review
+              : "concern",
+          ...(finished.failure === "timed-out" && { timedOut: true }),
+          ...(finished.cleanupFailedSandboxId && {
+            cleanupFailedSandboxId: finished.cleanupFailedSandboxId,
+          }),
+          ...(pin && { candidate: pin.candidate.slice(0, 12) }),
+          ...(totalDurationMs !== undefined &&
+            totalDurationMs >= 0 && {
+              totalDurationMs,
+            }),
+        },
+      });
+    }
+  }
+  const verificationRounds = await Promise.all(
+    results
+      .slice(-verificationRoundLimit)
+      .reverse()
+      .map(async ({ journal, notes, round }) => {
+        const note = await readScreenedVerificationNote(
+          journal,
+          notes,
+          scan,
+          VERIFICATION_TAIL_LIMIT,
+        );
+        return note ? { ...round, note } : round;
+      }),
+  );
+  const latest = results.at(-1);
+  const verificationNote =
+    latest?.retry === retries && latest.round.verdict !== "pass"
+      ? await readScreenedVerificationNote(latest.journal, latest.notes, scan)
+      : undefined;
+  return { verificationRounds, ...(verificationNote && { verificationNote }) };
 }
 
 export async function readOperatorTask(
@@ -957,12 +1059,7 @@ export async function readOperatorTask(
 ) {
   const task = operatorTask(store, key);
   if (!task) return null;
-  const verificationNote = await readTaskVerificationNote(
-    directory,
-    task,
-    scan,
-  );
-  return { ...task, ...(verificationNote ? { verificationNote } : {}) };
+  return { ...task, ...(await readVerificationHistory(directory, task, scan)) };
 }
 
 export function operatorProblems(
@@ -1023,6 +1120,40 @@ export function operatorProblems(
       ...(rejectedPaths && { rejectedPaths }),
     };
   });
+  return limitProblems(problems);
+}
+
+export async function readOperatorProblems(
+  store: OrchestratorStore,
+  directory: string,
+  includeResolved = false,
+) {
+  const problems = await Promise.all(
+    operatorProblems(store, includeResolved).map(async (problem) => {
+      const { taskId, expectedRetries } = problem;
+      if (
+        problem.kind !== "task-failed" ||
+        !taskId ||
+        expectedRetries === undefined
+      )
+        return problem;
+      const events = await taskJournal(directory, taskId, expectedRetries)
+        .read()
+        .catch(() => []);
+      const cleanupFailedSandboxIds = events.flatMap((event) =>
+        event.kind === "verification.finished" && event.cleanupFailedSandboxId
+          ? [event.cleanupFailedSandboxId]
+          : [],
+      );
+      return cleanupFailedSandboxIds.length
+        ? { ...problem, cleanupFailedSandboxIds }
+        : problem;
+    }),
+  );
+  return limitProblems(problems);
+}
+
+function limitProblems<T>(problems: T[]): T[] {
   // Rejected paths can make a full 200-item page larger than a socket reply.
   let bytes = 0;
   const limit = problems.findIndex((problem) => {

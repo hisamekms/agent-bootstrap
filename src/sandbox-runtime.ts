@@ -285,7 +285,9 @@ export interface ExecResult {
   readonly stderr: Uint8Array;
 }
 
-/** Either named small files, or the whole workspace except `.git` as a tar. */
+/** Named bounded files, a workspace tar, or the fixed Verification diagnostic.
+ * A timed-out Verification handle may remain available for its diagnostic
+ * until the host destroys it. */
 export type CollectSpec =
   | { readonly paths: readonly string[] }
   | { readonly tree: true }
