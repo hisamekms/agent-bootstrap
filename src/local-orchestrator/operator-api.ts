@@ -421,10 +421,16 @@ export async function goalPublishAction(
         "expectedHead",
         "confirm",
         "expectedPr",
+        "operatorTitle",
       ]);
       const id = identifier(input.id);
       const head = gitCommit(input.expectedHead);
       if (typeof input.confirm !== "string") throw new ContractError();
+      if (
+        input.operatorTitle !== undefined &&
+        typeof input.operatorTitle !== "string"
+      )
+        throw new ContractError();
       if (!publisher) return failure("publish-disabled");
       const goal = store.getGoal(id);
       if (!goal) return failure("not-found");
@@ -439,7 +445,14 @@ export async function goalPublishAction(
           state: oneOf(state, ["open", "closed", "merged"]),
         };
       }
-      return { result: await publisher.publish(goal.id, head, expectedPr) };
+      return {
+        result: await publisher.publish(
+          goal.id,
+          head,
+          expectedPr,
+          input.operatorTitle,
+        ),
+      };
     }
     if (method === "goal.merge" || method === "goal.closePr") {
       const input = fields(

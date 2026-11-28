@@ -88,6 +88,7 @@ export type PublishFailure =
   | "unsafe-repository"
   | "publish-non-fast-forward"
   | "publish-screen-blocked"
+  | "publish-invalid-title"
   | "publish-push-failed"
   | "publish-pr-failed"
   | "publish-merge-failed"

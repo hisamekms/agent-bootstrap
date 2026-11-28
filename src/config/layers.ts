@@ -7,6 +7,13 @@ import {
   type PublishConfig,
 } from "../publish/port.ts";
 import { codexExecutorOptions } from "../local-orchestrator/codex-executor.ts";
+import {
+  commitScope,
+  commitScopeLimit,
+  commitSubjectLimit,
+  commitType,
+  type CommitConvention,
+} from "../commit-convention.ts";
 import { randomUUID } from "node:crypto";
 import {
   closeSync,
@@ -111,6 +118,7 @@ export interface Config {
   repositories?: { root: string };
   verification?: VerificationConfig;
   review?: { humanPaths: readonly string[] };
+  commits?: CommitConvention;
   hostChecks?: readonly HostCheckDeclaration[];
   claude?: Record<string, unknown>;
   profiles?: Profiles;
@@ -593,6 +601,7 @@ export function parseConfig(
   if (layer === "user")
     keys.push("volumes", "secrets", "microsandbox", "repositories");
   if (layer === "local") keys.push("hostChecks", "review");
+  if (layer !== "user") keys.push("commits");
   const raw = record(value, key, next);
   if (Object.hasOwn(raw, "hostChecks") && layer !== "local")
     invalid("hostChecks", "Allowed only in private local.json.", next);
@@ -606,6 +615,7 @@ export function parseConfig(
       next,
     );
   for (const field of [
+    "commits",
     "claude",
     "mounts",
     "volumes",
@@ -620,6 +630,66 @@ export function parseConfig(
   record(raw, key, next, keys);
   if (raw.version !== 1)
     invalid("version", "Expected configuration version 1.", next);
+  if ("commits" in raw) {
+    const commits = record(raw.commits, "commits", next, [
+      "convention",
+      "types",
+      "scopes",
+      "subjectLanguage",
+      "maxSubjectLength",
+    ]);
+    if (commits.convention !== "conventional")
+      invalid("commits.convention", 'Only "conventional" is supported.', next);
+    for (const [field, pattern] of [
+      ["types", commitType],
+      ["scopes", commitScope],
+    ] as const) {
+      if (field === "scopes" && !Object.hasOwn(commits, field)) continue;
+      const entries = commits[field];
+      if (
+        !Array.isArray(entries) ||
+        entries.length < 1 ||
+        entries.length > 32 ||
+        !entries.every(
+          (entry) =>
+            typeof entry === "string" &&
+            (field !== "scopes" || entry.length <= commitScopeLimit) &&
+            pattern.test(entry),
+        ) ||
+        new Set(entries).size !== entries.length
+      )
+        invalid(
+          `commits.${field}`,
+          "Expected 1 to 32 distinct lowercase identifiers of up to 32 characters.",
+          next,
+        );
+    }
+    const { subjectLanguage, maxSubjectLength } = commits;
+    if (
+      Object.hasOwn(commits, "subjectLanguage") &&
+      (typeof subjectLanguage !== "string" ||
+        !subjectLanguage.length ||
+        subjectLanguage.trim() !== subjectLanguage ||
+        /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(subjectLanguage) ||
+        [...subjectLanguage].length > 64)
+    )
+      invalid(
+        "commits.subjectLanguage",
+        "Expected a single line of 1 to 64 characters without surrounding whitespace.",
+        next,
+      );
+    if (
+      typeof maxSubjectLength !== "number" ||
+      !Number.isInteger(maxSubjectLength) ||
+      maxSubjectLength < 1 ||
+      maxSubjectLength > commitSubjectLimit
+    )
+      invalid(
+        "commits.maxSubjectLength",
+        `Expected an integer from 1 to ${commitSubjectLimit}.`,
+        next,
+      );
+  }
   if ("microsandbox" in raw) {
     const { home } = record(raw.microsandbox, "microsandbox", next, ["home"]);
     if (typeof home !== "string" || !isAbsolute(home))
@@ -1083,6 +1153,10 @@ export function mergeConfig(
     if (current.verification) {
       config.verification = current.verification;
       sources.verification = layer;
+    }
+    if (layer !== "user" && current.commits) {
+      config.commits = current.commits;
+      sources.commits = layer;
     }
     for (const [role, value] of Object.entries(current.profiles ?? {})) {
       (config.profiles ??= {})[role as ProfileRole] = value;

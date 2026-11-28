@@ -47,6 +47,7 @@ const failureCodes = [
   "approval-forbidden",
   "branch-collision",
   "candidate-failed",
+  "invalid-commit-subject",
   "candidate-mismatch",
   "closed",
   "context-mismatch",

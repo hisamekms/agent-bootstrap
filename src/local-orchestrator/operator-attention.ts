@@ -38,6 +38,7 @@ const failureLabels = new Map([
   ["goal-base-mismatch", "Goal のベースの不一致"],
   ["host-error", "ホストエラー"],
   ["integration-rejected", "統合の却下"],
+  ["invalid-commit-subject", "コミット件名が規約に従っていません"],
   ["mount-busy", "マウントが使用中"],
   ["path-violation", "パス違反"],
   ["prompt-too-large", "入力サイズ超過"],

@@ -1,7 +1,13 @@
 import { VolumeError } from "../src/volumes/volume.ts";
-import { claudeCodeCommand } from "../src/claude-code.ts";
+import {
+  CLAUDE_WORKER_USAGE_MARKER,
+  claudeCodeCommand,
+} from "../src/claude-code.ts";
 import { createCredentialScanner } from "../src/local-orchestrator/credential-scan.ts";
-import { createClaudePolicy } from "../src/local-orchestrator/claude-policy.ts";
+import {
+  createClaudePolicy,
+  managedClaudeSettings,
+} from "../src/local-orchestrator/claude-policy.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -3086,6 +3092,93 @@ test("the trusted host refuses authorization substitution on Anthropic hosts bef
     );
   }
   assert.deepEqual(calls, []);
+});
+
+test("configured Claude tree collection requires the commit message file", async (t) => {
+  const managedPath = fixture(t) + ".managed";
+  const file = Buffer.from("feat: from the file");
+  const envelope = "fix: from the envelope";
+  let artifact: Buffer | undefined = file;
+  const { host } = observedFixture(
+    t,
+    {
+      async exec() {
+        return {
+          status: "exited",
+          exitCode: 0,
+          stdout: Buffer.from('{"tool":"collect"}'),
+          stderr: Buffer.from(
+            "\n" +
+              CLAUDE_WORKER_USAGE_MARKER +
+              JSON.stringify({
+                result: JSON.stringify({ commitMessage: envelope }),
+              }),
+          ),
+        };
+      },
+      async collect(_handle, spec) {
+        assert.deepEqual(spec, { tree: true });
+        return { files: [], ...(artifact ? { message: artifact } : {}) };
+      },
+    },
+    undefined,
+    {
+      claude: {
+        auth: "external",
+        managedSettings(actor, shell, paths, auth, fileOnly) {
+          const settings = managedClaudeSettings(
+            actor,
+            shell,
+            paths,
+            auth,
+            fileOnly,
+          );
+          assert.equal(
+            settings.permissions.allow.includes(
+              "Write(//tmp/agent-bootstrap/commit-message)",
+            ),
+            fileOnly === true,
+          );
+          assert.ok(
+            !settings.permissions.allow.includes(
+              "Write(//tmp/agent-bootstrap/**)",
+            ),
+          );
+          if (fileOnly) {
+            const tmpFileRules = settings.permissions.allow.filter(
+              (rule) =>
+                /^(?:Read|Edit|Write)\(/.test(rule) &&
+                !rule.includes("//workspace/"),
+            );
+            // A sibling file must receive no managed file-tool permission.
+            assert.deepEqual(tmpFileRules, [
+              "Read(//tmp/agent-bootstrap/commit-message)",
+              "Edit(//tmp/agent-bootstrap/commit-message)",
+              "Write(//tmp/agent-bootstrap/commit-message)",
+            ]);
+          }
+          writeFileSync(managedPath, JSON.stringify(settings));
+          return managedPath;
+        },
+        note() {},
+      },
+    },
+  );
+  const treePlan = {
+    ...plan,
+    sandbox: { claude: true as const },
+    collectPaths: [],
+    collectTree: true as const,
+  };
+  const legacy = await host.runWorker(treePlan);
+  assert.equal(Buffer.from(legacy.artifacts!.message!).toString(), envelope);
+  const required = { ...treePlan, commitMessageFileOnly: true as const };
+  const configured = await host.runWorker(required);
+  assert.deepEqual(configured.artifacts!.message, file);
+  artifact = undefined;
+  const missing = await host.runWorker(required);
+  assert.equal(missing.outcome, "ok");
+  assert.equal(missing.artifacts!.message, undefined);
 });
 
 test("mount authorization commits before the host acquires a lease", async (t) => {

@@ -59,8 +59,12 @@ In tree mode the Worker may propose a commit message in
 files larger than 4096 bytes. The host requires valid UTF-8, removes control
 characters other than newline and tab, trims whitespace, and truncates the
 subject to 72 Unicode code points. It limits the final message, including
-the host's `Agent-Bootstrap-Worker-Run` trailer, to 2048 bytes. An absent
-or unusable proposal gets the subject `Candidate from Worker run <id>`.
+the host's `Agent-Bootstrap-Worker-Run` trailer, to 2048 bytes. By default,
+an absent or unusable proposal gets the subject `Candidate from Worker run <id>`.
+When the target configures `commits`, the message file is required and
+the host checks the sanitised subject before truncation. A missing or
+invalid subject uses a Task revision, with the workspace carried forward
+and a fixed host note for the Executor.
 The Reviewer receives the final message at `/review/candidate.message`.
 The integration journal stores its SHA-256 digest.
 The adapter checks size before and after copying. Microsandbox's copy

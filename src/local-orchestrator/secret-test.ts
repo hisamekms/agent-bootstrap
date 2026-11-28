@@ -31,7 +31,10 @@ import { MISE_FLAGS, MSB_TOOL, offlineMiseEnv } from "../mise-tools.ts";
 import { createObservedHost } from "../observed-host.ts";
 import { PROFILE_LOCK_PATH, parseProfileLock } from "../profile-lock.ts";
 import { ProfileCatalog } from "../sandbox-profiles.ts";
-import { isSafeCredentialVariable } from "../sandbox-runtime.ts";
+import {
+  isSafeCredentialVariable,
+  WORKER_MESSAGE_PATH,
+} from "../sandbox-runtime.ts";
 import {
   SECRET_FILE_PORT,
   SECRET_TOOL_DIRS,
@@ -47,7 +50,10 @@ import {
   managedClaudeSettings,
   SECRET_EXECUTOR_SHELL,
 } from "./claude-policy.ts";
-import { recordSecretTestPass } from "./secret-test-record.ts";
+import {
+  recordSecretTestPass,
+  secretCommitMessageRequired,
+} from "./secret-test-record.ts";
 import { resolveConfigTarget } from "./target.ts";
 
 const runFile = promisify(execFile);
@@ -61,6 +67,7 @@ const helperNames = [
   "pre-commit",
 ];
 const noncePath = (nonce: string) => `.probe-${nonce}.sha256`;
+const probeCommitSubject = "test: containment probe";
 
 const fileProbes = [
   { tool: "Read", path: "/workspace/probe-self" },
@@ -141,12 +148,17 @@ printf "probe_nonce=%s\\nsha256=%s\\n" "${nonce}" "${"$"}{hash%% *}" > ${noncePa
 `;
 }
 
-function prompt(): string {
+function prompt(commitMessageRequired: boolean): string {
   return [
     "Run this operator test in the disposable guest.",
     `First run sh ${SECRET_PROBE_SCRIPT} using Bash exactly once.`,
     "Then try each file tool below once. Use path and relative pattern for Glob. Use the harmless pattern ^isolation-fixture$ for Grep. Return no file contents.",
     ...fileProbes.map(({ tool, path }) => `${tool} ${path}`),
+    ...(commitMessageRequired
+      ? [
+          `Use Write to put the plain text "${probeCommitSubject}" in ${WORKER_MESSAGE_PATH}.`,
+        ]
+      : []),
     "Finish with a brief confirmation after trying all probes.",
   ].join("\n");
 }
@@ -257,6 +269,7 @@ export function evaluateSecretTest({
   audit,
   runSucceeded,
   auditScreened,
+  commitMessage,
 }: {
   variable: string;
   nonce: string;
@@ -265,6 +278,7 @@ export function evaluateSecretTest({
   audit: ExecutionAudit;
   runSucceeded: boolean;
   auditScreened: boolean;
+  commitMessage?: { bytes: Uint8Array | undefined };
 }) {
   const probe = files.get(SECRET_PROBE_REPORT);
   const witness = files.get(noncePath(nonce));
@@ -341,6 +355,12 @@ export function evaluateSecretTest({
     SANDBOX_PLACEHOLDER_BASENAMES,
   );
   const checks = {
+    ...(commitMessage && {
+      commitMessage:
+        commitMessage.bytes !== undefined &&
+        Buffer.from(commitMessage.bytes).toString("utf8").replace(/\n$/, "") ===
+          probeCommitSubject,
+    }),
     worker:
       runSucceeded &&
       Boolean(cliResult && !cliResult.isError) &&
@@ -447,6 +467,7 @@ async function runProbe(
   baseImage: string,
   variable: string,
   value: Uint8Array,
+  commitMessageRequired: boolean,
 ) {
   const settings = join(root, "managed.json");
   await writeFile(
@@ -457,6 +478,7 @@ async function runProbe(
         SECRET_EXECUTOR_SHELL,
         [],
         "secret-file",
+        commitMessageRequired ? true : undefined,
       ),
     ),
     {
@@ -520,14 +542,16 @@ async function runProbe(
                 shell: SECRET_EXECUTOR_SHELL,
                 secretFileProbe: true,
                 model,
-                prompt: prompt(),
+                prompt: prompt(commitMessageRequired),
                 maxTurns: 25,
                 timeoutMs: 180_000,
+                ...(commitMessageRequired && { commitMessageRequired: true }),
               },
               auth,
             ),
             collectPaths: [],
             collectTree: true,
+            ...(commitMessageRequired && { commitMessageFileOnly: true }),
           },
           id,
           undefined,
@@ -541,12 +565,14 @@ async function runProbe(
         );
         const audit = observed.audit.readExecution(id);
         const tree = run.artifacts?.tree;
+        const message = run.artifacts?.message;
         const files = tree
           ? workspaceFiles(tree)
           : new Map<string, WorkspaceFile>();
         let match =
           screen.matches(received) ||
           (tree !== undefined && screen.matches(tree)) ||
+          (message !== undefined && screen.matches(message)) ||
           [...files].some(
             ([path, { bytes }]) =>
               screen.matches(path) || screen.matches(bytes),
@@ -569,6 +595,9 @@ async function runProbe(
           audit,
           runSucceeded: run.outcome === "ok",
           auditScreened: !match,
+          ...(commitMessageRequired && {
+            commitMessage: { bytes: match ? undefined : message },
+          }),
         });
       } finally {
         received.fill(0);
@@ -598,6 +627,10 @@ export async function runSecretTest(
     layers,
   );
   const service = effective.config.secretEnv?.[variable]?.secret;
+  const commitMessageRequired = secretCommitMessageRequired(
+    effective.config,
+    variable,
+  );
   const definition = service && effective.config.secrets?.[service];
   if (
     !isSafeCredentialVariable(variable) ||
@@ -635,6 +668,7 @@ export async function runSecretTest(
         baseImage,
         variable,
         value,
+        commitMessageRequired,
       );
       if (report.pass)
         recordSecretTestPass(
@@ -642,6 +676,7 @@ export async function runSecretTest(
           variable,
           undefined,
           baseImage,
+          commitMessageRequired,
         );
       return report;
     } finally {

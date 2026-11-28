@@ -6,9 +6,13 @@ import {
   secretSocketRoot,
 } from "../secret-file.ts";
 import type { SecretFileDelivery } from "../secret-file.ts";
-import { hasSecretTestPass, secretTestCommand } from "./secret-test-record.ts";
+import {
+  hasSecretTestPass,
+  secretCommitMessageRequired,
+  secretTestCommand,
+} from "./secret-test-record.ts";
 
-type SecretConfig = Pick<Config, "secretEnv" | "secrets">;
+type SecretConfig = Pick<Config, "secretEnv" | "secrets" | "commits">;
 
 export function secretVariable(config: SecretConfig, actor: SecretActor) {
   return Object.entries(config.secretEnv ?? {}).find(([, grant]) =>
@@ -36,7 +40,14 @@ export function secretTestWarnings(
 ): string[] {
   return Object.keys(config.secretEnv ?? {})
     .filter(
-      (variable) => !hasSecretTestPass(state, variable, undefined, baseImage),
+      (variable) =>
+        !hasSecretTestPass(
+          state,
+          variable,
+          undefined,
+          baseImage,
+          secretCommitMessageRequired(config, variable),
+        ),
     )
     .map(
       (variable) =>
@@ -65,7 +76,15 @@ export async function withActorSecret<T>(
       "The secret source is unavailable.",
       "Define the secret in the user configuration.",
     );
-  if (!hasSecretTestPass(state, variable, undefined, baseImage))
+  if (
+    !hasSecretTestPass(
+      state,
+      variable,
+      undefined,
+      baseImage,
+      secretCommitMessageRequired(config, variable),
+    )
+  )
     throw new SecretTestRequiredError(variable, target);
   const root = await secretSocketRoot();
   const value = await read(definition.keychainService).catch(() => {

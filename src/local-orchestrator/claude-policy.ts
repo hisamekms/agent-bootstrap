@@ -24,6 +24,7 @@ import type { ClaudeActor, EffectiveClaudeConfig } from "./claude-config.ts";
 import { VolumeError, Volume, privateDirectory } from "../volumes/volume.ts";
 
 import { SECRET_TOOL_DIRS } from "../secret-file.ts";
+import { WORKER_MESSAGE_PATH } from "../sandbox-runtime.ts";
 import { createCredentialScanner } from "./credential-scan.ts";
 
 export const orchestratorMcp = {
@@ -40,6 +41,7 @@ export function managedClaudeSettings(
   shell = false,
   mounts: readonly string[] = [],
   auth?: "secret-file",
+  commitMessageFileOnly?: true,
 ) {
   const concierge = actor === "Concierge";
   const secretFile = auth === "secret-file";
@@ -53,6 +55,11 @@ export function managedClaudeSettings(
         ...fileTools
           .slice(0, actor === "Executor" ? 5 : 3)
           .map((tool) => `${tool}(/${scope}/**)`),
+        ...(actor === "Executor" && commitMessageFileOnly
+          ? ["Read", "Edit", "Write"].map(
+              (tool) => `${tool}(/${WORKER_MESSAGE_PATH})`,
+            )
+          : []),
         ...(actor === "Executor" && shell && !mounts.length ? ["Bash"] : []),
       ];
   return {
@@ -134,11 +141,17 @@ export function createClaudePolicy(
     egress: config.egress,
     scan: createCredentialScanner(effective, state, note),
     errors: effective.errors,
-    managedSettings(actor, shell, mounts, auth) {
+    managedSettings(actor, shell, mounts, auth, commitMessageFileOnly) {
       const dir = join(state, "claude-policy");
       privateDirectory(dir);
       const content = JSON.stringify(
-        managedClaudeSettings(actor, shell, mounts, auth),
+        managedClaudeSettings(
+          actor,
+          shell,
+          mounts,
+          auth,
+          commitMessageFileOnly,
+        ),
       );
       const digest = createHash("sha256").update(content).digest("hex");
       const path = join(dir, `managed-${digest}.json`);

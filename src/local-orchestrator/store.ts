@@ -3054,6 +3054,20 @@ export class OrchestratorStore {
     );
   }
 
+  goalIntegrationHeads(goalId: string) {
+    return this.#read(() =>
+      this.#db
+        .query<{ head: string }>(
+          `SELECT json_extract(events.data, '$.head') AS head FROM events
+       JOIN tasks ON tasks.id = events.subject_id
+       WHERE events.kind = 'task.integrated' AND events.subject_kind = 'task' AND tasks.goal_id = ?
+       ORDER BY events.rowid ASC`,
+        )
+        .all(this.#goalId(identifier(goalId)))
+        .map(({ head }) => head),
+    );
+  }
+
   goalIntegrationBase(goalId: string): string | null {
     return this.#read(
       () =>

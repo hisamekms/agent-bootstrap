@@ -24,7 +24,9 @@ import { evaluateSecretTest } from "../src/local-orchestrator/secret-test.ts";
 import {
   hasSecretTestPass,
   recordSecretTestPass,
+  secretTestFacts,
 } from "../src/local-orchestrator/secret-test-record.ts";
+import { ALPINE_3_23 } from "../src/image-recipes.ts";
 import { SECRET_TOOL_DIRS, SECRET_FILE_PORT } from "../src/secret-file.ts";
 
 const variable = "TOOL_TOKEN";
@@ -40,6 +42,28 @@ test("secret self-test records match the variable, pinned CLI version and contai
     assert.equal(hasSecretTestPass(state, variable, "1.0.0"), true);
     recordSecretTestPass(state, variable);
     assert.equal(hasSecretTestPass(state, variable), true);
+    const config = {
+      secretEnv: { [variable]: { secret: "tool", actors: ["Executor"] } },
+      commits: {
+        convention: "conventional",
+        types: ["fix"],
+        maxSubjectLength: 72,
+      },
+    } as const;
+    const configuredFacts = () =>
+      secretTestFacts(config, state, ALPINE_3_23.reference);
+    assert.equal(configuredFacts()[0]?.passed, false);
+    recordSecretTestPass(state, variable, undefined, undefined, true);
+    assert.equal(configuredFacts()[0]?.passed, true);
+    assert.equal(hasSecretTestPass(state, variable), true);
+    assert.notEqual(
+      configuredFacts()[0]?.version,
+      secretTestFacts(
+        { secretEnv: config.secretEnv },
+        state,
+        ALPINE_3_23.reference,
+      )[0]?.version,
+    );
     assert.equal(hasSecretTestPass(state, "OTHER_TOKEN"), false);
     assert.equal(
       hasSecretTestPass(state, variable, undefined, "sha256:" + "f".repeat(64)),
@@ -223,6 +247,19 @@ function fixture() {
 test("the secret self-test requires complete signals and recorded permission denials", () => {
   const input = fixture();
   assert.equal(evaluateSecretTest(input).pass, true);
+  const noCommitMessage = evaluateSecretTest({
+    ...input,
+    commitMessage: { bytes: undefined },
+  });
+  assert.equal(noCommitMessage.pass, false);
+  assert.equal(noCommitMessage.checks.commitMessage, false);
+  assert.equal(
+    evaluateSecretTest({
+      ...input,
+      commitMessage: { bytes: Buffer.from("test: containment probe\n") },
+    }).pass,
+    true,
+  );
   const missingDenial = Buffer.from(
     input.stderr
       .toString()

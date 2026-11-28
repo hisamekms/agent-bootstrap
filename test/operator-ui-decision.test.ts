@@ -2155,6 +2155,61 @@ test("Goal publishing binds the fresh head and refreshes conflicts before accept
   ]);
 });
 
+test("Workplace offers a PR title in the publish retry confirmation", async (t) => {
+  const { click } = decisionDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const goal = methods["goal.get"]({ id: "G13" });
+  goal.publish = {
+    ...goal.publish,
+    state: "failed",
+    failure: "publish-invalid-title",
+  };
+  delete goal.publish.prNumber;
+  delete goal.prState;
+  const requests: unknown[] = [];
+  const root = new TestElement();
+  root.replaceChildren(
+    ...(goalPublishPanel(
+      {
+        async request<M extends keyof Methods>(
+          method: M,
+          params: Methods[M]["params"],
+        ) {
+          if (method === "goal.get") return goal as Methods[M]["result"];
+          assert.equal(method, "goal.publish");
+          requests.push(params);
+          return goal.publish as Methods[M]["result"];
+        },
+      },
+      goal,
+      "",
+      () => {},
+    ) as unknown as TestElement[]),
+  );
+  assert.match(root.visibleText, /コミット規約に合う PR タイトルを入力/);
+  const key = `publish:${goal.id}`;
+  click(key, root);
+  await settle();
+  byName(root, "PR タイトル")!.value = "fix(docs): 手順を修正";
+  const confirm = byName(root, "確認の文言")!;
+  confirm.value = "publish-goal G13 777777777777";
+  confirm.dispatchEvent(new Event("input"));
+  click(`${key}:confirm`, root);
+  await settle();
+  assert.deepEqual(requests, [
+    {
+      id: goal.id,
+      expectedHead: goal.publishPreview!.expectedHead,
+      expectedPr: null,
+      confirm: confirm.value,
+      operatorTitle: "fix(docs): 手順を修正",
+    },
+  ]);
+});
+
 test("Goal overview shows PR facts, confirms its project method, and limits links", async (t) => {
   const { click, findAction } = decisionDocument(t);
   const methods = createPreviewMethods(

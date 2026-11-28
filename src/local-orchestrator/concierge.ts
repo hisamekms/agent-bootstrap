@@ -672,6 +672,7 @@ export async function startConcierge(
               });
             },
             reviewer,
+            ...(config.commits ? { commits: config.commits } : {}),
             hostChecks: deps.readHostChecks ?? config.hostChecks ?? [],
             ...(deps.verification ? { verification: deps.verification } : {}),
             ...(environment ? { environment } : {}),
@@ -738,7 +739,7 @@ export async function startConcierge(
       inbox: {
         target: target.repoRoot,
         secretTests: () =>
-          secretTestFacts(config.secretEnv, userStateDirectory(env), baseImage),
+          secretTestFacts(config, userStateDirectory(env), baseImage),
       },
       ...(tasks ? { onTaskRegistered: scheduleDrain } : {}),
       requester: {

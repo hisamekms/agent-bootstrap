@@ -76,6 +76,97 @@ function commitDeclaration(repo: string, contents?: string, mode = 0o644) {
 
 const verification = (arg: string) => ({ profile: "bun", argv: ["bun", arg] });
 
+test("commit conventions come from the approved declaration or a whole local override", async (t) => {
+  const { repo, env } = fixture(t);
+  const project = addProject(repo, undefined, env);
+  const directory = projectConfigDirectory(project.name, env);
+  const commits = {
+    convention: "conventional",
+    types: ["feat", "fix", "docs"],
+    scopes: ["ui", "api/v2"],
+    subjectLanguage: "日本語",
+    maxSubjectLength: 72,
+  };
+  commitDeclaration(repo, JSON.stringify({ version: 1, commits }));
+  assert.equal(loadConfig(env, directory).config.commits, undefined);
+  const approvalOutput: string[] = [];
+  const io = {
+    isTTY: true,
+    write: (line: string) => approvalOutput.push(line),
+    confirm: async () => project.name,
+  };
+  await approveProject(project.name, env, io);
+  assert.ok(
+    approvalOutput.includes(`commits: ${JSON.stringify(commits, null, 2)}\n`),
+  );
+  let effective = loadConfig(env, directory);
+  assert.deepEqual(effective.config.commits, commits);
+  assert.equal(effective.sources.commits, "approved");
+  const changed = { ...commits, maxSubjectLength: 60 };
+  commitDeclaration(repo, JSON.stringify({ version: 1, commits: changed }));
+  approvalOutput.length = 0;
+  await approveProject(project.name, env, io);
+  assert.ok(
+    approvalOutput.includes(`commits: ${JSON.stringify(changed, null, 2)}\n`),
+  );
+  assert.ok(
+    !approvalOutput.includes(`commits: ${JSON.stringify(commits, null, 2)}\n`),
+  );
+  const local = {
+    convention: "conventional",
+    types: ["chore"],
+    maxSubjectLength: 40,
+  };
+  writePrivateConfig(join(directory, "local.json"), configRoot(env), {
+    version: 1,
+    commits: local,
+  });
+  effective = loadConfig(env, directory);
+  assert.deepEqual(effective.config.commits, local);
+  assert.equal(effective.sources.commits, "local");
+  assert.throws(
+    () => parseConfig({ version: 1, commits }, "user"),
+    /commits.*disallowed/,
+  );
+
+  for (const [field, invalid] of [
+    ["convention", "other"],
+    ["types", []],
+    ["types", ["feat", "feat"]],
+    ["types", ["FEAT"]],
+    ["types", ["a".repeat(33)]],
+    ["scopes", ["a)"]],
+    ["scopes", ["api//v2"]],
+    ["scopes", ["api-"]],
+    ["scopes", ["a".repeat(33)]],
+    ["scopes", Array.from({ length: 33 }, (_, i) => `scope-${i}`)],
+    ["subjectLanguage", "ja\nEnglish"],
+    ["subjectLanguage", "字".repeat(65)],
+    ["maxSubjectLength", 0],
+    ["maxSubjectLength", 73],
+    ["maxSubjectLength", "72"],
+    ["maxSubjectLength", 3.5],
+  ] as const)
+    assert.throws(
+      () =>
+        parseConfig(
+          { version: 1, commits: { ...commits, [field]: invalid } },
+          "approved",
+        ),
+      (error: unknown) =>
+        error instanceof ConfigError &&
+        error.message.includes(`: commits.${field}. `),
+    );
+  assert.throws(
+    () =>
+      parseConfig(
+        { version: 1, commits: { ...commits, extra: true } },
+        "local",
+      ),
+    /unknown or disallowed/,
+  );
+});
+
 test("actor harness and Codex settings come from private configuration", (t) => {
   const { repo, env } = fixture(t);
   const project = addProject(repo, undefined, env);

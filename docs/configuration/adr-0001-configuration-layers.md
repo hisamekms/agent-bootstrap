@@ -92,6 +92,11 @@ Version 1 allows only these keys:
 
 - `verification`: `profile`, `argv`, and optional integer `timeoutMs`
   from 1 to 3,600,000, with a default of 240,000 milliseconds.
+- `commits`: the target's commit convention. Use `convention: "conventional"`,
+  `types` and `maxSubjectLength`, with optional `scopes` and
+  `subjectLanguage`. The approved declaration shares repository policy
+  and grants no host capabilities. A private `local.json` can replace the
+  entire object. The user config cannot set it.
 - `profiles`: sandbox profiles. They must stay within each role's
   allowlist in `src/sandbox-profiles.ts`. A declaration cannot widen that
   allowlist.
@@ -227,6 +232,8 @@ Keep the secret value in Keychain.
   `verification`. For `actors.Executor` and the whole `codex` object,
   local takes precedence over user and both keys are forbidden in
   project declarations and approved permissions.
+- **Commit convention** uses the whole object from `local.json` when
+  present, otherwise the whole object from the approved declaration.
 - **Named entries**, such as mounts and `secretEnv` grants, are never
   merged. The same name in two layers is an error.
 - **Negation.** No layer can remove a grant from a lower layer in

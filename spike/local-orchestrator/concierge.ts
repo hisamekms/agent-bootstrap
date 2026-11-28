@@ -513,6 +513,7 @@ async function launchConcierge(
       githubGh(repoRoot, target.env, undefined, scan),
       effective.config.publish,
       scan,
+      effective.config.commits,
     );
     const apiOptions = {
       store,
@@ -525,7 +526,7 @@ async function launchConcierge(
       },
       secretTests: () =>
         secretTestFacts(
-          effective.config.secretEnv,
+          effective.config,
           userStateDirectory(process.env),
           baseImage,
         ),

@@ -903,7 +903,8 @@ export function operatorTask(store: OrchestratorStore, key: string) {
       ...executionDisplay(result),
     }));
   const failureNote =
-    timing?.failureCode === "env-build-failed"
+    timing?.failureCode === "env-build-failed" ||
+    timing?.failureCode === "invalid-commit-subject"
       ? executions.find(({ code }) => code === timing.failureCode)?.next
       : undefined;
   const origin = category

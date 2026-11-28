@@ -1,4 +1,5 @@
 import { escapeTerminalControls } from "../../local-orchestrator/display-text.ts";
+import { commitSubjectLimit } from "../../commit-convention.ts";
 import {
   proposalWithheldFields,
   type ProposalScreenedField,
@@ -1754,6 +1755,10 @@ const publishFailures = {
     "公開前の検査で停止",
     "履歴と PR に含まれる文面を確認してください。",
   ],
+  "publish-invalid-title": [
+    "PR タイトルがコミット規約に従っていません",
+    "「もう一度送る」を開き、プロジェクトのコミット規約に合う PR タイトルを入力してください。",
+  ],
   "publish-push-failed": [
     "プッシュに失敗",
     "リモートへの接続と書き込み権限を確認してください。",
@@ -2852,9 +2857,10 @@ function confirmedAction(
   getPreview: () => Promise<{
     lines: string[];
     phrase?: string;
+    titleInput?: boolean;
     submitLabel?: string;
     danger?: boolean;
-    apply: (confirm: string) => Promise<unknown>;
+    apply: (confirm: string, title?: string) => Promise<unknown>;
   }>,
   refresh: (message?: string) => void,
   options?: {
@@ -2877,8 +2883,15 @@ function confirmedAction(
     panel.dataset.operatorConfirming = "true";
     status.hidden = true;
     void getPreview()
-      .then(({ lines, phrase, submitLabel, danger, apply }) => {
+      .then(({ lines, phrase, titleInput, submitLabel, danger, apply }) => {
         const input = phrase ? document.createElement("input") : undefined;
+        const title = titleInput ? document.createElement("input") : undefined;
+        if (title) {
+          title.type = "text";
+          title.setAttribute("aria-label", "PR タイトル");
+          title.autocomplete = "off";
+          title.maxLength = commitSubjectLimit * 2;
+        }
         if (input) {
           input.type = "text";
           input.setAttribute("aria-label", "確認の文言");
@@ -2895,7 +2908,7 @@ function confirmedAction(
           () => {
             if (submit.disabled) return;
             submit.disabled = cancel.disabled = true;
-            void apply(input?.value ?? label)
+            void apply(input?.value ?? label, title?.value || undefined)
               .then(() => {
                 reset();
                 refresh();
@@ -2914,10 +2927,20 @@ function confirmedAction(
         confirmation.hidden = false;
         confirmation.append(
           ...lines.map((line) => textElement("p", line)),
+          ...(title
+            ? [
+                group(
+                  "label",
+                  "stack",
+                  textElement("span", "PR タイトル"),
+                  title,
+                ),
+              ]
+            : []),
           ...(phrase && input ? [textElement("code", phrase), input] : []),
           group("div", "actions", cancel, submit),
         );
-        (input ?? cancel).focus();
+        (title ?? input ?? cancel).focus();
       })
       .catch(failed);
   });
@@ -3896,12 +3919,15 @@ export function goalPublishPanel(
                       : []),
                   ],
                   phrase: goalPublishConfirmation(current.ref, expectedHead),
-                  apply: (confirm: string) =>
+                  titleInput:
+                    current.publish.failure === "publish-invalid-title",
+                  apply: (confirm: string, operatorTitle?: string) =>
                     channel.request("goal.publish", {
                       id: key,
                       expectedHead,
                       confirm,
                       expectedPr,
+                      ...(operatorTitle !== undefined && { operatorTitle }),
                     }),
                 };
               },

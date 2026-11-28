@@ -132,6 +132,8 @@ export interface WorkerPlan {
   /** Collect the whole workspace (without `.git`) as one tar instead of
    * named paths. Exclusive with a non-empty `collectPaths`. */
   readonly collectTree?: true;
+  /** Use only the collected message file, including for Claude Workers. */
+  readonly commitMessageFileOnly?: true;
 }
 
 export interface WorkerRun {
@@ -205,7 +207,10 @@ export interface VerificationRun extends ReviewerRun {
   readonly cleanupFailedSandboxId?: string;
 }
 
-type InvocationCollection = Pick<WorkerPlan, "collectPaths" | "collectTree"> &
+type InvocationCollection = Pick<
+  WorkerPlan,
+  "collectPaths" | "collectTree" | "commitMessageFileOnly"
+> &
   Pick<VerificationPlan, "captureFailureTail">;
 
 export interface HostObservabilityAudit extends AuditSink {
@@ -266,6 +271,7 @@ export interface ClaudeHostPolicy {
     shell?: boolean,
     mountPaths?: readonly string[],
     auth?: "secret-file",
+    commitMessageFileOnly?: true,
   ): string;
   beginMount?:
     | ((
@@ -960,6 +966,11 @@ export class TrustedHost {
       (plan.collectTree !== true || plan.collectPaths.length > 0)
     )
       throw new Error("collectTree excludes collectPaths");
+    if (
+      plan.commitMessageFileOnly !== undefined &&
+      (plan.commitMessageFileOnly !== true || !plan.collectTree)
+    )
+      throw new Error("A commit message file requires tree collection");
     if (plan.sandbox.environment !== undefined) {
       if (
         !plan.sandbox.repository ||
@@ -988,6 +999,7 @@ export class TrustedHost {
       plan: {
         collectPaths: [...plan.collectPaths],
         ...(plan.collectTree ? { collectTree: plan.collectTree } : {}),
+        ...(plan.commitMessageFileOnly ? { commitMessageFileOnly: true } : {}),
         ...(role === "Verification" && plan.captureFailureTail
           ? { captureFailureTail: true }
           : {}),
@@ -1426,6 +1438,7 @@ export class TrustedHost {
             shell,
             mounted.map(({ path }) => path),
             auth === "secret-file" ? auth : undefined,
+            "plan" in input ? input.plan.commitMessageFileOnly : undefined,
           );
           settingsDigest = createHash("sha256")
             .update(readFileSync(managed))
@@ -2187,7 +2200,7 @@ export class TrustedHost {
               const collected = await this.#sandbox.collect(current, spec);
               const { files, tree } = collected;
               const message =
-                claude && role === "Worker"
+                claude && role === "Worker" && !input.plan.commitMessageFileOnly
                   ? (claudeWorkerMessage(result.stderr) ?? collected.message)
                   : collected.message;
               if (secretFile) {
