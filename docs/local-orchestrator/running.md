@@ -639,6 +639,50 @@ If the branch already points to the Goal head, there is nothing to export.
 With publishing disabled, use your usual Git workflow to publish an
 exported branch.
 
+### Require human review for sensitive paths
+
+Set `review.humanPaths` in the target's private `local.json` with
+`agent-bootstrap config edit --project <name>`. The user layer and
+project declaration reject this key. Use it for files such as workflows
+and package scripts when GitHub required checks run code from the PR.
+
+```json
+{
+  "version": 1,
+  "review": {
+    "humanPaths": [
+      ".github/**",
+      "package.json",
+      "bun.lock",
+      "bunfig.toml",
+      ".npmrc",
+      "mise.toml",
+      "scripts/**",
+      "commitlint.config.*",
+      "spec/forbidden-names.sha256",
+      "spec/artifacts/**"
+    ]
+  }
+}
+```
+
+Use up to 64 distinct repository-relative patterns, each at most 160
+characters. Paths are compared in Unicode NFC and folded case. A bare
+literal matches that path and any descendants. A trailing slash matches
+descendants of a matching directory. `*` matches within one path
+segment, and `**` occupies a whole segment and matches zero or more
+segments. The host compares the Goal base with the candidate commit,
+including the source and destination of renames and changes to modes and
+symlinks. Omitting the setting or using an empty list adds no review
+requirements.
+
+When a candidate matches, Workplace shows **人の確認が必要なパス**. A person
+answers the integration gate in Workplace and confirms the listed
+protected paths before integrating. This requirement takes precedence
+over delegation rules and Goal and Task overrides. The journal records
+the paths and the reason `human-review-paths`. The host checks the
+current private policy again before advancing the Goal branch.
+
 ## Publish a Goal to GitHub
 
 Set this in the project's private `local.json` with
@@ -720,6 +764,22 @@ default at registration. An operator can override it for an individual
 Goal. The running host applies setting changes to open PRs. When
 GitHub reports that auto-merge is unavailable, the PR stays open for the
 operator and Workplace shows a note about the GitHub settings.
+
+Before arming auto-merge or authorizing a merge, the host checks
+`review.humanPaths` against the cumulative diff from the merge base of
+the observed GitHub base tip and the PR head. The Goal base must be an
+ancestor of that GitHub base tip. If the local repository lacks the
+necessary objects, ancestry cannot be established, or the diff exceeds
+10,000 changed paths, the diff is unavailable. In that case the host
+refuses to arm auto-merge or merge the PR and a human must review it on
+GitHub. Integrating a matching candidate turns off any configured
+auto-merge for the Goal. Workplace disables auto-merge on an open PR it
+observes armed when paths match or the diff is unavailable. When the
+paths are available and match, use Workplace to review them and confirm
+the merge. `merge-goal` reports `human-review-required`. GitHub check
+requirements still apply. Auto-merge armed directly on GitHub, or a PR
+already in the merge queue, may merge before the next
+`agent-bootstrap` poll can disarm it.
 
 Use `agent-bootstrap events --subject <goal>` to inspect publish
 events. An interrupted publish is reconciled against the remote branch

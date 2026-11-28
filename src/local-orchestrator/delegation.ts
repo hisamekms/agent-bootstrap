@@ -20,6 +20,7 @@ export type GoalPolicy = (typeof GOAL_POLICIES)[number];
 export type TaskPolicy = (typeof TASK_POLICIES)[number];
 export const POLICY_INVARIANTS = [
   "host-check",
+  "human-review-paths",
   "integration-verification",
   "integration-symlinks",
   "integration-symlink-evidence",
@@ -38,6 +39,7 @@ export type EffectivePolicy = {
   ruleId?: string;
   ruleName?: string;
   invariant?: PolicyInvariant;
+  humanReviewPaths?: readonly string[];
 };
 
 export type DiffSize = {
@@ -237,6 +239,12 @@ function matchesPath(
   return mode === "exclude"
     ? states.size > 0
     : segments.at(-1) === "**" && states.has(segments.length - 1);
+}
+
+/** Uses the bounded delegation matcher for concrete tree paths. */
+export function compilePathGlob(pattern: string) {
+  const segments = compileGlob(pattern, "within");
+  return (path: string) => matchesPath(segments, path, "within");
 }
 
 export type RuleFacts = {

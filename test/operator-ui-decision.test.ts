@@ -2203,6 +2203,16 @@ test("Goal overview shows PR facts, confirms its project method, and limits link
     findAction(`pr-close:${ready.id}`, root)?.visibleText,
     "PR を閉じる",
   );
+  render({
+    ...ready,
+    publish: { ...ready.publish, humanReviewDiffUnavailable: true },
+  });
+  assert.match(
+    root.visibleText,
+    /ベースのコミットを確認できません。GitHub で PR をレビューしてマージしてください。/,
+  );
+  assert.equal(findAction(`pr-merge:${ready.id}`, root), undefined);
+  assert.equal(findAction(`pr-auto:${ready.id}`, root), undefined);
   const noChecks = {
     ...ready,
     publish: {

@@ -1,3 +1,8 @@
+import {
+  humanReviewDiffUnavailable,
+  humanReviewDigest,
+  humanReviewReason,
+} from "../local-orchestrator/human-review-paths.ts";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { closeSync, constants, fstatSync, openSync } from "node:fs";
@@ -28,6 +33,7 @@ import {
   PublishError,
   type AutoMerge,
   type PublishConfig,
+  type PublishDestination,
   type PublishProvider,
   type PublishPullRequest,
 } from "./port.ts";
@@ -379,10 +385,14 @@ export class GoalPublisher {
     )
       return;
 
+    const reviewPaths = this.#store.goalReviewPathsIfAvailable(id);
+    const reviewBlocksAutoMerge = !reviewPaths || reviewPaths.length > 0;
     if (record?.pr?.state === "open") {
       const schedule = this.#polling.get(id);
       const safetyCheck =
-        disarmPending(goal, record) && !schedule?.disarmPending;
+        (disarmPending(goal, record) ||
+          (reviewBlocksAutoMerge && record.pr.autoMerge !== "off")) &&
+        !schedule?.disarmPending;
       if (safetyCheck || (schedule?.next ?? 0) <= now) {
         const opened =
           schedule?.opened ??
@@ -394,10 +404,12 @@ export class GoalPublisher {
         try {
           changed = await this.#poll(goal, record, now, optIn !== null);
         } finally {
-          const needsDisarm = disarmPending(
-            goal,
-            this.#store.goalPublishRecord(id),
-          );
+          const latest = this.#store.goalPublishRecord(id);
+          const needsDisarm =
+            disarmPending(goal, latest) ||
+            (reviewBlocksAutoMerge &&
+              latest?.pr?.state === "open" &&
+              latest.pr.autoMerge !== "off");
           const delay = needsDisarm
             ? Math.min(
                 (safetyCheck
@@ -424,6 +436,7 @@ export class GoalPublisher {
     if (this.#stopped) return;
 
     const latest = this.#store.goalPublishRecord(id);
+    if (!this.#store.goalReviewPathsIfAvailable(id, latest?.pr)) return;
     if (latest?.prActionOutcome === "unknown") return;
     if (optIn === null) {
       const setting = this.#store.goalAutoMerge(id);
@@ -551,17 +564,21 @@ export class GoalPublisher {
     try {
       const goal = this.#store.getGoal(id);
       if (!goal) throw new OrchestratorStoreError("not-found");
-      const record = this.#store.goalPublishRecord(goal.id);
+      let record = this.#store.goalPublishRecord(goal.id);
       const pr = record?.pr;
       if (!record || pr?.state !== "open" || goal.status === "cancelled")
         throw new OrchestratorStoreError("invalid-transition");
       if (record.prActionOutcome === "unknown")
         throw new PublishError("publish-busy");
-      if (goalPrConfirmation(goal.ref, pr, operation) !== confirm)
+      const { destination } = record;
+      const recordedConfirmation =
+        operation === "close"
+          ? confirm
+          : confirm.split(" human-review-paths=", 1)[0];
+      if (goalPrConfirmation(goal.ref, pr, operation) !== recordedConfirmation)
         throw new OrchestratorStoreError("stale-confirmation");
       if (pr.head !== record.pushedHead)
         throw new PublishError("publish-remote-head-changed");
-      const { destination } = record;
       const current = await this.#provider.readPullRequest(
         destination,
         pr.number,
@@ -571,10 +588,42 @@ export class GoalPublisher {
       if (current.head !== record.pushedHead)
         throw new PublishError("publish-remote-head-changed");
       if (operation !== "close") {
+        const { baseHead: _previousBase, ...displayed } = pr;
+        // Record the base verification without replacing the displayed checks
+        // that the operator's confirmation was based on.
+        record = await this.#observePr(
+          goal.id,
+          record,
+          {
+            ...displayed,
+            ...(current.baseHead && { baseHead: current.baseHead }),
+            autoMerge: current.autoMerge,
+          },
+          Date.now(),
+        );
+      }
+      const observed = {
+        ...current,
+        autoMerge:
+          operation === "close"
+            ? current.autoMerge
+            : (record.pr?.autoMerge ?? current.autoMerge),
+      };
+      const reviewPaths =
+        operation === "close"
+          ? []
+          : this.#store.goalPrHumanReviewPaths(goal.id, current);
+      if (reviewPaths.length && origin !== "operator-ui")
+        throw new OrchestratorStoreError("human-review-required");
+      const reviewDigest = humanReviewDigest(reviewPaths);
+      if (operation !== "close") {
         const checks = current.checks ?? "unknown";
         if (checks !== "none" && checks !== "passed")
           throw new PublishError(`publish-checks-${checks}`);
-        if (goalPrConfirmation(goal.ref, current, operation) !== confirm)
+        if (
+          goalPrConfirmation(goal.ref, current, operation, reviewDigest) !==
+          confirm
+        )
           throw new OrchestratorStoreError("stale-confirmation");
         if (current.mergeable === "conflict" || current.mergeable === "blocked")
           throw new PublishError("publish-not-mergeable");
@@ -594,6 +643,11 @@ export class GoalPublisher {
           origin,
           ...(operation !== "close" && {
             method: operation,
+            ...(current.baseHead && { baseHead: current.baseHead }),
+            ...(reviewPaths.length && {
+              reason: humanReviewReason,
+              humanReviewPaths: reviewPaths,
+            }),
             ...(current.checks && { checks: current.checks }),
           }),
         },
@@ -601,6 +655,10 @@ export class GoalPublisher {
           head: pr.head,
           requireFinished: operation !== "close",
           prNumber: pr.number,
+          ...(operation !== "close" && {
+            reviewPr: current,
+            mergeConfirmation: { origin, token: confirm, method: operation },
+          }),
         },
       );
       authorizedGoalId = goal.id;
@@ -625,7 +683,7 @@ export class GoalPublisher {
           "publish.failed",
           {
             ...record,
-            pr: current,
+            pr: observed,
             prActionFailure: { code, at: new Date().toISOString() },
           },
           { code, prNumber: pr.number },
@@ -660,7 +718,7 @@ export class GoalPublisher {
       } else {
         next = {
           ...record,
-          pr: current,
+          pr: observed,
           failure: undefined,
           pollFailure: undefined,
           prActionFailure: undefined,
@@ -691,11 +749,33 @@ export class GoalPublisher {
     }
   }
 
+  async verifyRecordedReviewBase(id: string) {
+    const release = lockPublisher(this.#directory);
+    try {
+      const record = this.#store.goalPublishRecord(id);
+      const pr = record?.pr;
+      if (!record || pr?.state !== "open" || pr.head !== record.pushedHead)
+        return;
+      const reviewBaseUnavailable = await this.#reviewBaseUnavailable(
+        id,
+        record.destination,
+        pr,
+      );
+      if (reviewBaseUnavailable !== record.reviewBaseUnavailable)
+        this.#record(id, "publish.polled", {
+          ...record,
+          reviewBaseUnavailable,
+        });
+    } finally {
+      release();
+    }
+  }
+
   #record(
     id: string,
     kind: PublishEventKind,
     record: GoalPublishRecord | null,
-    detail: object = {},
+    detail: Parameters<OrchestratorStore["recordGoalPublish"]>[3] = {},
     authorization?: PublishAuthorization,
   ) {
     try {
@@ -704,12 +784,61 @@ export class GoalPublisher {
       if (error instanceof OrchestratorStoreError) {
         if (error.code === "export-head-mismatch")
           throw new PublishError("publish-stale-head");
-        if (error.code === "stale-confirmation") throw error;
+        if (
+          error.code === "stale-confirmation" ||
+          error.code === "human-review-required" ||
+          error.code === humanReviewDiffUnavailable
+        )
+          throw error;
         if (authorization && error.code === "invalid-transition")
           throw new PublishError("publish-not-ready");
       }
       throw new PublishError("publish-audit-failed");
     }
+  }
+
+  async #reviewBaseUnavailable(
+    id: string,
+    destination: PublishDestination,
+    pr: PublishPullRequest,
+  ) {
+    let authorized = false;
+    try {
+      if (!this.#store.goalBaseReviewEnabled) return;
+      if (!pr.baseHead) return true as const;
+      await this.#provider.ensureReviewBase(
+        destination,
+        join(this.#directory, "repository.git"),
+        pr.baseHead,
+        (transfer) => {
+          this.#record(id, "publish.authorized", null, {
+            step: transfer ? "fetch-base" : "pin-base",
+            destination,
+            prNumber: pr.number,
+            baseHead: pr.baseHead,
+          });
+          authorized = true;
+        },
+      );
+    } catch (error) {
+      if (
+        error instanceof PublishError &&
+        error.code === "publish-audit-failed"
+      )
+        throw error;
+      this.#record(id, "publish.base-fetch", null, {
+        prNumber: pr.number,
+        baseHead: pr.baseHead,
+        outcome: "failed",
+      });
+      return true as const;
+    }
+    if (authorized)
+      this.#record(id, "publish.base-fetch", null, {
+        prNumber: pr.number,
+        baseHead: pr.baseHead,
+        outcome: "verified",
+      });
   }
 
   async #publish(
@@ -772,6 +901,8 @@ export class GoalPublisher {
     if (previous?.pr && previous.pr.state !== "open" && !reopening)
       throw new PublishError("publish-not-ready");
     if (!manual && previous?.failure && previous.phase !== "complete") return;
+    if (previous?.pr?.state !== "open")
+      this.#store.disarmGoalAutoMergeForReview(id);
     const setting = this.#store.goalAutoMerge(id);
     const branch = remoteGoalBranch(goal);
     let record: GoalPublishRecord = {
@@ -800,7 +931,7 @@ export class GoalPublisher {
     const save = (
       kind: PublishEventKind,
       changes: Partial<GoalPublishRecord>,
-      detail: object = {},
+      detail: Parameters<OrchestratorStore["recordGoalPublish"]>[3] = {},
     ) => {
       const next = { ...record, ...changes };
       this.#record(id, kind, next, detail);
@@ -825,6 +956,7 @@ export class GoalPublisher {
           ...(record.pr && { prNumber: record.pr.number }),
           ...(mutation.step === "auto-merge" && {
             autoMerge: mutation.method,
+            ...(record.pr?.baseHead && { baseHead: record.pr.baseHead }),
           }),
           ...(mutation.step === "push" && {
             expectedRemoteHead,
@@ -833,6 +965,11 @@ export class GoalPublisher {
         {
           head,
           requireFinished,
+          ...(mutation.step === "auto-merge" &&
+            mutation.method !== "off" && {
+              armAutoMerge: true as const,
+              reviewPr: record.pr!,
+            }),
           ...(record.pr && { autoMergeRevision: setting.revision }),
         },
       );
@@ -1108,6 +1245,7 @@ export class GoalPublisher {
           lastCheckedAt: new Date().toISOString(),
           prOpenedAt: new Date().toISOString(),
         });
+        record = await this.#observePr(id, record, pr, Date.now());
       }
 
       const pr = record.pr!;
@@ -1119,13 +1257,26 @@ export class GoalPublisher {
         this.#polling.delete(id);
         return;
       }
+      const reviewPaths = this.#store.goalReviewPathsIfAvailable(id, pr);
       const ready = this.#store.goalIsPublishReady(id);
       const method =
-        ready || pr.autoMerge === setting.method ? setting.method : "off";
+        reviewPaths?.length === 0 && (ready || pr.autoMerge === setting.method)
+          ? setting.method
+          : "off";
       if (pr.autoMerge !== method) {
         record = { ...record, phase: "auto-merge" };
         if (pr.autoMerge !== "off")
-          record = await this.#disableAutoMerge(id, record, "setting-change");
+          record = await this.#disableAutoMerge(
+            id,
+            record,
+            !reviewPaths
+              ? humanReviewDiffUnavailable
+              : reviewPaths.length
+                ? humanReviewReason
+                : "setting-change",
+            undefined,
+            reviewPaths?.length ? reviewPaths : undefined,
+          );
         if (method !== "off") await setAutoMerge(method);
       }
       if (record.phase !== "complete" || changingSetting || previous?.failure) {
@@ -1307,6 +1458,7 @@ export class GoalPublisher {
     record: GoalPublishRecord,
     reason: string,
     revision?: number,
+    humanReviewPaths?: readonly string[],
   ) {
     const { pr, destination } = record;
     if (!pr || pr.state !== "open" || pr.autoMerge === "off") return record;
@@ -1320,6 +1472,7 @@ export class GoalPublisher {
       head: pr.head,
       autoMerge: "off",
       reason,
+      ...(humanReviewPaths && { humanReviewPaths }),
     });
     try {
       await this.#provider.setAutoMerge(destination, pr.number, "off", pr.head);
@@ -1340,7 +1493,11 @@ export class GoalPublisher {
       autoMergeRevision: revision,
       disarmFailure: undefined,
     };
-    this.#record(id, "publish.auto-merge-set", next, { method: "off", reason });
+    this.#record(id, "publish.auto-merge-set", next, {
+      method: "off",
+      reason,
+      ...(humanReviewPaths && { humanReviewPaths }),
+    });
     return next;
   }
 
@@ -1382,6 +1539,10 @@ export class GoalPublisher {
       pr.state === "open" && pr.autoMerge !== "off"
         ? record.disarmFailure
         : undefined;
+    const reviewBaseUnavailable =
+      pr.state === "open" && !foreign
+        ? await this.#reviewBaseUnavailable(id, record.destination, pr)
+        : undefined;
     const previous = record.pr;
     let next = record;
     if (
@@ -1390,6 +1551,7 @@ export class GoalPublisher {
       record.prActionOutcome ||
       pr.state !== previous?.state ||
       pr.head !== previous?.head ||
+      pr.baseHead !== previous?.baseHead ||
       pr.checks !== previous?.checks ||
       pr.mergeable !== previous?.mergeable ||
       pr.review !== previous?.review ||
@@ -1403,6 +1565,7 @@ export class GoalPublisher {
       pr.autoMerge !== previous?.autoMerge ||
       failure !== record.failure ||
       autoMergeUnavailable !== record.autoMergeUnavailable ||
+      reviewBaseUnavailable !== record.reviewBaseUnavailable ||
       pollFailure !== record.pollFailure ||
       disarmFailure !== record.disarmFailure
     ) {
@@ -1413,6 +1576,7 @@ export class GoalPublisher {
         prActionOutcome: undefined,
         failure,
         autoMergeUnavailable,
+        reviewBaseUnavailable,
         pollFailure,
         disarmFailure,
         ...(foreign && { autoMergeRevision: undefined }),
@@ -1426,7 +1590,20 @@ export class GoalPublisher {
       );
     }
     const cancelled = this.#store.getGoal(id)?.status === "cancelled";
-    if ((pollFailure && canDisarmForeign) || cancelled)
+    const reviewPaths =
+      pr.state === "open" && !foreign
+        ? this.#store.goalReviewPathsIfAvailable(id, pr)
+        : [];
+    if (!reviewPaths || reviewPaths.length) {
+      this.#store.disarmGoalAutoMergeForReview(id, pr);
+      next = await this.#disableAutoMerge(
+        id,
+        next,
+        reviewPaths ? humanReviewReason : humanReviewDiffUnavailable,
+        this.#store.goalAutoMerge(id).revision,
+        reviewPaths ?? undefined,
+      );
+    } else if ((pollFailure && canDisarmForeign) || cancelled)
       next = await this.#disableAutoMerge(
         id,
         next,

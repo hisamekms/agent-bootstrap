@@ -1148,3 +1148,45 @@ test("C9: migrates default and external state, refuses active sessions, and perm
   });
   assert.equal(listProjects(env).length, 2);
 });
+
+test("human review paths are bounded and allowed only in private local.json", (t) => {
+  const { repo, env } = fixture(t);
+  const project = addProject(repo, undefined, env);
+  const directory = projectConfigDirectory(project.name, env);
+  const input = {
+    version: 1,
+    review: { humanPaths: [".GitHub/**", "package.json", "Cafe\u0301/"] },
+  };
+  commitDeclaration(repo, JSON.stringify(input));
+  assert.throws(
+    () => readDeclaration(project),
+    /Allowed only in private local\.json\./,
+  );
+  assert.throws(
+    () => parseConfig(input, "user"),
+    /Allowed only in private local\.json\./,
+  );
+  writePrivateConfig(join(directory, "local.json"), configRoot(env), input);
+  const { config, sources } = loadConfig(env, directory);
+  assert.deepEqual(config.review?.humanPaths, [
+    ".github/**",
+    "package.json",
+    "café/",
+  ]);
+  assert.equal(sources["review.humanPaths"], "local");
+  for (const humanPaths of [
+    ["/absolute"],
+    ["a//b"],
+    ["../a"],
+    ["a\\b"],
+    ["foo**"],
+    ["***"],
+    ["a".repeat(161)],
+    ["café", "Cafe\u0301"],
+    Array.from({ length: 65 }, (_, i) => `file-${i}`),
+  ])
+    assert.throws(
+      () => parseConfig({ version: 1, review: { humanPaths } }, "local"),
+      ConfigError,
+    );
+});

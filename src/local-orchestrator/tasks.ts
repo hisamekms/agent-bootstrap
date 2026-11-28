@@ -1287,7 +1287,7 @@ export async function integrateApprovedProposal(
   let outcome: "completed" | "denied" | "uncertain";
   let code = "integration-evidence";
   try {
-    const { proposal, task, approvalId, answerer } =
+    const { proposal, task, approvalId, answerer, humanReviewPaths } =
       store.approvedIntegration(proposalId);
     const content = proposal.content;
     const { branch, base, candidate, digest, changedPaths } = content;
@@ -1377,13 +1377,15 @@ export async function integrateApprovedProposal(
       approvalId,
       answererKind: answerer.kind,
       delegated: answerer.kind === "human" && answerer.delegate !== undefined,
+      ...(humanReviewPaths.length && { humanReviewPaths }),
       ...(protectedPaths.length
         ? { acknowledgeProtected: protectedPaths }
         : {}),
     });
-    outcome = await integration.integrate(
-      randomUUID(),
-      verified
+    outcome = await integration.integrate(randomUUID(), {
+      authorize: () =>
+        store.assertIntegrationAuthorization(proposalId, approvalId),
+      ...(verified
         ? {
             verificationObserver: {
               begin() {
@@ -1418,8 +1420,8 @@ export async function integrateApprovedProposal(
               },
             },
           }
-        : { allowUnverified: true },
-    );
+        : { allowUnverified: true }),
+    });
     if (outcome === "denied") {
       const last = (await journal.read()).at(-1);
       if (last?.kind === "denied") code = last.reason;
@@ -1452,7 +1454,12 @@ export async function integrateApprovedProposal(
       return;
     }
     outcome = (await isPreGitFailure()) ? "denied" : "uncertain";
-    if (error instanceof EnvironmentError && error.code === "env-missing")
+    if (
+      (error instanceof EnvironmentError && error.code === "env-missing") ||
+      (error instanceof OrchestratorStoreError &&
+        (error.code === "human-review-required" ||
+          error.code === "human-review-diff-unavailable"))
+    )
       code = error.code;
   }
   if (outcome === "denied" && code === "stale-base" && (await resolveStale?.()))

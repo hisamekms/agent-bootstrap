@@ -1,4 +1,8 @@
 import {
+  goalHumanReviewReader,
+  humanReviewReason,
+} from "./human-review-paths.ts";
+import {
   goalPrOpenGuidance,
   goalPublishConfirmation,
 } from "../publish/protocol.ts";
@@ -22,7 +26,7 @@ import {
   type RuleGate,
   type TaskPolicy,
 } from "./delegation.ts";
-import { loadConfig, mergeConfig } from "../config/layers.ts";
+import { loadConfig, mergeConfig, readLayer } from "../config/layers.ts";
 import { ConfigError } from "../config/messages.ts";
 import {
   configuredCredentialScanner,
@@ -554,6 +558,28 @@ async function execute(
         command.kind === "merge-goal"
           ? (command.method ?? store.goalPublishConfig.mergeMethod)
           : "close";
+      if (operation !== "close") {
+        const head = store.goalIntegrationHead(goal.id);
+        if (
+          head &&
+          (!directory ||
+            (await readGoalBranchHead(directory, goal.id)) !== head)
+        )
+          return refuse(io, "export-head-mismatch");
+        if (store.goalReviewPathsIfAvailable(goal.id) === null)
+          await publisher.verifyRecordedReviewBase(goal.id);
+        const humanReviewPaths = store.goalPrHumanReviewPaths(goal.id);
+        if (humanReviewPaths.length) {
+          await writeCheckedJson({
+            reason: humanReviewReason,
+            humanReviewPaths,
+          });
+          return refuse(
+            io,
+            "human-review-required: Merge this PR in Workplace.",
+          );
+        }
+      }
       const actions = store.goalPrActions(goal.id);
       const confirm =
         operation === "close" ? actions.close : actions.merge?.[operation];
@@ -609,6 +635,15 @@ async function execute(
     case "set-auto-merge": {
       const goal = store.getGoal(command.id);
       if (!goal) return refuse(io, "not-found");
+      if (command.method !== "off") {
+        const head = store.goalIntegrationHead(goal.id);
+        if (
+          head &&
+          (!directory ||
+            (await readGoalBranchHead(directory, goal.id)) !== head)
+        )
+          return refuse(io, "export-head-mismatch");
+      }
       const confirm = store.goalAutoMergeConfirmations(goal.id)[command.method];
       const phrase = `set-auto-merge ${goal.ref} ${command.method}`;
       if ((await io.prompt(`Type "${phrase}" to confirm: `)) !== phrase)
@@ -846,6 +881,18 @@ async function execute(
         directory === undefined
       )
         return refuse(io, "Goal approval with --db requires --target <path>.");
+      if (proposal.kind === "integration" && command.kind === "approve") {
+        const { goalId, base } = proposal.content;
+        const head =
+          store.goalIntegrationHead(goalId) ??
+          store.getGoal(goalId)?.baseCommit ??
+          base;
+        if (
+          !directory ||
+          (await readGoalBranchHead(directory, goalId)) !== head
+        )
+          return refuse(io, "export-head-mismatch");
+      }
       await writeCheckedJson({
         ...(await proposalDecisionPreview(
           directory,
@@ -866,6 +913,11 @@ async function execute(
           : {}),
       });
       if (command.kind === "show") return 0;
+      if (proposal.humanReviewPaths?.length)
+        return refuse(
+          io,
+          "human-review-required: Answer this proposal in Workplace.",
+        );
       if (proposal.status !== "pending")
         return refuse(io, "Proposal is no longer pending.");
       await scan?.(JSON.stringify(command));
@@ -1025,7 +1077,8 @@ export async function runCli(
     (command.kind === "export-goal-branch" ||
       command.kind === "publish-goal" ||
       command.kind === "merge-goal" ||
-      command.kind === "close-goal-pr") &&
+      command.kind === "close-goal-pr" ||
+      (command.kind === "set-auto-merge" && command.method !== "off")) &&
     db !== undefined &&
     targetPath === undefined
   )
@@ -1085,8 +1138,17 @@ export async function runCli(
               await dbScan(...text);
             }
           : (targetScan ?? dbScan);
-      const publishConfig = loadConfig(env, target?.configDirectory).config
-        .publish;
+      const config = loadConfig(env, target?.configDirectory).config;
+      const publishConfig = config.publish;
+      if (directory)
+        store.configureHumanReview(
+          goalHumanReviewReader(
+            directory,
+            () =>
+              readLayer("local", target?.configDirectory, env).review
+                ?.humanPaths ?? [],
+          ),
+        );
       store.configureGoalPublishing(publishConfig);
       const publisher =
         ["publish-goal", "merge-goal", "close-goal-pr"].includes(

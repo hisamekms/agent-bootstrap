@@ -50,6 +50,7 @@ type Review = "pass" | "revise" | "concern";
 type Decision = "approve" | "reject";
 export type DecisionOptions = {
   acknowledgeProtected?: readonly string[];
+  humanReviewPaths?: readonly string[];
   approvalId?: string;
   answererKind?: "human" | "agent";
   delegated?: boolean;
@@ -1447,9 +1448,13 @@ export class ReviewedIntegration {
         protectedDigest = sha256(JSON.stringify(paths));
       }
     }
+    const humanReview = options?.humanReviewPaths?.length
+      ? await this.#journal.saveHumanReviewPaths(options.humanReviewPaths)
+      : undefined;
     await this.#journal.append(events.length, {
       kind: "human.decided",
       ...expected.pin,
+      ...(humanReview && { humanReview }),
       decision,
       answererKind: options?.answererKind ?? "human",
       delegated: options?.delegated ?? false,
@@ -1462,6 +1467,7 @@ export class ReviewedIntegration {
     id?: string,
     options?: {
       allowUnverified?: true;
+      authorize?: () => void;
       verificationObserver?: {
         begin(): string;
         finish(
@@ -1541,6 +1547,12 @@ export class ReviewedIntegration {
         if (missingEnvironment) throw missingEnvironment;
         return "denied";
       }
+    }
+    try {
+      options?.authorize?.();
+    } catch (error) {
+      await append({ kind: "denied", reason: "human-review-required" });
+      throw error;
     }
     await append({ kind: "integration.authorized", ...pin });
     try {

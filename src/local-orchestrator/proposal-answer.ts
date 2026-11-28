@@ -36,6 +36,7 @@ export function parsePanelAnswer(params: unknown) {
     "decision",
     "takeover",
     "integrateOnPass",
+    "acknowledgeProtected",
   ]);
   const { id, digest, approvalDigest, decision, takeover, integrateOnPass } =
     input;
@@ -61,8 +62,20 @@ export function parsePanelAnswer(params: unknown) {
       combined.some((path) => typeof path !== "string"))
   )
     throw new ContractError();
+  const acknowledgement = input.acknowledgeProtected;
+  if (
+    Object.hasOwn(input, "acknowledgeProtected") &&
+    (decision !== "approve" ||
+      takeover !== undefined ||
+      typeof acknowledgement !== "string" ||
+      !/^[a-f0-9]{64}$/.test(acknowledgement))
+  )
+    throw new ContractError();
   return {
     id: identifier(id),
+    ...(typeof acknowledgement === "string" && {
+      acknowledgeProtected: acknowledgement,
+    }),
     digest,
     ...(typeof approvalDigest === "string" && { approvalDigest }),
     decision: oneOf(decision, ["approve", "reject"]),
@@ -97,7 +110,8 @@ export async function answerManyFromPanel(
   const results: PanelAnswerResult[] = [];
   for (const answer of parsed)
     results.push(
-      store.getProposal(answer.id)?.kind === "host-check"
+      store.getProposal(answer.id)?.kind === "host-check" ||
+        answer.acknowledgeProtected !== undefined
         ? { id: answer.id, error: { code: "approval-forbidden" } }
         : await answerFromPanel(store, directory, answer, scan),
     );
@@ -194,6 +208,7 @@ export async function answerFromPanel(
     decision,
     takeover,
     integrateOnPass,
+    acknowledgeProtected,
   }: PanelAnswer,
   scan?: CredentialScanner,
 ): Promise<PanelAnswerResult> {
@@ -243,6 +258,7 @@ export async function answerFromPanel(
         answerer: { kind: "human", channel: "operator-ui" },
         ...(takeover === true && { takeover }),
         ...(integrateOnPass && { integrateOnPass }),
+        ...(acknowledgeProtected && { acknowledgeProtected }),
       },
       expectedRule,
     );

@@ -26,6 +26,8 @@ export function groupProblems<T extends { taskId: string | null }>(
 
 const failureLabels = new Map([
   ["actor-failed", "エージェントの実行エラー"],
+  ["human-review-required", "変更パスの確認が必要"],
+  ["human-review-diff-unavailable", "確認対象の差分を取得できません"],
   ["auth-required", "認証が必要"],
   ["budget-exceeded", "予算超過"],
   ["candidate-mismatch", "変更候補の不一致"],

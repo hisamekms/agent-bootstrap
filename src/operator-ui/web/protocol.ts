@@ -90,6 +90,7 @@ export const gateLabels: Record<Gate, string> = {
 
 export const invariantLabels: Record<PolicyInvariant, string> = {
   "host-check": "ホスト検証は操作画面で人が判断します。",
+  "human-review-paths": "指定されたパスの変更は操作画面で人が判断します。",
   "integration-verification": "検証に合格していない統合は人が判断します。",
   "integration-symlinks":
     "シンボリックリンクの変更を含む統合は人が判断します。",
