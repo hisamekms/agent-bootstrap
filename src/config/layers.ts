@@ -714,7 +714,18 @@ export function parseConfig(
       "profile",
       "argv",
       "timeoutMs",
+      "user",
     ]);
+    if (Object.hasOwn(verification, "user")) {
+      if (layer !== "local")
+        invalid(
+          "verification.user",
+          "Allowed only in private local.json.",
+          next,
+        );
+      if (verification.user !== "root")
+        invalid("verification.user", 'Expected "root".', next);
+    }
     if (
       !ROLE_PROFILES.Verification.some(
         (profile) => profile === verification.profile,

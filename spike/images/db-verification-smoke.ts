@@ -104,12 +104,9 @@ async function main() {
   seed(repository);
 
   const lock = parseProfileLock(await readFile(lockFile, "utf8"));
-  const dbDigest = /@sha256:([a-f0-9]{64})$/.exec(
-    lock.profiles["db"]?.image ?? "",
-  )?.[1];
-  const baseDigest = /@sha256:([a-f0-9]{64})$/.exec(image)?.[1];
-  assert.ok(dbDigest && baseDigest);
   const profiles = profileCatalog(image, lock);
+  const dbDigest = profiles.imageDigest("db");
+  const baseDigest = profiles.imageDigest("base");
   const git = new LocalGitIntegration({
     binary: gitBinary,
     repository,

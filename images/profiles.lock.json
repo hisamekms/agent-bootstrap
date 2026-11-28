@@ -3,14 +3,14 @@
   "base": "docker.io/library/alpine@sha256:5dda816445facf5f7282dc7689a333278834c74265ba25db2e2eb90509e3a9dd",
   "profiles": {
     "db": {
-      "image": "localhost/agent-bootstrap/db@sha256:ee3910c02624fb8b746ccfabaffe565c26d0852407afebedcb963316ce38ab0e",
-      "recipeDigest": "5b3ec531bd0e2ef5efdefa67f84ac0e7c84b2d241106fbf2e152ff2fcb8ee409",
+      "image": "localhost/agent-bootstrap/db@sha256:a629442973972c7a20533b2029638c5416583b267193c9107cbefff9bc474f6e",
+      "recipeDigest": "9d9fa54a593cd9ddc53bc74b4ffda3d648e15ba4cde6cb670f8e931bc4132d01",
       "memoryMiB": 1024,
       "cpus": 2
     },
     "browser": {
-      "image": "localhost/agent-bootstrap/browser@sha256:cc0b19b64e070b1b6e2644657c72531f2da0cd476c762210747c9156fe975a5b",
-      "recipeDigest": "c3eaa2d797a463801bcd255ea98f0e44c04ee6962fe36a7782150970fcdd8faa",
+      "image": "localhost/agent-bootstrap/browser@sha256:431a49bc9809f95b61dac3fd179e0c6ed6f1e8101fc811ee9aa7cbd7f6800f24",
+      "recipeDigest": "7f660402e8263e58d980ba5481b70abe974499221860d8996c21b82eff869213",
       "memoryMiB": 2048,
       "cpus": 2,
       "packages": [
@@ -23,8 +23,8 @@
         "bash=5.2.37-2+b10",
         "bsdutils=1:2.41.5-0+deb13u1",
         "ca-certificates=20250419+deb13u1",
-        "chromium-common=156.0.8078.108-1~deb13u1",
-        "chromium=156.0.8078.108-1~deb13u1",
+        "chromium-common=156.0.8078.114-1~deb13u1",
+        "chromium=156.0.8078.114-1~deb13u1",
         "coreutils=9.7-3",
         "dash=0.5.12-12",
         "dbus-bin=1.16.2-2",
@@ -315,10 +315,16 @@
       "cpus": 2
     },
     "bun": {
-      "image": "localhost/agent-bootstrap/bun@sha256:7c9fb58f490bfc4c25b9a1657e3e5d400489a471d75029de3e9539d8583745f3",
-      "recipeDigest": "c7f67bb4672f30eb9db6dee62382f586634f83f9a98b0fd6d63121388668af30",
+      "image": "localhost/agent-bootstrap/bun@sha256:a65a710a9265a61882148a97b3a8707b66a982ff8a83800077a0ef098b61b069",
+      "recipeDigest": "d52c7f60721a2a55b414a2fe308a398a2fbcbff12eb6aaab78e6cc9716b7d927",
       "memoryMiB": 2048,
       "cpus": 2
+    },
+    "base": {
+      "image": "localhost/agent-bootstrap/base@sha256:8d1ff6481666596a10b505c4d7e8d089b119b66932d0ab4e3a6b98485f3f1d17",
+      "recipeDigest": "456242295a60400255c0119454192881ee2a9bfbc8993dc7c3b78b5535dc7bc2",
+      "memoryMiB": 512,
+      "cpus": 1
     }
   }
 }

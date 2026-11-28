@@ -18,6 +18,11 @@ export interface ProfileLock {
 
 export const PROFILE_LOCK_PATH = "images/profiles.lock.json";
 
+/** The built base profile takes precedence over the upstream build input. */
+export function lockedBaseImage(fallback: string, lock?: ProfileLock): string {
+  return lock?.profiles.base?.image ?? lock?.base ?? fallback;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -141,12 +146,16 @@ export function profileCatalog(
 ): ProfileCatalog {
   const profiles: Partial<
     Record<ProfileName, { image: string; memoryMiB?: number; cpus?: number }>
-  > = { base: { image: lock?.base ?? baseImage } };
-  for (const [name, e] of Object.entries(lock?.profiles ?? {}))
+  > = { base: { image: lockedBaseImage(baseImage, lock) } };
+  for (const [name, e] of Object.entries(lock?.profiles ?? {})) {
+    // Base keeps the backend's default task limits. Its recipe limits apply
+    // to the build and image smoke VMs.
+    if (name === "base") continue;
     profiles[name as ProfileName] = {
       image: e.image,
       memoryMiB: e.memoryMiB,
       cpus: e.cpus,
     };
+  }
   return new ProfileCatalog(profiles);
 }

@@ -288,7 +288,8 @@ ${
 export const CLAUDE_WORKER_USAGE_MARKER = "agent-bootstrap-claude-result ";
 
 function secretFileSetup(cwd: string, worker: boolean): string {
-  return `    umask 077
+  return `
+    umask 077
     test -f ${CLAUDE_MANAGED_STAGING}
     mkdir -p /etc/claude-code
     mv ${CLAUDE_MANAGED_STAGING} ${CLAUDE_MANAGED_PATH}
@@ -296,6 +297,12 @@ function secretFileSetup(cwd: string, worker: boolean): string {
     chmod 755 /etc/claude-code
     chmod 644 ${CLAUDE_MANAGED_PATH}
     chmod 755 ${CLAUDE_CODE.guestPath}
+    if verify_uid=$(id -u verify 2>/dev/null); then
+      test "$verify_uid" = 1000 && test "$(id -g verify)" = 1000 || exit 1
+      deluser verify
+      rm -rf -- /home/verify
+      if grep -q '^verify:' /etc/group; then delgroup verify; fi
+    fi
     adduser -D -H -u 1000 -s /bin/sh agent
     ${worker ? `chown -hR agent:agent ${cwd}` : `chmod -R a+rX ${cwd}`}
     claude_home=${SECRET_TOOL_DIRS.home}
@@ -314,7 +321,9 @@ function secretFileSetup(cwd: string, worker: boolean): string {
     chmod 1777 /workspace
     mkdir -m 700 /run/secrets
     mount -t tmpfs -o mode=0700,nosuid,nodev,noexec,size=64k tmpfs /run/secrets
-`;
+`
+    .slice(1)
+    .replace(/^ {4,6}/gm, "");
 }
 
 const secretGitConfig = [
@@ -485,9 +494,9 @@ function secretFileLaunch(
 
 // Root reports the hash, while the bounded read runs with the agent's permissions.
 const secretProbeEvidence = `if test -f /workspace/${SECRET_PROBE_REPORT} && test ! -L /workspace/${SECRET_PROBE_REPORT}; then
-      hash=$(/bin/busybox su -p -s /bin/sh -c 'timeout 2 head -c 4097 /workspace/${SECRET_PROBE_REPORT}' -- agent | sha256sum)
-      printf '%s %s\\n' '${SECRET_PROBE_HASH}' "\${hash%% *}" >&2
-    fi`;
+hash=$(/bin/busybox su -p -s /bin/sh -c 'timeout 2 head -c 4097 /workspace/${SECRET_PROBE_REPORT}' -- agent | sha256sum)
+printf '%s %s\\n' '${SECRET_PROBE_HASH}' "\${hash%% *}" >&2
+fi`;
 
 const secretCommitMessageSetup = "chown agent:agent /tmp/agent-bootstrap";
 const commitMessageDirectorySetup = "mkdir -p /tmp/agent-bootstrap";

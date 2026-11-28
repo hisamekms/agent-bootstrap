@@ -13,7 +13,7 @@ which stays per adapter. Each VM still lives for one invocation.
 
 | Profile     | Image contents                             | Intended use                                |
 | ----------- | ------------------------------------------ | ------------------------------------------- |
-| `base`      | The current minimal Alpine image           | Default for existing trusted-host roles     |
+| `base`      | Alpine 3.23 with the Verification account  | Default for existing trusted-host roles     |
 | `db`        | `base` plus SQLite and PostgreSQL          | Database tests and migrations               |
 | `browser`   | `db` plus headless Chromium and Playwright | End-to-end tests                            |
 | `concierge` | `base` plus socat and Git                  | Concierge MCP stdio relay and local history |
@@ -85,6 +85,40 @@ the image digest it recorded in the audit as `SandboxSpec.imageDigest`. The
 adapter refuses the spec if its own catalog resolves a different image, so
 the audit cannot name one image while another boots.
 
+### Verification guest user
+
+Verification runs suites as the guest account `verify` with UID and GID 1000
+and home `/home/verify`. The account is built into `base`, `db`, `browser`
+and `bun`. This is the default and requires no Verification setting.
+
+Microsandbox 0.7.16 supports `exec --user verify` for direct commands.
+The configured Verification wrapper uses the same user via `su` so the
+root wrapper can relay suite output from a pipe to a private log. Both
+execution paths attach stdin to `/dev/null` and explicitly close inherited
+file descriptors 3–63 before running the suite. The root-owned output
+directory has mode 0700. The wrapper writes the verdict from the suite's
+exit status and allows up to two seconds to drain diagnostics after the
+suite exits. Guest setup uses `chown -hR` under `/workspace` after validating
+the tree and unpacking any provisioned environment. The suite files in
+`/review` remain on a read-only mount.
+
+The runner sets Linux `no_new_privs` with `setpriv` on Debian and on Alpine
+when the BusyBox applet is available. Alpine builds without the applet
+still run as `verify` and lack this additional kernel restriction.
+
+For a suite that needs guest root, set `"user": "root"` in the project's
+`verification` object in private `local.json`, alongside `profile` and
+`argv`. Only that layer accepts `verification.user`. This opt-in gives
+the candidate the suite's root privileges, including access to the private
+guest diagnostics. Remove `user` to return to the default.
+
+After rebuilding and locking the profiles, run the offline permissions smoke
+with the same Microsandbox home that holds the rebuilt images.
+
+```sh
+MSB_HOME=/absolute/msb-home bun run spike/images/verification-non-root-smoke.ts /absolute/msb-0.7.16/msb
+```
+
 ### Trusted host
 
 - `TrustedHost` takes the `ProfileCatalog` as a third constructor argument.
@@ -150,16 +184,12 @@ the audit cannot name one image while another boots.
   journal's `verification.finished` event records the counts when they are
   present.
 
-- **The verdict is self-reported.** The verification VM also runs the
-  candidate code, as the same user, so a hostile candidate can print a forged
-  `pass` and invented counts. Verification catches honest failures. Reviewer
-  and human approval remain the integration gate, and the counts are evidence
-  of what the VM reported, not proof. A Worker with the opt-in shell can
-  rehearse against the same suite, which makes a forged pass easier to
-  build. The adapter also still accepts a spec without `imageDigest`; the
-  trusted host always sets it. Planned hardening: run the candidate as
-  a separate unprivileged user, and have a host-pinned runner report through
-  a channel the candidate cannot write.
+- **A Verification pass is self-reported.** Candidate code shares the
+  suite's `verify` identity by default and can force exit status zero. A
+  pass therefore provides no proof that the tests ran or passed. Direct
+  commands also report their own verdict and counts. Reviewer and human
+  approval gate integration. The remaining hardening is a host-pinned
+  runner that reports through a channel the candidate cannot write.
 
 ### Claude Code Worker shell
 
@@ -181,6 +211,13 @@ is built. A request still names one profile.
 | `browser`   | Debian 13 slim | `sqlite`, `postgres`, `chromium`, `git` |
 | `concierge` | Alpine 3.23    | `vsock-relay`, `zstd`, `git`            |
 | `bun`       | Alpine 3.23    | `bun`, `zstd`, `git`                    |
+
+The `base` profile builds from the pinned upstream Alpine image and adds the
+`verification-user` feature. The `db`, `browser` and `bun` recipes also
+include this feature. The lock holds the built base profile under
+`profiles.base` and keeps the upstream Alpine reference under `base` for
+builds. Use `IMAGE_REBUILD_ALL=1` for a coordinated recipe change affecting
+multiple locked profiles.
 
 A feature recipe lists pinned packages (file name and SHA-256) and an
 optional setup script. The `browser` profile has Debian variants of the
@@ -235,7 +272,7 @@ scripts often assume `/bin/bash`.
 
 A recipe has a base kind. `alpine` is the flow above. `debian-snapshot`
 installs with apt from a fixed `snapshot.debian.org` timestamp
-(`20261126T000000Z`) instead of host-pinned files. Features list apt package
+(`20261129T000000Z`) instead of host-pinned files. Features list apt package
 names only. The recipe digest covers the base reference, the timestamp, the
 three `InRelease` SHA-256 pins, the sorted apt names, the setup scripts and the
 limits.
@@ -296,7 +333,8 @@ does the following:
 
 - creates a fresh data directory with `initdb` (trust authentication, local
   only);
-- starts the server on `127.0.0.1:5432` and the socket in `/run/postgresql`;
+- starts the server on `127.0.0.1:5432` and puts the socket in the temporary
+  directory for unprivileged callers, or in `/run/postgresql` when started as root.
 - waits until the server accepts connections;
 - prints `postgresql://postgres@127.0.0.1:5432/postgres`.
 

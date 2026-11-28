@@ -483,8 +483,10 @@ test("verification keeps a bounded combined tail off the fixed verdict channel",
       ["0", { review: "pass" }],
       ["1", { review: "revise", tests: { passed: 0, failed: 1 } }],
     ] as const) {
+      // The root wrapper runs on the host; the VM smoke covers the verify user.
       const trial = configuredVerification({
         profile: "base",
+        user: "root",
         argv: [
           "/bin/sh",
           "-c",
@@ -495,7 +497,8 @@ test("verification keeps a bounded combined tail off the fixed verdict channel",
         ],
       });
       const cwd = join(root, status);
-      await mkdir(cwd);
+      // Trusted setup creates the diagnostic directory before the wrapper runs.
+      await mkdir(join(cwd, "diagnostic"), { recursive: true });
       const [shell, flag, script, ...args] = trial.command.argv;
       const response = execFileSync(
         shell!,

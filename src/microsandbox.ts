@@ -16,6 +16,7 @@ import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, lstatSync, realpathSync } from "node:fs";
 import {
+  chmod,
   copyFile,
   cp,
   lstat,
@@ -78,7 +79,14 @@ import {
   type TerminalExit,
   type TerminalSink,
 } from "./sandbox-runtime.ts";
-import { verificationOutputScript } from "./verification-output.ts";
+import {
+  verificationCommandScript,
+  verificationDirectScript,
+  verificationOutputScript,
+  verificationRootCommandScript,
+  verificationSetupScript,
+  verificationShellScript,
+} from "./verification-output.ts";
 
 interface BunTerminal extends AttachedTerminal {
   close(): void;
@@ -1242,12 +1250,23 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         [review, readOnly],
       ] as const) {
         await mkdir(root, { mode: 0o700 });
+        const verificationReview = verification && root === review;
+        const reviewDirs = new Set([root]);
         for (const file of files) {
           const destination = join(root, file.path);
           const parent = destination.slice(0, destination.lastIndexOf("/"));
           await mkdir(parent, { recursive: true, mode: 0o700 });
           await writeFile(destination, file.bytes, { flag: "wx", mode: 0o600 });
+          if (verificationReview) {
+            await chmod(destination, 0o644);
+            for (let dir = parent; !reviewDirs.has(dir); dir = dirname(dir))
+              reviewDirs.add(dir);
+          }
         }
+        // The enclosing host staging directory remains private. The guest
+        // sees the review subtree through the existing read-only mount.
+        if (verificationReview)
+          for (const dir of reviewDirs) await chmod(dir, 0o755);
       }
       let stagedTree: string | undefined;
       let stagedManaged: string | undefined;
@@ -1290,7 +1309,9 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         const info = await lstat(stagedTree);
         if (!info.isFile() || info.size > MICROSANDBOX_LIMITS.treeBytes)
           invalid();
-        if (secretSocket) {
+        if (secretSocket || verification) {
+          // Refuse escaping links and unsafe archive entries before root
+          // extracts the candidate into the staged workspace.
           try {
             await checkSecretWorkspaceArchive(stagedTree);
           } catch {
@@ -1444,6 +1465,15 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         if (extracted.status !== "exited" || extracted.exitCode !== 0)
           throw new SandboxRuntimeError("backend-failure");
       }
+      if (verification) {
+        const prepared = await this.#execute(
+          state,
+          ["/bin/sh", "-ec", verificationSetupScript],
+          MICROSANDBOX_LIMITS.treeStepTimeoutMs,
+        );
+        if (prepared.status !== "exited" || prepared.exitCode !== 0)
+          throw new SandboxRuntimeError("backend-failure");
+      }
       const handle = Object.freeze({
         id: state.id,
         netRuleDigest,
@@ -1477,6 +1507,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     timeoutMs: number,
     signal?: AbortSignal,
     maxBuffer?: number,
+    asVerifier = false,
   ): Promise<ExecResult> {
     const remaining = state.deadline - performance.now();
     if (remaining <= 0) throw new SandboxRuntimeError("lifetime-expired");
@@ -1488,6 +1519,9 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         "--no-tty",
         "--workdir",
         "/workspace",
+        ...(asVerifier
+          ? ["--user", "verify", "--env", "HOME=/home/verify"]
+          : []),
         "--timeout",
         `${Math.ceil(duration / 1000) + 2}s`,
         state.id,
@@ -1523,28 +1557,53 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         ? VERIFICATION_TIMEOUT_LIMIT_MS
         : MICROSANDBOX_LIMITS.commandTimeoutMs,
     );
+    const requested = command.argv;
+    const count = requested.length;
+    boundedInteger(count, 128);
+    const args = Array.from({ length: count }, (_, index) => requested[index]!);
     if (
-      !command.argv.length ||
-      command.argv.length > 128 ||
-      command.argv.some(
+      args.some(
         (arg) =>
           typeof arg !== "string" || arg.length > 8192 || arg.includes("\0"),
       )
     )
       invalid();
+    // Only the fixed capture wrappers run as root. The default wrapper
+    // drops privileges before running the suite.
+    const captureVerification =
+      state.verification &&
+      args[0] === "/bin/sh" &&
+      args[1] === "-c" &&
+      ((args[2] === verificationCommandScript && args[3] === "verify") ||
+        (args[2] === verificationRootCommandScript &&
+          args[3] === "verify-root")) &&
+      args.length > 4;
+    const suite = state.verification
+      ? [
+          "/bin/sh",
+          "-c",
+          verificationShellScript,
+          "verification-shell",
+          ...(captureVerification
+            ? args.slice(2)
+            : [verificationDirectScript, "verification-direct", ...args]),
+        ]
+      : args;
     const environment = state.environment;
     const argv =
       environment && (environment.path || environment.toolsPath)
         ? [
             "/bin/sh",
             "-ec",
-            'export AGENT_BOOTSTRAP_TOOL_PATH="$1" AGENT_BOOTSTRAP_ENV_PATH="$2"; shift 2; export PATH="/usr/local/bin:${AGENT_BOOTSTRAP_TOOL_PATH:+$AGENT_BOOTSTRAP_TOOL_PATH:}/usr/bin:/bin:/usr/sbin:/sbin${AGENT_BOOTSTRAP_ENV_PATH:+:$AGENT_BOOTSTRAP_ENV_PATH}"; exec "$@"',
+            captureVerification
+              ? 'export AGENT_BOOTSTRAP_TOOL_PATH="$1" AGENT_BOOTSTRAP_ENV_PATH="$2"; shift 2; exec "$@"'
+              : 'export AGENT_BOOTSTRAP_TOOL_PATH="$1" AGENT_BOOTSTRAP_ENV_PATH="$2"; shift 2; export PATH="/usr/local/bin:${AGENT_BOOTSTRAP_TOOL_PATH:+$AGENT_BOOTSTRAP_TOOL_PATH:}/usr/bin:/bin:/usr/sbin:/sbin${AGENT_BOOTSTRAP_ENV_PATH:+:$AGENT_BOOTSTRAP_ENV_PATH}"; exec "$@"',
             "environment",
             environment.toolsPath,
             environment.path,
-            ...command.argv,
+            ...suite,
           ]
-        : [...command.argv];
+        : suite;
     state.busy = true;
     try {
       const result = await this.#execute(
@@ -1552,6 +1611,8 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         argv,
         command.timeoutMs,
         command.signal,
+        undefined,
+        state.verification && !captureVerification,
       );
       if (result.status === "timed-out") {
         state.timedOut = true;
@@ -1676,6 +1737,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     command: SandboxCommand,
   ): Promise<SandboxSession> {
     const state = this.#state(handle);
+    if (state.verification) throw new SandboxRuntimeError("unsupported");
     boundedInteger(command.timeoutMs, MICROSANDBOX_LIMITS.commandTimeoutMs);
     if (
       !command.argv.length ||
@@ -1788,13 +1850,10 @@ export class MicrosandboxRuntime implements SandboxRuntime {
       Object.keys(spec).length === 1 &&
       Object.hasOwn(spec, "verificationTail");
     const state = this.#state(handle, tailOnly);
-    if ("tree" in spec) {
-      if (spec.tree !== true || Object.keys(spec).length !== 1) invalid();
-      return this.#collectTree(state);
-    }
-    if ("verificationTail" in spec) {
-      if (!state.verification || spec.verificationTail !== true || !tailOnly)
-        invalid();
+    if (state.verification) {
+      if (!("verificationTail" in spec))
+        throw new SandboxRuntimeError("unsupported");
+      if (!tailOnly || spec.verificationTail !== true) invalid();
       state.busy = true;
       try {
         const bytes = state.timedOut
@@ -1811,6 +1870,11 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         state.busy = false;
       }
     }
+    if ("tree" in spec) {
+      if (spec.tree !== true || Object.keys(spec).length !== 1) invalid();
+      return this.#collectTree(state);
+    }
+    if ("verificationTail" in spec) invalid();
     if (
       !Array.isArray(spec.paths) ||
       spec.paths.length > MICROSANDBOX_LIMITS.files ||

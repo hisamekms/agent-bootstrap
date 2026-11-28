@@ -16,7 +16,7 @@ export const DEBIAN_TRIXIE = {
   kind: "debian-snapshot",
   reference:
     "docker.io/library/debian@sha256:65d15c0ac2dd6639a130a05ffaf36b9d60697ef8d07125d79aecaaa9871bc97b",
-  snapshot: "20261126T000000Z",
+  snapshot: "20261129T000000Z",
   inRelease: [
     {
       archive: "debian",
@@ -28,13 +28,13 @@ export const DEBIAN_TRIXIE = {
       archive: "debian",
       suite: "trixie-updates",
       sha256:
-        "655abcf3a2226cfd3accdb1ef6500e1b4e02d1d3962e1eb3b2b5dd6258b1c45c",
+        "9949e0d95a74fbe4616981abaae2968dff0fcc97dfe6e4f987d4e406da75d3f2",
     },
     {
       archive: "debian-security",
       suite: "trixie-security",
       sha256:
-        "092d249a34e1f705cc3038efbe16f9ae27dd6b9efc84618d2b6ffb0f1c604575",
+        "aec132c45cbba011d41f3ba6704bc971f64e078e9401acc3c60f74be353c9388",
     },
   ],
   egress: "snapshot.debian.org:80",
@@ -71,8 +71,8 @@ cat > /usr/local/bin/agent-bootstrap-postgres <<'AGENT_BOOTSTRAP_EOF'
 #!/bin/sh
 set -eu
 data=$(mktemp -d /tmp/agent-bootstrap-pg.XXXXXX)
-# As root, hand the directory to postgres. As non-root the caller must already
-# be postgres (it owns the new directory), so no chown is attempted.
+socket=$data
+# As root, hand the directory to postgres. Other callers own their temp directory.
 as_postgres() {
   if [ "$(id -u)" = 0 ]; then
     su -s /bin/sh -c "$1" postgres
@@ -83,9 +83,10 @@ as_postgres() {
 # $data is a mktemp path made of fixed characters, so it is safe to expand.
 if [ "$(id -u)" = 0 ]; then
   chown postgres:postgres "$data"
+  socket=/run/postgresql
 fi
 as_postgres "initdb -D '$data/db' -A trust -U postgres --no-instructions" >/dev/null 2>&1
-as_postgres "pg_ctl -D '$data/db' -o '-c listen_addresses=127.0.0.1 -c port=5432 -c unix_socket_directories=/run/postgresql' -w -t 60 -l '$data/log' start" >/dev/null 2>&1
+as_postgres "pg_ctl -D '$data/db' -o '-c listen_addresses=127.0.0.1 -c port=5432 -c unix_socket_directories=$socket' -w -t 60 -l '$data/log' start" >/dev/null 2>&1
 
 printf '%s\\n' 'postgresql://postgres@127.0.0.1:5432/postgres'
 AGENT_BOOTSTRAP_EOF
@@ -139,6 +140,15 @@ ln -s bun /usr/local/bin/bunx
 `;
 
 export const FEATURES = {
+  "verification-user": {
+    packages: [],
+    setup: [
+      "addgroup -g 1000 verify",
+      "adduser -D -u 1000 -G verify -h /home/verify -s /bin/sh verify",
+      "sed -i -E 's/^(verify:[^:]*):[0-9]+:/\\1::/' /etc/shadow",
+      "rm -f /etc/passwd- /etc/group- /etc/shadow-",
+    ].join("\n"),
+  },
   bun: {
     packages: CXX_RUNTIME_PACKAGES,
     files: [BUN_ARCHIVE],
@@ -311,6 +321,7 @@ set -eu
 # Fixed binary directory: no PATH lookup, and su may reset PATH.
 bin=/usr/lib/postgresql/17/bin
 data=$(mktemp -d /tmp/agent-bootstrap-pg.XXXXXX)
+socket=$data
 as_postgres() {
   if [ "$(id -u)" = 0 ]; then
     su -s /bin/sh -c "$1" postgres
@@ -321,10 +332,11 @@ as_postgres() {
 if [ "$(id -u)" = 0 ]; then
   mkdir -p /run/postgresql
   chown postgres:postgres "$data" /run/postgresql
+  socket=/run/postgresql
 fi
 # $data is a mktemp path made of fixed characters, so it is safe to expand.
 as_postgres "$bin/initdb -D '$data/db' -A trust -U postgres --no-instructions" >/dev/null 2>&1
-as_postgres "$bin/pg_ctl -D '$data/db' -o '-c listen_addresses=127.0.0.1 -c port=5432 -c unix_socket_directories=/run/postgresql' -w -t 60 -l '$data/log' start" >/dev/null 2>&1
+as_postgres "$bin/pg_ctl -D '$data/db' -o '-c listen_addresses=127.0.0.1 -c port=5432 -c unix_socket_directories=$socket' -w -t 60 -l '$data/log' start" >/dev/null 2>&1
 
 printf '%s\\n' 'postgresql://postgres@127.0.0.1:5432/postgres'
 AGENT_BOOTSTRAP_EOF
@@ -344,6 +356,13 @@ chmod 0644 /etc/profile.d/agent-bootstrap-browser.sh
 `;
 
 export const DEBIAN_FEATURES = {
+  "verification-user": {
+    apt: [],
+    setup: [
+      "groupadd --gid 1000 verify",
+      "useradd --no-log-init --create-home --home-dir /home/verify --shell /bin/sh --uid 1000 --gid verify verify",
+    ].join("\n"),
+  },
   sqlite: { apt: ["sqlite3"] },
   postgres: { apt: ["postgresql"], setup: DEBIAN_POSTGRES_SETUP },
   chromium: {
@@ -374,15 +393,21 @@ export type ProfileRecipe = AlpineRecipe | DebianRecipe;
 export const PROFILE_RECIPES: Readonly<
   Partial<Record<ProfileName, ProfileRecipe>>
 > = {
+  base: {
+    base: ALPINE_3_23,
+    features: ["verification-user"],
+    memoryMiB: 512,
+    cpus: 1,
+  },
   db: {
     base: ALPINE_3_23,
-    features: ["sqlite", "postgres", "git"],
+    features: ["sqlite", "postgres", "git", "verification-user"],
     memoryMiB: 1024,
     cpus: 2,
   },
   browser: {
     base: DEBIAN_TRIXIE,
-    features: ["sqlite", "postgres", "chromium", "git"],
+    features: ["sqlite", "postgres", "chromium", "git", "verification-user"],
     memoryMiB: 2048,
     cpus: 2,
   },
@@ -394,7 +419,7 @@ export const PROFILE_RECIPES: Readonly<
   },
   bun: {
     base: ALPINE_3_23,
-    features: ["bun", "zstd", "git", "bash"],
+    features: ["bun", "zstd", "git", "bash", "verification-user"],
     memoryMiB: 2048,
     cpus: 2,
   },
@@ -614,7 +639,11 @@ export function BUILD_SCRIPT(name: string): string {
     return debianBuildScript(recipe as DebianRecipe, name);
   return [
     "set -e",
-    "apk add --no-network --repositories-file /dev/null /tmp/pkgs/*.apk >/dev/null",
+    ...(profilePackages(name).length
+      ? [
+          "apk add --no-network --repositories-file /dev/null /tmp/pkgs/*.apk >/dev/null",
+        ]
+      : []),
     ...setupsOf(recipe),
     // The pinned PostgreSQL apk creates this system account with the current UTC day.
     // Keep the day from the 2026-11-22 locked build as part of archive normalization.
@@ -651,6 +680,14 @@ export function smokeTest(name: string): {
   const features: readonly string[] = recipeFor(name).features;
   const script: string[] = [];
   const expected: string[] = [];
+  if (features.includes("verification-user")) {
+    script.push(
+      "id -u verify",
+      'test "$(id -g verify)" = 1000',
+      "test -d /home/verify",
+    );
+    expected.push("1000");
+  }
   if (features.includes("sqlite")) {
     script.push('sqlite3 :memory: "select 1;"');
     expected.push("1");
