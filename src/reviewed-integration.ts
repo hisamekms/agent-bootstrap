@@ -3,6 +3,13 @@ import { EnvironmentError } from "./environments/adapter.ts";
 import { containsRoot, foldedPath } from "./environments/archive.ts";
 import { bunAdapter } from "./environments/bun.ts";
 import { createHash } from "node:crypto";
+import {
+  CommitMessageError,
+  commitMessageRevisionNote,
+  commitSubjectLimit,
+  validCommitSubject,
+  type CommitConvention,
+} from "./commit-convention.ts";
 import type { HostService } from "./egress-policy.ts";
 import type {
   LocalGitIntegration,
@@ -108,31 +115,42 @@ const PROTECTED_LIMIT = 100;
 const TREE_PATH_BYTES = 4096;
 const CANDIDATE_MESSAGE_BYTES = 2048;
 
-/** Exported for unit tests; candidates call it with the collected proposal. */
-export function workerCommitMessage(
-  run: string,
-  proposal?: Uint8Array,
-): string {
-  const trailer = `\n\nAgent-Bootstrap-Worker-Run: ${run}\n`;
-  const defaultSubject = `Candidate from Worker run ${run}`;
-  let text = "";
-  if (proposal) {
-    try {
-      text = new TextDecoder("utf-8", { fatal: true }).decode(proposal);
-    } catch {
-      // An invalid UTF-8 proposal is treated as absent.
-    }
+function workerMessageLines(proposal?: Uint8Array) {
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(proposal);
+  } catch {
+    return [];
   }
-  const [subject = "", ...body] = text
+  return text
     .replace(/[^\P{Cc}\n\t]/gu, "")
     .replace(/[\p{Cf}\p{Zl}\p{Zp}]/gu, "")
     .trim()
     .split("\n");
+}
+
+/** Exported for unit tests; candidates call it with the collected proposal. */
+export function workerCommitMessage(
+  run: string,
+  proposal?: Uint8Array,
+  rules?: CommitConvention,
+): string | undefined {
+  const trailer = `\n\nAgent-Bootstrap-Worker-Run: ${run}\n`;
+  const defaultSubject = `Candidate from Worker run ${run}`;
+  const [subject = "", ...body] = workerMessageLines(proposal);
+  if (rules && !validCommitSubject(subject.trimEnd(), rules)) return undefined;
   const shortened = [
-    /^Agent-Bootstrap-/i.test(subject)
-      ? defaultSubject
-      : [...subject].slice(0, 72).join(""),
-    ...body.filter((line) => !/^Agent-Bootstrap-/i.test(line)),
+    rules
+      ? subject.trimEnd()
+      : /^Agent-Bootstrap-/i.test(subject)
+        ? defaultSubject
+        : [...subject].slice(0, commitSubjectLimit).join(""),
+    ...body.filter(
+      (line) =>
+        !/^\s*(?:Agent-Bootstrap-|(?:Co-authored-by|Signed-off-by):)/i.test(
+          line,
+        ),
+    ),
   ].join("\n");
   const available = CANDIDATE_MESSAGE_BYTES - Buffer.byteLength(trailer);
   let end = 0;
@@ -229,6 +247,7 @@ type Plan = {
   readonly path?: string;
   /** Tree mode: the Worker edits a whole repository workspace. */
   readonly tree?: TreePlan;
+  readonly commits?: CommitConvention;
   /** Live host policy for integration approval, independent of the reviewed tree. */
   readonly readProtectedPaths?: () => readonly string[];
   readonly worker: SandboxCommand;
@@ -604,6 +623,7 @@ export class ReviewedIntegration {
     this.#plan = {
       ...(plan.path !== undefined ? { path: plan.path } : {}),
       ...(plan.tree !== undefined ? { tree: copyTree(plan.tree) } : {}),
+      ...(plan.commits && { commits: plan.commits }),
       ...(plan.readProtectedPaths && {
         readProtectedPaths: plan.readProtectedPaths,
       }),
@@ -968,13 +988,13 @@ export class ReviewedIntegration {
           command: this.#plan.worker,
           collectPaths: [],
           collectTree: true,
+          ...(this.#plan.commits && { commitMessageFileOnly: true }),
         },
         id,
         undefined,
         options,
       );
-      let changes: TreeChange[] = [];
-      let flagged = 0;
+      let collected: Awaited<ReturnType<typeof readChanges>> | undefined;
       if (worker.outcome === "ok" && worker.artifacts?.tree) {
         if (held)
           await append({
@@ -982,22 +1002,35 @@ export class ReviewedIntegration {
             run: worker.id,
           });
         try {
-          ({ changes, flagged } =
-            inspected ?? (await readChanges(worker.artifacts.tree)));
+          collected = inspected ?? (await readChanges(worker.artifacts.tree));
         } catch {
-          changes = [];
+          // A malformed tree cannot be used as a revision workspace.
         }
       }
-      if (!changes.length) {
+      if (!collected?.changes.length) {
         await append({ kind: "denied", reason: "worker" });
         throw new Error("Worker did not produce an eligible change");
       }
-      const message = workerCommitMessage(worker.id, worker.artifacts?.message);
+      const { changes, flagged } = collected;
+      const proposal = worker.artifacts?.message;
+      const message = workerCommitMessage(
+        worker.id,
+        proposal,
+        this.#plan.commits,
+      );
+      // A rejected message never reaches review. Give its private revision
+      // workspace a fixed subject so unvalidated text cannot become a commit.
+      const workspaceMessage =
+        message ?? "Worker workspace for commit message revision";
       await this.#plan.scanCandidate?.(
-        worker.artifacts?.message ?? "",
-        message,
+        proposal ?? "",
+        workspaceMessage,
         ...(inspected ? [] : changeSources(changes)),
       );
+      const notes =
+        message === undefined
+          ? await this.#journal.saveNote(commitMessageRevisionNote)
+          : undefined;
       await append({
         kind: "candidate.authorized",
         run: worker.id,
@@ -1014,7 +1047,11 @@ export class ReviewedIntegration {
       let candidate: string;
       let diff: Uint8Array;
       try {
-        candidate = await this.#git.createCandidateTree(base, changes, message);
+        candidate = await this.#git.createCandidateTree(
+          base,
+          changes,
+          workspaceMessage,
+        );
         diff = await this.#git.diff(base, candidate);
       } catch (error) {
         const cleanup = (error as { cleanupFailed?: boolean } | null)
@@ -1026,12 +1063,21 @@ export class ReviewedIntegration {
       }
       await this.#plan.scanCandidate?.(diff);
       const pin = { base, candidate, digest: sha256(diff) };
+      if (notes !== undefined) {
+        await append({
+          kind: "candidate.message-rejected",
+          candidate,
+          digest: pin.digest,
+          notes,
+        });
+        throw new CommitMessageError();
+      }
       await append({
         kind: "candidate.created",
         candidate,
         digest: pin.digest,
         protectedCount: flagged,
-        messageDigest: sha256(message),
+        messageDigest: sha256(workspaceMessage),
       });
       return pin;
     } finally {
@@ -1060,9 +1106,22 @@ export class ReviewedIntegration {
     const events = await this.#journal.read();
     const target = await this.#target();
     const last = events.at(-1);
-    const rejected = last?.kind === "candidate.rejected";
-    const pin = candidatePin(events, target);
-    const verification = preReviewVerification(events, pin);
+    const messageRejected = last?.kind === "candidate.message-rejected";
+    const rejected = last?.kind === "candidate.rejected" || messageRejected;
+    const requested = events[0];
+    const pin =
+      messageRejected &&
+      requested?.kind === "requested" &&
+      requested.target === target
+        ? {
+            base: requested.base,
+            candidate: last.candidate,
+            digest: last.digest,
+          }
+        : candidatePin(events, target);
+    const verification = rejected
+      ? undefined
+      : preReviewVerification(events, pin);
     if (verification?.failure === "env-missing")
       throw new EnvironmentError("env-missing");
     const verificationFailed =
@@ -1125,7 +1184,9 @@ export class ReviewedIntegration {
       return this.#produceTree(
         append,
         pin.base,
-        pin.candidate,
+        messageRejected && pin.candidate === pin.base
+          ? undefined
+          : pin.candidate,
         readOnly,
         id,
         this.#executorBase(events, pin.base),

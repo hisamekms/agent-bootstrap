@@ -47,6 +47,7 @@ export interface GoalPublishParams {
   expectedHead: string;
   confirm: string;
   expectedPr?: GoalPublishConfirmationPr;
+  operatorTitle?: string;
 }
 
 export type GoalPublishConfirmationPr = Pick<

@@ -93,8 +93,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
-import { claudeRoleHarness } from "../src/actors.ts";
+import { claudeRoleHarness, codexRoleHarness } from "../src/actors.ts";
 import { CLAUDE_WORKER_USAGE_MARKER } from "../src/claude-code.ts";
+import {
+  commitMessageRevisionNote,
+  type CommitConvention,
+} from "../src/commit-convention.ts";
 import { LocalGitIntegration } from "../src/git-integration.ts";
 import {
   IntegrationJournal,
@@ -6771,6 +6775,308 @@ async function integratedGoal(state: TaskState, title?: string) {
   await fixture.work.drain();
   return { ...fixture, integratedHead: proposal.content.candidate };
 }
+
+const commitConvention = {
+  convention: "conventional",
+  types: ["feat", "fix"],
+  scopes: ["docs"],
+  subjectLanguage: "ja",
+  maxSubjectLength: 32,
+} as const satisfies CommitConvention;
+
+for (const worker of [
+  codexRoleHarness({ model, endpoint: { kind: "host-port", port: 8080 } }, []),
+  harness,
+]) {
+  test(
+    `commit convention revises ${worker.harness} messages and formats the first conforming integrated subject`,
+    gitTestOptions,
+    async () => {
+      using state = orchestratorFixture("lo-commit-convention-");
+      const { store } = state;
+      const f =
+        worker.harness === "claude"
+          ? await integratedGoal(state, "Documentation Goal")
+          : goalBaseFixture(state, true, undefined, "Documentation Goal");
+      const first = task(store, f.goalId);
+      const second = task(store, f.goalId, { dependsOn: [first] });
+      const firstSubject = "feat(docs): @org/pkg " + "追".repeat(11);
+      assert.equal([...firstSubject].length, commitConvention.maxSubjectLength);
+      const invalidSubjects = [
+        undefined,
+        "chore(docs): 無効なタイプ",
+        "fix(docs): " + "長".repeat(32),
+      ];
+      const messages = [
+        ...invalidSubjects,
+        `${firstSubject}\n\n説明\n\n\tAgent-Bootstrap-Worker-Run: forged\n Signed-off-by: forged\n  Co-authored-by: forged\n`,
+        "fix(docs): 手順を更新",
+      ];
+      const workerIds: string[] = [];
+      let reviews = 0;
+      const executor = createTaskExecutor({
+        repoRoot: f.repoRoot,
+        directory: f.directory,
+        store,
+        commits: commitConvention,
+        worker: () => worker,
+        reviewer: harness,
+        host: {
+          async runWorker(plan, id) {
+            assert.equal(plan.commitMessageFileOnly, true);
+            const prompt = plan.command.argv.slice(3).join(" ");
+            assert.match(
+              prompt,
+              /must write a commit message to \/tmp\/agent-bootstrap\/commit-message/,
+            );
+            assert.match(prompt, /type\(scope\): subject/);
+            assert.match(prompt, /Allowed types: feat, fix/);
+            assert.match(prompt, /Allowed scopes: docs/);
+            assert.match(prompt, /configured language "ja"/);
+            assert.match(prompt, /32 Unicode code points/);
+            assert.doesNotMatch(
+              plan.command.argv.join("\n"),
+              /In tree mode you may create|write a short commit message/,
+            );
+            if (worker.harness === "claude")
+              assert.match(
+                plan.command.argv[2]!,
+                /cat \/review\/review-notes\.txt/,
+              );
+            const i = workerIds.length;
+            workerIds.push(id!);
+            const feedback = plan.sandbox.readOnlyFiles?.find(
+              ({ path }) => path === "review-notes.txt",
+            );
+            if (i > 0 && i <= invalidSubjects.length) {
+              assert.equal(
+                Buffer.from(feedback!.bytes).toString(),
+                commitMessageRevisionNote,
+              );
+              const workspace = plan.sandbox.repository!;
+              const commit = String(
+                command(
+                  "/usr/bin/git",
+                  workspace.gitDir,
+                  ["show", "HEAD:docs/a.md"],
+                  "utf8",
+                ),
+              );
+              assert.equal(commit, "Initial edit\n");
+            } else {
+              assert.equal(feedback, undefined);
+            }
+            const message = messages[i];
+            return {
+              id: id!,
+              outcome: "ok",
+              artifacts: {
+                files: [],
+                ...(message === undefined
+                  ? {}
+                  : { message: Buffer.from(message) }),
+                tree: writeWorkspaceTar([
+                  {
+                    path: "docs",
+                    type: "directory",
+                    mode: 0o755,
+                    linkname: "",
+                    data: Buffer.alloc(0),
+                  },
+                  {
+                    path: "docs/a.md",
+                    type: "file",
+                    mode: 0o644,
+                    linkname: "",
+                    data: Buffer.from(
+                      i <= invalidSubjects.length
+                        ? "Initial edit\n"
+                        : `Edit ${i}\n`,
+                    ),
+                  },
+                ]),
+              },
+            };
+          },
+          async runReviewer(_plan, id) {
+            reviews++;
+            return {
+              id: id!,
+              outcome: "ok",
+              response: Buffer.from(
+                JSON.stringify({ result: '{"review":"pass"}' }),
+              ),
+            };
+          },
+          async runVerification() {
+            assert.fail("Verification is not configured");
+          },
+        },
+      });
+      for (const id of [first, second]) {
+        await runTask(store, executor, id);
+        const [proposal] = store.pendingIntegrations();
+        assert.ok(
+          proposal?.kind === "integration",
+          JSON.stringify({
+            failure: failure(store, id),
+            attempts: workerIds.length,
+            events: await new IntegrationJournal(
+              join(f.directory, "integrations", id),
+              id,
+            ).read(),
+          }),
+        );
+        if (id === first) {
+          assert.equal(reviews, 1);
+          assert.equal(workerIds.length, 4);
+          assert.equal(
+            f.bareGit([
+              "show",
+              "-s",
+              "--format=%B",
+              proposal.content.candidate,
+            ]),
+            `${firstSubject}\n\n説明\n\nAgent-Bootstrap-Worker-Run: ${workerIds[3]}`,
+          );
+        }
+        approve(store, proposal);
+        await executor.integrate!(proposal.id);
+        assert.equal(store.getTask(id)?.status, "succeeded");
+      }
+      assert.equal(reviews, 2);
+      assert.equal(workerIds.length, 5);
+      const remote = fakePublishRemote();
+      const publisher = new GoalPublisher(
+        store,
+        f.directory,
+        f.repoRoot,
+        remote.provider,
+        { enabled: true },
+        undefined,
+        commitConvention,
+      );
+      await publisher.publish(f.goalId, store.goalIntegrationHead(f.goalId)!);
+      assert.equal(
+        remote.files[0]?.title,
+        firstSubject.replace("@org/pkg", "`@org/pkg`"),
+      );
+      assert.match(remote.files[0]!.body, /Documentation Goal/);
+    },
+  );
+}
+
+test(
+  "commit convention blocks a legacy title before publishing and leaves unconfigured publishing unchanged",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-commit-publish-");
+    const { store } = state;
+    const f = await integratedGoal(state, "Original Goal title");
+    assert.match(
+      f.bareGit(["show", "-s", "--format=%B", f.integratedHead]),
+      /^Candidate from Worker run .*\n\nAgent-Bootstrap-Worker-Run: /,
+    );
+    const remote = fakePublishRemote();
+    const configured = new GoalPublisher(
+      store,
+      f.directory,
+      f.repoRoot,
+      remote.provider,
+      { enabled: true },
+      undefined,
+      commitConvention,
+    );
+    await assert.rejects(configured.publish(f.goalId, f.integratedHead), {
+      code: "publish-invalid-title",
+    });
+    assert.deepEqual(remote.calls, []);
+    assert.equal(store.goalExported(f.goalId), null);
+    assert.equal(
+      (await readOperatorGoal(store, f.directory, f.goalId))?.publish.failure,
+      "publish-invalid-title",
+    );
+    const legacy = new GoalPublisher(
+      store,
+      f.directory,
+      f.repoRoot,
+      remote.provider,
+      { enabled: true },
+    );
+    await legacy.publish(f.goalId, f.integratedHead);
+    assert.equal(remote.files[0]?.title, "Original Goal title");
+  },
+);
+
+test(
+  "Workplace can supply a validated title for a legacy Goal and the publish journal carries it across retries",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-commit-publish-recovery-");
+    const { store } = state;
+    const f = await integratedGoal(state);
+    const remote = fakePublishRemote();
+    const publisher = () =>
+      new GoalPublisher(
+        store,
+        f.directory,
+        f.repoRoot,
+        remote.provider,
+        { enabled: true },
+        undefined,
+        commitConvention,
+      );
+    const params = {
+      id: f.goalId,
+      expectedHead: f.integratedHead,
+      expectedPr: null,
+      confirm: goalPublishConfirmation(
+        store.getGoal(f.goalId)!.ref,
+        f.integratedHead,
+      ),
+    };
+    const attempt = (operatorTitle?: string) =>
+      goalPublishAction(store, publisher(), "goal.publish", {
+        ...params,
+        operatorTitle,
+      });
+    assert.partialDeepStrictEqual(await attempt(), {
+      error: { code: "publish-invalid-title" },
+    });
+    assert.partialDeepStrictEqual(await attempt("Missing prefix"), {
+      error: { code: "publish-invalid-title" },
+    });
+    assert.deepEqual(remote.calls, []);
+    assert.equal(store.goalPublishRecord(f.goalId)?.operatorTitle, undefined);
+
+    const operatorTitle = "fix(docs): 手順を修正";
+    remote.controls.beforePush = async () => {
+      assert.equal(
+        store.goalPublishRecord(f.goalId)?.operatorTitle,
+        operatorTitle,
+      );
+      throw new PublishError("publish-push-failed");
+    };
+    assert.partialDeepStrictEqual(await attempt(operatorTitle), {
+      error: { code: "publish-push-failed" },
+    });
+    using db = new Database(state.filename);
+    const set = publishAudit(db).find(
+      ({ kind }) => kind === "publish.title-set",
+    );
+    assert.ok(set);
+    assert.partialDeepStrictEqual(JSON.parse(set.data), {
+      origin: "operator-ui",
+      title: operatorTitle,
+    });
+
+    delete remote.controls.beforePush;
+    assert.partialDeepStrictEqual(await attempt(), {
+      result: { state: "pr-open" },
+    });
+    assert.equal(remote.files[0]?.title, operatorTitle);
+  },
+);
 
 // Model journal state from before Task changes were blocked while a PR was open.
 async function withLegacyOpenPr<T>(

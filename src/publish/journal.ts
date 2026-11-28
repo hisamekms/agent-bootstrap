@@ -14,6 +14,7 @@ export type PublishEventKind =
   | "publish.pr-opened"
   | "publish.pr-merged"
   | "publish.pr-closed"
+  | "publish.title-set"
   | "publish.auto-merge-set"
   | "publish.auto-merge-unavailable"
   | "publish.completed-manually"
@@ -48,6 +49,7 @@ export interface GoalPublishRecord {
   destination: PublishDestination;
   head: string;
   manualStart?: true;
+  operatorTitle?: string;
   afterPrNumber?: number;
   phase: "push" | "pr" | "auto-merge" | "complete";
   pushedHead?: string;

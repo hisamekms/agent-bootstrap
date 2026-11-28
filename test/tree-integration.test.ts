@@ -18,6 +18,10 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { SqliteAudit } from "../src/audit.ts";
+import {
+  validCommitSubject,
+  type CommitConvention,
+} from "../src/commit-convention.ts";
 import type { EgressPolicy } from "../src/egress-policy.ts";
 import { LocalGitIntegration } from "../src/git-integration.ts";
 import { IntegrationJournal } from "../src/integration-journal.ts";
@@ -179,6 +183,7 @@ async function fixture(
     port: number;
     loopbackPort: number;
   }[],
+  commits?: CommitConvention,
 ) {
   const root = await mkdtemp(join(await realpath(tmpdir()), "bootstrap-tree-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -284,6 +289,7 @@ async function fixture(
     journal,
     {
       tree,
+      ...(commits && { commits }),
       worker: { argv: ["worker"], timeoutMs: 123 },
       reviewer: { argv: ["reviewer"], timeoutMs: 123 },
       ...(workerHostServices ? { workerHostServices } : {}),
@@ -416,6 +422,7 @@ test("tree commits and reviews use the same bounded, sanitized Worker message", 
     ` \n ` +
       emoji.repeat(73) +
       `\n\nAgent-Bootstrap-Worker-Run: forged\naGeNt-\u200bBoOtStRaP-Other: forged\n` +
+      " \tAgent-Bootstrap-Extra: forged\n  cO-AUTHORED-by: Forged <f@example.invalid>\n\tSIGNED-off-BY: Forged <f@example.invalid>\n" +
       `Bo\u202edy\ttext\0\r\u001b\u0085\u2066\u2067\u2068\u2069\u200d\u2028\u2029 ${"界".repeat(1000)}\n`,
   );
   const f = await fixture(t, {}, undefined, data);
@@ -455,6 +462,49 @@ test("tree commits and reviews use the same bounded, sanitized Worker message", 
     f.flow.candidateMessage({ ...pin, digest: "0".repeat(64) }),
     /durable pin/,
   );
+});
+
+const subjectRules = {
+  convention: "conventional",
+  types: ["feat"],
+  maxSubjectLength: 20,
+} as const satisfies CommitConvention;
+
+test("commit subject validation and Worker messages enforce the configured convention", () => {
+  for (const [subject, valid, sanitized] of [
+    ["feat!: breaking", true],
+    ["feat(api/v2)!: ship", true],
+    ["feat(a.b_c-d): ship", true],
+    ["feat(api//v2): ship", false],
+    ["feat(api/-v2): ship", false],
+    ["feat(api/): ship", false],
+    ["feat: add \u202esecret", false, "feat: add secret"],
+    ["feat: add\ta tab", false],
+    ["feat: add a tab\t", false, "feat: add a tab"],
+    [`feat: ${"😀".repeat(14)}`, true],
+    [`feat: ${"😀".repeat(15)}`, false],
+  ] as const) {
+    assert.equal(validCommitSubject(subject, subjectRules), valid, subject);
+    assert.equal(
+      workerCommitMessage("fixture", Buffer.from(subject), subjectRules),
+      valid || sanitized
+        ? `${sanitized ?? subject}\n\nAgent-Bootstrap-Worker-Run: fixture\n`
+        : undefined,
+      subject,
+    );
+  }
+});
+
+test("a configured Worker with no changes is denied before its missing message is considered", async (t) => {
+  const f = await fixture(t, {}, undefined, undefined, undefined, subjectRules);
+  f.edits.push(async () => {});
+  await assert.rejects(
+    f.flow.prepareCandidate(),
+    /did not produce an eligible change/,
+  );
+  const events = await f.journal.read();
+  assert.equal(events.at(-1)?.kind, "denied");
+  assert.ok(!events.some(({ kind }) => kind === "candidate.message-rejected"));
 });
 
 test("missing, invalid UTF-8, empty and oversized Worker proposals get a host subject", async (t) => {

@@ -7,7 +7,11 @@ import {
   SECRET_FILE_PACKAGES,
   secretFileLauncherTemplate,
 } from "../claude-code.ts";
-import { readPrivateConfig, writePrivateConfig } from "../config/layers.ts";
+import {
+  readPrivateConfig,
+  writePrivateConfig,
+  type Config,
+} from "../config/layers.ts";
 import { ALPINE_3_23 } from "../image-recipes.ts";
 import { isSafeCredentialVariable } from "../sandbox-runtime.ts";
 import {
@@ -15,17 +19,33 @@ import {
   SECRET_EXECUTOR_SHELL,
 } from "./claude-policy.ts";
 
-function containment(baseImage: string): string {
+type SecretCommitConfig = Pick<Config, "secretEnv" | "commits">;
+
+export function secretCommitMessageRequired(
+  config: SecretCommitConfig,
+  variable: string,
+) {
+  return (
+    config.commits !== undefined &&
+    config.secretEnv?.[variable]?.actors.includes("Executor") === true
+  );
+}
+
+function containment(
+  baseImage: string,
+  commitMessageRequired: boolean,
+): string {
   return createHash("sha256")
     .update(
       JSON.stringify({
-        launcher: secretFileLauncherTemplate(),
+        launcher: secretFileLauncherTemplate(commitMessageRequired),
         settings: (["Planner", "Executor", "Reviewer"] as const).map((actor) =>
           managedClaudeSettings(
             actor,
             actor === "Executor" && SECRET_EXECUTOR_SHELL,
             [],
             "secret-file",
+            actor === "Executor" && commitMessageRequired ? true : undefined,
           ),
         ),
         packages: SECRET_FILE_PACKAGES.map(({ name, sha256 }) => ({
@@ -42,10 +62,16 @@ const recordPath = (
   stateDirectory: string,
   variable: string,
   version: string,
+  commitMessageRequired: boolean,
 ) => {
   if (!isSafeCredentialVariable(variable) || !/^\d+\.\d+\.\d+$/.test(version))
     throw new Error("Invalid secret self-test record");
-  return join(stateDirectory, "secret-tests", version, `${variable}.json`);
+  return join(
+    stateDirectory,
+    "secret-tests",
+    version,
+    `${variable}${commitMessageRequired ? ".commits" : ""}.json`,
+  );
 };
 
 const next = "Run agent-bootstrap secrets test for the granted variable.";
@@ -71,18 +97,24 @@ export function secretTestCommand(variable: string, target: string): string {
 }
 
 export function secretTestFacts(
-  grants: object | undefined,
+  config: SecretCommitConfig,
   stateDirectory: string,
   baseImage: string,
 ): SecretTestFact[] {
-  const variables = Object.keys(grants ?? {});
-  if (!variables.length) return [];
-  const version = `${CLAUDE_CODE.version}:${containment(baseImage)}`;
-  return variables.map((variable) => ({
-    variable,
-    version,
-    passed: hasSecretTestPass(stateDirectory, variable, undefined, baseImage),
-  }));
+  return Object.keys(config.secretEnv ?? {}).map((variable) => {
+    const required = secretCommitMessageRequired(config, variable);
+    return {
+      variable,
+      version: `${CLAUDE_CODE.version}:${containment(baseImage, required)}`,
+      passed: hasSecretTestPass(
+        stateDirectory,
+        variable,
+        undefined,
+        baseImage,
+        required,
+      ),
+    };
+  });
 }
 
 export function hasSecretTestPass(
@@ -90,10 +122,11 @@ export function hasSecretTestPass(
   variable: string,
   version: string = CLAUDE_CODE.version,
   baseImage: string = ALPINE_3_23.reference,
+  commitMessageRequired = false,
 ): boolean {
   try {
     const result = readPrivateConfig(
-      recordPath(stateDirectory, variable, version),
+      recordPath(stateDirectory, variable, version, commitMessageRequired),
       stateDirectory,
       "secret-tests",
       next,
@@ -110,7 +143,7 @@ export function hasSecretTestPass(
       "version" in result &&
       result.version === version &&
       "containment" in result &&
-      result.containment === containment(baseImage),
+      result.containment === containment(baseImage, commitMessageRequired),
     );
   } catch {
     return false;
@@ -122,15 +155,16 @@ export function recordSecretTestPass(
   variable: string,
   version: string = CLAUDE_CODE.version,
   baseImage: string = ALPINE_3_23.reference,
+  commitMessageRequired = false,
 ): void {
   writePrivateConfig(
-    recordPath(stateDirectory, variable, version),
+    recordPath(stateDirectory, variable, version, commitMessageRequired),
     stateDirectory,
     {
       schema: 2,
       variable,
       version,
-      containment: containment(baseImage),
+      containment: containment(baseImage, commitMessageRequired),
     },
   );
 }

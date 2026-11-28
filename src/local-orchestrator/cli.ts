@@ -748,7 +748,7 @@ async function execute(
                 readFileSync(join(bootstrapRoot, PROFILE_LOCK_PATH), "utf8"),
               );
               return secretTestFacts(
-                config.secretEnv,
+                config,
                 userStateDirectory(env),
                 lock.base ?? ALPINE_3_23.reference,
               );
@@ -1140,6 +1140,7 @@ export async function runCli(
           : (targetScan ?? dbScan);
       const config = loadConfig(env, target?.configDirectory).config;
       const publishConfig = config.publish;
+      const { commits } = config;
       if (directory)
         store.configureHumanReview(
           goalHumanReviewReader(
@@ -1161,6 +1162,7 @@ export async function runCli(
               publisherProvider(repoRoot, env, scan),
               publishConfig,
               scan,
+              commits,
             )
           : undefined;
       return await execute(

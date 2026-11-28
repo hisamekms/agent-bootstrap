@@ -7,6 +7,10 @@ import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { closeSync, constants, fstatSync, openSync } from "node:fs";
 import { join } from "node:path";
+import {
+  validCommitSubject,
+  type CommitConvention,
+} from "../commit-convention.ts";
 import { GitIntegrationError } from "../git-integration.ts";
 import { ClaudeRunError } from "../local-orchestrator/claude-errors.ts";
 import {
@@ -17,7 +21,10 @@ import {
   OrchestratorStoreError,
   type OrchestratorStore,
 } from "../local-orchestrator/store.ts";
-import { previewGoalBranchExport } from "../local-orchestrator/tasks.ts";
+import {
+  goalCommitSubject,
+  previewGoalBranchExport,
+} from "../local-orchestrator/tasks.ts";
 import {
   publishView,
   remoteGoalBranch,
@@ -107,6 +114,7 @@ export function buildGoalPullRequest(
   store: Pick<OrchestratorStore, "listTasks" | "goalPublishEvidence">,
   goal: Goal,
   head: string,
+  publishTitle?: string,
 ) {
   const { title, description, acceptance } = goal.content;
   const tasks = store.listTasks(goal.id);
@@ -197,7 +205,11 @@ ${shown
     ...acceptance,
     ...tasks.map((task) => task.content.title),
   ];
-  return { title: prTitle(title) || `Goal ${goal.ref}`, body, screened };
+  return {
+    title: publishTitle ?? (prTitle(title) || `Goal ${goal.ref}`),
+    body,
+    screened,
+  };
 }
 
 function boundedText(value: string, bytes: number) {
@@ -247,6 +259,7 @@ export class GoalPublisher {
   readonly #provider: PublishProvider;
   readonly #config: PublishConfig;
   readonly #scan: CredentialScanner;
+  readonly #commits: CommitConvention | undefined;
   readonly #polling = new Map<
     string,
     { next: number; delay: number; opened: number; disarmPending: boolean }
@@ -269,6 +282,7 @@ export class GoalPublisher {
     provider: PublishProvider,
     config?: Partial<PublishConfig>,
     scan?: CredentialScanner,
+    commits?: CommitConvention,
   ) {
     this.#store = store;
     this.#directory = directory;
@@ -276,6 +290,7 @@ export class GoalPublisher {
     this.#provider = provider;
     this.#config = { ...publishDefaults, ...config };
     this.#scan = scan ?? builtInCredentialScanner;
+    this.#commits = commits;
     store.configureGoalPublishing(config);
   }
 
@@ -531,11 +546,12 @@ export class GoalPublisher {
     id: string,
     expectedHead: string,
     expectedPr?: GoalPublishConfirmationPr,
+    operatorTitle?: string,
   ) {
     if (!this.#config.enabled) throw new PublishError("publish-disabled");
     const goal = this.#store.getGoal(id);
     if (!goal) throw new OrchestratorStoreError("not-found");
-    await this.#publish(goal, expectedHead, true, expectedPr);
+    await this.#publish(goal, expectedHead, true, expectedPr, operatorTitle);
     return publishView(
       this.#config,
       remoteGoalBranch(goal),
@@ -846,11 +862,12 @@ export class GoalPublisher {
     head: string,
     manual: boolean,
     expectedPr?: GoalPublishConfirmationPr,
+    operatorTitle?: string,
   ) {
     if (this.#stopped) throw new PublishError("publish-disabled");
     const release = lockPublisher(this.#directory);
     try {
-      await this.#publishLocked(goal, head, manual, expectedPr);
+      await this.#publishLocked(goal, head, manual, expectedPr, operatorTitle);
     } finally {
       release();
     }
@@ -861,6 +878,7 @@ export class GoalPublisher {
     head: string,
     manual: boolean,
     expectedPr?: GoalPublishConfirmationPr,
+    operatorTitle?: string,
   ) {
     const { id } = goal;
     const current = this.#store.getGoal(id);
@@ -875,6 +893,32 @@ export class GoalPublisher {
       throw new PublishError("publish-not-ready");
     if ((this.#store.goalIntegrationHead(id) ?? current.baseCommit) !== head)
       throw new PublishError("publish-stale-head");
+    if (operatorTitle !== undefined) {
+      if (
+        !manual ||
+        !this.#commits ||
+        previous?.failure !== "publish-invalid-title" ||
+        previous.pr?.state === "open" ||
+        expectedPr === undefined
+      )
+        throw new OrchestratorStoreError("stale-confirmation");
+      if (!validCommitSubject(operatorTitle, this.#commits))
+        throw new PublishError("publish-invalid-title");
+      try {
+        await this.#scan(operatorTitle, prTitle(operatorTitle));
+      } catch {
+        throw new PublishError("publish-screen-blocked");
+      }
+      const next = { ...previous, operatorTitle };
+      this.#record(
+        id,
+        "publish.title-set",
+        next,
+        { origin: "operator-ui", head, title: operatorTitle },
+        { head, requireFinished: true },
+      );
+      previous = next;
+    }
     if (manual && previous?.pr?.state === "closed") {
       const pr = await this.#provider
         .readPullRequest(previous.destination, previous.pr.number)
@@ -926,6 +970,7 @@ export class GoalPublisher {
         manualStart: true,
         afterPrNumber: reopening,
         ...(record.pushedHead && { pushedHead: record.pushedHead }),
+        ...(record.operatorTitle && { operatorTitle: record.operatorTitle }),
       };
     }
     const save = (
@@ -1010,6 +1055,14 @@ export class GoalPublisher {
       )
         return;
 
+      const title =
+        !record.pr && this.#commits
+          ? await this.#conventionalTitle(
+              id,
+              this.#commits,
+              record.operatorTitle,
+            )
+          : undefined;
       if (needsPush) {
         let exportPreview;
         try {
@@ -1067,7 +1120,7 @@ export class GoalPublisher {
       }
 
       const text = !record.pr
-        ? buildGoalPullRequest(this.#store, current, head)
+        ? buildGoalPullRequest(this.#store, current, head, title)
         : undefined;
       if (text) {
         try {
@@ -1339,6 +1392,23 @@ export class GoalPublisher {
       }
       throw new PublishError(code);
     }
+  }
+
+  async #conventionalTitle(
+    id: string,
+    rules: CommitConvention,
+    operatorTitle?: string,
+  ) {
+    for (const head of this.#store.goalIntegrationHeads(id)) {
+      const subject = await goalCommitSubject(this.#directory, id, head).catch(
+        () => undefined,
+      );
+      if (subject !== undefined && validCommitSubject(subject, rules))
+        return prTitle(subject);
+    }
+    if (operatorTitle !== undefined && validCommitSubject(operatorTitle, rules))
+      return prTitle(operatorTitle);
+    throw new PublishError("publish-invalid-title");
   }
 
   /** A command can time out after GitHub accepted it. Probe once per launcher

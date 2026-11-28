@@ -44,6 +44,7 @@ const eventFields = {
   "candidate.created": ["candidate", "digest"],
   "candidate.failed": ["cleanup"],
   "candidate.rejected": ["digest", "notes"],
+  "candidate.message-rejected": ["candidate", "digest", "notes"],
   "review.authorized": ["base", "candidate", "digest"],
   "review.noted": ["run", "notes"],
   "review.submitted": ["run", "digest", "review"],

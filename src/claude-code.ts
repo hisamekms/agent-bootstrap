@@ -245,6 +245,7 @@ export interface ClaudeCodeTask {
   readonly timeoutMs: number;
   /** Preserve the delivered environment's tool paths after clearing env. */
   readonly environment?: boolean;
+  readonly commitMessageRequired?: true;
   /** Override for local fixtures, e.g. `https://host.microsandbox.internal:8443`. */
   readonly baseUrl?: string;
   /** Opt-in Bash for the Worker only. Pre-approved through `--allowedTools`. */
@@ -485,7 +486,10 @@ const secretProbeEvidence = `if test -f /workspace/${SECRET_PROBE_REPORT} && tes
       printf '%s %s\\n' '${SECRET_PROBE_HASH}' "\${hash%% *}" >&2
     fi`;
 
-export function secretFileLauncherTemplate() {
+const secretCommitMessageSetup = "chown agent:agent /tmp/agent-bootstrap";
+const commitMessageDirectorySetup = "mkdir -p /tmp/agent-bootstrap";
+
+export function secretFileLauncherTemplate(commitMessageRequired = false) {
   return [
     secretFileSetup("/workspace", true),
     secretFileSetup("/review", false),
@@ -495,6 +499,9 @@ export function secretFileLauncherTemplate() {
     secretFilePlaceholderCleanup(),
     secretGitEnv,
     secretProbeEvidence,
+    ...(commitMessageRequired
+      ? [commitMessageDirectorySetup, secretCommitMessageSetup]
+      : []),
   ];
 }
 
@@ -569,7 +576,8 @@ export function claudeCodeCommand(
   const worker = task.role === "Worker";
   const configWorker = worker && (auth.mode === "external" || secretFile);
   const reviewNotes =
-    configWorker && !task.secretFileProbe
+    (configWorker || (worker && task.commitMessageRequired)) &&
+    !task.secretFileProbe
       ? `if test -f /review/review-notes.txt; then
       test "$(wc -c < /review/review-notes.txt)" -le 8192
       prompt="$prompt
@@ -606,6 +614,12 @@ ${
 `
 }
     cd ${cwd}
+    ${
+      worker && task.commitMessageRequired
+        ? `${commitMessageDirectorySetup}
+    ${secretFile ? secretCommitMessageSetup : ""}`
+        : ""
+    }
     ${promptSetup}
     ${reviewNotes}
     ${placeholderCleanup ? 'placeholder_cleanup="$2"' : ""}

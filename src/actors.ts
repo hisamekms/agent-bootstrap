@@ -83,6 +83,7 @@ export interface RoleHarness {
     readonly prompt: string;
     readonly timeoutMs: number;
     readonly environment?: boolean;
+    readonly commitMessageRequired?: true;
   }): SandboxCommand;
   readonly reviewerOutput?: (
     response: Uint8Array | undefined,
@@ -152,6 +153,9 @@ export function claudeRoleHarness(options: {
           maxTurns: options.maxTurns ?? 8,
           timeoutMs: task.timeoutMs,
           ...(task.environment ? { environment: true } : {}),
+          ...(task.commitMessageRequired
+            ? { commitMessageRequired: true }
+            : {}),
           ...(baseUrl ? { baseUrl } : {}),
           ...(options.shell && task.role === "Worker" ? { shell: true } : {}),
           ...(options.reportWorkerUsage && task.role === "Worker"

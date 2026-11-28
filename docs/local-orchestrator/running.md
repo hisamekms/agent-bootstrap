@@ -683,6 +683,61 @@ over delegation rules and Goal and Task overrides. The journal records
 the paths and the reason `human-review-paths`. The host checks the
 current private policy again before advancing the Goal branch.
 
+### Require a commit convention
+
+Set `commits` in the target's `.agent-bootstrap/project.json` on local
+`main` and run `agent-bootstrap project approve <name>` to apply it. The
+repository declaration lets the team share the rule. A private
+`local.json` can replace the entire `commits` object for one project.
+
+```json
+{
+  "version": 1,
+  "commits": {
+    "convention": "conventional",
+    "types": ["feat", "fix", "docs", "test", "refactor", "chore"],
+    "scopes": ["core", "ui"],
+    "subjectLanguage": "ja",
+    "maxSubjectLength": 72
+  }
+}
+```
+
+The required `types` and optional `scopes` each accept 1 to 32 distinct
+identifiers of up to 32 characters. Types start with a lowercase ASCII
+letter and may also contain digits and hyphens. Scopes use segments of
+lowercase ASCII letters and digits separated by single dots, underscores,
+slashes or hyphens. With `scopes` set, the first line must be
+`type(scope): subject` with a listed scope. Otherwise a scope is optional.
+An optional `!` before the colon marks a breaking change. The required
+`maxSubjectLength` is an integer from 1 to 72 and counts Unicode code points
+in the entire first line, including the prefix. `subjectLanguage` is optional
+single-line guidance of up to 64 Unicode code points for the Executor.
+
+The Executor must write the message to `/tmp/agent-bootstrap/commit-message`.
+When the Executor produces changes, the host checks the sanitised subject and
+asks for a revision if the file is missing or the subject fails validation.
+This uses the Task's existing revision budget. The host adds the
+`Agent-Bootstrap-Worker-Run` trailer to accepted Worker messages. With no
+`commits` setting, the message remains optional.
+If the Executor uses a secret-file grant, run
+`agent-bootstrap secrets test <variable> --target <path>` after enabling the
+convention. The self-test records a pass for the Executor policy that
+allows writing the message file.
+
+For a new Goal PR, the publisher uses the first integrated Task whose commit
+subject follows the current convention. The publisher validates the subject
+before formatting the GitHub title and applying its 200-code-point cap.
+If no subject conforms, Workplace stops publishing before the push. In the
+Goal's publish panel, choose **もう一度送る** (send again), enter a single-line
+**PR タイトル** that follows the project's `commits` settings, and complete
+the publish confirmation. The host validates and records the supplied title
+in the Goal's publish journal and reuses it when no Task subject conforms.
+The Goal title still appears in the PR body. For squash merges, configure
+GitHub to use the PR title as the squash subject. GitHub can append the PR
+number, so account for that suffix when setting a length limit for the final
+squash commit.
+
 ## Publish a Goal to GitHub
 
 Set this in the project's private `local.json` with

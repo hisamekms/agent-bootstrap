@@ -30,6 +30,7 @@ import type { HostCheckDeclaration } from "../local-orchestrator/host-checks.ts"
 import { resolveMsbHome, type MsbHomeResolution } from "../config/msb-home.ts";
 import {
   hasSecretTestPass,
+  secretCommitMessageRequired,
   secretTestCommand,
 } from "../local-orchestrator/secret-test-record.ts";
 import { CLAUDE_CODE } from "../claude-code.ts";
@@ -783,6 +784,7 @@ export async function doctor(
         variable,
         undefined,
         baseImage,
+        secretCommitMessageRequired(effective.config, variable),
       );
       add(
         check(
