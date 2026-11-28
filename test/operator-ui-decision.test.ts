@@ -2076,6 +2076,44 @@ test("Task detail shows Verification verdicts and keeps earlier output collapsed
   assert.equal(output.querySelector("img"), undefined);
 });
 
+test("Task detail renders the Executor reason and a collapsed text-only report", async (t) => {
+  const { elements, click } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "G1-1" });
+  const report = "<img src=x onerror=alert(1)> final report";
+  task.failure = { code: "candidate-failed", stage: "running" };
+  task.executorFailure = { reason: "no-changes", report };
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  host.connect();
+  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  await settle();
+  const goals = elements.get("goal-content")!;
+  click(task.goalId, goals);
+  await settle();
+  click(task.id, goals);
+  await settle();
+
+  const failure = goals.querySelector(".banner-danger")!;
+  assert.match(failure.visibleText, /変更なし/);
+  const output = failure.querySelector("details")!;
+  assert.equal(output.open, false);
+  assert.equal(output.visibleText, "Executor の報告");
+  output.open = true;
+  assert.equal(output.querySelector("pre")?.visibleText, report);
+  assert.equal(output.querySelector("img"), undefined);
+});
+
 test("Goal publishing binds the fresh head and refreshes conflicts before accepting another phrase", async (t) => {
   const { click, findAction } = decisionDocument(t);
   const methods = createPreviewMethods(

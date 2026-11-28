@@ -17,10 +17,13 @@ import type {
   TreeChange,
 } from "./git-integration.ts";
 import {
+  EXECUTOR_PATHS_NOTE_LIMIT_BYTES,
+  EXECUTOR_REPORT_LIMIT_BYTES,
   IntegrationJournal,
   MAX_REVISIONS,
   NOTE_LIMIT_BYTES,
   VERIFICATION_NOTE_LIMIT_BYTES,
+  type ExecutorFailureReason,
   type IntegrationEvent,
 } from "./integration-journal.ts";
 import type { ProfileName } from "./sandbox-profiles.ts";
@@ -32,7 +35,12 @@ import {
   type SandboxEnvironment,
   type SandboxSpec,
 } from "./sandbox-runtime.ts";
-import { maskCredentials } from "./local-orchestrator/credential-scan.ts";
+import {
+  builtInCredentialScanner,
+  maskCredentials,
+} from "./local-orchestrator/credential-scan.ts";
+import { terminalControlPattern } from "./local-orchestrator/display-text.ts";
+import type { PathViolation } from "./local-orchestrator/path-violations.ts";
 import {
   verificationExcerptFrame,
   verificationExcerptHeader,
@@ -46,6 +54,7 @@ import type {
   TrustedHost,
   TrustedHostRunOptions,
   VerificationRun,
+  WorkerRun,
 } from "./trusted-host.ts";
 import {
   diffWorkspace,
@@ -261,6 +270,7 @@ type Plan = {
     ...text: readonly (string | Uint8Array)[]
   ) => Promise<void>;
   readonly onWorkerStderr?: TrustedHostRunOptions["onWorkerStderr"];
+  readonly workerReport?: () => Uint8Array | undefined;
   readonly reviewerHostServices?: readonly HostService[];
   /** Maps the Reviewer's raw stdout to the review JSON, for harnesses that
    * wrap their answer (for example a CLI result object). Verification output
@@ -338,25 +348,40 @@ const guestVerificationHeading = new RegExp(
   "gm",
 );
 
-async function screenVerificationSection(
+async function screenDiagnostic(
   raw: Uint8Array,
   scan: Plan["scanCandidate"],
 ): Promise<string | undefined> {
   const text = new TextDecoder()
     .decode(raw)
-    .replace(/[\p{Cc}\p{Cf}]/gu, (char) =>
+    .replace(terminalControlPattern(), (char) =>
       char === "\n" || char === "\t" ? char : "",
     );
   const masked = await maskCredentials(text, [], scan);
-  return masked?.text.replace(guestVerificationHeading, "> $&");
+  return masked?.text;
 }
 
-function boundVerificationTail(text: string, limit: number): string {
+async function screenVerificationSection(
+  raw: Uint8Array,
+  scan: Plan["scanCandidate"],
+) {
+  return (await screenDiagnostic(raw, scan))?.replace(
+    guestVerificationHeading,
+    "> $&",
+  );
+}
+
+function utf8Tail(text: string, limit: number) {
   const bytes = Buffer.from(text);
   let start = Math.max(0, bytes.length - limit);
   while ((bytes[start]! & 0xc0) === 0x80) start++;
-  const bounded = bytes.subarray(start).toString("utf8");
-  if (start > 0) {
+  return bytes.subarray(start);
+}
+
+function boundVerificationTail(text: string, limit: number): string {
+  const bytes = utf8Tail(text, limit);
+  const bounded = bytes.toString("utf8");
+  if (bytes.length < Buffer.byteLength(text)) {
     // The byte cap may have removed the quote from the new first line.
     const newline = bounded.indexOf("\n");
     const firstLine = newline === -1 ? bounded : bounded.slice(0, newline);
@@ -428,6 +453,13 @@ async function screenedVerificationTail(
 }
 
 type Tests = { passed: number; failed: number };
+
+function workerFailure(worker: WorkerRun): ExecutorFailureReason | undefined {
+  if (worker.outcome === "timed-out") return "executor-timeout";
+  if (worker.code) return "executor-failed";
+  if (worker.collectionFailed) return "collection-failed";
+  if (worker.outcome !== "ok") return "executor-failed";
+}
 
 /** The verdict and `tests` are self-reported by a VM that also runs the
  * candidate code, which can print a forged pass. Verification catches honest
@@ -645,6 +677,7 @@ export class ReviewedIntegration {
       ...(plan.allowUnverified ? { allowUnverified: true } : {}),
       workerSandbox: roleSandbox(plan.workerSandbox),
       onWorkerStderr: plan.onWorkerStderr,
+      ...(plan.workerReport && { workerReport: plan.workerReport }),
       ...(plan.scanCandidate ? { scanCandidate: plan.scanCandidate } : {}),
       reviewerSandbox: roleSandbox(plan.reviewerSandbox),
       ...(plan.workerHostServices
@@ -703,6 +736,50 @@ export class ReviewedIntegration {
       await this.#journal.append(priorCount, event);
       priorCount++;
     };
+  }
+
+  async #denyWorker(
+    append: (event: Event) => Promise<void>,
+    reason: ExecutorFailureReason,
+    rejectedPaths?: PathViolation[],
+  ) {
+    const scan = this.#plan.scanCandidate ?? builtInCredentialScanner;
+    const raw = this.#plan.workerReport?.();
+    const screened = raw && (await screenDiagnostic(raw, scan));
+    const bounded =
+      screened &&
+      utf8Tail(screened, EXECUTOR_REPORT_LIMIT_BYTES).toString("utf8");
+    let notes: string | undefined;
+    if (bounded?.trim()) {
+      try {
+        await scan(bounded, JSON.stringify(bounded));
+        notes = await this.#journal.saveNote(
+          bounded,
+          EXECUTOR_REPORT_LIMIT_BYTES,
+        );
+      } catch {
+        // A withheld or unavailable report must not suppress the denial.
+      }
+    }
+    let paths: string | undefined;
+    if (rejectedPaths?.length) {
+      const text = JSON.stringify(rejectedPaths);
+      try {
+        await scan(text, ...rejectedPaths.map(({ path }) => path));
+        paths = await this.#journal.saveNote(
+          text,
+          EXECUTOR_PATHS_NOTE_LIMIT_BYTES,
+        );
+      } catch {
+        // Keep the rejection reason when paths cannot be recorded.
+      }
+    }
+    await append({
+      kind: "denied",
+      reason,
+      ...(notes && { notes }),
+      ...(paths && { paths }),
+    });
   }
 
   async #review(pin: PinnedCandidate, diff: Uint8Array, id?: string) {
@@ -845,13 +922,21 @@ export class ReviewedIntegration {
       undefined,
       this.#workerOptions(),
     );
+    const failure = workerFailure(worker);
     const changed = worker.artifacts?.files[0];
     if (
-      worker.outcome !== "ok" ||
+      failure ||
       changed?.path !== path ||
-      worker.artifacts?.files.length !== 1
+      worker.artifacts?.files.length !== 1 ||
+      Buffer.from(changed.bytes).equals(source)
     ) {
-      await append({ kind: "denied", reason: "worker" });
+      await this.#denyWorker(
+        append,
+        failure ??
+          (changed?.path === path && worker.artifacts?.files.length === 1
+            ? "no-changes"
+            : "collection-failed"),
+      );
       throw new Error("Worker did not produce an eligible change");
     }
     const workerBytes = new Uint8Array(changed.bytes);
@@ -871,6 +956,7 @@ export class ReviewedIntegration {
         ? "unknown"
         : "complete";
       await append({ kind: "candidate.failed", cleanup });
+      await this.#denyWorker(append, "collection-failed");
       throw new Error("Could not create a review candidate");
     }
     const pin = { base, candidate, digest: sha256(diff) };
@@ -903,6 +989,9 @@ export class ReviewedIntegration {
     });
     let held: Awaited<ReturnType<EnsureTaskEnvironment>> | undefined;
     const readChanges = async (tree: Uint8Array) => {
+      const tarBlockBytes = 512;
+      if (tree.byteLength < tarBlockBytes || tree.byteLength % tarBlockBytes)
+        throw new Error("Incomplete workspace archive");
       const baseOutputs = held?.environment.outputs;
       const workspace = workspaceFiles(tree, baseOutputs);
       const baseFiles = parseLsTree(await this.#git.listTree(base));
@@ -994,8 +1083,9 @@ export class ReviewedIntegration {
         undefined,
         options,
       );
+      const failure = workerFailure(worker);
       let collected: Awaited<ReturnType<typeof readChanges>> | undefined;
-      if (worker.outcome === "ok" && worker.artifacts?.tree) {
+      if (!failure && worker.artifacts?.tree) {
         if (held)
           await append({
             kind: "environment.outputs-excluded",
@@ -1008,7 +1098,10 @@ export class ReviewedIntegration {
         }
       }
       if (!collected?.changes.length) {
-        await append({ kind: "denied", reason: "worker" });
+        await this.#denyWorker(
+          append,
+          failure ?? (collected ? "no-changes" : "collection-failed"),
+        );
         throw new Error("Worker did not produce an eligible change");
       }
       const { changes, flagged } = collected;
@@ -1059,6 +1152,7 @@ export class ReviewedIntegration {
           ? "unknown"
           : "complete";
         await append({ kind: "candidate.failed", cleanup });
+        await this.#denyWorker(append, "collection-failed");
         throw new Error("Could not create a review candidate");
       }
       await this.#plan.scanCandidate?.(diff);
@@ -1196,7 +1290,10 @@ export class ReviewedIntegration {
   }
 
   /** Record a host path rejection before allowing another Worker attempt. */
-  async rejectCandidate(candidate: PinnedCandidate): Promise<void> {
+  async rejectCandidate(
+    candidate: PinnedCandidate,
+    rejectedPaths?: PathViolation[],
+  ): Promise<void> {
     const events = await this.#journal.read();
     const pin = candidatePin(events, await this.#target());
     if (events.at(-1)?.kind !== "candidate.created" || !samePin(candidate, pin))
@@ -1204,7 +1301,9 @@ export class ReviewedIntegration {
     const notes = await this.#journal.saveNote(
       "The host rejected the previous candidate for changing paths outside the Task. Restore all out-of-scope paths to the base and keep changes within the Task's allowed paths.",
     );
-    await this.#writer(events.length)({
+    const append = this.#writer(events.length);
+    await this.#denyWorker(append, "path-violation", rejectedPaths);
+    await append({
       kind: "candidate.rejected",
       digest: pin.digest,
       notes,

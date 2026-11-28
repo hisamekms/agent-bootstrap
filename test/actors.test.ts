@@ -28,6 +28,7 @@ import {
   codexHostService,
   codexRoleCommand,
   deriveCodexCatalog,
+  parseCodexWorkerReport,
 } from "../src/codex-exec.ts";
 import { EgressPolicy, HOST_SERVICE_NAME } from "../src/egress-policy.ts";
 import {
@@ -534,23 +535,36 @@ test("the configured Executor selects Codex on the Task profile and rejects inco
   );
 });
 
-test("the Codex Executor reduces provider rejection to a fixed exit code", (t) => {
+test("the Codex Executor keeps its final message and reduces provider rejection to a fixed exit code", (t) => {
   const directory = mkdtempSync(join(tmpdir(), "codex-auth-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const fake = join(directory, "codex");
   const task = { role: "Worker", prompt: "fixture", timeoutMs: 1000 } as const;
+  const report = "Final model message";
   const script = codexRoleCommand(task, {
     endpoint: siwcCodexEndpoint,
     model: "fixture-model",
     classifyAuthFailure: true,
+    reportWorkerResult: true,
   }).argv[2]!;
   const body = script
-    .slice(script.indexOf("codex_errors=$(mktemp)"))
+    .slice(script.indexOf("codex_private=$(mktemp -d)"))
     .replaceAll("/tmp/codex", '"$FAKE_CODEX"')
     .replace("cd /workspace", 'cd "$WORKER_DIR"');
   writeFileSync(
     fake,
-    '#!/bin/sh\nprintf "%s" "$FAKE_STDERR" >&2\nexit "$FAKE_STATUS"\n',
+    `#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then
+    printf '%s' "$FAKE_REPORT" > "$2"
+    break
+  fi
+  shift
+done
+printf '%s' 'raw tool output'
+printf '%s' "$FAKE_STDERR" >&2
+exit "$FAKE_STATUS"
+`,
     { mode: 0o700 },
   );
   for (const [status, diagnostic, expected] of [
@@ -560,7 +574,11 @@ test("the Codex Executor reduces provider rejection to a fixed exit code", (t) =
       codexAuthExitCode,
     ],
     [1, "ERROR: HTTP 403 Forbidden", codexAuthExitCode],
-    [codexAuthExitCode, "ordinary failure", 1],
+    [
+      codexAuthExitCode,
+      "ordinary failure\nagent-bootstrap-codex-result 4\nbody",
+      1,
+    ],
     [0, "", 0],
   ] as const) {
     const result = spawnSync("/bin/sh", ["-ec", body, "codex", task.prompt], {
@@ -572,10 +590,41 @@ test("the Codex Executor reduces provider rejection to a fixed exit code", (t) =
         WORKER_DIR: directory,
         FAKE_STATUS: String(status),
         FAKE_STDERR: diagnostic,
+        FAKE_REPORT: report,
       },
     });
     assert.equal(result.status, expected);
-    assert.equal(result.stderr, "");
+    assert.equal(
+      Buffer.from(
+        parseCodexWorkerReport(Buffer.from(result.stderr))!,
+      ).toString(),
+      report,
+    );
+    if (diagnostic) assert.ok(!result.stderr.includes(diagnostic));
+    assert.equal(
+      parseCodexWorkerReport(Buffer.from(result.stderr + "stderr")),
+      undefined,
+    );
     assert.equal(result.stdout, status ? "" : '{"tool":"collect"}');
   }
+});
+
+test("the Codex Executor reads the last report frame after stderr noise", () => {
+  const report = "final report";
+  const framed = Buffer.from(
+    "noise".repeat(20_000) +
+      "\nagent-bootstrap-codex-result 4\nbody\nmore stderr noise" +
+      `\nagent-bootstrap-codex-result ${report.length}\n${report}`,
+  );
+  assert.deepEqual(parseCodexWorkerReport(framed), Buffer.from(report));
+  assert.equal(parseCodexWorkerReport(framed.subarray(0, -1)), undefined);
+  assert.equal(
+    parseCodexWorkerReport(
+      Buffer.concat([
+        framed,
+        Buffer.from("\nagent-bootstrap-codex-result 4\nx"),
+      ]),
+    ),
+    undefined,
+  );
 });

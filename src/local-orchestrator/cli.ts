@@ -44,7 +44,9 @@ import { secretTestFacts } from "./secret-test-record.ts";
 import {
   operatorStatus,
   operatorTask,
+  readTaskExecutorFailure,
   readTaskVerificationNote,
+  screenPathViolations,
 } from "./operator-read.ts";
 import {
   changedInboxIds,
@@ -837,13 +839,21 @@ async function execute(
             task.status === "failed"
               ? operatorTask(store, task.id)?.failure
               : undefined;
+          const [verificationNote, executorFailure] = directory
+            ? await Promise.all([
+                readTaskVerificationNote(directory, task, scan),
+                readTaskExecutorFailure(directory, task, scan),
+              ])
+            : [];
           const rejectedPaths =
-            task.status === "failed"
-              ? store.taskPathViolations(task.id)
-              : undefined;
-          const verificationNote = directory
-            ? await readTaskVerificationNote(directory, task, scan)
-            : undefined;
+            executorFailure?.reason === "path-violation"
+              ? executorFailure.rejectedPaths
+              : task.status === "failed"
+                ? await screenPathViolations(
+                    store.taskPathViolations(task.id),
+                    scan,
+                  )
+                : undefined;
           await writeCheckedJson({
             ...task,
             ...usage,
@@ -851,6 +861,7 @@ async function execute(
             totalTokens: store.taskTokens(task.id),
             ...(rejectedPaths && { rejectedPaths }),
             ...(verificationNote ? { verificationNote } : {}),
+            ...(executorFailure && { executorFailure }),
             ...((failure?.code === "env-missing" ||
               failure?.code === "env-update-disabled") && {
               code: failure.code,

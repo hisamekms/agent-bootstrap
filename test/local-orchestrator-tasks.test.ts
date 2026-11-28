@@ -101,6 +101,7 @@ import {
 } from "../src/commit-convention.ts";
 import { LocalGitIntegration } from "../src/git-integration.ts";
 import {
+  EXECUTOR_REPORT_LIMIT_BYTES,
   IntegrationJournal,
   VERIFICATION_NOTE_LIMIT_BYTES,
 } from "../src/integration-journal.ts";
@@ -3018,6 +3019,215 @@ function stage3Fixture(
     },
   };
 }
+
+test(
+  "failed Executor attempts journal a specific reason and only a screened final report",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-executor-report-");
+    const { store } = state;
+    const f = goalBaseFixture(state);
+    const codex = codexRoleHarness(
+      {
+        model: "fixture",
+        endpoint: { kind: "host-port", port: 8080 },
+        reportWorkerResult: true,
+      },
+      [],
+    );
+    const token = "sk-ant-" + "a".repeat(40);
+    const scenarios = [
+      ["no-changes", "ok", writeWorkspaceTar([])],
+      [
+        "path-violation",
+        "ok",
+        writeWorkspaceTar([
+          {
+            path: "<outside>.md",
+            type: "file",
+            mode: 0o644,
+            data: Buffer.from("out of scope"),
+            linkname: "",
+          },
+        ]),
+      ],
+      ["executor-failed", "failed", undefined],
+      [
+        "executor-failed",
+        "ok",
+        writeWorkspaceTar([
+          {
+            path: "docs/changed.md",
+            type: "file",
+            mode: 0o644,
+            data: Buffer.from("in scope"),
+            linkname: "",
+          },
+        ]),
+        { is_error: true },
+      ],
+      ["executor-timeout", "timed-out", undefined],
+      ["collection-failed", "failed", undefined],
+      ["collection-failed", "ok", Buffer.from("truncated tar")],
+      ["collection-failed", "ok", Buffer.alloc(512, "x")],
+    ] as const;
+    for (const [reason, outcome, tree, claudeError] of scenarios) {
+      const taskId = task(store, f.goalId, {
+        budgets: { ...budgets, maxRetries: 0 },
+      });
+      const reportEnd = Buffer.concat([
+        Buffer.from("\n\u202e\0\u2028\u2029"),
+        Buffer.from([0xff]),
+        Buffer.from(" final report"),
+      ]);
+      const codexReport = Buffer.concat([
+        Buffer.from(`${"例".repeat(12)} ${token} `),
+        Buffer.alloc(EXECUTOR_REPORT_LIMIT_BYTES - 25 - reportEnd.length, "x"),
+        reportEnd,
+      ]);
+      const isCodex = reason === "no-changes" || reason === "executor-timeout";
+      const report =
+        reason === "no-changes"
+          ? Buffer.concat([
+              Buffer.from(
+                `\nagent-bootstrap-codex-result ${codexReport.length}\n`,
+              ),
+              codexReport,
+            ])
+          : reason === "executor-timeout"
+            ? Buffer.from("raw fixture stderr with no result envelope")
+            : Buffer.from(
+                "\n" +
+                  CLAUDE_WORKER_USAGE_MARKER +
+                  JSON.stringify({
+                    result: "Claude final result",
+                    ...claudeError,
+                  }),
+              );
+      const executor = createTaskExecutor({
+        ...f,
+        store,
+        worker: () => (isCodex ? codex : harness),
+        reviewer: harness,
+        host: {
+          async runWorker(plan, id, _context, options) {
+            if (isCodex)
+              assert.match(plan.command.argv[2]!, /-o "\$codex_report"/);
+            options?.onWorkerStderr?.(report, id!);
+            return {
+              id: id!,
+              outcome,
+              ...(tree && { artifacts: { files: [], tree } }),
+              ...(reason === "collection-failed" &&
+                outcome === "failed" && { collectionFailed: true }),
+            };
+          },
+          async runReviewer() {
+            throw new Error("unexpected review");
+          },
+          async runVerification() {
+            throw new Error("unexpected verification");
+          },
+        },
+      });
+      await runTask(store, executor, taskId);
+      assert.equal(store.getTask(taskId)?.status, "failed");
+      const journal = new IntegrationJournal(
+        join(f.directory, "integrations", taskId),
+        taskId,
+      );
+      const events = await journal.read();
+      const denial = events.findLast((event) => event.kind === "denied");
+      assert.equal(denial?.reason, reason);
+      if (claudeError) {
+        assert.equal(
+          events.some(({ kind }) => kind === "candidate.created"),
+          false,
+        );
+      }
+      const detail = (await readOperatorTask(store, f.directory, taskId))
+        ?.executorFailure;
+      assert.equal(detail?.reason, reason);
+      if (reason === "no-changes") {
+        // An unscreened 8 KiB tail would contain the credential's suffix.
+        assert.ok(codexReport.length > EXECUTOR_REPORT_LIMIT_BYTES);
+        assert.ok(
+          codexReport
+            .subarray(-EXECUTOR_REPORT_LIMIT_BYTES)
+            .toString()
+            .startsWith("a".repeat(24) + " "),
+        );
+        assert.ok(denial?.notes);
+        const bytes = await journal.readNote(
+          denial.notes,
+          EXECUTOR_REPORT_LIMIT_BYTES,
+        );
+        assert.ok(
+          bytes.length >= EXECUTOR_REPORT_LIMIT_BYTES - 2 &&
+            bytes.length <= EXECUTOR_REPORT_LIMIT_BYTES,
+        );
+        const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+        assert.match(text, /［伏せ字］ x+\n� final report$/);
+        assert.doesNotMatch(text, /[\u202e\0\u2028\u2029]|sk-ant-|a{24}/u);
+        assert.equal(detail?.report, text);
+        const cli = await f.cli(["show", taskId], false);
+        assert.equal(cli.code, 0, cli.stderr.join(""));
+        assert.equal(
+          JSON.parse(cli.stdout.join("")).executorFailure.reason,
+          "no-changes",
+        );
+        const rescreened = await readOperatorTask(
+          store,
+          f.directory,
+          taskId,
+          async (...sources) => {
+            if (
+              sources.some((source) => String(source).includes("final report"))
+            )
+              throw new Error("new credential rule");
+          },
+        );
+        assert.deepEqual(rescreened?.executorFailure, { reason });
+      } else if (reason === "executor-timeout") {
+        assert.equal(denial?.notes, undefined);
+        assert.deepEqual(detail, { reason });
+      } else {
+        assert.equal(detail?.report, "Claude final result");
+      }
+      if (reason === "path-violation") {
+        assert.ok(denial?.paths);
+        assert.ok(detail && "rejectedPaths" in detail);
+        assert.deepEqual(detail.rejectedPaths, [
+          { path: "<outside>.md", symlink: false },
+        ]);
+        const screen = async (...sources: readonly (string | Uint8Array)[]) => {
+          if (sources.includes("<outside>.md"))
+            throw new Error("new credential rule for the path");
+        };
+        const rescreened = await readOperatorTask(
+          store,
+          f.directory,
+          taskId,
+          screen,
+        );
+        assert.equal(rescreened?.failure?.rejectedPaths, undefined);
+        assert.deepEqual(rescreened?.executorFailure, {
+          reason,
+          report: "Claude final result",
+        });
+        const fallback = await readOperatorTask(
+          store,
+          f.repoRoot,
+          taskId,
+          screen,
+        );
+        assert.equal(fallback?.failure?.code, "path-violation");
+        assert.equal(fallback?.failure?.rejectedPaths, undefined);
+        assert.equal((await journal.read()).at(-1)?.kind, "candidate.rejected");
+      }
+    }
+  },
+);
 
 function hostCheckFixture(
   state: TaskState,

@@ -477,6 +477,21 @@ key and cache/build status when available. Use **やり直す** in **問題**
 to confirm a retry. For `env-missing`, check the environment in **いま**
 and build it before retrying.
 
+Executor failure reason labels rely in part on guest-controlled signals,
+including exit statuses and result envelopes. The labels are advisory only.
+The host never uses them to authorize an action. Task detail and
+`show <taskId>` may include a screened final Executor report, limited to
+the last 8 KiB after credential masking and display-control removal.
+The model writes that report, so treat it as a hint that may be wrong.
+
+A Claude result marked `is_error` produces `executor-failed` before
+candidate creation, even if the process exits successfully and the
+Executor changed files. When a Codex Executor times out, killing the guest
+prevents the shell's EXIT trap from forwarding the Codex final-message
+file. The failure reason is `executor-timeout` and the report is absent.
+For `path-violation`, the host withholds the rejected paths when their
+note cannot be saved or screened.
+
 Use the Reviewer execution ID from the Concierge status or operator
 events to inspect a failed review or invalid agent approval verdict.
 When available, the execution result contains a bounded `rawAnswer`.

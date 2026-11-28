@@ -141,6 +141,7 @@ export interface WorkerRun {
   readonly outcome: Outcome;
   readonly artifacts?: CollectedArtifacts;
   readonly code?: RunFailureCode;
+  readonly collectionFailed?: true;
 }
 
 export interface ReviewerPlan {
@@ -989,6 +990,7 @@ export class TrustedHost {
       artifacts,
       response,
       code,
+      collectionFailed,
       failureTail,
       cleanupFailedSandboxId,
     } = await this.#invoke({
@@ -1016,6 +1018,7 @@ export class TrustedHost {
       id: invocationId,
       outcome,
       ...(code ? { code } : {}),
+      ...(collectionFailed ? { collectionFailed } : {}),
       ...(outcome === "ok" && artifacts ? { artifacts } : {}),
       ...(outcome === "ok" && response ? { response } : {}),
       ...(failureTail && (outcome === "ok" || outcome === "timed-out")
@@ -1029,6 +1032,7 @@ export class TrustedHost {
     outcome: Outcome;
     code?: RunFailureCode;
     artifacts?: CollectedArtifacts;
+    collectionFailed?: true;
     response?: Uint8Array;
     failureTail?: Uint8Array;
     cleanupFailedSandboxId?: string;
@@ -1380,6 +1384,7 @@ export class TrustedHost {
 
     let outcome: Outcome = "failed";
     let artifacts: CollectedArtifacts | undefined;
+    let collectionFailed: true | undefined;
     let response: Uint8Array | undefined;
     let failureTail: Uint8Array | undefined;
     let cleanupFailedSandboxId: string | undefined;
@@ -2253,7 +2258,10 @@ export class TrustedHost {
                 }
               }
               if (failure instanceof ClaudeRunError) report(failure);
-              else outcome = "failed";
+              else {
+                outcome = "failed";
+                if (role === "Worker") collectionFailed = true;
+              }
             }
             await finish("sandbox.collect", outcome);
           } else if (request !== "none") {
@@ -2356,6 +2364,7 @@ export class TrustedHost {
         outcome,
         ...(code ? { code } : {}),
         ...(artifacts ? { artifacts } : {}),
+        ...(collectionFailed ? { collectionFailed } : {}),
         ...(response ? { response } : {}),
         ...(failureTail ? { failureTail } : {}),
         ...(cleanupFailedSandboxId ? { cleanupFailedSandboxId } : {}),
