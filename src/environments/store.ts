@@ -24,7 +24,8 @@ import {
 import { publishPrivateFile, uuidPattern } from "../private-journal.ts";
 import { privateDirectory } from "../volumes/volume.ts";
 import { digestPattern, EnvironmentError } from "./adapter.ts";
-import { environmentArchiveLimit } from "./archive.ts";
+import { environmentArchiveLimit, toolsArchiveLimit } from "./archive.ts";
+import { miseVersion } from "./layers.ts";
 import { maxEnvironmentPackages, validPackage } from "./lock.ts";
 
 export interface EnvironmentManifest {
@@ -35,6 +36,8 @@ export interface EnvironmentManifest {
   readonly size: number;
   readonly packages: readonly string[];
   readonly hasLock: boolean;
+  readonly archiveSha256?: string;
+  readonly tools?: Readonly<Record<string, string>>;
 }
 
 export interface PruneOptions {
@@ -178,10 +181,24 @@ function manifest(value: unknown): EnvironmentManifest {
     typeof entry.hasLock !== "boolean" ||
     !Array.isArray(entry.packages) ||
     entry.packages.length > maxEnvironmentPackages ||
-    !entry.packages.every(validPackage)
+    !entry.packages.every(validPackage) ||
+    ((entry.adapter !== "bun" || entry.archiveSha256 !== undefined) &&
+      (typeof entry.archiveSha256 !== "string" ||
+        !digestPattern.test(entry.archiveSha256))) ||
+    (entry.adapter === "mise" &&
+      (!entry.tools ||
+        Array.isArray(entry.tools) ||
+        Object.keys(entry.tools).length !== 1 ||
+        !miseVersion(entry.tools.java)))
   )
     throw new EnvironmentError();
   return entry;
+}
+
+function archiveFilename(entry: EnvironmentManifest) {
+  return entry.archiveSha256
+    ? `sha256-${entry.archiveSha256}.tar`
+    : "outputs.tar";
 }
 
 function archiveIdentity({ dev, ino, size, mtimeNs, ctimeNs }: BigIntStats) {
@@ -272,7 +289,8 @@ export class EnvironmentStore {
       const value = manifest(JSON.parse(readFileSync(path, "utf8")));
       if (
         value.key !== key ||
-        privateEntry(join(entry, "outputs.tar"), false).size !== value.size
+        privateEntry(join(entry, archiveFilename(value)), false).size !==
+          value.size
       )
         throw new EnvironmentError();
       return value;
@@ -309,14 +327,20 @@ export class EnvironmentStore {
   ): Promise<EnvironmentManifest> {
     try {
       manifest(value);
-      if (value.size !== bytes.length) throw new EnvironmentError();
+      if (
+        value.size !== bytes.length ||
+        (value.archiveSha256 &&
+          createHash("sha256").update(bytes).digest("hex") !==
+            value.archiveSha256)
+      )
+        throw new EnvironmentError();
       this.prepare();
       const current = this.get(value.key);
       if (current) return current;
       const stage = join(this.#entries, `.entry-${randomUUID()}`);
       mkdirSync(stage, { mode: 0o700 });
       try {
-        await publishPrivateFile(stage, "outputs.tar", bytes);
+        await publishPrivateFile(stage, archiveFilename(value), bytes);
         await publishPrivateFile(stage, "manifest.json", JSON.stringify(value));
         try {
           renameSync(stage, this.#entry(value.key));
@@ -336,13 +360,17 @@ export class EnvironmentStore {
   }
 
   #withArchive<T>(
-    { key, size }: EnvironmentManifest,
+    manifest: EnvironmentManifest,
     read: (fd: number, info: BigIntStats) => T,
   ): T {
-    if (size > environmentArchiveLimit) throw new EnvironmentError();
+    const { key, size, adapter } = manifest;
+    if (
+      size > (adapter === "bun" ? environmentArchiveLimit : toolsArchiveLimit)
+    )
+      throw new EnvironmentError();
     try {
       const fd = openSync(
-        join(this.#entry(key), "outputs.tar"),
+        join(this.#entry(key), archiveFilename(manifest)),
         constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
       );
       try {
@@ -369,7 +397,12 @@ export class EnvironmentStore {
     if (!manifest) throw new EnvironmentError();
     return this.#withArchive(manifest, (fd, info) => {
       const bytes = readArchiveBytes(fd, manifest.size);
-      if (fstatSync(fd).size !== Number(info.size))
+      if (
+        fstatSync(fd).size !== Number(info.size) ||
+        (manifest.archiveSha256 &&
+          createHash("sha256").update(bytes).digest("hex") !==
+            manifest.archiveSha256)
+      )
         throw new EnvironmentError();
       return bytes;
     });
@@ -387,7 +420,10 @@ export class EnvironmentStore {
         const digest = createHash("sha256")
           .update(readArchiveBytes(fd, manifest.size))
           .digest("hex");
-        if (archiveIdentity(fstatSync(fd, { bigint: true })) !== identity)
+        if (
+          archiveIdentity(fstatSync(fd, { bigint: true })) !== identity ||
+          (manifest.archiveSha256 && digest !== manifest.archiveSha256)
+        )
           throw new EnvironmentError();
         this.#archiveDigests.set(key, { identity, digest });
         return digest;
@@ -451,7 +487,10 @@ export class EnvironmentStore {
       (name) => name.startsWith(".entry-") || name.startsWith(".discard-"),
     );
     const entries = this.list();
-    for (const [index, value] of entries.entries()) {
+    const counts = new Map<string, number>();
+    for (const value of entries) {
+      const index = counts.get(value.adapter) ?? 0;
+      counts.set(value.adapter, index + 1);
       const old =
         maxAgeMs !== undefined && now - Date.parse(value.createdAt) >= maxAgeMs;
       const excess = index >= (keep ?? (maxAgeMs === undefined ? 3 : Infinity));

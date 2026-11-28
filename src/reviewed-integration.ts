@@ -1768,7 +1768,15 @@ export class ReviewedIntegration {
             ),
             readOnlyFiles: files,
             ...(profile !== undefined ? { profile } : {}),
-            ...(held ? { environment: held.environment } : {}),
+            ...(held
+              ? {
+                  environment:
+                    held.environment.layers &&
+                    plan.command.argv[3] === "verify-root"
+                      ? { ...held.environment, artifactHome: "root" as const }
+                      : held.environment,
+                }
+              : {}),
             ...(prepared
               ? { repository: { gitDir: prepared.gitDir, tree: prepared.tree } }
               : {}),

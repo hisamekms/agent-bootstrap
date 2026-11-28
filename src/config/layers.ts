@@ -1,3 +1,8 @@
+import {
+  checkArtifactsConfig,
+  checkMiseConfig,
+  type EnvironmentLayers,
+} from "../environments/layer-config.ts";
 import { validateHumanReviewPatterns } from "../local-orchestrator/human-review-paths.ts";
 import {
   autoMergeMethods,
@@ -124,7 +129,7 @@ export interface Config {
   profiles?: Profiles;
   egress?: Partial<Record<EgressActor, readonly string[]>>;
   publish?: Partial<PublishConfig>;
-  environment?: {
+  environment?: EnvironmentLayers & {
     enabled?: boolean;
     autoBuild?: boolean;
     allow?: readonly string[];
@@ -836,7 +841,20 @@ export function parseConfig(
       "allow",
       "enabled",
       "autoBuild",
+      "mise",
+      "artifacts",
     ]);
+    for (const [key, check] of [
+      ["mise", checkMiseConfig],
+      ["artifacts", checkArtifactsConfig],
+    ] as const) {
+      if (!Object.hasOwn(environment, key)) continue;
+      try {
+        check(environment[key]);
+      } catch (error) {
+        invalid(`environment.${key}`, (error as Error).message, next);
+      }
+    }
     for (const key of ["enabled", "autoBuild"] as const)
       if (
         Object.hasOwn(environment, key) &&
@@ -1209,6 +1227,14 @@ export function mergeConfig(
       if (current.environment.autoBuild !== undefined) {
         environment.autoBuild = current.environment.autoBuild;
         sources["environment.autoBuild"] = layer;
+      }
+      if (current.environment.mise !== undefined) {
+        environment.mise = current.environment.mise;
+        sources["environment.mise"] = layer;
+      }
+      if (current.environment.artifacts !== undefined) {
+        environment.artifacts = current.environment.artifacts;
+        sources["environment.artifacts"] = layer;
       }
       if (current.environment.allow !== undefined) {
         const entries = (environment.allow ??= []) as string[];

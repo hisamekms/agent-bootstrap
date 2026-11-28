@@ -477,6 +477,7 @@ export async function startConcierge(
       ? {
           ...deps.taskEnvironment,
           autoBuild: config.environment.autoBuild === true,
+          layers: config.environment,
           host: {
             ...deps.taskEnvironment.host,
             ...(options.signal && {

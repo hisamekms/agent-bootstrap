@@ -561,6 +561,7 @@ async function launchConcierge(
                   requireAudit: host.requireTaskEnvironmentAudit.bind(host),
                   host: {
                     env: target.env,
+                    bootstrapRoot,
                     store: new EnvironmentStore(target.project.id, target.env),
                     run(args, timeout, extra, signal) {
                       return systemHost.command(

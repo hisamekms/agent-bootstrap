@@ -4,7 +4,7 @@ import { createSocket, Socket as DgramSocket } from "node:dgram";
 import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
-import { connect, createServer, type Socket } from "node:net";
+import { connect, createServer, Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -42,8 +42,11 @@ const hostname = "allowed.example";
 const pause = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-async function until(condition: () => boolean): Promise<void> {
-  const deadline = performance.now() + 5000;
+async function until(
+  condition: () => boolean,
+  timeoutMs = 5000,
+): Promise<void> {
+  const deadline = performance.now() + timeoutMs;
   while (!condition()) {
     assert.ok(
       performance.now() < deadline,
@@ -205,6 +208,66 @@ function dnsUdp(t: TestContext, proxy: EgressGateway, query: Buffer) {
       return messages[0]!;
     },
   };
+}
+
+// Exercise UDP packet handling without opening sockets or using a host resolver.
+async function dnsFixture(
+  t: TestContext,
+  resolver: NonNullable<EgressGatewayOptions["resolver"]>,
+) {
+  const boundSockets: DgramSocket[] = [];
+  const listen = t.mock.method(Server.prototype, "listen", function (
+    this: Server,
+    _port: number,
+    _host: string,
+    ready: () => void,
+  ) {
+    ready();
+    return this;
+  } as typeof Server.prototype.listen);
+  const address = t.mock.method(Server.prototype, "address", () => ({
+    address: loopback,
+    port: 12345,
+    family: "IPv4",
+  }));
+  const bind = t.mock.method(DgramSocket.prototype, "bind", function (
+    this: DgramSocket,
+    port: number,
+    _host: string,
+    ready: () => void,
+  ) {
+    assert.equal(port, 12345);
+    boundSockets.push(this);
+    ready();
+    return this;
+  } as typeof DgramSocket.prototype.bind);
+  try {
+    const { audit } = await gateway(t, { resolver });
+    const [udp] = boundSockets;
+    assert.ok(udp);
+    const messages: Buffer[] = [];
+    t.mock.method(
+      udp,
+      "send",
+      (reply: Uint8Array, _port: number, _host: string, done: () => void) => {
+        messages.push(Buffer.from(reply));
+        done();
+      },
+    );
+    return {
+      audit,
+      send: (query: Buffer) =>
+        udp.emit("message", query, { address: loopback, port: 43210 }),
+      async replies(count: number, timeoutMs: number) {
+        await until(() => messages.length >= count, timeoutMs);
+        return messages;
+      },
+    };
+  } finally {
+    bind.mock.restore();
+    address.mock.restore();
+    listen.mock.restore();
+  }
 }
 
 async function echo(t: TestContext): Promise<number> {
@@ -468,6 +531,157 @@ test("DNS UDP and TCP audit only allowed-type lookups and only publish durable p
     ],
   );
 });
+
+for (const noData of ["empty result", "ENODATA", "ENOTFOUND"]) {
+  test(`parallel DNS A and AAAA return NOERROR when AAAA has ${noData}`, async (t) => {
+    const bothQueries = Promise.withResolvers<void>();
+    const types = new Set<number>();
+    const { audit, send, replies } = await dnsFixture(t, async (name, type) => {
+      assert.equal(name, hostname);
+      types.add(type);
+      if (types.size === 2) bothQueries.resolve();
+      await bothQueries.promise;
+      if (type === 1) return [{ address: publicIp, ttl: 120 }];
+      if (noData !== "empty result")
+        throw Object.assign(new Error("No AAAA records"), { code: noData });
+      return [];
+    });
+    const a = question(hostname.toUpperCase());
+    const aaaa = question(hostname.toUpperCase(), 28);
+    aaaa.writeUInt16BE(0x1235, 0);
+    send(a);
+    send(aaaa);
+    const [aReply, aaaaReply] = (await replies(2, 1500)).sort(
+      (left, right) => left.readUInt16BE(0) - right.readUInt16BE(0),
+    );
+    assert.ok(aReply && aaaaReply);
+    assert.equal(aReply.readUInt16BE(0), a.readUInt16BE(0));
+    assert.equal(aReply.readUInt16BE(2), 0x8180);
+    assert.equal(aReply.readUInt16BE(6), 1);
+    assert.deepEqual(aReply.subarray(12, a.length), a.subarray(12));
+    assert.deepEqual([...aReply.subarray(-4)], ipv4);
+    const expectedNoData = Buffer.from(aaaa);
+    expectedNoData.writeUInt16BE(0x8180, 2);
+    assert.deepEqual(aaaaReply, expectedNoData);
+    assert.deepEqual(
+      audit.queries
+        .map(({ qtype, decision, responseCode, answerIps }) => ({
+          qtype,
+          decision,
+          responseCode,
+          answerIps,
+        }))
+        .sort((left, right) => left.qtype - right.qtype),
+      [
+        {
+          qtype: 1,
+          decision: "allow",
+          responseCode: "NOERROR",
+          answerIps: [publicIp],
+        },
+        {
+          qtype: 28,
+          decision: "allow",
+          responseCode: "NOERROR",
+          answerIps: [],
+        },
+      ],
+    );
+  });
+}
+
+test("DNS probes AAAA when the resolver reports ENOTFOUND for A", async (t) => {
+  const cases = [
+    { probe: "address", flags: 0x8180, code: "NOERROR" },
+    { probe: "ENODATA", flags: 0x8180, code: "NOERROR" },
+    { probe: "ENOTFOUND", flags: 0x8183, code: "NXDOMAIN" },
+    { probe: "ESERVFAIL", flags: 0x8182, code: "SERVFAIL" },
+    { probe: "empty result", flags: 0x8183, code: "NXDOMAIN" },
+  ];
+  for (const { probe, flags, code } of cases) {
+    await t.test(probe, async (t) => {
+      const calls: [string, number][] = [];
+      const { audit, send, replies } = await dnsFixture(
+        t,
+        async (name, type) => {
+          calls.push([name, type]);
+          if (type === 1)
+            throw Object.assign(new Error(), { code: "ENOTFOUND" });
+          if (probe === "address")
+            return [{ address: "2001:db8::9", ttl: 120 }];
+          if (probe === "empty result") return [];
+          throw Object.assign(new Error(), { code: probe });
+        },
+      );
+      const query = question(hostname);
+      send(query);
+      const [reply] = await replies(1, 1500);
+      const expected = Buffer.from(query);
+      expected.writeUInt16BE(flags, 2);
+      assert.deepEqual(reply, expected);
+      assert.deepEqual(calls, [
+        [hostname, 1],
+        [hostname, 28],
+      ]);
+      assert.equal(audit.queries.length, 1);
+      assert.equal(audit.queries[0]?.decision, "allow");
+      assert.equal(audit.queries[0]?.responseCode, code);
+      assert.deepEqual(audit.queries[0]?.answerIps, []);
+    });
+  }
+});
+
+test("DNS gives the primary lookup and other-family probe one five-second deadline", async (t) => {
+  const primary = Promise.withResolvers<never>();
+  const calls: number[] = [];
+  const { audit, send, replies } = await dnsFixture(t, (_name, type) => {
+    calls.push(type);
+    return type === 28 ? primary.promise : new Promise(() => {});
+  });
+  const query = question(hostname, 28);
+  const timeoutMs = 5000;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    send(query);
+    assert.deepEqual(calls, [28]);
+    t.mock.timers.tick(timeoutMs - 1);
+    primary.reject(Object.assign(new Error(), { code: "ENOTFOUND" }));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    assert.deepEqual(calls, [28, 1]);
+    assert.equal(audit.queries.length, 0);
+    t.mock.timers.tick(1);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(audit.queries.length, 1);
+  } finally {
+    t.mock.timers.reset();
+  }
+  const [reply] = await replies(1, 1500);
+  const expected = Buffer.from(query);
+  expected.writeUInt16BE(0x8182, 2);
+  assert.deepEqual(reply, expected);
+  assert.equal(audit.queries[0]?.responseCode, "SERVFAIL");
+  assert.deepEqual(audit.queries[0]?.answerIps, []);
+});
+
+test(
+  "DNS resolver deadline returns SERVFAIL for an unanswered query",
+  { timeout: 6500 },
+  async (t) => {
+    const { audit, send, replies } = await dnsFixture(
+      t,
+      () => new Promise(() => {}),
+    );
+    const query = question(hostname, 28);
+    send(query);
+    const [reply] = await replies(1, 5500);
+    const expected = Buffer.from(query);
+    expected.writeUInt16BE(0x8182, 2);
+    assert.deepEqual(reply, expected);
+    assert.equal(audit.queries[0]?.decision, "allow");
+    assert.equal(audit.queries[0]?.responseCode, "SERVFAIL");
+  },
+);
 
 test("a write failure at either SOCKS audit phase quarantines active relays", async (t) => {
   const port = await echo(t);

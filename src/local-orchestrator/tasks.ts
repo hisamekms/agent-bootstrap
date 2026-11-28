@@ -7,12 +7,14 @@ import {
 import { DeclarationError } from "../environments/declarations.ts";
 import { bunAdapter, hasBunLayout } from "../environments/bun.ts";
 import { EnvironmentError } from "../environments/adapter.ts";
+import { planEnvironment } from "../environments/layers.ts";
 import {
   environmentMissingReason,
   environmentUpdateDisabledReason,
 } from "./operator-attention.ts";
 import {
   hasDerivedLockConflict,
+  deliveredEnvironmentDigest,
   hostCheckArchiveDigest,
   taskEnvironmentPlan,
   type TaskEnvironmentOptions,
@@ -621,11 +623,11 @@ export function createTaskExecutor(options: {
           return run;
         },
         async runVerification(...args) {
-          const archive = args[0].sandbox.environment?.archive;
-          if (declarations.length && archive)
-            verificationResult.environmentArchiveDigest = createHash("sha256")
-              .update(archive)
-              .digest("hex");
+          const environment = args[0].sandbox.environment;
+          if (declarations.length && environment) {
+            const digest = deliveredEnvironmentDigest(environment);
+            if (digest) verificationResult.environmentArchiveDigest = digest;
+          }
           const run = await host.runVerification(...args);
           verificationResult.outcome = run.outcome;
           verificationResult.invocationId = run.id;
@@ -721,8 +723,21 @@ export function createTaskExecutor(options: {
                   repository,
                   candidate,
                 );
-                if (!hasBunLayout(tree))
-                  delete observed.environmentArchiveDigest;
+                if (!hasBunLayout(tree)) {
+                  const environment = options.environment;
+                  const profile = environment?.profile;
+                  if (
+                    !profile ||
+                    !(
+                      await planEnvironment(
+                        tree,
+                        profile.image.slice(-64),
+                        environment.layers,
+                      )
+                    ).layers.length
+                  )
+                    delete observed.environmentArchiveDigest;
+                }
               }
               return passed;
             },

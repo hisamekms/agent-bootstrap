@@ -89,8 +89,9 @@ OSC 52 clipboard access in the terminal emulator before attaching.
 
 ## Runtime observability
 
-SQLite v6 is the authoritative audit store. In required mode the trusted
-host records the sandbox binding and create-channel digest before creation,
+The SQLite database is the authoritative audit store. Its current audit
+schema is v9. In required mode the trusted host records the sandbox binding
+and create-channel digest before creation,
 and records the interactive host channels in the create request's event detail. The
 host gateway records TCP and DNS decisions before the corresponding outbound
 connect or policy reply. Audit failure stops normal execution and triggers
@@ -99,6 +100,11 @@ resistance against the host user or administrator. Treat the audit database
 and its export as sensitive because they hold host paths and raw
 guest-controlled DNS names.
 Telemetry is best effort and leaves the audit unchanged.
+
+If the host resolver returns `NOTFOUND` for an allowlisted name, the gateway
+may make one additional host-originated lookup for the other address family
+of the same name. The gateway writes one audit row for the client query and
+records the final DNS response code in `response_code`.
 
 The Microsandbox 0.7.16 netstack and `--proxy` are part of the trusted
 computing base. Blocks enforced before the gateway have no per-attempt audit

@@ -190,6 +190,7 @@ test("projects every execution table into the exact schema with deterministic ou
     policyId,
     reasonCode: "allowlisted-host",
     answerIps: ["2001:db8::1"],
+    responseCode: "NOERROR",
   });
   audit.appendResourceEvent({ invocationId, sandboxId, kind: "timed-out" });
   audit.claimRequest({
@@ -265,6 +266,7 @@ test("projects every execution table into the exact schema with deterministic ou
     protocol: "udp",
     qtype: 28,
     answerIps: ["2001:db8::1"],
+    responseCode: "NOERROR",
   });
   assert.equal(records[9]?.target, "[2001:db8::1]:443");
   assert.equal(records[9]?.actor, "gateway");
@@ -526,7 +528,7 @@ test("checked audit export screens projected records before publication", async 
 
 test("reopens a current audit with legacy Claude details, appends, and exports", (t) => {
   const { db, obs, dir, audit } = fixture(t);
-  assert.equal(audit.schemaVersion, 8);
+  assert.equal(audit.schemaVersion, 9);
   audit.close();
   const conciergeId = randomUUID();
   const reviewer = { invocationId, role: "Reviewer" } as const;
@@ -599,7 +601,7 @@ test("reopens a current audit with legacy Claude details, appends, and exports",
 
   const reopened = new SqliteAudit(db);
   t.after(() => reopened.close());
-  assert.equal(reopened.schemaVersion, 8);
+  assert.equal(reopened.schemaVersion, 9);
   for (const id of [invocationId, conciergeId]) {
     const expected = legacyEvents
       .filter((event) => event.invocationId === id)

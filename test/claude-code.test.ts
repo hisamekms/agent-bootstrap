@@ -1,4 +1,7 @@
-import { permitsProviderHeader } from "../src/sandbox-runtime.ts";
+import {
+  CLAUDE_ENVIRONMENT_SETUP,
+  permitsProviderHeader,
+} from "../src/sandbox-runtime.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
@@ -48,13 +51,35 @@ test("the CLI command takes the prompt only as one argv entry, with fixed flags"
   assert.match(script, /env -i /);
   const path = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
   const environmentPath =
-    'PATH="/usr/bin:/bin:/usr/sbin:/sbin${AGENT_BOOTSTRAP_ENV_PATH:+:/usr/local/bin:$AGENT_BOOTSTRAP_ENV_PATH}"';
+    'PATH="/usr/local/bin:${AGENT_BOOTSTRAP_TOOL_PATH:+$AGENT_BOOTSTRAP_TOOL_PATH:}/usr/bin:/bin:/usr/sbin:/sbin${AGENT_BOOTSTRAP_ENV_PATH:+:$AGENT_BOOTSTRAP_ENV_PATH}"';
   const withEnvironment = claudeCodeCommand({ ...task, environment: true })
     .argv[2]!;
   assert.ok(script.includes(`env -i ${path} HOME=`));
   assert.doesNotMatch(script, /AGENT_BOOTSTRAP_ENV_PATH/);
   assert.ok(withEnvironment.includes(`env -i ${environmentPath} HOME=`));
-  assert.equal(withEnvironment.replace(environmentPath, path), script);
+  const secret = claudeCodeCommand(
+    { ...task, environment: true },
+    { mode: "secret-file", variable: "FIXTURE_KEY" },
+  ).argv[2]!;
+  assert.ok(secret.includes(`env -i ${path} HOME=`));
+  assert.ok(
+    secret.includes(
+      environmentPath.replace("PATH=", "AGENT_BOOTSTRAP_CLAUDE_PATH="),
+    ),
+  );
+  assert.match(secret, /-- agent tool-secret/);
+  assert.ok(
+    secret.includes(
+      String.raw`export PATH=\"\${AGENT_BOOTSTRAP_CLAUDE_PATH:-\$PATH}\"`,
+    ),
+  );
+  const setup = `/bin/sh ${CLAUDE_ENVIRONMENT_SETUP} "$claude_home"`;
+  assert.ok(withEnvironment.includes(setup));
+  assert.ok(
+    withEnvironment.indexOf(setup) >
+      withEnvironment.indexOf("claude_home=$(mktemp -d)"),
+  );
+  assert.ok(withEnvironment.indexOf(setup) < withEnvironment.indexOf("env -i"));
   assert.match(script, /printf '%s' '\{"tool":"collect"\}'/);
   assert.ok(script.includes(CLAUDE_CODE.sha256));
   for (const item of CLAUDE_CODE_GUEST_PACKAGES)

@@ -1,4 +1,5 @@
 import type { CodexFailureCode } from "./codex-exec.ts";
+import type { DnsResponseCode } from "./dns-wire.ts";
 import type { ClaudeFailureCode } from "./local-orchestrator/claude-config.ts";
 import { randomUUID } from "node:crypto";
 import type { ExecutionContext } from "./execution-context.ts";
@@ -136,6 +137,7 @@ export interface RuntimeEventPayloads {
       readonly protocol: "udp" | "tcp";
       readonly qname: string;
       readonly qtype: number;
+      readonly responseCode?: DnsResponseCode;
     };
 }
 

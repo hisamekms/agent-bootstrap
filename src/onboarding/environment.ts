@@ -1,16 +1,13 @@
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
-import { loadConfig } from "../config/layers.ts";
+import { loadConfig, projectConfigDirectory } from "../config/layers.ts";
 import { type Project } from "../config/projects.ts";
 import { resolveMsbHome } from "../config/msb-home.ts";
+import { EnvironmentError } from "../environments/adapter.ts";
+import { planEnvironment } from "../environments/layers.ts";
+import type { EnvironmentManifest } from "../environments/store.ts";
 import {
-  EnvironmentError,
-  identifyEnvironment,
-  type EnvironmentTree,
-} from "../environments/adapter.ts";
-import { bunAdapter } from "../environments/bun.ts";
-import {
-  provisionEnvironment,
+  buildEnvironmentPlan,
   type ProvisionerHost,
 } from "../environments/provisioner.ts";
 import { EnvironmentStore } from "../environments/store.ts";
@@ -22,13 +19,23 @@ import type { ProfileLockEntry } from "../profile-lock.ts";
 import type { BootstrapIo } from "./cli.ts";
 import { readLock, type Check, type Host } from "./prerequisites.ts";
 
-type Target = { project: Project; env: NodeJS.ProcessEnv };
+type Target = {
+  project: Project;
+  env: NodeJS.ProcessEnv;
+  configDirectory?: string;
+};
 
 export interface EnvironmentStatus {
   readonly key: string;
   readonly state: "current" | "stale" | "missing";
   readonly hasLock: boolean;
   readonly size: number;
+  readonly layers?: readonly (Pick<
+    EnvironmentStatus,
+    "key" | "state" | "hasLock" | "size"
+  > &
+    Pick<EnvironmentManifest, "adapter" | "archiveSha256" | "tools">)[];
+  readonly skippedMiseTools?: readonly string[];
 }
 
 export const environmentResponsibilityNotice =
@@ -43,7 +50,7 @@ export class EnvironmentBuildBusyError extends Error {
   }
 }
 
-type BuildTarget = Target & { configDirectory: string };
+type BuildTarget = Target & { configDirectory: string; bootstrapRoot?: string };
 type BuildHost = Pick<Host, "env" | "actorHarnesses" | "command"> &
   Pick<ProvisionerHost, "openGateway">;
 
@@ -113,37 +120,98 @@ export async function environmentStatus(
   return (await inspectEnvironment(target, profile, store)).status;
 }
 
+function targetLayers(target: Target) {
+  const directory =
+    target.configDirectory ??
+    projectConfigDirectory(target.project.name, target.env);
+  return loadConfig(target.env, directory).config.environment;
+}
+
 export async function inspectEnvironment(
   target: Target,
   profile: ProfileLockEntry,
   store: EnvironmentStore,
+  config = targetLayers(target),
 ) {
   const tree = await committedTree(target);
-  return { tree, status: await statusForTree(tree, profile, store) };
+  const plan = await planEnvironment(tree, profile.image.slice(-64), config);
+  return { tree, plan, status: statusForPlan(plan, store) };
 }
 
-async function statusForTree(
-  tree: EnvironmentTree,
-  profile: ProfileLockEntry,
+function statusForPlan(
+  plan: Awaited<ReturnType<typeof planEnvironment>>,
   store: EnvironmentStore,
-): Promise<EnvironmentStatus> {
-  const { key, lock } = await identifyEnvironment(
-    tree,
-    profile.image.slice(-64),
-    bunAdapter,
-  );
-  const current = store.get(key);
-  const recent = current ?? store.list()[0];
+): EnvironmentStatus {
+  const recentEntries = store.list();
+  const describe = (adapter: string, key: string, hasLock: boolean) => {
+    const current = store.get(key);
+    const recent =
+      current ?? recentEntries.find((entry) => entry.adapter === adapter);
+    const state = current ? "current" : recent ? "stale" : "missing";
+    return {
+      adapter,
+      key,
+      hasLock,
+      state,
+      size: recent?.size ?? 0,
+      ...(current?.archiveSha256 && { archiveSha256: current.archiveSha256 }),
+      ...(current?.tools && { tools: current.tools }),
+    } as const;
+  };
+  const layers = [
+    ...(plan.bun
+      ? [describe("bun", plan.bun.key, plan.bun.lock !== undefined)]
+      : []),
+    ...plan.layers.map(({ layer, identity }) =>
+      describe(
+        layer.adapter.name,
+        identity.key,
+        layer.kind === "artifact" || identity.lock !== undefined,
+      ),
+    ),
+  ];
   return {
-    key,
-    hasLock: lock !== undefined,
-    state: current ? "current" : recent ? "stale" : "missing",
-    size: recent?.size ?? 0,
+    key: plan.key,
+    hasLock: layers.every(({ hasLock }) => hasLock),
+    state: layers.every(({ state }) => state === "current")
+      ? "current"
+      : layers.every(({ state }) => state === "missing")
+        ? "missing"
+        : "stale",
+    size: layers.reduce((size, layer) => size + layer.size, 0),
+    ...(plan.layers.length > 0 && { layers }),
+    ...(plan.skipped.length > 0 && { skippedMiseTools: plan.skipped }),
   };
 }
 
-function showStatus({ key, state, hasLock, size }: EnvironmentStatus) {
-  return `${state}  ${key}  lock ${hasLock ? "present" : "missing"}  ${size} bytes`;
+function showStatus({
+  key,
+  state,
+  hasLock,
+  size,
+  layers,
+  skippedMiseTools,
+}: EnvironmentStatus) {
+  return [
+    `${state}  ${key}  lock ${hasLock ? "present" : "missing"}  ${size} bytes`,
+    ...(layers?.map((layer) =>
+      [
+        layer.adapter,
+        layer.state,
+        layer.key,
+        `lock ${layer.hasLock ? "present" : "missing"}`,
+        ...(layer.tools
+          ? Object.entries(layer.tools).map(
+              ([name, version]) => `${name}@${version}`,
+            )
+          : []),
+        ...(layer.archiveSha256 ? [`sha256:${layer.archiveSha256}`] : []),
+      ].join("  "),
+    ) ?? []),
+    ...(skippedMiseTools
+      ? [`Skipped mise tools: ${skippedMiseTools.join(", ")}`]
+      : []),
+  ].join("\n");
 }
 
 export async function environmentDoctor(
@@ -153,18 +221,26 @@ export async function environmentDoctor(
 ): Promise<Check> {
   try {
     const tree = await committedTree(target);
-    if (!tree.paths.includes("package.json"))
+    const plan = await planEnvironment(
+      tree,
+      profile.image.slice(-64),
+      targetLayers(target),
+    );
+    if (!tree.paths.includes("package.json") && !plan.layers.length)
       return {
         id,
         status: "skipped",
-        detail: "No package.json in the committed tree.",
+        detail:
+          "No package.json or enabled tools or artifacts in the committed environment." +
+          (plan.skipped.length
+            ? ` Skipped mise tools: ${plan.skipped.join(", ")}`
+            : ""),
         fix: [],
         needsNetwork: false,
         needsHuman: false,
       };
-    const environment = await statusForTree(
-      tree,
-      profile,
+    const environment = statusForPlan(
+      plan,
       new EnvironmentStore(target.project.id, target.env),
     );
     return {
@@ -180,7 +256,7 @@ export async function environmentDoctor(
     return {
       id,
       status: "wrong",
-      detail: "Could not inspect the committed Bun environment.",
+      detail: "Could not inspect the committed environment.",
       fix: [],
       needsNetwork: false,
       needsHuman: false,
@@ -240,16 +316,23 @@ export async function buildEnvironment(
     )
       throw error;
   }
-  const result = await provisionEnvironment(
+  const tree = options.tree ?? (await committedTree(target));
+  const plan = await planEnvironment(
+    tree,
+    profile.image.slice(-64),
+    config.environment,
+  );
+  const result = await buildEnvironmentPlan(
+    plan,
     {
-      tree: options.tree ?? (await committedTree(target)),
+      tree,
       profile,
-      operation: "build",
       allow: config.environment?.allow ?? [],
     },
     {
       env: host.env,
       store,
+      ...(target.bootstrapRoot && { bootstrapRoot: target.bootstrapRoot }),
       ...(signal && { signal }),
       ...(host.openGateway && { openGateway: host.openGateway }),
       run(args, timeout, extra, signal) {
@@ -268,7 +351,13 @@ export async function buildEnvironment(
     },
   );
   const { key, cacheHit, size, warning } = result;
-  return { key, cacheHit, size, ...(warning && { warning }) };
+  return {
+    key,
+    cacheHit,
+    size,
+    ...(warning && { warning }),
+    ...(plan.skipped.length > 0 && { skippedMiseTools: plan.skipped }),
+  };
 }
 
 export async function runEnvironmentCommand(
@@ -308,6 +397,10 @@ export async function runEnvironmentCommand(
     io.stdout.write(
       `${key}  ${size} bytes  ${cacheHit ? "cached" : "built"}\n`,
     );
+    if (result.skippedMiseTools)
+      io.stderr.write(
+        `Skipped mise tools: ${result.skippedMiseTools.join(", ")}\n`,
+      );
     if (warning)
       io.stderr.write(
         `${warning}  No committed bun.lock. Bun resolved dependencies inside the Provisioner.\n`,

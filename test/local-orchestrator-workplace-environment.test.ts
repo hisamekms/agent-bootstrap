@@ -188,6 +188,36 @@ test("environment confirmation binds the committed tree, destinations and first 
   assert.equal(backendCalls(), 0);
 });
 
+test("environment confirmation binds each layer's egress even when the displayed hosts are unchanged", async (t) => {
+  const { target, host, journal, backendCalls } = await fixture(t);
+  const artifact = {
+    name: "archive",
+    url: "https://release.example/archive.tgz",
+    sha256: digest,
+    unpack: "tgz",
+    dest: "$HOME/.archive",
+    verify: [],
+  };
+  const write = (allow: string[]) =>
+    writePrivateConfig(userConfigPath(target.env), configRoot(target.env), {
+      version: 1,
+      environment: { artifacts: [artifact], allow },
+    });
+  write([]);
+  const env = createWorkplaceEnvironment({ target, host, profile, journal });
+  t.after(() => env.close());
+  const first = await env.preview();
+  write(["release.example:443"]);
+  const second = await env.preview();
+  assert.equal(first.key, second.key);
+  assert.deepEqual(first.destinations, second.destinations);
+  assert.notEqual(first.confirmation, second.confirmation);
+  await assert.rejects(env.start(first.confirmation), {
+    code: "confirmation-mismatch",
+  });
+  assert.equal(backendCalls(), 0);
+});
+
 test("environment builds reject duplicates and fence backend calls on a failed audit", async (t) => {
   const { target, host, store, journal, backendCalls } = await fixture(t);
   store.prepare();

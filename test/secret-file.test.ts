@@ -18,6 +18,7 @@ import test from "node:test";
 import { SqliteAudit } from "../src/audit.ts";
 import {
   claudeCodeCommand,
+  claudeCodeGuestSetup,
   claudeCodeProvider,
   claudeCodeTools,
   secretFileLauncherTemplate,
@@ -25,6 +26,7 @@ import {
 } from "../src/claude-code.ts";
 import { managedClaudeSettings } from "../src/local-orchestrator/claude-policy.ts";
 import { withActorSecret } from "../src/local-orchestrator/secret-launch.ts";
+import { CLAUDE_ENVIRONMENT_SETUP } from "../src/sandbox-runtime.ts";
 import {
   createSecretFileSender,
   createSecretScreen,
@@ -69,6 +71,11 @@ test("secret-file Claude command stages a restricted launcher and drops privileg
   const script = command.argv[2]!;
   assert.equal(command.claudeSecretVariable, auth.variable);
   assert.equal(command.argv[4], task.prompt);
+  assert.equal(
+    command.argv[6],
+    claudeCodeGuestSetup(undefined, "alpine", true),
+  );
+  assert.match(script, /\/bin\/sh -ec "\$3"/);
   for (const part of [
     "--bare",
     "--allowedTools",
@@ -129,16 +136,44 @@ test("secret-file Claude command stages a restricted launcher and drops privileg
     assert.ok(probe.includes(part), part);
   }
   const baseUrl = "https://" + "a".repeat(253) + ":65535";
-  const largestProbe = claudeCodeCommand(
-    { ...task, model: "m".repeat(81), secretFileProbe: true, baseUrl },
-    { ...auth, variable: "V".repeat(58) + "_TOKEN" },
-  );
-  assert.ok(largestProbe.argv.every((arg) => arg.length <= 8192));
-  const largestScript = largestProbe.argv[2]!;
-  const saveBaseUrl = largestScript.indexOf('tool_base_url="$3"');
-  assert.ok(saveBaseUrl >= 0 && saveBaseUrl < largestScript.indexOf("set --"));
-  assert.ok(largestScript.includes('BASE_URL="$tool_base_url"'));
-  assert.equal(largestProbe.argv[6], baseUrl);
+  for (const environment of [false, true]) {
+    const largestProbe = claudeCodeCommand(
+      {
+        ...task,
+        model: "m".repeat(81),
+        maxTurns: 50,
+        secretFileProbe: true,
+        baseUrl,
+        environment,
+        commitMessageRequired: true,
+      },
+      { ...auth, variable: "V".repeat(58) + "_TOKEN" },
+    );
+    assert.ok(largestProbe.argv.every((arg) => arg.length <= 8192));
+    const largestScript = largestProbe.argv[2]!;
+    const saveBaseUrl = largestScript.indexOf('tool_base_url="$3"');
+    assert.ok(
+      saveBaseUrl >= 0 && saveBaseUrl < largestScript.indexOf("set --"),
+    );
+    assert.ok(largestScript.includes('BASE_URL="$tool_base_url"'));
+    assert.equal(largestProbe.argv[6], baseUrl);
+    assert.equal(largestProbe.argv[7], command.argv[6]);
+    assert.match(largestScript, /\/bin\/sh -ec "\$4"/);
+    assert.equal(spawnSync("/bin/sh", ["-n", "-c", largestScript]).status, 0);
+    if (environment) {
+      const check = largestScript.indexOf(
+        `test ! -L ${CLAUDE_ENVIRONMENT_SETUP}`,
+      );
+      const setup = largestScript.indexOf(
+        `/bin/sh ${CLAUDE_ENVIRONMENT_SETUP} "$claude_home"`,
+      );
+      const cleanup = largestScript.indexOf(
+        `rm -f ${CLAUDE_ENVIRONMENT_SETUP}`,
+      );
+      assert.ok(check >= 0 && check < setup && setup < cleanup);
+      assert.ok(cleanup < largestScript.indexOf("env -i"));
+    }
+  }
   assert.ok(probe.length <= 8192);
   assert.equal(spawnSync("/bin/sh", ["-n", "-c", probe]).status, 0);
   const launch = /\/bin\/sh -ec '([\s\S]+)' tool-secret/.exec(probe)?.[1];

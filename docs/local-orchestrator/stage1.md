@@ -182,7 +182,7 @@ runner. Approval runs have one attempt.
 
 ## Interactive sandboxes
 
-`TrustedHost.runConcierge` requires audit schema v6 and required audit mode.
+`TrustedHost.runConcierge` requires writable audit schema v9 and required audit mode.
 It binds the `concierge` profile to the audited gateway. The provider binding
 for `api.anthropic.com:443` uses credential substitution. Concierge alone can
 also resolve and connect to `platform.claude.com:443` without credential
@@ -200,7 +200,7 @@ mode `0600` in a protected directory. The guest connects through vsock CID 2.
 The adapter mounts the trusted snapshot read-only at `/repo` and the named
 `lo-*` volume at `/state`. `TrustedHost.prepareConciergeVolume` and
 `TrustedHost.removeConciergeVolume` manage volumes separately so session
-state can survive VM replacement. Audit v6 records requested, allowed and
+state can survive VM replacement. Since v6, the audit records requested, allowed and
 finished events for `volume.create` and `volume.remove` with the volume name.
 A successful create records whether it reused an existing volume.
 

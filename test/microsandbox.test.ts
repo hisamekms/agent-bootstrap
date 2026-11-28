@@ -2237,11 +2237,30 @@ test("Microsandbox stages packages after the tree and selects only non-environme
     /tar -xf .*tree\.tar .* && tar -xf .*environment\.tar -C \/workspace && rm -f .*environment\.tar/,
   );
   assert.match(commands[1]![2]!, /export PATH=/);
+  assert.equal(commands[1]![4], "");
   assert.equal(
-    commands[1]![4],
+    commands[1]![5],
     "/workspace/node_modules/.bin:/workspace/packages/a/node_modules/.bin",
   );
   assert.deepEqual(commands[1]!.slice(-2), ["bun", "test"]);
+  const javaBin = "/opt/agent-bootstrap-tools/tools/java/temurin-27.0.1/bin";
+  const wrapped = spawnSync(
+    "/bin/sh",
+    [
+      ...commands[1]!.slice(1, 4),
+      javaBin,
+      commands[1]![5]!,
+      "/bin/sh",
+      "-c",
+      'printf "%s" "$PATH"',
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(wrapped.status, 0, wrapped.stderr);
+  assert.equal(
+    wrapped.stdout,
+    `/usr/local/bin:${javaBin}:/usr/bin:/bin:/usr/sbin:/sbin:${commands[1]![5]}`,
+  );
   const pack = commands[2]!;
   assert.deepEqual(pack.slice(-2), [
     "./node_modules",

@@ -15,6 +15,7 @@ import { createRequire } from "node:module";
 import { randomUUID } from "node:crypto";
 import { isAbsolute, resolve } from "node:path";
 import { types } from "node:util";
+import type { DnsResponseCode } from "./dns-wire.ts";
 import { canonicalizeIp } from "./egress-policy.ts";
 import {
   type ExecutionContext,
@@ -463,6 +464,7 @@ export type DnsQueryInput = SandboxIdentity & {
   readonly reasonCode:
     (typeof dnsAllowReasons)[number] | (typeof dnsDenyReasons)[number];
   readonly answerIps: readonly string[];
+  readonly responseCode?: DnsResponseCode;
 };
 
 export type ResourceEventInput = ExecutionIdentity & {
@@ -649,7 +651,28 @@ const schemaV8 = [
   { name: "audit_events", sql: auditTableV8 },
   ...schemaV7.slice(1),
 ];
-const currentVersion = 8;
+const dnsResponseCodes = [
+  "NOERROR",
+  "NXDOMAIN",
+  "SERVFAIL",
+  "REFUSED",
+] as const;
+const dnsResponseColumn = `response_code TEXT CHECK (
+        response_code IS NULL OR
+        (response_code IN (${enumSql(dnsResponseCodes)}) AND phase = 'dns'))`;
+const networkTargetCheck = "CHECK ((destination_ip IS NULL)";
+const schemaV9 = schemaV8.map((entry) =>
+  entry.name === "network_events"
+    ? {
+        ...entry,
+        sql: entry.sql.replace(
+          `,\n      ${networkTargetCheck}`,
+          `, ${dnsResponseColumn},\n      ${networkTargetCheck}`,
+        ),
+      }
+    : entry,
+);
+const currentVersion = 9;
 const versionSchemas = {
   1: auditSchema,
   2: schema,
@@ -659,6 +682,7 @@ const versionSchemas = {
   6: schemaV6,
   7: schemaV7,
   8: schemaV8,
+  9: schemaV9,
 };
 
 type AuditVersion = keyof typeof versionSchemas;
@@ -1309,6 +1333,7 @@ const dnsFields = [
   "qtype",
   ...decisionFields,
   "answerIps",
+  "responseCode",
 ];
 
 function parseConnection(input: Record<string, unknown>): ConnectionIdentity {
@@ -1387,10 +1412,16 @@ function parseDns(value: unknown): DnsQueryInput {
   const input = dataFields(value, dnsFields);
   const decision = enumField(input.decision, decisions);
   const answers = answerIps(input.answerIps);
+  const responseCode = Object.hasOwn(input, "responseCode")
+    ? enumField(input.responseCode, dnsResponseCodes)
+    : undefined;
   const qtype = integer(input.qtype, 0, 65535);
   if (
     (decision === "deny" && answers.length !== 0) ||
-    (decision === "allow" && qtype !== 1 && qtype !== 28)
+    (decision === "allow" && qtype !== 1 && qtype !== 28) ||
+    (responseCode !== undefined &&
+      responseCode !== "NOERROR" &&
+      answers.length !== 0)
   )
     return invalidEvent();
   return {
@@ -1407,6 +1438,7 @@ function parseDns(value: unknown): DnsQueryInput {
         ? enumField(input.reasonCode, dnsAllowReasons)
         : enumField(input.reasonCode, dnsDenyReasons),
     answerIps: answers,
+    ...(responseCode === undefined ? {} : { responseCode }),
   };
 }
 
@@ -1471,6 +1503,10 @@ function parseNetworkRow(raw: unknown): NetworkEvent {
         queryId: row.flow_id,
         qname: row.hostname,
         answerIps: JSON.parse(String(row.answer_ips)) as unknown,
+        ...(typeof row.response_code === "undefined" ||
+        row.response_code === null
+          ? {}
+          : { responseCode: row.response_code }),
       }),
       ...metadata,
       phase: "dns",
@@ -1633,7 +1669,7 @@ export class SqliteAudit implements AuditSink {
         database.exec("PRAGMA journal_mode=WAL");
         database.exec("BEGIN IMMEDIATE");
         try {
-          for (const entry of schemaV8) database.exec(entry.sql);
+          for (const entry of schemaV9) database.exec(entry.sql);
           database.exec(
             `PRAGMA application_id=${applicationId}; PRAGMA user_version=${currentVersion}; COMMIT`,
           );
@@ -1656,6 +1692,7 @@ export class SqliteAudit implements AuditSink {
             foundVersion !== 5 &&
             foundVersion !== 6 &&
             foundVersion !== 7 &&
+            foundVersion !== 8 &&
             foundVersion !== currentVersion)
         )
           throw new AuditStoreError("invalid-database");
@@ -1674,7 +1711,7 @@ export class SqliteAudit implements AuditSink {
           "SELECT name, sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'",
         )
         .all();
-      const matchesSchema = (expectedSchema: typeof schemaV8) =>
+      const matchesSchema = (expectedSchema: typeof schemaV9) =>
         installed.length === expectedSchema.length &&
         expectedSchema.every((expected) =>
           installed.some((value) => {
@@ -1724,7 +1761,8 @@ export class SqliteAudit implements AuditSink {
           version === 4 ||
           version === 5 ||
           version === 6 ||
-          version === 7)
+          version === 7 ||
+          version === 8)
       ) {
         const upgradedVersion = version === 1 ? 2 : currentVersion;
         database.exec("BEGIN IMMEDIATE");
@@ -1736,7 +1774,7 @@ export class SqliteAudit implements AuditSink {
             throw new AuditStoreError("invalid-database");
           if (version === 1) {
             for (const entry of claimSchema) database.exec(entry.sql);
-          } else {
+          } else if (version < 8) {
             if (version === 4)
               for (const entry of v5Additions) database.exec(entry.sql);
             // Rebuild only the table whose CHECK constraints changed. Copy
@@ -1762,6 +1800,10 @@ export class SqliteAudit implements AuditSink {
             `);
             for (const entry of auditSchema.slice(1)) database.exec(entry.sql);
           }
+          if (upgradedVersion === currentVersion)
+            database.exec(
+              `ALTER TABLE network_events ADD COLUMN ${dnsResponseColumn}`,
+            );
           database.exec(`PRAGMA user_version=${upgradedVersion}; COMMIT`);
           version = upgradedVersion;
         } catch {

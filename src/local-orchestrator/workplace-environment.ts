@@ -83,13 +83,35 @@ export function createWorkplaceEnvironment({
     if (!profile || buildSignal.aborted)
       throw new WorkplaceEnvironmentError("environment-unavailable");
     try {
-      const { tree, status } = await inspectEnvironment(target, profile, store);
+      const config = environmentBuildConfig(target, host);
+      const { tree, status, plan } = await inspectEnvironment(
+        target,
+        profile,
+        store,
+        config.environment,
+      );
       if (status.state === "current")
         throw new WorkplaceEnvironmentError("environment-current");
-      const config = environmentBuildConfig(target, host);
-      const destinations = provisionerPolicy(
-        config.environment?.allow ?? [],
-      ).allow.map(({ hostname, port }) => `${hostname}:${port}`);
+      const allow = config.environment?.allow ?? [];
+      const hosts = (policy: ReturnType<typeof provisionerPolicy>) =>
+        policy.allow.map(({ hostname, port }) => `${hostname}:${port}`);
+      const policies = [
+        ...(plan.bun
+          ? [
+              {
+                key: plan.bun.key,
+                destinations: hosts(provisionerPolicy(allow)),
+              },
+            ]
+          : []),
+        ...plan.layers.map(({ layer, identity }) => ({
+          key: identity.key,
+          destinations: hosts(provisionerPolicy(allow, layer)),
+        })),
+      ];
+      const destinations = [
+        ...new Set(policies.flatMap((policy) => policy.destinations)),
+      ];
       const responsibilityNotice = (await environmentResponsibilityShown(store))
         ? null
         : environmentResponsibilityNotice;
@@ -103,7 +125,7 @@ export function createWorkplaceEnvironment({
             generation,
             tree.commit,
             key,
-            destinations,
+            policies,
             responsibilityNotice,
           ]),
         )

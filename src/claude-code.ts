@@ -1,4 +1,5 @@
 import {
+  CLAUDE_ENVIRONMENT_SETUP,
   isSafeCredentialVariable,
   permitsProviderHeader,
   type SandboxCommand,
@@ -430,6 +431,8 @@ function secretFileLaunch(
           /bin/busybox su -p -s /bin/sh -c "IFS= read -r -d \"\" secret && test -n \"\$secret\" || exit 1
           export ${variable}=\"\$secret\"
           unset secret
+          export PATH=\"\${AGENT_BOOTSTRAP_CLAUDE_PATH:-\$PATH}\"
+          unset AGENT_BOOTSTRAP_CLAUDE_PATH
           exec \"\$@\" </dev/null" -- agent tool-secret "$@" 2>/tmp/claude-err`;
   // Feed the privilege drop through a private pipe. Only the final tool
   // exec receives the variable in its initial process environment and writes
@@ -599,10 +602,23 @@ $(cat /review/review-notes.txt)"
   const baseUrl = placeholderCleanup ? '"$tool_base_url"' : `'${task.baseUrl}'`;
   const path = "/usr/bin:/bin:/usr/sbin:/sbin";
   const guestPath = task.environment
-    ? `"${path}\${AGENT_BOOTSTRAP_ENV_PATH:+:/usr/local/bin:$AGENT_BOOTSTRAP_ENV_PATH}"`
+    ? `"/usr/local/bin:\${AGENT_BOOTSTRAP_TOOL_PATH:+$AGENT_BOOTSTRAP_TOOL_PATH:}${path}\${AGENT_BOOTSTRAP_ENV_PATH:+:$AGENT_BOOTSTRAP_ENV_PATH}"`
     : path;
+  const guestSetup = claudeCodeGuestSetup(
+    credential?.variable,
+    guest,
+    secretFile,
+  );
+  // The secret-file Worker passes the fixed bootstrap after its other
+  // arguments so the launcher and bootstrap fit within the per-argument limit.
+  const bootstrap = placeholderCleanup
+    ? `    /bin/sh -ec "${task.baseUrl ? "$4" : "$3"}"\n`
+    : guestSetup;
+  // Bootstrap and secret delivery use the system PATH. The tool PATH starts
+  // at the CLI, after the privilege drop in secret-file mode.
   const script = `
-${claudeCodeGuestSetup(credential?.variable, guest, secretFile)}    test ! -e /root/.claude
+${task.environment ? `    export PATH=${path}\n` : ""}
+${bootstrap}    test ! -e /root/.claude
 ${
   secretFile
     ? secretFileSetup(cwd, worker)
@@ -613,6 +629,15 @@ ${
     test -d "$claude_config"
 `
 }
+    ${
+      worker && task.environment
+        ? `if test -f ${CLAUDE_ENVIRONMENT_SETUP}; then
+      test ! -L ${CLAUDE_ENVIRONMENT_SETUP}
+      /bin/sh ${CLAUDE_ENVIRONMENT_SETUP} "$claude_home"
+      rm -f ${CLAUDE_ENVIRONMENT_SETUP}
+    fi`
+        : ""
+    }
     cd ${cwd}
     ${
       worker && task.commitMessageRequired
@@ -631,7 +656,8 @@ ${
       set -- --tools '${tools.tools.join(",")}'
     fi
     claude_status=0
-    env -i PATH=${guestPath} HOME="$claude_home" \\
+    env -i PATH=${secretFile ? path : guestPath} HOME="$claude_home" \\
+      ${secretFile && task.environment ? `AGENT_BOOTSTRAP_CLAUDE_PATH=${guestPath}` : ""} \\
       ${secretFile ? `TMPDIR="$claude_tmp" ${secretGitEnv}` : ""} \\
       CLAUDE_CONFIG_DIR="$claude_config" ENABLE_TOOL_SEARCH=false \\
       ${credential ? `${credential.variable}="$${credential.variable}"` : ""} \\
@@ -664,9 +690,9 @@ ${
       script,
       "claude-code",
       task.prompt,
-      // Keep the cleanup functions and optional endpoint within the argv limit.
       ...(placeholderCleanup ? [secretFilePlaceholderCleanup(cwd)] : []),
       ...(placeholderCleanup && task.baseUrl ? [task.baseUrl] : []),
+      ...(placeholderCleanup ? [guestSetup] : []),
     ],
     timeoutMs: task.timeoutMs,
     ...(secretFile ? { claudeSecretVariable: auth.variable } : {}),

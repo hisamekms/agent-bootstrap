@@ -4,6 +4,7 @@ import {
   type RemoteInfo,
   type Socket as DgramSocket,
 } from "node:dgram";
+import { NODATA, NOTFOUND } from "node:dns";
 import { Resolver } from "node:dns/promises";
 import {
   connect as netConnect,
@@ -1013,6 +1014,7 @@ export class EgressGateway {
         qname,
         qtype: question.qtype,
         policyId: policy.policyId,
+        responseCode: response.code,
         ...(decision.decision === "allow"
           ? {
               decision: decision.decision,
@@ -1070,15 +1072,13 @@ export class EgressGateway {
     const qtype = question.qtype;
     if (qtype !== 1 && qtype !== 28) return { code: "REFUSED" };
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      if (local === undefined) timer = setTimeout(reject, DNS_TIMEOUT_MS);
+    });
     try {
       const records =
         local?.map((address) => ({ address, ttl: MAX_ANSWER_TTL })) ??
-        (await Promise.race([
-          this.#resolver(hostname, qtype),
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(reject, DNS_TIMEOUT_MS);
-          }),
-        ]));
+        (await Promise.race([this.#resolver(hostname, qtype), deadline]));
       const headerBytes = encodeDnsResponse(question, {
         code: "NOERROR",
         addresses: [],
@@ -1104,7 +1104,32 @@ export class EgressGateway {
         ttl = Math.min(ttl, record.ttl);
       }
       return { code: "NOERROR", addresses: [...addresses], ttl };
-    } catch {
+    } catch (error) {
+      // The resolver reports negative DNS replies as errors, even for NOERROR/NODATA.
+      if (error instanceof Error && "code" in error) {
+        if (error.code === NODATA)
+          return { code: "NOERROR", addresses: [], ttl: 0 };
+        // The resolver can report a missing record type as NOTFOUND. Probe the
+        // other family within the original deadline to recognize single-family names.
+        if (error.code === NOTFOUND) {
+          const other = qtype === 1 ? 28 : 1;
+          try {
+            const records = await Promise.race([
+              this.#resolver(hostname, other),
+              deadline,
+            ]);
+            return records.length > 0
+              ? { code: "NOERROR", addresses: [], ttl: 0 }
+              : { code: "NXDOMAIN" };
+          } catch (otherError) {
+            if (otherError instanceof Error && "code" in otherError) {
+              if (otherError.code === NOTFOUND) return { code: "NXDOMAIN" };
+              if (otherError.code === NODATA)
+                return { code: "NOERROR", addresses: [], ttl: 0 };
+            }
+          }
+        }
+      }
       return { code: "SERVFAIL" };
     } finally {
       clearTimeout(timer);
