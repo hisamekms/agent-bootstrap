@@ -78,6 +78,7 @@ export function projectInbox(
   { includeResolved = false, now = Date.now(), limit = inboxLimit } = {},
 ): InboxItem[] {
   const command = `agent-bootstrap --target ${shellWord(target)}`;
+  const workplace = `agent-bootstrap workplace --target ${shellWord(target)}`;
   const rows = store.inboxRows(
     includeResolved,
     new Date(now - week).toISOString(),
@@ -100,6 +101,7 @@ export function projectInbox(
     const task = taskRef ?? taskId?.slice(0, 8);
     let title: string;
     let next: string;
+    let needsWorkplace = false;
     let weight: InboxItem["weight"] = "action";
     switch (kind) {
       case "goal-registration":
@@ -117,6 +119,13 @@ export function projectInbox(
         title = row.resolved
           ? `${gate} proposal ${proposalId?.slice(0, 8)} closed`
           : `${gate} approval waiting for ${task ? `Task ${task}` : `proposal ${proposalId?.slice(0, 8)}`}`;
+        needsWorkplace =
+          kind === "integration" &&
+          !row.resolved &&
+          !!proposalId &&
+          Boolean(
+            store.getProposalDetails(proposalId)?.humanReviewPaths?.length,
+          );
         next =
           kind === "host-check" && !row.resolved
             ? "Host-check approval requires a detail view. The operator UI can reject this proposal."
@@ -155,7 +164,7 @@ export function projectInbox(
       weight,
       title,
       at,
-      next: `${command} ${next}`,
+      next: needsWorkplace ? workplace : `${command} ${next}`,
       subject: {
         ...(goalId && { goalId }),
         ...(taskId && { taskId }),
@@ -193,7 +202,8 @@ export function projectInbox(
     .flatMap(({ id, ref, title, number, autoMerge, at }): InboxItem[] => {
       const record = store.goalPublishRecord(id);
       const failure = publishFailure(record);
-      const actions = store.goalPrActions(id);
+      const paths = store.goalReviewPathsIfAvailable(id);
+      const actions = store.goalPrActions(id, paths);
       if (!failure && Object.keys(actions).length === 0) return [];
       const waiting = !failure && autoMerge !== "off";
       const checks = record?.pr?.checks ?? "unknown";
@@ -218,7 +228,10 @@ export function projectInbox(
           state: "open",
           subject: { goalId: id, ref, goalRef: ref },
           title: escapeTerminalControls(title),
-          next: `${command} ${next}`,
+          next:
+            (paths === null || paths.length > 0) && !failure && !waiting
+              ? workplace
+              : `${command} ${next}`,
           at,
         },
       ];

@@ -1,3 +1,4 @@
+import { humanReviewDigest } from "./human-review-paths.ts";
 import { hostCheckExposure } from "./host-checks.ts";
 import {
   publishFailure,
@@ -138,14 +139,16 @@ export function operatorInbox(store: OrchestratorStore, items: InboxItem[]) {
     if (item.kind === "pr-merge" || item.kind === "pr-auto-merge") {
       const goal = item.subject.goalId && store.getGoal(item.subject.goalId);
       const record = goal ? store.goalPublishRecord(goal.id) : null;
-      if (goal && record?.pr?.state === "open")
+      if (goal && record?.pr?.state === "open") {
+        const paths = store.goalReviewPathsIfAvailable(goal.id, record.pr);
         return {
           ...item,
           pullRequest: {
-            publish: goalPublishView(store, goal),
-            actions: store.goalPrActions(goal.id),
+            publish: goalPublishView(store, goal, paths),
+            actions: store.goalPrActions(goal.id, paths),
           },
         };
+      }
     }
     const id = item.subject.proposalId;
     if (!id || item.weight !== "action" || item.state === "resolved")
@@ -173,6 +176,9 @@ export function operatorInbox(store: OrchestratorStore, items: InboxItem[]) {
         kind: proposal.kind,
         digest: proposal.digest,
         title: title === undefined ? null : escapeTerminalControls(title),
+        ...(proposal.humanReviewPaths?.length && {
+          humanReviewRequired: true as const,
+        }),
         agentGates: GATES.filter((gate) => policies?.[gate] === "agent"),
         approve,
         ...(proposal.kind === "host-check" && {
@@ -484,11 +490,24 @@ export async function screenOperatorProposal(
     const { notes } = proposal.content.review;
     const findings =
       notes === undefined ? null : screen("findings", notes, true);
+    const protectedPaths = proposal.humanReviewPaths?.length
+      ? [
+          ...new Set([
+            ...proposal.humanReviewPaths,
+            ...(proposal.content.symlinks ?? []),
+          ]),
+        ]
+      : undefined;
     return screenedDisplay({
       ...common,
       kind: proposal.kind,
       diffStat,
       changedPaths,
+      ...(protectedPaths && {
+        humanReviewPaths: proposal.humanReviewPaths,
+        protectedPaths,
+        protectedDigest: humanReviewDigest(protectedPaths),
+      }),
       changedFiles:
         proposal.diffSize?.changedFiles ?? proposal.content.changedPaths.length,
       changedLines: proposal.diffSize?.changedLines ?? null,
@@ -670,14 +689,27 @@ export function operatorGoalTurn(
   return { owner: "idle", reason: { kind: "idle" } } as const;
 }
 
-function goalPublishView(store: OrchestratorStore, goal: Goal) {
-  return publishView(
+function goalPublishView(
+  store: OrchestratorStore,
+  goal: Goal,
+  humanReviewPaths: readonly string[] | null = [],
+) {
+  const view = publishView(
     store.goalPublishConfig,
     remoteGoalBranch(goal),
     store.goalPublishRecord(goal.id),
     store.goalAutoMerge(goal.id),
     store.goalIntegrationHead(goal.id) ?? goal.baseCommit,
   );
+  if (humanReviewPaths === null)
+    return {
+      ...view,
+      autoMerge: "off" as const,
+      humanReviewDiffUnavailable: true as const,
+    };
+  return humanReviewPaths.length
+    ? { ...view, autoMerge: "off" as const, humanReviewPaths }
+    : view;
 }
 
 function goalSummary(
@@ -805,6 +837,7 @@ export function operatorGoal(store: OrchestratorStore, key: string) {
   const expectedHead = store.goalIntegrationHead(id) ?? goal.baseCommit;
   const mergeCompletion = store.goalMergeCompletion(id);
   const pr = store.goalPublishRecord(id)?.pr;
+  const paths = store.goalReviewPathsIfAvailable(id, pr);
   const canPublish =
     summary.publish.enabled &&
     goal.status !== "cancelled" &&
@@ -816,9 +849,10 @@ export function operatorGoal(store: OrchestratorStore, key: string) {
     store.goalIsPublishReady(id);
   return {
     ...summary,
+    publish: goalPublishView(store, goal, paths),
     ...(canPublish && expectedHead && { publishPreview: { expectedHead } }),
     ...(pr && { prState: pr.state }),
-    ...(pr?.state === "open" && { prActions: store.goalPrActions(id) }),
+    ...(pr?.state === "open" && { prActions: store.goalPrActions(id, paths) }),
     ...(mergeCompletion && { mergeCompletion }),
     description,
     acceptance,

@@ -1,4 +1,5 @@
 import type {
+  MergeMethod,
   PublishConfig,
   PublishDestination,
   PublishFailure,
@@ -9,6 +10,7 @@ import type { GoalPrActionFailure, GoalPublishView } from "./protocol.ts";
 export type PublishEventKind =
   | "publish.authorized"
   | "publish.pushed"
+  | "publish.base-fetch"
   | "publish.pr-opened"
   | "publish.pr-merged"
   | "publish.pr-closed"
@@ -23,6 +25,13 @@ export interface PublishAuthorization {
   requireFinished: boolean;
   autoMergeRevision?: number | undefined;
   prNumber?: number;
+  reviewPr?: PublishPullRequest;
+  armAutoMerge?: true;
+  mergeConfirmation?: {
+    origin: "cli" | "operator-ui";
+    token: string;
+    method: MergeMethod;
+  };
 }
 
 export type PublishMutation =
@@ -44,6 +53,7 @@ export interface GoalPublishRecord {
   pushedHead?: string;
   pendingMutation?: PublishMutation | undefined;
   pr?: PublishPullRequest;
+  reviewBaseUnavailable?: true | undefined;
   lastCheckedAt?: string;
   prOpenedAt?: string;
   prActionOutcome?: "unknown" | undefined;

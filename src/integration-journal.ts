@@ -27,7 +27,8 @@ const fields = {
   review: /^(pass|revise|concern)$/,
   cleanup: /^(complete|unknown)$/,
   decision: /^(approve|reject)$/,
-  reason: /^(worker|no-approval|stale-base|evidence|verification)$/,
+  reason:
+    /^(worker|no-approval|stale-base|evidence|verification|human-review-required)$/,
   round: /^[1-9][0-9]?$/,
   from: /^[a-f0-9]{64}$/,
   notes: /^[a-f0-9]{64}$/,
@@ -91,6 +92,10 @@ type EventDetails = {
     readonly approvalId?: string;
     readonly answererKind?: "human" | "agent";
     readonly delegated?: boolean;
+    readonly humanReview?: {
+      readonly reason: "human-review-paths";
+      readonly pathsDigest: string;
+    };
   };
 };
 type Event = {
@@ -174,6 +179,24 @@ function decode(value: unknown): IntegrationEvent {
     kind === "human.decided" && Object.hasOwn(data, "answererKind");
   const hasDelegated =
     kind === "human.decided" && Object.hasOwn(data, "delegated");
+  const hasHumanReview =
+    kind === "human.decided" && Object.hasOwn(data, "humanReview");
+  if (hasHumanReview) {
+    const review = data.humanReview as Partial<
+      EventDetails["human.decided"]["humanReview"]
+    >;
+    if (
+      !review ||
+      Object.keys(review).length !== 2 ||
+      review.reason !== "human-review-paths" ||
+      typeof review.pathsDigest !== "string" ||
+      !fields.digest.test(review.pathsDigest) ||
+      data.decision !== "approve" ||
+      data.answererKind !== "human" ||
+      data.delegated !== false
+    )
+      throw new Error("Invalid integration event fields");
+  }
   if (
     (hasApprovalId &&
       (typeof data.approvalId !== "string" ||
@@ -215,6 +238,7 @@ function decode(value: unknown): IntegrationEvent {
     hasApprovalId,
     hasAnswererKind,
     hasDelegated,
+    hasHumanReview,
   ].filter(Boolean).length;
   if (
     hasProtectedCount &&
@@ -272,6 +296,13 @@ export class IntegrationJournal {
     this.#journal = new PrivateJournal(root, id, decode, eventLimit);
     this.#root = root;
     this.id = id;
+  }
+
+  async saveHumanReviewPaths(paths: readonly string[]) {
+    return {
+      reason: "human-review-paths" as const,
+      pathsDigest: await this.saveNote(JSON.stringify(paths), 64 * 1024 * 1024),
+    };
   }
 
   /** Store review notes as a private, content-addressed file. */

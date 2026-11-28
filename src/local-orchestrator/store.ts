@@ -1,4 +1,10 @@
 import {
+  humanReviewDiffUnavailable,
+  humanReviewDigest,
+  humanReviewReason,
+  type HumanReviewReader,
+} from "./human-review-paths.ts";
+import {
   validateHostCheckContent,
   type HostCheckContent,
 } from "./host-checks.ts";
@@ -7,6 +13,7 @@ import {
   autoMergeMethods,
   type AutoMerge,
   type PublishConfig,
+  type PublishPullRequest,
 } from "../publish/port.ts";
 import type {
   GoalPublishRecord,
@@ -143,6 +150,8 @@ export type StoreErrorCode =
   | "task-retry-limit"
   | "task-retry-changed"
   | "approval-forbidden"
+  | "human-review-required"
+  | "human-review-diff-unavailable"
   | "goal-inactive"
   | "goal-head-unavailable"
   | "goal-busy"
@@ -729,11 +738,16 @@ type ProposalAnswer = {
   answerer: Answerer;
   reasons?: readonly string[];
   takeover?: true;
+  acknowledgeProtected?: string;
   integrateOnPass?: { acknowledgeProtected: readonly string[] };
 };
 type ExpectedDecisionRule = {
   ruleId: string | undefined;
   ruleName: string | undefined;
+};
+type HumanReviewTarget = Pick<IntegrationContent, "goalId" | "candidate"> & {
+  base?: string;
+  remoteBase?: string | null;
 };
 
 export class OrchestratorStore {
@@ -742,6 +756,8 @@ export class OrchestratorStore {
   #closed = false;
   #writeFailed = false;
   #changingGoalBranch = false;
+  #readHumanReviewPaths?: HumanReviewReader;
+  #reviewSnapshot: Map<string, readonly string[] | null> | undefined;
   #publishConfig: PublishConfig = publishDefaults;
 
   private constructor(db: Connection, readLocalMain: LocalMainReader) {
@@ -962,6 +978,13 @@ export class OrchestratorStore {
     }
   }
 
+  #writeWithReview<T>(
+    targets: readonly HumanReviewTarget[],
+    write: (at: string) => T,
+  ): T {
+    return this.#withHumanReview(targets, () => this.#write(write));
+  }
+
   #run(sql: string, ...values: Binding[]): void {
     if (this.#db.query(sql).run(...values).changes !== 1) throw new Error();
   }
@@ -994,6 +1017,29 @@ export class OrchestratorStore {
       ),
     );
     return id;
+  }
+
+  #humanReviewEvidence(
+    at: string,
+    kind: "proposal" | "goal",
+    id: string,
+    paths: readonly string[],
+  ) {
+    const json = JSON.stringify(paths);
+    if (Buffer.byteLength(json) <= 512) return { humanReviewPaths: paths };
+    // Keep the existing event size limit, even for long paths or a large diff.
+    const humanReviewEvidence = randomUUID();
+    for (let offset = 0; offset < json.length;) {
+      let end = Math.min(offset + 512, json.length);
+      const last = json.charCodeAt(end - 1);
+      if (last >= 0xd800 && last <= 0xdbff) end--;
+      this.#event(at, "human-review.paths", kind, id, {
+        humanReviewEvidence,
+        chunk: json.slice(offset, end),
+      });
+      offset = end;
+    }
+    return { humanReviewEvidence };
   }
 
   recordApiCall(
@@ -1689,6 +1735,7 @@ export class OrchestratorStore {
       "reasons",
       "takeover",
       "integrateOnPass",
+      "acknowledgeProtected",
     ]);
     if (typeof input.digest !== "string") throw new ContractError();
     const decision = oneOf(input.decision, ["approve", "reject"]);
@@ -1725,8 +1772,20 @@ export class OrchestratorStore {
         throw new ContractError();
       acknowledgeProtected = paths;
     }
+    const integrationAcknowledgement = input.acknowledgeProtected;
+    if (
+      integrationAcknowledgement !== undefined &&
+      (decision !== "approve" ||
+        typeof integrationAcknowledgement !== "string" ||
+        !digestPattern.test(integrationAcknowledgement))
+    )
+      throw new ContractError();
     const reasonsJson = reasons === undefined ? null : canonicalJson(reasons);
-    return this.#write((at) => {
+    const targets = this.#proposalReviewTargets(
+      id,
+      acknowledgeProtected !== undefined,
+    );
+    return this.#writeWithReview(targets, (at) => {
       const row = required(this.#proposal(id));
       if (row.digest !== input.digest)
         throw new OrchestratorStoreError("stale-digest");
@@ -1740,7 +1799,7 @@ export class OrchestratorStore {
           ? goalRecord(required(this.#goal(proposal.content.goalId)))
           : undefined;
       const { gate, policy, source, loosening, ...details } =
-        this.#proposalGate(proposal);
+        this.#proposalGate(proposal, "authorization");
       if (
         expectedRule &&
         (details.ruleId !== expectedRule.ruleId ||
@@ -1777,6 +1836,8 @@ export class OrchestratorStore {
         )
           throw new OrchestratorStoreError("stale-digest");
         if (acknowledgeProtected !== undefined) {
+          if (this.#reviewPathsForHead(proposal.content).length)
+            throw new OrchestratorStoreError("human-review-required");
           this.#assertGoalPrAllowsChanges(task.goalId);
           this.#checkHostCheckIntegrationAnswer(
             proposal.content,
@@ -1795,6 +1856,26 @@ export class OrchestratorStore {
         if (decision === "approve")
           this.#assertGoalPrAllowsChanges(integration.goalId);
         this.#checkIntegrationTask(integration, id);
+      }
+      const reviewPaths = details.humanReviewPaths;
+      if (reviewPaths?.length) {
+        if (
+          answerer.kind !== "human" ||
+          answerer.channel !== "operator-ui" ||
+          answerer.delegate !== undefined ||
+          takeover !== undefined
+        )
+          throw new OrchestratorStoreError("approval-forbidden");
+        if (
+          decision === "approve" &&
+          integrationAcknowledgement !==
+            humanReviewDigest([
+              ...new Set([...reviewPaths, ...(integration?.symlinks ?? [])]),
+            ])
+        )
+          throw new OrchestratorStoreError("approval-forbidden");
+      } else if (integrationAcknowledgement !== undefined) {
+        throw new OrchestratorStoreError("approval-forbidden");
       }
       const task = proposal.kind === "task" ? proposal.content : undefined;
       const origin = proposal.source;
@@ -1886,6 +1967,7 @@ export class OrchestratorStore {
           ? Number(acknowledgeProtected !== undefined)
           : null,
       );
+      const { humanReviewPaths: _paths, ...decisionPolicy } = setting;
       const correlation = {
         ...(origin.kind === "actor" && origin.sessionId !== undefined
           ? { sessionId: origin.sessionId }
@@ -1905,7 +1987,11 @@ export class OrchestratorStore {
           approvalId,
           digest: row.digest,
           gate,
-          ...setting,
+          ...decisionPolicy,
+          ...(reviewPaths?.length && {
+            reason: humanReviewReason,
+            ...this.#humanReviewEvidence(at, "proposal", id, reviewPaths),
+          }),
           decision,
           answererKind: answerer.kind,
           ...(takeover === true && { takeover }),
@@ -2022,7 +2108,11 @@ export class OrchestratorStore {
         },
         correlation,
       );
-      return freeze({ status, goalId, ref: required(this.#goal(goalId)).ref });
+      return freeze({
+        status,
+        goalId,
+        ref: required(this.#goal(goalId)).ref,
+      });
     });
   }
 
@@ -2196,10 +2286,21 @@ export class OrchestratorStore {
     if (
       content.verified !== true ||
       content.symlinks === undefined ||
-      content.symlinks.some((path) => !paths.includes(path)) ||
-      acknowledgeProtected.length !== paths.length ||
-      new Set(acknowledgeProtected).size !== paths.length ||
-      acknowledgeProtected.some((path) => !paths.includes(path))
+      content.symlinks.some((path) => !paths.includes(path))
+    )
+      throw new OrchestratorStoreError("approval-forbidden");
+    this.#assertProtectedAcknowledgement(paths, acknowledgeProtected);
+  }
+
+  #assertProtectedAcknowledgement(
+    paths: readonly string[],
+    acknowledgement: readonly string[],
+  ) {
+    const covered = new Set(acknowledgement);
+    if (
+      acknowledgement.length !== paths.length ||
+      covered.size !== paths.length ||
+      paths.some((path) => !covered.has(path))
     )
       throw new OrchestratorStoreError("approval-forbidden");
   }
@@ -2533,7 +2634,7 @@ export class OrchestratorStore {
       if (diffSize.changedLines !== null)
         integer(diffSize.changedLines, 0, Number.MAX_SAFE_INTEGER);
     }
-    return this.#write((at) => {
+    return this.#writeWithReview([input], (at) => {
       const task = taskRecord(required(this.#task(input.taskId)));
       const content = { ...input, taskId: task.id };
       this.#checkReviewedCandidate(task, content, executionId);
@@ -2553,8 +2654,9 @@ export class OrchestratorStore {
       const {
         gate,
         loosening: _loosening,
+        humanReviewPaths,
         ...policy
-      } = this.#proposalGate(proposalRecord(row));
+      } = this.#proposalGate(proposalRecord(row), "authorization");
       this.#event(
         at,
         "proposal.created",
@@ -2564,6 +2666,15 @@ export class OrchestratorStore {
           kind: "integration",
           gate,
           ...policy,
+          ...(humanReviewPaths?.length && {
+            reason: humanReviewReason,
+            ...this.#humanReviewEvidence(
+              at,
+              "proposal",
+              row.id,
+              humanReviewPaths,
+            ),
+          }),
           digest: row.digest,
           taskId: task.id,
           goalId: task.goalId,
@@ -2639,6 +2750,26 @@ export class OrchestratorStore {
     this.#assertGoalPrAllowsChanges(proposal.content.goalId);
     this.#checkIntegrationTask(proposal.content, proposal.id);
     this.assertGoalScheduling(proposal.content.goalId);
+    const { approval, answerer, humanReviewPaths } =
+      this.#integrationApproval(proposal);
+    const task = taskRecord(required(this.#task(proposal.content.taskId)));
+    if (!this.#ownsGoalBranch(task.goalId))
+      throw new OrchestratorStoreError("context-mismatch");
+    return {
+      proposal,
+      task,
+      approvalId: approval.id,
+      answerer,
+      humanReviewPaths,
+    };
+  }
+
+  #integrationApproval(
+    proposal: Extract<
+      ReturnType<typeof proposalRecord>,
+      { kind: "integration" }
+    >,
+  ) {
     const approval = this.#db
       .query<{
         id: string;
@@ -2648,10 +2779,11 @@ export class OrchestratorStore {
         policy: ApprovalPolicy["policy"];
         decision: Decision;
         gate: Gate;
+        detailsJson: string | null;
       }>(
-        "SELECT id, digest, answerer_json AS answererJson, answerer_kind AS answererKind, policy, decision, gate FROM approvals WHERE proposal_id = ?",
+        "SELECT id, digest, policy_details_json AS detailsJson, answerer_json AS answererJson, answerer_kind AS answererKind, policy, decision, gate FROM approvals WHERE proposal_id = ?",
       )
-      .get(id);
+      .get(proposal.id);
     if (
       approval?.decision !== "approve" ||
       approval.gate !== "integration" ||
@@ -2668,20 +2800,61 @@ export class OrchestratorStore {
             .humanAnswerRequired))
     )
       throw new OrchestratorStoreError("approval-forbidden");
-    const task = taskRecord(required(this.#task(proposal.content.taskId)));
-    if (!this.#ownsGoalBranch(task.goalId))
-      throw new OrchestratorStoreError("context-mismatch");
-    return { proposal, task, approvalId: approval.id, answerer };
+    const humanReviewPaths = this.#proposalHumanReviewPaths(proposal, true);
+    if (humanReviewPaths.length) {
+      if (
+        answerer.kind !== "human" ||
+        answerer.channel !== "operator-ui" ||
+        answerer.delegate !== undefined
+      )
+        throw new OrchestratorStoreError("human-review-required");
+      const approvedPaths = approval.detailsJson
+        ? (JSON.parse(approval.detailsJson) as EffectivePolicy).humanReviewPaths
+        : undefined;
+      const covered = new Set(approvedPaths);
+      if (humanReviewPaths.some((path) => !covered.has(path)))
+        throw new OrchestratorStoreError("human-review-required");
+    }
+    return { approval, answerer, humanReviewPaths };
+  }
+
+  assertIntegrationAuthorization(id: string, approvalId: string) {
+    this.#read(() =>
+      this.#withHumanReview(this.#proposalReviewTargets(id), () =>
+        this.#db
+          .transaction(() => {
+            const proposal = proposalRecord(required(this.#proposal(id)));
+            if (
+              proposal.kind !== "integration" ||
+              proposal.status !== "approved"
+            )
+              throw new OrchestratorStoreError("invalid-transition");
+            const task = required(this.#task(proposal.content.taskId));
+            if (
+              task.status !== "running" ||
+              this.#integrationProgress(task.id)?.proposalId !== id
+            )
+              throw new OrchestratorStoreError("invalid-transition");
+            this.#activeGoal(task.goalId);
+            this.#assertGoalPrAllowsChanges(task.goalId);
+            if (this.#integrationApproval(proposal).approval.id !== approvalId)
+              throw new OrchestratorStoreError("stale-digest");
+          })
+          .deferred(),
+      ),
+    );
   }
 
   approvedIntegration(id: string) {
     return this.#read(() =>
-      this.#db.transaction(() => this.#approvedIntegration(id)).deferred(),
+      this.#withHumanReview(this.#proposalReviewTargets(id), () =>
+        this.#db.transaction(() => this.#approvedIntegration(id)).deferred(),
+      ),
     );
   }
 
   requireHostCheckForIntegration(id: string) {
-    this.#write((at) => {
+    this.#writeWithReview(this.#proposalReviewTargets(id), (at) => {
       const { proposal } = this.#approvedIntegration(id);
       const task = required(this.#task(proposal.content.taskId));
       const reason = "host-check-required";
@@ -2698,7 +2871,7 @@ export class OrchestratorStore {
   }
 
   beginIntegration(id: string, digest: string, approvalId: string) {
-    this.#write((at) => {
+    this.#writeWithReview(this.#proposalReviewTargets(id), (at) => {
       const current = this.#approvedIntegration(id);
       if (
         current.proposal.digest !== digest ||
@@ -2818,6 +2991,9 @@ export class OrchestratorStore {
       head: candidate,
       ...(reconciled && { reconciled }),
     });
+    this.#disarmGoalAutoMerge(content.goalId, at, () =>
+      this.#reviewPathsForHead(content),
+    );
   }
 
   finishIntegration(
@@ -2826,7 +3002,13 @@ export class OrchestratorStore {
     code: string,
     resolveLockConflict = false,
   ) {
-    this.#write((at) => {
+    const targets =
+      outcome === "completed"
+        ? this.#proposalReviewTargets(id).filter(
+            ({ goalId }) => this.goalAutoMerge(goalId).method !== "off",
+          )
+        : [];
+    this.#writeWithReview(targets, (at) => {
       const proposal = proposalRecord(required(this.#proposal(id)));
       if (proposal.kind !== "integration" || proposal.status !== "approved")
         throw new OrchestratorStoreError("invalid-transition");
@@ -2886,6 +3068,170 @@ export class OrchestratorStore {
     );
   }
 
+  configureHumanReview(reader: HumanReviewReader) {
+    this.#readHumanReviewPaths = reader;
+  }
+
+  get goalBaseReviewEnabled() {
+    return (
+      this.#readHumanReviewPaths?.enabled?.() ??
+      this.#readHumanReviewPaths !== undefined
+    );
+  }
+
+  #humanReviewKey({ goalId, candidate, base, remoteBase }: HumanReviewTarget) {
+    const goal = required(this.#goal(goalId));
+    const goalBase =
+      goal.baseCommit ?? this.goalIntegrationBase(goal.id) ?? base ?? null;
+    return {
+      args: [goalBase, candidate, remoteBase] as const,
+      key: JSON.stringify([
+        goalBase,
+        candidate,
+        remoteBase === undefined ? "local" : remoteBase,
+      ]),
+    };
+  }
+
+  #withHumanReview<T>(targets: readonly HumanReviewTarget[], run: () => T): T {
+    if (!this.#readHumanReviewPaths || this.#reviewSnapshot) return run();
+    const snapshot = new Map<string, readonly string[] | null>();
+    for (const target of targets) {
+      const { args, key } = this.#humanReviewKey(target);
+      try {
+        snapshot.set(key, this.#readHumanReviewPaths(...args));
+      } catch {
+        snapshot.set(key, null);
+      }
+    }
+    // Authorization inside the transaction uses only the prepared commit pair.
+    this.#reviewSnapshot = snapshot;
+    try {
+      return run();
+    } finally {
+      this.#reviewSnapshot = undefined;
+    }
+  }
+
+  #proposalReviewTargets(id: string, includeHostCheck = false) {
+    if (!this.#readHumanReviewPaths) return [];
+    const row = this.#proposal(id);
+    if (!row) return [];
+    const proposal = proposalRecord(row);
+    return proposal.kind === "integration" ||
+      (includeHostCheck && proposal.kind === "host-check")
+      ? [proposal.content]
+      : [];
+  }
+
+  #reviewPathsForHead(
+    target: HumanReviewTarget,
+    mode: "read" | "authorization" = "authorization",
+  ) {
+    if (!this.#readHumanReviewPaths) return [];
+    const { args, key } = this.#humanReviewKey(target);
+    try {
+      const prepared = this.#reviewSnapshot?.get(key);
+      const paths =
+        this.#reviewSnapshot &&
+        (mode === "authorization" || prepared !== undefined)
+          ? prepared
+          : this.#readHumanReviewPaths(...args);
+      if (paths) return paths;
+    } catch {
+      throw new OrchestratorStoreError(humanReviewDiffUnavailable);
+    }
+    throw new OrchestratorStoreError(humanReviewDiffUnavailable);
+  }
+
+  goalHumanReviewPaths(id: string) {
+    const goalId = this.#goalId(identifier(id));
+    const candidate = this.goalIntegrationHead(goalId);
+    return candidate
+      ? this.#reviewPathsForHead({ goalId, candidate }, "read")
+      : [];
+  }
+
+  #prReviewTarget(goalId: string, pr?: PublishPullRequest) {
+    if (pr?.state === "open")
+      return { goalId, candidate: pr.head, remoteBase: pr.baseHead ?? null };
+    const candidate = this.goalIntegrationHead(goalId);
+    if (candidate) return { goalId, candidate };
+  }
+
+  goalPrHumanReviewPaths(id: string, pr?: PublishPullRequest) {
+    return this.#prHumanReviewPaths(id, pr, "authorization");
+  }
+
+  #prHumanReviewPaths(
+    id: string,
+    pr: PublishPullRequest | undefined,
+    mode: "read" | "authorization",
+  ) {
+    const record = this.goalPublishRecord(id);
+    if (pr === undefined) pr = record?.pr;
+    if (
+      pr?.state === "open" &&
+      record?.reviewBaseUnavailable &&
+      record.pr?.number === pr.number &&
+      record.pr.baseHead === pr.baseHead
+    )
+      throw new OrchestratorStoreError(humanReviewDiffUnavailable);
+    const target = this.#prReviewTarget(this.#goalId(identifier(id)), pr);
+    return target ? this.#reviewPathsForHead(target, mode) : [];
+  }
+
+  goalReviewPathsIfAvailable(id: string, pr?: PublishPullRequest) {
+    try {
+      return this.#prHumanReviewPaths(id, pr, "read");
+    } catch (error) {
+      if (
+        error instanceof OrchestratorStoreError &&
+        error.code === humanReviewDiffUnavailable
+      )
+        return null;
+      throw error;
+    }
+  }
+
+  #disarmGoalAutoMerge(
+    id: string,
+    at: string,
+    readPaths: () => readonly string[],
+  ) {
+    if (this.goalAutoMerge(id).method === "off") return;
+    let paths: readonly string[];
+    try {
+      paths = readPaths();
+    } catch {
+      this.#event(at, "goal.auto-merge-set", "goal", id, {
+        autoMerge: "off",
+        reason: humanReviewDiffUnavailable,
+      });
+      return;
+    }
+    if (!paths.length) return;
+    this.#event(at, "goal.auto-merge-set", "goal", id, {
+      autoMerge: "off",
+      reason: humanReviewReason,
+      ...this.#humanReviewEvidence(at, "goal", id, paths),
+    });
+  }
+
+  disarmGoalAutoMergeForReview(
+    id: string,
+    pr = this.goalPublishRecord(id)?.pr,
+  ) {
+    if (this.goalAutoMerge(id).method === "off") return;
+    const target = this.#prReviewTarget(id, pr);
+    if (!target) return;
+    this.#writeWithReview([target], (at) =>
+      this.#disarmGoalAutoMerge(id, at, () =>
+        this.goalPrHumanReviewPaths(id, pr),
+      ),
+    );
+  }
+
   configureGoalPublishing(config: Partial<PublishConfig> | undefined) {
     this.#publishConfig = { ...publishDefaults, ...config };
   }
@@ -2925,7 +3271,10 @@ export class OrchestratorStore {
            ))`,
         )
         .all();
-      const facts = this.goalTurnFacts(awaiting.map(({ id }) => id));
+      const facts = this.#goalTurnFacts(
+        awaiting.map(({ id }) => id),
+        true,
+      );
       for (const goal of awaiting)
         if (!this.#goalPublishReady(goal.status, facts.get(goal.id)!))
           this.#event(at, "publish.awaiting-finish", "goal", goal.id, {});
@@ -3037,10 +3386,20 @@ export class OrchestratorStore {
       !/^[a-f0-9]{64}$/.test(confirm)
     )
       throw new ContractError();
-    return this.#write((at) => {
+    const goalId = this.#goalId(identifier(id));
+    const target =
+      autoMerge === "off"
+        ? undefined
+        : this.#prReviewTarget(goalId, this.goalPublishRecord(goalId)?.pr);
+    return this.#writeWithReview(target ? [target] : [], (at) => {
       const goal = required(this.#goal(identifier(id)));
       const record = this.goalPublishRecord(goal.id);
       const pr = record?.pr;
+      if (
+        autoMerge !== "off" &&
+        this.goalPrHumanReviewPaths(goal.id, pr).length
+      )
+        throw new OrchestratorStoreError("human-review-required");
       if (
         origin === "operator-ui" &&
         !this.goalPublishEnabled &&
@@ -3061,7 +3420,10 @@ export class OrchestratorStore {
     });
   }
 
-  goalPrActions(id: string): GoalPrActions {
+  goalPrActions(
+    id: string,
+    reviewPaths?: readonly string[] | null,
+  ): GoalPrActions {
     const goal = this.getGoal(id);
     const record = this.goalPublishRecord(id);
     const pr = record?.pr;
@@ -3072,7 +3434,10 @@ export class OrchestratorStore {
       record?.prActionOutcome === "unknown"
     )
       return {};
+    if (reviewPaths === undefined)
+      reviewPaths = this.goalReviewPathsIfAvailable(id, pr);
     const autoMerge = this.goalAutoMergeConfirmations(id);
+    const reviewDigest = humanReviewDigest(reviewPaths ?? []);
     const integrationHead = this.goalIntegrationHead(id);
     if (
       pr.head !== record?.pushedHead ||
@@ -3081,15 +3446,16 @@ export class OrchestratorStore {
       return pr.autoMerge !== "off" ? { autoMerge } : {};
     return {
       close: goalPrConfirmation(goal.ref, pr, "close"),
-      ...(integrationHead === pr.head &&
+      ...(reviewPaths &&
+        integrationHead === pr.head &&
         this.goalIsPublishReady(id) && {
           merge: {
-            squash: goalPrConfirmation(goal.ref, pr, "squash"),
-            merge: goalPrConfirmation(goal.ref, pr, "merge"),
-            rebase: goalPrConfirmation(goal.ref, pr, "rebase"),
+            squash: goalPrConfirmation(goal.ref, pr, "squash", reviewDigest),
+            merge: goalPrConfirmation(goal.ref, pr, "merge", reviewDigest),
+            rebase: goalPrConfirmation(goal.ref, pr, "rebase", reviewDigest),
           },
         }),
-      ...(this.goalPublishEnabled || pr.autoMerge !== "off"
+      ...((reviewPaths && this.goalPublishEnabled) || pr.autoMerge !== "off"
         ? { autoMerge }
         : {}),
     };
@@ -3100,7 +3466,7 @@ export class OrchestratorStore {
     if (!goal || goal.status === "cancelled") return false;
     return this.#goalPublishReady(
       goal.status,
-      this.goalTurnFacts([goal.id]).get(goal.id)!,
+      this.#goalTurnFacts([goal.id], true).get(goal.id)!,
     );
   }
 
@@ -3200,10 +3566,18 @@ export class OrchestratorStore {
     id: string,
     kind: PublishEventKind,
     record: GoalPublishRecord | null,
-    detail: object = {},
+    detail: { humanReviewPaths?: readonly string[] } & Record<
+      string,
+      unknown
+    > = {},
     authorization?: PublishAuthorization,
   ) {
-    this.#write((at) => {
+    const reviewPr = authorization?.reviewPr;
+    const target =
+      authorization?.armAutoMerge || authorization?.mergeConfirmation
+        ? this.#prReviewTarget(id, reviewPr ?? this.goalPublishRecord(id)?.pr)
+        : undefined;
+    this.#writeWithReview(target ? [target] : [], (at) => {
       const goal = required(this.#goal(identifier(id)));
       if (record && record.destination.branch !== remoteGoalBranch(goal))
         throw new OrchestratorStoreError("context-mismatch");
@@ -3234,14 +3608,37 @@ export class OrchestratorStore {
           throw new OrchestratorStoreError("export-head-mismatch");
         if (authorization.requireFinished && !this.goalIsPublishReady(id))
           throw new OrchestratorStoreError("invalid-transition");
+        if (reviewPr && (reviewPr.head !== head || reviewPr.state !== "open"))
+          throw new OrchestratorStoreError("export-head-mismatch");
+        if (
+          authorization.armAutoMerge &&
+          this.goalPrHumanReviewPaths(id, reviewPr).length
+        )
+          throw new OrchestratorStoreError("human-review-required");
+        if (authorization.mergeConfirmation) {
+          const { origin, token, method } = authorization.mergeConfirmation;
+          const paths = this.goalPrHumanReviewPaths(id, reviewPr);
+          if (paths.length && origin !== "operator-ui")
+            throw new OrchestratorStoreError("human-review-required");
+          const pr = reviewPr ?? this.goalPublishRecord(id)?.pr;
+          if (
+            !pr ||
+            token !==
+              goalPrConfirmation(goal.ref, pr, method, humanReviewDigest(paths))
+          )
+            throw new OrchestratorStoreError("stale-confirmation");
+        }
         if (
           authorization.autoMergeRevision !== undefined &&
           this.goalAutoMerge(id).revision !== authorization.autoMergeRevision
         )
           throw new OrchestratorStoreError("stale-confirmation");
       }
+      const { humanReviewPaths, ...metadata } = detail;
       const data = {
-        ...detail,
+        ...metadata,
+        ...(humanReviewPaths?.length &&
+          this.#humanReviewEvidence(at, "goal", goal.id, humanReviewPaths)),
         record:
           record &&
           Object.fromEntries(
@@ -3585,7 +3982,14 @@ export class OrchestratorStore {
     const requestedGoalId = Object.hasOwn(input, "goalId")
       ? identifier(input.goalId)
       : null;
-    return this.#write((at) => {
+    const approvalProposalId =
+      input.approvalProposalId === undefined
+        ? null
+        : identifier(input.approvalProposalId);
+    const targets = approvalProposalId
+      ? this.#proposalReviewTargets(approvalProposalId)
+      : [];
+    return this.#writeWithReview(targets, (at) => {
       const task =
         requestedTaskId === null ? null : required(this.#task(requestedTaskId));
       const taskId = task?.id ?? null;
@@ -3599,10 +4003,6 @@ export class OrchestratorStore {
         required(this.#goal(goalId)).status === "cancelled"
       )
         throw new OrchestratorStoreError("goal-inactive");
-      const approvalProposalId =
-        input.approvalProposalId === undefined
-          ? null
-          : identifier(input.approvalProposalId);
       if (approvalProposalId !== null) {
         const proposal = this.getProposalForAgentApproval(approvalProposalId, {
           allowRejectOnly: true,
@@ -4371,7 +4771,14 @@ export class OrchestratorStore {
     expected: Reconciliation,
     integrationHeads: ReadonlyMap<string, string> = new Map(),
   ) {
-    return this.#write((at) => {
+    const targets = this.interruptedIntegrations(expected.tasks)
+      .filter(
+        ({ id, content }) =>
+          integrationHeads.get(id) === content.candidate &&
+          this.goalAutoMerge(content.goalId).method !== "off",
+      )
+      .map(({ content }) => content);
+    return this.#writeWithReview(targets, (at) => {
       const rows = this.#interrupted();
       if (JSON.stringify(rows) !== JSON.stringify(expected))
         throw new OrchestratorStoreError("reconcile-changed");
@@ -4450,10 +4857,10 @@ export class OrchestratorStore {
     });
   }
 
-  #proposalGate(proposal: ReturnType<typeof proposalRecord>): Omit<
-    EffectivePolicy,
-    "policy" | "source"
-  > & {
+  #proposalGate(
+    proposal: ReturnType<typeof proposalRecord>,
+    mode: "read" | "authorization" = "read",
+  ): Omit<EffectivePolicy, "policy" | "source"> & {
     gate: Gate | null;
     policy: Policy | null;
     source: EffectivePolicy["source"] | null;
@@ -4473,7 +4880,7 @@ export class OrchestratorStore {
       return {
         gate: "integration" as const,
         loosening: [],
-        ...this.#integrationPolicy(task, goal.content, proposal),
+        ...this.#integrationPolicy(task, goal.content, proposal, mode),
       };
     }
     // Resolve pending Tasks against current scope, including at decision time.
@@ -4495,6 +4902,42 @@ export class OrchestratorStore {
       return task.content.category;
   }
 
+  #proposalHumanReviewPaths(
+    proposal: Extract<
+      ReturnType<typeof proposalRecord>,
+      { kind: "integration" }
+    >,
+    refresh: boolean,
+    mode: "read" | "authorization" = "authorization",
+  ) {
+    const original = this.#db
+      .query<{ paths: string | null; evidence: string | null }>(
+        `SELECT json_extract(data, '$.humanReviewPaths') AS paths,
+        json_extract(data, '$.humanReviewEvidence') AS evidence FROM events
+       WHERE subject_kind = 'proposal' AND subject_id = ? AND kind = 'proposal.created'`,
+      )
+      .get(proposal.id);
+    const json = original?.evidence
+      ? this.#db
+          .query<{ chunk: string }>(
+            `SELECT json_extract(data, '$.chunk') AS chunk FROM events
+            WHERE subject_kind = 'proposal' AND subject_id = ? AND kind = 'human-review.paths'
+              AND json_extract(data, '$.humanReviewEvidence') = ? ORDER BY rowid`,
+          )
+          .all(proposal.id, original.evidence)
+          .map(({ chunk }) => chunk)
+          .join("")
+      : original?.paths;
+    const paths: readonly string[] = json ? JSON.parse(json) : [];
+    if (!refresh) return paths;
+    return [
+      ...new Set([
+        ...paths,
+        ...this.#reviewPathsForHead(proposal.content, mode),
+      ]),
+    ].sort();
+  }
+
   #integrationPolicy(
     task: ReturnType<typeof taskRecord>,
     goal: GoalContent,
@@ -4502,7 +4945,22 @@ export class OrchestratorStore {
       ReturnType<typeof proposalRecord>,
       { kind: "integration" }
     >,
+    mode: "read" | "authorization" = "read",
   ) {
+    const humanReviewPaths =
+      proposal &&
+      this.#proposalHumanReviewPaths(
+        proposal,
+        proposal.status === "pending",
+        mode,
+      );
+    if (humanReviewPaths?.length)
+      return {
+        policy: "human",
+        source: "invariant",
+        invariant: humanReviewReason,
+        humanReviewPaths,
+      } as const;
     const evidence = proposal && this.#integrationDiffSize(proposal.id);
     const invariant =
       proposal &&
@@ -4674,35 +5132,37 @@ export class OrchestratorStore {
   ) {
     const id = identifier(proposalId);
     return this.#read(() =>
-      this.#db
-        .transaction(() => {
-          const proposal = required(this.getProposalDetails(id));
-          if (proposal.status !== "pending")
-            throw new OrchestratorStoreError("invalid-transition");
-          if (contentDigest(proposal.content) !== proposal.digest)
-            throw new OrchestratorStoreError("stale-digest");
-          if (
-            !permitsAgentAnswer(
-              proposal.origin,
-              proposal,
-              allowRejectOnly ? "reject" : "approve",
+      this.#withHumanReview(this.#proposalReviewTargets(id), () =>
+        this.#db
+          .transaction(() => {
+            const proposal = required(this.getProposalDetails(id));
+            if (proposal.status !== "pending")
+              throw new OrchestratorStoreError("invalid-transition");
+            if (contentDigest(proposal.content) !== proposal.digest)
+              throw new OrchestratorStoreError("stale-digest");
+            if (
+              !permitsAgentAnswer(
+                proposal.origin,
+                proposal,
+                allowRejectOnly ? "reject" : "approve",
+              )
             )
-          )
-            throw new OrchestratorStoreError("approval-forbidden");
-          if (proposal.kind === "integration") {
-            this.#checkIntegrationTask(proposal.content, proposal.id);
-            this.assertGoalScheduling(proposal.content.goalId);
-          }
-          if (proposal.kind === "task") {
-            const task = proposal.content;
-            const goal = goalRecord(required(this.#goal(task.goalId)));
-            this.assertGoalScheduling(goal.id);
-            const error = this.#taskApprovalError(task, goal);
-            if (error) throw new OrchestratorStoreError(error);
-          }
-          return proposal;
-        })
-        .deferred(),
+              throw new OrchestratorStoreError("approval-forbidden");
+            if (proposal.kind === "integration") {
+              this.#checkIntegrationTask(proposal.content, proposal.id);
+              this.assertGoalScheduling(proposal.content.goalId);
+            }
+            if (proposal.kind === "task") {
+              const task = proposal.content;
+              const goal = goalRecord(required(this.#goal(task.goalId)));
+              this.assertGoalScheduling(goal.id);
+              const error = this.#taskApprovalError(task, goal);
+              if (error) throw new OrchestratorStoreError(error);
+            }
+            return proposal;
+          })
+          .deferred(),
+      ),
     );
   }
 
@@ -5372,7 +5832,7 @@ export class OrchestratorStore {
     );
   }
 
-  #panelActionCounts(goalIds?: string) {
+  #panelActionCounts(goalIds: string, forPublish: boolean) {
     const rows = this.#db
       .query<ProposalRow & { goalId: string | null }>(
         `SELECT ${proposalColumns}, json_extract(content_json, '$.goalId') AS goalId
@@ -5385,8 +5845,12 @@ export class OrchestratorStore {
     const byGoal = new Map<string, number>();
     for (const { goalId, ...row } of rows) {
       const proposal = proposalRecord(row);
-      const gate = this.#proposalGate(proposal);
-      const requirements = {
+      // An unfinished integration blocks publication regardless of its approval policy.
+      const gate =
+        forPublish && proposal.kind === "integration"
+          ? null
+          : this.#proposalGate(proposal);
+      const requirements = gate && {
         ...gate,
         ...proposalAnswerRequirements(
           proposal,
@@ -5396,22 +5860,27 @@ export class OrchestratorStore {
         ),
       };
       if (
-        permitsPanelAnswer(proposal.source, requirements, "approve") ||
-        permitsPanelAnswer(proposal.source, requirements, "reject")
-      ) {
-        total++;
-        if (goalId !== null) byGoal.set(goalId, (byGoal.get(goalId) ?? 0) + 1);
-      }
+        requirements &&
+        !permitsPanelAnswer(proposal.source, requirements, "approve") &&
+        !permitsPanelAnswer(proposal.source, requirements, "reject")
+      )
+        continue;
+      total++;
+      if (goalId !== null) byGoal.set(goalId, (byGoal.get(goalId) ?? 0) + 1);
     }
     return { total, byGoal };
   }
 
   goalTurnFacts(goalIds: readonly string[]) {
+    return this.#goalTurnFacts(goalIds, false);
+  }
+
+  #goalTurnFacts(goalIds: readonly string[], forPublish: boolean) {
     return this.#read(() => {
       const selected = JSON.stringify(
         goalIds.map((id) => this.#goalId(identifier(id))),
       );
-      const approvals = this.#panelActionCounts(selected).byGoal;
+      const approvals = this.#panelActionCounts(selected, forPublish).byGoal;
       const rows = this.#db
         .query<{
           goalId: string;

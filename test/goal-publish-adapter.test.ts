@@ -163,7 +163,10 @@ test("GitHub adapter uses explicit repo and refs, strips token variables and fee
         return ok(args.at(-1) + "\n");
       if (binary === "git" && args.includes("ls-remote"))
         return ok(`${head}\trefs/heads/${destination.branch}\n`);
-      if (args.includes("view")) return ok(JSON.stringify(prJson));
+      if (args.includes("view")) {
+        assert.ok(args.at(-1)?.split(",").includes("baseRefOid"));
+        return ok(JSON.stringify({ ...prJson, baseRefOid: "a".repeat(40) }));
+      }
       return ok();
     },
   );
@@ -186,6 +189,7 @@ test("GitHub adapter uses explicit repo and refs, strips token variables and fee
     url: prJson.url,
     state: "open",
     head,
+    baseHead: priorHead,
     checks: "failed",
     checkRuns: [{ name: "チェック", state: "fail" }],
     checkCounts: { pass: 0, pending: 0, fail: 1 },

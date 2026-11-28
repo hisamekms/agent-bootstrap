@@ -101,7 +101,7 @@ Version 1 allows only these keys:
 
 The declaration cannot contain volume definitions, mounts, secret sources
 (`secrets`), actor secret grants (`secretEnv`), `microsandbox`, `actors`,
-`codex`, or `hostChecks`.
+`codex`, `hostChecks`, or `review.humanPaths`.
 
 ### C4. Approval and drift
 
@@ -155,6 +155,12 @@ config edit [--project <name>]` opens the right file in `$EDITOR`.
 The user layer and project declaration both reject it. Doctor reports
 declaration prerequisites. The approval gate and execution are pending.
 [Host checks ADR](../host-checks/adr-0001-host-checks.md)
+
+`review.humanPaths` accepts up to 64 repository-relative patterns for
+changes that require a direct human decision in Workplace. It is allowed
+only in the target's private `local.json`. Matching Goals also require a
+Workplace merge confirmation and are ineligible for auto-merge.
+[Require human review for sensitive paths](../local-orchestrator/running.md#require-human-review-for-sensitive-paths)
 
 The user config and private `local.json` can set `actors.Executor` to
 `codex` or `claude`. It defaults to `claude`. The other local actors use

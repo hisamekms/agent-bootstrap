@@ -38,6 +38,8 @@ export interface GoalPublishView extends PublishPrFacts {
   prActionFailure?: GoalPrActionFailure;
   failure?: PublishFailure;
   autoMergeUnavailable?: true;
+  humanReviewPaths?: readonly string[];
+  humanReviewDiffUnavailable?: true;
 }
 
 export interface GoalPublishParams {
@@ -70,10 +72,12 @@ export function goalPrConfirmation(
   ref: string,
   pr: Pick<PublishPullRequest, "number" | "head" | "checks">,
   operation: MergeMethod | "close",
+  reviewDigest?: string,
 ) {
+  const review = reviewDigest ? ` human-review-paths=${reviewDigest}` : "";
   return operation === "close"
     ? `close-goal-pr ${ref} #${pr.number} ${pr.head}`
-    : `merge-goal ${ref} #${pr.number} ${pr.head} ${operation} checks=${pr.checks ?? "unknown"}`;
+    : `merge-goal ${ref} #${pr.number} ${pr.head} ${operation} checks=${pr.checks ?? "unknown"}${review}`;
 }
 
 interface GoalPrResult extends GoalPublishView {

@@ -1,4 +1,9 @@
 import {
+  goalHumanReviewReader,
+  humanReviewDigest,
+} from "../src/local-orchestrator/human-review-paths.ts";
+
+import {
   hostCheckDigest,
   recomputeHostCheckApprovalDigest,
   type HostCheckDeclaration,
@@ -16,8 +21,12 @@ import {
   ContractError,
   validatePolicies,
 } from "../src/local-orchestrator/model.ts";
-import { goalPublishConfirmation } from "../src/publish/protocol.ts";
+import {
+  goalPrConfirmation,
+  goalPublishConfirmation,
+} from "../src/publish/protocol.ts";
 import { buildGoalPullRequest, GoalPublisher } from "../src/publish/goals.ts";
+import { githubGh } from "../src/publish/github-gh.ts";
 import {
   PublishError,
   type PublishProvider,
@@ -61,7 +70,7 @@ import {
   writePrivateConfig,
 } from "../src/config/layers.ts";
 import { addProject } from "../src/config/projects.ts";
-import { configEnv } from "./config-fixture.ts";
+import { configEnv, fixtureGit, initConfigRepo } from "./config-fixture.ts";
 import { createCredentialScanner } from "../src/local-orchestrator/credential-scan.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -662,6 +671,7 @@ function goalBaseFixture(
   recordBase = true,
   policies?: PolicySet,
   title?: string,
+  mainAhead = false,
 ) {
   const { root, filename, store } = state;
   const repoRoot = join(root, "source");
@@ -674,6 +684,12 @@ function goalBaseFixture(
   const bareGit = (args: string[]) => git([`--git-dir=${bare}`, ...args]);
   git(["init", "--template=", "--initial-branch=main"]);
   git(["commit", "--allow-empty", "-m", "old main"]);
+  const remoteBase = git(["rev-parse", "HEAD"]);
+  if (mainAhead) {
+    writeFileSync(join(repoRoot, "local-only-config"), "protected change\n");
+    git(["add", "local-only-config"]);
+    git(["commit", "-m", "local main ahead"]);
+  }
   addProject(repoRoot, undefined, env);
   mkdirSync(bare, { recursive: true, mode: 0o700 });
   const base = git(["rev-parse", "HEAD"]);
@@ -697,6 +713,7 @@ function goalBaseFixture(
     isTTY = true,
     prompt: (question: string) => string = () => phrase,
     dbOnly?: string,
+    provider?: Parameters<typeof runCli>[4],
   ) {
     const stdout: string[] = [];
     const stderr: string[] = [];
@@ -720,6 +737,7 @@ function goalBaseFixture(
       },
       root,
       env,
+      provider,
     );
     return { code, stdout, stderr, questions };
   }
@@ -736,6 +754,7 @@ function goalBaseFixture(
     phrase,
     ref,
     repoRoot,
+    remoteBase,
     args: ["update-goal-base", goalId],
     head: () => bareGit(["rev-parse", ref]),
   };
@@ -2875,9 +2894,11 @@ function stage3Fixture(
   hostChecks?: Parameters<typeof createTaskExecutor>[0]["hostChecks"],
   link = false,
   protectedPaths?: () => readonly string[],
+  onVerification?: (count: number) => void,
+  mainAhead = false,
 ) {
   const { root, store } = state;
-  const f = goalBaseFixture(state, true, policies, title);
+  const f = goalBaseFixture(state, true, policies, title, mainAhead);
   const taskId = task(store, f.goalId);
   const scratch = join(root, "candidate");
   mkdirSync(join(scratch, "docs"), { recursive: true });
@@ -2899,6 +2920,13 @@ function stage3Fixture(
       async runWorker(_plan, id) {
         writeFileSync(join(scratch, "docs/a.md"), `Candidate ${++workers}\n`);
         const paths = ["docs"];
+        if (mainAhead) {
+          writeFileSync(
+            join(scratch, "local-only-config"),
+            "protected change\n",
+          );
+          paths.push("local-only-config");
+        }
         if (hostChecks && f.bareGit(["rev-parse", f.ref]) === f.next) {
           writeFileSync(join(scratch, "on-new-main"), "new main\n");
           paths.push("on-new-main");
@@ -2938,6 +2966,7 @@ function stage3Fixture(
       },
       async runVerification(_plan, id) {
         verificationIds.push(id!);
+        onVerification?.(verificationIds.length);
         return {
           id: id!,
           outcome: "ok",
@@ -4778,6 +4807,9 @@ test(
     using state = orchestratorFixture("lo-tasks-");
     const { store } = state;
     const f = stage3Fixture(state, undefined, "pass");
+    store.configureHumanReview(
+      goalHumanReviewReader(f.directory, () => [".github/**"]),
+    );
     const proposal = await f.proposal();
     assert.equal(proposal.source, "default");
     const rule = {
@@ -6611,6 +6643,7 @@ function fakePublishRemote(
   let remoteHead: string | null = null;
   const controls: {
     pr: PublishPullRequest | null;
+    baseHead?: string;
     rejectPush?: true;
     rejectAutoMerge?: true;
     rejectDisarm?: boolean;
@@ -6649,6 +6682,7 @@ function fakePublishRemote(
         controls.pr = { ...controls.pr, head };
       }
     },
+    async ensureReviewBase() {},
     async findPullRequest(_destination, recoveringHead, afterPrNumber = 0) {
       calls.push("find-pr");
       const pr = observedPr();
@@ -6680,6 +6714,7 @@ function fakePublishRemote(
         number,
         url: `https://github.com/fixture/project/pull/${number}`,
         head: remoteHead,
+        ...(controls.baseHead && { baseHead: controls.baseHead }),
         state: "open",
         autoMerge: "off",
         checks: initialChecks,
@@ -9397,3 +9432,727 @@ test("PR text keeps each bounded task row, abbreviates model text and screens ev
   ])
     assert.ok(screened.includes(original));
 });
+
+test(
+  "human review paths require a direct Workplace answer and keep the Goal off auto-merge",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-human-review-");
+    const { store } = state;
+    store.configureGoalPublishing({ enabled: true, autoMerge: "squash" });
+    const f = stage3Fixture(state, undefined, "pass");
+    let patterns: readonly string[] = ["DOCS/**"];
+    store.configureHumanReview(
+      goalHumanReviewReader(f.directory, () => patterns),
+    );
+    const paths = ["docs/a.md"];
+    const rule = {
+      id: "docs-rule",
+      name: "Docs rule",
+      gate: "integration",
+      action: "agent",
+      enabled: true,
+      order: 0,
+      conditions: { pathsWithin: ["docs/**"] },
+    } as const;
+    store.setRules([rule], "operator-ui");
+    const proposal = await f.proposal();
+    assert.partialDeepStrictEqual(store.getProposalDetails(proposal.id), {
+      policy: "human",
+      source: "invariant",
+      invariant: "human-review-paths",
+      humanReviewPaths: paths,
+    });
+    store.setGoalPolicy(f.goalId, "integration", "agent", "operator-ui");
+    store.setTaskIntegrationPolicy(f.taskId, "agent", "operator-ui");
+    assert.equal(store.getProposalDetails(proposal.id)?.source, "invariant");
+
+    const input = { digest: proposal.digest, decision: "approve" } as const;
+    const execution = store.createExecution({
+      actor: "Reviewer",
+      mode: "approval",
+      taskId: f.taskId,
+      requestedBy: { kind: "host" },
+    });
+    store.startExecution(execution.id);
+    for (const answerer of [
+      { kind: "agent", executionId: execution.id, model },
+      { kind: "human" },
+      {
+        kind: "human",
+        delegate: {
+          agent: "claude-code",
+          session: "fixture",
+          authorization: "fixture",
+        },
+      },
+    ] as const)
+      assert.throws(() => store.decide(proposal.id, { ...input, answerer }), {
+        code: "approval-forbidden",
+      });
+    store.finishExecution(execution.id, "failed");
+    assert.throws(
+      () =>
+        store.decide(
+          proposal.id,
+          { ...input, answerer: panelAnswerer },
+          { ruleId: rule.id, ruleName: rule.name },
+        ),
+      { code: "stale-policy" },
+    );
+
+    const preview = await operatorProposal(store, f.directory, proposal.id);
+    assert.partialDeepStrictEqual(preview, {
+      invariant: "human-review-paths",
+      humanReviewPaths: paths,
+      protectedPaths: paths,
+    });
+    for (const acknowledgeProtected of [
+      undefined,
+      humanReviewDigest(["docs/other.md"]),
+    ]) {
+      const answer = parsePanelAnswer({
+        id: proposal.id,
+        ...input,
+        ...(acknowledgeProtected && { acknowledgeProtected }),
+      });
+      assert.deepEqual(await answerFromPanel(store, f.directory, answer), {
+        id: proposal.id,
+        error: { code: "approval-forbidden" },
+      });
+    }
+    // Evidence on an open gate stays binding if the private setting changes.
+    patterns = [];
+    assert.equal(store.getProposalDetails(proposal.id)?.source, "invariant");
+    patterns = ["docs/**"];
+    const env = configEnv(state.root);
+    const writeReviewConfig = (humanPaths: readonly string[]) =>
+      writePrivateConfig(
+        join(projectConfigDirectory("source", env), "local.json"),
+        configRoot(env),
+        { version: 1, publish: { enabled: true }, review: { humanPaths } },
+      );
+    writeReviewConfig(patterns);
+    const cliApproval = await f.cli(["approve", proposal.id]);
+    assert.equal(cliApproval.code, 1);
+    assert.deepEqual(cliApproval.questions, []);
+    assert.match(cliApproval.stderr.join(""), /human-review-required/);
+    const answer = parsePanelAnswer({
+      id: proposal.id,
+      ...input,
+      acknowledgeProtected: humanReviewDigest(paths),
+    });
+    assert.deepEqual(await answerFromPanel(store, f.directory, answer), {
+      id: proposal.id,
+      ok: true,
+    });
+    await f.work.drain();
+    assert.equal(store.getTask(f.taskId)?.status, "succeeded");
+    assert.deepEqual(store.goalHumanReviewPaths(f.goalId), paths);
+    assert.equal(store.goalAutoMerge(f.goalId).method, "off");
+    assert.throws(
+      () =>
+        store.setGoalAutoMerge(
+          f.goalId,
+          "squash",
+          store.goalAutoMergeConfirmations(f.goalId).squash,
+          "operator-ui",
+        ),
+      { code: "human-review-required" },
+    );
+    const notices = store
+      .listEvents({ subjectId: f.goalId, limit: 50 })
+      .filter(({ kind }) => kind === "goal.auto-merge-set");
+    assert.deepEqual(notices[0]?.data, {
+      autoMerge: "off",
+      reason: "human-review-paths",
+      humanReviewPaths: paths,
+    });
+    const human = (await f.journal.read()).find(
+      ({ kind }) => kind === "human.decided",
+    );
+    assert.ok(human?.kind === "human.decided" && human.humanReview);
+    assert.equal(human.humanReview.reason, "human-review-paths");
+    assert.deepEqual(
+      JSON.parse(
+        Buffer.from(
+          await f.journal.readNote(human.humanReview.pathsDigest),
+        ).toString(),
+      ),
+      paths,
+    );
+
+    const remote = fakePublishRemote("passed");
+    remote.controls.baseHead = f.base;
+    const publisher = new GoalPublisher(
+      store,
+      f.directory,
+      f.repoRoot,
+      remote.provider,
+      { enabled: true },
+    );
+    await publisher.publish(f.goalId, proposal.content.candidate);
+    assert.equal(remote.controls.pr?.autoMerge, "off");
+    assert.ok(!remote.mutations.includes("auto-merge squash"));
+    // Exercise an armed PR observed after the rule is introduced, even when
+    // publishing is disabled. The host must still disarm it.
+    remote.controls.pr = { ...remote.controls.pr!, autoMerge: "squash" };
+    const disabled = new GoalPublisher(
+      store,
+      f.directory,
+      f.repoRoot,
+      remote.provider,
+    );
+    await disabled.tick(Date.now() + 100_000);
+    assert.equal(remote.controls.pr.autoMerge, "off");
+    const cliMerge = await f.cli(["merge-goal", f.goalId]);
+    assert.equal(cliMerge.code, 1);
+    assert.deepEqual(cliMerge.questions, []);
+    assert.match(cliMerge.stderr.join(""), /human-review-required/);
+    assert.match(cliMerge.stdout.join(""), /docs\/a\.md/);
+    writeReviewConfig([]);
+    const staleCli = await f.cli(
+      ["merge-goal", f.goalId],
+      true,
+      (prompt) => {
+        writeReviewConfig(patterns);
+        return /^Type "([^"]+)" to confirm: $/.exec(prompt)?.[1] ?? "";
+      },
+      undefined,
+      () => remote.provider,
+    );
+    assert.equal(staleCli.code, 1);
+    assert.equal(staleCli.questions.length, 1);
+    assert.match(staleCli.stderr.join(""), /human-review-required/);
+    assert.ok(!remote.mutations.includes("merge-pr squash"));
+    const other = initConfigRepo(join(state.root, "other-target"));
+    addProject(other, undefined, env);
+    const wrongTargetErrors: string[] = [];
+    assert.equal(
+      await runCli(
+        ["--db", state.filename, "--target", other, "merge-goal", f.goalId],
+        {
+          isTTY: true,
+          stdin: new PassThrough(),
+          stdout: { write() {} },
+          stderr: { write: (text) => wrongTargetErrors.push(text) },
+          prompt: () => {
+            throw new Error("Unexpected prompt");
+          },
+        },
+        state.root,
+        env,
+        () => remote.provider,
+      ),
+      1,
+    );
+    assert.match(wrongTargetErrors.join(""), /export-head-mismatch/);
+    const detail = await readOperatorGoal(store, f.directory, f.goalId);
+    assert.deepEqual(detail?.publish.humanReviewPaths, paths);
+    const confirm = detail?.prActions?.merge?.squash;
+    assert.match(confirm ?? "", /human-review-paths=[0-9a-f]{64}$/);
+    assert.ok(confirm);
+    await assert.rejects(
+      publisher.actOnPullRequest(f.goalId, "squash", confirm, "cli"),
+      {
+        code: "human-review-required",
+      },
+    );
+    await assert.rejects(
+      publisher.actOnPullRequest(
+        f.goalId,
+        "squash",
+        confirm.split(" human-review-paths=")[0]!,
+        "operator-ui",
+      ),
+      {
+        code: "stale-confirmation",
+      },
+    );
+    await publisher.actOnPullRequest(
+      f.goalId,
+      "squash",
+      confirm,
+      "operator-ui",
+    );
+    assert.equal(remote.controls.pr.state, "merged");
+    assert.ok(remote.mutations.includes("merge-pr squash"));
+  },
+);
+
+test(
+  "human review policy is checked again after integration verification",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-human-review-verify-");
+    const { store } = state;
+    let patterns: readonly string[] = [];
+    const f = stage3Fixture(
+      state,
+      undefined,
+      "pass",
+      undefined,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      (count) => {
+        if (count === 2) patterns = ["docs/**"];
+      },
+    );
+    store.configureHumanReview(
+      goalHumanReviewReader(f.directory, () => patterns),
+    );
+    const proposal = await f.proposal();
+    approve(store, proposal);
+    await f.work.drain();
+    assert.equal(f.verifications(), 2);
+    assert.equal(f.bareGit(["rev-parse", f.ref]), proposal.content.base);
+    assert.deepEqual(failure(store, f.taskId), {
+      code: "human-review-required",
+      status: "failed",
+    });
+    const events = await f.journal.read();
+    assert.equal(
+      events.some(({ kind }) => kind === "integration.authorized"),
+      false,
+    );
+    assert.partialDeepStrictEqual(events.at(-1), {
+      kind: "denied",
+      reason: "human-review-required",
+    });
+  },
+);
+
+test(
+  "a review diff failure after the Goal ref advances disarms auto-merge and completes the Task",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-review-diff-after-advance-");
+    const { store } = state;
+    store.configureGoalPublishing({ autoMerge: "squash" });
+    const f = stage3Fixture(state, undefined, "pass");
+    using db = new Database(state.filename);
+    const lockErrors: unknown[] = [];
+    store.configureHumanReview((_base, head) => {
+      try {
+        db.exec("BEGIN IMMEDIATE");
+        db.exec("ROLLBACK");
+      } catch (error) {
+        lockErrors.push(error);
+        throw error;
+      }
+      if (f.bareGit(["rev-parse", f.ref]) === head)
+        throw new Error("Invalid review config");
+      return [];
+    });
+    const proposal = await f.proposal();
+    approve(store, proposal);
+    await f.work.drain();
+    assert.deepEqual(lockErrors, []);
+    assert.equal(f.bareGit(["rev-parse", f.ref]), proposal.content.candidate);
+    assert.equal(store.getTask(f.taskId)?.status, "succeeded");
+    assert.equal(
+      store.goalIntegrationHead(f.goalId),
+      proposal.content.candidate,
+    );
+    assert.equal(store.goalAutoMerge(f.goalId).method, "off");
+    assert.deepEqual(
+      store
+        .listEvents({ subjectId: f.goalId, limit: 20 })
+        .find(({ kind }) => kind === "goal.auto-merge-set")?.data,
+      { autoMerge: "off", reason: "human-review-diff-unavailable" },
+    );
+  },
+);
+
+test(
+  "answering one integration allows read-only review of another pending integration",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-review-snapshot-");
+    const { store } = state;
+    const f = stage3Fixture(state);
+    store.configureHumanReview(
+      goalHumanReviewReader(f.directory, () => ["docs/**"]),
+    );
+    const first = await f.proposal();
+    const secondTask = task(store, f.goalId);
+    await f.work.drain();
+    const second = store
+      .pendingIntegrations(f.goalId)
+      .find(
+        ({ kind, content }) =>
+          kind === "integration" && content.taskId === secondTask,
+      );
+    assert.ok(second?.kind === "integration");
+    assert.notEqual(first.content.candidate, second.content.candidate);
+    store.configureHumanReview(
+      goalHumanReviewReader(f.directory, () => ["docs/**"]),
+    );
+
+    // Read both proposal details and turn counts during the decision's PR guard.
+    const readRecord = store.goalPublishRecord.bind(store);
+    let checked = false;
+    store.goalPublishRecord = (id) => {
+      assert.deepEqual(store.getProposalDetails(second.id)?.humanReviewPaths, [
+        "docs/a.md",
+      ]);
+      assert.ok(store.goalTurnFacts([id]).get(id)?.approvals);
+      checked = true;
+      return readRecord(id);
+    };
+    assert.equal(
+      store.decide(first.id, {
+        digest: first.digest,
+        decision: "approve",
+        answerer: { kind: "human", channel: "operator-ui" },
+        acknowledgeProtected: humanReviewDigest(["docs/a.md"])!,
+      }).status,
+      "approved",
+    );
+    assert.equal(checked, true);
+    assert.equal(store.getProposal(second.id)?.status, "pending");
+  },
+);
+
+for (const kind of ["clear", "protected", "unavailable", "retry"] as const) {
+  test(
+    `PR review uses the exact advanced base from a local bare remote (${kind})`,
+    gitTestOptions,
+    async () => {
+      using state = orchestratorFixture("lo-review-fetch-base-");
+      const { store } = state;
+      store.configureGoalPublishing({ enabled: true, autoMerge: "squash" });
+      const f = await integratedGoal(state);
+      store.configureHumanReview(
+        goalHumanReviewReader(f.directory, () =>
+          kind === "protected" ? ["docs/**"] : [".github/**"],
+        ),
+      );
+      const remoteRepo = join(state.root, "remote.git");
+      fixtureGit(state.root, "init", "--bare", "--template=", remoteRepo);
+      fixtureGit(f.repoRoot, "push", remoteRepo, `${f.next}:refs/heads/main`);
+      fixtureGit(
+        f.repoRoot,
+        "push",
+        remoteRepo,
+        `${f.base}:refs/heads/unrelated`,
+      );
+      const privateRepo = join(f.directory, "repository.git");
+      const local = (...args: string[]) =>
+        fixtureGit(state.root, `--git-dir=${privateRepo}`, ...args);
+      const branches = local(
+        "for-each-ref",
+        "--format=%(refname)",
+        "refs/heads",
+      );
+      assert.throws(() => local("cat-file", "-e", f.next));
+      const remote = fakePublishRemote("passed");
+      const url = "https://github.com/fixture/project.git";
+      fixtureGit(
+        f.repoRoot,
+        "config",
+        "credential.helper",
+        "!f() { printf '%s\\n' username=fixture-login password=fixture-password; }; f",
+      );
+      let baseHead = kind === "unavailable" ? "e".repeat(40) : f.next;
+      remote.controls.baseHead = baseHead;
+      let fetches = 0;
+      let rejectPin = kind === "retry";
+      const adapter = githubGh(
+        f.repoRoot,
+        { HOME: state.root },
+        async (binary, args, cwd, env) => {
+          assert.equal(binary, "git");
+          const ok = (stdout: string) => ({ ok: true, stdout, diagnostic: "" });
+          if (args.includes("get-url")) return ok(url + "\n");
+          const command = [...args];
+          if (args.includes("update-ref") && rejectPin) {
+            rejectPin = false;
+            return { ok: false, stdout: "", diagnostic: "" };
+          }
+          if (args.includes("fetch")) {
+            fetches++;
+            assert.equal(env.GIT_ALLOW_PROTOCOL, "https:ssh");
+            assert.deepEqual(args.slice(-3), ["--", url, baseHead]);
+            assert.ok(args.includes(`--git-dir=${privateRepo}`));
+            assert.ok(args.includes("--no-tags"));
+            const credentials = args.slice(
+              args.indexOf(`--git-dir=${privateRepo}`),
+              args.indexOf(`credential.${url}.useHttpPath=true`) + 1,
+            );
+            const credential = spawnSync(
+              "/usr/bin/git",
+              [...credentials, "credential", "fill"],
+              {
+                cwd,
+                env: { ...env, GIT_CONFIG_NOSYSTEM: "1" },
+                input:
+                  "protocol=https\nhost=github.com\npath=fixture/project.git\n\n",
+                encoding: "utf8",
+              },
+            );
+            assert.equal(credential.status, 0, credential.stderr);
+            assert.match(credential.stdout, /^username=fixture-login$/m);
+            assert.match(credential.stdout, /^password=fixture-password$/m);
+            command[command.indexOf(url)] = remoteRepo;
+          }
+          try {
+            return ok(fixtureGit(cwd, ...command));
+          } catch {
+            return { ok: false, stdout: "", diagnostic: "" };
+          }
+        },
+      );
+      const publisher = new GoalPublisher(
+        store,
+        f.directory,
+        f.repoRoot,
+        { ...remote.provider, ensureReviewBase: adapter.ensureReviewBase },
+        { enabled: true },
+      );
+      await publisher.publish(f.goalId, f.integratedHead);
+      assert.equal(fetches, 1);
+      let detail = (await readOperatorGoal(store, f.directory, f.goalId))!;
+      const record = store.goalPublishRecord(f.goalId)!;
+      const privateRef = `refs/ab/remote-base/${record.destination.branch}`;
+      assert.deepEqual(
+        store
+          .listEvents({ subjectId: f.goalId, limit: 20 })
+          .find(({ kind }) => kind === "publish.base-fetch")?.data,
+        {
+          prNumber: record.pr!.number,
+          baseHead,
+          outcome:
+            kind === "unavailable" || kind === "retry" ? "failed" : "verified",
+          record: null,
+        },
+      );
+      assert.equal(
+        local("for-each-ref", "--format=%(refname)", "refs/heads"),
+        branches,
+      );
+      assert.equal(
+        local("for-each-ref", "--format=%(refname)", "refs/remotes"),
+        "",
+      );
+      if (kind === "unavailable") {
+        assert.equal(detail.publish.humanReviewDiffUnavailable, true);
+        assert.equal(detail.prActions?.merge, undefined);
+        assert.equal(remote.controls.pr?.autoMerge, "off");
+        assert.equal(store.goalAutoMerge(f.goalId).method, "off");
+        await assert.rejects(
+          publisher.actOnPullRequest(
+            f.goalId,
+            "squash",
+            goalPrConfirmation(
+              store.getGoal(f.goalId)!.ref,
+              record.pr!,
+              "squash",
+            ),
+            "operator-ui",
+          ),
+          { code: "human-review-diff-unavailable" },
+        );
+        assert.equal(remote.controls.pr?.state, "open");
+        assert.equal(
+          local("for-each-ref", "--format=%(refname)", "refs/ab/remote-base"),
+          "",
+        );
+        return;
+      }
+      if (kind === "retry") {
+        assert.equal(detail.publish.humanReviewDiffUnavailable, true);
+        assert.equal(detail.prActions?.merge, undefined);
+        assert.equal(local("cat-file", "-t", baseHead), "commit");
+        local("update-ref", "refs/ab/fixture-target", baseHead);
+        local("symbolic-ref", privateRef, "refs/ab/fixture-target");
+        await publisher.tick(Date.now() + 100_000);
+        assert.throws(() => local("symbolic-ref", privateRef));
+        detail = (await readOperatorGoal(store, f.directory, f.goalId))!;
+        assert.equal(detail.publish.humanReviewDiffUnavailable, undefined);
+        assert.equal(remote.controls.pr?.autoMerge, "off");
+      }
+      const confirm = detail.prActions?.merge?.squash;
+      assert.equal(local("rev-parse", privateRef), baseHead);
+      assert.ok(confirm);
+      if (kind === "protected") {
+        assert.deepEqual(detail.publish.humanReviewPaths, ["docs/a.md"]);
+        assert.equal(remote.controls.pr?.autoMerge, "off");
+        await assert.rejects(
+          publisher.actOnPullRequest(f.goalId, "squash", confirm, "cli"),
+          { code: "human-review-required" },
+        );
+      } else if (kind === "clear") {
+        assert.equal(remote.controls.pr?.autoMerge, "squash");
+        baseHead = fixtureGit(
+          f.repoRoot,
+          "commit-tree",
+          `${f.next}^{tree}`,
+          "-p",
+          f.next,
+          "-m",
+          "Another PR merged",
+        );
+        fixtureGit(
+          f.repoRoot,
+          "push",
+          remoteRepo,
+          `${baseHead}:refs/heads/main`,
+        );
+        assert.throws(() => local("cat-file", "-e", baseHead));
+        remote.controls.pr = { ...remote.controls.pr!, baseHead };
+      }
+      await publisher.actOnPullRequest(
+        f.goalId,
+        "squash",
+        confirm,
+        kind === "protected" ? "operator-ui" : "cli",
+      );
+      assert.equal(remote.controls.pr?.state, "merged");
+      assert.equal(fetches, kind === "clear" ? 2 : 1);
+      assert.equal(local("rev-parse", privateRef), baseHead);
+    },
+  );
+}
+
+test(
+  "publication refuses to arm or merge when the observed GitHub base is behind the Goal base",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-review-remote-base-");
+    const { store } = state;
+    store.configureGoalPublishing({ enabled: true, autoMerge: "squash" });
+    const f = stage3Fixture(
+      state,
+      undefined,
+      "pass",
+      undefined,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      true,
+    );
+    store.configureHumanReview(
+      goalHumanReviewReader(f.directory, () => ["local-only-config"]),
+    );
+    const proposal = await f.proposal();
+    approve(store, proposal);
+    await f.work.drain();
+    assert.deepEqual(store.goalHumanReviewPaths(f.goalId), []);
+    assert.equal(store.goalAutoMerge(f.goalId).method, "squash");
+    const remote = fakePublishRemote("passed");
+    remote.controls.baseHead = f.remoteBase;
+    const publisher = new GoalPublisher(
+      store,
+      f.directory,
+      f.repoRoot,
+      remote.provider,
+      { enabled: true },
+    );
+    await publisher.publish(f.goalId, proposal.content.candidate);
+    assert.equal(remote.controls.pr?.autoMerge, "off");
+    assert.equal(store.goalAutoMerge(f.goalId).method, "off");
+    assert.equal(store.goalPrActions(f.goalId).merge, undefined);
+    assert.ok(store.goalPrActions(f.goalId).close);
+    remote.controls.pr = { ...remote.controls.pr!, baseHead: f.base };
+    await publisher.tick(Date.now() + 100_000);
+    const confirm = store.goalPrActions(f.goalId).merge?.squash;
+    assert.ok(confirm);
+    // A merge must use a fresh base observation even with a valid token.
+    remote.controls.pr = { ...remote.controls.pr, baseHead: f.remoteBase };
+    await assert.rejects(
+      publisher.actOnPullRequest(f.goalId, "squash", confirm, "operator-ui"),
+      { code: "human-review-diff-unavailable" },
+    );
+    assert.deepEqual(
+      remote.mutations.map((mutation) => mutation.split(" ")[0]),
+      ["push", "open-pr"],
+    );
+  },
+);
+
+test(
+  "polling disarms GitHub auto-merge when the review diff becomes unavailable",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-review-poll-unavailable-");
+    const { store } = state;
+    store.configureGoalPublishing({ enabled: true, autoMerge: "squash" });
+    const f = await integratedGoal(state);
+    const remote = fakePublishRemote();
+    remote.controls.baseHead = f.base;
+    const publisher = new GoalPublisher(
+      store,
+      f.directory,
+      f.repoRoot,
+      remote.provider,
+      { enabled: true },
+    );
+    await publisher.publish(f.goalId, f.integratedHead);
+    assert.equal(remote.controls.pr?.autoMerge, "squash");
+    store.configureHumanReview(() => {
+      throw new Error("Review diff unavailable");
+    });
+    await publisher.tick(Date.now() + 100_000);
+    assert.equal(remote.controls.pr?.autoMerge, "off");
+    assert.equal(store.goalAutoMerge(f.goalId).method, "off");
+    assert.partialDeepStrictEqual(
+      store
+        .listEvents({ subjectId: f.goalId, limit: 20 })
+        .find(({ kind }) => kind === "publish.auto-merge-set")?.data,
+      { reason: "human-review-diff-unavailable" },
+    );
+  },
+);
+
+test(
+  "a legacy integration approval cannot advance a path now covered by human review",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-review-legacy-approval-");
+    const { store } = state;
+    const f = stage3Fixture(state);
+    const proposal = await f.proposal();
+    assert.equal(proposal.humanReviewPaths, undefined);
+    approve(store, proposal);
+    store.configureHumanReview(
+      goalHumanReviewReader(f.directory, () => ["docs"]),
+    );
+    assert.throws(() => store.approvedIntegration(proposal.id), {
+      code: "human-review-required",
+    });
+    await f.work.drain();
+    assert.equal(f.bareGit(["rev-parse", f.ref]), proposal.content.base);
+    assert.deepEqual(failure(store, f.taskId), {
+      code: "human-review-required",
+      status: "failed",
+    });
+  },
+);
+
+test(
+  "CLI can reject a proposal after the local Goal ref moves",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-reject-moved-goal-");
+    const f = stage3Fixture(state);
+    const proposal = await f.proposal();
+    f.bareGit(["update-ref", f.ref, proposal.content.candidate]);
+    const approve = await f.cli(["approve", proposal.id]);
+    assert.match(approve.stderr.join(""), /export-head-mismatch/);
+    const reject = await f.cli(
+      ["reject", proposal.id],
+      true,
+      (prompt) => /^Type "([^"]+)" to confirm: $/.exec(prompt)?.[1] ?? "",
+    );
+    assert.equal(reject.code, 0, reject.stderr.join(""));
+    assert.equal(
+      state.store.getProposalDetails(proposal.id)?.status,
+      "rejected",
+    );
+  },
+);

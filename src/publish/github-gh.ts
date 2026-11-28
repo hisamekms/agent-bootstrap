@@ -2,6 +2,10 @@ import { execFile } from "node:child_process";
 import { accessSync, constants, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import {
+  checkLocalIntegrationRepositoryFiles,
+  validateRepositoryConfig,
+} from "../git-integration.ts";
+import {
   builtInCredentialScanner,
   credentialScanClean,
   proposalCredentialCheck,
@@ -11,6 +15,7 @@ import { delimiter, isAbsolute, join, relative, sep } from "node:path";
 import {
   autoMergeMethods,
   validPublishRemote,
+  validPublishRef,
   PublishError,
   type PublishDestination,
   type PublishCheckState,
@@ -26,7 +31,21 @@ const remoteUrl = new RegExp(
   `^(?:https://github\\.com/|git@github\\.com:|ssh://git@github\\.com/)(${repositoryPattern})$`,
 );
 const prFields =
-  "number,url,state,headRefOid,headRefName,baseRefName,isCrossRepository,statusCheckRollup,autoMergeRequest,mergeable,mergeStateStatus,reviewDecision,additions,deletions,changedFiles";
+  "number,url,state,headRefOid,headRefName,baseRefOid,baseRefName,isCrossRepository,statusCheckRollup,autoMergeRequest,mergeable,mergeStateStatus,reviewDecision,additions,deletions,changedFiles";
+
+// Relay the credential protocol through the checkout's Git configuration.
+// The private repository and the publisher process never receive the helpers'
+// configuration or credential contents.
+const checkoutCredentialHelper = `!f() {
+  case "$1" in
+    get) action=fill ;;
+    store) action=approve ;;
+    erase) action=reject ;;
+    *) exit 1 ;;
+  esac
+  unset GIT_CONFIG_PARAMETERS GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_PREFIX
+  exec /usr/bin/git -C "$AB_PUBLISH_CHECKOUT" credential "$action"
+}; f`;
 
 type Command = (
   binary: "git" | "gh",
@@ -219,7 +238,7 @@ async function pullRequest(
         : row.state === "CLOSED"
           ? "closed"
           : null;
-  const { number, url, headRefOid } = row;
+  const { number, url, headRefOid, baseRefOid } = row;
   if (
     typeof number !== "number" ||
     !Number.isSafeInteger(number) ||
@@ -260,6 +279,10 @@ async function pullRequest(
     number,
     url,
     head: headRefOid,
+    ...(typeof baseRefOid === "string" &&
+      headPattern.test(baseRefOid) && {
+        baseHead: baseRefOid,
+      }),
     state,
     ...checkResults,
     mergeable: mergeability(row, checkResults.checks, review),
@@ -314,8 +337,8 @@ export function githubGh(
     GH_PAGER: "cat",
     NO_COLOR: "1",
   };
-  const git = (args: readonly string[]) =>
-    run("git", ["-c", "core.hooksPath=/dev/null", ...args], checkout, gitEnv);
+  const git = (args: readonly string[], env: NodeJS.ProcessEnv = gitEnv) =>
+    run("git", ["-c", "core.hooksPath=/dev/null", ...args], checkout, env);
   const gh = (args: readonly string[], body?: string) =>
     run("gh", args, checkout, ghEnv, body);
 
@@ -373,12 +396,12 @@ export function githubGh(
       throw new PublishError("publish-destination-changed");
     return resolved;
   };
-  const checkTransferUrl = async (url: string, push: boolean) => {
+  const checkTransferUrl = async (url: string, push: boolean, invoke = git) => {
     // Passing a literal URL avoids resolving the configured remote a second
     // time. Git still applies URL rewrites to literals, so reject a second hop.
     const alias = "agent-bootstrap-publish-url-check";
     const resolved = output(
-      await git(
+      await invoke(
         push
           ? ["-c", `remote.${alias}.url=${url}`, "remote", "-v"]
           : ["ls-remote", "--get-url", "--", url],
@@ -468,6 +491,97 @@ export function githubGh(
           rejected ? "publish-non-fast-forward" : "publish-push-failed",
         );
       }
+    },
+    async ensureReviewBase(destination, repository, baseHead, authorize) {
+      if (!headPattern.test(baseHead) || !validPublishRef(destination.branch))
+        throw new PublishError("publish-stale-head");
+      checkLocalIntegrationRepositoryFiles(repository);
+      const local = (args: readonly string[]) =>
+        git([`--git-dir=${repository}`, ...args], {
+          ...gitEnv,
+          GIT_ALLOW_PROTOCOL: "",
+          GIT_NO_LAZY_FETCH: "1",
+        });
+      const code = "publish-poll-failed";
+      const ref = `refs/ab/remote-base/${destination.branch}`;
+      validateRepositoryConfig(
+        output(
+          await local([
+            "config",
+            "--local",
+            "--no-includes",
+            "--null",
+            "--list",
+          ]),
+          code,
+        ),
+      );
+      const isCommit = async () => {
+        const result = await local(["cat-file", "-t", baseHead]);
+        return result.ok && result.stdout.trim() === "commit";
+      };
+      const isPinned = async () => {
+        const result = await local([
+          "for-each-ref",
+          "--format=%(refname)%00%(objectname)%00%(symref)",
+          ref,
+        ]);
+        return result.ok && result.stdout.trim() === `${ref}\0${baseHead}\0`;
+      };
+      if (await isCommit()) {
+        if (await isPinned()) return;
+        authorize(false);
+      } else {
+        const { pushUrl } = await checkDestination(destination);
+        await checkTransferUrl(pushUrl, false, local);
+        authorize(true);
+        const https = pushUrl.startsWith("https://");
+        const credentials = https
+          ? [
+              "-c",
+              "credential.helper=",
+              "-c",
+              `credential.${pushUrl}.helper=${checkoutCredentialHelper}`,
+              "-c",
+              `credential.${pushUrl}.useHttpPath=true`,
+            ]
+          : [];
+        output(
+          await git(
+            [
+              `--git-dir=${repository}`,
+              ...credentials,
+              ...preventRedirects(pushUrl),
+              "-c",
+              "fetch.fsckObjects=true",
+              // Default negotiation sends local commits as haves, so a moved
+              // base transfers only the new history.
+              "fetch",
+              "--no-tags",
+              "--no-prune",
+              "--no-prune-tags",
+              "--no-recurse-submodules",
+              "--no-auto-maintenance",
+              "--no-write-fetch-head",
+              "--upload-pack=git-upload-pack",
+              "--refmap=",
+              "--",
+              pushUrl,
+              baseHead,
+            ],
+            {
+              ...gitEnv,
+              GIT_NO_LAZY_FETCH: "1",
+              ...(https && { AB_PUBLISH_CHECKOUT: checkout }),
+            },
+          ),
+          code,
+        );
+        if (!(await isCommit())) throw new PublishError(code);
+      }
+      // Pin only the verified object. A symbolic ref must never update a branch.
+      output(await local(["update-ref", "--no-deref", ref, baseHead]), code);
+      if (!(await isPinned())) throw new PublishError(code);
     },
     async findPullRequest(destination, recoveringHead, afterPrNumber = 0) {
       const value = json(

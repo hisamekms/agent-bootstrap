@@ -1,6 +1,6 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, lstatSync } from "node:fs";
 import {
   lstat,
   mkdir,
@@ -326,6 +326,180 @@ function hasGitDiagnostics(stderr: Buffer) {
     );
 }
 
+function treeDiffArgs(base: string, head: string) {
+  return [
+    "diff-tree",
+    "--no-commit-id",
+    "--raw",
+    "-r",
+    "-z",
+    "--no-renames",
+    "--full-index",
+    "--no-ext-diff",
+    "--no-textconv",
+    base,
+    head,
+    "--",
+  ];
+}
+
+const treeDiffMaxBuffer = 64 * 1024 * 1024;
+
+function parseTreeDiff(
+  raw: Buffer,
+  expectation?: FileExpectation,
+  cumulative = false,
+) {
+  const decoded = raw.toString("utf8");
+  if (!Buffer.from(decoded, "utf8").equals(raw))
+    throw new GitIntegrationError("invalid-candidate");
+  const fields = decoded.split("\0");
+  if (fields.pop() !== "" || fields.length % 2 !== 0)
+    throw new GitIntegrationError("invalid-candidate");
+  const modes = new Set(["100644", "100755", "120000"]);
+  const changes: { path: string; oldMode: string; newMode: string }[] = [];
+  const symlinks: { path: string; oid: string }[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < fields.length; i += 2) {
+    const meta =
+      /^:(\d{6}) (\d{6}) ([a-f0-9]{40}) ([a-f0-9]{40}) ([AMDT])$/.exec(
+        fields[i]!,
+      );
+    if (!meta) throw new GitIntegrationError("invalid-candidate");
+    const oldMode = meta[1]!;
+    const newMode = meta[2]!;
+    const status = meta[5];
+    const added = status === "A";
+    const deleted = status === "D";
+    if (
+      (!added && !modes.has(oldMode!)) ||
+      (!deleted && !modes.has(newMode!)) ||
+      (added && oldMode !== "000000") ||
+      (deleted && newMode !== "000000") ||
+      (!cumulative &&
+        (status === "T" ||
+          (!added &&
+            !deleted &&
+            (oldMode === "120000") !== (newMode === "120000"))))
+    )
+      throw new GitIntegrationError("invalid-candidate");
+    const path = fields[i + 1]!;
+    try {
+      treePath(path);
+    } catch {
+      throw new GitIntegrationError("invalid-candidate");
+    }
+    if (
+      expectation &&
+      (fields.length !== 2 ||
+        status !== "M" ||
+        oldMode !== newMode ||
+        newMode === "120000" ||
+        path !== expectation.path)
+    )
+      throw new GitIntegrationError("invalid-candidate");
+    if (seen.has(path)) throw new GitIntegrationError("invalid-candidate");
+    seen.add(path);
+    changes.push({ path, oldMode, newMode });
+    if (newMode === "120000") symlinks.push({ path, oid: meta[4]! });
+    if (changes.length > changeCountLimit)
+      throw new GitIntegrationError("invalid-candidate");
+  }
+  return { changes, symlinks };
+}
+
+const forbiddenRepositoryFiles = [
+  "objects/info/alternates",
+  "objects/info/http-alternates",
+  "info/grafts",
+  "shallow",
+  "config.worktree",
+];
+
+export function validateRepositoryConfig(configuration: string) {
+  const allowed: Record<string, readonly string[]> = {
+    "core.repositoryformatversion": ["0"],
+    "core.filemode": ["true", "false"],
+    "core.ignorecase": ["true", "false"],
+    "core.precomposeunicode": ["true", "false"],
+    "core.bare": ["true"],
+    "core.logallrefupdates": ["true", "false"],
+    "extensions.objectformat": ["sha1"],
+  };
+  const seen = new Set<string>();
+  for (const entry of configuration.split("\0").filter(Boolean)) {
+    const separator = entry.indexOf("\n");
+    const key = entry.slice(0, separator);
+    const value = entry.slice(separator + 1);
+    if (
+      separator < 1 ||
+      !Object.hasOwn(allowed, key) ||
+      !allowed[key]?.includes(value) ||
+      seen.has(key)
+    )
+      throw new GitIntegrationError("unsafe-repository");
+    seen.add(key);
+  }
+  if (!seen.has("core.bare"))
+    throw new GitIntegrationError("unsafe-repository");
+}
+
+export function checkLocalIntegrationRepositoryFiles(repository: string) {
+  const directory = lstatSync(repository);
+  const config = lstatSync(join(repository, "config"));
+  if (!directory.isDirectory() || !config.isFile() || config.size > 4096)
+    throw new GitIntegrationError("unsafe-repository");
+  for (const path of forbiddenRepositoryFiles) {
+    if (lstatSync(join(repository, path), { throwIfNoEntry: false }))
+      throw new GitIntegrationError("unsafe-repository");
+  }
+}
+
+/** Read immutable tree paths from the trusted local repository. */
+export function localGoalChangedPaths(
+  repository: string,
+  base: string,
+  head: string,
+  remoteBase?: string,
+) {
+  oid(base);
+  oid(head);
+  checkLocalIntegrationRepositoryFiles(repository);
+  const git = (args: readonly string[], maxBuffer = outputLimit) =>
+    execFileSync(
+      "/usr/bin/git",
+      [`--git-dir=${repository}`, "--no-pager", ...gitConfigArgs, ...args],
+      {
+        cwd: repository,
+        env: gitEnv,
+        timeout: 10_000,
+        killSignal: "SIGKILL",
+        maxBuffer,
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+  validateRepositoryConfig(
+    git(["config", "--local", "--no-includes", "--null", "--list"]).toString(
+      "utf8",
+    ),
+  );
+  if (remoteBase !== undefined) {
+    oid(remoteBase);
+    if (base !== remoteBase)
+      git(["merge-base", "--is-ancestor", base, remoteBase]);
+    base = oid(
+      git(["merge-base", "--all", remoteBase, head]).toString("utf8").trim(),
+    );
+  }
+  return parseTreeDiff(
+    git(treeDiffArgs(base, head), treeDiffMaxBuffer),
+    undefined,
+    true,
+  )
+    .changes.map(({ path }) => path)
+    .sort();
+}
+
 /** Trusted-host local boundary; it does not authorize a candidate. Callers must
  * durably record an independently authenticated human approval before advance.
  * No remotes, merges, branch checkouts, hooks, filters or user settings are used.
@@ -538,13 +712,7 @@ export class LocalGitIntegration {
         config.size > 4096
       )
         throw new GitIntegrationError("unsafe-repository");
-      for (const path of [
-        "objects/info/alternates",
-        "objects/info/http-alternates",
-        "info/grafts",
-        "shallow",
-        "config.worktree",
-      ]) {
+      for (const path of forbiddenRepositoryFiles) {
         if (await exists(join(this.#config.repository, path)))
           throw new GitIntegrationError("unsafe-repository");
       }
@@ -560,31 +728,8 @@ export class LocalGitIntegration {
           "--list",
         ])
       ).toString("utf8");
-      const allowed: Record<string, readonly string[]> = {
-        "core.repositoryformatversion": ["0"],
-        "core.filemode": ["true", "false"],
-        "core.ignorecase": ["true", "false"],
-        "core.precomposeunicode": ["true", "false"],
-        "core.bare": ["true"],
-        "core.logallrefupdates": ["true", "false"],
-        "extensions.objectformat": ["sha1"],
-      };
-      const seen = new Set<string>();
-      for (const entry of configuration.split("\0").filter(Boolean)) {
-        const separator = entry.indexOf("\n");
-        const key = entry.slice(0, separator);
-        const value = entry.slice(separator + 1);
-        if (
-          separator < 1 ||
-          !Object.hasOwn(allowed, key) ||
-          !allowed[key]?.includes(value) ||
-          seen.has(key)
-        )
-          throw new GitIntegrationError("unsafe-repository");
-        seen.add(key);
-      }
+      validateRepositoryConfig(configuration);
       if (
-        !seen.has("core.bare") ||
         (await this.#git(["rev-parse", "--is-bare-repository"]))
           .toString("utf8")
           .trim() !== "true" ||
@@ -839,79 +984,13 @@ export class LocalGitIntegration {
       .trim();
     if (parents !== `${candidate} ${base}`)
       throw new GitIntegrationError("invalid-candidate");
-    const raw = await this.#run(
-      [
-        "diff-tree",
-        "--no-commit-id",
-        "--raw",
-        "-r",
-        "-z",
-        "--no-renames",
-        "--full-index",
-        base,
-        candidate,
-      ],
-      {
-        gitDir: this.#config.repository,
-        cwd: this.#config.repository,
-        maxBuffer: 64 * 1024 * 1024,
-        timeout: 60_000,
-      },
-    );
-    const decoded = raw.toString("utf8");
-    if (!Buffer.from(decoded, "utf8").equals(raw))
-      throw new GitIntegrationError("invalid-candidate");
-    const fields = decoded.split("\0");
-    if (fields.pop() !== "" || fields.length % 2 !== 0)
-      throw new GitIntegrationError("invalid-candidate");
-    const modes = new Set(["100644", "100755", "120000"]);
-    const changes: { path: string; oldMode: string; newMode: string }[] = [];
-    const symlinks: { path: string; oid: string }[] = [];
-    const seen = new Set<string>();
-    for (let i = 0; i < fields.length; i += 2) {
-      const meta =
-        /^:(\d{6}) (\d{6}) ([a-f0-9]{40}) ([a-f0-9]{40}) ([AMD])$/.exec(
-          fields[i]!,
-        );
-      if (!meta) throw new GitIntegrationError("invalid-candidate");
-      const oldMode = meta[1]!;
-      const newMode = meta[2]!;
-      const status = meta[5];
-      const added = status === "A";
-      const deleted = status === "D";
-      if (
-        (!added && !modes.has(oldMode!)) ||
-        (!deleted && !modes.has(newMode!)) ||
-        (added && oldMode !== "000000") ||
-        (deleted && newMode !== "000000") ||
-        // blob <-> symlink is a type change, not a modification
-        (!added &&
-          !deleted &&
-          (oldMode === "120000") !== (newMode === "120000"))
-      )
-        throw new GitIntegrationError("invalid-candidate");
-      const path = fields[i + 1]!;
-      try {
-        treePath(path);
-      } catch {
-        throw new GitIntegrationError("invalid-candidate");
-      }
-      if (
-        expectation &&
-        (fields.length !== 2 ||
-          status !== "M" ||
-          oldMode !== newMode ||
-          newMode === "120000" ||
-          path !== expectation.path)
-      )
-        throw new GitIntegrationError("invalid-candidate");
-      if (seen.has(path)) throw new GitIntegrationError("invalid-candidate");
-      seen.add(path);
-      changes.push({ path, oldMode, newMode });
-      if (newMode === "120000") symlinks.push({ path, oid: meta[4]! });
-      if (changes.length > changeCountLimit)
-        throw new GitIntegrationError("invalid-candidate");
-    }
+    const raw = await this.#run(treeDiffArgs(base, candidate), {
+      gitDir: this.#config.repository,
+      cwd: this.#config.repository,
+      maxBuffer: treeDiffMaxBuffer,
+      timeout: 60_000,
+    });
+    const { changes, symlinks } = parseTreeDiff(raw, expectation);
     if (changes.length === 0)
       throw new GitIntegrationError("invalid-candidate");
     const links = symlinks.length

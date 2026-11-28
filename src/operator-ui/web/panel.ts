@@ -1,3 +1,4 @@
+import { escapeTerminalControls } from "../../local-orchestrator/display-text.ts";
 import {
   proposalWithheldFields,
   type ProposalScreenedField,
@@ -214,6 +215,8 @@ function answerError(code: string) {
       return "適用ルールが変わりました。もう一度確認してください。";
     case "invalid-transition":
       return "この提案はすでに判断待ちではありません。";
+    case "human-review-required":
+      return "人の確認が必要なパスを確認してください。";
     case "approval-forbidden":
       return "現在のポリシーではパネルから回答できません。";
     case "goal-pr-open":
@@ -238,6 +241,10 @@ function proposalList(
   return "withheld" in value
     ? textElement("p", withheldText)
     : textElement("pre", value.join("\n") || "なし", classes);
+}
+
+function reviewPathList(paths: readonly string[]) {
+  return proposalList(paths.map(escapeTerminalControls));
 }
 
 const proposalFieldLabels: Record<ProposalScreenedField, string> = {
@@ -577,6 +584,14 @@ function proposalEvidence(
   if (proposal.kind === "integration") {
     evidence = facts([
       ["変更パス", proposalList(proposal.changedPaths)],
+      ...(proposal.humanReviewPaths?.length
+        ? [
+            [
+              "人の確認が必要なパス",
+              reviewPathList(proposal.humanReviewPaths),
+            ] as [string, Node],
+          ]
+        : []),
       [
         "変更規模",
         typeof proposal.diffStat === "string"
@@ -799,6 +814,7 @@ export function createInboxPanel(
     status: HTMLElement,
     done: () => void,
     takeover?: true,
+    acknowledgeProtected?: string,
   ) {
     if (answering) return;
     if (
@@ -822,6 +838,9 @@ export function createInboxPanel(
       digest,
       decision,
       ...(takeover && { takeover }),
+      ...(acknowledgeProtected && {
+        acknowledgeProtected,
+      }),
     }));
     function report(code: string) {
       const message = textElement("p", answerError(code), "status-error");
@@ -923,6 +942,9 @@ export function createInboxPanel(
           ? `${pinned.length} 件を承認します。`
           : `「${title}」を${integration ? "統合" : "承認"}します。`;
     const msg = textElement("bdi", message, "q");
+    const protectedEvidence = group("div", "stack");
+    protectedEvidence.hidden = true;
+    let acknowledgeProtected: string | undefined;
     const cancel = action("戻す", "cancel-answer", () => {
       close();
       trigger.focus();
@@ -954,6 +976,7 @@ export function createInboxPanel(
               }
             },
             takeover ? true : undefined,
+            acknowledgeProtected,
           );
         },
         answer === "reject" ? "btn danger" : "btn primary",
@@ -964,6 +987,7 @@ export function createInboxPanel(
       "div",
       rejectOnly ? "confirm reject" : "confirm",
       msg,
+      protectedEvidence,
       cancel,
       ...(decline ? [decline] : []),
       submit,
@@ -990,7 +1014,13 @@ export function createInboxPanel(
           const { answer } = item;
           try {
             const proposal = await validate(answer);
-            return { masked: Boolean(proposal.maskedFields?.length) };
+            return {
+              masked: Boolean(proposal.maskedFields?.length),
+              ...(proposal.kind === "integration" && {
+                protectedPaths: proposal.protectedPaths,
+                protectedDigest: proposal.protectedDigest,
+              }),
+            };
           } catch (error) {
             const code = error instanceof Error ? error.message : "read-failed";
             if (code === "stale-digest") staleAnswer(answer, item);
@@ -1011,6 +1041,29 @@ export function createInboxPanel(
           messages.some((result) => typeof result === "object" && result.masked)
         )
           msg.textContent = `${message} 伏せ字を含む提案があります。`;
+        const protectedPaths = messages.flatMap((result) =>
+          typeof result === "object" ? (result.protectedPaths ?? []) : [],
+        );
+        if (protectedPaths.length) {
+          if (pinned.length === 1) {
+            const result = messages[0];
+            if (typeof result === "object")
+              acknowledgeProtected = result.protectedDigest;
+            protectedEvidence.hidden = false;
+            protectedEvidence.replaceChildren(
+              textElement(
+                "p",
+                "保護対象の変更を確認し、承認して統合を確定します。",
+              ),
+              facts([["確認するパス", reviewPathList(protectedPaths)]]),
+            );
+            submit.textContent = "パスを確認して統合を確定";
+          } else {
+            errors.push(
+              "人の確認が必要なパスを含む提案は個別に承認してください。",
+            );
+          }
+        }
         status.replaceChildren(
           ...errors.map((error) => textElement("p", error, "warning")),
         );
@@ -1215,7 +1268,7 @@ export function createInboxPanel(
       updateButtons();
     }
     let updateSelection: (() => void) | undefined;
-    if (options.batch && answer?.approve) {
+    if (options.batch && answer?.approve && !answer.humanReviewRequired) {
       const checkbox = textElement("input", "", "check");
       checkbox.type = "checkbox";
       checkbox.dataset.focusKey = `choose:${item.id}`;
@@ -1253,7 +1306,10 @@ export function createInboxPanel(
         `approve:${item.id}`,
         () => {
           if (button.disabled || answering || sending) return;
-          if (detail.hidden)
+          if (
+            detail.hidden ||
+            (viewed?.kind === "integration" && viewed.protectedPaths?.length)
+          )
             confirm(answerArea, [item], "approve", button, actions, status);
           else {
             cancelConfirmation?.();
@@ -2934,7 +2990,11 @@ function confirmedAction(
 }
 
 function autoMergeBlock(goal: GoalDetail) {
-  const { enabled } = goal.publish;
+  const { enabled, humanReviewPaths } = goal.publish;
+  if (goal.publish.humanReviewDiffUnavailable)
+    return "変更パスを確認できないため、自動マージは無効です。";
+  if (humanReviewPaths?.length)
+    return "人の確認が必要なパスを変更しているため、自動マージは無効です。";
   if (!enabled) return "プロジェクトで PR 公開が無効です。";
   if (goal.status === "cancelled") return "Goal は取り消し済みです。";
   if (goal.prState === "closed") return "PR はクローズ済みです。";
@@ -3206,6 +3266,18 @@ function prDecisionCard(
     ...(publish.failure
       ? [textElement("p", publishFailures[publish.failure][1], "meta")]
       : []),
+    ...(publish.humanReviewPaths?.length
+      ? [
+          textElement(
+            "p",
+            "指定されたパスの変更は操作画面で人が判断します。",
+            "muted",
+          ),
+          facts([
+            ["人の確認が必要なパス", reviewPathList(publish.humanReviewPaths)],
+          ]),
+        ]
+      : []),
     controls,
   );
 }
@@ -3261,6 +3333,14 @@ function prControls(
   status.setAttribute("role", "status");
   status.hidden = true;
   controls.append(actions, strip, status);
+  if (publish.humanReviewDiffUnavailable)
+    controls.prepend(
+      textElement(
+        "p",
+        "ベースのコミットを確認できません。GitHub で PR をレビューしてマージしてください。",
+        "meta",
+      ),
+    );
   const defaultMethod = publish.mergeMethod ?? "squash";
   let method = defaultMethod;
   const armed = publish.autoMergeEnabled;
@@ -3271,8 +3351,14 @@ function prControls(
   const noChecks = publish.checks === "none";
   const unknownChecks =
     publish.checks === "unknown" || publish.checks === undefined;
-  const canMerge = !publish.failure && !blocked && (ready || noChecks);
+  const canMerge =
+    !publish.humanReviewDiffUnavailable &&
+    !publish.failure &&
+    !blocked &&
+    (ready || noChecks);
   const canAuto = Boolean(
+    !publish.humanReviewDiffUnavailable &&
+    !publish.humanReviewPaths?.length &&
     permissions.autoMerge &&
     publish.enabled &&
     !publish.failure &&
@@ -3378,6 +3464,16 @@ function prControls(
     strip.setAttribute("aria-label", label);
     strip.replaceChildren(
       textElement("span", messages[kind], "grow"),
+      ...(kind === "merge" && publish.humanReviewPaths?.length
+        ? [
+            facts([
+              [
+                "人の確認が必要なパス",
+                reviewPathList(publish.humanReviewPaths),
+              ],
+            ]),
+          ]
+        : []),
       back,
       submit,
     );
@@ -3577,7 +3673,12 @@ export function goalPublishPanel(
   refresh: (message?: string) => void,
 ) {
   const publish = goal.publish;
-  if (!publish.enabled && publish.state === "disabled") return [];
+  if (
+    !publish.enabled &&
+    publish.state === "disabled" &&
+    !publish.humanReviewPaths?.length
+  )
+    return [];
 
   const isPr = publish.prNumber !== undefined;
   const stateLabel =
@@ -3685,6 +3786,16 @@ export function goalPublishPanel(
       "card stack goal-publish",
       ...(!isPr ? [sectionTitle("PR 公開")] : []),
       state,
+      ...(publish.humanReviewPaths?.length
+        ? [
+            facts([
+              [
+                "人の確認が必要なパス",
+                reviewPathList(publish.humanReviewPaths),
+              ],
+            ]),
+          ]
+        : []),
       ...(isPr
         ? [prDetailFacts(publish)]
         : [facts([["ブランチ", publish.branch]])]),

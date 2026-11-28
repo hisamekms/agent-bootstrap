@@ -1,3 +1,4 @@
+import { goalHumanReviewReader } from "../../src/local-orchestrator/human-review-paths.ts";
 import { GoalPublisher } from "../../src/publish/goals.ts";
 import { githubGh } from "../../src/publish/github-gh.ts";
 import { EnvironmentStore } from "../../src/environments/store.ts";
@@ -6,7 +7,7 @@ import { codexProvider, siwcCodexEndpoint } from "../../src/codex-exec.ts";
 import { siwcProvider, siwcSandboxCredential } from "../../src/siwc.ts";
 import { listenOperatorApi } from "../../src/local-orchestrator/operator-api.ts";
 import { secretTestFacts } from "../../src/local-orchestrator/secret-test-record.ts";
-import { loadConfig } from "../../src/config/layers.ts";
+import { loadConfig, readLayer } from "../../src/config/layers.ts";
 import { ActorConfigError, ConfigError } from "../../src/config/messages.ts";
 import { MsbHomeError, requireMsbHome } from "../../src/config/msb-home.ts";
 import { driftWarning } from "../../src/config/projects.ts";
@@ -495,6 +496,16 @@ async function launchConcierge(
     if (!store) throw new Error("Concierge state unavailable");
     const host = observed.host;
     setStage("open operator API");
+    store.configureHumanReview(
+      goalHumanReviewReader(
+        directory,
+        () =>
+          readLayer("local", configDirectory, {
+            ...process.env,
+            MSB_HOME: home,
+          }).review?.humanPaths ?? [],
+      ),
+    );
     publisher = new GoalPublisher(
       store,
       directory,

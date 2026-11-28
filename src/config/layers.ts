@@ -1,3 +1,4 @@
+import { validateHumanReviewPatterns } from "../local-orchestrator/human-review-paths.ts";
 import {
   autoMergeMethods,
   mergeMethods,
@@ -109,6 +110,7 @@ export interface Config {
   microsandbox?: { home: string };
   repositories?: { root: string };
   verification?: VerificationConfig;
+  review?: { humanPaths: readonly string[] };
   hostChecks?: readonly HostCheckDeclaration[];
   claude?: Record<string, unknown>;
   profiles?: Profiles;
@@ -590,10 +592,12 @@ export function parseConfig(
     );
   if (layer === "user")
     keys.push("volumes", "secrets", "microsandbox", "repositories");
-  if (layer === "local") keys.push("hostChecks");
+  if (layer === "local") keys.push("hostChecks", "review");
   const raw = record(value, key, next);
   if (Object.hasOwn(raw, "hostChecks") && layer !== "local")
     invalid("hostChecks", "Allowed only in private local.json.", next);
+  if (Object.hasOwn(raw, "review") && layer !== "local")
+    invalid("review.humanPaths", "Allowed only in private local.json.", next);
   validateActorConfig(raw, layer !== "approved", next);
   if (Object.hasOwn(raw, "microsandbox") && layer !== "user")
     invalid(
@@ -942,6 +946,20 @@ export function parseConfig(
     }
   }
   const config = raw as unknown as Config;
+  if (Object.hasOwn(raw, "review")) {
+    const review = record(raw.review, "review", next, ["humanPaths"]);
+    try {
+      config.review = {
+        humanPaths: validateHumanReviewPatterns(review.humanPaths),
+      };
+    } catch {
+      invalid(
+        "review.humanPaths",
+        "Use up to 64 distinct relative patterns of at most 160 characters. ** must occupy a whole path segment.",
+        next,
+      );
+    }
+  }
   return Object.hasOwn(raw, "hostChecks")
     ? { ...config, hostChecks: parseHostChecks(raw.hostChecks, next) }
     : config;
@@ -1025,6 +1043,18 @@ export function mergeConfig(
   if (user.repositories) {
     config.repositories = user.repositories;
     sources["repositories.root"] = "user";
+  }
+  for (const layer of ["user", "approved"] as const) {
+    if (Object.hasOwn(layer === "user" ? user : (approved ?? {}), "review"))
+      invalid(
+        "review.humanPaths",
+        "Allowed only in private local.json.",
+        layerFile(layer, env, directory),
+      );
+  }
+  if (local.review) {
+    config.review = local.review;
+    sources["review.humanPaths"] = "local";
   }
   if (local.hostChecks) {
     validateLocalHostChecks(local.hostChecks, user, env, directory);

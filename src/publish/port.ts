@@ -68,6 +68,7 @@ export interface PublishPullRequest extends PublishPrFacts {
   url: string;
   state: "open" | "merged" | "closed";
   head: string;
+  baseHead?: string;
   checks?: PublishChecks;
   autoMerge: AutoMerge;
 }
@@ -118,6 +119,12 @@ export interface PublishProvider {
     destination: PublishDestination,
     head: string,
     expectedRemoteHead: string | null,
+  ): Promise<void>;
+  ensureReviewBase(
+    destination: PublishDestination,
+    repository: string,
+    baseHead: string,
+    authorize: (transfer: boolean) => void,
   ): Promise<void>;
   findPullRequest(
     destination: PublishDestination,

@@ -1,3 +1,5 @@
+import { escapeTerminalControls } from "./display-text.ts";
+export { escapeTerminalControls } from "./display-text.ts";
 import {
   configuredCredentialScanner,
   type CredentialScanner,
@@ -34,16 +36,6 @@ import {
 export type AnalysisCommand =
   | { kind: "analyze"; out?: string; sql?: string; audit?: string }
   | { kind: "denials"; since?: string; limit?: number };
-
-const terminalControls = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
-export function escapeTerminalControls(text: string): string {
-  return text.replace(terminalControls, (character) =>
-    character
-      .split("")
-      .map((unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`)
-      .join(""),
-  );
-}
 
 export function runDuckDb(args: readonly string[], input?: string) {
   return spawnSync("mise", [...miseArgs, ...args], {
