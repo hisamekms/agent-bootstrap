@@ -1,7 +1,7 @@
 # Sandbox profiles
 
-The `base`, `db`, `browser`, and `concierge` images are configured. The
-`bun` profile is available after a local build writes its lock entry.
+The `base`, `db`, `browser`, `concierge`, `bun`, and `bun-glibc` images are
+configured.
 
 Some tasks need a database or a browser in the VM, and most do not. A
 **sandbox profile** names one VM environment: a digest-pinned image plus
@@ -11,13 +11,14 @@ which stays per adapter. Each VM still lives for one invocation.
 
 ## Profiles
 
-| Profile     | Image contents                             | Intended use                                |
-| ----------- | ------------------------------------------ | ------------------------------------------- |
-| `base`      | Alpine 3.23 with the Verification account  | Default for existing trusted-host roles     |
-| `db`        | `base` plus SQLite and PostgreSQL          | Database tests and migrations               |
-| `browser`   | `db` plus headless Chromium and Playwright | End-to-end tests                            |
-| `concierge` | `base` plus socat and Git                  | Concierge MCP stdio relay and local history |
-| `bun`       | Alpine 3.23 with Bun 1.4.5, Git and bash   | Bun/TypeScript development and verification |
+| Profile     | Image contents                             | Intended use                                 |
+| ----------- | ------------------------------------------ | -------------------------------------------- |
+| `base`      | Alpine 3.23 with the Verification account  | Default for existing trusted-host roles      |
+| `db`        | `base` plus SQLite and PostgreSQL          | Database tests and migrations                |
+| `browser`   | `db` plus headless Chromium and Playwright | End-to-end tests                             |
+| `concierge` | `base` plus socat and Git                  | Concierge MCP stdio relay and local history  |
+| `bun`       | Alpine 3.23 with Bun 1.4.5, Git and bash   | Bun/TypeScript development and verification  |
+| `bun-glibc` | Debian 13 with Bun 1.4.5, Git and bash     | Bun workloads with native glibc dependencies |
 
 Images are built ahead of time and pinned by digest, because a VM has no
 package network. The Concierge runs with networking disabled. It uses socat
@@ -37,6 +38,7 @@ export const PROFILE_NAMES = [
   "browser",
   "concierge",
   "bun",
+  "bun-glibc",
 ] as const;
 export type ProfileName = (typeof PROFILE_NAMES)[number];
 export interface SandboxProfile {
@@ -50,13 +52,15 @@ export type ProfileRole =
   | "Worker"
   | "Reviewer"
   | "Verification"
-  | "Concierge";
+  | "Concierge"
+  | "Provisioner";
 /** Which profiles each role may request. */
 export const ROLE_PROFILES: Readonly<
   Record<ProfileRole, readonly ProfileName[]>
 >;
 //   Coordinator, Planner, Reviewer: ["base"]
-//   Worker, Verification: ["base", "db", "browser", "bun"]
+//   Worker, Verification: ["base", "db", "browser", "bun", "bun-glibc"]
+//   Provisioner: ["bun", "bun-glibc"]
 //   Concierge: ["concierge"]
 export class ProfileCatalog {
   constructor(profiles: Partial<Record<ProfileName, SandboxProfile>>); // must include base; validates; deep-copies and freezes
@@ -89,7 +93,7 @@ the audit cannot name one image while another boots.
 
 Verification runs suites as the guest account `verify` with UID and GID 1000
 and home `/home/verify`. The account is built into `base`, `db`, `browser`
-and `bun`. This is the default and requires no Verification setting.
+`bun`, and `bun-glibc`. This is the default and requires no Verification setting.
 
 Microsandbox 0.7.16 supports `exec --user verify` for direct commands.
 The configured Verification wrapper uses the same user via `su` so the
@@ -140,9 +144,9 @@ MSB_HOME=/absolute/msb-home bun run spike/images/verification-non-root-smoke.ts 
   - `image TEXT CHECK (image IS NULL OR (length(image) = 64 AND image NOT GLOB '*[^0-9a-f]*'))`
 - `AuditInput` gains optional `profile` and `image`. Both are allowed only on
   an `operation.requested` event for `sandbox.create`, and only together.
-- New databases use v9. Opening a v4 through v8 database for writing
-  upgrades it to v9 and preserves its rows and sequence watermark.
-  v7 added `bun` to the profile CHECK and preserved v6 Concierge details.
+- New databases use v10. Opening a v4 through v9 database for writing
+  upgrades it to v10 and preserves its rows and sequence watermark.
+  v7 added `bun` to the profile CHECK. v10 adds `bun-glibc`.
 - Versions 1–3 still open and read, but writing `profile`, `image` or role
   `Verification` to them fails closed with `invalid-event` or
   `append-failed`. This is the same pattern v3 used for `provider.egress`.
@@ -205,15 +209,16 @@ needs a security review.
 Each profile is a set of **features**, and composition happens when the image
 is built. A request still names one profile.
 
-| Profile     | Base           | Features                                |
-| ----------- | -------------- | --------------------------------------- |
-| `db`        | Alpine 3.23    | `sqlite`, `postgres`, `git`             |
-| `browser`   | Debian 13 slim | `sqlite`, `postgres`, `chromium`, `git` |
-| `concierge` | Alpine 3.23    | `vsock-relay`, `zstd`, `git`            |
-| `bun`       | Alpine 3.23    | `bun`, `zstd`, `git`                    |
+| Profile     | Base           | Features                                             |
+| ----------- | -------------- | ---------------------------------------------------- |
+| `db`        | Alpine 3.23    | `sqlite`, `postgres`, `git`                          |
+| `browser`   | Debian 13 slim | `sqlite`, `postgres`, `chromium`, `git`              |
+| `concierge` | Alpine 3.23    | `vsock-relay`, `zstd`, `git`                         |
+| `bun`       | Alpine 3.23    | `bun`, `zstd`, `git`, `bash`                         |
+| `bun-glibc` | Debian 13 slim | `bun`, `zstd`, `git`, `bash`, Verification utilities |
 
 The `base` profile builds from the pinned upstream Alpine image and adds the
-`verification-user` feature. The `db`, `browser` and `bun` recipes also
+`verification-user` feature. The `db`, `browser`, `bun`, and `bun-glibc` recipes also
 include this feature. The lock holds the built base profile under
 `profiles.base` and keeps the upstream Alpine reference under `base` for
 builds. Use `IMAGE_REBUILD_ALL=1` for a coordinated recipe change affecting
@@ -234,6 +239,40 @@ The build VM checks the extracted binary hash before making it executable
 and adding the `bunx` symlink. The smoke test checks Bun 1.4.5, Git and bash. The `bash` feature pins
 Alpine's signed bash and readline packages, because target suites and guest
 scripts often assume `/bin/bash`.
+
+### `bun-glibc`
+
+Use `bun-glibc` for native Linux aarch64 dependencies that require glibc,
+such as the `libz3` bundled with Apalache. It uses Debian trixie with
+2048 MiB and 2 CPUs. Choose it with `verification.profile` in the private
+project configuration. With environment delivery enabled, Java from the
+mise layer and Apalache from the artifacts layer are available to the suite.
+The mise release is the static musl build in both Bun images. It selects the
+Java build when it runs, so the Debian image receives a glibc JDK.
+
+The Provisioner uses the consuming profile's image. Cache keys for Bun
+dependencies, mise tools, and artifacts keep Alpine and Debian builds
+separate. `environment build` builds the environment for the Verification
+profile only. When Verification uses `bun-glibc`, an Executor task on `bun`
+has no prebuilt environment and fails with `env-missing` unless
+`environment.autoBuild` is on. Run such Executor tasks on `bun-glibc` too, or
+turn on `autoBuild`.
+
+Bun 1.4.5 for glibc comes from the official aarch64 ZIP, staged at
+`.local/bun/1.4.5/bun-linux-aarch64.zip`. `BUN_GLIBC_ARCHIVE_SHA256` pins
+the ZIP (it matches the release's `SHASUMS256.txt`) and
+`BUN_GLIBC_BINARY_SHA256` pins `bun-linux-aarch64/bun`. Update both with
+`BUN_VERSION`. The host checks the ZIP hash before staging it in
+`/tmp/pkgs`. The Debian build installs `unzip` through apt and checks the
+binary hash before installing Bun. The image smoke runs Bun as the `verify`
+user with `setpriv`, checks bash and Git, and checks `ldd --version` for
+glibc. The builder adds the lock entry after the smoke passes.
+
+Evidence (2026-11-29): `spike/environments/wadachi.ts` ran wadachi's
+`bun verify` and then `bmc:quint:run` (Apalache 0.62.4,
+`JVM_ARGS=-Xmx768m`) in `bun-glibc` with no network, using the cached
+environment. Both passed. On Alpine the same Apalache crashed with SIGSEGV
+in `libz3`.
 
 ### Build steps (Alpine)
 
@@ -268,14 +307,14 @@ scripts often assume `/bin/bash`.
    digests, recipe digest). The lock file is what a `ProfileCatalog` is built
    from. Rebuilding is a deliberate lock update.
 
-### Debian build (`browser`)
+### Debian build (`browser` and `bun-glibc`)
 
 A recipe has a base kind. `alpine` is the flow above. `debian-snapshot`
 installs with apt from a fixed `snapshot.debian.org` timestamp
-(`20261129T000000Z`) instead of host-pinned files. Features list apt package
-names only. The recipe digest covers the base reference, the timestamp, the
-three `InRelease` SHA-256 pins, the sorted apt names, the setup scripts and the
-limits.
+(`20261129T000000Z`). Features list apt package names and may also include
+pinned host files. The recipe digest covers the base reference, the timestamp,
+the three `InRelease` SHA-256 pins, the sorted apt names, any staged file
+hashes, the setup scripts, and the limits.
 
 1. **Build VM.** Started from the pinned
    `debian@sha256:65d15c0a…` with `--no-net`, `allow@dns`,
@@ -293,7 +332,7 @@ limits.
    file, a hash mismatch, or extra release metadata in the apt lists directory
    stops the build. The script then runs `apt-get install` with
    `--no-install-recommends` for the feature packages plus `ca-certificates`.
-   The setup scripts add the Debian `agent-bootstrap-postgres` helper
+   The browser setup scripts add the Debian `agent-bootstrap-postgres` helper
    (binaries in `/usr/lib/postgresql/17/bin`; the
    random cluster the package creates is dropped), and
    `agent-bootstrap-chromium` (`chromium --headless --no-sandbox
@@ -313,8 +352,9 @@ limits.
    normalizer handles GNU long names. The builder's size cap is 4 GiB (the
    root filesystem is about 1 GiB) and `normalizeLayer` holds the whole
    archive in memory; acceptable for now.
-7. **Smoke test** (no network): SQLite and PostgreSQL as for `db`, headless
-   Chromium dumping a `data:` page, and `git --version`.
+7. **Smoke test** (no network). For `browser`, it checks SQLite and PostgreSQL
+   as for `db`, headless Chromium dumping a `data:` page, and Git.
+   For `bun-glibc`, it checks the tools and user described above.
 
 ### Image digest check at run time
 

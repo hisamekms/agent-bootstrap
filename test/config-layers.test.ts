@@ -74,6 +74,14 @@ function commitDeclaration(repo: string, contents?: string, mode = 0o644) {
   fixtureGit(repo, "commit", "--allow-empty", "-m", "declare");
 }
 
+test("local Verification accepts the Debian Bun profile", () => {
+  const verification = { profile: "bun-glibc", argv: ["bun", "verify"] };
+  assert.deepEqual(
+    parseConfig({ version: 1, verification }, "local").verification,
+    verification,
+  );
+});
+
 const verification = (arg: string) => ({ profile: "bun", argv: ["bun", arg] });
 
 test("commit conventions come from the approved declaration or a whole local override", async (t) => {

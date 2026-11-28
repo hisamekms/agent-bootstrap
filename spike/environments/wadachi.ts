@@ -1,3 +1,4 @@
+import { VERIFICATION_LIFETIME_GRACE_MS } from "../../src/sandbox-runtime.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -65,10 +66,16 @@ async function main(args: string[]) {
   const lock = parseProfileLock(
     await readFile(join(bootstrapRoot, PROFILE_LOCK_PATH), "utf8"),
   );
-  const profile = lock.profiles.bun;
-  assert.ok(lock.base && profile, "Prepare the pinned Bun profile.");
+  const profileName = "bun-glibc";
+  const profile = lock.profiles[profileName];
+  assert.ok(lock.base && profile, "Prepare the pinned bun-glibc profile.");
   const tree = await LocalGitIntegration.committedTree(project.identity);
-  const plan = await planEnvironment(tree, profile.image.slice(-64), settings);
+  const plan = await planEnvironment(
+    tree,
+    profile.image.slice(-64),
+    settings,
+    profileName,
+  );
   assert.ok(
     plan.bun &&
       plan.layers.some(
@@ -150,7 +157,7 @@ async function main(args: string[]) {
     );
     const held = await ensure({
       role: "Verification",
-      profile: "bun",
+      profile: profileName,
       commit: tree.commit,
       executionId,
     });
@@ -176,7 +183,7 @@ async function main(args: string[]) {
       const workspace = await git.prepareWorkspace({ base: tree.commit });
       try {
         const { command } = configuredVerification({
-          profile: "bun",
+          profile: profileName,
           timeoutMs: 1_800_000,
           argv: [
             "/bin/sh",
@@ -190,6 +197,8 @@ async function main(args: string[]) {
               `printf '%s  %s\\n' '${jarPin}' "$cache/${jarPath}" | sha256sum -c -`,
               // apalache-mc adds -Xmx4096m without JVM_ARGS, too large for 2 GiB.
               "export JVM_ARGS=-Xmx768m",
+              "bun verify",
+              // bmc:quint is outside bun verify and is the step that needs glibc.
               "exec bun run bmc:quint:run",
             ].join("\n"),
           ],
@@ -197,7 +206,9 @@ async function main(args: string[]) {
         const result = await host.runVerification(
           {
             sandbox: {
-              profile: "bun",
+              profile: profileName,
+              // Match the product: without this the backend default (120 s) ends the VM.
+              maxLifetimeMs: command.timeoutMs + VERIFICATION_LIFETIME_GRACE_MS,
               repository: { gitDir: workspace.gitDir, tree: workspace.tree },
               environment: held.environment,
             },

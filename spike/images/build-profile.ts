@@ -144,17 +144,19 @@ async function main(): Promise<void> {
   let temporaryImage: string | undefined;
   try {
     let packageDir: string | undefined;
-    if (recipe.base.kind === "alpine") {
-      stage = "Alpine input verification";
-      await mkdir(join(work, "pkgs"), { mode: 0o700 });
-      const pinnedPackages = recipe.base.packageDir;
-      const inputs = [
+    const pinnedPackages =
+      recipe.base.kind === "alpine" ? recipe.base.packageDir : undefined;
+    const inputs = profileFiles(profile);
+    if (pinnedPackages !== undefined)
+      inputs.push(
         ...profilePackages(profile).map((item) => ({
           ...item,
           source: join(pinnedPackages, item.name),
         })),
-        ...profileFiles(profile),
-      ];
+      );
+    if (inputs.length) {
+      stage = "pinned input verification";
+      await mkdir(join(work, "pkgs"), { mode: 0o700 });
       for (const item of inputs) {
         const source = join(root, item.source);
         const target = join(work, "pkgs", item.name);

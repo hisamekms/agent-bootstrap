@@ -1,3 +1,4 @@
+import { projectEnvironmentProfile } from "../../src/onboarding/environment.ts";
 import { goalHumanReviewReader } from "../../src/local-orchestrator/human-review-paths.ts";
 import { GoalPublisher } from "../../src/publish/goals.ts";
 import { githubGh } from "../../src/publish/github-gh.ts";
@@ -556,7 +557,7 @@ async function launchConcierge(
           ...(effective.config.environment?.enabled
             ? {
                 taskEnvironment: {
-                  profile: profileLock.profiles.bun,
+                  profiles: profileLock.profiles,
                   allow: effective.config.environment.allow ?? [],
                   requireAudit: host.requireTaskEnvironmentAudit.bind(host),
                   host: {
@@ -606,7 +607,10 @@ async function launchConcierge(
           workplace,
           environment: createWorkplaceEnvironment({
             target,
-            profile: profileLock.profiles.bun,
+            profile: projectEnvironmentProfile(
+              profileLock,
+              verificationConfig?.profile,
+            ),
             host: systemHost,
             signal: workplace.signal,
             journal: store,

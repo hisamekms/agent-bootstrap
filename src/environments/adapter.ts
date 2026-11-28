@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isBunProfile, type BunProfileName } from "../sandbox-profiles.ts";
 import type { QuarantineReason } from "../egress-gateway.ts";
 import type { HostPort } from "../egress-policy.ts";
 
@@ -80,10 +81,19 @@ export interface EnvironmentAdapter {
 
 export const digestPattern = /^[a-f0-9]{64}$/;
 
+export function environmentProfileName(image: string): BunProfileName {
+  const name = /^localhost\/agent-bootstrap\/([^@]+)@sha256:[a-f0-9]{64}$/.exec(
+    image,
+  )?.[1];
+  if (!isBunProfile(name)) throw new EnvironmentError();
+  return name;
+}
+
 export async function identifyEnvironment(
   tree: EnvironmentTree,
   profileDigest: string,
   adapter: EnvironmentAdapter,
+  profile: BunProfileName = "bun",
 ) {
   if (!digestPattern.test(profileDigest)) throw new EnvironmentError();
   const layout = await adapter.layout(tree);
@@ -91,6 +101,8 @@ export async function identifyEnvironment(
   hash.update(
     JSON.stringify([profileDigest, adapter.name, adapter.recipeVersion]),
   );
+  // Alpine keys predate named profiles. Keep that namespace for existing caches.
+  if (profile !== "bun") hash.update(JSON.stringify([profile]));
   if (adapter.keyInputs) hash.update(JSON.stringify(adapter.keyInputs));
   let lock: Uint8Array | undefined;
   for (const path of [...new Set(layout.keyFiles)].sort()) {
@@ -99,5 +111,5 @@ export async function identifyEnvironment(
     hash.update(JSON.stringify([path, bytes?.length ?? null]));
     if (bytes) hash.update(bytes);
   }
-  return { key: hash.digest("hex"), layout, lock, profileDigest };
+  return { key: hash.digest("hex"), layout, lock, profileDigest, profile };
 }

@@ -214,7 +214,7 @@ export type EnsureTaskEnvironment = (input: {
   commit: string;
   profile: ProfileName | undefined;
   executionId: string | undefined;
-}) => Promise<{ environment: SandboxEnvironment; release(): void }>;
+}) => Promise<{ environment: SandboxEnvironment; release(): void } | undefined>;
 
 export const environmentLockMismatchNote =
   "The dependency declarations and bun.lock disagree. Make them consistent before Verification runs again.";

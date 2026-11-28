@@ -6,8 +6,16 @@ export const PROFILE_NAMES = [
   "browser",
   "concierge",
   "bun",
+  "bun-glibc",
 ] as const;
 export type ProfileName = (typeof PROFILE_NAMES)[number];
+
+export const BUN_PROFILES = Object.freeze(["bun", "bun-glibc"] as const);
+export type BunProfileName = (typeof BUN_PROFILES)[number];
+
+export function isBunProfile(name: unknown): name is BunProfileName {
+  return name === "bun" || name === "bun-glibc";
+}
 
 export interface SandboxProfile {
   /** `name@sha256:<64 hex>` */
@@ -34,10 +42,15 @@ export const ROLE_PROFILES: Readonly<
   Coordinator: Object.freeze(["base"] as const),
   Planner: Object.freeze(["base"] as const),
   Reviewer: Object.freeze(["base"] as const),
-  Worker: Object.freeze(["base", "db", "browser", "bun"] as const),
-  Verification: Object.freeze(["base", "db", "browser", "bun"] as const),
+  Worker: Object.freeze(["base", "db", "browser", ...BUN_PROFILES] as const),
+  Verification: Object.freeze([
+    "base",
+    "db",
+    "browser",
+    ...BUN_PROFILES,
+  ] as const),
   Concierge: Object.freeze(["concierge"] as const),
-  Provisioner: Object.freeze(["bun"] as const),
+  Provisioner: BUN_PROFILES,
 });
 
 const IMAGE = /^[a-zA-Z0-9][a-zA-Z0-9._/:-]*@sha256:([a-f0-9]{64})$/;

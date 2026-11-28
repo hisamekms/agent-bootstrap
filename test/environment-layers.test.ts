@@ -74,7 +74,7 @@ checksum = "sha256:${sha256(javaDownload)}"
 `;
 const tools = { tools: ["java"] };
 const profile = {
-  image: `localhost/agent-bootstrap/bun@sha256:${image}`,
+  image: `localhost/agent-bootstrap/bun-glibc@sha256:${image}`,
   recipeDigest: image,
   cpus: 2,
   memoryMiB: 2048,
@@ -121,6 +121,25 @@ async function staging(t: TestContext) {
   t.after(() => rm(root, { recursive: true, force: true }));
   return root;
 }
+
+test("Bun, Java and artifact cache identities distinguish the two Bun profiles", async () => {
+  const source = tree({
+    "package.json": "{}",
+    "mise.toml": declarations,
+    "mise.lock": committedLock,
+  });
+  const config = { mise: tools, artifacts: [artifact] };
+  // Use the same digest to verify that the profile name itself isolates the entries.
+  const alpine = await planEnvironment(source, image, config, "bun");
+  const debian = await planEnvironment(source, image, config, "bun-glibc");
+  assert.notEqual(debian.key, alpine.key);
+  assert.notEqual(debian.bun!.key, alpine.bun!.key);
+  assert.equal(debian.layers.length, 2);
+  for (const [index, { identity }] of debian.layers.entries()) {
+    assert.equal(identity.profile, "bun-glibc");
+    assert.notEqual(identity.key, alpine.layers[index]!.identity.key);
+  }
+});
 
 test("mise keys pin declaration, lock, image, recipe, release and build argv", async () => {
   const input = { "mise.toml": declarations, "mise.lock": committedLock };
@@ -618,6 +637,7 @@ test("the pinned release checks, Java archive lock and artifact reach Task deliv
   await writeFile(releasePath, release);
   await writeFile(artifactPath, artifactBytes);
 
+  const lock = { version: 1 as const, profiles: { "bun-glibc": profile } };
   const config = {
     mise: tools,
     artifacts: [artifact],
@@ -667,13 +687,14 @@ test("the pinned release checks, Java archive lock and artifact reach Task deliv
     join(target.configDirectory, "local.json"),
     JSON.stringify({
       version: 1,
+      verification: { profile: "bun-glibc", argv: ["bun", "verify"] },
       environment: { ...config, enabled: true },
     }),
     { mode: 0o600 },
   );
 
   await inspectEnvironment(target, profile, store);
-  const missing = await environmentDoctor(target, profile);
+  const missing = await environmentDoctor(target, lock);
   assert.equal(missing.status, "missing");
   assert.match(
     missing.detail,
@@ -713,6 +734,7 @@ test("the pinned release checks, Java archive lock and artifact reach Task deliv
     async run(args: readonly string[]) {
       calls++;
       if (args[0] === "create") {
+        assert.equal(args.at(-1), profile.image);
         const [input] = args[args.indexOf("--copy-dir") + 1]!.split(":");
         assert.deepEqual(
           await readFile(join(input!, "mise.tar.gz")).catch(() => undefined),
@@ -724,19 +746,24 @@ test("the pinned release checks, Java archive lock and artifact reach Task deliv
       return { code: 0, stdout: "" };
     },
   };
-  const plan = await planEnvironment(sourceTree, image, config);
+  const plan = await planEnvironment(sourceTree, image, config, "bun-glibc");
   const input = { tree: sourceTree, profile, allow: [] };
   const { layer, identity } = plan.layers[0]!;
   assert.equal(layer.kind, "mise");
   const options = {
     host,
-    profile,
+    profiles: lock.profiles,
     layers: config,
     allow: [],
     requireAudit() {},
   };
   await assert.rejects(
-    hostCheckArchiveDigest(options, target.project.identity, commit, "bun"),
+    hostCheckArchiveDigest(
+      options,
+      target.project.identity,
+      commit,
+      "bun-glibc",
+    ),
     { code: "env-missing" },
   );
   await assert.rejects(buildEnvironmentPlan(plan, input, host), {
@@ -780,7 +807,8 @@ test("the pinned release checks, Java archive lock and artifact reach Task deliv
           .split("\n")
           .filter((line) => !line.startsWith("chown "))
           .join("\n")
-          .replace("exec su -s /bin/sh nobody -c ", "/bin/sh -ec ");
+          .replace("exec su -s /bin/sh -c ", "/bin/sh -ec ")
+          .replace(/ -- nobody$/, "");
         const result = spawnSync("/bin/sh", ["-ec", local], {
           encoding: "utf8",
           env: { ...process.env, COPYFILE_DISABLE: "1" },
@@ -819,6 +847,7 @@ test("the pinned release checks, Java archive lock and artifact reach Task deliv
     key: identity.key,
     adapter: "mise",
     profileDigest: image,
+    profile: "bun-glibc" as const,
     createdAt: new Date().toISOString(),
     size: builtJava.archive.byteLength,
     packages: [],
@@ -831,7 +860,12 @@ test("the pinned release checks, Java archive lock and artifact reach Task deliv
   store.get = (key) => (key === identity.key ? javaManifest : get(key));
   try {
     await assert.rejects(
-      hostCheckArchiveDigest(options, target.project.identity, commit, "bun"),
+      hostCheckArchiveDigest(
+        options,
+        target.project.identity,
+        commit,
+        "bun-glibc",
+      ),
       { code: "env-missing" },
     );
   } finally {
@@ -874,7 +908,7 @@ test("the pinned release checks, Java archive lock and artifact reach Task deliv
   assert.equal(mise!.archiveSha256, store.archiveDigest(mise!.key));
   assert.equal(apalache!.archiveSha256, store.archiveDigest(apalache!.key));
 
-  const doctor = await environmentDoctor(target, profile);
+  const doctor = await environmentDoctor(target, lock);
   assert.equal(doctor.status, "ok");
   assert.match(doctor.detail, /java@temurin-27.0.1.1\+4/);
   assert.match(doctor.detail, new RegExp(apalache!.archiveSha256!));
@@ -887,7 +921,7 @@ test("the pinned release checks, Java archive lock and artifact reach Task deliv
     const delivered = await deliver({
       commit,
       role,
-      profile: "bun",
+      profile: "bun-glibc",
       executionId: "fixture",
     });
     try {
@@ -897,7 +931,7 @@ test("the pinned release checks, Java archive lock and artifact reach Task deliv
           options,
           target.project.identity,
           commit,
-          "bun",
+          "bun-glibc",
         ),
       );
       const { staged, pathEntries } = prepareSandboxLayers(

@@ -461,9 +461,8 @@ export async function doctor(
         ? undefined
         : await resolveConfigTarget(path, root, host.env);
     layers = loadConfig(host.env, target?.configDirectory, host.actorHarnesses);
-    if (!concierge && lock?.profiles.bun) {
-      if (target)
-        add(await environmentDoctor(target, lock.profiles.bun), false);
+    if (!concierge && lock) {
+      if (target) add(await environmentDoctor(target, lock), false);
       if (path === undefined) {
         for (const project of projects) {
           if (project.id === target?.project.id || projectMissing(project))
@@ -471,7 +470,7 @@ export async function doctor(
           add(
             await environmentDoctor(
               { project, env: host.env },
-              lock.profiles.bun,
+              lock,
               `environment-${project.name}`,
             ),
             false,

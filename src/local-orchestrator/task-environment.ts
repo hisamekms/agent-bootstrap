@@ -7,12 +7,17 @@ import {
 } from "../workspace-tree.ts";
 import type { CredentialScanner } from "./credential-scan.ts";
 import { DeclarationError } from "../environments/declarations.ts";
-import type { ProfileName } from "../sandbox-profiles.ts";
+import {
+  isBunProfile,
+  type BunProfileName,
+  type ProfileName,
+} from "../sandbox-profiles.ts";
 import { randomUUID } from "node:crypto";
 import { setTimeout } from "node:timers/promises";
 import {
   EnvironmentError,
   identifyEnvironment,
+  environmentProfileName,
   type EnvironmentOperation,
 } from "../environments/adapter.ts";
 import {
@@ -47,13 +52,27 @@ import type { OrchestratorStore } from "./store.ts";
 const buildWaitMs = 5 * 60 * 1000;
 
 export type TaskEnvironmentOptions = {
-  readonly profile: ProfileLockEntry | undefined;
+  readonly profile?: ProfileLockEntry | undefined;
+  readonly profiles?: Readonly<
+    Partial<Record<BunProfileName, ProfileLockEntry>>
+  >;
   readonly autoBuild?: boolean;
   readonly allow: readonly string[];
   readonly layers?: EnvironmentLayers;
   readonly host: ProvisionerHost;
   readonly requireAudit: (executionId: string) => void;
 };
+
+export function taskEnvironmentProfile(
+  options: TaskEnvironmentOptions | undefined,
+  name: ProfileName | undefined,
+): ProfileLockEntry | undefined {
+  if (!options || !isBunProfile(name)) return undefined;
+  const profile = options.profiles?.[name] ?? options.profile;
+  return profile && environmentProfileName(profile.image) === name
+    ? profile
+    : undefined;
+}
 
 function environmentDigest(
   workspace: string | null,
@@ -82,7 +101,7 @@ export async function hostCheckArchiveDigest(
   candidate: string,
   verificationProfile: ProfileName | undefined,
 ): Promise<string | null> {
-  if (!options || verificationProfile !== "bun") return null;
+  if (!options || !isBunProfile(verificationProfile)) return null;
   const tree = await LocalGitIntegration.committedTree(repository, candidate);
   if (
     !tree.paths.includes("package.json") &&
@@ -90,11 +109,13 @@ export async function hostCheckArchiveDigest(
     !options.layers?.artifacts?.length
   )
     return null;
-  if (!options.profile) throw new EnvironmentError("env-missing");
+  const profile = taskEnvironmentProfile(options, verificationProfile);
+  if (!profile) throw new EnvironmentError("env-missing");
   const plan = await planEnvironment(
     tree,
-    options.profile.image.slice(-64),
+    profile.image.slice(-64),
     options.layers,
+    verificationProfile,
   );
   const { store } = options.host;
   const workspace =
@@ -143,11 +164,11 @@ export function taskEnvironment(
   journal: Pick<OrchestratorStore, "recordTaskEnvironment">,
   repository: string,
 ) {
-  const ensure: EnsureTaskEnvironment = async ({
+  const ensure = async ({
     commit,
     profile,
     executionId,
-  }) => {
+  }: Parameters<EnsureTaskEnvironment>[0]) => {
     if (!executionId) throw new EnvironmentError();
     const { host } = options;
     options.requireAudit(executionId);
@@ -161,12 +182,14 @@ export function taskEnvironment(
     };
     let recordedStart = false;
     try {
-      if (profile !== "bun" || !options.profile) throw new EnvironmentError();
+      const entry = taskEnvironmentProfile(options, profile);
+      if (!isBunProfile(profile) || !entry) throw new EnvironmentError();
       const tree = await LocalGitIntegration.committedTree(repository, commit);
       const plan = await planEnvironment(
         tree,
-        options.profile.image.slice(-64),
+        entry.image.slice(-64),
         options.layers,
+        profile,
       );
       key = plan.key;
       const { outputs, linkTargets, pathEntries } = plan.bun?.layout ?? {
@@ -217,7 +240,7 @@ export function taskEnvironment(
             options.requireAudit(executionId);
             const result = await buildEnvironmentPlan(
               plan,
-              { tree, profile: options.profile!, allow: options.allow },
+              { tree, profile: entry, allow: options.allow },
               plan.layers.length ? host : { ...host, invocationId },
               plan.layers.length
                 ? (event) => journal.recordTaskEnvironment(executionId, event)
@@ -300,6 +323,7 @@ export function taskEnvironment(
   };
 
   async function mutate(
+    profileName: BunProfileName,
     commit: string,
     executionId: string,
     operation: Extract<EnvironmentOperation, "resolve" | "update">,
@@ -309,7 +333,8 @@ export function taskEnvironment(
       throw new EnvironmentError(
         operation === "update" ? "env-update-disabled" : "env-missing",
       );
-    const { host, profile } = options;
+    const { host } = options;
+    const profile = taskEnvironmentProfile(options, profileName);
     options.requireAudit(executionId);
     if (!profile) throw new EnvironmentError();
     const tree = await LocalGitIntegration.committedTree(repository, commit);
@@ -317,6 +342,7 @@ export function taskEnvironment(
       tree,
       profile.image.slice(-64),
       bunAdapter,
+      profileName,
     );
     const invocationId = randomUUID();
     const started = performance.now();
@@ -478,7 +504,15 @@ export function taskEnvironmentPlan({
   verificationProfile: ProfileName | undefined;
   scan: CredentialScanner | undefined;
 }) {
-  const { paths, environment: declaration } = task.content;
+  const {
+    paths,
+    profile: executorProfile,
+    environment: declaration,
+  } = task.content;
+  const bunVerification = isBunProfile(verificationProfile);
+  const candidateProfile = bunVerification
+    ? verificationProfile
+    : executorProfile;
   const environment =
     envOptions && taskEnvironment(envOptions, store, repository);
   const autoBuild = envOptions?.autoBuild === true;
@@ -539,13 +573,21 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
     Buffer.from(await git.candidateMessage(commit)).toString("utf8");
   const readTree = (commit: string) =>
     LocalGitIntegration.committedTree(repository, commit);
-  const profileDigest = envOptions?.profile?.image.slice(-64);
+  const profileDigest = taskEnvironmentProfile(
+    envOptions,
+    candidateProfile,
+  )?.image.slice(-64);
   const validateUpdatePaths = async (commit: string) => {
     const { keyFiles } = await bunAdapter.layout(await readTree(commit));
     assertAllowed(keyFiles);
   };
   return {
-    ...(environment && { ensureEnvironment: environment }),
+    ...(environment && {
+      ensureEnvironment: (input: Parameters<EnsureTaskEnvironment>[0]) =>
+        isBunProfile(input.profile)
+          ? environment(input)
+          : Promise.resolve(undefined),
+    }),
     ...(declaration && {
       async prepareEnvironmentUpdate(
         base: string,
@@ -559,7 +601,14 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
           assertAllowed(previous.changedPaths);
           return previous;
         }
-        const result = await env.mutate(base, id, "update", declaration.update);
+        if (!isBunProfile(candidateProfile)) throw new EnvironmentError();
+        const result = await env.mutate(
+          candidateProfile,
+          base,
+          id,
+          "update",
+          declaration.update,
+        );
         const candidate = await writeEnvironment(
           base,
           base,
@@ -571,8 +620,9 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
     }),
     ...(environment &&
       profileDigest &&
-      task.content.profile === "bun" &&
-      (autoBuild || verificationProfile !== "bun") && {
+      isBunProfile(executorProfile) &&
+      isBunProfile(candidateProfile) &&
+      (autoBuild || !bunVerification) && {
         async resolveCandidate(
           pin: PinnedCandidate,
           executorBase: string,
@@ -584,19 +634,39 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
             readTree(executorBase),
           ]);
           const [next, previous] = await Promise.all([
-            identifyEnvironment(candidate, profileDigest, bunAdapter),
-            identifyEnvironment(source, profileDigest, bunAdapter),
+            identifyEnvironment(
+              candidate,
+              profileDigest,
+              bunAdapter,
+              candidateProfile,
+            ),
+            identifyEnvironment(
+              source,
+              profileDigest,
+              bunAdapter,
+              candidateProfile,
+            ),
           ]);
           if (next.key === previous.key) {
-            if (verificationProfile !== "bun") {
+            if (!bunVerification) {
               const [oldPlan, newPlan] = await Promise.all([
-                planEnvironment(source, profileDigest, envOptions.layers),
-                planEnvironment(candidate, profileDigest, envOptions.layers),
+                planEnvironment(
+                  source,
+                  profileDigest,
+                  envOptions.layers,
+                  candidateProfile,
+                ),
+                planEnvironment(
+                  candidate,
+                  profileDigest,
+                  envOptions.layers,
+                  candidateProfile,
+                ),
               ]);
               if (oldPlan.key !== newPlan.key && newPlan.layers.length) {
                 const held = await environment({
                   role: "Verification",
-                  profile: "bun",
+                  profile: candidateProfile,
                   commit: pin.candidate,
                   executionId: id,
                 });
@@ -612,12 +682,11 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
             try {
               const held = await environment({
                 role: "Verification",
-                profile: "bun",
+                profile: candidateProfile,
                 commit: pin.candidate,
                 executionId: id,
               });
-              if (verificationProfile === "bun")
-                return { candidate: pin.candidate, held };
+              if (bunVerification) return { candidate: pin.candidate, held };
               held.release();
               return { candidate: pin.candidate };
             } catch (error) {
@@ -633,6 +702,7 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
           await authorize([bunAdapter.lockPath]);
           try {
             const result = await environment.mutate(
+              candidateProfile,
               pin.candidate,
               id,
               "resolve",
@@ -654,10 +724,10 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
               ).paths.length
             )
               throw new EnvironmentError("env-lock-mismatch");
-            if (verificationProfile !== "bun") {
+            if (!bunVerification) {
               const held = await environment({
                 role: "Verification",
-                profile: "bun",
+                profile: candidateProfile,
                 commit: resolved,
                 executionId: id,
               });
@@ -694,7 +764,9 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
               )
             : base;
           if (declaration) await validateUpdatePaths(startingTree);
+          if (!isBunProfile(candidateProfile)) throw new EnvironmentError();
           const result = await environment.mutate(
+            candidateProfile,
             startingTree,
             id,
             declaration ? "update" : "resolve",
@@ -710,7 +782,7 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
           // Also prepare the rebased environment when no Verification suite is configured.
           const held = await environment({
             role: "Executor",
-            profile: "bun",
+            profile: candidateProfile,
             commit: candidate,
             executionId: id,
           });
@@ -718,7 +790,7 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
           return { candidate, changedPaths: result.changedPaths ?? [] };
         },
       }),
-    ...(task.content.profile === "bun" && {
+    ...(isBunProfile(executorProfile) && {
       async packageDiff(pin: PinnedCandidate, id: string, record: boolean) {
         const diff = await candidatePackageDiff(pin, readTree);
         if (

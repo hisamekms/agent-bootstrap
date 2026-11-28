@@ -672,7 +672,15 @@ const schemaV9 = schemaV8.map((entry) =>
       }
     : entry,
 );
-const currentVersion = 9;
+const auditTableV10 = auditTableV8.replace(
+  "'base','db','browser','concierge','bun'",
+  "'base','db','browser','concierge','bun','bun-glibc'",
+);
+const schemaV10 = [
+  { name: "audit_events", sql: auditTableV10 },
+  ...schemaV9.slice(1),
+];
+const currentVersion = 10;
 const versionSchemas = {
   1: auditSchema,
   2: schema,
@@ -683,6 +691,7 @@ const versionSchemas = {
   7: schemaV7,
   8: schemaV8,
   9: schemaV9,
+  10: schemaV10,
 };
 
 type AuditVersion = keyof typeof versionSchemas;
@@ -1669,7 +1678,7 @@ export class SqliteAudit implements AuditSink {
         database.exec("PRAGMA journal_mode=WAL");
         database.exec("BEGIN IMMEDIATE");
         try {
-          for (const entry of schemaV9) database.exec(entry.sql);
+          for (const entry of schemaV10) database.exec(entry.sql);
           database.exec(
             `PRAGMA application_id=${applicationId}; PRAGMA user_version=${currentVersion}; COMMIT`,
           );
@@ -1693,6 +1702,7 @@ export class SqliteAudit implements AuditSink {
             foundVersion !== 6 &&
             foundVersion !== 7 &&
             foundVersion !== 8 &&
+            foundVersion !== 9 &&
             foundVersion !== currentVersion)
         )
           throw new AuditStoreError("invalid-database");
@@ -1762,7 +1772,8 @@ export class SqliteAudit implements AuditSink {
           version === 5 ||
           version === 6 ||
           version === 7 ||
-          version === 8)
+          version === 8 ||
+          version === 9)
       ) {
         const upgradedVersion = version === 1 ? 2 : currentVersion;
         database.exec("BEGIN IMMEDIATE");
@@ -1774,7 +1785,7 @@ export class SqliteAudit implements AuditSink {
             throw new AuditStoreError("invalid-database");
           if (version === 1) {
             for (const entry of claimSchema) database.exec(entry.sql);
-          } else if (version < 8) {
+          } else {
             if (version === 4)
               for (const entry of v5Additions) database.exec(entry.sql);
             // Rebuild only the table whose CHECK constraints changed. Copy
@@ -1782,7 +1793,7 @@ export class SqliteAudit implements AuditSink {
             database.exec(
               "ALTER TABLE audit_events RENAME TO audit_events_previous",
             );
-            database.exec(auditTableV8);
+            database.exec(auditTableV10);
             const detailColumn = version >= 6 ? ", detail" : "";
             database.exec(`
               INSERT INTO audit_events
@@ -1800,7 +1811,7 @@ export class SqliteAudit implements AuditSink {
             `);
             for (const entry of auditSchema.slice(1)) database.exec(entry.sql);
           }
-          if (upgradedVersion === currentVersion)
+          if (upgradedVersion === currentVersion && version < 9)
             database.exec(
               `ALTER TABLE network_events ADD COLUMN ${dnsResponseColumn}`,
             );
@@ -1920,6 +1931,8 @@ export class SqliteAudit implements AuditSink {
     this.#requireWriter();
     const input = parseInput(event);
     if (this.#version < 8 && input.role === "Provisioner")
+      throw new AuditStoreError("invalid-event");
+    if (this.#version < 10 && input.profile === "bun-glibc")
       throw new AuditStoreError("invalid-event");
     if (this.#version < 7 && input.profile === "bun")
       throw new AuditStoreError("invalid-event");

@@ -91,8 +91,8 @@ function auditedGuest(write: WriteAudit, run: Run) {
   };
 }
 const asGuest = (script: string) => `cd /tmp/environment-work
-exec su -s /bin/sh nobody -c ${quote(`export HOME=${guestHome}
-${script}`)}`;
+exec su -s /bin/sh -c ${quote(`export HOME=${guestHome}
+${script}`)} -- nobody`;
 // Open the response as root in a private directory and set a hard
 // file-size limit before dropping privileges for the producer.
 const capture = (script: string, file: string, limit: number) =>

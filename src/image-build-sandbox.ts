@@ -7,7 +7,7 @@ import { buildEgress } from "./image-recipes.ts";
 import { digestNetworkArgs, networkArgs } from "./microsandbox.ts";
 import { userStateDirectory } from "./local-orchestrator/claude-config.ts";
 import { privateDirectory } from "./volumes/volume.ts";
-import type { ProfileName } from "./sandbox-profiles.ts";
+import { isBunProfile, type ProfileName } from "./sandbox-profiles.ts";
 import type { HostGateway } from "./trusted-host.ts";
 
 export function buildSandboxPlan(profile: string, env: NodeJS.ProcessEnv) {
@@ -61,7 +61,10 @@ export async function withBuildSandbox<T>({
   };
 }): Promise<T> {
   signal?.throwIfAborted();
-  if (provisioner && (profile !== "bun" || smoke || packageDir !== undefined))
+  if (
+    provisioner &&
+    (!isBunProfile(profile) || smoke || packageDir !== undefined)
+  )
     throw new Error("Invalid Provisioner sandbox");
   const plan = provisioner ? undefined : buildSandboxPlan(profile, env);
   if (plan) {
