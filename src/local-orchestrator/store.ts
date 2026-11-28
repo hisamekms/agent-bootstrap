@@ -787,6 +787,7 @@ type LocalMainReader = (() => Promise<string>) | null;
 type ProposalAnswer = {
   digest: string;
   approvalDigest?: string;
+  acknowledgeExposure?: true;
   decision: Decision;
   answerer: Answerer;
   reasons?: readonly string[];
@@ -1848,6 +1849,7 @@ export class OrchestratorStore {
     const input = fields(answer, [
       "digest",
       "approvalDigest",
+      "acknowledgeExposure",
       "decision",
       "answerer",
       "reasons",
@@ -1857,6 +1859,11 @@ export class OrchestratorStore {
     ]);
     if (typeof input.digest !== "string") throw new ContractError();
     const decision = oneOf(input.decision, ["approve", "reject"]);
+    if (
+      Object.hasOwn(input, "acknowledgeExposure") &&
+      (input.acknowledgeExposure !== true || decision !== "approve")
+    )
+      throw new ContractError();
     const answerer = parseAnswerer(input.answerer);
     const takeover = input.takeover;
     if (
@@ -1960,6 +1967,8 @@ export class OrchestratorStore {
           input.approvalDigest !== proposal.content.hostCheck.digest
         )
           throw new OrchestratorStoreError("stale-digest");
+        if (decision === "approve" && input.acknowledgeExposure !== true)
+          throw new OrchestratorStoreError("approval-forbidden");
         if (acknowledgeProtected !== undefined) {
           if (this.#reviewPathsForHead(proposal.content).length)
             throw new OrchestratorStoreError("human-review-required");
@@ -1971,7 +1980,8 @@ export class OrchestratorStore {
         }
       } else if (
         acknowledgeProtected !== undefined ||
-        input.approvalDigest !== undefined
+        input.approvalDigest !== undefined ||
+        input.acknowledgeExposure !== undefined
       ) {
         throw new OrchestratorStoreError("approval-forbidden");
       }
@@ -2166,6 +2176,9 @@ export class OrchestratorStore {
           approvalId,
           digest: hostCheck.digest,
           decision,
+          ...(input.acknowledgeExposure === true && {
+            acknowledgeExposure: true,
+          }),
           ...(acknowledgeProtected !== undefined && {
             integrationDecision: "approve-on-pass",
           }),
@@ -2925,6 +2938,21 @@ export class OrchestratorStore {
       ...(fault && { fault }),
       ...(signal && { signal }),
     };
+  }
+
+  runningHostCheck(taskId: string) {
+    return this.#read(() => {
+      const job = this.#hostCheckJob();
+      if (job?.status !== "running" || job.taskId !== taskId) return;
+      const start = this.#db
+        .query<{ at: string }>(
+          `SELECT at FROM events WHERE subject_kind = 'task' AND subject_id = ?
+           AND kind = 'host-check.started'
+           AND json_extract(data, '$.proposalId') = ? ORDER BY rowid DESC LIMIT 1`,
+        )
+        .get(taskId, job.proposalId);
+      return { name: job.name, startedAt: start?.at ?? null };
+    });
   }
 
   recoverHostCheck(tryRecoverySlot?: () => (() => void) | undefined) {
@@ -5912,9 +5940,11 @@ ${result.tail}`,
     {
       includeDelegation = false,
       includeEvidence = false,
+      includeHostCheckReviewPaths = false,
     }: {
       includeDelegation?: boolean;
       includeEvidence?: boolean;
+      includeHostCheckReviewPaths?: boolean;
     } = {},
   ) {
     const id = identifier(proposalId);
@@ -5963,6 +5993,13 @@ ${result.tail}`,
           policy.source,
         ),
         origin: proposal.source,
+        ...(includeHostCheckReviewPaths &&
+          proposal.kind === "host-check" && {
+            hostCheckHumanReviewPaths: this.#reviewPathsForHead(
+              proposal.content,
+              "read",
+            ),
+          }),
         ...(includeEvidence &&
           proposal.kind === "integration" && {
             diffSize: this.#integrationDiffSize(id),

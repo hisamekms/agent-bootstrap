@@ -829,6 +829,7 @@ test("host-check migration preserves legacy evidence and constrains the new appr
     digest: store.getProposal(gateId)!.digest,
     decision: "approve",
     approvalDigest: pinned,
+    acknowledgeExposure: true,
     answerer: { kind: "human", channel: "operator-ui" },
     integrateOnPass: { acknowledgeProtected: [] },
   });

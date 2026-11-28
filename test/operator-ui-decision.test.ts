@@ -1323,6 +1323,7 @@ function hostDocument(t: TestContext) {
     "goals",
     "goal-content",
     "decision-queue",
+    "host-check-detail",
     "decision-history-view",
     "decision-history-open",
     "decision-history-back",
@@ -2138,7 +2139,7 @@ test("Task detail renders the Executor reason and a collapsed text-only report",
   assert.equal(output.querySelector("img"), undefined);
 });
 
-for (const status of ["tampered", "host-fault"] as const)
+for (const status of ["tampered", "interrupted", "host-fault"] as const)
   test(`Workplace Task detail requires confirmation to clear a ${status} host check`, async (t) => {
     const { elements, click, findAction } = hostDocument(t);
     const methods = createPreviewMethods(
@@ -2203,22 +2204,24 @@ for (const status of ["tampered", "host-fault"] as const)
       goals.visibleText,
       status === "tampered"
         ? /ホストチェック後に改変を検出/
-        : /ホストチェックでホスト側のエラーが発生/,
+        : status === "interrupted"
+          ? /ホストチェックが中断.*doctor で検査の MSB_HOME を確認/
+          : /ホストチェックでホスト側のエラーが発生/,
     );
     if (status === "host-fault") {
       assert.match(
         goals.querySelector(".banner-danger")?.visibleText ?? "",
         /cleanup.*SIGABRT/,
       );
-      const detail = goals.find(
+      const results = goals.find(
         (node) =>
-          node.tag === "details" &&
-          node.querySelector(":scope > summary")?.textContent === "Task の詳細",
+          node.tag === "section" &&
+          node.visibleText.includes("ホストで実行する検査"),
       );
-      assert.ok(detail);
-      detail.open = true;
-      const result = detail.querySelector("details")!;
-      assert.match(result.visibleText, /fixture-check.*SIGABRT/);
+      assert.ok(results);
+      assert.match(results.visibleText, /失敗fixture-check.*SIGABRT.*cleanup/);
+      const result = results.querySelector("details")!;
+      assert.equal(result.open, false);
       result.open = true;
       assert.equal(result.querySelector("pre")?.visibleText, tail);
       assert.equal(result.querySelector("img"), undefined);
@@ -2236,6 +2239,309 @@ for (const status of ["tampered", "host-fault"] as const)
     assert.deepEqual(requests, [{ id: "check-a", confirm: input.value }]);
     assert.equal(findAction("clear-host-check", goals), undefined);
   });
+
+test("host-check decisions require a single-item read and both acknowledgements", async (t) => {
+  const { elements, inbox, click, findAction } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const proposal = methods["proposal.get"]({ id: "proposal-host-check-1" });
+  assert.equal(proposal.kind, "host-check");
+  const card = "inbox-proposal-host-check-1";
+  const requests: Methods["proposal.answer"]["params"][] = [];
+  const originalAnswer = methods["proposal.answer"];
+  methods["proposal.answer"] = (params) => {
+    requests.push(params);
+    return originalAnswer(params);
+  };
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  host.connect();
+  await settle();
+  assert.equal(findAction(`approve:${card}`, inbox), undefined);
+  assert.equal(findAction(`choose:${card}`, inbox), undefined);
+  click(`detail:${card}`, inbox);
+  await settle();
+  const detail = elements.get("host-check-detail")!;
+  assert.equal(elements.get("decision-queue")!.hidden, true);
+  assert.match(detail.visibleText, /この承認だけが歯止めです/);
+  assert.match(
+    detail.visibleText,
+    /あなたのネットワーク、ファイル、キーチェーン/,
+  );
+  assert.match(detail.visibleText, /最低限.*一覧にない項目/);
+  assert.match(detail.visibleText, /保護対象のパス.*人の確認が必要なパス/);
+  assert.match(
+    detail.visibleText,
+    /条件に一致したパス.*src\/receipts\/import\.ts/,
+  );
+  assert.match(
+    detail.visibleText,
+    /runtime.*\/opt\/homebrew\/bin\/bun.*test:runtime/s,
+  );
+  assert.match(
+    detail.visibleText,
+    /環境変数名.*MSB_HOME.*RUNNER_KEY.*papertrail-runner-key.*VM の数1/s,
+  );
+  assert.doesNotMatch(detail.textContent, /\/private\/tmp\/preview-msb/);
+  assert.ok(detail.visibleText.includes(proposal.approvalDigest.slice(0, 12)));
+  const copied: string[] = [];
+  const previousClipboard = Object.getOwnPropertyDescriptor(
+    navigator,
+    "clipboard",
+  );
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: {
+      async writeText(value: string) {
+        copied.push(value);
+      },
+    },
+  });
+  t.after(() => {
+    if (previousClipboard)
+      Object.defineProperty(navigator, "clipboard", previousClipboard);
+    else Reflect.deleteProperty(navigator, "clipboard");
+  });
+  click("host-check:copy", detail);
+  await settle();
+  assert.deepEqual(copied, [proposal.approvalDigest]);
+  const patch = detail.querySelector("details")!;
+  assert.equal(patch.open, false);
+  patch.open = true;
+  assert.match(patch.visibleText, /diff --git/);
+  const approve = findAction("host-check:approve", detail)!;
+  const combined = findAction("host-check:integrate", detail)!;
+  const exposure = findAction("host-check:exposure", detail)!;
+  const paths = findAction("host-check:paths", detail)!;
+  paths.checked = true;
+  paths.dispatchEvent(new Event("change"));
+  assert.equal(approve.disabled, true);
+  approve.dispatchEvent(new Event("click"));
+  assert.deepEqual(requests, []);
+  paths.checked = false;
+  exposure.checked = true;
+  exposure.dispatchEvent(new Event("change"));
+  assert.equal(approve.disabled, true);
+  paths.checked = true;
+  paths.dispatchEvent(new Event("change"));
+  assert.equal(combined.disabled, true);
+  combined.dispatchEvent(new Event("click"));
+  assert.deepEqual(requests, []);
+  click("host-check:approve", detail);
+  await settle();
+  assert.deepEqual(requests, [
+    {
+      id: proposal.id,
+      decision: "approve",
+      digest: proposal.digest,
+      approvalDigest: proposal.approvalDigest,
+      acknowledgeExposure: true,
+    },
+  ]);
+  assert.equal(detail.hidden, true);
+});
+
+test("Task detail opens the host-check decision and sends protected paths for combined approval", async (t) => {
+  const { elements, click, findAction } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const proposal = methods["proposal.get"]({ id: "proposal-host-check-2" });
+  assert.equal(proposal.kind, "host-check");
+  const requests: Methods["proposal.answer"]["params"][] = [];
+  const originalAnswer = methods["proposal.answer"];
+  methods["proposal.answer"] = (params) => {
+    requests.push(params);
+    return originalAnswer(params);
+  };
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  const goals = elements.get("goal-content")!;
+  host.connect();
+  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  await settle();
+  click("goal-G19", goals);
+  await settle();
+  click("task-G19-2", goals);
+  await settle();
+  click("task-decision", goals);
+  await settle();
+  const detail = elements.get("host-check-detail")!;
+  for (const key of ["host-check:exposure", "host-check:paths"]) {
+    const box = findAction(key, detail)!;
+    box.checked = true;
+    box.dispatchEvent(new Event("change"));
+  }
+  click("host-check:integrate", detail);
+  await settle();
+  assert.deepEqual(requests, [
+    {
+      id: proposal.id,
+      digest: proposal.digest,
+      approvalDigest: proposal.approvalDigest,
+      acknowledgeExposure: true,
+      decision: "approve",
+      integrateOnPass: { acknowledgeProtected: [...proposal.protectedPaths] },
+    },
+  ]);
+  assert.match(goals.visibleText, /実行中runtime/);
+});
+
+test("an open host-check detail disables answers when a revision replaces the proposal", async (t) => {
+  const { elements, inbox, click, findAction } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const id = "proposal-host-check-1";
+  const initialProposal = methods["proposal.get"];
+  methods["proposal.get"] = (params) => {
+    const proposal = initialProposal(params);
+    assert.equal(proposal.kind, "host-check");
+    return {
+      ...proposal,
+      protectedPathsOmitted: 12,
+      humanReviewPaths: [],
+      humanReviewPathsOmitted: 0,
+    };
+  };
+  const initialItems = methods["inbox.list"];
+  let revised = false;
+  methods["inbox.list"] = (params) =>
+    initialItems(params).map((item) =>
+      revised && "answer" in item && item.answer.id === id
+        ? {
+            ...item,
+            subject: { ...item.subject, proposalId: "proposal-revised" },
+            answer: {
+              ...item.answer,
+              id: "proposal-revised",
+              digest: "9".repeat(64),
+            },
+          }
+        : item,
+    );
+  methods["proposal.answer"] = () => assert.fail("stale answer sent");
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  host.connect();
+  await settle();
+  click(`detail:inbox-${id}`, inbox);
+  await settle();
+  const detail = elements.get("host-check-detail")!;
+  assert.match(detail.visibleText, /\+ 12 件/);
+  assert.match(detail.visibleText, /承認は表示されていない変更にも及びます/);
+  assert.match(detail.visibleText, /GitHub または CLI で差分全体を確認/);
+  for (const key of ["host-check:exposure", "host-check:paths"]) {
+    const box = findAction(key, detail)!;
+    box.checked = true;
+    box.dispatchEvent(new Event("change"));
+  }
+  const approve = findAction("host-check:approve", detail)!;
+  const combined = findAction("host-check:integrate", detail)!;
+  const reject = findAction("host-check:reject", detail)!;
+  assert.equal(approve.disabled, false);
+  assert.equal(combined.disabled, true);
+  assert.equal(reject.disabled, false);
+  revised = true;
+  await host.refresh();
+  assert.equal(detail.hidden, false);
+  assert.equal(approve.disabled, true);
+  assert.equal(reject.disabled, true);
+  approve.dispatchEvent(new Event("click"));
+  reject.dispatchEvent(new Event("click"));
+});
+
+test("Task detail shows running elapsed time, passed results, and a collapsed masked failure tail", async (t) => {
+  const { elements, click } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  host.connect();
+  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  await settle();
+  const goals = elements.get("goal-content")!;
+  async function openTask(number: number) {
+    click("goal-G19", goals);
+    await settle();
+    click(`task-G19-${number}`, goals);
+    await settle();
+  }
+  await openTask(3);
+  assert.match(goals.visibleText, /実行中runtime/);
+  assert.equal(
+    goals.querySelector(".elapsed")?.dataset.startedAt,
+    methods["task.get"]({ id: "G19-3" }).runningHostCheck?.startedAt,
+  );
+  assert.notEqual(goals.querySelector(".elapsed")?.visibleText, "—");
+  for (const number of [4, 5, 6, 7]) {
+    click("back-list", goals);
+    await settle();
+    await openTask(number);
+    if (number === 4) assert.match(goals.visibleText, /合格runtime/);
+    if (number === 5) {
+      assert.match(goals.visibleText, /失敗runtime/);
+      assert.doesNotMatch(goals.visibleText, /runtime fixture failed/);
+      const output = goals.find(
+        (node) =>
+          node.tag === "details" && node.visibleText.includes("検査の出力"),
+      )!;
+      assert.equal(output.open, false);
+      output.open = true;
+      assert.match(
+        output.visibleText,
+        /runtime fixture failed\\u202e\n［伏せ字］/,
+      );
+      assert.doesNotMatch(output.visibleText, /\u202e/u);
+    }
+    if (number === 6 || number === 7) {
+      const banner = goals.querySelector(".banner-danger")!;
+      assert.match(
+        banner.visibleText,
+        number === 6 ? /ホストチェックが中断/ : /ホストチェック後に改変を検出/,
+      );
+      assert.match(
+        banner.visibleText,
+        /Task、統合、修正、AI による回答、公開.*新しい VM ジョブ/,
+      );
+      assert.doesNotMatch(goals.textContent, /\/private\/tmp\/preview-msb/);
+    }
+  }
+});
 
 test("Goal publishing binds the fresh head and refreshes conflicts before accepting another phrase", async (t) => {
   const { click, findAction } = decisionDocument(t);
@@ -2576,8 +2882,8 @@ test("Workplace PR cards use a split menu, confirm the choice, and move armed PR
   elements.get("now-popover")!.hidden = true;
   host.connect();
   await settle();
-  assert.equal(badge.textContent, "12");
-  assert.match(pill.title, /あなたの番 12 件/);
+  assert.equal(badge.textContent, "14");
+  assert.match(pill.title, /あなたの番 14 件/);
   assert.ok(byName(inbox, "PR のマージ"));
   assert.ok(byName(inbox, "通過 5"));
   assert.ok(byName(inbox, "GitHub のレビュー 承認"));
@@ -2642,16 +2948,16 @@ test("Workplace PR cards use a split menu, confirm the choice, and move armed PR
   );
   click(`pr-auto:${pending}:confirm`, inbox);
   await settle();
-  assert.equal(badge.textContent, "11");
-  assert.match(pill.title, /あなたの番 11 件/);
+  assert.equal(badge.textContent, "13");
+  assert.match(pill.title, /あなたの番 13 件/);
   assert.match(inbox.visibleText, /自動マージ待ち（2 件）/);
 
   click(`pr-off:${armed}`, inbox);
   assert.match(inbox.visibleText, /PR #19 の自動マージを解除します。/);
   click(`pr-off:${armed}:confirm`, inbox);
   await settle();
-  assert.equal(badge.textContent, "12");
-  assert.match(pill.title, /あなたの番 12 件/);
+  assert.equal(badge.textContent, "14");
+  assert.match(pill.title, /あなたの番 14 件/);
 
   elements.get("tab-goals")!.dispatchEvent(new Event("click"));
   await settle();

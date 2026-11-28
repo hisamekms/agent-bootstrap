@@ -78,6 +78,18 @@ function escapeMultilineText(text: string): string {
     .join("\n");
 }
 
+function hostCheckPathPreview(paths: readonly string[]) {
+  const shown: string[] = [];
+  // Bound bytes as well as entries to accommodate long Git paths.
+  let remainingBytes = 16 * 1024;
+  for (const path of paths) {
+    remainingBytes -= Buffer.byteLength(JSON.stringify(path)) + 1;
+    if (shown.length === 500 || remainingBytes < 0) break;
+    shown.push(path);
+  }
+  return { shown, omitted: paths.length - shown.length };
+}
+
 function proposalPolicy({
   gate,
   policy,
@@ -201,7 +213,10 @@ export async function operatorProposal(
   id: string,
   scan?: CredentialScanner,
 ) {
-  const proposal = store.getProposalDetails(id, { includeEvidence: true });
+  const proposal = store.getProposalDetails(id, {
+    includeEvidence: true,
+    includeHostCheckReviewPaths: true,
+  });
   return proposal
     ? screenOperatorProposal(proposal, stateDirectory, scan, proposal.digest)
     : null;
@@ -281,7 +296,32 @@ export async function screenOperatorProposal(
   if (input.kind === "host-check") {
     const proposal = input;
     const { branch, base, candidate, digest, hostCheck } = proposal.content;
-    const { digest: approvalDigest, ...details } = hostCheck;
+    const { digest: approvalDigest, protectedPaths, checks } = hostCheck;
+    let patch = "";
+    let patchTruncated = false;
+    const diffStat = await candidateDiffStat(
+      stateDirectory,
+      proposal.content,
+      async (diff, message) => {
+        if (!(await check([[diff, message]])).every(credentialScanClean))
+          throw new ClaudeRunError("credential-leak");
+        const source =
+          typeof diff === "string" ? diff : new TextDecoder().decode(diff);
+        // Keep the detail response below the operator transport's size limit.
+        patchTruncated = source.length > 32 * 1024;
+        patch = escapeMultilineText(
+          source
+            .slice(0, 32 * 1024)
+            .toWellFormed()
+            .replaceAll("\t", "    "),
+        );
+      },
+    );
+    const humanReviewPaths = proposal.hostCheckHumanReviewPaths ?? [];
+    const protectedPreview = hostCheckPathPreview(protectedPaths);
+    const humanReviewPreview = hostCheckPathPreview(humanReviewPaths);
+    const statLimit = 16 * 1024;
+    const diffStatTruncated = diffStat.length > statLimit;
     const response = {
       id: proposal.id,
       kind: proposal.kind,
@@ -293,15 +333,38 @@ export async function screenOperatorProposal(
       ...proposalPolicy(proposal),
       origin: { kind: "host" as const },
       diff: { branch, base, candidate, digest },
-      ...details,
+      protectedPaths: protectedPreview.shown,
+      protectedPathsOmitted: protectedPreview.omitted,
+      humanReviewPaths: humanReviewPreview.shown,
+      humanReviewPathsOmitted: humanReviewPreview.omitted,
+      checks: checks.map(({ matchedPaths, ...check }) => {
+        const preview = hostCheckPathPreview(matchedPaths);
+        return {
+          ...check,
+          matchedPaths: preview.shown,
+          matchedPathsOmitted: preview.omitted,
+        };
+      }),
       approvalDigest,
       exposure: hostCheckExposure,
-      diffStat: null,
+      diffStat: escapeMultilineText(
+        diffStat.slice(0, statLimit).toWellFormed(),
+      ),
+      diffStatTruncated,
+      patch,
+      patchTruncated,
       maskedFields: undefined,
     };
     // The proposal digest is the answer token. The separate approval digest
     // pins the inputs that will be rechecked before a future run.
-    if (!(await check([strictSources(response)])).every(credentialScanClean))
+    if (
+      !(
+        await check([
+          strictSources(response),
+          strictSources({ hostCheck, humanReviewPaths, diffStat }),
+        ])
+      ).every(credentialScanClean)
+    )
       throw new ClaudeRunError("credential-leak");
     return response;
   }
@@ -1193,7 +1256,11 @@ export async function readOperatorTask(
     delete failure.rejectedPaths;
     if (rejectedPaths) failure.rejectedPaths = rejectedPaths;
   }
-  const hostChecks = store.hostCheckResults(task.id);
+  const hostChecks = store.hostCheckResults(task.id).map((check) => ({
+    ...check,
+    tail: escapeMultilineText(check.tail),
+  }));
+  const runningHostCheck = store.runningHostCheck(task.id);
   const hostCheckJob = store.blockedHostCheck();
   return {
     ...detail,
@@ -1201,6 +1268,7 @@ export async function readOperatorTask(
     ...verification,
     ...(executorFailure && { executorFailure }),
     ...(hostChecks.length && { hostChecks }),
+    ...(runningHostCheck && { runningHostCheck }),
     ...(hostCheckJob && { hostCheckJob }),
   };
 }

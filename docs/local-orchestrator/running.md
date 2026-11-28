@@ -412,10 +412,25 @@ commit, a fresh home and temporary directory, and the cached environment
 from Verification when one was pinned. Cached artifact layers go into the fresh
 home. The approval also pins mise tool layers. Those Linux tools are used in
 the VM, and the host check uses its fixed host PATH.
-Approve from the proposal detail using its approval digest
-through the single-item operator API until the detail view supports approval.
-A combined approval integrates on pass. Otherwise the runner opens the
-integration gate.
+
+In Workplace, open **ホスト検査の詳細** from **判断待ち** or from the
+Task detail. Review the exposure statement, pinned diff, required commands,
+and matched paths. Tick the exposure acknowledgement and, when shown, the
+path acknowledgement. Choose **承認** to run the checks and answer the
+integration gate separately, or **承認して、通ったら統合** to integrate
+after every check passes. A match in the human-review paths requires a
+separate integration answer. Use **ダイジェストをコピー** to copy the full
+approval digest. **却下** fails the Task.
+
+To approve through the loopback dev-bridge, launch Workplace with both
+`--dev-bridge` and `--dev-bridge-host-checks`. By default the bridge refuses
+host-check approvals.
+
+Workplace limits the patch and each path list and shows how many paths were
+omitted. A truncated view means the approval covers more than was shown.
+Open the full diff on GitHub or use `git diff <base> <candidate>` in the CLI
+with the displayed commits before approving. If the protected path list was
+truncated, approve integration separately after the checks pass.
 
 Task detail shows the masked output tail and per-check result. The target's
 state database records before and after audit events. A non-zero exit,
@@ -423,14 +438,16 @@ termination by a signal during the check, or timeout sends the masked tail
 to the Executor as revision notes if the shared Verification and revision
 budget has attempts left. The result and audit record include the signal,
 and the revision notes identify a signal-terminated check. A tamper finding
-records the run as `tampered`, and doctor and Task detail report the block. The runner pauses
-all Tasks, revisions, integrations, and agent or delegated answers for the
-target. The shared slot refuses new VM jobs until an operator clears the
-block. Inspect and repair any changes to configuration, policies, or approval
-records before clearing it. Goal publishing also pauses while a check is
-running, interrupted, tampered or blocked by a host fault. The operator
-cannot publish, merge or set auto-merge on a PR until the check finishes
-or the block is cleared.
+records the run as `tampered`, and doctor and Task detail report the block.
+The runner pauses all Tasks, revisions, integrations, and agent or delegated
+answers for the target. The shared slot refuses new VM jobs until an operator
+clears the block. Inspect and repair any changes to configuration, policies,
+or approval records before clearing it. Goal publishing also pauses while a
+check is running, interrupted, tampered or blocked by a host fault. The operator
+cannot publish, merge or enable auto-merge on a PR until the check finishes
+or the block is cleared. During a block, PR polling and disabling auto-merge
+remain available.
+
 Host faults such as missing cached archives, Keychain errors, or cleanup
 errors block the target and shared slot. Task detail and doctor show the
 fault kind. Clearing a host fault reopens approval for the reviewed candidate
@@ -442,8 +459,9 @@ stay failed after upgrading to v12.
 
 After an interruption, doctor reports the check, proposal ID and declared
 `MSB_HOME`. Inspect that home and clean up any leftover VMs before clearing
-the block. To clear a host-check block, open the affected
-Task in Workplace and use the host-check clear action. It calls the operator
+the block. To clear a host-check block, open the affected Task in Workplace,
+choose **ホストチェックのブロックを解除** in the warning banner, and type the
+displayed confirmation. The action calls the operator
 API method `hostCheck.clearInterrupted` with the proposal ID as `id` and
 `clear-interrupted-host-check <id>` as `confirm`. If the launcher
 also left an active session, use the existing `reconcile` workflow. After

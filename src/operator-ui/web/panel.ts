@@ -54,10 +54,11 @@ import {
   type ExecutorFailure,
   type GoalDetail,
   type GoalSummary,
+  type HostCheckProposal,
   type Methods,
   type PanelInboxItem,
   type Problem,
-  type Proposal,
+  type ReviewableProposal,
   type TaskDetail,
   type TaskSummary,
   type VerificationRound,
@@ -247,8 +248,11 @@ function proposalList(
     : textElement("pre", value.join("\n") || "なし", classes);
 }
 
-function reviewPathList(paths: readonly string[]) {
-  return proposalList(paths.map(escapeTerminalControls));
+function reviewPathList(paths: readonly string[], omitted = 0) {
+  return proposalList([
+    ...paths.map(escapeTerminalControls),
+    ...(omitted ? [`+ ${omitted} 件`] : []),
+  ]);
 }
 
 const proposalFieldLabels: Record<ProposalScreenedField, string> = {
@@ -267,7 +271,7 @@ function maskedExplanation(fields: readonly ProposalScreenedField[]) {
   return `${fields.map((field) => proposalFieldLabels[field]).join("・")}に資格情報らしい文字列があり、伏せています。`;
 }
 
-function proposalHasWithheld(proposal: Proposal) {
+function proposalHasWithheld(proposal: ReviewableProposal) {
   return proposalWithheldFields(proposal).length > 0;
 }
 
@@ -333,7 +337,10 @@ function aiSection(
   );
 }
 
-function diffSummary(proposal: Extract<Proposal, { kind: "integration" }>) {
+function diffSummary(proposal: {
+  changedLines: number | null;
+  diffStat: ReviewableProposal["diffStat"];
+}) {
   const { changedLines, diffStat } = proposal;
   const stat = typeof diffStat === "string" ? diffStat.trim() : "";
   const summary =
@@ -411,7 +418,7 @@ function diffCounts(
   return result;
 }
 
-function proposalKeyFacts(proposal: Proposal) {
+function proposalKeyFacts(proposal: ReviewableProposal) {
   if (proposal.kind === "integration") {
     const passed = proposal.modelText.verdict === "pass";
     return [
@@ -427,6 +434,12 @@ function proposalKeyFacts(proposal: Proposal) {
         String(proposal.changedFiles),
       ),
       diffSummary(proposal),
+      ...(proposal.hostChecksPassed
+        ? [
+            visual("check", "VM 検証に合格", "added"),
+            visual("check", "ホスト検査に合格", "added"),
+          ]
+        : []),
     ];
   }
   const { acceptance } = proposal.modelText;
@@ -500,7 +513,7 @@ function delegationWarning(
 }
 
 function proposalWarnings(
-  proposal: Proposal,
+  proposal: ReviewableProposal,
   pendingGates: readonly (keyof typeof gateLabels)[],
   key: string,
 ) {
@@ -552,7 +565,7 @@ function proposalWarnings(
 }
 
 function proposalEvidence(
-  proposal: Proposal,
+  proposal: ReviewableProposal,
   pendingGates: readonly (keyof typeof gateLabels)[],
 ) {
   const { pathViolations } = proposal;
@@ -714,6 +727,7 @@ export function createInboxPanel(
   watch: Watch,
   unwatch: (root: HTMLElement) => void,
   onGoalApproved: (item: PanelInboxItem, ref: string) => void = () => {},
+  openHostCheck?: (item: PanelInboxItem) => void,
 ) {
   const inbox = element("inbox-items");
   const batch = element("answer-batch");
@@ -736,12 +750,13 @@ export function createInboxPanel(
   const stale = new Map<string, string>();
   const previews = new Map<
     string,
-    { key: string; pending: Promise<Proposal> }
+    { key: string; pending: Promise<ReviewableProposal> }
   >();
   let prefetch = Promise.resolve();
   let proposals: PanelInboxItem[] = [];
   let controls: (() => void)[] = [];
   let answering = false;
+  let queueVisible = true;
   let cancelConfirmation: ((root?: HTMLElement) => void) | undefined;
   let previous = "";
   let revision = 0;
@@ -776,7 +791,7 @@ export function createInboxPanel(
 
   function updateControls() {
     for (const update of controls) update();
-    batch.hidden = chosen.size < 2;
+    batch.hidden = chosen.size < 2 || !queueVisible;
     clear.disabled = batchButton.disabled = answering;
     selection.textContent = `${chosen.size} 件を選択中`;
     batchButton.textContent = `${chosen.size} 件をまとめて承認`;
@@ -793,6 +808,10 @@ export function createInboxPanel(
     if (existing?.key === key) return existing.pending;
     const pending = channel
       .request("proposal.get", { id })
+      .then((proposal) => {
+        if (proposal.kind === "host-check") throw new Error("invalid-response");
+        return proposal;
+      })
       .catch((error: unknown) => {
         if (previews.get(id)?.pending === pending) previews.delete(id);
         throw error;
@@ -1099,6 +1118,7 @@ export function createInboxPanel(
     } = {},
   ) {
     const answer = "answer" in item ? item.answer : undefined;
+    const hostCheck = answer?.kind === "host-check";
     const name = answer?.title ?? item.modelText;
     const id = item.subject.proposalId;
     const needsReview = id !== undefined && stale.has(id);
@@ -1177,7 +1197,7 @@ export function createInboxPanel(
     const keyFact = textElement("div", "", "decision-key-fact");
     keyFact.hidden = true;
     const warnings = group("div", "stack decision-warnings");
-    if (answer?.approveReason === "host-check-detail-required")
+    if (hostCheck)
       warnings.append(
         textElement("p", "ホスト検証の承認には詳細画面が必要です。", "muted"),
       );
@@ -1199,6 +1219,7 @@ export function createInboxPanel(
     more.setAttribute("aria-label", "提案のその他の操作");
     more.dataset.focusKey = `more:${item.id}`;
     const menu = group("details", "decision-menu", more, command.copy);
+    menu.hidden = hostCheck;
     command.status.className = "muted decision-command-status";
     command.copy.addEventListener("click", () => {
       if (menu.hidden) return;
@@ -1222,7 +1243,7 @@ export function createInboxPanel(
     if (!answer) showCommand();
     const toggle = action(
       "",
-      `detail:${item.id}`,
+      hostCheck ? "" : `detail:${item.id}`,
       () => {
         cancelConfirmation?.();
         detail.hidden = !detail.hidden;
@@ -1236,18 +1257,28 @@ export function createInboxPanel(
       },
       "link",
     );
-    toggle.hidden = answer?.kind === "host-check";
+    toggle.hidden = hostCheck;
+    const hostCheckDetail =
+      hostCheck && openHostCheck
+        ? action(
+            "ホスト検査の詳細",
+            `detail:${item.id}`,
+            () => openHostCheck(item),
+            "link",
+          )
+        : undefined;
     const hint = textElement("span", "読んだ内容で確定します", "muted");
     const actions = group(
       "div",
       "actions decision-actions",
       toggle,
+      ...(hostCheckDetail ? [hostCheckDetail] : []),
       menu,
       textElement("span", "", "spacer"),
       hint,
     );
     const answerArea = group("div", "stack", actions, status);
-    let viewed: Proposal | undefined;
+    let viewed: ReviewableProposal | undefined;
     let loading = false;
     let approvalWithheld = false;
     let approve: HTMLButtonElement | undefined;
@@ -1282,7 +1313,12 @@ export function createInboxPanel(
       updateButtons();
     }
     let updateSelection: (() => void) | undefined;
-    if (options.batch && answer?.approve && !answer.humanReviewRequired) {
+    if (
+      options.batch &&
+      answer?.approve &&
+      !hostCheck &&
+      !answer.humanReviewRequired
+    ) {
       const checkbox = textElement("input", "", "check");
       checkbox.type = "checkbox";
       checkbox.dataset.focusKey = `choose:${item.id}`;
@@ -1314,7 +1350,7 @@ export function createInboxPanel(
       reject = button;
       actions.append(button);
     }
-    if (answer?.approve) {
+    if (answer?.approve && !hostCheck) {
       const button = action(
         answer.kind === "integration" ? "承認して統合" : "承認",
         `approve:${item.id}`,
@@ -1440,6 +1476,10 @@ export function createInboxPanel(
   return {
     card,
     openedSections,
+    setQueueVisible(visible: boolean) {
+      queueVisible = visible;
+      updateControls();
+    },
     cancelConfirmation(root: HTMLElement) {
       cancelConfirmation?.(root);
     },
@@ -1481,7 +1521,9 @@ export function createInboxPanel(
       if (inboxChanged) cancelConfirmation?.(batch);
       const approvable = new Map(
         proposals.flatMap((item) =>
-          "answer" in item && item.answer.approve
+          "answer" in item &&
+          item.answer.kind !== "host-check" &&
+          item.answer.approve
             ? [[item.answer.id, item.answer.digest]]
             : [],
         ),
@@ -2685,11 +2727,23 @@ function taskDetail(
   hostCheckClear: Node | undefined,
 ) {
   const current = task.failure?.stage ?? task.stage;
-  const currentIndex = taskStages.findIndex((stage) => stage === current);
+  const showHostCheck =
+    current === "awaiting-host-check" ||
+    Boolean(
+      task.runningHostCheck ||
+      task.hostChecks?.length ||
+      task.hostCheckJob?.taskId === task.id,
+    );
+  const timeline = showHostCheck
+    ? taskStages.flatMap((stage) =>
+        stage === "review" ? [stage, "awaiting-host-check" as const] : [stage],
+      )
+    : taskStages;
+  const currentIndex = timeline.findIndex((stage) => stage === current);
   const stages = group(
     "ol",
     "stages",
-    ...taskStages.map((stage, index) => {
+    ...timeline.map((stage, index) => {
       const active = stage === current;
       const failed = Boolean(task.failure && active);
       const tone = failed
@@ -2699,9 +2753,11 @@ function taskDetail(
           : index < currentIndex
             ? "done"
             : "";
+      const label =
+        stage === "awaiting-host-check" ? "ホスト検査" : labels[stage];
       const item = textElement(
         "li",
-        failed ? `${labels[stage]}（失敗）` : labels[stage],
+        failed ? `${label}（失敗）` : label,
         `stage ${tone}`,
       );
       if (active) item.setAttribute("aria-current", "step");
@@ -2729,7 +2785,9 @@ function taskDetail(
                 "grow meta",
               ),
               action(
-                "判断待ちで答える",
+                pending.kind === "host-check"
+                  ? "ホスト検査の詳細"
+                  : "判断待ちで答える",
                 "task-decision",
                 openDecisions,
                 "btn primary",
@@ -2738,8 +2796,8 @@ function taskDetail(
           ),
         ]
       : []),
-    ...failureCard(task, command),
     ...(hostCheckClear ? [hostCheckClear] : []),
+    ...failureCard(task, command),
     group(
       "header",
       "card",
@@ -2748,7 +2806,9 @@ function taskDetail(
         "rowline",
         ...refNodes(task.ref),
         modelTitle("h2", task.title, "title large grow"),
-        displayState(task.stage),
+        task.runningHostCheck
+          ? chip("ホスト検査中", "accent")
+          : displayState(task.stage),
       ),
       ...(pr ? [prLine] : []),
       stages,
@@ -2775,6 +2835,7 @@ function taskDetail(
         task.tokensIncomplete,
       ),
     ),
+    ...hostCheckResults(task),
     delegation,
     group(
       "details",
@@ -2796,43 +2857,6 @@ function taskDetail(
               ),
             ]
           : []),
-      ...(task.hostChecks?.length
-        ? [
-            sectionTitle("ホストチェックの結果"),
-            ...task.hostChecks.map(
-              ({
-                name,
-                exitStatus,
-                signal,
-                timedOut,
-                failure,
-                cleanupFailed,
-                tampered,
-                tail,
-              }) =>
-                group(
-                  "details",
-                  "",
-                  textElement(
-                    "summary",
-                    [
-                      name,
-                      exitStatus !== null && `終了コード ${exitStatus}`,
-                      signal,
-                      timedOut && "タイムアウト",
-                      failure,
-                      cleanupFailed && "cleanup",
-                      tampered && "改変を検出",
-                    ]
-                      .filter(Boolean)
-                      .join(" · "),
-                    "meta",
-                  ),
-                  ...(tail ? [textElement("pre", tail, "model-content")] : []),
-                ),
-            ),
-          ]
-        : []),
       ...(task.category
         ? [modelBox("Planner の申告カテゴリー", [task.category])]
         : []),
@@ -2932,12 +2956,88 @@ function taskDetail(
 
 type OperatorRequest = Pick<WorkplaceChannel, "request">;
 
+function hostCheckResults(task: TaskDetail) {
+  if (!task.runningHostCheck && !task.hostChecks?.length) return [];
+  const card = group(
+    "section",
+    "card stack",
+    sectionTitle("ホストで実行する検査"),
+  );
+  if (task.runningHostCheck) {
+    const { name, startedAt } = task.runningHostCheck;
+    const elapsed = textElement(
+      "span",
+      elapsedLabel(startedAt),
+      "meta elapsed",
+    );
+    elapsed.dataset.startedAt = startedAt ?? "";
+    card.append(
+      group(
+        "div",
+        "rowline",
+        chip("実行中", "info"),
+        textElement("span", name),
+        elapsed,
+      ),
+    );
+  }
+  for (const {
+    name,
+    exitStatus,
+    signal,
+    timedOut,
+    durationMs,
+    tail,
+    failure,
+    cleanupFailed,
+    tampered,
+  } of task.hostChecks ?? []) {
+    const passed =
+      exitStatus === 0 &&
+      !signal &&
+      !timedOut &&
+      !failure &&
+      !cleanupFailed &&
+      !tampered;
+    const outcome = [
+      exitStatus !== null && `終了コード ${exitStatus}`,
+      signal,
+      timedOut && "タイムアウト",
+      failure,
+      cleanupFailed && "cleanup",
+      tampered && "改変を検出",
+      formatDuration(durationMs),
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    card.append(
+      group(
+        "div",
+        "rowline",
+        chip(passed ? "合格" : "失敗", passed ? "ok" : "danger"),
+        textElement("span", name),
+        textElement("span", outcome, "meta"),
+      ),
+    );
+    if (tail)
+      card.append(
+        group(
+          "details",
+          "",
+          textElement("summary", "検査の出力（末尾・マスク済み）", "meta"),
+          textElement("pre", tail, "model-content"),
+        ),
+      );
+  }
+  return [card];
+}
+
 function hostCheckBlock(
   channel: OperatorRequest,
   job: NonNullable<TaskDetail["hostCheckJob"]>,
   refresh: () => void,
 ) {
-  const { name, status, msbHome, proposalId, fault, signal } = job;
+  const { name, status, proposalId, fault, signal } = job;
   const [title, instructions] = (
     {
       tampered: [
@@ -2946,7 +3046,7 @@ function hostCheckBlock(
       ],
       interrupted: [
         "ホストチェックが中断",
-        "MSB_HOME を調べ、残っている VM を片付けてから解除してください。",
+        "doctor で検査の MSB_HOME を確認し、残っている VM を片付けてから解除してください。",
       ],
       "host-fault": [
         "ホストチェックでホスト側のエラーが発生",
@@ -2961,7 +3061,11 @@ function hostCheckBlock(
     textElement("p", name),
     ...(fault ? [textElement("code", fault)] : []),
     ...(signal ? [textElement("code", signal)] : []),
-    ...(msbHome ? [textElement("code", msbHome)] : []),
+    textElement(
+      "p",
+      "この対象の Task、統合、修正、AI による回答、公開を停止しています。新しい VM ジョブも開始できません。",
+    ),
+    textElement("p", instructions),
     confirmedAction(
       "ホストチェックのブロックを解除",
       "clear-host-check",
@@ -2978,6 +3082,249 @@ function hostCheckBlock(
       refresh,
     ),
   );
+}
+
+function hostCheckDecision(
+  proposal: HostCheckProposal,
+  item: PanelInboxItem,
+  canAnswer: () => boolean,
+  answer: (params: PanelAnswer) => Promise<void>,
+) {
+  const { approvalDigest, protectedPaths, humanReviewPaths } = proposal;
+  const separateIntegration =
+    humanReviewPaths.length > 0 ||
+    proposal.humanReviewPathsOmitted > 0 ||
+    proposal.protectedPathsOmitted > 0;
+  const hasPaths = protectedPaths.length > 0 || separateIntegration;
+  const truncated =
+    proposal.diffStatTruncated ||
+    proposal.patchTruncated ||
+    proposal.protectedPathsOmitted > 0 ||
+    proposal.humanReviewPathsOmitted > 0 ||
+    proposal.checks.some(({ matchedPathsOmitted }) => matchedPathsOmitted > 0);
+  const digest = commandControls(
+    approvalDigest,
+    "ダイジェストをコピー",
+    "host-check:copy",
+    false,
+  );
+  const shortDigest = textElement("code", approvalDigest.slice(0, 12));
+  shortDigest.title = approvalDigest;
+  const exposure = textElement("input", "", "check");
+  const paths = textElement("input", "", "check");
+  exposure.type = paths.type = "checkbox";
+  exposure.dataset.focusKey = "host-check:exposure";
+  paths.dataset.focusKey = "host-check:paths";
+  const status = textElement("p", "", "status-error");
+  status.setAttribute("role", "status");
+  let sending = false;
+  let stale = false;
+  const approve = action(
+    "承認",
+    "host-check:approve",
+    () => void send("approve"),
+    "btn primary",
+  );
+  const combined = action(
+    "承認して、通ったら統合",
+    "host-check:integrate",
+    () => void send("approve", true),
+  );
+  const reject = action("却下", "host-check:reject", () => void send("reject"));
+  exposure.addEventListener("change", update);
+  paths.addEventListener("change", update);
+  update();
+
+  function update() {
+    const unavailable = sending || stale || !canAnswer();
+    exposure.disabled = paths.disabled = reject.disabled = unavailable;
+    approve.disabled =
+      unavailable || !exposure.checked || (hasPaths && !paths.checked);
+    combined.disabled = approve.disabled || separateIntegration;
+  }
+
+  async function send(decision: PanelAnswer["decision"], integrate = false) {
+    update();
+    const button =
+      decision === "reject" ? reject : integrate ? combined : approve;
+    if (button.disabled) return;
+    sending = true;
+    status.textContent = "";
+    update();
+    try {
+      await answer({
+        id: proposal.id,
+        digest: proposal.digest,
+        decision,
+        ...(decision === "approve" &&
+          exposure.checked && { approvalDigest, acknowledgeExposure: true }),
+        ...(integrate && {
+          integrateOnPass: { acknowledgeProtected: [...protectedPaths] },
+        }),
+      });
+    } catch (error) {
+      const code = error instanceof Error ? error.message : "write-failed";
+      stale = [
+        "stale-digest",
+        "stale-policy",
+        "invalid-transition",
+        "human-review-required",
+      ].includes(code);
+      status.textContent = answerError(code);
+    } finally {
+      sending = false;
+      update();
+    }
+  }
+
+  const checkEvidence = proposal.checks.map((check) =>
+    group(
+      "section",
+      "stack",
+      textElement("h4", check.name, "section-title"),
+      facts([
+        [
+          "条件に一致したパス",
+          reviewPathList(check.matchedPaths, check.matchedPathsOmitted),
+        ],
+        [
+          "実行コマンド（argv）",
+          textElement(
+            "pre",
+            JSON.stringify(check.argv, null, 2)
+              .split("\n")
+              .map(escapeTerminalControls)
+              .join("\n"),
+          ),
+        ],
+        ["環境変数名", proposalList(check.envNames)],
+        ["キーチェーンのサービス名", proposalList(check.keychainServices)],
+        ["VM の数", String(check.vmCount)],
+      ]),
+    ),
+  );
+  return {
+    update,
+    contents: [
+      group(
+        "header",
+        "card stack",
+        group(
+          "div",
+          "rowline",
+          ...refNodes(proposal.taskRef),
+          sectionTitle("ホストで実行する検査"),
+        ),
+        modelTitle(
+          "span",
+          "answer" in item ? (item.answer.title ?? item.title) : item.title,
+        ),
+      ),
+      group(
+        "section",
+        "card banner-danger",
+        sectionTitle("この Mac で検査を実行します"),
+        textElement(
+          "p",
+          "検査はこの Mac であなたの権限で動き、あなたのネットワーク、ファイル、キーチェーンを使えます。あなたが書き込めるファイルを変更したり、確認なしで読み出せるキーチェーン項目を読んだりできます。",
+        ),
+        textElement(
+          "p",
+          "ここに表示した環境変数やキーチェーン項目は、検査に渡す最低限のものです。検査は一覧にない項目にもアクセスできます。",
+        ),
+        textElement("p", "この承認だけが歯止めです。", "title"),
+        group(
+          "label",
+          "rowline",
+          exposure,
+          textElement("span", "この検査がアクセスできる範囲を確認しました。"),
+        ),
+      ),
+      group(
+        "section",
+        "card stack",
+        group(
+          "div",
+          "rowline",
+          sectionTitle("承認する差分"),
+          diffSummary({ changedLines: null, diffStat: proposal.diffStat }),
+        ),
+        facts([
+          ["ベース", textElement("code", proposal.diff.base)],
+          ["候補", textElement("code", proposal.diff.candidate)],
+          ["変更規模", textElement("pre", proposal.diffStat.trim())],
+          [
+            "保護対象のパス",
+            reviewPathList(protectedPaths, proposal.protectedPathsOmitted),
+          ],
+          [
+            "人の確認が必要なパス",
+            reviewPathList(humanReviewPaths, proposal.humanReviewPathsOmitted),
+          ],
+        ]),
+        ...(truncated
+          ? [
+              textElement(
+                "p",
+                "表示を省略しています。承認は表示されていない変更にも及びます。承認前に GitHub または CLI で差分全体を確認してください。",
+                "meta",
+              ),
+            ]
+          : []),
+        group(
+          "details",
+          "",
+          textElement("summary", "差分を表示"),
+          textElement("pre", proposal.patch, "model-content"),
+        ),
+        ...(hasPaths
+          ? [
+              group(
+                "label",
+                "rowline",
+                paths,
+                textElement("span", "上に表示されたパスの変更を確認しました。"),
+              ),
+            ]
+          : []),
+      ),
+      group(
+        "section",
+        "card stack",
+        ...checkEvidence,
+        facts([
+          [
+            "承認ダイジェスト",
+            group(
+              "div",
+              "rowline",
+              shortDigest,
+              digest.copy,
+              digest.status,
+              digest.text,
+            ),
+          ],
+        ]),
+      ),
+      group(
+        "div",
+        "card stack",
+        ...(separateIntegration
+          ? [
+              textElement(
+                "p",
+                proposal.protectedPathsOmitted > 0
+                  ? "保護対象のパスの表示を省略しているため、統合は検査の合格後に別途承認してください。"
+                  : "人の確認が必要なパスがあるため、統合は検査の合格後に別途承認してください。",
+                "meta",
+              ),
+            ]
+          : []),
+        group("div", "actions", reject, combined, approve),
+        status,
+      ),
+    ],
+  };
 }
 
 function confirmedAction(
@@ -4658,7 +5005,13 @@ function problemCard(
 
 const tabs = ["decisions", "problems", "goals"] as const;
 type Tab = (typeof tabs)[number];
-type View = { tab: Tab; goalId?: string; taskId?: string; history?: true };
+type View = {
+  tab: Tab;
+  goalId?: string;
+  taskId?: string;
+  history?: true;
+  hostCheck?: true;
+};
 const settingsSections = {
   delegation: "delegation",
   display: "display-settings",
@@ -4678,6 +5031,7 @@ export function createHostPanel(
   let previousPolicy = "";
   let previousHistory = "";
   let pendingFocus: string | undefined;
+  let updateHostCheck: (() => void) | undefined;
   let loading = false;
   let refreshNeeded = false;
   let badgesNeeded = false;
@@ -5073,6 +5427,7 @@ export function createHostPanel(
           title: ("answer" in item ? item.answer.title : item.modelText) ?? ref,
         });
       },
+      (item) => void openHostCheck(item),
     );
 
   function goalTitle(id?: string | null) {
@@ -5110,7 +5465,9 @@ export function createHostPanel(
       button.tabIndex = selected ? 0 : -1;
       element(tab).hidden = Boolean(settings) || !selected;
     }
-    element("decision-queue").hidden = Boolean(view.history);
+    element("decision-queue").hidden = Boolean(view.history || view.hostCheck);
+    inbox?.setQueueVisible(!view.history && !view.hostCheck);
+    element("host-check-detail").hidden = !view.hostCheck;
     element("decision-history-view").hidden = !view.history;
     element("decisions").dataset.history = String(Boolean(view.history));
     element("host-tabs").hidden = Boolean(settings);
@@ -5221,6 +5578,10 @@ export function createHostPanel(
     if (view.tab === "problems" && next.tab !== "problems")
       problemReceipts.clear();
     if (next.history) inbox?.cancelConfirmation(element("decisions"));
+    if (view.hostCheck && !next.hostCheck) {
+      element("host-check-detail").replaceChildren();
+      updateHostCheck = undefined;
+    }
     const wasHistory = view.history;
     view = next;
     previousView = "";
@@ -5246,6 +5607,77 @@ export function createHostPanel(
       else if (!focusDecision()) element("tab-decisions").focus();
     }
     void refresh();
+  }
+
+  async function openHostCheck(item: PanelInboxItem, back = view) {
+    if (!channel || !("answer" in item) || item.answer.kind !== "host-check")
+      return;
+    const expected = item.answer;
+    const current: View = { tab: "decisions", hostCheck: true };
+    const panel = element("host-check-detail");
+    const goBack = () =>
+      navigate(back, back.tab === "decisions" ? item.id : undefined);
+    const backButton = action(
+      back.tab === "goals" ? "← Task 詳細" : "← 判断待ち",
+      "host-check:back",
+      goBack,
+      "link",
+    );
+    inbox?.cancelConfirmation(element("decisions"));
+    updateHostCheck = undefined;
+    navigate(current);
+    panel.replaceChildren(backButton, empty("検査の詳細を読み込み中…"));
+    backButton.focus();
+    const socket = channel.socket;
+    const available = () =>
+      current === view &&
+      !settings &&
+      !disconnected &&
+      channel.socket === socket &&
+      pendingDecisions(items).some(
+        (row) =>
+          "answer" in row &&
+          row.answer.kind === "host-check" &&
+          row.answer.id === expected.id &&
+          row.answer.digest === expected.digest,
+      );
+    try {
+      const proposal = await channel.request("proposal.get", {
+        id: expected.id,
+      });
+      if (current !== view) return;
+      if (proposal.kind !== "host-check" || proposal.id !== expected.id)
+        throw new Error("invalid-response");
+      if (proposal.status !== "pending") throw new Error("invalid-transition");
+      if (proposal.digest !== expected.digest) throw new Error("stale-digest");
+      const form = hostCheckDecision(
+        proposal,
+        item,
+        available,
+        async (params) => {
+          await channel.request("proposal.answer", params);
+          if (current !== view) return;
+          prMessage =
+            params.decision === "approve"
+              ? "ホスト検査の承認を記録しました。"
+              : "ホスト検査の却下を記録しました。";
+          goBack();
+        },
+      );
+      updateHostCheck = form.update;
+      panel.replaceChildren(backButton, ...form.contents);
+    } catch (error) {
+      if (current !== view) return;
+      const code = error instanceof Error ? error.message : "read-failed";
+      panel.replaceChildren(
+        backButton,
+        empty(
+          code === "invalid-transition" || code === "stale-digest"
+            ? answerError(code)
+            : "検査の詳細を取得できませんでした。",
+        ),
+      );
+    }
   }
 
   element("decision-history-open").addEventListener("click", () =>
@@ -5468,6 +5900,7 @@ export function createHostPanel(
             "ja-JP",
           );
         if (current !== view || section !== settings) continue;
+        updateHostCheck?.();
         if (reads.some(({ status }) => status === "rejected"))
           notice.textContent = "作業の状況を一部更新できませんでした。";
         else if (!section || section === "delegation")
@@ -5690,7 +6123,11 @@ export function createHostPanel(
                 detail,
                 taskDelegation(detail, channel, savedPolicy),
                 decision,
-                () => navigate({ tab: "decisions" }, decision?.id),
+                () => {
+                  if (decision?.kind === "host-check")
+                    void openHostCheck(decision);
+                  else navigate({ tab: "decisions" }, decision?.id);
+                },
                 command,
                 detail.hostCheckJob
                   ? hostCheckBlock(
@@ -5851,6 +6288,7 @@ export function createHostPanel(
     },
     disconnect() {
       disconnected = true;
+      updateHostCheck?.();
     },
     sessionEnded() {
       now.close(false);

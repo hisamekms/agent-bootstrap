@@ -27,6 +27,7 @@ import {
 import {
   operatorInbox,
   operatorProposal,
+  screenOperatorProposal,
 } from "../src/local-orchestrator/operator-read.ts";
 import {
   ContractError,
@@ -3060,6 +3061,7 @@ function stage3Fixture(
   onVerification?: (count: number) => void,
   mainAhead = false,
   hostCheckRun?: Parameters<typeof createTaskExecutor>[0]["hostCheckRun"],
+  firstCandidateText?: string,
 ) {
   const { root, store } = state;
   const f = goalBaseFixture(state, true, policies, title, mainAhead);
@@ -3083,7 +3085,12 @@ function stage3Fixture(
       : {}),
     host: {
       async runWorker(_plan, id) {
-        writeFileSync(join(scratch, "docs/a.md"), `Candidate ${++workers}\n`);
+        const attempt = ++workers;
+        writeFileSync(
+          join(scratch, "docs/a.md"),
+          (attempt === 1 ? firstCandidateText : undefined) ??
+            `Candidate ${attempt}\n`,
+        );
         const paths = ["docs"];
         if (mainAhead) {
           writeFileSync(
@@ -3398,6 +3405,7 @@ function hostCheckFixture(
     verification?: "revise-review" | "disabled";
     protectedPaths?: () => readonly string[];
     hostCheckRun?: Parameters<typeof createTaskExecutor>[0]["hostCheckRun"];
+    firstCandidateText?: string;
   } = {},
 ) {
   const command = join(state.root, "fake-host-check");
@@ -3427,6 +3435,7 @@ function hostCheckFixture(
     undefined,
     false,
     options.hostCheckRun,
+    options.firstCandidateText,
   );
   return {
     ...flow,
@@ -3452,6 +3461,7 @@ function authorizeHostRun(
   return store.decide(gate.id, {
     digest: gate.digest,
     approvalDigest: gate.content.hostCheck.digest,
+    acknowledgeExposure: true,
     decision: "approve",
     answerer: panelAnswerer,
     ...(combined && {
@@ -3494,6 +3504,13 @@ test(
           async run({ check }) {
             assert.ok(locked);
             assert.equal(store.hostCheckJob()?.name, check.name);
+            const detail = await readOperatorTask(store, f.directory, f.taskId);
+            assert.equal(detail?.runningHostCheck?.name, check.name);
+            assert.ok(
+              Number.isFinite(
+                Date.parse(detail.runningHostCheck.startedAt ?? ""),
+              ),
+            );
             ran.push(check.name);
             return checkPassed;
           },
@@ -3518,12 +3535,22 @@ test(
     await store.decideAsync(gate.id, {
       ...answer,
       approvalDigest: gate.content.hostCheck.digest,
+      acknowledgeExposure: true,
     });
     await f.work.drain();
     assert.deepEqual(ran, ["local-check", "second"]);
     assert.equal(locked, false);
     assert.equal(f.head(), gate.content.candidate);
     assert.equal(store.getTask(f.taskId)?.status, "succeeded");
+    const detail = await readOperatorTask(store, f.directory, f.taskId);
+    assert.equal(detail?.runningHostCheck, undefined);
+    assert.deepEqual(
+      detail?.hostChecks?.map(({ name, exitStatus }) => [name, exitStatus]),
+      [
+        ["local-check", 0],
+        ["second", 0],
+      ],
+    );
     assert.equal(
       store.hasPassedHostChecks(
         f.taskId,
@@ -3560,6 +3587,12 @@ test(
       goalHumanReviewReader(f.directory, () => patterns),
     );
     const gate = await f.gate();
+    patterns = ["docs/**"];
+    const display = await operatorProposal(store, f.directory, gate.id);
+    assert.equal(display?.kind, "host-check");
+    assert.deepEqual(display.humanReviewPaths, ["docs/a.md"]);
+    assert.match(display.patch, /diff --git a\/docs\/a\.md b\/docs\/a\.md/);
+    patterns = [];
     authorizeHostRun(store, gate, true);
     patterns = ["docs/**"];
     await f.work.drain();
@@ -3681,7 +3714,7 @@ for (const ending of ["exit 1", "sleep 60", "kill -KILL $$"])
         `#!/bin/sh
 grep -q "Candidate 1" docs/a.md || exit 0
 printf '%s\\n' "$SERVICE_KEY" ${base64} ${hex}
-echo "fixture failed" >&2
+echo "fixture failed\u202e" >&2
 ${ending}
 `,
         { mode: 0o700 },
@@ -3697,8 +3730,10 @@ ${ending}
       assert.equal(detail?.hostChecks?.[0]?.timedOut, timedOut);
       assert.equal(f.workerAttempts(), 2);
       const tail = detail?.hostChecks?.[0]?.tail;
+      const storedTail = store.hostCheckResults(f.taskId)[0]?.tail;
       const audit = store.listEvents({ subjectId: f.taskId, limit: 100 });
-      assert.match(tail ?? "", /fixture failed/);
+      assert.match(tail ?? "", /fixture failed\\u202e/);
+      assert.doesNotMatch(tail ?? "", /\u202e/u);
       assert.match(tail ?? "", /\[REDACTED\]/);
       const events = await f.journal.read();
       const revision = events.find(({ kind }) => kind === "revision.requested");
@@ -3706,7 +3741,8 @@ ${ending}
       const notes = Buffer.from(
         await f.journal.readNote(revision.notes),
       ).toString();
-      assert.ok(notes.includes("local-check") && notes.includes(tail!));
+      assert.ok(storedTail);
+      assert.ok(notes.includes("local-check") && notes.includes(storedTail));
       if (signal) {
         assert.equal(detail?.hostCheckJob, undefined);
         assert.partialDeepStrictEqual(detail?.hostChecks?.[0], {
@@ -4303,7 +4339,19 @@ test(
     const answer = parsePanelAnswer({
       ...oneClick,
       approvalDigest: display.approvalDigest,
+      acknowledgeExposure: true,
     });
+    assert.deepEqual(
+      await answerFromPanel(
+        store,
+        f.directory,
+        parsePanelAnswer({
+          ...oneClick,
+          approvalDigest: display.approvalDigest,
+        }),
+      ),
+      { id: gate.id, error: { code: "approval-forbidden" } },
+    );
     assert.deepEqual(
       await answerManyFromPanel(store, f.directory, {
         answers: [answer, { ...oneClick, decision: "reject" }],
@@ -4311,14 +4359,30 @@ test(
       Array(2).fill({ id: gate.id, error: { code: "approval-forbidden" } }),
     );
     assert.equal(store.getProposal(gate.id)?.status, "pending");
+    let reviewReads = 0;
+    store.configureHumanReview(() => {
+      reviewReads++;
+      throw new Error("fixture diff unavailable");
+    });
+    await assert.rejects(operatorProposal(store, f.directory, gate.id), {
+      code: "human-review-diff-unavailable",
+    });
+    assert.equal(reviewReads, 1);
     assert.deepEqual(await answerFromPanel(store, f.directory, answer), {
       id: gate.id,
       ok: true,
     });
+    assert.equal(reviewReads, 1);
     await f.work.drain();
     assert.equal(store.getTask(f.taskId)?.status, "awaiting-host-check");
     assert.equal(store.nextApprovedIntegration(), undefined);
     assert.equal(store.getProposal(gate.id)?.status, "approved");
+    assert.partialDeepStrictEqual(
+      store
+        .listEvents({ subjectId: f.taskId, limit: 50 })
+        .find(({ kind }) => kind === "host-check.answered"),
+      { data: { acknowledgeExposure: true } },
+    );
     assert.equal(
       store
         .listEvents({ subjectId: f.taskId, limit: 50 })
@@ -4330,6 +4394,68 @@ test(
         ),
       true,
     );
+  },
+);
+
+test(
+  "host-check detail fails closed for a credential beyond the displayed patch",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-host-gate-");
+    const f = hostCheckFixture(state, undefined, {
+      firstCandidateText: `${"x".repeat(33 * 1024)}\nsk-ant-${"a".repeat(32)}\n`,
+    });
+    const gate = await f.gate();
+    await assert.rejects(operatorProposal(state.store, f.directory, gate.id), {
+      code: "credential-leak",
+    });
+    assert.equal(state.store.getProposal(gate.id)?.status, "pending");
+  },
+);
+
+test(
+  "host-check detail bounds path previews and renders tabs with spaces",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-host-gate-");
+    const f = hostCheckFixture(state, undefined, {
+      firstCandidateText: "\tindented\u202e\n",
+    });
+    const gate = await f.gate();
+    const proposal = state.store.getProposalDetails(gate.id);
+    assert.ok(proposal?.kind === "host-check");
+    const paths = Array.from({ length: 501 }, (_, i) => `docs/file-${i}`);
+    const longPaths = paths.map((path) => `${path}/${"x".repeat(240)}`);
+    const detail = await screenOperatorProposal(
+      {
+        ...proposal,
+        hostCheckHumanReviewPaths: longPaths,
+        content: {
+          ...proposal.content,
+          hostCheck: {
+            ...proposal.content.hostCheck,
+            protectedPaths: paths,
+            checks: proposal.content.hostCheck.checks.map((check) => ({
+              ...check,
+              matchedPaths: paths,
+            })),
+          },
+        },
+      },
+      f.directory,
+    );
+    assert.equal(detail.kind, "host-check");
+    assert.deepEqual(detail.protectedPaths, paths.slice(0, 500));
+    assert.equal(detail.protectedPathsOmitted, 1);
+    assert.deepEqual(detail.checks[0]?.matchedPaths, paths.slice(0, 500));
+    assert.equal(detail.checks[0]?.matchedPathsOmitted, 1);
+    assert.ok(detail.humanReviewPaths.length < 500);
+    assert.equal(
+      detail.humanReviewPaths.length + detail.humanReviewPathsOmitted,
+      longPaths.length,
+    );
+    assert.match(detail.patch, /\+ {4}indented\\u202e/);
+    assert.ok(Buffer.byteLength(JSON.stringify(detail)) < 1024 * 1024);
   },
 );
 
@@ -4518,6 +4644,7 @@ test(
       id: gate.id,
       digest: gate.digest,
       approvalDigest: gate.content.hostCheck.digest,
+      acknowledgeExposure: true,
       decision: "approve",
     } as const;
     for (const acknowledgeProtected of [
@@ -4586,6 +4713,7 @@ test(
       id: old.id,
       digest: old.digest,
       approvalDigest: old.content.hostCheck.digest,
+      acknowledgeExposure: true,
       decision: "approve",
       integrateOnPass: { acknowledgeProtected: [] },
     });
@@ -4644,6 +4772,7 @@ test(
     store.decide(original.id, {
       digest: original.digest,
       approvalDigest: original.content.hostCheck.digest,
+      acknowledgeExposure: true,
       decision: "approve",
       answerer: panelAnswerer,
     });
@@ -4786,6 +4915,7 @@ test(
     state.store.decide(gate.id, {
       digest: gate.digest,
       approvalDigest: gate.content.hostCheck.digest,
+      acknowledgeExposure: true,
       decision: "approve",
       answerer: panelAnswerer,
     });
@@ -4821,6 +4951,7 @@ test(
     state.store.decide(gate.id, {
       digest: gate.digest,
       approvalDigest: gate.content.hostCheck.digest,
+      acknowledgeExposure: true,
       decision: "approve",
       answerer: panelAnswerer,
       integrateOnPass: { acknowledgeProtected: ["docs/a.md"] },
@@ -4959,6 +5090,7 @@ test(
     const answer = {
       digest: gate.digest,
       approvalDigest: gate.content.hostCheck.digest,
+      acknowledgeExposure: true,
       decision: "approve",
       answerer: panelAnswerer,
     } as const;

@@ -486,7 +486,7 @@ test("the proposal read withholds distributed credentials and fails closed when 
     origin,
   );
   const splitDisplay = await operatorProposal(store, root, split.id);
-  assert.ok(isProposal(splitDisplay));
+  assert.ok(isProposal(splitDisplay) && splitDisplay.kind === "goal");
   assert.deepEqual(splitDisplay.modelText, {
     description: { withheld: true },
     acceptance: { withheld: true },
@@ -517,7 +517,7 @@ test("the proposal read withholds distributed credentials and fails closed when 
     crossField.id,
     crossFieldScan,
   );
-  assert.ok(isProposal(crossFieldDisplay));
+  assert.ok(isProposal(crossFieldDisplay) && crossFieldDisplay.kind === "goal");
   assert.deepEqual(crossFieldDisplay.modelText, {
     description: { withheld: true },
     acceptance: { withheld: true },

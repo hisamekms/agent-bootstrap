@@ -33,6 +33,7 @@ export function parsePanelAnswer(params: unknown) {
     "id",
     "digest",
     "approvalDigest",
+    "acknowledgeExposure",
     "decision",
     "takeover",
     "integrateOnPass",
@@ -49,6 +50,12 @@ export function parsePanelAnswer(params: unknown) {
   )
     throw new ContractError();
   if (Object.hasOwn(input, "takeover") && takeover !== true)
+    throw new ContractError();
+  const { acknowledgeExposure } = input;
+  if (
+    Object.hasOwn(input, "acknowledgeExposure") &&
+    (acknowledgeExposure !== true || decision !== "approve")
+  )
     throw new ContractError();
   const combined = Object.hasOwn(input, "integrateOnPass")
     ? fields(integrateOnPass, ["acknowledgeProtected"]).acknowledgeProtected
@@ -78,6 +85,7 @@ export function parsePanelAnswer(params: unknown) {
     }),
     digest,
     ...(typeof approvalDigest === "string" && { approvalDigest }),
+    ...(acknowledgeExposure === true && { acknowledgeExposure }),
     decision: oneOf(decision, ["approve", "reject"]),
     ...(takeover === true && { takeover }),
     ...(Array.isArray(combined) && {
@@ -205,6 +213,7 @@ export async function answerFromPanel(
     id,
     digest,
     approvalDigest,
+    acknowledgeExposure,
     decision,
     takeover,
     integrateOnPass,
@@ -254,6 +263,7 @@ export async function answerFromPanel(
       {
         digest,
         ...(approvalDigest !== undefined && { approvalDigest }),
+        ...(acknowledgeExposure && { acknowledgeExposure }),
         decision,
         answerer: { kind: "human", channel: "operator-ui" },
         ...(takeover === true && { takeover }),

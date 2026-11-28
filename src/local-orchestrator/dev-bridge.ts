@@ -100,6 +100,7 @@ declare const Bun: {
 export function startDevBridge(options: {
   api: string;
   assets: ReadonlyMap<string, Asset>;
+  allowHostChecks?: boolean;
 }) {
   const token = Buffer.from(
     crypto.getRandomValues(new Uint8Array(32)),
@@ -244,8 +245,8 @@ export function startDevBridge(options: {
             );
             return;
           }
-          // Host-check detail and approval are not available in the web panel until step 4.
           if (
+            options.allowHostChecks !== true &&
             request.method === "proposal.answer" &&
             request.params !== null &&
             typeof request.params === "object" &&

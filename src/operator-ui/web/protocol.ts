@@ -45,8 +45,14 @@ import type {
 
 type HostProposal = NonNullable<Awaited<ReturnType<typeof operatorProposal>>>;
 type IntegrationProposal = Extract<HostProposal, { kind: "integration" }>;
+export type HostCheckProposal = Omit<
+  Extract<HostProposal, { kind: "host-check" }>,
+  "maskedFields"
+>;
+export type ReviewableProposal = Exclude<Proposal, HostCheckProposal>;
 export type Proposal =
   | Exclude<HostProposal, { kind: "integration" | "host-check" }>
+  | HostCheckProposal
   | (Omit<IntegrationProposal, "modelText"> & {
       modelText: Omit<IntegrationProposal["modelText"], "verdict"> & {
         verdict: "pass" | "concern";
@@ -252,11 +258,16 @@ export interface Methods extends GoalPublishMethods {
   "inbox.markSeen": { params: { ids: string[] }; result: { marked: number } };
   "proposal.get": { params: { id: string }; result: Proposal };
   "proposal.answer": {
-    params: Omit<PanelAnswer, "approvalDigest">;
+    params: PanelAnswer;
     result: Extract<PanelAnswerResult, { ok: true }>;
   };
   "proposal.answerMany": {
-    params: { answers: Omit<PanelAnswer, "approvalDigest">[] };
+    params: {
+      answers: Omit<
+        PanelAnswer,
+        "approvalDigest" | "acknowledgeExposure" | "integrateOnPass"
+      >[];
+    };
     result: PanelAnswerResult[];
   };
   "goal.list": {
@@ -404,6 +415,118 @@ export function isRef(value: unknown): value is string {
   return token(value, /^G[1-9][0-9]*(-[1-9][0-9]*)?$/);
 }
 
+const digestPattern = /^[a-f0-9]{64}$/;
+const proposalIdentity = [
+  "id",
+  "ref",
+  "goalRef",
+  "taskRef",
+  "kind",
+  "digest",
+  "status",
+  "gate",
+  "effectivePolicy",
+  "policySource",
+  "ruleId",
+  "ruleName",
+  "invariant",
+  "loosening",
+  "humanApprovalRequired",
+  "humanAnswerRequired",
+  "origin",
+  "diffStat",
+];
+
+function isHostCheckEvidence(value: Record<string, unknown>) {
+  const { diff, checks } = value;
+  return (
+    keys(value, [
+      ...proposalIdentity,
+      "diff",
+      "protectedPaths",
+      "protectedPathsOmitted",
+      "humanReviewPaths",
+      "humanReviewPathsOmitted",
+      "checks",
+      "approvalDigest",
+      "exposure",
+      "patch",
+      "patchTruncated",
+      "diffStatTruncated",
+      "maskedFields",
+    ]) &&
+    value.maskedFields === undefined &&
+    value.gate === "host-check" &&
+    value.effectivePolicy === "human" &&
+    value.policySource === "invariant" &&
+    value.invariant === "host-check" &&
+    record(value.origin) &&
+    value.origin.kind === "host" &&
+    token(value.approvalDigest, digestPattern) &&
+    record(diff) &&
+    keys(diff, ["branch", "base", "candidate", "digest"]) &&
+    plainText(diff.branch) &&
+    token(diff.base, /^[a-f0-9]{40,64}$/) &&
+    token(diff.candidate, /^[a-f0-9]{40,64}$/) &&
+    token(diff.digest, digestPattern) &&
+    textList(
+      value.protectedPaths,
+      500,
+      0,
+      (path: unknown) => typeof path === "string",
+    ) &&
+    count(value.protectedPathsOmitted) &&
+    textList(
+      value.humanReviewPaths,
+      500,
+      0,
+      (path: unknown) => typeof path === "string",
+    ) &&
+    count(value.humanReviewPathsOmitted) &&
+    multilineText(value.exposure) &&
+    multilineText(value.diffStat) &&
+    multilineText(value.patch) &&
+    typeof value.patchTruncated === "boolean" &&
+    typeof value.diffStatTruncated === "boolean" &&
+    Array.isArray(checks) &&
+    count(checks.length, 1, 8) &&
+    checks.every(
+      (check) =>
+        record(check) &&
+        keys(check, [
+          "name",
+          "declarationDigest",
+          "matchedPaths",
+          "matchedPathsOmitted",
+          "argv",
+          "envNames",
+          "keychainServices",
+          "vmCount",
+        ]) &&
+        plainText(check.name) &&
+        token(check.declarationDigest, digestPattern) &&
+        textList(
+          check.matchedPaths,
+          500,
+          0,
+          (path: unknown) => typeof path === "string",
+        ) &&
+        count(check.matchedPathsOmitted) &&
+        textList(
+          check.argv,
+          32,
+          1,
+          (arg: unknown) => typeof arg === "string",
+        ) &&
+        textList(check.envNames, 40, 0, (name: unknown): name is string =>
+          token(name, /^[A-Z_][A-Z0-9_]*$/),
+        ) &&
+        textList(check.keychainServices, 8) &&
+        count(check.vmCount, 0, 4),
+    )
+  );
+}
+
 export function isProposal(value: unknown): value is Proposal {
   if (!record(value)) return false;
   const { budgets, origin, modelText, pathViolations } = value;
@@ -412,7 +535,7 @@ export function isProposal(value: unknown): value is Proposal {
       (key) =>
         !Object.hasOwn(value, key) || value[key] === null || isRef(value[key]),
     ) ||
-    !token(value.digest, /^[a-f0-9]{64}$/) ||
+    !token(value.digest, digestPattern) ||
     !plainText(value.id) ||
     !value.id ||
     !choice(value.status, ["pending", "approved", "rejected", "registered"]) ||
@@ -450,7 +573,11 @@ export function isProposal(value: unknown): value is Proposal {
     !record(origin) ||
     !(origin.kind === "actor"
       ? keys(origin, ["kind", "actor"]) && choice(origin.actor, actors)
-      : keys(origin, ["kind"]) && choice(origin.kind, ["operator", "host"])) ||
+      : keys(origin, ["kind"]) && choice(origin.kind, ["operator", "host"]))
+  )
+    return false;
+  if (value.kind === "host-check") return isHostCheckEvidence(value);
+  if (
     !record(budgets) ||
     !keys(budgets, ["maxExecutionMs", "maxRetries", "maxTokens"]) ||
     !count(budgets.maxExecutionMs, 1, 3_600_000) ||
@@ -477,26 +604,9 @@ export function isProposal(value: unknown): value is Proposal {
       return false;
   }
   const common = [
-    "id",
-    "ref",
-    "goalRef",
-    "taskRef",
-    "kind",
-    "digest",
-    "status",
-    "gate",
-    "effectivePolicy",
-    "policySource",
-    "ruleId",
-    "ruleName",
-    "invariant",
-    "loosening",
-    "humanApprovalRequired",
-    "humanAnswerRequired",
-    "origin",
+    ...proposalIdentity,
     "budgets",
     "pathViolations",
-    "diffStat",
     "modelText",
     "maskedFields",
   ];
@@ -508,7 +618,22 @@ export function isProposal(value: unknown): value is Proposal {
         "changedFiles",
         "changedLines",
         "reviewExecutionId",
+        "protectedPaths",
+        "humanReviewPaths",
+        "protectedDigest",
+        "hostChecksPassed",
+        "verified",
       ]) &&
+      (["protectedPaths", "humanReviewPaths", "protectedDigest"].every(
+        (key) => !Object.hasOwn(value, key),
+      ) ||
+        (textList(value.protectedPaths, 10_000, 1) &&
+          textList(value.humanReviewPaths, 10_000, 1) &&
+          token(value.protectedDigest, digestPattern))) &&
+      (!Object.hasOwn(value, "hostChecksPassed") ||
+        value.hostChecksPassed === true) &&
+      (!Object.hasOwn(value, "verified") ||
+        typeof value.verified === "boolean") &&
       (withheld(value.diffStat) || multilineText(value.diffStat)) &&
       count(value.changedFiles, 1, 10_000) &&
       (value.changedLines === null || count(value.changedLines)) &&
