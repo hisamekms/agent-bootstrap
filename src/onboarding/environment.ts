@@ -369,6 +369,7 @@ export async function buildEnvironment(
     {
       env: host.env,
       store,
+      profileResources: config.profileResources,
       ...(target.bootstrapRoot && { bootstrapRoot: target.bootstrapRoot }),
       ...(signal && { signal }),
       ...(host.openGateway && { openGateway: host.openGateway }),

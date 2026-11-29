@@ -1,5 +1,10 @@
 import { PROFILE_RECIPES, recipeDigest, recipeFor } from "./image-recipes.ts";
-import { ProfileCatalog, type ProfileName } from "./sandbox-profiles.ts";
+import {
+  ProfileCatalog,
+  type ProfileName,
+  type ProfileResourceOverrides,
+  type SandboxProfile,
+} from "./sandbox-profiles.ts";
 
 export interface ProfileLockEntry {
   readonly image: string;
@@ -143,18 +148,19 @@ export function parseProfileLock(text: string): ProfileLock {
 export function profileCatalog(
   baseImage: string,
   lock?: ProfileLock,
+  resources?: ProfileResourceOverrides,
 ): ProfileCatalog {
-  const profiles: Partial<
-    Record<ProfileName, { image: string; memoryMiB?: number; cpus?: number }>
-  > = { base: { image: lockedBaseImage(baseImage, lock) } };
+  const profiles: Partial<Record<ProfileName, SandboxProfile>> = {
+    base: { ...resources?.base, image: lockedBaseImage(baseImage, lock) },
+  };
   for (const [name, e] of Object.entries(lock?.profiles ?? {})) {
-    // Base keeps the backend's default task limits. Its recipe limits apply
-    // to the build and image smoke VMs.
+    // Unspecified base resources use backend defaults for product VMs.
     if (name === "base") continue;
-    profiles[name as ProfileName] = {
+    const profile = name as ProfileName;
+    profiles[profile] = {
+      memoryMiB: resources?.[profile]?.memoryMiB ?? e.memoryMiB,
+      cpus: resources?.[profile]?.cpus ?? e.cpus,
       image: e.image,
-      memoryMiB: e.memoryMiB,
-      cpus: e.cpus,
     };
   }
   return new ProfileCatalog(profiles);

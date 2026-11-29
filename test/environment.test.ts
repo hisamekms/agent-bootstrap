@@ -764,7 +764,7 @@ test("Provisioner fences VM creation when its durable audit write fails", async 
   assert.deepEqual(store.list(), []);
 });
 
-test("Provisioner boots and audits the selected Debian Bun image", async (t) => {
+test("Provisioner boots the selected Debian Bun image with private resources", async (t) => {
   const { env, store } = await fixture(t);
   const glibc = {
     ...profile,
@@ -793,8 +793,13 @@ test("Provisioner boots and audits the selected Debian Bun image", async (t) => 
       env,
       store,
       invocationId,
+      profileResources: { "bun-glibc": { memoryMiB: 768 } },
       async run(args) {
-        if (args[0] === "create") bootedImage = args.at(-1);
+        if (args[0] === "create") {
+          bootedImage = args.at(-1);
+          assert.equal(args[args.indexOf("--memory") + 1], "768M");
+          assert.equal(args[args.indexOf("--cpus") + 1], String(glibc.cpus));
+        }
         if (args[0] === "copy")
           await writeFile(
             args[2]!,

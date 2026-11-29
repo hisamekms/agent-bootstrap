@@ -36,6 +36,12 @@ import {
   verificationShellScript,
 } from "../src/verification-output.ts";
 import { ProfileCatalog } from "../src/sandbox-profiles.ts";
+import { parseConfig } from "../src/config/layers.ts";
+import {
+  lockEntry,
+  parseProfileLock,
+  profileCatalog,
+} from "../src/profile-lock.ts";
 import {
   SandboxRuntimeError,
   VERIFICATION_LIFETIME_GRACE_MS,
@@ -1557,6 +1563,44 @@ test("profiles select the image and resources; unconfigured or malformed profile
     imageDigest: "b".repeat(64),
   });
   await runtime.destroy(matched);
+});
+
+test("private resources reach Microsandbox create without changing the profile lock", async (t) => {
+  const f = await fixture(t);
+  const lockText = JSON.stringify({
+    version: 1,
+    profiles: {
+      base: lockEntry("base", "a".repeat(64)),
+      "bun-glibc": lockEntry("bun-glibc", "b".repeat(64)),
+    },
+  });
+  const lock = parseProfileLock(lockText);
+  const { profileResources } = parseConfig(
+    {
+      version: 1,
+      profileResources: { "bun-glibc": { memoryMiB: 768, cpus: 1 } },
+    },
+    "local",
+  );
+  const profiles = profileCatalog(image, lock, profileResources);
+  const runtime = new MicrosandboxRuntime({
+    binary: join(f.home, "..", "fake-msb.mjs"),
+    home: f.home,
+    stagingRoot: f.stagingRoot,
+    profiles,
+  });
+  const handle = await runtime.create({
+    profile: "bun-glibc",
+    imageDigest: "b".repeat(64),
+  });
+  await runtime.destroy(handle);
+  const create = (await f.events()).find(({ args }) => args[0] === "create")!;
+  assert.equal(create.args.at(-1), lock.profiles["bun-glibc"]?.image);
+  assert.equal(create.args[create.args.indexOf("--memory") + 1], "768M");
+  assert.equal(create.args[create.args.indexOf("--cpus") + 1], "1");
+  assert.deepEqual(lock, parseProfileLock(lockText));
+  assert.equal(profileCatalog(image, lock).get("bun-glibc").memoryMiB, 2048);
+  assert.equal(profileCatalog(image, lock).get("bun-glibc").cpus, 2);
 });
 
 test("create inspects the image digest before create and rejects any mismatch", async (t) => {

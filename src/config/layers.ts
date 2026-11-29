@@ -35,11 +35,14 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import os, { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve, basename } from "node:path";
 import {
+  PROFILE_NAMES,
+  PROFILE_RESOURCE_BOUNDS,
   ROLE_PROFILES,
   type ProfileName,
+  type ProfileResourceOverrides,
   type ProfileRole,
 } from "../sandbox-profiles.ts";
 import {
@@ -127,6 +130,7 @@ export interface Config {
   hostChecks?: readonly HostCheckDeclaration[];
   claude?: Record<string, unknown>;
   profiles?: Profiles;
+  profileResources?: ProfileResourceOverrides;
   egress?: Partial<Record<EgressActor, readonly string[]>>;
   publish?: Partial<PublishConfig>;
   environment?: EnvironmentLayers & {
@@ -586,6 +590,47 @@ export function environmentDestination(value: unknown): HostPort {
   }).allow[0]!;
 }
 
+function validateProfileResources(value: unknown, next: ConfigFix) {
+  const resources = record(value, "profileResources", next);
+  const hostLimits = {
+    memoryMiB: Math.floor(os.totalmem() / (2 * 1024 ** 2)),
+    cpus: os.availableParallelism(),
+  };
+  for (const [name, entry] of Object.entries(resources)) {
+    const path = `profileResources.${name}`;
+    if (!PROFILE_NAMES.some((profile) => profile === name))
+      invalid(path, "Expected a known sandbox profile name.", next);
+    const limits = record(entry, path, next, ["memoryMiB", "cpus"]);
+    for (const field of ["memoryMiB", "cpus"] as const) {
+      if (!Object.hasOwn(limits, field)) continue;
+      const limit = limits[field];
+      const { min, max } = PROFILE_RESOURCE_BOUNDS[field];
+      if (
+        typeof limit !== "number" ||
+        !Number.isSafeInteger(limit) ||
+        limit < min ||
+        limit > max
+      )
+        invalid(
+          `${path}.${field}`,
+          `Expected an integer from ${min} to ${max}.`,
+          next,
+        );
+      if (limit > hostLimits[field])
+        invalid(
+          `${path}.${field}`,
+          field === "memoryMiB"
+            ? `Half of the host's physical memory is ${hostLimits.memoryMiB} MiB.`
+            : `The host has ${hostLimits.cpus} available CPUs.`,
+          next,
+        );
+    }
+  }
+}
+
+const privateProfileResources =
+  "Allowed only in user configuration or private local.json.";
+
 export function parseConfig(
   value: unknown,
   layer: Layer,
@@ -602,12 +647,15 @@ export function parseConfig(
       "codex",
       "environment",
       "publish",
+      "profileResources",
     );
   if (layer === "user")
     keys.push("volumes", "secrets", "microsandbox", "repositories");
   if (layer === "local") keys.push("hostChecks", "review");
   if (layer !== "user") keys.push("commits");
   const raw = record(value, key, next);
+  if (Object.hasOwn(raw, "profileResources") && layer === "approved")
+    invalid("profileResources", privateProfileResources, next);
   if (Object.hasOwn(raw, "hostChecks") && layer !== "local")
     invalid("hostChecks", "Allowed only in private local.json.", next);
   if (Object.hasOwn(raw, "review") && layer !== "local")
@@ -635,6 +683,8 @@ export function parseConfig(
   record(raw, key, next, keys);
   if (raw.version !== 1)
     invalid("version", "Expected configuration version 1.", next);
+  if (Object.hasOwn(raw, "profileResources"))
+    validateProfileResources(raw.profileResources, next);
   if ("commits" in raw) {
     const commits = record(raw.commits, "commits", next, [
       "convention",
@@ -1161,6 +1211,12 @@ export function mergeConfig(
     sources.hostChecks = "local";
   }
   const layers = { user, approved, local };
+  if (approved && Object.hasOwn(approved, "profileResources"))
+    invalid(
+      "profileResources",
+      privateProfileResources,
+      layerFile("approved", env, directory),
+    );
   if (approved)
     validateActorConfig(
       approved as unknown as Record<string, unknown>,
@@ -1190,6 +1246,17 @@ export function mergeConfig(
     for (const [role, value] of Object.entries(current.profiles ?? {})) {
       (config.profiles ??= {})[role as ProfileRole] = value;
       sources[`profiles.${role}`] = layer;
+    }
+    for (const name of PROFILE_NAMES) {
+      const limits = current.profileResources?.[name];
+      if (!limits) continue;
+      for (const field of ["memoryMiB", "cpus"] as const)
+        if (limits[field] !== undefined)
+          sources[`profileResources.${name}.${field}`] = layer;
+      (config.profileResources ??= {})[name] = {
+        ...config.profileResources?.[name],
+        ...limits,
+      };
     }
     for (const [actor, values] of Object.entries(current.egress ?? {})) {
       if (actor === "shell" && directory !== undefined) continue;

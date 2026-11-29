@@ -1,10 +1,11 @@
 import { realpath, stat } from "node:fs/promises";
 import { isAbsolute, join, relative } from "node:path";
-import { readLayer } from "../config/layers.ts";
+import { loadConfig, readLayer } from "../config/layers.ts";
 import { requireMsbHome } from "../config/msb-home.ts";
 import { EgressPolicy, type HostPort } from "../egress-policy.ts";
 import { ALPINE_3_23 } from "../image-recipes.ts";
 import { userStateDirectory } from "../local-orchestrator/claude-config.ts";
+import { resolveTarget } from "../local-orchestrator/target.ts";
 import { privateDirectory } from "../volumes/volume.ts";
 import { MISE_FLAGS, MSB_TOOL, offlineMiseEnv } from "../mise-tools.ts";
 import { createObservedHost } from "../observed-host.ts";
@@ -22,6 +23,7 @@ export function parseSandboxShell(args: readonly string[]) {
   if (args[0] !== "shell") throw new Error("usage");
   let run = false;
   let profile: ProfileName | undefined;
+  let target: string | undefined;
   const allow: HostPort[] = [];
   const mounts: DebugMount[] = [];
   for (let i = 1; i < args.length; i++) {
@@ -34,6 +36,13 @@ export function parseSandboxShell(args: readonly string[]) {
         const value = args[++i] as ProfileName;
         if (profile || !PROFILE_NAMES.includes(value)) throw new Error("usage");
         profile = value;
+        break;
+      }
+      case "--target": {
+        const value = args[++i];
+        if (target || !value || value.startsWith("-") || value.includes("\0"))
+          throw new Error("usage");
+        target = value;
         break;
       }
       case "--allow": {
@@ -69,6 +78,7 @@ export function parseSandboxShell(args: readonly string[]) {
   return {
     run,
     profile: profile ?? "base",
+    target,
     allow: new EgressPolicy({ allow }).allow,
     mounts,
   };
@@ -91,15 +101,23 @@ export async function sandboxShellPlan(
   env: NodeJS.ProcessEnv,
   options: ReturnType<typeof parseSandboxShell>,
 ) {
-  const profiles = profileCatalog(ALPINE_3_23.reference, await readLock(root));
-  const { profile, allow, mounts } = options;
+  const { profile, target, allow, mounts } = options;
+  const project = target ? await resolveTarget(target, root, env) : undefined;
+  const config = project
+    ? loadConfig(env, project.configDirectory).config
+    : readLayer("user", undefined, env);
+  const profiles = profileCatalog(
+    ALPINE_3_23.reference,
+    await readLock(root),
+    config.profileResources,
+  );
   const directory = join(userStateDirectory(env), "sandbox-shell");
   return {
     profiles,
     directory,
     plan: {
       profile,
-      image: profiles.get(profile).image,
+      ...profiles.get(profile),
       allow,
       mounts,
       egress: "gateway",

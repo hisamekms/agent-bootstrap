@@ -17,13 +17,25 @@ export function isBunProfile(name: unknown): name is BunProfileName {
   return name === "bun" || name === "bun-glibc";
 }
 
-export interface SandboxProfile {
-  /** `name@sha256:<64 hex>` */
-  readonly image: string;
+export const PROFILE_RESOURCE_BOUNDS = {
+  memoryMiB: { min: 256, max: 8192 },
+  cpus: { min: 1, max: 8 },
+} as const;
+
+export interface ProfileResources {
   /** Integer 256..8192. Default: backend default. */
   readonly memoryMiB?: number;
   /** Integer 1..8. Default: backend default. */
   readonly cpus?: number;
+}
+
+export type ProfileResourceOverrides = Partial<
+  Record<ProfileName, ProfileResources>
+>;
+
+export interface SandboxProfile extends ProfileResources {
+  /** `name@sha256:<64 hex>` */
+  readonly image: string;
 }
 
 export type ProfileRole =
@@ -91,8 +103,10 @@ export class ProfileCatalog {
           invalid();
       if (typeof profile.image !== "string" || !IMAGE.test(profile.image))
         invalid();
-      if (profile.memoryMiB !== undefined) ranged(profile.memoryMiB, 256, 8192);
-      if (profile.cpus !== undefined) ranged(profile.cpus, 1, 8);
+      for (const field of ["memoryMiB", "cpus"] as const) {
+        const { min, max } = PROFILE_RESOURCE_BOUNDS[field];
+        if (profile[field] !== undefined) ranged(profile[field], min, max);
+      }
       entries.set(
         key,
         Object.freeze({

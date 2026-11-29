@@ -17,13 +17,14 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
+import os, { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { test } from "node:test";
 import {
   configRoot,
   layerFix,
   loadConfig,
+  mergeConfig,
   parseConfig,
   projectConfigDirectory,
   projectStateDirectory,
@@ -79,6 +80,101 @@ test("local Verification accepts the Debian Bun profile", () => {
   assert.deepEqual(
     parseConfig({ version: 1, verification }, "local").verification,
     verification,
+  );
+});
+
+test("private profile limits layer by profile and field", (t) => {
+  const { repo, env } = fixture(t);
+  const project = addProject(repo, undefined, env);
+  const directory = projectConfigDirectory(project.name, env);
+  const user = parseConfig(
+    {
+      version: 1,
+      profileResources: {
+        base: { memoryMiB: 512 },
+        "bun-glibc": { memoryMiB: 1024, cpus: 1 },
+      },
+    },
+    "user",
+  );
+  const local = parseConfig(
+    { version: 1, profileResources: { "bun-glibc": { memoryMiB: 768 } } },
+    "local",
+  );
+  writePrivateConfig(userConfigPath(env), configRoot(env), user);
+  writePrivateConfig(join(directory, "local.json"), configRoot(env), local);
+  assert.deepEqual(
+    loadConfig(env).config.profileResources,
+    user.profileResources,
+  );
+  const { config, sources } = loadConfig(env, directory);
+  assert.deepEqual(config.profileResources, {
+    base: { memoryMiB: 512 },
+    "bun-glibc": { memoryMiB: 768, cpus: 1 },
+  });
+  assert.equal(sources["profileResources.base.memoryMiB"], "user");
+  assert.equal(sources["profileResources.bun-glibc.memoryMiB"], "local");
+  assert.equal(sources["profileResources.bun-glibc.cpus"], "user");
+  const privateOnly =
+    /profileResources.*Allowed only in user configuration or private local.json/;
+  commitDeclaration(repo, JSON.stringify(user));
+  assert.throws(() => readDeclaration(project), privateOnly);
+  assert.throws(() => parseConfig(user, "approved"), privateOnly);
+  assert.throws(
+    () => mergeConfig(user, user, local, env, directory),
+    privateOnly,
+  );
+});
+
+test("profile limits validate resource fields, catalog bounds and host caps", (t) => {
+  const memory = t.mock.method(os, "totalmem", () => 16 * 1024 ** 3);
+  const cpus = t.mock.method(os, "availableParallelism", () => 8);
+  for (const profileResources of [
+    { browser: { memoryMiB: 8192, cpus: 8 } },
+    { base: { memoryMiB: 256, cpus: 1 } },
+  ])
+    assert.deepEqual(
+      parseConfig({ version: 1, profileResources }, "user").profileResources,
+      profileResources,
+    );
+  for (const [profileResources, message] of [
+    [{ gpu: { cpus: 1 } }, /profileResources.gpu.*known sandbox profile/],
+    [{ base: { image: "replacement" } }, /profileResources.base.*unknown/],
+    [{ base: [] }, /profileResources.base.*Expected an object/],
+    ...[255, 8193, 256.5, "256", null].map(
+      (memoryMiB) =>
+        [
+          { base: { memoryMiB } },
+          /profileResources.base.memoryMiB.*256 to 8192/,
+        ] as const,
+    ),
+    ...[0, 9, 1.5, "2", null].map(
+      (cpus) =>
+        [{ base: { cpus } }, /profileResources.base.cpus.*1 to 8/] as const,
+    ),
+  ] as const)
+    assert.throws(
+      () => parseConfig({ version: 1, profileResources }, "local"),
+      message,
+    );
+
+  memory.mock.mockImplementation(() => 5 * 1024 ** 2 + 4 * 1024 ** 3);
+  cpus.mock.mockImplementation(() => 3);
+  assert.throws(
+    () =>
+      parseConfig(
+        { version: 1, profileResources: { bun: { memoryMiB: 2051 } } },
+        "user",
+      ),
+    /profileResources.bun.memoryMiB.*physical memory is 2050 MiB/,
+  );
+  assert.throws(
+    () =>
+      parseConfig(
+        { version: 1, profileResources: { bun: { cpus: 4 } } },
+        "local",
+      ),
+    /profileResources.bun.cpus.*3 available CPUs/,
   );
 });
 

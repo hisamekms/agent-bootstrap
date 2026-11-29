@@ -31,10 +31,10 @@ import { MISE_FLAGS, MSB_TOOL, offlineMiseEnv } from "../mise-tools.ts";
 import { createObservedHost } from "../observed-host.ts";
 import {
   PROFILE_LOCK_PATH,
-  lockedBaseImage,
   parseProfileLock,
+  profileCatalog,
 } from "../profile-lock.ts";
-import { ProfileCatalog } from "../sandbox-profiles.ts";
+import type { ProfileCatalog } from "../sandbox-profiles.ts";
 import {
   isSafeCredentialVariable,
   WORKER_MESSAGE_PATH,
@@ -468,7 +468,7 @@ async function runProbe(
   checkout: string,
   msb: { binary: string; home: string },
   model: string,
-  baseImage: string,
+  profiles: ProfileCatalog,
   variable: string,
   value: Uint8Array,
   commitMessageRequired: boolean,
@@ -525,9 +525,7 @@ async function runProbe(
         },
         auditPath,
         msb: { ...msb, stagingRoot: join(root, "sandboxes") },
-        profiles: new ProfileCatalog({
-          base: { image: baseImage },
-        }),
+        profiles,
         claude: { auth: auth.mode, managedSettings: () => settings, note() {} },
       });
       let received: Uint8Array = new Uint8Array();
@@ -659,7 +657,12 @@ export async function runSecretTest(
   const lock = parseProfileLock(
     await readFile(join(checkout, PROFILE_LOCK_PATH), "utf8"),
   );
-  const baseImage = lockedBaseImage(ALPINE_3_23.reference, lock);
+  const profiles = profileCatalog(
+    ALPINE_3_23.reference,
+    lock,
+    layers.config.profileResources,
+  );
+  const baseImage = profiles.get("base").image;
   const root = await mkdtemp(join(await secretSocketRoot(), "ab-test-"));
   try {
     const value = await readKeychainSecret(definition.keychainService);
@@ -669,7 +672,7 @@ export async function runSecretTest(
         checkout,
         { binary, home },
         resolveClaudeModel(effective),
-        baseImage,
+        profiles,
         variable,
         value,
         commitMessageRequired,
