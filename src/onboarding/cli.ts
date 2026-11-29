@@ -715,7 +715,14 @@ export async function runBootstrap(
       let flags: ReturnType<typeof parseWorkplaceArgs>;
       try {
         flags = parseWorkplaceArgs(rest);
-      } catch {
+      } catch (error) {
+        // Show the specific reason for a malformed dev-bridge option value.
+        if (error instanceof Error && error.message.startsWith("--dev-bridge-"))
+          return fail(
+            2,
+            error.message,
+            "Run agent-bootstrap help workplace for usage.",
+          );
         return usage();
       }
       const { first } = await doctor(

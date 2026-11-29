@@ -12,6 +12,7 @@ import { systemHost } from "../../src/onboarding/prerequisites.ts";
 import { codexProvider, siwcCodexEndpoint } from "../../src/codex-exec.ts";
 import { siwcProvider, siwcSandboxCredential } from "../../src/siwc.ts";
 import { listenOperatorApi } from "../../src/local-orchestrator/operator-api.ts";
+import { DevBridgePortInUseError } from "../../src/local-orchestrator/dev-bridge.ts";
 import { secretTestFacts } from "../../src/local-orchestrator/secret-test-record.ts";
 import { loadConfig, readLayer } from "../../src/config/layers.ts";
 import { ActorConfigError, ConfigError } from "../../src/config/messages.ts";
@@ -177,6 +178,11 @@ export function conciergeFailure(stage: string, error: unknown): string {
         ? "Wait for the active launcher, or run agent-bootstrap reconcile with the same target if it stopped."
         : "Check the target state directory and run agent-bootstrap help troubleshoot.",
     );
+  if (error instanceof DevBridgePortInUseError)
+    return withCause(
+      error.code,
+      "Choose another --dev-bridge-port or stop the process using it, then point tailscale serve at the same port.",
+    );
   if (error instanceof ObservedHostStartupError)
     return withCause(
       error.code,
@@ -222,6 +228,12 @@ async function main(args: readonly string[]) {
           stop: stopControl.stop,
           devBridge: flags.devBridge,
           devBridgeHostChecks: flags.devBridgeHostChecks,
+          ...(flags.devBridgePort === undefined
+            ? {}
+            : { devBridgePort: flags.devBridgePort }),
+          ...(flags.devBridgeAllowOrigin === undefined
+            ? {}
+            : { devBridgeAllowOrigin: flags.devBridgeAllowOrigin }),
         },
       );
     } catch (error) {
@@ -283,6 +295,8 @@ async function launchConcierge(
     stop(): void;
     devBridge: boolean;
     devBridgeHostChecks: boolean;
+    devBridgePort?: number;
+    devBridgeAllowOrigin?: string;
   },
 ) {
   const { LO_CLAUDE_BINARY } = process.env;
@@ -662,6 +676,12 @@ async function launchConcierge(
         workplace.devBridge
           ? {
               allowHostChecks: workplace.devBridgeHostChecks,
+              ...(workplace.devBridgePort === undefined
+                ? {}
+                : { port: workplace.devBridgePort }),
+              ...(workplace.devBridgeAllowOrigin === undefined
+                ? {}
+                : { allowOrigin: workplace.devBridgeAllowOrigin }),
               loadAssets: loadWorkplaceAssets,
               printUrl: (url) => console.log(url),
             }

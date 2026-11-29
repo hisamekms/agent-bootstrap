@@ -68,6 +68,7 @@ import { orchestratorMcp, SECRET_EXECUTOR_SHELL } from "./claude-policy.ts";
 import { HostApiServer } from "./host-api.ts";
 import type { ConciergeTerminalHub } from "./concierge-terminal.ts";
 import { gitCommit } from "./model.ts";
+import { parseAllowedOrigin } from "./dev-bridge.ts";
 import { ActorRunner } from "./runner.ts";
 import { secretVariable, withActorSecret } from "./secret-launch.ts";
 import type { OrchestratorStore } from "./store.ts";
@@ -941,6 +942,8 @@ export function parseConciergeArgs(
   let resume = false;
   let devBridge = false;
   let devBridgeHostChecks = false;
+  let devBridgePort: number | undefined;
+  let devBridgeAllowOrigin: string | undefined;
   let target: string | undefined;
   let claudeAuth: ClaudeAuthMode | undefined;
   let volumeShell: string | undefined;
@@ -956,7 +959,29 @@ export function parseConciergeArgs(
       !devBridgeHostChecks
     )
       devBridgeHostChecks = true;
-    else if (args[i] === "--claude-auth" && claudeAuth === undefined)
+    else if (
+      args[i] === "--dev-bridge-port" &&
+      allowDevBridge &&
+      devBridgePort === undefined
+    ) {
+      const value = args[++i];
+      if (
+        !value ||
+        !/^[1-9][0-9]{3,4}$/.test(value) ||
+        Number(value) < 1024 ||
+        Number(value) > 65535
+      )
+        throw new Error(
+          "--dev-bridge-port must be a decimal integer from 1024 to 65535",
+        );
+      devBridgePort = Number(value);
+    } else if (
+      args[i] === "--dev-bridge-allow-origin" &&
+      allowDevBridge &&
+      devBridgeAllowOrigin === undefined
+    ) {
+      devBridgeAllowOrigin = parseAllowedOrigin(args[++i] ?? "").origin;
+    } else if (args[i] === "--claude-auth" && claudeAuth === undefined)
       claudeAuth = parseClaudeAuthMode(args[++i]);
     else if (args[i] === "--volume-shell" && volumeShell === undefined) {
       volumeShell = args[++i];
@@ -977,6 +1002,8 @@ export function parseConciergeArgs(
     target,
     ...(devBridge ? { devBridge } : {}),
     ...(devBridgeHostChecks ? { devBridgeHostChecks } : {}),
+    ...(devBridgePort === undefined ? {} : { devBridgePort }),
+    ...(devBridgeAllowOrigin === undefined ? {} : { devBridgeAllowOrigin }),
     ...(claudeAuth ? { claudeAuth } : {}),
     ...(volumeShell ? { volumeShell } : {}),
   };

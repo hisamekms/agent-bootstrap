@@ -826,6 +826,16 @@ describe("agent-bootstrap", () => {
         "--dev-bridge-host-checks",
       ],
       ["--target", root, "workplace", "--dev-bridge", "--mode", "plan"],
+      [
+        "workplace",
+        "--target",
+        root,
+        "--dev-bridge",
+        "--dev-bridge-port",
+        "8443",
+        "--dev-bridge-allow-origin",
+        "https://workplace.example.ts.net",
+      ],
     ]) {
       const result = await invoke(args, root, host, {
         launchWorkplace: () => {
@@ -840,11 +850,35 @@ describe("agent-bootstrap", () => {
       ["workplace", "--target", "--dev-bridge", root],
       ["workplace", "--target", root, "--dev-bridge", "--dev-bridge"],
       ["workplace", "--target", root, "--dev-bridge-host-checks"],
+      ["workplace", "--target", root, "--dev-bridge-port", "8443"],
+      [
+        "workplace",
+        "--target",
+        root,
+        "--dev-bridge",
+        "--dev-bridge-allow-origin",
+        "http://workplace.example.ts.net",
+      ],
       ["workplace", "--target", root, "--volume-shell", "state"],
       ["workplace", "--target", root, "--run"],
       ["workplace", "--target", root, "--json"],
     ])
       assert.equal((await invoke(args, root, host)).code, 2);
+    for (const [args, reason] of [
+      [
+        ["--dev-bridge-allow-origin", "https://WORKPLACE.example.ts.net"],
+        /--dev-bridge-allow-origin must be a lowercase https origin/,
+      ],
+      [["--dev-bridge-port", "80"], /--dev-bridge-port must be a decimal/],
+    ] as const) {
+      const result = await invoke(
+        ["workplace", "--target", root, "--dev-bridge", ...args],
+        root,
+        host,
+      );
+      assert.equal(result.code, 2);
+      assert.match(result.stderr, reason);
+    }
   });
 
   test("setup plan stays offline and apply itself refuses without authorization", async () => {

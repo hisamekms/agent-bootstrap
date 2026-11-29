@@ -21,6 +21,7 @@ import { ConfigError } from "../src/config/messages.ts";
 import { MsbHomeError } from "../src/config/msb-home.ts";
 import { GitIntegrationError } from "../src/git-integration.ts";
 import { runCli } from "../src/local-orchestrator/cli.ts";
+import { DevBridgePortInUseError } from "../src/local-orchestrator/dev-bridge.ts";
 import { operatorTask } from "../src/local-orchestrator/operator-read.ts";
 import { exportOrchestrator } from "../src/local-orchestrator/export.ts";
 import {
@@ -314,6 +315,11 @@ test("Concierge formats known failures using the stage, code and recovery action
       new ObservedHostStartupError("gateway-startup-failed"),
       "gateway-startup-failed",
       "Check local socket permissions",
+    ],
+    [
+      new DevBridgePortInUseError(8443),
+      "dev-bridge-port-in-use",
+      "Choose another --dev-bridge-port",
     ],
   ] as const;
   for (const [error, code, action] of cases) {

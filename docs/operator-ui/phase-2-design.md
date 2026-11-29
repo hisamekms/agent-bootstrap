@@ -90,14 +90,18 @@ New methods on the Unix socket:
 
 ### P4. The development bridge
 
-- Off by default. `--dev-bridge` binds `127.0.0.1` on a random port.
+- Off by default. `--dev-bridge` binds `127.0.0.1` on a random port by default.
   No other interface is accepted.
 - A 256-bit token is generated per launch. The printed URL carries it in
   the fragment. The page sends it once in the WebSocket's first message.
   It is never put in a cookie, a query string or a log.
-- Each HTTP request must carry `Host: 127.0.0.1:<port>`. The WebSocket
+- By default, each HTTP request must carry `Host: 127.0.0.1:<port>`. The WebSocket
   upgrade must also carry `Origin: http://127.0.0.1:<port>`. Anything
   else gets 403 before any work.
+- `--dev-bridge-port` opts into a fixed loopback port. `--dev-bridge-allow-origin`
+  admits one additional HTTPS origin and its exact `Host` values for a reverse
+  proxy, adds its `wss:` endpoint to `connect-src`, and prints a second URL with
+  the same token. The `Host` and WebSocket `Origin` checks are independent.
 - One WebSocket relays an explicit allowlist of operator API methods.
   Under Q1, that list includes `proposal.answer` and `proposal.answerMany`.
 - Responses carry `Content-Security-Policy: default-src 'none';
