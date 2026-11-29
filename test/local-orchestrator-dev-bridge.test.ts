@@ -12,6 +12,7 @@ import {
 } from "../src/local-orchestrator/dev-bridge.ts";
 import { listenOperatorApi } from "../src/local-orchestrator/operator-api.ts";
 import { operatorStatus } from "../src/local-orchestrator/operator-read.ts";
+import { parseWorkplaceArgs } from "../src/local-orchestrator/workplace.ts";
 import { loadWorkplaceAssets } from "../src/operator-ui/assets.ts";
 import type { TerminalExit } from "../src/sandbox-runtime.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
@@ -307,22 +308,44 @@ test(
             error: { code: "unknown-method" },
           });
         }
-        client.ws.send(
-          JSON.stringify({
-            id: "host-approval",
-            method: "proposal.answer",
-            params: {
-              id: "host-check",
-              decision: "approve",
-              digest: "a".repeat(64),
-              approvalDigest: "b".repeat(64),
-            },
-          }),
-        );
-        assert.deepEqual(await client.next(), {
+        const hostApproval = {
           id: "host-approval",
+          method: "proposal.answer",
+          params: {
+            id: "host-check",
+            decision: "approve",
+            digest: "a".repeat(64),
+            approvalDigest: "b".repeat(64),
+            acknowledgeExposure: true,
+          },
+        };
+        client.ws.send(JSON.stringify(hostApproval));
+        assert.deepEqual(await client.next(), {
+          id: hostApproval.id,
           error: { code: "approval-forbidden" },
         });
+        const flags = parseWorkplaceArgs([
+          "--target",
+          fixture.root,
+          "--dev-bridge",
+          "--dev-bridge-host-checks",
+        ]);
+        const enabled = startDevBridge({
+          api,
+          assets: new Map(),
+          allowHostChecks: flags.devBridgeHostChecks,
+        });
+        try {
+          const operator = await openWebSocket(new URL(enabled.url));
+          operator.authenticate();
+          operator.ws.send(JSON.stringify(hostApproval));
+          assert.deepEqual(await operator.next(), {
+            id: hostApproval.id,
+            result: JSON.stringify(hostApproval),
+          });
+        } finally {
+          await enabled.close();
+        }
         for (const method of [
           "status",
           "proposal.answer",

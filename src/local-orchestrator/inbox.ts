@@ -128,7 +128,7 @@ export function projectInbox(
           );
         next =
           kind === "host-check" && !row.resolved
-            ? "Host-check approval requires a detail view. The operator UI can reject this proposal."
+            ? "Open the host-check detail in Workplace to answer."
             : `${row.resolved ? "show" : "approve"} ${proposalId}`;
         break;
       }

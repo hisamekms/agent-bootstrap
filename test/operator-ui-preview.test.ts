@@ -28,6 +28,37 @@ test("preview fixtures cover Workplace panes and keep answers in memory", () => 
     const { id, digest, takeover } = row.answer;
     const evidence = methods["proposal.get"]({ id });
     assert.ok(isProposal(evidence), id);
+    if (evidence.kind === "host-check") {
+      const answer = { id, digest, decision: "approve" as const };
+      assert.equal(row.answer.approve, false);
+      assert.throws(() => methods["proposal.answer"](answer), {
+        message: "stale-digest",
+      });
+      assert.deepEqual(
+        methods["proposal.answerMany"]({
+          answers: [
+            {
+              ...answer,
+              approvalDigest: evidence.approvalDigest,
+              acknowledgeExposure: true,
+            } as PanelAnswer,
+          ],
+        }),
+        [{ id, error: { code: "approval-forbidden" } }],
+      );
+      assert.equal(
+        isProposal({
+          ...evidence,
+          checks: [
+            {
+              ...evidence.checks[0],
+              env: { MSB_HOME: "/private/tmp/preview-msb" },
+            },
+          ],
+        }),
+        false,
+      );
+    }
     if (id === withheldId) {
       assert.equal(evidence.kind, "task");
       assert.deepEqual(evidence.modelText.description, { withheld: true });
@@ -52,7 +83,7 @@ test("preview fixtures cover Workplace panes and keep answers in memory", () => 
     pending.filter((row) => "answer" in row && row.answer.takeover).length,
     2,
   );
-  assert.equal(pending.length, 14);
+  assert.equal(pending.length, 16);
   assert.equal(pending.filter(({ kind }) => kind === "pr-merge").length, 4);
   assert.equal(
     methods["inbox.list"]({}).filter(({ kind }) => kind === "pr-auto-merge")
@@ -118,7 +149,7 @@ test("preview fixtures cover Workplace panes and keep answers in memory", () => 
   assert.equal(detailed.policyOverrides["task-registration"], "human");
   const activity = methods["activity.get"]({});
   assert.ok(activity.running.length);
-  assert.equal(activity.yourTurn, 16);
+  assert.equal(activity.yourTurn, 18);
   const exportable = methods["goal.get"]({ id: "G5" });
   assert.equal(exportable.turn.reason.kind, "exportable");
   assert.ok(exportable.exportPreview);

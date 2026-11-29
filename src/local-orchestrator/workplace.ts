@@ -8,12 +8,18 @@ import { listenOperatorApi } from "./operator-api.ts";
 
 export function parseWorkplaceArgs(args: readonly string[]) {
   const flags = parseConciergeArgs(args, true);
-  if (!flags.target || flags.run || "volumeShell" in flags)
+  if (
+    !flags.target ||
+    flags.run ||
+    "volumeShell" in flags ||
+    (flags.devBridgeHostChecks && !flags.devBridge)
+  )
     throw new Error("Invalid workplace arguments");
   return {
     ...flags,
     target: flags.target,
     devBridge: flags.devBridge === true,
+    devBridgeHostChecks: flags.devBridgeHostChecks === true,
   };
 }
 
@@ -24,6 +30,7 @@ export async function runWorkplace<T>(
     stopOperatorWrites: () => Promise<void>,
   ) => Promise<T>,
   dev?: {
+    allowHostChecks?: boolean;
     loadAssets(): Promise<Parameters<typeof startDevBridge>[0]["assets"]>;
     printUrl(url: string): void;
   },
@@ -36,6 +43,7 @@ export async function runWorkplace<T>(
       bridge = startDevBridge({
         api: api.path,
         assets: await dev.loadAssets(),
+        allowHostChecks: dev.allowHostChecks === true,
       });
       dev.printUrl(bridge.url);
     }

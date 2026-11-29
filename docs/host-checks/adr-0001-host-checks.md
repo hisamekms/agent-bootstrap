@@ -116,9 +116,10 @@ The order for a Task that requires a host check is:
 4. Gate `integration` (unchanged).
 
 **Who can answer.** Only an undelegated human answer through the operator
-UI is accepted. The CLI cannot answer this gate, because a TTY check does
-not prove that a human is present. An agent on the host can open a
-pseudo-terminal. The gate also rejects:
+UI is accepted. The operator Unix socket and the dev-bridge count as the
+operator UI. Any process running as the user can impersonate them, so an
+agent running on the host can submit an approval that looks human.
+The CLI cannot answer this gate. The gate also rejects:
 
 - answers with a `delegate`, which is how an agent session answers for a
   human;
@@ -266,5 +267,5 @@ check passes. Task detail and the integration gate show both.
    and the `docs/trust-model.md` entry.
 3. The gate and answer validation, the pinned digest, the run, the audit
    and the revision path, with a fake check in tests.
-4. Task detail and the decision UI.
+4. Task detail and the decision UI (done).
 5. A live run with wadachi's `msb` check.

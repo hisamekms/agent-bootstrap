@@ -221,6 +221,7 @@ async function main(args: readonly string[]) {
           signal: stopControl.signal,
           stop: stopControl.stop,
           devBridge: flags.devBridge,
+          devBridgeHostChecks: flags.devBridgeHostChecks,
         },
       );
     } catch (error) {
@@ -277,7 +278,12 @@ async function main(args: readonly string[]) {
 async function launchConcierge(
   flags: ReturnType<typeof parseConciergeArgs>,
   setStage: (stage: string) => void,
-  workplace?: { signal: AbortSignal; stop(): void; devBridge: boolean },
+  workplace?: {
+    signal: AbortSignal;
+    stop(): void;
+    devBridge: boolean;
+    devBridgeHostChecks: boolean;
+  },
 ) {
   const { LO_CLAUDE_BINARY } = process.env;
   const target = await resolveTarget(flags.target ?? bootstrapCheckout);
@@ -655,6 +661,7 @@ async function launchConcierge(
           }),
         workplace.devBridge
           ? {
+              allowHostChecks: workplace.devBridgeHostChecks,
               loadAssets: loadWorkplaceAssets,
               printUrl: (url) => console.log(url),
             }

@@ -4,6 +4,7 @@ import {
   validateDelegationRules,
 } from "../../src/local-orchestrator/delegation.ts";
 import { contentDigest } from "../../src/local-orchestrator/model.ts";
+import { hostCheckExposure } from "../../src/local-orchestrator/host-checks.ts";
 import { parsePanelAnswer } from "../../src/local-orchestrator/proposal-answer.ts";
 import { credentialMaskMarker } from "../../src/local-orchestrator/proposal-screening.ts";
 import { remoteGoalBranch } from "../../src/publish/journal.ts";
@@ -24,6 +25,7 @@ import {
   type AgentDecision,
   type GoalDetail,
   type GoalSummary,
+  type HostCheckProposal,
   type Methods,
   type PanelInboxItem,
   type PolicySettings,
@@ -689,6 +691,11 @@ export function createPreviewMethods(
     ),
   ];
   const disarmFailed = goals.find(({ ref }) => ref === "G14")!;
+  const hostCheckGoal = goal("G19", "ローカルの実行環境を確認する", {
+    owner: "human",
+    reason: { kind: "approvals", count: 2 },
+  });
+  goals.push(hostCheckGoal);
   disarmFailed.status = "cancelled";
   updatePrActions(disarmFailed);
   main.baseUpdatePreview = { from: baseCommit, to: nextBase };
@@ -747,6 +754,80 @@ export function createPreviewMethods(
     earlierFailure,
     task(exportable, 3, "印刷幅の指定を見直す", "cancelled"),
   ];
+  const hostCheckName = "runtime";
+  const startedAt = minutesAgo(2);
+  const passedCheck = {
+    name: hostCheckName,
+    exitStatus: 0,
+    durationMs: 3_200,
+    timedOut: false,
+    stdoutDigest: "7".repeat(64),
+    stderrDigest: "8".repeat(64),
+    tail: "",
+    tampered: false,
+  };
+  const protectedGate = task(
+    hostCheckGoal,
+    1,
+    "実行環境の設定を検査する",
+    "awaiting-host-check",
+  );
+  const combinedGate = task(
+    hostCheckGoal,
+    2,
+    "VM の起動を検査する",
+    "awaiting-host-check",
+  );
+  const runningCheck = task(
+    hostCheckGoal,
+    3,
+    "VM の停止を検査する",
+    "awaiting-host-check",
+  );
+  const passedTask = task(
+    hostCheckGoal,
+    4,
+    "実行ログを検査する",
+    "awaiting-integration",
+  );
+  const failedTask = task(hostCheckGoal, 5, "異常終了を検査する", "failed");
+  runningCheck.runningHostCheck = { name: hostCheckName, startedAt };
+  passedTask.hostChecks = [passedCheck];
+  failedTask.hostChecks = [
+    {
+      ...passedCheck,
+      exitStatus: 1,
+      tail: "runtime fixture failed\\u202e\n［伏せ字］",
+    },
+  ];
+  const blockedTasks = (["interrupted", "tampered"] as const).map(
+    (status, index) => {
+      const entry = task(
+        hostCheckGoal,
+        6 + index,
+        status === "interrupted"
+          ? "中断した検査から復旧する"
+          : "改変を検出した検査から復旧する",
+        "failed",
+      );
+      entry.hostCheckJob = {
+        status,
+        name: hostCheckName,
+        proposalId: `host-check-${status}`,
+        taskId: entry.id,
+        msbHome: "/private/tmp/preview-msb",
+      };
+      return entry;
+    },
+  );
+  tasks.push(
+    protectedGate,
+    combinedGate,
+    runningCheck,
+    passedTask,
+    failedTask,
+    ...blockedTasks,
+  );
   const problem: Problem = {
     kind: "path-violation",
     code: "path-violation",
@@ -776,7 +857,58 @@ export function createPreviewMethods(
     detail: "旧形式の確認に失敗しました。",
     at: minutesAgo(8),
   };
-  const examples = proposalFixtures(main, active);
+  const hostCheckExamples = [protectedGate, combinedGate].map(
+    (entry, index) => ({
+      title: entry.title,
+      proposal: {
+        id: `proposal-host-check-${index + 1}`,
+        kind: "host-check",
+        ref: entry.ref,
+        goalRef: hostCheckGoal.ref,
+        taskRef: entry.ref,
+        digest: contentDigest({ task: entry.id }),
+        status: "pending",
+        gate: "host-check",
+        effectivePolicy: "human",
+        policySource: "invariant",
+        invariant: "host-check",
+        loosening: [],
+        origin: { kind: "host" },
+        diff: {
+          branch: hostCheckGoal.branch,
+          base: baseCommit,
+          candidate,
+          digest: "b".repeat(64),
+        },
+        diffStat:
+          " " +
+          importPath +
+          " | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n",
+        patch: `diff --git a/${importPath} b/${importPath}\n--- a/${importPath}\n+++ b/${importPath}\n@@ -1 +1 @@\n-export const trim = false;\n+export const trim = true;\n`,
+        patchTruncated: false,
+        diffStatTruncated: false,
+        protectedPaths: [importPath],
+        protectedPathsOmitted: 0,
+        humanReviewPaths: index === 0 ? [importPath] : [],
+        humanReviewPathsOmitted: 0,
+        approvalDigest: contentDigest({ check: entry.id }),
+        exposure: hostCheckExposure,
+        checks: [
+          {
+            name: hostCheckName,
+            declarationDigest: "c".repeat(64),
+            matchedPaths: [importPath],
+            matchedPathsOmitted: 0,
+            argv: ["/opt/homebrew/bin/bun", "run", "test:runtime"],
+            envNames: ["MSB_HOME", "RUNNER_KEY"],
+            keychainServices: ["papertrail-runner-key"],
+            vmCount: 1,
+          },
+        ],
+      } satisfies HostCheckProposal,
+    }),
+  );
+  const examples = [...proposalFixtures(main, active), ...hostCheckExamples];
   const proposals: Proposal[] = examples.map(({ proposal }) => proposal);
   const rows: PanelInboxItem[] = examples.map(({ proposal, title }, index) => {
     const parent = goals.find(({ ref }) => ref === proposal.goalRef);
@@ -810,8 +942,14 @@ export function createPreviewMethods(
         digest: proposal.digest,
         title,
         agentGates: proposal.loosening,
-        approve: !takeover && proposal.id !== "proposal-review-concern",
+        approve:
+          !takeover &&
+          proposal.kind !== "host-check" &&
+          proposal.id !== "proposal-review-concern",
         reject: !takeover,
+        ...(proposal.kind === "host-check" && {
+          approveReason: "host-check-detail-required" as const,
+        }),
         ...(takeover && { takeover: true }),
       },
     };
@@ -1104,14 +1242,35 @@ export function createPreviewMethods(
   }
 
   function answer(input: Methods["proposal.answer"]["params"]) {
-    const { id, digest, decision, takeover } = parsePanelAnswer(input);
+    const {
+      id,
+      digest,
+      decision,
+      takeover,
+      approvalDigest,
+      acknowledgeExposure,
+      integrateOnPass,
+    } = parsePanelAnswer(input);
     const proposal = proposals.find((entry) => entry.id === id);
     const row = rows.find((entry) => entry.subject.proposalId === id);
     if (!proposal || !row) throw new AnswerFailure("not-found");
     if (proposal.digest !== digest) throw new AnswerFailure("stale-digest");
     if (proposal.status !== "pending" || !("answer" in row))
       throw new AnswerFailure("invalid-transition");
-    if (
+    if (proposal.kind === "host-check" && decision === "approve") {
+      if (approvalDigest !== proposal.approvalDigest)
+        throw new AnswerFailure("stale-digest");
+      if (acknowledgeExposure !== true)
+        throw new AnswerFailure("approval-forbidden");
+      if (integrateOnPass && proposal.humanReviewPaths.length)
+        throw new AnswerFailure("human-review-required");
+      if (
+        integrateOnPass &&
+        JSON.stringify(integrateOnPass.acknowledgeProtected) !==
+          JSON.stringify(proposal.protectedPaths)
+      )
+        throw new AnswerFailure("approval-forbidden");
+    } else if (
       takeover !== row.answer.takeover ||
       (!takeover && !row.answer[decision])
     )
@@ -1120,7 +1279,15 @@ export function createPreviewMethods(
       throw new AnswerFailure("write-failed");
 
     proposal.status = decision === "approve" ? "approved" : "rejected";
-    if (decision === "approve") {
+    if (proposal.kind === "host-check") {
+      const entry = find(tasks, proposal.taskRef ?? "");
+      if (decision === "approve")
+        entry.runningHostCheck = {
+          name: hostCheckName,
+          startedAt: new Date().toISOString(),
+        };
+      else entry.status = entry.stage = "failed";
+    } else if (decision === "approve") {
       if (proposal.kind === "goal") {
         const created = goal(`G${goals.length + 1}`, row.title, {
           owner: "idle",
@@ -1309,6 +1476,12 @@ export function createPreviewMethods(
         throw new PreviewError("invalid-params");
       return parsed.map((entry) => {
         try {
+          if (
+            proposals.some(
+              ({ id, kind }) => entry.id === id && kind === "host-check",
+            )
+          )
+            throw new AnswerFailure("approval-forbidden");
           return answer(entry);
         } catch (error) {
           return {
@@ -1603,8 +1776,16 @@ export function createPreviewMethods(
       });
       return entry;
     },
-    "hostCheck.clearInterrupted": () => {
-      throw new Error("invalid-transition");
+    "hostCheck.clearInterrupted": ({ id, confirm }) => {
+      const entry = blockedTasks.find(
+        ({ hostCheckJob }) => hostCheckJob?.proposalId === id,
+      );
+      if (!entry) throw new PreviewError("invalid-transition");
+      if (confirm !== `clear-interrupted-host-check ${id}`)
+        throw new PreviewError("confirmation-mismatch");
+      delete entry.hostCheckJob;
+      changed();
+      return { id };
     },
     "problem.list": ({ includeResolved }) => problems(includeResolved),
     "concierge.attach": () => ({

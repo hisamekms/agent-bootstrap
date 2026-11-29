@@ -578,10 +578,10 @@ export async function startConcierge(
   if (hostCheckJob) {
     deps.note?.(
       hostCheckJob.status === "tampered"
-        ? "Host check tampering detected. Inspect the target state, then open Workplace and clear the tampered host check from Task detail."
+        ? "Host check tampering detected. Inspect the target state, then open Workplace and clear the tampered host check from the warning banner in Task detail."
         : hostCheckJob.status === "host-fault"
-          ? `Host check fault (${[hostCheckJob.fault, hostCheckJob.signal].filter(Boolean).join(", ")}). Resolve it, then open Workplace and clear the host check from Task detail.`
-          : "Host check interrupted. Inspect the recorded MSB_HOME, then open Workplace and clear the interrupted host check from Task detail.",
+          ? `Host check fault (${[hostCheckJob.fault, hostCheckJob.signal].filter(Boolean).join(", ")}). Resolve it, then open Workplace and clear the host check from the warning banner in Task detail.`
+          : "Host check interrupted. Inspect the recorded MSB_HOME, then open Workplace and clear the interrupted host check from the warning banner in Task detail.",
     );
     while (store.hostCheckJob())
       await delay(250, undefined, { signal: options.signal });
@@ -935,6 +935,7 @@ export function parseConciergeArgs(
   let run = false;
   let resume = false;
   let devBridge = false;
+  let devBridgeHostChecks = false;
   let target: string | undefined;
   let claudeAuth: ClaudeAuthMode | undefined;
   let volumeShell: string | undefined;
@@ -944,6 +945,12 @@ export function parseConciergeArgs(
     else if (args[i] === "--continue" && !resume) resume = true;
     else if (args[i] === "--dev-bridge" && allowDevBridge && !devBridge)
       devBridge = true;
+    else if (
+      args[i] === "--dev-bridge-host-checks" &&
+      allowDevBridge &&
+      !devBridgeHostChecks
+    )
+      devBridgeHostChecks = true;
     else if (args[i] === "--claude-auth" && claudeAuth === undefined)
       claudeAuth = parseClaudeAuthMode(args[++i]);
     else if (args[i] === "--volume-shell" && volumeShell === undefined) {
@@ -964,6 +971,7 @@ export function parseConciergeArgs(
     continue: resume,
     target,
     ...(devBridge ? { devBridge } : {}),
+    ...(devBridgeHostChecks ? { devBridgeHostChecks } : {}),
     ...(claudeAuth ? { claudeAuth } : {}),
     ...(volumeShell ? { volumeShell } : {}),
   };

@@ -454,7 +454,7 @@ export const onboardingOutputs = {
   },
   workplace: {
     usage:
-      "workplace --target <path> [--claude-auth <api-key|external>] [--continue] [--mode <m>] [--dev-bridge]",
+      "workplace --target <path> [--claude-auth <api-key|external>] [--continue] [--mode <m>] [--dev-bridge [--dev-bridge-host-checks]]",
     json: "Text output with the optional loopback URL.",
   },
   sandbox: {

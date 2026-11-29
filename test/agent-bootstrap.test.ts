@@ -818,6 +818,13 @@ describe("agent-bootstrap", () => {
     const { host } = fakeHost(root);
     for (const args of [
       ["workplace", "--target", root, "--dev-bridge", "--mode", "plan"],
+      [
+        "workplace",
+        "--target",
+        root,
+        "--dev-bridge",
+        "--dev-bridge-host-checks",
+      ],
       ["--target", root, "workplace", "--dev-bridge", "--mode", "plan"],
     ]) {
       const result = await invoke(args, root, host, {
@@ -832,6 +839,7 @@ describe("agent-bootstrap", () => {
       ["workplace"],
       ["workplace", "--target", "--dev-bridge", root],
       ["workplace", "--target", root, "--dev-bridge", "--dev-bridge"],
+      ["workplace", "--target", root, "--dev-bridge-host-checks"],
       ["workplace", "--target", root, "--volume-shell", "state"],
       ["workplace", "--target", root, "--run"],
       ["workplace", "--target", root, "--json"],
