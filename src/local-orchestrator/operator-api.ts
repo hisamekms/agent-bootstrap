@@ -164,6 +164,7 @@ const shutdownBlockedMethods = new Set([
   "goal.merge",
   "goal.closePr",
   "goal.updateBase",
+  "goal.retryDecomposition",
   "proposal.answer",
   "proposal.answerMany",
   "environment.build",
@@ -274,11 +275,20 @@ export async function readOperatorGoal(
 export async function operatorAction(
   store: OrchestratorStore,
   stateDirectory: string,
-  method: "task.retry" | "goal.discard" | "goal.export" | "goal.updateBase",
+  method:
+    | "task.retry"
+    | "goal.discard"
+    | "goal.export"
+    | "goal.updateBase"
+    | "goal.retryDecomposition",
   params: unknown,
   destination?: GoalExportTarget,
 ): Promise<Reply> {
   try {
+    if (method === "goal.retryDecomposition") {
+      const { id } = fields(params, ["id"]);
+      return { result: store.retryGoalDecomposition(identifier(id)) };
+    }
     if (method === "task.retry") {
       const { id, expectedRetries } = fields(params, ["id", "expectedRetries"]);
       return {
@@ -854,6 +864,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
             result: store.clearInterruptedHostCheck(proposalId, "operator-ui"),
           };
         }
+        case "goal.retryDecomposition":
         case "task.retry":
         case "goal.discard":
         case "goal.export":
@@ -1099,6 +1110,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
                   message.method !== "goal.completeAfterMerge" &&
                   message.method !== "goal.export" &&
                   message.method !== "goal.updateBase" &&
+                  message.method !== "goal.retryDecomposition" &&
                   message.method !== "workplace.stop" &&
                   message.method !== "environment.build"
                 ) {

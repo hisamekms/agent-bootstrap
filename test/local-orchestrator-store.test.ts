@@ -81,6 +81,7 @@ test("upgrades v10 state without host-check run tables", () => {
   const v10 = new Database(filename);
   try {
     v10.exec(`
+      DROP TABLE goal_decompositions;
       DROP TABLE host_check_results;
       DROP TABLE host_check_runs;
       PRAGMA user_version=10;
@@ -96,7 +97,7 @@ test("upgrades v10 state without host-check run tables", () => {
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 12,
+      user_version: 13,
     });
     assert.deepEqual(upgraded.query("PRAGMA foreign_key_check").all(), []);
   } finally {
@@ -118,6 +119,7 @@ test("upgrades v11 host-check runs and preserves their result foreign keys", () 
   try {
     v11.exec(`
       PRAGMA foreign_keys=ON;
+      DROP TABLE goal_decompositions;
       DROP TABLE host_check_results;
       DROP TABLE host_check_runs;
       CREATE TABLE host_check_runs (
@@ -160,7 +162,7 @@ test("upgrades v11 host-check runs and preserves their result foreign keys", () 
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 12,
+      user_version: 13,
     });
     assert.deepEqual(upgraded.query(runs).all(), previousRuns);
     assert.deepEqual(upgraded.query(results).all(), previousResults);
@@ -353,6 +355,98 @@ test("discard refuses busy goals before Git and rolls back a failed audit write"
   }
 });
 
+test("discard cancels a queued host decomposition with the Goal", async () => {
+  const id = goalId();
+  const executionId = store.enqueueGoalDecomposition(id)!;
+  let refChecks = 0;
+  const discard = () =>
+    store.discardGoal(id, null, async () => {
+      refChecks++;
+    });
+  store.assertGoalDiscardable(id);
+  const db = new Database(filename);
+  try {
+    db.exec(`
+      CREATE TRIGGER deny_cancel_audit BEFORE INSERT ON events
+      WHEN NEW.kind = 'execution.finished'
+      BEGIN SELECT RAISE(ABORT, 'audit failure'); END
+    `);
+    await assert.rejects(discard(), { code: "write-failed" });
+    assert.equal(refChecks, 0);
+    assert.equal(store.getExecution(executionId)?.status, "queued");
+    assert.equal(store.getGoal(id)?.status, "active");
+    db.exec("DROP TRIGGER deny_cancel_audit");
+    await assert.rejects(
+      store.discardGoal(id, null, async () => {
+        throw new Error("stale Git ref");
+      }),
+      /stale Git ref/,
+    );
+    assert.equal(store.getExecution(executionId)?.status, "queued");
+    assert.equal(store.getGoal(id)?.status, "active");
+  } finally {
+    db.close();
+  }
+  await discard();
+  assert.equal(refChecks, 1);
+  assert.equal(store.getGoal(id)?.status, "cancelled");
+  assert.equal(store.getExecution(executionId)?.status, "cancelled");
+  assert.partialDeepStrictEqual(
+    store.listEvents({ subjectId: executionId, limit: 1 })[0],
+    {
+      kind: "execution.finished",
+      data: { status: "cancelled" },
+    },
+  );
+  assert.deepEqual(store.schedulableGoalDecompositions(), []);
+});
+
+test("discard keeps a Goal with a running host decomposition busy", async () => {
+  const id = goalId();
+  const executionId = store.enqueueGoalDecomposition(id)!;
+  store.startExecution(executionId);
+  assert.throws(() => store.assertGoalDiscardable(id), { code: "goal-busy" });
+  await assert.rejects(
+    store.discardGoal(id, null, async () =>
+      assert.fail("unexpected ref deletion"),
+    ),
+    { code: "goal-busy" },
+  );
+  assert.equal(store.getExecution(executionId)?.status, "running");
+  assert.equal(store.getGoal(id)?.status, "active");
+});
+
+test("decomposition retry refuses Goals with Tasks or a succeeded decomposition", () => {
+  for (const completed of ["task", "execution"] as const) {
+    const id = goalId();
+    const executionId = store.enqueueGoalDecomposition(id)!;
+    store.startExecution(executionId);
+    store.finishExecution(executionId, "failed");
+    assert.equal(store.goalDecomposition(id)?.retryable, true);
+    if (completed === "task") {
+      assert.equal(
+        store.proposeTask({ ...task, goalId: id }, operator).status,
+        "registered",
+      );
+    } else {
+      const manual = store.createExecution({
+        actor: "Planner",
+        mode: "task-decomposition",
+        goalId: id,
+        requestedBy: host,
+      });
+      store.startExecution(manual.id);
+      store.finishExecution(manual.id, "succeeded");
+      assert.equal(store.listTasks(id).length, 0);
+    }
+    assert.equal(store.goalDecomposition(id)?.retryable, false);
+    assert.throws(() => store.retryGoalDecomposition(id), {
+      code: "invalid-transition",
+    });
+    assert.equal(store.goalDecomposition(id)?.executionId, executionId);
+  }
+});
+
 test("persists private WAL state, approvals and immutable read records across reopen", () => {
   assert.equal(statSync(filename).mode & 0o777, 0o600);
   const pending = store.proposeGoal(goal, {
@@ -396,8 +490,13 @@ test("persists private WAL state, approvals and immutable read records across re
   assert.equal(Object.isFrozen(store.listGoals()), true);
   assert.equal(store.getProposal(pending.id)?.status, "approved");
   assert.deepEqual(
-    store.listEvents({ limit: 3 }).map((event) => event.kind),
-    ["goal.registered", "proposal.decided", "goal.proposed"],
+    store.listEvents({ limit: 4 }).map((event) => event.kind),
+    [
+      "goal.decomposition-requested",
+      "goal.registered",
+      "proposal.decided",
+      "goal.proposed",
+    ],
   );
 
   const db = new Database(filename);
@@ -613,6 +712,70 @@ test("completion and recovery recognize a durable takeover", () => {
   });
 });
 
+test("version 12 upgrades to 13 by adding only the decomposition table", () => {
+  const approve = () => {
+    const proposal = store.proposeGoal(goal, operator);
+    const { goalId } = store.decide(proposal.id, {
+      digest: proposal.digest,
+      decision: "approve",
+      answerer: { kind: "human" },
+    });
+    assert.ok(goalId);
+    return goalId;
+  };
+  const legacyGoalId = approve();
+  const registered = store.proposeTask(
+    { ...task, goalId: legacyGoalId },
+    operator,
+  );
+  assert.equal(registered.status, "registered");
+  store.close();
+  const db = new Database(filename);
+  const schema =
+    "SELECT * FROM sqlite_schema WHERE name <> 'goal_decompositions' AND tbl_name <> 'goal_decompositions' ORDER BY name";
+  const runs = "SELECT rowid, * FROM host_check_runs";
+  const results = "SELECT rowid, * FROM host_check_results";
+  let before: unknown[][];
+  try {
+    db.exec(`
+      DROP TABLE goal_decompositions;
+      INSERT INTO host_check_runs (rowid, proposal_id, task_id, retries,
+        status, check_name, msb_home, pid, integration_proposal_id)
+        SELECT 23, proposal_id, id, 0, 'failed', 'fixture', NULL, 123, NULL FROM tasks;
+      INSERT INTO host_check_results SELECT proposal_id, check_name, '{}'
+        FROM host_check_runs;
+      PRAGMA user_version=12;
+    `);
+    before = [schema, runs, results].map((sql) => db.query(sql).all());
+  } finally {
+    db.close();
+  }
+  store = OrchestratorStore.open(filename, null);
+  assert.equal(store.getGoal(legacyGoalId)?.status, "active");
+  assert.equal(store.goalDecomposition(legacyGoalId), null);
+  const goalId = approve();
+  assert.deepEqual(store.schedulableGoalDecompositions(), [
+    { goalId, executionId: null },
+  ]);
+  const migrated = new Database(filename);
+  try {
+    assert.deepEqual(migrated.query("PRAGMA user_version").get(), {
+      user_version: 13,
+    });
+    assert.deepEqual(
+      [schema, runs, results].map((sql) => migrated.query(sql).all()),
+      before,
+    );
+    assert.deepEqual(migrated.query("PRAGMA foreign_key_check").all(), []);
+    const revision = migrated.query("PRAGMA data_version").get();
+    const reopened = OrchestratorStore.open(filename, null);
+    reopened.close();
+    assert.deepEqual(migrated.query("PRAGMA data_version").get(), revision);
+  } finally {
+    migrated.close();
+  }
+});
+
 test("version 7 event migration preserves ordering and accepts a full environment authorization", () => {
   store.setProjectDefaults({ "goal-registration": "agent" }, operator);
   store.proposeGoal(goal, operator);
@@ -621,7 +784,9 @@ test("version 7 event migration preserves ordering and accepts a full environmen
   store.close();
   const db = new Database(filename);
   try {
-    db.exec("DROP TABLE goal_publish_audit; PRAGMA user_version=7");
+    db.exec(
+      "DROP TABLE goal_publish_audit; DROP TABLE goal_decompositions; PRAGMA user_version=7",
+    );
   } finally {
     db.close();
   }
@@ -751,6 +916,7 @@ test("host-check migration preserves legacy evidence and constrains the new appr
   CREATE TRIGGER events_no_replace BEFORE INSERT ON events
     WHEN EXISTS (SELECT 1 FROM events WHERE id = NEW.id OR rowid = NEW.rowid)
     BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+      DROP TABLE goal_decompositions;
       PRAGMA user_version=9;
     `);
     for (const statement of [
@@ -1554,6 +1720,7 @@ test("schema 6 migration preserves legacy Goal policies over project defaults", 
       ALTER TABLE approvals DROP COLUMN policy_details_json;
       ALTER TABLE approvals DROP COLUMN reasons_json;
       DROP TABLE goal_publish_audit;
+      DROP TABLE goal_decompositions;
       PRAGMA user_version=5;
     `);
   } finally {

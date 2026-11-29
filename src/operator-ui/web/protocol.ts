@@ -286,6 +286,10 @@ export interface Methods extends GoalPublishMethods {
     params: { id: string; expectedRetries: number };
     result: ReturnType<OrchestratorStore["retryTask"]>;
   };
+  "goal.retryDecomposition": {
+    params: { id: string };
+    result: ReturnType<OrchestratorStore["retryGoalDecomposition"]>;
+  };
   "goal.discard": {
     params: {
       id: string;

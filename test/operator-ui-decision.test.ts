@@ -1339,6 +1339,7 @@ test("the popover groups problems and resets confirmations while tracking approv
   let rows = [row(first)];
   let approved = false;
   let focuses = 0;
+  const goalList = Promise.withResolvers<void>();
   const calls: Array<[string, unknown]> = [];
   const activity: Activity = {
     running: [
@@ -1387,6 +1388,7 @@ test("the popover groups problems and resets confirmations while tracking approv
             ];
             break;
           case "goal.list":
+            if (approved) await goalList.promise;
             result = approved
               ? [
                   {
@@ -1395,6 +1397,12 @@ test("the popover groups problems and resets confirmations while tracking approv
                     title: "Title",
                     status: "active",
                     progress: { total: 0 },
+                    decomposition: {
+                      executionId: null,
+                      blockedReason: null,
+                      status: null,
+                      retryable: false,
+                    },
                     turn: { reason: { kind: "not-planned" } },
                   },
                 ]
@@ -1455,24 +1463,25 @@ test("the popover groups problems and resets confirmations while tracking approv
   assert.equal(popover.querySelector(".confirm"), originalConfirm);
   click("submit-answer", popover);
   await settle();
+  assert.equal(host.closeNow(), true);
+  pill.dispatchEvent(new Event("click"));
+  assert.match(popover.textContent, /受け付けましたG12/);
+  assert.doesNotMatch(popover.textContent, /Concierge に知らせる/);
+  goalList.resolve();
+  await settle();
   for (const area of [popover, inbox]) {
     assert.match(area.textContent, /受け付けましたG12/);
+    assert.doesNotMatch(area.textContent, /Concierge に知らせる/);
     assert.equal(area.querySelector(".decision-key-fact"), undefined);
     assert.ok(findAction("goal:goal-id", area));
   }
 
-  click("plan:G12", popover);
-  await settle();
-  assert.equal(focuses, 1);
-  assert.match(popover.textContent, /下書きを入れました（Enter で送ります）/);
-  assert.deepEqual(
-    calls.filter(([method]) => method === "concierge.draft"),
-    [
-      [
-        "concierge.draft",
-        { text: "G12「Title」が承認されました。Task に分けてください。" },
-      ],
-    ],
+  assert.equal(findAction("plan:G12", popover), undefined);
+  assert.match(popover.textContent, /Planner が Task を分ける順番待ち/);
+  assert.equal(focuses, 0);
+  assert.equal(
+    calls.some(([method]) => method === "concierge.draft"),
+    false,
   );
   rows = [
     {
@@ -3025,6 +3034,7 @@ function fixtureGoal(id: string, ref: string): GoalDetail {
     title: `${ref} の案内を整える`,
     status: "active",
     createdAt: "2026-11-26T00:00:00Z",
+    decomposition: null,
     turn: { owner: "human", reason: { kind: "approvals", count: 1 } },
     progress: {
       total: 0,
@@ -3127,6 +3137,62 @@ function goalChannel(goals: GoalDetail[]): WorkplaceChannel {
     },
   } as unknown as WorkplaceChannel;
 }
+
+test("the Goal overview retries admission failures and recoverable Planner runs", async (t) => {
+  const { click, findAction, elements } = hostDocument(t);
+  const goal = fixtureGoal("goal-1", "G1");
+  goal.decomposition = {
+    executionId: null,
+    blockedReason: "enqueue-failed",
+    status: null,
+    retryable: true,
+  };
+  const channel = goalChannel([goal]);
+  const request = channel.request.bind(channel);
+  let retries = 0;
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "goal.retryDecomposition") {
+      assert.deepEqual(params, { id: goal.id });
+      retries++;
+      goal.decomposition = {
+        executionId: null,
+        status: null,
+        blockedReason: null,
+        retryable: false,
+      };
+      return { id: goal.id } as Methods[M]["result"];
+    }
+    return request(method, params);
+  };
+  const host = createHostPanel(channel);
+  const goals = elements.get("goal-content")!;
+  host.connect();
+  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  await settle();
+  click("goal-1", goals);
+  await settle();
+  assert.match(goals.visibleText, /Planner を待ち行列に追加できませんでした/);
+  click("retry-decomposition:goal-1", goals);
+  await settle();
+  assert.equal(retries, 1);
+  assert.match(goals.visibleText, /Planner の開始を待っています/);
+  assert.equal(findAction("retry-decomposition:goal-1", goals), undefined);
+  goal.decomposition = {
+    executionId: "failed-run",
+    status: "failed",
+    blockedReason: null,
+    retryable: true,
+  };
+  await host.refresh();
+  assert.match(goals.visibleText, /Planner の実行を完了できませんでした/);
+  assert.ok(findAction("retry-decomposition:goal-1", goals));
+  goal.decomposition = { ...goal.decomposition, retryable: false };
+  await host.refresh();
+  assert.equal(findAction("retry-decomposition:goal-1", goals), undefined);
+});
 
 test("Goal details expose accessible tabs and remember the selection for each Goal", async (t) => {
   const { click, findAction, elements } = hostDocument(t);

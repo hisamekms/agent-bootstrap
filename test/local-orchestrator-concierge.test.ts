@@ -567,7 +567,6 @@ test(
       let api: Parameters<NonNullable<ConciergeDeps["listen"]>>[0];
       let goalId: string;
       let pinned: string;
-      let planningId: string;
       let plannerFiles: Record<string, string> | undefined;
       const workerBase = Promise.withResolvers<string | null | undefined>();
       const budgets = { maxExecutionMs: 1000, maxRetries: 0, maxTokens: 500 };
@@ -644,13 +643,17 @@ test(
                     newer,
                     pinned,
                   );
-                  planningId = await api.requester.requestPlanner({
-                    mode: "task-decomposition",
-                    goalId,
-                    sessionId,
-                    brief: "Plan one Task",
-                  });
-                  await workerBase.promise;
+                  // The background drain timer is unref'ed, and the fake guest
+                  // has no active I/O to keep the event loop alive.
+                  const deadline = setTimeout(
+                    () => workerBase.reject(new Error("Worker did not start")),
+                    10_000,
+                  );
+                  try {
+                    await workerBase.promise;
+                  } finally {
+                    clearTimeout(deadline);
+                  }
                   assert.equal(
                     store.sessionSnapshotCommit(sessionId),
                     original,
@@ -698,7 +701,12 @@ test(
       assert.partialDeepStrictEqual(registration?.data, {
         planningCommit: pinned!,
       });
-      assert.equal(store.getExecution(planningId!)?.status, "succeeded");
+      const planningId = store.goalDecomposition(goalId!)?.executionId;
+      assert.ok(planningId);
+      assert.partialDeepStrictEqual(store.getExecution(planningId), {
+        status: "succeeded",
+        requestedBy: { kind: "host" },
+      });
       assert.equal(
         JSON.parse(plannerFiles!["request.json"]!).repositoryCommit,
         pinned!,
@@ -863,11 +871,12 @@ for (const autoBuild of [undefined, false, true]) {
   });
 }
 
-test("Concierge drains a single active Planner and cancels queued work on exit", async () => {
+test("Concierge drains the active Planner and cancels only session-owned queued work on exit", async () => {
   await fixture(async (repoRoot, store, target) => {
     let requester: ExecutionRequester;
     let firstId: string;
     let secondId: string;
+    let hostId: string;
     const entered = Promise.withResolvers<void>();
     const finish = Promise.withResolvers<void>();
     const result = await startConcierge(
@@ -912,6 +921,39 @@ test("Concierge drains a single active Planner and cancels queued work on exit",
                 await entered.promise;
                 secondId = await requester.requestPlanner(input);
                 assert.equal(store.getExecution(secondId)?.status, "queued");
+                const proposal = store.proposeGoal(
+                  {
+                    title: "Automatic plan",
+                    description: "",
+                    acceptance: ["Pass"],
+                    scope: {
+                      paths: ["README.md"],
+                      profiles: ["base"],
+                      actors: ["Executor"],
+                      maxTasks: 1,
+                      budgets: {
+                        maxExecutionMs: 1000,
+                        maxRetries: 0,
+                        maxTokens: 500,
+                      },
+                    },
+                  },
+                  { kind: "operator" },
+                );
+                const { goalId } = await store.decideAsync(proposal.id, {
+                  digest: proposal.digest,
+                  decision: "approve",
+                  answerer: { kind: "human" },
+                });
+                assert.ok(goalId);
+                const executionId = store.enqueueGoalDecomposition(goalId);
+                assert.ok(executionId);
+                hostId = await requester.requestPlanner({
+                  ...input,
+                  mode: "task-decomposition",
+                  goalId,
+                });
+                assert.equal(hostId, executionId);
                 return { exitCode: 17 };
               },
             });
@@ -938,6 +980,7 @@ test("Concierge drains a single active Planner and cancels queued work on exit",
     assert.equal(result.exitCode, 17);
     assert.equal(store.getExecution(firstId!)?.status, "timed-out");
     assert.equal(store.getExecution(secondId!)?.status, "cancelled");
+    assert.equal(store.getExecution(hostId!)?.status, "queued");
   });
 });
 

@@ -501,6 +501,12 @@ test("handles split UTF-8 and exercises each tool against the real store", async
       ref: "G1",
       title: goalContent.title,
       status: "active",
+      decomposition: {
+        executionId: null,
+        blockedReason: null,
+        status: null,
+        retryable: false,
+      },
       turn: { owner: "idle", reason: { kind: "not-planned" } },
     },
   ]);
@@ -509,13 +515,16 @@ test("handles split UTF-8 and exercises each tool against the real store", async
     content: { ...taskContent, goalId: "g1" },
   });
   assert.partialDeepStrictEqual(task.data, {
-    status: "registered",
-    ref: "G1-1",
-    autoRegistered: true,
-    reason: "in-scope",
+    status: "pending",
+    policy: "human",
+    invariant: "concierge-proposal",
   });
-  for (const key of ["gate", "policy", "reasons"])
-    assert.equal(Object.hasOwn(task.data as object, key), false);
+  const { taskId } = store.decide(task.data.id, {
+    digest: task.data.digest,
+    decision: "approve",
+    answerer: { kind: "human" },
+  });
+  assert.ok(taskId);
   const pendingTask = await client.call("draft_task", {
     content: { ...taskContent, goalId, policies: { integration: "agent" } },
   });
@@ -542,7 +551,7 @@ test("handles split UTF-8 and exercises each tool against the real store", async
       baseCommit,
       tasks: [
         {
-          id: task.data.taskId,
+          id: taskId,
           ref: "G1-1",
           content: { ...taskContent, goalId },
           ...taskUsage,
@@ -580,7 +589,7 @@ test("handles split UTF-8 and exercises each tool against the real store", async
   assert.deepEqual(status, {
     goals: { active: 1 },
     tasks: { registered: 1 },
-    proposals: { approved: 1, pending: 1, registered: 1 },
+    proposals: { approved: 2, pending: 1 },
     pendingProposals: [
       {
         id: pendingTask.data.id,
@@ -609,7 +618,7 @@ test("handles split UTF-8 and exercises each tool against the real store", async
     ],
     recentTasks: [
       {
-        id: task.data.taskId,
+        id: taskId,
         goalId,
         goalRef: "G1",
         taskRef: "G1-1",
@@ -665,6 +674,36 @@ test("handles split UTF-8 and exercises each tool against the real store", async
     );
   }
   assert.ok(!JSON.stringify(calls).includes("Break it down"));
+  const executionId = store.unresolvedGoalDecompositionExecution(goalId);
+  assert.ok(executionId);
+  assert.equal(store.getExecution(executionId), null);
+  assert.deepEqual(
+    (await client.call("get_execution", { id: executionId })).data,
+    {
+      id: executionId,
+      ref: "G1",
+      goalRef: "G1",
+      status: "queued",
+      result: null,
+    },
+  );
+  assert.equal(store.enqueueGoalDecomposition(goalId), executionId);
+  assert.partialDeepStrictEqual(
+    (await client.call("get_goal", { id: "G1" })).data,
+    {
+      decomposition: { executionId, status: "queued" },
+    },
+  );
+  assert.partialDeepStrictEqual(
+    (await client.call("get_execution", { id: executionId })).data,
+    { id: executionId, status: "queued" },
+  );
+  store.startExecution(executionId);
+  store.finishExecution(executionId, "succeeded", {});
+  assert.partialDeepStrictEqual(
+    (await client.call("wait_execution", { id: executionId })).data,
+    { id: executionId, status: "succeeded" },
+  );
 });
 
 test(

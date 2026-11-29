@@ -190,9 +190,17 @@ approval from Workplace. If a delegated decision is still pending,
 answering in place of the AI. Use the TTY CLI with the same target for
 on-behalf answers.
 
-After approving a Goal, its card tracks planning until the next decision
-for that Goal arrives. Use **Concierge に計画を頼む** to paste a draft
-request into the terminal and press Enter when ready to send it.
+Approving a Goal automatically schedules the Planner to decompose it into
+Tasks. The Goal card tracks planning until the next decision arrives. A
+pending or queued decomposition resumes on the next launcher start. A
+full queue leaves the intent pending until capacity returns. An active
+host-check job pauses Planner admission and queued runs until it finishes
+or the operator clears the host-check block. If admission
+fails or the Planner run fails or times out, open the Goal overview and
+choose **Task 分割を再試行** (retry Task decomposition). For an interrupted
+run, reconcile the previous launcher first. Retry starts a new execution
+and is available while the Goal is active and has neither registered Tasks
+nor a successful decomposition.
 The **問題** tab offers **やり直す** when a failed Task can be retried.
 Confirming resets the Task's budget window and queues the same work.
 **Goal を取り消す** requires a separate confirmation bound to the branch
