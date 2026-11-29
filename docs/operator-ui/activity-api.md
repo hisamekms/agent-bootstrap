@@ -157,6 +157,34 @@ Task's registration or retry time is available. Registered Task rows also
 include `waitingFor` when prerequisites remain. The 「いま」 popover uses
 these fields to show queue age and unmet dependencies.
 
+## Reviewer findings
+
+For a `review-concern` failure, `goal.get` includes `reviewFindings` on
+`nextAction.task` when `nextAction.kind` is `failed`. `task.get` includes it
+on `failure`. `problem.list` includes it on unresolved `task-failed` items
+whose `expectedRetries` matches the current Task attempt. Other failure
+codes, resolved or stale problem items, and `goal.list` omit the field.
+
+The value is `{ text: string, masked: boolean }`, `{ withheld: true }`, or
+`null`. The latest execution for the Task must be a Reviewer execution with
+the matching failure code and a stored answer. If there is no answer to
+display, the value is `null`. For a JSON object with a non-empty string
+`notes` field, including an object inside one Markdown code fence, the host
+shows the notes. Otherwise it uses the answer as written. The host
+normalizes and screens the findings, escapes terminal controls, and screens
+the escaped text before returning it. It also screens the raw answer.
+`masked: true` indicates that credential-like spans were replaced with
+［伏せ字］. The host withholds otherwise clean findings if they exceed 16 KiB
+after escaping, or a credential-like token is cut at the 4096-byte capture
+limit. A match found only in the raw answer withholds the findings unless
+masking the raw answer gives the same masked text; a match in a JSON
+envelope always withholds. If the whole-response scan fails, the host
+replaces findings text with `{ withheld: true }` and scans the response
+again before sending it; `problem.list` rechecks with the configured scanner
+only. These reads never return the stored `rawAnswer`
+field. When no custom scanner is configured, `problem.list` uses the
+built-in scanner only if the reply carries findings text.
+
 ## Operator actions
 
 Each request uses the existing operator socket and bridge permissions.

@@ -31,6 +31,7 @@ import {
   type PanelInboxItem,
   type Proposal,
   type Problem,
+  type ReviewFindings,
 } from "../src/operator-ui/web/protocol.ts";
 
 class TestElement extends EventTarget {
@@ -47,6 +48,7 @@ class TestElement extends EventTarget {
   tabIndex = 0;
   checked = false;
   value = "";
+  rows = 0;
   maxLength = -1;
   selectionStart = 0;
   selectionEnd = 0;
@@ -4186,7 +4188,7 @@ test("Workplace PR cards use a split menu, confirm the choice, and move armed PR
   host.connect();
   await settle();
   assert.equal(badge.textContent, "●14");
-  assert.match(pill.title, /あなたの番 15 件/);
+  assert.match(pill.title, /あなたの番 16 件/);
   assert.ok(byName(inbox, "PR のマージ"));
   assert.ok(byName(inbox, "通過 5"));
   assert.ok(byName(inbox, "GitHub のレビュー 承認"));
@@ -4252,7 +4254,7 @@ test("Workplace PR cards use a split menu, confirm the choice, and move armed PR
   click(`pr-auto:${pending}:confirm`, inbox);
   await settle();
   assert.equal(badge.textContent, "●13");
-  assert.match(pill.title, /あなたの番 14 件/);
+  assert.match(pill.title, /あなたの番 15 件/);
   assert.match(inbox.visibleText, /自動マージ待ち（2 件）/);
 
   click(`pr-off:${armed}`, inbox);
@@ -4260,7 +4262,7 @@ test("Workplace PR cards use a split menu, confirm the choice, and move armed PR
   click(`pr-off:${armed}:confirm`, inbox);
   await settle();
   assert.equal(badge.textContent, "●14");
-  assert.match(pill.title, /あなたの番 15 件/);
+  assert.match(pill.title, /あなたの番 16 件/);
 
   elements.get("tab-goals")!.dispatchEvent(new Event("click"));
   await settle();
@@ -5058,6 +5060,440 @@ test("Workplace Goal attention and Task detail confirm an offered retry override
   );
 });
 
+async function mountReviewFailure(
+  t: TestContext,
+  initialFindings: ReviewFindings,
+  { beyondLimit = false, includeProblem = true, rejectRetry = false } = {},
+) {
+  const { elements, click, findAction } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const id = "task-G1-5";
+  const getTask = methods["task.get"];
+  const getGoal = methods["goal.get"];
+  const task = getTask({ id });
+  const goal = getGoal({ id: task.goalId });
+  let retries = beyondLimit ? 3 : 1;
+  let reviewFindings = initialFindings;
+  const retryBeyondLimit = () =>
+    beyondLimit
+      ? {
+          retryBeyondLimit: {
+            limit: 3,
+            retries,
+            overrides: 0,
+            overrideLimit: 3,
+          },
+        }
+      : {};
+  methods["task.get"] = (params) =>
+    params.id === id
+      ? {
+          ...task,
+          failure: { code: "review-concern", stage: "review", reviewFindings },
+          retries,
+          canRetry: !beyondLimit,
+          ...retryBeyondLimit(),
+        }
+      : getTask(params);
+  methods["goal.get"] = (params) => {
+    const result = getGoal(params);
+    return result.id === goal.id
+      ? {
+          ...result,
+          nextAction: {
+            kind: "failed",
+            code: "review-concern",
+            taskRef: task.ref,
+            task: {
+              id,
+              title: task.title,
+              retry: beyondLimit ? null : retries,
+              reviewFindings,
+              ...retryBeyondLimit(),
+            },
+          },
+        }
+      : result;
+  };
+  methods["problem.list"] = () =>
+    includeProblem
+      ? [
+          {
+            ...failure,
+            kind: "task-failed",
+            code: "review-concern",
+            at: goal.createdAt,
+            ref: task.ref,
+            goalId: goal.id,
+            goalRef: goal.ref,
+            taskId: id,
+            taskRef: task.ref,
+            title: task.title,
+            canRetry: !beyondLimit,
+            expectedRetries: retries,
+            reviewFindings,
+            ...retryBeyondLimit(),
+          },
+        ]
+      : [];
+  const retriesSent: Methods["task.retry"]["params"][] = [];
+  methods["task.retry"] = (params) => {
+    retriesSent.push(params);
+    if (rejectRetry) throw new Error("task-retry-changed");
+    return { id, ref: task.ref, status: "registered", retries: retries + 1 };
+  };
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  const goals = elements.get("goal-content")!;
+  host.connect();
+  await settle();
+  click(goal.id, goals);
+  await settle();
+  const output = findAction(`attention-task:${id}`, goals);
+  assert.ok(output);
+  assert.equal(output.textContent, "出力");
+  const card = output.closest("article")!;
+  return {
+    host,
+    card,
+    id,
+    goal,
+    goals,
+    click,
+    findAction,
+    elements,
+    retriesSent,
+    async updateReview(findings: ReviewFindings, attempt = retries) {
+      reviewFindings = findings;
+      retries = attempt;
+      await host.refresh();
+      return findAction(`attention-task:${id}`, goals)!.closest("article")!;
+    },
+  };
+}
+
+test("review findings render safely on the Goal, Task, and Problems views and can be edited before retry", async (t) => {
+  const html = "<img src=x onerror=alert(1)>";
+  const text = [
+    "1. `src/cache.ts` の確認を追加",
+    `2. ${html}`,
+    ...Array.from({ length: 7 }, (_, i) => `${i + 3}. レビュー項目 ${i + 3}`),
+  ].join("\n");
+  const {
+    host,
+    card,
+    id,
+    goal,
+    goals,
+    click,
+    findAction,
+    elements,
+    retriesSent,
+  } = await mountReviewFailure(t, { text, masked: false });
+  const findings = card.querySelector(".review-findings")!;
+  assert.match(
+    card.visibleText,
+    /レビューで指摘ありG1-5.*試行.*Reviewer の指摘/,
+  );
+  assert.equal(findings.querySelector("ol")?.querySelectorAll("li").length, 8);
+  assert.equal(findings.querySelector("code")?.textContent, "src/cache.ts");
+  assert.equal(findings.querySelector("img"), undefined);
+  assert.ok(findings.visibleText.includes(html));
+  assert.doesNotMatch(findings.visibleText, /レビュー項目 9/);
+  const expand = findings.querySelector("button")!;
+  assert.equal(expand.textContent, "続きを読む");
+  assert.equal(expand.getAttribute("aria-expanded"), "false");
+  expand.dispatchEvent(new Event("click"));
+  assert.equal(expand.textContent, "たたむ");
+  assert.equal(expand.getAttribute("aria-expanded"), "true");
+  assert.match(findings.visibleText, /レビュー項目 9/);
+  goal.title += " 更新";
+  await host.refresh();
+  const currentCard = findAction(`attention-task:${id}`, goals)!.closest(
+    "article",
+  )!;
+  const currentFindings = currentCard.querySelector(".review-findings")!;
+  const collapse = currentFindings.querySelector("button")!;
+  assert.equal(collapse.getAttribute("aria-expanded"), "true");
+  collapse.dispatchEvent(new Event("click"));
+  assert.equal(collapse.getAttribute("aria-expanded"), "false");
+  assert.doesNotMatch(currentFindings.visibleText, /レビュー項目 9/);
+
+  for (const choice of currentCard.querySelectorAll(".review-choice")) {
+    const button = choice.querySelector("button")!;
+    const consequence = choice.querySelector("p")!;
+    assert.ok(consequence.id && consequence.textContent);
+    assert.equal(button.getAttribute("aria-describedby"), consequence.id);
+  }
+  click(`retry-plain:${id}`, currentCard);
+  assert.equal(currentCard.querySelector("textarea")?.value, "");
+  assert.equal(currentCard.querySelector("textarea")?.rows, 3);
+  click(`back:${id}`, currentCard);
+  assert.equal(
+    findAction(`retry:${id}`, currentCard)?.textContent,
+    "指摘を添えて再試行",
+  );
+  click(`retry:${id}`, currentCard);
+  assert.deepEqual(retriesSent, []);
+  const note = currentCard.querySelector("textarea")!;
+  assert.equal(note.value, text);
+  assert.equal(note.rows, 9);
+  const modelDraft = currentCard.querySelector(".review-prefill-status")!;
+  assert.match(
+    modelDraft.visibleText,
+    /Reviewer の指摘から作った下書きです。読んで直してから送ってください。/,
+  );
+  assert.ok(
+    note.getAttribute("aria-describedby")?.split(" ").includes(modelDraft.id),
+  );
+  note.value = "先にテストを追加する。";
+  note.dispatchEvent(new Event("input"));
+  assert.equal(modelDraft.hidden, true);
+  assert.ok(
+    !note.getAttribute("aria-describedby")?.split(" ").includes(modelDraft.id),
+  );
+  click(`confirm:${id}`, currentCard);
+  await settle();
+  assert.deepEqual(retriesSent, [{ id, expectedRetries: 1, note: note.value }]);
+
+  click(id, goals);
+  await settle();
+  assert.match(
+    goals.querySelector(".banner-danger")!.visibleText,
+    /Reviewer の指摘/,
+  );
+  assert.equal(
+    goals.querySelector(".review-findings")!.querySelector("img"),
+    undefined,
+  );
+  elements.get("tab-problems")!.dispatchEvent(new Event("click"));
+  await settle();
+  const problemFindings = elements
+    .get("problem-content")!
+    .querySelector(".review-findings")!;
+  assert.match(problemFindings.visibleText, /Reviewer の指摘.*続きを読む/);
+  assert.doesNotMatch(problemFindings.visibleText, /レビュー項目 9/);
+});
+
+test("withheld, masked, and missing findings are skipped in the retry draft", async (t) => {
+  for (const [findings, shown, reason] of [
+    [
+      { withheld: true },
+      /安全に表示できると確かめられなかったため、指摘を隠しました。/,
+      /指摘を表示できないため、下書きには入れていません。/,
+    ],
+    [
+      { text: "資格情報は［伏せ字］", masked: true },
+      /［伏せ字］.*指摘に資格情報らしい文字列があり、伏せています。/,
+      /資格情報らしい文字列があるため、下書きには入れていません/,
+    ],
+    [
+      null,
+      /Reviewer の指摘は残っていません/,
+      /指摘が残っていないため、下書きは空です/,
+    ],
+  ] as const) {
+    await t.test(String(shown), async (t) => {
+      const { card, id, click, retriesSent } = await mountReviewFailure(
+        t,
+        findings,
+      );
+      assert.match(card.querySelector(".review-findings")!.visibleText, shown);
+      click(`retry:${id}`, card);
+      assert.equal(card.querySelector("textarea")?.value, "");
+      assert.match(card.querySelector(".confirm")!.visibleText, reason);
+      const note = card.querySelector("textarea")!;
+      note.value = "自分の指示";
+      note.dispatchEvent(new Event("input"));
+      assert.doesNotMatch(
+        card.querySelector(".confirm")!.visibleText,
+        /下書きには入れていません|下書きは空です/,
+      );
+      assert.deepEqual(retriesSent, []);
+      click(`back:${id}`, card);
+    });
+  }
+});
+
+test("saved human retry instructions take priority and stay with their attempt", async (t) => {
+  const findings = { text: "元の指摘", masked: false };
+  const { card, id, click, updateReview } = await mountReviewFailure(
+    t,
+    findings,
+    { rejectRetry: true },
+  );
+  click(`retry:${id}`, card);
+  const note = card.querySelector("textarea")!;
+  note.value = "保存した指示";
+  note.dispatchEvent(new Event("input"));
+  click(`confirm:${id}`, card);
+  await settle();
+
+  for (const result of [
+    findings,
+    { text: "［伏せ字］", masked: true },
+    { withheld: true } as const,
+    null,
+  ]) {
+    const current = await updateReview(result);
+    click(`retry-plain:${id}`, current);
+    assert.equal(current.querySelector("textarea")?.value, "");
+    click(`back:${id}`, current);
+    click(`retry:${id}`, current);
+    assert.equal(current.querySelector("textarea")?.value, "保存した指示");
+    assert.match(
+      current.querySelector(".confirm")!.visibleText,
+      /前に書いた指示を表示しています。/,
+    );
+    assert.doesNotMatch(
+      current.querySelector(".confirm")!.visibleText,
+      /下書きには入れていません|下書きは空です|指摘から作った下書き/,
+    );
+    click(`back:${id}`, current);
+  }
+  const next = await updateReview(findings, 2);
+  click(`retry-plain:${id}`, next);
+  click(`back:${id}`, next);
+  click(`retry:${id}`, next);
+  assert.equal(next.querySelector("textarea")?.value, findings.text);
+  assert.doesNotMatch(
+    next.querySelector(".confirm")!.visibleText,
+    /前に書いた指示/,
+  );
+  click(`confirm:${id}`, next);
+  await settle();
+  const revised = await updateReview(
+    { ...findings, text: "更新された指摘" },
+    2,
+  );
+  click(`retry:${id}`, revised);
+  assert.equal(revised.querySelector("textarea")?.value, "更新された指摘");
+  click(`back:${id}`, revised);
+  const previous = await updateReview(findings, 1);
+  click(`retry:${id}`, previous);
+  assert.equal(previous.querySelector("textarea")?.value, "保存した指示");
+  click(`back:${id}`, previous);
+});
+
+test("the Reviewer findings excerpt keeps fenced code blocks whole", async (t) => {
+  const code = Array.from(
+    { length: 8 },
+    (_, index) => `line ${index + 1}`,
+  ).join("\n");
+  const { card, updateReview } = await mountReviewFailure(t, {
+    text: `Check the output.\n\n\`\`\`text\n${code}\n\`\`\`\n\nAdd a test.`,
+    masked: false,
+  });
+  const findings = card.querySelector(".review-findings")!;
+  assert.match(findings.visibleText, /Check the output/);
+  assert.equal(findings.querySelector("pre"), undefined);
+  assert.doesNotMatch(findings.visibleText, /line 1|Add a test/);
+  const toggle = findings.querySelector("button")!;
+  toggle.click();
+  assert.equal(findings.querySelector("pre")?.textContent, code);
+  assert.match(findings.visibleText, /Add a test/);
+  const short = await updateReview({
+    text: "One block" + "\n".repeat(10),
+    masked: false,
+  });
+  assert.equal(
+    short.querySelector(".review-findings")?.querySelector("button"),
+    undefined,
+  );
+});
+
+test("the Reviewer findings excerpt always shows an oversized first block", async (t) => {
+  const long = "長い指摘".repeat(200);
+  const { card, updateReview } = await mountReviewFailure(t, {
+    text: `${long}\n\nAdd a test.`,
+    masked: false,
+  });
+  const findings = card.querySelector(".review-findings")!;
+  assert.match(findings.visibleText, /長い指摘/);
+  assert.doesNotMatch(findings.visibleText, /Add a test/);
+  assert.equal(findings.querySelector("button")?.textContent, "続きを読む");
+  const list = await updateReview({
+    text: `- ${long}\n- second item`,
+    masked: false,
+  });
+  const listFindings = list.querySelector(".review-findings")!;
+  assert.match(listFindings.visibleText, /長い指摘/);
+  assert.doesNotMatch(listFindings.visibleText, /second item/);
+});
+
+test("going back with an emptied draft brings the Reviewer prefill back", async (t) => {
+  const findings = { text: "元の指摘", masked: false };
+  const { card, id, click } = await mountReviewFailure(t, findings, {
+    rejectRetry: true,
+  });
+  click(`retry:${id}`, card);
+  const note = card.querySelector("textarea")!;
+  note.value = "保存した指示";
+  note.dispatchEvent(new Event("input"));
+  click(`confirm:${id}`, card);
+  await settle();
+  click(`retry:${id}`, card);
+  const saved = card.querySelector("textarea")!;
+  assert.equal(saved.value, "保存した指示");
+  saved.value = "";
+  saved.dispatchEvent(new Event("input"));
+  click(`back:${id}`, card);
+  click(`retry:${id}`, card);
+  assert.equal(card.querySelector("textarea")?.value, "元の指摘");
+});
+
+test("review retry beyond the limit preloads a valid draft and preserves human edits", async (t) => {
+  const headline = "テストを足す\n";
+  const text =
+    headline + "\u0085\u2028\u2029\u202e\uE000\uFE0F" + "🛠".repeat(2000);
+  const { card, id, click, findAction, retriesSent } = await mountReviewFailure(
+    t,
+    { text, masked: false },
+    { beyondLimit: true, includeProblem: false, rejectRetry: true },
+  );
+  assert.equal(
+    findAction(`retry:${id}`, card)?.textContent,
+    "上限を超えて再試行",
+  );
+  assert.doesNotMatch(card.visibleText, /指摘を添えて再試行|そのまま再試行/);
+  click(`retry:${id}`, card);
+  const note = card.querySelector("textarea")!;
+  assert.equal(
+    note.value,
+    headline + "🛠".repeat(2000 - Array.from(headline).length),
+  );
+  assert.match(
+    card.querySelector(".confirm")!.visibleText,
+    /長いため 2000 文字までを入れました/,
+  );
+  note.value = "人が書いた下書き";
+  note.dispatchEvent(new Event("input"));
+  click(`confirm:${id}`, card);
+  await settle();
+  click(`retry:${id}`, card);
+  assert.equal(card.querySelector("textarea")?.value, note.value);
+  assert.deepEqual(retriesSent, [
+    {
+      id,
+      expectedRetries: 3,
+      beyondLimit: true,
+      confirm: `retry-beyond-limit ${id} 3`,
+      note: note.value,
+    },
+  ]);
+  click(`back:${id}`, card);
+});
+
 test("Goal attention cards open the existing Task, review, and publish actions", async (t) => {
   const { elements, click, findAction } = hostDocument(t);
   const methods = createPreviewMethods(
@@ -5106,6 +5542,8 @@ test("Goal attention cards open the existing Task, review, and publish actions",
   const card = findAction("attention-task:task-G1-5", goals)!.closest(
     "article",
   )!;
+  assert.equal(card.querySelector(".review-findings"), undefined);
+  assert.equal(findAction("retry-plain:task-G1-5", card), undefined);
   click("attention-task:task-G1-5", card);
   await settle();
   assert.match(goals.visibleText, /失敗.*旧 CSV の日付表記を変換する/);

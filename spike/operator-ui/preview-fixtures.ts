@@ -519,6 +519,37 @@ export function createPreviewMethods(
     stage: "review",
     next: "検証ログで旧形式の列を確認してください。",
   };
+  const reviewStopped = goal("G26", "領収書の再取り込みを改善する", {
+    owner: "stopped",
+    reason: { kind: "failed", taskRef: "G26-1", code: "review-concern" },
+  });
+  const reviewStoppedTask = task(
+    reviewStopped,
+    1,
+    "重複する明細を更新する",
+    "failed",
+  );
+  const reviewFindings = {
+    masked: false,
+    text: [
+      "1. 同じ領収書を続けて取り込むと、明細が二重に登録されます。",
+      "2. `receiptId` を使って、既存の明細を更新してください。",
+      "3. 二度取り込んでも明細が増えないことをテストしてください。",
+      "",
+      "### 追加で確認すること",
+      "",
+      "- 日付が空でも既存の明細を見つけられるか。",
+      "- 別の領収書の明細を上書きしないか。",
+      "- 一部の列が欠けていても、保存済みの値を保てるか。",
+      "",
+      "既存の CSV のサンプルも使って確認してください。",
+    ].join("\n"),
+  };
+  reviewStoppedTask.failure = {
+    code: "review-concern",
+    stage: "review",
+    reviewFindings,
+  };
   const exportable = goal("G5", "領収書のプレビューを印刷に対応させる", {
     owner: "done",
     reason: { kind: "exportable" },
@@ -768,7 +799,7 @@ export function createPreviewMethods(
     owner: "human",
     reason: { kind: "approvals", count: 2 },
   });
-  goals.push(hostCheckGoal);
+  goals.push(hostCheckGoal, reviewStopped);
   disarmFailed.status = "cancelled";
   updatePrActions(disarmFailed);
   main.baseUpdatePreview = { from: baseCommit, to: nextBase };
@@ -826,6 +857,7 @@ export function createPreviewMethods(
   waiting.waitingFor = [failed.ref];
   const tasks = [
     stoppedTask,
+    reviewStoppedTask,
     task(main, 1, "サンプル CSV を追加する", "done"),
     task(main, 2, "空欄の扱いを確認する", "running"),
     task(main, 3, "列の並び順を検証する", "review"),
@@ -950,6 +982,20 @@ export function createPreviewMethods(
     detail: "旧形式の確認に失敗しました。",
     at: minutesAgo(8),
   };
+  const reviewProblem = {
+    kind: "task-failed",
+    code: "review-concern",
+    canRetry: true,
+    expectedRetries: reviewStoppedTask.retries,
+    ref: reviewStoppedTask.ref,
+    taskRef: reviewStoppedTask.ref,
+    goalRef: reviewStoppedTask.goalRef,
+    taskId: reviewStoppedTask.id,
+    goalId: reviewStoppedTask.goalId,
+    title: reviewStoppedTask.title,
+    detail: "レビューで変更を求められました。再試行できます。",
+    at: minutesAgo(2),
+  } satisfies Problem;
   const hostCheckExamples = [protectedGate, combinedGate].map(
     (entry, index) => ({
       title: entry.title,
@@ -1284,6 +1330,11 @@ export function createPreviewMethods(
             : { owner: "ai", reason: { kind: "queued" } };
       } else if (entry === stopped && stoppedTask.status === "registered") {
         entry.turn = { owner: "ai", reason: { kind: "queued" } };
+      } else if (
+        entry === reviewStopped &&
+        reviewStoppedTask.status === "registered"
+      ) {
+        entry.turn = { owner: "ai", reason: { kind: "queued" } };
       }
       const check = decisions.find(
         (row) =>
@@ -1455,6 +1506,9 @@ export function createPreviewMethods(
 
   function problems(includeResolved = false) {
     const open = failed.status === "failed" && main.status !== "cancelled";
+    const reviewOpen =
+      reviewStoppedTask.status === "failed" &&
+      reviewStopped.status !== "cancelled";
     return [
       ...(open || includeResolved ? [{ ...problem, canRetry: open }] : []),
       ...(earlierFailure.status === "failed" || includeResolved
@@ -1466,6 +1520,11 @@ export function createPreviewMethods(
             },
           ]
         : []),
+      ...(reviewOpen
+        ? [{ ...reviewProblem, reviewFindings }]
+        : includeResolved
+          ? [{ ...reviewProblem, canRetry: false }]
+          : []),
     ];
   }
 
@@ -2050,6 +2109,16 @@ export function createPreviewMethods(
             source: "default",
           },
         });
+      const next = entry.nextAction;
+      if (
+        next?.kind === "failed" &&
+        next.code === "review-concern" &&
+        next.task
+      )
+        return {
+          ...entry,
+          nextAction: { ...next, task: { ...next.task, reviewFindings } },
+        };
       return entry;
     },
     "task.list": ({ goalId }) => find(listGoals(), goalId).tasks,

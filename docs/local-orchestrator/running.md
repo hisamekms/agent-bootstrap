@@ -675,6 +675,11 @@ Use the Reviewer execution ID from the Concierge status or operator
 events to inspect a failed review or invalid agent approval verdict.
 When available, the execution result contains a bounded `rawAnswer`.
 The CLI escapes terminal control characters in that model text.
+For a Task stopped by `review-concern`, Workplace detail reads show the
+latest Reviewer's findings after credential screening and terminal escaping.
+The Problems view also shows them through `problem.list`.
+Findings may be masked or withheld. The Workplace can copy clean findings
+into an editable retry instruction, which is validated and screened when sent.
 
 ```sh
 agent-bootstrap show-execution <executionId>

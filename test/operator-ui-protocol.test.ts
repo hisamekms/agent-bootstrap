@@ -17,6 +17,7 @@ import {
   isRef,
   retryCommand,
   statusRepository,
+  validReviewFindings,
   validRetryOffers,
   type Activity,
   type PanelInboxItem,
@@ -76,6 +77,107 @@ test("Workplace validates retry override offers on each read surface", () => {
       false,
     );
   }
+});
+
+test("Workplace validates review findings on each detail surface", () => {
+  const goal = (reviewFindings: unknown, code = "review-concern") => ({
+    nextAction: { kind: "failed", code, task: { reviewFindings } },
+  });
+  const task = (reviewFindings: unknown, code = "review-concern") => ({
+    failure: { code, reviewFindings },
+  });
+  const problems = (reviewFindings: unknown, code = "review-concern") => [
+    { kind: "task-failed", code, reviewFindings },
+  ];
+  for (const reviewFindings of [
+    null,
+    { withheld: true },
+    { text: "変更を見直してください。\n1. `src/`", masked: false },
+    { text: "［伏せ字］", masked: true },
+  ]) {
+    assert.equal(validReviewFindings("goal.get", goal(reviewFindings)), true);
+    assert.equal(validReviewFindings("task.get", task(reviewFindings)), true);
+    assert.equal(
+      validReviewFindings("problem.list", problems(reviewFindings)),
+      true,
+    );
+    assert.equal(
+      validReviewFindings("goal.list", [goal(reviewFindings)]),
+      false,
+    );
+    assert.equal(
+      validReviewFindings(
+        "goal.get",
+        goal(reviewFindings, "verification-failed"),
+      ),
+      false,
+    );
+    assert.equal(
+      validReviewFindings(
+        "task.get",
+        task(reviewFindings, "verification-failed"),
+      ),
+      false,
+    );
+    assert.equal(
+      validReviewFindings(
+        "problem.list",
+        problems(reviewFindings, "verification-failed"),
+      ),
+      false,
+    );
+  }
+
+  for (const malformed of [
+    undefined,
+    false,
+    "fix",
+    [],
+    { withheld: "true" },
+    { withheld: true, text: "fix" },
+    { text: "fix", masked: false, extra: true },
+    { text: "fix" },
+    { text: "fix", masked: "false" },
+    { text: 42, masked: false },
+    { text: "", masked: false },
+    { text: "要".repeat(5500), masked: false },
+    { text: "fix\u001b", masked: false },
+  ]) {
+    assert.equal(validReviewFindings("goal.get", goal(malformed)), false);
+    assert.equal(validReviewFindings("task.get", task(malformed)), false);
+    assert.equal(
+      validReviewFindings("problem.list", problems(malformed)),
+      false,
+    );
+  }
+  assert.equal(
+    validReviewFindings("goal.list", [
+      { nextAction: { kind: "failed", code: "review-concern", task: {} } },
+    ]),
+    true,
+  );
+  assert.equal(
+    validReviewFindings("goal.list", [
+      { nextAction: { reviewFindings: null } },
+    ]),
+    false,
+  );
+  assert.equal(
+    validReviewFindings("goal.get", {
+      nextAction: {
+        kind: "idle",
+        code: "review-concern",
+        task: { reviewFindings: null },
+      },
+    }),
+    false,
+  );
+  assert.equal(
+    validReviewFindings("problem.list", [
+      { kind: "path-violation", code: "review-concern", reviewFindings: null },
+    ]),
+    false,
+  );
 });
 
 test("the activity pill reports waiting, queued work and human turns", () => {

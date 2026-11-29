@@ -60,6 +60,7 @@ import {
   type Methods,
   type PanelInboxItem,
   type Problem,
+  type ReviewFindings,
   type ReviewableProposal,
   type SlowExecution,
   type TaskDetail,
@@ -255,6 +256,117 @@ function markdown(text: string) {
     "goal-markdown model-content",
     ...parseModelMarkdown(text).map(markdownBlock),
   );
+}
+
+type ReviewFindingsRenderer = (
+  findings: ReviewFindings,
+  key: string,
+) => HTMLElement;
+
+function reviewFindingsExcerpt(blocks: MarkdownBlock[]) {
+  const excerpt: MarkdownBlock[] = [];
+  let lines = 8;
+  let characters = 600;
+  const fits = (text: string, height = 1) => {
+    const length = Array.from(text).length;
+    if (height > lines || length > characters) return false;
+    lines -= height;
+    characters -= length;
+    return true;
+  };
+  const inlineText = (parts: MarkdownInline[]) =>
+    parts.map(({ text }) => text).join("");
+  for (const block of blocks) {
+    if (block.kind === "list") {
+      const items: MarkdownInline[][] = [];
+      for (const item of block.items) {
+        if (!fits(inlineText(item))) break;
+        items.push(item);
+      }
+      // Always show something: an oversized first item is shown whole.
+      if (!items.length && !excerpt.length && block.items[0])
+        items.push(block.items[0]);
+      if (items.length) excerpt.push({ ...block, items });
+      if (items.length < block.items.length) return { excerpt, clipped: true };
+    } else {
+      const fitsBlock =
+        block.kind === "code"
+          ? fits(block.text, block.text.split("\n").length)
+          : fits(inlineText(block.content));
+      if (!fitsBlock) {
+        // Always show something: an oversized first block is shown whole.
+        if (!excerpt.length) excerpt.push(block);
+        return { excerpt, clipped: blocks.length > 1 };
+      }
+      excerpt.push(block);
+    }
+  }
+  return { excerpt, clipped: false };
+}
+
+function reviewFindingsBlock(
+  findings: ReviewFindings,
+  key: string,
+  opened: Set<string>,
+) {
+  const block = group(
+    "div",
+    "review-findings",
+    textElement("p", "Reviewer の指摘", "meta"),
+  );
+  if (findings === null || "withheld" in findings) {
+    block.append(
+      textElement(
+        "p",
+        findings === null
+          ? "Reviewer の指摘は残っていません。"
+          : "安全に表示できると確かめられなかったため、指摘を隠しました。",
+        "meta",
+      ),
+    );
+    return block;
+  }
+
+  const { text, masked } = findings;
+  const blocks = parseModelMarkdown(text);
+  const { excerpt, clipped } = reviewFindingsExcerpt(blocks);
+  const render = (expanded: boolean) =>
+    (expanded ? blocks : excerpt).map(markdownBlock);
+  const content = group(
+    "div",
+    "goal-markdown model-content",
+    ...render(opened.has(key)),
+  );
+  block.append(content);
+  if (clipped) {
+    const label = (expanded: boolean) => (expanded ? "たたむ" : "続きを読む");
+    const toggle = action(
+      label(opened.has(key)),
+      `review-findings:${key}`,
+      () => {
+        const expanded = !opened.has(key);
+        if (expanded) opened.add(key);
+        else opened.delete(key);
+        toggle.setAttribute("aria-expanded", String(expanded));
+        toggle.textContent = label(expanded);
+        content.replaceChildren(...render(expanded));
+      },
+      "link",
+    );
+    content.id = `review-findings:${key}`;
+    toggle.setAttribute("aria-controls", content.id);
+    toggle.setAttribute("aria-expanded", String(opened.has(key)));
+    block.append(toggle);
+  }
+  if (masked)
+    block.append(
+      textElement(
+        "p",
+        "指摘に資格情報らしい文字列があり、伏せています。",
+        "meta caution",
+      ),
+    );
+  return block;
 }
 
 function facts(rows: readonly (readonly [string, string | Node])[]) {
@@ -3000,7 +3112,7 @@ function goalProgressHeader(goal: GoalDetail, human: PanelInboxItem[]) {
 function goalAttentionCard(
   label: string,
   subject: { ref: string; title: string; attempt?: TaskSummary["attempt"] },
-  message: string,
+  message: string | HTMLElement,
   ...controls: Node[]
 ) {
   return group(
@@ -3022,7 +3134,9 @@ function goalAttentionCard(
           ]
         : []),
     ),
-    textElement("p", message, "body-text"),
+    typeof message === "string"
+      ? textElement("p", message, "body-text")
+      : message,
     group("div", "actions", ...controls),
   );
 }
@@ -3601,9 +3715,10 @@ function failureCard(
   task: TaskDetail,
   command: string | undefined,
   retryActions: Node | undefined,
+  renderFindings: ReviewFindingsRenderer,
 ) {
   if (!task.failure) return [];
-  const { code, next } = task.failure;
+  const { code, next, reviewFindings } = task.failure;
   const { executorFailure } = task;
   const paths = executorFailure?.rejectedPaths ?? task.failure.rejectedPaths;
   const retry = command
@@ -3630,6 +3745,9 @@ function failureCard(
           ]
         : []),
       ...(next ? [textElement("p", next, "meta")] : []),
+      ...(reviewFindings !== undefined
+        ? [renderFindings(reviewFindings, `task:${task.id}:${task.retries}`)]
+        : []),
       ...(paths?.length
         ? [sectionTitle("拒否されたパス"), rejectedPaths(paths)]
         : []),
@@ -3732,6 +3850,7 @@ function taskDetail(
   command: string | undefined,
   retry: Node | undefined,
   hostCheckClear: Node | undefined,
+  renderFindings: ReviewFindingsRenderer,
 ) {
   const current = task.failure?.stage ?? task.stage;
   const showHostCheck =
@@ -3804,7 +3923,7 @@ function taskDetail(
         ]
       : []),
     ...(hostCheckClear ? [hostCheckClear] : []),
-    ...failureCard(task, command, retry),
+    ...failureCard(task, command, retry, renderFindings),
     group(
       "header",
       "card",
@@ -5914,7 +6033,7 @@ function draftButton(
 
 function consultation(
   channel: OperatorRequest,
-  problem: Problem,
+  problem: Problem | RetryFailureContext,
   status: HTMLElement,
   focus: () => void,
 ) {
@@ -5941,12 +6060,52 @@ function consultation(
 const retryNoteDrafts = new Map<string, string>();
 const retryNoteLimit = 2000;
 let retryNoteCounter = 0;
+let reviewChoiceCounter = 0;
+
+function reviewRetryDraft(findings: ReviewFindings) {
+  if (findings === null)
+    return {
+      reason: "指摘が残っていないため、下書きは空です。",
+    };
+  if ("withheld" in findings)
+    return { reason: "指摘を表示できないため、下書きには入れていません。" };
+  if (findings.masked)
+    return {
+      reason:
+        "指摘に資格情報らしい文字列があるため、下書きには入れていません。",
+    };
+  const text = findings.text
+    .toWellFormed()
+    // oxlint-disable-next-line eslint/no-control-regex -- Retry notes reject these controls.
+    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "")
+    .replace(
+      /[\p{Cf}\p{Zl}\p{Zp}\p{Co}\p{Default_Ignorable_Code_Point}]/gu,
+      "",
+    );
+  if (!text.trim())
+    return {
+      reason: "指摘から入力できる文字が残らなかったため、下書きは空です。",
+    };
+  const characters = Array.from(text);
+  if (characters.length <= retryNoteLimit) return { text };
+  const draft = characters.slice(0, retryNoteLimit).join("");
+  return {
+    text: draft.trim() ? draft : "",
+    reason: `長いため ${retryNoteLimit} 文字までを入れました。`,
+  };
+}
 
 type RetryProblem = Pick<
   Problem,
   "goalId" | "goalRef" | "taskId" | "title" | "expectedRetries"
 > &
   Pick<TaskDetail, "canRetry" | "retryBeyondLimit">;
+
+type RetryFailureContext = RetryProblem & {
+  kind: "task-failed";
+  code: string;
+  ref: Problem["ref"];
+};
 
 function canRetryProblem(problem: Problem | RetryProblem) {
   return (
@@ -5957,28 +6116,31 @@ function canRetryProblem(problem: Problem | RetryProblem) {
 
 export function problemActions(
   channel: OperatorRequest,
-  problem: Problem | RetryProblem,
+  problem: Problem | RetryProblem | RetryFailureContext,
   goalTitle: string | undefined,
   goalLink: GoalLink,
   focusConcierge: () => void,
   accepted: (receipt: "retried" | "cancelled") => void,
+  review?: { findings: ReviewFindings; output: HTMLElement },
 ) {
   const { goalId, goalRef, taskId, expectedRetries } = problem;
   const fullProblem = "kind" in problem ? problem : undefined;
   const key = taskId ?? goalId ?? "problem";
-  const area = group("div", "stack");
+  const draftKey = `${taskId}:${expectedRetries}`;
+  const area = group("div", review ? "stack review-actions-area" : "stack");
   const status = textElement("p", "", "meta decision-event");
   status.setAttribute("role", "status");
-  const buttons = group(
-    "div",
-    "actions",
-    ...(fullProblem
-      ? [
-          textElement("span", "", "spacer"),
-          consultation(channel, fullProblem, status, focusConcierge),
-        ]
-      : []),
-  );
+  const buttons = group("div", review ? "review-actions" : "actions");
+  const links = review
+    ? group("div", "actions review-links", review.output)
+    : buttons;
+  if (fullProblem) {
+    const consult = consultation(channel, fullProblem, status, focusConcierge);
+    if (review) consult.className = "link";
+    else links.append(textElement("span", "", "spacer"));
+    links.append(consult);
+  }
+  if (review) buttons.append(links);
   area.append(buttons, status);
 
   function confirm(
@@ -5989,6 +6151,7 @@ export function problemActions(
     send: (note?: string) => Promise<unknown>,
     receipt: "retried" | "cancelled",
     noteLabel = "指示を添えて再試行",
+    withFindings?: ReviewFindings | false,
   ) {
     status.textContent = "";
     buttons.hidden = true;
@@ -5998,9 +6161,40 @@ export function problemActions(
       msg.append(textElement("span", "取り消すと戻せません。", "danger-text"));
     const note =
       receipt === "retried" ? document.createElement("textarea") : undefined;
+    const draft =
+      note && withFindings !== false
+        ? retryNoteDrafts.get(draftKey)
+        : undefined;
+    const prefill =
+      draft === undefined &&
+      withFindings !== undefined &&
+      withFindings !== false
+        ? reviewRetryDraft(withFindings)
+        : undefined;
+    const draftReason =
+      draft !== undefined
+        ? "前に書いた指示を表示しています。"
+        : prefill?.reason;
+    const draftStatus = draftReason
+      ? textElement("p", draftReason, "meta review-prefill-status")
+      : undefined;
+    const prefillText = prefill?.text;
+    const modelDraftStatus = prefillText
+      ? textElement(
+          "p",
+          "Reviewer の指摘から作った下書きです。読んで直してから送ってください。",
+          "meta caution review-prefill-status",
+        )
+      : undefined;
     const counter = textElement("span", `0 / ${retryNoteLimit}`, "meta");
     const cancel = action("戻す", `back:${key}`, () => {
-      retryNoteDrafts.delete(key);
+      // An emptied textarea clears the saved draft so the findings prefill returns.
+      if (
+        note &&
+        (withFindings === undefined ||
+          (withFindings !== false && !note.value.trim()))
+      )
+        retryNoteDrafts.delete(draftKey);
       status.textContent = "";
       reset();
     });
@@ -6015,7 +6209,7 @@ export function problemActions(
         void send(note?.value.trim() ? note.value : undefined)
           .then(() => {
             delete area.dataset.operatorConfirming;
-            retryNoteDrafts.delete(key);
+            if (note) retryNoteDrafts.delete(draftKey);
             area.replaceChildren(problemReceipt(problem, receipt, goalLink));
             accepted(receipt);
           })
@@ -6034,8 +6228,10 @@ export function problemActions(
               note.focus();
               return;
             }
-            if (note?.value.trim()) retryNoteDrafts.set(key, note.value);
-            else retryNoteDrafts.delete(key);
+            if (note?.value.trim() && note.value !== prefillText)
+              retryNoteDrafts.set(draftKey, note.value);
+            else if (note && withFindings !== false)
+              retryNoteDrafts.delete(draftKey);
             reset();
             status.textContent =
               code === "stale-base"
@@ -6068,22 +6264,40 @@ export function problemActions(
               note,
             ),
             counter,
+            ...(draftStatus ? [draftStatus] : []),
+            ...(modelDraftStatus ? [modelDraftStatus] : []),
           ]
         : []),
       cancel,
       submit,
     );
+    labelGoalNextConfirmation(trigger, cancel, submit);
     if (note) {
       // The native maxLength counts UTF-16 units; count code points instead.
       const limit = retryNoteLimit;
-      note.rows = 3;
+      note.rows = prefillText
+        ? Math.min(12, Math.max(3, prefillText.split("\n").length))
+        : 3;
+      if (prefillText) note.className = "review-note-prefilled";
       counter.id = `retry-note-count-${++retryNoteCounter}`;
-      note.setAttribute("aria-describedby", counter.id);
+      if (draftStatus) draftStatus.id = `${counter.id}-draft`;
+      if (modelDraftStatus) modelDraftStatus.id = `${counter.id}-prefill`;
       const ref = trigger.closest<HTMLElement>(".goal-next")?.dataset.goalRef;
       const update = (composing = false) => {
         const characters = Array.from(note.value);
         if (!composing && characters.length > limit)
           note.value = characters.slice(0, limit).join("");
+        const descriptions = [counter.id];
+        if (draftStatus) {
+          draftStatus.hidden =
+            !prefillText && draft === undefined && Boolean(note.value);
+          if (!draftStatus.hidden) descriptions.push(draftStatus.id);
+        }
+        if (modelDraftStatus) {
+          modelDraftStatus.hidden = note.value !== prefillText;
+          if (!modelDraftStatus.hidden) descriptions.push(modelDraftStatus.id);
+        }
+        note.setAttribute("aria-describedby", descriptions.join(" "));
         counter.textContent = `${Math.min(characters.length, limit)} / ${limit}`;
         submit.textContent = note.value.trim() ? noteLabel : label;
         if (ref)
@@ -6123,13 +6337,9 @@ export function problemActions(
       note.addEventListener("paste", (event) => {
         insert(event, event.clipboardData?.getData("text/plain") ?? "");
       });
-      const draft = retryNoteDrafts.get(key);
-      if (draft !== undefined) {
-        note.value = draft;
-        update();
-      }
+      note.value = draft ?? prefillText ?? "";
+      update();
     }
-    labelGoalNextConfirmation(trigger, cancel, submit);
     strip.setAttribute("role", "group");
     strip.setAttribute("aria-label", "操作の確認");
     area.append(strip);
@@ -6181,9 +6391,10 @@ export function problemActions(
             discard.disabled = false;
           });
       },
-      "btn quiet",
+      review ? "link" : "btn quiet",
     );
-    buttons.prepend(discard);
+    if (review) links.append(discard);
+    else buttons.prepend(discard);
   }
   const canRetry = "canRetry" in problem && problem.canRetry;
   const offer =
@@ -6192,35 +6403,90 @@ export function problemActions(
       : undefined;
   if (taskId && typeof expectedRetries === "number" && (canRetry || offer)) {
     const overrideLabel = "上限を超えて再試行";
-    const retry = action(
-      offer ? overrideLabel : "やり直す",
-      `retry:${key}`,
-      () => {
-        if (buttons.hidden) return;
-        confirm(
-          offer
-            ? `「${problem.title}」は再試行の上限（${offer.limit} 回）に達しています。使った回数は ${offer.retries} 回です。上限を超えて 1 回だけやり直します（残り ${offer.overrideLimit - offer.overrides} 回）。人が上限を超えたことを監査に残します。指示を書くと次の試行に渡します。`
-            : `「${problem.title}」をやり直します（予算はリセット）。指示を書くと次の試行に渡します。`,
-          offer ? overrideLabel : "やり直しを確定",
-          retry,
-          false,
-          (note) =>
-            channel.request("task.retry", {
-              id: taskId,
-              expectedRetries,
-              ...(note !== undefined && { note }),
-              ...(offer && {
-                beyondLimit: true,
-                confirm: `retry-beyond-limit ${taskId} ${expectedRetries}`,
+    const retryButton = (
+      label: string,
+      focusKey: string,
+      classes: string,
+      withFindings?: ReviewFindings | false,
+    ) => {
+      const retry = action(
+        label,
+        focusKey,
+        () => {
+          if (buttons.hidden) return;
+          confirm(
+            offer
+              ? `「${problem.title}」は再試行の上限（${offer.limit} 回）に達しています。使った回数は ${offer.retries} 回です。上限を超えて 1 回だけやり直します（残り ${offer.overrideLimit - offer.overrides} 回）。人が上限を超えたことを監査に残します。指示を書くと次の試行に渡します。`
+              : `「${problem.title}」をやり直します（予算はリセット）。指示を書くと次の試行に渡します。`,
+            offer ? overrideLabel : "やり直しを確定",
+            retry,
+            false,
+            (note) =>
+              channel.request("task.retry", {
+                id: taskId,
+                expectedRetries,
+                ...(note !== undefined && { note }),
+                ...(offer && {
+                  beyondLimit: true,
+                  confirm: `retry-beyond-limit ${taskId} ${expectedRetries}`,
+                }),
               }),
-            }),
-          "retried",
-          offer ? overrideLabel : undefined,
-        );
-      },
-      offer ? "link" : "btn primary",
-    );
-    buttons.append(retry);
+            "retried",
+            offer ? overrideLabel : undefined,
+            withFindings,
+          );
+        },
+        classes,
+      );
+      return retry;
+    };
+    if (review) {
+      const choice = (button: HTMLElement, consequence: string) => {
+        const description = textElement("p", consequence, "meta");
+        description.id = `review-choice-${++reviewChoiceCounter}`;
+        button.setAttribute("aria-describedby", description.id);
+        return group("div", "review-choice", button, description);
+      };
+      const choices = group(
+        "div",
+        "review-choices",
+        choice(
+          retryButton(
+            offer ? overrideLabel : "指摘を添えて再試行",
+            `retry:${key}`,
+            "btn primary",
+            review.findings,
+          ),
+          (offer ? "上限を超えて 1 回だけやり直します。" : "") +
+            (review.findings &&
+            "text" in review.findings &&
+            !review.findings.masked
+              ? "指摘を下書きに入れます。直してから送ると、次の Executor、Reviewer、統合の承認に 1 回だけ届きます。"
+              : "自分で指示を書くと、次の試行に 1 回だけ届きます。"),
+        ),
+        ...(offer
+          ? []
+          : [
+              choice(
+                retryButton(
+                  "そのまま再試行",
+                  `retry-plain:${key}`,
+                  "btn secondary",
+                  false,
+                ),
+                "指摘は渡さず、同じ内容でもう一度試します。",
+              ),
+            ]),
+      );
+      buttons.prepend(choices);
+    } else
+      buttons.append(
+        retryButton(
+          offer ? overrideLabel : "やり直す",
+          `retry:${key}`,
+          offer ? "link" : "btn primary",
+        ),
+      );
   }
   return area;
 }
@@ -6259,6 +6525,7 @@ function problemCard(
   focusConcierge: () => void,
   accepted: (problem: Problem, receipt: "retried" | "cancelled") => void,
   watch: Watch,
+  renderFindings: ReviewFindingsRenderer,
 ) {
   const first = rows[0]!;
   const { goalId, taskId } = first;
@@ -6306,6 +6573,14 @@ function problemCard(
           : []),
         ...("rejectedPaths" in row && row.rejectedPaths?.length
           ? [rejectedPaths(row.rejectedPaths)]
+          : []),
+        ...(row.kind === "task-failed" && row.reviewFindings !== undefined
+          ? [
+              renderFindings(
+                row.reviewFindings,
+                `problem:${row.taskId}:${row.expectedRetries}`,
+              ),
+            ]
           : []),
       ),
     ),
@@ -6423,6 +6698,9 @@ export function createHostPanel(
   const inlineGoals = new Set<string>();
   const openedGoalGroups = new Set<string>();
   const goalDisclosures = new Set<string>();
+  const openedReviewFindings = new Set<string>();
+  const renderReviewFindings: ReviewFindingsRenderer = (findings, key) =>
+    reviewFindingsBlock(findings, key, openedReviewFindings);
   const goalDecisionDisclosures = new Map<string, GoalDecisionDisclosure>();
   const draftedPlans = new Set<string>();
   // Empty-decomposition drafts keep the button but keep showing their status.
@@ -6783,6 +7061,28 @@ export function createHostPanel(
     const cards: HTMLElement[] = [];
     const open = (id: string, label: string, key = "attention-task") =>
       action(label, `${key}:${id}`, () => openTask(id), "link");
+    const reviewCard = (
+      subject: Parameters<typeof goalAttentionCard>[1],
+      problem: RetryFailureContext & { taskId: string },
+      findings: ReviewFindings,
+    ) =>
+      goalAttentionCard(
+        failureReason("review-concern"),
+        subject,
+        renderReviewFindings(
+          findings,
+          `goal:${problem.taskId}:${subject.attempt?.current ?? problem.expectedRetries ?? 0}`,
+        ),
+        problemActions(
+          operator,
+          problem,
+          goal.title,
+          goalLink,
+          focusConcierge,
+          () => void refresh(),
+          { findings, output: open(problem.taskId, "出力") },
+        ),
+      );
     const watchFailure = (card: HTMLElement, taskId: string | null) => {
       if (!taskId) return;
       const failureItem = items.find(
@@ -6810,24 +7110,45 @@ export function createHostPanel(
       const retryable =
         rows.find(canRetryProblem) ?? rows.find((row) => "canRetry" in row);
       const context = retryable ?? problem;
-      const card = goalAttentionCard(
-        problemReason(rows),
-        {
-          ref: problem.taskRef ?? goal.ref,
-          title: task?.title ?? (problem.title || goal.title),
-          ...(task && { attempt: task.attempt }),
-        },
-        context.detail,
-        ...(problem.taskId ? [open(problem.taskId, "失敗の出力")] : []),
-        problemActions(
-          operator,
-          context,
-          goal.title,
-          goalLink,
-          focusConcierge,
-          () => void refresh(),
-        ),
-      );
+      const subject = {
+        ref: problem.taskRef ?? goal.ref,
+        title: task?.title ?? (problem.title || goal.title),
+        ...(task && { attempt: task.attempt }),
+      };
+      const next = goal.nextAction;
+      const currentFindings =
+        next?.kind === "failed" &&
+        next.code === "review-concern" &&
+        next.task?.id === context.taskId &&
+        (next.task.retry ?? next.task.retryBeyondLimit?.retries) ===
+          context.expectedRetries
+          ? next.task.reviewFindings
+          : undefined;
+      const card =
+        context.kind === "task-failed" &&
+        context.code === "review-concern" &&
+        context.taskId
+          ? reviewCard(
+              subject,
+              { ...context, kind: context.kind, taskId: context.taskId },
+              context.reviewFindings === undefined
+                ? (currentFindings ?? null)
+                : context.reviewFindings,
+            )
+          : goalAttentionCard(
+              problemReason(rows),
+              subject,
+              context.detail,
+              ...(problem.taskId ? [open(problem.taskId, "失敗の出力")] : []),
+              problemActions(
+                operator,
+                context,
+                goal.title,
+                goalLink,
+                focusConcierge,
+                () => void refresh(),
+              ),
+            );
       watchFailure(card, problem.taskId);
       cards.push(card);
     }
@@ -6838,6 +7159,27 @@ export function createHostPanel(
       const retry = failed?.task?.retry;
       const offer = failed?.task?.retryBeyondLimit;
       const expectedRetries = retry ?? offer?.retries;
+      if (failed?.code === "review-concern") {
+        const card = reviewCard(
+          task,
+          {
+            kind: "task-failed",
+            code: failed.code,
+            ref: task.ref,
+            taskId: task.id,
+            goalRef: goal.ref,
+            goalId: goal.id,
+            title: task.title,
+            canRetry: typeof retry === "number",
+            ...(expectedRetries !== undefined && { expectedRetries }),
+            ...(offer && { retryBeyondLimit: offer }),
+          },
+          failed.task?.reviewFindings ?? null,
+        );
+        watchFailure(card, task.id);
+        cards.push(card);
+        continue;
+      }
       const { text } = taskFlowState(task, undefined, false, false);
       cards.push(
         goalAttentionCard(
@@ -7556,6 +7898,7 @@ export function createHostPanel(
     leaveWorkplaceSettings();
     settings = undefined;
     settingsTrigger = undefined;
+    openedReviewFindings.clear();
     if (view.tab === "problems" && next.tab !== "problems")
       problemReceipts.clear();
     if (next.history) inbox?.cancelConfirmation(element("decisions"));
@@ -8199,6 +8542,7 @@ export function createHostPanel(
                 detail.hostCheckJob
                   ? hostCheckBlock(channel, detail.hostCheckJob, goalRefresh())
                   : undefined,
+                renderReviewFindings,
               ),
             detail,
           );
@@ -8255,6 +8599,7 @@ export function createHostPanel(
                         void refresh();
                       },
                       watch,
+                      renderReviewFindings,
                     ),
                   )
                 : receipts.length

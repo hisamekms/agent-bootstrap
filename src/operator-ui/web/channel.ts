@@ -1,5 +1,6 @@
 import {
   isProposal,
+  validReviewFindings,
   validRetryOffers,
   type Methods,
   type Push,
@@ -92,7 +93,8 @@ export class WorkplaceChannel {
         resolve(value) {
           if (
             (method === "proposal.get" && !isProposal(value)) ||
-            !validRetryOffers(method, value)
+            !validRetryOffers(method, value) ||
+            !validReviewFindings(method, value)
           )
             reject(new Error("invalid-response"));
           else resolve(value);

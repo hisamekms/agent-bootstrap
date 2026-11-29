@@ -1482,7 +1482,10 @@ test("terminal hub maintains bounded filtered replay and ends the stream indepen
   ]);
 });
 
-function readFixture(store: ReturnType<typeof orchestratorFixture>["store"]) {
+function readFixture(
+  store: ReturnType<typeof orchestratorFixture>["store"],
+  failedTitle = "Failed Task",
+) {
   const host = { kind: "host" } as const;
   const approve = ({ id, digest }: { id: string; digest: string }) =>
     store.decide(id, {
@@ -1512,7 +1515,7 @@ function readFixture(store: ReturnType<typeof orchestratorFixture>["store"]) {
     assert.equal(result.status, "registered");
     return result.taskId;
   };
-  const failed = task("Failed Task");
+  const failed = task(failedTitle);
   const reviewed = task("Reviewed Task");
   const registered = task("Registered Task");
   assert.ok(store.claimTask(failed));
@@ -1838,6 +1841,176 @@ test("problems drop early path violations after success and disappear when the G
   assert.partialDeepStrictEqual(taskProblems(true), [
     { kind: "path-violation", rejectedPaths: latestPaths, canRetry: false },
   ]);
+});
+
+test("operator API keeps default problem.list scans scoped to replies with findings text", async (t) => {
+  const { state, options, path } = socketFixture();
+  using fixture = state;
+  const title = "Check sk-ant-" + "a".repeat(32);
+  const { failed } = readFixture(fixture.store, title);
+  const api = await listenOperatorApi(options).catch((error: unknown) => {
+    if (
+      typeof error === "object" &&
+      error &&
+      "code" in error &&
+      error.code === "EPERM"
+    ) {
+      t.skip("local sockets are unavailable");
+      return null;
+    }
+    throw error;
+  });
+  if (!api) return;
+  try {
+    const client = await operatorClient(path, "");
+    try {
+      const { result } = await client.request("problem.list");
+      assert.partialDeepStrictEqual(result, [{ taskId: failed, title }]);
+      assert.ok(
+        result.every((row: object) => !Object.hasOwn(row, "reviewFindings")),
+      );
+    } finally {
+      client.socket.destroy();
+    }
+  } finally {
+    await api.close();
+  }
+});
+
+test("operator API withholds findings without failing problem.list on an unrelated built-in match", async (t) => {
+  const { state, options, path } = socketFixture();
+  using fixture = state;
+  const { store } = fixture;
+  const title = "Check sk-ant-" + "a".repeat(32);
+  const { failed, reviewed, startReview } = readFixture(store, title);
+  store.finishExecution(startReview(reviewed), "failed", {
+    code: "review-concern",
+    rawAnswer: "Check the update order.",
+  });
+  store.failTask(reviewed, "review-concern");
+  const api = await listenOperatorApi(options).catch((error: unknown) => {
+    if (
+      typeof error === "object" &&
+      error &&
+      "code" in error &&
+      error.code === "EPERM"
+    ) {
+      t.skip("local sockets are unavailable");
+      return null;
+    }
+    throw error;
+  });
+  if (!api) return;
+  try {
+    const client = await operatorClient(path, "");
+    try {
+      const { result } = await client.request("problem.list");
+      type Row = { taskId: string; title: string; reviewFindings?: unknown };
+      const rows = result as Row[];
+      assert.ok(
+        rows.some((row) => row.taskId === failed && row.title === title),
+      );
+      assert.deepEqual(
+        rows.find((row) => row.taskId === reviewed)?.reviewFindings,
+        { withheld: true },
+      );
+    } finally {
+      client.socket.destroy();
+    }
+  } finally {
+    await api.close();
+  }
+});
+
+test("operator API withholds findings that fail the complete response scan", async (t) => {
+  const { state, options, path } = socketFixture();
+  using fixture = state;
+  const { store } = fixture;
+  const { goalId, failed, reviewed, startReview } = readFixture(store);
+  const failReview = (taskId: string, rawAnswer: string) => {
+    store.finishExecution(startReview(taskId), "failed", {
+      code: "review-concern",
+      rawAnswer,
+    });
+    store.failTask(taskId, "review-concern");
+  };
+  await store.retryTask(failed, 0);
+  failReview(reviewed, "Check the update order.");
+  let rejectFindings = false;
+  const api = await listenOperatorApi({
+    ...options,
+    async scan(...sources) {
+      if (
+        rejectFindings &&
+        sources.some((source) =>
+          String(source).includes('"reviewFindings":{"text":'),
+        )
+      )
+        throw new Error("fixture rejects findings in the full reply");
+    },
+  }).catch((error: unknown) => {
+    if (
+      typeof error === "object" &&
+      error &&
+      "code" in error &&
+      error.code === "EPERM"
+    ) {
+      t.skip("local sockets are unavailable");
+      return null;
+    }
+    throw error;
+  });
+  if (!api) return;
+  try {
+    const client = await operatorClient(path, "");
+    try {
+      for (const expected of [
+        { text: "Check the update order.", masked: false },
+        { withheld: true },
+      ]) {
+        rejectFindings = "withheld" in expected;
+        const goal = await client.request("goal.get", { id: goalId });
+        assert.deepEqual(goal.result.nextAction.task.reviewFindings, expected);
+        const task = await client.request("task.get", { id: reviewed });
+        assert.deepEqual(task.result.failure.reviewFindings, expected);
+        const problems = await client.request("problem.list");
+        assert.partialDeepStrictEqual(problems.result, [
+          { kind: "task-failed", taskId: reviewed, reviewFindings: expected },
+        ]);
+      }
+    } finally {
+      client.socket.destroy();
+    }
+  } finally {
+    await api.close();
+  }
+
+  await store.retryTask(reviewed, 0);
+  assert.ok(store.claimTask(failed));
+  assert.ok(store.claimTask(reviewed));
+  failReview(failed, JSON.stringify({ accessToken: "fixture-access" }));
+  failReview(
+    reviewed,
+    JSON.stringify({
+      refreshToken: "fixture-refresh",
+      expiresAt: "fixture-expiry",
+    }),
+  );
+  const defaults = await listenOperatorApi(options);
+  try {
+    const client = await operatorClient(path, "");
+    try {
+      const { result } = await client.request("problem.list");
+      assert.deepEqual(
+        result.map((row: { reviewFindings: unknown }) => row.reviewFindings),
+        [{ withheld: true }, { withheld: true }],
+      );
+    } finally {
+      client.socket.destroy();
+    }
+  } finally {
+    await defaults.close();
+  }
 });
 
 test(

@@ -7,6 +7,10 @@ import { test } from "node:test";
 import { VERIFICATION_NOTE_LIMIT_BYTES } from "../src/integration-journal.ts";
 import { createCredentialScanner } from "../src/local-orchestrator/credential-scan.ts";
 import {
+  readOperatorGoal,
+  readOperatorGoalList,
+} from "../src/local-orchestrator/operator-api.ts";
+import {
   goalBranch,
   type GoalContent,
 } from "../src/local-orchestrator/model.ts";
@@ -14,6 +18,7 @@ import {
   MAX_TASK_RETRIES,
   MAX_TASK_RETRY_OVERRIDES,
 } from "../src/local-orchestrator/store.ts";
+import { rawAnswerLimit } from "../src/local-orchestrator/reviewer-answer.ts";
 import {
   operatorGoal,
   operatorGoalList,
@@ -24,6 +29,7 @@ import {
   readOperatorProblems,
   readOperatorTask,
   readTaskVerificationNote,
+  screenReviewFindings,
 } from "../src/local-orchestrator/operator-read.ts";
 import { taskJournal } from "../src/local-orchestrator/tasks.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
@@ -202,6 +208,228 @@ function setup(
   };
   return { approve, goalId, task };
 }
+
+test("Workplace reads scope Reviewer findings to the current failed attempt", async (t) => {
+  using state = orchestratorFixture("lo-review-findings-");
+  const { store, root } = state;
+  const { goalId, task } = setup(store);
+  const id = task("Failed Task");
+  const credential = "sk-ant-" + "a".repeat(32);
+  const finish = (
+    actor: "Reviewer" | "Executor",
+    code: string,
+    rawAnswer: unknown,
+  ) => {
+    const { id: executionId } = store.createExecution({
+      actor,
+      mode: actor === "Reviewer" ? "review" : "task",
+      requestedBy: host,
+      taskId: id,
+    });
+    store.startExecution(executionId);
+    store.finishExecution(executionId, "failed", { code, rawAnswer });
+  };
+  const reads = async (scan?: Parameters<typeof readOperatorTask>[3]) => {
+    const [goal, task, problems] = await Promise.all([
+      readOperatorGoal(store, root, goalId, scan && { target: root, scan }),
+      readOperatorTask(store, root, id, scan),
+      readOperatorProblems(store, root, true, scan),
+    ]);
+    const failed = goal?.nextAction;
+    const problem = problems.find((item) => item.kind === "task-failed");
+    const taskAction = failed?.kind === "failed" ? failed.task : null;
+    const slots = [taskAction, task?.failure, problem];
+    assert.doesNotMatch(
+      JSON.stringify({ goal, task, problems }),
+      new RegExp(`rawAnswer|${credential}`),
+    );
+    return slots;
+  };
+  const expectFindings = async (
+    expected: Awaited<ReturnType<typeof screenReviewFindings>>,
+    scan?: Parameters<typeof readOperatorTask>[3],
+  ) => {
+    for (const slot of await reads(scan)) {
+      assert.ok(slot && "reviewFindings" in slot);
+      assert.deepEqual(slot.reviewFindings, expected);
+    }
+  };
+
+  assert.ok(store.claimTask(id));
+  finish("Reviewer", "review-concern", `1. 調べる\r\n\t${credential} \x1b`);
+  store.failTask(id, "review-concern");
+  await expectFindings({
+    text: "1. 調べる\n    ［伏せ字］ \\u001b",
+    masked: true,
+  });
+  const scan = async (...sources: readonly (string | Uint8Array)[]) => {
+    if (sources.some((source) => String(source).includes("調べる")))
+      throw new Error("fixture scanner failure");
+  };
+  await expectFindings({ withheld: true }, scan);
+  assert.doesNotMatch(
+    JSON.stringify(await readOperatorGoalList(store, root)),
+    /reviewFindings/,
+  );
+
+  const inboxRows = store.inboxRows.bind(store);
+  const stale = t.mock.method(
+    store,
+    "inboxRows",
+    (...args: Parameters<typeof inboxRows>) =>
+      inboxRows(...args).map((row) =>
+        row.taskId === id && row.kind === "task-failed"
+          ? { ...row, retries: row.retries + 1 }
+          : row,
+      ),
+  );
+  const [staleProblem] = await readOperatorProblems(store, root);
+  assert.partialDeepStrictEqual(staleProblem, {
+    taskId: id,
+    expectedRetries: 1,
+    canRetry: true,
+  });
+  assert.equal(Object.hasOwn(staleProblem!, "reviewFindings"), false);
+  stale.mock.restore();
+
+  const failingRead = t.mock.method(store, "latestReviewConcernAnswer", () => {
+    throw new Error("fixture read failure");
+  });
+  await expectFindings({ withheld: true });
+  failingRead.mock.restore();
+
+  await store.retryTask(id, 0);
+  const [resolved] = await readOperatorProblems(store, root, true);
+  assert.equal(resolved?.kind, "task-failed");
+  assert.equal(Object.hasOwn(resolved!, "reviewFindings"), false);
+
+  assert.ok(store.claimTask(id));
+  finish(
+    "Executor",
+    "review-concern",
+    "Wrong actor and newer than the Reviewer",
+  );
+  store.failTask(id, "review-concern");
+  await expectFindings(null);
+
+  await store.retryTask(id, 1);
+  assert.ok(store.claimTask(id));
+  finish("Reviewer", "verification-failed", "Wrong code");
+  store.failTask(id, "verification-failed");
+  for (const slot of await reads())
+    assert.ok(slot && !Object.hasOwn(slot, "reviewFindings"));
+});
+
+test("Reviewer findings display JSON notes and still screen the envelope", async () => {
+  const notes = "1. Check the output.\r\n\tAdd a test.";
+  const envelope = JSON.stringify({ review: "invalid", notes });
+  for (const answer of [
+    envelope,
+    "```\n" + envelope + "\n```",
+    " ```json\r\n" + envelope + "\r\n```\n",
+  ]) {
+    assert.deepEqual(await screenReviewFindings(answer), {
+      text: "1. Check the output.\n    Add a test.",
+      masked: false,
+    });
+  }
+  for (const answer of [
+    '{"notes":"unfinished"',
+    '{"notes":""}',
+    '[{"notes":"inside an array"}]',
+  ]) {
+    assert.deepEqual(await screenReviewFindings(answer), {
+      text: answer,
+      masked: false,
+    });
+  }
+  const credential = "sk-ant-" + "a".repeat(32);
+  for (const text of [notes, credential]) {
+    assert.deepEqual(
+      await screenReviewFindings(
+        JSON.stringify({ review: credential, notes: text }),
+      ),
+      { withheld: true },
+    );
+  }
+});
+
+test("Reviewer findings withhold raw-only matches and tokens cut at the capture limit", async () => {
+  const raw = "check\r\n\tnext";
+  for (const answer of [raw, JSON.stringify({ notes: raw })]) {
+    assert.deepEqual(
+      await screenReviewFindings(answer, async (...sources) => {
+        if (sources.some((source) => String(source) === raw))
+          throw new Error("fixture raw-only match");
+      }),
+      { withheld: true },
+    );
+  }
+  using state = orchestratorFixture("lo-review-raw-scan-");
+  const scan = createCredentialScanner(
+    { leakPatterns: ["(?<=\\t)fixture-tab-only"] },
+    state.root,
+    () => {},
+  );
+  const credential = "sk-ant-" + "a".repeat(32);
+  assert.deepEqual(
+    await screenReviewFindings(`Check ${credential}\n\tfixture-tab-only`, scan),
+    { withheld: true },
+  );
+  const end = " sk-ant-ab";
+  assert.deepEqual(
+    await screenReviewFindings("x".repeat(rawAnswerLimit - end.length) + end),
+    { withheld: true },
+  );
+  assert.deepEqual(await screenReviewFindings("short" + end), {
+    text: "short" + end,
+    masked: false,
+  });
+  assert.deepEqual(await screenReviewFindings("\x1b".repeat(rawAnswerLimit)), {
+    withheld: true,
+  });
+});
+
+test("Reviewer findings normalize and fail closed when masking or rechecking fails", async () => {
+  using state = orchestratorFixture("lo-review-screen-");
+  const scan = createCredentialScanner(
+    { leakPatterns: ["fixture-private-value"] },
+    state.root,
+    () => {},
+  );
+  assert.deepEqual(await screenReviewFindings("先\r\n\t次\ud800"), {
+    text: "先\n    次�",
+    masked: false,
+  });
+  assert.deepEqual(await screenReviewFindings(`Bearer ${"b".repeat(32)}`), {
+    withheld: true,
+  });
+  assert.deepEqual(
+    await screenReviewFindings("Check fixture-private-value here.", scan),
+    { text: "Check ［伏せ字］ here.", masked: true },
+  );
+  assert.deepEqual(
+    await screenReviewFindings("Check fixture-private-value here.", scan),
+    { text: "Check ［伏せ字］ here.", masked: true },
+  );
+  assert.equal(
+    readdirSync(state.root).filter((name) =>
+      name.startsWith("credential-leak-"),
+    ).length,
+    1,
+  );
+  assert.deepEqual(
+    await screenReviewFindings("fixture-private-value ".repeat(33), scan),
+    { withheld: true },
+  );
+  assert.deepEqual(
+    await screenReviewFindings("line\x1b", async (...sources) => {
+      if (sources.some((source) => String(source).includes("\\u001b")))
+        throw new Error("fixture scanner failure");
+    }),
+    { withheld: true },
+  );
+});
 
 test("Goal and Task details distinguish an explicit default from a superseded proposal", () => {
   using state = orchestratorFixture("lo-read-");

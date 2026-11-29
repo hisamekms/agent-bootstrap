@@ -924,6 +924,11 @@ pre,
 .retry-note textarea {
   resize: vertical;
 }
+.retry-note .review-note-prefilled {
+  field-sizing: content;
+  min-block-size: calc(3lh + var(--goal-12));
+  max-block-size: calc(12lh + var(--goal-12));
+}
 .policy-categories {
   display: flex;
   flex-wrap: wrap;
@@ -987,7 +992,7 @@ pre,
 #goal-content:has(.goal-detail) {
   max-width: 1240px;
 }
-.goal-detail {
+:root {
   --goal-4: 4px;
   --goal-8: 8px;
   --goal-12: 12px;
@@ -995,6 +1000,8 @@ pre,
   --goal-24: 24px;
   --goal-32: 32px;
   --goal-48: 48px;
+}
+.goal-detail {
   --goal-meta: var(--text-2);
   display: flex;
   flex-direction: column;
@@ -1252,6 +1259,61 @@ pre,
   border: 0;
   overflow-wrap: normal;
 }
+.review-findings,
+.review-actions,
+.review-choice {
+  display: flex;
+  flex-direction: column;
+  gap: var(--goal-4);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.review-findings {
+  align-items: flex-start;
+}
+.review-findings > .goal-markdown {
+  align-self: stretch;
+}
+.review-findings > .meta,
+.review-choice > .meta,
+.review-prefill-status {
+  margin: 0;
+}
+.review-findings > .meta.caution,
+.review-prefill-status.caution {
+  color: var(--caution);
+}
+.review-actions-area {
+  flex: 1 1 100%;
+  gap: var(--goal-8);
+  min-width: 0;
+}
+.review-actions {
+  gap: var(--goal-12);
+}
+.review-choice {
+  align-items: flex-start;
+  flex: 1 1 180px;
+}
+.review-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--goal-12);
+}
+.review-links {
+  gap: var(--goal-8) var(--goal-16);
+}
+.goal-main .review-choice > .btn.secondary {
+  padding-inline: var(--goal-12);
+  border-color: var(--line);
+  background: var(--raised);
+}
+.goal-main .review-choice > .btn.secondary:hover {
+  background: var(--hover);
+}
+.review-prefill-status {
+  flex-basis: 100%;
+}
 .goal-checklist {
   display: grid;
   gap: var(--goal-4);
@@ -1280,7 +1342,8 @@ pre,
   gap: var(--goal-8);
 }
 .attention-card h3 {
-  flex: 1;
+  /* Wrap the title onto its own line before it narrows to a few characters. */
+  flex: 1 1 12em;
   min-width: 0;
   margin: 0;
   color: var(--text);
