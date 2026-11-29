@@ -2279,6 +2279,26 @@ test(
             /\/review\/candidate\.diff and \/review\/candidate\.message/,
           );
           assert.match(instructions!, /Do not edit anything/);
+          assert.match(
+            instructions!,
+            /Check every modified or deleted pre-existing test in the diff/,
+          );
+          assert.match(
+            instructions!,
+            /deleted files or cases, added skip\/only\/todo, raised timeouts, loosened expected values, limits or tolerances, removed or weakened assertions, and fixture changes that avoid a failure/,
+          );
+          assert.match(
+            instructions!,
+            /test-runner configuration, test scripts.*package\.json.*bunfig\.toml, include\/exclude\/ignore patterns, coverage thresholds, CI test steps, and snapshot updates/,
+          );
+          assert.match(
+            instructions!,
+            /A test moved unchanged to another path is not a weakening\./,
+          );
+          assert.match(
+            instructions!,
+            /For each weakening, decide whether the Task's stated goal requires it\. If the goal does not clearly require it, return revise with notes naming the affected test or setting and explaining the weakening\./,
+          );
           assert.doesNotMatch(
             plan.command.argv[4]!,
             /\/workspace|commit message|review-notes|\/tmp\/agent-bootstrap/,
@@ -2303,6 +2323,14 @@ test(
               (file) => file.path === "candidate.diff",
             ),
           );
+          const hint = plan.sandbox.readOnlyFiles?.find(
+            ({ path }) => path === "candidate.tests.json",
+          );
+          assert.ok(hint);
+          assert.deepEqual(JSON.parse(Buffer.from(hint.bytes).toString()), {
+            paths: [],
+            omitted: 0,
+          });
           return {
             id: id!,
             outcome: "ok",
@@ -2482,6 +2510,164 @@ test(
     );
   },
 );
+
+for (const bound of ["count", "bytes"] as const) {
+  test(
+    `Task review prioritizes changed tests within the ${bound} limit`,
+    gitTestOptions,
+    async () => {
+      using state = orchestratorFixture("lo-test-review-");
+      const { root, store } = state;
+      const repoRoot = join(root, "source");
+      mkdirSync(join(repoRoot, "docs", "9", "test"), { recursive: true });
+      const git = (args: string[]) =>
+        String(command("/usr/bin/git", repoRoot, args, "utf8")).trim();
+      git(["init", "--template=", "--initial-branch=main"]);
+      const removed = "docs/9/test/removed.ts";
+      const unchanged = "docs/9/test/unchanged.ts";
+      const modified = "docs/9/limits.test.ts";
+      for (const path of [removed, unchanged, modified])
+        writeFileSync(join(repoRoot, path), "before\n");
+      git(["add", "."]);
+      git(["commit", "-m", "initial"]);
+
+      const env = configEnv(root);
+      addProject(repoRoot, undefined, env);
+      const target = await resolveTarget(repoRoot, root, env);
+      await prepareTargetDirectory(target.bootstrapRoot, target.directory, env);
+      const taskId = task(store, goal(store));
+      const longPaths = Array.from(
+        { length: 10 },
+        (_, i) => `docs/0/tests/${i}${"é".repeat(107)}.ts`,
+      );
+      const shortPath = "docs/1/later.snap";
+      const matcherPaths = [
+        "docs/0/.github/workflows/verify.yml",
+        "docs/0/__snapshots__/greeting.txt",
+        "docs/0/__tests__/added.ts",
+        "docs/0/bunfig.toml",
+        "docs/0/conftest.py",
+        "docs/0/e2e/login.rb",
+        "docs/0/greeting.snap",
+        "docs/0/greeting.spec.ts",
+        "docs/0/greeting_spec.rb",
+        "docs/0/greeting_test.go",
+        "docs/0/jest.config.cjs",
+        "docs/0/package.json",
+        "docs/0/playwright.config.ts",
+        "docs/0/pytest.ini",
+        "docs/0/spec/greeting.rb",
+        "docs/0/specs/greeting.rb",
+        "docs/0/test_greeting.py",
+        "docs/0/testdata/greeting.txt",
+        "docs/0/tests/greeting.rb",
+        "docs/0/vitest.config.mts",
+        "docs/0/.coveragerc",
+        "docs/0/.github/workflows/nested/ci.yml",
+        "docs/0/.nycrc.json",
+        "docs/0/codecov.yml",
+        "docs/0/pyproject.toml",
+        "docs/0/setup.cfg",
+        "docs/0/tox.ini",
+        "docs/0/vitest.workspace.ts",
+      ].sort();
+      const countPaths = [
+        ...matcherPaths,
+        ...Array.from(
+          { length: 35 },
+          (_, i) => `docs/2/${String(i).padStart(2, "0")}.spec.ts`,
+        ),
+      ];
+      const additions =
+        bound === "count" ? countPaths : [...longPaths, shortPath];
+      const included =
+        bound === "count"
+          ? countPaths.slice(0, 30)
+          : [...longPaths.slice(0, 7), shortPath];
+      const expected = [
+        { path: modified, change: "modified" },
+        { path: removed, change: "deleted" },
+        ...included.map((path) => ({ path, change: "added" })),
+      ];
+      const files = [
+        ...additions,
+        modified,
+        unchanged,
+        "docs/manual.md",
+        "docs/0/specification/manual.rb",
+        "docs/0/test_manual.md",
+        "docs/0/manual.snap.md",
+        "docs/0/.github/workflows.md",
+      ];
+      const parents = new Set(
+        files.flatMap((path) => {
+          const parts = path.split("/");
+          return parts.slice(1).map((_, i) => parts.slice(0, i + 1).join("/"));
+        }),
+      );
+      const archive = writeWorkspaceTar([
+        ...Array.from(parents, (path) => ({
+          path,
+          type: "directory" as const,
+          mode: 0o755,
+          linkname: "",
+          data: Buffer.alloc(0),
+        })),
+        ...files.map((path) => ({
+          path,
+          type: "file" as const,
+          mode: 0o644,
+          linkname: "",
+          data: Buffer.from(path === unchanged ? "before\n" : "after\n"),
+        })),
+      ]);
+      const executor = createTaskExecutor({
+        repoRoot,
+        directory: target.directory,
+        store,
+        snapshotCommit: git(["rev-parse", "HEAD"]),
+        worker: () => harness,
+        reviewer: harness,
+        host: {
+          async runWorker(_plan, id) {
+            return {
+              id: id!,
+              outcome: "ok",
+              artifacts: { files: [], tree: archive },
+            };
+          },
+          async runVerification() {
+            throw new Error("Unexpected verification");
+          },
+          async runReviewer(plan, id) {
+            const hint = plan.sandbox.readOnlyFiles?.find(
+              ({ path }) => path === "candidate.tests.json",
+            );
+            assert.ok(hint);
+            assert.ok(hint.bytes.byteLength <= 2048);
+            assert.deepEqual(JSON.parse(Buffer.from(hint.bytes).toString()), {
+              paths: expected,
+              omitted: additions.length - included.length,
+            });
+            return {
+              id: id!,
+              outcome: "ok",
+              response: Buffer.from(
+                JSON.stringify({ result: '{"review":"pass"}' }),
+              ),
+            };
+          },
+        },
+      });
+      await runner(store, executor).drain();
+      assert.equal(
+        store.getTask(taskId)?.status,
+        "awaiting-integration",
+        JSON.stringify(failure(store, taskId)),
+      );
+    },
+  );
+}
 
 test(
   "strict review concerns retain raw answers and operator retries start fresh journals",
@@ -5980,7 +6166,7 @@ test(
 );
 
 test(
-  "credential text in candidate content, commit messages, or review answers fails the Task",
+  "credential scan rejections in candidate content, commit messages, review answers, or review hints fail the Task",
   gitTestOptions,
   async () => {
     using state = orchestratorFixture("lo-tasks-");
@@ -6001,12 +6187,18 @@ test(
     const scratch = join(root, "scratch");
     mkdirSync(join(scratch, "docs"), { recursive: true });
     const secret = "sk-ant-6XX4TbRwxwZyOuIuFZzWa5vP6KJ";
-    for (const input of ["file", "message", "review"] as const) {
+    const hintPath = "docs/file_test.go";
+    for (const input of ["file", "message", "review", "hint"] as const) {
       const notes: string[] = [];
       let reviews = 0;
-      const scan = createCredentialScanner({}, root, (note) =>
+      const credentialScan = createCredentialScanner({}, root, (note) =>
         notes.push(note),
       );
+      const scan: typeof credentialScan = (...sources) =>
+        // Isolate the scan of the hint path from candidate-tree and diff scans.
+        input === "hint" && sources.length === 1 && sources[0] === hintPath
+          ? credentialScan(secret)
+          : credentialScan(...sources);
       const executor = createTaskExecutor({
         store,
         repoRoot,
@@ -6020,6 +6212,8 @@ test(
               join(scratch, "docs", "file"),
               input === "file" ? secret : "after\n",
             );
+            if (input === "hint")
+              writeFileSync(join(scratch, hintPath), "test\n");
             return {
               id: id!,
               outcome: "ok",

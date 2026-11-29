@@ -44,9 +44,30 @@ that reaches review uses an automatic Reviewer run. Planners may mention
 review in acceptance criteria and can create Executor or Researcher Tasks.
 
 The Reviewer gets the Task fields as data and reads the candidate diff
-and message in `/review/`. Its prompt ends with the JSON answer contract
-and asks for at most 1500 characters of revision notes. The host accepts
-Claude result text enclosed in a single plain or JSON Markdown fence.
+and message in `/review/`. It checks every modified or deleted pre-existing
+test for changes such as removed cases, added skips, raised timeouts,
+loosened limits, weakened assertions, and fixtures that avoid failures.
+It also checks test scripts, runner configuration (including timeouts and
+include, exclude, and ignore patterns), coverage thresholds, CI test steps,
+and snapshot updates. An unchanged test move preserves the test itself.
+If the Task's stated goal does not clearly require a weakening, the Reviewer
+returns `revise` with notes naming the affected test or setting.
+The host derives `/review/candidate.tests.json` from the pinned candidate's
+changed paths. It matches files under `test/`, `tests/`, `spec/`, `specs/`,
+`__tests__/`, `__snapshots__/`, `e2e/`, and `testdata/`, and filenames
+matching `test_*.py`, `*_test.*`, `*_spec.*`, `*.test.*`, `*.spec.*`,
+`*.snap`, or `conftest.py`. It also matches `bunfig.toml`, `package.json`,
+`pytest.ini`, `pyproject.toml`, `setup.cfg`, `tox.ini`, `.coveragerc`,
+`.nycrc*`, `codecov.yml`, `vitest.workspace.*`, Vitest, Jest, and Playwright
+`*.config.*` files, and files under `.github/workflows/`. The hint lists up to 32 entries in 2
+KiB and counts matching paths omitted to fit those bounds. Each entry
+contains a path and a Git-derived change kind (`added`, `modified`, or
+`deleted`). Modified and deleted entries come before additions. The
+Codex Reviewer returns `oversized` for a hint over 2 KiB.
+The Reviewer checks the full diff for weakening. Its prompt ends with
+the JSON answer contract and asks for at most 1500 characters of revision
+notes. The host accepts Claude result text enclosed in a single plain or
+JSON Markdown fence.
 Prose around the verdict yields a concern. The shared byte limit for
 review notes still applies. Review concerns and unparseable agent approval
 verdicts retain the first 4 KiB of available raw answer text on a UTF-8
