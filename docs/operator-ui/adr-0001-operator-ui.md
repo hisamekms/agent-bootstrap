@@ -26,16 +26,17 @@ dagq-lite, which builds it from the findings recorded here.
 
 ## Decisions
 
-### D1. One workplace: the Concierge beside a host panel
+### D1. One workplace for the host panel and Concierge
 
 One window holds two regions:
 
-- **Conversation.** The interactive Concierge session, unchanged. It is
-  an embedded terminal attached to the same `msb exec -t` PTY the
-  launcher uses today.
-- **Host panel.** Pending decisions, running and failed work, Goal
-  progress, diffs, and the next action for each item. The host renders
-  it from its own state. Model text never renders here unescaped.
+- **Host panel.** The main work area opens on the Goal list and shows
+  pending decisions, running and failed work, Goal progress, diffs,
+  and available actions. The host renders it from its own state.
+  Model text never renders here unescaped.
+- **Conversation.** The interactive Concierge session is in a collapsible
+  drawer on the right. Its embedded terminal attaches to the
+  `msb exec -t` PTY used by the launcher.
 
 The operator answers gates in the host panel and talks to the Concierge
 in the conversation. Nothing requires a second terminal. The TTY CLI

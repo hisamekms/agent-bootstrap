@@ -195,7 +195,7 @@ test("mixed aliases for a dependency are rejected without quarantining the write
   });
 });
 
-test("automatic decomposition gives the operator a turn only when retry is available", async () => {
+test("automatic decomposition gives the operator a turn when retry is available", async () => {
   using state = orchestratorFixture("refs-decomposition-");
   const { store, root } = state;
   const id = goal(store);
@@ -255,14 +255,41 @@ test("automatic decomposition gives the operator a turn only when retry is avail
     assertAction("human", "retry-decomposition");
     await retry();
   }
+});
+
+test("successful automatic decomposition with all proposed Tasks rejected becomes the operator's turn", () => {
+  using state = orchestratorFixture("refs-decomposition-empty-");
+  const { store, root } = state;
+  const id = goal(store);
+  const source = { store, target: root };
   const executionId = store.enqueueGoalDecomposition(id);
   assert.ok(executionId);
   store.startExecution(executionId);
+  const pending = store.proposeTask(
+    { ...taskContent, goalId: id, paths: ["outside"] },
+    operator,
+  );
+  assert.equal(pending.status, "pending");
   store.finishExecution(executionId, "succeeded");
   assert.deepEqual(operatorGoal(store, id)?.nextAction, {
-    kind: "waiting-for-work",
+    kind: "approvals",
+    count: 1,
   });
-  assert.equal(operatorActivity(source).yourTurn, 0);
+  store.decide(pending.id, {
+    digest: pending.digest,
+    decision: "reject",
+    answerer: { kind: "human" },
+  });
+  for (const goal of [operatorGoalList(store)[0], operatorGoal(store, id)]) {
+    assert.equal(goal?.decomposition?.status, "succeeded");
+    assert.equal(goal?.progress.total, 0);
+    assert.deepEqual(goal?.turn, {
+      owner: "human",
+      reason: { kind: "empty-decomposition" },
+    });
+    assert.deepEqual(goal?.nextAction, { kind: "empty-decomposition" });
+  }
+  assert.equal(operatorActivity(source).yourTurn, 1);
 });
 
 test("activity lists parallel executions and waiting tasks, and derives goal turns", async () => {
@@ -313,8 +340,11 @@ test("activity lists parallel executions and waiting tasks, and derives goal tur
   );
   store.finishExecution(first, "succeeded", {});
   store.finishExecution(second, "failed", {});
-  assert.deepEqual(turn(), { owner: "idle", reason: { kind: "idle" } });
-  assert.deepEqual(next(), { kind: "waiting-for-work" });
+  assert.deepEqual(turn(), {
+    owner: "human",
+    reason: { kind: "empty-decomposition" },
+  });
+  assert.deepEqual(next(), { kind: "empty-decomposition" });
   const taskId = task(store, "g1");
   task(store, other);
   assert.equal(activity().queuedCount, 2);

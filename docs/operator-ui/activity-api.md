@@ -88,7 +88,7 @@ Even while other Tasks run, a failed Task makes the Goal turn `stopped`
 when no approval takes precedence. A human must act on the failure.
 `turn` is derived from store state and does not write a Goal status.
 
-The Workplace Goal list and detail group Goals by `nextAction` when present.
+The Workplace Goal list groups Goals by `nextAction` when present.
 The field identifies the operator action or outside wait and carries any
 proposal, Task, and action eligibility needed by the panel. The panel keeps
 cancelled Goals in the completed group and displays `lastTask`, selected by
@@ -96,6 +96,11 @@ the latest Task status event. `decomposing` places the Goal in **AI の番**
 with “Task に分けています”. `retry-decomposition` places it in **あなたの番**
 with “Task 分割を再試行”. The Concierge planning draft is available for
 legacy Goals with `not-planned`. Concierge continues to use `turn.owner`.
+
+Goal detail includes `hostCheckBlock` when a blocked host check belongs to
+that Goal, with the affected Task ID, ref, and status. A registered Task
+summary includes `waitingFor` when prerequisites remain. Entries contain
+Task refs or `null` when a ref is unavailable.
 
 ## Operator actions
 

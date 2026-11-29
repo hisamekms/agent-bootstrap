@@ -170,17 +170,25 @@ serves the operator API on the target's private Unix socket. It accepts
 slot as the TTY launcher.
 
 With `--dev-bridge`, open the private loopback URL printed at startup.
-Keep the URL private. The page shows the Concierge terminal beside a
-host panel. Open the **いま** pill to see running work, queue refs and
-decisions you can answer in place. **Goal** groups work by whose turn it
-is. **あなたの番** lists decisions and Goals that need your help, including
+Keep the URL private. Workplace opens on the **Goal** list. The Concierge
+terminal is in a drawer on the right. **Concierge をたたむ** collapses it to
+a rail, and **Concierge を開く** expands it. Your choice is saved in the
+browser. On narrow screens, the open drawer overlays the work area.
+
+Open **いま** to see running work, queue refs and decisions you can answer
+in place. **Goal** groups work by whose turn it is. **あなたの番** lists
+decisions and Goals that need your help, including
 failed Tasks, closed PRs, publication failures, and Goals that need a plan.
 **止まっている** lists Goals waiting for an outside change, such as a GitHub
 check. Both groups show **次にやること** and the actions currently available.
 Publishing again, retrying a Task, completing a merged Goal, and cancelling
 a closed-PR Goal use the same confirmations as elsewhere in Workplace.
 Cancelled Goals are folded under **終わった** with the last Task outcome,
-when available. Each Goal detail shows its running Tasks, decisions and failures.
+when available. In Goal detail, use **← Goal 一覧** to go back or the **Goal**
+selector to switch directly to another Goal. **いま注意が必要なこと** shows
+current failures and decisions with their available actions. **Task の流れ**
+shows the Tasks in order. Select a row to open Task detail. The tabs below
+the flow provide Goal operations, delegation settings, history, and scope.
 When the Goal is ready to export, **ブランチを書き出す** opens a
 confirmation for the local branch in the launch target. A copyable
 CLI command is available below the action. Goal and Task
@@ -214,8 +222,10 @@ Confirming resets the Task's budget window and queues the same work.
 head. If the Goal changes, review the updated Goal before confirming again.
 **Concierge に相談** pastes a draft and moves focus to the terminal.
 
-`F6` moves focus between the terminal and panel. `F` toggles the
-panel's fullscreen view. `Esc` closes the activity popover first.
+`F6` moves focus between the work area and the terminal or its collapsed
+drawer button. It collapses an open overlay when returning to the work area
+on narrow screens. `F` toggles the host-only fullscreen view from the work area.
+`Esc` closes the activity popover first.
 Open **いま** for environment status, including the key, lock and size.
 For a missing or stale environment, **環境を作る** previews the network
 destinations and builds in the background after confirmation.

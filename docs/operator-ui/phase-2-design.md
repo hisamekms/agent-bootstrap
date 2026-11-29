@@ -128,10 +128,13 @@ second layer.
 
 ### P6. The browser UI
 
-- Two regions side by side. The left is an xterm.js terminal. The right
-  is the host panel. The divider can be moved.
-- `F6` moves focus between the regions. It is never sent to the
-  Concierge. A click also moves focus.
+- The host panel is the main work area and opens on the Goal list.
+  The xterm.js terminal is in a collapsible drawer on the right. The
+  drawer overlays the work area on narrow screens and remembers the
+  operator's open or collapsed preference in the browser.
+- `F6` moves focus between the regions, landing on the drawer button
+  when it is collapsed. The terminal reserves this shortcut for
+  Workplace navigation.
 - The host panel shows, from host data only:
   - `action` items first, then `info` items, from `inbox.subscribe`;
   - a status line with Goal and Task counts;

@@ -3,6 +3,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import { WorkplaceChannel } from "./channel.ts";
 import { element } from "./dom.ts";
+import { createConciergeDrawer } from "./drawer.ts";
 import { createHostPanel } from "./panel.ts";
 import {
   chunkInput,
@@ -17,9 +18,10 @@ history.replaceState(history.state, "", location.pathname + location.search);
 
 const workplace = element("workplace");
 const conversation = element("conversation");
+const conversationContent = element("conversation-content");
+const drawerToggle = element("drawer-toggle");
 const terminal = element("terminal");
 const host = element("host");
-const divider = element("divider");
 const connection = element("connection");
 const reconnect = element("connection-reconnect") as HTMLButtonElement;
 const terminalNotice = element("terminal-notice");
@@ -41,11 +43,26 @@ const fit = new FitAddon();
 term.loadAddon(fit);
 term.open(terminal);
 
+const drawer = createConciergeDrawer(
+  conversation,
+  conversationContent,
+  drawerToggle,
+  host,
+  element("drawer-backdrop"),
+  matchMedia("(max-width: 840px)"),
+  (collapsed) => {
+    if (!collapsed) requestAnimationFrame(fitTerminal);
+  },
+);
+
 function focusOtherRegion(event: KeyboardEvent, fromTerminal: boolean) {
   event.preventDefault();
   event.stopPropagation();
   if (event.type !== "keydown" || event.repeat) return;
-  if (fromTerminal || conversation.hidden) host.focus();
+  if (fromTerminal || conversation.hidden) {
+    if (host.inert) drawer.close();
+    host.focus();
+  } else if (drawer.collapsed) drawerToggle.focus();
   else term.focus();
 }
 
@@ -63,41 +80,12 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "F6")
     focusOtherRegion(event, conversation.contains(document.activeElement));
 });
-conversation.addEventListener("click", () => {
-  if (!conversation.contains(document.activeElement)) term.focus();
+conversationContent.addEventListener("click", () => {
+  if (!conversationContent.contains(document.activeElement)) term.focus();
 });
 host.addEventListener("click", () => {
   if (!host.contains(document.activeElement))
     host.focus({ preventScroll: true });
-});
-
-let width = 50;
-function moveDivider(value: number) {
-  width = Math.min(80, Math.max(20, Math.round(value)));
-  workplace.style.setProperty("--conversation-width", `${width}%`);
-  divider.setAttribute("aria-valuenow", String(width));
-}
-
-divider.addEventListener("pointerdown", (event) => {
-  if (!event.isPrimary || event.button !== 0) return;
-  divider.setPointerCapture(event.pointerId);
-});
-divider.addEventListener("pointermove", (event) => {
-  if (!divider.hasPointerCapture(event.pointerId)) return;
-  const bounds = workplace.getBoundingClientRect();
-  if (bounds.width > 0)
-    moveDivider(((event.clientX - bounds.left) / bounds.width) * 100);
-});
-divider.addEventListener("keydown", (event) => {
-  const value = {
-    ArrowLeft: width - 2,
-    ArrowRight: width + 2,
-    Home: 20,
-    End: 80,
-  }[event.key];
-  if (value === undefined) return;
-  event.preventDefault();
-  moveDivider(value);
 });
 
 type TerminalState =
@@ -119,7 +107,7 @@ function setTerminalState(state: TerminalState) {
 }
 
 function fitTerminal() {
-  if (conversation.hidden) return;
+  if (conversation.hidden || drawer.collapsed) return;
   fit.fit();
   if (!channel || terminalState !== "interactive") return;
   const size = clampSize(term.cols, term.rows);
@@ -186,6 +174,7 @@ function openChannel() {
 const channel = token ? openChannel() : undefined;
 const panel = createHostPanel(channel, () => {
   if (conversation.hidden) toggleFullscreen();
+  drawer.open();
   term.focus();
 });
 
@@ -290,11 +279,9 @@ if (channel) {
 const fullscreen = element("fullscreen");
 function toggleFullscreen() {
   const full = workplace.classList.toggle("full");
-  const moveFocus =
-    full &&
-    (conversation.contains(document.activeElement) ||
-      document.activeElement === divider);
-  conversation.hidden = divider.hidden = full;
+  const moveFocus = full && conversation.contains(document.activeElement);
+  conversation.hidden = full;
+  drawer.updateOverlay();
   const label = full ? "全画面を終了" : "全画面にする";
   fullscreen.setAttribute("aria-pressed", String(full));
   fullscreen.setAttribute("aria-label", label);
