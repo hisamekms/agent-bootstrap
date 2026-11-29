@@ -138,6 +138,7 @@ test("delegation and Goal export methods are explicitly allowlisted on the bridg
     "decision.history",
     "goal.export",
     "goal.updateBase",
+    "task.retry",
     "environment.status",
     "environment.buildPreview",
     "environment.build",
@@ -307,6 +308,30 @@ test(
       try {
         const client = await openWebSocket(new URL(bridge.url));
         await client.authenticate();
+        const retry = {
+          id: "retry",
+          method: "task.retry",
+          params: {
+            id: "G1-1",
+            expectedRetries: 0,
+            note: "  line one\n\tline two  ",
+          },
+        };
+        client.ws.send(JSON.stringify(retry));
+        assert.deepEqual(await client.next(), {
+          id: retry.id,
+          result: JSON.stringify(retry),
+        });
+        client.ws.send(
+          JSON.stringify({
+            ...retry,
+            params: { ...retry.params, note: "bad\r\nnote" },
+          }),
+        );
+        assert.deepEqual(await client.next(), {
+          id: retry.id,
+          error: { code: "retry-note-invalid" },
+        });
         for (const method of ["gate.answer", "policy.set"]) {
           client.ws.send(JSON.stringify({ id: method, method, params: {} }));
           assert.deepEqual(await client.next(), {

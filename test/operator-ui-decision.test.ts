@@ -44,6 +44,9 @@ class TestElement extends EventTarget {
   tabIndex = 0;
   checked = false;
   value = "";
+  maxLength = -1;
+  selectionStart = 0;
+  selectionEnd = 0;
   attributes = new Map<string, string>();
 
   readonly tag: string;
@@ -188,6 +191,10 @@ class TestElement extends EventTarget {
   }
   focus() {
     Object.assign(document, { activeElement: this });
+  }
+  setRangeText(text: string, start: number, end: number) {
+    this.value = this.value.slice(0, start) + text + this.value.slice(end);
+    this.selectionStart = this.selectionEnd = start + text.length;
   }
 }
 
@@ -1017,7 +1024,7 @@ test("Problems drafts do not submit input and retry uses the displayed retry cou
   click("retry:task-id", root);
   assert.match(
     root.querySelector(".confirm")!.textContent,
-    /「README の例を直す」を同じ内容でやり直します（予算はリセット）。/,
+    /「README の例を直す」をやり直します（予算はリセット）。/,
   );
   click("confirm:task-id", root);
   await settle();
@@ -1056,6 +1063,119 @@ test("Problems retry directs the operator to clear a blocked host check", async 
     root.textContent,
     /先に Workplace の Task 詳細でホストチェックのブロックを解除してください。/,
   );
+});
+
+test("retry confirmation counts code points and keeps the note editable after host rejection", async (t) => {
+  const { click, findAction } = decisionDocument(t);
+  const calls: Methods["task.retry"]["params"][] = [];
+  const receipts: string[] = [];
+  const root = problemActions(
+    {
+      async request<M extends keyof Methods>(
+        method: M,
+        params: Methods[M]["params"],
+      ) {
+        assert.equal(method, "task.retry");
+        calls.push(params as Methods["task.retry"]["params"]);
+        if (calls.length === 1) throw new Error("retry-note-credential");
+        if (calls.length === 2) throw new Error("retry-note-invalid");
+        if (calls.length >= 3 && calls.length <= 5)
+          throw new Error("task-retry-changed");
+        return {} as Methods[M]["result"];
+      },
+    },
+    failure,
+    "文書",
+    () => [],
+    () => {},
+    (receipt) => receipts.push(receipt),
+  ) as unknown as TestElement;
+  click("retry:task-id", root);
+  const field = root.querySelector("textarea")!;
+  const submit = findAction("confirm:task-id", root)!;
+  assert.match(
+    field.parentElement!.parentElement!.textContent,
+    /次の試行への指示（任意）.*0 \/ 2000/,
+  );
+  assert.equal(field.maxLength, -1);
+  const counterId = field.attributes.get("aria-describedby");
+  assert.ok(counterId);
+  assert.ok(
+    root.find((node) => node.id === counterId)?.textContent === "0 / 2000",
+  );
+  const update = (value: string) => {
+    field.value = value;
+    field.dispatchEvent(new Event("input"));
+  };
+  update(" \t");
+  assert.equal(submit.textContent, "やり直しを確定");
+  update("🛠".repeat(1000));
+  field.selectionStart = field.selectionEnd = field.value.length;
+  const enter = Object.assign(new Event("beforeinput", { cancelable: true }), {
+    inputType: "insertLineBreak",
+    data: null,
+  });
+  assert.equal(field.dispatchEvent(enter), false);
+  assert.equal(field.value, "🛠".repeat(1000) + "\n");
+  const paste = Object.assign(new Event("paste", { cancelable: true }), {
+    clipboardData: { getData: () => "🛠".repeat(1000) },
+  });
+  assert.equal(field.dispatchEvent(paste), false);
+  assert.match(field.parentElement!.parentElement!.textContent, /2000 \/ 2000/);
+  const note = " 🛠\n前のテストを使う。 ";
+  update(note);
+  assert.match(field.parentElement!.parentElement!.textContent, /13 \/ 2000/);
+  assert.equal(submit.textContent, "指示を添えて再試行");
+  click("confirm:task-id", root);
+  await settle();
+  assert.equal(field.value, note);
+  assert.equal(field.disabled, false);
+  assert.match(root.visibleText, /秘密情報らしき記述を取り除いて/);
+  click("confirm:task-id", root);
+  await settle();
+  assert.match(root.visibleText, /改行とタブは使えます/);
+  click("confirm:task-id", root);
+  await settle();
+  assert.equal(root.querySelector("textarea"), undefined);
+  click("retry:task-id", root);
+  const restored = root.querySelector("textarea")!;
+  assert.equal(restored.value, note);
+  assert.equal(
+    findAction("confirm:task-id", root)!.textContent,
+    "指示を添えて再試行",
+  );
+  // Clearing the note and failing again drops the saved draft.
+  restored.value = "　";
+  restored.dispatchEvent(new Event("input"));
+  click("confirm:task-id", root);
+  await settle();
+  click("retry:task-id", root);
+  const cleared = root.querySelector("textarea")!;
+  assert.equal(cleared.value, "");
+  // Going back discards an unsent draft.
+  cleared.value = "後で書き直す";
+  cleared.dispatchEvent(new Event("input"));
+  click("confirm:task-id", root);
+  await settle();
+  click("retry:task-id", root);
+  assert.equal(root.querySelector("textarea")!.value, "後で書き直す");
+  click("back:task-id", root);
+  click("retry:task-id", root);
+  const fresh = root.querySelector("textarea")!;
+  assert.equal(fresh.value, "");
+  fresh.value = "　";
+  fresh.dispatchEvent(new Event("input"));
+  click("confirm:task-id", root);
+  await settle();
+  assert.deepEqual(calls, [
+    { id: "task-id", expectedRetries: 2, note },
+    { id: "task-id", expectedRetries: 2, note },
+    { id: "task-id", expectedRetries: 2, note },
+    { id: "task-id", expectedRetries: 2 },
+    { id: "task-id", expectedRetries: 2, note: "後で書き直す" },
+    { id: "task-id", expectedRetries: 2 },
+  ]);
+  assert.deepEqual(receipts, ["retried"]);
 });
 
 test("discard binds the confirmed branch head, requires reconfirmation, and refuses unreadable heads", async (t) => {
@@ -2366,9 +2486,20 @@ test("Goal row actions reuse the existing confirmation payloads and navigation",
   ]);
 
   click(`retry:${task.id}`, goals);
-  assert.match(goals.visibleText, /同じ内容でやり直します（予算はリセット）/);
+  assert.match(goals.visibleText, /をやり直します（予算はリセット）/);
+  assert.match(goals.visibleText, /次の試行への指示（任意）/);
   assert.ok(byName(goals, "G4 の やり直しを確定"));
   assert.ok(byName(goals, "G4 の 戻す"));
+  const field = goals.querySelector("textarea")!;
+  for (const edit of ["続き", "続きをお願いします。"]) {
+    field.value = edit;
+    field.dispatchEvent(new Event("input"));
+    assert.ok(byName(goals, "G4 の 指示を添えて再試行"));
+    assert.ok(byName(goals, "G4 の 戻す"));
+  }
+  field.value = "";
+  field.dispatchEvent(new Event("input"));
+  assert.ok(byName(goals, "G4 の やり直しを確定"));
   assert.deepEqual(calls("task.retry"), []);
   click(`confirm:${task.id}`, goals);
   await settle();
@@ -4162,12 +4293,19 @@ test("Goal attention cards open the existing Task, review, and publish actions",
   click("attention-task:task-G1-5", card);
   await settle();
   assert.match(goals.visibleText, /失敗.*旧 CSV の日付表記を変換する/);
+  click("retry:task-G1-5", goals);
+  assert.match(goals.visibleText, /次の試行への指示（任意）/);
+  click("back:task-G1-5", goals);
   click("back-goal", goals);
   await settle();
   const failure = findAction("attention-task:task-G1-5", goals)!.closest(
     "article",
   )!;
   click("retry:task-G1-5", failure);
+  const note = "既存のテストも使う。";
+  const input = failure.querySelector("textarea")!;
+  input.value = note;
+  input.dispatchEvent(new Event("input"));
   assert.equal(
     calls.some(([method]) => method === "task.retry"),
     false,
@@ -4178,10 +4316,21 @@ test("Goal attention cards open the existing Task, review, and publish actions",
     calls.some(
       ([method, params]) =>
         method === "task.retry" &&
-        (params as { id: string }).id === "task-G1-5",
+        (params as Methods["task.retry"]["params"]).id === "task-G1-5" &&
+        (params as Methods["task.retry"]["params"]).note === note,
     ),
   );
   assert.equal(findAction("attention-task:task-G1-5", goals), undefined);
+  click("task-G1-5", goals);
+  await settle();
+  assert.match(goals.textContent, /再試行の履歴/);
+  assert.ok(
+    goals
+      .querySelectorAll("pre.model-content")
+      .some((node) => node.textContent === note),
+  );
+  click("back-goal", goals);
+  await settle();
 
   const switchGoal = async (id: string) => {
     const switcher = goals.querySelector("select")!;

@@ -227,6 +227,7 @@ type EnvironmentCandidate = {
 };
 
 type Plan = {
+  readonly operatorInstruction?: Uint8Array;
   readonly ensureEnvironment?: EnsureTaskEnvironment;
   readonly previousAttempt?: IntegrationJournal;
   readonly prepareEnvironmentUpdate?: (
@@ -653,6 +654,9 @@ export class ReviewedIntegration {
     if ((plan.path === undefined) === (plan.tree === undefined))
       throw new Error("A plan needs exactly one of path and tree");
     this.#plan = {
+      ...(plan.operatorInstruction && {
+        operatorInstruction: new Uint8Array(plan.operatorInstruction),
+      }),
       ...(plan.path !== undefined ? { path: plan.path } : {}),
       ...(plan.tree !== undefined ? { tree: copyTree(plan.tree) } : {}),
       ...(plan.commits && { commits: plan.commits }),
@@ -784,6 +788,7 @@ export class ReviewedIntegration {
 
   async #review(pin: PinnedCandidate, diff: Uint8Array, id?: string) {
     const files = await this.#candidateFiles(pin, diff);
+    files.push(...this.#operatorFiles());
     if (this.#plan.tree)
       files.push({
         path: "candidate.message",
@@ -842,6 +847,18 @@ export class ReviewedIntegration {
     }));
   }
 
+  #operatorFiles(): SandboxFile[] {
+    const instruction = this.#plan.operatorInstruction;
+    return instruction
+      ? [
+          {
+            path: "operator-instruction.txt",
+            bytes: new Uint8Array(instruction),
+          },
+        ]
+      : [];
+  }
+
   async prepare(): Promise<PinnedCandidate & { review: Review }> {
     await this.prepareCandidate();
     return this.reviewCandidate();
@@ -853,7 +870,13 @@ export class ReviewedIntegration {
     const append = this.#writer(0);
     const base = await this.#git.head();
     const target = await this.#target();
-    await append({ kind: "requested", target, base });
+    const instruction = this.#plan.operatorInstruction;
+    await append({
+      kind: "requested",
+      target,
+      base,
+      ...(instruction && { operatorInstructionDigest: sha256(instruction) }),
+    });
     if (this.#plan.rebaseEnvironment || this.#plan.prepareEnvironmentUpdate) {
       if (!id) throw new EnvironmentError();
       if (this.#plan.rebaseEnvironment) {
@@ -905,7 +928,11 @@ export class ReviewedIntegration {
     const path = this.#plan.path!;
     const profile =
       this.#plan.workerSandbox?.profile ?? this.#plan.verification?.profile;
-    const allReadOnly = [...readOnlyFiles, ...this.#suiteFiles()];
+    const allReadOnly = [
+      ...readOnlyFiles,
+      ...this.#operatorFiles(),
+      ...this.#suiteFiles(),
+    ];
     const worker = await this.#host.runWorker(
       {
         sandbox: {
@@ -979,7 +1006,11 @@ export class ReviewedIntegration {
     const { scope, protectedPaths } = this.#plan.tree!;
     const profile =
       this.#plan.workerSandbox?.profile ?? this.#plan.verification?.profile;
-    const allReadOnly = [...readOnlyFiles, ...this.#suiteFiles()];
+    const allReadOnly = [
+      ...readOnlyFiles,
+      ...this.#operatorFiles(),
+      ...this.#suiteFiles(),
+    ];
     const prepared = await this.#git.prepareWorkspace({
       base,
       ...((previous ?? executorBase) !== base

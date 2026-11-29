@@ -163,6 +163,7 @@ function task(
     stage,
     status,
     retries: 0,
+    canRetry: status === "failed" && parent.status !== "cancelled",
     attempt: { current: stage === "registered" ? 0 : 1, max: 3 },
     elapsedMs: stage === "registered" ? 0 : 160_000,
     estimate: estimate(
@@ -179,6 +180,7 @@ function task(
     tokensUsed: stage === "registered" ? 0 : 4380,
     tokensIncomplete: false,
     verificationRounds: [],
+    retryHistory: [],
     executions: [],
     events: [
       {
@@ -1705,7 +1707,7 @@ export function createPreviewMethods(
     },
     "activity.get": activity,
     "activity.subscribe": () => ({ subscribed: true }),
-    "task.retry": ({ id, expectedRetries }) => {
+    "task.retry": ({ id, expectedRetries, note }) => {
       const entry = find(tasks, id);
       if (entry.retries !== expectedRetries)
         throw new PreviewError("task-retry-changed");
@@ -1718,9 +1720,12 @@ export function createPreviewMethods(
       entry.estimate = estimate(240_000);
       entry.retries++;
       delete entry.failure;
-      entry.events.unshift({
-        kind: "task.retried",
-        at: new Date().toISOString(),
+      const at = new Date().toISOString();
+      entry.events.unshift({ kind: "task.retried", at });
+      entry.retryHistory.push({
+        attempt: entry.retries,
+        at,
+        note: note ?? null,
       });
       const resolved = rows.filter(
         (row) => row.kind === "task-failed" && row.subject.taskId === entry.id,
@@ -1959,6 +1964,10 @@ export function createPreviewMethods(
     "task.get": ({ id }) => {
       const entry = find(tasks, id);
       const parent = find(goals, entry.goalId);
+      entry.canRetry =
+        entry.status === "failed" &&
+        entry.retries < MAX_TASK_RETRIES &&
+        parent.status !== "cancelled";
       const { prNumber, prUrl } = parent.publish;
       if (prNumber && prUrl) entry.pullRequest = { prNumber, prUrl };
       entry.effectiveIntegrationPolicy = resolveDelegation("integration", {

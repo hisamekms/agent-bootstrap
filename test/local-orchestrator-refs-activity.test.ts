@@ -102,7 +102,7 @@ test("v6 migration backfills by timestamp then rowid and allocates after migrati
     UPDATE goals SET created_at = '2026-01-02T00:00:00.000Z';
     UPDATE tasks SET created_at = '2026-01-02T00:00:00.000Z';
     DROP TABLE goal_publish_audit;
-    DROP TABLE goal_decompositions;
+    DROP TABLE task_retry_notes; DROP TABLE goal_decompositions;
     PRAGMA user_version=6;
   `);
   db.query(
@@ -892,6 +892,7 @@ test("audit write refusal prevents retry, discard, and terminal input", async ()
     store.failTask(taskId, "tests");
     const db = new Database(filename);
     db.exec(`CREATE TRIGGER reject_operator_audit BEFORE INSERT ON events
+      ${method === "task.retry" ? "WHEN NEW.kind = 'task.retried'" : ""}
       BEGIN SELECT RAISE(ABORT, 'test audit refusal'); END;`);
     db.close();
     if (method === "concierge.draft") {
@@ -916,7 +917,7 @@ test("audit write refusal prevents retry, discard, and terminal input", async ()
     } else {
       const params =
         method === "task.retry"
-          ? { id: taskId, expectedRetries: 0 }
+          ? { id: taskId, expectedRetries: 0, note: "Use the existing tests." }
           : { id: goalId, confirm: "G1", expectedHead: null };
       assert.deepEqual(await operatorAction(store, root, method, params), {
         error: { code: "write-failed" },
@@ -924,6 +925,7 @@ test("audit write refusal prevents retry, discard, and terminal input", async ()
       assert.equal(store.getGoal(goalId)?.status, "active");
       assert.equal(store.getTask(taskId)?.status, "failed");
       assert.equal(store.getTask(taskId)?.retries, 0);
+      assert.equal(store.taskRetryNote(taskId, 1), undefined);
     }
   }
 });

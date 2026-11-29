@@ -3,6 +3,7 @@ import { connect, type Socket } from "node:net";
 import { boundedLines } from "../lines.ts";
 import { fields, identifier } from "./model.ts";
 import { workplaceEndedCode } from "../operator-ui/session-end.ts";
+import { OrchestratorStoreError, validateRetryNote } from "./store.ts";
 
 const csp =
   "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
@@ -251,6 +252,29 @@ export function startDevBridge(options: {
               JSON.stringify({ id, error: { code: "unknown-method" } }),
             );
             return;
+          }
+          if (request.method === "task.retry") {
+            try {
+              const { note } = fields(request.params, [
+                "id",
+                "expectedRetries",
+                "note",
+              ]);
+              validateRetryNote(note);
+            } catch (error) {
+              ws.sendText(
+                JSON.stringify({
+                  id,
+                  error: {
+                    code:
+                      error instanceof OrchestratorStoreError
+                        ? error.code
+                        : "invalid-params",
+                  },
+                }),
+              );
+              return;
+            }
           }
           if (
             options.allowHostChecks !== true &&

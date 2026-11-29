@@ -40,6 +40,10 @@ import {
 } from "../environments/adapter.ts";
 import type { Harness } from "../actors.ts";
 import { codexFailureActions } from "../codex-exec.ts";
+import {
+  builtInCredentialScanner,
+  type CredentialScanner,
+} from "./credential-scan.ts";
 import { environmentDestination } from "../config/layers.ts";
 import {
   GOAL_POLICIES,
@@ -157,6 +161,8 @@ export type StoreErrorCode =
   | "invalid-transition"
   | "task-retry-limit"
   | "task-retry-changed"
+  | "retry-note-invalid"
+  | "retry-note-credential"
   | "approval-forbidden"
   | "human-review-required"
   | "human-review-diff-unavailable"
@@ -233,9 +239,32 @@ type HostCheckLapseReason =
   "stale-base" | "candidate-changed" | "approval-inputs-changed";
 type ApprovalPolicy = EffectivePolicy;
 type SettingsOrigin = "cli" | "operator-ui";
+type TaskRetryReceipt = {
+  readonly id: string;
+  readonly ref: string;
+  readonly status: "registered";
+  readonly retries: number;
+};
+
+export function validateRetryNote(value: unknown): string | undefined {
+  if (value === undefined) return;
+  if (
+    typeof value !== "string" ||
+    !value.isWellFormed() ||
+    !value.trim() ||
+    Array.from(value).length > 2000 ||
+    // oxlint-disable-next-line eslint/no-control-regex -- Reject control characters except tab and newline.
+    /[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(value) ||
+    // Invisible format, separator and private-use characters could carry text
+    // the operator never saw into a prompt framed as the operator's words.
+    /[\p{Cf}\p{Zl}\p{Zp}\p{Co}\p{Default_Ignorable_Code_Point}]/u.test(value)
+  )
+    throw new OrchestratorStoreError("retry-note-invalid");
+  return value;
+}
 
 const applicationId = 0x4c4f5231;
-const schemaVersion = 13;
+const schemaVersion = 14;
 const environmentBuildAuthorization = "environment.build-authorized";
 const eventDataLimit = 4096;
 const hostCheckSkipLimit = 16 * 1024;
@@ -918,6 +947,7 @@ export class OrchestratorStore {
               version !== 10 &&
               version !== 11 &&
               version !== 12 &&
+              version !== 13 &&
               version !== schemaVersion
             ) {
               throw new Error();
@@ -1011,7 +1041,7 @@ export class OrchestratorStore {
           connection.exec(hostCheckInputsSchema);
           connection.exec(hostCheckRunsSchema);
           // Version 13: durable automatic Goal decomposition.
-          if (version < schemaVersion) {
+          if (version < 13) {
             connection.exec(`
               CREATE TABLE goal_decompositions (
                 goal_id TEXT PRIMARY KEY REFERENCES goals(id),
@@ -1019,6 +1049,17 @@ export class OrchestratorStore {
                 execution_id TEXT UNIQUE REFERENCES executions(id),
                 blocked_reason TEXT CHECK (blocked_reason = 'enqueue-failed'),
                 CHECK (execution_id IS NULL OR (execution_id = reserved_id AND blocked_reason IS NULL))
+              ) STRICT;
+            `);
+          }
+          // Version 14: private instructions keyed by retry attempt.
+          if (version < 14) {
+            connection.exec(`
+              CREATE TABLE task_retry_notes (
+                task_id TEXT NOT NULL REFERENCES tasks(id),
+                attempt INTEGER NOT NULL,
+                note TEXT NOT NULL,
+                PRIMARY KEY (task_id, attempt)
               ) STRICT;
               PRAGMA user_version=${schemaVersion};
             `);
@@ -2409,8 +2450,59 @@ export class OrchestratorStore {
   retryTask(
     taskId: string,
     expectedRetries: number,
+    channel?: SettingsOrigin,
+    note?: undefined,
+  ): TaskRetryReceipt;
+  retryTask(
+    taskId: string,
+    expectedRetries: number,
+    channel: SettingsOrigin,
+    note: string | undefined,
+    scan?: CredentialScanner,
+  ): TaskRetryReceipt | Promise<TaskRetryReceipt>;
+  retryTask(
+    taskId: string,
+    expectedRetries: number,
     channel: SettingsOrigin = "cli",
+    note?: string,
+    scan: CredentialScanner = builtInCredentialScanner,
   ) {
+    const instruction = validateRetryNote(note);
+    // Only the human operator's Workplace channel may attach an instruction.
+    if (instruction !== undefined && channel !== "operator-ui")
+      throw new OrchestratorStoreError("retry-note-invalid");
+    if (instruction === undefined)
+      return this.#retryTask(taskId, expectedRetries, channel);
+    return this.#retryWithNote(
+      taskId,
+      expectedRetries,
+      channel,
+      instruction,
+      scan,
+    );
+  }
+
+  async #retryWithNote(
+    taskId: string,
+    expectedRetries: number,
+    channel: SettingsOrigin,
+    note: string,
+    scan: CredentialScanner,
+  ) {
+    try {
+      await scan(note);
+    } catch {
+      throw new OrchestratorStoreError("retry-note-credential");
+    }
+    return this.#retryTask(taskId, expectedRetries, channel, note);
+  }
+
+  #retryTask(
+    taskId: string,
+    expectedRetries: number,
+    channel: SettingsOrigin,
+    note?: string,
+  ): TaskRetryReceipt {
     return this.#write((at) => {
       const task = required(this.#task(identifier(taskId)));
       const { id, ref } = task;
@@ -2429,13 +2521,52 @@ export class OrchestratorStore {
       const status = "registered";
       const retries = task.retries + 1;
       this.#setTaskStatus(id, status, null, at);
+      if (note !== undefined)
+        this.#run(
+          "INSERT INTO task_retry_notes (task_id, attempt, note) VALUES (?, ?, ?)",
+          id,
+          retries,
+          note,
+        );
       this.#event(at, "task.retried", "task", id, {
         retries,
         origin: { kind: "operator", channel },
         budgetReset: true,
+        ...(note !== undefined && {
+          note: {
+            sha256: createHash("sha256").update(note).digest("hex"),
+            length: Array.from(note).length,
+          },
+        }),
       });
       return { id, ref, status, retries } as const;
     });
+  }
+
+  taskRetryNote(taskId: string, attempt: number): string | undefined {
+    return this.#read(
+      () =>
+        this.#db
+          .query<{ note: string }>(
+            "SELECT note FROM task_retry_notes WHERE task_id = ? AND attempt = ?",
+          )
+          .get(taskId, attempt)?.note,
+    );
+  }
+
+  taskRetryHistory(taskId: string) {
+    return this.#read(() =>
+      this.#db
+        .query<{ attempt: number; at: string; note: string | null }>(
+          `SELECT json_extract(e.data, '$.retries') AS attempt, e.at, n.note
+          FROM events e
+          LEFT JOIN task_retry_notes n ON n.task_id = e.subject_id
+            AND n.attempt = json_extract(e.data, '$.retries')
+          WHERE e.subject_kind = 'task' AND e.subject_id = ? AND e.kind = 'task.retried'
+          ORDER BY e.rowid`,
+        )
+        .all(taskId),
+    );
   }
 
   #checkReviewedCandidate(

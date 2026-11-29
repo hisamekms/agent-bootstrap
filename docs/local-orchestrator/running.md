@@ -583,6 +583,28 @@ key and cache/build status when available. Use **やり直す** in **問題**
 to confirm a retry. For `env-missing`, check the environment in
 **Settings > Workplace** and build it before retrying.
 
+Use **次の試行への指示（任意）** to attach an instruction to the retry. The
+instruction can contain up to 2,000 Unicode characters, including tab and
+newline. The host rejects blank instructions, other control characters
+(including carriage returns), and invisible format, separator and private-use
+characters such as bidi overrides, zero-width characters (including the
+joiners used in emoji sequences) and variation selectors. Only the
+Workplace accepts an instruction; the CLI retries without one. The host also
+rejects the instruction if credential screening detects a possible secret or
+cannot complete. If screening finds a possible secret, remove it and submit
+again.
+
+The host provides the instruction as the read-only file
+`/review/operator-instruction.txt` to the Executor and Reviewer for that
+attempt, including revision rounds. A later retry needs its own instruction,
+and so does an attempt the host requeues itself (for example after a lock
+conflict); Task detail shows such retries as 指示なし. Tabs appear as four
+spaces in the retry history.
+Task detail shows the retry history and each instruction. The retry audit
+event records only the instruction's SHA-256 digest and character count.
+The attempt journal records the digest of the delivered file, which frames
+the instruction, so the two digests differ.
+
 Executor failure reason labels rely in part on guest-controlled signals,
 including exit statuses and result envelopes. The labels are advisory only.
 The host never uses them to authorize an action. Task detail and

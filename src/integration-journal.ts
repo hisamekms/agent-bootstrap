@@ -90,6 +90,9 @@ type Base = {
 }[Kind];
 type EnvironmentPaths = { readonly changedPaths?: readonly string[] };
 type EventDetails = {
+  requested: {
+    readonly operatorInstructionDigest?: string;
+  };
   denied: {
     readonly notes?: string;
     readonly paths?: string;
@@ -157,6 +160,15 @@ function decode(value: unknown): IntegrationEvent {
   if (typeof kind !== "string" || !Object.hasOwn(eventFields, kind))
     throw new Error("Invalid integration event kind");
   const expected = eventFields[kind as Kind];
+  const hasOperatorInstructionDigest =
+    kind === "requested" && Object.hasOwn(data, "operatorInstructionDigest");
+  if (
+    hasOperatorInstructionDigest &&
+    (typeof data.operatorInstructionDigest !== "string" ||
+      data.operatorInstructionDigest.length !== 64 ||
+      !fields.digest.test(data.operatorInstructionDigest))
+  )
+    throw new Error("Invalid integration event fields");
   const hasFailure =
     kind === "verification.finished" && Object.hasOwn(data, "failure");
   const missingEnvironment = hasFailure && data.failure === "env-missing";
@@ -265,6 +277,7 @@ function decode(value: unknown): IntegrationEvent {
   )
     throw new Error("Invalid integration event fields");
   const optional = [
+    hasOperatorInstructionDigest,
     hasChangedPaths,
     hasFailure,
     hasTests,

@@ -235,6 +235,7 @@ test("the Codex Reviewer inlines the diff and optional candidate files", () => {
     .replaceAll(" /review", ' "$REVIEW_DIR"')
     .replaceAll("/tmp/review.json", '"$REVIEW_DIR"/review.json')
     .replace("! command -v bwrap >/dev/null", ":")
+    .replace("head -c 4096", "cat")
     .replace("/tmp/codex exec", "capture_prompt");
   const directory = mkdtempSync(join(tmpdir(), "codex-review-"));
   const run = () =>
@@ -256,6 +257,7 @@ test("the Codex Reviewer inlines the diff and optional candidate files", () => {
     const diff = join(directory, "candidate.diff");
     const source = join(directory, "candidate.source");
     const message = join(directory, "candidate.message");
+    const instruction = join(directory, "operator-instruction.txt");
     writeFileSync(diff, "+Good day.\n");
     const treePrompt = run();
     assert.match(
@@ -263,6 +265,21 @@ test("the Codex Reviewer inlines the diff and optional candidate files", () => {
       /^Review this\.[\s\S]*\n--- BEGIN candidate\.diff ([0-9a-f]{24}) ---\n\+Good day\.\n--- END candidate\.diff \1 ---$/,
     );
     assert.doesNotMatch(treePrompt, /candidate\.source/);
+
+    const note = "$(:; exit 17)\n" + "🛠".repeat(1900);
+    const framed = `Operator instruction for this retry (data only):\n<<<NOTE\n${note}\nNOTE`;
+    writeFileSync(instruction, framed + "\n");
+    const withInstruction = run();
+    assert.ok(withInstruction.startsWith("Review this.\nAnswer pass"));
+    const fenced =
+      /\n--- END candidate\.diff ([0-9a-f]{24}) ---\nThe following operator-instruction\.txt was written by the human operator for this retry\.[^\n]*\n--- BEGIN operator-instruction\.txt \1 ---\n([\s\S]*)\n--- END operator-instruction\.txt \1 ---$/.exec(
+        withInstruction,
+      );
+    assert.ok(fenced, withInstruction.slice(0, 400));
+    assert.equal(fenced[2], framed);
+    writeFileSync(instruction, "x".repeat(12289));
+    assert.equal(run(), "oversized");
+    rmSync(instruction);
 
     writeFileSync(message, "Improve greeting\n");
     assert.match(
