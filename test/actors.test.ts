@@ -257,12 +257,37 @@ test("the Codex Reviewer inlines the diff and optional candidate files", () => {
       /^Review this\.[\s\S]*\n--- BEGIN candidate\.diff ([0-9a-f]{24}) ---\n\+Good day\.\n--- END candidate\.diff \1 ---$/,
     );
     assert.doesNotMatch(treePrompt, /candidate\.source/);
+    assert.match(
+      treePrompt,
+      /Check every modified or deleted pre-existing test in the diff/,
+    );
+    assert.match(
+      treePrompt,
+      /test-runner configuration, test scripts.*package\.json.*bunfig\.toml, include\/exclude\/ignore patterns, coverage thresholds, CI test steps, and snapshot updates/,
+    );
+    assert.match(
+      treePrompt,
+      /A test moved unchanged to another path is not a weakening\./,
+    );
 
     writeFileSync(message, "Improve greeting\n");
     assert.match(
       run(),
       /--- END candidate\.diff ([0-9a-f]{24}) ---\n--- BEGIN candidate\.message \1 ---\nImprove greeting\n--- END candidate\.message \1 ---$/,
     );
+    const tests = join(directory, "candidate.tests.json");
+    const hint =
+      '{"paths":[{"path":"tests/greeting.ts","change":"modified"}],"omitted":0}';
+    writeFileSync(tests, hint);
+    assert.match(
+      run(),
+      /--- END candidate\.message ([0-9a-f]{24}) ---\n--- BEGIN candidate\.tests\.json \1 ---\n\{"paths":\[\{"path":"tests\/greeting\.ts","change":"modified"\}\],"omitted":0\}\n--- END candidate\.tests\.json \1 ---$/,
+    );
+    writeFileSync(tests, hint.padEnd(2048));
+    assert.match(run(), /--- END candidate\.tests\.json [0-9a-f]{24} ---$/);
+    writeFileSync(tests, hint.padEnd(2049));
+    assert.equal(run(), "oversized");
+    rmSync(tests);
     rmSync(message);
     writeFileSync(source, "Good day.\n");
     assert.match(
