@@ -5,6 +5,7 @@ import { configEnv, fixtureGit, initConfigRepo } from "./config-fixture.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
 import {
   lstat,
   mkdir,
@@ -18,6 +19,7 @@ import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { SqliteAudit } from "../src/audit.ts";
 import { ALPINE_3_23 } from "../src/image-recipes.ts";
 import {
   claudeCodeProvider,
@@ -38,6 +40,10 @@ import { goalBranch } from "../src/local-orchestrator/model.ts";
 import { OrchestratorStore } from "../src/local-orchestrator/store.ts";
 import { localMainCommit } from "../src/local-orchestrator/tasks.ts";
 import { MICROSANDBOX_LIMITS } from "../src/microsandbox.ts";
+import { workplaceStop } from "../src/local-orchestrator/workplace.ts";
+import { ProfileCatalog } from "../src/sandbox-profiles.ts";
+import { TrustedHost, type BoundSandboxRuntime } from "../src/trusted-host.ts";
+import { fakeGateway } from "./fake-gateway.ts";
 
 const auth = {
   mode: "operator-credential",
@@ -79,6 +85,202 @@ async function fixture<T>(
 }
 
 const snapshotCommit = "a".repeat(40);
+
+for (const [signal, exitCode] of [
+  ["SIGINT", 130],
+  ["SIGTERM", 143],
+  ["SIGHUP", 129],
+] as const) {
+  test(
+    `Workplace ${signal} destroys the Concierge sandbox and allows restart`,
+    {
+      timeout: 5000,
+    },
+    async () => {
+      await fixture(async (repoRoot, store, target) => {
+        const stateDirectory = dirname(repoRoot);
+        const audit = new SqliteAudit(join(stateDirectory, "audit.sqlite"));
+        const managed = join(stateDirectory, "managed.json");
+        await writeFile(managed, "{}");
+        const signals = new EventEmitter();
+        const stop = workplaceStop(signals, () =>
+          assert.fail("shutdown timed out"),
+        );
+        const calls: string[] = [];
+        const ready = Promise.withResolvers<void>();
+        const destroying = Promise.withResolvers<void>();
+        const allowDestroy = Promise.withResolvers<void>();
+        let leased = false;
+        let active = false;
+        let invocationId: string | undefined;
+        let sessionId: string | undefined;
+        const digest = "b".repeat(64);
+        const runtime: BoundSandboxRuntime = {
+          netRuleDigest: () => digest,
+          async createBound(spec, id) {
+            assert.ok(leased);
+            assert.equal(active, false);
+            active = true;
+            invocationId = spec.invocationId;
+            return { id, netRuleDigest: digest };
+          },
+          async create() {
+            assert.fail("expected an audited create");
+          },
+          async createVolume() {
+            return { reused: true };
+          },
+          async exec() {
+            assert.fail("expected an interactive attachment");
+          },
+          async collect() {
+            assert.fail("unexpected collection");
+          },
+          async attachTerminal(_handle, command) {
+            const terminal = { write() {}, resize() {} };
+            if (!command.signal)
+              return { terminal, finished: Promise.resolve({ exitCode: 0 }) };
+            const finished = Promise.withResolvers<{ exitCode: null }>();
+            command.signal.addEventListener(
+              "abort",
+              () => {
+                finished.resolve({ exitCode: null });
+              },
+              { once: true },
+            );
+            ready.resolve();
+            return {
+              terminal,
+              finished: finished.promise,
+            };
+          },
+          async destroy() {
+            assert.ok(active && leased);
+            assert.equal(
+              audit.read(invocationId!).at(-1)?.kind,
+              "operation.allowed",
+            );
+            assert.equal(
+              audit.read(invocationId!).at(-1)?.operation,
+              "sandbox.destroy",
+            );
+            calls.push("destroy");
+            destroying.resolve();
+            await allowDestroy.promise;
+            active = false;
+          },
+        };
+        const host = new TrustedHost(
+          audit,
+          runtime,
+          new ProfileCatalog({
+            base: { image: ALPINE_3_23.reference },
+            concierge: {
+              image: `fixture.invalid/concierge@sha256:${"c".repeat(64)}`,
+            },
+          }),
+          {
+            config: {
+              audit: { mode: "required" },
+              telemetry: {
+                enabled: false,
+                resourceSamplingIntervalMs: 1_000,
+                traceSamplingRatio: 1,
+              },
+            },
+            gatewayFactory: fakeGateway(calls).open,
+            claude: {
+              managedSettings: () => managed,
+              note() {},
+              mounts: {
+                fixture: {
+                  volume: "private",
+                  dir: "fixture",
+                  path: "/mnt/fixture",
+                  actors: ["Concierge"],
+                },
+              },
+              async beginMount() {
+                assert.equal(leased, false);
+                leased = true;
+                return {
+                  directory: () => repoRoot,
+                  prepare() {},
+                  ready() {},
+                  finish() {
+                    assert.equal(active, false);
+                    calls.push("release");
+                    leased = false;
+                  },
+                  quarantine() {
+                    assert.fail("lease quarantined");
+                  },
+                };
+              },
+            },
+          },
+        );
+        const deps: ConciergeDeps = {
+          host,
+          store,
+          auth,
+          install,
+          config: { version: 1 },
+          baseImage: ALPINE_3_23.reference,
+          async snapshot() {
+            return {
+              dir: await mkdtemp(join(repoRoot, "snapshot-")),
+              commit: snapshotCommit,
+              files: [],
+            };
+          },
+          async listen() {
+            return { async close() {} };
+          },
+        };
+        const options = { repoRoot, target, model };
+        const running = startConcierge(deps, {
+          ...options,
+          terminal: createConciergeTerminalHub(),
+          signal: stop.signal,
+          onSession(id) {
+            sessionId = id;
+          },
+        });
+        try {
+          await Promise.race([ready.promise, running]);
+          assert.ok(sessionId && store.isActiveConciergeSession(sessionId));
+          assert.ok(active && leased);
+          signals.emit(signal);
+          await Promise.race([destroying.promise, running]);
+          signals.emit("SIGTERM");
+          assert.equal(stop.exitCode, exitCode);
+          allowDestroy.resolve();
+          await running;
+          assert.deepEqual(calls.slice(-2), ["destroy", "release"]);
+          assert.equal(leased, false);
+          assert.equal(store.isActiveConciergeSession(sessionId), false);
+          assert.equal(
+            audit.read(invocationId!).at(-1)?.kind,
+            "invocation.finished",
+          );
+          const next = await startConcierge(deps, {
+            ...options,
+            terminal: createConciergeTerminalHub(),
+          });
+          assert.equal(next.outcome, "ok");
+          assert.notEqual(next.sessionId, sessionId);
+        } finally {
+          if (!stop.signal.aborted) stop.stop();
+          allowDestroy.resolve();
+          await running.catch(() => {});
+          stop.dispose();
+          audit.close();
+        }
+      });
+    },
+  );
+}
 
 for (const cancelled of [false, true]) {
   test(

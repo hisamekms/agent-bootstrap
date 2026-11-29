@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
-import { existsSync, realpathSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { EventEmitter, once } from "node:events";
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { loadWorkplaceAssets } from "../src/operator-ui/assets.ts";
 import {
@@ -90,49 +92,137 @@ test(
   },
 );
 
-test("the first stop signal aborts and a second one exits at once", () => {
+test("an overdue Workplace shutdown keeps the first signal exit code", async () => {
   const signals = new EventEmitter();
-  const exits: number[] = [];
-  const stop = workplaceStop(signals, (code) => exits.push(code));
+  const timeout = Promise.withResolvers<number>();
+  const stop = workplaceStop(signals, timeout.resolve, undefined, 20);
   assert.equal(stop.signal.aborted, false);
-  signals.emit("SIGINT");
-  assert.equal(stop.signal.aborted, true);
-  assert.equal(stop.exitCode, 130);
-  assert.deepEqual(exits, []);
-  signals.emit("SIGTERM");
-  assert.deepEqual(exits, [143]);
-  stop.dispose();
+  try {
+    signals.emit("SIGINT");
+    assert.equal(stop.signal.aborted, true);
+    assert.equal(stop.exitCode, 130);
+    signals.emit("SIGTERM");
+    assert.equal(stop.exitCode, 130);
+    assert.equal(await timeout.promise, 130);
+  } finally {
+    stop.dispose();
+  }
   assert.equal(signals.listenerCount("SIGINT"), 0);
   assert.equal(signals.listenerCount("SIGTERM"), 0);
   assert.equal(signals.listenerCount("SIGHUP"), 0);
 });
 
+for (const [signal, exitCode] of [
+  ["SIGINT", 130],
+  ["SIGTERM", 143],
+  ["SIGHUP", 129],
+  [undefined, 143],
+] as const) {
+  test(
+    signal
+      ? `the Workplace CLI forwards ${signal} and waits for launcher cleanup`
+      : "the launcher requests shutdown when the Workplace CLI disappears",
+    {
+      timeout: 5000,
+    },
+    async () => {
+      using fixture = orchestratorFixture("lo-work-signals-");
+      const launcher = join(fixture.root, "spike", "local-orchestrator");
+      mkdirSync(launcher, { recursive: true });
+      const stopModule = new URL(
+        "../src/local-orchestrator/workplace.ts",
+        import.meta.url,
+      );
+      writeFileSync(
+        join(launcher, "concierge.ts"),
+        `
+          import { openWorkplaceLifeline, workplaceStop } from ${JSON.stringify(stopModule.href)};
+          const stop = workplaceStop(process, () => process.exit(99), openWorkplaceLifeline(), 3000);
+          stop.signal.addEventListener("abort", () => {
+            console.log("stopping");
+            const finish = () => {
+              console.log("audit flushed", stop.exitCode);
+              stop.dispose();
+              process.exitCode = stop.exitCode;
+            };
+            // Keep cleanup pending until a second signal when the parent is alive.
+            if (process.connected) process.once("SIGTERM", finish);
+            else finish();
+          }, { once: true });
+          console.log("ready");
+        `,
+      );
+      const cli = new URL("../src/onboarding/cli.ts", import.meta.url);
+      const child = spawn(
+        process.execPath,
+        [
+          "--no-env-file",
+          "-e",
+          `
+            import { launchWorkplace } from ${JSON.stringify(cli.href)};
+            process.exitCode = await launchWorkplace(${JSON.stringify(fixture.root)}, []);
+          `,
+        ],
+        {
+          stdio: ["ignore", "pipe", "inherit"],
+          timeout: 4000,
+          killSignal: "SIGKILL",
+        },
+      );
+      const closed = once(child, "close");
+      const lines = createInterface({ input: child.stdout })[
+        Symbol.asyncIterator
+      ]();
+      try {
+        assert.equal((await lines.next()).value, "ready");
+        assert.ok(child.kill(signal ?? "SIGKILL"));
+        assert.equal((await lines.next()).value, "stopping");
+        if (signal) assert.ok(child.kill("SIGTERM"));
+        assert.equal((await lines.next()).value, `audit flushed ${exitCode}`);
+        assert.deepEqual(
+          await closed,
+          signal ? [exitCode, null] : [null, "SIGKILL"],
+        );
+      } finally {
+        child.kill("SIGKILL");
+        await closed;
+      }
+    },
+  );
+}
+
 test("a closed lifeline stops the workplace as SIGTERM does", () => {
   const signals = new EventEmitter();
   const emitter = new EventEmitter();
-  const lifeline = Object.assign(emitter, {
-    destroyed: false,
-    destroy() {
-      lifeline.destroyed = true;
+  const lifeline = {
+    closed: false,
+    onClose(listener: () => void) {
+      emitter.once("close", listener);
+    },
+    close() {
+      this.closed = true;
       emitter.emit("close");
     },
-  });
+  };
   const stop = workplaceStop(signals, () => assert.fail(), lifeline);
-  lifeline.emit("close");
+  emitter.emit("close");
   assert.equal(stop.signal.aborted, true);
   assert.equal(stop.exitCode, 143);
   stop.dispose();
-  assert.equal(lifeline.destroyed, true);
+  assert.equal(lifeline.closed, true);
 });
 
 test("disposing the stop control does not count as a stop", () => {
   const signals = new EventEmitter();
   const emitter = new EventEmitter();
-  const lifeline = Object.assign(emitter, {
-    destroy() {
+  const lifeline = {
+    onClose(listener: () => void) {
+      emitter.once("close", listener);
+    },
+    close() {
       emitter.emit("close");
     },
-  });
+  };
   const stop = workplaceStop(signals, () => assert.fail(), lifeline);
   stop.dispose();
   assert.equal(stop.signal.aborted, false);
