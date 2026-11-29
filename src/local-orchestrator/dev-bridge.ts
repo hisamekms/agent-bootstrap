@@ -218,6 +218,12 @@ export function startDevBridge(options: {
           }
           clearTimeout(ws.data.timer);
           settle(ws);
+          ws.sendText(
+            JSON.stringify({
+              method: "bridge.ready",
+              params: { allowHostChecks: options.allowHostChecks === true },
+            }),
+          );
           ws.data.socket = relay(ws);
           connections.add(ws.data.socket);
           return;
@@ -254,7 +260,10 @@ export function startDevBridge(options: {
             Object.hasOwn(request.params, "approvalDigest")
           ) {
             ws.sendText(
-              JSON.stringify({ id, error: { code: "approval-forbidden" } }),
+              JSON.stringify({
+                id,
+                error: { code: "bridge-host-checks-disabled" },
+              }),
             );
             return;
           }

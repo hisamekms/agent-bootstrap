@@ -44,17 +44,23 @@ availability still affect when a registered Task can start. Waiting rows
 have a null `startedAt`. Their `status` is `queued` or `registered`, and
 their `id` identifies the corresponding execution or Task.
 
-`yourTurn` counts decisions and checks from the default `inbox.list` page
-plus problems from the default `problem.list` response. Problem rows for
-the same Task count once. Marking an item seen keeps it in the count.
+`yourTurn` counts each Goal in the Workplace **あなたの番** group once,
+plus each pending human decision or check on the default `inbox.list` page
+whose Goal is absent from that group. This includes items with no Goal and
+items whose Goal falls outside the Goal list limit. A decision on a Goal in
+**あなたの番** is included in that Goal's count. Decisions awaiting an AI
+answer are excluded. Each grouped problem from `problem.list` with no Goal
+also counts once. Pending, queued, and running automatic decomposition
+belong to **AI の番**. Retryable decomposition contributes one Goal to
+**あなたの番**. Marking an item seen keeps it in the count.
 
 Send `activity.subscribe` with empty params before the first
 `activity.get`. The host acknowledges with `{"subscribed":true}` and
 sends `{"method":"activity.changed","params":{}}` when it sees a newer
 activity-relevant audit event, a change in the pending self-test count, or
 visible inbox history expiring at the one-week cutoff. Relevant events
-include execution queue, start, and finish events and Goal or Task
-registration and status changes. Fetch
+include execution queue, start, and finish events, decomposition block and
+retry events, and Goal or Task registration and status changes. Fetch
 `activity.get` again on notification and resubscribe after reconnecting.
 Several transitions can share one notification. The inbox watcher still sends
 its item-level changes.
@@ -63,14 +69,18 @@ its item-level changes.
 
 Goal summaries and details include a structured `turn` object such as
 `{"owner":"human","reason":{"kind":"approvals","count":2}}`. Evaluate
-the following rules from top to bottom.
+the following rules from top to bottom. The `decomposition` field reports
+`executionId`, `status`, `blockedReason`, and `retryable` for automatic
+decomposition. Legacy Goals without an intent have `decomposition: null`.
 
 | Owner     | Reason                                                                 | Condition                                                                                                                      |
 | --------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `human`   | `retry-decomposition`                                                  | The Goal has retryable automatic decomposition after an enqueue failure, failed run, timeout, or interrupted run.              |
 | `human`   | `approvals` with `count`                                               | An unresolved proposal for the Goal accepts an operator answer.                                                                |
 | `stopped` | `cancelled` or `failed` with `taskRef` and `code`                      | The Goal is cancelled or a Task has failed. The first failed Task in registration order supplies the reason.                   |
+| `ai`      | `decomposing`                                                          | Automatic decomposition is pending on an empty Goal or its Planner execution is queued or running.                             |
 | `ai`      | `planning`, `running` with `actor` and nullable `taskRef`, or `queued` | First running execution, then a running Task between executions, then queued work or a Task awaiting integration.              |
-| `idle`    | `not-planned`                                                          | An active Goal has no Tasks and no queued, running, or successful Planner execution.                                           |
+| `idle`    | `not-planned`                                                          | An active Goal has no decomposition intent, no Tasks, and no queued, running, or successful Planner execution.                 |
 | `done`    | `exportable` or `completed`                                            | The Goal is complete or all its registered Tasks have succeeded. A recorded base or integrated head makes the Goal exportable. |
 | `idle`    | `idle`                                                                 | The Goal has no current work or earlier condition.                                                                             |
 
@@ -78,17 +88,31 @@ Even while other Tasks run, a failed Task makes the Goal turn `stopped`
 when no approval takes precedence. A human must act on the failure.
 `turn` is derived from store state and does not write a Goal status.
 
+The Workplace Goal list and detail group Goals by `nextAction` when present.
+The field identifies the operator action or outside wait and carries any
+proposal, Task, and action eligibility needed by the panel. The panel keeps
+cancelled Goals in the completed group and displays `lastTask`, selected by
+the latest Task status event. `decomposing` places the Goal in **AI の番**
+with “Task に分けています”. `retry-decomposition` places it in **あなたの番**
+with “Task 分割を再試行”. The Concierge planning draft is available for
+legacy Goals with `not-planned`. Concierge continues to use `turn.owner`.
+
 ## Operator actions
 
 Each request uses the existing operator socket and bridge permissions.
 
-| Method            | Example params                                     | Success result                                                    |
-| ----------------- | -------------------------------------------------- | ----------------------------------------------------------------- |
-| `task.retry`      | `{"id":"g12-3","expectedRetries":1}`               | `{"id":"<uuid>","ref":"G12-3","status":"registered","retries":2}` |
-| `goal.discard`    | `{"id":"g12","confirm":"G12","expectedHead":null}` | `{"id":"<uuid>","ref":"G12","status":"cancelled"}`                |
-| `concierge.draft` | `{"text":"Review the failed check"}`               | `{"characters":23}`                                               |
+| Method                    | Example params                                     | Success result                                                    |
+| ------------------------- | -------------------------------------------------- | ----------------------------------------------------------------- |
+| `goal.retryDecomposition` | `{"id":"g12"}`                                     | `{"id":"<uuid>"}`                                                 |
+| `task.retry`              | `{"id":"g12-3","expectedRetries":1}`               | `{"id":"<uuid>","ref":"G12-3","status":"registered","retries":2}` |
+| `goal.discard`            | `{"id":"g12","confirm":"G12","expectedHead":null}` | `{"id":"<uuid>","ref":"G12","status":"cancelled"}`                |
+| `concierge.draft`         | `{"text":"Review the failed check"}`               | `{"characters":23}`                                               |
 
-Retry requires a failed Task in a Goal that has not been cancelled, with
+Decomposition retry requires an active Goal whose `decomposition.retryable`
+is true. It resets the decomposition intent for the scheduler and requests
+another automatic attempt.
+
+Task retry requires a failed Task in a Goal that has not been cancelled, with
 the retry count provided by the current Problem or Task detail. It records
 `task.retried` with the operator channel (`cli` or `operator-ui`) and resets
 the budget window in the same transaction. A changed count returns

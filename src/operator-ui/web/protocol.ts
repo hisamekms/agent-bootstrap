@@ -1,6 +1,9 @@
 import { isBunProfile, ROLE_PROFILES } from "../../sandbox-profiles.ts";
 import type { GoalPublishMethods } from "../../publish/protocol.ts";
 export {
+  aiPending,
+  countYourTurn,
+  goalListGroup,
   groupProblems,
   pendingDecisions,
 } from "../../local-orchestrator/operator-attention.ts";
@@ -18,12 +21,14 @@ import type {
   Policy,
   PolicyGate,
 } from "../../local-orchestrator/model.ts";
-import type { readOperatorGoal } from "../../local-orchestrator/operator-api.ts";
+import type {
+  readOperatorGoal,
+  readOperatorGoalList,
+} from "../../local-orchestrator/operator-api.ts";
 import type { OrchestratorStore } from "../../local-orchestrator/store.ts";
 import type { WorkplaceEnvironment } from "../../local-orchestrator/workplace-environment.ts";
 import type {
   goalStatuses,
-  operatorGoalList,
   operatorInbox,
   operatorProposal,
   operatorActivity,
@@ -61,7 +66,9 @@ export type Proposal =
 type Repository = { project: string; repositoryPath: string };
 export type Status = ReturnType<typeof operatorStatus> &
   (Repository | { project?: never; repositoryPath?: never });
-export type GoalSummary = ReturnType<typeof operatorGoalList>[number];
+export type GoalSummary = Awaited<
+  ReturnType<typeof readOperatorGoalList>
+>[number];
 export type GoalDetail = NonNullable<
   Awaited<ReturnType<typeof readOperatorGoal>>
 >;
@@ -357,6 +364,7 @@ export interface Methods extends GoalPublishMethods {
 }
 
 export type Push =
+  | { method: "bridge.ready"; params: { allowHostChecks: boolean } }
   | { method: "activity.changed"; params: Record<string, never> }
   | { method: "inbox.changed"; params: { ids: string[] } }
   | { method: "concierge.output"; params: { data: string } }
@@ -446,6 +454,7 @@ function isHostCheckEvidence(value: Record<string, unknown>) {
   return (
     keys(value, [
       ...proposalIdentity,
+      "title",
       "diff",
       "protectedPaths",
       "protectedPathsOmitted",
@@ -460,6 +469,7 @@ function isHostCheckEvidence(value: Record<string, unknown>) {
       "maskedFields",
     ]) &&
     value.maskedFields === undefined &&
+    (value.title === undefined || plainText(value.title)) &&
     value.gate === "host-check" &&
     value.effectivePolicy === "human" &&
     value.policySource === "invariant" &&

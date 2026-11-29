@@ -127,6 +127,7 @@ import {
   goalPublishAction,
   operatorAction,
   readOperatorGoal,
+  readOperatorGoalList,
 } from "../src/local-orchestrator/operator-api.ts";
 import { snapshotConciergeRepo } from "../src/local-orchestrator/concierge.ts";
 import {
@@ -4260,6 +4261,21 @@ test(
     assert.deepEqual(store.pendingIntegrations(), []);
     const display = await operatorProposal(store, f.directory, gate.id);
     assert.ok(display?.kind === "host-check");
+    const taskTitle = store.getTask(f.taskId)?.content.title;
+    assert.ok(taskTitle);
+    assert.equal(display.title, taskTitle);
+    const screened = await operatorProposal(
+      store,
+      f.directory,
+      gate.id,
+      async (...fields) => {
+        if (fields.includes(taskTitle))
+          throw new Error("fixture blocked title");
+      },
+    );
+    assert.ok(screened?.kind === "host-check");
+    assert.equal(screened.title, undefined);
+    assert.equal(screened.approvalDigest, display.approvalDigest);
     assert.match(display.exposure, /leaves the process group.*setsid/);
     assert.partialDeepStrictEqual(display, {
       effectivePolicy: "human",
@@ -5048,6 +5064,10 @@ test(
       store.activeHostCheckGates().map(({ id }) => id),
       [latest],
     );
+    assert.deepEqual(operatorGoalList(store, "active")[0]?.nextAction, {
+      kind: "host-check",
+      proposal: { id: latest, digest: gate.digest },
+    });
     store.decide(latest, {
       digest: gate.digest,
       decision: "reject",
@@ -5065,7 +5085,19 @@ test(
   async () => {
     using state = orchestratorFixture("lo-host-gate-");
     const f = hostCheckFixture(state);
-    await f.gate();
+    const gate = await f.gate();
+    const expected = {
+      kind: "host-check",
+      proposal: { id: gate.id, digest: gate.digest },
+    };
+    assert.deepEqual(
+      operatorGoalList(state.store, "active")[0]?.nextAction,
+      expected,
+    );
+    assert.deepEqual(
+      (await readOperatorGoal(state.store, state.root, f.goalId))?.nextAction,
+      expected,
+    );
     assert.throws(() => state.store.goalBaseForUpdate(f.goalId), {
       code: "goal-base-ineligible",
     });
@@ -8312,10 +8344,15 @@ test(
     });
     assert.deepEqual(remote.calls, []);
     assert.equal(store.goalExported(f.goalId), null);
-    assert.equal(
-      (await readOperatorGoal(store, f.directory, f.goalId))?.publish.failure,
-      "publish-invalid-title",
-    );
+    const failed = await readOperatorGoal(store, f.directory, f.goalId);
+    assert.equal(failed?.publish.failure, "publish-invalid-title");
+    assert.equal(operatorActivity({ store, target: f.repoRoot }).yourTurn, 1);
+    assert.deepEqual(failed?.nextAction, {
+      kind: "publish-failed",
+      code: "publish-invalid-title",
+      republish: true,
+      discard: false,
+    });
     const legacy = new GoalPublisher(
       store,
       f.directory,
@@ -9188,6 +9225,7 @@ test(
       assert.equal(detail.status, "active");
       assert.deepEqual(summary.turn, detail.turn);
       assert.deepEqual(summary.publish, detail.publish);
+      assert.deepEqual(summary.nextAction, detail.nextAction);
       return detail;
     }
     assert.partialDeepStrictEqual(await detail(), {
@@ -9215,11 +9253,33 @@ test(
     remote.controls.pr = { ...remote.controls.pr!, state: "closed" };
     await publisher.tick(now + 100_000);
     const closed = await detail();
+    assert.equal(operatorActivity({ store, target: f.repoRoot }).yourTurn, 1);
     assert.deepEqual(closed.turn, {
       owner: "stopped",
       reason: { kind: "pr-closed", prNumber: 12 },
     });
     assert.deepEqual(closed.publishPreview, { expectedHead });
+    assert.deepEqual(closed.nextAction, {
+      kind: "pr-closed",
+      prNumber: 12,
+      republish: true,
+      discard: true,
+    });
+    assert.deepEqual(
+      (await readOperatorGoalList(store, f.directory, "active"))[0]?.nextAction,
+      closed.nextAction,
+    );
+    const unreadable = join(state.root, "unreadable");
+    mkdirSync(unreadable);
+    writeFileSync(join(unreadable, "repository.git"), "");
+    assert.deepEqual(
+      (await readOperatorGoalList(store, unreadable, "active"))[0]?.nextAction,
+      { ...closed.nextAction, discard: false },
+    );
+    assert.deepEqual(
+      (await readOperatorGoal(store, unreadable, f.goalId))?.nextAction,
+      { ...closed.nextAction, discard: false },
+    );
     assert.deepEqual(
       await goalPublishAction(store, publisher, "goal.setAutoMerge", {
         id: f.goalId,
@@ -9444,11 +9504,19 @@ test(
       goalId: f.goalId,
     });
     assert.equal(store.goalMergeCompletion(f.goalId), null);
+    assert.deepEqual(operatorGoalList(store, "active")[0]?.nextAction, {
+      kind: "merged",
+      completion: null,
+    });
     store.startExecution(queued.id);
     store.finishExecution(queued.id, "cancelled");
     const detail = (await readOperatorGoal(store, f.directory, f.goalId))!;
     assert.equal(detail.publish.state, "merged");
     assert.equal(detail.mergeCompletion?.mergedHead, f.integratedHead);
+    assert.deepEqual(detail.nextAction, {
+      kind: "merged",
+      completion: detail.mergeCompletion,
+    });
     assert.partialDeepStrictEqual(
       await goalPublishAction(store, undefined, "goal.completeAfterMerge", {
         id: f.goalId,

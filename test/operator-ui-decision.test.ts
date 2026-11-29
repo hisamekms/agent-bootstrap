@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { createPreviewMethods } from "../spike/operator-ui/preview-fixtures.ts";
+import { goalPublishConfirmation } from "../src/publish/protocol.ts";
 import { disclosure, restoreFocus } from "../src/operator-ui/web/dom.ts";
 import {
   createHostPanel,
@@ -14,14 +15,15 @@ import {
   workplaceStopControls,
 } from "../src/operator-ui/web/panel.ts";
 import type { WorkplaceChannel } from "../src/operator-ui/web/channel.ts";
-import type {
-  Activity,
-  AgentDecision,
-  GoalDetail,
-  Methods,
-  PanelInboxItem,
-  Proposal,
-  Problem,
+import {
+  countYourTurn,
+  type Activity,
+  type AgentDecision,
+  type GoalDetail,
+  type Methods,
+  type PanelInboxItem,
+  type Proposal,
+  type Problem,
 } from "../src/operator-ui/web/protocol.ts";
 
 class TestElement extends EventTarget {
@@ -174,6 +176,9 @@ class TestElement extends EventTarget {
     this.attributes.delete(key);
   }
 
+  getAttribute(key: string) {
+    return this.attributes.get(key) ?? null;
+  }
   setAttribute(key: string, value: string) {
     this.attributes.set(key, value);
   }
@@ -1392,18 +1397,16 @@ test("the popover groups problems and resets confirmations while tracking approv
             result = approved
               ? [
                   {
-                    id: "goal-id",
-                    ref: "G12",
+                    ...fixtureGoal("goal-id", "G12"),
                     title: "Title",
-                    status: "active",
-                    progress: { total: 0 },
                     decomposition: {
                       executionId: null,
                       blockedReason: null,
                       status: null,
                       retryable: false,
                     },
-                    turn: { reason: { kind: "not-planned" } },
+                    turn: { owner: "ai", reason: { kind: "decomposing" } },
+                    nextAction: { kind: "decomposing" },
                   },
                 ]
               : [];
@@ -1416,7 +1419,7 @@ test("the popover groups problems and resets confirmations while tracking approv
           case "proposal.answer":
             approved = true;
             rows = [];
-            activity.yourTurn = 1;
+            activity.yourTurn = 0;
             result = { id, ok: true };
             break;
           case "concierge.draft":
@@ -1436,7 +1439,7 @@ test("the popover groups problems and resets confirmations while tracking approv
   host.connect();
   await settle();
   assert.ok(
-    byName(pill, "いま。 AI 作業中 1 件、順番待ち 0 件、あなたの番 1 件"),
+    byName(pill, "いま。 AI 作業中 1 件、順番待ち 0 件、あなたの番 2 件"),
   );
   assert.equal(elements.get("badge-decisions")!.textContent, "1");
   assert.equal(elements.get("badge-problems")!.textContent, "1");
@@ -1784,7 +1787,7 @@ test("decision counts agree across the tab, pill, popover, and Goal list", async
           running: [],
           queued: [],
           queuedCount: 0,
-          yourTurn: 3,
+          yourTurn: countYourTurn([goal], rows, []),
         },
         "proposal.get": details(first),
         "environment.status": { state: "disabled" },
@@ -1835,6 +1838,7 @@ test("decision counts agree across the tab, pill, popover, and Goal list", async
   elements.get("tab-goals")!.dispatchEvent(new Event("click"));
   await settle();
   const goals = elements.get("goal-content")!;
+  assert.match(goals.visibleText, /あなたの番 · 1/);
   assert.equal(byName(goals, /あなたの番。 判断 1 件/)?.title, "判断 1 件");
   assert.ok(byName(goals, "Task 0 / 0 完了、実行中 0、待機 0、失敗 0"));
   click(`inline:${goal.id}`, goals);
@@ -1850,6 +1854,7 @@ test("decision counts agree across the tab, pill, popover, and Goal list", async
   ai.open = true;
   ai.dispatchEvent(new Event("toggle"));
   rows = rows.slice(1).reverse();
+  goal.turn = { owner: "ai", reason: { kind: "queued" } };
   await host.refresh();
   assert.equal(inbox.querySelector("details.fold")!.open, true);
   assert.equal(elements.get("badge-decisions")!.textContent, "");
@@ -1936,6 +1941,10 @@ test("Goal list folds done Goals and offers inline answers only for human decisi
   elements.get("tab-goals")!.dispatchEvent(new Event("click"));
   await settle();
   const goals = elements.get("goal-content")!;
+  assert.match(
+    goals.visibleText,
+    /止まっている · 0手を打つ人がいないまま止まっている Goal はありません。/,
+  );
   const done = goals.querySelector("details.fold")!;
   assert.equal(done.open, false);
   assert.equal(done.visibleText, "終わった（2 件）");
@@ -1951,6 +1960,273 @@ test("Goal list folds done Goals and offers inline answers only for human decisi
     findAction("takeover:goal-registration:ai-goal-1", goals),
     undefined,
   );
+});
+
+test("Goal rows group next actions and keep cancelled Tasks in the completed fold", async (t) => {
+  const { click, findAction, elements } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  let showAvailableActions = true;
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      if (method === "goal.list" && !showAvailableActions)
+        return methods["goal.list"]({}).map((goal) => {
+          const next = goal.nextAction;
+          switch (next?.kind) {
+            case "pr-closed":
+              return {
+                ...goal,
+                nextAction: { ...next, republish: false, discard: false },
+              };
+            case "merged":
+              return { ...goal, nextAction: { ...next, completion: null } };
+            case "failed":
+              return next.task
+                ? {
+                    ...goal,
+                    nextAction: {
+                      ...next,
+                      task: { ...next.task, retry: null },
+                    },
+                  }
+                : goal;
+            default:
+              return goal;
+          }
+        });
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  host.connect();
+  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  await settle();
+  const goals = elements.get("goal-content")!;
+  const row = (ref: string) =>
+    findAction(`goal-${ref}`, goals)?.closest(".goal-row");
+  for (const [ref, heading, guidance] of [
+    ["G1", /あなたの番 · \d+/, /判断待ち 6 件の内容を確認/],
+    ["G3", /あなたの番 · \d+/, /Concierge に Goal を Task に分ける/],
+    ["G4", /あなたの番 · \d+/, /G4-1 が失敗しました/],
+    ["G13", /あなたの番 · \d+/, /もう一度 PR を出すか、この Goal を取り消すか/],
+    ["G15", /あなたの番 · \d+/, /GitHub でマージ内容を確認/],
+    ["G19", /あなたの番 · \d+/, /コミット規約に合う PR タイトルを入力/],
+    ["G20", /止まっている · 1/, /GitHub のチェック結果を待っています/],
+    ["G21", /あなたの番 · \d+/, /G21-1 が止まっています/],
+    ["G25", /あなたの番 · \d+/, /ホストで実行する検査の内容を確認/],
+  ] as const) {
+    assert.match(
+      row(ref)?.closest(".goal-group")?.querySelector("h3")?.textContent ?? "",
+      heading,
+      ref,
+    );
+    assert.match(
+      row(ref)?.querySelector(".goal-next-text")?.visibleText ?? "",
+      guidance,
+      ref,
+    );
+  }
+  assert.equal(
+    row("G20")?.querySelector(".goal-next")?.querySelector("button"),
+    undefined,
+  );
+  assert.equal(
+    row("G20")?.querySelector(".goal-next")?.querySelector("a")?.textContent,
+    "PR #20 を開く",
+  );
+  assert.equal(row("G9")?.querySelector(".goal-next"), undefined);
+  assert.equal(row("G14"), undefined);
+  const done = findAction("done-goals", goals)!.parent!;
+  const cancelled = findAction("cancelled-goals", done)!.parent!;
+  assert.equal(done.open, false);
+  done.open = true;
+  assert.equal(cancelled.open, false);
+  assert.equal(
+    cancelled.visibleText,
+    "取り消した Goal · 3 件（何もしなくて大丈夫です）",
+  );
+  cancelled.open = true;
+  assert.match(cancelled.visibleText, /G22.*Task なし/);
+  assert.match(cancelled.visibleText, /G23.*G23-1 失敗/);
+  assert.doesNotMatch(cancelled.visibleText, /次にやること/);
+  showAvailableActions = false;
+  host.connect();
+  await settle();
+  assert.equal(findAction("publish:goal-G13", goals), undefined);
+  assert.equal(findAction("publish-discard:goal-G13", goals), undefined);
+  assert.equal(findAction("complete-after-merge:goal-G15", goals), undefined);
+  const task = methods["task.get"]({ id: "G4-1" });
+  assert.equal(findAction(`retry:${task.id}`, goals), undefined);
+  assert.equal(
+    findAction(`next-task:${task.id}`, goals)?.textContent,
+    "Task を開く",
+  );
+  click("next-decision:goal-G1", goals);
+  await settle();
+  assert.equal(elements.get("decisions")!.hidden, false);
+
+  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  await settle();
+  click("goal-G13", goals);
+  await settle();
+  assert.ok(byName(goals, /あなたの番。 PR #14 · クローズ済み/));
+});
+
+test("Goal row actions reuse the existing confirmation payloads and navigation", async (t) => {
+  const { click, findAction, elements } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const closed = methods["goal.get"]({ id: "G13" });
+  const failing = methods["goal.get"]({ id: "G19" });
+  const merged = methods["goal.get"]({ id: "G15" });
+  const task = methods["task.get"]({ id: "G4-1" });
+  const idle = methods["task.get"]({ id: "G21-1" });
+  const requests: Array<[string, unknown]> = [];
+  let busy = false;
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ): Promise<Methods[M]["result"]> {
+      requests.push([method, params]);
+      if (
+        busy &&
+        method === "goal.get" &&
+        (params as { id: string }).id === closed.id
+      ) {
+        const next = closed.nextAction;
+        assert.ok(next && "discard" in next);
+        return {
+          ...closed,
+          nextAction: { ...next, discard: false },
+        } as Methods[M]["result"];
+      }
+      if (
+        method === "goal.publish" &&
+        (params as Methods["goal.publish"]["params"]).id === closed.id
+      )
+        return closed.publish as Methods[M]["result"];
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  host.connect();
+  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  await settle();
+  const goals = elements.get("goal-content")!;
+  const calls = (method: string) =>
+    requests.filter(([name]) => name === method).map(([, params]) => params);
+  for (const goal of [closed, failing]) {
+    const key = `publish:${goal.id}`;
+    const { expectedHead } = goal.publishPreview!;
+    const confirm = goalPublishConfirmation(goal.ref, expectedHead);
+    const before = calls("goal.publish").length;
+    click(key, goals);
+    await settle();
+    assert.equal(calls("goal.publish").length, before);
+    assert.equal(findAction(`${key}:confirm`, goals)?.disabled, true);
+    const input = byName(goals, "確認の文言")!;
+    input.value = "publish-goal wrong";
+    input.dispatchEvent(new Event("input"));
+    assert.equal(findAction(`${key}:confirm`, goals)?.disabled, true);
+    input.value = confirm;
+    input.dispatchEvent(new Event("input"));
+    const title = byName(goals, "PR タイトル");
+    if (goal === failing) {
+      assert.ok(title);
+      title.value = "fix: 利用明細を更新";
+    } else assert.equal(title, undefined);
+    click(`${key}:confirm`, goals);
+    await settle();
+    assert.deepEqual(calls("goal.publish").at(-1), {
+      id: goal.id,
+      expectedHead,
+      confirm,
+      expectedPr: goal === closed ? { number: 14, state: "closed" } : null,
+      ...(title && { operatorTitle: title.value }),
+    });
+  }
+
+  const discard = `publish-discard:${closed.id}`;
+  assert.equal(
+    findAction(discard, goals)?.getAttribute("aria-label"),
+    "G13 を取り消す",
+  );
+  assert.equal(
+    findAction(`publish:${closed.id}`, goals)?.getAttribute("aria-label"),
+    "G13 をもう一度送る",
+  );
+  busy = true;
+  click(discard, goals);
+  await settle();
+  assert.match(goals.visibleText, /Goal は作業中のため、取り消せません/);
+  assert.deepEqual(calls("goal.discard"), []);
+  busy = false;
+  click(discard, goals);
+  await settle();
+  assert.deepEqual(calls("goal.discard"), []);
+  assert.equal(
+    findAction(`${discard}:confirm`, goals)?.textContent,
+    "取り消しを確定",
+  );
+  assert.ok(byName(goals, "G13 の 取り消しを確定"));
+  assert.ok(byName(goals, "G13 の キャンセル"));
+  click(`${discard}:cancel`, goals);
+  await settle();
+  assert.deepEqual(calls("goal.discard"), []);
+  click(discard, goals);
+  await settle();
+  click(`${discard}:confirm`, goals);
+  await settle();
+  assert.deepEqual(calls("goal.discard"), [
+    {
+      id: closed.id,
+      confirm: closed.ref,
+      expectedHead: closed.head,
+      expectedClosedPrNumber: 14,
+    },
+  ]);
+  assert.equal(findAction(discard, goals), undefined);
+
+  const merge = `complete-after-merge:${merged.id}`;
+  const { confirm } = merged.mergeCompletion!;
+  click(merge, goals);
+  await settle();
+  assert.deepEqual(calls("goal.completeAfterMerge"), []);
+  assert.equal(
+    findAction(`${merge}:confirm`, goals)?.textContent,
+    "完了を確定",
+  );
+  assert.ok(byName(goals, "G15 の 完了を確定"));
+  click(`${merge}:confirm`, goals);
+  await settle();
+  assert.deepEqual(calls("goal.completeAfterMerge"), [
+    { id: merged.id, confirm },
+  ]);
+
+  click(`retry:${task.id}`, goals);
+  assert.match(goals.visibleText, /同じ内容でやり直します（予算はリセット）/);
+  assert.ok(byName(goals, "G4 の やり直しを確定"));
+  assert.ok(byName(goals, "G4 の 戻す"));
+  assert.deepEqual(calls("task.retry"), []);
+  click(`confirm:${task.id}`, goals);
+  await settle();
+  assert.deepEqual(calls("task.retry"), [{ id: task.id, expectedRetries: 0 }]);
+  assert.equal(findAction(`retry:${task.id}`, goals), undefined);
+
+  click("plan:G3", goals);
+  await settle();
+  assert.match(JSON.stringify(calls("concierge.draft")), /G3.*Task/);
+  click(`next-task:${idle.id}`, goals);
+  await settle();
+  assert.deepEqual(calls("task.get"), [{ id: idle.id }]);
 });
 
 test("Workplace preview fixtures render refs, turns, and all Goal tabs", async (t) => {
@@ -2266,6 +2542,7 @@ test("host-check decisions require a single-item read and both acknowledgements"
   };
   const host = createHostPanel({
     socket: { readyState: 1 },
+    allowHostChecks: true,
     async request<M extends keyof Methods>(
       method: M,
       params: Methods[M]["params"],
@@ -2277,6 +2554,11 @@ test("host-check decisions require a single-item read and both acknowledgements"
   await settle();
   assert.equal(findAction(`approve:${card}`, inbox), undefined);
   assert.equal(findAction(`choose:${card}`, inbox), undefined);
+  assert.equal(
+    findAction(`detail:${card}`, inbox)?.textContent,
+    "ホスト検査の詳細",
+  );
+  assert.ok(findAction(`reject:${card}`, inbox));
   click(`detail:${card}`, inbox);
   await settle();
   const detail = elements.get("host-check-detail")!;
@@ -2359,6 +2641,68 @@ test("host-check decisions require a single-item read and both acknowledgements"
   assert.equal(detail.hidden, true);
 });
 
+test("Goal list opens its host-check proposal and explains when approval is disabled", async (t) => {
+  const { elements, click, findAction } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const goal = methods["goal.get"]({ id: "G25" });
+  const next = goal.nextAction;
+  assert.ok(next?.kind === "host-check");
+  const proposal = methods["proposal.get"]({ id: next.proposal.id });
+  assert.ok(proposal.kind === "host-check" && proposal.title);
+  assert.notEqual(proposal.title, goal.title);
+  const requests: Array<[string, unknown]> = [];
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    allowHostChecks: false,
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      requests.push([method, params]);
+      if (method === "inbox.list")
+        return methods["inbox.list"]({}).filter(
+          (item) => item.kind !== "host-check",
+        ) as Methods[M]["result"];
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  host.connect();
+  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  await settle();
+  const goals = elements.get("goal-content")!;
+  const action = `next-host-check:${goal.id}`;
+  assert.equal(
+    findAction(action, goals)?.textContent,
+    "ホスト検査の詳細を開く",
+  );
+  assert.equal(findAction(`next-decision:${goal.id}`, goals), undefined);
+  click(action, goals);
+  await settle();
+  const detail = elements.get("host-check-detail")!;
+  assert.ok(detail.visibleText.includes(proposal.title));
+  assert.ok(!detail.visibleText.includes(goal.title));
+  assert.deepEqual(
+    requests.filter(([name]) => name === "proposal.get").at(-1),
+    ["proposal.get", { id: next.proposal.id }],
+  );
+  assert.match(
+    detail.visibleText,
+    /承認を受け付けない設定.*--dev-bridge-host-checks/,
+  );
+  for (const key of ["exposure", "paths", "approve", "integrate"])
+    assert.equal(findAction(`host-check:${key}`, detail)?.disabled, true, key);
+  click("host-check:reject", detail);
+  await settle();
+  assert.deepEqual(
+    requests.filter(([name]) => name === "proposal.answer"),
+    [["proposal.answer", { ...next.proposal, decision: "reject" }]],
+  );
+  assert.equal(goals.hidden, false);
+});
+
 test("Task detail opens the host-check decision and sends protected paths for combined approval", async (t) => {
   const { elements, click, findAction } = hostDocument(t);
   const methods = createPreviewMethods(
@@ -2375,6 +2719,7 @@ test("Task detail opens the host-check decision and sends protected paths for co
   };
   const host = createHostPanel({
     socket: { readyState: 1 },
+    allowHostChecks: true,
     async request<M extends keyof Methods>(
       method: M,
       params: Methods[M]["params"],
@@ -2386,9 +2731,9 @@ test("Task detail opens the host-check decision and sends protected paths for co
   host.connect();
   elements.get("tab-goals")!.dispatchEvent(new Event("click"));
   await settle();
-  click("goal-G19", goals);
+  click("goal-G25", goals);
   await settle();
-  click("task-G19-2", goals);
+  click("task-G25-2", goals);
   await settle();
   click("task-decision", goals);
   await settle();
@@ -2450,6 +2795,7 @@ test("an open host-check detail disables answers when a revision replaces the pr
   methods["proposal.answer"] = () => assert.fail("stale answer sent");
   const host = createHostPanel({
     socket: { readyState: 1 },
+    allowHostChecks: true,
     async request<M extends keyof Methods>(
       method: M,
       params: Methods[M]["params"],
@@ -2505,16 +2851,16 @@ test("Task detail shows running elapsed time, passed results, and a collapsed ma
   await settle();
   const goals = elements.get("goal-content")!;
   async function openTask(number: number) {
-    click("goal-G19", goals);
+    click("goal-G25", goals);
     await settle();
-    click(`task-G19-${number}`, goals);
+    click(`task-G25-${number}`, goals);
     await settle();
   }
   await openTask(3);
   assert.match(goals.visibleText, /実行中runtime/);
   assert.equal(
     goals.querySelector(".elapsed")?.dataset.startedAt,
-    methods["task.get"]({ id: "G19-3" }).runningHostCheck?.startedAt,
+    methods["task.get"]({ id: "G25-3" }).runningHostCheck?.startedAt,
   );
   assert.notEqual(goals.querySelector(".elapsed")?.visibleText, "—");
   for (const number of [4, 5, 6, 7]) {
@@ -2824,12 +3170,17 @@ test("Goal overview shows PR facts, confirms its project method, and limits link
   click(`pr-close:${failed.id}`, root);
   assert.match(
     root.visibleText,
-    /PR #13 を閉じます。Goal は「止まっている」に移ります。/,
+    /PR #13 を閉じます。Goal は「あなたの番」に移ります。/,
   );
   click(`pr-close:${failed.id}:confirm`, root);
   await settle();
-  render(failed);
+  const closed = methods["goal.get"]({ id: failed.id });
+  render(closed);
   assert.ok(findAction(`publish-discard:${failed.id}`, root));
+  const next = closed.nextAction;
+  assert.ok(next && "discard" in next && next.discard);
+  render({ ...closed, nextAction: { ...next, discard: false } });
+  assert.equal(findAction(`publish-discard:${failed.id}`, root), undefined);
 
   const pending = methods["goal.get"]({ id: "G16" });
   render(pending);
@@ -2892,7 +3243,7 @@ test("Workplace PR cards use a split menu, confirm the choice, and move armed PR
   host.connect();
   await settle();
   assert.equal(badge.textContent, "14");
-  assert.match(pill.title, /あなたの番 14 件/);
+  assert.match(pill.title, /あなたの番 15 件/);
   assert.ok(byName(inbox, "PR のマージ"));
   assert.ok(byName(inbox, "通過 5"));
   assert.ok(byName(inbox, "GitHub のレビュー 承認"));
@@ -2958,7 +3309,7 @@ test("Workplace PR cards use a split menu, confirm the choice, and move armed PR
   click(`pr-auto:${pending}:confirm`, inbox);
   await settle();
   assert.equal(badge.textContent, "13");
-  assert.match(pill.title, /あなたの番 13 件/);
+  assert.match(pill.title, /あなたの番 14 件/);
   assert.match(inbox.visibleText, /自動マージ待ち（2 件）/);
 
   click(`pr-off:${armed}`, inbox);
@@ -2966,7 +3317,7 @@ test("Workplace PR cards use a split menu, confirm the choice, and move armed PR
   click(`pr-off:${armed}:confirm`, inbox);
   await settle();
   assert.equal(badge.textContent, "14");
-  assert.match(pill.title, /あなたの番 14 件/);
+  assert.match(pill.title, /あなたの番 15 件/);
 
   elements.get("tab-goals")!.dispatchEvent(new Event("click"));
   await settle();
@@ -3138,7 +3489,7 @@ function goalChannel(goals: GoalDetail[]): WorkplaceChannel {
   } as unknown as WorkplaceChannel;
 }
 
-test("the Goal overview retries admission failures and recoverable Planner runs", async (t) => {
+test("the Goal list and overview retry automatic decomposition", async (t) => {
   const { click, findAction, elements } = hostDocument(t);
   const goal = fixtureGoal("goal-1", "G1");
   goal.decomposition = {
@@ -3148,6 +3499,11 @@ test("the Goal overview retries admission failures and recoverable Planner runs"
     retryable: true,
   };
   const channel = goalChannel([goal]);
+  const showRetry = () => {
+    goal.turn = { owner: "human", reason: { kind: "retry-decomposition" } };
+    goal.nextAction = { kind: "retry-decomposition" };
+  };
+  showRetry();
   const request = channel.request.bind(channel);
   let retries = 0;
   channel.request = async <M extends keyof Methods>(
@@ -3163,6 +3519,8 @@ test("the Goal overview retries admission failures and recoverable Planner runs"
         blockedReason: null,
         retryable: false,
       };
+      goal.turn = { owner: "ai", reason: { kind: "decomposing" } };
+      goal.nextAction = { kind: "decomposing" };
       return { id: goal.id } as Methods[M]["result"];
     }
     return request(method, params);
@@ -3172,13 +3530,29 @@ test("the Goal overview retries admission failures and recoverable Planner runs"
   host.connect();
   elements.get("tab-goals")!.dispatchEvent(new Event("click"));
   await settle();
-  click("goal-1", goals);
-  await settle();
-  assert.match(goals.visibleText, /Planner を待ち行列に追加できませんでした/);
+  assert.match(goals.visibleText, /次にやること: Task 分割を再試行/);
   click("retry-decomposition:goal-1", goals);
   await settle();
   assert.equal(retries, 1);
-  assert.match(goals.visibleText, /Planner の開始を待っています/);
+  assert.match(goals.visibleText, /次にやること: Task に分けています/);
+  assert.equal(findAction("retry-decomposition:goal-1", goals), undefined);
+  assert.equal(findAction("plan:G1", goals), undefined);
+  click("goal-1", goals);
+  await settle();
+  assert.match(goals.visibleText, /Task に分けています/);
+  goal.decomposition = {
+    executionId: null,
+    blockedReason: "enqueue-failed",
+    status: null,
+    retryable: true,
+  };
+  showRetry();
+  await host.refresh();
+  assert.match(goals.visibleText, /Planner を待ち行列に追加できませんでした/);
+  click("retry-decomposition:goal-1", goals);
+  await settle();
+  assert.equal(retries, 2);
+  assert.match(goals.visibleText, /Task に分けています/);
   assert.equal(findAction("retry-decomposition:goal-1", goals), undefined);
   goal.decomposition = {
     executionId: "failed-run",
@@ -3186,10 +3560,13 @@ test("the Goal overview retries admission failures and recoverable Planner runs"
     blockedReason: null,
     retryable: true,
   };
+  showRetry();
   await host.refresh();
   assert.match(goals.visibleText, /Planner の実行を完了できませんでした/);
   assert.ok(findAction("retry-decomposition:goal-1", goals));
   goal.decomposition = { ...goal.decomposition, retryable: false };
+  goal.turn = { owner: "idle", reason: { kind: "idle" } };
+  goal.nextAction = { kind: "waiting-for-work" };
   await host.refresh();
   assert.equal(findAction("retry-decomposition:goal-1", goals), undefined);
 });

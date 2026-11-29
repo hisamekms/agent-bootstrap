@@ -122,7 +122,10 @@ test("preview fixtures cover Workplace panes and keep answers in memory", () => 
     assert.equal(
       turn.owner === "human",
       count > 0 ||
-        (turn.reason.kind === "pr-open" && !publish.autoMergeEnabled),
+        turn.reason.kind === "retry-decomposition" ||
+        (turn.reason.kind === "pr-open" &&
+          !publish.autoMergeEnabled &&
+          Object.keys(methods["goal.get"]({ id }).prActions ?? {}).length > 0),
       id,
     );
     if (count) assert.deepEqual(turn.reason, { kind: "approvals", count });
@@ -149,7 +152,7 @@ test("preview fixtures cover Workplace panes and keep answers in memory", () => 
   assert.equal(detailed.policyOverrides["task-registration"], "human");
   const activity = methods["activity.get"]({});
   assert.ok(activity.running.length);
-  assert.equal(activity.yourTurn, 18);
+  assert.equal(activity.yourTurn, 15);
   const exportable = methods["goal.get"]({ id: "G5" });
   assert.equal(exportable.turn.reason.kind, "exportable");
   assert.ok(exportable.exportPreview);
@@ -200,7 +203,28 @@ test("preview fixtures cover Workplace panes and keep answers in memory", () => 
   );
   const outcomes = methods["proposal.answerMany"]({ answers: approvals });
   assert.ok(outcomes.every((outcome) => "ok" in outcome));
-  assert.equal(methods["goal.list"]({}).length, goals.length + 1);
+  const afterApproval = methods["goal.list"]({});
+  assert.equal(afterApproval.length, goals.length + 1);
+  const created = afterApproval.find(
+    ({ id }) => !goals.some((goal) => goal.id === id),
+  );
+  assert.ok(created?.decomposition);
+  assert.deepEqual(created.turn, {
+    owner: "ai",
+    reason: { kind: "decomposing" },
+  });
+  assert.deepEqual(created.nextAction, { kind: "decomposing" });
+
+  const beforeRetry = methods["activity.get"]({}).yourTurn;
+  const blocked = methods["goal.get"]({ id: "G24" });
+  assert.deepEqual(blocked.nextAction, { kind: "retry-decomposition" });
+  assert.deepEqual(methods["goal.retryDecomposition"]({ id: blocked.id }), {
+    id: blocked.id,
+  });
+  assert.deepEqual(methods["goal.get"]({ id: blocked.id }).nextAction, {
+    kind: "decomposing",
+  });
+  assert.equal(methods["activity.get"]({}).yourTurn, beforeRetry - 1);
   assert.equal(
     methods["goal.get"]({ id: detailed.id }).progress.done,
     completedBefore + 1,
@@ -290,24 +314,31 @@ test(
             "open",
             () => {
               socket.send(JSON.stringify({ token: url.hash.slice(1) }));
-              socket.send(
-                JSON.stringify({ id: 1, method: "inbox.list", params: {} }),
-              );
             },
             { once: true },
           );
-          socket.addEventListener(
-            "message",
-            ({ data }) => {
-              clearTimeout(timer);
-              try {
-                resolve(JSON.parse(data as string));
-              } catch (error) {
-                reject(error);
+          let ready = false;
+          socket.addEventListener("message", ({ data }) => {
+            try {
+              const message = JSON.parse(data as string);
+              if (!ready) {
+                assert.deepEqual(message, {
+                  method: "bridge.ready",
+                  params: { allowHostChecks: true },
+                });
+                ready = true;
+                socket.send(
+                  JSON.stringify({ id: 1, method: "inbox.list", params: {} }),
+                );
+              } else if (message.id === 1) {
+                clearTimeout(timer);
+                resolve(message);
               }
-            },
-            { once: true },
-          );
+            } catch (error) {
+              clearTimeout(timer);
+              reject(error);
+            }
+          });
           socket.addEventListener(
             "error",
             () => {

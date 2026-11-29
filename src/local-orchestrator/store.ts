@@ -6982,6 +6982,7 @@ ${result.tail}`,
         WHERE kind IN ('execution.queued', 'execution.started', 'execution.finished',
           'environment.started', 'environment.finished',
           'goal.registered', 'goal.status', 'goal.base-pinned', 'goal.base-updated',
+          'goal.decomposition-blocked', 'goal.decomposition-retried',
           'goal.exported', 'goal.auto-merge-set', 'publish.pushed', 'publish.pr-opened',
           'publish.auto-merge-set', 'publish.auto-merge-unavailable', 'publish.failed', 'publish.polled',
           'publish.pr-merged', 'publish.pr-closed',
@@ -7006,8 +7007,15 @@ ${result.tail}`,
       .all(goalIds ?? null);
     let total = 0;
     const byGoal = new Map<string, number>();
+    const hostCheckByGoal = new Map<string, { id: string; digest: string }>();
     for (const { goalId, ...row } of rows) {
       const proposal = proposalRecord(row);
+      if (
+        !forPublish &&
+        proposal.kind === "host-check" &&
+        this.#latestOpenHostCheckId(proposal.content.taskId) !== proposal.id
+      )
+        continue;
       // An unfinished integration blocks publication regardless of its approval policy.
       const gate =
         forPublish && proposal.kind === "integration"
@@ -7029,9 +7037,16 @@ ${result.tail}`,
       )
         continue;
       total++;
-      if (goalId !== null) byGoal.set(goalId, (byGoal.get(goalId) ?? 0) + 1);
+      if (goalId !== null) {
+        byGoal.set(goalId, (byGoal.get(goalId) ?? 0) + 1);
+        if (proposal.kind === "host-check" && !hostCheckByGoal.has(goalId))
+          hostCheckByGoal.set(goalId, {
+            id: proposal.id,
+            digest: proposal.digest,
+          });
+      }
     }
-    return { total, byGoal };
+    return { total, byGoal, hostCheckByGoal };
   }
 
   goalTurnFacts(goalIds: readonly string[]) {
@@ -7043,7 +7058,10 @@ ${result.tail}`,
       const selected = JSON.stringify(
         goalIds.map((id) => this.#goalId(identifier(id))),
       );
-      const approvals = this.#panelActionCounts(selected, forPublish).byGoal;
+      const { byGoal: approvals, hostCheckByGoal } = this.#panelActionCounts(
+        selected,
+        forPublish,
+      );
       const rows = this.#db
         .query<{
           goalId: string;
@@ -7055,6 +7073,8 @@ ${result.tail}`,
           awaitingIntegration: number;
           failedRef: string | null;
           failedCode: string;
+          lastTaskRef: string | null;
+          lastTaskStatus: TaskRow["status"] | null;
           runningRef: string | null;
           runningActor: ActorKind | null;
           executionActor: ActorKind | null;
@@ -7098,6 +7118,7 @@ ${result.tail}`,
                WHERE e.subject_id = failed.id AND e.subject_kind = 'task' AND e.kind = 'task.status'
                ORDER BY e.rowid DESC LIMIT 1
              ), 'unknown') AS failedCode,
+             lastTask.ref AS lastTaskRef, lastTask.status AS lastTaskStatus,
              running.ref AS runningRef, json_extract(running.content_json, '$.actor') AS runningActor,
              x.actor AS executionActor, xt.ref AS executionTaskRef,
              (coalesce(e.queued, 0) OR (g.status = 'active' AND coalesce(t.registered, 0))) AS queued,
@@ -7112,6 +7133,17 @@ ${result.tail}`,
            FROM selected g LEFT JOIN task_facts t ON t.goal_id = g.id
            LEFT JOIN tasks failed ON failed.rowid = t.firstFailed
            LEFT JOIN tasks running ON running.rowid = t.firstRunning
+           LEFT JOIN tasks lastTask ON g.status = 'cancelled' AND lastTask.id = (
+             SELECT task.id FROM tasks task
+             LEFT JOIN events e ON e.rowid = (
+               SELECT event.rowid FROM events event
+               WHERE event.subject_id = task.id AND event.subject_kind = 'task'
+                 AND event.kind = 'task.status'
+               ORDER BY event.rowid DESC LIMIT 1
+             )
+             WHERE task.goal_id = g.id
+             ORDER BY e.rowid DESC, task.rowid DESC LIMIT 1
+           )
            LEFT JOIN execution_facts e ON e.id = g.id
            LEFT JOIN executions x ON x.rowid = e.firstRunning
            LEFT JOIN tasks xt ON xt.id = x.task_id`,
@@ -7141,6 +7173,7 @@ ${result.tail}`,
                 ...(cancelled > 0 && { cancelled }),
               },
               approvals: approvals.get(goalId) ?? 0,
+              hostCheck: hostCheckByGoal.get(goalId),
             },
           ],
         ),

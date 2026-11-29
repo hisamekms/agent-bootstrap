@@ -161,6 +161,10 @@ export async function startWorkplacePreview(port = 0) {
           }
           clearTimeout(ws.data.authTimer);
           ws.data.authenticated = true;
+          send(ws, {
+            method: "bridge.ready",
+            params: { allowHostChecks: true },
+          });
           return;
         }
 
