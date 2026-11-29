@@ -62,6 +62,10 @@ import {
   type TaskPolicy,
 } from "./delegation.ts";
 import type { InboxRow } from "./inbox.ts";
+import {
+  operatorInstructionDigest,
+  operatorInstructionFile,
+} from "../operator-instruction.ts";
 import { slowSampleLimit } from "./slow-execution.ts";
 import { readPathViolations, type PathViolation } from "./path-violations.ts";
 import { createHash, randomUUID } from "node:crypto";
@@ -830,6 +834,7 @@ type GoalBaseUpdateKind = "branch" | "legacy" | "branchless";
 type LocalMainReader = (() => Promise<string>) | null;
 type ProposalAnswer = {
   digest: string;
+  operatorInstructionDigest?: string;
   approvalDigest?: string;
   acknowledgeExposure?: true;
   decision: Decision;
@@ -1921,6 +1926,7 @@ export class OrchestratorStore {
     const id = identifier(proposalId);
     const input = fields(answer, [
       "digest",
+      "operatorInstructionDigest",
       "approvalDigest",
       "acknowledgeExposure",
       "decision",
@@ -1938,6 +1944,14 @@ export class OrchestratorStore {
     )
       throw new ContractError();
     const answerer = parseAnswerer(input.answerer);
+    const instructionDigest = input.operatorInstructionDigest;
+    if (
+      Object.hasOwn(input, "operatorInstructionDigest") &&
+      (answerer.kind !== "agent" ||
+        typeof instructionDigest !== "string" ||
+        !digestPattern.test(instructionDigest))
+    )
+      throw new ContractError();
     const takeover = input.takeover;
     if (
       Object.hasOwn(input, "takeover") &&
@@ -2133,6 +2147,15 @@ export class OrchestratorStore {
           ((requiresBinding || binding !== null) && binding?.proposalId !== id)
         )
           throw new OrchestratorStoreError("approval-forbidden");
+        const note = integration
+          ? this.#integrationProposalRetryNote(id, integration.taskId)?.note
+          : undefined;
+        const expected =
+          note === undefined
+            ? undefined
+            : operatorInstructionDigest(operatorInstructionFile(note));
+        if (instructionDigest !== expected)
+          throw new OrchestratorStoreError("context-mismatch");
       }
 
       if (decision === "approve") {
@@ -2198,6 +2221,9 @@ export class OrchestratorStore {
         {
           approvalId,
           digest: row.digest,
+          ...(typeof instructionDigest === "string" && {
+            operatorInstructionDigest: instructionDigest,
+          }),
           gate,
           ...decisionPolicy,
           ...(reviewPaths?.length && {
@@ -2564,6 +2590,39 @@ export class OrchestratorStore {
           )
           .get(taskId, attempt)?.note,
     );
+  }
+
+  integrationProposalRetryNote(proposalId: string) {
+    const id = identifier(proposalId);
+    return this.#read(() => {
+      const proposal = this.#proposal(id);
+      if (proposal?.kind !== "integration") return;
+      const { taskId } = validateIntegrationContent(
+        JSON.parse(proposal.contentJson),
+      );
+      return this.#integrationProposalRetryNote(id, taskId);
+    });
+  }
+
+  #integrationProposalRetryNote(id: string, taskId: string) {
+    // A retry after the proposal was created belongs to another candidate.
+    const row = this.#db
+      .query<{ attempt: number; note: string | null }>(
+        `SELECT coalesce(json_extract(retry.data, '$.retries'), 0) AS attempt, n.note
+          FROM events created
+          LEFT JOIN events retry ON retry.rowid = (
+            SELECT rowid FROM events
+            WHERE subject_kind = 'task' AND subject_id = ?1 AND kind = 'task.retried'
+              AND rowid < created.rowid
+            ORDER BY rowid DESC LIMIT 1
+          )
+          LEFT JOIN task_retry_notes n ON n.task_id = ?1
+            AND n.attempt = json_extract(retry.data, '$.retries')
+          WHERE created.subject_kind = 'proposal' AND created.subject_id = ?2
+            AND created.kind = 'proposal.created'`,
+      )
+      .get(taskId, id);
+    if (row) return { attempt: row.attempt, note: row.note ?? undefined };
   }
 
   taskRetryHistory(taskId: string) {
@@ -7592,6 +7651,7 @@ ${result.tail}`,
           details: string | null;
           reasons: string | null;
           executionResult: string | null;
+          operatorInstructionDigest: unknown;
           goalId: string | null;
           taskId: string | null;
         }>(
@@ -7599,12 +7659,15 @@ ${result.tail}`,
         SELECT a.id, a.proposal_id AS proposalId, a.gate, a.decision AS result, a.at,
           a.policy, a.policy_source AS source, a.policy_details_json AS details,
           a.reasons_json AS reasons, e.result_json AS executionResult,
+          json_extract(d.data, '$.operatorInstructionDigest') AS operatorInstructionDigest,
           coalesce(g.id, json_extract(p.content_json, '$.goalId')) AS goalId,
           coalesce(t.id, json_extract(p.content_json, '$.taskId')) AS taskId
         FROM approvals a JOIN proposals p ON p.id = a.proposal_id
         LEFT JOIN goals g ON g.proposal_id = p.id
         LEFT JOIN tasks t ON t.proposal_id = p.id
         LEFT JOIN executions e ON e.id = json_extract(a.answerer_json, '$.executionId')
+        LEFT JOIN events d ON d.subject_kind = 'proposal' AND d.subject_id = p.id
+          AND d.kind = 'proposal.decided' AND json_extract(d.data, '$.approvalId') = a.id
         WHERE a.answerer_kind = 'agent' ORDER BY a.rowid DESC LIMIT ?
       `,
         )
@@ -7617,6 +7680,7 @@ ${result.tail}`,
         details,
         reasons,
         executionResult,
+        operatorInstructionDigest,
         ...row
       } of rows) {
         const entry = {
@@ -7625,6 +7689,10 @@ ${result.tail}`,
           setting: details
             ? (JSON.parse(details) as EffectivePolicy)
             : { policy, source },
+          ...(typeof operatorInstructionDigest === "string" &&
+            digestPattern.test(operatorInstructionDigest) && {
+              operatorInstructionDigest,
+            }),
           reasons: (() => {
             const modelReasons: unknown = reasons
               ? JSON.parse(reasons)

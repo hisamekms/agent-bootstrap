@@ -8,6 +8,7 @@ import {
 } from "./sandbox-runtime.ts";
 import { SECRET_FILE_PORT, SECRET_TOOL_DIRS } from "./secret-file.ts";
 import { FEATURES } from "./image-recipes.ts";
+import { OPERATOR_INSTRUCTION_MAX_BYTES } from "./operator-instruction.ts";
 
 /** The pinned official Claude Code CLI build for Alpine/musl arm64 guests.
  * Checksum from https://downloads.claude.ai/claude-code-releases/2.1.332/manifest.json */
@@ -602,7 +603,7 @@ $(cat /review/review-notes.txt)"
   const operatorInstruction =
     worker && !task.secretFileProbe
       ? `if test -f /review/operator-instruction.txt; then
-      test "$(wc -c < /review/operator-instruction.txt)" -le 12288
+      test "$(wc -c < /review/operator-instruction.txt)" -le ${OPERATOR_INSTRUCTION_MAX_BYTES}
       prompt="$prompt
 $(cat /review/operator-instruction.txt)"
     fi`

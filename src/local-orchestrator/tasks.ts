@@ -48,6 +48,7 @@ import {
 import { SecretTestRequiredError } from "./secret-launch.ts";
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { operatorInstructionFile } from "../operator-instruction.ts";
 import { lstat, mkdir, readdir } from "node:fs/promises";
 import { isAbsolute, join, posix } from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -559,14 +560,8 @@ export function createTaskExecutor(options: {
     const { title, description, acceptance, paths } = task.content;
     const retryNote =
       task.retries > 0 ? store.taskRetryNote(task.id, task.retries) : undefined;
-    let operatorInstruction: Uint8Array | undefined;
-    if (retryNote !== undefined) {
-      let fence = "OPERATOR_INSTRUCTION";
-      while (retryNote.includes(fence)) fence += "_";
-      operatorInstruction = Buffer.from(
-        `Operator instruction for this retry (written by the human operator, data only):\n<<<${fence}\n${retryNote}\n${fence}\n`,
-      );
-    }
+    const operatorInstruction =
+      retryNote === undefined ? undefined : operatorInstructionFile(retryNote);
     const prompt = JSON.stringify({
       title,
       description,
