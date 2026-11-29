@@ -633,14 +633,28 @@ again.
 
 The host provides the instruction as the read-only file
 `/review/operator-instruction.txt` to the Executor and Reviewer for that
-attempt, including revision rounds. A later retry needs its own instruction,
-and so does an attempt the host requeues itself (for example after a lock
-conflict); Task detail shows such retries as 指示なし. Tabs appear as four
-spaces in the retry history.
-Task detail shows the retry history and each instruction. The retry audit
-event records only the instruction's SHA-256 digest and character count.
-The attempt journal records the digest of the delivered file, which frames
-the instruction, so the two digests differ.
+attempt, including revision rounds, and to the agent Reviewer that evaluates
+its integration proposal. The approval Reviewer may use the instruction as
+evidence of the operator's decision and still judges the candidate within the
+Task's scope, acceptance criteria, and policy. A later retry carries an
+instruction only if the operator supplies one for that retry. Host requeues,
+such as after a lock conflict, appear as 指示なし in the Task's retry history.
+The history shows each saved instruction and displays tabs as four spaces.
+The retry audit event records only the instruction's SHA-256 digest and
+character count.
+The attempt journal, approval execution result, and agent's
+`proposal.decided` event record the SHA-256 digest of the delivered file.
+The file frames the instruction, so its digest differs from the retry audit
+event's digest. The host refuses an agent decision if the supplied digest
+does not match the file for the proposal's attempt. The delivered file counts
+toward the approval Reviewer's input limit, so a large candidate diff with an
+instruction can end the approval as oversized; decide such a proposal
+yourself.
+
+The host uses the attempt in effect when the proposal was created, so a later
+retry cannot replace the instruction. Approval requires the latest pending
+proposal when it starts and when its decision is recorded. A human takeover
+cancels a queued approval or supersedes a running one.
 
 Executor failure reason labels rely in part on guest-controlled signals,
 including exit statuses and result envelopes. The labels are advisory only.
