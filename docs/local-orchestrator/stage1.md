@@ -47,6 +47,14 @@ registration. Executor tasks must name at least one repository path.
 Researcher tasks have an empty path list and receive no repository.
 A trailing slash grants descendants of a path. Other paths match exactly.
 
+When omitted, a new Goal's `scope.profiles` includes `base`, `db`, `browser`,
+and the target's Bun toolchain profile. The toolchain comes from a Bun-family
+`verification.profile` and defaults to `bun` otherwise. The host rejects
+Goal and Task proposals or approvals using the other Bun-family profile
+with `toolchain-profile`. Stored records retain their declared profiles.
+An already registered Executor Task with a mismatched profile fails at start
+with the same code.
+
 The limits are 1,000 registered tasks per goal, 1–3,600,000 ms per
 execution, 0–10 retries per task and 1–10,000,000 model tokens. Accepted
 descriptions and individual acceptance entries are at most 20,000 UTF-16

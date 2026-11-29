@@ -610,9 +610,10 @@ agent-bootstrap approve <proposalId>
 ```
 
 With a custom `--db <path>`, also supply `--target <path>` when
-approving a Goal or showing, approving or rejecting an integration proposal.
-Use the same target path the launcher used so the CLI can read local
-`main` at Goal registration and find pinned integration candidates.
+approving a Goal or Bun Task, or when showing, approving or rejecting an
+integration proposal. Use the same target path the launcher used so the
+CLI can read local `main`, select the Bun toolchain and find pinned
+integration candidates.
 
 Treat the target state, audit, observability files, and persistent Claude
 conversation volume as sensitive.
@@ -877,9 +878,17 @@ and never reaches the network. After committing dependency changes to local
 Tasks using the stored environment show a cache hit (「キャッシュ」) in Task
 detail.
 
-Use the `bun` profile for Executor and Verification. Executor gets the
-packages for the Task base, and Verification gets the packages for the pinned
-candidate. Both can run commands such as `bun test` with workspace imports
+The target uses one Bun toolchain profile for Executor and Verification.
+Set `verification.profile` to `bun-glibc` for native glibc dependencies.
+An unset or non-Bun Verification profile defaults the Bun toolchain to `bun`.
+Environment build, status, and doctor use the target's toolchain profile.
+A Goal or Task that names the other Bun profile is rejected with
+`toolchain-profile`. After changing `verification.profile`, Goals registered
+earlier still list the old Bun profile in their scope. Their Bun Tasks then
+fall outside the scope and wait for a human. Re-draft such a Goal, or approve
+the scope loosening for its Tasks.
+Executor gets the packages for the Task base, and Verification gets the
+packages for the pinned candidate. Both can run commands such as `bun test` with workspace imports
 and tools from `node_modules/.bin`. Packages are excluded from candidate
 changes. The recent executions in Task detail show the keys and cache hits.
 

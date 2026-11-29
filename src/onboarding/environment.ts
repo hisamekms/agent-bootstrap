@@ -18,7 +18,10 @@ import { LocalGitIntegration } from "../git-integration.ts";
 import { resolveTarget } from "../local-orchestrator/target.ts";
 import { MISE_MSB, offlineMiseEnv } from "../mise-tools.ts";
 import { publishPrivateFile } from "../private-journal.ts";
-import { isBunProfile, type ProfileName } from "../sandbox-profiles.ts";
+import {
+  targetToolchainProfile,
+  type ProfileName,
+} from "../sandbox-profiles.ts";
 import type { ProfileLock, ProfileLockEntry } from "../profile-lock.ts";
 import type { BootstrapIo } from "./cli.ts";
 import { readLock, type Check, type Host } from "./prerequisites.ts";
@@ -135,7 +138,7 @@ export function projectEnvironmentProfile(
   lock: ProfileLock | undefined,
   verification: ProfileName | undefined,
 ) {
-  return lock?.profiles[isBunProfile(verification) ? verification : "bun"];
+  return lock?.profiles[targetToolchainProfile(verification)];
 }
 
 export async function inspectEnvironment(

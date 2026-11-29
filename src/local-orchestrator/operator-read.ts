@@ -529,7 +529,14 @@ export async function screenOperatorProposal(
     description: screen("description", content.description, true),
     acceptance: screenList("acceptance", content.acceptance, true),
   };
-  const registration = { ...common, diffStat: null, modelText };
+  const registration = {
+    ...common,
+    diffStat: null,
+    modelText,
+    ...(proposal.expectedToolchainProfile && {
+      expectedToolchainProfile: proposal.expectedToolchainProfile,
+    }),
+  };
   if (proposal.kind === "goal") {
     const { paths, ...scope } = proposal.content.scope;
     const screenedPaths = screenList("paths", paths);

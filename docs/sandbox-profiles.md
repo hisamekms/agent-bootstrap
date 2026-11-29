@@ -285,11 +285,13 @@ Java build when it runs, so the Debian image receives a glibc JDK.
 
 The Provisioner uses the consuming profile's image. Cache keys for Bun
 dependencies, mise tools, and artifacts keep Alpine and Debian builds
-separate. `environment build` builds the environment for the Verification
-profile only. When Verification uses `bun-glibc`, an Executor task on `bun`
-has no prebuilt environment and fails with `env-missing` unless
-`environment.autoBuild` is on. Run such Executor tasks on `bun-glibc` too, or
-turn on `autoBuild`.
+separate. Each target has one Bun toolchain profile. A Bun-family
+`verification.profile` selects `bun` or `bun-glibc`. An unset or non-Bun
+Verification profile selects the default toolchain, `bun`.
+Executor and Verification use the selected profile for Bun-family work.
+`environment build`, `environment status`, and doctor use that same profile.
+The orchestrator rejects Goal scopes and Tasks that name the other Bun profile
+with `toolchain-profile`.
 
 Bun 1.4.5 for glibc comes from the official aarch64 ZIP, staged at
 `.local/bun/1.4.5/bun-linux-aarch64.zip`. `BUN_GLIBC_ARCHIVE_SHA256` pins

@@ -65,8 +65,9 @@ network. After committing dependency changes to local `main`, run
 that use the stored environment show a cache hit (「キャッシュ」) in Task
 detail.
 
-Use the `bun` profile for the Executor and the configured Verification
-command. The Executor uses the Task base's environment on every attempt unless the
+Use the target's Bun toolchain profile for Executor and Verification Bun
+work. It follows a Bun-family `verification.profile` and defaults to `bun`.
+The Executor uses the Task base's environment on every attempt unless the
 Task declares a dependency update. Revisions start from the previous
 candidate's tree.
 Verification uses the pinned candidate's environment, even when the

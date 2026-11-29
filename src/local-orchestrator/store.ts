@@ -61,6 +61,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { closeSync, lstatSync, openSync } from "node:fs";
 import { createRequire } from "node:module";
 import {
+  targetToolchainProfile,
+  type BunProfileName,
+  type ProfileName,
+} from "../sandbox-profiles.ts";
+import {
   ACTOR_KINDS,
   GATES,
   ContractError,
@@ -74,6 +79,7 @@ import {
   goalBranch,
   identifier,
   integer,
+  mismatchesToolchain,
   oneOf,
   requestedLoosening,
   resolvePolicy,
@@ -163,6 +169,7 @@ export type StoreErrorCode =
   | "goal-export-record-failed"
   | "export-head-mismatch"
   | "task-constraints"
+  | "toolchain-profile"
   | "context-mismatch"
   | "local-main-unavailable"
   | "session-busy"
@@ -190,11 +197,12 @@ function readTaskEnvironment(
 
 export class OrchestratorStoreError extends Error {
   readonly code: StoreErrorCode;
-  constructor(code: StoreErrorCode) {
+  constructor(code: StoreErrorCode, message?: string) {
     super(
-      code === "session-busy"
-        ? "Local orchestrator is busy. If the launcher stopped, use the operator CLI reconcile command."
-        : `Local orchestrator store: ${code}`,
+      message ??
+        (code === "session-busy"
+          ? "Local orchestrator is busy. If the launcher stopped, use the operator CLI reconcile command."
+          : `Local orchestrator store: ${code}`),
     );
     this.name = "OrchestratorStoreError";
     this.code = code;
@@ -753,6 +761,7 @@ type HumanReviewTarget = Pick<IntegrationContent, "goalId" | "candidate"> & {
 export class OrchestratorStore {
   readonly #db: Connection;
   readonly #readLocalMain: LocalMainReader;
+  readonly #toolchainProfile: BunProfileName;
   #closed = false;
   #writeFailed = false;
   #changingGoalBranch = false;
@@ -760,14 +769,20 @@ export class OrchestratorStore {
   #reviewSnapshot: Map<string, readonly string[] | null> | undefined;
   #publishConfig: PublishConfig = publishDefaults;
 
-  private constructor(db: Connection, readLocalMain: LocalMainReader) {
+  private constructor(
+    db: Connection,
+    readLocalMain: LocalMainReader,
+    verificationProfile?: ProfileName,
+  ) {
     this.#db = db;
     this.#readLocalMain = readLocalMain;
+    this.#toolchainProfile = targetToolchainProfile(verificationProfile);
   }
 
   static open(
     filename: string,
     readLocalMain: LocalMainReader,
+    verificationProfile?: ProfileName,
   ): OrchestratorStore {
     let db: Connection | undefined;
     try {
@@ -931,7 +946,11 @@ export class OrchestratorStore {
           .get()?.journal_mode !== "wal"
       )
         throw new Error();
-      return new OrchestratorStore(connection, readLocalMain);
+      return new OrchestratorStore(
+        connection,
+        readLocalMain,
+        verificationProfile,
+      );
     } catch {
       try {
         db?.close();
@@ -1485,8 +1504,39 @@ export class OrchestratorStore {
     return { gate, loosening, ...answer } as const;
   }
 
+  get toolchainProfile(): BunProfileName {
+    return this.#toolchainProfile;
+  }
+
+  assertToolchainProfile(profile: ProfileName): void {
+    if (mismatchesToolchain(profile, this.toolchainProfile))
+      throw new OrchestratorStoreError(
+        "toolchain-profile",
+        `Use ${this.toolchainProfile} for Bun work on this target. The proposed profile is ${profile}.`,
+      );
+  }
+
+  #proposalToolchainMismatch(
+    proposal:
+      | { kind: "goal"; content: GoalContent }
+      | { kind: "task"; content: TaskContent }
+      | { kind: "integration" | "host-check" },
+  ) {
+    if (proposal.kind === "goal")
+      return proposal.content.scope.profiles.find((profile) =>
+        mismatchesToolchain(profile, this.toolchainProfile),
+      );
+    if (
+      proposal.kind === "task" &&
+      mismatchesToolchain(proposal.content.profile, this.toolchainProfile)
+    )
+      return proposal.content.profile;
+  }
+
   proposeGoal(content: unknown, origin: Origin): GoalReceipt {
-    const goal = validateGoalContent(content);
+    const goal = validateGoalContent(content, this.toolchainProfile);
+    for (const profile of goal.scope.profiles)
+      this.assertToolchainProfile(profile);
     const source = parseOrigin(origin);
     return this.#write((at) => {
       const policy = this.#goalPolicy(goal, source);
@@ -1611,6 +1661,7 @@ export class OrchestratorStore {
     expectedPlanningCommit?: string,
   ): PendingReceipt | RegisteredReceipt {
     const input = validateTaskContent(content);
+    this.assertToolchainProfile(input.profile);
     const source = parseOrigin(origin);
     return this.#write((at) => {
       const {
@@ -1927,9 +1978,13 @@ export class OrchestratorStore {
           throw new OrchestratorStoreError("approval-forbidden");
       }
 
-      if (decision === "approve" && task) {
-        const error = this.#taskApprovalError(task, goal!);
-        if (error) throw new OrchestratorStoreError(error);
+      if (decision === "approve") {
+        const mismatch = this.#proposalToolchainMismatch(proposal);
+        if (mismatch) this.assertToolchainProfile(mismatch);
+        if (task) {
+          const error = this.#taskApprovalError(task, goal!);
+          if (error) throw new OrchestratorStoreError(error);
+        }
       }
       if (
         decision === "approve" &&
@@ -2190,6 +2245,10 @@ export class OrchestratorStore {
       const task = taskRecord(required(this.#task(identifier(taskId))));
       const { id } = task;
       if (!this.#ready(task)) return null;
+      if (mismatchesToolchain(task.content.profile, this.toolchainProfile)) {
+        this.#setTaskStatus(id, "failed", "toolchain-profile", at);
+        return null;
+      }
       if (!this.#ownsGoalBranch(task.goalId)) {
         this.#setTaskStatus(id, "failed", "branch-collision", at);
         return null;
@@ -5108,6 +5167,10 @@ export class OrchestratorStore {
         ...proposal,
         ...this.#proposalRefs(proposal),
         ...policy,
+        ...(proposal.status === "pending" &&
+          this.#proposalToolchainMismatch(proposal) && {
+            expectedToolchainProfile: this.toolchainProfile,
+          }),
         ...proposalAnswerRequirements(
           proposal,
           policy.policy,
@@ -5166,6 +5229,9 @@ export class OrchestratorStore {
               this.#checkIntegrationTask(proposal.content, proposal.id);
               this.assertGoalScheduling(proposal.content.goalId);
             }
+            const mismatch = this.#proposalToolchainMismatch(proposal);
+            if (!allowRejectOnly && mismatch)
+              this.assertToolchainProfile(mismatch);
             if (proposal.kind === "task") {
               const task = proposal.content;
               const goal = goalRecord(required(this.#goal(task.goalId)));

@@ -294,6 +294,64 @@ test("Planner keeps the brief and context in files, records usage and submits a 
   assert.equal(store.getExecution(planned)?.status, "succeeded");
 });
 
+test("Planner sees the target toolchain and rejects a mismatched Task batch before proposing tasks", async () => {
+  using state = orchestratorFixture("local-runner-", undefined, "bun-glibc");
+  const { store } = state;
+  const { profiles: _profiles, ...scope } = goal.scope;
+  const sessionId = store.startSession("Concierge", "runtime").id;
+  const design = runner(store, {
+    runPlanner: async (plan, id) => {
+      const { contract } = JSON.parse(file(plan, "request.json"));
+      assert.match(
+        contract.answer.goals[0].scope["profiles?"],
+        /\[base, db, browser, bun-glibc\]/,
+      );
+      return response(id, { goals: [{ ...goal, scope }] });
+    },
+  });
+  const designId = await design.requestPlanner({ ...goalRequest, sessionId });
+  await design.drain();
+  assert.equal(store.getExecution(designId)?.status, "succeeded");
+  const proposal = store.listProposals({ status: "pending" })[0]!;
+  const { goalId } = store.decide(proposal.id, {
+    digest: store.getProposal(proposal.id)!.digest,
+    answerer: { kind: "human" },
+    decision: "approve",
+  });
+  assert.ok(goalId);
+  assert.deepEqual(store.getGoal(goalId)?.content.scope.profiles, [
+    "base",
+    "db",
+    "browser",
+    "bun-glibc",
+  ]);
+  const work = runner(store, {
+    runPlanner: async (plan, id) => {
+      const { contract } = JSON.parse(file(plan, "request.json"));
+      assert.match(
+        contract.answer.tasks[0].profile,
+        /base \| db \| browser \| bun-glibc/,
+      );
+      return response(id, { tasks: [task, { ...task, profile: "bun" }] });
+    },
+  });
+  const workId = await work.requestPlanner({
+    ...goalRequest,
+    mode: "task-decomposition",
+    sessionId,
+    goalId,
+  });
+  await work.drain();
+  const execution = store.getExecution(workId);
+  assert.equal(execution?.status, "failed");
+  assert.partialDeepStrictEqual(execution?.result, {
+    code: "toolchain-profile",
+    next: "Use bun-glibc for Bun work on this target. The proposed profile is bun.",
+  });
+  assert.equal(store.listProposals({ status: "pending" }).length, 0);
+  assert.equal(store.listTasks(goalId).length, 0);
+});
+
 test("Planner rejects a non-base profile for an Executor with a secret grant before proposing tasks", async () => {
   using state = orchestratorFixture("local-runner-");
   const { store } = state;

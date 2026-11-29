@@ -445,8 +445,10 @@ async function launchConcierge(
   try {
     workplace?.signal.throwIfAborted();
     if (!volumeShell)
-      store = OrchestratorStore.open(join(directory, "state.db"), () =>
-        localMainCommit(repoRoot, true),
+      store = OrchestratorStore.open(
+        join(directory, "state.db"),
+        () => localMainCommit(repoRoot, true),
+        verificationConfig?.profile,
       );
     console.log(`Audit database ${displayedAuditPath}`);
     if (!volumeShell && !workplace)

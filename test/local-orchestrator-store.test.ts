@@ -91,6 +91,82 @@ function goalId(content: unknown = goal): string {
   return registered.goalId;
 }
 
+test("Goal defaults and Task proposals use the selected Bun toolchain", () => {
+  store.close();
+  store = OrchestratorStore.open(filename, null, "bun-glibc");
+  const { profiles: _profiles, ...scope } = goal.scope;
+  const id = goalId({ ...goal, scope: { ...scope, maxTasks: 4 } });
+  assert.deepEqual(store.getGoal(id)?.content.scope.profiles, [
+    "base",
+    "db",
+    "browser",
+    "bun-glibc",
+  ]);
+  assert.throws(
+    () =>
+      store.proposeGoal(
+        { ...goal, scope: { ...scope, profiles: ["bun-glibc", "bun"] } },
+        operator,
+      ),
+    { code: "toolchain-profile", message: /Use bun-glibc.*profile is bun\./ },
+  );
+  assert.throws(
+    () => store.proposeTask({ ...task, goalId: id, profile: "bun" }, operator),
+    {
+      code: "toolchain-profile",
+    },
+  );
+  for (const profile of ["base", "db", "browser", "bun-glibc"] as const) {
+    const receipt = store.proposeTask(
+      { ...task, goalId: id, profile },
+      operator,
+    );
+    assert.equal(receipt.status, "registered");
+    const proposal = store.getProposal(receipt.id);
+    assert.ok(proposal?.kind === "task");
+    assert.equal(proposal.content.profile, profile);
+  }
+});
+
+test("stored Goal and Task proposals remain readable when the target toolchain changes", () => {
+  const pendingGoal = store.proposeGoal(
+    {
+      ...goal,
+      scope: { ...goal.scope, profiles: ["bun"] },
+    },
+    operator,
+  );
+  const id = goalId();
+  const pendingTask = store.proposeTask(
+    { ...task, goalId: id, profile: "bun" },
+    operator,
+  );
+  assert.equal(pendingTask.status, "pending");
+  store.close();
+  store = OrchestratorStore.open(filename, null, "bun-glibc");
+  const oldGoal = store.getProposal(pendingGoal.id);
+  const oldTask = store.getProposal(pendingTask.id);
+  assert.ok(oldGoal?.kind === "goal" && oldTask?.kind === "task");
+  assert.deepEqual(oldGoal.content.scope.profiles, ["bun"]);
+  assert.equal(oldTask.content.profile, "bun");
+  for (const proposal of [pendingGoal, pendingTask]) {
+    assert.equal(
+      store.getProposalDetails(proposal.id)?.expectedToolchainProfile,
+      "bun-glibc",
+    );
+    assert.throws(() => approve(proposal), { code: "toolchain-profile" });
+    assert.equal(store.getProposal(proposal.id)?.status, "pending");
+    assert.equal(
+      store.decide(proposal.id, {
+        digest: proposal.digest,
+        decision: "reject",
+        answerer: human,
+      }).status,
+      "rejected",
+    );
+  }
+});
+
 function startReviewer(
   context: {
     goalId?: string;
