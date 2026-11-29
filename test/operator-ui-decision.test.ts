@@ -846,7 +846,7 @@ test("the closed card confirms on one line; opening detail approves the viewed d
   ]);
   assert.deepEqual(approved, [["goal-registration:proposal", "G12"]]);
   const otherSurface = panel.card(row(first), () => [], {
-    surface: "popover",
+    surface: "list",
   }) as unknown as TestElement;
   await settle();
   assert.deepEqual(
@@ -1317,9 +1317,12 @@ function hostDocument(t: TestContext) {
     "settings-delegation",
     "settings-display",
     "settings-connection",
+    "settings-workplace",
     "delegation",
     "display-settings",
     "connection-settings",
+    "workplace-settings",
+    "workplace-controls",
     "publish-settings",
     "tab-problems",
     "tab-goals",
@@ -1329,6 +1332,7 @@ function hostDocument(t: TestContext) {
     "connection-update",
     "decisions",
     "problems",
+    "problem-content",
     "goals",
     "goal-content",
     "decision-queue",
@@ -1340,7 +1344,7 @@ function hostDocument(t: TestContext) {
   ]);
 }
 
-test("the popover groups problems and resets confirmations while tracking approved Goal planning", async (t) => {
+test("the popover links to decisions and groups goal-less problems while the inbox tracks approved Goal planning", async (t) => {
   const { inbox, click, elements, findAction } = hostDocument(t);
   const pill = elements.get("now-toggle")!;
   const popover = elements.get("now-popover")!;
@@ -1388,9 +1392,10 @@ test("the popover groups problems and resets confirmations while tracking approv
             break;
           case "problem.list":
             result = [
-              failure,
+              { ...failure, goalId: null },
               {
                 ...failure,
+                goalId: null,
                 kind: "execution-over-budget",
                 executionId: "budget-run",
               },
@@ -1423,7 +1428,7 @@ test("the popover groups problems and resets confirmations while tracking approv
           case "proposal.answer":
             approved = true;
             rows = [];
-            activity.yourTurn = 0;
+            activity.yourTurn = 1;
             result = { id, ok: true };
             break;
           case "concierge.draft":
@@ -1448,43 +1453,64 @@ test("the popover groups problems and resets confirmations while tracking approv
   assert.equal(elements.get("badge-decisions")!.textContent, "●1");
   assert.equal(elements.get("badge-problems")!.textContent, "✕1");
   pill.dispatchEvent(new Event("click"));
-  assert.match(popover.visibleText, /G2-1Running TaskExecutor/);
-  assert.match(popover.textContent, /あなたの番（1 件）.*問題（1 件）/);
   assert.deepEqual(
-    popover.querySelectorAll(".now-problem").map((node) => node.visibleText),
-    ["G10-1README の例を直す✕予算超過問題を見る ›"],
+    popover
+      .querySelectorAll(".section-title")
+      .map(({ textContent }) => textContent),
+    ["AI 作業中1", "順番待ち0", "あなたの番2"],
   );
-  click("reject:goal-registration:proposal", popover);
-  assert.ok(popover.querySelector(".confirm"));
+  assert.match(popover.visibleText, /順番待ち0いまはありません/);
+  assert.ok(byName(popover, /^G2-1 実行中 Executor /));
+  const problemCard = byName(popover, /^G10-1 予算超過 問題 /)!;
+  assert.equal(problemCard.tag, "button");
+  assert.equal(popover.querySelectorAll(".now-card").length, 3);
+  assert.doesNotMatch(popover.textContent, /[·・]/);
+  problemCard.focus();
   assert.equal(host.closeNow(), true);
   assert.equal(document.activeElement, pill);
   pill.dispatchEvent(new Event("click"));
-  assert.equal(popover.querySelector(".confirm"), undefined);
+  click("now-problem:task-id", popover);
+  assert.equal(
+    elements.get("tab-problems")!.attributes.get("aria-selected"),
+    "true",
+  );
+  assert.equal(popover.hidden, true);
+  pill.dispatchEvent(new Event("click"));
+  click("now-decision:goal-registration:proposal", popover);
+  assert.equal(
+    elements.get("tab-decisions")!.attributes.get("aria-selected"),
+    "true",
+  );
+  assert.equal(popover.hidden, true);
   await settle();
-  click("approve:goal-registration:proposal", popover);
+
+  click("reject:goal-registration:proposal", inbox);
+  assert.ok(inbox.querySelector(".confirm"));
+  click("cancel-answer", inbox);
+  assert.equal(inbox.querySelector(".confirm"), undefined);
+  click("approve:goal-registration:proposal", inbox);
   await settle();
-  const originalConfirm = popover.querySelector(".confirm");
+  const originalConfirm = inbox.querySelector(".confirm");
   assert.ok(originalConfirm);
   activity.running = [];
   await host.refresh();
-  assert.equal(popover.querySelector(".confirm"), originalConfirm);
-  click("submit-answer", popover);
+  assert.equal(inbox.querySelector(".confirm"), originalConfirm);
+  click("submit-answer", inbox);
   await settle();
-  assert.equal(host.closeNow(), true);
   pill.dispatchEvent(new Event("click"));
-  assert.match(popover.textContent, /受け付けましたG12/);
-  assert.doesNotMatch(popover.textContent, /Concierge に知らせる/);
+  assert.doesNotMatch(
+    popover.textContent,
+    /受け付けました|Concierge に知らせる/,
+  );
   goalList.resolve();
   await settle();
-  for (const area of [popover, inbox]) {
-    assert.match(area.textContent, /受け付けましたG12/);
-    assert.doesNotMatch(area.textContent, /Concierge に知らせる/);
-    assert.equal(area.querySelector(".decision-key-fact"), undefined);
-    assert.ok(findAction("goal:goal-id", area));
-  }
 
-  assert.equal(findAction("plan:G12", popover), undefined);
-  assert.match(popover.textContent, /Planner が Task を分ける順番待ち/);
+  assert.match(inbox.textContent, /受け付けましたG12/);
+  assert.doesNotMatch(inbox.textContent, /Concierge に知らせる/);
+  assert.equal(inbox.querySelector(".decision-key-fact"), undefined);
+  assert.ok(findAction("goal:goal-id", inbox));
+  assert.equal(findAction("plan:G12", inbox), undefined);
+  assert.match(inbox.textContent, /Planner が Task を分ける順番待ち/);
   assert.equal(focuses, 0);
   assert.equal(
     calls.some(([method]) => method === "concierge.draft"),
@@ -1504,18 +1530,18 @@ test("the popover groups problems and resets confirmations while tracking approv
   ];
   activity.yourTurn = 2;
   await host.refresh();
-  for (const area of [popover, inbox]) {
-    assert.doesNotMatch(area.textContent, /受け付けました/);
-    const kind = byName(area, "Task の提案")!;
-    assert.equal(kind.title, "Task の提案");
-    assert.equal(
-      kind.querySelector(".status-glyph")?.attributes.get("aria-hidden"),
-      "true",
-    );
-    const goal = byName(area, "Goal G12 Title")!;
-    assert.equal(goal.title, "Title");
-    assert.equal(goal.visibleText, "G12");
-  }
+  assert.doesNotMatch(popover.textContent, /受け付けました/);
+  assert.ok(byName(popover, /^G12 Task の登録を判断 判断 /));
+  assert.doesNotMatch(inbox.textContent, /受け付けました/);
+  const kind = byName(inbox, "Task の提案")!;
+  assert.equal(kind.title, "Task の提案");
+  assert.equal(
+    kind.querySelector(".status-glyph")?.attributes.get("aria-hidden"),
+    "true",
+  );
+  const goal = byName(inbox, "Goal G12 Title")!;
+  assert.equal(goal.title, "Title");
+  assert.equal(goal.visibleText, "G12");
 });
 
 test("decision cards load key facts for each kind and show only present exceptions", async (t) => {
@@ -1833,11 +1859,12 @@ test("decision counts agree across the tab, pill, popover, and Goal list", async
 
   pill.dispatchEvent(new Event("click"));
   await settle();
-  assert.match(
+  assert.match(popover.visibleText, /あなたの番1G1Goal の登録を判断/);
+  assert.equal(popover.querySelectorAll(".now-card").length, 1);
+  assert.doesNotMatch(
     popover.visibleText,
-    /あなたの番（1 件）.*AI が答える予定（2 件）/,
+    /あなたが答える|AI が答える予定|AI 例/,
   );
-  assert.doesNotMatch(popover.visibleText, /あなたが答える|AI 例/);
   host.closeNow();
   elements.get("tab-goals")!.dispatchEvent(new Event("click"));
   await settle();
@@ -1867,9 +1894,128 @@ test("decision counts agree across the tab, pill, popover, and Goal list", async
   );
   pill.dispatchEvent(new Event("click"));
   await settle();
-  assert.doesNotMatch(popover.visibleText, /あなたの番|AI 例/);
-  assert.match(popover.visibleText, /AI が答える予定（2 件）/);
-  assert.equal(popover.querySelector("details.fold")!.open, false);
+  assert.deepEqual(
+    popover
+      .querySelectorAll(".now-section")
+      .map(({ visibleText }) => visibleText),
+    [
+      "AI 作業中0いまはありません",
+      "順番待ち0いまはありません",
+      "あなたの番0いまはありません",
+    ],
+  );
+  assert.doesNotMatch(popover.visibleText, /AI が答える予定|AI 例/);
+});
+
+test("opening and polling the activity popover refresh its cards from Settings", async (t) => {
+  const { elements, findAction } = hostDocument(t);
+  const pill = elements.get("now-toggle")!;
+  const popover = elements.get("now-popover")!;
+  popover.hidden = true;
+  const goal = fixtureGoal("goal-id", "G10");
+  const decision = row(first);
+  const standaloneProblem = { ...failure, goalId: null };
+  let goals: GoalDetail[] = [];
+  let items: PanelInboxItem[] = [];
+  let problems: Problem[] = [];
+  const reads: Array<keyof Methods> = [];
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(method: M) {
+      reads.push(method);
+      const result = {
+        "goal.list": goals,
+        "inbox.list": items,
+        "problem.list": problems,
+        "activity.get": {
+          running: [],
+          queued: [],
+          queuedCount: 0,
+          yourTurn: countYourTurn(goals, items, problems),
+        },
+      } as Partial<Record<keyof Methods, unknown>>;
+      return result[method] as Methods[M]["result"];
+    },
+  } as unknown as WorkplaceChannel);
+
+  host.connect();
+  await settle();
+  elements.get("settings-workplace")!.dispatchEvent(new Event("click"));
+  await settle();
+  const cardReads = ["inbox.list", "problem.list", "goal.list"];
+  reads.length = 0;
+  items = [decision];
+  await host.refresh(false);
+  assert.equal(
+    reads.some((read) => cardReads.includes(read)),
+    false,
+  );
+  assert.match(pill.title, /あなたの番 1 件/);
+
+  reads.length = 0;
+  pill.dispatchEvent(new Event("click"));
+  await settle();
+  assert.deepEqual(
+    reads.filter((read) => cardReads.includes(read)),
+    cardReads,
+  );
+  assert.ok(findAction(`now-decision:${decision.id}`, popover));
+
+  goals = [
+    {
+      ...goal,
+      turn: { owner: "stopped", reason: { kind: "pr-closed", prNumber: 14 } },
+      nextAction: {
+        kind: "pr-closed",
+        prNumber: 14,
+        republish: false,
+        discard: false,
+      },
+    },
+    {
+      ...fixtureGoal("merged-goal", "G15"),
+      turn: { owner: "stopped", reason: { kind: "merged", prNumber: 15 } },
+      nextAction: { kind: "merged", completion: null },
+    },
+  ];
+  items = [];
+  problems = [standaloneProblem];
+  reads.length = 0;
+  await host.refresh(false);
+  assert.deepEqual(
+    reads.filter((read) => cardReads.includes(read)),
+    cardReads,
+  );
+  assert.equal(findAction(`now-decision:${decision.id}`, popover), undefined);
+  assert.ok(findAction("now-problem:task-id", popover));
+  assert.equal(
+    popover.querySelectorAll(".attention")[0]!.querySelectorAll(".now-card")
+      .length,
+    3,
+  );
+  assert.match(pill.title, /あなたの番 3 件/);
+  const closed = findAction("now-goal:goal-id", popover)!;
+  assert.match(closed.visibleText, /PR #14 がクローズされました/);
+  assert.equal(closed.querySelector(".now-card-time")!.textContent, "");
+  assert.match(popover.visibleText, /PR #15 のマージ内容を確認/);
+
+  const reason = {
+    kind: "failed",
+    taskRef: "G10-1",
+    code: "budget-exceeded",
+  } as const;
+  goals = [
+    {
+      ...goal,
+      turn: { owner: "stopped", reason },
+      nextAction: { ...reason, task: null },
+    },
+  ];
+  problems = [failure];
+  await host.refresh(false);
+  const failed = findAction("now-goal:goal-id", popover)!;
+  assert.match(failed.visibleText, /G10-1 の失敗を確認/);
+  assert.equal(failed.querySelector(".elapsed")!.dataset.startedAt, failure.at);
 });
 
 test("AI decision history opens in the decision tab and back restores the link", async (t) => {
@@ -2265,8 +2411,42 @@ test("Workplace preview fixtures render refs, turns, and all Goal tabs", async (
   assert.deepEqual(taskCardRefs(inbox), ["G1"]);
   elements.get("now-toggle")!.dispatchEvent(new Event("click"));
   await settle();
-  assert.deepEqual(taskCardRefs(popover), ["G1"]);
-  host.closeNow();
+  const activity = methods["activity.get"]({});
+  const sections = popover.querySelectorAll(".now-section");
+  assert.deepEqual(
+    sections.map((section) => section.querySelectorAll(".now-card").length),
+    [activity.running.length, activity.queuedCount, activity.yourTurn],
+  );
+  assert.ok(sections.every((section) => section.querySelector(".now-card")));
+  assert.equal(popover.querySelectorAll("section").length, 3);
+  const pill = elements.get("now-toggle")!;
+  assert.deepEqual(
+    sections.map((section) =>
+      section.querySelector("svg")?.querySelector("path")?.attributes.get("d"),
+    ),
+    pill
+      .querySelectorAll("svg")
+      .map((svg) => svg.querySelector("path")?.attributes.get("d")),
+  );
+  assert.match(
+    popover.visibleText,
+    /G1-6G1-5 の統合を待っています\d+ 分Executor/,
+  );
+  assert.doesNotMatch(
+    popover.textContent,
+    /[·・]|自動マージ待ち|環境を作る|Workplace を終える/,
+  );
+  click("now-run:activity-task-G1-6", popover);
+  assert.equal(popover.hidden, true);
+  await settle();
+  assert.match(
+    elements.get("goal-content")!.visibleText,
+    /エラーの表示を更新する/,
+  );
+  pill.dispatchEvent(new Event("click"));
+  click("now-decisions", popover);
+  assert.equal(popover.hidden, true);
+  assert.equal(document.activeElement, elements.get("tab-decisions"));
 
   elements.get("tab-goals")!.dispatchEvent(new Event("click"));
   await settle();
@@ -2320,6 +2500,97 @@ test("Workplace preview fixtures render refs, turns, and all Goal tabs", async (
   assert.match(
     elements.get("publish-settings")!.visibleText,
     /PR 公開.*有効.*origin.*main.*オフ.*local.json/,
+  );
+  elements.get("settings-workplace")!.dispatchEvent(new Event("click"));
+  await settle();
+  assert.equal(elements.get("workplace-settings")!.hidden, false);
+  assert.equal(elements.get("connection-settings")!.hidden, true);
+  const controls = elements.get("workplace-controls")!;
+  assert.ok(findAction("environment:build", controls));
+  assert.ok(findAction("workplace:stop", controls));
+  click("environment:build", controls);
+  await settle();
+  assert.ok(findAction("environment:build:confirm", controls));
+  click("environment:build:cancel", controls);
+  click("workplace:stop", controls);
+  await settle();
+  assert.ok(findAction("workplace:stop:confirm", controls));
+  click("workplace:stop:cancel", controls);
+});
+
+test("leaving Workplace settings discards stop and build previews", async (t) => {
+  const { elements, click, findAction } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const calls: Array<[string, unknown]> = [];
+  let runningTasks = 1;
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      calls.push([method, params]);
+      if (method === "workplace.stopPreview")
+        return { runningTasks, revision: String(runningTasks) };
+      if (method === "workplace.stop") return { stopping: true };
+      return methods[method](params);
+    },
+  } as WorkplaceChannel);
+  const controls = elements.get("workplace-controls")!;
+  const notice = elements.get("inbox-notice")!;
+  const openWorkplace = () =>
+    elements.get("settings-workplace")!.dispatchEvent(new Event("click"));
+  host.connect();
+  await settle();
+  notice.textContent = "前の画面のお知らせ";
+  openWorkplace();
+  assert.equal(notice.textContent, "");
+  await settle();
+
+  for (const [action, leave] of [
+    [
+      "workplace:stop",
+      () => elements.get("settings-display")!.dispatchEvent(new Event("click")),
+    ],
+    ["environment:build", () => host.closeSettings()],
+    [
+      "workplace:stop",
+      () => elements.get("tab-goals")!.dispatchEvent(new Event("click")),
+    ],
+  ] as const) {
+    click(action, controls);
+    await settle();
+    assert.ok(findAction(`${action}:confirm`, controls));
+    leave();
+    assert.equal(
+      controls.querySelector("[data-operator-confirming]"),
+      undefined,
+    );
+    openWorkplace();
+    await settle();
+    assert.equal(findAction(`${action}:confirm`, controls), undefined);
+    assert.ok(findAction(action, controls));
+  }
+  assert.equal(
+    calls.some(
+      ([method]) =>
+        method === "workplace.stop" || method === "environment.build",
+    ),
+    false,
+  );
+
+  runningTasks = 2;
+  click("workplace:stop", controls);
+  await settle();
+  assert.match(controls.visibleText, /実行中の Task が 2 件あります/);
+  click("workplace:stop:confirm", controls);
+  await settle();
+  assert.deepEqual(
+    calls.filter(([method]) => method === "workplace.stop"),
+    [["workplace.stop", { confirm: "Workplace を終える", revision: "2" }]],
   );
 });
 

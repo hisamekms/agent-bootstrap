@@ -110,6 +110,11 @@ that Goal, with the affected Task ID, ref, and status. A registered Task
 summary includes `waitingFor` when prerequisites remain. Entries contain
 Task refs or `null` when a ref is unavailable.
 
+`activity.get` includes `queuedAt` when an execution's enqueue time or a
+Task's registration or retry time is available. Registered Task rows also
+include `waitingFor` when prerequisites remain. The 「いま」 popover uses
+these fields to show queue age and unmet dependencies.
+
 ## Operator actions
 
 Each request uses the existing operator socket and bridge permissions.
@@ -183,13 +188,15 @@ confirmation bound to that preview. Pass the confirmation to
 `environment.build`. Before starting the audited Provisioner, the host
 records `environment.build-authorized` with the commit, key, allowed
 host and port pairs, and whether the first-use notice was shown. The
-panel refreshes status during and after the build.
+panel refreshes status during and after the build. The operator can start the
+build from Settings > Workplace.
 
 `workplace.stopPreview` reports the running Task count and a revision
 bound to the set of running Tasks. `workplace.stop` takes that revision
-and the confirmation `Workplace を終える`. Once authorized, the launcher
-starts its graceful shutdown. The loopback connection closes with an
-application code that tells the page the session ended.
+and the confirmation `Workplace を終える` from Settings > Workplace.
+Once authorized, the launcher starts its graceful shutdown. The loopback
+connection closes with an application code that tells the page the session
+ended.
 
 Draft requires a ready terminal and the client's input ownership. It strips
 controls, format characters, and Unicode line separators, then takes up to

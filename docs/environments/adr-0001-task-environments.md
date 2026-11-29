@@ -193,7 +193,9 @@ so this path needs no new channel.
   stale or missing), its key, and whether locks exist.
 - **Task detail.** It shows the declared update, the environment key and
   the added, removed and changed package versions.
-- **Workplace "いま".** It shows 「古い依存を調べ中」 and 「依存を解決中」.
+- **Workplace.** The 「いま」 pill reports active environment preparation and
+  dependency resolution. Settings > Workplace shows environment status and
+  build results.
 - **Reviewer.** The Reviewer gets the code diff and the package-diff
   summary.
 

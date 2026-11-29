@@ -127,13 +127,18 @@ choice?}` and `proposal.answerMany` with a list of the same. The bridge
 
 ### Activity and in-place decisions
 
-The header pill and decision tab badge share the human decision count.
-The pill also summarizes running and queued work. The decision queue and
-popover put human decisions first and show AI-pending decisions in a
-collapsed section. Goal detail links to its human decisions from the
-attention cards and places the AI-pending section under 「操作」.
-The Goal list offers inline answers for human decisions and folds finished Goals.
-The popover has a problem section with one compact row per problem Task.
+The 「いま」 pill and popover share counts for 「AI 作業中」, 「順番待ち」, and
+「あなたの番」. Each section stays visible at zero. Cards link to the relevant
+Task, Goal, decision, or problem. 「あなたの番」 has one card per Goal in the
+human group, one per human decision outside that group, and one per
+goal-less problem group. The footer opens 「判断待ち」. Escape closes the
+popover and returns focus to the pill.
+
+The decision tab badge counts pending human decisions. The decision queue
+puts them first and folds AI-pending decisions and automatic merge waits.
+Goal detail links to human decisions from the attention cards and places the
+AI-pending section under 「操作」. The Goal list offers inline answers for
+human decisions and folds finished Goals.
 The inbox refresh updates all copies after the host records an answer.
 Every view uses Goal and Task refs. Activity and history within a Goal
 can display a Task's shorter `#m` form.
@@ -210,8 +215,11 @@ read path and its response. They do not replace stored proposal content.
 Other Workplace reads that repeat those values still screen them before
 sending them to the browser.
 
-The connection settings show the project and its repository path
-relative to the configured repository root. The page keeps the bridge
+The header dot reports connection status. Open Settings with the gear and
+select 「接続」 for the project, its path relative to the configured
+repository root, and the reconnect control. Settings > Workplace contains
+the environment status, 「環境を作る」, and 「Workplace を終える」. Both actions
+require confirmation. The page keeps the bridge
 token in memory for reconnect. Reconnect uses it to open a fresh browser
 socket and subscribes to the inbox again.
 

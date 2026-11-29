@@ -57,10 +57,9 @@
           </button>
           <div class="spacer"></div>
           <div class="toolbar-actions">
-            <button
-              type="button"
-              class="iconbtn"
+            <span
               id="connection"
+              role="img"
               aria-label="接続しています"
               title="接続しています"
             >
@@ -70,7 +69,7 @@
                 data-state="connecting"
                 aria-hidden="true"
               ></span>
-            </button>
+            </span>
             <button
               type="button"
               id="now-toggle"
@@ -220,6 +219,7 @@
               </button>
               <button type="button" id="settings-display">表示</button>
               <button type="button" id="settings-connection">接続</button>
+              <button type="button" id="settings-workplace">Workplace</button>
             </nav>
             <div id="delegation" class="setpanel"></div>
             <section id="display-settings" class="setpanel" hidden>
@@ -269,6 +269,10 @@
                 再接続
               </button>
               <section id="publish-settings" class="card stack"></section>
+            </section>
+            <section id="workplace-settings" class="setpanel" hidden>
+              <h2 class="title large">Workplace</h2>
+              <div id="workplace-controls" class="card stack"></div>
             </section>
           </div>
         </section>

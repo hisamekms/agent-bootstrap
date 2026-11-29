@@ -194,7 +194,7 @@ function connectionState(
 ) {
   element("connection-dot").dataset.state = state;
   connection.title = label;
-  connection.setAttribute("aria-label", `${label}。接続の詳細を開く`);
+  connection.setAttribute("aria-label", label);
   element("connection-state").textContent = label;
 }
 

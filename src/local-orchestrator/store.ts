@@ -6929,6 +6929,8 @@ ${result.tail}`,
           taskRef: string | null;
           taskTitle: string | null;
           startedAt: string | null;
+          queuedAt: string | null;
+          waitingFor: string | null;
           preparingEnvironment: "build" | "resolve" | "update" | null;
         }>(
           `
@@ -6936,12 +6938,18 @@ ${result.tail}`,
           SELECT rowid, id, actor, mode, status, goal_id, task_id, started_at
           FROM executions WHERE status IN ('queued', 'running')
         )
-        SELECT id, actor, mode, status, goalId, goalRef, goalTitle, taskId, taskRef, taskTitle, startedAt, preparingEnvironment
+        SELECT id, actor, mode, status, goalId, goalRef, goalTitle, taskId, taskRef, taskTitle, startedAt,
+          queuedAt, waitingFor, preparingEnvironment
         FROM (
           SELECT x.id, x.actor, x.mode, x.status, g.id AS goalId, g.ref AS goalRef,
             json_extract(g.content_json, '$.title') AS goalTitle, t.id AS taskId,
             t.ref AS taskRef, json_extract(t.content_json, '$.title') AS taskTitle,
             x.started_at AS startedAt,
+            CASE WHEN x.status = 'queued' THEN (
+              SELECT e.at FROM events e WHERE e.subject_id = x.id
+                AND e.subject_kind = 'execution' AND e.kind = 'execution.queued' LIMIT 1
+            ) END AS queuedAt,
+            NULL AS waitingFor,
             (SELECT CASE WHEN e.kind = 'environment.started' AND json_extract(e.data, '$.cacheHit') = 0
               THEN json_extract(e.data, '$.operation') END
              FROM events e WHERE e.subject_id = x.id AND e.subject_kind = 'execution'
@@ -6953,7 +6961,15 @@ ${result.tail}`,
           UNION ALL
           SELECT t.id, json_extract(t.content_json, '$.actor'), 'task', t.status, g.id,
             g.ref, json_extract(g.content_json, '$.title'), t.id,
-            t.ref, json_extract(t.content_json, '$.title'), NULL, NULL, 1, t.rowid
+            t.ref, json_extract(t.content_json, '$.title'), NULL,
+            coalesce((SELECT e.at FROM events e WHERE e.subject_id = t.id
+              AND e.subject_kind = 'task' AND e.kind = 'task.retried'
+              ORDER BY e.rowid DESC LIMIT 1), t.created_at),
+            (SELECT json_group_array(dependency.ref ORDER BY prerequisite.key)
+              FROM json_each(t.content_json, '$.dependsOn') prerequisite
+              LEFT JOIN tasks dependency ON dependency.id = prerequisite.value
+              WHERE dependency.status IS NOT 'succeeded'),
+            NULL, 1, t.rowid
           FROM tasks t JOIN goals g ON g.id = t.goal_id
           WHERE t.status = 'registered' AND g.status = 'active'
             AND t.id NOT IN (SELECT task_id FROM active WHERE task_id IS NOT NULL)
@@ -6961,8 +6977,13 @@ ${result.tail}`,
       `,
         )
         .all()
-        .map(({ preparingEnvironment, ...row }) => ({
+        .map(({ preparingEnvironment, queuedAt, waitingFor, ...row }) => ({
           ...row,
+          ...(queuedAt && { queuedAt }),
+          ...(waitingFor &&
+            waitingFor !== "[]" && {
+              waitingFor: JSON.parse(waitingFor) as (string | null)[],
+            }),
           ...(preparingEnvironment && { preparingEnvironment: true as const }),
           ...(preparingEnvironment === "resolve" ||
           preparingEnvironment === "update"

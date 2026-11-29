@@ -107,7 +107,6 @@
 .tab[aria-selected="true"] {
   color: var(--text);
   border-bottom-color: var(--action);
-  font-weight: 600;
 }
 .count {
   display: inline-flex;
@@ -138,6 +137,12 @@
 .iconbtn:hover {
   background: var(--hover);
   color: var(--text);
+}
+#connection {
+  width: 36px;
+  height: 36px;
+  display: grid;
+  place-items: center;
 }
 .dot {
   width: 10px;
@@ -1082,7 +1087,8 @@ pre,
   #settings-back {
     padding-inline: 6px;
   }
-  .iconbtn {
+  .iconbtn,
+  #connection {
     width: 32px;
   }
   .settings {
@@ -1170,22 +1176,60 @@ pre,
   top: calc(100% + 6px);
   right: 8px;
   z-index: 5;
-  width: min(470px, calc(100% - 16px));
+  width: min(520px, calc(100% - 16px));
   max-height: min(68dvh, 580px);
   overflow: auto;
   background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: 12px;
+  border-radius: 10px;
   box-shadow: var(--shadow);
-  padding: 12px;
+  padding: 14px;
+  gap: 16px;
 }
-.now-problem {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 7px;
-  padding-block: 6px;
-  border-top: 1px solid var(--line);
+.now-section {
+  display: grid;
+  gap: 8px;
+}
+.now-section .section-title {
+  margin: 0;
+  color: var(--status-color);
+}
+.now-count {
+  margin-inline-start: auto;
+}
+.now-card {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 4px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-inline-start: 3px solid var(--status-color);
+  border-radius: 8px;
+  background: var(--status-soft);
+  color: var(--text);
+  font: var(--type-row);
+  text-align: start;
+  cursor: pointer;
+}
+.now-card:hover {
+  border-color: var(--status-color);
+}
+.now-card .ref {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.now-card-time {
+  grid-column: 3;
+  grid-row: 1;
+  justify-self: end;
+}
+.now-card-who {
+  grid-column: 2 / -1;
+  grid-row: 2;
+}
+.now-footer {
+  justify-self: end;
 }
 .ref {
   flex: none;

@@ -81,6 +81,17 @@ test("the workplace serves three self-contained assets under its strict CSP", as
     /id="now-popover"[^>]*role="dialog"[^>]*tabindex="-1"[^>]*hidden/,
   );
   assert.ok(html.indexOf('id="now-toggle"') < html.indexOf('id="fullscreen"'));
+  const connection = html.match(/<span\b[^>]*id="connection"[^>]*>/)?.[0];
+  assert.ok(connection);
+  assert.match(connection, /role="img"/);
+  assert.match(connection, /aria-label="接続しています"/);
+  assert.match(connection, /title="接続しています"/);
+  assert.doesNotMatch(connection, /tabindex=/i);
+  assert.match(html, /<button[^>]*id="settings-workplace"[^>]*>\s*Workplace/);
+  assert.match(
+    html,
+    /<section[^>]*id="workplace-settings"[^>]*>[\s\S]*?id="workplace-controls"/,
+  );
   assert.match(html, /id="theme-system" aria-pressed="true"/);
   for (const id of [
     "connection-project",
@@ -94,6 +105,7 @@ test("the workplace serves three self-contained assets under its strict CSP", as
   assert.match(js, /読んだ内容で確定します/);
   assert.match(js, /activity\.subscribe/);
   assert.match(js, /activity\.changed/);
+  assert.doesNotMatch(js, /接続の詳細を開く/);
   assert.match(js, /内容が変わりました。もう一度確認してください/);
   assert.match(js, /資格情報のような文字列を含むため隠しました/);
   assert.doesNotMatch(
@@ -103,6 +115,12 @@ test("the workplace serves three self-contained assets under its strict CSP", as
   const css = read("/app.css", "text/css; charset=utf-8");
   assert.match(css, /\.proposal-text\s*\{[^}]*white-space:\s*pre-wrap/);
   assert.match(css, /\.xterm-helper-textarea\b/);
+  const selectedTab = css.match(
+    /\.tab\[aria-selected=["']?true["']?\]\s*\{([^}]*)\}/,
+  )?.[1];
+  assert.ok(selectedTab);
+  assert.match(selectedTab, /border-bottom-color:\s*var\(--action\)/);
+  assert.doesNotMatch(selectedTab, /(?:font(?:-weight)?|padding[\w-]*):/);
   assert.doesNotMatch(css, /@import\b/i);
   const terminal = css.match(/#terminal\s*\{([^}]*)\}/)?.[1];
   assert.ok(terminal);
