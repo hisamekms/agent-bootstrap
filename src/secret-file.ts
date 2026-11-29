@@ -18,6 +18,12 @@ export function secretSocketRoot(): Promise<string> {
   return realpath(existsSync("/private/tmp") ? "/private/tmp" : tmpdir());
 }
 
+export class KeychainReadError extends Error {
+  constructor() {
+    super("Secret could not be read from Keychain");
+  }
+}
+
 export function readKeychainSecret(service: string): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     execFile(
@@ -35,7 +41,7 @@ export function readKeychainSecret(service: string): Promise<Buffer> {
         const value = stdout.subarray(0, length);
         if (error || !length || length > 4096 || value.includes(0)) {
           stdout.fill(0);
-          reject(new Error("Secret could not be read from Keychain"));
+          reject(new KeychainReadError());
           return;
         }
         resolve(value);

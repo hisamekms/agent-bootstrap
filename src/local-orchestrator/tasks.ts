@@ -94,7 +94,11 @@ import {
   type IntegrationContent,
 } from "./model.ts";
 import { rawReviewerAnswer, taskReviewerOutput } from "./reviewer-answer.ts";
-import { OrchestratorStoreError, type OrchestratorStore } from "./store.ts";
+import {
+  GoalBaseIneligibleError,
+  OrchestratorStoreError,
+  type OrchestratorStore,
+} from "./store.ts";
 import {
   emptyTokenUsage,
   reportedUsage,
@@ -324,7 +328,7 @@ export async function previewGoalBaseUpdate(
   channel: "cli" | "operator-ui" = "cli",
 ) {
   const goal = store.getGoal(id);
-  if (!goal) throw new OrchestratorStoreError("goal-base-ineligible");
+  if (!goal) throw new GoalBaseIneligibleError("goal-inactive");
   const goalId = goal.id;
   const repository = join(directory, "repository.git");
   const branch = goalBranch(goalId);
@@ -338,7 +342,7 @@ export async function previewGoalBaseUpdate(
       ? "legacy"
       : "branch";
   const from = eligibleBase ?? head;
-  if (from === null) throw new OrchestratorStoreError("goal-base-ineligible");
+  if (from === null) throw new GoalBaseIneligibleError("no-pinned-base");
   if (!branchless && head !== from) throw new GitIntegrationError("stale-base");
   const to = await localMainCommit(repoRoot);
   return {

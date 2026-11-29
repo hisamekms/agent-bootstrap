@@ -120,7 +120,10 @@ import {
   commitMessageRevisionNote,
   type CommitConvention,
 } from "../src/commit-convention.ts";
-import { LocalGitIntegration } from "../src/git-integration.ts";
+import {
+  GitIntegrationError,
+  LocalGitIntegration,
+} from "../src/git-integration.ts";
 import {
   EXECUTOR_REPORT_LIMIT_BYTES,
   IntegrationJournal,
@@ -128,6 +131,7 @@ import {
 } from "../src/integration-journal.ts";
 import { runCli } from "../src/local-orchestrator/cli.ts";
 import {
+  goalBaseBlockReason,
   goalPublishAction,
   operatorAction,
   readOperatorGoal,
@@ -142,8 +146,10 @@ import {
 } from "../src/local-orchestrator/model.ts";
 import { ActorRunner } from "../src/local-orchestrator/runner.ts";
 import {
+  GoalBaseIneligibleError,
   OrchestratorStore,
   OrchestratorStoreError,
+  type GoalBaseIneligibleReason,
 } from "../src/local-orchestrator/store.ts";
 import {
   hostCheckArchiveDigest,
@@ -882,6 +888,84 @@ function goalBaseFixture(
   };
 }
 
+test("Workplace maps Goal base update errors to block reasons", () => {
+  const cases: [unknown, string][] = [
+    [new GoalBaseIneligibleError("task-succeeded"), "task-succeeded"],
+    [new OrchestratorStoreError("goal-inactive"), "goal-inactive"],
+    [new OrchestratorStoreError("goal-base-tasks-pending"), "tasks-pending"],
+    [new OrchestratorStoreError("goal-pr-open"), "pr-open"],
+    [new GitIntegrationError("stale-base"), "stale-head"],
+    [new OrchestratorStoreError("read-failed"), "unavailable"],
+    [new Error("unexpected"), "unavailable"],
+  ];
+  for (const [error, reason] of cases)
+    assert.equal(goalBaseBlockReason(error), reason);
+});
+
+test("Goal base eligibility reports the blocking store reason", () => {
+  using state = orchestratorFixture("lo-base-reason-");
+  using db = new Database(state.filename);
+  const { store } = state;
+  const id = goal(store);
+  const expectReason = (
+    reason: GoalBaseIneligibleReason,
+    goalId = id,
+    branchless = false,
+  ) =>
+    assert.throws(
+      () => store.goalBaseForUpdate(goalId, branchless),
+      (error) =>
+        error instanceof GoalBaseIneligibleError &&
+        error instanceof OrchestratorStoreError &&
+        error.code === "goal-base-ineligible" &&
+        error.message === "Local orchestrator store: goal-base-ineligible" &&
+        error.reason === reason,
+    );
+
+  expectReason("goal-inactive", randomUUID());
+  db.query("UPDATE goals SET status = 'done' WHERE id = ?").run(id);
+  expectReason("goal-inactive");
+  db.query("UPDATE goals SET status = 'cancelled' WHERE id = ?").run(id);
+  assert.throws(() => store.goalBaseForUpdate(id), { code: "goal-inactive" });
+  db.query("UPDATE goals SET status = 'active' WHERE id = ?").run(id);
+  const duplicate = id.slice(0, 8) + randomUUID().slice(8);
+  db.query("UPDATE goals SET id = ? WHERE id = ?").run(duplicate, goal(store));
+  expectReason("branch-not-owned", duplicate);
+  expectReason("no-pinned-base", id, true);
+
+  const taskId = task(store, id);
+  const setStatus = (status: string) =>
+    db.query("UPDATE tasks SET status = ? WHERE id = ?").run(status, taskId);
+  for (const status of [
+    "running",
+    "awaiting-integration",
+    "awaiting-host-check",
+  ]) {
+    setStatus(status);
+    expectReason("task-in-progress");
+  }
+  setStatus("succeeded");
+  expectReason("task-succeeded");
+  setStatus("failed");
+
+  const updated = goal(store);
+  const event = db.query(
+    "INSERT INTO events (id, at, kind, subject_kind, subject_id, data) VALUES (?, ?, ?, ?, ?, ?)",
+  );
+  const at = new Date().toISOString();
+  event.run(randomUUID(), at, "goal.base-updated", "goal", updated, "{}");
+  expectReason("base-already-updated", updated);
+  event.run(
+    randomUUID(),
+    at,
+    "task.status",
+    "task",
+    taskId,
+    '{"status":"awaiting-integration","code":null}',
+  );
+  expectReason("integration-history");
+});
+
 test(
   "Workplace Goal base update binds both commits and requires an eligible Goal",
   gitTestOptions,
@@ -911,12 +995,30 @@ test(
     });
     const taskId = task(store, f.goalId);
     assert.ok(store.claimTask(taskId));
-    assert.equal((await read())?.baseUpdatePreview, undefined);
+    const blocked = await read();
+    assert.equal(blocked?.baseUpdatePreview, undefined);
+    assert.deepEqual(blocked?.baseUpdateBlocked, {
+      reason: "task-in-progress",
+    });
     assert.deepEqual(await submit(params), {
       error: { code: "goal-base-ineligible" },
     });
     assert.equal(f.head(), f.base);
+    using db = new Database(state.filename);
+    db.query("UPDATE tasks SET status = 'succeeded' WHERE id = ?").run(taskId);
+    assert.deepEqual((await read())?.baseUpdateBlocked, {
+      reason: "task-succeeded",
+    });
+    db.query("UPDATE tasks SET status = 'running' WHERE id = ?").run(taskId);
     store.failTask(taskId, "review-concern");
+    assert.deepEqual(
+      (
+        await readOperatorGoal(store, f.directory, f.goalId, {
+          target: join(f.repoRoot, "missing"),
+        })
+      )?.baseUpdateBlocked,
+      { reason: "unavailable" },
+    );
     const preview = await previewGoalBaseUpdate(
       store,
       f.repoRoot,
@@ -934,7 +1036,9 @@ test(
       result: { id: f.goalId, ref, from: f.base, to: f.next },
     });
     assert.equal(f.head(), f.next);
-    assert.equal((await read())?.baseUpdatePreview, undefined);
+    const current = await read();
+    assert.equal(current?.baseUpdatePreview, undefined);
+    assert.equal(current?.baseUpdateBlocked, undefined);
     assert.deepEqual(await submit(params), { error: { code: "stale-base" } });
     assert.deepEqual(f.events()[0]?.data, {
       from: f.base,
@@ -971,7 +1075,9 @@ test(
     const update = () =>
       operatorAction(store, f.directory, "goal.updateBase", params, target);
     assert.ok(store.claimTask(taskId));
-    assert.equal((await read())?.baseUpdatePreview, undefined);
+    const blocked = await read();
+    assert.equal(blocked?.baseUpdatePreview, undefined);
+    assert.deepEqual(blocked?.baseUpdateBlocked, { reason: "tasks-pending" });
     assert.deepEqual(await update(), {
       error: { code: "goal-base-tasks-pending" },
     });
@@ -4823,6 +4929,8 @@ test(
       withVmJob(env, async () => assert.fail("VM job must stay blocked")),
       {
         message: `Target "${basename(state.root)}" has a tampered host check. Open that target in Workplace and clear the host check from Task detail.`,
+        code: "vm-job-busy",
+        needsHostCheckClear: true,
       },
     );
     assert.throws(() => store.clearInterruptedHostCheck(a.id, "agent"), {
@@ -5804,6 +5912,7 @@ test(
     );
     assert.throws(() => state.store.goalBaseForUpdate(f.goalId), {
       code: "goal-base-ineligible",
+      reason: "task-in-progress",
     });
     using db = new Database(state.filename);
     db.query("UPDATE tasks SET status = 'registered' WHERE id = ?").run(
@@ -5811,6 +5920,7 @@ test(
     );
     assert.throws(() => state.store.goalBaseForUpdate(f.goalId), {
       code: "goal-base-ineligible",
+      reason: "integration-proposal",
     });
   },
 );

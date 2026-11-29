@@ -615,6 +615,12 @@ async function runProbe(
   }
 }
 
+export class PinnedMicrosandboxUnavailableError extends Error {
+  constructor() {
+    super("Pinned Microsandbox is unavailable");
+  }
+}
+
 export async function runSecretTest(
   checkout: string,
   host: Host,
@@ -653,7 +659,7 @@ export async function runSecretTest(
     offlineMiseEnv(host.env),
   );
   if (tool.code !== 0 || !isAbsolute(tool.stdout.trim()))
-    throw new Error("Pinned Microsandbox is unavailable");
+    throw new PinnedMicrosandboxUnavailableError();
   const binary = await realpath(join(tool.stdout.trim(), "msb"));
   const lock = parseProfileLock(
     await readFile(join(checkout, PROFILE_LOCK_PATH), "utf8"),

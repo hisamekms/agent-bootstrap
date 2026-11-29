@@ -67,10 +67,12 @@ import {
   parsePanelAnswer,
 } from "./proposal-answer.ts";
 import {
+  GoalBaseIneligibleError,
   MAX_TASK_RETRIES,
   MAX_TASK_RETRY_OVERRIDES,
   OrchestratorStoreError,
   validateRetryNote,
+  type GoalBaseIneligibleReason,
   type OrchestratorStore,
   type StoreErrorCode,
 } from "./store.ts";
@@ -109,6 +111,13 @@ type ExportBlockReason = "branch-checked-out" | "non-fast-forward";
 type OperatorGoal = NonNullable<ReturnType<typeof operatorGoal>>;
 type GoalNextAction = NonNullable<OperatorGoal["nextAction"]>;
 type FailedGoalAction = Extract<GoalNextAction, { kind: "failed" }>;
+export type GoalBaseBlockReason =
+  | GoalBaseIneligibleReason
+  | "tasks-pending"
+  | "pr-open"
+  | "stale-head"
+  | "unavailable";
+
 type OperatorGoalDetail = Omit<OperatorGoal, "nextAction"> & {
   nextAction?:
     | Exclude<GoalNextAction, FailedGoalAction>
@@ -129,6 +138,7 @@ type OperatorGoalDetail = Omit<OperatorGoal, "nextAction"> & {
   } | null;
   exportBlockReason: ExportBlockReason | null;
   baseUpdatePreview?: { from: string; to: string };
+  baseUpdateBlocked?: { reason: GoalBaseBlockReason };
   planningCommit?: string;
 };
 type ErrorCode =
@@ -268,6 +278,18 @@ export function draftToConcierge(
   }
 }
 
+export function goalBaseBlockReason(error: unknown): GoalBaseBlockReason {
+  if (error instanceof GoalBaseIneligibleError) return error.reason;
+  if (error instanceof OrchestratorStoreError) {
+    if (error.code === "goal-inactive") return "goal-inactive";
+    if (error.code === "goal-base-tasks-pending") return "tasks-pending";
+    if (error.code === "goal-pr-open") return "pr-open";
+  }
+  if (error instanceof GitIntegrationError && error.code === "stale-base")
+    return "stale-head";
+  return "unavailable";
+}
+
 export async function readOperatorGoal(
   store: OrchestratorStore,
   stateDirectory: string,
@@ -304,7 +326,9 @@ export async function readOperatorGoal(
           .then(({ from, to }) =>
             from === to ? {} : { baseUpdatePreview: { from, to } },
           )
-          .catch(() => ({}))
+          .catch((error: unknown) => ({
+            baseUpdateBlocked: { reason: goalBaseBlockReason(error) },
+          }))
       : {};
   const planningCommit =
     head.headAvailable && head.head === null

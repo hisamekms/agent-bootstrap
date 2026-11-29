@@ -32,8 +32,14 @@ import { spawn, spawnSync } from "node:child_process";
 import { closeSync, openSync, readSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runCli, type CliIo } from "../local-orchestrator/cli.ts";
-import { runSecretTest } from "../local-orchestrator/secret-test.ts";
+import { escapeTerminalControls } from "../local-orchestrator/display-text.ts";
+import {
+  PinnedMicrosandboxUnavailableError,
+  runSecretTest,
+} from "../local-orchestrator/secret-test.ts";
+import { VmJobBusyError } from "../local-orchestrator/vm-job.ts";
 import { isSafeCredentialVariable } from "../sandbox-runtime.ts";
+import { KeychainReadError } from "../secret-file.ts";
 import { SiwcError, siwcProvider } from "../siwc.ts";
 import {
   ClaudeConfigError,
@@ -323,6 +329,26 @@ export async function runBootstrap(
           error instanceof MsbHomeError
         )
           throw error;
+        if (error instanceof VmJobBusyError)
+          return fail(
+            1,
+            escapeTerminalControls(error.message),
+            error.needsHostCheckClear
+              ? "Clear the host check in Workplace, then retry."
+              : "Wait for the other VM job to finish, then retry.",
+          );
+        if (error instanceof PinnedMicrosandboxUnavailableError)
+          return fail(
+            1,
+            "Pinned Microsandbox is unavailable.",
+            "Run agent-bootstrap doctor to check the pinned VM prerequisites.",
+          );
+        if (error instanceof KeychainReadError)
+          return fail(
+            1,
+            "The secret could not be read from Keychain.",
+            "Check the configured Keychain item, then retry.",
+          );
         return fail(
           1,
           "The secret self-test stopped before a complete report was available.",

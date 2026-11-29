@@ -227,6 +227,25 @@ export class OrchestratorStoreError extends Error {
   }
 }
 
+export type GoalBaseIneligibleReason =
+  | "goal-inactive"
+  | "branch-not-owned"
+  | "task-in-progress"
+  | "task-succeeded"
+  | "integration-proposal"
+  | "integration-history"
+  | "base-already-updated"
+  | "no-pinned-base";
+
+export class GoalBaseIneligibleError extends OrchestratorStoreError {
+  readonly reason: GoalBaseIneligibleReason;
+
+  constructor(reason: GoalBaseIneligibleReason) {
+    super("goal-base-ineligible");
+    this.reason = reason;
+  }
+}
+
 export const proposalStatuses = Object.freeze([
   "pending",
   "approved",
@@ -5727,21 +5746,34 @@ ${result.tail}`,
         .get(id)
     )
       throw new OrchestratorStoreError("goal-base-tasks-pending");
+    if (goal?.status !== "active")
+      throw new GoalBaseIneligibleError("goal-inactive");
+    if (!this.#ownsGoalBranch(id))
+      throw new GoalBaseIneligibleError("branch-not-owned");
     if (
-      goal?.status !== "active" ||
-      !this.#ownsGoalBranch(id) ||
       this.#db
         .query(
-          "SELECT 1 FROM tasks WHERE goal_id = ? AND status IN ('running', 'awaiting-integration', 'awaiting-host-check', 'succeeded') LIMIT 1",
+          "SELECT 1 FROM tasks WHERE goal_id = ? AND status IN ('running', 'awaiting-integration', 'awaiting-host-check') LIMIT 1",
         )
-        .get(id) ||
+        .get(id)
+    )
+      throw new GoalBaseIneligibleError("task-in-progress");
+    if (
+      this.#db
+        .query(
+          "SELECT 1 FROM tasks WHERE goal_id = ? AND status = 'succeeded' LIMIT 1",
+        )
+        .get(id)
+    )
+      throw new GoalBaseIneligibleError("task-succeeded");
+    if (
       this.#db
         .query(
           "SELECT 1 FROM proposals WHERE kind IN ('integration', 'host-check') AND (status = 'pending' OR ? IS NULL) AND json_extract(content_json, '$.goalId') = ? LIMIT 1",
         )
         .get(branchless ? null : goal.baseCommit, id)
     )
-      throw new OrchestratorStoreError("goal-base-ineligible");
+      throw new GoalBaseIneligibleError("integration-proposal");
     if (!branchless && goal.baseCommit !== null)
       return gitCommit(goal.baseCommit);
     if (
@@ -5753,7 +5785,10 @@ ${result.tail}`,
             AND json_extract(events.data, '$.status') IN ('awaiting-integration', 'awaiting-host-check', 'succeeded')
           LIMIT 1`,
         )
-        .get(id) ||
+        .get(id)
+    )
+      throw new GoalBaseIneligibleError("integration-history");
+    if (
       this.#db
         .query(
           `SELECT 1 FROM events WHERE subject_id = ? AND subject_kind = 'goal'
@@ -5762,10 +5797,10 @@ ${result.tail}`,
         )
         .get(id)
     )
-      throw new OrchestratorStoreError("goal-base-ineligible");
+      throw new GoalBaseIneligibleError("base-already-updated");
     const pinned = branchless ? (goal.baseCommit ?? goal.planningCommit) : null;
     if (branchless && pinned === null)
-      throw new OrchestratorStoreError("goal-base-ineligible");
+      throw new GoalBaseIneligibleError("no-pinned-base");
     return pinned === null ? null : gitCommit(pinned);
   }
 

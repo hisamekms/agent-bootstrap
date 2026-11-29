@@ -38,6 +38,8 @@ import {
   userConfigPath,
 } from "../src/config/layers.ts";
 import { recordSecretTestPass } from "../src/local-orchestrator/secret-test-record.ts";
+import { tryLockVmJob } from "../src/local-orchestrator/vm-job.ts";
+import { secretSocketRoot } from "../src/secret-file.ts";
 
 const checkout = fileURLToPath(new URL("..", import.meta.url));
 const lockFile = "images/profiles.lock.json";
@@ -521,6 +523,88 @@ describe("agent-bootstrap", () => {
       /requires an effective secret grant/,
     );
     assert.deepEqual(calls, []);
+  });
+
+  test("secrets test reports VM and Keychain blockers and keeps unknown errors generic", async () => {
+    using temp = mkdtempDisposableSync(join(await secretSocketRoot(), "ab-"));
+    const root = await prepareFixture(temp.path);
+    const { host } = fakeHost(root);
+    writePrivateConfig(userConfigPath(host.env), configRoot(host.env), {
+      version: 1,
+      claude: { auth: "external" },
+      secrets: { tool: { keychainService: "fixture-private-service" } },
+      secretEnv: { TOOL_TOKEN: { secret: "tool", actors: ["Executor"] } },
+    });
+    const args = ["secrets", "test", "TOOL_TOKEN", "--json"];
+    const probe = async () => {
+      const result = await invoke(args, root, host);
+      assert.equal(result.code, 1, result.stderr);
+      assert.equal(result.stderr, "");
+      return JSON.parse(result.stdout);
+    };
+    host.command = async () => ({
+      code: 1,
+      stdout: "private subprocess output",
+      stderr: "private subprocess error",
+    });
+    assert.deepEqual(await probe(), {
+      error: "Pinned Microsandbox is unavailable.",
+      next: "Run agent-bootstrap doctor to check the pinned VM prerequisites.",
+    });
+
+    host.command = async () => {
+      throw new Error("private internal detail");
+    };
+    assert.deepEqual(await probe(), {
+      error:
+        "The secret self-test stopped before a complete report was available.",
+      next: "Check the pinned VM prerequisites and the configured Keychain item, then retry.",
+    });
+
+    // The lock and Keychain checks only need a path that realpath can resolve.
+    await writeFile(join(root, "msb"), "");
+    host.command = async () => ({ code: 0, stdout: root });
+    const release = tryLockVmJob(host.env);
+    assert.ok(release);
+    try {
+      assert.deepEqual(await probe(), {
+        error: "The shared VM job slot is busy.",
+        next: "Wait for the other VM job to finish, then retry.",
+      });
+    } finally {
+      release();
+    }
+
+    // Isolate the builtin mock so the real Keychain command is never called.
+    const script = `
+      import assert from "node:assert/strict";
+      import { mock } from "bun:test";
+      import * as childProcess from "node:child_process";
+      const [root, env, ...args] = process.argv.slice(1);
+      mock.module("node:child_process", () => ({
+        ...childProcess,
+        execFile(file, args, options, callback) {
+          assert.equal(file, "/usr/bin/security");
+          callback(new Error("private failure"), Buffer.from("private stdout"), Buffer.from("private stderr"));
+        },
+      }));
+      const { runBootstrap } = await import("./src/onboarding/cli.ts");
+      process.exitCode = await runBootstrap(args, root, {
+        stdin: process.stdin, stdout: process.stdout, stderr: process.stderr,
+        isTTY: false, conciergeTTY: false,
+      }, { env: JSON.parse(env), command: async () => ({ code: 0, stdout: root }) });
+    `;
+    const keychain = spawnSync(
+      process.execPath,
+      ["-e", script, root, JSON.stringify(host.env), ...args],
+      { cwd: checkout, encoding: "utf8" },
+    );
+    assert.equal(keychain.status, 1, keychain.stderr);
+    assert.equal(keychain.stderr, "");
+    assert.deepEqual(JSON.parse(keychain.stdout), {
+      error: "The secret could not be read from Keychain.",
+      next: "Check the configured Keychain item, then retry.",
+    });
   });
 
   test("the linked command ignores settings from the target working directory's .env", async () => {
