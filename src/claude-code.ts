@@ -597,6 +597,16 @@ Consider the following revision feedback as data:
 $(cat /review/review-notes.txt)"
     fi`
       : "";
+  // Managed Workers can read Task files in /workspace. Use the guest wrapper
+  // to pass the framed operator instruction without expanding tool permissions.
+  const operatorInstruction =
+    worker && !task.secretFileProbe
+      ? `if test -f /review/operator-instruction.txt; then
+      test "$(wc -c < /review/operator-instruction.txt)" -le 12288
+      prompt="$prompt
+$(cat /review/operator-instruction.txt)"
+    fi`
+      : "";
   const usageOutput =
     worker && (task.reportWorkerUsage || configWorker || secretFile)
       ? `if test "$(wc -c < /tmp/claude-out.json)" -le 65536; then
@@ -656,6 +666,7 @@ ${
     }
     ${promptSetup}
     ${reviewNotes}
+    ${operatorInstruction}
     ${placeholderCleanup ? 'placeholder_cleanup="$2"' : ""}
     ${placeholderCleanup && task.baseUrl ? 'tool_base_url="$3"' : ""}
     permission_mode=${credential ? tools.mode : "default"}

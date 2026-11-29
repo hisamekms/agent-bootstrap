@@ -294,8 +294,8 @@ export interface Methods extends GoalPublishMethods {
     result: { subscribed: true };
   };
   "task.retry": {
-    params: { id: string; expectedRetries: number };
-    result: ReturnType<OrchestratorStore["retryTask"]>;
+    params: { id: string; expectedRetries: number; note?: string };
+    result: Awaited<ReturnType<OrchestratorStore["retryTask"]>>;
   };
   "goal.retryDecomposition": {
     params: { id: string };

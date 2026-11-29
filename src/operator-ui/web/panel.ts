@@ -3023,7 +3023,11 @@ const executorFailureLabels: Record<ExecutorFailure["reason"], string> = {
   "collection-failed": "変更の収集に失敗",
 };
 
-function failureCard(task: TaskDetail, command: string | undefined) {
+function failureCard(
+  task: TaskDetail,
+  command: string | undefined,
+  retryActions: Node | undefined,
+) {
   if (!task.failure) return [];
   const { code, next } = task.failure;
   const { executorFailure } = task;
@@ -3066,6 +3070,7 @@ function failureCard(task: TaskDetail, command: string | undefined) {
           ]
         : []),
       ...(retry ? [retry.text] : []),
+      ...(retryActions ? [retryActions] : []),
     ),
   ];
 }
@@ -3151,6 +3156,7 @@ function taskDetail(
   pending: PanelInboxItem | undefined,
   openDecisions: () => void,
   command: string | undefined,
+  retry: Node | undefined,
   hostCheckClear: Node | undefined,
 ) {
   const current = task.failure?.stage ?? task.stage;
@@ -3224,7 +3230,7 @@ function taskDetail(
         ]
       : []),
     ...(hostCheckClear ? [hostCheckClear] : []),
-    ...failureCard(task, command),
+    ...failureCard(task, command, retry),
     group(
       "header",
       "card",
@@ -3339,6 +3345,25 @@ function taskDetail(
                   ),
                 ]
               : []),
+          ]
+        : []),
+      ...(task.retryHistory.length
+        ? [
+            sectionTitle("再試行の履歴"),
+            ...task.retryHistory.map(({ attempt, at, note }) =>
+              group(
+                "div",
+                "stack",
+                textElement(
+                  "p",
+                  `再試行 ${attempt}（${formatTimestamp(at)}）`,
+                  "meta",
+                ),
+                note === null
+                  ? textElement("p", "指示なし", "meta")
+                  : textElement("pre", note, "model-content"),
+              ),
+            ),
           ]
         : []),
       sectionTitle("最近の実行"),
@@ -5214,6 +5239,12 @@ function consultation(
   );
 }
 
+// Keep an unsent retry instruction when a retry fails for a reason other
+// than the instruction itself, so the operator does not have to retype it.
+const retryNoteDrafts = new Map<string, string>();
+const retryNoteLimit = 2000;
+let retryNoteCounter = 0;
+
 type RetryProblem = Pick<
   Problem,
   "goalId" | "goalRef" | "taskId" | "title" | "expectedRetries"
@@ -5252,7 +5283,7 @@ export function problemActions(
     label: string,
     trigger: HTMLElement,
     danger: boolean,
-    send: () => Promise<unknown>,
+    send: (note?: string) => Promise<unknown>,
     receipt: "retried" | "cancelled",
   ) {
     status.textContent = "";
@@ -5261,22 +5292,47 @@ export function problemActions(
     const msg = textElement("bdi", message, "q");
     if (danger)
       msg.append(textElement("span", "取り消すと戻せません。", "danger-text"));
-    const cancel = action("戻す", `back:${key}`, () => reset());
+    const note =
+      receipt === "retried" ? document.createElement("textarea") : undefined;
+    const counter = textElement("span", `0 / ${retryNoteLimit}`, "meta");
+    const cancel = action("戻す", `back:${key}`, () => {
+      retryNoteDrafts.delete(key);
+      status.textContent = "";
+      reset();
+    });
     const submit = action(
       label,
       `confirm:${key}`,
       () => {
         if (submit.disabled) return;
         submit.disabled = cancel.disabled = true;
-        void send()
+        if (note) note.disabled = true;
+        status.textContent = "";
+        void send(note?.value.trim() ? note.value : undefined)
           .then(() => {
             delete area.dataset.operatorConfirming;
+            retryNoteDrafts.delete(key);
             area.replaceChildren(problemReceipt(problem, receipt, goalLink));
             accepted(receipt);
           })
           .catch((error: unknown) => {
-            reset();
             const code = error instanceof Error ? error.message : "";
+            if (
+              note &&
+              (code === "retry-note-invalid" ||
+                code === "retry-note-credential")
+            ) {
+              submit.disabled = cancel.disabled = note.disabled = false;
+              status.textContent =
+                code === "retry-note-invalid"
+                  ? "指示は 2,000 文字以内で、制御文字や見えない書式文字（「❤️」のような絵文字に付く異体字セレクタや結合文字を含む）を含めずに入力してください。改行とタブは使えます。"
+                  : "指示を送れませんでした。秘密情報らしき記述を取り除いてから、もう一度お試しください。";
+              note.focus();
+              return;
+            }
+            if (note?.value.trim()) retryNoteDrafts.set(key, note.value);
+            else retryNoteDrafts.delete(key);
+            reset();
             status.textContent =
               code === "stale-base"
                 ? "Goal が変わりました。もう一度確認してください。"
@@ -5297,9 +5353,76 @@ export function problemActions(
       "div",
       danger ? "confirm reject" : "confirm",
       msg,
+      ...(note
+        ? [
+            group(
+              "label",
+              "retry-note",
+              textElement("span", "次の試行への指示（任意）", "meta"),
+              note,
+            ),
+            counter,
+          ]
+        : []),
       cancel,
       submit,
     );
+    if (note) {
+      // The native maxLength counts UTF-16 units; count code points instead.
+      const limit = retryNoteLimit;
+      note.rows = 3;
+      counter.id = `retry-note-count-${++retryNoteCounter}`;
+      note.setAttribute("aria-describedby", counter.id);
+      const ref = trigger.closest<HTMLElement>(".goal-next")?.dataset.goalRef;
+      const update = (composing = false) => {
+        const characters = Array.from(note.value);
+        if (!composing && characters.length > limit)
+          note.value = characters.slice(0, limit).join("");
+        counter.textContent = `${Math.min(characters.length, limit)} / ${limit}`;
+        submit.textContent = note.value.trim() ? "指示を添えて再試行" : label;
+        if (ref)
+          submit.setAttribute("aria-label", `${ref} の ${submit.textContent}`);
+      };
+      note.addEventListener("input", (event) =>
+        update((event as InputEvent).isComposing === true),
+      );
+      note.addEventListener("compositionend", () => update());
+      // The native textarea limit uses UTF-16. Count supplementary characters
+      // once, including when pasted into the middle of an existing note.
+      const insert = (event: Event, text: string) => {
+        const inserted = text.replace(/\r\n?/g, "\n");
+        const start = note.selectionStart;
+        const end = note.selectionEnd;
+        const rest = note.value.slice(0, start) + note.value.slice(end);
+        if (!inserted || rest.length + inserted.length <= limit) return;
+        const remaining = Math.max(0, limit - Array.from(rest).length);
+        event.preventDefault();
+        note.setRangeText(
+          Array.from(inserted).slice(0, remaining).join(""),
+          start,
+          end,
+          "end",
+        );
+        update();
+      };
+      note.addEventListener("beforeinput", (event) => {
+        if (!event.cancelable || !event.inputType.startsWith("insert")) return;
+        const text =
+          event.inputType === "insertLineBreak" ||
+          event.inputType === "insertParagraph"
+            ? "\n"
+            : (event.data ?? event.dataTransfer?.getData("text/plain") ?? "");
+        insert(event, text);
+      });
+      note.addEventListener("paste", (event) => {
+        insert(event, event.clipboardData?.getData("text/plain") ?? "");
+      });
+      const draft = retryNoteDrafts.get(key);
+      if (draft !== undefined) {
+        note.value = draft;
+        update();
+      }
+    }
     labelGoalNextConfirmation(trigger, cancel, submit);
     strip.setAttribute("role", "group");
     strip.setAttribute("aria-label", "操作の確認");
@@ -5368,11 +5491,16 @@ export function problemActions(
       () => {
         if (buttons.hidden) return;
         confirm(
-          `「${problem.title}」を同じ内容でやり直します（予算はリセット）。`,
+          `「${problem.title}」をやり直します（予算はリセット）。指示を書くと次の試行に渡します。`,
           "やり直しを確定",
           retry,
           false,
-          () => channel.request("task.retry", { id: taskId, expectedRetries }),
+          (note) =>
+            channel.request("task.retry", {
+              id: taskId,
+              expectedRetries,
+              ...(note !== undefined && { note }),
+            }),
           "retried",
         );
       },
@@ -7384,6 +7512,23 @@ export function createHostPanel(
                   else navigate({ tab: "decisions" }, decision?.id);
                 },
                 command,
+                detail.canRetry && !detail.hostCheckJob
+                  ? problemActions(
+                      channel,
+                      {
+                        goalId: detail.goalId,
+                        goalRef: detail.goalRef,
+                        taskId: detail.id,
+                        title: detail.title,
+                        expectedRetries: detail.retries,
+                        canRetry: true,
+                      },
+                      undefined,
+                      goalLink,
+                      focusConcierge,
+                      () => void refresh(),
+                    )
+                  : undefined,
                 detail.hostCheckJob
                   ? hostCheckBlock(channel, detail.hostCheckJob, goalRefresh())
                   : undefined,

@@ -508,7 +508,7 @@ test("version four stores acquire seen marks without losing pending proposals", 
       ALTER TABLE approvals DROP COLUMN policy_details_json;
       ALTER TABLE approvals DROP COLUMN reasons_json;
       DROP TABLE goal_publish_audit;
-      DROP TABLE goal_decompositions;
+      DROP TABLE task_retry_notes; DROP TABLE goal_decompositions;
       PRAGMA user_version=4;
     `);
   } finally {

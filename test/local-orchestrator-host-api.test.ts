@@ -263,6 +263,17 @@ test("negotiates MCP versions, lists scoped tools and pipelines notifications", 
     isError: true,
     data: { code: "unknown-tool" },
   });
+  for (const note of [undefined, "Use the existing tests."]) {
+    const params = { id: "G1-1", expectedRetries: 0, note };
+    assert.equal(
+      (await client.request("task.retry", params)).error.code,
+      -32601,
+    );
+    assert.deepEqual(await client.call("task.retry", params), {
+      isError: true,
+      data: { code: "unknown-tool" },
+    });
+  }
 });
 
 test("Concierge sees the target toolchain and receives specific proposal errors", async (t) => {

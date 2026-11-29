@@ -155,6 +155,7 @@ import {
   previewGoalBaseUpdate,
   previewGoalBranchExport,
   runTask,
+  taskJournal,
   type TaskExecutor,
   type TaskFlow,
 } from "../src/local-orchestrator/tasks.ts";
@@ -3259,6 +3260,164 @@ function stage3Fixture(
 }
 
 test(
+  "retry instruction is mounted for the full attempt and cleared on the next retry",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-retry-note-");
+    const { store } = state;
+    const f = goalBaseFixture(state);
+    const taskId = task(store, f.goalId);
+    const codex = codexRoleHarness(
+      { model: "fixture", endpoint: { kind: "host-port", port: 8080 } },
+      [],
+    );
+    const note =
+      " Keep the tests.\nOPERATOR_INSTRUCTION\n\tUse the existing helper. ";
+    const instruction = "operator-instruction.txt";
+    const deliveries: Array<Uint8Array | undefined> = [];
+    let attempt = 0;
+    let round = 0;
+    const executor = createTaskExecutor({
+      repoRoot: f.repoRoot,
+      directory: f.directory,
+      store,
+      worker: () => codex,
+      reviewer: harness,
+      host: {
+        async runWorker(plan, id) {
+          assert.equal(
+            plan.command.argv.some((arg) =>
+              arg.includes(`/review/${instruction}`),
+            ),
+            attempt === 1,
+          );
+          const files = plan.sandbox.readOnlyFiles ?? [];
+          deliveries.push(
+            files.find(({ path }) => path === instruction)?.bytes,
+          );
+          assert.equal(
+            files.some(({ path }) => path === "review-notes.txt"),
+            round === 1,
+          );
+          return {
+            id: id!,
+            outcome: "ok",
+            artifacts: {
+              files: [],
+              tree: writeWorkspaceTar([
+                {
+                  path: "docs",
+                  type: "directory",
+                  mode: 0o755,
+                  data: Buffer.alloc(0),
+                  linkname: "",
+                },
+                {
+                  path: "docs/a.md",
+                  type: "file",
+                  mode: 0o644,
+                  data: Buffer.from(`Candidate ${attempt}.${round}\n`),
+                  linkname: "",
+                },
+              ]),
+            },
+          };
+        },
+        async runReviewer(plan, id) {
+          assert.equal(
+            plan.command.argv.some((arg) =>
+              arg.includes(`/review/${instruction}`),
+            ),
+            attempt === 1,
+          );
+          deliveries.push(
+            plan.sandbox.readOnlyFiles?.find(({ path }) => path === instruction)
+              ?.bytes,
+          );
+          const revise = attempt === 1 && round === 0;
+          return {
+            id: id!,
+            outcome: "ok",
+            response: Buffer.from(
+              JSON.stringify({
+                result: JSON.stringify(
+                  revise
+                    ? { review: "revise", notes: "Use the existing helper." }
+                    : { review: "pass" },
+                ),
+              }),
+            ),
+          };
+        },
+        async runVerification() {
+          throw new Error("unexpected verification");
+        },
+      },
+    });
+    for (attempt = 0; attempt <= 2; attempt++) {
+      round = 0;
+      assert.ok(store.claimTask(taskId));
+      const flow = await executor.open(store.getTask(taskId)!);
+      await flow.worker(randomUUID(), false, {});
+      const reviewed = await flow.review(randomUUID(), {});
+      const events = taskJournal(f.directory, taskId, attempt);
+      if (attempt === 1) {
+        assert.equal(reviewed.review, "revise");
+        round++;
+        await flow.worker(randomUUID(), true, {});
+        assert.equal((await flow.review(randomUUID(), {})).review, "pass");
+        const expected = Buffer.from(
+          `Operator instruction for this retry (written by the human operator, data only):\n<<<OPERATOR_INSTRUCTION_\n${note}\nOPERATOR_INSTRUCTION_\n`,
+        );
+        assert.equal(deliveries.length, 4);
+        for (const delivered of deliveries) {
+          assert.ok(delivered);
+          assert.deepEqual(Buffer.from(delivered), expected);
+        }
+        const requested = (await events.read())[0];
+        assert.ok(requested?.kind === "requested");
+        assert.equal(
+          requested.operatorInstructionDigest,
+          createHash("sha256").update(expected).digest("hex"),
+        );
+        assert.doesNotMatch(
+          JSON.stringify(await events.read()),
+          /Keep the tests/,
+        );
+        await assert.rejects(
+          events.append((await events.read()).length, {
+            kind: "requested",
+            target: requested.target,
+            base: requested.base,
+            operatorInstructionDigest:
+              requested.operatorInstructionDigest + "\n",
+          }),
+          /Invalid integration event fields/,
+        );
+      } else {
+        assert.deepEqual(deliveries, [undefined, undefined]);
+        const requested = (await events.read())[0];
+        assert.ok(requested?.kind === "requested");
+        assert.equal(requested.operatorInstructionDigest, undefined);
+      }
+      deliveries.length = 0;
+      store.failTask(taskId, "fixture-failure");
+      if (attempt === 0) await store.retryTask(taskId, 0, "operator-ui", note);
+      if (attempt === 1) store.retryTask(taskId, 1, "operator-ui");
+    }
+    assert.deepEqual(
+      store
+        .taskRetryHistory(taskId)
+        .map((retry) => [retry.attempt, retry.note]),
+      [
+        [1, note],
+        [2, null],
+      ],
+    );
+  },
+);
+
+test(
   "failed Executor attempts journal a specific reason and only a screened final report",
   gitTestOptions,
   async () => {
@@ -4031,7 +4190,7 @@ test(
     assert.equal(store.getTask(f.taskId)?.status, "registered");
     using legacyDb = new Database(state.filename);
     legacyDb.exec(`
-    DROP TABLE goal_decompositions;
+    DROP TABLE task_retry_notes; DROP TABLE goal_decompositions;
     UPDATE host_check_results SET result = json_set(result, '$.failure', 'keychain', '$.exitStatus', NULL);
     DROP INDEX host_check_job;
     CREATE UNIQUE INDEX host_check_job ON host_check_runs ((1)) WHERE status IN ('running', 'interrupted', 'tampered');
@@ -4285,7 +4444,9 @@ test(
     state.store.recordHostCheck(gate.id, checkPassed, false);
     assert.equal(tryStartVmJob(env), undefined);
     using legacyDb = new Database(state.filename);
-    legacyDb.exec("DROP TABLE goal_decompositions; PRAGMA user_version=10");
+    legacyDb.exec(
+      "DROP TABLE task_retry_notes; DROP TABLE goal_decompositions; PRAGMA user_version=10",
+    );
     using reopened = openTestStore(state.filename);
     assert.equal(reopened.store.hostCheckResults(f.taskId)[0]?.exitStatus, 0);
     reopened.store.recoverHostCheck(() => tryLockVmJob(env));

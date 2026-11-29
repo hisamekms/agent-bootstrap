@@ -242,9 +242,11 @@ test("preview fixtures cover Workplace panes and keep answers in memory", () => 
 
   const [problem] = methods["problem.list"]({});
   assert.ok(problem?.taskId && problem.expectedRetries === 0);
+  const note = "既存のテストを使う。";
   methods["task.retry"]({
     id: problem.taskId,
     expectedRetries: problem.expectedRetries,
+    note,
   });
   assert.ok(
     methods["problem.list"]({}).every(
@@ -252,6 +254,10 @@ test("preview fixtures cover Workplace panes and keep answers in memory", () => 
     ),
   );
   assert.equal(methods["task.get"]({ id: problem.taskId }).stage, "registered");
+  const retried = methods["task.get"]({ id: problem.taskId });
+  assert.deepEqual(retried.retryHistory, [
+    { attempt: 1, at: retried.events[0]!.at, note },
+  ]);
 });
 
 async function loopbackBlocked() {

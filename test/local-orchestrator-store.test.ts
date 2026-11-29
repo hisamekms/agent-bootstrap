@@ -81,7 +81,7 @@ test("upgrades v10 state without host-check run tables", () => {
   const v10 = new Database(filename);
   try {
     v10.exec(`
-      DROP TABLE goal_decompositions;
+      DROP TABLE task_retry_notes; DROP TABLE goal_decompositions;
       DROP TABLE host_check_results;
       DROP TABLE host_check_runs;
       PRAGMA user_version=10;
@@ -97,7 +97,7 @@ test("upgrades v10 state without host-check run tables", () => {
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 13,
+      user_version: 14,
     });
     assert.deepEqual(upgraded.query("PRAGMA foreign_key_check").all(), []);
   } finally {
@@ -119,7 +119,7 @@ test("upgrades v11 host-check runs and preserves their result foreign keys", () 
   try {
     v11.exec(`
       PRAGMA foreign_keys=ON;
-      DROP TABLE goal_decompositions;
+      DROP TABLE task_retry_notes; DROP TABLE goal_decompositions;
       DROP TABLE host_check_results;
       DROP TABLE host_check_runs;
       CREATE TABLE host_check_runs (
@@ -162,7 +162,7 @@ test("upgrades v11 host-check runs and preserves their result foreign keys", () 
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 13,
+      user_version: 14,
     });
     assert.deepEqual(upgraded.query(runs).all(), previousRuns);
     assert.deepEqual(upgraded.query(results).all(), previousResults);
@@ -732,13 +732,13 @@ test("version 12 upgrades to 13 by adding only the decomposition table", () => {
   store.close();
   const db = new Database(filename);
   const schema =
-    "SELECT * FROM sqlite_schema WHERE name <> 'goal_decompositions' AND tbl_name <> 'goal_decompositions' ORDER BY name";
+    "SELECT * FROM sqlite_schema WHERE tbl_name NOT IN ('goal_decompositions', 'task_retry_notes') ORDER BY name";
   const runs = "SELECT rowid, * FROM host_check_runs";
   const results = "SELECT rowid, * FROM host_check_results";
   let before: unknown[][];
   try {
     db.exec(`
-      DROP TABLE goal_decompositions;
+      DROP TABLE task_retry_notes; DROP TABLE goal_decompositions;
       INSERT INTO host_check_runs (rowid, proposal_id, task_id, retries,
         status, check_name, msb_home, pid, integration_proposal_id)
         SELECT 23, proposal_id, id, 0, 'failed', 'fixture', NULL, 123, NULL FROM tasks;
@@ -760,7 +760,7 @@ test("version 12 upgrades to 13 by adding only the decomposition table", () => {
   const migrated = new Database(filename);
   try {
     assert.deepEqual(migrated.query("PRAGMA user_version").get(), {
-      user_version: 13,
+      user_version: 14,
     });
     assert.deepEqual(
       [schema, runs, results].map((sql) => migrated.query(sql).all()),
@@ -776,6 +776,71 @@ test("version 12 upgrades to 13 by adding only the decomposition table", () => {
   }
 });
 
+test("upgrades v13 state and preserves existing Tasks and retry events", async () => {
+  const id = goalId();
+  const registered = store.proposeTask({ ...task, goalId: id }, host);
+  assert.equal(registered.status, "registered");
+  const { taskId } = registered;
+  assert.ok(store.claimTask(taskId));
+  store.failTask(taskId, "test-failed");
+  store.retryTask(taskId, 0);
+  assert.ok(store.claimTask(taskId));
+  store.failTask(taskId, "test-failed");
+  const priorTask = store.getTask(taskId);
+  const priorEvents = store.listEvents({ subjectId: taskId, limit: 20 });
+  store.close();
+  const legacy = new Database(filename);
+  try {
+    legacy.exec("DROP TABLE task_retry_notes; PRAGMA user_version=13");
+  } finally {
+    legacy.close();
+  }
+
+  store = OrchestratorStore.open(filename, null);
+  const migrated = new Database(filename);
+  try {
+    assert.deepEqual(migrated.query("PRAGMA user_version").get(), {
+      user_version: 14,
+    });
+    assert.deepEqual(migrated.query("PRAGMA foreign_key_check").all(), []);
+  } finally {
+    migrated.close();
+  }
+  assert.deepEqual(store.getTask(taskId), priorTask);
+  assert.deepEqual(
+    store.listEvents({ subjectId: taskId, limit: 20 }),
+    priorEvents,
+  );
+  assert.deepEqual(store.taskRetryHistory(taskId), [
+    {
+      attempt: 1,
+      at: priorEvents.find(({ kind }) => kind === "task.retried")!.at,
+      note: null,
+    },
+  ]);
+  const note = "Keep existing behavior.";
+  await store.retryTask(taskId, 1, "operator-ui", note);
+  store.close();
+  store = OrchestratorStore.open(filename, null);
+  assert.equal(store.taskRetryNote(taskId, 2), note);
+});
+
+test("only the operator UI channel can attach a retry instruction", () => {
+  const registered = store.proposeTask({ ...task, goalId: goalId() }, host);
+  assert.equal(registered.status, "registered");
+  const { taskId } = registered;
+  assert.ok(store.claimTask(taskId));
+  store.failTask(taskId, "test-failed");
+  assert.throws(
+    () => store.retryTask(taskId, 0, "cli", "Use the helper."),
+    (error: unknown) =>
+      error instanceof OrchestratorStoreError &&
+      error.code === "retry-note-invalid",
+  );
+  assert.equal(store.getTask(taskId)?.status, "failed");
+  assert.equal(store.taskRetryNote(taskId, 1), undefined);
+});
+
 test("version 7 event migration preserves ordering and accepts a full environment authorization", () => {
   store.setProjectDefaults({ "goal-registration": "agent" }, operator);
   store.proposeGoal(goal, operator);
@@ -785,7 +850,7 @@ test("version 7 event migration preserves ordering and accepts a full environmen
   const db = new Database(filename);
   try {
     db.exec(
-      "DROP TABLE goal_publish_audit; DROP TABLE goal_decompositions; PRAGMA user_version=7",
+      "DROP TABLE goal_publish_audit; DROP TABLE task_retry_notes; DROP TABLE goal_decompositions; PRAGMA user_version=7",
     );
   } finally {
     db.close();
@@ -916,7 +981,7 @@ test("host-check migration preserves legacy evidence and constrains the new appr
   CREATE TRIGGER events_no_replace BEFORE INSERT ON events
     WHEN EXISTS (SELECT 1 FROM events WHERE id = NEW.id OR rowid = NEW.rowid)
     BEGIN SELECT RAISE(ABORT, 'append-only'); END;
-      DROP TABLE goal_decompositions;
+      DROP TABLE task_retry_notes; DROP TABLE goal_decompositions;
       PRAGMA user_version=9;
     `);
     for (const statement of [
@@ -1720,7 +1785,7 @@ test("schema 6 migration preserves legacy Goal policies over project defaults", 
       ALTER TABLE approvals DROP COLUMN policy_details_json;
       ALTER TABLE approvals DROP COLUMN reasons_json;
       DROP TABLE goal_publish_audit;
-      DROP TABLE goal_decompositions;
+      DROP TABLE task_retry_notes; DROP TABLE goal_decompositions;
       PRAGMA user_version=5;
     `);
   } finally {

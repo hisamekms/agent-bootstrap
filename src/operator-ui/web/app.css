@@ -904,7 +904,8 @@ pre,
   display: block;
   margin-block: 6px;
 }
-.rule-form :is(input:not([type="checkbox"]), textarea, select) {
+.rule-form :is(input:not([type="checkbox"]), textarea, select),
+.retry-note textarea {
   display: block;
   max-width: 100%;
   padding: 4px;
@@ -913,6 +914,15 @@ pre,
   font: inherit;
   border: 1px solid var(--line);
   border-radius: 4px;
+}
+.retry-note {
+  display: grid;
+  flex: 1 0 100%;
+  gap: 4px;
+  min-inline-size: 0;
+}
+.retry-note textarea {
+  resize: vertical;
 }
 .policy-categories {
   display: flex;

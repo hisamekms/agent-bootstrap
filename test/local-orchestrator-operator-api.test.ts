@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import {
   chmodSync,
@@ -21,6 +22,7 @@ import type { TerminalExit } from "../src/sandbox-runtime.ts";
 import {
   dispatchPolicy,
   listenOperatorApi,
+  operatorAction,
 } from "../src/local-orchestrator/operator-api.ts";
 import { projectInbox } from "../src/local-orchestrator/inbox.ts";
 import { goalBranch } from "../src/local-orchestrator/model.ts";
@@ -33,6 +35,7 @@ import {
   operatorStatus,
   operatorTask,
   operatorTaskList,
+  readOperatorTask,
 } from "../src/local-orchestrator/operator-read.ts";
 import {
   answerFromPanel,
@@ -798,6 +801,115 @@ function socketFixture() {
     path: join(root, "operator", "api.sock"),
   };
 }
+
+test(
+  "operator API validates and screens retry instructions before saving the attempt",
+  { timeout: 5000 },
+  async () => {
+    const { state, options } = socketFixture();
+    using fixture = state;
+    const { store } = fixture;
+    const { failed } = readFixture(store);
+    let unavailable = false;
+    const configured = createCredentialScanner(
+      { leakPatterns: ["fixture-private-pattern"] },
+      fixture.root,
+      () => {},
+    );
+    const destination = {
+      ...options,
+      async scan(...sources: readonly (string | Uint8Array)[]) {
+        if (unavailable) throw new Error("scanner unavailable");
+        await configured(...sources);
+      },
+    };
+    const request = (params: object) =>
+      operatorAction(store, fixture.root, "task.retry", params, destination);
+    const retry = (note: unknown) =>
+      request({ id: failed, expectedRetries: 0, note });
+    const invalid = { code: "retry-note-invalid" };
+    for (const note of [
+      null,
+      1,
+      {},
+      "",
+      " \t\n　",
+      "🛠".repeat(2001),
+      "x\0",
+      "x\x1b",
+      "x\x7f",
+      "x\x85",
+      "x\r\ny",
+      "\ud800",
+    ]) {
+      assert.deepEqual(await retry(note), { error: invalid });
+    }
+    assert.deepEqual(
+      await request({ id: failed, expectedRetries: 0, note: "x", extra: true }),
+      { error: { code: "invalid-params" } },
+    );
+    const credential = { code: "retry-note-credential" };
+    assert.deepEqual(await retry("fixture-private-pattern"), {
+      error: credential,
+    });
+    assert.deepEqual(await retry("Bearer " + "a".repeat(24)), {
+      error: credential,
+    });
+    unavailable = true;
+    assert.deepEqual(await retry("organic text"), { error: credential });
+    unavailable = false;
+    assert.equal(store.getTask(failed)?.status, "failed");
+    assert.deepEqual(store.taskRetryHistory(failed), []);
+    assert.equal(store.taskRetryNote(failed, 1), undefined);
+
+    for (const hidden of [
+      "\u202e",
+      "\u200b",
+      "\u{e0041}",
+      "\u2028",
+      "\ue000",
+      "\ufe0f",
+      "\u{e0100}",
+      "\u3164",
+      "\u200d",
+    ])
+      assert.deepEqual(await retry("visible" + hidden), {
+        error: { code: "retry-note-invalid" },
+      });
+    const note = " \t" + "🛠".repeat(1994) + "\n<>&";
+    assert.partialDeepStrictEqual(await retry(note), {
+      result: { retries: 1 },
+    });
+    assert.deepEqual(await retry("x"), {
+      error: { code: "task-retry-changed" },
+    });
+    const event = store.listEvents({ subjectId: failed, limit: 1 })[0]!;
+    assert.equal(event.kind, "task.retried");
+    assert.deepEqual(event.data, {
+      retries: 1,
+      origin: { kind: "operator", channel: "operator-ui" },
+      budgetReset: true,
+      note: {
+        sha256: createHash("sha256").update(note).digest("hex"),
+        length: 2000,
+      },
+    });
+    assert.equal(store.taskRetryNote(failed, 1), note);
+    const detail = await readOperatorTask(
+      store,
+      fixture.root,
+      failed,
+      destination.scan,
+    );
+    assert.deepEqual(detail?.retryHistory, [
+      {
+        at: event.at,
+        attempt: 1,
+        note: note.replace("\t", "    "),
+      },
+    ]);
+  },
+);
 
 test("operator API refuses public and linked socket directories and preserves occupants", async () => {
   const { state, options, directory, path } = socketFixture();

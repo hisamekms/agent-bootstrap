@@ -66,6 +66,7 @@ import {
 import {
   MAX_TASK_RETRIES,
   OrchestratorStoreError,
+  validateRetryNote,
   type OrchestratorStore,
   type StoreErrorCode,
 } from "./store.ts";
@@ -314,12 +315,21 @@ export async function operatorAction(
       return { result: store.retryGoalDecomposition(identifier(id)) };
     }
     if (method === "task.retry") {
-      const { id, expectedRetries } = fields(params, ["id", "expectedRetries"]);
+      const input = fields(params, ["id", "expectedRetries", "note"]);
+      const id = identifier(input.id);
+      const expectedRetries = integer(
+        input.expectedRetries,
+        0,
+        MAX_TASK_RETRIES,
+      );
+      const note = validateRetryNote(input.note);
       return {
-        result: store.retryTask(
-          identifier(id),
-          integer(expectedRetries, 0, MAX_TASK_RETRIES),
+        result: await store.retryTask(
+          id,
+          expectedRetries,
           "operator-ui",
+          note,
+          destination?.scan,
         ),
       };
     }

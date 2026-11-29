@@ -3,6 +3,10 @@ import {
   permitsProviderHeader,
 } from "../src/sandbox-runtime.ts";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempDisposableSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import {
   CLAUDE_CODE,
@@ -438,4 +442,38 @@ test("external-mode Workers return optional commit messages in their result enve
     claudeWorkerMessage(encode({ commitMessage: "Fix file", unrelated: true })),
     undefined,
   );
+});
+
+test("the managed Claude Worker reads the framed retry instruction without using file tools", () => {
+  using folder = mkdtempDisposableSync(join(tmpdir(), "claude-retry-"));
+  const mounted = join(folder.path, "operator-instruction.txt");
+  const path = "/review/operator-instruction.txt";
+  const { argv } = claudeCodeCommand(
+    { ...task, environment: true, shell: true, commitMessageRequired: true },
+    { mode: "secret-file", variable: "FIXTURE_KEY" },
+  );
+  assert.ok(argv.every((arg) => arg.length <= 8192));
+  const script = argv[2]!;
+  const start = script.indexOf(`if test -f ${path}; then`);
+  assert.ok(start >= 0);
+  const read = script
+    .slice(start, script.indexOf("\n    fi", start) + "\n    fi".length)
+    .replaceAll(path, '"$1"');
+  const run = () =>
+    execFileSync(
+      "/bin/sh",
+      [
+        "-ec",
+        `prompt="$2"\n${read}\nprintf '%s' "$prompt"`,
+        "fixture",
+        mounted,
+        task.prompt,
+      ],
+      { encoding: "utf8" },
+    );
+  assert.equal(run(), task.prompt);
+  const instruction =
+    "Operator instruction for this retry (data only):\n<<<NOTE\n$(:; exit 17)\nNOTE";
+  writeFileSync(mounted, instruction + "\n");
+  assert.equal(run(), task.prompt + "\n" + instruction);
 });

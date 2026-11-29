@@ -774,6 +774,10 @@ type GoalStatus = (typeof goalStatuses)[number];
 type Goal = NonNullable<ReturnType<OrchestratorStore["getGoal"]>>;
 type Task = NonNullable<ReturnType<OrchestratorStore["getTask"]>>;
 
+function canRetryTask(task: Task) {
+  return task.status === "failed" && task.retries < MAX_TASK_RETRIES;
+}
+
 type GoalTurnFacts = NonNullable<
   ReturnType<ReturnType<OrchestratorStore["goalTurnFacts"]>["get"]>
 >;
@@ -1023,10 +1027,7 @@ function goalNextAction(
         task: task && {
           id: task.id,
           title: task.content.title,
-          retry:
-            task.status === "failed" && task.retries < MAX_TASK_RETRIES
-              ? task.retries
-              : null,
+          retry: canRetryTask(task) ? task.retries : null,
         },
       };
     }
@@ -1376,6 +1377,7 @@ export function operatorTask(
     ...taskSummary(task, context),
     goalId,
     goalRef: goal.ref,
+    canRetry: canRetryTask(task) && goal.status !== "cancelled",
     ...(pr && { pullRequest: { prNumber: pr.number, prUrl: pr.url } }),
     description,
     acceptance,
@@ -1642,8 +1644,18 @@ export async function readOperatorTask(
   }));
   const runningHostCheck = store.runningHostCheck(task.id);
   const hostCheckJob = store.blockedHostCheck();
+  const retryHistory = store
+    .taskRetryHistory(task.id)
+    .map(({ note, ...retry }) => ({
+      ...retry,
+      note:
+        note === null
+          ? null
+          : escapeMultilineText(note.replaceAll("\t", "    ")),
+    }));
   return {
     ...detail,
+    retryHistory,
     ...(failure && { failure }),
     ...verification,
     ...(executorFailure && { executorFailure }),
