@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 import { join } from "node:path";
+import type { BunProfileName } from "../sandbox-profiles.ts";
 import {
   MISE_FLAGS,
   MISE_RELEASE,
@@ -396,6 +397,7 @@ export async function planEnvironment(
   tree: EnvironmentTree,
   profileDigest: string,
   config: EnvironmentLayers = {},
+  profile: BunProfileName = "bun",
 ) {
   const { layer, skipped } = await miseLayer(tree, config.mise);
   if (config.artifacts) checkArtifactsConfig(config.artifacts);
@@ -407,15 +409,22 @@ export async function planEnvironment(
   ];
   const bun =
     hasBunLayout(tree) || !extra.length
-      ? await identifyEnvironment(tree, profileDigest, bunAdapter)
+      ? await identifyEnvironment(tree, profileDigest, bunAdapter, profile)
       : undefined;
   const layers = await Promise.all(
     extra.map(async (layer) => ({
       layer,
-      identity: await identifyEnvironment(tree, profileDigest, layer.adapter),
+      identity: await identifyEnvironment(
+        tree,
+        profileDigest,
+        layer.adapter,
+        profile,
+      ),
     })),
   );
   return {
+    profile,
+    profileDigest,
     bun,
     layers,
     skipped,

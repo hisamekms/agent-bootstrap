@@ -764,6 +764,72 @@ test("Provisioner fences VM creation when its durable audit write fails", async 
   assert.deepEqual(store.list(), []);
 });
 
+test("Provisioner boots and audits the selected Debian Bun image", async (t) => {
+  const { env, store } = await fixture(t);
+  const glibc = {
+    ...profile,
+    image: profile.image.replace("/bun@", "/bun-glibc@"),
+    packages: ["bash=1"],
+  };
+  const alpineKey = (await identifyEnvironment(input.tree, digest, bunAdapter))
+    .key;
+  await store.publish(
+    {
+      key: alpineKey,
+      adapter: "bun",
+      profileDigest: digest,
+      createdAt: new Date().toISOString(),
+      size: goodArchive.byteLength,
+      packages: [],
+      hasLock: false,
+    },
+    goodArchive,
+  );
+  const invocationId = randomUUID();
+  let bootedImage: string | undefined;
+  const result = await provisionEnvironment(
+    { ...input, profile: glibc },
+    {
+      env,
+      store,
+      invocationId,
+      async run(args) {
+        if (args[0] === "create") bootedImage = args.at(-1);
+        if (args[0] === "copy")
+          await writeFile(
+            args[2]!,
+            args[1]!.endsWith("outputs.tar") ? goodArchive : lock({}),
+          );
+        return { code: 0, stdout: "" };
+      },
+      async openGateway() {
+        return {
+          socksPort: 19100,
+          dnsPort: 19153,
+          username: "fake",
+          password: "fixture",
+          quarantined: false,
+          async close() {},
+        };
+      },
+    },
+  );
+  assert.equal(bootedImage, glibc.image);
+  assert.equal(result.cacheHit, false);
+  assert.notEqual(result.key, alpineKey);
+  assert.equal(store.get(result.key)?.profile, "bun-glibc");
+  const audit = new SqliteAudit(join(store.directory, "audit.sqlite"), {
+    readonly: true,
+  });
+  try {
+    const create = audit.read(invocationId).find(({ profile }) => profile);
+    assert.equal(create?.role, "Provisioner");
+    assert.equal(create?.profile, "bun-glibc");
+  } finally {
+    audit.close();
+  }
+});
+
 test("Provisioner reports typed failures and never caches rejected output", async (t) => {
   const { env, store } = await fixture(t);
   const diagnostics = [

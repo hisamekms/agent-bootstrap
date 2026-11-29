@@ -14,6 +14,7 @@ import {
   EnvironmentError,
   GATEWAY_STOPS,
   identifyEnvironment,
+  environmentProfileName,
   type EnvironmentOperation,
   type EnvironmentTree,
 } from "./adapter.ts";
@@ -104,13 +105,13 @@ function checkInput(input: ProvisionerInput) {
     ) ||
     Reflect.ownKeys(input.profile).some(
       (key) =>
-        !["image", "recipeDigest", "memoryMiB", "cpus"].includes(String(key)),
-    ) ||
-    !/^localhost\/agent-bootstrap\/bun@sha256:[a-f0-9]{64}$/.test(
-      input.profile.image,
+        !["image", "recipeDigest", "memoryMiB", "cpus", "packages"].includes(
+          String(key),
+        ),
     )
   )
     throw new EnvironmentError();
+  environmentProfileName(input.profile.image);
 }
 
 function networkEvidence(events: readonly NetworkEvent[]) {
@@ -179,6 +180,7 @@ async function prepareProvisioner(
       tree,
       profile.image.slice(-64),
       adapter,
+      environmentProfileName(profile.image),
     );
     const step = adapter.command(
       operation,
@@ -223,7 +225,7 @@ export async function provisionEnvironment(
     host,
   );
   const invocationId = host.invocationId ?? randomUUID();
-  const { key, layout, lock, profileDigest } = identity;
+  const { key, layout, lock, profileDigest, profile: profileName } = identity;
   const started = performance.now();
   const write = (event: Omit<AuditInput, "invocationId" | "role">) =>
     audit.append({ ...event, invocationId, role: "Provisioner" });
@@ -289,7 +291,9 @@ export async function provisionEnvironment(
               store
                 .list()
                 .find(
-                  (entry) => entry.adapter === (layer?.adapter.name ?? "bun"),
+                  (entry) =>
+                    (entry.profile ?? "bun") === profileName &&
+                    entry.adapter === (layer?.adapter.name ?? bunAdapter.name),
                 )
             )?.packages ?? before)
           : before;
@@ -330,7 +334,7 @@ export async function provisionEnvironment(
         }
         let packageCommand = false;
         await withBuildSandbox({
-          profile: "bun",
+          profile: profileName,
           image: profile.image,
           digest: profileDigest,
           memoryMiB: profile.memoryMiB,
@@ -445,6 +449,7 @@ export async function provisionEnvironment(
             ...(layer && { archiveSha256: sha256(archive) }),
             ...(tools && { tools }),
             profileDigest,
+            profile: profileName,
             createdAt: new Date().toISOString(),
             size: archive.byteLength,
             packages,
@@ -542,6 +547,11 @@ export async function buildEnvironmentPlan(
   host: ProvisionerHost,
   recordLayer?: (event: LayerBuildRecord) => void,
 ) {
+  if (
+    plan.profile !== environmentProfileName(input.profile.image) ||
+    plan.profileDigest !== input.profile.image.slice(-64)
+  )
+    throw new EnvironmentError();
   let cacheHit = true;
   let size = 0;
   let warning: Awaited<ReturnType<typeof provisionEnvironment>>["warning"];

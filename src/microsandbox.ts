@@ -41,7 +41,11 @@ import {
   METRICS_OUTPUT_BYTES,
   parseMicrosandboxMetrics,
 } from "./microsandbox-metrics.ts";
-import { PROFILE_NAMES, ProfileCatalog } from "./sandbox-profiles.ts";
+import {
+  isBunProfile,
+  PROFILE_NAMES,
+  ProfileCatalog,
+} from "./sandbox-profiles.ts";
 import {
   DEBUG_SHELL_LIFETIME_MS,
   isDebugMount,
@@ -1140,7 +1144,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     if (
       environment &&
       (!repository ||
-        spec.profile !== "bun" ||
+        !isBunProfile(spec.profile) ||
         interactive ||
         !environment.pathEntries.every(
           (path) =>

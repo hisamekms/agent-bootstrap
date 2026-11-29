@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 import {
   BUILD_SCRIPT,
+  BUN_VERSION,
   ALPINE_3_23,
   DEBIAN_FEATURES,
   DEBIAN_TRIXIE,
@@ -14,6 +15,7 @@ import {
   profileFiles,
   profilePackages,
   recipeDigest,
+  recipeFor,
 } from "../src/image-recipes.ts";
 import { ROLE_PROFILES } from "../src/sandbox-profiles.ts";
 import {
@@ -78,15 +80,71 @@ describe("image recipes", () => {
         "utf8",
       ),
     );
+    // These images are required in the checked-in lock. The parser also
+    // validates any additional profiles once they have been built.
     for (const name of ["base", "db", "browser", "concierge", "bun"]) {
       assert.equal(recipeDigest(name), lock.profiles[name]?.recipeDigest, name);
     }
   });
 
+  test("bun-glibc pins the Debian recipe and its staged Bun ZIP", () => {
+    const recipe = recipeFor("bun-glibc");
+    assert.equal(recipe.base, DEBIAN_TRIXIE);
+    assert.equal(recipe.memoryMiB, 2048);
+    assert.equal(recipe.cpus, 2);
+    assert.deepEqual(aptPackages("bun-glibc"), [
+      "bash",
+      "git",
+      "libstdc++6",
+      "unzip",
+      "util-linux",
+      "zstd",
+    ]);
+    const [archive] = profileFiles("bun-glibc");
+    assert.ok(archive);
+    assert.equal(
+      archive.source,
+      `.local/bun/${BUN_VERSION}/bun-linux-aarch64.zip`,
+    );
+    assert.match(
+      BUILD_SCRIPT("bun-glibc"),
+      /unzip -p \/tmp\/pkgs\/bun-linux-aarch64\.zip bun-linux-aarch64\/bun/,
+    );
+    assert.match(
+      BUILD_SCRIPT("bun-glibc"),
+      /\/usr\/local\/bin\/bun \| sha256sum -c -/,
+    );
+    const digest = recipeDigest("bun-glibc");
+    assert.match(digest, /^[a-f0-9]{64}$/);
+    assert.notEqual(digest, recipeDigest("bun"));
+    const original = archive.sha256;
+    const mutable = archive as { sha256: string };
+    try {
+      mutable.sha256 = "1".repeat(64);
+      assert.notEqual(recipeDigest("bun-glibc"), digest);
+    } finally {
+      mutable.sha256 = original;
+    }
+    assert.equal(recipeDigest("bun-glibc"), digest);
+    const smoke = smokeTest("bun-glibc");
+    assert.match(
+      smoke.script,
+      /su .*setpriv --no-new-privs -- bun --version.*-- verify/,
+    );
+    assert.match(smoke.script, /ldd --version/);
+    assert.deepEqual(smoke.expected, [
+      "1000",
+      BUN_VERSION,
+      "git-ok",
+      "bash-ok",
+      "glibc-ok",
+    ]);
+  });
+
   test("Verification profiles install and smoke-test the same user and home", () => {
     for (const name of ROLE_PROFILES.Verification) {
       const script = BUILD_SCRIPT(name);
-      if (name === "browser") {
+      if (recipeFor(name).base.kind === "debian-snapshot") {
         assert.match(script, /groupadd --gid 1000 verify/);
         assert.match(
           script,

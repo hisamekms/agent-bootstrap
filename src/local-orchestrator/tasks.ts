@@ -17,6 +17,7 @@ import {
   deliveredEnvironmentDigest,
   hostCheckArchiveDigest,
   taskEnvironmentPlan,
+  taskEnvironmentProfile,
   type TaskEnvironmentOptions,
 } from "./task-environment.ts";
 import {
@@ -72,7 +73,7 @@ import {
   type CommitConvention,
 } from "../commit-convention.ts";
 import type { TrustedHost } from "../trusted-host.ts";
-import type { ProfileName } from "../sandbox-profiles.ts";
+import { isBunProfile, type ProfileName } from "../sandbox-profiles.ts";
 import {
   allowsPath,
   gitCommit,
@@ -725,14 +726,17 @@ export function createTaskExecutor(options: {
                 );
                 if (!hasBunLayout(tree)) {
                   const environment = options.environment;
-                  const profile = environment?.profile;
+                  const name = verification.profile;
+                  const profile = taskEnvironmentProfile(environment, name);
                   if (
+                    !isBunProfile(name) ||
                     !profile ||
                     !(
                       await planEnvironment(
                         tree,
                         profile.image.slice(-64),
-                        environment.layers,
+                        environment?.layers,
+                        name,
                       )
                     ).layers.length
                   )
@@ -916,7 +920,7 @@ export function createTaskExecutor(options: {
         options.environment?.autoBuild === true
           ? async (task, git, content) => {
               if (
-                task.content.profile !== "bun" ||
+                !isBunProfile(task.content.profile) ||
                 !allowsPath(task.content.paths, bunAdapter.lockPath)
               )
                 return false;

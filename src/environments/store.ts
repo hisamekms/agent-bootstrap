@@ -23,6 +23,7 @@ import {
 } from "../config/layers.ts";
 import { publishPrivateFile, uuidPattern } from "../private-journal.ts";
 import { privateDirectory } from "../volumes/volume.ts";
+import { isBunProfile, type BunProfileName } from "../sandbox-profiles.ts";
 import { digestPattern, EnvironmentError } from "./adapter.ts";
 import { environmentArchiveLimit, toolsArchiveLimit } from "./archive.ts";
 import { miseVersion } from "./layers.ts";
@@ -32,6 +33,8 @@ export interface EnvironmentManifest {
   readonly key: string;
   readonly adapter: string;
   readonly profileDigest: string;
+  /** Entries created before named profiles were all Alpine Bun. */
+  readonly profile?: BunProfileName;
   readonly createdAt: string;
   readonly size: number;
   readonly packages: readonly string[];
@@ -172,6 +175,7 @@ function manifest(value: unknown): EnvironmentManifest {
     !entry ||
     !digestPattern.test(entry.key) ||
     !digestPattern.test(entry.profileDigest) ||
+    (entry.profile !== undefined && !isBunProfile(entry.profile)) ||
     typeof entry.adapter !== "string" ||
     !/^[a-z][a-z0-9-]*$/.test(entry.adapter) ||
     typeof entry.createdAt !== "string" ||

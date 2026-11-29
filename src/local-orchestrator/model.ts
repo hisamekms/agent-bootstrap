@@ -1,7 +1,11 @@
 import { validPackageName } from "../environments/lock.ts";
 import { createHash } from "node:crypto";
 import { types } from "node:util";
-import { ROLE_PROFILES, type ProfileName } from "../sandbox-profiles.ts";
+import {
+  isBunProfile,
+  ROLE_PROFILES,
+  type ProfileName,
+} from "../sandbox-profiles.ts";
 
 export const ACTOR_KINDS = Object.freeze([
   "Concierge",
@@ -353,7 +357,7 @@ function validateTaskEnvironment(
 ) {
   if (
     actor !== "Executor" ||
-    profile !== "bun" ||
+    !isBunProfile(profile) ||
     !allowsPath(paths, "bun.lock") ||
     !allowsPath(paths, "package.json")
   )

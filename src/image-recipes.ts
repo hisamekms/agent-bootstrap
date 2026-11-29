@@ -303,6 +303,7 @@ export type FeatureName = keyof typeof FEATURES;
 export interface DebianFeature {
   /** Debian package names, installed with apt from the snapshot. */
   readonly apt: readonly string[];
+  readonly files?: readonly PinnedFile[];
   /** Shell run in the build VM after the packages are installed. */
   readonly setup?: string;
 }
@@ -355,7 +356,32 @@ AGENT_BOOTSTRAP_EOF
 chmod 0644 /etc/profile.d/agent-bootstrap-browser.sh
 `;
 
+// The archive hash matches the release's SHASUMS256.txt.
+const BUN_GLIBC_ARCHIVE_SHA256 =
+  "18656a3bf0ea5641f5796ae4213b75255579a70a0fded2f337933785568cdf84";
+const BUN_GLIBC_BINARY_SHA256 =
+  "04778f1f42399a69d086853e9c7af4acf574b2f21a43d0dc673853d8b84a2923";
+const BUN_GLIBC_ARCHIVE = {
+  name: "bun-linux-aarch64.zip",
+  source: `.local/bun/${BUN_VERSION}/bun-linux-aarch64.zip`,
+  sha256: BUN_GLIBC_ARCHIVE_SHA256,
+} as const satisfies PinnedFile;
+const BUN_GLIBC_SETUP = `mkdir -p /usr/local/bin
+unzip -p /tmp/pkgs/${BUN_GLIBC_ARCHIVE.name} bun-linux-aarch64/bun > /usr/local/bin/bun
+printf '%s  %s\\n' '${BUN_GLIBC_BINARY_SHA256}' /usr/local/bin/bun | sha256sum -c -
+chmod 0755 /usr/local/bin/bun
+ln -s bun /usr/local/bin/bunx
+`;
+
 export const DEBIAN_FEATURES = {
+  bun: {
+    apt: ["unzip", "libstdc++6"],
+    files: [BUN_GLIBC_ARCHIVE],
+    setup: BUN_GLIBC_SETUP,
+  },
+  bash: { apt: ["bash"] },
+  zstd: { apt: ["zstd"] },
+  "verification-commands": { apt: ["util-linux"] },
   "verification-user": {
     apt: [],
     setup: [
@@ -423,6 +449,19 @@ export const PROFILE_RECIPES: Readonly<
     memoryMiB: 2048,
     cpus: 2,
   },
+  "bun-glibc": {
+    base: DEBIAN_TRIXIE,
+    features: [
+      "bun",
+      "zstd",
+      "git",
+      "bash",
+      "verification-user",
+      "verification-commands",
+    ],
+    memoryMiB: 2048,
+    cpus: 2,
+  },
 };
 
 export function recipeFor(name: string): ProfileRecipe {
@@ -471,12 +510,19 @@ export function profilePackages(name: string): PinnedPackage[] {
     .map(([n, sha256]) => ({ name: n, sha256 }));
 }
 
-/** Non-apk files for an Alpine recipe, sorted by staging name. */
+/** Files supplied by the host, sorted by staging name. */
 export function profileFiles(name: string): PinnedFile[] {
-  const packageNames = new Set(profilePackages(name).map((item) => item.name));
+  const recipe = recipeFor(name);
+  const features: Readonly<Record<string, Feature | DebianFeature>> =
+    recipe.base.kind === "alpine" ? FEATURES : DEBIAN_FEATURES;
+  const packageNames = new Set(
+    recipe.base.kind === "alpine"
+      ? profilePackages(name).map(({ name }) => name)
+      : [],
+  );
   const byName = new Map<string, PinnedFile>();
-  for (const feature of alpineRecipe(name).features) {
-    const { files } = FEATURES[feature] as Feature;
+  for (const feature of recipe.features) {
+    const files = features[feature]?.files;
     for (const item of files ?? []) {
       if (
         !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(item.name) ||
@@ -507,10 +553,7 @@ export function aptPackages(name: string): string[] {
 /** SHA-256 (hex) of the recipe inputs: base, packages, files, setup scripts, limits. */
 export function recipeDigest(name: string): string {
   const recipe = recipeFor(name);
-  const files =
-    recipe.base.kind === "alpine"
-      ? profileFiles(name).map(({ name, sha256 }) => [name, sha256])
-      : [];
+  const files = profileFiles(name).map(({ name, sha256 }) => [name, sha256]);
   const canonical =
     recipe.base.kind === "alpine"
       ? JSON.stringify({
@@ -528,6 +571,7 @@ export function recipeDigest(name: string): string {
           inRelease: recipe.base.inRelease,
           egress: recipe.base.egress,
           apt: aptPackages(name),
+          ...(files.length > 0 ? { files } : {}),
           setup: setupsOf(recipe),
           memoryMiB: recipe.memoryMiB,
           cpus: recipe.cpus,
@@ -708,7 +752,11 @@ export function smokeTest(name: string): {
     expected.push("socat-ok");
   }
   if (features.includes("bun")) {
-    script.push("bun --version");
+    script.push(
+      name === "bun-glibc"
+        ? `su -s /bin/sh -c 'test "$(id -u)" = 1000 && exec setpriv --no-new-privs -- bun --version' -- verify`
+        : "bun --version",
+    );
     expected.push(BUN_VERSION);
   }
   if (features.includes("git")) {
@@ -718,6 +766,12 @@ export function smokeTest(name: string): {
   if (features.includes("bash")) {
     script.push("/bin/bash -c 'echo bash-ok'");
     expected.push("bash-ok");
+  }
+  if (name === "bun-glibc") {
+    script.push(
+      "ldd --version | grep -E 'GLIBC|GNU libc' >/dev/null && echo glibc-ok",
+    );
+    expected.push("glibc-ok");
   }
   return { script: script.join("\n"), expected };
 }

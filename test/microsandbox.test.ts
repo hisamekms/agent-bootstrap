@@ -2339,7 +2339,11 @@ test("Microsandbox stages packages after the tree and selects only non-environme
   const repository = await repoFixture(f);
   const runtime = new MicrosandboxRuntime({
     ...f.config,
-    profiles: new ProfileCatalog({ base: { image }, bun: { image } }),
+    profiles: new ProfileCatalog({
+      base: { image },
+      bun: { image },
+      "bun-glibc": { image },
+    }),
   });
   const directory = (path: string): TarEntryView => ({
     path,
@@ -2432,10 +2436,14 @@ test("Microsandbox stages packages after the tree and selects only non-environme
     "./packages/a/node_modules",
   ]);
 
-  const verification = await runtime.create({ ...plan, verification: true });
+  const verification = await runtime.create({
+    ...plan,
+    profile: "bun-glibc",
+    verification: true,
+  });
   try {
     const { command } = configuredVerification({
-      profile: "bun",
+      profile: "bun-glibc",
       argv: ["bun", "test"],
     });
     await runtime.exec(verification, command);

@@ -3,7 +3,10 @@ import { join } from "node:path";
 import { loadConfig, projectConfigDirectory } from "../config/layers.ts";
 import { type Project } from "../config/projects.ts";
 import { resolveMsbHome } from "../config/msb-home.ts";
-import { EnvironmentError } from "../environments/adapter.ts";
+import {
+  EnvironmentError,
+  environmentProfileName,
+} from "../environments/adapter.ts";
 import { planEnvironment } from "../environments/layers.ts";
 import type { EnvironmentManifest } from "../environments/store.ts";
 import {
@@ -15,7 +18,8 @@ import { LocalGitIntegration } from "../git-integration.ts";
 import { resolveTarget } from "../local-orchestrator/target.ts";
 import { MISE_MSB, offlineMiseEnv } from "../mise-tools.ts";
 import { publishPrivateFile } from "../private-journal.ts";
-import type { ProfileLockEntry } from "../profile-lock.ts";
+import { isBunProfile, type ProfileName } from "../sandbox-profiles.ts";
+import type { ProfileLock, ProfileLockEntry } from "../profile-lock.ts";
 import type { BootstrapIo } from "./cli.ts";
 import { readLock, type Check, type Host } from "./prerequisites.ts";
 
@@ -120,21 +124,33 @@ export async function environmentStatus(
   return (await inspectEnvironment(target, profile, store)).status;
 }
 
-function targetLayers(target: Target) {
+function targetConfig(target: Target) {
   const directory =
     target.configDirectory ??
     projectConfigDirectory(target.project.name, target.env);
-  return loadConfig(target.env, directory).config.environment;
+  return loadConfig(target.env, directory).config;
+}
+
+export function projectEnvironmentProfile(
+  lock: ProfileLock | undefined,
+  verification: ProfileName | undefined,
+) {
+  return lock?.profiles[isBunProfile(verification) ? verification : "bun"];
 }
 
 export async function inspectEnvironment(
   target: Target,
   profile: ProfileLockEntry,
   store: EnvironmentStore,
-  config = targetLayers(target),
+  config = targetConfig(target).environment,
 ) {
   const tree = await committedTree(target);
-  const plan = await planEnvironment(tree, profile.image.slice(-64), config);
+  const plan = await planEnvironment(
+    tree,
+    profile.image.slice(-64),
+    config,
+    environmentProfileName(profile.image),
+  );
   return { tree, plan, status: statusForPlan(plan, store) };
 }
 
@@ -146,7 +162,12 @@ function statusForPlan(
   const describe = (adapter: string, key: string, hasLock: boolean) => {
     const current = store.get(key);
     const recent =
-      current ?? recentEntries.find((entry) => entry.adapter === adapter);
+      current ??
+      recentEntries.find(
+        (entry) =>
+          entry.adapter === adapter &&
+          (entry.profile ?? "bun") === plan.profile,
+      );
     const state = current ? "current" : recent ? "stale" : "missing";
     return {
       adapter,
@@ -216,15 +237,30 @@ function showStatus({
 
 export async function environmentDoctor(
   target: Target,
-  profile: ProfileLockEntry,
+  profile: ProfileLockEntry | ProfileLock,
   id = "environment",
 ): Promise<Check> {
   try {
+    const config = targetConfig(target);
+    const entry =
+      "image" in profile
+        ? profile
+        : projectEnvironmentProfile(profile, config.verification?.profile);
+    if (!entry)
+      return {
+        id,
+        status: "missing",
+        detail: "The environment profile is absent from the image lock.",
+        fix: [],
+        needsNetwork: false,
+        needsHuman: false,
+      };
     const tree = await committedTree(target);
     const plan = await planEnvironment(
       tree,
-      profile.image.slice(-64),
-      targetLayers(target),
+      entry.image.slice(-64),
+      config.environment,
+      environmentProfileName(entry.image),
     );
     if (!tree.paths.includes("package.json") && !plan.layers.length)
       return {
@@ -321,6 +357,7 @@ export async function buildEnvironment(
     tree,
     profile.image.slice(-64),
     config.environment,
+    environmentProfileName(profile.image),
   );
   const result = await buildEnvironmentPlan(
     plan,
@@ -376,7 +413,10 @@ export async function runEnvironmentCommand(
     else io.stdout.write(`Removed ${removed.length} environment entries.\n`);
     return;
   }
-  const profile = (await readLock(root)).profiles.bun;
+  const profile = projectEnvironmentProfile(
+    await readLock(root),
+    targetConfig(target).verification?.profile,
+  );
   if (!profile) throw new EnvironmentError();
   if (options.command === "status") {
     const status = await environmentStatus(target, profile, store);

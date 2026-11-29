@@ -94,11 +94,19 @@ test("role profiles are fixed and deeply frozen", () => {
     "browser",
     "concierge",
     "bun",
+    "bun-glibc",
   ]);
   for (const role of ["Coordinator", "Planner", "Reviewer"] as const)
     assert.deepEqual(ROLE_PROFILES[role], ["base"]);
   for (const role of ["Worker", "Verification"] as const)
-    assert.deepEqual(ROLE_PROFILES[role], ["base", "db", "browser", "bun"]);
+    assert.deepEqual(ROLE_PROFILES[role], [
+      "base",
+      "db",
+      "browser",
+      "bun",
+      "bun-glibc",
+    ]);
+  assert.deepEqual(ROLE_PROFILES.Provisioner, ["bun", "bun-glibc"]);
   assert.deepEqual(ROLE_PROFILES.Concierge, ["concierge"]);
   assert.ok(Object.isFrozen(ROLE_PROFILES));
   for (const list of Object.values(ROLE_PROFILES))

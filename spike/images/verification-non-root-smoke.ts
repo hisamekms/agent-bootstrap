@@ -6,7 +6,7 @@ import { configuredVerification } from "../../src/local-orchestrator/verificatio
 import { MicrosandboxRuntime } from "../../src/microsandbox.ts";
 import { writeWorkspaceTar, type TarEntryView } from "../../src/oci-image.ts";
 import { parseProfileLock, profileCatalog } from "../../src/profile-lock.ts";
-import { ROLE_PROFILES } from "../../src/sandbox-profiles.ts";
+import { isBunProfile, ROLE_PROFILES } from "../../src/sandbox-profiles.ts";
 import {
   VERIFICATION_FAILURE_VERDICT,
   VERIFICATION_TAIL_PATH,
@@ -189,7 +189,7 @@ async function main() {
         verification: true,
         profile,
         repository,
-        ...(profile === "bun" ? { environment } : {}),
+        ...(isBunProfile(profile) ? { environment } : {}),
         readOnlyFiles: [{ path: "suite/input.txt", bytes }],
       });
       try {
@@ -215,7 +215,7 @@ async function main() {
             "-ec",
             identityChecks +
               repositoryChecks +
-              (profile === "bun" ? environmentChecks : "") +
+              (isBunProfile(profile) ? environmentChecks : "") +
               (profile === "db" ? postgresChecks : ""),
           ],
           timeoutMs: 90_000,
