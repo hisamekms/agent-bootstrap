@@ -19,6 +19,14 @@ export const CLAUDE_CODE = {
   guestPath: "/tmp/claude",
 } as const;
 
+/** Env switches that stop Claude Code from loading CLAUDE.md, AGENTS.md,
+ * rules and auto memory in every auth mode. Checked against 2.1.332 by
+ * test/harness-instruction-canary.test.ts. */
+export const CLAUDE_CODE_INSTRUCTION_ENV = [
+  "CLAUDE_CODE_DISABLE_CLAUDE_MDS=1",
+  "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1",
+] as const;
+
 /** The guest userland a sandbox image provides. Alpine (musl, busybox) is the
  * base and db profiles; Debian (glibc, GNU coreutils, bash) is browser. */
 export type GuestKind = "alpine" | "debian";
@@ -447,7 +455,7 @@ function secretFileLaunch(
   // Feed the privilege drop through a private pipe. Only the final tool
   // exec receives the variable in its initial process environment and writes
   // stderr separately from root's probe evidence.
-  return String.raw`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 \
+  return String.raw`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 ${CLAUDE_CODE_INSTRUCTION_ENV.join(" ")} \
       CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 /bin/sh -ec '
         umask 077
         ulimit -Sc 0
@@ -686,6 +694,7 @@ ${
       ${task.baseUrl ? `ANTHROPIC_BASE_URL=${baseUrl} ` : ""}\\
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 \\
       DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 \\
+      ${CLAUDE_CODE_INSTRUCTION_ENV.join(" ")} \\
       ${secretFile ? `${secretFileLaunch(auth.variable, task.secretFileProbe === true, worker)} ` : ""}${CLAUDE_CODE.guestPath} -p ${credential?.bare ? "--bare " : ""}--strict-mcp-config --setting-sources '' \\
         --disable-slash-commands --no-session-persistence --output-format json \\
         --model '${task.model}' --max-turns ${task.maxTurns} \\
