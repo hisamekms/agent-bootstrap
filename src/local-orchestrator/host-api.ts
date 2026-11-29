@@ -353,7 +353,8 @@ function prepareTool(
           if (goal)
             await assertNoSlashlessDirectories(
               content.paths,
-              goal.baseCommit ??
+              store.goalIntegrationHead(goal.id) ??
+                goal.baseCommit ??
                 goal.planningCommit ??
                 (await readCurrentMain(currentMain)),
               scopeTree,

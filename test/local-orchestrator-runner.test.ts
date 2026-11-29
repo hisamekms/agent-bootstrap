@@ -754,7 +754,11 @@ test("Planner rejects a slashless directory in a Task batch and accepts the trai
     currentMain: async () => main,
     scopeTree: async (commit) => {
       reads.push(commit);
-      return ["src/main.ts", "src/model/types.ts"];
+      return [
+        "src/main.ts",
+        "src/model/types.ts",
+        ...(commit === "c".repeat(40) ? ["src/later/added.ts"] : []),
+      ];
     },
     runPlanner: async (_, id) =>
       response(id, { tasks: [task, { ...task, paths: [path] }] }),
@@ -781,6 +785,17 @@ test("Planner rejects a slashless directory in a Task batch and accepts the trai
     [task.paths, [path]],
   );
   assert.deepEqual(reads, [main, main]);
+
+  // Once a Task is integrated, later batches are checked against that tree.
+  const integrated = "c".repeat(40);
+  store.goalIntegrationHead = () => integrated;
+  path = "src/later";
+  const laterId = await work.requestPlanner(input);
+  await work.drain();
+  assert.partialDeepStrictEqual(store.getExecution(laterId)?.result, {
+    code: "directory-path",
+  });
+  assert.equal(reads.at(-1), integrated);
 });
 
 test("Planner sees the target toolchain and rejects a mismatched Task batch before proposing tasks", async () => {

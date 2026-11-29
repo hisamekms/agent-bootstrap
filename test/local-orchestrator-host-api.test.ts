@@ -340,7 +340,9 @@ test("Concierge drafts require a trailing slash for directories in the selected 
     currentMain: async () => main,
     scopeTree: async (commit) => {
       reads.push(commit);
-      return commit === main ? ["src/x/a.ts"] : ["src/x/model/types.ts"];
+      if (commit === main) return ["src/x/a.ts"];
+      if (commit === pinned) return ["src/x/model/types.ts"];
+      return ["src/x/added/new.ts"];
     },
   });
 
@@ -379,12 +381,45 @@ test("Concierge drafts require a trailing slash for directories in the selected 
   assert.deepEqual(store.listProposals({ status: "pending" }), []);
   assert.deepEqual(store.listTasks(goalId), []);
   assert.deepEqual(reads, [main, pinned]);
+
+  // A later Task is checked against the tree of the last integrated Task.
+  const integrated = "c".repeat(40);
+  store.goalIntegrationHead = () => integrated;
+  const afterIntegration = await client.call("draft_task", {
+    content: { ...taskContent, goalId, paths: ["src/x/added"] },
+  });
+  assert.equal(afterIntegration.isError, true);
+  assert.equal(afterIntegration.data.code, "directory-path");
+  assert.deepEqual(reads, [main, pinned, integrated]);
   assert.equal(
     apiCalls().filter(
       ({ data }) => (data as { code?: string }).code === "directory-path",
     ).length,
-    2,
+    3,
   );
+});
+
+test("Concierge drafts skip the directory check when current main cannot be read", async (t) => {
+  const { store, listen } = hostFixture(t);
+  const reads: string[] = [];
+  const client = await listen({
+    currentMain: async () => {
+      throw new Error("main unavailable");
+    },
+    scopeTree: async (commit) => {
+      reads.push(commit);
+      return ["src/x/a.ts"];
+    },
+  });
+  const drafted = await client.call("draft_goal", {
+    content: {
+      ...goalContent,
+      scope: { ...goalContent.scope, paths: ["src/x"] },
+    },
+  });
+  assert.equal(drafted.isError, false);
+  assert.equal(store.listProposals().length, 1);
+  assert.deepEqual(reads, []);
 });
 
 test("does not write a draft if the Concierge session ends during the tree lookup", async (t) => {

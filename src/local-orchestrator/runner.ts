@@ -931,7 +931,9 @@ export class ActorRunner {
           "goal" in drafts
             ? drafts.goal.scope.paths
             : drafts.tasks.flatMap(({ content }) => content.paths),
-          commit,
+          // Later Tasks build on integrated Tasks, so check their tree first.
+          (planningGoal && store.goalIntegrationHead(planningGoal.id)) ??
+            commit,
           this.#deps.scopeTree,
         );
       } catch (error) {
