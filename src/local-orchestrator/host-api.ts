@@ -21,6 +21,11 @@ import {
   TASK_CATEGORIES,
 } from "./model.ts";
 import {
+  assertNoSlashlessDirectories,
+  ScopePathError,
+  type ScopeTreeReader,
+} from "./scope-directories.ts";
+import {
   OrchestratorStoreError,
   proposalStatuses,
   type OrchestratorStore,
@@ -41,6 +46,7 @@ const briefLimit = 20_000;
 const requestMetaLimit = 4 * 1024;
 const mib = 1024 * 1024;
 const waitLimits = { minimum: 1, maximum: 60, default: 30 };
+const inactiveSession = Symbol();
 
 export interface ExecutionRequester {
   /** Queue a Planner execution and return its execution ID. */
@@ -54,6 +60,8 @@ export interface ExecutionRequester {
 
 export interface HostApiOptions {
   readonly store: OrchestratorStore;
+  readonly scopeTree?: ScopeTreeReader;
+  readonly currentMain?: () => Promise<string>;
   readonly scan?: CredentialScanner;
   readonly socketPath: string;
   readonly sessionId: string;
@@ -108,11 +116,11 @@ const tools = {
     ),
   ],
   draft_goal: [
-    "Draft a goal proposal",
+    'Draft a goal proposal. Use a trailing "/" for directories in scope.paths',
     schema({ content: contentSchema }, ["content"]),
   ],
   draft_task: [
-    "Draft a task proposal. The optional category is a Planner claim.",
+    'Draft a task proposal. Use a trailing "/" for directories in paths. The optional category is a Planner claim.',
     schema(
       {
         content: {
@@ -204,6 +212,14 @@ async function waitForExecution(
   }
 }
 
+async function readCurrentMain(currentMain: HostApiOptions["currentMain"]) {
+  try {
+    return (await currentMain?.()) ?? null;
+  } catch {
+    return null;
+  }
+}
+
 function prepareTool(
   tool: Tool,
   args: unknown,
@@ -211,7 +227,7 @@ function prepareTool(
   signal: AbortSignal,
   start: number,
 ): () => unknown {
-  const { store, sessionId, requester } = options;
+  const { store, sessionId, requester, currentMain, scopeTree } = options;
   const input = fields(args, Object.keys(tools[tool][1].properties));
   const origin = { kind: "actor", actor: "Concierge", sessionId } as const;
   switch (tool) {
@@ -314,15 +330,36 @@ function prepareTool(
         input.content,
         store.toolchainProfile,
       );
-      return () => ({
-        ...store.proposeGoal(content, origin),
-        message:
-          "The operator can answer this proposal in the host panel or with the host CLI.",
-      });
+      return async () => {
+        if (scopeTree)
+          await assertNoSlashlessDirectories(
+            content.scope.paths,
+            await readCurrentMain(currentMain),
+            scopeTree,
+          );
+        if (!store.isActiveConciergeSession(sessionId)) return inactiveSession;
+        return {
+          ...store.proposeGoal(content, origin),
+          message:
+            "The operator can answer this proposal in the host panel or with the host CLI.",
+        };
+      };
     }
     case "draft_task": {
       const content = validateTaskContent(input.content);
-      return () => {
+      return async () => {
+        if (scopeTree) {
+          const goal = store.getGoal(content.goalId);
+          if (goal)
+            await assertNoSlashlessDirectories(
+              content.paths,
+              goal.baseCommit ??
+                goal.planningCommit ??
+                (await readCurrentMain(currentMain)),
+              scopeTree,
+            );
+        }
+        if (!store.isActiveConciergeSession(sessionId)) return inactiveSession;
         const receipt = store.proposeTask(content, origin);
         return receipt.status === "pending"
           ? {
@@ -368,6 +405,7 @@ type ToolCode =
   | "not-found"
   | "goal-pr-open"
   | "toolchain-profile"
+  | "directory-path"
   | "tool-failed"
   | "session-inactive"
   | "audit-unavailable";
@@ -466,7 +504,10 @@ async function callTool(
       if (tool === "draft_goal" || tool === "draft_task")
         await options.scan?.(JSON.stringify(params));
       const value = await run();
-      if (value === null) {
+      if (value === inactiveSession) {
+        code = "session-inactive";
+        outcome = "denied";
+      } else if (value === null) {
         code = "not-found";
         outcome = "error";
       } else {
@@ -484,20 +525,25 @@ async function callTool(
         outcome = "ok";
       }
     } catch (error) {
-      code =
-        error instanceof ClaudeRunError && error.code === "credential-leak"
-          ? "credential-leak"
-          : error instanceof OrchestratorStoreError &&
-              (error.code === "not-found" ||
-                error.code === "goal-pr-open" ||
-                error.code === "toolchain-profile")
-            ? error.code
-            : "tool-failed";
-      if (
-        code === "toolchain-profile" &&
-        error instanceof OrchestratorStoreError
-      )
+      if (error instanceof ScopePathError) {
+        code = error.code;
         errorMessage = error.message;
+      } else {
+        code =
+          error instanceof ClaudeRunError && error.code === "credential-leak"
+            ? "credential-leak"
+            : error instanceof OrchestratorStoreError &&
+                (error.code === "not-found" ||
+                  error.code === "goal-pr-open" ||
+                  error.code === "toolchain-profile")
+              ? error.code
+              : "tool-failed";
+        if (
+          code === "toolchain-profile" &&
+          error instanceof OrchestratorStoreError
+        )
+          errorMessage = error.message;
+      }
       outcome = "error";
     }
   }

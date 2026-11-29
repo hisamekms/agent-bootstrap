@@ -71,6 +71,10 @@ import type { ConciergeTerminalHub } from "./concierge-terminal.ts";
 import { gitCommit } from "./model.ts";
 import { parseAllowedOrigin } from "./dev-bridge.ts";
 import { ActorRunner } from "./runner.ts";
+import {
+  gitScopeTreeReader,
+  type ScopeTreeReader,
+} from "./scope-directories.ts";
 import { secretVariable, withActorSecret } from "./secret-launch.ts";
 import type { OrchestratorStore } from "./store.ts";
 import { createTaskExecutor, localMainCommit } from "./tasks.ts";
@@ -737,6 +741,13 @@ export async function startConcierge(
           })
         : undefined;
 
+    const currentMain = () => localMainCommit(repoRoot);
+    const projectTree = gitScopeTreeReader(target.project.identity);
+    const privateTree = gitScopeTreeReader(
+      join(target.directory, "repository.git"),
+    );
+    const scopeTree: ScopeTreeReader = async (commit) =>
+      (await projectTree(commit)) ?? (await privateTree(commit));
     const runner = new ActorRunner({
       ...(scan ? { scan } : {}),
       store,
@@ -755,7 +766,8 @@ export async function startConcierge(
       ...(planner ? { plannerHarness: planner } : {}),
       ...(executor ? { executorRequiresBase: true } : {}),
       model: options.model,
-      currentMain: () => localMainCommit(repoRoot),
+      currentMain,
+      scopeTree,
       context: async (commit, goalRepository) => {
         if (commit === null || commit === snapshot.commit) return context;
         const pinned = await deps.snapshot(
@@ -796,6 +808,8 @@ export async function startConcierge(
     server = await (deps.listen ?? HostApiServer.listen)({
       ...(scan ? { scan } : {}),
       store,
+      currentMain,
+      scopeTree,
       socketPath: socket,
       sessionId,
       inbox: {

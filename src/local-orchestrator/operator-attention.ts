@@ -81,6 +81,7 @@ const failureLabels = new Map([
   ["candidate-mismatch", "変更候補の不一致"],
   ["config-invalid", "設定エラー"],
   ["credential-leak", "機密情報の検出"],
+  ["directory-path", "ディレクトリのパスに末尾の / がありません"],
   ["env-update-disabled", "依存の更新が無効"],
   ["env-missing", "環境が未構築"],
   ["toolchain-profile", "対象プロジェクトの Bun プロファイルと不一致"],

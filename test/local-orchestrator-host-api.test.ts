@@ -331,6 +331,83 @@ test("Concierge sees the target toolchain and receives specific proposal errors"
   );
 });
 
+test("Concierge drafts require a trailing slash for directories in the selected commit", async (t) => {
+  const { store, listen, apiCalls } = hostFixture(t);
+  const main = "a".repeat(40);
+  const pinned = "b".repeat(40);
+  const reads: string[] = [];
+  const client = await listen({
+    currentMain: async () => main,
+    scopeTree: async (commit) => {
+      reads.push(commit);
+      return commit === main ? ["src/x/a.ts"] : ["src/x/model/types.ts"];
+    },
+  });
+
+  const rejectedGoal = await client.call("draft_goal", {
+    content: {
+      ...goalContent,
+      scope: { ...goalContent.scope, paths: ["src/x"] },
+    },
+  });
+  assert.equal(rejectedGoal.isError, true);
+  assert.equal(rejectedGoal.data.code, "directory-path");
+  assert.match(
+    rejectedGoal.data.message,
+    /"src\/x" is a directory.*Add a trailing "\/" \("src\/x\/"\)/,
+  );
+  assert.deepEqual(store.listProposals(), []);
+
+  const acceptedGoal = await client.call("draft_goal", {
+    content: goalContent,
+  });
+  assert.equal(acceptedGoal.isError, false);
+  const { goalId } = store.decide(acceptedGoal.data.id, {
+    decision: "approve",
+    answerer: { kind: "human" },
+    digest: acceptedGoal.data.digest,
+  });
+  assert.ok(goalId);
+  store.recordGoalCommit(goalId, pinned, "base");
+
+  const rejectedTask = await client.call("draft_task", {
+    content: { ...taskContent, goalId, paths: ["src/x/model"] },
+  });
+  assert.equal(rejectedTask.isError, true);
+  assert.equal(rejectedTask.data.code, "directory-path");
+  assert.match(rejectedTask.data.message, /"src\/x\/model\/"/);
+  assert.deepEqual(store.listProposals({ status: "pending" }), []);
+  assert.deepEqual(store.listTasks(goalId), []);
+  assert.deepEqual(reads, [main, pinned]);
+  assert.equal(
+    apiCalls().filter(
+      ({ data }) => (data as { code?: string }).code === "directory-path",
+    ).length,
+    2,
+  );
+});
+
+test("does not write a draft if the Concierge session ends during the tree lookup", async (t) => {
+  const { store, options, listen } = hostFixture(t);
+  const client = await listen({
+    currentMain: async () => "a".repeat(40),
+    scopeTree: async () => {
+      store.endSession(options.sessionId);
+      return ["src/x/a.ts"];
+    },
+  });
+  assert.deepEqual(
+    await client.call("draft_goal", {
+      content: {
+        ...goalContent,
+        scope: { ...goalContent.scope, paths: ["src/x/a.ts"] },
+      },
+    }),
+    { isError: true, data: { code: "session-inactive" } },
+  );
+  assert.deepEqual(store.listProposals(), []);
+});
+
 test("accepts MCP request metadata without echoing or auditing it", async (t) => {
   const { store, options, listen, apiCalls } = hostFixture(t);
   const client = await listen();

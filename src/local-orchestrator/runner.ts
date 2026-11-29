@@ -29,6 +29,11 @@ import {
   type TaskContent,
 } from "./model.ts";
 import { rawReviewerAnswer, unfenceAnswer } from "./reviewer-answer.ts";
+import {
+  assertNoSlashlessDirectories,
+  ScopePathError,
+  type ScopeTreeReader,
+} from "./scope-directories.ts";
 import { OrchestratorStoreError, type OrchestratorStore } from "./store.ts";
 import {
   OPERATOR_INSTRUCTION_MAX_BYTES,
@@ -63,6 +68,7 @@ export interface RunnerDeps {
   /** Model configured for the Reviewer in the harness. */
   readonly model: string;
   readonly currentMain?: () => Promise<string>;
+  readonly scopeTree?: ScopeTreeReader;
   /** Host-selected files with paths relative to the repository root. */
   readonly context: (
     commit: string | null,
@@ -186,7 +192,7 @@ const goalContract = (toolchain: BunProfileName) => ({
         ...commonContract,
         scope: {
           paths:
-            "1..64 distinct repository-relative paths, trailing slash grants descendants",
+            '1..64 distinct repository-relative paths. Use a trailing "/" for directories to grant descendants. Other paths match exactly.',
           "profiles?": `Distinct sandbox profile names. Defaults to [${targetTaskProfiles(toolchain).join(", ")}]. Use ${toolchain} for Bun work on this target.`,
           actors:
             "distinct actor names (Planner, Researcher, Executor or Reviewer)",
@@ -217,7 +223,7 @@ function taskContract(
             ? `Executor requires base. Researcher may use ${profiles}.`
             : `${profiles}. Use ${toolchain} for Bun work on this target.`,
           paths:
-            "1..64 distinct repository-relative paths for Executor, empty for Researcher",
+            '1..64 distinct repository-relative paths for Executor, empty for Researcher. Use a trailing "/" for directories to grant descendants. Other paths match exactly.',
           dependsOn:
             "up to 1000 distinct existing task IDs from this goal or #<zero-based index> of an earlier entry",
           budgets: budgetContract,
@@ -919,6 +925,27 @@ export class ActorRunner {
               next: `Task ${index + 1} assigns a non-base profile to an Executor with a secret grant. Choose the base profile and retry.`,
             },
           };
+      }
+      try {
+        await assertNoSlashlessDirectories(
+          "goal" in drafts
+            ? drafts.goal.scope.paths
+            : drafts.tasks.flatMap(({ content }) => content.paths),
+          commit,
+          this.#deps.scopeTree,
+        );
+      } catch (error) {
+        if (!(error instanceof ScopePathError)) throw error;
+        let next = error.message;
+        if ("tasks" in drafts) {
+          const paths = new Set(error.paths);
+          const indices = drafts.tasks.flatMap(({ content }, index) =>
+            content.paths.some((path) => paths.has(path)) ? [index + 1] : [],
+          );
+          next = `Affected ${indices.length === 1 ? "Task" : "Tasks"} ${indices.join(", ")}. ${next}`;
+        }
+        await this.#deps.scan?.(next);
+        return { status: "failed", result: { code: error.code, next } };
       }
       if (store.getExecution(id)?.status !== "running")
         return { status: "failed", result: { code: "invalid-transition" } };
