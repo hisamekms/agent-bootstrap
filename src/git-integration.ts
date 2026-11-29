@@ -154,7 +154,7 @@ const workspaceFileLimit = 200_000;
 const workspaceByteLimit = 512 * 1024 * 1024;
 const changeCountLimit = 10_000;
 const changeByteLimit = 256 * 1024 * 1024;
-const messageLimit = 4096;
+export const CANDIDATE_COMMIT_MESSAGE_LIMIT = 4096;
 const environmentMessageLimit = 64 * 1024;
 const sparseLimit = 256;
 
@@ -197,7 +197,10 @@ function sparsePath(value: unknown): string {
   return text;
 }
 
-function commitMessage(value: unknown, limit = messageLimit): Buffer {
+function commitMessage(
+  value: unknown,
+  limit = CANDIDATE_COMMIT_MESSAGE_LIMIT,
+): Buffer {
   if (typeof value !== "string" || value === "" || value.includes("\0"))
     throw new GitIntegrationError("invalid-input");
   const bytes = Buffer.from(value, "utf8");
@@ -1849,7 +1852,9 @@ export class LocalGitIntegration {
     oid(base);
     const text = commitMessage(
       message,
-      messageKind === "environment" ? environmentMessageLimit : messageLimit,
+      messageKind === "environment"
+        ? environmentMessageLimit
+        : CANDIDATE_COMMIT_MESSAGE_LIMIT,
     );
     if (
       !Array.isArray(changes) ||

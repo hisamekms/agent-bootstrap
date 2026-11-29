@@ -311,6 +311,10 @@ export const CLAUDE_ENVIRONMENT_SETUP =
   "/tmp/agent-bootstrap-claude-environment.sh";
 export const WORKER_MESSAGE_PATH = "/tmp/agent-bootstrap/commit-message";
 export const WORKER_MESSAGE_LIMIT = 4096;
+// Whole Worker message budget in UTF-8 bytes. Leave room for the host marker
+// and run trailer within Git integration's 4096-byte candidate limit.
+export const WORKER_COMMIT_MESSAGE_BYTES = 3584;
+export const workerCommitMessageBudget = `the whole message to at most ${WORKER_COMMIT_MESSAGE_BYTES} UTF-8 bytes (a Japanese character counts as about 3 bytes)`;
 export const VERIFICATION_TIMEOUT_LIMIT_MS = 3_600_000;
 // Allow for backend create, repository extraction and diagnostic collection.
 export const VERIFICATION_LIFETIME_GRACE_MS = 150_000;

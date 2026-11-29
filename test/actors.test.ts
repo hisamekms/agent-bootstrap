@@ -88,6 +88,10 @@ test("Codex role commands take the prompt as one argv entry and follow the role 
   assert.ok(!worker.argv[2]!.includes("Change it"));
   assert.match(worker.argv[2]!, /printf '%s' '\{"tool":"collect"\}'/);
   assert.match(worker.argv[2]!, /\/tmp\/agent-bootstrap\/commit-message/);
+  assert.match(
+    worker.argv[2]!,
+    /the whole message to at most 3584 UTF-8 bytes/,
+  );
   assert.match(worker.argv[2]!, /model_catalog_json/);
   assert.match(worker.argv[2]!, /\$gateway:8080/);
   const reviewer = codexRoleCommand(
@@ -143,7 +147,7 @@ test("Codex Worker diagnostics preserve the default command and report bounded f
   // Hash of the default script with the pinned Codex binary.
   assert.equal(
     createHash("sha256").update(normal.argv[2]!).digest("hex"),
-    "f3d8df57b05ebb71900a47b501c58d771dea04770ee3b72a63a5bd1bd764523e",
+    "80de5908b6ff6ab3141ce0b1a3ca0f1eb11442c51861a50fb82177487f1b4f23",
   );
 
   const directory = mkdtempSync(join(tmpdir(), "bootstrap-codex-worker-"));

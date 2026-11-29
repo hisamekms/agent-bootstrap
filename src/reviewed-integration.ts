@@ -11,10 +11,11 @@ import {
   type CommitConvention,
 } from "./commit-convention.ts";
 import type { HostService } from "./egress-policy.ts";
-import type {
-  LocalGitIntegration,
-  PreparedWorkspace,
-  TreeChange,
+import {
+  CANDIDATE_COMMIT_MESSAGE_LIMIT,
+  type LocalGitIntegration,
+  type PreparedWorkspace,
+  type TreeChange,
 } from "./git-integration.ts";
 import {
   EXECUTOR_PATHS_NOTE_LIMIT_BYTES,
@@ -30,6 +31,7 @@ import type { ProfileName } from "./sandbox-profiles.ts";
 import {
   VERIFICATION_LIFETIME_GRACE_MS,
   VERIFICATION_TAIL_LIMIT,
+  WORKER_COMMIT_MESSAGE_BYTES,
   type SandboxCommand,
   type SandboxFile,
   type SandboxEnvironment,
@@ -122,7 +124,6 @@ export type TreePlan = {
 const SCOPE_LIMIT = 256;
 const PROTECTED_LIMIT = 100;
 const TREE_PATH_BYTES = 4096;
-const CANDIDATE_MESSAGE_BYTES = 2048;
 
 function workerMessageLines(proposal?: Uint8Array) {
   let text: string;
@@ -138,39 +139,97 @@ function workerMessageLines(proposal?: Uint8Array) {
     .split("\n");
 }
 
-/** Exported for unit tests; candidates call it with the collected proposal. */
+// Lines that could pass for the host marker, including near-copies with
+// fullwidth or no brackets or another separator. Only the host writes the
+// marker. Prose such as "(agent-bootstrap の設定)" has no separator and stays.
+const MARKER_LIKE = /^\s*[[［(（]?\s*agent[-_\s]?bootstrap\s*[:;：；]/iu;
+
+/** Keep whole lines while they fit. Cut the overflowing line at a code point
+ * when it could never fit on its own or when only the subject and blank lines
+ * were kept, so one long body paragraph is not dropped entirely. */
+function truncateWorkerMessage(text: string, budget: number): string {
+  let kept = "";
+  let size = 0;
+  let bodyKept = false;
+  for (const [index, line] of text.split("\n").entries()) {
+    const separator = index === 0 ? "" : "\n";
+    const lineBytes = Buffer.byteLength(line);
+    const remaining = budget - size - separator.length;
+    if (lineBytes <= remaining) {
+      kept += separator + line;
+      size += separator.length + lineBytes;
+      if (index > 0 && line.trim()) bodyKept = true;
+      continue;
+    }
+    if ((lineBytes > budget || !bodyKept) && remaining > 0) {
+      kept += separator;
+      let available = remaining;
+      for (const character of line) {
+        available -= Buffer.byteLength(character);
+        if (available < 0) break;
+        kept += character;
+      }
+    }
+    break;
+  }
+  return kept.trimEnd();
+}
+
+function truncationMarker(from: number, to: number): string {
+  return `\n\n[agent-bootstrap: commit message truncated from ${from} to ${to} bytes]`;
+}
+
+export function workerCommitCandidateMessage(
+  run: string,
+  proposal?: Uint8Array,
+  rules?: CommitConvention,
+): { message: string; truncated?: { from: number; to: number } } | undefined {
+  const trailer = `\n\nAgent-Bootstrap-Worker-Run: ${run}\n`;
+  const defaultSubject = `Candidate from Worker run ${run}`;
+  const [subject = "", ...body] = workerMessageLines(proposal);
+  if (rules && !validCommitSubject(subject.trimEnd(), rules)) return undefined;
+  const forgedSubject =
+    !rules && (/^Agent-Bootstrap-/i.test(subject) || MARKER_LIKE.test(subject));
+  const lines = [
+    ...(forgedSubject
+      ? []
+      : [
+          rules
+            ? subject.trimEnd()
+            : [...subject].slice(0, commitSubjectLimit).join(""),
+        ]),
+    ...body.filter(
+      (line) =>
+        !/^\s*(?:Agent-Bootstrap-|(?:Co-authored-by|Signed-off-by):)/i.test(
+          line,
+        ) && !MARKER_LIKE.test(line),
+    ),
+  ];
+  const text = lines.join("\n").trimEnd();
+  const from = Buffer.byteLength(text);
+  // Keep the replacement subject outside the Worker byte counts.
+  const prefix = forgedSubject && text ? `${defaultSubject}\n` : "";
+  const available =
+    CANDIDATE_COMMIT_MESSAGE_LIMIT - Buffer.byteLength(prefix + trailer);
+  if (from <= Math.min(WORKER_COMMIT_MESSAGE_BYTES, available))
+    return { message: `${prefix}${text || defaultSubject}${trailer}` };
+  const budget = Math.min(
+    WORKER_COMMIT_MESSAGE_BYTES,
+    available - Buffer.byteLength(truncationMarker(from, from)),
+  );
+  const kept = truncateWorkerMessage(text, budget);
+  const to = Buffer.byteLength(kept);
+  const message = `${kept ? prefix + kept : defaultSubject}${truncationMarker(from, to)}${trailer}`;
+  return { message, truncated: { from, to } };
+}
+
+/** Exported for unit tests; candidates use workerCommitCandidateMessage. */
 export function workerCommitMessage(
   run: string,
   proposal?: Uint8Array,
   rules?: CommitConvention,
 ): string | undefined {
-  const trailer = `\n\nAgent-Bootstrap-Worker-Run: ${run}\n`;
-  const defaultSubject = `Candidate from Worker run ${run}`;
-  const [subject = "", ...body] = workerMessageLines(proposal);
-  if (rules && !validCommitSubject(subject.trimEnd(), rules)) return undefined;
-  const shortened = [
-    rules
-      ? subject.trimEnd()
-      : /^Agent-Bootstrap-/i.test(subject)
-        ? defaultSubject
-        : [...subject].slice(0, commitSubjectLimit).join(""),
-    ...body.filter(
-      (line) =>
-        !/^\s*(?:Agent-Bootstrap-|(?:Co-authored-by|Signed-off-by):)/i.test(
-          line,
-        ),
-    ),
-  ].join("\n");
-  const available = CANDIDATE_MESSAGE_BYTES - Buffer.byteLength(trailer);
-  let end = 0;
-  let size = 0;
-  for (const character of shortened) {
-    size += Buffer.byteLength(character);
-    if (size > available) break;
-    end += character.length;
-  }
-  const message = shortened.slice(0, end).trimEnd();
-  return `${message || defaultSubject}${trailer}`;
+  return workerCommitCandidateMessage(run, proposal, rules)?.message;
 }
 
 function copyTreePaths(
@@ -1137,7 +1196,7 @@ export class ReviewedIntegration {
       }
       const { changes, flagged } = collected;
       const proposal = worker.artifacts?.message;
-      const message = workerCommitMessage(
+      const candidateMessage = workerCommitCandidateMessage(
         worker.id,
         proposal,
         this.#plan.commits,
@@ -1145,14 +1204,15 @@ export class ReviewedIntegration {
       // A rejected message never reaches review. Give its private revision
       // workspace a fixed subject so unvalidated text cannot become a commit.
       const workspaceMessage =
-        message ?? "Worker workspace for commit message revision";
+        candidateMessage?.message ??
+        "Worker workspace for commit message revision";
       await this.#plan.scanCandidate?.(
         proposal ?? "",
         workspaceMessage,
         ...(inspected ? [] : changeSources(changes)),
       );
       const notes =
-        message === undefined
+        candidateMessage === undefined
           ? await this.#journal.saveNote(commitMessageRevisionNote)
           : undefined;
       await append({
@@ -1203,6 +1263,9 @@ export class ReviewedIntegration {
         digest: pin.digest,
         protectedCount: flagged,
         messageDigest: sha256(workspaceMessage),
+        ...(candidateMessage?.truncated && {
+          messageTruncated: candidateMessage.truncated,
+        }),
       });
       return pin;
     } finally {
