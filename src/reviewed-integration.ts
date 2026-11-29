@@ -65,6 +65,10 @@ import {
 } from "./workspace-tree.ts";
 
 type Review = "pass" | "revise" | "concern";
+type VerificationResult = {
+  passed: boolean;
+  failure?: "verification-infrastructure";
+};
 type Decision = "approve" | "reject";
 export type DecisionOptions = {
   acknowledgeProtected?: readonly string[];
@@ -528,11 +532,23 @@ function workerFailure(worker: WorkerRun): ExecutorFailureReason | undefined {
  * Verification accepts exactly `{"review": "pass" | "revise"}` in at most
  * 128 bytes, or that plus a bounded `tests` summary in at most 4096 bytes.
  * Anything else, or a pass with failing tests, is a concern. */
-export function verificationResult(run: ReviewerRun): {
+export function verificationResult(run: VerificationRun): {
   review: Review;
   tests?: Tests;
+  infrastructure?: NonNullable<VerificationRun["infrastructureFailure"]> & {
+    sandboxOutcome: "failed" | "cancelled";
+  };
 } {
   const concern = { review: "concern" as Review };
+  const { outcome } = run;
+  if (
+    run.infrastructureFailure &&
+    (outcome === "failed" || outcome === "cancelled")
+  )
+    return {
+      ...concern,
+      infrastructure: { ...run.infrastructureFailure, sandboxOutcome: outcome },
+    };
   const bytes = run.response;
   if (run.outcome !== "ok" || !bytes || bytes.length > 4096) return concern;
   try {
@@ -1315,6 +1331,11 @@ export class ReviewedIntegration {
       : preReviewVerification(events, pin);
     if (verification?.failure === "env-missing")
       throw new EnvironmentError("env-missing");
+    // The candidate was not judged; a Worker revision cannot fix the VM.
+    if (verification?.failure === "infrastructure")
+      throw new Error(
+        "An infrastructure verification failure is not revisable",
+      );
     const verificationFailed =
       verification !== undefined && verification.review !== "pass";
     const review =
@@ -1509,8 +1530,8 @@ export class ReviewedIntegration {
   }
 
   /** Verify the pinned candidate before review when a host suite is configured. */
-  async verifyCandidate(id?: string): Promise<boolean> {
-    if (!this.#plan.verification) return false;
+  async verifyCandidate(id?: string): Promise<VerificationResult> {
+    if (!this.#plan.verification) return { passed: false };
     const events = await this.#journal.read();
     let pin = candidatePin(events, await this.#target());
     if (events.at(-1)?.kind !== "candidate.created")
@@ -1539,7 +1560,7 @@ export class ReviewedIntegration {
             review: "revise",
             failure: error.code,
           });
-          return false;
+          return { passed: false };
         }
       }
       if (id) await this.#plan.packageDiff?.(pin, id, true);
@@ -1745,7 +1766,7 @@ export class ReviewedIntegration {
         finish(
           id: string,
           passed: boolean | null,
-          failure?: "env-missing",
+          failure?: "env-missing" | VerificationResult["failure"],
         ): void;
       };
     },
@@ -1795,10 +1816,10 @@ export class ReviewedIntegration {
     if (!skipVerification) {
       const observer = options?.verificationObserver;
       const verificationId = observer?.begin() ?? id;
-      let passed: boolean | null = null;
+      let result: VerificationResult | undefined;
       let missingEnvironment: EnvironmentError | undefined;
       try {
-        passed = await this.#verify(pin, diff, append, verificationId);
+        result = await this.#verify(pin, diff, append, verificationId);
       } catch (error) {
         if (
           !verificationId ||
@@ -1810,11 +1831,11 @@ export class ReviewedIntegration {
       } finally {
         observer?.finish(
           verificationId!,
-          passed,
-          missingEnvironment ? "env-missing" : undefined,
+          result?.passed ?? null,
+          missingEnvironment ? "env-missing" : result?.failure,
         );
       }
-      if (!passed) {
+      if (!result?.passed) {
         await append({ kind: "denied", reason: "verification" });
         if (missingEnvironment) throw missingEnvironment;
         return "denied";
@@ -1847,7 +1868,7 @@ export class ReviewedIntegration {
     append: (event: Event) => Promise<void>,
     id?: string,
     provisioned?: Awaited<ReturnType<EnsureTaskEnvironment>>,
-  ): Promise<boolean> {
+  ): Promise<VerificationResult> {
     const plan = this.#plan.verification;
     if (!plan) throw new Error("Verification is not configured");
     await append({ kind: "verification.authorized", ...pin });
@@ -1915,7 +1936,7 @@ export class ReviewedIntegration {
         failure: error.code,
       });
       if (error.code === "env-missing") throw error;
-      return false;
+      return { passed: false };
     } finally {
       try {
         if (!provisioned) held?.release();
@@ -1923,23 +1944,28 @@ export class ReviewedIntegration {
         if (prepared) await this.#cleanup(prepared);
       }
     }
-    const { review: verified, tests } = verificationResult(verification);
+    const {
+      review: verified,
+      tests,
+      infrastructure,
+    } = verificationResult(verification);
     const timedOut = verification.outcome === "timed-out";
     const timeoutNote = `Verification timed out after ${plan.command.timeoutMs / 1000} s.`;
+    const infrastructureNote = infrastructure
+      ? `Verification environment failed (sandbox outcome: ${infrastructure.sandboxOutcome}${infrastructure.code ? `, runtime: ${infrastructure.code}` : ""}). The candidate could not be verified.`
+      : undefined;
     const rawTail = verification.failureTail;
     let tailDigest: string | undefined;
-    let note = timedOut ? timeoutNote : undefined;
+    let note = timedOut ? timeoutNote : infrastructureNote;
     if (
       plan.captureFailureTail &&
-      (verified === "revise" || timedOut) &&
+      (verified === "revise" || timedOut || infrastructure) &&
       rawTail &&
       rawTail.byteLength <= VERIFICATION_TAIL_LIMIT
     ) {
       tailDigest = sha256(rawTail);
       const prefix =
-        (timedOut
-          ? timeoutNote
-          : "Verification command exited unsuccessfully.") +
+        (note ?? "Verification command exited unsuccessfully.") +
         `\n\n${verificationOutputHeading}\n`;
       const screened = await screenedVerificationTail(
         rawTail,
@@ -1958,6 +1984,12 @@ export class ReviewedIntegration {
       digest: pin.digest,
       review: verified,
       ...(timedOut ? { failure: "timed-out" as const } : {}),
+      ...(infrastructure
+        ? {
+            failure: "infrastructure" as const,
+            sandboxOutcome: infrastructure.sandboxOutcome,
+          }
+        : {}),
       ...(timedOut && verification.cleanupFailedSandboxId
         ? { cleanupFailedSandboxId: verification.cleanupFailedSandboxId }
         : {}),
@@ -1965,6 +1997,9 @@ export class ReviewedIntegration {
       ...(tailDigest ? { tailDigest } : {}),
       ...(notes ? { notes } : {}),
     });
-    return verified === "pass";
+    return {
+      passed: verified === "pass",
+      ...(infrastructure ? { failure: "verification-infrastructure" } : {}),
+    };
   }
 }

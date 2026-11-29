@@ -66,7 +66,10 @@ import {
   operatorTask,
   readOperatorTask,
 } from "../src/local-orchestrator/operator-read.ts";
-import { failureLabel } from "../src/local-orchestrator/operator-attention.ts";
+import {
+  failureLabel,
+  verificationInfrastructureReason,
+} from "../src/local-orchestrator/operator-attention.ts";
 import { projectInbox } from "../src/local-orchestrator/inbox.ts";
 import {
   readTar,
@@ -3579,7 +3582,12 @@ test("approval keeps usage when a human answers while the Reviewer runs", async 
 function stage3Fixture(
   state: TaskState,
   policies?: PolicySet,
-  verification?: "pass" | "deny-integration" | "revise-review",
+  verification?:
+    | "pass"
+    | "deny-integration"
+    | "revise-review"
+    | "executor-infrastructure"
+    | "integration-infrastructure",
   runnerOverrides?: Parameters<typeof runner>[2],
   title?: string,
   hostChecks?: Parameters<typeof createTaskExecutor>[0]["hostChecks"],
@@ -3666,6 +3674,17 @@ function stage3Fixture(
       async runVerification(_plan, id) {
         verificationIds.push(id!);
         onVerification?.(verificationIds.length);
+        if (
+          (verification === "executor-infrastructure" &&
+            verificationIds.length === 1) ||
+          (verification === "integration-infrastructure" &&
+            verificationIds.length === 2)
+        )
+          return {
+            id: id!,
+            outcome: "failed",
+            infrastructureFailure: { code: "backend-failure" },
+          };
         return {
           id: id!,
           outcome: "ok",
@@ -5931,6 +5950,47 @@ test(
     });
   },
 );
+
+for (const phase of ["executor", "integration"] as const) {
+  test(
+    `${phase} Verification infrastructure failure stops the Task`,
+    gitTestOptions,
+    async () => {
+      using state = orchestratorFixture("lo-tasks-");
+      const { store } = state;
+      const f = stage3Fixture(state, undefined, `${phase}-infrastructure`);
+      if (phase === "integration") approve(store, await f.proposal());
+      await f.work.drain();
+
+      assert.equal(f.workerAttempts(), 1);
+      assert.equal(f.verifications(), phase === "executor" ? 1 : 2);
+      assert.equal(f.head(), f.base);
+      assert.deepEqual(failure(store, f.taskId), {
+        status: "failed",
+        code: "verification-infrastructure",
+      });
+      assert.partialDeepStrictEqual(
+        store.getExecution(f.verificationIds.at(-1)!),
+        {
+          taskId: f.taskId,
+          mode: "verification",
+          status: "failed",
+          result: {
+            code: "verification-infrastructure",
+            next: verificationInfrastructureReason,
+            ...(phase === "integration" && { phase }),
+          },
+        },
+      );
+      const events = await f.journal.read();
+      assert.ok(!events.some(({ kind }) => kind === "revision.requested"));
+      assert.equal(
+        events.some(({ kind }) => kind === "review.authorized"),
+        phase === "integration",
+      );
+    },
+  );
+}
 
 test(
   "a deterministic M5 decision failure leaves the Goal schedulable",

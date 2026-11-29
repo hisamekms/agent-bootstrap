@@ -10,7 +10,12 @@ import type { EgressPolicy } from "../src/egress-policy.ts";
 import { LocalGitIntegration } from "../src/git-integration.ts";
 import { IntegrationJournal } from "../src/integration-journal.ts";
 import { ReviewedIntegration } from "../src/reviewed-integration.ts";
-import type { SandboxRuntime } from "../src/sandbox-runtime.ts";
+import {
+  SandboxRuntimeError,
+  VERIFICATION_FAILURE_VERDICT,
+  VERIFICATION_TAIL_PATH,
+  type SandboxRuntime,
+} from "../src/sandbox-runtime.ts";
 import { ProfileCatalog } from "../src/sandbox-profiles.ts";
 import { TrustedHost } from "../src/trusted-host.ts";
 import { fakeGateway } from "./fake-gateway.ts";
@@ -361,6 +366,92 @@ test("failed verification records its result without advancing the branch", asyn
   assert.equal(await git.head(), pin.base);
   assert.equal((await journal.read()).at(-2)?.kind, "verification.finished");
 });
+
+for (const scenario of [
+  "exec failure",
+  "cleanup failure",
+  "timeout",
+] as const) {
+  test(`integration Verification records ${scenario} and fails closed`, async (t) => {
+    const { plan, git, host, journal, runtime } = await fixture(t);
+    const flow = new ReviewedIntegration(git, host, journal, {
+      ...plan,
+      verification: { ...plan.verification, captureFailureTail: true },
+    });
+    const pin = await flow.prepare();
+    await flow.decide(pin, "approve");
+    runtime.exec = async () => {
+      if (scenario === "exec failure")
+        throw new SandboxRuntimeError("backend-failure");
+      const timedOut = scenario === "timeout";
+      return {
+        status: timedOut ? "timed-out" : "exited",
+        exitCode: timedOut ? null : 0,
+        stdout: Buffer.from(VERIFICATION_FAILURE_VERDICT),
+        stderr: Buffer.alloc(0),
+      };
+    };
+    let collects = 0;
+    runtime.collect = async (_handle, spec) => {
+      assert.deepEqual(spec, { verificationTail: true });
+      collects++;
+      return {
+        files: [
+          {
+            path: VERIFICATION_TAIL_PATH,
+            bytes: Buffer.from("fixture diagnostic\n"),
+          },
+        ],
+      };
+    };
+    if (scenario === "cleanup failure")
+      runtime.destroy = async () => {
+        throw new SandboxRuntimeError("cleanup-failed");
+      };
+
+    const run = randomUUID();
+    const finishes: unknown[][] = [];
+    assert.equal(
+      await flow.integrate(undefined, {
+        verificationObserver: {
+          begin: () => run,
+          finish: (...args) => {
+            finishes.push(args);
+          },
+        },
+      }),
+      "denied",
+    );
+    const timedOut = scenario === "timeout";
+    assert.deepEqual(finishes, [
+      [run, false, timedOut ? undefined : "verification-infrastructure"],
+    ]);
+    assert.equal(await git.head(), pin.base);
+    const [finished, denied] = (await journal.read()).slice(-2);
+    assert.equal(finished?.kind, "verification.finished");
+    assert.equal(finished.review, "concern");
+    assert.equal(finished.failure, timedOut ? "timed-out" : "infrastructure");
+    assert.equal(finished.sandboxOutcome, timedOut ? undefined : "failed");
+    assert.ok(finished.notes);
+    const note = Buffer.from(await journal.readNote(finished.notes)).toString();
+    assert.match(
+      note,
+      timedOut
+        ? /^Verification timed out/
+        : scenario === "exec failure"
+          ? /^Verification environment failed .*runtime: backend-failure/
+          : /^Verification environment failed .*runtime: cleanup-failed/,
+    );
+    const hasTail = scenario !== "exec failure";
+    assert.equal(collects, hasTail ? 1 : 0);
+    assert.equal(note.includes("fixture diagnostic"), hasTail);
+    assert.equal(Boolean(finished.tailDigest), hasTail);
+    assert.partialDeepStrictEqual(denied, {
+      kind: "denied",
+      reason: "verification",
+    });
+  });
+}
 
 test("a failed authorization write prevents the integration ref update", async (t) => {
   const { plan, git, host, journal, journalDir } = await fixture(t);

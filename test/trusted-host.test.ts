@@ -870,6 +870,67 @@ test("runVerification is read-only, audited as Verification and accepts bun", as
   assert.deepEqual(audit.read(id), []);
 });
 
+test("Verification distinguishes runtime errors from guest-reported failures", async (t) => {
+  const audit = new SqliteAudit(fixture(t));
+  t.after(() => audit.close());
+  const { calls, runtime } = adapter('{"review":"pass"}');
+  const host = new TrustedHost(audit, runtime, profiles);
+  const verify = () =>
+    host.runVerification({ sandbox: {}, ...quick, captureFailureTail: true });
+
+  for (const [code, expected] of [
+    ["backend-failure", { code: "backend-failure" }],
+    ["output-limit", undefined],
+    ["invalid-input", undefined],
+    ["collection-limit", undefined],
+    ["unrecognized runtime text", {}],
+  ] as const) {
+    runtime.exec = async () => {
+      throw new SandboxRuntimeError(code);
+    };
+    const run = await verify();
+    assert.equal(run.outcome, "failed");
+    assert.deepEqual(run.infrastructureFailure, expected);
+  }
+  assert.ok(!calls.includes("collect"));
+  assert.ok(!("infrastructureFailure" in (await host.runReviewer(plan))));
+
+  const exec = adapter('{"review":"pass"}').runtime.exec;
+  runtime.exec = async (...args) => ({ ...(await exec(...args)), exitCode: 1 });
+  runtime.destroy = async () => {
+    throw new SandboxRuntimeError("cleanup-failed");
+  };
+  const nonzero = await verify();
+  assert.equal(nonzero.outcome, "failed");
+  assert.equal(nonzero.infrastructureFailure, undefined);
+
+  runtime.destroy = adapter('{"review":"pass"}').runtime.destroy;
+  // The host client was killed by a signal: no exit status from the guest.
+  runtime.exec = async (...args) => ({
+    ...(await exec(...args)),
+    exitCode: null,
+  });
+  const signalled = await verify();
+  assert.equal(signalled.outcome, "failed");
+  assert.deepEqual(signalled.infrastructureFailure, {});
+
+  runtime.exec = async (...args) => ({
+    ...(await exec(...args)),
+    stdout: Buffer.from(VERIFICATION_FAILURE_VERDICT),
+  });
+  const revise = await verify();
+  assert.equal(revise.outcome, "ok");
+  assert.equal(revise.infrastructureFailure, undefined);
+
+  runtime.exec = exec;
+  runtime.destroy = async () => {
+    throw new SandboxRuntimeError("cleanup-failed");
+  };
+  const cleanup = await verify();
+  assert.equal(cleanup.outcome, "failed");
+  assert.deepEqual(cleanup.infrastructureFailure, { code: "cleanup-failed" });
+});
+
 test("runVerification refuses provider, tools and hostTcpPort without auditing", async (t) => {
   const audit = new SqliteAudit(fixture(t));
   t.after(() => audit.close());
@@ -967,6 +1028,7 @@ test("Verification timeout authorizes tail collection before removal and preserv
   );
   assert.deepEqual(calls, ["create", "exec", "collect", "destroy"]);
   assert.equal(run.outcome, "timed-out");
+  assert.equal(run.infrastructureFailure, undefined);
   assert.equal(run.response, undefined);
   assert.equal(run.cleanupFailedSandboxId, "fixture");
   assert.deepEqual(Buffer.from(run.failureTail!), diagnostic);

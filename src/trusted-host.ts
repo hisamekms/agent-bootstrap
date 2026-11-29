@@ -204,9 +204,31 @@ export interface VerificationPlan {
 }
 
 export interface VerificationRun extends ReviewerRun {
+  readonly infrastructureFailure?: {
+    readonly code?: (typeof verificationRuntimeCodes)[number];
+  };
   readonly failureTail?: Uint8Array;
   readonly cleanupFailedSandboxId?: string;
 }
+
+// Only known host codes may be included in a Verification journal note.
+const verificationRuntimeCodes = [
+  "backend-failure",
+  "busy",
+  "cancelled",
+  "cleanup-failed",
+  "env-fetch-failed",
+  "env-lock-mismatch",
+  "env-missing",
+  "env-update-disabled",
+  "lifetime-expired",
+  "name-collision",
+  "timed-out",
+  "tool-digest",
+  "unknown-handle",
+  "unsupported",
+  "unsupported-version",
+] as const;
 
 type InvocationCollection = Pick<
   WorkerPlan,
@@ -991,6 +1013,7 @@ export class TrustedHost {
       response,
       code,
       collectionFailed,
+      infrastructureFailure,
       failureTail,
       cleanupFailedSandboxId,
     } = await this.#invoke({
@@ -1021,7 +1044,9 @@ export class TrustedHost {
       ...(collectionFailed ? { collectionFailed } : {}),
       ...(outcome === "ok" && artifacts ? { artifacts } : {}),
       ...(outcome === "ok" && response ? { response } : {}),
-      ...(failureTail && (outcome === "ok" || outcome === "timed-out")
+      ...(infrastructureFailure ? { infrastructureFailure } : {}),
+      ...(failureTail &&
+      (outcome === "ok" || outcome === "timed-out" || infrastructureFailure)
         ? { failureTail }
         : {}),
       ...(cleanupFailedSandboxId ? { cleanupFailedSandboxId } : {}),
@@ -1034,6 +1059,7 @@ export class TrustedHost {
     artifacts?: CollectedArtifacts;
     collectionFailed?: true;
     response?: Uint8Array;
+    infrastructureFailure?: VerificationRun["infrastructureFailure"];
     failureTail?: Uint8Array;
     cleanupFailedSandboxId?: string;
     value?: unknown;
@@ -1390,6 +1416,8 @@ export class TrustedHost {
     let cleanupFailedSandboxId: string | undefined;
     let value: unknown;
     let failure: { error: unknown } | undefined;
+    let guestReportedNonzeroExit = false;
+    let verificationCleanupError: unknown;
     let providerGranted = false;
     let createAuthorized = false;
     let orphanedSandbox = false;
@@ -2034,6 +2062,11 @@ export class TrustedHost {
         ensureAudit();
         const durationMs = performance.now() - processStarted;
         const { exit, kind } = process;
+        guestReportedNonzeroExit =
+          role === "Verification" &&
+          exit.guestReported &&
+          exit.exitCode !== null &&
+          exit.exitCode !== 0;
         let { result } = process;
         outcome = process.outcome;
         failure = process.failure;
@@ -2298,6 +2331,7 @@ export class TrustedHost {
             cleanupFailedSandboxId = handle.id;
           } else if ("plan" in input || outcome === "ok") {
             outcome = "failed";
+            if (role === "Verification") verificationCleanupError = error;
           }
         }
         await finish("sandbox.destroy", destroyed);
@@ -2360,12 +2394,39 @@ export class TrustedHost {
           failure.error.code === "env-build-failed")
       )
         throw new EnvironmentError(failure.error.code);
+      let infrastructureFailure: VerificationRun["infrastructureFailure"];
+      if (
+        role === "Verification" &&
+        (outcome === "failed" || outcome === "cancelled") &&
+        !guestReportedNonzeroExit &&
+        // Candidate output or an oversized candidate tree causes these.
+        !(
+          failure?.error instanceof SandboxRuntimeError &&
+          (failure.error.code === "output-limit" ||
+            failure.error.code === "invalid-input" ||
+            failure.error.code === "collection-limit")
+        )
+      ) {
+        const primary = failure?.error;
+        const cleanup = verificationCleanupError;
+        const knownCode =
+          verificationRuntimeCodes.find(
+            (code) =>
+              primary instanceof SandboxRuntimeError && code === primary.code,
+          ) ??
+          verificationRuntimeCodes.find(
+            (code) =>
+              cleanup instanceof SandboxRuntimeError && code === cleanup.code,
+          );
+        infrastructureFailure = knownCode ? { code: knownCode } : {};
+      }
       return {
         outcome,
         ...(code ? { code } : {}),
         ...(artifacts ? { artifacts } : {}),
         ...(collectionFailed ? { collectionFailed } : {}),
         ...(response ? { response } : {}),
+        ...(infrastructureFailure ? { infrastructureFailure } : {}),
         ...(failureTail ? { failureTail } : {}),
         ...(cleanupFailedSandboxId ? { cleanupFailedSandboxId } : {}),
         ...(value !== undefined ? { value } : {}),
