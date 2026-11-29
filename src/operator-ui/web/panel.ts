@@ -61,6 +61,7 @@ import {
   type PanelInboxItem,
   type Problem,
   type ReviewableProposal,
+  type SlowExecution,
   type TaskDetail,
   type TaskSummary,
   type VerificationRound,
@@ -118,6 +119,39 @@ function chip(label: string, role: StatusRole) {
   );
   node.title = label;
   return node;
+}
+
+function slowLabel({ reason }: SlowExecution) {
+  return reason === "near-timeout" ? "時間切れが近い" : "いつもより長い";
+}
+
+export function executionDuration(ms: number) {
+  const hourMs = 3_600_000;
+  const hours = Math.floor(ms / hourMs);
+  if (!hours) return formatDuration(ms);
+  const remainder = ms % hourMs;
+  return `${hours} 時間${remainder >= 60_000 ? ` ${formatDuration(remainder)}` : ""}`;
+}
+
+function slowDurationMark(slow: SlowExecution) {
+  const duration = executionDuration(slow.elapsedMs);
+  const label = `${slowLabel(slow)} ${duration}`;
+  const mark = statusMark(duration, "caution");
+  mark.setAttribute("aria-label", label);
+  mark.title = label;
+  return mark;
+}
+
+function cautionSnapshot(key: string, value: unknown) {
+  if (
+    key === "slow" &&
+    value &&
+    typeof value === "object" &&
+    "elapsedMs" in value &&
+    typeof value.elapsedMs === "number"
+  )
+    return { ...value, elapsedMs: executionDuration(value.elapsedMs) };
+  return value;
 }
 
 function displayState(state: keyof typeof labels, human = false) {
@@ -2104,6 +2138,7 @@ function goalRow(
           !next,
           goalListGroup(goal),
         );
+  if (goal.slow) turn.append(statusMark(slowLabel(goal.slow), "caution"));
   if (next) header.append(turn);
   const row = group("article", "card goal-row", header, next ?? turn);
   if (goalListGroup(goal) === "human" && hasDecisions) {
@@ -2159,7 +2194,9 @@ function taskFlowState(
   needsDecision: boolean,
 ): { role: StatusRole; text: string } {
   const elapsed =
-    task.elapsedMs > 0 ? ` · ${formatDuration(task.elapsedMs)}` : "";
+    !task.slow && task.elapsedMs > 0
+      ? ` · ${formatDuration(task.elapsedMs)}`
+      : "";
   if (blocked) return { role: "danger", text: "ホスト検査で停止" };
   switch (task.stage) {
     case "done":
@@ -2248,6 +2285,7 @@ function taskFlow(
           statusGlyph(role),
           textElement("span", text),
         ),
+        ...(task.slow ? [slowDurationMark(task.slow)] : []),
       );
       return group("li", "", row);
     }),
@@ -2323,6 +2361,7 @@ function nowCard(
   who: string,
   since: string | null | undefined,
   open: () => void,
+  slow?: SlowExecution | null,
 ) {
   const card = action("", key, open, "now-card");
   const label = [ref, state, who].filter(Boolean).join(" ");
@@ -2331,7 +2370,11 @@ function nowCard(
     textElement("span", state),
   );
   const timeCell = textElement("span", "", "meta now-card-time");
-  if (since && Number.isFinite(Date.parse(since))) {
+  if (slow) {
+    const mark = slowDurationMark(slow);
+    timeCell.append(mark);
+    card.setAttribute("aria-label", `${label} ${mark.title}`);
+  } else if (since && Number.isFinite(Date.parse(since))) {
     const time = elapsedLabel(since);
     timeCell.className += " elapsed";
     timeCell.textContent = time;
@@ -2511,7 +2554,7 @@ function goalDetailTabs(
 }
 
 function goalAttentionCard(
-  role: "danger" | "attention",
+  role: "danger" | "attention" | "caution",
   label: string,
   subject: { ref: string; title: string },
   message: string,
@@ -2670,6 +2713,7 @@ function goalDetail(
   const counts = [
     `${total} 件中 ${done} 件統合`,
     ...(abnormal ? [`異常 ${abnormal} 件`] : []),
+    ...(goal.slowCount ? [`注意 ${goal.slowCount} 件`] : []),
     ...(human.length ? [`判断待ち ${human.length} 件`] : []),
     ...(waiting ? [`待ち ${waiting} 件`] : []),
     ...(cancelled ? [`キャンセル ${cancelled} 件`] : []),
@@ -5829,6 +5873,7 @@ export function createHostPanel(
       const state =
         [
           ...(abnormal ? [`異常 ${abnormal}`] : []),
+          ...(entry.slowCount ? [`注意 ${entry.slowCount}`] : []),
           ...(decisions ? [`判断待ち ${decisions}`] : []),
           ...([
             "decomposing",
@@ -6065,6 +6110,21 @@ export function createHostPanel(
           ...(link ? [link] : []),
           ...(publishMessages.get(goal.id)
             ? [textElement("p", publishMessages.get(goal.id)!, "meta")]
+            : []),
+        ),
+      );
+    }
+    if (goal.slow) {
+      const { elapsedMs, typicalMs, taskId, taskRef } = goal.slow;
+      const task = goal.tasks.find(({ id }) => id === taskId);
+      cards.push(
+        goalAttentionCard(
+          "caution",
+          `注意 ${slowLabel(goal.slow)}`,
+          { ref: taskRef ?? goal.ref, title: task?.title ?? goal.title },
+          `実行が ${executionDuration(elapsedMs)}続いています。${typicalMs === null ? "" : `この種類の実行はふだん ${executionDuration(typicalMs)}前後です。`}`,
+          ...(taskId
+            ? [open(taskId, "Task の詳細を開く", "attention-slow")]
             : []),
         ),
       );
@@ -6334,12 +6394,10 @@ export function createHostPanel(
       ref: goal.ref,
       status: nowGoalState(goal, decisionsByGoal.get(goal.id) ?? [], problems),
     }));
-    const snapshot = JSON.stringify([
-      activity,
-      attentionCards,
-      standaloneDecisions,
-      standaloneProblems,
-    ]);
+    const snapshot = JSON.stringify(
+      [activity, attentionCards, standaloneDecisions, standaloneProblems],
+      cautionSnapshot,
+    );
     if (snapshot === previousNow) return;
     previousNow = snapshot;
 
@@ -6424,6 +6482,7 @@ export function createHostPanel(
           if (row.goalId || row.taskId) selectRun(row);
           else now.close();
         },
+        row.slow,
       );
     }
   }
@@ -6900,7 +6959,7 @@ export function createHostPanel(
     task?: TaskDetail,
     goal?: GoalDetail,
   ) {
-    const snapshot = JSON.stringify(data);
+    const snapshot = JSON.stringify(data, cautionSnapshot);
     const panel = element(
       view.tab === "goals" ? "goal-content" : "problem-content",
     );

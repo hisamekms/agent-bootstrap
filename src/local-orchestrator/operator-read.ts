@@ -63,7 +63,12 @@ import {
 } from "./proposal-screening.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
 import { readPathViolations, type PathViolation } from "./path-violations.ts";
-import { candidateDiffStat, taskJournal } from "./tasks.ts";
+import {
+  candidateDiffStat,
+  taskCommandTimeoutMs,
+  taskJournal,
+} from "./tasks.ts";
+import { slowExecution, type SlowExecution } from "./slow-execution.ts";
 import {
   MAX_TASK_RETRIES,
   OrchestratorStoreError,
@@ -662,12 +667,88 @@ export async function screenOperatorProposal(
   });
 }
 
-export function operatorActivity(source: InboxSource) {
+type GoalSlowExecution = SlowExecution & {
+  executionId: string;
+  taskId: string | null;
+  taskRef: string | null;
+};
+type GoalCaution = { first: GoalSlowExecution; count: number };
+
+function executionCautions(
+  store: OrchestratorStore,
+  rows: ReturnType<OrchestratorStore["runningExecutionRows"]>,
+  now: number,
+) {
+  const baselines = new Map<
+    string,
+    ReturnType<OrchestratorStore["recentSuccessfulExecutions"]>
+  >();
+  const byExecution = new Map<string, SlowExecution>();
+  const byGoal = new Map<string, GoalCaution>();
+  const byTask = new Map<string, SlowExecution | null>();
+  for (const row of rows) {
+    const { id, goalId, taskId, taskRef, actor, mode, taskBudgetMs } = row;
+    const started = Date.parse(row.startedAt ?? "");
+    if (!Number.isFinite(started)) continue;
+    const key = JSON.stringify([actor, mode]);
+    let samples = baselines.get(key);
+    if (!samples) {
+      samples = store.recentSuccessfulExecutions(actor, mode);
+      baselines.set(key, samples);
+    }
+    // The command limit starts after environment preparation. While an
+    // environment is being prepared, no command is running yet.
+    const preparing = row.environmentKind === "environment.started";
+    const prepared = Date.parse(row.environmentAt ?? "");
+    const commandFrom =
+      row.environmentKind === "environment.finished" &&
+      Number.isFinite(prepared)
+        ? Math.max(started, prepared)
+        : started;
+    const timeoutMs =
+      !preparing &&
+      taskBudgetMs !== null &&
+      ((actor === "Executor" && mode === "task") ||
+        (actor === "Reviewer" && mode === "review"))
+        ? taskCommandTimeoutMs(taskBudgetMs)
+        : null;
+    const slow = slowExecution(
+      samples,
+      now - started,
+      timeoutMs,
+      now,
+      now - commandFrom,
+    );
+    // A Task shows the first slow run by start time, else its latest run.
+    if (taskId && !byTask.get(taskId)) byTask.set(taskId, slow);
+    if (!slow) continue;
+    byExecution.set(id, slow);
+    if (goalId) {
+      const goal = byGoal.get(goalId);
+      if (goal) goal.count++;
+      else
+        byGoal.set(goalId, {
+          first: { ...slow, executionId: id, taskId, taskRef },
+          count: 1,
+        });
+    }
+  }
+  return { byExecution, byGoal, byTask };
+}
+
+export function operatorActivity(source: InboxSource, now = Date.now()) {
   const rows = source.store.activityRows();
-  const running = rows.filter(({ status }) => status === "running");
+  const { byExecution, byGoal } = executionCautions(
+    source.store,
+    source.store.runningExecutionRows(),
+    now,
+  );
+  const running = rows
+    .filter(({ status }) => status === "running")
+    .map((row) => ({ ...row, slow: byExecution.get(row.id) ?? null }));
   const queued = rows.filter(({ status }) => status !== "running");
   const yourTurn = countYourTurn(
-    operatorGoalList(source.store),
+    goalList(source.store, undefined, now, byGoal),
     operatorInbox(source.store, projectInbox(source)),
     operatorProblems(source.store),
   );
@@ -973,6 +1054,7 @@ function goalSummary(
   goal: Goal,
   wallTime: number | null,
   facts: GoalTurnFacts,
+  caution: GoalCaution | undefined,
 ) {
   const { id, ref, status, createdAt, content } = goal;
   const { progress } = facts;
@@ -988,6 +1070,8 @@ function goalSummary(
     status,
     createdAt,
     decomposition,
+    slow: caution?.first ?? null,
+    slowCount: caution?.count ?? 0,
     turn,
     publish,
     ...(nextAction && { nextAction }),
@@ -1006,19 +1090,41 @@ function goalSummary(
 export function operatorGoalList(
   store: OrchestratorStore,
   status?: GoalStatus,
+  now = Date.now(),
+) {
+  return goalList(store, status, now);
+}
+
+function goalList(
+  store: OrchestratorStore,
+  status: GoalStatus | undefined,
+  now: number,
+  cautions?: ReadonlyMap<string, GoalCaution>,
 ) {
   const goals = store.listGoals(status, inboxLimit);
   if (!goals.length) return [];
+  const ids = goals.map(({ id }) => id);
+  const byGoal =
+    cautions ??
+    executionCautions(store, store.runningExecutionRows(ids), now).byGoal;
   const wallTime = meanTaskWallTime(store.succeededTaskWallTimes());
-  const facts = store.goalTurnFacts(goals.map(({ id }) => id));
+  const facts = store.goalTurnFacts(ids);
   return goals.map((goal) =>
-    goalSummary(store, goal, wallTime, facts.get(goal.id)!),
+    goalSummary(
+      store,
+      goal,
+      wallTime,
+      facts.get(goal.id)!,
+      byGoal.get(goal.id),
+    ),
   );
 }
 
 function taskContext(
   store: OrchestratorStore,
   goalId: string,
+  now: number,
+  slowByTask: ReadonlyMap<string, SlowExecution | null>,
   taskId?: string,
 ) {
   const timings = taskTimings(store.operatorTaskTimeline(goalId, taskId));
@@ -1027,12 +1133,12 @@ function taskContext(
       .filter(({ times }) => times.done !== undefined)
       .map(({ times }) => times),
   );
-  return { timings, means, now: Date.now() };
+  return { timings, means, now, slowByTask };
 }
 
 function taskSummary(
   task: Task,
-  { timings, means, now }: ReturnType<typeof taskContext>,
+  { timings, means, now, slowByTask }: ReturnType<typeof taskContext>,
   tasksByDependency?: ReadonlyMap<string, Task>,
 ) {
   const { id, ref, content, status, attempts, retries } = task;
@@ -1072,6 +1178,7 @@ function taskSummary(
     title: content.title,
     status,
     stage,
+    slow: slowByTask.get(id) ?? null,
     ...(verification && { verification: true as const }),
     ...(failureStage && { failureStage }),
     retries,
@@ -1094,8 +1201,11 @@ function taskSummary(
   };
 }
 
-function taskSummaries(store: OrchestratorStore, goalId: string) {
-  const context = taskContext(store, goalId);
+function taskSummaries(
+  store: OrchestratorStore,
+  goalId: string,
+  context: ReturnType<typeof taskContext>,
+) {
   const tasks = store.listTasks(goalId, inboxLimit);
   const tasksByDependency = new Map<string, Task>();
   for (const task of tasks) {
@@ -1105,16 +1215,26 @@ function taskSummaries(store: OrchestratorStore, goalId: string) {
   return tasks.map((task) => taskSummary(task, context, tasksByDependency));
 }
 
-export function operatorGoal(store: OrchestratorStore, key: string) {
+export function operatorGoal(
+  store: OrchestratorStore,
+  key: string,
+  now = Date.now(),
+) {
   const goal = store.getGoal(key);
   if (!goal) return null;
   const { id } = goal;
+  const { byGoal, byTask } = executionCautions(
+    store,
+    store.runningExecutionRows([id]),
+    now,
+  );
   const { description, acceptance, policies, scope } = goal.content;
   const summary = goalSummary(
     store,
     goal,
     meanTaskWallTime(store.succeededTaskWallTimes()),
     store.goalTurnFacts([id]).get(id)!,
+    byGoal.get(id),
   );
   const mergeCompletion =
     summary.nextAction?.kind === "merged"
@@ -1151,7 +1271,7 @@ export function operatorGoal(store: OrchestratorStore, key: string) {
       integration: effectivePolicy("integration"),
     },
     autoMergeConfirmations: store.goalAutoMergeConfirmations(id),
-    tasks: taskSummaries(store, id),
+    tasks: taskSummaries(store, id, taskContext(store, id, now, byTask)),
     ...(blocked && blockedTask && blockedTask.goalId === id
       ? {
           hostCheckBlock: {
@@ -1179,12 +1299,30 @@ function policyDisplay(
   };
 }
 
-export function operatorTaskList(store: OrchestratorStore, goalId: string) {
+export function operatorTaskList(
+  store: OrchestratorStore,
+  goalId: string,
+  now = Date.now(),
+) {
   const goal = store.getGoal(goalId);
-  return goal ? taskSummaries(store, goal.id) : null;
+  if (!goal) return null;
+  const { byTask } = executionCautions(
+    store,
+    store.runningExecutionRows([goal.id]),
+    now,
+  );
+  return taskSummaries(
+    store,
+    goal.id,
+    taskContext(store, goal.id, now, byTask),
+  );
 }
 
-export function operatorTask(store: OrchestratorStore, key: string) {
+export function operatorTask(
+  store: OrchestratorStore,
+  key: string,
+  now = Date.now(),
+) {
   const task = store.getTask(key);
   if (!task) return null;
   const {
@@ -1200,7 +1338,12 @@ export function operatorTask(store: OrchestratorStore, key: string) {
       environment,
     },
   } = task;
-  const context = taskContext(store, goalId, id);
+  const { byTask } = executionCautions(
+    store,
+    store.runningExecutionRows([goalId], id),
+    now,
+  );
+  const context = taskContext(store, goalId, now, byTask, id);
   const timing = context.timings.get(id);
   const rejectedPaths =
     timing?.failureCode === "path-violation"

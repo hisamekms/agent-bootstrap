@@ -152,6 +152,15 @@ test("preview fixtures cover Workplace panes and keep answers in memory", () => 
   assert.equal(detailed.policyOverrides["task-registration"], "human");
   const activity = methods["activity.get"]({});
   assert.ok(activity.running.length);
+  const slowRuns = activity.running.filter(({ slow }) => slow);
+  assert.equal(slowRuns.length, 1);
+  assert.equal(slowRuns[0]?.mode, "verification");
+  assert.equal(detailed.slow?.executionId, slowRuns[0]?.id);
+  assert.deepEqual(
+    detailed.tasks.find(({ id }) => id === slowRuns[0]?.taskId)?.slow,
+    slowRuns[0]?.slow,
+  );
+  assert.equal(detailed.slowCount, 1);
   assert.equal(activity.yourTurn, 15);
   const exportable = methods["goal.get"]({ id: "G5" });
   assert.equal(exportable.turn.reason.kind, "exportable");

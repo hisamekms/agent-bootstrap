@@ -1099,7 +1099,7 @@ test(
         assert.partialDeepStrictEqual(
           (await client.request("activity.get")).result,
           {
-            running: [{ id: execution.id, goalRef: "G1" }],
+            running: [{ id: execution.id, goalRef: "G1", slow: null }],
             queuedCount: 0,
           },
         );

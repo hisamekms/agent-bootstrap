@@ -11,6 +11,7 @@ import {
   createHostPanel,
   createInboxPanel,
   environmentControls,
+  executionDuration,
   goalBaseUpdate,
   goalExport,
   goalProgress,
@@ -1388,6 +1389,7 @@ test("the popover links to decisions and groups goal-less problems while the inb
         goalTitle: "Other Goal",
         taskTitle: "Running Task",
         startedAt: new Date().toISOString(),
+        slow: null,
       },
     ],
     queued: [],
@@ -2094,6 +2096,154 @@ test("AI decision history opens in the decision tab and back restores the link",
   assert.equal(queue.hidden, false);
   assert.ok(view.hidden);
   assert.equal(document.activeElement, open);
+});
+
+test("slow runs surface on the next poll across the Workplace and keep separate counts", async (t) => {
+  const { click, findAction, elements } = hostDocument(t);
+  const content = elements.get("goal-content")!;
+  const pill = elements.get("now-toggle")!;
+  const popover = elements.get("now-popover")!;
+  popover.hidden = true;
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const ticks: (() => void)[] = [];
+  window.setInterval = ((callback: () => void) => {
+    ticks.push(callback);
+    return 0;
+  }) as typeof window.setInterval;
+  Object.assign(document, { querySelectorAll: () => [] });
+  let crossed = false;
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      if (!crossed) {
+        if (method === "goal.list")
+          return methods["goal.list"]({}).map((goal) => ({
+            ...goal,
+            slow: null,
+            slowCount: 0,
+          }));
+        if (method === "activity.get") {
+          const activity = methods["activity.get"]({});
+          return {
+            ...activity,
+            running: activity.running.map((row) => ({ ...row, slow: null })),
+          };
+        }
+      }
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  host.connect();
+  await settle();
+  const goalRow = () => findAction("goal-G1", content)!.closest(".goal-row")!;
+  const groupHeading = () =>
+    goalRow().closest(".goal-group")?.querySelector("h3")?.textContent;
+  const originalGroup = groupHeading();
+  const originalCounts = pill.getAttribute("aria-label");
+  assert.ok(originalGroup);
+  assert.equal(goalRow().querySelector(".caution"), undefined);
+  pill.dispatchEvent(new Event("click"));
+  await settle();
+  const nowRun = () => findAction("now-run:activity-task-G1-7", popover)!;
+  assert.equal(nowRun().querySelector(".caution"), undefined);
+  crossed = true;
+  assert.equal(ticks.length, 1);
+  ticks[0]!();
+  await settle();
+  assert.equal(groupHeading(), originalGroup);
+  assert.equal(pill.getAttribute("aria-label"), originalCounts);
+  assert.equal(
+    goalRow().querySelector(".caution")?.textContent,
+    "▲いつもより長い",
+  );
+  assert.equal(nowRun().querySelector(".caution")?.textContent, "▲38 分");
+  assert.match(
+    nowRun().getAttribute("aria-label") ?? "",
+    /いつもより長い 38 分/,
+  );
+  host.closeNow();
+  click("goal-G1", content);
+  await settle();
+  const card = content
+    .querySelectorAll(".attention-card")
+    .find((entry) => entry.className.split(" ").includes("caution"))!;
+  assert.equal(
+    card.querySelector(".chip")?.textContent,
+    "▲注意 いつもより長い",
+  );
+  assert.match(
+    card.visibleText,
+    /実行が 38 分続いています。この種類の実行はふだん 10 分前後です。/,
+  );
+  assert.equal(
+    findAction("attention-slow:task-G1-7", card)?.textContent,
+    "Task の詳細を開く",
+  );
+  assert.equal(
+    findAction("task-G1-7", content)?.querySelector(".caution")?.textContent,
+    "▲38 分",
+  );
+  assert.ok(byName(findAction("task-G1-7", content)!, "いつもより長い 38 分"));
+  assert.match(
+    content.querySelector(".goal-head")?.visibleText ?? "",
+    /異常 \d+ 件 · 注意 1 件/,
+  );
+  const switcher = content.querySelector("select")!;
+  assert.match(
+    switcher.children.find(({ value }) => value === "goal-G1")?.textContent ??
+      "",
+    /異常 \d+・注意 1/,
+  );
+  click("attention-slow:task-G1-7", card);
+  await settle();
+  assert.match(content.visibleText, /文字コードを検証する/);
+});
+
+test("a near-timeout caution keeps a running Goal in the AI group", async (t) => {
+  const { click, findAction, elements } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const goal = methods["goal.get"]({ id: "G9" });
+  const [task] = goal.tasks;
+  assert.ok(task);
+  task.slow = { reason: "near-timeout", elapsedMs: 200_000, typicalMs: null };
+  goal.slow = {
+    ...task.slow,
+    taskId: task.id,
+    taskRef: task.ref,
+    executionId: "near-timeout",
+  };
+  goal.slowCount = 1;
+  const host = createHostPanel(goalChannel([goal]));
+  const content = elements.get("goal-content")!;
+  host.connect();
+  await settle();
+  const row = findAction(goal.id, content)?.closest(".goal-row");
+  assert.ok(row);
+  assert.equal(row.querySelector(".owner")?.dataset.owner, "ai");
+  assert.equal(row.closest(".goal-group"), undefined);
+  assert.equal(row.querySelector(".caution")?.textContent, "▲時間切れが近い");
+  click(goal.id, content);
+  await settle();
+  const card = content
+    .querySelectorAll(".attention-card")
+    .find((entry) => entry.className.split(" ").includes("caution"))!;
+  assert.equal(
+    card.querySelector(".chip")?.textContent,
+    "▲注意 時間切れが近い",
+  );
+  assert.equal(
+    card.querySelector(".body-text")?.textContent,
+    "実行が 3 分続いています。",
+  );
 });
 
 test("Goal list folds done Goals and offers inline answers only for human decisions", async (t) => {
@@ -3856,6 +4006,8 @@ function fixtureGoal(id: string, ref: string): GoalDetail {
     status: "active",
     createdAt: "2026-11-26T00:00:00Z",
     decomposition: null,
+    slow: null,
+    slowCount: 0,
     turn: { owner: "human", reason: { kind: "approvals", count: 1 } },
     progress: {
       total: 0,
@@ -4154,6 +4306,7 @@ test("Goal details expose accessible tabs and remember the selection for each Go
     title: "取り込みを検証する",
     status: "failed",
     stage: "failed",
+    slow: null,
     failureStage: "review",
     verification: true,
     retries: 0,
@@ -4450,4 +4603,10 @@ test("each Goal progress segment names its stage and count on hover", (t) => {
     "待機 2 件",
     "失敗 1 件",
   ]);
+});
+
+test("slow-run durations add hours and drop leftover seconds", () => {
+  assert.equal(executionDuration(38 * 60_000), "38 分");
+  assert.equal(executionDuration(3_600_000 + 30_000), "1 時間");
+  assert.equal(executionDuration(3_600_000 + 5 * 60_000), "1 時間 5 分");
 });
