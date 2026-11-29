@@ -17,6 +17,12 @@ export function isBunProfile(name: unknown): name is BunProfileName {
   return name === "bun" || name === "bun-glibc";
 }
 
+export function targetToolchainProfile(
+  verificationProfile?: ProfileName,
+): BunProfileName {
+  return isBunProfile(verificationProfile) ? verificationProfile : "bun";
+}
+
 export const PROFILE_RESOURCE_BOUNDS = {
   memoryMiB: { min: 256, max: 8192 },
   cpus: { min: 1, max: 8 },

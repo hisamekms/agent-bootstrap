@@ -15,6 +15,7 @@ import {
   identifier,
   integer,
   oneOf,
+  targetTaskProfiles,
   validateGoalContent,
   validateTaskContent,
   TASK_CATEGORIES,
@@ -134,13 +135,17 @@ const tools = {
   ],
 } as const;
 type Tool = keyof typeof tools;
-const toolList = Object.entries(tools).map(
-  ([name, [description, inputSchema]]) => ({
+const toolList = (store: OrchestratorStore) =>
+  Object.entries(tools).map(([name, [description, inputSchema]]) => ({
     name,
-    description,
+    description:
+      name === "draft_goal"
+        ? `${description}. When scope.profiles is omitted it defaults to [${targetTaskProfiles(store.toolchainProfile).join(", ")}]. Use ${store.toolchainProfile} for Bun work on this target.`
+        : name === "draft_task"
+          ? `${description} Choose a profile from [${targetTaskProfiles(store.toolchainProfile).join(", ")}]. Use ${store.toolchainProfile} for Bun work on this target.`
+          : description,
     inputSchema,
-  }),
-);
+  }));
 
 function isTool(value: unknown): value is Tool {
   return typeof value === "string" && Object.hasOwn(tools, value);
@@ -298,7 +303,10 @@ function prepareTool(
         waitForExecution(options, id, start + seconds * 1000, signal);
     }
     case "draft_goal": {
-      const content = validateGoalContent(input.content);
+      const content = validateGoalContent(
+        input.content,
+        store.toolchainProfile,
+      );
       return () => ({
         ...store.proposeGoal(content, origin),
         message:
@@ -352,6 +360,7 @@ type ToolCode =
   | "wait-in-progress"
   | "not-found"
   | "goal-pr-open"
+  | "toolchain-profile"
   | "tool-failed"
   | "session-inactive"
   | "audit-unavailable";
@@ -366,12 +375,12 @@ function toolResult(text: string, isError = false) {
   return { content: [{ type: "text", text }], ...(isError ? { isError } : {}) };
 }
 
-function toolError(code: ToolCode) {
+function toolError(code: ToolCode, message?: string) {
   return toolResult(
     JSON.stringify(
       code === "goal-pr-open"
         ? { code, message: goalPrOpenGuidance }
-        : { code },
+        : { code, ...(message && { message }) },
     ),
     true,
   );
@@ -428,6 +437,7 @@ async function callTool(
   let outcome: "ok" | "denied" | "error" =
     code === "audit-unavailable" ? "error" : "denied";
   let result: string | undefined;
+  let errorMessage: string | undefined;
   let taskRegistered = false;
   let executionId: string | undefined;
   if (run) {
@@ -471,9 +481,16 @@ async function callTool(
         error instanceof ClaudeRunError && error.code === "credential-leak"
           ? "credential-leak"
           : error instanceof OrchestratorStoreError &&
-              (error.code === "not-found" || error.code === "goal-pr-open")
+              (error.code === "not-found" ||
+                error.code === "goal-pr-open" ||
+                error.code === "toolchain-profile")
             ? error.code
             : "tool-failed";
+      if (
+        code === "toolchain-profile" &&
+        error instanceof OrchestratorStoreError
+      )
+        errorMessage = error.message;
       outcome = "error";
     }
   }
@@ -492,7 +509,9 @@ async function callTool(
     return toolError("audit-unavailable");
   }
   if (taskRegistered) options.onTaskRegistered?.();
-  return result === undefined ? toolError(code) : toolResult(result);
+  return result === undefined
+    ? toolError(code, errorMessage)
+    : toolResult(result);
 }
 
 type RequestId = string | number | null;
@@ -583,7 +602,7 @@ async function dispatch(
     case "ping":
       return { result: {} };
     case "tools/list":
-      return { result: { tools: toolList } };
+      return { result: { tools: toolList(options.store) } };
     default:
       return { error: rpcError(id, -32601, "Method not found") };
   }

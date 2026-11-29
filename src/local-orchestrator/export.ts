@@ -81,6 +81,7 @@ const failureCodes = [
   "stale-base",
   "stale-digest",
   "task-constraints",
+  "toolchain-profile",
   "timed-out",
   "verification",
   "verification-failed",

@@ -206,7 +206,7 @@ function goal(
         acceptance: ["Valid docs"],
         scope: {
           paths:
-            profile === "bun"
+            profile === "bun" || profile === "bun-glibc"
               ? ["package.json", "bun.lock", "packages/"]
               : ["docs/"],
           profiles: [profile],
@@ -305,6 +305,32 @@ function runner(
 function failure(store: OrchestratorStore, taskId: string) {
   return store.listEvents({ subjectId: taskId, limit: 1 })[0]?.data;
 }
+
+test("a queued Task from a previous toolchain fails before opening the Executor", async () => {
+  using state = orchestratorFixture("lo-tasks-");
+  const id = goal(state.store, undefined, "bun");
+  const taskId = task(state.store, id, { profile: "bun", paths: ["bun.lock"] });
+  state.store.close();
+  using restarted = openTestStore(state.filename, "bun-glibc");
+  const { store } = restarted;
+  assert.deepEqual(store.getGoal(id)?.content.scope.profiles, ["bun"]);
+  assert.equal(store.getTask(taskId)?.content.profile, "bun");
+  assert.equal(store.getTask(taskId)?.status, "registered");
+  await runTask(
+    store,
+    {
+      ...fixture().executor,
+      async open() {
+        assert.fail("Executor must not open for a mismatched toolchain");
+      },
+    },
+    taskId,
+  );
+  assert.equal(store.getTask(taskId)?.status, "failed");
+  assert.partialDeepStrictEqual(failure(store, taskId), {
+    code: "toolchain-profile",
+  });
+});
 
 test("drain serializes actors, bounds the queue and waits for integrated dependencies", async () => {
   using state = orchestratorFixture("lo-tasks-");
@@ -5402,7 +5428,8 @@ for (const change of [
     `host-check gate pins the candidate lockfile archive and lapses on ${change}`,
     gitTestOptions,
     async () => {
-      using state = orchestratorFixture("lo-host-env-");
+      const profile = change === "archive bytes" ? "bun-glibc" : "bun";
+      using state = orchestratorFixture("lo-host-env-", undefined, profile);
       const { store, root } = state;
       const repoRoot = join(root, "source");
       mkdirSync(repoRoot);
@@ -5423,10 +5450,10 @@ for (const change of [
       const target = await resolveTarget(repoRoot, root, env);
       const { directory } = target;
       await prepareTargetDirectory(root, directory, env);
-      const goalId = goal(store, undefined, "bun");
+      const goalId = goal(store, undefined, profile);
       const taskId = task(store, goalId, {
         paths: ["bun.lock"],
-        profile: "bun",
+        profile,
       });
       const cache = new EnvironmentStore(target.project.id, env);
       const profileDigest = "a".repeat(64);
@@ -5460,6 +5487,7 @@ for (const change of [
           },
           profileDigest,
           bunAdapter,
+          profile,
         );
         await cache.publish(
           {
@@ -5467,6 +5495,7 @@ for (const change of [
             profileDigest,
             size: archive.byteLength,
             adapter: "bun",
+            profile,
             hasLock: true,
             packages: [],
             createdAt: new Date().toISOString(),
@@ -5502,12 +5531,12 @@ for (const change of [
         worker: () => harness,
         reviewer: harness,
         verification: configuredVerification({
-          profile: "bun",
+          profile,
           argv: ["bun", "test"],
         }),
         environment: {
           profile: {
-            image: `localhost/agent-bootstrap/bun@sha256:${profileDigest}`,
+            image: `localhost/agent-bootstrap/${profile}@sha256:${profileDigest}`,
             recipeDigest: profileDigest,
             memoryMiB: 2048,
             cpus: 2,
@@ -5528,6 +5557,7 @@ for (const change of [
         hostChecks: declarations,
         host: {
           async runWorker(plan, id) {
+            assert.equal(plan.sandbox.profile, profile);
             assert.deepEqual(plan.sandbox.environment?.archive, baseArchive);
             return {
               id: id!,
@@ -5542,6 +5572,7 @@ for (const change of [
             };
           },
           async runVerification(plan, id) {
+            assert.equal(plan.sandbox.profile, profile);
             assert.deepEqual(
               plan.sandbox.environment?.archive,
               candidateArchive,
@@ -5599,7 +5630,7 @@ for (const change of [
           undefined,
           join(directory, "repository.git"),
           gate.content.candidate,
-          "bun",
+          profile,
         ),
         null,
       );
@@ -5610,7 +5641,7 @@ for (const change of [
           taskOptions.environment,
           join(directory, "repository.git"),
           withoutLayout,
-          "bun",
+          profile,
         ),
         null,
       );

@@ -291,6 +291,41 @@ describe("agent-bootstrap", () => {
       0,
     );
     assert.equal((await status()).state, "missing");
+
+    const glibc = lockEntry("bun-glibc", "b".repeat(64));
+    lock.profiles["bun-glibc"] = glibc;
+    await writeFile(join(root, lockFile), JSON.stringify(lock));
+    writePrivateConfig(
+      join(projectConfigDirectory(project.name, host.env), "local.json"),
+      configRoot(host.env),
+      {
+        version: 1,
+        verification: { profile: "bun-glibc", argv: ["bun", "test"] },
+      },
+    );
+    const selected = await status();
+    assert.equal(selected.state, "missing");
+    assert.notEqual(selected.key, next.key);
+    assert.deepEqual((await check()).environment, selected);
+    await store.publish(
+      {
+        key: selected.key,
+        adapter: "bun",
+        profile: "bun-glibc",
+        profileDigest: glibc.image.slice(-64),
+        createdAt: new Date().toISOString(),
+        size: archive.length,
+        hasLock: true,
+        packages: [],
+      },
+      archive,
+    );
+    const glibcBuild = await invoke(build, root, host);
+    assert.equal(glibcBuild.code, 0, glibcBuild.stderr);
+    assert.partialDeepStrictEqual(JSON.parse(glibcBuild.stdout), {
+      key: selected.key,
+      cacheHit: true,
+    });
     assert.ok(!calls.some(({ args }) => args.includes("create")));
   });
 

@@ -1,3 +1,4 @@
+import { isBunProfile } from "../sandbox-profiles.ts";
 import {
   goalHumanReviewReader,
   humanReviewReason,
@@ -896,6 +897,16 @@ async function execute(
         directory === undefined
       )
         return refuse(io, "Goal approval with --db requires --target <path>.");
+      if (
+        proposal.kind === "task" &&
+        command.kind === "approve" &&
+        directory === undefined &&
+        isBunProfile(proposal.content.profile)
+      )
+        return refuse(
+          io,
+          "Bun Task approval with --db requires --target <path>.",
+        );
       if (proposal.kind === "integration" && command.kind === "approve") {
         const { goalId, base } = proposal.content;
         const head =
@@ -1126,12 +1137,14 @@ export async function runCli(
     }
     if (db === undefined)
       await prepareTargetDirectory(bootstrapRoot, directory, env);
+    const config = loadConfig(env, target?.configDirectory).config;
     const store = OrchestratorStore.open(
       db ?? join(directory!, "state.db"),
       async () => {
         if (!target) throw new Error("Goal registration requires a target");
         return localMainCommit(repoRoot, true);
       },
+      config.verification?.profile,
     );
     try {
       const note = (message: string) => io.stderr.write(message + "\n");
@@ -1153,7 +1166,6 @@ export async function runCli(
               await dbScan(...text);
             }
           : (targetScan ?? dbScan);
-      const config = loadConfig(env, target?.configDirectory).config;
       const publishConfig = config.publish;
       const { commits } = config;
       if (directory)
@@ -1367,6 +1379,11 @@ export async function runCli(
         io,
         "Task changed. Run retry-task again to check its status.",
       );
+    if (
+      error instanceof OrchestratorStoreError &&
+      error.code === "toolchain-profile"
+    )
+      return refuse(io, `toolchain-profile: ${error.message}`);
     return refuse(io, "Local orchestrator command failed.");
   }
 }

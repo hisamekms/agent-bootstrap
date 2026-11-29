@@ -1,4 +1,4 @@
-import { ROLE_PROFILES } from "../../sandbox-profiles.ts";
+import { isBunProfile, ROLE_PROFILES } from "../../sandbox-profiles.ts";
 import type { GoalPublishMethods } from "../../publish/protocol.ts";
 export {
   groupProblems,
@@ -522,6 +522,8 @@ export function isProposal(value: unknown): value is Proposal {
     );
   if (
     value.diffStat !== null ||
+    (Object.hasOwn(value, "expectedToolchainProfile") &&
+      !isBunProfile(value.expectedToolchainProfile)) ||
     !keys(modelText, ["description", "acceptance"]) ||
     !(
       multilineText(modelText.description) || withheld(modelText.description)
@@ -532,9 +534,16 @@ export function isProposal(value: unknown): value is Proposal {
     )
   )
     return false;
+  const registration = [...common, "expectedToolchainProfile"];
   if (value.kind === "goal")
     return (
-      keys(value, [...common, "paths", "profiles", "actors", "maxTasks"]) &&
+      keys(value, [
+        ...registration,
+        "paths",
+        "profiles",
+        "actors",
+        "maxTasks",
+      ]) &&
       (textList(value.paths, 64, 1) || withheld(value.paths)) &&
       textList(value.profiles, ROLE_PROFILES.Worker.length) &&
       value.profiles.every((profile) =>
@@ -548,7 +557,7 @@ export function isProposal(value: unknown): value is Proposal {
     );
   return (
     value.kind === "task" &&
-    keys(value, [...common, "paths", "actor", "profile"]) &&
+    keys(value, [...registration, "paths", "actor", "profile"]) &&
     (textList(value.paths, 64) || withheld(value.paths)) &&
     (textList(pathViolations, 64) || withheld(pathViolations)) &&
     choice(value.actor, ["Executor", "Researcher"]) &&

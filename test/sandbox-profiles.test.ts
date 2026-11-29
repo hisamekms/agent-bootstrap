@@ -4,12 +4,21 @@ import {
   PROFILE_NAMES,
   ProfileCatalog,
   ROLE_PROFILES,
+  targetToolchainProfile,
   type SandboxProfile,
 } from "../src/sandbox-profiles.ts";
 import { SandboxRuntimeError } from "../src/sandbox-runtime.ts";
 
 const digest = "a".repeat(64);
 const image = `fixture.invalid/alpine@sha256:${digest}`;
+
+test("target toolchain follows Bun Verification and otherwise defaults to bun", () => {
+  assert.equal(targetToolchainProfile("bun"), "bun");
+  assert.equal(targetToolchainProfile("bun-glibc"), "bun-glibc");
+  assert.equal(targetToolchainProfile(), "bun");
+  for (const profile of ["base", "db", "browser"] as const)
+    assert.equal(targetToolchainProfile(profile), "bun");
+});
 
 function refused(build: () => unknown) {
   assert.throws(

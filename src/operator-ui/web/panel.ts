@@ -223,6 +223,8 @@ function answerError(code: string) {
       return "現在のポリシーではパネルから回答できません。";
     case "goal-pr-open":
       return goalPrOpenGuidance;
+    case "toolchain-profile":
+      return "対象プロジェクトの Bun プロファイルに合わせて提案を作り直してください。";
     case "local-main-unavailable":
       return "対象リポジトリのローカル main を読み取れません。main を復元してから再度承認してください。";
     case "not-found":
@@ -506,6 +508,16 @@ function proposalWarnings(
   const hidden = proposalWithheldFields(proposal);
   const gates = [...new Set([...pendingGates, ...proposal.loosening])];
   return [
+    ...("expectedToolchainProfile" in proposal &&
+    proposal.expectedToolchainProfile
+      ? [
+          textElement(
+            "p",
+            `このプロジェクトの Bun 作業には ${proposal.expectedToolchainProfile} を指定してください。`,
+            "warning",
+          ),
+        ]
+      : []),
     ...("withheld" in violations || violations.length
       ? [
           warningSummary(

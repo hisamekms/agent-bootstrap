@@ -44,9 +44,9 @@ const taskContent = {
   budgets,
 };
 
-function hostFixture(t: TestContext) {
+function hostFixture(t: TestContext, verificationProfile?: "bun-glibc") {
   // A short prefix leaves room for the socket on platforms with short sun_path.
-  const state = orchestratorFixture("lo-api-", "/tmp");
+  const state = orchestratorFixture("lo-api-", "/tmp", verificationProfile);
   const { root: folder, store } = state;
   let server: Promise<HostApiServer> | undefined;
   let cleaningUp = false;
@@ -263,6 +263,53 @@ test("negotiates MCP versions, lists scoped tools and pipelines notifications", 
     isError: true,
     data: { code: "unknown-tool" },
   });
+});
+
+test("Concierge sees the target toolchain and receives specific proposal errors", async (t) => {
+  const { store, listen, apiCalls } = hostFixture(t, "bun-glibc");
+  const client = await listen();
+  const { result } = await client.request("tools/list");
+  for (const name of ["draft_goal", "draft_task"]) {
+    const tool = result.tools.find(
+      (tool: { name: string }) => tool.name === name,
+    );
+    assert.match(tool.description, /\[base, db, browser, bun-glibc\]/);
+  }
+  const { profiles: _profiles, ...scope } = goalContent.scope;
+  const { data: receipt } = await client.call("draft_goal", {
+    content: { ...goalContent, scope },
+  });
+  const { goalId } = store.decide(receipt.id, {
+    decision: "approve",
+    answerer: { kind: "human" },
+    digest: receipt.digest,
+  });
+  assert.ok(goalId);
+  assert.deepEqual(store.getGoal(goalId)?.content.scope.profiles, [
+    "base",
+    "db",
+    "browser",
+    "bun-glibc",
+  ]);
+  for (const [tool, content] of [
+    ["draft_goal", { ...goalContent, scope: { ...scope, profiles: ["bun"] } }],
+    ["draft_task", { ...taskContent, goalId, profile: "bun" }],
+  ] as const) {
+    assert.deepEqual(await client.call(tool, { content }), {
+      isError: true,
+      data: {
+        code: "toolchain-profile",
+        message:
+          "Use bun-glibc for Bun work on this target. The proposed profile is bun.",
+      },
+    });
+  }
+  assert.equal(
+    apiCalls().filter(
+      ({ data }) => (data as { code?: string }).code === "toolchain-profile",
+    ).length,
+    2,
+  );
 });
 
 test("accepts MCP request metadata without echoing or auditing it", async (t) => {

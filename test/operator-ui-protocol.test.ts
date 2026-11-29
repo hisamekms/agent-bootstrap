@@ -172,6 +172,30 @@ test("proposal messages reject malformed field markers, controls, and review evi
     assert.ok(!isProposal({ ...details, ...replacement }));
 });
 
+test("a pending Task proposal can report the expected Bun toolchain", () => {
+  const details = {
+    id: "proposal",
+    digest: "a".repeat(64),
+    status: "pending",
+    kind: "task",
+    gate: "task-registration",
+    effectivePolicy: "human",
+    policySource: "default",
+    loosening: [],
+    origin: { kind: "operator" },
+    paths: ["src/"],
+    pathViolations: [],
+    actor: "Executor",
+    profile: "bun",
+    expectedToolchainProfile: "bun-glibc",
+    diffStat: null,
+    budgets: { maxExecutionMs: 1000, maxRetries: 1, maxTokens: 500 },
+    modelText: { description: "", acceptance: ["Pass"] },
+  };
+  assert.ok(isProposal(details));
+  assert.ok(!isProposal({ ...details, expectedToolchainProfile: "base" }));
+});
+
 test("base64 preserves all byte values and split UTF-8 sequences", () => {
   const bytes = Uint8Array.from({ length: 256 }, (_, index) => index);
   assert.equal(encodeBase64(bytes), Buffer.from(bytes).toString("base64"));

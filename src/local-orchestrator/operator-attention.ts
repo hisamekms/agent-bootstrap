@@ -35,6 +35,7 @@ const failureLabels = new Map([
   ["credential-leak", "機密情報の検出"],
   ["env-update-disabled", "依存の更新が無効"],
   ["env-missing", "環境が未構築"],
+  ["toolchain-profile", "対象プロジェクトの Bun プロファイルと不一致"],
   ["goal-base-mismatch", "Goal のベースの不一致"],
   ["host-error", "ホストエラー"],
   ["integration-rejected", "統合の却下"],

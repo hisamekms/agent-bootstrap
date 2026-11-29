@@ -4,6 +4,7 @@ import { types } from "node:util";
 import {
   isBunProfile,
   ROLE_PROFILES,
+  type BunProfileName,
   type ProfileName,
 } from "../sandbox-profiles.ts";
 
@@ -298,6 +299,19 @@ export function validatePolicies(value: unknown): PolicySet {
 const budgetKeys = ["maxExecutionMs", "maxRetries", "maxTokens"] as const;
 const profiles = ROLE_PROFILES.Worker;
 
+export function targetTaskProfiles(toolchain: BunProfileName) {
+  return profiles.filter(
+    (profile) => !isBunProfile(profile) || profile === toolchain,
+  );
+}
+
+export function mismatchesToolchain(
+  profile: ProfileName,
+  toolchain: BunProfileName,
+) {
+  return isBunProfile(profile) && profile !== toolchain;
+}
+
 function budgets(value: unknown): Budgets {
   const input = fields(value, budgetKeys);
   return {
@@ -324,7 +338,10 @@ function shared(input: Record<string, unknown>) {
   };
 }
 
-export function validateGoalContent(value: unknown): GoalContent {
+export function validateGoalContent(
+  value: unknown,
+  defaultToolchain?: BunProfileName,
+): GoalContent {
   const input = fields(value, [...sharedKeys, "scope"]);
   const scope = fields(input.scope, [
     "paths",
@@ -337,9 +354,12 @@ export function validateGoalContent(value: unknown): GoalContent {
     ...shared(input),
     scope: {
       paths: unique(scope.paths, 1, 64, scopePath),
-      profiles: unique(scope.profiles, 0, profiles.length, (item) =>
-        oneOf(item, profiles),
-      ),
+      profiles:
+        defaultToolchain !== undefined && !Object.hasOwn(scope, "profiles")
+          ? targetTaskProfiles(defaultToolchain)
+          : unique(scope.profiles, 0, profiles.length, (item) =>
+              oneOf(item, profiles),
+            ),
       actors: unique(scope.actors, 0, 4, (item) =>
         oneOf(item, ACTOR_KINDS.slice(1)),
       ),

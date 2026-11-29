@@ -12,7 +12,7 @@ import {
 } from "../claude-code.ts";
 import type { ExecutionContext } from "../execution-context.ts";
 import { MICROSANDBOX_LIMITS } from "../microsandbox.ts";
-import { ROLE_PROFILES } from "../sandbox-profiles.ts";
+import type { BunProfileName } from "../sandbox-profiles.ts";
 import type { SandboxFile } from "../sandbox-runtime.ts";
 import type { ReviewerPlan, ReviewerRun } from "../trusted-host.ts";
 import {
@@ -22,6 +22,7 @@ import {
   integer,
   maxNamedUpdatePackages,
   oneOf,
+  targetTaskProfiles,
   validateGoalContent,
   validateTaskContent,
   type GoalContent,
@@ -131,7 +132,7 @@ const budgetContract = {
   maxTokens:
     "integer, 1..10000000 budgeted tokens. Allow about 60,000 for one Executor + Reviewer pair, plus more for revisions and agent approval. Budgeted tokens count input, output, cache creation and one tenth of cache reads (rounded up per run). Token budgets are advisory and recorded for comparison.",
 };
-const goalContract = {
+const goalContract = (toolchain: BunProfileName) => ({
   answer: {
     goals: [
       {
@@ -139,7 +140,7 @@ const goalContract = {
         scope: {
           paths:
             "1..64 distinct repository-relative paths, trailing slash grants descendants",
-          profiles: `distinct sandbox profile names (${ROLE_PROFILES.Worker.join(", ")})`,
+          "profiles?": `Distinct sandbox profile names. Defaults to [${targetTaskProfiles(toolchain).join(", ")}]. Use ${toolchain} for Bun work on this target.`,
           actors:
             "distinct actor names (Planner, Researcher, Executor or Reviewer)",
           maxTasks: "integer, 1..1000",
@@ -150,9 +151,14 @@ const goalContract = {
   },
   rules:
     "Return exactly one goal. Keys marked ? are optional, without the ? in the answer. Use only the specified keys.",
-};
+});
 
-function taskContract(maxTasks: number, executorRequiresBase = false) {
+function taskContract(
+  maxTasks: number,
+  toolchain: BunProfileName,
+  executorRequiresBase = false,
+) {
+  const profiles = targetTaskProfiles(toolchain).join(" | ");
   return {
     answer: {
       tasks: [
@@ -161,8 +167,8 @@ function taskContract(maxTasks: number, executorRequiresBase = false) {
           actor: "Executor | Researcher",
           "category?": "bugfix | docs | test | refactor | feature | chore",
           profile: executorRequiresBase
-            ? `Executor requires base. Researcher may use ${ROLE_PROFILES.Worker.join(" | ")}.`
-            : ROLE_PROFILES.Worker.join(" | "),
+            ? `Executor requires base. Researcher may use ${profiles}.`
+            : `${profiles}. Use ${toolchain} for Bun work on this target.`,
           paths:
             "1..64 distinct repository-relative paths for Executor, empty for Researcher",
           dependsOn:
@@ -171,7 +177,7 @@ function taskContract(maxTasks: number, executorRequiresBase = false) {
           ...(!executorRequiresBase && {
             "environment?": {
               update: {
-                adapter: "bun (Executor with bun profile only)",
+                adapter: `bun (Executor with the ${toolchain} profile only)`,
                 packages: `all or 1..${maxNamedUpdatePackages} distinct Bun package names without versions`,
                 allowMajor:
                   "boolean. true requires named packages. false stays within declared ranges.",
@@ -280,10 +286,10 @@ function taskDrafts(
   });
 }
 
-function goalDraft(answer: unknown): GoalContent {
+function goalDraft(answer: unknown, toolchain: BunProfileName): GoalContent {
   const { goals } = fields(answer, ["goals"]);
   if (!Array.isArray(goals) || goals.length !== 1) throw new ContractError();
-  return validateGoalContent(goals[0]);
+  return validateGoalContent(goals[0], toolchain);
 }
 
 function approvalVerdict(answer: unknown) {
@@ -451,6 +457,7 @@ export class ActorRunner {
             "invalid-transition",
             "goal-inactive",
             "task-constraints",
+            "toolchain-profile",
             "goal-pr-open",
             "integration-uncertain",
           ].includes(error.code)
@@ -620,6 +627,8 @@ export class ActorRunner {
           result: {
             code,
             ...(code === "goal-pr-open" && { next: goalPrOpenGuidance }),
+            ...(error instanceof OrchestratorStoreError &&
+              error.code === "toolchain-profile" && { next: error.message }),
           },
         };
     } finally {
@@ -703,8 +712,12 @@ export class ActorRunner {
           : {}),
         contract:
           mode === "goal-design"
-            ? goalContract
-            : taskContract(maxTasks, this.#deps.executorRequiresBase),
+            ? goalContract(store.toolchainProfile)
+            : taskContract(
+                maxTasks,
+                store.toolchainProfile,
+                this.#deps.executorRequiresBase,
+              ),
       }),
       ...context.map(({ path, bytes }) => ({ path: `repo/${path}`, bytes })),
     ]);
@@ -755,13 +768,16 @@ export class ActorRunner {
         const answer = parseAnswer(harness, run.response);
         drafts =
           mode === "goal-design"
-            ? { goal: goalDraft(answer) }
+            ? { goal: goalDraft(answer, store.toolchainProfile) }
             : { tasks: taskDrafts(answer, goalId!, maxTasks, existingIds) };
       } catch (error) {
         if (!(error instanceof ContractError)) throw error;
         code = "contract-violation";
         continue;
       }
+      if ("tasks" in drafts)
+        for (const { content } of drafts.tasks)
+          store.assertToolchainProfile(content.profile);
       if (this.#deps.executorRequiresBase && "tasks" in drafts) {
         const index = drafts.tasks.findIndex(
           ({ content }) =>
