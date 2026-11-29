@@ -1,6 +1,6 @@
 import { write } from "node:fs";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { ValueType, type Meter } from "@opentelemetry/api";
 import { ExportResultCode, type ExportResult } from "@opentelemetry/core";
 import {
@@ -66,8 +66,46 @@ export function writeTelemetryDiagnostic(line: string): void {
   write(2, line, () => {});
 }
 
-function writerFailure(error: unknown): FailureKind {
-  return error instanceof JsonlFileError ? error.code : "write-failed";
+function diagnosticPath(path: string): string {
+  const quoted = JSON.stringify(path);
+  return /\s/u.test(path) || quoted.slice(1, -1) !== path ? quoted : path;
+}
+
+function lockDiagnostic(error: JsonlFileError, path: string): string {
+  const lock = diagnosticPath(path);
+  const directory = diagnosticPath(dirname(path));
+  let advice: string;
+  switch (error.reason) {
+    case "owner-running":
+    case "start-unknown":
+      advice =
+        "Stop the other writer or use a different observability directory.";
+      break;
+    case "reclaim-in-progress":
+      advice = `If no process is reclaiming the lock, remove ${diagnosticPath(error.guardPath ?? `${path}.reclaim`)}.`;
+      break;
+    case "lock-changed":
+      advice =
+        "The lock changed during acquisition. A later export will retry.";
+      break;
+    case "incomplete":
+      advice = `Another writer is starting; a later export will retry. If this persists, confirm no writer is active and remove ${lock}.`;
+      break;
+    case "malformed":
+      advice = `Inspect ${lock}. Confirm no other process writes to ${directory}, then remove ${lock}.`;
+      break;
+    case undefined:
+      advice = "Lock acquisition failed.";
+      break;
+    default:
+      advice = `Confirm no other process writes to ${directory}, then remove ${lock}.`;
+  }
+  const pid = error.pid === undefined ? "" : ` pid=${error.pid}`;
+  if (error.guardPath && error.reason !== "reclaim-in-progress") {
+    advice += ` If no process is reclaiming the lock, remove ${diagnosticPath(error.guardPath)}.`;
+  }
+  const reason = error.reason === undefined ? "" : ` reason=${error.reason}`;
+  return `obs.telemetry.dropped kind=${error.code}${reason} lock=${lock}${pid} — ${advice}\n`;
 }
 
 /**
@@ -81,24 +119,61 @@ export function createOtlpFileExporters(
   const monotonicNow = options.monotonicNow ?? (() => performance.now());
   const writeDiagnostic = options.writeDiagnostic ?? writeTelemetryDiagnostic;
   const lastDiagnostic = new Map<FailureKind, number>();
+  const reportedLocks = new Set<string>();
   let dropped = 0;
   const queue = createExportQueue();
   const writer = new TelemetryJsonlDirectory(
     join(obsDir, "telemetry"),
     options.maxTotalBytes ?? DEFAULT_TELEMETRY_MAX_TOTAL_BYTES,
-    options.writerOptions,
+    {
+      monotonicNow,
+      ...options.writerOptions,
+      onLockReclaimed(info) {
+        try {
+          writeDiagnostic(
+            `obs.telemetry.lock-reclaimed path=${diagnosticPath(info.lockPath)} pid=${info.pid} reason=${info.reason}\n`,
+          );
+        } catch {
+          // Diagnostic sinks must not interfere with telemetry.
+        }
+        options.writerOptions?.onLockReclaimed?.(info);
+      },
+    },
   );
 
-  function failure(signal: Signal, kind: FailureKind): ExportResult {
+  function failure(
+    signal: Signal,
+    failure: FailureKind | JsonlFileError,
+  ): ExportResult {
+    const kind = failure instanceof JsonlFileError ? failure.code : failure;
     dropped++;
     try {
-      const now = monotonicNow();
-      const last = lastDiagnostic.get(kind);
-      if (last === undefined || now - last >= 60_000) {
-        lastDiagnostic.set(kind, now);
-        writeDiagnostic(
-          `obs.telemetry.dropped signal=${signal} kind=${kind}\n`,
-        );
+      if (
+        failure instanceof JsonlFileError &&
+        (failure.lockPath || failure.guardPath)
+      ) {
+        const key = JSON.stringify([
+          kind,
+          failure.reason,
+          failure.lockPath,
+          failure.pid,
+          failure.guardPath,
+        ]);
+        if (!reportedLocks.has(key)) {
+          reportedLocks.add(key);
+          const path =
+            failure.lockPath ?? join(obsDir, "telemetry", "writer.lock");
+          writeDiagnostic(lockDiagnostic(failure, path));
+        }
+      } else {
+        const now = monotonicNow();
+        const last = lastDiagnostic.get(kind);
+        if (last === undefined || now - last >= 60_000) {
+          lastDiagnostic.set(kind, now);
+          writeDiagnostic(
+            `obs.telemetry.dropped signal=${signal} kind=${kind}\n`,
+          );
+        }
       }
     } catch {
       // An unavailable diagnostic sink must not prevent delivery of the result.
@@ -126,8 +201,12 @@ export function createOtlpFileExporters(
       try {
         await writer.write(signal, record);
       } catch (error) {
-        return failure(signal, writerFailure(error));
+        return failure(
+          signal,
+          error instanceof JsonlFileError ? error : "write-failed",
+        );
       }
+      reportedLocks.clear();
       return { code: ExportResultCode.SUCCESS };
     }
 
@@ -143,7 +222,10 @@ export function createOtlpFileExporters(
           try {
             await writer.close(signal);
           } catch (error) {
-            failure(signal, writerFailure(error));
+            failure(
+              signal,
+              error instanceof JsonlFileError ? error : "write-failed",
+            );
           }
         }));
       },

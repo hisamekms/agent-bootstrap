@@ -483,10 +483,17 @@ resolver, connect})` returns
     rotates (UTC date change or size limit, default 64 MiB) or closes.
   - Directories are created with mode `0700` and files with `0600`. A
     directory that is a symlink or is group- or world-writable is refused.
-  - An exclusive `writer.lock` is created with `O_EXCL` and holds the PID.
-    A stale lock is reported, never stolen silently.
-  - The writer never deletes. One line is one complete JSON object, and the
-    writer refuses objects that contain a newline.
+  - An exclusive `writer.lock` records PID, hostname, and available PID
+    namespace and UTC process start token in v1 JSON. Reclaim under
+    `writer.lock.reclaim` requires matching hostname and PID namespace and
+    PID exit or PID reuse. Without a start token, only PID exit establishes
+    process death.
+    Legacy, ambiguous, malformed, or mismatched locks (including after a
+    hostname change) and abandoned guards require manual review. Removing
+    `writer.lock` while a writer starts is unsafe. A blocked telemetry writer
+    re-probes an unchanged live lock at most once every 5 seconds.
+  - Reclaim leaves old `.partial` files for `input_issues`. One line is one
+    complete JSON object, and the writer refuses objects containing newlines.
   - Short writes and ENOSPC surface as a typed `disk-full` or `write-failed`
     error.
   - `scan(dir)` reports leftover `.partial` files and truncated last lines

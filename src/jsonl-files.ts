@@ -1,5 +1,7 @@
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as asyncFs from "node:fs/promises";
+import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 const DEFAULT_MAX_BYTES = 64 * 1024 * 1024;
@@ -30,7 +32,25 @@ type JsonlFs = Pick<
   writeSync(fd: number, data: Buffer): number;
 };
 
-export type JsonlWriterOptions = {
+type LockProbe = {
+  readonly hostname: () => string;
+  readonly pidNamespace: () => string | undefined;
+  readonly processStart: (pid: number) => string | undefined;
+  readonly pidAlive: (pid: number) => boolean | undefined;
+};
+
+type LockReclaimed = {
+  readonly lockPath: string;
+  readonly pid: number;
+  readonly reason: "pid-exited" | "pid-reused";
+};
+
+type LockOptions = {
+  readonly lockProbe?: Partial<LockProbe>;
+  readonly onLockReclaimed?: (info: LockReclaimed) => void;
+};
+
+export type JsonlWriterOptions = LockOptions & {
   readonly maxBytes?: number;
   readonly now?: () => Date;
   readonly fs?: JsonlFs;
@@ -45,17 +65,48 @@ type JsonlErrorCode =
   | "unsafe-directory"
   | "writer-locked"
   | "stale-lock"
+  | "invalid-lock"
   | "write-failed";
+
+type LockReason =
+  | "legacy-format"
+  | "other-host"
+  | "owner-running"
+  | "start-unknown"
+  | "pid-unknown"
+  | "malformed"
+  | "incomplete"
+  | "lock-changed"
+  | "reclaim-in-progress";
+
+type LockDetails = {
+  readonly lockPath: string;
+  readonly reason: LockReason;
+  readonly pid?: number;
+  readonly guardPath?: string;
+};
 
 export class JsonlFileError extends Error {
   readonly code: JsonlErrorCode;
+  readonly lockPath: string | undefined;
   readonly pid: number | undefined;
+  readonly reason: LockReason | undefined;
+  guardPath: string | undefined;
 
-  constructor(code: JsonlErrorCode, pid?: number) {
-    super(pid === undefined ? `JSONL: ${code}` : `JSONL: ${code} (PID ${pid})`);
+  constructor(code: JsonlErrorCode, lock?: LockDetails) {
+    const location = lock?.guardPath ?? lock?.lockPath;
+    const owner = lock?.pid === undefined ? "" : ` (PID ${lock.pid})`;
+    super(
+      lock
+        ? `JSONL: ${code} (${lock.reason}) at ${location}${owner}`
+        : `JSONL: ${code}`,
+    );
     this.name = "JsonlFileError";
     this.code = code;
-    this.pid = pid;
+    this.lockPath = lock?.lockPath;
+    this.pid = lock?.pid;
+    this.reason = lock?.reason;
+    this.guardPath = lock?.guardPath;
   }
 }
 
@@ -106,33 +157,311 @@ function checkDirectories(io: JsonlFs, dir: string, create: boolean): void {
   }
 }
 
-function describeLock(value: string): JsonlFileError {
-  if (!/^[1-9]\d{0,9}\n?$/u.test(value))
-    return new JsonlFileError("writer-locked");
-  const pid = Number(value);
-  if (pid > 0x7fff_ffff) return new JsonlFileError("writer-locked");
-  try {
-    process.kill(pid, 0);
-  } catch (error) {
-    if (hasCode(error, "ESRCH")) return new JsonlFileError("stale-lock", pid);
+const LOCK_FORMAT = "agent-bootstrap.jsonl-writer-lock";
+const LOCK_BYTES = 1024;
+
+let ownStart:
+  { readonly pid: number; readonly start: string | undefined } | undefined;
+
+function processStart(pid: number): string | undefined {
+  // A process start time never changes, so probe this process once.
+  if (pid === process.pid) {
+    if (ownStart?.pid !== pid) ownStart = { pid, start: probeStart(pid) };
+    return ownStart.start;
   }
-  return new JsonlFileError("writer-locked", pid);
+  return probeStart(pid);
 }
 
-function lockError(io: JsonlFs, path: string): JsonlFileError {
-  try {
-    const fd = io.openSync(path, READ);
+function probeStart(pid: number): string | undefined {
+  if (process.platform === "linux") {
     try {
-      const data = Buffer.alloc(16);
-      if (!io.fstatSync(fd).isFile())
-        return new JsonlFileError("writer-locked");
-      const length = io.readSync(fd, data, 0, data.length, 0);
-      return describeLock(data.toString("utf8", 0, length));
-    } finally {
-      io.closeSync(fd);
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+      // The process name may contain spaces and closing parentheses.
+      const end = stat.lastIndexOf(")");
+      if (end < 0) return undefined;
+      const ticks = stat
+        .slice(end + 1)
+        .trim()
+        .split(/\s+/u)[19];
+      return ticks && /^\d+$/u.test(ticks) ? `linux:${ticks}` : undefined;
+    } catch {
+      return undefined;
     }
+  }
+  const result = spawnSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], {
+    env: { LC_ALL: "C", TZ: "UTC0", PATH: "/bin:/usr/bin" },
+    encoding: "utf8",
+    timeout: 2000,
+  });
+  const start = result.stdout?.trim();
+  return result.status === 0 && !result.error && start
+    ? `ps:${start}`
+    : undefined;
+}
+
+function pidAlive(pid: number): boolean | undefined {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (hasCode(error, "ESRCH")) return false;
+    if (hasCode(error, "EPERM")) return true;
+    return undefined;
+  }
+}
+
+function probePidNamespace(): string | undefined {
+  if (process.platform !== "linux") return undefined;
+  try {
+    return fs.readlinkSync("/proc/self/ns/pid") || undefined;
   } catch {
-    return new JsonlFileError("writer-locked");
+    return undefined;
+  }
+}
+
+let systemPidNamespace: { value: string | undefined } | undefined;
+const defaultProbe: LockProbe = {
+  hostname,
+  processStart,
+  pidAlive,
+  pidNamespace: () =>
+    (systemPidNamespace ??= { value: probePidNamespace() }).value,
+};
+
+type Owner = {
+  pid: number;
+  host: string;
+  start?: string;
+  pidns?: string;
+};
+
+function validPid(pid: unknown): pid is number {
+  return (
+    typeof pid === "number" &&
+    Number.isInteger(pid) &&
+    pid > 0 &&
+    pid <= 0x7fff_ffff
+  );
+}
+
+function parseLock(data: Buffer): Owner | number | undefined {
+  let value: string;
+  try {
+    value = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+      data,
+    );
+  } catch {
+    return undefined;
+  }
+  if (/[\r\n]/u.test(value.slice(0, -1))) return undefined;
+  if (/^[1-9]\d{0,9}\n$/u.test(value)) {
+    const pid = Number(value);
+    return validPid(pid) ? pid : undefined;
+  }
+  try {
+    const lock = JSON.parse(value);
+    if (
+      lock?.format === LOCK_FORMAT &&
+      lock.version === 1 &&
+      validPid(lock.pid) &&
+      typeof lock.host === "string" &&
+      lock.host.length > 0 &&
+      [lock.start, lock.pidns].every(
+        (token) =>
+          token === undefined ||
+          (typeof token === "string" && token.length > 0),
+      )
+    )
+      return lock;
+  } catch {
+    // Unrecognized lock records fail closed.
+  }
+  return undefined;
+}
+
+function invalidLock(lockPath: string): JsonlFileError {
+  return new JsonlFileError("invalid-lock", { lockPath, reason: "malformed" });
+}
+
+function classifyLock(
+  lockPath: string,
+  data: Buffer,
+  host: string,
+  probe: LockProbe,
+): LockReclaimed {
+  if (data.at(-1) !== 0x0a)
+    throw new JsonlFileError("writer-locked", {
+      lockPath,
+      reason: "incomplete",
+    });
+  const owner = parseLock(data);
+  if (owner === undefined) throw invalidLock(lockPath);
+  if (typeof owner !== "number") {
+    if (owner.host !== host || owner.pidns !== probe.pidNamespace())
+      throw new JsonlFileError("stale-lock", {
+        lockPath,
+        pid: owner.pid,
+        reason: "other-host",
+      });
+  }
+
+  const pid = typeof owner === "number" ? owner : owner.pid;
+  const alive = probe.pidAlive(pid);
+  if (typeof owner === "number") {
+    if (alive === true)
+      throw new JsonlFileError("writer-locked", {
+        lockPath,
+        pid,
+        reason: "owner-running",
+      });
+    throw new JsonlFileError("stale-lock", {
+      lockPath,
+      pid,
+      reason: "legacy-format",
+    });
+  }
+  if (alive === false) return { lockPath, pid, reason: "pid-exited" };
+  const start = owner.start === undefined ? undefined : probe.processStart(pid);
+  if (start !== undefined && start !== owner.start)
+    return { lockPath, pid, reason: "pid-reused" };
+  if (alive === undefined)
+    throw new JsonlFileError("stale-lock", {
+      lockPath,
+      pid,
+      reason: "pid-unknown",
+    });
+  throw new JsonlFileError("writer-locked", {
+    lockPath,
+    pid,
+    reason: start === undefined ? "start-unknown" : "owner-running",
+  });
+}
+
+function lockRecord(host: string, probe: LockProbe): Buffer {
+  const json = JSON.stringify({
+    format: LOCK_FORMAT,
+    version: 1,
+    pid: process.pid,
+    host,
+    start: probe.processStart(process.pid),
+    pidns: probe.pidNamespace(),
+  });
+  return Buffer.from(`${json}\n`);
+}
+
+function reclaimInProgress(
+  lockPath: string,
+  guardPath: string,
+): JsonlFileError {
+  return new JsonlFileError("writer-locked", {
+    lockPath,
+    guardPath,
+    reason: "reclaim-in-progress",
+  });
+}
+
+type LockIdentity = Pick<fs.BigIntStats, "dev" | "ino">;
+type LockSnapshot = { stat: fs.BigIntStats; data: Buffer };
+
+function sameInode(expected: LockIdentity, current: LockIdentity): boolean {
+  return expected.dev === current.dev && expected.ino === current.ino;
+}
+
+function sameLockVersion(before: fs.BigIntStats, after: fs.BigIntStats) {
+  return (
+    sameInode(before, after) &&
+    before.size === after.size &&
+    before.mtimeMs === after.mtimeMs &&
+    before.mtimeNs === after.mtimeNs
+  );
+}
+
+function lockChanged(lockPath: string): JsonlFileError {
+  return new JsonlFileError("writer-locked", {
+    lockPath,
+    reason: "lock-changed",
+  });
+}
+
+function lockSnapshot(
+  path: string,
+  stat: fs.BigIntStats,
+  data: Buffer,
+): LockSnapshot {
+  if (data.length > LOCK_BYTES) throw invalidLock(path);
+  if (data.at(-1) === 0x0a && BigInt(data.length) !== stat.size)
+    throw lockChanged(path);
+  return { stat, data };
+}
+
+function checkSnapshot(
+  path: string,
+  before: LockSnapshot,
+  after: LockSnapshot,
+) {
+  if (!sameInode(before.stat, after.stat) || !before.data.equals(after.data))
+    throw lockChanged(path);
+}
+
+function unlinkOwnLock(
+  io: JsonlFs,
+  path: string,
+  identity: LockIdentity,
+): void {
+  const current = io.lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  // A replacement belongs to someone else. Leave it in place.
+  if (!current || !sameInode(identity, current)) return;
+  try {
+    io.unlinkSync(path);
+  } catch (error) {
+    if (!hasCode(error, "ENOENT")) throw error;
+  }
+}
+
+function guardCleanupFailure(
+  error: unknown,
+  guard: string,
+  failure?: JsonlFileError,
+) {
+  const result = failure ?? writeError(error);
+  result.guardPath = guard;
+  return result;
+}
+
+function reportReclaim(options: LockOptions, info: LockReclaimed): void {
+  try {
+    options.onLockReclaimed?.(info);
+  } catch {
+    // A diagnostic callback must not interrupt lock acquisition.
+  }
+}
+
+function inspectLock<T>(
+  io: JsonlFs,
+  path: string,
+  inspect: (snapshot: LockSnapshot) => T,
+): T | undefined {
+  let fd: number;
+  try {
+    fd = io.openSync(path, READ);
+  } catch (error) {
+    if (hasCode(error, "ENOENT")) return undefined;
+    throw invalidLock(path);
+  }
+  try {
+    const buffer = Buffer.alloc(LOCK_BYTES + 1);
+    let stat: fs.BigIntStats;
+    let length: number;
+    try {
+      stat = io.fstatSync(fd, { bigint: true });
+      if (!stat.isFile() || stat.size > LOCK_BYTES) throw invalidLock(path);
+      length = io.readSync(fd, buffer, 0, buffer.length, 0);
+    } catch {
+      throw invalidLock(path);
+    }
+    return inspect(lockSnapshot(path, stat, buffer.subarray(0, length)));
+  } finally {
+    io.closeSync(fd);
   }
 }
 
@@ -141,28 +470,113 @@ function writeLine(io: JsonlFs, fd: number, line: Buffer): void {
     throw new JsonlFileError("write-failed");
 }
 
-function acquireLock(io: JsonlFs, path: string): void {
+function tryCreateLock(
+  io: JsonlFs,
+  path: string,
+  record: () => Buffer,
+  isGuard = false,
+): LockIdentity | undefined {
   let fd: number;
   try {
     fd = io.openSync(path, CREATE, 0o600);
   } catch (error) {
-    if (hasCode(error, "EEXIST")) throw lockError(io, path);
+    if (hasCode(error, "EEXIST")) return undefined;
     throw error;
   }
+  let identity: LockIdentity | undefined;
   try {
     try {
-      writeLine(io, fd, Buffer.from(`${process.pid}\n`));
+      identity = io.fstatSync(fd, { bigint: true });
+      writeLine(io, fd, record());
     } finally {
       io.closeSync(fd);
     }
   } catch (error) {
     try {
-      io.unlinkSync(path);
-    } catch {
-      // An incomplete lock still blocks future writers.
+      if (identity) unlinkOwnLock(io, path, identity);
+    } catch (cleanupError) {
+      if (isGuard)
+        throw guardCleanupFailure(cleanupError, path, writeError(error));
     }
     throw error;
   }
+  return identity;
+}
+
+function acquireLock(
+  io: JsonlFs,
+  path: string,
+  options: LockOptions,
+): LockIdentity {
+  const probe = { ...defaultProbe, ...options.lockProbe };
+  const host = probe.hostname();
+  let owner: Buffer | undefined;
+  const record = () => (owner ??= lockRecord(host, probe));
+  let identity = tryCreateLock(io, path, record);
+  if (identity) return identity;
+
+  const before = inspectLock(io, path, (snapshot) => {
+    classifyLock(path, snapshot.data, host, probe);
+    return snapshot;
+  });
+  if (!before) {
+    identity = tryCreateLock(io, path, record);
+    if (!identity) {
+      inspectLock(io, path, ({ data }) =>
+        classifyLock(path, data, host, probe),
+      );
+      throw lockChanged(path);
+    }
+    return identity;
+  }
+
+  const guard = `${path}.reclaim`;
+  const guardIdentity = tryCreateLock(io, guard, record, true);
+  if (!guardIdentity) throw reclaimInProgress(path, guard);
+  let reclaimed: LockReclaimed | undefined;
+  let failure: JsonlFileError | undefined;
+  try {
+    reclaimed = inspectLock(io, path, (snapshot) => {
+      checkSnapshot(path, before, snapshot);
+      const info = classifyLock(path, snapshot.data, host, probe);
+      const current = io.lstatSync(path, {
+        bigint: true,
+        throwIfNoEntry: false,
+      });
+      if (!current) return undefined;
+      if (!sameLockVersion(snapshot.stat, current)) throw lockChanged(path);
+      io.unlinkSync(path);
+      return info;
+    });
+    identity = tryCreateLock(io, path, record);
+    if (!identity) {
+      inspectLock(io, path, ({ data }) =>
+        classifyLock(path, data, host, probe),
+      );
+      throw lockChanged(path);
+    }
+  } catch (error) {
+    failure = writeError(error);
+  } finally {
+    try {
+      unlinkOwnLock(io, guard, guardIdentity);
+    } catch (error) {
+      failure = guardCleanupFailure(error, guard, failure);
+    }
+  }
+  if (failure) {
+    if (identity) {
+      try {
+        unlinkOwnLock(io, path, identity);
+      } catch {
+        // Preserve the acquisition failure.
+      }
+    }
+    throw failure;
+  }
+  if (!identity) throw lockChanged(path);
+  if (reclaimed) reportReclaim(options, reclaimed);
+  return identity;
 }
 
 function encodeRecord(record: object): Buffer {
@@ -206,6 +620,7 @@ export class JsonlWriter {
   readonly #io: JsonlFs;
   readonly #dir: string;
   readonly #lockPath: string;
+  #lockIdentity: LockIdentity | undefined;
   readonly #maxBytes: number;
   readonly #now: () => Date;
   #active: ActiveFile | undefined;
@@ -222,7 +637,7 @@ export class JsonlWriter {
     }
     try {
       checkDirectories(this.#io, this.#dir, true);
-      acquireLock(this.#io, this.#lockPath);
+      this.#lockIdentity = acquireLock(this.#io, this.#lockPath, options);
     } catch (error) {
       throw writeError(error);
     }
@@ -266,18 +681,26 @@ export class JsonlWriter {
     }
   }
 
-  close(): void {
+  close({ deferLockRelease = false } = {}): void {
     if (this.#closed) return;
     this.#closed = true;
     try {
       try {
         this.#finishActive();
       } finally {
-        this.#io.unlinkSync(this.#lockPath);
+        if (!deferLockRelease) this.releaseLock();
       }
     } catch (error) {
       throw writeError(error);
     }
+  }
+
+  /** Release a closed writer's lock after its caller commits a checkpoint. */
+  releaseLock(): void {
+    if (!this.#closed) throw new JsonlFileError("write-failed");
+    if (!this.#lockIdentity) return;
+    unlinkOwnLock(this.#io, this.#lockPath, this.#lockIdentity);
+    this.#lockIdentity = undefined;
   }
 
   #openActive(date: string): ActiveFile {
@@ -309,7 +732,9 @@ type AsyncJsonlFs = Pick<
   "lstat" | "mkdir" | "open" | "readdir" | "rename" | "unlink"
 >;
 
-export type TelemetryJsonlOptions = {
+export type TelemetryJsonlOptions = LockOptions & {
+  readonly lockRetryMs?: number;
+  readonly monotonicNow?: () => number;
   readonly maxBytes?: number;
   readonly now?: () => Date;
   readonly fs?: AsyncJsonlFs;
@@ -346,21 +771,175 @@ async function makeSafeDirectory(io: AsyncJsonlFs, dir: string) {
   }
 }
 
-async function asyncLockError(io: AsyncJsonlFs, path: string) {
+async function lockStat(io: AsyncJsonlFs, path: string) {
   try {
-    const handle = await io.open(path, READ);
+    return await io.lstat(path, { bigint: true });
+  } catch (error) {
+    if (!hasCode(error, "ENOENT")) throw error;
+    return undefined;
+  }
+}
+
+async function unlinkOwnAsyncLock(
+  io: AsyncJsonlFs,
+  path: string,
+  identity: LockIdentity,
+) {
+  const current = await lockStat(io, path);
+  // A replacement belongs to someone else. Leave it in place.
+  if (!current || !sameInode(identity, current)) return;
+  try {
+    await io.unlink(path);
+  } catch (error) {
+    if (!hasCode(error, "ENOENT")) throw error;
+  }
+}
+
+async function inspectAsyncLock<T>(
+  io: AsyncJsonlFs,
+  path: string,
+  inspect: (snapshot: LockSnapshot) => T | Promise<T>,
+): Promise<T | undefined> {
+  let handle: asyncFs.FileHandle;
+  try {
+    handle = await io.open(path, READ);
+  } catch (error) {
+    if (hasCode(error, "ENOENT")) return undefined;
+    throw invalidLock(path);
+  }
+  try {
+    const buffer = Buffer.alloc(LOCK_BYTES + 1);
+    let stat: fs.BigIntStats;
+    let length: number;
     try {
-      if (!(await handle.stat()).isFile())
-        return new JsonlFileError("writer-locked");
-      const data = Buffer.alloc(16);
-      const { bytesRead } = await handle.read(data, 0, data.length, 0);
-      return describeLock(data.toString("utf8", 0, bytesRead));
+      stat = await handle.stat({ bigint: true });
+      if (!stat.isFile() || stat.size > LOCK_BYTES) throw invalidLock(path);
+      ({ bytesRead: length } = await handle.read(buffer, 0, buffer.length, 0));
+    } catch {
+      throw invalidLock(path);
+    }
+    return await inspect(lockSnapshot(path, stat, buffer.subarray(0, length)));
+  } finally {
+    await handle.close();
+  }
+}
+
+async function tryCreateAsyncLock(
+  io: AsyncJsonlFs,
+  path: string,
+  record: () => Buffer,
+  isGuard = false,
+): Promise<LockIdentity | undefined> {
+  let handle: asyncFs.FileHandle;
+  try {
+    handle = await io.open(path, CREATE, 0o600);
+  } catch (error) {
+    if (hasCode(error, "EEXIST")) return undefined;
+    throw error;
+  }
+  let identity: LockIdentity | undefined;
+  try {
+    try {
+      identity = await handle.stat({ bigint: true });
+      await handle.writeFile(record());
     } finally {
       await handle.close();
     }
-  } catch {
-    return new JsonlFileError("writer-locked");
+  } catch (error) {
+    try {
+      if (identity) await unlinkOwnAsyncLock(io, path, identity);
+    } catch (cleanupError) {
+      if (isGuard)
+        throw guardCleanupFailure(cleanupError, path, writeError(error));
+    }
+    throw error;
   }
+  return identity;
+}
+
+async function acquireAsyncLock(
+  io: AsyncJsonlFs,
+  path: string,
+  options: LockOptions,
+  onLiveLock: (error: JsonlFileError, stat: fs.BigIntStats) => Promise<void>,
+): Promise<LockIdentity> {
+  const probe = { ...defaultProbe, ...options.lockProbe };
+  const host = probe.hostname();
+  let owner: Buffer | undefined;
+  const record = () => (owner ??= lockRecord(host, probe));
+  let identity = await tryCreateAsyncLock(io, path, record);
+  if (identity) return identity;
+
+  async function classify(snapshot: LockSnapshot) {
+    try {
+      return classifyLock(path, snapshot.data, host, probe);
+    } catch (error) {
+      if (
+        error instanceof JsonlFileError &&
+        error.code === "writer-locked" &&
+        (error.reason === "owner-running" || error.reason === "start-unknown")
+      ) {
+        await onLiveLock(error, snapshot.stat);
+      }
+      throw error;
+    }
+  }
+
+  const before = await inspectAsyncLock(io, path, async (snapshot) => {
+    await classify(snapshot);
+    return snapshot;
+  });
+  if (!before) {
+    identity = await tryCreateAsyncLock(io, path, record);
+    if (!identity) {
+      await inspectAsyncLock(io, path, classify);
+      throw lockChanged(path);
+    }
+    return identity;
+  }
+
+  const guard = `${path}.reclaim`;
+  const guardIdentity = await tryCreateAsyncLock(io, guard, record, true);
+  if (!guardIdentity) throw reclaimInProgress(path, guard);
+  let reclaimed: LockReclaimed | undefined;
+  let failure: JsonlFileError | undefined;
+  try {
+    reclaimed = await inspectAsyncLock(io, path, async (snapshot) => {
+      checkSnapshot(path, before, snapshot);
+      const info = await classify(snapshot);
+      const current = await lockStat(io, path);
+      if (!current) return undefined;
+      if (!sameLockVersion(snapshot.stat, current)) throw lockChanged(path);
+      await io.unlink(path);
+      return info;
+    });
+    identity = await tryCreateAsyncLock(io, path, record);
+    if (!identity) {
+      await inspectAsyncLock(io, path, classify);
+      throw lockChanged(path);
+    }
+  } catch (error) {
+    failure = writeError(error);
+  } finally {
+    try {
+      await unlinkOwnAsyncLock(io, guard, guardIdentity);
+    } catch (error) {
+      failure = guardCleanupFailure(error, guard, failure);
+    }
+  }
+  if (failure) {
+    if (identity) {
+      try {
+        await unlinkOwnAsyncLock(io, path, identity);
+      } catch {
+        // Preserve the acquisition failure.
+      }
+    }
+    throw failure;
+  }
+  if (!identity) throw lockChanged(path);
+  if (reclaimed) reportReclaim(options, reclaimed);
+  return identity;
 }
 
 /** Calls must be serialized. The root lock covers the shared signal budget. */
@@ -371,6 +950,12 @@ export class TelemetryJsonlDirectory {
   readonly #maxTotalBytes: number;
   readonly #maxBytes: number;
   readonly #now: () => Date;
+  readonly #lockOptions: LockOptions;
+  readonly #lockRetryMs: number;
+  readonly #monotonicNow: () => number;
+  #lockIdentity: LockIdentity | undefined;
+  #liveLock:
+    { error: JsonlFileError; stat: fs.BigIntStats; at: number } | undefined;
   readonly #openSignals = new Set<TelemetrySignal>();
   readonly #active = new Map<TelemetrySignal, AsyncActiveFile>();
   #totalBytes = 0;
@@ -381,6 +966,9 @@ export class TelemetryJsonlDirectory {
     options: TelemetryJsonlOptions = {},
   ) {
     this.#io = options.fs ?? asyncFs;
+    this.#lockOptions = options;
+    this.#lockRetryMs = options.lockRetryMs ?? 5000;
+    this.#monotonicNow = options.monotonicNow ?? (() => performance.now());
     this.#dir = resolve(dir);
     this.#lock = join(this.#dir, "writer.lock");
     this.#maxTotalBytes = maxTotalBytes;
@@ -397,19 +985,25 @@ export class TelemetryJsonlDirectory {
   async #acquireBudget() {
     const io = this.#io;
     await makeSafeDirectory(io, this.#dir);
-    let lock: asyncFs.FileHandle;
-    try {
-      lock = await io.open(this.#lock, CREATE, 0o600);
-    } catch (error) {
-      if (hasCode(error, "EEXIST")) throw await asyncLockError(io, this.#lock);
-      throw error;
+    await this.#releaseLock();
+    const cached = this.#liveLock;
+    if (cached && this.#monotonicNow() - cached.at < this.#lockRetryMs) {
+      const stat = await lockStat(io, this.#lock);
+      if (stat && sameLockVersion(cached.stat, stat)) throw cached.error;
     }
+    this.#liveLock = undefined;
+    this.#lockIdentity = await acquireAsyncLock(
+      io,
+      this.#lock,
+      this.#lockOptions,
+      async (error, read) => {
+        // Associate this error only with the version that was actually probed.
+        const stat = await lockStat(io, this.#lock).catch(() => undefined);
+        if (stat && sameLockVersion(stat, read))
+          this.#liveLock = { error, stat, at: this.#monotonicNow() };
+      },
+    );
     try {
-      try {
-        await lock.writeFile(`${process.pid}\n`);
-      } finally {
-        await lock.close();
-      }
       this.#totalBytes = 0;
       for (const signal of telemetrySignals) {
         const dir = join(this.#dir, signal);
@@ -422,9 +1016,15 @@ export class TelemetryJsonlDirectory {
         }
       }
     } catch (error) {
-      await io.unlink(this.#lock);
+      await this.#releaseLock().catch(() => {});
       throw error;
     }
+  }
+
+  async #releaseLock(): Promise<void> {
+    if (!this.#lockIdentity) return;
+    await unlinkOwnAsyncLock(this.#io, this.#lock, this.#lockIdentity);
+    this.#lockIdentity = undefined;
   }
 
   async write(signal: TelemetrySignal, record: object): Promise<void> {
@@ -478,12 +1078,12 @@ export class TelemetryJsonlDirectory {
   }
 
   async close(signal: TelemetrySignal): Promise<void> {
-    if (!this.#openSignals.delete(signal)) return;
+    const wasOpen = this.#openSignals.delete(signal);
     try {
       try {
-        await this.#finish(signal);
+        if (wasOpen) await this.#finish(signal);
       } finally {
-        if (!this.#openSignals.size) await this.#io.unlink(this.#lock);
+        if (!this.#openSignals.size) await this.#releaseLock();
       }
     } catch (error) {
       throw writeError(error);

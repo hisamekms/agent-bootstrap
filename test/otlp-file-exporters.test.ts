@@ -373,3 +373,84 @@ test("bounds the queue while a write stalls and flushes accepted exports on shut
   }
   assert.equal(readLines(root, "logs").length, MAX_PENDING_EXPORTS);
 });
+
+test("reports a blocked lock once across signals and reports automatic reclaim", async () => {
+  using temp = fs.mkdtempDisposableSync(
+    join(fs.realpathSync(tmpdir()), "otlp-files-"),
+  );
+  const root = temp.path;
+  const dir = join(root, "telemetry");
+  const lockPath = join(dir, "writer.lock");
+  const pid = 12345;
+  const host = "exporter-test";
+  const diagnostics: string[] = [];
+  let elapsed = 0;
+  fs.mkdirSync(dir);
+  fs.writeFileSync(lockPath, `${pid}\n`);
+  const exporters = createOtlpFileExporters(root, {
+    monotonicNow: () => elapsed,
+    writeDiagnostic: (line) => diagnostics.push(line),
+    writerOptions: {
+      now,
+      lockProbe: {
+        hostname: () => host,
+        pidNamespace: () => undefined,
+        processStart: () => "started",
+        pidAlive: () => false,
+      },
+    },
+  });
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await exportOnce(exporters.traces, [], ExportResultCode.FAILED);
+      await exportOnce(
+        exporters.metrics,
+        { resource, scopeMetrics: [] },
+        ExportResultCode.FAILED,
+      );
+      await exportOnce(exporters.logs, [], ExportResultCode.FAILED);
+      elapsed += 60_000;
+    }
+    assert.equal(exporters.dropped, 6);
+    const dropped = `obs.telemetry.dropped kind=stale-lock reason=legacy-format lock=${lockPath} pid=${pid} — Confirm no other process writes to ${dir}, then remove ${lockPath}.\n`;
+    assert.deepEqual(diagnostics, [dropped]);
+
+    fs.writeFileSync(
+      lockPath,
+      `${JSON.stringify({
+        format: "agent-bootstrap.jsonl-writer-lock",
+        version: 1,
+        pid,
+        host,
+      })}\n`,
+    );
+    await exportOnce(exporters.logs, [], ExportResultCode.SUCCESS);
+    await exporters.logs.shutdown();
+    fs.writeFileSync(lockPath, `${pid}\n`);
+    await exportOnce(exporters.traces, [], ExportResultCode.FAILED);
+    await exportOnce(
+      exporters.metrics,
+      { resource, scopeMetrics: [] },
+      ExportResultCode.FAILED,
+    );
+    assert.equal(exporters.dropped, 8);
+    assert.deepEqual(diagnostics, [
+      dropped,
+      `obs.telemetry.lock-reclaimed path=${lockPath} pid=${pid} reason=pid-exited\n`,
+      dropped,
+    ]);
+
+    fs.truncateSync(lockPath, 0);
+    await exportOnce(exporters.traces, [], ExportResultCode.FAILED);
+    assert.equal(
+      diagnostics.at(-1),
+      `obs.telemetry.dropped kind=writer-locked reason=incomplete lock=${lockPath} — Another writer is starting; a later export will retry. If this persists, confirm no writer is active and remove ${lockPath}.\n`,
+    );
+  } finally {
+    await Promise.all([
+      exporters.traces.shutdown(),
+      exporters.metrics.shutdown(),
+      exporters.logs.shutdown(),
+    ]);
+  }
+});

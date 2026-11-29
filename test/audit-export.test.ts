@@ -370,16 +370,17 @@ test("after a crash, replays the partial and deduplicates a file published befor
   const interrupted = fs.readFileSync(partialPath);
   assert.deepEqual(files(dir), ["2026-11-23-0001.jsonl"]);
   assert.deepEqual(JSON.parse(fs.readFileSync(state, "utf8")).watermark, {});
-  assert.throws(
-    () => exportAudit(db, obs, { now }),
-    (error) =>
-      error instanceof JsonlFileError &&
-      error.code === "stale-lock" &&
-      error.pid === child.pid,
-  );
-  fs.unlinkSync(join(dir, "writer.lock"));
-
-  exportAudit(db, obs, { now });
+  const lockPath = join(dir, "writer.lock");
+  const reclaimed: { reason: string }[] = [];
+  exportAudit(db, obs, {
+    now,
+    onLockReclaimed: (info) => reclaimed.push(info),
+  });
+  assert.equal(reclaimed.length, 1);
+  const reason = reclaimed[0]?.reason;
+  assert.ok(reason === "pid-exited" || reason === "pid-reused");
+  assert.deepEqual(reclaimed, [{ lockPath, pid: child.pid, reason }]);
+  assert.equal(fs.existsSync(lockPath), false);
   assert.deepEqual(fs.readFileSync(partialPath), interrupted);
   assert.deepEqual(
     lines(dir).map((record) => record.auditId),
@@ -444,6 +445,32 @@ test("reports checkpoint ENOSPC while holding the lock and resumes without dupli
   assert.equal(lines(dir).length, 2);
   exportAudit(db, obs, { now });
   assert.equal(lines(dir).length, 2);
+  assert.deepEqual(JSON.parse(fs.readFileSync(state, "utf8")).watermark, {
+    audit_events: 2,
+  });
+});
+
+test("audit export leaves a replacement writer lock installed during checkpoint publication", (t) => {
+  const { db, obs, dir, audit, state } = fixture(t);
+  audit.append(start);
+  exportAudit(db, obs, { now });
+  audit.append({ ...start, kind: "invocation.finished", outcome: "ok" });
+  const lockPath = join(dir, "writer.lock");
+  const replacement = join(dir, "replacement");
+  exportAudit(db, obs, {
+    now,
+    fs: {
+      ...fs,
+      renameSync(from, to) {
+        if (to === state) {
+          fs.writeFileSync(replacement, "replacement\n");
+          fs.renameSync(replacement, lockPath);
+        }
+        fs.renameSync(from, to);
+      },
+    },
+  });
+  assert.equal(fs.readFileSync(lockPath, "utf8"), "replacement\n");
   assert.deepEqual(JSON.parse(fs.readFileSync(state, "utf8")).watermark, {
     audit_events: 2,
   });
