@@ -74,12 +74,19 @@ audit, or model token and cost accounting.
   about two sampling intervals. Exit codes are guest-reported. Signals are
   unavailable, guest OOM is invisible to the host, and lifetime expiry is
   inferred from the host deadline.
-- A host crash or write failure can leave `.partial` files. The DuckDB
-  views exclude each such file in full and report it in `input_issues`. A
-  stale `writer.lock` requires manual removal after confirming the writer
-  has stopped. Until then, that signal's telemetry is silently dropped
-  from the run's perspective, with only the drop counter and rate-limited
-  diagnostics as visibility.
+- A host crash or write failure can leave `.partial` files. Reclaim leaves
+  them in place, and DuckDB excludes them and reports them in `input_issues`.
+  The v1 JSON `writer.lock` records the PID, hostname, and available PID
+  namespace and UTC process start token. Reclaim requires matching hostname
+  and PID namespace, and either an exited PID or a start token that proves
+  PID reuse. Never share an observability directory between machines with
+  the same hostname. Without a start token, only PID exit can establish that
+  the process is gone. An exclusive `writer.lock.reclaim` guard serializes
+  reclaimers. Legacy, ambiguous, malformed, or mismatched locks (including
+  after a hostname change) and abandoned guards require manual review.
+  Removing `writer.lock` while a writer is starting is unsafe. Telemetry
+  retries the live-owner probe at most once every 5 seconds for an unchanged
+  lock and reports each distinct blocking state once until a write succeeds.
 - JSONL rejects records containing escaped line breaks (`\n` or `\r`).
   The telemetry batch containing the record is dropped. Audit export stops
   at the offending row and leaves the SQLite audit intact.

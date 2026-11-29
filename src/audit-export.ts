@@ -518,21 +518,8 @@ function* auditExportRecords(
   const audit = new SqliteAudit(database, { readonly: true });
   try {
     const dir = join(resolve(obsDir), "audit");
-    const lock = join(dir, "writer.lock");
     const io = options.fs ?? fs;
-    let ownsLock = false;
-    const writer = new JsonlWriter(dir, {
-      ...options,
-      fs: {
-        ...io,
-        unlinkSync(path) {
-          // Keep OBS-09a's exclusive lock until the checkpoint is durable.
-          // During construction the writer still owns its own error cleanup.
-          if (!ownsLock || path !== lock) io.unlinkSync(path);
-        },
-      },
-    });
-    ownsLock = true;
+    const writer = new JsonlWriter(dir, options);
     try {
       const path = join(dir, "export-state.json");
       let state = loadState(path, source);
@@ -581,7 +568,8 @@ function* auditExportRecords(
         if (pending.length >= 256) yield* publish();
       }
       yield* publish();
-      writer.close();
+      // Keep the exclusive lock until the checkpoint is durable.
+      writer.close({ deferLockRelease: true });
       const files = { ...state.files };
       for (const name of finalizedFiles(dir, state.files)) {
         const [, day, index] = finalFilePattern.exec(name)!;
@@ -591,9 +579,9 @@ function* auditExportRecords(
       saveState(io, dir, path, { source, watermark, files });
     } finally {
       try {
-        writer.close();
+        writer.close({ deferLockRelease: true });
       } finally {
-        io.unlinkSync(lock);
+        writer.releaseLock();
       }
     }
   } catch (error) {
@@ -614,9 +602,23 @@ if (import.meta.main) {
     try {
       exportAudit(filename, obsDir);
     } catch (error) {
-      if (error instanceof JsonlFileError && error.code === "stale-lock") {
+      if (error instanceof JsonlFileError && error.guardPath) {
         console.error(
-          `${error.message}. Verify the exporter is stopped, remove audit/writer.lock, and retry.`,
+          `${error.message}. If no process is reclaiming the lock, remove ${error.guardPath} and retry.`,
+        );
+      } else if (
+        error instanceof JsonlFileError &&
+        (error.code === "stale-lock" || error.code === "invalid-lock")
+      ) {
+        console.error(
+          `${error.message}. Verify that no exporter is using this directory, inspect and remove ${error.lockPath}, then retry.`,
+        );
+      } else if (
+        error instanceof JsonlFileError &&
+        error.reason === "incomplete"
+      ) {
+        console.error(
+          `${error.message}. Another writer is starting. Retry later. If this persists, confirm no writer is active and remove ${error.lockPath}.`,
         );
       } else {
         console.error(
