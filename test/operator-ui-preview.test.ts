@@ -8,6 +8,7 @@ import type { PanelAnswer } from "../src/local-orchestrator/proposal-answer.ts";
 import {
   isProposal,
   pendingDecisions,
+  validReviewFindings,
   type Push,
 } from "../src/operator-ui/web/protocol.ts";
 
@@ -161,7 +162,7 @@ test("preview fixtures cover Workplace panes and keep answers in memory", () => 
     slowRuns[0]?.slow,
   );
   assert.equal(detailed.slowCount, 1);
-  assert.equal(activity.yourTurn, 15);
+  assert.equal(activity.yourTurn, 16);
   const exportable = methods["goal.get"]({ id: "G5" });
   assert.equal(exportable.turn.reason.kind, "exportable");
   assert.ok(exportable.exportPreview);
@@ -285,6 +286,50 @@ test("preview fixtures cover Workplace panes and keep answers in memory", () => 
       ({ taskId }) => taskId !== overrideTaskId,
     ),
   );
+});
+
+test("preview shows matching review findings until the failed task is retried", () => {
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const goal = methods["goal.get"]({ id: "G26" });
+  const next = goal.nextAction;
+  assert.equal(next?.kind, "failed");
+  assert.equal(next.code, "review-concern");
+  assert.ok(next.task);
+  const { id, reviewFindings } = next.task;
+  assert.ok(reviewFindings && "text" in reviewFindings);
+  assert.equal(reviewFindings.masked, false);
+  assert.match(reviewFindings.text, /^1\. .*\n2\. `receiptId`/);
+  assert.ok(reviewFindings.text.split("\n").length > 8);
+  assert.ok(validReviewFindings("goal.get", goal));
+
+  const goals = methods["goal.list"]({});
+  assert.ok(goals.some(({ id }) => id === goal.id));
+  assert.doesNotMatch(JSON.stringify(goals), /"reviewFindings":/);
+  assert.ok(validReviewFindings("goal.list", goals));
+
+  const task = methods["task.get"]({ id });
+  assert.deepEqual(task.failure?.reviewFindings, reviewFindings);
+  assert.ok(validReviewFindings("task.get", task));
+  const problems = methods["problem.list"]({});
+  const problem = problems.find(({ taskId }) => taskId === id);
+  assert.ok(problem?.kind === "task-failed");
+  assert.deepEqual(problem.reviewFindings, reviewFindings);
+  assert.ok(validReviewFindings("problem.list", problems));
+
+  methods["task.retry"]({ id, expectedRetries: task.retries });
+  assert.equal(methods["task.get"]({ id }).failure, undefined);
+  assert.notEqual(
+    methods["goal.get"]({ id: goal.id }).nextAction?.kind,
+    "failed",
+  );
+  assert.ok(!methods["problem.list"]({}).some(({ taskId }) => taskId === id));
+  const resolved = methods["problem.list"]({ includeResolved: true }).find(
+    ({ taskId }) => taskId === id,
+  );
+  assert.ok(resolved && !Object.hasOwn(resolved, "reviewFindings"));
 });
 
 async function loopbackBlocked() {

@@ -1,7 +1,7 @@
 import type { RoleHarness } from "../actors.ts";
 import { parseClaudeCodeResult } from "../claude-code.ts";
 
-const rawAnswerLimit = 4096;
+export const rawAnswerLimit = 4096;
 
 export function rawReviewerAnswer(
   harness: RoleHarness,

@@ -57,7 +57,10 @@ import {
   operatorTaskList,
   readOperatorProblems,
   readOperatorTask,
+  readReviewFindings,
+  type ReviewFindings,
 } from "./operator-read.ts";
+import { withheldField } from "./proposal-screening.ts";
 import {
   answerFromPanel,
   answerManyFromPanel,
@@ -103,7 +106,19 @@ type GoalExportTarget = Pick<
 
 type RequestId = string | number;
 type ExportBlockReason = "branch-checked-out" | "non-fast-forward";
-type OperatorGoalDetail = NonNullable<ReturnType<typeof operatorGoal>> & {
+type OperatorGoal = NonNullable<ReturnType<typeof operatorGoal>>;
+type GoalNextAction = NonNullable<OperatorGoal["nextAction"]>;
+type FailedGoalAction = Extract<GoalNextAction, { kind: "failed" }>;
+type OperatorGoalDetail = Omit<OperatorGoal, "nextAction"> & {
+  nextAction?:
+    | Exclude<GoalNextAction, FailedGoalAction>
+    | (Omit<FailedGoalAction, "task"> & {
+        task:
+          | (NonNullable<FailedGoalAction["task"]> & {
+              reviewFindings?: ReviewFindings;
+            })
+          | null;
+      });
   head: string | null;
   headAvailable: boolean;
   exportPreview: {
@@ -134,6 +149,51 @@ type ErrorCode =
   | WorkplaceEnvironmentError["code"]
   | "stale-base";
 type Reply = { result: unknown } | { error: { code: ErrorCode } };
+
+function replyHasReviewFindingsText(result: unknown) {
+  return (
+    Array.isArray(result) &&
+    result.some(
+      (problem) =>
+        problem?.reviewFindings !== null &&
+        typeof problem?.reviewFindings === "object" &&
+        "text" in problem.reviewFindings,
+    )
+  );
+}
+
+function withholdReplyReviewFindings(method: string, result: unknown) {
+  const withhold = (slot?: { reviewFindings?: ReviewFindings }) => {
+    const findings = slot?.reviewFindings;
+    if (!slot || !findings || !("text" in findings)) return false;
+    slot.reviewFindings = withheldField;
+    return true;
+  };
+  switch (method) {
+    case "goal.get": {
+      const { nextAction } = result as OperatorGoalDetail;
+      return (
+        nextAction?.kind === "failed" && withhold(nextAction.task ?? undefined)
+      );
+    }
+    case "task.get":
+      return withhold(
+        (result as NonNullable<Awaited<ReturnType<typeof readOperatorTask>>>)
+          .failure,
+      );
+    case "problem.list": {
+      let changed = false;
+      for (const problem of result as Awaited<
+        ReturnType<typeof readOperatorProblems>
+      >) {
+        if (problem.kind === "task-failed" && withhold(problem)) changed = true;
+      }
+      return changed;
+    }
+    default:
+      return false;
+  }
+}
 type Client = {
   subscribedSnapshot?: Map<string, string>;
   activityRevision?: string;
@@ -216,15 +276,23 @@ export async function readOperatorGoal(
 ): Promise<OperatorGoalDetail | null> {
   const summary = operatorGoal(store, id);
   if (!summary) return null;
+  const { nextAction: next, ...detail } = summary;
+  const findings =
+    next?.kind === "failed" && next.code === "review-concern" && next.task
+      ? readReviewFindings(store, next.task.id, destination?.scan)
+      : undefined;
   const head = await readGoalBranchHead(stateDirectory, summary.id).then(
     (head) => ({ head, headAvailable: true }),
     () => ({ head: null, headAvailable: false }),
   );
-  const next = summary.nextAction;
-  const goal =
+  const reviewFindings = await findings;
+  const nextAction =
     !head.headAvailable && next && "discard" in next && next.discard
-      ? { ...summary, nextAction: { ...next, discard: false } }
-      : summary;
+      ? { ...next, discard: false }
+      : reviewFindings !== undefined && next?.kind === "failed" && next.task
+        ? { ...next, task: { ...next.task, reviewFindings } }
+        : next;
+  const goal = { ...detail, ...(nextAction && { nextAction }) };
   const baseUpdate =
     destination && goal.status === "active" && head.headAvailable
       ? await previewGoalBaseUpdate(
@@ -958,6 +1026,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
                     store,
                     stateDirectory,
                     includeResolved,
+                    scan,
                   ),
           };
         }
@@ -1167,15 +1236,34 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
                   const serialized = JSON.stringify(reply.result);
                   if (Buffer.byteLength(serialized) > maxPendingBytes - 1024)
                     reply = failure("read-failed");
-                  // Proposal text is screened field by field before escaping.
-                  else if (
-                    message.method === "goal.get" ||
-                    message.method === "task.get"
-                  )
-                    // Approved proposal text is also present in Goal and Task details.
-                    await (scan ?? builtInCredentialScanner)(serialized);
-                  else if (message.method !== "proposal.get")
-                    await scan?.(serialized);
+                  else if (message.method !== "proposal.get") {
+                    // Findings across different response fields can jointly match.
+                    // Problems keep their configured-scan behavior unless
+                    // the reply carries Reviewer findings text.
+                    const check =
+                      message.method === "goal.get" ||
+                      message.method === "task.get" ||
+                      (message.method === "problem.list" &&
+                        replyHasReviewFindingsText(reply.result))
+                        ? (scan ?? builtInCredentialScanner)
+                        : scan;
+                    try {
+                      await check?.(serialized);
+                    } catch (error) {
+                      // A match may span the findings and adjacent response fields.
+                      if (
+                        !withholdReplyReviewFindings(
+                          message.method,
+                          reply.result,
+                        )
+                      )
+                        throw error;
+                      // Without findings text, Problems keep the configured scan only.
+                      await (
+                        message.method === "problem.list" ? scan : check
+                      )?.(JSON.stringify(reply.result));
+                    }
+                  }
                 }
               } catch {
                 reply = failure("read-failed");

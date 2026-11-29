@@ -7084,6 +7084,21 @@ ${result.tail}`,
     });
   }
 
+  latestReviewConcernAnswer(taskId: string): string | undefined {
+    return this.#read(() => {
+      const row = this.#db
+        .query<{ answer: string | null }>(
+          `SELECT CASE WHEN actor = 'Reviewer'
+                    AND json_extract(result_json, '$.code') = 'review-concern'
+                    AND json_type(result_json, '$.rawAnswer') = 'text'
+                  THEN json_extract(result_json, '$.rawAnswer') END AS answer
+           FROM executions WHERE task_id = ? ORDER BY rowid DESC LIMIT 1`,
+        )
+        .get(this.#taskId(identifier(taskId)));
+      return row?.answer ?? undefined;
+    });
+  }
+
   recentTaskExecutions(taskId: string) {
     return this.#read(() =>
       this.#db

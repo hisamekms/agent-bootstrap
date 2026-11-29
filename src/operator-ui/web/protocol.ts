@@ -87,6 +87,7 @@ export type TaskDetail = NonNullable<
 export type VerificationRound = TaskDetail["verificationRounds"][number];
 export type ExecutorFailure = NonNullable<TaskDetail["executorFailure"]>;
 export type Problem = Awaited<ReturnType<typeof readOperatorProblems>>[number];
+export type { ReviewFindings } from "../../local-orchestrator/operator-read.ts";
 export type PanelInboxItem = ReturnType<typeof operatorInbox>[number];
 export type AnswerableProposal = Extract<
   PanelInboxItem,
@@ -471,6 +472,81 @@ export function validRetryOffers(method: keyof Methods, value: unknown) {
                 problem.canRetry === false &&
                 count(problem.expectedRetries),
               problem.expectedRetries,
+            ),
+        )
+      );
+    default:
+      return true;
+  }
+}
+
+function validReviewFindingsField(value: unknown, eligible: boolean) {
+  if (!record(value) || !Object.hasOwn(value, "reviewFindings")) return true;
+  if (!eligible) return false;
+  const findings = value.reviewFindings;
+  const maxBytes = 16 * 1024;
+  return (
+    findings === null ||
+    withheld(findings) ||
+    (record(findings) &&
+      keys(findings, ["text", "masked"]) &&
+      Object.hasOwn(findings, "text") &&
+      Object.hasOwn(findings, "masked") &&
+      typeof findings.masked === "boolean" &&
+      typeof findings.text === "string" &&
+      findings.text.length > 0 &&
+      findings.text.length <= maxBytes &&
+      new TextEncoder().encode(findings.text).byteLength <= maxBytes &&
+      multilineText(findings.text))
+  );
+}
+
+export function validReviewFindings(method: keyof Methods, value: unknown) {
+  switch (method) {
+    case "goal.list": {
+      if (!Array.isArray(value)) return false;
+      // List replies are JSON trees. Reject the field at any depth.
+      const pending: object[] = [value];
+      while (pending.length) {
+        const entry = pending.pop()!;
+        if (Object.hasOwn(entry, "reviewFindings")) return false;
+        for (const child of Object.values(entry))
+          if (child && typeof child === "object") pending.push(child);
+      }
+      return true;
+    }
+    case "goal.get": {
+      if (!record(value) || !validReviewFindingsField(value, false))
+        return false;
+      const next = value.nextAction;
+      return (
+        !record(next) ||
+        (validReviewFindingsField(next, false) &&
+          validReviewFindingsField(
+            next.task,
+            next.kind === "failed" && next.code === "review-concern",
+          ))
+      );
+    }
+    case "task.get":
+      return (
+        record(value) &&
+        validReviewFindingsField(value, false) &&
+        validReviewFindingsField(
+          value.failure,
+          record(value.failure) && value.failure.code === "review-concern",
+        )
+      );
+    case "problem.list":
+      return (
+        Array.isArray(value) &&
+        value.every(
+          (problem: unknown) =>
+            record(problem) &&
+            validReviewFindingsField(
+              problem,
+              problem.kind === "task-failed" &&
+                problem.code === "review-concern",
             ),
         )
       );
