@@ -110,7 +110,13 @@ async function openWebSocket(url: URL) {
   return {
     ws,
     closed: closed.promise,
-    authenticate: () => ws.send(JSON.stringify({ token: url.hash.slice(1) })),
+    async authenticate(allowHostChecks = false) {
+      ws.send(JSON.stringify({ token: url.hash.slice(1) }));
+      assert.deepEqual(await this.next(), {
+        method: "bridge.ready",
+        params: { allowHostChecks },
+      });
+    },
     async next() {
       if (!messages.length && ws.readyState === WebSocket.OPEN)
         await new Promise<void>((resolve) => {
@@ -300,7 +306,7 @@ test(
       const bridge = startDevBridge({ api, assets: new Map() });
       try {
         const client = await openWebSocket(new URL(bridge.url));
-        client.authenticate();
+        await client.authenticate();
         for (const method of ["gate.answer", "policy.set"]) {
           client.ws.send(JSON.stringify({ id: method, method, params: {} }));
           assert.deepEqual(await client.next(), {
@@ -322,7 +328,7 @@ test(
         client.ws.send(JSON.stringify(hostApproval));
         assert.deepEqual(await client.next(), {
           id: hostApproval.id,
-          error: { code: "approval-forbidden" },
+          error: { code: "bridge-host-checks-disabled" },
         });
         const flags = parseWorkplaceArgs([
           "--target",
@@ -337,7 +343,7 @@ test(
         });
         try {
           const operator = await openWebSocket(new URL(enabled.url));
-          operator.authenticate();
+          await operator.authenticate(true);
           operator.ws.send(JSON.stringify(hostApproval));
           assert.deepEqual(await operator.next(), {
             id: hostApproval.id,
@@ -406,7 +412,7 @@ test(
       try {
         const url = new URL(bridge.url);
         const client = await openWebSocket(url);
-        client.authenticate();
+        await client.authenticate();
         let id = 0;
         async function call(method: string, params: object = {}) {
           client.ws.send(JSON.stringify({ id: ++id, method, params }));
@@ -441,7 +447,7 @@ test(
         assert.equal(await client.closed, 1008);
 
         const reconnect = await openWebSocket(url);
-        reconnect.authenticate();
+        await reconnect.authenticate();
         reconnect.ws.send(
           JSON.stringify({ id: 1, method: "status", params: {} }),
         );

@@ -11,17 +11,14 @@ import { test } from "node:test";
 import { projectStateDirectory } from "../src/config/layers.ts";
 import { addProject } from "../src/config/projects.ts";
 import { createCredentialScanner } from "../src/local-orchestrator/credential-scan.ts";
-import { projectInbox } from "../src/local-orchestrator/inbox.ts";
+import { inboxLimit, projectInbox } from "../src/local-orchestrator/inbox.ts";
 import { LocalGitIntegration } from "../src/git-integration.ts";
 import {
-  groupProblems,
-  pendingDecisions,
-} from "../src/local-orchestrator/operator-attention.ts";
-import {
   operatorActivity,
-  operatorProblems,
+  operatorGoalList,
   operatorProposal,
 } from "../src/local-orchestrator/operator-read.ts";
+import { goalListGroup } from "../src/local-orchestrator/operator-attention.ts";
 import { goalBranch } from "../src/local-orchestrator/model.ts";
 import { OrchestratorStore } from "../src/local-orchestrator/store.ts";
 import { prepareTargetDirectory } from "../src/local-orchestrator/target.ts";
@@ -78,19 +75,16 @@ test("inbox projects gates, failure, retry, budget, integration, and completion"
   const { store } = state;
   const target = "/example/it's a target";
   const pending = store.proposeGoal(inboxGoal, operator);
-  const read = (includeResolved = false) => {
-    const source = { store, target };
-    const inbox = projectInbox(source, { includeResolved });
-    if (!includeResolved) {
-      assert.equal(
-        operatorActivity(source).yourTurn,
-        pendingDecisions(inbox).length +
-          groupProblems(operatorProblems(store)).length,
-      );
-    }
-    return inbox;
-  };
+  const source = { store, target };
+  const read = (includeResolved = false) =>
+    projectInbox(source, { includeResolved });
+  const assertTurnCount = (expected: number) =>
+    assert.equal(operatorActivity(source).yourTurn, expected);
+  const humanGoals = () =>
+    operatorGoalList(store).filter((goal) => goalListGroup(goal) === "human")
+      .length;
   const [gate] = read();
+  assertTurnCount(1);
   assert.partialDeepStrictEqual(gate, {
     id: `goal-registration:${pending.id}`,
     state: "open",
@@ -110,6 +104,7 @@ test("inbox projects gates, failure, retry, budget, integration, and completion"
   const { goalId } = answer(store, pending);
   assert.ok(goalId);
   assert.equal(read().length, 0);
+  assertTurnCount(0);
   assert.equal(read(true)[0]?.state, "resolved");
   assert.equal(read(true)[0]?.id, gate!.id);
 
@@ -134,6 +129,7 @@ test("inbox projects gates, failure, retry, budget, integration, and completion"
     { path: "private/rejected", symlink: false },
   ]);
   const [failed] = read();
+  assertTurnCount(1);
   assert.equal(failed?.kind, "task-failed");
   assert.match(failed!.title, /path-violation, 1 rejected paths recorded/);
   assert.doesNotMatch(JSON.stringify(failed), /private\/rejected/);
@@ -143,6 +139,7 @@ test("inbox projects gates, failure, retry, budget, integration, and completion"
     "resolved",
   );
   store.retryTask(taskId, 0);
+  assertTurnCount(0);
   assert.equal(read()[0]?.id, failed?.id);
   assert.match(read()[0]!.next, / show /);
   assert.ok(store.claimTask(taskId));
@@ -224,6 +221,10 @@ test("inbox projects gates, failure, retry, budget, integration, and completion"
     review.id,
     { changedFiles: 1, changedLines: 1 },
   );
+  const standalone = store.proposeGoal(inboxGoal, operator);
+  assert.equal(humanGoals(), 1);
+  assertTurnCount(humanGoals() + 1);
+  answer(store, standalone, "reject");
   assert.throws(
     () => store.finishExecution(review.id, "succeeded", { review: "revise" }),
     /invalid-transition/,
@@ -333,6 +334,7 @@ test("inbox projects gates, failure, retry, budget, integration, and completion"
   const { approvalId } = store.approvedIntegration(integration.id);
   store.beginIntegration(integration.id, integration.digest, approvalId);
   store.finishIntegration(integration.id, "completed", "ok");
+  assertTurnCount(humanGoals());
   assert.equal(
     read().find(({ kind }) => kind === "task-succeeded")?.subject.taskId,
     taskId,
@@ -388,8 +390,18 @@ test("inbox projects gates, failure, retry, budget, integration, and completion"
     "task-succeeded",
   ]);
   assert.ok(open.some(({ subject }) => subject.proposalId === pendingTask.id));
+  const remaining = store.proposeGoal(inboxGoal, operator);
+  assert.equal(humanGoals(), 1);
+  assertTurnCount(humanGoals() + 1);
   await store.discardGoal(goalId, null, async () => {});
-  assert.deepEqual(read(), []);
+  assert.deepEqual(
+    read().map(({ subject }) => subject.proposalId),
+    [remaining.id],
+  );
+  assert.equal(humanGoals(), 0);
+  assertTurnCount(humanGoals() + 1);
+  answer(store, remaining, "reject");
+  assertTurnCount(0);
   const history = read(true);
   for (const { id } of open)
     assert.equal(history.find((item) => item.id === id)?.state, "resolved");
@@ -397,6 +409,34 @@ test("inbox projects gates, failure, retry, budget, integration, and completion"
     history.find(({ subject }) => subject.proposalId === pendingTask.id)!.title,
     /closed$/,
   );
+});
+
+test("activity counts decisions for Goals beyond the Goal list limit", () => {
+  using state = orchestratorFixture("inbox-goal-limit-");
+  const { store } = state;
+  const source = { store, target: "/repo" };
+  for (let i = 0; i < inboxLimit; i++)
+    answer(store, store.proposeGoal(inboxGoal, operator));
+  const { goalId } = answer(store, store.proposeGoal(inboxGoal, operator));
+  assert.ok(goalId);
+  store.setProjectDefaults(
+    { "goal-registration": "agent", "task-registration": "agent" },
+    operator,
+  );
+  const goalProposal = store.proposeGoal(inboxGoal, operator);
+  const delegated = store.proposeTask({ ...taskContent, goalId }, operator);
+  const human = store.proposeTask(
+    { ...taskContent, goalId, paths: ["outside/a.ts"] },
+    operator,
+  );
+  const goals = operatorGoalList(store);
+  assert.equal(goals.length, inboxLimit);
+  assert.ok(goals.every((goal) => goal.id !== goalId));
+  assert.deepEqual(
+    new Set(projectInbox(source).map(({ subject }) => subject.proposalId)),
+    new Set([goalProposal.id, delegated.id, human.id]),
+  );
+  assert.equal(operatorActivity(source).yourTurn, 1);
 });
 
 test("inbox bounds its history and keeps the secret check ID through a pass", () => {

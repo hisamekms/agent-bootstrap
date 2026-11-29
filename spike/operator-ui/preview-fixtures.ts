@@ -7,6 +7,7 @@ import { contentDigest } from "../../src/local-orchestrator/model.ts";
 import { hostCheckExposure } from "../../src/local-orchestrator/host-checks.ts";
 import { parsePanelAnswer } from "../../src/local-orchestrator/proposal-answer.ts";
 import { credentialMaskMarker } from "../../src/local-orchestrator/proposal-screening.ts";
+import { MAX_TASK_RETRIES } from "../../src/local-orchestrator/store.ts";
 import { remoteGoalBranch } from "../../src/publish/journal.ts";
 import {
   autoMergeMethods,
@@ -19,7 +20,7 @@ import {
   goalPrConfirmation,
 } from "../../src/publish/protocol.ts";
 import {
-  groupProblems,
+  countYourTurn,
   pendingDecisions,
   type ActivityRow,
   type AgentDecision,
@@ -510,6 +511,22 @@ export function createPreviewMethods(
     owner: "ai",
     reason: { kind: "running", actor: "Executor", taskRef: "G9-1" },
   });
+  const blockedDecomposition = goal("G24", "精算の通知を追加する", {
+    owner: "human",
+    reason: { kind: "retry-decomposition" },
+  });
+  blockedDecomposition.decomposition = {
+    executionId: null,
+    blockedReason: "enqueue-failed",
+    status: null,
+    retryable: true,
+  };
+  const pendingDecomposition = {
+    executionId: null,
+    blockedReason: null,
+    status: null,
+    retryable: false,
+  };
   const goals = [
     main,
     active,
@@ -690,9 +707,48 @@ export function createPreviewMethods(
         ...pr(19),
       },
     ),
+    publishGoal(
+      "G19",
+      "利用明細の見出しを整える",
+      {
+        owner: "stopped",
+        reason: { kind: "publish-failed", code: "publish-invalid-title" },
+      },
+      { state: "failed", failure: "publish-invalid-title" },
+    ),
+    publishGoal(
+      "G20",
+      "領収書の検索インデックスを更新する",
+      {
+        owner: "stopped",
+        reason: {
+          kind: "pr-open",
+          prNumber: 20,
+          checks: "pending",
+          autoMerge: "off",
+        },
+      },
+      { state: "pr-open", checks: "pending", ...pr(20) },
+    ),
+    goal("G21", "経費の出力結果を確認する", {
+      owner: "idle",
+      reason: { kind: "idle" },
+    }),
+    goal("G22", "支払いの取り込み設定を整理する", {
+      owner: "stopped",
+      reason: { kind: "cancelled" },
+    }),
+    goal("G23", "旧形式の書き出しを更新する", {
+      owner: "stopped",
+      reason: { kind: "cancelled" },
+    }),
+    blockedDecomposition,
   ];
+  const idleWithTask = goals.find(({ ref }) => ref === "G21")!;
+  const cancelledWithTask = goals.find(({ ref }) => ref === "G23")!;
+  goals.find(({ ref }) => ref === "G20")!.prActions = {};
   const disarmFailed = goals.find(({ ref }) => ref === "G14")!;
-  const hostCheckGoal = goal("G19", "ローカルの実行環境を確認する", {
+  const hostCheckGoal = goal("G25", "ローカルの実行環境を確認する", {
     owner: "human",
     reason: { kind: "approvals", count: 2 },
   });
@@ -754,6 +810,8 @@ export function createPreviewMethods(
     task(processing, 1, "日別の合計金額を集計する", "running"),
     earlierFailure,
     task(exportable, 3, "印刷幅の指定を見直す", "cancelled"),
+    task(idleWithTask, 1, "書き出しファイルを確認する", "awaiting-host-check"),
+    task(cancelledWithTask, 1, "旧形式の出力を検証する", "failed"),
   ];
   const hostCheckName = "runtime";
   const startedAt = minutesAgo(2);
@@ -867,6 +925,7 @@ export function createPreviewMethods(
         ref: entry.ref,
         goalRef: hostCheckGoal.ref,
         taskRef: entry.ref,
+        title: entry.title,
         digest: contentDigest({ task: entry.id }),
         status: "pending",
         gate: "host-check",
@@ -1069,6 +1128,59 @@ export function createPreviewMethods(
 
   const activeTurn = active.turn;
 
+  function nextAction(entry: GoalDetail): GoalSummary["nextAction"] {
+    if (entry.status === "cancelled") return;
+    const { reason, owner } = entry.turn;
+    switch (reason.kind) {
+      case "approvals":
+      case "not-planned":
+      case "decomposing":
+      case "retry-decomposition":
+        return reason;
+      case "pr-open":
+        if (owner !== "ai")
+          return { kind: owner === "human" ? "pr-review" : "waiting-for-pr" };
+        return;
+      case "pr-closed":
+      case "publish-failed":
+        return {
+          ...reason,
+          republish: Boolean(entry.publishPreview),
+          discard:
+            entry.status === "active" &&
+            entry.prState === "closed" &&
+            entry.headAvailable,
+        };
+      case "merged":
+        if (entry.status === "active")
+          return { kind: "merged", completion: entry.mergeCompletion ?? null };
+        return;
+      case "failed": {
+        const task = entry.tasks.find(({ ref }) => ref === reason.taskRef);
+        return {
+          ...reason,
+          task: task
+            ? {
+                id: task.id,
+                title: task.title,
+                retry: task.retries < MAX_TASK_RETRIES ? task.retries : null,
+              }
+            : null,
+        };
+      }
+      case "idle": {
+        const unfinished = entry.tasks
+          .filter(
+            ({ status }) => status !== "succeeded" && status !== "cancelled",
+          )
+          .map(({ id, ref }) => ({ id, ref }));
+        return unfinished.length
+          ? { kind: "idle", tasks: unfinished }
+          : { kind: "waiting-for-work" };
+      }
+    }
+  }
+
   function listGoals() {
     const decisions = pendingDecisions(rows);
     return goals.map((entry) => {
@@ -1095,7 +1207,7 @@ export function createPreviewMethods(
           "answer" in row &&
           (row.answer.approve || row.answer.reject),
       ).length;
-      if (count) {
+      if (count && !entry.decomposition?.retryable) {
         entry.turn = { owner: "human", reason: { kind: "approvals", count } };
       } else if (entry === active && entry.status === "active") {
         entry.turn = activeTurn;
@@ -1111,7 +1223,28 @@ export function createPreviewMethods(
                 },
               }
             : { owner: "ai", reason: { kind: "queued" } };
+      } else if (entry === stopped && stoppedTask.status === "registered") {
+        entry.turn = { owner: "ai", reason: { kind: "queued" } };
       }
+      const check = decisions.find(
+        (row) =>
+          row.subject.goalId === entry.id &&
+          "answer" in row &&
+          row.answer.kind === "host-check",
+      );
+      const action =
+        entry.status !== "cancelled" && check && "answer" in check
+          ? {
+              kind: "host-check" as const,
+              proposal: { id: check.answer.id, digest: check.answer.digest },
+            }
+          : nextAction(entry);
+      if (action) entry.nextAction = action;
+      else delete entry.nextAction;
+      const last = entry.tasks.at(-1);
+      if (entry.status === "cancelled" && last)
+        entry.lastTask = { ref: last.ref, status: last.status };
+      else delete entry.lastTask;
       return entry;
     });
   }
@@ -1134,6 +1267,8 @@ export function createPreviewMethods(
   function pullRequestRows(): PanelInboxItem[] {
     return goals.flatMap((entry): PanelInboxItem[] => {
       if (entry.status !== "active" || entry.prState !== "open") return [];
+      if (!entry.publish.failure && !Object.keys(entry.prActions ?? {}).length)
+        return [];
       const id = pullRequestRowId(entry);
       return [
         {
@@ -1217,9 +1352,11 @@ export function createPreviewMethods(
       running,
       queued,
       queuedCount: queued.length,
-      yourTurn:
-        pendingDecisions([...rows, ...pullRequestRows()]).length +
-        groupProblems(problems()).length,
+      yourTurn: countYourTurn(
+        listGoals(),
+        [...pullRequestRows(), ...rows],
+        problems(),
+      ),
     };
   }
 
@@ -1291,9 +1428,10 @@ export function createPreviewMethods(
     } else if (decision === "approve") {
       if (proposal.kind === "goal") {
         const created = goal(`G${goals.length + 1}`, row.title, {
-          owner: "idle",
-          reason: { kind: "not-planned" },
+          owner: "ai",
+          reason: { kind: "decomposing" },
         });
+        created.decomposition = pendingDecomposition;
         goals.push(created);
         proposal.ref =
           proposal.goalRef =
@@ -1510,6 +1648,8 @@ export function createPreviewMethods(
             publish,
             progress,
             estimate,
+            nextAction,
+            lastTask,
           }) => ({
             id,
             ref,
@@ -1521,10 +1661,20 @@ export function createPreviewMethods(
             publish,
             progress,
             estimate,
+            ...(nextAction && { nextAction }),
+            ...(lastTask && { lastTask }),
           }),
         ),
-    "goal.retryDecomposition": () => {
-      throw new PreviewError("invalid-transition");
+    "goal.retryDecomposition": ({ id }) => {
+      const entry = find(goals, id);
+      if (entry.status !== "active") throw new PreviewError("goal-inactive");
+      if (!entry.decomposition) throw new PreviewError("not-found");
+      if (!entry.decomposition.retryable)
+        throw new PreviewError("invalid-transition");
+      entry.decomposition = pendingDecomposition;
+      entry.turn = { owner: "ai", reason: { kind: "decomposing" } };
+      changed();
+      return { id: entry.id };
     },
     "activity.get": activity,
     "activity.subscribe": () => ({ subscribed: true }),
@@ -1545,9 +1695,11 @@ export function createPreviewMethods(
         kind: "task.retried",
         at: new Date().toISOString(),
       });
-      const resolved = find(rows, "inbox-path-violation");
-      closeRow(resolved);
-      changed([resolved.id]);
+      const resolved = rows.filter(
+        (row) => row.kind === "task-failed" && row.subject.taskId === entry.id,
+      );
+      for (const row of resolved) closeRow(row);
+      changed(resolved.map(({ id }) => id));
       return {
         id: entry.id,
         ref: entry.ref,
@@ -1585,7 +1737,7 @@ export function createPreviewMethods(
       for (const entryTask of tasks.filter(
         ({ goalId }) => goalId === entry.id,
       )) {
-        if (entryTask.status === "succeeded") continue;
+        if (entryTask.status !== "registered") continue;
         entryTask.status = entryTask.stage = "cancelled";
         entryTask.estimate = estimate(null);
         delete entryTask.failure;

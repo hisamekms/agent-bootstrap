@@ -213,12 +213,17 @@ export async function readOperatorGoal(
   id: string,
   destination?: GoalExportTarget,
 ): Promise<OperatorGoalDetail | null> {
-  const goal = operatorGoal(store, id);
-  if (!goal) return null;
-  const head = await readGoalBranchHead(stateDirectory, goal.id).then(
+  const summary = operatorGoal(store, id);
+  if (!summary) return null;
+  const head = await readGoalBranchHead(stateDirectory, summary.id).then(
     (head) => ({ head, headAvailable: true }),
     () => ({ head: null, headAvailable: false }),
   );
+  const next = summary.nextAction;
+  const goal =
+    !head.headAvailable && next && "discard" in next && next.discard
+      ? { ...summary, nextAction: { ...next, discard: false } }
+      : summary;
   const baseUpdate =
     destination && goal.status === "active" && head.headAvailable
       ? await previewGoalBaseUpdate(
@@ -270,6 +275,25 @@ export async function readOperatorGoal(
     exportPreview: null,
     exportBlockReason: null,
   };
+}
+
+export async function readOperatorGoalList(
+  store: OrchestratorStore,
+  stateDirectory: string,
+  status?: Parameters<typeof operatorGoalList>[1],
+) {
+  return Promise.all(
+    operatorGoalList(store, status).map(async (goal) => {
+      const next = goal.nextAction;
+      if (!next || !("discard" in next) || !next.discard) return goal;
+      try {
+        await readGoalBranchHead(stateDirectory, goal.id);
+        return goal;
+      } catch {
+        return { ...goal, nextAction: { ...next, discard: false } };
+      }
+    }),
+  );
 }
 
 export async function operatorAction(
@@ -951,8 +975,9 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
         case "goal.list": {
           const { status } = fields(params, ["status"]);
           return {
-            result: operatorGoalList(
+            result: await readOperatorGoalList(
               store,
+              stateDirectory,
               status === undefined ? undefined : oneOf(status, goalStatuses),
             ),
           };

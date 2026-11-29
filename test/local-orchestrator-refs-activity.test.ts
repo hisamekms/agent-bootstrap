@@ -195,11 +195,86 @@ test("mixed aliases for a dependency are rejected without quarantining the write
   });
 });
 
+test("automatic decomposition gives the operator a turn only when retry is available", async () => {
+  using state = orchestratorFixture("refs-decomposition-");
+  const { store, root } = state;
+  const id = goal(store);
+  const source = { store, target: root };
+  const assertAction = (owner: "ai" | "human", kind: string) => {
+    for (const goal of [operatorGoalList(store)[0], operatorGoal(store, id)]) {
+      assert.ok(goal?.decomposition);
+      assert.deepEqual(goal.turn, { owner, reason: { kind } });
+      assert.deepEqual(goal.nextAction, { kind });
+    }
+    assert.equal(operatorActivity(source).yourTurn, owner === "human" ? 1 : 0);
+  };
+  const retry = async () => {
+    const revision = store.activityRevision();
+    assert.deepEqual(
+      await operatorAction(store, root, "goal.retryDecomposition", { id }),
+      { result: { id } },
+    );
+    assert.ok(store.activityRevision() > revision);
+    assertAction("ai", "decomposing");
+  };
+
+  assertAction("ai", "decomposing");
+  using db = new Database(state.filename);
+  db.exec(`
+    CREATE TRIGGER reject_decomposition_enqueue BEFORE INSERT ON events
+    WHEN NEW.kind = 'execution.queued'
+    BEGIN SELECT RAISE(ABORT, 'test audit failure'); END;
+  `);
+  const revision = store.activityRevision();
+  assert.equal(store.enqueueGoalDecomposition(id), null);
+  assert.ok(store.activityRevision() > revision);
+  assertAction("human", "retry-decomposition");
+  db.exec("DROP TRIGGER reject_decomposition_enqueue");
+  const pending = store.proposeTask(
+    { ...taskContent, goalId: id, paths: ["outside"] },
+    operator,
+  );
+  assert.equal(pending.status, "pending");
+  assertAction("human", "retry-decomposition");
+  store.decide(pending.id, {
+    digest: pending.digest,
+    decision: "reject",
+    answerer: { kind: "human" },
+  });
+  await retry();
+
+  for (const outcome of ["failed", "timed-out", "interrupted"] as const) {
+    const executionId = store.enqueueGoalDecomposition(id);
+    assert.ok(executionId);
+    assertAction("ai", "decomposing");
+    store.startExecution(executionId);
+    assertAction("ai", "decomposing");
+    if (outcome === "interrupted")
+      store.reconcile(store.reconciliationPreview());
+    else store.finishExecution(executionId, outcome);
+    assertAction("human", "retry-decomposition");
+    await retry();
+  }
+  const executionId = store.enqueueGoalDecomposition(id);
+  assert.ok(executionId);
+  store.startExecution(executionId);
+  store.finishExecution(executionId, "succeeded");
+  assert.deepEqual(operatorGoal(store, id)?.nextAction, {
+    kind: "waiting-for-work",
+  });
+  assert.equal(operatorActivity(source).yourTurn, 0);
+});
+
 test("activity lists parallel executions and waiting tasks, and derives goal turns", async () => {
   using state = orchestratorFixture("refs-turn-");
   const { store, root } = state;
   const id = goal(store);
   const other = goal(store);
+  // Simulate Goals approved before automatic decomposition was introduced.
+  {
+    using db = new Database(state.filename);
+    db.exec("DELETE FROM goal_decompositions");
+  }
   const turn = () => operatorGoal(store, "g1")!.turn;
   const activity = () => operatorActivity({ store, target: root });
   const execution = () =>
@@ -211,6 +286,9 @@ test("activity lists parallel executions and waiting tasks, and derives goal tur
     }).id;
   const revision = store.activityRevision();
   assert.deepEqual(turn(), { owner: "idle", reason: { kind: "not-planned" } });
+  const next = () =>
+    operatorGoalList(store).find((goal) => goal.id === id)?.nextAction;
+  assert.deepEqual(next(), { kind: "not-planned" });
   const first = execution();
   const second = execution();
   assert.ok(store.activityRevision() > revision);
@@ -236,6 +314,7 @@ test("activity lists parallel executions and waiting tasks, and derives goal tur
   store.finishExecution(first, "succeeded", {});
   store.finishExecution(second, "failed", {});
   assert.deepEqual(turn(), { owner: "idle", reason: { kind: "idle" } });
+  assert.deepEqual(next(), { kind: "waiting-for-work" });
   const taskId = task(store, "g1");
   task(store, other);
   assert.equal(activity().queuedCount, 2);
@@ -273,6 +352,12 @@ test("activity lists parallel executions and waiting tasks, and derives goal tur
     owner: "stopped",
     reason: { kind: "failed", taskRef: "G1-1", code: "example-failure" },
   });
+  assert.deepEqual(next(), {
+    kind: "failed",
+    taskRef: "G1-1",
+    code: "example-failure",
+    task: { id: taskId, title: taskContent.title, retry: 0 },
+  });
   const proposal = store.proposeTask(
     { ...taskContent, goalId: id, paths: ["outside"] },
     operator,
@@ -286,8 +371,9 @@ test("activity lists parallel executions and waiting tasks, and derives goal tur
     operatorGoalList(store).find((goal) => goal.id === id)?.turn,
     turn(),
   );
+  assert.deepEqual(next(), { kind: "approvals", count: 1 });
   store.markInboxSeen([`task-registration:${proposal.id}`]);
-  assert.equal(activity().yourTurn, 2);
+  assert.equal(activity().yourTurn, 1);
   assert.equal(store.getProposalDetails(proposal.id)?.ref, "G1");
   assert.deepEqual(
     await operatorAction(store, root, "goal.discard", {
@@ -304,6 +390,11 @@ test("activity lists parallel executions and waiting tasks, and derives goal tur
     reason: { kind: "cancelled" },
   });
   assert.equal(operatorGoal(store, other)?.progress.cancelled, 1);
+  assert.equal(operatorGoal(store, other)?.nextAction, undefined);
+  assert.deepEqual(operatorGoal(store, other)?.lastTask, {
+    ref: "G2-1",
+    status: "cancelled",
+  });
 
   store.decide(proposal.id, {
     digest: proposal.digest,
@@ -513,6 +604,31 @@ test("an unreadable branch preserves Goal detail and blocks discard before audit
       .listEvents({ subjectId: id, limit: 10 })
       .some(({ kind }) => kind === "goal.discard-authorized"),
   );
+});
+
+test("a cancelled Goal shows the Task with the latest status event", async () => {
+  using state = orchestratorFixture("refs-cancelled-status-");
+  const { store, root } = state;
+  const goalId = goal(store);
+  const first = task(store, goalId);
+  const second = task(store, goalId);
+  for (const taskId of [second, first]) {
+    assert.ok(store.claimTask(taskId));
+    store.failTask(taskId, "fixture-failed");
+  }
+  assert.equal(operatorActivity({ store, target: root }).yourTurn, 1);
+  assert.deepEqual(
+    await operatorAction(store, root, "goal.discard", {
+      id: goalId,
+      confirm: "G1",
+      expectedHead: null,
+    }),
+    { result: { id: goalId, ref: "G1", status: "cancelled" } },
+  );
+  const expected = { ref: "G1-1", status: "failed" };
+  assert.deepEqual(operatorGoal(store, goalId)?.lastTask, expected);
+  assert.deepEqual(operatorGoalList(store, "cancelled")[0]?.lastTask, expected);
+  assert.equal(operatorActivity({ store, target: root }).yourTurn, 0);
 });
 
 test("activity counts the same unresolved actions as the bounded inbox", () => {

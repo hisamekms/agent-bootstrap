@@ -1,5 +1,13 @@
 import type { InboxItem } from "./inbox.ts";
 
+type DecisionItem = InboxItem & {
+  answer?: { takeover?: boolean; approve: boolean; reject: boolean };
+};
+
+export function aiPending({ answer }: DecisionItem) {
+  return answer?.takeover === true && !answer.approve && !answer.reject;
+}
+
 export function pendingDecisions<T extends InboxItem>(items: readonly T[]) {
   return items.filter(
     ({ weight, state, kind }) =>
@@ -8,6 +16,46 @@ export function pendingDecisions<T extends InboxItem>(items: readonly T[]) {
       kind !== "pr-auto-merge" &&
       kind !== "task-failed" &&
       kind !== "execution-over-budget",
+  );
+}
+
+type GroupedGoal = {
+  status: string;
+  nextAction?: { kind: string };
+  publish: { state: string };
+  turn: { owner: "idle" | "ai" | "human" | "stopped" | "done" };
+};
+
+export function goalListGroup(goal: GroupedGoal) {
+  if (goal.status === "cancelled") return "done";
+  const next = goal.nextAction;
+  if (next?.kind === "decomposing") return "ai";
+  if (next)
+    return next.kind === "waiting-for-pr" || next.kind === "waiting-for-work"
+      ? "stopped"
+      : "human";
+  if (
+    goal.status === "done" &&
+    (goal.publish.state === "merged" || goal.publish.state === "merged-stale")
+  )
+    return "done";
+  return goal.turn.owner === "idle" ? "stopped" : goal.turn.owner;
+}
+
+export function countYourTurn(
+  goals: readonly (GroupedGoal & { id: string })[],
+  items: readonly DecisionItem[],
+  problems: readonly { taskId: string | null; goalId: string | null }[],
+) {
+  const humanGoals = new Set(
+    goals.filter((goal) => goalListGroup(goal) === "human").map(({ id }) => id),
+  );
+  return (
+    humanGoals.size +
+    pendingDecisions(items).filter(
+      (item) => !humanGoals.has(item.subject.goalId ?? "") && !aiPending(item),
+    ).length +
+    groupProblems(problems).filter(([problem]) => !problem?.goalId).length
   );
 }
 

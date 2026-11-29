@@ -37,6 +37,7 @@ import {
 import type { PanelAnswer } from "../../local-orchestrator/proposal-answer.ts";
 import type { WorkplaceChannel } from "./channel.ts";
 import {
+  aiPending,
   estimateLabel,
   gateLabels,
   settingLabel,
@@ -46,6 +47,7 @@ import {
   pendingDecisions,
   planningDraft,
   groupProblems,
+  goalListGroup,
   retryCommand,
   type Activity,
   type ActivityRow,
@@ -220,6 +222,8 @@ function answerError(code: string) {
       return "この提案はすでに判断待ちではありません。";
     case "human-review-required":
       return "人の確認が必要なパスを確認してください。";
+    case "bridge-host-checks-disabled":
+      return "この Workplace はホスト検査の承認を受け付けない設定で起動しています。--dev-bridge-host-checks を付けて起動し直してください。";
     case "approval-forbidden":
       return "現在のポリシーではパネルから回答できません。";
     case "goal-pr-open":
@@ -273,15 +277,6 @@ function maskedExplanation(fields: readonly ProposalScreenedField[]) {
 
 function proposalHasWithheld(proposal: ReviewableProposal) {
   return proposalWithheldFields(proposal).length > 0;
-}
-
-function aiPending(item: PanelInboxItem) {
-  return (
-    "answer" in item &&
-    item.answer.takeover === true &&
-    !item.answer.approve &&
-    !item.answer.reject
-  );
 }
 
 function workplaceDecisions(items: readonly PanelInboxItem[]) {
@@ -1708,11 +1703,11 @@ function refNodes(ref?: string | null, goalRef?: string) {
 }
 
 const turnGroups = [
-  { label: "あなたの番", owners: ["human"] },
-  { label: "止まっている・誰も動いていない", owners: ["stopped", "idle"] },
-  { label: "AI の番", owners: ["ai"] },
-  { label: "終わった", owners: ["done"] },
-];
+  ["human", "あなたの番"],
+  ["stopped", "止まっている"],
+  ["ai", "AI の番"],
+  ["done", "終わった"],
+] as const;
 
 const publishStateLabels = {
   disabled: "無効",
@@ -1881,6 +1876,10 @@ function turnReason(goal: GoalSummary): string {
       return "取り消し済み";
     case "failed":
       return `${reason.taskRef} ${failureReason(reason.code)}`;
+    case "decomposing":
+      return "Task に分けています";
+    case "retry-decomposition":
+      return "Task 分割を再試行";
     case "planning":
       return "計画中";
     case "running":
@@ -1910,8 +1909,13 @@ function turnReason(goal: GoalSummary): string {
   }
 }
 
-function goalTurn(goal: GoalSummary, showReason = false, linkPr = false) {
-  const { owner, reason } = goal.turn;
+function goalTurn(
+  goal: GoalSummary,
+  showReason = false,
+  linkPr = false,
+  owner = goal.turn.owner,
+) {
+  const { reason } = goal.turn;
   const [glyph, label] = (
     {
       human: ["person", "あなたの番"],
@@ -2014,6 +2018,7 @@ function goalRow(
   decisions: () => Node[],
   hasDecisions: boolean,
   opened: Set<string>,
+  next?: HTMLElement,
 ) {
   const link = action("", goal.id, open, "link goal-title");
   link.append(modelTitle("span", goal.title), " ›");
@@ -2027,7 +2032,9 @@ function goalRow(
   const prLink = goalPrLink(goal.publish);
   const armed = goal.publish.autoMergeEnabled && !goal.publish.prActionOutcome;
   const turn =
-    goal.turn.reason.kind === "pr-open" && prLink
+    goal.turn.reason.kind === "pr-open" &&
+    goal.nextAction?.kind !== "waiting-for-pr" &&
+    prLink
       ? group(
           "div",
           "turn-line pr-list-row",
@@ -2040,9 +2047,19 @@ function goalRow(
           prCheckMark(goal.publish),
           textElement("span", prShortState(goal.publish), "grow meta"),
         )
-      : goalTurn(goal, false, true);
-  const row = group("article", "card goal-row", header, turn);
-  if (goal.turn.owner === "human" && hasDecisions) {
+      : goalTurn(
+          goal,
+          Boolean(
+            next &&
+            goal.nextAction?.kind !== "decomposing" &&
+            goal.nextAction?.kind !== "retry-decomposition",
+          ),
+          !next,
+          goalListGroup(goal),
+        );
+  if (next) header.append(turn);
+  const row = group("article", "card goal-row", header, next ?? turn);
+  if (goalListGroup(goal) === "human" && hasDecisions) {
     const cards = group("div", "stack");
     const toggle = action(
       "",
@@ -2059,6 +2076,10 @@ function goalRow(
       if (expanded && !cards.childElementCount) cards.append(...decisions());
       cards.hidden = !expanded;
       toggle.textContent = expanded ? "閉じる" : "ここで答える";
+      toggle.setAttribute(
+        "aria-label",
+        `${goal.ref} の判断待ちを${expanded ? "閉じる" : "ここで答える"}`,
+      );
       toggle.setAttribute("aria-expanded", String(expanded));
     }
     render();
@@ -2066,6 +2087,22 @@ function goalRow(
     row.append(cards);
   }
   return row;
+}
+
+function cancelledGoalRow(goal: GoalSummary, open: () => void) {
+  const link = action("", goal.id, open, "link goal-title");
+  link.append(modelTitle("span", goal.title), " ›");
+  const task = goal.lastTask;
+  const reason = task
+    ? `${task.ref} ${labels[task.status === "succeeded" ? "done" : task.status]}`
+    : "Task なし";
+  return group(
+    "div",
+    "goal-head cancelled-goal-row",
+    ...refNodes(goal.ref),
+    link,
+    textElement("span", reason, "meta"),
+  );
 }
 
 function taskStepper(task: TaskSummary) {
@@ -3086,8 +3123,9 @@ function hostCheckBlock(
 
 function hostCheckDecision(
   proposal: HostCheckProposal,
-  item: PanelInboxItem,
+  title: string,
   canAnswer: () => boolean,
+  canApprove: boolean,
   answer: (params: PanelAnswer) => Promise<void>,
 ) {
   const { approvalDigest, protectedPaths, humanReviewPaths } = proposal;
@@ -3137,9 +3175,10 @@ function hostCheckDecision(
 
   function update() {
     const unavailable = sending || stale || !canAnswer();
-    exposure.disabled = paths.disabled = reject.disabled = unavailable;
+    reject.disabled = unavailable;
+    exposure.disabled = paths.disabled = unavailable || !canApprove;
     approve.disabled =
-      unavailable || !exposure.checked || (hasPaths && !paths.checked);
+      exposure.disabled || !exposure.checked || (hasPaths && !paths.checked);
     combined.disabled = approve.disabled || separateIntegration;
   }
 
@@ -3215,10 +3254,16 @@ function hostCheckDecision(
           ...refNodes(proposal.taskRef),
           sectionTitle("ホストで実行する検査"),
         ),
-        modelTitle(
-          "span",
-          "answer" in item ? (item.answer.title ?? item.title) : item.title,
-        ),
+        modelTitle("span", title),
+        ...(!canApprove
+          ? [
+              textElement(
+                "p",
+                answerError("bridge-host-checks-disabled"),
+                "warning",
+              ),
+            ]
+          : []),
       ),
       group(
         "section",
@@ -3327,6 +3372,31 @@ function hostCheckDecision(
   };
 }
 
+function labelGoalNextButton(button: HTMLButtonElement, ref: string) {
+  const label = button.getAttribute("aria-label") ?? button.textContent;
+  if (label)
+    button.setAttribute(
+      "aria-label",
+      label === "もう一度送る"
+        ? `${ref} をもう一度送る`
+        : label === "Goal を取り消す"
+          ? `${ref} を取り消す`
+          : `${ref} の ${label}`,
+    );
+}
+
+function labelGoalNextConfirmation(
+  trigger: HTMLElement,
+  cancel: HTMLButtonElement,
+  submit: HTMLButtonElement,
+) {
+  const ref = trigger.closest<HTMLElement>(".goal-next")?.dataset.goalRef;
+  if (ref) {
+    labelGoalNextButton(cancel, ref);
+    labelGoalNextButton(submit, ref);
+  }
+}
+
 function confirmedAction(
   label: string,
   key: string,
@@ -3344,6 +3414,7 @@ function confirmedAction(
     available: () => boolean;
     onConfirming: (confirming: boolean) => void;
   },
+  startClass?: string,
 ) {
   const panel = group(
     "div",
@@ -3352,74 +3423,82 @@ function confirmedAction(
   const status = textElement("p", "", "meta");
   status.setAttribute("role", "status");
   status.hidden = true;
-  const start = action(label, key, () => {
-    if (start.disabled || start.hidden) return;
-    start.disabled = true;
-    options?.onConfirming(true);
-    panel.dataset.operatorConfirming = "true";
-    status.hidden = true;
-    void getPreview()
-      .then(({ lines, phrase, titleInput, submitLabel, danger, apply }) => {
-        const input = phrase ? document.createElement("input") : undefined;
-        const title = titleInput ? document.createElement("input") : undefined;
-        if (title) {
-          title.type = "text";
-          title.setAttribute("aria-label", "PR タイトル");
-          title.autocomplete = "off";
-          title.maxLength = commitSubjectLimit * 2;
-        }
-        if (input) {
-          input.type = "text";
-          input.setAttribute("aria-label", "確認の文言");
-          input.autocomplete = "off";
-        }
-        const cancel = action("キャンセル", `${key}:cancel`, () => {
-          reset();
-          start.focus();
-          refresh();
-        });
-        const submit = action(
-          submitLabel ?? label,
-          `${key}:confirm`,
-          () => {
-            if (submit.disabled) return;
-            submit.disabled = cancel.disabled = true;
-            void apply(input?.value ?? label, title?.value || undefined)
-              .then(() => {
-                reset();
-                refresh();
-              })
-              .catch(failed);
-          },
-          danger ? "btn danger" : "btn primary",
-        );
-        if (input) {
-          submit.disabled = true;
-          input.addEventListener("input", () => {
-            submit.disabled = input.value !== phrase;
+  const start = action(
+    label,
+    key,
+    () => {
+      if (start.disabled || start.hidden) return;
+      start.disabled = true;
+      options?.onConfirming(true);
+      panel.dataset.operatorConfirming = "true";
+      status.hidden = true;
+      void getPreview()
+        .then(({ lines, phrase, titleInput, submitLabel, danger, apply }) => {
+          const input = phrase ? document.createElement("input") : undefined;
+          const title = titleInput
+            ? document.createElement("input")
+            : undefined;
+          if (title) {
+            title.type = "text";
+            title.setAttribute("aria-label", "PR タイトル");
+            title.autocomplete = "off";
+            title.maxLength = commitSubjectLimit * 2;
+          }
+          if (input) {
+            input.type = "text";
+            input.setAttribute("aria-label", "確認の文言");
+            input.autocomplete = "off";
+          }
+          const cancel = action("キャンセル", `${key}:cancel`, () => {
+            reset();
+            start.focus();
+            refresh();
           });
-        }
-        confirmation.className = danger ? "confirm reject" : "confirm";
-        confirmation.hidden = false;
-        confirmation.append(
-          ...lines.map((line) => textElement("p", line)),
-          ...(title
-            ? [
-                group(
-                  "label",
-                  "stack",
-                  textElement("span", "PR タイトル"),
-                  title,
-                ),
-              ]
-            : []),
-          ...(phrase && input ? [textElement("code", phrase), input] : []),
-          group("div", "actions", cancel, submit),
-        );
-        (title ?? input ?? cancel).focus();
-      })
-      .catch(failed);
-  });
+          const submit = action(
+            submitLabel ?? label,
+            `${key}:confirm`,
+            () => {
+              if (submit.disabled) return;
+              submit.disabled = cancel.disabled = true;
+              void apply(input?.value ?? label, title?.value || undefined)
+                .then(() => {
+                  reset();
+                  refresh();
+                })
+                .catch(failed);
+            },
+            danger ? "btn danger" : "btn primary",
+          );
+          labelGoalNextConfirmation(start, cancel, submit);
+          if (input) {
+            submit.disabled = true;
+            input.addEventListener("input", () => {
+              submit.disabled = input.value !== phrase;
+            });
+          }
+          confirmation.className = danger ? "confirm reject" : "confirm";
+          confirmation.hidden = false;
+          confirmation.append(
+            ...lines.map((line) => textElement("p", line)),
+            ...(title
+              ? [
+                  group(
+                    "label",
+                    "stack",
+                    textElement("span", "PR タイトル"),
+                    title,
+                  ),
+                ]
+              : []),
+            ...(phrase && input ? [textElement("code", phrase), input] : []),
+            group("div", "actions", cancel, submit),
+          );
+          (title ?? input ?? cancel).focus();
+        })
+        .catch(failed);
+    },
+    startClass,
+  );
   const confirmation = group("div", "");
   confirmation.setAttribute("role", "group");
   confirmation.setAttribute("aria-label", "操作の確認");
@@ -3884,7 +3963,7 @@ function prControls(
     const messages = {
       merge: `PR #${number} を ${selected} でマージします。${noChecks ? " チェックがありません。" : " チェックは通過しています。"}`,
       auto: `${noChecks ? "マージ可能になったら" : "チェックが通ったら"}、PR #${number} を ${selected} で自動マージします。`,
-      close: `PR #${number} を閉じます。Goal は「止まっている」に移ります。`,
+      close: `PR #${number} を閉じます。Goal は「あなたの番」に移ります。`,
       off: `PR #${number} の自動マージを解除します。`,
     };
     const reset = () => {
@@ -4165,6 +4244,131 @@ function prControls(
   return controls;
 }
 
+function goalMergeCompletionAction(
+  channel: OperatorRequest,
+  goal: Pick<GoalSummary, "id">,
+  confirmDigest: string,
+  refresh: (message?: string) => void,
+) {
+  const { id: key } = goal;
+  return confirmedAction(
+    "手で完了にする",
+    `complete-after-merge:${key}`,
+    async () => {
+      const current = await channel.request("goal.get", { id: key });
+      const preview = current.mergeCompletion;
+      if (!preview || preview.confirm !== confirmDigest)
+        throw new Error("stale-confirmation");
+      const { prNumber, mergedHead, confirm } = preview;
+      return {
+        lines: [
+          `PR #${prNumber} のマージ済みコミット ${mergedHead.slice(0, 12)} を確認して、${current.ref} を完了にします。`,
+        ],
+        submitLabel: "完了を確定",
+        apply: () =>
+          channel.request("goal.completeAfterMerge", {
+            id: key,
+            confirm,
+          }),
+      };
+    },
+    refresh,
+  );
+}
+
+function goalPublishAction(
+  channel: OperatorRequest,
+  goal: Pick<GoalSummary, "id" | "ref" | "publish">,
+  refresh: (message?: string) => void,
+) {
+  const { id: key } = goal;
+  const { publish } = goal;
+  return confirmedAction(
+    publish.state === "failed" || publish.state === "closed"
+      ? "もう一度送る"
+      : "PR を作る",
+    `publish:${key}`,
+    async () => {
+      const current = await channel.request("goal.get", { id: key });
+      if (!current.publishPreview || current.ref !== goal.ref)
+        throw new Error("stale-confirmation");
+      const { expectedHead } = current.publishPreview;
+      const { prNumber, branch } = current.publish;
+      const expectedPr: GoalPublishConfirmationPr =
+        prNumber && current.prState
+          ? { number: prNumber, state: current.prState }
+          : null;
+      return {
+        lines: [
+          `${branch} に ${expectedHead.slice(0, 12)} を送り、PR を公開します。`,
+          ...(current.prState === "closed"
+            ? [`PR #${prNumber} はクローズ済みです。`]
+            : []),
+        ],
+        phrase: goalPublishConfirmation(current.ref, expectedHead),
+        titleInput: current.publish.failure === "publish-invalid-title",
+        apply: (confirm: string, operatorTitle?: string) =>
+          channel.request("goal.publish", {
+            id: key,
+            expectedHead,
+            confirm,
+            expectedPr,
+            ...(operatorTitle !== undefined && { operatorTitle }),
+          }),
+      };
+    },
+    refresh,
+    undefined,
+    goal.publish.state === "failed" || goal.publish.state === "closed"
+      ? "btn primary"
+      : undefined,
+  );
+}
+
+function goalClosedDiscardAction(
+  channel: OperatorRequest,
+  goal: Pick<GoalSummary, "id" | "ref" | "publish">,
+  refresh: (message?: string) => void,
+) {
+  const { id: key } = goal;
+  const { publish } = goal;
+  return confirmedAction(
+    "Goal を取り消す",
+    `publish-discard:${key}`,
+    async () => {
+      const current = await channel.request("goal.get", { id: key });
+      const expectedClosedPrNumber = current.publish.prNumber;
+      if (
+        current.ref !== goal.ref ||
+        current.prState !== "closed" ||
+        current.status !== "active" ||
+        !expectedClosedPrNumber ||
+        expectedClosedPrNumber !== publish.prNumber
+      )
+        throw new Error("stale-confirmation");
+      if (!current.headAvailable) throw new Error("goal-head-unavailable");
+      const next = current.nextAction;
+      if (!next || !("discard" in next) || !next.discard)
+        throw new Error("goal-busy");
+      return {
+        lines: [`${current.ref} を取り消します。取り消すと戻せません。`],
+        submitLabel: "取り消しを確定",
+        danger: true,
+        apply: () =>
+          channel.request("goal.discard", {
+            id: key,
+            confirm: current.ref,
+            expectedHead: current.head,
+            expectedClosedPrNumber,
+          }),
+      };
+    },
+    refresh,
+    undefined,
+    "btn danger",
+  );
+}
+
 export function goalPublishPanel(
   channel: OperatorRequest,
   goal: GoalDetail,
@@ -4342,111 +4546,21 @@ export function goalPublishPanel(
                 "GitHub でマージ内容を確認し、作業が完了していれば手で完了にできます。",
               "meta",
             ),
-            confirmedAction(
-              "手で完了にする",
-              `complete-after-merge:${key}`,
-              async () => {
-                const current = await channel.request("goal.get", { id: key });
-                const preview = current.mergeCompletion;
-                if (
-                  !preview ||
-                  preview.confirm !== goal.mergeCompletion?.confirm
-                )
-                  throw new Error("stale-confirmation");
-                const { prNumber, mergedHead, confirm } = preview;
-                return {
-                  lines: [
-                    `PR #${prNumber} のマージ済みコミット ${mergedHead.slice(0, 12)} を確認して、${current.ref} を完了にします。`,
-                  ],
-                  submitLabel: "完了を確定",
-                  apply: () =>
-                    channel.request("goal.completeAfterMerge", {
-                      id: key,
-                      confirm,
-                    }),
-                };
-              },
+            goalMergeCompletionAction(
+              channel,
+              goal,
+              goal.mergeCompletion.confirm,
               refresh,
             ),
           ]
         : []),
       ...(goal.publishPreview
-        ? [
-            confirmedAction(
-              publish.state === "failed" || publish.state === "closed"
-                ? "もう一度送る"
-                : "PR を作る",
-              `publish:${key}`,
-              async () => {
-                const current = await channel.request("goal.get", { id: key });
-                if (!current.publishPreview || current.ref !== goal.ref)
-                  throw new Error("stale-confirmation");
-                const { expectedHead } = current.publishPreview;
-                const { prNumber, branch } = current.publish;
-                const expectedPr: GoalPublishConfirmationPr =
-                  prNumber && current.prState
-                    ? { number: prNumber, state: current.prState }
-                    : null;
-                return {
-                  lines: [
-                    `${branch} に ${expectedHead.slice(0, 12)} を送り、PR を公開します。`,
-                    ...(current.prState === "closed"
-                      ? [`PR #${prNumber} はクローズ済みです。`]
-                      : []),
-                  ],
-                  phrase: goalPublishConfirmation(current.ref, expectedHead),
-                  titleInput:
-                    current.publish.failure === "publish-invalid-title",
-                  apply: (confirm: string, operatorTitle?: string) =>
-                    channel.request("goal.publish", {
-                      id: key,
-                      expectedHead,
-                      confirm,
-                      expectedPr,
-                      ...(operatorTitle !== undefined && { operatorTitle }),
-                    }),
-                };
-              },
-              refresh,
-            ),
-          ]
+        ? [goalPublishAction(channel, goal, refresh)]
         : []),
-      ...(goal.prState === "closed" && goal.status === "active"
-        ? [
-            confirmedAction(
-              "Goal を取り消す",
-              `publish-discard:${key}`,
-              async () => {
-                const current = await channel.request("goal.get", { id: key });
-                const expectedClosedPrNumber = current.publish.prNumber;
-                if (
-                  current.ref !== goal.ref ||
-                  current.prState !== "closed" ||
-                  current.status !== "active" ||
-                  !expectedClosedPrNumber ||
-                  expectedClosedPrNumber !== publish.prNumber
-                )
-                  throw new Error("stale-confirmation");
-                if (!current.headAvailable)
-                  throw new Error("goal-head-unavailable");
-                return {
-                  lines: [
-                    `${current.ref} を取り消します。取り消すと戻せません。`,
-                  ],
-                  submitLabel: "取り消しを確定",
-                  danger: true,
-                  apply: () =>
-                    channel.request("goal.discard", {
-                      id: key,
-                      confirm: current.ref,
-                      expectedHead: current.head,
-                      expectedClosedPrNumber,
-                    }),
-                };
-              },
-              refresh,
-            ),
-          ]
+      ...(goal.nextAction &&
+      "discard" in goal.nextAction &&
+      goal.nextAction.discard
+        ? [goalClosedDiscardAction(channel, goal, refresh)]
         : []),
       ...(!isPr
         ? [
@@ -4669,15 +4783,23 @@ function consultation(
   );
 }
 
+type RetryProblem = Pick<
+  Problem,
+  "goalId" | "goalRef" | "taskId" | "title" | "expectedRetries"
+> & {
+  canRetry: true;
+};
+
 export function problemActions(
   channel: OperatorRequest,
-  problem: Problem,
+  problem: Problem | RetryProblem,
   goalTitle: string | undefined,
   goalLink: GoalLink,
   focusConcierge: () => void,
   accepted: (receipt: "retried" | "cancelled") => void,
 ) {
   const { goalId, goalRef, taskId, expectedRetries } = problem;
+  const fullProblem = "kind" in problem ? problem : undefined;
   const key = taskId ?? goalId ?? "problem";
   const area = group("div", "stack");
   const status = textElement("p", "", "meta decision-event");
@@ -4685,8 +4807,12 @@ export function problemActions(
   const buttons = group(
     "div",
     "actions",
-    textElement("span", "", "spacer"),
-    consultation(channel, problem, status, focusConcierge),
+    ...(fullProblem
+      ? [
+          textElement("span", "", "spacer"),
+          consultation(channel, fullProblem, status, focusConcierge),
+        ]
+      : []),
   );
   area.append(buttons, status);
 
@@ -4700,6 +4826,7 @@ export function problemActions(
   ) {
     status.textContent = "";
     buttons.hidden = true;
+    area.dataset.operatorConfirming = "true";
     const msg = textElement("bdi", message, "q");
     if (danger)
       msg.append(textElement("span", "取り消すと戻せません。", "danger-text"));
@@ -4712,6 +4839,7 @@ export function problemActions(
         submit.disabled = cancel.disabled = true;
         void send()
           .then(() => {
+            delete area.dataset.operatorConfirming;
             area.replaceChildren(problemReceipt(problem, receipt, goalLink));
             accepted(receipt);
           })
@@ -4741,6 +4869,7 @@ export function problemActions(
       cancel,
       submit,
     );
+    labelGoalNextConfirmation(trigger, cancel, submit);
     strip.setAttribute("role", "group");
     strip.setAttribute("aria-label", "操作の確認");
     area.append(strip);
@@ -4749,11 +4878,12 @@ export function problemActions(
     function reset() {
       strip.remove();
       buttons.hidden = false;
+      delete area.dataset.operatorConfirming;
       trigger.focus();
     }
   }
 
-  if (goalId && goalRef) {
+  if (fullProblem && goalId && goalRef) {
     const discard = action(
       "Goal を取り消す",
       `discard:${key}`,
@@ -4823,7 +4953,7 @@ export function problemActions(
 }
 
 function problemReceipt(
-  problem: Problem,
+  problem: Pick<Problem, "goalId" | "goalRef">,
   receipt: "retried" | "cancelled",
   goalLink: GoalLink,
 ) {
@@ -5098,7 +5228,7 @@ export function createHostPanel(
     );
   }
 
-  function decompositionControls(goal: GoalDetail) {
+  function decompositionControls(goal: GoalSummary) {
     if (goal.status !== "active") return [];
     const { decomposition } = goal;
     if (decomposition?.retryable) {
@@ -5130,15 +5260,270 @@ export function createHostPanel(
       retry.disabled = !channel;
       return [group("div", "rowline", status, retry)];
     }
-    if (
-      decomposition &&
-      !decomposition.executionId &&
-      !decomposition.blockedReason
-    )
-      return [textElement("p", "Planner の開始を待っています。", "muted")];
-    return goal.turn.reason.kind === "not-planned"
+    return !decomposition && goal.turn.reason.kind === "not-planned"
       ? [planButton(goal.ref, goal.title)]
       : [];
+  }
+
+  function goalRowNext(goal: GoalSummary, decisions: PanelInboxItem[]) {
+    const next = goal.nextAction;
+    if (!next || !channel) return;
+    const operator = channel;
+    const controls: Node[] = [];
+    const openTask = (id: string, ref?: string) =>
+      action(
+        ref ? `Task を開く · ${ref}` : "Task を開く",
+        `next-task:${id}`,
+        () => navigate({ tab: "goals", goalId: goal.id, taskId: id }),
+        "link",
+      );
+    const openDecision = (decision?: PanelInboxItem) => {
+      if (decision)
+        controls.push(
+          action(
+            "判断待ちを開く",
+            `next-decision:${goal.id}`,
+            () => navigate({ tab: "decisions" }, decision.id),
+            "btn primary",
+          ),
+        );
+    };
+    const refreshAction = (message = "") => {
+      publishMessages.set(goal.id, message);
+      void refresh();
+    };
+    let guidance: string;
+    switch (next.kind) {
+      case "host-check":
+        guidance = "ホストで実行する検査の内容を確認して、判断してください。";
+        controls.push(
+          action(
+            "ホスト検査の詳細を開く",
+            `next-host-check:${goal.id}`,
+            () =>
+              void showHostCheck(next.proposal, view, {
+                goalId: goal.id,
+              }),
+            "btn primary",
+          ),
+        );
+        break;
+      case "approvals":
+        guidance = `判断待ち ${next.count} 件の内容を確認して、判断してください。`;
+        openDecision(decisions[0]);
+        break;
+      case "pr-review":
+        guidance =
+          "PR のチェック結果と変更内容を確認して、次の操作を決めてください。";
+        openDecision(decisions[0]);
+        break;
+      case "waiting-for-pr":
+        guidance =
+          goal.publish.checks === "pending"
+            ? "GitHub のチェック結果を待っています。"
+            : "GitHub 上の PR の状態が変わるまで待っています。";
+        break;
+      case "pr-closed":
+        guidance =
+          next.republish && next.discard
+            ? "作業は終わっていますが、PR が閉じられたままです。もう一度 PR を出すか、この Goal を取り消すか決めてください。"
+            : next.republish
+              ? "PR が閉じられました。変更内容を確認して、もう一度 PR を出してください。"
+              : next.discard
+                ? "PR が閉じられました。作業を続ける必要があるか確認し、不要なら Goal を取り消してください。"
+                : "PR が閉じられました。GitHub でクローズされた理由と Goal の状態を確認してください。";
+        break;
+      case "publish-failed":
+        guidance = publishFailures[next.code][1];
+        break;
+      case "merged":
+        guidance = next.completion
+          ? "GitHub でマージ内容を確認し、作業が完了していれば手で完了にしてください。"
+          : "PR はマージ済みです。Goal の詳細で、残っている作業や完了条件を確認してください。";
+        if (next.completion)
+          controls.push(
+            goalMergeCompletionAction(
+              operator,
+              goal,
+              next.completion.confirm,
+              refreshAction,
+            ),
+          );
+        break;
+      case "failed": {
+        const task = next.task;
+        const retry = task?.retry;
+        const canRetry = task && typeof retry === "number";
+        guidance = canRetry
+          ? `${next.taskRef} が失敗しました。原因を確認し、必要なら Task をやり直してください。`
+          : `${next.taskRef} が失敗しました。原因を確認してください。`;
+        if (canRetry)
+          controls.push(
+            problemActions(
+              operator,
+              {
+                goalId: goal.id,
+                goalRef: goal.ref,
+                taskId: task.id,
+                title: task.title,
+                expectedRetries: retry,
+                canRetry: true,
+              },
+              goal.title,
+              goalLink,
+              focusConcierge,
+              () => void refresh(),
+            ),
+          );
+        if (next.task) controls.push(openTask(next.task.id));
+        break;
+      }
+      case "decomposing":
+        guidance = "Task に分けています";
+        break;
+      case "retry-decomposition":
+        guidance = "Task 分割を再試行してください。";
+        controls.push(...decompositionControls(goal));
+        break;
+      case "not-planned":
+        guidance = "Concierge に Goal を Task に分ける計画を頼んでください。";
+        controls.push(planButton(goal.ref, goal.title));
+        break;
+      case "idle":
+        guidance = `${next.tasks.map(({ ref }) => ref).join("、")} が止まっています。Task の状態を確認してください。`;
+        controls.push(
+          ...next.tasks.map(({ id, ref }) =>
+            openTask(id, next.tasks.length > 1 ? ref : undefined),
+          ),
+        );
+        break;
+      case "waiting-for-work":
+        guidance =
+          "現在進められる Task がなく、新しい作業が登録されるのを待っています。";
+        break;
+    }
+    if (next.kind === "pr-closed" || next.kind === "publish-failed") {
+      if (next.republish)
+        controls.push(goalPublishAction(operator, goal, refreshAction));
+      if (next.discard)
+        controls.push(goalClosedDiscardAction(operator, goal, refreshAction));
+    }
+    if (
+      next.kind === "pr-closed" ||
+      next.kind === "publish-failed" ||
+      next.kind === "waiting-for-pr" ||
+      next.kind === "merged"
+    ) {
+      const link = goalPrLink(
+        goal.publish,
+        `PR #${goal.publish.prNumber} を開く`,
+      );
+      if (link) controls.push(link);
+    }
+    if (
+      next.kind !== "approvals" &&
+      next.kind !== "pr-review" &&
+      next.kind !== "host-check"
+    )
+      openDecision(decisions.find((item) => "answer" in item));
+    const feedback = publishMessages.get(goal.id);
+    const row = group(
+      "div",
+      "goal-next",
+      textElement("p", `次にやること: ${guidance}`, "meta goal-next-text"),
+      ...controls,
+      ...(feedback
+        ? [textElement("p", feedback, "meta goal-next-feedback")]
+        : []),
+    );
+    row.dataset.goalRef = goal.ref;
+    for (const button of row.querySelectorAll("button"))
+      labelGoalNextButton(button, goal.ref);
+    return row;
+  }
+
+  function renderGoalList(human: PanelInboxItem[]) {
+    if (!goals.length) return [empty("Goal はありません。")];
+    const openGoal = ({ id }: GoalSummary) =>
+      navigate({ tab: "goals", goalId: id });
+    return turnGroups.flatMap(([owner, label]): HTMLElement[] => {
+      const entries = goals.filter((goal) => goalListGroup(goal) === owner);
+      if (!entries.length && owner !== "stopped") return [];
+      const rows = entries
+        .filter(({ status }) => status !== "cancelled")
+        .map((goal) => {
+          const decisions = human.filter(
+            (item) =>
+              (item.kind === "pr-merge" ||
+                ("answer" in item &&
+                  (item.answer.approve || item.answer.reject))) &&
+              (item.subject.goalId === goal.id ||
+                item.subject.goalRef === goal.ref),
+          );
+          return goalRow(
+            goal,
+            () => openGoal(goal),
+            () =>
+              inbox
+                ? decisions.map((item) =>
+                    inbox.card(item, goalLink, {
+                      flat: true,
+                      surface: "list",
+                      goalTitle: goalTitle(item.subject.goalId) ?? "",
+                    }),
+                  )
+                : [],
+            decisions.length > 0,
+            inlineGoals,
+            goalRowNext(goal, decisions),
+          );
+        });
+      if (owner === "done") {
+        const cancelled = entries.filter(
+          ({ status }) => status === "cancelled",
+        );
+        if (cancelled.length)
+          rows.push(
+            rememberedDetails(
+              `取り消した Goal · ${cancelled.length} 件（何もしなくて大丈夫です）`,
+              "cancelled-goals",
+              openedGoalGroups,
+              group(
+                "div",
+                "stack",
+                ...cancelled.map((goal) =>
+                  cancelledGoalRow(goal, () => openGoal(goal)),
+                ),
+              ),
+            ),
+          );
+        return [
+          rememberedDetails(
+            `${label}（${entries.length} 件）`,
+            "done-goals",
+            openedGoalGroups,
+            group("div", "stack", ...rows),
+          ),
+        ];
+      }
+      if (owner === "ai") return [sectionTitle(label), ...rows];
+      if (!rows.length)
+        rows.push(
+          textElement(
+            "p",
+            "手を打つ人がいないまま止まっている Goal はありません。",
+            "meta goal-group-empty",
+          ),
+        );
+      return [
+        group(
+          "section",
+          "stack goal-group",
+          sectionTitle(`${label} · ${entries.length}`),
+          ...rows,
+        ),
+      ];
+    });
   }
 
   function trackingData() {
@@ -5170,7 +5555,8 @@ export function createHostPanel(
       planner ||
       queued ||
       goal?.progress.total ||
-      goal?.turn.reason.kind === "planning",
+      goal?.turn.reason.kind === "planning" ||
+      goal?.turn.reason.kind === "decomposing",
     );
     const plannerStatus = planner
       ? runningLine(planner, () => selectRun(planner))
@@ -5279,7 +5665,7 @@ export function createHostPanel(
     const working = activity.running.length;
     const workLabel = `AI 作業中 ${working} 件`;
     const queueLabel = `順番待ち ${activity.queuedCount} 件`;
-    const turnLabel = `あなたの番 ${human.length} 件`;
+    const turnLabel = `あなたの番 ${activity.yourTurn} 件`;
     const status = preparing
       ? "。環境を準備中"
       : activity.running.some(
@@ -5295,14 +5681,22 @@ export function createHostPanel(
     nowButton.replaceChildren(
       visual("robot", workLabel + status, "now-working", String(working)),
       visual("hourglass", queueLabel, "", String(activity.queuedCount)),
-      visual("person", turnLabel, "", String(human.length)),
+      visual("person", turnLabel, "", String(activity.yourTurn)),
     );
     nowButton.setAttribute("aria-label", label);
     nowButton.title = label;
     nowButton.dataset.running = String(working > 0);
     if (nowPopover.hidden) return;
+    const represented = new Set([
+      ...human.map(({ subject }) => subject.goalId),
+      ...problems.map(([problem]) => problem?.goalId),
+    ]);
+    const attentionGoals = goals.filter(
+      (goal) => goalListGroup(goal) === "human" && !represented.has(goal.id),
+    );
     const snapshot = JSON.stringify([
       activity,
+      attentionGoals,
       decisionSnapshot(pending),
       trackingData(),
       inbox?.revision,
@@ -5350,6 +5744,18 @@ export function createHostPanel(
                   "stack",
                   sectionTitle(`あなたの番（${human.length} 件）`),
                   ...human.map(nowDecision),
+                ),
+              ]
+            : []),
+          ...(attentionGoals.length
+            ? [
+                group(
+                  "section",
+                  "stack",
+                  sectionTitle("確認が必要な Goal"),
+                  ...attentionGoals.map((goal) =>
+                    group("div", "rowline", ...goalLink(goal.id, goal.ref)),
+                  ),
                 ),
               ]
             : []),
@@ -5668,16 +6074,30 @@ export function createHostPanel(
     void refresh();
   }
 
-  async function openHostCheck(item: PanelInboxItem, back = view) {
-    if (!channel || !("answer" in item) || item.answer.kind !== "host-check")
-      return;
-    const expected = item.answer;
+  function openHostCheck(item: PanelInboxItem, back = view) {
+    if (!("answer" in item) || item.answer.kind !== "host-check") return;
+    return showHostCheck(item.answer, back, {
+      itemId: item.id,
+      title: item.answer.title ?? item.title,
+    });
+  }
+
+  async function showHostCheck(
+    expected: Pick<AnswerableProposal, "id" | "digest">,
+    back: View,
+    source: { itemId?: string; goalId?: string; title?: string },
+  ) {
+    if (!channel) return;
     const current: View = { tab: "decisions", hostCheck: true };
     const panel = element("host-check-detail");
     const goBack = () =>
-      navigate(back, back.tab === "decisions" ? item.id : undefined);
+      navigate(back, back.tab === "decisions" ? source.itemId : undefined);
     const backButton = action(
-      back.tab === "goals" ? "← Task 詳細" : "← 判断待ち",
+      back.tab === "goals"
+        ? back.taskId
+          ? "← Task 詳細"
+          : "← Goal"
+        : "← 判断待ち",
       "host-check:back",
       goBack,
       "link",
@@ -5693,13 +6113,21 @@ export function createHostPanel(
       !settings &&
       !disconnected &&
       channel.socket === socket &&
-      pendingDecisions(items).some(
-        (row) =>
-          "answer" in row &&
-          row.answer.kind === "host-check" &&
-          row.answer.id === expected.id &&
-          row.answer.digest === expected.digest,
-      );
+      (source.goalId
+        ? goals.some(
+            ({ id, nextAction }) =>
+              id === source.goalId &&
+              nextAction?.kind === "host-check" &&
+              nextAction.proposal.id === expected.id &&
+              nextAction.proposal.digest === expected.digest,
+          )
+        : pendingDecisions(items).some(
+            (row) =>
+              "answer" in row &&
+              row.answer.kind === "host-check" &&
+              row.answer.id === expected.id &&
+              row.answer.digest === expected.digest,
+          ));
     try {
       const proposal = await channel.request("proposal.get", {
         id: expected.id,
@@ -5711,8 +6139,9 @@ export function createHostPanel(
       if (proposal.digest !== expected.digest) throw new Error("stale-digest");
       const form = hostCheckDecision(
         proposal,
-        item,
+        proposal.title ?? source.title ?? "",
         available,
+        channel.allowHostChecks,
         async (params) => {
           await channel.request("proposal.answer", params);
           if (current !== view) return;
@@ -5864,7 +6293,9 @@ export function createHostPanel(
           refreshBadges || loadWork
             ? channel.request("problem.list", {})
             : undefined,
-          refreshBadges || (goalTab && !current.goalId && !current.taskId)
+          refreshBadges ||
+          current.hostCheck ||
+          (goalTab && !current.goalId && !current.taskId)
             ? channel.request("goal.list", {})
             : undefined,
           goalTab && current.goalId && !current.taskId
@@ -6098,7 +6529,7 @@ export function createHostPanel(
                     "section",
                     "card goal-now",
                     sectionTitle("いま"),
-                    goalTurn(detail, true),
+                    goalTurn(detail, true, false, goalListGroup(detail)),
                     ...running.map((row) =>
                       runningLine(row, () => selectRun(row), detail.ref),
                     ),
@@ -6264,57 +6695,15 @@ export function createHostPanel(
           !current.taskId &&
           goalResult.status === "fulfilled"
         ) {
-          const byGoal = new Map(
-            goals.map((goal) => [
-              goal.id,
-              human.filter(
-                (item) =>
-                  (item.kind === "pr-merge" ||
-                    ("answer" in item &&
-                      (item.answer.approve || item.answer.reject))) &&
-                  (item.subject.goalId === goal.id ||
-                    item.subject.goalRef === goal.ref),
-              ),
-            ]),
-          );
-          renderWork([goals, decisionSnapshot(pending), inbox?.revision], () =>
-            goals.length
-              ? turnGroups.flatMap(({ label, owners }) => {
-                  const groupGoals = goals.filter(({ turn }) =>
-                    owners.includes(turn.owner),
-                  );
-                  if (!groupGoals.length) return [];
-                  const rows = groupGoals.map((entry) => {
-                    const decisions = byGoal.get(entry.id) ?? [];
-                    return goalRow(
-                      entry,
-                      () => navigate({ tab: "goals", goalId: entry.id }),
-                      () =>
-                        inbox
-                          ? decisions.map((item) =>
-                              inbox.card(item, goalLink, {
-                                flat: true,
-                                surface: "list",
-                                goalTitle: goalTitle(item.subject.goalId) ?? "",
-                              }),
-                            )
-                          : [],
-                      decisions.length > 0,
-                      inlineGoals,
-                    );
-                  });
-                  return owners.includes("done")
-                    ? [
-                        rememberedDetails(
-                          `${label}（${rows.length} 件）`,
-                          "done-goals",
-                          openedGoalGroups,
-                          group("div", "stack", ...rows),
-                        ),
-                      ]
-                    : [sectionTitle(label), ...rows];
-                })
-              : [empty("Goal はありません。")],
+          renderWork(
+            [
+              goals,
+              decisionSnapshot(pending),
+              inbox?.revision,
+              [...draftedPlans],
+              [...publishMessages],
+            ],
+            () => renderGoalList(human),
           );
         } else if (goalTab || problemTab) {
           renderWork(null, () => [

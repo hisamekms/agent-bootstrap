@@ -8,6 +8,10 @@ export class WorkplaceChannel {
   get socket() {
     return this.currentSocket;
   }
+  private hostChecksAllowed = false;
+  get allowHostChecks() {
+    return this.hostChecksAllowed;
+  }
   private nextId = 0;
   private readonly pending = new Map<
     number,
@@ -27,6 +31,7 @@ export class WorkplaceChannel {
 
   reconnect() {
     this.currentSocket.close();
+    this.hostChecksAllowed = false;
     this.currentSocket = this.open();
     return this.currentSocket;
   }
@@ -37,6 +42,10 @@ export class WorkplaceChannel {
       if (socket !== this.currentSocket || typeof data !== "string") return;
       const message = JSON.parse(data) as Reply | Push;
       if (!("id" in message)) {
+        if (message.method === "bridge.ready") {
+          this.hostChecksAllowed = message.params.allowHostChecks === true;
+          return;
+        }
         this.onPush(message);
         return;
       }

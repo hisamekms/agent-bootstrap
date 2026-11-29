@@ -1082,6 +1082,46 @@ pre,
   flex: 1;
   text-align: start;
 }
+.goal-next {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding-inline-start: 2.75rem;
+}
+.goal-next-text {
+  flex: 1 1 18rem;
+}
+.goal-next-feedback {
+  flex-basis: 100%;
+}
+.goal-next a,
+.goal-row .turn-line a {
+  display: inline-flex;
+  align-items: center;
+}
+.goal-next button,
+.goal-next a,
+.goal-row .turn-line a,
+.goal-row .turn-line button,
+.goal-head .goal-title,
+#goal-content .fold > summary {
+  min-height: 36px;
+  min-width: 36px;
+}
+.goal-group-empty {
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  padding: 10px 16px;
+}
+.cancelled-goal-row {
+  gap: 8px 12px;
+}
+@media (max-width: 540px) {
+  .goal-next {
+    padding-inline-start: 0;
+  }
+}
 .pr-check .visual-icon {
   width: 12px;
   height: 12px;

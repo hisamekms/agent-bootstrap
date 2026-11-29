@@ -37,12 +37,11 @@ import {
 } from "./inbox.ts";
 import { GATES, goalBranch } from "./model.ts";
 import {
+  countYourTurn,
   environmentMissingReason,
   environmentUpdateDisabledReason,
   failureLabel,
   failureReason,
-  groupProblems,
-  pendingDecisions,
 } from "./operator-attention.ts";
 import {
   goalEstimate,
@@ -64,7 +63,12 @@ import {
 import { ClaudeRunError } from "./claude-errors.ts";
 import { readPathViolations, type PathViolation } from "./path-violations.ts";
 import { candidateDiffStat, taskJournal } from "./tasks.ts";
-import { permitsPanelAnswer, type OrchestratorStore } from "./store.ts";
+import {
+  MAX_TASK_RETRIES,
+  OrchestratorStoreError,
+  permitsPanelAnswer,
+  type OrchestratorStore,
+} from "./store.ts";
 
 type ProposalDetails = NonNullable<
   ReturnType<OrchestratorStore["getProposalDetails"]>
@@ -217,9 +221,18 @@ export async function operatorProposal(
     includeEvidence: true,
     includeHostCheckReviewPaths: true,
   });
-  return proposal
-    ? screenOperatorProposal(proposal, stateDirectory, scan, proposal.digest)
-    : null;
+  if (!proposal) return null;
+  const taskTitle =
+    proposal.kind === "host-check"
+      ? store.getTask(proposal.content.taskId)?.content.title
+      : undefined;
+  return screenOperatorProposal(
+    proposal,
+    stateDirectory,
+    scan,
+    proposal.digest,
+    taskTitle,
+  );
 }
 
 type RawField = {
@@ -288,6 +301,7 @@ export async function screenOperatorProposal(
   stateDirectory: string,
   scan?: CredentialScanner,
   displayDigest?: string,
+  taskTitle?: string,
 ) {
   const check = proposalCredentialCheck(
     scan ?? builtInCredentialScanner,
@@ -366,7 +380,23 @@ export async function screenOperatorProposal(
       ).every(credentialScanClean)
     )
       throw new ClaudeRunError("credential-leak");
-    return response;
+    let title: string | undefined;
+    if (taskTitle !== undefined) {
+      const escaped = escapeTerminalControls(taskTitle);
+      if (
+        (
+          await check([
+            [
+              taskTitle,
+              escaped,
+              JSON.stringify({ ...response, title: escaped }),
+            ],
+          ])
+        ).every(credentialScanClean)
+      )
+        title = escaped;
+    }
+    return { ...response, ...(title !== undefined && { title }) };
   }
   const proposal = input;
   const rawFields = new Map<ProposalScreenedField, RawField>();
@@ -635,9 +665,11 @@ export function operatorActivity(source: InboxSource) {
   const rows = source.store.activityRows();
   const running = rows.filter(({ status }) => status === "running");
   const queued = rows.filter(({ status }) => status !== "running");
-  const yourTurn =
-    pendingDecisions(projectInbox(source)).length +
-    groupProblems(operatorProblems(source.store)).length;
+  const yourTurn = countYourTurn(
+    operatorGoalList(source.store),
+    operatorInbox(source.store, projectInbox(source)),
+    operatorProblems(source.store),
+  );
   return { running, queued, queuedCount: queued.length, yourTurn };
 }
 
@@ -668,6 +700,7 @@ export function operatorGoalTurn(
   store: OrchestratorStore,
   goal: Goal,
   facts = store.goalTurnFacts([goal.id]).get(goal.id)!,
+  decomposition = store.goalDecomposition(goal.id),
 ) {
   const {
     approvals,
@@ -717,6 +750,11 @@ export function operatorGoalTurn(
       owner: "stopped",
       reason: { kind: "pr-closed", prNumber: pr.number },
     } as const;
+  if (decomposition?.retryable)
+    return {
+      owner: "human",
+      reason: { kind: "retry-decomposition" },
+    } as const;
   if (approvals > 0)
     return {
       owner: "human",
@@ -727,6 +765,17 @@ export function operatorGoalTurn(
       owner: "stopped",
       reason: { kind: "failed", taskRef: failedRef, code: failedCode },
     } as const;
+
+  if (goal.status === "active" && decomposition) {
+    if (
+      (!decomposition.executionId &&
+        !decomposition.blockedReason &&
+        progress.total === 0) ||
+      decomposition.status === "queued" ||
+      decomposition.status === "running"
+    )
+      return { owner: "ai", reason: { kind: "decomposing" } } as const;
+  }
 
   if (executionActor === "Planner")
     return { owner: "ai", reason: { kind: "planning" } } as const;
@@ -742,7 +791,12 @@ export function operatorGoalTurn(
   if (queued || progress.awaitingIntegration > 0)
     return { owner: "ai", reason: { kind: "queued" } } as const;
 
-  if (goal.status === "active" && progress.total === 0 && !planned)
+  if (
+    goal.status === "active" &&
+    !decomposition &&
+    progress.total === 0 &&
+    !planned
+  )
     return { owner: "idle", reason: { kind: "not-planned" } } as const;
   if (
     goal.status === "done" ||
@@ -790,6 +844,119 @@ function goalPublishView(
     : view;
 }
 
+function goalPublishPreview(
+  store: OrchestratorStore,
+  goal: Goal,
+  publish: ReturnType<typeof goalPublishView>,
+) {
+  if (
+    !publish.enabled ||
+    goal.status === "cancelled" ||
+    publish.state === "merged" ||
+    publish.state === "merged-stale" ||
+    (publish.prNumber &&
+      publish.state !== "closed" &&
+      publish.state !== "failed") ||
+    !store.goalIsPublishReady(goal.id)
+  )
+    return null;
+  const expectedHead = store.goalIntegrationHead(goal.id) ?? goal.baseCommit;
+  return expectedHead ? { expectedHead } : null;
+}
+
+function closedPrDiscardable(
+  store: OrchestratorStore,
+  goalId: string,
+  prNumber: number,
+) {
+  try {
+    store.assertGoalDiscardable(goalId, prNumber);
+    return true;
+  } catch (error) {
+    if (error instanceof OrchestratorStoreError) return false;
+    throw error;
+  }
+}
+
+function goalNextAction(
+  store: OrchestratorStore,
+  goal: Goal,
+  facts: GoalTurnFacts,
+  turn: ReturnType<typeof operatorGoalTurn>,
+  publish: ReturnType<typeof goalPublishView>,
+) {
+  if (goal.status === "cancelled") return;
+  if (facts.hostCheck)
+    return { kind: "host-check" as const, proposal: facts.hostCheck };
+  if (publish.state === "merged" || publish.state === "merged-stale") {
+    if (goal.status !== "active") return;
+    const completion = store.goalMergeCompletion(goal.id);
+    if (completion) {
+      try {
+        store.assertGoalScheduling(goal.id);
+      } catch (error) {
+        if (
+          !(error instanceof OrchestratorStoreError) ||
+          error.code !== "integration-uncertain"
+        )
+          throw error;
+        return { kind: "merged" as const, completion: null };
+      }
+    }
+    return { kind: "merged" as const, completion };
+  }
+  const { reason } = turn;
+  switch (reason.kind) {
+    case "approvals":
+      return reason;
+    case "pr-open":
+      if (facts.approvals && turn.owner !== "human")
+        return { kind: "approvals" as const, count: facts.approvals };
+      if (turn.owner === "ai") return;
+      return {
+        kind: turn.owner === "human" ? "pr-review" : "waiting-for-pr",
+      } as const;
+    case "pr-closed":
+    case "publish-failed": {
+      const republish = Boolean(goalPublishPreview(store, goal, publish));
+      const pr = store.goalPublishRecord(goal.id)?.pr;
+      const discard =
+        pr?.state === "closed" &&
+        closedPrDiscardable(store, goal.id, pr.number);
+      return { ...reason, republish, discard };
+    }
+    case "failed": {
+      const task = store.getTask(reason.taskRef);
+      return {
+        ...reason,
+        task: task && {
+          id: task.id,
+          title: task.content.title,
+          retry:
+            task.status === "failed" && task.retries < MAX_TASK_RETRIES
+              ? task.retries
+              : null,
+        },
+      };
+    }
+    case "not-planned":
+    case "decomposing":
+    case "retry-decomposition":
+      return reason;
+    case "idle": {
+      const tasks = store
+        .listTasks(goal.id)
+        .filter(
+          ({ status }) => status !== "succeeded" && status !== "cancelled",
+        )
+        .map(({ id, ref }) => ({ id, ref }));
+      return tasks.length
+        ? { kind: "idle" as const, tasks }
+        : { kind: "waiting-for-work" as const };
+    }
+  }
+}
+
 function goalSummary(
   store: OrchestratorStore,
   goal: Goal,
@@ -798,15 +965,25 @@ function goalSummary(
 ) {
   const { id, ref, status, createdAt, content } = goal;
   const { progress } = facts;
+  const decomposition = store.goalDecomposition(id);
+  const turn = operatorGoalTurn(store, goal, facts, decomposition);
+  const publish = goalPublishView(store, goal);
+  const nextAction = goalNextAction(store, goal, facts, turn, publish);
+  const { lastTaskRef, lastTaskStatus } = facts;
   return {
     id,
     ref,
     title: content.title,
     status,
     createdAt,
-    decomposition: store.goalDecomposition(id),
-    turn: operatorGoalTurn(store, goal, facts),
-    publish: goalPublishView(store, goal),
+    decomposition,
+    turn,
+    publish,
+    ...(nextAction && { nextAction }),
+    ...(lastTaskRef &&
+      lastTaskStatus && {
+        lastTask: { ref: lastTaskRef, status: lastTaskStatus },
+      }),
     progress,
     estimate:
       status === "active"
@@ -913,23 +1090,17 @@ export function operatorGoal(store: OrchestratorStore, key: string) {
     meanTaskWallTime(store.succeededTaskWallTimes()),
     store.goalTurnFacts([id]).get(id)!,
   );
-  const expectedHead = store.goalIntegrationHead(id) ?? goal.baseCommit;
-  const mergeCompletion = store.goalMergeCompletion(id);
+  const mergeCompletion =
+    summary.nextAction?.kind === "merged"
+      ? summary.nextAction.completion
+      : null;
   const pr = store.goalPublishRecord(id)?.pr;
   const paths = store.goalReviewPathsIfAvailable(id, pr);
-  const canPublish =
-    summary.publish.enabled &&
-    goal.status !== "cancelled" &&
-    summary.publish.state !== "merged" &&
-    summary.publish.state !== "merged-stale" &&
-    (!summary.publish.prNumber ||
-      summary.publish.state === "closed" ||
-      summary.publish.state === "failed") &&
-    store.goalIsPublishReady(id);
+  const publishPreview = goalPublishPreview(store, goal, summary.publish);
   return {
     ...summary,
     publish: goalPublishView(store, goal, paths),
-    ...(canPublish && expectedHead && { publishPreview: { expectedHead } }),
+    ...(publishPreview && { publishPreview }),
     ...(pr && { prState: pr.state }),
     ...(pr?.state === "open" && { prActions: store.goalPrActions(id, paths) }),
     ...(mergeCompletion && { mergeCompletion }),

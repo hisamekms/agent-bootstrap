@@ -173,7 +173,14 @@ With `--dev-bridge`, open the private loopback URL printed at startup.
 Keep the URL private. The page shows the Concierge terminal beside a
 host panel. Open the **いま** pill to see running work, queue refs and
 decisions you can answer in place. **Goal** groups work by whose turn it
-is. Each Goal detail shows its running Tasks, decisions and failures.
+is. **あなたの番** lists decisions and Goals that need your help, including
+failed Tasks, closed PRs, publication failures, and Goals that need a plan.
+**止まっている** lists Goals waiting for an outside change, such as a GitHub
+check. Both groups show **次にやること** and the actions currently available.
+Publishing again, retrying a Task, completing a merged Goal, and cancelling
+a closed-PR Goal use the same confirmations as elsewhere in Workplace.
+Cancelled Goals are folded under **終わった** with the last Task outcome,
+when available. Each Goal detail shows its running Tasks, decisions and failures.
 When the Goal is ready to export, **ブランチを書き出す** opens a
 confirmation for the local branch in the launch target. A copyable
 CLI command is available below the action. Goal and Task
@@ -421,18 +428,20 @@ from Verification when one was pinned. Cached artifact layers go into the fresh
 home. The approval also pins mise tool layers. Those Linux tools are used in
 the VM, and the host check uses its fixed host PATH.
 
-In Workplace, open **ホスト検査の詳細** from **判断待ち** or from the
-Task detail. Review the exposure statement, pinned diff, required commands,
-and matched paths. Tick the exposure acknowledgement and, when shown, the
-path acknowledgement. Choose **承認** to run the checks and answer the
+In Workplace, select **ホスト検査の詳細を開く** from the Goal list or
+**ホスト検査の詳細** from **判断待ち** or the Task detail. Review the
+exposure statement, pinned diff, required commands, and matched paths. Tick
+the exposure acknowledgement and, when shown, the path acknowledgement. Choose **承認** to run the checks and answer the
 integration gate separately, or **承認して、通ったら統合** to integrate
 after every check passes. A match in the human-review paths requires a
 separate integration answer. Use **ダイジェストをコピー** to copy the full
 approval digest. **却下** fails the Task.
 
 To approve through the loopback dev-bridge, launch Workplace with both
-`--dev-bridge` and `--dev-bridge-host-checks`. By default the bridge refuses
-host-check approvals.
+`--dev-bridge` and `--dev-bridge-host-checks`. With only `--dev-bridge`,
+the detail view shows how to restart Workplace with host-check approval
+enabled, and the bridge returns `bridge-host-checks-disabled` on approval
+requests. Rejection remains available.
 
 Workplace limits the patch and each path list and shows how many paths were
 omitted. A truncated view means the approval covers more than was shown.

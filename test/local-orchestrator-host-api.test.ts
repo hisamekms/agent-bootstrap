@@ -507,7 +507,7 @@ test("handles split UTF-8 and exercises each tool against the real store", async
         status: null,
         retryable: false,
       },
-      turn: { owner: "idle", reason: { kind: "not-planned" } },
+      turn: { owner: "ai", reason: { kind: "decomposing" } },
     },
   ]);
 
