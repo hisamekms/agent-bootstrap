@@ -3418,7 +3418,7 @@ function hostCheckResults(task: TaskDetail) {
 function hostCheckBlock(
   channel: OperatorRequest,
   job: NonNullable<TaskDetail["hostCheckJob"]>,
-  refresh: () => void,
+  refresh: ActionRefresh,
 ) {
   const { name, status, proposalId, fault, signal } = job;
   const instructions = (
@@ -3748,7 +3748,7 @@ function confirmedAction(
     danger?: boolean;
     apply: (confirm: string, title?: string) => Promise<unknown>;
   }>,
-  refresh: (message?: string) => void,
+  refresh: ActionRefresh,
   options?: {
     changeSource: EventTarget;
     available: () => boolean;
@@ -3792,7 +3792,7 @@ function confirmedAction(
           const cancel = action("キャンセル", `${key}:cancel`, () => {
             reset();
             start.focus();
-            refresh();
+            refresh(undefined, false, true, true);
           });
           const submit = action(
             submitLabel ?? label,
@@ -3805,7 +3805,7 @@ function confirmedAction(
                   reset();
                   refresh();
                 })
-                .catch(failed);
+                .catch((error: unknown) => failed(error, true));
             },
             danger ? "btn danger" : "btn primary",
           );
@@ -3862,16 +3862,23 @@ function confirmedAction(
     delete panel.dataset.operatorConfirming;
   }
 
-  function failed(error: unknown) {
+  // Only a confirmed request can be lost: a preview that fails after its
+  // panel was discarded was never confirmed.
+  function failed(error: unknown, applied = false) {
     const code = error instanceof Error ? error.message : "";
+    const lost = unseen(panel);
     reset();
+    if (lost && !applied) return;
     status.hidden = false;
     if (
+      applied &&
       key === "workplace:stop" &&
       ["write-failed", "read-failed", "closed"].includes(code)
     ) {
       status.textContent =
         "終了を記録できませんでした。Workplace のターミナルで Ctrl-C を押してください。";
+      // The host may be gone: report the outcome without reading again.
+      refresh(status.textContent, lost, false);
       return;
     }
     status.textContent =
@@ -3903,8 +3910,26 @@ function confirmedAction(
     if (code === "goal-base-tasks-pending")
       status.textContent =
         "未完了の Task があります。先に Task を取り消してください。";
-    refresh(status.textContent);
+    refresh(status.textContent, lost);
   }
+}
+
+/**
+ * Receives the outcome of a confirmed action. `unseen` is true when the
+ * action's panel was torn down or hidden before the request finished, so its
+ * own status line can no longer reach the operator. `reload` is false when
+ * reading from the host again would only bury the outcome.
+ */
+type ActionRefresh = (
+  message?: string,
+  unseen?: boolean,
+  reload?: boolean,
+  // A cancelled confirmation changes nothing: earlier outcomes stay.
+  cancelled?: boolean,
+) => void;
+
+function unseen(node: HTMLElement) {
+  return !node.isConnected || Boolean(node.closest("[hidden]"));
 }
 
 function autoMergeBlock(goal: GoalDetail) {
@@ -4970,7 +4995,7 @@ function projectPublishSettings(
 export function goalBaseUpdate(
   channel: OperatorRequest,
   goal: GoalDetail,
-  refresh: () => void,
+  refresh: ActionRefresh,
 ) {
   if (!goal.baseUpdatePreview) return [];
   return [
@@ -5006,7 +5031,7 @@ export function goalBaseUpdate(
 export function environmentControls(
   channel: OperatorRequest,
   { status, build }: Methods["environment.status"]["result"],
-  refresh: () => void,
+  refresh: ActionRefresh,
 ) {
   if (!status && !build) return [];
   const label = { current: "最新", stale: "古い", missing: "未作成" };
@@ -5064,7 +5089,7 @@ export function environmentControls(
 
 export function workplaceStopControls(
   channel: OperatorRequest,
-  refresh: () => void,
+  refresh: ActionRefresh,
 ) {
   return confirmedAction(
     "Workplace を終える",
@@ -5501,6 +5526,9 @@ export function createHostPanel(
   const exportMessages = new Map<string, string>();
   const publishMessages = new Map<string, string>();
   let prMessage = "";
+  // Failures of confirmed Workplace actions whose panel was gone when the
+  // request finished, kept until the Workplace section shows them again.
+  const workplaceOutcomes = new Map<string, string>();
   let environment: Methods["environment.status"]["result"] | undefined;
   const nowButton = element("now-toggle");
   const nowPopover = element("now-popover");
@@ -6564,6 +6592,75 @@ export function createHostPanel(
     previousWorkplace = "";
   }
 
+  // Shows an outcome that the action's own panel can no longer show, wherever
+  // the operator is now.
+  function announceUnseen(message?: string, unseen?: boolean) {
+    if (!message || !unseen) return false;
+    notice.textContent = prMessage = message;
+    return true;
+  }
+
+  let goalNotice = "";
+  function goalRefresh(): ActionRefresh {
+    return (message, unseen, _reload, cancelled) => {
+      if (message && announceUnseen(message, unseen)) goalNotice = message;
+      else if (goalNotice && !cancelled) {
+        if (prMessage === goalNotice) prMessage = notice.textContent = "";
+        goalNotice = "";
+      }
+      void refresh(false);
+    };
+  }
+
+  function workplaceRefresh(key: string): ActionRefresh {
+    return (message, unseen, reload = true, cancelled = false) => {
+      announceUnseen(message, unseen);
+      // Rebuilt either way: the rebuild shows the outcome, and drops older ones.
+      if (message) workplaceOutcomes.set(key, message);
+      else if (!cancelled) workplaceOutcomes.delete(key);
+      if (!cancelled) previousWorkplace = "";
+      if (reload) void refresh(false);
+      else if (settings === "workplace") renderWorkplace();
+    };
+  }
+
+  function renderWorkplace() {
+    const controls = element("workplace-controls");
+    const snapshot = JSON.stringify(environment ?? null);
+    if (
+      !channel ||
+      snapshot === previousWorkplace ||
+      controls.querySelector("[data-operator-confirming]")
+    )
+      return;
+    previousWorkplace = snapshot;
+    const outcomes = [...workplaceOutcomes.values()];
+    workplaceOutcomes.clear();
+    // Shown here now, so the global notice need not repeat them.
+    if (outcomes.includes(prMessage)) prMessage = "";
+    if (outcomes.includes(notice.textContent ?? "")) notice.textContent = "";
+    restoreFocus(
+      controls,
+      () =>
+        controls.replaceChildren(
+          ...outcomes.map((message) => {
+            const line = textElement("p", message, "meta");
+            line.setAttribute("role", "status");
+            return line;
+          }),
+          ...(environment
+            ? environmentControls(
+                channel,
+                environment,
+                workplaceRefresh("environment:build"),
+              )
+            : []),
+          workplaceStopControls(channel, workplaceRefresh("workplace:stop")),
+        ),
+      element("settings-workplace"),
+    );
+  }
+
   element("settings-toggle").addEventListener("click", () => {
     if (!closeSettings()) openSettings("delegation");
   });
@@ -7035,29 +7132,7 @@ export function createHostPanel(
           continue;
         }
         if (section === "workplace") {
-          const controls = element("workplace-controls");
-          const snapshot = JSON.stringify(environment ?? null);
-          if (
-            snapshot !== previousWorkplace &&
-            !controls.querySelector("[data-operator-confirming]")
-          ) {
-            previousWorkplace = snapshot;
-            restoreFocus(
-              controls,
-              () =>
-                controls.replaceChildren(
-                  ...(environment
-                    ? environmentControls(
-                        channel,
-                        environment,
-                        () => void refresh(false),
-                      )
-                    : []),
-                  workplaceStopControls(channel, () => void refresh(false)),
-                ),
-              element("settings-workplace"),
-            );
-          }
+          renderWorkplace();
           continue;
         }
         if (section === "connection") {
@@ -7221,7 +7296,7 @@ export function createHostPanel(
                     previousView = "";
                     void refresh(false);
                   }),
-                  ...goalBaseUpdate(channel, detail, () => void refresh(false)),
+                  ...goalBaseUpdate(channel, detail, goalRefresh()),
                 ],
                 selectedGoalTabs.get(detail.id) ?? "overview",
                 (tab) => selectedGoalTabs.set(detail.id, tab),
@@ -7251,11 +7326,7 @@ export function createHostPanel(
                 },
                 command,
                 detail.hostCheckJob
-                  ? hostCheckBlock(
-                      channel,
-                      detail.hostCheckJob,
-                      () => void refresh(false),
-                    )
+                  ? hostCheckBlock(channel, detail.hostCheckJob, goalRefresh())
                   : undefined,
               ),
             detail,

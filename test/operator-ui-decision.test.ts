@@ -269,7 +269,7 @@ test("Goal base controls show both commits and require the fresh preview phrase"
     baseUpdatePreview: first,
   } as GoalDetail;
   const requests: unknown[] = [];
-  let refreshes = 0;
+  const refreshes: unknown[][] = [];
   const [card] = goalBaseUpdate(
     {
       async request<M extends keyof Methods>(
@@ -283,11 +283,13 @@ test("Goal base controls show both commits and require the fresh preview phrase"
       },
     },
     goal,
-    () => {
-      refreshes++;
+    (...args) => {
+      refreshes.push(args);
     },
   );
   const root = card as unknown as TestElement;
+  const view = new TestElement();
+  view.append(root);
   click("base:goal-id", root);
   await settle();
   assert.match(root.textContent, /111111111111 → 333333333333/);
@@ -303,7 +305,25 @@ test("Goal base controls show both commits and require the fresh preview phrase"
     { id: "goal-id", confirm: input.value, ...fresh },
   ]);
   assert.match(root.textContent, /状況が変わりました/);
-  assert.equal(refreshes, 1);
+  assert.deepEqual(refreshes, [
+    ["状況が変わりました。最新の内容を確認してください。", false],
+  ]);
+
+  // A view hidden mid-request reports that its status went unseen.
+  click("base:goal-id", root);
+  await settle();
+  const again = root.find(
+    (node) => node.attributes.get("aria-label") === "確認の文言",
+  )!;
+  again.value = "update-goal-base G1 333333333333";
+  again.dispatchEvent(new Event("input"));
+  click("base:goal-id:confirm", root);
+  view.hidden = true;
+  await settle();
+  assert.deepEqual(refreshes.at(-1), [
+    "状況が変わりました。最新の内容を確認してください。",
+    true,
+  ]);
 });
 
 test("Workplace environment and shutdown confirm before dispatching", async (t) => {
@@ -2592,6 +2612,163 @@ test("leaving Workplace settings discards stop and build previews", async (t) =>
     calls.filter(([method]) => method === "workplace.stop"),
     [["workplace.stop", { confirm: "Workplace を終える", revision: "2" }]],
   );
+});
+
+test("a confirmed Workplace action keeps its failure when its section is left mid-request", async (t) => {
+  const { elements, click } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  let pending: PromiseWithResolvers<never> | undefined;
+  let preview: PromiseWithResolvers<never> | undefined;
+  let building = false;
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      if (method === "workplace.stopPreview") {
+        if (preview) return preview.promise;
+        return { runningTasks: 0, revision: "1" };
+      }
+      if (method === "environment.status" && building)
+        return {
+          ...methods[method](params),
+          build: { state: "running", key: "a".repeat(64) },
+        } as Methods[M]["result"];
+      if (method === "workplace.stop" || method === "environment.build") {
+        pending = Promise.withResolvers<never>();
+        return pending.promise;
+      }
+      return methods[method](params);
+    },
+  } as WorkplaceChannel);
+  const controls = elements.get("workplace-controls")!;
+  const notice = elements.get("inbox-notice")!;
+  const openWorkplace = async () => {
+    elements.get("settings-workplace")!.dispatchEvent(new Event("click"));
+    await settle();
+  };
+  const submit = async (action: string) => {
+    click(action, controls);
+    await settle();
+    click(`${action}:confirm`, controls);
+    await settle();
+  };
+  const stopFailure = /終了を記録できませんでした。.*Ctrl-C/;
+  const buildFailure = /別の環境の準備が進行中です/;
+  host.connect();
+  await settle();
+
+  // Leaving for another section: the notice shows the failure there, and the
+  // Workplace section shows it once more when it is opened again.
+  await openWorkplace();
+  await submit("workplace:stop");
+  elements.get("settings-display")!.dispatchEvent(new Event("click"));
+  await settle();
+  pending!.reject(new Error("write-failed"));
+  await settle();
+  assert.match(notice.textContent, stopFailure);
+  await openWorkplace();
+  assert.match(controls.visibleText, stopFailure);
+  assert.equal(notice.textContent, "");
+
+  // Closing Settings: the Goal list notice shows the failure until the
+  // Workplace section has shown it.
+  await submit("environment:build");
+  host.closeSettings();
+  await settle();
+  pending!.reject(new Error("environment-build-running"));
+  await settle();
+  await settle();
+  assert.match(notice.textContent, buildFailure);
+  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  await settle();
+  assert.match(notice.textContent, buildFailure);
+  await openWorkplace();
+  assert.match(controls.visibleText, buildFailure);
+  assert.doesNotMatch(controls.visibleText, stopFailure);
+  host.closeSettings();
+  await settle();
+  assert.equal(notice.textContent, "");
+
+  // Coming back before the request finishes: the fresh section shows it.
+  await openWorkplace();
+  await submit("workplace:stop");
+  elements.get("settings-display")!.dispatchEvent(new Event("click"));
+  await openWorkplace();
+  assert.doesNotMatch(controls.visibleText, stopFailure);
+  pending!.reject(new Error("write-failed"));
+  await settle();
+  assert.match(controls.visibleText, stopFailure);
+  assert.equal(notice.textContent, "");
+
+  // Staying in the section: only the action's own status shows it.
+  await submit("environment:build");
+  pending!.reject(new Error("environment-build-running"));
+  await settle();
+  await settle();
+  assert.match(controls.visibleText, buildFailure);
+  assert.equal(notice.textContent, "");
+  host.closeSettings();
+  await settle();
+  assert.equal(notice.textContent, "");
+
+  // Staying while the environment changes: the rebuilt section still shows it.
+  await openWorkplace();
+  await submit("environment:build");
+  building = true;
+  pending!.reject(new Error("environment-build-running"));
+  await settle();
+  await settle();
+  assert.match(controls.visibleText, /環境を準備中/);
+  assert.match(controls.visibleText, buildFailure);
+  assert.equal(notice.textContent, "");
+
+  // A later outcome replaces it.
+  await submit("workplace:stop");
+  pending!.reject(new Error("write-failed"));
+  await settle();
+  assert.match(controls.visibleText, stopFailure);
+  assert.doesNotMatch(controls.visibleText, buildFailure);
+
+  // Cancelling a new confirmation changes nothing: the guidance stays.
+  click("workplace:stop", controls);
+  await settle();
+  click("workplace:stop:cancel", controls);
+  await settle();
+  assert.match(controls.visibleText, stopFailure);
+
+  // A later success with an unchanged snapshot removes it.
+  await submit("workplace:stop");
+  pending!.resolve(undefined as never);
+  await settle();
+  await settle();
+  assert.doesNotMatch(controls.visibleText, stopFailure);
+
+  // A preview that fails after leaving was never confirmed: nothing is shown.
+  host.closeSettings();
+  await settle();
+  await openWorkplace();
+  preview = Promise.withResolvers<never>();
+  click("workplace:stop", controls);
+  host.closeSettings();
+  await settle();
+  preview.reject(new Error("read-failed"));
+  await settle();
+  assert.equal(notice.textContent, "");
+  await openWorkplace();
+  assert.doesNotMatch(controls.visibleText, stopFailure);
+
+  // A preview that fails while shown does not claim a stop was attempted.
+  preview = Promise.withResolvers<never>();
+  click("workplace:stop", controls);
+  await settle();
+  preview.reject(new Error("read-failed"));
+  await settle();
+  assert.doesNotMatch(controls.visibleText, stopFailure);
 });
 
 test("Task detail shows Verification verdicts and keeps earlier output collapsed", async (t) => {
