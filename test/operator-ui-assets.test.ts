@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { loadWorkplaceAssets } from "../src/operator-ui/assets.ts";
-import { createConciergeDrawer } from "../src/operator-ui/web/drawer.ts";
+import {
+  createConciergeDrawer,
+  createDrawerResizer,
+} from "../src/operator-ui/web/drawer.ts";
 
 test("the workplace serves three self-contained assets under its strict CSP", async () => {
   const assets = await loadWorkplaceAssets();
@@ -55,6 +58,10 @@ test("the workplace serves three self-contained assets under its strict CSP", as
   assert.match(html, /<aside id="conversation" aria-label="Concierge"/);
   assert.match(
     html,
+    /<aside id="conversation"[^>]*>\s*<div\s+id="drawer-resizer"\s+role="separator"\s+aria-orientation="vertical"\s+aria-label="Concierge の幅"\s+aria-controls="conversation"\s+tabindex="0"\s+aria-valuemin="280"\s+aria-valuemax="\d+"\s+aria-valuenow="\d+"[^>]*><\/div>\s*<header>/,
+  );
+  assert.match(
+    html,
     /<button\s+type="button"[^>]*id="drawer-toggle"[^>]*aria-label="Concierge をたたむ"[^>]*aria-expanded="true"[^>]*aria-controls="conversation-content"/,
   );
   assert.match(html, /id="conversation-content">\s*<div id="terminal"/);
@@ -97,6 +104,240 @@ test("the workplace serves three self-contained assets under its strict CSP", as
   assert.match(css, /\.proposal-text\s*\{[^}]*white-space:\s*pre-wrap/);
   assert.match(css, /\.xterm-helper-textarea\b/);
   assert.doesNotMatch(css, /@import\b/i);
+  const terminal = css.match(/#terminal\s*\{([^}]*)\}/)?.[1];
+  assert.ok(terminal);
+  for (const [, padding] of terminal.matchAll(
+    /\bpadding(?:-[\w-]+)?:\s*([^;]+)/g,
+  )) {
+    assert.ok(padding);
+    assert.match(padding.trim(), /^0(?:px)?(?:\s+0(?:px)?){0,3}$/);
+  }
+  assert.match(css, /#conversation-content\s*\{[^}]*padding:\s*8px/);
+  for (const selector of [/\.tabbar/, /#conversation\s*>\s*header/])
+    assert.match(
+      css,
+      new RegExp(`${selector.source}\\s*\\{[^}]*min-height:\\s*45px`),
+    );
+  assert.match(
+    css,
+    /#settings-back\s*\{[^}]*height:\s*44px[^}]*padding:\s*0 10px/,
+  );
+});
+
+function setupResizer(savedWidth?: string, overlayMode = false) {
+  class ResizerElement extends EventTarget {
+    readonly attributes = new Map<string, string>();
+    readonly properties = new Map<string, string>();
+    readonly dataset: Record<string, string> = {};
+    readonly style = {
+      setProperty: (name: string, value: string) =>
+        this.properties.set(name, value),
+      removeProperty: (name: string) => this.properties.delete(name),
+    };
+    readonly classes = new Set<string>();
+    readonly classList = {
+      add: (name: string) => this.classes.add(name),
+      remove: (name: string) => this.classes.delete(name),
+    };
+    hidden = false;
+    capturedPointer: number | undefined;
+
+    getBoundingClientRect() {
+      return { width: 340, right: viewport };
+    }
+
+    setAttribute(name: string, value: string) {
+      this.attributes.set(name, value);
+    }
+
+    setPointerCapture(id: number) {
+      this.capturedPointer = id;
+    }
+
+    hasPointerCapture(id: number) {
+      return this.capturedPointer === id;
+    }
+
+    releasePointerCapture() {
+      this.capturedPointer = undefined;
+    }
+
+    asElement() {
+      return this as unknown as HTMLElement;
+    }
+  }
+
+  let viewport = 1001;
+  let fits = 0;
+  const writes: [string, string][] = [];
+  const drawer = new ResizerElement();
+  const separator = new ResizerElement();
+  const workplace = new ResizerElement();
+  const media = Object.assign(new EventTarget(), { matches: overlayMode });
+  const controls = createDrawerResizer(
+    drawer.asElement(),
+    separator.asElement(),
+    workplace.asElement(),
+    media,
+    () => fits++,
+    () => ({
+      getItem: (key) =>
+        key === "workplace-concierge-width" ? (savedWidth ?? null) : null,
+      setItem: (key, value) => writes.push([key, value]),
+    }),
+    () => viewport,
+  );
+
+  return {
+    drawer,
+    separator,
+    workplace,
+    writes,
+    get fits() {
+      return fits;
+    },
+    key(key: string, shiftKey = false) {
+      const event = Object.assign(new Event("keydown", { cancelable: true }), {
+        key,
+        shiftKey,
+      });
+      separator.dispatchEvent(event);
+      return event.defaultPrevented;
+    },
+    pointer(type: string, props: Partial<PointerEvent> = {}) {
+      separator.dispatchEvent(
+        Object.assign(
+          new Event(type),
+          { pointerId: 1, button: 0, isPrimary: true },
+          props,
+        ),
+      );
+    },
+    resizeViewport(width: number) {
+      viewport = width;
+      controls.update();
+    },
+    overlay(matches: boolean) {
+      media.matches = matches;
+      media.dispatchEvent(new Event("change"));
+    },
+    check(width: number | undefined, now: number, max = 601) {
+      assert.equal(
+        drawer.properties.get("--conversation-width"),
+        width === undefined ? undefined : `${width}px`,
+      );
+      assert.equal(separator.attributes.get("aria-valuemin"), "280");
+      assert.equal(separator.attributes.get("aria-valuemax"), String(max));
+      assert.equal(separator.attributes.get("aria-valuenow"), String(now));
+      assert.equal(
+        separator.attributes.get("aria-valuetext"),
+        `${now} ピクセル`,
+      );
+    },
+  };
+}
+
+test("the Concierge separator supports keyboard sizing and persists changed widths", () => {
+  const resizer = setupResizer();
+  resizer.check(undefined, 340);
+  assert.equal(resizer.key("Enter"), false);
+  assert.ok(resizer.key("ArrowLeft"));
+  resizer.check(356, 356);
+  assert.ok(resizer.key("ArrowRight", true));
+  resizer.check(292, 292);
+  assert.ok(resizer.key("Home"));
+  resizer.check(280, 280);
+  assert.ok(resizer.key("ArrowRight"));
+  assert.ok(resizer.key("End"));
+  resizer.check(601, 601);
+  resizer.drawer.dataset.collapsed = "true";
+  assert.equal(resizer.key("Home"), false);
+  resizer.drawer.dataset.collapsed = "false";
+  resizer.drawer.hidden = true;
+  assert.equal(resizer.key("Home"), false);
+  assert.equal(resizer.fits, 4);
+  assert.deepEqual(
+    resizer.writes,
+    ["356", "292", "280", "601"].map((width) => [
+      "workplace-concierge-width",
+      width,
+    ]),
+  );
+});
+
+test("the Concierge separator restores and clamps saved widths only on desktop", () => {
+  for (const invalid of [
+    "",
+    "0",
+    "-1",
+    "440px",
+    "NaN",
+    "Infinity",
+    "9007199254740992",
+  ])
+    setupResizer(invalid).check(undefined, 340);
+  setupResizer("200").check(280, 280);
+  setupResizer("750").check(601, 601);
+  const resizer = setupResizer("550", true);
+  resizer.check(undefined, 340);
+  assert.equal(resizer.key("End"), false);
+  assert.equal(resizer.fits, 0);
+  resizer.overlay(false);
+  resizer.check(550, 550);
+  resizer.resizeViewport(901);
+  resizer.check(541, 541, 541);
+  resizer.overlay(true);
+  resizer.resizeViewport(400);
+  resizer.check(undefined, 280, 280);
+  resizer.resizeViewport(1001);
+  resizer.overlay(false);
+  resizer.check(550, 550);
+  assert.equal(resizer.fits, 4);
+  assert.deepEqual(resizer.writes, []);
+});
+
+test("the Concierge separator tracks a captured primary pointer and saves on drag completion", () => {
+  const resizer = setupResizer();
+  resizer.pointer("pointerdown", { button: 2 });
+  resizer.pointer("pointerdown", { isPrimary: false });
+  assert.equal(resizer.separator.capturedPointer, undefined);
+  resizer.pointer("pointerdown", { clientX: 655 });
+  assert.equal(resizer.separator.capturedPointer, 1);
+  assert.ok(resizer.workplace.classes.has("drawer-resizing"));
+  resizer.pointer("pointermove", { pointerId: 2, clientX: 580 });
+  resizer.check(undefined, 340);
+  resizer.pointer("pointermove", { clientX: 580 });
+  resizer.check(415, 415);
+  resizer.pointer("pointermove", { clientX: 990 });
+  resizer.check(280, 280);
+  assert.deepEqual(resizer.writes, []);
+  resizer.pointer("pointerup");
+  resizer.pointer("lostpointercapture");
+  assert.equal(resizer.separator.capturedPointer, undefined);
+  assert.ok(!resizer.workplace.classes.has("drawer-resizing"));
+
+  resizer.pointer("pointerdown", { clientX: 721 });
+  resizer.pointer("pointermove", { clientX: 100 });
+  resizer.check(601, 601);
+  resizer.separator.releasePointerCapture();
+  resizer.pointer("lostpointercapture");
+  assert.ok(!resizer.workplace.classes.has("drawer-resizing"));
+  assert.equal(resizer.fits, 3);
+  assert.deepEqual(resizer.writes, [
+    ["workplace-concierge-width", "280"],
+    ["workplace-concierge-width", "601"],
+  ]);
+
+  resizer.pointer("pointerdown", { clientX: 400 });
+  resizer.pointer("pointermove", { clientX: 450 });
+  resizer.check(551, 551);
+  resizer.drawer.dataset.collapsed = "true";
+  resizer.resizeViewport(1001);
+  assert.equal(resizer.separator.capturedPointer, undefined);
+  assert.ok(!resizer.workplace.classes.has("drawer-resizing"));
+  resizer.pointer("pointermove", { clientX: 300 });
+  assert.equal(resizer.drawer.properties.get("--conversation-width"), "551px");
+  assert.deepEqual(resizer.writes.at(-1), ["workplace-concierge-width", "551"]);
 });
 
 test("Concierge drawer restores the saved choice only on desktop and persists user actions", () => {

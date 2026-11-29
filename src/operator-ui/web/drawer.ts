@@ -1,4 +1,6 @@
 const key = "workplace-concierge-collapsed";
+const widthKey = "workplace-concierge-width";
+const minWidth = 280;
 
 export function createConciergeDrawer(
   drawer: HTMLElement,
@@ -82,4 +84,138 @@ export function createConciergeDrawer(
     },
     updateOverlay,
   };
+}
+
+export function createDrawerResizer(
+  drawer: HTMLElement,
+  separator: HTMLElement,
+  workplace: HTMLElement,
+  overlay: Pick<MediaQueryList, "matches" | "addEventListener">,
+  onResize: () => void,
+  storage: () => Pick<Storage, "getItem" | "setItem"> = () => localStorage,
+  viewportWidth: () => number = () => window.innerWidth,
+) {
+  let preferredWidth: number | undefined;
+  try {
+    const saved = storage().getItem(widthKey);
+    if (saved && /^\d+$/.test(saved)) {
+      const pixels = Number(saved);
+      if (Number.isSafeInteger(pixels) && pixels > 0) preferredWidth = pixels;
+    }
+  } catch {
+    // The width is still adjustable for this session.
+  }
+
+  let appliedWidth: number | undefined;
+  let drag:
+    | { id: number; startX: number; startWidth: number; changed: boolean }
+    | undefined;
+  const maxWidth = () => Math.max(minWidth, Math.round(viewportWidth() * 0.6));
+  const clamp = (width: number) =>
+    Math.min(maxWidth(), Math.max(minWidth, Math.round(width)));
+  const currentWidth = () =>
+    appliedWidth ?? clamp(drawer.getBoundingClientRect().width);
+  const canResize = () =>
+    !overlay.matches && !drawer.hidden && drawer.dataset.collapsed !== "true";
+
+  function persist() {
+    try {
+      storage().setItem(widthKey, String(preferredWidth));
+    } catch {
+      // The current width is kept for this session.
+    }
+  }
+
+  function finishDrag(id: number) {
+    if (drag?.id !== id) return;
+    const { changed } = drag;
+    drag = undefined;
+    workplace.classList.remove("drawer-resizing");
+    if (separator.hasPointerCapture(id)) separator.releasePointerCapture(id);
+    if (changed) persist();
+  }
+
+  function update() {
+    if (drag && !canResize()) finishDrag(drag.id);
+    const width =
+      overlay.matches || preferredWidth === undefined
+        ? undefined
+        : clamp(preferredWidth);
+    if (width !== appliedWidth) {
+      appliedWidth = width;
+      if (width === undefined)
+        drawer.style.removeProperty("--conversation-width");
+      else drawer.style.setProperty("--conversation-width", `${width}px`);
+      onResize();
+    }
+    separator.setAttribute("aria-valuemin", String(minWidth));
+    separator.setAttribute("aria-valuemax", String(maxWidth()));
+    const now = currentWidth();
+    separator.setAttribute("aria-valuenow", String(now));
+    separator.setAttribute("aria-valuetext", `${now} ピクセル`);
+  }
+
+  function resize(width: number) {
+    const next = clamp(width);
+    if (next === currentWidth()) return false;
+    preferredWidth = next;
+    update();
+    return true;
+  }
+
+  separator.addEventListener("pointerdown", (event) => {
+    if (!event.isPrimary || event.button !== 0 || drag || !canResize()) return;
+    separator.setPointerCapture(event.pointerId);
+    drag = {
+      id: event.pointerId,
+      startX: event.clientX,
+      startWidth: currentWidth(),
+      changed: false,
+    };
+    workplace.classList.add("drawer-resizing");
+  });
+  separator.addEventListener("pointermove", (event) => {
+    if (
+      drag?.id !== event.pointerId ||
+      !separator.hasPointerCapture(event.pointerId) ||
+      !canResize()
+    )
+      return;
+    if (resize(drag.startWidth + drag.startX - event.clientX))
+      drag.changed = true;
+  });
+  for (const type of [
+    "pointerup",
+    "pointercancel",
+    "lostpointercapture",
+  ] as const)
+    separator.addEventListener(type, (event) => finishDrag(event.pointerId));
+
+  separator.addEventListener("keydown", (event) => {
+    if (!canResize() || event.isComposing) return;
+    const step = event.shiftKey ? 64 : 16;
+    let width: number;
+    switch (event.key) {
+      case "ArrowLeft":
+        width = currentWidth() + step;
+        break;
+      case "ArrowRight":
+        width = currentWidth() - step;
+        break;
+      case "Home":
+        width = minWidth;
+        break;
+      case "End":
+        width = maxWidth();
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+    if (resize(width)) persist();
+  });
+
+  overlay.addEventListener("change", update);
+  update();
+  return { update };
 }

@@ -3,7 +3,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import { WorkplaceChannel } from "./channel.ts";
 import { element } from "./dom.ts";
-import { createConciergeDrawer } from "./drawer.ts";
+import { createConciergeDrawer, createDrawerResizer } from "./drawer.ts";
 import { createHostPanel } from "./panel.ts";
 import {
   chunkInput,
@@ -43,14 +43,24 @@ const fit = new FitAddon();
 term.loadAddon(fit);
 term.open(terminal);
 
+const overlay = matchMedia("(max-width: 840px)");
+const drawerResizer = createDrawerResizer(
+  conversation,
+  element("drawer-resizer"),
+  workplace,
+  overlay,
+  () => requestAnimationFrame(fitTerminal),
+);
+window.addEventListener("resize", drawerResizer.update);
 const drawer = createConciergeDrawer(
   conversation,
   conversationContent,
   drawerToggle,
   host,
   element("drawer-backdrop"),
-  matchMedia("(max-width: 840px)"),
+  overlay,
   (collapsed) => {
+    drawerResizer.update();
     if (!collapsed) requestAnimationFrame(fitTerminal);
   },
 );
@@ -282,6 +292,7 @@ function toggleFullscreen() {
   const moveFocus = full && conversation.contains(document.activeElement);
   conversation.hidden = full;
   drawer.updateOverlay();
+  drawerResizer.update();
   const label = full ? "全画面を終了" : "全画面にする";
   fullscreen.setAttribute("aria-pressed", String(full));
   fullscreen.setAttribute("aria-label", label);

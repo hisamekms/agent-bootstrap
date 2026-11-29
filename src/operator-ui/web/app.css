@@ -80,6 +80,7 @@
   flex-wrap: wrap;
   display: flex;
   align-items: stretch;
+  min-height: 45px;
   gap: 2px;
   padding: 0 8px 0 10px;
   background: var(--surface);
@@ -654,10 +655,11 @@ ol {
   grid-template-columns: minmax(0, 1fr);
 }
 #conversation {
+  position: relative;
   min-height: 0;
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
-  inline-size: clamp(340px, 27vw, 380px);
+  inline-size: var(--conversation-width, clamp(340px, 27vw, 380px));
   background: var(--surface);
   border-inline-start: 1px solid var(--line);
 }
@@ -668,7 +670,7 @@ ol {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 44px;
+  min-height: 45px;
   padding: 0 8px 0 16px;
   border-bottom: 1px solid var(--line);
 }
@@ -686,10 +688,32 @@ ol {
 #drawer-toggle {
   flex: none;
 }
+#drawer-resizer {
+  position: absolute;
+  z-index: 1;
+  inset-block: 0;
+  inset-inline-start: 0;
+  inline-size: 8px;
+  cursor: col-resize;
+  touch-action: none;
+}
+#drawer-resizer:hover,
+#drawer-resizer:focus-visible,
+#workplace.drawer-resizing #drawer-resizer {
+  box-shadow: inset 2px 0 var(--action);
+}
+#workplace.drawer-resizing {
+  cursor: col-resize;
+  user-select: none;
+}
+#conversation[data-collapsed="true"] #drawer-resizer {
+  display: none;
+}
 #conversation-content {
   display: grid;
   grid-template: minmax(0, 1fr) / minmax(0, 1fr);
   min-height: 0;
+  padding: 8px;
   background: #101419;
   color-scheme: dark;
 }
@@ -697,9 +721,11 @@ ol {
   position: relative;
   min-height: 0;
   overflow: hidden;
-  padding: 8px;
 }
 @media (max-width: 840px) {
+  #drawer-resizer {
+    display: none;
+  }
   #workplace:not(.full) {
     grid-template-columns: minmax(0, 1fr) var(--conversation-rail);
   }
@@ -735,6 +761,8 @@ ol {
 }
 #settings-back {
   align-self: center;
+  height: 44px;
+  padding: 0 10px;
   font: var(--type-section);
   color: var(--text);
 }
@@ -1050,7 +1078,8 @@ pre,
   font: var(--type-meta);
 }
 @media (max-width: 720px) {
-  .tab {
+  .tab,
+  #settings-back {
     padding-inline: 6px;
   }
   .iconbtn {
