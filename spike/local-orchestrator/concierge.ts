@@ -345,7 +345,11 @@ async function launchConcierge(
   const profileLock = parseProfileLock(
     await readFile(join(bootstrapRoot, PROFILE_LOCK_PATH), "utf8"),
   );
-  const profiles = profileCatalog(ALPINE_3_23.reference, profileLock);
+  const profiles = profileCatalog(
+    ALPINE_3_23.reference,
+    profileLock,
+    layers.config.profileResources,
+  );
   if (!profiles.has("concierge"))
     throw new Error("The profile lock must include the Concierge image");
 
@@ -567,6 +571,7 @@ async function launchConcierge(
                   requireAudit: host.requireTaskEnvironmentAudit.bind(host),
                   host: {
                     env: target.env,
+                    profileResources: effective.config.profileResources,
                     bootstrapRoot,
                     store: new EnvironmentStore(target.project.id, target.env),
                     run(args, timeout, extra, signal) {

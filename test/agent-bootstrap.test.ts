@@ -34,6 +34,7 @@ import {
   userStateDirectory,
   writePrivateConfig,
   configRoot,
+  projectConfigDirectory,
   userConfigPath,
 } from "../src/config/layers.ts";
 import { recordSecretTestPass } from "../src/local-orchestrator/secret-test-record.ts";
@@ -1211,5 +1212,37 @@ test("sandbox shell renders a credential-free gateway plan and validates options
     (await invoke(["sandbox", "shell", "--run"], root, host)).code,
     1,
   );
+  assert.deepEqual(calls, []);
+});
+
+test("sandbox shell plans use private user and target resource settings", async () => {
+  using temp = mkdtempDisposableSync(join(realpathSync(tmpdir()), "ab-cli-"));
+  const root = await prepareFixture(temp.path);
+  const { host, calls } = fakeHost(root);
+  const target = initConfigRepo(join(root, "target"));
+  const project = addProject(target, undefined, host.env);
+  writePrivateConfig(userConfigPath(host.env), configRoot(host.env), {
+    version: 1,
+    profileResources: { bun: { cpus: 1 } },
+  });
+  writePrivateConfig(
+    join(projectConfigDirectory(project.name, host.env), "local.json"),
+    configRoot(host.env),
+    { version: 1, profileResources: { bun: { memoryMiB: 768 } } },
+  );
+  const args = ["sandbox", "shell", "--json", "--profile", "bun"];
+  const user = await invoke(args, root, host);
+  assert.equal(user.code, 0, user.stderr);
+  assert.equal(JSON.parse(user.stdout).cpus, 1);
+  assert.equal(
+    JSON.parse(user.stdout).memoryMiB,
+    fixtureProfiles.bun!.memoryMiB,
+  );
+  const local = await invoke([...args, "--target", target], root, host);
+  assert.equal(local.code, 0, local.stderr);
+  const plan = JSON.parse(local.stdout);
+  assert.equal(plan.cpus, 1);
+  assert.equal(plan.memoryMiB, 768);
+  assert.equal(plan.image, fixtureProfiles.bun!.image);
   assert.deepEqual(calls, []);
 });

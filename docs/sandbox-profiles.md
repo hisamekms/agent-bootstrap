@@ -27,6 +27,39 @@ history from the read-only repository snapshot. The front PoC's vsock check
 uses `concierge` when it is locked and falls back to `base` otherwise. The
 check records the selected profile in its evidence.
 
+## Private resource overrides
+
+Run `agent-bootstrap config edit` for user defaults or
+`agent-bootstrap config edit --project <name>` for a registered project's
+private `local.json`. Add `profileResources` to the configuration:
+
+```json
+{
+  "version": 1,
+  "profileResources": {
+    "bun-glibc": { "memoryMiB": 4096, "cpus": 4 }
+  }
+}
+```
+
+Set either field for any profile listed above. Each field takes its value
+from the project override, the user override, or the runtime default, in
+that order. Runtime defaults come from the lock, with `base` inheriting the
+Microsandbox defaults. Memory must be an integer from 256 to 8192 MiB and
+at most half of the host's physical memory. CPUs must be an integer from 1
+to 8 and at most the number of CPUs available to the host process.
+Repository declarations and their approved copies reject `profileResources`.
+Use `profiles` to select profiles by role.
+
+The limits apply to product VMs, including Provisioner VMs. The operator
+sandbox shell uses user settings by default. Pass `--target <path>` to
+include the project's settings. Its JSON plan reports the configured
+limits for the selected profile.
+
+Image builds and image smoke tests use recipe limits. Image digests,
+recipe digests, the profile lock, environment cache keys, and
+`sandbox.create` audit fields stay the same.
+
 ## Contracts
 
 ### `src/sandbox-profiles.ts` (new)

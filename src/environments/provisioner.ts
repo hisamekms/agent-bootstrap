@@ -9,6 +9,7 @@ import { withBuildSandbox } from "../image-build-sandbox.ts";
 import { MISE_RELEASE_SHA256 } from "../mise-tools.ts";
 import { publishPrivateFile } from "../private-journal.ts";
 import type { ProfileLockEntry } from "../profile-lock.ts";
+import type { ProfileResourceOverrides } from "../sandbox-profiles.ts";
 import type { HostGateway } from "../trusted-host.ts";
 import {
   EnvironmentError,
@@ -68,6 +69,7 @@ export interface ProvisionerHost {
   readonly invocationId?: string;
   readonly env: NodeJS.ProcessEnv;
   readonly store: EnvironmentStore;
+  readonly profileResources?: ProfileResourceOverrides | undefined;
   readonly bootstrapRoot?: string;
   readonly run: ProvisionerCommand;
   readonly signal?: AbortSignal;
@@ -226,6 +228,7 @@ export async function provisionEnvironment(
   );
   const invocationId = host.invocationId ?? randomUUID();
   const { key, layout, lock, profileDigest, profile: profileName } = identity;
+  const resources = host.profileResources?.[profileName];
   const started = performance.now();
   const write = (event: Omit<AuditInput, "invocationId" | "role">) =>
     audit.append({ ...event, invocationId, role: "Provisioner" });
@@ -337,8 +340,8 @@ export async function provisionEnvironment(
           profile: profileName,
           image: profile.image,
           digest: profileDigest,
-          memoryMiB: profile.memoryMiB,
-          cpus: profile.cpus,
+          memoryMiB: resources?.memoryMiB ?? profile.memoryMiB,
+          cpus: resources?.cpus ?? profile.cpus,
           env,
           ...(signal && { signal }),
           provisioner: {
