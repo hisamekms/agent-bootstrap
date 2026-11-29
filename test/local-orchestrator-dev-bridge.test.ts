@@ -5,11 +5,15 @@ import { createServer } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
+import { parseConciergeArgs } from "../src/local-orchestrator/concierge.ts";
 import { createConciergeTerminalHub } from "../src/local-orchestrator/concierge-terminal.ts";
 import {
   operatorBridgeMethods,
+  DevBridgePortInUseError,
+  parseAllowedOrigin,
   startDevBridge,
 } from "../src/local-orchestrator/dev-bridge.ts";
+import { socketUrl } from "../src/operator-ui/web/channel.ts";
 import { listenOperatorApi } from "../src/local-orchestrator/operator-api.ts";
 import { operatorStatus } from "../src/local-orchestrator/operator-read.ts";
 import { parseWorkplaceArgs } from "../src/local-orchestrator/workplace.ts";
@@ -19,11 +23,22 @@ import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
 
 const csp =
   "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const remoteHost = "workplace.example.ts.net";
+const remoteOrigin = `https://${remoteHost}`;
 
 function assertSecurityHeaders(
   headers: import("node:http").IncomingHttpHeaders,
+  websocketHost?: string,
 ) {
-  assert.equal(headers["content-security-policy"], csp);
+  assert.equal(
+    headers["content-security-policy"],
+    websocketHost
+      ? csp.replace(
+          "connect-src 'self'",
+          `connect-src 'self' wss://${websocketHost}`,
+        )
+      : csp,
+  );
   assert.equal(headers["x-content-type-options"], "nosniff");
   assert.equal(headers["referrer-policy"], "no-referrer");
   assert.equal(headers["cache-control"], "no-store");
@@ -77,13 +92,16 @@ const websocketHeaders = {
   "sec-websocket-version": "13",
 };
 
-async function openWebSocket(url: URL) {
+async function openWebSocket(
+  url: URL,
+  headers: { origin: string; host?: string } = { origin: url.origin },
+) {
   const WebSocketClient = WebSocket as unknown as new (
     url: string,
-    options: { headers: { origin: string } },
+    options: { headers: typeof headers },
   ) => WebSocket;
   const ws = new WebSocketClient(`ws://${url.host}/ws`, {
-    headers: { origin: url.origin },
+    headers,
   });
   const opened = Promise.withResolvers<void>();
   const closed = Promise.withResolvers<number>();
@@ -127,6 +145,102 @@ async function openWebSocket(url: URL) {
     },
   };
 }
+
+test("bridge parses canonical HTTPS DNS origins", () => {
+  assert.deepEqual(parseAllowedOrigin(remoteOrigin), {
+    origin: remoteOrigin,
+    hosts: [remoteHost, `${remoteHost}:443`],
+  });
+  assert.deepEqual(parseAllowedOrigin(`${remoteOrigin}:8443`), {
+    origin: `${remoteOrigin}:8443`,
+    hosts: [`${remoteHost}:8443`],
+  });
+  for (const invalid of [
+    `http://${remoteHost}`,
+    `${remoteOrigin}/`,
+    `${remoteOrigin}/path`,
+    `${remoteOrigin}?q`,
+    `${remoteOrigin}#f`,
+    `https://user@${remoteHost}`,
+    `https://user:pw@${remoteHost}`,
+    "*.example.ts.net",
+    "https://*.example.ts.net",
+    "https://WORKPLACE.example.ts.net",
+    `${remoteOrigin}:443`,
+    `${remoteOrigin}:0`,
+    "https://127.0.0.1",
+    "https://[::1]",
+    "https://exa%6dple.ts.net",
+    "https://workplace.123",
+    "https://büro.example.ts.net",
+    `${remoteOrigin}.`,
+    "https://-workplace.example.ts.net",
+    "https://workplace_.example.ts.net",
+    `https://${"a".repeat(64)}.example.ts.net`,
+    `https://${Array(5).fill("a".repeat(50)).join(".")}`,
+    `ws://${remoteHost}`,
+    "",
+    "https://",
+  ])
+    assert.throws(
+      () => parseAllowedOrigin(invalid),
+      /must be a lowercase https origin/,
+      invalid,
+    );
+});
+
+test("workplace parses bridge port and origin only with the dev bridge", () => {
+  const target = ["--target", "/fixture"];
+  const port = ["--dev-bridge-port", "8443"];
+  const origin = ["--dev-bridge-allow-origin", remoteOrigin];
+  const dev = [...target, "--dev-bridge"];
+  const flags = parseWorkplaceArgs([...dev, ...port, ...origin]);
+  assert.equal(flags.devBridgePort, 8443);
+  assert.equal(flags.devBridgeAllowOrigin, remoteOrigin);
+  for (const value of ["1024", "65535"])
+    assert.equal(
+      parseWorkplaceArgs([...dev, "--dev-bridge-port", value]).devBridgePort,
+      Number(value),
+    );
+  for (const option of [port, origin]) {
+    assert.throws(
+      () => parseConciergeArgs([...target, ...option]),
+      /Invalid Concierge arguments/,
+    );
+    assert.throws(
+      () => parseWorkplaceArgs([...target, ...option]),
+      /Invalid workplace arguments/,
+    );
+    assert.throws(() => parseWorkplaceArgs([...dev, ...option, ...option]));
+    assert.throws(() => parseWorkplaceArgs([...dev, option[0]!]));
+    assert.throws(() => parseWorkplaceArgs([...dev, option[0]!, "--continue"]));
+  }
+  for (const value of ["80", "1023", "65536", "08080", "abc"])
+    assert.throws(
+      () => parseWorkplaceArgs([...dev, "--dev-bridge-port", value]),
+      /decimal integer/,
+    );
+  assert.throws(
+    () =>
+      parseWorkplaceArgs([
+        ...dev,
+        "--dev-bridge-allow-origin",
+        `http://${remoteHost}`,
+      ]),
+    /must be a lowercase https origin/,
+  );
+});
+
+test("the page uses wss: behind HTTPS and ws: on loopback", () => {
+  assert.equal(
+    socketUrl({ protocol: "https:", host: remoteHost }),
+    `wss://${remoteHost}/ws`,
+  );
+  assert.equal(
+    socketUrl({ protocol: "http:", host: "127.0.0.1:8443" }),
+    "ws://127.0.0.1:8443/ws",
+  );
+});
 
 test("delegation and Goal export methods are explicitly allowlisted on the bridge", () => {
   for (const method of [
@@ -179,6 +293,7 @@ test(
       assert.equal(url.hostname, "127.0.0.1");
       assert.equal(url.search, "");
       assert.match(url.hash, /^#[\da-f]{64}$/);
+      assert.equal(bridge.remoteUrl, undefined);
 
       for (const { response, status } of [
         { response: await http(url, "/", "GET"), status: 200 },
@@ -186,6 +301,17 @@ test(
         { response: await http(url, "/missing", "GET"), status: 404 },
         { response: await http(url, "/ws", "GET"), status: 404 },
         { response: await http(url, "/", "HEAD"), status: 405 },
+        {
+          response: await http(url, "/", "GET", { host: remoteHost }),
+          status: 403,
+        },
+        {
+          response: await http(url, "/ws", "GET", {
+            ...websocketHeaders,
+            origin: remoteOrigin,
+          }),
+          status: 403,
+        },
         {
           response: await http(url, "/", "POST", { host: "localhost" }),
           status: 403,
@@ -232,6 +358,182 @@ test(
           assert.match(response.body, /<!doctype html>/i);
         }
       }
+    } finally {
+      await bridge.close();
+    }
+  },
+);
+
+test(
+  "bridge accepts only the configured remote Host and Origin and requires a token",
+  { timeout: 5000 },
+  async () => {
+    using fixture = orchestratorFixture("lo-bridge-", realpathSync("/tmp"));
+    const { root, store } = fixture;
+    const assets = await loadWorkplaceAssets();
+    const api = await listenOperatorApi({
+      stateDirectory: root,
+      store,
+      target: "/fixture",
+    });
+    try {
+      const bridge = startDevBridge({
+        api: api.path,
+        assets,
+        allowOrigin: remoteOrigin,
+      });
+      try {
+        const url = new URL(bridge.url);
+        assert.equal(bridge.remoteUrl, `${remoteOrigin}/${url.hash}`);
+        for (const host of [remoteHost, `${remoteHost}:443`]) {
+          const response = await http(url, "/", "GET", { host });
+          assert.equal(response.status, 200, host);
+          assert.match(response.body, /<!doctype html>/i);
+          assertSecurityHeaders(response.headers, remoteHost);
+        }
+        for (const host of [
+          `${remoteHost}.evil.test`,
+          `evil${remoteHost}`,
+          `a.${remoteHost}`,
+          `${remoteHost}.`,
+          `${remoteHost}:8443`,
+          "WORKPLACE.example.ts.net",
+        ]) {
+          const response = await http(url, "/ws", "GET", {
+            ...websocketHeaders,
+            host,
+            origin: remoteOrigin,
+          });
+          assert.equal(response.status, 403, host);
+          assertSecurityHeaders(response.headers, remoteHost);
+        }
+        for (const origin of [
+          `http://${remoteHost}`,
+          `${remoteOrigin}:8443`,
+          `${remoteOrigin}.evil.test`,
+          "https://WORKPLACE.example.ts.net",
+          `${remoteOrigin}/`,
+          "null",
+          undefined,
+        ]) {
+          const response = await http(url, "/ws", "GET", {
+            ...websocketHeaders,
+            host: remoteHost,
+            ...(origin === undefined ? {} : { origin }),
+          });
+          assert.equal(response.status, 403, origin ?? "Missing Origin");
+          assertSecurityHeaders(response.headers, remoteHost);
+        }
+        for (const host of [url.host, remoteHost]) {
+          for (const origin of [url.origin, remoteOrigin]) {
+            const response = await http(url, "/ws", "GET", {
+              ...websocketHeaders,
+              host,
+              origin,
+            });
+            assert.equal(response.status, 101, `${host} ${origin}`);
+            assertSecurityHeaders(response.headers, remoteHost);
+          }
+        }
+        const headers = { host: remoteHost, origin: remoteOrigin };
+        const invalid = await openWebSocket(url, headers);
+        invalid.ws.send(JSON.stringify({ token: "0".repeat(63) }));
+        assert.equal(await invalid.closed, 1008);
+        const valid = await openWebSocket(url, headers);
+        await valid.authenticate();
+      } finally {
+        await bridge.close();
+      }
+    } finally {
+      await api.close();
+    }
+  },
+);
+
+test(
+  "bridge accepts the exact remote Host port for a non-default HTTPS origin",
+  { timeout: 5000 },
+  async () => {
+    const bridge = startDevBridge({
+      api: "/unused.sock",
+      assets: await loadWorkplaceAssets(),
+      allowOrigin: `${remoteOrigin}:8443`,
+    });
+    try {
+      const url = new URL(bridge.url);
+      const configuredHost = `${remoteHost}:8443`;
+      const allowed = await http(url, "/", "GET", { host: configuredHost });
+      assert.equal(allowed.status, 200);
+      assertSecurityHeaders(allowed.headers, configuredHost);
+      for (const host of [
+        remoteHost,
+        `${remoteHost}:443`,
+        `${remoteHost}:8444`,
+      ])
+        assert.equal((await http(url, "/", "GET", { host })).status, 403, host);
+    } finally {
+      await bridge.close();
+    }
+  },
+);
+
+test(
+  "bridge reports an occupied port and binds a requested free port",
+  { timeout: 5000 },
+  async () => {
+    const listener = createServer();
+    await new Promise<void>((resolve, reject) => {
+      listener.once("error", reject);
+      listener.listen(0, "127.0.0.1", resolve);
+    });
+    const address = listener.address();
+    assert.ok(address && typeof address !== "string");
+    const options = {
+      api: "/unused.sock",
+      assets: new Map(),
+      port: address.port,
+    };
+    try {
+      assert.throws(
+        () => startDevBridge(options),
+        (error: unknown) =>
+          error instanceof DevBridgePortInUseError &&
+          error.message === `Dev bridge port ${address.port} is already in use`,
+      );
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        listener.close((error) => (error ? reject(error) : resolve())),
+      );
+    }
+    const bridge = startDevBridge(options);
+    try {
+      const url = new URL(bridge.url);
+      assert.equal(url.hostname, "127.0.0.1");
+      assert.equal(Number(url.port), address.port);
+      // A second listener asking to share the port must not take it over.
+      const serve = (
+        globalThis as unknown as {
+          Bun: {
+            serve(options: {
+              hostname: string;
+              port: number;
+              reusePort: boolean;
+              fetch(): Response;
+            }): { stop(force: boolean): Promise<void> };
+          };
+        }
+      ).Bun.serve;
+      let squatter: { stop(force: boolean): Promise<void> } | undefined;
+      try {
+        squatter = serve({
+          hostname: "127.0.0.1",
+          port: address.port,
+          reusePort: true,
+          fetch: () => new Response("squatter"),
+        });
+      } catch {}
+      await squatter?.stop(true);
+      assert.equal(squatter, undefined, "a reusePort listener took the port");
     } finally {
       await bridge.close();
     }

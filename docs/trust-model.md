@@ -26,8 +26,10 @@ implementation validates private declarations and reports them in doctor.
 An undelegated operator approval pins the candidate and check inputs. The
 operator Unix socket and the dev-bridge count as the operator UI. Any process
 running as the user can impersonate them, so an agent running on the host
-can submit an approval that looks human. The target store records host-check
-start and finish audit events. [Host checks ADR](host-checks/adr-0001-host-checks.md)
+can submit an approval that looks human. With an allowed remote origin, tailnet
+devices holding the full bridge URL are part of the operator UI, and any
+device that can reach it can hold its unauthenticated connection slots.
+The target store records host-check start and finish audit events. [Host checks ADR](host-checks/adr-0001-host-checks.md)
 
 | Threat                                         | Intended control and evidence                                                                                                                                                                                 |
 | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

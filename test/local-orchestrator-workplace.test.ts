@@ -43,6 +43,7 @@ test(
         return finished.promise;
       },
       {
+        allowOrigin: "https://workplace.example.ts.net",
         loadAssets: loadWorkplaceAssets,
         printUrl(url) {
           urls.push(url);
@@ -52,7 +53,11 @@ test(
     try {
       await Promise.race([ready.promise, started]);
       assert.ok(existsSync(socket));
-      assert.equal(urls.length, 1);
+      assert.equal(urls.length, 2);
+      assert.equal(
+        urls[1],
+        `https://workplace.example.ts.net/${new URL(urls[0]!).hash}`,
+      );
       assert.equal((await fetch(new URL(urls[0]!))).status, 200);
       await assert.rejects(
         runWorkplace(options, async () =>

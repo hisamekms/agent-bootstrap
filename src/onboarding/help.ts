@@ -96,7 +96,7 @@ export const helpTopics = {
       `agent-bootstrap workplace --target ${exampleTarget} --dev-bridge`,
     ],
     output:
-      "The launcher prints the session ID and audit database path. With --dev-bridge it also prints a private loopback URL.",
+      "The launcher prints the session ID and audit database path. With --dev-bridge it also prints a private loopback URL. With --dev-bridge-allow-origin it prints the remote URL as well.",
     next: "Open the printed URL when using the development bridge. Answer eligible gates in the host panel or use the operator CLI. Use 任せ方 to manage delegation.",
     human:
       "Keep the URL private. End the session from Workplace or send SIGINT, SIGTERM, or SIGHUP to the Workplace process and wait for cleanup.",
@@ -454,8 +454,8 @@ export const onboardingOutputs = {
   },
   workplace: {
     usage:
-      "workplace --target <path> [--claude-auth <api-key|external>] [--continue] [--mode <m>] [--dev-bridge [--dev-bridge-host-checks]]",
-    json: "Text output with the optional loopback URL.",
+      "workplace --target <path> [--claude-auth <api-key|external>] [--continue] [--mode <m>] [--dev-bridge [--dev-bridge-host-checks] [--dev-bridge-port <n>] [--dev-bridge-allow-origin <https-origin>]]",
+    json: "Text output includes the loopback URL with --dev-bridge and a second, remote URL with --dev-bridge-allow-origin.",
   },
   sandbox: {
     usage:

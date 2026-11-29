@@ -3,6 +3,11 @@ import { isProposal, type Methods, type Push } from "./protocol.ts";
 type Reply =
   { id: number; result: unknown } | { id: number; error: { code: string } };
 
+/** Use wss: on an https page (such as behind an HTTPS reverse proxy). */
+export function socketUrl(page: { protocol: string; host: string }) {
+  return `${page.protocol === "https:" ? "wss:" : "ws:"}//${page.host}/ws`;
+}
+
 export class WorkplaceChannel {
   private currentSocket: WebSocket;
   get socket() {
@@ -37,7 +42,7 @@ export class WorkplaceChannel {
   }
 
   private open() {
-    const socket = new WebSocket(`ws://${location.host}/ws`);
+    const socket = new WebSocket(socketUrl(location));
     socket.addEventListener("message", ({ data }) => {
       if (socket !== this.currentSocket || typeof data !== "string") return;
       const message = JSON.parse(data) as Reply | Push;

@@ -12,7 +12,10 @@ export function parseWorkplaceArgs(args: readonly string[]) {
     !flags.target ||
     flags.run ||
     "volumeShell" in flags ||
-    (flags.devBridgeHostChecks && !flags.devBridge)
+    (!flags.devBridge &&
+      (flags.devBridgeHostChecks ||
+        flags.devBridgePort !== undefined ||
+        flags.devBridgeAllowOrigin !== undefined))
   )
     throw new Error("Invalid workplace arguments");
   return {
@@ -29,8 +32,10 @@ export async function runWorkplace<T>(
     terminal: ConciergeTerminalHub,
     stopOperatorWrites: () => Promise<void>,
   ) => Promise<T>,
-  dev?: {
-    allowHostChecks?: boolean;
+  dev?: Pick<
+    Parameters<typeof startDevBridge>[0],
+    "allowHostChecks" | "port" | "allowOrigin"
+  > & {
     loadAssets(): Promise<Parameters<typeof startDevBridge>[0]["assets"]>;
     printUrl(url: string): void;
   },
@@ -44,8 +49,13 @@ export async function runWorkplace<T>(
         api: api.path,
         assets: await dev.loadAssets(),
         allowHostChecks: dev.allowHostChecks === true,
+        ...(dev.port === undefined ? {} : { port: dev.port }),
+        ...(dev.allowOrigin === undefined
+          ? {}
+          : { allowOrigin: dev.allowOrigin }),
       });
       dev.printUrl(bridge.url);
+      if (bridge.remoteUrl) dev.printUrl(bridge.remoteUrl);
     }
     return await run(terminal, api.stopWrites);
   } finally {

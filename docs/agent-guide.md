@@ -118,7 +118,7 @@ agent-bootstrap workplace --target /path/to/project --dev-bridge
 ```
 
 **Expected output**  
-The launcher prints the session ID and audit database path. With --dev-bridge it also prints a private loopback URL.
+The launcher prints the session ID and audit database path. With --dev-bridge it also prints a private loopback URL. With --dev-bridge-allow-origin it prints the remote URL as well.
 
 **Next action**  
 Open the printed URL when using the development bridge. Answer eligible gates in the host panel or use the operator CLI. Use 任せ方 to manage delegation.
@@ -420,7 +420,7 @@ Provision the configured Keychain entry and authorize model API access before ru
 - `agent-bootstrap setup [--target <path>] [--allow-network] [--yes] [--profiles] [--json]` → { mode, artifacts, images, keychain, next } and result when applied. Output paths are relative to the bootstrap checkout.
 - `agent-bootstrap environment build --target <path> --allow-network | environment status --target <path> [--json] | environment prune --target <path> [--keep <count>] [--max-age-days <days>]` → Build reports key, cacheHit, size and any warning. Status reports key, state, hasLock and size. Prune reports removed keys.
 - `agent-bootstrap concierge [--target <path>] [--claude-auth <api-key|external>] [--continue] [--mode <m>] [--json]` → { status, next } after an interactive TTY session. Transcript goes to stderr.
-- `agent-bootstrap workplace --target <path> [--claude-auth <api-key|external>] [--continue] [--mode <m>] [--dev-bridge [--dev-bridge-host-checks]]` → Text output with the optional loopback URL.
+- `agent-bootstrap workplace --target <path> [--claude-auth <api-key|external>] [--continue] [--mode <m>] [--dev-bridge [--dev-bridge-host-checks] [--dev-bridge-port <n>] [--dev-bridge-allow-origin <https-origin>]]` → Text output includes the loopback URL with --dev-bridge and a second, remote URL with --dev-bridge-allow-origin.
 - `agent-bootstrap sandbox shell [--target <path>] [--profile <name>] [--allow <host:port>]... [--mount-dir <host>:<guest>[:ro]]... [--json | --run]` → A plan with the pinned image, configured resources, egress allowlist, requested mounts, lifetime and audit path. Use --run from an operator TTY to start the VM.
 - `agent-bootstrap project add <path> [--name <name>] | project list | project show <name> | project move <name> <path> | project remove <name> | project approve <name>` → Project record, list of records, or a confirmation object.
 - `agent-bootstrap config edit [--project <name>]` → { edited: true } after the editor exits and file validation succeeds.

@@ -243,6 +243,43 @@ exceeds eight minutes or the launcher is killed, run `agent-bootstrap doctor`
 and follow its recovery instructions. The launcher also requests cleanup
 when its parent command exits and closes the lifeline.
 
+### Open the Workplace from your phone over Tailscale
+
+On the Mac, replace `<port>`, `<host>`, and `<tailnet>` with your values.
+Pick a fixed port from 1024 to 65535. Use the Mac's own `ts.net` name, in
+lowercase.
+
+1. Start Tailscale Serve with `tailscale serve --bg --https=443 http://127.0.0.1:<port>`.
+2. Start Workplace with `agent-bootstrap workplace --target /path/to/project --dev-bridge --dev-bridge-port <port> --dev-bridge-allow-origin https://<host>.<tailnet>.ts.net`.
+3. Open the second URL printed at startup on your phone.
+
+If the port is in use, Workplace stops with `dev-bridge-port-in-use`.
+Without `--dev-bridge-port` the port is random, so point Tailscale Serve
+at the port in the printed loopback URL.
+
+Read these before you use it:
+
+- Never use Tailscale Funnel for this. Funnel publishes the service to the
+  internet. `tailscale serve` keeps it inside your tailnet.
+- Any tailnet device holding the URL is a full human operator, including
+  host-check approval when `--dev-bridge-host-checks` is enabled. If others
+  share the tailnet, or you share the Mac with other tailnets, restrict
+  access to the Mac with tailnet ACLs.
+- The token in the URL fragment is the credential. Do not share it. Move the
+  URL to the phone by a direct channel rather than a synced clipboard, notes,
+  or messages, and delete any copy afterwards. Reloading the page drops the
+  token, so open the URL again.
+- Do not serve other apps on the same `https://<host>.<tailnet>.ts.net`
+  origin.
+- `--bg` keeps serving after Workplace exits and across restarts. Stop it with
+  `tailscale serve --https=443 off`.
+
+The bridge still binds only to `127.0.0.1`. The origin flag only widens the
+accepted `Host` and WebSocket `Origin` headers, and the bridge checks each
+header independently. Any device that reaches the bridge can use up its
+connection slots for clients that have not sent the token yet. Use ACLs to
+limit which devices can reach it.
+
 ## Choose what the Reviewer can decide
 
 **任せ方** controls the defaults for **Goal の登録**, **Task の登録**, and

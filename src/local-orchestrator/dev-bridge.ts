@@ -13,6 +13,54 @@ const headers = {
   "Referrer-Policy": "no-referrer",
   "Cache-Control": "no-store",
 };
+
+export class DevBridgePortInUseError extends Error {
+  readonly code = "dev-bridge-port-in-use";
+  readonly port: number;
+  constructor(port: number) {
+    super(`Dev bridge port ${port} is already in use`);
+    this.port = port;
+  }
+}
+
+export function parseAllowedOrigin(value: string): {
+  origin: string;
+  hosts: readonly string[];
+} {
+  const invalid = () =>
+    new Error(
+      "--dev-bridge-allow-origin must be a lowercase https origin such as https://<host>.<tailnet>.ts.net",
+    );
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw invalid();
+  }
+  const { hostname, port } = url;
+  const labels = hostname.split(".");
+  if (
+    url.protocol !== "https:" ||
+    url.username ||
+    url.password ||
+    url.pathname !== "/" ||
+    url.search ||
+    url.hash ||
+    value !== url.origin ||
+    port === "0" ||
+    hostname.length > 253 ||
+    labels.some(
+      (label) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label),
+    ) ||
+    /(?:^|\.)[0-9]+$/.test(hostname)
+  )
+    throw invalid();
+  return {
+    origin: url.origin,
+    hosts: port ? [url.host] : [hostname, `${hostname}:443`],
+  };
+}
+
 export const operatorBridgeMethods: ReadonlySet<string> = new Set([
   "inbox.list",
   "inbox.markSeen",
@@ -84,6 +132,7 @@ declare const Bun: {
   serve(options: {
     hostname: string;
     port: number;
+    reusePort: boolean;
     development: boolean;
     error(error: Error): Response;
     fetch(request: Request, server: Server): Response | undefined;
@@ -103,7 +152,23 @@ export function startDevBridge(options: {
   api: string;
   assets: ReadonlyMap<string, Asset>;
   allowHostChecks?: boolean;
+  port?: number;
+  allowOrigin?: string;
 }) {
+  const allowed =
+    options.allowOrigin === undefined
+      ? undefined
+      : parseAllowedOrigin(options.allowOrigin);
+  const responseHeaders = allowed
+    ? {
+        ...headers,
+        "Content-Security-Policy": csp.replace(
+          "connect-src 'self'",
+          `connect-src 'self' ${allowed.origin.replace(/^https:/, "wss:")}`,
+        ),
+      }
+    : headers;
+  const port = options.port ?? 0;
   const token = Buffer.from(
     crypto.getRandomValues(new Uint8Array(32)),
   ).toString("hex");
@@ -158,37 +223,51 @@ export function startDevBridge(options: {
     ws.close(code);
   }
 
-  const server = Bun.serve({
+  const serverOptions: Parameters<typeof Bun.serve>[0] = {
     hostname: address,
-    port: 0,
+    port,
+    // Refuse a second listener on the same fixed port, so no other process
+    // can take over connections that a reverse proxy forwards to it.
+    reusePort: false,
     development: false,
     error() {
-      return new Response(null, { status: 500, headers });
+      return new Response(null, { status: 500, headers: responseHeaders });
     },
     fetch(request, server) {
-      const host = `${address}:${server.port}`;
-      if (request.headers.get("host") !== host)
-        return new Response(null, { status: 403, headers });
+      const loopbackHost = `${address}:${server.port}`;
+      const host = request.headers.get("host");
+      if (
+        host !== loopbackHost &&
+        (host === null || !allowed?.hosts.includes(host))
+      )
+        return new Response(null, { status: 403, headers: responseHeaders });
       const { pathname } = new URL(request.url);
       const upgrade =
         pathname === "/ws" &&
         request.headers.get("upgrade")?.toLowerCase() === "websocket";
-      if (upgrade && request.headers.get("origin") !== `http://${host}`)
-        return new Response(null, { status: 403, headers });
+      const origin = request.headers.get("origin");
+      if (
+        upgrade &&
+        origin !== `http://${loopbackHost}` &&
+        origin !== allowed?.origin
+      )
+        return new Response(null, { status: 403, headers: responseHeaders });
       if (request.method !== "GET")
-        return new Response(null, { status: 405, headers });
+        return new Response(null, { status: 405, headers: responseHeaders });
       if (upgrade) {
         if (unauthenticated >= 16)
-          return new Response(null, { status: 503, headers });
-        if (server.upgrade(request, { data: {}, headers })) return;
-        return new Response(null, { status: 400, headers });
+          return new Response(null, { status: 503, headers: responseHeaders });
+        if (server.upgrade(request, { data: {}, headers: responseHeaders }))
+          return;
+        return new Response(null, { status: 400, headers: responseHeaders });
       }
       const asset = options.assets.get(
         pathname === "/" ? "/index.html" : pathname,
       );
-      if (!asset) return new Response(null, { status: 404, headers });
+      if (!asset)
+        return new Response(null, { status: 404, headers: responseHeaders });
       return new Response(Buffer.from(asset.body), {
-        headers: { ...headers, "Content-Type": asset.contentType },
+        headers: { ...responseHeaders, "Content-Type": asset.contentType },
       });
     },
     websocket: {
@@ -321,11 +400,28 @@ export function startDevBridge(options: {
         ws.data.socket?.destroy();
       },
     },
-  });
+  };
+  let server: Server;
+  try {
+    server = Bun.serve(serverOptions);
+  } catch (error) {
+    if (
+      port !== 0 &&
+      error instanceof Error &&
+      ("code" in error && error.code !== undefined
+        ? error.code === "EADDRINUSE"
+        : /\bEADDRINUSE\b|address already in use|is port \d+ in use\?/i.test(
+            error.message,
+          ))
+    )
+      throw new DevBridgePortInUseError(port);
+    throw error;
+  }
 
   let closing: Promise<void> | undefined;
   return {
     url: `http://${address}:${server.port}/#${token}`,
+    ...(allowed ? { remoteUrl: `${allowed.origin}/#${token}` } : {}),
     close(sessionEnded = false) {
       if (!closing) {
         if (sessionEnded)
