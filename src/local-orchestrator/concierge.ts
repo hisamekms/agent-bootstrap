@@ -32,6 +32,7 @@ import { claudeRoleHarness, codexRoleHarness, guestOf } from "../actors.ts";
 import {
   CLAUDE_CODE,
   CLAUDE_CODE_BUILDS,
+  CLAUDE_CODE_INSTRUCTION_ENV,
   claudeCodeGuestSetup,
   claudeCodeProvider,
   claudeCodeTools,
@@ -206,8 +207,10 @@ EOF
       CLAUDE_CONFIG_DIR="$claude_config" ${secretEnv ? `${secretEnv}="$${secretEnv}"` : ""} \\
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 \\
       DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 \\
+      ${CLAUDE_CODE_INSTRUCTION_ENV.join(" ")} \\
       NODE_EXTRA_CA_CERTS="\${NODE_EXTRA_CA_CERTS:-}" TERM=xterm-256color \\
       ${CLAUDE_CODE.guestPath} --mcp-config /tmp/lo-mcp.json --strict-mcp-config --setting-sources '' \\
+      --disable-slash-commands \\
       --append-system-prompt 'At the start of each operator turn, call orchestrator get_inbox. Tell the operator about new action items using their host titles and IDs. For gates, direct the operator to the host panel if available or the operator CLI. Only the operator can answer gates. Never claim to have answered a gate. The host starts Task decomposition automatically after a Goal is approved. Check list_goals or get_goal for decomposition status and its executionId. Use wait_execution with that ID to wait and report the result. If decomposition is retryable, direct the operator to the Goal overview to retry. If turn reason is empty-decomposition, the Planner produced no Tasks; offer to request a new plan.' \\
       "$@" --model '${model}' --permission-mode ${mode}${options.continue ? " --continue" : ""}
   `;

@@ -33,7 +33,7 @@ The target store records host-check start and finish audit events. [Host checks 
 
 | Threat                                         | Intended control and evidence                                                                                                                                                                                 |
 | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Hostile repository instructions                | Treat file content as data. Capability checks and sandbox permissions apply regardless of agent instructions.                                                                                                 |
+| Hostile repository instructions                | Disable harness instruction autoloading for every role. Treat file content as data. Capability checks and sandbox permissions still apply.                                                                    |
 | Malicious tool output or fabricated references | Treat tool output as data. Validate schemas, scope references to the task and invocation, and verify host-computed artifact digests.                                                                          |
 | Secret leakage                                 | Keep API keys in Keychain and out of guest inheritance, output, and audit records. Restrict persistent configuration mounts and gateway policy to the configured Claude actor groups.                         |
 | Host or cross-workspace access                 | Restrict mounts, writable roots, and network. Test negative access using disposable canaries, including the Coordinator. A sandbox or host compromise remains a residual risk.                                |
@@ -92,6 +92,35 @@ can write to the clipboard, OSC 8 can display deceptive links, and title
 escapes can alter the window title. Terminal report queries can return
 emulator or session information to the guest over terminal input. Disable
 OSC 52 clipboard access in the terminal emulator before attaching.
+
+## Harness instruction files
+
+Claude Code and Codex run with repository and user instruction autoloading
+disabled for every role. Claude Code sets `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`
+and `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, and passes `--setting-sources ''`.
+The host's managed settings also set `autoMemoryEnabled: false` and put the
+built-in AGENTS.md plugin in `managed-only` mode. The Concierge also passes
+`--disable-slash-commands`.
+
+Codex sets `project_doc_max_bytes=0` and starts with an empty per-run
+`CODEX_HOME`. Planner, Reviewer, and Coordinator also start with an empty
+`HOME`. Worker keeps `HOME` for its tools, so only the skills catalog switch
+keeps its `~/.agents/skills` out of the prompt. The launch disables the skills
+catalog, bundled skills, hooks, plugins, and memories. Codex `exec` also passes
+`--ignore-user-config --ignore-rules`. With an empty `CODEX_HOME` the project
+is untrusted, so its `.codex/` configuration is not read. The prelude fails if
+the image carries system Codex configuration under `/etc/codex`.
+
+The switches are version-specific. Rerun `test/harness-instruction-canary.test.ts`
+when either harness pin changes. Set `AGENT_BOOTSTRAP_CANARY_CLAUDE` or
+`AGENT_BOOTSTRAP_CANARY_CODEX` to the respective host binary to enable its
+loopback fixture test. The Claude test requires the pinned version. The Codex
+test runs the host build, which can differ from the guest pin.
+
+The Concierge keeps a persistent `HOME` and session history, so prior session
+content can carry forward even with instruction loading and auto memory
+disabled. The system prompt still carries Git status and branch names. The
+Planner can still read `/review/repo/AGENTS.md` as task data.
 
 ## Runtime observability
 

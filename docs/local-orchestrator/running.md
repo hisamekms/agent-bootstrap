@@ -386,6 +386,8 @@ working directory. The launcher uses the target's local `main` regardless of
 the checked-out branch. For Task planning, Planner context comes from the
 Goal's pinned commit and includes the target's `AGENTS.md`, `README.md`,
 and tracked file listing.
+The harnesses do not auto-load the target's `AGENTS.md` or `CLAUDE.md`.
+Planner receives `AGENTS.md` as data in its task context.
 For agent-bootstrap, Planner context also includes its local-orchestrator
 docs.
 

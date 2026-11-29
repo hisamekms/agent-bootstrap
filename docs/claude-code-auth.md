@@ -14,6 +14,8 @@ For API-key mode, set `claude.apiKey.keychainService` and provision that
 service in Keychain. Use `agent-bootstrap doctor --target <path>` to check
 the project and the Keychain entry. Both modes use host-managed Claude
 permissions. Output credential screening also applies in `api-key` mode.
+The switches that disable instruction files and auto memory apply in every
+authentication mode.
 `claude.leakPatterns` can add screening patterns. Built-in screening
 remains active, so keep fixtures that resemble credentials out of agent
 outputs and collected artifacts. Set additional failure mappings in

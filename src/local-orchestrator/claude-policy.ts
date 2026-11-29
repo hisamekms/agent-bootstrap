@@ -36,6 +36,17 @@ export const orchestratorMcp = {
 // S5 containment applies to the Executor shell in secret-file runs.
 export const SECRET_EXECUTOR_SHELL = true;
 
+/** Managed settings that turn off auto memory and keep the built-in AGENTS.md
+ * plugin (Claude Code 2.1.332) from loading repository files. */
+export const CLAUDE_MANAGED_INSTRUCTION_SETTINGS = {
+  autoMemoryEnabled: false,
+  pluginConfigs: {
+    "cc-plugin-agents-md@builtin": {
+      options: { instructionFiles: "managed-only" },
+    },
+  },
+} as const;
+
 export function managedClaudeSettings(
   actor: ClaudeActor,
   shell = false,
@@ -63,6 +74,7 @@ export function managedClaudeSettings(
         ...(actor === "Executor" && shell && !mounts.length ? ["Bash"] : []),
       ];
   return {
+    ...CLAUDE_MANAGED_INSTRUCTION_SETTINGS,
     disableAllHooks: true,
     allowManagedMcpServersOnly: true,
     allowedMcpServers: concierge
