@@ -1025,6 +1025,30 @@ test("Problems drafts do not submit input and retry uses the displayed retry cou
   ]);
 });
 
+test("Problems retry directs the operator to clear a blocked host check", async (t) => {
+  const { click } = decisionDocument(t);
+  const root = problemActions(
+    {
+      async request(method) {
+        assert.equal(method, "task.retry");
+        throw new Error("host-check-blocked");
+      },
+    },
+    failure,
+    "文書",
+    () => [],
+    () => {},
+    () => assert.fail("Blocked retry must not produce a receipt"),
+  ) as unknown as TestElement;
+  click("retry:task-id", root);
+  click("confirm:task-id", root);
+  await settle();
+  assert.match(
+    root.textContent,
+    /先に Workplace の Task 詳細でホストチェックのブロックを解除してください。/,
+  );
+});
+
 test("discard binds the confirmed branch head, requires reconfirmation, and refuses unreadable heads", async (t) => {
   const { click, findAction } = decisionDocument(t);
   const calls: Array<[string, unknown]> = [];
@@ -2113,6 +2137,105 @@ test("Task detail renders the Executor reason and a collapsed text-only report",
   assert.equal(output.querySelector("pre")?.visibleText, report);
   assert.equal(output.querySelector("img"), undefined);
 });
+
+for (const status of ["tampered", "host-fault"] as const)
+  test(`Workplace Task detail requires confirmation to clear a ${status} host check`, async (t) => {
+    const { elements, click, findAction } = hostDocument(t);
+    const methods = createPreviewMethods(
+      () => {},
+      () => {},
+    );
+    const goal = methods["goal.get"]({ id: "G1" });
+    const task = methods["task.get"]({ id: goal.tasks[0]!.id });
+    const job = {
+      status,
+      name: "fixture-check",
+      proposalId: "check-a",
+      taskId: task.id,
+      msbHome: null,
+      ...(status === "host-fault" &&
+        ({
+          fault: "cleanup",
+          signal: "SIGABRT",
+        } as const)),
+    } as const;
+    task.hostCheckJob = job;
+    const tail = "[REDACTED] <img src=x onerror=alert(1)>";
+    if (status === "host-fault")
+      task.hostChecks = [
+        {
+          name: job.name,
+          exitStatus: null,
+          signal: "SIGABRT",
+          durationMs: 20,
+          timedOut: false,
+          stdoutDigest: "a".repeat(64),
+          stderrDigest: "b".repeat(64),
+          cleanupFailed: true,
+          tampered: false,
+          tail,
+        },
+      ];
+    const requests: Methods["hostCheck.clearInterrupted"]["params"][] = [];
+    methods["hostCheck.clearInterrupted"] = (params) => {
+      requests.push(params);
+      delete task.hostCheckJob;
+      return { id: params.id };
+    };
+    const host = createHostPanel({
+      socket: { readyState: 1 },
+      async request<M extends keyof Methods>(
+        method: M,
+        params: Methods[M]["params"],
+      ) {
+        return methods[method](params);
+      },
+    } as unknown as WorkplaceChannel);
+    const goals = elements.get("goal-content")!;
+    host.connect();
+    elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+    await settle();
+    click(goal.id, goals);
+    await settle();
+    click(task.id, goals);
+    await settle();
+    assert.match(
+      goals.visibleText,
+      status === "tampered"
+        ? /ホストチェック後に改変を検出/
+        : /ホストチェックでホスト側のエラーが発生/,
+    );
+    if (status === "host-fault") {
+      assert.match(
+        goals.querySelector(".banner-danger")?.visibleText ?? "",
+        /cleanup.*SIGABRT/,
+      );
+      const detail = goals.find(
+        (node) =>
+          node.tag === "details" &&
+          node.querySelector(":scope > summary")?.textContent === "Task の詳細",
+      );
+      assert.ok(detail);
+      detail.open = true;
+      const result = detail.querySelector("details")!;
+      assert.match(result.visibleText, /fixture-check.*SIGABRT/);
+      result.open = true;
+      assert.equal(result.querySelector("pre")?.visibleText, tail);
+      assert.equal(result.querySelector("img"), undefined);
+    }
+    assert.match(goals.visibleText, /fixture-check/);
+    click("clear-host-check", goals);
+    await settle();
+    assert.equal(findAction("clear-host-check:confirm", goals)?.disabled, true);
+    assert.deepEqual(requests, []);
+    const input = byName(goals, "確認の文言")!;
+    input.value = "clear-interrupted-host-check check-a";
+    input.dispatchEvent(new Event("input"));
+    click("clear-host-check:confirm", goals);
+    await settle();
+    assert.deepEqual(requests, [{ id: "check-a", confirm: input.value }]);
+    assert.equal(findAction("clear-host-check", goals), undefined);
+  });
 
 test("Goal publishing binds the fresh head and refreshes conflicts before accepting another phrase", async (t) => {
   const { click, findAction } = decisionDocument(t);

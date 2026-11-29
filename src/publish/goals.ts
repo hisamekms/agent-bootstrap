@@ -338,12 +338,20 @@ export class GoalPublisher {
   }
 
   async #runCycle(now: number) {
-    const optIn = this.#store.goalPublishOptIn(this.#config.enabled);
+    const hostCheck = this.#store.hostCheckJob();
+    if (hostCheck?.status === "running") return;
+    // Recording an opt-in can change Goal state. A blocked cycle only polls
+    // existing open PRs and can disarm auto-merge.
+    const optIn = hostCheck
+      ? null
+      : this.#store.goalPublishOptIn(this.#config.enabled);
     this.#cycleDelay = optIn === null ? idleCycleDelay : activeCycleDelay;
     for (const goal of this.#store.listGoals()) {
-      if (this.#stopped) return;
+      const block = this.#store.hostCheckJob();
+      if (this.#stopped || block?.status === "running") return;
       const { id } = goal;
       const record = this.#store.goalPublishRecord(id);
+      if (block && record?.pr?.state !== "open") continue;
       const opening = record?.pendingMutation?.step === "open-pr";
       if (
         optIn === null &&
@@ -354,8 +362,10 @@ export class GoalPublisher {
         continue;
       try {
         if ((this.#retry.get(id)?.next ?? 0) > now) continue;
-        if (record?.pr?.state === "merged") this.#store.reconcileMergedGoal(id);
+        if (!block && record?.pr?.state === "merged")
+          this.#store.reconcileMergedGoal(id);
         else if (
+          !block &&
           opening &&
           (optIn === null || record.failure || goal.status === "cancelled")
         )
@@ -417,7 +427,7 @@ export class GoalPublisher {
         const start = Number.isFinite(opened) ? Math.min(opened, now) : now;
         let changed = false;
         try {
-          changed = await this.#poll(goal, record, now, optIn !== null);
+          changed = await this.#poll(goal, record, now, this.#config.enabled);
         } finally {
           const latest = this.#store.goalPublishRecord(id);
           const needsDisarm =
@@ -448,7 +458,7 @@ export class GoalPublisher {
     } else {
       this.#polling.delete(id);
     }
-    if (this.#stopped) return;
+    if (this.#stopped || this.#store.hostCheckJob()) return;
 
     const latest = this.#store.goalPublishRecord(id);
     if (!this.#store.goalReviewPathsIfAvailable(id, latest?.pr)) return;
@@ -546,8 +556,13 @@ export class GoalPublisher {
     id: string,
     expectedHead: string,
     expectedPr?: GoalPublishConfirmationPr,
+    origin: "cli" | "operator-ui" = "cli",
     operatorTitle?: string,
   ) {
+    if (origin !== "cli" && origin !== "operator-ui")
+      throw new OrchestratorStoreError("approval-forbidden");
+    if (operatorTitle !== undefined && origin !== "operator-ui")
+      throw new OrchestratorStoreError("approval-forbidden");
     if (!this.#config.enabled) throw new PublishError("publish-disabled");
     const goal = this.#store.getGoal(id);
     if (!goal) throw new OrchestratorStoreError("not-found");
@@ -575,6 +590,8 @@ export class GoalPublisher {
     if (operation !== "close" && !mergeMethods.includes(operation))
       throw new OrchestratorStoreError("invalid-transition");
     if (this.#stopped) throw new PublishError("publish-disabled");
+    if (this.#store.hostCheckJob())
+      throw new OrchestratorStoreError("host-check-blocked");
     const release = lockPublisher(this.#directory);
     let authorizedGoalId: string | undefined;
     try {
@@ -766,6 +783,8 @@ export class GoalPublisher {
   }
 
   async verifyRecordedReviewBase(id: string) {
+    if (this.#store.hostCheckJob())
+      throw new OrchestratorStoreError("host-check-blocked");
     const release = lockPublisher(this.#directory);
     try {
       const record = this.#store.goalPublishRecord(id);
@@ -803,7 +822,8 @@ export class GoalPublisher {
         if (
           error.code === "stale-confirmation" ||
           error.code === "human-review-required" ||
-          error.code === humanReviewDiffUnavailable
+          error.code === humanReviewDiffUnavailable ||
+          error.code === "host-check-blocked"
         )
           throw error;
         if (authorization && error.code === "invalid-transition")
@@ -821,6 +841,8 @@ export class GoalPublisher {
     let authorized = false;
     try {
       if (!this.#store.goalBaseReviewEnabled) return;
+      if (this.#store.hostCheckJob())
+        throw new OrchestratorStoreError("host-check-blocked");
       if (!pr.baseHead) return true as const;
       await this.#provider.ensureReviewBase(
         destination,
@@ -838,8 +860,10 @@ export class GoalPublisher {
       );
     } catch (error) {
       if (
-        error instanceof PublishError &&
-        error.code === "publish-audit-failed"
+        (error instanceof PublishError &&
+          error.code === "publish-audit-failed") ||
+        (error instanceof OrchestratorStoreError &&
+          error.code === "host-check-blocked")
       )
         throw error;
       this.#record(id, "publish.base-fetch", null, {
@@ -865,6 +889,8 @@ export class GoalPublisher {
     operatorTitle?: string,
   ) {
     if (this.#stopped) throw new PublishError("publish-disabled");
+    if (this.#store.hostCheckJob())
+      throw new OrchestratorStoreError("host-check-blocked");
     const release = lockPublisher(this.#directory);
     try {
       await this.#publishLocked(goal, head, manual, expectedPr, operatorTitle);
@@ -1348,7 +1374,8 @@ export class GoalPublisher {
     } catch (error) {
       if (
         error instanceof OrchestratorStoreError &&
-        error.code === "stale-confirmation"
+        (error.code === "stale-confirmation" ||
+          error.code === "host-check-blocked")
       )
         throw error;
       const code =
@@ -1609,11 +1636,18 @@ export class GoalPublisher {
       pr.state === "open" && pr.autoMerge !== "off"
         ? record.disarmFailure
         : undefined;
-    const reviewBaseUnavailable =
-      pr.state === "open" && !foreign
-        ? await this.#reviewBaseUnavailable(id, record.destination, pr)
-        : undefined;
     const previous = record.pr;
+    let reviewBaseUnavailable: true | undefined;
+    if (pr.state === "open" && !foreign) {
+      if (!this.#store.hostCheckJob())
+        reviewBaseUnavailable = await this.#reviewBaseUnavailable(
+          id,
+          record.destination,
+          pr,
+        );
+      else if (previous?.baseHead === pr.baseHead)
+        reviewBaseUnavailable = record.reviewBaseUnavailable;
+    }
     let next = record;
     if (
       manualOutcome ||
@@ -1690,6 +1724,7 @@ export class GoalPublisher {
   ) {
     const release = lockPublisher(this.#directory);
     try {
+      if (this.#store.hostCheckJob()?.status === "running") return false;
       const latest = this.#store.goalPublishRecord(goal.id);
       if (
         latest?.pr?.state !== "open" ||
@@ -1703,6 +1738,7 @@ export class GoalPublisher {
           latest.pr.number,
         );
       } catch {
+        if (this.#store.hostCheckJob()?.status === "running") return false;
         if (latest.pollFailure === undefined && !latest.prActionOutcome)
           this.#record(
             goal.id,
@@ -1716,6 +1752,7 @@ export class GoalPublisher {
           );
         return false;
       }
+      if (this.#store.hostCheckJob()?.status === "running") return false;
       try {
         return (
           (await this.#observePr(

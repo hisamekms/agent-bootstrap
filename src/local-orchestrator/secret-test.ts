@@ -1,3 +1,4 @@
+import { withVmJob } from "./vm-job.ts";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -663,33 +664,35 @@ export async function runSecretTest(
     layers.config.profileResources,
   );
   const baseImage = profiles.get("base").image;
-  const root = await mkdtemp(join(await secretSocketRoot(), "ab-test-"));
-  try {
-    const value = await readKeychainSecret(definition.keychainService);
+  return withVmJob(host.env, async () => {
+    const root = await mkdtemp(join(await secretSocketRoot(), "ab-test-"));
     try {
-      const report = await runProbe(
-        root,
-        checkout,
-        { binary, home },
-        resolveClaudeModel(effective),
-        profiles,
-        variable,
-        value,
-        commitMessageRequired,
-      );
-      if (report.pass)
-        recordSecretTestPass(
-          userStateDirectory(host.env),
+      const value = await readKeychainSecret(definition.keychainService);
+      try {
+        const report = await runProbe(
+          root,
+          checkout,
+          { binary, home },
+          resolveClaudeModel(effective),
+          profiles,
           variable,
-          undefined,
-          baseImage,
+          value,
           commitMessageRequired,
         );
-      return report;
+        if (report.pass)
+          recordSecretTestPass(
+            userStateDirectory(host.env),
+            variable,
+            undefined,
+            baseImage,
+            commitMessageRequired,
+          );
+        return report;
+      } finally {
+        value.fill(0);
+      }
     } finally {
-      value.fill(0);
+      await rm(root, { recursive: true, force: true });
     }
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
+  });
 }

@@ -1,3 +1,4 @@
+import { withVmJob } from "../local-orchestrator/vm-job.ts";
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { loadConfig, projectConfigDirectory } from "../config/layers.ts";
@@ -362,34 +363,36 @@ export async function buildEnvironment(
     config.environment,
     environmentProfileName(profile.image),
   );
-  const result = await buildEnvironmentPlan(
-    plan,
-    {
-      tree,
-      profile,
-      allow: config.environment?.allow ?? [],
-    },
-    {
-      env: host.env,
-      store,
-      profileResources: config.profileResources,
-      ...(target.bootstrapRoot && { bootstrapRoot: target.bootstrapRoot }),
-      ...(signal && { signal }),
-      ...(host.openGateway && { openGateway: host.openGateway }),
-      run(args, timeout, extra, signal) {
-        return host.command(
-          "mise",
-          [...MISE_MSB, ...args],
-          {
-            ...offlineMiseEnv(host.env),
-            MSB_HOME: home.path,
-            ...extra,
-          },
-          timeout,
-          signal,
-        );
+  const result = await withVmJob(host.env, () =>
+    buildEnvironmentPlan(
+      plan,
+      {
+        tree,
+        profile,
+        allow: config.environment?.allow ?? [],
       },
-    },
+      {
+        env: host.env,
+        store,
+        profileResources: config.profileResources,
+        ...(target.bootstrapRoot && { bootstrapRoot: target.bootstrapRoot }),
+        ...(signal && { signal }),
+        ...(host.openGateway && { openGateway: host.openGateway }),
+        run(args, timeout, extra, signal) {
+          return host.command(
+            "mise",
+            [...MISE_MSB, ...args],
+            {
+              ...offlineMiseEnv(host.env),
+              MSB_HOME: home.path,
+              ...extra,
+            },
+            timeout,
+            signal,
+          );
+        },
+      },
+    ),
   );
   const { key, cacheHit, size, warning } = result;
   return {

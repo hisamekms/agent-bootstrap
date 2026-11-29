@@ -2682,6 +2682,7 @@ function taskDetail(
   pending: PanelInboxItem | undefined,
   openDecisions: () => void,
   command: string | undefined,
+  hostCheckClear: Node | undefined,
 ) {
   const current = task.failure?.stage ?? task.stage;
   const currentIndex = taskStages.findIndex((stage) => stage === current);
@@ -2738,6 +2739,7 @@ function taskDetail(
         ]
       : []),
     ...failureCard(task, command),
+    ...(hostCheckClear ? [hostCheckClear] : []),
     group(
       "header",
       "card",
@@ -2794,6 +2796,43 @@ function taskDetail(
               ),
             ]
           : []),
+      ...(task.hostChecks?.length
+        ? [
+            sectionTitle("ホストチェックの結果"),
+            ...task.hostChecks.map(
+              ({
+                name,
+                exitStatus,
+                signal,
+                timedOut,
+                failure,
+                cleanupFailed,
+                tampered,
+                tail,
+              }) =>
+                group(
+                  "details",
+                  "",
+                  textElement(
+                    "summary",
+                    [
+                      name,
+                      exitStatus !== null && `終了コード ${exitStatus}`,
+                      signal,
+                      timedOut && "タイムアウト",
+                      failure,
+                      cleanupFailed && "cleanup",
+                      tampered && "改変を検出",
+                    ]
+                      .filter(Boolean)
+                      .join(" · "),
+                    "meta",
+                  ),
+                  ...(tail ? [textElement("pre", tail, "model-content")] : []),
+                ),
+            ),
+          ]
+        : []),
       ...(task.category
         ? [modelBox("Planner の申告カテゴリー", [task.category])]
         : []),
@@ -2892,6 +2931,54 @@ function taskDetail(
 }
 
 type OperatorRequest = Pick<WorkplaceChannel, "request">;
+
+function hostCheckBlock(
+  channel: OperatorRequest,
+  job: NonNullable<TaskDetail["hostCheckJob"]>,
+  refresh: () => void,
+) {
+  const { name, status, msbHome, proposalId, fault, signal } = job;
+  const [title, instructions] = (
+    {
+      tampered: [
+        "ホストチェック後に改変を検出",
+        "対象の設定と承認の状態を調べ、必要な修復をしてから解除してください。",
+      ],
+      interrupted: [
+        "ホストチェックが中断",
+        "MSB_HOME を調べ、残っている VM を片付けてから解除してください。",
+      ],
+      "host-fault": [
+        "ホストチェックでホスト側のエラーが発生",
+        "エラーの原因を解消してから解除してください。ホストチェックには再承認が必要です。",
+      ],
+    } as const
+  )[status];
+  return group(
+    "div",
+    "card banner-danger",
+    sectionTitle(title),
+    textElement("p", name),
+    ...(fault ? [textElement("code", fault)] : []),
+    ...(signal ? [textElement("code", signal)] : []),
+    ...(msbHome ? [textElement("code", msbHome)] : []),
+    confirmedAction(
+      "ホストチェックのブロックを解除",
+      "clear-host-check",
+      async () => ({
+        lines: [instructions],
+        phrase: `clear-interrupted-host-check ${proposalId}`,
+        danger: true,
+        apply: (confirm) =>
+          channel.request("hostCheck.clearInterrupted", {
+            id: proposalId,
+            confirm,
+          }),
+      }),
+      refresh,
+    ),
+  );
+}
 
 function confirmedAction(
   label: string,
@@ -4293,7 +4380,9 @@ export function problemActions(
                     ? "Goal は作業中のため、取り消せません。"
                     : code === "task-retry-changed"
                       ? "Task が変わりました。もう一度確認してください。"
-                      : "操作を確定できませんでした。";
+                      : code === "host-check-blocked"
+                        ? "先に Workplace の Task 詳細でホストチェックのブロックを解除してください。"
+                        : "操作を確定できませんでした。";
           });
       },
       danger ? "btn danger" : "btn primary",
@@ -5591,7 +5680,9 @@ export function createHostPanel(
           const decision = pending.find(
             (item) => item.subject.taskId === detail.id,
           );
-          const command = retryCommand(detail.id, items);
+          const command = detail.hostCheckJob
+            ? undefined
+            : retryCommand(detail.id, items);
           renderWork(
             [detail, decision?.id, command, goalTitle(detail.goalId)],
             () =>
@@ -5601,6 +5692,13 @@ export function createHostPanel(
                 decision,
                 () => navigate({ tab: "decisions" }, decision?.id),
                 command,
+                detail.hostCheckJob
+                  ? hostCheckBlock(
+                      channel,
+                      detail.hostCheckJob,
+                      () => void refresh(false),
+                    )
+                  : undefined,
               ),
             detail,
           );

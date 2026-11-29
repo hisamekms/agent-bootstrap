@@ -1,4 +1,5 @@
 import { isBunProfile } from "../sandbox-profiles.ts";
+import { tryLockVmJob } from "./vm-job.ts";
 import {
   goalHumanReviewReader,
   humanReviewReason,
@@ -559,6 +560,7 @@ async function execute(
     case "merge-goal":
     case "close-goal-pr": {
       if (!publisher) return refuse(io, "publish-disabled");
+      if (store.hostCheckJob()) return refuse(io, "host-check-blocked");
       const goal = store.getGoal(command.id);
       if (!goal) return refuse(io, "not-found");
       const operation =
@@ -714,6 +716,7 @@ async function execute(
     }
     case "reconcile": {
       const rows = store.reconciliationPreview();
+      const recoverySlot = directory ? () => tryLockVmJob(env) : undefined;
       const count =
         rows.sessions.length + rows.executions.length + rows.tasks.length;
       if (count > 0) {
@@ -736,7 +739,9 @@ async function execute(
                 directory,
                 rows.tasks,
               ),
+              recoverySlot,
             );
+      if (!count) store.recoverHostCheck(recoverySlot);
       await writeCheckedJson({ reconciled });
       return 0;
     }
@@ -859,9 +864,13 @@ async function execute(
                     scan,
                   )
                 : undefined;
+          const hostChecks = store.hostCheckResults(task.id);
+          const hostCheckJob = store.blockedHostCheck();
           await writeCheckedJson({
             ...task,
             ...usage,
+            ...(hostChecks.length && { hostChecks }),
+            ...(hostCheckJob && { hostCheckJob }),
             budgetTokens: usage.tokens,
             totalTokens: store.taskTokens(task.id),
             ...(rejectedPaths && { rejectedPaths }),

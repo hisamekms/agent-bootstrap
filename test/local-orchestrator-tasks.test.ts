@@ -4,6 +4,17 @@ import {
 } from "../src/local-orchestrator/human-review-paths.ts";
 
 import {
+  tryStartVmJob,
+  tryLockVmJob,
+  withVmJob,
+} from "../src/local-orchestrator/vm-job.ts";
+import {
+  emptyHostCheckOutcome,
+  LocalHostCheckRunner,
+  hostCheckHash,
+  type HostCheckRunner,
+} from "../src/local-orchestrator/host-check-run.ts";
+import {
   hostCheckDigest,
   recomputeHostCheckApprovalDigest,
   type HostCheckDeclaration,
@@ -72,6 +83,7 @@ import {
   projectStateDirectory,
   projectConfigDirectory,
   writePrivateConfig,
+  userStateDirectory,
 } from "../src/config/layers.ts";
 import { addProject } from "../src/config/projects.ts";
 import { configEnv, fixtureGit, initConfigRepo } from "./config-fixture.ts";
@@ -94,7 +106,7 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { claudeRoleHarness, codexRoleHarness } from "../src/actors.ts";
@@ -3047,6 +3059,7 @@ function stage3Fixture(
   protectedPaths?: () => readonly string[],
   onVerification?: (count: number) => void,
   mainAhead = false,
+  hostCheckRun?: Parameters<typeof createTaskExecutor>[0]["hostCheckRun"],
 ) {
   const { root, store } = state;
   const f = goalBaseFixture(state, true, policies, title, mainAhead);
@@ -3063,6 +3076,7 @@ function stage3Fixture(
     worker: () => harness,
     reviewer: harness,
     ...(hostChecks && { hostChecks }),
+    ...(hostCheckRun && { hostCheckRun }),
     ...(protectedPaths && { protectedPaths }),
     ...(verification
       ? { verification: { command: { argv: ["verify"], timeoutMs: 1000 } } }
@@ -3147,6 +3161,7 @@ function stage3Fixture(
     journal,
     verificationIds,
     verifications: () => verificationIds.length,
+    workerAttempts: () => workers,
     async proposal() {
       await work.drain();
       const proposal = store
@@ -3382,6 +3397,7 @@ function hostCheckFixture(
     link?: boolean;
     verification?: "revise-review" | "disabled";
     protectedPaths?: () => readonly string[];
+    hostCheckRun?: Parameters<typeof createTaskExecutor>[0]["hostCheckRun"];
   } = {},
 ) {
   const command = join(state.root, "fake-host-check");
@@ -3408,6 +3424,9 @@ function hostCheckFixture(
     () => declarations,
     options.link,
     options.protectedPaths,
+    undefined,
+    false,
+    options.hostCheckRun,
   );
   return {
     ...flow,
@@ -3425,6 +3444,771 @@ function hostCheckFixture(
 
 const panelAnswerer = { kind: "human", channel: "operator-ui" } as const;
 
+function authorizeHostRun(
+  store: OrchestratorStore,
+  gate: ReturnType<OrchestratorStore["activeHostCheckGates"]>[number],
+  combined = false,
+) {
+  return store.decide(gate.id, {
+    digest: gate.digest,
+    approvalDigest: gate.content.hostCheck.digest,
+    decision: "approve",
+    answerer: panelAnswerer,
+    ...(combined && {
+      integrateOnPass: {
+        acknowledgeProtected: gate.content.hostCheck.protectedPaths,
+      },
+    }),
+  });
+}
+
+const checkPassed = {
+  exitStatus: 0,
+  durationMs: 1,
+  timedOut: false,
+  stdoutDigest: hostCheckHash(""),
+  stderrDigest: hostCheckHash(""),
+  tail: "",
+};
+
+test(
+  "approved host checks run in order in the actor slot and combine with integration",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-host-run-");
+    const { store } = state;
+    const ran: string[] = [];
+    let locked = false;
+    const f = hostCheckFixture(state, undefined, {
+      protectedPaths: () => ["docs/"],
+      hostCheckRun: {
+        configFiles: [],
+        tryJobSlot() {
+          assert.ok(!locked);
+          locked = true;
+          return () => {
+            locked = false;
+          };
+        },
+        runner: {
+          async run({ check }) {
+            assert.ok(locked);
+            assert.equal(store.hostCheckJob()?.name, check.name);
+            ran.push(check.name);
+            return checkPassed;
+          },
+        },
+      },
+    });
+    f.declarations.push({ ...f.declarations[0]!, name: "second" });
+    const gate = await f.gate();
+    assert.deepEqual(ran, []);
+    assert.equal(locked, false);
+    const answer = {
+      digest: gate.digest,
+      decision: "approve",
+      answerer: panelAnswerer,
+      integrateOnPass: {
+        acknowledgeProtected: gate.content.hostCheck.protectedPaths,
+      },
+    } as const;
+    await assert.rejects(store.decideAsync(gate.id, answer), {
+      code: "stale-digest",
+    });
+    await store.decideAsync(gate.id, {
+      ...answer,
+      approvalDigest: gate.content.hostCheck.digest,
+    });
+    await f.work.drain();
+    assert.deepEqual(ran, ["local-check", "second"]);
+    assert.equal(locked, false);
+    assert.equal(f.head(), gate.content.candidate);
+    assert.equal(store.getTask(f.taskId)?.status, "succeeded");
+    assert.equal(
+      store.hasPassedHostChecks(
+        f.taskId,
+        gate.content,
+        gate.content.hostCheck.digest,
+      ),
+      true,
+    );
+    assert.equal(
+      store.hasPassedHostChecks(f.taskId, gate.content, "0".repeat(64)),
+      false,
+    );
+  },
+);
+
+test(
+  "a humanPaths change before running an approved check requires a separate integration answer",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-host-human-review-");
+    const { store } = state;
+    const f = hostCheckFixture(state, undefined, {
+      hostCheckRun: {
+        configFiles: [],
+        runner: {
+          async run() {
+            return checkPassed;
+          },
+        },
+      },
+    });
+    let patterns: readonly string[] = [];
+    store.configureHumanReview(
+      goalHumanReviewReader(f.directory, () => patterns),
+    );
+    const gate = await f.gate();
+    authorizeHostRun(store, gate, true);
+    patterns = ["docs/**"];
+    await f.work.drain();
+    assert.equal(f.head(), f.base);
+    assert.partialDeepStrictEqual(store.pendingIntegrations()[0], {
+      kind: "integration",
+      status: "pending",
+      humanReviewPaths: ["docs/a.md"],
+    });
+  },
+);
+
+test(
+  "separate integration approval needs a pass for the current host-check digest",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-host-separate-");
+    const { store } = state;
+    const f = hostCheckFixture(state, undefined, {
+      hostCheckRun: {
+        configFiles: [],
+        runner: {
+          async run() {
+            return checkPassed;
+          },
+        },
+      },
+    });
+    const gate = await f.gate();
+    authorizeHostRun(store, gate);
+    await f.work.drain();
+    assert.equal(f.head(), f.base);
+    const pending = store.pendingIntegrations()[0];
+    assert.ok(pending?.kind === "integration");
+    assert.partialDeepStrictEqual(
+      await operatorProposal(store, f.directory, pending.id),
+      {
+        kind: "integration",
+        hostChecksPassed: true,
+        verified: true,
+      },
+    );
+    assert.equal(
+      store.hasPassedHostChecks(
+        f.taskId,
+        pending.content,
+        gate.content.hostCheck.digest,
+      ),
+      true,
+    );
+    writeFileSync(f.command, "changed after passing");
+    approve(store, pending);
+    await f.work.drain();
+    assert.equal(f.head(), f.base);
+    assert.equal(store.getProposal(pending.id)?.status, "lapsed");
+    assert.equal(store.activeHostCheckGates()[0]?.status, "pending");
+  },
+);
+
+test(
+  "a host-check-bound proposal cannot integrate after its passed record is invalidated",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-host-proof-");
+    const { store } = state;
+    const f = hostCheckFixture(state, undefined, {
+      hostCheckRun: {
+        configFiles: [],
+        runner: {
+          async run() {
+            return checkPassed;
+          },
+        },
+      },
+    });
+    const gate = await f.gate();
+    authorizeHostRun(store, gate);
+    await f.work.drain();
+    const proposal = store.pendingIntegrations()[0];
+    assert.ok(proposal?.kind === "integration");
+    assert.equal(
+      store.integrationHostCheckDigest(proposal.id),
+      gate.content.hostCheck.digest,
+    );
+    using db = new Database(state.filename);
+    db.exec(
+      "UPDATE host_check_runs SET status = 'failed' WHERE status = 'passed'",
+    );
+    f.declarations.length = 0;
+    approve(store, proposal);
+    await f.work.drain();
+    assert.equal(store.getProposal(proposal.id)?.status, "lapsed");
+    assert.equal(f.head(), f.base);
+  },
+);
+
+for (const ending of ["exit 1", "sleep 60", "kill -KILL $$"])
+  test(
+    `a host check ending with ${ending} revises the same Task with a masked tail`,
+    gitTestOptions,
+    async () => {
+      using state = orchestratorFixture("lo-host-revision-");
+      const { store } = state;
+      const timedOut = ending === "sleep 60";
+      const signal = ending === "kill -KILL $$" ? "SIGKILL" : undefined;
+      const secret = "fixture-secret:/123";
+      const original = new LocalHostCheckRunner({
+        tempRoot: state.root,
+        excludedRoots: [],
+        readKeychain: async () => Buffer.from(secret),
+      });
+      const f = hostCheckFixture(state, undefined, {
+        hostCheckRun: { runner: original, configFiles: [] },
+      });
+      const hex = Buffer.from(secret).toString("hex");
+      const base64 = Buffer.from(secret).toString("base64");
+      writeFileSync(
+        f.command,
+        `#!/bin/sh
+grep -q "Candidate 1" docs/a.md || exit 0
+printf '%s\\n' "$SERVICE_KEY" ${base64} ${hex}
+echo "fixture failed" >&2
+${ending}
+`,
+        { mode: 0o700 },
+      );
+      const gate = await f.gate();
+      authorizeHostRun(store, gate);
+      await f.work.drain();
+      const [next] = store.activeHostCheckGates();
+      assert.ok(next && next.id !== gate.id);
+      assert.equal(next.status, "pending");
+      assert.equal(store.getTask(f.taskId)?.retries, 0);
+      const detail = await readOperatorTask(store, f.directory, f.taskId);
+      assert.equal(detail?.hostChecks?.[0]?.timedOut, timedOut);
+      assert.equal(f.workerAttempts(), 2);
+      const tail = detail?.hostChecks?.[0]?.tail;
+      const audit = store.listEvents({ subjectId: f.taskId, limit: 100 });
+      assert.match(tail ?? "", /fixture failed/);
+      assert.match(tail ?? "", /\[REDACTED\]/);
+      const events = await f.journal.read();
+      const revision = events.find(({ kind }) => kind === "revision.requested");
+      assert.ok(revision?.kind === "revision.requested");
+      const notes = Buffer.from(
+        await f.journal.readNote(revision.notes),
+      ).toString();
+      assert.ok(notes.includes("local-check") && notes.includes(tail!));
+      if (signal) {
+        assert.equal(detail?.hostCheckJob, undefined);
+        assert.partialDeepStrictEqual(detail?.hostChecks?.[0], {
+          exitStatus: null,
+          signal,
+          timedOut: false,
+        });
+        assert.partialDeepStrictEqual(
+          audit.find(({ kind }) => kind === "host-check.finished"),
+          {
+            data: {
+              exitStatus: null,
+              signal,
+              timedOut: false,
+              interrupted: false,
+            },
+          },
+        );
+        assert.match(notes, /terminated by SIGKILL/);
+      }
+      for (const value of [secret, base64, hex]) {
+        assert.ok(!notes.includes(value));
+        assert.ok(!JSON.stringify(detail).includes(value));
+        assert.ok(!JSON.stringify(audit).includes(value));
+      }
+    },
+  );
+
+for (const fault of [
+  "setup",
+  "keychain",
+  "executable-changed",
+  "archive-changed",
+  "archive-missing",
+  "archive-read",
+  "archive-unpack",
+  "artifact-unpack",
+  "spawn",
+  "no-exit-status",
+  "cleanup",
+] as const) {
+  test(
+    `host check ${fault} blocks without spending a Worker attempt`,
+    gitTestOptions,
+    async () => {
+      using state = orchestratorFixture("lo-host-fault-");
+      const { store } = state;
+      let runs = 0;
+      const f = hostCheckFixture(state, undefined, {
+        hostCheckRun: {
+          configFiles: [],
+          runner: {
+            async run() {
+              if (++runs > 1) return checkPassed;
+              if (fault === "setup") throw new Error("fixture setup failure");
+              if (fault === "cleanup")
+                return { ...checkPassed, exitStatus: 1, cleanupFailed: true };
+              if (fault === "no-exit-status")
+                return { ...checkPassed, exitStatus: null };
+              return emptyHostCheckOutcome(fault);
+            },
+          },
+        },
+      });
+      const gate = await f.gate();
+      authorizeHostRun(store, gate, true);
+      await f.work.drain();
+      assert.partialDeepStrictEqual(store.blockedHostCheck(), {
+        status: "host-fault",
+        fault,
+        proposalId: gate.id,
+      });
+      assert.partialDeepStrictEqual(
+        OrchestratorStore.inspectHostCheckJob(state.filename),
+        { status: "host-fault", fault },
+      );
+      assert.partialDeepStrictEqual(
+        await readOperatorTask(store, f.directory, f.taskId),
+        { hostCheckJob: { status: "host-fault", fault } },
+      );
+      assert.partialDeepStrictEqual(
+        store
+          .listEvents({ subjectId: f.taskId, limit: 100 })
+          .find(({ kind }) => kind === "host-check.finished"),
+        {
+          data:
+            fault === "cleanup" ? { cleanupFailed: true } : { failure: fault },
+        },
+      );
+      assert.partialDeepStrictEqual(store.getTask(f.taskId), {
+        status: "failed",
+        retries: 0,
+      });
+      assert.equal(store.getProposal(gate.id)?.status, "lapsed");
+      assert.equal(store.hostCheckRevision(f.taskId), undefined);
+      assert.equal(store.nextApprovedIntegration(), undefined);
+      assert.equal(f.head(), f.base);
+      assert.equal(f.workerAttempts(), 1);
+      assert.equal(
+        (await f.journal.read()).some(
+          ({ kind }) => kind === "revision.requested",
+        ),
+        false,
+      );
+      assert.throws(() => store.retryTask(f.taskId, 0), {
+        code: "host-check-blocked",
+      });
+      assert.throws(() => store.clearInterruptedHostCheck(gate.id, "cli"), {
+        code: "approval-forbidden",
+      });
+
+      store.clearInterruptedHostCheck(gate.id, "operator-ui");
+      await f.work.drain();
+      assert.equal(store.blockedHostCheck(), undefined);
+      const [next] = store.activeHostCheckGates();
+      assert.ok(next && next.id !== gate.id);
+      assert.equal(next.content.candidate, gate.content.candidate);
+      assert.equal(next.status, "pending");
+      assert.equal(runs, 1);
+      authorizeHostRun(store, next);
+      await f.work.drain();
+      assert.equal(runs, 2);
+      assert.equal(f.workerAttempts(), 1);
+      assert.equal(store.getTask(f.taskId)?.retries, 0);
+      assert.equal(store.pendingIntegrations()[0]?.status, "pending");
+    },
+  );
+}
+
+for (const when of ["started", "finished"] as const) {
+  test(
+    `host check fails closed when the ${when} audit write fails`,
+    gitTestOptions,
+    async () => {
+      using state = orchestratorFixture("lo-host-audit-");
+      let runs = 0;
+      const f = hostCheckFixture(state, undefined, {
+        hostCheckRun: {
+          configFiles: [],
+          runner: {
+            async run() {
+              runs++;
+              return emptyHostCheckOutcome("keychain");
+            },
+          },
+        },
+      });
+      const gate = await f.gate();
+      authorizeHostRun(state.store, gate, true);
+      using db = new Database(state.filename);
+      db.exec(`CREATE TRIGGER fail_audit BEFORE INSERT ON events
+      WHEN NEW.kind = 'host-check.${when}' BEGIN SELECT RAISE(ABORT, 'fixture'); END;`);
+      await assert.rejects(f.work.drain(), { code: "write-failed" });
+      assert.equal(runs, when === "started" ? 0 : 1);
+      assert.equal(f.head(), f.base);
+      assert.equal(state.store.nextApprovedIntegration(), undefined);
+      assert.equal(state.store.readyTasks(10, []).length, 0);
+      assert.equal(state.store.hostCheckResults(f.taskId).length, 0);
+      assert.equal(
+        state.store.hostCheckJob()?.status,
+        when === "finished" ? "running" : undefined,
+      );
+    },
+  );
+}
+
+test(
+  "a missing approved executable blocks as a setup fault",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-host-preflight-");
+    const { store } = state;
+    const f = hostCheckFixture(state, undefined, {
+      hostCheckRun: {
+        configFiles: [],
+        runner: {
+          async run() {
+            return assert.fail("runner must not start");
+          },
+        },
+      },
+    });
+    const gate = await f.gate();
+    authorizeHostRun(store, gate);
+    unlinkSync(f.command);
+    await f.work.drain();
+    assert.partialDeepStrictEqual(store.blockedHostCheck(), {
+      status: "host-fault",
+      fault: "setup",
+    });
+    assert.equal(store.getTask(f.taskId)?.retries, 0);
+    assert.equal(f.workerAttempts(), 1);
+    assert.equal(store.hostCheckRevision(f.taskId), undefined);
+  },
+);
+
+test(
+  "a legacy host fault queued for revision blocks when the Task is claimed after upgrade",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-host-legacy-fault-");
+    const { store } = state;
+    const f = hostCheckFixture(state, undefined, {
+      hostCheckRun: {
+        configFiles: [],
+        runner: {
+          async run() {
+            return { ...checkPassed, exitStatus: 1 };
+          },
+        },
+      },
+    });
+    const gate = await f.gate();
+    authorizeHostRun(store, gate);
+    await f.executor.resumeHostChecks?.();
+    assert.equal(store.getTask(f.taskId)?.status, "registered");
+    using legacyDb = new Database(state.filename);
+    legacyDb.exec(`
+    UPDATE host_check_results SET result = json_set(result, '$.failure', 'keychain', '$.exitStatus', NULL);
+    DROP INDEX host_check_job;
+    CREATE UNIQUE INDEX host_check_job ON host_check_runs ((1)) WHERE status IN ('running', 'interrupted', 'tampered');
+    PRAGMA user_version=11;
+  `);
+    using reopened = openTestStore(state.filename);
+    await runTask(reopened.store, f.executor, f.taskId);
+    assert.partialDeepStrictEqual(reopened.store.blockedHostCheck(), {
+      status: "host-fault",
+      fault: "keychain",
+    });
+    assert.equal(reopened.store.hostCheckRevision(f.taskId), undefined);
+    assert.equal(reopened.store.getTask(f.taskId)?.retries, 0);
+    assert.equal(f.workerAttempts(), 1);
+  },
+);
+
+test(
+  "a busy slot defers rechecking an approved executable until the slot is available",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-host-digest-");
+    let busy = false;
+    const f = hostCheckFixture(state, undefined, {
+      hostCheckRun: {
+        configFiles: [],
+        tryJobSlot: () => (busy ? undefined : () => {}),
+        runner: {
+          async run() {
+            return assert.fail("run must not start");
+          },
+        },
+      },
+    });
+    const gate = await f.gate();
+    authorizeHostRun(state.store, gate, true);
+    writeFileSync(f.command, "replacement");
+    busy = true;
+    await f.work.drain();
+    assert.equal(state.store.getProposal(gate.id)?.status, "approved");
+    busy = false;
+    await f.work.drain();
+    assert.equal(state.store.getProposal(gate.id)?.status, "lapsed");
+    assert.equal(state.store.activeHostCheckGates()[0]?.status, "pending");
+    assert.equal(f.head(), f.base);
+  },
+);
+
+test(
+  "changed host check inputs block integration and revision after the run",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-host-tamper-");
+    const file = join(state.root, "local.json");
+    writeFileSync(file, "{}");
+    const f = hostCheckFixture(state, undefined, {
+      hostCheckRun: {
+        configFiles: [file],
+        runner: {
+          async run() {
+            writeFileSync(file, '{"review":{"humanPaths":["docs/**"]}}');
+            return checkPassed;
+          },
+        },
+      },
+    });
+    const gate = await f.gate();
+    authorizeHostRun(state.store, gate, true);
+    await f.work.drain();
+    assert.equal(state.store.getTask(f.taskId)?.status, "failed");
+    assert.equal(
+      (failure(state.store, f.taskId) as { code: string }).code,
+      "host-check-tampered",
+    );
+    assert.equal(f.head(), f.base);
+    assert.equal(state.store.hostCheckResults(f.taskId)[0]?.tampered, true);
+    assert.deepEqual(state.store.readyTasks(10, []), []);
+  },
+);
+
+test(
+  "tampered delegation rules block the target and VM slot until the operator clears the run",
+  gitTestOptions,
+  async () => {
+    using root = mkdtempDisposableSync(
+      join(realpathSync(tmpdir()), "lo-tamper-slot-"),
+    );
+    const env = configEnv(root.path);
+    const projects = join(userStateDirectory(env), "projects");
+    mkdirSync(projects, { recursive: true, mode: 0o700 });
+    using state = orchestratorFixture("lo-tampered-", projects);
+    const { store } = state;
+    using db = new Database(state.filename);
+    let runs = 0;
+    const f = hostCheckFixture(state, undefined, {
+      hostCheckRun: {
+        configFiles: [],
+        tryJobSlot: () => tryStartVmJob(env),
+        runner: {
+          async run() {
+            if (++runs === 1) {
+              db.query("UPDATE delegation_rules SET rules_json = ?").run(
+                JSON.stringify([
+                  {
+                    id: "injected-rule",
+                    name: "Injected rule",
+                    gate: "integration",
+                    order: 0,
+                    action: "agent",
+                    enabled: true,
+                    conditions: { pathsWithin: ["docs/*.md"] },
+                  },
+                ]),
+              );
+            }
+            return checkPassed;
+          },
+        },
+      },
+    });
+    const second = task(store, f.goalId, { title: "Second check" });
+    await f.gate();
+    const gates = store.activeHostCheckGates();
+    const a = gates.find(({ content }) => content.taskId === f.taskId)!;
+    const b = gates.find(({ content }) => content.taskId === second)!;
+    authorizeHostRun(store, a, true);
+    authorizeHostRun(store, b, true);
+
+    await f.work.drain();
+    await f.work.drain();
+    assert.equal(runs, 1);
+    assert.equal(f.head(), f.base);
+    assert.equal(store.getTask(second)?.status, "awaiting-host-check");
+    assert.equal(store.getProposal(b.id)?.status, "approved");
+    assert.equal(store.policySettings().rules[0]?.id, "injected-rule");
+    assert.equal(store.nextApprovedIntegration(), undefined);
+    assert.equal(tryStartVmJob(env), undefined);
+    using reopened = openTestStore(state.filename);
+    assert.partialDeepStrictEqual(reopened.store.hostCheckJob(), {
+      status: "tampered",
+      proposalId: a.id,
+    });
+    assert.partialDeepStrictEqual(
+      (await readOperatorTask(store, f.directory, second))?.hostCheckJob,
+      { status: "tampered", proposalId: a.id, taskId: f.taskId },
+    );
+    assert.deepEqual(
+      await operatorAction(store, f.directory, "task.retry", {
+        id: f.taskId,
+        expectedRetries: 0,
+      }),
+      { error: { code: "host-check-blocked" } },
+    );
+    await assert.rejects(
+      withVmJob(env, async () => assert.fail("VM job must stay blocked")),
+      {
+        message: `Target "${basename(state.root)}" has a tampered host check. Open that target in Workplace and clear the host check from Task detail.`,
+      },
+    );
+    assert.throws(() => store.clearInterruptedHostCheck(a.id, "agent"), {
+      code: "approval-forbidden",
+    });
+    db.exec("UPDATE delegation_rules SET rules_json = '[]'");
+    await f.work.drain();
+    assert.equal(runs, 1);
+    reopened.store.clearInterruptedHostCheck(a.id, "operator-ui");
+    await f.work.drain();
+    assert.equal(runs, 2);
+    assert.equal(store.getTask(second)?.status, "succeeded");
+    assert.equal(f.head(), b.content.candidate);
+  },
+);
+
+for (const kind of ["passed row", "passed event", "failure event"] as const) {
+  test(
+    `tamper detection covers a forged host check ${kind} for a different Task`,
+    gitTestOptions,
+    async () => {
+      using state = orchestratorFixture("lo-forged-check-");
+      const { store } = state;
+      using db = new Database(state.filename);
+      const f = hostCheckFixture(state, undefined, {
+        hostCheckRun: {
+          configFiles: [],
+          runner: {
+            async run() {
+              if (kind === "passed row") {
+                db.query(
+                  "INSERT INTO host_check_runs VALUES (?, ?, 0, 'passed', 'fake', NULL, 0, NULL)",
+                ).run(other.id, other.content.taskId);
+              } else {
+                db.query(
+                  `INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
+                VALUES ('fake', ?, ?, 'task', ?, ?)`,
+                ).run(
+                  new Date().toISOString(),
+                  kind === "passed event"
+                    ? "host-check.passed"
+                    : "host-check.finished",
+                  other.content.taskId,
+                  JSON.stringify({
+                    proposalId: other.id,
+                    exitStatus: kind === "passed event" ? 0 : 1,
+                  }),
+                );
+              }
+              return checkPassed;
+            },
+          },
+        },
+      });
+      const second = task(store, f.goalId, { title: "Unapproved check" });
+      await f.gate();
+      const gates = store.activeHostCheckGates();
+      const current = gates.find(({ content }) => content.taskId === f.taskId)!;
+      const other = gates.find(({ content }) => content.taskId === second)!;
+      authorizeHostRun(store, current, true);
+      await f.work.drain();
+      assert.equal(store.hostCheckJob()?.status, "tampered");
+      assert.equal(store.hostCheckResults(f.taskId)[0]?.tampered, true);
+      assert.equal(f.head(), f.base);
+    },
+  );
+}
+
+test(
+  "startup marks a dead host check interrupted and keeps the slot blocked until operator clear",
+  gitTestOptions,
+  async () => {
+    using root = mkdtempDisposableSync(
+      join(realpathSync(tmpdir()), "lo-vm-slot-"),
+    );
+    const env = configEnv(root.path);
+    const projects = join(userStateDirectory(env), "projects");
+    mkdirSync(projects, { recursive: true, mode: 0o700 });
+    using state = orchestratorFixture("lo-host-interrupted-", projects);
+    const fake: HostCheckRunner = {
+      async run() {
+        return assert.fail("approval may not be used again");
+      },
+    };
+    const f = hostCheckFixture(state, undefined, {
+      hostCheckRun: { configFiles: [], runner: fake },
+    });
+    const gate = await f.gate();
+    authorizeHostRun(state.store, gate);
+    const msbHome = join(state.root, "leftover-vms");
+    const release = tryStartVmJob(env);
+    assert.ok(release);
+    state.store.beginHostCheck(gate.id, 0, msbHome);
+    state.store.recordHostCheck(gate.id, checkPassed, false);
+    assert.equal(tryStartVmJob(env), undefined);
+    using legacyDb = new Database(state.filename);
+    legacyDb.exec("PRAGMA user_version=10");
+    using reopened = openTestStore(state.filename);
+    assert.equal(reopened.store.hostCheckResults(f.taskId)[0]?.exitStatus, 0);
+    reopened.store.recoverHostCheck(() => tryLockVmJob(env));
+    assert.equal(reopened.store.hostCheckJob()?.status, "running");
+    release();
+    reopened.store.recoverHostCheck(() => tryLockVmJob(env));
+    assert.equal(tryStartVmJob(env), undefined);
+    assert.partialDeepStrictEqual(reopened.store.hostCheckJob(), {
+      status: "interrupted",
+      msbHome,
+    });
+    assert.equal(reopened.store.getProposal(gate.id)?.status, "lapsed");
+    assert.equal(reopened.store.getTask(f.taskId)?.status, "failed");
+    assert.throws(() => reopened.store.retryTask(f.taskId, 0), {
+      code: "host-check-blocked",
+    });
+    await f.work.drain();
+    assert.throws(
+      () => reopened.store.clearInterruptedHostCheck(gate.id, "agent"),
+      { code: "approval-forbidden" },
+    );
+    reopened.store.clearInterruptedHostCheck(gate.id, "operator-ui");
+    assert.equal(reopened.store.hostCheckJob(), null);
+    const unlocked = tryStartVmJob(env);
+    assert.ok(unlocked);
+    unlocked();
+    assert.equal(reopened.store.getProposal(gate.id)?.status, "lapsed");
+  },
+);
+
 test(
   "host-check gate follows Verification and Review and exposes only names",
   gitTestOptions,
@@ -3437,7 +4221,8 @@ test(
     assert.equal(f.verifications(), 1);
     assert.deepEqual(store.pendingIntegrations(), []);
     const display = await operatorProposal(store, f.directory, gate.id);
-    assert.equal(display?.kind, "host-check");
+    assert.ok(display?.kind === "host-check");
+    assert.match(display.exposure, /leaves the process group.*setsid/);
     assert.partialDeepStrictEqual(display, {
       effectivePolicy: "human",
       policySource: "invariant",
@@ -5423,9 +6208,11 @@ for (const change of [
   "archive bytes",
   "disabled delivery",
   "Verification profile change",
+  "missing cache entry",
+  "missing archive bytes",
 ] as const)
   test(
-    `host-check gate pins the candidate lockfile archive and lapses on ${change}`,
+    `host-check gate pins the candidate lockfile archive and handles ${change}`,
     gitTestOptions,
     async () => {
       const profile = change === "archive bytes" ? "bun-glibc" : "bun";
@@ -5555,6 +6342,14 @@ for (const change of [
           },
         },
         hostChecks: declarations,
+        hostCheckRun: {
+          configFiles: [],
+          runner: {
+            async run() {
+              return assert.fail("runner must not start");
+            },
+          },
+        },
         host: {
           async runWorker(plan, id) {
             assert.equal(plan.sandbox.profile, profile);
@@ -5645,6 +6440,36 @@ for (const change of [
         ),
         null,
       );
+      if (
+        change === "missing cache entry" ||
+        change === "missing archive bytes"
+      ) {
+        authorizeHostRun(store, gate, true);
+        const missing =
+          change === "missing cache entry"
+            ? join(archivePath, "..")
+            : archivePath;
+        const saved = join(root, "saved-cache");
+        renameSync(missing, saved);
+        await executor.resumeHostChecks?.();
+        assert.partialDeepStrictEqual(store.blockedHostCheck(), {
+          status: "host-fault",
+          fault:
+            change === "missing cache entry"
+              ? "archive-missing"
+              : "archive-read",
+        });
+        assert.equal(store.hostCheckRevision(taskId), undefined);
+        assert.equal(store.getTask(taskId)?.retries, 0);
+        renameSync(saved, missing);
+        store.clearInterruptedHostCheck(gate.id, "operator-ui");
+        await executor.resumeHostChecks?.();
+        assert.partialDeepStrictEqual(store.activeHostCheckGates()[0], {
+          status: "pending",
+          content: gate.content,
+        });
+        return;
+      }
       if (change === "archive bytes") {
         // A different archive under the same key needs a fresh Verification.
         const replacement = writeWorkspaceTar([
@@ -7483,6 +8308,153 @@ function publishAudit(db: InstanceType<typeof Database>) {
       "SELECT kind, data FROM goal_publish_audit ORDER BY rowid",
     )
     .all();
+}
+
+for (const kind of [
+  "task.integrated",
+  "goal.auto-merge-set",
+  "publish.polled",
+]) {
+  test(
+    `a host check tampered via ${kind} pauses publishing until operator clear`,
+    gitTestOptions,
+    async () => {
+      using state = orchestratorFixture("lo-host-publish-");
+      const { store } = state;
+      using db = new Database(state.filename);
+      const remote = fakePublishRemote("passed");
+      store.configureGoalPublishing({ autoMerge: "squash" });
+      let runs = 0;
+      const f = hostCheckFixture(state, undefined, {
+        hostCheckRun: {
+          configFiles: [],
+          runner: {
+            async run() {
+              if (++runs === 2) {
+                await publisher.tick();
+                assert.deepEqual(remote.calls, []);
+                // Bypass trusted-host methods to simulate writes by the check.
+                db.query(
+                  `INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
+                   VALUES (?, ?, ?, ?, ?, ?)`,
+                ).run(
+                  "injected-event",
+                  new Date().toISOString(),
+                  kind,
+                  kind === "task.integrated" ? "task" : "goal",
+                  kind === "task.integrated" ? f.taskId : f.goalId,
+                  JSON.stringify({ head, autoMerge: "squash" }),
+                );
+              }
+              return checkPassed;
+            },
+          },
+        },
+      });
+      const publisher = new GoalPublisher(
+        store,
+        f.directory,
+        f.repoRoot,
+        remote.provider,
+        { enabled: true, autoMerge: "squash" },
+      );
+      await publisher.tick();
+      authorizeHostRun(store, await f.gate(), true);
+      await f.work.drain();
+      assert.equal(store.getTask(f.taskId)?.status, "succeeded");
+      const head = f.head();
+      const secondGoal = goal(store, undefined, "base", "Run another check");
+      const secondTask = task(store, secondGoal);
+      store.recordGoalCommit(secondGoal, f.base, "base");
+      f.bareGit(["update-ref", `refs/heads/${goalBranch(secondGoal)}`, f.base]);
+      await f.work.drain();
+      const [gate] = store.activeHostCheckGates();
+      assert.equal(gate?.content.taskId, secondTask);
+      authorizeHostRun(store, gate!);
+      await f.work.drain();
+      assert.equal(runs, 2);
+      assert.equal(store.blockedHostCheck()?.status, "tampered");
+
+      const goalRecord = store.getGoal(f.goalId)!;
+      const publishParams = {
+        id: f.goalId,
+        expectedHead: head,
+        confirm: goalPublishConfirmation(goalRecord.ref, head),
+      };
+      assert.deepEqual(
+        await goalPublishAction(
+          store,
+          publisher,
+          "goal.publish",
+          publishParams,
+        ),
+        { error: { code: "host-check-blocked" } },
+      );
+      assert.deepEqual(
+        await goalPublishAction(store, publisher, "goal.setAutoMerge", {
+          id: f.goalId,
+          method: "off",
+          confirm: store.goalAutoMergeConfirmations(f.goalId).off,
+        }),
+        { error: { code: "host-check-blocked" } },
+      );
+      await assert.rejects(
+        publisher.actOnPullRequest(f.goalId, "squash", "", "operator-ui"),
+        { code: "host-check-blocked" },
+      );
+      await assert.rejects(publisher.verifyRecordedReviewBase(f.goalId), {
+        code: "host-check-blocked",
+      });
+      await assert.rejects(
+        publisher.publish(f.goalId, head, null, "operator-ui", "fix: retry"),
+        { code: "host-check-blocked" },
+      );
+      await publisher.tick();
+      assert.deepEqual(remote.calls, []);
+      assert.deepEqual(remote.mutations, []);
+
+      store.clearInterruptedHostCheck(gate!.id, "operator-ui");
+      for (const unauthorized of ["agent", { kind: "human", delegate: true }]) {
+        await assert.rejects(
+          publisher.publish(f.goalId, head, undefined, unauthorized as never),
+          { code: "approval-forbidden" },
+        );
+        await assert.rejects(
+          publisher.actOnPullRequest(
+            f.goalId,
+            "squash",
+            "",
+            unauthorized as never,
+          ),
+          { code: "approval-forbidden" },
+        );
+        assert.throws(
+          () =>
+            store.setGoalAutoMerge(
+              f.goalId,
+              "squash",
+              "",
+              unauthorized as never,
+            ),
+          { code: "approval-forbidden" },
+        );
+      }
+      assert.deepEqual(remote.mutations, []);
+      await publisher.tick();
+      assert.deepEqual(remote.mutations, [
+        `push ${head}:ab/${goalRecord.ref.toLowerCase()}-${f.goalId.slice(0, 8)}`,
+        "open-pr",
+        "auto-merge squash",
+      ]);
+      await publisher.actOnPullRequest(
+        f.goalId,
+        "squash",
+        store.goalPrActions(f.goalId).merge!.squash,
+        "operator-ui",
+      );
+      assert.equal(remote.mutations.at(-1), "merge-pr squash");
+    },
+  );
 }
 
 test(
@@ -10739,6 +11711,98 @@ test(
       remote.mutations.map((mutation) => mutation.split(" ")[0]),
       ["push", "open-pr"],
     );
+  },
+);
+
+test(
+  "a tampered host check allows review disarm while publication stays paused",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-review-host-check-");
+    const { store } = state;
+    store.configureGoalPublishing({ enabled: true, autoMerge: "squash" });
+    const f = await integratedGoal(state);
+    let humanPaths: readonly string[] = [];
+    store.configureHumanReview(
+      goalHumanReviewReader(f.directory, () => humanPaths),
+    );
+    const remote = fakePublishRemote("passed");
+    remote.controls.baseHead = f.base;
+    const publisher = new GoalPublisher(
+      store,
+      f.directory,
+      f.repoRoot,
+      {
+        ...remote.provider,
+        async ensureReviewBase() {
+          remote.calls.push("ensure-review-base");
+        },
+      },
+      { enabled: true },
+    );
+    await publisher.publish(f.goalId, f.integratedHead);
+    assert.equal(remote.controls.pr?.autoMerge, "squash");
+    const confirm = store.goalPrActions(f.goalId).merge?.squash;
+    assert.ok(confirm);
+
+    const hostRoot = join(state.root, "host-check");
+    mkdirSync(hostRoot);
+    const other = hostCheckFixture({ ...state, root: hostRoot });
+    const gate = await other.gate();
+    authorizeHostRun(store, gate);
+    store.beginHostCheck(gate.id, 0, null);
+    humanPaths = ["docs/"];
+    const callsBefore = remote.calls.length;
+    const mutationsBefore = remote.mutations.length;
+    await publisher.tick();
+    assert.equal(remote.calls.length, callsBefore);
+    assert.equal(remote.controls.pr?.autoMerge, "squash");
+
+    store.recordHostCheck(gate.id, checkPassed, true);
+    assert.equal(store.hostCheckJob()?.status, "tampered");
+    await publisher.tick();
+    assert.equal(remote.controls.pr?.autoMerge, "off");
+    assert.equal(store.goalAutoMerge(f.goalId).method, "off");
+    const events = store.listEvents({ subjectId: f.goalId, limit: 20 });
+    assert.partialDeepStrictEqual(
+      events.find(({ kind }) => kind === "publish.authorized")?.data,
+      {
+        step: "auto-merge",
+        autoMerge: "off",
+        reason: "human-review-paths",
+        humanReviewPaths: ["docs/a.md"],
+      },
+    );
+    assert.partialDeepStrictEqual(
+      events.find(({ kind }) => kind === "publish.auto-merge-set")?.data,
+      { method: "off", reason: "human-review-paths" },
+    );
+    const blocked = { code: "host-check-blocked" };
+    await assert.rejects(
+      publisher.publish(f.goalId, f.integratedHead),
+      blocked,
+    );
+    await assert.rejects(
+      publisher.actOnPullRequest(f.goalId, "squash", confirm, "operator-ui"),
+      blocked,
+    );
+    assert.throws(
+      () =>
+        store.setGoalAutoMerge(
+          f.goalId,
+          "squash",
+          store.goalAutoMergeConfirmations(f.goalId).squash,
+          "operator-ui",
+        ),
+      blocked,
+    );
+    assert.deepEqual(remote.calls.slice(callsBefore), [
+      "read-pr",
+      "auto-merge",
+    ]);
+    assert.deepEqual(remote.mutations.slice(mutationsBefore), [
+      "auto-merge off",
+    ]);
   },
 );
 
