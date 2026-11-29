@@ -791,6 +791,56 @@ test("panel takeover and a pinned Reviewer race like a human CLI answer", async 
   }
 });
 
+test("operator retry override requires explicit confirmation and accepts the higher retry count", async () => {
+  using fixture = orchestratorFixture("lo-op-override-");
+  const { store, root } = fixture;
+  const { failed: id } = readFixture(store);
+  for (let retries = 0; retries < 3; retries++) {
+    store.retryTask(id, retries);
+    assert.ok(store.claimTask(id));
+    store.failTask(id, "test-failed");
+  }
+  const request = (params: object) =>
+    operatorAction(store, root, "task.retry", params);
+  const base = { id, expectedRetries: 3 };
+  const override = {
+    ...base,
+    beyondLimit: true,
+    confirm: `retry-beyond-limit ${id} 3`,
+  };
+  const events = store.listEvents({ subjectId: id, limit: 50 });
+  for (const params of [
+    { ...base, beyondLimit: true },
+    { ...base, confirm: override.confirm },
+    { ...override, confirm: 3 },
+    { ...override, beyondLimit: false },
+    { ...override, beyondLimit: "true" },
+    { ...override, extra: true },
+    { ...override, expectedRetries: 7 },
+  ]) {
+    assert.deepEqual(await request(params), {
+      error: { code: "invalid-params" },
+    });
+  }
+  assert.deepEqual(await request({ ...override, confirm: "mismatch" }), {
+    error: { code: "confirmation-mismatch" },
+  });
+  assert.deepEqual(store.listEvents({ subjectId: id, limit: 50 }), events);
+  assert.partialDeepStrictEqual(await request(override), {
+    result: { id, status: "registered", retries: 4 },
+  });
+  assert.ok(store.claimTask(id));
+  store.failTask(id, "test-failed");
+  assert.partialDeepStrictEqual(
+    await request({
+      ...override,
+      expectedRetries: 4,
+      confirm: `retry-beyond-limit ${id} 4`,
+    }),
+    { result: { retries: 5 } },
+  );
+});
+
 function socketFixture() {
   const state = orchestratorFixture("lo-op-", realpathSync("/tmp"));
   const { store, root } = state;

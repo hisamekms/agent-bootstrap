@@ -1,4 +1,9 @@
-import { isProposal, type Methods, type Push } from "./protocol.ts";
+import {
+  isProposal,
+  validRetryOffers,
+  type Methods,
+  type Push,
+} from "./protocol.ts";
 
 type Reply =
   { id: number; result: unknown } | { id: number; error: { code: string } };
@@ -85,7 +90,10 @@ export class WorkplaceChannel {
         socket: this.socket,
         reject,
         resolve(value) {
-          if (method === "proposal.get" && !isProposal(value))
+          if (
+            (method === "proposal.get" && !isProposal(value)) ||
+            !validRetryOffers(method, value)
+          )
             reject(new Error("invalid-response"));
           else resolve(value);
         },

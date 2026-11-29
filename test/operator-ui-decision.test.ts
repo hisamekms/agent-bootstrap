@@ -1107,6 +1107,68 @@ test("Problems drafts do not submit input and retry uses the displayed retry cou
   ]);
 });
 
+test("Problems shows the override link only when offered and confirms one retry with a note", async (t) => {
+  const { click, findAction } = decisionDocument(t);
+  const calls: unknown[] = [];
+  const render = (problem: Problem) =>
+    problemActions(
+      {
+        async request<M extends keyof Methods>(
+          method: M,
+          params: Methods[M]["params"],
+        ) {
+          calls.push([method, params]);
+          return {} as Methods[M]["result"];
+        },
+      },
+      problem,
+      "文書",
+      () => [],
+      () => {},
+      () => {},
+    ) as unknown as TestElement;
+  const label = "上限を超えて再試行";
+  assert.doesNotMatch(render(failure).textContent, new RegExp(label));
+  assert.doesNotMatch(
+    render({ ...failure, canRetry: false, expectedRetries: 6 }).textContent,
+    new RegExp(label),
+  );
+  const root = render({
+    ...failure,
+    canRetry: false,
+    expectedRetries: 4,
+    retryBeyondLimit: { limit: 3, retries: 4, overrides: 1, overrideLimit: 3 },
+  });
+  const link = findAction("retry:task-id", root);
+  assert.ok(link);
+  assert.equal(link.textContent, label);
+  assert.equal(link.className, "link");
+  click("retry:task-id", root);
+  assert.deepEqual(calls, []);
+  assert.match(
+    root.querySelector(".confirm")!.textContent,
+    /「README の例を直す」は再試行の上限（3 回）に達しています。使った回数は 4 回です。上限を超えて 1 回だけやり直します（残り 2 回）。人が上限を超えたことを監査に残します。指示を書くと次の試行に渡します。/,
+  );
+  const note = root.querySelector("textarea")!;
+  note.value = "既存のテストを使う。";
+  note.dispatchEvent(new Event("input"));
+  assert.equal(findAction("confirm:task-id", root)?.textContent, label);
+  click("confirm:task-id", root);
+  await settle();
+  assert.deepEqual(calls, [
+    [
+      "task.retry",
+      {
+        id: "task-id",
+        expectedRetries: 4,
+        beyondLimit: true,
+        confirm: "retry-beyond-limit task-id 4",
+        note: note.value,
+      },
+    ],
+  ]);
+});
+
 test("Problems retry directs the operator to clear a blocked host check", async (t) => {
   const { click } = decisionDocument(t);
   const root = problemActions(
@@ -4916,6 +4978,84 @@ test("closing Goal settings cancels confirmations and permits a refresh", async 
   await settle();
   assert.equal(goals.querySelector("[data-operator-confirming]"), undefined);
   assert.equal(findAction(`base:${goal.id}:confirm`, goals), undefined);
+});
+
+test("Workplace Goal attention and Task detail confirm an offered retry override", async (t) => {
+  const { elements, click, findAction } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const id = "task-G1-5";
+  const task = methods["task.get"]({ id });
+  task.retries = 3;
+  const goal = methods["goal.get"]({ id: task.goalId });
+  const offer = { limit: 3, retries: 3, overrides: 0, overrideLimit: 3 };
+  const getGoal = methods["goal.get"];
+  methods["goal.get"] = (params) => ({
+    ...getGoal(params),
+    nextAction: {
+      kind: "failed",
+      code: "path-violation",
+      taskRef: task.ref,
+      task: { id, title: task.title, retry: null, retryBeyondLimit: offer },
+    },
+  });
+  const detail = methods["task.get"]({ id });
+  assert.equal(detail.canRetry, false);
+  assert.deepEqual(detail.retryBeyondLimit, offer);
+
+  const listProblems = methods["problem.list"];
+  methods["problem.list"] = (params) =>
+    listProblems(params).filter((problem) => problem.taskId !== id);
+  const requests: Methods["task.retry"]["params"][] = [];
+  methods["task.retry"] = (params) => {
+    requests.push(params);
+    return { id, ref: task.ref, status: "registered", retries: 4 };
+  };
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  const goals = elements.get("goal-content")!;
+  host.connect();
+  await settle();
+  click(goal.id, goals);
+  await settle();
+
+  const label = "上限を超えて再試行";
+  const confirmRetry = async (root: TestElement) => {
+    const link = findAction(`retry:${id}`, root);
+    assert.equal(link?.textContent, label);
+    assert.equal(link.className, "link");
+    const before = requests.length;
+    click(`retry:${id}`, root);
+    assert.equal(requests.length, before);
+    assert.equal(findAction(`confirm:${id}`, root)?.textContent, label);
+    click(`confirm:${id}`, root);
+    await settle();
+    assert.equal(requests.length, before + 1);
+  };
+  const card = findAction(`attention-task:${id}`, goals)?.closest("article");
+  assert.ok(card);
+  await confirmRetry(card);
+  click(id, goals);
+  await settle();
+  await confirmRetry(goals);
+  assert.deepEqual(
+    requests,
+    Array(2).fill({
+      id,
+      expectedRetries: 3,
+      beyondLimit: true,
+      confirm: `retry-beyond-limit ${id} 3`,
+    }),
+  );
 });
 
 test("Goal attention cards open the existing Task, review, and publish actions", async (t) => {

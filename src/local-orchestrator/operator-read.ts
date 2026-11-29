@@ -71,6 +71,7 @@ import {
 import { slowExecution, type SlowExecution } from "./slow-execution.ts";
 import {
   MAX_TASK_RETRIES,
+  MAX_TASK_RETRY_OVERRIDES,
   OrchestratorStoreError,
   permitsPanelAnswer,
   type OrchestratorStore,
@@ -778,6 +779,29 @@ function canRetryTask(task: Task) {
   return task.status === "failed" && task.retries < MAX_TASK_RETRIES;
 }
 
+function taskRetryOverride(
+  store: OrchestratorStore,
+  task: Pick<Task, "id" | "status" | "retries">,
+  goal: Goal,
+) {
+  const { retries } = task;
+  if (
+    task.status !== "failed" ||
+    goal.status === "cancelled" ||
+    retries < MAX_TASK_RETRIES ||
+    retries >= MAX_TASK_RETRIES + MAX_TASK_RETRY_OVERRIDES
+  )
+    return;
+  const overrides = store.taskRetryOverrideCount(task.id);
+  if (overrides >= MAX_TASK_RETRY_OVERRIDES) return;
+  return {
+    limit: MAX_TASK_RETRIES,
+    retries,
+    overrides,
+    overrideLimit: MAX_TASK_RETRY_OVERRIDES,
+  };
+}
+
 type GoalTurnFacts = NonNullable<
   ReturnType<ReturnType<OrchestratorStore["goalTurnFacts"]>["get"]>
 >;
@@ -1022,12 +1046,14 @@ function goalNextAction(
     }
     case "failed": {
       const task = store.getTask(reason.taskRef);
+      const retryBeyondLimit = task && taskRetryOverride(store, task, goal);
       return {
         ...reason,
         task: task && {
           id: task.id,
           title: task.content.title,
           retry: canRetryTask(task) ? task.retries : null,
+          ...(retryBeyondLimit && { retryBeyondLimit }),
         },
       };
     }
@@ -1373,11 +1399,13 @@ export function operatorTask(
   const goal = store.getGoal(goalId)!;
   const pr = store.goalPublishRecord(goalId)?.pr;
   const taskIntegrationProposal = task.content.policies?.integration;
+  const retryBeyondLimit = taskRetryOverride(store, task, goal);
   return {
     ...taskSummary(task, context),
     goalId,
     goalRef: goal.ref,
     canRetry: canRetryTask(task) && goal.status !== "cancelled",
+    ...(retryBeyondLimit && { retryBeyondLimit }),
     ...(pr && { pullRequest: { prNumber: pr.number, prUrl: pr.url } }),
     description,
     acceptance,
@@ -1704,6 +1732,19 @@ export function operatorProblems(
     }
     const code = row.code ?? "unknown";
     const canRetry = Boolean(row.canRetry && !row.resolved);
+    const goal =
+      !row.resolved &&
+      !canRetry &&
+      taskId &&
+      goalId &&
+      row.retries >= MAX_TASK_RETRIES &&
+      store.getGoal(goalId);
+    const task = goal && store.getTask(taskId);
+    const retryBeyondLimit =
+      goal &&
+      task &&
+      task.retries === row.retries &&
+      taskRetryOverride(store, task, goal);
     const kind = code === "path-violation" ? "path-violation" : "task-failed";
     const label = failureLabel(code);
     const reason =
@@ -1719,7 +1760,8 @@ export function operatorProblems(
       kind,
       code,
       canRetry,
-      detail: `${reason}${canRetry ? "再試行できます。" : "再試行できません。"}`,
+      ...(retryBeyondLimit && { retryBeyondLimit }),
+      detail: `${reason}${canRetry ? "再試行できます。" : retryBeyondLimit ? "" : "再試行できません。"}`,
       ...(rejectedPaths && { rejectedPaths }),
     };
   });

@@ -263,8 +263,16 @@ test("negotiates MCP versions, lists scoped tools and pipelines notifications", 
     isError: true,
     data: { code: "unknown-tool" },
   });
-  for (const note of [undefined, "Use the existing tests."]) {
-    const params = { id: "G1-1", expectedRetries: 0, note };
+  for (const params of [
+    { id: "G1-1", expectedRetries: 0 },
+    { id: "G1-1", expectedRetries: 0, note: "Use the existing tests." },
+    {
+      id: "G1-1",
+      expectedRetries: 3,
+      beyondLimit: true,
+      confirm: "retry-beyond-limit G1-1 3",
+    },
+  ]) {
     assert.equal(
       (await client.request("task.retry", params)).error.code,
       -32601,

@@ -624,6 +624,30 @@ test(
           id: retry.id,
           result: JSON.stringify(retry),
         });
+        const override = {
+          ...retry,
+          params: {
+            ...retry.params,
+            expectedRetries: 3,
+            beyondLimit: true,
+            confirm: "retry-beyond-limit G1-1 3",
+          },
+        };
+        client.ws.send(JSON.stringify(override));
+        assert.deepEqual(await client.next(), {
+          id: override.id,
+          result: JSON.stringify(override),
+        });
+        client.ws.send(
+          JSON.stringify({
+            ...override,
+            params: { ...override.params, extra: true },
+          }),
+        );
+        assert.deepEqual(await client.next(), {
+          id: override.id,
+          error: { code: "invalid-params" },
+        });
         client.ws.send(
           JSON.stringify({
             ...retry,

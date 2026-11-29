@@ -258,6 +258,33 @@ test("preview fixtures cover Workplace panes and keep answers in memory", () => 
   assert.deepEqual(retried.retryHistory, [
     { attempt: 1, at: retried.events[0]!.at, note },
   ]);
+  const limited = methods["problem.list"]({}).find(
+    (row) => "retryBeyondLimit" in row && row.retryBeyondLimit,
+  );
+  assert.ok(limited?.taskId && limited.expectedRetries === 3);
+  const overrideTaskId = limited.taskId;
+  const taskParams = { id: overrideTaskId };
+  assert.deepEqual(methods["task.get"](taskParams).retryBeyondLimit, {
+    limit: 3,
+    retries: 3,
+    overrides: 0,
+    overrideLimit: 3,
+  });
+  assert.equal(
+    methods["task.retry"]({
+      ...taskParams,
+      expectedRetries: 3,
+      beyondLimit: true,
+      confirm: `retry-beyond-limit ${overrideTaskId} 3`,
+    }).retries,
+    4,
+  );
+  assert.equal(methods["task.get"](taskParams).retryBeyondLimit, undefined);
+  assert.ok(
+    methods["problem.list"]({}).every(
+      ({ taskId }) => taskId !== overrideTaskId,
+    ),
+  );
 });
 
 async function loopbackBlocked() {
