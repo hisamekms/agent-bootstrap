@@ -28,10 +28,9 @@ has to run something itself.
 ### H1. A check, not an actor
 
 A host check is a command the user declares, which the trusted host runs
-on a pinned candidate. No model runs on the host. The host decides only
-from the command's exit status. When a failure needs diagnosis or a fix,
-the screened output goes back to the Executor as a revision, so the model
-stays in its VM.
+on a pinned candidate. No model runs on the host. A non-zero command exit,
+signal termination during the check, or a timeout can send screened output
+back to the Executor as a revision, so the model stays in its VM.
 
 The check runs untrusted, agent-written code outside every VM. It is a new
 executor of untrusted code beside the four roles, and the trust model and
@@ -175,8 +174,8 @@ does.
   exported candidate tree. It refuses the run if the tree has a symlink at
   or above an adapter output path. It then unpacks the cached environment
   without following links and refuses any entry that would resolve outside
-  the directory. A cache miss fails the check. A check never builds an
-  environment and never reaches the package network.
+  the directory. A cache miss blocks the run as a host fault. A check never
+  builds an environment and never reaches the package network.
 - **Tamper detection after the run.** Before and after the process runs,
   the host hashes:
   - the target's `local.json` and the user `config.json`;
@@ -208,18 +207,26 @@ does.
 - **Before.** The host writes an audit record with the Task, the pinned
   digest, the approver, the check name and the Keychain item names. If this
   write fails, nothing runs (fail closed).
-- **After.** It records the exit status, the duration, a timeout or
+- **After.** It records the exit status or signal, the duration, a timeout or
   interruption flag, and the SHA-256 digests of stdout and stderr. If this
   write fails, the Task stops. Neither integration nor revision proceeds.
 - **Output.** The host keeps the last 16 KiB of combined output. It
   redacts the exact injected Keychain values and their base64 and hex
   forms. It then masks the rest with the credential scanner and stores the
   result in the target's state. Task detail shows it.
-- **Failure.** A failed check sends the Task to revision. The Executor
-  receives the check name and the masked tail as revision notes. The
-  attempt budget is shared with Verification failures. The tail goes to
+- **Failure.** A non-zero command exit, signal termination during the check,
+  or a timeout sends the Task to revision if the budget allows. The Executor
+  receives the check name, the signal when it caused the failure, and the
+  masked tail as revision notes. The attempt budget is shared with
+  Verification failures. The tail goes to
   the model provider, and a check that wants to leak a value can do so
   over the network. Masking prevents accidental leaks, not deliberate ones.
+- **Host faults.** Setup, cache misses, unpacking, Keychain, launch and
+  cleanup faults, and a missing exit status without a signal or timeout, block the
+  run without spending an Executor attempt. The audit and Task detail show
+  the fault. After resolving it, the operator
+  clears the block in Workplace to reopen the human-only gate for the
+  reviewed candidate. The host revalidates the approval inputs before running.
 
 ### H7. One verdict
 

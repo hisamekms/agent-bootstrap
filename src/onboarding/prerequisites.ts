@@ -482,6 +482,21 @@ export async function doctor(
         false,
       );
     }
+    if (job?.status === "host-fault") {
+      add(
+        check(
+          "host-check-fault",
+          "wrong",
+          `Host check ${escapedJson(job.name)} failed with ${escapedJson(job.fault ?? "unknown")}${job.signal ? `, signal ${escapedJson(job.signal)}` : ""} (approval ${job.proposalId}). The target is blocked.`,
+          [
+            "Resolve the fault, then open Workplace and clear the host check from Task detail.",
+          ],
+          false,
+          true,
+        ),
+        false,
+      );
+    }
     layers = loadConfig(host.env, target?.configDirectory, host.actorHarnesses);
     if (!concierge && lock) {
       if (target) add(await environmentDoctor(target, lock), false);
@@ -531,7 +546,7 @@ export async function doctor(
         ),
         !valid,
       );
-      if (job && job.status !== "tampered") {
+      if (job?.status === "running" || job?.status === "interrupted") {
         const live = job.status === "running" && vmJobHeld(target.env);
         if (!live) {
           const listing =

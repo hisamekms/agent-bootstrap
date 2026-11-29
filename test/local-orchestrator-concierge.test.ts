@@ -1007,7 +1007,7 @@ test("Concierge refuses further Planner work after a failed execution audit writ
   });
 });
 
-for (const status of ["interrupted", "tampered"] as const) {
+for (const status of ["interrupted", "tampered", "host-fault"] as const) {
   test(`Concierge directs the operator to Workplace when a host check is ${status}`, async () => {
     await fixture(async (repoRoot, store, target) => {
       store.hostCheckJob = () => ({
@@ -1018,6 +1018,7 @@ for (const status of ["interrupted", "tampered"] as const) {
         name: "fixture",
         msbHome: null,
         pid: 1,
+        fault: status === "host-fault" ? "keychain" : null,
       });
       const stop = new AbortController();
       const notes: string[] = [];
@@ -1059,7 +1060,9 @@ for (const status of ["interrupted", "tampered"] as const) {
       assert.equal(notes.length, 1);
       assert.match(
         notes[0]!,
-        new RegExp(`open Workplace and clear the ${status} host check`),
+        status === "host-fault"
+          ? /Host check fault \(keychain\).*open Workplace and clear the host check/
+          : new RegExp(`open Workplace and clear the ${status} host check`),
       );
     });
   });

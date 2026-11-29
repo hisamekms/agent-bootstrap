@@ -667,7 +667,7 @@ test("target doctor reports host check prerequisites without executing a check o
   assert.ok(first && !items.includes(first));
 });
 
-for (const status of ["interrupted", "tampered"] as const) {
+for (const status of ["interrupted", "tampered", "host-fault"] as const) {
   test(`doctor reports a ${status} check and inventories VMs after interruption`, async (t) => {
     const { root, repo, env, project, local } = fixture(t);
     const state = projectStateDirectory(project.name, env);
@@ -680,10 +680,17 @@ for (const status of ["interrupted", "tampered"] as const) {
       db.exec(`CREATE TABLE host_check_runs (
       proposal_id TEXT, task_id TEXT, retries INTEGER, status TEXT,
       check_name TEXT, msb_home TEXT, pid INTEGER
-    )`);
+    );
+    CREATE TABLE host_check_results (proposal_id TEXT, check_name TEXT, result TEXT);`);
       db.query(
         "INSERT INTO host_check_runs VALUES (?, ?, 0, ?, ?, ?, 123)",
       ).run(id, "fixture-task", status, "blocked-test", home);
+      if (status === "host-fault")
+        db.query("INSERT INTO host_check_results VALUES (?, ?, ?)").run(
+          id,
+          "blocked-test",
+          '{"exitStatus":null,"signal":"SIGABRT","cleanupFailed":true}',
+        );
     } finally {
       db.close();
     }
@@ -710,7 +717,11 @@ for (const status of ["interrupted", "tampered"] as const) {
       },
       repo,
     );
-    const finding = checks.find(({ id }) => id === `host-check-${status}`);
+    const finding = checks.find(
+      ({ id }) =>
+        id ===
+        (status === "host-fault" ? "host-check-fault" : `host-check-${status}`),
+    );
     assert.ok(finding);
     assert.ok(finding.detail.includes(id));
     assert.ok(finding.detail.includes("blocked-test"));
@@ -721,6 +732,8 @@ for (const status of ["interrupted", "tampered"] as const) {
     } else {
       assert.equal(inventory, 0);
       assert.match(finding.detail, /The target is blocked/);
+      if (status === "host-fault")
+        assert.match(finding.detail, /cleanup.*SIGABRT/);
     }
   });
 }

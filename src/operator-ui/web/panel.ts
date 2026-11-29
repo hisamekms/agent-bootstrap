@@ -2796,6 +2796,43 @@ function taskDetail(
               ),
             ]
           : []),
+      ...(task.hostChecks?.length
+        ? [
+            sectionTitle("ホストチェックの結果"),
+            ...task.hostChecks.map(
+              ({
+                name,
+                exitStatus,
+                signal,
+                timedOut,
+                failure,
+                cleanupFailed,
+                tampered,
+                tail,
+              }) =>
+                group(
+                  "details",
+                  "",
+                  textElement(
+                    "summary",
+                    [
+                      name,
+                      exitStatus !== null && `終了コード ${exitStatus}`,
+                      signal,
+                      timedOut && "タイムアウト",
+                      failure,
+                      cleanupFailed && "cleanup",
+                      tampered && "改変を検出",
+                    ]
+                      .filter(Boolean)
+                      .join(" · "),
+                    "meta",
+                  ),
+                  ...(tail ? [textElement("pre", tail, "model-content")] : []),
+                ),
+            ),
+          ]
+        : []),
       ...(task.category
         ? [modelBox("Planner の申告カテゴリー", [task.category])]
         : []),
@@ -2900,19 +2937,30 @@ function hostCheckBlock(
   job: NonNullable<TaskDetail["hostCheckJob"]>,
   refresh: () => void,
 ) {
-  const { name, status, msbHome, proposalId } = job;
-  const tampered = status === "tampered";
-  const title = tampered
-    ? "ホストチェック後に改変を検出"
-    : "ホストチェックが中断";
-  const instructions = tampered
-    ? "対象の設定と承認の状態を調べ、必要な修復をしてから解除してください。"
-    : "MSB_HOME を調べ、残っている VM を片付けてから解除してください。";
+  const { name, status, msbHome, proposalId, fault, signal } = job;
+  const [title, instructions] = (
+    {
+      tampered: [
+        "ホストチェック後に改変を検出",
+        "対象の設定と承認の状態を調べ、必要な修復をしてから解除してください。",
+      ],
+      interrupted: [
+        "ホストチェックが中断",
+        "MSB_HOME を調べ、残っている VM を片付けてから解除してください。",
+      ],
+      "host-fault": [
+        "ホストチェックでホスト側のエラーが発生",
+        "エラーの原因を解消してから解除してください。ホストチェックには再承認が必要です。",
+      ],
+    } as const
+  )[status];
   return group(
     "div",
     "card banner-danger",
     sectionTitle(title),
     textElement("p", name),
+    ...(fault ? [textElement("code", fault)] : []),
+    ...(signal ? [textElement("code", signal)] : []),
     ...(msbHome ? [textElement("code", msbHome)] : []),
     confirmedAction(
       "ホストチェックのブロックを解除",

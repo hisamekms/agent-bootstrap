@@ -18,6 +18,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { EnvironmentError } from "../environments/adapter.ts";
 import {
   checkEnvironmentTree,
   environmentArchiveLimit,
@@ -46,6 +47,7 @@ export const hostCheckHash = (bytes: Uint8Array | string) =>
 
 export interface HostCheckOutcome {
   exitStatus: number | null;
+  signal?: NodeJS.Signals;
   durationMs: number;
   timedOut: boolean;
   stdoutDigest: string;
@@ -58,7 +60,11 @@ export interface HostCheckOutcome {
     | "executable-changed"
     | "archive-changed"
     | "archive-missing"
-    | "spawn";
+    | "archive-read"
+    | "archive-unpack"
+    | "artifact-unpack"
+    | "spawn"
+    | "no-exit-status";
 }
 
 type HostCheckArchive = Pick<
@@ -155,6 +161,7 @@ async function unpackHostCheckEnvironment(
   archive: HostCheckArchive,
   tree: readonly TarEntryView[],
 ) {
+  // We assume Verification in the VM rejects candidate output collisions first.
   checkEnvironmentTree(
     archive.outputs,
     tree.map((entry) => ({
@@ -323,7 +330,7 @@ async function runProcess(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let streams: (() => { bytes: Buffer; offsets: number[] })[];
   let spawnFailed = false;
-  let exitStatus: number | null;
+  let termination: [exitStatus: number | null, signal: NodeJS.Signals | null];
   try {
     streams = [child.stdout, child.stderr].map((stream, index) => {
       let bytes: Buffer = Buffer.alloc(0);
@@ -351,10 +358,10 @@ async function runProcess(
       });
       return () => ({ bytes, offsets });
     });
-    exitStatus = await new Promise<number | null>((done, reject) => {
+    termination = await new Promise<typeof termination>((done, reject) => {
       child.once("error", () => {
         spawnFailed = true;
-        done(null);
+        done([null, null]);
       });
       child.once("exit", () => {
         // Descendants can hold the output pipes open after the leader exits.
@@ -364,10 +371,10 @@ async function runProcess(
           reject(error);
         }
       });
-      child.once("close", done);
+      child.once("close", (code, signal) => done([code, signal]));
       if (!child.pid) {
         spawnFailed = true;
-        done(null);
+        done([null, null]);
         return;
       }
       timer = setTimeout(() => {
@@ -456,8 +463,10 @@ async function runProcess(
   }
   const masked = await maskCredentials(Buffer.concat(fragments), [], scan);
   const text = masked?.text ?? "[output withheld]";
+  const [exitStatus, signal] = termination;
   return {
     exitStatus,
+    ...(signal && { signal }),
     timedOut,
     durationMs: Math.round(performance.now() - started),
     stdoutDigest: hashes[0]!.digest("hex"),
@@ -521,17 +530,28 @@ export class LocalHostCheckRunner implements HostCheckRunner {
         await mkdir(path, { mode: 0o700 });
       const treePath = join(directory, "candidate.tar");
       await pack(treePath);
-      const tree = readTar(await readFile(treePath), 520 * 1024 * 1024, true);
+      // We assume Verification in the VM rejects oversized candidate trees first.
+      const treeLimit = 520 * 1024 * 1024;
+      if ((await lstat(treePath)).size > treeLimit)
+        throw new Error("Candidate archive is too large");
+      const tree = readTar(await readFile(treePath), treeLimit, true);
       await extract(cwd, tree);
       await rm(treePath);
       if (archiveDigest !== null) {
-        const environment = await archive();
+        failure = "archive-read";
+        const environment = await archive().catch((error: unknown) => {
+          if (error instanceof EnvironmentError && error.code === "env-missing")
+            return null;
+          throw error;
+        });
         if (!environment)
           return (outcome = emptyHostCheckOutcome("archive-missing"));
         if (deliveredEnvironmentDigest(environment) !== archiveDigest)
           return (outcome = emptyHostCheckOutcome("archive-changed"));
+        failure = "archive-unpack";
         if (environment.outputs.length)
           await unpackHostCheckEnvironment(cwd, environment, tree);
+        failure = "artifact-unpack";
         await unpackHostCheckArtifacts(directory, HOME, environment);
       }
       Object.assign(env, { PATH: HOST_CHECK_PATH, HOME, TMPDIR }, check.env);

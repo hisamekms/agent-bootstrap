@@ -96,9 +96,92 @@ test("upgrades v10 state without host-check run tables", () => {
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 11,
+      user_version: 12,
     });
     assert.deepEqual(upgraded.query("PRAGMA foreign_key_check").all(), []);
+  } finally {
+    upgraded.close();
+  }
+});
+
+test("upgrades v11 host-check runs and preserves their result foreign keys", () => {
+  const registered = store.proposeTask({ ...task, goalId: goalId() }, operator);
+  assert.equal(registered.status, "registered");
+  store.close();
+  const runs = "SELECT rowid, * FROM host_check_runs ORDER BY rowid";
+  const results = "SELECT * FROM host_check_results ORDER BY rowid";
+  const addFault =
+    "UPDATE host_check_runs SET status = 'host-fault' WHERE rowid = 23";
+  const v11 = new Database(filename);
+  let previousRuns: unknown[];
+  let previousResults: unknown[];
+  try {
+    v11.exec(`
+      PRAGMA foreign_keys=ON;
+      DROP TABLE host_check_results;
+      DROP TABLE host_check_runs;
+      CREATE TABLE host_check_runs (
+        proposal_id TEXT PRIMARY KEY REFERENCES proposals(id),
+        task_id TEXT NOT NULL REFERENCES tasks(id),
+        retries INTEGER NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('running', 'interrupted', 'tampered', 'cleared', 'passed', 'failed', 'lapsed')),
+        check_name TEXT NOT NULL, msb_home TEXT, pid INTEGER NOT NULL,
+        integration_proposal_id TEXT REFERENCES proposals(id)
+      ) STRICT;
+      CREATE UNIQUE INDEX host_check_job ON host_check_runs ((1))
+        WHERE status IN ('running', 'interrupted', 'tampered');
+      CREATE TABLE host_check_results (
+        proposal_id TEXT NOT NULL REFERENCES host_check_runs(proposal_id),
+        check_name TEXT NOT NULL, result TEXT NOT NULL CHECK (json_valid(result)),
+        PRIMARY KEY (proposal_id, check_name)
+      ) STRICT;
+      INSERT INTO host_check_runs (rowid, proposal_id, task_id, retries,
+        status, check_name, msb_home, pid, integration_proposal_id)
+        SELECT 23, proposal_id, id, 1, 'failed', 'fixture', NULL, 123, NULL FROM tasks;
+      INSERT INTO host_check_runs (rowid, proposal_id, task_id, retries,
+        status, check_name, msb_home, pid, integration_proposal_id)
+        SELECT 42, p.id, t.id, 2, 'interrupted', 'next', '/fixture/msb', 456, t.proposal_id
+        FROM tasks t CROSS JOIN proposals p WHERE p.kind = 'goal';
+      INSERT INTO host_check_results SELECT proposal_id, check_name, '{"cleanupFailed":true}'
+        FROM host_check_runs WHERE rowid = 23;
+      PRAGMA user_version=11;
+    `);
+    previousRuns = v11.query(runs).all();
+    previousResults = v11.query(results).all();
+    assert.equal(previousRuns.length, 2);
+    assert.equal(previousResults.length, 1);
+    assert.throws(() => v11.exec(addFault), /CHECK constraint failed/);
+    assert.deepEqual(v11.query("PRAGMA foreign_key_check").all(), []);
+  } finally {
+    v11.close();
+  }
+
+  store = OrchestratorStore.open(filename, null);
+  const upgraded = new Database(filename);
+  try {
+    assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
+      user_version: 12,
+    });
+    assert.deepEqual(upgraded.query(runs).all(), previousRuns);
+    assert.deepEqual(upgraded.query(results).all(), previousResults);
+    assert.deepEqual(upgraded.query("PRAGMA foreign_key_check").all(), []);
+    assert.throws(
+      () => upgraded.exec(addFault),
+      /UNIQUE constraint failed.*host_check_job/,
+    );
+    upgraded.exec(
+      "UPDATE host_check_runs SET status = 'cleared' WHERE rowid = 42",
+    );
+    upgraded.exec(addFault);
+    assert.partialDeepStrictEqual(store.blockedHostCheck(), {
+      status: "host-fault",
+      fault: "cleanup",
+    });
+    upgraded.exec("PRAGMA foreign_keys=ON");
+    assert.throws(
+      () => upgraded.exec("DELETE FROM host_check_runs WHERE rowid = 23"),
+      /FOREIGN KEY constraint failed/,
+    );
   } finally {
     upgraded.close();
   }

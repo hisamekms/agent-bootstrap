@@ -78,7 +78,7 @@ export function vmJobWaitReason(env: NodeJS.ProcessEnv): string {
   const target = JSON.stringify(block.target);
   return block.status === "running"
     ? `A host check is recorded as running for target ${target}.`
-    : `Target ${target} has a ${block.status} host check. Open that target in Workplace and clear the host check from Task detail.`;
+    : `Target ${target} has ${block.status === "host-fault" ? "a host-check fault" : `a ${block.status} host check`}. Open that target in Workplace and clear the host check from Task detail.`;
 }
 
 export function tryStartVmJob(
@@ -89,7 +89,7 @@ export function tryStartVmJob(
   let admitted = false;
   try {
     // A durable host-check record keeps the slot blocked after the OS lock
-    // disappears, until the operator clears the interrupted or tampered run.
+    // disappears, until the operator clears the blocked run.
     admitted = !blockingHostCheckTarget(env);
     if (admitted) return release;
   } finally {

@@ -235,7 +235,7 @@ type ApprovalPolicy = EffectivePolicy;
 type SettingsOrigin = "cli" | "operator-ui";
 
 const applicationId = 0x4c4f5231;
-const schemaVersion = 11;
+const schemaVersion = 12;
 const environmentBuildAuthorization = "environment.build-authorized";
 const eventDataLimit = 4096;
 const hostCheckSkipLimit = 16 * 1024;
@@ -335,14 +335,16 @@ const hostCheckRunColumns = `
     proposal_id TEXT PRIMARY KEY REFERENCES proposals(id),
     task_id TEXT NOT NULL REFERENCES tasks(id),
     retries INTEGER NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('running', 'interrupted', 'tampered', 'cleared', 'passed', 'failed', 'lapsed')),
+    status TEXT NOT NULL CHECK (status IN ('running', 'interrupted', 'tampered', 'host-fault', 'cleared', 'passed', 'failed', 'lapsed')),
     check_name TEXT NOT NULL, msb_home TEXT, pid INTEGER NOT NULL,
     integration_proposal_id TEXT REFERENCES proposals(id)
 `;
+const activeHostCheckRun =
+  "status IN ('running', 'interrupted', 'tampered', 'host-fault')";
 const hostCheckRunsSchema = `
   CREATE TABLE IF NOT EXISTS host_check_runs (${hostCheckRunColumns}) STRICT;
   CREATE UNIQUE INDEX IF NOT EXISTS host_check_job ON host_check_runs ((1))
-    WHERE status IN ('running', 'interrupted', 'tampered');
+    WHERE ${activeHostCheckRun};
   CREATE TABLE IF NOT EXISTS host_check_results (
     proposal_id TEXT NOT NULL REFERENCES host_check_runs(proposal_id),
     check_name TEXT NOT NULL, result TEXT NOT NULL CHECK (json_valid(result)),
@@ -353,18 +355,23 @@ type HostCheckRunRow = {
   proposalId: string;
   taskId: string;
   retries: number;
-  status:
-    | "running"
-    | "interrupted"
-    | "tampered"
-    | "cleared"
-    | "passed"
-    | "failed"
-    | "lapsed";
+  status: "running" | "interrupted" | "tampered" | "host-fault";
   name: string;
   msbHome: string | null;
   pid: number;
+  fault: NonNullable<HostCheckOutcome["failure"]> | "cleanup" | null;
 };
+
+function hostCheckCanRevise(result: HostCheckOutcome & { tampered: boolean }) {
+  return (
+    !result.failure &&
+    !result.cleanupFailed &&
+    !result.tampered &&
+    (result.timedOut ||
+      !!result.signal ||
+      (result.exitStatus !== null && result.exitStatus !== 0))
+  );
+}
 
 const eventDefinition = `
   id TEXT PRIMARY KEY, at TEXT NOT NULL, kind TEXT NOT NULL, subject_kind TEXT NOT NULL,
@@ -903,6 +910,7 @@ export class OrchestratorStore {
               version !== 8 &&
               version !== 9 &&
               version !== 10 &&
+              version !== 11 &&
               version !== schemaVersion
             ) {
               throw new Error();
@@ -974,7 +982,7 @@ export class OrchestratorStore {
                 throw new Error();
             }
             if (
-              version < 11 &&
+              version < 12 &&
               connection
                 .query(
                   "SELECT 1 FROM sqlite_schema WHERE name = 'host_check_runs'",
@@ -2316,6 +2324,11 @@ export class OrchestratorStore {
         this.#setTaskStatus(id, "failed", "toolchain-profile", at);
         return null;
       }
+      const revision = this.#hostCheckRevisionResult(id);
+      if (revision && !hostCheckCanRevise(revision.result)) {
+        this.#blockHostCheck(revision.proposalId, id, "host-fault", at);
+        return null;
+      }
       if (!this.#ownsGoalBranch(task.goalId)) {
         this.#setTaskStatus(id, "failed", "branch-collision", at);
         return null;
@@ -2874,15 +2887,25 @@ export class OrchestratorStore {
   }
 
   static #readHostCheckJob(db: Connection) {
-    return db
-      .query<HostCheckRunRow>(
+    const row = db
+      .query<HostCheckRunRow & { signal: NodeJS.Signals | null }>(
         `
-      SELECT proposal_id AS proposalId, task_id AS taskId, retries, status,
-        check_name AS name, msb_home AS msbHome, pid
-      FROM host_check_runs WHERE status IN ('running', 'interrupted', 'tampered')
+      SELECT h.proposal_id AS proposalId, task_id AS taskId, retries, status,
+        h.check_name AS name, msb_home AS msbHome, pid,
+        CASE WHEN json_extract(r.result, '$.cleanupFailed') THEN 'cleanup'
+             WHEN r.result IS NOT NULL THEN coalesce(json_extract(r.result, '$.failure'), 'no-exit-status')
+        END AS fault,
+        json_extract(r.result, '$.signal') AS signal
+      FROM host_check_runs h
+      LEFT JOIN host_check_results r ON h.status = 'host-fault'
+        AND r.proposal_id = h.proposal_id AND r.check_name = h.check_name
+      WHERE ${activeHostCheckRun}
     `,
       )
       .get();
+    if (!row) return row;
+    const { signal, ...job } = row;
+    return { ...job, ...(signal && { signal }) };
   }
 
   hostCheckJob() {
@@ -2891,9 +2914,17 @@ export class OrchestratorStore {
 
   blockedHostCheck() {
     const job = this.hostCheckJob();
-    if (job?.status !== "interrupted" && job?.status !== "tampered") return;
-    const { proposalId, taskId, status, name, msbHome } = job;
-    return { proposalId, taskId, status, name, msbHome };
+    if (!job || job.status === "running") return;
+    const { proposalId, taskId, status, name, msbHome, fault, signal } = job;
+    return {
+      proposalId,
+      taskId,
+      status,
+      name,
+      msbHome,
+      ...(fault && { fault }),
+      ...(signal && { signal }),
+    };
   }
 
   recoverHostCheck(tryRecoverySlot?: () => (() => void) | undefined) {
@@ -2949,7 +2980,7 @@ export class OrchestratorStore {
       const current = this.#hostCheckJob();
       if (
         current?.proposalId !== identifier(id) ||
-        (current.status !== "interrupted" && current.status !== "tampered")
+        current.status === "running"
       )
         throw new OrchestratorStoreError("invalid-transition");
       this.#run(
@@ -2960,7 +2991,21 @@ export class OrchestratorStore {
         proposalId: id,
         origin,
         status: current.status,
+        ...(current.fault && { fault: current.fault }),
       });
+      if (current.status === "host-fault") {
+        const task = required(this.#task(current.taskId));
+        if (
+          task.status === "failed" &&
+          this.#goal(task.goalId)?.status === "active"
+        ) {
+          const proposal = proposalRecord(required(this.#proposal(id)));
+          if (proposal.kind !== "host-check")
+            throw new OrchestratorStoreError("invalid-transition");
+          const { executionId } = required(this.#integrationReview(id));
+          this.#openHostCheck(at, proposal.content, executionId);
+        }
+      }
       return { id };
     });
   }
@@ -3103,25 +3148,67 @@ export class OrchestratorStore {
     );
   }
 
-  recordHostCheck(id: string, outcome: HostCheckOutcome, tampered: boolean) {
-    this.#write((at) => {
+  #blockHostCheck(
+    id: string,
+    taskId: string,
+    status: "tampered" | "host-fault",
+    at: string,
+  ) {
+    this.#run(
+      "UPDATE host_check_runs SET status = ? WHERE proposal_id = ?",
+      status,
+      id,
+    );
+    const taskStatus = this.#task(taskId)?.status;
+    if (
+      taskStatus === "awaiting-host-check" ||
+      (status === "host-fault" && taskStatus === "registered")
+    )
+      this.#setTaskStatus(
+        taskId,
+        "failed",
+        status === "tampered" ? "host-check-tampered" : "host-check-fault",
+        at,
+      );
+  }
+
+  recordHostCheck(
+    id: string,
+    outcome: HostCheckOutcome,
+    tampered: boolean,
+    approvalInputsChanged = false,
+  ) {
+    return this.#write((at) => {
       const job = required(this.#hostCheckJob());
       if (job.proposalId !== id || job.status !== "running")
         throw new OrchestratorStoreError("invalid-transition");
       const {
         exitStatus,
+        signal,
         timedOut,
         durationMs,
         stdoutDigest,
         stderrDigest,
-        failure,
         cleanupFailed,
       } = outcome;
+      const failure =
+        outcome.failure ??
+        (exitStatus === null && !signal && !timedOut
+          ? "no-exit-status"
+          : undefined);
+      const hostFault =
+        cleanupFailed ||
+        (failure &&
+          !(
+            approvalInputsChanged &&
+            (failure === "executable-changed" || failure === "archive-changed")
+          ));
       this.#event(at, "host-check.finished", "task", job.taskId, {
         proposalId: id,
         name: job.name,
         role: "host-check",
         exitStatus,
+        ...(signal && { signal }),
         timedOut,
         durationMs,
         stdoutDigest,
@@ -3131,27 +3218,32 @@ export class OrchestratorStore {
         tampered,
         interrupted: false,
       });
-      const result = canonicalJson({ ...outcome, tampered }, 128 * 1024);
+      const result = canonicalJson(
+        { ...outcome, ...(failure && { failure }), tampered },
+        128 * 1024,
+      );
       this.#run(
         "INSERT INTO host_check_results VALUES (?, ?, ?)",
         id,
         job.name,
         result,
       );
-      if (tampered) {
-        this.#run(
-          "UPDATE host_check_runs SET status = 'tampered' WHERE proposal_id = ?",
+      if (tampered || hostFault) {
+        this.#blockHostCheck(
           id,
+          job.taskId,
+          tampered ? "tampered" : "host-fault",
+          at,
         );
-        if (this.#task(job.taskId)?.status === "awaiting-host-check")
-          this.#setTaskStatus(job.taskId, "failed", "host-check-tampered", at);
+        return true;
       }
+      return false;
     });
   }
 
   finishHostChecks(
     id: string,
-    failure?: "host-check-failed" | "host-check-cleanup-failed",
+    failure?: "host-check-failed",
     diffSize?: DiffSize,
   ) {
     this.#writeWithReview(
@@ -3160,6 +3252,12 @@ export class OrchestratorStore {
         const job = required(this.#hostCheckJob());
         if (job.proposalId !== id || job.status !== "running")
           throw new OrchestratorStoreError("invalid-transition");
+        const results = this.hostCheckResults(job.taskId, id);
+        if (failure) {
+          const result = results.at(-1);
+          if (!result || !hostCheckCanRevise(result))
+            throw new OrchestratorStoreError("invalid-transition");
+        }
         this.#run(
           "UPDATE host_check_runs SET status = ? WHERE proposal_id = ?",
           failure ? "failed" : "passed",
@@ -3169,12 +3267,8 @@ export class OrchestratorStore {
           const task = this.#task(job.taskId);
           if (task?.status !== "awaiting-host-check") return;
           if (
-            failure === "host-check-failed" &&
             this.#taskWorkerAttempts(task.id) <=
-              Math.min(
-                MAX_REVISIONS,
-                taskRecord(task).content.budgets.maxRetries,
-              )
+            Math.min(MAX_REVISIONS, taskRecord(task).content.budgets.maxRetries)
           )
             this.#setTaskStatus(
               task.id,
@@ -3186,12 +3280,19 @@ export class OrchestratorStore {
           return;
         }
         const { proposal, task, approval } = this.#approvedHostCheck(id);
-        const results = this.hostCheckResults(task.id, id);
         if (
           results.length !== proposal.content.hostCheck.checks.length ||
           results.some(
-            ({ exitStatus, timedOut, failure, tampered, cleanupFailed }) =>
+            ({
+              exitStatus,
+              signal,
+              timedOut,
+              failure,
+              tampered,
+              cleanupFailed,
+            }) =>
               exitStatus !== 0 ||
+              signal ||
               timedOut ||
               failure ||
               tampered ||
@@ -3357,24 +3458,34 @@ export class OrchestratorStore {
     ).attempts;
   }
 
-  hostCheckRevision(taskId: string) {
-    return this.#read(() => {
-      const progress = this.#integrationProgress(taskId);
-      if (progress?.code !== "host-check-revision") return;
-      const result = this.hostCheckResults(taskId).at(-1);
-      const row = this.#db
-        .query<{ contentJson: string }>(
-          `
-        SELECT p.content_json AS contentJson FROM host_check_runs h JOIN proposals p ON p.id = h.proposal_id
+  #hostCheckRevisionResult(taskId: string) {
+    if (this.#integrationProgress(taskId)?.code !== "host-check-revision")
+      return;
+    const row = this.#db
+      .query<{ proposalId: string; contentJson: string }>(
+        `
+        SELECT h.proposal_id AS proposalId, p.content_json AS contentJson FROM host_check_runs h JOIN proposals p ON p.id = h.proposal_id
         WHERE h.task_id = ? AND h.status = 'failed' ORDER BY h.rowid DESC LIMIT 1
       `,
-        )
-        .get(taskId);
-      if (!result || !row)
-        throw new OrchestratorStoreError("invalid-transition");
+      )
+      .get(taskId);
+    const result = row && this.hostCheckResults(taskId, row.proposalId).at(-1);
+    if (!row || !result) throw new OrchestratorStoreError("invalid-transition");
+    return { ...row, result };
+  }
+
+  hostCheckRevision(taskId: string) {
+    return this.#read(() => {
+      const revision = this.#hostCheckRevisionResult(taskId);
+      if (!revision || !hostCheckCanRevise(revision.result)) return;
+      const { result, contentJson } = revision;
+      const reason =
+        result.signal && !result.timedOut
+          ? `terminated by ${result.signal}`
+          : "failed";
       return {
-        pin: validateHostCheckContent(JSON.parse(row.contentJson)),
-        notes: `Host check "${result.name}" failed.
+        pin: validateHostCheckContent(JSON.parse(contentJson)),
+        notes: `Host check "${result.name}" ${reason}.
 ${result.tail}`,
         attempts: this.#taskWorkerAttempts(taskId),
       };

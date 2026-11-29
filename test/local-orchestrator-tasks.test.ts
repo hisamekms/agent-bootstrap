@@ -9,6 +9,7 @@ import {
   withVmJob,
 } from "../src/local-orchestrator/vm-job.ts";
 import {
+  emptyHostCheckOutcome,
   LocalHostCheckRunner,
   hostCheckHash,
   type HostCheckRunner,
@@ -3160,6 +3161,7 @@ function stage3Fixture(
     journal,
     verificationIds,
     verifications: () => verificationIds.length,
+    workerAttempts: () => workers,
     async proposal() {
       await work.drain();
       const proposal = store
@@ -3654,62 +3656,185 @@ test(
   },
 );
 
-test(
-  "a host check failure revises the same Task using only a masked tail",
-  gitTestOptions,
-  async () => {
-    using state = orchestratorFixture("lo-host-revision-");
-    const { store } = state;
-    const secret = "fixture-secret:/123";
-    const original = new LocalHostCheckRunner({
-      tempRoot: state.root,
-      excludedRoots: [],
-      readKeychain: async () => Buffer.from(secret),
-    });
-    const f = hostCheckFixture(state, undefined, {
-      hostCheckRun: { runner: original, configFiles: [] },
-    });
-    const hex = Buffer.from(secret).toString("hex");
-    const base64 = Buffer.from(secret).toString("base64");
-    writeFileSync(
-      f.command,
-      `#!/bin/sh
+for (const ending of ["exit 1", "sleep 60", "kill -KILL $$"])
+  test(
+    `a host check ending with ${ending} revises the same Task with a masked tail`,
+    gitTestOptions,
+    async () => {
+      using state = orchestratorFixture("lo-host-revision-");
+      const { store } = state;
+      const timedOut = ending === "sleep 60";
+      const signal = ending === "kill -KILL $$" ? "SIGKILL" : undefined;
+      const secret = "fixture-secret:/123";
+      const original = new LocalHostCheckRunner({
+        tempRoot: state.root,
+        excludedRoots: [],
+        readKeychain: async () => Buffer.from(secret),
+      });
+      const f = hostCheckFixture(state, undefined, {
+        hostCheckRun: { runner: original, configFiles: [] },
+      });
+      const hex = Buffer.from(secret).toString("hex");
+      const base64 = Buffer.from(secret).toString("base64");
+      writeFileSync(
+        f.command,
+        `#!/bin/sh
 grep -q "Candidate 1" docs/a.md || exit 0
 printf '%s\\n' "$SERVICE_KEY" ${base64} ${hex}
 echo "fixture failed" >&2
-exit 1
+${ending}
 `,
-      { mode: 0o700 },
-    );
-    const gate = await f.gate();
-    authorizeHostRun(store, gate);
-    await f.work.drain();
-    const [next] = store.activeHostCheckGates();
-    assert.ok(next && next.id !== gate.id);
-    assert.equal(next.status, "pending");
-    assert.equal(store.getTask(f.taskId)?.retries, 0);
-    const detail = await readOperatorTask(store, f.directory, f.taskId);
-    const tail = detail?.hostChecks?.[0]?.tail;
-    assert.match(tail ?? "", /fixture failed/);
-    assert.match(tail ?? "", /\[REDACTED\]/);
-    const events = await f.journal.read();
-    const revision = events.find(({ kind }) => kind === "revision.requested");
-    assert.ok(revision?.kind === "revision.requested");
-    const notes = Buffer.from(
-      await f.journal.readNote(revision.notes),
-    ).toString();
-    assert.ok(notes.includes("local-check") && notes.includes(tail!));
-    for (const value of [secret, base64, hex]) {
-      assert.ok(!notes.includes(value));
-      assert.ok(!JSON.stringify(detail).includes(value));
-      assert.ok(
-        !JSON.stringify(
-          store.listEvents({ subjectId: f.taskId, limit: 100 }),
-        ).includes(value),
+        { mode: 0o700 },
       );
-    }
-  },
-);
+      const gate = await f.gate();
+      authorizeHostRun(store, gate);
+      await f.work.drain();
+      const [next] = store.activeHostCheckGates();
+      assert.ok(next && next.id !== gate.id);
+      assert.equal(next.status, "pending");
+      assert.equal(store.getTask(f.taskId)?.retries, 0);
+      const detail = await readOperatorTask(store, f.directory, f.taskId);
+      assert.equal(detail?.hostChecks?.[0]?.timedOut, timedOut);
+      assert.equal(f.workerAttempts(), 2);
+      const tail = detail?.hostChecks?.[0]?.tail;
+      const audit = store.listEvents({ subjectId: f.taskId, limit: 100 });
+      assert.match(tail ?? "", /fixture failed/);
+      assert.match(tail ?? "", /\[REDACTED\]/);
+      const events = await f.journal.read();
+      const revision = events.find(({ kind }) => kind === "revision.requested");
+      assert.ok(revision?.kind === "revision.requested");
+      const notes = Buffer.from(
+        await f.journal.readNote(revision.notes),
+      ).toString();
+      assert.ok(notes.includes("local-check") && notes.includes(tail!));
+      if (signal) {
+        assert.equal(detail?.hostCheckJob, undefined);
+        assert.partialDeepStrictEqual(detail?.hostChecks?.[0], {
+          exitStatus: null,
+          signal,
+          timedOut: false,
+        });
+        assert.partialDeepStrictEqual(
+          audit.find(({ kind }) => kind === "host-check.finished"),
+          {
+            data: {
+              exitStatus: null,
+              signal,
+              timedOut: false,
+              interrupted: false,
+            },
+          },
+        );
+        assert.match(notes, /terminated by SIGKILL/);
+      }
+      for (const value of [secret, base64, hex]) {
+        assert.ok(!notes.includes(value));
+        assert.ok(!JSON.stringify(detail).includes(value));
+        assert.ok(!JSON.stringify(audit).includes(value));
+      }
+    },
+  );
+
+for (const fault of [
+  "setup",
+  "keychain",
+  "executable-changed",
+  "archive-changed",
+  "archive-missing",
+  "archive-read",
+  "archive-unpack",
+  "artifact-unpack",
+  "spawn",
+  "no-exit-status",
+  "cleanup",
+] as const) {
+  test(
+    `host check ${fault} blocks without spending a Worker attempt`,
+    gitTestOptions,
+    async () => {
+      using state = orchestratorFixture("lo-host-fault-");
+      const { store } = state;
+      let runs = 0;
+      const f = hostCheckFixture(state, undefined, {
+        hostCheckRun: {
+          configFiles: [],
+          runner: {
+            async run() {
+              if (++runs > 1) return checkPassed;
+              if (fault === "setup") throw new Error("fixture setup failure");
+              if (fault === "cleanup")
+                return { ...checkPassed, exitStatus: 1, cleanupFailed: true };
+              if (fault === "no-exit-status")
+                return { ...checkPassed, exitStatus: null };
+              return emptyHostCheckOutcome(fault);
+            },
+          },
+        },
+      });
+      const gate = await f.gate();
+      authorizeHostRun(store, gate, true);
+      await f.work.drain();
+      assert.partialDeepStrictEqual(store.blockedHostCheck(), {
+        status: "host-fault",
+        fault,
+        proposalId: gate.id,
+      });
+      assert.partialDeepStrictEqual(
+        OrchestratorStore.inspectHostCheckJob(state.filename),
+        { status: "host-fault", fault },
+      );
+      assert.partialDeepStrictEqual(
+        await readOperatorTask(store, f.directory, f.taskId),
+        { hostCheckJob: { status: "host-fault", fault } },
+      );
+      assert.partialDeepStrictEqual(
+        store
+          .listEvents({ subjectId: f.taskId, limit: 100 })
+          .find(({ kind }) => kind === "host-check.finished"),
+        {
+          data:
+            fault === "cleanup" ? { cleanupFailed: true } : { failure: fault },
+        },
+      );
+      assert.partialDeepStrictEqual(store.getTask(f.taskId), {
+        status: "failed",
+        retries: 0,
+      });
+      assert.equal(store.getProposal(gate.id)?.status, "lapsed");
+      assert.equal(store.hostCheckRevision(f.taskId), undefined);
+      assert.equal(store.nextApprovedIntegration(), undefined);
+      assert.equal(f.head(), f.base);
+      assert.equal(f.workerAttempts(), 1);
+      assert.equal(
+        (await f.journal.read()).some(
+          ({ kind }) => kind === "revision.requested",
+        ),
+        false,
+      );
+      assert.throws(() => store.retryTask(f.taskId, 0), {
+        code: "host-check-blocked",
+      });
+      assert.throws(() => store.clearInterruptedHostCheck(gate.id, "cli"), {
+        code: "approval-forbidden",
+      });
+
+      store.clearInterruptedHostCheck(gate.id, "operator-ui");
+      await f.work.drain();
+      assert.equal(store.blockedHostCheck(), undefined);
+      const [next] = store.activeHostCheckGates();
+      assert.ok(next && next.id !== gate.id);
+      assert.equal(next.content.candidate, gate.content.candidate);
+      assert.equal(next.status, "pending");
+      assert.equal(runs, 1);
+      authorizeHostRun(store, next);
+      await f.work.drain();
+      assert.equal(runs, 2);
+      assert.equal(f.workerAttempts(), 1);
+      assert.equal(store.getTask(f.taskId)?.retries, 0);
+      assert.equal(store.pendingIntegrations()[0]?.status, "pending");
+    },
+  );
+}
 
 for (const when of ["started", "finished"] as const) {
   test(
@@ -3724,10 +3849,7 @@ for (const when of ["started", "finished"] as const) {
           runner: {
             async run() {
               runs++;
-              return {
-                ...checkPassed,
-                exitStatus: when === "finished" ? 1 : 0,
-              };
+              return emptyHostCheckOutcome("keychain");
             },
           },
         },
@@ -3742,6 +3864,7 @@ for (const when of ["started", "finished"] as const) {
       assert.equal(f.head(), f.base);
       assert.equal(state.store.nextApprovedIntegration(), undefined);
       assert.equal(state.store.readyTasks(10, []).length, 0);
+      assert.equal(state.store.hostCheckResults(f.taskId).length, 0);
       assert.equal(
         state.store.hostCheckJob()?.status,
         when === "finished" ? "running" : undefined,
@@ -3749,6 +3872,75 @@ for (const when of ["started", "finished"] as const) {
     },
   );
 }
+
+test(
+  "a missing approved executable blocks as a setup fault",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-host-preflight-");
+    const { store } = state;
+    const f = hostCheckFixture(state, undefined, {
+      hostCheckRun: {
+        configFiles: [],
+        runner: {
+          async run() {
+            return assert.fail("runner must not start");
+          },
+        },
+      },
+    });
+    const gate = await f.gate();
+    authorizeHostRun(store, gate);
+    unlinkSync(f.command);
+    await f.work.drain();
+    assert.partialDeepStrictEqual(store.blockedHostCheck(), {
+      status: "host-fault",
+      fault: "setup",
+    });
+    assert.equal(store.getTask(f.taskId)?.retries, 0);
+    assert.equal(f.workerAttempts(), 1);
+    assert.equal(store.hostCheckRevision(f.taskId), undefined);
+  },
+);
+
+test(
+  "a legacy host fault queued for revision blocks when the Task is claimed after upgrade",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-host-legacy-fault-");
+    const { store } = state;
+    const f = hostCheckFixture(state, undefined, {
+      hostCheckRun: {
+        configFiles: [],
+        runner: {
+          async run() {
+            return { ...checkPassed, exitStatus: 1 };
+          },
+        },
+      },
+    });
+    const gate = await f.gate();
+    authorizeHostRun(store, gate);
+    await f.executor.resumeHostChecks?.();
+    assert.equal(store.getTask(f.taskId)?.status, "registered");
+    using legacyDb = new Database(state.filename);
+    legacyDb.exec(`
+    UPDATE host_check_results SET result = json_set(result, '$.failure', 'keychain', '$.exitStatus', NULL);
+    DROP INDEX host_check_job;
+    CREATE UNIQUE INDEX host_check_job ON host_check_runs ((1)) WHERE status IN ('running', 'interrupted', 'tampered');
+    PRAGMA user_version=11;
+  `);
+    using reopened = openTestStore(state.filename);
+    await runTask(reopened.store, f.executor, f.taskId);
+    assert.partialDeepStrictEqual(reopened.store.blockedHostCheck(), {
+      status: "host-fault",
+      fault: "keychain",
+    });
+    assert.equal(reopened.store.hostCheckRevision(f.taskId), undefined);
+    assert.equal(reopened.store.getTask(f.taskId)?.retries, 0);
+    assert.equal(f.workerAttempts(), 1);
+  },
+);
 
 test(
   "a busy slot defers rechecking an approved executable until the slot is available",
@@ -6016,9 +6208,11 @@ for (const change of [
   "archive bytes",
   "disabled delivery",
   "Verification profile change",
+  "missing cache entry",
+  "missing archive bytes",
 ] as const)
   test(
-    `host-check gate pins the candidate lockfile archive and lapses on ${change}`,
+    `host-check gate pins the candidate lockfile archive and handles ${change}`,
     gitTestOptions,
     async () => {
       const profile = change === "archive bytes" ? "bun-glibc" : "bun";
@@ -6148,6 +6342,14 @@ for (const change of [
           },
         },
         hostChecks: declarations,
+        hostCheckRun: {
+          configFiles: [],
+          runner: {
+            async run() {
+              return assert.fail("runner must not start");
+            },
+          },
+        },
         host: {
           async runWorker(plan, id) {
             assert.equal(plan.sandbox.profile, profile);
@@ -6238,6 +6440,36 @@ for (const change of [
         ),
         null,
       );
+      if (
+        change === "missing cache entry" ||
+        change === "missing archive bytes"
+      ) {
+        authorizeHostRun(store, gate, true);
+        const missing =
+          change === "missing cache entry"
+            ? join(archivePath, "..")
+            : archivePath;
+        const saved = join(root, "saved-cache");
+        renameSync(missing, saved);
+        await executor.resumeHostChecks?.();
+        assert.partialDeepStrictEqual(store.blockedHostCheck(), {
+          status: "host-fault",
+          fault:
+            change === "missing cache entry"
+              ? "archive-missing"
+              : "archive-read",
+        });
+        assert.equal(store.hostCheckRevision(taskId), undefined);
+        assert.equal(store.getTask(taskId)?.retries, 0);
+        renameSync(saved, missing);
+        store.clearInterruptedHostCheck(gate.id, "operator-ui");
+        await executor.resumeHostChecks?.();
+        assert.partialDeepStrictEqual(store.activeHostCheckGates()[0], {
+          status: "pending",
+          content: gate.content,
+        });
+        return;
+      }
       if (change === "archive bytes") {
         // A different archive under the same key needs a fresh Verification.
         const replacement = writeWorkspaceTar([

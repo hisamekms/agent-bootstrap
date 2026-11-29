@@ -8,6 +8,7 @@ import {
   realpath,
   rm,
   symlink,
+  truncate,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -274,8 +275,9 @@ test("a timeout escalates against the process group even if the child ignores TE
       process.kill(child, "SIGKILL");
     } catch {}
   });
-  assert.equal(result.timedOut, true);
+  assert.equal(result.timedOut, true, JSON.stringify(result));
   assert.equal(result.exitStatus, null);
+  assert.equal(result.signal, "SIGKILL");
   assert.ok(result.durationMs < 2000);
   // A concurrently killed descendant can briefly be a zombie until reaped.
   const { execFileSync } = await import("node:child_process");
@@ -328,7 +330,25 @@ test("a missing Keychain item and an executable swap both fail before spawn", as
   await assert.rejects(lstat(spawned), { code: "ENOENT" });
 });
 
+test("an oversized candidate archive is a setup fault", async (t) => {
+  const { root, input } = await fixture(t);
+  const result = await new LocalHostCheckRunner({
+    tempRoot: root,
+    excludedRoots: [],
+  }).run({
+    ...input,
+    async pack(path) {
+      await input.pack(path);
+      await truncate(path, 520 * 1024 * 1024 + 1);
+    },
+  });
+  assert.equal(result.failure, "setup");
+  assert.equal(result.exitStatus, null);
+  assert.deepEqual(await readdir(root), []);
+});
+
 for (const kind of [
+  "candidate output collision",
   "symlinked output",
   "escaping link",
   "escaping path",
@@ -355,12 +375,15 @@ for (const kind of [
         ...input.check,
         argv: ["/bin/sh", "-c", "cat node_modules/package"],
       },
-      ...(kind === "symlinked output" && {
+      ...((kind === "symlinked output" ||
+        kind === "candidate output collision") && {
         pack: (path: string) =>
           writeFile(
             path,
             writeWorkspaceTar([
-              entry("node_modules", "symlink", "", "source"),
+              kind === "symlinked output"
+                ? entry("node_modules", "symlink", "", "source")
+                : entry("node_modules/package", "file", "candidate"),
               entry("source/file", "file"),
             ]),
           ),
@@ -377,7 +400,7 @@ for (const kind of [
     else
       assert.equal(
         result.failure,
-        kind === "changed archive" ? "archive-changed" : "setup",
+        kind === "changed archive" ? "archive-changed" : "archive-unpack",
       );
     assert.deepEqual(await readdir(root), []);
   });
@@ -419,5 +442,13 @@ test("host check uses only the approved cached artifact bytes", async (t) => {
     "cached",
   );
   assert.equal((await run("0".repeat(64))).failure, "archive-changed");
+  environment.layers[0]!.archive = writeWorkspaceTar([
+    entry("artifact", "directory"),
+    entry("artifact/value", "symlink", "", "../../outside"),
+  ]);
+  assert.equal(
+    (await run(deliveredEnvironmentDigest(environment)!)).failure,
+    "artifact-unpack",
+  );
   assert.deepEqual(await readdir(root), []);
 });

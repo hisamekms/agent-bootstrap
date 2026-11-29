@@ -418,27 +418,37 @@ A combined approval integrates on pass. Otherwise the runner opens the
 integration gate.
 
 Task detail shows the masked output tail and per-check result. The target's
-state database records before and after audit events. A check failure sends
-the masked tail to the Executor as revision notes if the shared Verification
-and revision budget has attempts left. A tamper finding records the run as
-`tampered`, and doctor and Task detail report the block. The runner pauses
+state database records before and after audit events. A non-zero exit,
+termination by a signal during the check, or timeout sends the masked tail
+to the Executor as revision notes if the shared Verification and revision
+budget has attempts left. The result and audit record include the signal,
+and the revision notes identify a signal-terminated check. A tamper finding
+records the run as `tampered`, and doctor and Task detail report the block. The runner pauses
 all Tasks, revisions, integrations, and agent or delegated answers for the
 target. The shared slot refuses new VM jobs until an operator clears the
 block. Inspect and repair any changes to configuration, policies, or approval
 records before clearing it. Goal publishing also pauses while a check is
-running, interrupted or tampered. The operator cannot publish, merge or set
-auto-merge on a PR until the check finishes or the block is cleared.
-A `host-check-cleanup-failed`
-outcome also stops the Task and preserves the process audit evidence.
+running, interrupted, tampered or blocked by a host fault. The operator
+cannot publish, merge or set auto-merge on a PR until the check finishes
+or the block is cleared.
+Host faults such as missing cached archives, Keychain errors, or cleanup
+errors block the target and shared slot. Task detail and doctor show the
+fault kind. Clearing a host fault reopens approval for the reviewed candidate
+without spending an Executor attempt. The approval inputs are revalidated
+before the check runs.
+
+Tasks already failed with `host-check-cleanup-failed` in a v11 database
+stay failed after upgrading to v12.
 
 After an interruption, doctor reports the check, proposal ID and declared
 `MSB_HOME`. Inspect that home and clean up any leftover VMs before clearing
-the block. For either an interrupted or tampered check, open the affected
+the block. To clear a host-check block, open the affected
 Task in Workplace and use the host-check clear action. It calls the operator
 API method `hostCheck.clearInterrupted` with the proposal ID as `id` and
 `clear-interrupted-host-check <id>` as `confirm`. If the launcher
-also left an active session, use the existing `reconcile` workflow. Retry
-the failed Task to submit a fresh candidate for approval.
+also left an active session, use the existing `reconcile` workflow. After
+an interruption or tamper finding, retry the failed Task to submit a fresh
+candidate for approval.
 [Host checks ADR](../host-checks/adr-0001-host-checks.md)
 
 ### Run with secret files

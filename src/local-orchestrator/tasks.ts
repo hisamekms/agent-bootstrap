@@ -880,18 +880,20 @@ export function createTaskExecutor(options: {
               task.id,
               content,
             );
-            let archiveMissing = false;
+            let archiveFault: "archive-missing" | "archive-read" | undefined;
             const archive = await archiveDigest(content).catch(
               (error: unknown) => {
                 if (
                   run &&
                   verifiedArchive &&
-                  error instanceof EnvironmentError &&
-                  error.code === "env-missing"
+                  error instanceof EnvironmentError
                 ) {
                   // The accepted digest can still identify the failed setup.
                   // No runner or credential read may occur without its bytes.
-                  archiveMissing = true;
+                  archiveFault =
+                    error.code === "env-missing"
+                      ? "archive-missing"
+                      : "archive-read";
                   return verifiedArchive;
                 }
                 throw error;
@@ -909,7 +911,7 @@ export function createTaskExecutor(options: {
                 protectedPaths,
               );
               if (pin.digest === previous)
-                return { pin, declarations, archive, archiveMissing };
+                return { pin, declarations, archive, archiveFault };
               const approval = await hostCheckApproval(
                 content,
                 required,
@@ -931,6 +933,14 @@ export function createTaskExecutor(options: {
             "id" in gate && store.hostCheckTamperDigest(gate.id, task.id),
           ]);
         let release: (() => void) | undefined;
+        const recordSetupFault = (
+          id: string,
+          index: number,
+          msbHome: string | null,
+        ) => {
+          store.beginHostCheck(id, index, msbHome);
+          store.recordHostCheck(id, emptyHostCheckOutcome("setup"), false);
+        };
         try {
           if (run?.tryJobSlot) {
             release = run.tryJobSlot();
@@ -942,8 +952,7 @@ export function createTaskExecutor(options: {
               : null;
             const inputs = await refresh().catch(() => null);
             if (!inputs) {
-              if (run && ready)
-                store.lapseHostCheck(gate.id, "approval-inputs-changed");
+              if (run && ready) recordSetupFault(gate.id, index, null);
               else store.noteUnavailableHostCheckInputs(task.id, gate);
               break;
             }
@@ -970,7 +979,11 @@ export function createTaskExecutor(options: {
               );
               before = await snapshot();
             } catch {
-              store.lapseHostCheck(gate.id, "approval-inputs-changed");
+              recordSetupFault(gate.id, index, check.env?.MSB_HOME ?? null);
+              break;
+            }
+            if (configBefore === null) {
+              recordSetupFault(gate.id, index, check.env?.MSB_HOME ?? null);
               break;
             }
             if (configBefore !== before) {
@@ -978,8 +991,8 @@ export function createTaskExecutor(options: {
               break;
             }
             store.beginHostCheck(gate.id, index, check.env?.MSB_HOME ?? null);
-            const outcome = inputs.archiveMissing
-              ? emptyHostCheckOutcome("archive-missing")
+            const outcome = inputs.archiveFault
+              ? emptyHostCheckOutcome(inputs.archiveFault)
               : await run.runner
                   .run({
                     check,
@@ -1002,30 +1015,27 @@ export function createTaskExecutor(options: {
                   })
                   .catch(() => emptyHostCheckOutcome("setup"));
             const after = await snapshot().catch(() => null);
-            const tampered = before !== after;
-            store.recordHostCheck(gate.id, outcome, tampered);
-            if (tampered) break;
-            if (outcome.cleanupFailed) {
-              store.finishHostChecks(gate.id, "host-check-cleanup-failed");
-              break;
-            }
-            if (
+            const approvalDrift =
               outcome.failure === "executable-changed" ||
-              outcome.failure === "archive-changed"
-            ) {
-              const updated = await refresh().catch(() => null);
-              store.lapseHostCheck(
+              outcome.failure === "archive-changed";
+            const updated =
+              approvalDrift && before === after && !outcome.cleanupFailed
+                ? await refresh().catch(() => null)
+                : undefined;
+            if (
+              store.recordHostCheck(
                 gate.id,
-                "approval-inputs-changed",
-                updated?.approval,
-              );
+                outcome,
+                before !== after,
+                updated?.reason !== undefined,
+              )
+            )
+              break;
+            if (updated?.reason) {
+              store.lapseHostCheck(gate.id, updated.reason, updated.approval);
               break;
             }
-            if (
-              outcome.exitStatus !== 0 ||
-              outcome.failure ||
-              outcome.timedOut
-            ) {
+            if (outcome.exitStatus !== 0 || outcome.timedOut) {
               store.finishHostChecks(gate.id, "host-check-failed");
               break;
             }

@@ -579,7 +579,9 @@ export async function startConcierge(
     deps.note?.(
       hostCheckJob.status === "tampered"
         ? "Host check tampering detected. Inspect the target state, then open Workplace and clear the tampered host check from Task detail."
-        : "Host check interrupted. Inspect the recorded MSB_HOME, then open Workplace and clear the interrupted host check from Task detail.",
+        : hostCheckJob.status === "host-fault"
+          ? `Host check fault (${[hostCheckJob.fault, hostCheckJob.signal].filter(Boolean).join(", ")}). Resolve it, then open Workplace and clear the host check from Task detail.`
+          : "Host check interrupted. Inspect the recorded MSB_HOME, then open Workplace and clear the interrupted host check from Task detail.",
     );
     while (store.hostCheckJob())
       await delay(250, undefined, { signal: options.signal });
