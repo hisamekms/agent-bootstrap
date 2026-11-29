@@ -715,6 +715,7 @@ export function operatorGoalTurn(
     queued,
     planned,
     exportable,
+    pendingTaskProposals,
   } = facts;
   const record = store.goalPublishRecord(goal.id);
   const pr = record?.pr;
@@ -792,6 +793,14 @@ export function operatorGoalTurn(
   if (queued || progress.awaitingIntegration > 0)
     return { owner: "ai", reason: { kind: "queued" } } as const;
 
+  // Task proposals the panel cannot answer are still the AI's to decide.
+  if (goal.status === "active" && progress.total === 0 && pendingTaskProposals)
+    return { owner: "ai", reason: { kind: "queued" } } as const;
+  if (goal.status === "active" && progress.total === 0 && planned)
+    return {
+      owner: "human",
+      reason: { kind: "empty-decomposition" },
+    } as const;
   if (
     goal.status === "active" &&
     !decomposition &&
@@ -941,6 +950,7 @@ function goalNextAction(
       };
     }
     case "not-planned":
+    case "empty-decomposition":
     case "decomposing":
     case "retry-decomposition":
       return reason;
@@ -1023,6 +1033,7 @@ function taskContext(
 function taskSummary(
   task: Task,
   { timings, means, now }: ReturnType<typeof taskContext>,
+  tasksByDependency?: ReadonlyMap<string, Task>,
 ) {
   const { id, ref, content, status, attempts, retries } = task;
   const timing = timings.get(id);
@@ -1046,6 +1057,15 @@ function taskSummary(
     stage === "awaiting-host-check"
       ? undefined
       : timing?.times[stage];
+  const waitingFor =
+    stage === "registered" && tasksByDependency
+      ? content.dependsOn.flatMap((id) => {
+          const dependency = tasksByDependency.get(id);
+          return dependency?.status === "succeeded"
+            ? []
+            : [dependency?.ref ?? null];
+        })
+      : [];
   return {
     id,
     ref,
@@ -1055,6 +1075,7 @@ function taskSummary(
     ...(verification && { verification: true as const }),
     ...(failureStage && { failureStage }),
     retries,
+    ...(waitingFor.length ? { waitingFor } : {}),
     attempt: {
       current: attempts,
       max:
@@ -1075,9 +1096,13 @@ function taskSummary(
 
 function taskSummaries(store: OrchestratorStore, goalId: string) {
   const context = taskContext(store, goalId);
-  return store
-    .listTasks(goalId, inboxLimit)
-    .map((task) => taskSummary(task, context));
+  const tasks = store.listTasks(goalId, inboxLimit);
+  const tasksByDependency = new Map<string, Task>();
+  for (const task of tasks) {
+    tasksByDependency.set(task.id, task);
+    tasksByDependency.set(task.proposalId, task);
+  }
+  return tasks.map((task) => taskSummary(task, context, tasksByDependency));
 }
 
 export function operatorGoal(store: OrchestratorStore, key: string) {
@@ -1105,6 +1130,8 @@ export function operatorGoal(store: OrchestratorStore, key: string) {
       "goal",
     );
   }
+  const blocked = store.blockedHostCheck();
+  const blockedTask = blocked && store.getTask(blocked.taskId);
   return {
     ...summary,
     publish: goalPublishView(store, goal, paths),
@@ -1125,6 +1152,15 @@ export function operatorGoal(store: OrchestratorStore, key: string) {
     },
     autoMergeConfirmations: store.goalAutoMergeConfirmations(id),
     tasks: taskSummaries(store, id),
+    ...(blocked && blockedTask && blockedTask.goalId === id
+      ? {
+          hostCheckBlock: {
+            taskId: blockedTask.id,
+            taskRef: blockedTask.ref,
+            status: blocked.status,
+          },
+        }
+      : {}),
     timeline: store.operatorGoalTimeline(id),
   };
 }

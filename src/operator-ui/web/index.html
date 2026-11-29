@@ -9,49 +9,30 @@
   </head>
   <body>
     <main id="workplace">
-      <section id="conversation" aria-labelledby="concierge-title">
-        <header>
-          <button
-            type="button"
-            class="iconbtn"
-            id="connection"
-            aria-label="接続しています"
-            title="接続しています"
-          >
-            <span
-              class="dot"
-              id="connection-dot"
-              data-state="connecting"
-              aria-hidden="true"
-            ></span>
-          </button>
-          <h1 id="concierge-title">Concierge</h1>
-        </header>
-        <div id="terminal"></div>
-      </section>
-      <div
-        id="divider"
-        role="separator"
-        tabindex="0"
-        aria-label="Concierge の幅"
-        aria-orientation="vertical"
-        aria-controls="conversation"
-        aria-valuemin="20"
-        aria-valuemax="80"
-        aria-valuenow="50"
-      ></div>
       <section id="host" aria-label="作業の状況" tabindex="-1">
         <div class="tabbar">
           <div id="host-tabs" role="tablist" aria-label="作業の状況">
             <button
               type="button"
-              id="tab-decisions"
+              id="tab-goals"
               class="tab"
               role="tab"
               aria-selected="true"
-              aria-controls="decisions"
+              aria-controls="goals"
             >
-              判断待ち <span id="badge-decisions" class="count urgent"></span>
+              Goal <span id="badge-goals" class="count neutral"></span>
+            </button>
+            <button
+              type="button"
+              id="tab-decisions"
+              class="tab"
+              role="tab"
+              aria-selected="false"
+              aria-controls="decisions"
+              tabindex="-1"
+            >
+              判断待ち
+              <span id="badge-decisions" class="count attention"></span>
             </button>
             <button
               type="button"
@@ -62,18 +43,7 @@
               aria-controls="problems"
               tabindex="-1"
             >
-              問題 <span id="badge-problems" class="count bad"></span>
-            </button>
-            <button
-              type="button"
-              id="tab-goals"
-              class="tab"
-              role="tab"
-              aria-selected="false"
-              aria-controls="goals"
-              tabindex="-1"
-            >
-              Goal <span id="badge-goals" class="count"></span>
+              問題 <span id="badge-problems" class="count danger"></span>
             </button>
           </div>
           <button
@@ -87,6 +57,20 @@
           </button>
           <div class="spacer"></div>
           <div class="toolbar-actions">
+            <button
+              type="button"
+              class="iconbtn"
+              id="connection"
+              aria-label="接続しています"
+              title="接続しています"
+            >
+              <span
+                class="dot"
+                id="connection-dot"
+                data-state="connecting"
+                aria-hidden="true"
+              ></span>
+            </button>
             <button
               type="button"
               id="now-toggle"
@@ -180,6 +164,7 @@
           role="tabpanel"
           tabindex="0"
           aria-labelledby="tab-decisions"
+          hidden
         >
           <div id="inbox" class="content">
             <div class="col">
@@ -220,7 +205,6 @@
           role="tabpanel"
           tabindex="0"
           aria-labelledby="tab-goals"
-          hidden
         >
           <div class="col" id="goal-content"></div>
         </div>
@@ -289,6 +273,26 @@
           </div>
         </section>
       </section>
+      <div id="drawer-backdrop" aria-hidden="true" hidden></div>
+      <aside id="conversation" aria-label="Concierge">
+        <header>
+          <h2 class="drawer-title">Concierge</h2>
+          <button
+            type="button"
+            class="iconbtn"
+            id="drawer-toggle"
+            aria-label="Concierge をたたむ"
+            aria-expanded="true"
+            aria-controls="conversation-content"
+            title="Concierge をたたむ"
+          >
+            <span aria-hidden="true">→</span>
+          </button>
+        </header>
+        <div id="conversation-content">
+          <div id="terminal"></div>
+        </div>
+      </aside>
     </main>
   </body>
 </html>

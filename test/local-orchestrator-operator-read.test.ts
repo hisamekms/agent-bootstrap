@@ -15,6 +15,7 @@ import {
   operatorProblems,
   operatorProposal,
   operatorTask,
+  operatorTaskList,
   readOperatorProblems,
   readOperatorTask,
   readTaskVerificationNote,
@@ -90,7 +91,11 @@ function setup(
     ),
   ).goalId!;
   store.recordGoalCommit(goalId, base, "base");
-  const task = (title: string, paths = ["src/a.ts"]) => {
+  const task = (
+    title: string,
+    paths = ["src/a.ts"],
+    dependsOn: string[] = [],
+  ) => {
     const receipt = store.proposeTask(
       {
         title,
@@ -101,7 +106,7 @@ function setup(
         profile: "base",
         paths,
         budgets: goal.scope.budgets,
-        dependsOn: [],
+        dependsOn,
       },
       host,
     );
@@ -133,6 +138,25 @@ test("Goal and Task details distinguish an explicit default from a superseded pr
   assert.deepEqual(
     operatorTask(store, taskId)?.effectiveIntegrationPolicy,
     effective,
+  );
+});
+
+test("Goal Task flow reads waiting prerequisites by Task ID and proposal ID", () => {
+  using state = orchestratorFixture("lo-read-");
+  const { store } = state;
+  const { goalId, task } = setup(store);
+  const first = task("Prepare source");
+  const prerequisite = store.getTask(first)!;
+  const second = task("Read source", undefined, [first]);
+  const third = task("Check source", undefined, [prerequisite.proposalId]);
+  const tasks = operatorTaskList(store, goalId)!;
+  assert.deepEqual(
+    tasks.map(({ id, waitingFor }) => [id, waitingFor]),
+    [
+      [first, undefined],
+      [second, [prerequisite.ref]],
+      [third, [prerequisite.ref]],
+    ],
   );
 });
 

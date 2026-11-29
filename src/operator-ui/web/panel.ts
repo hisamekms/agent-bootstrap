@@ -87,35 +87,59 @@ const answerLabels = {
   integration: "統合",
 } as const;
 const proposalKinds = {
-  "goal-registration": ["flag", answerLabels.goal],
-  "task-registration": ["checklist", answerLabels.task],
-  integration: ["merge", answerLabels.integration],
+  "goal-registration": answerLabels.goal,
+  "task-registration": answerLabels.task,
+  integration: answerLabels.integration,
 } as const;
 
-function chip(label: string, tone: string) {
-  return textElement("span", label, `chip ${tone}`);
+const statusGlyphs = {
+  danger: "✕",
+  attention: "●",
+  caution: "▲",
+  ai: "◆",
+  done: "✓",
+  neutral: "○",
+} as const;
+
+type StatusRole = keyof typeof statusGlyphs;
+
+function statusGlyph(role: StatusRole) {
+  const glyph = textElement("span", statusGlyphs[role], "status-glyph");
+  glyph.setAttribute("aria-hidden", "true");
+  return glyph;
 }
 
-function displayState(state: keyof typeof labels) {
+function chip(label: string, role: StatusRole) {
+  const node = group(
+    "span",
+    `chip ${role}`,
+    statusGlyph(role),
+    textElement("span", label),
+  );
+  node.title = label;
+  return node;
+}
+
+function displayState(state: keyof typeof labels, human = false) {
   const tone = {
-    registered: "info",
-    running: "accent",
-    review: "accent",
-    "awaiting-integration": "warn",
-    "awaiting-host-check": "warn",
-    done: "ok",
+    registered: "ai",
+    running: "ai",
+    review: "ai",
+    "awaiting-integration": human ? "attention" : "ai",
+    "awaiting-host-check": human ? "attention" : "ai",
+    done: "done",
     failed: "danger",
-    cancelled: "info",
-    active: "accent",
-  }[state];
-  return chip(labels[state], tone);
+    cancelled: "neutral",
+    active: "ai",
+  } as const;
+  return chip(labels[state], tone[state]);
 }
 
 function modelAttribution() {
   return textElement("span", "AI の記述 ", "sr-only");
 }
 
-function modelTitle<K extends "h2" | "h3" | "span">(
+function modelTitle<K extends "h1" | "h2" | "h3" | "span">(
   tag: K,
   value: string,
   classes = "title",
@@ -420,7 +444,7 @@ function proposalKeyFacts(proposal: ReviewableProposal) {
       visual(
         passed ? "check" : "cross",
         passed ? "AI レビュー合格" : "AI レビューに懸念あり",
-        passed ? "added" : "removed",
+        passed ? "status-text done" : "status-text danger",
       ),
       visual(
         "file",
@@ -431,8 +455,8 @@ function proposalKeyFacts(proposal: ReviewableProposal) {
       diffSummary(proposal),
       ...(proposal.hostChecksPassed
         ? [
-            visual("check", "VM 検証に合格", "added"),
-            visual("check", "ホスト検査に合格", "added"),
+            visual("check", "VM 検証に合格", "status-text done"),
+            visual("check", "ホスト検査に合格", "status-text done"),
           ]
         : []),
     ];
@@ -457,7 +481,7 @@ function proposalKeyFacts(proposal: ReviewableProposal) {
           "path-fact",
           textElement("bdi", paths[0] ?? "—"),
           ...(paths.length > 1
-            ? [textElement("span", `+${paths.length - 1}`, "chip info")]
+            ? [textElement("span", `+${paths.length - 1}`, "meta")]
             : []),
         );
   return [
@@ -1173,15 +1197,15 @@ export function createInboxPanel(
       "div",
       "card-top",
       kind
-        ? visual(kind[0], kind[1], "chip info")
+        ? statusMark(kind, aiPending(item) ? "ai" : "attention")
         : chip(
             item.kind === "secret-test-required"
               ? "シークレットの動作確認"
               : item.title,
-            "warn",
+            aiPending(item) ? "ai" : "attention",
           ),
       ...refNodes(subjectRef, options.goalRef),
-      ...(aiPending(item) ? [chip("AI が回答予定", "ai-pending")] : []),
+      ...(aiPending(item) ? [chip("AI が回答予定", "ai")] : []),
       reason,
     );
     const row = textElement(
@@ -1867,6 +1891,9 @@ const publishFailures = {
   ],
 } satisfies Record<PublishFailure, readonly [string, string]>;
 
+const emptyDecompositionAction = "Concierge に Task 分割を頼む";
+const emptyDecompositionMessage = "Task が登録されていません。";
+
 function turnReason(goal: GoalSummary): string {
   const { reason } = goal.turn;
   switch (reason.kind) {
@@ -1880,6 +1907,8 @@ function turnReason(goal: GoalSummary): string {
       return "Task に分けています";
     case "retry-decomposition":
       return "Task 分割を再試行";
+    case "empty-decomposition":
+      return emptyDecompositionAction;
     case "planning":
       return "計画中";
     case "running":
@@ -1938,11 +1967,30 @@ function goalTurn(
         : null;
   const visible =
     showReason || reason.kind === "failed" || resultGlyph !== null;
+  const role: StatusRole =
+    reason.kind === "failed" || reason.kind === "publish-failed"
+      ? "danger"
+      : reason.kind === "pr-open" &&
+          (goal.publish.checks === "failed" || prBlock(goal.publish))
+        ? "danger"
+        : goal.nextAction?.kind === "waiting-for-pr" ||
+            (reason.kind === "pr-open" &&
+              (goal.publish.checks === "pending" ||
+                goal.publish.autoMergeEnabled))
+          ? "neutral"
+          : ({
+              human: "attention",
+              stopped: "neutral",
+              ai: "ai",
+              idle: "neutral",
+              done: "done",
+            }[owner] as StatusRole);
   const mark = visual(
     resultGlyph ?? glyph,
     `${label}。 ${explanation}`,
-    `owner ${owner}`,
+    `owner status-text ${role}`,
   );
+  mark.dataset.owner = owner;
   mark.title = explanation;
   const prLink = linkPr ? goalPrLink(goal.publish) : null;
   const prLabel = prLink?.textContent ?? "";
@@ -2038,10 +2086,9 @@ function goalRow(
       ? group(
           "div",
           "turn-line pr-list-row",
-          visual(
-            "merge",
+          statusMark(
             armed ? "自動マージ待ち" : "PR のマージ",
-            armed ? "chip pr-armed" : "chip info",
+            armed ? "neutral" : "attention",
           ),
           prLink,
           prCheckMark(goal.publish),
@@ -2105,55 +2152,129 @@ function cancelledGoalRow(goal: GoalSummary, open: () => void) {
   );
 }
 
-function taskStepper(task: TaskSummary) {
-  const steps = ["作業", "検証", "レビュー", "統合", "完了"];
-  const stage =
-    task.failureStage ?? (task.verification ? "review" : task.stage);
-  const index =
-    stage === "review"
-      ? task.verification
-        ? 1
-        : 2
-      : stage === "awaiting-integration"
-        ? 3
-        : stage === "done"
-          ? 4
-          : 0;
-  const markers = {
-    failed: [`失敗（${steps[index]}）`, "cross", "failed"],
-    cancelled: ["キャンセル", "rejected", "current"],
-    registered: ["待機", "hourglass", "current"],
-    done: ["完了", "check", "current"],
-    running: [steps[index], "start", "current"],
-    review: [steps[index], "start", "current"],
-    "awaiting-integration": [steps[index], "start", "current"],
-    "awaiting-host-check": [labels["awaiting-host-check"], "start", "current"],
-  } as const;
-  const [status, glyph, tone] = markers[task.stage];
-  const label = `現在: ${status}`;
-  const stepper = group(
-    "span",
-    "task-stepper",
-    ...steps.map((_, step) => {
-      if (step === index) return group("span", `step ${tone}`, icon(glyph));
-      return group("span", "step", icon(step < index ? "minus" : "circle"));
-    }),
-  );
-  stepper.setAttribute("role", "img");
-  stepper.setAttribute("aria-label", label);
-  stepper.title = `${steps.join(" → ")}。 ${label}`;
-  return stepper;
+function taskFlowState(
+  task: TaskSummary,
+  run: ActivityRow | undefined,
+  blocked: boolean,
+  needsDecision: boolean,
+): { role: StatusRole; text: string } {
+  const elapsed =
+    task.elapsedMs > 0 ? ` · ${formatDuration(task.elapsedMs)}` : "";
+  if (blocked) return { role: "danger", text: "ホスト検査で停止" };
+  switch (task.stage) {
+    case "done":
+      return { role: "done", text: `統合済み${elapsed}` };
+    case "failed": {
+      const stage = task.verification
+        ? "検証"
+        : task.failureStage === "review"
+          ? "レビュー"
+          : task.failureStage === "awaiting-integration"
+            ? "統合"
+            : "実行";
+      const attempt = task.attempt.current
+        ? ` · 試行 ${task.attempt.current}/${task.attempt.max}`
+        : "";
+      return { role: "danger", text: `${stage}で失敗${attempt}` };
+    }
+    case "cancelled":
+      return { role: "neutral", text: "キャンセル" };
+    case "registered": {
+      const dependencies = task.waitingFor ?? [];
+      if (!dependencies.length) return { role: "ai", text: "順番待ち" };
+      return {
+        role: "neutral",
+        text: dependencies.every((ref) => ref !== null)
+          ? `${dependencies.join("、")} 待ち`
+          : "依存 Task 待ち",
+      };
+    }
+    case "running":
+      return {
+        role: "ai",
+        text: `${run?.resolvingDependencies ? "依存を解決中" : run?.preparingEnvironment ? "環境を準備中" : "実行中"}${elapsed}`,
+      };
+    case "review":
+      return {
+        role: "ai",
+        text: `${task.verification ? "検証中" : "レビュー中"}${elapsed}`,
+      };
+    case "awaiting-host-check":
+      if (run) return { role: "ai", text: `ホスト検査中${elapsed}` };
+      return {
+        role: needsDecision ? "attention" : "ai",
+        text: needsDecision ? "ホスト検査の判断待ち" : "ホスト検査待ち",
+      };
+    case "awaiting-integration":
+      return needsDecision
+        ? { role: "attention", text: "統合の判断待ち" }
+        : { role: "ai", text: "統合待ち" };
+  }
 }
 
-function taskRow(task: TaskSummary, goalRef: string, open: () => void) {
-  const row = action("", task.id, open, "taskrow");
-  row.append(
-    ...refNodes(task.ref, goalRef),
-    modelTitle("span", task.title, "t"),
-    taskStepper(task),
-    ...shortEta(task.estimate),
+function taskFlow(
+  goal: GoalDetail,
+  running: ActivityRow[],
+  human: PanelInboxItem[],
+  openTask: (id: string) => void,
+) {
+  const runs = new Map(running.map((row) => [row.taskId, row]));
+  const needsDecision = new Set(human.map(({ subject }) => subject.taskId));
+  const flow = group(
+    "ol",
+    "task-flow",
+    ...goal.tasks.map((task) => {
+      const { role, text } = taskFlowState(
+        task,
+        runs.get(task.id),
+        goal.hostCheckBlock?.taskId === task.id,
+        needsDecision.has(task.id),
+      );
+      const row = action(
+        "",
+        task.id,
+        () => openTask(task.id),
+        "task-flow-row row-text",
+      );
+      const dot = textElement("span", "", `task-flow-dot ${role}`);
+      dot.setAttribute("aria-hidden", "true");
+      row.append(
+        dot,
+        ...refNodes(task.ref),
+        modelTitle("span", task.title, "task-flow-title"),
+        group(
+          "span",
+          `meta status-text ${role}`,
+          statusGlyph(role),
+          textElement("span", text),
+        ),
+      );
+      return group("li", "", row);
+    }),
   );
-  return row;
+  flow.setAttribute("role", "list");
+  return group(
+    "section",
+    "stack",
+    textElement("h2", "Task の流れ", "section-title"),
+    ...(goal.turn.reason.kind === "decomposing"
+      ? [statusMark(turnReason(goal), "ai")]
+      : []),
+    ...(goal.tasks.length
+      ? [flow]
+      : goal.turn.reason.kind === "decomposing"
+        ? []
+        : [empty("まだ Task はありません。")]),
+    ...(goal.progress.total > goal.tasks.length
+      ? [
+          textElement(
+            "p",
+            `${goal.progress.total} 件中 ${goal.tasks.length} 件を表示しています。`,
+            "meta",
+          ),
+        ]
+      : []),
+  );
 }
 
 function runningLine(run: ActivityRow, open: () => void, local?: string) {
@@ -2191,7 +2312,7 @@ function elapsedLabel(startedAt: string | null) {
 }
 
 const goalTabs = [
-  ["overview", "概要"],
+  ["overview", "操作"],
   ["delegation", "任せ方"],
   ["history", "履歴"],
   ["details", "詳細"],
@@ -2246,11 +2367,81 @@ function goalDetailTabs(
   return [tabs, ...entries.map(({ panel }) => panel)];
 }
 
+function goalAttentionCard(
+  role: "danger" | "attention",
+  label: string,
+  subject: { ref: string; title: string },
+  message: string,
+  ...controls: Node[]
+) {
+  return group(
+    "article",
+    `card attention-card ${role}`,
+    group(
+      "div",
+      "card-top",
+      chip(label, role),
+      ...refNodes(subject.ref),
+      modelTitle("h3", subject.title, "row-text"),
+    ),
+    textElement("p", message, "body-text"),
+    group("div", "actions", ...controls),
+  );
+}
+
+const hostCheckBlockLabels = {
+  tampered: "ホストチェック後に改変を検出",
+  interrupted: "ホストチェックが中断",
+  "host-fault": "ホストチェックでホスト側のエラーが発生",
+} as const;
+
+function goalIssues(goal: GoalSummary | GoalDetail, problems: Problem[][]) {
+  const detail = "tasks" in goal ? goal : undefined;
+  const block = detail?.hostCheckBlock;
+  const taskProblems = problems.filter(([problem]) => {
+    const isBlockTask = block && block.taskId === problem?.taskId;
+    return problem?.goalId === goal.id && !isBlockTask;
+  });
+  const problemTaskIds = new Set(
+    taskProblems.map(([problem]) => problem?.taskId),
+  );
+  const failedTasks =
+    goal.status === "active"
+      ? (detail?.tasks ?? []).filter(
+          (task) =>
+            task.stage === "failed" &&
+            task.id !== block?.taskId &&
+            !problemTaskIds.has(task.id),
+        )
+      : [];
+  const next = goal.nextAction;
+  const publishFailure =
+    goal.publish.prActionFailure?.code ??
+    goal.publish.failure ??
+    (next?.kind === "publish-failed" ? next.code : undefined);
+  const abnormalTasks = detail
+    ? taskProblems.length + failedTasks.length + Number(Boolean(block))
+    : Math.max(
+        taskProblems.length,
+        goal.status === "active" ? goal.progress.failed : 0,
+      );
+  return {
+    block,
+    taskProblems,
+    failedTasks,
+    publishFailure,
+    abnormal: abnormalTasks + Number(Boolean(publishFailure)),
+  };
+}
+
 function goalDetail(
   goal: GoalDetail,
-  now: Node[],
-  decisions: Node[],
-  problem: Node[],
+  bar: HTMLElement,
+  attention: HTMLElement[],
+  abnormal: number,
+  running: ActivityRow[],
+  human: PanelInboxItem[],
+  supplementary: Node[],
   delegation: Node,
   activity: PanelInboxItem[],
   selectTask: (id: string) => void,
@@ -2325,54 +2516,65 @@ function goalDetail(
       };
     }),
   ].sort((a, b) => Date.parse(b.at ?? "") - Date.parse(a.at ?? ""));
+  const {
+    total,
+    done,
+    failed,
+    running: runningCount,
+    cancelled = 0,
+  } = goal.progress;
+  const waiting = Math.max(0, total - done - failed - runningCount - cancelled);
+  const counts = [
+    `${total} 件中 ${done} 件統合`,
+    ...(abnormal ? [`異常 ${abnormal} 件`] : []),
+    ...(human.length ? [`判断待ち ${human.length} 件`] : []),
+    ...(waiting ? [`待ち ${waiting} 件`] : []),
+    ...(cancelled ? [`キャンセル ${cancelled} 件`] : []),
+  ];
+  const eta = shortEta(goal.estimate);
   const header = group(
     "header",
     "goal-head",
     ...refNodes(goal.ref),
-    modelTitle("h2", goal.title),
-    goalProgress(goal),
+    modelTitle("h1", goal.title, "screen-title"),
+    group(
+      "p",
+      "meta",
+      document.createTextNode(counts.join(" · ")),
+      ...(eta.length ? [document.createTextNode(" · "), ...eta] : []),
+    ),
   );
-  const overview = [
-    ...now,
-    ...decisions,
-    ...problem,
-    ...goalControls,
-    sectionTitle("Task"),
-    goal.tasks.length
-      ? group(
-          "div",
-          "card tasklist",
-          ...goal.tasks.map((task) =>
-            taskRow(task, goal.ref, () => selectTask(task.id)),
-          ),
-        )
-      : empty("まだ Task はありません。"),
-    ...(goal.progress.total > goal.tasks.length
-      ? [
-          textElement(
-            "p",
-            `${goal.progress.total} 件中 ${goal.tasks.length} 件を表示しています。`,
-            "meta",
-          ),
-        ]
-      : []),
-  ];
+  const attentionSection = group(
+    "section",
+    "goal-attention stack",
+    textElement("h2", "いま注意が必要なこと", "section-title"),
+    ...(attention.length
+      ? attention
+      : [empty("いま注意が必要なことはありません。")]),
+  );
   return [
-    header,
-    ...goalDetailTabs(
-      selectedTab,
-      {
-        overview,
-        delegation: [delegation],
-        history: [
-          sectionTitle("最近の動き"),
-          recent.length
-            ? group("div", "card timeline", ...recent.map(({ row }) => row))
-            : empty("最近の動きはありません。"),
-        ],
-        details,
-      },
-      selectTab,
+    group(
+      "div",
+      "goal-detail",
+      bar,
+      header,
+      attentionSection,
+      taskFlow(goal, running, human, selectTask),
+      ...goalDetailTabs(
+        selectedTab,
+        {
+          overview: [...supplementary, ...goalControls],
+          delegation: [delegation],
+          history: [
+            sectionTitle("最近の動き"),
+            recent.length
+              ? group("div", "card timeline", ...recent.map(({ row }) => row))
+              : empty("最近の動きはありません。"),
+          ],
+          details,
+        },
+        selectTab,
+      ),
     ),
   ];
 }
@@ -2600,7 +2802,8 @@ function tokenBudget(
   const label = `${usage} / ${formatTokens(max)} トークン`;
   const over = tokens !== null && max > 0 && tokens > max;
   const caption = textElement("p", prefix + label, "meta");
-  if (over) caption.append(" ", visual("warning", "予算超過", "removed"));
+  if (over)
+    caption.append(" ", visual("warning", "予算超過", "status-text caution"));
   return [
     caption,
     ...(tokens === null || max === 0
@@ -2681,8 +2884,8 @@ function failureCard(task: TaskDetail, command: string | undefined) {
 }
 
 const verificationVerdicts = {
-  pass: ["通過", "ok"],
-  revise: ["要修正", "warn"],
+  pass: ["通過", "done"],
+  revise: ["要修正", "caution"],
   concern: ["懸念あり", "danger"],
 } as const;
 
@@ -2732,7 +2935,7 @@ function verificationResults(rounds: readonly VerificationRound[]) {
               index === 0 && verdict === "pass" ? "通過（最新）" : label,
               tone,
             ),
-            ...(timedOut ? [chip("時間切れ", "warn")] : []),
+            ...(timedOut ? [chip("時間切れ", "danger")] : []),
             textElement("span", `所要（全体） ${duration}`, "meta"),
             ...(candidate ? [textElement("code", candidate, "meta")] : []),
           ),
@@ -2811,11 +3014,11 @@ function taskDetail(
       ? [
           group(
             "div",
-            "card banner-warn",
+            "card banner-attention",
             group(
               "div",
               "rowline",
-              chip("判断待ち", "warn"),
+              chip("判断待ち", "attention"),
               textElement(
                 "span",
                 "この Task の判断を待っています。",
@@ -2844,8 +3047,8 @@ function taskDetail(
         ...refNodes(task.ref),
         modelTitle("h2", task.title, "title large grow"),
         task.runningHostCheck
-          ? chip("ホスト検査中", "accent")
-          : displayState(task.stage),
+          ? chip("ホスト検査中", "ai")
+          : displayState(task.stage, Boolean(pending && !aiPending(pending))),
       ),
       ...(pr ? [prLine] : []),
       stages,
@@ -3012,7 +3215,7 @@ function hostCheckResults(task: TaskDetail) {
       group(
         "div",
         "rowline",
-        chip("実行中", "info"),
+        chip("実行中", "ai"),
         textElement("span", name),
         elapsed,
       ),
@@ -3051,7 +3254,7 @@ function hostCheckResults(task: TaskDetail) {
       group(
         "div",
         "rowline",
-        chip(passed ? "合格" : "失敗", passed ? "ok" : "danger"),
+        chip(passed ? "合格" : "失敗", passed ? "done" : "danger"),
         textElement("span", name),
         textElement("span", outcome, "meta"),
       ),
@@ -3075,26 +3278,20 @@ function hostCheckBlock(
   refresh: () => void,
 ) {
   const { name, status, proposalId, fault, signal } = job;
-  const [title, instructions] = (
+  const instructions = (
     {
-      tampered: [
-        "ホストチェック後に改変を検出",
+      tampered:
         "対象の設定と承認の状態を調べ、必要な修復をしてから解除してください。",
-      ],
-      interrupted: [
-        "ホストチェックが中断",
+      interrupted:
         "doctor で検査の MSB_HOME を確認し、残っている VM を片付けてから解除してください。",
-      ],
-      "host-fault": [
-        "ホストチェックでホスト側のエラーが発生",
+      "host-fault":
         "エラーの原因を解消してから解除してください。ホストチェックには再承認が必要です。",
-      ],
     } as const
   )[status];
   return group(
     "div",
     "card banner-danger",
-    sectionTitle(title),
+    sectionTitle(hostCheckBlockLabels[status]),
     textElement("p", name),
     ...(fault ? [textElement("code", fault)] : []),
     ...(signal ? [textElement("code", signal)] : []),
@@ -3628,16 +3825,16 @@ const methodNotes = {
 } as const;
 
 const checkMarks = {
-  pass: ["check", "通過", "added"],
-  pending: ["hourglass", "チェック中", "pr-pending"],
-  fail: ["cross", "失敗", "removed"],
+  pass: ["check", "通過", "status-text done"],
+  pending: ["hourglass", "チェック中", "status-text neutral"],
+  fail: ["cross", "失敗", "status-text danger"],
 } as const;
 
 function prReview({ review = "none" }: GoalPublishView) {
   return visual(
     "eye",
     `GitHub のレビュー ${reviewLabels[review]}`,
-    review === "approved" ? "added" : "meta",
+    review === "approved" ? "status-text done" : "meta",
     reviewLabels[review],
   );
 }
@@ -3669,12 +3866,12 @@ function prCheckMark({ checks }: GoalPublishView) {
         mark[0],
         mark[1],
         checks === "passed"
-          ? "added"
+          ? "status-text done"
           : checks === "failed"
-            ? "removed"
-            : checks === "none"
-              ? "meta"
-              : "pr-pending",
+            ? "status-text danger"
+            : checks === "unknown"
+              ? "status-text caution"
+              : "status-text neutral",
       )
     : visual("circle", "チェックの結果なし", "meta");
 }
@@ -3730,7 +3927,7 @@ function prShortState(publish: GoalPublishView): string {
 
 function prActionWarning(publish: GoalPublishView) {
   const failure = publish.prActionFailure;
-  return failure ? [chip(publishFailures[failure.code][0], "warn")] : [];
+  return failure ? [chip(publishFailures[failure.code][0], "danger")] : [];
 }
 
 function prWarnings(publish: GoalPublishView) {
@@ -3741,21 +3938,26 @@ function prWarnings(publish: GoalPublishView) {
   return [
     ...(publish.checks === "failed"
       ? [
-          visual(
-            "cross",
-            "チェック失敗",
-            "chip danger",
+          chip(
             `チェック失敗${failedCount ? ` ${failedCount}` : ""}${failed.length ? `（${failed.map(({ name }) => name).join("、")}）` : ""}`,
+            "danger",
           ),
         ]
       : []),
-    ...(block ? [visual("warning", block, "chip warn", block)] : []),
+    ...(block ? [chip(block, "danger")] : []),
     ...(publish.checks === "none" ? [chip("チェックなし", "neutral")] : []),
     ...prActionWarning(publish),
     ...(publish.failure
-      ? [chip(publishFailures[publish.failure][0], "warn")]
+      ? [chip(publishFailures[publish.failure][0], "danger")]
       : []),
   ];
+}
+
+function statusMark(label: string, role: StatusRole) {
+  const mark = chip(label, role);
+  mark.setAttribute("role", "img");
+  mark.setAttribute("aria-label", label);
+  return mark;
 }
 
 function prHeaderLink(publish: GoalPublishView) {
@@ -3812,23 +4014,23 @@ function prDecisionCard(
           ? visual(
               "hourglass",
               "チェック中",
-              "pr-pending",
+              "status-text neutral",
               `チェック中 ${prCheckCount(publish, "pending") ?? "—"}`,
             )
           : prCheckMark(publish),
-        chip(publish.autoMergeEnabled, "pr-armed"),
+        chip(publish.autoMergeEnabled, "neutral"),
         ...prActionWarning(publish),
         controls,
       ),
     );
   const warnings = prWarnings(publish);
-  return group(
+  const card = group(
     flat ? "article" : "li",
     "card stack pr-decision",
     group(
       "div",
       "rowline",
-      visual("merge", "PR のマージ", "chip info"),
+      statusMark("PR のマージ", "attention"),
       ...goalLink(goalId, goalRef),
       prHeaderLink(publish),
     ),
@@ -3858,6 +4060,9 @@ function prDecisionCard(
       : []),
     controls,
   );
+  card.tabIndex = -1;
+  card.dataset.focusKey = `detail:${item.id}`;
+  return card;
 }
 
 function prDetailFacts(publish: GoalPublishView) {
@@ -3886,9 +4091,9 @@ function prDetailFacts(publish: GoalPublishView) {
   entry(
     "ぶつかり",
     block
-      ? visual("warning", block, "pr-pending", block)
+      ? visual("warning", block, "status-text danger", block)
       : publish.mergeable === "clean"
-        ? visual("check", "なし", "added", "なし")
+        ? visual("check", "なし", "status-text neutral", "なし")
         : textElement("span", "不明", "meta"),
   );
   return facts;
@@ -4280,6 +4485,7 @@ function goalPublishAction(
   channel: OperatorRequest,
   goal: Pick<GoalSummary, "id" | "ref" | "publish">,
   refresh: (message?: string) => void,
+  focusPrefix = "",
 ) {
   const { id: key } = goal;
   const { publish } = goal;
@@ -4287,7 +4493,7 @@ function goalPublishAction(
     publish.state === "failed" || publish.state === "closed"
       ? "もう一度送る"
       : "PR を作る",
-    `publish:${key}`,
+    `${focusPrefix}publish:${key}`,
     async () => {
       const current = await channel.request("goal.get", { id: key });
       if (!current.publishPreview || current.ref !== goal.ref)
@@ -4329,12 +4535,13 @@ function goalClosedDiscardAction(
   channel: OperatorRequest,
   goal: Pick<GoalSummary, "id" | "ref" | "publish">,
   refresh: (message?: string) => void,
+  focusPrefix = "",
 ) {
   const { id: key } = goal;
   const { publish } = goal;
   return confirmedAction(
     "Goal を取り消す",
-    `publish-discard:${key}`,
+    `${focusPrefix}publish-discard:${key}`,
     async () => {
       const current = await channel.request("goal.get", { id: key });
       const expectedClosedPrNumber = current.publish.prNumber;
@@ -4405,15 +4612,25 @@ export function goalPublishPanel(
         prHeaderLink(publish),
         chip(
           stateLabel,
-          publish.failure
-            ? "warn"
-            : publish.autoMergeEnabled && !publish.prActionOutcome
-              ? "pr-armed"
-              : publish.checks === "none" || publish.prActionOutcome
-                ? "neutral"
-                : publish.checks === "passed"
-                  ? "done"
-                  : "info",
+          publish.state === "failed" ||
+            publish.failure ||
+            publish.checks === "failed" ||
+            prBlock(publish)
+            ? "danger"
+            : publish.state === "merged"
+              ? "done"
+              : publish.state === "merged-stale" ||
+                  publish.checks === "unknown" ||
+                  publish.prActionOutcome
+                ? "caution"
+                : publish.state === "pushing"
+                  ? "ai"
+                  : publish.state === "pr-open" &&
+                      publish.checks === "passed" &&
+                      publish.mergeable === "clean" &&
+                      !publish.autoMergeEnabled
+                    ? "attention"
+                    : "neutral",
         ),
         ...(publish.checks === "none" && stateLabel !== "チェックなし"
           ? [chip("チェックなし", "neutral")]
@@ -4739,6 +4956,7 @@ function draftButton(
   status: HTMLElement,
   onDraft: () => void,
   success: string,
+  repeatable = false,
 ) {
   const button = action(label, key, () => {
     if (button.disabled) return;
@@ -4748,7 +4966,8 @@ function draftButton(
       .request("concierge.draft", { text })
       .then(() => {
         status.textContent = success;
-        if (key.startsWith("plan:")) button.remove();
+        if (repeatable) button.disabled = false;
+        else if (key.startsWith("plan:")) button.remove();
         onDraft();
       })
       .catch(() => {
@@ -4779,7 +4998,7 @@ function consultation(
     `${ref}「${problem.title}」が${reason}で失敗しました。原因を調べて、次にどうするか提案してください。`,
     status,
     focus,
-    "左の Concierge に下書きを入れました。送るまで何も起きません。",
+    "Concierge に下書きを入れました。送るまで何も起きません。",
   );
 }
 
@@ -4959,7 +5178,7 @@ function problemReceipt(
 ) {
   const text =
     receipt === "retried"
-      ? [chip("受け付けました", "ok"), textElement("span", "· 順番待ち")]
+      ? [chip("受け付けました", "ai"), textElement("span", "· 順番待ち")]
       : [textElement("span", `${problem.goalRef} を取り消しました。`)];
   return group(
     "div",
@@ -4967,43 +5186,6 @@ function problemReceipt(
     ...text,
     ...goalLink(problem.goalId, problem.goalRef),
   );
-}
-
-function goalProblem(
-  goal: GoalDetail,
-  problem: Problem,
-  channel: OperatorRequest,
-  goProblems: () => void,
-  focusConcierge: () => void,
-) {
-  const status = textElement("p", "", "meta decision-event");
-  status.setAttribute("role", "status");
-  return [
-    sectionTitle("止まっている理由"),
-    group(
-      "article",
-      "card",
-      group(
-        "p",
-        "meta",
-        ...refNodes(problem.taskRef, goal.ref),
-        textElement(
-          "bdi",
-          `「${problem.title}」が${"code" in problem ? failureReason(problem.code) : "実行エラー"}で失敗しました。`,
-        ),
-      ),
-      ...("code" in problem && problem.code === "env-missing"
-        ? [textElement("p", problem.detail, "reason")]
-        : []),
-      group(
-        "div",
-        "actions",
-        consultation(channel, problem, status, focusConcierge),
-        action("指示を選ぶ", "goal-problems", goProblems, "btn primary"),
-      ),
-      status,
-    ),
-  ];
 }
 
 function problemReason(rows: Problem[]) {
@@ -5133,7 +5315,7 @@ function problemCard(
   return card;
 }
 
-const tabs = ["decisions", "problems", "goals"] as const;
+const tabs = ["goals", "decisions", "problems"] as const;
 type Tab = (typeof tabs)[number];
 type View = {
   tab: Tab;
@@ -5154,13 +5336,14 @@ export function createHostPanel(
   focusConcierge = () => {},
 ) {
   const notice = element("inbox-notice");
-  let view: View = { tab: "decisions" };
+  let view: View = { tab: "goals" };
   let settings: SettingsSection | undefined;
   let settingsTrigger: HTMLElement | undefined;
   let previousView = "";
   let previousPolicy = "";
   let previousHistory = "";
   let pendingFocus: string | undefined;
+  let focusGoalSwitcher = false;
   let updateHostCheck: (() => void) | undefined;
   let loading = false;
   let refreshNeeded = false;
@@ -5183,6 +5366,8 @@ export function createHostPanel(
   const openedGoalGroups = new Set<string>();
   const selectedGoalTabs = new Map<string, GoalTab>();
   const draftedPlans = new Set<string>();
+  // Empty-decomposition drafts keep the button but keep showing their status.
+  const draftedEmptyPlans = new Set<string>();
   const tracks = new Map<
     string,
     { ref: string; title: string; goal?: GoalSummary }
@@ -5200,30 +5385,35 @@ export function createHostPanel(
     yourTurn: 0,
   };
 
-  function planButton(ref: string, title: string) {
+  function planButton(ref: string, title: string, emptyDecomposition = false) {
     const status = textElement("span", "", "muted");
     status.setAttribute("role", "status");
     const message = "下書きを入れました（Enter で送ります）";
-    if (draftedPlans.has(ref)) status.textContent = message;
+    const alreadyDrafted = !emptyDecomposition && draftedPlans.has(ref);
+    if (alreadyDrafted || (emptyDecomposition && draftedEmptyPlans.has(ref)))
+      status.textContent = message;
     const button =
       channel &&
       draftButton(
         channel,
-        "Concierge に計画を頼む",
+        emptyDecomposition
+          ? emptyDecompositionAction
+          : "Concierge に計画を頼む",
         `plan:${ref}`,
         planningDraft(ref, title),
         status,
         () => {
-          draftedPlans.add(ref);
+          (emptyDecomposition ? draftedEmptyPlans : draftedPlans).add(ref);
           focusConcierge();
           void refresh(false);
         },
         message,
+        emptyDecomposition,
       );
     return group(
       "span",
       "plan-action",
-      ...(button && !draftedPlans.has(ref) ? [button] : []),
+      ...(button && !alreadyDrafted ? [button] : []),
       status,
     );
   }
@@ -5260,9 +5450,19 @@ export function createHostPanel(
       retry.disabled = !channel;
       return [group("div", "rowline", status, retry)];
     }
-    return !decomposition && goal.turn.reason.kind === "not-planned"
-      ? [planButton(goal.ref, goal.title)]
-      : [];
+    return [];
+  }
+
+  function goalHostCheckButton(
+    goal: GoalSummary,
+    proposal: Pick<AnswerableProposal, "id" | "digest">,
+  ) {
+    return action(
+      "ホスト検査の詳細を開く",
+      `next-host-check:${goal.id}`,
+      () => void showHostCheck(proposal, view, { goalId: goal.id }),
+      "btn primary",
+    );
   }
 
   function goalRowNext(goal: GoalSummary, decisions: PanelInboxItem[]) {
@@ -5296,17 +5496,7 @@ export function createHostPanel(
     switch (next.kind) {
       case "host-check":
         guidance = "ホストで実行する検査の内容を確認して、判断してください。";
-        controls.push(
-          action(
-            "ホスト検査の詳細を開く",
-            `next-host-check:${goal.id}`,
-            () =>
-              void showHostCheck(next.proposal, view, {
-                goalId: goal.id,
-              }),
-            "btn primary",
-          ),
-        );
+        controls.push(goalHostCheckButton(goal, next.proposal));
         break;
       case "approvals":
         guidance = `判断待ち ${next.count} 件の内容を確認して、判断してください。`;
@@ -5389,6 +5579,10 @@ export function createHostPanel(
         guidance = "Concierge に Goal を Task に分ける計画を頼んでください。";
         controls.push(planButton(goal.ref, goal.title));
         break;
+      case "empty-decomposition":
+        guidance = emptyDecompositionMessage;
+        controls.push(planButton(goal.ref, goal.title, true));
+        break;
       case "idle":
         guidance = `${next.tasks.map(({ ref }) => ref).join("、")} が止まっています。Task の状態を確認してください。`;
         controls.push(
@@ -5440,6 +5634,271 @@ export function createHostPanel(
     for (const button of row.querySelectorAll("button"))
       labelGoalNextButton(button, goal.ref);
     return row;
+  }
+
+  function goalDetailBar(
+    goal: GoalDetail,
+    human: PanelInboxItem[],
+    currentAbnormal: number,
+  ) {
+    const options = goals.some(({ id }) => id === goal.id)
+      ? goals.map((entry) => (entry.id === goal.id ? goal : entry))
+      : [goal, ...goals];
+    const switcher = textElement("select", "", "row-text");
+    switcher.id = "goal-switcher";
+    switcher.dataset.focusKey = "goal-switcher";
+    for (const entry of options) {
+      const abnormal =
+        entry.id === goal.id
+          ? currentAbnormal
+          : goalIssues(entry, problems).abnormal;
+      const decisions = human.filter(
+        ({ subject }) => subject.goalId === entry.id,
+      ).length;
+      const state =
+        [
+          ...(abnormal ? [`異常 ${abnormal}`] : []),
+          ...(decisions ? [`判断待ち ${decisions}`] : []),
+          ...([
+            "decomposing",
+            "retry-decomposition",
+            "empty-decomposition",
+          ].includes(entry.turn.reason.kind)
+            ? [turnReason(entry)]
+            : []),
+        ].join("・") || turnReason(entry);
+      const option = textElement(
+        "option",
+        `${entry.ref} ${entry.title}（${state}）`,
+      );
+      option.value = entry.id;
+      switcher.append(option);
+    }
+    switcher.value = goal.id;
+    switcher.addEventListener("change", () => {
+      if (
+        switcher.value !== goal.id &&
+        options.some(({ id }) => id === switcher.value)
+      )
+        navigate({ tab: "goals", goalId: switcher.value }, undefined, true);
+    });
+    const label = textElement("label", "Goal", "label");
+    label.setAttribute("for", switcher.id);
+    const back = textElement("a", "← Goal 一覧", "link");
+    back.href = "#goals";
+    back.dataset.focusKey = "back-list";
+    back.addEventListener("click", (event) => {
+      if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey)
+        return;
+      event.preventDefault();
+      navigate({ tab: "goals" });
+    });
+    const bar = group("nav", "goal-detail-bar", back, label, switcher);
+    bar.setAttribute("aria-label", "Goal の移動");
+    return bar;
+  }
+
+  function detailAttention(
+    goal: GoalDetail,
+    decisions: PanelInboxItem[],
+    {
+      block,
+      taskProblems,
+      failedTasks,
+      publishFailure,
+    }: ReturnType<typeof goalIssues>,
+    openTask: (id: string) => void,
+  ) {
+    if (!channel) return [];
+    const operator = channel;
+    const cards: HTMLElement[] = [];
+    const open = (id: string, label: string, key = "attention-task") =>
+      action(label, `${key}:${id}`, () => openTask(id));
+    const watchFailure = (card: HTMLElement, taskId: string | null) => {
+      if (!taskId) return;
+      const failureItem = items.find(
+        (item) =>
+          item.state === "open" &&
+          item.kind === "task-failed" &&
+          item.subject.taskId === taskId,
+      );
+      if (failureItem) watch(card, [failureItem.id]);
+    };
+    if (block) {
+      const subject = goal.tasks.find(({ id }) => id === block.taskId);
+      const card = goalAttentionCard(
+        "danger",
+        hostCheckBlockLabels[block.status],
+        { ref: block.taskRef, title: subject?.title ?? goal.title },
+        "ホストチェックのブロックを解除するまで、作業は停止しています。",
+        open(block.taskId, "ホスト検査の詳細を開く", "attention-block"),
+      );
+      watchFailure(card, block.taskId);
+      cards.push(card);
+    }
+    for (const rows of taskProblems) {
+      const problem = rows[0]!;
+      const task = goal.tasks.find(({ id }) => id === problem.taskId);
+      const retryable = rows.find((row) => "canRetry" in row);
+      const context = retryable ?? problem;
+      const card = goalAttentionCard(
+        "danger",
+        problemReason(rows),
+        {
+          ref: problem.taskRef ?? goal.ref,
+          title: task?.title ?? (problem.title || goal.title),
+        },
+        context.detail,
+        ...(problem.taskId ? [open(problem.taskId, "失敗の出力")] : []),
+        problemActions(
+          operator,
+          context,
+          goal.title,
+          goalLink,
+          focusConcierge,
+          () => void refresh(),
+        ),
+      );
+      watchFailure(card, problem.taskId);
+      cards.push(card);
+    }
+    for (const task of failedTasks) {
+      const next = goal.nextAction;
+      const failed =
+        next?.kind === "failed" && next.task?.id === task.id ? next : undefined;
+      const retry = failed?.task?.retry;
+      const { text } = taskFlowState(task, undefined, false, false);
+      cards.push(
+        goalAttentionCard(
+          "danger",
+          failed ? failureReason(failed.code) : "Task に失敗",
+          task,
+          `Task が失敗しました（${text}）。`,
+          open(task.id, "失敗の出力"),
+          ...(typeof retry === "number"
+            ? [
+                problemActions(
+                  operator,
+                  {
+                    goalId: goal.id,
+                    goalRef: goal.ref,
+                    taskId: task.id,
+                    title: task.title,
+                    expectedRetries: retry,
+                    canRetry: true,
+                  },
+                  goal.title,
+                  goalLink,
+                  focusConcierge,
+                  () => void refresh(),
+                ),
+              ]
+            : []),
+        ),
+      );
+    }
+    for (const item of decisions) {
+      const task = goal.tasks.find(({ id }) => id === item.subject.taskId);
+      const hostCheck = item.kind === "host-check";
+      const card = goalAttentionCard(
+        "attention",
+        hostCheck ? "ホスト検査の判断待ち" : "あなたの番",
+        {
+          ref: item.subject.taskRef ?? goal.ref,
+          title: task?.title ?? item.modelText ?? goal.title,
+        },
+        hostCheck
+          ? "ホストで実行する検査の内容を確認して、判断してください。"
+          : `${item.title}の内容を確認して、判断してください。`,
+        action(
+          hostCheck ? "ホスト検査の詳細を開く" : "判断待ちを開く",
+          `attention-decision:${item.id}`,
+          () =>
+            hostCheck
+              ? void openHostCheck(item)
+              : navigate({ tab: "decisions" }, item.id),
+          "btn primary",
+        ),
+      );
+      // The linked decision keeps its unread state until opened.
+      cards.push(card);
+    }
+    const next = goal.nextAction;
+    if (next?.kind === "retry-decomposition") {
+      cards.push(
+        goalAttentionCard(
+          "attention",
+          "あなたの番",
+          goal,
+          "Task 分割を再試行してください。",
+          ...decompositionControls(goal),
+        ),
+      );
+    }
+    if (next?.kind === "empty-decomposition") {
+      cards.push(
+        goalAttentionCard(
+          "attention",
+          "あなたの番",
+          goal,
+          emptyDecompositionMessage,
+          planButton(goal.ref, goal.title, true),
+        ),
+      );
+    }
+    if (
+      next?.kind === "host-check" &&
+      !decisions.some(
+        (item) => "answer" in item && item.answer.id === next.proposal.id,
+      )
+    ) {
+      cards.push(
+        goalAttentionCard(
+          "attention",
+          "ホスト検査の判断待ち",
+          goal,
+          "ホストで実行する検査の内容を確認して、判断してください。",
+          goalHostCheckButton(goal, next.proposal),
+        ),
+      );
+    }
+    if (publishFailure) {
+      const [label, message] = publishFailures[publishFailure];
+      const refreshAction = (feedback = "") => {
+        publishMessages.set(goal.id, feedback);
+        previousView = "";
+        void refresh();
+      };
+      const link = goalPrLink(goal.publish);
+      const canAct =
+        next?.kind === "publish-failed" || next?.kind === "pr-closed";
+      cards.push(
+        goalAttentionCard(
+          "danger",
+          label,
+          goal,
+          message,
+          ...(canAct && next.republish
+            ? [goalPublishAction(operator, goal, refreshAction, "attention:")]
+            : []),
+          ...(canAct && next.discard
+            ? [
+                goalClosedDiscardAction(
+                  operator,
+                  goal,
+                  refreshAction,
+                  "attention:",
+                ),
+              ]
+            : []),
+          ...(link ? [link] : []),
+          ...(publishMessages.get(goal.id)
+            ? [textElement("p", publishMessages.get(goal.id)!, "meta")]
+            : []),
+        ),
+      );
+    }
+    return cards;
   }
 
   function renderGoalList(human: PanelInboxItem[]) {
@@ -5580,7 +6039,7 @@ export function createHostPanel(
     const card = group(
       inList ? "li" : "article",
       "card tracking-card",
-      group("div", "card-top", chip("受け付けました", "ok"), ...refNodes(ref)),
+      group("div", "card-top", chip("受け付けました", "ai"), ...refNodes(ref)),
       modelTitle("h3", title),
       group(
         "ol",
@@ -5991,7 +6450,7 @@ export function createHostPanel(
       openSettings(key),
     );
 
-  function breadcrumb(current: View, task?: TaskDetail, goal?: GoalDetail) {
+  function breadcrumb(current: View, task?: TaskDetail) {
     if (!current.goalId && !current.taskId) return [];
     const nav = group(
       "nav",
@@ -6013,7 +6472,7 @@ export function createHostPanel(
       nav.append(node);
     }
     const goalId = task?.goalId ?? current.goalId;
-    const title = goal?.title ?? goalTitle(goalId);
+    const title = goalTitle(goalId);
     if (current.taskId && goalId) {
       separator();
       const back = action(
@@ -6034,11 +6493,11 @@ export function createHostPanel(
       task?.title ?? title ?? (current.taskId ? "Task 詳細" : "Goal 詳細"),
     );
     here.setAttribute("aria-current", "page");
-    nav.append(...refNodes(task?.ref ?? goal?.ref), here);
+    nav.append(...refNodes(task?.ref), here);
     return [nav];
   }
 
-  function navigate(next: View, decisionId?: string) {
+  function navigate(next: View, decisionId?: string, fromGoalSwitcher = false) {
     now.close(false);
     if (view.tab === "problems" && next.tab !== "problems")
       problemReceipts.clear();
@@ -6051,6 +6510,7 @@ export function createHostPanel(
     view = next;
     previousView = "";
     pendingFocus = decisionId;
+    focusGoalSwitcher = fromGoalSwitcher;
     updateVisibility();
     element(view.tab).scrollTop = 0;
     if (view.tab !== "decisions") {
@@ -6233,12 +6693,26 @@ export function createHostPanel(
         const open =
           task && panel.querySelector<HTMLDetailsElement>("details[open]");
         unwatch(panel);
-        panel.replaceChildren(...breadcrumb(view, task, goal), ...contents());
+        panel.replaceChildren(
+          ...(goal ? [] : breadcrumb(view, task)),
+          ...contents(),
+        );
         const disclosure = panel.querySelector("details");
         if (disclosure && open) disclosure.open = true;
       },
       element(`tab-${view.tab}`),
     );
+    if (goal && focusGoalSwitcher) {
+      focusGoalSwitcher = false;
+      const active = document.activeElement;
+      if (
+        active instanceof HTMLElement &&
+        active.dataset.focusKey === "back-list"
+      )
+        panel
+          .querySelector<HTMLSelectElement>("select")
+          ?.focus({ preventScroll: true });
+    }
   }
 
   function savedPolicy() {
@@ -6248,7 +6722,17 @@ export function createHostPanel(
   }
 
   function badge(tab: Tab, count: number) {
-    element(`badge-${tab}`).textContent = count ? String(count) : "";
+    const badge = element(`badge-${tab}`);
+    const role = {
+      decisions: "attention",
+      problems: "danger",
+      goals: "neutral",
+    } as const;
+    badge.replaceChildren(
+      ...(count
+        ? [statusGlyph(role[tab]), textElement("span", String(count))]
+        : []),
+    );
   }
 
   async function refresh(updateBadges = true) {
@@ -6476,12 +6960,7 @@ export function createHostPanel(
           const related = (item: PanelInboxItem) =>
             item.subject.goalId === detail.id ||
             Boolean(item.subject.taskId && tasks.has(item.subject.taskId));
-          const decisions = pending.filter(
-            (item) =>
-              related(item) &&
-              item.kind !== "pr-merge" &&
-              item.kind !== "pr-auto-merge",
-          );
+          const decisions = pending.filter(related);
           const goalDecisions = splitDecisions(decisions);
           const decisionCard = (item: PanelInboxItem) =>
             inbox!.card(item, goalLink, {
@@ -6496,19 +6975,17 @@ export function createHostPanel(
           const running = activity.running.filter(
             ({ goalId }) => goalId === detail.id,
           );
-          const problem = (
-            problemResult.status === "fulfilled"
-              ? problemResult.value
-              : undefined
-          )?.find((row) => row.goalId === detail.id && "canRetry" in row);
+          const issues = goalIssues(detail, problems);
+          const openTask = (taskId: string) =>
+            navigate({ tab: "goals", goalId: detail.id, taskId });
           renderWork(
             [
               {
                 ...detail,
                 tasks: detail.tasks.map(
-                  ({ elapsedMs: _elapsed, estimate, ...task }) => [
+                  ({ elapsedMs, estimate: _estimate, ...task }) => [
                     task,
-                    estimateLabel(estimate.remainingMs),
+                    elapsedMs > 0 ? formatDuration(elapsedMs) : "",
                   ],
                 ),
               },
@@ -6516,14 +6993,22 @@ export function createHostPanel(
               inbox?.revision,
               decisionSnapshot(recent),
               running,
-              problem,
+              goals,
+              decisionSnapshot(human),
+              problems,
               draftedPlans.has(detail.ref),
+              draftedEmptyPlans.has(detail.ref),
               exportMessage,
               publishMessage,
             ],
             () =>
               goalDetail(
                 detail,
+                goalDetailBar(detail, human, issues.abnormal),
+                detailAttention(detail, goalDecisions.human, issues, openTask),
+                issues.abnormal,
+                running,
+                goalDecisions.human,
                 [
                   group(
                     "section",
@@ -6533,46 +7018,37 @@ export function createHostPanel(
                     ...running.map((row) =>
                       runningLine(row, () => selectRun(row), detail.ref),
                     ),
-                    ...decompositionControls(detail),
+                    ...(detail.turn.reason.kind === "not-planned"
+                      ? [planButton(detail.ref, detail.title)]
+                      : []),
                   ),
+                  ...(inbox &&
+                  goalDecisions.human.some((item) => item.kind !== "pr-merge")
+                    ? [
+                        group(
+                          "section",
+                          "stack",
+                          sectionTitle("あなたの番"),
+                          ...goalDecisions.human
+                            .filter((item) => item.kind !== "pr-merge")
+                            .map(decisionCard),
+                        ),
+                      ]
+                    : []),
+                  ...(inbox && goalDecisions.ai.length
+                    ? [
+                        aiSection(
+                          goalDecisions.ai,
+                          `goal:${detail.id}`,
+                          inbox.openedSections,
+                          decisionCard,
+                        ),
+                      ]
+                    : []),
                 ],
-                inbox
-                  ? [
-                      ...(goalDecisions.human.length
-                        ? [
-                            group(
-                              "section",
-                              "stack",
-                              sectionTitle("あなたの番"),
-                              ...goalDecisions.human.map(decisionCard),
-                            ),
-                          ]
-                        : []),
-                      ...(goalDecisions.ai.length
-                        ? [
-                            aiSection(
-                              goalDecisions.ai,
-                              `goal:${detail.id}`,
-                              inbox.openedSections,
-                              decisionCard,
-                            ),
-                          ]
-                        : []),
-                    ]
-                  : [],
-                problem
-                  ? goalProblem(
-                      detail,
-                      problem,
-                      channel,
-                      () => navigate({ tab: "problems" }),
-                      focusConcierge,
-                    )
-                  : [],
                 goalDelegation(detail, channel, savedPolicy),
                 recent,
-                (taskId) =>
-                  navigate({ tab: "goals", goalId: detail.id, taskId }),
+                openTask,
                 watch,
                 [
                   ...goalPublishPanel(
@@ -6701,6 +7177,7 @@ export function createHostPanel(
               decisionSnapshot(pending),
               inbox?.revision,
               [...draftedPlans],
+              [...draftedEmptyPlans],
               [...publishMessages],
             ],
             () => renderGoalList(human),
@@ -6725,6 +7202,7 @@ export function createHostPanel(
     }, 5000);
     document.addEventListener("visibilitychange", () => void refresh());
   }
+  updateVisibility();
   return {
     refresh,
     closeSettings,

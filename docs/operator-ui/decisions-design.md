@@ -38,19 +38,23 @@ A rough estimate is acceptable for 3 and 4 for now.
 
 ## Layout
 
-The panel has four tabs. Selecting an item opens its detail in the same
-panel, with a breadcrumb back.
+Workplace opens on **Goal**. The Concierge terminal occupies a collapsible
+right-hand drawer. On narrow screens the drawer starts collapsed and opens
+over the panel. Click the exposed panel strip or press Escape from the
+drawer header to close it.
 
-| Tab        | Content                                                                                 |
-| ---------- | --------------------------------------------------------------------------------------- |
-| Decisions  | Waiting decisions, with batch approval. Below them, the decisions the AI made recently. |
-| Problems   | Failed Tasks, out-of-scope changes, budget overruns, and actions for the affected work. |
-| Goals      | Goals with a progress bar, done out of total and an estimate. Detail lists the Tasks.   |
-| Delegation | The default per gate, the rules, and the invariants that no setting changes.            |
+| Tab      | Content                                                                             |
+| -------- | ----------------------------------------------------------------------------------- |
+| Goal     | Goals grouped by whose turn it is, with progress and available next actions.        |
+| 判断待ち | Waiting decisions, batch approval, and the decisions the AI made recently.          |
+| 問題     | Failed Tasks, out-of-scope changes, budget overruns, and actions for affected work. |
 
-- **Goal detail:** title, status, progress, estimate, scope, budget,
-  private branch, this Goal's delegation overrides, and its Tasks with
-  stage and estimate.
+- **Goal detail:** A list link and Goal selector sit above the Goal ref,
+  title, progress counts, and an estimate of remaining time when available.
+  **いま注意が必要なこと** shows current problems
+  and decisions that need a human, with the relevant existing actions.
+  **Task の流れ** is an ordered list that opens Task detail. The secondary
+  tabs hold Goal operations, delegation overrides, history, and details.
 - **Task detail:** title, actor, the category the Planner gave (labeled
   as the Planner's claim), a five-stage track (registered, running,
   review, awaiting integration, done), attempt, elapsed time, tokens,
@@ -58,9 +62,15 @@ panel, with a breadcrumb back.
   and why, the problem with its log when it failed, acceptance criteria,
   and recent events.
 
-Tabs were chosen over one long feed and over a summary strip because they
-keep each list short and the terminal full height. The badge on each tab
-carries the count, so a new decision is still visible from other tabs.
+Tab badges surface counts from the other work views. The interface uses
+status colors and shapes together in both themes: danger (✕) for errors
+or blocks, attention (●) for your turn, caution (▲) for warnings, AI (◆)
+for active or queued work, done (✓) for completion, and neutral (○) for
+external waits and other neutral states. The **diff** role uses
+`diff-added` and `diff-removed` for added and deleted line counts, with
+matching soft backgrounds for the diff blocks. Interactive controls and
+focus use the action color. Project-wide delegation defaults and rules are in
+**設定** under **任せ方**.
 
 ## Decisions
 
@@ -118,19 +128,21 @@ choice?}` and `proposal.answerMany` with a list of the same. The bridge
 ### Activity and in-place decisions
 
 The header pill and decision tab badge share the human decision count.
-The pill also summarizes running and queued work. The decision queue,
-popover, and Goal overview put human decisions first and show AI-pending
-decisions in a collapsed section.
+The pill also summarizes running and queued work. The decision queue and
+popover put human decisions first and show AI-pending decisions in a
+collapsed section. Goal detail links to its human decisions from the
+attention cards and places the AI-pending section under 「操作」.
 The Goal list offers inline answers for human decisions and folds finished Goals.
 The popover has a problem section with one compact row per problem Task.
 The inbox refresh updates all copies after the host records an answer.
-Every view uses Goal and Task refs. Inside a Goal detail, its Task refs
-use the shorter `#m` form.
+Every view uses Goal and Task refs. Activity and history within a Goal
+can display a Task's shorter `#m` form.
 
-The Goal list groups rows by who can act next. A Goal detail shows its
-turn, running work, decisions and failures above the Task list in 「概要」.
-「任せ方」 holds delegation settings, 「履歴」 shows recent activity, and
-「詳細」 holds scope and acceptance. An approved
+The Goal list groups rows by who can act next. In Goal detail, the
+current attention items and Task flow are always visible above the
+secondary tabs. 「操作」 holds Goal operations, 「任せ方」 holds delegation
+settings, 「履歴」 shows recent activity, and 「詳細」 holds scope and
+acceptance. An approved
 Goal proposal becomes a tracking card until a decision for that Goal arrives
 or the operator closes it. The plan and consultation buttons paste drafts
 into Concierge and transfer focus to its terminal.

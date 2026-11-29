@@ -204,6 +204,7 @@ function summary(details: TaskDetail): TaskSummary {
     verification,
     failureStage,
     failure,
+    waitingFor,
   } = details;
   return {
     id,
@@ -212,6 +213,7 @@ function summary(details: TaskDetail): TaskSummary {
     status,
     stage,
     ...(verification && { verification }),
+    ...(waitingFor && { waitingFor }),
     ...(failure && { failureStage: failureStage ?? failure.stage }),
     retries,
     attempt,
@@ -772,6 +774,8 @@ export function createPreviewMethods(
   const rejectedPaths = [{ path: "src/shared/dates.ts", symlink: false }];
   failed.failure = { code: "path-violation", stage: "running", rejectedPaths };
   earlierFailure.failure = { code: "verification-failed", stage: "review" };
+  earlierFailure.verification = true;
+  earlierFailure.attempt = { current: 2, max: 3 };
   failed.events.unshift({ kind: "task.status", at: minutesAgo(1) });
   main.timeline = [
     {
@@ -794,6 +798,8 @@ export function createPreviewMethods(
   ];
   const verifying = task(main, 7, "文字コードを検証する", "review");
   verifying.verification = true;
+  const waiting = task(main, 6, "エラーの表示を更新する", "registered");
+  waiting.waitingFor = [failed.ref];
   const tasks = [
     stoppedTask,
     task(main, 1, "サンプル CSV を追加する", "done"),
@@ -801,7 +807,7 @@ export function createPreviewMethods(
     task(main, 3, "列の並び順を検証する", "review"),
     task(main, 4, "インポートの列名を照合する", "awaiting-integration"),
     failed,
-    task(main, 6, "エラーの表示を更新する", "registered"),
+    waiting,
     verifying,
     task(active, 1, "月次の合計金額を計算する", "running"),
     task(active, 2, "金額セルの書式をそろえる", "awaiting-integration"),
@@ -1138,6 +1144,7 @@ export function createPreviewMethods(
     switch (reason.kind) {
       case "approvals":
       case "not-planned":
+      case "empty-decomposition":
       case "decomposing":
       case "retry-decomposition":
         return reason;
@@ -1191,6 +1198,16 @@ export function createPreviewMethods(
       entry.tasks = tasks
         .filter(({ goalId }) => goalId === entry.id)
         .map(summary);
+      const block = blockedTasks.find(
+        (task) => task.goalId === entry.id && task.hostCheckJob,
+      );
+      if (block?.hostCheckJob)
+        entry.hostCheckBlock = {
+          taskId: block.id,
+          taskRef: block.ref,
+          status: block.hostCheckJob.status,
+        };
+      else delete entry.hostCheckBlock;
       entry.progress = progress(entry.tasks);
       if (
         entry.status === "active" &&
