@@ -1,3 +1,5 @@
+import { workerCommitMessageBudget } from "./sandbox-runtime.ts";
+
 export interface CommitConvention {
   readonly convention: "conventional";
   readonly types: readonly string[];
@@ -52,5 +54,6 @@ export function commitConventionInstructions(rules: CommitConvention) {
         ]
       : []),
     `Limit the entire first line, including the prefix, to ${rules.maxSubjectLength} Unicode code points. An optional body may follow.`,
+    `Keep ${workerCommitMessageBudget}.`,
   ].join(" ");
 }

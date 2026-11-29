@@ -2272,6 +2272,10 @@ test(
             false,
           );
           assert.ok(plan.command.argv[4]?.includes("INJECTED"));
+          assert.match(
+            plan.command.argv[4]!,
+            /write a short commit message \(subject at most 72 characters, optional body\).*the whole message to at most 3584 UTF-8 bytes/,
+          );
           invocationIds.push(id!);
           if (calls.length === 1) {
             unlinkSync(link);
@@ -2344,16 +2348,20 @@ test(
           calls.push("review");
           invocationIds.push(id!);
           assert.equal(plan.command.timeoutMs, 125_000);
-          const [instructions, data, noteLimit, contract] =
+          const [instructions, truncation, data, noteLimit, contract] =
             plan.command.argv[4]!.split("\n");
           assert.match(
             instructions!,
             /\/review\/candidate\.diff and \/review\/candidate\.message/,
           );
           assert.match(instructions!, /Do not edit anything/);
+          assert.match(
+            truncation!,
+            /Do not request revisions solely for a host-added \[agent-bootstrap: commit message truncated from N to M bytes\] line before the run trailer in \/review\/candidate\.message/,
+          );
           assert.doesNotMatch(
             plan.command.argv[4]!,
-            /\/workspace|commit message|review-notes|\/tmp\/agent-bootstrap/,
+            /\/workspace|review-notes|\/tmp\/agent-bootstrap|write a (?:short )?commit message/,
           );
           assert.deepEqual(JSON.parse(data!), {
             title: "Task",
@@ -8813,6 +8821,46 @@ const commitConvention = {
   maxSubjectLength: 32,
 } as const satisfies CommitConvention;
 
+test(
+  "Claude JSON Worker proposal prompt states the UTF-8 byte budget",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-commit-budget-");
+    const { store } = state;
+    const f = goalBaseFixture(state);
+    const taskId = task(store, f.goalId);
+    const worker = claudeRoleHarness({
+      auth: { mode: "external" },
+      model,
+      tools: [],
+    });
+    let prompt: string | undefined;
+    const executor = createTaskExecutor({
+      ...f,
+      store,
+      worker: () => worker,
+      reviewer: harness,
+      host: {
+        async runWorker(plan, id) {
+          prompt = plan.command.argv[4];
+          return { id: id!, outcome: "failed" };
+        },
+        async runReviewer() {
+          throw new Error("unexpected review");
+        },
+        async runVerification() {
+          throw new Error("unexpected verification");
+        },
+      },
+    });
+    await runTask(store, executor, taskId);
+    assert.match(
+      prompt!,
+      /one JSON object \{"commitMessage":"..."\} with a subject at most 72 characters and an optional body\. Keep the whole message to at most 3584 UTF-8 bytes/,
+    );
+  },
+);
+
 for (const worker of [
   codexRoleHarness({ model, endpoint: { kind: "host-port", port: 8080 } }, []),
   harness,
@@ -8863,6 +8911,10 @@ for (const worker of [
             assert.match(prompt, /Allowed scopes: docs/);
             assert.match(prompt, /configured language "ja"/);
             assert.match(prompt, /32 Unicode code points/);
+            assert.match(
+              prompt,
+              /the whole message to at most 3584 UTF-8 bytes/,
+            );
             assert.doesNotMatch(
               plan.command.argv.join("\n"),
               /In tree mode you may create|write a short commit message/,

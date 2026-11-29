@@ -3,7 +3,10 @@ import { createHash } from "node:crypto";
 import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { PathViolation } from "./local-orchestrator/path-violations.ts";
-import { VERIFICATION_TAIL_LIMIT } from "./sandbox-runtime.ts";
+import {
+  VERIFICATION_TAIL_LIMIT,
+  WORKER_MESSAGE_LIMIT,
+} from "./sandbox-runtime.ts";
 import {
   PrivateJournal,
   checkPrivateDirectory,
@@ -116,6 +119,9 @@ type EventDetails = {
     readonly protectedCount?: number;
     /** SHA-256 of the exact tree candidate commit message. */
     readonly messageDigest?: string;
+    /** UTF-8 byte counts of the Worker text before and after the host cut it.
+     * The candidate message then carries the host truncation marker. */
+    readonly messageTruncated?: { readonly from: number; readonly to: number };
   };
   "human.decided": {
     /** Digest of the sorted protected paths the operator acknowledged. */
@@ -149,6 +155,25 @@ function validTests(value: unknown): boolean {
     Object.keys(tests).sort().join(",") === "failed,passed" &&
     testCount(tests.passed) &&
     testCount(tests.failed)
+  );
+}
+
+// The bound follows the collection limit; never lower WORKER_MESSAGE_LIMIT
+// without migrating journals that recorded a larger proposal.
+function validMessageTruncation(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const { from, to } = value as Record<string, unknown>;
+  return (
+    Object.keys(value).length === 2 &&
+    Object.hasOwn(value, "from") &&
+    Object.hasOwn(value, "to") &&
+    typeof from === "number" &&
+    typeof to === "number" &&
+    Number.isSafeInteger(from) &&
+    Number.isSafeInteger(to) &&
+    0 <= to &&
+    to < from &&
+    from <= WORKER_MESSAGE_LIMIT
   );
 }
 
@@ -222,6 +247,8 @@ function decode(value: unknown): IntegrationEvent {
     kind === "candidate.created" && Object.hasOwn(data, "protectedCount");
   const hasMessageDigest =
     kind === "candidate.created" && Object.hasOwn(data, "messageDigest");
+  const hasMessageTruncated =
+    kind === "candidate.created" && Object.hasOwn(data, "messageTruncated");
   const hasProtectedDigest =
     kind === "human.decided" && Object.hasOwn(data, "protectedDigest");
   const hasApprovalId =
@@ -288,6 +315,7 @@ function decode(value: unknown): IntegrationEvent {
     hasCleanupFailedSandboxId,
     hasProtectedCount,
     hasMessageDigest,
+    hasMessageTruncated,
     hasProtectedDigest,
     hasApprovalId,
     hasAnswererKind,
@@ -307,6 +335,11 @@ function decode(value: unknown): IntegrationEvent {
     hasMessageDigest &&
     (typeof data.messageDigest !== "string" ||
       !fields.digest.test(data.messageDigest))
+  )
+    throw new Error("Invalid integration event fields");
+  if (
+    hasMessageTruncated &&
+    (!hasMessageDigest || !validMessageTruncation(data.messageTruncated))
   )
     throw new Error("Invalid integration event fields");
   if (

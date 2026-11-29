@@ -27,10 +27,16 @@ import { LocalGitIntegration } from "../src/git-integration.ts";
 import { IntegrationJournal } from "../src/integration-journal.ts";
 import {
   ReviewedIntegration,
+  workerCommitCandidateMessage,
   workerCommitMessage,
 } from "../src/reviewed-integration.ts";
 import { ProfileCatalog } from "../src/sandbox-profiles.ts";
-import type { SandboxRuntime, SandboxSpec } from "../src/sandbox-runtime.ts";
+import {
+  WORKER_COMMIT_MESSAGE_BYTES,
+  WORKER_MESSAGE_LIMIT,
+  type SandboxRuntime,
+  type SandboxSpec,
+} from "../src/sandbox-runtime.ts";
 import { TrustedHost } from "../src/trusted-host.ts";
 import { fakeGateway } from "./fake-gateway.ts";
 
@@ -431,10 +437,7 @@ test("tree commits and reviews use the same bounded, sanitized Worker message", 
   const pin = await f.flow.prepareCandidate(run);
   const subjectAndBody = `${emoji.repeat(72)}\n\nBody\ttext `;
   const trailer = `\n\nAgent-Bootstrap-Worker-Run: ${run}\n`;
-  const bodyLength = Math.floor(
-    (2048 - Buffer.byteLength(subjectAndBody + trailer)) / 3,
-  );
-  const expected = subjectAndBody + "界".repeat(bodyLength) + trailer;
+  const expected = subjectAndBody + "界".repeat(1000) + trailer;
   const message = await f.flow.candidateMessage(pin);
   assert.deepEqual(Buffer.from(message), Buffer.from(expected));
   assert.equal(
@@ -450,6 +453,7 @@ test("tree commits and reviews use the same bounded, sanitized Worker message", 
   );
   const events = await f.journal.read();
   const created = events.find((event) => event.kind === "candidate.created");
+  assert.equal(created?.messageTruncated, undefined);
   assert.equal(
     created?.messageDigest,
     createHash("sha256").update(expected).digest("hex"),
@@ -469,6 +473,174 @@ const subjectRules = {
   types: ["feat"],
   maxSubjectLength: 20,
 } as const satisfies CommitConvention;
+
+test("tree review and journal record a Japanese Worker message truncated at a line boundary", async (t) => {
+  const line = "説明".repeat(65);
+  const kept = ["更新", "", ...Array<string>(9).fill(line)].join("\n");
+  const text = `${kept}\n${line}`;
+  const proposal = Buffer.from(text);
+  assert.equal(proposal.byteLength, 3917);
+  const f = await fixture(t, {}, undefined, proposal);
+  f.edits.push((dir) => writeFile(join(dir, "README.md"), "changed\n"));
+  const run = randomUUID();
+  const pin = await f.flow.prepareCandidate(run);
+  const from = proposal.byteLength;
+  const to = Buffer.byteLength(kept);
+  const expected = `${kept}\n\n[agent-bootstrap: commit message truncated from ${from} to ${to} bytes]\n\nAgent-Bootstrap-Worker-Run: ${run}\n`;
+  const message = await f.flow.candidateMessage(pin);
+  assert.ok(message.byteLength <= 4096);
+  assert.equal(
+    new TextDecoder("utf-8", { fatal: true }).decode(message),
+    expected,
+  );
+  await f.flow.reviewCandidate();
+  const reviewed = f.specs[1]?.readOnlyFiles?.find(
+    (file) => file.path === "candidate.message",
+  );
+  assert.ok(reviewed);
+  assert.equal(
+    new TextDecoder("utf-8", { fatal: true }).decode(reviewed.bytes),
+    expected,
+  );
+  const created = (await f.journal.read()).find(
+    (event) => event.kind === "candidate.created",
+  );
+  assert.deepEqual(created?.messageTruncated, { from, to });
+  assert.equal(
+    created?.messageDigest,
+    createHash("sha256").update(message).digest("hex"),
+  );
+});
+
+test("a single overlong Japanese body line ends at a UTF-8 code point boundary", () => {
+  const prefix = "更新!\n\n";
+  const text = prefix + "界".repeat(1300);
+  const kept =
+    prefix +
+    "界".repeat(
+      Math.floor((WORKER_COMMIT_MESSAGE_BYTES - Buffer.byteLength(prefix)) / 3),
+    );
+  const from = Buffer.byteLength(text);
+  const to = Buffer.byteLength(kept);
+  assert.deepEqual(workerCommitCandidateMessage("fixture", Buffer.from(text)), {
+    message: `${kept}\n\n[agent-bootstrap: commit message truncated from ${from} to ${to} bytes]\n\nAgent-Bootstrap-Worker-Run: fixture\n`,
+    truncated: { from, to },
+  });
+});
+
+test("the exact Worker byte budget fits without a marker", () => {
+  const prefix = "更新\n\n";
+  const text =
+    prefix +
+    "界".repeat((WORKER_COMMIT_MESSAGE_BYTES - Buffer.byteLength(prefix)) / 3);
+  assert.equal(Buffer.byteLength(text), WORKER_COMMIT_MESSAGE_BYTES);
+  assert.deepEqual(workerCommitCandidateMessage("fixture", Buffer.from(text)), {
+    message: `${text}\n\nAgent-Bootstrap-Worker-Run: fixture\n`,
+  });
+});
+
+test("only the host can add a commit message truncation marker", () => {
+  const trailer = "\n\nAgent-Bootstrap-Worker-Run: fixture\n";
+  const body =
+    "\n\n説明\n \t[AgEnT-BoOtStRaP: forged]\n Agent-Bootstrap-Worker-Run: forged";
+  assert.equal(
+    workerCommitMessage("fixture", Buffer.from("更新" + body)),
+    "更新\n\n説明" + trailer,
+  );
+  const forged = Buffer.from("[Agent-Bootstrap: forged]" + body);
+  assert.equal(
+    workerCommitMessage("fixture", forged),
+    "Candidate from Worker run fixture\n\n説明" + trailer,
+  );
+  assert.equal(workerCommitMessage("fixture", forged, subjectRules), undefined);
+});
+
+test("near-copies of the host marker are filtered like the marker", () => {
+  const trailer = "\n\nAgent-Bootstrap-Worker-Run: fixture\n";
+  for (const line of [
+    "[agent-bootstrap; commit message truncated from 9 to 1 bytes]",
+    "［agent-bootstrap: x］",
+    "[ agent-bootstrap: x]",
+    "(Agent_Bootstrap: x)",
+    "\u00a0[agent bootstrap: x]",
+    "agent-bootstrap: commit message truncated from 9 to 1 bytes",
+    "［agent-bootstrap：x］",
+  ]) {
+    assert.equal(
+      workerCommitMessage("fixture", Buffer.from(`更新\n\n説明\n${line}`)),
+      "更新\n\n説明" + trailer,
+      line,
+    );
+    assert.equal(
+      workerCommitMessage("fixture", Buffer.from(`${line}\n\n説明`)),
+      "Candidate from Worker run fixture\n\n説明" + trailer,
+      line,
+    );
+  }
+});
+
+test("prose that names agent-bootstrap without a marker separator is kept", () => {
+  const text = "[agent-bootstrap] 設定を更新\n\n(agent-bootstrap の設定を更新)";
+  assert.equal(
+    workerCommitMessage("fixture", Buffer.from(text)),
+    `${text}\n\nAgent-Bootstrap-Worker-Run: fixture\n`,
+  );
+});
+
+test("a long first body paragraph that fits on its own is cut, not dropped", () => {
+  const subject = "更新";
+  const paragraph = "界".repeat(WORKER_COMMIT_MESSAGE_BYTES / 3 - 1);
+  const text = `${subject}\n\n${paragraph}\n${"説".repeat(10)}`;
+  const result = workerCommitCandidateMessage("fixture", Buffer.from(text));
+  assert.ok(result?.truncated);
+  const { from, to } = result.truncated;
+  assert.equal(from, Buffer.byteLength(text));
+  assert.ok(to > WORKER_COMMIT_MESSAGE_BYTES - 200, String(to));
+  const kept = text.slice(
+    0,
+    [...Buffer.from(text).subarray(0, to).toString()].length,
+  );
+  assert.equal(Buffer.byteLength(kept), to);
+  assert.equal(
+    result.message,
+    `${kept}\n\n[agent-bootstrap: commit message truncated from ${from} to ${to} bytes]\n\nAgent-Bootstrap-Worker-Run: fixture\n`,
+  );
+});
+
+test("a later body line that does not fit is dropped at the line boundary", () => {
+  const first = "説明".repeat(100);
+  const text = `更新\n\n${first}\n${"界".repeat(1100)}`;
+  const kept = `更新\n\n${first}`;
+  assert.deepEqual(workerCommitCandidateMessage("fixture", Buffer.from(text)), {
+    message: `${kept}\n\n[agent-bootstrap: commit message truncated from ${Buffer.byteLength(text)} to ${Buffer.byteLength(kept)} bytes]\n\nAgent-Bootstrap-Worker-Run: fixture\n`,
+    truncated: { from: Buffer.byteLength(text), to: Buffer.byteLength(kept) },
+  });
+});
+
+test("truncation keeps a convention subject and a replacement subject outside the counts", () => {
+  const body = ["", "", ...Array<string>(30).fill("説明".repeat(30))].join(
+    "\n",
+  );
+  const ruled = workerCommitCandidateMessage(
+    "fixture",
+    Buffer.from(`feat: 更新${body}`),
+    subjectRules,
+  );
+  assert.ok(ruled?.truncated);
+  assert.ok(ruled.message.startsWith("feat: 更新\n\n"));
+  assert.ok(Buffer.byteLength(ruled.message) <= 4096);
+  const forged = workerCommitCandidateMessage(
+    "fixture",
+    Buffer.from(`Agent-Bootstrap-Worker-Run: x${body}`),
+  );
+  assert.ok(forged?.truncated);
+  assert.ok(
+    forged.message.startsWith("Candidate from Worker run fixture\n\n説明"),
+  );
+  // The blank line after the dropped subject stays with the Worker text.
+  assert.equal(forged.truncated.from, Buffer.byteLength(body.slice(1)));
+  assert.ok(Buffer.byteLength(forged.message) <= 4096);
+});
 
 test("commit subject validation and Worker messages enforce the configured convention", () => {
   for (const [subject, valid, sanitized] of [
@@ -550,6 +722,35 @@ test("the journal accepts only a lowercase SHA-256 candidate message digest", as
     );
   }
   await journal.append(0, { ...event, messageDigest: "d".repeat(64) });
+  assert.equal((await journal.read())[0]?.kind, "candidate.created");
+});
+
+test("the journal requires exact candidate truncation counts and a message digest", async (t) => {
+  const { journal } = await fixture(t, {});
+  const event = {
+    kind: "candidate.created" as const,
+    candidate: "a".repeat(40),
+    digest: "b".repeat(64),
+  };
+  const messageDigest = "d".repeat(64);
+  for (const messageTruncated of [
+    { from: 4000, to: 3500, extra: 0 },
+    { from: 4000, to: 4000 },
+    { from: 4000, to: 4001 },
+    { from: 4000.5, to: 3500 },
+    { from: WORKER_MESSAGE_LIMIT + 1, to: 3500 },
+    { from: 4000, to: -1 },
+  ]) {
+    await assert.rejects(
+      journal.append(0, { ...event, messageDigest, messageTruncated }),
+      /Invalid integration event fields/,
+    );
+  }
+  await assert.rejects(
+    journal.append(0, { ...event, messageTruncated: { from: 4000, to: 3500 } }),
+    /Invalid integration event fields/,
+  );
+  await journal.append(0, event);
   assert.equal((await journal.read())[0]?.kind, "candidate.created");
 });
 

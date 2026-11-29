@@ -3,6 +3,7 @@ import { OPERATOR_INSTRUCTION_MAX_BYTES } from "./operator-instruction.ts";
 import { HOST_SERVICE_NAME, type HostService } from "./egress-policy.ts";
 import {
   isSafeCredentialVariable,
+  workerCommitMessageBudget,
   WORKER_MESSAGE_PATH,
   type SandboxCommand,
   type SandboxProvider,
@@ -288,7 +289,7 @@ Edit project files only in /workspace in place. If /review/review-notes.txt exis
           task.commitMessageRequired
             ? ""
             : `
-In tree mode you may create /tmp/agent-bootstrap and write a short commit message (subject at most 72 characters, optional body) to ${WORKER_MESSAGE_PATH}. The host treats this proposal as untrusted data.`
+In tree mode you may create /tmp/agent-bootstrap and write a short commit message (subject at most 72 characters, optional body) to ${WORKER_MESSAGE_PATH}. Keep ${workerCommitMessageBudget}. The host treats this proposal as untrusted data.`
         }"
     ${exec} --dangerously-bypass-approvals-and-sandbox -C /workspace ${options.reportWorkerResult ? '-o "$codex_report" ' : ""}"$prompt" ${
       options.classifyAuthFailure
