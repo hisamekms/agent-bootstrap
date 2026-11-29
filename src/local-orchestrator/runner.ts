@@ -75,12 +75,45 @@ const plannerModes = [
   "task-decomposition",
   "replanning",
 ] as const;
-type PlannerRequest = {
+const plannerBriefLimit = 20_000;
+
+function truncateBrief(text: string, limit: number) {
+  return text.slice(0, limit).replace(/[\uD800-\uDBFF]$/u, "");
+}
+
+function decompositionBrief({ title, acceptance, description }: GoalContent) {
+  const header = `Decompose the approved Goal into Tasks: ${title}`;
+  const labels = acceptance.map((_, index) => `\nAcceptance ${index + 1}: `);
+  const descriptionLabel = "\nDescription: ";
+  let remaining =
+    plannerBriefLimit -
+    header.length -
+    descriptionLabel.length -
+    labels.reduce((total, label) => total + label.length, 0);
+  const criteria = acceptance.map((item, index) => {
+    const limit = Math.floor(remaining / (acceptance.length - index));
+    const excerpt = truncateBrief(item, limit);
+    remaining -= excerpt.length;
+    return labels[index] + excerpt;
+  });
+  return (
+    header +
+    criteria.join("") +
+    descriptionLabel +
+    truncateBrief(description, remaining)
+  );
+}
+
+type ConciergePlannerRequest = {
   mode: (typeof plannerModes)[number];
   goalId?: string;
   brief: string;
   sessionId: string;
 };
+
+type PlannerRequest =
+  | ConciergePlannerRequest
+  | { mode: "task-decomposition"; goalId: string; sessionId?: never };
 
 type Job =
   | { id: string; kind: "planner"; input: PlannerRequest }
@@ -336,18 +369,27 @@ export class ActorRunner {
     identifier(deps.model);
   }
 
-  async requestPlanner(input: PlannerRequest): Promise<string> {
+  async requestPlanner(input: ConciergePlannerRequest): Promise<string> {
     const value = fields(input, ["mode", "goalId", "brief", "sessionId"]);
     const mode = oneOf(value.mode, plannerModes);
     const { brief } = value;
-    if (typeof brief !== "string" || brief.length < 1 || brief.length > 20_000)
+    if (
+      typeof brief !== "string" ||
+      brief.length < 1 ||
+      brief.length > plannerBriefLimit
+    )
       throw new ContractError();
     const sessionId = identifier(value.sessionId);
     const goalId =
       value.goalId === undefined ? undefined : identifier(value.goalId);
     if (mode !== "goal-design" && goalId === undefined)
       throw new ContractError();
-    if (goalId !== undefined) this.#activeGoal(goalId);
+    const goal = goalId === undefined ? undefined : this.#activeGoal(goalId);
+    const { store } = this.#deps;
+    if (mode === "task-decomposition" && goal) {
+      const id = store.unresolvedGoalDecompositionExecution(goal.id);
+      if (id) return id;
+    }
 
     this.#checkQueue();
     const goalContext = goalId === undefined ? {} : { goalId };
@@ -398,15 +440,22 @@ export class ActorRunner {
         }
         for (;;) {
           if (this.#deps.store.hostCheckJob()) break;
-          if (this.#deps.autoApproveRegistrations)
-            await this.#scheduleRegistrationApprovals();
-          await this.#scheduleTasks(skippedIntegrations);
+          this.#scheduleGoalDecompositions();
+          const next = this.#queue[0];
+          if (!(
+            next?.kind === "planner" && next.input.sessionId === undefined
+          )) {
+            if (this.#deps.autoApproveRegistrations)
+              await this.#scheduleRegistrationApprovals();
+            await this.#scheduleTasks(skippedIntegrations);
+          }
           const job = this.#queue[0];
           if (!job) break;
           const release = this.#deps.tryVmJobSlot?.();
           if (this.#deps.tryVmJobSlot && !release) break;
-          this.#queue.shift();
           try {
+            if (this.#deps.store.hostCheckJob()) break;
+            this.#queue.shift();
             if (job.kind === "task") {
               if (this.#deps.canScheduleTasks?.() !== false)
                 await runTask(
@@ -436,6 +485,12 @@ export class ActorRunner {
                 console.error("concierge-integration-skipped");
               }
             } else {
+              if (
+                job.kind === "planner" &&
+                job.input.sessionId === undefined &&
+                this.#deps.canScheduleTasks?.() === false
+              )
+                continue;
               await this.#run(job);
             }
           } finally {
@@ -447,6 +502,34 @@ export class ActorRunner {
       }
     });
     return this.#draining;
+  }
+
+  #scheduleGoalDecompositions() {
+    const { store, canScheduleTasks } = this.#deps;
+    const capacity = this.#maxQueued - this.#queue.length;
+    if (capacity <= 0 || canScheduleTasks?.() === false) return;
+    const queued = new Set(this.#queue.map(({ id }) => id));
+    const jobs: Job[] = [];
+    for (const {
+      goalId,
+      executionId,
+    } of store.schedulableGoalDecompositions()) {
+      if (jobs.length >= capacity) break;
+      if (executionId && queued.has(executionId)) continue;
+      const id = store.enqueueGoalDecomposition(goalId);
+      if (id)
+        jobs.push({
+          id,
+          kind: "planner",
+          input: { mode: "task-decomposition", goalId },
+        });
+    }
+    const firstTask = this.#queue.findIndex(({ kind }) => kind === "task");
+    this.#queue.splice(
+      firstTask === -1 ? this.#queue.length : firstTask,
+      0,
+      ...jobs,
+    );
   }
 
   async #scheduleRegistrationApprovals() {
@@ -587,12 +670,16 @@ export class ActorRunner {
       );
     } catch (error) {
       if (
-        job.kind === "approval" &&
         error instanceof OrchestratorStoreError &&
-        error.code === "invalid-transition" &&
-        store.approvalSuperseded(job.id)
-      )
-        return;
+        error.code === "invalid-transition"
+      ) {
+        if (job.kind === "approval" && store.approvalSuperseded(job.id)) return;
+        if (job.kind === "planner" && job.input.sessionId === undefined) {
+          if (store.getExecution(job.id)?.status !== "cancelled")
+            console.error("goal-decomposition-start-invalid-transition");
+          return;
+        }
+      }
       throw error;
     }
     let attempts = 0;
@@ -689,8 +776,10 @@ export class ActorRunner {
     recordResult: (result: ClaudeCodeResult | null) => void,
   ): Promise<Completion> {
     const { store, harness } = this.#deps;
-    const { mode, brief, goalId } = input;
+    const { mode, goalId, sessionId } = input;
     const goal = goalId === undefined ? undefined : this.#activeGoal(goalId);
+    const brief =
+      sessionId === undefined ? decompositionBrief(goal!.content) : input.brief;
     const tasks = goal ? store.listTasks(goal.id) : [];
     const maxTasks = goal?.content.scope.maxTasks ?? 0;
     const planningGoal = mode === "goal-design" ? undefined : goal;
@@ -703,7 +792,7 @@ export class ActorRunner {
       base ??
       planningGoal?.planningCommit ??
       (await this.#deps.currentMain?.()) ??
-      store.sessionSnapshotCommit(input.sessionId);
+      (sessionId === undefined ? null : store.sessionSnapshotCommit(sessionId));
     const context = await this.#deps.context(commit, base != null);
     if (context.length >= MICROSANDBOX_LIMITS.files)
       throw new RunnerError("file-limits");
@@ -817,7 +906,7 @@ export class ActorRunner {
       await this.#deps.scan?.(JSON.stringify(drafts));
       const proposals = this.#submit(
         id,
-        input.sessionId,
+        sessionId,
         drafts,
         planningGoal && commit !== null ? commit : undefined,
       );
@@ -828,7 +917,7 @@ export class ActorRunner {
 
   #submit(
     id: string,
-    sessionId: string,
+    sessionId: string | undefined,
     drafts: { goal: GoalContent } | { tasks: TaskDraft[] },
     expectedPlanningCommit: string | undefined,
   ) {
@@ -837,7 +926,7 @@ export class ActorRunner {
       kind: "actor",
       actor: "Planner",
       executionId: id,
-      sessionId,
+      ...(sessionId === undefined ? {} : { sessionId }),
     } as const;
     if ("goal" in drafts) {
       const { id, digest, gate, policy } = store.proposeGoal(

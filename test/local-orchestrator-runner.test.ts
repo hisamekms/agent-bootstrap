@@ -11,10 +11,17 @@ import {
   canonicalJson,
   validateTaskContent,
 } from "../src/local-orchestrator/model.ts";
-import { OrchestratorStore } from "../src/local-orchestrator/store.ts";
+import {
+  OrchestratorStore,
+  OrchestratorStoreError,
+} from "../src/local-orchestrator/store.ts";
 import { MICROSANDBOX_LIMITS } from "../src/microsandbox.ts";
 import type { ReviewerPlan, ReviewerRun } from "../src/trusted-host.ts";
-import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
+import { operatorAction } from "../src/local-orchestrator/operator-api.ts";
+import {
+  openTestStore,
+  orchestratorFixture,
+} from "./local-orchestrator-fixture.ts";
 
 const budgets = { maxExecutionMs: 1000, maxRetries: 1, maxTokens: 1000 };
 const goal = {
@@ -122,6 +129,411 @@ function registerGoal(store: OrchestratorStore, content: unknown = goal) {
 function enableGoalAgentApproval(store: OrchestratorStore) {
   store.setProjectDefaults({ "goal-registration": "agent" }, operator);
 }
+
+test("approved Goal decompositions survive reopens before and after enqueue", async () => {
+  for (const enqueueBeforeRestart of [false, true]) {
+    using state = orchestratorFixture("local-runner-");
+    const acceptance = ["Pass", "Verify"];
+    const prefix =
+      "Decompose the approved Goal into Tasks: Goal\nAcceptance 1: Pass\nAcceptance 2: Verify\nDescription: ";
+    const description = "D".repeat(19_999 - prefix.length) + "🛠 and more";
+    const goalId = registerGoal(state.store, {
+      ...goal,
+      acceptance,
+      description,
+    });
+    const originalId = enqueueBeforeRestart
+      ? state.store.enqueueGoalDecomposition(goalId)
+      : null;
+    assert.equal(originalId !== null, enqueueBeforeRestart);
+    // A crashed launch can leave an active session for the operator to reconcile.
+    state.store.startSession("Concierge", "old-runtime", true);
+    state.store.close();
+
+    using reopened = openTestStore(state.filename);
+    const { store } = reopened;
+    const interrupted = store.reconciliationPreview();
+    assert.equal(interrupted.sessions.length, 1);
+    assert.deepEqual(interrupted.executions, []);
+    store.reconcile(interrupted);
+    store.startSession("Concierge", "new-runtime", true);
+    const calls: string[] = [];
+    const work = runner(store, {
+      context: async (commit) => {
+        assert.equal(commit, null);
+        return [];
+      },
+      async runPlanner(plan, id) {
+        calls.push(id);
+        const request = JSON.parse(file(plan, "request.json"));
+        assert.equal(request.mode, "task-decomposition");
+        assert.equal(
+          request.brief,
+          prefix + "D".repeat(19_999 - prefix.length),
+        );
+        assert.equal(request.goal.content.description, description);
+        return response(id, { tasks: [task] });
+      },
+    });
+    await work.drain();
+    const executionId = store.goalDecomposition(goalId)?.executionId;
+    assert.ok(executionId);
+    if (originalId) assert.equal(executionId, originalId);
+    assert.partialDeepStrictEqual(store.getExecution(executionId), {
+      goalId,
+      mode: "task-decomposition",
+      actor: "Planner",
+      status: "succeeded",
+      requestedBy: { kind: "host" },
+    });
+    await runner(store, {
+      runPlanner: async () => assert.fail("duplicate run"),
+    }).drain();
+    assert.deepEqual(calls, [executionId]);
+    assert.equal(store.getHostApiStatus().recentExecutions.length, 1);
+  }
+});
+
+test("the decomposition brief preserves acceptance labels when an item exceeds its budget", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  registerGoal(store, { ...goal, acceptance: ["🛠".repeat(10_000), "Verify"] });
+  const calls: string[] = [];
+  await runner(store, {
+    async runPlanner(plan, id) {
+      const { brief } = JSON.parse(file(plan, "request.json"));
+      calls.push(brief);
+      return response(id, { tasks: [task] });
+    },
+  }).drain();
+  assert.equal(calls.length, 1);
+  const [brief] = calls;
+  assert.ok(brief!.length <= 20_000);
+  assert.match(brief!, /Acceptance 1: (?:🛠)+\nAcceptance 2: Verify/);
+});
+
+test("delegated Goal approval schedules one host decomposition", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  enableGoalAgentApproval(store);
+  const proposal = store.proposeGoal(goal, plannerOrigin);
+  const calls: string[] = [];
+  const work = runner(store, {
+    async runPlanner(_, id) {
+      calls.push(id);
+      return response(id, { tasks: [task] });
+    },
+  });
+  await work.requestApproval(proposal.id);
+  await work.drain();
+  const [registered] = store.listGoals();
+  assert.equal(registered?.proposalId, proposal.id);
+  const decomposition = store.goalDecomposition(registered!.id);
+  assert.ok(decomposition?.executionId);
+  assert.equal(decomposition.status, "succeeded");
+  assert.deepEqual(calls, [decomposition.executionId]);
+});
+
+test("queue saturation leaves decomposition pending and admits it before Tasks", async (t) => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  const goalId = registerGoal(store);
+  const calls: string[] = [];
+  t.mock.method(store, "readyTasks", () => {
+    calls.push("task scheduling");
+    return [];
+  });
+  const work = runner(store, {
+    limits: { maxQueued: 1 },
+    tasks: {
+      async open() {
+        throw new Error("unexpected Task run");
+      },
+      async diff() {
+        throw new Error("unexpected diff");
+      },
+    },
+    async runPlanner(plan, id) {
+      const { mode } = JSON.parse(file(plan, "request.json"));
+      calls.push(mode);
+      if (mode === "goal-design") {
+        assert.deepEqual(store.goalDecomposition(goalId), {
+          executionId: null,
+          status: null,
+          blockedReason: null,
+          retryable: false,
+        });
+        return response(id, { goals: [goal] });
+      }
+      return response(id, { tasks: [task] });
+    },
+  });
+  await work.requestPlanner(goalRequest);
+  await work.drain();
+  assert.deepEqual(calls, [
+    "goal-design",
+    "task-decomposition",
+    "task scheduling",
+  ]);
+  assert.equal(store.goalDecomposition(goalId)?.status, "succeeded");
+  assert.equal(store.listTasks(goalId).length, 1);
+  assert.ok(
+    !store
+      .listEvents({ subjectId: goalId, limit: 20 })
+      .some(({ kind }) => kind === "goal.decomposition-blocked"),
+  );
+});
+
+test("host-check blocks pause pending and queued goal decompositions until cleared", async () => {
+  for (const status of ["tampered", "interrupted", "host-fault"] as const) {
+    using state = orchestratorFixture("local-runner-");
+    const { store } = state;
+    const queuedGoal = registerGoal(store);
+    const queuedId = store.enqueueGoalDecomposition(queuedGoal);
+    assert.ok(queuedId);
+    const pendingGoal = registerGoal(store);
+    const registered = store.proposeTask(
+      { ...task, goalId: queuedGoal },
+      plannerOrigin,
+    );
+    assert.equal(registered.status, "registered");
+    const db = new Database(state.filename);
+    try {
+      db.exec(`
+        INSERT INTO host_check_runs (proposal_id, task_id, retries, status, check_name, pid)
+          SELECT proposal_id, id, 0, '${status}', 'fixture', 123 FROM tasks;
+      `);
+    } finally {
+      db.close();
+    }
+    const block = store.blockedHostCheck();
+    assert.equal(block?.status, status);
+    assert.deepEqual(store.schedulableGoalDecompositions(), []);
+    assert.equal(store.enqueueGoalDecomposition(pendingGoal), null);
+    const calls: string[] = [];
+    const work = runner(store, {
+      async runPlanner(_, id) {
+        calls.push(id);
+        return response(id, { tasks: [{ ...task, title: "Generated Task" }] });
+      },
+    });
+    await work.drain();
+    assert.deepEqual(calls, []);
+    assert.equal(store.goalDecomposition(pendingGoal)?.executionId, null);
+    assert.equal(store.getExecution(queuedId)?.status, "queued");
+
+    // The synthetic run leaves the Task registered, so clearing only clears the block.
+    store.clearInterruptedHostCheck(block.proposalId, "operator-ui");
+    await work.drain();
+    const pendingId = store.goalDecomposition(pendingGoal)?.executionId;
+    assert.ok(pendingId);
+    assert.deepEqual(calls, [queuedId, pendingId]);
+    assert.equal(store.getExecution(queuedId)?.status, "succeeded");
+    assert.equal(store.getExecution(pendingId)?.status, "succeeded");
+  }
+});
+
+test("manual decomposition shares the pending, queued, and running host execution", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  const goalId = registerGoal(store);
+  const request = {
+    ...goalRequest,
+    goalId,
+    mode: "task-decomposition",
+  } as const;
+  const calls: string[] = [];
+  const work = runner(store, {
+    limits: { maxQueued: 1 },
+    async runPlanner(plan, id) {
+      const { mode, brief } = JSON.parse(file(plan, "request.json"));
+      if (mode === "goal-design") return response(id, { goals: [goal] });
+      calls.push(id);
+      assert.equal(await work.requestPlanner(request), id);
+      assert.match(brief, /^Decompose the approved Goal/);
+      return response(id, { tasks: [task] });
+    },
+  });
+  await work.requestPlanner(goalRequest);
+  assert.equal(store.goalDecomposition(goalId)?.executionId, null);
+  const id = await work.requestPlanner(request);
+  assert.deepEqual(store.pendingGoalDecompositionExecution(id), {
+    id,
+    ref: "G1",
+    goalRef: "G1",
+    status: "queued",
+    result: null,
+  });
+  assert.equal(store.getExecution(id), null);
+  assert.equal(await work.requestPlanner(request), id);
+  assert.equal(store.enqueueGoalDecomposition(goalId), id);
+  assert.equal(await work.requestPlanner(request), id);
+  await work.drain();
+  assert.deepEqual(calls, [id]);
+  assert.equal(store.getExecution(id)?.status, "succeeded");
+  assert.deepEqual(store.getExecution(id)?.requestedBy, { kind: "host" });
+});
+
+test("host Planner start logs unexpected transitions and ignores cancellation", async (t) => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  const raced = registerGoal(store);
+  const cancelled = registerGoal(store);
+  const cancelledId = store.unresolvedGoalDecompositionExecution(cancelled);
+  const start = store.startExecution.bind(store);
+  t.mock.method(store, "startExecution", (id: string) => {
+    if (id === cancelledId) store.finishExecution(id, "cancelled");
+    start(id);
+    throw new OrchestratorStoreError("invalid-transition");
+  });
+  const log = t.mock.method(console, "error", () => {});
+  await runner(store, {
+    runPlanner: async () => assert.fail("unexpected invocation"),
+  }).drain();
+  assert.equal(store.goalDecomposition(raced)?.status, "running");
+  assert.equal(store.goalDecomposition(cancelled)?.status, "cancelled");
+  assert.deepEqual(
+    log.mock.calls.map(({ arguments: args }) => args),
+    [["goal-decomposition-start-invalid-transition"]],
+  );
+});
+
+for (const outcome of ["failed", "timed-out", "interrupted"] as const) {
+  test(`operator retry starts a new decomposition after ${outcome}`, async () => {
+    using state = orchestratorFixture("local-runner-");
+    const { store } = state;
+    const goalId = registerGoal(store);
+    const id = store.enqueueGoalDecomposition(goalId)!;
+    store.startExecution(id);
+    if (outcome === "interrupted")
+      store.reconcile(store.reconciliationPreview());
+    else store.finishExecution(id, outcome);
+    const status = outcome === "interrupted" ? "failed" : outcome;
+    assert.equal(store.goalDecomposition(goalId)?.retryable, true);
+    const calls: string[] = [];
+    const work = runner(store, {
+      async runPlanner(_, executionId) {
+        calls.push(executionId);
+        return response(executionId, { tasks: [task] });
+      },
+    });
+    await work.drain();
+    assert.deepEqual(calls, []);
+    assert.deepEqual(
+      await operatorAction(store, state.root, "goal.retryDecomposition", {
+        id: goalId,
+      }),
+      { result: { id: goalId } },
+    );
+    assert.partialDeepStrictEqual(
+      store.listEvents({ subjectId: goalId, limit: 1 })[0],
+      {
+        kind: "goal.decomposition-retried",
+        data: { previousExecutionId: id, previousReason: status },
+      },
+    );
+    await work.drain();
+    const next = store.goalDecomposition(goalId);
+    assert.ok(next?.executionId);
+    assert.notEqual(next.executionId, id);
+    assert.equal(next.status, "succeeded");
+    assert.equal(next.retryable, false);
+    assert.equal(store.getExecution(id)?.status, status);
+    assert.deepEqual(calls, [next.executionId]);
+  });
+}
+
+test("failed Planner enqueue and start audits prevent invocation", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  const goalId = registerGoal(store);
+  let invocations = 0;
+  const db = new Database(state.filename);
+  try {
+    const refuseAudit = (kind: string) =>
+      db.exec(`
+      CREATE TRIGGER reject_execution_event BEFORE INSERT ON events
+      WHEN NEW.kind = '${kind}' BEGIN SELECT RAISE(ABORT, 'test audit failure'); END;
+    `);
+    const work = runner(store, {
+      async runPlanner(_, id) {
+        invocations++;
+        return response(id, { tasks: [task] });
+      },
+    });
+    const reserved = store.unresolvedGoalDecompositionExecution(goalId)!;
+    refuseAudit("execution.queued");
+    await work.drain();
+    await assert.rejects(
+      work.requestPlanner({
+        ...goalRequest,
+        mode: "task-decomposition",
+        goalId,
+      }),
+      { code: "invalid-transition" },
+    );
+    assert.deepEqual(store.pendingGoalDecompositionExecution(reserved), {
+      id: reserved,
+      ref: "G1",
+      goalRef: "G1",
+      status: "failed",
+      result: { code: "enqueue-failed" },
+    });
+    assert.equal(
+      store.goalDecomposition(goalId)?.blockedReason,
+      "enqueue-failed",
+    );
+    assert.deepEqual(store.getHostApiStatus().recentExecutions, []);
+    assert.deepEqual(
+      store.listEvents({ subjectId: goalId, limit: 1 })[0]?.data,
+      {
+        reason: "enqueue-failed",
+      },
+    );
+    store.retryGoalDecomposition(goalId);
+    db.exec("DROP TRIGGER reject_execution_event");
+    refuseAudit("execution.started");
+    await assert.rejects(work.drain(), { code: "write-failed" });
+    assert.equal(store.goalDecomposition(goalId)?.status, "queued");
+    assert.equal(invocations, 0);
+  } finally {
+    db.close();
+  }
+});
+
+test("direct Concierge Task proposals always require a human decision", () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  const goalId = registerGoal(store);
+  const origin = {
+    kind: "actor",
+    actor: "Concierge",
+    sessionId: "concierge",
+  } as const;
+  const draft = { ...task, goalId };
+  assert.partialDeepStrictEqual(store.proposeTask(draft, origin), {
+    status: "pending",
+    policy: "human",
+    invariant: "concierge-proposal",
+  });
+  store.setProjectDefaults({ "task-registration": "agent" }, operator);
+  const receipt = store.proposeTask(draft, origin);
+  assert.partialDeepStrictEqual(receipt, {
+    status: "pending",
+    policy: "human",
+    invariant: "concierge-proposal",
+  });
+  assert.deepEqual(store.listTasks(goalId), []);
+  assert.throws(() => store.getProposalForAgentApproval(receipt.id), {
+    code: "approval-forbidden",
+  });
+  store.decide(receipt.id, {
+    digest: receipt.digest,
+    decision: "approve",
+    answerer: { kind: "human", channel: "operator-ui" },
+  });
+  assert.equal(store.listTasks(goalId).length, 1);
+});
 
 test(
   "takeover cancels running and queued approval executions",
@@ -385,6 +797,12 @@ test("Planner keeps using the private base when decomposing a legacy Goal", asyn
   using state = orchestratorFixture("local-runner-");
   const { store } = state;
   const goalId = registerGoal(store);
+  const db = new Database(state.filename);
+  try {
+    db.exec("DELETE FROM goal_decompositions");
+  } finally {
+    db.close();
+  }
   const sessionId = store.startSession("Concierge", "runtime").id;
   store.recordSessionSnapshot(sessionId, "a".repeat(40));
   const base = "b".repeat(40);
@@ -565,12 +983,9 @@ test("Planner continues after exceeding the Goal's token reference", async () =>
   const work = runner(store, {
     runPlanner: async (_, id) => response(id, { tasks: [task] }),
   });
-  const id = await work.requestPlanner({
-    ...goalRequest,
-    mode: "task-decomposition",
-    goalId,
-  });
   await work.drain();
+  const id = store.goalDecomposition(goalId)?.executionId;
+  assert.ok(id);
   assert.partialDeepStrictEqual(store.getExecution(id), {
     status: "succeeded",
     result: { tokens: 19, maxTokens: 10, overBudget: true },
@@ -1071,7 +1486,7 @@ test("Planner and approval answers with credentials fail without copying their t
   assert.equal(notes.length, 2);
 });
 
-test("the active scheduler delegates in-scope Task registrations in dependency order", async () => {
+test("host-started Planner Task registrations follow delegation in dependency order", async () => {
   using state = orchestratorFixture("local-runner-");
   const { store } = state;
   const goalId = registerGoal(store);
@@ -1110,12 +1525,18 @@ test("the active scheduler delegates in-scope Task registrations in dependency o
         reasons: ["Fits the plan"],
       }),
   });
-  await work.requestPlanner({
-    ...goalRequest,
-    mode: "task-decomposition",
-    goalId,
-  });
   await work.drain();
+  const executionId = store.goalDecomposition(goalId)?.executionId;
+  assert.ok(executionId);
+  assert.deepEqual(store.getExecution(executionId)?.requestedBy, {
+    kind: "host",
+  });
+  for (const registered of store.listTasks(goalId))
+    assert.deepEqual(store.getProposal(registered.proposalId)?.source, {
+      kind: "actor",
+      actor: "Planner",
+      executionId,
+    });
   assert.deepEqual(
     store.listTasks(goalId).map(({ content }) => content.title),
     ["First", "Second"],

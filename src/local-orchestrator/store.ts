@@ -235,7 +235,7 @@ type ApprovalPolicy = EffectivePolicy;
 type SettingsOrigin = "cli" | "operator-ui";
 
 const applicationId = 0x4c4f5231;
-const schemaVersion = 12;
+const schemaVersion = 13;
 const environmentBuildAuthorization = "environment.build-authorized";
 const eventDataLimit = 4096;
 const hostCheckSkipLimit = 16 * 1024;
@@ -592,6 +592,10 @@ const taskColumns = `${registeredColumns}, goal_id AS goalId, attempts,
     AND kind = 'task.retried') AS retries`;
 const executionColumns =
   "id, actor, mode, requested_by_json AS requestedByJson, goal_id AS goalId, task_id AS taskId, status, result_json AS resultJson, started_at AS startedAt, finished_at AS finishedAt";
+const interruptedExecution = `status IN ('queued', 'running')
+  AND (status = 'running' OR NOT EXISTS (
+    SELECT 1 FROM goal_decompositions WHERE execution_id = executions.id
+  ))`;
 const executionAgentColumns = ["harness", "model"]
   .map(
     (field) => `(SELECT json_extract(data, '$.${field}') FROM events
@@ -861,19 +865,20 @@ export class OrchestratorStore {
           const id = connection
             .query<{ application_id: number }>("PRAGMA application_id")
             .get()?.application_id;
+          let version = 0;
           if (
             id === 0 &&
             !connection.query("SELECT name FROM sqlite_schema LIMIT 1").get()
           ) {
             connection.exec(
-              `${schema} ${refsMigration} ${publishAuditSchema} PRAGMA application_id=${applicationId}; PRAGMA user_version=${schemaVersion}`,
+              `${schema} ${refsMigration} ${publishAuditSchema} PRAGMA application_id=${applicationId};`,
             );
           } else if (id !== applicationId) {
             throw new Error();
           } else {
-            const version = connection
+            version = connection
               .query<{ user_version: number }>("PRAGMA user_version")
-              .get()?.user_version;
+              .get()!.user_version;
             if (version === 0) {
               // SQLite requires rebuilding tables to extend CHECK constraints.
               for (const [table, definition] of [
@@ -912,6 +917,7 @@ export class OrchestratorStore {
               version !== 9 &&
               version !== 10 &&
               version !== 11 &&
+              version !== 12 &&
               version !== schemaVersion
             ) {
               throw new Error();
@@ -1001,10 +1007,22 @@ export class OrchestratorStore {
               if (connection.query("PRAGMA foreign_key_check").get())
                 throw new Error();
             }
-            connection.exec(`PRAGMA user_version=${schemaVersion}`);
           }
           connection.exec(hostCheckInputsSchema);
           connection.exec(hostCheckRunsSchema);
+          // Version 13: durable automatic Goal decomposition.
+          if (version < schemaVersion) {
+            connection.exec(`
+              CREATE TABLE goal_decompositions (
+                goal_id TEXT PRIMARY KEY REFERENCES goals(id),
+                reserved_id TEXT NOT NULL UNIQUE,
+                execution_id TEXT UNIQUE REFERENCES executions(id),
+                blocked_reason TEXT CHECK (blocked_reason = 'enqueue-failed'),
+                CHECK (execution_id IS NULL OR (execution_id = reserved_id AND blocked_reason IS NULL))
+              ) STRICT;
+              PRAGMA user_version=${schemaVersion};
+            `);
+          }
         })
         .immediate();
       connection.exec("PRAGMA foreign_keys=ON");
@@ -1756,6 +1774,8 @@ export class OrchestratorStore {
         scope.ok,
       );
       const reasons = scope.ok ? [] : scope.reasons;
+      if (this.#proposalInvariant(source) === "concierge-proposal")
+        reasons.push("concierge-proposal");
       if (!this.#hasDependencies(task)) reasons.push("dependsOn");
       if (loosening.length !== 0) reasons.push("policy-loosening");
       if (
@@ -2250,6 +2270,16 @@ export class OrchestratorStore {
         },
         correlation,
       );
+      const executionId = randomUUID();
+      this.#run(
+        "INSERT INTO goal_decompositions (goal_id, reserved_id) VALUES (?, ?)",
+        goalId,
+        executionId,
+      );
+      this.#event(at, "goal.decomposition-requested", "goal", goalId, {
+        origin: "host",
+        executionId,
+      });
       return freeze({
         status,
         goalId,
@@ -4930,31 +4960,233 @@ ${result.tail}`,
           task!.id,
         );
       }
-      const id = randomUUID();
-      this.#run(
-        "INSERT INTO executions VALUES (?, ?, ?, ?, ?, ?, 'queued', NULL, NULL, NULL)",
-        id,
+      return this.#queueExecution(
+        at,
         actor,
         mode,
-        canonicalJson(origin),
+        origin,
         goalId,
         taskId,
+        approvalProposalId,
       );
-      if (approvalProposalId !== null)
+    });
+  }
+
+  #queueExecution(
+    at: string,
+    actor: ActorKind,
+    mode: string,
+    origin: Origin,
+    goalId: string | null,
+    taskId: string | null,
+    approvalProposalId: string | null = null,
+    id: string = randomUUID(),
+  ) {
+    this.#run(
+      "INSERT INTO executions VALUES (?, ?, ?, ?, ?, ?, 'queued', NULL, NULL, NULL)",
+      id,
+      actor,
+      mode,
+      canonicalJson(origin),
+      goalId,
+      taskId,
+    );
+    if (approvalProposalId !== null)
+      this.#run(
+        "INSERT INTO proposal_approval_runs VALUES (?, ?)",
+        approvalProposalId,
+        id,
+      );
+    this.#event(
+      at,
+      "execution.queued",
+      "execution",
+      id,
+      { actor, goalId, taskId },
+      { ...origin, executionId: id },
+    );
+    return freeze({ id, status: "queued" as const });
+  }
+
+  goalDecomposition(goalId: string) {
+    const id = identifier(goalId);
+    return this.#read(() => {
+      const row = this.#db
+        .query<{
+          executionId: string | null;
+          blockedReason: "enqueue-failed" | null;
+          status: ExecutionStatus | null;
+          retryable: 0 | 1;
+        }>(
+          `
+      SELECT d.execution_id AS executionId, d.blocked_reason AS blockedReason, e.status,
+        CASE WHEN g.status = 'active'
+          AND (d.blocked_reason IS NOT NULL OR e.status IN ('failed', 'timed-out'))
+          AND NOT EXISTS (SELECT 1 FROM tasks WHERE goal_id = d.goal_id)
+          AND NOT EXISTS (
+            SELECT 1 FROM executions AS x WHERE x.goal_id = d.goal_id
+              AND x.actor = 'Planner' AND x.mode = 'task-decomposition' AND x.status = 'succeeded'
+          )
+        THEN 1 ELSE 0 END AS retryable
+      FROM goal_decompositions d
+      JOIN goals g ON g.id = d.goal_id
+      LEFT JOIN executions e ON e.id = d.execution_id
+      WHERE d.goal_id = ?
+    `,
+        )
+        .get(id);
+      return row && { ...row, retryable: row.retryable === 1 };
+    });
+  }
+
+  schedulableGoalDecompositions() {
+    return this.#read(() => {
+      if (this.#hostCheckJob()) return [];
+      return this.#db
+        .query<{
+          goalId: string;
+          executionId: string | null;
+        }>(
+          `
+      SELECT d.goal_id AS goalId, d.execution_id AS executionId
+      FROM goal_decompositions d
+      JOIN goals g ON g.id = d.goal_id
+      LEFT JOIN executions e ON e.id = d.execution_id
+      WHERE g.status = 'active' AND d.blocked_reason IS NULL
+        AND (d.execution_id IS NULL OR e.status = 'queued')
+      ORDER BY d.execution_id IS NULL, d.rowid
+    `,
+        )
+        .all();
+    });
+  }
+
+  unresolvedGoalDecompositionExecution(goalId: string) {
+    const id = identifier(goalId);
+    return this.#read(() => {
+      const intent = this.#db
+        .query<{ id: string; blockedReason: string | null }>(
+          `SELECT d.reserved_id AS id, d.blocked_reason AS blockedReason FROM goal_decompositions d
+           LEFT JOIN executions e ON e.id = d.execution_id
+           WHERE d.goal_id = ? AND (d.execution_id IS NULL OR e.status IN ('queued', 'running'))`,
+        )
+        .get(id);
+      if (intent?.blockedReason)
+        throw new OrchestratorStoreError("invalid-transition");
+      return intent?.id ?? null;
+    });
+  }
+
+  pendingGoalDecompositionExecution(executionId: string) {
+    const id = identifier(executionId);
+    return this.#read(() => {
+      const pending = this.#db
+        .query<{
+          goalRef: string;
+          goalStatus: GoalRow["status"];
+          blockedReason: string | null;
+        }>(
+          `SELECT g.ref AS goalRef, g.status AS goalStatus, d.blocked_reason AS blockedReason
+           FROM goal_decompositions d JOIN goals g ON g.id = d.goal_id
+           WHERE d.reserved_id = ? AND d.execution_id IS NULL`,
+        )
+        .get(id);
+      if (!pending) return null;
+      const { goalRef, goalStatus, blockedReason } = pending;
+      return {
+        id,
+        ref: goalRef,
+        goalRef,
+        status:
+          goalStatus === "active"
+            ? blockedReason
+              ? "failed"
+              : "queued"
+            : "cancelled",
+        result:
+          blockedReason && goalStatus === "active"
+            ? { code: blockedReason }
+            : null,
+      } as const;
+    });
+  }
+
+  enqueueGoalDecomposition(goalId: string): string | null {
+    const id = identifier(goalId);
+    return this.#write((at) => {
+      if (this.#hostCheckJob() || this.#goal(id)?.status !== "active")
+        return null;
+      const intent = this.#db
+        .query<{
+          reservedId: string;
+          executionId: string | null;
+          status: ExecutionStatus | null;
+        }>(
+          `SELECT d.reserved_id AS reservedId, d.execution_id AS executionId, e.status
+           FROM goal_decompositions d LEFT JOIN executions e ON e.id = d.execution_id
+           WHERE d.goal_id = ? AND d.blocked_reason IS NULL`,
+        )
+        .get(id);
+      if (!intent) return null;
+      if (intent.executionId)
+        return intent.status === "queued" ? intent.executionId : null;
+      try {
+        return this.#db
+          .transaction(() => {
+            const { id: executionId } = this.#queueExecution(
+              at,
+              "Planner",
+              "task-decomposition",
+              { kind: "host" },
+              id,
+              null,
+              null,
+              intent.reservedId,
+            );
+            this.#run(
+              "UPDATE goal_decompositions SET execution_id = ? WHERE goal_id = ?",
+              executionId,
+              id,
+            );
+            return executionId;
+          })
+          .deferred();
+      } catch {
+        // The savepoint rolls back admission, including any queued execution.
+        const reason = "enqueue-failed";
         this.#run(
-          "INSERT INTO proposal_approval_runs VALUES (?, ?)",
-          approvalProposalId,
+          "UPDATE goal_decompositions SET blocked_reason = ? WHERE goal_id = ?",
+          reason,
           id,
         );
-      this.#event(
-        at,
-        "execution.queued",
-        "execution",
+        this.#event(at, "goal.decomposition-blocked", "goal", id, { reason });
+        return null;
+      }
+    });
+  }
+
+  retryGoalDecomposition(goalId: string) {
+    const key = identifier(goalId);
+    return this.#write((at) => {
+      const id = this.#goalId(key);
+      this.#activeGoal(id);
+      const intent = this.goalDecomposition(id);
+      if (!intent) throw new OrchestratorStoreError("not-found");
+      if (!intent.retryable)
+        throw new OrchestratorStoreError("invalid-transition");
+      this.#run(
+        `UPDATE goal_decompositions SET execution_id = NULL, blocked_reason = NULL,
+           reserved_id = CASE WHEN execution_id IS NULL THEN reserved_id ELSE ? END
+         WHERE goal_id = ?`,
+        randomUUID(),
         id,
-        { actor, goalId, taskId },
-        { ...origin, executionId: id },
       );
-      return freeze({ id, status: "queued" as const });
+      this.#event(at, "goal.decomposition-retried", "goal", id, {
+        origin: "operator-ui",
+        previousReason: intent.blockedReason ?? intent.status,
+        ...(intent.executionId && { previousExecutionId: intent.executionId }),
+      });
+      return { id };
     });
   }
 
@@ -5119,7 +5351,7 @@ ${result.tail}`,
         SELECT 1 WHERE EXISTS (
           SELECT 1 FROM actor_sessions WHERE actor = ? AND status = 'active'
         ) OR EXISTS (
-          SELECT 1 FROM executions WHERE status IN ('queued', 'running')
+          SELECT 1 FROM executions WHERE ${interruptedExecution}
         ) OR EXISTS (
           SELECT 1 FROM tasks WHERE status = 'running'
         )
@@ -5403,6 +5635,9 @@ ${result.tail}`,
           ) OR EXISTS (
             SELECT 1 FROM executions AS x LEFT JOIN tasks AS t ON x.task_id = t.id
             WHERE (x.goal_id = ?1 OR t.goal_id = ?1) AND x.status IN ('queued', 'running')
+              AND (x.status = 'running' OR NOT EXISTS (
+                SELECT 1 FROM goal_decompositions WHERE goal_id = ?1 AND execution_id = x.id
+              ))
           ) OR EXISTS (
             SELECT 1 FROM proposals WHERE kind = 'integration' AND status = 'pending'
               AND json_extract(content_json, '$.goalId') = ?1
@@ -5443,7 +5678,29 @@ ${result.tail}`,
       return id;
     });
     await this.#changeGoalBranch(
-      () => this.#eligibleGoalDiscard(id, expectedClosedPrNumber),
+      (at) => {
+        this.#eligibleGoalDiscard(id, expectedClosedPrNumber);
+        const execution = this.goalDecomposition(id);
+        if (execution?.status !== "queued" || !execution.executionId) return;
+        const executionId = execution.executionId;
+        try {
+          this.#run(
+            "UPDATE executions SET status = 'cancelled', finished_at = ? WHERE id = ?",
+            at,
+            executionId,
+          );
+          this.#event(
+            at,
+            "execution.finished",
+            "execution",
+            executionId,
+            { status: "cancelled" },
+            { executionId },
+          );
+        } catch {
+          throw new OrchestratorStoreError("write-failed");
+        }
+      },
       () => deleteRef(head),
       (at) => {
         this.#run("UPDATE goals SET status = 'cancelled' WHERE id = ?", id);
@@ -5465,7 +5722,7 @@ ${result.tail}`,
   }
 
   async #changeGoalBranch(
-    check: () => void,
+    check: (at: string) => void,
     changeRef: () => Promise<void>,
     record: (at: string) => void,
     recordError: "goal-base-record-failed" | "goal-discard-record-failed",
@@ -5484,7 +5741,7 @@ ${result.tail}`,
     this.#changingGoalBranch = true;
     let changed = false;
     try {
-      check();
+      check(new Date().toISOString());
       await changeRef();
       changed = true;
       record(new Date().toISOString());
@@ -5559,7 +5816,7 @@ ${result.tail}`,
       ),
       executions: this.#db
         .query<Reconciliation["executions"][number]>(
-          "SELECT id, status FROM executions WHERE status IN ('queued', 'running') ORDER BY id",
+          `SELECT id, status FROM executions WHERE ${interruptedExecution} ORDER BY id`,
         )
         .all(),
       tasks: ids("SELECT id FROM tasks WHERE status = 'running' ORDER BY id"),

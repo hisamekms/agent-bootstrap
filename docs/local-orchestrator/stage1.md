@@ -39,8 +39,9 @@ proposal's goal. A registered task ID on the execution supplies that task's
 goal. The proposal producer and agent answers to Concierge-origin proposals
 are ineligible.
 
-A task auto-registers when it fits the approved scope, has same-goal
-dependencies and requests no loosening. A gate decision can approve an
+A Planner Task can auto-register when it fits the approved scope, has
+same-Goal dependencies, requests no loosening and has no explicit
+delegation gate. A gate decision can approve an
 exception to the path, actor or profile grant. The host still checks the
 active goal, task count, dependency membership and each budget at
 registration. Executor tasks must name at least one repository path.
@@ -83,8 +84,16 @@ an oversized line or after three parse or invalid-request errors.
 
 The socket identifies the Concierge session. The host checks that the
 session is active on each request. The tools read state, draft goal and
-task proposals, and queue Planner executions. After `request_planner`, the
-Concierge calls `wait_execution` with the returned `id`. The optional
+task proposals, and queue Planner executions. Approving a Goal records a
+decomposition intent in the same transaction as Goal registration. The host
+enqueues one Planner execution from the approved Goal content and resumes
+pending or queued work on the next launcher start. Schema v13 adds the
+intent table without scheduling previously approved Goals. Concierge can find the
+execution ID in `list_goals` or `get_goal`, then call `wait_execution`. For
+manual `request_planner` calls, use the returned execution ID. A
+`task-decomposition` request for a Goal with a pending, queued, or running
+automatic decomposition returns the host execution ID, which Concierge
+can use with `wait_execution` even before admission. The optional
 `timeoutSeconds` is an integer from 1 to 60 and defaults to 30. The tool
 checks the store about every 500 ms and returns the `get_execution` shape
 (`id`, `status`, `result`) as soon as it observes `succeeded`, `failed`,
@@ -98,8 +107,8 @@ rejects a second with `wait-in-progress`. Responses can arrive out of order.
 The `status` tool counts all rows
 by status and returns up to 20 of the newest pending proposals and 20 of
 the newest executions. The operator approves proposals through the host
-CLI. In-scope tasks can auto-register under the ordinary store rules, and
-agents are ineligible to approve Concierge-origin proposals.
+CLI or panel. Direct Concierge proposals always require a human decision.
+Planner Task proposals follow the Goal's scope and delegation rules.
 
 The store records accepted connections and disconnections against the
 session ID. For each admitted tool call, it commits a `host-api.authorized`

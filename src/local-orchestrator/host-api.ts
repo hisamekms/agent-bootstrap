@@ -88,7 +88,10 @@ const tools = {
     "Read a proposal and its approval policy",
     schema({ id: idSchema }, ["id"]),
   ],
-  list_goals: ["List registered goals", schema()],
+  list_goals: [
+    "List registered goals with automatic Task decomposition status and execution IDs",
+    schema(),
+  ],
   get_goal: [
     "Read a registered goal by ID or ref, and its tasks",
     schema({ id: idSchema }, ["id"]),
@@ -98,7 +101,7 @@ const tools = {
     schema({ id: idSchema }, ["id"]),
   ],
   wait_execution: [
-    "After request_planner, wait up to timeoutSeconds seconds (default 30) for the returned execution ID to finish",
+    "Wait up to timeoutSeconds seconds (default 30) for an execution ID from list_goals, get_goal, or request_planner to finish",
     schema(
       { id: idSchema, timeoutSeconds: { type: "integer", ...waitLimits } },
       ["id"],
@@ -152,6 +155,8 @@ function isTool(value: unknown): value is Tool {
 }
 
 function readExecution(store: OrchestratorStore, id: string) {
+  const pending = store.pendingGoalDecompositionExecution(id);
+  if (pending) return pending;
   const execution = store.getExecution(id);
   if (!execution) return null;
   const { status, result, ref, goalRef, taskRef } = execution;
@@ -265,6 +270,7 @@ function prepareTool(
           ref: goal.ref,
           title: goal.content.title,
           status: goal.status,
+          decomposition: store.goalDecomposition(goal.id),
           turn: operatorGoalTurn(store, goal, facts.get(goal.id)!),
         }));
       };
@@ -275,6 +281,7 @@ function prepareTool(
         return (
           goal && {
             ...goal,
+            decomposition: store.goalDecomposition(goal.id),
             turn: operatorGoalTurn(store, goal),
             tasks: store.listTasks(goal.id).map((task) => {
               const usage = store.taskUsage(task.id);

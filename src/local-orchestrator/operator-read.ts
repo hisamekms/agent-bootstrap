@@ -804,6 +804,7 @@ function goalSummary(
     title: content.title,
     status,
     createdAt,
+    decomposition: store.goalDecomposition(id),
     turn: operatorGoalTurn(store, goal, facts),
     publish: goalPublishView(store, goal),
     progress,

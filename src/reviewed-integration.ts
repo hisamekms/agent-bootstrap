@@ -272,7 +272,6 @@ type Plan = {
   readonly onWorkerStderr?: TrustedHostRunOptions["onWorkerStderr"];
   readonly workerReport?: () => Uint8Array | undefined;
   readonly reviewerHostServices?: readonly HostService[];
-  readonly reviewerInput?: (pin: PinnedCandidate) => Promise<SandboxFile>;
   /** Maps the Reviewer's raw stdout to the review JSON, for harnesses that
    * wrap their answer (for example a CLI result object). Verification output
    * is never transformed. */
@@ -681,7 +680,6 @@ export class ReviewedIntegration {
       ...(plan.workerReport && { workerReport: plan.workerReport }),
       ...(plan.scanCandidate ? { scanCandidate: plan.scanCandidate } : {}),
       reviewerSandbox: roleSandbox(plan.reviewerSandbox),
-      ...(plan.reviewerInput && { reviewerInput: plan.reviewerInput }),
       ...(plan.workerHostServices
         ? {
             workerHostServices: plan.workerHostServices.map((service) => ({
@@ -791,8 +789,6 @@ export class ReviewedIntegration {
         path: "candidate.message",
         bytes: await this.candidateMessage(pin),
       });
-    if (this.#plan.reviewerInput)
-      files.push(await this.#plan.reviewerInput(pin));
     if (id && this.#plan.packageDiff) {
       const { added, removed, changed } = await this.#plan.packageDiff(
         pin,

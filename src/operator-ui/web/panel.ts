@@ -5053,7 +5053,10 @@ export function createHostPanel(
   const openedGoalGroups = new Set<string>();
   const selectedGoalTabs = new Map<string, GoalTab>();
   const draftedPlans = new Set<string>();
-  const tracks = new Map<string, { ref: string; title: string }>();
+  const tracks = new Map<
+    string,
+    { ref: string; title: string; goal?: GoalSummary }
+  >();
   const problemReceipts = new Map<
     string,
     { problem: Problem; receipt: "retried" | "cancelled" }
@@ -5095,12 +5098,54 @@ export function createHostPanel(
     );
   }
 
+  function decompositionControls(goal: GoalDetail) {
+    if (goal.status !== "active") return [];
+    const { decomposition } = goal;
+    if (decomposition?.retryable) {
+      const status = textElement(
+        "span",
+        decomposition.blockedReason
+          ? "Planner を待ち行列に追加できませんでした。"
+          : decomposition.status === "timed-out"
+            ? "Planner の実行が時間切れになりました。"
+            : "Planner の実行を完了できませんでした。",
+        "muted",
+      );
+      status.setAttribute("role", "status");
+      const retry = action(
+        "Task 分割を再試行",
+        `retry-decomposition:${goal.id}`,
+        () => {
+          if (!channel || retry.disabled) return;
+          retry.disabled = true;
+          void channel
+            .request("goal.retryDecomposition", { id: goal.id })
+            .then(() => refresh(false))
+            .catch(() => {
+              status.textContent = "再試行を受け付けられませんでした。";
+              retry.disabled = false;
+            });
+        },
+      );
+      retry.disabled = !channel;
+      return [group("div", "rowline", status, retry)];
+    }
+    if (
+      decomposition &&
+      !decomposition.executionId &&
+      !decomposition.blockedReason
+    )
+      return [textElement("p", "Planner の開始を待っています。", "muted")];
+    return goal.turn.reason.kind === "not-planned"
+      ? [planButton(goal.ref, goal.title)]
+      : [];
+  }
+
   function trackingData() {
     return [...tracks].map(([id, track]) => [
       id,
       track,
       draftedPlans.has(track.ref),
-      goals.find(({ ref }) => ref === track.ref),
       activity.running.find(
         (run) => run.goalRef === track.ref && run.actor === "Planner",
       ),
@@ -5113,14 +5158,14 @@ export function createHostPanel(
   function trackingCard(id: string, inList: boolean) {
     const track = tracks.get(id);
     if (!track) return;
-    const { ref, title } = track;
-    const goal = goals.find((entry) => entry.ref === ref);
+    const { ref, title, goal } = track;
     const planner = activity.running.find(
       (run) => run.goalRef === ref && run.actor === "Planner",
     );
     const queued = activity.queued.some(
       (run) => run.goalRef === ref && run.actor === "Planner",
     );
+    const decomposition = goal?.decomposition;
     const started = Boolean(
       planner ||
       queued ||
@@ -5131,7 +5176,11 @@ export function createHostPanel(
       ? runningLine(planner, () => selectRun(planner))
       : textElement(
           "span",
-          queued ? "順番待ち" : goal?.progress.total ? "Task を分けました" : "",
+          queued || (decomposition && !decomposition.executionId)
+            ? "順番待ち"
+            : goal?.progress.total
+              ? "Task を分けました"
+              : "",
           "muted",
         );
     const step = (label: string, note?: Node, complete = false) =>
@@ -5155,14 +5204,24 @@ export function createHostPanel(
           textElement("span", `${ref} を作りました`, "muted"),
           true,
         ),
-        step(
-          "Concierge に知らせる",
-          started ? undefined : planButton(ref, title),
-          started || draftedPlans.has(ref),
-        ),
+        ...(!decomposition && goal
+          ? [
+              step(
+                "Concierge に知らせる",
+                started ? undefined : planButton(ref, title),
+                started || draftedPlans.has(ref),
+              ),
+            ]
+          : []),
         step(
           "Planner が Task を分ける",
-          plannerStatus,
+          decomposition?.retryable
+            ? textElement(
+                "span",
+                "Task 分割を完了できませんでした。Goal の概要から再試行できます。",
+                "muted",
+              )
+            : plannerStatus,
           Boolean(goal?.progress.total),
         ),
         step(
@@ -5837,8 +5896,10 @@ export function createHostPanel(
         if (environmentResult.status === "fulfilled")
           environment = environmentResult.value;
         const pending = workplaceDecisions(items);
-        for (const [id, { ref }] of tracks) {
-          const goal = goals.find((entry) => entry.ref === ref);
+        for (const [id, track] of tracks) {
+          const { ref } = track;
+          const goal = goals.find((entry) => entry.ref === ref) ?? track.goal;
+          if (goal) track.goal = goal;
           if (
             pending.some(
               ({ subject }) =>
@@ -6041,9 +6102,7 @@ export function createHostPanel(
                     ...running.map((row) =>
                       runningLine(row, () => selectRun(row), detail.ref),
                     ),
-                    ...(detail.turn.reason.kind === "not-planned"
-                      ? [planButton(detail.ref, detail.title)]
-                      : []),
+                    ...decompositionControls(detail),
                   ),
                 ],
                 inbox

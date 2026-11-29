@@ -106,6 +106,7 @@ function goal(
     status,
     turn,
     createdAt: minutesAgo(58),
+    decomposition: null,
     progress: progress([]),
     estimate: estimate(null),
     description: `${title}。既存の領収書データとの互換性を保つ。`,
@@ -1504,6 +1505,7 @@ export function createPreviewMethods(
             title,
             status,
             createdAt,
+            decomposition,
             turn,
             publish,
             progress,
@@ -1514,12 +1516,16 @@ export function createPreviewMethods(
             title,
             status,
             createdAt,
+            decomposition,
             turn,
             publish,
             progress,
             estimate,
           }),
         ),
+    "goal.retryDecomposition": () => {
+      throw new PreviewError("invalid-transition");
+    },
     "activity.get": activity,
     "activity.subscribe": () => ({ subscribed: true }),
     "task.retry": ({ id, expectedRetries }) => {

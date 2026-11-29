@@ -2,12 +2,6 @@
 export type Role = "Coordinator" | "Planner" | "Worker" | "Reviewer";
 export type DelegateRole = Exclude<Role, "Coordinator">;
 
-export const REVIEW_TEST_HINT_PATH = "candidate.tests.json";
-export const REVIEW_TEST_HINT_BYTES = 2048;
-
-export const REVIEW_TEST_WEAKENING_INSTRUCTIONS =
-  "Use candidate.tests.json, when present, as a partial path hint. Check every modified or deleted pre-existing test in the diff, including deleted files or cases, added skip/only/todo, raised timeouts, loosened expected values, limits or tolerances, removed or weakened assertions, and fixture changes that avoid a failure. Also check for weakening through test-runner configuration, test scripts such as package.json's test script, runner timeouts such as those in bunfig.toml, include/exclude/ignore patterns, coverage thresholds, CI test steps, and snapshot updates. A test moved unchanged to another path is not a weakening. For each weakening, decide whether the Task's stated goal requires it. If the goal does not clearly require it, return revise with notes naming the affected test or setting and explaining the weakening.";
-
 /** Opaque host-managed artifact identity, not an instruction or an executable path. */
 export interface ArtifactRef {
   readonly id: string;
