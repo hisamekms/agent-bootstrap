@@ -117,6 +117,10 @@ function goal(
     baseCommit,
     branch,
     policyOverrides: { "task-registration": "inherit", integration: "inherit" },
+    effectivePolicies: {
+      "task-registration": { policy: "human", source: "default" },
+      integration: { policy: "human", source: "default" },
+    },
     publish: {
       branch: remoteGoalBranch({ id, ref }),
       enabled: true,
@@ -1915,7 +1919,19 @@ export function createPreviewMethods(
       return { state: "running", key: environmentKey };
     },
     "concierge.draft": ({ text }) => ({ characters: Array.from(text).length }),
-    "goal.get": ({ id }) => find(listGoals(), id),
+    "goal.get": ({ id }) => {
+      const entry = find(listGoals(), id);
+      for (const gate of ["task-registration", "integration"] as const)
+        entry.effectivePolicies[gate] = resolveDelegation(gate, {
+          goal: entry.policyOverrides[gate],
+          rules: [],
+          fallback: {
+            policy: policy.defaults[gate] ?? "human",
+            source: "default",
+          },
+        });
+      return entry;
+    },
     "task.list": ({ goalId }) => find(listGoals(), goalId).tasks,
     "task.get": ({ id }) => {
       const entry = find(tasks, id);

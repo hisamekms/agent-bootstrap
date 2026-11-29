@@ -165,6 +165,25 @@ function segmented<T extends string>(
   return row;
 }
 
+function policySummary(effective: TaskDetail["effectiveIntegrationPolicy"]) {
+  const { policy, supersededProposal } = effective;
+  return [
+    textElement(
+      "p",
+      `適用中の判断者: ${policy === "human" ? "人" : "AI"} · ${settingLabel(effective)}`,
+    ),
+    ...(supersededProposal
+      ? [
+          textElement(
+            "p",
+            `${settingLabel(supersededProposal)}: ${supersededProposal.policy === "human" ? "人" : "AI"}（適用外）`,
+            "muted",
+          ),
+        ]
+      : []),
+  ];
+}
+
 export function goalDelegation(
   goal: GoalDetail,
   channel: WorkplaceChannel,
@@ -186,8 +205,15 @@ export function goalDelegation(
             }),
         );
       }),
+      ...policySummary(goal.effectivePolicies[gate]),
     );
   }
+  ui.controls.append(
+    textElement(
+      "p",
+      "Task ごとのルールや固定条件で判断者が変わる場合があります。",
+    ),
+  );
   return ui.section;
 }
 
@@ -211,13 +237,7 @@ export function taskDelegation(
       );
     }),
   );
-  const effective = task.effectiveIntegrationPolicy;
-  ui.controls.append(
-    textElement(
-      "p",
-      `適用中の判断者: ${effective.policy === "human" ? "人" : "AI"} · ${settingLabel(effective)}`,
-    ),
-  );
+  ui.controls.append(...policySummary(task.effectiveIntegrationPolicy));
   if (["registered", "running", "review"].includes(task.stage))
     ui.controls.append(
       textElement(

@@ -250,6 +250,19 @@ auto-registration applies until the operator configures the Task-registration
 default, enables a Task-registration rule, or overrides registration on the
 Goal. Other Task constraints still apply.
 
+When the host delegates a gate, the approval Reviewer sees the gate's
+effective policy and its source in `proposal.json`, along with any
+restriction on allowed decisions. Goal and Task inputs omit the
+model-written policy fields. When a Goal or Task proposal asks to
+delegate more gates to AI, `proposal.json` lists them in
+`requestedLoosening`. These gates are requested, not effective. The
+Reviewer may reject an unjustified request, but only a human can approve
+it. The effective policy is informational. The Reviewer evaluates the
+proposal's acceptance criteria, scope, risks and test evidence. The host
+determines who can answer. Codex inlines the complete approval inputs up
+to 64 KiB total. With larger inputs the approval run fails without a
+Reviewer verdict and the proposal stays pending for a human.
+
 Integration requires passing verification and review for a Reviewer answer.
 Changes to symbolic links and Concierge proposals require an operator
 answer. Pending integration proposals from older databases also need an

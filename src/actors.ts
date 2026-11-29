@@ -80,6 +80,7 @@ export interface RoleHarness {
   >;
   command(task: {
     readonly role: "Planner" | "Worker" | "Reviewer";
+    readonly mode?: "approval";
     readonly prompt: string;
     readonly timeoutMs: number;
     readonly environment?: boolean;

@@ -1180,7 +1180,10 @@ test("Reviewer sees only digest-bound approval files and registers an approved t
   const { store } = state;
   const goalId = registerGoal(store);
   store.setProjectDefaults({ "task-registration": "agent" }, operator);
-  const proposal = store.proposeTask({ ...task, goalId }, plannerOrigin);
+  const proposal = store.proposeTask(
+    { ...task, goalId, policies: { "task-registration": "human" } },
+    plannerOrigin,
+  );
   const work = runner(store, {
     context: async () => {
       throw new Error("Approval cannot read repo context");
@@ -1189,6 +1192,13 @@ test("Reviewer sees only digest-bound approval files and registers an approved t
     runReviewer: async (plan, id) => {
       assert.equal(store.getExecution(id)?.status, "running");
       assert.equal(plan.command.timeoutMs, 3456);
+      assert.ok(
+        plan.command.argv.some((arg) =>
+          arg.includes(
+            "The effectivePolicy field is informational. Do not approve or reject based on who answers.",
+          ),
+        ),
+      );
       assert.deepEqual(
         plan.sandbox.readOnlyFiles?.map((file) => file.path),
         ["proposal.json", "goal.json"],
@@ -1199,7 +1209,7 @@ test("Reviewer sees only digest-bound approval files and registers an approved t
         content: { ...task, goalId },
         digest: proposal.digest,
         gate: "task-registration",
-        policy: "agent",
+        effectivePolicy: { policy: "agent", source: "default" },
       });
       assert.deepEqual(
         JSON.parse(file(plan, "goal.json")),
@@ -1585,10 +1595,15 @@ test("the scheduler records only rejection when approval would widen model deleg
     autoApproveRegistrations: true,
     runReviewer: async (plan, id) => {
       const proposal = JSON.parse(file(plan, "proposal.json"));
+      assert.equal(Object.hasOwn(proposal.content, "policies"), false);
       reviews++;
       assert.deepEqual(
         proposal.allowedDecisions,
         nowDelegable ? undefined : ["reject"],
+      );
+      assert.deepEqual(
+        proposal.requestedLoosening,
+        nowDelegable ? undefined : ["integration"],
       );
       return response(id, {
         decision: proposal.id === rejected.id ? "reject" : "approve",

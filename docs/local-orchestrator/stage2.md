@@ -107,7 +107,7 @@ counts.
 A passing review creates one `integration` proposal and atomically sets
 the Task to `awaiting-integration`. The proposal binds the branch, base,
 candidate, diff digest, changed paths, symlink paths and review. The
-effective policy comes from the Task, then Goal, then project defaults.
+effective policy follows the [host's delegation order](running.md#choose-what-the-reviewer-can-decide).
 A proposal with symlink changes requires a human answer, as does a
 legacy proposal without recorded symlink evidence. The operator CLI
 shows the pinned candidate's diff stat using the empty Git attribute
@@ -115,7 +115,9 @@ tree. Use `--target` to identify the launcher’s target when specifying
 a custom `--db`.
 
 For an eligible agent gate, the host gives the pinned diff to a dedicated
-Reviewer in `approval` mode. A failed or timed-out approval allows one
+Reviewer in `approval` mode. The approval inputs include the host-resolved
+policy and its source for the gate and omit model-written policy fields
+from Goal and Task content. A failed or timed-out approval allows one
 new request. An interrupted approval leaves the proposal pending for a
 human. Approval keeps the Task in `awaiting-integration`. Rejection
 fails it.

@@ -2,6 +2,10 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { createPreviewMethods } from "../spike/operator-ui/preview-fixtures.ts";
 import { goalPublishConfirmation } from "../src/publish/protocol.ts";
+import {
+  goalDelegation,
+  taskDelegation,
+} from "../src/operator-ui/web/delegation-panel.ts";
 import { disclosure, restoreFocus } from "../src/operator-ui/web/dom.ts";
 import {
   createHostPanel,
@@ -1634,10 +1638,10 @@ test("decision cards load key facts for each kind and show only present exceptio
   assert.match(card("task").visibleText, /範囲外 1/);
   const summaries = card("task").querySelectorAll(".warning-summary");
   assert.equal(summaries[0]?.title, "範囲外のパス\nextra/example.md");
-  assert.match(card("task").visibleText, /委任を拡大/);
+  assert.match(card("task").visibleText, /委任拡大の提案/);
   assert.match(
     summaries[1]!.title,
-    /承認すると、この先の判断を AI に任せる設定が入ります（統合）。/,
+    /提案では、この先の判断を AI に任せるよう求めています（統合）。実際の判断者はホストが適用する設定で決まります。/,
   );
   assert.doesNotMatch(
     card("task").visibleText,
@@ -1646,7 +1650,7 @@ test("decision cards load key facts for each kind and show only present exceptio
   click("detail:goal-registration:task");
   assert.match(
     card("task").visibleText,
-    /範囲外のパスextra\/example\.md.*承認すると/,
+    /範囲外のパスextra\/example\.md.*提案では/,
   );
   assert.doesNotMatch(card("task").visibleText, /人の判断が必要/);
   const taskConditions = card("task").querySelector(".execution-conditions")!;
@@ -3408,6 +3412,10 @@ function fixtureGoal(id: string, ref: string): GoalDetail {
     baseCommit: null,
     branch: "lo/goal-preview",
     policyOverrides: { "task-registration": "inherit", integration: "human" },
+    effectivePolicies: {
+      "task-registration": { policy: "human", source: "default" },
+      integration: { policy: "human", source: "operator-goal" },
+    },
     publish: {
       enabled: false,
       state: "disabled",
@@ -3424,6 +3432,39 @@ function fixtureGoal(id: string, ref: string): GoalDetail {
     exportBlockReason: null,
   };
 }
+
+test("Goal and Task delegation label a superseded proposal beside the effective policy", (t) => {
+  decisionDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const goal = methods["goal.get"]({ id: "G1" });
+  const task = methods["task.get"]({ id: goal.tasks[0]!.id });
+  const effective = {
+    policy: "agent",
+    source: "default",
+    supersededProposal: { source: "goal", policy: "human" },
+  } as const;
+  goal.effectivePolicies.integration = effective;
+  task.effectiveIntegrationPolicy = effective;
+  const channel = {
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as WorkplaceChannel;
+  for (const panel of [
+    goalDelegation(goal, channel, () => {}),
+    taskDelegation(task, channel, () => {}),
+  ]) {
+    const { visibleText } = panel as unknown as TestElement;
+    assert.match(visibleText, /適用中の判断者: AI · 全体の既定値/);
+    assert.match(visibleText, /Goal 提案のポリシー: 人（適用外）/);
+  }
+});
 
 function goalChannel(goals: GoalDetail[]): WorkplaceChannel {
   const rows = goals.flatMap((goal): PanelInboxItem[] => {
