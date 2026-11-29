@@ -175,8 +175,9 @@ terminal is in a drawer on the right. **Concierge をたたむ** collapses it to
 a rail, and **Concierge を開く** expands it. Your choice is saved in the
 browser. On narrow screens, the open drawer overlays the work area.
 
-Open **いま** to see running work, queue refs and decisions you can answer
-in place. **Goal** groups work by whose turn it is. **あなたの番** lists
+Open **いま** to see running work, queued work, and items that need your
+attention. Each card opens the relevant Task, Goal, decision, or problem.
+**Goal** groups work by whose turn it is. **あなたの番** lists
 decisions and Goals that need your help, including
 failed Tasks, closed PRs, publication failures, and Goals that need a plan.
 **止まっている** lists Goals waiting for an outside change, such as a GitHub
@@ -226,13 +227,14 @@ head. If the Goal changes, review the updated Goal before confirming again.
 drawer button. It collapses an open overlay when returning to the work area
 on narrow screens. `F` toggles the host-only fullscreen view from the work area.
 `Esc` closes the activity popover first.
-Open **いま** for environment status, including the key, lock and size.
+Open **Settings > Workplace** for environment status, including the key, lock
+and size. The **いま** pill's label includes **環境を準備中** during a build.
 For a missing or stale environment, **環境を作る** previews the network
 destinations and builds in the background after confirmation.
 
 Closing the browser leaves the session running. Choose **Workplace を終える**
-in **いま** to end it. The confirmation shows the number of running Tasks
-when any are active. The page reports when the session has ended.
+in **Settings > Workplace** to end it. The confirmation shows the number of
+running Tasks when any are active. The page reports when the session has ended.
 Ctrl-C (SIGINT), SIGTERM, and SIGHUP request the same cleanup and return
 exit statuses 130, 143, and 129 respectively. The launcher stops the
 Concierge VM, releases its volume leases, closes its session, and flushes
@@ -578,8 +580,8 @@ target's private repository.
 In Workplace, open the Task and expand **Task の詳細** to see recent
 execution result codes, guidance for known failures, and the environment
 key and cache/build status when available. Use **やり直す** in **問題**
-to confirm a retry. For `env-missing`, check the environment in **いま**
-and build it before retrying.
+to confirm a retry. For `env-missing`, check the environment in
+**Settings > Workplace** and build it before retrying.
 
 Executor failure reason labels rely in part on guest-controlled signals,
 including exit statuses and result envelopes. The labels are advisory only.

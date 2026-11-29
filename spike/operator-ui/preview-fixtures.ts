@@ -1351,6 +1351,10 @@ export function createPreviewMethods(
       )
         return [];
       const reviewing = entry.stage === "review";
+      const queuedAt =
+        entry.status === "registered"
+          ? entry.events.find(({ kind }) => kind === "task.registered")?.at
+          : undefined;
       return [
         {
           id: `activity-${entry.id}`,
@@ -1364,6 +1368,8 @@ export function createPreviewMethods(
           taskRef: entry.ref,
           taskTitle: entry.title,
           startedAt: entry.status === "running" ? minutesAgo(3) : null,
+          ...(queuedAt && { queuedAt }),
+          ...(entry.waitingFor && { waitingFor: entry.waitingFor }),
         },
       ];
     });

@@ -193,6 +193,9 @@ test("mixed aliases for a dependency are rejected without quarantining the write
     goalRef: "G1",
     taskRef: "G1-2",
   });
+  const queued = store.activityRows().find(({ taskRef }) => taskRef === "G1-2");
+  assert.deepEqual(queued?.waitingFor, ["G1-1"]);
+  assert.equal(queued?.queuedAt, store.getTask(receipt.taskId)?.createdAt);
 });
 
 test("automatic decomposition gives the operator a turn when retry is available", async () => {
@@ -384,6 +387,10 @@ test("activity lists parallel executions and waiting tasks, and derives goal tur
     mode: "task",
     requestedBy: host,
   }).id;
+  const enqueued = store.activityRows().find(({ id }) => id === work);
+  assert.ok(
+    enqueued?.queuedAt && Number.isFinite(Date.parse(enqueued.queuedAt)),
+  );
   store.startExecution(work);
   assert.deepEqual(turn(), {
     owner: "ai",

@@ -1132,7 +1132,7 @@ export function createInboxPanel(
       batch?: boolean;
       goalRef?: string;
       flat?: boolean;
-      surface?: "decisions" | "popover" | "list" | "goal";
+      surface?: "decisions" | "list" | "goal";
       goalTitle?: string;
     } = {},
   ) {
@@ -2277,6 +2277,13 @@ function taskFlow(
   );
 }
 
+function runningState(run: ActivityRow) {
+  if (run.resolvingDependencies) return "依存を解決中";
+  if (run.preparingEnvironment) return "環境を準備中";
+  if (run.mode === "task-decomposition") return "Task に分けています";
+  return "実行中";
+}
+
 function runningLine(run: ActivityRow, open: () => void, local?: string) {
   const elapsed = textElement("span", "", "meta elapsed");
   elapsed.dataset.startedAt = run.startedAt ?? "";
@@ -2289,11 +2296,9 @@ function runningLine(run: ActivityRow, open: () => void, local?: string) {
     modelTitle("span", run.taskTitle ?? run.goalTitle ?? run.actor, "grow"),
     textElement(
       "span",
-      run.resolvingDependencies
-        ? "依存を解決中"
-        : run.preparingEnvironment
-          ? "環境を準備中"
-          : run.actor,
+      run.preparingEnvironment || run.resolvingDependencies
+        ? runningState(run)
+        : run.actor,
       "meta",
     ),
     elapsed,
@@ -2309,6 +2314,144 @@ function elapsedLabel(startedAt: string | null) {
   return Number.isFinite(started)
     ? formatDuration(Math.max(0, Date.now() - started))
     : "—";
+}
+
+function nowCard(
+  key: string,
+  ref: string | null | undefined,
+  state: string,
+  who: string,
+  since: string | null | undefined,
+  open: () => void,
+) {
+  const card = action("", key, open, "now-card");
+  const label = [ref, state, who].filter(Boolean).join(" ");
+  card.append(
+    textElement("span", ref ?? "—", "ref"),
+    textElement("span", state),
+  );
+  const timeCell = textElement("span", "", "meta now-card-time");
+  if (since && Number.isFinite(Date.parse(since))) {
+    const time = elapsedLabel(since);
+    timeCell.className += " elapsed";
+    timeCell.textContent = time;
+    timeCell.dataset.startedAt = since;
+    timeCell.dataset.labelPrefix = label;
+    card.setAttribute("aria-label", `${label} ${time}`);
+  } else card.setAttribute("aria-label", label);
+  card.append(timeCell, textElement("span", who, "meta now-card-who"));
+  return card;
+}
+
+function nowSection(
+  glyph: Parameters<typeof icon>[0],
+  title: string,
+  color: "ai" | "neutral" | "attention",
+  count: number,
+  cards: HTMLElement[],
+) {
+  return group(
+    "section",
+    `now-section ${color}`,
+    group(
+      "h3",
+      "section-title",
+      icon(glyph),
+      textElement("span", title),
+      textElement("span", String(count), "now-count"),
+    ),
+    ...(cards.length ? cards : [textElement("p", "いまはありません", "meta")]),
+  );
+}
+
+function nowDecisionState(item: PanelInboxItem): [string, string] {
+  switch (item.kind) {
+    case "pr-merge":
+      return ["PR のマージを判断", "公開"];
+    case "host-check":
+      return ["ホスト検査の実行を判断", "ホスト検査"];
+    case "goal-registration":
+    case "task-registration":
+    case "integration":
+      return [`${gateLabels[item.kind]}を判断`, "判断"];
+    default:
+      return ["内容を確認して判断", "判断"];
+  }
+}
+
+function nowGoalState(
+  goal: GoalSummary,
+  decisions: PanelInboxItem[],
+  problems: Problem[][],
+): [state: string, who: string, since?: string | null | undefined] {
+  const next = goal.nextAction;
+  const reason = goal.turn.reason;
+  switch (next?.kind) {
+    case "host-check":
+      return [
+        "ホスト検査の実行を判断",
+        "ホスト検査",
+        decisions.find(({ subject }) => subject.proposalId === next.proposal.id)
+          ?.at,
+      ];
+    case "pr-review":
+      return ["PR の変更内容を確認", "公開"];
+    case "pr-closed":
+      return [`PR #${next.prNumber} がクローズされました`, "公開"];
+    case "publish-failed":
+      return [publishFailures[next.code][0], "公開"];
+    case "merged":
+      return [
+        reason.kind === "merged"
+          ? `PR #${reason.prNumber} のマージ内容を確認`
+          : "PR のマージ内容を確認",
+        "公開",
+      ];
+    case "not-planned":
+      return [emptyDecompositionAction, "Task 分割"];
+    case "idle":
+      return ["停止中の Task を確認", "Task"];
+  }
+  const failedTask =
+    next?.kind === "failed"
+      ? next.taskRef
+      : reason.kind === "failed"
+        ? reason.taskRef
+        : undefined;
+  if (failedTask) {
+    const failure = problems
+      .find(([problem]) => problem?.taskRef === failedTask)
+      ?.find((problem) => "code" in problem);
+    return [`${failedTask} の失敗を確認`, "問題", failure?.at];
+  }
+  const kind = next?.kind ?? reason.kind;
+  if (kind === "empty-decomposition" || kind === "retry-decomposition")
+    return [
+      kind === "retry-decomposition"
+        ? "Task 分割を再試行"
+        : emptyDecompositionAction,
+      "Task 分割",
+    ];
+  const count =
+    next?.kind === "approvals"
+      ? next.count
+      : reason.kind === "approvals"
+        ? reason.count
+        : decisions.length;
+  const first = decisions[0];
+  const since = decisions.find(({ at }) => at)?.at;
+  if (
+    first &&
+    count === decisions.length &&
+    decisions.every(({ kind }) => kind === first.kind)
+  ) {
+    if (first.kind === "task-registration")
+      return [`Task 登録を ${count} 件`, "判断", since];
+    if (count === 1) return [...nowDecisionState(first), since];
+  }
+  return count
+    ? [`判断待ち ${count} 件`, "判断", since]
+    : [turnReason(goal).replace(/[·・]/g, " ").replace(/ {2,}/g, " "), "判断"];
 }
 
 const goalTabs = [
@@ -5328,6 +5471,7 @@ const settingsSections = {
   delegation: "delegation",
   display: "display-settings",
   connection: "connection-settings",
+  workplace: "workplace-settings",
 } as const;
 type SettingsSection = keyof typeof settingsSections;
 
@@ -5341,6 +5485,7 @@ export function createHostPanel(
   let settingsTrigger: HTMLElement | undefined;
   let previousView = "";
   let previousPolicy = "";
+  let previousWorkplace = "";
   let previousHistory = "";
   let pendingFocus: string | undefined;
   let focusGoalSwitcher = false;
@@ -5359,9 +5504,7 @@ export function createHostPanel(
   let environment: Methods["environment.status"]["result"] | undefined;
   const nowButton = element("now-toggle");
   const nowPopover = element("now-popover");
-  const now = disclosure(nowButton, nowPopover, () =>
-    inbox?.cancelConfirmation(nowPopover),
-  );
+  const now = disclosure(nowButton, nowPopover);
   const inlineGoals = new Set<string>();
   const openedGoalGroups = new Set<string>();
   const selectedGoalTabs = new Map<string, GoalTab>();
@@ -5999,7 +6142,7 @@ export function createHostPanel(
     ]);
   }
 
-  function trackingCard(id: string, inList: boolean) {
+  function trackingCard(id: string) {
     const track = tracks.get(id);
     if (!track) return;
     const { ref, title, goal } = track;
@@ -6037,7 +6180,7 @@ export function createHostPanel(
         ...(note ? [note] : []),
       );
     const card = group(
-      inList ? "li" : "article",
+      "li",
       "card tracking-card",
       group("div", "card-top", chip("受け付けました", "ai"), ...refNodes(ref)),
       modelTitle("h3", title),
@@ -6084,13 +6227,11 @@ export function createHostPanel(
           `track-close:${id}`,
           () => {
             tracks.delete(id);
-            previousNow = "";
-            renderNow(workplaceDecisions(items));
             inbox?.render(
               workplaceDecisions(items),
               goalLink,
               goalTitle,
-              trackSlots(true),
+              trackSlots(),
               trackingData(),
             );
           },
@@ -6102,10 +6243,10 @@ export function createHostPanel(
     return card;
   }
 
-  function trackSlots(inList: boolean) {
+  function trackSlots() {
     return {
       anchors: tracks.size ? decisionOrder : [],
-      render: (id: string) => trackingCard(id, inList),
+      render: trackingCard,
     };
   }
 
@@ -6119,7 +6260,6 @@ export function createHostPanel(
   }
 
   function renderNow(pending: PanelInboxItem[]) {
-    const { human, ai, armed } = splitDecisions(pending);
     const preparing = environment?.build?.state === "running";
     const working = activity.running.length;
     const workLabel = `AI 作業中 ${working} 件`;
@@ -6146,143 +6286,117 @@ export function createHostPanel(
     nowButton.title = label;
     nowButton.dataset.running = String(working > 0);
     if (nowPopover.hidden) return;
-    const represented = new Set([
-      ...human.map(({ subject }) => subject.goalId),
-      ...problems.map(([problem]) => problem?.goalId),
-    ]);
+    const { human } = splitDecisions(pending);
     const attentionGoals = goals.filter(
-      (goal) => goalListGroup(goal) === "human" && !represented.has(goal.id),
+      (goal) => goalListGroup(goal) === "human",
     );
+    const humanGoalIds = new Set(attentionGoals.map(({ id }) => id));
+    const decisionsByGoal = new Map<string, PanelInboxItem[]>();
+    const standaloneDecisions = human.filter((item) => {
+      const { goalId } = item.subject;
+      if (!goalId || !humanGoalIds.has(goalId)) return true;
+      const decisions = decisionsByGoal.get(goalId);
+      if (decisions) decisions.push(item);
+      else decisionsByGoal.set(goalId, [item]);
+      return false;
+    });
+    const standaloneProblems = problems.filter(([problem]) => !problem?.goalId);
+    const attentionCards = attentionGoals.map((goal) => ({
+      id: goal.id,
+      ref: goal.ref,
+      status: nowGoalState(goal, decisionsByGoal.get(goal.id) ?? [], problems),
+    }));
     const snapshot = JSON.stringify([
       activity,
-      attentionGoals,
-      decisionSnapshot(pending),
-      trackingData(),
-      inbox?.revision,
-      pending.map(({ subject }) => goalTitle(subject.goalId)),
-      problems,
-      environment,
+      attentionCards,
+      standaloneDecisions,
+      standaloneProblems,
     ]);
-    if (
-      snapshot === previousNow ||
-      nowPopover.querySelector("[data-operator-confirming]")
-    )
-      return;
+    if (snapshot === previousNow) return;
     previousNow = snapshot;
-    const refs = [
-      ...new Set(
-        activity.queued.flatMap((row) => {
-          const ref = row.taskRef ?? row.goalRef;
-          return ref ? [row.actor === "Planner" ? `${ref}（計画）` : ref] : [];
-        }),
-      ),
-    ];
+
     restoreFocus(
       nowPopover,
-      () => {
-        unwatch(nowPopover);
+      () =>
         nowPopover.replaceChildren(
-          sectionTitle("AI が動いているもの"),
-          ...(activity.running.length
-            ? activity.running.map((row) =>
-                runningLine(row, () => selectRun(row)),
-              )
-            : [textElement("p", "AI は待機中", "meta")]),
-          textElement(
-            "p",
-            `順番待ち ${activity.queuedCount} 件${refs.length ? ` · ${refs.join("、")}` : ""}`,
-            "meta",
+          nowSection(
+            "robot",
+            "AI 作業中",
+            "ai",
+            working,
+            activity.running.map((row) =>
+              activityCard(row, runningState(row), row.startedAt),
+            ),
           ),
-          ...Array.from(tracks.keys(), (id) => trackingCard(id, false)).filter(
-            (card) => card !== undefined,
+          nowSection(
+            "hourglass",
+            "順番待ち",
+            "neutral",
+            activity.queuedCount,
+            activity.queued.map((row) => {
+              const dependencies = row.waitingFor?.filter(Boolean);
+              const state = dependencies?.length
+                ? `${dependencies.join("、")} の統合を待っています`
+                : "順番待ち";
+              return activityCard(row, state, row.queuedAt);
+            }),
           ),
-          ...(human.length && inbox
-            ? [
-                group(
-                  "section",
-                  "stack",
-                  sectionTitle(`あなたの番（${human.length} 件）`),
-                  ...human.map(nowDecision),
-                ),
-              ]
-            : []),
-          ...(attentionGoals.length
-            ? [
-                group(
-                  "section",
-                  "stack",
-                  sectionTitle("確認が必要な Goal"),
-                  ...attentionGoals.map((goal) =>
-                    group("div", "rowline", ...goalLink(goal.id, goal.ref)),
-                  ),
-                ),
-              ]
-            : []),
-          ...(ai.length && inbox
-            ? [aiSection(ai, "popover", inbox.openedSections, nowDecision)]
-            : []),
-          ...(armed.length && inbox
-            ? [
-                armedSection(
-                  armed,
-                  "popover",
-                  inbox.openedSections,
-                  nowDecision,
-                ),
-              ]
-            : []),
-          ...(problems.length
-            ? [
-                group(
-                  "section",
-                  "stack",
-                  sectionTitle(`問題（${problems.length} 件）`),
-                  ...problems.map(nowProblem),
-                ),
-              ]
-            : []),
-          ...(channel && environment
-            ? environmentControls(
-                channel,
-                environment,
-                () => void refresh(false),
-              )
-            : []),
-          ...(channel
-            ? [workplaceStopControls(channel, () => void refresh(false))]
-            : []),
-        );
-      },
+          nowSection("person", "あなたの番", "attention", activity.yourTurn, [
+            ...attentionCards.map(({ id, ref, status: [state, who, since] }) =>
+              nowCard(`now-goal:${id}`, ref, state, who, since, () =>
+                navigate({ tab: "goals", goalId: id }),
+              ),
+            ),
+            ...standaloneDecisions.map((item) => {
+              const { taskRef, goalRef, ref } = item.subject;
+              const [state, who] = nowDecisionState(item);
+              return nowCard(
+                `now-decision:${item.id}`,
+                taskRef ?? goalRef ?? ref,
+                state,
+                who,
+                item.at,
+                () => navigate({ tab: "decisions" }, item.id),
+              );
+            }),
+            ...standaloneProblems.map((rows, index) => {
+              const { taskId, executionId, ref, at } = rows[0]!;
+              return nowCard(
+                `now-problem:${taskId ?? executionId ?? index}`,
+                ref,
+                problemReason(rows).replace(/[·・]/g, " "),
+                "問題",
+                at,
+                () => navigate({ tab: "problems" }),
+              );
+            }),
+          ]),
+          action(
+            "判断待ちを開く",
+            "now-decisions",
+            () => navigate({ tab: "decisions" }),
+            "link now-footer",
+          ),
+        ),
       nowPopover,
     );
-    function nowProblem(rows: Problem[]) {
-      const { taskId, goalId, executionId, ref } = rows[0]!;
-      const title = rows.find((row) => row.title)?.title;
-      return group(
-        "div",
-        "now-problem",
-        ...refNodes(ref),
-        title
-          ? modelTitle("span", title, "grow")
-          : textElement("span", taskId ?? goalId ?? "実行", "grow"),
-        chip(problemReason(rows), "danger"),
-        ...rows
-          .filter((row) => "code" in row && row.code === "env-missing")
-          .map(({ detail }) => textElement("p", detail, "reason")),
-        action(
-          "問題を見る ›",
-          `now-problem:${taskId ?? executionId ?? goalId}`,
-          () => navigate({ tab: "problems" }),
-          "link",
-        ),
+
+    function activityCard(
+      row: ActivityRow,
+      state: string,
+      since?: string | null,
+    ) {
+      return nowCard(
+        `now-run:${row.id}`,
+        row.taskRef ?? row.goalRef,
+        state,
+        row.actor,
+        since,
+        () => {
+          if (row.goalId || row.taskId) selectRun(row);
+          else now.close();
+        },
       );
-    }
-    function nowDecision(item: PanelInboxItem) {
-      return inbox!.card(item, goalLink, {
-        flat: true,
-        surface: "popover",
-        goalTitle: goalTitle(item.subject.goalId) ?? "",
-      });
     }
   }
 
@@ -6290,8 +6404,7 @@ export function createHostPanel(
     now.toggle();
     previousNow = "";
     renderNow(workplaceDecisions(items));
-    // Refresh problems too, so the list matches the header count.
-    if (!nowPopover.hidden) void refresh();
+    if (!nowPopover.hidden) void refresh(false);
   });
 
   const marked = new Set<string>();
@@ -6415,6 +6528,10 @@ export function createHostPanel(
   ) {
     now.close(false);
     if (!settings && trigger instanceof HTMLElement) settingsTrigger = trigger;
+    if (section !== settings) {
+      leaveWorkplaceSettings();
+      if (section === "workplace") notice.textContent = "";
+    }
     settings = section;
     updateVisibility();
     element(`settings-${section}`).focus();
@@ -6427,6 +6544,7 @@ export function createHostPanel(
 
   function closeSettings() {
     if (!settings) return false;
+    leaveWorkplaceSettings();
     settings = undefined;
     updateVisibility();
     const target =
@@ -6438,12 +6556,17 @@ export function createHostPanel(
     void refresh(false);
     return true;
   }
+
+  function leaveWorkplaceSettings() {
+    if (settings !== "workplace") return;
+    // Discard previews, including any that are still loading.
+    element("workplace-controls").replaceChildren();
+    previousWorkplace = "";
+  }
+
   element("settings-toggle").addEventListener("click", () => {
     if (!closeSettings()) openSettings("delegation");
   });
-  element("connection").addEventListener("click", () =>
-    openSettings("connection"),
-  );
   element("settings-back").addEventListener("click", closeSettings);
   for (const key of Object.keys(settingsSections) as SettingsSection[])
     element(`settings-${key}`).addEventListener("click", () =>
@@ -6499,6 +6622,9 @@ export function createHostPanel(
 
   function navigate(next: View, decisionId?: string, fromGoalSwitcher = false) {
     now.close(false);
+    leaveWorkplaceSettings();
+    settings = undefined;
+    settingsTrigger = undefined;
     if (view.tab === "problems" && next.tab !== "problems")
       problemReceipts.clear();
     if (next.history) inbox?.cancelConfirmation(element("decisions"));
@@ -6756,6 +6882,7 @@ export function createHostPanel(
         const section = settings;
         const socket = channel.socket;
         const loadWork = !section;
+        const loadActivityCards = !nowPopover.hidden;
         const decisionTab = loadWork && current.tab === "decisions";
         const problemTab = loadWork && current.tab === "problems";
         const goalTab = loadWork && current.tab === "goals";
@@ -6771,13 +6898,14 @@ export function createHostPanel(
           environmentResult,
           projectStatus,
         ] = await Promise.allSettled([
-          refreshBadges || loadWork
+          refreshBadges || loadWork || loadActivityCards
             ? channel.request("inbox.list", {})
             : undefined,
-          refreshBadges || loadWork
+          refreshBadges || loadWork || loadActivityCards
             ? channel.request("problem.list", {})
             : undefined,
           refreshBadges ||
+          loadActivityCards ||
           current.hostCheck ||
           (goalTab && !current.goalId && !current.taskId)
             ? channel.request("goal.list", {})
@@ -6842,7 +6970,7 @@ export function createHostPanel(
             pending,
             goalLink,
             goalTitle,
-            trackSlots(true),
+            trackSlots(),
             trackingData(),
           );
         const { human, ai } = splitDecisions(pending);
@@ -6881,6 +7009,7 @@ export function createHostPanel(
           notice.textContent = "作業の状況を一部更新できませんでした。";
         else if (!section || section === "delegation")
           notice.textContent = prMessage;
+        else if (section === "workplace") notice.textContent = "";
 
         if (section === "delegation") {
           const panel = element("delegation");
@@ -6903,6 +7032,32 @@ export function createHostPanel(
             }
           } else if (!previousPolicy)
             panel.replaceChildren(empty("設定を取得できませんでした。"));
+          continue;
+        }
+        if (section === "workplace") {
+          const controls = element("workplace-controls");
+          const snapshot = JSON.stringify(environment ?? null);
+          if (
+            snapshot !== previousWorkplace &&
+            !controls.querySelector("[data-operator-confirming]")
+          ) {
+            previousWorkplace = snapshot;
+            restoreFocus(
+              controls,
+              () =>
+                controls.replaceChildren(
+                  ...(environment
+                    ? environmentControls(
+                        channel,
+                        environment,
+                        () => void refresh(false),
+                      )
+                    : []),
+                  workplaceStopControls(channel, () => void refresh(false)),
+                ),
+              element("settings-workplace"),
+            );
+          }
           continue;
         }
         if (section === "connection") {
@@ -7197,8 +7352,19 @@ export function createHostPanel(
   if (channel) {
     window.setInterval(() => {
       void refresh(++poll % 4 === 0);
-      for (const elapsed of document.querySelectorAll<HTMLElement>(".elapsed"))
-        elapsed.textContent = elapsedLabel(elapsed.dataset.startedAt ?? null);
+      for (const elapsed of document.querySelectorAll<HTMLElement>(
+        ".elapsed",
+      )) {
+        const time = elapsedLabel(elapsed.dataset.startedAt ?? null);
+        if (time === elapsed.textContent) continue;
+        elapsed.textContent = time;
+        const prefix = elapsed.dataset.labelPrefix;
+        if (prefix)
+          elapsed.parentElement?.setAttribute(
+            "aria-label",
+            `${prefix} ${time}`,
+          );
+      }
     }, 5000);
     document.addEventListener("visibilitychange", () => void refresh());
   }
