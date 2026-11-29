@@ -207,12 +207,14 @@ destinations and builds in the background after confirmation.
 
 Closing the browser leaves the session running. Choose **Workplace を終える**
 in **いま** to end it. The confirmation shows the number of running Tasks
-when any are active. The page reports when the session has ended. Ctrl-C
-and SIGTERM initiate the same cleanup from the host. If shutdown hangs, press
-Ctrl-C again to exit at once without cleanup, then run
-`agent-bootstrap doctor`. A third Ctrl-C kills the launcher. The launcher
-also stops when the workplace command ends for any reason, including
-SIGKILL.
+when any are active. The page reports when the session has ended.
+Ctrl-C (SIGINT), SIGTERM, and SIGHUP request the same cleanup and return
+exit statuses 130, 143, and 129 respectively. The launcher stops the
+Concierge VM, releases its volume leases, closes its session, and flushes
+audit before exiting. Repeated signals leave cleanup running. If cleanup
+exceeds eight minutes or the launcher is killed, run `agent-bootstrap doctor`
+and follow its recovery instructions. The launcher also requests cleanup
+when its parent command exits and closes the lifeline.
 
 ## Choose what the Reviewer can decide
 

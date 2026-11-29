@@ -56,53 +56,76 @@ export async function runWorkplace<T>(
 
 type Listener = () => void;
 
-/** Stop control for a workplace launcher. The first SIGINT, SIGTERM or
- * SIGHUP aborts for an audited shutdown. A second one exits at once, for a
- * cleanup that hangs. When the parent's lifeline closes, the parent is gone
- * (even after SIGKILL), so the launcher stops as for SIGTERM. */
+export const workplaceSignalExitCodes = {
+  SIGINT: 130,
+  SIGTERM: 143,
+  SIGHUP: 129,
+} as const;
+export const workplaceSignals = Object.keys(workplaceSignalExitCodes) as Array<
+  keyof typeof workplaceSignalExitCodes
+>;
+
+// Allow the Concierge runner's six-minute drain plus VM removal and audit flush.
+const workplaceShutdownMs = 8 * 60_000;
+
+export function openWorkplaceLifeline() {
+  // IPC can be disconnected by either side. A pending filesystem read on
+  // a separate inherited descriptor can hold the launcher open until EOF.
+  return {
+    onClose(listener: Listener) {
+      if (process.connected) process.once("disconnect", listener);
+      else queueMicrotask(listener);
+    },
+    close() {
+      if (process.connected) process.disconnect();
+    },
+  };
+}
+
+/** Keep the first stop request and allow the normal shutdown to finish. */
 export function workplaceStop(
   signals: {
     on(event: NodeJS.Signals, listener: Listener): unknown;
     off(event: NodeJS.Signals, listener: Listener): unknown;
   },
-  forceExit: (code: number) => void,
+  onShutdownTimeout: (code: number) => void,
   lifeline?: {
-    once(event: "close", listener: Listener): unknown;
-    destroy(): void;
+    onClose(listener: Listener): void;
+    close(): void;
   },
+  shutdownMs = workplaceShutdownMs,
 ) {
   const controller = new AbortController();
   let exitCode: number | undefined;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
   let disposed = false;
   const stop = (code: number) => {
-    if (disposed) return;
-    if (exitCode !== undefined) {
-      forceExit(code);
-      return;
-    }
+    if (disposed || exitCode !== undefined) return;
     exitCode = code;
+    deadline = setTimeout(() => onShutdownTimeout(code || 1), shutdownMs);
     controller.abort();
   };
-  const interrupt = () => stop(130);
-  const terminate = () => stop(143);
-  signals.on("SIGINT", interrupt);
-  signals.on("SIGTERM", terminate);
-  signals.on("SIGHUP", terminate);
-  lifeline?.once("close", terminate);
+  const listeners = workplaceSignals.map((signal) => {
+    const listener = () => stop(workplaceSignalExitCodes[signal]);
+    signals.on(signal, listener);
+    return { signal, listener };
+  });
+  // A closed parent lifeline requests shutdown even if the CLI was killed.
+  lifeline?.onClose(() => stop(workplaceSignalExitCodes.SIGTERM));
   return {
     signal: controller.signal,
     stop() {
-      if (exitCode === undefined) stop(0);
+      stop(0);
     },
     get exitCode() {
       return exitCode;
     },
     dispose() {
       disposed = true;
-      signals.off("SIGINT", interrupt);
-      signals.off("SIGTERM", terminate);
-      signals.off("SIGHUP", terminate);
-      lifeline?.destroy();
+      clearTimeout(deadline);
+      for (const { signal, listener } of listeners)
+        signals.off(signal, listener);
+      lifeline?.close();
     },
   };
 }

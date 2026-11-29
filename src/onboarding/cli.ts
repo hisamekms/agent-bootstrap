@@ -48,7 +48,11 @@ import {
 import { VolumeError, Volume } from "../volumes/volume.ts";
 import { resolveTarget } from "../local-orchestrator/target.ts";
 import { parseConciergeArgs } from "../local-orchestrator/concierge.ts";
-import { parseWorkplaceArgs } from "../local-orchestrator/workplace.ts";
+import {
+  parseWorkplaceArgs,
+  workplaceSignalExitCodes,
+  workplaceSignals,
+} from "../local-orchestrator/workplace.ts";
 import {
   exitCodes,
   helpTopics,
@@ -97,39 +101,38 @@ function launchSession(
       ],
       {
         stdio: forwardSignals
-          ? ["inherit", "inherit", "inherit", "pipe"]
+          ? ["inherit", "inherit", "inherit", "ipc"]
           : json
             ? [0, 2, 2]
             : "inherit",
         // The launcher stops when this lifeline closes, so it cannot outlive
         // this CLI even after SIGKILL.
         ...(forwardSignals && {
-          env: { ...process.env, AGENT_BOOTSTRAP_LIFELINE_FD: "3" },
+          env: { ...process.env, AGENT_BOOTSTRAP_WORKPLACE_LIFELINE: "1" },
         }),
         // Route terminal signals through this CLI without interrupting the
         // launcher's backend cleanup subprocesses in the same process group.
         ...(forwardSignals ? { detached: true } : {}),
       },
     );
-    // The launcher stops cleanly on the first signal and exits at once on
-    // the second. A third one kills it, in case it no longer responds.
-    let forwarded = 0;
-    const forward = (signal: NodeJS.Signals) =>
-      child.kill(++forwarded > 2 ? "SIGKILL" : signal);
-    const interrupt = () => forward("SIGINT");
-    const terminate = () => forward("SIGTERM");
+    const listeners = workplaceSignals.map((signal) => ({
+      signal,
+      forward: () => child.kill(signal),
+    }));
     if (forwardSignals) {
-      process.on("SIGINT", interrupt);
-      process.on("SIGTERM", terminate);
-      process.on("SIGHUP", terminate);
+      for (const { signal, forward } of listeners) process.on(signal, forward);
     }
-    child.once("error", () => resolve(1));
+    const finish = (code: number) => {
+      for (const { signal, forward } of listeners) process.off(signal, forward);
+      resolve(code);
+    };
+    child.once("error", () => finish(1));
     child.once("close", (code, signal) => {
-      process.off("SIGINT", interrupt);
-      process.off("SIGTERM", terminate);
-      process.off("SIGHUP", terminate);
-      resolve(
-        code ?? (signal === "SIGINT" ? 130 : signal === "SIGTERM" ? 143 : 1),
+      finish(
+        code ??
+          (signal === "SIGHUP" || signal === "SIGTERM" || signal === "SIGINT"
+            ? workplaceSignalExitCodes[signal]
+            : 1),
       );
     });
   });
@@ -139,7 +142,7 @@ async function launch(root: string, args: string[], json: boolean) {
   return (await launchSession(root, ["--run", ...args], json)) === 0;
 }
 
-function launchWorkplace(root: string, args: string[]) {
+export function launchWorkplace(root: string, args: string[]) {
   return launchSession(root, ["workplace", ...args], false, true);
 }
 

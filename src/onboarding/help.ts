@@ -99,7 +99,7 @@ export const helpTopics = {
       "The launcher prints the session ID and audit database path. With --dev-bridge it also prints a private loopback URL.",
     next: "Open the printed URL when using the development bridge. Answer eligible gates in the host panel or use the operator CLI. Use 任せ方 to manage delegation.",
     human:
-      "Keep the URL private. Stop the workplace process to end the session.",
+      "Keep the URL private. End the session from Workplace or send SIGINT, SIGTERM, or SIGHUP to the Workplace process and wait for cleanup.",
   },
   goals: {
     purpose:

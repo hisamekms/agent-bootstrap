@@ -14,7 +14,6 @@ import { MsbHomeError, requireMsbHome } from "../../src/config/msb-home.ts";
 import { driftWarning } from "../../src/config/projects.ts";
 import { GitIntegrationError } from "../../src/git-integration.ts";
 import { execFile } from "node:child_process";
-import { createReadStream } from "node:fs";
 import { access, readFile, realpath } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { isAbsolute, join } from "node:path";
@@ -38,6 +37,7 @@ import {
   type ConciergeOptions,
 } from "../../src/local-orchestrator/concierge.ts";
 import {
+  openWorkplaceLifeline,
   parseWorkplaceArgs,
   runWorkplace,
   workplaceStop,
@@ -190,18 +190,16 @@ async function main(args: readonly string[]) {
     } catch {
       throw new Error("Run agent-bootstrap help workplace for usage.");
     }
-    const lifelineFd = process.env.AGENT_BOOTSTRAP_LIFELINE_FD;
-    delete process.env.AGENT_BOOTSTRAP_LIFELINE_FD;
+    const parentLifeline = process.env.AGENT_BOOTSTRAP_WORKPLACE_LIFELINE;
+    delete process.env.AGENT_BOOTSTRAP_WORKPLACE_LIFELINE;
     const lifeline =
-      lifelineFd === "3"
-        ? createReadStream("", { fd: 3 }).on("error", () => {})
-        : undefined;
-    lifeline?.resume();
+      parentLifeline === "1" ? openWorkplaceLifeline() : undefined;
     const stopControl = workplaceStop(
       process,
       (code) => {
-        process.stderr.write(
-          "Stopped without cleanup. Run agent-bootstrap doctor before the next launch.\n",
+        // console.error survives a closed terminal after SIGHUP.
+        console.error(
+          "Workplace shutdown timed out. Run agent-bootstrap doctor before the next launch.",
         );
         process.exit(code);
       },
@@ -225,8 +223,12 @@ async function main(args: readonly string[]) {
         throw new Error(conciergeFailure(stage, error));
     } finally {
       stopControl.dispose();
+      // A cleanup failure (exit 1) must not be hidden by a UI stop (0).
       if (stopControl.exitCode !== undefined)
-        process.exitCode = stopControl.exitCode;
+        process.exitCode =
+          stopControl.exitCode === 0
+            ? process.exitCode || 0
+            : stopControl.exitCode;
     }
     return;
   }
@@ -279,6 +281,7 @@ async function launchConcierge(
   const layers = loadConfig(process.env, configDirectory);
   setStage("resolve runtime home");
   const home = await requireMsbHome(process.env, layers.user);
+  workplace?.signal.throwIfAborted();
   const warning = driftWarning(target.project, layers.approved);
   if (warning) console.error(warning);
   setStage("prepare target state");
@@ -337,6 +340,7 @@ async function launchConcierge(
     });
   setStage("locate runtime");
   const binary = await microsandboxBinary();
+  workplace?.signal.throwIfAborted();
   setStage("load runtime profiles");
   const profileLock = parseProfileLock(
     await readFile(join(bootstrapRoot, PROFILE_LOCK_PATH), "utf8"),
@@ -387,6 +391,7 @@ async function launchConcierge(
     },
   };
   setStage("read Concierge credential");
+  workplace?.signal.throwIfAborted();
   let credential = provider
     ? await fromKeychain(effective.keychainService)
     : "";
@@ -625,7 +630,7 @@ async function launchConcierge(
         workplace.devBridge
           ? {
               loadAssets: loadWorkplaceAssets,
-              printUrl: (url) => process.stdout.write(`${url}\n`),
+              printUrl: (url) => console.log(url),
             }
           : undefined,
       );
@@ -693,6 +698,6 @@ if (import.meta.main) {
     console.error(
       error instanceof Error ? error.message : "Concierge launcher failed",
     );
-    process.exitCode = 1;
+    process.exitCode ||= 1;
   }
 }
