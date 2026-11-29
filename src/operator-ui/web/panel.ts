@@ -68,6 +68,11 @@ import {
 } from "./protocol.ts";
 
 import { icon, visual } from "./icons.ts";
+import {
+  parseModelMarkdown,
+  type MarkdownBlock,
+  type MarkdownInline,
+} from "./model-markdown.ts";
 
 const labels = {
   registered: "登録",
@@ -108,6 +113,15 @@ function statusGlyph(role: StatusRole) {
   const glyph = textElement("span", statusGlyphs[role], "status-glyph");
   glyph.setAttribute("aria-hidden", "true");
   return glyph;
+}
+
+function cautionMark(label: string) {
+  return group(
+    "span",
+    "meta caution",
+    statusGlyph("caution"),
+    document.createTextNode(` ${label}`),
+  );
 }
 
 function chip(label: string, role: StatusRole) {
@@ -202,6 +216,44 @@ function modelBox(label: string, lines: readonly string[]) {
       document.createTextNode(label),
     ),
     ...lines.map((line) => textElement("pre", line, "model-content")),
+  );
+}
+
+function markdownInline(content: MarkdownInline[]) {
+  return content.map(({ kind, text }) =>
+    kind === "code" ? textElement("code", text) : document.createTextNode(text),
+  );
+}
+
+function markdownBlock(block: MarkdownBlock): HTMLElement {
+  switch (block.kind) {
+    case "code":
+      return group("pre", "", textElement("code", block.text));
+    case "heading":
+      return group(
+        block.level === 1 ? "h3" : block.level === 2 ? "h4" : "h5",
+        "",
+        ...markdownInline(block.content),
+      );
+    case "paragraph":
+      return group("p", "", ...markdownInline(block.content));
+    case "list": {
+      const items = block.items.map((item) =>
+        group("li", "", ...markdownInline(item)),
+      );
+      if (!block.ordered) return group("ul", "", ...items);
+      const list = group("ol", "", ...items);
+      list.start = block.start;
+      return list;
+    }
+  }
+}
+
+function markdown(text: string) {
+  return group(
+    "div",
+    "goal-markdown model-content",
+    ...parseModelMarkdown(text).map(markdownBlock),
   );
 }
 
@@ -330,7 +382,7 @@ const proposalFieldLabels: Record<ProposalScreenedField, string> = {
 };
 
 function maskedExplanation(fields: readonly ProposalScreenedField[]) {
-  return `${fields.map((field) => proposalFieldLabels[field]).join("・")}に資格情報らしい文字列があり、伏せています。`;
+  return `${fields.map((field) => proposalFieldLabels[field]).join("、")}に資格情報らしい文字列があり、伏せています。`;
 }
 
 function proposalHasWithheld(proposal: ReviewableProposal) {
@@ -390,18 +442,22 @@ function aiSection(
   );
 }
 
+function diffStatTotals(stat: string) {
+  const body = stat.trimEnd();
+  return /^(\d+) files? changed(?:, (\d+) insertions?\(\+\))?(?:, (\d+) deletions?\(-\))?$/.exec(
+    body.slice(body.lastIndexOf("\n") + 1).trim(),
+  );
+}
+
 function diffSummary(proposal: {
   changedLines: number | null;
   diffStat: ReviewableProposal["diffStat"];
 }) {
   const { changedLines, diffStat } = proposal;
   const stat = typeof diffStat === "string" ? diffStat.trim() : "";
-  const summary =
-    /^\d+ files? changed(?:, (\d+) insertions?\(\+\))?(?:, (\d+) deletions?\(-\))?$/.exec(
-      stat.slice(stat.lastIndexOf("\n") + 1).trim(),
-    );
-  const added = Number(summary?.[1] ?? 0);
-  const removed = Number(summary?.[2] ?? 0);
+  const summary = diffStatTotals(stat);
+  const added = Number(summary?.[2] ?? 0);
+  const removed = Number(summary?.[3] ?? 0);
   const total = added + removed;
   const split =
     Boolean(summary) &&
@@ -609,7 +665,7 @@ function proposalWarnings(
       ? [
           textElement(
             "p",
-            `${withheldApproval} 非表示の項目は${hidden.map((field) => proposalFieldLabels[field]).join("・")}です。`,
+            `${withheldApproval} 非表示の項目は${hidden.map((field) => proposalFieldLabels[field]).join("、")}です。`,
             "warning",
           ),
         ]
@@ -620,6 +676,7 @@ function proposalWarnings(
 function proposalEvidence(
   proposal: ReviewableProposal,
   pendingGates: readonly (keyof typeof gateLabels)[],
+  compact = false,
 ) {
   const { pathViolations } = proposal;
   const gates = [...new Set([...pendingGates, ...proposal.loosening])];
@@ -627,7 +684,7 @@ function proposalEvidence(
     proposal;
   const policy =
     effectivePolicy && policySource
-      ? `${effectivePolicy === "human" ? "人" : "AI"} · ${settingLabel({
+      ? `${effectivePolicy === "human" ? "人" : "AI"}、${settingLabel({
           policy: effectivePolicy,
           source: policySource,
           ...(ruleId !== undefined && {
@@ -662,42 +719,46 @@ function proposalEvidence(
   );
   let evidence: HTMLElement;
   if (proposal.kind === "integration") {
-    evidence = facts([
-      ["変更パス", proposalList(proposal.changedPaths)],
-      ...(proposal.humanReviewPaths?.length
-        ? [
-            [
-              "人の確認が必要なパス",
-              reviewPathList(proposal.humanReviewPaths),
-            ] as [string, Node],
-          ]
-        : []),
-      [
-        "変更規模",
-        typeof proposal.diffStat === "string"
-          ? textElement("pre", proposal.diffStat.trim())
-          : withheldText,
-      ],
-    ]);
-    const { verdict, findings } = proposal.modelText;
-    model.append(
-      verdict === "pass"
-        ? textElement("p", "AI レビューに合格しました。")
-        : textElement("p", "AI レビューで懸念が報告されました。", "warning"),
-    );
-    if (findings !== null)
+    if (compact) {
+      evidence = compactIntegrationEvidence(proposal);
+    } else {
+      evidence = facts([
+        ["変更パス", proposalList(proposal.changedPaths)],
+        ...(proposal.humanReviewPaths?.length
+          ? [
+              [
+                "人の確認が必要なパス",
+                reviewPathList(proposal.humanReviewPaths),
+              ] as [string, Node],
+            ]
+          : []),
+        [
+          "変更規模",
+          typeof proposal.diffStat === "string"
+            ? textElement("pre", proposal.diffStat.trim())
+            : withheldText,
+        ],
+      ]);
+      const { verdict, findings } = proposal.modelText;
       model.append(
-        facts([
-          [
-            "所見",
-            textElement(
-              "pre",
-              typeof findings === "string" ? findings : withheldText,
-              "model-content proposal-text",
-            ),
-          ],
-        ]),
+        verdict === "pass"
+          ? textElement("p", "AI レビューに合格しました。")
+          : textElement("p", "AI レビューで懸念が報告されました。", "warning"),
       );
+      if (findings !== null)
+        model.append(
+          facts([
+            [
+              "所見",
+              textElement(
+                "pre",
+                typeof findings === "string" ? findings : withheldText,
+                "model-content proposal-text",
+              ),
+            ],
+          ]),
+        );
+    }
   } else {
     evidence = facts([["対象パス", proposalList(proposal.paths)]]);
     if (proposal.kind === "goal")
@@ -716,13 +777,15 @@ function proposalEvidence(
       facts([
         [
           "説明",
-          textElement(
-            "pre",
-            typeof description === "string"
-              ? description || "なし"
-              : withheldText,
-            "model-content proposal-text",
-          ),
+          compact && typeof description === "string"
+            ? markdown(description || "なし")
+            : textElement(
+                "pre",
+                typeof description === "string"
+                  ? description || "なし"
+                  : withheldText,
+                "model-content proposal-text",
+              ),
         ],
         [
           "受け入れ条件",
@@ -733,7 +796,9 @@ function proposalEvidence(
                   "ul",
                   "",
                   ...acceptance.map((item) =>
-                    textElement("li", item, "model-content proposal-text"),
+                    compact
+                      ? group("li", "", markdown(item))
+                      : textElement("li", item, "model-content proposal-text"),
                   ),
                 )
               : textElement("p", "なし"),
@@ -754,7 +819,7 @@ function proposalEvidence(
       ? [textElement("p", maskedExplanation(proposal.maskedFields), "warning")]
       : []),
     evidence,
-    model,
+    ...(compact && proposal.kind === "integration" ? [] : [model]),
     group(
       "details",
       "execution-conditions",
@@ -766,6 +831,109 @@ function proposalEvidence(
     ),
   );
 }
+
+function compactIntegrationEvidence(
+  proposal: Extract<ReviewableProposal, { kind: "integration" }>,
+) {
+  const { changedPaths, diffStat } = proposal;
+  const { verdict, findings } = proposal.modelText;
+  const paths = "withheld" in changedPaths ? [] : changedPaths;
+  const changes = new Map<string, string>();
+  const counts = (added: number, removed: number) =>
+    [added ? `+${added}` : "", removed ? `−${removed}` : ""]
+      .filter(Boolean)
+      .join(" ");
+  if (typeof diffStat === "string") {
+    const totals = diffStatTotals(diffStat);
+    if (paths.length === 1 && totals?.[1] === "1") {
+      changes.set(
+        paths[0]!,
+        counts(Number(totals[2] ?? 0), Number(totals[3] ?? 0)),
+      );
+    } else {
+      for (const line of diffStat.split("\n")) {
+        const stat = /^\s*(.+?)\s+\|\s+(\d+)\s*([+-]*)$/.exec(line);
+        if (!stat) continue;
+        const [, path, count, bars] = stat;
+        // Git can abbreviate paths and scale the graph. Only show exact matches.
+        if (Number(count) !== bars!.length) continue;
+        const added = bars!.replaceAll("-", "").length;
+        changes.set(path!, counts(added, bars!.length - added));
+      }
+    }
+  }
+  const diff = textElement(
+    "pre",
+    typeof diffStat === "string" ? diffStat.trim() : withheldText,
+  );
+  diff.id = `goal-diff-${proposal.id}`;
+  diff.hidden = true;
+  const toggle = action(
+    "差分",
+    `diff:${proposal.id}`,
+    () => {
+      diff.hidden = !diff.hidden;
+      toggle.setAttribute("aria-expanded", String(!diff.hidden));
+    },
+    "link",
+  );
+  toggle.setAttribute("aria-expanded", "false");
+  toggle.setAttribute("aria-controls", diff.id);
+  return group(
+    "div",
+    "goal-section-content",
+    ...("withheld" in changedPaths
+      ? [textElement("p", withheldText)]
+      : [
+          group(
+            "ul",
+            "goal-changed-files",
+            ...paths.map((path) =>
+              group(
+                "li",
+                "",
+                textElement("code", path),
+                textElement("span", changes.get(path) || "—", "meta"),
+              ),
+            ),
+          ),
+        ]),
+    ...(proposal.humanReviewPaths?.length
+      ? [
+          facts([
+            ["人の確認が必要なパス", reviewPathList(proposal.humanReviewPaths)],
+          ]),
+        ]
+      : []),
+    textElement(
+      "p",
+      verdict === "pass" ? "Reviewer: 指摘なし" : "Reviewer: 懸念あり",
+      verdict === "pass" ? "meta" : "meta caution",
+    ),
+    ...(proposal.hostChecksPassed
+      ? [
+          textElement("p", "VM 検証に合格", "meta"),
+          textElement("p", "ホスト検査に合格", "meta"),
+        ]
+      : []),
+    ...(findings === null
+      ? []
+      : [
+          group(
+            "pre",
+            "model-content proposal-text",
+            modelAttribution(),
+            document.createTextNode(
+              typeof findings === "string" ? findings : withheldText,
+            ),
+          ),
+        ]),
+    toggle,
+    diff,
+  );
+}
+
+type GoalDecisionDisclosure = { id?: string; close?: () => void };
 
 type Watch = (
   node: HTMLElement,
@@ -801,6 +969,7 @@ export function createInboxPanel(
   const expanded = new Set<string>();
   const openedSections = new Set<string>();
   const stale = new Map<string, string>();
+  const stalePolicy = new Set<string>();
   const previews = new Map<
     string,
     { key: string; pending: Promise<ReviewableProposal> }
@@ -877,10 +1046,23 @@ export function createInboxPanel(
     answer: AnswerableProposal,
     item: PanelInboxItem,
     policyChanged = false,
+    compact?: GoalDecisionDisclosure,
   ) {
-    if (!policyChanged && stale.get(answer.id) === answer.digest) return;
-    if (!policyChanged) stale.set(answer.id, answer.digest);
+    const reopen = compact && compact.id !== item.id;
+    if (!reopen && !policyChanged && stale.get(answer.id) === answer.digest)
+      return;
+    if (policyChanged) stalePolicy.add(item.id);
+    else {
+      stale.set(answer.id, answer.digest);
+      stalePolicy.delete(item.id);
+    }
     expanded.add(item.id);
+    if (reopen) {
+      compact.close?.();
+      delete compact.close;
+      compact.id = item.id;
+      cards.get(item.id)?.delete("goal");
+    }
     previews.delete(answer.id);
     revision++;
     refresh();
@@ -901,6 +1083,7 @@ export function createInboxPanel(
     done: () => void,
     takeover?: true,
     acknowledgeProtected?: string,
+    compact?: GoalDecisionDisclosure,
   ) {
     if (answering) return;
     if (
@@ -950,7 +1133,12 @@ export function createInboxPanel(
             outcome.error.code === "stale-digest" ||
             outcome.error.code === "stale-policy"
           )
-            staleAnswer(answer, item, outcome.error.code === "stale-policy");
+            staleAnswer(
+              answer,
+              item,
+              outcome.error.code === "stale-policy",
+              compact,
+            );
           report(outcome.error.code);
           continue;
         }
@@ -980,7 +1168,7 @@ export function createInboxPanel(
           results.append(
             textElement(
               "p",
-              `${item.subject.ref ? `${item.subject.ref} · ` : ""}${decision === "approve" ? "承認" : "却下"}を記録しました。`,
+              `${item.subject.ref ? `${item.subject.ref} の` : ""}${decision === "approve" ? "承認" : "却下"}を記録しました。`,
               "notice",
             ),
           );
@@ -990,7 +1178,7 @@ export function createInboxPanel(
       const code = error instanceof Error ? error.message : "write-failed";
       if (code === "stale-digest" || code === "stale-policy")
         for (const { answer, item } of pinned)
-          staleAnswer(answer, item, code === "stale-policy");
+          staleAnswer(answer, item, code === "stale-policy", compact);
       report(code);
     } finally {
       for (const { id } of answers) chosen.delete(id);
@@ -1008,6 +1196,7 @@ export function createInboxPanel(
     trigger: HTMLElement,
     actions: HTMLElement,
     status = results,
+    compact?: GoalDecisionDisclosure,
   ) {
     if (answering) return;
     cancelConfirmation?.();
@@ -1063,6 +1252,7 @@ export function createInboxPanel(
             },
             takeover ? true : undefined,
             acknowledgeProtected,
+            compact,
           );
         },
         answer === "reject" ? "btn danger" : "btn primary",
@@ -1109,7 +1299,8 @@ export function createInboxPanel(
             };
           } catch (error) {
             const code = error instanceof Error ? error.message : "read-failed";
-            if (code === "stale-digest") staleAnswer(answer, item);
+            if (code === "stale-digest")
+              staleAnswer(answer, item, false, compact);
             if (code === "invalid-transition") refresh();
             return code === "withheld"
               ? withheldApproval
@@ -1168,8 +1359,10 @@ export function createInboxPanel(
       flat?: boolean;
       surface?: "decisions" | "list" | "goal";
       goalTitle?: string;
+      compact?: GoalDecisionDisclosure;
     } = {},
   ) {
+    const { compact, ...cacheOptions } = options;
     const answer = "answer" in item ? item.answer : undefined;
     const hostCheck = answer?.kind === "host-check";
     const name = answer?.title ?? item.modelText;
@@ -1177,8 +1370,9 @@ export function createInboxPanel(
     const needsReview = id !== undefined && stale.has(id);
     const signature = JSON.stringify([
       decisionSnapshot([item]),
-      options,
+      { ...cacheOptions, compact: Boolean(compact) },
       id && stale.get(id),
+      stalePolicy.has(item.id),
     ]);
     const cached = options.surface && cards.get(item.id)?.get(options.surface);
     if (cached && signature === cached.signature) {
@@ -1213,9 +1407,13 @@ export function createInboxPanel(
       "span",
       needsReview
         ? answerError("stale-digest")
-        : !aiPending(item) && (!options.surface || options.surface === "list")
-          ? "あなたが答える"
-          : "",
+        : compact && stalePolicy.has(item.id)
+          ? answerError("stale-policy")
+          : !compact &&
+              !aiPending(item) &&
+              (!options.surface || options.surface === "list")
+            ? "あなたが答える"
+            : "",
       "decision-reason",
     );
     const kind =
@@ -1226,7 +1424,7 @@ export function createInboxPanel(
     const goalProposal = item.kind === "goal-registration";
     const subjectRef =
       subject.taskRef ??
-      (goalProposal ? (subject.ref ?? subject.goalRef) : undefined);
+      (compact || goalProposal ? (subject.ref ?? subject.goalRef) : undefined);
     const top = group(
       "div",
       "card-top",
@@ -1245,7 +1443,9 @@ export function createInboxPanel(
     const row = textElement(
       options.batch ? "li" : "article",
       "",
-      `card${options.flat ? " flat" : ""}${aiPending(item) ? " ai-pending-card" : ""}`,
+      compact
+        ? "goal-decision"
+        : `card${options.flat ? " flat" : ""}${aiPending(item) ? " ai-pending-card" : ""}`,
     );
     const keyFact = textElement("div", "", "decision-key-fact");
     keyFact.hidden = true;
@@ -1257,7 +1457,7 @@ export function createInboxPanel(
     if (answer?.agentGates.length)
       warnings.append(delegationWarning(answer.agentGates, item.id));
     const detail = textElement("div", "", "stack decision-detail");
-    detail.hidden = !expanded.has(item.id);
+    detail.hidden = compact ? compact.id !== item.id : !expanded.has(item.id);
     const info = textElement("div", "", "stack");
     const status = textElement("div", "", "decision-event");
     status.setAttribute("role", "status");
@@ -1294,13 +1494,32 @@ export function createInboxPanel(
       inlineCopy.append(command.copy);
     }
     if (!answer) showCommand();
+    const arrow = textElement("span", "▸", "goal-decision-arrow meta");
+    arrow.setAttribute("aria-hidden", "true");
+    const fileCount = textElement("span", "", "meta");
+    const rowWarnings = group("span", "goal-row-warnings");
+    function closeCompact() {
+      cancelConfirmation?.(detail);
+      detail.hidden = true;
+      updateDisclosure();
+    }
     const toggle = action(
       "",
-      hostCheck ? "" : `detail:${item.id}`,
+      hostCheck && !compact ? "" : `detail:${item.id}`,
       () => {
         cancelConfirmation?.();
         detail.hidden = !detail.hidden;
-        if (detail.hidden) expanded.delete(item.id);
+        if (compact) {
+          if (detail.hidden) {
+            delete compact.id;
+            delete compact.close;
+          } else {
+            compact.close?.();
+            compact.id = item.id;
+            compact.close = closeCompact;
+            void load();
+          }
+        } else if (detail.hidden) expanded.delete(item.id);
         else {
           expanded.add(item.id);
           void load();
@@ -1308,14 +1527,31 @@ export function createInboxPanel(
         updateDisclosure();
         toggle.focus({ preventScroll: true });
       },
-      "link",
+      compact ? "goal-decision-row" : "link",
     );
-    toggle.hidden = hostCheck;
+    toggle.hidden = hostCheck && !compact;
+    if (compact) {
+      toggle.setAttribute("aria-controls", `goal-decision-${item.id}`);
+      detail.id = `goal-decision-${item.id}`;
+      toggle.append(
+        textElement(
+          "span",
+          hostCheck ? answerLabels["host-check"] : (kind ?? item.title),
+          "chip attention",
+        ),
+        textElement("span", subjectRef ?? options.goalRef ?? "", "ref"),
+        name
+          ? modelTitle("span", name, "goal-row-title")
+          : textElement("span", item.title, "goal-row-title"),
+        group("span", "goal-row-meta", fileCount, rowWarnings),
+        arrow,
+      );
+    }
     const hostCheckDetail =
       hostCheck && openHostCheck
         ? action(
             "ホスト検査の詳細",
-            `detail:${item.id}`,
+            compact ? `host-check:${item.id}` : `detail:${item.id}`,
             () => openHostCheck(item),
             "link",
           )
@@ -1324,7 +1560,7 @@ export function createInboxPanel(
     const actions = group(
       "div",
       "actions decision-actions",
-      toggle,
+      ...(!compact ? [toggle] : []),
       ...(hostCheckDetail ? [hostCheckDetail] : []),
       menu,
       textElement("span", "", "spacer"),
@@ -1338,6 +1574,31 @@ export function createInboxPanel(
     let reject: HTMLButtonElement | undefined;
     let takeover: HTMLButtonElement | undefined;
     let sending = false;
+    function updateRowWarnings() {
+      if (!compact) return;
+      const violations = viewed?.pathViolations;
+      const labels = [
+        reason.textContent && "内容が更新されました",
+        violations &&
+          ("withheld" in violations || violations.length) &&
+          "範囲外",
+        (answer?.agentGates.length || viewed?.loosening.length) && "委任拡大",
+        viewed?.maskedFields && "伏せ字あり",
+        approvalWithheld && "承認できません",
+        viewed &&
+          "expectedToolchainProfile" in viewed &&
+          viewed.expectedToolchainProfile &&
+          "プロファイルを確認",
+        viewed?.kind === "integration" &&
+          viewed.modelText.verdict !== "pass" &&
+          "Reviewer: 懸念あり",
+      ].filter(
+        (label): label is string =>
+          typeof label === "string" && label.length > 0,
+      );
+      rowWarnings.replaceChildren(...labels.map(cautionMark));
+      rowWarnings.hidden = !detail.hidden || !labels.length;
+    }
     function canApprove() {
       return (
         !answering &&
@@ -1357,6 +1618,13 @@ export function createInboxPanel(
       hint.hidden = detail.hidden || !answer?.approve || approvalWithheld;
     }
     function updateDisclosure() {
+      if (compact) {
+        arrow.textContent = detail.hidden ? "▸" : "▾";
+        toggle.setAttribute("aria-expanded", String(!detail.hidden));
+        updateRowWarnings();
+        updateButtons();
+        return;
+      }
       const parent = detail.hidden ? answerArea : detail;
       if (actions.parentElement !== parent) parent.prepend(actions);
       if (!detail.hidden && detail.lastElementChild !== actions)
@@ -1397,8 +1665,20 @@ export function createInboxPanel(
       top.prepend(checkbox);
     }
     if (answer?.reject) {
-      const button = action("却下", `reject:${item.id}`, () =>
-        confirm(answerArea, [item], "reject", button, actions, status),
+      const button = action(
+        "却下",
+        `reject:${item.id}`,
+        () =>
+          confirm(
+            answerArea,
+            [item],
+            "reject",
+            button,
+            actions,
+            status,
+            compact,
+          ),
+        compact ? "link" : undefined,
       );
       reject = button;
       actions.append(button);
@@ -1413,15 +1693,31 @@ export function createInboxPanel(
             detail.hidden ||
             (viewed?.kind === "integration" && viewed.protectedPaths?.length)
           )
-            confirm(answerArea, [item], "approve", button, actions, status);
+            confirm(
+              answerArea,
+              [item],
+              "approve",
+              button,
+              actions,
+              status,
+              compact,
+            );
           else {
             cancelConfirmation?.();
             sending = true;
             button.disabled = true;
-            void send([item], "approve", status, () => {
-              sending = false;
-              updateButtons();
-            });
+            void send(
+              [item],
+              "approve",
+              status,
+              () => {
+                sending = false;
+                updateButtons();
+              },
+              undefined,
+              undefined,
+              compact,
+            );
           }
         },
         "btn primary",
@@ -1436,7 +1732,15 @@ export function createInboxPanel(
         expanded.add(item.id);
         updateDisclosure();
         void load();
-        confirm(answerArea, [item], "takeover", button, actions, status);
+        confirm(
+          answerArea,
+          [item],
+          "takeover",
+          button,
+          actions,
+          status,
+          compact,
+        );
       });
       takeover = button;
       actions.append(button);
@@ -1444,24 +1748,30 @@ export function createInboxPanel(
     if (options.batch) controls.push(updateButtons);
     updateDisclosure();
 
-    row.append(
-      top,
-      name ? modelTitle("h3", name) : textElement("h3", item.title, "title"),
-      ...(options.goalRef || (goalProposal && subjectRef)
-        ? []
-        : goalLink(subject.goalId, subject.goalRef)),
-      keyFact,
-      warnings,
-      command.text,
-      inlineCopy,
-      command.status,
-      detail,
-      answerArea,
-    );
+    if (compact) {
+      if (!detail.hidden) compact.close = closeCompact;
+      detail.prepend(reason, warnings);
+      detail.append(command.text, inlineCopy, command.status, answerArea);
+      row.append(toggle, detail);
+    } else
+      row.append(
+        top,
+        name ? modelTitle("h3", name) : textElement("h3", item.title, "title"),
+        ...(options.goalRef || (goalProposal && subjectRef)
+          ? []
+          : goalLink(subject.goalId, subject.goalRef)),
+        keyFact,
+        warnings,
+        command.text,
+        inlineCopy,
+        command.status,
+        detail,
+        answerArea,
+      );
     function renderEvidence() {
       if (viewed && !detail.hidden && !info.firstElementChild)
         info.replaceChildren(
-          proposalEvidence(viewed, answer?.agentGates ?? []),
+          proposalEvidence(viewed, answer?.agentGates ?? [], Boolean(compact)),
         );
     }
     async function load() {
@@ -1478,13 +1788,32 @@ export function createInboxPanel(
         if (answer && proposal.digest !== answer.digest) {
           reason.textContent = answerError("stale-digest");
           info.replaceChildren();
-          staleAnswer(answer, item);
+          updateRowWarnings();
+          // A background prefetch must not open or close rows on its own.
+          staleAnswer(
+            answer,
+            item,
+            false,
+            compact?.id === item.id ? compact : undefined,
+          );
           return;
         }
         viewed = proposal;
         approvalWithheld = proposalHasWithheld(proposal);
-        keyFact.replaceChildren(...proposalKeyFacts(proposal));
-        keyFact.hidden = false;
+        if (compact) {
+          updateRowWarnings();
+          const files =
+            proposal.kind === "integration"
+              ? proposal.changedFiles
+              : "withheld" in proposal.paths
+                ? null
+                : proposal.paths.length;
+          fileCount.textContent =
+            files === null ? withheldText : `${files} ファイル`;
+        } else {
+          keyFact.replaceChildren(...proposalKeyFacts(proposal));
+          keyFact.hidden = false;
+        }
         restoreFocus(warnings, () =>
           warnings.replaceChildren(
             ...proposalWarnings(proposal, answer?.agentGates ?? [], item.id),
@@ -1588,6 +1917,7 @@ export function createInboxPanel(
         for (const id of map.keys()) if (!ids.has(id)) map.delete(id);
       const rowIds = new Set(rows.map(({ id }) => id));
       for (const id of expanded) if (!rowIds.has(id)) expanded.delete(id);
+      for (const id of stalePolicy) if (!rowIds.has(id)) stalePolicy.delete(id);
       for (const id of cards.keys()) if (!rowIds.has(id)) cards.delete(id);
       controls = [];
       restoreFocus(
@@ -1972,6 +2302,30 @@ function turnReason(goal: GoalSummary): string {
   }
 }
 
+function goalTurnRole(goal: GoalSummary, owner = goal.turn.owner): StatusRole {
+  const { reason } = goal.turn;
+  if (reason.kind === "failed" || reason.kind === "publish-failed")
+    return "danger";
+  if (
+    reason.kind === "pr-open" &&
+    (goal.publish.checks === "failed" || prBlock(goal.publish))
+  )
+    return "danger";
+  if (
+    goal.nextAction?.kind === "waiting-for-pr" ||
+    (reason.kind === "pr-open" &&
+      (goal.publish.checks === "pending" || goal.publish.autoMergeEnabled))
+  )
+    return "neutral";
+  return {
+    human: "attention",
+    stopped: "neutral",
+    ai: "ai",
+    idle: "neutral",
+    done: "done",
+  }[owner] as StatusRole;
+}
+
 function goalTurn(
   goal: GoalSummary,
   showReason = false,
@@ -2001,24 +2355,7 @@ function goalTurn(
         : null;
   const visible =
     showReason || reason.kind === "failed" || resultGlyph !== null;
-  const role: StatusRole =
-    reason.kind === "failed" || reason.kind === "publish-failed"
-      ? "danger"
-      : reason.kind === "pr-open" &&
-          (goal.publish.checks === "failed" || prBlock(goal.publish))
-        ? "danger"
-        : goal.nextAction?.kind === "waiting-for-pr" ||
-            (reason.kind === "pr-open" &&
-              (goal.publish.checks === "pending" ||
-                goal.publish.autoMergeEnabled))
-          ? "neutral"
-          : ({
-              human: "attention",
-              stopped: "neutral",
-              ai: "ai",
-              idle: "neutral",
-              done: "done",
-            }[owner] as StatusRole);
+  const role = goalTurnRole(goal, owner);
   const mark = visual(
     resultGlyph ?? glyph,
     `${label}。 ${explanation}`,
@@ -2193,14 +2530,10 @@ function taskFlowState(
   blocked: boolean,
   needsDecision: boolean,
 ): { role: StatusRole; text: string } {
-  const elapsed =
-    !task.slow && task.elapsedMs > 0
-      ? ` · ${formatDuration(task.elapsedMs)}`
-      : "";
   if (blocked) return { role: "danger", text: "ホスト検査で停止" };
   switch (task.stage) {
     case "done":
-      return { role: "done", text: `統合済み${elapsed}` };
+      return { role: "done", text: "統合済み" };
     case "failed": {
       const stage = task.verification
         ? "検証"
@@ -2209,16 +2542,16 @@ function taskFlowState(
           : task.failureStage === "awaiting-integration"
             ? "統合"
             : "実行";
-      const attempt = task.attempt.current
-        ? ` · 試行 ${task.attempt.current}/${task.attempt.max}`
-        : "";
-      return { role: "danger", text: `${stage}で失敗${attempt}` };
+      return {
+        role: "danger",
+        text: stage === "レビュー" ? "レビューで指摘" : `${stage}で失敗`,
+      };
     }
     case "cancelled":
       return { role: "neutral", text: "キャンセル" };
     case "registered": {
       const dependencies = task.waitingFor ?? [];
-      if (!dependencies.length) return { role: "ai", text: "順番待ち" };
+      if (!dependencies.length) return { role: "neutral", text: "順番待ち" };
       return {
         role: "neutral",
         text: dependencies.every((ref) => ref !== null)
@@ -2229,24 +2562,35 @@ function taskFlowState(
     case "running":
       return {
         role: "ai",
-        text: `${run?.resolvingDependencies ? "依存を解決中" : run?.preparingEnvironment ? "環境を準備中" : "実行中"}${elapsed}`,
+        text: run?.resolvingDependencies
+          ? "依存を解決中"
+          : run?.preparingEnvironment
+            ? "環境を準備中"
+            : "Executor 実行中",
       };
     case "review":
       return {
         role: "ai",
-        text: `${task.verification ? "検証中" : "レビュー中"}${elapsed}`,
+        text: task.verification ? "検証中" : "レビュー中",
       };
     case "awaiting-host-check":
-      if (run) return { role: "ai", text: `ホスト検査中${elapsed}` };
+      if (run) return { role: "ai", text: "ホスト検査中" };
       return {
-        role: needsDecision ? "attention" : "ai",
+        role: needsDecision ? "attention" : "neutral",
         text: needsDecision ? "ホスト検査の判断待ち" : "ホスト検査待ち",
       };
     case "awaiting-integration":
       return needsDecision
         ? { role: "attention", text: "統合の判断待ち" }
-        : { role: "ai", text: "統合待ち" };
+        : { role: "neutral", text: "統合待ち" };
   }
+}
+
+function slowComparedDuration(slow: SlowExecution) {
+  const elapsed = executionDuration(slow.elapsedMs);
+  return slow.typicalMs === null
+    ? elapsed
+    : `${elapsed}（ふだん ${executionDuration(slow.typicalMs)}）`;
 }
 
 function taskFlow(
@@ -2273,19 +2617,28 @@ function taskFlow(
         () => openTask(task.id),
         "task-flow-row row-text",
       );
-      const dot = textElement("span", "", `task-flow-dot ${role}`);
-      dot.setAttribute("aria-hidden", "true");
+      const slow = task.slow;
+      const duration = slow
+        ? slowComparedDuration(slow)
+        : task.elapsedMs > 0
+          ? executionDuration(task.elapsedMs)
+          : "";
+      const elapsed = group(
+        "span",
+        `task-flow-time meta${slow ? " caution" : ""}`,
+        ...(slow ? [statusGlyph("caution"), document.createTextNode(" ")] : []),
+        document.createTextNode(duration),
+      );
+      if (slow)
+        row.setAttribute(
+          "aria-label",
+          `${task.ref ? `${task.ref} ` : ""}AI の記述 ${task.title}、${text}、${slowLabel(slow)} ${duration}`,
+        );
       row.append(
-        dot,
-        ...refNodes(task.ref),
-        modelTitle("span", task.title, "task-flow-title"),
-        group(
-          "span",
-          `meta status-text ${role}`,
-          statusGlyph(role),
-          textElement("span", text),
-        ),
-        ...(task.slow ? [slowDurationMark(task.slow)] : []),
+        textElement("span", task.ref ?? "", "ref"),
+        modelTitle("span", task.title, "goal-row-title"),
+        chip(text, role),
+        elapsed,
       );
       return group("li", "", row);
     }),
@@ -2293,10 +2646,22 @@ function taskFlow(
   flow.setAttribute("role", "list");
   return group(
     "section",
-    "stack",
-    textElement("h2", "Task の流れ", "section-title"),
-    ...(goal.turn.reason.kind === "decomposing"
-      ? [statusMark(turnReason(goal), "ai")]
+    "goal-section",
+    textElement("h2", "Task"),
+    ...(goal.turn.reason.kind === "decomposing" ||
+    (goal.slow && !goal.slow.taskId)
+      ? [
+          group(
+            "div",
+            "goal-decomposition-status",
+            ...(goal.turn.reason.kind === "decomposing"
+              ? [statusMark(turnReason(goal), "ai")]
+              : []),
+            ...(goal.slow && !goal.slow.taskId
+              ? [cautionMark(slowComparedDuration(goal.slow))]
+              : []),
+          ),
+        ]
       : []),
     ...(goal.tasks.length
       ? [flow]
@@ -2497,78 +2862,165 @@ function nowGoalState(
     : [turnReason(goal).replace(/[·・]/g, " ").replace(/ {2,}/g, " "), "判断"];
 }
 
-const goalTabs = [
-  ["overview", "操作"],
-  ["delegation", "任せ方"],
-  ["history", "履歴"],
-  ["details", "詳細"],
-] as const;
-type GoalTab = (typeof goalTabs)[number][0];
-
-function goalDetailTabs(
-  selected: GoalTab,
-  contents: Record<GoalTab, Node[]>,
-  remember: (tab: GoalTab) => void,
+function goalSection(
+  title: string,
+  children: Node[],
+  count?: number,
+  role: StatusRole = "neutral",
 ) {
-  const tabs = group("div", "goal-tabs");
-  tabs.setAttribute("role", "tablist");
-  tabs.setAttribute("aria-label", "Goal の表示");
-  const entries = goalTabs.map(([key, label], index) => {
-    const tab = action(label, `goal-tab:${key}`, () => select(key), "tab");
-    const panel = group("section", "stack", ...contents[key]);
-    tab.id = `goal-tab-${key}`;
-    panel.id = `goal-panel-${key}`;
-    tab.setAttribute("role", "tab");
-    tab.setAttribute("aria-controls", panel.id);
-    panel.setAttribute("role", "tabpanel");
-    panel.setAttribute("aria-labelledby", tab.id);
-    panel.tabIndex = 0;
-    panel.dataset.focusKey = `goal-panel:${key}`;
-    tab.addEventListener("keydown", (event) => {
-      const next = {
-        ArrowLeft: (index + goalTabs.length - 1) % goalTabs.length,
-        ArrowRight: (index + 1) % goalTabs.length,
-        Home: 0,
-        End: goalTabs.length - 1,
-      }[event.key];
-      const entry = next === undefined ? undefined : entries[next];
-      if (!entry) return;
-      event.preventDefault();
-      select(entry.key);
-      entry.tab.focus();
-    });
-    tabs.append(tab);
-    return { key, tab, panel };
-  });
-  function select(key: GoalTab) {
-    remember(key);
-    for (const entry of entries) {
-      const active = entry.key === key;
-      entry.tab.setAttribute("aria-selected", String(active));
-      entry.tab.tabIndex = active ? 0 : -1;
-      entry.panel.hidden = !active;
-    }
+  return group(
+    "section",
+    "goal-section",
+    group(
+      "h2",
+      "",
+      document.createTextNode(count === undefined ? title : `${title} `),
+      ...(count === undefined
+        ? []
+        : [
+            group(
+              "span",
+              `goal-count ${role}`,
+              document.createTextNode(String(count)),
+              textElement("span", " 件", "sr-only"),
+            ),
+          ]),
+    ),
+    ...children,
+  );
+}
+
+const cancelPendingAction = new WeakMap<HTMLElement, () => boolean>();
+
+function goalDisclosure(
+  label: string,
+  closeLabel: string,
+  key: string,
+  opened: Set<string>,
+  content: HTMLElement,
+) {
+  const toggle = action(
+    "",
+    key,
+    () => {
+      if (opened.has(key)) {
+        for (const confirmation of content.querySelectorAll<HTMLElement>(
+          "[data-operator-confirming]",
+        )) {
+          if (!cancelPendingAction.get(confirmation)?.()) return;
+        }
+        for (const editor of content.querySelectorAll<HTMLElement>(
+          "[data-policy-editing]",
+        )) {
+          for (const key of ["policy-cancel", "cancel-rule", "policy-reload"]) {
+            if (editor.dataset.policyEditing === undefined) break;
+            const cancel = Array.from(editor.querySelectorAll("button")).find(
+              ({ dataset }) => dataset.focusKey === key,
+            );
+            if (cancel && !cancel.disabled) cancel.click();
+          }
+          if (editor.dataset.policyEditing !== undefined) return;
+        }
+        opened.delete(key);
+        toggle.focus({ preventScroll: true });
+      } else opened.add(key);
+      update();
+    },
+    "link goal-disclosure",
+  );
+  content.id = key;
+  toggle.setAttribute("aria-controls", key);
+  function update() {
+    const open = opened.has(key);
+    content.hidden = !open;
+    toggle.textContent = open ? closeLabel : label;
+    toggle.setAttribute("aria-expanded", String(open));
   }
-  select(selected);
-  return [tabs, ...entries.map(({ panel }) => panel)];
+  update();
+  return toggle;
+}
+
+function goalProgressHeader(goal: GoalDetail, human: PanelInboxItem[]) {
+  const { total, done, failed, running, cancelled = 0 } = goal.progress;
+  const idle = Math.max(0, total - done - failed - running - cancelled);
+  const awaiting = new Set(
+    human.flatMap(({ subject }) => (subject.taskId ? [subject.taskId] : [])),
+  );
+  const decisions = Math.min(idle, awaiting.size);
+  const segments = [
+    ["done", "統合", done],
+    ["danger", "失敗", failed],
+    ["attention", "判断待ち", decisions],
+    ["ai", "AI 作業中", running],
+    ["neutral", "待ち", idle - decisions],
+    ["cancelled", "キャンセル", cancelled],
+  ] as const;
+  const track = group("div", "goal-detail-progress");
+  track.setAttribute("role", "img");
+  track.setAttribute(
+    "aria-label",
+    total > 0
+      ? `${total} 件中 ${segments
+          .filter(([, , count]) => count > 0)
+          .map(([, label, count]) => `${label} ${count}`)
+          .join("、")}`
+      : "Task なし",
+  );
+  for (const [role, label, count] of segments) {
+    if (!count) continue;
+    const segment = textElement("span", "", role);
+    segment.title = `${label} ${count} 件`;
+    segment.style.flexGrow = String(count);
+    track.append(segment);
+  }
+  return group(
+    "header",
+    "goal-head",
+    group(
+      "div",
+      "goal-heading",
+      ...refNodes(goal.ref),
+      modelTitle("h1", goal.title, "screen-title"),
+    ),
+    track,
+    group(
+      "div",
+      "goal-head-meta meta",
+      textElement("span", `${total} 件中 ${done} 件統合`),
+      ...shortEta(goal.estimate),
+      textElement(
+        "span",
+        turnReason(goal).replaceAll(" · ", "、"),
+        `status-text ${goalTurnRole(goal)}`,
+      ),
+    ),
+  );
 }
 
 function goalAttentionCard(
-  role: "danger" | "attention" | "caution",
   label: string,
-  subject: { ref: string; title: string },
+  subject: { ref: string; title: string; attempt?: TaskSummary["attempt"] },
   message: string,
   ...controls: Node[]
 ) {
   return group(
     "article",
-    `card attention-card ${role}`,
+    "card attention-card danger",
     group(
       "div",
       "card-top",
-      chip(label, role),
+      chip(label, "danger"),
       ...refNodes(subject.ref),
       modelTitle("h3", subject.title, "row-text"),
+      ...(subject.attempt?.current
+        ? [
+            textElement(
+              "span",
+              `試行 ${subject.attempt.current}/${subject.attempt.max}`,
+              "meta",
+            ),
+          ]
+        : []),
     ),
     textElement("p", message, "body-text"),
     group("div", "actions", ...controls),
@@ -2620,64 +3072,36 @@ function goalIssues(goal: GoalSummary | GoalDetail, problems: Problem[][]) {
   };
 }
 
-function goalDetail(
+const goalHistoryTime = new Intl.DateTimeFormat("ja-JP", {
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+const goalHistoryDate = new Intl.DateTimeFormat("ja-JP", {
+  month: "numeric",
+  day: "numeric",
+});
+
+function goalHistory(
   goal: GoalDetail,
-  bar: HTMLElement,
-  attention: HTMLElement[],
-  abnormal: number,
-  running: ActivityRow[],
-  human: PanelInboxItem[],
-  supplementary: Node[],
-  delegation: Node,
   activity: PanelInboxItem[],
-  selectTask: (id: string) => void,
   watch: Watch,
-  goalControls: Node[],
-  selectedTab: GoalTab,
-  selectTab: (tab: GoalTab) => void,
+  opened: Set<string>,
 ) {
-  const scope = goal.scope;
-  const details = [
-    group(
-      "div",
-      "card",
-      facts([
-        ["対象パス", scope.paths.join(", ")],
-        ["アクター", scope.actors.join(", ") || "—"],
-        ["プロファイル", scope.profiles.join(", ") || "—"],
-        ["Task 上限", String(scope.maxTasks)],
-        [
-          "予算",
-          `${formatDuration(goal.budgets.maxExecutionMs)} / ${formatTokens(goal.budgets.maxTokens)} トークン / 再試行 ${goal.budgets.maxRetries} 回`,
-        ],
-        ["ブランチ", goal.branch],
-        ["ベースコミット", goal.baseCommit ?? goal.planningCommit ?? "—"],
-      ]),
-    ),
-    ...(goal.description ? [modelBox("説明", [goal.description])] : []),
-    modelBox("受け入れ条件", goal.acceptance),
-  ];
   const recent = [
     ...activity.map((item) => {
-      const kind =
+      const ref = item.subject.taskRef ?? item.subject.goalRef ?? goal.ref;
+      const sentence =
         item.kind === "task-running"
-          ? "started"
+          ? `${ref} を開始`
           : item.kind === "task-failed"
-            ? "failed"
-            : "succeeded";
-      const label =
-        kind === "started" ? "開始" : kind === "failed" ? "失敗" : "完了";
-      const row = group(
-        "div",
-        "activity",
-        timelineMark(kind, label),
-        time(item.at),
-        ...refNodes(item.subject.taskRef ?? item.subject.goalRef, goal.ref),
-        ...(item.modelText ? [modelTitle("span", item.modelText, "grow")] : []),
-        textElement("span", kind === "failed" ? item.title : label),
-      );
-      watch(row, item.state === "open" ? [item.id] : []);
-      return { at: item.at, row };
+            ? `${ref} が失敗（${item.title}）`
+            : `${ref} が完了`;
+      return {
+        at: item.at,
+        sentence,
+        unread: item.state === "open" ? [item.id] : [],
+      };
     }),
     ...(goal.timeline ?? []).map(({ kind, at, ref, proposalKind }) => {
       const result = {
@@ -2686,81 +3110,231 @@ function goalDetail(
         integrated: "統合",
         exported: "書き出し",
       }[kind];
-      const label = proposalKind
-        ? `${answerLabels[proposalKind]}を${result}`
-        : result;
-      return {
-        at,
-        row: group(
-          "div",
-          "activity",
-          timelineMark(kind, result),
-          time(at),
-          ...refNodes(ref, goal.ref),
-          textElement("span", label),
-        ),
-      };
+      const target = ref ?? goal.ref;
+      const label = proposalKind && answerLabels[proposalKind];
+      const sentence = label
+        ? `${target} の${/^[A-Za-z]/.test(label) ? " " : ""}${label}を${result}`
+        : `${target} を${result}`;
+      return { at, sentence, unread: [] };
     }),
-  ].sort((a, b) => Date.parse(b.at ?? "") - Date.parse(a.at ?? ""));
-  const {
-    total,
-    done,
-    failed,
-    running: runningCount,
-    cancelled = 0,
-  } = goal.progress;
-  const waiting = Math.max(0, total - done - failed - runningCount - cancelled);
-  const counts = [
-    `${total} 件中 ${done} 件統合`,
-    ...(abnormal ? [`異常 ${abnormal} 件`] : []),
-    ...(goal.slowCount ? [`注意 ${goal.slowCount} 件`] : []),
-    ...(human.length ? [`判断待ち ${human.length} 件`] : []),
-    ...(waiting ? [`待ち ${waiting} 件`] : []),
-    ...(cancelled ? [`キャンセル ${cancelled} 件`] : []),
-  ];
-  const eta = shortEta(goal.estimate);
-  const header = group(
-    "header",
-    "goal-head",
-    ...refNodes(goal.ref),
-    modelTitle("h1", goal.title, "screen-title"),
-    group(
-      "p",
+  ].sort(
+    (a, b) => (Date.parse(b.at ?? "") || 0) - (Date.parse(a.at ?? "") || 0),
+  );
+  const today = new Date().toDateString();
+  const rows = recent.map(({ at, sentence, unread }) => {
+    const timestamp = Date.parse(at ?? "");
+    const date = new Date(timestamp);
+    const stamp = textElement(
+      "time",
+      Number.isFinite(timestamp)
+        ? `${date.toDateString() === today ? "" : `${goalHistoryDate.format(date)} `}${goalHistoryTime.format(date)}`
+        : "—",
       "meta",
-      document.createTextNode(counts.join(" · ")),
-      ...(eta.length ? [document.createTextNode(" · "), ...eta] : []),
+    );
+    if (at !== null) stamp.dateTime = at;
+    const row = group("li", "", stamp, textElement("span", sentence));
+    watch(row, unread);
+    return row;
+  });
+  const preview = group("ol", "goal-history", ...rows.slice(0, 3));
+  const more = group("ol", "goal-history", ...rows.slice(3));
+  more.start = 4;
+  return goalSection(
+    "履歴",
+    rows.length
+      ? [
+          preview,
+          ...(rows.length > 3
+            ? [
+                more,
+                goalDisclosure(
+                  "すべて見る",
+                  "最新 3 件だけ見る",
+                  `goal-history:${goal.id}`,
+                  opened,
+                  more,
+                ),
+              ]
+            : []),
+        ]
+      : [textElement("p", "まだ動きはありません。", "meta")],
+  );
+}
+
+function goalDescription(goal: GoalDetail, opened: Set<string>) {
+  const blocks = parseModelMarkdown(goal.description);
+  const firstParagraph = blocks.find(({ kind }) => kind === "paragraph");
+  const excerpt = group(
+    "div",
+    "goal-excerpt goal-markdown model-content",
+    modelAttribution(),
+    ...(firstParagraph
+      ? [markdownBlock(firstParagraph)]
+      : blocks.slice(0, 1).map(markdownBlock)),
+  );
+  const full = group(
+    "div",
+    "goal-section-content",
+    modelAttribution(),
+    ...(blocks.length
+      ? [
+          group(
+            "div",
+            "goal-markdown model-content",
+            ...blocks.map(markdownBlock),
+          ),
+        ]
+      : []),
+    textElement("h3", "受け入れ条件", "goal-subhead"),
+    ...(goal.acceptance.length
+      ? [
+          group(
+            "ul",
+            "goal-checklist",
+            ...goal.acceptance.map((item) => group("li", "", markdown(item))),
+          ),
+        ]
+      : [textElement("p", "なし", "meta")]),
+    facts([
+      ["アクター", goal.scope.actors.join("、") || "—"],
+      ["プロファイル", goal.scope.profiles.join("、") || "—"],
+      ["Task 上限", String(goal.scope.maxTasks)],
+    ]),
+  );
+  const toggle = goalDisclosure(
+    "説明と受け入れ条件を開く",
+    "説明と受け入れ条件を閉じる",
+    `goal-description:${goal.id}`,
+    opened,
+    full,
+  );
+  excerpt.hidden = !full.hidden || !blocks.length;
+  toggle.addEventListener("click", () => {
+    excerpt.hidden = !full.hidden || !blocks.length;
+  });
+  // The toggle follows the text it opens, so the full text reads on from the excerpt.
+  return goalSection("説明", [excerpt, full, toggle]);
+}
+
+function goalScope(goal: GoalDetail) {
+  const { maxExecutionMs, maxTokens, maxRetries } = goal.budgets;
+  return goalSection("範囲と予算", [
+    facts([
+      [
+        "パス",
+        group(
+          "div",
+          "goal-paths",
+          ...goal.scope.paths.map((path) => textElement("code", path)),
+        ),
+      ],
+      ["時間", `1 Task ${formatDuration(maxExecutionMs)}まで`],
+      ["トークン", `1 Task ${formatTokens(maxTokens)} まで`],
+      ["再試行", `${maxRetries} 回まで`],
+    ]),
+  ]);
+}
+
+function goalDelegationSection(
+  goal: GoalDetail,
+  controls: Node,
+  opened: Set<string>,
+) {
+  const humanRegistration =
+    goal.effectivePolicies["task-registration"].policy === "human";
+  const humanIntegration =
+    goal.effectivePolicies.integration.policy === "human";
+  const integration = humanIntegration ? "人が判断" : " AI が判断";
+  const summary =
+    humanRegistration === humanIntegration
+      ? `Task 登録も統合も${integration}`
+      : `Task 登録は${humanRegistration ? "人" : " AI"}、統合は${integration}`;
+  const panel = group("div", "goal-section-content", controls);
+  const toggle = goalDisclosure(
+    "変える",
+    "閉じる",
+    `goal-delegation:${goal.id}`,
+    opened,
+    panel,
+  );
+  return goalSection("任せ方", [
+    group(
+      "div",
+      "goal-delegation-summary",
+      textElement("span", summary),
+      toggle,
     ),
+    panel,
+  ]);
+}
+
+function goalDetail(
+  goal: GoalDetail,
+  bar: HTMLElement,
+  attention: HTMLElement[],
+  running: ActivityRow[],
+  human: PanelInboxItem[],
+  decisions: Node[],
+  otherActions: Node[],
+  delegation: Node,
+  activity: PanelInboxItem[],
+  selectTask: (id: string) => void,
+  watch: Watch,
+  supplementary: Node[],
+  publication: HTMLElement,
+  opened: Set<string>,
+) {
+  const side = group(
+    "aside",
+    "goal-side",
+    publication,
+    goalDescription(goal, opened),
+    goalScope(goal),
+    goalHistory(goal, activity, watch, opened),
+    goalDelegationSection(goal, delegation, opened),
   );
-  const attentionSection = group(
-    "section",
-    "goal-attention stack",
-    textElement("h2", "いま注意が必要なこと", "section-title"),
-    ...(attention.length
-      ? attention
-      : [empty("いま注意が必要なことはありません。")]),
-  );
+  side.setAttribute("aria-label", "この Goal について");
   return [
     group(
       "div",
       "goal-detail",
       bar,
-      header,
-      attentionSection,
-      taskFlow(goal, running, human, selectTask),
-      ...goalDetailTabs(
-        selectedTab,
-        {
-          overview: [...supplementary, ...goalControls],
-          delegation: [delegation],
-          history: [
-            sectionTitle("最近の動き"),
-            recent.length
-              ? group("div", "card timeline", ...recent.map(({ row }) => row))
-              : empty("最近の動きはありません。"),
-          ],
-          details,
-        },
-        selectTab,
+      goalProgressHeader(goal, human),
+      group(
+        "div",
+        "goal-columns",
+        group(
+          "div",
+          "goal-main",
+          ...(attention.length
+            ? [
+                goalSection(
+                  "止まっている",
+                  attention,
+                  attention.length,
+                  "danger",
+                ),
+              ]
+            : []),
+          ...(decisions.length || otherActions.length
+            ? [
+                goalSection(
+                  "あなたの番",
+                  [
+                    ...(decisions.length
+                      ? [group("div", "goal-decision-list", ...decisions)]
+                      : []),
+                    ...otherActions,
+                  ],
+                  decisions.length || undefined,
+                  "attention",
+                ),
+              ]
+            : []),
+          taskFlow(goal, running, human, selectTask),
+          ...supplementary,
+        ),
+        side,
       ),
     ),
   ];
@@ -3837,12 +4411,21 @@ function confirmedAction(
     key,
     () => {
       if (start.disabled || start.hidden) return;
+      let applying = false;
+      const cancelPending = () => {
+        if (applying) return false;
+        reset();
+        refresh(undefined, false, true, true);
+        return true;
+      };
+      cancelPendingAction.set(panel, cancelPending);
       start.disabled = true;
       options?.onConfirming(true);
       panel.dataset.operatorConfirming = "true";
       status.hidden = true;
       void getPreview()
         .then(({ lines, phrase, titleInput, submitLabel, danger, apply }) => {
+          if (cancelPendingAction.get(panel) !== cancelPending) return;
           const input = phrase ? document.createElement("input") : undefined;
           const title = titleInput
             ? document.createElement("input")
@@ -3859,15 +4442,14 @@ function confirmedAction(
             input.autocomplete = "off";
           }
           const cancel = action("キャンセル", `${key}:cancel`, () => {
-            reset();
-            start.focus();
-            refresh(undefined, false, true, true);
+            if (cancelPending()) start.focus();
           });
           const submit = action(
             submitLabel ?? label,
             `${key}:confirm`,
             () => {
               if (submit.disabled) return;
+              applying = true;
               submit.disabled = cancel.disabled = true;
               void apply(input?.value ?? label, title?.value || undefined)
                 .then(() => {
@@ -3904,7 +4486,9 @@ function confirmedAction(
           );
           (title ?? input ?? cancel).focus();
         })
-        .catch(failed);
+        .catch((error: unknown) => {
+          if (cancelPendingAction.get(panel) === cancelPending) failed(error);
+        });
     },
     startClass,
   );
@@ -3922,6 +4506,7 @@ function confirmedAction(
   return panel;
 
   function reset() {
+    cancelPendingAction.delete(panel);
     confirmation.replaceChildren();
     confirmation.className = "";
     confirmation.hidden = true;
@@ -4312,7 +4897,7 @@ function prDetailFacts(publish: GoalPublishView) {
     ...(publish.checkRuns?.length
       ? publish.checkRuns.map(({ name, state }) => {
           const [glyph, label, tone] = checkMarks[state];
-          return visual(glyph, `${name} · ${label}`, tone, name);
+          return visual(glyph, `${name}（${label}）`, tone, name);
         })
       : [
           textElement(
@@ -4343,6 +4928,7 @@ function prControls(
   permissions: GoalPrActions,
   layout: "card" | "detail" | "armed",
   refresh: (message?: string) => void,
+  methodControls?: HTMLElement,
 ) {
   const controls = group("div", "pr-controls");
   const actions = group("div", "actions pr-actions");
@@ -4554,8 +5140,14 @@ function prControls(
   const close = permissions.close
     ? button("PR を閉じる", "close", "btn danger")
     : null;
+  const chosenMethod = textElement("span", "", "meta");
   const updateMethod = () => {
-    if (merge) merge.textContent = `マージ（${method}）`;
+    if (merge) {
+      merge.textContent = methodControls ? "マージ" : `マージ（${method}）`;
+      if (methodControls)
+        merge.setAttribute("aria-label", `マージ（${method}）`);
+    }
+    chosenMethod.textContent = method;
     if (auto && layout === "card") auto.textContent = `自動マージ（${method}）`;
   };
   updateMethod();
@@ -4578,7 +5170,7 @@ function prControls(
         mergeMethods.find((value) => value === select.value) ?? defaultMethod;
       updateMethod();
     });
-    actions.append(
+    (methodControls ?? actions).append(
       group(
         "label",
         "publish-setting grow",
@@ -4602,7 +5194,12 @@ function prControls(
   if (close && (layout === "detail" || !mainAction)) actions.append(close);
   if (layout === "detail") {
     if (auto) actions.append(auto);
-    if (merge) actions.append(merge);
+    if (merge)
+      actions.append(
+        ...(methodControls
+          ? [group("div", "goal-merge-action", merge, chosenMethod)]
+          : [merge]),
+      );
   } else if (mainAction) {
     if (noChecks && merge && mainAction !== merge) actions.append(merge);
     const menu = group("div", "pr-method-menu");
@@ -4818,6 +5415,7 @@ export function goalPublishPanel(
   goal: GoalDetail,
   message: string,
   refresh: (message?: string) => void,
+  delivery?: HTMLElement,
 ) {
   const publish = goal.publish;
   if (
@@ -4840,6 +5438,9 @@ export function goalPublishPanel(
       : publish.state === "pending" && goal.turn.reason.kind === "publishing"
         ? "公開待ち"
         : publishStateLabels[publish.state];
+  const displayState = delivery
+    ? stateLabel.replaceAll(" · ", "、")
+    : stateLabel;
   const state = isPr
     ? group(
         "div",
@@ -4848,7 +5449,7 @@ export function goalPublishPanel(
         sectionTitle("PR"),
         prHeaderLink(publish),
         chip(
-          stateLabel,
+          displayState,
           publish.state === "failed" ||
             publish.failure ||
             publish.checks === "failed" ||
@@ -4873,7 +5474,9 @@ export function goalPublishPanel(
           ? [chip("チェックなし", "neutral")]
           : []),
         ...prActionWarning(publish),
-        textElement("span", publish.branch, "grow meta"),
+        ...(!delivery
+          ? [textElement("span", publish.branch, "grow meta")]
+          : []),
         textElement(
           "span",
           `最終確認 ${formatTimestamp(publish.lastCheckedAt ?? null)}`,
@@ -4937,12 +5540,31 @@ export function goalPublishPanel(
     publish.autoMergeSource === "goal"
       ? "この Goal の設定"
       : "プロジェクトの既定値";
+  const settings = group(
+    "div",
+    "goal-section-content",
+    ...(!isPr
+      ? [
+          group(
+            "label",
+            "publish-setting",
+            textElement("span", "自動マージ"),
+            method,
+          ),
+          textElement("p", blocked ? `${source}。 ${blocked}` : source, "meta"),
+          ...(!blocked ? [setting] : []),
+        ]
+      : []),
+  );
+  if (delivery && !isPr) delivery.append(settings);
   return [
     group(
       "section",
-      "card stack goal-publish",
-      ...(!isPr ? [sectionTitle("PR 公開")] : []),
-      state,
+      delivery
+        ? "goal-section-content goal-publish"
+        : "card stack goal-publish",
+      ...(!isPr && !delivery ? [sectionTitle("PR 公開")] : []),
+      ...(isPr || !delivery ? [state] : []),
       ...(publish.humanReviewPaths?.length
         ? [
             facts([
@@ -4955,7 +5577,9 @@ export function goalPublishPanel(
         : []),
       ...(isPr
         ? [prDetailFacts(publish)]
-        : [facts([["ブランチ", publish.branch]])]),
+        : delivery
+          ? []
+          : [facts([["ブランチ", publish.branch]])]),
       ...(goal.prState === "open" && goal.status !== "cancelled"
         ? [
             prControls(
@@ -4965,6 +5589,7 @@ export function goalPublishPanel(
               goal.prActions ?? {},
               "detail",
               refresh,
+              delivery,
             ),
           ]
         : []),
@@ -5008,7 +5633,7 @@ export function goalPublishPanel(
             ),
           ]
         : []),
-      ...(goal.publishPreview
+      ...(!delivery && goal.publishPreview
         ? [goalPublishAction(channel, goal, refresh)]
         : []),
       ...(goal.nextAction &&
@@ -5016,26 +5641,7 @@ export function goalPublishPanel(
       goal.nextAction.discard
         ? [goalClosedDiscardAction(channel, goal, refresh)]
         : []),
-      ...(!isPr
-        ? [
-            group(
-              "div",
-              "stack",
-              group(
-                "label",
-                "publish-setting",
-                textElement("span", "自動マージ"),
-                method,
-              ),
-              textElement(
-                "p",
-                blocked ? `${source}。 ${blocked}` : source,
-                "meta",
-              ),
-              ...(!blocked ? [setting] : []),
-            ),
-          ]
-        : []),
+      ...(!isPr && !delivery ? [settings] : []),
       feedback,
     ),
   ];
@@ -5059,6 +5665,97 @@ function projectPublishSettings(
       "meta",
     ),
   ];
+}
+
+function goalPublication(
+  channel: OperatorRequest,
+  goal: GoalDetail,
+  message: string,
+  refresh: (message?: string) => void,
+  exportControls: HTMLElement,
+  baseControls: Node[],
+  opened: Set<string>,
+  prDecision?: PanelInboxItem,
+) {
+  const { publish } = goal;
+  const delivery = group("div", "goal-section-content");
+  const pr = goalPublishPanel(channel, goal, message, refresh, delivery);
+  const prContent = pr[0];
+  if (prDecision && prContent) {
+    prContent.className += " goal-pr-decision";
+    prContent.dataset.focusKey = `detail:${prDecision.id}`;
+    prContent.tabIndex = -1;
+  }
+  const base = group("div", "goal-section-content", ...baseControls);
+  const stale = Boolean(goal.baseUpdatePreview);
+  const commit = goal.baseCommit ?? goal.planningCommit;
+  // Offer 「届け方を変える」 only when it opens real settings.
+  const hasDelivery = delivery.childElementCount > 0;
+  const state =
+    publish.state === "disabled"
+      ? "PR 公開は無効です。"
+      : publish.state === "pending" && !goal.publishPreview
+        ? "未公開。全 Task の統合後に PR を作れます。"
+        : publish.state === "pending"
+          ? "未公開。PR を作れます。"
+          : `${publishStateLabels[publish.state]}。`;
+  return goalSection("公開", [
+    ...(publish.prNumber === undefined ? [textElement("p", state)] : []),
+    ...(goal.publishPreview ? [goalPublishAction(channel, goal, refresh)] : []),
+    ...(!exportControls.hidden ? [exportControls] : []),
+    facts([
+      [
+        "ブランチ",
+        textElement("code", publish.enabled ? publish.branch : goal.branch),
+      ],
+      ...(publish.enabled && publish.prNumber === undefined
+        ? [
+            ["マージ", `${publish.mergeMethod ?? "squash"}（既定）`] as [
+              string,
+              string,
+            ],
+          ]
+        : []),
+      [
+        "ベース",
+        group(
+          "div",
+          "goal-paths",
+          textElement("code", commit?.slice(0, 7) ?? publish.base ?? "—"),
+          ...(stale ? [cautionMark("ベースが古い")] : []),
+        ),
+      ],
+    ]),
+    ...pr,
+    group(
+      "div",
+      "goal-publication-links",
+      ...(baseControls.length
+        ? [
+            goalDisclosure(
+              "ベースを更新",
+              "ベースの更新を閉じる",
+              `goal-base:${goal.id}`,
+              opened,
+              base,
+            ),
+          ]
+        : []),
+      ...(hasDelivery
+        ? [
+            goalDisclosure(
+              "届け方を変える",
+              "届け方の設定を閉じる",
+              `goal-delivery:${goal.id}`,
+              opened,
+              delivery,
+            ),
+          ]
+        : []),
+    ),
+    ...(baseControls.length ? [base] : []),
+    ...(hasDelivery ? [delivery] : []),
+  ]);
 }
 
 export function goalBaseUpdate(
@@ -5518,7 +6215,7 @@ function problemReceipt(
 ) {
   const text =
     receipt === "retried"
-      ? [chip("受け付けました", "ai"), textElement("span", "· 順番待ち")]
+      ? [chip("受け付けました", "ai"), textElement("span", "順番待ち")]
       : [textElement("span", `${problem.goalRef} を取り消しました。`)];
   return group(
     "div",
@@ -5707,7 +6404,8 @@ export function createHostPanel(
   const now = disclosure(nowButton, nowPopover);
   const inlineGoals = new Set<string>();
   const openedGoalGroups = new Set<string>();
-  const selectedGoalTabs = new Map<string, GoalTab>();
+  const goalDisclosures = new Set<string>();
+  const goalDecisionDisclosures = new Map<string, GoalDecisionDisclosure>();
   const draftedPlans = new Set<string>();
   // Empty-decomposition drafts keep the button but keep showing their status.
   const draftedEmptyPlans = new Set<string>();
@@ -5728,7 +6426,12 @@ export function createHostPanel(
     yourTurn: 0,
   };
 
-  function planButton(ref: string, title: string, emptyDecomposition = false) {
+  function planButton(
+    ref: string,
+    title: string,
+    emptyDecomposition = false,
+    soleAction = false,
+  ) {
     const status = textElement("span", "", "muted");
     status.setAttribute("role", "status");
     const message = "下書きを入れました（Enter で送ります）";
@@ -5753,6 +6456,7 @@ export function createHostPanel(
         message,
         emptyDecomposition,
       );
+    if (button && soleAction) button.className = "btn primary";
     return group(
       "span",
       "plan-action",
@@ -5761,7 +6465,7 @@ export function createHostPanel(
     );
   }
 
-  function decompositionControls(goal: GoalSummary) {
+  function decompositionControls(goal: GoalSummary, soleAction = false) {
     if (goal.status !== "active") return [];
     const { decomposition } = goal;
     if (decomposition?.retryable) {
@@ -5789,6 +6493,7 @@ export function createHostPanel(
               retry.disabled = false;
             });
         },
+        soleAction ? "btn primary" : undefined,
       );
       retry.disabled = !channel;
       return [group("div", "rowline", status, retry)];
@@ -6010,7 +6715,7 @@ export function createHostPanel(
           ].includes(entry.turn.reason.kind)
             ? [turnReason(entry)]
             : []),
-        ].join("・") || turnReason(entry);
+        ].join("、") || turnReason(entry).replaceAll(" · ", "、");
       const option = textElement(
         "option",
         `${entry.ref} ${entry.title}（${state}）`,
@@ -6044,7 +6749,6 @@ export function createHostPanel(
 
   function detailAttention(
     goal: GoalDetail,
-    decisions: PanelInboxItem[],
     {
       block,
       taskProblems,
@@ -6057,7 +6761,7 @@ export function createHostPanel(
     const operator = channel;
     const cards: HTMLElement[] = [];
     const open = (id: string, label: string, key = "attention-task") =>
-      action(label, `${key}:${id}`, () => openTask(id));
+      action(label, `${key}:${id}`, () => openTask(id), "link");
     const watchFailure = (card: HTMLElement, taskId: string | null) => {
       if (!taskId) return;
       const failureItem = items.find(
@@ -6071,7 +6775,6 @@ export function createHostPanel(
     if (block) {
       const subject = goal.tasks.find(({ id }) => id === block.taskId);
       const card = goalAttentionCard(
-        "danger",
         hostCheckBlockLabels[block.status],
         { ref: block.taskRef, title: subject?.title ?? goal.title },
         "ホストチェックのブロックを解除するまで、作業は停止しています。",
@@ -6086,11 +6789,11 @@ export function createHostPanel(
       const retryable = rows.find((row) => "canRetry" in row);
       const context = retryable ?? problem;
       const card = goalAttentionCard(
-        "danger",
         problemReason(rows),
         {
           ref: problem.taskRef ?? goal.ref,
           title: task?.title ?? (problem.title || goal.title),
+          ...(task && { attempt: task.attempt }),
         },
         context.detail,
         ...(problem.taskId ? [open(problem.taskId, "失敗の出力")] : []),
@@ -6114,7 +6817,6 @@ export function createHostPanel(
       const { text } = taskFlowState(task, undefined, false, false);
       cards.push(
         goalAttentionCard(
-          "danger",
           failed ? failureReason(failed.code) : "Task に失敗",
           task,
           `Task が失敗しました（${text}）。`,
@@ -6141,71 +6843,7 @@ export function createHostPanel(
         ),
       );
     }
-    for (const item of decisions) {
-      const task = goal.tasks.find(({ id }) => id === item.subject.taskId);
-      const hostCheck = item.kind === "host-check";
-      const card = goalAttentionCard(
-        "attention",
-        hostCheck ? "ホスト検査の判断待ち" : "あなたの番",
-        {
-          ref: item.subject.taskRef ?? goal.ref,
-          title: task?.title ?? item.modelText ?? goal.title,
-        },
-        hostCheck
-          ? "ホストで実行する検査の内容を確認して、判断してください。"
-          : `${item.title}の内容を確認して、判断してください。`,
-        action(
-          hostCheck ? "ホスト検査の詳細を開く" : "判断待ちを開く",
-          `attention-decision:${item.id}`,
-          () =>
-            hostCheck
-              ? void openHostCheck(item)
-              : navigate({ tab: "decisions" }, item.id),
-          "btn primary",
-        ),
-      );
-      // The linked decision keeps its unread state until opened.
-      cards.push(card);
-    }
     const next = goal.nextAction;
-    if (next?.kind === "retry-decomposition") {
-      cards.push(
-        goalAttentionCard(
-          "attention",
-          "あなたの番",
-          goal,
-          "Task 分割を再試行してください。",
-          ...decompositionControls(goal),
-        ),
-      );
-    }
-    if (next?.kind === "empty-decomposition") {
-      cards.push(
-        goalAttentionCard(
-          "attention",
-          "あなたの番",
-          goal,
-          emptyDecompositionMessage,
-          planButton(goal.ref, goal.title, true),
-        ),
-      );
-    }
-    if (
-      next?.kind === "host-check" &&
-      !decisions.some(
-        (item) => "answer" in item && item.answer.id === next.proposal.id,
-      )
-    ) {
-      cards.push(
-        goalAttentionCard(
-          "attention",
-          "ホスト検査の判断待ち",
-          goal,
-          "ホストで実行する検査の内容を確認して、判断してください。",
-          goalHostCheckButton(goal, next.proposal),
-        ),
-      );
-    }
     if (publishFailure) {
       const [label, message] = publishFailures[publishFailure];
       const refreshAction = (feedback = "") => {
@@ -6218,7 +6856,6 @@ export function createHostPanel(
         next?.kind === "publish-failed" || next?.kind === "pr-closed";
       cards.push(
         goalAttentionCard(
-          "danger",
           label,
           goal,
           message,
@@ -6238,21 +6875,6 @@ export function createHostPanel(
           ...(link ? [link] : []),
           ...(publishMessages.get(goal.id)
             ? [textElement("p", publishMessages.get(goal.id)!, "meta")]
-            : []),
-        ),
-      );
-    }
-    if (goal.slow) {
-      const { elapsedMs, typicalMs, taskId, taskRef } = goal.slow;
-      const task = goal.tasks.find(({ id }) => id === taskId);
-      cards.push(
-        goalAttentionCard(
-          "caution",
-          `注意 ${slowLabel(goal.slow)}`,
-          { ref: taskRef ?? goal.ref, title: task?.title ?? goal.title },
-          `実行が ${executionDuration(elapsedMs)}続いています。${typicalMs === null ? "" : `この種類の実行はふだん ${executionDuration(typicalMs)}前後です。`}`,
-          ...(taskId
-            ? [open(taskId, "Task の詳細を開く", "attention-slow")]
             : []),
         ),
       );
@@ -7379,10 +8001,24 @@ export function createHostPanel(
             Boolean(item.subject.taskId && tasks.has(item.subject.taskId));
           const decisions = pending.filter(related);
           const goalDecisions = splitDecisions(decisions);
-          const decisionCard = (item: PanelInboxItem) =>
+          const humanDecisions = goalDecisions.human.filter(
+            ({ kind }) => kind !== "pr-merge",
+          );
+          const compact = goalDecisionDisclosures.get(detail.id) ?? {};
+          goalDecisionDisclosures.set(detail.id, compact);
+          if (!humanDecisions.some(({ id }) => id === compact.id)) {
+            compact.close?.();
+            delete compact.close;
+            delete compact.id;
+          }
+          const decisionCard = (
+            item: PanelInboxItem,
+            compactState?: GoalDecisionDisclosure,
+          ) =>
             inbox!.card(item, goalLink, {
               goalRef: detail.ref,
               surface: "goal",
+              ...(compactState && { compact: compactState }),
             });
           const recent = items.filter(
             (item) =>
@@ -7418,76 +8054,78 @@ export function createHostPanel(
               exportMessage,
               publishMessage,
             ],
-            () =>
-              goalDetail(
+            () => {
+              const otherActions: Node[] = [];
+              const next = detail.nextAction;
+              const soleAction = humanDecisions.length === 0;
+              if (next?.kind === "retry-decomposition")
+                otherActions.push(...decompositionControls(detail, soleAction));
+              if (next?.kind === "empty-decomposition")
+                otherActions.push(
+                  textElement("p", emptyDecompositionMessage, "meta"),
+                  planButton(detail.ref, detail.title, true, soleAction),
+                );
+              if (
+                detail.turn.reason.kind === "not-planned" &&
+                next?.kind !== "empty-decomposition"
+              )
+                otherActions.push(
+                  planButton(detail.ref, detail.title, false, soleAction),
+                );
+              if (
+                next?.kind === "host-check" &&
+                !humanDecisions.some(
+                  (item) =>
+                    "answer" in item && item.answer.id === next.proposal.id,
+                )
+              )
+                otherActions.push(goalHostCheckButton(detail, next.proposal));
+
+              return goalDetail(
                 detail,
                 goalDetailBar(detail, human, issues.abnormal),
-                detailAttention(detail, goalDecisions.human, issues, openTask),
-                issues.abnormal,
+                detailAttention(detail, issues, openTask),
                 running,
                 goalDecisions.human,
-                [
-                  group(
-                    "section",
-                    "card goal-now",
-                    sectionTitle("いま"),
-                    goalTurn(detail, true, false, goalListGroup(detail)),
-                    ...running.map((row) =>
-                      runningLine(row, () => selectRun(row), detail.ref),
-                    ),
-                    ...(detail.turn.reason.kind === "not-planned"
-                      ? [planButton(detail.ref, detail.title)]
-                      : []),
-                  ),
-                  ...(inbox &&
-                  goalDecisions.human.some((item) => item.kind !== "pr-merge")
-                    ? [
-                        group(
-                          "section",
-                          "stack",
-                          sectionTitle("あなたの番"),
-                          ...goalDecisions.human
-                            .filter((item) => item.kind !== "pr-merge")
-                            .map(decisionCard),
-                        ),
-                      ]
-                    : []),
-                  ...(inbox && goalDecisions.ai.length
-                    ? [
-                        aiSection(
-                          goalDecisions.ai,
-                          `goal:${detail.id}`,
-                          inbox.openedSections,
-                          decisionCard,
-                        ),
-                      ]
-                    : []),
-                ],
+                inbox
+                  ? humanDecisions.map((item) => decisionCard(item, compact))
+                  : [],
+                otherActions,
                 goalDelegation(detail, channel, savedPolicy),
                 recent,
                 openTask,
                 watch,
-                [
-                  ...goalPublishPanel(
-                    channel,
-                    detail,
-                    publishMessage,
-                    (message = "") => {
-                      publishMessages.set(detail.id, message);
-                      previousView = "";
-                      void refresh();
-                    },
-                  ),
+                inbox && goalDecisions.ai.length
+                  ? [
+                      aiSection(
+                        goalDecisions.ai,
+                        `goal:${detail.id}`,
+                        inbox.openedSections,
+                        (item) => decisionCard(item),
+                      ),
+                    ]
+                  : [],
+                goalPublication(
+                  channel,
+                  detail,
+                  publishMessage,
+                  (message = "") => {
+                    publishMessages.set(detail.id, message);
+                    previousView = "";
+                    void refresh();
+                  },
                   goalExport(channel, detail, exportMessage, (message) => {
                     exportMessages.set(detail.id, message);
                     previousView = "";
                     void refresh(false);
                   }),
-                  ...goalBaseUpdate(channel, detail, goalRefresh()),
-                ],
-                selectedGoalTabs.get(detail.id) ?? "overview",
-                (tab) => selectedGoalTabs.set(detail.id, tab),
-              ),
+                  goalBaseUpdate(channel, detail, goalRefresh()),
+                  goalDisclosures,
+                  goalDecisions.human.find(({ kind }) => kind === "pr-merge"),
+                ),
+                goalDisclosures,
+              );
+            },
             undefined,
             detail,
           );
