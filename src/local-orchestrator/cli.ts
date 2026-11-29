@@ -877,7 +877,8 @@ async function execute(
             ...(verificationNote ? { verificationNote } : {}),
             ...(executorFailure && { executorFailure }),
             ...((failure?.code === "env-missing" ||
-              failure?.code === "env-update-disabled") && {
+              failure?.code === "env-update-disabled" ||
+              failure?.code === "verification-infrastructure") && {
               code: failure.code,
               next: failure.next,
             }),

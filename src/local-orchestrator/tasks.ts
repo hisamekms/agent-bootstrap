@@ -18,6 +18,7 @@ import { planEnvironment } from "../environments/layers.ts";
 import {
   environmentMissingReason,
   environmentUpdateDisabledReason,
+  verificationInfrastructureReason,
 } from "./operator-attention.ts";
 import {
   hasDerivedLockConflict,
@@ -747,7 +748,8 @@ export function createTaskExecutor(options: {
         ? {
             async verify(id, observed) {
               verificationResult = observed;
-              const passed = await integration.verifyCandidate(id);
+              const { passed, failure } = await integration.verifyCandidate(id);
+              if (failure) observed.code = failure;
               if (passed && observed.environmentArchiveDigest !== undefined) {
                 const { candidate } = await integration.currentCandidate();
                 const tree = await LocalGitIntegration.committedTree(
@@ -1345,6 +1347,12 @@ export async function runTask(
           async (runId, observed) => {
             const passed = await verify(runId, observed);
             verifiedArchiveDigest = observed.environmentArchiveDigest ?? null;
+            if (!passed && observed.code === "verification-infrastructure")
+              return {
+                value: false,
+                code: observed.code,
+                result: { next: verificationInfrastructureReason },
+              };
             return {
               value: passed,
               ...(passed
@@ -1691,7 +1699,10 @@ export async function integrateApprovedProposal(
                             ? "host-error"
                             : "verification-failed"),
                         ...(failure && {
-                          next: environmentMissingReason(true),
+                          next:
+                            failure === "verification-infrastructure"
+                              ? verificationInfrastructureReason
+                              : environmentMissingReason(true),
                         }),
                       }),
                   tokens: 0,
@@ -1704,8 +1715,14 @@ export async function integrateApprovedProposal(
         : { allowUnverified: true }),
     });
     if (outcome === "denied") {
-      const last = (await journal.read()).at(-1);
-      if (last?.kind === "denied") code = last.reason;
+      const [verification, last] = (await journal.read()).slice(-2);
+      if (last?.kind === "denied")
+        code =
+          last.reason === "verification" &&
+          verification?.kind === "verification.finished" &&
+          verification.failure === "infrastructure"
+            ? "verification-infrastructure"
+            : last.reason;
     }
   } catch (error) {
     if (

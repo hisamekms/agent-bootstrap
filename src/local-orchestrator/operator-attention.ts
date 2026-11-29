@@ -100,6 +100,7 @@ const failureLabels = new Map([
   ["timed-out", "時間切れ"],
   ["unsafe-input-symlink", "入力のシンボリックリンクが不正"],
   ["verification-failed", "検証の失敗"],
+  ["verification-infrastructure", "検証環境の失敗"],
   ["volume-detached", "ボリュームの切断"],
 ]);
 
@@ -118,6 +119,9 @@ export function environmentMissingReason(verification: boolean): string {
     ? "変更候補のキーの環境がありません。environment build はローカルの main にコミットされた内容だけをビルドします。変更候補が依存関係の宣言を変更して新しい環境が必要な場合は、environment.autoBuild を有効にしてください。"
     : "このキーの環境がありません。agent-bootstrap environment build --target <dir> --allow-network を実行するか、environment.autoBuild を有効にしてください。";
 }
+
+export const verificationInfrastructureReason =
+  "検証環境の失敗で、テストの結果ではありません。Task を再試行してください。";
 
 export const environmentUpdateDisabledReason =
   "依存を更新するには、非公開の設定で environment.enabled と environment.autoBuild を有効にしてから Task を再試行してください。";

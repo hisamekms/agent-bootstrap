@@ -45,6 +45,7 @@ import {
   environmentUpdateDisabledReason,
   failureLabel,
   failureReason,
+  verificationInfrastructureReason,
 } from "./operator-attention.ts";
 import {
   goalEstimate,
@@ -1596,9 +1597,11 @@ export function operatorTask(
             }
           : timing?.failureCode === "env-update-disabled"
             ? { next: environmentUpdateDisabledReason }
-            : isCodexFailureCode(timing?.failureCode)
-              ? { next: codexFailureActions[timing.failureCode] }
-              : failureNote && { next: failureNote }),
+            : timing?.failureCode === "verification-infrastructure"
+              ? { next: verificationInfrastructureReason }
+              : isCodexFailureCode(timing?.failureCode)
+                ? { next: codexFailureActions[timing.failureCode] }
+                : failureNote && { next: failureNote }),
         ...(rejectedPaths && { rejectedPaths }),
       },
     }),

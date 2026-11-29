@@ -15,6 +15,10 @@ import {
   type GoalContent,
 } from "../src/local-orchestrator/model.ts";
 import {
+  failureLabel,
+  verificationInfrastructureReason,
+} from "../src/local-orchestrator/operator-attention.ts";
+import {
   MAX_TASK_RETRIES,
   MAX_TASK_RETRY_OVERRIDES,
 } from "../src/local-orchestrator/store.ts";
@@ -662,6 +666,63 @@ test("Verification journal decodes a timeout with evidence and requires concern"
   assert.partialDeepStrictEqual(problem, {
     taskId: id,
     cleanupFailedSandboxIds: [event.cleanupFailedSandboxId],
+  });
+});
+
+test("Verification infrastructure evidence is decoded and exposed in Task detail", async () => {
+  using state = orchestratorFixture("lo-read-");
+  const { root, store } = state;
+  const id = setup(store).task("Verification environment failed");
+  mkdirSync(join(root, "integrations", id), { recursive: true, mode: 0o700 });
+  const journal = taskJournal(root, id, 0);
+  const legacy = {
+    kind: "verification.finished",
+    run: randomUUID(),
+    digest: "d".repeat(64),
+    review: "concern",
+  } as const;
+  const base = { ...legacy, run: randomUUID() };
+  const note = "Verification environment failed (sandbox outcome: failed).";
+  const infra = {
+    ...base,
+    failure: "infrastructure",
+    sandboxOutcome: "failed",
+    notes: await journal.saveNote(note),
+  } as const;
+  await journal.append(0, legacy);
+  for (const invalid of [
+    { ...base, sandboxOutcome: "failed" },
+    { ...base, failure: "infrastructure" },
+    { ...infra, review: "revise" },
+    { ...infra, tests: { passed: 1, failed: 0 } },
+    { ...infra, sandboxOutcome: "ok" as never },
+    { ...infra, sandboxOutcome: "denied" as never },
+    { ...infra, cleanupFailedSandboxId: "fixture" },
+    { ...infra, tailDigest: "invalid" },
+    { ...infra, extra: "field" },
+  ] as const)
+    await assert.rejects(
+      journal.append(1, invalid),
+      /Invalid integration event fields/,
+    );
+  await journal.append(1, infra);
+  assert.deepEqual(
+    (await journal.read()).map(({ at: _at, ...event }) => event),
+    [legacy, infra],
+  );
+
+  assert.ok(store.claimTask(id));
+  store.failTask(id, "verification-infrastructure");
+  const detail = await readOperatorTask(store, root, id);
+  assert.equal(failureLabel("verification-infrastructure"), "検証環境の失敗");
+  assert.partialDeepStrictEqual(detail?.failure, {
+    code: "verification-infrastructure",
+    next: verificationInfrastructureReason,
+  });
+  assert.equal(detail?.verificationNote, note);
+  assert.partialDeepStrictEqual(detail?.verificationRounds[0], {
+    verdict: "concern",
+    note,
   });
 });
 

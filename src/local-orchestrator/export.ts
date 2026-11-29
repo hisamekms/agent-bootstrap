@@ -85,6 +85,7 @@ const failureCodes = [
   "timed-out",
   "verification",
   "verification-failed",
+  "verification-infrastructure",
   "write-failed",
   "unsafe-repository",
   "invalid-object",

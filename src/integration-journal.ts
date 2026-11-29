@@ -108,7 +108,9 @@ type EventDetails = {
       | "env-lock-mismatch"
       | "env-output-collision"
       | "env-missing"
+      | "infrastructure"
       | "timed-out";
+    readonly sandboxOutcome?: "failed" | "cancelled";
     readonly tests?: { readonly passed: number; readonly failed: number };
     readonly tailDigest?: string;
     readonly notes?: string;
@@ -198,10 +200,13 @@ function decode(value: unknown): IntegrationEvent {
     kind === "verification.finished" && Object.hasOwn(data, "failure");
   const missingEnvironment = hasFailure && data.failure === "env-missing";
   const timedOut = hasFailure && data.failure === "timed-out";
+  const infrastructure = hasFailure && data.failure === "infrastructure";
+  const hasSandboxOutcome =
+    kind === "verification.finished" && Object.hasOwn(data, "sandboxOutcome");
   if (
     missingEnvironment
       ? data.review !== "failed"
-      : timedOut
+      : timedOut || infrastructure
         ? data.review !== "concern"
         : hasFailure &&
           (data.review !== "revise" ||
@@ -221,16 +226,22 @@ function decode(value: unknown): IntegrationEvent {
     kind === "verification.finished" &&
     Object.hasOwn(data, "cleanupFailedSandboxId");
   if (
+    infrastructure !== hasSandboxOutcome ||
+    (hasSandboxOutcome &&
+      data.sandboxOutcome !== "failed" &&
+      data.sandboxOutcome !== "cancelled") ||
     (hasCleanupFailedSandboxId &&
       (!timedOut ||
         typeof data.cleanupFailedSandboxId !== "string" ||
         !/^[a-zA-Z0-9_-]{1,128}$/.test(data.cleanupFailedSandboxId))) ||
     (hasTailDigest &&
-      ((!timedOut && (hasFailure || data.review !== "revise")) ||
+      ((!timedOut &&
+        !infrastructure &&
+        (hasFailure || data.review !== "revise")) ||
         typeof data.tailDigest !== "string" ||
         !fields.digest.test(data.tailDigest))) ||
     (hasVerificationNotes &&
-      ((!hasTailDigest && !timedOut) ||
+      ((!hasTailDigest && !timedOut && !infrastructure) ||
         typeof data.notes !== "string" ||
         !fields.notes.test(data.notes))) ||
     (hasExecutorNotes &&
@@ -307,6 +318,7 @@ function decode(value: unknown): IntegrationEvent {
     hasOperatorInstructionDigest,
     hasChangedPaths,
     hasFailure,
+    hasSandboxOutcome,
     hasTests,
     hasTailDigest,
     hasVerificationNotes,
@@ -345,6 +357,7 @@ function decode(value: unknown): IntegrationEvent {
   if (
     hasTests &&
     (missingEnvironment ||
+      infrastructure ||
       !validTests(data.tests) ||
       (data.review === "pass" && (data.tests as { failed: number }).failed > 0))
   )
