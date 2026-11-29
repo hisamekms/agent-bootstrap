@@ -170,7 +170,7 @@ function policySummary(effective: TaskDetail["effectiveIntegrationPolicy"]) {
   return [
     textElement(
       "p",
-      `適用中の判断者: ${policy === "human" ? "人" : "AI"} · ${settingLabel(effective)}`,
+      `適用中の判断者: ${policy === "human" ? "人" : "AI"}、${settingLabel(effective)}`,
     ),
     ...(supersededProposal
       ? [

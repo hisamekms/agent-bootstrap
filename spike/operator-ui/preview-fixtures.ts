@@ -769,6 +769,12 @@ export function createPreviewMethods(
   disarmFailed.status = "cancelled";
   updatePrActions(disarmFailed);
   main.baseUpdatePreview = { from: baseCommit, to: nextBase };
+  main.description =
+    "CSV の列名が変わっても、領収書を取り込めるようにする。日付が空欄の場合は `null` として保存する。\n\n## 確認すること\n- 旧形式の CSV を読み込む\n- 既存の領収書データを保つ";
+  main.acceptance = [
+    "列の並びを変えても読み込める。",
+    "空の日付を `null` として保存する。",
+  ];
   main.policyOverrides["task-registration"] = "human";
   exportable.policyOverrides.integration = "human";
   const earlierFailure = task(
