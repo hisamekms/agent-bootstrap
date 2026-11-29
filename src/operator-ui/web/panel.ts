@@ -477,7 +477,7 @@ function proposalKeyFacts(proposal: ReviewableProposal) {
 }
 
 function delegationExplanation(gates: readonly (keyof typeof gateLabels)[]) {
-  return `承認すると、この先の判断を AI に任せる設定が入ります（${gates.map((gate) => gateLabels[gate]).join("、")}）。`;
+  return `提案では、この先の判断を AI に任せるよう求めています（${gates.map((gate) => gateLabels[gate]).join("、")}）。実際の判断者はホストが適用する設定で決まります。`;
 }
 
 function warningSummary(label: string, explanation: string, key: string) {
@@ -501,7 +501,7 @@ function delegationWarning(
   key: string,
 ) {
   return warningSummary(
-    "委任を拡大",
+    "委任拡大の提案",
     delegationExplanation(gates),
     `delegation:${key}`,
   );

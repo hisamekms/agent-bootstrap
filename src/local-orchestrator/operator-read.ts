@@ -35,7 +35,8 @@ import {
   type InboxItem,
   type InboxSource,
 } from "./inbox.ts";
-import { GATES, goalBranch } from "./model.ts";
+import type { EffectivePolicy, RuleGate } from "./delegation.ts";
+import { GATES, goalBranch, type Policy } from "./model.ts";
 import {
   countYourTurn,
   environmentMissingReason,
@@ -1083,7 +1084,7 @@ export function operatorGoal(store: OrchestratorStore, key: string) {
   const goal = store.getGoal(key);
   if (!goal) return null;
   const { id } = goal;
-  const { description, acceptance, scope } = goal.content;
+  const { description, acceptance, policies, scope } = goal.content;
   const summary = goalSummary(
     store,
     goal,
@@ -1097,6 +1098,13 @@ export function operatorGoal(store: OrchestratorStore, key: string) {
   const pr = store.goalPublishRecord(id)?.pr;
   const paths = store.goalReviewPathsIfAvailable(id, pr);
   const publishPreview = goalPublishPreview(store, goal, summary.publish);
+  function effectivePolicy(gate: RuleGate) {
+    return policyDisplay(
+      store.effectivePolicy(gate, { goalId: id }),
+      policies?.[gate],
+      "goal",
+    );
+  }
   return {
     ...summary,
     publish: goalPublishView(store, goal, paths),
@@ -1111,9 +1119,27 @@ export function operatorGoal(store: OrchestratorStore, key: string) {
     baseCommit: goal.baseCommit,
     branch: goalBranch(id),
     policyOverrides: store.goalPolicyOverrides(id),
+    effectivePolicies: {
+      "task-registration": effectivePolicy("task-registration"),
+      integration: effectivePolicy("integration"),
+    },
     autoMergeConfirmations: store.goalAutoMergeConfirmations(id),
     tasks: taskSummaries(store, id),
     timeline: store.operatorGoalTimeline(id),
+  };
+}
+
+function policyDisplay(
+  effective: EffectivePolicy,
+  policy: Policy | undefined,
+  source: "goal" | "task",
+) {
+  return {
+    ...effective,
+    ...(policy !== undefined &&
+      policy !== effective.policy && {
+        supersededProposal: { source, policy },
+      }),
   };
 }
 
@@ -1166,6 +1192,7 @@ export function operatorTask(store: OrchestratorStore, key: string) {
       : undefined;
   const goal = store.getGoal(goalId)!;
   const pr = store.goalPublishRecord(goalId)?.pr;
+  const taskIntegrationProposal = task.content.policies?.integration;
   return {
     ...taskSummary(task, context),
     goalId,
@@ -1180,9 +1207,11 @@ export function operatorTask(store: OrchestratorStore, key: string) {
     paths,
     budgets,
     integrationPolicy: store.taskPolicyOverride(id),
-    effectiveIntegrationPolicy: store.effectivePolicy("integration", {
-      taskId: id,
-    }),
+    effectiveIntegrationPolicy: policyDisplay(
+      store.effectivePolicy("integration", { taskId: id }),
+      taskIntegrationProposal ?? goal.content.policies?.integration,
+      taskIntegrationProposal === undefined ? "goal" : "task",
+    ),
     tokensUsed: usage.tokens,
     tokensIncomplete: usage.usage === "unavailable",
     executions,

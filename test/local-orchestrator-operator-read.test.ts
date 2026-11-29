@@ -5,8 +5,12 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { VERIFICATION_NOTE_LIMIT_BYTES } from "../src/integration-journal.ts";
 import { createCredentialScanner } from "../src/local-orchestrator/credential-scan.ts";
-import { goalBranch } from "../src/local-orchestrator/model.ts";
 import {
+  goalBranch,
+  type GoalContent,
+} from "../src/local-orchestrator/model.ts";
+import {
+  operatorGoal,
   operatorGoalList,
   operatorProblems,
   operatorProposal,
@@ -69,14 +73,22 @@ function verificationFixture(directory: string, taskId: string, retry = 0) {
   };
 }
 
-function setup(store: ReturnType<typeof orchestratorFixture>["store"]) {
+function setup(
+  store: ReturnType<typeof orchestratorFixture>["store"],
+  policies?: GoalContent["policies"],
+) {
   const approve = ({ id, digest }: { id: string; digest: string }) =>
     store.decide(id, {
       digest,
       decision: "approve",
       answerer: { kind: "human" },
     });
-  const goalId = approve(store.proposeGoal(goal, { kind: "operator" })).goalId!;
+  const goalId = approve(
+    store.proposeGoal(
+      { ...goal, ...(policies && { policies }) },
+      { kind: "operator" },
+    ),
+  ).goalId!;
   store.recordGoalCommit(goalId, base, "base");
   const task = (title: string, paths = ["src/a.ts"]) => {
     const receipt = store.proposeTask(
@@ -98,6 +110,31 @@ function setup(store: ReturnType<typeof orchestratorFixture>["store"]) {
   };
   return { approve, goalId, task };
 }
+
+test("Goal and Task details distinguish an explicit default from a superseded proposal", () => {
+  using state = orchestratorFixture("lo-read-");
+  const { store } = state;
+  const { goalId, task } = setup(store, { integration: "human" });
+  const taskId = task("Integration policy");
+  assert.deepEqual(operatorGoal(store, goalId)?.effectivePolicies.integration, {
+    policy: "human",
+    source: "goal",
+  });
+  store.setProjectDefaults({ integration: "agent" }, { kind: "operator" });
+  const effective = {
+    policy: "agent",
+    source: "default",
+    supersededProposal: { source: "goal", policy: "human" },
+  };
+  assert.deepEqual(
+    operatorGoal(store, goalId)?.effectivePolicies.integration,
+    effective,
+  );
+  assert.deepEqual(
+    operatorTask(store, taskId)?.effectiveIntegrationPolicy,
+    effective,
+  );
+});
 
 test("Task detail shows the passing Verification and the preceding failures", async () => {
   using state = orchestratorFixture("lo-read-");

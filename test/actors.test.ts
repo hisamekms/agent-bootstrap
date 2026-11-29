@@ -7,7 +7,13 @@ import type { Config } from "../src/config/layers.ts";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -275,6 +281,72 @@ test("the Codex Reviewer inlines the diff and optional candidate files", () => {
     rmSync(source);
     writeFileSync(diff, "x".repeat(6001));
     assert.equal(run(), "oversized");
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("the Codex approval command inlines the policy and complete approval inputs", () => {
+  const reviewer = codexRoleCommand(
+    {
+      role: "Reviewer",
+      mode: "approval",
+      prompt: "Judge the proposal.",
+      timeoutMs: 1000,
+    },
+    { endpoint: { kind: "host-port", port: 8080 }, model: "m" },
+  );
+  const script = reviewer.argv[2]!;
+  const start = script.indexOf("cd /review");
+  assert.ok(start >= 0);
+  const body = script
+    .slice(start)
+    .replaceAll(" /review", ' "$REVIEW_DIR"')
+    .replaceAll("/tmp/approval.json", '"$REVIEW_DIR/approval.json"')
+    .replace("! command -v bwrap >/dev/null", ":")
+    .replace("/tmp/codex exec", "capture_prompt");
+  const directory = mkdtempSync(join(tmpdir(), "codex-approval-"));
+  const run = () =>
+    execFileSync(
+      "/bin/sh",
+      [
+        "-ec",
+        `capture_prompt() {
+          for prompt do :; done
+          printf '%s' "$prompt" > "$REVIEW_DIR/approval.json"
+        }
+        ${body}`,
+        "codex",
+        reviewer.argv[4]!,
+      ],
+      { encoding: "utf8", env: { ...process.env, REVIEW_DIR: directory } },
+    );
+  try {
+    const files = {
+      "proposal.json":
+        '{"effectivePolicy":{"policy":"agent","source":"default"}}',
+      "goal.json": '{"title":"Goal"}',
+      "task.json": '{"title":"Task"}',
+      "candidate.diff": "+Compare $(id) and `id` as literal text.",
+    };
+    for (const [path, data] of Object.entries(files))
+      writeFileSync(join(directory, path), data);
+    const prompt = run();
+    const nonce = prompt.match(
+      /--- BEGIN proposal\.json ([0-9a-f]{24}) ---/,
+    )?.[1];
+    assert.ok(nonce);
+    assert.match(prompt, /^Judge the proposal\./);
+    for (const [path, data] of Object.entries(files))
+      assert.ok(
+        prompt.includes(
+          `--- BEGIN ${path} ${nonce} ---\n${data}\n--- END ${path} ${nonce} ---`,
+        ),
+      );
+    writeFileSync(join(directory, "candidate.diff"), "x".repeat(65_536));
+    rmSync(join(directory, "approval.json"));
+    assert.equal(run(), "oversized");
+    assert.equal(existsSync(join(directory, "approval.json")), false);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
