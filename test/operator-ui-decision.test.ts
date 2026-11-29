@@ -3686,6 +3686,12 @@ test("an empty successful decomposition offers the Concierge draft in the Goal l
   await settle();
   assert.equal(focuses, 1);
   assert.equal(findAction("plan:G1", attention)?.disabled, false);
+  await host.refresh();
+  const refreshed = goals.find(({ className }) =>
+    className.includes("goal-attention"),
+  )!;
+  assert.match(refreshed.visibleText, /下書きを入れました/);
+  assert.equal(findAction("plan:G1", refreshed)?.textContent, label);
   assert.deepEqual(drafts, [
     { text: `G1「${goal.title}」が承認されました。Task に分けてください。` },
   ]);

@@ -5366,6 +5366,8 @@ export function createHostPanel(
   const openedGoalGroups = new Set<string>();
   const selectedGoalTabs = new Map<string, GoalTab>();
   const draftedPlans = new Set<string>();
+  // Empty-decomposition drafts keep the button but keep showing their status.
+  const draftedEmptyPlans = new Set<string>();
   const tracks = new Map<
     string,
     { ref: string; title: string; goal?: GoalSummary }
@@ -5388,7 +5390,8 @@ export function createHostPanel(
     status.setAttribute("role", "status");
     const message = "下書きを入れました（Enter で送ります）";
     const alreadyDrafted = !emptyDecomposition && draftedPlans.has(ref);
-    if (alreadyDrafted) status.textContent = message;
+    if (alreadyDrafted || (emptyDecomposition && draftedEmptyPlans.has(ref)))
+      status.textContent = message;
     const button =
       channel &&
       draftButton(
@@ -5400,7 +5403,7 @@ export function createHostPanel(
         planningDraft(ref, title),
         status,
         () => {
-          if (!emptyDecomposition) draftedPlans.add(ref);
+          (emptyDecomposition ? draftedEmptyPlans : draftedPlans).add(ref);
           focusConcierge();
           void refresh(false);
         },
@@ -6994,6 +6997,7 @@ export function createHostPanel(
               decisionSnapshot(human),
               problems,
               draftedPlans.has(detail.ref),
+              draftedEmptyPlans.has(detail.ref),
               exportMessage,
               publishMessage,
             ],
@@ -7173,6 +7177,7 @@ export function createHostPanel(
               decisionSnapshot(pending),
               inbox?.revision,
               [...draftedPlans],
+              [...draftedEmptyPlans],
               [...publishMessages],
             ],
             () => renderGoalList(human),

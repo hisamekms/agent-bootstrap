@@ -715,6 +715,7 @@ export function operatorGoalTurn(
     queued,
     planned,
     exportable,
+    pendingTaskProposals,
   } = facts;
   const record = store.goalPublishRecord(goal.id);
   const pr = record?.pr;
@@ -792,6 +793,9 @@ export function operatorGoalTurn(
   if (queued || progress.awaitingIntegration > 0)
     return { owner: "ai", reason: { kind: "queued" } } as const;
 
+  // Task proposals the panel cannot answer are still the AI's to decide.
+  if (goal.status === "active" && progress.total === 0 && pendingTaskProposals)
+    return { owner: "ai", reason: { kind: "queued" } } as const;
   if (goal.status === "active" && progress.total === 0 && planned)
     return {
       owner: "human",

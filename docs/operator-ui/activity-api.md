@@ -52,7 +52,8 @@ items whose Goal falls outside the Goal list limit. A decision on a Goal in
 answer are excluded. Each grouped problem from `problem.list` with no Goal
 also counts once. Pending, queued, and running automatic decomposition
 belong to **AI の番**. Retryable decomposition contributes one Goal to
-**あなたの番**. Marking an item seen keeps it in the count.
+**あなたの番**, and so does a Goal with `empty-decomposition`. Marking an
+item seen keeps it in the count.
 
 Send `activity.subscribe` with empty params before the first
 `activity.get`. The host acknowledges with `{"subscribed":true}` and
@@ -80,6 +81,8 @@ decomposition. Legacy Goals without an intent have `decomposition: null`.
 | `stopped` | `cancelled` or `failed` with `taskRef` and `code`                      | The Goal is cancelled or a Task has failed. The first failed Task in registration order supplies the reason.                   |
 | `ai`      | `decomposing`                                                          | Automatic decomposition is pending on an empty Goal or its Planner execution is queued or running.                             |
 | `ai`      | `planning`, `running` with `actor` and nullable `taskRef`, or `queued` | First running execution, then a running Task between executions, then queued work or a Task awaiting integration.              |
+| `ai`      | `queued`                                                               | An active Goal has no Tasks and a pending Task-registration proposal that only an AI answerer may answer.                      |
+| `human`   | `empty-decomposition`                                                  | An active Goal has no Tasks, a successful Planner execution, and no pending Task-registration proposals.                       |
 | `idle`    | `not-planned`                                                          | An active Goal has no decomposition intent, no Tasks, and no queued, running, or successful Planner execution.                 |
 | `done`    | `exportable` or `completed`                                            | The Goal is complete or all its registered Tasks have succeeded. A recorded base or integrated head makes the Goal exportable. |
 | `idle`    | `idle`                                                                 | The Goal has no current work or earlier condition.                                                                             |
@@ -94,8 +97,13 @@ proposal, Task, and action eligibility needed by the panel. The panel keeps
 cancelled Goals in the completed group and displays `lastTask`, selected by
 the latest Task status event. `decomposing` places the Goal in **AI の番**
 with “Task に分けています”. `retry-decomposition` places it in **あなたの番**
-with “Task 分割を再試行”. The Concierge planning draft is available for
-legacy Goals with `not-planned`. Concierge continues to use `turn.owner`.
+with “Task 分割を再試行”. `empty-decomposition` places it in **あなたの番**
+with a “Concierge に Task 分割を頼む” draft button, because the Planner
+finished without leaving a Task, for example after every proposed Task was
+rejected. This also covers legacy planned Goals. It reverses the earlier rule
+that automatic decomposition gives the operator a turn only when retry is
+available. The Concierge planning draft is available for legacy Goals with
+`not-planned`. Concierge continues to use `turn.owner`.
 
 Goal detail includes `hostCheckBlock` when a blocked host check belongs to
 that Goal, with the affected Task ID, ref, and status. A registered Task

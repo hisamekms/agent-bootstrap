@@ -292,6 +292,26 @@ test("successful automatic decomposition with all proposed Tasks rejected become
   assert.equal(operatorActivity(source).yourTurn, 1);
 });
 
+test("successful decomposition with an agent-delegated pending Task proposal stays the AI's turn", () => {
+  using state = orchestratorFixture("refs-decomposition-agent-");
+  const { store, root } = state;
+  const id = goal(store);
+  const source = { store, target: root };
+  store.setProjectDefaults({ "task-registration": "agent" }, operator);
+  const executionId = store.enqueueGoalDecomposition(id);
+  assert.ok(executionId);
+  store.startExecution(executionId);
+  const pending = store.proposeTask({ ...taskContent, goalId: id }, operator);
+  assert.equal(pending.status, "pending");
+  store.finishExecution(executionId, "succeeded");
+  for (const goal of [operatorGoalList(store)[0], operatorGoal(store, id)]) {
+    assert.equal(goal?.progress.total, 0);
+    assert.deepEqual(goal?.turn, { owner: "ai", reason: { kind: "queued" } });
+    assert.notDeepEqual(goal?.nextAction, { kind: "empty-decomposition" });
+  }
+  assert.equal(operatorActivity(source).yourTurn, 0);
+});
+
 test("activity lists parallel executions and waiting tasks, and derives goal turns", async () => {
   using state = orchestratorFixture("refs-turn-");
   const { store, root } = state;

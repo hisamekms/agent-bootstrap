@@ -7008,8 +7008,15 @@ ${result.tail}`,
     let total = 0;
     const byGoal = new Map<string, number>();
     const hostCheckByGoal = new Map<string, { id: string; digest: string }>();
+    // Task registrations still open for any answerer, including an agent.
+    const pendingTasksByGoal = new Map<string, number>();
     for (const { goalId, ...row } of rows) {
       const proposal = proposalRecord(row);
+      if (proposal.kind === "task" && goalId !== null)
+        pendingTasksByGoal.set(
+          goalId,
+          (pendingTasksByGoal.get(goalId) ?? 0) + 1,
+        );
       if (
         !forPublish &&
         proposal.kind === "host-check" &&
@@ -7046,7 +7053,7 @@ ${result.tail}`,
           });
       }
     }
-    return { total, byGoal, hostCheckByGoal };
+    return { total, byGoal, hostCheckByGoal, pendingTasksByGoal };
   }
 
   goalTurnFacts(goalIds: readonly string[]) {
@@ -7058,10 +7065,11 @@ ${result.tail}`,
       const selected = JSON.stringify(
         goalIds.map((id) => this.#goalId(identifier(id))),
       );
-      const { byGoal: approvals, hostCheckByGoal } = this.#panelActionCounts(
-        selected,
-        forPublish,
-      );
+      const {
+        byGoal: approvals,
+        hostCheckByGoal,
+        pendingTasksByGoal,
+      } = this.#panelActionCounts(selected, forPublish);
       const rows = this.#db
         .query<{
           goalId: string;
@@ -7174,6 +7182,7 @@ ${result.tail}`,
               },
               approvals: approvals.get(goalId) ?? 0,
               hostCheck: hostCheckByGoal.get(goalId),
+              pendingTaskProposals: pendingTasksByGoal.get(goalId) ?? 0,
             },
           ],
         ),
