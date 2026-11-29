@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readdirSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { VERIFICATION_NOTE_LIMIT_BYTES } from "../src/integration-journal.ts";
@@ -9,6 +10,10 @@ import {
   goalBranch,
   type GoalContent,
 } from "../src/local-orchestrator/model.ts";
+import {
+  MAX_TASK_RETRIES,
+  MAX_TASK_RETRY_OVERRIDES,
+} from "../src/local-orchestrator/store.ts";
 import {
   operatorGoal,
   operatorGoalList,
@@ -23,6 +28,88 @@ import {
 import { taskJournal } from "../src/local-orchestrator/tasks.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
 import { isProposal } from "../src/operator-ui/web/protocol.ts";
+
+const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
+  Database: new (filename: string) => {
+    exec(sql: string): unknown;
+    close(): void;
+  };
+};
+
+test("retry override is offered on all Workplace reads only while an override remains", async () => {
+  using state = orchestratorFixture("lo-retry-offer-");
+  const { store } = state;
+  const { goalId, task } = setup(store);
+  const id = task("Failed Task");
+  const limit = MAX_TASK_RETRIES;
+  const overrideLimit = MAX_TASK_RETRY_OVERRIDES;
+  const offers = () => {
+    const detail = operatorTask(store, id)!;
+    const problem = operatorProblems(store).find(
+      (row) => row.taskId === id && "canRetry" in row,
+    );
+    const list = operatorGoalList(store).find((goal) => goal.id === goalId);
+    const goal = operatorGoal(store, goalId);
+    return [
+      detail.retryBeyondLimit,
+      problem && "retryBeyondLimit" in problem
+        ? problem.retryBeyondLimit
+        : undefined,
+      ...[list, goal].map((entry) =>
+        entry?.nextAction?.kind === "failed"
+          ? entry.nextAction.task?.retryBeyondLimit
+          : undefined,
+      ),
+    ];
+  };
+  const fail = () => {
+    assert.ok(store.claimTask(id));
+    store.failTask(id, "verification-failed");
+  };
+  fail();
+  assert.equal(operatorTask(store, id)?.canRetry, true);
+  assert.deepEqual(offers(), Array(4).fill(undefined));
+  for (let retries = 0; retries < limit; retries++) {
+    store.retryTask(id, retries);
+    fail();
+  }
+  const db = new Database(state.filename);
+  try {
+    db.exec(`
+      INSERT INTO host_check_runs (proposal_id, task_id, retries, status, check_name, pid)
+        SELECT proposal_id, id, ${limit}, 'interrupted', 'fixture', 123 FROM tasks;
+    `);
+    assert.equal(store.blockedHostCheck()?.status, "interrupted");
+    assert.deepEqual(
+      offers(),
+      Array(4).fill({ limit, retries: limit, overrides: 0, overrideLimit }),
+    );
+    assert.throws(
+      () =>
+        store.retryTask(id, limit, "operator-ui", undefined, undefined, {
+          confirm: `retry-beyond-limit ${id} ${limit}`,
+        }),
+      { code: "host-check-blocked" },
+    );
+    db.exec("UPDATE host_check_runs SET status = 'cleared'");
+  } finally {
+    db.close();
+  }
+  for (let overrides = 0; overrides < overrideLimit; overrides++) {
+    const retries = limit + overrides;
+    assert.equal(operatorTask(store, id)?.canRetry, false);
+    assert.deepEqual(
+      offers(),
+      Array(4).fill({ limit, retries, overrides, overrideLimit }),
+    );
+    await store.retryTask(id, retries, "operator-ui", undefined, undefined, {
+      confirm: `retry-beyond-limit ${id} ${retries}`,
+    });
+    assert.deepEqual(offers(), Array(4).fill(undefined));
+    fail();
+  }
+  assert.deepEqual(offers(), Array(4).fill(undefined));
+});
 
 const goal = {
   title: "A Goal",

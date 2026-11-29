@@ -7,7 +7,10 @@ import { contentDigest } from "../../src/local-orchestrator/model.ts";
 import { hostCheckExposure } from "../../src/local-orchestrator/host-checks.ts";
 import { parsePanelAnswer } from "../../src/local-orchestrator/proposal-answer.ts";
 import { credentialMaskMarker } from "../../src/local-orchestrator/proposal-screening.ts";
-import { MAX_TASK_RETRIES } from "../../src/local-orchestrator/store.ts";
+import {
+  MAX_TASK_RETRIES,
+  MAX_TASK_RETRY_OVERRIDES,
+} from "../../src/local-orchestrator/store.ts";
 import { remoteGoalBranch } from "../../src/publish/journal.ts";
 import {
   autoMergeMethods,
@@ -787,6 +790,8 @@ export function createPreviewMethods(
   const rejectedPaths = [{ path: "src/shared/dates.ts", symlink: false }];
   failed.failure = { code: "path-violation", stage: "running", rejectedPaths };
   earlierFailure.failure = { code: "verification-failed", stage: "review" };
+  earlierFailure.retries = MAX_TASK_RETRIES;
+  earlierFailure.canRetry = false;
   earlierFailure.verification = true;
   earlierFailure.attempt = { current: 2, max: 3 };
   failed.events.unshift({ kind: "task.status", at: minutesAgo(1) });
@@ -1194,6 +1199,7 @@ export function createPreviewMethods(
                 id: task.id,
                 title: task.title,
                 retry: task.retries < MAX_TASK_RETRIES ? task.retries : null,
+                ...retryOffer(task, entry),
               }
             : null,
         };
@@ -1429,11 +1435,37 @@ export function createPreviewMethods(
     };
   }
 
+  function retryOffer(entry: TaskDetail | TaskSummary, parent: GoalDetail) {
+    const retries = entry.retries;
+    const overrides = retries - MAX_TASK_RETRIES;
+    return entry.status === "failed" &&
+      parent.status !== "cancelled" &&
+      overrides >= 0 &&
+      overrides < MAX_TASK_RETRY_OVERRIDES
+      ? {
+          retryBeyondLimit: {
+            limit: MAX_TASK_RETRIES,
+            retries,
+            overrides,
+            overrideLimit: MAX_TASK_RETRY_OVERRIDES,
+          },
+        }
+      : {};
+  }
+
   function problems(includeResolved = false) {
     const open = failed.status === "failed" && main.status !== "cancelled";
     return [
       ...(open || includeResolved ? [{ ...problem, canRetry: open }] : []),
-      exportProblem,
+      ...(earlierFailure.status === "failed" || includeResolved
+        ? [
+            {
+              ...exportProblem,
+              expectedRetries: earlierFailure.retries,
+              ...retryOffer(earlierFailure, find(goals, earlierFailure.goalId)),
+            },
+          ]
+        : []),
     ];
   }
 
@@ -1751,18 +1783,34 @@ export function createPreviewMethods(
     },
     "activity.get": activity,
     "activity.subscribe": () => ({ subscribed: true }),
-    "task.retry": ({ id, expectedRetries, note }) => {
+    "task.retry": ({ id, expectedRetries, note, beyondLimit, confirm }) => {
       const entry = find(tasks, id);
+      if (
+        beyondLimit &&
+        confirm !== `retry-beyond-limit ${entry.id} ${expectedRetries}`
+      )
+        throw new PreviewError("confirmation-mismatch");
       if (entry.retries !== expectedRetries)
         throw new PreviewError("task-retry-changed");
       if (entry.status !== "failed")
         throw new PreviewError("invalid-transition");
       if (find(goals, entry.goalId).status === "cancelled")
         throw new PreviewError("goal-inactive");
+      if (beyondLimit && entry.retries < MAX_TASK_RETRIES)
+        throw new PreviewError("task-retry-available");
+      if (
+        beyondLimit &&
+        entry.retries >= MAX_TASK_RETRIES + MAX_TASK_RETRY_OVERRIDES
+      )
+        throw new PreviewError("task-retry-override-limit");
+      if (!beyondLimit && entry.retries >= MAX_TASK_RETRIES)
+        throw new PreviewError("task-retry-limit");
       entry.stage = entry.status = "registered";
       entry.attempt.current = entry.elapsedMs = 0;
       entry.estimate = estimate(240_000);
       entry.retries++;
+      entry.canRetry = false;
+      delete entry.retryBeyondLimit;
       delete entry.failure;
       const at = new Date().toISOString();
       entry.events.unshift({ kind: "task.retried", at });
@@ -2012,6 +2060,8 @@ export function createPreviewMethods(
         entry.status === "failed" &&
         entry.retries < MAX_TASK_RETRIES &&
         parent.status !== "cancelled";
+      delete entry.retryBeyondLimit;
+      Object.assign(entry, retryOffer(entry, parent));
       const { prNumber, prUrl } = parent.publish;
       if (prNumber && prUrl) entry.pullRequest = { prNumber, prUrl };
       entry.effectiveIntegrationPolicy = resolveDelegation("integration", {

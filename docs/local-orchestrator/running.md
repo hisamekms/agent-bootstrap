@@ -683,11 +683,31 @@ agent-bootstrap retry-task <taskId>
 
 For a failed Task, type the confirmation shown at the host terminal prompt.
 The prompt displays the canonical short ref if you invoked the command with one. The scheduler can pick up the registered Task during an
-active Concierge session or the next launch. Each Task allows three
-operator retries. Each retry starts a fresh token budget window.
+active Concierge session or the next launch. The normal retry limit is
+three per Task. Each retry starts a fresh token budget window.
 Use `show <taskId>` to see the current budgeted usage and the total
 across all attempts. Use the same `--db` as the launcher if you supplied
 a custom path.
+
+### Retry beyond the limit
+
+After three normal retries, a failed Task offers **上限を超えて再試行**
+in Workplace. The confirmation shows the Task title, the normal retry limit,
+the retries used, and the overrides remaining. It states that the override
+is recorded in the audit. Each confirmation grants exactly one more attempt,
+and the same optional instruction rules apply. A Task can receive up to three
+overrides, for a maximum of six retries (seven attempts).
+
+The `task.retried` audit event records `retries`, `origin.channel` set to
+`operator-ui`, `budgetReset: true`, `beyondLimit: true`, the normal `limit`,
+the number of `overrides` including this one, and `overrideLimit`. When an
+instruction is present, the event also records `note.sha256` and `note.length`.
+The request carries the confirmation token
+`retry-beyond-limit <taskId> <expectedRetries>`, which the host checks.
+
+The CLI `retry-task` command stops at the normal limit. The Concierge Host API
+and MCP have no retry method. The host never requeues a Task automatically
+once it reaches the normal retry limit.
 
 ## Use short Goal and Task refs
 

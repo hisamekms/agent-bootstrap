@@ -338,6 +338,8 @@ export function startDevBridge(options: {
                 "id",
                 "expectedRetries",
                 "note",
+                "beyondLimit",
+                "confirm",
               ]);
               validateRetryNote(note);
             } catch (error) {

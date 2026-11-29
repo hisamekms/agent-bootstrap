@@ -294,7 +294,10 @@ export interface Methods extends GoalPublishMethods {
     result: { subscribed: true };
   };
   "task.retry": {
-    params: { id: string; expectedRetries: number; note?: string };
+    params: { id: string; expectedRetries: number; note?: string } & (
+      | { beyondLimit: true; confirm: string }
+      | { beyondLimit?: never; confirm?: never }
+    );
     result: Awaited<ReturnType<OrchestratorStore["retryTask"]>>;
   };
   "goal.retryDecomposition": {
@@ -404,6 +407,76 @@ function count(value: unknown, min = 0, max = Number.MAX_SAFE_INTEGER) {
     value >= min &&
     value <= max
   );
+}
+
+function validRetryOffer(
+  value: Record<string, unknown>,
+  eligible: boolean,
+  expectedRetries?: unknown,
+) {
+  if (!Object.hasOwn(value, "retryBeyondLimit")) return true;
+  const offer = value.retryBeyondLimit;
+  if (!eligible || !record(offer)) return false;
+  const { limit, retries, overrides, overrideLimit } = offer;
+  return (
+    keys(offer, ["limit", "retries", "overrides", "overrideLimit"]) &&
+    typeof limit === "number" &&
+    count(limit, 1) &&
+    typeof overrideLimit === "number" &&
+    count(overrideLimit, 1) &&
+    count(limit + overrideLimit) &&
+    count(retries, limit, limit + overrideLimit - 1) &&
+    count(overrides, 0, overrideLimit - 1) &&
+    (expectedRetries === undefined || retries === expectedRetries)
+  );
+}
+
+export function validRetryOffers(method: keyof Methods, value: unknown) {
+  const validGoal = (goal: unknown) => {
+    if (!record(goal)) return false;
+    const next = goal.nextAction;
+    if (!record(next) || next.kind !== "failed" || !record(next.task))
+      return true;
+    return validRetryOffer(
+      next.task,
+      next.task.retry === null && goal.status !== "cancelled",
+    );
+  };
+  switch (method) {
+    case "goal.list":
+      return Array.isArray(value) && value.every(validGoal);
+    case "goal.get":
+      return validGoal(value);
+    case "task.get":
+      return (
+        record(value) &&
+        validRetryOffer(
+          value,
+          value.status === "failed" &&
+            value.canRetry === false &&
+            count(value.retries),
+          value.retries,
+        )
+      );
+    case "problem.list":
+      return (
+        Array.isArray(value) &&
+        value.every(
+          (problem: unknown) =>
+            record(problem) &&
+            validRetryOffer(
+              problem,
+              (problem.kind === "task-failed" ||
+                problem.kind === "path-violation") &&
+                problem.canRetry === false &&
+                count(problem.expectedRetries),
+              problem.expectedRetries,
+            ),
+        )
+      );
+    default:
+      return true;
+  }
 }
 
 function textList(

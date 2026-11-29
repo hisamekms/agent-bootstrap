@@ -166,6 +166,10 @@ export type StoreErrorCode =
   | "invalid-transition"
   | "task-retry-limit"
   | "task-retry-changed"
+  | "task-retry-available"
+  | "task-retry-override-limit"
+  | "retry-override-channel"
+  | "confirmation-mismatch"
   | "retry-note-invalid"
   | "retry-note-credential"
   | "approval-forbidden"
@@ -302,6 +306,8 @@ const refsMigration = `
 `;
 const inboxSeenSchema = "CREATE TABLE inbox_seen (id TEXT PRIMARY KEY) STRICT;";
 export const MAX_TASK_RETRIES = 3;
+export const MAX_TASK_RETRY_OVERRIDES = 3;
+type TaskRetryOverride = { confirm: string };
 const proposalColumnsSql = `
     id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('goal', 'task', 'integration', 'host-check')),
     content_json TEXT NOT NULL, digest TEXT NOT NULL, source_json TEXT NOT NULL,
@@ -2497,6 +2503,7 @@ export class OrchestratorStore {
     channel: SettingsOrigin,
     note: string | undefined,
     scan?: CredentialScanner,
+    override?: TaskRetryOverride,
   ): TaskRetryReceipt | Promise<TaskRetryReceipt>;
   retryTask(
     taskId: string,
@@ -2504,19 +2511,37 @@ export class OrchestratorStore {
     channel: SettingsOrigin = "cli",
     note?: string,
     scan: CredentialScanner = builtInCredentialScanner,
+    override?: TaskRetryOverride,
   ) {
+    const beyondLimit = override !== undefined;
+    if (beyondLimit) {
+      if (channel !== "operator-ui")
+        throw new OrchestratorStoreError("retry-override-channel");
+      taskId = this.#read(() => required(this.#task(identifier(taskId))).id);
+      if (
+        override.confirm !== `retry-beyond-limit ${taskId} ${expectedRetries}`
+      )
+        throw new OrchestratorStoreError("confirmation-mismatch");
+    }
     const instruction = validateRetryNote(note);
     // Only the human operator's Workplace channel may attach an instruction.
     if (instruction !== undefined && channel !== "operator-ui")
       throw new OrchestratorStoreError("retry-note-invalid");
     if (instruction === undefined)
-      return this.#retryTask(taskId, expectedRetries, channel);
+      return this.#retryTask(
+        taskId,
+        expectedRetries,
+        channel,
+        undefined,
+        beyondLimit,
+      );
     return this.#retryWithNote(
       taskId,
       expectedRetries,
       channel,
       instruction,
       scan,
+      beyondLimit,
     );
   }
 
@@ -2526,20 +2551,22 @@ export class OrchestratorStore {
     channel: SettingsOrigin,
     note: string,
     scan: CredentialScanner,
+    beyondLimit: boolean,
   ) {
     try {
       await scan(note);
     } catch {
       throw new OrchestratorStoreError("retry-note-credential");
     }
-    return this.#retryTask(taskId, expectedRetries, channel, note);
+    return this.#retryTask(taskId, expectedRetries, channel, note, beyondLimit);
   }
 
   #retryTask(
     taskId: string,
     expectedRetries: number,
     channel: SettingsOrigin,
-    note?: string,
+    note: string | undefined,
+    beyondLimit: boolean,
   ): TaskRetryReceipt {
     return this.#write((at) => {
       const task = required(this.#task(identifier(taskId)));
@@ -2554,7 +2581,17 @@ export class OrchestratorStore {
         throw new OrchestratorStoreError("invalid-transition");
       if (required(this.#goal(task.goalId)).status === "cancelled")
         throw new OrchestratorStoreError("goal-inactive");
-      if (task.retries >= MAX_TASK_RETRIES)
+      let overrides: number | undefined;
+      if (beyondLimit) {
+        if (task.retries < MAX_TASK_RETRIES)
+          throw new OrchestratorStoreError("task-retry-available");
+        overrides = this.#taskRetryOverrideCount(id);
+        if (
+          overrides >= MAX_TASK_RETRY_OVERRIDES ||
+          task.retries >= MAX_TASK_RETRIES + MAX_TASK_RETRY_OVERRIDES
+        )
+          throw new OrchestratorStoreError("task-retry-override-limit");
+      } else if (task.retries >= MAX_TASK_RETRIES)
         throw new OrchestratorStoreError("task-retry-limit");
       const status = "registered";
       const retries = task.retries + 1;
@@ -2570,6 +2607,12 @@ export class OrchestratorStore {
         retries,
         origin: { kind: "operator", channel },
         budgetReset: true,
+        ...(overrides !== undefined && {
+          beyondLimit: true,
+          limit: MAX_TASK_RETRIES,
+          overrides: overrides + 1,
+          overrideLimit: MAX_TASK_RETRY_OVERRIDES,
+        }),
         ...(note !== undefined && {
           note: {
             sha256: createHash("sha256").update(note).digest("hex"),
@@ -2579,6 +2622,20 @@ export class OrchestratorStore {
       });
       return { id, ref, status, retries } as const;
     });
+  }
+
+  #taskRetryOverrideCount(taskId: string) {
+    return this.#db
+      .query<{ count: number }>(
+        `SELECT count(*) AS count FROM events
+         WHERE subject_kind = 'task' AND subject_id = ? AND kind = 'task.retried'
+           AND json_extract(data, '$.beyondLimit') = 1`,
+      )
+      .get(taskId)!.count;
+  }
+
+  taskRetryOverrideCount(taskId: string) {
+    return this.#read(() => this.#taskRetryOverrideCount(taskId));
   }
 
   taskRetryNote(taskId: string, attempt: number): string | undefined {

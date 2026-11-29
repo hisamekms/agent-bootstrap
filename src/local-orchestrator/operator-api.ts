@@ -65,6 +65,7 @@ import {
 } from "./proposal-answer.ts";
 import {
   MAX_TASK_RETRIES,
+  MAX_TASK_RETRY_OVERRIDES,
   OrchestratorStoreError,
   validateRetryNote,
   type OrchestratorStore,
@@ -124,7 +125,6 @@ type ErrorCode =
   | "terminal-unavailable"
   | "terminal-exited"
   | "terminal-read-only"
-  | "confirmation-mismatch"
   | "export-unavailable"
   | ExportBlockReason
   | "already-exported"
@@ -315,12 +315,26 @@ export async function operatorAction(
       return { result: store.retryGoalDecomposition(identifier(id)) };
     }
     if (method === "task.retry") {
-      const input = fields(params, ["id", "expectedRetries", "note"]);
+      const input = fields(params, [
+        "id",
+        "expectedRetries",
+        "note",
+        "beyondLimit",
+        "confirm",
+      ]);
+      let override: { confirm: string } | undefined;
+      if (Object.hasOwn(input, "beyondLimit")) {
+        if (input.beyondLimit !== true || typeof input.confirm !== "string")
+          throw new ContractError();
+        override = { confirm: input.confirm };
+      } else if (Object.hasOwn(input, "confirm")) {
+        throw new ContractError();
+      }
       const id = identifier(input.id);
       const expectedRetries = integer(
         input.expectedRetries,
         0,
-        MAX_TASK_RETRIES,
+        MAX_TASK_RETRIES + MAX_TASK_RETRY_OVERRIDES,
       );
       const note = validateRetryNote(input.note);
       return {
@@ -330,6 +344,7 @@ export async function operatorAction(
           "operator-ui",
           note,
           destination?.scan,
+          override,
         ),
       };
     }

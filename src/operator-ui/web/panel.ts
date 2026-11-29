@@ -5945,9 +5945,15 @@ let retryNoteCounter = 0;
 type RetryProblem = Pick<
   Problem,
   "goalId" | "goalRef" | "taskId" | "title" | "expectedRetries"
-> & {
-  canRetry: true;
-};
+> &
+  Pick<TaskDetail, "canRetry" | "retryBeyondLimit">;
+
+function canRetryProblem(problem: Problem | RetryProblem) {
+  return (
+    ("canRetry" in problem && problem.canRetry) ||
+    ("retryBeyondLimit" in problem && Boolean(problem.retryBeyondLimit))
+  );
+}
 
 export function problemActions(
   channel: OperatorRequest,
@@ -5982,6 +5988,7 @@ export function problemActions(
     danger: boolean,
     send: (note?: string) => Promise<unknown>,
     receipt: "retried" | "cancelled",
+    noteLabel = "指示を添えて再試行",
   ) {
     status.textContent = "";
     buttons.hidden = true;
@@ -6039,9 +6046,11 @@ export function problemActions(
                     ? "Goal は作業中のため、取り消せません。"
                     : code === "task-retry-changed"
                       ? "Task が変わりました。もう一度確認してください。"
-                      : code === "host-check-blocked"
-                        ? "先に Workplace の Task 詳細でホストチェックのブロックを解除してください。"
-                        : "操作を確定できませんでした。";
+                      : code === "task-retry-override-limit"
+                        ? "上限を超えた再試行を使い切りました。"
+                        : code === "host-check-blocked"
+                          ? "先に Workplace の Task 詳細でホストチェックのブロックを解除してください。"
+                          : "操作を確定できませんでした。";
           });
       },
       danger ? "btn danger" : "btn primary",
@@ -6076,7 +6085,7 @@ export function problemActions(
         if (!composing && characters.length > limit)
           note.value = characters.slice(0, limit).join("");
         counter.textContent = `${Math.min(characters.length, limit)} / ${limit}`;
-        submit.textContent = note.value.trim() ? "指示を添えて再試行" : label;
+        submit.textContent = note.value.trim() ? noteLabel : label;
         if (ref)
           submit.setAttribute("aria-label", `${ref} の ${submit.textContent}`);
       };
@@ -6176,20 +6185,23 @@ export function problemActions(
     );
     buttons.prepend(discard);
   }
-  if (
-    taskId &&
-    typeof expectedRetries === "number" &&
-    "canRetry" in problem &&
-    problem.canRetry
-  ) {
+  const canRetry = "canRetry" in problem && problem.canRetry;
+  const offer =
+    !canRetry && "retryBeyondLimit" in problem
+      ? problem.retryBeyondLimit
+      : undefined;
+  if (taskId && typeof expectedRetries === "number" && (canRetry || offer)) {
+    const overrideLabel = "上限を超えて再試行";
     const retry = action(
-      "やり直す",
+      offer ? overrideLabel : "やり直す",
       `retry:${key}`,
       () => {
         if (buttons.hidden) return;
         confirm(
-          `「${problem.title}」をやり直します（予算はリセット）。指示を書くと次の試行に渡します。`,
-          "やり直しを確定",
+          offer
+            ? `「${problem.title}」は再試行の上限（${offer.limit} 回）に達しています。使った回数は ${offer.retries} 回です。上限を超えて 1 回だけやり直します（残り ${offer.overrideLimit - offer.overrides} 回）。人が上限を超えたことを監査に残します。指示を書くと次の試行に渡します。`
+            : `「${problem.title}」をやり直します（予算はリセット）。指示を書くと次の試行に渡します。`,
+          offer ? overrideLabel : "やり直しを確定",
           retry,
           false,
           (note) =>
@@ -6197,11 +6209,16 @@ export function problemActions(
               id: taskId,
               expectedRetries,
               ...(note !== undefined && { note }),
+              ...(offer && {
+                beyondLimit: true,
+                confirm: `retry-beyond-limit ${taskId} ${expectedRetries}`,
+              }),
             }),
           "retried",
+          offer ? overrideLabel : undefined,
         );
       },
-      "btn primary",
+      offer ? "link" : "btn primary",
     );
     buttons.append(retry);
   }
@@ -6246,7 +6263,8 @@ function problemCard(
   const first = rows[0]!;
   const { goalId, taskId } = first;
   const model = rows.find(({ title }) => title)?.title;
-  const failed = rows.find((row) => "canRetry" in row);
+  const failed =
+    rows.find(canRetryProblem) ?? rows.find((row) => "canRetry" in row);
   const over = rows.filter(({ kind }) => kind === "execution-over-budget");
   const matching = items.filter(
     (item) =>
@@ -6591,11 +6609,13 @@ export function createHostPanel(
       case "failed": {
         const task = next.task;
         const retry = task?.retry;
-        const canRetry = task && typeof retry === "number";
+        const offer = task?.retryBeyondLimit;
+        const expectedRetries = retry ?? offer?.retries;
+        const canRetry = typeof retry === "number";
         guidance = canRetry
           ? `${next.taskRef} が失敗しました。原因を確認し、必要なら Task をやり直してください。`
           : `${next.taskRef} が失敗しました。原因を確認してください。`;
-        if (canRetry)
+        if (task && expectedRetries !== undefined)
           controls.push(
             problemActions(
               operator,
@@ -6604,8 +6624,9 @@ export function createHostPanel(
                 goalRef: goal.ref,
                 taskId: task.id,
                 title: task.title,
-                expectedRetries: retry,
-                canRetry: true,
+                expectedRetries,
+                canRetry,
+                ...(offer && { retryBeyondLimit: offer }),
               },
               goal.title,
               goalLink,
@@ -6786,7 +6807,8 @@ export function createHostPanel(
     for (const rows of taskProblems) {
       const problem = rows[0]!;
       const task = goal.tasks.find(({ id }) => id === problem.taskId);
-      const retryable = rows.find((row) => "canRetry" in row);
+      const retryable =
+        rows.find(canRetryProblem) ?? rows.find((row) => "canRetry" in row);
       const context = retryable ?? problem;
       const card = goalAttentionCard(
         problemReason(rows),
@@ -6814,6 +6836,8 @@ export function createHostPanel(
       const failed =
         next?.kind === "failed" && next.task?.id === task.id ? next : undefined;
       const retry = failed?.task?.retry;
+      const offer = failed?.task?.retryBeyondLimit;
+      const expectedRetries = retry ?? offer?.retries;
       const { text } = taskFlowState(task, undefined, false, false);
       cards.push(
         goalAttentionCard(
@@ -6821,7 +6845,7 @@ export function createHostPanel(
           task,
           `Task が失敗しました（${text}）。`,
           open(task.id, "失敗の出力"),
-          ...(typeof retry === "number"
+          ...(expectedRetries !== undefined
             ? [
                 problemActions(
                   operator,
@@ -6830,8 +6854,9 @@ export function createHostPanel(
                     goalRef: goal.ref,
                     taskId: task.id,
                     title: task.title,
-                    expectedRetries: retry,
-                    canRetry: true,
+                    expectedRetries,
+                    canRetry: typeof retry === "number",
+                    ...(offer && { retryBeyondLimit: offer }),
                   },
                   goal.title,
                   goalLink,
@@ -8150,7 +8175,8 @@ export function createHostPanel(
                   else navigate({ tab: "decisions" }, decision?.id);
                 },
                 command,
-                detail.canRetry && !detail.hostCheckJob
+                (detail.canRetry || detail.retryBeyondLimit) &&
+                  !detail.hostCheckJob
                   ? problemActions(
                       channel,
                       {
@@ -8159,7 +8185,10 @@ export function createHostPanel(
                         taskId: detail.id,
                         title: detail.title,
                         expectedRetries: detail.retries,
-                        canRetry: true,
+                        canRetry: detail.canRetry,
+                        ...(detail.retryBeyondLimit && {
+                          retryBeyondLimit: detail.retryBeyondLimit,
+                        }),
                       },
                       undefined,
                       goalLink,

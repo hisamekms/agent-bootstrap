@@ -17,10 +17,66 @@ import {
   isRef,
   retryCommand,
   statusRepository,
+  validRetryOffers,
   type Activity,
   type PanelInboxItem,
   type Problem,
 } from "../src/operator-ui/web/protocol.ts";
+
+test("Workplace validates retry override offers on each read surface", () => {
+  const retryBeyondLimit = {
+    limit: 3,
+    retries: 4,
+    overrides: 1,
+    overrideLimit: 3,
+  };
+  const task = {
+    status: "failed",
+    canRetry: false,
+    retries: 4,
+    retryBeyondLimit,
+  };
+  const problem = {
+    kind: "task-failed",
+    canRetry: false,
+    expectedRetries: 4,
+    retryBeyondLimit,
+  };
+  const goal = {
+    status: "active",
+    nextAction: { kind: "failed", task: { retry: null, retryBeyondLimit } },
+  };
+  assert.equal(validRetryOffers("task.get", task), true);
+  assert.equal(validRetryOffers("problem.list", [problem]), true);
+  assert.equal(validRetryOffers("goal.get", goal), true);
+  assert.equal(validRetryOffers("goal.list", [goal]), true);
+  assert.equal(
+    validRetryOffers("task.get", { ...task, canRetry: true }),
+    false,
+  );
+  assert.equal(
+    validRetryOffers("problem.list", [{ ...problem, expectedRetries: 3 }]),
+    false,
+  );
+  assert.equal(
+    validRetryOffers("goal.get", { ...goal, status: "cancelled" }),
+    false,
+  );
+  for (const malformed of [
+    null,
+    { ...retryBeyondLimit, extra: true },
+    { ...retryBeyondLimit, overrides: 3 },
+    { ...retryBeyondLimit, overrides: 1.5 },
+    { ...retryBeyondLimit, retries: 6 },
+    { ...retryBeyondLimit, limit: 0 },
+    { retries: 4, overrides: 1, overrideLimit: 3 },
+  ]) {
+    assert.equal(
+      validRetryOffers("task.get", { ...task, retryBeyondLimit: malformed }),
+      false,
+    );
+  }
+});
 
 test("the activity pill reports waiting, queued work and human turns", () => {
   const idle: Activity = {
