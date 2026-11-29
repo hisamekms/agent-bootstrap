@@ -26,7 +26,8 @@ Send `activity.get` with empty params. A response can look like this.
       "taskId": "f59767ea-c19b-405b-8b1a-6b237eb114cd",
       "taskRef": "G12-3",
       "taskTitle": "Review the changelog",
-      "startedAt": "2026-11-26T04:00:00.000Z"
+      "startedAt": "2026-11-26T04:00:00.000Z",
+      "slow": null
     }
   ],
   "queued": [],
@@ -43,6 +44,47 @@ running execution appears only as that execution. Dependency and runtime
 availability still affect when a registered Task can start. Waiting rows
 have a null `startedAt`. Their `status` is `queued` or `registered`, and
 their `id` identifies the corresponding execution or Task.
+
+Each running row has `slow: null` or `slow: { elapsedMs, typicalMs, reason }`.
+Elapsed time starts at the recorded execution start. Task summaries and
+details expose the same field. When a Task has several running
+executions, the first slow one by start time is shown, else the latest. Goal summaries
+and details add `executionId`, `taskId`, and `taskRef` to the first slow
+execution by start time. Task fields can be null. `slowCount` counts all
+slow running executions on the Goal.
+
+The baseline reads the 20 newest successful executions from the same
+target store, actor, and mode, by execution row ID. Samples count only
+with valid timestamps, a non-negative duration, and a finish time within
+the last 30 days. At least five counted samples are required. `typicalMs` is the
+median duration, rounded to the nearest millisecond. A partial index on
+successful executions by actor and mode bounds this lookup to 20 rows.
+The store creates it when it opens, without a schema version change.
+
+`longer-than-usual` applies when elapsed time exceeds both twice the
+median and the median plus ten minutes. `near-timeout` applies when
+elapsed time exceeds 80% of a known timeout. The earlier threshold wins,
+with ties reported as `longer-than-usual`. `typicalMs` is null when a
+near-timeout caution has fewer than five valid samples.
+
+Executor Task runs and Reviewer Task reviews use the lower of the
+stored Task execution budget and the command timeout cap. That limit
+bounds the actor command only, so its clock starts at the later of the
+execution start and the execution's latest `environment.finished` event.
+No near-timeout applies while the latest environment event is
+`environment.started`. Sandbox start and workspace copy after the
+environment step still count toward the command clock. A layered build
+records events per layer, so between layers the clock can start early
+for a moment and a near-timeout caution can appear early. Planner and
+approval Reviewer limits depend on runner configuration. Verification
+limits depend on the configured verification command. The store cannot
+reliably recover those limits.
+
+Caution is informational and triggers no automatic action. It leaves
+`turn`, `nextAction`, and `yourTurn` unchanged. While the Workplace is
+visible, the panel refreshes activity and the current view every five
+seconds. A caution can appear as time passes without an
+`activity.changed` notification.
 
 `yourTurn` counts each Goal in the Workplace **あなたの番** group once,
 plus each pending human decision or check on the default `inbox.list` page

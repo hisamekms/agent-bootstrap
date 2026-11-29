@@ -108,6 +108,8 @@ function goal(
     turn,
     createdAt: minutesAgo(58),
     decomposition: null,
+    slow: null,
+    slowCount: 0,
     progress: progress([]),
     estimate: estimate(null),
     description: `${title}。既存の領収書データとの互換性を保つ。`,
@@ -162,6 +164,7 @@ function task(
     title,
     stage,
     status,
+    slow: null,
     retries: 0,
     attempt: { current: stage === "registered" ? 0 : 1, max: 3 },
     elapsedMs: stage === "registered" ? 0 : 160_000,
@@ -205,6 +208,7 @@ function summary(details: TaskDetail): TaskSummary {
     failureStage,
     failure,
     waitingFor,
+    slow,
   } = details;
   return {
     id,
@@ -212,6 +216,7 @@ function summary(details: TaskDetail): TaskSummary {
     title,
     status,
     stage,
+    slow,
     ...(verification && { verification }),
     ...(waitingFor && { waitingFor }),
     ...(failure && { failureStage: failureStage ?? failure.stage }),
@@ -798,6 +803,12 @@ export function createPreviewMethods(
   ];
   const verifying = task(main, 7, "文字コードを検証する", "review");
   verifying.verification = true;
+  verifying.slow = {
+    reason: "longer-than-usual",
+    elapsedMs: 38 * 60_000,
+    typicalMs: 10 * 60_000,
+  };
+  verifying.elapsedMs = verifying.slow.elapsedMs;
   const waiting = task(main, 6, "エラーの表示を更新する", "registered");
   waiting.waitingFor = [failed.ref];
   const tasks = [
@@ -1198,6 +1209,19 @@ export function createPreviewMethods(
       entry.tasks = tasks
         .filter(({ goalId }) => goalId === entry.id)
         .map(summary);
+      const slowTasks = entry.tasks.filter(
+        (task) => task.status === "running" && task.slow,
+      );
+      const first = slowTasks[0];
+      entry.slowCount = slowTasks.length;
+      entry.slow = first?.slow
+        ? {
+            ...first.slow,
+            executionId: `activity-${first.id}`,
+            taskId: first.id,
+            taskRef: first.ref,
+          }
+        : null;
       const block = blockedTasks.find(
         (task) => task.goalId === entry.id && task.hostCheckJob,
       );
@@ -1359,7 +1383,11 @@ export function createPreviewMethods(
         {
           id: `activity-${entry.id}`,
           actor: reviewing ? "Reviewer" : entry.actor,
-          mode: reviewing ? "review" : "task",
+          mode: entry.verification
+            ? "verification"
+            : reviewing
+              ? "review"
+              : "task",
           status: entry.status === "running" ? "running" : "registered",
           goalId: parent.id,
           goalRef: parent.ref,
@@ -1367,13 +1395,19 @@ export function createPreviewMethods(
           taskId: entry.id,
           taskRef: entry.ref,
           taskTitle: entry.title,
-          startedAt: entry.status === "running" ? minutesAgo(3) : null,
+          startedAt:
+            entry.status === "running"
+              ? minutesAgo(entry.slow ? entry.slow.elapsedMs / 60_000 : 3)
+              : null,
+          ...(entry.status === "running" && { slow: entry.slow }),
           ...(queuedAt && { queuedAt }),
           ...(entry.waitingFor && { waitingFor: entry.waitingFor }),
         },
       ];
     });
-    const running = rowsForTasks.filter(({ status }) => status === "running");
+    const running = rowsForTasks
+      .filter(({ status }) => status === "running")
+      .map((row) => ({ ...row, slow: row.slow ?? null }));
     const queued = rowsForTasks.filter(({ status }) => status !== "running");
     return {
       running,
@@ -1671,6 +1705,8 @@ export function createPreviewMethods(
             status,
             createdAt,
             decomposition,
+            slow,
+            slowCount,
             turn,
             publish,
             progress,
@@ -1684,6 +1720,8 @@ export function createPreviewMethods(
             status,
             createdAt,
             decomposition,
+            slow,
+            slowCount,
             turn,
             publish,
             progress,

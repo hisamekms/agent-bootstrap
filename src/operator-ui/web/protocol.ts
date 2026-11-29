@@ -73,7 +73,11 @@ export type GoalDetail = NonNullable<
   Awaited<ReturnType<typeof readOperatorGoal>>
 >;
 export type Activity = ReturnType<typeof operatorActivity>;
-export type ActivityRow = Activity["running"][number];
+type RunningActivityRow = Activity["running"][number];
+export type SlowExecution = NonNullable<RunningActivityRow["slow"]>;
+export type ActivityRow = Activity["queued"][number] & {
+  slow?: RunningActivityRow["slow"];
+};
 export type TaskSummary = NonNullable<
   ReturnType<typeof operatorTaskList>
 >[number];

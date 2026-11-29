@@ -555,10 +555,7 @@ export function createTaskExecutor(options: {
   ) {
     const worker = options.worker(task.content.profile);
     const { reviewer } = options;
-    const timeoutMs = Math.min(
-      task.content.budgets.maxExecutionMs,
-      MICROSANDBOX_LIMITS.commandTimeoutMs,
-    );
+    const timeoutMs = taskCommandTimeoutMs(task.content.budgets.maxExecutionMs);
     const { title, description, acceptance, paths } = task.content;
     const prompt = JSON.stringify({
       title,
@@ -1100,6 +1097,10 @@ function allowsSymlinkTarget(
     .normalize(posix.join(posix.dirname(path), target))
     .replace(/\/$/, "");
   return allowsPath(paths, normalized) || paths.includes(normalized + "/");
+}
+
+export function taskCommandTimeoutMs(maxExecutionMs: number) {
+  return Math.min(maxExecutionMs, MICROSANDBOX_LIMITS.commandTimeoutMs);
 }
 
 export async function runTask(

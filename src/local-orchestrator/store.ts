@@ -58,6 +58,7 @@ import {
   type TaskPolicy,
 } from "./delegation.ts";
 import type { InboxRow } from "./inbox.ts";
+import { slowSampleLimit } from "./slow-execution.ts";
 import { readPathViolations, type PathViolation } from "./path-violations.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, lstatSync, openSync } from "node:fs";
@@ -341,6 +342,16 @@ const hostCheckRunColumns = `
 `;
 const activeHostCheckRun =
   "status IN ('running', 'interrupted', 'tampered', 'host-fault')";
+// Slow-run baselines read the newest successes per actor and mode. The
+// sample window is applied by the caller, so the index bounds the scan.
+export const recentSuccessfulExecutionsSql = `
+  SELECT started_at AS startedAt, finished_at AS finishedAt FROM executions
+  WHERE status = 'succeeded' AND actor = ?1 AND mode = ?2
+  ORDER BY rowid DESC LIMIT ?3`;
+const executionBaselineSchema = `
+  CREATE INDEX IF NOT EXISTS executions_succeeded_actor_mode
+    ON executions(actor, mode) WHERE status = 'succeeded';
+`;
 const hostCheckRunsSchema = `
   CREATE TABLE IF NOT EXISTS host_check_runs (${hostCheckRunColumns}) STRICT;
   CREATE UNIQUE INDEX IF NOT EXISTS host_check_job ON host_check_runs ((1))
@@ -1010,6 +1021,7 @@ export class OrchestratorStore {
           }
           connection.exec(hostCheckInputsSchema);
           connection.exec(hostCheckRunsSchema);
+          connection.exec(executionBaselineSchema);
           // Version 13: durable automatic Goal decomposition.
           if (version < schemaVersion) {
             connection.exec(`
@@ -6912,6 +6924,50 @@ ${result.tail}`,
             : result,
       });
     });
+  }
+
+  runningExecutionRows(goalIds?: readonly string[], taskId?: string) {
+    return this.#read(() =>
+      this.#db
+        .query<{
+          id: string;
+          actor: ActorKind;
+          mode: string;
+          goalId: string | null;
+          taskId: string | null;
+          taskRef: string | null;
+          startedAt: string | null;
+          taskBudgetMs: number | null;
+          environmentKind: string | null;
+          environmentAt: string | null;
+        }>(
+          `SELECT x.id, x.actor, x.mode, coalesce(x.goal_id, t.goal_id) AS goalId,
+                  x.task_id AS taskId, t.ref AS taskRef, x.started_at AS startedAt,
+                  json_extract(t.content_json, '$.budgets.maxExecutionMs') AS taskBudgetMs,
+                  e.kind AS environmentKind, e.at AS environmentAt
+           FROM executions x LEFT JOIN tasks t ON t.id = x.task_id
+             LEFT JOIN events e ON e.rowid = (
+               SELECT rowid FROM events WHERE subject_id = x.id AND subject_kind = 'execution'
+                 AND kind IN ('environment.started', 'environment.finished')
+               ORDER BY rowid DESC LIMIT 1)
+           WHERE x.status = 'running'
+             AND (?1 IS NULL OR coalesce(x.goal_id, t.goal_id) IN (SELECT value FROM json_each(?1)))
+             AND (?2 IS NULL OR x.task_id = ?2)
+           ORDER BY julianday(x.started_at), x.rowid`,
+        )
+        .all(goalIds ? JSON.stringify(goalIds) : null, taskId ?? null),
+    );
+  }
+
+  recentSuccessfulExecutions(actor: ActorKind, mode: string) {
+    return this.#read(() =>
+      this.#db
+        .query<{
+          startedAt: string | null;
+          finishedAt: string | null;
+        }>(recentSuccessfulExecutionsSql)
+        .all(actor, mode, slowSampleLimit),
+    );
   }
 
   activityRows() {

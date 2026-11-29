@@ -56,6 +56,7 @@ test("the activity pill reports waiting, queued work and human turns", () => {
           taskRef: "G1-1",
           taskTitle: "Task",
           startedAt: "2026-11-26T00:00:00Z",
+          slow: null,
         },
       ],
     }),

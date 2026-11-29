@@ -26,7 +26,10 @@ import {
 import { projectInbox } from "../src/local-orchestrator/inbox.ts";
 import { goalBranch } from "../src/local-orchestrator/model.ts";
 import { readGoalBranchHead } from "../src/local-orchestrator/tasks.ts";
-import type { OrchestratorStore } from "../src/local-orchestrator/store.ts";
+import {
+  recentSuccessfulExecutionsSql,
+  type OrchestratorStore,
+} from "../src/local-orchestrator/store.ts";
 import type { TerminalExit } from "../src/sandbox-runtime.ts";
 import {
   openTestStore,
@@ -481,6 +484,184 @@ test("activity lists parallel executions and waiting tasks, and derives goal tur
   assert.deepEqual(turn(), { owner: "done", reason: { kind: "exportable" } });
 });
 
+test("slow execution reads reuse the baseline and leave Goal turns and audit unchanged", () => {
+  using state = orchestratorFixture("refs-slow-");
+  const { store, root } = state;
+  const goalId = goal(store);
+  const taskId = task(store, goalId);
+  const reviewTaskId = task(store, goalId);
+  const verificationTaskId = task(store, goalId);
+  assert.ok(store.claimTask(taskId));
+  assert.ok(store.claimTask(reviewTaskId));
+  assert.ok(store.claimTask(verificationTaskId));
+  const now = Date.now();
+  const minute = 60_000;
+  const iso = (time: number) => new Date(time).toISOString();
+  using db = new Database(state.filename);
+  db.exec("DELETE FROM goal_decompositions");
+  const insert = db.query(
+    `INSERT INTO executions (id, actor, mode, requested_by_json, status, started_at, finished_at)
+     VALUES (?, ?, ?, '{"kind":"host"}', ?, ?, ?)`,
+  );
+  const finished = now - minute;
+  const historic = (
+    actor: string,
+    mode: string,
+    status: string,
+    duration: number,
+    end = finished,
+  ) =>
+    insert.run(
+      crypto.randomUUID(),
+      actor,
+      mode,
+      status,
+      iso(end - duration),
+      iso(end),
+    );
+  // Older rows: other actors, modes and statuses, and samples the window
+  // rejects. The newest 20 successes are the valid ones below.
+  for (let i = 0; i < 20; i++) {
+    historic("Planner", "goal-design", "failed", 0);
+    historic("Reviewer", "goal-design", "succeeded", 0);
+    historic("Planner", "task-decomposition", "succeeded", 0);
+    historic("Planner", "goal-design", "succeeded", 0, now - 31 * 86_400_000);
+    historic("Planner", "goal-design", "succeeded", -1);
+  }
+  insert.run(
+    crypto.randomUUID(),
+    "Planner",
+    "goal-design",
+    "succeeded",
+    "invalid",
+    iso(finished),
+  );
+  for (let i = 0; i < 23; i++)
+    historic("Planner", "goal-design", "succeeded", i < 3 ? 0 : minute);
+  assert.deepEqual(
+    store.recentSuccessfulExecutions("Planner", "goal-design"),
+    Array.from({ length: 20 }, () => ({
+      startedAt: iso(finished - minute),
+      finishedAt: iso(finished),
+    })),
+  );
+  function start(
+    actor: "Planner" | "Executor" | "Reviewer",
+    mode: string,
+    elapsed: number,
+    taskId?: string,
+  ) {
+    const { id } = store.createExecution({
+      actor,
+      mode,
+      goalId,
+      ...(taskId && { taskId }),
+      requestedBy: host,
+    });
+    store.startExecution(id);
+    db.query("UPDATE executions SET started_at = ? WHERE id = ?").run(
+      iso(now - elapsed),
+      id,
+    );
+    return id;
+  }
+  const laterPlanner = start("Planner", "goal-design", 11 * minute);
+  const firstPlanner = start("Planner", "goal-design", 11 * minute + 1);
+  const work = start("Executor", "task", 801, taskId);
+  const review = start("Reviewer", "review", 800, reviewTaskId);
+  const verify = start("Reviewer", "verification", 801, verificationTaskId);
+  // The command limit starts after environment preparation.
+  const preparedTaskId = task(store, goalId);
+  const preparingTaskId = task(store, goalId);
+  assert.ok(store.claimTask(preparedTaskId));
+  assert.ok(store.claimTask(preparingTaskId));
+  const prepared = start("Executor", "task", 801, preparedTaskId);
+  const preparing = start("Executor", "task", 801, preparingTaskId);
+  const environment = db.query(
+    `INSERT INTO events (id, at, kind, subject_kind, subject_id, execution_id, data)
+     VALUES (?, ?, ?, 'execution', ?, ?, '{}')`,
+  );
+  for (const [execution, kind, at] of [
+    [prepared, "environment.started", now - 801],
+    [prepared, "environment.finished", now - 100],
+    [preparing, "environment.finished", now - 801],
+    [preparing, "environment.started", now - 790],
+  ] as const)
+    environment.run(crypto.randomUUID(), iso(at), kind, execution, execution);
+  const revision = store.activityRevision();
+  const earlier = now - minute;
+  const before = operatorGoal(store, goalId, earlier)!;
+  assert.equal(before.slow, null);
+  assert.equal(before.slowCount, 0);
+  assert.equal(operatorTask(store, taskId, earlier)?.slow, null);
+  assert.equal(operatorTaskList(store, goalId, earlier)?.[0]?.slow, null);
+  const earlierActivity = operatorActivity({ store, target: root }, earlier);
+  assert.ok(earlierActivity.running.every(({ slow }) => slow === null));
+  const baselineReads: string[] = [];
+  const readBaseline = store.recentSuccessfulExecutions.bind(store);
+  store.recentSuccessfulExecutions = (actor, mode) => {
+    baselineReads.push(`${actor}/${mode}`);
+    return readBaseline(actor, mode);
+  };
+  const activity = operatorActivity({ store, target: root }, now);
+  assert.deepEqual(baselineReads.sort(), [
+    "Executor/task",
+    "Planner/goal-design",
+    "Reviewer/review",
+    "Reviewer/verification",
+  ]);
+  const slowFor = (id: string) =>
+    activity.running.find((row) => row.id === id)?.slow;
+  const usual = {
+    elapsedMs: 11 * minute + 1,
+    typicalMs: minute,
+    reason: "longer-than-usual",
+  };
+  const timeout = { elapsedMs: 801, typicalMs: null, reason: "near-timeout" };
+  assert.deepEqual(slowFor(firstPlanner), usual);
+  assert.equal(slowFor(laterPlanner), null);
+  assert.deepEqual(slowFor(work), timeout);
+  assert.equal(slowFor(review), null);
+  assert.equal(slowFor(verify), null);
+  assert.equal(slowFor(prepared), null);
+  assert.equal(slowFor(preparing), null);
+  assert.deepEqual(operatorTask(store, preparedTaskId, now + 701)?.slow, {
+    elapsedMs: 1502,
+    typicalMs: null,
+    reason: "near-timeout",
+  });
+  assert.equal(operatorTask(store, preparingTaskId, now + 701)?.slow, null);
+  for (const goal of [
+    operatorGoal(store, goalId, now)!,
+    operatorGoalList(store, undefined, now).find(({ id }) => id === goalId)!,
+  ]) {
+    assert.deepEqual(goal.slow, {
+      ...usual,
+      executionId: firstPlanner,
+      taskRef: null,
+      taskId: null,
+    });
+    assert.equal(goal.slowCount, 2);
+    assert.deepEqual(goal.turn, before.turn);
+    assert.deepEqual(goal.nextAction, before.nextAction);
+  }
+  assert.deepEqual(operatorTask(store, taskId, now)?.slow, timeout);
+  assert.deepEqual(operatorGoal(store, goalId, now)?.tasks[0]?.slow, timeout);
+  assert.deepEqual(operatorTaskList(store, goalId, now)?.[0]?.slow, timeout);
+  assert.equal(operatorTask(store, reviewTaskId, now)?.slow, null);
+  assert.deepEqual(operatorTask(store, reviewTaskId, now + 1)?.slow, timeout);
+  assert.equal(operatorTask(store, verificationTaskId, now + 1)?.slow, null);
+  assert.equal(activity.yourTurn, earlierActivity.yourTurn);
+  assert.equal(store.activityRevision(), revision);
+  store.finishExecution(firstPlanner, "succeeded", {});
+  assert.deepEqual(operatorGoal(store, goalId, now)?.slow, {
+    ...timeout,
+    executionId: work,
+    taskRef: "G1-1",
+    taskId,
+  });
+});
+
 test("operator retry and discard enforce current state and store the operator audit", async () => {
   using state = orchestratorFixture("refs-actions-");
   const { store, root } = state;
@@ -926,4 +1107,32 @@ test("audit write refusal prevents retry, discard, and terminal input", async ()
       assert.equal(store.getTask(taskId)?.retries, 0);
     }
   }
+});
+
+test("slow-run baselines use the succeeded actor and mode index, recreated on reopen", () => {
+  using state = orchestratorFixture("slow-index-");
+  state.store.close();
+  const plan = (db: InstanceType<typeof Database>) => {
+    const statement = db.prepare(
+      `EXPLAIN QUERY PLAN ${recentSuccessfulExecutionsSql}`,
+    );
+    try {
+      return statement
+        .all("Executor", "task", 20)
+        .map((row: { detail: string }) => row.detail)
+        .join("\n");
+    } finally {
+      statement.finalize();
+    }
+  };
+  const db = new Database(state.filename);
+  assert.match(plan(db), /USING INDEX executions_succeeded_actor_mode/);
+  assert.doesNotMatch(plan(db), /TEMP B-TREE/);
+  db.exec("DROP INDEX executions_succeeded_actor_mode");
+  db.close();
+
+  openTestStore(state.filename).store.close();
+  const reopened = new Database(state.filename);
+  assert.match(plan(reopened), /USING INDEX executions_succeeded_actor_mode/);
+  reopened.close();
 });
