@@ -2429,6 +2429,11 @@ test(
           assert.ok(plan.command.argv[4]?.includes("INJECTED"));
           assert.match(
             plan.command.argv[4]!,
+            /\nTask fields \(layer 5, data\):\n\{"title":/,
+          );
+          assert.ok(Buffer.byteLength(plan.command.argv[4]!) <= 8192);
+          assert.match(
+            plan.command.argv[4]!,
             /write a short commit message \(subject at most 72 characters, optional body\).*the whole message to at most 3584 UTF-8 bytes/,
           );
           invocationIds.push(id!);
@@ -2503,8 +2508,10 @@ test(
           calls.push("review");
           invocationIds.push(id!);
           assert.equal(plan.command.timeoutMs, 125_000);
-          const [instructions, truncation, data, noteLimit, contract] =
+          const [instructions, truncation, label, data, noteLimit, contract] =
             plan.command.argv[4]!.split("\n");
+          assert.equal(label, "Task fields (layer 5, data):");
+          assert.ok(Buffer.byteLength(plan.command.argv[4]!) <= 8192);
           assert.match(
             instructions!,
             /\/review\/candidate\.diff and \/review\/candidate\.message/,
@@ -3238,39 +3245,65 @@ test(
   },
 );
 
-test(
-  "legacy Task setup fails closed without a recorded integration base",
-  gitTestOptions,
-  async () => {
-    using state = orchestratorFixture("lo-task-legacy-base-");
-    const { store } = state;
-    const f = goalBaseFixture(state, false);
-    const taskId = task(store, f.goalId);
-    const neverLaunch = async () => assert.fail("unexpected sandbox");
-    const executor = createTaskExecutor({
-      ...f,
-      store,
-      worker: () => harness,
-      reviewer: harness,
-      host: {
-        runWorker: neverLaunch,
-        runReviewer: neverLaunch,
-        runVerification: neverLaunch,
-      },
-    });
-    await runTask(store, executor, taskId);
-    assert.partialDeepStrictEqual(
-      await readTaskFailure({ store, stateDirectory: f.directory }, taskId),
-      {
-        failure: {
-          code: "instruction-layer-unreadable",
-          next: "The pinned Goal base is unavailable. To continue, update the Goal base in Workplace (or cancel and recreate the Goal).",
+for (const history of [
+  "none",
+  "missing base",
+  "missing base and branch",
+] as const) {
+  test(
+    `legacy Task setup ${history === "none" ? "pins the existing branch before any integration" : `fails closed without a recorded integration base (${history})`}`,
+    gitTestOptions,
+    async () => {
+      using state = orchestratorFixture("lo-task-legacy-base-");
+      const { store } = state;
+      const f = goalBaseFixture(state, false);
+      const taskId = task(store, f.goalId);
+      assert.equal(store.getGoal(f.goalId)?.baseCommit, null);
+      if (history !== "none") {
+        const priorTaskId = task(store, f.goalId, { title: "Earlier Task" });
+        using db = new Database(state.filename);
+        db.query(
+          `INSERT INTO events VALUES (?, ?, 'task.integrated', 'task', ?, NULL, NULL, ?)`,
+        ).run(
+          randomUUID(),
+          new Date().toISOString(),
+          priorTaskId,
+          JSON.stringify({ head: f.base }),
+        );
+        if (history === "missing base and branch")
+          f.bareGit(["update-ref", "-d", f.ref]);
+      }
+      const neverLaunch = async () => assert.fail("unexpected sandbox");
+      const executor = createTaskExecutor({
+        ...f,
+        store,
+        worker: () => harness,
+        reviewer: harness,
+        host: {
+          runWorker: neverLaunch,
+          runReviewer: neverLaunch,
+          runVerification: neverLaunch,
         },
-      },
-    );
-    assert.equal(store.getGoal(f.goalId)?.baseCommit, null);
-  },
-);
+      });
+      if (history === "none") {
+        await executor.open(store.getTask(taskId)!);
+        assert.equal(store.getGoal(f.goalId)?.baseCommit, f.base);
+        return;
+      }
+      await runTask(store, executor, taskId);
+      assert.partialDeepStrictEqual(
+        await readTaskFailure({ store, stateDirectory: f.directory }, taskId),
+        {
+          failure: {
+            code: "instruction-layer-unreadable",
+            next: "The pinned Goal base is unavailable. To continue, update the Goal base in Workplace (or cancel and recreate the Goal).",
+          },
+        },
+      );
+      assert.equal(store.getGoal(f.goalId)?.baseCommit, null);
+    },
+  );
+}
 
 test("opens a populated Stage 1 database and migrates its proposal and task checks", async () => {
   using temp = mkdtempDisposableSync(join(realpathSync(tmpdir()), "lo-tasks-"));
@@ -11914,7 +11947,35 @@ for (const instructionPath of [undefined, AGENTS_INSTRUCTION_PATH]) {
         undefined,
         instructionPath,
       );
-      store.configureHumanReview(goalHumanReviewReader(f.directory, () => []));
+      using db = new Database(state.filename);
+      const lockErrors: unknown[] = [];
+      const read = goalHumanReviewReader(f.directory, () => []);
+      const assertOutsideWrite = () => {
+        try {
+          db.exec("BEGIN IMMEDIATE");
+          db.exec("ROLLBACK");
+        } catch (error) {
+          lockErrors.push(error);
+          throw error;
+        }
+      };
+      store.configureHumanReview(
+        Object.assign(
+          (...args: Parameters<typeof read>) => {
+            assertOutsideWrite();
+            return read(...args);
+          },
+          {
+            matchPaths: read.matchPaths!,
+            enabled: (
+              ...args: Parameters<NonNullable<typeof read.enabled>>
+            ) => {
+              assertOutsideWrite();
+              return read.enabled!(...args);
+            },
+          },
+        ),
+      );
       const proposal = await f.proposal();
       if (instructionPath) {
         assert.deepEqual(
@@ -11965,6 +12026,7 @@ for (const instructionPath of [undefined, AGENTS_INSTRUCTION_PATH]) {
         store.goalPublishRecord(f.goalId)?.reviewBaseUnavailable,
         undefined,
       );
+      assert.deepEqual(lockErrors, []);
     },
   );
 }

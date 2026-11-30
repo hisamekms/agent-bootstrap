@@ -852,6 +852,7 @@ export class ActorRunner {
   }
 
   #goalBranchHead(goalId: string) {
+    if (!this.#deps.store.goalOwnsBranch(goalId)) return;
     return (
       this.#deps.goalBranchHead?.(goalId) ??
       this.#deps.tasks?.existingBase?.(goalId)
@@ -872,22 +873,27 @@ export class ActorRunner {
     const maxTasks = goal?.content.scope.maxTasks ?? 0;
     const planningGoal = mode === "goal-design" ? undefined : goal;
     const existingHead =
-      planningGoal && !planningGoal.baseCommit
-        ? await this.#goalBranchHead(planningGoal.id)
+      planningGoal && !planningGoal.baseCommit && !planningGoal.planningCommit
+        ? ((await this.#goalBranchHead(planningGoal.id)) ?? null)
         : null;
-    const base =
+    const recordedBase =
       planningGoal?.baseCommit ??
-      (planningGoal?.planningCommit ? null : existingHead);
-    const layerBase =
-      existingHead && planningGoal
-        ? store.goalIntegrationBase(planningGoal.id)
-        : planningGoal?.baseCommit;
-    if (existingHead && !layerBase)
+      (planningGoal ? store.goalIntegrationBase(planningGoal.id) : null);
+    if (
+      planningGoal &&
+      recordedBase === null &&
+      store.goalIntegrationHead(planningGoal.id) !== null
+    )
       throw new InstructionLayerError(
         "instruction-layer-unreadable",
         null,
         "goal-base",
       );
+    const base =
+      planningGoal?.baseCommit ??
+      existingHead ??
+      (planningGoal?.planningCommit ? null : recordedBase);
+    const layerBase = recordedBase ?? existingHead;
     const commit =
       base ??
       planningGoal?.planningCommit ??
@@ -1155,14 +1161,16 @@ export class ActorRunner {
     if (goalId !== undefined && !goal)
       throw new OrchestratorStoreError("not-found");
     if (goal) files.push(jsonFile("goal.json", reviewContent(goal.content)));
-    const base =
-      goal?.baseCommit ?? (goal && store.goalIntegrationBase(goal.id));
-    if (!base && goal && (await this.#goalBranchHead(goal.id)))
-      throw new InstructionLayerError(
-        "instruction-layer-unreadable",
-        null,
-        "goal-base",
-      );
+    let base = goal?.baseCommit ?? (goal && store.goalIntegrationBase(goal.id));
+    if (!base && goal) {
+      if (store.goalIntegrationHead(goal.id) !== null)
+        throw new InstructionLayerError(
+          "instruction-layer-unreadable",
+          null,
+          "goal-base",
+        );
+      base = (await this.#goalBranchHead(goal.id)) ?? null;
+    }
     const commit =
       base ?? goal?.planningCommit ?? (await this.#currentInstructionMain());
     const layers = await this.#instructionLayers(

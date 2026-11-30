@@ -75,6 +75,7 @@ const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
     exec(sql: string): unknown;
     query(sql: string): { run(...params: string[]): unknown };
     close(): void;
+    [Symbol.dispose](): void;
   };
 };
 
@@ -701,6 +702,8 @@ test("Planner keeps the brief and context in files, records usage and submits a 
   assert.ok(goalId);
   assert.equal(store.getGoal(goalId)?.planningCommit, base);
   const decomposition = runner(store, {
+    goalBranchHead: async () =>
+      assert.fail("a planning pin needs no branch lookup"),
     context: async (commit) => {
       assert.equal(commit, base);
       return [];
@@ -807,6 +810,7 @@ test("Planner rejects a slashless directory in a Task batch and accepts the trai
 
   // Once a Task is integrated, later batches are checked against that tree.
   const integrated = "c".repeat(40);
+  store.goalIntegrationBase = () => main;
   store.goalIntegrationHead = () => integrated;
   path = "src/later";
   const laterId = await work.requestPlanner(input);
@@ -904,104 +908,112 @@ test("Planner rejects a non-base profile for an Executor with a secret grant bef
   assert.equal(store.listProposals({ status: "pending" }).length, 0);
 });
 
-test("Planner recovers a legacy Goal's instruction base without using its branch head", async () => {
-  using state = orchestratorFixture("local-runner-");
-  const { store } = state;
-  const goalId = registerGoal(store);
-  const db = new Database(state.filename);
-  try {
-    db.exec("DELETE FROM goal_decompositions");
-  } finally {
-    db.close();
-  }
-  const sessionId = store.startSession("Concierge", "runtime").id;
-  store.recordSessionSnapshot(sessionId, "a".repeat(40));
-  const base = "b".repeat(40);
-  const head = "c".repeat(40);
-  let lookups = 0;
-  let launches = 0;
-  const work = runner(store, {
-    canScheduleTasks: () => false,
-    tasks: {
-      async existingBase() {
-        lookups++;
-        return head;
+for (const history of [
+  "none",
+  "missing base",
+  "missing base and branch",
+  "recorded base",
+] as const) {
+  test(`Planner resolves a legacy Goal base with integration history: ${history}`, async () => {
+    using state = orchestratorFixture("local-runner-");
+    const { store } = state;
+    const goalId = registerGoal(store);
+    const db = new Database(state.filename);
+    try {
+      db.exec("DELETE FROM goal_decompositions");
+    } finally {
+      db.close();
+    }
+    const sessionId = store.startSession("Concierge", "runtime").id;
+    store.recordSessionSnapshot(sessionId, "a".repeat(40));
+    const base = "b".repeat(40);
+    const head = "c".repeat(40);
+    const layerBase = history === "none" ? head : base;
+    let lookups = 0;
+    let launches = 0;
+    const work = runner(store, {
+      canScheduleTasks: () => false,
+      tasks: {
+        async existingBase() {
+          lookups++;
+          return history === "missing base and branch" ? null : head;
+        },
+        async open() {
+          throw new Error("unexpected Task run");
+        },
+        async diff() {
+          throw new Error("unexpected diff");
+        },
       },
-      async open() {
-        throw new Error("unexpected Task run");
+      context: async (commit, goalRepository) => {
+        assert.equal(commit, launches === 0 ? head : layerBase);
+        assert.equal(goalRepository, true);
+        return [];
       },
-      async diff() {
-        throw new Error("unexpected diff");
+      instructionLayers: (commit, role, source) => {
+        assert.equal(commit, layerBase);
+        assert.equal(source, "goal-base");
+        return readInstructionLayers(
+          { instructionFile: async () => ({ state: "absent" }) },
+          commit,
+          role,
+        );
       },
-    },
-    context: async (commit, goalRepository) => {
-      assert.equal(commit, launches === 0 ? head : base);
-      assert.equal(goalRepository, true);
-      return [];
-    },
-    instructionLayers: (commit, role, source) => {
-      assert.equal(commit, base);
-      assert.equal(source, "goal-base");
-      return readInstructionLayers(
-        { instructionFile: async () => ({ state: "absent" }) },
-        commit,
-        role,
-      );
-    },
-    runPlanner: async (_, id) => {
-      launches++;
-      return response(id, { tasks: [task] });
-    },
-  });
-  const unpinned = await work.requestPlanner({
-    ...goalRequest,
-    mode: "task-decomposition",
-    goalId,
-    sessionId,
-  });
-  await work.drain();
-  assert.partialDeepStrictEqual(store.getExecution(unpinned), {
-    status: "failed",
-    result: {
-      code: "instruction-layer-unreadable",
-      attempts: 0,
-      next: "The pinned Goal base is unavailable. To continue, update the Goal base in Workplace (or cancel and recreate the Goal).",
-    },
-  });
-  const prior = store.proposeTask(
-    { ...task, goalId, title: "Earlier Task" },
-    plannerOrigin,
-  );
-  assert.equal(prior.status, "registered");
-  const history = new Database(state.filename);
-  try {
-    history
-      .query(
-        `INSERT INTO events VALUES (?, ?, 'task.integrated', 'task', ?, NULL, NULL, ?)`,
-      )
-      .run(
-        randomUUID(),
-        new Date().toISOString(),
-        prior.taskId,
-        JSON.stringify({ base, head }),
-      );
-  } finally {
-    history.close();
-  }
-  for (const mode of ["task-decomposition", "replanning"] as const) {
-    const id = await work.requestPlanner({
-      ...goalRequest,
-      mode,
-      goalId,
-      sessionId,
+      runPlanner: async (_, id) => {
+        launches++;
+        return response(id, { tasks: [task] });
+      },
     });
-    await work.drain();
-    assert.equal(store.getExecution(id)?.status, "succeeded");
-    assert.equal(store.getGoal(goalId)?.baseCommit, base);
-  }
-  assert.equal(lookups, 2);
-  assert.equal(launches, 2);
-});
+    if (history !== "none") {
+      const prior = store.proposeTask(
+        { ...task, goalId, title: "Earlier Task" },
+        plannerOrigin,
+      );
+      assert.equal(prior.status, "registered");
+      using events = new Database(state.filename);
+      events
+        .query(
+          `INSERT INTO events VALUES (?, ?, 'task.integrated', 'task', ?, NULL, NULL, ?)`,
+        )
+        .run(
+          randomUUID(),
+          new Date().toISOString(),
+          prior.taskId,
+          JSON.stringify({
+            base: history === "recorded base" ? base : undefined,
+            head,
+          }),
+        );
+    }
+    for (const mode of ["task-decomposition", "replanning"] as const) {
+      const id = await work.requestPlanner({
+        ...goalRequest,
+        mode,
+        goalId,
+        sessionId,
+      });
+      await work.drain();
+      if (history === "missing base" || history === "missing base and branch") {
+        assert.partialDeepStrictEqual(store.getExecution(id), {
+          status: "failed",
+          result: {
+            code: "instruction-layer-unreadable",
+            attempts: 0,
+            next: "The pinned Goal base is unavailable. To continue, update the Goal base in Workplace (or cancel and recreate the Goal).",
+          },
+        });
+        assert.equal(store.getGoal(goalId)?.baseCommit, null);
+        assert.equal(launches, 0);
+        assert.equal(lookups, 1);
+        return;
+      }
+      assert.equal(store.getExecution(id)?.status, "succeeded");
+      assert.equal(store.getGoal(goalId)?.baseCommit, layerBase);
+    }
+    assert.equal(lookups, 1);
+    assert.equal(launches, 2);
+  });
+}
 
 test("Planner submits decomposition in order, resolving existing IDs and registered or pending batch references", async () => {
   using state = orchestratorFixture("local-runner-");
@@ -2131,31 +2143,66 @@ for (const source of ["no Goal", "unpinned Goal", "pinned Goal"] as const) {
   });
 }
 
-test("approval Reviewer fails closed for a legacy Goal branch without a recorded base", async () => {
-  using state = orchestratorFixture("local-runner-");
-  const { store } = state;
-  const goalId = registerGoal(store);
-  store.setProjectDefaults({ "task-registration": "agent" }, operator);
-  const proposal = store.proposeTask(
-    { ...task, goalId, policies: { "task-registration": "human" } },
-    plannerOrigin,
-  );
-  const work = runner(store, {
-    goalBranchHead: async () => "a".repeat(40),
-    currentMain: async () =>
-      assert.fail("legacy branches must not fall back to main"),
-    runReviewer: async () => assert.fail("unexpected Reviewer run"),
+for (const integrated of [false, true]) {
+  test(`approval Reviewer ${integrated ? "fails closed for a legacy integration without a recorded base" : "uses the legacy Goal branch before any integration"}`, async () => {
+    using state = orchestratorFixture("local-runner-");
+    const { store } = state;
+    const goalId = registerGoal(store);
+    const head = "a".repeat(40);
+    if (integrated) {
+      const prior = store.proposeTask(
+        { ...task, goalId, title: "Earlier Task" },
+        plannerOrigin,
+      );
+      assert.equal(prior.status, "registered");
+      using db = new Database(state.filename);
+      db.query(
+        `INSERT INTO events VALUES (?, ?, 'task.integrated', 'task', ?, NULL, NULL, ?)`,
+      ).run(
+        randomUUID(),
+        new Date().toISOString(),
+        prior.taskId,
+        JSON.stringify({ head }),
+      );
+    }
+    store.setProjectDefaults({ "task-registration": "agent" }, operator);
+    const proposal = store.proposeTask(
+      { ...task, goalId, policies: { "task-registration": "human" } },
+      plannerOrigin,
+    );
+    const work = runner(store, {
+      goalBranchHead: async () => head,
+      currentMain: async () =>
+        assert.fail("legacy branches must not fall back to main"),
+      instructionLayers: (commit, role, source) => {
+        assert.equal(commit, head);
+        assert.equal(source, "goal-base");
+        return readInstructionLayers(
+          { instructionFile: async () => ({ state: "absent" }) },
+          commit,
+          role,
+        );
+      },
+      runReviewer: async (_, id) => {
+        assert.equal(integrated, false);
+        return response(id, { decision: "approve", reasons: [] });
+      },
+    });
+    const id = await work.requestApproval(proposal.id);
+    await work.drain();
+    if (!integrated) {
+      assert.equal(store.getExecution(id)?.status, "succeeded");
+      return;
+    }
+    assert.partialDeepStrictEqual(store.getExecution(id), {
+      status: "failed",
+      result: {
+        code: "instruction-layer-unreadable",
+        next: "The pinned Goal base is unavailable. To continue, update the Goal base in Workplace (or cancel and recreate the Goal).",
+      },
+    });
   });
-  const id = await work.requestApproval(proposal.id);
-  await work.drain();
-  assert.partialDeepStrictEqual(store.getExecution(id), {
-    status: "failed",
-    result: {
-      code: "instruction-layer-unreadable",
-      next: "The pinned Goal base is unavailable. To continue, update the Goal base in Workplace (or cancel and recreate the Goal).",
-    },
-  });
-});
+}
 
 test("Planner rejects bad committed layers before writing attempt evidence or launching", async () => {
   const plannerFile = ".agent-bootstrap/actors/planner.md";
