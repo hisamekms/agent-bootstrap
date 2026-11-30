@@ -13,7 +13,10 @@ import {
   operatorGoal,
   operatorGoalList,
   operatorTask,
+  readOperatorProblems,
+  readOperatorTask,
 } from "../src/local-orchestrator/operator-read.ts";
+import { screenOperatorReadReply } from "../src/local-orchestrator/operator-api.ts";
 import {
   answerFromPanel,
   answerManyFromPanel,
@@ -913,7 +916,7 @@ test("v15 rebuilds Task retirements from events when reopening v14", async () =>
     [db.query(supersessions).all(), db.query(withdrawals).all()],
     original,
   );
-  assert.deepEqual(db.query("PRAGMA user_version").get(), { user_version: 15 });
+  assert.deepEqual(db.query("PRAGMA user_version").get(), { user_version: 16 });
   assert.deepEqual(db.query("PRAGMA foreign_key_check").all(), []);
   assert.deepEqual(reopened.store.taskDependency(id, old), {
     ref: receipt.replacementRef,
@@ -1425,4 +1428,116 @@ test("host-check pass requires an independent integration decision unless the op
     }
     finishIntegration(store, integration);
   }
+});
+
+test("v16 migrates v15 and keeps one pending draft across store reopens", async () => {
+  using state = orchestratorFixture("lo-supersede-");
+  const { store } = state;
+  const id = register(store, goal(store));
+  assert.ok(store.claimTask(id));
+  store.failTask(id, "no-changes");
+  store.close();
+  using db = new Database(state.filename);
+  db.exec("DROP TABLE task_supersede_drafts; PRAGMA user_version=15");
+  const existingPreview = (() => {
+    using reopened = openTestStore(state.filename);
+    const { store } = reopened;
+    assert.equal(store.taskSupersedeDraft(id), undefined);
+    const session = store.startSession("Concierge", "fixture").id;
+    const preview = store.previewSupersedeTask(id, grant);
+    store.draftTaskSupersede(id, edit, session);
+    store.draftTaskSupersede(id, grant, session);
+    assert.equal(
+      store.previewSupersedeTask(id, grant).revision,
+      preview.revision,
+    );
+    return preview;
+  })();
+  assert.deepEqual(db.query("PRAGMA user_version").get(), { user_version: 16 });
+  assert.equal(db.query("SELECT * FROM task_supersede_drafts").all().length, 1);
+  using reopened = openTestStore(state.filename);
+  const draft = reopened.store.taskSupersedeDraft(id);
+  assert.ok(draft);
+  assert.deepEqual(draft, { addedFiles: grant.addedPaths, at: draft.at });
+
+  const readTask = (scan?: Parameters<typeof readOperatorTask>[3]) =>
+    readOperatorTask(reopened.store, state.root, id, scan);
+  const task = await readTask();
+  assert.ok(task);
+  assert.deepEqual(task.supersedeDraft, draft);
+  await screenOperatorReadReply(
+    "task.get",
+    task,
+    JSON.stringify(task),
+    async (...sources) => {
+      if (
+        sources.some(
+          (source) =>
+            typeof source === "string" &&
+            source.includes('"goalId"') &&
+            source.includes('"supersedeDraft"'),
+        )
+      )
+        throw new Error("credential-leak");
+    },
+  );
+  assert.equal(task.supersedeDraft, undefined);
+  assert.equal(
+    (
+      await readTask(async () => {
+        throw new Error("credential-leak");
+      })
+    )?.supersedeDraft,
+    undefined,
+  );
+  assert.partialDeepStrictEqual(
+    (await readOperatorProblems(reopened.store, state.root))[0],
+    {
+      taskId: id,
+      supersedeDraft: true,
+    },
+  );
+
+  const { confirm, revision } = existingPreview;
+  await assert.rejects(
+    reopened.store.supersedeTask(id, { ...grant, confirm, revision }, "cli"),
+    { code: "task-change-channel" },
+  );
+  assert.deepEqual(reopened.store.taskSupersedeDraft(id), draft);
+  await reopened.store.supersedeTask(
+    id,
+    { ...grant, confirm, revision },
+    "operator-ui",
+  );
+  assert.equal(reopened.store.taskSupersedeDraft(id), undefined);
+  assert.deepEqual(db.query("SELECT * FROM task_supersede_drafts").all(), []);
+});
+
+test("withdraw and retry delete the draft, and later Task activity hides it", async () => {
+  using state = orchestratorFixture("lo-supersede-");
+  const { store } = state;
+  const goalId = goal(store);
+  const session = store.startSession("Concierge", "fixture").id;
+  using db = new Database(state.filename);
+  const drafts = () =>
+    db.query("SELECT task_id FROM task_supersede_drafts").all();
+  for (const retire of [
+    withdraw,
+    (store: Store, id: string) => store.retryTask(id, 0),
+  ]) {
+    const id = register(store, goalId);
+    fail(store, id);
+    store.draftTaskSupersede(id, edit, session);
+    retire(store, id);
+    assert.equal(store.taskSupersedeDraft(id), undefined);
+    assert.deepEqual(drafts(), []);
+  }
+  const id = register(store, goalId);
+  fail(store, id);
+  store.draftTaskSupersede(id, edit, session);
+  const draft = store.taskSupersedeDraft(id);
+  assert.ok(draft);
+  store.setTaskIntegrationPolicy(id, "human", "operator-ui");
+  assert.equal(store.taskSupersedeDraft(id), undefined);
+  assert.deepEqual(drafts(), [{ task_id: id }]);
 });

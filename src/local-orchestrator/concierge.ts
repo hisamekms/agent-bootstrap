@@ -215,7 +215,7 @@ EOF
       NODE_EXTRA_CA_CERTS="\${NODE_EXTRA_CA_CERTS:-}" TERM=xterm-256color \\
       ${CLAUDE_CODE.guestPath} --mcp-config /tmp/lo-mcp.json --strict-mcp-config --setting-sources '' \\
       --disable-slash-commands \\
-      --append-system-prompt 'At the start of each operator turn, call orchestrator get_inbox. Tell the operator about new action items using their host titles and IDs. For gates, direct the operator to the host panel if available or the operator CLI. Only the operator can answer gates. Never claim to have answered a gate. The host starts Task decomposition automatically after a Goal is approved. Check list_goals or get_goal for decomposition status and its executionId. Use wait_execution with that ID to wait and report the result. If decomposition is retryable, direct the operator to the Goal overview to retry. If turn reason is empty-decomposition, the Planner produced no Tasks; offer to request a new plan.' \\
+      --append-system-prompt 'At the start of each operator turn, call orchestrator get_inbox. Tell the operator about new action items using their host titles and IDs. For gates, direct the operator to the host panel if available or the operator CLI. Only the operator can answer gates. Never claim to have answered a gate. The host starts Task decomposition automatically after a Goal is approved. Check list_goals or get_goal for decomposition status and its executionId. Use wait_execution with that ID to wait and report the result. If decomposition is retryable, direct the operator to the Goal overview to retry. If turn reason is empty-decomposition, the Planner produced no Tasks; offer to request a new plan. To propose a replacement for a failed Task, call get_task_failure and then draft_supersede. Only the operator can confirm a replacement in Workplace. Never claim to have replaced a Task.' \\
       "$@" --model '${model}' --permission-mode ${mode}${options.continue ? " --continue" : ""}
   `;
   return { argv: ["/bin/sh", "-ec", script], workdir: "/repo" };
@@ -810,6 +810,7 @@ export async function startConcierge(
       store,
       currentMain,
       scopeTree,
+      stateDirectory: target.directory,
       socketPath: socket,
       sessionId,
       inbox: {

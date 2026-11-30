@@ -12,6 +12,7 @@ import { executionDisplay } from "./execution-display.ts";
 import { escapeTerminalControls } from "./analysis.ts";
 import {
   builtInCredentialScanner,
+  checkWorkplaceText,
   credentialScanClean,
   credentialScanCovered,
   maskCredentialSpans,
@@ -1930,9 +1931,18 @@ export async function readOperatorTask(
           ? null
           : escapeMultilineText(note.replaceAll("\t", "    ")),
     }));
+  let supersedeDraft = store.taskSupersedeDraft(task.id);
+  if (supersedeDraft) {
+    try {
+      await checkWorkplaceText(scan, ...strictSources(supersedeDraft));
+    } catch {
+      supersedeDraft = undefined;
+    }
+  }
   return {
     ...detail,
     retryHistory,
+    ...(supersedeDraft && { supersedeDraft }),
     ...(failure && {
       failure: {
         ...failure,
@@ -2003,7 +2013,13 @@ function operatorProblemRows(
       task.retries === row.retries &&
       taskChangeAllowed(store, goal),
     );
-    const changeActions = { canWithdraw: canChange, canSupersede: canChange };
+    const changeActions = {
+      canWithdraw: canChange,
+      canSupersede: canChange,
+      ...(canChange &&
+        task &&
+        store.taskSupersedeDraft(task.id) && { supersedeDraft: true as const }),
+    };
     const rejectedPaths =
       row.code === "path-violation" && row.rejectedPathsJson !== null
         ? readPathViolations(JSON.parse(row.rejectedPathsJson))

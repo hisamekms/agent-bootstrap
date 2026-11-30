@@ -1,14 +1,29 @@
 import { projectInbox, type InboxSource } from "./inbox.ts";
-import type { CredentialScanner } from "./credential-scan.ts";
+import {
+  builtInCredentialScanner,
+  type CredentialScanner,
+} from "./credential-scan.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
 import { goalPrOpenGuidance } from "../publish/protocol.ts";
-import { operatorGoalTurn } from "./operator-read.ts";
+import { isCodexFailureCode } from "../codex-exec.ts";
+import {
+  operatorGoalTurn,
+  operatorTask,
+  readWorkerNote,
+} from "./operator-read.ts";
+import {
+  isWithheld,
+  strictSources,
+  withheldField,
+} from "./proposal-screening.ts";
 import { randomUUID } from "node:crypto";
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { basename, dirname, isAbsolute } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+  allowsPath,
+  array,
   canonicalJson,
   ContractError,
   fields,
@@ -63,6 +78,7 @@ export interface HostApiOptions {
   readonly scopeTree?: ScopeTreeReader;
   readonly currentMain?: () => Promise<string>;
   readonly scan?: CredentialScanner;
+  readonly stateDirectory?: string;
   readonly socketPath: string;
   readonly sessionId: string;
   readonly requester: ExecutionRequester;
@@ -104,6 +120,10 @@ const tools = {
     "Read a registered goal by ID or ref, and its tasks",
     schema({ id: idSchema }, ["id"]),
   ],
+  get_task_failure: [
+    "Read a Task, its failure code, next step hint, the screened Worker note and the Goal scope paths. Use it before draft_supersede.",
+    schema({ id: idSchema }, ["id"]),
+  ],
   get_execution: [
     "Read an execution and its result",
     schema({ id: idSchema }, ["id"]),
@@ -131,6 +151,23 @@ const tools = {
         },
       },
       ["content"],
+    ),
+  ],
+  draft_supersede: [
+    "Draft a replacement for a failed Task with up to eight exact files to add and optional new description and acceptance criteria. Use individual files with no trailing slash. Only the operator can confirm the replacement in Workplace.",
+    schema(
+      {
+        taskId: idSchema,
+        description: { type: "string", maxLength: briefLimit },
+        acceptance: { type: "array", items: { type: "string" }, maxItems: 32 },
+        addedFiles: {
+          type: "array",
+          items: { type: "string" },
+          minItems: 0,
+          maxItems: 8,
+        },
+      },
+      ["taskId", "addedFiles"],
     ),
   ],
   request_planner: [
@@ -322,6 +359,68 @@ function prepareTool(
       const id = identifier(input.id);
       return () => readExecution(store, id);
     }
+    case "get_task_failure": {
+      const key = identifier(input.id);
+      return async () => {
+        const task = operatorTask(store, key);
+        if (!task) return null;
+        const {
+          id,
+          ref,
+          goalId,
+          goalRef,
+          status,
+          title,
+          description,
+          acceptance,
+          actor,
+          paths,
+          failure,
+        } = task;
+        const goalScopePaths = store.getGoal(goalId)!.content.scope.paths;
+        const supersedeDraft = store.taskSupersedeDraft(id);
+        const code = failure?.code;
+        const next =
+          code === "no-changes" ||
+          code === "env-missing" ||
+          code === "env-update-disabled" ||
+          code === "verification-infrastructure" ||
+          isCodexFailureCode(code)
+            ? failure?.next
+            : undefined;
+        return {
+          id,
+          ref,
+          goalId,
+          goalRef,
+          status,
+          title,
+          description,
+          acceptance,
+          actor,
+          paths,
+          goalScopePaths,
+          canDraftSupersede: status === "failed" && task.canSupersede,
+          ...(failure && {
+            failure: {
+              code: failure.code,
+              stage: failure.stage,
+              ...(next && { next }),
+              ...(code === "no-changes" && {
+                workerNote: options.stateDirectory
+                  ? await readWorkerNote(
+                      options.stateDirectory,
+                      task,
+                      options.scan,
+                    )
+                  : withheldField,
+              }),
+            },
+          }),
+          ...(supersedeDraft && { supersedeDraft }),
+        };
+      };
+    }
     case "wait_execution": {
       const id = identifier(input.id);
       const seconds = Object.hasOwn(input, "timeoutSeconds")
@@ -399,22 +498,95 @@ function prepareTool(
         };
       };
     }
+    case "draft_supersede": {
+      const taskId = identifier(input.taskId);
+      const text = (value: unknown) => {
+        if (typeof value !== "string") throw new ContractError();
+        return value;
+      };
+      const description = Object.hasOwn(input, "description")
+        ? text(input.description)
+        : undefined;
+      if (description !== undefined && description.length > briefLimit)
+        throw new ContractError();
+      const request = {
+        addedPaths: array(input.addedFiles, 0, 8, text),
+        ...(description !== undefined && { description }),
+        ...(Object.hasOwn(input, "acceptance") && {
+          acceptance: array(input.acceptance, 0, 32, text),
+        }),
+      };
+      return async () => {
+        const task = store.getTask(taskId);
+        if (!task) return null;
+        if (task.status !== "failed")
+          throw new OrchestratorStoreError("invalid-transition");
+        if (!store.isActiveConciergeSession(sessionId)) return inactiveSession;
+        const { content, scopeDelta, revision } = store.previewSupersedeTask(
+          task.id,
+          request,
+        );
+        try {
+          await (options.scan ?? builtInCredentialScanner)(
+            ...strictSources({ content, scopeDelta }),
+          );
+        } catch {
+          throw new ClaudeRunError("credential-leak");
+        }
+        if (scopeTree) {
+          const goal = store.getGoal(task.goalId)!;
+          const grantPaths = [
+            ...request.addedPaths,
+            ...task.content.paths.filter(
+              (path) => !allowsPath(goal.content.scope.paths, path),
+            ),
+          ];
+          await assertNoSlashlessDirectories(
+            grantPaths,
+            store.goalIntegrationHead(goal.id) ??
+              goal.baseCommit ??
+              goal.planningCommit,
+            scopeTree,
+          );
+        }
+        if (!store.isActiveConciergeSession(sessionId)) return inactiveSession;
+        return store.draftTaskSupersede(task.id, request, sessionId, revision);
+      };
+    }
   }
 }
 
+const reportedStoreCodes = [
+  "not-found",
+  "goal-pr-open",
+  "toolchain-profile",
+  "invalid-transition",
+  "scope-grant-invalid",
+  "task-supersede-unchanged",
+  "task-constraints",
+  "session-busy",
+  "host-check-blocked",
+  "goal-inactive",
+  "stale-digest",
+  "session-inactive",
+] as const;
+// Other tools keep reporting the codes they reported before the supersede draft.
+const legacyStoreCodes: readonly string[] = [
+  "not-found",
+  "goal-pr-open",
+  "toolchain-profile",
+];
+
 type ToolCode =
+  | (typeof reportedStoreCodes)[number]
   | "credential-leak"
   | "ok"
   | "unknown-tool"
   | "invalid-arguments"
   | "invalid-request"
   | "wait-in-progress"
-  | "not-found"
-  | "goal-pr-open"
-  | "toolchain-profile"
   | "directory-path"
   | "tool-failed"
-  | "session-inactive"
   | "audit-unavailable";
 type SessionState = "active" | "inactive" | "unavailable";
 type Connection = {
@@ -508,7 +680,11 @@ async function callTool(
   }
   if (run) {
     try {
-      if (tool === "draft_goal" || tool === "draft_task")
+      if (tool === "draft_supersede")
+        await (options.scan ?? builtInCredentialScanner)(
+          JSON.stringify(params),
+        );
+      else if (tool === "draft_goal" || tool === "draft_task")
         await options.scan?.(JSON.stringify(params));
       const value = await run();
       if (value === inactiveSession) {
@@ -526,30 +702,61 @@ async function callTool(
           if (tool === "get_execution" || tool === "wait_execution")
             executionId = identifier(value.id);
         }
-        const serialized = JSON.stringify(value);
-        await options.scan?.(serialized);
+        let serialized = JSON.stringify(value);
+        // The Worker note is model text, so this reply always gets a scan.
+        const scanReply =
+          tool === "get_task_failure"
+            ? (options.scan ?? builtInCredentialScanner)
+            : options.scan;
+        try {
+          await scanReply?.(serialized);
+        } catch (error) {
+          if (
+            tool !== "get_task_failure" ||
+            !isObject(value) ||
+            !isObject(value.failure) ||
+            !Object.hasOwn(value.failure, "workerNote") ||
+            isWithheld(value.failure.workerNote)
+          )
+            throw error;
+          value.failure.workerNote = withheldField;
+          serialized = JSON.stringify(value);
+          await scanReply?.(serialized);
+        }
         result = serialized;
         outcome = "ok";
       }
     } catch (error) {
       if (error instanceof ScopePathError) {
         code = error.code;
-        errorMessage = error.message;
+        errorMessage =
+          tool === "draft_supersede"
+            ? "A scope grant names a directory. Use exact file paths."
+            : error.message;
       } else {
         code =
           error instanceof ClaudeRunError && error.code === "credential-leak"
             ? "credential-leak"
             : error instanceof OrchestratorStoreError &&
-                (error.code === "not-found" ||
-                  error.code === "goal-pr-open" ||
-                  error.code === "toolchain-profile")
-              ? error.code
-              : "tool-failed";
+                error.code === "scope-grant-directory"
+              ? "directory-path"
+              : error instanceof OrchestratorStoreError
+                ? (reportedStoreCodes.find(
+                    (reported) =>
+                      reported === error.code &&
+                      (tool === "draft_supersede" ||
+                        tool === "get_task_failure" ||
+                        legacyStoreCodes.includes(reported)),
+                  ) ?? "tool-failed")
+                : "tool-failed";
         if (
           code === "toolchain-profile" &&
           error instanceof OrchestratorStoreError
         )
           errorMessage = error.message;
+        if (code === "directory-path")
+          errorMessage =
+            "A scope grant names a directory. Use exact file paths.";
       }
       outcome = "error";
     }

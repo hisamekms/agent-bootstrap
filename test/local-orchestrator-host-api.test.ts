@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import { once } from "node:events";
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -18,6 +21,13 @@ import {
   type ExecutionRequester,
   type HostApiOptions,
 } from "../src/local-orchestrator/host-api.ts";
+import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
+import { builtInCredentialScanner } from "../src/local-orchestrator/credential-scan.ts";
+import { declarationFailureNote } from "../src/environments/declarations.ts";
+import { operatorTask } from "../src/local-orchestrator/operator-read.ts";
+import { workerNoChangesReason } from "../src/local-orchestrator/operator-attention.ts";
+import { goalBranch } from "../src/local-orchestrator/model.ts";
+import { taskJournal } from "../src/local-orchestrator/tasks.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
 
 const budgets = { maxExecutionMs: 1000, maxRetries: 1, maxTokens: 500 };
@@ -235,10 +245,12 @@ test("negotiates MCP versions, lists scoped tools and pipelines notifications", 
       "get_proposal",
       "list_goals",
       "get_goal",
+      "get_task_failure",
       "get_execution",
       "wait_execution",
       "draft_goal",
       "draft_task",
+      "draft_supersede",
       "request_planner",
     ],
   );
@@ -1301,4 +1313,299 @@ test("get_inbox returns only host summaries and audits the call", async (t) => {
           (data as { tool?: string }).tool === "get_inbox",
       ),
   );
+});
+
+test("Concierge drafts an exact-file replacement for a failed Task without changing it", async (t) => {
+  const { folder, store, options, listen } = hostFixture(t);
+  const pinned = "b".repeat(40);
+  const goal = store.proposeGoal(goalContent, { kind: "operator" });
+  const { goalId } = store.decide(goal.id, {
+    decision: "approve",
+    answerer: { kind: "human" },
+    digest: goal.digest,
+  });
+  assert.ok(goalId);
+  store.recordGoalCommit(goalId, pinned, "base");
+  const register = () => {
+    const proposal = store.proposeTask(
+      { ...taskContent, goalId },
+      { kind: "host" },
+    );
+    if (proposal.status === "registered") return proposal.taskId;
+    return store.decide(proposal.id, {
+      decision: "approve",
+      answerer: { kind: "human" },
+      digest: proposal.digest,
+    }).taskId!;
+  };
+  const taskId = register();
+  const registered = register();
+  const envTask = register();
+  assert.ok(store.claimTask(taskId));
+  store.failTask(taskId, "no-changes");
+  assert.ok(store.claimTask(envTask));
+  const env = store.createExecution({
+    taskId: envTask,
+    actor: "Reviewer",
+    mode: "review",
+    requestedBy: { kind: "host" },
+  });
+  store.startExecution(env.id);
+  const hostPath = "/host/private/environment-output";
+  store.finishExecution(env.id, "failed", {
+    code: "env-build-failed",
+    next: declarationFailureNote,
+    note: hostPath,
+  });
+  store.failTask(envTask, "env-build-failed");
+
+  mkdirSync(join(folder, "integrations", taskId), {
+    recursive: true,
+    mode: 0o700,
+  });
+  const stateDirectory = realpathSync(folder);
+  const journal = taskJournal(stateDirectory, taskId, 0);
+  const note = "Only a file outside the Task scope needs editing.";
+  await journal.append(0, {
+    kind: "denied",
+    reason: "no-changes",
+    notes: await journal.saveNote(note),
+  });
+  let hideNoteInReply = true;
+  let duringTreeRead: (() => void) | undefined;
+  const client = await listen({
+    stateDirectory,
+    scopeTree: async (commit) => {
+      assert.equal(commit, pinned);
+      duringTreeRead?.();
+      return ["src/x/a.ts", "src/x/model/types.ts"];
+    },
+    async scan(...sources) {
+      if (
+        hideNoteInReply &&
+        sources.some(
+          (source) =>
+            typeof source === "string" &&
+            source.includes('"canDraftSupersede"') &&
+            source.includes(note),
+        )
+      )
+        throw new ClaudeRunError("credential-leak");
+      await builtInCredentialScanner(...sources);
+    },
+  });
+  const task = store.getTask(taskId)!;
+  const failure = await client.call("get_task_failure", { id: task.ref });
+  assert.equal(failure.isError, false);
+  assert.partialDeepStrictEqual(failure.data, {
+    id: taskId,
+    ref: task.ref,
+    goalId,
+    goalRef: "G1",
+    title: taskContent.title,
+    status: "failed",
+    paths: taskContent.paths,
+    goalScopePaths: goalContent.scope.paths,
+    canDraftSupersede: true,
+    failure: {
+      code: "no-changes",
+      next: workerNoChangesReason,
+      workerNote: { withheld: true },
+    },
+  });
+  assert.ok(failure.data.failure.stage);
+  for (const key of [
+    "execution",
+    "executions",
+    "rejectedPaths",
+    "retries",
+    "retryHistory",
+    "tokensUsed",
+  ])
+    assert.equal(Object.hasOwn(failure.data, key), false);
+  hideNoteInReply = false;
+  assert.deepEqual(
+    (await client.call("get_task_failure", { id: taskId })).data.failure
+      .workerNote,
+    { text: note, masked: false },
+  );
+  await journal.append(1, {
+    kind: "denied",
+    reason: "no-changes",
+    notes: "a".repeat(64),
+  });
+  assert.deepEqual(
+    (await client.call("get_task_failure", { id: taskId })).data.failure
+      .workerNote,
+    { withheld: true },
+  );
+
+  assert.equal(
+    operatorTask(store, envTask)?.failure?.next,
+    declarationFailureNote,
+  );
+  const envFailure = await client.call("get_task_failure", { id: envTask });
+  assert.equal(envFailure.data.failure.code, "env-build-failed");
+  assert.equal(Object.hasOwn(envFailure.data.failure, "next"), false);
+  assert.ok(!JSON.stringify(envFailure).includes(hostPath));
+  assert.equal(
+    (await client.call("get_task_failure", { id: "missing" })).data.code,
+    "not-found",
+  );
+
+  const draft = (args: object) =>
+    client.call("draft_supersede", {
+      taskId: task.ref,
+      addedFiles: [],
+      ...args,
+    });
+  for (const [args, code] of [
+    [{ addedFiles: ["src/x/model/"] }, "directory-path"],
+    [{ addedFiles: ["src/x/model"] }, "directory-path"],
+    [{ addedFiles: [".git/config"] }, "scope-grant-invalid"],
+    [{ description: "sk-ant-" + "x".repeat(24) }, "credential-leak"],
+    [
+      {
+        addedFiles: Array.from(
+          { length: 9 },
+          (_, index) => `src/x/${index}.ts`,
+        ),
+      },
+      "invalid-arguments",
+    ],
+    [{ addedFiles: [1] }, "invalid-arguments"],
+    [{ taskId: registered }, "invalid-transition"],
+    [{}, "task-supersede-unchanged"],
+  ] as const) {
+    assert.partialDeepStrictEqual(await draft(args), {
+      isError: true,
+      data: { code },
+    });
+  }
+  for (const addedFiles of [["src/x/model"], ["src/x/model/"]])
+    assert.equal(
+      (await draft({ addedFiles })).data.message,
+      "A scope grant names a directory. Use exact file paths.",
+    );
+  assert.equal(store.taskSupersedeDraft(taskId), undefined);
+
+  const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
+    Database: new (filename: string) => {
+      query(sql: string): { all(): unknown[] };
+      [Symbol.dispose](): void;
+    };
+  };
+  using db = new Database(join(folder, "state.db"));
+  const approvalState = () =>
+    ["proposals", "approvals", "task_supersessions"].map((table) =>
+      db.query(`SELECT * FROM ${table}`).all(),
+    );
+  const before = approvalState();
+  const preview = store.previewSupersedeTask(taskId, {
+    description: "Update the build setup",
+    acceptance: ["Build passes"],
+    addedPaths: ["package.json"],
+  });
+  assert.deepEqual(
+    await draft({
+      description: "Update the build setup",
+      acceptance: ["Build passes"],
+      addedFiles: ["package.json"],
+    }),
+    {
+      isError: false,
+      data: {
+        taskId,
+        ref: task.ref,
+        status: "pending",
+        digest: preview.digest,
+        scopeDelta: preview.scopeDelta,
+      },
+    },
+  );
+  assert.deepEqual(store.getTask(taskId), task);
+  assert.deepEqual(approvalState(), before);
+  assert.equal(store.taskRetirement(taskId), undefined);
+  assert.partialDeepStrictEqual(
+    (await client.call("get_task_failure", { id: taskId })).data,
+    {
+      supersedeDraft: {
+        description: "Update the build setup",
+        acceptance: ["Build passes"],
+        addedFiles: ["package.json"],
+      },
+    },
+  );
+  assert.partialDeepStrictEqual(
+    store
+      .listEvents({ subjectId: "Concierge", limit: 10 })
+      .find(({ kind }) => kind === "concierge.supersede-drafted"),
+    {
+      sessionId: options.sessionId,
+      data: {
+        origin: {
+          kind: "actor",
+          actor: "Concierge",
+          sessionId: options.sessionId,
+        },
+        taskId,
+        digest: preview.digest,
+        addedFiles: 1,
+      },
+    },
+  );
+  duringTreeRead = () => {
+    store.retryTask(taskId, 0);
+    assert.ok(store.claimTask(taskId));
+    store.failTask(taskId, "no-changes");
+  };
+  assert.partialDeepStrictEqual(await draft({ addedFiles: ["package.json"] }), {
+    isError: true,
+    data: { code: "stale-digest" },
+  });
+  assert.equal(store.getTask(taskId)?.retries, 1);
+  assert.equal(store.taskSupersedeDraft(taskId), undefined);
+  duringTreeRead = undefined;
+  assert.ok(store.claimTask(registered));
+  const review = store.createExecution({
+    taskId: registered,
+    actor: "Reviewer",
+    mode: "review",
+    requestedBy: { kind: "host" },
+  });
+  store.startExecution(review.id);
+  const pin = {
+    base: pinned,
+    candidate: "c".repeat(40),
+    digest: "d".repeat(64),
+  };
+  store.finishExecution(review.id, "succeeded", { review: "pass", pin });
+  const proposal = store.proposeIntegration(
+    {
+      taskId: registered,
+      goalId,
+      branch: goalBranch(goalId),
+      ...pin,
+      changedPaths: ["src/x/a.ts"],
+      verified: true,
+      symlinks: [],
+      review: { result: "pass" },
+    },
+    review.id,
+  );
+  if (proposal.status === "pending")
+    store.decide(proposal.id, {
+      digest: proposal.digest,
+      decision: "approve",
+      answerer: { kind: "human" },
+    });
+  const { approvalId } = store.approvedIntegration(proposal.id);
+  store.beginIntegration(proposal.id, proposal.digest, approvalId);
+  store.assertIntegrationAuthorization(proposal.id, approvalId);
+  store.finishIntegration(proposal.id, "completed", "fixture");
+  assert.equal(store.getTask(registered)?.status, "succeeded");
+  assert.partialDeepStrictEqual(await draft({ taskId: registered }), {
+    isError: true,
+    data: { code: "invalid-transition" },
+  });
 });

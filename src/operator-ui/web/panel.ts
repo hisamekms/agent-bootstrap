@@ -6337,18 +6337,26 @@ function supersedeWarnings(
 function taskChangeActions(
   channel: OperatorRequest,
   id: string,
+  ref: string | null | undefined,
   canSupersede: boolean,
   canWithdraw: boolean,
+  failed: boolean,
+  hasDraft: boolean,
+  focusConcierge: () => void,
   area: HTMLElement,
   buttons: HTMLElement,
   status: HTMLElement,
   accepted: TaskChangeControls["accepted"],
 ) {
-  function start(kind: "supersede" | "withdraw", label: string) {
+  function start(
+    kind: "supersede" | "withdraw",
+    label: string,
+    fromDraft = false,
+  ) {
     const key = `task-${kind}:${id}`;
     const trigger = action(
       label,
-      key,
+      fromDraft ? `${key}:draft` : key,
       () => {
         if (buttons.hidden) return;
         area.dataset.operatorConfirming = "true";
@@ -6495,6 +6503,7 @@ function taskChangeActions(
           .request("task.get", { id })
           .then((task) => {
             if (!active) return;
+            const draft = fromDraft ? task.supersedeDraft : undefined;
             const final = group("div", "stack");
             const oldPaths = group(
               "ul",
@@ -6509,10 +6518,11 @@ function taskChangeActions(
             );
             const description = document.createElement("textarea");
             const addedFiles = document.createElement("textarea");
-            description.value = task.description;
+            description.value = draft?.description ?? task.description;
             description.rows = 3;
             description.maxLength = 20_000;
             addedFiles.rows = 3;
+            addedFiles.value = draft?.addedFiles.join("\n") ?? "";
             const criteria = group("div", "stack");
             const entries: HTMLTextAreaElement[] = [];
             const edit = () => {
@@ -6546,7 +6556,7 @@ function taskChangeActions(
               },
               "link",
             );
-            task.acceptance.forEach(addCriterion);
+            (draft?.acceptance ?? task.acceptance).forEach(addCriterion);
             description.addEventListener("input", edit);
             addedFiles.addEventListener("input", edit);
             const previewButton = action(
@@ -6715,12 +6725,16 @@ function taskChangeActions(
               previewButton,
             );
             content.append(
+              ...(draft ? [chip("Concierge の案（未確認）", "caution")] : []),
               textElement("p", "現在の対象パス", "meta"),
               oldPaths,
               editor,
               final,
             );
             addedFiles.focus();
+            if (draft) previewButton.click();
+            else if (fromDraft)
+              status.textContent = "Concierge の案は使えなくなりました。";
           })
           .catch((error: unknown) => {
             if (active) status.textContent = taskChangeError(error);
@@ -6732,6 +6746,25 @@ function taskChangeActions(
   }
 
   if (canSupersede) start("supersede", "範囲を足して置き換える");
+  // Concierge drafts apply only to failed Tasks.
+  if (canSupersede && failed) {
+    buttons.append(
+      draftButton(
+        channel,
+        "Concierge と相談",
+        `task-supersede:${id}:consult`,
+        `${ref ?? id} の置き換え案を作ってください。get_task_failure で失敗の内容と Worker のメモを読み、説明、完了条件、追加するファイルを提案してから draft_supersede で案を出してください。追加するファイルはディレクトリではなく 1 件ずつ、8 件までです。確定は人が Workplace で行います。`,
+        status,
+        focusConcierge,
+        "Concierge に下書きを入れました。送るまで何も起きません。",
+        true,
+      ),
+    );
+    if (hasDraft) {
+      buttons.append(chip("Concierge の案があります", "attention"));
+      start("supersede", "Concierge の案を開く", true);
+    }
+  }
   if (canWithdraw) start("withdraw", "この Task を取り下げる");
 }
 
@@ -6772,7 +6805,11 @@ type RetryProblem = Pick<
   "goalId" | "goalRef" | "taskId" | "title" | "expectedRetries"
 > &
   Pick<TaskDetail, "canRetry" | "retryBeyondLimit"> &
-  Partial<Pick<TaskDetail, "canWithdraw" | "canSupersede">>;
+  Partial<Pick<TaskDetail, "canWithdraw" | "canSupersede">> & {
+    ref?: Problem["ref"];
+    failed?: boolean;
+    supersedeDraft?: true;
+  };
 
 type RetryFailureContext = RetryProblem & {
   kind: "task-failed";
@@ -7166,8 +7203,16 @@ export function problemActions(
     taskChangeActions(
       channel,
       taskId,
+      "taskRef" in problem
+        ? problem.taskRef
+        : "ref" in problem
+          ? problem.ref
+          : undefined,
       "canSupersede" in problem && problem.canSupersede === true,
       "canWithdraw" in problem && problem.canWithdraw === true,
+      "kind" in problem || problem.failed === true,
+      "supersedeDraft" in problem && problem.supersedeDraft === true,
+      focusConcierge,
       area,
       buttons,
       status,
@@ -9262,11 +9307,14 @@ export function createHostPanel(
                         goalId: detail.goalId,
                         goalRef: detail.goalRef,
                         taskId: detail.id,
+                        ref: detail.ref,
                         title: detail.title,
                         expectedRetries: detail.retries,
                         canRetry: detail.canRetry,
                         canWithdraw: detail.canWithdraw,
                         canSupersede: detail.canSupersede,
+                        failed: detail.status === "failed",
+                        ...(detail.supersedeDraft && { supersedeDraft: true }),
                         ...(detail.retryBeyondLimit && {
                           retryBeyondLimit: detail.retryBeyondLimit,
                         }),

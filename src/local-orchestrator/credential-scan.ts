@@ -99,6 +99,13 @@ export const builtInCredentialScanner: CredentialScanner = async (
     throw new ClaudeRunError("credential-leak");
 };
 
+export async function checkWorkplaceText(
+  scan: CredentialScanner | undefined,
+  ...sources: string[]
+) {
+  if (sources.length) await (scan ?? builtInCredentialScanner)(...sources);
+}
+
 function customScan(
   text: readonly string[],
   patterns: readonly string[],

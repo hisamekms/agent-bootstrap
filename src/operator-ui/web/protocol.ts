@@ -580,6 +580,19 @@ function taskText(value: unknown): value is string {
   );
 }
 
+// The draft contains model text for the replacement editor.
+function validSupersedeDraft(value: unknown) {
+  return (
+    record(value) &&
+    keys(value, ["description", "acceptance", "addedFiles", "at"]) &&
+    (!Object.hasOwn(value, "description") || taskText(value.description)) &&
+    (!Object.hasOwn(value, "acceptance") ||
+      textList(value.acceptance, 32, 0, taskText)) &&
+    textList(value.addedFiles, 8, 0, taskScopePath) &&
+    token(value.at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/)
+  );
+}
+
 function taskTitle(value: unknown): value is string {
   return (
     typeof value === "string" &&
@@ -684,7 +697,10 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
         taskChangeFlags(
           value,
           value.status === "failed" || value.status === "registered",
-        )
+        ) &&
+        (!Object.hasOwn(value, "supersedeDraft") ||
+          (value.status === "failed" &&
+            validSupersedeDraft(value.supersedeDraft)))
       );
     case "task.list":
       return Array.isArray(value) && value.every(validTaskRetirement);
@@ -703,6 +719,11 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
         value.every(
           (problem: unknown) =>
             record(problem) &&
+            (!Object.hasOwn(problem, "supersedeDraft") ||
+              ((problem.kind === "task-failed" ||
+                problem.kind === "path-violation") &&
+                problem.canSupersede === true &&
+                problem.supersedeDraft === true)) &&
             (problem.kind === "task-failed" || problem.kind === "path-violation"
               ? taskChangeFlags(
                   problem,

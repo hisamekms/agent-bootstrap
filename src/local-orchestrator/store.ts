@@ -200,6 +200,7 @@ export type StoreErrorCode =
   | "context-mismatch"
   | "local-main-unavailable"
   | "session-busy"
+  | "session-inactive"
   | "host-check-blocked"
   | "reconcile-changed"
   | "stale-confirmation"
@@ -290,6 +291,12 @@ type SupersedeTaskInput = {
   acceptance?: readonly string[];
 };
 
+type TaskSupersedeDraft = {
+  readonly description?: string;
+  readonly acceptance?: readonly string[];
+  readonly addedFiles: readonly string[];
+};
+
 type TaskScopeDelta = {
   addedPaths: readonly string[];
   outsideGoalScope: readonly string[];
@@ -334,7 +341,7 @@ export function validateRetryNote(value: unknown): string | undefined {
 }
 
 const applicationId = 0x4c4f5231;
-const schemaVersion = 15;
+const schemaVersion = 16;
 const environmentBuildAuthorization = "environment.build-authorized";
 const eventDataLimit = 4096;
 const maxSupersessionDepth = 1024;
@@ -1050,6 +1057,7 @@ export class OrchestratorStore {
               version !== 12 &&
               version !== 13 &&
               version !== 14 &&
+              version !== 15 &&
               version !== schemaVersion
             ) {
               throw new Error();
@@ -1186,10 +1194,25 @@ export class OrchestratorStore {
               INSERT INTO task_withdrawals
                 SELECT subject_id, at FROM events
                 WHERE subject_kind = 'task' AND kind = 'task.withdrawn';
-              PRAGMA user_version=${schemaVersion};
             `);
             if (connection.query("PRAGMA foreign_key_check").get())
               throw new Error();
+          }
+          // Version 16: one pending Concierge supersede draft per Task. Drafts
+          // are not proposals, because every proposal kind can be answered or
+          // approved, and a draft only prefills the operator's form.
+          if (version < 16) {
+            connection.exec(`
+              CREATE TABLE IF NOT EXISTS task_supersede_drafts (
+                task_id TEXT PRIMARY KEY REFERENCES tasks(id),
+                session_id TEXT NOT NULL,
+                content_json TEXT NOT NULL CHECK (json_valid(content_json)),
+                digest TEXT NOT NULL,
+                revision TEXT NOT NULL,
+                at TEXT NOT NULL
+              ) STRICT;
+              PRAGMA user_version=${schemaVersion};
+            `);
           }
         })
         .immediate();
@@ -2583,6 +2606,9 @@ export class OrchestratorStore {
         });
       this.#db.query("DELETE FROM host_check_inputs WHERE task_id = ?").run(id);
     }
+    this.#db
+      .query("DELETE FROM task_supersede_drafts WHERE task_id = ?")
+      .run(id);
     this.#run("UPDATE tasks SET status = ? WHERE id = ?", status, id);
     this.#event(at, "task.status", "task", id, {
       status,
@@ -3073,6 +3099,91 @@ export class OrchestratorStore {
           return freeze({
             ...this.#supersedeDetails(task, goal, validated),
             revision: this.#taskChangeRevision(task),
+          });
+        })
+        .deferred(),
+    );
+  }
+
+  draftTaskSupersede(
+    taskId: string,
+    input: SupersedeTaskInput,
+    sessionId: string,
+    expectedRevision?: string,
+  ) {
+    const id = identifier(sessionId);
+    return this.#write((at) => {
+      const { task, goal } = this.#taskChangeSource(taskId);
+      if (task.status !== "failed")
+        throw new OrchestratorStoreError("invalid-transition");
+      const revision = this.#taskChangeRevision(task);
+      if (expectedRevision !== undefined && revision !== expectedRevision)
+        throw new OrchestratorStoreError("stale-digest");
+      if (input.addedPaths.length > 8)
+        throw new OrchestratorStoreError("scope-grant-invalid");
+      const { content, digest, scopeDelta } = this.#supersedeDetails(
+        task,
+        goal,
+        input,
+      );
+      if (!this.isActiveConciergeSession(id))
+        throw new OrchestratorStoreError("session-inactive");
+      const draft: TaskSupersedeDraft = {
+        ...(input.description !== undefined && {
+          description: content.description,
+        }),
+        ...(input.acceptance !== undefined && {
+          acceptance: content.acceptance,
+        }),
+        addedFiles: scopeDelta.addedPaths,
+      };
+      this.#run(
+        "INSERT OR REPLACE INTO task_supersede_drafts VALUES (?, ?, ?, ?, ?, ?)",
+        task.id,
+        id,
+        JSON.stringify(draft),
+        digest,
+        revision,
+        at,
+      );
+      this.#event(
+        at,
+        "concierge.supersede-drafted",
+        "actor",
+        "Concierge",
+        {
+          origin: { kind: "actor", actor: "Concierge", sessionId: id },
+          taskId: task.id,
+          digest,
+          addedFiles: draft.addedFiles.length,
+        },
+        { sessionId: id },
+      );
+      return freeze({
+        taskId: task.id,
+        ref: task.ref,
+        status: "pending" as const,
+        digest,
+        scopeDelta,
+      });
+    });
+  }
+
+  taskSupersedeDraft(taskId: string) {
+    return this.#read(() =>
+      this.#db
+        .transaction(() => {
+          const task = this.#task(identifier(taskId));
+          if (task?.status !== "failed") return;
+          const draft = this.#db
+            .query<{ content_json: string; revision: string; at: string }>(
+              "SELECT content_json, revision, at FROM task_supersede_drafts WHERE task_id = ?",
+            )
+            .get(task.id);
+          if (draft?.revision !== this.#taskChangeRevision(task)) return;
+          return freeze({
+            ...(JSON.parse(draft.content_json) as TaskSupersedeDraft),
+            at: draft.at,
           });
         })
         .deferred(),
@@ -8004,7 +8115,8 @@ ${result.tail}`,
           'task.registered', 'task.auto-registered', 'task.status', 'task.integrated',
           'task.retried', 'task.budget-exceeded',
           'goal.proposed', 'task.proposed', 'proposal.created', 'proposal.blocked', 'proposal.decided',
-          'project.defaults-set', 'project.rule-set', 'goal.policy-set', 'task.policy-set')
+          'project.defaults-set', 'project.rule-set', 'goal.policy-set', 'task.policy-set',
+          'concierge.supersede-drafted')
       `,
           )
           .get()!.revision,
