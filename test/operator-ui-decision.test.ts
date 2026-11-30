@@ -2932,6 +2932,7 @@ test("Workplace preview fixtures render refs, turns, and Goal detail disclosures
   click("diff:proposal-import-integration", goals);
   assert.equal(diff.hidden, false);
   assert.match(integration.parent!.visibleText, /14 insertions/);
+  assert.ok(integration.parent!.querySelector(".diff-viewer"));
   assert.ok(findAction("approve:inbox-proposal-import-integration", goals));
   click("detail:inbox-proposal-withheld", goals);
   await settle();
@@ -3544,10 +3545,17 @@ test("host-check decisions require a single-item read and both acknowledgements"
   click("host-check:copy", detail);
   await settle();
   assert.deepEqual(copied, [proposal.approvalDigest]);
-  const patch = detail.querySelector("details")!;
-  assert.equal(patch.open, false);
-  patch.open = true;
-  assert.match(patch.visibleText, /diff --git/);
+  const viewer = detail.querySelector(".diff-viewer")!;
+  assert.equal(viewer.open, false);
+  assert.match(viewer.visibleText, /ファイルと差分/);
+  viewer.open = true;
+  viewer.dispatchEvent(new Event("toggle"));
+  await settle();
+  const sourceFile = viewer.querySelector(".diff-viewer-file")!;
+  assert.match(sourceFile.visibleText, /src\/receipts\/import.ts/);
+  sourceFile.click();
+  await settle();
+  assert.match(viewer.visibleText, /export const trim = true;/);
   const approve = findAction("host-check:approve", detail)!;
   const combined = findAction("host-check:integrate", detail)!;
   const exposure = findAction("host-check:exposure", detail)!;
@@ -3761,7 +3769,7 @@ test("an open host-check detail disables answers when a revision replaces the pr
   const detail = elements.get("host-check-detail")!;
   assert.match(detail.visibleText, /\+ 12 件/);
   assert.match(detail.visibleText, /承認は表示されていない変更にも及びます/);
-  assert.match(detail.visibleText, /GitHub または CLI で差分全体を確認/);
+  assert.match(detail.visibleText, /全体は CLI の git diff でも確認できます。/);
   for (const key of ["host-check:exposure", "host-check:paths"]) {
     const box = findAction(key, detail)!;
     box.checked = true;

@@ -52,6 +52,13 @@ import type {
   PanelAnswerResult,
 } from "../../local-orchestrator/proposal-answer.ts";
 
+import type {
+  ProposalFiles,
+  ProposalFileDiff,
+  ProposalFileContent,
+} from "../../local-orchestrator/proposal-files.ts";
+export type { ProposalFiles, ProposalFileDiff, ProposalFileContent };
+
 type HostProposal = NonNullable<Awaited<ReturnType<typeof operatorProposal>>>;
 type IntegrationProposal = Extract<HostProposal, { kind: "integration" }>;
 export type HostCheckProposal = Omit<
@@ -277,6 +284,15 @@ export interface Methods extends GoalPublishMethods {
   };
   "inbox.markSeen": { params: { ids: string[] }; result: { marked: number } };
   "proposal.get": { params: { id: string }; result: Proposal };
+  "proposal.files": { params: { id: string }; result: ProposalFiles };
+  "proposal.fileDiff": {
+    params: { id: string; path: string };
+    result: ProposalFileDiff;
+  };
+  "proposal.fileContent": {
+    params: { id: string; path: string };
+    result: ProposalFileContent;
+  };
   "proposal.answer": {
     params: PanelAnswer;
     result: Extract<PanelAnswerResult, { ok: true }>;
@@ -435,6 +451,175 @@ function count(value: unknown, min = 0, max = Number.MAX_SAFE_INTEGER) {
     Number.isSafeInteger(value) &&
     value >= min &&
     value <= max
+  );
+}
+
+const proposalBindingKeys = ["id", "digest", "diffDigest", "base", "candidate"];
+const proposalFileKeys = ["path", "status", "binary", "symlink"];
+const proposalFileMetadataKeys = [
+  "renamedFrom",
+  "renamedTo",
+  "oldSize",
+  "newSize",
+];
+
+function validProposalBinding(value: Record<string, unknown>) {
+  const { id, digest, diffDigest, base, candidate } = value;
+  return (
+    token(id, /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/) &&
+    token(digest, /^[a-f0-9]{64}$/) &&
+    token(diffDigest, /^[a-f0-9]{64}$/) &&
+    token(base, /^[a-f0-9]{40}$/) &&
+    token(candidate, /^[a-f0-9]{40}$/)
+  );
+}
+
+function validProposalPath(value: unknown): value is string {
+  return (
+    plainText(value) &&
+    value.length > 0 &&
+    value.isWellFormed() &&
+    new TextEncoder().encode(value).length <= 4096
+  );
+}
+
+function validProposalFile(value: Record<string, unknown>) {
+  return (
+    choice(value.status, ["added", "deleted", "modified", "type-changed"]) &&
+    typeof value.binary === "boolean" &&
+    typeof value.symlink === "boolean"
+  );
+}
+
+function validProposalFileMetadata(value: Record<string, unknown>) {
+  return (
+    (value.renamedFrom === undefined ||
+      (value.status === "added" && validProposalPath(value.renamedFrom))) &&
+    (value.renamedTo === undefined ||
+      (value.status === "deleted" && validProposalPath(value.renamedTo))) &&
+    (value.oldSize === undefined ||
+      (value.binary === true &&
+        value.status !== "added" &&
+        count(value.oldSize))) &&
+    (value.newSize === undefined ||
+      (value.binary === true &&
+        value.status !== "deleted" &&
+        count(value.newSize)))
+  );
+}
+
+function validProposalFileText(value: unknown) {
+  return (
+    withheld(value) ||
+    (typeof value === "string" &&
+      value.isWellFormed() &&
+      plainText(value.replace(/[\t\n]/g, "")))
+  );
+}
+
+export function isProposalFiles(value: unknown): value is ProposalFiles {
+  return (
+    record(value) &&
+    keys(value, [...proposalBindingKeys, "kind", "files", "omitted"]) &&
+    validProposalBinding(value) &&
+    choice(value.kind, ["integration", "host-check"]) &&
+    count(value.omitted) &&
+    Array.isArray(value.files) &&
+    count(value.files.length, 0, 2000) &&
+    value.files.every(
+      (file: unknown) =>
+        record(file) &&
+        keys(file, [
+          ...proposalFileKeys,
+          ...proposalFileMetadataKeys,
+          "added",
+          "removed",
+          "outOfScope",
+          "humanReview",
+          "withheld",
+        ]) &&
+        validProposalFile(file) &&
+        validProposalFileMetadata(file) &&
+        typeof file.outOfScope === "boolean" &&
+        typeof file.humanReview === "boolean" &&
+        (file.binary
+          ? file.added === null && file.removed === null
+          : count(file.added) && count(file.removed)) &&
+        (file.withheld === true
+          ? withheld(file.path) &&
+            file.renamedFrom === undefined &&
+            file.renamedTo === undefined &&
+            file.oldSize === undefined &&
+            file.newSize === undefined
+          : file.withheld === undefined && validProposalPath(file.path)),
+    )
+  );
+}
+
+export function isProposalFileDiff(value: unknown): value is ProposalFileDiff {
+  return (
+    record(value) &&
+    keys(value, [
+      ...proposalBindingKeys,
+      ...proposalFileKeys,
+      ...proposalFileMetadataKeys,
+      "oldTarget",
+      "newTarget",
+      "patch",
+      "patchBytes",
+      "truncated",
+      "masked",
+    ]) &&
+    validProposalBinding(value) &&
+    validProposalFile(value) &&
+    validProposalFileMetadata(value) &&
+    validProposalPath(value.path) &&
+    (value.oldTarget === undefined ||
+      (value.symlink === true &&
+        value.status !== "added" &&
+        validProposalFileText(value.oldTarget))) &&
+    (value.newTarget === undefined ||
+      (value.symlink === true &&
+        value.status !== "deleted" &&
+        validProposalFileText(value.newTarget))) &&
+    (value.binary
+      ? value.patch === null
+      : validProposalFileText(value.patch)) &&
+    count(value.patchBytes) &&
+    typeof value.truncated === "boolean" &&
+    typeof value.masked === "boolean"
+  );
+}
+
+export function isProposalFileContent(
+  value: unknown,
+): value is ProposalFileContent {
+  return (
+    record(value) &&
+    keys(value, [
+      ...proposalBindingKeys,
+      ...proposalFileKeys,
+      "size",
+      "content",
+      "truncated",
+      "masked",
+      "changedLines",
+    ]) &&
+    validProposalBinding(value) &&
+    validProposalFile(value) &&
+    validProposalPath(value.path) &&
+    count(value.size) &&
+    typeof value.truncated === "boolean" &&
+    typeof value.masked === "boolean" &&
+    Array.isArray(value.changedLines) &&
+    count(value.changedLines.length, 0, 20_000) &&
+    (value.binary || value.status === "deleted"
+      ? value.content === null && value.changedLines.length === 0
+      : validProposalFileText(value.content) &&
+        value.changedLines.every(
+          (line: unknown, index, lines) =>
+            count(line, 1) && (index === 0 || Number(line) > lines[index - 1]),
+        ))
   );
 }
 

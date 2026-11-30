@@ -167,7 +167,10 @@ agent-bootstrap workplace --target /path/to/project --dev-bridge
 The workplace starts an audited Concierge in a host-managed terminal and
 serves the operator API on the target's private Unix socket. It accepts
 `--continue`, `--mode`, and `--claude-auth` and shares the same session
-slot as the TTY launcher.
+slot as the TTY launcher. For integration and host-check proposals,
+`proposal.get` reads the approval details. The read-only methods
+`proposal.files`, `proposal.fileDiff`, and `proposal.fileContent` read
+the pinned file list, one file's diff, and its candidate content.
 
 With `--dev-bridge`, open the private loopback URL printed at startup.
 Keep the URL private. Workplace opens on the **Goal** list. The Concierge
@@ -205,6 +208,14 @@ approval from Workplace. If a delegated decision is still pending,
 **自分で答える** opens the evidence and asks you to confirm that you are
 answering in place of the AI. Use the TTY CLI with the same target for
 on-behalf answers.
+
+For integration approval, open **ファイルと差分** below the evidence. The
+file list puts paths marked **範囲外** or **要確認** first. Select a file
+to read its unified diff, or open **ファイル全体** for the candidate file
+with changed lines highlighted. The viewer identifies omitted files and
+truncated, masked, or withheld content. Approval covers the entire pinned
+change. If the view is truncated, use GitHub or
+`git diff <base> <candidate>` with the commits shown in the viewer header.
 
 Approving a Goal automatically schedules the Planner to decompose it into
 Tasks. The Goal card tracks planning until the next decision arrives. A
@@ -515,11 +526,14 @@ the detail view shows how to restart Workplace with host-check approval
 enabled, and the bridge returns `bridge-host-checks-disabled` on approval
 requests. Rejection remains available.
 
-Workplace limits the patch and each path list and shows how many paths were
-omitted. A truncated view means the approval covers more than was shown.
-Open the full diff on GitHub or use `git diff <base> <candidate>` in the CLI
-with the displayed commits before approving. If the protected path list was
-truncated, approve integration separately after the checks pass.
+Open **ファイルと差分** to review the pinned changes. The list puts files
+marked **範囲外** or **要確認** first. Select a file for its unified diff,
+or open **ファイル全体** to read the candidate with changed lines highlighted.
+Workplace reports omitted files and paths and flags truncated, masked, or
+withheld content. Approval covers the entire pinned change. If a view is
+truncated, use GitHub or `git diff <base> <candidate>` with the displayed
+commits to review the full diff. If the protected path list was truncated,
+approve integration separately after the checks pass.
 
 Task detail shows the masked output tail and per-check result. The target's
 state database records before and after audit events. A non-zero exit,

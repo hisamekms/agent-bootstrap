@@ -74,6 +74,11 @@ import {
   gitScopeTreeReader,
   ScopePathError,
 } from "./scope-directories.ts";
+import {
+  proposalFileContent,
+  proposalFileDiff,
+  proposalFiles,
+} from "./proposal-files.ts";
 import { strictSources, withheldField } from "./proposal-screening.ts";
 import {
   answerFromPanel,
@@ -1122,6 +1127,43 @@ export async function dispatchPolicy(
   }
 }
 
+const proposalFileReads = {
+  "proposal.files": proposalFiles,
+  "proposal.fileDiff": proposalFileDiff,
+  "proposal.fileContent": proposalFileContent,
+} as const;
+
+export async function dispatchOperatorProposalFiles(
+  store: OrchestratorStore,
+  stateDirectory: string,
+  method: keyof typeof proposalFileReads,
+  params: unknown,
+  scan?: CredentialScanner,
+): Promise<Reply> {
+  try {
+    const { id, path } = fields(
+      params,
+      method === "proposal.files" ? ["id"] : ["id", "path"],
+    );
+    const proposalId = identifier(id);
+    const result =
+      method === "proposal.files"
+        ? await proposalFiles(store, stateDirectory, proposalId, scan)
+        : await proposalFileReads[method](
+            store,
+            stateDirectory,
+            proposalId,
+            path,
+            scan,
+          );
+    return result ? { result } : failure("not-found");
+  } catch (error) {
+    return failure(
+      error instanceof ContractError ? "invalid-params" : "read-failed",
+    );
+  }
+}
+
 export async function listenOperatorApi(options: OperatorApiOptions) {
   const { stateDirectory, store, scan, terminal } = options;
   const maxLine = integer(options.maxLineBytes ?? 64 * 1024, 1, 1024 * 1024);
@@ -1374,6 +1416,16 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
           );
           return proposal ? { result: proposal } : failure("not-found");
         }
+        case "proposal.files":
+        case "proposal.fileDiff":
+        case "proposal.fileContent":
+          return dispatchOperatorProposalFiles(
+            store,
+            stateDirectory,
+            method,
+            params,
+            scan,
+          );
         case "proposal.answer": {
           const result = await answerFromPanel(
             store,
@@ -1493,7 +1545,10 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
                   const serialized = JSON.stringify(reply.result);
                   if (Buffer.byteLength(serialized) > maxPendingBytes - 1024)
                     reply = failure("read-failed");
-                  else if (message.method !== "proposal.get")
+                  else if (
+                    message.method !== "proposal.get" &&
+                    !Object.hasOwn(proposalFileReads, message.method)
+                  )
                     await screenOperatorReadReply(
                       message.method,
                       reply.result,

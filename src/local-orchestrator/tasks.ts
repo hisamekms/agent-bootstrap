@@ -204,7 +204,7 @@ async function privateDirectory(path: string) {
   await checkPrivateDirectory(path);
 }
 
-function localGit(directory: string, branch: string) {
+export function localGit(directory: string, branch: string) {
   return new LocalGitIntegration({
     binary: gitBinary,
     repository: join(directory, "repository.git"),
@@ -501,7 +501,7 @@ function gitCommandHistory(directory: string, base: string, head: string) {
   ]);
 }
 
-async function pinnedDiff(
+export async function pinnedDiff(
   git: LocalGitIntegration,
   content: IntegrationContent,
 ) {
