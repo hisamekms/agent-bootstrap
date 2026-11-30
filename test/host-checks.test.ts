@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { selectVerificationSteps } from "../src/local-orchestrator/verification-steps.ts";
 import {
   cpSync,
   mkdirSync,
@@ -548,7 +549,7 @@ test("matching detects file and directory replacements in recursive diffs", () =
   }
 });
 
-test("the Git candidate diff matches either side of a rename", async (t) => {
+test("host checks and verification steps match both sides of a Git rename", async (t) => {
   const { root, repo } = fixture(t);
   writeFileSync(join(repo, "from.txt"), "fixture");
   fixtureGit(repo, "add", "from.txt");
@@ -570,6 +571,13 @@ test("the Git candidate diff matches either side of a rename", async (t) => {
     branch: "main",
   });
   const changes = await integration.candidateChanges(base, candidate);
+  assert.deepEqual(
+    changes.map(({ path, oldMode, newMode }) => [path, oldMode, newMode]),
+    [
+      ["from.txt", "100644", "000000"],
+      ["to.txt", "000000", "100644"],
+    ],
+  );
   for (const path of ["from.txt", "to.txt"])
     assert.deepEqual(matchHostCheck(parse({ triggers: [path] }), changes), {
       required: true,
@@ -581,6 +589,18 @@ test("the Git candidate diff matches either side of a rename", async (t) => {
       required: true,
       matched: ["from.txt", "to.txt"],
     },
+  );
+  const selection = selectVerificationSteps(
+    [
+      { name: "verify", argv: ["true"] },
+      { name: "source", argv: ["true"], triggers: ["from.txt"] },
+      { name: "destination", argv: ["true"], triggers: ["to.txt"] },
+    ],
+    changes,
+  );
+  assert.deepEqual(
+    selection.steps.map(({ matchedPaths }) => matchedPaths),
+    [[], ["from.txt"], ["to.txt"]],
   );
 });
 

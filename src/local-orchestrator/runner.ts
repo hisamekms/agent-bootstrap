@@ -512,7 +512,8 @@ export class ActorRunner {
             } else if (job.kind === "integration") {
               if (this.#deps.canScheduleTasks?.() === false) continue;
               try {
-                await this.#deps.tasks!.integrate!(job.id);
+                if ((await this.#deps.tasks!.integrate!(job.id)) === "deferred")
+                  skippedIntegrations.add(job.id);
               } catch (error) {
                 if (
                   !(error instanceof OrchestratorStoreError) ||

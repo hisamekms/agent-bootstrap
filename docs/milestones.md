@@ -977,6 +977,35 @@ verification.
   and M6 fixture runs. Live Codex and Claude Code observability dogfooding
   awaits operator opt-in. See [OBS-16 dogfooding](observability/dogfooding.md).
 
+## Verification steps real-VM smoke
+
+On 2026-12-01, `spike/local-orchestrator/verification-steps-smoke.ts` ran
+the step wrapper in real VMs with the locked `base` and `bun-glibc` images,
+pinned Microsandbox 0.7.16, no credentials and no network grant. It ran one
+VM at a time. The disposable repository's candidate changes only `docs/`.
+The host selects steps from the pinned diff and runs them through
+`TrustedHost.runVerification`. Each profile ran five cases:
+
+| Case                | Expected and observed                                                                              |
+| ------------------- | -------------------------------------------------------------------------------------------------- |
+| Pass, skip, cleanup | `pass`. A step leaves a `setsid sleep`, the next step finds it gone. The `model/` step is skipped. |
+| Identity            | Uid and Gid are `1000` in all four fields, `NoNewPrivs` is 1                                       |
+| Failure             | `revise`. Exit 7, the later step is `not-run`, the tail shows the failing step's output.           |
+| Timeout (1,500 ms)  | `concern`. `timed-out` with exit 137 after 1,500–1,510 ms; the later step is `not-run`.            |
+| Timeout (2,000 ms)  | `concern`. `timed-out` with exit 137 after 2,010 ms; the later step is `not-run`.                  |
+
+- **`base`** (BusyBox) switches users with `su`. The supplementary groups
+  are only the account's own group 1000. The 1,500 ms limit uses the
+  millisecond watchdog over BusyBox's integer `timeout`.
+- **`bun-glibc`** switches users with util-linux `setpriv`. The saved UID is
+  1000 and the supplementary group list is empty.
+
+Each VM took 0.6–0.7 s, or about 2.1–2.7 s with a timed-out step.
+
+```sh
+bun spike/local-orchestrator/verification-steps-smoke.ts base bun-glibc
+```
+
 ## Planned: credential fallback per actor
 
 Status: planned, not implemented (recorded on 2026-11-22).

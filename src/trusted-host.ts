@@ -112,6 +112,10 @@ import {
   ROLE_PROFILES,
   type ProfileName,
 } from "./sandbox-profiles.ts";
+import {
+  parseVerificationStepVerdict,
+  verificationStepCount,
+} from "./verification-output.ts";
 
 type Operation = NonNullable<AuditInput["operation"]>;
 type RunFailureCode = ClaudeFailureCode | CodexFailureCode;
@@ -1068,7 +1072,13 @@ export class TrustedHost {
       ...(code ? { code } : {}),
       ...(collectionFailed ? { collectionFailed } : {}),
       ...(outcome === "ok" && artifacts ? { artifacts } : {}),
-      ...(outcome === "ok" && response ? { response } : {}),
+      ...(response &&
+      (outcome === "ok" ||
+        (outcome === "timed-out" &&
+          role === "Verification" &&
+          verificationStepCount(plan.command.argv) > 0))
+        ? { response }
+        : {}),
       ...(infrastructureFailure ? { infrastructureFailure } : {}),
       ...(failureTail &&
       (outcome === "ok" || outcome === "timed-out" || infrastructureFailure)
@@ -2231,6 +2241,17 @@ export class TrustedHost {
           }
         }
 
+        const selectedStepCount =
+          role === "Verification" && "command" in input
+            ? verificationStepCount(input.command.argv)
+            : 0;
+        const lastStep =
+          selectedStepCount && outcome === "ok" && result
+            ? parseVerificationStepVerdict(
+                result.stdout,
+                selectedStepCount,
+              )?.at(-1)
+            : undefined;
         if (
           role === "Verification" &&
           "plan" in input &&
@@ -2238,9 +2259,9 @@ export class TrustedHost {
           (outcome === "timed-out" ||
             (outcome === "ok" &&
               result &&
-              result.stdout.byteLength ===
-                verificationFailureVerdict.byteLength &&
-              verificationFailureVerdict.equals(result.stdout)))
+              (selectedStepCount
+                ? lastStep && lastStep.exitCode !== 0
+                : verificationFailureVerdict.equals(result.stdout))))
         ) {
           await authorize("sandbox.collect");
           ensureAudit();
@@ -2261,6 +2282,12 @@ export class TrustedHost {
           await finish("sandbox.collect", failureTail ? "ok" : "failed");
         }
 
+        if (
+          selectedStepCount &&
+          outcome === "timed-out" &&
+          result?.stdout.length
+        )
+          response = result.stdout;
         if (outcome === "ok" && result && "plan" in input) {
           const request =
             role === "Worker" ? guestRequest(result.stdout) : "none";

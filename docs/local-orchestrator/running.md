@@ -474,9 +474,10 @@ shown in the prompt. The CLI records changes in the target's state database
 and stores the verification configuration in its private `local.json`. Clearing the local value reveals any approved
 or user verification command.
 The optional `claude` section shares that file. `show` prints
-`null` when verification is unset. The launcher reads the configuration at
-startup. Keep it in place until existing integration proposals are
-resolved, so integration can recheck each candidate with the same command.
+`null` when verification is unset. The launcher reads single-command
+configuration at startup. Keep it in place until existing integration
+proposals are resolved, so integration can recheck each candidate with the
+same command.
 
 The credential-free Verification sandbox runs the fixed argv in the pinned
 candidate workspace. Set `verification.timeoutMs` in `local.json` or use
@@ -501,6 +502,64 @@ command exits, so a very noisy suite uses VM disk or memory for it.
 A passing command allows review to proceed and the resulting
 proposal records `verified: true`. Verification runs again at integration.
 Without a suite, a human must answer the integration gate.
+
+Use `agent-bootstrap config edit --project <name>` to declare an ordered suite
+in the target's private `local.json`:
+
+```json
+{
+  "version": 1,
+  "verification": {
+    "profile": "bun-glibc",
+    "timeoutMs": 1800000,
+    "steps": [
+      { "name": "verify", "argv": ["bun", "run", "verify"] },
+      {
+        "name": "quint-full",
+        "argv": ["bun", "run", "verify:quint"],
+        "triggers": ["spec/quint/", "packages/core/model/"],
+        "timeoutMs": 900000
+      }
+    ]
+  }
+}
+```
+
+Choose either `argv` or `steps`. Declare 1–16 steps with unique names and leave
+`triggers` absent on at least one step so it always runs. Only the private
+`local.json` may declare triggers. **End directory triggers with `/`.** A path
+without the slash matches only that exact path. Matching uses case-insensitive
+NFC normalization against changed paths, including both sides of a rename.
+Like host checks, triggers do not follow symlink targets. A symlink change
+requires every step, as do the shared host-check baseline changes such as
+package and toolchain files, mode changes, and file type changes. Verification
+runs every step if the pinned diff is unavailable.
+A skipped step is only as safe as its triggers. List every input the step
+reads, including imports and scripts outside the checked directory.
+
+Selected steps run in declaration order in one VM until the first failure or
+timeout. Later steps see the work tree, `/tmp` and home directory left by
+earlier steps. Candidate code in an earlier step can therefore change what a
+later step checks. The supervisor cleans up remaining verifier processes
+before proceeding. With `user: "root"`,
+only one step is allowed because a root step can forge later step results.
+
+Each step uses the remaining suite budget, capped by its own `timeoutMs` when
+set. A step that reaches its limit inside the VM is recorded as `timed-out`
+and the run is a concern, as with a single command, not a revision. A failed
+step uses the Task's revision budget. If the host deadline fires, the run is
+also a concern. Task detail preserves
+complete reported rows, marks the first unfinished selected step timed out
+with unknown duration and exit code, and shows the screened tail when available.
+Without a usable verdict stream, selected steps remain `not-run`.
+
+The approval pins the declarations, profile, overall timeout and selection,
+including a digest of all matching paths. A change to any of them for the same
+base and candidate lapses the approval and requeues the Task within its retry
+limit. Removing the steps configuration also lapses such an approval.
+If a previously available selection diff temporarily cannot be read, the
+approved integration is deferred for another attempt. A moved base follows
+the normal stale-base handling.
 
 ### Declare host checks for the target
 

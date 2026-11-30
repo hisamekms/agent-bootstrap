@@ -49,6 +49,7 @@ import {
 } from "./inbox.ts";
 import type { EffectivePolicy, RuleGate } from "./delegation.ts";
 import { GATES, goalBranch, type Policy } from "./model.ts";
+import type { VerificationStepResult } from "./verification-steps.ts";
 import {
   countYourTurn,
   environmentMissingReason,
@@ -106,6 +107,15 @@ function escapeMultilineText(text: string): string {
     .split("\n")
     .map(escapeTerminalControls)
     .join("\n");
+}
+
+function displayVerificationSteps<
+  T extends { matchedPaths: readonly string[] },
+>(steps: readonly T[]) {
+  return steps.map((step) => ({
+    ...step,
+    matchedPaths: step.matchedPaths.map(escapeTerminalControls),
+  }));
 }
 
 export type ReviewFindings =
@@ -681,6 +691,11 @@ export async function screenOperatorProposal(
           matchedPathsOmitted: preview.omitted,
         };
       }),
+      ...(proposal.content.verificationSelection && {
+        verificationSteps: displayVerificationSteps(
+          proposal.content.verificationSelection.steps,
+        ),
+      }),
       approvalDigest,
       exposure: hostCheckExposure,
       diffStat: escapeMultilineText(
@@ -697,7 +712,12 @@ export async function screenOperatorProposal(
       !(
         await check([
           strictSources(response),
-          strictSources({ hostCheck, humanReviewPaths, diffStat }),
+          strictSources({
+            hostCheck,
+            humanReviewPaths,
+            diffStat,
+            verificationSelection: proposal.content.verificationSelection,
+          }),
         ])
       ).every(credentialScanClean)
     )
@@ -774,6 +794,10 @@ export async function screenOperatorProposal(
                 policies: proposal.content.policies,
               },
       ),
+      ...(proposal.kind === "integration" &&
+      proposal.content.verificationSelection
+        ? strictSources(proposal.content.verificationSelection)
+        : []),
     ];
     const [aggregate, metadata, candidate, ...originals] = await check([
       [raw],
@@ -922,6 +946,11 @@ export async function screenOperatorProposal(
       kind: proposal.kind,
       diffStat,
       changedPaths,
+      ...(proposal.content.verificationSelection && {
+        verificationSteps: displayVerificationSteps(
+          proposal.content.verificationSelection.steps,
+        ),
+      }),
       ...(protectedPaths && {
         humanReviewPaths: proposal.humanReviewPaths,
         protectedPaths,
@@ -1808,6 +1837,10 @@ export function operatorTask(
     tokensUsed: usage.tokens,
     tokensIncomplete: usage.usage === "unavailable",
     executions,
+    ...(task.status !== "failed" &&
+      timing?.integrationNotice && {
+        integrationNotice: timing.integrationNotice,
+      }),
     ...(task.status === "failed" && {
       failure: {
         code: timing?.failureCode ?? "unknown",
@@ -1846,6 +1879,8 @@ export type VerificationRound = {
   candidate?: string;
   note?: string;
   cleanupFailedSandboxId?: string;
+  steps?: readonly VerificationStepResult[];
+  failedStep?: string;
 };
 
 const verificationRoundLimit = 8;
@@ -1968,6 +2003,8 @@ async function readVerificationHistory(
   const results: {
     journal: IntegrationJournal;
     notes: string | undefined;
+    steps: readonly VerificationStepResult[] | undefined;
+    failedStep: string | undefined;
     retry: number;
     round: VerificationRound;
   }[] = [];
@@ -1987,6 +2024,8 @@ async function readVerificationHistory(
       results.push({
         journal,
         notes: finished.notes,
+        steps: finished.steps,
+        failedStep: finished.failedStep,
         retry,
         round: {
           round: results.length + 1,
@@ -2011,7 +2050,7 @@ async function readVerificationHistory(
     results
       .slice(-verificationRoundLimit)
       .reverse()
-      .map(async ({ journal, notes, round }) => {
+      .map(async ({ journal, notes, round, steps, failedStep }) => {
         const note = await readScreenedNote(
           journal,
           notes,
@@ -2019,7 +2058,22 @@ async function readVerificationHistory(
           VERIFICATION_NOTE_LIMIT_BYTES,
           VERIFICATION_TAIL_LIMIT,
         );
-        return note ? { ...round, note } : round;
+        const displaySteps = steps && displayVerificationSteps(steps);
+        const visible =
+          displaySteps &&
+          (
+            await proposalCredentialCheck(scan)([
+              strictSources({ steps, displaySteps, failedStep }),
+            ])
+          ).every(credentialScanClean);
+        return {
+          ...round,
+          ...(note && { note }),
+          ...(visible && {
+            steps: displaySteps,
+            ...(failedStep && { failedStep }),
+          }),
+        };
       }),
   );
   const latest = results.at(-1);

@@ -55,6 +55,17 @@ import {
   type ScopeRequestEvidence,
 } from "./local-orchestrator/scope-request.ts";
 import { terminalControlPattern } from "./local-orchestrator/display-text.ts";
+import type { VerificationSelection } from "./local-orchestrator/model.ts";
+import { strictSources } from "./local-orchestrator/proposal-screening.ts";
+import {
+  checkVerificationSelection,
+  selectVerificationSteps,
+  stepsIdentity,
+  verificationStepCommand,
+  verificationStepResults,
+  type VerificationChanges,
+  type VerificationStep,
+} from "./local-orchestrator/verification-steps.ts";
 import type { PathViolation } from "./local-orchestrator/path-violations.ts";
 import {
   verificationExcerptFrame,
@@ -104,6 +115,7 @@ type Review = "pass" | "revise" | "concern";
 type VerificationResult = {
   passed: boolean;
   failure?: "verification-infrastructure";
+  selection?: VerificationSelection;
 };
 type Decision = "approve" | "reject";
 export type DecisionOptions = {
@@ -147,6 +159,8 @@ export type Verification = {
   readonly captureFailureTail?: true;
   /** Stable argv for pins created before the configured wrapper collected output. */
   readonly identityArgv?: readonly string[];
+  readonly steps?: readonly VerificationStep[];
+  readonly changes?: (pin: PinnedCandidate) => Promise<VerificationChanges>;
 };
 
 const SUITE_PREFIX = "suite/";
@@ -430,7 +444,24 @@ function copyVerification(input: Verification): Verification {
     ...(input.profile !== undefined ? { profile: input.profile } : {}),
     ...(files.length ? { suite: files } : {}),
     ...(input.captureFailureTail ? { captureFailureTail: true } : {}),
-    ...(input.identityArgv ? { identityArgv: [...input.identityArgv] } : {}),
+    ...(input.steps
+      ? {
+          identityArgv: stepsIdentity(
+            input.steps,
+            input.command.argv[3] === "verify-root" ? "verify-root" : "verify",
+          ),
+        }
+      : input.identityArgv
+        ? { identityArgv: [...input.identityArgv] }
+        : {}),
+    ...(input.steps && {
+      steps: input.steps.map((step) => ({
+        ...step,
+        argv: [...step.argv],
+        ...(step.triggers && { triggers: [...step.triggers] }),
+      })),
+      ...(input.changes && { changes: input.changes }),
+    }),
   };
 }
 
@@ -1700,6 +1731,8 @@ export class ReviewedIntegration {
               error.code !== "env-output-collision")
           )
             throw error;
+          const selection = await this.verificationSelection(pin);
+          await this.#screenVerificationSelection(selection);
           await append({ kind: "verification.authorized", ...pin });
           await append({
             kind: "verification.finished",
@@ -1707,6 +1740,9 @@ export class ReviewedIntegration {
             digest: pin.digest,
             review: "revise",
             failure: error.code,
+            ...(selection && {
+              steps: verificationStepResults(selection).steps,
+            }),
           });
           return { passed: false };
         }
@@ -1733,9 +1769,14 @@ export class ReviewedIntegration {
    * pin, require its review evidence before treating a different pin as superseding it. */
   async reviewedPin(
     expected?: PinnedCandidate,
+    options?: { forSelectionLapse: true },
   ): Promise<PinnedCandidate | null> {
     const events = await this.#journal.read();
-    const target = await this.#target();
+    const requested = events[0];
+    const target =
+      expected && options?.forSelectionLapse && requested?.kind === "requested"
+        ? requested.target
+        : await this.#target();
     if (expected) {
       const authorized = events.findLastIndex(
         (event) =>
@@ -1756,7 +1797,6 @@ export class ReviewedIntegration {
         submitted.review !== "pass"
       )
         throw new Error("Prior review evidence is unavailable");
-      const requested = events[0];
       if (requested?.kind === "requested" && requested.target !== target)
         return null;
       if (!samePin(candidatePin(events, target), expected)) return null;
@@ -1916,6 +1956,8 @@ export class ReviewedIntegration {
     options?: {
       allowUnverified?: true;
       authorize?: () => void;
+      verificationSelection?: VerificationSelection;
+      verificationConfigCurrent?: () => boolean;
       verificationObserver?: {
         begin(): string;
         finish(
@@ -1968,13 +2010,33 @@ export class ReviewedIntegration {
       !this.#plan.verification &&
       this.#plan.allowUnverified &&
       options?.allowUnverified;
+    const selection = await this.verificationSelection(pin);
+    if (
+      !checkVerificationSelection(selection, options?.verificationSelection)
+    ) {
+      await append({
+        kind: "denied",
+        reason:
+          (await this.#git.head()) === pin.base
+            ? "verification-selection-changed"
+            : "stale-base",
+      });
+      return "denied";
+    }
     if (!skipVerification) {
       const observer = options?.verificationObserver;
       const verificationId = observer?.begin() ?? id;
       let result: VerificationResult | undefined;
       let missingEnvironment: EnvironmentError | undefined;
       try {
-        result = await this.#verify(pin, diff, append, verificationId);
+        result = await this.#verify(
+          pin,
+          diff,
+          append,
+          verificationId,
+          undefined,
+          selection,
+        );
       } catch (error) {
         if (
           !verificationId ||
@@ -1995,6 +2057,16 @@ export class ReviewedIntegration {
         if (missingEnvironment) throw missingEnvironment;
         return "denied";
       }
+    }
+    if (options?.verificationConfigCurrent?.() === false) {
+      await append({
+        kind: "denied",
+        reason:
+          (await this.#git.head()) === pin.base
+            ? "verification-selection-changed"
+            : "stale-base",
+      });
+      return "denied";
     }
     try {
       options?.authorize?.();
@@ -2017,20 +2089,54 @@ export class ReviewedIntegration {
     return "completed";
   }
 
+  async verificationSelection(
+    pin: PinnedCandidate,
+  ): Promise<VerificationSelection | undefined> {
+    const plan = this.#plan.verification;
+    if (!plan?.steps) return;
+    let changes: VerificationChanges | undefined;
+    try {
+      changes = await plan.changes?.(pin);
+    } catch {
+      // Missing diff evidence requires every step.
+    }
+    return selectVerificationSteps(plan.steps, changes, [
+      plan.profile ?? "base",
+      plan.command.timeoutMs,
+      plan.command.argv[3] === "verify-root" ? "verify-root" : "verify",
+    ]);
+  }
+
+  async #screenVerificationSelection(
+    selection: VerificationSelection | undefined,
+  ) {
+    if (!selection) return;
+    const scan = this.#plan.scanCandidate ?? builtInCredentialScanner;
+    await scan(...strictSources(selection.steps));
+  }
+
   async #verify(
     pin: PinnedCandidate,
     diff: Uint8Array,
     append: (event: Event) => Promise<void>,
     id?: string,
     provisioned?: Awaited<ReturnType<EnsureTaskEnvironment>>,
+    selection?: VerificationSelection,
   ): Promise<VerificationResult> {
     const plan = this.#plan.verification;
     if (!plan) throw new Error("Verification is not configured");
+    selection ??= await this.verificationSelection(pin);
+    await this.#screenVerificationSelection(selection);
+    const selectedCommand =
+      plan.steps && selection
+        ? verificationStepCommand(plan.command, plan.steps, selection)
+        : undefined;
     await append({ kind: "verification.authorized", ...pin });
     const { profile } = plan;
     const files = [
       ...(await this.#candidateFiles(pin, diff)),
       ...this.#suiteFiles(),
+      ...(selectedCommand?.files ?? []),
     ];
     // Tree mode: the whole candidate tree, not sparse, so tests see the repo.
     const prepared = this.#plan.tree
@@ -2069,7 +2175,7 @@ export class ReviewedIntegration {
               ? { repository: { gitDir: prepared.gitDir, tree: prepared.tree } }
               : {}),
           },
-          command: plan.command,
+          command: selectedCommand?.command ?? plan.command,
           ...(plan.captureFailureTail ? { captureFailureTail: true } : {}),
         },
         id,
@@ -2089,6 +2195,7 @@ export class ReviewedIntegration {
         digest: pin.digest,
         review: error.code === "env-missing" ? "failed" : "revise",
         failure: error.code,
+        ...(selection && { steps: verificationStepResults(selection).steps }),
       });
       if (error.code === "env-missing") throw error;
       return { passed: false };
@@ -2100,21 +2207,45 @@ export class ReviewedIntegration {
       }
     }
     const {
-      review: verified,
+      review: legacyReview,
       tests,
       infrastructure,
     } = verificationResult(verification);
-    const timedOut = verification.outcome === "timed-out";
+    const hostTimedOut = verification.outcome === "timed-out";
+    const stepResults =
+      selection &&
+      verificationStepResults(
+        selection,
+        verification.outcome === "ok" || hostTimedOut
+          ? verification.response
+          : undefined,
+        hostTimedOut,
+      );
+    const timedOut =
+      hostTimedOut ||
+      stepResults?.steps.some(({ status }) => status === "timed-out") === true;
+    const verified = stepResults?.review ?? legacyReview;
     const timeoutNote = `Verification timed out after ${plan.command.timeoutMs / 1000} s.`;
     const infrastructureNote = infrastructure
       ? `Verification environment failed (sandbox outcome: ${infrastructure.sandboxOutcome}${infrastructure.code ? `, runtime: ${infrastructure.code}` : ""}). The candidate could not be verified.`
       : undefined;
     const rawTail = verification.failureTail;
     let tailDigest: string | undefined;
-    let note = timedOut ? timeoutNote : infrastructureNote;
+    const failingStep = stepResults?.steps.find(
+      ({ name }) => name === stepResults.failedStep,
+    );
+    let note =
+      failingStep?.status === "timed-out"
+        ? `Verification step "${failingStep.name}" timed out.`
+        : failingStep
+          ? `Verification step "${failingStep.name}" exited unsuccessfully.`
+          : timedOut
+            ? timeoutNote
+            : infrastructureNote;
     if (
       plan.captureFailureTail &&
       (verified === "revise" || timedOut || infrastructure) &&
+      (!selection || failingStep || timedOut) &&
       rawTail &&
       rawTail.byteLength <= VERIFICATION_TAIL_LIMIT
     ) {
@@ -2145,15 +2276,20 @@ export class ReviewedIntegration {
             sandboxOutcome: infrastructure.sandboxOutcome,
           }
         : {}),
-      ...(timedOut && verification.cleanupFailedSandboxId
+      ...(hostTimedOut && verification.cleanupFailedSandboxId
         ? { cleanupFailedSandboxId: verification.cleanupFailedSandboxId }
         : {}),
-      ...(tests ? { tests } : {}),
+      ...(tests && !selection ? { tests } : {}),
+      ...(stepResults && {
+        steps: stepResults.steps,
+        ...(stepResults.failedStep && { failedStep: stepResults.failedStep }),
+      }),
       ...(tailDigest ? { tailDigest } : {}),
       ...(notes ? { notes } : {}),
     });
     return {
       passed: verified === "pass",
+      ...(selection && { selection }),
       ...(infrastructure ? { failure: "verification-infrastructure" } : {}),
     };
   }

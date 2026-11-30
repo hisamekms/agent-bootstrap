@@ -14,7 +14,18 @@ import {
 } from "./local-orchestrator/scope-request.ts";
 import type { PathViolation } from "./local-orchestrator/path-violations.ts";
 import {
+  array,
+  checkVerificationStepMatches,
+  fields as objectFields,
+  integer,
+  oneOf,
+  VERIFICATION_STEP_LIMIT,
+  verificationStepMatch,
+} from "./local-orchestrator/model.ts";
+import type { VerificationStepResult } from "./local-orchestrator/verification-steps.ts";
+import {
   VERIFICATION_TAIL_LIMIT,
+  VERIFICATION_TIMEOUT_LIMIT_MS,
   WORKER_MESSAGE_LIMIT,
   WORKER_SCOPE_REQUEST_LIMIT,
 } from "./sandbox-runtime.ts";
@@ -65,7 +76,7 @@ const fields = {
   cleanup: /^(complete|unknown)$/,
   decision: /^(approve|reject)$/,
   reason: new RegExp(
-    `^(worker|no-approval|stale-base|evidence|verification|human-review-required|${executorFailureReasons.join("|")})$`,
+    `^(worker|no-approval|stale-base|evidence|verification|verification-selection-changed|human-review-required|${executorFailureReasons.join("|")})$`,
   ),
   round: /^[1-9][0-9]?$/,
   from: /^[a-f0-9]{64}$/,
@@ -133,6 +144,8 @@ type EventDetails = {
     readonly tailDigest?: string;
     readonly notes?: string;
     readonly cleanupFailedSandboxId?: string;
+    readonly steps?: readonly VerificationStepResult[];
+    readonly failedStep?: string;
   };
   "candidate.created": {
     /** Tree mode only. The paths are recomputed from the pinned diff. */
@@ -224,6 +237,105 @@ function validIntegrationInstructions(kind: Kind, value: unknown): boolean {
   );
 }
 
+function validVerificationSteps(data: Record<string, unknown>): boolean {
+  try {
+    let failedStep: string | undefined;
+    let stopped = false;
+    let ran = false;
+    let unknown = false;
+    let always = false;
+    let stepTimedOut = false;
+    const steps = array(data.steps, 1, VERIFICATION_STEP_LIMIT, (step) => {
+      const entry = objectFields(step, [
+        "name",
+        "status",
+        "reason",
+        "matchedPaths",
+        "matchedPathsOmitted",
+        "exitCode",
+        "durationMs",
+      ]);
+      const detail = verificationStepMatch(entry);
+      const status = oneOf(entry.status, [
+        "passed",
+        "failed",
+        "timed-out",
+        "skipped",
+        "not-run",
+      ]);
+      const reason = oneOf(entry.reason, [
+        "always",
+        "matched",
+        "diff-unavailable",
+        "no-trigger",
+      ]);
+      const matched =
+        detail.matchedPaths.length > 0 ||
+        detail.matchedPathsOmitted !== undefined;
+      if (reason === "always") always = true;
+      if (
+        matched !== (reason === "matched") ||
+        (status === "skipped") !== (reason === "no-trigger")
+      )
+        throw new Error("Invalid verification step");
+      if (status === "skipped" || status === "not-run") {
+        if (
+          Object.hasOwn(entry, "exitCode") ||
+          Object.hasOwn(entry, "durationMs")
+        )
+          throw new Error("Invalid verification step");
+        if (status === "not-run") {
+          unknown = true;
+          stopped = true;
+        }
+      } else {
+        if (stopped) throw new Error("Invalid verification step");
+        const unreported =
+          data.failure === "timed-out" &&
+          status === "timed-out" &&
+          !Object.hasOwn(entry, "exitCode") &&
+          !Object.hasOwn(entry, "durationMs");
+        if (!unreported) {
+          const exitCode = integer(entry.exitCode, 0, 255);
+          integer(entry.durationMs, 0, VERIFICATION_TIMEOUT_LIMIT_MS);
+          if (
+            (status === "passed") !== (exitCode === 0) ||
+            (status === "timed-out" && exitCode !== 137)
+          )
+            throw new Error("Invalid verification step");
+        }
+        ran = true;
+        if (status === "timed-out") stepTimedOut = true;
+        if (status !== "passed") {
+          stopped = true;
+          failedStep = detail.name;
+        }
+      }
+      return detail;
+    });
+    checkVerificationStepMatches(steps);
+    if (
+      !always ||
+      // A timed-out step is recorded as a timed-out run and a concern.
+      (stepTimedOut && data.failure !== "timed-out") ||
+      Object.hasOwn(data, "tests") ||
+      Object.hasOwn(data, "failedStep") !== (failedStep !== undefined) ||
+      data.failedStep !== failedStep ||
+      (Object.hasOwn(data, "tailDigest") &&
+        failedStep === undefined &&
+        data.failure !== "timed-out")
+    )
+      return false;
+    if (data.failure === "timed-out") return data.review === "concern";
+    if (data.review === "pass") return ran && !stopped;
+    if (data.review === "revise" && !Object.hasOwn(data, "failure"))
+      return failedStep !== undefined;
+    return unknown && !ran;
+  } catch {
+    return false;
+  }
+}
+
 function decode(value: unknown): IntegrationEvent {
   if (!value || typeof value !== "object" || Array.isArray(value))
     throw new Error("Invalid integration event");
@@ -297,6 +409,11 @@ function decode(value: unknown): IntegrationEvent {
     kind === "verification.finished" && Object.hasOwn(data, "tailDigest");
   const hasVerificationNotes =
     kind === "verification.finished" && Object.hasOwn(data, "notes");
+  const hasSteps =
+    kind === "verification.finished" && Object.hasOwn(data, "steps");
+  const hasFailedStep = hasSteps && Object.hasOwn(data, "failedStep");
+  if (hasSteps && !validVerificationSteps(data))
+    throw new Error("Invalid integration event fields");
   const hasExecutorNotes = kind === "denied" && Object.hasOwn(data, "notes");
   const hasExecutorPaths = kind === "denied" && Object.hasOwn(data, "paths");
   const hasCleanupFailedSandboxId =
@@ -318,7 +435,7 @@ function decode(value: unknown): IntegrationEvent {
         typeof data.tailDigest !== "string" ||
         !fields.digest.test(data.tailDigest))) ||
     (hasVerificationNotes &&
-      ((!hasTailDigest && !timedOut && !infrastructure) ||
+      ((!hasTailDigest && !timedOut && !infrastructure && !hasFailedStep) ||
         typeof data.notes !== "string" ||
         !fields.notes.test(data.notes))) ||
     (hasExecutorNotes &&
@@ -400,6 +517,8 @@ function decode(value: unknown): IntegrationEvent {
     hasTests,
     hasTailDigest,
     hasVerificationNotes,
+    hasSteps,
+    hasFailedStep,
     hasExecutorNotes,
     hasExecutorPaths,
     hasCleanupFailedSandboxId,

@@ -952,6 +952,9 @@ function proposalEvidence(
       ? [textElement("p", maskedExplanation(proposal.maskedFields), "warning")]
       : []),
     evidence,
+    ...(proposal.kind === "integration" && proposal.verificationSteps
+      ? [verificationStepList(proposal.verificationSteps)]
+      : []),
     ...(compact && proposal.kind === "integration" ? [] : [model]),
     ...(proposal.kind === "integration" ? [diffViewer(channel, proposal)] : []),
     group(
@@ -3920,6 +3923,64 @@ const verificationVerdicts = {
   concern: ["懸念あり", "danger"],
 } as const;
 
+const verificationStepStatuses = {
+  ran: ["実行済み", "neutral"],
+  passed: ["通過", "done"],
+  failed: ["失敗", "danger"],
+  "timed-out": ["時間切れ", "danger"],
+  skipped: ["スキップ", "caution"],
+  "not-run": ["実行結果なし", "caution"],
+} as const;
+
+const verificationStepReasons = {
+  always: "毎回実行",
+  matched: "対象パスに変更あり",
+  "no-trigger": "対象パスに変更なし",
+  "diff-unavailable": "差分を取得できないため実行",
+} as const;
+
+function verificationStepList(
+  steps: NonNullable<
+    VerificationRound["steps"] | HostCheckProposal["verificationSteps"]
+  >,
+) {
+  return group(
+    "section",
+    "stack",
+    textElement("h4", "検証手順", "section-title"),
+    group(
+      "ul",
+      "stack",
+      ...steps.map((step) => {
+        const [label, tone] = verificationStepStatuses[step.status];
+        return group(
+          "li",
+          "",
+          group(
+            "div",
+            "rowline",
+            textElement("code", step.name),
+            chip(label, tone),
+            textElement("span", verificationStepReasons[step.reason], "meta"),
+            ...("exitCode" in step
+              ? [
+                  textElement(
+                    "span",
+                    `終了コード ${step.exitCode} / ${step.durationMs} ms`,
+                    "meta",
+                  ),
+                ]
+              : []),
+          ),
+          ...(step.matchedPaths.length || step.matchedPathsOmitted
+            ? [reviewPathList(step.matchedPaths, step.matchedPathsOmitted)]
+            : []),
+        );
+      }),
+    ),
+  );
+}
+
 function verificationCleanupFailure(sandboxId: string) {
   return group(
     "div",
@@ -3943,6 +4004,8 @@ function verificationResults(rounds: readonly VerificationRound[]) {
           candidate,
           note,
           cleanupFailedSandboxId,
+          steps,
+          failedStep,
         },
         index,
       ) => {
@@ -3973,6 +4036,10 @@ function verificationResults(rounds: readonly VerificationRound[]) {
           ...(cleanupFailedSandboxId
             ? [verificationCleanupFailure(cleanupFailedSandboxId)]
             : []),
+          ...(failedStep
+            ? [textElement("p", `失敗した検証手順 ${failedStep}`, "warning")]
+            : []),
+          ...(steps ? [verificationStepList(steps)] : []),
           ...(note
             ? [
                 group(
@@ -4072,6 +4139,17 @@ function taskDetail(
       : []),
     ...(hostCheckClear ? [hostCheckClear] : []),
     ...failureCard(task, command, retry, renderFindings),
+    ...(task.integrationNotice
+      ? [
+          textElement(
+            "p",
+            task.integrationNotice === "verification-diff-unavailable"
+              ? "検証対象の差分を取得できなかったため、統合を保留しています。"
+              : "検証手順の選択が変わり、統合承認が失効したため、Task を再検証します。",
+            "card banner-attention",
+          ),
+        ]
+      : []),
     group(
       "header",
       "card",
@@ -4584,6 +4662,9 @@ function hostCheckDecision(
             reviewPathList(humanReviewPaths, proposal.humanReviewPathsOmitted),
           ],
         ]),
+        ...(proposal.verificationSteps
+          ? [verificationStepList(proposal.verificationSteps)]
+          : []),
         ...(truncated
           ? [
               textElement(

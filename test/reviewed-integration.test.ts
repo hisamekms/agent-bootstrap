@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,6 +22,9 @@ import {
 import { ProfileCatalog } from "../src/sandbox-profiles.ts";
 import { TrustedHost } from "../src/trusted-host.ts";
 import { fakeGateway } from "./fake-gateway.ts";
+import { configuredVerification } from "../src/local-orchestrator/verification.ts";
+import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
+import { verificationStepsVersion } from "../src/verification-output.ts";
 
 const profiles = new ProfileCatalog({
   base: { image: `fixture.invalid/alpine@sha256:${"a".repeat(64)}` },
@@ -375,6 +378,329 @@ test("failed verification records its result without advancing the branch", asyn
   assert.equal(await flow.integrate(), "denied");
   assert.equal(await git.head(), pin.base);
   assert.equal((await journal.read()).at(-2)?.kind, "verification.finished");
+});
+
+test("verification steps run when the pinned diff is unavailable and record the failing step's screened tail", async (t) => {
+  const { plan, git, journal, host, runtime } = await fixture(t);
+  const verification = configuredVerification({
+    profile: "base",
+    steps: [
+      { name: "verify", argv: ["true"] },
+      { name: "model", argv: ["true"], triggers: ["model/"] },
+    ],
+  });
+  const flow = new ReviewedIntegration(git, host, journal, {
+    ...plan,
+    verification: {
+      ...verification,
+      async changes({ base, candidate }) {
+        assert.notEqual(base, candidate);
+        throw new Error("diff unavailable");
+      },
+    },
+  });
+  const pin = await flow.prepareCandidate();
+  const token = "sk-ant-" + "a".repeat(40);
+  const tail = Buffer.from(`Error: diagnostic ${token}\n`);
+  runtime.exec = async (_handle, command) => {
+    assert.equal(command.argv[5], "2");
+    return {
+      status: "exited",
+      exitCode: 0,
+      stdout: Buffer.from(`${verificationStepsVersion}\n0:0:10:e\n1:7:30:e\n`),
+      stderr: Buffer.alloc(0),
+    };
+  };
+  runtime.collect = async (_handle, spec) => {
+    assert.deepEqual(spec, { verificationTail: true });
+    return { files: [{ path: VERIFICATION_TAIL_PATH, bytes: tail }] };
+  };
+  const result = await flow.verifyCandidate();
+  assert.equal(result.passed, false);
+  const finished = (await journal.read()).at(-1);
+  assert.equal(finished?.kind, "verification.finished");
+  assert.equal(finished.digest, pin.digest);
+  assert.equal(finished.failedStep, "model");
+  assert.deepEqual(finished.steps, [
+    {
+      name: "verify",
+      status: "passed",
+      reason: "always",
+      matchedPaths: [],
+      exitCode: 0,
+      durationMs: 10,
+    },
+    {
+      name: "model",
+      status: "failed",
+      reason: "diff-unavailable",
+      matchedPaths: [],
+      exitCode: 7,
+      durationMs: 30,
+    },
+  ]);
+  assert.equal(
+    finished.tailDigest,
+    createHash("sha256").update(tail).digest("hex"),
+  );
+  assert.ok(finished.notes);
+  const note = Buffer.from(
+    await journal.readNote(finished.notes, 16 * 1024),
+  ).toString();
+  assert.match(note, /^Verification step "model" exited unsuccessfully\./);
+  assert.match(note, /Error: diagnostic/);
+  assert.ok(!note.includes(token));
+});
+
+test("a step that times out inside the VM is a concern like a host timeout", async (t) => {
+  const { plan, git, journal, host, runtime } = await fixture(t);
+  const flow = new ReviewedIntegration(git, host, journal, {
+    ...plan,
+    verification: {
+      ...configuredVerification({
+        profile: "base",
+        steps: [
+          { name: "verify", argv: ["true"] },
+          { name: "model", argv: ["true"], timeoutMs: 1000 },
+        ],
+      }),
+      async changes() {
+        return [];
+      },
+    },
+  });
+  await flow.prepareCandidate();
+  const tail = Buffer.from("Error: slow model check\n");
+  runtime.exec = async () => ({
+    status: "exited",
+    exitCode: 0,
+    stdout: Buffer.from(
+      `${verificationStepsVersion}\n0:0:10:e\n1:137:1000:t\n`,
+    ),
+    stderr: Buffer.alloc(0),
+  });
+  runtime.collect = async () => ({
+    files: [{ path: VERIFICATION_TAIL_PATH, bytes: tail }],
+  });
+  const result = await flow.verifyCandidate();
+  assert.equal(result.passed, false);
+  const finished = (await journal.read()).at(-1);
+  assert.equal(finished?.kind, "verification.finished");
+  assert.equal(finished.review, "concern");
+  assert.equal(finished.failure, "timed-out");
+  assert.equal(finished.failedStep, "model");
+  assert.equal(finished.cleanupFailedSandboxId, undefined);
+  assert.deepEqual(
+    finished.steps?.map(({ status }) => status),
+    ["passed", "timed-out"],
+  );
+  assert.equal(
+    finished.tailDigest,
+    createHash("sha256").update(tail).digest("hex"),
+  );
+  const note = Buffer.from(
+    await journal.readNote(finished.notes!, 16 * 1024),
+  ).toString();
+  assert.match(note, /^Verification step "model" timed out\./);
+  assert.match(note, /slow model check/);
+});
+
+for (const [scenario, stdout, statuses, failedStep] of [
+  [
+    "without stdout",
+    "",
+    ["not-run", "skipped", "not-run", "not-run"],
+    undefined,
+  ],
+  [
+    "with a truncated row",
+    `${verificationStepsVersion}\n0:0:10:e\n1:13`,
+    ["passed", "skipped", "timed-out", "not-run"],
+    "checks",
+  ],
+  [
+    "after a failure row",
+    `${verificationStepsVersion}\n0:3:10:e\n`,
+    ["failed", "skipped", "not-run", "not-run"],
+    "verify",
+  ],
+  [
+    "after all rows passed",
+    `${verificationStepsVersion}\n0:0:10:e\n1:0:20:e\n2:0:30:e\n`,
+    ["passed", "skipped", "passed", "passed"],
+    undefined,
+  ],
+] as const) {
+  test(
+    `host verification timeouts keep complete rows and collect a screened tail ${scenario}`,
+    { timeout: 15_000 },
+    async (t) => {
+      const { plan, git, journal, host, runtime, audit } = await fixture(t);
+      const steps = [
+        { name: "verify", argv: ["true"] },
+        { name: "skip", argv: ["true"], triggers: ["model/"] },
+        { name: "checks", argv: ["true"] },
+        { name: "later", argv: ["true"] },
+      ];
+      const flow = new ReviewedIntegration(git, host, journal, {
+        ...plan,
+        verification: {
+          ...configuredVerification({ profile: "base", steps }),
+          async changes() {
+            return [];
+          },
+        },
+      });
+      await flow.prepareCandidate();
+      const token = "sk-ant-" + "a".repeat(40);
+      const tail = Buffer.from(`Error: failure output ${token}\n`);
+      runtime.collect = async (_handle, spec) => {
+        assert.deepEqual(spec, { verificationTail: true });
+        return { files: [{ path: VERIFICATION_TAIL_PATH, bytes: tail }] };
+      };
+      runtime.exec = async () => ({
+        status: "timed-out",
+        exitCode: null,
+        stdout: Buffer.from(stdout),
+        stderr: Buffer.alloc(0),
+      });
+      assert.equal((await flow.verifyCandidate()).passed, false);
+      const finished = (await journal.read()).at(-1);
+      assert.equal(finished?.kind, "verification.finished");
+      assert.equal(finished.failure, "timed-out");
+      assert.equal(finished.review, "concern");
+      assert.equal(finished.failedStep, failedStep);
+      assert.deepEqual(
+        finished.steps?.map(({ status }) => status),
+        [...statuses],
+      );
+      const timed = finished.steps?.find(
+        ({ status }) => status === "timed-out",
+      );
+      if (timed) {
+        assert.equal(Object.hasOwn(timed, "exitCode"), false);
+        assert.equal(Object.hasOwn(timed, "durationMs"), false);
+      }
+      assert.equal(
+        finished.tailDigest,
+        createHash("sha256").update(tail).digest("hex"),
+      );
+      assert.ok(finished.notes);
+      const note = Buffer.from(
+        await journal.readNote(finished.notes, 16 * 1024),
+      ).toString();
+      assert.match(note, /Error: failure output/);
+      assert.ok(!note.includes(token));
+      assert.ok(
+        audit
+          .read(finished.run)
+          .some(
+            ({ kind, operation, outcome }) =>
+              kind === "operation.finished" &&
+              operation === "sandbox.collect" &&
+              outcome === "ok",
+          ),
+      );
+    },
+  );
+}
+
+test("integration denies a changed verification step selection before running the suite", async (t) => {
+  const { plan, git, journal, host, runtime } = await fixture(t);
+  let unavailable = false;
+  let changed = false;
+  const flow = new ReviewedIntegration(git, host, journal, {
+    ...plan,
+    verification: {
+      ...configuredVerification({
+        profile: "base",
+        steps: [
+          { name: "verify", argv: ["true"] },
+          { name: "model", argv: ["true"], triggers: ["model/"] },
+        ],
+      }),
+      async changes(pin) {
+        if (unavailable) throw new Error("diff unavailable");
+        if (changed)
+          return [
+            {
+              path: "model/model.qnt",
+              oldMode: "100644",
+              newMode: "100644",
+              target: null,
+            },
+          ];
+        return git.candidateChanges(pin.base, pin.candidate);
+      },
+    },
+  });
+  const originalExec = runtime.exec.bind(runtime);
+  let verificationRuns = 0;
+  runtime.exec = async (handle, command) => {
+    if (command.argv[3] !== "verify") return originalExec(handle, command);
+    verificationRuns++;
+    assert.equal(command.argv[5], "1");
+    return {
+      status: "exited",
+      exitCode: 0,
+      stdout: Buffer.from(`${verificationStepsVersion}\n0:0:10:e\n`),
+      stderr: Buffer.alloc(0),
+    };
+  };
+  const pin = await flow.prepareCandidate();
+  const verification = await flow.verifyCandidate();
+  assert.ok(verification.passed && verification.selection);
+  assert.equal((await flow.reviewCandidate()).review, "pass");
+  await flow.decide(pin, "approve");
+  unavailable = true;
+  await assert.rejects(
+    flow.integrate(undefined, {
+      verificationSelection: verification.selection,
+    }),
+    /Verification diff unavailable/,
+  );
+  assert.equal((await journal.read()).at(-1)?.kind, "human.decided");
+  assert.equal(verificationRuns, 1);
+  assert.equal(await git.head(), pin.base);
+
+  unavailable = false;
+  changed = true;
+  assert.equal(
+    await flow.integrate(undefined, {
+      verificationSelection: verification.selection,
+    }),
+    "denied",
+  );
+  assert.equal(verificationRuns, 1);
+  assert.equal(await git.head(), pin.base);
+  assert.partialDeepStrictEqual((await journal.read()).at(-1), {
+    kind: "denied",
+    reason: "verification-selection-changed",
+  });
+});
+
+test("verification step metadata is screened before a sandbox or journal result", async (t) => {
+  for (const custom of [false, true]) {
+    const { plan, git, journal, host, calls } = await fixture(t);
+    const name = custom ? "fixture-credential" : "sk-ant-" + "a".repeat(40);
+    const flow = new ReviewedIntegration(git, host, journal, {
+      ...plan,
+      ...(custom && {
+        async scanCandidate(...sources) {
+          if (sources.includes(name))
+            throw new ClaudeRunError("credential-leak");
+        },
+      }),
+      verification: configuredVerification({
+        profile: "base",
+        steps: [{ name, argv: ["true"] }],
+      }),
+    });
+    await flow.prepareCandidate();
+    await assert.rejects(flow.verifyCandidate(), { code: "credential-leak" });
+    assert.deepEqual(calls, ["worker"]);
+    assert.equal((await journal.read()).at(-1)?.kind, "candidate.created");
+  }
 });
 
 for (const scenario of [

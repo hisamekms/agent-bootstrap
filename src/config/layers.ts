@@ -47,6 +47,7 @@ import {
 } from "../sandbox-profiles.ts";
 import {
   parseVerificationConfig,
+  VerificationConfigError,
   type VerificationConfig,
 } from "../local-orchestrator/verification.ts";
 import {
@@ -763,6 +764,7 @@ export function parseConfig(
     const verification = record(raw.verification, "verification", next, [
       "profile",
       "argv",
+      "steps",
       "timeoutMs",
       "user",
     ]);
@@ -799,9 +801,21 @@ export function parseConfig(
         `Provide an integer between 1 and ${VERIFICATION_TIMEOUT_LIMIT_MS} milliseconds.`,
         next,
       );
+    if (layer !== "local" && Array.isArray(verification.steps)) {
+      for (const [index, step] of verification.steps.entries()) {
+        if (step && typeof step === "object" && Object.hasOwn(step, "triggers"))
+          invalid(
+            `verification.steps[${index}].triggers`,
+            "Allowed only in private local.json.",
+            next,
+          );
+      }
+    }
     try {
       parseVerificationConfig(verification);
-    } catch {
+    } catch (error) {
+      if (error instanceof VerificationConfigError)
+        invalid(error.key, error.hint, next);
       invalid(
         "verification.argv",
         "Provide a nonempty command and valid argument list.",

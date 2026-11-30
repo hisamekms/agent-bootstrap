@@ -31,6 +31,10 @@ import {
 import { RoutingSandboxRuntime } from "../src/routing-runtime.ts";
 import { configuredVerification } from "../src/local-orchestrator/verification.ts";
 import {
+  selectVerificationSteps,
+  verificationStepCommand,
+} from "../src/local-orchestrator/verification-steps.ts";
+import {
   verificationDirectScript,
   verificationSetupScript,
   verificationShellScript,
@@ -1797,6 +1801,21 @@ test("Verification prepares the workspace and keeps root exec limited to the fix
     const mismatch = [...root.command.argv];
     mismatch[3] = "verify";
     await f.runtime.exec(handle, { ...root.command, argv: mismatch });
+    const steps = [{ name: "verify", argv: direct }];
+    const stepped = configuredVerification({ profile: "base", steps });
+    const { command: steppedCommand } = verificationStepCommand(
+      stepped.command,
+      steps,
+      selectVerificationSteps(steps, []),
+    );
+    await f.runtime.exec(handle, steppedCommand);
+    const changedScript = [...steppedCommand.argv];
+    changedScript[2] += "\n";
+    await assert.rejects(
+      f.runtime.exec(handle, { ...steppedCommand, argv: changedScript }),
+    );
+    changedScript[2] = "printf 'forged'";
+    await f.runtime.exec(handle, { ...steppedCommand, argv: changedScript });
     const events = await f.events();
     const review = join(
       dirname(events.find(({ workspace }) => workspace)!.workspace!),
@@ -1808,9 +1827,15 @@ test("Verification prepares the workspace and keeps root exec limited to the fix
       (await lstat(join(review, "suite", "check.sh"))).mode & 0o777,
       0o644,
     );
-    const [setup, raw, capture, rootCapture, rejectedRoot] = events
-      .filter(({ args }) => args[0] === "exec")
-      .map(({ args }) => args);
+    const [
+      setup,
+      raw,
+      capture,
+      rootCapture,
+      rejectedRoot,
+      stepCapture,
+      rejectedSteps,
+    ] = events.filter(({ args }) => args[0] === "exec").map(({ args }) => args);
     assert.ok(!setup!.includes("--user"));
     assert.ok(setup!.includes("/bin/sh") && setup!.includes("-ec"));
     assert.match(
@@ -1846,6 +1871,15 @@ test("Verification prepares the workspace and keeps root exec limited to the fix
       ...root.command.argv.slice(2),
     ]);
     assert.equal(rejectedRoot![rejectedRoot!.indexOf("--user") + 1], "verify");
+    assert.ok(!stepCapture!.includes("--user"));
+    assert.deepEqual(stepCapture!.slice(stepCapture!.indexOf("--") + 1), [
+      ...shell,
+      ...steppedCommand.argv.slice(2),
+    ]);
+    assert.equal(
+      rejectedSteps![rejectedSteps!.indexOf("--user") + 1],
+      "verify",
+    );
   } finally {
     await f.runtime.destroy(handle);
   }

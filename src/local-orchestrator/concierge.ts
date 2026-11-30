@@ -169,6 +169,7 @@ export interface ConciergeDeps {
   readonly baseImage: string;
   readonly note?: (message: string) => void;
   readonly verification?: Verification;
+  readonly readVerification?: () => Verification | undefined;
   readonly taskEnvironment?: Omit<TaskEnvironmentOptions, "autoBuild">;
   readonly listen?: (
     ...args: Parameters<typeof HostApiServer.listen>
@@ -865,6 +866,9 @@ export async function startConcierge(
               },
             }),
             ...(deps.verification ? { verification: deps.verification } : {}),
+            ...(deps.readVerification && {
+              readVerification: deps.readVerification,
+            }),
             ...(environment ? { environment } : {}),
           })
         : undefined;

@@ -1,3 +1,4 @@
+import { ReviewedIntegration } from "../src/reviewed-integration.ts";
 import { readTaskFailure } from "../src/local-orchestrator/host-api.ts";
 import {
   goalHumanReviewReader,
@@ -86,8 +87,9 @@ import {
 import {
   environmentLockMismatchNote,
   environmentOutputCollisionNote,
+  type Verification,
 } from "../src/reviewed-integration.ts";
-import { activityLabel } from "../src/operator-ui/web/protocol.ts";
+import { activityLabel, isProposal } from "../src/operator-ui/web/protocol.ts";
 import { codexFailureActions } from "../src/codex-exec.ts";
 import {
   configRoot,
@@ -176,6 +178,7 @@ import {
   resolveTarget,
 } from "../src/local-orchestrator/target.ts";
 import { configuredVerification } from "../src/local-orchestrator/verification.ts";
+import { verificationStepsVersion } from "../src/verification-output.ts";
 import {
   createTaskExecutor,
   previewGoalBaseUpdate,
@@ -4432,6 +4435,379 @@ function stage3Fixture(
       return proposal;
     },
   };
+}
+
+test(
+  "a changed verification step selection lapses approval and verifies a fresh proposal",
+  gitTestOptions,
+  async (t) => {
+    using state = orchestratorFixture("lo-step-approval-");
+    const { store } = state;
+    const target = goalBaseFixture(state);
+    const taskId = task(store, target.goalId);
+    const check = join(state.root, "fake-host-check");
+    writeFileSync(check, "fixture executable, never invoked", { mode: 0o700 });
+    let trigger = "model/";
+    let driftDuringVerification = false;
+    let workerRuns = 0;
+    const stepCounts: number[] = [];
+    const executor = createTaskExecutor({
+      ...target,
+      store,
+      worker: () => harness,
+      reviewer: harness,
+      hostChecks: () =>
+        trigger === "docs/"
+          ? [
+              {
+                name: "local-check",
+                argv: [check],
+                triggers: ["docs/"],
+                vmCount: 0,
+                timeoutMs: 1000,
+              },
+            ]
+          : [],
+      hostCheckRun: {
+        configFiles: [],
+        runner: {
+          async run() {
+            return checkPassed;
+          },
+        },
+      },
+      readVerification: () =>
+        configuredVerification({
+          profile: "base",
+          steps: [
+            { name: "verify", argv: ["true"] },
+            { name: "model", argv: ["true"], triggers: [trigger] },
+          ],
+        }),
+      host: {
+        async runWorker(_plan, id) {
+          return {
+            id: id!,
+            outcome: "ok",
+            artifacts: {
+              files: [],
+              tree: writeWorkspaceTar([
+                {
+                  path: "docs",
+                  type: "directory",
+                  mode: 0o755,
+                  data: Buffer.alloc(0),
+                  linkname: "",
+                },
+                {
+                  path: "docs/a.md",
+                  type: "file",
+                  mode: 0o644,
+                  data: Buffer.from(`Change ${++workerRuns}\n`),
+                  linkname: "",
+                },
+              ]),
+            },
+          };
+        },
+        async runReviewer(_plan, id) {
+          return {
+            id: id!,
+            outcome: "ok",
+            response: Buffer.from(
+              JSON.stringify({ result: '{"review":"pass"}' }),
+            ),
+          };
+        },
+        async runVerification(plan, id) {
+          const count = Number(plan.command.argv[5]);
+          const files = plan.sandbox.readOnlyFiles?.filter(({ path }) =>
+            path.startsWith("verification-step-"),
+          );
+          assert.equal(files?.length, count);
+          stepCounts.push(count);
+          if (driftDuringVerification) trigger = "docs/a.md";
+          return {
+            id: id!,
+            outcome: "ok",
+            response: Buffer.from(
+              verificationStepsVersion +
+                "\n" +
+                Array.from(
+                  { length: count },
+                  (_, index) => `${index}:0:10:e\n`,
+                ).join(""),
+            ),
+          };
+        },
+      },
+    });
+    await runTask(store, executor, taskId);
+    const [first] = store.pendingIntegrations();
+    assert.ok(
+      first?.kind === "integration",
+      JSON.stringify(failure(store, taskId)),
+    );
+    assert.deepEqual(first.content.verificationSelection?.steps, [
+      { name: "verify", status: "ran", reason: "always", matchedPaths: [] },
+      {
+        name: "model",
+        status: "skipped",
+        reason: "no-trigger",
+        matchedPaths: [],
+      },
+    ]);
+    assert.equal(first.digest, contentDigest(first.content));
+    const approval = await operatorProposal(store, target.directory, first.id);
+    assert.ok(isProposal(approval));
+    assert.partialDeepStrictEqual(approval, {
+      verificationSteps: first.content.verificationSelection.steps,
+    });
+    const detail = await readOperatorTask(store, target.directory, taskId);
+    assert.deepEqual(
+      detail?.verificationRounds[0]?.steps?.map(({ status }) => status),
+      ["passed", "skipped"],
+    );
+
+    approve(store, first);
+    const changes = LocalGitIntegration.prototype.candidateChanges;
+    const once = t.mock.method(
+      LocalGitIntegration.prototype,
+      "candidateChanges",
+      async function (
+        this: LocalGitIntegration,
+        ...args: Parameters<typeof changes>
+      ) {
+        if (args[1] === first.content.candidate)
+          throw new Error("fixture diff unavailable");
+        return changes.apply(this, args);
+      },
+    );
+    try {
+      assert.equal(await executor.integrate!(first.id), "deferred");
+    } finally {
+      once.mock.restore();
+    }
+    assert.equal(store.getProposal(first.id)?.status, "approved");
+    assert.equal(store.getTask(taskId)?.status, "awaiting-integration");
+    assert.equal(store.getTask(taskId)?.retries, 0);
+    assert.equal(target.head(), target.base);
+    assert.equal(
+      (await readOperatorTask(store, target.directory, taskId))
+        ?.integrationNotice,
+      "verification-diff-unavailable",
+    );
+    trigger = "docs/";
+    await executor.integrate!(first.id);
+    assert.equal(target.head(), target.base);
+    assert.deepEqual(stepCounts, [1]);
+    assert.equal(store.getProposal(first.id)?.status, "lapsed");
+    assert.equal(store.getTask(taskId)?.status, "registered");
+    assert.partialDeepStrictEqual(
+      store
+        .listEvents({ subjectId: first.id, limit: 10 })
+        .find(({ kind }) => kind === "proposal.lapsed"),
+      { data: { reason: "verification-selection-changed" } },
+    );
+
+    await runTask(store, executor, taskId);
+    const [gate] = store.activeHostCheckGates();
+    assert.ok(gate, JSON.stringify(failure(store, taskId)));
+    const displayedGate = await operatorProposal(
+      store,
+      target.directory,
+      gate.id,
+    );
+    assert.ok(isProposal(displayedGate));
+    assert.partialDeepStrictEqual(displayedGate, {
+      verificationSteps: gate.content.verificationSelection?.steps,
+    });
+    authorizeHostRun(store, gate);
+    await executor.resumeHostChecks!();
+    const [fresh] = store.pendingIntegrations();
+    assert.ok(
+      fresh?.kind === "integration",
+      JSON.stringify(failure(store, taskId)),
+    );
+    assert.notEqual(
+      fresh.content.verificationSelection?.declarationDigest,
+      first.content.verificationSelection.declarationDigest,
+    );
+    assert.deepEqual(fresh.content.verificationSelection?.steps[1], {
+      name: "model",
+      status: "ran",
+      reason: "matched",
+      matchedPaths: ["docs/a.md"],
+    });
+    assert.deepEqual(
+      fresh.content.verificationSelection,
+      gate.content.verificationSelection,
+    );
+    approve(store, fresh);
+    driftDuringVerification = true;
+    await executor.integrate!(fresh.id);
+    driftDuringVerification = false;
+    assert.equal(target.head(), target.base);
+    assert.equal(store.getProposal(fresh.id)?.status, "lapsed");
+    assert.equal(store.getTask(taskId)?.status, "registered");
+    assert.deepEqual(stepCounts, [1, 2, 2]);
+
+    await runTask(store, executor, taskId);
+    const [latest] = store.pendingIntegrations();
+    assert.ok(
+      latest?.kind === "integration",
+      JSON.stringify(failure(store, taskId)),
+    );
+    assert.notEqual(
+      latest.content.verificationSelection?.declarationDigest,
+      fresh.content.verificationSelection?.declarationDigest,
+    );
+    approve(store, latest);
+    // Fail only the selection read inside ReviewedIntegration.integrate,
+    // after the durable approval decision has been written.
+    const select = ReviewedIntegration.prototype.verificationSelection;
+    let selections = 0;
+    const reselection = t.mock.method(
+      ReviewedIntegration.prototype,
+      "verificationSelection",
+      async function (
+        this: ReviewedIntegration,
+        pin: Parameters<typeof select>[0],
+      ) {
+        if (++selections !== 2) return select.call(this, pin);
+        const failedDiff = t.mock.method(
+          LocalGitIntegration.prototype,
+          "candidateChanges",
+          async () => {
+            throw new Error("fixture diff unavailable");
+          },
+        );
+        try {
+          return await select.call(this, pin);
+        } finally {
+          failedDiff.mock.restore();
+        }
+      },
+    );
+    try {
+      assert.equal(await executor.integrate!(latest.id), "deferred");
+    } finally {
+      reselection.mock.restore();
+    }
+    assert.equal(store.getProposal(latest.id)?.status, "approved");
+    assert.equal(store.getTask(taskId)?.status, "awaiting-integration");
+    assert.equal(store.getTask(taskId)?.retries, 2);
+    assert.equal(target.head(), target.base);
+    await executor.integrate!(latest.id);
+    assert.equal(target.head(), latest.content.candidate);
+    assert.equal(store.getTask(taskId)?.status, "succeeded");
+    assert.deepEqual(stepCounts, [1, 2, 2, 2, 2]);
+  },
+);
+
+for (const change of ["timeout", "removed"] as const) {
+  test(
+    `a ${change === "timeout" ? "changed overall verification timeout" : "removed steps configuration"} lapses an approved step selection`,
+    gitTestOptions,
+    async () => {
+      using state = orchestratorFixture("lo-step-config-");
+      const { store } = state;
+      const target = goalBaseFixture(state);
+      const taskId = task(store, target.goalId);
+      let current: Verification | undefined = configuredVerification({
+        profile: "base",
+        timeoutMs: 600_000,
+        steps: [
+          { name: "verify", argv: ["true"] },
+          { name: "model", argv: ["true"], triggers: ["model/"] },
+        ],
+      });
+      let verifications = 0;
+      const executor = createTaskExecutor({
+        ...target,
+        store,
+        worker: () => harness,
+        reviewer: harness,
+        readVerification: () => current,
+        host: {
+          async runWorker(_plan, id) {
+            return {
+              id: id!,
+              outcome: "ok",
+              artifacts: {
+                files: [],
+                tree: writeWorkspaceTar([
+                  {
+                    path: "docs",
+                    type: "directory",
+                    mode: 0o755,
+                    data: Buffer.alloc(0),
+                    linkname: "",
+                  },
+                  {
+                    path: "docs/a.md",
+                    type: "file",
+                    mode: 0o644,
+                    data: Buffer.from("Change\n"),
+                    linkname: "",
+                  },
+                ]),
+              },
+            };
+          },
+          async runReviewer(_plan, id) {
+            return {
+              id: id!,
+              outcome: "ok",
+              response: Buffer.from(
+                JSON.stringify({ result: '{"review":"pass"}' }),
+              ),
+            };
+          },
+          async runVerification(plan, id) {
+            verifications++;
+            const count = Number(plan.command.argv[5]);
+            return {
+              id: id!,
+              outcome: "ok",
+              response: Buffer.from(
+                verificationStepsVersion +
+                  "\n" +
+                  Array.from(
+                    { length: count },
+                    (_, index) => `${index}:0:10:e\n`,
+                  ).join(""),
+              ),
+            };
+          },
+        },
+      });
+      await runTask(store, executor, taskId);
+      const [first] = store.pendingIntegrations();
+      assert.ok(
+        first?.kind === "integration",
+        JSON.stringify(failure(store, taskId)),
+      );
+      assert.ok(first.content.verificationSelection);
+      approve(store, first);
+      current =
+        change === "timeout"
+          ? configuredVerification({
+              profile: "base",
+              timeoutMs: 1_000,
+              steps: [
+                { name: "verify", argv: ["true"] },
+                { name: "model", argv: ["true"], triggers: ["model/"] },
+              ],
+            })
+          : undefined;
+      await executor.integrate!(first.id);
+      assert.equal(target.head(), target.base);
+      assert.equal(verifications, 1);
+      assert.equal(store.getProposal(first.id)?.status, "lapsed");
+      assert.equal(store.getTask(taskId)?.status, "registered");
+    },
+  );
 }
 
 test(
@@ -9232,6 +9608,7 @@ for (const scenario of [
 
 for (const scenario of [
   "lock only",
+  "lock only with verification steps",
   "declared lock only",
   "lock only resolve no-op",
   "retry no-op",
@@ -9269,12 +9646,16 @@ for (const scenario of [
       });
       const base = files("^1.0.0", "^1.0.0", "1.0.0");
       const upstream = files("^2.0.0", "^1.0.0", "2.0.0");
+      const withSteps = scenario === "lock only with verification steps";
       const declaredLockOnly = scenario === "declared lock only";
       const retryNoop = scenario === "retry no-op";
       const declared = declaredLockOnly || retryNoop;
       const resolveNoop = scenario === "lock only resolve no-op";
       const canRebase =
-        scenario === "lock only" || declaredLockOnly || resolveNoop;
+        scenario === "lock only" ||
+        withSteps ||
+        declaredLockOnly ||
+        resolveNoop;
       const change =
         scenario === "manifest conflict" || retryNoop
           ? files("^3.0.0", "^1.0.0", "3.0.0")
@@ -9296,7 +9677,13 @@ for (const scenario of [
 
       const env = configEnv(root);
       addProject(repoRoot, undefined, env);
-      const target = await resolveTarget(repoRoot, root, env);
+      // The steps fixture can run with temporary files inside a linked
+      // worktree, where non-default targets under .local are forbidden.
+      const target = await resolveTarget(
+        repoRoot,
+        withSteps ? repoRoot : root,
+        env,
+      );
       const { directory } = target;
       await prepareTargetDirectory(target.bootstrapRoot, directory, env);
       const goalId = goal(store, undefined, "bun");
@@ -9376,7 +9763,9 @@ for (const scenario of [
         reviewer: harness,
         verification: configuredVerification({
           profile: "bun",
-          argv: ["bun", "test"],
+          ...(withSteps
+            ? { steps: [{ name: "verify", argv: ["bun", "test"] }] }
+            : { argv: ["bun", "test"] }),
         }),
         environment: {
           autoBuild: scenario !== "autoBuild off",
@@ -9470,7 +9859,11 @@ for (const scenario of [
             return {
               id: id!,
               outcome: "ok",
-              response: Buffer.from('{"review":"pass"}'),
+              response: Buffer.from(
+                withSteps
+                  ? `${verificationStepsVersion}\n0:0:10:e\n`
+                  : '{"review":"pass"}',
+              ),
             };
           },
           async runReviewer(_plan, id) {
@@ -9530,6 +9923,11 @@ for (const scenario of [
         return;
       }
       assert.equal(store.getTask(second)?.status, "registered");
+      assert.equal(store.getProposal(secondProposal.id)?.status, "approved");
+      assert.deepEqual(
+        store.taskLockConflict(second, 1),
+        secondProposal.content,
+      );
       await runTask(store, executor, second);
       assert.equal(resolveRuns, declaredLockOnly ? 0 : 1);
       assert.equal(updateRuns, declaredLockOnly ? 2 : 0);

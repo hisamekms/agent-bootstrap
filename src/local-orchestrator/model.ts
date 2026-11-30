@@ -92,7 +92,118 @@ export interface IntegrationContent {
   readonly changedPaths: readonly string[];
   readonly symlinks?: readonly string[];
   readonly verified?: boolean;
+  readonly verificationSelection?: VerificationSelection;
   readonly review: { readonly result: "pass"; readonly notes?: string };
+}
+
+export const VERIFICATION_STEP_LIMIT = 16;
+// Leave space in the 4096-byte journal record for 16 results and their
+// omission counts, plus the failing step, tail digest and note digest.
+export const VERIFICATION_MATCHED_PATH_BYTES = 256;
+
+export function verificationStepName(value: unknown): string {
+  const name = string(value, 1, 64);
+  if (!/^[a-z0-9][a-z0-9._-]*$/.test(name)) throw new ContractError();
+  return name;
+}
+
+export type VerificationStepMatch = {
+  readonly name: string;
+  readonly matchedPaths: readonly string[];
+  readonly matchedPathsOmitted?: number;
+};
+
+export type VerificationSelection = {
+  readonly declarationDigest: string;
+  readonly matchesDigest: string;
+  readonly steps: readonly (VerificationStepMatch &
+    (
+      | {
+          readonly status: "ran";
+          readonly reason: "always" | "matched" | "diff-unavailable";
+        }
+      | { readonly status: "skipped"; readonly reason: "no-trigger" }
+    ))[];
+};
+
+export function verificationStepMatch(
+  data: Record<string, unknown>,
+): VerificationStepMatch {
+  return {
+    name: verificationStepName(data.name),
+    matchedPaths: unique(
+      data.matchedPaths,
+      0,
+      VERIFICATION_MATCHED_PATH_BYTES,
+      (value) => {
+        const path = scopePath(value);
+        if (path.endsWith("/")) throw new ContractError();
+        return path;
+      },
+    ),
+    ...(Object.hasOwn(data, "matchedPathsOmitted") && {
+      matchedPathsOmitted: integer(data.matchedPathsOmitted, 1, 10_000),
+    }),
+  };
+}
+
+export function checkVerificationStepMatches(
+  steps: readonly VerificationStepMatch[],
+) {
+  const bytes = steps.reduce(
+    (total, { matchedPaths }) =>
+      total + Buffer.byteLength(JSON.stringify(matchedPaths)) - 2,
+    0,
+  );
+  if (
+    bytes > VERIFICATION_MATCHED_PATH_BYTES ||
+    new Set(steps.map(({ name }) => name)).size !== steps.length
+  )
+    throw new ContractError();
+}
+
+export function validateVerificationSelection(
+  value: unknown,
+): VerificationSelection {
+  const data = fields(value, ["declarationDigest", "matchesDigest", "steps"]);
+  const digest = (value: unknown) => {
+    if (typeof value !== "string" || !/^[a-f0-9]{64}$/.test(value))
+      throw new ContractError();
+    return value;
+  };
+  const steps = array(data.steps, 1, VERIFICATION_STEP_LIMIT, (step) => {
+    const entry = fields(step, [
+      "name",
+      "status",
+      "reason",
+      "matchedPaths",
+      "matchedPathsOmitted",
+    ]);
+    const match = verificationStepMatch(entry);
+    const status = oneOf(entry.status, ["ran", "skipped"]);
+    const matched =
+      match.matchedPaths.length > 0 || match.matchedPathsOmitted !== undefined;
+    if (matched !== (entry.reason === "matched")) throw new ContractError();
+    return status === "skipped"
+      ? { ...match, status, reason: oneOf(entry.reason, ["no-trigger"]) }
+      : {
+          ...match,
+          status,
+          reason: oneOf(entry.reason, [
+            "always",
+            "matched",
+            "diff-unavailable",
+          ]),
+        };
+  });
+  checkVerificationStepMatches(steps);
+  if (!steps.some(({ reason }) => reason === "always"))
+    throw new ContractError();
+  return {
+    declarationDigest: digest(data.declarationDigest),
+    matchesDigest: digest(data.matchesDigest),
+    steps,
+  };
 }
 
 export function goalBranch(goalId: string): string {
@@ -112,6 +223,7 @@ export function validateIntegrationContent(value: unknown): IntegrationContent {
     "changedPaths",
     "symlinks",
     "verified",
+    "verificationSelection",
     "review",
   ]);
   const goalId = identifier(input.goalId);
@@ -136,6 +248,19 @@ export function validateIntegrationContent(value: unknown): IntegrationContent {
     throw new ContractError();
   const changed = new Set(changedPaths);
   if (symlinks?.some((name) => !changed.has(name))) throw new ContractError();
+  const selection = Object.hasOwn(input, "verificationSelection")
+    ? validateVerificationSelection(input.verificationSelection)
+    : undefined;
+  if (
+    selection &&
+    (verified !== true ||
+      selection.steps.some(
+        ({ matchedPaths, matchedPathsOmitted }) =>
+          matchedPaths.length + (matchedPathsOmitted ?? 0) > changed.size ||
+          matchedPaths.some((path) => !changed.has(path)),
+      ))
+  )
+    throw new ContractError();
   return freeze({
     taskId: identifier(input.taskId),
     goalId,
@@ -146,6 +271,7 @@ export function validateIntegrationContent(value: unknown): IntegrationContent {
     changedPaths,
     ...(symlinks === undefined ? {} : { symlinks }),
     ...(typeof verified === "boolean" ? { verified } : {}),
+    ...(selection && { verificationSelection: selection }),
     review: {
       result: oneOf(review.result, ["pass"]),
       ...(Object.hasOwn(review, "notes")
@@ -278,6 +404,10 @@ export function scopePath(value: unknown): string {
   )
     throw new ContractError();
   return name;
+}
+
+export function triggerPaths(value: unknown): string[] {
+  return array(value, 1, 64, scopePath);
 }
 
 export function freeze<T>(value: T): T {
