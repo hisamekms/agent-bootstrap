@@ -541,8 +541,8 @@ stay failed after upgrading to v12.
 After an interruption, doctor reports the check, proposal ID and declared
 `MSB_HOME`. Inspect that home and clean up any leftover VMs before clearing
 the block. To clear a host-check block, open the affected Task in Workplace,
-choose **ホストチェックのブロックを解除** in the warning banner, and type the
-displayed confirmation. The action calls the operator
+choose **ホストチェックのブロックを解除** in the warning banner, then choose
+the same button again in the confirmation. The action calls the operator
 API method `hostCheck.clearInterrupted` with the proposal ID as `id` and
 `clear-interrupted-host-check <id>` as `confirm`. If the launcher
 also left an active session, use the existing `reconcile` workflow. After
@@ -724,9 +724,12 @@ then preview the replacement. Add exact repository-relative file paths, one
 per line. Directories and paths containing `.git` are disallowed. The
 replacement may include up to eight files outside the Goal scope, counting
 any inherited files outside that scope. The Goal scope stays the same, and
-the replacement Task starts with a fresh retry count of zero. Confirm by typing
-`supersede-task <ref> <first 12 hex characters of the replacement digest>`
-as shown in the preview.
+the replacement Task starts with a fresh retry count of zero. Review the
+changes in the preview, then choose **置き換えを確定**. The button sends the
+preview's phrase,
+`supersede-task <ref> <first 12 hex characters of the replacement digest>`,
+with its revision. If the Task changed after the preview, the host rejects
+the request. Workplace then shows the error and lets you preview again.
 
 An integration that changes a file outside the Goal scope requires a direct
 human answer in Workplace or in the CLI on a TTY. Use Workplace when the
@@ -738,8 +741,10 @@ marks the Task failed, so the operator can retry, supersede, or withdraw it.
 
 Use **この Task を取り下げる** when the Task is no longer needed. The
 preview lists dependent Tasks and pending Task proposals. Resolve them before
-withdrawing. Confirm by typing `withdraw-task <ref> <retries>` as shown in
-the preview. A Goal's Tasks are complete when every Task has succeeded, been
+withdrawing. Then choose **取り下げを確定**, which sends the preview's
+phrase, `withdraw-task <ref> <retries>`, with its revision. If the Task
+changed after the preview, Workplace shows the error and offers
+**もう一度確認する**. A Goal's Tasks are complete when every Task has succeeded, been
 withdrawn or been superseded, and at least one Task has succeeded.
 
 Both actions are available for failed Tasks in **問題** and for failed or
@@ -772,9 +777,9 @@ dependency arguments also take short refs.
 
 If an active Goal needs changes from a newer local `main`, open Goal detail
 and choose **ベースを更新する**. Review the short hashes for the old and
-new bases and type the displayed phrase.
+new bases and choose **ベースを更新する** in the confirmation.
 If either commit changes before submission, review and confirm again.
-The CLI also accepts the same confirmation format.
+The CLI prompts for the same confirmation phrase.
 
 ```sh
 agent-bootstrap update-goal-base <goalId>

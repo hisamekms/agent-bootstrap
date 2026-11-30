@@ -189,6 +189,13 @@ built-in scanner only if the reply carries findings text.
 
 Each request uses the existing operator socket and bridge permissions.
 
+The host still checks every confirmation phrase. Workplace does not ask
+the operator to type it. After the preview, a single confirm button sends
+the phrase and any `revision` exactly as the preview defined them. A
+changed state still fails with `confirmation-mismatch` or a stale error,
+and Workplace asks the operator to preview again. The CLI keeps its typed
+TTY confirmations.
+
 | Method                    | Example params                                     | Success result                                                    |
 | ------------------------- | -------------------------------------------------- | ----------------------------------------------------------------- |
 | `goal.retryDecomposition` | `{"id":"g12"}`                                     | `{"id":"<uuid>"}`                                                 |
@@ -228,7 +235,7 @@ null preview and sets `exportBlockReason` to `branch-checked-out` or
 `non-fast-forward`. A preview with equal `from` and `to` indicates that
 the destination already points to the Goal head.
 
-Submit the full `to` as `expectedHead` and type the same phrase as
+Submit the full `to` as `expectedHead` and send the same phrase as
 the CLI invoked with the returned ref, for example
 `export-goal-branch G12 123456789abc`. The host chooses the checkout from
 the launch target. The confirmation binds the Goal head. On submission,

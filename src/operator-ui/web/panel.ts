@@ -4658,7 +4658,7 @@ function confirmedAction(
               if (submit.disabled) return;
               applying = true;
               submit.disabled = cancel.disabled = true;
-              void apply(input?.value ?? label, title?.value || undefined)
+              void apply(phrase ?? label, title?.value || undefined)
                 .then(() => {
                   reset();
                   refresh();
@@ -4668,7 +4668,6 @@ function confirmedAction(
             danger ? "btn danger" : "btn primary",
           );
           labelGoalNextConfirmation(start, cancel, submit);
-          const input = phrase ? confirmationInput(phrase, submit) : undefined;
           confirmation.className = danger ? "confirm reject" : "confirm";
           confirmation.hidden = false;
           confirmation.append(
@@ -4683,10 +4682,9 @@ function confirmedAction(
                   ),
                 ]
               : []),
-            ...(phrase && input ? [textElement("code", phrase), input] : []),
             group("div", "actions", cancel, submit),
           );
-          (title ?? input ?? cancel).focus();
+          (title ?? cancel).focus();
         })
         .catch((error: unknown) => {
           if (cancelPendingAction.get(panel) === cancelPending) failed(error);
@@ -4725,6 +4723,8 @@ function confirmedAction(
     const lost = unseen(panel);
     reset();
     if (lost && !applied) return;
+    // The confirm button is gone: keep focus on the way back to a fresh preview.
+    if (applied && !lost) start.focus();
     status.hidden = false;
     if (
       applied &&
@@ -6247,17 +6247,13 @@ function taskChangeError(error: unknown) {
     : "操作を完了できませんでした。";
 }
 
-function confirmationInput(phrase: string, submit: HTMLButtonElement) {
-  const input = document.createElement("input");
-  input.type = "text";
-  input.setAttribute("aria-label", "確認の文言");
-  input.autocomplete = "off";
-  submit.disabled = true;
-  input.addEventListener("input", () => {
-    submit.disabled = input.value !== phrase;
-  });
-  return input;
-}
+// The state the preview showed has changed: sending the same phrase again
+// cannot succeed, so the operator must preview again.
+const staleTaskChange = new Set([
+  "confirmation-mismatch",
+  "invalid-transition",
+  "stale-digest",
+]);
 
 const withdrawalOutcomes: Record<
   Methods["task.withdrawPreview"]["result"]["goalOutcome"],
@@ -6300,11 +6296,12 @@ function taskChangeActions(
           close();
           trigger.focus();
         });
+        const actions = group("div", "actions", cancel);
         const dialog = group(
           "div",
           "confirm stack task-change-confirm",
           content,
-          group("div", "actions", cancel),
+          actions,
         );
         dialog.setAttribute("role", "group");
         dialog.setAttribute("aria-label", label);
@@ -6318,21 +6315,23 @@ function taskChangeActions(
           buttons.hidden = false;
         }
 
+        // The button sends the phrase exactly as the preview returned it, so
+        // the host still rejects it when the previewed state has changed.
         function confirm(
           phrase: string,
           submitLabel: string,
           send: (confirm: string) => Promise<TaskChangeReceipt>,
-          onError: () => void,
+          onError: (stale: boolean) => void,
         ) {
           const submit = action(
             submitLabel,
             `${key}:confirm`,
             () => {
-              if (submit.disabled || sending || input.value !== phrase) return;
+              if (submit.disabled || sending) return;
               sending = true;
-              submit.disabled = cancel.disabled = input.disabled = true;
+              submit.disabled = cancel.disabled = true;
               status.textContent = "";
-              void send(input.value)
+              void send(phrase)
                 .then((receipt) => {
                   close();
                   buttons.hidden = true;
@@ -6340,75 +6339,90 @@ function taskChangeActions(
                 })
                 .catch((error: unknown) => {
                   sending = false;
-                  cancel.disabled = input.disabled = false;
-                  submit.disabled = input.value !== phrase;
+                  submit.disabled = cancel.disabled = false;
                   status.textContent = taskChangeError(error);
-                  onError();
+                  const code = error instanceof Error ? error.message : "";
+                  onError(staleTaskChange.has(code));
                 });
             },
             "btn primary",
           );
-          const input = confirmationInput(phrase, submit);
-          input.dataset.focusKey = `${key}:phrase`;
-          return {
-            input,
-            node: group(
-              "div",
-              "stack",
-              textElement("code", phrase),
-              input,
-              submit,
-            ),
-          };
+          return submit;
         }
 
         if (kind === "withdraw") {
-          void channel
-            .request("task.withdrawPreview", { id })
-            .then((preview) => {
-              if (!active) return;
-              const { dependents, goalOutcome } = preview;
-              if (dependents.length) {
-                content.append(
-                  textElement("p", taskChangeErrors["task-has-dependents"]!),
-                  group(
-                    "ul",
-                    "stack",
-                    ...dependents.map(({ ref, title, status }) =>
-                      group(
-                        "li",
-                        "",
-                        document.createTextNode(`${ref ?? "未登録"} `),
-                        modelTitle("span", escapeTerminalControls(title)),
-                        textElement(
-                          "span",
-                          `（${status === "pending" ? "承認待ち" : status === "succeeded" ? "完了" : labels[status]}）`,
+          const again = action(
+            "もう一度確認する",
+            `${key}:preview`,
+            () => {
+              if (again.disabled) return;
+              again.disabled = true;
+              previewWithdrawal();
+            },
+            "btn secondary",
+          );
+          const previewWithdrawal = () => {
+            void channel
+              .request("task.withdrawPreview", { id })
+              .then((preview) => {
+                if (!active) return;
+                again.remove();
+                again.disabled = false;
+                status.textContent = "";
+                content.replaceChildren();
+                const { dependents, goalOutcome } = preview;
+                if (dependents.length) {
+                  content.append(
+                    textElement("p", taskChangeErrors["task-has-dependents"]!),
+                    group(
+                      "ul",
+                      "stack",
+                      ...dependents.map(({ ref, title, status }) =>
+                        group(
+                          "li",
+                          "",
+                          document.createTextNode(`${ref ?? "未登録"} `),
+                          modelTitle("span", escapeTerminalControls(title)),
+                          textElement(
+                            "span",
+                            `（${status === "pending" ? "承認待ち" : status === "succeeded" ? "完了" : labels[status]}）`,
+                          ),
                         ),
                       ),
                     ),
-                  ),
+                  );
+                }
+                content.append(
+                  textElement("p", withdrawalOutcomes[goalOutcome]),
                 );
-              }
-              content.append(textElement("p", withdrawalOutcomes[goalOutcome]));
-              if (!dependents.length) {
-                const final = confirm(
-                  preview.confirm,
-                  "取り下げを確定",
-                  (phrase) =>
-                    channel.request("task.withdraw", {
-                      id,
-                      confirm: phrase,
-                      revision: preview.revision,
-                    }),
-                  () => cancel.focus(),
-                );
-                content.append(final.node);
-                final.input.focus();
-              }
-            })
-            .catch((error: unknown) => {
-              if (active) status.textContent = taskChangeError(error);
-            });
+                if (!dependents.length) {
+                  const submit = confirm(
+                    preview.confirm,
+                    "取り下げを確定",
+                    (phrase) =>
+                      channel.request("task.withdraw", {
+                        id,
+                        confirm: phrase,
+                        revision: preview.revision,
+                      }),
+                    (stale) => {
+                      if (!stale) return submit.focus();
+                      submit.remove();
+                      actions.append(again);
+                      again.focus();
+                    },
+                  );
+                  actions.append(submit);
+                }
+                cancel.focus();
+              })
+              .catch((error: unknown) => {
+                if (!active) return;
+                again.disabled = false;
+                status.textContent = taskChangeError(error);
+              });
+          };
+          previewWithdrawal();
           return;
         }
 
@@ -6574,7 +6588,8 @@ function taskChangeActions(
                             ),
                           ]),
                     );
-                    const confirmation = confirm(
+                    delta.tabIndex = -1;
+                    const submit = confirm(
                       preview.confirm,
                       "置き換えを確定",
                       (phrase) => {
@@ -6585,15 +6600,16 @@ function taskChangeActions(
                           revision: preview.revision,
                         });
                       },
-                      () => {
+                      (stale) => {
                         editor.disabled = false;
+                        if (!stale) return submit.focus();
                         final.replaceChildren();
                         previewButton.focus();
                       },
                     );
-                    final.append(delta, confirmation.node);
+                    final.append(delta, group("div", "actions", submit));
                     editor.disabled = false;
-                    confirmation.input.focus();
+                    delta.focus();
                   })
                   .catch((error: unknown) => {
                     if (!active) return;

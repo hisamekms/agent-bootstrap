@@ -906,7 +906,7 @@ pre,
 }
 .rule-form :is(input:not([type="checkbox"]), textarea, select),
 .retry-note textarea,
-.task-change-confirm :is(textarea, input) {
+.task-change-confirm textarea {
   display: block;
   max-width: 100%;
   padding: 4px;
