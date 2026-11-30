@@ -896,16 +896,31 @@ branch and the stored base and event before retrying.
 
 ## Discard an active Goal
 
-Run `agent-bootstrap discard-goal <goalId>` from a host terminal. With a
-custom database, pass the launcher's live `--db <path>` and its `--target <path>`.
+In Workplace, select **Goal を取り消す** on the Goal list card or in the
+Goal detail and confirm. Workplace offers this action for eligible active Goals
+with a closed PR, or with no publish history. The latter includes Goals
+exported to a branch in the target repository before PR publishing was used.
+Find exported Goals under **終わった** in the Goal list.
+
+You can also run `agent-bootstrap discard-goal <goalId>` from a host terminal.
+With a custom database, pass the launcher's live `--db <path>` and its
+`--target <path>`.
 Review the preview, then type `discard-goal <goalId> <first 12 hex of head>`
 or `discard-goal <goalId> none` if the private branch is absent.
 
-Running or awaiting-integration Tasks, queued or running executions, and
-pending integration proposals block discard. After confirmation, the command
-records a durable `goal.discard-authorized` event, rechecks eligibility, and
-deletes the private branch only at the confirmed head,
-or verifies its absence. It cancels the Goal and its registered Tasks and
+Running, awaiting-integration, or awaiting-host-check Tasks, queued or
+running executions, and pending integration proposals block no-PR discard.
+The CLI preview includes `withoutPr: true` when there is no publish history.
+If any publish event appears before the discard is applied, confirmation is
+stale. Both `goal.discard-authorized` and `goal.status` carry
+`withoutPr: true` for this path.
+
+After confirmation, the orchestrator records a durable
+`goal.discard-authorized` event, rechecks eligibility, and deletes the private
+branch only at the confirmed head, or verifies its absence.
+Any branch already exported to the target repository
+remains in place, and discard does not merge its commits into `main`.
+The orchestrator cancels the Goal and its registered Tasks and
 records the discarded head in a `goal.status` event. Its inbox items move to
 resolved history. Export and base updates refuse cancelled Goals.
 

@@ -2513,6 +2513,98 @@ test("Goal list folds done Goals and offers inline answers only for human decisi
   );
 });
 
+test("exported Goals without a PR offer discard in the list and in Goal detail", async (t) => {
+  const { click, findAction, elements } = hostDocument(t);
+  const goal: GoalDetail = {
+    ...fixtureGoal("exported", "G1"),
+    head: "a".repeat(40),
+    turn: {
+      owner: "done",
+      reason: { kind: "exported", branch: "lo/exported-example" },
+    },
+    discardWithoutPr: true,
+  };
+  const pr: GoalDetail = {
+    ...fixtureGoal("has-pr", "G2"),
+    publish: { ...goal.publish, enabled: true, state: "pr-open", prNumber: 12 },
+    prState: "open",
+  };
+  const busy: GoalDetail = {
+    ...fixtureGoal("busy", "G3"),
+    turn: { owner: "ai", reason: { kind: "queued" } },
+  };
+  const channel = goalChannel([goal, pr, busy]);
+  const request = channel.request.bind(channel);
+  const requests: unknown[] = [];
+  let hasNewPr = false;
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (
+      method === "goal.get" &&
+      (params as { id: string }).id === goal.id &&
+      hasNewPr
+    )
+      return {
+        ...goal,
+        publish: pr.publish,
+        prState: pr.prState,
+      } as Methods[M]["result"];
+    if (method === "goal.discard") {
+      requests.push(params);
+      goal.status = "cancelled";
+      delete goal.discardWithoutPr;
+      return {
+        id: goal.id,
+        ref: goal.ref,
+        status: "cancelled",
+      } as Methods[M]["result"];
+    }
+    return request(method, params);
+  };
+  const host = createHostPanel(channel);
+  host.connect();
+  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  await settle();
+  const root = elements.get("goal-content")!;
+  root.querySelector("details.fold")!.open = true;
+  const listAction = `attention:discard-nopr:${goal.id}`;
+  assert.ok(findAction(listAction, root));
+  for (const included of [pr, busy])
+    assert.equal(
+      findAction(`attention:discard-nopr:${included.id}`, root),
+      undefined,
+    );
+  hasNewPr = true;
+  click(listAction, root);
+  await settle();
+  assert.equal(findAction(`${listAction}:confirm`, root), undefined);
+  assert.deepEqual(requests, []);
+  hasNewPr = false;
+
+  click(goal.id, root);
+  await settle();
+  const detailAction = `discard-nopr:${goal.id}`;
+  assert.equal(findAction(detailAction, root)?.textContent, "Goal を取り消す");
+  click(detailAction, root);
+  await settle();
+  assert.match(root.visibleText, /lo\/exported-exampleは削除されず/);
+  assert.ok(!root.querySelector(".confirm input"));
+  assert.deepEqual(requests, []);
+  click(`${detailAction}:confirm`, root);
+  await settle();
+  assert.deepEqual(requests, [
+    {
+      id: goal.id,
+      confirm: goal.ref,
+      expectedHead: goal.head,
+      withoutPr: true,
+    },
+  ]);
+  assert.equal(findAction(detailAction, root), undefined);
+});
+
 test("Goal rows group next actions and keep cancelled Tasks in the completed fold", async (t) => {
   const { click, findAction, elements } = hostDocument(t);
   const methods = createPreviewMethods(

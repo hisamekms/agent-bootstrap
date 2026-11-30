@@ -5680,6 +5680,55 @@ function goalClosedDiscardAction(
   );
 }
 
+function goalDiscardWithoutPrAction(
+  channel: OperatorRequest,
+  goal: Pick<GoalSummary, "id" | "ref">,
+  refresh: (message?: string) => void,
+  focusPrefix = "",
+) {
+  const { id, ref } = goal;
+  return confirmedAction(
+    "Goal を取り消す",
+    `${focusPrefix}discard-nopr:${id}`,
+    async () => {
+      const current = await channel.request("goal.get", { id });
+      if (
+        current.ref !== ref ||
+        current.status !== "active" ||
+        current.publish.prNumber !== undefined ||
+        current.prState !== undefined ||
+        !current.headAvailable ||
+        current.discardWithoutPr !== true
+      )
+        throw new Error("stale-confirmation");
+      const { reason } = current.turn;
+      const exportedBranch =
+        reason.kind === "exported"
+          ? `対象リポジトリに書き出したブランチ ${reason.branch}`
+          : "対象リポジトリに書き出し済みのブランチがある場合、そのブランチ";
+      return {
+        lines: [
+          `${ref} を取り消します。取り消すと戻せません。`,
+          "この Goal に PR はありません。agent-bootstrap の状態ディレクトリに内部 Goal ブランチがあれば削除します。",
+          `${exportedBranch}は削除されず、この操作でそのコミットが main にマージされることもありません。`,
+        ],
+        submitLabel: "取り消しを確定",
+        danger: true,
+        apply: () =>
+          channel.request("goal.discard", {
+            id,
+            confirm: current.ref,
+            expectedHead: current.head,
+            withoutPr: true,
+          }),
+      };
+    },
+    refresh,
+    undefined,
+    "btn danger",
+  );
+}
+
 export function goalPublishPanel(
   channel: OperatorRequest,
   goal: GoalDetail,
@@ -7674,7 +7723,7 @@ export function createHostPanel(
 
   function goalRowNext(goal: GoalSummary, decisions: PanelInboxItem[]) {
     const next = goal.nextAction;
-    if (!next || !channel) return;
+    if (!channel || (!next && !goal.discardWithoutPr)) return;
     const operator = channel;
     const controls: Node[] = [];
     const openTask = (id: string, ref?: string) =>
@@ -7699,8 +7748,8 @@ export function createHostPanel(
       publishMessages.set(goal.id, message);
       void refresh();
     };
-    let guidance: string;
-    switch (next.kind) {
+    let guidance: string | undefined;
+    switch (next?.kind) {
       case "host-check":
         guidance = "ホストで実行する検査の内容を確認して、判断してください。";
         controls.push(goalHostCheckButton(goal, next.proposal));
@@ -7806,17 +7855,21 @@ export function createHostPanel(
           "現在進められる Task がなく、新しい作業が登録されるのを待っています。";
         break;
     }
-    if (next.kind === "pr-closed" || next.kind === "publish-failed") {
+    if (next?.kind === "pr-closed" || next?.kind === "publish-failed") {
       if (next.republish)
         controls.push(goalPublishAction(operator, goal, refreshAction));
       if (next.discard)
         controls.push(goalClosedDiscardAction(operator, goal, refreshAction));
     }
+    if (goal.discardWithoutPr)
+      controls.push(
+        goalDiscardWithoutPrAction(operator, goal, refreshAction, "attention:"),
+      );
     if (
-      next.kind === "pr-closed" ||
-      next.kind === "publish-failed" ||
-      next.kind === "waiting-for-pr" ||
-      next.kind === "merged"
+      next?.kind === "pr-closed" ||
+      next?.kind === "publish-failed" ||
+      next?.kind === "waiting-for-pr" ||
+      next?.kind === "merged"
     ) {
       const link = goalPrLink(
         goal.publish,
@@ -7825,6 +7878,7 @@ export function createHostPanel(
       if (link) controls.push(link);
     }
     if (
+      next &&
       next.kind !== "approvals" &&
       next.kind !== "pr-review" &&
       next.kind !== "host-check"
@@ -7834,7 +7888,9 @@ export function createHostPanel(
     const row = group(
       "div",
       "goal-next",
-      textElement("p", `次にやること: ${guidance}`, "meta goal-next-text"),
+      ...(guidance
+        ? [textElement("p", `次にやること: ${guidance}`, "meta goal-next-text")]
+        : []),
       ...controls,
       ...(feedback
         ? [textElement("p", feedback, "meta goal-next-feedback")]
@@ -9347,6 +9403,14 @@ export function createHostPanel(
                 )
               )
                 otherActions.push(goalHostCheckButton(detail, next.proposal));
+              if (detail.discardWithoutPr)
+                otherActions.push(
+                  goalDiscardWithoutPrAction(
+                    channel,
+                    detail,
+                    () => void refresh(),
+                  ),
+                );
 
               return goalDetail(
                 detail,

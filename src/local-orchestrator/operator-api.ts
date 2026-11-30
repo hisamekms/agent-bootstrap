@@ -417,6 +417,7 @@ export async function readOperatorGoal(
           }
         : next;
   const goal = { ...detail, ...(nextAction && { nextAction }) };
+  if (!head.headAvailable) delete goal.discardWithoutPr;
   const baseUpdate =
     destination && goal.status === "active" && head.headAvailable
       ? await previewGoalBaseUpdate(
@@ -480,12 +481,18 @@ export async function readOperatorGoalList(
   return Promise.all(
     operatorGoalList(store, status).map(async (goal) => {
       const next = goal.nextAction;
-      if (!next || !("discard" in next) || !next.discard) return goal;
+      const closedPrDiscard = next && "discard" in next && next.discard;
+      if (!closedPrDiscard && !goal.discardWithoutPr) return goal;
       try {
         await readGoalBranchHead(stateDirectory, goal.id);
         return goal;
       } catch {
-        return { ...goal, nextAction: { ...next, discard: false } };
+        const masked = {
+          ...goal,
+          ...(closedPrDiscard && { nextAction: { ...next, discard: false } }),
+        };
+        delete masked.discardWithoutPr;
+        return masked;
       }
     }),
   );
@@ -698,15 +705,21 @@ export async function operatorAction(
       await apply();
       return { result: { id: goal.id, ref: goal.ref, from, to } };
     }
-    const { id, confirm, expectedHead, expectedClosedPrNumber } = fields(
-      params,
-      [
-        "id",
-        "confirm",
-        "expectedHead",
-        ...(method === "goal.discard" ? ["expectedClosedPrNumber"] : []),
-      ],
-    );
+    const input = fields(params, [
+      "id",
+      "confirm",
+      "expectedHead",
+      ...(method === "goal.discard"
+        ? ["expectedClosedPrNumber", "withoutPr"]
+        : []),
+    ]);
+    const { id, confirm, expectedHead, expectedClosedPrNumber, withoutPr } =
+      input;
+    if (
+      "withoutPr" in input &&
+      (withoutPr !== true || "expectedClosedPrNumber" in input)
+    )
+      throw new ContractError();
     if (typeof confirm !== "string") throw new ContractError();
     const expected =
       method === "goal.discard" && expectedHead === null
@@ -737,9 +750,17 @@ export async function operatorAction(
       stateDirectory,
       goal.id,
       "operator-ui",
-      expectedClosedPrNumber === undefined
-        ? undefined
-        : integer(expectedClosedPrNumber, 1, Number.MAX_SAFE_INTEGER),
+      withoutPr === true
+        ? { withoutPr }
+        : expectedClosedPrNumber === undefined
+          ? undefined
+          : {
+              expectedClosedPrNumber: integer(
+                expectedClosedPrNumber,
+                1,
+                Number.MAX_SAFE_INTEGER,
+              ),
+            },
     );
     if (head !== expected) return failure("stale-base");
     await apply();

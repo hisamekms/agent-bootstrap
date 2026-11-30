@@ -542,12 +542,16 @@ async function execute(
     case "discard-goal": {
       if (directory === undefined)
         return refuse(io, "discard-goal with --db requires --target <path>.");
+      const binding = store.goalHasPublishEvents(command.id)
+        ? undefined
+        : { withoutPr: true as const };
       const { branch, head, autoMergeDisarmPending, apply } =
-        await previewGoalDiscard(store, directory, command.id);
+        await previewGoalDiscard(store, directory, command.id, "cli", binding);
       await writeCheckedJson({
         goalId: command.id,
         branch,
         head,
+        ...binding,
         ...(autoMergeDisarmPending && { autoMergeDisarmPending }),
       });
       const phrase = `discard-goal ${command.id} ${head?.slice(0, 12) ?? "none"}`;

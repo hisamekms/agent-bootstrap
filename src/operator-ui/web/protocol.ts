@@ -355,6 +355,7 @@ export interface Methods extends GoalPublishMethods {
       confirm: string;
       expectedHead: string | null;
       expectedClosedPrNumber?: number;
+      withoutPr?: true;
     };
     result: { id: string; ref: string; status: "cancelled" };
   };

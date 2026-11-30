@@ -103,6 +103,51 @@ test("discard-goal requires a terminal and a target with a custom database", asy
   assert.deepEqual(untargeted.questions, []);
 });
 
+test("discard-goal previews the no-PR binding and refuses publishing started during confirmation", async () => {
+  using state = orchestratorFixture("lo-cli-discard-");
+  const { store, root } = state;
+  const target = cliTarget(root);
+  for (const publishDuringPreview of [false, true]) {
+    const proposal = store.proposeGoal(goal, { kind: "operator" });
+    const { goalId } = store.decide(proposal.id, {
+      digest: proposal.digest,
+      decision: "approve",
+      answerer: { kind: "human" },
+    });
+    const { id, ref } = store.getGoal(goalId!)!;
+    const result = await cli(state, ["discard-goal", ref.toLowerCase()], {
+      target,
+      isTTY: true,
+      answer(question, stdout) {
+        const phrase = `discard-goal ${ref.toLowerCase()} none`;
+        assert.equal(question, `Type "${phrase}" to confirm: `);
+        assert.partialDeepStrictEqual(JSON.parse(stdout), {
+          head: null,
+          withoutPr: true,
+        });
+        if (publishDuringPreview)
+          store.recordGoalPublish(id, "publish.authorized", null);
+        return phrase;
+      },
+    });
+    if (publishDuringPreview) {
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, /stale-confirmation/);
+      assert.equal(store.getGoal(id)?.status, "active");
+    } else {
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(store.getGoal(id)?.status, "cancelled");
+      assert.partialDeepStrictEqual(
+        store.listEvents({ subjectId: id, limit: 1 })[0],
+        {
+          kind: "goal.status",
+          data: { withoutPr: true },
+        },
+      );
+    }
+  }
+});
+
 test("status reports counts and pending gates, and show and proposals include content and origin", async () => {
   using state = orchestratorFixture("local-orchestrator-cli-");
   const { store } = state;

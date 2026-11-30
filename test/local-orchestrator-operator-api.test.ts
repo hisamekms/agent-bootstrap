@@ -23,6 +23,8 @@ import {
   dispatchPolicy,
   listenOperatorApi,
   operatorAction,
+  readOperatorGoal,
+  readOperatorGoalList,
   type TaskSupersedePreview,
 } from "../src/local-orchestrator/operator-api.ts";
 import { goalHumanReviewReader } from "../src/local-orchestrator/human-review-paths.ts";
@@ -45,6 +47,8 @@ import {
   parsePanelAnswer,
 } from "../src/local-orchestrator/proposal-answer.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
+import { fixtureGit, initConfigRepo } from "./config-fixture.ts";
+import { remoteGoalBranch } from "../src/publish/journal.ts";
 
 const goal = {
   title: "A Goal",
@@ -58,6 +62,114 @@ const goal = {
     budgets: { maxExecutionMs: 1000, maxRetries: 1, maxTokens: 500 },
   },
 };
+
+test("operator no-PR discard validates confirmation and preserves the target branch", async () => {
+  using state = orchestratorFixture("lo-op-discard-");
+  const { store, root } = state;
+  const register = () => {
+    const proposal = store.proposeGoal(goal, { kind: "operator" });
+    const { goalId } = store.decide(proposal.id, {
+      digest: proposal.digest,
+      decision: "approve",
+      answerer: { kind: "human" },
+    });
+    return store.getGoal(goalId!)!;
+  };
+  const { id, ref } = register();
+  const target = initConfigRepo(join(root, "target"));
+  const main = fixtureGit(target, "rev-parse", "main");
+  const branch = goalBranch(id);
+  fixtureGit(target, "checkout", "-b", branch);
+  fixtureGit(target, "commit", "--allow-empty", "-m", "exported work");
+  const head = fixtureGit(target, "rev-parse", branch);
+  fixtureGit(target, "checkout", "main");
+  const privateGit = join(root, "repository.git");
+  fixtureGit(root, "clone", "--bare", "--template=", target, privateGit);
+  fixtureGit(privateGit, "config", "--remove-section", "remote.origin");
+
+  const detail = (id: string) => readOperatorGoal(store, root, id);
+  const summary = async (id: string) =>
+    (await readOperatorGoalList(store, root)).find((row) => row.id === id)!;
+  const checkEligibility = async (id: string, expected: boolean) => {
+    for (const row of [await detail(id), await summary(id)]) {
+      assert.ok(row);
+      assert.equal("discardWithoutPr" in row, expected);
+      if (expected) assert.equal(row.discardWithoutPr, true);
+    }
+  };
+  const discard = (params: object) =>
+    operatorAction(store, root, "goal.discard", {
+      id,
+      confirm: ref,
+      expectedHead: head,
+      ...params,
+    });
+  await checkEligibility(id, true);
+  for (const withoutPr of [false, null, 1, "true", undefined]) {
+    assert.deepEqual(await discard({ withoutPr }), {
+      error: { code: "invalid-params" },
+    });
+  }
+  assert.deepEqual(
+    await discard({ withoutPr: true, expectedClosedPrNumber: 1 }),
+    { error: { code: "invalid-params" } },
+  );
+  assert.deepEqual(await discard({ withoutPr: true, confirm: id }), {
+    error: { code: "confirmation-mismatch" },
+  });
+  assert.deepEqual(await discard({ withoutPr: true, expectedHead: main }), {
+    error: { code: "stale-base" },
+  });
+
+  const publishGoal = register();
+  const { id: published, ref: publishedRef } = publishGoal;
+  store.recordGoalPublish(published, "publish.authorized", null);
+  await checkEligibility(published, false);
+  store.recordGoalPublish(published, "publish.pr-opened", {
+    destination: {
+      remote: "origin",
+      repository: "example/project",
+      branch: remoteGoalBranch(publishGoal),
+      base: "main",
+    },
+    head,
+    phase: "complete",
+    pr: {
+      number: 1,
+      url: "https://github.com/example/project/pull/1",
+      state: "open",
+      head,
+      autoMerge: "off",
+    },
+  });
+  await checkEligibility(published, false);
+  assert.deepEqual(
+    await discard({ id: published, confirm: publishedRef, withoutPr: true }),
+    { error: { code: "stale-confirmation" } },
+  );
+
+  const busy = register();
+  store.createExecution({
+    actor: "Planner",
+    mode: "plan",
+    requestedBy: { kind: "host" },
+    goalId: busy.id,
+  });
+  await checkEligibility(busy.id, false);
+  assert.deepEqual(await discard({ withoutPr: true }), {
+    result: { id, ref, status: "cancelled" },
+  });
+  assert.equal(fixtureGit(privateGit, "branch", "--list", branch), "");
+  assert.equal(fixtureGit(target, "rev-parse", branch), head);
+  assert.equal(fixtureGit(target, "rev-parse", "main"), main);
+  await checkEligibility(id, false);
+
+  const unreadable = register();
+  await checkEligibility(unreadable.id, true);
+  unlinkSync(join(privateGit, "config"));
+  assert.equal((await detail(unreadable.id))?.headAvailable, false);
+  await checkEligibility(unreadable.id, false);
+});
 
 test("operator delegation methods validate, audit and expose the effective settings", async () => {
   using fixture = orchestratorFixture("lo-op-policy-");

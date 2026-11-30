@@ -16,9 +16,11 @@ import {
   OrchestratorStore,
   OrchestratorStoreError,
   type Answerer,
+  type GoalDiscardBinding,
   type Operator,
   type Origin,
 } from "../src/local-orchestrator/store.ts";
+import { remoteGoalBranch } from "../src/publish/journal.ts";
 
 const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
   Database: new (filename: string) => {
@@ -356,6 +358,188 @@ test("discard refuses busy goals before Git and rolls back a failed audit write"
   } finally {
     db.close();
   }
+});
+
+const withoutPr = { withoutPr: true } as const;
+
+test("discard without a PR cancels the Goal and audits the binding", async () => {
+  const id = goalId();
+  const registered = store.proposeTask({ ...task, goalId: id }, operator);
+  assert.equal(registered.status, "registered");
+  const invalid = { ...withoutPr, expectedClosedPrNumber: 1 };
+  assert.throws(
+    () =>
+      store.assertGoalDiscardable(id, invalid as unknown as GoalDiscardBinding),
+    { code: "invalid-params" },
+  );
+  const head = "a".repeat(40);
+  store.assertGoalDiscardable(id, withoutPr);
+  await store.discardGoal(
+    id,
+    head,
+    async (expected) => {
+      assert.equal(expected, head);
+    },
+    "operator-ui",
+    withoutPr,
+  );
+  assert.equal(store.getGoal(id)?.status, "cancelled");
+  assert.equal(store.getTask(registered.taskId)?.status, "cancelled");
+  const origin = { kind: "operator", channel: "operator-ui" };
+  assert.partialDeepStrictEqual(store.listEvents({ subjectId: id, limit: 2 }), [
+    {
+      kind: "goal.status",
+      data: {
+        status: "cancelled",
+        discardedHead: head,
+        origin,
+        withoutPr: true,
+      },
+    },
+    {
+      kind: "goal.discard-authorized",
+      data: { head, origin, withoutPr: true },
+    },
+  ]);
+  assert.throws(() => store.assertGoalDiscardable(id, withoutPr), {
+    code: "goal-inactive",
+  });
+  const done = goalId();
+  const db = new Database(filename);
+  try {
+    db.query("UPDATE goals SET status = 'done' WHERE id = ? RETURNING id").get(
+      done,
+    );
+    assert.throws(() => store.assertGoalDiscardable(done, withoutPr), {
+      code: "goal-inactive",
+    });
+  } finally {
+    db.close();
+  }
+});
+
+test("discard without a PR refuses all publish events, including bare authorization", async () => {
+  for (const state of ["open", "closed", "merged", null] as const) {
+    const id = goalId();
+    const goal = store.getGoal(id)!;
+    const head = "a".repeat(40);
+    if (state === null) {
+      store.recordGoalPublish(id, "publish.authorized", null, { step: "push" });
+      assert.equal(store.goalPublishRecord(id), null);
+    } else {
+      store.recordGoalPublish(id, "publish.polled", {
+        destination: {
+          repository: "example/project",
+          remote: "origin",
+          base: "main",
+          branch: remoteGoalBranch(goal),
+        },
+        phase: "complete",
+        head,
+        pr: {
+          number: 1,
+          url: "https://github.com/example/project/pull/1",
+          head,
+          state,
+          autoMerge: "off",
+        },
+      });
+    }
+    await assert.rejects(
+      store.discardGoal(
+        id,
+        null,
+        async () => assert.fail("unexpected ref deletion"),
+        "cli",
+        withoutPr,
+      ),
+      { code: "stale-confirmation" },
+    );
+  }
+});
+
+test("discard without a PR rechecks for publishing after its authorization", async () => {
+  const id = goalId();
+  const db = new Database(filename);
+  try {
+    db.exec(`
+      CREATE TRIGGER publish_after_discard_authorization AFTER INSERT ON events
+      WHEN NEW.kind = 'goal.discard-authorized'
+      BEGIN
+        INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
+        VALUES ('publish-race', NEW.at, 'publish.authorized', 'goal', NEW.subject_id, '{"record":null}');
+      END
+    `);
+    await assert.rejects(
+      store.discardGoal(
+        id,
+        null,
+        async () => assert.fail("unexpected ref deletion"),
+        "cli",
+        withoutPr,
+      ),
+      { code: "stale-confirmation" },
+    );
+    assert.equal(store.getGoal(id)?.status, "active");
+  } finally {
+    db.close();
+  }
+});
+
+test("discard without a PR refuses queued or running work and pending integrations", async () => {
+  const id = goalId();
+  const registered = store.proposeTask({ ...task, goalId: id }, operator);
+  assert.equal(registered.status, "registered");
+  const { taskId } = registered;
+  const discard = () =>
+    store.discardGoal(
+      id,
+      null,
+      async () => assert.fail("unexpected ref deletion"),
+      "cli",
+      withoutPr,
+    );
+  const execution = store.createExecution({
+    actor: "Planner",
+    mode: "plan",
+    requestedBy: host,
+    goalId: id,
+  });
+  await assert.rejects(discard(), { code: "goal-busy" });
+  store.startExecution(execution.id);
+  await assert.rejects(discard(), { code: "goal-busy" });
+  store.finishExecution(execution.id, "cancelled");
+  const db = new Database(filename);
+  try {
+    for (const status of [
+      "running",
+      "awaiting-integration",
+      "awaiting-host-check",
+      "registered",
+    ]) {
+      db.query("UPDATE tasks SET status = ? WHERE id = ? RETURNING id").get(
+        status,
+        taskId,
+      );
+      if (status !== "registered")
+        await assert.rejects(discard(), { code: "goal-busy" });
+    }
+    db.query(
+      `
+      INSERT INTO proposals (id, kind, content_json, digest, source_json, status, created_at)
+      VALUES ('pending-integration', 'integration', json_object('goalId', ?, 'taskId', ?), '', '{}', 'pending', '')
+      RETURNING id
+    `,
+    ).get(id, taskId);
+    await assert.rejects(discard(), { code: "goal-busy" });
+  } finally {
+    db.close();
+  }
+  const decomposing = goalId();
+  assert.ok(store.enqueueGoalDecomposition(decomposing));
+  assert.throws(() => store.assertGoalDiscardable(decomposing, withoutPr), {
+    code: "goal-busy",
+  });
 });
 
 test("discard cancels a queued host decomposition with the Goal", async () => {
