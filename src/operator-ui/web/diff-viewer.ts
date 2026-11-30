@@ -1,6 +1,7 @@
 import type { WorkplaceChannel } from "./channel.ts";
 import { group, textElement } from "./dom.ts";
 import type {
+  Methods,
   Proposal,
   ProposalFileContent,
   ProposalFileDiff,
@@ -12,7 +13,7 @@ type DiffProposal =
   | (Pick<
       Extract<Proposal, { kind: "host-check" }>,
       "kind" | "id" | "digest"
-    > & { diff: Pick<ProposalFiles, "base" | "candidate"> });
+    > & { diff: { base: string; candidate: string; digest: string } });
 type FileEntry = ProposalFiles["files"][number];
 type FileView = "proposal.fileDiff" | "proposal.fileContent";
 type DiffLine = {
@@ -21,7 +22,16 @@ type DiffLine = {
   old: number | undefined;
   current: number | undefined;
 };
-type Hunk = { header: string; lines: (DiffLine | string)[] };
+type Hunk = {
+  header: string;
+  oldStart: number;
+  oldEnd: number;
+  newStart: number;
+  newEnd: number;
+  lines: (DiffLine | string)[];
+};
+type Gap = { start: number; end?: number; offset: number };
+type ReadContext = () => Promise<ProposalFileContent | undefined>;
 
 const statusLabels = {
   added: "追加",
@@ -30,7 +40,9 @@ const statusLabels = {
   "type-changed": "種類の変更",
 };
 const mismatch = "承認対象と一致しないため表示しません。";
-const withheld = "認証情報に見える内容を含むため表示しません。";
+const unviewable =
+  "この内容は UI では確認できません。CLI の git diff で確認してください。";
+const missingContext = "変更のない行を表示できません。";
 const truncated =
   "表示を省略しました。承認は表示されていない部分にも及びます。";
 
@@ -63,6 +75,17 @@ function commitRange({
   );
 }
 
+function modeChips(file: Pick<FileEntry, "oldMode" | "newMode">) {
+  const { oldMode, newMode } = file;
+  if (oldMode === "000000" && newMode === "100755")
+    return [textElement("span", "実行可能", "chip")];
+  if (oldMode !== "000000" && newMode !== "000000" && oldMode !== newMode)
+    return [
+      textElement("span", `モード ${oldMode} → ${newMode}`, "chip caution"),
+    ];
+  return [];
+}
+
 function fileRow(file: FileEntry, select: () => void) {
   const path = typeof file.path === "string" ? file.path : undefined;
   const row = button("", "diff-viewer-file", select);
@@ -80,8 +103,8 @@ function fileRow(file: FileEntry, select: () => void) {
       textElement(
         "span",
         file.renamedFrom
-          ? `名前変更 ${file.renamedFrom} →`
-          : `名前変更 → ${file.renamedTo}`,
+          ? `${file.renamedFrom} から名前変更`
+          : `${file.renamedTo} へ名前変更`,
         "meta diff-viewer-path",
       ),
     );
@@ -96,6 +119,10 @@ function fileRow(file: FileEntry, select: () => void) {
         : []),
       ...(file.humanReview
         ? [textElement("span", "要確認", "chip caution")]
+        : []),
+      ...modeChips(file),
+      ...(file.symlink
+        ? [textElement("span", "シンボリックリンク", "chip")]
         : []),
       file.binary
         ? textElement("span", "バイナリ", "meta")
@@ -120,14 +147,23 @@ function parseHunks(patch: string) {
   let old = 0;
   let current = 0;
   for (const line of patch.split("\n")) {
-    const header = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(?: .*)?$/.exec(
+    const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$/.exec(
       line,
     );
     if (header) {
-      hunk = { header: line, lines: [] };
+      const oldCount = Number(header[2] ?? 1);
+      const newCount = Number(header[4] ?? 1);
+      old = Number(header[1]) + Number(oldCount === 0);
+      current = Number(header[3]) + Number(newCount === 0);
+      hunk = {
+        header: line,
+        oldStart: old,
+        oldEnd: old + oldCount,
+        newStart: current,
+        newEnd: current + newCount,
+        lines: [],
+      };
       hunks.push(hunk);
-      old = Number(header[1]);
-      current = Number(header[2]);
       continue;
     }
     if (!hunk) continue;
@@ -177,45 +213,110 @@ function diffLine(line: DiffLine | string) {
   );
 }
 
-function appendContext(grid: HTMLElement, lines: DiffLine[]) {
-  if (lines.length <= 8) {
-    grid.append(...lines.map(diffLine));
-    return;
-  }
-  const reveal = textElement("div", "", "diff-viewer-reveal");
-  const expand = button(`${lines.length - 6} 行を表示`, "btn quiet", () => {
-    const first = diffLine(lines[3]!);
-    reveal.className = "";
-    reveal.replaceChildren(first);
-    for (let index = 4; index < lines.length - 3; index++)
-      reveal.append(diffLine(lines[index]!));
-    first.tabIndex = -1;
-    first.focus({ preventScroll: true });
-  });
-  reveal.append(expand);
-  grid.append(
-    ...lines.slice(0, 3).map(diffLine),
-    reveal,
-    ...lines.slice(-3).map(diffLine),
-  );
+function contentLines(content: string) {
+  const lines = content.split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  return lines;
 }
 
-function unifiedDiff(patch: string) {
+function gapRow(
+  gap: Gap,
+  read: ReadContext,
+  announce: (message: string) => void,
+) {
+  const reveal = textElement("div", "", "diff-viewer-reveal");
+  const expand = button(
+    gap.end === undefined ? "残りを表示" : `${gap.end - gap.start} 行を表示`,
+    "btn quiet",
+    () => void show(),
+  );
+  reveal.append(expand);
+
+  async function show() {
+    expand.disabled = true;
+    const result = await read();
+    if (!result) {
+      expand.disabled = false;
+      return;
+    }
+    const lines =
+      typeof result.content === "string" ? contentLines(result.content) : [];
+    const end = gap.end ?? lines.length + 1;
+    const missing =
+      result.masked ||
+      typeof result.content !== "string" ||
+      end > lines.length + 1 ||
+      (gap.end === undefined && result.truncated);
+    const numbers = (offset: number) =>
+      Array.from(
+        { length: end - gap.start },
+        (_, index) => gap.start + offset + index,
+      ).join("\n");
+    const replacement = missing
+      ? meta(missingContext)
+      : group(
+          "div",
+          "diff-viewer-line",
+          textElement("span", numbers(gap.offset), "diff-viewer-number"),
+          textElement("span", numbers(0), "diff-viewer-number"),
+          textElement("span", ""),
+          textElement("code", lines.slice(gap.start - 1, end - 1).join("\n")),
+        );
+    reveal.className = "";
+    reveal.replaceChildren(replacement);
+    replacement.tabIndex = -1;
+    replacement.focus({ preventScroll: true });
+    if (missing) announce([missingContext, ...fileNotices(result)].join("\n"));
+  }
+
+  return reveal;
+}
+
+function unifiedDiff(
+  patch: string,
+  context:
+    | {
+        read: ReadContext;
+        announce: (message: string) => void;
+        probe: ReadContext;
+      }
+    | undefined,
+  complete: boolean,
+) {
   const { scroll, grid } = codeBlock("差分");
   const hunks = parseHunks(patch);
-  for (const { header, lines } of hunks) {
-    grid.append(textElement("div", header, "diff-viewer-hunk"));
-    let context: DiffLine[] = [];
-    for (const line of lines) {
-      if (typeof line !== "string" && line.sign === " ") {
-        context.push(line);
-      } else {
-        appendContext(grid, context);
-        context = [];
-        grid.append(diffLine(line));
-      }
-    }
-    appendContext(grid, context);
+  let old = 1;
+  let current = 1;
+  for (const hunk of hunks) {
+    if (
+      context &&
+      hunk.newStart > current &&
+      hunk.oldStart - old === hunk.newStart - current
+    )
+      grid.append(
+        gapRow(
+          { start: current, end: hunk.newStart, offset: old - current },
+          context.read,
+          context.announce,
+        ),
+      );
+    grid.append(textElement("div", hunk.header, "diff-viewer-hunk"));
+    for (const line of hunk.lines) grid.append(diffLine(line));
+    old = hunk.oldEnd;
+    current = hunk.newEnd;
+  }
+  if (context && complete && hunks.length) {
+    // The last hunk gives the starting line, while the candidate supplies EOF.
+    const offset = old - current;
+    void context.probe().then((result) => {
+      if (
+        typeof result?.content === "string" &&
+        contentLines(result.content).length >= current
+      )
+        grid.append(
+          gapRow({ start: current, offset }, context.read, context.announce),
+        );
+    });
   }
   return hunks.length ? scroll : meta("表示できる行の差分はありません。");
 }
@@ -224,8 +325,7 @@ function fullFile(content: string, changedLines: number[], clipped: boolean) {
   if (!content)
     return meta(clipped ? "表示できる行はありません。" : "空のファイル");
   const { scroll, grid } = codeBlock("ファイル全体");
-  const lines = content.split("\n");
-  if (lines.at(-1) === "") lines.pop();
+  const lines = contentLines(content);
   const changed = new Set(changedLines);
   // Keep consecutive lines with the same highlight in one DOM block.
   let start = 0;
@@ -264,9 +364,6 @@ function symlinkTargets(
     textElement("code", value ?? "—");
   return [
     meta("シンボリックリンク"),
-    ...(typeof previous === "object" || typeof next === "object"
-      ? [meta(withheld)]
-      : []),
     ...(typeof previous === "string" || typeof next === "string"
       ? [
           group(
@@ -281,55 +378,76 @@ function symlinkTargets(
   ];
 }
 
+function fileNotices(result: ProposalFileDiff | ProposalFileContent) {
+  const isDiff = "patch" in result;
+  return [
+    ...(result.truncated ? [truncated] : []),
+    ...(result.masked ? ["認証情報に見える部分を伏せました。"] : []),
+    ...(result.crlf ? ["改行コード CRLF"] : []),
+    ...(result.invalidUtf8
+      ? ["UTF-8 として読めないバイトを置き換えました。"]
+      : []),
+    ...(!isDiff && result.tooLarge ? ["大きすぎるため表示しません。"] : []),
+    ...((
+      isDiff
+        ? typeof result.patch === "object" ||
+          typeof result.oldTarget === "object" ||
+          typeof result.newTarget === "object"
+        : typeof result.content === "object" && result.content !== null
+    )
+      ? [unviewable]
+      : []),
+  ];
+}
+
 function renderFile(
   result: ProposalFileDiff | ProposalFileContent,
   entry: FileEntry,
+  context: NonNullable<Parameters<typeof unifiedDiff>[1]>,
 ) {
   const isDiff = "patch" in result;
-  const notices = [
-    ...(result.truncated ? [meta(truncated)] : []),
-    ...(result.masked ? [meta("認証情報に見える部分を伏せました。")] : []),
-  ];
+  const chips = modeChips(result);
+  const metadata = chips.length
+    ? [group("div", "diff-viewer-file-meta", ...chips)]
+    : [];
   if (!isDiff && result.status === "deleted")
-    return [meta("削除されたファイル"), ...notices];
+    return [...metadata, meta("削除されたファイル")];
   if (result.binary) {
-    return [
+    metadata.push(
       binarySizes(
         isDiff ? result.oldSize : entry.oldSize,
         isDiff ? result.newSize : result.size,
       ),
-      ...notices,
-    ];
+    );
+    if (!isDiff) return metadata;
+    metadata.push(
+      meta("テキストとして扱えないファイルです。差分をそのまま表示します。"),
+    );
   }
-  const value = isDiff ? result.patch : result.content;
   if (isDiff && result.symlink) {
-    const targets = symlinkTargets(result.oldTarget, result.newTarget);
+    return [...metadata, ...symlinkTargets(result.oldTarget, result.newTarget)];
+  }
+  if (isDiff) {
+    if (typeof result.patch !== "string") return metadata;
     return [
-      ...targets,
-      ...notices,
-      ...(typeof value === "object" &&
-      typeof result.oldTarget !== "object" &&
-      typeof result.newTarget !== "object"
-        ? [meta(withheld)]
-        : []),
+      ...metadata,
+      unifiedDiff(
+        result.patch,
+        result.status === "deleted" || result.binary ? undefined : context,
+        result.status !== "added" && !result.truncated,
+      ),
     ];
   }
-  return [
-    ...notices,
-    ...(result.symlink ? [meta("シンボリックリンク")] : []),
-    typeof value !== "string"
-      ? meta(withheld)
-      : isDiff
-        ? unifiedDiff(value)
-        : fullFile(value, result.changedLines, result.truncated),
-  ];
+  if (result.symlink) metadata.push(meta("シンボリックリンク"));
+  if (typeof result.content === "string")
+    metadata.push(
+      fullFile(result.content, result.changedLines, result.truncated),
+    );
+  return metadata;
 }
 
-function applyError(container: HTMLElement, error: unknown) {
-  container.replaceChildren(
-    textElement("p", "読み込めませんでした"),
-    meta(error instanceof Error ? error.message : "read-failed"),
-  );
+function errorMessage(error: unknown) {
+  return `読み込めませんでした\n${error instanceof Error ? error.message : "read-failed"}`;
 }
 
 export function diffViewer(
@@ -340,7 +458,9 @@ export function diffViewer(
   if (proposal.kind === "host-check") header.append(commitRange(proposal.diff));
   const list = textElement("div", "", "diff-viewer-files");
   const body = textElement("div", "", "diff-viewer-result");
-  body.setAttribute("aria-live", "polite");
+  const status = textElement("p", "", "meta diff-viewer-status");
+  status.setAttribute("role", "status");
+  status.setAttribute("aria-live", "polite");
   const tabs = group(
     "div",
     "diff-viewer-tabs",
@@ -360,7 +480,7 @@ export function diffViewer(
       "div",
       "diff-viewer-layout",
       list,
-      group("div", "diff-viewer-detail", tabs, body),
+      group("div", "diff-viewer-detail", tabs, status, body),
     ),
   );
   let binding: ProposalFiles | undefined;
@@ -368,10 +488,9 @@ export function diffViewer(
   let selected:
     { entry: FileEntry; path: string; row: HTMLButtonElement } | undefined;
   let generation = 0;
-  const requests: Record<
-    FileView,
-    Map<string, Promise<ProposalFileDiff | ProposalFileContent>>
-  > = {
+  const requests: {
+    [View in FileView]: Map<string, Promise<Methods[View]["result"]>>;
+  } = {
     "proposal.fileDiff": new Map(),
     "proposal.fileContent": new Map(),
   };
@@ -380,14 +499,42 @@ export function diffViewer(
     response: ProposalFiles | ProposalFileDiff | ProposalFileContent,
   ) {
     const commits = proposal.kind === "host-check" ? proposal.diff : binding;
+    const diffDigest =
+      proposal.kind === "host-check"
+        ? proposal.diff.digest
+        : binding?.diffDigest;
     return (
       response.id === proposal.id &&
       response.digest === proposal.digest &&
       (!commits ||
         (response.base === commits.base &&
           response.candidate === commits.candidate)) &&
-      (!binding || response.diffDigest === binding.diffDigest)
+      (diffDigest === undefined || response.diffDigest === diffDigest)
     );
+  }
+
+  async function readFile<V extends FileView>(view: V, path: string) {
+    const cache: Map<string, Promise<Methods[V]["result"]>> = requests[view];
+    let pending = cache.get(path);
+    try {
+      if (!pending) {
+        pending = channel.request(view, { id: proposal.id, path });
+        cache.set(path, pending);
+      }
+      const result = await pending;
+      if (!matches(result) || result.path !== path) throw new Error(mismatch);
+      return result;
+    } catch (error) {
+      if (cache.get(path) === pending) cache.delete(path);
+      throw error;
+    }
+  }
+
+  function announceError(error: unknown) {
+    status.textContent =
+      error instanceof Error && error.message === mismatch
+        ? mismatch
+        : errorMessage(error);
   }
 
   async function show(view: FileView) {
@@ -403,43 +550,87 @@ export function diffViewer(
       "aria-pressed",
       String(view === "proposal.fileContent"),
     );
-    body.replaceChildren(meta("読み込み中"));
-    const cache = requests[view];
-    let pending = cache.get(path);
-    try {
-      if (!pending) {
-        pending = channel.request(view, { id: proposal.id, path });
-        cache.set(path, pending);
-      }
-      const result = await pending;
-      if (!matches(result) || result.path !== path) {
-        if (cache.get(path) === pending) cache.delete(path);
-        if (version === generation) body.replaceChildren(meta(mismatch));
-        return;
-      }
+    let pending = 0;
+    function updateBusy(delta: number) {
+      pending += delta;
       if (version === generation)
-        body.replaceChildren(...renderFile(result, entry));
+        body.setAttribute("aria-busy", String(pending > 0));
+    }
+    body.replaceChildren();
+    updateBusy(1);
+    status.textContent = "読み込み中";
+    try {
+      const result = await readFile(view, path);
+      if (version !== generation) return;
+      const notices = fileNotices(result).join("\n");
+      status.textContent = notices;
+      const context = {
+        probe: async () => {
+          updateBusy(1);
+          try {
+            const content = await readFile("proposal.fileContent", path);
+            return version === generation ? content : undefined;
+          } catch {
+            // A context or full-file action can retry a failed background read.
+            return undefined;
+          } finally {
+            updateBusy(-1);
+          }
+        },
+        read: async () => {
+          updateBusy(1);
+          status.textContent = "読み込み中";
+          try {
+            const content = await readFile("proposal.fileContent", path);
+            if (version !== generation) return;
+            status.textContent = [
+              ...new Set([...fileNotices(result), ...fileNotices(content)]),
+            ].join("\n");
+            return content;
+          } catch (error) {
+            if (version === generation) announceError(error);
+            return undefined;
+          } finally {
+            updateBusy(-1);
+          }
+        },
+        announce: (message: string) => {
+          if (version === generation)
+            status.textContent = [notices, message].filter(Boolean).join("\n");
+        },
+      };
+      body.replaceChildren(...renderFile(result, entry, context));
     } catch (error) {
-      if (cache.get(path) === pending) cache.delete(path);
-      if (version === generation) applyError(body, error);
+      if (version === generation) announceError(error);
+    } finally {
+      updateBusy(-1);
     }
   }
 
   viewer.addEventListener("toggle", async () => {
     if (!viewer.open || binding || loading) return;
     loading = true;
-    list.replaceChildren(meta("読み込み中"));
+    status.textContent = "読み込み中";
     try {
       const result = await channel.request("proposal.files", {
         id: proposal.id,
       });
       if (!matches(result) || result.kind !== proposal.kind) {
-        list.replaceChildren(meta(mismatch));
+        status.textContent = mismatch;
         return;
       }
       binding = result;
       if (proposal.kind === "integration") header.append(commitRange(result));
       list.replaceChildren();
+      status.textContent = "";
+      const unavailable = result.files.filter((file) => file.withheld).length;
+      if (unavailable)
+        list.append(
+          meta(
+            `UI で表示できないファイルが ${unavailable} 件あります。承認はこれらにも及びます。`,
+          ),
+          meta(unviewable),
+        );
       for (const entry of result.files) {
         const path = entry.path;
         const row = fileRow(entry, () => {
@@ -448,6 +639,8 @@ export function diffViewer(
           selected = { entry, path, row };
           row.setAttribute("aria-pressed", "true");
           void show("proposal.fileDiff");
+          if (globalThis.matchMedia?.("(width < 720px)").matches)
+            body.scrollIntoView?.({ block: "nearest" });
         });
         list.append(row);
       }
@@ -460,7 +653,7 @@ export function diffViewer(
       else if (!result.files.length)
         list.append(meta("変更ファイルはありません。"));
     } catch (error) {
-      applyError(list, error);
+      announceError(error);
     } finally {
       loading = false;
     }

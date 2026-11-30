@@ -4580,7 +4580,7 @@ function hostCheckDecision(
               ),
               textElement(
                 "p",
-                "全体は CLI の git diff でも確認できます。",
+                "変更全体は CLI の git diff でも確認できます。",
                 "meta",
               ),
             ]

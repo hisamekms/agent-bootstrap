@@ -1170,6 +1170,8 @@ export function createPreviewMethods(
       file: {
         path,
         status: "modified" as const,
+        oldMode: "100644",
+        newMode: "100644",
         binary: false,
         symlink: false,
       },

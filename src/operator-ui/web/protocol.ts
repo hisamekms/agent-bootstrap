@@ -455,7 +455,21 @@ function count(value: unknown, min = 0, max = Number.MAX_SAFE_INTEGER) {
 }
 
 const proposalBindingKeys = ["id", "digest", "diffDigest", "base", "candidate"];
-const proposalFileKeys = ["path", "status", "binary", "symlink"];
+const proposalFileKeys = [
+  "path",
+  "status",
+  "binary",
+  "symlink",
+  "oldMode",
+  "newMode",
+];
+const proposalTextFlags = ["crlf", "invalidUtf8"];
+
+function validProposalTextFlags(value: Record<string, unknown>) {
+  return proposalTextFlags.every(
+    (flag) => value[flag] === undefined || value[flag] === true,
+  );
+}
 const proposalFileMetadataKeys = [
   "renamedFrom",
   "renamedTo",
@@ -487,7 +501,9 @@ function validProposalFile(value: Record<string, unknown>) {
   return (
     choice(value.status, ["added", "deleted", "modified", "type-changed"]) &&
     typeof value.binary === "boolean" &&
-    typeof value.symlink === "boolean"
+    typeof value.symlink === "boolean" &&
+    choice(value.oldMode, ["000000", "100644", "100755", "120000"]) &&
+    choice(value.newMode, ["000000", "100644", "100755", "120000"])
   );
 }
 
@@ -513,6 +529,7 @@ function validProposalFileText(value: unknown) {
     withheld(value) ||
     (typeof value === "string" &&
       value.isWellFormed() &&
+      !/\p{Default_Ignorable_Code_Point}/u.test(value) &&
       plainText(value.replace(/[\t\n]/g, "")))
   );
 }
@@ -537,6 +554,7 @@ export function isProposalFiles(value: unknown): value is ProposalFiles {
           "outOfScope",
           "humanReview",
           "withheld",
+          "escapedPath",
         ]) &&
         validProposalFile(file) &&
         validProposalFileMetadata(file) &&
@@ -547,11 +565,15 @@ export function isProposalFiles(value: unknown): value is ProposalFiles {
           : count(file.added) && count(file.removed)) &&
         (file.withheld === true
           ? withheld(file.path) &&
+            file.escapedPath === undefined &&
             file.renamedFrom === undefined &&
             file.renamedTo === undefined &&
             file.oldSize === undefined &&
             file.newSize === undefined
-          : file.withheld === undefined && validProposalPath(file.path)),
+          : file.withheld === undefined &&
+            validProposalPath(file.path) &&
+            (file.escapedPath === undefined ||
+              (file.escapedPath === true && /\\u[0-9a-f]{4}/.test(file.path)))),
     )
   );
 }
@@ -562,6 +584,7 @@ export function isProposalFileDiff(value: unknown): value is ProposalFileDiff {
     keys(value, [
       ...proposalBindingKeys,
       ...proposalFileKeys,
+      ...proposalTextFlags,
       ...proposalFileMetadataKeys,
       "oldTarget",
       "newTarget",
@@ -582,9 +605,8 @@ export function isProposalFileDiff(value: unknown): value is ProposalFileDiff {
       (value.symlink === true &&
         value.status !== "deleted" &&
         validProposalFileText(value.newTarget))) &&
-    (value.binary
-      ? value.patch === null
-      : validProposalFileText(value.patch)) &&
+    validProposalFileText(value.patch) &&
+    validProposalTextFlags(value) &&
     count(value.patchBytes) &&
     typeof value.truncated === "boolean" &&
     typeof value.masked === "boolean"
@@ -599,6 +621,8 @@ export function isProposalFileContent(
     keys(value, [
       ...proposalBindingKeys,
       ...proposalFileKeys,
+      ...proposalTextFlags,
+      "tooLarge",
       "size",
       "content",
       "truncated",
@@ -609,6 +633,11 @@ export function isProposalFileContent(
     validProposalFile(value) &&
     validProposalPath(value.path) &&
     count(value.size) &&
+    validProposalTextFlags(value) &&
+    (value.tooLarge === undefined ||
+      (value.tooLarge === true &&
+        withheld(value.content) &&
+        count(value.size, 8 * 1024 * 1024 + 1))) &&
     typeof value.truncated === "boolean" &&
     typeof value.masked === "boolean" &&
     Array.isArray(value.changedLines) &&

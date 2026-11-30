@@ -3769,7 +3769,10 @@ test("an open host-check detail disables answers when a revision replaces the pr
   const detail = elements.get("host-check-detail")!;
   assert.match(detail.visibleText, /\+ 12 件/);
   assert.match(detail.visibleText, /承認は表示されていない変更にも及びます/);
-  assert.match(detail.visibleText, /全体は CLI の git diff でも確認できます。/);
+  assert.match(
+    detail.visibleText,
+    /変更全体は CLI の git diff でも確認できます。/,
+  );
   for (const key of ["host-check:exposure", "host-check:paths"]) {
     const box = findAction(key, detail)!;
     box.checked = true;

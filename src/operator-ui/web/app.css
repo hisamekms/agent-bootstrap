@@ -2178,6 +2178,12 @@ code.diff-viewer-path,
 .diff-viewer-removed .diff-viewer-sign {
   color: var(--diff-removed);
 }
+.diff-viewer-status {
+  white-space: pre-line;
+}
+.diff-viewer-status:empty {
+  margin: 0;
+}
 .diff-viewer-result {
   overflow-wrap: anywhere;
 }
@@ -2193,18 +2199,25 @@ code.diff-viewer-path,
   overflow-wrap: normal;
   tab-size: 4;
 }
+.diff-viewer-code,
+.diff-viewer-code code,
+.diff-viewer-path,
+.diff-viewer-target code {
+  direction: ltr;
+  unicode-bidi: isolate;
+}
 .diff-viewer-code code {
   font: inherit;
 }
 .diff-viewer-line,
 .diff-viewer-full {
   display: grid;
-  grid-template-columns: 8ch 8ch 1ch 1fr;
+  grid-template-columns: 6ch 6ch 1ch 1fr;
   column-gap: 8px;
   padding-inline: 8px;
 }
 .diff-viewer-full {
-  grid-template-columns: 8ch 1fr;
+  grid-template-columns: 6ch 1fr;
 }
 .diff-viewer-number {
   color: var(--text-2);
@@ -2228,7 +2241,7 @@ code.diff-viewer-path,
   outline: 2px solid var(--action);
   outline-offset: -2px;
 }
-@media (max-width: 720px) {
+@media (width < 720px) {
   .diff-viewer-layout {
     grid-template-columns: minmax(0, 1fr);
   }

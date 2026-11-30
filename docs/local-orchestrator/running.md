@@ -212,9 +212,11 @@ on-behalf answers.
 For integration approval, open **ファイルと差分** below the evidence. The
 file list puts paths marked **範囲外** or **要確認** first. Select a file
 to read its unified diff, or open **ファイル全体** for the candidate file
-with changed lines highlighted. The viewer identifies omitted files and
-truncated, masked, or withheld content. Approval covers the entire pinned
-change. If the view is truncated, use GitHub or
+with changed lines highlighted. The viewer flags mode changes, executable
+additions, symlinks, and CRLF line endings. For binary files, it shows byte
+sizes and the pinned diff rendered as text. The viewer reports omitted files
+and truncated, masked, or withheld content. Approval covers the entire pinned
+change, including files the UI cannot display. When prompted, use
 `git diff <base> <candidate>` with the commits shown in the viewer header.
 
 Approving a Goal automatically schedules the Planner to decompose it into
@@ -529,10 +531,11 @@ requests. Rejection remains available.
 Open **ファイルと差分** to review the pinned changes. The list puts files
 marked **範囲外** or **要確認** first. Select a file for its unified diff,
 or open **ファイル全体** to read the candidate with changed lines highlighted.
-Workplace reports omitted files and paths and flags truncated, masked, or
-withheld content. Approval covers the entire pinned change. If a view is
-truncated, use GitHub or `git diff <base> <candidate>` with the displayed
-commits to review the full diff. If the protected path list was truncated,
+Workplace flags mode changes, executable additions, symlinks, and CRLF line
+endings. Binary previews show byte sizes and the pinned diff rendered as text.
+Approval covers the entire pinned change, including omitted files and content
+the UI cannot display. When prompted, use `git diff <base> <candidate>` with
+the displayed commits. If the protected path list was truncated,
 approve integration separately after the checks pass.
 
 Task detail shows the masked output tail and per-check result. The target's

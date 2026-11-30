@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { test, type TestContext } from "node:test";
 import { diffViewer } from "../src/operator-ui/web/diff-viewer.ts";
 import type {
@@ -92,6 +93,8 @@ const proposal = { kind: "integration" as const, ...binding };
 const markedFile = {
   path: "src/main.ts",
   status: "added" as const,
+  oldMode: "000000",
+  newMode: "100755",
   binary: false,
   symlink: false,
   outOfScope: true,
@@ -103,6 +106,8 @@ const markedFile = {
 const binaryFile = {
   path: "image.png",
   status: "modified" as const,
+  oldMode: "100644",
+  newMode: "100755",
   binary: true,
   symlink: false,
   added: null,
@@ -126,6 +131,8 @@ const patch = {
   ...binding,
   path: markedFile.path,
   status: markedFile.status,
+  oldMode: markedFile.oldMode,
+  newMode: markedFile.newMode,
   binary: false,
   symlink: false,
   patchBytes: 200,
@@ -136,6 +143,8 @@ const content: ProposalFileContent = {
   ...binding,
   path: markedFile.path,
   status: markedFile.status,
+  oldMode: markedFile.oldMode,
+  newMode: markedFile.newMode,
   binary: false,
   symlink: false,
   size: 20,
@@ -203,11 +212,19 @@ test("the file list opens lazily and renders marked files, counts and withheld p
   assert.equal(rows.length, 3);
   assert.match(
     rows[0]!.textContent,
-    /src\/main\.ts名前変更 src\/old\.ts →追加範囲外要確認\+2−1/,
+    /src\/main\.tssrc\/old\.ts から名前変更追加範囲外要確認実行可能\+2−1/,
   );
-  assert.match(rows[1]!.textContent, /image\.png変更バイナリ/);
+  assert.match(
+    rows[1]!.textContent,
+    /image\.png変更モード 100644 → 100755バイナリ/,
+  );
   assert.match(rows[2]!.textContent, /表示できません/);
   assert.equal(rows[2]!.disabled, true);
+  assert.match(
+    viewer.byClass("diff-viewer-files")[0]!.children[0]!.textContent,
+    /UI で表示できないファイルが 1 件あります。承認はこれらにも及びます。/,
+  );
+  assert.match(viewer.textContent, /CLI の git diff で確認してください。/);
   rows[2]!.click();
   assert.equal(calls.length, 1);
   assert.match(
@@ -226,67 +243,183 @@ test("the file list opens lazily and renders marked files, counts and withheld p
   );
 });
 
-test("unified hunks render line numbers, signs and markup as text, and reveal context in place", async (t) => {
+test("Git U3 hunks expand leading, middle and trailing context with both line numbers", async (t) => {
   const payload = "<img src=x onerror=alert(1)>";
+  const contextLine = (index: number) => `line-${index}`;
+  const first = [
+    " line-7",
+    " line-8",
+    " line-9",
+    "-old",
+    "+new",
+    "+" + payload,
+    " line-12",
+    " line-13",
+    " line-14",
+  ];
+  const second = [
+    " line-27",
+    " line-28",
+    " line-29",
+    "-old",
+    "+new",
+    " line-31",
+    " line-32",
+    " line-33",
+  ];
+  const modified = {
+    status: "modified",
+    oldMode: "100644",
+    newMode: "100644",
+  } as const;
   const diff: ProposalFileDiff = {
     ...patch,
+    ...modified,
     patch: [
-      "@@ -10,3 +10,4 @@ context",
-      " context",
-      "-old",
-      "+new",
-      "+" + payload,
-      " tail",
-      "\\ No newline at end of file",
-      "@@ -30,9 +31,9 @@",
-      ...Array.from({ length: 9 }, (_, index) => ` context-${index + 1}`),
+      "@@ -7,7 +7,8 @@",
+      ...first,
+      "@@ -26,7 +27,7 @@",
+      ...second,
       "",
     ].join("\n"),
   };
+  const candidate = Array.from({ length: 36 }, (_, index) =>
+    contextLine(index + 1),
+  );
+  candidate.splice(9, 2, "new", payload);
+  candidate[29] = "new";
+  const entire = {
+    ...content,
+    ...modified,
+    content: candidate.join("\n") + "\n",
+    truncated: false,
+  };
+  let resolveContent!: (result: ProposalFileContent) => void;
+  const pending = new Promise<ProposalFileContent>((resolve) => {
+    resolveContent = resolve;
+  });
   const { viewer, calls } = setup(t, (method) =>
-    method === "proposal.files" ? files : diff,
+    method === "proposal.files"
+      ? files
+      : method === "proposal.fileDiff"
+        ? diff
+        : pending,
   );
   viewer.openViewer();
   await settle();
   viewer.byClass("diff-viewer-file")[0]!.click();
-  assert.match(
-    viewer.byClass("diff-viewer-result")[0]!.textContent,
-    /読み込み中/,
-  );
+  const body = viewer.byClass("diff-viewer-result")[0]!;
+  const status = viewer.byClass("diff-viewer-status")[0]!;
+  assert.equal(body.attributes.get("aria-live"), undefined);
+  assert.equal(body.attributes.get("aria-busy"), "true");
+  assert.equal(status.attributes.get("role"), "status");
+  assert.equal(status.attributes.get("aria-live"), "polite");
+  assert.equal(status.textContent, "読み込み中");
   await settle();
-
-  assert.deepEqual(calls[1], [
-    "proposal.fileDiff",
-    { id: binding.id, path: markedFile.path },
+  const rows = () =>
+    body
+      .byClass("diff-viewer-line")
+      .map((row) => row.children.map((cell) => cell.textContent));
+  assert.deepEqual(rows().slice(2, 6), [
+    ["9", "9", " ", "line-9"],
+    ["10", "", "-", "old"],
+    ["", "10", "+", "new"],
+    ["", "11", "+", payload],
+  ]);
+  assert.equal(viewer.findAll(({ tag }) => tag === "img").length, 0);
+  assert.doesNotMatch(body.textContent, /line-15/);
+  assert.doesNotMatch(body.textContent, /残りを表示/);
+  viewer.button("6 行を表示").click();
+  viewer.button("12 行を表示").click();
+  assert.equal(body.attributes.get("aria-busy"), "true");
+  resolveContent(entire);
+  await settle();
+  viewer.button("残りを表示").click();
+  await settle();
+  assert.equal(body.attributes.get("aria-busy"), "false");
+  assert.deepEqual(rows()[0], [
+    "1\n2\n3\n4\n5\n6",
+    "1\n2\n3\n4\n5\n6",
+    "",
+    candidate.slice(0, 6).join("\n"),
   ]);
   assert.deepEqual(
-    viewer.byClass("diff-viewer-hunk").map((node) => node.textContent),
-    ["@@ -10,3 +10,4 @@ context", "@@ -30,9 +31,9 @@"],
-  );
-  const lines = viewer.byClass("diff-viewer-line");
-  assert.deepEqual(
-    lines
-      .slice(0, 5)
-      .map((row) => row.children.map((cell) => cell.textContent)),
+    rows().find((cells) => cells[1]?.startsWith("15\n")),
     [
-      ["10", "10", " ", "context"],
-      ["11", "", "-", "old"],
-      ["", "11", "+", "new"],
-      ["", "12", "+", payload],
-      ["12", "13", " ", "tail"],
+      "14\n15\n16\n17\n18\n19\n20\n21\n22\n23\n24\n25",
+      "15\n16\n17\n18\n19\n20\n21\n22\n23\n24\n25\n26",
+      "",
+      candidate.slice(14, 26).join("\n"),
     ],
   );
-  assert.deepEqual(viewer.byClass("diff-viewer-added"), [lines[2], lines[3]]);
-  assert.deepEqual(viewer.byClass("diff-viewer-removed"), [lines[1]]);
-  assert.equal(
-    viewer.byClass("diff-viewer-line-meta")[0]?.textContent,
-    "\\ No newline at end of file",
+  assert.deepEqual(rows().at(-1), [
+    "33\n34\n35",
+    "34\n35\n36",
+    "",
+    candidate.slice(33).join("\n"),
+  ]);
+  viewer.button("ファイル全体").click();
+  await settle();
+  assert.deepEqual(
+    calls.map(([method]) => method),
+    ["proposal.files", "proposal.fileDiff", "proposal.fileContent"],
   );
-  assert.equal(viewer.findAll(({ tag }) => tag === "img").length, 0);
-  assert.doesNotMatch(viewer.textContent, /context-4/);
-  viewer.button("3 行を表示").click();
-  assert.match(viewer.textContent, /context-4.*context-5.*context-6/);
-  assert.equal(calls.length, 2);
+});
+
+test("gap actions report unavailable context and deleted diffs have no gap actions", async (t) => {
+  let deleted = false;
+  const { renamedFrom: _renamedFrom, ...original } = markedFile;
+  const { viewer, calls } = setup(t, (method, path) => {
+    if (method === "proposal.files")
+      return {
+        ...files,
+        files: [
+          markedFile,
+          {
+            ...original,
+            path: "src/deleted",
+            status: "deleted",
+            oldMode: "100755",
+            newMode: "000000",
+            renamedTo: markedFile.path,
+          },
+        ],
+      };
+    if (method === "proposal.fileContent")
+      return {
+        ...content,
+        content: { withheld: true },
+        size: 9 * 1024 * 1024,
+        tooLarge: true,
+      };
+    deleted = path === "src/deleted";
+    return {
+      ...patch,
+      path: path!,
+      status: deleted ? "deleted" : "modified",
+      patch: "@@ -9,4 +9,3 @@\n first\n second\n third\n-deleted\n",
+    };
+  });
+  viewer.openViewer();
+  await settle();
+  const [first, second] = viewer.byClass("diff-viewer-file");
+  assert.match(second!.textContent, /src\/main\.ts へ名前変更/);
+  first!.click();
+  await settle();
+  viewer.button("8 行を表示").click();
+  await settle();
+  const status = viewer.byClass("diff-viewer-status")[0]!;
+  assert.match(status.textContent, /変更のない行を表示できません。/);
+  assert.match(status.textContent, /大きすぎるため表示しません。/);
+  assert.match(status.textContent, /CLI の git diff で確認してください。/);
+  second!.click();
+  await settle();
+  assert.equal(deleted, true);
+  assert.equal(viewer.byClass("diff-viewer-reveal").length, 0);
+  assert.equal(
+    calls.filter(([method]) => method === "proposal.fileContent").length,
+    1,
+  );
 });
 
 test("file tabs cache verified replies and show truncation, masking and withholding notes", async (t) => {
@@ -295,6 +428,8 @@ test("file tabs cache verified replies and show truncation, masking and withhold
     patch: { withheld: true },
     masked: true,
     truncated: true,
+    crlf: true,
+    invalidUtf8: true,
   };
   const { viewer, calls } = setup(t, (method) =>
     method === "proposal.files"
@@ -308,14 +443,20 @@ test("file tabs cache verified replies and show truncation, masking and withhold
   viewer.byClass("diff-viewer-file")[0]!.click();
   await settle();
   const result = viewer.byClass("diff-viewer-result")[0]!;
+  const status = viewer.byClass("diff-viewer-status")[0]!;
   assert.match(
-    result.textContent,
+    status.textContent,
     /表示を省略しました。承認は表示されていない部分にも及びます。/,
   );
-  assert.match(result.textContent, /認証情報に見える部分を伏せました。/);
+  assert.match(status.textContent, /認証情報に見える部分を伏せました。/);
+  assert.match(status.textContent, /改行コード CRLF/);
   assert.match(
-    result.textContent,
-    /認証情報に見える内容を含むため表示しません。/,
+    status.textContent,
+    /UTF-8 として読めないバイトを置き換えました。/,
+  );
+  assert.match(
+    status.textContent,
+    /この内容は UI では確認できません。CLI の git diff で確認してください。/,
   );
 
   viewer.button("ファイル全体").click();
@@ -324,7 +465,7 @@ test("file tabs cache verified replies and show truncation, masking and withhold
     "proposal.fileContent",
     { id: binding.id, path: markedFile.path },
   ]);
-  assert.match(result.textContent, /表示を省略しました。/);
+  assert.match(status.textContent, /表示を省略しました。/);
   assert.deepEqual(
     result
       .byClass("diff-viewer-full")
@@ -344,15 +485,19 @@ test("file tabs cache verified replies and show truncation, masking and withhold
 });
 
 test("the viewer rejects unbound lists, diffs and content", async (t) => {
-  const hostCheck = { kind: "host-check" as const, ...binding, diff: binding };
+  const hostCheck = {
+    kind: "host-check" as const,
+    ...binding,
+    diff: { ...binding, digest: binding.diffDigest },
+  };
   let first = true;
   const { viewer } = setup(
     t,
     (method) => {
       if (method === "proposal.files") {
-        const base = first ? "0".repeat(40) : binding.base;
+        const diffDigest = first ? "0".repeat(64) : binding.diffDigest;
         first = false;
-        return { ...files, kind: "host-check", base };
+        return { ...files, kind: "host-check", diffDigest };
       }
       if (method === "proposal.fileDiff")
         return {
@@ -393,9 +538,8 @@ test("a response for a previous selection leaves the current file visible", asyn
     if (path === markedFile.path) return earlier;
     return {
       ...patch,
-      path: binaryFile.path,
-      binary: true,
-      patch: null,
+      ...binaryFile,
+      patch: "@@ -1 +1 @@\n-\\u0000before\n+\\u0000after\n",
       oldSize: 3,
       newSize: 5,
     };
@@ -410,6 +554,12 @@ test("a response for a previous selection leaves the current file visible", asyn
   await settle();
   const result = viewer.byClass("diff-viewer-result")[0]!;
   assert.match(result.textContent, /バイナリ 3 B → 5 B/);
+  assert.match(
+    result.textContent,
+    /テキストとして扱えないファイルです。差分をそのまま表示します。/,
+  );
+  assert.match(result.textContent, /モード 100644 → 100755/);
+  assert.match(result.textContent, /\\u0000after/);
   assert.doesNotMatch(result.textContent, /previous selection/);
   assert.equal(binary!.attributes.get("aria-pressed"), "true");
 });
@@ -422,7 +572,9 @@ test("failed reads show the error code and can be retried", async (t) => {
       fail = false;
       throw new Error("disconnected");
     }
-    return { ...patch, patch: "@@ -0,0 +1 @@\n+loaded" };
+    return method === "proposal.fileContent"
+      ? { ...content, content: "loaded", truncated: false }
+      : { ...patch, patch: "@@ -0,0 +1 @@\n+loaded" };
   });
   viewer.openViewer();
   await settle();
@@ -430,12 +582,67 @@ test("failed reads show the error code and can be retried", async (t) => {
   row.click();
   await settle();
   const result = viewer.byClass("diff-viewer-result")[0]!;
-  assert.match(result.textContent, /読み込めませんでした/);
-  assert.deepEqual(
-    result.byClass("meta").map((node) => node.textContent),
-    ["disconnected"],
-  );
+  const status = viewer.byClass("diff-viewer-status")[0]!;
+  assert.equal(status.textContent, "読み込めませんでした\ndisconnected");
   row.click();
   await settle();
   assert.match(result.textContent, /loaded/);
+});
+
+test("stacked file selection scrolls the result and labels symlinks", async (t) => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "matchMedia");
+  Object.defineProperty(globalThis, "matchMedia", {
+    configurable: true,
+    value: (media: string) => {
+      assert.equal(media, "(width < 720px)");
+      return { matches: true };
+    },
+  });
+  t.after(() => {
+    if (descriptor) Object.defineProperty(globalThis, "matchMedia", descriptor);
+    else Reflect.deleteProperty(globalThis, "matchMedia");
+  });
+  const link = { ...markedFile, symlink: true, newMode: "120000" };
+  const { viewer } = setup(t, (method) =>
+    method === "proposal.files"
+      ? { ...files, files: [link] }
+      : {
+          ...patch,
+          newMode: link.newMode,
+          symlink: true,
+          patch: "",
+          newTarget: "target",
+        },
+  );
+  const body = viewer.byClass("diff-viewer-result")[0]!;
+  const scrolls: ScrollIntoViewOptions[] = [];
+  Object.assign(body, {
+    scrollIntoView: (options: ScrollIntoViewOptions) => scrolls.push(options),
+  });
+  viewer.openViewer();
+  await settle();
+  const row = viewer.byClass("diff-viewer-file")[0]!;
+  assert.match(row.textContent, /シンボリックリンク/);
+  row.click();
+  await settle();
+  assert.deepEqual(scrolls, [{ block: "nearest" }]);
+});
+
+test("diff styles isolate source direction and size both line-number layouts", async () => {
+  const css = await readFile(
+    new URL("../src/operator-ui/web/app.css", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    css,
+    /\.diff-viewer-code code,\s+\.diff-viewer-path,[^{}]*\{[^}]*direction: ltr;[^}]*unicode-bidi: isolate;/,
+  );
+  assert.match(
+    css,
+    /\.diff-viewer-line,\s+\.diff-viewer-full\s*\{[^}]*grid-template-columns: 6ch 6ch 1ch 1fr;/,
+  );
+  assert.match(
+    css,
+    /\.diff-viewer-full\s*\{[^}]*grid-template-columns: 6ch 1fr;/,
+  );
 });

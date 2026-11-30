@@ -7,7 +7,9 @@ import { createConnection } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
+import { LocalGitIntegration } from "../src/git-integration.ts";
 import { createPreviewMethods } from "../spike/operator-ui/preview-fixtures.ts";
+import { createCredentialScanner } from "../src/local-orchestrator/credential-scan.ts";
 import { goalBranch } from "../src/local-orchestrator/model.ts";
 import {
   dispatchOperatorProposalFiles,
@@ -28,7 +30,7 @@ import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
 
 type Tree = Record<
   string,
-  string | Buffer | { mode: "100755" | "120000"; text: string }
+  string | Buffer | { mode: "100755" | "120000"; text: string | Buffer }
 >;
 const host = { kind: "host" } as const;
 const budgets = { maxExecutionMs: 1000, maxRetries: 1, maxTokens: 500 };
@@ -211,6 +213,7 @@ async function proposalFixture(
   const { digest } = store.getProposal(id)!;
   return {
     id,
+    local,
     digest,
     diffDigest: pin.digest,
     base,
@@ -385,7 +388,8 @@ test("classifies binary, rename, delete, add, symlink and mode-only changes", as
   });
   assert.partialDeepStrictEqual(await fixture.diff("src/binary"), {
     binary: true,
-    patch: null,
+    patch:
+      "@@ -1 +1 @@\n-\\u0000\\u0001\n\\ No newline at end of file\n+\\u0000\\u0002\\u0003\n\\ No newline at end of file\n",
     oldSize: 2,
     newSize: 3,
   });
@@ -416,6 +420,8 @@ test("classifies binary, rename, delete, add, symlink and mode-only changes", as
   });
   assert.partialDeepStrictEqual(await fixture.diff('src/möd"e'), {
     status: "modified",
+    oldMode: "100644",
+    newMode: "100755",
     patch: "",
   });
 });
@@ -428,12 +434,20 @@ test("binds host-check previews and prioritizes protected paths", async () => {
     {
       "src/a": "after\n",
       "src/z": "protected\n",
+      "src/zz-link": { mode: "120000", text: "a" },
     },
     { protectedPaths: ["src/z"] },
   );
   const list = await fixture.files();
   assert.ok(isProposalFiles(list));
   assert.equal(list.kind, "host-check");
+  assert.partialDeepStrictEqual(list.files[1], {
+    path: "src/zz-link",
+    symlink: true,
+    humanReview: true,
+    oldMode: "000000",
+    newMode: "120000",
+  });
   assert.partialDeepStrictEqual(list.files[0], {
     path: "src/z",
     humanReview: true,
@@ -477,7 +491,7 @@ test("bounds full patch, blob preview, JSON escaping and changed line metadata",
   assert.ok(
     escaped.content.startsWith("\\u001b") && !escaped.content.includes("\x1b"),
   );
-  assert.ok(Buffer.byteLength(JSON.stringify(escaped)) < 900 * 1024);
+  assert.ok(Buffer.byteLength(JSON.stringify(escaped)) < 768 * 1024);
 });
 
 test("clips display content to the serialized reply budget", async () => {
@@ -490,7 +504,7 @@ test("clips display content to the serialized reply budget", async () => {
   assert.equal(result.size, Buffer.byteLength(raw));
   assert.equal(result.truncated, true);
   assert.ok(result.content.endsWith("\n"));
-  assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 900 * 1024);
+  assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 768 * 1024);
   assert.equal(result.changedLines.length, 500);
 });
 
@@ -533,7 +547,7 @@ test("masks credentials, withholds unmappable fields and disallows withheld path
       isProposalFileDiff(diff) &&
       isProposalFileContent(content),
   );
-  assert.partialDeepStrictEqual(list.files[1], {
+  assert.partialDeepStrictEqual(list.files[0], {
     path: { withheld: true },
     withheld: true,
   });
@@ -667,6 +681,22 @@ test("binds sections for paths that Git quotes in diff headers", async () => {
     Object.fromEntries(paths.map((path) => [path, "old\n"])),
     Object.fromEntries(paths.map((path) => [path, "new\n"])),
   );
+  const legacyDiff = fixture.local([
+    "diff",
+    "--no-renames",
+    "--text",
+    "--full-index",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    fixture.base,
+    fixture.candidate,
+  ]);
+  assert.equal(
+    createHash("sha256")
+      .update(legacyDiff + "\n")
+      .digest("hex"),
+    fixture.diffDigest,
+  );
   const files = await fixture.files();
   assert.deepEqual(
     files?.files.map(({ path }) => path).sort(),
@@ -678,4 +708,280 @@ test("binds sections for paths that Git quotes in diff headers", async () => {
     const content = await fixture.content(path);
     assert.equal(content?.content, "new\n");
   }
+});
+
+test("rename hints require equal non-empty blobs and equal modes", async () => {
+  using state = orchestratorFixture("lo-files-rename-modes-");
+  const fixture = await proposalFixture(
+    state,
+    {
+      "src/empty-old": "",
+      "src/mode-old": "same bytes\n",
+      "src/link-old": { mode: "120000", text: "a" },
+    },
+    {
+      "src/empty-new": "",
+      "src/mode-new": { mode: "100755", text: "same bytes\n" },
+      "src/link-new": "a",
+    },
+  );
+  const list = await fixture.files();
+  assert.ok(isProposalFiles(list));
+  assert.equal(list.files.length, 6);
+  for (const file of list.files) {
+    assert.equal(file.renamedFrom, undefined);
+    assert.equal(file.renamedTo, undefined);
+  }
+  assert.partialDeepStrictEqual(await fixture.content("src/mode-new"), {
+    oldMode: "000000",
+    newMode: "100755",
+  });
+});
+
+test("control paths use exactly their screened escaped selectors", async () => {
+  using state = orchestratorFixture("lo-files-control-path-");
+  const before = "src/a\u202e\u2028\u2066b";
+  const escaped = "src/a\\u202e\\u2028\\u2066b";
+  const privatePath = "src/z\u202e" + "sk-ant-" + "a".repeat(32);
+  const fixture = await proposalFixture(
+    state,
+    {},
+    {
+      [before]: "visible\n",
+      [privatePath]: "withheld\n",
+    },
+  );
+  const list = await fixture.files();
+  assert.ok(isProposalFiles(list));
+  assert.deepEqual(
+    list.files.map(({ path, escapedPath }) => [path, escapedPath]),
+    [
+      [{ withheld: true }, undefined],
+      [escaped, true],
+    ],
+  );
+  assert.equal((await fixture.diff(escaped))?.path, escaped);
+  assert.partialDeepStrictEqual(await fixture.content(escaped), {
+    path: escaped,
+    content: "visible\n",
+  });
+  for (const path of [
+    before,
+    escaped.replace("202e", "202E"),
+    privatePath,
+    privatePath.replace("\u202e", "\\u202e"),
+  ]) {
+    assert.equal(await fixture.diff(path), null);
+    assert.equal(await fixture.content(path), null);
+  }
+});
+
+test("CRLF, invalid UTF-8, and ignorable code points are reported or escaped", async () => {
+  using state = orchestratorFixture("lo-files-text-fidelity-");
+  const path = "src/a";
+  const symlink = "src/link";
+  const fixture = await proposalFixture(
+    state,
+    {
+      [path]: "old\r\n",
+    },
+    {
+      [path]: Buffer.concat([
+        Buffer.from("line\t\u115f\ufe0f\u{e0100}\x01\r\r\n"),
+        Buffer.from([0xff, 0x0d, 0x0a]),
+      ]),
+      "src/lone-cr": "ends in CR\r",
+      [symlink]: { mode: "120000", text: Buffer.from([0x61, 0xff]) },
+    },
+  );
+  const diff = await fixture.diff(path);
+  const content = await fixture.content(path);
+  const target = await fixture.diff(symlink);
+  const targetContent = await fixture.content(symlink);
+  assert.ok(isProposalFileDiff(diff) && isProposalFileContent(content));
+  const expected = "line\t\\u115f\\ufe0f\\udb40\\udd00\\u0001\\u000d";
+  assert.equal(diff.patch, `@@ -1 +1,2 @@\n-old\n+${expected}\n+�\n`);
+  assert.equal(content.content, `${expected}\n�\n`);
+  for (const view of [diff, content])
+    assert.partialDeepStrictEqual(view, { crlf: true, invalidUtf8: true });
+  assert.partialDeepStrictEqual(target, { newTarget: "a�", invalidUtf8: true });
+  const loneDiff = await fixture.diff("src/lone-cr");
+  const loneContent = await fixture.content("src/lone-cr");
+  assert.match(loneDiff?.patch as string, /ends in CR\\u000d/);
+  assert.equal(loneContent?.content, "ends in CR\\u000d");
+  assert.equal(loneDiff?.crlf, undefined);
+  assert.equal(loneContent?.crlf, undefined);
+  const scan = createCredentialScanner(
+    { leakPatterns: ["No(?= newline at end of file)"] },
+    state.root,
+    () => {},
+  );
+  const maskedMarker = await proposalFileDiff(
+    state.store,
+    state.root,
+    fixture.id,
+    "src/lone-cr",
+    scan,
+  );
+  assert.partialDeepStrictEqual(maskedMarker, { masked: true });
+  assert.match(maskedMarker?.patch as string, /ends in CR\\u000d/);
+  assert.partialDeepStrictEqual(targetContent, {
+    content: "a�",
+    invalidUtf8: true,
+  });
+});
+
+test("whole-blob screening includes unchanged lines beyond the display cap and withholds blobs over 8 MiB", async () => {
+  using state = orchestratorFixture("lo-files-content-screening-");
+  const common = "unchanged line\n".repeat(40_000);
+  const credentials =
+    '"accessToken": "alpha",\n' +
+    common +
+    '"refreshToken": "beta",\n"expiresAt": 99\n';
+  const huge = "another unchanged line\n".repeat(385_000);
+  const fixture = await proposalFixture(
+    state,
+    {
+      "src/a": "old\n" + credentials,
+      "src/huge": "old\n" + huge,
+    },
+    {
+      "src/a": "new\n" + credentials,
+      "src/huge": "new\n" + huge,
+    },
+  );
+  const content = await fixture.content("src/a");
+  assert.ok(isProposalFileContent(content));
+  assert.equal(content.masked, true);
+  assert.equal(content.truncated, true);
+  assert.equal(typeof content.content, "string");
+  assert.match(String(content.content), /"accessToken": ［伏せ字］/);
+  assert.doesNotMatch(String(content.content), /alpha/);
+  const oversized = await fixture.content("src/huge");
+  assert.ok(isProposalFileContent(oversized));
+  assert.partialDeepStrictEqual(oversized, {
+    tooLarge: true,
+    content: { withheld: true },
+  });
+});
+
+test("full diff scanning withholds cross-file credential fragments from otherwise clean reads", async () => {
+  using state = orchestratorFixture("lo-files-cross-screening-");
+  const fixture = await proposalFixture(
+    state,
+    {},
+    {
+      "src/a": '"accessToken": "alpha",\n' + "sk-ant-" + "a".repeat(32) + "\n",
+      "src/b": '"refreshToken": "beta",\n',
+      "src/c": '"expiresAt": 99\n',
+    },
+  );
+  for (const path of ["src/a", "src/b", "src/c"]) {
+    assert.partialDeepStrictEqual(await fixture.diff(path), {
+      patch: { withheld: true },
+      masked: false,
+    });
+    assert.partialDeepStrictEqual(await fixture.content(path), {
+      content: { withheld: true },
+      masked: false,
+    });
+  }
+});
+
+test("a pinned patch missing the changed blob index fails closed", async (t) => {
+  using state = orchestratorFixture("lo-files-missing-index-");
+  const original = LocalGitIntegration.prototype.diff;
+  t.mock.method(
+    LocalGitIntegration.prototype,
+    "diff",
+    async function (
+      this: LocalGitIntegration,
+      ...args: Parameters<LocalGitIntegration["diff"]>
+    ) {
+      const diff = await original.apply(this, args);
+      return Buffer.from(
+        Buffer.from(diff)
+          .toString()
+          .replace(/^index .*\n/m, ""),
+      );
+    },
+  );
+  const fixture = await proposalFixture(
+    state,
+    { "src/a": "old\n" },
+    { "src/a": "new\n" },
+  );
+  await assert.rejects(fixture.diff("src/a"), {
+    message: "Pinned diff metadata mismatch",
+  });
+});
+
+test("the file list stays within the serialized 640 KiB budget", async () => {
+  using state = orchestratorFixture("lo-files-list-budget-");
+  const after = Object.fromEntries(
+    Array.from({ length: 1850 }, (_, index) => [
+      `src/${index}-${"x".repeat(225)}`,
+      { mode: "100755" as const, text: "x\n" },
+    ]),
+  );
+  const before = Object.fromEntries(
+    Object.keys(after).map((path) => [path, "x\n"]),
+  );
+  const fixture = await proposalFixture(state, before, after);
+  const list = await fixture.files();
+  assert.ok(isProposalFiles(list));
+  assert.ok(Buffer.byteLength(JSON.stringify(list)) <= 640 * 1024);
+  assert.ok(list.omitted > 0);
+  assert.equal(list.files.length + list.omitted, 1850);
+});
+
+test("blobPrefix clears its timer when Git fails to spawn", async (t) => {
+  using state = orchestratorFixture("lo-files-blob-spawn-");
+  const reader = new LocalGitIntegration({
+    binary: join(state.root, "missing-git"),
+    repository: state.root,
+    stagingRoot: state.root,
+    branch: "test",
+  });
+  const oid = "a".repeat(40);
+  t.mock.method(reader, "blobSizes", async () => new Map([[oid, 3]]));
+  const set = globalThis.setTimeout;
+  const clear = globalThis.clearTimeout;
+  let timer: ReturnType<typeof set> | undefined;
+  let cleared = false;
+  t.mock.method(globalThis, "setTimeout", (...args: Parameters<typeof set>) => {
+    const value = set(...args);
+    if (args[1] === 10_000) timer = value;
+    return value;
+  });
+  t.mock.method(
+    globalThis,
+    "clearTimeout",
+    (value: Parameters<typeof clear>[0]) => {
+      if (timer !== undefined && value === timer) cleared = true;
+      clear(value);
+    },
+  );
+  await assert.rejects(reader.blobPrefix(oid, 2), { code: "git-failed" });
+  assert.equal(cleared, true);
+});
+
+test("a credential in one file masks that file and leaves other files readable", async () => {
+  using state = orchestratorFixture("lo-files-other-file-");
+  const token = "sk-ant-" + "a".repeat(32);
+  const fixture = await proposalFixture(
+    state,
+    {},
+    { "src/a": `key ${token}\n`, "src/b": "plain\n" },
+  );
+  const secret = await fixture.diff("src/a");
+  assert.equal(secret?.masked, true);
+  assert.ok(!JSON.stringify(secret).includes(token));
+  assert.partialDeepStrictEqual(await fixture.diff("src/b"), {
+    patch: "@@ -0,0 +1 @@\n+plain\n",
+    masked: false,
+  });
+  assert.partialDeepStrictEqual(await fixture.content("src/b"), {
+    content: "plain\n",
+  });
 });

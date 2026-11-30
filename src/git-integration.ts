@@ -60,6 +60,7 @@ export interface LocalGitIntegrationConfig {
 
 const fileLimit = 256 * 1024;
 const outputLimit = 1024 * 1024;
+export const blobPrefixLimit = 8 * 1024 * 1024;
 const oidPattern = /^[a-f0-9]{40}$/;
 const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const pendingGoalExports = new Map<string, Promise<void>>();
@@ -876,18 +877,12 @@ export class LocalGitIntegration {
     blob: string,
     limit: number,
   ): Promise<{ bytes: Buffer; size: number }> {
-    if (!Number.isSafeInteger(limit) || limit < 0 || limit > outputLimit)
+    if (!Number.isSafeInteger(limit) || limit < 0 || limit > blobPrefixLimit)
       throw new GitIntegrationError("invalid-input");
     const size = (await this.blobSizes([blob])).get(blob)!;
     if (!limit) return { bytes: Buffer.alloc(0), size };
-    if (size <= limit) {
-      const bytes = await this.#git(["cat-file", "blob", blob]);
-      if (bytes.length !== size)
-        throw new GitIntegrationError("invalid-object");
-      return { bytes, size };
-    }
-    // Keep only the requested prefix and stop Git after receiving it.
-    const bytes = Buffer.alloc(limit);
+    // Keep only the requested prefix and stop Git if the blob continues.
+    const bytes = Buffer.alloc(Math.min(size, limit));
 
     await new Promise<void>((resolve, reject) => {
       const child = spawn(
@@ -907,28 +902,39 @@ export class LocalGitIntegration {
         },
       );
       let read = 0;
+      let stopped = false;
+      const fail = (code: GitIntegrationCode = "git-failed") => {
+        clearTimeout(timeout);
+        reject(new GitIntegrationError(code));
+      };
       const timeout = setTimeout(() => {
         child.kill("SIGKILL");
-        reject(new GitIntegrationError("git-failed"));
+        fail();
       }, 10_000);
       child.stdout.on("data", (chunk: Buffer) => {
-        if (read === limit) return;
-        const copied = chunk.copy(
-          bytes,
-          read,
-          0,
-          Math.min(chunk.length, limit - read),
-        );
-        read += copied;
-        if (read === limit) {
+        if (stopped) return;
+        const remaining = bytes.length - read;
+        if (size <= limit && chunk.length > remaining) {
+          child.kill("SIGKILL");
+          fail("invalid-object");
+          return;
+        }
+        read += chunk.copy(bytes, read, 0, Math.min(chunk.length, remaining));
+        if (size > limit && read === bytes.length) {
+          stopped = true;
           child.kill("SIGKILL");
         }
       });
-      child.once("error", () => reject(new GitIntegrationError("git-failed")));
+      child.once("error", () => fail());
       child.once("close", (code, signal) => {
         clearTimeout(timeout);
-        if (read === limit && (code === 0 || signal === "SIGKILL")) resolve();
-        else reject(new GitIntegrationError("git-failed"));
+        if (
+          read === bytes.length &&
+          (code === 0 || (stopped && signal === "SIGKILL"))
+        )
+          resolve();
+        else
+          fail(code === 0 && size <= limit ? "invalid-object" : "git-failed");
       });
     });
     return { bytes, size };
@@ -1480,6 +1486,8 @@ export class LocalGitIntegration {
     return this.#git([
       "-c",
       `attr.tree=${emptyTree}`,
+      "-c",
+      "core.quotePath=true",
       "diff",
       "--no-ext-diff",
       "--no-textconv",

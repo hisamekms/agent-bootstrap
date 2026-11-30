@@ -15,6 +15,9 @@ import {
   pendingDecisions,
   groupProblems,
   isProposal,
+  isProposalFiles,
+  isProposalFileDiff,
+  isProposalFileContent,
   isRef,
   retryCommand,
   settingLabel,
@@ -886,4 +889,57 @@ test("Only Task detail carries model draft text and failed problem rows carry it
     { ...problem, supersedeDraft: true, canSupersede: false },
   ])
     assert.equal(validTaskChanges("problem.list", [invalid]), false);
+});
+
+test("proposal file validators accept escaped previews, binary patches, and withholding flags", () => {
+  const preview = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const id = "proposal-import-integration";
+  const list = preview["proposal.files"]({ id });
+  const file = list.files[0]!;
+  assert.equal(typeof file.path, "string");
+  const path = String(file.path);
+  const diff = preview["proposal.fileDiff"]({ id, path });
+  const content = preview["proposal.fileContent"]({ id, path });
+  assert.equal(
+    isProposalFiles({
+      ...list,
+      files: [{ ...file, path: "src/control\\u0009", escapedPath: true }],
+    }),
+    true,
+  );
+  assert.equal(
+    isProposalFiles({
+      ...list,
+      files: [{ ...file, oldMode: "n/a" }],
+    }),
+    false,
+  );
+  assert.equal(
+    isProposalFileDiff({
+      ...diff,
+      binary: true,
+      patch: "@@ -1 +1 @@\n-\\u0000\n+\\ufe0f\n",
+      invalidUtf8: true,
+      crlf: true,
+    }),
+    true,
+  );
+  assert.equal(
+    isProposalFileDiff({ ...diff, binary: true, patch: null }),
+    false,
+  );
+  assert.equal(isProposalFileDiff({ ...diff, patch: "\ufe0f" }), false);
+  assert.equal(
+    isProposalFileContent({
+      ...content,
+      content: { withheld: true },
+      size: 9 * 1024 * 1024,
+      tooLarge: true,
+    }),
+    true,
+  );
+  assert.equal(isProposalFileContent({ ...content, tooLarge: true }), false);
 });
