@@ -320,13 +320,14 @@ test("external snapshots pin local main and limit Planner context to the target'
     const context = await conciergeContext(snapshot, resolved.isDefault);
     assert.deepEqual(
       context.map(({ path }) => path),
-      ["files.txt", "AGENTS.md", "README.md"],
+      // AGENTS.md reaches the Planner only as a host-assembled instruction layer.
+      ["files.txt", "README.md"],
     );
     assert.match(
       Buffer.from(context[0]!.bytes).toString(),
       /docs\/local-orchestrator\/stage3\.md/,
     );
-    assert.equal(Buffer.from(context[2]!.bytes).toString(), "target readme");
+    assert.equal(Buffer.from(context[1]!.bytes).toString(), "target readme");
     assert.equal(existsSync(join(target, ".local")), false);
   }));
 
