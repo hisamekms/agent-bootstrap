@@ -311,7 +311,11 @@ only when Workplace runs with `--dev-bridge-allow-origin`.
    iOS prompt. Tap **テスト通知を送る** to check delivery.
 
 The device credential expires 90 days after pairing or after 30 days of
-inactivity. You can revoke it in **設定 → 通知**. The app reconnects
+inactivity. Only opening the app counts as use; receiving notifications does
+not, so open the app at least once a month to keep notifications coming.
+You can revoke it in **設定 → 通知**. Ten failed code entries within 15
+minutes lock pairing until the window passes or a token session issues a new
+code. The app reconnects
 automatically after Workplace restarts, using the same credential. Workplace
 audits device WebSocket sessions with `operator.device-session-opened` and
 `operator.device-session-closed`. Close records are best effort and are
