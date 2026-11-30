@@ -2019,7 +2019,9 @@ function operatorProblemRows(
           ? environmentMissingReason(
               row.missingEnvironmentRole === "Verification",
             )
-          : `${label ? `Task が${label}で失敗しました` : failureReason(code)}。`;
+          : code === "no-changes"
+            ? "Worker が変更を加えずに停止しました。"
+            : `${label ? `Task が${label}で失敗しました` : failureReason(code)}。`;
     return {
       ...problem,
       kind,
@@ -2028,7 +2030,7 @@ function operatorProblemRows(
       ...(retryBeyondLimit && { retryBeyondLimit }),
       detail:
         code === "no-changes" && !row.resolved
-          ? workerNoChangesReason
+          ? `${workerNoChangesReason}${canRetry || retryBeyondLimit ? "" : "再試行できません。"}`
           : `${reason}${canRetry ? "再試行できます。" : retryBeyondLimit ? "" : "再試行できません。"}`,
       ...(rejectedPaths && { rejectedPaths }),
     };

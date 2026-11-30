@@ -217,7 +217,7 @@ test("Workers that throw stop the Task with actionable or class-only diagnostics
       .map((line) => JSON.parse(line))
       .find((row) => row.id === execution?.id);
     assert.equal(row?.failure_code, code);
-    assert.equal(row?.error_class, errorClass);
+    assert.equal(row?.error_class, errorClass ?? null);
   }
 });
 

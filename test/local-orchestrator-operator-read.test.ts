@@ -424,6 +424,10 @@ test("Worker notes are screened and scoped to the current unresolved failure", a
   await store.retryTask(id, 0);
   const [resolved] = await readOperatorProblems(store, root, true);
   assert.ok(resolved && !Object.hasOwn(resolved, "workerNote"));
+  assert.match(
+    resolved && "detail" in resolved ? resolved.detail : "",
+    /^Worker が変更を加えずに停止しました。/,
+  );
   assert.ok(store.claimTask(id));
   store.failTask(id, "no-changes");
   const retryJournal = join(rootJournal, "retry-1");

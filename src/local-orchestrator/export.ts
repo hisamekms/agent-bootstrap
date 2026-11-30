@@ -169,7 +169,7 @@ const queries = {
         approval_proposal_id:
           row.mode === "approval" ? label(result.proposalId) : null,
         failure_code: failureCode(result.code),
-        ...(errorClass && { error_class: errorClass }),
+        error_class: errorClass ?? null,
         review_verdict: known(result.review, ["pass", "revise", "concern"]),
         revision: typeof result.revision === "boolean" ? result.revision : null,
         verification_phase: known(result.phase, ["integration"]),

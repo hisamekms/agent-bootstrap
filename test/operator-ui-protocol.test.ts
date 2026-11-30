@@ -113,6 +113,16 @@ test("Workplace validates Worker note shapes and failure placements", () => {
     );
     assert.equal(
       validReviewFindings("goal.get", {
+        nextAction: {
+          kind: "failed",
+          code: "review-concern",
+          task: { workerNote: note },
+        },
+      }),
+      false,
+    );
+    assert.equal(
+      validReviewFindings("goal.get", {
         nextAction: { kind: "failed", code: "no-changes", workerNote: note },
       }),
       false,

@@ -7139,7 +7139,7 @@ export function createHostPanel(
         ),
       );
     const workerStopDetail = (
-      note: ReviewFindings,
+      note: ReviewFindings | undefined,
       id: string,
       retries?: number,
     ) =>
@@ -7147,11 +7147,15 @@ export function createHostPanel(
         "div",
         "stack",
         textElement("p", workerNoChangesReason, "body-text"),
-        renderReviewFindings(
-          note,
-          `goal-worker:${id}:${retries}`,
-          "workerNote",
-        ),
+        ...(note !== undefined
+          ? [
+              renderReviewFindings(
+                note,
+                `goal-worker:${id}:${retries}`,
+                "workerNote",
+              ),
+            ]
+          : []),
       );
     const watchFailure = (card: HTMLElement, taskId: string | null) => {
       if (!taskId) return;
@@ -7265,7 +7269,7 @@ export function createHostPanel(
           task,
           failed?.code === "no-changes"
             ? workerStopDetail(
-                failed.task?.workerNote ?? null,
+                failed.task?.workerNote,
                 task.id,
                 expectedRetries,
               )
