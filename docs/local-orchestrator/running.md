@@ -731,7 +731,7 @@ preview's phrase,
 with its revision. If the Task changed after the preview, the host rejects
 the request. Workplace then shows the error and lets you preview again.
 
-For a failed Task, use **Concierge と相談** to put a request in the Concierge
+For a failed Task, use **Concierge に相談** to put a request in the Concierge
 input. Send it when ready. Concierge uses `get_task_failure` to read the
 failure and any screened Worker note, then uses `draft_supersede` to save a
 replacement draft. Choose **Concierge の案を開く** to review the prefilled form

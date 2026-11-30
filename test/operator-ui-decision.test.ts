@@ -6224,8 +6224,9 @@ test("Concierge replacement drafts use the unsent input and the operator confirm
   const key = `task-supersede:${id}`;
   assert.equal(
     findAction(`${key}:consult`, problems)?.textContent,
-    "Concierge と相談",
+    "Concierge に相談",
   );
+  assert.equal(findAction(`consult:${id}`, problems), undefined);
   click(`${key}:consult`, problems);
   await settle();
   assert.deepEqual(
@@ -6335,7 +6336,7 @@ test("Task detail offers Concierge drafts only for a failed Task", async (t) => 
   await settle();
   assert.equal(
     findAction(`${key}:consult`, goals)?.textContent,
-    "Concierge と相談",
+    "Concierge に相談",
   );
   assert.equal(
     findAction(`${key}:draft`, goals)?.textContent,

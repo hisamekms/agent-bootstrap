@@ -6751,7 +6751,7 @@ function taskChangeActions(
     buttons.append(
       draftButton(
         channel,
-        "Concierge と相談",
+        "Concierge に相談",
         `task-supersede:${id}:consult`,
         `${ref ?? id} の置き換え案を作ってください。get_task_failure で失敗の内容と Worker のメモを読み、説明、完了条件、追加するファイルを提案してから draft_supersede で案を出してください。追加するファイルはディレクトリではなく 1 件ずつ、8 件までです。確定は人が Workplace で行います。`,
         status,
@@ -6845,7 +6845,15 @@ export function problemActions(
   const links = review
     ? group("div", "actions review-links", review.output)
     : buttons;
-  if (fullProblem) {
+  // A failed Task that can be superseded gets the replacement consult from
+  // taskChangeActions instead, so the row shows one Concierge button.
+  const supersedeConsult =
+    !!taskId &&
+    !!taskChange &&
+    "canSupersede" in problem &&
+    problem.canSupersede === true &&
+    ("kind" in problem || problem.failed === true);
+  if (fullProblem && !supersedeConsult) {
     const consult = consultation(channel, fullProblem, status, focusConcierge);
     if (review) consult.className = "link";
     else links.append(textElement("span", "", "spacer"));
