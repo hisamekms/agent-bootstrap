@@ -1,6 +1,7 @@
 import { validPackageName } from "../environments/lock.ts";
 import { createHash } from "node:crypto";
 import { types } from "node:util";
+import { TASK_EXECUTION_LIMIT_MS } from "../sandbox-runtime.ts";
 import {
   isBunProfile,
   ROLE_PROFILES,
@@ -316,7 +317,7 @@ export function mismatchesToolchain(
 function budgets(value: unknown): Budgets {
   const input = fields(value, budgetKeys);
   return {
-    maxExecutionMs: integer(input.maxExecutionMs, 1, 3_600_000),
+    maxExecutionMs: integer(input.maxExecutionMs, 1, TASK_EXECUTION_LIMIT_MS),
     maxRetries: integer(input.maxRetries, 0, 10),
     maxTokens: integer(input.maxTokens, 1, 10_000_000),
   };

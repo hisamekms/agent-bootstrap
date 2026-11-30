@@ -68,7 +68,8 @@ with ties reported as `longer-than-usual`. `typicalMs` is null when a
 near-timeout caution has fewer than five valid samples.
 
 Executor Task runs and Reviewer Task reviews use the lower of the
-stored Task execution budget and the command timeout cap. That limit
+stored Task execution budget and the 3,600,000 ms Task command ceiling.
+That limit
 bounds the actor command only, so its clock starts at the later of the
 execution start and the execution's latest `environment.finished` event.
 No near-timeout applies while the latest environment event is

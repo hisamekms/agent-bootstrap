@@ -1101,6 +1101,77 @@ test("TrustedHost refuses a caller-supplied Verification sandbox flag before aud
   assert.deepEqual(calls, []);
 });
 
+test("TrustedHost assigns Task execution ceilings only to Task Worker and Task Reviewer runs", async (t) => {
+  const audit = new SqliteAudit(fixture(t));
+  t.after(() => audit.close());
+  const { specs, runtime } = recorder();
+  const host = new TrustedHost(audit, runtime, profiles);
+  const task = { taskExecution: true } as const;
+  await host.runWorker(plan, randomUUID(), undefined, task);
+  await host.runReviewer(
+    { sandbox: {}, ...quick },
+    randomUUID(),
+    undefined,
+    task,
+  );
+  // Without the Task marker, such as an approval review or the secrets
+  // self-test, Worker and Reviewer keep the model-role ceilings.
+  await host.runWorker(plan, randomUUID());
+  await host.runReviewer({ sandbox: {}, ...quick }, randomUUID());
+  // Other roles ignore the marker.
+  await host.runPlanner(
+    { sandbox: {}, ...quick },
+    randomUUID(),
+    undefined,
+    task,
+  );
+  await host.runCoordinator(
+    {
+      sandbox: {
+        readOnlyFiles: [{ path: "control.json", bytes: Buffer.from("{}") }],
+      },
+      ...quick,
+    },
+    randomUUID(),
+    undefined,
+    task,
+  );
+  await host.runVerification(
+    { sandbox: {}, ...quick },
+    randomUUID(),
+    undefined,
+    task,
+  );
+  assert.deepEqual(
+    specs.map((spec) => spec.taskExecution),
+    [true, true, undefined, undefined, undefined, undefined, undefined],
+  );
+  assert.equal(specs[6]!.verification, true);
+  // A marker that is not an own enumerable sandbox property never reaches
+  // the runtime.
+  const inherited = Object.create({ taskExecution: true });
+  inherited.maxLifetimeMs = 10_000;
+  await host.runWorker({ ...plan, sandbox: inherited }, randomUUID());
+  assert.equal("taskExecution" in specs[7]!, false);
+});
+
+test("TrustedHost refuses a caller-supplied Task execution flag before audit", async (t) => {
+  const audit = new SqliteAudit(fixture(t));
+  t.after(() => audit.close());
+  const { calls, runtime } = adapter("");
+  const host = new TrustedHost(audit, runtime, profiles);
+  const id = randomUUID();
+  await assert.rejects(
+    host.runWorker(
+      { ...plan, sandbox: { ...plan.sandbox, taskExecution: true as const } },
+      id,
+    ),
+    /Task execution sandboxes are assigned by the trusted host/,
+  );
+  assert.deepEqual(audit.read(id), []);
+  assert.deepEqual(calls, []);
+});
+
 test("TrustedHost requires a ProfileCatalog", () => {
   const { runtime } = recorder();
   assert.throws(
