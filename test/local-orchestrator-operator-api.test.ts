@@ -90,8 +90,15 @@ test("operator no-PR discard validates confirmation and preserves the target bra
   const detail = (id: string) => readOperatorGoal(store, root, id);
   const summary = async (id: string) =>
     (await readOperatorGoalList(store, root)).find((row) => row.id === id)!;
-  const checkEligibility = async (id: string, expected: boolean) => {
-    for (const row of [await detail(id), await summary(id)]) {
+  const checkEligibility = async (
+    id: string,
+    detailEligible: boolean,
+    listEligible = detailEligible,
+  ) => {
+    for (const [row, expected] of [
+      [await detail(id), detailEligible],
+      [await summary(id), listEligible],
+    ] as const) {
       assert.ok(row);
       assert.equal("discardWithoutPr" in row, expected);
       if (expected) assert.equal(row.discardWithoutPr, true);
@@ -104,6 +111,61 @@ test("operator no-PR discard validates confirmation and preserves the target bra
       expectedHead: head,
       ...params,
     });
+  store.recordGoalCommit(id, main, "base");
+  const host = { kind: "host" } as const;
+  const registered = store.proposeTask(
+    {
+      title: "Registered Task",
+      goalId: id,
+      description: "",
+      acceptance: ["Pass"],
+      actor: "Executor",
+      profile: "base",
+      paths: ["src/a.ts"],
+      budgets: goal.scope.budgets,
+      dependsOn: [],
+    },
+    host,
+  );
+  assert.equal(registered.status, "registered");
+  const { taskId } = registered;
+  assert.equal((await summary(id)).status, "active");
+  await checkEligibility(id, true, false);
+
+  assert.ok(store.claimTask(taskId));
+  const review = store.createExecution({
+    taskId,
+    actor: "Reviewer",
+    mode: "review",
+    requestedBy: host,
+  }).id;
+  store.startExecution(review);
+  const pin = { base: main, candidate: head, digest: "c".repeat(64) };
+  store.finishExecution(review, "succeeded", { review: "pass", pin });
+  const integration = store.proposeIntegration(
+    {
+      taskId,
+      goalId: id,
+      branch,
+      ...pin,
+      changedPaths: ["src/a.ts"],
+      review: { result: "pass" },
+    },
+    review,
+  );
+  store.decide(integration.id, {
+    digest: integration.digest,
+    decision: "approve",
+    answerer: { kind: "human" },
+  });
+  const { approvalId } = store.approvedIntegration(integration.id);
+  store.beginIntegration(integration.id, integration.digest, approvalId);
+  store.finishIntegration(integration.id, "completed", "ok");
+  store.auditGoalExport(id, branch, null, head, true);
+  assert.deepEqual((await summary(id)).turn, {
+    owner: "done",
+    reason: { kind: "exported", branch },
+  });
   await checkEligibility(id, true);
   for (const withoutPr of [false, null, 1, "true", undefined]) {
     assert.deepEqual(await discard({ withoutPr }), {
@@ -149,12 +211,7 @@ test("operator no-PR discard validates confirmation and preserves the target bra
   );
 
   const busy = register();
-  store.createExecution({
-    actor: "Planner",
-    mode: "plan",
-    requestedBy: { kind: "host" },
-    goalId: busy.id,
-  });
+  assert.ok(store.enqueueGoalDecomposition(busy.id));
   await checkEligibility(busy.id, false);
   assert.deepEqual(await discard({ withoutPr: true }), {
     result: { id, ref, status: "cancelled" },
@@ -165,7 +222,7 @@ test("operator no-PR discard validates confirmation and preserves the target bra
   await checkEligibility(id, false);
 
   const unreadable = register();
-  await checkEligibility(unreadable.id, true);
+  await checkEligibility(unreadable.id, true, false);
   unlinkSync(join(privateGit, "config"));
   assert.equal((await detail(unreadable.id))?.headAvailable, false);
   await checkEligibility(unreadable.id, false);

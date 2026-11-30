@@ -115,6 +115,8 @@ test("discard-goal previews the no-PR binding and refuses publishing started dur
       answerer: { kind: "human" },
     });
     const { id, ref } = store.getGoal(goalId!)!;
+    const executionId = store.enqueueGoalDecomposition(id)!;
+    assert.equal(store.getExecution(executionId)?.status, "queued");
     const result = await cli(state, ["discard-goal", ref.toLowerCase()], {
       target,
       isTTY: true,
@@ -134,9 +136,11 @@ test("discard-goal previews the no-PR binding and refuses publishing started dur
       assert.equal(result.code, 1);
       assert.match(result.stderr, /stale-confirmation/);
       assert.equal(store.getGoal(id)?.status, "active");
+      assert.equal(store.getExecution(executionId)?.status, "queued");
     } else {
       assert.equal(result.code, 0, result.stderr);
       assert.equal(store.getGoal(id)?.status, "cancelled");
+      assert.equal(store.getExecution(executionId)?.status, "cancelled");
       assert.partialDeepStrictEqual(
         store.listEvents({ subjectId: id, limit: 1 })[0],
         {

@@ -5560,12 +5560,13 @@ ${result.tail}`,
     );
   }
 
-  goalHasPublishEvents(id: string): boolean {
+  goalHasPublishActivity(id: string): boolean {
     return this.#read(() =>
       Boolean(
         this.#db
           .query(
-            "SELECT 1 FROM events WHERE subject_kind = 'goal' AND subject_id = ? AND kind LIKE 'publish.%' LIMIT 1",
+            `SELECT 1 FROM events WHERE subject_kind = 'goal' AND subject_id = ?
+             AND kind LIKE 'publish.%' AND kind != 'publish.awaiting-finish' LIMIT 1`,
           )
           .get(this.#goalId(identifier(id))),
       ),
@@ -6790,7 +6791,11 @@ ${result.tail}`,
       });
   }
 
-  #eligibleGoalDiscard(id: string, binding?: GoalDiscardBinding): void {
+  #eligibleGoalDiscard(
+    id: string,
+    binding: GoalDiscardBinding | undefined,
+    channel: SettingsOrigin,
+  ): void {
     const { expectedClosedPrNumber, withoutPr } = binding ?? {};
     if (
       withoutPr !== undefined &&
@@ -6803,12 +6808,13 @@ ${result.tail}`,
         throw new OrchestratorStoreError("stale-confirmation");
     }
     this.#activeGoal(id);
-    if (withoutPr && this.goalHasPublishEvents(id))
+    if (withoutPr && this.goalHasPublishActivity(id))
       throw new OrchestratorStoreError("stale-confirmation");
     if (!this.#ownsGoalBranch(id))
       throw new OrchestratorStoreError("context-mismatch");
     // Pending host-check proposals are opened and lapsed with the task's
-    // awaiting-host-check state. Only legacy discard can cancel queued decomposition.
+    // awaiting-host-check state. Workplace no-PR discard treats queued
+    // decomposition as busy. CLI and closed-PR discard can cancel it.
     if (
       this.#db
         .query(
@@ -6825,14 +6831,22 @@ ${result.tail}`,
               AND json_extract(content_json, '$.goalId') = ?1
           )`,
         )
-        .get(id, withoutPr ? 1 : 0)
+        .get(id, withoutPr && channel === "operator-ui" ? 1 : 0)
     )
       throw new OrchestratorStoreError("goal-busy");
   }
 
-  assertGoalDiscardable(goalId: string, binding?: GoalDiscardBinding): void {
+  assertGoalDiscardable(
+    goalId: string,
+    binding?: GoalDiscardBinding,
+    channel: SettingsOrigin = "cli",
+  ): void {
     this.#read(() =>
-      this.#eligibleGoalDiscard(this.#goalId(identifier(goalId)), binding),
+      this.#eligibleGoalDiscard(
+        this.#goalId(identifier(goalId)),
+        binding,
+        channel,
+      ),
     );
   }
 
@@ -6849,7 +6863,7 @@ ${result.tail}`,
     const { expectedClosedPrNumber, withoutPr } = binding ?? {};
     const id = this.#write((at) => {
       const id = this.#goalId(key);
-      this.#eligibleGoalDiscard(id, binding);
+      this.#eligibleGoalDiscard(id, binding, channel);
       this.#event(at, "goal.discard-authorized", "goal", id, {
         head,
         origin,
@@ -6860,7 +6874,7 @@ ${result.tail}`,
     });
     await this.#changeGoalBranch(
       (at) => {
-        this.#eligibleGoalDiscard(id, binding);
+        this.#eligibleGoalDiscard(id, binding, channel);
         const execution = this.goalDecomposition(id);
         if (execution?.status !== "queued" || !execution.executionId) return;
         const executionId = execution.executionId;

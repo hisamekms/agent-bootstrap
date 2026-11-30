@@ -54,6 +54,7 @@ import {
   oneOf,
 } from "./model.ts";
 import {
+  goalDiscardable,
   goalStatuses,
   operatorActivity,
   operatorActivityRevision,
@@ -417,7 +418,14 @@ export async function readOperatorGoal(
           }
         : next;
   const goal = { ...detail, ...(nextAction && { nextAction }) };
-  if (!head.headAvailable) delete goal.discardWithoutPr;
+  if (
+    head.headAvailable &&
+    goal.status === "active" &&
+    goal.publish.prNumber === undefined &&
+    goalDiscardable(store, goal.id, { withoutPr: true })
+  )
+    goal.discardWithoutPr = true;
+  else delete goal.discardWithoutPr;
   const baseUpdate =
     destination && goal.status === "active" && head.headAvailable
       ? await previewGoalBaseUpdate(

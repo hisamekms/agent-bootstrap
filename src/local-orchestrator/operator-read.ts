@@ -1283,13 +1283,13 @@ function goalPublishPreview(
   return expectedHead ? { expectedHead } : null;
 }
 
-function goalDiscardable(
+export function goalDiscardable(
   store: OrchestratorStore,
   goalId: string,
   binding: GoalDiscardBinding,
 ) {
   try {
-    store.assertGoalDiscardable(goalId, binding);
+    store.assertGoalDiscardable(goalId, binding, "operator-ui");
     return true;
   } catch (error) {
     if (error instanceof OrchestratorStoreError) return false;
@@ -1391,6 +1391,7 @@ function goalSummary(
   const nextAction = goalNextAction(store, goal, facts, turn, publish);
   const discardWithoutPr =
     status === "active" &&
+    turn.owner === "done" &&
     publish.prNumber === undefined &&
     goalDiscardable(store, id, { withoutPr: true });
   const { lastTaskRef, lastTaskStatus } = facts;

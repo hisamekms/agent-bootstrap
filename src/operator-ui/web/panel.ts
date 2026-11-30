@@ -5684,12 +5684,11 @@ function goalDiscardWithoutPrAction(
   channel: OperatorRequest,
   goal: Pick<GoalSummary, "id" | "ref">,
   refresh: (message?: string) => void,
-  focusPrefix = "",
 ) {
   const { id, ref } = goal;
   return confirmedAction(
     "Goal を取り消す",
-    `${focusPrefix}discard-nopr:${id}`,
+    `discard-nopr:${id}`,
     async () => {
       const current = await channel.request("goal.get", { id });
       if (
@@ -7862,9 +7861,7 @@ export function createHostPanel(
         controls.push(goalClosedDiscardAction(operator, goal, refreshAction));
     }
     if (goal.discardWithoutPr)
-      controls.push(
-        goalDiscardWithoutPrAction(operator, goal, refreshAction, "attention:"),
-      );
+      controls.push(goalDiscardWithoutPrAction(operator, goal, refreshAction));
     if (
       next?.kind === "pr-closed" ||
       next?.kind === "publish-failed" ||

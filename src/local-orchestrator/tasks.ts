@@ -390,7 +390,7 @@ export async function previewGoalDiscard(
   const goal = store.getGoal(id);
   if (!goal) throw new OrchestratorStoreError("not-found");
   const goalId = goal.id;
-  store.assertGoalDiscardable(goalId, binding);
+  store.assertGoalDiscardable(goalId, binding, channel);
   const branch = goalBranch(goalId);
   const git = localGit(directory, branch);
   const head = await readGoalBranchHead(directory, goalId).catch(() => {

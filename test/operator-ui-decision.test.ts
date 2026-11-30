@@ -2569,13 +2569,14 @@ test("exported Goals without a PR offer discard in the list and in Goal detail",
   await settle();
   const root = elements.get("goal-content")!;
   root.querySelector("details.fold")!.open = true;
-  const listAction = `attention:discard-nopr:${goal.id}`;
+  const listAction = `discard-nopr:${goal.id}`;
   assert.ok(findAction(listAction, root));
   for (const included of [pr, busy])
-    assert.equal(
-      findAction(`attention:discard-nopr:${included.id}`, root),
-      undefined,
-    );
+    assert.equal(findAction(`discard-nopr:${included.id}`, root), undefined);
+  const busyRow = findAction(busy.id, root)?.closest(".goal-row");
+  assert.ok(busyRow);
+  assert.equal(busyRow.querySelector(".goal-next"), undefined);
+  assert.doesNotMatch(busyRow.visibleText, /Goal を取り消す/);
   hasNewPr = true;
   click(listAction, root);
   await settle();

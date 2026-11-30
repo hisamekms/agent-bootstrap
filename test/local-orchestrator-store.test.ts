@@ -418,7 +418,7 @@ test("discard without a PR cancels the Goal and audits the binding", async () =>
   }
 });
 
-test("discard without a PR refuses all publish events, including bare authorization", async () => {
+test("discard without a PR refuses publish activity, including bare authorization", async () => {
   for (const state of ["open", "closed", "merged", null] as const) {
     const id = goalId();
     const goal = store.getGoal(id)!;
@@ -456,6 +456,50 @@ test("discard without a PR refuses all publish events, including bare authorizat
       { code: "stale-confirmation" },
     );
   }
+});
+
+test("awaiting-finish alone permits no-PR discard until publishing is authorized", async () => {
+  const id = goalId();
+  const registered = store.proposeTask({ ...task, goalId: id }, operator);
+  assert.equal(registered.status, "registered");
+  const integrated = store.proposeTask(
+    { ...task, title: "Previously integrated Task", goalId: id },
+    operator,
+  );
+  assert.equal(integrated.status, "registered");
+  const db = new Database(filename);
+  try {
+    // Seed a prior integration while leaving the Goal's registered Task pending.
+    db.query(
+      "UPDATE tasks SET status = 'succeeded' WHERE id = ? RETURNING id",
+    ).get(integrated.taskId);
+    db.query(
+      `
+      INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
+      VALUES ('integration-fixture', '', 'task.integrated', 'task', ?, '{}')
+      RETURNING id
+    `,
+    ).get(integrated.taskId);
+  } finally {
+    db.close();
+  }
+  store.goalPublishOptIn();
+  assert.equal(
+    store.listEvents({ subjectId: id, limit: 1 })[0]?.kind,
+    "publish.awaiting-finish",
+  );
+  store.assertGoalDiscardable(id, withoutPr, "operator-ui");
+  store.recordGoalPublish(id, "publish.authorized", null);
+  await assert.rejects(
+    store.discardGoal(
+      id,
+      null,
+      async () => assert.fail("unexpected ref deletion"),
+      "operator-ui",
+      withoutPr,
+    ),
+    { code: "stale-confirmation" },
+  );
 });
 
 test("discard without a PR rechecks for publishing after its authorization", async () => {
@@ -536,10 +580,50 @@ test("discard without a PR refuses queued or running work and pending integratio
     db.close();
   }
   const decomposing = goalId();
-  assert.ok(store.enqueueGoalDecomposition(decomposing));
-  assert.throws(() => store.assertGoalDiscardable(decomposing, withoutPr), {
-    code: "goal-busy",
+  const executionId = store.enqueueGoalDecomposition(decomposing)!;
+  assert.throws(
+    () => store.assertGoalDiscardable(decomposing, withoutPr, "operator-ui"),
+    { code: "goal-busy" },
+  );
+  await assert.rejects(
+    store.discardGoal(
+      decomposing,
+      null,
+      async () => assert.fail("unexpected ref deletion"),
+      "operator-ui",
+      withoutPr,
+    ),
+    { code: "goal-busy" },
+  );
+  assert.equal(store.getExecution(executionId)?.status, "queued");
+});
+
+test("Workplace discard with a closed PR cancels a queued decomposition", async () => {
+  const id = goalId();
+  const executionId = store.enqueueGoalDecomposition(id)!;
+  const head = "a".repeat(40);
+  store.recordGoalPublish(id, "publish.pr-closed", {
+    destination: {
+      repository: "example/project",
+      remote: "origin",
+      base: "main",
+      branch: remoteGoalBranch(store.getGoal(id)!),
+    },
+    phase: "complete",
+    head,
+    pr: {
+      number: 1,
+      url: "https://github.com/example/project/pull/1",
+      head,
+      state: "closed",
+      autoMerge: "off",
+    },
   });
+  const binding = { expectedClosedPrNumber: 1 };
+  store.assertGoalDiscardable(id, binding, "operator-ui");
+  await store.discardGoal(id, head, async () => {}, "operator-ui", binding);
+  assert.equal(store.getGoal(id)?.status, "cancelled");
+  assert.equal(store.getExecution(executionId)?.status, "cancelled");
 });
 
 test("discard cancels a queued host decomposition with the Goal", async () => {

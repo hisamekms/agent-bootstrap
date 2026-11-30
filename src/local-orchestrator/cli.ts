@@ -542,7 +542,7 @@ async function execute(
     case "discard-goal": {
       if (directory === undefined)
         return refuse(io, "discard-goal with --db requires --target <path>.");
-      const binding = store.goalHasPublishEvents(command.id)
+      const binding = store.goalHasPublishActivity(command.id)
         ? undefined
         : { withoutPr: true as const };
       const { branch, head, autoMergeDisarmPending, apply } =
