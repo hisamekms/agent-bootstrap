@@ -331,6 +331,31 @@ test("Concierge sees the target toolchain and receives specific proposal errors"
   );
 });
 
+test("Concierge cannot draft a Task with supersedes or call Task retirement tools", async (t) => {
+  const { store, listen } = hostFixture(t);
+  const draft = store.proposeGoal(goalContent, { kind: "operator" });
+  const { goalId } = store.decide(draft.id, {
+    decision: "approve",
+    answerer: { kind: "human" },
+    digest: draft.digest,
+  });
+  const client = await listen();
+  const result = await client.call("draft_task", {
+    content: { ...taskContent, goalId, supersedes: "old-task" },
+  });
+  assert.partialDeepStrictEqual(result, {
+    isError: true,
+    data: { code: "invalid-arguments" },
+  });
+  for (const tool of ["withdraw_task", "supersede_task"]) {
+    assert.partialDeepStrictEqual(await client.call(tool, {}), {
+      isError: true,
+      data: { code: "unknown-tool" },
+    });
+  }
+  assert.equal(store.listProposals().length, 1);
+});
+
 test("Concierge drafts require a trailing slash for directories in the selected commit", async (t) => {
   const { store, listen, apiCalls } = hostFixture(t);
   const main = "a".repeat(40);

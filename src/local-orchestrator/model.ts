@@ -75,6 +75,7 @@ export interface TaskContent {
   readonly profile: ProfileName;
   readonly paths: readonly string[];
   readonly dependsOn: readonly string[];
+  readonly supersedes?: string;
   readonly environment?: { readonly update: DeclaredEnvironmentUpdate };
   readonly budgets: Budgets;
   readonly policies?: PolicySet;
@@ -414,6 +415,7 @@ export function validateTaskContent(value: unknown): TaskContent {
     "profile",
     "paths",
     "dependsOn",
+    "supersedes",
     "budgets",
     "environment",
   ]);
@@ -443,6 +445,9 @@ export function validateTaskContent(value: unknown): TaskContent {
       : {}),
     paths,
     dependsOn: unique(input.dependsOn, 0, 1000, identifier),
+    ...(Object.hasOwn(input, "supersedes")
+      ? { supersedes: identifier(input.supersedes) }
+      : {}),
     budgets: budgets(input.budgets),
   });
 }

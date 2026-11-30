@@ -94,7 +94,9 @@ import {
   oneOf,
   requestedLoosening,
   resolvePolicy,
+  scopePath,
   taskLimitReasons,
+  unique,
   validateGoalContent,
   validateIntegrationContent,
   validatePolicies,
@@ -172,6 +174,12 @@ export type StoreErrorCode =
   | "confirmation-mismatch"
   | "retry-note-invalid"
   | "retry-note-credential"
+  | "task-change-channel"
+  | "task-has-dependents"
+  | "task-supersede-unchanged"
+  | "scope-grant-directory"
+  | "scope-grant-invalid"
+  | "scope-grant-credential"
   | "approval-forbidden"
   | "human-review-required"
   | "human-review-diff-unavailable"
@@ -274,6 +282,28 @@ type TaskRetryReceipt = {
   readonly retries: number;
 };
 
+type SupersedeTaskInput = {
+  addedPaths: readonly string[];
+  description?: string;
+  acceptance?: readonly string[];
+};
+
+type TaskScopeDelta = {
+  addedPaths: readonly string[];
+  outsideGoalScope: readonly string[];
+};
+
+export function goalTasksComplete(progress: {
+  total: number;
+  done: number;
+  retired?: number;
+}) {
+  return (
+    progress.done > 0 &&
+    progress.done + (progress.retired ?? 0) === progress.total
+  );
+}
+
 export function validateRetryNote(value: unknown): string | undefined {
   if (value === undefined) return;
   if (
@@ -292,9 +322,18 @@ export function validateRetryNote(value: unknown): string | undefined {
 }
 
 const applicationId = 0x4c4f5231;
-const schemaVersion = 14;
+const schemaVersion = 15;
 const environmentBuildAuthorization = "environment.build-authorized";
 const eventDataLimit = 4096;
+const maxSupersessionDepth = 1024;
+const taskAncestorsSql = `
+  WITH RECURSIVE ancestors(id, depth) AS (
+    SELECT ?1, 0
+    UNION ALL
+    SELECT s.task_id, a.depth + 1 FROM ancestors a
+    JOIN task_supersessions s ON s.replacement_task_id = a.id
+    WHERE a.depth < ${maxSupersessionDepth}
+  )`;
 const hostCheckSkipLimit = 16 * 1024;
 const environmentAuthorizationLimit = 64 * 1024;
 const refsMigration = `
@@ -755,6 +794,15 @@ function integrationInvariant(
   if (proposal.content.symlinks?.length !== 0) return "integration-symlinks";
 }
 
+function integrationScopeException(
+  content: IntegrationContent,
+  goal: GoalContent,
+) {
+  return content.changedPaths.some(
+    (path) => !allowsPath(goal.scope.paths, path),
+  );
+}
+
 function proposalAnswerRequirements(
   proposal: ReturnType<typeof proposalRecord>,
   policy: ApprovalPolicy["policy"] | null,
@@ -989,6 +1037,7 @@ export class OrchestratorStore {
               version !== 11 &&
               version !== 12 &&
               version !== 13 &&
+              version !== 14 &&
               version !== schemaVersion
             ) {
               throw new Error();
@@ -1103,8 +1152,32 @@ export class OrchestratorStore {
                 note TEXT NOT NULL,
                 PRIMARY KEY (task_id, attempt)
               ) STRICT;
+            `);
+          }
+          // Version 15: replay the operator's Task retirement events.
+          if (version < 15) {
+            connection.exec(`
+              CREATE TABLE IF NOT EXISTS task_supersessions (
+                task_id TEXT PRIMARY KEY REFERENCES tasks(id),
+                replacement_task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
+                proposal_id TEXT NOT NULL REFERENCES proposals(id),
+                at TEXT NOT NULL
+              ) STRICT;
+              CREATE TABLE IF NOT EXISTS task_withdrawals (
+                task_id TEXT PRIMARY KEY REFERENCES tasks(id),
+                at TEXT NOT NULL
+              ) STRICT;
+              INSERT INTO task_supersessions
+                SELECT subject_id, json_extract(data, '$.replacementTaskId'),
+                  json_extract(data, '$.proposalId'), at
+                FROM events WHERE subject_kind = 'task' AND kind = 'task.superseded';
+              INSERT INTO task_withdrawals
+                SELECT subject_id, at FROM events
+                WHERE subject_kind = 'task' AND kind = 'task.withdrawn';
               PRAGMA user_version=${schemaVersion};
             `);
+            if (connection.query("PRAGMA foreign_key_check").get())
+              throw new Error();
           }
         })
         .immediate();
@@ -1506,16 +1579,26 @@ export class OrchestratorStore {
       const before = this.#taskPolicyOverride(id);
       if (expected !== undefined && expected !== before)
         throw new OrchestratorStoreError("stale-policy");
-      this.#run(
-        "INSERT INTO task_policy VALUES (?, ?) ON CONFLICT (task_id) DO UPDATE SET value = excluded.value",
-        id,
-        value,
-      );
-      this.#event(at, "task.policy-set", "task", id, {
-        origin,
-        before,
-        after: value,
-      });
+      this.#writeTaskIntegrationPolicy(id, before, value, origin, at);
+    });
+  }
+
+  #writeTaskIntegrationPolicy(
+    id: string,
+    before: TaskPolicy,
+    value: TaskPolicy,
+    origin: SettingsOrigin,
+    at: string,
+  ) {
+    this.#run(
+      "INSERT INTO task_policy VALUES (?, ?) ON CONFLICT (task_id) DO UPDATE SET value = excluded.value",
+      id,
+      value,
+    );
+    this.#event(at, "task.policy-set", "task", id, {
+      origin,
+      before,
+      after: value,
     });
   }
 
@@ -1771,7 +1854,8 @@ export class OrchestratorStore {
     return required(
       this.#db
         .query<{ count: number }>(
-          "SELECT count(*) AS count FROM tasks WHERE goal_id = ?",
+          `SELECT count(*) AS count FROM tasks t WHERE goal_id = ?
+           AND NOT EXISTS (SELECT 1 FROM task_supersessions s WHERE s.task_id = t.id)`,
         )
         .get(goalId),
     ).count;
@@ -1780,15 +1864,31 @@ export class OrchestratorStore {
   #taskDependency(goalId: string, id: string) {
     // A Planner batch pins a proposal ID when an earlier Task needs approval.
     return this.#db
-      .query<{ status: TaskRow["status"] }>(
-        "SELECT status FROM tasks WHERE goal_id = ? AND (id = ? OR proposal_id = ?)",
+      .query<{ ref: string; status: TaskRow["status"] }>(
+        `WITH RECURSIVE chain(id, ref, status, depth) AS (
+           SELECT id, ref, status, 0 FROM tasks WHERE goal_id = ?1 AND (id = ?2 OR proposal_id = ?2)
+           UNION ALL
+           SELECT t.id, t.ref, t.status, c.depth + 1 FROM chain c
+           JOIN task_supersessions s ON s.task_id = c.id
+           JOIN tasks t ON t.id = s.replacement_task_id AND t.goal_id = ?1
+           WHERE c.depth < ${maxSupersessionDepth}
+         )
+         SELECT ref, status FROM chain c
+         WHERE NOT EXISTS (SELECT 1 FROM task_supersessions s WHERE s.task_id = c.id)`,
       )
-      .get(goalId, id, id);
+      .get(goalId, id);
   }
 
   #hasDependencies(task: TaskContent): boolean {
-    return task.dependsOn.every(
-      (id) => this.#taskDependency(task.goalId, id) !== null,
+    return task.dependsOn.every((id) => {
+      const dependency = this.#taskDependency(task.goalId, id);
+      return dependency !== null && dependency.status !== "cancelled";
+    });
+  }
+
+  taskDependency(goalId: string, id: string) {
+    return this.#read(() =>
+      this.#taskDependency(this.#goalId(identifier(goalId)), identifier(id)),
     );
   }
 
@@ -1796,6 +1896,7 @@ export class OrchestratorStore {
     if (this.#goalPrBlocksChanges(goal.id)) return "goal-pr-open";
     if (goal.status !== "active") return "goal-inactive";
     if (
+      task.supersedes !== undefined ||
       taskLimitReasons(goal.content, task, this.#taskCount(task.goalId))
         .length !== 0 ||
       !this.#hasDependencies(task)
@@ -1830,6 +1931,8 @@ export class OrchestratorStore {
     expectedPlanningCommit?: string,
   ): PendingReceipt | RegisteredReceipt {
     const input = validateTaskContent(content);
+    if (input.supersedes !== undefined)
+      throw new OrchestratorStoreError("task-constraints");
     this.assertToolchainProfile(input.profile);
     const source = parseOrigin(origin);
     return this.#write((at) => {
@@ -2038,6 +2141,8 @@ export class OrchestratorStore {
       const proposal = proposalRecord(row);
       if (contentDigest(proposal.content) !== row.digest)
         throw new OrchestratorStoreError("stale-digest");
+      if (proposal.kind === "task" && proposal.content.supersedes !== undefined)
+        throw new OrchestratorStoreError("task-constraints");
       const goal =
         proposal.kind === "task"
           ? goalRecord(required(this.#goal(proposal.content.goalId)))
@@ -2103,6 +2208,15 @@ export class OrchestratorStore {
         if (decision === "approve")
           this.#assertGoalPrAllowsChanges(integration.goalId);
         this.#checkIntegrationTask(integration, id);
+        if (
+          answerer.kind === "human" &&
+          answerer.delegate !== undefined &&
+          integrationScopeException(
+            integration,
+            this.#activeGoal(integration.goalId),
+          )
+        )
+          throw new OrchestratorStoreError("approval-forbidden");
       }
       const reviewPaths = details.humanReviewPaths;
       if (reviewPaths?.length) {
@@ -2187,6 +2301,12 @@ export class OrchestratorStore {
         const mismatch = this.#proposalToolchainMismatch(proposal);
         if (mismatch) this.assertToolchainProfile(mismatch);
         if (task) {
+          if (
+            details.invariant === "scope-exception" &&
+            answerer.kind === "human" &&
+            answerer.delegate !== undefined
+          )
+            throw new OrchestratorStoreError("approval-forbidden");
           const error = this.#taskApprovalError(task, goal!);
           if (error) throw new OrchestratorStoreError(error);
         }
@@ -2641,6 +2761,416 @@ export class OrchestratorStore {
       });
       return { id, ref, status, retries } as const;
     });
+  }
+
+  #taskChangeSource(taskId: string) {
+    const task = required(this.#task(identifier(taskId)));
+    const goal = this.#activeGoal(task.goalId);
+    this.#assertGoalPrAllowsChanges(task.goalId);
+    if (task.status !== "registered" && task.status !== "failed")
+      throw new OrchestratorStoreError("invalid-transition");
+    const job = this.#hostCheckJob();
+    if (job && job.status !== "running")
+      throw new OrchestratorStoreError("host-check-blocked");
+    if (
+      job?.taskId === task.id ||
+      this.#db
+        .query(
+          `
+        SELECT 1 FROM executions
+        WHERE task_id = ? AND status IN ('queued', 'running') LIMIT 1
+      `,
+        )
+        .get(task.id)
+    )
+      throw new OrchestratorStoreError("session-busy");
+    return { task, goal };
+  }
+
+  #taskDependents(task: TaskRow) {
+    return this.#db
+      .query<{
+        id: string;
+        ref: string | null;
+        title: string;
+        status: TaskRow["status"] | "pending";
+      }>(
+        `
+      ${taskAncestorsSql}, dependencies(id) AS (
+        SELECT t.id FROM ancestors a JOIN tasks t ON t.id = a.id AND t.goal_id = ?2
+        UNION ALL
+        SELECT t.proposal_id FROM ancestors a JOIN tasks t ON t.id = a.id AND t.goal_id = ?2
+      )
+      SELECT t.id, t.ref, json_extract(t.content_json, '$.title') AS title, t.status
+      FROM tasks t WHERE t.goal_id = ?2 AND t.status <> 'cancelled'
+        AND EXISTS (
+          SELECT 1 FROM json_each(t.content_json, '$.dependsOn') d JOIN dependencies dep ON dep.id = d.value
+        )
+      UNION ALL
+      SELECT p.id, NULL, json_extract(p.content_json, '$.title'), p.status
+      FROM proposals p WHERE p.kind = 'task' AND p.status = 'pending'
+        AND json_extract(p.content_json, '$.goalId') = ?2 AND EXISTS (
+          SELECT 1 FROM json_each(p.content_json, '$.dependsOn') d JOIN dependencies dep ON dep.id = d.value
+        )
+    `,
+      )
+      .all(task.id, task.goalId);
+  }
+
+  previewWithdrawTask(taskId: string) {
+    return this.#read(() =>
+      this.#db
+        .transaction(() => {
+          const { task } = this.#taskChangeSource(taskId);
+          const dependents = this.#taskDependents(task);
+          const { progress } = this.#goalTurnFacts([task.goalId], true).get(
+            task.goalId,
+          )!;
+          return freeze({
+            id: task.id,
+            ref: task.ref,
+            confirm: `withdraw-task ${task.ref} ${task.retries}`,
+            dependents,
+            goalWouldComplete:
+              dependents.length === 0 &&
+              goalTasksComplete({
+                ...progress,
+                retired: (progress.retired ?? 0) + 1,
+              }),
+          });
+        })
+        .deferred(),
+    );
+  }
+
+  withdrawTask(
+    taskId: string,
+    input: { confirm: string },
+    channel: SettingsOrigin,
+  ) {
+    if (channel !== "operator-ui")
+      throw new OrchestratorStoreError("task-change-channel");
+    const { confirm } = fields(input, ["confirm"]);
+    const receipt = this.#write((at) => {
+      const { task } = this.#taskChangeSource(taskId);
+      if (confirm !== `withdraw-task ${task.ref} ${task.retries}`)
+        throw new OrchestratorStoreError("confirmation-mismatch");
+      if (this.#taskDependents(task).length)
+        throw new OrchestratorStoreError("task-has-dependents");
+      this.#setTaskStatus(task.id, "cancelled", "withdrawn", at);
+      this.#run("INSERT INTO task_withdrawals VALUES (?, ?)", task.id, at);
+      this.#event(at, "task.withdrawn", "task", task.id, {
+        origin: { kind: "operator", channel },
+      });
+      return freeze({
+        id: task.id,
+        ref: task.ref,
+        status: "cancelled" as const,
+      });
+    });
+    return receipt;
+  }
+
+  #taskChangeRevision(task: TaskRow) {
+    const { revision } = this.#db
+      .query<{ revision: number }>(
+        `
+      SELECT max(
+        coalesce((SELECT max(rowid) FROM events WHERE subject_kind = 'task' AND subject_id = ?1), 0),
+        coalesce((
+          SELECT max(e.rowid) FROM executions x JOIN events e ON e.subject_id = x.id
+          WHERE x.task_id = ?1 AND e.subject_kind = 'execution'
+        ), 0)
+      ) AS revision
+    `,
+      )
+      .get(task.id)!;
+    return contentDigest({ task, revision });
+  }
+
+  #supersedeContent(
+    task: TaskRow,
+    goal: GoalContent,
+    input: SupersedeTaskInput,
+  ) {
+    const old = taskRecord(task).content;
+    const oldDigest = contentDigest(old);
+    if (oldDigest !== task.digest)
+      throw new OrchestratorStoreError("stale-digest");
+    let addedPaths: string[];
+    try {
+      addedPaths = unique(
+        input.addedPaths,
+        0,
+        64 - old.paths.length,
+        scopePath,
+      );
+    } catch {
+      throw new OrchestratorStoreError("scope-grant-invalid");
+    }
+    const paths = [...old.paths, ...addedPaths];
+    const outsideGoalScope = paths.filter(
+      (path) => !allowsPath(goal.scope.paths, path),
+    );
+    if ([...addedPaths, ...outsideGoalScope].some((path) => path.endsWith("/")))
+      throw new OrchestratorStoreError("scope-grant-directory");
+    if (
+      outsideGoalScope.length > 8 ||
+      (addedPaths.length > 0 && old.actor !== "Executor") ||
+      new Set(paths).size !== paths.length ||
+      addedPaths.some((path) => path.toLowerCase().split("/").includes(".git"))
+    )
+      throw new OrchestratorStoreError("scope-grant-invalid");
+    const scopeDelta: TaskScopeDelta = { addedPaths, outsideGoalScope };
+    const { description, acceptance } = input;
+    let content: TaskContent;
+    try {
+      content = validateTaskContent({
+        ...old,
+        ...(description !== undefined && { description }),
+        ...(acceptance !== undefined && { acceptance }),
+        paths,
+      });
+    } catch {
+      throw new OrchestratorStoreError("task-constraints");
+    }
+    if (contentDigest(content) === oldDigest)
+      throw new OrchestratorStoreError("task-supersede-unchanged");
+    return { content: { ...content, supersedes: task.id }, scopeDelta };
+  }
+
+  #supersedeDetails(
+    task: TaskRow,
+    goal: GoalContent,
+    input: SupersedeTaskInput,
+  ) {
+    const { content, scopeDelta } = this.#supersedeContent(task, goal, input);
+    this.assertToolchainProfile(content.profile);
+    const digest = contentDigest(content);
+    const confirm = `supersede-task ${task.ref} ${digest.slice(0, 12)}`;
+    try {
+      // Event IDs are UUIDs. Measure the serialized event using their exact size.
+      canonicalJson(
+        this.#supersedeEvent(task.id, task.proposalId, digest, scopeDelta),
+        eventDataLimit,
+      );
+    } catch {
+      throw new OrchestratorStoreError("scope-grant-invalid");
+    }
+    return freeze({
+      id: task.id,
+      ref: task.ref,
+      confirm,
+      content,
+      digest,
+      scopeDelta,
+    });
+  }
+
+  #supersedeEvent(
+    replacementTaskId: string,
+    proposalId: string,
+    digest: string,
+    scopeDelta: TaskScopeDelta,
+  ) {
+    return {
+      origin: { kind: "operator", channel: "operator-ui" },
+      replacementTaskId,
+      proposalId,
+      digest,
+      scopeDelta,
+    };
+  }
+
+  previewSupersedeTask(taskId: string, input: SupersedeTaskInput) {
+    const validated = fields(input, [
+      "addedPaths",
+      "description",
+      "acceptance",
+    ]) as SupersedeTaskInput;
+    return this.#read(() =>
+      this.#db
+        .transaction(() => {
+          const { task, goal } = this.#taskChangeSource(taskId);
+          // The confirmation text covers only the replacement content. The
+          // revision pins the source Task, so a retry or other activity
+          // between preview and confirm needs a fresh preview.
+          return freeze({
+            ...this.#supersedeDetails(task, goal, validated),
+            revision: this.#taskChangeRevision(task),
+          });
+        })
+        .deferred(),
+    );
+  }
+
+  async supersedeTask(
+    taskId: string,
+    input: SupersedeTaskInput & { confirm: string; revision: string },
+    channel: SettingsOrigin,
+    scan: CredentialScanner = builtInCredentialScanner,
+  ) {
+    if (channel !== "operator-ui")
+      throw new OrchestratorStoreError("task-change-channel");
+    const {
+      confirm,
+      revision: expectedRevision,
+      ...request
+    } = fields(input, [
+      "addedPaths",
+      "description",
+      "acceptance",
+      "confirm",
+      "revision",
+    ]) as SupersedeTaskInput & { confirm: string; revision: string };
+    const { preview, revision, screen } = this.#read(() =>
+      this.#db
+        .transaction(() => {
+          const { task, goal } = this.#taskChangeSource(taskId);
+          const preview = this.#supersedeDetails(task, goal, request);
+          const revision = this.#taskChangeRevision(task);
+          if (confirm !== preview.confirm || expectedRevision !== revision)
+            throw new OrchestratorStoreError("confirmation-mismatch");
+          return {
+            preview,
+            revision,
+            screen: [
+              ...new Set([
+                ...preview.scopeDelta.addedPaths,
+                ...preview.scopeDelta.outsideGoalScope,
+              ]),
+              ...(request.description === undefined
+                ? []
+                : [preview.content.description]),
+              ...(request.acceptance === undefined
+                ? []
+                : preview.content.acceptance),
+            ],
+          };
+        })
+        .deferred(),
+    );
+    try {
+      await scan(...screen);
+    } catch {
+      throw new OrchestratorStoreError("scope-grant-credential");
+    }
+    const receipt = this.#write((at) => {
+      const { task, goal } = this.#taskChangeSource(preview.id);
+      if (this.#taskChangeRevision(task) !== revision)
+        throw new OrchestratorStoreError("confirmation-mismatch");
+      const count = this.#taskCount(task.goalId) - 1;
+      const { content, scopeDelta, digest } = preview;
+      if (
+        taskLimitReasons(goal, content, count).length ||
+        !this.#hasDependencies(content) ||
+        this.#db
+          .query(
+            `${taskAncestorsSql} SELECT 1 FROM ancestors WHERE depth = ${maxSupersessionDepth}`,
+          )
+          .get(task.id)
+      )
+        throw new OrchestratorStoreError("task-constraints");
+      const operator = { kind: "operator", channel } as const;
+      const scope = fitsScope(goal, content, count);
+      const { gate, loosening, ...policy } = this.#taskPolicy(
+        content,
+        goal,
+        operator,
+        scope.ok,
+      );
+      const setting: EffectivePolicy =
+        policy.source === "invariant"
+          ? policy
+          : loosening.length
+            ? {
+                policy: "human",
+                source: "invariant",
+                invariant: "policy-loosening",
+              }
+            : policy.policy === "human"
+              ? policy
+              : { policy: "human", source: "request" };
+      const row = this.#newProposal(
+        "task",
+        content,
+        { kind: "operator" },
+        "pending",
+        at,
+      );
+      this.#event(at, "task.proposed", "proposal", row.id, {
+        digest,
+        gate,
+        ...policy,
+        loosening,
+        reasons: scope.ok ? [] : scope.reasons,
+      });
+      const approvalId = randomUUID();
+      this.#run(
+        "UPDATE proposals SET status = 'approved', decided_at = ? WHERE id = ?",
+        at,
+        row.id,
+      );
+      this.#run(
+        "INSERT INTO approvals VALUES (?, ?, ?, ?, 'human', ?, 'human', ?, 'approve', ?, ?, NULL, NULL, NULL)",
+        approvalId,
+        row.id,
+        gate,
+        digest,
+        setting.source,
+        canonicalJson({ kind: "human", channel }),
+        at,
+        canonicalJson(setting),
+      );
+      this.#event(at, "proposal.decided", "proposal", row.id, {
+        approvalId,
+        digest,
+        gate,
+        ...setting,
+        decision: "approve",
+        answererKind: "human",
+        origin: operator,
+      });
+      const replacementTaskId = this.#registerTask(row, content, at);
+      this.#event(at, "task.registered", "task", replacementTaskId, {
+        proposalId: row.id,
+        goalId: task.goalId,
+      });
+      if (this.#taskPolicyOverride(task.id) === "human")
+        this.#writeTaskIntegrationPolicy(
+          replacementTaskId,
+          "rule",
+          "human",
+          channel,
+          at,
+        );
+      this.#setTaskStatus(task.id, "cancelled", "superseded", at);
+      this.#run(
+        "INSERT INTO task_supersessions VALUES (?, ?, ?, ?)",
+        task.id,
+        replacementTaskId,
+        row.id,
+        at,
+      );
+      this.#event(
+        at,
+        "task.superseded",
+        "task",
+        task.id,
+        this.#supersedeEvent(replacementTaskId, row.id, digest, scopeDelta),
+      );
+      return freeze({
+        id: task.id,
+        ref: task.ref,
+        status: "cancelled" as const,
+        replacementTaskId,
+        replacementRef: required(this.#task(replacementTaskId)).ref,
+        proposalId: row.id,
+        digest,
+        scopeDelta,
+      });
+    });
+    return receipt;
   }
 
   #taskRetryOverrideCount(taskId: string) {
@@ -3453,7 +3983,8 @@ export class OrchestratorStore {
             this.#db
               .query(
                 `SELECT rowid, * FROM events
-                WHERE kind IN ('task.integrated', 'goal.registered', 'goal.status', 'goal.auto-merge-set',
+                WHERE kind IN ('task.integrated', 'task.superseded', 'task.withdrawn',
+                  'goal.registered', 'goal.status', 'goal.auto-merge-set',
                   'goal.base-pinned', 'goal.base-updated', 'proposal.created', 'human-review.paths')
                   OR kind LIKE 'publish.%'
                   OR (kind IN ('host-check.passed', 'host-check.finished', 'host-check.failed')
@@ -3464,8 +3995,19 @@ export class OrchestratorStore {
               .all(taskId, proposalId),
             this.#db
               .query(
-                "SELECT id, planning_commit, base_commit, json_extract(content_json, '$.policies') FROM goals ORDER BY id",
+                "SELECT id, planning_commit, base_commit, content_json, digest FROM goals ORDER BY id",
               )
+              .all(),
+            this.#db
+              .query(
+                "SELECT id, goal_id, proposal_id, content_json, digest FROM tasks ORDER BY id",
+              )
+              .all(),
+            this.#db
+              .query("SELECT * FROM task_supersessions ORDER BY task_id")
+              .all(),
+            this.#db
+              .query("SELECT * FROM task_withdrawals ORDER BY task_id")
               .all(),
             this.#db
               .query(
@@ -3615,7 +4157,8 @@ export class OrchestratorStore {
           else this.#setTaskStatus(task.id, "failed", failure, at);
           return;
         }
-        const { proposal, task, approval } = this.#approvedHostCheck(id);
+        const { proposal, task, approval, approver } =
+          this.#approvedHostCheck(id);
         if (
           results.length !== proposal.content.hostCheck.checks.length ||
           results.some(
@@ -3658,7 +4201,16 @@ export class OrchestratorStore {
           integration.humanReviewPaths?.length
         )
           return;
-        const answerer = parseAnswerer(JSON.parse(approval.answererJson));
+        const setting = {
+          policy: "human",
+          source: "invariant",
+          ...(integrationScopeException(
+            content,
+            this.#activeGoal(task.goalId),
+          ) && {
+            invariant: "scope-exception",
+          }),
+        };
         this.#run(
           "UPDATE host_check_runs SET integration_proposal_id = ? WHERE proposal_id = ?",
           integration.id,
@@ -3675,17 +4227,16 @@ export class OrchestratorStore {
           approvalId,
           integration.id,
           integration.digest,
-          canonicalJson(answerer),
+          canonicalJson(approver),
           at,
-          canonicalJson({ policy: "human", source: "invariant" }),
+          canonicalJson(setting),
           canonicalJson([]),
         );
         this.#event(at, "proposal.decided", "proposal", integration.id, {
           approvalId,
           digest: integration.digest,
           gate: "integration",
-          policy: "human",
-          source: "invariant",
+          ...setting,
           decision: "approve",
           answererKind: "human",
           hostCheckApprovalId: approval.id,
@@ -3937,6 +4488,11 @@ ${result.tail}`,
     const answerer = parseAnswerer(JSON.parse(approval.answererJson));
     if (
       answerer.kind !== approval.answererKind ||
+      (integrationScopeException(
+        proposal.content,
+        this.#activeGoal(proposal.content.goalId),
+      ) &&
+        (answerer.kind !== "human" || answerer.delegate !== undefined)) ||
       (answerer.kind === "agent" &&
         (approval.policy !== "agent" ||
           proposalAnswerRequirements(proposal, "agent", [])
@@ -4660,9 +5216,8 @@ ${result.tail}`,
       !facts.queued &&
       !facts.runningActor &&
       !facts.executionActor &&
-      facts.progress.done === facts.progress.total &&
-      (status === "done" ||
-        (facts.progress.total > 0 && facts.exportable === 1))
+      goalTasksComplete(facts.progress) &&
+      (status === "done" || facts.exportable === 1)
     );
   }
 
@@ -6334,7 +6889,24 @@ ${result.tail}`,
 
   #plannerCategory(task: ReturnType<typeof taskRecord>) {
     if (!task.content.category) return;
-    const proposal = proposalRecord(required(this.#proposal(task.proposalId)));
+    const original =
+      task.content.supersedes === undefined
+        ? task
+        : required(
+            this.#db
+              .query<{ proposalId: string }>(
+                `
+        ${taskAncestorsSql}
+        SELECT t.proposal_id AS proposalId FROM ancestors a
+        JOIN tasks t ON t.id = a.id AND t.goal_id = ?2
+        ORDER BY a.depth DESC LIMIT 1
+      `,
+              )
+              .get(task.id, task.goalId),
+          );
+    const proposal = proposalRecord(
+      required(this.#proposal(original.proposalId)),
+    );
     if (proposal.source.kind === "actor" && proposal.source.actor === "Planner")
       return task.content.category;
   }
@@ -6401,7 +6973,10 @@ ${result.tail}`,
     const evidence = proposal && this.#integrationDiffSize(proposal.id);
     const invariant =
       proposal &&
-      (integrationInvariant(proposal) ??
+      ((integrationScopeException(proposal.content, goal)
+        ? "scope-exception"
+        : undefined) ??
+        integrationInvariant(proposal) ??
         (!evidence && proposal.status === "pending"
           ? "integration-symlink-evidence"
           : undefined));
@@ -7283,7 +7858,7 @@ ${result.tail}`,
           taskTitle: string | null;
           startedAt: string | null;
           queuedAt: string | null;
-          waitingFor: string | null;
+          dependsOn: string | null;
           preparingEnvironment: "build" | "resolve" | "update" | null;
         }>(
           `
@@ -7292,7 +7867,7 @@ ${result.tail}`,
           FROM executions WHERE status IN ('queued', 'running')
         )
         SELECT id, actor, mode, status, goalId, goalRef, goalTitle, taskId, taskRef, taskTitle, startedAt,
-          queuedAt, waitingFor, preparingEnvironment
+          queuedAt, dependsOn, preparingEnvironment
         FROM (
           SELECT x.id, x.actor, x.mode, x.status, g.id AS goalId, g.ref AS goalRef,
             json_extract(g.content_json, '$.title') AS goalTitle, t.id AS taskId,
@@ -7302,7 +7877,7 @@ ${result.tail}`,
               SELECT e.at FROM events e WHERE e.subject_id = x.id
                 AND e.subject_kind = 'execution' AND e.kind = 'execution.queued' LIMIT 1
             ) END AS queuedAt,
-            NULL AS waitingFor,
+            NULL AS dependsOn,
             (SELECT CASE WHEN e.kind = 'environment.started' AND json_extract(e.data, '$.cacheHit') = 0
               THEN json_extract(e.data, '$.operation') END
              FROM events e WHERE e.subject_id = x.id AND e.subject_kind = 'execution'
@@ -7318,10 +7893,7 @@ ${result.tail}`,
             coalesce((SELECT e.at FROM events e WHERE e.subject_id = t.id
               AND e.subject_kind = 'task' AND e.kind = 'task.retried'
               ORDER BY e.rowid DESC LIMIT 1), t.created_at),
-            (SELECT json_group_array(dependency.ref ORDER BY prerequisite.key)
-              FROM json_each(t.content_json, '$.dependsOn') prerequisite
-              LEFT JOIN tasks dependency ON dependency.id = prerequisite.value
-              WHERE dependency.status IS NOT 'succeeded'),
+            json_extract(t.content_json, '$.dependsOn'),
             NULL, 1, t.rowid
           FROM tasks t JOIN goals g ON g.id = t.goal_id
           WHERE t.status = 'registered' AND g.status = 'active'
@@ -7330,19 +7902,29 @@ ${result.tail}`,
       `,
         )
         .all()
-        .map(({ preparingEnvironment, queuedAt, waitingFor, ...row }) => ({
-          ...row,
-          ...(queuedAt && { queuedAt }),
-          ...(waitingFor &&
-            waitingFor !== "[]" && {
-              waitingFor: JSON.parse(waitingFor) as (string | null)[],
+        .map(({ preparingEnvironment, queuedAt, dependsOn, ...row }) => {
+          const waitingFor =
+            row.goalId && dependsOn
+              ? (JSON.parse(dependsOn) as string[]).flatMap((id) => {
+                  const dependency = this.#taskDependency(row.goalId!, id);
+                  return dependency?.status === "succeeded"
+                    ? []
+                    : [dependency?.ref ?? null];
+                })
+              : [];
+          return {
+            ...row,
+            ...(queuedAt && { queuedAt }),
+            ...(waitingFor.length > 0 && { waitingFor }),
+            ...(preparingEnvironment && {
+              preparingEnvironment: true as const,
             }),
-          ...(preparingEnvironment && { preparingEnvironment: true as const }),
-          ...(preparingEnvironment === "resolve" ||
-          preparingEnvironment === "update"
-            ? { resolvingDependencies: true as const }
-            : {}),
-        })),
+            ...(preparingEnvironment === "resolve" ||
+            preparingEnvironment === "update"
+              ? { resolvingDependencies: true as const }
+              : {}),
+          };
+        }),
     );
   }
 
@@ -7449,6 +8031,7 @@ ${result.tail}`,
           goalId: string;
           total: number;
           done: number;
+          retired: number;
           failed: number;
           cancelled: number;
           running: number;
@@ -7471,6 +8054,10 @@ ${result.tail}`,
            ), task_facts AS (
              SELECT t.goal_id, count(*) AS total,
                count(*) FILTER (WHERE t.status = 'succeeded') AS done,
+               count(*) FILTER (WHERE t.status = 'cancelled' AND (
+                 EXISTS (SELECT 1 FROM task_supersessions s WHERE s.task_id = t.id)
+                 OR EXISTS (SELECT 1 FROM task_withdrawals w WHERE w.task_id = t.id)
+               )) AS retired,
                count(*) FILTER (WHERE t.status = 'failed') AS failed,
                count(*) FILTER (WHERE t.status = 'cancelled') AS cancelled,
                count(*) FILTER (WHERE t.status = 'running') AS running,
@@ -7493,6 +8080,7 @@ ${result.tail}`,
            )
            SELECT g.id AS goalId, coalesce(t.total, 0) AS total,
              coalesce(t.done, 0) AS done, coalesce(t.failed, 0) AS failed,
+             coalesce(t.retired, 0) AS retired,
              coalesce(t.running, 0) AS running, coalesce(t.cancelled, 0) AS cancelled,
              coalesce(t.awaitingIntegration, 0) AS awaitingIntegration,
              failed.ref AS failedRef, coalesce((
@@ -7506,7 +8094,7 @@ ${result.tail}`,
              (coalesce(e.queued, 0) OR (g.status = 'active' AND coalesce(t.registered, 0))) AS queued,
              coalesce(e.planned, 0) AS planned,
              (g.base_commit IS NOT NULL OR (
-               (g.status = 'done' OR (t.total > 0 AND t.total = t.done)) AND EXISTS (
+               (g.status = 'done' OR (t.done > 0 AND t.total = t.done + t.retired)) AND EXISTS (
                  SELECT 1 FROM tasks task JOIN events ev ON ev.subject_id = task.id
                  WHERE task.goal_id = g.id AND ev.subject_kind = 'task' AND ev.kind = 'task.integrated'
                    AND json_extract(ev.data, '$.head') IS NOT NULL
@@ -7537,6 +8125,7 @@ ${result.tail}`,
             goalId,
             total,
             done,
+            retired,
             failed,
             cancelled,
             running,
@@ -7553,6 +8142,7 @@ ${result.tail}`,
                 running,
                 awaitingIntegration,
                 ...(cancelled > 0 && { cancelled }),
+                ...(retired > 0 && { retired }),
               },
               approvals: approvals.get(goalId) ?? 0,
               hostCheck: hostCheckByGoal.get(goalId),

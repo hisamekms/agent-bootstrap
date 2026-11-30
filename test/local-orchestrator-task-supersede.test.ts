@@ -1,0 +1,1184 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
+import { test } from "node:test";
+import {
+  canonicalJson,
+  contentDigest,
+  goalBranch,
+  validateTaskContent,
+} from "../src/local-orchestrator/model.ts";
+import {
+  operatorGoal,
+  operatorGoalList,
+  operatorTask,
+} from "../src/local-orchestrator/operator-read.ts";
+import {
+  answerFromPanel,
+  answerManyFromPanel,
+  parsePanelAnswer,
+} from "../src/local-orchestrator/proposal-answer.ts";
+import {
+  type Answerer,
+  type OrchestratorStore,
+} from "../src/local-orchestrator/store.ts";
+import { remoteGoalBranch } from "../src/publish/journal.ts";
+import {
+  openTestStore,
+  orchestratorFixture,
+} from "./local-orchestrator-fixture.ts";
+
+const host = { kind: "host" } as const;
+const operator = { kind: "operator" } as const;
+const human = { kind: "human", channel: "operator-ui" } as const;
+const delegate = {
+  kind: "human",
+  delegate: {
+    agent: "claude-code",
+    session: "fixture",
+    authorization: "fixture",
+  },
+} as const;
+const budgets = { maxExecutionMs: 1000, maxRetries: 1, maxTokens: 500 };
+const goalContent = {
+  title: "Goal",
+  description: "",
+  acceptance: ["Pass"],
+  scope: {
+    paths: ["src/"],
+    profiles: ["base"],
+    actors: ["Executor", "Researcher"],
+    maxTasks: 3,
+    budgets,
+  },
+};
+const taskContent = {
+  title: "Task",
+  description: "",
+  acceptance: ["Pass"],
+  actor: "Executor",
+  profile: "base",
+  paths: ["src/a.ts"],
+  dependsOn: [],
+  budgets,
+};
+const grant = { addedPaths: ["package.json"] };
+const edit = { addedPaths: [], description: "Updated instructions" };
+const base = "a".repeat(40);
+type Store = OrchestratorStore;
+type Proposal = { id: string; digest: string };
+type Database = {
+  exec(sql: string): void;
+  query(sql: string): {
+    all(): unknown[];
+    get(...parameters: string[]): unknown;
+    run(...parameters: string[]): void;
+  };
+  [Symbol.dispose](): void;
+};
+const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
+  Database: new (filename: string) => Database;
+};
+
+function approve(store: Store, row: Proposal, answerer: Answerer = human) {
+  return store.decide(row.id, {
+    digest: row.digest,
+    decision: "approve",
+    answerer,
+  });
+}
+
+function goal(store: Store) {
+  return approve(store, store.proposeGoal(goalContent, operator)).goalId!;
+}
+
+function register(store: Store, goalId: string, overrides: object = {}) {
+  const result = store.proposeTask(
+    { ...taskContent, goalId, ...overrides },
+    host,
+  );
+  if (result.status === "registered") return result.taskId;
+  return approve(store, result).taskId!;
+}
+
+function fail(store: Store, id: string) {
+  assert.ok(store.claimTask(id));
+  store.failTask(id, "path-violation", [
+    { path: "package.json", symlink: false },
+  ]);
+}
+
+function withdraw(store: Store, id: string) {
+  const { confirm } = store.previewWithdrawTask(id);
+  return store.withdrawTask(id, { confirm }, "operator-ui");
+}
+
+function supersede(
+  store: Store,
+  id: string,
+  input: Parameters<Store["previewSupersedeTask"]>[1] = edit,
+) {
+  const { confirm, revision } = store.previewSupersedeTask(id, input);
+  return store.supersedeTask(
+    id,
+    { ...input, confirm, revision },
+    "operator-ui",
+  );
+}
+
+function integrateProposal(
+  store: Store,
+  taskId: string,
+  changedPaths = ["src/a.ts"],
+) {
+  const { goalId } = store.getTask(taskId)!;
+  assert.ok(store.claimTask(taskId));
+  const execution = store.createExecution({
+    taskId,
+    actor: "Reviewer",
+    mode: "review",
+    requestedBy: host,
+  });
+  store.startExecution(execution.id);
+  const pin = {
+    base: store.goalIntegrationHead(goalId) ?? base,
+    candidate: "b" + randomUUID().replaceAll("-", "") + "0000000",
+    digest: "c".repeat(64),
+  };
+  store.finishExecution(execution.id, "succeeded", { review: "pass", pin });
+  return store.proposeIntegration(
+    {
+      taskId,
+      goalId,
+      branch: goalBranch(goalId),
+      ...pin,
+      changedPaths,
+      verified: true,
+      symlinks: [],
+      review: { result: "pass" },
+    },
+    execution.id,
+  );
+}
+
+function finishIntegration(store: Store, proposal: Proposal) {
+  const { approvalId } = store.approvedIntegration(proposal.id);
+  store.beginIntegration(proposal.id, proposal.digest, approvalId);
+  store.assertIntegrationAuthorization(proposal.id, approvalId);
+  store.finishIntegration(proposal.id, "completed", "fixture");
+}
+
+function runTask(store: Store, id: string) {
+  const proposal = integrateProposal(store, id);
+  approve(store, proposal);
+  finishIntegration(store, proposal);
+}
+
+function counts(db: Database) {
+  return db
+    .query(
+      `SELECT
+    (SELECT count(*) FROM proposals) AS proposals,
+    (SELECT count(*) FROM approvals) AS approvals,
+    (SELECT count(*) FROM tasks) AS tasks,
+    (SELECT count(*) FROM task_supersessions) AS supersessions,
+    (SELECT count(*) FROM task_withdrawals) AS withdrawals,
+    (SELECT count(*) FROM events) AS events`,
+    )
+    .get();
+}
+
+test("supersedes is optional canonical content, and ordinary proposals and answers reject it", async () => {
+  using state = orchestratorFixture("lo-supersede-");
+  const { store } = state;
+  const goalId = goal(store);
+  const ordinary = { ...taskContent, goalId };
+  const existing = register(store, goalId);
+  const extra = { ...ordinary, supersedes: existing };
+  assert.equal(
+    canonicalJson(validateTaskContent(ordinary)),
+    canonicalJson(ordinary),
+  );
+  assert.equal(
+    contentDigest(validateTaskContent(ordinary)),
+    contentDigest(ordinary),
+  );
+  assert.deepEqual(validateTaskContent(extra), extra);
+  assert.notEqual(contentDigest(extra), contentDigest(ordinary));
+  for (const origin of [
+    operator,
+    host,
+    ...(
+      ["Planner", "Concierge", "Executor", "Reviewer", "Researcher"] as const
+    ).map((actor) => ({ kind: "actor", actor }) as const),
+  ]) {
+    assert.throws(() => store.proposeTask(extra, origin), {
+      code: "task-constraints",
+    });
+  }
+  store.setGoalPolicy(goalId, "task-registration", "agent", "operator-ui");
+  const pending = store.proposeTask(ordinary, operator);
+  assert.equal(pending.status, "pending");
+  using db = new Database(state.filename);
+  db.query(
+    "UPDATE proposals SET content_json = ?, digest = ? WHERE id = ?",
+  ).run(canonicalJson(extra), contentDigest(extra), pending.id);
+  assert.throws(
+    () => approve(store, { id: pending.id, digest: contentDigest(extra) }),
+    { code: "task-constraints" },
+  );
+  const answer = parsePanelAnswer({
+    id: pending.id,
+    digest: contentDigest(extra),
+    decision: "approve",
+    takeover: true,
+  });
+  assert.deepEqual(await answerFromPanel(store, state.root, answer), {
+    id: pending.id,
+    error: { code: "task-constraints" },
+  });
+  store.setGoalPolicy(goalId, "task-registration", "human", "operator-ui");
+  assert.deepEqual(
+    await answerManyFromPanel(store, state.root, {
+      answers: [
+        { id: pending.id, digest: contentDigest(extra), decision: "approve" },
+      ],
+    }),
+    [{ id: pending.id, error: { code: "task-constraints" } }],
+  );
+  assert.equal(store.getProposal(pending.id)?.status, "pending");
+  assert.equal(store.listTasks(goalId).length, 1);
+});
+
+for (const source of ["registered", "failed"] as const) {
+  test(`withdraw and supersede accept ${source} Tasks and close old problems`, async () => {
+    using state = orchestratorFixture("lo-supersede-");
+    const { store } = state;
+    const id = goal(store);
+    const old = register(store, id);
+    const removed = register(store, id);
+    if (source === "failed") {
+      fail(store, old);
+      fail(store, removed);
+      assert.equal(store.inboxRows(false, "", true).length, 2);
+    }
+    const receipt = await supersede(store, old, grant);
+    const replacement = store.getTask(receipt.replacementTaskId)!;
+    assert.equal(replacement.status, "registered");
+    assert.deepEqual(replacement.content, {
+      ...store.getTask(old)!.content,
+      paths: ["src/a.ts", "package.json"],
+      supersedes: old,
+    });
+    using db = new Database(state.filename);
+    assert.deepEqual(
+      db
+        .query(
+          `
+      SELECT answerer_json FROM approvals WHERE proposal_id = ?
+    `,
+        )
+        .get(receipt.proposalId),
+      { answerer_json: canonicalJson(human) },
+    );
+    assert.partialDeepStrictEqual(
+      store.getProposalDetails(receipt.proposalId),
+      {
+        status: "approved",
+        gate: "task-registration",
+        origin: operator,
+        digest: receipt.digest,
+        policy: "human",
+        invariant: "scope-exception",
+      },
+    );
+    assert.deepEqual(receipt.scopeDelta, {
+      addedPaths: ["package.json"],
+      outsideGoalScope: ["package.json"],
+    });
+    assert.partialDeepStrictEqual(
+      store.listEvents({ subjectId: old, limit: 2 }),
+      [
+        {
+          kind: "task.superseded",
+          data: {
+            origin: { kind: "operator", channel: "operator-ui" },
+            replacementTaskId: replacement.id,
+            proposalId: receipt.proposalId,
+            digest: receipt.digest,
+            scopeDelta: receipt.scopeDelta,
+          },
+        },
+        {
+          kind: "task.status",
+          data: { status: "cancelled", code: "superseded" },
+        },
+      ],
+    );
+    withdraw(store, removed);
+    assert.partialDeepStrictEqual(
+      store.listEvents({ subjectId: removed, limit: 2 }),
+      [
+        {
+          kind: "task.withdrawn",
+          data: { origin: { kind: "operator", channel: "operator-ui" } },
+        },
+        {
+          kind: "task.status",
+          data: { status: "cancelled", code: "withdrawn" },
+        },
+      ],
+    );
+    for (const retired of [old, removed]) {
+      assert.equal(operatorTask(store, retired)?.canRetry, false);
+      assert.throws(() => store.retryTask(retired, 0), {
+        code: "invalid-transition",
+      });
+    }
+    assert.deepEqual(store.inboxRows(false, "", true), []);
+    assert.deepEqual(
+      store.inboxRows(false, "").filter((row) => row.kind === "task-failed"),
+      [],
+    );
+  });
+}
+
+test("both primitives decline every other source state and an inactive Goal", async () => {
+  using state = orchestratorFixture("lo-supersede-");
+  const { store } = state;
+  const goalId = goal(store);
+  const taskId = register(store, goalId);
+  using db = new Database(state.filename);
+  for (const status of [
+    "running",
+    "awaiting-integration",
+    "awaiting-host-check",
+    "succeeded",
+    "cancelled",
+  ]) {
+    db.query("UPDATE tasks SET status = ? WHERE id = ?").run(status, taskId);
+    assert.throws(
+      () => store.withdrawTask(taskId, { confirm: "" }, "operator-ui"),
+      { code: "invalid-transition" },
+    );
+    await assert.rejects(
+      store.supersedeTask(
+        taskId,
+        { ...edit, confirm: "", revision: "" },
+        "operator-ui",
+      ),
+      { code: "invalid-transition" },
+    );
+  }
+  db.query("UPDATE goals SET status = 'cancelled' WHERE id = ?").run(goalId);
+  assert.throws(() => store.previewWithdrawTask(taskId), {
+    code: "goal-inactive",
+  });
+  assert.throws(() => store.previewSupersedeTask(taskId, edit), {
+    code: "goal-inactive",
+  });
+});
+
+test("channel and confirmation are required, and retry invalidates old confirmations", async () => {
+  using state = orchestratorFixture("lo-supersede-");
+  const { store } = state;
+  const id = register(store, goal(store));
+  fail(store, id);
+  const withdrawal = store.previewWithdrawTask(id);
+  const replacement = store.previewSupersedeTask(id, grant);
+  assert.equal(withdrawal.confirm, "withdraw-task G1-1 0");
+  assert.equal(
+    replacement.confirm,
+    `supersede-task G1-1 ${replacement.digest.slice(0, 12)}`,
+  );
+  assert.equal(replacement.digest, contentDigest(replacement.content));
+  assert.throws(() => store.withdrawTask("not-found", withdrawal, "cli"), {
+    code: "task-change-channel",
+  });
+  await assert.rejects(
+    store.supersedeTask(
+      "not-found",
+      {
+        ...grant,
+        confirm: replacement.confirm,
+        revision: replacement.revision,
+      },
+      "cli",
+    ),
+    { code: "task-change-channel" },
+  );
+  assert.throws(
+    () =>
+      store.withdrawTask(
+        id,
+        { confirm: withdrawal.confirm + " " },
+        "operator-ui",
+      ),
+    { code: "confirmation-mismatch" },
+  );
+  await assert.rejects(
+    store.supersedeTask(
+      id,
+      { ...grant, confirm: "wrong", revision: replacement.revision },
+      "operator-ui",
+    ),
+    { code: "confirmation-mismatch" },
+  );
+  await assert.rejects(
+    store.supersedeTask(
+      id,
+      {
+        ...grant,
+        description: "Different",
+        confirm: replacement.confirm,
+        revision: replacement.revision,
+      },
+      "operator-ui",
+    ),
+    { code: "confirmation-mismatch" },
+  );
+  store.retryTask(id, 0);
+  assert.equal(store.previewWithdrawTask(id).confirm, "withdraw-task G1-1 1");
+  assert.throws(
+    () =>
+      store.withdrawTask(id, { confirm: withdrawal.confirm }, "operator-ui"),
+    { code: "confirmation-mismatch" },
+  );
+  await assert.rejects(
+    store.supersedeTask(
+      id,
+      {
+        ...grant,
+        confirm: replacement.confirm,
+        revision: replacement.revision,
+      },
+      "operator-ui",
+    ),
+    { code: "confirmation-mismatch" },
+  );
+  // The same grant can be previewed again; the fresh preview pins the new state.
+  const updated = store.previewSupersedeTask(id, grant);
+  assert.equal(updated.confirm, replacement.confirm);
+  assert.notEqual(updated.revision, replacement.revision);
+  const receipt = await store.supersedeTask(
+    id,
+    { ...grant, confirm: updated.confirm, revision: updated.revision },
+    "operator-ui",
+  );
+  assert.ok(receipt.replacementTaskId);
+});
+
+test("supersede rechecks the source after an asynchronous credential scan", async () => {
+  using state = orchestratorFixture("lo-supersede-");
+  const { store } = state;
+  const id = register(store, goal(store));
+  const { confirm, revision } = store.previewSupersedeTask(id, grant);
+  await assert.rejects(
+    store.supersedeTask(
+      id,
+      { ...grant, confirm, revision },
+      "operator-ui",
+      async () => {
+        fail(store, id);
+        store.retryTask(id, 0);
+      },
+    ),
+    { code: "confirmation-mismatch" },
+  );
+  assert.equal(store.getTask(id)?.retries, 1);
+  assert.equal(store.listTasks(store.getTask(id)!.goalId).length, 1);
+});
+
+test("a preview stays valid across a store reopen while the source is unchanged", async () => {
+  using state = orchestratorFixture("lo-supersede-");
+  const taskId = register(state.store, goal(state.store));
+  const { confirm, revision } = state.store.previewSupersedeTask(taskId, grant);
+  state.store.close();
+  using reopened = openTestStore(state.filename);
+  assert.ok(
+    (
+      await reopened.store.supersedeTask(
+        taskId,
+        { ...grant, confirm, revision },
+        "operator-ui",
+      )
+    ).replacementTaskId,
+  );
+});
+
+test("a supersession audit failure rolls back all writes", async () => {
+  using state = orchestratorFixture("lo-supersede-");
+  const { store } = state;
+  const id = register(store, goal(store));
+  fail(store, id);
+  const before = store.getTask(id);
+  const { confirm, revision } = store.previewSupersedeTask(id, grant);
+  using db = new Database(state.filename);
+  db.exec(`CREATE TRIGGER abort_supersession BEFORE INSERT ON events
+    WHEN NEW.kind = 'task.superseded'
+    BEGIN SELECT RAISE(ABORT, 'fixture rollback'); END`);
+  const original = counts(db);
+  await assert.rejects(
+    store.supersedeTask(id, { ...grant, confirm, revision }, "operator-ui"),
+    { code: "write-failed" },
+  );
+  assert.deepEqual(counts(db), original);
+  assert.deepEqual(store.getTask(id), before);
+});
+
+test("Task and pending proposal dependents block withdraw by either ID", async () => {
+  using state = orchestratorFixture("lo-supersede-");
+  const { store } = state;
+  const id = goal(store);
+  const source = register(store, id);
+  const proposalId = store.getTask(source)!.proposalId;
+  const linked = register(store, id, {
+    title: "Registered",
+    dependsOn: [source],
+  });
+  const pending = store.proposeTask(
+    {
+      ...taskContent,
+      goalId: id,
+      title: "Pending",
+      paths: ["other.ts"],
+      dependsOn: [proposalId],
+    },
+    operator,
+  );
+  assert.equal(pending.status, "pending");
+  const preview = store.previewWithdrawTask(source);
+  assert.deepEqual(preview.dependents, [
+    { id: linked, ref: "G1-2", title: "Registered", status: "registered" },
+    { id: pending.id, ref: null, title: "Pending", status: "pending" },
+  ]);
+  assert.throws(
+    () =>
+      store.withdrawTask(source, { confirm: preview.confirm }, "operator-ui"),
+    { code: "task-has-dependents" },
+  );
+  withdraw(store, linked);
+  assert.throws(() => withdraw(store, source), { code: "task-has-dependents" });
+  store.decide(pending.id, {
+    digest: pending.digest,
+    decision: "reject",
+    answerer: human,
+  });
+  assert.equal(withdraw(store, source).status, "cancelled");
+});
+
+test("dependency readiness and operator hints follow two supersession links", async () => {
+  using state = orchestratorFixture("lo-supersede-");
+  const { store } = state;
+  const id = goal(store);
+  const old = register(store, id);
+  const dependent = register(store, id, {
+    dependsOn: [store.getTask(old)!.proposalId],
+  });
+  const first = await supersede(store, old);
+  assert.deepEqual(
+    store.readyTasks(10, []).map(({ id }) => id),
+    [first.replacementTaskId],
+  );
+  assert.throws(() => withdraw(store, first.replacementTaskId), {
+    code: "task-has-dependents",
+  });
+  const last = await supersede(store, first.replacementTaskId, {
+    ...edit,
+    description: "Second revision",
+  });
+  assert.deepEqual(
+    store.readyTasks(10, []).map(({ id }) => id),
+    [last.replacementTaskId],
+  );
+  assert.deepEqual(
+    operatorGoal(store, id)?.tasks.find(({ id }) => id === dependent)
+      ?.waitingFor,
+    [last.replacementRef],
+  );
+  assert.deepEqual(
+    store.activityRows().find(({ taskId }) => taskId === dependent)?.waitingFor,
+    [last.replacementRef],
+  );
+  runTask(store, last.replacementTaskId);
+  assert.deepEqual(
+    store.readyTasks(10, []).map(({ id }) => id),
+    [dependent],
+  );
+  assert.equal(
+    operatorGoal(store, id)?.tasks.find(({ id }) => id === dependent)
+      ?.waitingFor,
+    undefined,
+  );
+  assert.equal(
+    store.activityRows().find(({ taskId }) => taskId === dependent)?.waitingFor,
+    undefined,
+  );
+});
+
+test("only succeeded and explicitly retired Tasks count toward completion", async () => {
+  using state = orchestratorFixture("lo-supersede-");
+  const { store } = state;
+  const id = goal(store);
+  const ran = register(store, id);
+  const unused = register(store, id);
+  runTask(store, ran);
+  assert.equal(store.goalIsPublishReady(id), false);
+  store.goalPublishOptIn();
+  assert.equal(
+    store.listEvents({ subjectId: id, limit: 1 })[0]?.kind,
+    "publish.awaiting-finish",
+  );
+  assert.equal(store.previewWithdrawTask(unused).goalWouldComplete, true);
+  withdraw(store, unused);
+  assert.equal(store.goalIsPublishReady(id), true);
+  assert.partialDeepStrictEqual(
+    operatorGoalList(store).find((row) => row.id === id),
+    {
+      progress: { total: 2, done: 1, retired: 1 },
+      turn: { owner: "done" },
+    },
+  );
+
+  const allWithdrawn = goal(store);
+  const only = register(store, allWithdrawn);
+  assert.equal(store.previewWithdrawTask(only).goalWouldComplete, false);
+  withdraw(store, only);
+  assert.equal(store.goalIsPublishReady(allWithdrawn), false);
+
+  const discarded = goal(store);
+  const beforeDiscard = register(store, discarded);
+  const ordinaryCancellation = register(store, discarded);
+  runTask(store, beforeDiscard);
+  await store.discardGoal(
+    discarded,
+    store.goalIntegrationHead(discarded),
+    async () => {},
+  );
+  assert.equal(store.getTask(ordinaryCancellation)?.status, "cancelled");
+  assert.equal(
+    store.goalTurnFacts([discarded]).get(discarded)?.progress.retired,
+    undefined,
+  );
+  assert.equal(store.goalIsPublishReady(discarded), false);
+});
+
+test("supersede at maxTasks replaces one slot and withdraw does not free a slot", async () => {
+  using state = orchestratorFixture("lo-supersede-");
+  const { store } = state;
+  const id = goal(store);
+  const old = register(store, id);
+  const removed = register(store, id);
+  register(store, id);
+  await supersede(store, old);
+  withdraw(store, removed);
+  assert.equal(store.listTasks(id).length, 4);
+  const extra = store.proposeTask({ ...taskContent, goalId: id }, operator);
+  assert.partialDeepStrictEqual(extra, {
+    status: "pending",
+    reasons: ["maxTasks"],
+  });
+  assert.throws(() => approve(store, extra), { code: "task-constraints" });
+});
+
+test("file scopes reject directories, invalid paths, duplicates, too many files and oversized events", async () => {
+  using state = orchestratorFixture("lo-supersede-");
+  const { store } = state;
+  const id = goal(store);
+  const task = register(store, id);
+  for (const path of ["src/new/", "outside/"]) {
+    assert.throws(
+      () => store.previewSupersedeTask(task, { addedPaths: [path] }),
+      { code: "scope-grant-directory" },
+    );
+  }
+  for (const paths of [
+    [".git/config"],
+    [".GIT/x"],
+    ["a/.git/b"],
+    [".git"],
+    ["../a"],
+    ["src/a.ts"],
+    ["same", "same"],
+    Array.from({ length: 9 }, (_, i) => `file${i}`),
+    ["x".repeat(3000)],
+  ]) {
+    assert.throws(
+      () => store.previewSupersedeTask(task, { addedPaths: paths }),
+      { code: "scope-grant-invalid" },
+    );
+  }
+  assert.throws(
+    () => store.previewSupersedeTask(task, { addedPaths: [], description: "" }),
+    { code: "task-supersede-unchanged" },
+  );
+  const outsideDirectory = register(store, id, { paths: ["outside/"] });
+  assert.throws(() => store.previewSupersedeTask(outsideDirectory, edit), {
+    code: "scope-grant-directory",
+  });
+  const researcher = register(store, id, { actor: "Researcher", paths: [] });
+  assert.throws(() => store.previewSupersedeTask(researcher, grant), {
+    code: "scope-grant-invalid",
+  });
+  assert.ok((await supersede(store, researcher)).replacementTaskId);
+});
+
+test("out-of-scope entries include inherited exact files", async () => {
+  using state = orchestratorFixture("lo-supersede-");
+  const { store } = state;
+  const id = goal(store);
+  const paths = Array.from({ length: 8 }, (_, i) => `file${i}`);
+  const task = register(store, id, { paths });
+  assert.throws(() => store.previewSupersedeTask(task, grant), {
+    code: "scope-grant-invalid",
+  });
+  const receipt = await supersede(store, task);
+  assert.deepEqual(receipt.scopeDelta, {
+    addedPaths: [],
+    outsideGoalScope: paths,
+  });
+  assert.equal(
+    store.getProposalDetails(receipt.proposalId)?.invariant,
+    "scope-exception",
+  );
+});
+
+test("supersede credential-scans added paths and each supplied text field before writing", async () => {
+  using state = orchestratorFixture("lo-supersede-");
+  const { store } = state;
+  const task = register(store, goal(store));
+  const fakeToken = "sk-ant-" + "x".repeat(28);
+  using db = new Database(state.filename);
+  const before = counts(db);
+  for (const input of [
+    { addedPaths: [`src/${fakeToken}.txt`] },
+    { addedPaths: [], description: fakeToken },
+    { addedPaths: [], acceptance: [fakeToken] },
+  ]) {
+    const { confirm, revision } = store.previewSupersedeTask(task, input);
+    await assert.rejects(
+      store.supersedeTask(task, { ...input, confirm, revision }, "operator-ui"),
+      { code: "scope-grant-credential" },
+    );
+  }
+  assert.deepEqual(counts(db), before);
+});
+
+test("v15 rebuilds Task retirements from events when reopening v14", async () => {
+  using state = orchestratorFixture("lo-supersede-");
+  const { store } = state;
+  const id = goal(store);
+  const old = register(store, id);
+  const other = register(store, id);
+  const receipt = await supersede(store, old);
+  withdraw(store, other);
+  store.close();
+  const supersessions = "SELECT * FROM task_supersessions";
+  const withdrawals = "SELECT * FROM task_withdrawals";
+  const original = (() => {
+    using db = new Database(state.filename);
+    const rows = [db.query(supersessions).all(), db.query(withdrawals).all()];
+    db.exec(
+      "DROP TABLE task_supersessions; DROP TABLE task_withdrawals; PRAGMA user_version=14",
+    );
+    return rows;
+  })();
+  using reopened = openTestStore(state.filename);
+  using db = new Database(state.filename);
+  assert.deepEqual(
+    [db.query(supersessions).all(), db.query(withdrawals).all()],
+    original,
+  );
+  assert.deepEqual(db.query("PRAGMA user_version").get(), { user_version: 15 });
+  assert.deepEqual(db.query("PRAGMA foreign_key_check").all(), []);
+  assert.deepEqual(reopened.store.taskDependency(id, old), {
+    ref: receipt.replacementRef,
+    status: "registered",
+  });
+});
+
+test("open and merged Goal PRs forbid withdrawal and supersession", async () => {
+  using state = orchestratorFixture("lo-supersede-");
+  const { store } = state;
+  const id = goal(store);
+  const old = register(store, id);
+  const { confirm: withdrawConfirm } = store.previewWithdrawTask(old);
+  const { confirm, revision } = store.previewSupersedeTask(old, grant);
+  for (const state of ["open", "merged"] as const) {
+    store.recordGoalPublish(id, "publish.polled", {
+      destination: {
+        remote: "origin",
+        repository: "fixture/example",
+        base: "main",
+        branch: remoteGoalBranch(store.getGoal(id)!),
+      },
+      head: base,
+      phase: "complete",
+      pr: {
+        number: 1,
+        url: "https://example.invalid/pr/1",
+        state,
+        head: base,
+        autoMerge: "off",
+      },
+    });
+    assert.throws(
+      () =>
+        store.withdrawTask(old, { confirm: withdrawConfirm }, "operator-ui"),
+      { code: "goal-pr-open" },
+    );
+    await assert.rejects(
+      store.supersedeTask(old, { ...grant, confirm, revision }, "operator-ui"),
+      { code: "goal-pr-open" },
+    );
+  }
+  assert.equal(store.getTask(old)?.status, "registered");
+});
+
+test("queued and running executions and blocked host checks prevent either change", async () => {
+  using state = orchestratorFixture("lo-supersede-");
+  const { store } = state;
+  const id = goal(store);
+  const source = register(store, id);
+  const checkTask = register(store, id);
+  const { confirm: withdrawConfirm } = store.previewWithdrawTask(source);
+  const { confirm, revision } = store.previewSupersedeTask(source, grant);
+  async function rejectChanges(code: string) {
+    assert.throws(
+      () =>
+        store.withdrawTask(source, { confirm: withdrawConfirm }, "operator-ui"),
+      { code },
+    );
+    await assert.rejects(
+      store.supersedeTask(
+        source,
+        { ...grant, confirm, revision },
+        "operator-ui",
+      ),
+      { code },
+    );
+  }
+  const { id: executionId } = store.createExecution({
+    taskId: source,
+    actor: "Reviewer",
+    mode: "review",
+    requestedBy: host,
+  });
+  await rejectChanges("session-busy");
+  store.startExecution(executionId);
+  await rejectChanges("session-busy");
+  store.finishExecution(executionId, "succeeded");
+  using db = new Database(state.filename);
+  const { proposalId } = store.getTask(checkTask)!;
+  db.query(
+    `INSERT INTO host_check_runs
+    VALUES (?, ?, 0, 'interrupted', 'fixture', NULL, 123, NULL)`,
+  ).run(proposalId, checkTask);
+  await rejectChanges("host-check-blocked");
+  db.query("UPDATE host_check_runs SET status = 'running', task_id = ?").run(
+    source,
+  );
+  await rejectChanges("session-busy");
+});
+
+test("G15 can finish after a scope grant and requires a direct human integration decision", async () => {
+  using state = orchestratorFixture("lo-supersede-");
+  const { store } = state;
+  for (let i = 0; i < 14; i++) goal(store);
+  const id = goal(store);
+  const originalGoal = store.getGoal(id);
+  const first = register(store, id);
+  const second = register(store, id);
+  const third = register(store, id);
+  assert.equal(store.getTask(third)?.ref, "G15-3");
+
+  store.setGoalPolicy(id, "integration", "agent", "operator-ui");
+  store.setRules(
+    [
+      {
+        id: "delegated-paths",
+        name: "Fixture paths",
+        gate: "integration",
+        action: "agent",
+        enabled: true,
+        order: 0,
+        conditions: { pathsWithin: ["src/**", "package.json"] },
+      },
+    ],
+    "operator-ui",
+  );
+  store.setTaskIntegrationPolicy(first, "agent", "operator-ui");
+  const inScope = integrateProposal(store, first);
+  assert.partialDeepStrictEqual(store.getProposalForAgentApproval(inScope.id), {
+    policy: "agent",
+    source: "operator-task",
+  });
+  const { id: reviewer } = store.createExecution({
+    taskId: first,
+    goalId: id,
+    actor: "Reviewer",
+    mode: "approval",
+    requestedBy: host,
+    approvalProposalId: inScope.id,
+  });
+  store.startExecution(reviewer);
+  const answerer = {
+    kind: "agent",
+    executionId: reviewer,
+    model: "fixture",
+  } as const;
+  approve(store, inScope, answerer);
+  store.finishExecution(reviewer, "succeeded");
+  finishIntegration(store, inScope);
+
+  const secondProposal = integrateProposal(store, second);
+  assert.partialDeepStrictEqual(
+    store.getProposalForAgentApproval(secondProposal.id),
+    { policy: "agent" },
+  );
+  approve(store, secondProposal, { kind: "human" });
+  finishIntegration(store, secondProposal);
+
+  fail(store, third);
+  assert.equal(store.goalIsPublishReady(id), false);
+  const receipt = await supersede(store, third, grant);
+  assert.equal(receipt.replacementRef, "G15-4");
+  assert.deepEqual(store.getGoal(id), originalGoal);
+  store.setTaskIntegrationPolicy(
+    receipt.replacementTaskId,
+    "agent",
+    "operator-ui",
+  );
+  const integration = integrateProposal(store, receipt.replacementTaskId, [
+    "package.json",
+  ]);
+  assert.partialDeepStrictEqual(integration, {
+    policy: "human",
+    source: "invariant",
+    invariant: "scope-exception",
+    humanAnswerRequired: true,
+  });
+  assert.throws(() => store.getProposalForAgentApproval(integration.id), {
+    code: "approval-forbidden",
+  });
+  assert.throws(() => approve(store, integration, answerer), {
+    code: "approval-forbidden",
+  });
+  assert.throws(() => approve(store, integration, delegate), {
+    code: "approval-forbidden",
+  });
+  assert.equal(store.getProposal(integration.id)?.status, "pending");
+  approve(store, integration);
+  assert.equal(store.goalIsPublishReady(id), false);
+  finishIntegration(store, integration);
+  assert.equal(store.goalIsPublishReady(id), true);
+  assert.equal(store.goalUsesAutomaticPublish(id), false);
+  assert.partialDeepStrictEqual(
+    operatorGoalList(store).find((row) => row.id === id),
+    {
+      progress: { total: 4, done: 3, retired: 1 },
+    },
+  );
+  const head = store.goalIntegrationHead(id)!;
+  store.recordGoalPublish(id, "publish.pr-merged", {
+    destination: {
+      remote: "origin",
+      repository: "fixture/example",
+      base: "main",
+      branch: remoteGoalBranch(store.getGoal(id)!),
+    },
+    head,
+    pushedHead: head,
+    phase: "complete",
+    pr: {
+      number: 2,
+      url: "https://example.invalid/pr/2",
+      state: "merged",
+      head,
+      autoMerge: "off",
+    },
+  });
+  assert.equal(store.getGoal(id)?.status, "done");
+});
+
+test("older out-of-scope integrations cannot run with a recorded agent or delegated approval", () => {
+  using state = orchestratorFixture("lo-supersede-");
+  const { store } = state;
+  const id = goal(store);
+  store.setGoalPolicy(id, "integration", "agent", "operator-ui");
+  const pending = store.proposeTask(
+    { ...taskContent, paths: ["package.json"], goalId: id },
+    operator,
+  );
+  assert.throws(() => approve(store, pending, delegate), {
+    code: "approval-forbidden",
+  });
+  const outsideTask = approve(store, pending).taskId!;
+  const proposal = integrateProposal(store, outsideTask, ["package.json"]);
+  assert.equal(proposal.invariant, "scope-exception");
+  approve(store, proposal);
+
+  using db = new Database(state.filename);
+  const update = db.query(
+    "UPDATE approvals SET answerer_kind = ?, answerer_json = ?, policy = ? WHERE proposal_id = ?",
+  );
+  for (const answerer of [
+    { kind: "agent", executionId: randomUUID(), model: "fixture" },
+    delegate,
+  ]) {
+    update.run(answerer.kind, canonicalJson(answerer), "agent", proposal.id);
+    assert.throws(() => store.approvedIntegration(proposal.id), {
+      code: "approval-forbidden",
+    });
+  }
+  update.run("human", canonicalJson(human), "human", proposal.id);
+  finishIntegration(store, proposal);
+});
+
+test("supersession retains an explicit human Task integration policy and Planner category rules", async () => {
+  using state = orchestratorFixture("lo-supersede-");
+  const { store } = state;
+  const id = goal(store);
+  store.setProjectDefaults({ integration: "agent" }, operator);
+  const original = register(store, id);
+  store.setTaskIntegrationPolicy(original, "human", "operator-ui");
+  const changed = await supersede(store, original);
+  const humanTask = integrateProposal(store, changed.replacementTaskId);
+  assert.partialDeepStrictEqual(humanTask, {
+    policy: "human",
+    source: "operator-task",
+  });
+  approve(store, humanTask);
+  finishIntegration(store, humanTask);
+
+  const planner = store.proposeTask(
+    { ...taskContent, goalId: id, category: "bugfix" },
+    { kind: "actor", actor: "Planner" },
+  );
+  assert.equal(planner.status, "registered");
+  if (planner.status !== "registered")
+    throw new Error("Expected Task registration");
+  store.setRules(
+    [
+      {
+        id: "human-bugfix",
+        name: "Human bugfix review",
+        gate: "integration",
+        action: "human",
+        enabled: true,
+        order: 0,
+        conditions: { pathsWithin: ["src/**"], categories: ["bugfix"] },
+      },
+    ],
+    "operator-ui",
+  );
+  const next = await supersede(store, planner.taskId);
+  assert.partialDeepStrictEqual(
+    integrateProposal(store, next.replacementTaskId),
+    {
+      policy: "human",
+      source: "rule",
+      ruleId: "human-bugfix",
+    },
+  );
+});
+
+test("host-check pass requires an independent integration decision unless the operator explicitly combines it", () => {
+  for (const combined of [false, true]) {
+    using state = orchestratorFixture("lo-supersede-");
+    const { store } = state;
+    const goalId = goal(store);
+    store.setGoalPolicy(goalId, "integration", "agent", "operator-ui");
+    const taskId = register(store, goalId, { paths: ["package.json"] });
+    assert.ok(store.claimTask(taskId));
+    const pin = { base, candidate: "b".repeat(40), digest: "c".repeat(64) };
+    for (const mode of ["verification", "review"] as const) {
+      const { id } = store.createExecution({
+        taskId,
+        actor: "Reviewer",
+        mode,
+        requestedBy: host,
+      });
+      store.startExecution(id);
+      store.finishExecution(id, "succeeded", {
+        pin,
+        ...(mode === "review" && { review: "pass" }),
+      });
+    }
+    const executionId = store
+      .recentTaskExecutions(taskId)
+      .find(({ mode }) => mode === "review")!.id;
+    const hostCheck = {
+      digest: "d".repeat(64),
+      protectedPaths: [],
+      checks: [
+        {
+          name: "fixture",
+          declarationDigest: "e".repeat(64),
+          matchedPaths: ["package.json"],
+          argv: ["/fixture"],
+          envNames: [],
+          keychainServices: [],
+          vmCount: 0,
+        },
+      ],
+    };
+    const hostProposalId = store.proposeHostCheck(
+      {
+        taskId,
+        goalId,
+        branch: goalBranch(goalId),
+        ...pin,
+        changedPaths: ["package.json"],
+        verified: true,
+        symlinks: [],
+        review: { result: "pass" },
+        hostCheck,
+      },
+      executionId,
+    );
+    const { digest } = store.getProposal(hostProposalId)!;
+    store.decide(hostProposalId, {
+      digest,
+      approvalDigest: hostCheck.digest,
+      acknowledgeExposure: true,
+      decision: "approve",
+      answerer: human,
+      ...(combined && { integrateOnPass: { acknowledgeProtected: [] } }),
+    });
+    store.beginHostCheck(hostProposalId, 0, null);
+    assert.equal(
+      store.recordHostCheck(
+        hostProposalId,
+        {
+          exitStatus: 0,
+          timedOut: false,
+          durationMs: 1,
+          stdoutDigest: "0".repeat(64),
+          stderrDigest: "0".repeat(64),
+          tail: "",
+        },
+        false,
+      ),
+      false,
+    );
+    store.finishHostChecks(hostProposalId);
+    const integration = store
+      .listProposals()
+      .find(({ kind }) => kind === "integration")!;
+    assert.partialDeepStrictEqual(store.getProposalDetails(integration.id), {
+      status: combined ? "approved" : "pending",
+      policy: "human",
+      source: "invariant",
+      invariant: "scope-exception",
+      humanAnswerRequired: true,
+    });
+    if (!combined) {
+      assert.throws(() => store.getProposalForAgentApproval(integration.id), {
+        code: "approval-forbidden",
+      });
+      approve(store, integration);
+    }
+    finishIntegration(store, integration);
+  }
+});

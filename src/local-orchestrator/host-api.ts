@@ -280,37 +280,42 @@ function prepareTool(
     case "list_goals":
       return () => {
         const goals = store.listGoals();
-        const facts = store.goalTurnFacts(goals.map(({ id }) => id));
-        return goals.map((goal) => ({
-          id: goal.id,
-          ref: goal.ref,
-          title: goal.content.title,
-          status: goal.status,
-          decomposition: store.goalDecomposition(goal.id),
-          turn: operatorGoalTurn(store, goal, facts.get(goal.id)!),
-        }));
+        const byGoal = store.goalTurnFacts(goals.map(({ id }) => id));
+        return goals.map((goal) => {
+          const facts = byGoal.get(goal.id)!;
+          return {
+            id: goal.id,
+            ref: goal.ref,
+            title: goal.content.title,
+            status: goal.status,
+            ...(facts.progress.retired && { progress: facts.progress }),
+            decomposition: store.goalDecomposition(goal.id),
+            turn: operatorGoalTurn(store, goal, facts),
+          };
+        });
       };
     case "get_goal": {
       const id = identifier(input.id);
       return () => {
         const goal = store.getGoal(id);
-        return (
-          goal && {
-            ...goal,
-            decomposition: store.goalDecomposition(goal.id),
-            turn: operatorGoalTurn(store, goal),
-            tasks: store.listTasks(goal.id).map((task) => {
-              const usage = store.taskUsage(task.id);
-              return {
-                ...task,
-                ...usage,
-                budgetTokens: usage.tokens,
-                totalTokens: store.taskTokens(task.id),
-              };
-            }),
-            pendingIntegrations: store.pendingIntegrations(goal.id),
-          }
-        );
+        if (!goal) return null;
+        const facts = store.goalTurnFacts([goal.id]).get(goal.id)!;
+        return {
+          ...goal,
+          decomposition: store.goalDecomposition(goal.id),
+          turn: operatorGoalTurn(store, goal, facts),
+          ...(facts.progress.retired && { progress: facts.progress }),
+          tasks: store.listTasks(goal.id).map((task) => {
+            const usage = store.taskUsage(task.id);
+            return {
+              ...task,
+              ...usage,
+              budgetTokens: usage.tokens,
+              totalTokens: store.taskTokens(task.id),
+            };
+          }),
+          pendingIntegrations: store.pendingIntegrations(goal.id),
+        };
       };
     }
     case "get_execution": {
@@ -347,6 +352,7 @@ function prepareTool(
     }
     case "draft_task": {
       const content = validateTaskContent(input.content);
+      if (content.supersedes !== undefined) throw new ContractError();
       return async () => {
         if (scopeTree) {
           const goal = store.getGoal(content.goalId);

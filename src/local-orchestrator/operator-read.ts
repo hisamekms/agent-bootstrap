@@ -79,6 +79,7 @@ import {
   MAX_TASK_RETRIES,
   MAX_TASK_RETRY_OVERRIDES,
   OrchestratorStoreError,
+  goalTasksComplete,
   permitsPanelAnswer,
   type OrchestratorStore,
 } from "./store.ts";
@@ -1138,10 +1139,7 @@ export function operatorGoalTurn(
     !planned
   )
     return { owner: "idle", reason: { kind: "not-planned" } } as const;
-  if (
-    goal.status === "done" ||
-    (progress.total > 0 && progress.done === progress.total)
-  ) {
+  if (goal.status === "done" || goalTasksComplete(progress)) {
     const head = store.goalIntegrationHead(goal.id) ?? goal.baseCommit;
     if (
       head &&
@@ -1330,7 +1328,10 @@ function goalSummary(
     progress,
     estimate:
       status === "active"
-        ? goalEstimate(progress.total - progress.done, wallTime)
+        ? goalEstimate(
+            progress.total - progress.done - (progress.retired ?? 0),
+            wallTime,
+          )
         : { remainingMs: null, basis: "current-plan" as const },
   };
 }
@@ -1387,7 +1388,9 @@ function taskContext(
 function taskSummary(
   task: Task,
   { timings, means, now, slowByTask }: ReturnType<typeof taskContext>,
-  tasksByDependency?: ReadonlyMap<string, Task>,
+  dependencyFor?: (
+    id: string,
+  ) => ReturnType<OrchestratorStore["taskDependency"]>,
 ) {
   const { id, ref, content, status, attempts, retries } = task;
   const timing = timings.get(id);
@@ -1412,9 +1415,9 @@ function taskSummary(
       ? undefined
       : timing?.times[stage];
   const waitingFor =
-    stage === "registered" && tasksByDependency
+    stage === "registered" && dependencyFor
       ? content.dependsOn.flatMap((id) => {
-          const dependency = tasksByDependency.get(id);
+          const dependency = dependencyFor(id);
           return dependency?.status === "succeeded"
             ? []
             : [dependency?.ref ?? null];
@@ -1455,12 +1458,9 @@ function taskSummaries(
   context: ReturnType<typeof taskContext>,
 ) {
   const tasks = store.listTasks(goalId, inboxLimit);
-  const tasksByDependency = new Map<string, Task>();
-  for (const task of tasks) {
-    tasksByDependency.set(task.id, task);
-    tasksByDependency.set(task.proposalId, task);
-  }
-  return tasks.map((task) => taskSummary(task, context, tasksByDependency));
+  return tasks.map((task) =>
+    taskSummary(task, context, (id) => store.taskDependency(goalId, id)),
+  );
 }
 
 export function operatorGoal(

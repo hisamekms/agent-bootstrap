@@ -1022,3 +1022,67 @@ test("show-execution escapes raw reviewer answers for the terminal", async () =>
   for (const control of ["\u001b", "\u009b", "\u202e"])
     assert.equal(result.stdout.includes(control), false);
 });
+
+test("CLI shows retirement progress, rejects forged supersedes, and has no retirement commands", async () => {
+  using state = orchestratorFixture("lo-cli-retirement-");
+  const { store } = state;
+  const draft = store.proposeGoal(goal, origin);
+  const { goalId } = store.decide(draft.id, {
+    digest: draft.digest,
+    decision: "approve",
+    answerer: { kind: "human" },
+  });
+  const content = {
+    goalId,
+    title: "Task",
+    description: "",
+    acceptance: ["Pass"],
+    actor: "Executor",
+    profile: "base",
+    paths: ["docs/a.md"],
+    dependsOn: [],
+    budgets: goal.scope.budgets,
+  };
+  const registered = store.proposeTask(content, origin);
+  if (registered.status !== "registered")
+    throw new Error("Expected Task registration");
+  const { taskId } = registered;
+  for (const command of ["withdraw-task", "supersede-task"]) {
+    const refused = await cli(state, [command, taskId], { isTTY: true });
+    assert.equal(refused.code, 2);
+  }
+  assert.equal(store.getTask(taskId)?.status, "registered");
+  const { confirm } = store.previewWithdrawTask(taskId);
+  store.withdrawTask(taskId, { confirm }, "operator-ui");
+  const shown = await cli(state, ["show", goalId!]);
+  assert.partialDeepStrictEqual(JSON.parse(shown.stdout), {
+    progress: { total: 1, done: 0, retired: 1 },
+  });
+
+  const pending = store.proposeTask(
+    { ...content, paths: ["outside.md"] },
+    origin,
+  );
+  const forged = {
+    ...store.getProposal(pending.id)!.content,
+    supersedes: taskId,
+  };
+  const digest = contentDigest(forged);
+  const db = new Database(state.filename);
+  try {
+    db.query(
+      "UPDATE proposals SET content_json = ?, digest = ? WHERE id = ?",
+    ).run(canonicalJson(forged), digest, pending.id);
+  } finally {
+    db.close();
+  }
+  const refused = await cli(state, ["approve", pending.id], {
+    isTTY: true,
+    answer: () => `approve ${digest.slice(0, 12)}`,
+  });
+  assert.equal(refused.code, 1);
+  assert.deepEqual(refused.questions, [
+    `Type "approve ${digest.slice(0, 12)}" to confirm: `,
+  ]);
+  assert.equal(store.getProposal(pending.id)?.status, "pending");
+});
