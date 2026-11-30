@@ -172,6 +172,7 @@ export type StoreErrorCode =
   | "not-found"
   | "stale-digest"
   | "stale-policy"
+  | "invalid-params"
   | "invalid-transition"
   | "task-retry-limit"
   | "task-retry-changed"
@@ -304,6 +305,9 @@ type HostCheckLapseReason =
   "stale-base" | "candidate-changed" | "approval-inputs-changed";
 type ApprovalPolicy = EffectivePolicy;
 type SettingsOrigin = "cli" | "operator-ui";
+export type GoalDiscardBinding =
+  | { readonly expectedClosedPrNumber: number; readonly withoutPr?: never }
+  | { readonly withoutPr: true; readonly expectedClosedPrNumber?: never };
 type TaskRetryReceipt = {
   readonly id: string;
   readonly ref: string;
@@ -5556,6 +5560,19 @@ ${result.tail}`,
     );
   }
 
+  goalHasPublishActivity(id: string): boolean {
+    return this.#read(() =>
+      Boolean(
+        this.#db
+          .query(
+            `SELECT 1 FROM events WHERE subject_kind = 'goal' AND subject_id = ?
+             AND kind LIKE 'publish.%' AND kind != 'publish.awaiting-finish' LIMIT 1`,
+          )
+          .get(this.#goalId(identifier(id))),
+      ),
+    );
+  }
+
   goalPublishRecord(id: string): GoalPublishRecord | null {
     return this.#read(() => {
       const row = this.#db
@@ -6774,15 +6791,30 @@ ${result.tail}`,
       });
   }
 
-  #eligibleGoalDiscard(id: string, expectedClosedPrNumber?: number): void {
+  #eligibleGoalDiscard(
+    id: string,
+    binding: GoalDiscardBinding | undefined,
+    channel: SettingsOrigin,
+  ): void {
+    const { expectedClosedPrNumber, withoutPr } = binding ?? {};
+    if (
+      withoutPr !== undefined &&
+      (withoutPr !== true || expectedClosedPrNumber !== undefined)
+    )
+      throw new OrchestratorStoreError("invalid-params");
     if (expectedClosedPrNumber !== undefined) {
       const pr = this.goalPublishRecord(id)?.pr;
       if (pr?.state !== "closed" || pr.number !== expectedClosedPrNumber)
         throw new OrchestratorStoreError("stale-confirmation");
     }
     this.#activeGoal(id);
+    if (withoutPr && this.goalHasPublishActivity(id))
+      throw new OrchestratorStoreError("stale-confirmation");
     if (!this.#ownsGoalBranch(id))
       throw new OrchestratorStoreError("context-mismatch");
+    // Pending host-check proposals are opened and lapsed with the task's
+    // awaiting-host-check state. Workplace no-PR discard treats queued
+    // decomposition as busy. CLI and closed-PR discard can cancel it.
     if (
       this.#db
         .query(
@@ -6791,7 +6823,7 @@ ${result.tail}`,
           ) OR EXISTS (
             SELECT 1 FROM executions AS x LEFT JOIN tasks AS t ON x.task_id = t.id
             WHERE (x.goal_id = ?1 OR t.goal_id = ?1) AND x.status IN ('queued', 'running')
-              AND (x.status = 'running' OR NOT EXISTS (
+              AND (?2 OR x.status = 'running' OR NOT EXISTS (
                 SELECT 1 FROM goal_decompositions WHERE goal_id = ?1 AND execution_id = x.id
               ))
           ) OR EXISTS (
@@ -6799,16 +6831,21 @@ ${result.tail}`,
               AND json_extract(content_json, '$.goalId') = ?1
           )`,
         )
-        .get(id)
+        .get(id, withoutPr && channel === "operator-ui" ? 1 : 0)
     )
       throw new OrchestratorStoreError("goal-busy");
   }
 
-  assertGoalDiscardable(goalId: string, expectedClosedPrNumber?: number): void {
+  assertGoalDiscardable(
+    goalId: string,
+    binding: GoalDiscardBinding | undefined,
+    channel: SettingsOrigin,
+  ): void {
     this.#read(() =>
       this.#eligibleGoalDiscard(
         this.#goalId(identifier(goalId)),
-        expectedClosedPrNumber,
+        binding,
+        channel,
       ),
     );
   }
@@ -6818,24 +6855,26 @@ ${result.tail}`,
     expectedHead: string | null,
     deleteRef: (head: string | null) => Promise<void>,
     channel: SettingsOrigin = "cli",
-    expectedClosedPrNumber?: number,
+    binding?: GoalDiscardBinding,
   ): Promise<void> {
     const key = identifier(goalId);
     const head = expectedHead === null ? null : gitCommit(expectedHead);
     const origin = { kind: "operator", channel };
+    const { expectedClosedPrNumber, withoutPr } = binding ?? {};
     const id = this.#write((at) => {
       const id = this.#goalId(key);
-      this.#eligibleGoalDiscard(id, expectedClosedPrNumber);
+      this.#eligibleGoalDiscard(id, binding, channel);
       this.#event(at, "goal.discard-authorized", "goal", id, {
         head,
         origin,
         ...(expectedClosedPrNumber !== undefined && { expectedClosedPrNumber }),
+        ...(withoutPr && { withoutPr }),
       });
       return id;
     });
     await this.#changeGoalBranch(
       (at) => {
-        this.#eligibleGoalDiscard(id, expectedClosedPrNumber);
+        this.#eligibleGoalDiscard(id, binding, channel);
         const execution = this.goalDecomposition(id);
         if (execution?.status !== "queued" || !execution.executionId) return;
         const executionId = execution.executionId;
@@ -6871,6 +6910,7 @@ ${result.tail}`,
           status: "cancelled",
           discardedHead: head,
           origin,
+          ...(withoutPr && { withoutPr }),
         });
       },
       "goal-discard-record-failed",

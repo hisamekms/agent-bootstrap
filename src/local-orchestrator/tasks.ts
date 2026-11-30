@@ -102,6 +102,7 @@ import { rawReviewerAnswer, taskReviewerOutput } from "./reviewer-answer.ts";
 import {
   GoalBaseIneligibleError,
   OrchestratorStoreError,
+  type GoalDiscardBinding,
   type OrchestratorStore,
 } from "./store.ts";
 import {
@@ -384,12 +385,12 @@ export async function previewGoalDiscard(
   directory: string,
   id: string,
   channel: "cli" | "operator-ui" = "cli",
-  expectedClosedPrNumber?: number,
+  binding?: GoalDiscardBinding,
 ) {
   const goal = store.getGoal(id);
   if (!goal) throw new OrchestratorStoreError("not-found");
   const goalId = goal.id;
-  store.assertGoalDiscardable(goalId, expectedClosedPrNumber);
+  store.assertGoalDiscardable(goalId, binding, channel);
   const branch = goalBranch(goalId);
   const git = localGit(directory, branch);
   const head = await readGoalBranchHead(directory, goalId).catch(() => {
@@ -412,7 +413,7 @@ export async function previewGoalDiscard(
           }
         },
         channel,
-        expectedClosedPrNumber,
+        binding,
       ),
   };
 }

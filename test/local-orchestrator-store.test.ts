@@ -16,9 +16,11 @@ import {
   OrchestratorStore,
   OrchestratorStoreError,
   type Answerer,
+  type GoalDiscardBinding,
   type Operator,
   type Origin,
 } from "../src/local-orchestrator/store.ts";
+import { remoteGoalBranch } from "../src/publish/journal.ts";
 
 const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
   Database: new (filename: string) => {
@@ -358,6 +360,276 @@ test("discard refuses busy goals before Git and rolls back a failed audit write"
   }
 });
 
+const withoutPr = { withoutPr: true } as const;
+
+test("discard without a PR cancels the Goal and audits the binding", async () => {
+  const id = goalId();
+  const registered = store.proposeTask({ ...task, goalId: id }, operator);
+  assert.equal(registered.status, "registered");
+  const invalid = { ...withoutPr, expectedClosedPrNumber: 1 };
+  assert.throws(
+    () =>
+      store.assertGoalDiscardable(
+        id,
+        invalid as unknown as GoalDiscardBinding,
+        "cli",
+      ),
+    { code: "invalid-params" },
+  );
+  const head = "a".repeat(40);
+  store.assertGoalDiscardable(id, withoutPr, "cli");
+  await store.discardGoal(
+    id,
+    head,
+    async (expected) => {
+      assert.equal(expected, head);
+    },
+    "operator-ui",
+    withoutPr,
+  );
+  assert.equal(store.getGoal(id)?.status, "cancelled");
+  assert.equal(store.getTask(registered.taskId)?.status, "cancelled");
+  const origin = { kind: "operator", channel: "operator-ui" };
+  assert.partialDeepStrictEqual(store.listEvents({ subjectId: id, limit: 2 }), [
+    {
+      kind: "goal.status",
+      data: {
+        status: "cancelled",
+        discardedHead: head,
+        origin,
+        withoutPr: true,
+      },
+    },
+    {
+      kind: "goal.discard-authorized",
+      data: { head, origin, withoutPr: true },
+    },
+  ]);
+  assert.throws(() => store.assertGoalDiscardable(id, withoutPr, "cli"), {
+    code: "goal-inactive",
+  });
+  const done = goalId();
+  const db = new Database(filename);
+  try {
+    db.query("UPDATE goals SET status = 'done' WHERE id = ? RETURNING id").get(
+      done,
+    );
+    assert.throws(() => store.assertGoalDiscardable(done, withoutPr, "cli"), {
+      code: "goal-inactive",
+    });
+  } finally {
+    db.close();
+  }
+});
+
+test("discard without a PR refuses publish activity, including bare authorization", async () => {
+  for (const state of ["open", "closed", "merged", null] as const) {
+    const id = goalId();
+    const goal = store.getGoal(id)!;
+    const head = "a".repeat(40);
+    if (state === null) {
+      store.recordGoalPublish(id, "publish.authorized", null, { step: "push" });
+      assert.equal(store.goalPublishRecord(id), null);
+    } else {
+      store.recordGoalPublish(id, "publish.polled", {
+        destination: {
+          repository: "example/project",
+          remote: "origin",
+          base: "main",
+          branch: remoteGoalBranch(goal),
+        },
+        phase: "complete",
+        head,
+        pr: {
+          number: 1,
+          url: "https://github.com/example/project/pull/1",
+          head,
+          state,
+          autoMerge: "off",
+        },
+      });
+    }
+    await assert.rejects(
+      store.discardGoal(
+        id,
+        null,
+        async () => assert.fail("unexpected ref deletion"),
+        "cli",
+        withoutPr,
+      ),
+      { code: "stale-confirmation" },
+    );
+  }
+});
+
+test("awaiting-finish alone permits no-PR discard until publishing is authorized", async () => {
+  const id = goalId();
+  const registered = store.proposeTask({ ...task, goalId: id }, operator);
+  assert.equal(registered.status, "registered");
+  const integrated = store.proposeTask(
+    { ...task, title: "Previously integrated Task", goalId: id },
+    operator,
+  );
+  assert.equal(integrated.status, "registered");
+  const db = new Database(filename);
+  try {
+    // Seed a prior integration while leaving the Goal's registered Task pending.
+    db.query(
+      "UPDATE tasks SET status = 'succeeded' WHERE id = ? RETURNING id",
+    ).get(integrated.taskId);
+    db.query(
+      `
+      INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
+      VALUES ('integration-fixture', '', 'task.integrated', 'task', ?, '{}')
+      RETURNING id
+    `,
+    ).get(integrated.taskId);
+  } finally {
+    db.close();
+  }
+  store.goalPublishOptIn();
+  assert.equal(
+    store.listEvents({ subjectId: id, limit: 1 })[0]?.kind,
+    "publish.awaiting-finish",
+  );
+  store.assertGoalDiscardable(id, withoutPr, "operator-ui");
+  store.recordGoalPublish(id, "publish.authorized", null);
+  await assert.rejects(
+    store.discardGoal(
+      id,
+      null,
+      async () => assert.fail("unexpected ref deletion"),
+      "operator-ui",
+      withoutPr,
+    ),
+    { code: "stale-confirmation" },
+  );
+});
+
+test("discard without a PR rechecks for publishing after its authorization", async () => {
+  const id = goalId();
+  const db = new Database(filename);
+  try {
+    db.exec(`
+      CREATE TRIGGER publish_after_discard_authorization AFTER INSERT ON events
+      WHEN NEW.kind = 'goal.discard-authorized'
+      BEGIN
+        INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
+        VALUES ('publish-race', NEW.at, 'publish.authorized', 'goal', NEW.subject_id, '{"record":null}');
+      END
+    `);
+    await assert.rejects(
+      store.discardGoal(
+        id,
+        null,
+        async () => assert.fail("unexpected ref deletion"),
+        "cli",
+        withoutPr,
+      ),
+      { code: "stale-confirmation" },
+    );
+    assert.equal(store.getGoal(id)?.status, "active");
+  } finally {
+    db.close();
+  }
+});
+
+test("discard without a PR refuses queued or running work and pending integrations", async () => {
+  const id = goalId();
+  const registered = store.proposeTask({ ...task, goalId: id }, operator);
+  assert.equal(registered.status, "registered");
+  const { taskId } = registered;
+  const discard = () =>
+    store.discardGoal(
+      id,
+      null,
+      async () => assert.fail("unexpected ref deletion"),
+      "cli",
+      withoutPr,
+    );
+  const execution = store.createExecution({
+    actor: "Planner",
+    mode: "plan",
+    requestedBy: host,
+    goalId: id,
+  });
+  await assert.rejects(discard(), { code: "goal-busy" });
+  store.startExecution(execution.id);
+  await assert.rejects(discard(), { code: "goal-busy" });
+  store.finishExecution(execution.id, "cancelled");
+  const db = new Database(filename);
+  try {
+    for (const status of [
+      "running",
+      "awaiting-integration",
+      "awaiting-host-check",
+      "registered",
+    ]) {
+      db.query("UPDATE tasks SET status = ? WHERE id = ? RETURNING id").get(
+        status,
+        taskId,
+      );
+      if (status !== "registered")
+        await assert.rejects(discard(), { code: "goal-busy" });
+    }
+    db.query(
+      `
+      INSERT INTO proposals (id, kind, content_json, digest, source_json, status, created_at)
+      VALUES ('pending-integration', 'integration', json_object('goalId', ?, 'taskId', ?), '', '{}', 'pending', '')
+      RETURNING id
+    `,
+    ).get(id, taskId);
+    await assert.rejects(discard(), { code: "goal-busy" });
+  } finally {
+    db.close();
+  }
+  const decomposing = goalId();
+  const executionId = store.enqueueGoalDecomposition(decomposing)!;
+  assert.throws(
+    () => store.assertGoalDiscardable(decomposing, withoutPr, "operator-ui"),
+    { code: "goal-busy" },
+  );
+  await assert.rejects(
+    store.discardGoal(
+      decomposing,
+      null,
+      async () => assert.fail("unexpected ref deletion"),
+      "operator-ui",
+      withoutPr,
+    ),
+    { code: "goal-busy" },
+  );
+  assert.equal(store.getExecution(executionId)?.status, "queued");
+});
+
+test("Workplace discard with a closed PR cancels a queued decomposition", async () => {
+  const id = goalId();
+  const executionId = store.enqueueGoalDecomposition(id)!;
+  const head = "a".repeat(40);
+  store.recordGoalPublish(id, "publish.pr-closed", {
+    destination: {
+      repository: "example/project",
+      remote: "origin",
+      base: "main",
+      branch: remoteGoalBranch(store.getGoal(id)!),
+    },
+    phase: "complete",
+    head,
+    pr: {
+      number: 1,
+      url: "https://github.com/example/project/pull/1",
+      head,
+      state: "closed",
+      autoMerge: "off",
+    },
+  });
+  const binding = { expectedClosedPrNumber: 1 };
+  store.assertGoalDiscardable(id, binding, "operator-ui");
+  await store.discardGoal(id, head, async () => {}, "operator-ui", binding);
+  assert.equal(store.getGoal(id)?.status, "cancelled");
+  assert.equal(store.getExecution(executionId)?.status, "cancelled");
+});
+
 test("discard cancels a queued host decomposition with the Goal", async () => {
   const id = goalId();
   const executionId = store.enqueueGoalDecomposition(id)!;
@@ -366,7 +638,7 @@ test("discard cancels a queued host decomposition with the Goal", async () => {
     store.discardGoal(id, null, async () => {
       refChecks++;
     });
-  store.assertGoalDiscardable(id);
+  store.assertGoalDiscardable(id, undefined, "cli");
   const db = new Database(filename);
   try {
     db.exec(`
@@ -408,7 +680,9 @@ test("discard keeps a Goal with a running host decomposition busy", async () => 
   const id = goalId();
   const executionId = store.enqueueGoalDecomposition(id)!;
   store.startExecution(executionId);
-  assert.throws(() => store.assertGoalDiscardable(id), { code: "goal-busy" });
+  assert.throws(() => store.assertGoalDiscardable(id, undefined, "cli"), {
+    code: "goal-busy",
+  });
   await assert.rejects(
     store.discardGoal(id, null, async () =>
       assert.fail("unexpected ref deletion"),

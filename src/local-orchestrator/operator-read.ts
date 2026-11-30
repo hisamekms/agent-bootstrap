@@ -88,6 +88,7 @@ import {
   OrchestratorStoreError,
   goalTasksComplete,
   permitsPanelAnswer,
+  type GoalDiscardBinding,
   type OrchestratorStore,
 } from "./store.ts";
 
@@ -1282,13 +1283,13 @@ function goalPublishPreview(
   return expectedHead ? { expectedHead } : null;
 }
 
-function closedPrDiscardable(
+export function goalDiscardable(
   store: OrchestratorStore,
   goalId: string,
-  prNumber: number,
+  binding: GoalDiscardBinding,
 ) {
   try {
-    store.assertGoalDiscardable(goalId, prNumber);
+    store.assertGoalDiscardable(goalId, binding, "operator-ui");
     return true;
   } catch (error) {
     if (error instanceof OrchestratorStoreError) return false;
@@ -1340,7 +1341,7 @@ function goalNextAction(
       const pr = store.goalPublishRecord(goal.id)?.pr;
       const discard =
         pr?.state === "closed" &&
-        closedPrDiscardable(store, goal.id, pr.number);
+        goalDiscardable(store, goal.id, { expectedClosedPrNumber: pr.number });
       return { ...reason, republish, discard };
     }
     case "failed": {
@@ -1388,6 +1389,11 @@ function goalSummary(
   const turn = operatorGoalTurn(store, goal, facts, decomposition);
   const publish = goalPublishView(store, goal);
   const nextAction = goalNextAction(store, goal, facts, turn, publish);
+  const discardWithoutPr =
+    status === "active" &&
+    turn.owner === "done" &&
+    publish.prNumber === undefined &&
+    goalDiscardable(store, id, { withoutPr: true });
   const { lastTaskRef, lastTaskStatus } = facts;
   return {
     id,
@@ -1401,6 +1407,7 @@ function goalSummary(
     turn,
     publish,
     ...(nextAction && { nextAction }),
+    ...(discardWithoutPr && { discardWithoutPr: true as const }),
     ...(lastTaskRef &&
       lastTaskStatus && {
         lastTask: { ref: lastTaskRef, status: lastTaskStatus },
