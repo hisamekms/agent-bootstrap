@@ -5786,6 +5786,26 @@ function projectPublishSettings(
   ];
 }
 
+const goalBaseBlockLabels: Record<
+  NonNullable<GoalDetail["baseUpdateBlocked"]>["reason"],
+  string
+> = {
+  "goal-inactive": "Goal が進行中でないため、ベースは更新できません。",
+  "branch-not-owned": "Goal のブランチを持たないため、ベースは更新できません。",
+  "task-in-progress":
+    "実行中か統合待ちの Task があるため、ベースは更新できません。",
+  "task-succeeded": "成功した Task があるため、ベースは更新できません。",
+  "integration-proposal": "統合の提案があるため、ベースは更新できません。",
+  "integration-history":
+    "統合に進んだ Task があるため、ベースは更新できません。",
+  "base-already-updated": "ベースは更新済みです。",
+  "no-pinned-base": "固定されたベースがないため、ベースは更新できません。",
+  "tasks-pending": "未完了の Task があるため、ベースは更新できません。",
+  "pr-open": "PR が開いているため、ベースは更新できません。",
+  "stale-head": "Goal のブランチが記録と異なるため、ベースは更新できません。",
+  unavailable: "ベースを確認できないため、更新できません。",
+};
+
 function goalPublication(
   channel: OperatorRequest,
   goal: GoalDetail,
@@ -5859,7 +5879,15 @@ function goalPublication(
               base,
             ),
           ]
-        : []),
+        : goal.baseUpdateBlocked
+          ? [
+              textElement(
+                "p",
+                goalBaseBlockLabels[goal.baseUpdateBlocked.reason],
+                "meta",
+              ),
+            ]
+          : []),
       ...(hasDelivery
         ? [
             goalDisclosure(

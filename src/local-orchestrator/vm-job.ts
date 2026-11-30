@@ -72,13 +72,24 @@ function blockingHostCheckTarget(env: NodeJS.ProcessEnv) {
   }
 }
 
-export function vmJobWaitReason(env: NodeJS.ProcessEnv): string {
+function vmJobWait(env: NodeJS.ProcessEnv) {
   const block = blockingHostCheckTarget(env);
-  if (!block) return "The shared VM job slot is busy.";
+  if (!block)
+    return { reason: "The shared VM job slot is busy.", clear: false };
   const target = JSON.stringify(block.target);
   return block.status === "running"
-    ? `A host check is recorded as running for target ${target}.`
-    : `Target ${target} has ${block.status === "host-fault" ? "a host-check fault" : `a ${block.status} host check`}. Open that target in Workplace and clear the host check from Task detail.`;
+    ? {
+        reason: `A host check is recorded as running for target ${target}.`,
+        clear: false,
+      }
+    : {
+        reason: `Target ${target} has ${block.status === "host-fault" ? "a host-check fault" : `a ${block.status} host check`}. Open that target in Workplace and clear the host check from Task detail.`,
+        clear: true,
+      };
+}
+
+export function vmJobWaitReason(env: NodeJS.ProcessEnv): string {
+  return vmJobWait(env).reason;
 }
 
 export function tryStartVmJob(
@@ -97,12 +108,25 @@ export function tryStartVmJob(
   }
 }
 
+export class VmJobBusyError extends Error {
+  readonly code = "vm-job-busy";
+  /** Waiting cannot help: the operator must clear a recorded host check. */
+  readonly needsHostCheckClear: boolean;
+  constructor(message: string, needsHostCheckClear: boolean) {
+    super(message);
+    this.needsHostCheckClear = needsHostCheckClear;
+  }
+}
+
 export async function withVmJob<T>(
   env: NodeJS.ProcessEnv,
   run: () => Promise<T>,
 ): Promise<T> {
   const release = tryStartVmJob(env);
-  if (!release) throw new Error(vmJobWaitReason(env));
+  if (!release) {
+    const { reason, clear } = vmJobWait(env);
+    throw new VmJobBusyError(reason, clear);
+  }
   try {
     return await run();
   } finally {

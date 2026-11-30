@@ -4902,6 +4902,25 @@ test("a stale prefetch does not close the decision the operator has open", async
   );
 });
 
+test("Workplace shows why the Goal base cannot be updated", async (t) => {
+  const { elements, click, findAction } = hostDocument(t);
+  const goal = fixtureGoal("goal-1", "G1");
+  goal.baseUpdateBlocked = { reason: "task-succeeded" };
+  const host = createHostPanel(goalChannel([goal]));
+  const goals = elements.get("goal-content")!;
+  host.connect();
+  await settle();
+  click(goal.id, goals);
+  await settle();
+  assert.equal(
+    goals.querySelector(".goal-publication-links")?.querySelector(".meta")
+      ?.visibleText,
+    "成功した Task があるため、ベースは更新できません。",
+  );
+  assert.equal(findAction(`goal-base:${goal.id}`, goals), undefined);
+  assert.equal(findAction(`base:${goal.id}`, goals), undefined);
+});
+
 test("closing Goal settings cancels confirmations and permits a refresh", async (t) => {
   const { elements, click, findAction } = hostDocument(t);
   const goal = fixtureGoal("goal-1", "G1");
