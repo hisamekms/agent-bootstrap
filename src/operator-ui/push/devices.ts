@@ -12,10 +12,13 @@ import { decodeBase64Url } from "./vapid.ts";
 const minute = 60_000;
 const pairingWindow = 15 * minute;
 const deviceLifetime = 90 * 24 * 60 * minute;
+const idleLifetime = 30 * 24 * 60 * minute;
 const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const uuid =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const active = "revoked_at IS NULL AND expires_at > ?";
+const active =
+  "operator_devices.revoked_at IS NULL AND operator_devices.expires_at > ? " +
+  "AND coalesce(operator_devices.last_used_at, operator_devices.created_at) >= ?";
 
 export type PushSubscription = {
   endpoint: string;
@@ -60,7 +63,11 @@ function timestamp(milliseconds: number) {
 
 type PairingResult =
   | { ok: true; id: string; credential: string; expiresAt: string }
-  | { ok: false; reason: "invalid" | "expired" | "locked" | "write-failed" };
+  | {
+      ok: false;
+      reason:
+        "invalid" | "name-invalid" | "expired" | "locked" | "write-failed";
+    };
 
 export type DeviceRegistry = ReturnType<typeof createDeviceRegistry>;
 
@@ -68,15 +75,21 @@ export function createDeviceRegistry({
   store,
   now = Date.now,
   random = randomBytes,
+  stopping = () => false,
 }: {
   store: OrchestratorStore;
   now?: () => number;
   random?: (length: number) => Buffer;
+  stopping?: () => boolean;
 }) {
   let pairing: { code: string; expires: number; failures: number } | undefined;
   let failures: number[] = [];
   const touched = new Map<string, number>();
   const revokeListeners = new Set<(id: string) => void>();
+
+  function activeAt(at = now()): [string, string] {
+    return [timestamp(at), timestamp(at - idleLifetime)];
+  }
 
   function lookup(id: string) {
     if (!uuid.test(id)) return undefined;
@@ -86,7 +99,7 @@ export function createDeviceRegistry({
           .query<{ id: string; name: string; secret_hash: string }>(
             `SELECT id, name, secret_hash FROM operator_devices WHERE id = ? AND ${active}`,
           )
-          .get(id, timestamp(now())),
+          .get(id, ...activeAt()),
       ) ?? undefined
     );
   }
@@ -95,9 +108,10 @@ export function createDeviceRegistry({
     failures.push(at);
     if (failures.length < 10) return { ok: false, reason };
     try {
-      store.operatorDeviceWrite((_db, audit) =>
-        audit("operator.pairing-locked", "pairing", {}),
-      );
+      if (!stopping())
+        store.operatorDeviceWrite((_db, audit) =>
+          audit("operator.pairing-locked", "pairing", {}),
+        );
     } catch {
       // Keep the in-memory lock even if the journal is unavailable.
     }
@@ -128,7 +142,13 @@ export function createDeviceRegistry({
     isActive(id: string): boolean {
       return lookup(id) !== undefined;
     },
+    auditSession(id: string, sessionId: string, phase: "opened" | "closed") {
+      store.operatorDeviceWrite((_db, audit) =>
+        audit(`operator.device-session-${phase}`, id, { sessionId }),
+      );
+    },
     touch(id: string): void {
+      if (stopping()) return;
       const at = now();
       for (const [deviceId, last] of touched)
         if (at - last >= minute) touched.delete(deviceId);
@@ -138,7 +158,7 @@ export function createDeviceRegistry({
           .query(
             `UPDATE operator_devices SET last_used_at = ? WHERE id = ? AND ${active}`,
           )
-          .run(timestamp(at), id, timestamp(at)),
+          .run(timestamp(at), id, ...activeAt(at)),
       );
       touched.set(id, at);
     },
@@ -146,34 +166,42 @@ export function createDeviceRegistry({
       const code = Array.from(random(8), (byte) =>
         alphabet.charAt(byte & 31),
       ).join("");
-      const expires = now() + 5 * minute;
+      const at = now();
+      const issuedAt = timestamp(at);
+      const expires = at + 5 * minute;
+      const expiresAt = timestamp(expires);
+      store.operatorDeviceWrite((_db, audit) =>
+        audit("operator.pairing-code-issued", "pairing", { expiresAt }),
+      );
       pairing = { code, expires, failures: 0 };
+      failures = [];
       return {
         code: `${code.slice(0, 4)}-${code.slice(4)}`,
-        expiresAt: timestamp(expires),
+        issuedAt,
+        expiresAt,
       };
     },
     redeem(code: string, name = "iPhone"): PairingResult {
+      const trimmed = name.trim() || "iPhone";
+      if ([...trimmed].length > 40 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name))
+        return { ok: false, reason: "name-invalid" };
       const at = now();
-      failures = failures.filter((failure) => at - failure < pairingWindow);
-      if (failures.length >= 10) return { ok: false, reason: "locked" };
-      if (!pairing) return failed(at, "invalid");
+      if (!pairing) return { ok: false, reason: "invalid" };
       if (at >= pairing.expires) {
         pairing = undefined;
-        return failed(at, "expired");
+        return { ok: false, reason: "expired" };
       }
+      failures = failures.filter((failure) => at - failure < pairingWindow);
+      if (failures.length >= 10) return { ok: false, reason: "locked" };
       const normalized = code
         .toUpperCase()
         .replace(/[- ]/g, "")
         .replace(/O/g, "0")
         .replace(/[IL]/g, "1");
       const supplied = Buffer.from(normalized);
-      const trimmed = name.trim() || "iPhone";
       if (
         supplied.length !== 8 ||
-        !timingSafeEqual(supplied, Buffer.from(pairing.code)) ||
-        [...trimmed].length > 40 ||
-        /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name)
+        !timingSafeEqual(supplied, Buffer.from(pairing.code))
       ) {
         if (++pairing.failures >= 5) pairing = undefined;
         return failed(at, "invalid");
@@ -215,20 +243,29 @@ export function createDeviceRegistry({
         `,
           )
           .all()
-          .map((row) => ({
-            id: row.id,
-            name: row.name,
-            createdAt: row.created_at,
-            lastUsedAt: row.last_used_at,
-            expiresAt: row.expires_at,
-            revoked: false as const,
-            expired: row.expires_at <= at,
-            subscribed: row.subscribed === 1,
-            settings: settings(row),
-          })),
+          .map((row) => {
+            const idleExpiresAt = timestamp(
+              Date.parse(row.last_used_at ?? row.created_at) + idleLifetime,
+            );
+            return {
+              id: row.id,
+              name: row.name,
+              createdAt: row.created_at,
+              lastUsedAt: row.last_used_at,
+              expiresAt: row.expires_at,
+              revoked: false as const,
+              idleExpiresAt,
+              expired: row.expires_at <= at || idleExpiresAt < at,
+              subscribed: row.subscribed === 1,
+              settings: settings(row),
+            };
+          }),
       );
     },
-    revoke(id: string, by: "token" | "device"): boolean {
+    revoke(
+      id: string,
+      session: { by: "token" } | { by: "device"; actor: string },
+    ): boolean {
       const revoked = store.operatorDeviceWrite((db, audit) => {
         const { changes } = db
           .query(
@@ -236,7 +273,7 @@ export function createDeviceRegistry({
           )
           .run(timestamp(now()), id);
         if (!changes) return false;
-        audit("operator.device-revoked", id, { by });
+        audit("operator.device-revoked", id, session);
         if (
           db
             .query(
@@ -276,7 +313,7 @@ export function createDeviceRegistry({
       } catch {
         return false;
       }
-      const at = timestamp(now());
+      const at = now();
       return store.operatorDeviceWrite((db, audit) => {
         const { changes } = db
           .query(
@@ -291,9 +328,9 @@ export function createDeviceRegistry({
             endpoint.href,
             subscription.p256dh,
             subscription.auth,
-            at,
+            timestamp(at),
             id,
-            at,
+            ...activeAt(at),
           );
         if (changes)
           audit("operator.push-subscribed", id, { host: endpoint.hostname });
@@ -305,6 +342,7 @@ export function createDeviceRegistry({
       reason: "operator" | "gone" | "revoked",
       expected?: PushSubscription,
     ): void {
+      if (reason === "gone" && stopping()) return;
       store.operatorDeviceWrite((db, audit) => {
         const { changes } = expected
           ? db
@@ -346,17 +384,28 @@ export function createDeviceRegistry({
         return changes === 1;
       });
     },
+    hasSubscriptions(): boolean {
+      return store.operatorDeviceRead(
+        (db) =>
+          (db
+            .query<{ count: number }>(
+              `SELECT COUNT(*) AS count FROM operator_devices
+           JOIN operator_push_subscriptions s ON operator_devices.id = s.device_id WHERE ${active}`,
+            )
+            .get(...activeAt())?.count ?? 0) > 0,
+      );
+    },
     subscriptions() {
       return store.operatorDeviceRead((db) =>
         db
           .query<PushSubscription & SettingsRow & { id: string }>(
             `
-          SELECT d.id, d.notify_decision, d.notify_failure, d.notify_completion, s.endpoint, s.p256dh, s.auth
-          FROM operator_devices d JOIN operator_push_subscriptions s ON d.id = s.device_id
+          SELECT id, notify_decision, notify_failure, notify_completion, s.endpoint, s.p256dh, s.auth
+          FROM operator_devices JOIN operator_push_subscriptions s ON id = s.device_id
           WHERE ${active}
         `,
           )
-          .all(timestamp(now()))
+          .all(...activeAt())
           .map(({ id, endpoint, p256dh, auth, ...row }) => ({
             id,
             endpoint,

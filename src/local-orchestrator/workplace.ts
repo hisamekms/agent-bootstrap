@@ -53,19 +53,24 @@ export async function runWorkplace<T>(
       : (() => {
           const { origin } = parseAllowedOrigin(dev.allowOrigin);
           const keys = loadOrCreateVapidKeys(options.stateDirectory);
-          const registry = createDeviceRegistry({ store: options.store });
+          const stopping = () =>
+            writesStopped || options.workplace?.signal.aborted === true;
+          const registry = createDeviceRegistry({
+            store: options.store,
+            stopping,
+          });
           const notifier = createPushNotifier({
             registry,
             keys,
             subject: origin,
             fetch: dev.pushFetch ?? globalThis.fetch,
+            stopping,
           });
           return {
             registry,
             notifier,
             vapidPublicKey: keys.publicKey,
-            stopping: () =>
-              writesStopped || options.workplace?.signal.aborted === true,
+            stopping,
           };
         })();
   let api: Awaited<ReturnType<typeof listenOperatorApi>> | undefined;
@@ -74,7 +79,12 @@ export async function runWorkplace<T>(
     api = await listenOperatorApi({
       ...options,
       terminal,
-      ...(devices ? { observeInbox: devices.notifier.observe } : {}),
+      ...(devices
+        ? {
+            observeInbox: devices.notifier.observe,
+            observeInboxActive: devices.notifier.active,
+          }
+        : {}),
     });
     if (dev) {
       bridge = startDevBridge({
@@ -93,6 +103,7 @@ export async function runWorkplace<T>(
     const stopWrites = api.stopWrites;
     return await run(terminal, () => {
       writesStopped = true;
+      devices?.notifier.close();
       return stopWrites();
     });
   } finally {

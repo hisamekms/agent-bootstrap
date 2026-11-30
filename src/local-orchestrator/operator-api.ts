@@ -40,7 +40,6 @@ import {
   inboxLimit,
   inboxSnapshot,
   projectInbox,
-  type InboxItem,
   type InboxSource,
 } from "./inbox.ts";
 import {
@@ -117,7 +116,8 @@ interface OperatorApiOptions extends InboxSource {
   scan?: CredentialScanner;
   maxLineBytes?: number;
   pollMs?: number;
-  observeInbox?: (items: InboxItem[]) => void;
+  observeInbox?: (items: ReturnType<typeof operatorInbox>) => void;
+  observeInboxActive?: () => boolean;
   terminal?: ConciergeTerminalHub;
   workplace?: { signal: AbortSignal; stop(): void };
   environment?: WorkplaceEnvironment;
@@ -1712,15 +1712,22 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
       const subscribed = [...clients.values()].some(
         ({ subscribedSnapshot }) => subscribedSnapshot,
       );
-      if (!subscribed && !options.observeInbox) return;
-      let items: InboxItem[];
+      let observe = options.observeInbox;
+      try {
+        if (observe && options.observeInboxActive?.() === false)
+          observe = undefined;
+      } catch {
+        observe = undefined;
+      }
+      if (!subscribed && !observe) return;
+      let items: ReturnType<typeof project>;
       try {
         items = project(true);
       } catch {
         return;
       }
       try {
-        options.observeInbox?.(items);
+        observe?.(items);
       } catch {
         // The observer must not stop client notifications.
       }

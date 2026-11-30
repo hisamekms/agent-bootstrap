@@ -12,8 +12,8 @@ import {
 test("visible notification text is built locally from kind and count", () => {
   for (const [k, n, t, body] of [
     ["decision", 1, "decisions", "判断待ちが 1 件あります"],
-    ["failure", 25, "problems", "失敗・停止した作業が 25 件あります"],
-    ["completion", 999, "goals", "完了した Goal が 999 件あります"],
+    ["failure", 25, "problems", "新たに失敗した Task が 25 件あります"],
+    ["completion", 999, "goals", "新たに完了した Goal が 999 件あります"],
     ["test", 1, "goals", "通知のテストです"],
   ] as const) {
     assert.deepEqual(notificationFor({ v: 1, k, n, t }), {

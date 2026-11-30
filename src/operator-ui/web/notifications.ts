@@ -15,7 +15,11 @@ function record(value: unknown): Record<string, unknown> | undefined {
 }
 
 const pairingErrors: ReadonlyMap<string, string> = new Map([
-  ["invalid", "コードか端末名を確認してください。"],
+  ["invalid", "コードを確認してください。"],
+  [
+    "name-invalid",
+    "端末名は 40 文字以内で入力してください。制御文字は使えません。",
+  ],
   ["expired", "コードの期限が切れました。新しいコードを発行してください。"],
   ["locked", "試行回数が上限に達しました。しばらく待ってください。"],
   [
@@ -40,18 +44,17 @@ export function showPairing() {
   const name = document.createElement("input");
   name.type = "text";
   name.value = "iPhone";
-  name.maxLength = 80;
+  name.maxLength = 40;
   const submit = textElement("button", "つなぐ", "btn primary");
   submit.type = "submit";
   const status = textElement("p", "", "meta");
   status.setAttribute("role", "status");
   const form = group(
     "form",
-    "card stack",
-    textElement("h1", "Workplace", "title large"),
+    "stack",
     textElement(
       "p",
-      "すでに開いている Workplace の設定 → 通知 →「コードを発行」でコードを取得してください。",
+      "Mac などで開いている Workplace の 設定 → 通知 → コードを発行",
       "meta",
     ),
     group(
@@ -105,15 +108,40 @@ export function showPairing() {
       submit.disabled = false;
     }
   });
+  const card = group(
+    "div",
+    "card stack",
+    textElement("h1", "Workplace", "title large"),
+  );
+  if (needsHomeScreen()) {
+    card.append(
+      textElement("p", homeScreenSteps),
+      textElement(
+        "p",
+        "コードはホーム画面から開いた Workplace アプリの中で入力してください。",
+        "meta",
+      ),
+      group(
+        "details",
+        "stack",
+        textElement("summary", "この画面でつなぐ"),
+        form,
+      ),
+    );
+  } else card.append(form);
   element("workplace").hidden = true;
-  screen.replaceChildren(form);
+  screen.setAttribute("aria-label", "ペアリング");
+  screen.replaceChildren(card);
   screen.hidden = false;
 }
 
 export type DeviceStatus = "paired" | "unpaired" | "disabled" | "unavailable";
 export async function readDeviceStatus(): Promise<DeviceStatus> {
   try {
-    const response = await fetch("/api/device", { credentials: "same-origin" });
+    const response = await fetch("/api/device", {
+      credentials: "same-origin",
+      signal: AbortSignal.timeout(5_000),
+    });
     if (response.status === 404) return "disabled";
     if (response.ok) {
       const paired = record(await response.json())?.paired;
@@ -168,6 +196,7 @@ function isDevice(value: unknown): value is PairedDevice {
     isTimestamp(device.createdAt) &&
     (device.lastUsedAt === null || isTimestamp(device.lastUsedAt)) &&
     isTimestamp(device.expiresAt) &&
+    isTimestamp(device.idleExpiresAt) &&
     device.revoked === false &&
     typeof device.expired === "boolean" &&
     typeof device.subscribed === "boolean" &&
@@ -202,11 +231,21 @@ function deviceDetails(device: PairedDevice) {
         ? "—"
         : dateFormat.format(new Date(device.lastUsedAt)),
     ),
-    textElement("dt", "期限"),
+    textElement("dt", "有効期限"),
     textElement(
       "dd",
       dateFormat.format(new Date(device.expiresAt)) +
-        (device.expired ? "（期限切れ）" : ""),
+        (device.expired && device.expiresAt <= device.idleExpiresAt
+          ? "（期限切れ）"
+          : ""),
+    ),
+    textElement("dt", "未使用時の期限"),
+    textElement(
+      "dd",
+      dateFormat.format(new Date(device.idleExpiresAt)) +
+        (device.expired && device.idleExpiresAt < device.expiresAt
+          ? "（期限切れ）"
+          : ""),
     ),
     textElement("dt", "通知"),
     textElement("dd", device.subscribed ? "オン" : "オフ"),
@@ -215,8 +254,8 @@ function deviceDetails(device: PairedDevice) {
 
 const categories = {
   decision: "判断待ち",
-  failure: "失敗・停止",
-  completion: "完了",
+  failure: "Task の失敗",
+  completion: "Goal の完了",
 } as const;
 
 function needsHomeScreen() {
@@ -245,8 +284,10 @@ export function createNotificationSettings(
   let workerPending = true;
   let key: Uint8Array<ArrayBuffer> | undefined;
   let localSubscription: PushSubscription | null = null;
-  let code: { value: string; expiry: number } | undefined;
+  let code: { value: string; issuedAt: number; expiry: number } | undefined;
   let countdown: ReturnType<typeof setInterval> | undefined;
+  let pairingPoll: ReturnType<typeof setInterval> | undefined;
+  let pollingPairing = false;
   let confirm: string | undefined;
   let busy = false;
   let revision = 0;
@@ -262,6 +303,13 @@ export function createNotificationSettings(
       () => content.replaceChildren(...nodes),
       element("settings-notifications"),
     );
+  }
+
+  function clearCode(message?: string) {
+    code = undefined;
+    clearInterval(countdown);
+    clearInterval(pairingPoll);
+    if (message) status.textContent = message;
   }
 
   function pairingCard() {
@@ -284,10 +332,26 @@ export function createNotificationSettings(
               !/^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/.test(
                 reply.code,
               ) ||
-              !isTimestamp(reply.expiresAt)
+              !isTimestamp(reply.expiresAt) ||
+              !isTimestamp(reply.issuedAt)
             )
               throw new Error("invalid-response");
-            code = { value: reply.code, expiry: Date.parse(reply.expiresAt) };
+            if (auth !== "token") return;
+            clearCode();
+            code = {
+              value: reply.code,
+              issuedAt: Date.parse(reply.issuedAt),
+              expiry: Date.parse(reply.expiresAt),
+            };
+            pairingPoll = setInterval(async () => {
+              if (pollingPairing || section.closest("[hidden]")) return;
+              pollingPairing = true;
+              try {
+                await refresh();
+              } finally {
+                pollingPairing = false;
+              }
+            }, 3_000);
           }),
       ),
     );
@@ -298,10 +362,9 @@ export function createNotificationSettings(
       const update = () => {
         const seconds = Math.max(0, Math.ceil((expiry - Date.now()) / 1000));
         if (!seconds) {
-          code = undefined;
-          clearInterval(countdown);
+          clearCode("期限が切れました");
           display.hidden = true;
-          remaining.textContent = "コードの期限が切れました。";
+          remaining.hidden = true;
           return;
         }
         const minutes = Math.floor(seconds / 60);
@@ -501,8 +564,17 @@ export function createNotificationSettings(
           "article",
           "card stack",
           textElement("h4", device.name, "title"),
-          ...(device.current ? [textElement("p", "このデバイス", "meta")] : []),
+          ...(device.current ? [textElement("p", "この端末", "meta")] : []),
           deviceDetails(device),
+          ...(confirmRevoke && device.current
+            ? [
+                textElement(
+                  "p",
+                  "この端末は切断され、もう一度コードでつなぐ必要があります。",
+                  "meta",
+                ),
+              ]
+            : []),
           buttons,
         ),
       );
@@ -531,10 +603,15 @@ export function createNotificationSettings(
     try {
       const message = await run(channel);
       if (channel.socket === socket && auth) status.textContent = message ?? "";
-    } catch {
-      if (channel.socket === socket && auth) status.textContent = failure;
+    } catch (error) {
+      if (channel.socket === socket && auth)
+        status.textContent =
+          error instanceof Error && error.message === "rate-limited"
+            ? "テスト通知は 30 秒に 1 回送れます。"
+            : failure;
     } finally {
       busy = false;
+      if (code && !section.hidden) draw();
       await refresh();
     }
   }
@@ -557,9 +634,18 @@ export function createNotificationSettings(
         throw new Error("invalid-response");
       if (request !== revision || busy) return;
       devices = list;
+      if (code) {
+        const { issuedAt } = code;
+        const paired = devices.findLast(
+          (device) => Date.parse(device.createdAt) > issuedAt,
+        );
+        if (paired) clearCode(`つながりました: ${paired.name}`);
+        else if (Date.now() >= code.expiry) clearCode("期限が切れました");
+      }
       draw();
     } catch (error) {
       if (request !== revision || busy) return;
+      if (code) return;
       render(
         textElement(
           "p",
@@ -603,8 +689,7 @@ export function createNotificationSettings(
       auth = mode;
       ++revision;
       if (!mode) {
-        clearInterval(countdown);
-        code = undefined;
+        clearCode();
         key = undefined;
         localSubscription = null;
         devices = [];

@@ -36,11 +36,11 @@ test("pairing codes normalize aliases, are single use, and expire or are replace
   });
   assert.deepEqual(registry.redeem(second.code, "bad\u0085"), {
     ok: false,
-    reason: "invalid",
+    reason: "name-invalid",
   });
   assert.deepEqual(registry.redeem(second.code, "x".repeat(41)), {
     ok: false,
-    reason: "invalid",
+    reason: "name-invalid",
   });
   const result = registry.redeem("ilil- ilil ", "  My phone  ");
   assert.ok(result.ok);
@@ -58,40 +58,27 @@ test("pairing codes normalize aliases, are single use, and expire or are replace
   assert.equal(registry.list().length, 1);
 });
 
-test("five misses invalidate one code and ten in 15 minutes lock pairing once per window", () => {
+test("no-code and invalid-name requests do not consume attempts, and issuing a code resets the window", () => {
   using fixture = orchestratorFixture("push-lock-");
-  let at = Date.now();
-  const registry = createDeviceRegistry({
-    store: fixture.store,
-    now: () => at,
-  });
+  const registry = createDeviceRegistry({ store: fixture.store });
+  for (let i = 0; i < 12; i++)
+    assert.deepEqual(registry.redeem("!"), { ok: false, reason: "invalid" });
+
   const { code } = registry.issuePairingCode();
-  for (let i = 0; i < 5; i++)
-    assert.deepEqual(registry.redeem("!"), { ok: false, reason: "invalid" });
-  assert.deepEqual(registry.redeem(code), { ok: false, reason: "invalid" });
-  at += minute;
-  const next = registry.issuePairingCode().code;
-  for (let i = 0; i < 3; i++)
-    assert.deepEqual(registry.redeem("!"), { ok: false, reason: "invalid" });
-  assert.deepEqual(registry.redeem("!"), { ok: false, reason: "locked" });
-  assert.deepEqual(registry.redeem(next), { ok: false, reason: "locked" });
-  at += 14 * minute;
-  const result = pair(registry);
-  assert.deepEqual(registry.verify(result.credential), {
-    id: result.id,
-    name: "iPhone",
-  });
-  assert.equal(
-    fixture.store.operatorDeviceRead(
-      (db) =>
-        db
-          .query<{ n: number }>(
-            "SELECT COUNT(*) AS n FROM events WHERE kind = 'operator.pairing-locked'",
-          )
-          .get()?.n,
-    ),
-    1,
-  );
+  for (let i = 0; i < 12; i++)
+    assert.deepEqual(registry.redeem("!", "bad\u0085"), {
+      ok: false,
+      reason: "name-invalid",
+    });
+  assert.ok(registry.redeem(code).ok);
+
+  for (let issuance = 0; issuance < 3; issuance++) {
+    const next = registry.issuePairingCode().code;
+    for (let i = 0; i < 5; i++)
+      assert.deepEqual(registry.redeem("!"), { ok: false, reason: "invalid" });
+    assert.deepEqual(registry.redeem(next), { ok: false, reason: "invalid" });
+  }
+  assert.ok(pair(registry).ok);
 });
 
 test("stored credentials are hashed, touches are throttled, and expiry and revocation block authentication", () => {
@@ -136,6 +123,11 @@ test("stored credentials are hashed, touches are throttled, and expiry and revoc
   at++;
   registry.touch(phone.id);
   assert.equal(registry.list()[0]?.lastUsedAt, new Date(at).toISOString());
+  for (let i = 0; i < 3; i++) {
+    at += 29 * day;
+    assert.ok(registry.verify(phone.credential));
+    registry.touch(phone.id);
+  }
   at = Date.parse(phone.expiresAt) - 1;
   assert.ok(registry.verify(phone.credential));
   const newer = pair(registry);
@@ -146,7 +138,7 @@ test("stored credentials are hashed, touches are throttled, and expiry and revoc
     true,
   );
   assert.equal(Date.parse(newer.expiresAt), at - 1 + 90 * day);
-  assert.ok(registry.revoke(newer.id, "token"));
+  assert.ok(registry.revoke(newer.id, { by: "token" }));
   assert.equal(registry.verify(newer.credential), undefined);
   assert.deepEqual(
     registry.list().map(({ id }) => id),
@@ -157,7 +149,7 @@ test("stored credentials are hashed, touches are throttled, and expiry and revoc
 test("subscription replacement, preferences, and revocation are audited without credentials or endpoints", () => {
   using fixture = orchestratorFixture("push-subscriptions-");
   const registry = createDeviceRegistry({ store: fixture.store });
-  const { code } = registry.issuePairingCode();
+  const { code, expiresAt } = registry.issuePairingCode();
   const device = registry.redeem(code, "Test device");
   assert.ok(device.ok);
   const endpoint = "https://web.push.apple.com/private-endpoint-path";
@@ -187,7 +179,7 @@ test("subscription replacement, preferences, and revocation are audited without 
   const settings = { decision: false, failure: true, completion: false };
   assert.ok(registry.setSettings(device.id, settings));
   assert.deepEqual(registry.subscriptions()[0]?.settings, settings);
-  assert.ok(registry.revoke(device.id, "device"));
+  assert.ok(registry.revoke(device.id, { by: "device", actor: device.id }));
   assert.deepEqual(registry.subscriptions(), []);
   const events = fixture.store.operatorDeviceRead((db) =>
     db
@@ -199,11 +191,12 @@ test("subscription replacement, preferences, and revocation are audited without 
   assert.deepEqual(
     events.map(({ kind, data }) => [kind, JSON.parse(data)]),
     [
+      ["operator.pairing-code-issued", { expiresAt }],
       ["operator.device-paired", { name: "Test device" }],
       ["operator.push-subscribed", { host: "web.push.apple.com" }],
       ["operator.push-subscribed", { host: "web.push.apple.com" }],
       ["operator.push-settings-set", settings],
-      ["operator.device-revoked", { by: "device" }],
+      ["operator.device-revoked", { by: "device", actor: device.id }],
       ["operator.push-unsubscribed", { reason: "revoked" }],
     ],
   );
@@ -233,4 +226,72 @@ test("pairing rolls back the new device and consumes the code when its audit can
   });
   assert.deepEqual(registry.redeem(code), { ok: false, reason: "invalid" });
   assert.deepEqual(registry.list(), []);
+});
+
+test("idle expiry uses creation until the first use and excludes inactive subscriptions", () => {
+  using fixture = orchestratorFixture("push-idle-");
+  let at = Date.now();
+  let stopping = false;
+  const registry = createDeviceRegistry({
+    store: fixture.store,
+    now: () => at,
+    stopping: () => stopping,
+  });
+  const unused = pair(registry);
+  const used = pair(registry);
+  const subscription = {
+    endpoint: "https://web.push.apple.com/test",
+    p256dh: createECDH("prime256v1").generateKeys().toString("base64url"),
+    auth: Buffer.alloc(16, 2).toString("base64url"),
+  };
+  assert.ok(registry.setSubscription(unused.id, subscription));
+  assert.ok(registry.setSubscription(used.id, subscription));
+  const idleAt = at + 30 * day;
+  at += day;
+  registry.touch(used.id);
+  at = idleAt;
+  assert.ok(registry.verify(unused.credential));
+  at++;
+  assert.equal(registry.verify(unused.credential), undefined);
+  assert.equal(registry.isActive(unused.id), false);
+  assert.equal(registry.setSubscription(unused.id, subscription), false);
+  assert.deepEqual(
+    registry.subscriptions().map(({ id }) => id),
+    [used.id],
+  );
+  assert.equal(
+    registry.list().find(({ id }) => id === unused.id)?.idleExpiresAt,
+    new Date(idleAt).toISOString(),
+  );
+  assert.equal(
+    registry.list().find(({ id }) => id === unused.id)?.expired,
+    true,
+  );
+  stopping = true;
+  registry.touch(used.id);
+  registry.removeSubscription(used.id, "gone", subscription);
+  assert.equal(registry.hasSubscriptions(), true);
+  at += day;
+  assert.equal(registry.verify(used.credential), undefined);
+  assert.equal(registry.hasSubscriptions(), false);
+});
+
+test("pairing does not install a new code when its audit cannot be written", () => {
+  using fixture = orchestratorFixture("push-code-audit-");
+  const registry = createDeviceRegistry({
+    store: fixture.store,
+    random: (size) => Buffer.alloc(size, 1),
+  });
+  fixture.store.operatorDeviceWrite((db) =>
+    db.exec(`
+      CREATE TRIGGER reject_code_audit BEFORE INSERT ON events
+        WHEN NEW.kind = 'operator.pairing-code-issued'
+      BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END;
+    `),
+  );
+  assert.throws(() => registry.issuePairingCode(), { code: "write-failed" });
+  assert.deepEqual(registry.redeem("1111-1111"), {
+    ok: false,
+    reason: "invalid",
+  });
 });

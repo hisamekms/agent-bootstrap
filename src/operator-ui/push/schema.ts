@@ -23,7 +23,10 @@ export const operatorDeviceSchema = `
 export type OperatorDeviceEvent =
   | "operator.device-paired"
   | "operator.device-revoked"
+  | "operator.device-session-opened"
+  | "operator.device-session-closed"
   | "operator.push-subscribed"
   | "operator.push-unsubscribed"
   | "operator.push-settings-set"
+  | "operator.pairing-code-issued"
   | "operator.pairing-locked";

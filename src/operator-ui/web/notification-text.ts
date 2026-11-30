@@ -7,8 +7,8 @@ export function notificationView(value: unknown): NotificationView | undefined {
 
 const messages = {
   decision: (count: number) => `判断待ちが ${count} 件あります`,
-  failure: (count: number) => `失敗・停止した作業が ${count} 件あります`,
-  completion: (count: number) => `完了した Goal が ${count} 件あります`,
+  failure: (count: number) => `新たに失敗した Task が ${count} 件あります`,
+  completion: (count: number) => `新たに完了した Goal が ${count} 件あります`,
   test: () => "通知のテストです",
 };
 

@@ -79,8 +79,8 @@ export async function pairDevice(
     const body = await readPairingBody(request);
     if (body === undefined) return error("invalid", 413);
     const params = fields(JSON.parse(body), ["code", "name"]);
-    if (typeof params.code !== "string" || typeof params.name !== "string")
-      return error("invalid", 400);
+    if (typeof params.name !== "string") return error("name-invalid", 400);
+    if (typeof params.code !== "string") return error("invalid", 400);
     code = params.code;
     name = params.name;
   } catch {
@@ -91,9 +91,13 @@ export async function pairDevice(
   if (!result.ok)
     return error(
       result.reason,
-      { invalid: 400, expired: 400, locked: 429, "write-failed": 500 }[
-        result.reason
-      ],
+      {
+        invalid: 400,
+        "name-invalid": 400,
+        expired: 400,
+        locked: 429,
+        "write-failed": 500,
+      }[result.reason],
     );
   const maxAge = Math.max(
     0,
@@ -137,7 +141,7 @@ export function deviceMethod(
         input = fields(params, ["id"]);
         return registry.revoke(
           identifier(input.id),
-          deviceId ? "device" : "token",
+          deviceId ? { by: "device", actor: deviceId } : { by: "token" },
         )
           ? { result: {} }
           : error("not-found");
@@ -157,13 +161,16 @@ export function deviceMethod(
       case "push.settings": {
         input = fields(params, ["id", "decision", "failure", "completion"]);
         const { id, decision, failure, completion } = input;
+        const requestedId = identifier(id);
+        if (deviceId && requestedId !== deviceId)
+          return error("device-mismatch");
         if (
           typeof decision !== "boolean" ||
           typeof failure !== "boolean" ||
           typeof completion !== "boolean"
         )
           return error("invalid-params");
-        return registry.setSettings(identifier(id), {
+        return registry.setSettings(requestedId, {
           decision,
           failure,
           completion,
@@ -194,7 +201,10 @@ export function deviceMethod(
         if (!deviceId) return error("device-required");
         return notifier
           ? notifier.sendTest(deviceId).then(
-              (result) => ({ result: { result } }),
+              (result) =>
+                result === "rate-limited"
+                  ? error(result)
+                  : { result: { result } },
               () => ({ result: { result: "failed" } }),
             )
           : { result: { result: "failed" } };

@@ -7,12 +7,13 @@ import {
   existsSync,
   mkdirSync,
   realpathSync,
+  Stats,
   statSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { createConnection } from "node:net";
+import { createConnection, Server } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
@@ -29,6 +30,7 @@ import {
 } from "../src/local-orchestrator/operator-api.ts";
 import { goalHumanReviewReader } from "../src/local-orchestrator/human-review-paths.ts";
 import { projectInbox } from "../src/local-orchestrator/inbox.ts";
+import { classify } from "../src/operator-ui/push/notifier.ts";
 import { goalBranch } from "../src/local-orchestrator/model.ts";
 import { OrchestratorStoreError } from "../src/local-orchestrator/store.ts";
 import {
@@ -1881,6 +1883,153 @@ function readFixture(
     finishReviewed,
   };
 }
+
+test(
+  "operator API observes projected human decisions, failures and completions only when active",
+  { timeout: 5_000 },
+  async (t) => {
+    const { state, options } = socketFixture();
+    using fixture = state;
+    const { store } = fixture;
+    const { failed, proposeReviewed } = readFixture(store);
+    const human = proposeReviewed();
+    const operator = { kind: "operator" } as const;
+    const registered = store.proposeGoal(goal, operator);
+    const { goalId } = store.decide(registered.id, {
+      digest: registered.digest,
+      decision: "approve",
+      answerer: { kind: "human" },
+    });
+    assert.ok(goalId);
+    store.operatorDeviceWrite((db) =>
+      db.query("UPDATE goals SET status = 'done' WHERE id = ?").run(goalId),
+    );
+    store.setProjectDefaults({ "goal-registration": "agent" }, operator);
+    const agent = store.proposeGoal(goal, { kind: "actor", actor: "Planner" });
+    assert.equal(store.getProposalDetails(agent.id)?.policy, "agent");
+
+    const inactive = Promise.withResolvers<void>();
+    const snapshot = Promise.withResolvers<ReturnType<typeof operatorInbox>>();
+    // The API timer is unref'd because the real host has other work to keep it alive.
+    const timeout = setTimeout(() => {
+      const error = new Error("Inbox observer did not poll");
+      inactive.reject(error);
+      snapshot.reject(error);
+    }, 2_000);
+    void snapshot.promise.catch(() => {});
+    let active = false;
+    let projections = 0;
+    let inactivePolls = 0;
+    try {
+      const observerOptions = {
+        ...options,
+        pollMs: 10,
+        secretTests: () => {
+          projections++;
+          return [];
+        },
+        observeInboxActive: () => {
+          if (!active && ++inactivePolls === 2) inactive.resolve();
+          return active;
+        },
+        observeInbox: snapshot.resolve,
+      };
+      const api = await listenOperatorApi(observerOptions).catch(
+        (error: unknown) => {
+          if (
+            !error ||
+            typeof error !== "object" ||
+            !("code" in error) ||
+            error.code !== "EPERM"
+          )
+            throw error;
+          // The observer has no clients. Substitute a socket marker for the
+          // filesystem checks when the sandbox forbids binding a real socket.
+          t.diagnostic(
+            "Unix socket binding blocked, using the API poller without transport",
+          );
+          let marker: { dev: number; ino: number } | undefined;
+          const isSocket = Stats.prototype.isSocket;
+          t.mock.method(Stats.prototype, "isSocket", function (this: Stats) {
+            return (
+              (this.dev === marker?.dev && this.ino === marker.ino) ||
+              isSocket.call(this)
+            );
+          });
+          t.mock.method(
+            Server.prototype,
+            "listen",
+            function (this: Server, path: string, ready: () => void) {
+              writeFileSync(path, "");
+              marker = statSync(path);
+              ready();
+              return this;
+            },
+          );
+          t.mock.method(
+            Server.prototype,
+            "close",
+            function (this: Server, closed: () => void) {
+              closed();
+              return this;
+            },
+          );
+          return listenOperatorApi(observerOptions);
+        },
+      );
+      try {
+        await inactive.promise;
+        assert.equal(projections, 0);
+        active = true;
+        const items = await snapshot.promise;
+        const humanItem = items.find(
+          ({ subject }) => subject.proposalId === human.id,
+        )!;
+        const agentItem = items.find(
+          ({ subject }) => subject.proposalId === agent.id,
+        )!;
+        const failure = items.find(
+          ({ kind, subject }) =>
+            kind === "task-failed" && subject.taskId === failed,
+        )!;
+        const completion = items.find(
+          ({ kind, subject }) =>
+            kind === "goal-completed" && subject.goalId === goalId,
+        )!;
+        assert.partialDeepStrictEqual(humanItem, {
+          kind: "integration",
+          state: "open",
+          answer: { approve: true, reject: true },
+        });
+        assert.partialDeepStrictEqual(agentItem, {
+          kind: "goal-registration",
+          state: "open",
+          answer: { approve: false, reject: false, takeover: true },
+        });
+        assert.equal(failure.state, "open");
+        assert.equal(completion.state, "open");
+        assert.deepEqual(
+          [humanItem, agentItem, failure, completion].map(classify),
+          ["decision", undefined, "failure", "completion"],
+        );
+        assert.ok(
+          items.some(
+            ({ subject, state }) =>
+              subject.proposalId === registered.id && state === "resolved",
+          ),
+        );
+        assert.equal(
+          items.filter((item) => classify(item) === "decision").length,
+          1,
+        );
+      } finally {
+        await api.close();
+      }
+    } finally {
+      clearTimeout(timeout);
+    }
+  },
+);
 
 test("operator integration answers honor the human invariant and the CLI diff precondition", async () => {
   using fixture = orchestratorFixture("lo-op-integration-answer-");

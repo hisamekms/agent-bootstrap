@@ -19,6 +19,7 @@ function item(
   id: string,
   kind: InboxItem["kind"],
   state: InboxItem["state"] = "open",
+  at: string | null = new Date().toISOString(),
 ): InboxItem {
   return {
     id: `INTERNAL_ID_${id}`,
@@ -29,7 +30,7 @@ function item(
     title: markers[0]!,
     modelText: markers[1]!,
     next: markers[3]!,
-    at: null,
+    at,
   };
 }
 
@@ -193,7 +194,7 @@ test("notifier collapses bursts and defers deliveries per device and kind withou
     await clock.advance(1);
     assert.deepEqual(
       deliveries().map(({ data }) => data),
-      [{ v: 1, k: "failure", n: 2, t: "problems" }],
+      [{ v: 1, k: "failure", n: 1, t: "problems" }],
     );
 
     rejectFetch = true;
@@ -245,9 +246,13 @@ test("notifier collapses bursts and defers deliveries per device and kind withou
   }
 });
 
-test("manual test pushes are limited to one in-flight delivery per device", async () => {
+test("manual test pushes are limited to one in-flight delivery and one attempt per 30 seconds per device", async () => {
   using fixture = orchestratorFixture("push-manual-");
-  const registry = createDeviceRegistry({ store: fixture.store });
+  const clock = fakeClock();
+  const registry = createDeviceRegistry({
+    store: fixture.store,
+    now: clock.now,
+  });
   const device = registry.redeem(registry.issuePairingCode().code, "Phone");
   assert.ok(device.ok);
   assert.ok(
@@ -257,12 +262,15 @@ test("manual test pushes are limited to one in-flight delivery per device", asyn
       auth: Buffer.alloc(16, 2).toString("base64url"),
     }),
   );
-  const response = Promise.withResolvers<Response>();
+  let response = Promise.withResolvers<Response>();
+  let stopping = false;
   let sends = 0;
   const notifier = createPushNotifier({
     registry,
     keys: loadOrCreateVapidKeys(fixture.root),
     subject: "https://workplace.example.ts.net",
+    now: clock.now,
+    stopping: () => stopping,
     fetch() {
       sends++;
       return response.promise;
@@ -270,12 +278,104 @@ test("manual test pushes are limited to one in-flight delivery per device", asyn
   });
   try {
     const pending = notifier.sendTest(device.id);
-    assert.equal(await notifier.sendTest(device.id), "failed");
+    assert.equal(await notifier.sendTest(device.id), "rate-limited");
     assert.equal(sends, 1);
     response.resolve(new Response(null, { status: 201 }));
     assert.equal(await pending, "sent");
+    await clock.advance(29_999);
+    assert.equal(await notifier.sendTest(device.id), "rate-limited");
+    await clock.advance(1);
     assert.equal(await notifier.sendTest(device.id), "sent");
     assert.equal(sends, 2);
+
+    await clock.advance(30_000);
+    response = Promise.withResolvers<Response>();
+    const stoppingDelivery = notifier.sendTest(device.id);
+    stopping = true;
+    response.resolve(new Response(null, { status: 410 }));
+    assert.equal(await stoppingDelivery, "gone");
+    assert.equal(registry.hasSubscriptions(), true);
+  } finally {
+    notifier.close();
+  }
+});
+
+test("notifier ignores old items sliding into the window and re-baselines after inactivity", async () => {
+  using fixture = orchestratorFixture("push-baseline-");
+  const clock = fakeClock();
+  const at = clock.now();
+  const registry = createDeviceRegistry({
+    store: fixture.store,
+    now: clock.now,
+  });
+  const device = registry.redeem(registry.issuePairingCode().code);
+  assert.ok(device.ok);
+  const subscription = {
+    endpoint: "https://web.push.apple.com/test",
+    p256dh: createECDH("prime256v1").generateKeys().toString("base64url"),
+    auth: Buffer.alloc(16, 2).toString("base64url"),
+  };
+  const topics: string[] = [];
+  const notifier = createPushNotifier({
+    registry,
+    keys: loadOrCreateVapidKeys(fixture.root),
+    subject: "https://workplace.example.ts.net",
+    fetch: async (_endpoint, init) => {
+      topics.push(new Headers(init.headers).get("Topic")!);
+      return new Response(null, { status: 201 });
+    },
+    ...clock,
+    debounceMs: 10,
+  });
+  try {
+    assert.equal(notifier.active(), false);
+    assert.ok(registry.setSubscription(device.id, subscription));
+    assert.equal(notifier.active(), false);
+    await clock.advance(5_000);
+    assert.equal(notifier.active(), true);
+    const existingSecret = item(
+      "existing-secret",
+      "secret-test-required",
+      "open",
+      null,
+    );
+    notifier.observe([existingSecret]);
+    const oldFailure = item(
+      "old",
+      "task-failed",
+      "open",
+      new Date(at - 60_000).toISOString(),
+    );
+    notifier.observe([
+      oldFailure,
+      item("resolved-failure", "task-failed", "resolved"),
+    ]);
+    notifier.observe([existingSecret, oldFailure]);
+    await clock.advance(10);
+    assert.deepEqual(topics, []);
+    notifier.observe([
+      existingSecret,
+      item("new-secret", "secret-test-required", "open", null),
+    ]);
+    await clock.advance(10);
+    assert.deepEqual(topics, ["decision"]);
+
+    registry.removeSubscription(device.id, "operator");
+    await clock.advance(5_000);
+    assert.equal(notifier.active(), false);
+    const whileInactive = item("inactive", "goal-completed");
+    assert.ok(registry.setSubscription(device.id, subscription));
+    await clock.advance(5_000);
+    assert.equal(notifier.active(), true);
+    notifier.observe([whileInactive]);
+    await clock.advance(10);
+    assert.deepEqual(topics, ["decision"]);
+    notifier.observe([
+      whileInactive,
+      item("after-reactivation", "goal-completed"),
+    ]);
+    await clock.advance(10);
+    assert.deepEqual(topics, ["decision", "completion"]);
   } finally {
     notifier.close();
   }

@@ -283,8 +283,8 @@ Read these before you use it:
   URL to the phone by a direct channel rather than a synced clipboard, notes,
   or messages, and delete any copy afterwards. Reloading the page drops the
   token, so open the URL again.
-- Do not serve other apps on the same `<host>.<tailnet>.ts.net` host name.
-  Browsers send the device cookie across ports on that host.
+- Do not serve anything else on the same `<host>.<tailnet>.ts.net` host name.
+  Browsers send the device cookie to every HTTPS port and path on that host.
 - `--bg` keeps serving after Workplace exits and across restarts. Stop it with
   `tailscale serve --https=443 off`.
 
@@ -299,7 +299,8 @@ limit which devices can reach it.
 The app requires iOS 16.4 or later for notifications. Pairing is available
 only when Workplace runs with `--dev-bridge-allow-origin`.
 
-1. Open the private Workplace URL in Safari or open Workplace on the Mac.
+1. Open Workplace using the private token URL. Only token sessions can issue
+   pairing codes.
    In **設定 → 通知**, choose **コードを発行**. The code works once and
    expires after five minutes.
 2. On the iPhone, open `https://<host>.<tailnet>.ts.net/` in Safari.
@@ -309,7 +310,19 @@ only when Workplace runs with `--dev-bridge-allow-origin`.
 4. In the app, open **設定 → 通知**, tap **通知を許可**, and accept the
    iOS prompt. Tap **テスト通知を送る** to check delivery.
 
-The device credential lasts 90 days. You can revoke it in **設定 → 通知**.
+The device credential expires 90 days after pairing or after 30 days of
+inactivity. You can revoke it in **設定 → 通知**. The app reconnects
+automatically after Workplace restarts, using the same credential. Workplace
+audits device WebSocket sessions with `operator.device-session-opened` and
+`operator.device-session-closed`. Close records are best effort and are
+skipped during shutdown.
+
+On each device, **設定 → 通知** has separate toggles for decisions awaiting
+your answer (**判断待ち**), Task failures (**Task の失敗**), and Goal
+completions (**Goal の完了**). Workplace groups new items of each kind for
+10 seconds and sends at most one notification per device and kind every
+two minutes. Events that occur while Workplace is stopped do not trigger
+notifications.
 
 The Mac sends an encrypted payload containing the notification kind, count,
 view, and schema version to the push service in the subscription (Apple's

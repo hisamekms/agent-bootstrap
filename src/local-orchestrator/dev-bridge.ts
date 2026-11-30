@@ -1,4 +1,4 @@
-import { timingSafeEqual } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { connect, type Socket } from "node:net";
 import { boundedLines } from "../lines.ts";
 import { fields, identifier } from "./model.ts";
@@ -127,6 +127,7 @@ type Client = {
   socket?: Socket;
   rejected?: boolean;
   deviceId?: string;
+  sessionId?: string;
   auth?: "token" | "device";
 };
 type Asset = { contentType: string; body: Uint8Array };
@@ -214,9 +215,14 @@ export function startDevBridge(options: {
         device === true &&
         token === undefined &&
         ws.data.deviceId &&
-        devices?.registry.isActive(ws.data.deviceId)
+        devices &&
+        !devices.stopping?.() &&
+        devices.registry.isActive(ws.data.deviceId)
       ) {
         devices.registry.touch(ws.data.deviceId);
+        const sessionId = randomUUID();
+        devices.registry.auditSession(ws.data.deviceId, sessionId, "opened");
+        ws.data.sessionId = sessionId;
         return "device";
       }
       if (device !== undefined || typeof token !== "string") return;
@@ -475,6 +481,14 @@ export function startDevBridge(options: {
         settle(ws);
         clearTimeout(ws.data.timer);
         ws.data.socket?.destroy();
+        const { deviceId, sessionId } = ws.data;
+        if (deviceId && sessionId && devices && !devices.stopping?.()) {
+          try {
+            devices.registry.auditSession(deviceId, sessionId, "closed");
+          } catch {
+            // Closing the connection does not depend on the audit being available.
+          }
+        }
       },
     },
   };

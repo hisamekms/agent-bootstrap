@@ -8,15 +8,18 @@ export function aiPending({ answer }: DecisionItem) {
   return answer?.takeover === true && !answer.approve && !answer.reject;
 }
 
-export function pendingDecisions<T extends InboxItem>(items: readonly T[]) {
-  return items.filter(
-    ({ weight, state, kind }) =>
-      weight === "action" &&
-      state !== "resolved" &&
-      kind !== "pr-auto-merge" &&
-      kind !== "task-failed" &&
-      kind !== "execution-over-budget",
+export function isPendingDecision({ weight, state, kind }: InboxItem) {
+  return (
+    weight === "action" &&
+    state !== "resolved" &&
+    kind !== "pr-auto-merge" &&
+    kind !== "task-failed" &&
+    kind !== "execution-over-budget"
   );
+}
+
+export function pendingDecisions<T extends InboxItem>(items: readonly T[]) {
+  return items.filter(isPendingDecision);
 }
 
 type GroupedGoal = {

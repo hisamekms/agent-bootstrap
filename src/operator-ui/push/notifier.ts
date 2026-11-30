@@ -1,4 +1,8 @@
-import type { InboxItem } from "../../local-orchestrator/inbox.ts";
+import {
+  aiPending,
+  isPendingDecision,
+} from "../../local-orchestrator/operator-attention.ts";
+import type { operatorInbox } from "../../local-orchestrator/operator-read.ts";
 import type { DeviceRegistry } from "./devices.ts";
 import {
   pushPayload,
@@ -9,6 +13,9 @@ import { sendPush, type PushFetch, type PushResult } from "./send.ts";
 import type { VapidKeys } from "./vapid.ts";
 
 const kinds = ["decision", "failure", "completion"] as const;
+const baselineTolerance = 60_000;
+const testInterval = 30_000;
+type OperatorInboxItem = ReturnType<typeof operatorInbox>[number];
 type Subscription = ReturnType<DeviceRegistry["subscriptions"]>[number];
 type Delivery = {
   pending: Map<string, { count: number; due: number }>;
@@ -16,22 +23,13 @@ type Delivery = {
   wake?: { at: number; cancel(): void };
 };
 
-function classify({ kind, state }: InboxItem): NotificationKind | undefined {
-  switch (kind) {
-    case "goal-registration":
-    case "task-registration":
-    case "integration":
-    case "host-check":
-    case "pr-merge":
-    case "secret-test-required":
-      if (state !== "resolved") return "decision";
-      break;
-    case "task-failed":
-    case "execution-over-budget":
-      return "failure";
-    case "goal-completed":
-      return "completion";
-  }
+export function classify(
+  item: OperatorInboxItem,
+): NotificationKind | undefined {
+  if (item.kind === "task-failed" && item.state !== "resolved")
+    return "failure";
+  if (item.kind === "goal-completed") return "completion";
+  if (isPendingDecision(item) && !aiPending(item)) return "decision";
 }
 
 function timer(callback: () => void, delay: number) {
@@ -51,8 +49,12 @@ export function createPushNotifier({
   debounceMs = 10_000,
   minIntervalMs = 120_000,
   setTimer = timer,
+  stopping = () => false,
 }: {
-  registry: Pick<DeviceRegistry, "subscriptions" | "removeSubscription">;
+  registry: Pick<
+    DeviceRegistry,
+    "subscriptions" | "hasSubscriptions" | "removeSubscription"
+  >;
   keys: VapidKeys;
   subject: string;
   fetch: PushFetch;
@@ -60,18 +62,31 @@ export function createPushNotifier({
   debounceMs?: number;
   minIntervalMs?: number;
   setTimer?: (callback: () => void, delay: number) => () => void;
+  stopping?: () => boolean;
 }) {
   const seen = new Set<string>();
   const testing = new Set<string>();
+  const lastTest = new Map<string, number>();
   const deliveries = kinds.map<{ kind: NotificationKind; state: Delivery }>(
     (kind) => ({
       kind,
       state: { pending: new Map(), lastSend: new Map() },
     }),
   );
-  let baseline = true;
+  let baselineAt: number | undefined;
+  let subscriptionCheck: { active: boolean; until: number } | undefined;
   let closed = false;
   let decisions = 0;
+
+  function resetBaseline() {
+    baselineAt = undefined;
+    seen.clear();
+    for (const { state } of deliveries) {
+      state.wake?.cancel();
+      delete state.wake;
+      state.pending.clear();
+    }
+  }
 
   async function send(
     subscription: Subscription,
@@ -79,7 +94,7 @@ export function createPushNotifier({
     count: number,
   ): Promise<PushResult> {
     try {
-      if (closed) return "failed";
+      if (closed || stopping()) return "failed";
       const result = await sendPush({
         subscription,
         payload: pushPayload(kind, count),
@@ -88,7 +103,7 @@ export function createPushNotifier({
         fetch,
         now: now(),
       });
-      if (result === "gone" && !closed)
+      if (result === "gone" && !closed && !stopping())
         registry.removeSubscription(subscription.id, "gone", subscription);
       return result;
     } catch {
@@ -109,7 +124,7 @@ export function createPushNotifier({
       cancel: setTimer(
         () => {
           delete state.wake;
-          if (closed) return;
+          if (closed || stopping()) return;
           try {
             const at = now();
             const enabled = new Map(
@@ -148,35 +163,45 @@ export function createPushNotifier({
   }
 
   return {
-    observe(items: readonly InboxItem[]) {
-      if (closed) return;
-      const first = baseline;
-      baseline = false;
-      const incoming: InboxItem[] = [];
-      for (const item of items) {
-        if (!seen.has(item.id) && !first) incoming.push(item);
-        seen.add(item.id);
+    active(): boolean {
+      if (closed || stopping()) return false;
+      const at = now();
+      if (!subscriptionCheck || at >= subscriptionCheck.until) {
+        const active = registry.hasSubscriptions();
+        subscriptionCheck = { active, until: at + 5_000 };
+        if (!active) resetBaseline();
       }
-      if (first) return;
+      return subscriptionCheck.active;
+    },
+    observe(items: readonly OperatorInboxItem[]) {
+      if (closed || stopping()) return;
       try {
         const subscriptions = registry.subscriptions();
         if (!subscriptions.length) {
-          for (const { kind, state } of deliveries) {
-            if (!state.pending.size) continue;
-            state.pending.clear();
-            schedule(kind, state);
-          }
+          subscriptionCheck = { active: false, until: now() + 5_000 };
+          resetBaseline();
           return;
         }
-        const counts = { decision: 0, failure: 0, completion: 0 };
-        decisions = items.filter(
-          (item) => classify(item) === "decision",
-        ).length;
-        for (const item of incoming) {
-          const kind = classify(item);
-          if (kind) counts[kind]++;
-        }
         const at = now();
+        const cutoff =
+          baselineAt === undefined ? undefined : baselineAt - baselineTolerance;
+        baselineAt ??= at;
+        const counts = { decision: 0, failure: 0, completion: 0 };
+        decisions = 0;
+        for (const item of items) {
+          const kind = classify(item);
+          if (kind === "decision") decisions++;
+          if (
+            kind &&
+            cutoff !== undefined &&
+            !seen.has(item.id) &&
+            (item.at === null
+              ? item.kind === "secret-test-required"
+              : Date.parse(item.at) >= cutoff)
+          )
+            counts[kind]++;
+          seen.add(item.id);
+        }
         for (const { kind, state } of deliveries) {
           for (const [id, sentAt] of state.lastSend)
             if (at - sentAt >= minIntervalMs) state.lastSend.delete(id);
@@ -208,8 +233,14 @@ export function createPushNotifier({
         // A journal or timer failure must not interrupt inbox polling.
       }
     },
-    async sendTest(deviceId: string): Promise<PushResult> {
-      if (closed || testing.has(deviceId)) return "failed";
+    async sendTest(deviceId: string): Promise<PushResult | "rate-limited"> {
+      if (closed || stopping()) return "failed";
+      const at = now();
+      for (const [id, testedAt] of lastTest)
+        if (at - testedAt >= testInterval) lastTest.delete(id);
+      if (lastTest.has(deviceId) || testing.has(deviceId))
+        return "rate-limited";
+      lastTest.set(deviceId, at);
       testing.add(deviceId);
       try {
         const subscription = registry
@@ -224,13 +255,11 @@ export function createPushNotifier({
     },
     close() {
       closed = true;
+      resetBaseline();
       for (const { state } of deliveries) {
-        state.wake?.cancel();
-        delete state.wake;
-        state.pending.clear();
         state.lastSend.clear();
       }
-      seen.clear();
+      lastTest.clear();
     },
   };
 }

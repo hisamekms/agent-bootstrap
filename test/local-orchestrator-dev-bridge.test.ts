@@ -823,7 +823,7 @@ test(
 );
 
 test(
-  "remote pairing enforces HTTP boundaries, issues a strict cookie, and returns 429 when locked",
+  "remote pairing enforces HTTP boundaries, validates names, and issues a strict cookie",
   { timeout: 5000 },
   async () => {
     using fixture = orchestratorFixture("lo-bridge-", realpathSync("/tmp"));
@@ -882,6 +882,14 @@ test(
         assert.ok(!response.body.includes(code));
       }
 
+      for (let i = 0; i < 6; i++) {
+        const invalidName = await post(
+          {},
+          JSON.stringify({ code, name: "a".repeat(41) }),
+        );
+        assert.equal(invalidName.status, 400);
+        assert.equal(invalidName.body, '{"error":"name-invalid"}');
+      }
       const result = await post();
       assert.equal(result.status, 204);
       assert.equal(result.body, "");
@@ -916,22 +924,19 @@ test(
         (await http(url, "/api/device", "GET", { cookie })).status,
         404,
       );
-      for (let i = 0; i < 9; i++) {
+      for (let i = 0; i < 12; i++) {
         const response = await post();
         assert.equal(response.status, 400);
         assert.equal(response.body, '{"error":"invalid"}');
       }
-      assert.equal((await post()).status, 429);
-      const validButLocked = await post(
+      const replacement = await post(
         {},
         JSON.stringify({
           code: registry.issuePairingCode().code,
           name: "Phone",
         }),
       );
-      assert.equal(validButLocked.status, 429);
-      assert.equal(validButLocked.body, '{"error":"locked"}');
-      assertSecurityHeaders(validButLocked.headers, remoteHost);
+      assert.equal(replacement.status, 204);
     } finally {
       await bridge.close();
     }
@@ -950,6 +955,7 @@ test(
       target: "/fixture",
     });
     let tested: string | undefined;
+    let stopping = false;
     const bridge = startDevBridge({
       api: api.path,
       assets: new Map(),
@@ -957,8 +963,10 @@ test(
       devices: {
         registry,
         vapidPublicKey: "public-key",
+        stopping: () => stopping,
         notifier: {
           async sendTest(id) {
+            if (tested === id) return "rate-limited";
             tested = id;
             return "sent";
           },
@@ -982,6 +990,10 @@ test(
       await rejected({ ...pairedHeaders, host: url.host });
       await rejected({ ...pairedHeaders, cookie: `${cookie}; ${cookie}` });
 
+      stopping = true;
+      await rejected(pairedHeaders);
+      stopping = false;
+
       const token = await openWebSocket(url, pairedHeaders);
       await token.authenticate();
       const device = await openWebSocket(url, pairedHeaders);
@@ -990,6 +1002,16 @@ test(
         method: "bridge.ready",
         params: { allowHostChecks: false, auth: "device" },
       });
+      const opened = fixture.store.operatorDeviceRead((db) =>
+        db
+          .query<{ data: string }>(
+            "SELECT data FROM events WHERE subject_id = ? AND kind = 'operator.device-session-opened'",
+          )
+          .get(result.id),
+      );
+      assert.ok(opened);
+      assert.match(JSON.parse(opened!.data).sessionId, /^[a-f0-9-]{36}$/);
+
       async function call(
         client: typeof device,
         method: string,
@@ -1045,9 +1067,27 @@ test(
         }),
         { id: "push.settings", result: {} },
       );
+      const settings = {
+        id: "another-device",
+        decision: true,
+        failure: false,
+        completion: false,
+      };
+      assert.deepEqual(await call(device, "push.settings", settings), {
+        id: "push.settings",
+        error: { code: "device-mismatch" },
+      });
+      assert.deepEqual(await call(token, "push.settings", settings), {
+        id: "push.settings",
+        error: { code: "not-found" },
+      });
       assert.deepEqual(await call(device, "push.test"), {
         id: "push.test",
         result: { result: "sent" },
+      });
+      assert.deepEqual(await call(device, "push.test"), {
+        id: "push.test",
+        error: { code: "rate-limited" },
       });
       assert.equal(tested, result.id);
       assert.deepEqual(await call(device, "push.unsubscribe"), {
