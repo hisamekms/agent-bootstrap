@@ -31,6 +31,11 @@ devices holding the full bridge URL are part of the operator UI, and any
 device that can reach it can hold its unauthenticated connection slots.
 The target store records host-check start and finish audit events. [Host checks ADR](host-checks/adr-0001-host-checks.md)
 
+**Task scope and retirement.** Workplace uses the operator Unix socket to
+confirm Task supersession and withdrawal. Any process running under the same
+UID can call the socket and use these methods. A human presence check, such
+as Touch ID, is deferred.
+
 | Threat                                         | Intended control and evidence                                                                                                                                                                                 |
 | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Hostile repository instructions                | Disable harness instruction autoloading for every role. Treat file content as data. Capability checks and sandbox permissions still apply.                                                                    |

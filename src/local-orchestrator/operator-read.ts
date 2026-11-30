@@ -63,6 +63,7 @@ import {
   proposalField,
   proposalMaskableFields,
   proposalScreenedFields,
+  strictSources,
   withheldField,
   type ProposalMaskableField,
   type ProposalScreenedField,
@@ -512,17 +513,6 @@ function serializeRawDisplay(
 
 function fieldSources(values: readonly string[], list: boolean) {
   return list ? [...values, JSON.stringify(values)] : values;
-}
-
-function strictSources(value: unknown): string[] {
-  if (value == null) return [];
-  if (typeof value === "string") return [value];
-  if (typeof value === "object")
-    return [
-      JSON.stringify(value),
-      ...Object.values(value).flatMap(strictSources),
-    ];
-  return [JSON.stringify(value)];
 }
 
 export async function screenOperatorProposal(
@@ -1385,7 +1375,18 @@ function taskContext(
   return { timings, means, now, slowByTask };
 }
 
+function taskChangeAllowed(store: OrchestratorStore, goal: Goal) {
+  if (goal.status !== "active") return false;
+  const publish = store.goalPublishRecord(goal.id);
+  return (
+    publish?.pr?.state !== "open" &&
+    publish?.pr?.state !== "merged" &&
+    publish?.pendingMutation?.step !== "open-pr"
+  );
+}
+
 function taskSummary(
+  store: OrchestratorStore,
   task: Task,
   { timings, means, now, slowByTask }: ReturnType<typeof taskContext>,
   dependencyFor?: (
@@ -1423,12 +1424,18 @@ function taskSummary(
             : [dependency?.ref ?? null];
         })
       : [];
+  const retired = status === "cancelled" ? store.taskRetirement(id) : undefined;
+  const supersedes = content.supersedes && store.getTask(content.supersedes);
   return {
     id,
     ref,
     title: content.title,
     status,
     stage,
+    ...(retired && { retired }),
+    ...(supersedes && {
+      supersedes: { id: supersedes.id, ref: supersedes.ref },
+    }),
     slow: slowByTask.get(id) ?? null,
     ...(verification && { verification: true as const }),
     ...(failureStage && { failureStage }),
@@ -1459,7 +1466,7 @@ function taskSummaries(
 ) {
   const tasks = store.listTasks(goalId, inboxLimit);
   return tasks.map((task) =>
-    taskSummary(task, context, (id) => store.taskDependency(goalId, id)),
+    taskSummary(store, task, context, (id) => store.taskDependency(goalId, id)),
   );
 }
 
@@ -1621,11 +1628,16 @@ export function operatorTask(
   const pr = store.goalPublishRecord(goalId)?.pr;
   const taskIntegrationProposal = task.content.policies?.integration;
   const retryBeyondLimit = taskRetryOverride(store, task, goal);
+  const canChange =
+    (task.status === "registered" || task.status === "failed") &&
+    taskChangeAllowed(store, goal);
   return {
-    ...taskSummary(task, context),
+    ...taskSummary(store, task, context),
     goalId,
     goalRef: goal.ref,
     canRetry: canRetryTask(task) && goal.status !== "cancelled",
+    canWithdraw: canChange,
+    canSupersede: canChange,
     ...(retryBeyondLimit && { retryBeyondLimit }),
     ...(pr && { pullRequest: { prNumber: pr.number, prUrl: pr.url } }),
     description,
@@ -1983,6 +1995,15 @@ function operatorProblemRows(
         detail: "実行がトークン予算を超過しました。",
       };
     }
+    const goal = !row.resolved && goalId ? store.getGoal(goalId) : null;
+    const task = goal && taskId ? store.getTask(taskId) : null;
+    const canChange = Boolean(
+      goal &&
+      task?.status === "failed" &&
+      task.retries === row.retries &&
+      taskChangeAllowed(store, goal),
+    );
+    const changeActions = { canWithdraw: canChange, canSupersede: canChange };
     const rejectedPaths =
       row.code === "path-violation" && row.rejectedPathsJson !== null
         ? readPathViolations(JSON.parse(row.rejectedPathsJson))
@@ -1991,21 +2012,15 @@ function operatorProblemRows(
       return {
         ...problem,
         kind: "path-violation" as const,
+        ...changeActions,
         detail: "パス違反で実行が拒否されました。",
         ...(rejectedPaths && { rejectedPaths }),
       };
     }
     const code = row.code ?? "unknown";
     const canRetry = Boolean(row.canRetry && !row.resolved);
-    const goal =
-      !row.resolved &&
-      !canRetry &&
-      taskId &&
-      goalId &&
-      row.retries >= MAX_TASK_RETRIES &&
-      store.getGoal(goalId);
-    const task = goal && store.getTask(taskId);
     const retryBeyondLimit =
+      !canRetry &&
       goal &&
       task &&
       task.retries === row.retries &&
@@ -2027,6 +2042,7 @@ function operatorProblemRows(
       kind,
       code,
       canRetry,
+      ...changeActions,
       ...(retryBeyondLimit && { retryBeyondLimit }),
       detail:
         code === "no-changes" && !row.resolved

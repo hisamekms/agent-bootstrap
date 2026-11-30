@@ -233,7 +233,7 @@ export function identifier(value: unknown): string {
   return id;
 }
 
-function array<T>(
+export function array<T>(
   value: unknown,
   min: number,
   max: number,

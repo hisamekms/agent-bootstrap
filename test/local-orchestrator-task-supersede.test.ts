@@ -697,6 +697,9 @@ test("file scopes reject directories, invalid paths, duplicates, too many files 
     [".GIT/x"],
     ["a/.git/b"],
     [".git"],
+    [".git./config"],
+    ["dir/git~1/config"],
+    [".g\u200cit/config"],
     ["../a"],
     ["src/a.ts"],
     ["same", "same"],
@@ -721,6 +724,18 @@ test("file scopes reject directories, invalid paths, duplicates, too many files 
     code: "scope-grant-invalid",
   });
   assert.ok((await supersede(store, researcher)).replacementTaskId);
+});
+
+test("supersession cannot inherit legacy paths into a Git control directory", () => {
+  using state = orchestratorFixture("lo-supersede-");
+  const { store } = state;
+  const id = goal(store);
+  for (const path of [".git/config", "src/.git./config", "src/git~1/"]) {
+    const task = register(store, id, { paths: [path] });
+    assert.throws(() => store.previewSupersedeTask(task, edit), {
+      code: "scope-grant-invalid",
+    });
+  }
 });
 
 test("out-of-scope entries include inherited exact files", async () => {

@@ -1,4 +1,6 @@
+import { treePath } from "../git-integration.ts";
 import { MAX_REVISIONS } from "../integration-journal.ts";
+import { strictSources } from "./proposal-screening.ts";
 import type { HostCheckOutcome } from "./host-check-run.ts";
 import {
   humanReviewDiffUnavailable,
@@ -2763,6 +2765,25 @@ export class OrchestratorStore {
     });
   }
 
+  taskRetirement(taskId: string) {
+    return this.#read(() => {
+      const id = this.#taskId(identifier(taskId));
+      const replacement = this.#db
+        .query<{ id: string; ref: string }>(
+          `SELECT t.id, t.ref FROM task_supersessions s
+           JOIN tasks t ON t.id = s.replacement_task_id WHERE s.task_id = ?`,
+        )
+        .get(id);
+      if (replacement) return { kind: "superseded", replacement } as const;
+      if (
+        this.#db
+          .query("SELECT 1 FROM task_withdrawals WHERE task_id = ?")
+          .get(id)
+      )
+        return { kind: "withdrawn" } as const;
+    });
+  }
+
   #taskChangeSource(taskId: string) {
     const task = required(this.#task(identifier(taskId)));
     const goal = this.#activeGoal(task.goalId);
@@ -2917,10 +2938,15 @@ export class OrchestratorStore {
     if (
       outsideGoalScope.length > 8 ||
       (addedPaths.length > 0 && old.actor !== "Executor") ||
-      new Set(paths).size !== paths.length ||
-      addedPaths.some((path) => path.toLowerCase().split("/").includes(".git"))
+      new Set(paths).size !== paths.length
     )
       throw new OrchestratorStoreError("scope-grant-invalid");
+    try {
+      // Existing in-scope directory grants may be inherited by a replacement.
+      for (const path of paths) treePath(path.replace(/\/$/, ""));
+    } catch {
+      throw new OrchestratorStoreError("scope-grant-invalid");
+    }
     const scopeDelta: TaskScopeDelta = { addedPaths, outsideGoalScope };
     const { description, acceptance } = input;
     let content: TaskContent;
@@ -3023,7 +3049,7 @@ export class OrchestratorStore {
       "confirm",
       "revision",
     ]) as SupersedeTaskInput & { confirm: string; revision: string };
-    const { preview, revision, screen } = this.#read(() =>
+    const { preview, revision } = this.#read(() =>
       this.#db
         .transaction(() => {
           const { task, goal } = this.#taskChangeSource(taskId);
@@ -3031,27 +3057,15 @@ export class OrchestratorStore {
           const revision = this.#taskChangeRevision(task);
           if (confirm !== preview.confirm || expectedRevision !== revision)
             throw new OrchestratorStoreError("confirmation-mismatch");
-          return {
-            preview,
-            revision,
-            screen: [
-              ...new Set([
-                ...preview.scopeDelta.addedPaths,
-                ...preview.scopeDelta.outsideGoalScope,
-              ]),
-              ...(request.description === undefined
-                ? []
-                : [preview.content.description]),
-              ...(request.acceptance === undefined
-                ? []
-                : preview.content.acceptance),
-            ],
-          };
+          return { preview, revision };
         })
         .deferred(),
     );
     try {
-      await scan(...screen);
+      await scan(
+        ...strictSources(preview.content),
+        ...strictSources(preview.scopeDelta),
+      );
     } catch {
       throw new OrchestratorStoreError("scope-grant-credential");
     }
@@ -4803,6 +4817,12 @@ ${result.tail}`,
 
   configureHumanReview(reader: HumanReviewReader) {
     this.#readHumanReviewPaths = reader;
+  }
+
+  matchHumanReviewPaths(paths: readonly string[]) {
+    return this.#read(
+      () => this.#readHumanReviewPaths?.matchPaths?.(paths) ?? [],
+    );
   }
 
   get goalBaseReviewEnabled() {

@@ -37,6 +37,8 @@ import {
   type InboxSource,
 } from "./inbox.ts";
 import {
+  allowsPath,
+  array,
   ContractError,
   fields,
   GATES,
@@ -61,7 +63,12 @@ import {
   readWorkerNote,
   type ReviewFindings,
 } from "./operator-read.ts";
-import { withheldField } from "./proposal-screening.ts";
+import {
+  assertNoSlashlessDirectories,
+  gitScopeTreeReader,
+  ScopePathError,
+} from "./scope-directories.ts";
+import { strictSources, withheldField } from "./proposal-screening.ts";
 import {
   answerFromPanel,
   answerManyFromPanel,
@@ -160,6 +167,17 @@ type ErrorCode =
   | "workplace-stopping"
   | WorkplaceEnvironmentError["code"]
   | "stale-base";
+export type TaskSupersedePreview = ReturnType<
+  OrchestratorStore["previewSupersedeTask"]
+> & {
+  original: Pick<
+    ReturnType<OrchestratorStore["previewSupersedeTask"]>["content"],
+    "description" | "acceptance" | "paths"
+  >;
+  goalPaths: readonly string[];
+  addedFiles: readonly { path: string; humanReview: boolean }[];
+};
+
 type Reply = { result: unknown } | { error: { code: ErrorCode } };
 
 function replyHasModelNoteText(result: unknown) {
@@ -222,6 +240,7 @@ export async function screenOperatorReadReply(
   const check =
     method === "goal.get" ||
     method === "task.get" ||
+    method === "task.withdrawPreview" ||
     (method === "problem.list" && replyHasModelNoteText(result))
       ? (scan ?? builtInCredentialScanner)
       : scan;
@@ -256,6 +275,8 @@ const maxTerminalInputBytes = 16 * 1024;
 const maxDraftCharacters = 2000;
 const shutdownBlockedMethods = new Set([
   "task.retry",
+  "task.withdraw",
+  "task.supersede",
   "hostCheck.clearInterrupted",
   "goal.discard",
   "goal.export",
@@ -441,6 +462,10 @@ export async function operatorAction(
   stateDirectory: string,
   method:
     | "task.retry"
+    | "task.withdrawPreview"
+    | "task.withdraw"
+    | "task.supersedePreview"
+    | "task.supersede"
     | "goal.discard"
     | "goal.export"
     | "goal.updateBase"
@@ -452,6 +477,110 @@ export async function operatorAction(
     if (method === "goal.retryDecomposition") {
       const { id } = fields(params, ["id"]);
       return { result: store.retryGoalDecomposition(identifier(id)) };
+    }
+    if (method === "task.withdrawPreview") {
+      const { id } = fields(params, ["id"]);
+      const preview = store.previewWithdrawTask(identifier(id));
+      try {
+        await checkWorkplaceText(
+          destination?.scan,
+          ...strictSources(preview.dependents),
+        );
+      } catch {
+        return failure("read-failed");
+      }
+      return { result: preview };
+    }
+    if (method === "task.withdraw") {
+      const { id, confirm } = fields(params, ["id", "confirm"]);
+      if (typeof confirm !== "string") throw new ContractError();
+      return {
+        result: store.withdrawTask(identifier(id), { confirm }, "operator-ui"),
+      };
+    }
+    if (method === "task.supersedePreview" || method === "task.supersede") {
+      const { id, confirm, revision, addedPaths, description, acceptance } =
+        fields(params, [
+          "id",
+          "addedPaths",
+          "description",
+          "acceptance",
+          ...(method === "task.supersede" ? ["confirm", "revision"] : []),
+        ]);
+      const taskId = identifier(id);
+      const text = (value: unknown) => {
+        if (typeof value !== "string") throw new ContractError();
+        return value;
+      };
+      const input = {
+        addedPaths: array(addedPaths, 0, 64, text),
+        ...(description !== undefined && { description: text(description) }),
+        ...(acceptance !== undefined && {
+          acceptance: array(acceptance, 0, 32, text),
+        }),
+      };
+      if (
+        method === "task.supersede" &&
+        (typeof confirm !== "string" || typeof revision !== "string")
+      )
+        throw new ContractError();
+      const task = store.getTask(taskId);
+      if (!task) return failure("not-found");
+      const goal = store.getGoal(task.goalId)!;
+      const grantPaths = [
+        ...input.addedPaths,
+        ...task.content.paths.filter(
+          (path) => !allowsPath(goal.content.scope.paths, path),
+        ),
+      ];
+      if (grantPaths.length) {
+        await assertNoSlashlessDirectories(
+          grantPaths,
+          store.goalIntegrationHead(goal.id) ??
+            goal.baseCommit ??
+            goal.planningCommit,
+          gitScopeTreeReader(join(stateDirectory, "repository.git")),
+        );
+      }
+      if (method === "task.supersede") {
+        return {
+          result: await store.supersedeTask(
+            task.id,
+            {
+              ...input,
+              confirm: text(confirm),
+              revision: text(revision),
+            },
+            "operator-ui",
+            destination?.scan,
+          ),
+        };
+      }
+      const preview = store.previewSupersedeTask(task.id, input);
+      const original = {
+        description: task.content.description,
+        acceptance: task.content.acceptance,
+        paths: task.content.paths,
+      };
+      const goalPaths = goal.content.scope.paths;
+      const humanReview = new Set(
+        store.matchHumanReviewPaths(preview.scopeDelta.addedPaths),
+      );
+      const result: TaskSupersedePreview = {
+        ...preview,
+        original,
+        goalPaths,
+        addedFiles: preview.scopeDelta.addedPaths.map((path) => ({
+          path,
+          humanReview: humanReview.has(path),
+        })),
+      };
+      try {
+        await checkWorkplaceText(destination?.scan, ...strictSources(result));
+      } catch {
+        return failure("scope-grant-credential");
+      }
+      return { result };
     }
     if (method === "task.retry") {
       const input = fields(params, [
@@ -566,6 +695,8 @@ export async function operatorAction(
     };
   } catch (error) {
     if (error instanceof ContractError) return failure("invalid-params");
+    if (error instanceof ScopePathError)
+      return failure("scope-grant-directory");
     if (error instanceof ConfirmationMismatchError)
       return failure("confirmation-mismatch");
     if (error instanceof OrchestratorStoreError)
@@ -588,7 +719,11 @@ export async function operatorAction(
     }
     if (error instanceof ClaudeRunError && error.code === "credential-leak")
       return failure("credential-leak");
-    return failure("write-failed");
+    return failure(
+      method === "task.withdrawPreview" || method === "task.supersedePreview"
+        ? "read-failed"
+        : "write-failed",
+    );
   }
 }
 
@@ -1054,6 +1189,10 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
         }
         case "goal.retryDecomposition":
         case "task.retry":
+        case "task.withdrawPreview":
+        case "task.withdraw":
+        case "task.supersedePreview":
+        case "task.supersede":
         case "goal.discard":
         case "goal.export":
         case "goal.updateBase":
@@ -1289,12 +1428,14 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
                   subscribedActivityRevision =
                     operatorActivityRevision(options);
                 // Screen decision inputs before writing. Operator action
-                // receipts contain host-generated IDs, refs and commits.
+                // receipts contain host-generated metadata or already-screened paths.
                 else if (
                   message.method !== "inbox.markSeen" &&
                   message.method !== "proposal.answer" &&
                   message.method !== "proposal.answerMany" &&
                   message.method !== "task.retry" &&
+                  message.method !== "task.withdraw" &&
+                  message.method !== "task.supersede" &&
                   message.method !== "hostCheck.clearInterrupted" &&
                   message.method !== "goal.discard" &&
                   message.method !== "goal.completeAfterMerge" &&

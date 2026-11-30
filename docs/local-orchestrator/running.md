@@ -716,6 +716,29 @@ The CLI `retry-task` command stops at the normal limit. The Concierge Host API
 and MCP have no retry method. The host never requeues a Task automatically
 once it reaches the normal retry limit.
 
+### Replace a Task with a wider scope or withdraw it
+
+In Workplace, use **範囲を足して置き換える** when a Task needs additional
+files or revised instructions. Edit its description and acceptance criteria,
+then preview the replacement. Add exact repository-relative file paths, one
+per line. Directories and paths containing `.git` are disallowed. The
+replacement may include up to eight files outside the Goal scope, counting
+any inherited files outside that scope. The Goal scope stays the same. Any
+integration that changes a file outside the Goal scope always requires a
+direct human answer. Confirm by typing
+`supersede-task <ref> <first 12 hex characters of the replacement digest>`
+as shown in the preview.
+
+Use **この Task を取り下げる** when the Task is no longer needed. The
+preview lists dependent Tasks and pending Task proposals. Resolve them before
+withdrawing. Confirm by typing `withdraw-task <ref> <retries>` as shown in
+the preview. A Goal's Tasks are complete when every Task has succeeded, been
+withdrawn or been superseded, and at least one Task has succeeded.
+
+Both actions are available for failed Tasks in **問題** and for failed or
+registered Tasks in Task detail, while the Goal is active and has no open
+or merged PR.
+
 ## Use short Goal and Task refs
 
 Each target repository has its own Goal sequence. Approving a Goal assigns a

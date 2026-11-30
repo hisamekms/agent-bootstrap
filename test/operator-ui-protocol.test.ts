@@ -1,3 +1,4 @@
+import { createPreviewMethods } from "../spike/operator-ui/preview-fixtures.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
@@ -19,6 +20,7 @@ import {
   statusRepository,
   validReviewFindings,
   validRetryOffers,
+  validTaskChanges,
   type Activity,
   type PanelInboxItem,
   type Problem,
@@ -543,6 +545,8 @@ test("problem cards group each Task's reports and keep unrelated reports distinc
     code: "unknown",
     canRetry: true,
     detail: "Task failed",
+    canWithdraw: false,
+    canSupersede: false,
   } as const satisfies Problem;
   const over = {
     at: "2026-11-26T00:00:00.000Z",
@@ -582,5 +586,133 @@ test("the retry action copies the host's target-qualified CLI command for the sa
       { ...failure, next: "agent-bootstrap show task-full-id" },
     ]),
     undefined,
+  );
+});
+
+test("Workplace validates Task change previews, receipts, and retirement fields", () => {
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const { taskId: id, goalId } = methods["problem.list"]({})[0]!;
+  assert.ok(id && goalId);
+  const preview = methods["task.supersedePreview"]({
+    id,
+    addedPaths: ["package.json"],
+  });
+  const withdraw = methods["task.withdrawPreview"]({ id });
+  assert.equal(validTaskChanges("task.supersedePreview", preview), true);
+  assert.equal(validTaskChanges("task.withdrawPreview", withdraw), true);
+  assert.equal(
+    validTaskChanges("task.withdrawPreview", {
+      ...withdraw,
+      dependents: [
+        {
+          id: "pending",
+          ref: null,
+          title: "<img onerror=x>",
+          status: "pending",
+        },
+      ],
+      goalWouldComplete: false,
+    }),
+    true,
+  );
+  for (const change of [
+    { confirm: preview.confirm + " " },
+    { revision: null },
+    { addedFiles: [{ path: "package.json", humanReview: "true" }] },
+    { addedFiles: [{ path: "other", humanReview: true }] },
+    { original: { ...preview.original, paths: [false] } },
+    { goalPaths: [] },
+    { content: { ...preview.content, profile: "invalid" } },
+    { scopeDelta: { ...preview.scopeDelta, outsideGoalScope: 1 } },
+  ])
+    assert.equal(
+      validTaskChanges("task.supersedePreview", { ...preview, ...change }),
+      false,
+    );
+  for (const change of [
+    { goalWouldComplete: 1 },
+    { confirm: "withdraw-task G8-1 0" },
+    {
+      dependents: [
+        { id: "pending", ref: null, title: "Task", status: "registered" },
+      ],
+    },
+  ])
+    assert.equal(
+      validTaskChanges("task.withdrawPreview", { ...withdraw, ...change }),
+      false,
+    );
+  const task = methods["task.get"]({ id });
+  const problem = methods["problem.list"]({})[0]!;
+  assert.equal(validTaskChanges("task.get", task), true);
+  assert.equal(
+    validTaskChanges("task.get", { ...task, canSupersede: undefined }),
+    false,
+  );
+  assert.equal(
+    validTaskChanges("task.get", { ...task, status: "running" }),
+    false,
+  );
+  assert.equal(validTaskChanges("problem.list", [problem]), true);
+  assert.equal(
+    validTaskChanges("problem.list", [{ ...problem, resolved: true }]),
+    false,
+  );
+  assert.equal(
+    validTaskChanges("problem.list", [{ ...problem, canWithdraw: "yes" }]),
+    false,
+  );
+
+  const receipt = methods["task.supersede"]({
+    id,
+    addedPaths: ["package.json"],
+    confirm: preview.confirm,
+    revision: preview.revision,
+  });
+  assert.equal(validTaskChanges("task.supersede", receipt), true);
+  assert.equal(
+    validTaskChanges("task.supersede", { ...receipt, replacementRef: "G1" }),
+    false,
+  );
+  const detail = methods["goal.get"]({ id: goalId });
+  assert.equal(validTaskChanges("goal.get", detail), true);
+  assert.equal(
+    validTaskChanges("goal.get", {
+      ...detail,
+      progress: { ...detail.progress, retired: 10 },
+    }),
+    false,
+  );
+  const source = detail.tasks.find((task) => task.id === id)!;
+  assert.equal(
+    validTaskChanges("task.list", [{ ...source, status: "failed" }]),
+    false,
+  );
+  assert.equal(
+    validTaskChanges("task.list", [
+      { ...source, retired: { kind: "superseded", replacement: null } },
+    ]),
+    false,
+  );
+  assert.equal(
+    validTaskChanges("task.list", [
+      { ...source, supersedes: { id: "id", ref: false } },
+    ]),
+    false,
+  );
+  const replacement = methods["task.withdrawPreview"]({
+    id: receipt.replacementTaskId,
+  });
+  const cancelled = methods["task.withdraw"]({
+    id: replacement.id,
+    confirm: replacement.confirm,
+  });
+  assert.equal(validTaskChanges("task.withdraw", cancelled), true);
+  assert.equal(
+    validTaskChanges("task.withdraw", { ...cancelled, status: "failed" }),
+    false,
   );
 });

@@ -52,7 +52,10 @@ export type HumanReviewReader = ((
   base: string | null,
   head: string,
   remoteBase?: string | null,
-) => readonly string[]) & { enabled?: () => boolean };
+) => readonly string[]) & {
+  enabled?: () => boolean;
+  matchPaths?: (paths: readonly string[]) => readonly string[];
+};
 
 export function goalHumanReviewReader(
   directory: string,
@@ -87,6 +90,7 @@ export function goalHumanReviewReader(
     if (cache.size > 32) cache.delete(cache.keys().next().value!);
     return paths;
   };
+  read.matchPaths = (paths) => humanReviewMatcher(readPatterns())(paths);
   read.enabled = () => readPatterns().length > 0;
   return read;
 }

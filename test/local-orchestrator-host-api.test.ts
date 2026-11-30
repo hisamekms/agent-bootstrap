@@ -347,8 +347,16 @@ test("Concierge cannot draft a Task with supersedes or call Task retirement tool
     isError: true,
     data: { code: "invalid-arguments" },
   });
-  for (const tool of ["withdraw_task", "supersede_task"]) {
-    assert.partialDeepStrictEqual(await client.call(tool, {}), {
+  for (const method of [
+    "task.withdrawPreview",
+    "task.withdraw",
+    "task.supersedePreview",
+    "task.supersede",
+    "withdraw_task",
+    "supersede_task",
+  ]) {
+    assert.equal((await client.request(method)).error.code, -32601);
+    assert.partialDeepStrictEqual(await client.call(method, {}), {
       isError: true,
       data: { code: "unknown-tool" },
     });

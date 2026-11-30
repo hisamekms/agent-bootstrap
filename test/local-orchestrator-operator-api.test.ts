@@ -23,7 +23,9 @@ import {
   dispatchPolicy,
   listenOperatorApi,
   operatorAction,
+  type TaskSupersedePreview,
 } from "../src/local-orchestrator/operator-api.ts";
+import { goalHumanReviewReader } from "../src/local-orchestrator/human-review-paths.ts";
 import { projectInbox } from "../src/local-orchestrator/inbox.ts";
 import { goalBranch } from "../src/local-orchestrator/model.ts";
 import {
@@ -1485,6 +1487,7 @@ test("terminal hub maintains bounded filtered replay and ends the stream indepen
 function readFixture(
   store: ReturnType<typeof orchestratorFixture>["store"],
   failedTitle = "Failed Task",
+  base = "a".repeat(40),
 ) {
   const host = { kind: "host" } as const;
   const approve = ({ id, digest }: { id: string; digest: string }) =>
@@ -1495,9 +1498,8 @@ function readFixture(
     });
   const { goalId } = approve(store.proposeGoal(goal, { kind: "operator" }));
   assert.ok(goalId);
-  const base = "a".repeat(40);
   store.recordGoalCommit(goalId, base, "base");
-  const task = (title: string) => {
+  const task = (title: string, dependsOn: string[] = []) => {
     const result = store.proposeTask(
       {
         title,
@@ -1508,7 +1510,7 @@ function readFixture(
         profile: "base",
         paths: ["src/a.ts"],
         budgets: goal.scope.budgets,
-        dependsOn: [],
+        dependsOn,
       },
       host,
     );
@@ -1569,6 +1571,7 @@ function readFixture(
   }
   return {
     goalId,
+    task,
     failed,
     reviewed,
     registered,
@@ -2135,3 +2138,310 @@ test(
     }
   },
 );
+
+test("operator Task previews pin confirmations and screen scope grants", async () => {
+  using fixture = orchestratorFixture("lo-op-task-change-");
+  const { store, root } = fixture;
+  const { failed, registered } = readFixture(store);
+  store.configureHumanReview(
+    goalHumanReviewReader(root, () => ["package.json"]),
+  );
+  const blocked = new Set([
+    "fixture-screened",
+    JSON.stringify(["private list"]),
+    JSON.stringify(["src/a.ts", "src/combined.ts"]),
+  ]);
+  const scan = async (...sources: readonly (string | Uint8Array)[]) => {
+    if (
+      sources.some(
+        (source) => typeof source === "string" && blocked.has(source),
+      )
+    )
+      throw new Error("blocked");
+  };
+  const call = (method: Parameters<typeof operatorAction>[2], params: object) =>
+    operatorAction(store, root, method, params, { target: "/fixture", scan });
+  const confirmation = { error: { code: "confirmation-mismatch" } };
+  const withdraw = await call("task.withdrawPreview", { id: registered });
+  assert.deepEqual(withdraw, {
+    result: {
+      id: registered,
+      ref: "G1-3",
+      confirm: "withdraw-task G1-3 0",
+      dependents: [],
+      goalWouldComplete: false,
+    },
+  });
+  assert.deepEqual(
+    await call("task.withdraw", {
+      id: registered,
+      confirm: "withdraw-task G1-3 0 ",
+    }),
+    confirmation,
+  );
+  assert.deepEqual(
+    await call("task.withdraw", {
+      id: registered,
+      confirm: "withdraw-task G1-3 0",
+    }),
+    {
+      result: { id: registered, ref: "G1-3", status: "cancelled" },
+    },
+  );
+
+  const params = {
+    id: failed,
+    addedPaths: ["src/extra.ts", "package.json"],
+    description: "Update the scope",
+  };
+  const getPreview = async () => {
+    const reply = await call("task.supersedePreview", params);
+    assert.ok("result" in reply, JSON.stringify(reply));
+    return reply.result as TaskSupersedePreview;
+  };
+  const preview = await getPreview();
+  blocked.add(JSON.stringify(preview.original.acceptance));
+  assert.deepEqual(
+    await call("task.supersedePreview", {
+      ...params,
+      acceptance: ["Different"],
+    }),
+    {
+      error: { code: "scope-grant-credential" },
+    },
+  );
+  blocked.delete(JSON.stringify(preview.original.acceptance));
+  assert.partialDeepStrictEqual(preview, {
+    ref: "G1-1",
+    confirm: `supersede-task G1-1 ${preview.digest.slice(0, 12)}`,
+    original: {
+      description: "<script>task description</script>",
+      acceptance: ["Pass"],
+      paths: ["src/a.ts"],
+    },
+    goalPaths: ["src/"],
+    content: { description: params.description, supersedes: failed },
+    addedFiles: [
+      { path: "src/extra.ts", humanReview: false },
+      { path: "package.json", humanReview: true },
+    ],
+    scopeDelta: {
+      addedPaths: params.addedPaths,
+      outsideGoalScope: ["package.json"],
+    },
+  });
+  assert.equal(store.getTask(failed)?.status, "failed");
+  const pinned = {
+    ...params,
+    confirm: preview.confirm,
+    revision: preview.revision,
+  };
+  assert.deepEqual(
+    await call("task.supersede", { ...pinned, confirm: "wrong" }),
+    confirmation,
+  );
+  store.retryTask(failed, 0);
+  assert.ok(store.claimTask(failed));
+  store.failTask(failed, "test-failed");
+  assert.deepEqual(await call("task.supersede", pinned), confirmation);
+  for (const [input, code] of [
+    [{ id: failed, addedPaths: ["new/"] }, "scope-grant-directory"],
+    [{ id: failed, addedPaths: [".git/config"] }, "scope-grant-invalid"],
+    [{ id: failed, addedPaths: [] }, "task-supersede-unchanged"],
+    [{ id: failed, addedPaths: [], acceptance: [] }, "task-constraints"],
+    [{ ...params, extra: true }, "invalid-params"],
+    [{ ...params, acceptance: [0] }, "invalid-params"],
+    [{ ...params, description: "fixture-screened" }, "scope-grant-credential"],
+  ] as const)
+    assert.deepEqual(await call("task.supersedePreview", input), {
+      error: { code },
+    });
+
+  for (const edit of [
+    { description: "fixture-screened" },
+    { acceptance: ["private list"] },
+    { addedPaths: ["src/combined.ts"] },
+  ]) {
+    const { id, ...input } = { ...params, ...edit };
+    const unscanned = store.previewSupersedeTask(id, input);
+    assert.deepEqual(
+      await call("task.supersede", {
+        id,
+        ...input,
+        confirm: unscanned.confirm,
+        revision: unscanned.revision,
+      }),
+      { error: { code: "scope-grant-credential" } },
+    );
+    assert.equal(store.getTask(id)?.status, "failed");
+  }
+  const fresh = await getPreview();
+  assert.equal(fresh.confirm, preview.confirm);
+  assert.notEqual(fresh.revision, preview.revision);
+  const reply = await call("task.supersede", {
+    ...pinned,
+    revision: fresh.revision,
+  });
+  assert.partialDeepStrictEqual(reply, {
+    result: {
+      id: failed,
+      ref: "G1-1",
+      status: "cancelled",
+      replacementRef: "G1-4",
+      digest: preview.digest,
+      scopeDelta: preview.scopeDelta,
+    },
+  });
+});
+
+test(
+  "operator socket blocks Task changes during shutdown and keeps previews available",
+  { timeout: 5000 },
+  async () => {
+    const { state, options, path } = socketFixture();
+    using fixture = state;
+    const { failed, registered } = readFixture(fixture.store);
+    const api = await listenOperatorApi(options);
+    const socket = createConnection(path);
+    try {
+      const lines = createInterface({ input: socket })[Symbol.asyncIterator]();
+      await once(socket, "connect");
+      let seq = 0;
+      async function request(method: string, params: object) {
+        const id = ++seq;
+        socket.write(JSON.stringify({ id, method, params }) + "\n");
+        const reply = JSON.parse((await lines.next()).value!);
+        assert.equal(reply.id, id);
+        return reply;
+      }
+      const input = { id: failed, addedPaths: ["extra.ts"] };
+      const replacement = (await request("task.supersedePreview", input))
+        .result;
+      const withdrawal = (
+        await request("task.withdrawPreview", { id: registered })
+      ).result;
+      assert.ok(replacement && withdrawal);
+      await api.stopWrites();
+      for (const [method, params] of [
+        [
+          "task.supersede",
+          {
+            ...input,
+            confirm: replacement.confirm,
+            revision: replacement.revision,
+          },
+        ],
+        ["task.withdraw", { id: registered, confirm: withdrawal.confirm }],
+      ] as const)
+        assert.deepEqual((await request(method, params)).error, {
+          code: "workplace-stopping",
+        });
+      assert.deepEqual(
+        (await request("task.withdrawPreview", { id: registered })).result,
+        withdrawal,
+      );
+      assert.deepEqual(
+        (await request("task.supersedePreview", input)).result,
+        replacement,
+      );
+      assert.equal(fixture.store.getTask(failed)?.status, "failed");
+      assert.equal(fixture.store.getTask(registered)?.status, "registered");
+    } finally {
+      socket.destroy();
+      await api.close();
+    }
+  },
+);
+
+test("operator withdrawal rejects confirmation while a dependent remains", async () => {
+  using fixture = orchestratorFixture("lo-op-withdraw-dependent-");
+  const { store, root } = fixture;
+  const { failed, task } = readFixture(store);
+  const dependent = task("<img onerror=alert(1)>", [failed]);
+  const reply = await operatorAction(store, root, "task.withdrawPreview", {
+    id: failed,
+  });
+  assert.partialDeepStrictEqual(reply, {
+    result: {
+      confirm: "withdraw-task G1-1 0",
+      dependents: [
+        {
+          id: dependent,
+          ref: "G1-4",
+          title: "<img onerror=alert(1)>",
+          status: "registered",
+        },
+      ],
+      goalWouldComplete: false,
+    },
+  });
+  assert.deepEqual(
+    await operatorAction(store, root, "task.withdraw", {
+      id: failed,
+      confirm: "withdraw-task G1-1 0",
+    }),
+    { error: { code: "task-has-dependents" } },
+  );
+  assert.equal(store.getTask(failed)?.status, "failed");
+});
+
+test("operator scope grants reject known directories without a trailing slash", async () => {
+  using fixture = orchestratorFixture("lo-op-task-directory-");
+  const { store, root } = fixture;
+  const repo = join(root, "repository.git");
+  const git = (args: string[], input?: string) => {
+    const result = spawnSync("/usr/bin/git", args, {
+      cwd: root,
+      input,
+      encoding: "utf8",
+      env: {
+        PATH: "/usr/bin:/bin",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_ALLOW_PROTOCOL: "",
+        GIT_AUTHOR_NAME: "Fixture",
+        GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+        GIT_COMMITTER_NAME: "Fixture",
+        GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+      },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  git(["init", "--bare", "--template=", repo]);
+  const local = (args: string[], input?: string) =>
+    git(["--git-dir", repo, ...args], input);
+  const blob = local(["hash-object", "-w", "--stdin"], "fixture");
+  const subtree = local(
+    ["mktree"],
+    `100644 blob ${blob}	a.ts
+`,
+  );
+  const tree = local(
+    ["mktree"],
+    `040000 tree ${subtree}	src
+`,
+  );
+  const base = local(["commit-tree", tree, "-m", "Fixture"]);
+  const { failed: id } = readFixture(store, "Needs a file", base);
+  const input = { addedPaths: ["src"] };
+  const preview = store.previewSupersedeTask(id, input);
+  const error = { error: { code: "scope-grant-directory" } };
+  assert.deepEqual(
+    await operatorAction(store, root, "task.supersedePreview", {
+      id,
+      ...input,
+    }),
+    error,
+  );
+  assert.deepEqual(
+    await operatorAction(store, root, "task.supersede", {
+      id,
+      ...input,
+      confirm: preview.confirm,
+      revision: preview.revision,
+    }),
+    error,
+  );
+  assert.equal(store.getTask(id)?.status, "failed");
+});
