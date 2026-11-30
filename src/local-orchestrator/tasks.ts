@@ -19,6 +19,7 @@ import {
   environmentMissingReason,
   environmentUpdateDisabledReason,
   verificationInfrastructureReason,
+  workerNoChangesReason,
 } from "./operator-attention.ts";
 import {
   hasDerivedLockConflict,
@@ -40,6 +41,7 @@ import {
   builtInCredentialScanner,
   type CredentialScanner,
 } from "./credential-scan.ts";
+import { safeErrorClass } from "./execution-display.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
 import {
   boundedPathViolation,
@@ -73,6 +75,7 @@ import { MICROSANDBOX_LIMITS } from "../microsandbox.ts";
 import { checkPrivateDirectory } from "../private-journal.ts";
 import {
   ReviewedIntegration,
+  WorkerNoChangesError,
   type PinnedCandidate,
   type Verification,
 } from "../reviewed-integration.ts";
@@ -1173,6 +1176,7 @@ export async function runTask(
     let completion: Awaited<ReturnType<typeof run>> | undefined;
     let failure: string | undefined;
     let next: string | undefined;
+    let errorClass: string | undefined;
     try {
       completion = await run(executionId, observed);
       failure = completion.code;
@@ -1180,6 +1184,7 @@ export async function runTask(
       failure =
         error instanceof ClaudeRunError ||
         error instanceof CommitMessageError ||
+        error instanceof WorkerNoChangesError ||
         error instanceof EnvironmentError ||
         error instanceof SecretTestRequiredError ||
         (error instanceof GitIntegrationError &&
@@ -1189,6 +1194,14 @@ export async function runTask(
           : observed.outcome === "ok" && mode === "task"
             ? "candidate-failed"
             : "host-error";
+      if (failure === "candidate-failed" || failure === "host-error") {
+        try {
+          if (error instanceof Error)
+            errorClass = safeErrorClass(error.constructor.name);
+        } catch {
+          // An unknown thrown value may have an unreadable constructor.
+        }
+      }
       if (error instanceof SecretTestRequiredError) next = error.next;
       if (error instanceof DeclarationError) next = error.message;
       if (error instanceof CommitMessageError) next = error.message;
@@ -1210,25 +1223,31 @@ export async function runTask(
       {
         ...completion?.result,
         ...(failure ? { code: failure } : {}),
+        ...(errorClass &&
+          (failure === "candidate-failed" || failure === "host-error") && {
+            errorClass,
+          }),
         ...(failure === "unsafe-input-symlink"
           ? { next: unsafeInputSymlinkNext }
-          : failure === "env-update-disabled"
-            ? { next: environmentUpdateDisabledReason }
-            : failure === "env-missing"
-              ? {
-                  next: environmentMissingReason(
-                    mode === "verification" ||
-                      missingEnvironmentRole === "Verification",
-                  ),
-                }
-              : isCodexFailureCode(failure)
-                ? { next: codexFailureActions[failure] }
-                : (failure === "invalid-commit-subject" ||
-                      failure === "secret-test-required" ||
-                      failure === "env-build-failed") &&
-                    next
-                  ? { next }
-                  : {}),
+          : failure === "no-changes"
+            ? { next: workerNoChangesReason }
+            : failure === "env-update-disabled"
+              ? { next: environmentUpdateDisabledReason }
+              : failure === "env-missing"
+                ? {
+                    next: environmentMissingReason(
+                      mode === "verification" ||
+                        missingEnvironmentRole === "Verification",
+                    ),
+                  }
+                : isCodexFailureCode(failure)
+                  ? { next: codexFailureActions[failure] }
+                  : (failure === "invalid-commit-subject" ||
+                        failure === "secret-test-required" ||
+                        failure === "env-build-failed") &&
+                      next
+                    ? { next }
+                    : {}),
         ...(observed.revision === undefined
           ? {}
           : { revision: observed.revision }),

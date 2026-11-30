@@ -28,6 +28,7 @@ import {
   VERIFICATION_NOTE_LIMIT_BYTES,
   isExecutorFailureReason,
   type ExecutorFailure,
+  type IntegrationEvent,
   type IntegrationJournal,
 } from "../integration-journal.ts";
 import { VERIFICATION_TAIL_LIMIT } from "../sandbox-runtime.ts";
@@ -46,6 +47,7 @@ import {
   failureLabel,
   failureReason,
   verificationInfrastructureReason,
+  workerNoChangesReason,
 } from "./operator-attention.ts";
 import {
   goalEstimate,
@@ -56,6 +58,7 @@ import {
   taskTimings,
 } from "./operator-estimates.ts";
 import {
+  credentialMaskMarker,
   isWithheld,
   proposalField,
   proposalMaskableFields,
@@ -95,7 +98,7 @@ function escapeMultilineText(text: string): string {
 export type ReviewFindings =
   { text: string; masked: boolean } | typeof withheldField | null;
 
-type ReviewFindingsSource = string | typeof withheldField | null;
+type ModelNoteSource = string | typeof withheldField | null;
 
 function reviewEnvelopeNotes(answer: string): string | undefined {
   const candidate = answer.trim();
@@ -117,11 +120,11 @@ function reviewEnvelopeNotes(answer: string): string | undefined {
   }
 }
 
-function normalizeReviewFindings(text: string) {
+function normalizeModelNote(text: string) {
   return text.replaceAll("\r\n", "\n").toWellFormed().replaceAll("\t", "    ");
 }
 
-function maskReviewFindings(
+function maskModelNote(
   source: string,
   result: Parameters<typeof credentialScanClean>[0],
 ) {
@@ -142,12 +145,13 @@ export async function screenReviewFindings(
   answer: string | undefined,
   scan?: CredentialScanner,
 ): Promise<ReviewFindings> {
-  return (await screenReviewFindingsBatch([answer], scan))[0] ?? null;
+  return (await screenModelNotes([answer], scan))[0] ?? null;
 }
 
-async function screenReviewFindingsBatch(
-  answers: readonly (ReviewFindingsSource | undefined)[],
+async function screenModelNotes(
+  answers: readonly (ModelNoteSource | undefined)[],
   scan = builtInCredentialScanner,
+  kind: "reviewFindings" | "workerNote" = "reviewFindings",
 ): Promise<ReviewFindings[]> {
   const shown: ReviewFindings[] = answers.map((answer) =>
     answer ? withheldField : null,
@@ -155,13 +159,14 @@ async function screenReviewFindingsBatch(
   try {
     const sources = answers.flatMap((raw, index) => {
       if (typeof raw !== "string" || !raw) return [];
-      const notes = reviewEnvelopeNotes(raw);
-      const source = normalizeReviewFindings(notes ?? raw);
+      const notes =
+        kind === "reviewFindings" ? reviewEnvelopeNotes(raw) : undefined;
+      const source = normalizeModelNote(notes ?? raw);
       return [{ index, raw, notes, source }];
     });
     if (!sources.length) return shown;
     const digest = createHash("sha256")
-      .update(JSON.stringify(["reviewFindings", sources.map(({ raw }) => raw)]))
+      .update(JSON.stringify([kind, sources.map(({ raw }) => raw)]))
       .digest("hex");
     const check = proposalCredentialCheck(scan, digest);
     const originals = await check(
@@ -183,24 +188,41 @@ async function screenReviewFindingsBatch(
       ({ source, raw, notes, index }, position) => {
         const original = originals[position] ?? null;
         const rawResult = raws[position] ?? null;
-        if (truncatedCredential(raw)) return [];
+        if (
+          truncatedCredential(
+            raw,
+            kind === "reviewFindings"
+              ? rawAnswerLimit
+              : EXECUTOR_REPORT_LIMIT_BYTES,
+          )
+        )
+          return [];
         const value = credentialScanClean(original)
           ? source
-          : maskReviewFindings(source, original);
+          : maskModelNote(source, original);
         if (value === undefined) return [];
         if (!credentialScanClean(rawResult)) {
           if (notes !== undefined || value === source) return [];
           // The normalized mask must account for every match in the raw answer.
-          const maskedRaw = maskReviewFindings(raw.toWellFormed(), rawResult);
+          const maskedRaw = maskModelNote(raw.toWellFormed(), rawResult);
           if (
             maskedRaw === undefined ||
-            normalizeReviewFindings(maskedRaw) !== value
+            normalizeModelNote(maskedRaw) !== value
           )
             return [];
         }
         const text = escapeMultilineText(value);
         if (Buffer.byteLength(text) > 16 * 1024) return [];
-        return [{ index, value, text, masked: value !== source }];
+        return [
+          {
+            index,
+            value,
+            text,
+            masked:
+              value !== source ||
+              (kind === "workerNote" && text.includes(credentialMaskMarker)),
+          },
+        ];
       },
     );
     const rechecks = await check(
@@ -221,9 +243,9 @@ async function screenReviewFindingsBatch(
 }
 
 // The capture limit can cut a token below the scanner's minimum length.
-function truncatedCredential(answer: string) {
+function truncatedCredential(answer: string, limit: number) {
   return (
-    Buffer.byteLength(answer) >= rawAnswerLimit - 4 &&
+    Buffer.byteLength(answer) >= limit - 4 &&
     /(?:sk-ant-|bearer\s+)[a-z0-9_./+=-]*$/i.test(answer)
   );
 }
@@ -231,7 +253,7 @@ function truncatedCredential(answer: string) {
 function reviewFindingsSource(
   store: OrchestratorStore,
   taskId: string,
-): ReviewFindingsSource {
+): ModelNoteSource {
   try {
     return store.latestReviewConcernAnswer(taskId) ?? null;
   } catch {
@@ -248,6 +270,44 @@ export function readReviewFindings(
   return typeof source === "string"
     ? screenReviewFindings(source, scan)
     : Promise.resolve(source);
+}
+
+async function workerNoteSource(
+  journal: IntegrationJournal,
+  events = journal.read(),
+): Promise<ModelNoteSource> {
+  let entries: IntegrationEvent[];
+  try {
+    entries = await events;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT"
+      ? null
+      : withheldField;
+  }
+  const denial = entries.findLast(
+    (event) => event.kind === "denied" && event.reason === "no-changes",
+  );
+  if (denial?.kind !== "denied" || !denial.notes) return null;
+  try {
+    const bytes = await journal.readNote(
+      denial.notes,
+      EXECUTOR_REPORT_LIMIT_BYTES,
+    );
+    return (
+      new TextDecoder("utf-8", { fatal: true }).decode(bytes) || withheldField
+    );
+  } catch {
+    return withheldField;
+  }
+}
+
+export async function readWorkerNote(
+  directory: string,
+  { id, retries }: Pick<Task, "id" | "retries">,
+  scan?: CredentialScanner,
+): Promise<ReviewFindings> {
+  const source = await workerNoteSource(taskJournal(directory, id, retries));
+  return (await screenModelNotes([source], scan, "workerNote"))[0] ?? null;
 }
 
 function hostCheckPathPreview(paths: readonly string[]) {
@@ -1589,19 +1649,21 @@ export function operatorTask(
       failure: {
         code: timing?.failureCode ?? "unknown",
         stage: timing?.lastStage ?? "registered",
-        ...(timing?.failureCode === "env-missing"
-          ? {
-              next: environmentMissingReason(
-                timing.missingEnvironmentRole === "Verification",
-              ),
-            }
-          : timing?.failureCode === "env-update-disabled"
-            ? { next: environmentUpdateDisabledReason }
-            : timing?.failureCode === "verification-infrastructure"
-              ? { next: verificationInfrastructureReason }
-              : isCodexFailureCode(timing?.failureCode)
-                ? { next: codexFailureActions[timing.failureCode] }
-                : failureNote && { next: failureNote }),
+        ...(timing?.failureCode === "no-changes"
+          ? { next: workerNoChangesReason }
+          : timing?.failureCode === "env-missing"
+            ? {
+                next: environmentMissingReason(
+                  timing.missingEnvironmentRole === "Verification",
+                ),
+              }
+            : timing?.failureCode === "env-update-disabled"
+              ? { next: environmentUpdateDisabledReason }
+              : timing?.failureCode === "verification-infrastructure"
+                ? { next: verificationInfrastructureReason }
+                : isCodexFailureCode(timing?.failureCode)
+                  ? { next: codexFailureActions[timing.failureCode] }
+                  : failureNote && { next: failureNote }),
         ...(rejectedPaths && { rejectedPaths }),
       },
     }),
@@ -1817,13 +1879,22 @@ export async function readOperatorTask(
   const task = operatorTask(store, key);
   if (!task) return null;
   const { failure, ...detail } = task;
-  const [verification, executorFailure, reviewFindings] = await Promise.all([
-    readVerificationHistory(directory, task, scan),
-    readTaskExecutorFailure(directory, task, scan),
-    failure?.code === "review-concern"
-      ? readReviewFindings(store, task.id, scan)
-      : undefined,
-  ]);
+  const executorDiagnostic:
+    ExecutorFailure | Promise<ExecutorFailure | undefined> =
+    failure?.code === "no-changes"
+      ? { reason: "no-changes" }
+      : readTaskExecutorFailure(directory, task, scan);
+  const [verification, executorFailure, reviewFindings, workerNote] =
+    await Promise.all([
+      readVerificationHistory(directory, task, scan),
+      executorDiagnostic,
+      failure?.code === "review-concern"
+        ? readReviewFindings(store, task.id, scan)
+        : undefined,
+      failure?.code === "no-changes"
+        ? readWorkerNote(directory, task, scan)
+        : undefined,
+    ]);
   const rejectedPaths =
     executorFailure?.reason === "path-violation"
       ? executorFailure.rejectedPaths
@@ -1854,6 +1925,7 @@ export async function readOperatorTask(
       failure: {
         ...failure,
         ...(reviewFindings !== undefined && { reviewFindings }),
+        ...(workerNote !== undefined && { workerNote }),
       },
     }),
     ...verification,
@@ -1881,6 +1953,7 @@ type OperatorProblem =
   | Exclude<ProblemSummary, ProblemFailure>
   | (ProblemFailure & {
       reviewFindings?: ReviewFindings;
+      workerNote?: ReviewFindings;
       cleanupFailedSandboxIds?: string[];
     });
 
@@ -1953,7 +2026,10 @@ function operatorProblemRows(
       code,
       canRetry,
       ...(retryBeyondLimit && { retryBeyondLimit }),
-      detail: `${reason}${canRetry ? "再試行できます。" : retryBeyondLimit ? "" : "再試行できません。"}`,
+      detail:
+        code === "no-changes" && !row.resolved
+          ? workerNoChangesReason
+          : `${reason}${canRetry ? "再試行できます。" : retryBeyondLimit ? "" : "再試行できません。"}`,
       ...(rejectedPaths && { rejectedPaths }),
     };
   });
@@ -1966,37 +2042,49 @@ export async function readOperatorProblems(
   scan?: CredentialScanner,
 ): Promise<OperatorProblem[]> {
   const rows = operatorProblemRows(store, includeResolved);
-  const sources = rows.map((row) => {
+  const journals = rows.map((row) => {
     const { taskId, expectedRetries } = row;
-    return row.kind === "task-failed" &&
-      row.code === "review-concern" &&
-      !row.resolved &&
-      taskId &&
-      store.getTask(taskId)?.retries === expectedRetries
-      ? reviewFindingsSource(store, taskId)
-      : undefined;
+    if (row.kind !== "task-failed" || !taskId || expectedRetries === undefined)
+      return;
+    const journal = taskJournal(directory, taskId, expectedRetries);
+    const events = journal.read();
+    const current =
+      !row.resolved && store.getTask(taskId)?.retries === expectedRetries;
+    return {
+      events: events.catch(() => []),
+      review:
+        current && row.code === "review-concern"
+          ? reviewFindingsSource(store, taskId)
+          : undefined,
+      worker:
+        current && row.code === "no-changes"
+          ? workerNoteSource(journal, events)
+          : undefined,
+    };
   });
   // Batch the configured pattern scans across the page.
-  const findings = screenReviewFindingsBatch(sources, scan);
+  const findings = screenModelNotes(
+    journals.map((entry) => entry?.review),
+    scan,
+  );
+  const notes = Promise.all(journals.map((entry) => entry?.worker)).then(
+    (sources) => screenModelNotes(sources, scan, "workerNote"),
+  );
   const problems = await Promise.all(
     rows.map(
       async (
         { resolved: _resolved, ...problem },
         index,
       ): Promise<OperatorProblem> => {
-        const { taskId, expectedRetries } = problem;
-        if (
-          problem.kind !== "task-failed" ||
-          !taskId ||
-          expectedRetries === undefined
-        )
-          return problem;
-        const [events, reviewFindings] = await Promise.all([
-          taskJournal(directory, taskId, expectedRetries)
-            .read()
-            .catch(() => []),
-          sources[index] !== undefined
+        const journal = journals[index];
+        if (!journal) return problem;
+        const [events, reviewFindings, workerNote] = await Promise.all([
+          journal.events,
+          journal.review !== undefined
             ? findings.then((values) => values[index])
+            : undefined,
+          journal.worker !== undefined
+            ? notes.then((values) => values[index])
             : undefined,
         ]);
         const cleanupFailedSandboxIds = events.flatMap((event) =>
@@ -2008,6 +2096,7 @@ export async function readOperatorProblems(
           ...problem,
           ...(cleanupFailedSandboxIds.length && { cleanupFailedSandboxIds }),
           ...(reviewFindings !== undefined && { reviewFindings }),
+          ...(workerNote !== undefined && { workerNote }),
         };
       },
     ),

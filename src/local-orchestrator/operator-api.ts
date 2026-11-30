@@ -58,6 +58,7 @@ import {
   readOperatorProblems,
   readOperatorTask,
   readReviewFindings,
+  readWorkerNote,
   type ReviewFindings,
 } from "./operator-read.ts";
 import { withheldField } from "./proposal-screening.ts";
@@ -125,6 +126,7 @@ type OperatorGoalDetail = Omit<OperatorGoal, "nextAction"> & {
         task:
           | (NonNullable<FailedGoalAction["task"]> & {
               reviewFindings?: ReviewFindings;
+              workerNote?: ReviewFindings;
             })
           | null;
       });
@@ -160,24 +162,31 @@ type ErrorCode =
   | "stale-base";
 type Reply = { result: unknown } | { error: { code: ErrorCode } };
 
-function replyHasReviewFindingsText(result: unknown) {
+function replyHasModelNoteText(result: unknown) {
   return (
     Array.isArray(result) &&
-    result.some(
-      (problem) =>
-        problem?.reviewFindings !== null &&
-        typeof problem?.reviewFindings === "object" &&
-        "text" in problem.reviewFindings,
+    result.some((problem) =>
+      [problem?.reviewFindings, problem?.workerNote].some(
+        (note) => note && typeof note === "object" && "text" in note,
+      ),
     )
   );
 }
 
-function withholdReplyReviewFindings(method: string, result: unknown) {
-  const withhold = (slot?: { reviewFindings?: ReviewFindings }) => {
-    const findings = slot?.reviewFindings;
-    if (!slot || !findings || !("text" in findings)) return false;
-    slot.reviewFindings = withheldField;
-    return true;
+function withholdReplyModelNotes(method: string, result: unknown) {
+  const withhold = (slot?: {
+    reviewFindings?: ReviewFindings;
+    workerNote?: ReviewFindings;
+  }) => {
+    let changed = false;
+    for (const field of ["reviewFindings", "workerNote"] as const) {
+      const note = slot?.[field];
+      if (slot && note && "text" in note) {
+        slot[field] = withheldField;
+        changed = true;
+      }
+    }
+    return changed;
   };
   switch (method) {
     case "goal.get": {
@@ -204,6 +213,27 @@ function withholdReplyReviewFindings(method: string, result: unknown) {
       return false;
   }
 }
+export async function screenOperatorReadReply(
+  method: string,
+  result: unknown,
+  serialized: string,
+  scan?: CredentialScanner,
+): Promise<void> {
+  const check =
+    method === "goal.get" ||
+    method === "task.get" ||
+    (method === "problem.list" && replyHasModelNoteText(result))
+      ? (scan ?? builtInCredentialScanner)
+      : scan;
+  try {
+    await check?.(serialized);
+  } catch (error) {
+    // A credential pattern can span a model note and adjacent response fields.
+    if (!withholdReplyModelNotes(method, result)) throw error;
+    await (method === "problem.list" ? scan : check)?.(JSON.stringify(result));
+  }
+}
+
 type Client = {
   subscribedSnapshot?: Map<string, string>;
   activityRevision?: string;
@@ -303,16 +333,33 @@ export async function readOperatorGoal(
     next?.kind === "failed" && next.code === "review-concern" && next.task
       ? readReviewFindings(store, next.task.id, destination?.scan)
       : undefined;
+  const stoppedTask =
+    next?.kind === "failed" && next.code === "no-changes" && next.task
+      ? summary.tasks.find((task) => task.id === next.task?.id)
+      : undefined;
+  const note =
+    stoppedTask?.status === "failed"
+      ? readWorkerNote(stateDirectory, stoppedTask, destination?.scan)
+      : undefined;
   const head = await readGoalBranchHead(stateDirectory, summary.id).then(
     (head) => ({ head, headAvailable: true }),
     () => ({ head: null, headAvailable: false }),
   );
-  const reviewFindings = await findings;
+  const [reviewFindings, workerNote] = await Promise.all([findings, note]);
   const nextAction =
     !head.headAvailable && next && "discard" in next && next.discard
       ? { ...next, discard: false }
-      : reviewFindings !== undefined && next?.kind === "failed" && next.task
-        ? { ...next, task: { ...next.task, reviewFindings } }
+      : next?.kind === "failed" &&
+          next.task &&
+          (reviewFindings !== undefined || workerNote !== undefined)
+        ? {
+            ...next,
+            task: {
+              ...next.task,
+              ...(reviewFindings !== undefined && { reviewFindings }),
+              ...(workerNote !== undefined && { workerNote }),
+            },
+          }
         : next;
   const goal = { ...detail, ...(nextAction && { nextAction }) };
   const baseUpdate =
@@ -1260,34 +1307,13 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
                   const serialized = JSON.stringify(reply.result);
                   if (Buffer.byteLength(serialized) > maxPendingBytes - 1024)
                     reply = failure("read-failed");
-                  else if (message.method !== "proposal.get") {
-                    // Findings across different response fields can jointly match.
-                    // Problems keep their configured-scan behavior unless
-                    // the reply carries Reviewer findings text.
-                    const check =
-                      message.method === "goal.get" ||
-                      message.method === "task.get" ||
-                      (message.method === "problem.list" &&
-                        replyHasReviewFindingsText(reply.result))
-                        ? (scan ?? builtInCredentialScanner)
-                        : scan;
-                    try {
-                      await check?.(serialized);
-                    } catch (error) {
-                      // A match may span the findings and adjacent response fields.
-                      if (
-                        !withholdReplyReviewFindings(
-                          message.method,
-                          reply.result,
-                        )
-                      )
-                        throw error;
-                      // Without findings text, Problems keep the configured scan only.
-                      await (
-                        message.method === "problem.list" ? scan : check
-                      )?.(JSON.stringify(reply.result));
-                    }
-                  }
+                  else if (message.method !== "proposal.get")
+                    await screenOperatorReadReply(
+                      message.method,
+                      reply.result,
+                      serialized,
+                      scan,
+                    );
                 }
               } catch {
                 reply = failure("read-failed");

@@ -69,6 +69,7 @@ import {
 import {
   failureLabel,
   verificationInfrastructureReason,
+  workerNoChangesReason,
 } from "../src/local-orchestrator/operator-attention.ts";
 import { projectInbox } from "../src/local-orchestrator/inbox.ts";
 import {
@@ -4123,10 +4124,14 @@ test(
           false,
         );
       }
-      const detail = (await readOperatorTask(store, f.directory, taskId))
-        ?.executorFailure;
+      const taskDetail = await readOperatorTask(store, f.directory, taskId);
+      const detail = taskDetail?.executorFailure;
       assert.equal(detail?.reason, reason);
       if (reason === "no-changes") {
+        assert.partialDeepStrictEqual(taskDetail?.failure, {
+          code: "no-changes",
+          next: workerNoChangesReason,
+        });
         // An unscreened 8 KiB tail would contain the credential's suffix.
         assert.ok(codexReport.length > EXECUTOR_REPORT_LIMIT_BYTES);
         assert.ok(
@@ -4147,7 +4152,11 @@ test(
         const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
         assert.match(text, /［伏せ字］ x+\n� final report$/);
         assert.doesNotMatch(text, /[\u202e\0\u2028\u2029]|sk-ant-|a{24}/u);
-        assert.equal(detail?.report, text);
+        assert.equal(detail?.report, undefined);
+        assert.deepEqual(taskDetail?.failure?.workerNote, {
+          text,
+          masked: true,
+        });
         const cli = await f.cli(["show", taskId], false);
         assert.equal(cli.code, 0, cli.stderr.join(""));
         assert.equal(
@@ -4166,6 +4175,7 @@ test(
           },
         );
         assert.deepEqual(rescreened?.executorFailure, { reason });
+        assert.deepEqual(rescreened?.failure?.workerNote, { withheld: true });
       } else if (reason === "executor-timeout") {
         assert.equal(denial?.notes, undefined);
         assert.deepEqual(detail, { reason });

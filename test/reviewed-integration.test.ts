@@ -9,7 +9,10 @@ import { SqliteAudit } from "../src/audit.ts";
 import type { EgressPolicy } from "../src/egress-policy.ts";
 import { LocalGitIntegration } from "../src/git-integration.ts";
 import { IntegrationJournal } from "../src/integration-journal.ts";
-import { ReviewedIntegration } from "../src/reviewed-integration.ts";
+import {
+  ReviewedIntegration,
+  WorkerNoChangesError,
+} from "../src/reviewed-integration.ts";
 import {
   SandboxRuntimeError,
   VERIFICATION_FAILURE_VERDICT,
@@ -310,10 +313,17 @@ for (const [reason, extraFile] of [
           ]
         : [{ path: "hello.txt", bytes: source }],
     });
-    await assert.rejects(
-      flow.prepare(),
-      /Worker did not produce an eligible change/,
-    );
+    await assert.rejects(flow.prepare(), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.message, "Worker did not produce an eligible change");
+      assert.equal(
+        error instanceof WorkerNoChangesError,
+        reason === "no-changes",
+      );
+      if (error instanceof WorkerNoChangesError)
+        assert.equal(error.code, reason);
+      return true;
+    });
     assert.deepEqual(calls, ["worker"]);
     assert.equal(await git.head(), base);
     const events = await journal.read();
