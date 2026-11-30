@@ -47,6 +47,17 @@ active goal, task count, dependency membership and each budget at
 registration. Executor tasks must name at least one repository path.
 Researcher tasks have an empty path list and receive no repository.
 A trailing slash grants descendants of a path. Other paths match exactly.
+When the Planner or Concierge drafts a Goal or Task, the host rejects with
+`directory-path` if a path without a trailing slash names a directory in
+the selected commit. Goal drafts use current main or the Planner's session
+snapshot. Task drafts use the Goal integration head if a Task was already
+integrated, then the commit the Planner reads (Goal base commit, Goal branch
+head, planning commit, current main, session snapshot); Concierge drafts use
+the integration head, base commit, planning commit, then current main. Paths
+absent from that commit are allowed
+for new files. If the commit or tree cannot be read, the host skips this
+intake check. Exact matching and the integration check for `path-violation`
+still apply.
 
 When omitted, a new Goal's `scope.profiles` includes `base`, `db`, `browser`,
 and the target's Bun toolchain profile. The toolchain comes from a Bun-family

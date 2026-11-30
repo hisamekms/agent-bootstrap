@@ -52,6 +52,7 @@ const failureCodes = [
   "closed",
   "context-mismatch",
   "contract-violation",
+  "directory-path",
   "env-missing",
   "evidence",
   "file-limits",

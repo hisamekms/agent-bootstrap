@@ -35,7 +35,8 @@ description, acceptance criteria and paths travel as a single prompt
 argument. A prompt that exceeds the runtime argument bound fails with
 `prompt-too-large`. The host compares the candidate to the pinned base
 before starting verification or review. A path ending in `/` grants
-descendants and other paths grant an exact match. A changed symlink's
+descendants and other paths grant an exact match. Include the trailing `/`
+when drafting a Task that names a directory. A changed symlink's
 normalized target must fit the Task's paths when resolved from the link's
 directory. A path rejection records `path-violation` and can start a
 revision. Verification failures and Reviewer requests for changes share

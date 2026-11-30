@@ -706,6 +706,98 @@ test("Planner keeps the brief and context in files, records usage and submits a 
   assert.equal(store.getExecution(planned)?.status, "succeeded");
 });
 
+test("Planner rejects slashless directories before proposing a Goal", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  const sessionId = store.startSession("Concierge", "runtime").id;
+  const snapshot = "a".repeat(40);
+  store.recordSessionSnapshot(sessionId, snapshot);
+  const reads: string[] = [];
+  const work = runner(store, {
+    scopeTree: async (commit) => {
+      reads.push(commit);
+      return ["src/main.ts"];
+    },
+    runPlanner: async (_, id) =>
+      response(id, {
+        goals: [{ ...goal, scope: { ...goal.scope, paths: ["src"] } }],
+      }),
+  });
+  const id = await work.requestPlanner({ ...goalRequest, sessionId });
+  await work.drain();
+  const execution = store.getExecution(id);
+  assert.equal(execution?.status, "failed");
+  assert.partialDeepStrictEqual(execution.result, { code: "directory-path" });
+  assert.match(
+    (execution.result as { next: string }).next,
+    /"src" is a directory.*Add a trailing "\/"/,
+  );
+  assert.deepEqual(store.listProposals(), []);
+  assert.deepEqual(reads, [snapshot]);
+});
+
+test("Planner rejects a slashless directory in a Task batch and accepts the trailing slash", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  const goalId = registerGoal(store);
+  const sessionId = store.startSession("Concierge", "runtime").id;
+  const main = "b".repeat(40);
+  const input = {
+    ...goalRequest,
+    mode: "task-decomposition",
+    goalId,
+    sessionId,
+  } as const;
+  let path = "src/model";
+  const reads: string[] = [];
+  const work = runner(store, {
+    currentMain: async () => main,
+    scopeTree: async (commit) => {
+      reads.push(commit);
+      return [
+        "src/main.ts",
+        "src/model/types.ts",
+        ...(commit === "c".repeat(40) ? ["src/later/added.ts"] : []),
+      ];
+    },
+    runPlanner: async (_, id) =>
+      response(id, { tasks: [task, { ...task, paths: [path] }] }),
+  });
+  const id = await work.requestPlanner(input);
+  await work.drain();
+  const execution = store.getExecution(id);
+  assert.equal(execution?.status, "failed");
+  assert.partialDeepStrictEqual(execution.result, { code: "directory-path" });
+  assert.match(
+    (execution.result as { next: string }).next,
+    /Task 2.*"src\/model\/"/,
+  );
+  assert.deepEqual(store.listProposals({ status: "pending" }), []);
+  assert.deepEqual(store.listTasks(goalId), []);
+  assert.equal(store.getGoal(goalId)?.planningCommit, null);
+
+  path = "src/model/";
+  const retryId = await work.requestPlanner(input);
+  await work.drain();
+  assert.equal(store.getExecution(retryId)?.status, "succeeded");
+  assert.deepEqual(
+    store.listTasks(goalId).map(({ content }) => content.paths),
+    [task.paths, [path]],
+  );
+  assert.deepEqual(reads, [main, main]);
+
+  // Once a Task is integrated, later batches are checked against that tree.
+  const integrated = "c".repeat(40);
+  store.goalIntegrationHead = () => integrated;
+  path = "src/later";
+  const laterId = await work.requestPlanner(input);
+  await work.drain();
+  assert.partialDeepStrictEqual(store.getExecution(laterId)?.result, {
+    code: "directory-path",
+  });
+  assert.equal(reads.at(-1), integrated);
+});
+
 test("Planner sees the target toolchain and rejects a mismatched Task batch before proposing tasks", async () => {
   using state = orchestratorFixture("local-runner-", undefined, "bun-glibc");
   const { store } = state;
