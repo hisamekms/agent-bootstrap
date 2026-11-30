@@ -225,7 +225,7 @@ head. If the Goal changes, review the updated Goal before confirming again.
 
 `F6` moves focus between the work area and the terminal or its collapsed
 drawer button. It collapses an open overlay when returning to the work area
-on narrow screens. `F` toggles the host-only fullscreen view from the work area.
+on narrow screens.
 `Esc` closes the activity popover first.
 Open **Settings > Workplace** for environment status, including the key, lock
 and size. The **いま** pill's label includes **環境を準備中** during a build.
