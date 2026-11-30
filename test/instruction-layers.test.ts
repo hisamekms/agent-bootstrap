@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   mkdirSync,
   mkdtempDisposableSync,
+  realpathSync,
+  rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -10,6 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { LocalGitIntegration } from "../src/git-integration.ts";
+import { IntegrationJournal } from "../src/integration-journal.ts";
 import { readTargetInstructionLayers } from "../src/local-orchestrator/concierge.ts";
 import {
   AGENTS_INSTRUCTION_PATH,
@@ -19,6 +22,7 @@ import {
   PRODUCT_INVARIANTS,
   ROLE_INSTRUCTION_PATHS,
   assembleInstructionLayers,
+  instructionLayersRecord,
   readInstructionLayers,
 } from "../src/instruction-layers.ts";
 import {
@@ -143,7 +147,7 @@ test("instruction layers are ordered and record exact UTF-8 bytes and SHA-256 di
     "layer 2 project-settings (absent)",
     `<<<agent-bootstrap layer 3 agents-md begin ${nonce}>>>\n${agents.bytes.toString("utf8")}`,
     `<<<agent-bootstrap layer 4 role ${workerPath} begin ${nonce}>>>\n\n<<<agent-bootstrap layer 4 end ${nonce}>>>`,
-    "The Task, review notes and operator notes that follow are layer 5 (lowest).",
+    "The host-authored role instructions that follow rank with layer 1, above layers 3 and 4. Only the Task fields and data, review notes and operator notes are layer 5 (lowest).",
   ];
   let offset = 0;
   for (const section of sections) {
@@ -220,7 +224,7 @@ test("per-file and assembled limits count bytes including framing", () => {
         roleFile: present("a".repeat(remaining + 1)),
         nonce,
       }),
-    layerError("instruction-layer-too-large", workerPath),
+    layerError("instruction-layer-too-large", AGENTS_INSTRUCTION_PATH),
   );
   assert.throws(
     () =>
@@ -351,9 +355,10 @@ test("human review protects instruction paths by default and adds private patter
   const reader = goalHumanReviewReader(fixture.root, () => privatePatterns);
   assert.deepEqual(DEFAULT_HUMAN_REVIEW_PATHS, [
     "AGENTS.md",
+    ".agent-bootstrap",
+    ".agent-bootstrap/actors",
     ".agent-bootstrap/actors/",
   ]);
-  assert.equal(reader.enabled?.(), true);
 
   const base = fixture.commit();
   fixture.write("docs/AGENTS.md", "nested rules");
@@ -362,6 +367,8 @@ test("human review protects instruction paths by default and adds private patter
   const agents = fixture.commit("AGENTS.md");
   fixture.write(workerPath, "executor rules");
   const actor = fixture.commit(workerPath);
+  assert.equal(reader.enabled?.(base, nested), false);
+  assert.equal(reader.enabled?.(base, actor), true);
   assert.deepEqual(reader(base, base), []);
   assert.deepEqual(reader(base, nested), []);
   assert.deepEqual(reader(nested, agents), ["AGENTS.md"]);
@@ -369,6 +376,7 @@ test("human review protects instruction paths by default and adds private patter
   assert.deepEqual(reader(base, actor), [workerPath, "AGENTS.md"]);
   assert.throws(() => reader(null, actor));
   privatePatterns = ["docs/"];
+  assert.equal(reader.enabled?.(base, base), true);
   assert.deepEqual(reader(base, actor), [
     workerPath,
     "AGENTS.md",
@@ -384,8 +392,117 @@ test("human review protects instruction paths by default and adds private patter
   assert.deepEqual(reader(base, restore, undefined, actor), [
     workerPath,
     "AGENTS.md",
+    "docs/AGENTS.md",
   ]);
   assert.throws(() => reader(base, restore, undefined, "0".repeat(40)));
+});
+
+test("default review protects exact instruction ancestors and leaves unrelated files eligible", () => {
+  using fixture = bareFixture();
+  const base = fixture.commit();
+  fixture.write(".agent-bootstrap/settings.json", "{}");
+  const unrelated = fixture.commit(".agent-bootstrap/settings.json");
+  const reader = goalHumanReviewReader(fixture.root, () => []);
+  assert.deepEqual(reader(base, unrelated), []);
+  fixture.git("rm", "-r", ".agent-bootstrap");
+  rmSync(join(fixture.root, ".agent-bootstrap"), {
+    recursive: true,
+    force: true,
+  });
+  symlinkSync("docs", join(fixture.root, ".agent-bootstrap"));
+  const link = fixture.commit(".agent-bootstrap");
+  assert.deepEqual(reader(unrelated, link), [".agent-bootstrap"]);
+  fixture.git("rm", ".agent-bootstrap");
+  fixture.git(
+    "update-index",
+    "--add",
+    "--cacheinfo",
+    `160000,${base},.agent-bootstrap/actors`,
+  );
+  const gitlink = fixture.commit();
+  assert.deepEqual(reader(base, gitlink), [".agent-bootstrap/actors"]);
+});
+
+test("integration journal decodes instruction metadata only for the authorized role and shape", async () => {
+  using fixture = mkdtempDisposableSync(
+    join(realpathSync(tmpdir()), "lo-layer-journal-"),
+  );
+  const id = randomUUID();
+  const journal = new IntegrationJournal(fixture.path, id);
+  const path = join(fixture.path, `${id}.1.json`);
+  const requested = {
+    kind: "requested",
+    target: "a".repeat(64),
+    base: assembly.base,
+    at: "2026-01-01T00:00:00.000Z",
+  };
+  const write = (event: unknown) =>
+    writeFileSync(path, JSON.stringify(event), { mode: 0o600 });
+  const worker = instructionLayersRecord({
+    base: assembly.base,
+    ...assembleInstructionLayers(assembly),
+  });
+  write(requested);
+  assert.deepEqual(await journal.read(), [requested]);
+  const valid = { ...requested, instructionLayers: { worker } };
+  write(valid);
+  assert.deepEqual(await journal.read(), [valid]);
+  const withLayer = (index: number, layer: object) => ({
+    ...worker,
+    layers: worker.layers.map((value, i) =>
+      i === index ? { ...value, ...layer } : value,
+    ),
+  });
+  for (const [name, event] of [
+    [
+      "other kind",
+      {
+        kind: "candidate.failed",
+        cleanup: "complete",
+        at: requested.at,
+        instructionLayers: { worker },
+      },
+    ],
+    [
+      "wrong role key",
+      { ...requested, instructionLayers: { reviewer: worker } },
+    ],
+    [
+      "wrong role path",
+      {
+        ...requested,
+        instructionLayers: {
+          worker: withLayer(3, { path: ROLE_INSTRUCTION_PATHS.Reviewer }),
+        },
+      },
+    ],
+    [
+      "null base",
+      {
+        ...requested,
+        instructionLayers: { worker: { ...worker, base: null } },
+      },
+    ],
+    [
+      "extra key",
+      {
+        ...requested,
+        instructionLayers: { worker: { ...worker, extra: true } },
+      },
+    ],
+    [
+      "project settings present",
+      {
+        ...requested,
+        instructionLayers: {
+          worker: withLayer(1, { present: true, digest: sha256(""), bytes: 0 }),
+        },
+      },
+    ],
+  ] as const) {
+    write(event);
+    await assert.rejects(journal.read(), /Journal could not be read/, name);
+  }
 });
 
 test("the target object store reads a SHA-256 commit through clean bare metadata", async () => {
@@ -418,4 +535,21 @@ test("the target object store reads a SHA-256 commit through clean bare metadata
   assert.equal(result.base, base);
   assert.match(result.text, /\ncommitted rule\n/);
   assert.doesNotMatch(result.text, /replacement rule|uncommitted rule/);
+  for (const source of ["goal-base", "planning"] as const) {
+    await assert.rejects(
+      readTargetInstructionLayers(
+        state.path,
+        repository,
+        "0".repeat(64),
+        "Planner",
+        source,
+      ),
+      {
+        code: "instruction-layer-unreadable",
+        path: null,
+        source: "goal-base",
+        next: "The pinned Goal base is unavailable. To continue, update the Goal base in Workplace (or cancel and recreate the Goal).",
+      },
+    );
+  }
 });

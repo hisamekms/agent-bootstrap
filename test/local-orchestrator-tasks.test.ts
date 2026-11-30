@@ -255,6 +255,7 @@ function goal(
   policies?: PolicySet,
   profile: TaskContent["profile"] = "base",
   title = "Goal",
+  extraPath?: string,
 ) {
   return approve(
     store,
@@ -267,7 +268,7 @@ function goal(
           paths:
             profile === "bun" || profile === "bun-glibc"
               ? ["package.json", "bun.lock", "packages/"]
-              : ["docs/"],
+              : ["docs/", ...(extraPath ? [extraPath] : [])],
           profiles: [profile],
           actors: ["Executor"],
           maxTasks: 8,
@@ -840,6 +841,7 @@ function goalBaseFixture(
   policies?: PolicySet,
   title?: string,
   mainAhead = false,
+  extraPath?: string,
 ) {
   const { root, filename, store } = state;
   const repoRoot = join(root, "source");
@@ -861,7 +863,7 @@ function goalBaseFixture(
   addProject(repoRoot, undefined, env);
   mkdirSync(bare, { recursive: true, mode: 0o700 });
   const base = git(["rev-parse", "HEAD"]);
-  const goalId = goal(store, policies, "base", title);
+  const goalId = goal(store, policies, "base", title, extraPath);
   const ref = `refs/heads/${goalBranch(goalId)}`;
   bareGit(["init", "--bare", "--template="]);
   git(["push", bare, `${base}:${ref}`]);
@@ -3048,6 +3050,12 @@ test(
     );
     assert.equal(store.getGoal(goalId)?.baseCommit, base);
 
+    const db = new Database(state.filename);
+    try {
+      db.query("UPDATE goals SET base_commit = NULL WHERE id = ?").run(goalId);
+    } finally {
+      db.close();
+    }
     taskId = second;
     await runTask(store, executor, second);
     assert.deepEqual(failure(store, second), {
@@ -3059,6 +3067,7 @@ test(
     assert.ok(requested?.kind === "requested");
     assert.equal(requested.base, firstProposal.content.candidate);
     assert.equal(requested.instructionLayers?.worker.base, base);
+    assert.equal(store.getGoal(goalId)?.baseCommit, base);
     assert.equal(
       beforeRetry.filter(({ kind }) => kind === "revision.requested").length,
       1,
@@ -3140,7 +3149,7 @@ for (const role of ["Worker", "Reviewer"] as const) {
           status: "failed",
           failure: {
             code: "instruction-layer-too-large",
-            next: `Fix ${path} on the target's main through human review, then retry.`,
+            next: `Fix ${path} on the target's main through human review, then update the Goal base in Workplace (or cancel and recreate the Goal).`,
           },
         },
       );
@@ -3186,10 +3195,80 @@ test(
         status: "failed",
         failure: {
           code: "instruction-layer-unreadable",
-          next: "Fix AGENTS.md on the target's main through human review, then retry.",
+          next: "The pinned Goal base is unavailable. To continue, update the Goal base in Workplace (or cancel and recreate the Goal).",
         },
       },
     );
+  },
+);
+
+test(
+  "Task setup preserves localMainCommit errors",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-task-main-error-");
+    const { root, store } = state;
+    const repoRoot = initConfigRepo(join(root, "source"));
+    fixtureGit(repoRoot, "branch", "-m", "main", "other");
+    const directory = join(root, "runtime");
+    mkdirSync(directory, { mode: 0o700 });
+    const taskId = task(store, goal(store));
+    const neverLaunch = async () => assert.fail("unexpected sandbox");
+    const executor = createTaskExecutor({
+      store,
+      repoRoot,
+      directory,
+      worker: () => harness,
+      reviewer: harness,
+      host: {
+        runWorker: neverLaunch,
+        runReviewer: neverLaunch,
+        runVerification: neverLaunch,
+      },
+    });
+    await assert.rejects(
+      executor.open(store.getTask(taskId)!),
+      /^Error: Invalid local main$/,
+    );
+    await runTask(store, executor, taskId);
+    assert.deepEqual(failure(store, taskId), {
+      status: "failed",
+      code: "host-error",
+    });
+  },
+);
+
+test(
+  "legacy Task setup fails closed without a recorded integration base",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-task-legacy-base-");
+    const { store } = state;
+    const f = goalBaseFixture(state, false);
+    const taskId = task(store, f.goalId);
+    const neverLaunch = async () => assert.fail("unexpected sandbox");
+    const executor = createTaskExecutor({
+      ...f,
+      store,
+      worker: () => harness,
+      reviewer: harness,
+      host: {
+        runWorker: neverLaunch,
+        runReviewer: neverLaunch,
+        runVerification: neverLaunch,
+      },
+    });
+    await runTask(store, executor, taskId);
+    assert.partialDeepStrictEqual(
+      await readTaskFailure({ store, stateDirectory: f.directory }, taskId),
+      {
+        failure: {
+          code: "instruction-layer-unreadable",
+          next: "The pinned Goal base is unavailable. To continue, update the Goal base in Workplace (or cancel and recreate the Goal).",
+        },
+      },
+    );
+    assert.equal(store.getGoal(f.goalId)?.baseCommit, null);
   },
 );
 
@@ -4115,10 +4194,22 @@ function stage3Fixture(
   mainAhead = false,
   hostCheckRun?: Parameters<typeof createTaskExecutor>[0]["hostCheckRun"],
   firstCandidateText?: string,
+  instructionPath?: string,
 ) {
   const { root, store } = state;
-  const f = goalBaseFixture(state, true, policies, title, mainAhead);
-  const taskId = task(store, f.goalId);
+  const f = goalBaseFixture(
+    state,
+    true,
+    policies,
+    title,
+    mainAhead,
+    instructionPath,
+  );
+  const taskId = task(
+    store,
+    f.goalId,
+    instructionPath ? { paths: ["docs/", instructionPath] } : {},
+  );
   const scratch = join(root, "candidate");
   mkdirSync(join(scratch, "docs"), { recursive: true });
   if (link) symlinkSync("a.md", join(scratch, "docs/link.md"));
@@ -4145,6 +4236,13 @@ function stage3Fixture(
             `Candidate ${attempt}\n`,
         );
         const paths = ["docs"];
+        if (instructionPath) {
+          writeFileSync(
+            join(scratch, instructionPath),
+            "Candidate project instructions\n",
+          );
+          paths.push(instructionPath);
+        }
         if (mainAhead) {
           writeFileSync(
             join(scratch, "local-only-config"),
@@ -9368,6 +9466,12 @@ for (const scenario of [
         join(directory, "integrations", second, "retry-1"),
         second,
       ).read();
+      assert.partialDeepStrictEqual(journal[0], {
+        kind: "requested",
+        instructionLayers: {
+          worker: { base: store.getGoal(goalId)?.baseCommit },
+        },
+      });
       assert.partialDeepStrictEqual(
         journal.find(({ kind }) => kind === "environment.executor-base"),
         {
@@ -9470,7 +9574,9 @@ function fakePublishRemote(
         controls.pr = { ...controls.pr, head };
       }
     },
-    async ensureReviewBase() {},
+    async ensureReviewBase() {
+      calls.push("review-base");
+    },
     async findPullRequest(_destination, recoveringHead, afterPrNumber = 0) {
       calls.push("find-pr");
       const pr = observedPr();
@@ -11784,6 +11890,84 @@ test(
     assert.equal(state.store.getGoal(f.goalId)?.status, "done");
   },
 );
+
+for (const instructionPath of [undefined, AGENTS_INSTRUCTION_PATH]) {
+  test(
+    `publish with no private review patterns ${instructionPath ? "requires review for AGENTS.md" : "auto-merges without fetching the PR base"}`,
+    gitTestOptions,
+    async () => {
+      using state = orchestratorFixture("lo-publish-default-review-");
+      const { store } = state;
+      store.configureGoalPublishing({ enabled: true, autoMerge: "squash" });
+      const f = stage3Fixture(
+        state,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        false,
+        undefined,
+        undefined,
+        false,
+        undefined,
+        undefined,
+        instructionPath,
+      );
+      store.configureHumanReview(goalHumanReviewReader(f.directory, () => []));
+      const proposal = await f.proposal();
+      if (instructionPath) {
+        assert.deepEqual(
+          await answerFromPanel(
+            store,
+            f.directory,
+            parsePanelAnswer({
+              id: proposal.id,
+              digest: proposal.digest,
+              decision: "approve",
+              acknowledgeProtected: humanReviewDigest([instructionPath]),
+            }),
+          ),
+          { id: proposal.id, ok: true },
+        );
+      } else {
+        approve(store, proposal);
+      }
+      await f.work.drain();
+      assert.equal(store.getTask(f.taskId)?.status, "succeeded");
+      const remote = fakePublishRemote("passed");
+      remote.controls.baseHead = instructionPath ? f.base : "e".repeat(40);
+      const publisher = new GoalPublisher(
+        store,
+        f.directory,
+        f.repoRoot,
+        remote.provider,
+        {
+          enabled: true,
+          autoMerge: "squash",
+        },
+      );
+      await publisher.publish(f.goalId, proposal.content.candidate);
+      await publisher.tick(Date.now() + 100_000);
+      assert.equal(
+        remote.calls.includes("review-base"),
+        Boolean(instructionPath),
+      );
+      assert.equal(
+        remote.controls.pr?.autoMerge,
+        instructionPath ? "off" : "squash",
+      );
+      assert.deepEqual(
+        store.goalPrHumanReviewPaths(f.goalId),
+        instructionPath ? [instructionPath] : [],
+      );
+      assert.equal(
+        store.goalPublishRecord(f.goalId)?.reviewBaseUnavailable,
+        undefined,
+      );
+    },
+  );
+}
 
 test(
   "a PR for a different head does not count as a published Goal",

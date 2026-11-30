@@ -5121,10 +5121,15 @@ ${result.tail}`,
     );
   }
 
-  get goalBaseReviewEnabled() {
+  goalBaseReviewEnabled(id: string) {
+    const reader = this.#readHumanReviewPaths;
+    if (!reader) return false;
+    const goal = required(this.#goal(this.#goalId(identifier(id))));
     return (
-      this.#readHumanReviewPaths?.enabled?.() ??
-      this.#readHumanReviewPaths !== undefined
+      reader.enabled?.(
+        goal.baseCommit ?? this.goalIntegrationBase(goal.id),
+        this.goalIntegrationHead(goal.id),
+      ) ?? true
     );
   }
 
@@ -5205,6 +5210,7 @@ ${result.tail}`,
   }
 
   #prReviewTarget(goalId: string, pr?: PublishPullRequest) {
+    if (!this.goalBaseReviewEnabled(goalId)) return;
     if (pr?.state === "open")
       return { goalId, candidate: pr.head, remoteBase: pr.baseHead ?? null };
     const candidate = this.goalIntegrationHead(goalId);
@@ -5222,6 +5228,8 @@ ${result.tail}`,
   ) {
     const record = this.goalPublishRecord(id);
     if (pr === undefined) pr = record?.pr;
+    const target = this.#prReviewTarget(this.#goalId(identifier(id)), pr);
+    if (!target) return [];
     if (
       pr?.state === "open" &&
       record?.reviewBaseUnavailable &&
@@ -5229,8 +5237,7 @@ ${result.tail}`,
       record.pr.baseHead === pr.baseHead
     )
       throw new OrchestratorStoreError(humanReviewDiffUnavailable);
-    const target = this.#prReviewTarget(this.#goalId(identifier(id)), pr);
-    return target ? this.#reviewPathsForHead(target, mode) : [];
+    return this.#reviewPathsForHead(target, mode);
   }
 
   goalReviewPathsIfAvailable(id: string, pr?: PublishPullRequest) {

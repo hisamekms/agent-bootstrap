@@ -41,6 +41,7 @@ import {
 } from "../claude-code.ts";
 import {
   GitIntegrationError,
+  gitInstructionCommitExists,
   readGitInstructionFile,
 } from "../git-integration.ts";
 import {
@@ -87,7 +88,12 @@ import {
 } from "./scope-directories.ts";
 import { secretVariable, withActorSecret } from "./secret-launch.ts";
 import type { OrchestratorStore } from "./store.ts";
-import { createTaskExecutor, localGit, localMainCommit } from "./tasks.ts";
+import {
+  createTaskExecutor,
+  localGit,
+  localMainCommit,
+  readGoalBranchHead,
+} from "./tasks.ts";
 import type { Verification } from "../reviewed-integration.ts";
 import {
   checkDirectory,
@@ -313,20 +319,29 @@ export async function readTargetInstructionLayers(
   role: InstructionLayerRole,
   source: "goal-base" | "planning" | "target",
 ) {
+  const errorSource = source === "target" ? "target" : "goal-base";
   try {
     gitCommit(base);
     const privateGit = localGit(directory, "main");
+    const privateCommit = async () =>
+      base.length === 40 &&
+      Boolean(await lstat(join(directory, "repository.git")).catch(missing)) &&
+      (await privateGit.hasInstructionCommit(base));
     if (
       source === "goal-base" ||
-      (source === "planning" &&
-        base.length === 40 &&
-        (await lstat(join(directory, "repository.git")).catch(missing)) &&
-        (await privateGit.hasInstructionCommit(base)))
-    )
+      (source === "planning" && (await privateCommit()))
+    ) {
+      if (source === "goal-base" && !(await privateCommit()))
+        throw new InstructionLayerError(
+          "instruction-layer-unreadable",
+          null,
+          "goal-base",
+        );
       return {
-        ...(await readInstructionLayers(privateGit, base, role)),
+        ...(await readInstructionLayers(privateGit, base, role, errorSource)),
         goalRepository: true,
       };
+    }
 
     return await withGitObjectStore(
       repoRoot,
@@ -342,10 +357,12 @@ export async function readTargetInstructionLayers(
               maxBuffer: 64 * 1024,
             })
           ).stdout;
-        if (
-          (await git(["cat-file", "-t", base])).toString("utf8") !== "commit\n"
-        )
-          throw new Error("Not a commit");
+        if (!(await gitInstructionCommitExists(git, base)))
+          throw new InstructionLayerError(
+            "instruction-layer-unreadable",
+            errorSource === "goal-base" ? null : AGENTS_INSTRUCTION_PATH,
+            errorSource,
+          );
         const layers = await readInstructionLayers(
           {
             instructionFile: (commit, path, limit) =>
@@ -361,6 +378,7 @@ export async function readTargetInstructionLayers(
           },
           base,
           role,
+          errorSource,
         );
         return { ...layers, goalRepository: false };
       },
@@ -370,6 +388,7 @@ export async function readTargetInstructionLayers(
     throw new InstructionLayerError(
       "instruction-layer-unreadable",
       AGENTS_INSTRUCTION_PATH,
+      errorSource,
     );
   }
 }
@@ -876,6 +895,7 @@ export async function startConcierge(
       ...(executor ? { executorRequiresBase: true } : {}),
       model: options.model,
       currentMain,
+      goalBranchHead: (goalId) => readGoalBranchHead(target.directory, goalId),
       scopeTree,
       instructionLayers: (commit, role, source) =>
         readTargetInstructionLayers(

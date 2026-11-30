@@ -361,11 +361,10 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 
-function hasGitDiagnostics(stderr: Buffer) {
+function hasGitDiagnostics(stderr: Buffer | string) {
   // Apple's git launcher falls back to /tmp before invoking Git in a sandbox.
   // Ref warnings from Git itself still make a missing ref ambiguous.
-  return stderr
-    .toString("utf8")
+  return (typeof stderr === "string" ? stderr : stderr.toString("utf8"))
     .split("\n")
     .some(
       (line) =>
@@ -374,6 +373,36 @@ function hasGitDiagnostics(stderr: Buffer) {
           line,
         ),
     );
+}
+
+/** Probe a full object ID with execFile, distinguishing missing objects from Git failures. */
+export async function gitInstructionCommitExists(
+  git: (args: string[]) => Promise<Buffer | string>,
+  commit: string,
+) {
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit))
+    throw new GitIntegrationError("invalid-object");
+  const object = await git([
+    "rev-parse",
+    "--verify",
+    "--quiet",
+    `${commit}^{object}`,
+  ]).catch((error: unknown) => {
+    if (
+      error instanceof Error &&
+      "code" in error &&
+      error.code === 1 &&
+      "stderr" in error &&
+      (typeof error.stderr === "string" || Buffer.isBuffer(error.stderr)) &&
+      !hasGitDiagnostics(error.stderr)
+    )
+      return null;
+    throw error;
+  });
+  return (
+    object !== null &&
+    (await git(["cat-file", "-t", commit])).toString().trim() === "commit"
+  );
 }
 
 function treeDiffArgs(base: string, head: string) {
@@ -410,6 +439,7 @@ function parseTreeDiff(
   if (fields.pop() !== "" || fields.length % 2 !== 0)
     throw new GitIntegrationError("invalid-candidate");
   const modes = new Set(["100644", "100755", "120000"]);
+  if (cumulative) modes.add("160000");
   const changes: Omit<GitDiffFile, "added" | "removed">[] = [];
   const symlinks: { path: string; oid: string }[] = [];
   const seen = new Set<string>();
@@ -907,8 +937,10 @@ export class LocalGitIntegration {
       { allowExitOne: true, rejectStderr: true },
     );
     if (!object.length) return false;
-    await this.#commit(commit);
-    return true;
+    return (
+      (await this.#git(["cat-file", "-t", commit])).toString("utf8").trim() ===
+      "commit"
+    );
   }
 
   async treeBlob(oidValue: string, sizeLimit: number): Promise<Uint8Array> {

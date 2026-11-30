@@ -19,6 +19,7 @@ import {
 } from "./git-integration.ts";
 import {
   INSTRUCTION_LAYERS_FILE,
+  InstructionLayerError,
   instructionLayersRecord,
   readInstructionLayers,
   type InstructionLayerRole,
@@ -128,6 +129,7 @@ type IntegrationGit = Pick<
   | "listTree"
   | "protectedPaths"
   | "instructionFile"
+  | "hasInstructionCommit"
 >;
 type RunInstructions = Awaited<ReturnType<typeof readInstructionLayers>>;
 
@@ -329,7 +331,7 @@ type EnvironmentCandidate = {
 type Plan = {
   readonly operatorInstruction?: Uint8Array;
   /** The pinned Goal base can differ from the current integration head. */
-  readonly instructionLayersBase?: string;
+  readonly instructionLayersBase?: string | null;
   readonly ensureEnvironment?: EnsureTaskEnvironment;
   readonly previousAttempt?: IntegrationJournal;
   readonly prepareEnvironmentUpdate?: (
@@ -962,7 +964,18 @@ export class ReviewedIntegration {
   async #readInstructions(role: InstructionLayerRole) {
     const base = this.#plan.instructionLayersBase;
     if (base === undefined) return;
-    const instructions = await readInstructionLayers(this.#git, base, role);
+    if (base === null || !(await this.#git.hasInstructionCommit(base)))
+      throw new InstructionLayerError(
+        "instruction-layer-unreadable",
+        null,
+        "goal-base",
+      );
+    const instructions = await readInstructionLayers(
+      this.#git,
+      base,
+      role,
+      "goal-base",
+    );
     await this.#plan.scanCandidate?.(instructions.bytes);
     return instructions;
   }
@@ -1073,9 +1086,7 @@ export class ReviewedIntegration {
     const base = await this.#git.head();
     const target = await this.#target();
     const instruction = this.#plan.operatorInstruction;
-    const instructions = this.#plan.rebaseEnvironment
-      ? undefined
-      : await this.#readInstructions("Worker");
+    const instructions = await this.#readInstructions("Worker");
     await append({
       kind: "requested",
       target,
@@ -1088,6 +1099,7 @@ export class ReviewedIntegration {
     if (this.#plan.rebaseEnvironment || this.#plan.prepareEnvironmentUpdate) {
       if (!id) throw new EnvironmentError();
       if (this.#plan.rebaseEnvironment) {
+        // Replay is host-managed. The Task Reviewer receives its own layers.
         const rebased = await this.#plan.rebaseEnvironment(base, id);
         const { candidate } = rebased;
         await append({ kind: "environment.executor-base", ...rebased });
