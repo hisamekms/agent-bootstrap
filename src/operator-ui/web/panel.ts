@@ -5680,7 +5680,17 @@ function goalClosedDiscardAction(
   );
 }
 
-const goalHasNoPr = "この Goal に PR はありません。";
+function goalDiscardWithoutPrLines(goal: GoalDetail) {
+  const { reason } = goal.turn;
+  const exportedBranch =
+    reason.kind === "exported"
+      ? `対象リポジトリに書き出したブランチ ${reason.branch}`
+      : "対象リポジトリに書き出し済みのブランチがある場合、そのブランチ";
+  return [
+    "この Goal に PR はありません。agent-bootstrap の状態ディレクトリに内部 Goal ブランチがあれば削除します。",
+    `${exportedBranch}は削除されず、この操作でそのコミットが main にマージされることもありません。`,
+  ];
+}
 
 function goalDiscardWithoutPrAction(
   channel: OperatorRequest,
@@ -5702,16 +5712,10 @@ function goalDiscardWithoutPrAction(
         current.discardWithoutPr !== true
       )
         throw new Error("stale-confirmation");
-      const { reason } = current.turn;
-      const exportedBranch =
-        reason.kind === "exported"
-          ? `対象リポジトリに書き出したブランチ ${reason.branch}`
-          : "対象リポジトリに書き出し済みのブランチがある場合、そのブランチ";
       return {
         lines: [
           `${ref} を取り消します。取り消すと戻せません。`,
-          `${goalHasNoPr}agent-bootstrap の状態ディレクトリに内部 Goal ブランチがあれば削除します。`,
-          `${exportedBranch}は削除されず、この操作でそのコミットが main にマージされることもありません。`,
+          ...goalDiscardWithoutPrLines(current),
         ],
         submitLabel: "取り消しを確定",
         danger: true,
@@ -7025,7 +7029,7 @@ export function problemActions(
   area.append(buttons, status);
 
   function confirm(
-    message: string,
+    message: string | [string, ...string[]],
     label: string,
     trigger: HTMLElement,
     danger: boolean,
@@ -7037,9 +7041,13 @@ export function problemActions(
     status.textContent = "";
     buttons.hidden = true;
     area.dataset.operatorConfirming = "true";
-    const msg = textElement("bdi", message, "q");
+    const [line, ...details]: [string, ...string[]] =
+      typeof message === "string" ? [message] : message;
+    const msg = textElement("bdi", line, "q");
     if (danger)
       msg.append(textElement("span", "取り消すと戻せません。", "danger-text"));
+    for (const detail of details)
+      msg.append(document.createElement("br"), textElement("span", detail));
     const note =
       receipt === "retried" ? document.createElement("textarea") : undefined;
     const draft =
@@ -7263,13 +7271,26 @@ export function problemActions(
               throw new Error("goal-head-unavailable");
             const binding = goal.discardBinding;
             if (!binding) {
-              restore(
-                "この Goal は現在取り消せません。PR が開いている場合は、閉じてから取り消してください。",
-              );
+              let message = "この Goal は現在取り消せません。";
+              if (goal.status === "active" && goal.prState === "open")
+                message += "PR を閉じてから取り消してください。";
+              else if (
+                goal.status === "active" &&
+                goal.prState === undefined &&
+                (goal.publish.state === "pushing" ||
+                  goal.publish.state === "pushed" ||
+                  goal.publish.state === "failed")
+              )
+                message +=
+                  "PR の公開を始めた Goal は、ホストの端末から discard-goal で取り消せます。";
+              restore(message);
               return;
             }
             confirm(
-              `${goal.ref}「${goal.title || goalTitle || goal.ref}」を取り消します。${binding.withoutPr ? goalHasNoPr : ""}`,
+              [
+                `${goal.ref}「${goal.title || goalTitle || goal.ref}」を取り消します。`,
+                ...(binding.withoutPr ? goalDiscardWithoutPrLines(goal) : []),
+              ],
               "取り消しを確定",
               discard,
               true,

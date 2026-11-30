@@ -1330,6 +1330,9 @@ test("discard binds the confirmed branch head, requires reconfirmation, and refu
   let discardBinding: Methods["goal.get"]["result"]["discardBinding"] = {
     withoutPr: true,
   };
+  let prState: GoalDetail["prState"];
+  let publishState: GoalDetail["publish"]["state"] = "pending";
+  let status: GoalDetail["status"] = "active";
   const render = (problem: Problem) =>
     problemActions(
       {
@@ -1346,6 +1349,13 @@ test("discard binds the confirmed branch head, requires reconfirmation, and refu
               head,
               headAvailable,
               discardBinding,
+              prState,
+              status,
+              publish: { state: publishState },
+              turn: {
+                owner: "done",
+                reason: { kind: "exported", branch: "lo/goal-12345678" },
+              },
             } as Methods[M]["result"];
           throw new Error(discardError);
         },
@@ -1361,9 +1371,18 @@ test("discard binds the confirmed branch head, requires reconfirmation, and refu
   const root = render({ ...failure, goalDiscardable: true });
   click("discard:task-id", root);
   await settle();
+  const confirmation = root.querySelector(".confirm")!.textContent;
   assert.match(
-    root.querySelector(".confirm")!.textContent,
-    /G10「文書」を取り消します。この Goal に PR はありません。取り消すと戻せません。/,
+    confirmation,
+    /G10「文書」を取り消します。取り消すと戻せません。/,
+  );
+  assert.match(
+    confirmation,
+    /この Goal に PR はありません。agent-bootstrap の状態ディレクトリに内部 Goal ブランチがあれば削除します。/,
+  );
+  assert.match(
+    confirmation,
+    /対象リポジトリに書き出したブランチ lo\/goal-12345678は削除されず、この操作でそのコミットが main にマージされることもありません。/,
   );
   head = "2".repeat(40);
   click("confirm:task-id", root);
@@ -1408,11 +1427,40 @@ test("discard binds the confirmed branch head, requires reconfirmation, and refu
     /Goal が変わりました。もう一度確認してください。/,
   );
   discardBinding = undefined;
+  prState = "open";
+  const discardCount = () =>
+    calls.filter(([method]) => method === "goal.discard").length;
+  const previousDiscardCount = discardCount();
   click("discard:task-id", root);
   await settle();
   assert.equal(findAction("confirm:task-id", root), undefined);
-  assert.match(root.textContent, /この Goal は現在取り消せません/);
+  assert.equal(discardCount(), previousDiscardCount);
+  assert.equal(
+    root.querySelector(".decision-event")?.textContent,
+    "この Goal は現在取り消せません。PR を閉じてから取り消してください。",
+  );
   assert.equal(findAction("discard:task-id", root)?.disabled, false);
+  prState = undefined;
+  click("discard:task-id", root);
+  await settle();
+  assert.equal(
+    root.querySelector(".decision-event")?.textContent,
+    "この Goal は現在取り消せません。",
+  );
+  publishState = "pushed";
+  click("discard:task-id", root);
+  await settle();
+  assert.equal(
+    root.querySelector(".decision-event")?.textContent,
+    "この Goal は現在取り消せません。PR の公開を始めた Goal は、ホストの端末から discard-goal で取り消せます。",
+  );
+  status = "cancelled";
+  click("discard:task-id", root);
+  await settle();
+  assert.equal(
+    root.querySelector(".decision-event")?.textContent,
+    "この Goal は現在取り消せません。",
+  );
   headAvailable = false;
   click("discard:task-id", root);
   await settle();

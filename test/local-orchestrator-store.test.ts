@@ -350,6 +350,10 @@ test("discard refuses busy goals before Git and rolls back a failed audit write"
     assert.equal(refChecks, 1);
     assert.equal(store.getGoal(id)?.status, "active");
     assert.equal(store.getTask(taskId)?.status, "registered");
+    assert.equal(
+      store.listEvents({ subjectId: id, limit: 1 })[0]?.kind,
+      "goal.discard-authorized",
+    );
     assert.ok(
       !store
         .listEvents({ subjectId: taskId, limit: 20 })
@@ -420,6 +424,15 @@ test("discard without a PR cancels the Goal and audits the binding", async () =>
   } finally {
     db.close();
   }
+});
+
+test("a fresh Goal requires a discard binding in Workplace and accepts no binding in the CLI", () => {
+  const id = goalId();
+  assert.throws(
+    () => store.assertGoalDiscardable(id, undefined, "operator-ui"),
+    { code: "invalid-params" },
+  );
+  store.assertGoalDiscardable(id, undefined, "cli");
 });
 
 test("operator UI discard requires a binding while CLI discard allows an unbound open PR", async () => {
@@ -554,6 +567,15 @@ test("awaiting-finish alone permits no-PR discard until publishing is authorized
 
 test("discard without a PR rechecks for publishing after its authorization", async () => {
   const id = goalId();
+  store.assertGoalDiscardable(id, withoutPr, "operator-ui");
+  const discard = (id: string) =>
+    store.discardGoal(
+      id,
+      null,
+      async () => assert.fail("unexpected ref deletion"),
+      "operator-ui",
+      withoutPr,
+    );
   const db = new Database(filename);
   try {
     db.exec(`
@@ -561,20 +583,30 @@ test("discard without a PR rechecks for publishing after its authorization", asy
       WHEN NEW.kind = 'goal.discard-authorized'
       BEGIN
         INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
-        VALUES ('publish-race', NEW.at, 'publish.authorized', 'goal', NEW.subject_id, '{"record":null}');
+        VALUES ('publish-race-' || NEW.subject_id, NEW.at, 'publish.authorized', 'goal', NEW.subject_id, '{"record":null}');
       END
     `);
-    await assert.rejects(
-      store.discardGoal(
-        id,
-        null,
-        async () => assert.fail("unexpected ref deletion"),
-        "cli",
-        withoutPr,
-      ),
-      { code: "stale-confirmation" },
-    );
+    await assert.rejects(discard(id), { code: "stale-confirmation" });
     assert.equal(store.getGoal(id)?.status, "active");
+    assert.partialDeepStrictEqual(
+      store.listEvents({ subjectId: id, limit: 1 })[0],
+      {
+        kind: "goal.discard-refused",
+        data: {
+          code: "stale-confirmation",
+          origin: { kind: "operator", channel: "operator-ui" },
+        },
+      },
+    );
+
+    const nextId = goalId();
+    db.exec(`
+      CREATE TRIGGER deny_discard_refusal BEFORE INSERT ON events
+      WHEN NEW.kind = 'goal.discard-refused'
+      BEGIN SELECT RAISE(ABORT, 'audit failure'); END
+    `);
+    await assert.rejects(discard(nextId), { code: "stale-confirmation" });
+    assert.equal(store.getGoal(nextId)?.status, "active");
   } finally {
     db.close();
   }
@@ -697,11 +729,16 @@ test("discard cancels a queued host decomposition with the Goal", async () => {
     assert.equal(store.getExecution(executionId)?.status, "queued");
     assert.equal(store.getGoal(id)?.status, "active");
     db.exec("DROP TRIGGER deny_cancel_audit");
+    const staleRef = new OrchestratorStoreError("stale-confirmation");
     await assert.rejects(
       store.discardGoal(id, null, async () => {
-        throw new Error("stale Git ref");
+        throw staleRef;
       }),
-      /stale Git ref/,
+      (error) => error === staleRef,
+    );
+    assert.equal(
+      store.listEvents({ subjectId: id, limit: 1 })[0]?.kind,
+      "goal.discard-authorized",
     );
     assert.equal(store.getExecution(executionId)?.status, "queued");
     assert.equal(store.getGoal(id)?.status, "active");

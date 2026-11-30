@@ -221,6 +221,9 @@ Send the binding as one top-level parameter, either `withoutPr: true` or
 bindings return `invalid-params`. The host returns `stale-confirmation` if
 publishing has started for a no-PR binding or the recorded closed PR no
 longer matches the supplied number.
+Once publishing starts, Workplace offers discard only for a closed PR. The
+host CLI `discard-goal` remains the path for an active Goal whose publish
+started without a PR.
 
 `problem.list` includes `goalDiscardable: true` when the stored Goal and PR
 state allow a discard. `goal.get` supplies the binding only when the Goal is
@@ -232,7 +235,10 @@ or ref cannot be read, Goal detail is still returned with `head: null` and
 cannot read the head, `goal-busy` for a busy Goal, or `stale-base` when the
 expected head differs from the current head. The host writes
 `goal.discard-authorized` before deleting the branch with a Git
-compare-and-swap, then records the resulting cancellation.
+compare-and-swap, then records the resulting cancellation. If the eligibility
+recheck under the writer lock refuses the discard, the host makes a
+best-effort `goal.discard-refused` audit entry with the error code and
+operator origin.
 
 Export uses `goal.export` with `id`, `confirm`, and `expectedHead`.
 When Goal detail is exportable and a preview is available, `goal.get`
