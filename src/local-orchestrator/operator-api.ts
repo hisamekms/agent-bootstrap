@@ -120,7 +120,15 @@ interface OperatorApiOptions extends InboxSource {
   workplace?: { signal: AbortSignal; stop(): void };
   environment?: WorkplaceEnvironment;
   publisher?: Pick<GoalPublisher, "publish"> &
-    Partial<Pick<GoalPublisher, "wake" | "actOnPullRequest">>;
+    Partial<
+      Pick<
+        GoalPublisher,
+        | "wake"
+        | "actOnPullRequest"
+        | "withClosedPrObservation"
+        | "withIdlePublisher"
+      >
+    >;
 }
 
 type GoalExportTarget = Pick<
@@ -765,12 +773,14 @@ export async function operatorAction(
       return { result: { id: goal.id, ref: goal.ref, branch, from, to } };
     }
     if (confirm !== goal.ref) return failure("confirmation-mismatch");
-    const { head, autoMergeDisarmPending, apply } = await previewGoalDiscard(
+    const publisher = destination?.publisher;
+    const { head, apply } = await previewGoalDiscard(
       store,
       stateDirectory,
       goal.id,
       "operator-ui",
       discardBinding,
+      publisher,
     );
     if (head !== expected) return failure("stale-base");
     await apply();
@@ -780,7 +790,6 @@ export async function operatorAction(
         id: goal.id,
         ref: goal.ref,
         status: "cancelled",
-        ...(autoMergeDisarmPending && { autoMergeDisarmPending }),
       },
     };
   } catch (error) {
@@ -793,6 +802,12 @@ export async function operatorAction(
       return failure(
         error.code === "export-head-mismatch" ? "stale-base" : error.code,
       );
+    if (
+      method === "goal.discard" &&
+      error instanceof PublishError &&
+      error.code === "publish-audit-failed"
+    )
+      return failure(error.code);
     if (
       error instanceof GitIntegrationError &&
       (error.code === "stale-base" || error.code === "export-head-mismatch")

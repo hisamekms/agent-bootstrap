@@ -30,6 +30,7 @@ import {
 import { goalHumanReviewReader } from "../src/local-orchestrator/human-review-paths.ts";
 import { projectInbox } from "../src/local-orchestrator/inbox.ts";
 import { goalBranch } from "../src/local-orchestrator/model.ts";
+import { OrchestratorStoreError } from "../src/local-orchestrator/store.ts";
 import {
   operatorGoal,
   operatorGoalList,
@@ -49,6 +50,7 @@ import {
 } from "../src/local-orchestrator/proposal-answer.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
 import { fixtureGit, initConfigRepo } from "./config-fixture.ts";
+import { PublishError } from "../src/publish/port.ts";
 import { remoteGoalBranch } from "../src/publish/journal.ts";
 
 const goal = {
@@ -63,6 +65,88 @@ const goal = {
     budgets: { maxExecutionMs: 1000, maxRetries: 1, maxTokens: 500 },
   },
 };
+
+test("operator closed-PR discard requires a publisher observation on confirmation", async () => {
+  using state = orchestratorFixture("lo-op-discard-pr-");
+  const { store, root } = state;
+  const proposal = store.proposeGoal(goal, { kind: "operator" });
+  const { goalId } = store.decide(proposal.id, {
+    digest: proposal.digest,
+    decision: "approve",
+    answerer: { kind: "human" },
+  });
+  const { id, ref } = store.getGoal(goalId!)!;
+  const observation = {
+    number: 12,
+    state: "closed",
+    head: "a".repeat(40),
+  } as const;
+  store.recordGoalPublish(id, "publish.pr-closed", {
+    destination: {
+      repository: "fixture/project",
+      remote: "origin",
+      base: "main",
+      branch: remoteGoalBranch({ id, ref }),
+    },
+    phase: "complete",
+    head: observation.head,
+    pr: {
+      ...observation,
+      url: "https://github.com/fixture/project/pull/12",
+      autoMerge: "off",
+    },
+  });
+  const params = {
+    id,
+    confirm: ref,
+    expectedHead: null,
+    expectedClosedPrNumber: 12,
+  };
+  const unavailable = { error: { code: "goal-pr-state-unavailable" } };
+  const discard = (destination?: Parameters<typeof operatorAction>[4]) =>
+    operatorAction(store, root, "goal.discard", params, destination);
+  assert.deepEqual(await discard(), unavailable);
+  const publish = async () => assert.fail("unexpected publish");
+  assert.deepEqual(
+    await discard({ target: root, publisher: { publish } }),
+    unavailable,
+  );
+  let observationFailure: "offline" | "audit" | undefined = "offline";
+  let observations = 0;
+  const target = {
+    target: root,
+    publisher: {
+      publish,
+      async withClosedPrObservation<T>(
+        this: { publish: typeof publish },
+        goalId: string,
+        number: number,
+        apply: (observed: typeof observation) => Promise<T>,
+      ): Promise<T> {
+        assert.equal(this.publish, publish);
+        assert.equal(goalId, id);
+        assert.equal(number, observation.number);
+        observations++;
+        if (observationFailure === "audit")
+          throw new PublishError("publish-audit-failed");
+        if (observationFailure === "offline")
+          throw new OrchestratorStoreError("goal-pr-state-unavailable");
+        return apply(observation);
+      },
+    },
+  };
+  assert.deepEqual(await discard(target), unavailable);
+  assert.equal(store.getGoal(id)?.status, "active");
+  observationFailure = "audit";
+  assert.deepEqual(await discard(target), {
+    error: { code: "publish-audit-failed" },
+  });
+  observationFailure = undefined;
+  assert.deepEqual(await discard(target), {
+    result: { id, ref, status: "cancelled" },
+  });
+  assert.equal(observations, 3);
+});
 
 test("operator no-PR discard validates confirmation and preserves the target branch", async () => {
   using state = orchestratorFixture("lo-op-discard-");

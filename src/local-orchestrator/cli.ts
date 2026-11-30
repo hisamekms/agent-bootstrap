@@ -547,17 +547,31 @@ async function execute(
     case "discard-goal": {
       if (directory === undefined)
         return refuse(io, "discard-goal with --db requires --target <path>.");
-      const binding = store.goalHasPublishActivity(command.id)
-        ? undefined
-        : { withoutPr: true as const };
-      const { branch, head, autoMergeDisarmPending, apply } =
-        await previewGoalDiscard(store, directory, command.id, "cli", binding);
+      const goal = store.getGoal(command.id);
+      if (!goal) throw new OrchestratorStoreError("not-found");
+      const pr = store.goalPublishRecord(goal.id)?.pr;
+      const binding = !store.goalHasPublishActivity(goal.id)
+        ? { withoutPr: true as const }
+        : pr?.state === "closed"
+          ? { expectedClosedPrNumber: pr.number }
+          : undefined;
+      const { branch, head, apply } = await previewGoalDiscard(
+        store,
+        directory,
+        goal.id,
+        "cli",
+        binding,
+        publisher,
+      );
       await writeCheckedJson({
         goalId: command.id,
         branch,
         head,
         ...binding,
-        ...(autoMergeDisarmPending && { autoMergeDisarmPending }),
+        ...(binding?.expectedClosedPrNumber !== undefined && {
+          prCheck:
+            "The PR state is read again from the publish provider before the discard.",
+        }),
       });
       const phrase = `discard-goal ${command.id} ${head?.slice(0, 12) ?? "none"}`;
       if ((await io.prompt(`Type "${phrase}" to confirm: `)) !== phrase)
@@ -1212,9 +1226,12 @@ export async function runCli(
         );
       store.configureGoalPublishing(publishConfig);
       const publisher =
-        ["publish-goal", "merge-goal", "close-goal-pr"].includes(
-          command.kind,
-        ) && directory
+        [
+          "publish-goal",
+          "merge-goal",
+          "close-goal-pr",
+          "discard-goal",
+        ].includes(command.kind) && directory
           ? new GoalPublisher(
               store,
               directory,
@@ -1255,7 +1272,12 @@ export async function runCli(
       error instanceof OrchestratorStoreError &&
       error.code === "goal-pr-open"
     )
-      return refuse(io, `goal-pr-open: ${goalPrOpenGuidance}`);
+      return refuse(
+        io,
+        command.kind === "discard-goal"
+          ? `goal-pr-open: If the PR is open, close it with close-goal-pr ${command.id}, in Workplace, or on GitHub, then retry. For a merged PR, the Goal completes when Workplace records the merge, or you can run complete-goal ${command.id}. If PR creation is pending, wait for Workplace to reconcile it.`
+          : `goal-pr-open: ${goalPrOpenGuidance}`,
+      );
     if (
       [
         "set-auto-merge",
@@ -1362,6 +1384,14 @@ export async function runCli(
         );
     }
     if (command.kind === "discard-goal") {
+      if (
+        error instanceof OrchestratorStoreError &&
+        error.code === "goal-pr-state-unavailable"
+      )
+        return refuse(
+          io,
+          "goal-pr-state-unavailable: Could not read the PR state from GitHub. Check gh auth and network, then retry.",
+        );
       if (
         error instanceof OrchestratorStoreError &&
         error.code === "goal-discard-record-failed"

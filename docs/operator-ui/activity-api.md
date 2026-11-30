@@ -223,7 +223,27 @@ publishing has started for a no-PR binding or the recorded closed PR no
 longer matches the supplied number.
 Once publishing starts, Workplace offers discard only for a closed PR. The
 host CLI `discard-goal` remains the path for an active Goal whose publish
-started without a PR.
+started without a PR. Both that CLI path and closed-PR discard wait briefly
+for the publisher lock. Retry `goal-busy` caused by lock contention. Once
+the lock is held, a push marker left over from a failed or interrupted push
+does not prevent CLI discard, and the remote branch is not deleted. A
+closed-PR discard accepts a leftover auto-merge marker. The
+`goal.discard-authorized` event records the leftover step as `pendingMutation`.
+Pending PR creation and open or merged PRs return `goal-pr-open` without a
+closed-PR binding. Close an open PR with `close-goal-pr <goalId>`, in
+Workplace, or on GitHub before retrying. For a merged PR, let Workplace
+record completion or use `complete-goal`. For pending PR creation, wait
+for Workplace to reconcile it.
+
+On confirmation with `expectedClosedPrNumber`, a running host check returns
+`host-check-blocked` before any provider read. Otherwise the host reads the
+PR again. A failed read returns `goal-pr-state-unavailable` and fails closed
+with no override. Retry once GitHub is reachable and `gh` is authenticated.
+A reopened or merged PR goes through normal PR observation, including
+disarming auto-merge when review or an unexpected head requires it, and
+returns `goal-pr-open`. If the provider returns a different PR number or
+closed PR head, discard returns `stale-confirmation`. Workplace does not
+watch for a PR reopened on GitHub after its Goal is discarded.
 
 `problem.list` includes `goalDiscardable: true` when the stored Goal and PR
 state allow a discard. `goal.get` supplies the binding only when the Goal is
@@ -238,7 +258,8 @@ expected head differs from the current head. The host writes
 compare-and-swap, then records the resulting cancellation. If the eligibility
 recheck under the writer lock refuses the discard, the host makes a
 best-effort `goal.discard-refused` audit entry with the error code and
-operator origin.
+operator origin. For a closed-PR discard, `goal.discard-authorized` includes
+`observedPr` with the PR number, state, and head.
 
 Export uses `goal.export` with `id`, `confirm`, and `expectedHead`.
 When Goal detail is exportable and a preview is available, `goal.get`

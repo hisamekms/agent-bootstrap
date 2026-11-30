@@ -4843,7 +4843,12 @@ function confirmedAction(
       const [label, next] = publishFailures[code as PublishFailure];
       status.textContent = `${label}。 ${next}`;
     }
+    if (key.includes("publish-discard:") && code === "host-check-blocked")
+      status.textContent =
+        "ホストチェックが実行中です。完了後にもう一度お試しください。";
     if (code === "goal-pr-open") status.textContent = goalPrOpenGuidance;
+    if (code === "goal-pr-state-unavailable")
+      status.textContent = goalPrStateUnavailable;
     if (code === "goal-base-tasks-pending")
       status.textContent =
         "未完了の Task があります。先に Task を取り消してください。";
@@ -5647,6 +5652,9 @@ function goalPublishAction(
       : undefined,
   );
 }
+
+const goalPrStateUnavailable =
+  "GitHub から PR の状態を読み取れないため、取り消せません。接続と認証を確かめてから、もう一度試してください。";
 
 function goalClosedDiscardAction(
   channel: OperatorRequest,
@@ -7150,6 +7158,13 @@ export function problemActions(
                         : code === "host-check-blocked"
                           ? "先に Workplace の Task 詳細でホストチェックのブロックを解除してください。"
                           : "操作を確定できませんでした。";
+            if (receipt === "cancelled" && code === "host-check-blocked")
+              status.textContent =
+                "ホストチェックが実行中です。完了後にもう一度お試しください。";
+            if (code === "goal-pr-open")
+              status.textContent = goalPrOpenGuidance;
+            if (code === "goal-pr-state-unavailable")
+              status.textContent = goalPrStateUnavailable;
           });
       },
       danger ? "btn danger" : "btn primary",

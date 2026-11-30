@@ -97,6 +97,7 @@ import {
   commitConventionInstructions,
   type CommitConvention,
 } from "../commit-convention.ts";
+import type { GoalPublisher } from "../publish/goals.ts";
 import type { TrustedHost } from "../trusted-host.ts";
 import { isBunProfile, type ProfileName } from "../sandbox-profiles.ts";
 import {
@@ -110,6 +111,7 @@ import {
   GoalBaseIneligibleError,
   OrchestratorStoreError,
   type GoalDiscardBinding,
+  type GoalDiscardPublisherAttestation,
   type OrchestratorStore,
 } from "./store.ts";
 import {
@@ -412,6 +414,9 @@ export async function previewGoalDiscard(
   id: string,
   channel: "cli" | "operator-ui" = "cli",
   binding?: GoalDiscardBinding,
+  publisher?: Partial<
+    Pick<GoalPublisher, "withClosedPrObservation" | "withIdlePublisher">
+  >,
 ) {
   const goal = store.getGoal(id);
   if (!goal) throw new OrchestratorStoreError("not-found");
@@ -422,12 +427,27 @@ export async function previewGoalDiscard(
   const head = await readGoalBranchHead(directory, goalId).catch(() => {
     throw new OrchestratorStoreError("goal-head-unavailable");
   });
-  const pr = store.goalPublishRecord(goalId)?.pr;
+  const withPublisher =
+    (
+      discard: (attestation?: GoalDiscardPublisherAttestation) => Promise<void>,
+    ) =>
+    async () => {
+      const number = binding?.expectedClosedPrNumber;
+      if (number !== undefined) {
+        if (!publisher?.withClosedPrObservation)
+          throw new OrchestratorStoreError("goal-pr-state-unavailable");
+        return publisher.withClosedPrObservation(goalId, number, (observedPr) =>
+          discard({ locked: true, observedPr }),
+        );
+      }
+      if (binding === undefined && publisher?.withIdlePublisher)
+        return publisher.withIdlePublisher(() => discard({ locked: true }));
+      return discard();
+    };
   return {
     branch,
     head,
-    autoMergeDisarmPending: pr?.state === "open" && pr.autoMerge !== "off",
-    apply: () =>
+    apply: withPublisher((attestation) =>
       store.discardGoal(
         goalId,
         head,
@@ -440,7 +460,9 @@ export async function previewGoalDiscard(
         },
         channel,
         binding,
+        attestation,
       ),
+    ),
   };
 }
 
