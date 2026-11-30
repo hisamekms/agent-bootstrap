@@ -923,6 +923,9 @@ confirmation is stale. Both `goal.discard-authorized` and `goal.status` carry
 After confirmation, the orchestrator records a durable
 `goal.discard-authorized` event, rechecks eligibility, and deletes the private
 branch only at the confirmed head, or verifies its absence.
+If the eligibility recheck under the writer lock refuses the discard, the
+orchestrator makes a best-effort `goal.discard-refused` audit entry with
+the error code and operator origin.
 Any branch already exported to the target repository
 remains in place, and discard does not merge its commits into `main`.
 The orchestrator cancels the Goal and its registered Tasks and

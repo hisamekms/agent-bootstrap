@@ -197,12 +197,12 @@ changed state still fails with `confirmation-mismatch` or a stale error,
 and Workplace asks the operator to preview again. The CLI keeps its typed
 TTY confirmations.
 
-| Method                    | Example params                                     | Success result                                                    |
-| ------------------------- | -------------------------------------------------- | ----------------------------------------------------------------- |
-| `goal.retryDecomposition` | `{"id":"g12"}`                                     | `{"id":"<uuid>"}`                                                 |
-| `task.retry`              | `{"id":"g12-3","expectedRetries":1}`               | `{"id":"<uuid>","ref":"G12-3","status":"registered","retries":2}` |
-| `goal.discard`            | `{"id":"g12","confirm":"G12","expectedHead":null}` | `{"id":"<uuid>","ref":"G12","status":"cancelled"}`                |
-| `concierge.draft`         | `{"text":"Review the failed check"}`               | `{"characters":23}`                                               |
+| Method                    | Example params                                                      | Success result                                                    |
+| ------------------------- | ------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| `goal.retryDecomposition` | `{"id":"g12"}`                                                      | `{"id":"<uuid>"}`                                                 |
+| `task.retry`              | `{"id":"g12-3","expectedRetries":1}`                                | `{"id":"<uuid>","ref":"G12-3","status":"registered","retries":2}` |
+| `goal.discard`            | `{"id":"g12","confirm":"G12","expectedHead":null,"withoutPr":true}` | `{"id":"<uuid>","ref":"G12","status":"cancelled"}`                |
+| `concierge.draft`         | `{"text":"Review the failed check"}`                                | `{"characters":23}`                                               |
 
 Decomposition retry requires an active Goal whose `decomposition.retryable`
 is true. It resets the decomposition intent for the scheduler and requests
@@ -214,17 +214,31 @@ the retry count provided by the current Problem or Task detail. It records
 the budget window in the same transaction. A changed count returns
 `task-retry-changed`.
 
-Discard requires the exact uppercase Goal ref and the `head` from
-`goal.get` when the operator previewed the action. The `head` is the
-current private branch commit, or `null` if the branch is absent.
+Workplace discard requires the exact uppercase Goal ref, the `head`, and
+the `discardBinding` from `goal.get` when the operator previewed the action.
+Send the binding as one top-level parameter, either `withoutPr: true` or
+`expectedClosedPrNumber` with a positive integer. Missing or conflicting
+bindings return `invalid-params`. The host returns `stale-confirmation` if
+publishing has started for a no-PR binding or the recorded closed PR no
+longer matches the supplied number.
+Once publishing starts, Workplace offers discard only for a closed PR. The
+host CLI `discard-goal` remains the path for an active Goal whose publish
+started without a PR.
+
+`problem.list` includes `goalDiscardable: true` when the stored Goal and PR
+state allow a discard. `goal.get` supplies the binding only when the Goal is
+eligible and its head is readable. The `head` is the current private branch
+commit, or `null` if the branch is absent.
 `goal.get` sets `headAvailable: true` in both cases. If the private repository
 or ref cannot be read, Goal detail is still returned with `head: null` and
-`headAvailable: false`. Discard refuses with `goal-head-unavailable` when
-it cannot read the head. It applies the CLI eligibility checks and returns
-`goal-busy` for a busy Goal or `stale-base` when the expected head differs
-from the current head. The
-host writes `goal.discard-authorized` before deleting the branch with a
-Git compare-and-swap, then records the resulting cancellation.
+`headAvailable: false`. Discard returns `goal-head-unavailable` when it
+cannot read the head, `goal-busy` for a busy Goal, or `stale-base` when the
+expected head differs from the current head. The host writes
+`goal.discard-authorized` before deleting the branch with a Git
+compare-and-swap, then records the resulting cancellation. If the eligibility
+recheck under the writer lock refuses the discard, the host makes a
+best-effort `goal.discard-refused` audit entry with the error code and
+operator origin.
 
 Export uses `goal.export` with `id`, `confirm`, and `expectedHead`.
 When Goal detail is exportable and a preview is available, `goal.get`

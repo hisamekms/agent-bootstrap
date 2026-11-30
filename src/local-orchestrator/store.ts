@@ -6798,8 +6798,11 @@ ${result.tail}`,
   ): void {
     const { expectedClosedPrNumber, withoutPr } = binding ?? {};
     if (
-      withoutPr !== undefined &&
-      (withoutPr !== true || expectedClosedPrNumber !== undefined)
+      (channel === "operator-ui" &&
+        withoutPr === undefined &&
+        expectedClosedPrNumber === undefined) ||
+      (withoutPr !== undefined &&
+        (withoutPr !== true || expectedClosedPrNumber !== undefined))
     )
       throw new OrchestratorStoreError("invalid-params");
     if (expectedClosedPrNumber !== undefined) {
@@ -6872,49 +6875,73 @@ ${result.tail}`,
       });
       return id;
     });
-    await this.#changeGoalBranch(
-      (at) => {
-        this.#eligibleGoalDiscard(id, binding, channel);
-        const execution = this.goalDecomposition(id);
-        if (execution?.status !== "queued" || !execution.executionId) return;
-        const executionId = execution.executionId;
+    let recheckFailed = false;
+    try {
+      await this.#changeGoalBranch(
+        (at) => {
+          try {
+            this.#eligibleGoalDiscard(id, binding, channel);
+          } catch (error) {
+            recheckFailed = true;
+            throw error;
+          }
+          const execution = this.goalDecomposition(id);
+          if (execution?.status !== "queued" || !execution.executionId) return;
+          const executionId = execution.executionId;
+          try {
+            this.#run(
+              "UPDATE executions SET status = 'cancelled', finished_at = ? WHERE id = ?",
+              at,
+              executionId,
+            );
+            this.#event(
+              at,
+              "execution.finished",
+              "execution",
+              executionId,
+              { status: "cancelled" },
+              { executionId },
+            );
+          } catch {
+            throw new OrchestratorStoreError("write-failed");
+          }
+        },
+        () => deleteRef(head),
+        (at) => {
+          this.#run("UPDATE goals SET status = 'cancelled' WHERE id = ?", id);
+          const registered = this.#db
+            .query<{ id: string }>(
+              "SELECT id FROM tasks WHERE goal_id = ? AND status = 'registered' ORDER BY rowid",
+            )
+            .all(id);
+          for (const task of registered)
+            this.#setTaskStatus(task.id, "cancelled", null, at);
+          this.#event(at, "goal.status", "goal", id, {
+            status: "cancelled",
+            discardedHead: head,
+            origin,
+            ...(withoutPr && { withoutPr }),
+          });
+        },
+        "goal-discard-record-failed",
+      );
+    } catch (error) {
+      if (recheckFailed && error instanceof OrchestratorStoreError) {
         try {
-          this.#run(
-            "UPDATE executions SET status = 'cancelled', finished_at = ? WHERE id = ?",
-            at,
-            executionId,
-          );
-          this.#event(
-            at,
-            "execution.finished",
-            "execution",
-            executionId,
-            { status: "cancelled" },
-            { executionId },
+          this.#write((at) =>
+            this.#event(at, "goal.discard-refused", "goal", id, {
+              code: error.code,
+              origin,
+            }),
           );
         } catch {
-          throw new OrchestratorStoreError("write-failed");
+          // Preserve the eligibility error if the refusal cannot be recorded.
+          // A failed audit write still quarantines the store (#writeFailed),
+          // like every other audit write, so later writes fail closed.
         }
-      },
-      () => deleteRef(head),
-      (at) => {
-        this.#run("UPDATE goals SET status = 'cancelled' WHERE id = ?", id);
-        const registered = this.#db
-          .query<{ id: string }>(
-            "SELECT id FROM tasks WHERE goal_id = ? AND status = 'registered' ORDER BY rowid",
-          )
-          .all(id);
-        for (const task of registered)
-          this.#setTaskStatus(task.id, "cancelled", null, at);
-        this.#event(at, "goal.status", "goal", id, {
-          status: "cancelled",
-          discardedHead: head,
-          origin,
-          ...(withoutPr && { withoutPr }),
-        });
-      },
-      "goal-discard-record-failed",
-    );
+      }
+      throw error;
+    }
   }
 
   async #changeGoalBranch(

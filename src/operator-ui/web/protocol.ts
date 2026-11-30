@@ -27,6 +27,7 @@ import type {
   TaskSupersedePreview,
 } from "../../local-orchestrator/operator-api.ts";
 import type {
+  GoalDiscardBinding,
   OrchestratorStore,
   TaskSupersedeSource,
 } from "../../local-orchestrator/store.ts";
@@ -354,9 +355,7 @@ export interface Methods extends GoalPublishMethods {
       id: string;
       confirm: string;
       expectedHead: string | null;
-      expectedClosedPrNumber?: number;
-      withoutPr?: true;
-    };
+    } & GoalDiscardBinding;
     result: { id: string; ref: string; status: "cancelled" };
   };
   "goal.export": {
