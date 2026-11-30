@@ -733,10 +733,8 @@ human answer in Workplace or in the CLI on a TTY. Use Workplace when the
 proposal includes paths configured for human review. A combined host check
 leaves an out-of-scope integration proposal pending for a separate answer.
 The host refuses to integrate out-of-scope proposals approved by an agent or a
-delegated human before this version, so the Task stays in
-`awaiting-integration`. The existing approval cannot be replaced, and
-`discard-goal` is blocked while a Task is awaiting integration. To continue
-the work, register a new Goal and plan its Tasks again.
+delegated human before this version. It rejects the approved integration and
+marks the Task failed, so the operator can retry, supersede, or withdraw it.
 
 Use **この Task を取り下げる** when the Task is no longer needed. The
 preview lists dependent Tasks and pending Task proposals. Resolve them before

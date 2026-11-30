@@ -1128,17 +1128,13 @@ test("older out-of-scope integrations cannot run with a recorded agent or delega
     assert.throws(() => store.approvedIntegration(proposal.id), {
       code: "approval-forbidden",
     });
-    await assert.rejects(
-      integrateApprovedProposal(store, state.root, proposal.id, true, () => {
-        assert.fail("Refused approval reached integration");
-      }),
-      { code: "approval-forbidden" },
-    );
-    assert.equal(store.getTask(outsideTask)?.status, "awaiting-integration");
-    assert.throws(() => store.assertGoalDiscardable(id), { code: "goal-busy" });
   }
-  update.run("human", canonicalJson(human), "human", proposal.id);
-  finishIntegration(store, proposal);
+  // The refused approval is rejected, so the Task fails and the operator can
+  // retry, supersede or withdraw it instead of leaving it stuck.
+  await integrateApprovedProposal(store, state.root, proposal.id, true, () => {
+    assert.fail("Refused approval reached integration");
+  });
+  assert.equal(store.getTask(outsideTask)?.status, "failed");
 });
 
 test("specific integration invariants precede scope while scope still forbids delegation", () => {
