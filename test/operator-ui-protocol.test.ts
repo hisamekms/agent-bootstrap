@@ -891,6 +891,33 @@ test("Only Task detail carries model draft text and failed problem rows carry it
     assert.equal(validTaskChanges("problem.list", [invalid]), false);
 });
 
+test("proposal path validators accept the escaped form of U+3164", () => {
+  const preview = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const id = "proposal-import-integration";
+  const list = preview["proposal.files"]({ id });
+  const file = list.files[0]!;
+  const params = { id, path: String(file.path) };
+  const diff = preview["proposal.fileDiff"](params);
+  const content = preview["proposal.fileContent"](params);
+  for (const [path, accepted] of [
+    ["src/path\\u3164", true],
+    ["src/path\u3164", false],
+  ] as const) {
+    assert.equal(
+      isProposalFiles({
+        ...list,
+        files: [{ ...file, path, ...(accepted && { escapedPath: true }) }],
+      }),
+      accepted,
+    );
+    assert.equal(isProposalFileDiff({ ...diff, path }), accepted);
+    assert.equal(isProposalFileContent({ ...content, path }), accepted);
+  }
+});
+
 test("proposal file validators accept escaped previews, binary patches, and withholding flags", () => {
   const preview = createPreviewMethods(
     () => {},

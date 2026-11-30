@@ -78,7 +78,7 @@ function commitRange({
 function modeChips(file: Pick<FileEntry, "oldMode" | "newMode">) {
   const { oldMode, newMode } = file;
   if (oldMode === "000000" && newMode === "100755")
-    return [textElement("span", "実行可能", "chip")];
+    return [textElement("span", "実行可能", "chip caution")];
   if (oldMode !== "000000" && newMode !== "000000" && oldMode !== newMode)
     return [
       textElement("span", `モード ${oldMode} → ${newMode}`, "chip caution"),
@@ -121,6 +121,7 @@ function fileRow(file: FileEntry, select: () => void) {
         ? [textElement("span", "要確認", "chip caution")]
         : []),
       ...modeChips(file),
+      ...escapedPathChips(file),
       ...(file.symlink
         ? [textElement("span", "シンボリックリンク", "chip")]
         : []),
@@ -139,6 +140,12 @@ function fileRow(file: FileEntry, select: () => void) {
     ),
   );
   return row;
+}
+
+function escapedPathChips(file: FileEntry) {
+  return file.escapedPath
+    ? [textElement("span", "制御文字を表記", "chip")]
+    : [];
 }
 
 function parseHunks(patch: string) {
@@ -311,6 +318,9 @@ function unifiedDiff(
     void context.probe().then((result) => {
       if (
         typeof result?.content === "string" &&
+        !result.masked &&
+        !result.truncated &&
+        !result.tooLarge &&
         contentLines(result.content).length >= current
       )
         grid.append(
@@ -406,7 +416,7 @@ function renderFile(
   context: NonNullable<Parameters<typeof unifiedDiff>[1]>,
 ) {
   const isDiff = "patch" in result;
-  const chips = modeChips(result);
+  const chips = [...modeChips(result), ...escapedPathChips(entry)];
   const metadata = chips.length
     ? [group("div", "diff-viewer-file-meta", ...chips)]
     : [];
@@ -530,11 +540,17 @@ export function diffViewer(
     }
   }
 
-  function announceError(error: unknown) {
-    status.textContent =
+  function announceError(
+    error: unknown,
+    result?: ProposalFileDiff | ProposalFileContent,
+  ) {
+    const message =
       error instanceof Error && error.message === mismatch
         ? mismatch
         : errorMessage(error);
+    status.textContent = [message, ...(result ? fileNotices(result) : [])].join(
+      "\n",
+    );
   }
 
   async function show(view: FileView) {
@@ -588,7 +604,7 @@ export function diffViewer(
             ].join("\n");
             return content;
           } catch (error) {
-            if (version === generation) announceError(error);
+            if (version === generation) announceError(error, result);
             return undefined;
           } finally {
             updateBusy(-1);
@@ -639,8 +655,8 @@ export function diffViewer(
           selected = { entry, path, row };
           row.setAttribute("aria-pressed", "true");
           void show("proposal.fileDiff");
-          if (globalThis.matchMedia?.("(width < 720px)").matches)
-            body.scrollIntoView?.({ block: "nearest" });
+          if (globalThis.matchMedia?.("(max-width: 719.98px)").matches)
+            tabs.scrollIntoView?.({ block: "nearest" });
         });
         list.append(row);
       }

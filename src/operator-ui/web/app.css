@@ -2241,7 +2241,7 @@ code.diff-viewer-path,
   outline: 2px solid var(--action);
   outline-offset: -2px;
 }
-@media (width < 720px) {
+@media (max-width: 719.98px) {
   .diff-viewer-layout {
     grid-template-columns: minmax(0, 1fr);
   }

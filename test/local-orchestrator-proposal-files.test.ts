@@ -776,6 +776,40 @@ test("control paths use exactly their screened escaped selectors", async () => {
   }
 });
 
+test("default-ignorable paths require their exact escaped selectors", async () => {
+  using state = orchestratorFixture("lo-files-ignorable-path-");
+  const path = "src/a\u3164b";
+  const escaped = "src/a\\u3164b";
+  const fixture = await proposalFixture(state, {}, { [path]: "visible\n" });
+  const list = await fixture.files();
+  assert.ok(isProposalFiles(list));
+  assert.deepEqual(
+    list.files.map(({ path, escapedPath }) => [path, escapedPath]),
+    [[escaped, true]],
+  );
+  const diff = await fixture.diff(escaped);
+  const content = await fixture.content(escaped);
+  assert.ok(isProposalFileDiff(diff) && isProposalFileContent(content));
+  assert.equal(diff.path, escaped);
+  assert.equal(content.path, escaped);
+  assert.equal(await fixture.diff(path), null);
+  assert.equal(await fixture.content(path), null);
+  const scan = async (...sources: readonly (string | Uint8Array)[]) => {
+    if (sources.some((source) => source === escaped))
+      throw new Error("escaped path blocked");
+  };
+  const screened = await proposalFiles(
+    state.store,
+    state.root,
+    fixture.id,
+    scan,
+  );
+  assert.partialDeepStrictEqual(screened?.files[0], {
+    path: { withheld: true },
+    withheld: true,
+  });
+});
+
 test("CRLF, invalid UTF-8, and ignorable code points are reported or escaped", async () => {
   using state = orchestratorFixture("lo-files-text-fidelity-");
   const path = "src/a";
@@ -828,6 +862,52 @@ test("CRLF, invalid UTF-8, and ignorable code points are reported or escaped", a
   assert.partialDeepStrictEqual(targetContent, {
     content: "a�",
     invalidUtf8: true,
+  });
+});
+
+test("mixed endings and CRLF to LF conversions preserve visible CRs", async () => {
+  using state = orchestratorFixture("lo-files-mixed-crlf-");
+  const mixed = "src/mixed";
+  const converted = "src/converted";
+  const unfinished = "src/unfinished";
+  const fixture = await proposalFixture(
+    state,
+    { [converted]: "same\r\n" },
+    {
+      [mixed]: "first\r\n\r\nlast\n",
+      [converted]: "same\n",
+      [unfinished]: "first\r\nlast\r",
+    },
+  );
+  assert.equal(
+    (await fixture.diff(mixed))?.patch,
+    "@@ -0,0 +1,3 @@\n+first\\u000d\n+\\u000d\n+last\n",
+  );
+  assert.equal(
+    (await fixture.content(mixed))?.content,
+    "first\\u000d\n\\u000d\nlast\n",
+  );
+  assert.equal(
+    (await fixture.diff(converted))?.patch,
+    "@@ -1 +1 @@\n-same\\u000d\n+same\n",
+  );
+  assert.match(
+    String((await fixture.diff(unfinished))?.patch),
+    /\+first\\u000d\n\+last\\u000d\n/,
+  );
+  for (const result of [
+    await fixture.diff(mixed),
+    await fixture.content(mixed),
+    await fixture.diff(converted),
+    await fixture.content(converted),
+    await fixture.diff(unfinished),
+  ]) {
+    assert.ok(result);
+    assert.equal(result.crlf, undefined);
+  }
+  assert.partialDeepStrictEqual(await fixture.content(unfinished), {
+    content: "first\nlast\\u000d",
+    crlf: true,
   });
 });
 
@@ -916,6 +996,37 @@ test("a pinned patch missing the changed blob index fails closed", async (t) => 
   });
 });
 
+for (const [name, alter] of [
+  ["length", (diff: string) => diff + "\n"],
+  ["hunk text", (diff: string) => diff.replace("+new\n", "+bad\n")],
+] as const) {
+  test(`a mismatch in decoded diff ${name} fails closed`, async (t) => {
+    using state = orchestratorFixture("lo-files-decoded-offset-");
+    const fixture = await proposalFixture(
+      state,
+      { "src/a": "old\n" },
+      { "src/a": "new\n" },
+    );
+    const decode = TextDecoder.prototype.decode;
+    t.mock.method(
+      TextDecoder.prototype,
+      "decode",
+      function (this: TextDecoder, ...args: Parameters<TextDecoder["decode"]>) {
+        const text = decode.apply(this, args);
+        return text.startsWith("diff --git a/src/a ") ? alter(text) : text;
+      },
+    );
+    for (const read of [
+      fixture.files,
+      () => fixture.diff("src/a"),
+      () => fixture.content("src/a"),
+    ])
+      await assert.rejects(read(), {
+        message: "Pinned diff metadata mismatch",
+      });
+  });
+}
+
 test("the file list stays within the serialized 640 KiB budget", async () => {
   using state = orchestratorFixture("lo-files-list-budget-");
   const after = Object.fromEntries(
@@ -983,5 +1094,25 @@ test("a credential in one file masks that file and leaves other files readable",
   });
   assert.partialDeepStrictEqual(await fixture.content("src/b"), {
     content: "plain\n",
+  });
+});
+
+test("a localized removal is masked in the patch and releases clean candidate content", async () => {
+  using state = orchestratorFixture("lo-files-removed-credential-");
+  const token = "sk-ant-" + "a".repeat(32);
+  const path = "src/a";
+  const fixture = await proposalFixture(
+    state,
+    { [path]: `${token}\nplain\n` },
+    { [path]: "plain\n" },
+  );
+  const diff = await fixture.diff(path);
+  assert.partialDeepStrictEqual(diff, {
+    patch: "@@ -1,2 +1 @@\n-［伏せ字］\n plain\n",
+    masked: true,
+  });
+  assert.partialDeepStrictEqual(await fixture.content(path), {
+    content: "plain\n",
+    masked: false,
   });
 });

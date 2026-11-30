@@ -589,12 +589,94 @@ test("failed reads show the error code and can be retried", async (t) => {
   assert.match(result.textContent, /loaded/);
 });
 
-test("stacked file selection scrolls the result and labels symlinks", async (t) => {
+test("failed context reads retain the diff's truncation notice", async (t) => {
+  const { viewer } = setup(t, (method) => {
+    if (method === "proposal.files") return files;
+    if (method === "proposal.fileContent") throw new Error("disconnected");
+    return {
+      ...patch,
+      status: "modified",
+      patch: "@@ -3 +3 @@\n-old\n+new\n",
+      truncated: true,
+    };
+  });
+  viewer.openViewer();
+  await settle();
+  viewer.byClass("diff-viewer-file")[0]!.click();
+  await settle();
+  viewer.button("2 行を表示").click();
+  await settle();
+  const status = viewer.byClass("diff-viewer-status")[0]!;
+  assert.match(status.textContent, /読み込めませんでした\ndisconnected/);
+  assert.match(status.textContent, /表示を省略しました。/);
+});
+
+for (const [label, probe] of [
+  ["masked", { content: "［伏せ字］\nsecond\nthird\n", masked: true }],
+  ["truncated", { content: "first\nsecond\nthird\n", truncated: true }],
+  ["withheld", { content: { withheld: true } }],
+  [
+    "too large",
+    { content: { withheld: true }, tooLarge: true, size: 9 * 1024 * 1024 },
+  ],
+] as const) {
+  test(`the trailing gap stays hidden when probed content is ${label}`, async (t) => {
+    const { viewer, calls } = setup(t, (method) => {
+      if (method === "proposal.files") return files;
+      if (method === "proposal.fileContent")
+        return { ...content, status: "modified", truncated: false, ...probe };
+      return {
+        ...patch,
+        status: "modified",
+        patch: "@@ -1 +1 @@\n-old\n+first\n",
+      };
+    });
+    viewer.openViewer();
+    await settle();
+    viewer.byClass("diff-viewer-file")[0]!.click();
+    await settle();
+    assert.ok(calls.some(([method]) => method === "proposal.fileContent"));
+    assert.doesNotMatch(viewer.textContent, /残りを表示/);
+  });
+}
+
+test("escaped paths and executable additions are marked in the row and both views", async (t) => {
+  const path = "src/main\\u3164.ts";
+  const { viewer } = setup(t, (method) => {
+    if (method === "proposal.files")
+      return { ...files, files: [{ ...markedFile, path, escapedPath: true }] };
+    if (method === "proposal.fileContent") return { ...content, path };
+    return { ...patch, path, patch: "@@ -0,0 +1 @@\n+first\n" };
+  });
+  viewer.openViewer();
+  await settle();
+  const row = viewer.byClass("diff-viewer-file")[0]!;
+  const detail = viewer.byClass("diff-viewer-result")[0]!;
+  function assertChips(element: TestElement) {
+    const chips = element.byClass("chip");
+    assert.ok(chips.some((chip) => chip.textContent === "制御文字を表記"));
+    assert.ok(
+      chips.some(
+        (chip) =>
+          chip.textContent === "実行可能" && chip.className === "chip caution",
+      ),
+    );
+  }
+  assertChips(row);
+  row.click();
+  await settle();
+  assertChips(detail);
+  viewer.button("ファイル全体").click();
+  await settle();
+  assertChips(detail);
+});
+
+test("stacked file selection scrolls the tabs and labels symlinks", async (t) => {
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, "matchMedia");
   Object.defineProperty(globalThis, "matchMedia", {
     configurable: true,
     value: (media: string) => {
-      assert.equal(media, "(width < 720px)");
+      assert.equal(media, "(max-width: 719.98px)");
       return { matches: true };
     },
   });
@@ -614,9 +696,9 @@ test("stacked file selection scrolls the result and labels symlinks", async (t) 
           newTarget: "target",
         },
   );
-  const body = viewer.byClass("diff-viewer-result")[0]!;
+  const tabs = viewer.byClass("diff-viewer-tabs")[0]!;
   const scrolls: ScrollIntoViewOptions[] = [];
-  Object.assign(body, {
+  Object.assign(tabs, {
     scrollIntoView: (options: ScrollIntoViewOptions) => scrolls.push(options),
   });
   viewer.openViewer();
@@ -644,5 +726,9 @@ test("diff styles isolate source direction and size both line-number layouts", a
   assert.match(
     css,
     /\.diff-viewer-full\s*\{[^}]*grid-template-columns: 6ch 1fr;/,
+  );
+  assert.match(
+    css,
+    /@media \(max-width: 719\.98px\)\s*\{\s*\.diff-viewer-layout\s*\{/,
   );
 });

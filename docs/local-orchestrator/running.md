@@ -216,7 +216,8 @@ with changed lines highlighted. The viewer flags mode changes, executable
 additions, symlinks, and CRLF line endings. For binary files, it shows byte
 sizes and the pinned diff rendered as text. The viewer reports omitted files
 and truncated, masked, or withheld content. Approval covers the entire pinned
-change, including files the UI cannot display. When prompted, use
+change, including files the UI cannot display. Review truncated or unviewable
+content on GitHub if a matching pull request is available, or run
 `git diff <base> <candidate>` with the commits shown in the viewer header.
 
 Approving a Goal automatically schedules the Planner to decompose it into

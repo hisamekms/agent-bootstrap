@@ -99,8 +99,6 @@ type PinnedFile = GitDiffFile & {
   renamedTo?: string;
 };
 type Check = ReturnType<typeof proposalCredentialCheck>;
-type DiffScreen = { clean: boolean; localizable: boolean };
-const cleanDiff: DiffScreen = { clean: true, localizable: true };
 
 function diffMismatch(): never {
   throw new Error("Pinned diff metadata mismatch");
@@ -154,7 +152,11 @@ function decodeText(bytes: Uint8Array) {
   }
 }
 
-function bindSections(diff: Buffer, entries: GitDiffFile[]): PinnedFile[] {
+function bindSections(
+  diff: Buffer,
+  wholeText: string,
+  entries: GitDiffFile[],
+): PinnedFile[] {
   const sectionStart = "diff --git ";
   const sections: Buffer[] = [];
   for (let start = 0; start < diff.length;) {
@@ -164,7 +166,7 @@ function bindSections(diff: Buffer, entries: GitDiffFile[]): PinnedFile[] {
   }
   if (sections.length !== entries.length) diffMismatch();
   let offset = 0;
-  return entries.map((entry, i) => {
+  const files = entries.map((entry, i) => {
     const section = sections[i]!;
     const hunkStart = section.indexOf("\n@@ ");
     const header = section
@@ -195,6 +197,7 @@ function bindSections(diff: Buffer, entries: GitDiffFile[]): PinnedFile[] {
     const sectionOffset = offset;
     const hunkOffset = offset + header.length + Number(hunkStart >= 0);
     offset = hunkOffset + decoded.text.length;
+    if (wholeText.slice(hunkOffset, offset) !== decoded.text) diffMismatch();
     return {
       sectionOffset,
       hunkOffset,
@@ -205,6 +208,8 @@ function bindSections(diff: Buffer, entries: GitDiffFile[]): PinnedFile[] {
       patchBytes: section.length,
     };
   });
+  if (offset !== wholeText.length) diffMismatch();
+  return files;
 }
 
 function pairRenames(files: PinnedFile[]) {
@@ -242,9 +247,11 @@ async function loadProposal(
     return null;
   const { branch, base, candidate, digest: diffDigest } = proposal.content;
   const git = localGit(directory, branch);
-  const diff = await pinnedDiff(git, proposal.content);
+  const diff = Buffer.from(await pinnedDiff(git, proposal.content));
+  const { text: wholeText } = decodeText(diff);
   const files = bindSections(
-    Buffer.from(diff),
+    diff,
+    wholeText,
     await git.diffFiles(base, candidate),
   );
   pairRenames(files);
@@ -260,7 +267,7 @@ async function loadProposal(
     git,
     files,
     binding,
-    diff,
+    wholeText,
     check: proposalCredentialCheck(
       scan ?? builtInCredentialScanner,
       binding.digest,
@@ -298,7 +305,9 @@ function blobOids(file: PinnedFile) {
 
 async function safePaths(check: Check, files: readonly PinnedFile[]) {
   const paths = files.map(({ path }) => path);
-  const escaped = paths.map(escapeTerminalControls);
+  const escaped = paths.map((path) =>
+    escapeTerminalControls(escapeIgnorableCodePoints(path)),
+  );
   const counts = new Map<string, number>();
   for (const path of escaped) counts.set(path, (counts.get(path) ?? 0) + 1);
   const results = await check(paths.map((path) => [path]));
@@ -429,38 +438,38 @@ async function selectFile(read: Loaded | null, path: string) {
   const paths = await safePaths(read.check, read.files);
   const file = read.files.find((entry) => paths.get(entry.path) === path);
   if (!file) return null;
-  const screening = await screenDiff(read.check, read.diff, file);
-  return { ...read, file, paths, screening };
+  const localizable = await screenDiff(read.check, read.wholeText, file);
+  return { ...read, file, paths, localizable };
 }
 
 async function screenDiff(
   check: Check,
-  diff: Uint8Array,
+  wholeText: string,
   file: PinnedFile,
-): Promise<DiffScreen> {
-  const [whole] = await check([[decodeText(diff).text]]);
-  if (credentialScanClean(whole!)) return cleanDiff;
+): Promise<boolean> {
+  const [whole] = await check([[wholeText]]);
+  if (credentialScanClean(whole!)) return true;
   const matches = whole?.[0];
-  if (!matches) return { clean: false, localizable: false };
+  if (!matches) return false;
   const end = file.hunkOffset + file.hunks.length;
   const relevant = matches.filter(
     ({ span: [from, to] }) => from < end && to > file.sectionOffset,
   );
   // A match wholly inside another file's section is not released here.
-  if (!relevant.length) return cleanDiff;
+  if (!relevant.length) return true;
   const [local] = await check([[file.hunks]]);
   const spans = local?.[0];
   // A local match must cover each global match touching this section before
   // independently masked text is released.
-  const localizable =
+  return (
     !!spans &&
     relevant.every(({ span: [from, to] }) =>
       spans.some(
         ({ span: [start, end] }) =>
           start + file.hunkOffset <= from && to <= end + file.hunkOffset,
       ),
-    );
-  return { clean: false, localizable };
+    )
+  );
 }
 
 function filePath(value: unknown) {
@@ -486,12 +495,12 @@ async function screenText(
   check: Check,
   raw: string,
   patch: boolean,
-  screening: DiffScreen,
+  localizable: boolean,
 ) {
   const [result] = await check([[raw]]);
   if (credentialScanClean(result!))
-    return { value: screening.clean ? raw : withheldField, masked: false };
-  if (!screening.localizable) return { value: withheldField, masked: false };
+    return { value: localizable ? raw : withheldField, masked: false };
+  if (!localizable) return { value: withheldField, masked: false };
   const matches = result?.[0];
   const masked =
     matches &&
@@ -506,17 +515,37 @@ async function screenText(
   };
 }
 
+function escapeIgnorableCodePoints(text: string) {
+  return text.replace(/\p{Default_Ignorable_Code_Point}/gu, (character) =>
+    character
+      .split("")
+      .map((unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`)
+      .join(""),
+  );
+}
+
 function escapeLine(line: string) {
-  return line
-    .replace(/\p{Default_Ignorable_Code_Point}/gu, (character) =>
-      character
-        .split("")
-        .map((unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`)
-        .join(""),
-    )
+  return escapeIgnorableCodePoints(line)
     .split("\t")
     .map(escapeTerminalControls)
     .join("\t");
+}
+
+const linePattern = /[^\n]*\n|[^\n]+$/g;
+const patchLine = /^[+ -]/;
+
+function usesCrlf(raw: string, patch: boolean) {
+  if (!patch) return !/(?<!\r)\n/.test(raw);
+  for (const { 0: line, index } of raw.matchAll(linePattern)) {
+    // Git adds a synthetic LF before this marker.
+    if (
+      patchLine.test(line) &&
+      (!line.endsWith("\r\n") ||
+        raw.startsWith("\\ No newline at end of file", index + line.length))
+    )
+      return false;
+  }
+  return true;
 }
 
 async function displayText(
@@ -524,31 +553,28 @@ async function displayText(
   raw: string,
   byteLimit: number,
   jsonLimit: number,
-  patch = false,
-  screening = cleanDiff,
+  patch: boolean,
+  localizable: boolean,
 ) {
-  const noNewline = "\\ No newline at end of file";
-  const crlf = patch
-    ? /\r\n(?!\\ No newline at end of file(?:\n|$))/.test(raw)
-    : raw.includes("\r\n");
-  const { value, masked } = await screenText(check, raw, patch, screening);
+  const { value, masked } = await screenText(check, raw, patch, localizable);
   if (typeof value !== "string")
-    return { text: value, masked, truncated: false, crlf };
+    return { text: value, masked, truncated: false, crlf: false };
   let bytes = 0;
   let jsonBytes = 0;
   const lines: string[] = [];
   let truncated = false;
-  const linePattern = /[^\n]*\n|[^\n]+$/g;
-  // Masks preserve line breaks, but may obscure Git's no-newline marker.
+  let crlf = false;
+  const uniformCrlf = usesCrlf(raw, patch);
+  // Masks preserve line breaks, but may obscure a patch line's prefix.
   const originalLines = patch && masked ? raw.matchAll(linePattern) : undefined;
   for (const line of value.matchAll(linePattern)) {
     const source = line[0];
     const original = originalLines?.next().value ?? line;
     const hasNewline = source.endsWith("\n");
     const stripCr =
+      uniformCrlf &&
       source.endsWith("\r\n") &&
-      (!patch ||
-        !raw.startsWith(noNewline, original.index + original[0].length));
+      (!patch || patchLine.test(original[0]));
     const lineText = source.slice(
       0,
       hasNewline ? (stripCr ? -2 : -1) : undefined,
@@ -561,14 +587,16 @@ async function displayText(
       break;
     }
     lines.push(escaped);
+    crlf ||= stripCr;
   }
   const text = lines.join("");
   const [result] = await check([[text]]);
+  const clean = credentialScanClean(result!);
   return {
-    text: credentialScanClean(result!) ? text : withheldField,
+    text: clean ? text : withheldField,
     masked,
     truncated,
-    crlf,
+    crlf: clean && crlf,
   };
 }
 
@@ -585,7 +613,7 @@ export async function proposalFileDiff(
     path,
   );
   if (!read) return null;
-  const { file, git, check, binding, paths, screening } = read;
+  const { file, git, check, binding, paths, localizable } = read;
   const sizes = await git.blobSizes(file.added === null ? blobOids(file) : []);
   const result: ProposalFileDiff = {
     ...binding,
@@ -613,7 +641,7 @@ export async function proposalFileDiff(
       24 * KiB,
       48 * KiB,
       false,
-      screening,
+      localizable,
     );
     if (decoded.invalidUtf8) result.invalidUtf8 = true;
     if (target.crlf) result.crlf = true;
@@ -627,7 +655,7 @@ export async function proposalFileDiff(
     patchLimit,
     budget,
     true,
-    screening,
+    localizable,
   );
   result.patch = patch.text;
   result.truncated = patch.truncated || file.hunkBytes > patchLimit;
@@ -675,7 +703,7 @@ export async function proposalFileContent(
     path,
   );
   if (!read) return null;
-  const { file, git, check, binding, screening } = read;
+  const { file, git, check, binding, localizable } = read;
   const result: ProposalFileContent = {
     ...binding,
     ...fileMetadata(file),
@@ -708,7 +736,7 @@ export async function proposalFileContent(
         contentLimit,
         budget,
         false,
-        screening,
+        localizable,
       );
       result.content = view.text;
       result.truncated = view.truncated;

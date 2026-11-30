@@ -493,6 +493,7 @@ function validProposalPath(value: unknown): value is string {
     plainText(value) &&
     value.length > 0 &&
     value.isWellFormed() &&
+    !/\p{Default_Ignorable_Code_Point}/u.test(value) &&
     new TextEncoder().encode(value).length <= 4096
   );
 }
