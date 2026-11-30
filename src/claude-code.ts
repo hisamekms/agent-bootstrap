@@ -2,6 +2,7 @@ import {
   CLAUDE_ENVIRONMENT_SETUP,
   isSafeCredentialVariable,
   permitsProviderHeader,
+  workerScopeRequestInstruction,
   type SandboxCommand,
   type SandboxProvider,
   type SandboxTool,
@@ -256,6 +257,7 @@ export interface ClaudeCodeTask {
   /** Preserve the delivered environment's tool paths after clearing env. */
   readonly environment?: boolean;
   readonly commitMessageRequired?: true;
+  readonly scopeRequest?: true;
   /** Override for local fixtures, e.g. `https://host.microsandbox.internal:8443`. */
   readonly baseUrl?: string;
   /** Opt-in Bash for the Worker only. Pre-approved through `--allowedTools`. */
@@ -510,7 +512,10 @@ fi`;
 const secretCommitMessageSetup = "chown agent:agent /tmp/agent-bootstrap";
 const commitMessageDirectorySetup = "mkdir -p /tmp/agent-bootstrap";
 
-export function secretFileLauncherTemplate(commitMessageRequired = false) {
+export function secretFileLauncherTemplate(
+  commitMessageRequired = false,
+  scopeRequest = false,
+) {
   return [
     secretFileSetup("/workspace", true),
     secretFileSetup("/review", false),
@@ -520,7 +525,7 @@ export function secretFileLauncherTemplate(commitMessageRequired = false) {
     secretFilePlaceholderCleanup(),
     secretGitEnv,
     secretProbeEvidence,
-    ...(commitMessageRequired
+    ...(commitMessageRequired || scopeRequest
       ? [commitMessageDirectorySetup, secretCommitMessageSetup]
       : []),
   ];
@@ -593,7 +598,10 @@ export function claudeCodeCommand(
     task.role === "Coordinator"
       ? `test "$(wc -c < /review/control.json)" -le 65536
     prompt=$(cat /review/control.json)`
-      : `prompt="$1"`;
+      : task.role === "Worker" && task.scopeRequest
+        ? `prompt="$1"'
+${workerScopeRequestInstruction}'`
+        : `prompt="$1"`;
   const worker = task.role === "Worker";
   const configWorker = worker && (auth.mode === "external" || secretFile);
   const reviewNotes =
@@ -668,7 +676,7 @@ ${
     }
     cd ${cwd}
     ${
-      worker && task.commitMessageRequired
+      worker && (task.commitMessageRequired || task.scopeRequest)
         ? `${commitMessageDirectorySetup}
     ${secretFile ? secretCommitMessageSetup : ""}`
         : ""

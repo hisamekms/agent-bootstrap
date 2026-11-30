@@ -1,3 +1,8 @@
+import { WORKER_SCOPE_REQUEST_LIMIT } from "../sandbox-runtime.ts";
+import {
+  validScopeRequestPaths,
+  type ScopeRequestEvidence,
+} from "./scope-request.ts";
 import { treePath } from "../git-integration.ts";
 import { MAX_REVISIONS } from "../integration-journal.ts";
 import { strictSources } from "./proposal-screening.ts";
@@ -179,6 +184,7 @@ export type StoreErrorCode =
   | "task-change-channel"
   | "task-has-dependents"
   | "task-supersede-unchanged"
+  | "supersede-source-invalid"
   | "scope-grant-directory"
   | "scope-grant-invalid"
   | "scope-grant-credential"
@@ -223,6 +229,26 @@ function readTaskEnvironment(
       ...(failure === "env-missing" && { failure }),
     };
 }
+
+export type TaskSupersedeSource =
+  "operator" | "concierge-draft" | "worker-signal";
+
+export function taskSupersedeSource(value: unknown): TaskSupersedeSource {
+  if (value === undefined) return "operator";
+  if (
+    value === "operator" ||
+    value === "concierge-draft" ||
+    value === "worker-signal"
+  )
+    return value;
+  throw new ContractError();
+}
+
+type TaskScopeRequest = ScopeRequestEvidence & {
+  attempt: number;
+  executionId: string;
+  humanReviewPaths?: readonly string[];
+};
 
 export class OrchestratorStoreError extends Error {
   readonly code: StoreErrorCode;
@@ -3033,7 +3059,10 @@ export class OrchestratorStore {
     try {
       // Event IDs are UUIDs. Measure the serialized event using their exact size.
       canonicalJson(
-        this.#supersedeEvent(task.id, task.proposalId, digest, scopeDelta),
+        {
+          ...this.#supersedeEvent(task.id, task.proposalId, digest, scopeDelta),
+          source: "concierge-draft",
+        },
         eventDataLimit,
       );
     } catch {
@@ -3190,9 +3219,106 @@ export class OrchestratorStore {
     );
   }
 
+  recordTaskScopeRequest(
+    taskId: string,
+    {
+      attempt,
+      executionId,
+      paths,
+      reasonDigest,
+      reasonBytes,
+      humanReviewPaths,
+    }: TaskScopeRequest,
+  ): boolean {
+    return this.#write((at) => {
+      const task = required(this.#task(identifier(taskId)));
+      const execution = required(this.#execution(identifier(executionId)));
+      if (
+        task.status !== "running" ||
+        task.retries !== attempt ||
+        execution.taskId !== task.id ||
+        execution.actor !== "Executor" ||
+        execution.mode !== "task" ||
+        execution.status !== "running"
+      )
+        throw new OrchestratorStoreError("invalid-transition");
+      if (
+        !validScopeRequestPaths(paths) ||
+        reasonDigest.length !== 64 ||
+        !/^[a-f0-9]{64}$/.test(reasonDigest) ||
+        !Number.isSafeInteger(reasonBytes) ||
+        reasonBytes < 0 ||
+        reasonBytes > WORKER_SCOPE_REQUEST_LIMIT ||
+        (humanReviewPaths !== undefined &&
+          (humanReviewPaths.length > paths.length ||
+            !humanReviewPaths.every((path) => paths.includes(path))))
+      )
+        throw new ContractError();
+      try {
+        this.#db
+          .transaction(() => {
+            this.#event(
+              at,
+              "task.scope-requested",
+              "task",
+              task.id,
+              {
+                attempt,
+                executionId,
+                paths,
+                reasonDigest,
+                reasonBytes,
+                ...(humanReviewPaths !== undefined && { humanReviewPaths }),
+              },
+              { executionId },
+            );
+          })
+          .deferred();
+        return true;
+      } catch {
+        // A rejected evidence write rolls back independently. The caller
+        // can still record the failure as no-changes.
+        return false;
+      }
+    });
+  }
+
+  #taskScopeRequest(task: TaskRow): TaskScopeRequest | undefined {
+    if (task.status !== "failed") return;
+    const row = this.#db
+      .query<{ data: string }>(
+        `
+      SELECT request.data FROM events request
+      WHERE request.subject_kind = 'task' AND request.subject_id = ?
+        AND request.kind = 'task.scope-requested'
+        AND json_extract(request.data, '$.attempt') = ?
+        AND (
+          SELECT json_extract(status.data, '$.code') FROM events status
+          WHERE status.subject_kind = 'task' AND status.subject_id = request.subject_id
+            AND status.kind = 'task.status'
+          ORDER BY status.rowid DESC LIMIT 1
+        ) = 'needs-scope'
+      ORDER BY request.rowid DESC LIMIT 1
+    `,
+      )
+      .get(task.id, task.retries);
+    if (row) return JSON.parse(row.data) as TaskScopeRequest;
+  }
+
+  taskScopeRequest(taskId: string) {
+    return this.#read(() => {
+      const task = this.#task(identifier(taskId));
+      return task && this.#taskScopeRequest(task);
+    });
+  }
+
   async supersedeTask(
     taskId: string,
-    input: SupersedeTaskInput & { confirm: string; revision: string },
+    input: SupersedeTaskInput & {
+      confirm: string;
+      revision: string;
+      source?: TaskSupersedeSource;
+    },
     channel: SettingsOrigin,
     scan: CredentialScanner = builtInCredentialScanner,
   ) {
@@ -3201,6 +3327,7 @@ export class OrchestratorStore {
     const {
       confirm,
       revision: expectedRevision,
+      source: requestedSource,
       ...request
     } = fields(input, [
       "addedPaths",
@@ -3208,7 +3335,9 @@ export class OrchestratorStore {
       "acceptance",
       "confirm",
       "revision",
-    ]) as SupersedeTaskInput & { confirm: string; revision: string };
+      "source",
+    ]) as typeof input;
+    const source = taskSupersedeSource(requestedSource);
     const { preview, revision } = this.#read(() =>
       this.#db
         .transaction(() => {
@@ -3233,6 +3362,17 @@ export class OrchestratorStore {
       const { task, goal } = this.#taskChangeSource(preview.id);
       if (this.#taskChangeRevision(task) !== revision)
         throw new OrchestratorStoreError("confirmation-mismatch");
+      if (
+        (source === "concierge-draft" &&
+          (task.status !== "failed" ||
+            !this.#db
+              .query(
+                "SELECT 1 FROM task_supersede_drafts WHERE task_id = ? AND revision = ?",
+              )
+              .get(task.id, revision))) ||
+        (source === "worker-signal" && !this.#taskScopeRequest(task))
+      )
+        throw new OrchestratorStoreError("supersede-source-invalid");
       const { content, scopeDelta, digest } = preview;
       const count = this.#assertSupersedeConstraints(task, goal, content);
       // Defense in depth: #registerTask does not check the toolchain, so the
@@ -3319,13 +3459,10 @@ export class OrchestratorStore {
         row.id,
         at,
       );
-      this.#event(
-        at,
-        "task.superseded",
-        "task",
-        task.id,
-        this.#supersedeEvent(replacementTaskId, row.id, digest, scopeDelta),
-      );
+      this.#event(at, "task.superseded", "task", task.id, {
+        ...this.#supersedeEvent(replacementTaskId, row.id, digest, scopeDelta),
+        source,
+      });
       return freeze({
         id: task.id,
         ref: task.ref,
@@ -8113,7 +8250,7 @@ ${result.tail}`,
           'publish.auto-merge-set', 'publish.auto-merge-unavailable', 'publish.failed', 'publish.polled',
           'publish.pr-merged', 'publish.pr-closed',
           'task.registered', 'task.auto-registered', 'task.status', 'task.integrated',
-          'task.retried', 'task.budget-exceeded',
+          'task.retried', 'task.scope-requested', 'task.budget-exceeded',
           'goal.proposed', 'task.proposed', 'proposal.created', 'proposal.blocked', 'proposal.decided',
           'project.defaults-set', 'project.rule-set', 'goal.policy-set', 'task.policy-set',
           'concierge.supersede-drafted')

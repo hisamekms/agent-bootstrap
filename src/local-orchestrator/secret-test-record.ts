@@ -38,7 +38,7 @@ function containment(
   return createHash("sha256")
     .update(
       JSON.stringify({
-        launcher: secretFileLauncherTemplate(commitMessageRequired),
+        launcher: secretFileLauncherTemplate(commitMessageRequired, true),
         settings: (["Planner", "Executor", "Reviewer"] as const).map((actor) =>
           managedClaudeSettings(
             actor,
@@ -46,6 +46,7 @@ function containment(
             [],
             "secret-file",
             actor === "Executor" && commitMessageRequired ? true : undefined,
+            actor === "Executor" ? true : undefined,
           ),
         ),
         packages: SECRET_FILE_PACKAGES.map(({ name, sha256 }) => ({

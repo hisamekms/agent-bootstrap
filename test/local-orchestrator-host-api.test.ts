@@ -25,7 +25,10 @@ import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
 import { builtInCredentialScanner } from "../src/local-orchestrator/credential-scan.ts";
 import { declarationFailureNote } from "../src/environments/declarations.ts";
 import { operatorTask } from "../src/local-orchestrator/operator-read.ts";
-import { workerNoChangesReason } from "../src/local-orchestrator/operator-attention.ts";
+import {
+  workerNoChangesReason,
+  workerNeedsScopeReason,
+} from "../src/local-orchestrator/operator-attention.ts";
 import { goalBranch } from "../src/local-orchestrator/model.ts";
 import { taskJournal } from "../src/local-orchestrator/tasks.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
@@ -1318,7 +1321,10 @@ test("get_inbox returns only host summaries and audits the call", async (t) => {
 test("Concierge drafts an exact-file replacement for a failed Task without changing it", async (t) => {
   const { folder, store, options, listen } = hostFixture(t);
   const pinned = "b".repeat(40);
-  const goal = store.proposeGoal(goalContent, { kind: "operator" });
+  const goal = store.proposeGoal(
+    { ...goalContent, scope: { ...goalContent.scope, maxTasks: 4 } },
+    { kind: "operator" },
+  );
   const { goalId } = store.decide(goal.id, {
     decision: "approve",
     answerer: { kind: "human" },
@@ -1371,6 +1377,22 @@ test("Concierge drafts an exact-file replacement for a failed Task without chang
     reason: "no-changes",
     notes: await journal.saveNote(note),
   });
+  const scopeTask = register();
+  assert.ok(store.claimTask(scopeTask));
+  store.failTask(scopeTask, "needs-scope");
+  mkdirSync(join(stateDirectory, "integrations", scopeTask), { mode: 0o700 });
+  const scopeJournal = taskJournal(stateDirectory, scopeTask, 0);
+  const scopeReason = "The types in this file need updating.";
+  const reasonDigest = await scopeJournal.saveNote(scopeReason);
+  await scopeJournal.append(0, { kind: "denied", reason: "no-changes" });
+  await scopeJournal.append(1, {
+    kind: "scope.requested",
+    status: "valid",
+    paths: ["src/x/model/types.ts"],
+    reasonDigest,
+    reasonBytes: Buffer.byteLength(scopeReason),
+    notes: reasonDigest,
+  });
   let hideNoteInReply = true;
   let duringTreeRead: (() => void) | undefined;
   const client = await listen({
@@ -1392,6 +1414,16 @@ test("Concierge drafts an exact-file replacement for a failed Task without chang
       )
         throw new ClaudeRunError("credential-leak");
       await builtInCredentialScanner(...sources);
+    },
+  });
+  const scoped = await client.call("get_task_failure", { id: scopeTask });
+  assert.equal(scoped.isError, false);
+  assert.partialDeepStrictEqual(scoped.data.failure, {
+    code: "needs-scope",
+    next: workerNeedsScopeReason,
+    scopeRequest: {
+      paths: ["src/x/model/types.ts"],
+      reason: { text: scopeReason, masked: false },
     },
   });
   const task = store.getTask(taskId)!;

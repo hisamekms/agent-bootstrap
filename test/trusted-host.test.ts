@@ -1879,6 +1879,7 @@ for (const sink of [
   "result-envelope",
   "journal-error",
   "collection",
+  "scope-request",
 ] as const) {
   test(
     "secret host discards matching " +
@@ -1913,6 +1914,18 @@ for (const sink of [
             };
           },
           async collect() {
+            if (sink === "scope-request") {
+              const escaped = Array.from(
+                secret.fragment,
+                (byte) => "\\u00" + byte.toString(16).padStart(2, "0"),
+              ).join("");
+              return {
+                files: [],
+                scopeRequest: Buffer.from(
+                  `{"outcome":"needs-scope","paths":["outside.ts"],"reason":"${escaped}"}`,
+                ),
+              };
+            }
             assert.equal(sink, "collection");
             return { files: [{ path: "fixture.txt", bytes: secret.fragment }] };
           },
@@ -1922,7 +1935,9 @@ for (const sink of [
       );
       let published = false;
       const run = await observed.host.runWorker(
-        secret.plan,
+        sink === "scope-request"
+          ? { ...secret.plan, collectPaths: [], collectTree: true }
+          : secret.plan,
         undefined,
         undefined,
         {
@@ -1946,7 +1961,7 @@ for (const sink of [
             "event" in detail &&
             detail.event === "secret-leak-suspected" &&
             detail.variable === secret.channel.variable &&
-            detail.sink === sink,
+            detail.sink === (sink === "scope-request" ? "collection" : sink),
         ),
       );
       assert.ok(!JSON.stringify(evidence).includes(secret.fragment.toString()));
@@ -3250,6 +3265,10 @@ test("configured Claude tree collection requires the commit message file", async
   const file = Buffer.from("feat: from the file");
   const envelope = "fix: from the envelope";
   let artifact: Buffer | undefined = file;
+  const scopeRequest = Buffer.from(
+    '{"outcome":"needs-scope","paths":["exact/file"],"reason":"Required"}',
+  );
+  let scopeAvailable = true;
   const { host } = observedFixture(
     t,
     {
@@ -3269,20 +3288,27 @@ test("configured Claude tree collection requires the commit message file", async
       },
       async collect(_handle, spec) {
         assert.deepEqual(spec, { tree: true });
-        return { files: [], ...(artifact ? { message: artifact } : {}) };
+        return {
+          files: [],
+          ...(artifact ? { message: artifact } : {}),
+          ...(scopeAvailable
+            ? { scopeRequest }
+            : { scopeRequestUnavailable: true }),
+        };
       },
     },
     undefined,
     {
       claude: {
         auth: "external",
-        managedSettings(actor, shell, paths, auth, fileOnly) {
+        managedSettings(actor, shell, paths, auth, fileOnly, tree) {
           const settings = managedClaudeSettings(
             actor,
             shell,
             paths,
             auth,
             fileOnly,
+            tree,
           );
           assert.equal(
             settings.permissions.allow.includes(
@@ -3295,19 +3321,21 @@ test("configured Claude tree collection requires the commit message file", async
               "Write(//tmp/agent-bootstrap/**)",
             ),
           );
-          if (fileOnly) {
-            const tmpFileRules = settings.permissions.allow.filter(
-              (rule) =>
-                /^(?:Read|Edit|Write)\(/.test(rule) &&
-                !rule.includes("//workspace/"),
-            );
-            // A sibling file must receive no managed file-tool permission.
-            assert.deepEqual(tmpFileRules, [
-              "Read(//tmp/agent-bootstrap/commit-message)",
-              "Edit(//tmp/agent-bootstrap/commit-message)",
-              "Write(//tmp/agent-bootstrap/commit-message)",
-            ]);
-          }
+          const tmpFileRules = settings.permissions.allow.filter((rule) =>
+            rule.includes("//tmp/agent-bootstrap/"),
+          );
+          assert.deepEqual(tmpFileRules, [
+            ...(fileOnly
+              ? [
+                  "Read(//tmp/agent-bootstrap/commit-message)",
+                  "Edit(//tmp/agent-bootstrap/commit-message)",
+                  "Write(//tmp/agent-bootstrap/commit-message)",
+                ]
+              : []),
+            "Read(//tmp/agent-bootstrap/needs-scope.json)",
+            "Edit(//tmp/agent-bootstrap/needs-scope.json)",
+            "Write(//tmp/agent-bootstrap/needs-scope.json)",
+          ]);
           writeFileSync(managedPath, JSON.stringify(settings));
           return managedPath;
         },
@@ -3323,13 +3351,17 @@ test("configured Claude tree collection requires the commit message file", async
   };
   const legacy = await host.runWorker(treePlan);
   assert.equal(Buffer.from(legacy.artifacts!.message!).toString(), envelope);
+  assert.deepEqual(legacy.artifacts!.scopeRequest, scopeRequest);
   const required = { ...treePlan, commitMessageFileOnly: true as const };
   const configured = await host.runWorker(required);
   assert.deepEqual(configured.artifacts!.message, file);
   artifact = undefined;
+  scopeAvailable = false;
   const missing = await host.runWorker(required);
   assert.equal(missing.outcome, "ok");
   assert.equal(missing.artifacts!.message, undefined);
+  assert.equal(missing.artifacts!.scopeRequest, undefined);
+  assert.equal(missing.artifacts!.scopeRequestUnavailable, true);
 });
 
 test("mount authorization commits before the host acquires a lease", async (t) => {

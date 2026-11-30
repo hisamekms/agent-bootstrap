@@ -67,6 +67,8 @@ import {
   CLAUDE_ENVIRONMENT_SETUP,
   WORKER_MESSAGE_LIMIT,
   WORKER_MESSAGE_PATH,
+  WORKER_SCOPE_REQUEST_LIMIT,
+  WORKER_SCOPE_REQUEST_PATH,
   terminalEnvEntries,
   type AttachedTerminal,
   type CollectedArtifacts,
@@ -2007,8 +2009,25 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         throw new SandboxRuntimeError("output-limit");
       const tree = new Uint8Array(await readFile(staging));
       await rm(staging, { force: true });
-      const message = await this.#collectMessage(state);
-      return { files: [], tree, ...(message ? { message } : {}) };
+      const message = await this.#collectDiagnostic(
+        WORKER_MESSAGE_PATH,
+        WORKER_MESSAGE_LIMIT,
+        state,
+      );
+      // The request is used only after a zero-change run, so a read failure
+      // marks it unavailable instead of failing a Worker's collected changes.
+      const scopeRequest = await this.#collectDiagnostic(
+        WORKER_SCOPE_REQUEST_PATH,
+        WORKER_SCOPE_REQUEST_LIMIT,
+        state,
+      ).catch(() => null);
+      return {
+        files: [],
+        tree,
+        ...(message ? { message } : {}),
+        ...(scopeRequest ? { scopeRequest } : {}),
+        ...(scopeRequest === null ? { scopeRequestUnavailable: true } : {}),
+      };
     } catch (error) {
       return this.#withCleanup(state, error);
     } finally {
@@ -2056,32 +2075,44 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     return sample ?? null;
   }
 
-  async #collectMessage(state: State): Promise<Uint8Array | undefined> {
-    return this.#collectDiagnostic(
-      WORKER_MESSAGE_PATH,
-      WORKER_MESSAGE_LIMIT,
-      state,
-    );
-  }
-
   async #collectDiagnostic(
     path: string,
     limit: number,
     state: State,
-  ): Promise<Uint8Array | undefined> {
+  ): Promise<Uint8Array | null | undefined> {
+    const scopeRequest = path === WORKER_SCOPE_REQUEST_PATH;
     // Bound the read itself, even if the guest replaces the checked file.
     const result = await this.#execute(
       state,
       [
         "/bin/sh",
         "-ec",
-        `p=${path};
+        scopeRequest
+          ? `p=${path};
+          [ ! -L "\${p%/*}" ] || exit 4;
+          [ ! -L "$p" ] || exit 4;
+          [ -e "$p" ] || exit 3;
+          [ -f "$p" ] && [ -r "$p" ] || exit 4;
+          exec 3<"$p";
+          [ -f /proc/$$/fd/3 ] || exit 4;
+          [ "$(readlink /proc/$$/fd/3)" = "$p" ] || exit 4;
+          head -c ${limit + 1} <&3 | base64`
+          : `p=${path};
           [ ! -L "\${p%/*}" ] && [ ! -L "$p" ] && [ -f "$p" ] || exit 3;
           head -c ${limit + 1} -- "$p" | base64`,
       ],
       10_000,
+      undefined,
+      scopeRequest ? 8192 : undefined,
     );
     if (result.status === "exited" && result.exitCode === 3) return;
+    if (
+      scopeRequest &&
+      (result.status !== "exited" ||
+        result.exitCode !== 0 ||
+        result.stderr.byteLength > 0)
+    )
+      return null;
     if (result.status !== "exited" || result.exitCode !== 0)
       throw new SandboxRuntimeError("collection-failed");
     const encoded = Buffer.from(result.stdout)
@@ -2093,9 +2124,9 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         encoded,
       )
     )
-      return;
+      return null;
     const bytes = Buffer.from(encoded, "base64");
-    if (bytes.byteLength <= limit) return bytes;
+    return bytes.byteLength <= limit ? bytes : null;
   }
 
   async #collectTimedOutVerification(

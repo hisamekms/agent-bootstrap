@@ -2056,6 +2056,16 @@ pre,
   padding: 0;
   border: 0;
 }
+.scope-request {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.scope-request p {
+  margin: 0;
+}
+.scope-request .caution,
 .task-scope-delta .caution {
   color: var(--caution);
 }

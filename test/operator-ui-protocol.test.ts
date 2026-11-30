@@ -143,6 +143,64 @@ test("Workplace validates Worker note shapes and failure placements", () => {
   }
 });
 
+test("Workplace validates bounded Worker scope requests on Task failures", () => {
+  const valid = {
+    paths: ["package.json", ".github/workflows/ci.yml"],
+    reason: { text: "<img src=x onerror=alert(1)>", masked: false },
+    observedPaths: ["scripts/check-csv.ts"],
+    humanReviewPaths: [".github/workflows/ci.yml"],
+  };
+  const task = (scopeRequest: unknown, code = "needs-scope") => ({
+    status: "failed",
+    failure: { code, scopeRequest },
+  });
+  assert.ok(validReviewFindings("task.get", task(valid)));
+  assert.ok(
+    validReviewFindings("task.get", task({ paths: valid.paths, reason: null })),
+  );
+  assert.ok(
+    validReviewFindings(
+      "task.get",
+      task({ ...valid, reason: { withheld: true } }),
+    ),
+  );
+  for (const scopeRequest of [
+    null,
+    { paths: valid.paths },
+    { ...valid, extra: true },
+    { ...valid, reason: "plain text" },
+    { ...valid, reason: { text: "a".repeat(16_385), masked: false } },
+    { ...valid, paths: [] },
+    { ...valid, paths: Array.from({ length: 9 }, (_, i) => `file${i}`) },
+    { ...valid, paths: ["package.json", 5] },
+    { ...valid, paths: ["あ".repeat(1366)] },
+    { ...valid, paths: ["src/../package.json"] },
+    { ...valid, paths: ["package.json", "PACKAGE.JSON"] },
+    { ...valid, observedPaths: Array(21).fill("file") },
+    { ...valid, observedPaths: ["a".repeat(257)] },
+    { ...valid, observedPaths: [false] },
+    { ...valid, humanReviewPaths: Array(9).fill(valid.paths[1]) },
+    { ...valid, humanReviewPaths: ["unrequested-file"] },
+  ]) {
+    assert.equal(validReviewFindings("task.get", task(scopeRequest)), false);
+  }
+  assert.equal(
+    validReviewFindings("task.get", task(valid, "no-changes")),
+    false,
+  );
+  assert.equal(validReviewFindings("task.get", { scopeRequest: valid }), false);
+  assert.equal(
+    validReviewFindings("task.get", { ...task(valid), status: "running" }),
+    false,
+  );
+  assert.equal(
+    validReviewFindings("problem.list", [
+      { kind: "task-failed", code: "needs-scope", scopeRequest: valid },
+    ]),
+    false,
+  );
+});
+
 test("Workplace validates review findings on each detail surface", () => {
   const goal = (reviewFindings: unknown, code = "review-concern") => ({
     nextAction: { kind: "failed", code, task: { reviewFindings } },

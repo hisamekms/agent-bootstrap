@@ -85,6 +85,7 @@ import {
   MAX_TASK_RETRIES,
   MAX_TASK_RETRY_OVERRIDES,
   OrchestratorStoreError,
+  taskSupersedeSource,
   validateRetryNote,
   type GoalBaseIneligibleReason,
   type OrchestratorStore,
@@ -206,6 +207,7 @@ function withholdReplyModelNotes(method: string, result: unknown) {
   const withhold = (slot?: {
     reviewFindings?: ReviewFindings;
     workerNote?: ReviewFindings;
+    scopeRequest?: { reason: ReviewFindings };
   }) => {
     let changed = false;
     for (const field of ["reviewFindings", "workerNote"] as const) {
@@ -214,6 +216,10 @@ function withholdReplyModelNotes(method: string, result: unknown) {
         slot[field] = withheldField;
         changed = true;
       }
+    }
+    if (slot?.scopeRequest?.reason && "text" in slot.scopeRequest.reason) {
+      slot.scopeRequest.reason = withheldField;
+      changed = true;
     }
     return changed;
   };
@@ -531,15 +537,25 @@ export async function operatorAction(
       };
     }
     if (method === "task.supersedePreview" || method === "task.supersede") {
-      const { id, confirm, revision, addedPaths, description, acceptance } =
-        fields(params, [
-          "id",
-          "addedPaths",
-          "description",
-          "acceptance",
-          ...(method === "task.supersede" ? ["confirm", "revision"] : []),
-        ]);
+      const {
+        id,
+        confirm,
+        revision,
+        addedPaths,
+        description,
+        acceptance,
+        source,
+      } = fields(params, [
+        "id",
+        "addedPaths",
+        "description",
+        "acceptance",
+        ...(method === "task.supersede"
+          ? ["confirm", "revision", "source"]
+          : []),
+      ]);
       const taskId = identifier(id);
+      const supersedeSource = taskSupersedeSource(source);
       const text = (value: unknown) => {
         if (typeof value !== "string") throw new ContractError();
         return value;
@@ -582,6 +598,7 @@ export async function operatorAction(
               ...input,
               confirm: text(confirm),
               revision: text(revision),
+              source: supersedeSource,
             },
             "operator-ui",
             destination?.scan,

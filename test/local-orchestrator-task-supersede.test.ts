@@ -311,6 +311,7 @@ for (const source of ["registered", "failed"] as const) {
           kind: "task.superseded",
           data: {
             origin: { kind: "operator", channel: "operator-ui" },
+            source: "operator",
             replacementTaskId: replacement.id,
             proposalId: receipt.proposalId,
             digest: receipt.digest,
@@ -1540,4 +1541,64 @@ test("withdraw and retry delete the draft, and later Task activity hides it", as
   store.setTaskIntegrationPolicy(id, "human", "operator-ui");
   assert.equal(store.taskSupersedeDraft(id), undefined);
   assert.deepEqual(drafts(), [{ task_id: id }]);
+});
+
+test("supersede provenance requires current evidence without changing confirmation", async () => {
+  for (const source of [
+    "operator",
+    "concierge-draft",
+    "worker-signal",
+  ] as const) {
+    using state = orchestratorFixture("lo-supersede-source-");
+    const { store } = state;
+    const id = register(store, goal(store));
+    assert.ok(store.claimTask(id));
+    if (source === "worker-signal") {
+      const { id: executionId } = store.createExecution({
+        taskId: id,
+        actor: "Executor",
+        mode: "task",
+        requestedBy: host,
+      });
+      store.startExecution(executionId);
+      store.recordTaskScopeRequest(id, {
+        attempt: 0,
+        executionId,
+        paths: ["package.json"],
+        reasonDigest: "a".repeat(64),
+        reasonBytes: 10,
+      });
+      store.finishExecution(executionId, "failed", { code: "needs-scope" });
+    }
+    store.failTask(
+      id,
+      source === "worker-signal" ? "needs-scope" : "no-changes",
+    );
+    const { confirm, revision, digest } = store.previewSupersedeTask(id, grant);
+    const submit = (claimed: typeof source) =>
+      store.supersedeTask(
+        id,
+        { ...grant, confirm, revision, source: claimed },
+        "operator-ui",
+      );
+    if (source !== "worker-signal")
+      await assert.rejects(submit("worker-signal"), {
+        code: "supersede-source-invalid",
+      });
+    await assert.rejects(submit("concierge-draft"), {
+      code: "supersede-source-invalid",
+    });
+    if (source === "concierge-draft") {
+      const session = store.startSession("Concierge", "fixture").id;
+      store.draftTaskSupersede(id, grant, session);
+    }
+    const receipt = await submit(source);
+    assert.equal(receipt.digest, digest);
+    assert.partialDeepStrictEqual(
+      store
+        .listEvents({ subjectId: id, limit: 10 })
+        .find(({ kind }) => kind === "task.superseded")?.data,
+      { source, origin: { kind: "operator", channel: "operator-ui" } },
+    );
+  }
 });

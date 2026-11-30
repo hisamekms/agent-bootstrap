@@ -52,6 +52,7 @@ import {
   groupProblems,
   goalListGroup,
   retryCommand,
+  validScopeRequest,
   type Activity,
   type ActivityRow,
   type AgentDecision,
@@ -3768,6 +3769,16 @@ const executorFailureLabels: Record<ExecutorFailure["reason"], string> = {
   "collection-failed": "変更の収集に失敗",
 };
 
+function workerScopeRequest(task: TaskDetail) {
+  const { failure } = task;
+  if (
+    task.status === "failed" &&
+    failure?.code === "needs-scope" &&
+    validScopeRequest(failure.scopeRequest)
+  )
+    return failure.scopeRequest;
+}
+
 function failureCard(
   task: TaskDetail,
   command: string | undefined,
@@ -3776,6 +3787,7 @@ function failureCard(
 ) {
   if (!task.failure) return [];
   const { code, next, reviewFindings, workerNote } = task.failure;
+  const scopeRequest = workerScopeRequest(task);
   const { executorFailure } = task;
   const paths = executorFailure?.rejectedPaths ?? task.failure.rejectedPaths;
   const retry = command
@@ -3792,7 +3804,8 @@ function failureCard(
         textElement("code", code, "grow"),
         ...(retry ? [retry.copy, retry.status] : []),
       ),
-      ...(executorFailure
+      // The scope request below already explains a needs-scope stop.
+      ...(executorFailure && !scopeRequest
         ? [
             textElement(
               "p",
@@ -3802,6 +3815,53 @@ function failureCard(
           ]
         : []),
       ...(next ? [textElement("p", next, "meta")] : []),
+      ...(scopeRequest
+        ? [
+            group(
+              "div",
+              "scope-request",
+              group(
+                "div",
+                "rowline",
+                chip("主張", "neutral"),
+                textElement(
+                  "p",
+                  `Worker が範囲外のファイルを求めています: ${scopeRequest.paths.map(escapeTerminalControls).join("、")}`,
+                  "model-content",
+                ),
+              ),
+              ...(scopeRequest.humanReviewPaths?.map((path) =>
+                group(
+                  "div",
+                  "actions",
+                  textElement("code", escapeTerminalControls(path)),
+                  cautionMark("人の確認が必要"),
+                ),
+              ) ?? []),
+              renderFindings(
+                scopeRequest.reason,
+                `task-scope:${task.id}:${task.retries}`,
+                "workerNote",
+              ),
+              ...(scopeRequest.observedPaths
+                ? [
+                    group("div", "rowline", chip("観測", "neutral")),
+                    group(
+                      "ul",
+                      "",
+                      ...scopeRequest.observedPaths.map((path) =>
+                        group(
+                          "li",
+                          "",
+                          textElement("code", escapeTerminalControls(path)),
+                        ),
+                      ),
+                    ),
+                  ]
+                : []),
+            ),
+          ]
+        : []),
       ...(reviewFindings !== undefined
         ? [renderFindings(reviewFindings, `task:${task.id}:${task.retries}`)]
         : []),
@@ -6210,6 +6270,7 @@ type TaskChangeReceipt =
   Methods["task.withdraw"]["result"] | Methods["task.supersede"]["result"];
 type TaskChangeControls = {
   accepted: (receipt: TaskChangeReceipt) => void;
+  hasWorkerSignal?: boolean;
 };
 
 const taskChangeErrors: Record<string, string> = {
@@ -6221,6 +6282,8 @@ const taskChangeErrors: Record<string, string> = {
     "認証情報の確認を通過しませんでした。入力を見直してください。",
   "task-supersede-unchanged":
     "ファイル、説明、完了条件のいずれかを変更してください。",
+  "supersede-source-invalid":
+    "案は使えなくなりました。最新の内容を確認してください。",
   "task-has-dependents": "依存する Task が残っています。先に対応してください。",
   "task-change-channel": "この操作は Workplace から行ってください。",
   "confirmation-mismatch":
@@ -6346,17 +6409,24 @@ function taskChangeActions(
   area: HTMLElement,
   buttons: HTMLElement,
   status: HTMLElement,
-  accepted: TaskChangeControls["accepted"],
+  { accepted, hasWorkerSignal }: TaskChangeControls,
 ) {
+  const workerSignalUnavailable = "Worker の案は使えなくなりました。";
   function start(
     kind: "supersede" | "withdraw",
     label: string,
-    fromDraft = false,
+    source: NonNullable<
+      Methods["task.supersede"]["params"]["source"]
+    > = "operator",
   ) {
     const key = `task-${kind}:${id}`;
     const trigger = action(
       label,
-      fromDraft ? `${key}:draft` : key,
+      source === "worker-signal"
+        ? `${key}:worker`
+        : source === "concierge-draft"
+          ? `${key}:draft`
+          : key,
       () => {
         if (buttons.hidden) return;
         area.dataset.operatorConfirming = "true";
@@ -6367,7 +6437,11 @@ function taskChangeActions(
         const content = group("div", "stack");
         const cancel = action("戻る", `${key}:cancel`, () => {
           close();
-          trigger.focus();
+          // An expired suggestion removes its own button.
+          (trigger.isConnected
+            ? trigger
+            : buttons.querySelector<HTMLElement>("button")
+          )?.focus();
         });
         const actions = group("div", "actions", cancel);
         const dialog = group(
@@ -6394,7 +6468,7 @@ function taskChangeActions(
           phrase: string,
           submitLabel: string,
           send: (confirm: string) => Promise<TaskChangeReceipt>,
-          onError: (stale: boolean) => void,
+          onError: (stale: boolean, code: string) => void,
         ) {
           const submit = action(
             submitLabel,
@@ -6415,7 +6489,7 @@ function taskChangeActions(
                   submit.disabled = cancel.disabled = false;
                   status.textContent = taskChangeError(error);
                   const code = error instanceof Error ? error.message : "";
-                  onError(staleTaskChange.has(code));
+                  onError(staleTaskChange.has(code), code);
                 });
             },
             "btn primary",
@@ -6503,7 +6577,11 @@ function taskChangeActions(
           .request("task.get", { id })
           .then((task) => {
             if (!active) return;
-            const draft = fromDraft ? task.supersedeDraft : undefined;
+            const draft =
+              source === "concierge-draft" ? task.supersedeDraft : undefined;
+            const signal =
+              source === "worker-signal" ? workerScopeRequest(task) : undefined;
+            const missingSignal = source === "worker-signal" && !signal;
             const final = group("div", "stack");
             const oldPaths = group(
               "ul",
@@ -6518,11 +6596,14 @@ function taskChangeActions(
             );
             const description = document.createElement("textarea");
             const addedFiles = document.createElement("textarea");
-            description.value = draft?.description ?? task.description;
+            description.value = missingSignal
+              ? ""
+              : (draft?.description ?? task.description);
             description.rows = 3;
             description.maxLength = 20_000;
             addedFiles.rows = 3;
-            addedFiles.value = draft?.addedFiles.join("\n") ?? "";
+            addedFiles.value =
+              (signal?.paths ?? draft?.addedFiles)?.join("\n") ?? "";
             const criteria = group("div", "stack");
             const entries: HTMLTextAreaElement[] = [];
             const edit = () => {
@@ -6556,7 +6637,8 @@ function taskChangeActions(
               },
               "link",
             );
-            (draft?.acceptance ?? task.acceptance).forEach(addCriterion);
+            if (!missingSignal)
+              (draft?.acceptance ?? task.acceptance).forEach(addCriterion);
             description.addEventListener("input", edit);
             addedFiles.addEventListener("input", edit);
             const previewButton = action(
@@ -6688,9 +6770,17 @@ function taskChangeActions(
                           ...params,
                           confirm: phrase,
                           revision: preview.revision,
+                          source,
                         });
                       },
-                      (stale) => {
+                      (stale, code) => {
+                        if (code === "supersede-source-invalid") {
+                          // The suggestion is gone, so drop its stale button.
+                          trigger.remove();
+                          final.replaceChildren();
+                          cancel.focus();
+                          return;
+                        }
                         editor.disabled = false;
                         if (!stale) return submit.focus();
                         final.replaceChildren();
@@ -6726,18 +6816,30 @@ function taskChangeActions(
             );
             content.append(
               ...(draft ? [chip("Concierge の案（未確認）", "caution")] : []),
+              ...(signal ? [chip("Worker の案（未確認）", "caution")] : []),
               textElement("p", "現在の対象パス", "meta"),
               oldPaths,
               editor,
               final,
             );
+            if (missingSignal || (source === "concierge-draft" && !draft)) {
+              editor.disabled = true;
+              status.textContent = missingSignal
+                ? workerSignalUnavailable
+                : "Concierge の案は使えなくなりました。";
+              return;
+            }
             addedFiles.focus();
-            if (draft) previewButton.click();
-            else if (fromDraft)
-              status.textContent = "Concierge の案は使えなくなりました。";
+            if (draft || signal) previewButton.click();
           })
           .catch((error: unknown) => {
-            if (active) status.textContent = taskChangeError(error);
+            if (active)
+              status.textContent =
+                source === "worker-signal" &&
+                error instanceof Error &&
+                error.message === "invalid-response"
+                  ? workerSignalUnavailable
+                  : taskChangeError(error);
           });
       },
       "btn secondary",
@@ -6748,12 +6850,14 @@ function taskChangeActions(
   if (canSupersede) start("supersede", "範囲を足して置き換える");
   // Concierge drafts apply only to failed Tasks.
   if (canSupersede && failed) {
+    if (hasWorkerSignal)
+      start("supersede", "この案で置き換える", "worker-signal");
     buttons.append(
       draftButton(
         channel,
         "Concierge に相談",
         `task-supersede:${id}:consult`,
-        `${ref ?? id} の置き換え案を作ってください。get_task_failure で失敗の内容と Worker のメモを読み、説明、完了条件、追加するファイルを提案してから draft_supersede で案を出してください。追加するファイルはディレクトリではなく 1 件ずつ、8 件までです。確定は人が Workplace で行います。`,
+        `${ref ?? id} の置き換え案を作ってください。get_task_failure で失敗の内容と Worker のメモを読んでください。Worker が求めたファイル（scopeRequest）は未確認の主張です。説明、完了条件、追加するファイルを draft_supersede で提案してください。追加はファイル単位で 8 件までです。確定は人が Workplace で行います。`,
         status,
         focusConcierge,
         "Concierge に下書きを入れました。送るまで何も起きません。",
@@ -6762,7 +6866,7 @@ function taskChangeActions(
     );
     if (hasDraft) {
       buttons.append(chip("Concierge の案があります", "attention"));
-      start("supersede", "Concierge の案を開く", true);
+      start("supersede", "Concierge の案を開く", "concierge-draft");
     }
   }
   if (canWithdraw) start("withdraw", "この Task を取り下げる");
@@ -7224,7 +7328,7 @@ export function problemActions(
       area,
       buttons,
       status,
-      taskChange.accepted,
+      taskChange,
     );
   return area;
 }
@@ -9332,7 +9436,10 @@ export function createHostPanel(
                       focusConcierge,
                       () => void refresh(),
                       undefined,
-                      { accepted: () => void refresh() },
+                      {
+                        accepted: () => void refresh(),
+                        hasWorkerSignal: !!workerScopeRequest(detail),
+                      },
                     )
                   : undefined,
                 detail.hostCheckJob

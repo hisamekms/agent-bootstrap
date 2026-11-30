@@ -1,7 +1,10 @@
 import { declarationFailureNote } from "../environments/declarations.ts";
 import { codexFailureActions, isCodexFailureCode } from "../codex-exec.ts";
 import { escapeTerminalControls } from "./analysis.ts";
-import { workerNoChangesReason } from "./operator-attention.ts";
+import {
+  workerNoChangesReason,
+  workerNeedsScopeReason,
+} from "./operator-attention.ts";
 
 export function safeErrorClass(value: unknown): string | undefined {
   if (
@@ -42,16 +45,18 @@ export function executionDisplay(result: unknown): {
   const next =
     code === "no-changes"
       ? workerNoChangesReason
-      : isCodexFailureCode(code)
-        ? codexFailureActions[code]
-        : "next" in result &&
-            typeof result.next === "string" &&
-            (code === "secret-test-required" ||
-              code === "env-missing" ||
-              (code === "env-build-failed" &&
-                result.next === declarationFailureNote))
-          ? result.next
-          : undefined;
+      : code === "needs-scope"
+        ? workerNeedsScopeReason
+        : isCodexFailureCode(code)
+          ? codexFailureActions[code]
+          : "next" in result &&
+              typeof result.next === "string" &&
+              (code === "secret-test-required" ||
+                code === "env-missing" ||
+                (code === "env-build-failed" &&
+                  result.next === declarationFailureNote))
+            ? result.next
+            : undefined;
   return {
     code: escapeTerminalControls(boundField(code)),
     ...(errorClass && { errorClass }),

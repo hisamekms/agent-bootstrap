@@ -213,6 +213,8 @@ async function fixture(
   const extracted = new Map<string, string>();
   const policies: EgressPolicy[] = [];
   let workerOutcome = 0;
+  let scopeRequest: Uint8Array | undefined;
+  let scopeRequestUnavailable = false;
   const digest = "a".repeat(64);
   const create = async (spec: SandboxSpec, id: string = randomUUID()) => {
     specs.push(spec);
@@ -264,6 +266,10 @@ async function fixture(
         files: [],
         tree: await tarOf(dir),
         ...(message ? { message } : {}),
+        ...(scopeRequest ? { scopeRequest } : {}),
+        ...(scopeRequestUnavailable
+          ? { scopeRequestUnavailable: true as const }
+          : {}),
       };
     },
     async destroy() {},
@@ -319,6 +325,10 @@ async function fixture(
     seen,
     leftovers,
     fail: () => (workerOutcome = 1),
+    signal: (bytes: Uint8Array | "unavailable") => {
+      if (bytes === "unavailable") scopeRequestUnavailable = true;
+      else scopeRequest = bytes;
+    },
   };
 }
 
@@ -677,6 +687,91 @@ test("a configured Worker with no changes is denied before its missing message i
   const events = await f.journal.read();
   assert.equal(events.at(-1)?.kind, "denied");
   assert.ok(!events.some(({ kind }) => kind === "candidate.message-rejected"));
+});
+
+test("tree scope evidence only follows a successful zero-change denial", async (t) => {
+  const request = Buffer.from(
+    JSON.stringify({
+      outcome: "needs-scope",
+      paths: ["README.md"],
+      reason: "Update the docs",
+    }),
+  );
+  const f = await fixture(t, { scope: ["src/"] });
+  f.edits.push(async () => {});
+  f.signal(request);
+  const reasonDigest = createHash("sha256")
+    .update("Update the docs")
+    .digest("hex");
+  await assert.rejects(f.flow.prepareCandidate(), {
+    code: "needs-scope",
+    scopeRequest: { paths: ["README.md"], reasonDigest, reasonBytes: 15 },
+  });
+  const [denied, signal] = (await f.journal.read()).slice(-2);
+  assert.partialDeepStrictEqual(denied, {
+    kind: "denied",
+    reason: "no-changes",
+  });
+  assert.partialDeepStrictEqual(signal, {
+    kind: "scope.requested",
+    status: "valid",
+    paths: ["README.md"],
+    reasonDigest,
+    reasonBytes: 15,
+    notes: reasonDigest,
+  });
+
+  const changed = await fixture(t, { scope: ["src/"] });
+  changed.signal(request);
+  changed.edits.push(async (dir) =>
+    writeFile(join(dir, "src/a.ts"), "different\n"),
+  );
+  await changed.flow.prepareCandidate();
+  assert.ok(
+    !(await changed.journal.read()).some(
+      ({ kind }) => kind === "scope.requested",
+    ),
+  );
+
+  const outOfScope = await fixture(t, { scope: ["src/"] });
+  outOfScope.signal(request);
+  outOfScope.edits.push(async (dir) =>
+    writeFile(join(dir, "README.md"), "outside\n"),
+  );
+  await assert.rejects(outOfScope.flow.prepareCandidate(), /eligible change/);
+  assert.ok(
+    !(await outOfScope.journal.read()).some(
+      ({ kind }) => kind === "scope.requested",
+    ),
+  );
+
+  const failed = await fixture(t, { scope: ["src/"] });
+  failed.signal(request);
+  failed.edits.push(async () => {});
+  failed.fail();
+  await assert.rejects(failed.flow.prepareCandidate(), /eligible change/);
+  assert.ok(
+    !(await failed.journal.read()).some(
+      ({ kind }) => kind === "scope.requested",
+    ),
+  );
+});
+
+test("invalid and unavailable Worker scope evidence preserve no-changes", async (t) => {
+  for (const [bytes, cause] of [
+    [Buffer.from("{"), "invalid-json"],
+    ["unavailable", "unavailable"],
+  ] as const) {
+    const f = await fixture(t, { scope: ["src/"] });
+    f.edits.push(async () => {});
+    f.signal(bytes);
+    await assert.rejects(f.flow.prepareCandidate(), { code: "no-changes" });
+    assert.partialDeepStrictEqual((await f.journal.read()).at(-1), {
+      kind: "scope.requested",
+      status: "invalid",
+      cause,
+    });
+  }
 });
 
 test("missing, invalid UTF-8, empty and oversized Worker proposals get a host subject", async (t) => {

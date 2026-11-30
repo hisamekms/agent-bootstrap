@@ -50,6 +50,7 @@ import {
   VERIFICATION_TAIL_LIMIT,
   VERIFICATION_TAIL_PATH,
   VERIFICATION_TIMEOUT_LIMIT_MS,
+  WORKER_SCOPE_REQUEST_PATH,
   type SandboxSpec,
   type TerminalCommand,
 } from "../src/sandbox-runtime.ts";
@@ -212,6 +213,16 @@ if (args[0] === '--version') {
       else if (!String(command[2]).includes('mode=plain;')) fail();
     } else if (mode !== 'verification-timeout-tail') fail();
     process.stdout.write(Buffer.alloc(${VERIFICATION_TAIL_LIMIT}, 't'));
+  }
+  else if (command[0] === '/bin/sh' && String(command[2]).includes('p=${WORKER_SCOPE_REQUEST_PATH};')) {
+    const limit = Number(command[2].match(/head -c ([0-9]+)/)?.[1]);
+    if (!limit) fail();
+    if (mode === 'scope-symlink' || mode === 'scope-directory') process.exitCode = 4;
+    else if (mode === 'scope-found') console.log(Buffer.from('scope request').toString('base64'));
+    else if (mode === 'scope-oversize') console.log(Buffer.alloc(limit).toString('base64'));
+    else if (mode === 'scope-unreadable') console.error('head: cannot open needs-scope.json');
+    else if (mode === 'scope-open-error') process.exitCode = 2;
+    else process.exitCode = 3;
   }
   else if (command[0] === '/bin/sh' && (String(command[2]).includes('p=/tmp/agent-bootstrap/commit-message;') || String(command[2]).includes('p=${VERIFICATION_TAIL_PATH};'))) {
     const limit = Number(command[2].match(/head -c ([0-9]+)/)?.[1]);
@@ -2007,6 +2018,46 @@ test("tree collection bounds message reads and ignores oversized, swapped and no
     await f.runtime.destroy(handle);
     await assertCleanup(f);
   }
+});
+
+test("tree collection reports missing, collected and unavailable scope requests", async (t) => {
+  const f = await fixture(t);
+  const handle = await f.runtime.create({});
+  for (const mode of [
+    "scope-missing",
+    "scope-found",
+    "scope-oversize",
+    "scope-symlink",
+    "scope-directory",
+    "scope-unreadable",
+    "scope-open-error",
+  ]) {
+    await f.setMode(mode);
+    const result = await f.runtime.collect(handle, { tree: true });
+    assert.equal(
+      result.scopeRequest && text(result.scopeRequest),
+      mode === "scope-found" ? "scope request" : undefined,
+      mode,
+    );
+    assert.equal(
+      result.scopeRequestUnavailable,
+      mode === "scope-missing" || mode === "scope-found" ? undefined : true,
+      mode,
+    );
+    assert.equal(text(result.tree!), "TREE-BYTES");
+  }
+  const scopeReads = (await f.events()).filter(({ args }) =>
+    args.at(-1)?.includes(WORKER_SCOPE_REQUEST_PATH),
+  );
+  assert.equal(scopeReads.length, 7);
+  const script = scopeReads[0]!.args.at(-1)!;
+  assert.match(script, /\[ ! -L "\$\{p%\/\*\}" \] \|\| exit 4/);
+  assert.match(script, /\[ ! -L "\$p" \] \|\| exit 4/);
+  assert.match(script, /exec 3<"\$p"/);
+  assert.match(script, /readlink \/proc\/\$\$\/fd\/3/);
+  assert.match(script, /head -c 4097 <&3 \| base64/);
+  await f.runtime.destroy(handle);
+  await assertCleanup(f);
 });
 
 test("tree collection failures and oversized tars clean up", async (t) => {
