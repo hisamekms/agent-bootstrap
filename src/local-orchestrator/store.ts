@@ -2904,9 +2904,11 @@ export class OrchestratorStore {
     )!;
     return {
       confirm: `withdraw-task ${task.ref} ${task.retries}`,
+      // Pin only what the preview showed, so unrelated Task progress in the
+      // Goal does not invalidate the confirmation.
       revision: contentDigest({
         task: this.#taskChangeRevision(task),
-        progress,
+        goalOutcome: goalWithdrawalOutcome(progress, dependents.length > 0),
         hasDependents: dependents.length > 0,
       }),
       progress,
