@@ -183,7 +183,6 @@ function openChannel() {
 }
 const channel = token ? openChannel() : undefined;
 const panel = createHostPanel(channel, () => {
-  if (conversation.hidden) toggleFullscreen();
   drawer.open();
   term.focus();
 });
@@ -286,21 +285,6 @@ if (channel) {
   setTerminalState("unavailable");
 }
 
-const fullscreen = element("fullscreen");
-function toggleFullscreen() {
-  const full = workplace.classList.toggle("full");
-  const moveFocus = full && conversation.contains(document.activeElement);
-  conversation.hidden = full;
-  drawer.updateOverlay();
-  drawerResizer.update();
-  const label = full ? "全画面を終了" : "全画面にする";
-  fullscreen.setAttribute("aria-pressed", String(full));
-  fullscreen.setAttribute("aria-label", label);
-  fullscreen.title = `${label}（F）`;
-  if (moveFocus) fullscreen.focus();
-  if (!full) requestAnimationFrame(fitTerminal);
-}
-fullscreen.addEventListener("click", toggleFullscreen);
 document.addEventListener("keydown", (event) => {
   if (event.defaultPrevented || event.isComposing) return;
   if (event.key === "Escape" && panel.closeNow()) {
@@ -316,29 +300,7 @@ document.addEventListener("keydown", (event) => {
     )
   ) {
     if (panel.closeSettings()) event.preventDefault();
-    else if (conversation.hidden) {
-      event.preventDefault();
-      toggleFullscreen();
-    }
   }
-  if (
-    event.key.toLowerCase() !== "f" ||
-    event.repeat ||
-    event.ctrlKey ||
-    event.metaKey ||
-    event.altKey
-  )
-    return;
-  const focus = document.activeElement;
-  if (
-    conversation.contains(focus) ||
-    focus?.closest(
-      "input, textarea, select, [contenteditable]:not([contenteditable=false])",
-    )
-  )
-    return;
-  event.preventDefault();
-  toggleFullscreen();
 });
 
 const themeKey = "workplace-theme";

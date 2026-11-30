@@ -80,7 +80,7 @@ test("the workplace serves three self-contained assets under its strict CSP", as
     html,
     /id="now-popover"[^>]*role="dialog"[^>]*tabindex="-1"[^>]*hidden/,
   );
-  assert.ok(html.indexOf('id="now-toggle"') < html.indexOf('id="fullscreen"'));
+  assert.ok(!html.includes('id="fullscreen"'));
   const connection = html.match(/<span\b[^>]*id="connection"[^>]*>/)?.[0];
   assert.ok(connection);
   assert.match(connection, /role="img"/);

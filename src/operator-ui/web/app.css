@@ -656,9 +656,6 @@ ol {
   height: 100dvh;
   overflow: hidden;
 }
-#workplace.full {
-  grid-template-columns: minmax(0, 1fr);
-}
 #conversation {
   position: relative;
   min-height: 0;
@@ -731,7 +728,7 @@ ol {
   #drawer-resizer {
     display: none;
   }
-  #workplace:not(.full) {
+  #workplace {
     grid-template-columns: minmax(0, 1fr) var(--conversation-rail);
   }
   #drawer-backdrop {
@@ -1533,15 +1530,6 @@ pre,
   .setpanel {
     flex-basis: 100%;
   }
-}
-
-#fullscreen .icon-collapse,
-#fullscreen[aria-pressed="true"] .icon-expand {
-  display: none;
-}
-
-#fullscreen[aria-pressed="true"] .icon-collapse {
-  display: block;
 }
 
 /* Before the script runs, follow the OS so a light setup does not flash dark. */
