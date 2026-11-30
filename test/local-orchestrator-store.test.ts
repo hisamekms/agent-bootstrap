@@ -369,11 +369,15 @@ test("discard without a PR cancels the Goal and audits the binding", async () =>
   const invalid = { ...withoutPr, expectedClosedPrNumber: 1 };
   assert.throws(
     () =>
-      store.assertGoalDiscardable(id, invalid as unknown as GoalDiscardBinding),
+      store.assertGoalDiscardable(
+        id,
+        invalid as unknown as GoalDiscardBinding,
+        "cli",
+      ),
     { code: "invalid-params" },
   );
   const head = "a".repeat(40);
-  store.assertGoalDiscardable(id, withoutPr);
+  store.assertGoalDiscardable(id, withoutPr, "cli");
   await store.discardGoal(
     id,
     head,
@@ -401,7 +405,7 @@ test("discard without a PR cancels the Goal and audits the binding", async () =>
       data: { head, origin, withoutPr: true },
     },
   ]);
-  assert.throws(() => store.assertGoalDiscardable(id, withoutPr), {
+  assert.throws(() => store.assertGoalDiscardable(id, withoutPr, "cli"), {
     code: "goal-inactive",
   });
   const done = goalId();
@@ -410,7 +414,7 @@ test("discard without a PR cancels the Goal and audits the binding", async () =>
     db.query("UPDATE goals SET status = 'done' WHERE id = ? RETURNING id").get(
       done,
     );
-    assert.throws(() => store.assertGoalDiscardable(done, withoutPr), {
+    assert.throws(() => store.assertGoalDiscardable(done, withoutPr, "cli"), {
       code: "goal-inactive",
     });
   } finally {
@@ -634,7 +638,7 @@ test("discard cancels a queued host decomposition with the Goal", async () => {
     store.discardGoal(id, null, async () => {
       refChecks++;
     });
-  store.assertGoalDiscardable(id);
+  store.assertGoalDiscardable(id, undefined, "cli");
   const db = new Database(filename);
   try {
     db.exec(`
@@ -676,7 +680,9 @@ test("discard keeps a Goal with a running host decomposition busy", async () => 
   const id = goalId();
   const executionId = store.enqueueGoalDecomposition(id)!;
   store.startExecution(executionId);
-  assert.throws(() => store.assertGoalDiscardable(id), { code: "goal-busy" });
+  assert.throws(() => store.assertGoalDiscardable(id, undefined, "cli"), {
+    code: "goal-busy",
+  });
   await assert.rejects(
     store.discardGoal(id, null, async () =>
       assert.fail("unexpected ref deletion"),

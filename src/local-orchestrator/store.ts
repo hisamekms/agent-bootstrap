@@ -6838,8 +6838,8 @@ ${result.tail}`,
 
   assertGoalDiscardable(
     goalId: string,
-    binding?: GoalDiscardBinding,
-    channel: SettingsOrigin = "cli",
+    binding: GoalDiscardBinding | undefined,
+    channel: SettingsOrigin,
   ): void {
     this.#read(() =>
       this.#eligibleGoalDiscard(

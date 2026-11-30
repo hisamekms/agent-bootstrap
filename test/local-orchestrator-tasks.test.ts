@@ -1614,6 +1614,7 @@ test(
       goalId: key,
       branch: goalBranch(f.goalId),
       head: f.next,
+      withoutPr: true,
     });
     assert.equal(f.head(), f.next);
     assert.equal(store.getGoal(f.goalId)?.status, "active");
@@ -1677,12 +1678,13 @@ test(
       goalId: f.goalId,
       branch: goalBranch(f.goalId),
       head: null,
+      withoutPr: true,
     });
     assert.partialDeepStrictEqual(
       store.listEvents({ subjectId: f.goalId, limit: 1 })[0],
       {
         kind: "goal.status",
-        data: { status: "cancelled", discardedHead: null },
+        data: { status: "cancelled", discardedHead: null, withoutPr: true },
       },
     );
   },
