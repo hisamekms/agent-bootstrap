@@ -207,6 +207,16 @@ class TestElement extends EventTarget {
   }
 }
 
+function hasPhraseInput(root: TestElement) {
+  return Boolean(
+    root.find(
+      (node) =>
+        node.tag === "input" &&
+        node.attributes.get("aria-label") !== "PR タイトル",
+    ),
+  );
+}
+
 function byName(root: TestElement, name: string | RegExp) {
   return root.find((node) => {
     const label = node.attributes.get("aria-label");
@@ -315,7 +325,7 @@ const id = "proposal";
 const first = "a".repeat(64);
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
 
-test("Goal base controls show both commits and require the fresh preview phrase", async (t) => {
+test("Goal base controls show both commits and send the fresh preview phrase", async (t) => {
   const { click, findAction } = decisionDocument(t);
   const first = { from: "1".repeat(40), to: "2".repeat(40) };
   const fresh = { from: first.from, to: "3".repeat(40) };
@@ -349,18 +359,23 @@ test("Goal base controls show both commits and require the fresh preview phrase"
   click("base:goal-id", root);
   await settle();
   assert.match(root.textContent, /111111111111 → 333333333333/);
-  assert.ok(findAction("base:goal-id:confirm", root)?.disabled);
-  const input = root.find(
-    (node) => node.attributes.get("aria-label") === "確認の文言",
-  )!;
-  input.value = "update-goal-base G1 333333333333";
-  input.dispatchEvent(new Event("input"));
+  assert.equal(hasPhraseInput(root), false);
+  assert.doesNotMatch(root.textContent, /update-goal-base/);
+  const submit = findAction("base:goal-id:confirm", root)!;
+  assert.equal(submit.disabled, false);
   click("base:goal-id:confirm", root);
+  // A second click while the request is in flight sends nothing more.
+  assert.equal(submit.disabled, true);
+  submit.dispatchEvent(new Event("click"));
   await settle();
   assert.deepEqual(requests, [
-    { id: "goal-id", confirm: input.value, ...fresh },
+    { id: "goal-id", confirm: "update-goal-base G1 333333333333", ...fresh },
   ]);
   assert.match(root.textContent, /状況が変わりました/);
+  // The stale rejection leaves a fresh preview one step away.
+  assert.equal(findAction("base:goal-id:confirm", root), undefined);
+  assert.equal(document.activeElement, findAction("base:goal-id", root));
+  assert.equal(findAction("base:goal-id", root)?.disabled, false);
   assert.deepEqual(refreshes, [
     ["状況が変わりました。最新の内容を確認してください。", false],
   ]);
@@ -368,11 +383,6 @@ test("Goal base controls show both commits and require the fresh preview phrase"
   // A view hidden mid-request reports that its status went unseen.
   click("base:goal-id", root);
   await settle();
-  const again = root.find(
-    (node) => node.attributes.get("aria-label") === "確認の文言",
-  )!;
-  again.value = "update-goal-base G1 333333333333";
-  again.dispatchEvent(new Event("input"));
   click("base:goal-id:confirm", root);
   view.hidden = true;
   await settle();
@@ -2675,13 +2685,7 @@ test("Goal row actions reuse the existing confirmation payloads and navigation",
     click(key, goals);
     await settle();
     assert.equal(calls("goal.publish").length, before);
-    assert.equal(findAction(`${key}:confirm`, goals)?.disabled, true);
-    const input = byName(goals, "確認の文言")!;
-    input.value = "publish-goal wrong";
-    input.dispatchEvent(new Event("input"));
-    assert.equal(findAction(`${key}:confirm`, goals)?.disabled, true);
-    input.value = confirm;
-    input.dispatchEvent(new Event("input"));
+    assert.equal(hasPhraseInput(goals), false);
     const title = byName(goals, "PR タイトル");
     if (goal === failing) {
       assert.ok(title);
@@ -3450,14 +3454,13 @@ for (const status of ["tampered", "interrupted", "host-fault"] as const)
     assert.match(goals.visibleText, /fixture-check/);
     click("clear-host-check", goals);
     await settle();
-    assert.equal(findAction("clear-host-check:confirm", goals)?.disabled, true);
     assert.deepEqual(requests, []);
-    const input = byName(goals, "確認の文言")!;
-    input.value = "clear-interrupted-host-check check-a";
-    input.dispatchEvent(new Event("input"));
+    assert.equal(hasPhraseInput(goals), false);
     click("clear-host-check:confirm", goals);
     await settle();
-    assert.deepEqual(requests, [{ id: "check-a", confirm: input.value }]);
+    assert.deepEqual(requests, [
+      { id: "check-a", confirm: "clear-interrupted-host-check check-a" },
+    ]);
     assert.equal(findAction("clear-host-check", goals), undefined);
   });
 
@@ -3883,11 +3886,6 @@ test("Goal publishing binds the fresh head and refreshes conflicts before accept
       ) as unknown as TestElement[]),
     );
   }
-  function enter(phrase: string) {
-    const input = byName(root, "確認の文言")!;
-    input.value = phrase;
-    input.dispatchEvent(new Event("input"));
-  }
   render();
   assert.equal(findAction(key, root)?.textContent, "もう一度送る");
   assert.ok(findAction(`publish-discard:${id}`, root));
@@ -3895,18 +3893,18 @@ test("Goal publishing binds the fresh head and refreshes conflicts before accept
   assert.match(root.textContent, /クローズ済み/);
   click(key, root);
   await settle();
-  assert.equal(findAction(`${key}:confirm`, root)?.disabled, true);
-  enter("publish-goal G13 777777777777");
+  assert.equal(hasPhraseInput(root), false);
   goal = { ...goal, publishPreview: { expectedHead: second } };
   click(`${key}:confirm`, root);
   await settle();
   assert.match(root.visibleText, /Goal の先端が変更された/);
   assert.equal(findAction(`${key}:confirm`, root), undefined);
+  assert.equal(
+    (document.activeElement as unknown as TestElement | null)?.dataset.focusKey,
+    key,
+  );
   click(key, root);
   await settle();
-  enter("publish-goal G13 777777777777");
-  assert.equal(findAction(`${key}:confirm`, root)?.disabled, true);
-  enter("publish-goal G13 888888888888");
   click(`${key}:confirm`, root);
   await settle();
   assert.deepEqual(requests, [
@@ -3964,9 +3962,7 @@ test("Workplace offers a PR title in the publish retry confirmation", async (t) 
   click(key, root);
   await settle();
   byName(root, "PR タイトル")!.value = "fix(docs): 手順を修正";
-  const confirm = byName(root, "確認の文言")!;
-  confirm.value = "publish-goal G13 777777777777";
-  confirm.dispatchEvent(new Event("input"));
+  assert.equal(hasPhraseInput(root), false);
   click(`${key}:confirm`, root);
   await settle();
   assert.deepEqual(requests, [
@@ -3974,7 +3970,10 @@ test("Workplace offers a PR title in the publish retry confirmation", async (t) 
       id: goal.id,
       expectedHead: goal.publishPreview!.expectedHead,
       expectedPr: null,
-      confirm: confirm.value,
+      confirm: goalPublishConfirmation(
+        goal.ref,
+        goal.publishPreview!.expectedHead,
+      ),
       operatorTitle: "fix(docs): 手順を修正",
     },
   ]);
@@ -5825,6 +5824,13 @@ test("Problem and Task views confirm retirement and link to the replacement", as
     }
     return commitWithdrawal(params);
   };
+  const commitSupersede = methods["task.supersede"];
+  const supersedeFailures = ["session-busy", "confirmation-mismatch"];
+  methods["task.supersede"] = (params) => {
+    const failure = supersedeFailures.shift();
+    if (failure) throw new Error(failure);
+    return commitSupersede(params);
+  };
   methods["task.withdrawPreview"] = ({ id }) => ({
     ...withdraw({ id }),
     dependents: [
@@ -5871,7 +5877,7 @@ test("Problem and Task views confirm retirement and link to the replacement", as
     `AI の記述 ${html}`,
   );
   assert.equal(problems.querySelector("img"), undefined);
-  assert.equal(findAction(`${withdrawKey}:phrase`, problems), undefined);
+  assert.equal(hasPhraseInput(problems), false);
   assert.equal(findAction(`${withdrawKey}:confirm`, problems), undefined);
   click(`${withdrawKey}:cancel`, problems);
   assert.equal(document.activeElement, findAction(withdrawKey, problems));
@@ -5946,16 +5952,18 @@ test("Problem and Task views confirm retirement and link to the replacement", as
     addedPaths,
   };
   const preview = methods["task.supersedePreview"](previewParams);
-  const enterConfirmation = () => {
-    const phrase = findAction(`${replaceKey}:phrase`, problems)!;
+  const readyToConfirm = () => {
+    assert.equal(hasPhraseInput(problems), false);
+    assert.doesNotMatch(problems.visibleText, /supersede-task/);
     const submit = findAction(`${replaceKey}:confirm`, problems)!;
-    assert.equal(submit.disabled, true);
-    edit(phrase, preview.confirm + " ");
-    assert.equal(submit.disabled, true);
-    edit(phrase, preview.confirm);
+    assert.equal(submit.textContent, "置き換えを確定");
     assert.equal(submit.disabled, false);
+    assert.equal(
+      document.activeElement,
+      problems.querySelector(".task-scope-delta"),
+    );
   };
-  enterConfirmation();
+  readyToConfirm();
   edit(description, html + " revised");
   edit(criterion, "Revised criterion");
   assert.equal(findAction(`${replaceKey}:confirm`, problems), undefined);
@@ -5968,21 +5976,43 @@ test("Problem and Task views confirm retirement and link to the replacement", as
   edit(criterion, "Original\ncriterion");
   click(`${replaceKey}:preview`, problems);
   await settle();
-  enterConfirmation();
+  readyToConfirm();
+  const submit = findAction(`${replaceKey}:confirm`, problems)!;
+  click(`${replaceKey}:confirm`, problems);
+  assert.equal(submit.disabled, true);
+  submit.dispatchEvent(new Event("click"));
+  await settle();
+  // A refusal unrelated to the preview keeps the button for another try.
+  assert.match(
+    problems.visibleText,
+    /Task の実行が終わってから操作してください/,
+  );
+  assert.equal(submit.disabled, false);
+  assert.equal(document.activeElement, submit);
+  click(`${replaceKey}:confirm`, problems);
+  await settle();
+  // A stale preview drops the button and returns to the preview step.
+  assert.match(problems.visibleText, /確認の内容が変わりました/);
+  assert.equal(findAction(`${replaceKey}:confirm`, problems), undefined);
+  assert.equal(
+    document.activeElement,
+    findAction(`${replaceKey}:preview`, problems),
+  );
+  click(`${replaceKey}:preview`, problems);
+  await settle();
+  readyToConfirm();
   click(`${replaceKey}:confirm`, problems);
   await settle();
   assert.deepEqual(
     requests.filter(([method]) => method === "task.supersede"),
-    [
-      [
-        "task.supersede",
-        {
-          ...previewParams,
-          confirm: preview.confirm,
-          revision: preview.revision,
-        },
-      ],
-    ],
+    Array.from({ length: 3 }, () => [
+      "task.supersede",
+      {
+        ...previewParams,
+        confirm: preview.confirm,
+        revision: preview.revision,
+      },
+    ]),
   );
   const superseded = methods["task.get"]({ id }).retired;
   assert.ok(superseded?.kind === "superseded");
@@ -5998,16 +6028,24 @@ test("Problem and Task views confirm retirement and link to the replacement", as
   const replacementKey = `task-withdraw:${replacement.id}`;
   click(replacementKey, goals);
   await settle();
-  const phrase = findAction(`${replacementKey}:phrase`, goals)!;
+  assert.equal(hasPhraseInput(goals), false);
   const confirm = findAction(`${replacementKey}:confirm`, goals)!;
-  assert.equal(confirm.disabled, true);
-  const withdrawal = withdraw({ id: replacement.id });
-  edit(phrase, withdrawal.confirm);
-  click(`${replacementKey}:confirm`, goals);
-  await settle();
-  assert.match(goals.visibleText, /確認の内容が変わりました/);
-  assert.equal(phrase.disabled, false);
+  assert.equal(confirm.textContent, "取り下げを確定");
   assert.equal(confirm.disabled, false);
+  const withdrawal = withdraw({ id: replacement.id });
+  click(`${replacementKey}:confirm`, goals);
+  assert.equal(confirm.disabled, true);
+  await settle();
+  // A stale phrase cannot succeed again: the operator previews once more.
+  assert.match(goals.visibleText, /確認の内容が変わりました/);
+  assert.equal(findAction(`${replacementKey}:confirm`, goals), undefined);
+  const again = findAction(`${replacementKey}:preview`, goals)!;
+  assert.equal(again.textContent, "もう一度確認する");
+  assert.equal(document.activeElement, again);
+  click(`${replacementKey}:preview`, goals);
+  await settle();
+  assert.equal(findAction(`${replacementKey}:preview`, goals), undefined);
+  assert.doesNotMatch(goals.visibleText, /確認の内容が変わりました/);
   click(`${replacementKey}:confirm`, goals);
   await settle();
   assert.deepEqual(
