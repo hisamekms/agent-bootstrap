@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants, lstatSync } from "node:fs";
 import {
@@ -60,9 +60,20 @@ export interface LocalGitIntegrationConfig {
 
 const fileLimit = 256 * 1024;
 const outputLimit = 1024 * 1024;
+export const blobPrefixLimit = 8 * 1024 * 1024;
 const oidPattern = /^[a-f0-9]{40}$/;
 const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const pendingGoalExports = new Map<string, Promise<void>>();
+export type GitDiffFile = {
+  path: string;
+  oldMode: string;
+  newMode: string;
+  oldOid: string;
+  newOid: string;
+  added: number | null;
+  removed: number | null;
+};
+
 type FileExpectation = { readonly path: string };
 
 export function workerGitConfig(sparse?: "cone" | "patterns"): string {
@@ -331,12 +342,15 @@ function hasGitDiagnostics(stderr: Buffer) {
 
 function treeDiffArgs(base: string, head: string) {
   return [
+    "-c",
+    `attr.tree=${emptyTree}`,
     "diff-tree",
     "--no-commit-id",
     "--raw",
     "-r",
     "-z",
     "--no-renames",
+    "--no-abbrev",
     "--full-index",
     "--no-ext-diff",
     "--no-textconv",
@@ -360,7 +374,7 @@ function parseTreeDiff(
   if (fields.pop() !== "" || fields.length % 2 !== 0)
     throw new GitIntegrationError("invalid-candidate");
   const modes = new Set(["100644", "100755", "120000"]);
-  const changes: { path: string; oldMode: string; newMode: string }[] = [];
+  const changes: Omit<GitDiffFile, "added" | "removed">[] = [];
   const symlinks: { path: string; oid: string }[] = [];
   const seen = new Set<string>();
   for (let i = 0; i < fields.length; i += 2) {
@@ -403,7 +417,13 @@ function parseTreeDiff(
       throw new GitIntegrationError("invalid-candidate");
     if (seen.has(path)) throw new GitIntegrationError("invalid-candidate");
     seen.add(path);
-    changes.push({ path, oldMode, newMode });
+    changes.push({
+      path,
+      oldMode,
+      newMode,
+      oldOid: meta[3]!,
+      newOid: meta[4]!,
+    });
     if (newMode === "120000") symlinks.push({ path, oid: meta[4]! });
     if (changes.length > changeCountLimit)
       throw new GitIntegrationError("invalid-candidate");
@@ -829,6 +849,97 @@ export class LocalGitIntegration {
     });
   }
 
+  async blobSizes(oids: readonly string[]): Promise<Map<string, number>> {
+    const objects = [...new Set(oids.map(oid))];
+    if (!objects.length) return new Map();
+    await this.#repository();
+    const output = await this.#run(["cat-file", "--batch-check"], {
+      gitDir: this.#config.repository,
+      cwd: this.#config.repository,
+      input: Buffer.from(objects.join("\n") + "\n"),
+      maxBuffer: Math.max(4096, objects.length * 64),
+    });
+    const rows = output.toString("utf8").split("\n");
+    if (rows.pop() !== "" || rows.length !== objects.length)
+      throw new GitIntegrationError("invalid-object");
+    return new Map(
+      objects.map((object, index) => {
+        const match = /^([a-f0-9]{40}) blob (\d+)$/.exec(rows[index]!);
+        const size = Number(match?.[2]);
+        if (match?.[1] !== object || !Number.isSafeInteger(size))
+          throw new GitIntegrationError("invalid-object");
+        return [object, size];
+      }),
+    );
+  }
+
+  async blobPrefix(
+    blob: string,
+    limit: number,
+  ): Promise<{ bytes: Buffer; size: number }> {
+    if (!Number.isSafeInteger(limit) || limit < 0 || limit > blobPrefixLimit)
+      throw new GitIntegrationError("invalid-input");
+    const size = (await this.blobSizes([blob])).get(blob)!;
+    if (!limit) return { bytes: Buffer.alloc(0), size };
+    // Keep only the requested prefix and stop Git if the blob continues.
+    const bytes = Buffer.alloc(Math.min(size, limit));
+
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn(
+        this.#config.binary,
+        [
+          `--git-dir=${this.#config.repository}`,
+          "--no-pager",
+          ...gitConfigArgs,
+          "cat-file",
+          "blob",
+          blob,
+        ],
+        {
+          cwd: this.#config.repository,
+          env: gitEnv,
+          stdio: ["ignore", "pipe", "ignore"],
+        },
+      );
+      let read = 0;
+      let stopped = false;
+      const fail = (code: GitIntegrationCode = "git-failed") => {
+        clearTimeout(timeout);
+        reject(new GitIntegrationError(code));
+      };
+      const timeout = setTimeout(() => {
+        child.kill("SIGKILL");
+        fail();
+      }, 10_000);
+      child.stdout.on("data", (chunk: Buffer) => {
+        if (stopped) return;
+        const remaining = bytes.length - read;
+        if (size <= limit && chunk.length > remaining) {
+          child.kill("SIGKILL");
+          fail("invalid-object");
+          return;
+        }
+        read += chunk.copy(bytes, read, 0, Math.min(chunk.length, remaining));
+        if (size > limit && read === bytes.length) {
+          stopped = true;
+          child.kill("SIGKILL");
+        }
+      });
+      child.once("error", () => fail());
+      child.once("close", (code, signal) => {
+        clearTimeout(timeout);
+        if (
+          read === bytes.length &&
+          (code === 0 || (stopped && signal === "SIGKILL"))
+        )
+          resolve();
+        else
+          fail(code === 0 && size <= limit ? "invalid-object" : "git-failed");
+      });
+    });
+    return { bytes, size };
+  }
+
   async candidateMessage(commit: string): Promise<Uint8Array> {
     oid(commit);
     await this.#repository();
@@ -1012,10 +1123,9 @@ export class LocalGitIntegration {
         throw new GitIntegrationError("invalid-candidate");
       }
     }
-    return changes.map(({ path, oldMode, newMode }) => ({
+    return changes.map(({ path, ...change }) => ({
       path,
-      oldMode,
-      newMode,
+      ...change,
       target: targets.get(path),
     }));
   }
@@ -1074,15 +1184,18 @@ export class LocalGitIntegration {
 
   async candidateChanges(base: string, candidate: string) {
     await this.#repository();
-    return (await this.#candidate(base, candidate)).sort((a, b) =>
-      a.path < b.path ? -1 : a.path > b.path ? 1 : 0,
-    );
+    return (await this.#candidate(base, candidate))
+      .map(({ path, oldMode, newMode, target }) => ({
+        path,
+        oldMode,
+        newMode,
+        target,
+      }))
+      .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   }
 
-  async diffSize(base: string, candidate: string) {
-    await this.#repository();
-    await this.#candidate(base, candidate);
-    const rows = (
+  async #diffNumstat(base: string, candidate: string) {
+    return (
       await this.#git([
         "-c",
         `attr.tree=${emptyTree}`,
@@ -1100,6 +1213,33 @@ export class LocalGitIntegration {
     )
       .toString("utf8")
       .split("\0");
+  }
+
+  async diffFiles(base: string, candidate: string): Promise<GitDiffFile[]> {
+    await this.#repository();
+    const changes = await this.#candidate(base, candidate);
+    const rows = await this.#diffNumstat(base, candidate);
+    if (rows.pop() !== "" || rows.length !== changes.length)
+      throw new GitIntegrationError("invalid-candidate");
+    return changes.map(({ path, oldMode, newMode, oldOid, newOid }, index) => {
+      const row = /^(\d+|-)\t(\d+|-)\t([\s\S]+)$/.exec(rows[index]!);
+      if (!row || row[3] !== path || (row[1] === "-") !== (row[2] === "-"))
+        throw new GitIntegrationError("invalid-candidate");
+      const added = row[1] === "-" ? null : Number(row[1]);
+      const removed = row[2] === "-" ? null : Number(row[2]);
+      if (
+        (added !== null && !Number.isSafeInteger(added)) ||
+        (removed !== null && !Number.isSafeInteger(removed))
+      )
+        throw new GitIntegrationError("invalid-candidate");
+      return { path, oldMode, newMode, oldOid, newOid, added, removed };
+    });
+  }
+
+  async diffSize(base: string, candidate: string) {
+    await this.#repository();
+    await this.#candidate(base, candidate);
+    const rows = await this.#diffNumstat(base, candidate);
     if (rows.pop() !== "") throw new GitIntegrationError("invalid-candidate");
     let changedLines: number | null = 0;
     for (const row of rows) {
@@ -1346,6 +1486,8 @@ export class LocalGitIntegration {
     return this.#git([
       "-c",
       `attr.tree=${emptyTree}`,
+      "-c",
+      "core.quotePath=true",
       "diff",
       "--no-ext-diff",
       "--no-textconv",

@@ -1,5 +1,8 @@
 import {
   isProposal,
+  isProposalFiles,
+  isProposalFileDiff,
+  isProposalFileContent,
   validReviewFindings,
   validRetryOffers,
   validTaskChanges,
@@ -94,6 +97,10 @@ export class WorkplaceChannel {
         resolve(value) {
           if (
             (method === "proposal.get" && !isProposal(value)) ||
+            (method === "proposal.files" && !isProposalFiles(value)) ||
+            (method === "proposal.fileDiff" && !isProposalFileDiff(value)) ||
+            (method === "proposal.fileContent" &&
+              !isProposalFileContent(value)) ||
             !validRetryOffers(method, value) ||
             !validTaskChanges(method, value) ||
             !validReviewFindings(method, value)

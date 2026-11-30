@@ -13,6 +13,7 @@ import {
   sectionTitle,
   textElement,
 } from "./dom.ts";
+import { diffViewer } from "./diff-viewer.ts";
 import {
   delegationPanel,
   goalDelegation,
@@ -796,6 +797,7 @@ function proposalWarnings(
 }
 
 function proposalEvidence(
+  channel: Pick<WorkplaceChannel, "request">,
   proposal: ReviewableProposal,
   pendingGates: readonly (keyof typeof gateLabels)[],
   compact = false,
@@ -942,6 +944,7 @@ function proposalEvidence(
       : []),
     evidence,
     ...(compact && proposal.kind === "integration" ? [] : [model]),
+    ...(proposal.kind === "integration" ? [diffViewer(channel, proposal)] : []),
     group(
       "details",
       "execution-conditions",
@@ -1893,7 +1896,12 @@ export function createInboxPanel(
     function renderEvidence() {
       if (viewed && !detail.hidden && !info.firstElementChild)
         info.replaceChildren(
-          proposalEvidence(viewed, answer?.agentGates ?? [], Boolean(compact)),
+          proposalEvidence(
+            channel,
+            viewed,
+            answer?.agentGates ?? [],
+            Boolean(compact),
+          ),
         );
     }
     async function load() {
@@ -4378,6 +4386,7 @@ function hostCheckBlock(
 }
 
 function hostCheckDecision(
+  channel: Pick<WorkplaceChannel, "request">,
   proposal: HostCheckProposal,
   title: string,
   canAnswer: () => boolean,
@@ -4392,7 +4401,6 @@ function hostCheckDecision(
   const hasPaths = protectedPaths.length > 0 || separateIntegration;
   const truncated =
     proposal.diffStatTruncated ||
-    proposal.patchTruncated ||
     proposal.protectedPathsOmitted > 0 ||
     proposal.humanReviewPathsOmitted > 0 ||
     proposal.checks.some(({ matchedPathsOmitted }) => matchedPathsOmitted > 0);
@@ -4567,17 +4575,17 @@ function hostCheckDecision(
           ? [
               textElement(
                 "p",
-                "表示を省略しています。承認は表示されていない変更にも及びます。承認前に GitHub または CLI で差分全体を確認してください。",
+                "表示を省略しています。承認は表示されていない変更にも及びます。",
+                "meta",
+              ),
+              textElement(
+                "p",
+                "変更全体は CLI の git diff でも確認できます。",
                 "meta",
               ),
             ]
           : []),
-        group(
-          "details",
-          "",
-          textElement("summary", "差分を表示"),
-          textElement("pre", proposal.patch, "model-content"),
-        ),
+        diffViewer(channel, proposal),
         ...(hasPaths
           ? [
               group(
@@ -8888,6 +8896,7 @@ export function createHostPanel(
       if (proposal.status !== "pending") throw new Error("invalid-transition");
       if (proposal.digest !== expected.digest) throw new Error("stale-digest");
       const form = hostCheckDecision(
+        channel,
         proposal,
         proposal.title ?? source.title ?? "",
         available,

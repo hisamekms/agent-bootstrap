@@ -1106,6 +1106,85 @@ export function createPreviewMethods(
   );
   const examples = [...proposalFixtures(main, active), ...hostCheckExamples];
   const proposals: Proposal[] = examples.map(({ proposal }) => proposal);
+  function previewProposalFile(id: string, path: string) {
+    const proposal = proposals.find((entry) => entry.id === id);
+    if (
+      (proposal?.kind !== "integration" && proposal?.kind !== "host-check") ||
+      path !== importPath
+    )
+      throw new PreviewError("not-found");
+    const before =
+      proposal.kind === "host-check"
+        ? ["export const trim = false;"]
+        : [
+            "export function readRow(cells: string[]) {",
+            "  const [date, amount, description] = cells;",
+            "  return { date, amount, description };",
+            "}",
+          ];
+    const after =
+      proposal.kind === "host-check"
+        ? ["export const trim = true;"]
+        : [
+            "export function readRow(",
+            "  headings: string[],",
+            "  cells: string[],",
+            ") {",
+            "  const keys = headings.map((heading) => heading.trim());",
+            "  const row = Object.fromEntries(",
+            '    keys.map((key, index) => [key, cells[index]?.trim() ?? ""]),',
+            "  );",
+            "  return {",
+            '    date: row.date ?? "",',
+            '    amount: row.amount ?? "",',
+            '    description: row.description ?? "",',
+            "  };",
+            "}",
+          ];
+    const content = after.join("\n") + "\n";
+    const range = (length: number) => (length === 1 ? "1" : `1,${length}`);
+    const patch = [
+      `@@ -${range(before.length)} +${range(after.length)} @@`,
+      ...before.map((line) => "-" + line),
+      ...after.map((line) => "+" + line),
+      "",
+    ].join("\n");
+    const section =
+      `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n` + patch;
+    const pin =
+      proposal.kind === "host-check"
+        ? proposal.diff
+        : {
+            base: baseCommit,
+            candidate,
+            digest: createHash("sha256").update(section).digest("hex"),
+          };
+    return {
+      binding: {
+        id,
+        digest: proposal.digest,
+        diffDigest: pin.digest,
+        base: pin.base,
+        candidate: pin.candidate,
+      },
+      file: {
+        path,
+        status: "modified" as const,
+        oldMode: "100644",
+        newMode: "100644",
+        binary: false,
+        symlink: false,
+      },
+      kind: proposal.kind,
+      humanReview: proposal.kind === "host-check",
+      added: after.length,
+      removed: before.length,
+      content,
+      patch,
+      patchBytes: new TextEncoder().encode(section).length,
+    };
+  }
+
   const rows: PanelInboxItem[] = examples.map(({ proposal, title }, index) => {
     const parent = goals.find(({ ref }) => ref === proposal.goalRef);
     const subjectTask = tasks.find(({ ref }) => ref === proposal.taskRef);
@@ -1979,6 +2058,42 @@ export function createPreviewMethods(
       const proposal = proposals.find((entry) => entry.id === id);
       if (!proposal) throw new PreviewError("not-found");
       return proposal;
+    },
+    "proposal.files": ({ id }) => {
+      const { binding, file, kind, humanReview, added, removed } =
+        previewProposalFile(id, importPath);
+      return {
+        ...binding,
+        kind,
+        files: [{ ...file, humanReview, outOfScope: false, added, removed }],
+        omitted: 0,
+      };
+    },
+    "proposal.fileDiff": ({ id, path }) => {
+      const { binding, file, patch, patchBytes } = previewProposalFile(
+        id,
+        path,
+      );
+      return {
+        ...binding,
+        ...file,
+        patch,
+        patchBytes,
+        truncated: false,
+        masked: false,
+      };
+    },
+    "proposal.fileContent": ({ id, path }) => {
+      const { binding, file, content, added } = previewProposalFile(id, path);
+      return {
+        ...binding,
+        ...file,
+        content,
+        size: new TextEncoder().encode(content).length,
+        truncated: false,
+        masked: false,
+        changedLines: Array.from({ length: added }, (_, index) => index + 1),
+      };
     },
     "proposal.answer": answer,
     "proposal.answerMany": ({ answers }) => {
