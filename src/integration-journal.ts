@@ -2,10 +2,17 @@ import { environmentPath } from "./environments/bun.ts";
 import { createHash } from "node:crypto";
 import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import {
+  scopeRequestInvalidCauses,
+  validScopeRequestPaths,
+  type ScopeRequestEvidence,
+  type ScopeRequestInvalidCause,
+} from "./local-orchestrator/scope-request.ts";
 import type { PathViolation } from "./local-orchestrator/path-violations.ts";
 import {
   VERIFICATION_TAIL_LIMIT,
   WORKER_MESSAGE_LIMIT,
+  WORKER_SCOPE_REQUEST_LIMIT,
 } from "./sandbox-runtime.ts";
 import {
   PrivateJournal,
@@ -138,10 +145,24 @@ type EventDetails = {
     };
   };
 };
-type Event = {
-  [K in Kind]: Extract<Base, { kind: K }> &
-    (K extends keyof EventDetails ? EventDetails[K] : unknown);
-}[Kind];
+type ScopeRequestEvent =
+  | ({
+      kind: "scope.requested";
+      status: "valid";
+      notes: string;
+    } & ScopeRequestEvidence)
+  | {
+      kind: "scope.requested";
+      status: "invalid";
+      cause: ScopeRequestInvalidCause;
+    };
+
+type Event =
+  | ScopeRequestEvent
+  | {
+      [K in Kind]: Extract<Base, { kind: K }> &
+        (K extends keyof EventDetails ? EventDetails[K] : unknown);
+    }[Kind];
 
 export type IntegrationEvent = Event & { readonly at: string };
 
@@ -184,6 +205,28 @@ function decode(value: unknown): IntegrationEvent {
     throw new Error("Invalid integration event");
   const data = value as Record<string, unknown>;
   const kind = data.kind;
+  if (kind === "scope.requested") {
+    const valid =
+      data.status === "valid"
+        ? Object.keys(data).length === 7 &&
+          validScopeRequestPaths(data.paths) &&
+          typeof data.reasonDigest === "string" &&
+          data.reasonDigest.length === 64 &&
+          fields.digest.test(data.reasonDigest) &&
+          data.notes === data.reasonDigest &&
+          testCount(data.reasonBytes) &&
+          Number(data.reasonBytes) <= WORKER_SCOPE_REQUEST_LIMIT
+        : data.status === "invalid" &&
+          Object.keys(data).length === 4 &&
+          scopeRequestInvalidCauses.some((cause) => cause === data.cause);
+    if (
+      !valid ||
+      typeof data.at !== "string" ||
+      new Date(data.at).toISOString() !== data.at
+    )
+      throw new Error("Invalid integration event fields");
+    return value as IntegrationEvent;
+  }
   if (typeof kind !== "string" || !Object.hasOwn(eventFields, kind))
     throw new Error("Invalid integration event kind");
   const expected = eventFields[kind as Kind];
@@ -385,7 +428,7 @@ function decode(value: unknown): IntegrationEvent {
 
 // Reserve space for the initial candidate, a host update or rebase, and
 // integration, plus a possible lock write-back in each revision.
-const eventLimit = 21 + 12 * MAX_REVISIONS;
+const eventLimit = 22 + 12 * MAX_REVISIONS;
 
 export class IntegrationJournal {
   readonly #journal: PrivateJournal<IntegrationEvent>;
@@ -406,9 +449,17 @@ export class IntegrationJournal {
   }
 
   /** Store review notes as a private, content-addressed file. */
-  async saveNote(text: string, limit = NOTE_LIMIT_BYTES): Promise<string> {
+  async saveNote(
+    text: string,
+    limit = NOTE_LIMIT_BYTES,
+    allowEmpty = false,
+  ): Promise<string> {
     const bytes = Buffer.from(text, "utf8");
-    if (!bytes.length || bytes.length > limit || text.includes("\0"))
+    if (
+      (!allowEmpty && !bytes.length) ||
+      bytes.length > limit ||
+      text.includes("\0")
+    )
       throw new Error("Invalid review notes");
     await checkPrivateDirectory(this.#root);
     const hash = sha256(bytes);

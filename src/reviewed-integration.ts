@@ -33,6 +33,7 @@ import {
   taskLifetimeMs,
   VERIFICATION_TAIL_LIMIT,
   WORKER_COMMIT_MESSAGE_BYTES,
+  WORKER_SCOPE_REQUEST_LIMIT,
   type SandboxCommand,
   type SandboxFile,
   type SandboxEnvironment,
@@ -42,6 +43,10 @@ import {
   builtInCredentialScanner,
   maskCredentials,
 } from "./local-orchestrator/credential-scan.ts";
+import {
+  validateScopeRequest,
+  type ScopeRequestEvidence,
+} from "./local-orchestrator/scope-request.ts";
 import { terminalControlPattern } from "./local-orchestrator/display-text.ts";
 import type { PathViolation } from "./local-orchestrator/path-violations.ts";
 import {
@@ -66,11 +71,25 @@ import {
 } from "./workspace-tree.ts";
 
 export class WorkerNoChangesError extends Error {
-  readonly code = "no-changes";
+  readonly code: "no-changes" | "needs-scope" = "no-changes";
 
   constructor() {
     super("Worker did not produce an eligible change");
     this.name = "WorkerNoChangesError";
+  }
+}
+
+export class WorkerNeedsScopeError extends WorkerNoChangesError {
+  override readonly code = "needs-scope" as const;
+  readonly scopeRequest: Readonly<ScopeRequestEvidence>;
+
+  constructor({ paths, ...reason }: ScopeRequestEvidence) {
+    super();
+    this.name = "WorkerNeedsScopeError";
+    this.scopeRequest = Object.freeze({
+      paths: Object.freeze([...paths]),
+      ...reason,
+    });
   }
 }
 
@@ -330,6 +349,8 @@ type Plan = {
   readonly path?: string;
   /** Tree mode: the Worker edits a whole repository workspace. */
   readonly tree?: TreePlan;
+  /** Task paths when the caller checks scope on the complete candidate tree. */
+  readonly scopeRequestPaths?: readonly string[];
   readonly commits?: CommitConvention;
   /** Live host policy for integration approval, independent of the reviewed tree. */
   readonly readProtectedPaths?: () => readonly string[];
@@ -744,6 +765,9 @@ export class ReviewedIntegration {
       }),
       ...(plan.path !== undefined ? { path: plan.path } : {}),
       ...(plan.tree !== undefined ? { tree: copyTree(plan.tree) } : {}),
+      ...(plan.scopeRequestPaths && {
+        scopeRequestPaths: [...plan.scopeRequestPaths],
+      }),
       ...(plan.commits && { commits: plan.commits }),
       ...(plan.readProtectedPaths && {
         readProtectedPaths: plan.readProtectedPaths,
@@ -869,6 +893,57 @@ export class ReviewedIntegration {
       ...(notes && { notes }),
       ...(paths && { paths }),
     });
+  }
+
+  async #recordScopeRequest(
+    append: (event: Event) => Promise<void>,
+    base: string,
+    artifacts: WorkerRun["artifacts"],
+  ): Promise<WorkerNoChangesError> {
+    if (!artifacts?.scopeRequest && !artifacts?.scopeRequestUnavailable)
+      return new WorkerNoChangesError();
+    try {
+      const signal = artifacts.scopeRequest
+        ? await validateScopeRequest(
+            artifacts.scopeRequest,
+            this.#plan.scopeRequestPaths ?? this.#plan.tree?.scope,
+            parseLsTree(await this.#git.listTree(base)).keys(),
+            this.#plan.scanCandidate,
+          )
+        : ({ status: "invalid", cause: "unavailable" } as const);
+      if (signal.status === "invalid") {
+        await append({ kind: "scope.requested", ...signal });
+        return new WorkerNoChangesError();
+      }
+      const reasonDigest = await this.#journal.saveNote(
+        signal.reason,
+        WORKER_SCOPE_REQUEST_LIMIT,
+        true,
+      );
+      const evidence = {
+        paths: signal.paths,
+        reasonDigest,
+        reasonBytes: Buffer.byteLength(signal.reason),
+      };
+      await append({
+        kind: "scope.requested",
+        status: "valid",
+        ...evidence,
+        notes: reasonDigest,
+      });
+      return new WorkerNeedsScopeError(evidence);
+    } catch {
+      try {
+        await append({
+          kind: "scope.requested",
+          status: "invalid",
+          cause: "evidence-unavailable",
+        });
+      } catch {
+        // Failure to record evidence leaves the existing denial in effect.
+      }
+      return new WorkerNoChangesError();
+    }
   }
 
   async #review(pin: PinnedCandidate, diff: Uint8Array, id?: string) {
@@ -1217,7 +1292,10 @@ export class ReviewedIntegration {
         const reason =
           failure ?? (collected ? "no-changes" : "collection-failed");
         await this.#denyWorker(append, reason);
-        if (reason === "no-changes") throw new WorkerNoChangesError();
+        // Only a successful Worker with zero changes can supply scope evidence.
+        // A failed Worker or any changed path follows the existing flow.
+        if (reason === "no-changes")
+          throw await this.#recordScopeRequest(append, base, worker.artifacts);
         throw new Error("Worker did not produce an eligible change");
       }
       const { changes, flagged } = collected;

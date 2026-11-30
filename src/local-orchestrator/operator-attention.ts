@@ -91,6 +91,7 @@ const failureLabels = new Map([
   ["invalid-commit-subject", "コミット件名が規約に従っていません"],
   ["mount-busy", "マウントが使用中"],
   ["no-changes", "変更なしで停止"],
+  ["needs-scope", "範囲外のファイルが必要"],
   ["path-violation", "パス違反"],
   ["prompt-too-large", "入力サイズ超過"],
   ["rate-limited", "利用頻度の上限"],
@@ -130,3 +131,6 @@ export const workerNoChangesReason =
 
 export const environmentUpdateDisabledReason =
   "依存を更新するには、非公開の設定で environment.enabled と environment.autoBuild を有効にしてから Task を再試行してください。";
+
+export const workerNeedsScopeReason =
+  "Worker が範囲外のファイルを求めています。内容を確かめ、必要なら範囲を足して置き換えてください。";

@@ -1,3 +1,4 @@
+import { readTaskFailure } from "../src/local-orchestrator/host-api.ts";
 import {
   goalHumanReviewReader,
   humanReviewDigest,
@@ -73,6 +74,7 @@ import {
   failureLabel,
   verificationInfrastructureReason,
   workerNoChangesReason,
+  workerNeedsScopeReason,
 } from "../src/local-orchestrator/operator-attention.ts";
 import { projectInbox } from "../src/local-orchestrator/inbox.ts";
 import {
@@ -4020,6 +4022,161 @@ test(
         [2, null],
       ],
     );
+  },
+);
+
+test(
+  "needs-scope records screened evidence and preserves scope across retries",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-worker-scope-");
+    const { store } = state;
+    const f = goalBaseFixture(state);
+    const taskId = task(store, f.goalId);
+    const paths = store.getTask(taskId)!.content.paths;
+    store.configureHumanReview(
+      goalHumanReviewReader(f.directory, () => [".github/**"]),
+    );
+    const protectedPath = ".github/workflows/test.yml";
+    const token = "sk-ant-" + "a".repeat(40);
+    const scopeRequest = Buffer.from(
+      JSON.stringify({
+        outcome: "needs-scope",
+        paths: [protectedPath, "docs/in-scope.md", "package.json"],
+        reason: `Need CI\r\n${token}`,
+      }),
+    );
+    const masked = "Need CI\n［伏せ字］";
+    const expected = {
+      paths: [protectedPath, "package.json"],
+      reasonDigest: createHash("sha256").update(masked).digest("hex"),
+      reasonBytes: Buffer.byteLength(masked),
+      humanReviewPaths: [protectedPath],
+    };
+    let runs = 0;
+    const executor = createTaskExecutor({
+      ...f,
+      store,
+      worker: () => harness,
+      reviewer: harness,
+      host: {
+        async runWorker(_plan, id) {
+          runs++;
+          const changed = runs === 2;
+          return {
+            id: id!,
+            outcome: "ok",
+            artifacts: {
+              files: [],
+              tree: writeWorkspaceTar(
+                changed
+                  ? [
+                      {
+                        path: "out-of-scope.txt",
+                        type: "file",
+                        mode: 0o644,
+                        data: Buffer.from("unexpected change"),
+                        linkname: "",
+                      },
+                    ]
+                  : [],
+              ),
+              scopeRequest,
+            },
+          };
+        },
+        async runReviewer() {
+          throw new Error("unexpected review");
+        },
+        async runVerification() {
+          throw new Error("unexpected verification");
+        },
+      },
+    });
+    using db = new Database(state.filename);
+    const countProposals = () =>
+      db.query("SELECT count(*) AS n FROM proposals").get();
+    const proposalsBefore = countProposals();
+
+    await runTask(store, executor, taskId);
+    assert.equal(runs, 1);
+    assert.equal(store.getTask(taskId)?.status, "failed");
+    const events = store.listEvents({ subjectId: taskId, limit: 15 });
+    const audit = events.find(({ kind }) => kind === "task.scope-requested");
+    assert.ok(audit);
+    assert.deepEqual(audit.data, {
+      ...expected,
+      attempt: 0,
+      executionId: audit.executionId,
+    });
+    assert.ok(audit.executionId);
+    assert.equal(store.getExecution(audit.executionId)?.status, "failed");
+    const journal = taskJournal(f.directory, taskId, 0);
+    const evidence = (await journal.read()).at(-1);
+    assert.ok(
+      evidence?.kind === "scope.requested" && evidence.status === "valid",
+    );
+    assert.equal(
+      Buffer.from(await journal.readNote(evidence.notes)).toString(),
+      masked,
+    );
+    assert.deepEqual(countProposals(), proposalsBefore);
+    assert.deepEqual(db.query("SELECT * FROM task_supersede_drafts").all(), []);
+    assert.deepEqual(store.getTask(taskId)?.content.paths, paths);
+
+    const detail = await readOperatorTask(store, f.directory, taskId);
+    assert.deepEqual(detail?.failure, {
+      code: "needs-scope",
+      stage: "running",
+      next: workerNeedsScopeReason,
+      scopeRequest: {
+        paths: expected.paths,
+        reason: { text: masked, masked: true },
+        humanReviewPaths: [protectedPath],
+      },
+    });
+    const retryNote = "Try again within the current paths.";
+    await store.retryTask(taskId, 0, "operator-ui", retryNote);
+    assert.equal(store.taskRetryNote(taskId, 1), retryNote);
+    assert.equal(store.taskScopeRequest(taskId), undefined);
+    assert.deepEqual(store.getTask(taskId)?.content.paths, paths);
+
+    await runTask(store, executor, taskId);
+    assert.equal(runs, 3);
+    const afterRetry = await readOperatorTask(store, f.directory, taskId);
+    assert.deepEqual(afterRetry?.failure?.scopeRequest, {
+      ...detail?.failure?.scopeRequest,
+      observedPaths: ["out-of-scope.txt"],
+    });
+    const concierge = await readTaskFailure(
+      { store, stateDirectory: f.directory },
+      taskId,
+    );
+    assert.partialDeepStrictEqual(concierge?.failure, {
+      code: "needs-scope",
+      next: workerNeedsScopeReason,
+      scopeRequest: {
+        paths: expected.paths,
+        reason: { text: masked, masked: true },
+        observedPaths: ["out-of-scope.txt"],
+      },
+    });
+    assert.equal(
+      Object.hasOwn(concierge?.failure?.scopeRequest ?? {}, "humanReviewPaths"),
+      false,
+    );
+    assert.equal(store.taskScopeRequest(taskId)?.attempt, 1);
+    assert.deepEqual(store.getTask(taskId)?.content.paths, paths);
+    assert.deepEqual(countProposals(), proposalsBefore);
+
+    await store.retryTask(taskId, 1, "operator-ui", retryNote);
+    db.exec(`CREATE TRIGGER reject_scope_audit BEFORE INSERT ON events
+    WHEN NEW.kind = 'task.scope-requested' BEGIN SELECT RAISE(ABORT, 'fixture'); END;`);
+    await runTask(store, executor, taskId);
+    assert.equal(runs, 4);
+    assert.equal(store.getTask(taskId)?.status, "failed");
+    assert.equal(operatorTask(store, taskId)?.failure?.code, "no-changes");
+    assert.equal(store.taskScopeRequest(taskId), undefined);
   },
 );
 

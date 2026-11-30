@@ -37,6 +37,7 @@ import {
   parseCodexWorkerReport,
 } from "../src/codex-exec.ts";
 import { EgressPolicy, HOST_SERVICE_NAME } from "../src/egress-policy.ts";
+import { workerScopeRequestInstruction } from "../src/sandbox-runtime.ts";
 import {
   COORDINATOR_TOOLS,
   coordinatorPrompt,
@@ -518,6 +519,41 @@ test("the Claude harness passes shell to the Worker command only", () => {
     make().command({ ...input, role: "Worker" }).argv[2]!,
     /Bash/,
   );
+});
+
+test("only tree Worker commands include the scope request instructions", () => {
+  const codex = codexRoleHarness(
+    { endpoint: { kind: "host-port", port: 8080 }, model: "gpt-6.2-sol" },
+    [],
+  );
+  const claude = claudeRoleHarness({
+    auth: { mode: "api-key", credential: "host-secret" },
+    model: "claude-opus-5-5",
+    tools: [],
+  });
+  // Both harnesses embed the instruction in single quotes.
+  assert.ok(!workerScopeRequestInstruction.includes("'"));
+  assert.ok(
+    workerScopeRequestInstruction.includes(
+      "/tmp/agent-bootstrap/needs-scope.json",
+    ),
+  );
+  const task = { prompt: "do it", timeoutMs: 1000 };
+  for (const harness of [codex, claude]) {
+    for (const role of ["Worker", "Reviewer", "Planner"] as const) {
+      for (const scopeRequest of [undefined, true] as const) {
+        const command = harness.command({
+          ...task,
+          role,
+          ...(scopeRequest ? { scopeRequest } : {}),
+        });
+        assert.equal(
+          command.argv[2]!.includes(workerScopeRequestInstruction),
+          role === "Worker" && scopeRequest === true,
+        );
+      }
+    }
+  }
 });
 
 test("harnesses set the profile and pick guest-specific tools and commands", () => {

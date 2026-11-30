@@ -32,7 +32,11 @@ import {
   type IntegrationEvent,
   type IntegrationJournal,
 } from "../integration-journal.ts";
-import { VERIFICATION_TAIL_LIMIT } from "../sandbox-runtime.ts";
+import { validScopeRequestPaths } from "./scope-request.ts";
+import {
+  VERIFICATION_TAIL_LIMIT,
+  WORKER_SCOPE_REQUEST_LIMIT,
+} from "../sandbox-runtime.ts";
 import {
   inboxLimit,
   projectInbox,
@@ -49,6 +53,7 @@ import {
   failureReason,
   verificationInfrastructureReason,
   workerNoChangesReason,
+  workerNeedsScopeReason,
 } from "./operator-attention.ts";
 import {
   goalEstimate,
@@ -311,6 +316,90 @@ export async function readWorkerNote(
 ): Promise<ReviewFindings> {
   const source = await workerNoteSource(taskJournal(directory, id, retries));
   return (await screenModelNotes([source], scan, "workerNote"))[0] ?? null;
+}
+
+export async function readScopeRequest(
+  directory: string,
+  task: Pick<Task, "id" | "retries"> & { failure?: { code: string } },
+  scan = builtInCredentialScanner,
+): Promise<
+  | {
+      paths: readonly string[];
+      reason: ReviewFindings;
+      observedPaths?: string[];
+    }
+  | undefined
+> {
+  if (task.failure?.code !== "needs-scope") return;
+  const journal = taskJournal(directory, task.id, task.retries);
+  const events = await journal.read().catch(() => []);
+  const index = events.findLastIndex(
+    (event) => event.kind === "scope.requested" && event.status === "valid",
+  );
+  const signal = events[index];
+  if (
+    !signal ||
+    signal.kind !== "scope.requested" ||
+    signal.status !== "valid" ||
+    !validScopeRequestPaths(signal.paths)
+  )
+    return;
+  try {
+    await scan(
+      ...signal.paths,
+      JSON.stringify(signal.paths),
+      ...signal.paths.map((path) => JSON.stringify(path)),
+    );
+  } catch {
+    return;
+  }
+  let source: ModelNoteSource;
+  try {
+    // The content-addressed reader checks the note's SHA-256.
+    const note = await journal.readNote(
+      signal.reasonDigest,
+      WORKER_SCOPE_REQUEST_LIMIT,
+    );
+    source =
+      note.byteLength === signal.reasonBytes
+        ? new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+            note,
+          )
+        : withheldField;
+  } catch {
+    source = withheldField;
+  }
+  const [reason] = await screenModelNotes([source], scan, "workerNote");
+  const earlier = events
+    .slice(0, index)
+    .findLast(
+      (event) => event.kind === "denied" && event.reason === "path-violation",
+    );
+  let observedPaths: string[] | undefined;
+  if (earlier?.kind === "denied") {
+    const note = await readScreenedNote(
+      journal,
+      earlier.paths,
+      scan,
+      EXECUTOR_PATHS_NOTE_LIMIT_BYTES,
+    );
+    if (note) {
+      try {
+        const paths = await screenPathViolations(
+          readPathViolations(JSON.parse(note)),
+          scan,
+        );
+        observedPaths = paths?.map(({ path }) => path);
+      } catch {
+        // The earlier rejection can be omitted if its paths are unavailable.
+      }
+    }
+  }
+  return {
+    paths: signal.paths,
+    reason: reason ?? null,
+    ...(observedPaths && { observedPaths }),
+  };
 }
 
 function hostCheckPathPreview(paths: readonly string[]) {
@@ -1664,19 +1753,21 @@ export function operatorTask(
         stage: timing?.lastStage ?? "registered",
         ...(timing?.failureCode === "no-changes"
           ? { next: workerNoChangesReason }
-          : timing?.failureCode === "env-missing"
-            ? {
-                next: environmentMissingReason(
-                  timing.missingEnvironmentRole === "Verification",
-                ),
-              }
-            : timing?.failureCode === "env-update-disabled"
-              ? { next: environmentUpdateDisabledReason }
-              : timing?.failureCode === "verification-infrastructure"
-                ? { next: verificationInfrastructureReason }
-                : isCodexFailureCode(timing?.failureCode)
-                  ? { next: codexFailureActions[timing.failureCode] }
-                  : failureNote && { next: failureNote }),
+          : timing?.failureCode === "needs-scope"
+            ? { next: workerNeedsScopeReason }
+            : timing?.failureCode === "env-missing"
+              ? {
+                  next: environmentMissingReason(
+                    timing.missingEnvironmentRole === "Verification",
+                  ),
+                }
+              : timing?.failureCode === "env-update-disabled"
+                ? { next: environmentUpdateDisabledReason }
+                : timing?.failureCode === "verification-infrastructure"
+                  ? { next: verificationInfrastructureReason }
+                  : isCodexFailureCode(timing?.failureCode)
+                    ? { next: codexFailureActions[timing.failureCode] }
+                    : failureNote && { next: failureNote }),
         ...(rejectedPaths && { rejectedPaths }),
       },
     }),
@@ -1894,20 +1985,36 @@ export async function readOperatorTask(
   const { failure, ...detail } = task;
   const executorDiagnostic:
     ExecutorFailure | Promise<ExecutorFailure | undefined> =
-    failure?.code === "no-changes"
+    failure?.code === "no-changes" || failure?.code === "needs-scope"
       ? { reason: "no-changes" }
       : readTaskExecutorFailure(directory, task, scan);
-  const [verification, executorFailure, reviewFindings, workerNote] =
-    await Promise.all([
-      readVerificationHistory(directory, task, scan),
-      executorDiagnostic,
-      failure?.code === "review-concern"
-        ? readReviewFindings(store, task.id, scan)
-        : undefined,
-      failure?.code === "no-changes"
-        ? readWorkerNote(directory, task, scan)
-        : undefined,
-    ]);
+  const [
+    verification,
+    executorFailure,
+    reviewFindings,
+    workerNote,
+    scopeRequest,
+  ] = await Promise.all([
+    readVerificationHistory(directory, task, scan),
+    executorDiagnostic,
+    failure?.code === "review-concern"
+      ? readReviewFindings(store, task.id, scan)
+      : undefined,
+    failure?.code === "no-changes"
+      ? readWorkerNote(directory, task, scan)
+      : undefined,
+    readScopeRequest(directory, task, scan),
+  ]);
+  let humanReviewPaths: readonly string[] | undefined;
+  if (scopeRequest) {
+    try {
+      humanReviewPaths = store
+        .taskScopeRequest(task.id)
+        ?.humanReviewPaths?.filter((path) => scopeRequest.paths.includes(path));
+    } catch {
+      // Task detail remains available when audit context cannot be read.
+    }
+  }
   const rejectedPaths =
     executorFailure?.reason === "path-violation"
       ? executorFailure.rejectedPaths
@@ -1948,6 +2055,12 @@ export async function readOperatorTask(
         ...failure,
         ...(reviewFindings !== undefined && { reviewFindings }),
         ...(workerNote !== undefined && { workerNote }),
+        ...(scopeRequest && {
+          scopeRequest: {
+            ...scopeRequest,
+            ...(humanReviewPaths && { humanReviewPaths }),
+          },
+        }),
       },
     }),
     ...verification,
@@ -2061,9 +2174,11 @@ function operatorProblemRows(
       ...changeActions,
       ...(retryBeyondLimit && { retryBeyondLimit }),
       detail:
-        code === "no-changes" && !row.resolved
-          ? `${workerNoChangesReason}${canRetry || retryBeyondLimit ? "" : "再試行できません。"}`
-          : `${reason}${canRetry ? "再試行できます。" : retryBeyondLimit ? "" : "再試行できません。"}`,
+        code === "needs-scope" && !row.resolved
+          ? `${workerNeedsScopeReason}${canRetry || retryBeyondLimit ? "" : "再試行できません。"}`
+          : code === "no-changes" && !row.resolved
+            ? `${workerNoChangesReason}${canRetry || retryBeyondLimit ? "" : "再試行できません。"}`
+            : `${reason}${canRetry ? "再試行できます。" : retryBeyondLimit ? "" : "再試行できません。"}`,
       ...(rejectedPaths && { rejectedPaths }),
     };
   });

@@ -10,6 +10,7 @@ import {
   operatorGoalTurn,
   operatorTask,
   readWorkerNote,
+  readScopeRequest,
 } from "./operator-read.ts";
 import {
   isWithheld,
@@ -121,7 +122,7 @@ const tools = {
     schema({ id: idSchema }, ["id"]),
   ],
   get_task_failure: [
-    "Read a Task, its failure code, next step hint, the screened Worker note and the Goal scope paths. Use it before draft_supersede.",
+    "Read a Task, its failure code, next step hint, the screened Worker note or scope request evidence, and the Goal scope paths. Use it before draft_supersede.",
     schema({ id: idSchema }, ["id"]),
   ],
   get_execution: [
@@ -257,6 +258,71 @@ async function readCurrentMain(currentMain: HostApiOptions["currentMain"]) {
   }
 }
 
+export async function readTaskFailure(
+  options: Pick<HostApiOptions, "store" | "stateDirectory" | "scan">,
+  key: string,
+) {
+  const { store } = options;
+  const task = operatorTask(store, key);
+  if (!task) return null;
+  const {
+    id,
+    ref,
+    goalId,
+    goalRef,
+    status,
+    title,
+    description,
+    acceptance,
+    actor,
+    paths,
+    failure,
+  } = task;
+  const goalScopePaths = store.getGoal(goalId)!.content.scope.paths;
+  const supersedeDraft = store.taskSupersedeDraft(id);
+  const code = failure?.code;
+  const next =
+    code === "no-changes" ||
+    code === "needs-scope" ||
+    code === "env-missing" ||
+    code === "env-update-disabled" ||
+    code === "verification-infrastructure" ||
+    isCodexFailureCode(code)
+      ? failure?.next
+      : undefined;
+  const scopeRequest = options.stateDirectory
+    ? await readScopeRequest(options.stateDirectory, task, options.scan)
+    : undefined;
+  return {
+    id,
+    ref,
+    goalId,
+    goalRef,
+    status,
+    title,
+    description,
+    acceptance,
+    actor,
+    paths,
+    goalScopePaths,
+    canDraftSupersede: status === "failed" && task.canSupersede,
+    ...(failure && {
+      failure: {
+        code: failure.code,
+        stage: failure.stage,
+        ...(next && { next }),
+        ...(scopeRequest && { scopeRequest }),
+        ...(code === "no-changes" && {
+          workerNote: options.stateDirectory
+            ? await readWorkerNote(options.stateDirectory, task, options.scan)
+            : withheldField,
+        }),
+      },
+    }),
+    ...(supersedeDraft && { supersedeDraft }),
+  };
+}
+
 function prepareTool(
   tool: Tool,
   args: unknown,
@@ -361,65 +427,7 @@ function prepareTool(
     }
     case "get_task_failure": {
       const key = identifier(input.id);
-      return async () => {
-        const task = operatorTask(store, key);
-        if (!task) return null;
-        const {
-          id,
-          ref,
-          goalId,
-          goalRef,
-          status,
-          title,
-          description,
-          acceptance,
-          actor,
-          paths,
-          failure,
-        } = task;
-        const goalScopePaths = store.getGoal(goalId)!.content.scope.paths;
-        const supersedeDraft = store.taskSupersedeDraft(id);
-        const code = failure?.code;
-        const next =
-          code === "no-changes" ||
-          code === "env-missing" ||
-          code === "env-update-disabled" ||
-          code === "verification-infrastructure" ||
-          isCodexFailureCode(code)
-            ? failure?.next
-            : undefined;
-        return {
-          id,
-          ref,
-          goalId,
-          goalRef,
-          status,
-          title,
-          description,
-          acceptance,
-          actor,
-          paths,
-          goalScopePaths,
-          canDraftSupersede: status === "failed" && task.canSupersede,
-          ...(failure && {
-            failure: {
-              code: failure.code,
-              stage: failure.stage,
-              ...(next && { next }),
-              ...(code === "no-changes" && {
-                workerNote: options.stateDirectory
-                  ? await readWorkerNote(
-                      options.stateDirectory,
-                      task,
-                      options.scan,
-                    )
-                  : withheldField,
-              }),
-            },
-          }),
-          ...(supersedeDraft && { supersedeDraft }),
-        };
-      };
+      return () => readTaskFailure(options, key);
     }
     case "wait_execution": {
       const id = identifier(input.id);
@@ -703,7 +711,7 @@ async function callTool(
             executionId = identifier(value.id);
         }
         let serialized = JSON.stringify(value);
-        // The Worker note is model text, so this reply always gets a scan.
+        // Failure evidence can include model text, so always screen the reply.
         const scanReply =
           tool === "get_task_failure"
             ? (options.scan ?? builtInCredentialScanner)
@@ -714,12 +722,22 @@ async function callTool(
           if (
             tool !== "get_task_failure" ||
             !isObject(value) ||
-            !isObject(value.failure) ||
-            !Object.hasOwn(value.failure, "workerNote") ||
-            isWithheld(value.failure.workerNote)
+            !isObject(value.failure)
           )
             throw error;
-          value.failure.workerNote = withheldField;
+          if (
+            Object.hasOwn(value.failure, "workerNote") &&
+            !isWithheld(value.failure.workerNote)
+          ) {
+            value.failure.workerNote = withheldField;
+          } else if (
+            isObject(value.failure.scopeRequest) &&
+            !isWithheld(value.failure.scopeRequest.reason)
+          ) {
+            value.failure.scopeRequest.reason = withheldField;
+          } else {
+            throw error;
+          }
           serialized = JSON.stringify(value);
           await scanReply?.(serialized);
         }

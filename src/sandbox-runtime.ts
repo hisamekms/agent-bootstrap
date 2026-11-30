@@ -315,6 +315,10 @@ export const CLAUDE_ENVIRONMENT_SETUP =
   "/tmp/agent-bootstrap-claude-environment.sh";
 export const WORKER_MESSAGE_PATH = "/tmp/agent-bootstrap/commit-message";
 export const WORKER_MESSAGE_LIMIT = 4096;
+export const WORKER_SCOPE_REQUEST_PATH =
+  "/tmp/agent-bootstrap/needs-scope.json";
+export const WORKER_SCOPE_REQUEST_LIMIT = 4096;
+export const workerScopeRequestInstruction = `If the task cannot be done without changing files outside the allowed paths, do not edit those files. Instead write a UTF-8 JSON request to ${WORKER_SCOPE_REQUEST_PATH} (at most ${WORKER_SCOPE_REQUEST_LIMIT} bytes). Use {"outcome":"needs-scope","paths":["exact/file"],"reason":"..."} with 1 to 8 exact repository-relative file paths and a reason of at most 500 characters. Make no other changes and stop. The host treats this as untrusted evidence and keeps the current scope. Leave the request absent when working within scope.`;
 // Whole Worker message budget in UTF-8 bytes. Leave room for the host marker
 // and run trailer within Git integration's 4096-byte candidate limit.
 export const WORKER_COMMIT_MESSAGE_BYTES = 3584;
@@ -348,6 +352,10 @@ export interface CollectedArtifacts {
   readonly tree?: Uint8Array;
   /** Untrusted Worker commit message proposal, for `{ tree: true }` only. */
   readonly message?: Uint8Array;
+  /** Untrusted Worker scope request, for `{ tree: true }` only. */
+  readonly scopeRequest?: Uint8Array;
+  /** The scope request could not be checked or collected safely within bounds. */
+  readonly scopeRequestUnavailable?: true;
 }
 
 /** A long-running guest command with line-delimited stdin and stdout. */

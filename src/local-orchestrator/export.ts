@@ -70,6 +70,7 @@ const failureCodes = [
   "invalid-transition",
   "no-approval",
   "no-changes",
+  "needs-scope",
   "not-found",
   "path-violation",
   "policy-loosening",
@@ -124,10 +125,27 @@ function eventFields(kind: unknown, data: Row) {
       };
     case "task.integrated":
       return { proposal_id: label(data.proposalId) };
+    case "task.scope-requested":
+      return {
+        attempt: Number.isSafeInteger(data.attempt) ? data.attempt : null,
+        reason_digest:
+          typeof data.reasonDigest === "string" &&
+          /^[a-f0-9]{64}$/.test(data.reasonDigest)
+            ? data.reasonDigest
+            : null,
+        reason_bytes: Number.isSafeInteger(data.reasonBytes)
+          ? data.reasonBytes
+          : null,
+      };
     case "task.superseded":
       return {
         proposal_id: label(data.proposalId),
         replacement_task_id: label(data.replacementTaskId),
+        source: known(data.source, [
+          "operator",
+          "concierge-draft",
+          "worker-signal",
+        ]),
       };
     case "session.ended":
       return {

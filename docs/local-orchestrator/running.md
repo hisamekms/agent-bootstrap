@@ -748,6 +748,43 @@ The draft never changes the Task. Only the operator can confirm its
 replacement in Workplace. The host drops the draft when the Task changes
 state, including when it is superseded or withdrawn.
 
+A Worker that needs a file outside the Task paths can write
+`{"outcome":"needs-scope","paths":["exact/file"],"reason":"..."}` to
+`/tmp/agent-bootstrap/needs-scope.json` instead of editing that file, and stop.
+The host reads this request only when the Worker exits normally with no
+changes. If the Worker also changed any path, the host ignores the request and
+the normal flow (for example `path-violation`) applies.
+
+- The file holds at most 4,096 bytes of UTF-8 JSON with exactly these three
+  keys.
+- `paths` lists 1 to 8 exact repository files. The host rejects directories
+  (with or without a trailing `/`), `.git`, `:`, control characters, case-folded
+  duplicates, invalid scope paths and paths that contain credentials. It drops
+  paths that the Task already allows.
+- `reason` is at most 500 characters. The host masks credentials in it and keeps
+  it only in the attempt journal.
+- An invalid request is dropped and recorded as invalid in the journal. The
+  failure then stays `no-changes`.
+
+A valid request fails the Task with `needs-scope` and records a
+`task.scope-requested` event with the paths, the SHA-256 and byte length of
+the reason, and the paths that match human-review patterns. The request is
+evidence only. It grants no scope, creates no proposal or draft, and does not
+change retries. Workplace offers it as an unconfirmed suggestion that opens the
+normal replacement form, and `get_task_failure` returns it to Concierge. When
+the operator confirms a replacement, `task.superseded` records `source`:
+`operator` (default), `concierge-draft` (the current draft) or `worker-signal`
+(the current request). The source records where the form started, not who
+wrote each path, and the host refuses a source without its current draft or
+request.
+
+In secret-file mode the host screens the request for delivered secrets even
+when it will ignore it, and a match fails the collection as for any other
+output. Claude Executors may write only that one extra file. This changes the
+secret-file containment fingerprint, so run
+`agent-bootstrap secrets test <variable> --target <path>` again after
+upgrading.
+
 The preview warns when the description or acceptance criteria appear to
 exclude an added file. Each warning links to the relevant line in the editor,
 and you can still confirm the replacement while warnings are visible.

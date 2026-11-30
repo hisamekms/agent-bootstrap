@@ -26,7 +26,10 @@ import type {
   readOperatorGoalList,
   TaskSupersedePreview,
 } from "../../local-orchestrator/operator-api.ts";
-import type { OrchestratorStore } from "../../local-orchestrator/store.ts";
+import type {
+  OrchestratorStore,
+  TaskSupersedeSource,
+} from "../../local-orchestrator/store.ts";
 import type { WorkplaceEnvironment } from "../../local-orchestrator/workplace-environment.ts";
 import type {
   goalStatuses,
@@ -319,7 +322,11 @@ export interface Methods extends GoalPublishMethods {
     result: TaskSupersedePreview;
   };
   "task.supersede": {
-    params: SupersedeParams & { confirm: string; revision: string };
+    params: SupersedeParams & {
+      confirm: string;
+      revision: string;
+      source?: TaskSupersedeSource;
+    };
     result: Awaited<ReturnType<OrchestratorStore["supersedeTask"]>>;
   };
   "goal.retryDecomposition": {
@@ -877,7 +884,7 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
 
 function validModelNoteField(
   value: unknown,
-  field: "reviewFindings" | "workerNote",
+  field: "reviewFindings" | "workerNote" | "reason",
   eligible: boolean,
 ) {
   if (!record(value) || !Object.hasOwn(value, field)) return true;
@@ -900,10 +907,72 @@ function validModelNoteField(
   );
 }
 
+export function validScopeRequest(request: unknown) {
+  if (
+    !record(request) ||
+    !keys(request, ["paths", "reason", "observedPaths", "humanReviewPaths"]) ||
+    !Object.hasOwn(request, "reason") ||
+    !validModelNoteField(request, "reason", true) ||
+    !textList(
+      request.paths,
+      8,
+      1,
+      (path): path is string =>
+        taskScopePath(path) &&
+        new TextEncoder().encode(path).byteLength <= 4096 &&
+        path.trim() === path &&
+        !/[\p{Cf}\p{Zl}\p{Zp}]/u.test(path) &&
+        !/[:\\]/.test(path) &&
+        !path.split("/").some((part) => {
+          const folded = part.replace(/[. ]+$/, "").toLowerCase();
+          return (
+            !part ||
+            part === "." ||
+            part === ".." ||
+            folded === ".git" ||
+            folded === "git~1"
+          );
+        }),
+    )
+  )
+    return false;
+  const { paths } = request;
+  return (
+    new Set(paths.map((path) => path.normalize("NFC").toLowerCase())).size ===
+      paths.length &&
+    (!Object.hasOwn(request, "observedPaths") ||
+      textList(
+        request.observedPaths,
+        20,
+        0,
+        (path): path is string => taskScopePath(path) && path.length <= 256,
+      )) &&
+    (!Object.hasOwn(request, "humanReviewPaths") ||
+      textList(
+        request.humanReviewPaths,
+        8,
+        0,
+        (path): path is string =>
+          typeof path === "string" && paths.includes(path),
+      ))
+  );
+}
+
+function validScopeRequestField(value: unknown, eligible: boolean) {
+  return (
+    !record(value) ||
+    !Object.hasOwn(value, "scopeRequest") ||
+    (eligible &&
+      value.code === "needs-scope" &&
+      validScopeRequest(value.scopeRequest))
+  );
+}
+
 export function validReviewFindings(method: keyof Methods, value: unknown) {
-  const validFields = (slot: unknown, code?: unknown) =>
+  const validFields = (slot: unknown, code?: unknown, taskFailure = false) =>
     validModelNoteField(slot, "reviewFindings", code === "review-concern") &&
-    validModelNoteField(slot, "workerNote", code === "no-changes");
+    validModelNoteField(slot, "workerNote", code === "no-changes") &&
+    validScopeRequestField(slot, taskFailure);
   switch (method) {
     case "goal.list": {
       if (!Array.isArray(value)) return false;
@@ -936,6 +1005,7 @@ export function validReviewFindings(method: keyof Methods, value: unknown) {
         validFields(
           value.failure,
           record(value.failure) ? value.failure.code : undefined,
+          value.status === "failed",
         )
       );
     case "problem.list":

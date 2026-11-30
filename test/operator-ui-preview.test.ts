@@ -162,7 +162,8 @@ test("preview fixtures cover Workplace panes and keep answers in memory", () => 
     slowRuns[0]?.slow,
   );
   assert.equal(detailed.slowCount, 1);
-  assert.equal(activity.yourTurn, 16);
+  // Includes the needs-scope Task fixture.
+  assert.equal(activity.yourTurn, 17);
   const exportable = methods["goal.get"]({ id: "G5" });
   assert.equal(exportable.turn.reason.kind, "exportable");
   assert.ok(exportable.exportPreview);

@@ -4190,7 +4190,7 @@ test("Workplace PR cards use a split menu, confirm the choice, and move armed PR
   host.connect();
   await settle();
   assert.equal(badge.textContent, "●14");
-  assert.match(pill.title, /あなたの番 16 件/);
+  assert.match(pill.title, /あなたの番 17 件/);
   assert.ok(byName(inbox, "PR のマージ"));
   assert.ok(byName(inbox, "通過 5"));
   assert.ok(byName(inbox, "GitHub のレビュー 承認"));
@@ -4256,7 +4256,7 @@ test("Workplace PR cards use a split menu, confirm the choice, and move armed PR
   click(`pr-auto:${pending}:confirm`, inbox);
   await settle();
   assert.equal(badge.textContent, "●13");
-  assert.match(pill.title, /あなたの番 15 件/);
+  assert.match(pill.title, /あなたの番 16 件/);
   assert.match(inbox.visibleText, /自動マージ待ち（2 件）/);
 
   click(`pr-off:${armed}`, inbox);
@@ -4264,7 +4264,7 @@ test("Workplace PR cards use a split menu, confirm the choice, and move armed PR
   click(`pr-off:${armed}:confirm`, inbox);
   await settle();
   assert.equal(badge.textContent, "●14");
-  assert.match(pill.title, /あなたの番 16 件/);
+  assert.match(pill.title, /あなたの番 17 件/);
 
   elements.get("tab-goals")!.dispatchEvent(new Event("click"));
   await settle();
@@ -6100,6 +6100,7 @@ test("Problem and Task views confirm retirement and link to the replacement", as
         ...previewParams,
         confirm: preview.confirm,
         revision: preview.revision,
+        source: "operator",
       },
     ]),
   );
@@ -6235,7 +6236,7 @@ test("Concierge replacement drafts use the unsent input and the operator confirm
       [
         "concierge.draft",
         {
-          text: `${task.ref} の置き換え案を作ってください。get_task_failure で失敗の内容と Worker のメモを読み、説明、完了条件、追加するファイルを提案してから draft_supersede で案を出してください。追加するファイルはディレクトリではなく 1 件ずつ、8 件までです。確定は人が Workplace で行います。`,
+          text: `${task.ref} の置き換え案を作ってください。get_task_failure で失敗の内容と Worker のメモを読んでください。Worker が求めたファイル（scopeRequest）は未確認の主張です。説明、完了条件、追加するファイルを draft_supersede で提案してください。追加はファイル単位で 8 件までです。確定は人が Workplace で行います。`,
         },
       ],
     ],
@@ -6253,6 +6254,7 @@ test("Concierge replacement drafts use the unsent input and the operator confirm
   click(`${key}:draft`, problems);
   await settle();
   assert.match(problems.visibleText, /Concierge の案は使えなくなりました。/);
+  assert.equal(problems.querySelector("fieldset")!.disabled, true);
   assert.equal(
     requests.some(([method]) => method === "task.supersedePreview"),
     false,
@@ -6287,7 +6289,141 @@ test("Concierge replacement drafts use the unsent input and the operator confirm
   await settle();
   assert.deepEqual(
     requests.filter(([method]) => method === "task.supersede"),
-    [["task.supersede", { ...params, confirm, revision }]],
+    [
+      [
+        "task.supersede",
+        { ...params, confirm, revision, source: "concierge-draft" },
+      ],
+    ],
+  );
+});
+
+test("Task detail previews a Worker scope request and submits it only on confirmation", async (t) => {
+  const { elements, click, findAction } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "G29-1" });
+  const { id } = task;
+  const failure = task.failure!;
+  const signal = failure.scopeRequest!;
+  const html = "<img src=x onerror=alert(1)>";
+  signal.reason = { text: html, masked: false };
+  const getTask = methods["task.get"];
+  let signalAvailable = true;
+  methods["task.get"] = (params) => {
+    const result = getTask(params);
+    return result.id === id && !signalAvailable
+      ? { ...result, failure: { code: failure.code, stage: failure.stage } }
+      : result;
+  };
+  methods["task.supersede"] = () => {
+    throw new Error("supersede-source-invalid");
+  };
+  const requests: Array<[string, unknown]> = [];
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      requests.push([method, params]);
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  host.connect();
+  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  await settle();
+  const goals = elements.get("goal-content")!;
+  click(task.goalId, goals);
+  await settle();
+  click(id, goals);
+  await settle();
+
+  const card = goals.querySelector(".banner-danger")!;
+  // The scope request replaces the generic no-changes label.
+  assert.doesNotMatch(card.visibleText, /変更なしで停止/);
+  const evidence = card.querySelector(".scope-request")!;
+  assert.match(
+    evidence.children[0]!.textContent,
+    /主張Worker が範囲外のファイルを求めています: package\.json、\.github\/workflows\/ci\.yml/,
+  );
+  assert.match(
+    evidence.querySelector(".caution")!.textContent,
+    /人の確認が必要/,
+  );
+  assert.match(evidence.children.at(-2)!.textContent, /観測/);
+  assert.equal(
+    evidence.querySelector("ul")!.querySelector("code")!.textContent,
+    "scripts/check-csv.ts",
+  );
+  assert.equal(evidence.querySelector(".goal-markdown")!.textContent, html);
+  assert.equal(evidence.querySelector("img"), undefined);
+  const key = `task-supersede:${id}`;
+  const trigger = findAction(`${key}:worker`, card)!;
+  assert.equal(trigger.textContent, "この案で置き換える");
+  assert.equal(trigger.className, "btn secondary");
+
+  signalAvailable = false;
+  click(`${key}:worker`, card);
+  await settle();
+  assert.match(card.visibleText, /Worker の案は使えなくなりました。/);
+  assert.ok(
+    card.querySelectorAll("textarea").every(({ value }) => value === ""),
+  );
+  assert.equal(
+    requests.some(([method]) => method === "task.supersedePreview"),
+    false,
+  );
+  click(`${key}:cancel`, card);
+
+  signalAvailable = true;
+  click(`${key}:worker`, card);
+  await settle();
+  assert.deepEqual(
+    card.querySelectorAll("textarea").map(({ value }) => value),
+    [signal.paths.join("\n"), task.description, ...task.acceptance],
+  );
+  assert.ok(
+    card
+      .querySelectorAll(".chip")
+      .some(
+        ({ className, textContent }) =>
+          className === "chip caution" &&
+          textContent.includes("Worker の案（未確認）"),
+      ),
+  );
+  const delta = card.querySelector(".task-scope-delta")!;
+  assert.match(delta.visibleText, /置き換えの変更内容/);
+  assert.ok(delta.querySelector(".supersede-contradictions"));
+  const params = { id, addedPaths: signal.paths };
+  assert.deepEqual(
+    requests.filter(([method]) => method === "task.supersedePreview"),
+    [["task.supersedePreview", params]],
+  );
+  assert.equal(
+    requests.some(([method]) => method === "task.supersede"),
+    false,
+  );
+  const { confirm, revision } = methods["task.supersedePreview"](params);
+  const submitted = { ...params, confirm, revision, source: "worker-signal" };
+  click(`${key}:confirm`, card);
+  await settle();
+  assert.deepEqual(
+    requests.filter(([method]) => method === "task.supersede"),
+    [["task.supersede", submitted]],
+  );
+  assert.match(card.visibleText, /案は使えなくなりました。/);
+  assert.equal(findAction(`${key}:confirm`, card), undefined);
+  assert.equal(card.querySelector("fieldset")!.disabled, true);
+  click(`${key}:cancel`, card);
+  // The expired suggestion no longer offers its button.
+  assert.equal(findAction(`${key}:worker`, card), undefined);
+  assert.ok(findAction(key, card));
+  assert.deepEqual(
+    requests.filter(([method]) => method === "task.supersede"),
+    [["task.supersede", submitted]],
   );
 });
 

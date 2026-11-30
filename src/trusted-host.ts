@@ -65,6 +65,7 @@ import {
   VERIFICATION_TAIL_LIMIT,
   VERIFICATION_TAIL_PATH,
   WORKER_MESSAGE_LIMIT,
+  WORKER_SCOPE_REQUEST_LIMIT,
 } from "./sandbox-runtime.ts";
 import {
   EgressPolicy,
@@ -295,6 +296,7 @@ export interface ClaudeHostPolicy {
     mountPaths?: readonly string[],
     auth?: "secret-file",
     commitMessageFileOnly?: true,
+    collectTree?: true,
   ): string;
   beginMount?:
     | ((
@@ -402,6 +404,25 @@ export class HostAuditError extends Error {
     super("Host audit unavailable");
     this.name = "HostAuditError";
     this.invocationId = invocationId;
+  }
+}
+
+function scopeRequestText(bytes: Uint8Array): string[] {
+  try {
+    const value = JSON.parse(
+      new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+    ) as { paths?: unknown; reason?: unknown } | null;
+    const reason = value?.reason;
+    const paths: unknown[] = Array.isArray(value?.paths) ? value.paths : [];
+    return [
+      ...paths.filter((path): path is string => typeof path === "string"),
+      ...(typeof reason === "string"
+        ? [reason, reason.replaceAll("\r\n", "\n").toWellFormed()]
+        : []),
+    ];
+  } catch {
+    // The integration validator will reject malformed evidence.
+    return [];
   }
 }
 
@@ -1488,6 +1509,9 @@ export class TrustedHost {
             mounted.map(({ path }) => path),
             auth === "secret-file" ? auth : undefined,
             "plan" in input ? input.plan.commitMessageFileOnly : undefined,
+            role === "Worker" && "plan" in input && input.plan.collectTree
+              ? true
+              : undefined,
           );
           settingsDigest = createHash("sha256")
             .update(readFileSync(managed))
@@ -2252,7 +2276,8 @@ export class TrustedHost {
             ensureAudit();
             try {
               const collected = await this.#sandbox.collect(current, spec);
-              const { files, tree } = collected;
+              const { files, tree, scopeRequest, scopeRequestUnavailable } =
+                collected;
               const message =
                 claude && role === "Worker" && !input.plan.commitMessageFileOnly
                   ? (claudeWorkerMessage(result.stderr) ?? collected.message)
@@ -2264,6 +2289,18 @@ export class TrustedHost {
                   collected.message ?? "",
                   ...files.flatMap(({ path, bytes }) => [path, bytes]),
                 );
+                // Screen a delivered request even when the Worker also made
+                // changes and the host will ignore it: a leak fails closed.
+                if (
+                  role === "Worker" &&
+                  input.plan.collectTree &&
+                  scopeRequest &&
+                  scopeRequest.byteLength <= WORKER_SCOPE_REQUEST_LIMIT
+                ) {
+                  await screen("collection", scopeRequest);
+                  // JSON escapes can conceal a delivered credential from the byte scan.
+                  await screen("collection", ...scopeRequestText(scopeRequest));
+                }
                 if (tree) {
                   await screen("collection", tree);
                   for (const [path, file] of workspaceFiles(
@@ -2292,6 +2329,15 @@ export class TrustedHost {
                 message &&
                 message.byteLength <= WORKER_MESSAGE_LIMIT
                   ? { message }
+                  : {}),
+                ...(role === "Worker" && input.plan.collectTree
+                  ? scopeRequestUnavailable ||
+                    (scopeRequest &&
+                      scopeRequest.byteLength > WORKER_SCOPE_REQUEST_LIMIT)
+                    ? { scopeRequestUnavailable: true }
+                    : scopeRequest
+                      ? { scopeRequest }
+                      : {}
                   : {}),
               };
             } catch (error) {

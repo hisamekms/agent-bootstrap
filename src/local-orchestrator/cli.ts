@@ -883,7 +883,8 @@ async function execute(
             ...((failure?.code === "env-missing" ||
               failure?.code === "env-update-disabled" ||
               failure?.code === "verification-infrastructure" ||
-              failure?.code === "no-changes") && {
+              failure?.code === "no-changes" ||
+              failure?.code === "needs-scope") && {
               code: failure.code,
               next: failure.next,
             }),

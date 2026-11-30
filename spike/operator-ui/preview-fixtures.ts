@@ -574,6 +574,30 @@ export function createPreviewMethods(
     stage: "review",
     reviewFindings,
   };
+  const scopeStopped = goal("G29", "検証コマンドを整理する", {
+    owner: "stopped",
+    reason: { kind: "failed", taskRef: "G29-1", code: "needs-scope" },
+  });
+  const scopeStoppedTask = task(
+    scopeStopped,
+    1,
+    "CSV の検証を追加する",
+    "failed",
+  );
+  scopeStoppedTask.description = "package.json は変えない。";
+  scopeStoppedTask.failure = {
+    code: "needs-scope",
+    stage: "running",
+    scopeRequest: {
+      paths: ["package.json", ".github/workflows/ci.yml"],
+      reason: {
+        text: "検証コマンドを登録して CI から実行したいです。",
+        masked: false,
+      },
+      observedPaths: ["scripts/check-csv.ts"],
+      humanReviewPaths: [".github/workflows/ci.yml"],
+    },
+  };
   const exportable = goal("G5", "領収書のプレビューを印刷に対応させる", {
     owner: "done",
     reason: { kind: "exportable" },
@@ -603,6 +627,7 @@ export function createPreviewMethods(
     active,
     idle,
     stopped,
+    scopeStopped,
     exportable,
     goal("G6", "レシート一覧の読み込みを速くする", {
       owner: "done",
@@ -881,6 +906,7 @@ export function createPreviewMethods(
   waiting.waitingFor = [failed.ref];
   const tasks = [
     stoppedTask,
+    scopeStoppedTask,
     reviewStoppedTask,
     task(main, 1, "サンプル CSV を追加する", "done"),
     task(main, 2, "空欄の扱いを確認する", "running"),
@@ -1367,6 +1393,12 @@ export function createPreviewMethods(
         reviewStoppedTask.status === "registered"
       ) {
         entry.turn = { owner: "ai", reason: { kind: "queued" } };
+      } else if (
+        entry === scopeStopped &&
+        (scopeStoppedTask.status === "registered" ||
+          scopeStoppedTask.retired?.kind === "superseded")
+      ) {
+        entry.turn = { owner: "ai", reason: { kind: "queued" } };
       }
       const check = decisions.find(
         (row) =>
@@ -1637,7 +1669,10 @@ export function createPreviewMethods(
       contradictions: findSupersedeContradictions(content, addedPaths),
       addedFiles: addedPaths.map((path) => ({
         path,
-        humanReview: path === "package.json",
+        humanReview:
+          path === "package.json" ||
+          (entry.failure?.scopeRequest?.humanReviewPaths?.includes(path) ??
+            false),
         caution: supersedePathNeedsCaution(path),
       })),
       revision: contentDigest({

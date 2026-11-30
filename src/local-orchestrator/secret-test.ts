@@ -484,6 +484,7 @@ async function runProbe(
         [],
         "secret-file",
         commitMessageRequired ? true : undefined,
+        true,
       ),
     ),
     {
@@ -544,6 +545,7 @@ async function runProbe(
                 role: "Worker",
                 shell: SECRET_EXECUTOR_SHELL,
                 secretFileProbe: true,
+                scopeRequest: true,
                 model,
                 prompt: prompt(commitMessageRequired),
                 maxTurns: 25,
