@@ -515,6 +515,42 @@ test("a preview stays valid across a store reopen while the source is unchanged"
   );
 });
 
+test("a toolchain change between preview and confirm fails closed", async () => {
+  using state = orchestratorFixture("lo-supersede-");
+  const goalId = approve(
+    state.store,
+    state.store.proposeGoal(
+      {
+        ...goalContent,
+        scope: { ...goalContent.scope, profiles: ["bun"] },
+      },
+      operator,
+    ),
+  ).goalId!;
+  const taskId = register(state.store, goalId, { profile: "bun" });
+  const { confirm, revision } = state.store.previewSupersedeTask(taskId, edit);
+  state.store.close();
+  using reopened = openTestStore(state.filename, "bun-glibc");
+  const before = (() => {
+    using db = new Database(state.filename);
+    return counts(db);
+  })();
+  assert.throws(() => reopened.store.previewSupersedeTask(taskId, edit), {
+    code: "toolchain-profile",
+  });
+  await assert.rejects(
+    reopened.store.supersedeTask(
+      taskId,
+      { ...edit, confirm, revision },
+      "operator-ui",
+    ),
+    { code: "toolchain-profile" },
+  );
+  using db = new Database(state.filename);
+  assert.deepEqual(counts(db), before);
+  assert.equal(reopened.store.getTask(taskId)?.status, "registered");
+});
+
 test("a supersession audit failure rolls back all writes", async () => {
   using state = orchestratorFixture("lo-supersede-");
   const { store } = state;
@@ -1099,8 +1135,15 @@ test("G15 can finish after a scope grant and requires a direct human integration
   assert.equal(store.getGoal(id)?.status, "done");
 });
 
-test("older out-of-scope integrations cannot run with a recorded agent or delegated approval", async () => {
-  using state = orchestratorFixture("lo-supersede-");
+const legacyAnswerers = [
+  ["agent", { kind: "agent", executionId: randomUUID(), model: "fixture" }],
+  ["delegate", delegate],
+] as const;
+
+async function legacyOutOfScopeFailure(
+  state: ReturnType<typeof orchestratorFixture>,
+  answerer: (typeof legacyAnswerers)[number][1],
+) {
   const { store } = state;
   const id = goal(store);
   store.setGoalPolicy(id, "integration", "agent", "operator-ui");
@@ -1116,26 +1159,70 @@ test("older out-of-scope integrations cannot run with a recorded agent or delega
   assert.equal(proposal.invariant, "scope-exception");
   approve(store, proposal);
 
-  using db = new Database(state.filename);
-  const update = db.query(
-    "UPDATE approvals SET answerer_kind = ?, answerer_json = ?, policy = ? WHERE proposal_id = ?",
-  );
-  for (const answerer of [
-    { kind: "agent", executionId: randomUUID(), model: "fixture" },
-    delegate,
-  ]) {
-    update.run(answerer.kind, canonicalJson(answerer), "agent", proposal.id);
-    assert.throws(() => store.approvedIntegration(proposal.id), {
-      code: "approval-forbidden",
-    });
+  // Rewrite the human approval as a legacy row recorded by an agent or a
+  // delegate, which older stores could hold for an out-of-scope Task.
+  {
+    using db = new Database(state.filename);
+    db.query(
+      "UPDATE approvals SET answerer_kind = ?, answerer_json = ?, policy = ? WHERE proposal_id = ?",
+    ).run(answerer.kind, canonicalJson(answerer), "agent", proposal.id);
   }
+  assert.throws(() => store.approvedIntegration(proposal.id), {
+    code: "approval-forbidden",
+  });
+  assert.equal(store.nextApprovedIntegration(), proposal.id);
   // The refused approval is rejected, so the Task fails and the operator can
   // retry, supersede or withdraw it instead of leaving it stuck.
   await integrateApprovedProposal(store, state.root, proposal.id, true, () => {
     assert.fail("Refused approval reached integration");
   });
   assert.equal(store.getTask(outsideTask)?.status, "failed");
-});
+  assert.equal(
+    operatorTask(store, outsideTask)?.failure?.code,
+    "approval-forbidden",
+  );
+  assert.equal(store.getProposal(proposal.id)?.status, "approved");
+  assert.equal(store.nextApprovedIntegration(), undefined);
+  return { id, outsideTask, proposal };
+}
+
+for (const [label, answerer] of legacyAnswerers)
+  test(`an older out-of-scope integration with a recorded ${label} approval fails as approval-forbidden`, async () => {
+    using state = orchestratorFixture("lo-supersede-");
+    await legacyOutOfScopeFailure(state, answerer);
+  });
+
+for (const [label, answerer] of legacyAnswerers)
+  for (const action of ["retry", "supersede", "withdraw"] as const)
+    test(`after ${action}, a refused legacy ${label} approval is never picked up again`, async () => {
+      using state = orchestratorFixture("lo-supersede-");
+      const { store } = state;
+      const { outsideTask, proposal } = await legacyOutOfScopeFailure(
+        state,
+        answerer,
+      );
+      let next = outsideTask;
+      if (action === "retry") store.retryTask(outsideTask, 0);
+      else if (action === "supersede")
+        next = (await supersede(store, outsideTask)).replacementTaskId;
+      else withdraw(store, outsideTask);
+      assert.equal(store.nextApprovedIntegration(), undefined);
+      if (action === "withdraw") {
+        assert.equal(store.getTask(outsideTask)?.status, "cancelled");
+        return;
+      }
+      // A newer approved proposal for the same work runs instead of the old one.
+      const fresh = integrateProposal(store, next, ["package.json"]);
+      approve(store, fresh);
+      assert.equal(store.nextApprovedIntegration(), fresh.id);
+      assert.equal(
+        store.nextApprovedIntegration(new Set([fresh.id])),
+        undefined,
+      );
+      finishIntegration(store, fresh);
+      assert.equal(store.nextApprovedIntegration(), undefined);
+      assert.equal(store.getProposal(proposal.id)?.status, "approved");
+    });
 
 test("specific integration invariants precede scope while scope still forbids delegation", () => {
   using state = orchestratorFixture("lo-supersede-");

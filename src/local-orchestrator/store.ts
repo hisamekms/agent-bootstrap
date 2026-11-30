@@ -3124,6 +3124,9 @@ export class OrchestratorStore {
         throw new OrchestratorStoreError("confirmation-mismatch");
       const { content, scopeDelta, digest } = preview;
       const count = this.#assertSupersedeConstraints(task, goal, content);
+      // Defense in depth: #registerTask does not check the toolchain, so the
+      // write transaction repeats the check the read phase already made.
+      this.assertToolchainProfile(content.profile);
       const operator = { kind: "operator", channel } as const;
       const scope = fitsScope(goal, content, count);
       const { gate, loosening, ...policy } = this.#taskPolicy(
