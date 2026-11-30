@@ -6269,6 +6269,71 @@ function normalizeTaskText(value: string) {
   return value.replace(/\r\n/g, "\n");
 }
 
+function supersedeWarnings(
+  contradictions: Methods["task.supersedePreview"]["result"]["contradictions"],
+  key: string,
+  description: HTMLTextAreaElement,
+  acceptance: readonly { textarea: HTMLTextAreaElement; index: number }[],
+) {
+  const lines = new Map<
+    string,
+    { index: number | undefined; line: string; paths: string[] }
+  >();
+  for (const { field, index, line, path } of contradictions) {
+    const lineKey = JSON.stringify([field, index, line]);
+    const existing = lines.get(lineKey);
+    if (existing) existing.paths.push(path);
+    else lines.set(lineKey, { index, line, paths: [path] });
+  }
+  return group(
+    "div",
+    "stack supersede-contradictions",
+    textElement(
+      "p",
+      "このままだと Worker がまた止まる可能性があります。次の文が追加したファイルを禁じています:",
+    ),
+    group(
+      "ul",
+      "",
+      ...Array.from(lines.values(), ({ index, line, paths }, n) => {
+        const entry = index === undefined ? undefined : acceptance[index];
+        const textarea = index === undefined ? description : entry?.textarea;
+        return group(
+          "li",
+          "",
+          action(
+            index === undefined
+              ? "説明"
+              : `完了条件 ${(entry?.index ?? index) + 1}`,
+            `${key}:contradiction:${n}`,
+            () => {
+              if (!textarea) return;
+              textarea.focus();
+              for (const match of textarea.value.matchAll(/[^\n]+/g)) {
+                if (match[0].trim() !== line) continue;
+                const start = match.index + match[0].indexOf(line);
+                textarea.setSelectionRange?.(start, start + line.length);
+                break;
+              }
+            },
+            "link",
+          ),
+          document.createTextNode(" "),
+          textElement("bdi", escapeTerminalControls(line)),
+          textElement(
+            "bdi",
+            `（${paths.map(escapeTerminalControls).join("、")}）`,
+          ),
+        );
+      }),
+    ),
+    // The host returns at most 32 warnings.
+    ...(contradictions.length >= 32
+      ? [textElement("p", "ほかにもある可能性があります。", "meta")]
+      : []),
+  );
+}
+
 function taskChangeActions(
   channel: OperatorRequest,
   id: string,
@@ -6490,9 +6555,14 @@ function taskChangeActions(
               () => {
                 if (previewButton.disabled || sending) return;
                 edit();
-                const acceptance = entries
-                  .map(({ value }) => normalizeTaskText(value))
-                  .filter((value) => value !== "");
+                const acceptanceEntries = entries
+                  .map((textarea, index) => ({
+                    textarea,
+                    index,
+                    value: normalizeTaskText(textarea.value),
+                  }))
+                  .filter(({ value }) => value !== "");
+                const acceptance = acceptanceEntries.map(({ value }) => value);
                 const nextDescription = normalizeTaskText(description.value);
                 const descriptionChanged =
                   nextDescription !== normalizeTaskText(task.description);
@@ -6524,6 +6594,16 @@ function taskChangeActions(
                       "div",
                       "card stack task-scope-delta",
                       textElement("p", "置き換えの変更内容", "title"),
+                      ...(preview.contradictions.length
+                        ? [
+                            supersedeWarnings(
+                              preview.contradictions,
+                              key,
+                              description,
+                              acceptanceEntries,
+                            ),
+                          ]
+                        : []),
                       ...(preview.original.description !==
                       preview.content.description
                         ? [textElement("p", "説明を変更", "meta")]

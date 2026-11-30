@@ -2217,7 +2217,7 @@ test("operator Task previews pin confirmations and screen scope grants", async (
       "src/nested/.gitattributes",
       ".github/workflows/check.yml",
     ],
-    description: "Update the scope",
+    description: "package.json の scripts は変えません",
   };
   const getPreview = async () => {
     const reply = await call("task.supersedePreview", params);
@@ -2225,6 +2225,10 @@ test("operator Task previews pin confirmations and screen scope grants", async (
     return reply.result as TaskSupersedePreview;
   };
   const preview = await getPreview();
+  const { id, ...input } = params;
+  const storePreview = store.previewSupersedeTask(id, input);
+  assert.equal(preview.digest, storePreview.digest);
+  assert.equal(preview.confirm, storePreview.confirm);
   blocked.add(JSON.stringify(preview.original.acceptance));
   assert.deepEqual(
     await call("task.supersedePreview", {
@@ -2246,6 +2250,9 @@ test("operator Task previews pin confirmations and screen scope grants", async (
     },
     goalPaths: ["src/"],
     content: { description: params.description, supersedes: failed },
+    contradictions: [
+      { field: "description", line: params.description, path: "package.json" },
+    ],
     addedFiles: [
       { path: "src/extra.ts", humanReview: false, caution: false },
       { path: "package.json", humanReview: true, caution: false },

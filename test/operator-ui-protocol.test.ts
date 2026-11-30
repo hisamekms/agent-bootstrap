@@ -614,11 +614,29 @@ test("Workplace validates Task change previews, receipts, and retirement fields"
   );
   const { taskId: id, goalId } = methods["problem.list"]({})[0]!;
   assert.ok(id && goalId);
-  const preview = methods["task.supersedePreview"]({
+  const supersedeParams = {
     id,
     addedPaths: ["package.json"],
-  });
+    description: "Do not change package.json",
+    acceptance: ["Changes only under spec/"],
+  };
+  const preview = methods["task.supersedePreview"](supersedeParams);
   const withdraw = methods["task.withdrawPreview"]({ id });
+  const descriptionWarning = {
+    field: "description",
+    line: preview.content.description,
+    path: "package.json",
+  };
+  const acceptanceWarning = {
+    field: "acceptance",
+    index: 0,
+    line: preview.content.acceptance[0],
+    path: "package.json",
+  };
+  assert.deepEqual(preview.contradictions, [
+    descriptionWarning,
+    acceptanceWarning,
+  ]);
   assert.equal(validTaskChanges("task.supersedePreview", preview), true);
   assert.equal(validTaskChanges("task.withdrawPreview", withdraw), true);
   assert.equal(
@@ -654,6 +672,14 @@ test("Workplace validates Task change previews, receipts, and retirement fields"
     { goalPaths: [] },
     { content: { ...preview.content, profile: "invalid" } },
     { scopeDelta: { ...preview.scopeDelta, outsideGoalScope: 1 } },
+    { contradictions: undefined },
+    { contradictions: Array(33).fill(descriptionWarning) },
+    { contradictions: [{ ...descriptionWarning, field: "title" }] },
+    { contradictions: [{ ...descriptionWarning, path: "README.md" }] },
+    { contradictions: [{ ...descriptionWarning, index: 0 }] },
+    { contradictions: [{ ...descriptionWarning, line: " " }] },
+    { contradictions: [{ ...acceptanceWarning, index: 1 }] },
+    { contradictions: [{ ...acceptanceWarning, extra: true }] },
   ])
     assert.equal(
       validTaskChanges("task.supersedePreview", { ...preview, ...change }),
@@ -695,8 +721,7 @@ test("Workplace validates Task change previews, receipts, and retirement fields"
   );
 
   const receipt = methods["task.supersede"]({
-    id,
-    addedPaths: ["package.json"],
+    ...supersedeParams,
     confirm: preview.confirm,
     revision: preview.revision,
   });

@@ -620,7 +620,10 @@ function validTaskEnvironment(value: unknown) {
   );
 }
 
-function replacementContent(value: unknown, sourceId: string) {
+function replacementContent(
+  value: unknown,
+  sourceId: string,
+): value is { acceptance: string[] } {
   if (!record(value)) return false;
   return (
     keys(value, [
@@ -772,6 +775,7 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
         original,
         content,
         addedFiles,
+        contradictions,
       } = value;
       return (
         keys(value, [
@@ -785,10 +789,26 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
           "original",
           "goalPaths",
           "addedFiles",
+          "contradictions",
         ]) &&
         value.confirm ===
           `supersede-task ${value.ref} ${(digest as string).slice(0, 12)}` &&
         replacementContent(content, value.id) &&
+        Array.isArray(contradictions) &&
+        contradictions.length <= 32 &&
+        contradictions.every(
+          (item: unknown) =>
+            record(item) &&
+            keys(item, ["field", "index", "line", "path"]) &&
+            taskText(item.line) &&
+            item.line.trim().length > 0 &&
+            typeof item.path === "string" &&
+            addedPaths.includes(item.path) &&
+            (item.field === "description"
+              ? !Object.hasOwn(item, "index")
+              : item.field === "acceptance" &&
+                count(item.index, 0, content.acceptance.length - 1)),
+        ) &&
         record(original) &&
         keys(original, ["description", "acceptance", "paths"]) &&
         taskText(original.description) &&

@@ -10,6 +10,7 @@ import {
 } from "../../src/local-orchestrator/model.ts";
 import { hostCheckExposure } from "../../src/local-orchestrator/host-checks.ts";
 import { supersedePathNeedsCaution } from "../../src/local-orchestrator/human-review-paths.ts";
+import { findSupersedeContradictions } from "../../src/local-orchestrator/supersede-contradictions.ts";
 import { parsePanelAnswer } from "../../src/local-orchestrator/proposal-answer.ts";
 import { credentialMaskMarker } from "../../src/local-orchestrator/proposal-screening.ts";
 import {
@@ -1633,6 +1634,7 @@ export function createPreviewMethods(
       goalPaths,
       confirm: `supersede-task ${entry.ref} ${digest.slice(0, 12)}`,
       scopeDelta: { addedPaths, outsideGoalScope },
+      contradictions: findSupersedeContradictions(content, addedPaths),
       addedFiles: addedPaths.map((path) => ({
         path,
         humanReview: path === "package.json",
