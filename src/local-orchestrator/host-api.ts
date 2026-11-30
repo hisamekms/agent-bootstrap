@@ -1,3 +1,4 @@
+import { isInstructionLayerCode } from "../instruction-layers.ts";
 import { projectInbox, type InboxSource } from "./inbox.ts";
 import {
   builtInCredentialScanner,
@@ -282,6 +283,7 @@ export async function readTaskFailure(
   const supersedeDraft = store.taskSupersedeDraft(id);
   const code = failure?.code;
   const next =
+    isInstructionLayerCode(code) ||
     code === "no-changes" ||
     code === "needs-scope" ||
     code === "env-missing" ||

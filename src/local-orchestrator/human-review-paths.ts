@@ -1,12 +1,33 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { localGoalChangedPaths } from "../git-integration.ts";
+import {
+  ACTOR_INSTRUCTION_DIRECTORY,
+  AGENTS_INSTRUCTION_PATH,
+} from "../instruction-layers.ts";
 import { foldTreePath } from "../workspace-tree.ts";
 import { compilePathGlob } from "./delegation.ts";
 import { ContractError, scopePath, unique } from "./model.ts";
 
 export const humanReviewReason = "human-review-paths";
 export const humanReviewDiffUnavailable = "human-review-diff-unavailable";
+export const DEFAULT_HUMAN_REVIEW_PATHS = Object.freeze([
+  AGENTS_INSTRUCTION_PATH,
+  ".agent-bootstrap",
+  ".agent-bootstrap/actors",
+  ACTOR_INSTRUCTION_DIRECTORY,
+] as const);
+
+function matchesDefault(path: string) {
+  const key = foldTreePath(path);
+  return DEFAULT_HUMAN_REVIEW_PATHS.some((path) => {
+    const pattern = foldTreePath(path);
+    return pattern.endsWith("/")
+      ? key.startsWith(pattern)
+      : key === pattern ||
+          (path === AGENTS_INSTRUCTION_PATH && key.startsWith(pattern + "/"));
+  });
+}
 
 export function supersedePathNeedsCaution(path: string) {
   const key = foldTreePath(path);
@@ -62,26 +83,43 @@ export type HumanReviewReader = ((
   base: string | null,
   head: string,
   remoteBase?: string | null,
+  candidateBase?: string,
 ) => readonly string[]) & {
-  enabled?: () => boolean;
+  enabled?: (base: string | null, head: string | null) => boolean;
   matchPaths?: (paths: readonly string[]) => readonly string[];
 };
 
 export function goalHumanReviewReader(
   directory: string,
-  readPatterns: () => readonly string[],
+  readPrivatePatterns: () => readonly string[],
 ): HumanReviewReader {
+  const repository = join(directory, "repository.git");
+  const matcher = (patterns: readonly string[]) => {
+    const matchPrivate = humanReviewMatcher(patterns);
+    return (paths: readonly string[]) => {
+      const privatePaths = new Set(matchPrivate(paths));
+      return paths.filter(
+        (path) => matchesDefault(path) || privatePaths.has(path),
+      );
+    };
+  };
   const cache = new Map<string, readonly string[]>();
-  const read: HumanReviewReader = (base, head, remoteBase) => {
-    const patterns = readPatterns();
-    if (!patterns.length) return [];
+  const read: HumanReviewReader = (base, head, remoteBase, candidateBase) => {
+    // A candidate needs a comparison base even with no private patterns.
     if (!base || remoteBase === null) throw new ContractError();
-    if (base === head && remoteBase === undefined) return [];
+    const localDiffEmpty = base === head && remoteBase === undefined;
+    const checkCandidate =
+      remoteBase === undefined &&
+      candidateBase !== undefined &&
+      candidateBase !== base;
+    if (localDiffEmpty && !checkCandidate) return [];
+    const patterns = readPrivatePatterns();
     const key = JSON.stringify([
       base,
       head,
       humanReviewDigest(patterns),
       remoteBase,
+      candidateBase,
     ]);
     const cached = cache.get(key);
     if (cached) {
@@ -89,18 +127,33 @@ export function goalHumanReviewReader(
       cache.set(key, cached);
       return cached;
     }
-    const changes = localGoalChangedPaths(
-      join(directory, "repository.git"),
-      base,
-      head,
-      remoteBase,
+    const match = matcher(patterns);
+    const paths = match(
+      localDiffEmpty
+        ? []
+        : localGoalChangedPaths(repository, base, head, remoteBase),
     );
-    const paths = Object.freeze(humanReviewMatcher(patterns)(changes));
-    cache.set(key, paths);
+    if (remoteBase !== undefined)
+      paths.push(...read(base, head).filter(matchesDefault));
+    // A candidate can edit a protected file by restoring its Goal-base version.
+    if (checkCandidate)
+      paths.push(
+        ...match(localGoalChangedPaths(repository, candidateBase, head)),
+      );
+    const matched = Object.freeze([...new Set(paths)].sort());
+    cache.set(key, matched);
     if (cache.size > 32) cache.delete(cache.keys().next().value!);
-    return paths;
+    return matched;
   };
-  read.matchPaths = (paths) => humanReviewMatcher(readPatterns())(paths);
-  read.enabled = () => readPatterns().length > 0;
+  read.matchPaths = (paths) => matcher(readPrivatePatterns())(paths);
+  read.enabled = (base, head) => {
+    if (readPrivatePatterns().length) return true;
+    if (!head) return false;
+    try {
+      return read(base, head).length > 0;
+    } catch {
+      return true;
+    }
+  };
   return read;
 }

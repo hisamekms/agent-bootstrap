@@ -4,12 +4,15 @@ import {
   mkdirSync,
   mkdtempDisposableSync,
   readFileSync,
+  rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import {
+  CLAUDE_CODE,
   CLAUDE_CODE_INSTRUCTION_ENV,
   claudeCodeCommand,
 } from "../src/claude-code.ts";
@@ -20,6 +23,10 @@ import {
   codexRoleCommand,
   type CodexOptions,
 } from "../src/codex-exec.ts";
+import {
+  INSTRUCTION_LAYERS_FILE,
+  INSTRUCTION_LAYERS_MAX_BYTES,
+} from "../src/instruction-layers.ts";
 import { CLAUDE_ACTORS } from "../src/local-orchestrator/claude-config.ts";
 import {
   CLAUDE_MANAGED_INSTRUCTION_SETTINGS,
@@ -39,6 +46,32 @@ const operator = {
   header: "x-api-key",
 } as const;
 const secretFile = { mode: "secret-file", variable: "FIXTURE_KEY" } as const;
+const layers = "Host layer fixture: $(exit 8) `exit 9` $1\nEnd layer";
+const note = "Review note fixture";
+const operatorNote = "Operator note fixture";
+
+function assertInvalidLayers(
+  layersPath: string,
+  capture: string,
+  run: () => ReturnType<typeof spawnSync>,
+) {
+  rmSync(layersPath);
+  rmSync(capture);
+  for (const invalid of [
+    () => symlinkSync(join(dirname(layersPath), "missing"), layersPath),
+    () => symlinkSync(join(dirname(layersPath), "candidate.diff"), layersPath),
+    () => mkdirSync(layersPath),
+    () =>
+      writeFileSync(layersPath, "x".repeat(INSTRUCTION_LAYERS_MAX_BYTES + 1)),
+  ]) {
+    invalid();
+    const result = run();
+    assert.equal(result.error, undefined);
+    assert.equal(result.status, 1, String(result.stderr));
+    assert.throws(() => readFileSync(capture), { code: "ENOENT" });
+    rmSync(layersPath, { recursive: true });
+  }
+}
 
 function assertClaudeIsolation(script: string) {
   const envLaunch = script
@@ -110,6 +143,97 @@ test("Claude Coordinator and Concierge disable instruction loading", async () =>
     () => conciergeCommand({ model }, secretFile),
     /Secret-file mode/,
   );
+});
+
+test("Claude sends host layers ahead of task and notes in each auth mode", () => {
+  using directory = mkdtempDisposableSync(join(tmpdir(), "ab-claude-layers-"));
+  const root = directory.path;
+  const review = join(root, "review");
+  const workspace = join(root, "workspace");
+  const capture = join(root, "capture");
+  const layersPath = join(review, INSTRUCTION_LAYERS_FILE);
+  mkdirSync(review);
+  mkdirSync(workspace);
+  writeFileSync(join(review, "candidate.diff"), "fixture diff");
+  writeFileSync(join(review, "control.json"), "fixture control");
+  writeFileSync(join(review, "review-notes.txt"), note);
+  writeFileSync(join(review, "operator-instruction.txt"), operatorNote);
+  writeFileSync(layersPath, layers);
+  writeFileSync(
+    join(root, "claude"),
+    `#!/bin/sh -e
+for arg do last=$arg; done
+printf '%s' "$last" > "${capture}"
+printf '%s' '{"result":"fixture","is_error":false}'
+`,
+    { mode: 0o700 },
+  );
+  const runClaude = (command: ReturnType<typeof claudeCodeCommand>) => {
+    const script = command.argv[2]!;
+    // Keep the prompt and CLI invocation, substituting guest setup and
+    // credential delivery so the harness can run without the VM or secrets.
+    let body = script.slice(script.indexOf("    cd /"));
+    const launcherIndex = body.indexOf("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1");
+    if (launcherIndex >= 0)
+      body =
+        body.slice(0, launcherIndex) +
+        body.slice(body.indexOf(`${CLAUDE_CODE.guestPath} -p`));
+    body = body
+      .replaceAll(/\/tmp\/(claude(?:-out\.json|-err)?)/g, '"$FIXTURE_ROOT/$1"')
+      .replaceAll(
+        /\/(review|workspace)(?!\.)(\/[a-z.-]+)?/g,
+        '"$FIXTURE_ROOT/$1$2"',
+      );
+    return spawnSync(
+      "/bin/sh",
+      [
+        "-ec",
+        `claude_home="$FIXTURE_ROOT"
+claude_config="$FIXTURE_ROOT"
+claude_tmp="$FIXTURE_ROOT"
+${body}`,
+        ...command.argv.slice(3),
+      ],
+      {
+        encoding: "utf8",
+        timeout: 5000,
+        env: { PATH: "/usr/bin:/bin", FIXTURE_ROOT: root },
+      },
+    );
+  };
+  for (const role of ["Worker", "Planner", "Reviewer"] as const) {
+    for (const auth of [apiKey, operator, external, secretFile]) {
+      const result = runClaude(
+        claudeCodeCommand({ ...claudeTask, role }, auth),
+      );
+      assert.equal(result.status, 0, result.stderr || String(result.error));
+      const seen = readFileSync(capture, "utf8");
+      assert.ok(
+        seen.startsWith(`${layers}\n\n${prompt}`),
+        `${role} ${auth.mode}`,
+      );
+      if (role === "Worker") {
+        assert.ok(seen.indexOf(operatorNote) > seen.indexOf(prompt));
+        if (auth === external || auth === secretFile) {
+          assert.ok(seen.indexOf(note) > seen.indexOf(prompt));
+          assert.ok(seen.indexOf(operatorNote) > seen.indexOf(note));
+        }
+      }
+    }
+  }
+  const coordinator = claudeCodeCommand(
+    { ...claudeTask, role: "Coordinator" },
+    external,
+  );
+  assert.equal(runClaude(coordinator).status, 0);
+  assert.equal(readFileSync(capture, "utf8"), "fixture control");
+  const probe = claudeCodeCommand(
+    { ...claudeTask, role: "Worker", secretFileProbe: true },
+    secretFile,
+  );
+  assert.doesNotMatch(probe.argv[2]!, /instruction-layers\.txt/);
+  const worker = claudeCodeCommand({ ...claudeTask, role: "Worker" }, external);
+  assertInvalidLayers(layersPath, capture, () => runClaude(worker));
 });
 
 test("Claude managed settings disable memory and restrict the AGENTS.md plugin", () => {
@@ -191,11 +315,14 @@ for (const role of [...codexRoles, { role: "Coordinator" }] as const) {
     const workspace = join(root, "workspace");
     const binary = join(root, "codex");
     const capture = join(root, "capture");
+    const layersPath = join(review, INSTRUCTION_LAYERS_FILE);
     for (const dir of [home, codexHome, review, workspace]) mkdirSync(dir);
     writeFileSync(join(home, "sentinel"), "inherited");
     writeFileSync(join(codexHome, "AGENTS.md"), "CANARY-INHERITED-CODEX-HOME");
     writeFileSync(join(review, "candidate.diff"), "fixture diff");
     writeFileSync(join(review, "proposal.json"), "{}");
+    writeFileSync(join(review, "operator-instruction.txt"), operatorNote);
+    writeFileSync(layersPath, layers);
     writeFileSync(
       binary,
       `#!/bin/sh -e
@@ -229,10 +356,8 @@ done
         /\/(review|workspace)(?!\.)(\/[a-z.-]+)?/g,
         '"$FIXTURE_ROOT/$1$2"',
       );
-    const result = spawnSync(
-      "/bin/sh",
-      ["-ec", script, ...command.argv.slice(3)],
-      {
+    const run = () =>
+      spawnSync("/bin/sh", ["-ec", script, ...command.argv.slice(3)], {
         encoding: "utf8",
         timeout: 5000,
         env: {
@@ -243,8 +368,8 @@ done
           FIXTURE_ROOT: root,
           CAPTURE: capture,
         },
-      },
-    );
+      });
+    const result = run();
     assert.equal(result.status, 0, result.stderr || String(result.error));
     const [seenCodexHome, seenHome, codexContents, homeContents, ...argv] =
       readFileSync(capture, "utf8").split("\n");
@@ -260,5 +385,42 @@ done
       assert.equal(homeContents, "");
     }
     assert.equal(argv[0], role.role === "Coordinator" ? "app-server" : "exec");
+    const seen = argv.join("\n");
+    if (role.role === "Coordinator") {
+      assert.doesNotMatch(seen, /Host layer fixture/);
+      return;
+    }
+    assert.ok(seen.includes(`${layers}\n\n${prompt}`));
+    if (role.role === "Reviewer") {
+      const nonce =
+        /--- BEGIN candidate\.diff ([0-9a-f]{24}) ---\nfixture diff/.exec(
+          seen,
+        )?.[1];
+      assert.ok(nonce);
+      assert.ok(seen.includes(`--- END candidate.diff ${nonce} ---`));
+      assert.ok(
+        seen.includes(
+          `--- BEGIN operator-instruction.txt ${nonce} ---\n${operatorNote}\n--- END operator-instruction.txt ${nonce} ---`,
+        ),
+      );
+      assert.ok(seen.indexOf(prompt) < seen.indexOf(nonce));
+    }
+    if ("mode" in role) {
+      writeFileSync(layersPath, "L".repeat(INSTRUCTION_LAYERS_MAX_BYTES));
+      const diffPath = join(review, "candidate.diff");
+      const evidenceBytes = 65536 - Buffer.byteLength(operatorNote) - 2;
+      const evidence =
+        "界".repeat(Math.floor(evidenceBytes / 3)) +
+        "d".repeat(evidenceBytes % 3);
+      writeFileSync(diffPath, evidence);
+      const max = run();
+      assert.equal(max.status, 0, max.stderr || String(max.error));
+      assert.equal(max.stdout, "fixture");
+      writeFileSync(diffPath, evidence + "d");
+      const oversized = run();
+      assert.equal(oversized.status, 0, oversized.stderr);
+      assert.equal(oversized.stdout, "oversized");
+    }
+    assertInvalidLayers(layersPath, capture, run);
   });
 }

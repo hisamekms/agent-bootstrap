@@ -1030,8 +1030,9 @@ descendants of a matching directory. `*` matches within one path
 segment, and `**` occupies a whole segment and matches zero or more
 segments. The host compares the Goal base with the candidate commit,
 including the source and destination of renames and changes to modes and
-symlinks. Omitting the setting or using an empty list adds no review
-requirements.
+symlinks. Root `AGENTS.md`, files under `.agent-bootstrap/actors/`, and
+changes to the exact entries `.agent-bootstrap` or `.agent-bootstrap/actors`
+always require human review. The private list adds to these defaults.
 
 When a candidate matches, Workplace shows **人の確認が必要なパス**. A person
 answers the integration gate in Workplace and confirms the listed
@@ -1039,6 +1040,47 @@ protected paths before integrating. This requirement takes precedence
 over delegation rules and Goal and Task overrides. The journal records
 the paths and the reason `human-review-paths`. The host checks the
 current private policy again before advancing the Goal branch.
+
+### Project and per-actor instructions
+
+Put shared rules in the repository-root `AGENTS.md`. Put actor-specific
+rules in `.agent-bootstrap/actors/planner.md`, `executor.md`, or
+`reviewer.md` in that directory. Researcher Tasks use the Executor's file.
+Both Task and approval reviews use the Reviewer's file.
+
+The host reads committed Git objects. Task runs and their retries use the
+Goal base, the version pinned from merged local `main`. The Planner and
+approval Reviewer use the pinned base or planning commit when available.
+For a new Goal or a Goal with neither a branch nor a pin, they use local
+`main`. The Planner can fall back to the session's committed snapshot. A
+legacy Goal branch without a pin uses the base recorded by its first
+integration. If that base is unavailable, update the Goal base in Workplace
+or recreate the Goal. Candidate changes affect future runs after they merge
+and the pinned base includes them.
+
+Upper layers win. Product invariants and host-authored role instructions
+have the highest priority, followed by root `AGENTS.md`, the actor's file,
+and the Task data and accompanying notes. Project settings
+have no free-text instruction layer. Lower layers can add constraints.
+The host enforces scope, budgets, tools and network access from settings.
+
+The limits are 32 KiB per file and 48 KiB for the assembled document,
+including framing. Direct symlinks and other non-regular entries, invalid
+UTF-8, and NUL bytes fail before the actor starts. Git treats paths under
+a symlinked parent as absent. Missing files are recorded as absent. Empty
+files are present. Error codes are
+`instruction-layer-too-large`, `instruction-layer-invalid`, and
+`instruction-layer-unreadable`. Fix the file on `main` through human review.
+A pinned Goal needs a new base that contains the fix before retrying.
+
+The integration journal records the base, assembled SHA-256 digest, and
+each layer's presence, path where applicable, byte count and digest before
+each run. Planner and approval Reviewer record the same evidence in the
+execution event log and include the latest invocation's record in the
+execution result. The host delivers the document through a read-only
+`/review/instruction-layers.txt` input. The `concierge.md` name is reserved
+for interactive Concierge, whose runtime currently has no layer delivery
+channel.
 
 ### Require a commit convention
 
@@ -1177,9 +1219,10 @@ Goal. The running host applies setting changes to open PRs. When
 GitHub reports that auto-merge is unavailable, the PR stays open for the
 operator and Workplace shows a note about the GitHub settings.
 
-Before arming auto-merge or authorizing a merge, the host checks
-`review.humanPaths` against the cumulative diff from the merge base of
-the observed GitHub base tip and the PR head. The Goal base must be an
+Before arming auto-merge or authorizing a merge, the host checks the PR diff
+when private `review.humanPaths` patterns are configured or the local
+cumulative Goal diff touches a default review path. It compares the PR head
+with its merge base against the observed GitHub base tip. The Goal base must be an
 ancestor of that GitHub base tip. If the local repository lacks the
 necessary objects, ancestry cannot be established, or the diff exceeds
 10,000 changed paths, the diff is unavailable. In that case the host

@@ -1,3 +1,7 @@
+import {
+  INSTRUCTION_LAYER_CODES,
+  validInstructionLayersRecord,
+} from "../instruction-layers.ts";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
@@ -43,6 +47,7 @@ const known = (value: unknown, names: readonly string[]) =>
 
 const failureCodes = [
   ...CLAUDE_FAILURE_CODES,
+  ...INSTRUCTION_LAYER_CODES,
   ...RETIRED_CLAUDE_FAILURE_CODES,
   "actor-failed",
   "approval-forbidden",
@@ -109,6 +114,13 @@ function object(value: unknown): Row {
 
 function eventFields(kind: unknown, data: Row) {
   switch (kind) {
+    case "execution.instruction-layers":
+      return {
+        invocation_id: label(data.invocationId),
+        instruction_layers: validInstructionLayersRecord(data.instructionLayers)
+          ? data.instructionLayers
+          : null,
+      };
     case "task.status":
       return {
         status: known(data.status, [
@@ -195,6 +207,11 @@ const queries = {
           row.mode === "approval" ? label(result.proposalId) : null,
         failure_code: failureCode(result.code),
         error_class: errorClass ?? null,
+        instruction_layers: validInstructionLayersRecord(
+          result.instructionLayers,
+        )
+          ? result.instructionLayers
+          : null,
         review_verdict: known(result.review, ["pass", "revise", "concern"]),
         revision: typeof result.revision === "boolean" ? result.revision : null,
         verification_phase: known(result.phase, ["integration"]),

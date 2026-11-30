@@ -1430,6 +1430,22 @@ export function isProposal(value: unknown): value is Proposal {
     return false;
   if (value.kind === "host-check") return isHostCheckEvidence(value);
   if (!validBudgets(budgets) || !record(modelText)) return false;
+  if (Object.hasOwn(value, "approvalFailure")) {
+    const { approvalFailure } = value;
+    if (
+      value.status !== "pending" ||
+      !record(approvalFailure) ||
+      !keys(approvalFailure, ["code", "next"]) ||
+      !choice(approvalFailure.code, [
+        "instruction-layer-too-large",
+        "instruction-layer-invalid",
+        "instruction-layer-unreadable",
+      ]) ||
+      !plainText(approvalFailure.next) ||
+      approvalFailure.next.length > 160
+    )
+      return false;
+  }
   if (Object.hasOwn(value, "maskedFields")) {
     const { maskedFields } = value;
     if (
@@ -1453,6 +1469,7 @@ export function isProposal(value: unknown): value is Proposal {
     "pathViolations",
     "modelText",
     "maskedFields",
+    "approvalFailure",
   ];
   if (value.kind === "integration")
     return (

@@ -135,6 +135,14 @@ import {
   IntegrationJournal,
   VERIFICATION_NOTE_LIMIT_BYTES,
 } from "../src/integration-journal.ts";
+import {
+  AGENTS_INSTRUCTION_PATH,
+  INSTRUCTION_LAYER_MAX_BYTES,
+  INSTRUCTION_LAYERS_FILE,
+  ROLE_INSTRUCTION_PATHS,
+  readInstructionLayers,
+  type LayerRecord,
+} from "../src/instruction-layers.ts";
 import { runCli } from "../src/local-orchestrator/cli.ts";
 import {
   goalBaseBlockReason,
@@ -247,6 +255,7 @@ function goal(
   policies?: PolicySet,
   profile: TaskContent["profile"] = "base",
   title = "Goal",
+  extraPath?: string,
 ) {
   return approve(
     store,
@@ -259,7 +268,7 @@ function goal(
           paths:
             profile === "bun" || profile === "bun-glibc"
               ? ["package.json", "bun.lock", "packages/"]
-              : ["docs/"],
+              : ["docs/", ...(extraPath ? [extraPath] : [])],
           profiles: [profile],
           actors: ["Executor"],
           maxTasks: 8,
@@ -343,6 +352,12 @@ function runner(
     harness,
     tasks,
     context: async () => [],
+    instructionLayers: (commit, role) =>
+      readInstructionLayers(
+        { instructionFile: async () => ({ state: "absent" }) },
+        commit,
+        role,
+      ),
     runPlanner: async () => {
       throw new Error("unexpected Planner");
     },
@@ -826,6 +841,7 @@ function goalBaseFixture(
   policies?: PolicySet,
   title?: string,
   mainAhead = false,
+  extraPath?: string,
 ) {
   const { root, filename, store } = state;
   const repoRoot = join(root, "source");
@@ -847,7 +863,7 @@ function goalBaseFixture(
   addProject(repoRoot, undefined, env);
   mkdirSync(bare, { recursive: true, mode: 0o700 });
   const base = git(["rev-parse", "HEAD"]);
-  const goalId = goal(store, policies, "base", title);
+  const goalId = goal(store, policies, "base", title, extraPath);
   const ref = `refs/heads/${goalBranch(goalId)}`;
   bareGit(["init", "--bare", "--template="]);
   git(["push", bare, `${base}:${ref}`]);
@@ -2413,6 +2429,11 @@ test(
           assert.ok(plan.command.argv[4]?.includes("INJECTED"));
           assert.match(
             plan.command.argv[4]!,
+            /\nTask fields \(layer 5, data\):\n\{"title":/,
+          );
+          assert.ok(Buffer.byteLength(plan.command.argv[4]!) <= 8192);
+          assert.match(
+            plan.command.argv[4]!,
             /write a short commit message \(subject at most 72 characters, optional body\).*the whole message to at most 3584 UTF-8 bytes/,
           );
           invocationIds.push(id!);
@@ -2487,8 +2508,10 @@ test(
           calls.push("review");
           invocationIds.push(id!);
           assert.equal(plan.command.timeoutMs, 125_000);
-          const [instructions, truncation, data, noteLimit, contract] =
+          const [instructions, truncation, label, data, noteLimit, contract] =
             plan.command.argv[4]!.split("\n");
+          assert.equal(label, "Task fields (layer 5, data):");
+          assert.ok(Buffer.byteLength(plan.command.argv[4]!) <= 8192);
           assert.match(
             instructions!,
             /\/review\/candidate\.diff and \/review\/candidate\.message/,
@@ -2810,6 +2833,477 @@ test(
     assert.equal(store.getExecution(reviewerIds[0]!)?.status, "failed");
   },
 );
+
+test(
+  "Worker and Task Reviewer receive fresh instruction records from the pinned Goal base on every run",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-task-layers-");
+    const { root, store } = state;
+    const repoRoot = join(root, "source");
+    const directory = join(root, "runtime");
+    mkdirSync(repoRoot);
+    mkdirSync(directory, { mode: 0o700 });
+    const git = (args: string[]) =>
+      String(command("/usr/bin/git", repoRoot, args, "utf8")).trim();
+    git(["init", "--template=", "--initial-branch=main"]);
+    mkdirSync(join(repoRoot, ".agent-bootstrap", "actors"), {
+      recursive: true,
+    });
+    mkdirSync(join(repoRoot, "docs"));
+    const pinned = {
+      [AGENTS_INSTRUCTION_PATH]: "Original project rule\n",
+      [ROLE_INSTRUCTION_PATHS.Worker]: "Original Worker rule\n",
+      [ROLE_INSTRUCTION_PATHS.Reviewer]: "Original Reviewer rule\n",
+      "docs/a.md": "before\n",
+    };
+    for (const [path, text] of Object.entries(pinned))
+      writeFileSync(join(repoRoot, path), text);
+    git(["add", "."]);
+    git(["commit", "-m", "initial"]);
+    const base = git(["rev-parse", "HEAD"]);
+    writeFileSync(join(repoRoot, AGENTS_INSTRUCTION_PATH), "New main rule\n");
+    git(["add", "."]);
+    git(["commit", "-m", "advance source main"]);
+    writeFileSync(
+      join(repoRoot, AGENTS_INSTRUCTION_PATH),
+      "Uncommitted rule\n",
+    );
+
+    const goalId = approve(
+      store,
+      store.proposeGoal(
+        {
+          title: "Goal",
+          description: "",
+          acceptance: ["Valid docs"],
+          scope: {
+            paths: [
+              AGENTS_INSTRUCTION_PATH,
+              ROLE_INSTRUCTION_PATHS.Worker,
+              "docs/",
+            ],
+            profiles: ["base"],
+            actors: ["Executor"],
+            maxTasks: 2,
+            budgets,
+          },
+        },
+        origin,
+      ),
+    ).goalId!;
+    const first = task(store, goalId, {
+      paths: [AGENTS_INSTRUCTION_PATH, ROLE_INSTRUCTION_PATHS.Worker],
+    });
+    store.configureHumanReview(goalHumanReviewReader(directory, () => []));
+    const second = task(store, goalId, { title: "Second task" });
+    const digest = (bytes: Uint8Array | string) =>
+      createHash("sha256").update(bytes).digest("hex");
+    const delivered = new Set<string>();
+    let taskId = first;
+    let attempts = 0;
+    let reviews = 0;
+    const tar = (files: Record<string, string>) =>
+      writeWorkspaceTar([
+        ...[".agent-bootstrap", ".agent-bootstrap/actors", "docs"].map(
+          (path) => ({
+            path,
+            type: "directory" as const,
+            mode: 0o755,
+            linkname: "",
+            data: Buffer.alloc(0),
+          }),
+        ),
+        ...Object.entries(files).map(([path, data]) => ({
+          path,
+          type: "file" as const,
+          mode: 0o644,
+          linkname: "",
+          data: Buffer.from(data),
+        })),
+      ]);
+    const currentJournal = () => taskJournal(directory, taskId, attempts);
+    async function check(
+      role: "Worker" | "Reviewer",
+      sandbox: {
+        readOnlyFiles?: readonly { path: string; bytes: Uint8Array }[];
+      },
+    ) {
+      const layerFile = sandbox.readOnlyFiles?.find(
+        ({ path }) => path === INSTRUCTION_LAYERS_FILE,
+      );
+      assert.ok(layerFile);
+      const text = Buffer.from(layerFile.bytes).toString("utf8");
+      assert.ok(text.includes(pinned[AGENTS_INSTRUCTION_PATH]));
+      assert.ok(text.includes(pinned[ROLE_INSTRUCTION_PATHS[role]]));
+      assert.doesNotMatch(
+        text,
+        /New main rule|Uncommitted rule|Candidate rule/,
+      );
+      assert.ok(
+        !text.includes(
+          pinned[
+            ROLE_INSTRUCTION_PATHS[role === "Worker" ? "Reviewer" : "Worker"]
+          ],
+        ),
+      );
+      const event = (await currentJournal().read()).at(-1);
+      const record =
+        role === "Reviewer"
+          ? event?.kind === "review.authorized" &&
+            event.instructionLayers?.reviewer
+          : (event?.kind === "requested" ||
+              event?.kind === "revision.requested") &&
+            event.instructionLayers?.worker;
+      const hash = digest(layerFile.bytes);
+      assert.ok(record);
+      assert.equal(record.base, base);
+      assert.equal(record.digest, hash);
+      for (const [index, path] of (
+        [AGENTS_INSTRUCTION_PATH, ROLE_INSTRUCTION_PATHS[role]] as const
+      ).entries()) {
+        const layer: LayerRecord | undefined = record.layers[2 + index];
+        assert.ok(layer?.present);
+        assert.equal(layer.bytes, Buffer.byteLength(pinned[path]));
+        assert.equal(layer.digest, digest(pinned[path]));
+      }
+      assert.ok(!delivered.has(hash));
+      delivered.add(hash);
+    }
+
+    const executor = createTaskExecutor({
+      store,
+      repoRoot,
+      directory,
+      snapshotCommit: base,
+      worker: () => harness,
+      reviewer: harness,
+      verification: configuredVerification({ profile: "base", argv: ["true"] }),
+      host: {
+        async runWorker(plan, id) {
+          await check("Worker", plan.sandbox);
+          const tree = tar({
+            ...pinned,
+            [AGENTS_INSTRUCTION_PATH]: "Candidate rule\n",
+            [ROLE_INSTRUCTION_PATHS.Worker]: "Candidate rule for Worker\n",
+            ...(taskId === second && { "docs/a.md": `change ${reviews}\n` }),
+          });
+          return { id: id!, outcome: "ok", artifacts: { files: [], tree } };
+        },
+        async runReviewer(plan, id) {
+          await check("Reviewer", plan.sandbox);
+          const result = [
+            '{"review":"pass"}',
+            '{"review":"revise","notes":"Revise docs."}',
+            "No verdict",
+            '{"review":"pass"}',
+          ][reviews++];
+          return {
+            id: id!,
+            outcome: "ok",
+            response: Buffer.from(JSON.stringify({ result })),
+          };
+        },
+        async runVerification(plan, id) {
+          assert.ok(
+            !plan.sandbox.readOnlyFiles?.some(
+              ({ path }) => path === INSTRUCTION_LAYERS_FILE,
+            ),
+          );
+          return {
+            id: id!,
+            outcome: "ok",
+            response: Buffer.from('{"review":"pass"}'),
+          };
+        },
+      },
+    });
+    await runTask(store, executor, first);
+    const [firstProposal] = store.pendingIntegrations(goalId);
+    assert.ok(
+      firstProposal?.kind === "integration",
+      JSON.stringify([failure(store, first), await currentJournal().read()]),
+    );
+    const protectedPaths = [
+      ROLE_INSTRUCTION_PATHS.Worker,
+      AGENTS_INSTRUCTION_PATH,
+    ];
+    assert.partialDeepStrictEqual(store.getProposalDetails(firstProposal.id), {
+      policy: "human",
+      invariant: "human-review-paths",
+      humanReviewPaths: protectedPaths,
+    });
+    assert.throws(() => approve(store, firstProposal), {
+      code: "approval-forbidden",
+    });
+    assert.deepEqual(
+      await answerFromPanel(
+        store,
+        directory,
+        parsePanelAnswer({
+          id: firstProposal.id,
+          digest: firstProposal.digest,
+          decision: "approve",
+          acknowledgeProtected: humanReviewDigest(protectedPaths),
+        }),
+      ),
+      { id: firstProposal.id, ok: true },
+    );
+    await executor.integrate!(firstProposal.id);
+    assert.equal(store.getTask(first)?.status, "succeeded");
+    assert.equal(
+      store.goalIntegrationHead(goalId),
+      firstProposal.content.candidate,
+    );
+    assert.equal(store.getGoal(goalId)?.baseCommit, base);
+
+    const db = new Database(state.filename);
+    try {
+      db.query("UPDATE goals SET base_commit = NULL WHERE id = ?").run(goalId);
+    } finally {
+      db.close();
+    }
+    taskId = second;
+    await runTask(store, executor, second);
+    assert.deepEqual(failure(store, second), {
+      status: "failed",
+      code: "review-concern",
+    });
+    const beforeRetry = await currentJournal().read();
+    const requested = beforeRetry[0];
+    assert.ok(requested?.kind === "requested");
+    assert.equal(requested.base, firstProposal.content.candidate);
+    assert.equal(requested.instructionLayers?.worker.base, base);
+    assert.equal(store.getGoal(goalId)?.baseCommit, base);
+    assert.equal(
+      beforeRetry.filter(({ kind }) => kind === "revision.requested").length,
+      1,
+    );
+    store.retryTask(second, attempts++);
+    await runTask(store, executor, second);
+    assert.equal(store.getTask(second)?.status, "awaiting-integration");
+    assert.equal(delivered.size, 8);
+    assert.doesNotMatch(
+      JSON.stringify([beforeRetry, ...(await currentJournal().read())]),
+      /Original (?:project|Worker|Reviewer) rule/,
+    );
+  },
+);
+
+for (const role of ["Worker", "Reviewer"] as const) {
+  test(
+    `an oversized ${role} instruction blocks that role before launch`,
+    gitTestOptions,
+    async () => {
+      using state = orchestratorFixture("lo-task-layer-limit-");
+      const { root, store } = state;
+      const repoRoot = join(root, "source");
+      const directory = join(root, "runtime");
+      mkdirSync(join(repoRoot, ".agent-bootstrap", "actors"), {
+        recursive: true,
+      });
+      mkdirSync(join(repoRoot, "docs"));
+      mkdirSync(directory, { mode: 0o700 });
+      const git = (args: string[]) => command("/usr/bin/git", repoRoot, args);
+      git(["init", "--template=", "--initial-branch=main"]);
+      const path = ROLE_INSTRUCTION_PATHS[role];
+      writeFileSync(
+        join(repoRoot, path),
+        "x".repeat(INSTRUCTION_LAYER_MAX_BYTES + 1),
+      );
+      writeFileSync(join(repoRoot, "docs", "a.md"), "before\n");
+      git(["add", "."]);
+      git(["commit", "-m", "initial"]);
+      writeFileSync(join(repoRoot, "docs", "a.md"), "after\n");
+      const tree = Buffer.from(
+        command("/usr/bin/tar", repoRoot, [
+          "--format",
+          "ustar",
+          "-cf",
+          "-",
+          ".agent-bootstrap",
+          "docs",
+        ]),
+      );
+      const taskId = task(store, goal(store));
+      const starts: string[] = [];
+      const executor = createTaskExecutor({
+        store,
+        repoRoot,
+        directory,
+        worker: () => harness,
+        reviewer: harness,
+        host: {
+          async runWorker(_plan, id) {
+            starts.push("Worker");
+            return { id: id!, outcome: "ok", artifacts: { files: [], tree } };
+          },
+          async runReviewer() {
+            starts.push("Reviewer");
+            throw new Error("unexpected Task Reviewer");
+          },
+          async runVerification() {
+            throw new Error("unexpected Verification");
+          },
+        },
+      });
+      await runTask(store, executor, taskId);
+      assert.deepEqual(starts, role === "Worker" ? [] : ["Worker"]);
+      assert.equal(store.getTask(taskId)?.retries, 0);
+      assert.partialDeepStrictEqual(
+        await readTaskFailure({ store, stateDirectory: directory }, taskId),
+        {
+          status: "failed",
+          failure: {
+            code: "instruction-layer-too-large",
+            next: `Fix ${path} on the target's main through human review, then update the Goal base in Workplace (or cancel and recreate the Goal).`,
+          },
+        },
+      );
+      const events = await taskJournal(directory, taskId, 0).read();
+      assert.equal(
+        events.at(-1)?.kind,
+        role === "Worker" ? undefined : "candidate.created",
+      );
+    },
+  );
+}
+
+test(
+  "a missing pinned instruction base fails the Task before any sandbox",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-task-layer-missing-");
+    const { root, store } = state;
+    const repoRoot = initConfigRepo(join(root, "source"));
+    const directory = join(root, "runtime");
+    mkdirSync(directory, { mode: 0o700 });
+    const goalId = goal(store);
+    const taskId = task(store, goalId);
+    store.recordGoalCommit(goalId, "0".repeat(40), "base");
+    const neverLaunch = async () =>
+      assert.fail("a missing base must not start a sandbox");
+    const executor = createTaskExecutor({
+      store,
+      repoRoot,
+      directory,
+      worker: () => harness,
+      reviewer: harness,
+      host: {
+        runWorker: neverLaunch,
+        runReviewer: neverLaunch,
+        runVerification: neverLaunch,
+      },
+    });
+    await runTask(store, executor, taskId);
+    assert.partialDeepStrictEqual(
+      await readTaskFailure({ store, stateDirectory: directory }, taskId),
+      {
+        status: "failed",
+        failure: {
+          code: "instruction-layer-unreadable",
+          next: "The pinned Goal base is unavailable. To continue, update the Goal base in Workplace (or cancel and recreate the Goal).",
+        },
+      },
+    );
+  },
+);
+
+test(
+  "Task setup preserves localMainCommit errors",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-task-main-error-");
+    const { root, store } = state;
+    const repoRoot = initConfigRepo(join(root, "source"));
+    fixtureGit(repoRoot, "branch", "-m", "main", "other");
+    const directory = join(root, "runtime");
+    mkdirSync(directory, { mode: 0o700 });
+    const taskId = task(store, goal(store));
+    const neverLaunch = async () => assert.fail("unexpected sandbox");
+    const executor = createTaskExecutor({
+      store,
+      repoRoot,
+      directory,
+      worker: () => harness,
+      reviewer: harness,
+      host: {
+        runWorker: neverLaunch,
+        runReviewer: neverLaunch,
+        runVerification: neverLaunch,
+      },
+    });
+    await assert.rejects(
+      executor.open(store.getTask(taskId)!),
+      /^Error: Invalid local main$/,
+    );
+    await runTask(store, executor, taskId);
+    assert.deepEqual(failure(store, taskId), {
+      status: "failed",
+      code: "host-error",
+    });
+  },
+);
+
+for (const history of [
+  "none",
+  "missing base",
+  "missing base and branch",
+] as const) {
+  test(
+    `legacy Task setup ${history === "none" ? "pins the existing branch before any integration" : `fails closed without a recorded integration base (${history})`}`,
+    gitTestOptions,
+    async () => {
+      using state = orchestratorFixture("lo-task-legacy-base-");
+      const { store } = state;
+      const f = goalBaseFixture(state, false);
+      const taskId = task(store, f.goalId);
+      assert.equal(store.getGoal(f.goalId)?.baseCommit, null);
+      if (history !== "none") {
+        const priorTaskId = task(store, f.goalId, { title: "Earlier Task" });
+        using db = new Database(state.filename);
+        db.query(
+          `INSERT INTO events VALUES (?, ?, 'task.integrated', 'task', ?, NULL, NULL, ?)`,
+        ).run(
+          randomUUID(),
+          new Date().toISOString(),
+          priorTaskId,
+          JSON.stringify({ head: f.base }),
+        );
+        if (history === "missing base and branch")
+          f.bareGit(["update-ref", "-d", f.ref]);
+      }
+      const neverLaunch = async () => assert.fail("unexpected sandbox");
+      const executor = createTaskExecutor({
+        ...f,
+        store,
+        worker: () => harness,
+        reviewer: harness,
+        host: {
+          runWorker: neverLaunch,
+          runReviewer: neverLaunch,
+          runVerification: neverLaunch,
+        },
+      });
+      if (history === "none") {
+        await executor.open(store.getTask(taskId)!);
+        assert.equal(store.getGoal(f.goalId)?.baseCommit, f.base);
+        return;
+      }
+      await runTask(store, executor, taskId);
+      assert.partialDeepStrictEqual(
+        await readTaskFailure({ store, stateDirectory: f.directory }, taskId),
+        {
+          failure: {
+            code: "instruction-layer-unreadable",
+            next: "The pinned Goal base is unavailable. To continue, update the Goal base in Workplace (or cancel and recreate the Goal).",
+          },
+        },
+      );
+      assert.equal(store.getGoal(f.goalId)?.baseCommit, null);
+    },
+  );
+}
 
 test("opens a populated Stage 1 database and migrates its proposal and task checks", async () => {
   using temp = mkdtempDisposableSync(join(realpathSync(tmpdir()), "lo-tasks-"));
@@ -3733,10 +4227,22 @@ function stage3Fixture(
   mainAhead = false,
   hostCheckRun?: Parameters<typeof createTaskExecutor>[0]["hostCheckRun"],
   firstCandidateText?: string,
+  instructionPath?: string,
 ) {
   const { root, store } = state;
-  const f = goalBaseFixture(state, true, policies, title, mainAhead);
-  const taskId = task(store, f.goalId);
+  const f = goalBaseFixture(
+    state,
+    true,
+    policies,
+    title,
+    mainAhead,
+    instructionPath,
+  );
+  const taskId = task(
+    store,
+    f.goalId,
+    instructionPath ? { paths: ["docs/", instructionPath] } : {},
+  );
   const scratch = join(root, "candidate");
   mkdirSync(join(scratch, "docs"), { recursive: true });
   if (link) symlinkSync("a.md", join(scratch, "docs/link.md"));
@@ -3763,6 +4269,13 @@ function stage3Fixture(
             `Candidate ${attempt}\n`,
         );
         const paths = ["docs"];
+        if (instructionPath) {
+          writeFileSync(
+            join(scratch, instructionPath),
+            "Candidate project instructions\n",
+          );
+          paths.push(instructionPath);
+        }
         if (mainAhead) {
           writeFileSync(
             join(scratch, "local-only-config"),
@@ -8986,6 +9499,12 @@ for (const scenario of [
         join(directory, "integrations", second, "retry-1"),
         second,
       ).read();
+      assert.partialDeepStrictEqual(journal[0], {
+        kind: "requested",
+        instructionLayers: {
+          worker: { base: store.getGoal(goalId)?.baseCommit },
+        },
+      });
       assert.partialDeepStrictEqual(
         journal.find(({ kind }) => kind === "environment.executor-base"),
         {
@@ -9088,7 +9607,9 @@ function fakePublishRemote(
         controls.pr = { ...controls.pr, head };
       }
     },
-    async ensureReviewBase() {},
+    async ensureReviewBase() {
+      calls.push("review-base");
+    },
     async findPullRequest(_destination, recoveringHead, afterPrNumber = 0) {
       calls.push("find-pr");
       const pr = observedPr();
@@ -11402,6 +11923,113 @@ test(
     assert.equal(state.store.getGoal(f.goalId)?.status, "done");
   },
 );
+
+for (const instructionPath of [undefined, AGENTS_INSTRUCTION_PATH]) {
+  test(
+    `publish with no private review patterns ${instructionPath ? "requires review for AGENTS.md" : "auto-merges without fetching the PR base"}`,
+    gitTestOptions,
+    async () => {
+      using state = orchestratorFixture("lo-publish-default-review-");
+      const { store } = state;
+      store.configureGoalPublishing({ enabled: true, autoMerge: "squash" });
+      const f = stage3Fixture(
+        state,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        false,
+        undefined,
+        undefined,
+        false,
+        undefined,
+        undefined,
+        instructionPath,
+      );
+      using db = new Database(state.filename);
+      const lockErrors: unknown[] = [];
+      const read = goalHumanReviewReader(f.directory, () => []);
+      const assertOutsideWrite = () => {
+        try {
+          db.exec("BEGIN IMMEDIATE");
+          db.exec("ROLLBACK");
+        } catch (error) {
+          lockErrors.push(error);
+          throw error;
+        }
+      };
+      store.configureHumanReview(
+        Object.assign(
+          (...args: Parameters<typeof read>) => {
+            assertOutsideWrite();
+            return read(...args);
+          },
+          {
+            matchPaths: read.matchPaths!,
+            enabled: (
+              ...args: Parameters<NonNullable<typeof read.enabled>>
+            ) => {
+              assertOutsideWrite();
+              return read.enabled!(...args);
+            },
+          },
+        ),
+      );
+      const proposal = await f.proposal();
+      if (instructionPath) {
+        assert.deepEqual(
+          await answerFromPanel(
+            store,
+            f.directory,
+            parsePanelAnswer({
+              id: proposal.id,
+              digest: proposal.digest,
+              decision: "approve",
+              acknowledgeProtected: humanReviewDigest([instructionPath]),
+            }),
+          ),
+          { id: proposal.id, ok: true },
+        );
+      } else {
+        approve(store, proposal);
+      }
+      await f.work.drain();
+      assert.equal(store.getTask(f.taskId)?.status, "succeeded");
+      const remote = fakePublishRemote("passed");
+      remote.controls.baseHead = instructionPath ? f.base : "e".repeat(40);
+      const publisher = new GoalPublisher(
+        store,
+        f.directory,
+        f.repoRoot,
+        remote.provider,
+        {
+          enabled: true,
+          autoMerge: "squash",
+        },
+      );
+      await publisher.publish(f.goalId, proposal.content.candidate);
+      await publisher.tick(Date.now() + 100_000);
+      assert.equal(
+        remote.calls.includes("review-base"),
+        Boolean(instructionPath),
+      );
+      assert.equal(
+        remote.controls.pr?.autoMerge,
+        instructionPath ? "off" : "squash",
+      );
+      assert.deepEqual(
+        store.goalPrHumanReviewPaths(f.goalId),
+        instructionPath ? [instructionPath] : [],
+      );
+      assert.equal(
+        store.goalPublishRecord(f.goalId)?.reviewBaseUnavailable,
+        undefined,
+      );
+      assert.deepEqual(lockErrors, []);
+    },
+  );
+}
 
 test(
   "a PR for a different head does not count as a published Goal",

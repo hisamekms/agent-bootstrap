@@ -840,7 +840,7 @@ export class GoalPublisher {
   ) {
     let authorized = false;
     try {
-      if (!this.#store.goalBaseReviewEnabled) return;
+      if (!this.#store.goalBaseReviewEnabled(id)) return;
       if (this.#store.hostCheckJob())
         throw new OrchestratorStoreError("host-check-blocked");
       if (!pr.baseHead) return true as const;

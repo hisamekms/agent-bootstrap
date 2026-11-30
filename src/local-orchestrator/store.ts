@@ -1,3 +1,8 @@
+import {
+  isInstructionLayerCode,
+  validInstructionLayersRecord,
+  type InstructionLayersRecord,
+} from "../instruction-layers.ts";
 import { WORKER_SCOPE_REQUEST_LIMIT } from "../sandbox-runtime.ts";
 import {
   validScopeRequestPaths,
@@ -974,6 +979,7 @@ type HumanReviewTarget = Pick<IntegrationContent, "goalId" | "candidate"> & {
   base?: string;
   remoteBase?: string | null;
 };
+type PrReviewTarget = { goalId: string; pr: PublishPullRequest | undefined };
 
 export class OrchestratorStore {
   readonly #db: Connection;
@@ -983,7 +989,12 @@ export class OrchestratorStore {
   #writeFailed = false;
   #changingGoalBranch = false;
   #readHumanReviewPaths?: HumanReviewReader;
-  #reviewSnapshot: Map<string, readonly string[] | null> | undefined;
+  #reviewSnapshot:
+    | {
+        paths: Map<string, readonly string[] | null>;
+        enabled: Map<string, boolean>;
+      }
+    | undefined;
   #publishConfig: PublishConfig = publishDefaults;
 
   private constructor(
@@ -1305,7 +1316,7 @@ export class OrchestratorStore {
   }
 
   #writeWithReview<T>(
-    targets: readonly HumanReviewTarget[],
+    targets: readonly (HumanReviewTarget | PrReviewTarget)[],
     write: (at: string) => T,
   ): T {
     return this.#withHumanReview(targets, () => this.#write(write));
@@ -5116,40 +5127,71 @@ ${result.tail}`,
     );
   }
 
-  get goalBaseReviewEnabled() {
-    return (
-      this.#readHumanReviewPaths?.enabled?.() ??
-      this.#readHumanReviewPaths !== undefined
-    );
+  goalBaseReviewEnabled(id: string) {
+    const reader = this.#readHumanReviewPaths;
+    if (!reader) return false;
+    const args = this.#goalBaseReviewArgs(id);
+    if (!this.#reviewSnapshot) return reader.enabled?.(...args) ?? true;
+    const enabled = this.#reviewSnapshot.enabled.get(JSON.stringify(args));
+    if (enabled === undefined)
+      throw new OrchestratorStoreError(humanReviewDiffUnavailable);
+    return enabled;
+  }
+
+  #goalBaseReviewArgs(id: string) {
+    const goal = required(this.#goal(this.#goalId(identifier(id))));
+    return [
+      goal.baseCommit ?? this.goalIntegrationBase(goal.id),
+      this.goalIntegrationHead(goal.id),
+    ] as const;
   }
 
   #humanReviewKey({ goalId, candidate, base, remoteBase }: HumanReviewTarget) {
     const goal = required(this.#goal(goalId));
     const goalBase =
       goal.baseCommit ?? this.goalIntegrationBase(goal.id) ?? base ?? null;
+    const candidateBase =
+      remoteBase === undefined && base !== goalBase ? base : undefined;
     return {
-      args: [goalBase, candidate, remoteBase] as const,
+      args: [goalBase, candidate, remoteBase, candidateBase] as const,
       key: JSON.stringify([
         goalBase,
         candidate,
         remoteBase === undefined ? "local" : remoteBase,
+        candidateBase,
       ]),
     };
   }
 
-  #withHumanReview<T>(targets: readonly HumanReviewTarget[], run: () => T): T {
-    if (!this.#readHumanReviewPaths || this.#reviewSnapshot) return run();
-    const snapshot = new Map<string, readonly string[] | null>();
-    for (const target of targets) {
+  #withHumanReview<T>(
+    targets: readonly (HumanReviewTarget | PrReviewTarget)[],
+    run: () => T,
+  ): T {
+    const reader = this.#readHumanReviewPaths;
+    if (!reader || this.#reviewSnapshot) return run();
+    const paths = new Map<string, readonly string[] | null>();
+    const enabled = new Map<string, boolean>();
+    for (const requested of targets) {
+      let target: HumanReviewTarget | undefined;
+      if ("pr" in requested) {
+        const { goalId, pr } = requested;
+        const args = this.#goalBaseReviewArgs(goalId);
+        const active = reader.enabled?.(...args) ?? true;
+        enabled.set(JSON.stringify(args), active);
+        if (active) target = this.#prReviewTarget(goalId, pr, args[1]);
+      } else {
+        target = requested;
+      }
+      if (!target) continue;
       const { args, key } = this.#humanReviewKey(target);
       try {
-        snapshot.set(key, this.#readHumanReviewPaths(...args));
+        paths.set(key, reader(...args));
       } catch {
-        snapshot.set(key, null);
+        paths.set(key, null);
       }
     }
     // Authorization inside the transaction uses only the prepared commit pair.
-    this.#reviewSnapshot = snapshot;
+    this.#reviewSnapshot = { paths, enabled };
     try {
       return run();
     } finally {
@@ -5175,7 +5217,7 @@ ${result.tail}`,
     if (!this.#readHumanReviewPaths) return [];
     const { args, key } = this.#humanReviewKey(target);
     try {
-      const prepared = this.#reviewSnapshot?.get(key);
+      const prepared = this.#reviewSnapshot?.paths.get(key);
       const paths =
         this.#reviewSnapshot &&
         (mode === "authorization" || prepared !== undefined)
@@ -5196,10 +5238,13 @@ ${result.tail}`,
       : [];
   }
 
-  #prReviewTarget(goalId: string, pr?: PublishPullRequest) {
+  #prReviewTarget(
+    goalId: string,
+    pr: PublishPullRequest | undefined,
+    candidate: string | null,
+  ): HumanReviewTarget | undefined {
     if (pr?.state === "open")
       return { goalId, candidate: pr.head, remoteBase: pr.baseHead ?? null };
-    const candidate = this.goalIntegrationHead(goalId);
     if (candidate) return { goalId, candidate };
   }
 
@@ -5214,6 +5259,14 @@ ${result.tail}`,
   ) {
     const record = this.goalPublishRecord(id);
     if (pr === undefined) pr = record?.pr;
+    const goalId = this.#goalId(identifier(id));
+    if (!this.goalBaseReviewEnabled(goalId)) return [];
+    const target = this.#prReviewTarget(
+      goalId,
+      pr,
+      this.goalIntegrationHead(goalId),
+    );
+    if (!target) return [];
     if (
       pr?.state === "open" &&
       record?.reviewBaseUnavailable &&
@@ -5221,8 +5274,7 @@ ${result.tail}`,
       record.pr.baseHead === pr.baseHead
     )
       throw new OrchestratorStoreError(humanReviewDiffUnavailable);
-    const target = this.#prReviewTarget(this.#goalId(identifier(id)), pr);
-    return target ? this.#reviewPathsForHead(target, mode) : [];
+    return this.#reviewPathsForHead(target, mode);
   }
 
   goalReviewPathsIfAvailable(id: string, pr?: PublishPullRequest) {
@@ -5266,14 +5318,17 @@ ${result.tail}`,
     id: string,
     pr = this.goalPublishRecord(id)?.pr,
   ) {
-    if (this.goalAutoMerge(id).method === "off") return;
-    const target = this.#prReviewTarget(id, pr);
-    if (!target) return;
-    this.#writeWithReview([target], (at) =>
-      this.#disarmGoalAutoMerge(id, at, () =>
-        this.goalPrHumanReviewPaths(id, pr),
-      ),
-    );
+    if (!this.#readHumanReviewPaths || this.goalAutoMerge(id).method === "off")
+      return;
+    const goalId = this.#goalId(identifier(id));
+    this.#withHumanReview([{ goalId, pr }], () => {
+      if (!this.goalBaseReviewEnabled(goalId)) return;
+      this.#write((at) =>
+        this.#disarmGoalAutoMerge(goalId, at, () =>
+          this.goalPrHumanReviewPaths(goalId, pr),
+        ),
+      );
+    });
   }
 
   configureGoalPublishing(config: Partial<PublishConfig> | undefined) {
@@ -5434,7 +5489,7 @@ ${result.tail}`,
     const target =
       autoMerge === "off"
         ? undefined
-        : this.#prReviewTarget(goalId, this.goalPublishRecord(goalId)?.pr);
+        : { goalId, pr: this.goalPublishRecord(goalId)?.pr };
     return this.#writeWithReview(target ? [target] : [], (at) => {
       if (this.#hostCheckJob())
         throw new OrchestratorStoreError("host-check-blocked");
@@ -5633,7 +5688,10 @@ ${result.tail}`,
     const reviewPr = authorization?.reviewPr;
     const target =
       authorization?.armAutoMerge || authorization?.mergeConfirmation
-        ? this.#prReviewTarget(id, reviewPr ?? this.goalPublishRecord(id)?.pr)
+        ? {
+            goalId: this.#goalId(identifier(id)),
+            pr: reviewPr ?? this.goalPublishRecord(id)?.pr,
+          }
         : undefined;
     this.#writeWithReview(target ? [target] : [], (at) => {
       if (kind === "publish.authorized" || kind === "publish.title-set") {
@@ -5984,6 +6042,23 @@ ${result.tail}`,
     });
   }
 
+  latestProposalApprovalResult(proposalId: string): unknown {
+    return this.#read(() => {
+      const row = this.#db
+        .query<{ resultJson: string | null }>(
+          `
+        SELECT e.result_json AS resultJson
+        FROM proposal_approval_runs AS a
+        JOIN executions AS e ON e.id = a.execution_id
+        WHERE a.proposal_id = ?
+        ORDER BY e.rowid DESC LIMIT 1
+      `,
+        )
+        .get(identifier(proposalId));
+      return row?.resultJson ? JSON.parse(row.resultJson) : null;
+    });
+  }
+
   canRequestIntegrationApproval(proposalId: string) {
     return this.#read(() => {
       const runs = this.#db
@@ -5999,7 +6074,8 @@ ${result.tail}`,
       return (
         runs.length === 1 &&
         (first.status === "failed" || first.status === "timed-out") &&
-        first.code !== "interrupted"
+        first.code !== "interrupted" &&
+        !isInstructionLayerCode(first.code)
       );
     });
   }
@@ -6382,6 +6458,36 @@ ${result.tail}`,
     });
   }
 
+  recordExecutionInstructionLayers(
+    executionId: string,
+    invocationId: string,
+    instructionLayers: InstructionLayersRecord,
+  ): void {
+    const id = identifier(executionId);
+    const invocation = identifier(invocationId);
+    if (!validInstructionLayersRecord(instructionLayers))
+      throw new ContractError();
+    this.#write((at) => {
+      const row = required(this.#execution(id));
+      if (
+        row.status !== "running" ||
+        (row.actor !== "Planner" &&
+          (row.actor !== "Reviewer" || row.mode !== "approval"))
+      )
+        throw new OrchestratorStoreError("invalid-transition");
+      if (!validInstructionLayersRecord(instructionLayers, row.actor))
+        throw new OrchestratorStoreError("invalid-transition");
+      this.#event(
+        at,
+        "execution.instruction-layers",
+        "execution",
+        id,
+        { invocationId: invocation, instructionLayers },
+        { ...parseOrigin(JSON.parse(row.requestedByJson)), executionId: id },
+      );
+    });
+  }
+
   #executionMaxTokens(row: ExecutionRow): number | null {
     if (row.taskId !== null)
       return taskRecord(required(this.#task(row.taskId))).content.budgets
@@ -6407,6 +6513,12 @@ ${result.tail}`,
   ): void {
     const id = identifier(executionId);
     const requested = oneOf(status, finalExecutionStatuses);
+    if (
+      result &&
+      typeof result === "object" &&
+      Object.hasOwn(result, "instructionLayers")
+    )
+      throw new ContractError();
     const resultJson =
       result === undefined ? null : canonicalJson(result, 256 * 1024);
     this.#write((at) => {
@@ -6421,6 +6533,28 @@ ${result.tail}`,
         throw new OrchestratorStoreError("invalid-transition");
       let recorded: unknown =
         resultJson === null ? null : JSON.parse(resultJson);
+      const layerEvent = this.#db
+        .query<{ data: string }>(
+          `
+        SELECT data FROM events
+        WHERE subject_kind = 'execution' AND subject_id = ?
+          AND kind = 'execution.instruction-layers'
+        ORDER BY rowid DESC LIMIT 1
+      `,
+        )
+        .get(id);
+      if (layerEvent) {
+        const { instructionLayers } = JSON.parse(layerEvent.data);
+        if (!validInstructionLayersRecord(instructionLayers))
+          throw new ContractError();
+        if (
+          !recorded ||
+          typeof recorded !== "object" ||
+          Array.isArray(recorded)
+        )
+          throw new ContractError();
+        recorded = { ...recorded, instructionLayers };
+      }
       if (superseded) {
         const original =
           recorded && typeof recorded === "object"
@@ -6451,7 +6585,7 @@ ${result.tail}`,
         typeof recorded === "object" &&
         Object.hasOwn(recorded, "usage")
           ? canonicalJson({ ...recorded, ...report }, 256 * 1024)
-          : superseded
+          : superseded || layerEvent
             ? canonicalJson(recorded, 256 * 1024)
             : resultJson;
       this.#run(
@@ -6608,6 +6742,10 @@ ${result.tail}`,
         )
         .get(id)?.id === id
     );
+  }
+
+  goalOwnsBranch(id: string): boolean {
+    return this.#read(() => this.#ownsGoalBranch(this.#goalId(identifier(id))));
   }
 
   #eligibleGoalBase(id: string, branchless: boolean): string | null {

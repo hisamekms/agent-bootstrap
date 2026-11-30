@@ -499,6 +499,40 @@ test("a failed authorization write prevents the integration ref update", async (
   assert.deepEqual(await journal.read(), before);
 });
 
+for (const kind of ["requested", "review.authorized"] as const) {
+  test(`failure to persist ${kind} instruction metadata prevents launching its role`, async (t) => {
+    const { plan, git, host, journal, journalDir, flow, calls } =
+      await fixture(t);
+    const base = await git.head();
+    if (kind === "review.authorized") await flow.prepareCandidate();
+    class FailingJournal extends IntegrationJournal {
+      override async append(
+        count: number,
+        event: Parameters<IntegrationJournal["append"]>[1],
+      ) {
+        if (event.kind === kind) {
+          assert.ok(event.instructionLayers);
+          throw new Error("Fixture instruction record write failed");
+        }
+        return super.append(count, event);
+      }
+    }
+    const failing = new ReviewedIntegration(
+      git,
+      host,
+      new FailingJournal(journalDir, journal.id),
+      { ...plan, instructionLayersBase: base },
+    );
+    await assert.rejects(
+      kind === "requested"
+        ? failing.prepareCandidate()
+        : failing.reviewCandidate(),
+      /Fixture instruction record write failed/,
+    );
+    assert.deepEqual(calls, kind === "requested" ? [] : ["worker"]);
+  });
+}
+
 test("verification must be configured unless the caller explicitly opts out", async (t) => {
   const { git, host, journal, plan } = await fixture(t);
   const { verification: _verification, ...unverified } = plan;

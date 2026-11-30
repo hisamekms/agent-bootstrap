@@ -1,3 +1,8 @@
+import {
+  InstructionLayerError,
+  instructionLayersRecord,
+  readInstructionLayers,
+} from "../src/instruction-layers.ts";
 import assert from "node:assert/strict";
 import {
   mkdtempSync,
@@ -23,12 +28,14 @@ import { GitIntegrationError } from "../src/git-integration.ts";
 import { runCli } from "../src/local-orchestrator/cli.ts";
 import { DevBridgePortInUseError } from "../src/local-orchestrator/dev-bridge.ts";
 import {
+  failureLabel,
   goalListGroup,
   workerNoChangesReason,
 } from "../src/local-orchestrator/operator-attention.ts";
 import { WorkerNoChangesError } from "../src/reviewed-integration.ts";
 import {
   operatorGoal,
+  operatorProblems,
   operatorTask,
 } from "../src/local-orchestrator/operator-read.ts";
 import { exportOrchestrator } from "../src/local-orchestrator/export.ts";
@@ -218,6 +225,100 @@ test("Workers that throw stop the Task with actionable or class-only diagnostics
       .find((row) => row.id === execution?.id);
     assert.equal(row?.failure_code, code);
     assert.equal(row?.error_class, errorClass ?? null);
+  }
+});
+
+test("instruction-layer failures and evidence are visible through operator and audit views", async (t) => {
+  const { store, task, execute, show, exported } = fixture(t);
+  const id = task();
+  const error = new InstructionLayerError(
+    "instruction-layer-invalid",
+    "AGENTS.md",
+  );
+  await execute(id, {
+    async worker() {
+      throw error;
+    },
+    async review() {
+      assert.fail("unexpected review");
+    },
+    async reject() {
+      assert.fail("unexpected rejection");
+    },
+    async changes() {
+      assert.fail("unexpected changes");
+    },
+  });
+  const detail = operatorTask(store, id)!;
+  assert.partialDeepStrictEqual(detail.failure, {
+    code: error.code,
+    next: error.next,
+  });
+  assert.equal(failureLabel(error.code), "指示ファイルが不正");
+  assert.partialDeepStrictEqual(
+    operatorGoal(store, detail.goalId)?.nextAction,
+    {
+      kind: "failed",
+      code: error.code,
+      next: error.next,
+    },
+  );
+  assert.partialDeepStrictEqual(
+    operatorProblems(store).find((problem) => problem.taskId === id),
+    {
+      code: error.code,
+      detail: error.next,
+    },
+  );
+  assert.partialDeepStrictEqual(JSON.parse(await show("show", id)), {
+    code: error.code,
+    next: error.next,
+  });
+  assert.match(
+    await show("show-execution", detail.executions[0]!.id, false),
+    /next: Fix AGENTS\.md/,
+  );
+  assert.match(
+    exported("executions"),
+    /"failure_code":"instruction-layer-invalid"/,
+  );
+
+  const actor = "Planner";
+  const { id: sessionId } = store.startSession("Concierge", "fixture-runtime");
+  const { id: executionId } = store.createExecution({
+    actor,
+    mode: "goal-design",
+    requestedBy: { kind: "actor", actor: "Concierge", sessionId },
+  });
+  store.startExecution(executionId);
+  const privateText = "example instruction text left out of audit";
+  const layers = await readInstructionLayers(
+    {
+      instructionFile: async (_base, path) =>
+        path === "AGENTS.md"
+          ? { state: "present", bytes: Buffer.from(privateText) }
+          : { state: "absent" },
+    },
+    "a".repeat(40),
+    actor,
+  );
+  const record = instructionLayersRecord(layers);
+  assert.throws(() =>
+    store.recordExecutionInstructionLayers(executionId, executionId, layers),
+  );
+  store.recordExecutionInstructionLayers(executionId, executionId, record);
+  store.finishExecution(executionId, "succeeded", {});
+  for (const stream of ["events", "executions"] as const) {
+    const output = exported(stream);
+    assert.ok(!output.includes(privateText));
+    const rows = output
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    const row = rows.find(
+      (row) => row.instruction_layers?.digest === record.digest,
+    );
+    assert.deepEqual(row?.instruction_layers, record);
   }
 });
 
