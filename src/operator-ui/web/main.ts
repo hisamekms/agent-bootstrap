@@ -4,6 +4,12 @@ import { Terminal } from "@xterm/xterm";
 import { WorkplaceChannel } from "./channel.ts";
 import { element } from "./dom.ts";
 import { createConciergeDrawer, createDrawerResizer } from "./drawer.ts";
+import { notificationView } from "./notification-text.ts";
+import {
+  createNotificationSettings,
+  readDeviceStatus,
+  showPairing,
+} from "./notifications.ts";
 import { createHostPanel } from "./panel.ts";
 import {
   chunkInput,
@@ -14,7 +20,39 @@ import {
 } from "./protocol.ts";
 
 const token = location.hash.slice(1);
-history.replaceState(history.state, "", location.pathname + location.search);
+const url = new URL(location.href);
+let pendingView = notificationView(url.searchParams.get("view"));
+url.searchParams.delete("view");
+url.hash = "";
+history.replaceState(history.state, "", url);
+
+const remote =
+  location.protocol === "https:" && location.hostname !== "127.0.0.1";
+const worker =
+  isSecureContext && remote && "serviceWorker" in navigator
+    ? navigator.serviceWorker
+        .register("/sw.js", { scope: "/" })
+        .then(() => navigator.serviceWorker.ready)
+        .catch(() => undefined)
+    : Promise.resolve(undefined);
+
+let connected = false;
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.addEventListener("message", ({ data }) => {
+    if (data?.type !== "workplace-open") return;
+    const view = notificationView(data.view);
+    if (!view) return;
+    if (connected) panel.show(view);
+    else pendingView = view;
+  });
+}
+
+const deviceStatus = token ? undefined : await readDeviceStatus();
+const credentials = token
+  ? { token }
+  : deviceStatus === "paired"
+    ? { device: true }
+    : undefined;
 
 const workplace = element("workplace");
 const conversation = element("conversation");
@@ -87,7 +125,7 @@ term.attachCustomKeyEventHandler((event) => {
   return false;
 });
 document.addEventListener("keydown", (event) => {
-  if (event.key === "F6")
+  if (!workplace.hidden && event.key === "F6")
     focusOtherRegion(event, conversation.contains(document.activeElement));
 });
 conversationContent.addEventListener("click", () => {
@@ -161,6 +199,13 @@ term.onBinary((bytes) =>
 function openChannel() {
   return new WorkplaceChannel(({ method, params }) => {
     switch (method) {
+      case "bridge.ready":
+        notifications.setAuth(
+          params.auth === "token" || params.auth === "device"
+            ? params.auth
+            : undefined,
+        );
+        break;
       case "activity.changed":
       case "inbox.changed":
         void panel.refresh();
@@ -181,11 +226,16 @@ function openChannel() {
     }
   });
 }
-const channel = token ? openChannel() : undefined;
-const panel = createHostPanel(channel, () => {
-  drawer.open();
-  term.focus();
-});
+const channel = credentials ? openChannel() : undefined;
+const notifications = createNotificationSettings(channel, worker);
+const panel = createHostPanel(
+  channel,
+  () => {
+    drawer.open();
+    term.focus();
+  },
+  notifications.open,
+);
 
 function connectionState(
   state: "connecting" | "connected" | "disconnected",
@@ -201,8 +251,11 @@ element("connection-host").textContent = location.host;
 setTerminalState(terminalState);
 if (channel) {
   const workplaceChannel = channel;
+  const authMessage = JSON.stringify(credentials);
   bindSocket(workplaceChannel.socket);
   reconnect.addEventListener("click", () => {
+    connected = false;
+    notifications.setAuth(undefined);
     panel.disconnect();
     bindSocket(workplaceChannel.reconnect());
   });
@@ -219,7 +272,7 @@ if (channel) {
     connectionState("connecting", "接続しています");
     socket.addEventListener("open", () => {
       if (!current()) return;
-      socket.send(JSON.stringify({ token }));
+      socket.send(authMessage);
       void Promise.all([
         workplaceChannel.request("inbox.subscribe", {}),
         workplaceChannel.request("activity.subscribe", {}),
@@ -228,6 +281,11 @@ if (channel) {
           if (!current()) return;
           connectionState("connected", "接続中");
           panel.connect();
+          connected = true;
+          if (pendingView) {
+            panel.show(pendingView);
+            pendingView = undefined;
+          }
         })
         .catch(() => {
           if (current())
@@ -268,11 +326,18 @@ if (channel) {
     });
     socket.addEventListener("close", ({ code }) => {
       if (socket !== workplaceChannel.socket) return;
+      connected = false;
+      notifications.setAuth(undefined);
       const ended = code === workplaceEndedCode;
       reconnect.disabled = ended;
       setTerminalState(ended ? "ended" : "unavailable");
       panel.disconnect();
       if (ended) panel.sessionEnded();
+      if (credentials && "device" in credentials && code === 1008)
+        void readDeviceStatus().then((status) => {
+          if (status === "unpaired" && socket === workplaceChannel.socket)
+            location.reload();
+        });
       connectionState(
         "disconnected",
         ended ? "Workplace は終了しました。" : "切断されました",
@@ -283,6 +348,7 @@ if (channel) {
   reconnect.disabled = true;
   connectionState("disconnected", "ホストから Workplace を開いてください");
   setTerminalState("unavailable");
+  if (remote && deviceStatus === "unpaired") showPairing();
 }
 
 document.addEventListener("keydown", (event) => {

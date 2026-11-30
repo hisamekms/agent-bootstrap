@@ -1,4 +1,8 @@
 import {
+  operatorDeviceSchema,
+  type OperatorDeviceEvent,
+} from "../operator-ui/push/schema.ts";
+import {
   isInstructionLayerCode,
   validInstructionLayersRecord,
   type InstructionLayersRecord,
@@ -1202,6 +1206,7 @@ export class OrchestratorStore {
           connection.exec(hostCheckInputsSchema);
           connection.exec(hostCheckRunsSchema);
           connection.exec(executionBaselineSchema);
+          connection.exec(operatorDeviceSchema);
           // Version 13: durable automatic Goal decomposition.
           if (version < 13) {
             connection.exec(`
@@ -1297,6 +1302,24 @@ export class OrchestratorStore {
     } catch {
       throw new OrchestratorStoreError("closed");
     }
+  }
+
+  operatorDeviceRead<T>(read: (db: Connection) => T): T {
+    return this.#read(() => read(this.#db));
+  }
+
+  /** Device mutations and their audit events share the journal transaction. */
+  operatorDeviceWrite<T>(
+    write: (
+      db: Connection,
+      audit: (kind: OperatorDeviceEvent, id: string, data: object) => void,
+    ) => T,
+  ): T {
+    return this.#write((at) =>
+      write(this.#db, (kind, id, data) => {
+        this.#event(at, kind, "operator-device", id, data);
+      }),
+    );
   }
 
   #read<T>(read: () => T): T {

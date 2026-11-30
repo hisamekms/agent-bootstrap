@@ -1,17 +1,22 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { runInNewContext } from "node:vm";
 import { loadWorkplaceAssets } from "../src/operator-ui/assets.ts";
 import {
   createConciergeDrawer,
   createDrawerResizer,
 } from "../src/operator-ui/web/drawer.ts";
 
-test("the workplace serves three self-contained assets under its strict CSP", async () => {
+test("the workplace serves self-contained assets under its strict CSP", async () => {
   const assets = await loadWorkplaceAssets();
   assert.deepEqual([...assets.keys()].sort(), [
     "/app.css",
     "/app.js",
+    "/icon-180.png",
+    "/icon-512.png",
     "/index.html",
+    "/manifest.webmanifest",
+    "/sw.js",
   ]);
   const decoder = new TextDecoder();
   function read(path: string, contentType: string) {
@@ -34,8 +39,22 @@ test("the workplace serves three self-contained assets under its strict CSP", as
     '<script type="module" src="/app.js"></script>',
   ]);
   assert.deepEqual(html.match(/<link\b[^>]*>/gi), [
+    '<link rel="manifest" href="/manifest.webmanifest" />',
+    '<link rel="apple-touch-icon" href="/icon-180.png" />',
     '<link rel="stylesheet" href="/app.css" />',
   ]);
+  assert.match(
+    html,
+    /<meta name="apple-mobile-web-app-capable" content="yes" \/>/,
+  );
+  assert.match(
+    html,
+    /<meta name="apple-mobile-web-app-title" content="Workplace" \/>/,
+  );
+  assert.match(html, /<meta name="theme-color" content="#0e1116" \/>/);
+  assert.match(html, /id="pairing"[^>]*hidden/);
+  assert.match(html, /id="settings-notifications"[^>]*>通知/);
+  assert.match(html, /id="notification-settings"[^>]*hidden/);
   assert.doesNotMatch(html, /<style\b|\s(?:style|on[a-z]+)\s*=/i);
   assert.match(html, /id="host-tabs" role="tablist"/);
   assert.deepEqual(
@@ -140,6 +159,138 @@ test("the workplace serves three self-contained assets under its strict CSP", as
     css,
     /#settings-back\s*\{[^}]*height:\s*44px[^}]*padding:\s*0 10px/,
   );
+});
+
+test("the Home Screen manifest, icons, and service worker are self-contained", async () => {
+  const assets = await loadWorkplaceAssets();
+  const manifest = assets.get("/manifest.webmanifest");
+  assert.ok(manifest);
+  assert.equal(manifest.contentType, "application/manifest+json");
+  const decoder = new TextDecoder();
+  const sizes = [180, 512];
+  assert.deepEqual(JSON.parse(decoder.decode(manifest.body)), {
+    name: "Workplace",
+    short_name: "Workplace",
+    id: "/",
+    start_url: "/",
+    scope: "/",
+    display: "standalone",
+    background_color: "#0e1116",
+    theme_color: "#0e1116",
+    icons: sizes.map((size) => ({
+      src: `/icon-${size}.png`,
+      sizes: `${size}x${size}`,
+      type: "image/png",
+    })),
+  });
+  for (const size of sizes) {
+    const icon = assets.get(`/icon-${size}.png`);
+    assert.ok(icon);
+    assert.equal(icon.contentType, "image/png");
+    const png = Buffer.from(icon.body);
+    assert.deepEqual(
+      [...png.subarray(0, 8)],
+      [137, 80, 78, 71, 13, 10, 26, 10],
+    );
+    assert.equal(png.readUInt32BE(8), 13);
+    assert.equal(png.toString("ascii", 12, 16), "IHDR");
+    assert.equal(png.readUInt32BE(16), size);
+    assert.equal(png.readUInt32BE(20), size);
+  }
+  const worker = assets.get("/sw.js");
+  assert.ok(worker);
+  assert.equal(worker.contentType, "text/javascript; charset=utf-8");
+  const script = decoder.decode(worker.body);
+  for (const event of ["install", "activate", "push", "notificationclick"])
+    assert.match(
+      script,
+      new RegExp(String.raw`addEventListener\(["']${event}["']`),
+    );
+  assert.match(script, /showNotification/);
+  assert.doesNotMatch(script, /https?:|["']fetch["']|\.onfetch\b|\bcaches\b/);
+});
+
+test("the worker shows malformed pushes and routes notification clicks", async () => {
+  const worker = (await loadWorkplaceAssets()).get("/sw.js");
+  assert.ok(worker);
+  const listeners = new Map<string, (event: object) => void>();
+  const calls: unknown[] = [];
+  const origin = "https://workplace.example";
+  const client = {
+    url: origin + "/",
+    async focus() {
+      calls.push("focus");
+      return client;
+    },
+    postMessage(message: unknown) {
+      calls.push(message);
+    },
+  };
+  let windows = [{ ...client, url: "https://other.example/" }, client];
+  runInNewContext(new TextDecoder().decode(worker.body), {
+    URL,
+    location: { origin },
+    addEventListener: (type: string, listener: (event: object) => void) =>
+      listeners.set(type, listener),
+    registration: {
+      async showNotification(title: string, options: unknown) {
+        calls.push({ title, options });
+      },
+    },
+    clients: {
+      async matchAll() {
+        return windows;
+      },
+      async openWindow(url: string) {
+        calls.push(url);
+      },
+    },
+  });
+
+  async function emit(type: string, event: object) {
+    const listener = listeners.get(type);
+    assert.ok(listener);
+    let completion: Promise<unknown> | undefined;
+    listener({
+      ...event,
+      waitUntil(work: Promise<unknown>) {
+        completion = work;
+      },
+    });
+    assert.ok(completion);
+    await completion;
+  }
+
+  await emit("push", {
+    data: {
+      json() {
+        throw new SyntaxError();
+      },
+    },
+  });
+  const click = (view: string) =>
+    emit("notificationclick", {
+      notification: { data: { view }, close: () => calls.push("close") },
+    });
+  await click("problems");
+  windows = [windows[0]!];
+  await click("//other.example");
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
+    {
+      title: "Workplace",
+      options: {
+        body: "Workplace に新しい知らせがあります",
+        tag: "workplace",
+        data: { view: "goals" },
+        renotify: true,
+      },
+    },
+    "close",
+    "focus",
+    { type: "workplace-open", view: "problems" },
+    "close",
+    "/?view=goals",
+  ]);
 });
 
 function setupResizer(savedWidth?: string, overlayMode = false) {

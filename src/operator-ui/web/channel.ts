@@ -59,7 +59,6 @@ export class WorkplaceChannel {
       if (!("id" in message)) {
         if (message.method === "bridge.ready") {
           this.hostChecksAllowed = message.params.allowHostChecks === true;
-          return;
         }
         this.onPush(message);
         return;

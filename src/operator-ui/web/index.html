@@ -3,11 +3,17 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="Workplace" />
+    <meta name="theme-color" content="#0e1116" />
     <title>Workplace</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/icon-180.png" />
     <link rel="stylesheet" href="/app.css" />
     <script type="module" src="/app.js"></script>
   </head>
   <body>
+    <section id="pairing" aria-label="ペアリング" hidden></section>
     <main id="workplace">
       <section id="host" aria-label="作業の状況" tabindex="-1">
         <div class="tabbar">
@@ -183,6 +189,7 @@
               </button>
               <button type="button" id="settings-display">表示</button>
               <button type="button" id="settings-connection">接続</button>
+              <button type="button" id="settings-notifications">通知</button>
               <button type="button" id="settings-workplace">Workplace</button>
             </nav>
             <div id="delegation" class="setpanel"></div>
@@ -233,6 +240,9 @@
                 再接続
               </button>
               <section id="publish-settings" class="card stack"></section>
+            </section>
+            <section id="notification-settings" class="setpanel" hidden>
+              <h2 class="title large">通知</h2>
             </section>
             <section id="workplace-settings" class="setpanel" hidden>
               <h2 class="title large">Workplace</h2>

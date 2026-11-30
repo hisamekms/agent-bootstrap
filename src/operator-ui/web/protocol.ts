@@ -1,3 +1,9 @@
+import type {
+  DeviceRegistry,
+  PushSettings,
+  PushSubscription,
+} from "../push/devices.ts";
+import type { PushResult } from "../push/send.ts";
 import { isBunProfile, ROLE_PROFILES } from "../../sandbox-profiles.ts";
 import type { GoalPublishMethods } from "../../publish/protocol.ts";
 export {
@@ -250,7 +256,35 @@ type SupersedeParams = { id: string } & Parameters<
   OrchestratorStore["previewSupersedeTask"]
 >[1];
 
+export type BridgeAuth = "token" | "device";
+export type PairedDevice = ReturnType<DeviceRegistry["list"]>[number] & {
+  current: boolean;
+};
+
 export interface Methods extends GoalPublishMethods {
+  "device.list": { params: Record<string, never>; result: PairedDevice[] };
+  "device.revoke": { params: { id: string }; result: Record<string, never> };
+  "device.pairingCode": {
+    params: Record<string, never>;
+    result: ReturnType<DeviceRegistry["issuePairingCode"]>;
+  };
+  "push.config": {
+    params: Record<string, never>;
+    result: { vapidPublicKey: string };
+  };
+  "push.subscribe": { params: PushSubscription; result: Record<string, never> };
+  "push.unsubscribe": {
+    params: Record<string, never>;
+    result: Record<string, never>;
+  };
+  "push.settings": {
+    params: { id: string } & PushSettings;
+    result: Record<string, never>;
+  };
+  "push.test": {
+    params: Record<string, never>;
+    result: { result: PushResult };
+  };
   status: { params: Record<string, never>; result: Status };
   "policy.get": { params: Record<string, never>; result: PolicySettings };
   "policy.setDefault": {
@@ -416,7 +450,10 @@ export interface Methods extends GoalPublishMethods {
 }
 
 export type Push =
-  | { method: "bridge.ready"; params: { allowHostChecks: boolean } }
+  | {
+      method: "bridge.ready";
+      params: { allowHostChecks: boolean; auth: BridgeAuth };
+    }
   | { method: "activity.changed"; params: Record<string, never> }
   | { method: "inbox.changed"; params: { ids: string[] } }
   | { method: "concierge.output"; params: { data: string } }

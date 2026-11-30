@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createECDH } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { request } from "node:http";
 import { createServer } from "node:net";
@@ -17,12 +18,13 @@ import { socketUrl } from "../src/operator-ui/web/channel.ts";
 import { listenOperatorApi } from "../src/local-orchestrator/operator-api.ts";
 import { operatorStatus } from "../src/local-orchestrator/operator-read.ts";
 import { parseWorkplaceArgs } from "../src/local-orchestrator/workplace.ts";
+import { createDeviceRegistry } from "../src/operator-ui/push/devices.ts";
 import { loadWorkplaceAssets } from "../src/operator-ui/assets.ts";
 import type { TerminalExit } from "../src/sandbox-runtime.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
 
 const csp =
-  "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+  "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const remoteHost = "workplace.example.ts.net";
 const remoteOrigin = `https://${remoteHost}`;
 
@@ -50,6 +52,7 @@ async function http(
   path: string,
   method: string,
   headers: Record<string, string> = {},
+  body?: string,
 ) {
   return new Promise<{
     status: number | undefined;
@@ -81,7 +84,7 @@ async function http(
       });
     });
     client.on("error", reject);
-    client.end();
+    client.end(body);
   });
 }
 
@@ -94,7 +97,9 @@ const websocketHeaders = {
 
 async function openWebSocket(
   url: URL,
-  headers: { origin: string; host?: string } = { origin: url.origin },
+  headers: { origin: string; host?: string; cookie?: string } = {
+    origin: url.origin,
+  },
 ) {
   const WebSocketClient = WebSocket as unknown as new (
     url: string,
@@ -132,7 +137,7 @@ async function openWebSocket(
       ws.send(JSON.stringify({ token: url.hash.slice(1) }));
       assert.deepEqual(await this.next(), {
         method: "bridge.ready",
-        params: { allowHostChecks },
+        params: { allowHostChecks, auth: "token" },
       });
     },
     async next() {
@@ -812,6 +817,264 @@ test(
         await bridge.close();
       }
     } finally {
+      await api.close();
+    }
+  },
+);
+
+test(
+  "remote pairing enforces HTTP boundaries, issues a strict cookie, and returns 429 when locked",
+  { timeout: 5000 },
+  async () => {
+    using fixture = orchestratorFixture("lo-bridge-", realpathSync("/tmp"));
+    const registry = createDeviceRegistry({ store: fixture.store });
+    const bridge = startDevBridge({
+      api: "/unused.sock",
+      assets: new Map(),
+      allowOrigin: remoteOrigin,
+      devices: { registry, vapidPublicKey: "unused" },
+    });
+    try {
+      const url = new URL(bridge.url);
+      const { code } = registry.issuePairingCode();
+      const remote = {
+        host: remoteHost,
+        origin: remoteOrigin,
+        "content-type": "application/json; charset=utf-8",
+      };
+      const body = JSON.stringify({ code, name: "Phone" });
+      async function post(headers: Record<string, string> = {}, data = body) {
+        return http(
+          url,
+          "/api/pair",
+          "POST",
+          {
+            ...remote,
+            "content-length": String(Buffer.byteLength(data)),
+            ...headers,
+          },
+          data,
+        );
+      }
+      for (const [response, status] of [
+        [await post({ host: url.host }), 405],
+        [await post({ origin: url.origin }), 403],
+        [await post({ "content-type": "text/plain" }), 415],
+        [await post({ "content-type": "application/json; other=value" }), 415],
+        [await post({}, "a".repeat(1025)), 413],
+        [
+          await http(
+            url,
+            "/api/pair",
+            "POST",
+            { ...remote, "transfer-encoding": "chunked" },
+            "a".repeat(1025),
+          ),
+          413,
+        ],
+        [
+          await post({}, JSON.stringify({ code, name: "Phone", extra: true })),
+          400,
+        ],
+      ] as const) {
+        assert.equal(response.status, status);
+        assertSecurityHeaders(response.headers, remoteHost);
+        assert.ok(!response.body.includes(code));
+      }
+
+      const result = await post();
+      assert.equal(result.status, 204);
+      assert.equal(result.body, "");
+      const [setCookie] = result.headers["set-cookie"] ?? [];
+      assert.ok(setCookie);
+      const cookie = setCookie.split(";")[0]!;
+      assert.match(
+        setCookie,
+        /^__Host-ab-device=[a-f0-9-]{36}\.[A-Za-z0-9_-]{43}; Path=\/; Max-Age=7776000; Secure; HttpOnly; SameSite=Strict$/,
+      );
+      assertSecurityHeaders(
+        { ...result.headers, "set-cookie": undefined },
+        remoteHost,
+      );
+      for (const [cookieHeader, paired] of [
+        [cookie, true],
+        [`other=1; ${cookie}`, true],
+        [undefined, false],
+        [`${cookie}; ${cookie}`, false],
+        [`__Host-ab-device ; ${cookie}`, false],
+        [`__Host-ab-device="${cookie.split("=")[1]}"`, false],
+      ] as const) {
+        const status = await http(url, "/api/device", "GET", {
+          host: remoteHost,
+          ...(cookieHeader === undefined ? {} : { cookie: cookieHeader }),
+        });
+        assert.equal(status.status, 200);
+        assert.equal(status.body, JSON.stringify({ paired }));
+        assertSecurityHeaders(status.headers, remoteHost);
+      }
+      assert.equal(
+        (await http(url, "/api/device", "GET", { cookie })).status,
+        404,
+      );
+      for (let i = 0; i < 9; i++) {
+        const response = await post();
+        assert.equal(response.status, 400);
+        assert.equal(response.body, '{"error":"invalid"}');
+      }
+      assert.equal((await post()).status, 429);
+      const validButLocked = await post(
+        {},
+        JSON.stringify({
+          code: registry.issuePairingCode().code,
+          name: "Phone",
+        }),
+      );
+      assert.equal(validButLocked.status, 429);
+      assert.equal(validButLocked.body, '{"error":"locked"}');
+      assertSecurityHeaders(validButLocked.headers, remoteHost);
+    } finally {
+      await bridge.close();
+    }
+  },
+);
+
+test(
+  "paired WebSockets enforce auth, keep push methods local, and close on revocation",
+  { timeout: 5000 },
+  async () => {
+    using fixture = orchestratorFixture("lo-bridge-", realpathSync("/tmp"));
+    const registry = createDeviceRegistry({ store: fixture.store });
+    const api = await listenOperatorApi({
+      stateDirectory: fixture.root,
+      store: fixture.store,
+      target: "/fixture",
+    });
+    let tested: string | undefined;
+    const bridge = startDevBridge({
+      api: api.path,
+      assets: new Map(),
+      allowOrigin: remoteOrigin,
+      devices: {
+        registry,
+        vapidPublicKey: "public-key",
+        notifier: {
+          async sendTest(id) {
+            tested = id;
+            return "sent";
+          },
+        },
+      },
+    });
+    try {
+      const url = new URL(bridge.url);
+      const remote = { host: remoteHost, origin: remoteOrigin };
+      const result = registry.redeem(registry.issuePairingCode().code, "Phone");
+      assert.ok(result.ok);
+      const cookie = `__Host-ab-device=${result.credential}`;
+      const pairedHeaders = { ...remote, cookie };
+      async function rejected(headers: Parameters<typeof openWebSocket>[1]) {
+        const client = await openWebSocket(url, headers);
+        client.ws.send('{"device":true}');
+        assert.equal(await client.closed, 1008);
+      }
+      await rejected(remote);
+      await rejected({ ...pairedHeaders, origin: url.origin });
+      await rejected({ ...pairedHeaders, host: url.host });
+      await rejected({ ...pairedHeaders, cookie: `${cookie}; ${cookie}` });
+
+      const token = await openWebSocket(url, pairedHeaders);
+      await token.authenticate();
+      const device = await openWebSocket(url, pairedHeaders);
+      device.ws.send('{"device":true}');
+      assert.deepEqual(await device.next(), {
+        method: "bridge.ready",
+        params: { allowHostChecks: false, auth: "device" },
+      });
+      async function call(
+        client: typeof device,
+        method: string,
+        params: object = {},
+      ) {
+        client.ws.send(JSON.stringify({ id: method, method, params }));
+        return client.next();
+      }
+      assert.deepEqual(await call(device, "gate.answer"), {
+        id: "gate.answer",
+        error: { code: "unknown-method" },
+      });
+      assert.deepEqual(await call(device, "device.pairingCode"), {
+        id: "device.pairingCode",
+        error: { code: "token-required" },
+      });
+      assert.match(
+        JSON.stringify(await call(token, "device.pairingCode")),
+        /"code":"[0-9A-Z]{4}-[0-9A-Z]{4}"/,
+      );
+      assert.deepEqual(await call(device, "status"), {
+        id: "status",
+        result: operatorStatus(fixture.store),
+      });
+      assert.deepEqual(await call(device, "push.config"), {
+        id: "push.config",
+        result: { vapidPublicKey: "public-key" },
+      });
+      assert.deepEqual(await call(device, "device.list"), {
+        id: "device.list",
+        result: registry.list().map((row) => ({ ...row, current: true })),
+      });
+
+      const subscription = {
+        endpoint: "https://web.push.apple.com/private-path",
+        p256dh: createECDH("prime256v1").generateKeys().toString("base64url"),
+        auth: Buffer.alloc(16, 1).toString("base64url"),
+      };
+      assert.deepEqual(await call(token, "push.subscribe", subscription), {
+        id: "push.subscribe",
+        error: { code: "device-required" },
+      });
+      assert.deepEqual(await call(device, "push.subscribe", subscription), {
+        id: "push.subscribe",
+        result: {},
+      });
+      assert.deepEqual(
+        await call(device, "push.settings", {
+          id: result.id,
+          decision: true,
+          failure: false,
+          completion: false,
+        }),
+        { id: "push.settings", result: {} },
+      );
+      assert.deepEqual(await call(device, "push.test"), {
+        id: "push.test",
+        result: { result: "sent" },
+      });
+      assert.equal(tested, result.id);
+      assert.deepEqual(await call(device, "push.unsubscribe"), {
+        id: "push.unsubscribe",
+        result: {},
+      });
+      assert.deepEqual(await call(device, "push.subscribe", subscription), {
+        id: "push.subscribe",
+        result: {},
+      });
+
+      const pending = await openWebSocket(url, pairedHeaders);
+      assert.deepEqual(await call(token, "device.revoke", { id: result.id }), {
+        id: "device.revoke",
+        result: {},
+      });
+      assert.equal(await device.closed, 1008);
+      assert.deepEqual(registry.subscriptions(), []);
+      pending.ws.send('{"device":true}');
+      assert.equal(await pending.closed, 1008);
+      await rejected(pairedHeaders);
+      assert.deepEqual(await call(token, "device.list"), {
+        id: "device.list",
+        result: [],
+      });
+    } finally {
+      await bridge.close();
       await api.close();
     }
   },
