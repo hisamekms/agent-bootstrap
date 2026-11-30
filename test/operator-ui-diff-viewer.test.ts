@@ -654,7 +654,7 @@ test("escaped paths and executable additions are marked in the row and both view
   const detail = viewer.byClass("diff-viewer-result")[0]!;
   function assertChips(element: TestElement) {
     const chips = element.byClass("chip");
-    assert.ok(chips.some((chip) => chip.textContent === "制御文字を表記"));
+    assert.ok(chips.some((chip) => chip.textContent === "特殊文字を表記"));
     assert.ok(
       chips.some(
         (chip) =>

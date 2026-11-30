@@ -438,38 +438,67 @@ async function selectFile(read: Loaded | null, path: string) {
   const paths = await safePaths(read.check, read.files);
   const file = read.files.find((entry) => paths.get(entry.path) === path);
   if (!file) return null;
-  const localizable = await screenDiff(read.check, read.wholeText, file);
-  return { ...read, file, paths, localizable };
+  const screening = await screenDiff(read.check, read.wholeText, file);
+  return { ...read, file, paths, screening };
 }
 
 async function screenDiff(
   check: Check,
   wholeText: string,
   file: PinnedFile,
-): Promise<boolean> {
+): Promise<DiffScreen> {
+  const released: DiffScreen = { patch: true, content: [] };
+  const withheld: DiffScreen = { patch: false, content: null };
   const [whole] = await check([[wholeText]]);
-  if (credentialScanClean(whole!)) return true;
+  if (credentialScanClean(whole!)) return released;
   const matches = whole?.[0];
-  if (!matches) return false;
+  if (!matches) return withheld;
   const end = file.hunkOffset + file.hunks.length;
   const relevant = matches.filter(
     ({ span: [from, to] }) => from < end && to > file.sectionOffset,
   );
   // A match wholly inside another file's section is not released here.
-  if (!relevant.length) return true;
+  if (!relevant.length) return released;
   const [local] = await check([[file.hunks]]);
   const spans = local?.[0];
   // A local match must cover each global match touching this section before
   // independently masked text is released.
-  return (
+  const patch =
     !!spans &&
     relevant.every(({ span: [from, to] }) =>
       spans.some(
         ({ span: [start, end] }) =>
           start + file.hunkOffset <= from && to <= end + file.hunkOffset,
       ),
+    );
+  // Candidate content lacks removed lines, which can complete a context rule
+  // for a value on a kept line. Content is released only if it contains no
+  // text of a match touching this file outside removed lines.
+  const removed: [number, number][] = [];
+  for (const { 0: line, index } of file.hunks.matchAll(linePattern))
+    if (line.startsWith("-"))
+      removed.push([
+        file.hunkOffset + index,
+        file.hunkOffset + index + line.length,
+      ]);
+  if (!patch) return withheld;
+  const content = relevant
+    .filter(
+      ({ span: [from, to] }) =>
+        !removed.some(([start, end]) => start <= from && to <= end),
     )
-  );
+    .map(({ span: [from, to] }) => wholeText.slice(from, to));
+  return { patch, content: content.some((text) => !text) ? null : content };
+}
+
+type DiffScreen = {
+  patch: boolean;
+  /** Matched texts that released content must not contain; null withholds. */
+  content: string[] | null;
+};
+
+function contentScreen(screening: DiffScreen): Screen {
+  return screening.content ?? false;
 }
 
 function filePath(value: unknown) {
@@ -492,6 +521,25 @@ function retainPatchMarkers(raw: string, spans: readonly [number, number][]) {
 }
 
 async function screenText(
+  check: Check,
+  raw: string,
+  patch: boolean,
+  localizable: Screen,
+) {
+  const value = await screenOwnText(check, raw, patch, localizable !== false);
+  if (
+    Array.isArray(localizable) &&
+    typeof value.value === "string" &&
+    localizable.some((text) => (value.value as string).includes(text))
+  )
+    return { value: withheldField, masked: false };
+  return value;
+}
+
+/** false withholds; true or a list of forbidden texts releases screened text. */
+type Screen = boolean | string[];
+
+async function screenOwnText(
   check: Check,
   raw: string,
   patch: boolean,
@@ -532,16 +580,18 @@ function escapeLine(line: string) {
 }
 
 const linePattern = /[^\n]*\n|[^\n]+$/g;
+const noNewline = "\\ No newline at end of file";
 const patchLine = /^[+ -]/;
 
 function usesCrlf(raw: string, patch: boolean) {
   if (!patch) return !/(?<!\r)\n/.test(raw);
   for (const { 0: line, index } of raw.matchAll(linePattern)) {
-    // Git adds a synthetic LF before this marker.
+    // Git adds a synthetic LF before this marker, so that line's own ending
+    // is not a line ending and does not count here.
     if (
       patchLine.test(line) &&
-      (!line.endsWith("\r\n") ||
-        raw.startsWith("\\ No newline at end of file", index + line.length))
+      !line.endsWith("\r\n") &&
+      !raw.startsWith(noNewline, index + line.length)
     )
       return false;
   }
@@ -554,7 +604,7 @@ async function displayText(
   byteLimit: number,
   jsonLimit: number,
   patch: boolean,
-  localizable: boolean,
+  localizable: Screen,
 ) {
   const { value, masked } = await screenText(check, raw, patch, localizable);
   if (typeof value !== "string")
@@ -574,7 +624,9 @@ async function displayText(
     const stripCr =
       uniformCrlf &&
       source.endsWith("\r\n") &&
-      (!patch || patchLine.test(original[0]));
+      (!patch ||
+        (patchLine.test(original[0]) &&
+          !raw.startsWith(noNewline, original.index + original[0].length)));
     const lineText = source.slice(
       0,
       hasNewline ? (stripCr ? -2 : -1) : undefined,
@@ -613,7 +665,7 @@ export async function proposalFileDiff(
     path,
   );
   if (!read) return null;
-  const { file, git, check, binding, paths, localizable } = read;
+  const { file, git, check, binding, paths, screening } = read;
   const sizes = await git.blobSizes(file.added === null ? blobOids(file) : []);
   const result: ProposalFileDiff = {
     ...binding,
@@ -641,7 +693,7 @@ export async function proposalFileDiff(
       24 * KiB,
       48 * KiB,
       false,
-      localizable,
+      contentScreen(screening),
     );
     if (decoded.invalidUtf8) result.invalidUtf8 = true;
     if (target.crlf) result.crlf = true;
@@ -655,7 +707,7 @@ export async function proposalFileDiff(
     patchLimit,
     budget,
     true,
-    localizable,
+    screening.patch,
   );
   result.patch = patch.text;
   result.truncated = patch.truncated || file.hunkBytes > patchLimit;
@@ -703,7 +755,7 @@ export async function proposalFileContent(
     path,
   );
   if (!read) return null;
-  const { file, git, check, binding, localizable } = read;
+  const { file, git, check, binding, screening } = read;
   const result: ProposalFileContent = {
     ...binding,
     ...fileMetadata(file),
@@ -736,7 +788,7 @@ export async function proposalFileContent(
         contentLimit,
         budget,
         false,
-        localizable,
+        contentScreen(screening),
       );
       result.content = view.text;
       result.truncated = view.truncated;

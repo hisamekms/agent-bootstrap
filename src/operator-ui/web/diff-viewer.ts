@@ -144,7 +144,7 @@ function fileRow(file: FileEntry, select: () => void) {
 
 function escapedPathChips(file: FileEntry) {
   return file.escapedPath
-    ? [textElement("span", "制御文字を表記", "chip")]
+    ? [textElement("span", "特殊文字を表記", "chip")]
     : [];
 }
 

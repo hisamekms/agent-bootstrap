@@ -893,14 +893,15 @@ test("mixed endings and CRLF to LF conversions preserve visible CRs", async () =
   );
   assert.match(
     String((await fixture.diff(unfinished))?.patch),
-    /\+first\\u000d\n\+last\\u000d\n/,
+    /\+first\n\+last\\u000d\n/,
   );
+  // Only the final line's own CR is content; the CRLF line is stripped.
+  assert.equal((await fixture.diff(unfinished))?.crlf, true);
   for (const result of [
     await fixture.diff(mixed),
     await fixture.content(mixed),
     await fixture.diff(converted),
     await fixture.content(converted),
-    await fixture.diff(unfinished),
   ]) {
     assert.ok(result);
     assert.equal(result.crlf, undefined);
@@ -1114,5 +1115,32 @@ test("a localized removal is masked in the patch and releases clean candidate co
   assert.partialDeepStrictEqual(await fixture.content(path), {
     content: "plain\n",
     masked: false,
+  });
+});
+
+test("content stays withheld when removed lines complete a match on a kept line", async () => {
+  using state = orchestratorFixture("lo-files-context-rule-");
+  const fixture = await proposalFixture(
+    state,
+    { "src/a": '"refreshToken": "beta",\n"expiresAt": 99,\n' },
+    { "src/a": '"accessToken": "alpha-value",\n' },
+  );
+  const diff = await fixture.diff("src/a");
+  assert.ok(!JSON.stringify(diff).includes("alpha-value"));
+  const content = await fixture.content("src/a");
+  assert.ok(!JSON.stringify(content).includes("alpha-value"));
+  assert.deepEqual(content?.content, { withheld: true });
+});
+
+test("a CRLF file without a final newline keeps uniform CR stripping", async () => {
+  using state = orchestratorFixture("lo-files-crlf-eof-");
+  const fixture = await proposalFixture(state, {}, { "src/a": "a\r\nb" });
+  assert.partialDeepStrictEqual(await fixture.diff("src/a"), {
+    patch: "@@ -0,0 +1,2 @@\n+a\n+b\n\\ No newline at end of file\n",
+    crlf: true,
+  });
+  assert.partialDeepStrictEqual(await fixture.content("src/a"), {
+    content: "a\nb",
+    crlf: true,
   });
 });
