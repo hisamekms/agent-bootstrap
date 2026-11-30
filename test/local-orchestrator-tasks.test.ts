@@ -170,6 +170,7 @@ import {
   createTaskExecutor,
   previewGoalBaseUpdate,
   previewGoalBranchExport,
+  previewGoalDiscard,
   runTask,
   taskCommandTimeoutMs,
   taskJournal,
@@ -6873,6 +6874,7 @@ test(
         id: cancelled,
         confirm: store.getGoal(cancelled)!.ref,
         expectedHead: null,
+        withoutPr: true,
       }),
       {
         result: {
@@ -11675,14 +11677,15 @@ for (const reason of ["goal-cancelled", "remote-head-changed"] as const) {
         await publisher.tick(now);
         const foreignHead = "a".repeat(40);
         if (reason === "goal-cancelled") {
-          assert.partialDeepStrictEqual(
-            await operatorAction(store, f.directory, "goal.discard", {
-              id: f.goalId,
-              expectedHead: f.integratedHead,
-              confirm: "G1",
-            }),
-            { result: { status: "cancelled" } },
+          const discard = await previewGoalDiscard(
+            store,
+            f.directory,
+            f.goalId,
+            "cli",
           );
+          assert.equal(discard.head, f.integratedHead);
+          await discard.apply();
+          assert.equal(store.getGoal(f.goalId)?.status, "cancelled");
           // Cancellation takes priority over the normal ten-minute wait,
           // including when the first verification requires a retry.
           remote.controls.rejectPoll = true;
@@ -11876,14 +11879,16 @@ test(
     const callCount = remote.calls.length;
     await disabled.tick(now);
     assert.deepEqual(remote.calls.slice(callCount), ["read-pr"]);
-    assert.partialDeepStrictEqual(
-      await operatorAction(store, f.directory, "goal.discard", {
-        id: f.goalId,
-        expectedHead: f.integratedHead,
-        confirm: "G1",
-      }),
-      { result: { status: "cancelled", autoMergeDisarmPending: true } },
+    const discard = await previewGoalDiscard(
+      store,
+      f.directory,
+      f.goalId,
+      "cli",
     );
+    assert.equal(discard.head, f.integratedHead);
+    assert.equal(discard.autoMergeDisarmPending, true);
+    await discard.apply();
+    assert.equal(store.getGoal(f.goalId)?.status, "cancelled");
     const disarmCount = () =>
       remote.mutations.filter((mutation) => mutation === "auto-merge off")
         .length;

@@ -440,6 +440,7 @@ test("activity lists parallel executions and waiting tasks, and derives goal tur
       id: "g2",
       confirm: "G2",
       expectedHead: null,
+      withoutPr: true,
     }),
     {
       result: { id: other, ref: "G2", status: "cancelled" },
@@ -678,6 +679,7 @@ test("operator retry and discard enforce current state and store the operator au
       id: goalId,
       confirm: "g1",
       expectedHead: null,
+      withoutPr: true,
     }),
     {
       error: { code: "confirmation-mismatch" },
@@ -689,6 +691,7 @@ test("operator retry and discard enforce current state and store the operator au
       id: goalId,
       confirm: "G1",
       expectedHead: null,
+      withoutPr: true,
     }),
     {
       error: { code: "goal-busy" },
@@ -699,6 +702,7 @@ test("operator retry and discard enforce current state and store the operator au
     ref: "G1-1",
     goalRef: "G1",
     expectedRetries: 0,
+    goalDiscardable: true,
   });
   assert.deepEqual(
     await call("task.retry", { id: "g1-1", expectedRetries: 0 }),
@@ -719,7 +723,12 @@ test("operator retry and discard enforce current state and store the operator au
     },
   );
   assert.deepEqual(
-    await call("goal.discard", { id: "g1", confirm: "G1", expectedHead: null }),
+    await call("goal.discard", {
+      id: "g1",
+      confirm: "G1",
+      expectedHead: null,
+      withoutPr: true,
+    }),
     {
       result: { id: goalId, ref: "G1", status: "cancelled" },
     },
@@ -729,6 +738,7 @@ test("operator retry and discard enforce current state and store the operator au
       id: goalId,
       confirm: "G1",
       expectedHead: null,
+      withoutPr: true,
     }),
     {
       error: { code: "goal-inactive" },
@@ -779,6 +789,7 @@ test("discard rejects a moved Goal branch before authorizing deletion", async ()
     operatorAction(store, root, "goal.discard", {
       id: "g1",
       confirm: "G1",
+      withoutPr: true,
       ...params,
     });
   assert.deepEqual(await discard({}), { error: { code: "invalid-params" } });
@@ -833,6 +844,7 @@ test("an unreadable branch preserves Goal detail and blocks discard before audit
       id: "G1",
       confirm: "G1",
       expectedHead: null,
+      withoutPr: true,
     }),
     { error: { code: "goal-head-unavailable" } },
   );
@@ -860,6 +872,7 @@ test("a cancelled Goal shows the Task with the latest status event", async () =>
       id: goalId,
       confirm: "G1",
       expectedHead: null,
+      withoutPr: true,
     }),
     { result: { id: goalId, ref: "G1", status: "cancelled" } },
   );
@@ -1099,7 +1112,7 @@ test("audit write refusal prevents retry, discard, and terminal input", async ()
       const params =
         method === "task.retry"
           ? { id: taskId, expectedRetries: 0, note: "Use the existing tests." }
-          : { id: goalId, confirm: "G1", expectedHead: null };
+          : { id: goalId, confirm: "G1", expectedHead: null, withoutPr: true };
       assert.deepEqual(await operatorAction(store, root, method, params), {
         error: { code: "write-failed" },
       });

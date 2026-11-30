@@ -5680,6 +5680,8 @@ function goalClosedDiscardAction(
   );
 }
 
+const goalHasNoPr = "この Goal に PR はありません。";
+
 function goalDiscardWithoutPrAction(
   channel: OperatorRequest,
   goal: Pick<GoalSummary, "id" | "ref">,
@@ -5708,7 +5710,7 @@ function goalDiscardWithoutPrAction(
       return {
         lines: [
           `${ref} を取り消します。取り消すと戻せません。`,
-          "この Goal に PR はありません。agent-bootstrap の状態ディレクトリに内部 Goal ブランチがあれば削除します。",
+          `${goalHasNoPr}agent-bootstrap の状態ディレクトリに内部 Goal ブランチがあれば削除します。`,
           `${exportedBranch}は削除されず、この操作でそのコミットが main にマージされることもありません。`,
         ],
         submitLabel: "取り消しを確定",
@@ -7113,7 +7115,8 @@ export function problemActions(
               retryNoteDrafts.delete(draftKey);
             reset();
             status.textContent =
-              code === "stale-base"
+              code === "stale-base" ||
+              (receipt === "cancelled" && code === "stale-confirmation")
                 ? "Goal が変わりました。もう一度確認してください。"
                 : code === "goal-head-unavailable"
                   ? "Goal のブランチを確認できないため、取り消せません。"
@@ -7232,7 +7235,19 @@ export function problemActions(
     }
   }
 
-  if (fullProblem && goalId && goalRef) {
+  if (
+    fullProblem &&
+    "goalDiscardable" in fullProblem &&
+    fullProblem.goalDiscardable === true &&
+    goalId &&
+    goalRef
+  ) {
+    const restore = (message: string) => {
+      discard.disabled = false;
+      buttons.hidden = false;
+      status.textContent = message;
+      discard.focus();
+    };
     const discard = action(
       "Goal を取り消す",
       `discard:${key}`,
@@ -7246,8 +7261,15 @@ export function problemActions(
           .then((goal) => {
             if (goal.headAvailable !== true || goal.ref !== goalRef)
               throw new Error("goal-head-unavailable");
+            const binding = goal.discardBinding;
+            if (!binding) {
+              restore(
+                "この Goal は現在取り消せません。PR が開いている場合は、閉じてから取り消してください。",
+              );
+              return;
+            }
             confirm(
-              `${goal.ref}「${goal.title || goalTitle || goal.ref}」を取り消します。`,
+              `${goal.ref}「${goal.title || goalTitle || goal.ref}」を取り消します。${binding.withoutPr ? goalHasNoPr : ""}`,
               "取り消しを確定",
               discard,
               true,
@@ -7256,19 +7278,15 @@ export function problemActions(
                   id: goal.id,
                   confirm: goal.ref,
                   expectedHead: goal.head,
+                  ...binding,
                 }),
               "cancelled",
             );
-          })
-          .catch(() => {
-            buttons.hidden = false;
-            status.textContent =
-              "Goal のブランチを確認できないため、取り消せません。";
-            discard.focus();
-          })
-          .finally(() => {
             discard.disabled = false;
-          });
+          })
+          .catch(() =>
+            restore("Goal のブランチを確認できないため、取り消せません。"),
+          );
       },
       review ? "link" : "btn quiet",
     );

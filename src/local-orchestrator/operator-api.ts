@@ -54,7 +54,7 @@ import {
   oneOf,
 } from "./model.ts";
 import {
-  goalDiscardable,
+  goalDiscardBinding,
   goalStatuses,
   operatorActivity,
   operatorActivityRevision,
@@ -94,6 +94,7 @@ import {
   taskSupersedeSource,
   validateRetryNote,
   type GoalBaseIneligibleReason,
+  type GoalDiscardBinding,
   type OrchestratorStore,
   type StoreErrorCode,
 } from "./store.ts";
@@ -152,6 +153,7 @@ type OperatorGoalDetail = Omit<OperatorGoal, "nextAction"> & {
       });
   head: string | null;
   headAvailable: boolean;
+  discardBinding?: GoalDiscardBinding;
   exportPreview: {
     branch: string;
     from: string | null;
@@ -417,14 +419,15 @@ export async function readOperatorGoal(
             },
           }
         : next;
-  const goal = { ...detail, ...(nextAction && { nextAction }) };
-  if (
-    head.headAvailable &&
-    goal.status === "active" &&
-    goal.publish.prNumber === undefined &&
-    goalDiscardable(store, goal.id, { withoutPr: true })
-  )
-    goal.discardWithoutPr = true;
+  const discardBinding = head.headAvailable
+    ? goalDiscardBinding(store, summary.id)
+    : undefined;
+  const goal = {
+    ...detail,
+    ...(nextAction && { nextAction }),
+    ...(discardBinding && { discardBinding }),
+  };
+  if (discardBinding?.withoutPr) goal.discardWithoutPr = true;
   else delete goal.discardWithoutPr;
   const baseUpdate =
     destination && goal.status === "active" && head.headAvailable
@@ -723,11 +726,20 @@ export async function operatorAction(
     ]);
     const { id, confirm, expectedHead, expectedClosedPrNumber, withoutPr } =
       input;
-    if (
-      "withoutPr" in input &&
-      (withoutPr !== true || "expectedClosedPrNumber" in input)
-    )
-      throw new ContractError();
+    let discardBinding: GoalDiscardBinding | undefined;
+    if (method === "goal.discard") {
+      if (withoutPr === true && !("expectedClosedPrNumber" in input))
+        discardBinding = { withoutPr };
+      else if (!("withoutPr" in input))
+        discardBinding = {
+          expectedClosedPrNumber: integer(
+            expectedClosedPrNumber,
+            1,
+            Number.MAX_SAFE_INTEGER,
+          ),
+        };
+      else throw new ContractError();
+    }
     if (typeof confirm !== "string") throw new ContractError();
     const expected =
       method === "goal.discard" && expectedHead === null
@@ -758,17 +770,7 @@ export async function operatorAction(
       stateDirectory,
       goal.id,
       "operator-ui",
-      withoutPr === true
-        ? { withoutPr }
-        : expectedClosedPrNumber === undefined
-          ? undefined
-          : {
-              expectedClosedPrNumber: integer(
-                expectedClosedPrNumber,
-                1,
-                Number.MAX_SAFE_INTEGER,
-              ),
-            },
+      discardBinding,
     );
     if (head !== expected) return failure("stale-base");
     await apply();

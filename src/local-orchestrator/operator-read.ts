@@ -1297,6 +1297,22 @@ export function goalDiscardable(
   }
 }
 
+export function goalDiscardBinding(
+  store: OrchestratorStore,
+  goalId: string,
+): GoalDiscardBinding | undefined {
+  const goal = store.getGoal(goalId);
+  if (goal?.status !== "active") return;
+  const pr = store.goalPublishRecord(goal.id)?.pr;
+  if (pr?.state === "closed") {
+    const binding = { expectedClosedPrNumber: pr.number };
+    if (goalDiscardable(store, goal.id, binding)) return binding;
+  } else if (pr?.number === undefined) {
+    const binding = { withoutPr: true } as const;
+    if (goalDiscardable(store, goal.id, binding)) return binding;
+  }
+}
+
 function goalNextAction(
   store: OrchestratorStore,
   goal: Goal,
@@ -2103,9 +2119,12 @@ function operatorProblemRows(
   store: OrchestratorStore,
   includeResolved: boolean,
 ) {
+  const discardableByGoal = new Map<string, boolean>();
   return store.inboxRows(includeResolved, "", true).map((row) => {
     const { at, goalId, taskId, goalRef, taskRef, executionId, modelText } =
       row;
+    if (goalId && !discardableByGoal.has(goalId))
+      discardableByGoal.set(goalId, Boolean(goalDiscardBinding(store, goalId)));
     const problem = {
       at,
       goalId,
@@ -2117,6 +2136,8 @@ function operatorProblemRows(
       title: modelText ?? "",
       resolved: row.resolved,
       ...(executionId && { executionId }),
+      ...(goalId &&
+        discardableByGoal.get(goalId) && { goalDiscardable: true as const }),
     };
     if (row.kind === "execution-over-budget") {
       return {

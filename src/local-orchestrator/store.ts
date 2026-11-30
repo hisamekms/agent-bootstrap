@@ -6798,8 +6798,11 @@ ${result.tail}`,
   ): void {
     const { expectedClosedPrNumber, withoutPr } = binding ?? {};
     if (
-      withoutPr !== undefined &&
-      (withoutPr !== true || expectedClosedPrNumber !== undefined)
+      (channel === "operator-ui" &&
+        withoutPr === undefined &&
+        expectedClosedPrNumber === undefined) ||
+      (withoutPr !== undefined &&
+        (withoutPr !== true || expectedClosedPrNumber !== undefined))
     )
       throw new OrchestratorStoreError("invalid-params");
     if (expectedClosedPrNumber !== undefined) {

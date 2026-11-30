@@ -422,6 +422,52 @@ test("discard without a PR cancels the Goal and audits the binding", async () =>
   }
 });
 
+test("operator UI discard requires a binding while CLI discard allows an unbound open PR", async () => {
+  const id = goalId();
+  const head = "a".repeat(40);
+  store.recordGoalPublish(id, "publish.pr-opened", {
+    destination: {
+      repository: "example/project",
+      remote: "origin",
+      base: "main",
+      branch: remoteGoalBranch(store.getGoal(id)!),
+    },
+    phase: "complete",
+    head,
+    pr: {
+      number: 1,
+      url: "https://github.com/example/project/pull/1",
+      head,
+      state: "open",
+      autoMerge: "off",
+    },
+  });
+  assert.throws(
+    () => store.assertGoalDiscardable(id, undefined, "operator-ui"),
+    {
+      code: "invalid-params",
+    },
+  );
+  await assert.rejects(
+    store.discardGoal(
+      id,
+      head,
+      async () => assert.fail("unexpected ref deletion"),
+      "operator-ui",
+    ),
+    { code: "invalid-params" },
+  );
+  assert.equal(store.getGoal(id)?.status, "active");
+  store.assertGoalDiscardable(id, undefined, "cli");
+  await store.discardGoal(
+    id,
+    head,
+    async (expected) => assert.equal(expected, head),
+    "cli",
+  );
+  assert.equal(store.getGoal(id)?.status, "cancelled");
+});
+
 test("discard without a PR refuses publish activity, including bare authorization", async () => {
   for (const state of ["open", "closed", "merged", null] as const) {
     const id = goalId();

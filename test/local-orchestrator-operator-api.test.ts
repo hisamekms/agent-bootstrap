@@ -39,6 +39,7 @@ import {
   operatorStatus,
   operatorTask,
   operatorTaskList,
+  readOperatorProblems,
   readOperatorTask,
 } from "../src/local-orchestrator/operator-read.ts";
 import {
@@ -95,8 +96,13 @@ test("operator no-PR discard validates confirmation and preserves the target bra
     detailEligible: boolean,
     listEligible = detailEligible,
   ) => {
+    const goalDetail = await detail(id);
+    assert.ok(goalDetail);
+    if (detailEligible)
+      assert.deepEqual(goalDetail.discardBinding, { withoutPr: true });
+    else assert.equal("discardBinding" in goalDetail, false);
     for (const [row, expected] of [
-      [await detail(id), detailEligible],
+      [goalDetail, detailEligible],
       [await summary(id), listEligible],
     ] as const) {
       assert.ok(row);
@@ -167,6 +173,15 @@ test("operator no-PR discard validates confirmation and preserves the target bra
     reason: { kind: "exported", branch },
   });
   await checkEligibility(id, true);
+  assert.deepEqual(await discard({}), {
+    error: { code: "invalid-params" },
+  });
+  assert.equal(store.getGoal(id)?.status, "active");
+  for (const expectedClosedPrNumber of [0, -1, 1.5, "1", undefined]) {
+    assert.deepEqual(await discard({ expectedClosedPrNumber }), {
+      error: { code: "invalid-params" },
+    });
+  }
   for (const withoutPr of [false, null, 1, "true", undefined]) {
     assert.deepEqual(await discard({ withoutPr }), {
       error: { code: "invalid-params" },
@@ -185,8 +200,24 @@ test("operator no-PR discard validates confirmation and preserves the target bra
 
   const publishGoal = register();
   const { id: published, ref: publishedRef } = publishGoal;
+  const failed = store.proposeTask(
+    { ...store.getTask(taskId)!.content, goalId: published },
+    host,
+  );
+  assert.equal(failed.status, "registered");
+  assert.ok(store.claimTask(failed.taskId));
+  store.failTask(failed.taskId, "no-changes");
+  const problem = async () => {
+    const row = (await readOperatorProblems(store, root)).find(
+      ({ taskId }) => taskId === failed.taskId,
+    );
+    assert.ok(row);
+    return row;
+  };
+  assert.equal((await problem()).goalDiscardable, true);
   store.recordGoalPublish(published, "publish.authorized", null);
   await checkEligibility(published, false);
+  assert.equal("goalDiscardable" in (await problem()), false);
   store.recordGoalPublish(published, "publish.pr-opened", {
     destination: {
       remote: "origin",
@@ -205,10 +236,24 @@ test("operator no-PR discard validates confirmation and preserves the target bra
     },
   });
   await checkEligibility(published, false);
+  assert.equal("goalDiscardable" in (await problem()), false);
   assert.deepEqual(
     await discard({ id: published, confirm: publishedRef, withoutPr: true }),
     { error: { code: "stale-confirmation" } },
   );
+  const open = store.goalPublishRecord(published)!;
+  store.recordGoalPublish(published, "publish.pr-closed", {
+    ...open,
+    pr: { ...open.pr!, state: "closed" },
+  });
+  const closed = await detail(published);
+  assert.deepEqual(closed?.discardBinding, { expectedClosedPrNumber: 1 });
+  assert.equal(closed?.discardWithoutPr, undefined);
+  assert.equal((await problem()).goalDiscardable, true);
+  assert.partialDeepStrictEqual(closed?.nextAction, {
+    kind: "pr-closed",
+    discard: true,
+  });
 
   const busy = register();
   assert.ok(store.enqueueGoalDecomposition(busy.id));
@@ -1442,6 +1487,7 @@ test(
               id: "g1",
               confirm: "G1",
               expectedHead: null,
+              withoutPr: true,
             })
           ).error,
           { code: "goal-busy" },

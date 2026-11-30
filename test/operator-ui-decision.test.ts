@@ -1326,35 +1326,44 @@ test("discard binds the confirmed branch head, requires reconfirmation, and refu
   const calls: Array<[string, unknown]> = [];
   let head = "1".repeat(40);
   let headAvailable = true;
-  const root = problemActions(
-    {
-      async request<M extends keyof Methods>(
-        method: M,
-        params: Methods[M]["params"],
-      ) {
-        calls.push([method, params]);
-        if (method === "goal.get")
-          return {
-            id: "goal-id",
-            title: "文書",
-            ref: "G10",
-            head,
-            headAvailable,
-          } as Methods[M]["result"];
-        throw new Error("stale-base");
+  let discardError = "stale-base";
+  let discardBinding: Methods["goal.get"]["result"]["discardBinding"] = {
+    withoutPr: true,
+  };
+  const render = (problem: Problem) =>
+    problemActions(
+      {
+        async request<M extends keyof Methods>(
+          method: M,
+          params: Methods[M]["params"],
+        ) {
+          calls.push([method, params]);
+          if (method === "goal.get")
+            return {
+              id: "goal-id",
+              title: "文書",
+              ref: "G10",
+              head,
+              headAvailable,
+              discardBinding,
+            } as Methods[M]["result"];
+          throw new Error(discardError);
+        },
       },
-    },
-    failure,
-    undefined,
-    () => [],
-    () => {},
-    () => assert.fail("stale discard"),
-  ) as unknown as TestElement;
+      problem,
+      undefined,
+      () => [],
+      () => {},
+      () => assert.fail("stale discard"),
+    ) as unknown as TestElement;
+  const openPr = render(failure);
+  assert.equal(findAction("discard:task-id", openPr), undefined);
+  const root = render({ ...failure, goalDiscardable: true });
   click("discard:task-id", root);
   await settle();
   assert.match(
     root.querySelector(".confirm")!.textContent,
-    /G10「文書」を取り消します。取り消すと戻せません。/,
+    /G10「文書」を取り消します。この Goal に PR はありません。取り消すと戻せません。/,
   );
   head = "2".repeat(40);
   click("confirm:task-id", root);
@@ -1363,21 +1372,47 @@ test("discard binds the confirmed branch head, requires reconfirmation, and refu
     ["goal.get", { id: "goal-id" }],
     [
       "goal.discard",
-      { id: "goal-id", confirm: "G10", expectedHead: "1".repeat(40) },
+      {
+        id: "goal-id",
+        confirm: "G10",
+        expectedHead: "1".repeat(40),
+        withoutPr: true,
+      },
     ],
   ]);
   assert.match(
     root.textContent,
     /Goal が変わりました。もう一度確認してください。/,
   );
+  discardBinding = { expectedClosedPrNumber: 42 };
+  discardError = "stale-confirmation";
   click("discard:task-id", root);
   await settle();
+  assert.doesNotMatch(
+    root.querySelector(".confirm")!.textContent,
+    /PR はありません/,
+  );
   click("confirm:task-id", root);
   await settle();
   assert.deepEqual(calls.at(-1), [
     "goal.discard",
-    { id: "goal-id", confirm: "G10", expectedHead: "2".repeat(40) },
+    {
+      id: "goal-id",
+      confirm: "G10",
+      expectedHead: "2".repeat(40),
+      expectedClosedPrNumber: 42,
+    },
   ]);
+  assert.match(
+    root.textContent,
+    /Goal が変わりました。もう一度確認してください。/,
+  );
+  discardBinding = undefined;
+  click("discard:task-id", root);
+  await settle();
+  assert.equal(findAction("confirm:task-id", root), undefined);
+  assert.match(root.textContent, /この Goal は現在取り消せません/);
+  assert.equal(findAction("discard:task-id", root)?.disabled, false);
   headAvailable = false;
   click("discard:task-id", root);
   await settle();
