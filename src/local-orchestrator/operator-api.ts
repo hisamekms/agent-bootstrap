@@ -32,6 +32,7 @@ import { ClaudeRunError } from "./claude-errors.ts";
 import type { ConciergeTerminalHub } from "./concierge-terminal.ts";
 import {
   builtInCredentialScanner,
+  checkWorkplaceText,
   type CredentialScanner,
 } from "./credential-scan.ts";
 import {
@@ -257,7 +258,19 @@ export async function screenOperatorReadReply(
   try {
     await check?.(serialized);
   } catch (error) {
-    // A credential pattern can span a model note and adjacent response fields.
+    // A credential pattern can span model text and adjacent response fields.
+    if (method === "task.get") {
+      const task = result as Awaited<ReturnType<typeof readOperatorTask>>;
+      if (task?.supersedeDraft) {
+        delete task.supersedeDraft;
+        try {
+          await check?.(JSON.stringify(task));
+          return;
+        } catch {
+          // The remaining fields may still contain a Worker or Reviewer note.
+        }
+      }
+    }
     if (!withholdReplyModelNotes(method, result)) throw error;
     await (method === "problem.list" ? scan : check)?.(JSON.stringify(result));
   }
@@ -991,15 +1004,6 @@ function ruleText({
   ruleName?: string | undefined;
 }) {
   return [ruleId, ruleName].filter((value) => value !== undefined);
-}
-
-// These fields repeat raw values also present in the proposal read model.
-async function checkWorkplaceText(
-  scan: CredentialScanner | undefined,
-  ...sources: string[]
-) {
-  const check = scan ?? builtInCredentialScanner;
-  if (sources.length) await check(...sources);
 }
 
 export async function dispatchPolicy(

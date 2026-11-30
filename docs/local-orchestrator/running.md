@@ -739,6 +739,15 @@ preview's phrase,
 with its revision. If the Task changed after the preview, the host rejects
 the request. Workplace then shows the error and lets you preview again.
 
+For a failed Task, use **Concierge に相談** to put a request in the Concierge
+input. Send it when ready. Concierge uses `get_task_failure` to read the
+failure and any screened Worker note, then uses `draft_supersede` to save a
+replacement draft. Choose **Concierge の案を開く** to review the prefilled form
+and preview.
+The draft never changes the Task. Only the operator can confirm its
+replacement in Workplace. The host drops the draft when the Task changes
+state, including when it is superseded or withdrawn.
+
 The preview warns when the description or acceptance criteria appear to
 exclude an added file. Each warning links to the relevant line in the editor,
 and you can still confirm the replacement while warnings are visible.
@@ -782,8 +791,9 @@ agent-bootstrap export-goal-branch G12
 See the [operator activity API](../operator-ui/activity-api.md) for the
 Workplace protocol. Proposal and execution IDs still identify their own
 records. The Concierge
-`get_goal`, `request_planner` Goal argument, and `draft_task` Goal and Task
-dependency arguments also take short refs.
+`get_goal` and `request_planner` Goal argument, `draft_task` Goal and Task
+dependency arguments, and `get_task_failure` and `draft_supersede` Task
+arguments also take short refs.
 
 ## Update an untouched Goal to local main
 

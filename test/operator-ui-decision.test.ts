@@ -6172,3 +6172,183 @@ test("Problem and Task views confirm retirement and link to the replacement", as
   assert.match(goals.visibleText, /完了、2 件取り下げまたは置き換え/);
   assert.equal(flow.querySelector("img"), undefined);
 });
+
+test("Concierge replacement drafts use the unsent input and the operator confirmation form", async (t) => {
+  const { elements, click, findAction } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const problem = methods["problem.list"]({}).find(
+    (row) => row.kind === "task-failed" && row.canSupersede,
+  )!;
+  const { taskId: id } = problem;
+  assert.ok(id && problem.kind === "task-failed");
+  const task = methods["task.get"]({ id });
+  const draft = {
+    description: "Drafted instructions <b>as text</b>",
+    acceptance: ["First drafted criterion", "Second drafted criterion"],
+    addedFiles: ["package.json", "README.md"],
+    at: "2026-11-30T01:02:03.000Z",
+  };
+  const getTask = methods["task.get"];
+  const getProblems = methods["problem.list"];
+  let draftAvailable = false;
+  methods["task.get"] = (params) => {
+    const result = getTask(params);
+    return result.id === id && draftAvailable
+      ? { ...result, supersedeDraft: draft }
+      : result;
+  };
+  methods["problem.list"] = (params) =>
+    getProblems(params).map((row) =>
+      row.kind === "task-failed" && row.taskId === id && row.canSupersede
+        ? { ...row, supersedeDraft: true }
+        : row,
+    );
+  const requests: Array<[string, unknown]> = [];
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      requests.push([method, params]);
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  host.connect();
+  elements.get("tab-problems")!.dispatchEvent(new Event("click"));
+  await settle();
+  const problems = elements.get("problem-content")!;
+  const key = `task-supersede:${id}`;
+  assert.equal(
+    findAction(`${key}:consult`, problems)?.textContent,
+    "Concierge に相談",
+  );
+  assert.equal(findAction(`consult:${id}`, problems), undefined);
+  click(`${key}:consult`, problems);
+  await settle();
+  assert.deepEqual(
+    requests.filter(([method]) => method.startsWith("concierge.")),
+    [
+      [
+        "concierge.draft",
+        {
+          text: `${task.ref} の置き換え案を作ってください。get_task_failure で失敗の内容と Worker のメモを読み、説明、完了条件、追加するファイルを提案してから draft_supersede で案を出してください。追加するファイルはディレクトリではなく 1 件ずつ、8 件までです。確定は人が Workplace で行います。`,
+        },
+      ],
+    ],
+  );
+  assert.match(
+    problems.visibleText,
+    /Concierge に下書きを入れました。送るまで何も起きません。/,
+  );
+  assert.match(problems.visibleText, /Concierge の案があります/);
+  assert.equal(
+    findAction(`${key}:draft`, problems)?.textContent,
+    "Concierge の案を開く",
+  );
+
+  click(`${key}:draft`, problems);
+  await settle();
+  assert.match(problems.visibleText, /Concierge の案は使えなくなりました。/);
+  assert.equal(
+    requests.some(([method]) => method === "task.supersedePreview"),
+    false,
+  );
+  click(`${key}:cancel`, problems);
+
+  draftAvailable = true;
+  click(`${key}:draft`, problems);
+  await settle();
+  assert.deepEqual(
+    problems.querySelectorAll("textarea").map(({ value }) => value),
+    [draft.addedFiles.join("\n"), draft.description, ...draft.acceptance],
+  );
+  assert.match(problems.visibleText, /Concierge の案（未確認）/);
+  assert.match(problems.visibleText, /置き換えの変更内容/);
+  const params = {
+    id,
+    description: draft.description,
+    acceptance: draft.acceptance,
+    addedPaths: draft.addedFiles,
+  };
+  assert.deepEqual(
+    requests.filter(([method]) => method === "task.supersedePreview"),
+    [["task.supersedePreview", params]],
+  );
+  assert.equal(
+    requests.some(([method]) => method === "task.supersede"),
+    false,
+  );
+  const { confirm, revision } = methods["task.supersedePreview"](params);
+  click(`${key}:confirm`, problems);
+  await settle();
+  assert.deepEqual(
+    requests.filter(([method]) => method === "task.supersede"),
+    [["task.supersede", { ...params, confirm, revision }]],
+  );
+});
+
+test("Task detail offers Concierge drafts only for a failed Task", async (t) => {
+  const { elements, click, findAction } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const problem = methods["problem.list"]({}).find(
+    (row) => row.kind === "task-failed" && row.canSupersede,
+  )!;
+  const { taskId: id } = problem;
+  assert.ok(id);
+  const getTask = methods["task.get"];
+  let status: "failed" | "registered" = "failed";
+  methods["task.get"] = (params) => {
+    const result = getTask(params);
+    return result.id === id
+      ? {
+          ...result,
+          status,
+          supersedeDraft: {
+            addedFiles: ["README.md"],
+            at: "2026-11-30T01:02:03.000Z",
+          },
+        }
+      : result;
+  };
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  host.connect();
+  elements.get("tab-problems")!.dispatchEvent(new Event("click"));
+  await settle();
+  const problems = elements.get("problem-content")!;
+  const goals = elements.get("goal-content")!;
+  const key = `task-supersede:${id}`;
+  click(`problem:${id}`, problems);
+  await settle();
+  assert.equal(
+    findAction(`${key}:consult`, goals)?.textContent,
+    "Concierge に相談",
+  );
+  assert.equal(
+    findAction(`${key}:draft`, goals)?.textContent,
+    "Concierge の案を開く",
+  );
+
+  status = "registered";
+  elements.get("tab-problems")!.dispatchEvent(new Event("click"));
+  await settle();
+  click(`problem:${id}`, problems);
+  await settle();
+  assert.ok(findAction(key, goals));
+  assert.equal(findAction(`${key}:consult`, goals), undefined);
+  assert.equal(findAction(`${key}:draft`, goals), undefined);
+});

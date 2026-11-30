@@ -770,3 +770,62 @@ test("Workplace validates Task change previews, receipts, and retirement fields"
     false,
   );
 });
+
+test("Only Task detail carries model draft text and failed problem rows carry its flag", () => {
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const problem = methods["problem.list"]({}).find(
+    (row) => row.kind === "task-failed" && row.canSupersede,
+  )!;
+  assert.ok(problem.taskId);
+  const task = methods["task.get"]({ id: problem.taskId });
+  const draft = {
+    description: "<b>multiline</b>\ntext",
+    acceptance: ["Pass"],
+    addedFiles: ["package.json"],
+    at: "2026-11-30T01:02:03.000Z",
+  };
+  const validDraft = (supersedeDraft: unknown) =>
+    validTaskChanges("task.get", { ...task, supersedeDraft });
+  assert.equal(validDraft(draft), true);
+  assert.equal(validDraft({ addedFiles: [], at: draft.at }), true);
+  for (const invalid of [
+    true,
+    null,
+    { ...draft, digest: "unexpected" },
+    { ...draft, at: 1 },
+    { ...draft, addedFiles: undefined },
+    { ...draft, addedFiles: [1] },
+    { ...draft, addedFiles: Array.from({ length: 9 }, () => "file") },
+    { ...draft, description: [] },
+    { ...draft, acceptance: [1] },
+    { ...draft, acceptance: Array.from({ length: 33 }, () => "Pass") },
+  ])
+    assert.equal(validDraft(invalid), false);
+  assert.equal(
+    validTaskChanges("task.get", {
+      ...task,
+      status: "registered",
+      supersedeDraft: draft,
+    }),
+    false,
+  );
+  assert.equal(
+    validTaskChanges("problem.list", [{ ...problem, supersedeDraft: true }]),
+    true,
+  );
+  assert.equal(
+    validTaskChanges("problem.list", [
+      { ...problem, kind: "path-violation", supersedeDraft: true },
+    ]),
+    true,
+  );
+  for (const invalid of [
+    { ...problem, supersedeDraft: false },
+    { ...problem, supersedeDraft: draft },
+    { ...problem, supersedeDraft: true, canSupersede: false },
+  ])
+    assert.equal(validTaskChanges("problem.list", [invalid]), false);
+});
