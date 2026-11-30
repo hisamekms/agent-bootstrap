@@ -6259,6 +6259,20 @@ function confirmationInput(phrase: string, submit: HTMLButtonElement) {
   return input;
 }
 
+const withdrawalOutcomes: Record<
+  Methods["task.withdrawPreview"]["result"]["goalOutcome"],
+  string
+> = {
+  complete: "取り下げると Goal は完了します",
+  "others-remain": "ほかの Task が残っています",
+  "no-success":
+    "取り下げても Goal は完了しません。成功した Task がありません。Goal を計画し直すか破棄してください。",
+};
+
+function normalizeTaskText(value: string) {
+  return value.replace(/\r\n/g, "\n");
+}
+
 function taskChangeActions(
   channel: OperatorRequest,
   id: string,
@@ -6326,7 +6340,8 @@ function taskChangeActions(
                 })
                 .catch((error: unknown) => {
                   sending = false;
-                  cancel.disabled = false;
+                  cancel.disabled = input.disabled = false;
+                  submit.disabled = input.value !== phrase;
                   status.textContent = taskChangeError(error);
                   onError();
                 });
@@ -6352,7 +6367,7 @@ function taskChangeActions(
             .request("task.withdrawPreview", { id })
             .then((preview) => {
               if (!active) return;
-              const { dependents, goalWouldComplete } = preview;
+              const { dependents, goalOutcome } = preview;
               if (dependents.length) {
                 content.append(
                   textElement("p", taskChangeErrors["task-has-dependents"]!),
@@ -6363,10 +6378,8 @@ function taskChangeActions(
                       group(
                         "li",
                         "",
-                        textElement(
-                          "bdi",
-                          `${ref ?? "未登録"} ${escapeTerminalControls(title)}`,
-                        ),
+                        document.createTextNode(`${ref ?? "未登録"} `),
+                        modelTitle("span", escapeTerminalControls(title)),
                         textElement(
                           "span",
                           `（${status === "pending" ? "承認待ち" : status === "succeeded" ? "完了" : labels[status]}）`,
@@ -6376,20 +6389,17 @@ function taskChangeActions(
                   ),
                 );
               }
-              content.append(
-                textElement(
-                  "p",
-                  goalWouldComplete
-                    ? "取り下げると Goal は完了します"
-                    : "ほかの Task が残っています",
-                ),
-              );
+              content.append(textElement("p", withdrawalOutcomes[goalOutcome]));
               if (!dependents.length) {
                 const final = confirm(
                   preview.confirm,
                   "取り下げを確定",
                   (phrase) =>
-                    channel.request("task.withdraw", { id, confirm: phrase }),
+                    channel.request("task.withdraw", {
+                      id,
+                      confirm: phrase,
+                      revision: preview.revision,
+                    }),
                   () => cancel.focus(),
                 );
                 content.append(final.node);
@@ -6467,17 +6477,21 @@ function taskChangeActions(
                 if (previewButton.disabled || sending) return;
                 edit();
                 const acceptance = entries
-                  .map(({ value }) => value)
+                  .map(({ value }) => normalizeTaskText(value))
                   .filter((value) => value !== "");
+                const nextDescription = normalizeTaskText(description.value);
                 const descriptionChanged =
-                  description.value !== task.description;
+                  nextDescription !== normalizeTaskText(task.description);
                 const criteriaChanged =
                   JSON.stringify(acceptance) !==
-                  JSON.stringify(task.acceptance);
+                  JSON.stringify(task.acceptance.map(normalizeTaskText));
                 const params = {
                   id,
-                  addedPaths: addedFiles.value.split("\n").filter(Boolean),
-                  ...(descriptionChanged && { description: description.value }),
+                  addedPaths: addedFiles.value
+                    .split(/\r?\n/)
+                    .map((path) => path.trim())
+                    .filter(Boolean),
+                  ...(descriptionChanged && { description: nextDescription }),
                   ...(criteriaChanged && { acceptance }),
                 };
                 editor.disabled = true;
@@ -6488,17 +6502,29 @@ function taskChangeActions(
                     const outside = new Set(
                       preview.scopeDelta.outsideGoalScope,
                     );
+                    const added = new Set(preview.scopeDelta.addedPaths);
+                    const inherited = [...outside].filter(
+                      (path) => !added.has(path),
+                    );
                     const delta = group(
                       "div",
                       "card stack task-scope-delta",
-                      textElement("p", "追加するファイル", "title"),
-                      ...(preview.addedFiles.length
+                      textElement("p", "置き換えの変更内容", "title"),
+                      ...(preview.original.description !==
+                      preview.content.description
+                        ? [textElement("p", "説明を変更", "meta")]
+                        : []),
+                      ...(JSON.stringify(preview.original.acceptance) !==
+                      JSON.stringify(preview.content.acceptance)
+                        ? [textElement("p", "完了条件を変更", "meta")]
+                        : []),
+                      ...(preview.addedFiles.length || inherited.length
                         ? [
                             group(
                               "ul",
                               "stack",
                               ...preview.addedFiles.map(
-                                ({ path, humanReview }) =>
+                                ({ path, humanReview, caution }) =>
                                   group(
                                     "li",
                                     "actions",
@@ -6507,6 +6533,7 @@ function taskChangeActions(
                                       escapeTerminalControls(path),
                                     ),
                                     chip("ファイル", "neutral"),
+                                    chip("追加", "neutral"),
                                     ...(outside.has(path)
                                       ? [chip("Goal 範囲外", "neutral")]
                                       : []),
@@ -6519,7 +6546,23 @@ function taskChangeActions(
                                           ),
                                         ]
                                       : []),
+                                    ...(caution
+                                      ? [cautionMark("注意が必要なファイル")]
+                                      : []),
                                   ),
+                              ),
+                              ...inherited.map((path) =>
+                                group(
+                                  "li",
+                                  "actions",
+                                  textElement(
+                                    "bdi",
+                                    escapeTerminalControls(path),
+                                  ),
+                                  chip("引き継ぎ", "neutral"),
+                                  chip("Goal 範囲外", "neutral"),
+                                  cautionMark("人の確認が必要"),
+                                ),
                               ),
                             ),
                           ]

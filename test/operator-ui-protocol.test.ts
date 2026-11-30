@@ -17,6 +17,7 @@ import {
   isProposal,
   isRef,
   retryCommand,
+  settingLabel,
   statusRepository,
   validReviewFindings,
   validRetryOffers,
@@ -348,6 +349,23 @@ test("proposal messages reject malformed field markers, controls, and review evi
     modelText: { verdict: "pass", findings: { withheld: true } },
   };
   assert.ok(isProposal(details));
+  const scopeException = {
+    ...details,
+    effectivePolicy: "human",
+    policySource: "invariant",
+    invariant: "scope-exception",
+    humanAnswerRequired: true,
+    changedPaths: ["outside.ts"],
+  } as const;
+  assert.ok(isProposal(scopeException));
+  assert.equal(
+    settingLabel({
+      policy: scopeException.effectivePolicy,
+      source: scopeException.policySource,
+      invariant: scopeException.invariant,
+    }),
+    "Goal の範囲外に関わる変更は人が判断します。",
+  );
   assert.ok(
     isProposal({
       ...details,
@@ -614,15 +632,24 @@ test("Workplace validates Task change previews, receipts, and retirement fields"
           status: "pending",
         },
       ],
-      goalWouldComplete: false,
+      goalOutcome: "others-remain",
     }),
     true,
   );
   for (const change of [
     { confirm: preview.confirm + " " },
     { revision: null },
-    { addedFiles: [{ path: "package.json", humanReview: "true" }] },
-    { addedFiles: [{ path: "other", humanReview: true }] },
+    {
+      addedFiles: [
+        { path: "package.json", humanReview: "true", caution: false },
+      ],
+    },
+    { addedFiles: [{ path: "other", humanReview: true, caution: false }] },
+    {
+      addedFiles: [
+        { path: "package.json", humanReview: true, caution: "true" },
+      ],
+    },
     { original: { ...preview.original, paths: [false] } },
     { goalPaths: [] },
     { content: { ...preview.content, profile: "invalid" } },
@@ -633,7 +660,8 @@ test("Workplace validates Task change previews, receipts, and retirement fields"
       false,
     );
   for (const change of [
-    { goalWouldComplete: 1 },
+    { goalOutcome: "unexpected" },
+    { revision: "not-a-digest" },
     { confirm: "withdraw-task G8-1 0" },
     {
       dependents: [
@@ -709,6 +737,7 @@ test("Workplace validates Task change previews, receipts, and retirement fields"
   const cancelled = methods["task.withdraw"]({
     id: replacement.id,
     confirm: replacement.confirm,
+    revision: replacement.revision,
   });
   assert.equal(validTaskChanges("task.withdraw", cancelled), true);
   assert.equal(

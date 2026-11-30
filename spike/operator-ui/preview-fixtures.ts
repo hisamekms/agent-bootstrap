@@ -9,10 +9,12 @@ import {
   validateTaskContent,
 } from "../../src/local-orchestrator/model.ts";
 import { hostCheckExposure } from "../../src/local-orchestrator/host-checks.ts";
+import { supersedePathNeedsCaution } from "../../src/local-orchestrator/human-review-paths.ts";
 import { parsePanelAnswer } from "../../src/local-orchestrator/proposal-answer.ts";
 import { credentialMaskMarker } from "../../src/local-orchestrator/proposal-screening.ts";
 import {
   goalTasksComplete,
+  goalWithdrawalOutcome,
   MAX_TASK_RETRIES,
   MAX_TASK_RETRY_OVERRIDES,
 } from "../../src/local-orchestrator/store.ts";
@@ -1553,9 +1555,12 @@ export function createPreviewMethods(
       ref: entry.ref,
       confirm: `withdraw-task ${entry.ref} ${entry.retries}`,
       dependents: [],
-      goalWouldComplete: goalTasksComplete({
-        ...parent.progress,
-        retired: (parent.progress.retired ?? 0) + 1,
+      goalOutcome: goalWithdrawalOutcome(parent.progress, false),
+      revision: contentDigest({
+        id: entry.id,
+        status: entry.status,
+        retries: entry.retries,
+        progress: parent.progress,
       }),
     };
   };
@@ -1581,7 +1586,13 @@ export function createPreviewMethods(
     if (
       outsideGoalScope.length > 8 ||
       new Set(paths).size !== paths.length ||
-      addedPaths.some((path) => path.toLowerCase().split("/").includes(".git"))
+      addedPaths.some(
+        (path) =>
+          path.includes(":") ||
+          path.includes("\r") ||
+          path.trim() !== path ||
+          path.toLowerCase().split("/").includes(".git"),
+      )
     )
       throw new PreviewError("scope-grant-invalid");
     const original = {
@@ -1625,6 +1636,7 @@ export function createPreviewMethods(
       addedFiles: addedPaths.map((path) => ({
         path,
         humanReview: path === "package.json",
+        caution: supersedePathNeedsCaution(path),
       })),
       revision: contentDigest({
         id: entry.id,
@@ -2056,9 +2068,9 @@ export function createPreviewMethods(
       };
     },
     "task.withdrawPreview": previewWithdrawal,
-    "task.withdraw": ({ id, confirm }) => {
+    "task.withdraw": ({ id, confirm, revision }) => {
       const preview = previewWithdrawal({ id });
-      if (confirm !== preview.confirm)
+      if (confirm !== preview.confirm || revision !== preview.revision)
         throw new PreviewError("confirmation-mismatch");
       const entry = find(tasks, preview.id);
       retireTask(entry, { kind: "withdrawn" });

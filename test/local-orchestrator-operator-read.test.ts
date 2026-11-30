@@ -1329,9 +1329,13 @@ test("Workplace reads Task retirements, replacement links, and change availabili
   const withdrawn = { kind: "withdrawn" };
   const superseded = { kind: "superseded", replacement };
   const source = { id: failed, ref: "G1-1" };
+  const withdrawal = store.previewWithdrawTask(dependent);
   store.withdrawTask(
     dependent,
-    { confirm: store.previewWithdrawTask(dependent).confirm },
+    {
+      confirm: withdrawal.confirm,
+      revision: withdrawal.revision,
+    },
     "operator-ui",
   );
   assert.partialDeepStrictEqual(operatorGoal(store, goalId), {

@@ -723,11 +723,20 @@ files or revised instructions. Edit its description and acceptance criteria,
 then preview the replacement. Add exact repository-relative file paths, one
 per line. Directories and paths containing `.git` are disallowed. The
 replacement may include up to eight files outside the Goal scope, counting
-any inherited files outside that scope. The Goal scope stays the same. Any
-integration that changes a file outside the Goal scope always requires a
-direct human answer. Confirm by typing
+any inherited files outside that scope. The Goal scope stays the same, and
+the replacement Task starts with a fresh retry count of zero. Confirm by typing
 `supersede-task <ref> <first 12 hex characters of the replacement digest>`
 as shown in the preview.
+
+An integration that changes a file outside the Goal scope requires a direct
+human answer in Workplace or in the CLI on a TTY. Use Workplace when the
+proposal includes paths configured for human review. A combined host check
+leaves an out-of-scope integration proposal pending for a separate answer.
+The host refuses to integrate out-of-scope proposals approved by an agent or a
+delegated human before this version, so the Task stays in
+`awaiting-integration`. The existing approval cannot be replaced, and
+`discard-goal` is blocked while a Task is awaiting integration. To continue
+the work, register a new Goal and plan its Tasks again.
 
 Use **この Task を取り下げる** when the Task is no longer needed. The
 preview lists dependent Tasks and pending Task proposals. Resolve them before

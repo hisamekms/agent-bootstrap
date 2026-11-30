@@ -22,6 +22,7 @@ import { basename, isAbsolute, join } from "node:path";
 import { GitIntegrationError } from "../git-integration.ts";
 import { privatePath } from "../config/layers.ts";
 import { isTerminalSize } from "../sandbox-runtime.ts";
+import { supersedePathNeedsCaution } from "./human-review-paths.ts";
 import { escapeTerminalControls } from "./analysis.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
 import type { ConciergeTerminalHub } from "./concierge-terminal.ts";
@@ -175,7 +176,11 @@ export type TaskSupersedePreview = ReturnType<
     "description" | "acceptance" | "paths"
   >;
   goalPaths: readonly string[];
-  addedFiles: readonly { path: string; humanReview: boolean }[];
+  addedFiles: readonly {
+    path: string;
+    humanReview: boolean;
+    caution: boolean;
+  }[];
 };
 
 type Reply = { result: unknown } | { error: { code: ErrorCode } };
@@ -492,10 +497,19 @@ export async function operatorAction(
       return { result: preview };
     }
     if (method === "task.withdraw") {
-      const { id, confirm } = fields(params, ["id", "confirm"]);
-      if (typeof confirm !== "string") throw new ContractError();
+      const { id, confirm, revision } = fields(params, [
+        "id",
+        "confirm",
+        "revision",
+      ]);
+      if (typeof confirm !== "string" || typeof revision !== "string")
+        throw new ContractError();
       return {
-        result: store.withdrawTask(identifier(id), { confirm }, "operator-ui"),
+        result: store.withdrawTask(
+          identifier(id),
+          { confirm, revision },
+          "operator-ui",
+        ),
       };
     }
     if (method === "task.supersedePreview" || method === "task.supersede") {
@@ -573,6 +587,7 @@ export async function operatorAction(
         addedFiles: preview.scopeDelta.addedPaths.map((path) => ({
           path,
           humanReview: humanReview.has(path),
+          caution: supersedePathNeedsCaution(path),
         })),
       };
       try {

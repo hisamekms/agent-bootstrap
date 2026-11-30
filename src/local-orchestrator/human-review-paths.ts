@@ -8,6 +8,16 @@ import { ContractError, scopePath, unique } from "./model.ts";
 export const humanReviewReason = "human-review-paths";
 export const humanReviewDiffUnavailable = "human-review-diff-unavailable";
 
+export function supersedePathNeedsCaution(path: string) {
+  const key = foldTreePath(path);
+  const filename = key.split("/").at(-1);
+  return (
+    key.startsWith(".github/") ||
+    filename === ".gitmodules" ||
+    filename === ".gitattributes"
+  );
+}
+
 export function humanReviewDigest(paths: readonly string[]) {
   if (paths.length)
     return createHash("sha256").update(JSON.stringify(paths)).digest("hex");

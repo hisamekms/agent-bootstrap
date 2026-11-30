@@ -504,6 +504,7 @@ export class ActorRunner {
                     "goal-pr-open",
                     "integration-uncertain",
                     "session-busy",
+                    "approval-forbidden",
                   ].includes(error.code)
                 )
                   throw error;

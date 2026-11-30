@@ -2163,19 +2163,30 @@ test("operator Task previews pin confirmations and screen scope grants", async (
     operatorAction(store, root, method, params, { target: "/fixture", scan });
   const confirmation = { error: { code: "confirmation-mismatch" } };
   const withdraw = await call("task.withdrawPreview", { id: registered });
+  const { revision } = store.previewWithdrawTask(registered);
   assert.deepEqual(withdraw, {
     result: {
       id: registered,
       ref: "G1-3",
       confirm: "withdraw-task G1-3 0",
       dependents: [],
-      goalWouldComplete: false,
+      goalOutcome: "others-remain",
+      revision,
     },
   });
   assert.deepEqual(
     await call("task.withdraw", {
       id: registered,
       confirm: "withdraw-task G1-3 0 ",
+      revision,
+    }),
+    confirmation,
+  );
+  assert.deepEqual(
+    await call("task.withdraw", {
+      id: registered,
+      confirm: "withdraw-task G1-3 0",
+      revision: "0".repeat(64),
     }),
     confirmation,
   );
@@ -2184,6 +2195,14 @@ test("operator Task previews pin confirmations and screen scope grants", async (
       id: registered,
       confirm: "withdraw-task G1-3 0",
     }),
+    { error: { code: "invalid-params" } },
+  );
+  assert.deepEqual(
+    await call("task.withdraw", {
+      id: registered,
+      confirm: "withdraw-task G1-3 0",
+      revision,
+    }),
     {
       result: { id: registered, ref: "G1-3", status: "cancelled" },
     },
@@ -2191,7 +2210,13 @@ test("operator Task previews pin confirmations and screen scope grants", async (
 
   const params = {
     id: failed,
-    addedPaths: ["src/extra.ts", "package.json"],
+    addedPaths: [
+      "src/extra.ts",
+      "package.json",
+      ".gitmodules",
+      "src/nested/.gitattributes",
+      ".github/workflows/check.yml",
+    ],
     description: "Update the scope",
   };
   const getPreview = async () => {
@@ -2222,12 +2247,23 @@ test("operator Task previews pin confirmations and screen scope grants", async (
     goalPaths: ["src/"],
     content: { description: params.description, supersedes: failed },
     addedFiles: [
-      { path: "src/extra.ts", humanReview: false },
-      { path: "package.json", humanReview: true },
+      { path: "src/extra.ts", humanReview: false, caution: false },
+      { path: "package.json", humanReview: true, caution: false },
+      { path: ".gitmodules", humanReview: false, caution: true },
+      { path: "src/nested/.gitattributes", humanReview: false, caution: true },
+      {
+        path: ".github/workflows/check.yml",
+        humanReview: false,
+        caution: true,
+      },
     ],
     scopeDelta: {
       addedPaths: params.addedPaths,
-      outsideGoalScope: ["package.json"],
+      outsideGoalScope: [
+        "package.json",
+        ".gitmodules",
+        ".github/workflows/check.yml",
+      ],
     },
   });
   assert.equal(store.getTask(failed)?.status, "failed");
@@ -2331,7 +2367,14 @@ test(
             revision: replacement.revision,
           },
         ],
-        ["task.withdraw", { id: registered, confirm: withdrawal.confirm }],
+        [
+          "task.withdraw",
+          {
+            id: registered,
+            confirm: withdrawal.confirm,
+            revision: withdrawal.revision,
+          },
+        ],
       ] as const)
         assert.deepEqual((await request(method, params)).error, {
           code: "workplace-stopping",
@@ -2372,13 +2415,14 @@ test("operator withdrawal rejects confirmation while a dependent remains", async
           status: "registered",
         },
       ],
-      goalWouldComplete: false,
+      goalOutcome: "others-remain",
     },
   });
   assert.deepEqual(
     await operatorAction(store, root, "task.withdraw", {
       id: failed,
       confirm: "withdraw-task G1-1 0",
+      revision: store.previewWithdrawTask(failed).revision,
     }),
     { error: { code: "task-has-dependents" } },
   );

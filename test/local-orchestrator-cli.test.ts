@@ -1052,8 +1052,8 @@ test("CLI shows retirement progress, rejects forged supersedes, and has no retir
     assert.equal(refused.code, 2);
   }
   assert.equal(store.getTask(taskId)?.status, "registered");
-  const { confirm } = store.previewWithdrawTask(taskId);
-  store.withdrawTask(taskId, { confirm }, "operator-ui");
+  const { confirm, revision } = store.previewWithdrawTask(taskId);
+  store.withdrawTask(taskId, { confirm, revision }, "operator-ui");
   const shown = await cli(state, ["show", goalId!]);
   assert.partialDeepStrictEqual(JSON.parse(shown.stdout), {
     progress: { total: 1, done: 0, retired: 1 },

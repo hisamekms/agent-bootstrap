@@ -119,7 +119,7 @@ export const invariantLabels: Record<PolicyInvariant, string> = {
   "integration-review":
     "統合を AI に任せるにはレビューに合格している必要があります。",
   "concierge-proposal": "Concierge の提案は人が判断します。",
-  "scope-exception": "Goal の範囲を外れる Task の登録は人が判断します。",
+  "scope-exception": "Goal の範囲外に関わる変更は人が判断します。",
   "policy-loosening": "モデルからの委任拡大は人の承認が必要です。",
   "operator-commands":
     "Goal の破棄とブランチのエクスポートはオペレーターが行います。",
@@ -311,7 +311,7 @@ export interface Methods extends GoalPublishMethods {
     result: ReturnType<OrchestratorStore["previewWithdrawTask"]>;
   };
   "task.withdraw": {
-    params: { id: string; confirm: string };
+    params: { id: string; confirm: string; revision: string };
     result: ReturnType<OrchestratorStore["withdrawTask"]>;
   };
   "task.supersedePreview": {
@@ -717,7 +717,8 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
           "ref",
           "confirm",
           "dependents",
-          "goalWouldComplete",
+          "goalOutcome",
+          "revision",
         ]) &&
         taskId(value.id) &&
         taskRef(value.ref) &&
@@ -726,9 +727,15 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
           /^withdraw-task G[1-9][0-9]*-[1-9][0-9]* [0-9]+$/,
         ) &&
         (value.confirm as string).startsWith(`withdraw-task ${value.ref} `) &&
-        typeof value.goalWouldComplete === "boolean" &&
+        token(value.revision, digestPattern) &&
+        choice(value.goalOutcome, [
+          "complete",
+          "others-remain",
+          "no-success",
+        ]) &&
         Array.isArray(value.dependents) &&
-        (!value.goalWouldComplete || value.dependents.length === 0) &&
+        (value.goalOutcome === "others-remain" ||
+          value.dependents.length === 0) &&
         value.dependents.every(
           (item: unknown) =>
             record(item) &&
@@ -793,9 +800,10 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
         addedFiles.every(
           (file: unknown, index) =>
             record(file) &&
-            keys(file, ["path", "humanReview"]) &&
+            keys(file, ["path", "humanReview", "caution"]) &&
             file.path === addedPaths[index] &&
-            typeof file.humanReview === "boolean",
+            typeof file.humanReview === "boolean" &&
+            typeof file.caution === "boolean",
         )
       );
     }

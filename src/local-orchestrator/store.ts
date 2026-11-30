@@ -306,6 +306,16 @@ export function goalTasksComplete(progress: {
   );
 }
 
+export function goalWithdrawalOutcome(
+  progress: Parameters<typeof goalTasksComplete>[0],
+  hasDependents: boolean,
+): "complete" | "others-remain" | "no-success" {
+  const after = { ...progress, retired: (progress.retired ?? 0) + 1 };
+  if (hasDependents || after.done + after.retired !== after.total)
+    return "others-remain";
+  return after.done > 0 ? "complete" : "no-success";
+}
+
 export function validateRetryNote(value: unknown): string | undefined {
   if (value === undefined) return;
   if (
@@ -2843,21 +2853,15 @@ export class OrchestratorStore {
       this.#db
         .transaction(() => {
           const { task } = this.#taskChangeSource(taskId);
-          const dependents = this.#taskDependents(task);
-          const { progress } = this.#goalTurnFacts([task.goalId], true).get(
-            task.goalId,
-          )!;
+          const { confirm, revision, progress, dependents } =
+            this.#withdrawalConfirmation(task);
           return freeze({
             id: task.id,
             ref: task.ref,
-            confirm: `withdraw-task ${task.ref} ${task.retries}`,
+            confirm,
+            revision,
             dependents,
-            goalWouldComplete:
-              dependents.length === 0 &&
-              goalTasksComplete({
-                ...progress,
-                retired: (progress.retired ?? 0) + 1,
-              }),
+            goalOutcome: goalWithdrawalOutcome(progress, dependents.length > 0),
           });
         })
         .deferred(),
@@ -2866,17 +2870,18 @@ export class OrchestratorStore {
 
   withdrawTask(
     taskId: string,
-    input: { confirm: string },
+    input: { confirm: string; revision: string },
     channel: SettingsOrigin,
   ) {
     if (channel !== "operator-ui")
       throw new OrchestratorStoreError("task-change-channel");
-    const { confirm } = fields(input, ["confirm"]);
+    const { confirm, revision } = fields(input, ["confirm", "revision"]);
     const receipt = this.#write((at) => {
       const { task } = this.#taskChangeSource(taskId);
-      if (confirm !== `withdraw-task ${task.ref} ${task.retries}`)
+      const current = this.#withdrawalConfirmation(task);
+      if (confirm !== current.confirm || revision !== current.revision)
         throw new OrchestratorStoreError("confirmation-mismatch");
-      if (this.#taskDependents(task).length)
+      if (current.dependents.length)
         throw new OrchestratorStoreError("task-has-dependents");
       this.#setTaskStatus(task.id, "cancelled", "withdrawn", at);
       this.#run("INSERT INTO task_withdrawals VALUES (?, ?)", task.id, at);
@@ -2890,6 +2895,23 @@ export class OrchestratorStore {
       });
     });
     return receipt;
+  }
+
+  #withdrawalConfirmation(task: TaskRow) {
+    const dependents = this.#taskDependents(task);
+    const { progress } = this.#goalTurnFacts([task.goalId], true).get(
+      task.goalId,
+    )!;
+    return {
+      confirm: `withdraw-task ${task.ref} ${task.retries}`,
+      revision: contentDigest({
+        task: this.#taskChangeRevision(task),
+        progress,
+        hasDependents: dependents.length > 0,
+      }),
+      progress,
+      dependents,
+    };
   }
 
   #taskChangeRevision(task: TaskRow) {
@@ -2924,7 +2946,12 @@ export class OrchestratorStore {
         input.addedPaths,
         0,
         64 - old.paths.length,
-        scopePath,
+        (value) => {
+          const path = scopePath(value);
+          if (path.includes(":") || path.trim() !== path)
+            throw new ContractError();
+          return path;
+        },
       );
     } catch {
       throw new OrchestratorStoreError("scope-grant-invalid");
@@ -2971,6 +2998,7 @@ export class OrchestratorStore {
     input: SupersedeTaskInput,
   ) {
     const { content, scopeDelta } = this.#supersedeContent(task, goal, input);
+    this.#assertSupersedeConstraints(task, goal, content);
     this.assertToolchainProfile(content.profile);
     const digest = contentDigest(content);
     const confirm = `supersede-task ${task.ref} ${digest.slice(0, 12)}`;
@@ -2991,6 +3019,25 @@ export class OrchestratorStore {
       digest,
       scopeDelta,
     });
+  }
+
+  #assertSupersedeConstraints(
+    task: TaskRow,
+    goal: GoalContent,
+    content: TaskContent,
+  ) {
+    const count = this.#taskCount(task.goalId) - 1;
+    if (
+      taskLimitReasons(goal, content, count).length ||
+      !this.#hasDependencies(content) ||
+      this.#db
+        .query(
+          `${taskAncestorsSql} SELECT 1 FROM ancestors WHERE depth = ${maxSupersessionDepth}`,
+        )
+        .get(task.id)
+    )
+      throw new OrchestratorStoreError("task-constraints");
+    return count;
   }
 
   #supersedeEvent(
@@ -3073,18 +3120,8 @@ export class OrchestratorStore {
       const { task, goal } = this.#taskChangeSource(preview.id);
       if (this.#taskChangeRevision(task) !== revision)
         throw new OrchestratorStoreError("confirmation-mismatch");
-      const count = this.#taskCount(task.goalId) - 1;
       const { content, scopeDelta, digest } = preview;
-      if (
-        taskLimitReasons(goal, content, count).length ||
-        !this.#hasDependencies(content) ||
-        this.#db
-          .query(
-            `${taskAncestorsSql} SELECT 1 FROM ancestors WHERE depth = ${maxSupersessionDepth}`,
-          )
-          .get(task.id)
-      )
-        throw new OrchestratorStoreError("task-constraints");
+      const count = this.#assertSupersedeConstraints(task, goal, content);
       const operator = { kind: "operator", channel } as const;
       const scope = fitsScope(goal, content, count);
       const { gate, loosening, ...policy } = this.#taskPolicy(
@@ -4215,21 +4252,18 @@ export class OrchestratorStore {
           integration.humanReviewPaths?.length
         )
           return;
-        const setting = {
-          policy: "human",
-          source: "invariant",
-          ...(integrationScopeException(
-            content,
-            this.#activeGoal(task.goalId),
-          ) && {
-            invariant: "scope-exception",
-          }),
-        };
+        // Keep the protected-path acknowledgement for the integration gate.
         this.#run(
           "UPDATE host_check_runs SET integration_proposal_id = ? WHERE proposal_id = ?",
           integration.id,
           id,
         );
+        if (integrationScopeException(content, this.#activeGoal(task.goalId)))
+          return;
+        const setting = {
+          policy: "human",
+          source: "invariant",
+        };
         const approvalId = randomUUID();
         this.#run(
           "UPDATE proposals SET status = 'approved', decided_at = ? WHERE id = ?",
@@ -6993,12 +7027,12 @@ ${result.tail}`,
     const evidence = proposal && this.#integrationDiffSize(proposal.id);
     const invariant =
       proposal &&
-      ((integrationScopeException(proposal.content, goal)
-        ? "scope-exception"
-        : undefined) ??
-        integrationInvariant(proposal) ??
+      (integrationInvariant(proposal) ??
         (!evidence && proposal.status === "pending"
           ? "integration-symlink-evidence"
+          : undefined) ??
+        (integrationScopeException(proposal.content, goal)
+          ? "scope-exception"
           : undefined));
     return this.#resolveGate(
       "integration",

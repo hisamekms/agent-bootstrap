@@ -1561,9 +1561,11 @@ export async function integrateApprovedProposal(
   let isPreGitFailure: (() => Promise<boolean>) | undefined;
   let outcome: "completed" | "denied" | "uncertain";
   let code = "integration-evidence";
+  let approvalAuthorized = false;
   try {
     const { proposal, task, approvalId, answerer, humanReviewPaths } =
       store.approvedIntegration(proposalId);
+    approvalAuthorized = true;
     const content = proposal.content;
     const { branch, base, candidate, digest, changedPaths } = content;
     if (!verified && answerer.kind !== "human")
@@ -1760,6 +1762,12 @@ export async function integrateApprovedProposal(
         "goal-pr-open",
         "integration-uncertain",
       ].includes(error.code)
+    )
+      throw error;
+    if (
+      !approvalAuthorized &&
+      error instanceof OrchestratorStoreError &&
+      error.code === "approval-forbidden"
     )
       throw error;
     if (!isPreGitFailure) {
