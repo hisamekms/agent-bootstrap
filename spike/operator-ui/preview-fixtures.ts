@@ -3,11 +3,18 @@ import {
   resolveDelegation,
   validateDelegationRules,
 } from "../../src/local-orchestrator/delegation.ts";
-import { contentDigest } from "../../src/local-orchestrator/model.ts";
+import {
+  allowsPath,
+  contentDigest,
+  validateTaskContent,
+} from "../../src/local-orchestrator/model.ts";
 import { hostCheckExposure } from "../../src/local-orchestrator/host-checks.ts";
+import { supersedePathNeedsCaution } from "../../src/local-orchestrator/human-review-paths.ts";
 import { parsePanelAnswer } from "../../src/local-orchestrator/proposal-answer.ts";
 import { credentialMaskMarker } from "../../src/local-orchestrator/proposal-screening.ts";
 import {
+  goalTasksComplete,
+  goalWithdrawalOutcome,
   MAX_TASK_RETRIES,
   MAX_TASK_RETRY_OVERRIDES,
 } from "../../src/local-orchestrator/store.ts";
@@ -69,7 +76,9 @@ const estimate = (remainingMs: number | null) =>
   ({ remainingMs, basis: "current-plan" }) as const;
 
 function progress(tasks: TaskSummary[]): GoalSummary["progress"] {
+  const retired = tasks.filter((task) => task.retired).length;
   return {
+    ...(retired && { retired }),
     total: tasks.length,
     done: tasks.filter(({ stage }) => stage === "done").length,
     failed: tasks.filter(({ stage }) => stage === "failed").length,
@@ -150,6 +159,15 @@ function goal(
   };
 }
 
+function taskChangeFlags(status: TaskDetail["status"], parent: GoalDetail) {
+  const allowed =
+    parent.status === "active" &&
+    parent.prState !== "open" &&
+    parent.prState !== "merged" &&
+    (status === "failed" || status === "registered");
+  return { canWithdraw: allowed, canSupersede: allowed };
+}
+
 function task(
   parent: GoalDetail,
   number: number,
@@ -170,6 +188,7 @@ function task(
     slow: null,
     retries: 0,
     canRetry: status === "failed" && parent.status !== "cancelled",
+    ...taskChangeFlags(status, parent),
     attempt: { current: stage === "registered" ? 0 : 1, max: 3 },
     elapsedMs: stage === "registered" ? 0 : 160_000,
     estimate: estimate(
@@ -213,6 +232,8 @@ function summary(details: TaskDetail): TaskSummary {
     failureStage,
     failure,
     waitingFor,
+    retired,
+    supersedes,
     slow,
   } = details;
   return {
@@ -222,6 +243,8 @@ function summary(details: TaskDetail): TaskSummary {
     status,
     stage,
     slow,
+    ...(retired && { retired }),
+    ...(supersedes && { supersedes }),
     ...(verification && { verification }),
     ...(waitingFor && { waitingFor }),
     ...(failure && { failureStage: failureStage ?? failure.stage }),
@@ -954,6 +977,8 @@ export function createPreviewMethods(
     ...blockedTasks,
   );
   const problem: Problem = {
+    canWithdraw: false,
+    canSupersede: false,
     kind: "path-violation",
     code: "path-violation",
     canRetry: true,
@@ -969,6 +994,8 @@ export function createPreviewMethods(
     at: minutesAgo(1),
   };
   const exportProblem: Problem = {
+    canWithdraw: false,
+    canSupersede: false,
     kind: "task-failed",
     code: "verification-failed",
     canRetry: false,
@@ -983,6 +1010,8 @@ export function createPreviewMethods(
     at: minutesAgo(8),
   };
   const reviewProblem = {
+    canWithdraw: false,
+    canSupersede: false,
     kind: "task-failed",
     code: "review-concern",
     canRetry: true,
@@ -1296,14 +1325,16 @@ export function createPreviewMethods(
       if (
         entry.status === "active" &&
         entry.publish.state === "pending" &&
-        entry.progress.total > 0 &&
-        entry.progress.total === entry.progress.done &&
+        goalTasksComplete(entry.progress) &&
         entry.head
       )
         entry.publishPreview = { expectedHead: entry.head };
       entry.estimate = estimate(
         entry.status === "active" && entry.progress.total
-          ? (entry.progress.total - entry.progress.done) * 180_000
+          ? (entry.progress.total -
+              entry.progress.done -
+              (entry.progress.retired ?? 0)) *
+              180_000
           : null,
       );
       const count = decisions.filter(
@@ -1504,24 +1535,170 @@ export function createPreviewMethods(
       : {};
   }
 
+  function taskChangeSource(id: string) {
+    const entry = find(tasks, id);
+    const parent = find(goals, entry.goalId);
+    if (parent.status !== "active") throw new PreviewError("goal-inactive");
+    if (parent.prState === "open" || parent.prState === "merged")
+      throw new PreviewError("goal-pr-open");
+    if (!taskChangeFlags(entry.status, parent).canWithdraw)
+      throw new PreviewError("invalid-transition");
+    return { entry, parent };
+  }
+
+  const previewWithdrawal: PreviewMethods["task.withdrawPreview"] = ({
+    id,
+  }) => {
+    const { entry, parent } = taskChangeSource(id);
+    return {
+      id: entry.id,
+      ref: entry.ref,
+      confirm: `withdraw-task ${entry.ref} ${entry.retries}`,
+      dependents: [],
+      goalOutcome: goalWithdrawalOutcome(parent.progress, false),
+      revision: contentDigest({
+        id: entry.id,
+        status: entry.status,
+        retries: entry.retries,
+        progress: parent.progress,
+      }),
+    };
+  };
+
+  const previewSupersession: PreviewMethods["task.supersedePreview"] = ({
+    id,
+    addedPaths,
+    description,
+    acceptance,
+  }) => {
+    const { entry, parent } = taskChangeSource(id);
+    if (addedPaths.some((path) => path.endsWith("/")))
+      throw new PreviewError("scope-grant-directory");
+    const paths = [...entry.paths, ...addedPaths];
+    const goalPaths = parent.scope.paths;
+    const outsideGoalScope = paths.filter(
+      (path) =>
+        !allowsPath(
+          goalPaths.map((scope) => scope.replace(/\*\*$/, "")),
+          path,
+        ),
+    );
+    if (
+      outsideGoalScope.length > 8 ||
+      new Set(paths).size !== paths.length ||
+      addedPaths.some(
+        (path) =>
+          path.includes(":") ||
+          path.includes("\r") ||
+          path.trim() !== path ||
+          path.toLowerCase().split("/").includes(".git"),
+      )
+    )
+      throw new PreviewError("scope-grant-invalid");
+    const original = {
+      description: entry.description,
+      acceptance: entry.acceptance,
+      paths: entry.paths,
+    };
+    const next = {
+      description: description ?? entry.description,
+      acceptance: acceptance ?? entry.acceptance,
+      paths,
+    };
+    if (contentDigest(next) === contentDigest(original))
+      throw new PreviewError("task-supersede-unchanged");
+    let validated;
+    try {
+      validated = validateTaskContent({
+        ...next,
+        title: entry.title,
+        actor: entry.actor,
+        goalId: parent.id,
+        profile: "bun",
+        budgets: entry.budgets,
+        dependsOn: [],
+        supersedes: entry.id,
+      });
+    } catch {
+      throw new PreviewError("task-constraints");
+    }
+    const content = { ...validated, supersedes: entry.id };
+    const digest = contentDigest(content);
+    return {
+      id: entry.id,
+      ref: entry.ref,
+      content,
+      digest,
+      original,
+      goalPaths,
+      confirm: `supersede-task ${entry.ref} ${digest.slice(0, 12)}`,
+      scopeDelta: { addedPaths, outsideGoalScope },
+      addedFiles: addedPaths.map((path) => ({
+        path,
+        humanReview: path === "package.json",
+        caution: supersedePathNeedsCaution(path),
+      })),
+      revision: contentDigest({
+        id: entry.id,
+        status: entry.status,
+        retries: entry.retries,
+      }),
+    };
+  };
+
+  function retireTask(
+    entry: TaskDetail,
+    retired: NonNullable<TaskDetail["retired"]>,
+  ) {
+    entry.status = entry.stage = "cancelled";
+    entry.retired = retired;
+    entry.canRetry = entry.canWithdraw = entry.canSupersede = false;
+    delete entry.failure;
+    delete entry.retryBeyondLimit;
+    const resolved = rows.filter(
+      (row) => row.kind === "task-failed" && row.subject.taskId === entry.id,
+    );
+    for (const row of resolved) closeRow(row);
+    changed(resolved.map(({ id }) => id));
+  }
+
   function problems(includeResolved = false) {
     const open = failed.status === "failed" && main.status !== "cancelled";
     const reviewOpen =
       reviewStoppedTask.status === "failed" &&
       reviewStopped.status !== "cancelled";
     return [
-      ...(open || includeResolved ? [{ ...problem, canRetry: open }] : []),
+      ...(open || includeResolved
+        ? [
+            {
+              ...problem,
+              canRetry: open,
+              ...taskChangeFlags(open ? failed.status : "cancelled", main),
+              resolved: !open,
+            },
+          ]
+        : []),
       ...(earlierFailure.status === "failed" || includeResolved
         ? [
             {
               ...exportProblem,
               expectedRetries: earlierFailure.retries,
               ...retryOffer(earlierFailure, find(goals, earlierFailure.goalId)),
+              ...taskChangeFlags(
+                earlierFailure.status === "failed" ? "failed" : "cancelled",
+                find(goals, earlierFailure.goalId),
+              ),
             },
           ]
         : []),
       ...(reviewOpen
-        ? [{ ...reviewProblem, reviewFindings }]
+        ? [
+            {
+              ...reviewProblem,
+              ...taskChangeFlags(reviewStoppedTask.status, reviewStopped),
+              reviewFindings,
+            },
+          ]
         : includeResolved
           ? [{ ...reviewProblem, canRetry: false }]
           : []),
@@ -1890,6 +2067,51 @@ export function createPreviewMethods(
         retries: entry.retries,
       };
     },
+    "task.withdrawPreview": previewWithdrawal,
+    "task.withdraw": ({ id, confirm, revision }) => {
+      const preview = previewWithdrawal({ id });
+      if (confirm !== preview.confirm || revision !== preview.revision)
+        throw new PreviewError("confirmation-mismatch");
+      const entry = find(tasks, preview.id);
+      retireTask(entry, { kind: "withdrawn" });
+      return { id: entry.id, ref: entry.ref, status: "cancelled" };
+    },
+    "task.supersedePreview": previewSupersession,
+    "task.supersede": ({ confirm, revision, ...params }) => {
+      const preview = previewSupersession(params);
+      if (confirm !== preview.confirm || revision !== preview.revision)
+        throw new PreviewError("confirmation-mismatch");
+      const { entry, parent } = taskChangeSource(preview.id);
+      const sequence =
+        Math.max(
+          ...tasks
+            .filter(({ goalId }) => goalId === parent.id)
+            .map(({ ref }) => Number(ref.split("-").at(-1))),
+        ) + 1;
+      const replacement = task(parent, sequence, entry.title, "registered");
+      Object.assign(replacement, {
+        paths: preview.content.paths,
+        description: preview.content.description,
+        acceptance: preview.content.acceptance,
+        supersedes: { id: entry.id, ref: entry.ref },
+      });
+      tasks.push(replacement);
+      const { id: replacementTaskId, ref: replacementRef } = replacement;
+      retireTask(entry, {
+        kind: "superseded",
+        replacement: { id: replacementTaskId, ref: replacementRef },
+      });
+      return {
+        id: entry.id,
+        ref: entry.ref,
+        status: "cancelled",
+        replacementTaskId,
+        replacementRef,
+        proposalId: `proposal-${replacementTaskId}`,
+        digest: preview.digest,
+        scopeDelta: preview.scopeDelta,
+      };
+    },
     "goal.discard": ({ id, confirm, expectedHead, expectedClosedPrNumber }) => {
       const entry = find(goals, id);
       if (
@@ -2125,6 +2347,7 @@ export function createPreviewMethods(
     "task.get": ({ id }) => {
       const entry = find(tasks, id);
       const parent = find(goals, entry.goalId);
+      Object.assign(entry, taskChangeFlags(entry.status, parent));
       entry.canRetry =
         entry.status === "failed" &&
         entry.retries < MAX_TASK_RETRIES &&

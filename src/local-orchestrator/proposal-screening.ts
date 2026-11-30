@@ -22,6 +22,17 @@ export type ProposalScreenedField = (typeof proposalScreenedFields)[number];
 
 export const withheldField = { withheld: true } as const;
 
+export function strictSources(value: unknown): string[] {
+  if (value == null) return [];
+  if (typeof value === "string") return [value];
+  if (typeof value === "object")
+    return [
+      JSON.stringify(value),
+      ...Object.values(value).flatMap(strictSources),
+    ];
+  return [JSON.stringify(value)];
+}
+
 export function isWithheld(value: unknown): value is typeof withheldField {
   return (
     !!value &&

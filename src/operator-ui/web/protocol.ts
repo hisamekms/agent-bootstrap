@@ -24,6 +24,7 @@ import type {
 import type {
   readOperatorGoal,
   readOperatorGoalList,
+  TaskSupersedePreview,
 } from "../../local-orchestrator/operator-api.ts";
 import type { OrchestratorStore } from "../../local-orchestrator/store.ts";
 import type { WorkplaceEnvironment } from "../../local-orchestrator/workplace-environment.ts";
@@ -118,7 +119,7 @@ export const invariantLabels: Record<PolicyInvariant, string> = {
   "integration-review":
     "統合を AI に任せるにはレビューに合格している必要があります。",
   "concierge-proposal": "Concierge の提案は人が判断します。",
-  "scope-exception": "Goal の範囲を外れる Task の登録は人が判断します。",
+  "scope-exception": "Goal の範囲外に関わる変更は人が判断します。",
   "policy-loosening": "モデルからの委任拡大は人の承認が必要です。",
   "operator-commands":
     "Goal の破棄とブランチのエクスポートはオペレーターが行います。",
@@ -234,6 +235,10 @@ export function ruleChangeCanWiden(
   });
 }
 
+type SupersedeParams = { id: string } & Parameters<
+  OrchestratorStore["previewSupersedeTask"]
+>[1];
+
 export interface Methods extends GoalPublishMethods {
   status: { params: Record<string, never>; result: Status };
   "policy.get": { params: Record<string, never>; result: PolicySettings };
@@ -300,6 +305,22 @@ export interface Methods extends GoalPublishMethods {
       | { beyondLimit?: never; confirm?: never }
     );
     result: Awaited<ReturnType<OrchestratorStore["retryTask"]>>;
+  };
+  "task.withdrawPreview": {
+    params: { id: string };
+    result: ReturnType<OrchestratorStore["previewWithdrawTask"]>;
+  };
+  "task.withdraw": {
+    params: { id: string; confirm: string; revision: string };
+    result: ReturnType<OrchestratorStore["withdrawTask"]>;
+  };
+  "task.supersedePreview": {
+    params: SupersedeParams;
+    result: TaskSupersedePreview;
+  };
+  "task.supersede": {
+    params: SupersedeParams & { confirm: string; revision: string };
+    result: Awaited<ReturnType<OrchestratorStore["supersedeTask"]>>;
   };
   "goal.retryDecomposition": {
     params: { id: string };
@@ -474,6 +495,339 @@ export function validRetryOffers(method: keyof Methods, value: unknown) {
               problem.expectedRetries,
             ),
         )
+      );
+    default:
+      return true;
+  }
+}
+
+const taskStatuses = [
+  "registered",
+  "running",
+  "awaiting-host-check",
+  "awaiting-integration",
+  "succeeded",
+  "failed",
+  "cancelled",
+];
+
+function taskRef(value: unknown): value is string {
+  return token(value, /^G[1-9][0-9]*-[1-9][0-9]*$/);
+}
+
+function taskId(value: unknown): value is string {
+  return token(value, /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/);
+}
+
+function taskPointer(value: unknown) {
+  return (
+    record(value) &&
+    keys(value, ["id", "ref"]) &&
+    taskId(value.id) &&
+    taskRef(value.ref)
+  );
+}
+
+function validTaskRetirement(value: unknown) {
+  if (!record(value)) return false;
+  const { retired, supersedes } = value;
+  return (
+    (!Object.hasOwn(value, "supersedes") || taskPointer(supersedes)) &&
+    (!Object.hasOwn(value, "retired") ||
+      (value.status === "cancelled" &&
+        record(retired) &&
+        (retired.kind === "withdrawn"
+          ? keys(retired, ["kind"])
+          : retired.kind === "superseded" &&
+            keys(retired, ["kind", "replacement"]) &&
+            taskPointer(retired.replacement))))
+  );
+}
+
+function taskChangeFlags(value: Record<string, unknown>, eligible: boolean) {
+  return (
+    typeof value.canWithdraw === "boolean" &&
+    typeof value.canSupersede === "boolean" &&
+    (eligible || (!value.canWithdraw && !value.canSupersede))
+  );
+}
+
+function retirementProgress(goal: unknown) {
+  if (!record(goal)) return false;
+  const { progress } = goal;
+  if (!record(progress) || !Object.hasOwn(progress, "retired")) return true;
+  return (
+    count(progress.retired, 1) &&
+    typeof progress.cancelled === "number" &&
+    count(progress.retired, 1, progress.cancelled)
+  );
+}
+
+function scopeDelta(
+  value: unknown,
+): value is Methods["task.supersede"]["result"]["scopeDelta"] {
+  return (
+    record(value) &&
+    keys(value, ["addedPaths", "outsideGoalScope"]) &&
+    textList(value.addedPaths, 64, 0, taskScopePath) &&
+    textList(value.outsideGoalScope, 8, 0, taskScopePath)
+  );
+}
+
+function taskText(value: unknown): value is string {
+  return (
+    typeof value === "string" && value.length <= 20_000 && !value.includes("\0")
+  );
+}
+
+function taskTitle(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    count(value.length, 1, 200) &&
+    !/\p{Cc}/u.test(value)
+  );
+}
+
+function taskScopePath(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    count(value.length, 1, 4096) &&
+    !/[\p{Cc}\p{Cs}]/u.test(value)
+  );
+}
+
+function validBudgets(value: unknown) {
+  return (
+    record(value) &&
+    keys(value, ["maxExecutionMs", "maxRetries", "maxTokens"]) &&
+    count(value.maxExecutionMs, 1, 3_600_000) &&
+    count(value.maxRetries, 0, 10) &&
+    count(value.maxTokens, 1, 10_000_000)
+  );
+}
+
+function validTaskEnvironment(value: unknown) {
+  return (
+    record(value) &&
+    keys(value, ["update"]) &&
+    record(value.update) &&
+    keys(value.update, ["adapter", "packages", "allowMajor"]) &&
+    value.update.adapter === "bun" &&
+    typeof value.update.allowMajor === "boolean" &&
+    (value.update.packages === "all"
+      ? !value.update.allowMajor
+      : textList(value.update.packages, 256, 1))
+  );
+}
+
+function replacementContent(value: unknown, sourceId: string) {
+  if (!record(value)) return false;
+  return (
+    keys(value, [
+      "goalId",
+      "title",
+      "description",
+      "acceptance",
+      "actor",
+      "category",
+      "profile",
+      "paths",
+      "dependsOn",
+      "supersedes",
+      "environment",
+      "budgets",
+      "policies",
+    ]) &&
+    taskId(value.goalId) &&
+    taskTitle(value.title) &&
+    taskText(value.description) &&
+    textList(value.acceptance, 32, 1, taskText) &&
+    choice(value.actor, ["Executor", "Researcher"]) &&
+    choice(value.profile, ROLE_PROFILES.Worker) &&
+    (!Object.hasOwn(value, "category") ||
+      choice(value.category, [
+        "bugfix",
+        "docs",
+        "test",
+        "refactor",
+        "feature",
+        "chore",
+      ])) &&
+    textList(value.paths, 64, 0, taskScopePath) &&
+    textList(value.dependsOn, 1000, 0, taskId) &&
+    value.supersedes === sourceId &&
+    validBudgets(value.budgets) &&
+    (!Object.hasOwn(value, "environment") ||
+      validTaskEnvironment(value.environment)) &&
+    (!Object.hasOwn(value, "policies") ||
+      (record(value.policies) &&
+        keys(value.policies, [
+          "goal-registration",
+          "task-registration",
+          "integration",
+        ]) &&
+        Object.values(value.policies).every((policy) =>
+          choice(policy, ["human", "agent"]),
+        )))
+  );
+}
+
+export function validTaskChanges(method: keyof Methods, value: unknown) {
+  switch (method) {
+    case "task.get":
+      return (
+        record(value) &&
+        validTaskRetirement(value) &&
+        taskChangeFlags(
+          value,
+          value.status === "failed" || value.status === "registered",
+        )
+      );
+    case "task.list":
+      return Array.isArray(value) && value.every(validTaskRetirement);
+    case "goal.get":
+      return (
+        record(value) &&
+        retirementProgress(value) &&
+        Array.isArray(value.tasks) &&
+        value.tasks.every(validTaskRetirement)
+      );
+    case "goal.list":
+      return Array.isArray(value) && value.every(retirementProgress);
+    case "problem.list":
+      return (
+        Array.isArray(value) &&
+        value.every(
+          (problem: unknown) =>
+            record(problem) &&
+            (problem.kind === "task-failed" || problem.kind === "path-violation"
+              ? taskChangeFlags(
+                  problem,
+                  !problem.resolved && taskId(problem.taskId),
+                )
+              : !Object.hasOwn(problem, "canWithdraw") &&
+                !Object.hasOwn(problem, "canSupersede")),
+        )
+      );
+    case "task.withdrawPreview":
+      return (
+        record(value) &&
+        keys(value, [
+          "id",
+          "ref",
+          "confirm",
+          "dependents",
+          "goalOutcome",
+          "revision",
+        ]) &&
+        taskId(value.id) &&
+        taskRef(value.ref) &&
+        token(
+          value.confirm,
+          /^withdraw-task G[1-9][0-9]*-[1-9][0-9]* [0-9]+$/,
+        ) &&
+        (value.confirm as string).startsWith(`withdraw-task ${value.ref} `) &&
+        token(value.revision, digestPattern) &&
+        choice(value.goalOutcome, [
+          "complete",
+          "others-remain",
+          "no-success",
+        ]) &&
+        Array.isArray(value.dependents) &&
+        (value.goalOutcome === "others-remain" ||
+          value.dependents.length === 0) &&
+        value.dependents.every(
+          (item: unknown) =>
+            record(item) &&
+            keys(item, ["id", "ref", "title", "status"]) &&
+            taskId(item.id) &&
+            taskTitle(item.title) &&
+            (item.ref === null
+              ? item.status === "pending"
+              : taskRef(item.ref) && choice(item.status, taskStatuses)),
+        )
+      );
+    case "task.withdraw":
+      return (
+        record(value) &&
+        keys(value, ["id", "ref", "status"]) &&
+        taskId(value.id) &&
+        taskRef(value.ref) &&
+        value.status === "cancelled"
+      );
+    case "task.supersedePreview": {
+      if (
+        !record(value) ||
+        !taskId(value.id) ||
+        !taskRef(value.ref) ||
+        !scopeDelta(value.scopeDelta) ||
+        !token(value.digest, digestPattern) ||
+        !plainText(value.revision) ||
+        !count(value.revision.length, 1, 200)
+      )
+        return false;
+      const {
+        scopeDelta: { addedPaths },
+        digest,
+        original,
+        content,
+        addedFiles,
+      } = value;
+      return (
+        keys(value, [
+          "id",
+          "ref",
+          "digest",
+          "confirm",
+          "revision",
+          "content",
+          "scopeDelta",
+          "original",
+          "goalPaths",
+          "addedFiles",
+        ]) &&
+        value.confirm ===
+          `supersede-task ${value.ref} ${(digest as string).slice(0, 12)}` &&
+        replacementContent(content, value.id) &&
+        record(original) &&
+        keys(original, ["description", "acceptance", "paths"]) &&
+        taskText(original.description) &&
+        textList(original.acceptance, 32, 1, taskText) &&
+        textList(original.paths, 64, 0, taskScopePath) &&
+        textList(value.goalPaths, 64, 1, taskScopePath) &&
+        Array.isArray(addedFiles) &&
+        addedFiles.length === addedPaths.length &&
+        addedFiles.every(
+          (file: unknown, index) =>
+            record(file) &&
+            keys(file, ["path", "humanReview", "caution"]) &&
+            file.path === addedPaths[index] &&
+            typeof file.humanReview === "boolean" &&
+            typeof file.caution === "boolean",
+        )
+      );
+    }
+    case "task.supersede":
+      return (
+        record(value) &&
+        keys(value, [
+          "id",
+          "ref",
+          "status",
+          "replacementTaskId",
+          "replacementRef",
+          "proposalId",
+          "digest",
+          "scopeDelta",
+        ]) &&
+        taskId(value.id) &&
+        taskRef(value.ref) &&
+        value.status === "cancelled" &&
+        taskId(value.replacementTaskId) &&
+        taskRef(value.replacementRef) &&
+        taskId(value.proposalId) &&
+        token(value.digest, digestPattern) &&
+        scopeDelta(value.scopeDelta)
       );
     default:
       return true;
@@ -749,15 +1103,7 @@ export function isProposal(value: unknown): value is Proposal {
   )
     return false;
   if (value.kind === "host-check") return isHostCheckEvidence(value);
-  if (
-    !record(budgets) ||
-    !keys(budgets, ["maxExecutionMs", "maxRetries", "maxTokens"]) ||
-    !count(budgets.maxExecutionMs, 1, 3_600_000) ||
-    !count(budgets.maxRetries, 0, 10) ||
-    !count(budgets.maxTokens, 1, 10_000_000) ||
-    !record(modelText)
-  )
-    return false;
+  if (!validBudgets(budgets) || !record(modelText)) return false;
   if (Object.hasOwn(value, "maskedFields")) {
     const { maskedFields } = value;
     if (

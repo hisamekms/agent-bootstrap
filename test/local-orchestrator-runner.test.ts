@@ -1040,6 +1040,28 @@ test("Planner retries a contract violation and validates the entire batch before
   });
 });
 
+test("Planner rejects a forged supersedes field before submitting any Task", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  const goalId = registerGoal(store);
+  const work = runner(store, {
+    runPlanner: async (_, id) =>
+      response(id, { tasks: [task, { ...task, supersedes: "existing-task" }] }),
+  });
+  const id = await work.requestPlanner({
+    ...goalRequest,
+    mode: "replanning",
+    goalId,
+  });
+  await work.drain();
+  assert.deepEqual(store.listTasks(goalId), []);
+  assert.equal(store.listProposals().length, 1);
+  assert.partialDeepStrictEqual(store.getExecution(id), {
+    status: "failed",
+    result: { code: "contract-violation" },
+  });
+});
+
 test("Planner retries a failed actor invocation and succeeds", async () => {
   using state = orchestratorFixture("local-runner-");
   const { store } = state;

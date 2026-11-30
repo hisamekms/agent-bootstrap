@@ -905,7 +905,8 @@ pre,
   margin-block: 6px;
 }
 .rule-form :is(input:not([type="checkbox"]), textarea, select),
-.retry-note textarea {
+.retry-note textarea,
+.task-change-confirm :is(textarea, input) {
   display: block;
   max-width: 100%;
   padding: 4px;
@@ -921,7 +922,8 @@ pre,
   gap: 4px;
   min-inline-size: 0;
 }
-.retry-note textarea {
+.retry-note textarea,
+.task-change-form textarea {
   resize: vertical;
 }
 .retry-note .review-note-prefilled {
@@ -2053,4 +2055,25 @@ pre,
 .pr-method-option:hover,
 .pr-method-option:focus-visible {
   background: var(--hover);
+}
+
+.task-change-confirm {
+  gap: 8px;
+  padding: 12px;
+  overflow-wrap: anywhere;
+}
+.task-change-form {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.task-scope-delta .caution {
+  color: var(--caution);
+}
+.task-flow-retired {
+  cursor: default;
+}
+.task-flow-retired .goal-row-title {
+  text-align: start;
 }

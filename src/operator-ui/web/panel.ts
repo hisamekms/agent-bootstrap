@@ -2517,14 +2517,22 @@ function shortEta(estimate: GoalSummary["estimate"]) {
 }
 
 export function goalProgress(goal: GoalSummary) {
-  const { done, total, running, failed, cancelled = 0 } = goal.progress;
+  const {
+    done,
+    total,
+    running,
+    failed,
+    cancelled = 0,
+    retired = 0,
+  } = goal.progress;
   const waiting = total - done - running - failed - cancelled;
   const segments = [
     ["done", "check", done, "完了"],
     ["running", "start", running, "実行中"],
     ["waiting", "hourglass", waiting, "待機"],
     ["failed", "cross", failed, "失敗"],
-    ["cancelled", "rejected", cancelled, "キャンセル"],
+    ["cancelled", "rejected", retired, "取り下げまたは置き換え"],
+    ["cancelled", "rejected", cancelled - retired, "キャンセル"],
   ] as const;
   const bar = group("span", "goal-progress-bar");
   for (const [stage, glyph, count, name] of segments) {
@@ -2543,9 +2551,12 @@ export function goalProgress(goal: GoalSummary) {
     "span",
     "visual goal-progress",
     bar,
-    textElement("span", `${done}/${total}`),
+    textElement(
+      "span",
+      `${done}/${total}${retired ? ` 完了、${retired} 件取り下げまたは置き換え` : ""}`,
+    ),
   );
-  const label = `Task ${done} / ${total} 完了、実行中 ${running}、待機 ${waiting}、失敗 ${failed}${cancelled ? `、キャンセル ${cancelled}` : ""}`;
+  const label = `Task ${done} / ${total} 完了、実行中 ${running}、待機 ${waiting}、失敗 ${failed}${retired ? `、取り下げまたは置き換え ${retired}` : ""}${cancelled > retired ? `、キャンセル ${cancelled - retired}` : ""}`;
   summary.setAttribute("role", "img");
   summary.setAttribute("aria-label", label);
   summary.title = label;
@@ -2669,7 +2680,10 @@ function taskFlowState(
       };
     }
     case "cancelled":
-      return { role: "neutral", text: "キャンセル" };
+      return {
+        role: "neutral",
+        text: task.retired?.kind === "withdrawn" ? "取り下げ" : "キャンセル",
+      };
     case "registered": {
       const dependencies = task.waitingFor ?? [];
       if (!dependencies.length) return { role: "neutral", text: "順番待ち" };
@@ -2755,6 +2769,27 @@ function taskFlow(
           "aria-label",
           `${task.ref ? `${task.ref} ` : ""}AI の記述 ${task.title}、${text}、${slowLabel(slow)} ${duration}`,
         );
+      if (task.retired?.kind === "superseded") {
+        row.className = "link goal-row-title";
+        row.append(modelTitle("span", task.title));
+        return group(
+          "li",
+          "",
+          group(
+            "div",
+            "task-flow-row task-flow-retired",
+            textElement("span", task.ref, "ref"),
+            row,
+            group(
+              "span",
+              "actions",
+              chip("置き換え →", "neutral"),
+              taskReplacementLink(task.retired.replacement, openTask),
+            ),
+            elapsed,
+          ),
+        );
+      }
       row.append(
         textElement("span", task.ref ?? "", "ref"),
         modelTitle("span", task.title, "goal-row-title"),
@@ -3062,7 +3097,14 @@ function goalDisclosure(
 }
 
 function goalProgressHeader(goal: GoalDetail, human: PanelInboxItem[]) {
-  const { total, done, failed, running, cancelled = 0 } = goal.progress;
+  const {
+    total,
+    done,
+    failed,
+    running,
+    cancelled = 0,
+    retired = 0,
+  } = goal.progress;
   const idle = Math.max(0, total - done - failed - running - cancelled);
   const awaiting = new Set(
     human.flatMap(({ subject }) => (subject.taskId ? [subject.taskId] : [])),
@@ -3074,7 +3116,8 @@ function goalProgressHeader(goal: GoalDetail, human: PanelInboxItem[]) {
     ["attention", "判断待ち", decisions],
     ["ai", "AI 作業中", running],
     ["neutral", "待ち", idle - decisions],
-    ["cancelled", "キャンセル", cancelled],
+    ["cancelled", "取り下げまたは置き換え", retired],
+    ["cancelled", "キャンセル", cancelled - retired],
   ] as const;
   const track = group("div", "goal-detail-progress");
   track.setAttribute("role", "img");
@@ -3107,7 +3150,12 @@ function goalProgressHeader(goal: GoalDetail, human: PanelInboxItem[]) {
     group(
       "div",
       "goal-head-meta meta",
-      textElement("span", `${total} 件中 ${done} 件統合`),
+      textElement(
+        "span",
+        retired
+          ? `${done}/${total} 完了、${retired} 件取り下げまたは置き換え`
+          : `${total} 件中 ${done} 件統合`,
+      ),
       ...shortEta(goal.estimate),
       textElement(
         "span",
@@ -3869,6 +3917,7 @@ function taskDetail(
   retry: Node | undefined,
   hostCheckClear: Node | undefined,
   renderFindings: ModelNoteRenderer,
+  openTask: (id: string) => void,
 ) {
   const current = task.failure?.stage ?? task.stage;
   const showHostCheck =
@@ -3952,9 +4001,36 @@ function taskDetail(
         modelTitle("h2", task.title, "title large grow"),
         task.runningHostCheck
           ? chip("ホスト検査中", "ai")
-          : displayState(task.stage, Boolean(pending && !aiPending(pending))),
+          : task.retired
+            ? chip(
+                task.retired.kind === "withdrawn" ? "取り下げ" : "置き換え",
+                "neutral",
+              )
+            : displayState(task.stage, Boolean(pending && !aiPending(pending))),
       ),
       ...(pr ? [prLine] : []),
+      ...(task.retired
+        ? [
+            taskChangeResult(
+              task.ref,
+              task.retired.kind === "superseded"
+                ? task.retired.replacement
+                : undefined,
+              openTask,
+            ),
+          ]
+        : []),
+      ...(task.supersedes
+        ? [
+            group(
+              "p",
+              "meta",
+              taskReplacementLink(task.supersedes, openTask),
+              document.createTextNode(" の置き換え"),
+            ),
+          ]
+        : []),
+      ...(!task.failure && retry ? [retry] : []),
       stages,
       facts([
         ...(estimate ? [["残り時間", estimate] as const] : []),
@@ -4563,7 +4639,6 @@ function confirmedAction(
       void getPreview()
         .then(({ lines, phrase, titleInput, submitLabel, danger, apply }) => {
           if (cancelPendingAction.get(panel) !== cancelPending) return;
-          const input = phrase ? document.createElement("input") : undefined;
           const title = titleInput
             ? document.createElement("input")
             : undefined;
@@ -4572,11 +4647,6 @@ function confirmedAction(
             title.setAttribute("aria-label", "PR タイトル");
             title.autocomplete = "off";
             title.maxLength = commitSubjectLimit * 2;
-          }
-          if (input) {
-            input.type = "text";
-            input.setAttribute("aria-label", "確認の文言");
-            input.autocomplete = "off";
           }
           const cancel = action("キャンセル", `${key}:cancel`, () => {
             if (cancelPending()) start.focus();
@@ -4598,12 +4668,7 @@ function confirmedAction(
             danger ? "btn danger" : "btn primary",
           );
           labelGoalNextConfirmation(start, cancel, submit);
-          if (input) {
-            submit.disabled = true;
-            input.addEventListener("input", () => {
-              submit.disabled = input.value !== phrase;
-            });
-          }
+          const input = phrase ? confirmationInput(phrase, submit) : undefined;
           confirmation.className = danger ? "confirm reject" : "confirm";
           confirmation.hidden = false;
           confirmation.append(
@@ -6141,11 +6206,477 @@ function reviewRetryDraft(findings: ReviewFindings) {
   };
 }
 
+type TaskChangeReceipt =
+  Methods["task.withdraw"]["result"] | Methods["task.supersede"]["result"];
+type TaskChangeControls = {
+  accepted: (receipt: TaskChangeReceipt) => void;
+};
+
+const taskChangeErrors: Record<string, string> = {
+  "scope-grant-directory":
+    "ディレクトリは指定できません。ファイルを 1 件ずつ書いてください。",
+  "scope-grant-invalid":
+    "追加するファイルを確認してください。重複、.git、無効なパスは指定できません。Goal 範囲外は 8 件までです。",
+  "scope-grant-credential":
+    "認証情報の確認を通過しませんでした。入力を見直してください。",
+  "task-supersede-unchanged":
+    "ファイル、説明、完了条件のいずれかを変更してください。",
+  "task-has-dependents": "依存する Task が残っています。先に対応してください。",
+  "task-change-channel": "この操作は Workplace から行ってください。",
+  "confirmation-mismatch":
+    "確認の内容が変わりました。もう一度確認してください。",
+  "invalid-transition":
+    "Task の状態が変わりました。最新の内容を確認してください。",
+  "goal-pr-open": "PR が開いているか、すでに統合された Goal です。",
+  "goal-inactive": "この Goal は進行中ではありません。",
+  "session-busy": "Task の実行が終わってから操作してください。",
+  "host-check-blocked": "停止中のホスト検査に対応してから操作してください。",
+  "task-constraints":
+    "説明、完了条件、依存関係、Goal の制約を確認してください。",
+  "toolchain-profile": "この Task の実行環境は利用できません。",
+  "stale-digest": "Task の内容が変わりました。最新の内容を確認してください。",
+  "not-found": "Task が見つかりません。",
+  "invalid-params": "入力を確認してください。",
+  "workplace-stopping": "Workplace を終了しています。",
+};
+
+function taskChangeError(error: unknown) {
+  const code = error instanceof Error ? error.message : "";
+  return Object.hasOwn(taskChangeErrors, code)
+    ? taskChangeErrors[code]!
+    : "操作を完了できませんでした。";
+}
+
+function confirmationInput(phrase: string, submit: HTMLButtonElement) {
+  const input = document.createElement("input");
+  input.type = "text";
+  input.setAttribute("aria-label", "確認の文言");
+  input.autocomplete = "off";
+  submit.disabled = true;
+  input.addEventListener("input", () => {
+    submit.disabled = input.value !== phrase;
+  });
+  return input;
+}
+
+const withdrawalOutcomes: Record<
+  Methods["task.withdrawPreview"]["result"]["goalOutcome"],
+  string
+> = {
+  complete: "取り下げると Goal は完了します",
+  "others-remain": "ほかの Task が残っています",
+  "no-success":
+    "取り下げても Goal は完了しません。成功した Task がありません。Goal を計画し直すか破棄してください。",
+};
+
+function normalizeTaskText(value: string) {
+  return value.replace(/\r\n/g, "\n");
+}
+
+function taskChangeActions(
+  channel: OperatorRequest,
+  id: string,
+  canSupersede: boolean,
+  canWithdraw: boolean,
+  area: HTMLElement,
+  buttons: HTMLElement,
+  status: HTMLElement,
+  accepted: TaskChangeControls["accepted"],
+) {
+  function start(kind: "supersede" | "withdraw", label: string) {
+    const key = `task-${kind}:${id}`;
+    const trigger = action(
+      label,
+      key,
+      () => {
+        if (buttons.hidden) return;
+        area.dataset.operatorConfirming = "true";
+        status.textContent = "";
+        buttons.hidden = true;
+        let active = true;
+        let sending = false;
+        const content = group("div", "stack");
+        const cancel = action("戻る", `${key}:cancel`, () => {
+          close();
+          trigger.focus();
+        });
+        const dialog = group(
+          "div",
+          "confirm stack task-change-confirm",
+          content,
+          group("div", "actions", cancel),
+        );
+        dialog.setAttribute("role", "group");
+        dialog.setAttribute("aria-label", label);
+        area.append(dialog, status);
+        cancel.focus();
+
+        function close() {
+          active = false;
+          dialog.remove();
+          delete area.dataset.operatorConfirming;
+          buttons.hidden = false;
+        }
+
+        function confirm(
+          phrase: string,
+          submitLabel: string,
+          send: (confirm: string) => Promise<TaskChangeReceipt>,
+          onError: () => void,
+        ) {
+          const submit = action(
+            submitLabel,
+            `${key}:confirm`,
+            () => {
+              if (submit.disabled || sending || input.value !== phrase) return;
+              sending = true;
+              submit.disabled = cancel.disabled = input.disabled = true;
+              status.textContent = "";
+              void send(input.value)
+                .then((receipt) => {
+                  close();
+                  buttons.hidden = true;
+                  accepted(receipt);
+                })
+                .catch((error: unknown) => {
+                  sending = false;
+                  cancel.disabled = input.disabled = false;
+                  submit.disabled = input.value !== phrase;
+                  status.textContent = taskChangeError(error);
+                  onError();
+                });
+            },
+            "btn primary",
+          );
+          const input = confirmationInput(phrase, submit);
+          input.dataset.focusKey = `${key}:phrase`;
+          return {
+            input,
+            node: group(
+              "div",
+              "stack",
+              textElement("code", phrase),
+              input,
+              submit,
+            ),
+          };
+        }
+
+        if (kind === "withdraw") {
+          void channel
+            .request("task.withdrawPreview", { id })
+            .then((preview) => {
+              if (!active) return;
+              const { dependents, goalOutcome } = preview;
+              if (dependents.length) {
+                content.append(
+                  textElement("p", taskChangeErrors["task-has-dependents"]!),
+                  group(
+                    "ul",
+                    "stack",
+                    ...dependents.map(({ ref, title, status }) =>
+                      group(
+                        "li",
+                        "",
+                        document.createTextNode(`${ref ?? "未登録"} `),
+                        modelTitle("span", escapeTerminalControls(title)),
+                        textElement(
+                          "span",
+                          `（${status === "pending" ? "承認待ち" : status === "succeeded" ? "完了" : labels[status]}）`,
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              }
+              content.append(textElement("p", withdrawalOutcomes[goalOutcome]));
+              if (!dependents.length) {
+                const final = confirm(
+                  preview.confirm,
+                  "取り下げを確定",
+                  (phrase) =>
+                    channel.request("task.withdraw", {
+                      id,
+                      confirm: phrase,
+                      revision: preview.revision,
+                    }),
+                  () => cancel.focus(),
+                );
+                content.append(final.node);
+                final.input.focus();
+              }
+            })
+            .catch((error: unknown) => {
+              if (active) status.textContent = taskChangeError(error);
+            });
+          return;
+        }
+
+        void channel
+          .request("task.get", { id })
+          .then((task) => {
+            if (!active) return;
+            const final = group("div", "stack");
+            const oldPaths = group(
+              "ul",
+              "stack",
+              ...task.paths.map((path) =>
+                group(
+                  "li",
+                  "",
+                  textElement("code", escapeTerminalControls(path)),
+                ),
+              ),
+            );
+            const description = document.createElement("textarea");
+            const addedFiles = document.createElement("textarea");
+            description.value = task.description;
+            description.rows = 3;
+            description.maxLength = 20_000;
+            addedFiles.rows = 3;
+            const criteria = group("div", "stack");
+            const entries: HTMLTextAreaElement[] = [];
+            const edit = () => {
+              final.replaceChildren();
+              status.textContent = "";
+            };
+            const addCriterion = (value: string) => {
+              const input = document.createElement("textarea");
+              input.value = value;
+              input.rows = 2;
+              input.maxLength = 20_000;
+              input.addEventListener("input", edit);
+              entries.push(input);
+              criteria.append(
+                group(
+                  "label",
+                  "stack",
+                  textElement("span", `完了条件 ${entries.length}`, "meta"),
+                  input,
+                ),
+              );
+              add.disabled = entries.length === 32;
+              return input;
+            };
+            const add = action(
+              "完了条件を追加",
+              `${key}:criterion`,
+              () => {
+                edit();
+                addCriterion("").focus();
+              },
+              "link",
+            );
+            task.acceptance.forEach(addCriterion);
+            description.addEventListener("input", edit);
+            addedFiles.addEventListener("input", edit);
+            const previewButton = action(
+              "確認する",
+              `${key}:preview`,
+              () => {
+                if (previewButton.disabled || sending) return;
+                edit();
+                const acceptance = entries
+                  .map(({ value }) => normalizeTaskText(value))
+                  .filter((value) => value !== "");
+                const nextDescription = normalizeTaskText(description.value);
+                const descriptionChanged =
+                  nextDescription !== normalizeTaskText(task.description);
+                const criteriaChanged =
+                  JSON.stringify(acceptance) !==
+                  JSON.stringify(task.acceptance.map(normalizeTaskText));
+                const params = {
+                  id,
+                  addedPaths: addedFiles.value
+                    .split(/\r?\n/)
+                    .map((path) => path.trim())
+                    .filter(Boolean),
+                  ...(descriptionChanged && { description: nextDescription }),
+                  ...(criteriaChanged && { acceptance }),
+                };
+                editor.disabled = true;
+                void channel
+                  .request("task.supersedePreview", params)
+                  .then((preview) => {
+                    if (!active) return;
+                    const outside = new Set(
+                      preview.scopeDelta.outsideGoalScope,
+                    );
+                    const added = new Set(preview.scopeDelta.addedPaths);
+                    const inherited = [...outside].filter(
+                      (path) => !added.has(path),
+                    );
+                    const delta = group(
+                      "div",
+                      "card stack task-scope-delta",
+                      textElement("p", "置き換えの変更内容", "title"),
+                      ...(preview.original.description !==
+                      preview.content.description
+                        ? [textElement("p", "説明を変更", "meta")]
+                        : []),
+                      ...(JSON.stringify(preview.original.acceptance) !==
+                      JSON.stringify(preview.content.acceptance)
+                        ? [textElement("p", "完了条件を変更", "meta")]
+                        : []),
+                      ...(preview.addedFiles.length || inherited.length
+                        ? [
+                            group(
+                              "ul",
+                              "stack",
+                              ...preview.addedFiles.map(
+                                ({ path, humanReview, caution }) =>
+                                  group(
+                                    "li",
+                                    "actions",
+                                    textElement(
+                                      "bdi",
+                                      escapeTerminalControls(path),
+                                    ),
+                                    chip("ファイル", "neutral"),
+                                    chip("追加", "neutral"),
+                                    ...(outside.has(path)
+                                      ? [chip("Goal 範囲外", "neutral")]
+                                      : []),
+                                    ...(humanReview || outside.has(path)
+                                      ? [
+                                          cautionMark(
+                                            humanReview
+                                              ? "人の確認が必要（確認対象パス）"
+                                              : "人の確認が必要",
+                                          ),
+                                        ]
+                                      : []),
+                                    ...(caution
+                                      ? [cautionMark("注意が必要なファイル")]
+                                      : []),
+                                  ),
+                              ),
+                              ...inherited.map((path) =>
+                                group(
+                                  "li",
+                                  "actions",
+                                  textElement(
+                                    "bdi",
+                                    escapeTerminalControls(path),
+                                  ),
+                                  chip("引き継ぎ", "neutral"),
+                                  chip("Goal 範囲外", "neutral"),
+                                  cautionMark("人の確認が必要"),
+                                ),
+                              ),
+                            ),
+                          ]
+                        : [
+                            textElement(
+                              "p",
+                              "追加するファイルはありません。",
+                              "meta",
+                            ),
+                          ]),
+                    );
+                    const confirmation = confirm(
+                      preview.confirm,
+                      "置き換えを確定",
+                      (phrase) => {
+                        editor.disabled = true;
+                        return channel.request("task.supersede", {
+                          ...params,
+                          confirm: phrase,
+                          revision: preview.revision,
+                        });
+                      },
+                      () => {
+                        editor.disabled = false;
+                        final.replaceChildren();
+                        previewButton.focus();
+                      },
+                    );
+                    final.append(delta, confirmation.node);
+                    editor.disabled = false;
+                    confirmation.input.focus();
+                  })
+                  .catch((error: unknown) => {
+                    if (!active) return;
+                    editor.disabled = false;
+                    status.textContent = taskChangeError(error);
+                    previewButton.focus();
+                  });
+              },
+              "btn secondary",
+            );
+            const editor = group(
+              "fieldset",
+              "task-change-form stack",
+              group(
+                "label",
+                "stack",
+                textElement("span", "追加するファイル（1 行に 1 件）"),
+                addedFiles,
+              ),
+              group("label", "stack", textElement("span", "説明"), description),
+              criteria,
+              add,
+              previewButton,
+            );
+            content.append(
+              textElement("p", "現在の対象パス", "meta"),
+              oldPaths,
+              editor,
+              final,
+            );
+            addedFiles.focus();
+          })
+          .catch((error: unknown) => {
+            if (active) status.textContent = taskChangeError(error);
+          });
+      },
+      "btn secondary",
+    );
+    buttons.append(trigger);
+  }
+
+  if (canSupersede) start("supersede", "範囲を足して置き換える");
+  if (canWithdraw) start("withdraw", "この Task を取り下げる");
+}
+
+function taskReplacementLink(
+  replacement: { id: string; ref: string },
+  openTask: (id: string) => void,
+) {
+  return action(
+    replacement.ref,
+    `replacement:${replacement.id}`,
+    () => openTask(replacement.id),
+    "link",
+  );
+}
+
+function taskChangeResult(
+  ref: string,
+  replacement: { id: string; ref: string } | undefined,
+  openTask: (id: string) => void,
+) {
+  const result = group(
+    "p",
+    "meta",
+    ...(replacement
+      ? [
+          document.createTextNode(`${ref} を `),
+          taskReplacementLink(replacement, openTask),
+          document.createTextNode(" に置き換えました"),
+        ]
+      : [document.createTextNode(`${ref} を取り下げました`)]),
+  );
+  result.setAttribute("role", "status");
+  return result;
+}
+
 type RetryProblem = Pick<
   Problem,
   "goalId" | "goalRef" | "taskId" | "title" | "expectedRetries"
 > &
-  Pick<TaskDetail, "canRetry" | "retryBeyondLimit">;
+  Pick<TaskDetail, "canRetry" | "retryBeyondLimit"> &
+  Partial<Pick<TaskDetail, "canWithdraw" | "canSupersede">>;
 
 type RetryFailureContext = RetryProblem & {
   kind: "task-failed";
@@ -6168,6 +6699,7 @@ export function problemActions(
   focusConcierge: () => void,
   accepted: (receipt: "retried" | "cancelled") => void,
   review?: { findings: ReviewFindings; output: HTMLElement },
+  taskChange?: TaskChangeControls,
 ) {
   const { goalId, goalRef, taskId, expectedRetries } = problem;
   const fullProblem = "kind" in problem ? problem : undefined;
@@ -6534,6 +7066,17 @@ export function problemActions(
         ),
       );
   }
+  if (taskId && taskChange)
+    taskChangeActions(
+      channel,
+      taskId,
+      "canSupersede" in problem && problem.canSupersede === true,
+      "canWithdraw" in problem && problem.canWithdraw === true,
+      area,
+      buttons,
+      status,
+      taskChange.accepted,
+    );
   return area;
 }
 
@@ -6570,6 +7113,7 @@ function problemCard(
   title: string | undefined,
   focusConcierge: () => void,
   accepted: (problem: Problem, receipt: "retried" | "cancelled") => void,
+  taskChange: TaskChangeControls,
   watch: Watch,
   renderFindings: ModelNoteRenderer,
 ) {
@@ -6655,6 +7199,8 @@ function problemCard(
       goalLink,
       focusConcierge,
       (receipt) => accepted(failed ?? first, receipt),
+      undefined,
+      taskChange,
     ),
   );
   watch(
@@ -6768,6 +7314,7 @@ export function createHostPanel(
     string,
     { problem: Problem; receipt: "retried" | "cancelled" }
   >();
+  const taskChangeReceipts = new Map<string, TaskChangeReceipt>();
   let decisionOrder: string[] = [];
   let previousNow = "";
   let activity: Activity = {
@@ -7987,8 +8534,10 @@ export function createHostPanel(
     settings = undefined;
     settingsTrigger = undefined;
     openedReviewFindings.clear();
-    if (view.tab === "problems" && next.tab !== "problems")
+    if (view.tab === "problems" && next.tab !== "problems") {
       problemReceipts.clear();
+      taskChangeReceipts.clear();
+    }
     if (next.history) inbox?.cancelConfirmation(element("decisions"));
     if (view.hostCheck && !next.hostCheck) {
       element("host-check-detail").replaceChildren();
@@ -8606,7 +9155,10 @@ export function createHostPanel(
                   else navigate({ tab: "decisions" }, decision?.id);
                 },
                 command,
-                (detail.canRetry || detail.retryBeyondLimit) &&
+                (detail.canRetry ||
+                  detail.retryBeyondLimit ||
+                  detail.canWithdraw ||
+                  detail.canSupersede) &&
                   !detail.hostCheckJob
                   ? problemActions(
                       channel,
@@ -8617,6 +9169,8 @@ export function createHostPanel(
                         title: detail.title,
                         expectedRetries: detail.retries,
                         canRetry: detail.canRetry,
+                        canWithdraw: detail.canWithdraw,
+                        canSupersede: detail.canSupersede,
                         ...(detail.retryBeyondLimit && {
                           retryBeyondLimit: detail.retryBeyondLimit,
                         }),
@@ -8625,12 +9179,15 @@ export function createHostPanel(
                       goalLink,
                       focusConcierge,
                       () => void refresh(),
+                      undefined,
+                      { accepted: () => void refresh() },
                     )
                   : undefined,
                 detail.hostCheckJob
                   ? hostCheckBlock(channel, detail.hostCheckJob, goalRefresh())
                   : undefined,
                 renderReviewFindings,
+                (taskId) => navigate({ tab: "goals", taskId }),
               ),
             detail,
           );
@@ -8648,8 +9205,12 @@ export function createHostPanel(
               problemReceipts.delete(id);
           }
           const receipts = [...problemReceipts.values()];
+          const taskChanges = [...taskChangeReceipts.values()];
           const currentProblems = problems.filter(
             (rows) =>
+              !rows.some(
+                ({ taskId }) => taskId && taskChangeReceipts.has(taskId),
+              ) &&
               !receipts.some(({ problem, receipt }) =>
                 rows.some((row) =>
                   receipt === "cancelled"
@@ -8662,11 +9223,24 @@ export function createHostPanel(
             [
               currentProblems,
               receipts,
+              taskChanges,
               currentProblems.map(([row]) => goalTitle(row?.goalId)),
             ],
             () => [
               ...receipts.map(({ problem, receipt }) =>
                 problemReceipt(problem, receipt, goalLink),
+              ),
+              ...taskChanges.map((receipt) =>
+                taskChangeResult(
+                  receipt.ref,
+                  "replacementTaskId" in receipt
+                    ? {
+                        id: receipt.replacementTaskId,
+                        ref: receipt.replacementRef,
+                      }
+                    : undefined,
+                  (taskId) => navigate({ tab: "goals", taskId }),
+                ),
               ),
               ...(currentProblems.length
                 ? currentProblems.map((rows) =>
@@ -8686,11 +9260,17 @@ export function createHostPanel(
                         problemReceipts.set(key, { problem, receipt });
                         void refresh();
                       },
+                      {
+                        accepted: (receipt) => {
+                          taskChangeReceipts.set(receipt.id, receipt);
+                          void refresh();
+                        },
+                      },
                       watch,
                       renderReviewFindings,
                     ),
                   )
-                : receipts.length
+                : receipts.length || taskChanges.length
                   ? []
                   : [empty("問題はありません。")]),
             ],

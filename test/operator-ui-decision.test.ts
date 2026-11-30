@@ -1042,6 +1042,8 @@ test("the activity popover restores focus only from inside and closes on outside
 });
 
 const failure: Problem = {
+  canWithdraw: false,
+  canSupersede: false,
   title: "README の例を直す",
   at: "2026-11-26T00:00:00Z",
   goalId: "goal-id",
@@ -5172,6 +5174,8 @@ async function mountReviewFailure(
             taskRef: task.ref,
             title: task.title,
             canRetry: !beyondLimit,
+            canWithdraw: false,
+            canSupersede: false,
             expectedRetries: retries,
             ...note(),
             ...(workerStopped && { detail: workerNoChangesReason }),
@@ -5605,6 +5609,8 @@ test("Goal attention cards open the existing Task, review, and publish actions",
       kind: "task-failed",
       code: "host-check-interrupted",
       canRetry: false,
+      canWithdraw: false,
+      canSupersede: false,
       ref: block.taskRef,
       taskRef: block.taskRef,
       taskId: block.taskId,
@@ -5792,4 +5798,250 @@ test("slow-run durations add hours and drop leftover seconds", () => {
   assert.equal(executionDuration(38 * 60_000), "38 分");
   assert.equal(executionDuration(3_600_000 + 30_000), "1 時間");
   assert.equal(executionDuration(3_600_000 + 5 * 60_000), "1 時間 5 分");
+});
+
+test("Problem and Task views confirm retirement and link to the replacement", async (t) => {
+  const { elements, click, findAction } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const { taskId: id, goalId } = methods["problem.list"]({})[0]!;
+  assert.ok(id && goalId);
+  const task = methods["task.get"]({ id });
+  const html = "<img src=x onerror=alert(1)>";
+  task.title = html;
+  task.description = `${html}\r\nOriginal description`;
+  task.acceptance = ["Original\r\ncriterion"];
+  task.paths = [...task.paths, "inherited.txt"];
+  const requests: Array<[string, unknown]> = [];
+  const withdraw = methods["task.withdrawPreview"];
+  const commitWithdrawal = methods["task.withdraw"];
+  let failWithdrawal = true;
+  methods["task.withdraw"] = (params) => {
+    if (failWithdrawal) {
+      failWithdrawal = false;
+      throw new Error("confirmation-mismatch");
+    }
+    return commitWithdrawal(params);
+  };
+  methods["task.withdrawPreview"] = ({ id }) => ({
+    ...withdraw({ id }),
+    dependents: [
+      { id: "dependent", ref: "G1-99", title: html, status: "registered" },
+    ],
+    goalOutcome: "others-remain",
+  });
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      requests.push([method, params]);
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  host.connect();
+  elements.get("tab-problems")!.dispatchEvent(new Event("click"));
+  await settle();
+  const problems = elements.get("problem-content")!;
+  const goals = elements.get("goal-content")!;
+  const replaceKey = `task-supersede:${id}`;
+  const withdrawKey = `task-withdraw:${id}`;
+  assert.match(problems.visibleText, /やり直す/);
+  assert.equal(
+    findAction(replaceKey, problems)?.textContent,
+    "範囲を足して置き換える",
+  );
+  assert.equal(
+    findAction(withdrawKey, problems)?.textContent,
+    "この Task を取り下げる",
+  );
+
+  click(withdrawKey, problems);
+  await settle();
+  assert.match(problems.visibleText, /ほかの Task が残っています/);
+  assert.match(problems.visibleText, /G1-99.*登録/);
+  assert.ok(problems.visibleText.includes(html));
+  assert.equal(
+    problems
+      .querySelector(".task-change-confirm")
+      ?.querySelector(".model-title")?.textContent,
+    `AI の記述 ${html}`,
+  );
+  assert.equal(problems.querySelector("img"), undefined);
+  assert.equal(findAction(`${withdrawKey}:phrase`, problems), undefined);
+  assert.equal(findAction(`${withdrawKey}:confirm`, problems), undefined);
+  click(`${withdrawKey}:cancel`, problems);
+  assert.equal(document.activeElement, findAction(withdrawKey, problems));
+
+  click(`problem:${id}`, problems);
+  await settle();
+  assert.ok(findAction(withdrawKey, goals));
+  assert.ok(findAction(replaceKey, goals));
+  assert.ok(goals.visibleText.includes(html));
+  assert.equal(goals.querySelector("img"), undefined);
+
+  elements.get("tab-problems")!.dispatchEvent(new Event("click"));
+  await settle();
+  click(replaceKey, problems);
+  await settle();
+  const [files, description, criterion] = problems.querySelectorAll("textarea");
+  assert.ok(files && description && criterion);
+  assert.equal(description.value, task.description);
+  assert.equal(criterion.value, task.acceptance[0]);
+  assert.ok(problems.visibleText.includes(task.paths[0]!));
+  const edit = (node: TestElement, value: string) => {
+    node.value = value;
+    node.dispatchEvent(new Event("input"));
+  };
+  edit(files, "new/");
+  click(`${replaceKey}:preview`, problems);
+  await settle();
+  assert.match(
+    problems.visibleText,
+    /ディレクトリは指定できません。ファイルを 1 件ずつ書いてください。/,
+  );
+  const addedPaths = [
+    "src/receipts/new\u202e.ts",
+    "package.json",
+    ".github/workflows/check.yml",
+  ];
+  edit(files, `  ${addedPaths.join(" \r\n  ")} \r\n  `);
+  edit(description, `${html}\nOriginal description`);
+  edit(criterion, "Original\ncriterion");
+  click(`${replaceKey}:preview`, problems);
+  await settle();
+  const delta = problems.querySelector(".task-scope-delta")!;
+  assert.ok(delta);
+  const [inScope, protectedFile, outside, inherited] =
+    delta.querySelectorAll("li");
+  assert.match(inScope!.visibleText, /src\/receipts\/new\\u202e.ts.*ファイル/);
+  assert.ok(!inScope!.visibleText.includes("\u202e"));
+  assert.doesNotMatch(inScope!.visibleText, /Goal 範囲外|人の確認が必要/);
+  assert.match(
+    protectedFile!.visibleText,
+    /package.json.*ファイル.*Goal 範囲外.*人の確認が必要/,
+  );
+  assert.match(
+    protectedFile!.querySelector(".caution")!.visibleText,
+    /確認対象パス/,
+  );
+  assert.match(outside!.visibleText, /Goal 範囲外.*人の確認が必要/);
+  assert.doesNotMatch(outside!.visibleText, /確認対象パス/);
+  assert.match(outside!.visibleText, /追加/);
+  assert.ok(
+    outside!
+      .querySelectorAll(".caution")
+      .some(({ visibleText }) => visibleText.includes("注意が必要なファイル")),
+  );
+  assert.match(
+    inherited!.visibleText,
+    /inherited\.txt.*引き継ぎ.*Goal 範囲外.*人の確認が必要/,
+  );
+  assert.doesNotMatch(delta.visibleText, /説明を変更|完了条件を変更/);
+  const previewParams = {
+    id,
+    addedPaths,
+  };
+  const preview = methods["task.supersedePreview"](previewParams);
+  const enterConfirmation = () => {
+    const phrase = findAction(`${replaceKey}:phrase`, problems)!;
+    const submit = findAction(`${replaceKey}:confirm`, problems)!;
+    assert.equal(submit.disabled, true);
+    edit(phrase, preview.confirm + " ");
+    assert.equal(submit.disabled, true);
+    edit(phrase, preview.confirm);
+    assert.equal(submit.disabled, false);
+  };
+  enterConfirmation();
+  edit(description, html + " revised");
+  edit(criterion, "Revised criterion");
+  assert.equal(findAction(`${replaceKey}:confirm`, problems), undefined);
+  click(`${replaceKey}:preview`, problems);
+  await settle();
+  const changed = problems.querySelector(".task-scope-delta")!;
+  assert.match(changed.visibleText, /説明を変更/);
+  assert.match(changed.visibleText, /完了条件を変更/);
+  edit(description, `${html}\nOriginal description`);
+  edit(criterion, "Original\ncriterion");
+  click(`${replaceKey}:preview`, problems);
+  await settle();
+  enterConfirmation();
+  click(`${replaceKey}:confirm`, problems);
+  await settle();
+  assert.deepEqual(
+    requests.filter(([method]) => method === "task.supersede"),
+    [
+      [
+        "task.supersede",
+        {
+          ...previewParams,
+          confirm: preview.confirm,
+          revision: preview.revision,
+        },
+      ],
+    ],
+  );
+  const superseded = methods["task.get"]({ id }).retired;
+  assert.ok(superseded?.kind === "superseded");
+  const { replacement } = superseded;
+  assert.match(
+    problems.visibleText,
+    new RegExp(`${task.ref} を ${replacement.ref} に置き換えました`),
+  );
+  click(`replacement:${replacement.id}`, problems);
+  await settle();
+
+  methods["task.withdrawPreview"] = withdraw;
+  const replacementKey = `task-withdraw:${replacement.id}`;
+  click(replacementKey, goals);
+  await settle();
+  const phrase = findAction(`${replacementKey}:phrase`, goals)!;
+  const confirm = findAction(`${replacementKey}:confirm`, goals)!;
+  assert.equal(confirm.disabled, true);
+  const withdrawal = withdraw({ id: replacement.id });
+  edit(phrase, withdrawal.confirm);
+  click(`${replacementKey}:confirm`, goals);
+  await settle();
+  assert.match(goals.visibleText, /確認の内容が変わりました/);
+  assert.equal(phrase.disabled, false);
+  assert.equal(confirm.disabled, false);
+  click(`${replacementKey}:confirm`, goals);
+  await settle();
+  assert.deepEqual(
+    requests.filter(([method]) => method === "task.withdraw"),
+    [
+      [
+        "task.withdraw",
+        {
+          id: replacement.id,
+          confirm: withdrawal.confirm,
+          revision: withdrawal.revision,
+        },
+      ],
+      [
+        "task.withdraw",
+        {
+          id: replacement.id,
+          confirm: withdrawal.confirm,
+          revision: withdrawal.revision,
+        },
+      ],
+    ],
+  );
+  assert.match(
+    goals.visibleText,
+    new RegExp(`${replacement.ref} を取り下げました`),
+  );
+  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  await settle();
+  click(goalId, goals);
+  await settle();
+  const flow = goals.querySelector(".task-flow")!;
+  assert.match(flow.visibleText, new RegExp(`置き換え →${replacement.ref}`));
+  assert.match(flow.visibleText, /取り下げ/);
+  assert.match(goals.visibleText, /完了、2 件取り下げまたは置き換え/);
+  assert.equal(flow.querySelector("img"), undefined);
 });

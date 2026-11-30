@@ -43,6 +43,7 @@ import {
 } from "../src/local-orchestrator/operator-read.ts";
 import { taskJournal } from "../src/local-orchestrator/tasks.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
+import { remoteGoalBranch } from "../src/publish/journal.ts";
 import { isProposal } from "../src/operator-ui/web/protocol.ts";
 
 const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
@@ -1293,4 +1294,108 @@ test("Task detail and journal bound package changes and retain totals", () => {
   assert.ok(!evidence.includes("package-319"));
   assert.ok(!evidence.includes("removed-79"));
   assert.ok(!evidence.includes("changed-95"));
+});
+
+test("Workplace reads Task retirements, replacement links, and change availability", async () => {
+  using fixture = orchestratorFixture("lo-read-retire-");
+  const { store } = fixture;
+  const { goalId, task } = setup(store);
+  const failed = task("Failed");
+  const dependent = task("Dependent", ["src/b.ts"], [failed]);
+  const flags = { canWithdraw: true, canSupersede: true };
+  const unavailable = { canWithdraw: false, canSupersede: false };
+  assert.partialDeepStrictEqual(operatorTask(store, dependent), flags);
+  assert.equal(operatorProblems(store).length, 0);
+  assert.ok(store.claimTask(failed));
+  assert.partialDeepStrictEqual(operatorTask(store, failed), unavailable);
+  store.failTask(failed, "test-failed");
+  assert.partialDeepStrictEqual(operatorTask(store, failed), flags);
+  assert.partialDeepStrictEqual(operatorProblems(store), [
+    { taskId: failed, ...flags },
+  ]);
+
+  const blocked = store.previewWithdrawTask(failed);
+  assert.deepEqual(blocked.dependents, [
+    { id: dependent, ref: "G1-2", title: "Dependent", status: "registered" },
+  ]);
+  const input = { addedPaths: ["package.json"] };
+  const { confirm, revision } = store.previewSupersedeTask(failed, input);
+  const { replacementTaskId, replacementRef } = await store.supersedeTask(
+    failed,
+    { ...input, confirm, revision },
+    "operator-ui",
+  );
+  const replacement = { id: replacementTaskId, ref: replacementRef };
+  const withdrawn = { kind: "withdrawn" };
+  const superseded = { kind: "superseded", replacement };
+  const source = { id: failed, ref: "G1-1" };
+  const withdrawal = store.previewWithdrawTask(dependent);
+  store.withdrawTask(
+    dependent,
+    {
+      confirm: withdrawal.confirm,
+      revision: withdrawal.revision,
+    },
+    "operator-ui",
+  );
+  assert.partialDeepStrictEqual(operatorGoal(store, goalId), {
+    tasks: [
+      { id: failed, retired: superseded },
+      { id: dependent, retired: withdrawn },
+      { ...replacement, supersedes: source },
+    ],
+    progress: { total: 3, done: 0, retired: 2 },
+  });
+  assert.partialDeepStrictEqual(operatorTask(store, failed), {
+    retired: superseded,
+    ...unavailable,
+  });
+  assert.partialDeepStrictEqual(operatorTask(store, dependent), {
+    retired: withdrawn,
+    ...unavailable,
+  });
+  assert.partialDeepStrictEqual(operatorTask(store, replacement.id), {
+    supersedes: source,
+    ...flags,
+  });
+  assert.deepEqual(operatorProblems(store), []);
+  assert.partialDeepStrictEqual(operatorProblems(store, true), [
+    { taskId: failed, ...unavailable },
+  ]);
+});
+
+test("Task change availability closes when a Goal PR is open or merged", () => {
+  using fixture = orchestratorFixture("lo-read-retire-pr-");
+  const { store } = fixture;
+  const { goalId, task } = setup(store);
+  const failed = task("Failed");
+  const registered = task("Registered");
+  assert.ok(store.claimTask(failed));
+  store.failTask(failed, "test-failed");
+
+  for (const state of ["open", "merged"] as const) {
+    store.recordGoalPublish(goalId, "publish.polled", {
+      destination: {
+        remote: "origin",
+        repository: "fixture/example",
+        base: "main",
+        branch: remoteGoalBranch(store.getGoal(goalId)!),
+      },
+      head: base,
+      phase: "complete",
+      pr: {
+        number: 1,
+        url: "https://example.invalid/pr/1",
+        state,
+        head: base,
+        autoMerge: "off",
+      },
+    });
+    const flags = { canWithdraw: false, canSupersede: false };
+    assert.partialDeepStrictEqual(operatorTask(store, failed), flags);
+    assert.partialDeepStrictEqual(operatorTask(store, registered), flags);
+    assert.partialDeepStrictEqual(operatorProblems(store, true), [
+      { taskId: failed, ...flags },
+    ]);
+  }
 });

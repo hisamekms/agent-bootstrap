@@ -8,6 +8,16 @@ import { ContractError, scopePath, unique } from "./model.ts";
 export const humanReviewReason = "human-review-paths";
 export const humanReviewDiffUnavailable = "human-review-diff-unavailable";
 
+export function supersedePathNeedsCaution(path: string) {
+  const key = foldTreePath(path);
+  const filename = key.split("/").at(-1);
+  return (
+    key.startsWith(".github/") ||
+    filename === ".gitmodules" ||
+    filename === ".gitattributes"
+  );
+}
+
 export function humanReviewDigest(paths: readonly string[]) {
   if (paths.length)
     return createHash("sha256").update(JSON.stringify(paths)).digest("hex");
@@ -52,7 +62,10 @@ export type HumanReviewReader = ((
   base: string | null,
   head: string,
   remoteBase?: string | null,
-) => readonly string[]) & { enabled?: () => boolean };
+) => readonly string[]) & {
+  enabled?: () => boolean;
+  matchPaths?: (paths: readonly string[]) => readonly string[];
+};
 
 export function goalHumanReviewReader(
   directory: string,
@@ -87,6 +100,7 @@ export function goalHumanReviewReader(
     if (cache.size > 32) cache.delete(cache.keys().next().value!);
     return paths;
   };
+  read.matchPaths = (paths) => humanReviewMatcher(readPatterns())(paths);
   read.enabled = () => readPatterns().length > 0;
   return read;
 }

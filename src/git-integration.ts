@@ -161,7 +161,7 @@ const sparseLimit = 256;
 /** Relative repository path: no traversal, empty parts, backslashes, NUL, or
  * any component that a case-insensitive, HFS+ or NTFS checkout would treat as
  * the Git control directory. */
-function treePath(value: unknown): string {
+export function treePath(value: unknown): string {
   if (
     typeof value !== "string" ||
     value === "" ||

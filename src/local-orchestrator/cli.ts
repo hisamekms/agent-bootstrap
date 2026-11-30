@@ -839,7 +839,11 @@ async function execute(
       if (command.kind === "show") {
         const goal = store.getGoal(command.id);
         if (goal) {
-          await writeCheckedJson(goal);
+          const { progress } = store.goalTurnFacts([goal.id]).get(goal.id)!;
+          await writeCheckedJson({
+            ...goal,
+            ...(progress.retired && { progress }),
+          });
           return 0;
         }
         const task = store.getTask(command.id);

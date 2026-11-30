@@ -92,6 +92,8 @@ const failureCodes = [
   "write-failed",
   "unsafe-repository",
   "invalid-object",
+  "withdrawn",
+  "superseded",
 ];
 const failureCode = (value: unknown) =>
   value == null ? null : (known(value, failureCodes) ?? "other");
@@ -122,6 +124,11 @@ function eventFields(kind: unknown, data: Row) {
       };
     case "task.integrated":
       return { proposal_id: label(data.proposalId) };
+    case "task.superseded":
+      return {
+        proposal_id: label(data.proposalId),
+        replacement_task_id: label(data.replacementTaskId),
+      };
     case "session.ended":
       return {
         mode: known(data.mode, ["default", "acceptEdits", "plan", "auto"]),

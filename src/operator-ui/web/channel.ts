@@ -2,6 +2,7 @@ import {
   isProposal,
   validReviewFindings,
   validRetryOffers,
+  validTaskChanges,
   type Methods,
   type Push,
 } from "./protocol.ts";
@@ -94,6 +95,7 @@ export class WorkplaceChannel {
           if (
             (method === "proposal.get" && !isProposal(value)) ||
             !validRetryOffers(method, value) ||
+            !validTaskChanges(method, value) ||
             !validReviewFindings(method, value)
           )
             reject(new Error("invalid-response"));
