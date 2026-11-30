@@ -90,6 +90,7 @@ const failureLabels = new Map([
   ["integration-rejected", "統合の却下"],
   ["invalid-commit-subject", "コミット件名が規約に従っていません"],
   ["mount-busy", "マウントが使用中"],
+  ["no-changes", "変更なしで停止"],
   ["path-violation", "パス違反"],
   ["prompt-too-large", "入力サイズ超過"],
   ["rate-limited", "利用頻度の上限"],
@@ -123,6 +124,9 @@ export function environmentMissingReason(verification: boolean): string {
 
 export const verificationInfrastructureReason =
   "検証環境の失敗で、テストの結果ではありません。Task を再試行してください。";
+
+export const workerNoChangesReason =
+  "Worker は変更を加えずに停止しました。メモを読んで Task や Goal を見直してください。そのまま再試行すると、また停止する可能性があります。";
 
 export const environmentUpdateDisabledReason =
   "依存を更新するには、非公開の設定で environment.enabled と environment.autoBuild を有効にしてから Task を再試行してください。";

@@ -64,6 +64,15 @@ import {
   workspaceFiles,
 } from "./workspace-tree.ts";
 
+export class WorkerNoChangesError extends Error {
+  readonly code = "no-changes";
+
+  constructor() {
+    super("Worker did not produce an eligible change");
+    this.name = "WorkerNoChangesError";
+  }
+}
+
 type Review = "pass" | "revise" | "concern";
 type VerificationResult = {
   passed: boolean;
@@ -1032,13 +1041,13 @@ export class ReviewedIntegration {
       worker.artifacts?.files.length !== 1 ||
       Buffer.from(changed.bytes).equals(source)
     ) {
-      await this.#denyWorker(
-        append,
+      const reason =
         failure ??
-          (changed?.path === path && worker.artifacts?.files.length === 1
-            ? "no-changes"
-            : "collection-failed"),
-      );
+        (changed?.path === path && worker.artifacts?.files.length === 1
+          ? "no-changes"
+          : "collection-failed");
+      await this.#denyWorker(append, reason);
+      if (reason === "no-changes") throw new WorkerNoChangesError();
       throw new Error("Worker did not produce an eligible change");
     }
     const workerBytes = new Uint8Array(changed.bytes);
@@ -1204,10 +1213,10 @@ export class ReviewedIntegration {
         }
       }
       if (!collected?.changes.length) {
-        await this.#denyWorker(
-          append,
-          failure ?? (collected ? "no-changes" : "collection-failed"),
-        );
+        const reason =
+          failure ?? (collected ? "no-changes" : "collection-failed");
+        await this.#denyWorker(append, reason);
+        if (reason === "no-changes") throw new WorkerNoChangesError();
         throw new Error("Worker did not produce an eligible change");
       }
       const { changes, flagged } = collected;

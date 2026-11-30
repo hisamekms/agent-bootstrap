@@ -1,6 +1,15 @@
 import { declarationFailureNote } from "../environments/declarations.ts";
 import { codexFailureActions, isCodexFailureCode } from "../codex-exec.ts";
 import { escapeTerminalControls } from "./analysis.ts";
+import { workerNoChangesReason } from "./operator-attention.ts";
+
+export function safeErrorClass(value: unknown): string | undefined {
+  if (
+    typeof value === "string" &&
+    /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/.test(value)
+  )
+    return value;
+}
 
 const maxFieldLength = 4000;
 
@@ -23,22 +32,29 @@ export function boundField(value: string): string {
 export function executionDisplay(result: unknown): {
   code?: string;
   next?: string;
+  errorClass?: string;
 } {
   if (!result || typeof result !== "object" || !("code" in result)) return {};
   const { code } = result;
   if (typeof code !== "string") return {};
-  const next = isCodexFailureCode(code)
-    ? codexFailureActions[code]
-    : "next" in result &&
-        typeof result.next === "string" &&
-        (code === "secret-test-required" ||
-          code === "env-missing" ||
-          (code === "env-build-failed" &&
-            result.next === declarationFailureNote))
-      ? result.next
-      : undefined;
+  const errorClass =
+    "errorClass" in result ? safeErrorClass(result.errorClass) : undefined;
+  const next =
+    code === "no-changes"
+      ? workerNoChangesReason
+      : isCodexFailureCode(code)
+        ? codexFailureActions[code]
+        : "next" in result &&
+            typeof result.next === "string" &&
+            (code === "secret-test-required" ||
+              code === "env-missing" ||
+              (code === "env-build-failed" &&
+                result.next === declarationFailureNote))
+          ? result.next
+          : undefined;
   return {
     code: escapeTerminalControls(boundField(code)),
+    ...(errorClass && { errorClass }),
     ...(next !== undefined && {
       next: escapeTerminalControls(boundField(next)),
     }),

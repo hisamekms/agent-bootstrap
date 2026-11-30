@@ -480,10 +480,14 @@ export function validRetryOffers(method: keyof Methods, value: unknown) {
   }
 }
 
-function validReviewFindingsField(value: unknown, eligible: boolean) {
-  if (!record(value) || !Object.hasOwn(value, "reviewFindings")) return true;
+function validModelNoteField(
+  value: unknown,
+  field: "reviewFindings" | "workerNote",
+  eligible: boolean,
+) {
+  if (!record(value) || !Object.hasOwn(value, field)) return true;
   if (!eligible) return false;
-  const findings = value.reviewFindings;
+  const findings = value[field];
   const maxBytes = 16 * 1024;
   return (
     findings === null ||
@@ -502,6 +506,9 @@ function validReviewFindingsField(value: unknown, eligible: boolean) {
 }
 
 export function validReviewFindings(method: keyof Methods, value: unknown) {
+  const validFields = (slot: unknown, code?: unknown) =>
+    validModelNoteField(slot, "reviewFindings", code === "review-concern") &&
+    validModelNoteField(slot, "workerNote", code === "no-changes");
   switch (method) {
     case "goal.list": {
       if (!Array.isArray(value)) return false;
@@ -509,32 +516,31 @@ export function validReviewFindings(method: keyof Methods, value: unknown) {
       const pending: object[] = [value];
       while (pending.length) {
         const entry = pending.pop()!;
-        if (Object.hasOwn(entry, "reviewFindings")) return false;
+        if (!validFields(entry)) return false;
         for (const child of Object.values(entry))
           if (child && typeof child === "object") pending.push(child);
       }
       return true;
     }
     case "goal.get": {
-      if (!record(value) || !validReviewFindingsField(value, false))
-        return false;
+      if (!record(value) || !validFields(value)) return false;
       const next = value.nextAction;
       return (
         !record(next) ||
-        (validReviewFindingsField(next, false) &&
-          validReviewFindingsField(
+        (validFields(next) &&
+          validFields(
             next.task,
-            next.kind === "failed" && next.code === "review-concern",
+            next.kind === "failed" ? next.code : undefined,
           ))
       );
     }
     case "task.get":
       return (
         record(value) &&
-        validReviewFindingsField(value, false) &&
-        validReviewFindingsField(
+        validFields(value) &&
+        validFields(
           value.failure,
-          record(value.failure) && value.failure.code === "review-concern",
+          record(value.failure) ? value.failure.code : undefined,
         )
       );
     case "problem.list":
@@ -543,10 +549,9 @@ export function validReviewFindings(method: keyof Methods, value: unknown) {
         value.every(
           (problem: unknown) =>
             record(problem) &&
-            validReviewFindingsField(
+            validFields(
               problem,
-              problem.kind === "task-failed" &&
-                problem.code === "review-concern",
+              problem.kind === "task-failed" ? problem.code : undefined,
             ),
         )
       );

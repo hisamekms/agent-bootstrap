@@ -22,7 +22,15 @@ import { MsbHomeError } from "../src/config/msb-home.ts";
 import { GitIntegrationError } from "../src/git-integration.ts";
 import { runCli } from "../src/local-orchestrator/cli.ts";
 import { DevBridgePortInUseError } from "../src/local-orchestrator/dev-bridge.ts";
-import { operatorTask } from "../src/local-orchestrator/operator-read.ts";
+import {
+  goalListGroup,
+  workerNoChangesReason,
+} from "../src/local-orchestrator/operator-attention.ts";
+import { WorkerNoChangesError } from "../src/reviewed-integration.ts";
+import {
+  operatorGoal,
+  operatorTask,
+} from "../src/local-orchestrator/operator-read.ts";
 import { exportOrchestrator } from "../src/local-orchestrator/export.ts";
 import {
   secretTestWarnings,
@@ -155,6 +163,63 @@ function fixture(t: TestContext) {
   };
   return { root, store, task, show, execute, exported };
 }
+
+test("Workers that throw stop the Task with actionable or class-only diagnostics", async (t) => {
+  const { store, task, execute, exported } = fixture(t);
+  // The class name can be stored, but the exception message is never persisted.
+  const message = "fixture exception text";
+  for (const [error, outcome, code, errorClass] of [
+    [new WorkerNoChangesError(), "ok", "no-changes", undefined],
+    [new Error(message), "ok", "candidate-failed", "Error"],
+    [new TypeError(message), undefined, "host-error", "TypeError"],
+  ] as const) {
+    const id = task();
+    let calls = 0;
+    await execute(id, {
+      async worker(_id, _revision, observed) {
+        calls++;
+        if (outcome) observed.outcome = outcome;
+        throw error;
+      },
+      async review() {
+        throw new Error("unexpected review");
+      },
+      async reject() {
+        assert.fail("unexpected rejection");
+      },
+      async changes() {
+        assert.fail("unexpected candidate");
+      },
+    });
+    assert.equal(calls, 1);
+    const detail = operatorTask(store, id)!;
+    assert.equal(detail.status, "failed");
+    assert.equal(detail.failure?.code, code);
+    assert.equal(goalListGroup(operatorGoal(store, detail.goalId)!), "human");
+    const next = code === "no-changes" ? workerNoChangesReason : undefined;
+    assert.equal(detail.failure?.next, next);
+    const [execution] = detail.executions;
+    assert.equal(execution?.errorClass, errorClass);
+    assert.equal(execution?.next, next);
+    const result = store.getExecution(execution!.id)?.result as Record<
+      string,
+      unknown
+    >;
+    assert.equal(result.code, code);
+    assert.equal(result.errorClass, errorClass);
+    assert.equal(result.next, next);
+    assert.ok(!JSON.stringify(result).includes(message));
+    const exports = exported("executions");
+    assert.ok(!exports.includes(message));
+    const row = exports
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .find((row) => row.id === execution?.id);
+    assert.equal(row?.failure_code, code);
+    assert.equal(row?.error_class, errorClass ?? null);
+  }
+});
 
 test("rejected paths are bounded and escaped per attempt and on final Task failure", async (t) => {
   const { store, task, show, execute, exported } = fixture(t);

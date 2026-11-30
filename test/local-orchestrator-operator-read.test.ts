@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { mkdirSync, readdirSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
-import { VERIFICATION_NOTE_LIMIT_BYTES } from "../src/integration-journal.ts";
+import {
+  EXECUTOR_REPORT_LIMIT_BYTES,
+  VERIFICATION_NOTE_LIMIT_BYTES,
+} from "../src/integration-journal.ts";
 import { createCredentialScanner } from "../src/local-orchestrator/credential-scan.ts";
 import {
   readOperatorGoal,
   readOperatorGoalList,
+  screenOperatorReadReply,
 } from "../src/local-orchestrator/operator-api.ts";
 import {
   goalBranch,
@@ -17,6 +21,7 @@ import {
 import {
   failureLabel,
   verificationInfrastructureReason,
+  workerNoChangesReason,
 } from "../src/local-orchestrator/operator-attention.ts";
 import {
   MAX_TASK_RETRIES,
@@ -34,6 +39,7 @@ import {
   readOperatorTask,
   readTaskVerificationNote,
   screenReviewFindings,
+  type ReviewFindings,
 } from "../src/local-orchestrator/operator-read.ts";
 import { taskJournal } from "../src/local-orchestrator/tasks.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
@@ -322,6 +328,171 @@ test("Workplace reads scope Reviewer findings to the current failed attempt", as
   store.failTask(id, "verification-failed");
   for (const slot of await reads())
     assert.ok(slot && !Object.hasOwn(slot, "reviewFindings"));
+});
+
+test("Worker notes are screened and scoped to the current unresolved failure", async (t) => {
+  using state = orchestratorFixture("lo-worker-note-");
+  const { store, root } = state;
+  const { task, goalId } = setup(store);
+  const id = task("Stopped Task");
+  const rootJournal = join(root, "integrations", id);
+  mkdirSync(rootJournal, { recursive: true, mode: 0o700 });
+  const journal = taskJournal(root, id, 0);
+  const credential = "sk-ant-" + "a".repeat(32);
+  const assertNote = async (
+    expected: ReviewFindings,
+    scan?: Parameters<typeof readOperatorTask>[3],
+  ) => {
+    const [detail, rows, goal] = await Promise.all([
+      readOperatorTask(store, root, id, scan),
+      readOperatorProblems(store, root, true, scan),
+      readOperatorGoal(store, root, goalId, scan && { target: root, scan }),
+    ]);
+    const problem = rows.find(
+      (row) => row.taskId === id && "workerNote" in row,
+    );
+    assert.partialDeepStrictEqual(detail?.failure, {
+      code: "no-changes",
+      next: workerNoChangesReason,
+      workerNote: expected,
+    });
+    assert.partialDeepStrictEqual(problem, {
+      kind: "task-failed",
+      detail: workerNoChangesReason,
+      workerNote: expected,
+    });
+    assert.equal(detail?.executorFailure?.report, undefined);
+    const next = goal?.nextAction;
+    assert.equal(next?.kind, "failed");
+    assert.deepEqual(next.task?.workerNote, expected);
+    assert.ok(!JSON.stringify({ detail, rows, goal }).includes(credential));
+  };
+
+  const deny = (index: number, notes?: string) =>
+    journal.append(index, {
+      kind: "denied",
+      reason: "no-changes",
+      ...(notes && { notes }),
+    });
+  const clean = '{"notes":"This Worker report is plain text."}';
+  assert.ok(store.claimTask(id));
+  store.failTask(id, "no-changes");
+  await deny(0, await journal.saveNote(clean, EXECUTOR_REPORT_LIMIT_BYTES));
+  await assertNote({ text: clean, masked: false });
+  await assertNote({ withheld: true }, async (...sources) => {
+    if (sources.some((source) => String(source).includes("plain text")))
+      throw new Error("scanner could not clear the note");
+  });
+  await deny(
+    1,
+    await journal.saveNote(
+      `**Stopped** ${credential}`,
+      EXECUTOR_REPORT_LIMIT_BYTES,
+    ),
+  );
+  await assertNote({ text: "**Stopped** ［伏せ字］", masked: true });
+
+  for (const [index, bytes] of [
+    [2, Buffer.from([0xff])],
+    [3, Buffer.alloc(EXECUTOR_REPORT_LIMIT_BYTES + 1, "x")],
+  ] as const) {
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    writeFileSync(join(rootJournal, `note-${digest}`), bytes, { mode: 0o600 });
+    await deny(index, digest);
+    await assertNote({ withheld: true });
+  }
+  await deny(4, "a".repeat(64));
+  await assertNote({ withheld: true });
+  await deny(5);
+  await assertNote(null);
+
+  const inboxRows = store.inboxRows.bind(store);
+  const stale = t.mock.method(
+    store,
+    "inboxRows",
+    (...args: Parameters<typeof inboxRows>) =>
+      inboxRows(...args).map((row) =>
+        row.taskId === id && row.kind === "task-failed"
+          ? { ...row, retries: row.retries + 1 }
+          : row,
+      ),
+  );
+  const [staleProblem] = await readOperatorProblems(store, root);
+  assert.ok(staleProblem && !Object.hasOwn(staleProblem, "workerNote"));
+  stale.mock.restore();
+
+  await store.retryTask(id, 0);
+  const [resolved] = await readOperatorProblems(store, root, true);
+  assert.ok(resolved && !Object.hasOwn(resolved, "workerNote"));
+  assert.match(
+    resolved && "detail" in resolved ? resolved.detail : "",
+    /^Worker が変更を加えずに停止しました。/,
+  );
+  assert.ok(store.claimTask(id));
+  store.failTask(id, "no-changes");
+  const retryJournal = join(rootJournal, "retry-1");
+  mkdirSync(retryJournal, { mode: 0o700 });
+  const current = taskJournal(root, id, 1);
+  const note = "Report for the new attempt.";
+  await current.append(0, {
+    kind: "denied",
+    reason: "no-changes",
+    notes: await current.saveNote(note),
+  });
+  await assertNote({ text: note, masked: false });
+
+  await store.retryTask(id, 1);
+  assert.ok(store.claimTask(id));
+  store.failTask(id, "candidate-failed");
+  const detail = await readOperatorTask(store, root, id);
+  const [other] = await readOperatorProblems(store, root);
+  assert.ok(detail?.failure && !Object.hasOwn(detail.failure, "workerNote"));
+  assert.ok(other && !Object.hasOwn(other, "workerNote"));
+});
+
+test("Worker notes are withheld when the whole response fails screening", async () => {
+  const workerNote = {
+    text: "Note that passes field screening.",
+    masked: false,
+  };
+  const slot = { kind: "task-failed", code: "no-changes", workerNote };
+  for (const [method, result] of [
+    ["task.get", { failure: { ...slot } }],
+    ["goal.get", { nextAction: { kind: "failed", task: { ...slot } } }],
+    ["problem.list", [{ ...slot }]],
+  ] as const) {
+    const attempts: string[] = [];
+    const scan = async (...sources: readonly (string | Uint8Array)[]) => {
+      const serialized = String(sources[0]);
+      attempts.push(serialized);
+      if (serialized.includes('"workerNote":{"text":'))
+        throw new Error("fixture rejects a note in the full reply");
+    };
+    await screenOperatorReadReply(method, result, JSON.stringify(result), scan);
+    assert.equal(attempts.length, 2);
+    assert.ok(!attempts[1]?.includes(workerNote.text));
+    assert.ok(
+      JSON.stringify(result).includes('"workerNote":{"withheld":true}'),
+    );
+  }
+
+  const result = [{ ...slot }];
+  let checked = 0;
+  await assert.rejects(
+    screenOperatorReadReply(
+      "problem.list",
+      result,
+      JSON.stringify(result),
+      async () => {
+        checked++;
+        throw new Error(
+          "fixture rejects the full reply even after withholding",
+        );
+      },
+    ),
+    /even after withholding/,
+  );
+  assert.equal(checked, 2);
 });
 
 test("Reviewer findings display JSON notes and still screen the envelope", async () => {

@@ -8,6 +8,7 @@ import {
   CLAUDE_FAILURE_CODES,
   RETIRED_CLAUDE_FAILURE_CODES,
 } from "./claude-config.ts";
+import { safeErrorClass } from "./execution-display.ts";
 import { ACTOR_KINDS } from "./model.ts";
 import { readTokenReport } from "./token-usage.ts";
 
@@ -68,6 +69,7 @@ const failureCodes = [
   "invalid-context-path",
   "invalid-transition",
   "no-approval",
+  "no-changes",
   "not-found",
   "path-violation",
   "policy-loosening",
@@ -157,6 +159,7 @@ const queries = {
             )
           : null;
       const origin = object(requested_by_json);
+      const errorClass = safeErrorClass(result.errorClass);
       return {
         ...row,
         actor: known(row.actor, ACTOR_KINDS),
@@ -166,6 +169,7 @@ const queries = {
         approval_proposal_id:
           row.mode === "approval" ? label(result.proposalId) : null,
         failure_code: failureCode(result.code),
+        error_class: errorClass ?? null,
         review_verdict: known(result.review, ["pass", "revise", "concern"]),
         revision: typeof result.revision === "boolean" ? result.revision : null,
         verification_phase: known(result.phase, ["integration"]),

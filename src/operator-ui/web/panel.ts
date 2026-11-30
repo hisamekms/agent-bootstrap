@@ -19,7 +19,10 @@ import {
   taskDelegation,
 } from "./delegation-panel.ts";
 import { taskStages } from "../../local-orchestrator/operator-estimates.ts";
-import { failureReason } from "../../local-orchestrator/operator-attention.ts";
+import {
+  failureReason,
+  workerNoChangesReason,
+} from "../../local-orchestrator/operator-attention.ts";
 import {
   goalPublishConfirmation,
   goalPrOpenGuidance,
@@ -258,9 +261,10 @@ function markdown(text: string) {
   );
 }
 
-type ReviewFindingsRenderer = (
+type ModelNoteRenderer = (
   findings: ReviewFindings,
   key: string,
+  kind?: "workerNote",
 ) => HTMLElement;
 
 function reviewFindingsExcerpt(blocks: MarkdownBlock[]) {
@@ -304,23 +308,26 @@ function reviewFindingsExcerpt(blocks: MarkdownBlock[]) {
   return { excerpt, clipped: false };
 }
 
-function reviewFindingsBlock(
+function modelNoteBlock(
   findings: ReviewFindings,
   key: string,
   opened: Set<string>,
+  kind?: "workerNote",
 ) {
+  const worker = kind === "workerNote";
+  const title = worker ? "Worker のメモ" : "Reviewer の指摘";
   const block = group(
     "div",
     "review-findings",
-    textElement("p", "Reviewer の指摘", "meta"),
+    textElement("p", title, "meta"),
   );
   if (findings === null || "withheld" in findings) {
     block.append(
       textElement(
         "p",
         findings === null
-          ? "Reviewer の指摘は残っていません。"
-          : "安全に表示できると確かめられなかったため、指摘を隠しました。",
+          ? `${title}は残っていません。`
+          : `安全に表示できると確かめられなかったため、${worker ? "メモ" : "指摘"}を隠しました。`,
         "meta",
       ),
     );
@@ -362,7 +369,9 @@ function reviewFindingsBlock(
     block.append(
       textElement(
         "p",
-        "指摘に資格情報らしい文字列があり、伏せています。",
+        worker
+          ? "（一部を伏せました）"
+          : "指摘に資格情報らしい文字列があり、伏せています。",
         "meta caution",
       ),
     );
@@ -3704,7 +3713,7 @@ function rejectedPaths(
 }
 
 const executorFailureLabels: Record<ExecutorFailure["reason"], string> = {
-  "no-changes": "変更なし",
+  "no-changes": "変更なしで停止",
   "path-violation": "パス違反",
   "executor-failed": "Executor の実行エラー",
   "executor-timeout": "Executor の時間切れ",
@@ -3715,10 +3724,10 @@ function failureCard(
   task: TaskDetail,
   command: string | undefined,
   retryActions: Node | undefined,
-  renderFindings: ReviewFindingsRenderer,
+  renderFindings: ModelNoteRenderer,
 ) {
   if (!task.failure) return [];
-  const { code, next, reviewFindings } = task.failure;
+  const { code, next, reviewFindings, workerNote } = task.failure;
   const { executorFailure } = task;
   const paths = executorFailure?.rejectedPaths ?? task.failure.rejectedPaths;
   const retry = command
@@ -3748,10 +3757,19 @@ function failureCard(
       ...(reviewFindings !== undefined
         ? [renderFindings(reviewFindings, `task:${task.id}:${task.retries}`)]
         : []),
+      ...(workerNote !== undefined
+        ? [
+            renderFindings(
+              workerNote,
+              `task-worker:${task.id}:${task.retries}`,
+              "workerNote",
+            ),
+          ]
+        : []),
       ...(paths?.length
         ? [sectionTitle("拒否されたパス"), rejectedPaths(paths)]
         : []),
-      ...(executorFailure?.report
+      ...(workerNote === undefined && executorFailure?.report
         ? [
             group(
               "details",
@@ -3850,7 +3868,7 @@ function taskDetail(
   command: string | undefined,
   retry: Node | undefined,
   hostCheckClear: Node | undefined,
-  renderFindings: ReviewFindingsRenderer,
+  renderFindings: ModelNoteRenderer,
 ) {
   const current = task.failure?.stage ?? task.stage;
   const showHostCheck =
@@ -6553,7 +6571,7 @@ function problemCard(
   focusConcierge: () => void,
   accepted: (problem: Problem, receipt: "retried" | "cancelled") => void,
   watch: Watch,
-  renderFindings: ReviewFindingsRenderer,
+  renderFindings: ModelNoteRenderer,
 ) {
   const first = rows[0]!;
   const { goalId, taskId } = first;
@@ -6607,6 +6625,15 @@ function problemCard(
               renderFindings(
                 row.reviewFindings,
                 `problem:${row.taskId}:${row.expectedRetries}`,
+              ),
+            ]
+          : []),
+        ...(row.kind === "task-failed" && row.workerNote !== undefined
+          ? [
+              renderFindings(
+                row.workerNote,
+                `problem-worker:${row.taskId}:${row.expectedRetries}`,
+                "workerNote",
               ),
             ]
           : []),
@@ -6727,8 +6754,8 @@ export function createHostPanel(
   const openedGoalGroups = new Set<string>();
   const goalDisclosures = new Set<string>();
   const openedReviewFindings = new Set<string>();
-  const renderReviewFindings: ReviewFindingsRenderer = (findings, key) =>
-    reviewFindingsBlock(findings, key, openedReviewFindings);
+  const renderReviewFindings: ModelNoteRenderer = (findings, key, kind) =>
+    modelNoteBlock(findings, key, openedReviewFindings, kind);
   const goalDecisionDisclosures = new Map<string, GoalDecisionDisclosure>();
   const draftedPlans = new Set<string>();
   // Empty-decomposition drafts keep the button but keep showing their status.
@@ -7111,6 +7138,25 @@ export function createHostPanel(
           { findings, output: open(problem.taskId, "出力") },
         ),
       );
+    const workerStopDetail = (
+      note: ReviewFindings | undefined,
+      id: string,
+      retries?: number,
+    ) =>
+      group(
+        "div",
+        "stack",
+        textElement("p", workerNoChangesReason, "body-text"),
+        ...(note !== undefined
+          ? [
+              renderReviewFindings(
+                note,
+                `goal-worker:${id}:${retries}`,
+                "workerNote",
+              ),
+            ]
+          : []),
+      );
     const watchFailure = (card: HTMLElement, taskId: string | null) => {
       if (!taskId) return;
       const failureItem = items.find(
@@ -7166,7 +7212,15 @@ export function createHostPanel(
           : goalAttentionCard(
               problemReason(rows),
               subject,
-              context.detail,
+              context.kind === "task-failed" &&
+                context.taskId &&
+                context.workerNote !== undefined
+                ? workerStopDetail(
+                    context.workerNote,
+                    context.taskId,
+                    context.expectedRetries,
+                  )
+                : context.detail,
               ...(problem.taskId ? [open(problem.taskId, "失敗の出力")] : []),
               problemActions(
                 operator,
@@ -7213,7 +7267,13 @@ export function createHostPanel(
         goalAttentionCard(
           failed ? failureReason(failed.code) : "Task に失敗",
           task,
-          `Task が失敗しました（${text}）。`,
+          failed?.code === "no-changes"
+            ? workerStopDetail(
+                failed.task?.workerNote,
+                task.id,
+                expectedRetries,
+              )
+            : `Task が失敗しました（${text}）。`,
           open(task.id, "失敗の出力"),
           ...(expectedRetries !== undefined
             ? [

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { createPreviewMethods } from "../spike/operator-ui/preview-fixtures.ts";
+import { workerNoChangesReason } from "../src/local-orchestrator/operator-attention.ts";
 import { goalPublishConfirmation } from "../src/publish/protocol.ts";
 import {
   goalDelegation,
@@ -5082,7 +5083,12 @@ test("Workplace Goal attention and Task detail confirm an offered retry override
 async function mountReviewFailure(
   t: TestContext,
   initialFindings: ReviewFindings,
-  { beyondLimit = false, includeProblem = true, rejectRetry = false } = {},
+  {
+    beyondLimit = false,
+    includeProblem = true,
+    rejectRetry = false,
+    workerStopped = false,
+  } = {},
 ) {
   const { elements, click, findAction } = hostDocument(t);
   const methods = createPreviewMethods(
@@ -5096,6 +5102,9 @@ async function mountReviewFailure(
   const goal = getGoal({ id: task.goalId });
   let retries = beyondLimit ? 3 : 1;
   let reviewFindings = initialFindings;
+  const code = workerStopped ? "no-changes" : "review-concern";
+  const note = () =>
+    workerStopped ? { workerNote: reviewFindings } : { reviewFindings };
   const retryBeyondLimit = () =>
     beyondLimit
       ? {
@@ -5111,7 +5120,18 @@ async function mountReviewFailure(
     params.id === id
       ? {
           ...task,
-          failure: { code: "review-concern", stage: "review", reviewFindings },
+          failure: {
+            code,
+            stage: "review",
+            ...note(),
+            ...(workerStopped && { next: workerNoChangesReason }),
+          },
+          ...(workerStopped && {
+            executorFailure: {
+              reason: "no-changes" as const,
+              report: "Duplicate note",
+            },
+          }),
           retries,
           canRetry: !beyondLimit,
           ...retryBeyondLimit(),
@@ -5124,13 +5144,13 @@ async function mountReviewFailure(
           ...result,
           nextAction: {
             kind: "failed",
-            code: "review-concern",
+            code,
             taskRef: task.ref,
             task: {
               id,
               title: task.title,
               retry: beyondLimit ? null : retries,
-              reviewFindings,
+              ...note(),
               ...retryBeyondLimit(),
             },
           },
@@ -5143,7 +5163,7 @@ async function mountReviewFailure(
           {
             ...failure,
             kind: "task-failed",
-            code: "review-concern",
+            code,
             at: goal.createdAt,
             ref: task.ref,
             goalId: goal.id,
@@ -5153,7 +5173,8 @@ async function mountReviewFailure(
             title: task.title,
             canRetry: !beyondLimit,
             expectedRetries: retries,
-            reviewFindings,
+            ...note(),
+            ...(workerStopped && { detail: workerNoChangesReason }),
             ...retryBeyondLimit(),
           },
         ]
@@ -5180,7 +5201,7 @@ async function mountReviewFailure(
   await settle();
   const output = findAction(`attention-task:${id}`, goals);
   assert.ok(output);
-  assert.equal(output.textContent, "出力");
+  assert.equal(output.textContent, workerStopped ? "失敗の出力" : "出力");
   const card = output.closest("article")!;
   return {
     host,
@@ -5200,6 +5221,62 @@ async function mountReviewFailure(
     },
   };
 }
+
+test("Worker notes render safely on the Goal, Task, and Problems cards", async (t) => {
+  const html = "<img src=x onerror=alert(1)>";
+  for (const [workerNote, expected] of [
+    [
+      { text: `1. \`src/cache.ts\`\n2. ${html} ［伏せ字］`, masked: true },
+      "（一部を伏せました）",
+    ],
+    [
+      { withheld: true },
+      "安全に表示できると確かめられなかったため、メモを隠しました。",
+    ],
+    [null, "Worker のメモは残っていません。"],
+  ] as const) {
+    await t.test(expected, async (t) => {
+      const { card, id, goals, click, elements, retriesSent } =
+        await mountReviewFailure(t, workerNote, { workerStopped: true });
+      const assertNote = (container: TestElement) => {
+        assert.match(container.visibleText, /変更なしで停止/);
+        assert.doesNotMatch(
+          container.visibleText,
+          /Executor の報告|Duplicate note/,
+        );
+        const note = container.querySelector(".review-findings")!;
+        assert.match(note.visibleText, /Worker のメモ/);
+        assert.ok(note.visibleText.includes(expected));
+        if (workerNote && "text" in workerNote) {
+          assert.ok(note.visibleText.includes(html));
+          assert.equal(note.querySelector("img"), undefined);
+          assert.equal(note.querySelector("code")?.textContent, "src/cache.ts");
+        }
+      };
+      assertNote(card);
+      click(id, goals);
+      await settle();
+      assertNote(goals.querySelector(".banner-danger")!);
+      elements.get("tab-problems")!.dispatchEvent(new Event("click"));
+      await settle();
+      assertNote(elements.get("problem-content")!);
+      assert.deepEqual(retriesSent, []);
+    });
+  }
+});
+
+test("the Goal attention card shows the Worker note without a Problems row", async (t) => {
+  const { card } = await mountReviewFailure(
+    t,
+    { text: "Clarify the Task scope.", masked: false },
+    { workerStopped: true, includeProblem: false },
+  );
+  assert.match(card.visibleText, /変更なしで停止/);
+  assert.match(
+    card.querySelector(".review-findings")!.visibleText,
+    /Worker のメモ.*Clarify the Task scope/,
+  );
+});
 
 test("review findings render safely on the Goal, Task, and Problems views and can be edited before retry", async (t) => {
   const html = "<img src=x onerror=alert(1)>";

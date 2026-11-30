@@ -79,6 +79,67 @@ test("Workplace validates retry override offers on each read surface", () => {
   }
 });
 
+test("Workplace validates Worker note shapes and failure placements", () => {
+  const task = (workerNote: unknown, code = "no-changes") => ({
+    failure: { code, workerNote },
+  });
+  const problems = (workerNote: unknown, code = "no-changes") => [
+    { kind: "task-failed", code, workerNote },
+  ];
+  for (const note of [
+    null,
+    { withheld: true },
+    { text: "**Stopped**", masked: false },
+  ]) {
+    assert.ok(validReviewFindings("task.get", task(note)));
+    assert.ok(validReviewFindings("problem.list", problems(note)));
+    assert.equal(
+      validReviewFindings("task.get", task(note, "candidate-failed")),
+      false,
+    );
+    assert.equal(
+      validReviewFindings("problem.list", problems(note, "review-concern")),
+      false,
+    );
+    assert.equal(
+      validReviewFindings("goal.get", {
+        nextAction: {
+          kind: "failed",
+          code: "no-changes",
+          task: { workerNote: note },
+        },
+      }),
+      true,
+    );
+    assert.equal(
+      validReviewFindings("goal.get", {
+        nextAction: {
+          kind: "failed",
+          code: "review-concern",
+          task: { workerNote: note },
+        },
+      }),
+      false,
+    );
+    assert.equal(
+      validReviewFindings("goal.get", {
+        nextAction: { kind: "failed", code: "no-changes", workerNote: note },
+      }),
+      false,
+    );
+    assert.equal(validReviewFindings("goal.list", [task(note)]), false);
+  }
+  for (const note of [
+    "plain text",
+    { withheld: true, text: "extra property" },
+    { text: "あ".repeat(6000), masked: false },
+    { text: "control\0character", masked: false },
+  ]) {
+    assert.equal(validReviewFindings("task.get", task(note)), false);
+    assert.equal(validReviewFindings("problem.list", problems(note)), false);
+  }
+});
+
 test("Workplace validates review findings on each detail surface", () => {
   const goal = (reviewFindings: unknown, code = "review-concern") => ({
     nextAction: { kind: "failed", code, task: { reviewFindings } },
