@@ -1,3 +1,4 @@
+import { isInstructionLayerCode } from "../instruction-layers.ts";
 import { createHash } from "node:crypto";
 import { humanReviewDigest } from "./human-review-paths.ts";
 import { rawAnswerLimit } from "./reviewer-answer.ts";
@@ -8,7 +9,10 @@ import {
   remoteGoalBranch,
 } from "../publish/journal.ts";
 import { codexFailureActions, isCodexFailureCode } from "../codex-exec.ts";
-import { executionDisplay } from "./execution-display.ts";
+import {
+  executionDisplay,
+  instructionFailureDisplay,
+} from "./execution-display.ts";
 import { escapeTerminalControls } from "./analysis.ts";
 import {
   builtInCredentialScanner,
@@ -547,13 +551,21 @@ export async function operatorProposal(
     proposal.kind === "host-check"
       ? store.getTask(proposal.content.taskId)?.content.title
       : undefined;
-  return screenOperatorProposal(
+  const displayed = await screenOperatorProposal(
     proposal,
     stateDirectory,
     scan,
     proposal.digest,
     taskTitle,
   );
+  if (displayed.kind === "host-check") return displayed;
+  const approvalFailure =
+    proposal.status === "pending"
+      ? instructionFailureDisplay(
+          store.latestProposalApprovalResult(proposal.id),
+        )
+      : undefined;
+  return { ...displayed, ...(approvalFailure && { approvalFailure }) };
 }
 
 type RawField = {
@@ -1313,6 +1325,17 @@ export function goalDiscardBinding(
   }
 }
 
+function taskInstructionFailureNext(
+  store: OrchestratorStore,
+  taskId: string,
+  code: string,
+) {
+  return store
+    .recentTaskExecutions(taskId)
+    .map(({ result }) => executionDisplay(result))
+    .find((execution) => execution.code === code)?.next;
+}
+
 function goalNextAction(
   store: OrchestratorStore,
   goal: Goal,
@@ -1363,8 +1386,13 @@ function goalNextAction(
     case "failed": {
       const task = store.getTask(reason.taskRef);
       const retryBeyondLimit = task && taskRetryOverride(store, task, goal);
+      const next =
+        task && isInstructionLayerCode(reason.code)
+          ? taskInstructionFailureNext(store, task.id, reason.code)
+          : undefined;
       return {
         ...reason,
+        ...(next && { next }),
         task: task && {
           id: task.id,
           title: task.content.title,
@@ -1402,6 +1430,12 @@ function goalSummary(
   const { id, ref, status, createdAt, content } = goal;
   const { progress } = facts;
   const decomposition = store.goalDecomposition(id);
+  const instructionFailure =
+    decomposition?.status === "failed" && decomposition.executionId
+      ? instructionFailureDisplay(
+          store.getExecution(decomposition.executionId)?.result,
+        )
+      : undefined;
   const turn = operatorGoalTurn(store, goal, facts, decomposition);
   const publish = goalPublishView(store, goal);
   const nextAction = goalNextAction(store, goal, facts, turn, publish);
@@ -1417,7 +1451,10 @@ function goalSummary(
     title: content.title,
     status,
     createdAt,
-    decomposition,
+    decomposition: decomposition && {
+      ...decomposition,
+      ...(instructionFailure && { instructionFailure }),
+    },
     slow: caution?.first ?? null,
     slowCount: caution?.count ?? 0,
     turn,
@@ -1727,7 +1764,8 @@ export function operatorTask(
     }));
   const failureNote =
     timing?.failureCode === "env-build-failed" ||
-    timing?.failureCode === "invalid-commit-subject"
+    timing?.failureCode === "invalid-commit-subject" ||
+    isInstructionLayerCode(timing?.failureCode)
       ? executions.find(({ code }) => code === timing.failureCode)?.next
       : undefined;
   const origin = category
@@ -2184,6 +2222,10 @@ function operatorProblemRows(
       taskRetryOverride(store, task, goal);
     const kind = code === "path-violation" ? "path-violation" : "task-failed";
     const label = failureLabel(code);
+    const next =
+      task && !row.resolved && isInstructionLayerCode(code)
+        ? taskInstructionFailureNext(store, task.id, code)
+        : undefined;
     const reason =
       code === "env-update-disabled"
         ? environmentUpdateDisabledReason
@@ -2202,11 +2244,12 @@ function operatorProblemRows(
       ...changeActions,
       ...(retryBeyondLimit && { retryBeyondLimit }),
       detail:
-        code === "needs-scope" && !row.resolved
+        next ??
+        (code === "needs-scope" && !row.resolved
           ? `${workerNeedsScopeReason}${canRetry || retryBeyondLimit ? "" : "再試行できません。"}`
           : code === "no-changes" && !row.resolved
             ? `${workerNoChangesReason}${canRetry || retryBeyondLimit ? "" : "再試行できません。"}`
-            : `${reason}${canRetry ? "再試行できます。" : retryBeyondLimit ? "" : "再試行できません。"}`,
+            : `${reason}${canRetry ? "再試行できます。" : retryBeyondLimit ? "" : "再試行できません。"}`),
       ...(rejectedPaths && { rejectedPaths }),
     };
   });

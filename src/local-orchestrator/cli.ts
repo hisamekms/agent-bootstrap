@@ -1,3 +1,4 @@
+import { isInstructionLayerCode } from "../instruction-layers.ts";
 import { isBunProfile } from "../sandbox-profiles.ts";
 import { tryLockVmJob } from "./vm-job.ts";
 import {
@@ -18,7 +19,11 @@ import {
   type AutoMerge,
   type PublishProvider,
 } from "../publish/port.ts";
-import { boundField, executionDisplay } from "./execution-display.ts";
+import {
+  boundField,
+  executionDisplay,
+  instructionFailureDisplay,
+} from "./execution-display.ts";
 import {
   GOAL_POLICIES,
   RULE_GATES,
@@ -888,7 +893,8 @@ async function execute(
               failure?.code === "env-update-disabled" ||
               failure?.code === "verification-infrastructure" ||
               failure?.code === "no-changes" ||
-              failure?.code === "needs-scope") && {
+              failure?.code === "needs-scope" ||
+              (failure && isInstructionLayerCode(failure.code))) && {
               code: failure.code,
               next: failure.next,
             }),
@@ -939,6 +945,12 @@ async function execute(
         )
           return refuse(io, "export-head-mismatch");
       }
+      const approvalFailure =
+        command.kind === "show" && proposal.status === "pending"
+          ? instructionFailureDisplay(
+              store.latestProposalApprovalResult(proposal.id),
+            )
+          : undefined;
       await writeCheckedJson({
         ...(await proposalDecisionPreview(
           directory,
@@ -946,6 +958,7 @@ async function execute(
           command.kind,
           scan,
         )),
+        ...(approvalFailure && { approvalFailure }),
         ...(command.kind === "show" &&
         proposal.kind === "goal" &&
         proposal.status === "approved"

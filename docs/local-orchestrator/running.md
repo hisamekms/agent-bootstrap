@@ -1030,8 +1030,8 @@ descendants of a matching directory. `*` matches within one path
 segment, and `**` occupies a whole segment and matches zero or more
 segments. The host compares the Goal base with the candidate commit,
 including the source and destination of renames and changes to modes and
-symlinks. Omitting the setting or using an empty list adds no review
-requirements.
+symlinks. Root `AGENTS.md` and files under `.agent-bootstrap/actors/`
+always require human review. The private list adds to these defaults.
 
 When a candidate matches, Workplace shows **人の確認が必要なパス**. A person
 answers the integration gate in Workplace and confirms the listed
@@ -1039,6 +1039,44 @@ protected paths before integrating. This requirement takes precedence
 over delegation rules and Goal and Task overrides. The journal records
 the paths and the reason `human-review-paths`. The host checks the
 current private policy again before advancing the Goal branch.
+
+### Project and per-actor instructions
+
+Put shared rules in the repository-root `AGENTS.md`. Put actor-specific
+rules in `.agent-bootstrap/actors/planner.md`, `executor.md`, or
+`reviewer.md` in that directory. Researcher Tasks use the Executor's file.
+Both Task and approval reviews use the Reviewer's file.
+
+The host reads committed Git objects. Task runs and their retries use the
+Goal base, the version pinned from merged local `main`. The Planner and
+approval Reviewer use the pinned base or planning commit when available.
+For a new Goal they use local `main`. The Planner can fall back to the
+session's committed snapshot. An approval linked to a Goal with neither
+pin receives product invariants only. Changes in a candidate only affect runs
+whose pinned commit includes the change after it merges.
+
+Upper layers win. Product invariants come first, then root `AGENTS.md`,
+the actor's file, and the Task and accompanying notes. Project settings
+have no free-text instruction layer. Lower layers can add constraints.
+The host enforces scope, budgets, tools and network access from settings.
+
+The limits are 32 KiB per file and 48 KiB for the assembled document,
+including framing. Direct symlinks and other non-regular entries, invalid
+UTF-8, and NUL bytes fail before the actor starts. Git treats paths under
+a symlinked parent as absent. Missing files are recorded as absent. Empty
+files are present. Error codes are
+`instruction-layer-too-large`, `instruction-layer-invalid`, and
+`instruction-layer-unreadable`. Fix the file on `main` through human review.
+A pinned Goal needs a new base that contains the fix before retrying.
+
+The integration journal records the base, assembled SHA-256 digest, and
+each layer's presence, path where applicable, byte count and digest before
+each run. Planner and approval Reviewer record the same evidence in the
+execution event log and include the latest invocation's record in the
+execution result. The host delivers the document through a read-only
+`/review/instruction-layers.txt` input. The `concierge.md` name is reserved
+for interactive Concierge, whose runtime currently has no layer delivery
+channel.
 
 ### Require a commit convention
 

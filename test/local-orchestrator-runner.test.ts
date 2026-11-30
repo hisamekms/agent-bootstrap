@@ -1,3 +1,13 @@
+import { createHash } from "node:crypto";
+import { mkdirSync, writeFileSync, symlinkSync } from "node:fs";
+import { join } from "node:path";
+import { readTargetInstructionLayers } from "../src/local-orchestrator/concierge.ts";
+import {
+  readInstructionLayers,
+  INSTRUCTION_LAYER_MAX_BYTES,
+  INSTRUCTION_LAYERS_FILE,
+} from "../src/instruction-layers.ts";
+import { fixtureGit, initConfigRepo } from "./config-fixture.ts";
 import { createCredentialScanner } from "../src/local-orchestrator/credential-scan.ts";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
@@ -18,6 +28,8 @@ import {
 import { MICROSANDBOX_LIMITS } from "../src/microsandbox.ts";
 import type { ReviewerPlan, ReviewerRun } from "../src/trusted-host.ts";
 import { operatorAction } from "../src/local-orchestrator/operator-api.ts";
+import { operatorProposal } from "../src/local-orchestrator/operator-read.ts";
+import { isProposal } from "../src/operator-ui/web/protocol.ts";
 import {
   openTestStore,
   orchestratorFixture,
@@ -103,6 +115,12 @@ function runner(store: OrchestratorStore, overrides: Partial<RunnerDeps> = {}) {
     runReviewer: async (_, id) =>
       response(id, { decision: "approve", reasons: ["Fits the goal"] }),
     context: async () => [],
+    instructionLayers: (commit, role) =>
+      readInstructionLayers(
+        { instructionFile: async () => ({ state: "absent" }) },
+        commit,
+        role,
+      ),
     ...overrides,
   });
 }
@@ -1257,7 +1275,7 @@ test("Planner discards answers over 64 KiB after harness extraction", async () =
   });
   const id = await work.requestPlanner(goalRequest);
   await work.drain();
-  assert.deepEqual(store.getExecution(id)?.result, {
+  assert.partialDeepStrictEqual(store.getExecution(id)?.result, {
     code: "contract-violation",
     attempts: 2,
     costUsd: 0.25,
@@ -1315,7 +1333,7 @@ test("Reviewer sees only digest-bound approval files and registers an approved t
       );
       assert.deepEqual(
         plan.sandbox.readOnlyFiles?.map((file) => file.path),
-        ["proposal.json", "goal.json"],
+        ["proposal.json", "goal.json", INSTRUCTION_LAYERS_FILE],
       );
       assert.deepEqual(JSON.parse(file(plan, "proposal.json")), {
         id: proposal.id,
@@ -1511,7 +1529,7 @@ test("Reviewer rechecks policy before recording an in-flight verdict", async () 
   });
   const id = await work.requestApproval(proposal.id);
   await work.drain();
-  assert.deepEqual(store.getExecution(id)?.result, {
+  assert.partialDeepStrictEqual(store.getExecution(id)?.result, {
     code: "approval-forbidden",
     proposalId: proposal.id,
     costUsd: 0.125,
@@ -1864,4 +1882,317 @@ test("Task content rejects unsafe update package names and missing key paths", (
     assert.throws(() =>
       validateTaskContent({ ...planned, paths, environment: update(["pkg"]) }),
     );
+});
+
+test("Planner delivers the pinned private base on each attempt and audits before invocation", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store, root } = state;
+  const gitRoot = initConfigRepo(join(root, "project"));
+  writeFileSync(join(gitRoot, "AGENTS.md"), "TARGET MAIN");
+  fixtureGit(gitRoot, "add", "AGENTS.md");
+  fixtureGit(gitRoot, "commit", "-m", "target rules");
+  const main = fixtureGit(gitRoot, "rev-parse", "HEAD");
+  const bare = join(root, "repository.git");
+  fixtureGit(root, "init", "--bare", "--template=", bare);
+  const git = (...args: string[]) =>
+    fixtureGit(root, `--git-dir=${bare}`, `--work-tree=${root}`, ...args);
+  mkdirSync(join(root, ".agent-bootstrap/actors"), { recursive: true });
+  writeFileSync(join(root, "AGENTS.md"), "PINNED BASE");
+  writeFileSync(
+    join(root, ".agent-bootstrap/actors/planner.md"),
+    "PINNED PLANNER",
+  );
+  git("add", "AGENTS.md", ".agent-bootstrap");
+  git("commit", "-m", "pin base");
+  const base = git("rev-parse", "HEAD");
+  assert.equal(
+    (
+      await readTargetInstructionLayers(
+        root,
+        gitRoot,
+        base,
+        "Planner",
+        "planning",
+      )
+    ).goalRepository,
+    true,
+  );
+  writeFileSync(join(root, "AGENTS.md"), "CANDIDATE RULES");
+  git("add", "AGENTS.md");
+  git("commit", "-m", "candidate changes");
+  writeFileSync(join(root, "AGENTS.md"), "DIRTY WORKTREE");
+  const goalId = registerGoal(store);
+  store.recordGoalCommit(goalId, base, "base");
+  const digests: string[] = [];
+  const work = runner(store, {
+    currentMain: async () => main,
+    instructionLayers: (...args) =>
+      readTargetInstructionLayers(root, gitRoot, ...args),
+    async context(commit, goalRepository) {
+      assert.equal(commit, base);
+      assert.equal(goalRepository, true);
+      return [];
+    },
+    async runPlanner(plan, invocationId, context) {
+      const document = file(plan, INSTRUCTION_LAYERS_FILE);
+      assert.match(document, /\nPINNED BASE\n/);
+      assert.match(document, /\nPINNED PLANNER\n/);
+      assert.doesNotMatch(
+        document,
+        /TARGET MAIN|CANDIDATE RULES|DIRTY WORKTREE/,
+      );
+      const executionId = context?.retryOfExecutionId ?? invocationId;
+      const evidence = store.listEvents({
+        subjectId: executionId,
+        limit: 1,
+      })[0];
+      const digest = createHash("sha256").update(document).digest("hex");
+      digests.push(digest);
+      assert.partialDeepStrictEqual(evidence, {
+        kind: "execution.instruction-layers",
+        data: {
+          invocationId,
+          instructionLayers: {
+            base,
+            digest,
+            layers: [
+              { name: "product-invariants", present: true },
+              { name: "project-settings", present: false },
+              { name: "agents-md", present: true, bytes: 11 },
+              { name: "role", present: true, bytes: 14 },
+            ],
+          },
+        },
+      });
+      assert.doesNotMatch(
+        JSON.stringify(evidence),
+        /PINNED BASE|PINNED PLANNER/,
+      );
+      return response(
+        invocationId,
+        digests.length === 1 ? {} : { tasks: [task] },
+      );
+    },
+  });
+  const executionId = store.enqueueGoalDecomposition(goalId);
+  assert.ok(executionId);
+  await work.drain();
+  assert.equal(new Set(digests).size, 2);
+  assert.partialDeepStrictEqual(store.getExecution(executionId), {
+    status: "succeeded",
+    result: { attempts: 2, instructionLayers: { base, digest: digests[1] } },
+  });
+});
+
+test("approval Reviewer reads target-main object bytes and records absent layers", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store, root } = state;
+  const project = initConfigRepo(join(root, "project"));
+  writeFileSync(join(project, "AGENTS.md"), "ON MAIN");
+  fixtureGit(project, "add", "AGENTS.md");
+  fixtureGit(project, "commit", "-m", "target rules");
+  const base = fixtureGit(project, "rev-parse", "HEAD");
+  writeFileSync(join(project, "AGENTS.md"), "UNCOMMITTED");
+  enableGoalAgentApproval(store);
+  const proposal = store.proposeGoal(goal, plannerOrigin);
+  const work = runner(store, {
+    currentMain: async () => base,
+    instructionLayers: (...args) =>
+      readTargetInstructionLayers(root, project, ...args),
+    async runReviewer(plan, id) {
+      const document = file(plan, INSTRUCTION_LAYERS_FILE);
+      assert.match(document, /\nON MAIN\n/);
+      assert.doesNotMatch(document, /UNCOMMITTED/);
+      const evidence = store.listEvents({ subjectId: id, limit: 1 })[0];
+      assert.partialDeepStrictEqual(evidence, {
+        kind: "execution.instruction-layers",
+        data: {
+          invocationId: id,
+          instructionLayers: {
+            base,
+            digest: createHash("sha256").update(document).digest("hex"),
+            layers: [
+              { name: "product-invariants", present: true },
+              { name: "project-settings", present: false },
+              { name: "agents-md", present: true, bytes: 7 },
+              {
+                name: "role",
+                path: ".agent-bootstrap/actors/reviewer.md",
+                present: false,
+              },
+            ],
+          },
+        },
+      });
+      return response(id, { decision: "approve", reasons: [] });
+    },
+  });
+  const id = await work.requestApproval(proposal.id);
+  await work.drain();
+  const evidence = store
+    .listEvents({ subjectId: id, limit: 10 })
+    .find(({ kind }) => kind === "execution.instruction-layers")!;
+  assert.ok(
+    evidence.data &&
+      typeof evidence.data === "object" &&
+      "instructionLayers" in evidence.data,
+  );
+  assert.partialDeepStrictEqual(store.getExecution(id), {
+    status: "succeeded",
+    result: { instructionLayers: evidence.data.instructionLayers },
+  });
+});
+
+test("Planner rejects bad committed layers before writing attempt evidence or launching", async () => {
+  const plannerFile = ".agent-bootstrap/actors/planner.md";
+  for (const [name, code, create] of [
+    [
+      "too large",
+      "instruction-layer-too-large",
+      (project: string) => {
+        writeFileSync(
+          join(project, "AGENTS.md"),
+          Buffer.alloc(INSTRUCTION_LAYER_MAX_BYTES + 1, 65),
+        );
+      },
+    ],
+    [
+      "combined too large",
+      "instruction-layer-too-large",
+      (project: string) => {
+        mkdirSync(join(project, ".agent-bootstrap/actors"), {
+          recursive: true,
+        });
+        for (const path of ["AGENTS.md", plannerFile])
+          writeFileSync(
+            join(project, path),
+            Buffer.alloc(INSTRUCTION_LAYER_MAX_BYTES, 65),
+          );
+      },
+    ],
+    [
+      "invalid UTF-8",
+      "instruction-layer-invalid",
+      (project: string) => {
+        writeFileSync(join(project, "AGENTS.md"), Buffer.from([0xc3, 0x28]));
+      },
+    ],
+    [
+      "embedded NUL",
+      "instruction-layer-invalid",
+      (project: string) => {
+        writeFileSync(join(project, "AGENTS.md"), "valid\0except for NUL");
+      },
+    ],
+    [
+      "symlink",
+      "instruction-layer-invalid",
+      (project: string) => {
+        symlinkSync("README.md", join(project, "AGENTS.md"));
+      },
+    ],
+    [
+      "directory",
+      "instruction-layer-invalid",
+      (project: string) => {
+        mkdirSync(join(project, "AGENTS.md"));
+        writeFileSync(join(project, "AGENTS.md/rules.md"), "contents");
+      },
+    ],
+    ["missing object", "instruction-layer-unreadable", () => {}],
+  ] as const) {
+    using state = orchestratorFixture("local-runner-");
+    const { store, root } = state;
+    const project = initConfigRepo(join(root, "project"));
+    create(project);
+    fixtureGit(project, "add", ".");
+    fixtureGit(project, "commit", "--allow-empty", "-m", name);
+    const commit =
+      name === "missing object"
+        ? "0".repeat(40)
+        : fixtureGit(project, "rev-parse", "HEAD");
+    const work = runner(store, {
+      currentMain: async () => commit,
+      instructionLayers: (...args) =>
+        readTargetInstructionLayers(root, project, ...args),
+      context: async () =>
+        assert.fail("invalid input must fail before context is opened"),
+      runPlanner: async () =>
+        assert.fail("invalid input must stop before sandbox launch"),
+    });
+    const id = await work.requestPlanner(goalRequest);
+    await work.drain();
+    const path = name === "combined too large" ? plannerFile : "AGENTS.md";
+    assert.partialDeepStrictEqual(store.getExecution(id), {
+      status: "failed",
+      result: {
+        code,
+        attempts: 0,
+        next: `Fix ${path} on the target's main through human review, then retry.`,
+      },
+    });
+    assert.ok(
+      !store
+        .listEvents({ subjectId: id, limit: 10 })
+        .some(({ kind }) => kind === "execution.instruction-layers"),
+    );
+  }
+});
+
+test("a failed pre-run layer audit write prevents a Planner sandbox", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  store.recordExecutionInstructionLayers = () => {
+    throw new Error("simulated audit write failure");
+  };
+  let launched = false;
+  const work = runner(store, {
+    async runPlanner(_, id) {
+      launched = true;
+      return response(id, { goals: [goal] });
+    },
+  });
+  const id = await work.requestPlanner(goalRequest);
+  await work.drain();
+  assert.equal(launched, false);
+  assert.partialDeepStrictEqual(store.getExecution(id), {
+    status: "failed",
+    result: { code: "host-error", attempts: 0 },
+  });
+});
+
+test("approval instruction errors stop model retries and surface on the pending proposal", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store, root } = state;
+  const project = initConfigRepo(join(root, "project"));
+  writeFileSync(join(project, "AGENTS.md"), Buffer.from([0]));
+  fixtureGit(project, "add", "AGENTS.md");
+  fixtureGit(project, "commit", "-m", "invalid rule");
+  const base = fixtureGit(project, "rev-parse", "HEAD");
+  enableGoalAgentApproval(store);
+  const proposal = store.proposeGoal(goal, plannerOrigin);
+  const work = runner(store, {
+    currentMain: async () => base,
+    autoApproveRegistrations: true,
+    instructionLayers: (...args) =>
+      readTargetInstructionLayers(root, project, ...args),
+    runReviewer: async () =>
+      assert.fail("invalid instruction must prevent approval launch"),
+  });
+  const id = await work.requestApproval(proposal.id);
+  await work.drain();
+  await work.drain();
+  const approvalFailure = {
+    code: "instruction-layer-invalid",
+    next: "Fix AGENTS.md on the target's main through human review, then retry.",
+  };
+  assert.partialDeepStrictEqual(store.getExecution(id), {
+    status: "failed",
+    result: approvalFailure,
+  });
+  assert.equal(store.canRequestIntegrationApproval(proposal.id), false);
+  assert.equal(store.getProposal(proposal.id)?.status, "pending");
+  const displayed = await operatorProposal(store, root, proposal.id);
+  assert.ok(isProposal(displayed));
+  assert.partialDeepStrictEqual(displayed, { approvalFailure });
 });

@@ -148,7 +148,7 @@ test("Codex Worker diagnostics preserve the default command and report bounded f
   // Hash of the default script with the pinned Codex binary.
   assert.equal(
     createHash("sha256").update(normal.argv[2]!).digest("hex"),
-    "e4d1112efb50bfc934bf554d8aede7f16d388e816a4343d0d91f8c7a8e8e1188",
+    "9ea5f6dd2ddbfc5544035ac108eb9079b5ca0d0a7eca59942eaa72a939040a94",
   );
 
   const directory = mkdtempSync(join(tmpdir(), "bootstrap-codex-worker-"));

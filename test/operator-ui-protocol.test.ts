@@ -410,6 +410,24 @@ test("proposal messages reject malformed field markers, controls, and review evi
     modelText: { verdict: "pass", findings: { withheld: true } },
   };
   assert.ok(isProposal(details));
+  const approvalFailure = {
+    code: "instruction-layer-invalid",
+    next: "Fix AGENTS.md on the target's main through human review, then retry.",
+  };
+  assert.ok(isProposal({ ...details, approvalFailure }));
+  assert.ok(!isProposal({ ...details, status: "approved", approvalFailure }));
+  assert.ok(
+    !isProposal({
+      ...details,
+      approvalFailure: { ...approvalFailure, code: "host-error" },
+    }),
+  );
+  assert.ok(
+    !isProposal({
+      ...details,
+      approvalFailure: { ...approvalFailure, next: "first\nsecond" },
+    }),
+  );
   const scopeException = {
     ...details,
     effectivePolicy: "human",

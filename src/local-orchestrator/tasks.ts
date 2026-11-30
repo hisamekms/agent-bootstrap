@@ -72,6 +72,11 @@ import {
   MAX_REVISIONS,
   NOTE_LIMIT_BYTES,
 } from "../integration-journal.ts";
+import {
+  AGENTS_INSTRUCTION_PATH,
+  InstructionLayerError,
+  isInstructionLayerCode,
+} from "../instruction-layers.ts";
 import { checkPrivateDirectory } from "../private-journal.ts";
 import {
   ReviewedIntegration,
@@ -567,6 +572,7 @@ export function createTaskExecutor(options: {
     git: LocalGitIntegration,
     journal: IntegrationJournal,
     declarations: readonly HostCheckDeclaration[] = [],
+    instructionLayersBase?: string,
   ) {
     const worker = options.worker(task.content.profile);
     const { reviewer } = options;
@@ -687,6 +693,7 @@ export function createTaskExecutor(options: {
       journal,
       {
         tree: {},
+        ...(instructionLayersBase !== undefined && { instructionLayersBase }),
         scopeRequestPaths: task.content.paths,
         ...(operatorInstruction && { operatorInstruction }),
         ...(commits && { commits }),
@@ -865,23 +872,36 @@ export function createTaskExecutor(options: {
           );
         }
         await git.targetId();
-        const base =
-          goal.baseCommit ??
-          goal.planningCommit ??
-          options.snapshotCommit ??
-          (await localMainCommit(repoRoot));
-        await importGoalBase(repoRoot, repository, base);
+        let base: string;
+        try {
+          base =
+            goal.baseCommit ??
+            goal.planningCommit ??
+            options.snapshotCommit ??
+            (await localMainCommit(repoRoot));
+          await importGoalBase(repoRoot, repository, base);
+          if (!(await git.hasInstructionCommit(base)))
+            throw new GitIntegrationError("invalid-object");
+        } catch {
+          throw new InstructionLayerError(
+            "instruction-layer-unreadable",
+            AGENTS_INSTRUCTION_PATH,
+          );
+        }
         store.recordGoalCommit(goal.id, base, "base");
         await git.initializeGoalBranch(base);
         if ((await git.head()) !== base)
           throw new TaskError("goal-base-mismatch");
       }
 
+      const pinnedBase = store.getGoal(goal.id)?.baseCommit;
+      if (!pinnedBase) throw new TaskError("goal-base-mismatch");
       return taskFlow(
         task,
         git,
         taskJournal(directory, task.id, task.retries),
         readHostChecks(),
+        pinnedBase,
       ).flow;
     },
     async resumeHostChecks() {
@@ -1201,6 +1221,7 @@ export async function runTask(
         error instanceof CommitMessageError ||
         error instanceof WorkerNoChangesError ||
         error instanceof EnvironmentError ||
+        error instanceof InstructionLayerError ||
         error instanceof SecretTestRequiredError ||
         (error instanceof GitIntegrationError &&
           (error.code === "unsafe-input-symlink" ||
@@ -1220,6 +1241,7 @@ export async function runTask(
       if (error instanceof WorkerNeedsScopeError)
         scopeRequest = error.scopeRequest;
       if (error instanceof SecretTestRequiredError) next = error.next;
+      if (error instanceof InstructionLayerError) next = error.next;
       if (error instanceof DeclarationError) next = error.message;
       if (error instanceof CommitMessageError) next = error.message;
     }
@@ -1289,7 +1311,8 @@ export async function runTask(
                     ? { next: codexFailureActions[failure] }
                     : (failure === "invalid-commit-subject" ||
                           failure === "secret-test-required" ||
-                          failure === "env-build-failed") &&
+                          failure === "env-build-failed" ||
+                          isInstructionLayerCode(failure)) &&
                         next
                       ? { next }
                       : {}),
@@ -1556,12 +1579,20 @@ export async function runTask(
       return;
     }
   } catch (error) {
-    code =
-      error instanceof ClaudeRunError || error instanceof EnvironmentError
-        ? error.code
-        : error instanceof TaskError
-          ? error.message
-          : "host-error";
+    if (error instanceof InstructionLayerError) {
+      // A missing Goal base can fail during setup, before an actor plan exists.
+      const worker = await execute("Executor", "task", undefined, async () => {
+        throw error;
+      });
+      code = worker.failure ?? error.code;
+    } else {
+      code =
+        error instanceof ClaudeRunError || error instanceof EnvironmentError
+          ? error.code
+          : error instanceof TaskError
+            ? error.message
+            : "host-error";
+    }
   }
   store.failTask(
     task.id,

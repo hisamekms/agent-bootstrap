@@ -753,6 +753,15 @@ function proposalWarnings(
   const hidden = proposalWithheldFields(proposal);
   const gates = [...new Set([...pendingGates, ...proposal.loosening])];
   return [
+    ...(proposal.approvalFailure
+      ? [
+          textElement(
+            "p",
+            `${failureReason(proposal.approvalFailure.code)}。 ${proposal.approvalFailure.next}`,
+            "warning",
+          ),
+        ]
+      : []),
     ...("expectedToolchainProfile" in proposal &&
     proposal.expectedToolchainProfile
       ? [
@@ -3809,7 +3818,11 @@ function failureCard(
         "div",
         "rowline",
         chip("失敗", "danger"),
-        textElement("code", code, "grow"),
+        textElement(
+          "code",
+          code.startsWith("instruction-layer-") ? failureReason(code) : code,
+          "grow",
+        ),
         ...(retry ? [retry.copy, retry.status] : []),
       ),
       // The scope request below already explains a needs-scope stop.
@@ -7719,9 +7732,16 @@ export function createHostPanel(
         "span",
         decomposition.blockedReason
           ? "Planner を待ち行列に追加できませんでした。"
-          : decomposition.status === "timed-out"
-            ? "Planner の実行が時間切れになりました。"
-            : "Planner の実行を完了できませんでした。",
+          : decomposition.instructionFailure
+            ? [
+                failureReason(decomposition.instructionFailure.code),
+                decomposition.instructionFailure.next,
+              ]
+                .filter(Boolean)
+                .join("。")
+            : decomposition.status === "timed-out"
+              ? "Planner の実行が時間切れになりました。"
+              : "Planner の実行を完了できませんでした。",
         "muted",
       );
       status.setAttribute("role", "status");
@@ -8173,7 +8193,7 @@ export function createHostPanel(
                 task.id,
                 expectedRetries,
               )
-            : `Task が失敗しました（${text}）。`,
+            : (failed?.next ?? `Task が失敗しました（${text}）。`),
           open(task.id, "失敗の出力"),
           ...(expectedRetries !== undefined
             ? [

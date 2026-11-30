@@ -3,6 +3,10 @@ import { createHash } from "node:crypto";
 import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  validInstructionLayersRecord,
+  type InstructionLayersRecord,
+} from "./instruction-layers.ts";
+import {
   scopeRequestInvalidCauses,
   validScopeRequestPaths,
   type ScopeRequestEvidence,
@@ -102,6 +106,13 @@ type EnvironmentPaths = { readonly changedPaths?: readonly string[] };
 type EventDetails = {
   requested: {
     readonly operatorInstructionDigest?: string;
+    readonly instructionLayers?: { readonly worker: InstructionLayersRecord };
+  };
+  "revision.requested": {
+    readonly instructionLayers?: { readonly worker: InstructionLayersRecord };
+  };
+  "review.authorized": {
+    readonly instructionLayers?: { readonly reviewer: InstructionLayersRecord };
   };
   denied: {
     readonly notes?: string;
@@ -200,6 +211,19 @@ function validMessageTruncation(value: unknown): boolean {
   );
 }
 
+function validIntegrationInstructions(kind: Kind, value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const role = kind === "review.authorized" ? "Reviewer" : "Worker";
+  const key = role === "Reviewer" ? "reviewer" : "worker";
+  const record = (value as Record<string, unknown>)[key];
+  return (
+    Object.keys(value).length === 1 &&
+    Object.hasOwn(value, key) &&
+    validInstructionLayersRecord(record, role) &&
+    record.base !== null
+  );
+}
+
 function decode(value: unknown): IntegrationEvent {
   if (!value || typeof value !== "object" || Array.isArray(value))
     throw new Error("Invalid integration event");
@@ -230,6 +254,16 @@ function decode(value: unknown): IntegrationEvent {
   if (typeof kind !== "string" || !Object.hasOwn(eventFields, kind))
     throw new Error("Invalid integration event kind");
   const expected = eventFields[kind as Kind];
+  const hasInstructionLayers =
+    (kind === "requested" ||
+      kind === "revision.requested" ||
+      kind === "review.authorized") &&
+    Object.hasOwn(data, "instructionLayers");
+  if (
+    hasInstructionLayers &&
+    !validIntegrationInstructions(kind, data.instructionLayers)
+  )
+    throw new Error("Invalid integration event fields");
   const hasOperatorInstructionDigest =
     kind === "requested" && Object.hasOwn(data, "operatorInstructionDigest");
   if (
@@ -358,6 +392,7 @@ function decode(value: unknown): IntegrationEvent {
   )
     throw new Error("Invalid integration event fields");
   const optional = [
+    hasInstructionLayers,
     hasOperatorInstructionDigest,
     hasChangedPaths,
     hasFailure,

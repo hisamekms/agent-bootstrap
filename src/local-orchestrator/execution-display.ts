@@ -1,3 +1,7 @@
+import {
+  isInstructionLayerCode,
+  isInstructionLayerNext,
+} from "../instruction-layers.ts";
 import { declarationFailureNote } from "../environments/declarations.ts";
 import { codexFailureActions, isCodexFailureCode } from "../codex-exec.ts";
 import { escapeTerminalControls } from "./analysis.ts";
@@ -49,14 +53,18 @@ export function executionDisplay(result: unknown): {
         ? workerNeedsScopeReason
         : isCodexFailureCode(code)
           ? codexFailureActions[code]
-          : "next" in result &&
-              typeof result.next === "string" &&
-              (code === "secret-test-required" ||
-                code === "env-missing" ||
-                (code === "env-build-failed" &&
-                  result.next === declarationFailureNote))
+          : isInstructionLayerCode(code) &&
+              "next" in result &&
+              isInstructionLayerNext(result.next)
             ? result.next
-            : undefined;
+            : "next" in result &&
+                typeof result.next === "string" &&
+                (code === "secret-test-required" ||
+                  code === "env-missing" ||
+                  (code === "env-build-failed" &&
+                    result.next === declarationFailureNote))
+              ? result.next
+              : undefined;
   return {
     code: escapeTerminalControls(boundField(code)),
     ...(errorClass && { errorClass }),
@@ -64,4 +72,9 @@ export function executionDisplay(result: unknown): {
       next: escapeTerminalControls(boundField(next)),
     }),
   };
+}
+
+export function instructionFailureDisplay(result: unknown) {
+  const { code, next } = executionDisplay(result);
+  if (isInstructionLayerCode(code) && next) return { code, next };
 }

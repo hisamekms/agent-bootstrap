@@ -18,6 +18,12 @@ import {
   type TreeChange,
 } from "./git-integration.ts";
 import {
+  INSTRUCTION_LAYERS_FILE,
+  instructionLayersRecord,
+  readInstructionLayers,
+  type InstructionLayerRole,
+} from "./instruction-layers.ts";
+import {
   EXECUTOR_PATHS_NOTE_LIMIT_BYTES,
   EXECUTOR_REPORT_LIMIT_BYTES,
   IntegrationJournal,
@@ -121,7 +127,9 @@ type IntegrationGit = Pick<
   | "candidateMessage"
   | "listTree"
   | "protectedPaths"
+  | "instructionFile"
 >;
+type RunInstructions = Awaited<ReturnType<typeof readInstructionLayers>>;
 
 /** Extra sandbox inputs for model-driven roles. Verification gets none. */
 type RoleSandbox = Pick<
@@ -320,6 +328,8 @@ type EnvironmentCandidate = {
 
 type Plan = {
   readonly operatorInstruction?: Uint8Array;
+  /** The pinned Goal base can differ from the current integration head. */
+  readonly instructionLayersBase?: string;
   readonly ensureEnvironment?: EnsureTaskEnvironment;
   readonly previousAttempt?: IntegrationJournal;
   readonly prepareEnvironmentUpdate?: (
@@ -760,6 +770,9 @@ export class ReviewedIntegration {
     if ((plan.path === undefined) === (plan.tree === undefined))
       throw new Error("A plan needs exactly one of path and tree");
     this.#plan = {
+      ...(plan.instructionLayersBase !== undefined && {
+        instructionLayersBase: plan.instructionLayersBase,
+      }),
       ...(plan.operatorInstruction && {
         operatorInstruction: new Uint8Array(plan.operatorInstruction),
       }),
@@ -946,8 +959,23 @@ export class ReviewedIntegration {
     }
   }
 
-  async #review(pin: PinnedCandidate, diff: Uint8Array, id?: string) {
+  async #readInstructions(role: InstructionLayerRole) {
+    const base = this.#plan.instructionLayersBase;
+    if (base === undefined) return;
+    const instructions = await readInstructionLayers(this.#git, base, role);
+    await this.#plan.scanCandidate?.(instructions.bytes);
+    return instructions;
+  }
+
+  async #review(
+    pin: PinnedCandidate,
+    diff: Uint8Array,
+    instructions: RunInstructions | undefined,
+    id?: string,
+  ) {
     const files = await this.#candidateFiles(pin, diff);
+    if (instructions)
+      files.push({ path: INSTRUCTION_LAYERS_FILE, bytes: instructions.bytes });
     files.push(...this.#operatorFiles());
     if (this.#plan.tree)
       files.push({
@@ -1019,6 +1047,20 @@ export class ReviewedIntegration {
       : [];
   }
 
+  #workerFiles(
+    files: readonly SandboxFile[],
+    instructions: RunInstructions | undefined,
+  ): SandboxFile[] {
+    return [
+      ...(instructions
+        ? [{ path: INSTRUCTION_LAYERS_FILE, bytes: instructions.bytes }]
+        : []),
+      ...files,
+      ...this.#operatorFiles(),
+      ...this.#suiteFiles(),
+    ];
+  }
+
   async prepare(): Promise<PinnedCandidate & { review: Review }> {
     await this.prepareCandidate();
     return this.reviewCandidate();
@@ -1031,11 +1073,17 @@ export class ReviewedIntegration {
     const base = await this.#git.head();
     const target = await this.#target();
     const instruction = this.#plan.operatorInstruction;
+    const instructions = this.#plan.rebaseEnvironment
+      ? undefined
+      : await this.#readInstructions("Worker");
     await append({
       kind: "requested",
       target,
       base,
       ...(instruction && { operatorInstructionDigest: sha256(instruction) }),
+      ...(instructions && {
+        instructionLayers: { worker: instructionLayersRecord(instructions) },
+      }),
     });
     if (this.#plan.rebaseEnvironment || this.#plan.prepareEnvironmentUpdate) {
       if (!id) throw new EnvironmentError();
@@ -1066,14 +1114,15 @@ export class ReviewedIntegration {
         base,
         undefined,
         [],
+        instructions,
         id,
         updated.candidate,
       );
     }
     if (this.#plan.tree)
-      return this.#produceTree(append, base, undefined, [], id);
+      return this.#produceTree(append, base, undefined, [], instructions, id);
     const source = await this.#git.snapshot(base, this.#plan.path!);
-    return this.#produce(append, base, source, [], id);
+    return this.#produce(append, base, source, [], instructions, id);
   }
 
   /** Run Worker on `source`, then create and pin a single-parent candidate on
@@ -1083,16 +1132,13 @@ export class ReviewedIntegration {
     base: string,
     source: Uint8Array,
     readOnlyFiles: SandboxFile[],
+    instructions: RunInstructions | undefined,
     id?: string,
   ): Promise<PinnedCandidate> {
     const path = this.#plan.path!;
     const profile =
       this.#plan.workerSandbox?.profile ?? this.#plan.verification?.profile;
-    const allReadOnly = [
-      ...readOnlyFiles,
-      ...this.#operatorFiles(),
-      ...this.#suiteFiles(),
-    ];
+    const allReadOnly = this.#workerFiles(readOnlyFiles, instructions);
     const worker = await this.#host.runWorker(
       {
         sandbox: {
@@ -1160,17 +1206,14 @@ export class ReviewedIntegration {
     base: string,
     previous: string | undefined,
     readOnlyFiles: SandboxFile[],
+    instructions: RunInstructions | undefined,
     id?: string,
     executorBase = base,
   ): Promise<PinnedCandidate> {
     const { scope, protectedPaths } = this.#plan.tree!;
     const profile =
       this.#plan.workerSandbox?.profile ?? this.#plan.verification?.profile;
-    const allReadOnly = [
-      ...readOnlyFiles,
-      ...this.#operatorFiles(),
-      ...this.#suiteFiles(),
-    ];
+    const allReadOnly = this.#workerFiles(readOnlyFiles, instructions);
     const prepared = await this.#git.prepareWorkspace({
       base,
       ...((previous ?? executorBase) !== base
@@ -1474,12 +1517,16 @@ export class ReviewedIntegration {
             ? noted.notes
             : NO_NOTES;
     const append = this.#writer(events.length);
+    const instructions = await this.#readInstructions("Worker");
     // This sequence CAS wins before any snapshot or Worker VM.
     await append({
       kind: "revision.requested",
       round: String(rounds + 1),
       from: pin.digest,
       notes,
+      ...(instructions && {
+        instructionLayers: { worker: instructionLayersRecord(instructions) },
+      }),
     });
     const readOnly =
       notes === NO_NOTES
@@ -1503,11 +1550,12 @@ export class ReviewedIntegration {
           ? undefined
           : pin.candidate,
         readOnly,
+        instructions,
         id,
         this.#executorBase(events, pin.base),
       );
     const source = await this.#git.snapshot(pin.candidate, this.#plan.path!);
-    return this.#produce(append, pin.base, source, readOnly, id);
+    return this.#produce(append, pin.base, source, readOnly, instructions, id);
   }
 
   /** Record a host path rejection before allowing another Worker attempt. */
@@ -1732,10 +1780,17 @@ export class ReviewedIntegration {
     if (sha256(diff) !== pin.digest)
       throw new Error("Candidate evidence does not match its durable pin");
     const append = this.#writer(events.length);
+    const instructions = await this.#readInstructions("Reviewer");
     // This sequence CAS wins before snapshot import or Reviewer VM creation.
     // An authorized review without a result remains uncertain after a crash.
-    await append({ kind: "review.authorized", ...pin });
-    const reviewer = await this.#review(pin, diff, id);
+    await append({
+      kind: "review.authorized",
+      ...pin,
+      ...(instructions && {
+        instructionLayers: { reviewer: instructionLayersRecord(instructions) },
+      }),
+    });
+    const reviewer = await this.#review(pin, diff, instructions, id);
     const transformed = this.#plan.reviewerOutput
       ? this.#plan.reviewerOutput(reviewer.response)
       : reviewer.response;

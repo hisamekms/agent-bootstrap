@@ -39,7 +39,17 @@ import {
   type ClaudeCodeAuth,
   type ClaudeCodeInstall,
 } from "../claude-code.ts";
-import { GitIntegrationError } from "../git-integration.ts";
+import {
+  GitIntegrationError,
+  readGitInstructionFile,
+} from "../git-integration.ts";
+import {
+  AGENTS_INSTRUCTION_PATH,
+  InstructionLayerError,
+  INSTRUCTION_LAYERS_MAX_BYTES,
+  readInstructionLayers,
+  type InstructionLayerRole,
+} from "../instruction-layers.ts";
 import { isSafeSymlinkTarget } from "../workspace-tree.ts";
 import { MICROSANDBOX_LIMITS } from "../microsandbox.ts";
 import {
@@ -77,7 +87,7 @@ import {
 } from "./scope-directories.ts";
 import { secretVariable, withActorSecret } from "./secret-launch.ts";
 import type { OrchestratorStore } from "./store.ts";
-import { createTaskExecutor, localMainCommit } from "./tasks.ts";
+import { createTaskExecutor, localGit, localMainCommit } from "./tasks.ts";
 import type { Verification } from "../reviewed-integration.ts";
 import {
   checkDirectory,
@@ -239,6 +249,131 @@ async function privateSubdirectories(dir: string): Promise<void> {
   }
 }
 
+interface GitObjectStoreOptions {
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  timeout: number;
+  maxBuffer: number;
+}
+
+async function withGitObjectStore<T>(
+  repoRoot: string,
+  parent: string,
+  base: string,
+  objectDirectory: string | undefined,
+  use: (options: GitObjectStoreOptions) => Promise<T>,
+): Promise<T> {
+  const git = "/usr/bin/git";
+  const objects =
+    objectDirectory ??
+    (
+      await runFile(
+        git,
+        ["rev-parse", "--path-format=absolute", "--git-path", "objects"],
+        {
+          cwd: resolve(repoRoot),
+          env: gitEnv,
+          timeout: 15_000,
+          maxBuffer: 8192,
+        },
+      )
+    ).stdout.replace(/\n$/, "");
+  if (!isAbsolute(objects) || /[\0\r\n]/.test(objects))
+    throw new Error("Invalid Git object directory");
+
+  // Expose only objects to Git commands that read the tree.
+  const metadata = await mkdtemp(join(parent, ".git-"));
+  try {
+    await runFile(
+      git,
+      [
+        "init",
+        "--bare",
+        "--template=",
+        base.length === 64 ? "--object-format=sha256" : "--object-format=sha1",
+      ],
+      { cwd: metadata, env: gitEnv, timeout: 15_000, maxBuffer: 4096 },
+    );
+    return await use({
+      cwd: metadata,
+      env: { ...gitEnv, GIT_OBJECT_DIRECTORY: objects },
+      timeout: 15_000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+  } finally {
+    await rm(metadata, { recursive: true, force: true });
+  }
+}
+
+/** Read from the private Goal Git repository or directly from the target's objects. */
+export async function readTargetInstructionLayers(
+  directory: string,
+  repoRoot: string,
+  base: string,
+  role: InstructionLayerRole,
+  source: "goal-base" | "planning" | "target",
+) {
+  try {
+    gitCommit(base);
+    const privateGit = localGit(directory, "main");
+    if (
+      source === "goal-base" ||
+      (source === "planning" &&
+        base.length === 40 &&
+        (await lstat(join(directory, "repository.git")).catch(missing)) &&
+        (await privateGit.hasInstructionCommit(base)))
+    )
+      return {
+        ...(await readInstructionLayers(privateGit, base, role)),
+        goalRepository: true,
+      };
+
+    return await withGitObjectStore(
+      repoRoot,
+      directory,
+      base,
+      undefined,
+      async (options) => {
+        const git = async (args: string[]) =>
+          (
+            await runFile("/usr/bin/git", args, {
+              ...options,
+              encoding: "buffer",
+              maxBuffer: 64 * 1024,
+            })
+          ).stdout;
+        if (
+          (await git(["cat-file", "-t", base])).toString("utf8") !== "commit\n"
+        )
+          throw new Error("Not a commit");
+        const layers = await readInstructionLayers(
+          {
+            instructionFile: (commit, path, limit) =>
+              readGitInstructionFile(git, commit, path, limit).catch(
+                (error: unknown) => {
+                  if (error instanceof InstructionLayerError) throw error;
+                  throw new InstructionLayerError(
+                    "instruction-layer-unreadable",
+                    path,
+                  );
+                },
+              ),
+          },
+          base,
+          role,
+        );
+        return { ...layers, goalRepository: false };
+      },
+    );
+  } catch (error) {
+    if (error instanceof InstructionLayerError) throw error;
+    throw new InstructionLayerError(
+      "instruction-layer-unreadable",
+      AGENTS_INSTRUCTION_PATH,
+    );
+  }
+}
+
 /** Export a pinned local main tree without reading worktree files or downloading objects. */
 export async function snapshotConciergeRepo(
   repoRoot: string,
@@ -261,113 +396,83 @@ export async function snapshotConciergeRepo(
   await mkdir(dir, { mode: 0o700 });
   try {
     await chmod(dir, 0o700);
-    const git = "/usr/bin/git";
-    const cwd = resolve(repoRoot);
     const base =
-      commit === undefined ? await localMainCommit(cwd) : gitCommit(commit);
-    const objects = goalRepository
-      ? join(root, "repository.git", "objects")
-      : (
-          await runFile(
-            git,
-            ["rev-parse", "--path-format=absolute", "--git-path", "objects"],
-            { cwd, env: gitEnv, timeout: 15_000, maxBuffer: 8192 },
-          )
-        ).stdout.replace(/\n$/, "");
-    if (!isAbsolute(objects) || objects.includes("\n"))
-      throw new Error("Invalid Git object directory");
-
-    // Use the original objects with an empty Git repository so archive
-    // cannot run checkout-local filters or consult info/attributes.
-    const metadata = await mkdtemp(join(parent, ".git-"));
-    try {
-      await runFile(
-        git,
-        [
-          "init",
-          "--bare",
-          "--template=",
-          base.length === 64
-            ? "--object-format=sha256"
-            : "--object-format=sha1",
-        ],
-        { cwd: metadata, env: gitEnv, timeout: 15_000, maxBuffer: 4096 },
-      );
-      const env = { ...gitEnv, GIT_OBJECT_DIRECTORY: objects };
-      const gitOptions = {
-        cwd: metadata,
-        env,
-        timeout: 15_000,
-        maxBuffer: 8 * 1024 * 1024,
-      };
-      const { stdout: listing } = await runFile(
-        git,
-        ["ls-tree", "-r", "-l", "-z", base],
-        gitOptions,
-      );
-      const files: string[] = [];
-      for (const entry of listing.split("\0")) {
-        if (!entry) continue;
-        const tab = entry.indexOf("\t");
-        if (tab < 0) throw new Error("Concierge tree listing failed");
-        const path = entry.slice(tab + 1);
-        if (/^\.local(?:\/|$)/i.test(path)) continue;
-        files.push(path);
-        if (!entry.startsWith("120000 ")) continue;
-        const link = /^120000 blob ([a-f0-9]{40}|[a-f0-9]{64}) +(\d+)$/.exec(
-          entry.slice(0, tab),
+      commit === undefined
+        ? await localMainCommit(resolve(repoRoot))
+        : gitCommit(commit);
+    return await withGitObjectStore(
+      repoRoot,
+      parent,
+      base,
+      goalRepository ? join(root, "repository.git", "objects") : undefined,
+      async (gitOptions) => {
+        const { stdout: listing } = await runFile(
+          "/usr/bin/git",
+          ["ls-tree", "-r", "-l", "-z", base],
+          gitOptions,
         );
-        if (!link || Number(link[2]) > 4096)
-          throw new GitIntegrationError("unsafe-input-symlink");
-        const { stdout: bytes } = await runFile(
-          git,
-          ["cat-file", "blob", link[1]!],
-          { ...gitOptions, encoding: "buffer", maxBuffer: 4096 },
+        const files: string[] = [];
+        for (const entry of listing.split("\0")) {
+          if (!entry) continue;
+          const tab = entry.indexOf("\t");
+          if (tab < 0) throw new Error("Concierge tree listing failed");
+          const path = entry.slice(tab + 1);
+          if (/^\.local(?:\/|$)/i.test(path)) continue;
+          files.push(path);
+          if (!entry.startsWith("120000 ")) continue;
+          const link = /^120000 blob ([a-f0-9]{40}|[a-f0-9]{64}) +(\d+)$/.exec(
+            entry.slice(0, tab),
+          );
+          if (!link || Number(link[2]) > 4096)
+            throw new GitIntegrationError("unsafe-input-symlink");
+          const { stdout: bytes } = await runFile(
+            "/usr/bin/git",
+            ["cat-file", "blob", link[1]!],
+            { ...gitOptions, encoding: "buffer", maxBuffer: 4096 },
+          );
+          if (!isSafeSymlinkTarget(path, bytes))
+            throw new GitIntegrationError("unsafe-input-symlink");
+        }
+        const archive = spawn(
+          "/usr/bin/git",
+          [
+            "archive",
+            "--format=tar",
+            base,
+            "--",
+            ".",
+            ":(exclude,icase,top).local",
+          ],
+          {
+            cwd: gitOptions.cwd,
+            env: gitOptions.env,
+            timeout: 120_000,
+            killSignal: "SIGKILL",
+            stdio: ["ignore", "pipe", "ignore"],
+          },
         );
-        if (!isSafeSymlinkTarget(path, bytes))
-          throw new GitIntegrationError("unsafe-input-symlink");
-      }
-      const archive = spawn(
-        git,
-        [
-          "archive",
-          "--format=tar",
-          base,
-          "--",
-          ".",
-          ":(exclude,icase,top).local",
-        ],
-        {
-          cwd: metadata,
-          env,
-          timeout: 120_000,
-          killSignal: "SIGKILL",
-          stdio: ["ignore", "pipe", "ignore"],
-        },
-      );
-      const extract = spawn(
-        "/usr/bin/tar",
-        ["-xf", "-", "--no-same-owner", "--no-same-permissions"],
-        {
-          cwd: dir,
-          env: { PATH: "/usr/bin:/bin" },
-          timeout: 120_000,
-          killSignal: "SIGKILL",
-          stdio: ["pipe", "ignore", "ignore"],
-        },
-      );
-      const results = await Promise.allSettled([
-        exited(archive),
-        exited(extract),
-        pipeline(archive.stdout, extract.stdin),
-      ]);
-      if (results.some(({ status }) => status === "rejected"))
-        throw new Error("Concierge archive failed");
-      await privateSubdirectories(dir);
-      return { dir, commit: base, files };
-    } finally {
-      await rm(metadata, { recursive: true, force: true });
-    }
+        const extract = spawn(
+          "/usr/bin/tar",
+          ["-xf", "-", "--no-same-owner", "--no-same-permissions"],
+          {
+            cwd: dir,
+            env: { PATH: "/usr/bin:/bin" },
+            timeout: 120_000,
+            killSignal: "SIGKILL",
+            stdio: ["pipe", "ignore", "ignore"],
+          },
+        );
+        const results = await Promise.allSettled([
+          exited(archive),
+          exited(extract),
+          pipeline(archive.stdout, extract.stdin),
+        ]);
+        if (results.some(({ status }) => status === "rejected"))
+          throw new Error("Concierge archive failed");
+        await privateSubdirectories(dir);
+        return { dir, commit: base, files };
+      },
+    );
   } catch (error) {
     await rm(dir, { recursive: true, force: true });
     throw error;
@@ -400,7 +505,7 @@ function missing(error: NodeJS.ErrnoException) {
   return undefined;
 }
 
-/** Provisional Planner context, leaving room for the runner's request.json. */
+/** Provisional Planner context, leaving room for the two host files. */
 export async function conciergeContext(
   snapshot: Pick<ConciergeSnapshot, "dir" | "files">,
   includeOrchestratorDocs = true,
@@ -421,14 +526,18 @@ export async function conciergeContext(
   const context: SandboxFile[] = [
     { path: "files.txt", bytes: Buffer.from(listing.join("")) },
   ];
-  let remaining = workspaceBytes - fileBytes - context[0]!.bytes.byteLength;
+  let remaining =
+    workspaceBytes -
+    fileBytes -
+    INSTRUCTION_LAYERS_MAX_BYTES -
+    context[0]!.bytes.byteLength;
   const docs = (includeOrchestratorDocs ? [...tracked] : [])
     .filter((path) =>
       /^docs\/local-orchestrator\/[a-zA-Z0-9._-]+\.md$/.test(path),
     )
     .sort();
-  for (const path of ["AGENTS.md", "README.md", ...docs]) {
-    if (context.length >= files - 1) break;
+  for (const path of ["README.md", ...docs]) {
+    if (context.length >= files - 2) break;
     if (!tracked.has(path) || path.length > 236) continue;
     const bytes = await readContextFile(
       snapshot.dir,
@@ -768,6 +877,14 @@ export async function startConcierge(
       model: options.model,
       currentMain,
       scopeTree,
+      instructionLayers: (commit, role, source) =>
+        readTargetInstructionLayers(
+          target.directory,
+          repoRoot,
+          commit,
+          role,
+          source,
+        ),
       context: async (commit, goalRepository) => {
         if (commit === null || commit === snapshot.commit) return context;
         const pinned = await deps.snapshot(

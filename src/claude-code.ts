@@ -10,6 +10,7 @@ import {
 import { SECRET_FILE_PORT, SECRET_TOOL_DIRS } from "./secret-file.ts";
 import { FEATURES } from "./image-recipes.ts";
 import { OPERATOR_INSTRUCTION_MAX_BYTES } from "./operator-instruction.ts";
+import { prependInstructionLayers } from "./instruction-layers-guest.ts";
 
 /** The pinned official Claude Code CLI build for Alpine/musl arm64 guests.
  * Checksum from https://downloads.claude.ai/claude-code-releases/2.1.332/manifest.json */
@@ -682,6 +683,7 @@ ${
         : ""
     }
     ${promptSetup}
+    ${task.role === "Coordinator" || task.secretFileProbe ? "" : prependInstructionLayers}
     ${reviewNotes}
     ${operatorInstruction}
     ${placeholderCleanup ? 'placeholder_cleanup="$2"' : ""}

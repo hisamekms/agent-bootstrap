@@ -128,8 +128,16 @@ test runs the host build, which can differ from the guest pin.
 
 The Concierge keeps a persistent `HOME` and session history, so prior session
 content can carry forward even with instruction loading and auto memory
-disabled. The system prompt still carries Git status and branch names. The
-Planner can still read `/review/repo/AGENTS.md` as task data.
+disabled. The system prompt still carries Git status and branch names.
+
+For Planner, Worker and both Reviewer runs, the trusted host explicitly
+reads the root and role instruction blobs from the pinned Goal base or the
+committed planning source. The guest reads the resulting read-only file
+before the role prompt. The host quotes repository layers with fresh
+nonce-bearing fences. Lower layers can only add constraints, and the host
+enforces settings independently. Candidate and worktree edits have no
+effect on a pinned run. The root and role files require human review by
+default. Audit evidence includes the base and digests.
 
 ## Runtime observability
 

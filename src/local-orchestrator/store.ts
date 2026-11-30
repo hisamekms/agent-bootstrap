@@ -1,3 +1,8 @@
+import {
+  isInstructionLayerCode,
+  validInstructionLayersRecord,
+  type InstructionLayersRecord,
+} from "../instruction-layers.ts";
 import { WORKER_SCOPE_REQUEST_LIMIT } from "../sandbox-runtime.ts";
 import {
   validScopeRequestPaths,
@@ -5127,12 +5132,15 @@ ${result.tail}`,
     const goal = required(this.#goal(goalId));
     const goalBase =
       goal.baseCommit ?? this.goalIntegrationBase(goal.id) ?? base ?? null;
+    const candidateBase =
+      remoteBase === undefined && base !== goalBase ? base : undefined;
     return {
-      args: [goalBase, candidate, remoteBase] as const,
+      args: [goalBase, candidate, remoteBase, candidateBase] as const,
       key: JSON.stringify([
         goalBase,
         candidate,
         remoteBase === undefined ? "local" : remoteBase,
+        candidateBase,
       ]),
     };
   }
@@ -5984,6 +5992,23 @@ ${result.tail}`,
     });
   }
 
+  latestProposalApprovalResult(proposalId: string): unknown {
+    return this.#read(() => {
+      const row = this.#db
+        .query<{ resultJson: string | null }>(
+          `
+        SELECT e.result_json AS resultJson
+        FROM proposal_approval_runs AS a
+        JOIN executions AS e ON e.id = a.execution_id
+        WHERE a.proposal_id = ?
+        ORDER BY e.rowid DESC LIMIT 1
+      `,
+        )
+        .get(identifier(proposalId));
+      return row?.resultJson ? JSON.parse(row.resultJson) : null;
+    });
+  }
+
   canRequestIntegrationApproval(proposalId: string) {
     return this.#read(() => {
       const runs = this.#db
@@ -5999,7 +6024,8 @@ ${result.tail}`,
       return (
         runs.length === 1 &&
         (first.status === "failed" || first.status === "timed-out") &&
-        first.code !== "interrupted"
+        first.code !== "interrupted" &&
+        !isInstructionLayerCode(first.code)
       );
     });
   }
@@ -6382,6 +6408,36 @@ ${result.tail}`,
     });
   }
 
+  recordExecutionInstructionLayers(
+    executionId: string,
+    invocationId: string,
+    instructionLayers: InstructionLayersRecord,
+  ): void {
+    const id = identifier(executionId);
+    const invocation = identifier(invocationId);
+    if (!validInstructionLayersRecord(instructionLayers))
+      throw new ContractError();
+    this.#write((at) => {
+      const row = required(this.#execution(id));
+      if (
+        row.status !== "running" ||
+        (row.actor !== "Planner" &&
+          (row.actor !== "Reviewer" || row.mode !== "approval"))
+      )
+        throw new OrchestratorStoreError("invalid-transition");
+      if (!validInstructionLayersRecord(instructionLayers, row.actor))
+        throw new OrchestratorStoreError("invalid-transition");
+      this.#event(
+        at,
+        "execution.instruction-layers",
+        "execution",
+        id,
+        { invocationId: invocation, instructionLayers },
+        { ...parseOrigin(JSON.parse(row.requestedByJson)), executionId: id },
+      );
+    });
+  }
+
   #executionMaxTokens(row: ExecutionRow): number | null {
     if (row.taskId !== null)
       return taskRecord(required(this.#task(row.taskId))).content.budgets
@@ -6407,6 +6463,12 @@ ${result.tail}`,
   ): void {
     const id = identifier(executionId);
     const requested = oneOf(status, finalExecutionStatuses);
+    if (
+      result &&
+      typeof result === "object" &&
+      Object.hasOwn(result, "instructionLayers")
+    )
+      throw new ContractError();
     const resultJson =
       result === undefined ? null : canonicalJson(result, 256 * 1024);
     this.#write((at) => {
@@ -6421,6 +6483,28 @@ ${result.tail}`,
         throw new OrchestratorStoreError("invalid-transition");
       let recorded: unknown =
         resultJson === null ? null : JSON.parse(resultJson);
+      const layerEvent = this.#db
+        .query<{ data: string }>(
+          `
+        SELECT data FROM events
+        WHERE subject_kind = 'execution' AND subject_id = ?
+          AND kind = 'execution.instruction-layers'
+        ORDER BY rowid DESC LIMIT 1
+      `,
+        )
+        .get(id);
+      if (layerEvent) {
+        const { instructionLayers } = JSON.parse(layerEvent.data);
+        if (!validInstructionLayersRecord(instructionLayers))
+          throw new ContractError();
+        if (
+          !recorded ||
+          typeof recorded !== "object" ||
+          Array.isArray(recorded)
+        )
+          throw new ContractError();
+        recorded = { ...recorded, instructionLayers };
+      }
       if (superseded) {
         const original =
           recorded && typeof recorded === "object"
@@ -6451,7 +6535,7 @@ ${result.tail}`,
         typeof recorded === "object" &&
         Object.hasOwn(recorded, "usage")
           ? canonicalJson({ ...recorded, ...report }, 256 * 1024)
-          : superseded
+          : superseded || layerEvent
             ? canonicalJson(recorded, 256 * 1024)
             : resultJson;
       this.#run(

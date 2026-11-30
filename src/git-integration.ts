@@ -12,6 +12,11 @@ import {
 } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import {
+  InstructionLayerError,
+  type InstructionFile,
+  type InstructionLayerPath,
+} from "./instruction-layers.ts";
+import {
   checkTreeCollisions,
   foldTreePath,
   isSafeSymlinkTarget,
@@ -99,6 +104,37 @@ export function workerGitConfig(sparse?: "cone" | "patterns"): string {
     "\tgpgsign = false",
     "",
   ].join("\n");
+}
+
+// The caller validates the repository and commit before opening its tree.
+export async function readGitInstructionFile(
+  git: (args: string[]) => Promise<Buffer>,
+  commit: string,
+  path: InstructionLayerPath,
+  limit: number,
+): Promise<InstructionFile> {
+  const entry = (
+    await git(["ls-tree", "-z", "--full-tree", commit, "--", path])
+  ).toString("utf8");
+  // ls-tree does not descend through a symlinked parent.
+  if (entry === "") return { state: "absent" };
+  const match =
+    /^100(?:644|755) blob ([a-f0-9]{40}|[a-f0-9]{64})\t([^\0]+)\0$/.exec(entry);
+  if (!match || match[1]!.length !== commit.length || match[2] !== path)
+    throw new InstructionLayerError("instruction-layer-invalid", path);
+  const blob = match[1]!;
+  const sizeText = (await git(["cat-file", "-s", blob]))
+    .toString("utf8")
+    .trim();
+  if (!/^\d+$/.test(sizeText))
+    throw new InstructionLayerError("instruction-layer-unreadable", path);
+  const size = Number(sizeText);
+  if (size > limit)
+    throw new InstructionLayerError("instruction-layer-too-large", path);
+  const bytes = await git(["cat-file", "blob", blob]);
+  if (bytes.byteLength !== size)
+    throw new InstructionLayerError("instruction-layer-unreadable", path);
+  return { state: "present", bytes };
 }
 
 function oid(value: unknown): string {
@@ -838,6 +874,41 @@ export class LocalGitIntegration {
     await this.#commit(commit);
     const file = await this.#file(commit, path, true);
     return this.#git(["cat-file", "blob", file.blob]);
+  }
+
+  /** Read a single host-selected instruction path from an immutable commit. */
+  async instructionFile(
+    commit: string,
+    path: InstructionLayerPath,
+    limit: number,
+  ): Promise<InstructionFile> {
+    try {
+      await this.#repository();
+      await this.#commit(commit);
+      return await readGitInstructionFile(
+        (args) => this.#git(args),
+        commit,
+        path,
+        limit,
+      );
+    } catch (error) {
+      if (error instanceof InstructionLayerError) throw error;
+      throw new InstructionLayerError("instruction-layer-unreadable", path);
+    }
+  }
+
+  /** Select the private object store for a planning commit when it has the object. */
+  async hasInstructionCommit(commit: string): Promise<boolean> {
+    oid(commit);
+    await this.#repository();
+    const object = await this.#git(
+      ["rev-parse", "--verify", "--quiet", `${commit}^{object}`],
+      undefined,
+      { allowExitOne: true, rejectStderr: true },
+    );
+    if (!object.length) return false;
+    await this.#commit(commit);
+    return true;
   }
 
   async treeBlob(oidValue: string, sizeLimit: number): Promise<Uint8Array> {

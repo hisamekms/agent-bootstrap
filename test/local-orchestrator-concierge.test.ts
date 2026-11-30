@@ -427,7 +427,7 @@ for (const failure of [undefined, ...failures]) {
             return {
               dir: snapshotDir,
               commit: snapshotCommit,
-              files: ["AGENTS.md"],
+              files: ["README.md"],
             };
           },
           async listen(options) {
@@ -873,6 +873,9 @@ for (const autoBuild of [undefined, false, true]) {
 
 test("Concierge drains the active Planner and cancels only session-owned queued work on exit", async () => {
   await fixture(async (repoRoot, store, target) => {
+    await writeFile(join(repoRoot, "README.md"), "Planner context");
+    fixtureGit(repoRoot, "add", "README.md");
+    fixtureGit(repoRoot, "commit", "-m", "Planner context");
     let requester: ExecutionRequester;
     let firstId: string;
     let secondId: string;
@@ -886,11 +889,7 @@ test("Concierge drains the active Planner and cancels only session-owned queued 
         baseImage: ALPINE_3_23.reference,
         auth,
         install,
-        snapshot: async () => ({
-          dir: await mkdtemp(join(repoRoot, "snapshot-")),
-          commit: fixtureGit(repoRoot, "rev-parse", "refs/heads/main"),
-          files: [],
-        }),
+        snapshot: snapshotConciergeRepo,
         async listen(options) {
           requester = options.requester;
           return {
@@ -963,7 +962,12 @@ test("Concierge drains the active Planner and cancels only session-owned queued 
             assert.ok(id);
             assert.deepEqual(
               plan.sandbox.readOnlyFiles?.map(({ path }) => path),
-              ["request.json", "repo/files.txt"],
+              [
+                "request.json",
+                "repo/files.txt",
+                "repo/README.md",
+                "instruction-layers.txt",
+              ],
             );
             entered.resolve();
             await finish.promise;
@@ -1246,7 +1250,7 @@ test("snapshot uses committed local main, skips .local, and keeps directories pr
       await assert.rejects(lstat(join(snapshot.dir, path)), { code: "ENOENT" });
     assert.deepEqual(
       (await conciergeContext(snapshot)).map(({ path }) => path),
-      ["files.txt", "AGENTS.md", "docs/local-orchestrator/stage1.md"],
+      ["files.txt", "docs/local-orchestrator/stage1.md"],
     );
     assert.ok(!snapshot.files.includes(".local/secret"));
     assert.ok(!snapshot.files.includes("docs/local-orchestrator/feature.md"));
@@ -1281,7 +1285,7 @@ test("snapshot uses committed local main, skips .local, and keeps directories pr
   });
 });
 
-test("Planner selection reserves space for request.json and bounds file count, bytes, and listing", async () => {
+test("Planner selection reserves space for request.json and instruction layers and bounds file count, bytes, and listing", async () => {
   await fixture(async (dir) => {
     const docs = "docs/local-orchestrator";
     await mkdir(join(dir, docs), { recursive: true });
@@ -1309,7 +1313,7 @@ test("Planner selection reserves space for request.json and bounds file count, b
       dir,
       files: [".local/private", "AGENTS.md", ...names, ...listing],
     });
-    assert.equal(context.length, files - 1);
+    assert.equal(context.length, files - 2);
     const index = context[0]!;
     assert.equal(index.path, "files.txt");
     const indexText = Buffer.from(index.bytes).toString("utf8");
@@ -1319,7 +1323,9 @@ test("Planner selection reserves space for request.json and bounds file count, b
     assert.ok(context.every(({ bytes }) => bytes.byteLength <= fileBytes));
     assert.ok(!context.some(({ path }) => path === names[0]));
     assert.ok(context.some(({ path }) => path === names[1]));
-    assert.ok(!context.some(({ path }) => path === names[2]));
+    assert.ok(
+      !context.some(({ path }) => path === names[2] || path === "AGENTS.md"),
+    );
     assert.ok(
       context.reduce((size, { bytes }) => size + bytes.byteLength, fileBytes) <=
         workspaceBytes,
