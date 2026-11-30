@@ -48,9 +48,12 @@ import { SqliteAudit } from "../src/audit.ts";
 import { TrustedHost } from "../src/trusted-host.ts";
 import { ProfileCatalog } from "../src/sandbox-profiles.ts";
 import {
+  TASK_EXECUTION_LIMIT_MS,
+  TASK_LIFETIME_GRACE_MS,
   VERIFICATION_FAILURE_VERDICT,
   VERIFICATION_TAIL_LIMIT,
   VERIFICATION_TAIL_PATH,
+  taskLifetimeMs,
 } from "../src/sandbox-runtime.ts";
 import { EnvironmentStore } from "../src/environments/store.ts";
 import {
@@ -166,6 +169,7 @@ import {
   previewGoalBaseUpdate,
   previewGoalBranchExport,
   runTask,
+  taskCommandTimeoutMs,
   taskJournal,
   type TaskExecutor,
   type TaskFlow,
@@ -189,6 +193,24 @@ const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
 };
 
 const budgets = { maxExecutionMs: 300_000, maxRetries: 5, maxTokens: 50 };
+
+test("a Task command follows the approved budget up to the Task ceiling", () => {
+  assert.equal(TASK_EXECUTION_LIMIT_MS, 3_600_000);
+  assert.equal(taskCommandTimeoutMs(1000), 1000);
+  assert.equal(taskCommandTimeoutMs(1_350_000), 1_350_000);
+  assert.equal(taskCommandTimeoutMs(TASK_EXECUTION_LIMIT_MS), 3_600_000);
+  assert.equal(taskCommandTimeoutMs(TASK_EXECUTION_LIMIT_MS + 1), 3_600_000);
+  for (const timeoutMs of [1000, 240_000, 1_350_000, TASK_EXECUTION_LIMIT_MS])
+    assert.ok(
+      taskLifetimeMs(timeoutMs) >= timeoutMs + TASK_LIFETIME_GRACE_MS,
+      String(timeoutMs),
+    );
+  // Short budgets keep the earlier 300-second model-role lifetime.
+  assert.equal(taskLifetimeMs(1000), 300_000);
+  assert.equal(taskLifetimeMs(240_000), 300_000);
+  assert.equal(taskLifetimeMs(1_350_000), 1_410_000);
+  assert.equal(taskLifetimeMs(TASK_EXECUTION_LIMIT_MS), 3_660_000);
+});
 const model = "claude-fixture";
 const harness = claudeRoleHarness({
   auth: { mode: "api-key", credential: "host-secret" },
@@ -2130,8 +2152,10 @@ for (const scenario of [
                 "Review is unreachable for a failing Verification",
               );
             },
-            async runWorker(plan, id) {
-              assert.equal(plan.command.timeoutMs, 240_000);
+            async runWorker(plan, id, _context, runOptions) {
+              assert.equal(runOptions?.taskExecution, true);
+              assert.equal(plan.command.timeoutMs, 300_000);
+              assert.equal(plan.sandbox.maxLifetimeMs, 360_000);
               revisionNote = plan.sandbox.readOnlyFiles?.find(
                 ({ path }) => path === "review-notes.txt",
               )?.bytes;

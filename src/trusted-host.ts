@@ -326,6 +326,10 @@ export interface TrustedHostRunOptions {
   readonly inspectWorkerTree?: (tree: Uint8Array) => Promise<void>;
   /** Best-effort host callback for the last 66 KiB of Worker stderr. */
   readonly onWorkerStderr?: (bytes: Uint8Array, invocationId: string) => void;
+  /** Host-owned marker for a Task Worker or Task Reviewer command, which the
+   * Task flow bounds by the approved Task budget. Other roles and runs keep
+   * the adapter's model-role ceilings. */
+  readonly taskExecution?: true;
 }
 
 type Role = NonNullable<AuditInput["role"]>;
@@ -1078,7 +1082,19 @@ export class TrustedHost {
       throw new Error(
         "Verification sandboxes are assigned by the trusted host",
       );
+    if ("taskExecution" in sandbox)
+      throw new Error(
+        "Task execution sandboxes are assigned by the trusted host",
+      );
     if (role === "Verification" && "plan" in input) sandbox.verification = true;
+    // The Task flow bounds its Worker and Reviewer commands by the approved
+    // Task budget; other roles and runs keep the adapter's model-role ceilings.
+    if (
+      options?.taskExecution === true &&
+      (role === "Worker" || role === "Reviewer") &&
+      "plan" in input
+    )
+      sandbox.taskExecution = true;
     if (
       "mounts" in sandbox ||
       "claudeManagedSettings" in sandbox ||

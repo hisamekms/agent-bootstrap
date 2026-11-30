@@ -255,6 +255,10 @@ export interface SandboxSpec {
   readonly maxLifetimeMs?: number;
   /** Assigned by the trusted host for an offline Verification command. */
   readonly verification?: true;
+  /** Assigned by the trusted host for a Task Worker or Task Reviewer
+   * command, which the Task flow bounds by the approved Task budget. It raises the
+   * adapter's command and lifetime ceilings to the Task execution limit. */
+  readonly taskExecution?: true;
   /** Optional trusted host trace ID for locating a sandbox after restart. */
   readonly invocationId?: string;
 }
@@ -316,6 +320,21 @@ export const WORKER_MESSAGE_LIMIT = 4096;
 export const WORKER_COMMIT_MESSAGE_BYTES = 3584;
 export const workerCommitMessageBudget = `the whole message to at most ${WORKER_COMMIT_MESSAGE_BYTES} UTF-8 bytes (a Japanese character counts as about 3 bytes)`;
 export const VERIFICATION_TIMEOUT_LIMIT_MS = 3_600_000;
+/** Ceiling for a Task's `maxExecutionMs` and for one Executor or Task
+ * Reviewer command, matching Verification. */
+export const TASK_EXECUTION_LIMIT_MS = VERIFICATION_TIMEOUT_LIMIT_MS;
+/** Default command limit and VM lifetime for model-driven roles. */
+export const MODEL_COMMAND_TIMEOUT_MS = 240_000;
+export const MODEL_LIFETIME_MS = 300_000;
+// Allow for backend create, repository extraction and tree collection around
+// a Task command. This keeps the margin the 240-second limit already had.
+export const TASK_LIFETIME_GRACE_MS =
+  MODEL_LIFETIME_MS - MODEL_COMMAND_TIMEOUT_MS;
+
+/** VM lifetime for a Task command limited to `timeoutMs`. */
+export function taskLifetimeMs(timeoutMs: number): number {
+  return Math.max(MODEL_LIFETIME_MS, timeoutMs + TASK_LIFETIME_GRACE_MS);
+}
 // Allow for backend create, repository extraction and diagnostic collection.
 export const VERIFICATION_LIFETIME_GRACE_MS = 150_000;
 export const VERIFICATION_TAIL_PATH = "/tmp/agent-bootstrap-verification/tail";

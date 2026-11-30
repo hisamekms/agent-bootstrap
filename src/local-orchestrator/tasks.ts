@@ -71,7 +71,6 @@ import {
   MAX_REVISIONS,
   NOTE_LIMIT_BYTES,
 } from "../integration-journal.ts";
-import { MICROSANDBOX_LIMITS } from "../microsandbox.ts";
 import { checkPrivateDirectory } from "../private-journal.ts";
 import {
   ReviewedIntegration,
@@ -80,6 +79,7 @@ import {
   type Verification,
 } from "../reviewed-integration.ts";
 import {
+  TASK_EXECUTION_LIMIT_MS,
   WORKER_MESSAGE_PATH,
   workerCommitMessageBudget,
 } from "../sandbox-runtime.ts";
@@ -632,8 +632,11 @@ export function createTaskExecutor(options: {
     const integration = new ReviewedIntegration(
       git,
       {
-        async runWorker(...args) {
-          const run = await host.runWorker(...args);
+        async runWorker(plan, id, context, runOptions) {
+          const run = await host.runWorker(plan, id, context, {
+            ...runOptions,
+            taskExecution: true,
+          });
           workerResult.outcome = run.outcome;
           if (run.code) workerResult.code = run.code;
           workerResult.invocationId = run.id;
@@ -641,8 +644,11 @@ export function createTaskExecutor(options: {
             ? { ...run, outcome: "failed" }
             : run;
         },
-        async runReviewer(...args) {
-          const run = await host.runReviewer(...args);
+        async runReviewer(plan, id, context, runOptions) {
+          const run = await host.runReviewer(plan, id, context, {
+            ...runOptions,
+            taskExecution: true,
+          });
           if (run.response)
             await scan?.(
               run.response,
@@ -1124,8 +1130,10 @@ function allowsSymlinkTarget(
   return allowsPath(paths, normalized) || paths.includes(normalized + "/");
 }
 
+/** The approved Task budget bounds each Executor and Task Reviewer
+ * command, up to the fixed Task execution ceiling. */
 export function taskCommandTimeoutMs(maxExecutionMs: number) {
-  return Math.min(maxExecutionMs, MICROSANDBOX_LIMITS.commandTimeoutMs);
+  return Math.min(maxExecutionMs, TASK_EXECUTION_LIMIT_MS);
 }
 
 export async function runTask(

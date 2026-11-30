@@ -668,6 +668,9 @@ The product gains these pieces for it:
 - **Per-role sandbox options.** `ReviewedIntegration` passes tools and
   egress to Worker and Reviewer VMs, but not to verification. Model-driven
   roles get a 300-second VM lifetime and a 240-second command limit.
+  These were provisional. Task Worker and Reviewer commands now follow the
+  Task's `maxExecutionMs` up to 3,600,000 ms, with the VM lifetime raised to
+  match (see `docs/local-orchestrator/running.md`).
 - **Adapter options.** The Codex adapter accepts a model and reports token
   usage.
 - **Replay limit.** The router now allows one replay per request key and

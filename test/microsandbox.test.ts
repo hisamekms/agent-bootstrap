@@ -44,6 +44,8 @@ import {
 } from "../src/profile-lock.ts";
 import {
   SandboxRuntimeError,
+  TASK_EXECUTION_LIMIT_MS,
+  TASK_LIFETIME_GRACE_MS,
   VERIFICATION_LIFETIME_GRACE_MS,
   VERIFICATION_TAIL_LIMIT,
   VERIFICATION_TAIL_PATH,
@@ -929,6 +931,86 @@ test("Verification adapter allows one hour and collects a bounded diagnostic", a
   assert.equal(exec[exec.indexOf("--timeout") + 1], "3602s");
   await f.runtime.destroy(handle);
   await assertCleanup(f, 2);
+});
+
+test("Task execution sandboxes allow the Task ceiling while other sandboxes keep model-role limits", async (t) => {
+  const f = await fixture(t);
+  assert.equal(MICROSANDBOX_LIMITS.commandTimeoutMs, 240_000);
+  assert.equal(MICROSANDBOX_LIMITS.maxLifetimeMs, 300_000);
+  assert.equal(MICROSANDBOX_LIMITS.taskCommandTimeoutMs, 3_600_000);
+  const maxLifetimeMs = TASK_EXECUTION_LIMIT_MS + TASK_LIFETIME_GRACE_MS;
+  assert.equal(MICROSANDBOX_LIMITS.taskMaxLifetimeMs, maxLifetimeMs);
+  await assert.rejects(f.runtime.create({ maxLifetimeMs }), /invalid-input/);
+  for (const spec of [
+    { taskExecution: true, maxLifetimeMs: maxLifetimeMs + 1 },
+    { taskExecution: false },
+    { taskExecution: true, verification: true },
+    { taskExecution: true, debugMounts: [] },
+    {
+      taskExecution: true,
+      interactive: { socketPath: "/fixture/interactive.sock" },
+    },
+  ])
+    await assert.rejects(
+      f.runtime.create(spec as unknown as SandboxSpec),
+      { code: "invalid-input" },
+      JSON.stringify(spec),
+    );
+  const ordinary = await f.runtime.create({});
+  const command = {
+    argv: ["fixture-write", "result.txt", "fixture"],
+    timeoutMs: MICROSANDBOX_LIMITS.commandTimeoutMs + 1,
+  };
+  await assert.rejects(f.runtime.exec(ordinary, command), /invalid-input/);
+  await f.runtime.destroy(ordinary);
+  const handle = await f.runtime.create({ taskExecution: true, maxLifetimeMs });
+  await assert.rejects(
+    f.runtime.exec(handle, {
+      ...command,
+      timeoutMs: TASK_EXECUTION_LIMIT_MS + 1,
+    }),
+    /invalid-input/,
+  );
+  const result = await f.runtime.exec(handle, {
+    ...command,
+    timeoutMs: TASK_EXECUTION_LIMIT_MS,
+  });
+  assert.equal(result.exitCode, 0);
+  const events = await f.events();
+  assert.ok(
+    events.some(
+      ({ args }) =>
+        args[0] === "create" &&
+        args[args.indexOf("--max-duration") + 1] === "3660s",
+    ),
+  );
+  const exec = events.find(({ args }) => args.includes("fixture-write"))!.args;
+  assert.equal(exec[exec.indexOf("--timeout") + 1], "3602s");
+  // A streamed session keeps the model-role command limit.
+  await assert.rejects(
+    f.runtime.openSession!(handle, {
+      argv: ["fixture-session"],
+      timeoutMs: MICROSANDBOX_LIMITS.commandTimeoutMs + 1,
+    }),
+    /invalid-input/,
+  );
+  await f.runtime.destroy(handle);
+  await assertCleanup(f, 2);
+});
+
+test("a Task execution timeout still terminates and cleans the sandbox", async (t) => {
+  const f = await fixture(t);
+  const handle = await f.runtime.create({
+    taskExecution: true,
+    maxLifetimeMs: 1_000_000,
+  });
+  const result = await f.runtime.exec(handle, {
+    argv: ["fixture-sleep"],
+    timeoutMs: 100,
+  });
+  assert.equal(result.status, "timed-out");
+  assert.equal(result.exitCode, null);
+  await assertCleanup(f);
 });
 
 test("two concurrent fake sandboxes have distinct copies with no cross-worker writes", async (t) => {

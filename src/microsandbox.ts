@@ -60,6 +60,10 @@ import {
   VERIFICATION_TAIL_LIMIT,
   VERIFICATION_TAIL_PATH,
   VERIFICATION_TIMEOUT_LIMIT_MS,
+  MODEL_COMMAND_TIMEOUT_MS,
+  MODEL_LIFETIME_MS,
+  TASK_EXECUTION_LIMIT_MS,
+  TASK_LIFETIME_GRACE_MS,
   CLAUDE_ENVIRONMENT_SETUP,
   WORKER_MESSAGE_LIMIT,
   WORKER_MESSAGE_PATH,
@@ -199,9 +203,12 @@ export const MICROSANDBOX_LIMITS = {
   fileBytes: 256 * 1024,
   workspaceBytes: 1024 * 1024,
   outputBytes: 1024 * 1024,
-  commandTimeoutMs: 240_000,
+  commandTimeoutMs: MODEL_COMMAND_TIMEOUT_MS,
   defaultLifetimeMs: 120_000,
-  maxLifetimeMs: 300_000,
+  maxLifetimeMs: MODEL_LIFETIME_MS,
+  /** Ceilings for a host-assigned Task Worker or Reviewer sandbox. */
+  taskCommandTimeoutMs: TASK_EXECUTION_LIMIT_MS,
+  taskMaxLifetimeMs: TASK_EXECUTION_LIMIT_MS + TASK_LIFETIME_GRACE_MS,
   interactiveMaxLifetimeMs: INTERACTIVE_MAX_LIFETIME_MS,
   backendTimeoutMs: 15_000,
   tools: 8,
@@ -347,6 +354,7 @@ type State = {
   deadline: number;
   interactive: boolean;
   verification: boolean;
+  taskExecution: boolean;
   timedOut?: true;
   environment?: { outputs: readonly string[]; toolsPath: string; path: string };
   terminal?: { stop(): void; finished: Promise<{ exitCode: number | null }> };
@@ -1083,6 +1091,16 @@ export class MicrosandboxRuntime implements SandboxRuntime {
       spec.maxLifetimeMs ?? MICROSANDBOX_LIMITS.defaultLifetimeMs;
     const requestedInteractive = spec.interactive;
     const verification = spec.verification === true;
+    const taskExecution = spec.taskExecution === true;
+    if (
+      (spec.verification !== undefined && !verification) ||
+      (spec.taskExecution !== undefined && !taskExecution) ||
+      (taskExecution &&
+        (verification ||
+          requestedInteractive !== undefined ||
+          spec.debugMounts !== undefined))
+    )
+      invalid();
     if (
       verification &&
       (requestedInteractive ||
@@ -1120,7 +1138,9 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         ? MICROSANDBOX_LIMITS.interactiveMaxLifetimeMs
         : verification
           ? VERIFICATION_TIMEOUT_LIMIT_MS + VERIFICATION_LIFETIME_GRACE_MS
-          : MICROSANDBOX_LIMITS.maxLifetimeMs,
+          : taskExecution
+            ? MICROSANDBOX_LIMITS.taskMaxLifetimeMs
+            : MICROSANDBOX_LIMITS.maxLifetimeMs,
     );
     const tools = checkTools(spec.tools ?? [], secretSocket !== undefined);
     const { args: networkArgs, gateway, provider } = this.#network(spec);
@@ -1384,6 +1404,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         interactive:
           requestedInteractive !== undefined || spec.debugMounts !== undefined,
         verification,
+        taskExecution,
         ...(environment
           ? {
               environment: {
@@ -1559,7 +1580,9 @@ export class MicrosandboxRuntime implements SandboxRuntime {
       command.timeoutMs,
       state.verification
         ? VERIFICATION_TIMEOUT_LIMIT_MS
-        : MICROSANDBOX_LIMITS.commandTimeoutMs,
+        : state.taskExecution
+          ? MICROSANDBOX_LIMITS.taskCommandTimeoutMs
+          : MICROSANDBOX_LIMITS.commandTimeoutMs,
     );
     const requested = command.argv;
     const count = requested.length;

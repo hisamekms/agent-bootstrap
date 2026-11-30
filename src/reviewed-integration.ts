@@ -30,6 +30,7 @@ import {
 import type { ProfileName } from "./sandbox-profiles.ts";
 import {
   VERIFICATION_LIFETIME_GRACE_MS,
+  taskLifetimeMs,
   VERIFICATION_TAIL_LIMIT,
   WORKER_COMMIT_MESSAGE_BYTES,
   type SandboxCommand,
@@ -897,7 +898,7 @@ export class ReviewedIntegration {
       {
         sandbox: {
           ...this.#plan.reviewerSandbox,
-          maxLifetimeMs: 300_000,
+          maxLifetimeMs: taskLifetimeMs(this.#plan.reviewer.timeoutMs),
           readOnlyFiles: files,
         },
         command: this.#plan.reviewer,
@@ -1022,7 +1023,7 @@ export class ReviewedIntegration {
         sandbox: {
           ...this.#plan.workerSandbox,
           ...(profile !== undefined ? { profile } : {}),
-          maxLifetimeMs: 300_000,
+          maxLifetimeMs: taskLifetimeMs(this.#plan.worker.timeoutMs),
           files: [{ path, bytes: source }],
           ...(allReadOnly.length ? { readOnlyFiles: allReadOnly } : {}),
         },
@@ -1184,7 +1185,7 @@ export class ReviewedIntegration {
           sandbox: {
             ...this.#plan.workerSandbox,
             ...(profile !== undefined ? { profile } : {}),
-            maxLifetimeMs: 300_000,
+            maxLifetimeMs: taskLifetimeMs(this.#plan.worker.timeoutMs),
             repository: { gitDir: prepared.gitDir, tree: prepared.tree },
             ...(held ? { environment: held.environment } : {}),
             ...(allReadOnly.length ? { readOnlyFiles: allReadOnly } : {}),

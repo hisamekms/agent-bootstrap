@@ -429,6 +429,14 @@ candidate workspace. Set `verification.timeoutMs` in `local.json` or use
 `--timeout-ms` to set an integer from 1 to 3,600,000 milliseconds. The default
 is 240,000 milliseconds. Verification uses the smaller of this timeout and
 the Task's `maxExecutionMs`. Set both budgets high enough for the suite.
+The Task's `maxExecutionMs`, from 1 to 3,600,000 milliseconds, also limits
+each Executor command and each Task review command. The limit applies to each
+command, not to the whole Task, so every revision and review gets its own
+limit. The VM lifetime is the larger of 300 seconds and that limit plus 60
+seconds for sandbox setup and collection. Setup that takes longer than this
+margin shortens the command. When the command reaches the limit, the host
+stops the VM and records the run as `timed-out`. Planner, approval review,
+Coordinator, Concierge and the secrets self-test keep their own shorter limits.
 A nonzero exit uses the Task's revision budget. When available, the last
 16 KiB of combined output is screened for credentials and saved in the
 Executor's private revision notes. Task detail shows the latest screened
