@@ -218,6 +218,7 @@ export type StoreErrorCode =
   | "stale-confirmation"
   | "integration-uncertain"
   | "goal-pr-open"
+  | "goal-pr-state-unavailable"
   | "publish-disabled";
 
 function readTaskEnvironment(
@@ -313,6 +314,15 @@ type SettingsOrigin = "cli" | "operator-ui";
 export type GoalDiscardBinding =
   | { readonly expectedClosedPrNumber: number; readonly withoutPr?: never }
   | { readonly withoutPr: true; readonly expectedClosedPrNumber?: never };
+export type ClosedGoalPrObservation = {
+  readonly number: number;
+  readonly state: "closed";
+  readonly head: string;
+};
+export type GoalDiscardPublisherAttestation = {
+  readonly locked: true;
+  readonly observedPr?: ClosedGoalPrObservation;
+};
 type TaskRetryReceipt = {
   readonly id: string;
   readonly ref: string;
@@ -5648,8 +5658,7 @@ ${result.tail}`,
     });
   }
 
-  #goalPrBlocksChanges(id: string) {
-    const record = this.goalPublishRecord(id);
+  #goalPrBlocksChanges(id: string, record = this.goalPublishRecord(id)) {
     return (
       record?.pr?.state === "open" ||
       record?.pr?.state === "merged" ||
@@ -6933,10 +6942,11 @@ ${result.tail}`,
     id: string,
     binding: GoalDiscardBinding | undefined,
     channel: SettingsOrigin,
+    publisher?: GoalDiscardPublisherAttestation | null,
   ): void {
     const { expectedClosedPrNumber, withoutPr } = binding ?? {};
     if (
-      (channel === "operator-ui" &&
+      ((channel === "operator-ui" || binding !== undefined) &&
         withoutPr === undefined &&
         expectedClosedPrNumber === undefined) ||
       (withoutPr !== undefined &&
@@ -6944,9 +6954,37 @@ ${result.tail}`,
     )
       throw new OrchestratorStoreError("invalid-params");
     if (expectedClosedPrNumber !== undefined) {
-      const pr = this.goalPublishRecord(id)?.pr;
+      // Preview omits the attestation. A write passes null if it is missing.
+      const observedPr = publisher?.observedPr;
+      if (publisher !== undefined && (!publisher?.locked || !observedPr))
+        throw new OrchestratorStoreError("goal-pr-state-unavailable");
+      const record = this.goalPublishRecord(id);
+      const pr = record?.pr;
       if (pr?.state !== "closed" || pr.number !== expectedClosedPrNumber)
         throw new OrchestratorStoreError("stale-confirmation");
+      if (
+        observedPr &&
+        (observedPr.state !== "closed" ||
+          observedPr.number !== expectedClosedPrNumber ||
+          observedPr.head !== pr.head)
+      )
+        throw new OrchestratorStoreError("stale-confirmation");
+      // The PR was observed closed under the publisher lock, so a leftover
+      // auto-merge marker is settled. Other leftover steps are not expected.
+      const step = record?.pendingMutation?.step;
+      if (publisher !== undefined && step && step !== "auto-merge")
+        throw new OrchestratorStoreError("goal-busy");
+    } else if (binding === undefined) {
+      const record = this.goalPublishRecord(id);
+      if (this.#goalPrBlocksChanges(id, record))
+        throw new OrchestratorStoreError("goal-pr-open");
+      if (record?.pr) throw new OrchestratorStoreError("stale-confirmation");
+      if (
+        publisher !== undefined &&
+        !publisher?.locked &&
+        record?.pendingMutation
+      )
+        throw new OrchestratorStoreError("goal-busy");
     }
     this.#activeGoal(id);
     if (withoutPr && this.goalHasPublishActivity(id))
@@ -6997,6 +7035,7 @@ ${result.tail}`,
     deleteRef: (head: string | null) => Promise<void>,
     channel: SettingsOrigin = "cli",
     binding?: GoalDiscardBinding,
+    publisher?: GoalDiscardPublisherAttestation,
   ): Promise<void> {
     const key = identifier(goalId);
     const head = expectedHead === null ? null : gitCommit(expectedHead);
@@ -7004,12 +7043,26 @@ ${result.tail}`,
     const { expectedClosedPrNumber, withoutPr } = binding ?? {};
     const id = this.#write((at) => {
       const id = this.#goalId(key);
-      this.#eligibleGoalDiscard(id, binding, channel);
+      this.#eligibleGoalDiscard(id, binding, channel, publisher ?? null);
+      const observedPr = publisher?.observedPr;
+      const pendingMutation =
+        withoutPr === undefined
+          ? this.goalPublishRecord(id)?.pendingMutation?.step
+          : undefined;
       this.#event(at, "goal.discard-authorized", "goal", id, {
         head,
         origin,
         ...(expectedClosedPrNumber !== undefined && { expectedClosedPrNumber }),
+        ...(expectedClosedPrNumber !== undefined &&
+          observedPr && {
+            observedPr: {
+              number: observedPr.number,
+              state: observedPr.state,
+              head: observedPr.head,
+            },
+          }),
         ...(withoutPr && { withoutPr }),
+        ...(pendingMutation && { pendingMutation }),
       });
       return id;
     });
@@ -7018,7 +7071,7 @@ ${result.tail}`,
       await this.#changeGoalBranch(
         (at) => {
           try {
-            this.#eligibleGoalDiscard(id, binding, channel);
+            this.#eligibleGoalDiscard(id, binding, channel, publisher ?? null);
           } catch (error) {
             recheckFailed = true;
             throw error;

@@ -372,8 +372,8 @@ export const operatorOutputs = {
   },
   "discard-goal": {
     usage: "discard-goal <goalId>",
-    json: "{ goalId, branch, head } preview, followed by the cancelled Goal record on confirmation.",
-    next: "Use events --subject <goalId> to inspect the cancellation.",
+    json: "{ goalId, branch, head, withoutPr?, expectedClosedPrNumber?, prCheck? } preview, followed by the cancelled Goal record on confirmation.",
+    next: "For goal-pr-open, close an open PR with close-goal-pr <goalId>, in Workplace, or on GitHub, then retry. For a merged PR, wait for Workplace to record the merge or run complete-goal <goalId>. If PR creation is pending, wait for Workplace to reconcile it. Retry transient goal-busy. For goal-pr-state-unavailable, restore GitHub access and gh authentication, then retry.",
   },
   verification: {
     usage:

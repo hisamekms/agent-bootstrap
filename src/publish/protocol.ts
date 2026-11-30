@@ -123,4 +123,4 @@ export function goalMergeCompletionConfirmation(
 }
 
 export const goalPrOpenGuidance =
-  "PR があるため Goal を変更できません。続けるには PR を閉じるか、Goal を取り消してください。";
+  "PR があるため Goal を変更できません。PR が開いている場合は、先に閉じてください。";

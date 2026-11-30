@@ -2820,6 +2820,7 @@ test("Goal row actions reuse the existing confirmation payloads and navigation",
   const idle = methods["task.get"]({ id: "G21-1" });
   const requests: Array<[string, unknown]> = [];
   let busy = false;
+  let discardError: string | undefined;
   const host = createHostPanel({
     socket: { readyState: 1 },
     async request<M extends keyof Methods>(
@@ -2844,6 +2845,8 @@ test("Goal row actions reuse the existing confirmation payloads and navigation",
         (params as Methods["goal.publish"]["params"]).id === closed.id
       )
         return closed.publish as Methods[M]["result"];
+      if (discardError && method === "goal.discard")
+        throw new Error(discardError);
       return methods[method](params);
     },
   } as unknown as WorkplaceChannel);
@@ -2905,17 +2908,38 @@ test("Goal row actions reuse the existing confirmation payloads and navigation",
   click(`${discard}:cancel`, goals);
   await settle();
   assert.deepEqual(calls("goal.discard"), []);
+  for (const [code, message] of [
+    [
+      "goal-pr-state-unavailable",
+      /GitHub から PR の状態を読み取れないため、取り消せません/,
+    ],
+    [
+      "host-check-blocked",
+      /ホストチェックが実行中です。完了後にもう一度お試しください/,
+    ],
+  ] as const) {
+    discardError = code;
+    click(discard, goals);
+    await settle();
+    click(`${discard}:confirm`, goals);
+    await settle();
+    assert.match(goals.visibleText, message);
+  }
+  discardError = undefined;
   click(discard, goals);
   await settle();
   click(`${discard}:confirm`, goals);
   await settle();
+  const discardParams = {
+    id: closed.id,
+    confirm: closed.ref,
+    expectedHead: closed.head,
+    expectedClosedPrNumber: 14,
+  };
   assert.deepEqual(calls("goal.discard"), [
-    {
-      id: closed.id,
-      confirm: closed.ref,
-      expectedHead: closed.head,
-      expectedClosedPrNumber: 14,
-    },
+    discardParams,
+    discardParams,
+    discardParams,
   ]);
   assert.equal(findAction(discard, goals), undefined);
 

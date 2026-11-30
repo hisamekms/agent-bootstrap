@@ -40,6 +40,7 @@ import {
 } from "../src/publish/protocol.ts";
 import { buildGoalPullRequest, GoalPublisher } from "../src/publish/goals.ts";
 import { githubGh } from "../src/publish/github-gh.ts";
+import { remoteGoalBranch } from "../src/publish/journal.ts";
 import {
   PublishError,
   type PublishProvider,
@@ -117,6 +118,7 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
 import { basename, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
@@ -905,7 +907,8 @@ function goalBaseFixture(
           return prompt(question);
         },
       },
-      root,
+      // The fixture checkout is the default target, including under .local.
+      dbOnly === undefined ? repoRoot : root,
       env,
       provider,
     );
@@ -1666,6 +1669,54 @@ test(
     }
     const shown = await f.cli(["show", f.goalId], false);
     assert.equal(JSON.parse(shown.stdout[0]!).status, "cancelled");
+  },
+);
+
+test(
+  "discard-goal refuses open or merged PRs and pending PR creation before confirmation",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-discard-");
+    const f = goalBaseFixture(state);
+    const record = {
+      destination: {
+        repository: "fixture/project",
+        remote: "origin",
+        base: "main",
+        branch: remoteGoalBranch(state.store.getGoal(f.goalId)!),
+      },
+      phase: "push",
+      head: f.base,
+    } as const;
+    const args = ["discard-goal", f.goalId];
+    const remote = fakePublishRemote();
+    const cli = () =>
+      f.cli(args, true, undefined, undefined, () => remote.provider);
+    const pr = {
+      number: 12,
+      url: "https://github.com/fixture/project/pull/12",
+      head: f.base,
+      autoMerge: "off",
+    } as const;
+    for (const publish of [
+      { pendingMutation: { step: "open-pr" } },
+      { pr: { ...pr, state: "open" } },
+      { pr: { ...pr, state: "merged" } },
+    ] as const) {
+      state.store.recordGoalPublish(f.goalId, "publish.polled", {
+        ...record,
+        ...publish,
+      });
+      const result = await cli();
+      assert.match(
+        result.stderr.join(""),
+        /goal-pr-open: .*close-goal-pr .*merged PR.*complete-goal .*PR creation is pending.*reconcile/,
+      );
+      assert.deepEqual(result.questions, []);
+    }
+    assert.deepEqual(remote.calls, []);
+    assert.equal(f.head(), f.base);
+    assert.equal(state.store.getGoal(f.goalId)?.status, "active");
   },
 );
 
@@ -9699,6 +9750,235 @@ async function integratedGoal(state: TaskState, title?: string) {
   return { ...fixture, integratedHead: proposal.content.candidate };
 }
 
+test(
+  "discard-goal waits for the publisher lock before discarding a Goal with publish activity",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-discard-lock-");
+    const { store } = state;
+    const f = goalBaseFixture(state);
+    const remote = fakePublishRemote();
+    store.recordGoalPublish(f.goalId, "publish.polled", {
+      destination: {
+        repository: "fixture/project",
+        remote: "origin",
+        base: "main",
+        branch: remoteGoalBranch(store.getGoal(f.goalId)!),
+      },
+      phase: "push",
+      head: f.base,
+    });
+    const lockPath = join(f.directory, "publish.lock.db");
+    writeFileSync(lockPath, "", { mode: 0o600 });
+    using lock = new Database(lockPath);
+    lock.exec("BEGIN IMMEDIATE");
+    const cli = () =>
+      f.cli(
+        ["discard-goal", f.goalId],
+        true,
+        () => `discard-goal ${f.goalId} ${f.base.slice(0, 12)}`,
+        undefined,
+        () => remote.provider,
+      );
+    const busy = await cli();
+    assert.deepEqual(busy.stderr, ["Goal discard refused (goal-busy).\n"]);
+    assert.equal(busy.questions.length, 1);
+    assert.equal(f.head(), f.base);
+    lock.exec("ROLLBACK");
+
+    const result = await cli();
+    assert.equal(result.code, 0, result.stderr.join(""));
+    assert.equal(store.getGoal(f.goalId)?.status, "cancelled");
+    assert.equal(f.bareGit(["for-each-ref", f.ref]), "");
+    assert.deepEqual(remote.calls, []);
+  },
+);
+
+test(
+  "discard-goal succeeds after a failed push leaves a pending mutation",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-discard-push-");
+    const { store } = state;
+    const f = await integratedGoal(state);
+    const remote = fakePublishRemote();
+    remote.controls.beforePush = async () => {
+      throw new PublishError("publish-push-failed");
+    };
+    const publisher = new GoalPublisher(
+      store,
+      f.directory,
+      f.repoRoot,
+      remote.provider,
+      { enabled: true },
+    );
+    await assert.rejects(publisher.publish(f.goalId, f.integratedHead), {
+      code: "publish-push-failed",
+    });
+    const record = store.goalPublishRecord(f.goalId);
+    assert.partialDeepStrictEqual(record, {
+      failure: "publish-push-failed",
+      pendingMutation: { step: "push" },
+    });
+    assert.equal(record?.pr, undefined);
+
+    const calls = [...remote.calls];
+    const result = await f.cli(
+      ["discard-goal", f.goalId],
+      true,
+      () => `discard-goal ${f.goalId} ${f.integratedHead.slice(0, 12)}`,
+      undefined,
+      () => remote.provider,
+    );
+    assert.equal(result.code, 0, result.stderr.join(""));
+    assert.equal(store.getGoal(f.goalId)?.status, "cancelled");
+    assert.equal(f.bareGit(["for-each-ref", f.ref]), "");
+    assert.deepEqual(remote.calls, calls);
+    assert.partialDeepStrictEqual(
+      store
+        .listEvents({ subjectId: f.goalId, limit: 20 })
+        .find(({ kind }) => kind === "goal.discard-authorized"),
+      { data: { pendingMutation: "push" } },
+    );
+  },
+);
+
+test(
+  "closed PR discard refuses offline and reopened PRs, and succeeds once closed again",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-discard-pr-");
+    const { store } = state;
+    const f = goalBaseFixture(state);
+    const remote = fakePublishRemote();
+    const pr = {
+      number: 12,
+      url: "https://github.com/fixture/project/pull/12",
+      head: f.base,
+      state: "closed",
+      autoMerge: "off",
+    } as const;
+    const record = {
+      destination: {
+        repository: "fixture/project",
+        remote: "origin",
+        base: "main",
+        branch: remoteGoalBranch(store.getGoal(f.goalId)!),
+      },
+      phase: "complete",
+      head: f.base,
+      pushedHead: f.base,
+      pr,
+    } as const;
+    store.recordGoalPublish(f.goalId, "publish.pr-closed", record);
+    remote.controls.pr = pr;
+    const taskId = task(store, f.goalId);
+    using db = new Database(state.filename);
+    store.configureHumanReview(() => []);
+    const publisher = new GoalPublisher(
+      store,
+      f.directory,
+      f.repoRoot,
+      remote.provider,
+      { enabled: false },
+    );
+    const preview = await previewGoalDiscard(
+      store,
+      f.directory,
+      f.goalId,
+      "operator-ui",
+      { expectedClosedPrNumber: pr.number },
+      publisher,
+    );
+    assert.deepEqual(remote.calls, []);
+    const events = () => store.listEvents({ subjectId: f.goalId, limit: 20 });
+    const before = events();
+    const key = store.getGoal(f.goalId)!.ref.toLowerCase();
+    const phrase = `discard-goal ${key} ${f.base.slice(0, 12)}`;
+    const cli = () =>
+      f.cli(
+        ["discard-goal", key],
+        true,
+        () => phrase,
+        undefined,
+        () => remote.provider,
+      );
+
+    const lockPath = join(f.directory, "publish.lock.db");
+    mkdirSync(lockPath);
+    await assert.rejects(preview.apply(), { code: "publish-audit-failed" });
+    assert.deepEqual(remote.calls, []);
+    rmSync(lockPath, { recursive: true });
+
+    db.query(
+      `
+      INSERT INTO host_check_runs
+      SELECT proposal_id, id, 0, 'running', 'fixture', NULL, 0, NULL
+      FROM tasks WHERE id = ?
+    `,
+    ).run(taskId);
+    await assert.rejects(preview.apply(), { code: "host-check-blocked" });
+    const blocked = await cli();
+    assert.deepEqual(blocked.stderr, [
+      "Goal discard refused (host-check-blocked).\n",
+    ]);
+    assert.deepEqual(remote.calls, []);
+    db.query("DELETE FROM host_check_runs WHERE task_id = ?").run(taskId);
+
+    remote.controls.rejectPoll = true;
+    const holder = publisher.withIdlePublisher(() => delay(200));
+    await assert.rejects(preview.apply(), {
+      code: "goal-pr-state-unavailable",
+    });
+    await holder;
+    const offline = await cli();
+    assert.equal(offline.code, 1);
+    assert.match(
+      offline.stderr.join(""),
+      /goal-pr-state-unavailable: .*gh auth/,
+    );
+    assert.deepEqual(events(), before);
+    assert.equal(store.getGoal(f.goalId)?.status, "active");
+    assert.equal(f.head(), f.base);
+
+    remote.controls.rejectPoll = false;
+    remote.controls.pr = { ...pr, head: f.next };
+    await assert.rejects(preview.apply(), { code: "stale-confirmation" });
+    remote.controls.pr = { ...pr, number: pr.number + 1 };
+    await assert.rejects(preview.apply(), { code: "stale-confirmation" });
+    remote.controls.pr = {
+      ...pr,
+      head: f.next,
+      state: "open",
+      autoMerge: "squash",
+    };
+    await assert.rejects(preview.apply(), { code: "goal-pr-open" });
+    assert.partialDeepStrictEqual(store.goalPublishRecord(f.goalId), {
+      pollFailure: "publish-remote-head-changed",
+      pr: { state: "open", head: f.next, autoMerge: "off" },
+    });
+    assert.deepEqual(remote.mutations, ["auto-merge off"]);
+    assert.equal(store.goalPrActions(f.goalId).close, undefined);
+    assert.equal(store.getGoal(f.goalId)?.status, "active");
+    assert.equal(f.head(), f.base);
+
+    remote.controls.pr = pr;
+    store.recordGoalPublish(f.goalId, "publish.pr-closed", record);
+    const result = await cli();
+    assert.equal(result.code, 0, result.stderr.join(""));
+    assert.deepEqual(JSON.parse(result.stdout[0]!), {
+      goalId: key,
+      branch: goalBranch(f.goalId),
+      head: f.base,
+      expectedClosedPrNumber: pr.number,
+      prCheck:
+        "The PR state is read again from the publish provider before the discard.",
+    });
+    assert.equal(store.getGoal(f.goalId)?.status, "cancelled");
+    assert.equal(f.bareGit(["for-each-ref", f.ref]), "");
+  },
+);
+
 const commitConvention = {
   convention: "conventional",
   types: ["feat", "fix"],
@@ -10770,10 +11050,8 @@ test(
         async readPullRequest(...args) {
           const pr = await remote.provider.readPullRequest(...args);
           if (cancelDuringRead)
-            await state.store.discardGoal(
+            db.query("UPDATE goals SET status = 'cancelled' WHERE id = ?").run(
               f.goalId,
-              f.integratedHead,
-              async () => {},
             );
           return pr;
         },
@@ -10965,12 +11243,18 @@ test(
       { error: { code: "stale-confirmation" } },
     );
     assert.partialDeepStrictEqual(
-      await operatorAction(store, f.directory, "goal.discard", {
-        id: f.goalId,
-        expectedHead,
-        confirm: "G1",
-        expectedClosedPrNumber: 13,
-      }),
+      await operatorAction(
+        store,
+        f.directory,
+        "goal.discard",
+        {
+          id: f.goalId,
+          expectedHead,
+          confirm: "G1",
+          expectedClosedPrNumber: 13,
+        },
+        { target: f.repoRoot, publisher },
+      ),
       { result: { status: "cancelled" } },
     );
     assert.deepEqual(
@@ -12305,14 +12589,10 @@ for (const reason of ["goal-cancelled", "remote-head-changed"] as const) {
         await publisher.tick(now);
         const foreignHead = "a".repeat(40);
         if (reason === "goal-cancelled") {
-          const discard = await previewGoalDiscard(
-            store,
-            f.directory,
+          // Seed a legacy cancellation with an open PR.
+          db.query("UPDATE goals SET status = 'cancelled' WHERE id = ?").run(
             f.goalId,
-            "cli",
           );
-          assert.equal(discard.head, f.integratedHead);
-          await discard.apply();
           assert.equal(store.getGoal(f.goalId)?.status, "cancelled");
           // Cancellation takes priority over the normal ten-minute wait,
           // including when the first verification requires a retry.
@@ -12478,7 +12758,7 @@ test(
 );
 
 test(
-  "discard disarms after opt-out and exposes retry failures with backoff",
+  "legacy cancellation disarms after opt-out and exposes retry failures with backoff",
   gitTestOptions,
   async () => {
     using state = orchestratorFixture("lo-publish-");
@@ -12507,15 +12787,10 @@ test(
     const callCount = remote.calls.length;
     await disabled.tick(now);
     assert.deepEqual(remote.calls.slice(callCount), ["read-pr"]);
-    const discard = await previewGoalDiscard(
-      store,
-      f.directory,
-      f.goalId,
-      "cli",
-    );
-    assert.equal(discard.head, f.integratedHead);
-    assert.equal(discard.autoMergeDisarmPending, true);
-    await discard.apply();
+    using legacyDb = new Database(state.filename);
+    legacyDb
+      .query("UPDATE goals SET status = 'cancelled' WHERE id = ?")
+      .run(f.goalId);
     assert.equal(store.getGoal(f.goalId)?.status, "cancelled");
     const disarmCount = () =>
       remote.mutations.filter((mutation) => mutation === "auto-merge off")

@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { closeSync, constants, fstatSync, openSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   validCommitSubject,
   type CommitConvention,
@@ -19,6 +20,7 @@ import {
 } from "../local-orchestrator/credential-scan.ts";
 import {
   OrchestratorStoreError,
+  type ClosedGoalPrObservation,
   type OrchestratorStore,
 } from "../local-orchestrator/store.ts";
 import {
@@ -576,6 +578,73 @@ export class GoalPublisher {
         this.#store.getGoal(goal.id)?.baseCommit ??
         null,
     );
+  }
+
+  async withIdlePublisher<T>(apply: () => Promise<T>): Promise<T> {
+    const deadline = performance.now() + 5_000;
+    while (!this.#stopped) {
+      let release: () => void;
+      try {
+        release = lockPublisher(this.#directory);
+      } catch (error) {
+        if (!(error instanceof PublishError) || error.code !== "publish-busy")
+          throw error;
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) break;
+        await delay(Math.min(100, remaining));
+        continue;
+      }
+      try {
+        return await apply();
+      } finally {
+        release();
+      }
+    }
+    throw new OrchestratorStoreError("goal-busy");
+  }
+
+  async withClosedPrObservation<T>(
+    goalId: string,
+    prNumber: number,
+    apply: (observed: ClosedGoalPrObservation) => Promise<T>,
+  ): Promise<T> {
+    return this.withIdlePublisher(async () => {
+      const record = this.#store.goalPublishRecord(goalId);
+      if (record?.pr?.state !== "closed" || record.pr.number !== prNumber)
+        throw new OrchestratorStoreError("stale-confirmation");
+      if (this.#store.hostCheckJob()?.status === "running")
+        throw new OrchestratorStoreError("host-check-blocked");
+      let pr: PublishPullRequest;
+      try {
+        pr = await this.#provider.readPullRequest(record.destination, prNumber);
+      } catch {
+        throw new OrchestratorStoreError("goal-pr-state-unavailable");
+      }
+      if (pr.number !== prNumber)
+        throw new OrchestratorStoreError("stale-confirmation");
+      // Like #poll, record nothing if a host check started during the read.
+      if (this.#store.hostCheckJob()?.status === "running")
+        throw new OrchestratorStoreError("host-check-blocked");
+      if (pr.state !== "closed") {
+        try {
+          await this.#observePr(goalId, record, pr, Date.now());
+        } catch (error) {
+          if (error instanceof PublishError) {
+            if (error.code === "publish-audit-failed") throw error;
+          } else if (
+            !(error instanceof OrchestratorStoreError) ||
+            error.code === "write-failed" ||
+            error.code === "closed"
+          ) {
+            throw error;
+          }
+        }
+        throw new OrchestratorStoreError("goal-pr-open");
+      }
+      if (pr.head !== record.pr.head)
+        throw new OrchestratorStoreError("stale-confirmation");
+      return apply({ number: pr.number, state: pr.state, head: pr.head });
+    });
   }
 
   async actOnPullRequest(

@@ -908,6 +908,22 @@ With a custom database, pass the launcher's live `--db <path>` and its
 Review the preview, then type `discard-goal <goalId> <first 12 hex of head>`
 or `discard-goal <goalId> none` if the private branch is absent.
 
+The CLI refuses an open or merged PR, or a pending PR creation, with
+`goal-pr-open`. Close an open PR with `close-goal-pr <goalId>`, in Workplace,
+or on GitHub, then retry. For a merged PR, Workplace records completion or the
+operator can use `complete-goal`. If PR creation is pending, wait for Workplace
+to reconcile it.
+
+When publish activity exists without a PR, the CLI waits briefly for the
+publisher lock. If the publisher stays busy, discard returns `goal-busy`.
+Retry after the publishing activity settles. Once the lock is held, a pending
+push marker left over from a failed or interrupted push can be discarded. The
+remote branch is not deleted. The `goal.discard-authorized` event records the
+leftover step as `pendingMutation` (for example, `"push"`). A closed-PR discard
+also accepts a leftover auto-merge marker, because the PR was observed closed.
+Any other leftover step on a closed PR returns `goal-busy` until Workplace
+reconciles the failed mutation.
+
 Running, awaiting-integration, or awaiting-host-check Tasks, queued or
 running executions, and pending integration proposals block discard. A queued
 Goal decomposition blocks no-PR discard from Workplace. CLI discard and
@@ -920,8 +936,22 @@ activity such as `publish.authorized` appears before a no-PR discard is applied,
 confirmation is stale. Both `goal.discard-authorized` and `goal.status` carry
 `withoutPr: true` for this path.
 
+For a recorded closed PR, the CLI preview includes `expectedClosedPrNumber`
+and a note that the publish provider will be checked again. On confirmation
+from either the CLI or Workplace, the host waits briefly for the publisher
+lock. Retry if contention returns `goal-busy`. A running host check blocks
+the provider read with `host-check-blocked`. The provider must report the
+same closed PR number and head. If the read fails, discard fails closed with
+`goal-pr-state-unavailable` and has no override. Retry once GitHub is reachable
+and `gh` is authenticated. If the provider reports that the PR reopened or
+merged, the host applies the usual PR observation, including disarming
+auto-merge when review or an unexpected head requires it, and returns
+`goal-pr-open`. If the provider returns a different PR number or closed PR
+head, discard returns `stale-confirmation`.
+
 After confirmation, the orchestrator records a durable
-`goal.discard-authorized` event, rechecks eligibility, and deletes the private
+`goal.discard-authorized` event with `observedPr` (number, state, and head)
+for a closed-PR discard. It rechecks eligibility and deletes the private
 branch only at the confirmed head, or verifies its absence.
 If the eligibility recheck under the writer lock refuses the discard, the
 orchestrator makes a best-effort `goal.discard-refused` audit entry with
@@ -931,6 +961,8 @@ remains in place, and discard does not merge its commits into `main`.
 The orchestrator cancels the Goal and its registered Tasks and
 records the discarded head in a `goal.status` event. Its inbox items move to
 resolved history. Export and base updates refuse cancelled Goals.
+Workplace does not watch for a PR reopened on GitHub after its Goal is
+discarded.
 
 Git and SQLite can disagree if recording fails or the command is interrupted
 after the ref is deleted. Inspect the private branch and the Goal's stored
@@ -1179,9 +1211,10 @@ points to an unexpected commit, restore the last host-pushed head before
 retrying. Git rejects non-fast-forward pushes.
 
 Task registration, integration and Goal base updates return `goal-pr-open`
-while the Goal's PR is open or merged. Close an open PR or discard
-the Goal to continue. A discarded Goal triggers an audited auto-merge disable
-on its open PR even when publishing is disabled. When publishing is enabled,
+while the Goal's PR is open or merged. Close an open PR to continue.
+For previously cancelled Goals with a PR still recorded as open, Workplace
+performs an audited auto-merge disable even when publishing is disabled. It retries failures
+reported as `auto-merge-disarm-failed`. When publishing is enabled,
 an unexpected PR head also triggers a disable. Once the expected head is
 restored, use `publish-goal` to resume. If a PR merged a stale or foreign head,
 Workplace shows `merged-stale`. Review the merged commit in GitHub, then use
@@ -1195,9 +1228,6 @@ polling slows to ten-minute intervals after the first hour and stops at merge
 or closure. Goals that finish while publishing is disabled require
 `publish-goal`, including after publishing is re-enabled. Use the same command
 for Goals that finished before the first opt-in or to retry a failed publish.
-If discarding a Goal schedules an auto-merge disable, the CLI preview and API
-response include `autoMergeDisarmPending`. The running Workplace performs the
-disable and retries failures reported as `auto-merge-disarm-failed`.
 
 ```sh
 agent-bootstrap --target <checkout> publish-goal <goal>

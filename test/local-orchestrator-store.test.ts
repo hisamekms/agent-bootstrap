@@ -435,7 +435,7 @@ test("a fresh Goal requires a discard binding in Workplace and accepts no bindin
   store.assertGoalDiscardable(id, undefined, "cli");
 });
 
-test("operator UI discard requires a binding while CLI discard allows an unbound open PR", async () => {
+test("operator UI discard requires a binding and CLI discard refuses an unbound open PR", async () => {
   const id = goalId();
   const head = "a".repeat(40);
   store.recordGoalPublish(id, "publish.pr-opened", {
@@ -471,14 +471,19 @@ test("operator UI discard requires a binding while CLI discard allows an unbound
     { code: "invalid-params" },
   );
   assert.equal(store.getGoal(id)?.status, "active");
-  store.assertGoalDiscardable(id, undefined, "cli");
-  await store.discardGoal(
-    id,
-    head,
-    async (expected) => assert.equal(expected, head),
-    "cli",
+  assert.throws(() => store.assertGoalDiscardable(id, undefined, "cli"), {
+    code: "goal-pr-open",
+  });
+  await assert.rejects(
+    store.discardGoal(
+      id,
+      head,
+      async () => assert.fail("unexpected ref deletion"),
+      "cli",
+    ),
+    { code: "goal-pr-open" },
   );
-  assert.equal(store.getGoal(id)?.status, "cancelled");
+  assert.equal(store.getGoal(id)?.status, "active");
 });
 
 test("discard without a PR refuses publish activity, including bare authorization", async () => {
@@ -680,11 +685,64 @@ test("discard without a PR refuses queued or running work and pending integratio
   assert.equal(store.getExecution(executionId)?.status, "queued");
 });
 
-test("Workplace discard with a closed PR cancels a queued decomposition", async () => {
+test("CLI discard without a binding checks pending mutations and recorded PRs", async () => {
+  const id = goalId();
+  const head = "a".repeat(40);
+  const record = {
+    destination: {
+      repository: "example/project",
+      remote: "origin",
+      base: "main",
+      branch: remoteGoalBranch(store.getGoal(id)!),
+    },
+    phase: "push",
+    head,
+  } as const;
+  const pr = {
+    number: 1,
+    url: "https://github.com/example/project/pull/1",
+    head,
+    autoMerge: "off",
+  } as const;
+  for (const [publish, code] of [
+    [{ pendingMutation: { step: "push" } }, "goal-busy"],
+    [{ pendingMutation: { step: "open-pr" } }, "goal-pr-open"],
+    [{ pr: { ...pr, state: "open" } }, "goal-pr-open"],
+    [{ pr: { ...pr, state: "merged" } }, "goal-pr-open"],
+    [{ pr: { ...pr, state: "closed" } }, "stale-confirmation"],
+  ] as const) {
+    store.recordGoalPublish(id, "publish.polled", { ...record, ...publish });
+    if (code === "goal-busy") store.assertGoalDiscardable(id, undefined, "cli");
+    await assert.rejects(
+      store.discardGoal(id, null, async () =>
+        assert.fail("unexpected deletion"),
+      ),
+      { code },
+    );
+  }
+  assert.equal(store.getGoal(id)?.status, "active");
+  store.recordGoalPublish(id, "publish.failed", {
+    ...record,
+    failure: "publish-non-fast-forward",
+    pendingMutation: { step: "push" },
+  });
+  await store.discardGoal(id, null, async () => {}, "cli", undefined, {
+    locked: true,
+  });
+  assert.equal(store.getGoal(id)?.status, "cancelled");
+  assert.partialDeepStrictEqual(
+    store
+      .listEvents({ subjectId: id, limit: 20 })
+      .find(({ kind }) => kind === "goal.discard-authorized"),
+    { data: { pendingMutation: "push" } },
+  );
+});
+
+test("Workplace discard with a verified closed PR cancels a queued decomposition", async () => {
   const id = goalId();
   const executionId = store.enqueueGoalDecomposition(id)!;
   const head = "a".repeat(40);
-  store.recordGoalPublish(id, "publish.pr-closed", {
+  const record = {
     destination: {
       repository: "example/project",
       remote: "origin",
@@ -700,12 +758,135 @@ test("Workplace discard with a closed PR cancels a queued decomposition", async 
       state: "closed",
       autoMerge: "off",
     },
-  });
+  } as const;
+  store.recordGoalPublish(id, "publish.pr-closed", record);
   const binding = { expectedClosedPrNumber: 1 };
   store.assertGoalDiscardable(id, binding, "operator-ui");
-  await store.discardGoal(id, head, async () => {}, "operator-ui", binding);
+  const observedPr = { number: 1, state: "closed", head } as const;
+  await assert.rejects(
+    store.discardGoal(
+      id,
+      head,
+      async () => assert.fail("unexpected deletion"),
+      "operator-ui",
+      binding,
+    ),
+    { code: "goal-pr-state-unavailable" },
+  );
+  for (const observation of [
+    { ...observedPr, head: "b".repeat(40) },
+    { ...observedPr, number: 2 },
+  ]) {
+    await assert.rejects(
+      store.discardGoal(
+        id,
+        head,
+        async () => assert.fail("unexpected deletion"),
+        "operator-ui",
+        binding,
+        { locked: true, observedPr: observation },
+      ),
+      { code: "stale-confirmation" },
+    );
+  }
+  store.recordGoalPublish(id, "publish.polled", {
+    ...record,
+    pendingMutation: { step: "push" },
+  });
+  await assert.rejects(
+    store.discardGoal(
+      id,
+      head,
+      async () => assert.fail("unexpected deletion"),
+      "operator-ui",
+      binding,
+      { locked: true, observedPr },
+    ),
+    { code: "goal-busy" },
+  );
+  // A leftover auto-merge marker is settled once the PR is observed closed.
+  store.recordGoalPublish(id, "publish.pr-closed", {
+    ...record,
+    pendingMutation: {
+      step: "auto-merge",
+      method: "off",
+      head,
+      revision: 0,
+    },
+  });
+  await store.discardGoal(id, head, async () => {}, "operator-ui", binding, {
+    locked: true,
+    observedPr,
+  });
   assert.equal(store.getGoal(id)?.status, "cancelled");
   assert.equal(store.getExecution(executionId)?.status, "cancelled");
+  assert.partialDeepStrictEqual(
+    store
+      .listEvents({ subjectId: id, limit: 20 })
+      .find((event) => event.kind === "goal.discard-authorized"),
+    { data: { observedPr, pendingMutation: "auto-merge" } },
+  );
+});
+
+test("closed PR discard rechecks the journal under the writer lock", async () => {
+  const id = goalId();
+  const head = "a".repeat(40);
+  const pr = {
+    number: 1,
+    head,
+    state: "closed",
+    autoMerge: "off",
+    url: "https://github.com/example/project/pull/1",
+  } as const;
+  store.recordGoalPublish(id, "publish.pr-closed", {
+    destination: {
+      repository: "example/project",
+      remote: "origin",
+      base: "main",
+      branch: remoteGoalBranch(store.getGoal(id)!),
+    },
+    head,
+    phase: "complete",
+    pr,
+  });
+  const db = new Database(filename);
+  try {
+    db.exec(`
+    CREATE TRIGGER reopen_after_discard_authorization AFTER INSERT ON events
+    WHEN NEW.kind = 'goal.discard-authorized'
+    BEGIN
+      INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
+      SELECT 'reopened-pr', NEW.at, 'publish.polled', 'goal', NEW.subject_id,
+        json_set(data, '$.record.pr.state', 'open')
+      FROM events WHERE subject_id = NEW.subject_id AND kind = 'publish.pr-closed';
+    END
+    `);
+  } finally {
+    db.close();
+  }
+  await assert.rejects(
+    store.discardGoal(
+      id,
+      head,
+      async () => assert.fail("unexpected deletion"),
+      "cli",
+      { expectedClosedPrNumber: 1 },
+      { locked: true, observedPr: pr },
+    ),
+    { code: "stale-confirmation" },
+  );
+  assert.equal(store.getGoal(id)?.status, "active");
+  assert.equal(store.goalPublishRecord(id)?.pr?.state, "open");
+  assert.partialDeepStrictEqual(
+    store.listEvents({ subjectId: id, limit: 1 })[0],
+    {
+      kind: "goal.discard-refused",
+      data: {
+        code: "stale-confirmation",
+        origin: { kind: "operator", channel: "cli" },
+      },
+    },
+  );
 });
 
 test("discard cancels a queued host decomposition with the Goal", async () => {
