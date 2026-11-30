@@ -5799,6 +5799,95 @@ test("slow-run durations add hours and drop leftover seconds", () => {
   assert.equal(executionDuration(3_600_000 + 5 * 60_000), "1 時間 5 分");
 });
 
+test("supersede warnings link to the original editor lines and allow confirmation", async (t) => {
+  const { elements, click, findAction } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const { taskId: id } = methods["problem.list"]({})[0]!;
+  assert.ok(id);
+  const task = methods["task.get"]({ id });
+  const html = "<img src=x onerror=alert(1)>";
+  const descriptionLine = `package.json の scripts は変えません ${html}`;
+  const criterionLine = "package.json の scripts を変えずに検証できる";
+  const onlyInLine = "変更は spec/quint/ の中だけにある";
+  task.description = `Original description\n  ${descriptionLine}  `;
+  task.acceptance = [
+    "First criterion",
+    `Validate\n  ${criterionLine}`,
+    onlyInLine,
+  ];
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  host.connect();
+  elements.get("tab-problems")!.dispatchEvent(new Event("click"));
+  await settle();
+  const problems = elements.get("problem-content")!;
+  const key = `task-supersede:${id}`;
+  click(key, problems);
+  await settle();
+  const [files, description, blank, criterion, onlyIn] =
+    problems.querySelectorAll("textarea");
+  assert.ok(files && description && blank && criterion && onlyIn);
+  const edit = (node: TestElement, value: string) => {
+    node.value = value;
+    node.dispatchEvent(new Event("input"));
+  };
+  edit(files, "package.json\nREADME.md");
+  edit(blank, "");
+  click(`${key}:preview`, problems);
+  await settle();
+
+  const delta = problems.querySelector(".task-scope-delta")!;
+  const warning = delta.querySelector(".supersede-contradictions")!;
+  assert.equal(delta.children[1], warning);
+  assert.match(warning.visibleText, /可能性/);
+  const rows = warning.querySelectorAll("li");
+  assert.deepEqual(
+    rows.map((row) => row.querySelector("button")?.textContent),
+    ["説明", "完了条件 2", "完了条件 3"],
+  );
+  assert.equal(rows[0]?.querySelector("bdi")?.textContent, descriptionLine);
+  assert.equal(warning.querySelector("img"), undefined);
+  assert.match(rows[2]!.visibleText, /（package\.json、README\.md）/);
+
+  const selections: Array<[number, number]> = [];
+  Object.assign(criterion, {
+    setSelectionRange(start: number, end: number) {
+      selections.push([start, end]);
+    },
+  });
+  click(`${key}:contradiction:0`, warning);
+  assert.equal(document.activeElement, description);
+  click(`${key}:contradiction:1`, warning);
+  assert.equal(document.activeElement, criterion);
+  const start = criterion.value.indexOf(criterionLine);
+  assert.deepEqual(selections, [[start, start + criterionLine.length]]);
+  click(`${key}:contradiction:2`, warning);
+  assert.equal(document.activeElement, onlyIn);
+  const submit = findAction(`${key}:confirm`, problems)!;
+  assert.equal(submit.textContent, "置き換えを確定");
+  assert.equal(submit.disabled, false);
+
+  edit(description, "Update package.json scripts");
+  edit(criterion, "Verify the updated scripts");
+  edit(onlyIn, "Check the changed files");
+  assert.equal(problems.querySelector(".task-scope-delta"), undefined);
+  click(`${key}:preview`, problems);
+  await settle();
+  assert.ok(problems.querySelector(".task-scope-delta"));
+  assert.equal(problems.querySelector(".supersede-contradictions"), undefined);
+  assert.equal(findAction(`${key}:confirm`, problems)?.disabled, false);
+});
+
 test("Problem and Task views confirm retirement and link to the replacement", async (t) => {
   const { elements, click, findAction } = hostDocument(t);
   const methods = createPreviewMethods(

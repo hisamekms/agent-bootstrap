@@ -731,6 +731,10 @@ preview's phrase,
 with its revision. If the Task changed after the preview, the host rejects
 the request. Workplace then shows the error and lets you preview again.
 
+The preview warns when the description or acceptance criteria appear to
+exclude an added file. Each warning links to the relevant line in the editor,
+and you can still confirm the replacement while warnings are visible.
+
 An integration that changes a file outside the Goal scope requires a direct
 human answer in Workplace or in the CLI on a TTY. Use Workplace when the
 proposal includes paths configured for human review. A combined host check

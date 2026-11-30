@@ -23,6 +23,10 @@ import { GitIntegrationError } from "../git-integration.ts";
 import { privatePath } from "../config/layers.ts";
 import { isTerminalSize } from "../sandbox-runtime.ts";
 import { supersedePathNeedsCaution } from "./human-review-paths.ts";
+import {
+  findSupersedeContradictions,
+  type SupersedeContradiction,
+} from "./supersede-contradictions.ts";
 import { escapeTerminalControls } from "./analysis.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
 import type { ConciergeTerminalHub } from "./concierge-terminal.ts";
@@ -176,6 +180,7 @@ export type TaskSupersedePreview = ReturnType<
     "description" | "acceptance" | "paths"
   >;
   goalPaths: readonly string[];
+  contradictions: readonly SupersedeContradiction[];
   addedFiles: readonly {
     path: string;
     humanReview: boolean;
@@ -584,6 +589,10 @@ export async function operatorAction(
         ...preview,
         original,
         goalPaths,
+        contradictions: findSupersedeContradictions(
+          preview.content,
+          preview.scopeDelta.addedPaths,
+        ),
         addedFiles: preview.scopeDelta.addedPaths.map((path) => ({
           path,
           humanReview: humanReview.has(path),

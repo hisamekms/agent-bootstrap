@@ -2071,6 +2071,12 @@ pre,
 .task-scope-delta .caution {
   color: var(--caution);
 }
+.supersede-contradictions {
+  padding: 8px 12px;
+  border-inline-start: 2px solid var(--caution);
+  background: var(--caution-soft);
+  gap: 8px;
+}
 .task-flow-retired {
   cursor: default;
 }
