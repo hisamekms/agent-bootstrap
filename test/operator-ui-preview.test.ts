@@ -18,8 +18,23 @@ test("preview fixtures cover Workplace panes and keep answers in memory", () => 
     (push) => pushes.push(push),
     () => {},
   );
-  const previewBridgeMethods = new Set(operatorBridgeMethods);
-  assert.deepEqual(new Set(Object.keys(methods)), previewBridgeMethods);
+  const deviceMethods = [
+    "device.list",
+    "device.revoke",
+    "device.pairingCode",
+    "push.config",
+    "push.subscribe",
+    "push.unsubscribe",
+    "push.settings",
+    "push.test",
+  ];
+  for (const method of deviceMethods)
+    assert.equal(operatorBridgeMethods.has(method), false);
+  assert.deepEqual(
+    new Set(Object.keys(methods)),
+    new Set([...operatorBridgeMethods, ...deviceMethods]),
+  );
+  assert.throws(() => methods["device.list"]({}), /unknown-method/);
 
   const pending = pendingDecisions(methods["inbox.list"]({}));
   const approvals: PanelAnswer[] = [];
@@ -412,7 +427,7 @@ test(
               if (!ready) {
                 assert.deepEqual(message, {
                   method: "bridge.ready",
-                  params: { allowHostChecks: true },
+                  params: { allowHostChecks: true, auth: "token" },
                 });
                 ready = true;
                 socket.send(

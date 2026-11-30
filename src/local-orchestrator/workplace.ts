@@ -1,9 +1,13 @@
+import { createDeviceRegistry } from "../operator-ui/push/devices.ts";
+import { createPushNotifier } from "../operator-ui/push/notifier.ts";
+import type { PushFetch } from "../operator-ui/push/send.ts";
+import { loadOrCreateVapidKeys } from "../operator-ui/push/vapid.ts";
 import { parseConciergeArgs } from "./concierge.ts";
 import {
   createConciergeTerminalHub,
   type ConciergeTerminalHub,
 } from "./concierge-terminal.ts";
-import { startDevBridge } from "./dev-bridge.ts";
+import { parseAllowedOrigin, startDevBridge } from "./dev-bridge.ts";
 import { listenOperatorApi } from "./operator-api.ts";
 
 export function parseWorkplaceArgs(args: readonly string[]) {
@@ -38,17 +42,56 @@ export async function runWorkplace<T>(
   > & {
     loadAssets(): Promise<Parameters<typeof startDevBridge>[0]["assets"]>;
     printUrl(url: string): void;
+    pushFetch?: PushFetch;
   },
 ) {
   const terminal = createConciergeTerminalHub();
-  const api = await listenOperatorApi({ ...options, terminal });
+  let writesStopped = false;
+  const devices =
+    dev?.allowOrigin === undefined
+      ? undefined
+      : (() => {
+          const { origin } = parseAllowedOrigin(dev.allowOrigin);
+          const keys = loadOrCreateVapidKeys(options.stateDirectory);
+          const stopping = () =>
+            writesStopped || options.workplace?.signal.aborted === true;
+          const registry = createDeviceRegistry({
+            store: options.store,
+            stopping,
+          });
+          const notifier = createPushNotifier({
+            registry,
+            keys,
+            subject: origin,
+            fetch: dev.pushFetch ?? globalThis.fetch,
+            stopping,
+          });
+          return {
+            registry,
+            notifier,
+            vapidPublicKey: keys.publicKey,
+            stopping,
+          };
+        })();
+  let api: Awaited<ReturnType<typeof listenOperatorApi>> | undefined;
   let bridge: ReturnType<typeof startDevBridge> | undefined;
   try {
+    api = await listenOperatorApi({
+      ...options,
+      terminal,
+      ...(devices
+        ? {
+            observeInbox: devices.notifier.observe,
+            observeInboxActive: devices.notifier.active,
+          }
+        : {}),
+    });
     if (dev) {
       bridge = startDevBridge({
         api: api.path,
         assets: await dev.loadAssets(),
         allowHostChecks: dev.allowHostChecks === true,
+        ...(devices ? { devices } : {}),
         ...(dev.port === undefined ? {} : { port: dev.port }),
         ...(dev.allowOrigin === undefined
           ? {}
@@ -57,16 +100,23 @@ export async function runWorkplace<T>(
       dev.printUrl(bridge.url);
       if (bridge.remoteUrl) dev.printUrl(bridge.remoteUrl);
     }
-    return await run(terminal, api.stopWrites);
+    const stopWrites = api.stopWrites;
+    return await run(terminal, () => {
+      writesStopped = true;
+      devices?.notifier.close();
+      return stopWrites();
+    });
   } finally {
+    writesStopped = true;
+    devices?.notifier.close();
     try {
-      await api.stopWrites();
+      await api?.stopWrites();
       await options.environment?.close();
     } finally {
       try {
         await bridge?.close(true);
       } finally {
-        await api.close();
+        await api?.close();
       }
     }
   }

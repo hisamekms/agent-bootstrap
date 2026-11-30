@@ -7635,6 +7635,7 @@ const settingsSections = {
   delegation: "delegation",
   display: "display-settings",
   connection: "connection-settings",
+  notifications: "notification-settings",
   workplace: "workplace-settings",
 } as const;
 type SettingsSection = keyof typeof settingsSections;
@@ -7642,6 +7643,7 @@ type SettingsSection = keyof typeof settingsSections;
 export function createHostPanel(
   channel?: WorkplaceChannel,
   focusConcierge = () => {},
+  openNotifications = () => {},
 ) {
   const notice = element("inbox-notice");
   let view: View = { tab: "goals" };
@@ -8762,6 +8764,7 @@ export function createHostPanel(
     settings = section;
     updateVisibility();
     element(`settings-${section}`).focus();
+    if (section === "notifications") openNotifications();
     if (section === "delegation" && !previousPolicy)
       element("delegation").replaceChildren(
         empty(disconnected ? "ホストに接続されていません。" : "読み込み中…"),
@@ -9731,6 +9734,9 @@ export function createHostPanel(
     refresh,
     closeSettings,
     closeNow: now.close,
+    show(tab: "goals" | "decisions" | "problems") {
+      navigate({ tab });
+    },
     connect() {
       disconnected = false;
       inbox?.invalidate();

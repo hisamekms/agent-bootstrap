@@ -1941,7 +1941,19 @@ export function createPreviewMethods(
     build: null,
   };
   const settingsReceipt = { ok: true } as const;
+  const unavailable = () => {
+    throw new PreviewError("unknown-method");
+  };
+
   return {
+    "device.list": unavailable,
+    "device.revoke": unavailable,
+    "device.pairingCode": unavailable,
+    "push.config": unavailable,
+    "push.subscribe": unavailable,
+    "push.unsubscribe": unavailable,
+    "push.settings": unavailable,
+    "push.test": unavailable,
     status: () => {
       const pending = proposals
         .filter(({ status }) => status === "pending")

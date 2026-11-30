@@ -1,12 +1,18 @@
-import { timingSafeEqual } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { connect, type Socket } from "node:net";
 import { boundedLines } from "../lines.ts";
 import { fields, identifier } from "./model.ts";
+import {
+  cookieDevice,
+  deviceMethod,
+  pairDevice,
+  type BridgeDevices,
+} from "../operator-ui/push/bridge.ts";
 import { workplaceEndedCode } from "../operator-ui/session-end.ts";
 import { OrchestratorStoreError, validateRetryNote } from "./store.ts";
 
 const csp =
-  "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+  "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const headers = {
   "Content-Security-Policy": csp,
   "X-Content-Type-Options": "nosniff",
@@ -120,6 +126,9 @@ type Client = {
   pending?: boolean;
   socket?: Socket;
   rejected?: boolean;
+  deviceId?: string;
+  sessionId?: string;
+  auth?: "token" | "device";
 };
 type Asset = { contentType: string; body: Uint8Array };
 type WebSocket = {
@@ -142,7 +151,10 @@ declare const Bun: {
     reusePort: boolean;
     development: boolean;
     error(error: Error): Response;
-    fetch(request: Request, server: Server): Response | undefined;
+    fetch(
+      request: Request,
+      server: Server,
+    ): Response | Promise<Response> | undefined;
     websocket: {
       maxPayloadLength: number;
       backpressureLimit: number;
@@ -161,11 +173,13 @@ export function startDevBridge(options: {
   allowHostChecks?: boolean;
   port?: number;
   allowOrigin?: string;
+  devices?: BridgeDevices;
 }) {
   const allowed =
     options.allowOrigin === undefined
       ? undefined
       : parseAllowedOrigin(options.allowOrigin);
+  const devices = allowed ? options.devices : undefined;
   const responseHeaders = allowed
     ? {
         ...headers,
@@ -191,17 +205,35 @@ export function startDevBridge(options: {
     unauthenticated--;
   }
 
-  function authenticate(message: string) {
+  function authenticate(ws: WebSocket, message: string): Client["auth"] {
     try {
-      const { token } = fields(JSON.parse(message), ["token"]);
-      if (typeof token !== "string") return false;
+      const { token, device } = fields(JSON.parse(message), [
+        "token",
+        "device",
+      ]);
+      if (
+        device === true &&
+        token === undefined &&
+        ws.data.deviceId &&
+        devices &&
+        !devices.stopping?.() &&
+        devices.registry.isActive(ws.data.deviceId)
+      ) {
+        devices.registry.touch(ws.data.deviceId);
+        const sessionId = randomUUID();
+        devices.registry.auditSession(ws.data.deviceId, sessionId, "opened");
+        ws.data.sessionId = sessionId;
+        return "device";
+      }
+      if (device !== undefined || typeof token !== "string") return;
       const supplied = Buffer.from(token);
-      return (
+      if (
         supplied.length === expected.length &&
         timingSafeEqual(supplied, expected)
-      );
+      )
+        return "token";
     } catch {
-      return false;
+      // Invalid credentials and unavailable device state both fail closed.
     }
   }
 
@@ -259,12 +291,31 @@ export function startDevBridge(options: {
         origin !== allowed?.origin
       )
         return new Response(null, { status: 403, headers: responseHeaders });
+      const remote = host !== loopbackHost && allowed !== undefined;
+      if (remote && devices) {
+        if (pathname === "/api/device" && request.method === "GET")
+          return Response.json(
+            { paired: cookieDevice(request, devices.registry) !== undefined },
+            { headers: responseHeaders },
+          );
+        if (pathname === "/api/pair" && request.method === "POST")
+          return pairDevice(request, devices, allowed.origin, responseHeaders);
+      }
       if (request.method !== "GET")
         return new Response(null, { status: 405, headers: responseHeaders });
       if (upgrade) {
         if (unauthenticated >= 16)
           return new Response(null, { status: 503, headers: responseHeaders });
-        if (server.upgrade(request, { data: {}, headers: responseHeaders }))
+        const deviceId =
+          remote && origin === allowed.origin && devices
+            ? cookieDevice(request, devices.registry)
+            : undefined;
+        if (
+          server.upgrade(request, {
+            data: deviceId ? { deviceId } : {},
+            headers: responseHeaders,
+          })
+        )
           return;
         return new Response(null, { status: 400, headers: responseHeaders });
       }
@@ -299,16 +350,22 @@ export function startDevBridge(options: {
           return;
         }
         if (!ws.data.socket) {
-          if (connections.size >= 4 || !authenticate(message)) {
+          const auth =
+            connections.size < 4 ? authenticate(ws, message) : undefined;
+          if (!auth) {
             reject(ws, 1008);
             return;
           }
+          ws.data.auth = auth;
           clearTimeout(ws.data.timer);
           settle(ws);
           ws.sendText(
             JSON.stringify({
               method: "bridge.ready",
-              params: { allowHostChecks: options.allowHostChecks === true },
+              params: {
+                allowHostChecks: options.allowHostChecks === true,
+                auth,
+              },
             }),
           );
           ws.data.socket = relay(ws);
@@ -333,6 +390,23 @@ export function startDevBridge(options: {
             !Object.hasOwn(request, "params")
           )
             throw new Error();
+          const local =
+            devices &&
+            deviceMethod(
+              devices,
+              ws.data.auth === "device" ? ws.data.deviceId : undefined,
+              request.method,
+              request.params,
+            );
+          if (local) {
+            if (local instanceof Promise)
+              void local.then((reply) => {
+                if (!ws.data.rejected && browsers.has(ws))
+                  ws.sendText(JSON.stringify({ id, ...reply }));
+              });
+            else ws.sendText(JSON.stringify({ id, ...local }));
+            return;
+          }
           if (!operatorBridgeMethods.has(request.method)) {
             ws.sendText(
               JSON.stringify({ id, error: { code: "unknown-method" } }),
@@ -407,6 +481,14 @@ export function startDevBridge(options: {
         settle(ws);
         clearTimeout(ws.data.timer);
         ws.data.socket?.destroy();
+        const { deviceId, sessionId } = ws.data;
+        if (deviceId && sessionId && devices && !devices.stopping?.()) {
+          try {
+            devices.registry.auditSession(deviceId, sessionId, "closed");
+          } catch {
+            // Closing the connection does not depend on the audit being available.
+          }
+        }
       },
     },
   };
@@ -427,12 +509,37 @@ export function startDevBridge(options: {
     throw error;
   }
 
+  const unsubscribe = devices?.registry.onRevoke((id) => {
+    for (const ws of browsers) {
+      if (ws.data.auth !== "device" || ws.data.deviceId !== id) continue;
+      ws.data.rejected = true;
+      // Let a session that revoked itself receive its reply before closing.
+      queueMicrotask(() => reject(ws, 1008));
+    }
+  });
+  const sweep =
+    devices &&
+    setInterval(() => {
+      for (const ws of browsers) {
+        if (ws.data.auth !== "device" || !ws.data.deviceId) continue;
+        try {
+          if (devices.registry.isActive(ws.data.deviceId)) continue;
+        } catch {
+          // Close device sessions if their authorization cannot be checked.
+        }
+        reject(ws, 1008);
+      }
+    }, 60_000);
+  sweep?.unref();
+
   let closing: Promise<void> | undefined;
   return {
     url: `http://${address}:${server.port}/#${token}`,
     ...(allowed ? { remoteUrl: `${allowed.origin}/#${token}` } : {}),
     close(sessionEnded = false) {
       if (!closing) {
+        unsubscribe?.();
+        clearInterval(sweep);
         if (sessionEnded)
           for (const browser of browsers)
             browser.close(browser.data.socket ? workplaceEndedCode : 1001);

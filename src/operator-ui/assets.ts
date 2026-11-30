@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import { workplaceIcon } from "./push/icon.ts";
 
 interface Asset {
   contentType: string;
@@ -92,7 +93,7 @@ export async function loadWorkplaceAssets(): Promise<
 > {
   const [{ outputs }, html, ...licenses] = await Promise.all([
     Bun.build({
-      entrypoints: ["main.ts", "app.css"].map((name) =>
+      entrypoints: ["main.ts", "app.css", "sw.ts"].map((name) =>
         fileURLToPath(new URL(name, web)),
       ),
       target: "browser",
@@ -119,10 +120,15 @@ export async function loadWorkplaceAssets(): Promise<
   ]);
   const js = outputs.find(({ path }) => path.endsWith("/main.js"));
   const css = outputs.find(({ path }) => path.endsWith("/app.css"));
-  if (!js || !css || outputs.length !== 2)
+  const sw = outputs.find(({ path }) => path.endsWith("/sw.js"));
+  if (!js || !css || !sw || outputs.length !== 3)
     throw new Error("Unexpected workplace bundle outputs");
 
-  const [script, styles] = await Promise.all([js.text(), css.text()]);
+  const [script, styles, worker] = await Promise.all([
+    js.text(),
+    css.text(),
+    sw.text(),
+  ]);
   const notice = (texts: readonly string[]) =>
     `/*!\n${texts.join("\n").replaceAll("https://", "//")}\n*/\n`;
   const encoder = new TextEncoder();
@@ -133,7 +139,23 @@ export async function loadWorkplaceAssets(): Promise<
       throw new Error("Workplace asset contains an HTTP URL or protocol");
     return { contentType, body: encoder.encode(content) };
   }
-  return new Map([
+  const iconSizes = [180, 512] as const;
+  const manifest = {
+    name: "Workplace",
+    short_name: "Workplace",
+    id: "/",
+    start_url: "/",
+    scope: "/",
+    display: "standalone",
+    background_color: "#0e1116",
+    theme_color: "#0e1116",
+    icons: iconSizes.map((size) => ({
+      src: `/icon-${size}.png`,
+      sizes: `${size}x${size}`,
+      type: "image/png",
+    })),
+  };
+  const assets = new Map([
     ["/index.html", asset("text/html; charset=utf-8", html)],
     [
       "/app.js",
@@ -146,5 +168,16 @@ export async function loadWorkplaceAssets(): Promise<
       "/app.css",
       asset("text/css; charset=utf-8", notice(licenses.slice(0, 1)) + styles),
     ],
+    ["/sw.js", asset("text/javascript; charset=utf-8", worker)],
+    [
+      "/manifest.webmanifest",
+      asset("application/manifest+json", JSON.stringify(manifest)),
+    ],
   ]);
+  for (const size of iconSizes)
+    assets.set(`/icon-${size}.png`, {
+      contentType: "image/png",
+      body: workplaceIcon(size),
+    });
+  return assets;
 }

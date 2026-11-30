@@ -1526,6 +1526,7 @@ pre,
   .setnav {
     max-width: none;
     flex-direction: row;
+    flex-wrap: wrap;
   }
   .setpanel {
     flex-basis: 100%;
@@ -2245,4 +2246,23 @@ code.diff-viewer-path,
   .diff-viewer-layout {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+#pairing {
+  width: min(100% - 32px, 400px);
+  margin: 32px auto;
+}
+#pairing input {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--raised);
+  color: var(--text);
+  font: 16px var(--font);
+}
+.pairing-code {
+  font: 600 24px/1.4 var(--mono);
+  letter-spacing: 0.08em;
+  user-select: all;
 }

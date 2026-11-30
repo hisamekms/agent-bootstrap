@@ -163,7 +163,7 @@ export async function startWorkplacePreview(port = 0) {
           ws.data.authenticated = true;
           send(ws, {
             method: "bridge.ready",
-            params: { allowHostChecks: true },
+            params: { allowHostChecks: true, auth: "token" },
           });
           return;
         }

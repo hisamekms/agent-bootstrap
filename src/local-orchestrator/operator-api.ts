@@ -116,6 +116,8 @@ interface OperatorApiOptions extends InboxSource {
   scan?: CredentialScanner;
   maxLineBytes?: number;
   pollMs?: number;
+  observeInbox?: (items: ReturnType<typeof operatorInbox>) => void;
+  observeInboxActive?: () => boolean;
   terminal?: ConciergeTerminalHub;
   workplace?: { signal: AbortSignal; stop(): void };
   environment?: WorkplaceEnvironment;
@@ -1707,15 +1709,32 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
           // Allow another tick to read the journal.
         }
       }
-      if (
-        ![...clients.values()].some(
-          ({ subscribedSnapshot }) => subscribedSnapshot,
-        )
-      )
+      const subscribed = [...clients.values()].some(
+        ({ subscribedSnapshot }) => subscribedSnapshot,
+      );
+      let observe = options.observeInbox;
+      try {
+        if (observe && options.observeInboxActive?.() === false)
+          observe = undefined;
+      } catch {
+        observe = undefined;
+      }
+      if (!subscribed && !observe) return;
+      let items: ReturnType<typeof project>;
+      try {
+        items = project(true);
+      } catch {
         return;
+      }
+      try {
+        observe?.(items);
+      } catch {
+        // The observer must not stop client notifications.
+      }
+      if (!subscribed) return;
       let current: Map<string, string>;
       try {
-        current = inboxSnapshot(project(true));
+        current = inboxSnapshot(items);
       } catch {
         return;
       }
