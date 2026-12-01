@@ -1237,6 +1237,7 @@ for (const failure of [
       let sessionId: string | undefined;
       let apiOptions: HostApiOptions | undefined;
       let repositoryReads = 0;
+      let startedAt: number | undefined;
       const first = store.setProjectInstructions(
         "Original operator policy",
         "operator-ui",
@@ -1311,8 +1312,23 @@ for (const failure of [
             async prepareConciergeVolume() {
               return { reused: false };
             },
-            async runConcierge(_plan, id, use) {
+            async runConcierge(plan, id, use) {
               launches++;
+              assert.ok(
+                startedAt,
+                "lifetime clock starts before the sandbox launches",
+              );
+              const now = Date.now;
+              try {
+                const lifetime = plan.sandbox.maxLifetimeMs!;
+                Date.now = () => startedAt! + lifetime - 1;
+                assert.deepEqual(apiOptions?.memoryHandoffDue?.(), {
+                  reason: "lifetime",
+                  deadline: new Date(startedAt + lifetime).toISOString(),
+                });
+              } finally {
+                Date.now = now;
+              }
               const event = store
                 .listEvents({ subjectId: sessionId!, limit: 10 })
                 .find(({ kind }) => kind === "session.instruction-layers");
@@ -1489,6 +1505,9 @@ for (const failure of [
           target,
           model,
           continue: true,
+          onSandboxStarted(at) {
+            startedAt = at;
+          },
           onSession(id) {
             sessionId = id;
           },

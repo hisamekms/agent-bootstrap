@@ -2,6 +2,7 @@ import {
   memoryEntrySources,
   memoryKey,
   screenMemorySources,
+  type HandoffDue,
 } from "./memory.ts";
 import {
   validateProjectInstructionText,
@@ -134,6 +135,7 @@ interface OperatorApiOptions extends InboxSource {
   observeInboxActive?: () => boolean;
   terminal?: ConciergeTerminalHub;
   workplace?: { signal: AbortSignal; stop(): void; requestHandoff?(): void };
+  memoryLifetimeHandoffDue?: () => HandoffDue | undefined;
   environment?: WorkplaceEnvironment;
   publisher?: Pick<GoalPublisher, "publish"> &
     Partial<
@@ -1510,9 +1512,16 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
             method,
             params,
           );
-        case "activity.get":
+        case "activity.get": {
           fields(params, []);
-          return { result: operatorActivity(options) };
+          const handoffDue = options.memoryLifetimeHandoffDue?.();
+          return {
+            result: {
+              ...operatorActivity(options),
+              ...(handoffDue && { handoffDue }),
+            },
+          };
+        }
         case "activity.subscribe":
           fields(params, []);
           return { result: { subscribed: true } };

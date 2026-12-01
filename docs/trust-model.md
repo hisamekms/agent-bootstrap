@@ -72,6 +72,18 @@ publish it can include remote commits the operator has not pulled. Tree
 Unix socket exposed over vsock. The Host API binds actions to the session
 and reserves approval for the operator.
 
+The Concierge can carry untrusted text across sessions through `handoff`
+and `pinned` memory and use it in drafts. Those drafts still go through
+human approval. The host screens memory again before delivery and withholds
+matching content. Text and tag searches exclude withheld entries, and search
+truncation counts only clean entries. Startup and metadata-only searches can
+include a recovery marker with a screened key and its version. If the key
+fails screening, the host reports only an unnamed count. The host screens the
+complete startup and search payloads and requires durable audit evidence before
+delivering startup memory or Concierge read results. Memory audit events contain SHA-256 digests of
+entries, which can confirm guesses about very short bodies. This risk is
+accepted. [Concierge memory operations](local-orchestrator/running.md#concierge-の記憶と引き継ぎ)
+
 In default API-key mode, Microsandbox substitutes the API key into
 `x-api-key` at `api.anthropic.com:443`. The guest can read the placeholder.
 Concierge can also reach `platform.claude.com:443` with plain HTTPS.

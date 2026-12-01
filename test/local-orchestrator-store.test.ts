@@ -118,7 +118,7 @@ test("upgrades v10 state without host-check run tables", () => {
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 19,
+      user_version: 20,
     });
     assert.deepEqual(upgraded.query("PRAGMA foreign_key_check").all(), []);
   } finally {
@@ -183,7 +183,7 @@ test("upgrades v11 host-check runs and preserves their result foreign keys", () 
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 19,
+      user_version: 20,
     });
     assert.deepEqual(upgraded.query(runs).all(), previousRuns);
     assert.deepEqual(upgraded.query(results).all(), previousResults);
@@ -1317,7 +1317,7 @@ test("version 12 upgrades to 13 by adding only the decomposition table", () => {
   const migrated = new Database(filename);
   try {
     assert.deepEqual(migrated.query("PRAGMA user_version").get(), {
-      user_version: 19,
+      user_version: 20,
     });
     assert.deepEqual(
       [schema, runs, results].map((sql) => migrated.query(sql).all()),
@@ -1357,7 +1357,7 @@ test("upgrades v13 state and preserves existing Tasks and retry events", async (
   const migrated = new Database(filename);
   try {
     assert.deepEqual(migrated.query("PRAGMA user_version").get(), {
-      user_version: 19,
+      user_version: 20,
     });
     assert.deepEqual(migrated.query("PRAGMA foreign_key_check").all(), []);
   } finally {
@@ -1758,7 +1758,8 @@ test("host-check migration preserves legacy evidence and constrains the new appr
   store.close();
   const oldDb = new Database(filename);
   const schemaObjects = `SELECT name, type, tbl_name, sql FROM sqlite_schema
-    WHERE type IN ('index', 'trigger') AND sql IS NOT NULL ORDER BY name`;
+    WHERE type IN ('index', 'trigger') AND sql IS NOT NULL
+      AND name <> 'memory_session_writes' ORDER BY name`;
   const approvalRows = `SELECT id, proposal_id, gate, digest, policy, policy_source, answerer_kind,
         answerer_json, decision, at, policy_details_json, reasons_json FROM approvals ORDER BY rowid`;
   let legacyApprovals: unknown[];
@@ -1998,7 +1999,7 @@ test("migrates v16 without carry-over records or changes to existing evidence", 
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 19,
+      user_version: 20,
     });
     assert.deepEqual(
       upgraded.query("SELECT * FROM host_check_carry_overs").all(),
@@ -3667,7 +3668,7 @@ test("migrates version 17 state with no project instructions", () => {
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 19,
+      user_version: 20,
     });
     assert.throws(() =>
       upgraded.exec("DELETE FROM project_instruction_versions"),

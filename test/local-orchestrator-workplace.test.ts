@@ -318,7 +318,7 @@ test("opening the Workplace stop preview publishes a bounded host reminder befor
   };
   await runWorkplace(
     { stateDirectory: root, store, target: "/fixture", workplace },
-    async (_terminal, _stopWrites, handoffDue) => {
+    async (_terminal, _stopWrites, handoffDue, onSandboxStarted) => {
       assert.equal(handoffDue(), undefined);
       const socket = createConnection(join(root, "operator", "api.sock"));
       const lines = createInterface({ input: socket })[Symbol.asyncIterator]();
@@ -337,6 +337,18 @@ test("opening the Workplace stop preview publishes a bounded host reminder befor
         assert.ok(Date.parse(due.deadline) > Date.now());
         assert.ok(Date.parse(due.deadline) <= Date.now() + 5 * 60_000);
         assert.equal(controller.signal.aborted, false);
+        const startedAt = Date.now() - 57_000;
+        onSandboxStarted(startedAt, 60_000);
+        socket.write(
+          JSON.stringify({ id: 2, method: "activity.get", params: {} }) + "\n",
+        );
+        assert.deepEqual(
+          JSON.parse((await lines.next()).value!).result.handoffDue,
+          {
+            reason: "lifetime",
+            deadline: new Date(startedAt + 60_000).toISOString(),
+          },
+        );
       } finally {
         socket.destroy();
       }

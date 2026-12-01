@@ -201,6 +201,7 @@ export interface ConciergeOptions {
   readonly onLiveBase?: (current: (() => Promise<string>) | undefined) => void;
   readonly stopOperatorWrites?: () => Promise<void>;
   readonly workplaceHandoffDue?: () => HandoffDue | undefined;
+  readonly onSandboxStarted?: (startedAt: number, lifetimeMs: number) => void;
   readonly terminal?: ConciergeTerminalHub;
   readonly signal?: AbortSignal;
 }
@@ -1210,6 +1211,8 @@ export async function startConcierge(
       layers,
       startupMemory,
     );
+    sandboxStartedAt = Date.now();
+    options.onSandboxStarted?.(sandboxStartedAt, lifetime);
     ({ outcome, code } = await host.runConcierge(
       {
         sandbox: {
@@ -1227,7 +1230,6 @@ export async function startConcierge(
       },
       invocationId,
       async (terminal) => {
-        sandboxStartedAt = Date.now();
         releaseConciergeBoot?.();
         releaseConciergeBoot = undefined;
         options.signal?.throwIfAborted();

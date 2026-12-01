@@ -1,4 +1,5 @@
 import type {
+  HandoffDue,
   MemoryEntry,
   MemoryPut,
   MemoryQuery,
@@ -98,7 +99,9 @@ export type GoalSummary = Awaited<
 export type GoalDetail = NonNullable<
   Awaited<ReturnType<typeof readOperatorGoal>>
 >;
-export type Activity = ReturnType<typeof operatorActivity>;
+export type Activity = ReturnType<typeof operatorActivity> & {
+  handoffDue?: HandoffDue;
+};
 type RunningActivityRow = Activity["running"][number];
 export type SlowExecution = NonNullable<RunningActivityRow["slow"]>;
 export type ActivityRow = Activity["queued"][number] & {
@@ -315,7 +318,7 @@ export interface Methods extends GoalPublishMethods {
     result: MemoryReceipt;
   };
   "memory.markSeen": {
-    params: { key: string; expectedVersion: number };
+    params: { key: string; expectedVersion: number; deleted?: true };
     result: { ok: true };
   };
   "settings.getProjectInstructions": {
@@ -387,7 +390,7 @@ export interface Methods extends GoalPublishMethods {
   };
   "activity.get": {
     params: Record<string, never>;
-    result: ReturnType<typeof operatorActivity>;
+    result: Activity;
   };
   "activity.subscribe": {
     params: Record<string, never>;

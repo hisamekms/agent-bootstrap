@@ -479,6 +479,19 @@ test("Workplace environment and shutdown confirm before dispatching", async (t) 
   await settle();
   assert.match(root.textContent, /実行中の Task が 2 件あります/);
   assert.deepEqual(calls.at(-1), ["workplace.stopPreview", {}]);
+  click("memory:handoff-draft", root);
+  await settle();
+  assert.deepEqual(calls.at(-1), [
+    "concierge.draft",
+    {
+      text: "【ホストからの引き継ぎリマインダー】残作業と次の手順を handoff に保存してください。",
+    },
+  ]);
+  assert.equal(
+    calls.some(([method]) => method === "workplace.stop"),
+    false,
+  );
+  assert.match(root.visibleText, /Enter を押して送信/);
   click("workplace:stop:confirm", root);
   await settle();
   assert.deepEqual(calls.at(-1), [
@@ -1656,6 +1669,7 @@ function hostDocument(t: TestContext) {
   return decisionDocument(t, [
     "inbox",
     "inbox-notice",
+    "memory-handoff-notice",
     "now-toggle",
     "now-popover",
     "settings-toggle",
@@ -7059,4 +7073,151 @@ test("memory view marks a Concierge version seen and preserves an edit on confli
         (params as { expectedVersion: number }).expectedVersion === 1,
     ),
   );
+});
+
+test("the lifetime notice offers a fixed handoff draft and disappears when the signal clears", async (t) => {
+  const { elements, click, findAction } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const activity = methods["activity.get"]({});
+  let handoffDue: Activity["handoffDue"];
+  let focus = 0;
+  const drafts: string[] = [];
+  const host = createHostPanel(
+    {
+      socket: { readyState: 1 },
+      async request<M extends keyof Methods>(
+        method: M,
+        params: Methods[M]["params"],
+      ) {
+        if (method === "concierge.draft")
+          drafts.push((params as Methods["concierge.draft"]["params"]).text);
+        if (method === "activity.get") return { ...activity, handoffDue };
+        return methods[method](params);
+      },
+    } as unknown as WorkplaceChannel,
+    () => focus++,
+  );
+  const notice = elements.get("memory-handoff-notice")!;
+  notice.hidden = true;
+  host.connect();
+  await settle();
+  assert.equal(notice.hidden, true);
+  handoffDue = { reason: "lifetime", deadline: "2026-12-01T00:00:00.000Z" };
+  await host.refresh();
+  assert.match(notice.visibleText, /Concierge の終了予定/);
+  assert.deepEqual(drafts, []);
+  click("memory:handoff-draft", notice);
+  await settle();
+  assert.deepEqual(drafts, [
+    "【ホストからの引き継ぎリマインダー】残作業と次の手順を handoff に保存してください。",
+  ]);
+  assert.equal(focus, 1);
+  assert.match(notice.visibleText, /Enter を押して送信/);
+  handoffDue = undefined;
+  await host.refresh();
+  assert.equal(notice.hidden, true);
+  assert.equal(findAction("memory:handoff-draft", notice), undefined);
+});
+
+test("memory panel protects drafts, isolates text, and supports recovery actions", async (t) => {
+  const { click, findAction } = decisionDocument(t);
+  const calls: Array<[string, unknown]> = [];
+  let confirm = false;
+  let markSeenError = "memory-stale";
+  window.confirm = () => confirm;
+  const updatedAt = "2026-12-01T00:00:00.000Z";
+  const visible = {
+    key: "visible",
+    summary: "Old\u202e summary",
+    tags: ["old\u200e"],
+    snippet: "Some\u200d text",
+    author: "concierge",
+    version: 1,
+    updatedAt,
+  } as const;
+  const withheld = {
+    key: "withheld",
+    withheld: "credential-screening",
+    author: "human",
+    version: 2,
+    updatedAt,
+  } as const;
+  const deletion = { key: "deleted", version: 4, updatedAt };
+  const panel = memoryPanel({
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      calls.push([method, params]);
+      if (method === "memory.markSeen") throw new Error(markSeenError);
+      if (method === "memory.search")
+        return {
+          items: [visible, withheld],
+          truncated: false,
+          deletions: [deletion],
+        };
+      if (method === "memory.get")
+        return { ...visible, body: "existing\u202e\n👩\u200d💻" };
+      return {};
+    },
+  } as Pick<WorkplaceChannel, "request">);
+  const root = panel.element as unknown as TestElement;
+  await panel.search();
+  assert.ok(
+    root.find(
+      (node) => node.tag === "bdi" && node.textContent === "Old\\u202e summary",
+    ),
+  );
+  assert.match(root.visibleText, /old\\u200e/);
+  assert.match(root.visibleText, /Some\\u200d text/);
+  assert.match(root.visibleText, /Concierge が削除/);
+  assert.match(root.visibleText, /表示を保留/);
+  assert.equal(findAction("memory:open:withheld", root), undefined);
+
+  const body = root.find(({ tag }) => tag === "textarea")!;
+  body.value = "unsaved text";
+  click("memory:open:visible", root);
+  assert.equal(
+    calls.some(([method]) => method === "memory.get"),
+    false,
+  );
+  assert.equal(body.value, "unsaved text");
+  confirm = true;
+  click("memory:open:visible", root);
+  await settle();
+  assert.equal(body.value, "existing\\u202e\n👩\u200d💻");
+  assert.match(root.visibleText, /保存済みの制御文字をエスケープ/);
+  assert.doesNotMatch(root.visibleText, /競合しました/);
+
+  click("memory:delete-withheld:withheld", root);
+  await settle();
+  assert.ok(
+    calls.some(
+      ([method, params]) =>
+        method === "memory.delete" &&
+        JSON.stringify(params) ===
+          JSON.stringify({ key: "withheld", expectedVersion: 2 }),
+    ),
+  );
+  click("memory:seen-deletion:deleted:4", root);
+  await settle();
+  assert.deepEqual(
+    calls.filter(([method]) => method === "memory.markSeen").at(-1),
+    ["memory.markSeen", { key: "deleted", expectedVersion: 4, deleted: true }],
+  );
+  assert.doesNotMatch(root.visibleText, /競合しました/);
+  assert.equal(calls.at(-1)?.[0], "memory.search");
+  for (const [code, message] of [
+    ["audit-unavailable", /監査を記録できなかった/],
+    ["disconnected", /ホストに接続されていません/],
+  ] as const) {
+    markSeenError = code;
+    click("memory:seen-deletion:deleted:4", root);
+    await settle();
+    assert.match(root.visibleText, message);
+    assert.equal(calls.at(-1)?.[0], "memory.markSeen");
+  }
 });

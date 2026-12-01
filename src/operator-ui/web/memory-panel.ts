@@ -1,7 +1,12 @@
 import type {
+  MemoryDeletion,
   MemoryEntry,
   MemoryQuery,
 } from "../../local-orchestrator/memory.ts";
+import {
+  bidiControlPattern,
+  escapeTerminalControls,
+} from "../../local-orchestrator/display-text.ts";
 import type { WorkplaceChannel } from "./channel.ts";
 import { action, group, sectionTitle, textElement } from "./dom.ts";
 import { formatTimestamp } from "./protocol.ts";
@@ -33,12 +38,17 @@ function tags(value: string) {
     .filter(Boolean);
 }
 
+function memoryText(text: string) {
+  return textElement("bdi", escapeTerminalControls(text));
+}
+
 function failure(error: unknown) {
   const messages: Record<string, string> = {
     "memory-stale":
       "最新の版と競合しました。入力は保持されています。最新版を読み込んで確認してください。",
     "memory-capacity":
       "記憶の上限に達しました。既存の記憶を削除してから追加してください。",
+    "audit-unavailable": "監査を記録できなかったため処理できません。",
     "invalid-params": "入力形式または文字数を確認してください。",
     "credential-leak": "認証情報を含む可能性があるため処理できません。",
     disconnected: "ホストに接続されていません。",
@@ -94,6 +104,7 @@ export function memoryPanel(channel: Pick<WorkplaceChannel, "request">) {
   submit.type = "submit";
   filters.append(submit);
   const results = group("div", "stack");
+  const deletionList = group("div", "stack");
   const listStatus = textElement("p", "", "meta");
   listStatus.setAttribute("role", "status");
 
@@ -119,11 +130,7 @@ export function memoryPanel(channel: Pick<WorkplaceChannel, "request">) {
   const remove = action("削除", "memory:delete", () => void write(true));
   const reload = action("最新版を読み込む", "memory:reload", () => {
     const entryKey = conflictKey ?? selected?.key;
-    if (
-      entryKey &&
-      window.confirm("今の入力を破棄して最新版を読み込みますか？")
-    )
-      void open(entryKey);
+    if (entryKey) void open(entryKey);
   });
   const actions = group("div", "actions", save, remove, reload);
   const editor = group(
@@ -143,22 +150,35 @@ export function memoryPanel(channel: Pick<WorkplaceChannel, "request">) {
   let editing = false;
   let searchId = 0;
   let openId = 0;
+  const editorValues = () =>
+    JSON.stringify([key.value, summary.value, entryTags.value, body.value]);
+  let savedValues = "";
+  const confirmDiscard = () =>
+    editorValues() === savedValues ||
+    window.confirm("保存していない入力を破棄しますか？");
 
   function fill(entry: MemoryEntry | null, message = "") {
     selected = entry;
     conflictKey = undefined;
     key.value = entry?.key ?? "";
     key.readOnly = !!entry;
-    summary.value = entry?.summary ?? "";
+    summary.value = escapeTerminalControls(entry?.summary ?? "");
     entryTags.value = entry?.tags.join(" ") ?? "";
-    body.value = entry?.body ?? "";
+    body.value = (entry?.body ?? "").replace(
+      bidiControlPattern(),
+      escapeTerminalControls,
+    );
+    savedValues = editorValues();
     updateBytes();
     editorTitle.textContent = entry
       ? `記憶を編集 · v${entry.version} · ${formatTimestamp(entry.updatedAt)}`
       : "記憶を追加";
     remove.hidden = !entry;
     reload.hidden = !entry;
-    editorStatus.textContent = message;
+    editorStatus.textContent =
+      entry && (summary.value !== entry.summary || body.value !== entry.body)
+        ? "保存済みの制御文字をエスケープして表示しています。保存すると表示どおりの内容になります。"
+        : message;
   }
 
   function query(): MemoryQuery {
@@ -184,49 +204,93 @@ export function memoryPanel(channel: Pick<WorkplaceChannel, "request">) {
     const current = ++searchId;
     listStatus.textContent = "検索中…";
     try {
-      const { items, truncated } = await channel.request(
-        "memory.search",
-        query(),
-      );
+      const {
+        items,
+        truncated,
+        deletions = [],
+      } = await channel.request("memory.search", query());
       if (current !== searchId) return;
       listStatus.textContent = truncated
         ? `${items.length} 件を表示しています。条件を絞るとさらに探せます。`
         : `${items.length} 件`;
       results.replaceChildren(
-        ...items.map((item) =>
-          group(
+        ...items.map((item) => {
+          const withheld = "withheld" in item;
+          const heading = withheld
+            ? memoryText(item.key)
+            : action("", `memory:open:${item.key}`, () => void open(item.key));
+          if (!withheld) heading.append(memoryText(item.key));
+          return group(
             "article",
             "card stack",
-            action(
-              item.key,
-              `memory:open:${item.key}`,
-              () => void open(item.key),
-            ),
-            textElement("p", item.summary),
+            heading,
+            ...(withheld
+              ? [
+                  textElement("p", "認証情報の検査により表示を保留しました。"),
+                  action(
+                    "削除",
+                    `memory:delete-withheld:${item.key}`,
+                    () => void deleteWithheld(item),
+                  ),
+                ]
+              : [group("p", "", memoryText(item.summary))]),
             ...(item.unseen ? [textElement("span", "新着", "chip")] : []),
-            textElement(
+            group(
               "p",
-              [
-                item.author === "concierge" ? "Concierge" : "人",
-                formatTimestamp(item.updatedAt),
-                `v${item.version}`,
-                ...item.tags,
-              ].join(" · "),
               "meta",
+              document.createTextNode(
+                [
+                  item.author === "concierge" ? "Concierge" : "人",
+                  formatTimestamp(item.updatedAt),
+                  `v${item.version}`,
+                ].join(" · "),
+              ),
+              ...(item.tags ?? []).flatMap((tag) => [
+                document.createTextNode(" · "),
+                memoryText(tag),
+              ]),
             ),
-            ...(item.snippet ? [textElement("p", item.snippet, "meta")] : []),
-          ),
-        ),
+            ...(item.snippet
+              ? [group("p", "meta", memoryText(item.snippet))]
+              : []),
+          );
+        }),
+      );
+      deletionList.replaceChildren(
+        ...(deletions.length
+          ? [
+              sectionTitle("Concierge が削除"),
+              ...deletions.map((item) =>
+                group(
+                  "article",
+                  "card stack",
+                  memoryText(item.key),
+                  textElement(
+                    "p",
+                    `v${item.version} · ${formatTimestamp(item.updatedAt)}`,
+                    "meta",
+                  ),
+                  action(
+                    "既読にする",
+                    `memory:seen-deletion:${item.key}:${item.version}`,
+                    () => void markSeen(item, true),
+                  ),
+                ),
+              ),
+            ]
+          : []),
       );
     } catch (error) {
       if (current !== searchId) return;
       results.replaceChildren();
+      deletionList.replaceChildren();
       listStatus.textContent = failure(error);
     }
   }
 
   async function open(entryKey: string) {
-    if (editing) return;
+    if (editing || !confirmDiscard()) return;
+    const draft = editorValues();
     const current = ++openId;
     try {
       const entry = await channel.request("memory.get", { key: entryKey });
@@ -236,18 +300,45 @@ export function memoryPanel(channel: Pick<WorkplaceChannel, "request">) {
         void search();
         return;
       }
+      if (editorValues() !== draft && !confirmDiscard()) return;
       fill(entry);
       if (editor.isConnected && !editor.closest("[hidden]")) summary.focus();
-      if (entry.author === "concierge") {
-        await channel.request("memory.markSeen", {
-          key: entry.key,
-          expectedVersion: entry.version,
-        });
-        if (current === openId) void search();
-      }
+      if (entry.author === "concierge") void markSeen(entry);
     } catch (error) {
       if (current === openId) editorStatus.textContent = failure(error);
     }
+  }
+
+  async function markSeen({ key, version }: MemoryDeletion, deleted?: true) {
+    try {
+      await channel.request("memory.markSeen", {
+        key,
+        expectedVersion: version,
+        ...(deleted && { deleted }),
+      });
+    } catch (error) {
+      if (!(error instanceof Error && error.message === "memory-stale")) {
+        listStatus.textContent = failure(error);
+        return;
+      }
+    }
+    await search();
+  }
+
+  async function deleteWithheld({ key, version }: MemoryDeletion) {
+    if (!window.confirm(`「${escapeTerminalControls(key)}」を削除しますか？`))
+      return;
+    try {
+      await channel.request("memory.delete", { key, expectedVersion: version });
+    } catch (error) {
+      await search();
+      listStatus.textContent =
+        error instanceof Error && error.message === "memory-stale"
+          ? "記憶の版が変わりました。一覧を更新しました。"
+          : failure(error);
+      return;
+    }
+    await search();
   }
 
   async function write(deleting: boolean) {
@@ -322,9 +413,10 @@ export function memoryPanel(channel: Pick<WorkplaceChannel, "request">) {
       sectionTitle("記憶"),
       filters,
       listStatus,
+      deletionList,
       results,
       action("記憶を追加", "memory:new", () => {
-        if (editing) return;
+        if (editing || !confirmDiscard()) return;
         ++openId;
         fill(null);
         key.focus();

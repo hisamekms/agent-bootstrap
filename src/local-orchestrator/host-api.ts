@@ -9,6 +9,7 @@ import {
   memoryWriteKey,
   parseMemoryQuery,
   type HandoffDue,
+  type MemoryWithheld,
 } from "./memory.ts";
 import { CONCIERGE_MCP_OUTPUT_TOKENS } from "../instruction-layer-limits.ts";
 import {
@@ -497,7 +498,7 @@ function prepareTool(
       return () => currentInstructionLayers(options);
     case "memory_search":
       parseMemoryQuery(input);
-      return () => store.searchMemory(input, false, options.scan);
+      return () => store.searchConciergeMemory(input, sessionId, options.scan);
     case "memory_get": {
       const key = memoryKey(input.key);
       return async () => {
@@ -507,6 +508,7 @@ function prepareTool(
           options.scan,
         );
         if (!entry) return null;
+        if ("reason" in entry) return entry;
         const { body, updatedAt, version } = entry;
         return { body, updatedAt, version };
       };
@@ -738,6 +740,8 @@ const reportedStoreCodes = [
   "session-inactive",
   "memory-stale",
   "memory-capacity",
+  "memory-withheld",
+  "memory-rate-limited",
   "audit-unavailable",
 ] as const;
 // Other tools keep reporting the codes they reported before the supersede draft.
@@ -834,6 +838,7 @@ async function callTool(
   let result: string | undefined;
   let deliveredLayers: DeliveredInstructionLayers | undefined;
   let errorMessage: string | undefined;
+  let memoryWithheld: MemoryWithheld | undefined;
   let taskRegistered = false;
   let executionId: string | undefined;
   if (run) {
@@ -864,6 +869,14 @@ async function callTool(
         outcome = "denied";
       } else if (value === null) {
         code = "not-found";
+        outcome = "error";
+      } else if (
+        tool === "memory_get" &&
+        isObject(value) &&
+        value.reason === "credential-screening"
+      ) {
+        memoryWithheld = value as MemoryWithheld;
+        code = "memory-withheld";
         outcome = "error";
       } else {
         if (isObject(value)) {
@@ -935,13 +948,25 @@ async function callTool(
             } catch (error) {
               instructionLayers = layerReadError(error);
             }
+            let memory;
+            try {
+              memory = {
+                handoff: store.memoryHandoff(),
+                handoffDue: options.memoryHandoffDue?.(),
+              };
+            } catch (error) {
+              memory = {
+                error:
+                  error instanceof OrchestratorStoreError
+                    ? error.code
+                    : "read-failed",
+                next: "Retry get_inbox to check the handoff again.",
+              };
+            }
             serialized = JSON.stringify({
               items: value,
               instructionLayers,
-              memory: {
-                handoff: store.memoryHandoff(),
-                handoffDue: options.memoryHandoffDue?.(),
-              },
+              memory,
             });
           }
         }
@@ -1009,6 +1034,10 @@ async function callTool(
     return { result: toolError("audit-unavailable") };
   }
   if (taskRegistered) options.onTaskRegistered?.();
+  if (memoryWithheld)
+    return {
+      result: toolResult(JSON.stringify({ code, ...memoryWithheld }), true),
+    };
   return result === undefined
     ? { result: toolError(code, errorMessage) }
     : { result: toolResult(result) };
