@@ -1,3 +1,11 @@
+import type {
+  HandoffDue,
+  MemoryEntry,
+  MemoryPut,
+  MemoryQuery,
+  MemoryReceipt,
+  MemorySearchResult,
+} from "../../local-orchestrator/memory.ts";
 import { INSTRUCTION_LAYER_MAX_BYTES } from "../../instruction-layer-limits.ts";
 import type {
   DeviceRegistry,
@@ -91,7 +99,9 @@ export type GoalSummary = Awaited<
 export type GoalDetail = NonNullable<
   Awaited<ReturnType<typeof readOperatorGoal>>
 >;
-export type Activity = ReturnType<typeof operatorActivity>;
+export type Activity = ReturnType<typeof operatorActivity> & {
+  handoffDue?: HandoffDue;
+};
 type RunningActivityRow = Activity["running"][number];
 export type SlowExecution = NonNullable<RunningActivityRow["slow"]>;
 export type ActivityRow = Activity["queued"][number] & {
@@ -300,6 +310,17 @@ export interface Methods extends GoalPublishMethods {
     result: { result: PushResult };
   };
   status: { params: Record<string, never>; result: Status };
+  "memory.search": { params: MemoryQuery; result: MemorySearchResult };
+  "memory.get": { params: { key: string }; result: MemoryEntry | null };
+  "memory.put": { params: MemoryPut; result: MemoryReceipt };
+  "memory.delete": {
+    params: { key: string; expectedVersion: number };
+    result: MemoryReceipt;
+  };
+  "memory.markSeen": {
+    params: { key: string; expectedVersion: number; deleted?: true };
+    result: { ok: true };
+  };
   "settings.getProjectInstructions": {
     params: Record<string, never>;
     result: ProjectInstructions | null;
@@ -369,7 +390,7 @@ export interface Methods extends GoalPublishMethods {
   };
   "activity.get": {
     params: Record<string, never>;
-    result: ReturnType<typeof operatorActivity>;
+    result: Activity;
   };
   "activity.subscribe": {
     params: Record<string, never>;

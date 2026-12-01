@@ -586,7 +586,11 @@ async function launchConcierge(
     const launchSession = (
       sessionOptions: Pick<
         ConciergeOptions,
-        "terminal" | "signal" | "stopOperatorWrites"
+        | "terminal"
+        | "signal"
+        | "stopOperatorWrites"
+        | "workplaceHandoffDue"
+        | "onSandboxStarted"
       > = {},
     ) => {
       setStage("launch or clean up session");
@@ -696,11 +700,13 @@ async function launchConcierge(
             journal: store,
           }),
         },
-        (terminal, stopOperatorWrites) =>
+        (terminal, stopOperatorWrites, workplaceHandoffDue, onSandboxStarted) =>
           launchSession({
             terminal,
             signal: workplace.signal,
             stopOperatorWrites,
+            workplaceHandoffDue,
+            onSandboxStarted,
           }),
         workplace.devBridge
           ? {

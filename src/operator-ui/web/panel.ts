@@ -1,3 +1,4 @@
+import { memoryPanel } from "./memory-panel.ts";
 import { escapeTerminalControls } from "../../local-orchestrator/display-text.ts";
 import { commitSubjectLimit } from "../../commit-convention.ts";
 import {
@@ -4870,6 +4871,7 @@ function confirmedAction(
   key: string,
   getPreview: () => Promise<{
     lines: string[];
+    controls?: HTMLElement[];
     phrase?: string;
     titleInput?: boolean;
     submitLabel?: string;
@@ -4909,7 +4911,16 @@ function confirmedAction(
       panel.dataset.operatorConfirming = "true";
       status.hidden = true;
       void getPreview()
-        .then(({ lines, phrase, titleInput, submitLabel, danger, apply }) => {
+        .then((preview) => {
+          const {
+            lines,
+            controls,
+            phrase,
+            titleInput,
+            submitLabel,
+            danger,
+            apply,
+          } = preview;
           if (cancelPendingAction.get(panel) !== cancelPending) return;
           const title = titleInput
             ? document.createElement("input")
@@ -4944,6 +4955,7 @@ function confirmedAction(
           confirmation.hidden = false;
           confirmation.append(
             ...lines.map((line) => textElement("p", line)),
+            ...(controls ?? []),
             ...(title
               ? [
                   group(
@@ -6447,6 +6459,7 @@ export function environmentControls(
 export function workplaceStopControls(
   channel: OperatorRequest,
   refresh: ActionRefresh,
+  focusConcierge = () => {},
 ) {
   return confirmedAction(
     "Workplace を終える",
@@ -6459,12 +6472,14 @@ export function workplaceStopControls(
       return {
         lines: [
           "Workplace のセッションを終了します。",
+          "引き継ぎを保存する場合は、終了を確定する前に下書きを送信し、更新を確認してください。",
           ...(runningTasks
             ? [
                 `実行中の Task が ${runningTasks} 件あります。終了処理に時間がかかる場合があります。`,
               ]
             : []),
         ],
+        controls: [handoffDraft(channel, focusConcierge)],
         apply: (confirm) =>
           channel.request("workplace.stop", { confirm, revision }),
       };
@@ -6501,6 +6516,26 @@ function draftButton(
       });
   });
   return button;
+}
+
+function handoffDraft(channel: OperatorRequest, focusConcierge: () => void) {
+  const status = textElement("p", "", "meta");
+  status.setAttribute("role", "status");
+  return group(
+    "div",
+    "stack",
+    draftButton(
+      channel,
+      "Concierge に handoff の更新を頼む",
+      "memory:handoff-draft",
+      "【ホストからの引き継ぎリマインダー】残作業と次の手順を handoff に保存してください。",
+      status,
+      focusConcierge,
+      "下書きを入れました。Concierge の端末で Enter を押して送信してください。",
+      true,
+    ),
+    status,
+  );
 }
 
 function consultation(
@@ -7851,6 +7886,7 @@ type View = {
 };
 const settingsSections = {
   delegation: "delegation",
+  memory: "memory-settings",
   display: "display-settings",
   connection: "connection-settings",
   notifications: "notification-settings",
@@ -7864,11 +7900,28 @@ export function createHostPanel(
   openNotifications = () => {},
 ) {
   const notice = element("inbox-notice");
+  const handoffNotice = element("memory-handoff-notice");
+  let handoffDeadline: string | undefined;
+  function showHandoff(deadline?: string) {
+    if (deadline === handoffDeadline) return;
+    handoffDeadline = deadline;
+    handoffNotice.hidden = !deadline;
+    handoffNotice.replaceChildren();
+    if (deadline && channel)
+      handoffNotice.append(
+        textElement(
+          "p",
+          `Concierge の終了予定は ${formatTimestamp(deadline)} です。必要に応じて handoff を更新してください。`,
+        ),
+        handoffDraft(channel, focusConcierge),
+      );
+  }
   let view: View = { tab: "goals" };
   let settings: SettingsSection | undefined;
   let settingsTrigger: HTMLElement | undefined;
   let previousView = "";
   let previousPolicy = "";
+  const memory = channel && memoryPanel(channel);
   const delegationSettings = group("div", "stack", empty("読み込み中…"));
   const projectInstructions =
     channel && projectInstructionsEditor(channel, formatTimestamp);
@@ -8986,6 +9039,14 @@ export function createHostPanel(
     updateVisibility();
     element(`settings-${section}`).focus();
     if (section === "notifications") openNotifications();
+    if (section === "memory") {
+      const panel = element("memory-settings");
+      if (!memory) panel.replaceChildren(empty("ホストに接続されていません。"));
+      else {
+        if (!memory.element.isConnected) panel.replaceChildren(memory.element);
+        void memory.search();
+      }
+    }
     if (section === "delegation" && !previousPolicy)
       delegationSettings.replaceChildren(
         empty(disconnected ? "ホストに接続されていません。" : "読み込み中…"),
@@ -9083,7 +9144,11 @@ export function createHostPanel(
                 workplaceRefresh("environment:build"),
               )
             : []),
-          workplaceStopControls(channel, workplaceRefresh("workplace:stop")),
+          workplaceStopControls(
+            channel,
+            workplaceRefresh("workplace:stop"),
+            focusConcierge,
+          ),
         ),
       element("settings-workplace"),
     );
@@ -9467,8 +9532,10 @@ export function createHostPanel(
           problems = groupProblems(problemResult.value);
         if (goalResult.status === "fulfilled" && goalResult.value)
           goals = goalResult.value;
-        if (activityResult.status === "fulfilled")
+        if (activityResult.status === "fulfilled") {
           activity = activityResult.value;
+          showHandoff(activity?.handoffDue?.deadline);
+        }
         if (environmentResult.status === "fulfilled")
           environment = environmentResult.value;
         const pending = workplaceDecisions(items);
@@ -9975,14 +10042,17 @@ export function createHostPanel(
     },
     connect() {
       disconnected = false;
+      if (settings === "memory") void memory?.search();
       inbox?.invalidate();
       void refresh();
     },
     disconnect() {
       disconnected = true;
+      showHandoff();
       updateHostCheck?.();
     },
     sessionEnded() {
+      showHandoff();
       now.close(false);
       nowButton.setAttribute("disabled", "");
       nowButton.removeAttribute("aria-label");

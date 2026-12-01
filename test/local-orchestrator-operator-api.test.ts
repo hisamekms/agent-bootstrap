@@ -1,3 +1,4 @@
+import type { MemorySearchResult } from "../src/local-orchestrator/memory.ts";
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -3092,4 +3093,150 @@ test("operator scope grants reject known directories without a trailing slash", 
     error,
   );
   assert.equal(store.getTask(id)?.status, "failed");
+});
+
+test("the operator API supports human memory edits and per-version seen state", async () => {
+  using fixture = orchestratorFixture("lo-op-memory-");
+  const { store } = fixture;
+  const sessionId = store.startSession("Concierge", "test").id;
+  const key = "context/example";
+  const entry = {
+    key,
+    summary: "Example",
+    tags: ["pinned"],
+    body: "Japanese 日本語 body",
+  };
+  await store.putMemory(entry, { channel: "concierge", sessionId });
+  const call = (method: string, params: object) =>
+    dispatchPolicy(store, method, params);
+  const search = async () => {
+    const reply = await call("memory.search", {
+      text: "日本語",
+      key: "context/",
+      tags: { all: ["pinned"] },
+    });
+    assert.ok(reply && "result" in reply);
+    const result = reply.result as MemorySearchResult;
+    assert.ok(result.items[0]);
+    return result.items[0];
+  };
+  assert.equal((await search()).unseen, true);
+  assert.equal(Object.hasOwn(await search(), "body"), false);
+  assert.deepEqual(await call("memory.get", { key }), {
+    result: store.getMemory(key),
+  });
+  assert.deepEqual(await call("memory.markSeen", { key, expectedVersion: 1 }), {
+    result: { ok: true },
+  });
+  assert.equal((await search()).unseen, false);
+  assert.deepEqual(await call("memory.put", { ...entry, expectedVersion: 0 }), {
+    error: { code: "memory-stale" },
+  });
+  assert.deepEqual(
+    await call("memory.put", {
+      ...entry,
+      expectedVersion: 1,
+      author: "concierge",
+    }),
+    { error: { code: "invalid-params" } },
+  );
+  assert.partialDeepStrictEqual(
+    await call("memory.put", { ...entry, expectedVersion: 1 }),
+    { result: { version: 2 } },
+  );
+  assert.equal((await search()).author, "human");
+  assert.deepEqual(await call("memory.delete", { key, expectedVersion: 1 }), {
+    error: { code: "memory-stale" },
+  });
+  assert.partialDeepStrictEqual(
+    await call("memory.delete", { key, expectedVersion: 2 }),
+    { result: { version: 3 } },
+  );
+  assert.deepEqual(await call("memory.get", { key }), { result: null });
+});
+
+test("the operator can delete screened memory and acknowledge Concierge deletions of human entries", async () => {
+  using fixture = orchestratorFixture("lo-op-memory-recovery-");
+  const { store } = fixture;
+  const scan = createCredentialScanner(
+    { leakPatterns: ["Newly screened"] },
+    fixture.root,
+    () => {},
+  );
+  const call = (method: string, params: object) =>
+    dispatchPolicy(store, method, params, scan);
+  const key = "context/screened";
+  const entry = {
+    key,
+    summary: "Summary",
+    tags: ["pinned"],
+    body: "Newly screened content",
+  };
+  const { updatedAt, version } = await store.putMemory(entry, {
+    channel: "cli",
+  });
+  assert.deepEqual(await call("memory.search", {}), {
+    result: {
+      items: [
+        {
+          key,
+          version,
+          updatedAt,
+          author: "human",
+          withheld: "credential-screening",
+        },
+      ],
+      truncated: false,
+    },
+  });
+  assert.equal(
+    store
+      .listEvents({ limit: 30 })
+      .some(({ kind }) => kind === "memory.search"),
+    false,
+  );
+  assert.deepEqual(await call("memory.get", { key }), {
+    error: { code: "credential-leak" },
+  });
+  assert.partialDeepStrictEqual(
+    await call("memory.delete", { key, expectedVersion: version }),
+    {
+      result: { key, version: 2 },
+    },
+  );
+
+  const sessionId = store.startSession("Concierge", "test").id;
+  const concierge = { channel: "concierge", sessionId } as const;
+  const human = await store.putMemory(
+    { ...entry, body: "Fresh body" },
+    { channel: "cli" },
+  );
+  const deleted = store.deleteMemory(
+    { key, expectedVersion: human.version },
+    concierge,
+  );
+  const agent = await store.putMemory(
+    { ...entry, key: "context/agent", body: "Agent body" },
+    concierge,
+  );
+  store.deleteMemory(
+    { key: agent.key, expectedVersion: agent.version },
+    concierge,
+  );
+  assert.deepEqual(await call("memory.search", {}), {
+    result: { items: [], truncated: false, deletions: [deleted] },
+  });
+  assert.deepEqual(
+    await call("memory.markSeen", {
+      key,
+      expectedVersion: deleted.version,
+      deleted: true,
+    }),
+    {
+      result: { ok: true },
+    },
+  );
+  assert.deepEqual(await call("memory.search", {}), {
+    result: { items: [], truncated: false },
+  });
 });

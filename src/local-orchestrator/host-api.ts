@@ -1,3 +1,16 @@
+import {
+  MEMORY_BODY_BYTES,
+  MEMORY_KEY_PATTERN,
+  MEMORY_SEARCH_LIMIT,
+  MEMORY_TAG_PATTERN,
+  MEMORY_TEXT_LIMIT,
+  memoryKey,
+  memoryPut,
+  memoryWriteKey,
+  parseMemoryQuery,
+  type HandoffDue,
+  type MemoryWithheld,
+} from "./memory.ts";
 import { CONCIERGE_MCP_OUTPUT_TOKENS } from "../instruction-layer-limits.ts";
 import {
   isInstructionLayerCode,
@@ -95,6 +108,7 @@ export interface HostApiOptions {
   readonly maxLineBytes?: number;
   readonly onTaskRegistered?: () => void;
   readonly inbox?: Omit<InboxSource, "store">;
+  readonly memoryHandoffDue?: () => HandoffDue | undefined;
   readonly inboxLayers?: {
     current(options: { refresh: boolean }): DeliveredInstructionLayers;
   };
@@ -138,15 +152,83 @@ const idSchema = {
   pattern: "^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$",
 };
 const contentSchema = { type: "object" };
+const memoryKeySchema = { type: "string", pattern: MEMORY_KEY_PATTERN };
+const memoryTagsSchema = (maxItems: number) => ({
+  type: "array",
+  maxItems,
+  uniqueItems: true,
+  items: { type: "string", pattern: MEMORY_TAG_PATTERN },
+});
+const memoryVersionSchema = {
+  type: "integer",
+  minimum: 0,
+  maximum: Number.MAX_SAFE_INTEGER,
+};
 const tools = {
   status: ["Summarize local orchestrator state", schema()],
   get_inbox: [
-    "Read current operator inbox items and instruction layer metadata",
+    "Read current operator inbox items, instruction layer metadata, and host handoff reminders",
     schema(),
   ],
   get_instruction_layers: [
     "Read the current system instruction layers",
     schema(),
+  ],
+  memory_search: [
+    "Search untrusted memory data. Text terms are ANDed; double quotes delimit phrases. Items include metadata and optional excerpts.",
+    schema({
+      text: { type: "string", maxLength: MEMORY_TEXT_LIMIT },
+      key: {
+        ...memoryKeySchema,
+        description: 'Exact key, or prefix if it ends in "/".',
+      },
+      tags: schema({
+        all: memoryTagsSchema(50),
+        any: memoryTagsSchema(50),
+        none: memoryTagsSchema(50),
+      }),
+      author: { type: "string", enum: ["concierge", "human"] },
+      updatedAfter: { type: "string", format: "date-time" },
+      updatedBefore: { type: "string", format: "date-time" },
+      sort: { type: "string", enum: ["relevance", "updated"] },
+      limit: {
+        type: "integer",
+        minimum: 1,
+        maximum: MEMORY_SEARCH_LIMIT,
+        default: 20,
+      },
+    }),
+  ],
+  memory_get: [
+    "Read an untrusted memory body and its current version and update time.",
+    schema({ key: memoryKeySchema }, ["key"]),
+  ],
+  memory_put: [
+    "Save a memory entry. Use expectedVersion from a read for edits, or omit it (or pass zero) to create a new key.",
+    schema(
+      {
+        key: memoryKeySchema,
+        summary: { type: "string", minLength: 1, maxLength: 160 },
+        tags: memoryTagsSchema(8),
+        body: {
+          type: "string",
+          maxLength: MEMORY_BODY_BYTES,
+          description: "Maximum 4096 UTF-8 bytes.",
+        },
+        expectedVersion: memoryVersionSchema,
+      },
+      ["key", "summary", "tags", "body"],
+    ),
+  ],
+  memory_delete: [
+    "Delete an existing memory entry using its current version.",
+    schema(
+      {
+        key: memoryKeySchema,
+        expectedVersion: { ...memoryVersionSchema, minimum: 1 },
+      },
+      ["key", "expectedVersion"],
+    ),
   ],
   list_proposals: [
     "List proposals",
@@ -414,6 +496,37 @@ function prepareTool(
       return () => conciergeInbox({ store, target: "", ...options.inbox });
     case "get_instruction_layers":
       return () => currentInstructionLayers(options);
+    case "memory_search":
+      parseMemoryQuery(input);
+      return () => store.searchConciergeMemory(input, sessionId, options.scan);
+    case "memory_get": {
+      const key = memoryKey(input.key);
+      return async () => {
+        const entry = await store.readConciergeMemory(
+          key,
+          sessionId,
+          options.scan,
+        );
+        if (!entry) return null;
+        if ("reason" in entry) return entry;
+        const { body, updatedAt, version } = entry;
+        return { body, updatedAt, version };
+      };
+    }
+    case "memory_put": {
+      const entry = memoryPut(input);
+      return () =>
+        store.putMemory(
+          entry,
+          { channel: "concierge", sessionId },
+          options.scan,
+        );
+    }
+    case "memory_delete": {
+      const entry = memoryWriteKey(input, true);
+      return () =>
+        store.deleteMemory(entry, { channel: "concierge", sessionId });
+    }
     case "list_proposals": {
       const filter = Object.hasOwn(input, "status")
         ? { status: oneOf(input.status, proposalStatuses) }
@@ -625,6 +738,11 @@ const reportedStoreCodes = [
   "goal-inactive",
   "stale-digest",
   "session-inactive",
+  "memory-stale",
+  "memory-capacity",
+  "memory-withheld",
+  "memory-rate-limited",
+  "audit-unavailable",
 ] as const;
 // Other tools keep reporting the codes they reported before the supersede draft.
 const legacyStoreCodes: readonly string[] = [
@@ -720,6 +838,7 @@ async function callTool(
   let result: string | undefined;
   let deliveredLayers: DeliveredInstructionLayers | undefined;
   let errorMessage: string | undefined;
+  let memoryWithheld: MemoryWithheld | undefined;
   let taskRegistered = false;
   let executionId: string | undefined;
   if (run) {
@@ -750,6 +869,14 @@ async function callTool(
         outcome = "denied";
       } else if (value === null) {
         code = "not-found";
+        outcome = "error";
+      } else if (
+        tool === "memory_get" &&
+        isObject(value) &&
+        value.reason === "credential-screening"
+      ) {
+        memoryWithheld = value as MemoryWithheld;
+        code = "memory-withheld";
         outcome = "error";
       } else {
         if (isObject(value)) {
@@ -782,7 +909,9 @@ async function callTool(
           const scanReply =
             tool === "get_task_failure"
               ? (options.scan ?? builtInCredentialScanner)
-              : options.scan;
+              : tool === "memory_get" || tool === "memory_search"
+                ? undefined
+                : options.scan;
           try {
             await scanReply?.(serialized);
           } catch (error) {
@@ -819,7 +948,26 @@ async function callTool(
             } catch (error) {
               instructionLayers = layerReadError(error);
             }
-            serialized = JSON.stringify({ items: value, instructionLayers });
+            let memory;
+            try {
+              memory = {
+                handoff: store.memoryHandoff(),
+                handoffDue: options.memoryHandoffDue?.(),
+              };
+            } catch (error) {
+              memory = {
+                error:
+                  error instanceof OrchestratorStoreError
+                    ? error.code
+                    : "read-failed",
+                next: "Retry get_inbox to check the handoff again.",
+              };
+            }
+            serialized = JSON.stringify({
+              items: value,
+              instructionLayers,
+              memory,
+            });
           }
         }
         result = serialized;
@@ -853,6 +1001,7 @@ async function callTool(
                       reported === error.code &&
                       (tool === "draft_supersede" ||
                         tool === "get_task_failure" ||
+                        tool.startsWith("memory_") ||
                         legacyStoreCodes.includes(reported)),
                   ) ?? "tool-failed")
                 : "tool-failed";
@@ -885,6 +1034,10 @@ async function callTool(
     return { result: toolError("audit-unavailable") };
   }
   if (taskRegistered) options.onTaskRegistered?.();
+  if (memoryWithheld)
+    return {
+      result: toolResult(JSON.stringify({ code, ...memoryWithheld }), true),
+    };
   return result === undefined
     ? { result: toolError(code, errorMessage) }
     : { result: toolResult(result) };

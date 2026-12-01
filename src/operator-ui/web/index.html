@@ -127,6 +127,7 @@
         <div class="notices">
           <p id="terminal-notice" role="status"></p>
           <p id="inbox-notice" role="status"></p>
+          <div id="memory-handoff-notice" hidden></div>
         </div>
         <div
           id="decisions"
@@ -187,12 +188,19 @@
               >
                 任せ方
               </button>
+              <button type="button" id="settings-memory">記憶</button>
               <button type="button" id="settings-display">表示</button>
               <button type="button" id="settings-connection">接続</button>
               <button type="button" id="settings-notifications">通知</button>
               <button type="button" id="settings-workplace">Workplace</button>
             </nav>
             <div id="delegation" class="setpanel"></div>
+            <section
+              id="memory-settings"
+              class="setpanel"
+              aria-label="記憶"
+              hidden
+            ></section>
             <section id="display-settings" class="setpanel" hidden>
               <h2 class="title large">表示</h2>
               <div class="card">

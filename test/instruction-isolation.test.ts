@@ -103,6 +103,10 @@ test("Claude role commands disable instruction loading in every supported auth m
     for (const auth of [apiKey, operator, external, secretFile]) {
       const script = claudeCodeCommand({ ...claudeTask, role }, auth).argv[2]!;
       assertClaudeIsolation(script);
+      assert.doesNotMatch(
+        script,
+        /memory_search|memory_get|memory_put|memory_delete|memory DATA|state\.db|lo-mcp\.json/,
+      );
       assert.equal(script.includes(" -p --bare "), auth === apiKey);
       if (auth === secretFile) {
         assert.ok(
@@ -277,6 +281,8 @@ test("Claude managed settings disable memory and restrict the AGENTS.md plugin",
             CLAUDE_MANAGED_INSTRUCTION_SETTINGS.pluginConfigs,
           );
           assert.ok(!Object.hasOwn(settings, "claudeMd"));
+          if (actor !== "Concierge")
+            assert.deepEqual(settings.allowedMcpServers, []);
         }
       }
     }
@@ -314,6 +320,10 @@ test("Codex applies instruction restrictions to each exec role and app-server", 
       codexOptions,
     ).argv[2]!;
     assertCodexIsolation(script);
+    assert.doesNotMatch(
+      script,
+      /memory_search|memory_get|memory_put|memory_delete|memory DATA|state\.db|lo-mcp\.json/,
+    );
     assert.match(script, /exec --ignore-user-config --ignore-rules /);
     for (const file of ["config", "managed_config", "requirements"])
       assert.ok(script.includes(`test ! -e /etc/codex/${file}.toml`), file);

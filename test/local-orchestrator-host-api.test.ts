@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { parseMemoryQuery } from "../src/local-orchestrator/memory.ts";
 import { createRequire } from "node:module";
 import { once } from "node:events";
 import {
@@ -276,6 +278,10 @@ test("negotiates MCP versions, lists scoped tools and pipelines notifications", 
       "status",
       "get_inbox",
       "get_instruction_layers",
+      "memory_search",
+      "memory_get",
+      "memory_put",
+      "memory_delete",
       "list_proposals",
       "get_proposal",
       "list_goals",
@@ -1422,6 +1428,7 @@ test("get_instruction_layers can redeliver text and requires both audit writes",
     data: {
       items: [],
       instructionLayers: { commit: current.base, digest: current.digest },
+      memory: { handoff: null },
     },
   });
   current = forCommit("b".repeat(40), "界".repeat(10_000), "文".repeat(5_000));
@@ -1467,7 +1474,7 @@ test("get_instruction_layers can redeliver text and requires both audit writes",
   );
   assert.deepEqual(await getInbox(), {
     isError: false,
-    data: { items: [], instructionLayers: envelope },
+    data: { items: [], instructionLayers: envelope, memory: { handoff: null } },
   });
   current = forCommit("c".repeat(40), "Bearer " + "a".repeat(25));
   assert.deepEqual(await getLayers(), {
@@ -1853,4 +1860,246 @@ test("get_instruction_layers reports a scanner fault as a tool failure", async (
   const { isError, data } = await client.call("get_instruction_layers");
   assert.equal(isError, true);
   assert.equal(data.code, "tool-failed");
+});
+
+test("Concierge MCP exposes only Concierge memory actions and returns a host handoff reminder", async (t) => {
+  const { store, options, connectInMemory } = hostFixture(t);
+  const handoffDue = {
+    reason: "workplace-stop",
+    deadline: "2026-12-01T15:00:00Z",
+  } as const;
+  const client = connectInMemory({ memoryHandoffDue: () => handoffDue });
+  const entry = {
+    key: "handoff",
+    summary: "Work in progress",
+    tags: ["pinned"],
+    body: "次の手順を確認する",
+  };
+  const put = await client.call("memory_put", entry);
+  assert.equal(put.isError, false);
+  assert.equal(put.data.version, 1);
+  const { updatedAt, version } = put.data;
+  assert.deepEqual(await client.call("memory_get", { key: entry.key }), {
+    isError: false,
+    data: { body: entry.body, updatedAt, version },
+  });
+  const { data: found } = await client.call("memory_search", {
+    text: "次の手順",
+  });
+  assert.equal(found.items[0].summary, entry.summary);
+  assert.equal(found.items[0].author, "concierge");
+  assert.equal(Object.hasOwn(found.items[0], "unseen"), false);
+  assert.equal(Object.hasOwn(found.items[0], "body"), false);
+  const inbox = await client.call("get_inbox");
+  assert.deepEqual(inbox.data.memory, {
+    handoff: { updatedAt, version },
+    handoffDue,
+  });
+  assert.deepEqual(inbox.data.items, []);
+  assert.deepEqual((await client.call("memory_put", entry)).data, {
+    code: "memory-stale",
+  });
+  assert.deepEqual(
+    (await client.call("memory_search", { body: "unknown" })).data,
+    { code: "invalid-arguments" },
+  );
+  assert.deepEqual(
+    (
+      await client.call("memory_put", {
+        ...entry,
+        body: "Bearer " + "a".repeat(25),
+      })
+    ).data,
+    { code: "credential-leak" },
+  );
+  for (const name of ["memory_markSeen", "memory.markSeen"])
+    assert.deepEqual((await client.call(name, { key: entry.key })).data, {
+      code: "unknown-tool",
+    });
+  const privateKey = "sk-ant-" + "a".repeat(24);
+  assert.deepEqual(
+    (await client.call("memory_get", { key: privateKey })).data,
+    { code: "credential-leak" },
+  );
+  const events = store.listEvents({ subjectId: options.sessionId, limit: 100 });
+  assert.ok(!JSON.stringify(events).includes(privateKey));
+  const searchAudit = events.find(({ kind }) => kind === "memory.search");
+  assert.deepEqual(searchAudit?.data, {
+    queryHash: createHash("sha256")
+      .update(JSON.stringify(parseMemoryQuery({ text: "次の手順" })))
+      .digest("hex"),
+    resultCount: 1,
+    truncated: false,
+    returned: [[entry.key, version]],
+  });
+  assert.doesNotMatch(JSON.stringify(searchAudit), /次の手順|Work in progress/);
+  const audit = events.find(({ kind }) => kind === "memory.get");
+  assert.ok(audit);
+  assert.doesNotMatch(JSON.stringify(audit.data), /次の手順/);
+  assert.equal(
+    (
+      await client.call("memory_delete", {
+        key: entry.key,
+        expectedVersion: version,
+      })
+    ).data.version,
+    2,
+  );
+  assert.deepEqual((await client.call("memory_get", { key: entry.key })).data, {
+    code: "not-found",
+  });
+});
+
+for (const tool of ["memory_get", "memory_search"])
+  test(`Concierge MCP withholds ${tool} results if their read audit fails`, async (t) => {
+    const { store, folder, connectInMemory } = hostFixture(t);
+    await store.putMemory(
+      { key: "handoff", summary: "Summary", tags: [], body: "Do not disclose" },
+      { channel: "cli" },
+    );
+    const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
+      Database: new (filename: string) => {
+        exec(sql: string): void;
+        close(): void;
+      };
+    };
+    const db = new Database(join(folder, "state.db"));
+    try {
+      db.exec(`CREATE TRIGGER reject_memory_get BEFORE INSERT ON events
+      WHEN NEW.kind = '${tool.replace("_", ".")}' BEGIN SELECT RAISE(ABORT, 'audit failed'); END`);
+      const client = connectInMemory({});
+      assert.deepEqual(await client.call(tool, { key: "handoff" }), {
+        isError: true,
+        data: { code: "audit-unavailable" },
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+for (const actor of [
+  "Planner",
+  "Executor",
+  "Reviewer",
+  "Researcher",
+] as const) {
+  test(`${actor} cannot discover or call the Concierge memory API`, async (t) => {
+    const { store, connectInMemory } = hostFixture(t);
+    const sessionId = store.startSession(actor, "test-runtime").id;
+    await store.putMemory(
+      { key: "handoff", summary: "Summary", tags: [], body: "Private" },
+      { channel: "cli" },
+    );
+    const client = connectInMemory({ sessionId });
+    const reply = await client.request("tools/list");
+    assert.equal(reply.result, undefined);
+    assert.equal(reply.error.message, "Session inactive");
+    client.socket.destroy();
+    const calls = connectInMemory({ sessionId });
+    assert.deepEqual(await calls.call("memory_get", { key: "handoff" }), {
+      isError: true,
+      data: { code: "session-inactive" },
+    });
+  });
+}
+
+test("Concierge memory re-screening reports metadata without blocking clean search results", async (t) => {
+  const { store, options, connectInMemory } = hostFixture(t);
+  for (const key of ["blocked", "clean"]) {
+    await store.putMemory(
+      {
+        key,
+        summary: "Fixture",
+        tags: ["pinned"],
+        body: key === "blocked" ? "Recently blocked content" : "Visible note",
+      },
+      { channel: "cli" },
+    );
+  }
+  const client = connectInMemory({
+    scan: async (...sources) => {
+      if (
+        sources.some((source) =>
+          String(source).includes("Recently blocked content"),
+        )
+      )
+        throw new ClaudeRunError("credential-leak");
+    },
+  });
+  const key = "blocked";
+  const withheld = { key, version: 1, reason: "credential-screening" };
+  assert.deepEqual(await client.call("memory_get", { key }), {
+    isError: true,
+    data: { code: "memory-withheld", ...withheld },
+  });
+  const { isError, data } = await client.call("memory_search", {});
+  assert.equal(isError, false);
+  assert.equal(data.items.length, 2);
+  assert.deepEqual(
+    data.items.find((item: { key: string }) => item.key === key),
+    withheld,
+  );
+  assert.equal(
+    data.items.find((item: { key: string }) => item.key === "clean").summary,
+    "Fixture",
+  );
+  assert.doesNotMatch(JSON.stringify(data), /Recently blocked content/);
+  assert.partialDeepStrictEqual(
+    store
+      .listEvents({ subjectId: options.sessionId, limit: 30 })
+      .find(({ kind }) => kind === "memory.get")?.data,
+    { withheld },
+  );
+});
+
+test("Concierge memory search rejects an unsafe final marker response", async (t) => {
+  const { store, options, connectInMemory } = hostFixture(t);
+  await store.putMemory(
+    { key: "blocked", summary: "Fixture", tags: [], body: "Blocked body" },
+    { channel: "cli" },
+  );
+  const client = connectInMemory({
+    scan: async (...sources) => {
+      if (
+        sources.includes("Blocked body") ||
+        sources.some((source) =>
+          String(source).startsWith(
+            '{"items":[{"key":"blocked","version":1,"reason":"credential-screening"}]',
+          ),
+        )
+      )
+        throw new ClaudeRunError("credential-leak");
+    },
+  });
+  assert.deepEqual(await client.call("memory_search", {}), {
+    isError: true,
+    data: { code: "credential-leak" },
+  });
+  assert.equal(
+    store
+      .listEvents({ subjectId: options.sessionId, limit: 20 })
+      .some(({ kind }) => kind === "memory.search"),
+    false,
+  );
+});
+
+test("get_inbox returns its other sections when memory metadata cannot be read", async (t) => {
+  const { store, connectInMemory } = hostFixture(t);
+  const client = connectInMemory({});
+  const original = store.memoryHandoff.bind(store);
+  store.memoryHandoff = () => {
+    throw new Error("private error detail");
+  };
+  try {
+    const result = await client.call("get_inbox");
+    assert.equal(result.isError, false);
+    assert.deepEqual(result.data.items, []);
+    assert.ok(result.data.instructionLayers);
+    assert.deepEqual(result.data.memory, {
+      error: "read-failed",
+      next: "Retry get_inbox to check the handoff again.",
+    });
+  } finally {
+    store.memoryHandoff = original;
+  }
 });

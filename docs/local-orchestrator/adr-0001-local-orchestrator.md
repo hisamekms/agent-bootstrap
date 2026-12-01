@@ -380,6 +380,33 @@ environment, verification and publish destinations through terminal-only
 configuration. Workplace can edit judgement policy in `state.db`,
 including delegation and project instructions, within those host limits.
 
+## 追記（2026-12-01） Concierge のセッション間の記憶
+
+記憶は target の `state.db` に持たせ、Concierge 専用の MCP と人の operator API で
+扱う。本文、要約、起動時の `handoff` と `pinned` は信頼しないデータとする。
+委任された actor には MCP、DB のマウント、記憶のプロンプトを渡さない。
+書き込みは追記専用の版と監査を同時に確定し、監査が失敗すればロールバックする。
+Concierge の本文取得、検索、起動時の配送も監査を前提にする。検索監査はクエリの
+SHA-256、件数、打ち切りの有無、返したキーと版を残す。監査にはエントリの
+SHA-256 を含むため、ごく短い本文について推測を確認できる場合がある。このリスクは
+受容する。日本語を含む部分一致には FTS5 の trigram を採用し、短い語は
+正規化済みの列にエスケープした LIKE を使う。本文の抜粋は 80 コードポイントと
+本文の半分の短い方を上限とし、16 コードポイント未満の本文は抜粋しない。
+キー、タグ、要約の書式制御文字と本文の双方向テキスト制御文字を拒否する。
+
+認証情報の再検査で保留した記憶は、起動時と内容による絞り込みがない Concierge
+検索で、キーの再検査を通過した場合にキー、版、理由を示す。キーが再検査に
+通らない場合は件数を示す。検索語やタグを条件とする Concierge 検索は、再検査を
+通過した項目だけを対象にする。人は Workplace で保留の版を確認して削除できる。
+人が最後に書いた版を Concierge が削除した場合は未読の削除として人に示す。Concierge の書き込みは
+セッションにつき 200 回に制限する。キーごとの履歴には削除も含めて追記する。
+
+Concierge は予約キー `handoff` と `pinned` を通じてセッションをまたいでテキストを
+持ち越し、下書きに使える。操作には通常どおり人の承認が必要になる。
+サンドボックスの起動直前から寿命を数え、終了が近づいたときと Workplace の終了確認時は
+`get_inbox` と Workplace で更新を促す。人がボタンを押すとホストが定型文を下書きし、
+人が Enter で送信する。ホストが自動で端末に入力したり送信したりすることはない。
+
 ## Consequences
 
 - The host owns scheduling, scope checks and lifecycle state for local work.
