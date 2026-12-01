@@ -7,6 +7,7 @@ import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { readClaudeRunMetrics } from "../claude-code.ts";
+import { oid } from "../config/layers.ts";
 import { JsonlWriter } from "../jsonl-files.ts";
 import {
   CLAUDE_FAILURE_CODES,
@@ -14,7 +15,11 @@ import {
 } from "./claude-config.ts";
 import { safeErrorClass } from "./execution-display.ts";
 import { ACTOR_KINDS } from "./model.ts";
-import { SESSION_BASE_FAILURE_CODES } from "./store.ts";
+import {
+  SESSION_BASE_FAILURE_CODES,
+  SESSION_BASE_TREE_REMOVAL_REASONS,
+  snapshotDirectoryId,
+} from "./store.ts";
 import { readTokenReport } from "./token-usage.ts";
 
 type Row = Record<string, unknown>;
@@ -151,6 +156,13 @@ function eventFields(kind: unknown, data: Row) {
       return {
         source: known(data.source, ["local-main", "remote"]),
         code: known(data.code, SESSION_BASE_FAILURE_CODES),
+      };
+    case "session.base-tree-removed":
+      return {
+        reason: known(data.reason, SESSION_BASE_TREE_REMOVAL_REASONS),
+        commit: label(data.commit, oid),
+        bytes: nonnegativeInteger(data.bytes),
+        entry: label(data.entry, snapshotDirectoryId),
       };
     case "task.status":
       return {

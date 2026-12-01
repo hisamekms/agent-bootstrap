@@ -1,22 +1,27 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readlinkSync, unlinkSync } from "node:fs";
+import { lstatSync, mkdirSync, readlinkSync, unlinkSync } from "node:fs";
 import {
+  chmod,
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
   readlink,
   readdir,
   realpath,
+  rename,
   rm,
   symlink,
   truncate,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   conciergeContext,
   extractConciergeTree,
@@ -26,6 +31,7 @@ import {
   LiveBase,
   LIVE_BASE_GRACE_MS,
   LIVE_BASE_ON_DEMAND_MS,
+  LIVE_BASE_ORPHAN_MS,
   LIVE_BASE_POLL_MS,
   LIVE_BASE_RETRY_MS,
   type LiveBaseOptions,
@@ -59,6 +65,32 @@ async function advance(repo: string, content: string) {
   return localMainCommit(repo);
 }
 
+async function commitTrees(mount: string) {
+  return (await readdir(join(mount, ".commits")))
+    .filter((name) => !name.startsWith("."))
+    .sort();
+}
+
+async function waitForRemoval(path: string) {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    if (!lstatSync(path, { throwIfNoEntry: false })) return;
+    await delay(10);
+  }
+  await assert.rejects(lstat(path), { code: "ENOENT" });
+}
+
+async function assertNoCleanupLeftovers(mount: string) {
+  const commits = join(mount, ".commits");
+  const leftovers = async () =>
+    (await readdir(commits)).filter(
+      (name) => name.startsWith(".tmp-") || name.startsWith(".discard-"),
+    );
+  await Promise.all(
+    (await leftovers()).map((name) => waitForRemoval(join(commits, name))),
+  );
+  assert.deepEqual(await leftovers(), []);
+}
+
 async function fixture(
   run: (fixture: {
     root: string;
@@ -85,8 +117,8 @@ async function fixture(
       randomUUID(),
       true,
     );
-    const mount = join(root, "mount");
-    await mkdir(mount, { mode: 0o700 });
+    const mount = join(root, "target-state", "snapshots", sessionId);
+    await mkdir(mount, { recursive: true, mode: 0o700 });
     await run({
       root,
       repo,
@@ -284,7 +316,8 @@ test("read, unsafe snapshot, and snapshot audit failures preserve the last good 
     await symlink("../../outside", join(repo, "unsafe"));
     await advance(repo, "unsafe");
     await base.refresh();
-    assert.deepEqual(await readdir(join(mount, ".commits")), [first]);
+    assert.deepEqual(await commitTrees(mount), [first]);
+    await assertNoCleanupLeftovers(mount);
     await rm(join(repo, "unsafe"));
     const next = await advance(repo, "safe again");
     const write = store.recordSessionSnapshot.bind(store);
@@ -345,7 +378,7 @@ test("stop waits for an in-flight refresh and prevents it from swapping the base
 });
 
 test("failed context backs off by commit and records one failure per attempt", async () => {
-  await fixture(async ({ repo, events, setTime, start }) => {
+  await fixture(async ({ repo, mount, events, setTime, start }) => {
     const first = await advance(repo, "first");
     let bad: string | undefined;
     let attempts = 0;
@@ -361,6 +394,7 @@ test("failed context backs off by commit and records one failure per attempt", a
     bad = await advance(repo, "bad");
     await base.refresh();
     assert.equal(await base.current(), first);
+    await assertNoCleanupLeftovers(mount);
     const good = await advance(repo, "good");
     await base.refresh();
     assert.equal(await base.current(), good);
@@ -375,6 +409,7 @@ test("failed context backs off by commit and records one failure per attempt", a
     assert.equal(attempts, 2);
     assert.deepEqual(events("session.base-refresh-failed"), [failure, failure]);
     assert.equal(await base.current(), good);
+    await assertNoCleanupLeftovers(mount);
   });
 });
 
@@ -414,7 +449,7 @@ test("snapshot archiving ignores export attributes and accepts gitlinks", async 
 });
 
 test("snapshot preflight rejects oversized blob totals and entry counts", async () => {
-  await fixture(async ({ root, repo, events, start }) => {
+  await fixture(async ({ root, repo, mount, events, start }) => {
     const first = await advance(repo, "first");
     // Small limits keep the fixture fast; production uses the exported caps.
     const limits = { bytes: 64 * 16, files: 100 };
@@ -465,6 +500,7 @@ test("snapshot preflight rejects oversized blob totals and entry counts", async 
       assert.deepEqual(await readdir(output), []);
       await base.refresh();
       assert.equal(await base.current(), first);
+      await assertNoCleanupLeftovers(mount);
     }
     const failure = { source: "local-main", code: "snapshot-too-large" };
     assert.deepEqual(events("session.base-refresh-failed"), [failure, failure]);
@@ -849,18 +885,12 @@ test("pruning honors the grace period and pending proposals, and registration pr
     setTime(LIVE_BASE_GRACE_MS);
     const third = await advance(repo, "third");
     await base.refresh();
-    assert.deepEqual(
-      (await readdir(join(mount, ".commits"))).sort(),
-      [first, second, third].sort(),
-    );
+    assert.deepEqual(await commitTrees(mount), [first, second, third].sort());
 
     setTime(2 * LIVE_BASE_GRACE_MS + 1);
     const fourth = await advance(repo, "fourth");
     await base.refresh();
-    assert.deepEqual(
-      (await readdir(join(mount, ".commits"))).sort(),
-      [first, third, fourth].sort(),
-    );
+    assert.deepEqual(await commitTrees(mount), [first, third, fourth].sort());
     assert.equal(base.context(second), undefined);
 
     for (const pending of [draft, other]) {
@@ -881,9 +911,482 @@ test("pruning honors the grace period and pending proposals, and registration pr
     }
     assert.deepEqual(store.pendingGoalSnapshotCommits(sessionId), []);
     await base.refresh();
+    assert.deepEqual(await commitTrees(mount), [third, fourth].sort());
+  });
+});
+
+test("switching the same commit from local to remote preserves the current tree and the previous tree's grace", async () => {
+  await fixture(async ({ repo, mount, events, start }) => {
+    const first = await advance(repo, "a");
+    let head: string | null = null;
+    const base = await start({
+      maxTreeBytes: 1,
+      publish: { enabled: true },
+      provider: {
+        async repository() {
+          return "example/target";
+        },
+        async remoteHead() {
+          return head;
+        },
+        async ensureReviewBase(_, repository, commit, authorize) {
+          authorize(true);
+          await importGoalBase(repo, repository, commit);
+        },
+      },
+    });
+    const second = await advance(repo, "b");
+    await base.refresh();
+    const context = base.context(second);
+    assert.ok(context);
+    assert.deepEqual(await commitTrees(mount), [first, second].sort());
+
+    head = second;
+    await base.refresh();
+    assert.equal(await base.current(), second);
+    assert.equal(base.context(second), context);
+    assert.deepEqual(await commitTrees(mount), [first, second].sort());
+    assert.deepEqual(events("session.base-tree-removed"), []);
+    assert.partialDeepStrictEqual(events("session.snapshot")[0], {
+      source: "remote",
+      snapshotCommit: second,
+    });
+  });
+});
+
+test("a failed over-cap audit leaves the tree and stops eviction for that pass", async () => {
+  await fixture(async ({ repo, store, mount, events, setTime, start }) => {
+    const first = await advance(repo, "a");
+    const base = await start({ maxTreeBytes: 3 });
+    const second = await advance(repo, "b");
+    await base.refresh();
+    setTime(1);
+    const third = await advance(repo, "c");
+    await base.refresh();
+
+    const attempts: string[] = [];
+    const record = store.recordSessionBaseEvent.bind(store);
+    store.recordSessionBaseEvent = (id, event) => {
+      if (event.kind === "base-tree-removed" && event.reason === "over-cap") {
+        attempts.push(event.commit);
+        if (event.commit === first) throw new Error("audit failed");
+      }
+      record(id, event);
+    };
+    setTime(2);
+    const fourth = await advance(repo, "d");
+    await base.refresh();
+    assert.deepEqual(attempts, [first]);
     assert.deepEqual(
-      (await readdir(join(mount, ".commits"))).sort(),
-      [third, fourth].sort(),
+      await commitTrees(mount),
+      [first, second, third, fourth].sort(),
     );
+    assert.ok(base.context(first));
+    assert.deepEqual(events("session.base-tree-removed"), []);
+
+    store.recordSessionBaseEvent = record;
+    await base.refresh();
+    assert.deepEqual(await commitTrees(mount), [second, third, fourth].sort());
+    assert.deepEqual(events("session.base-tree-removed"), [
+      { reason: "over-cap", commit: first, bytes: 1 },
+    ]);
+  });
+});
+
+test("over-cap pruning retries a failed retired tree before younger candidates", async () => {
+  await fixture(async ({ repo, store, mount, events, setTime, start }) => {
+    const first = await advance(repo, "a");
+    const base = await start({ maxTreeBytes: 3 });
+    const second = await advance(repo, "b");
+    await base.refresh();
+
+    const attempts: { commit: string; reason: string }[] = [];
+    const record = store.recordSessionBaseEvent.bind(store);
+    store.recordSessionBaseEvent = (id, event) => {
+      if (
+        event.kind === "base-tree-removed" &&
+        event.reason !== "previous-run"
+      ) {
+        attempts.push({ commit: event.commit, reason: event.reason });
+        if (event.commit === first) throw new Error("audit failed");
+      }
+      record(id, event);
+    };
+    setTime(LIVE_BASE_GRACE_MS + 1);
+    const third = await advance(repo, "c");
+    await base.refresh();
+    assert.deepEqual(attempts, [{ commit: first, reason: "retired" }]);
+    attempts.length = 0;
+
+    const fourth = await advance(repo, "d");
+    await base.refresh();
+    assert.deepEqual(attempts, [
+      { commit: first, reason: "retired" },
+      { commit: first, reason: "over-cap" },
+    ]);
+    assert.deepEqual(
+      await commitTrees(mount),
+      [first, second, third, fourth].sort(),
+    );
+    assert.ok(base.context(first));
+    assert.deepEqual(events("session.base-tree-removed"), []);
+
+    store.recordSessionBaseEvent = record;
+    await base.refresh();
+    assert.deepEqual(await commitTrees(mount), [second, third, fourth].sort());
+    assert.deepEqual(events("session.base-tree-removed"), [
+      { reason: "retired", commit: first, bytes: 1 },
+    ]);
+  });
+});
+
+test("a pending latest-retired tree becomes eligible over the cap once its grace elapses", async () => {
+  await fixture(
+    async ({ repo, store, sessionId, mount, events, setTime, start }) => {
+      const first = await advance(repo, "a");
+      const base = await start({ maxTreeBytes: 1 });
+      store.proposeGoal(proposal, {
+        kind: "actor",
+        actor: "Concierge",
+        sessionId,
+      });
+      const second = await advance(repo, "b");
+      await base.refresh();
+      setTime(LIVE_BASE_GRACE_MS);
+      await base.refresh();
+      assert.deepEqual(await commitTrees(mount), [first, second].sort());
+      assert.deepEqual(events("session.base-tree-removed"), []);
+      setTime(LIVE_BASE_GRACE_MS + 1);
+      await base.refresh();
+      assert.deepEqual(await commitTrees(mount), [second]);
+      assert.deepEqual(events("session.base-tree-removed"), [
+        { reason: "over-cap", commit: first, bytes: 1 },
+      ]);
+    },
+  );
+});
+
+test("the cap evicts non-pending trees first and protects the current and latest retired trees", async () => {
+  await fixture(
+    async ({ repo, store, sessionId, mount, events, setTime, start }) => {
+      const first = await advance(repo, "a");
+      const base = await start({ maxTreeBytes: 6 });
+      const origin = { kind: "actor", actor: "Concierge", sessionId } as const;
+      store.proposeGoal(proposal, origin);
+      const move = async (time: number, content: string) => {
+        setTime(time);
+        const commit = await advance(repo, content);
+        await base.refresh();
+        return commit;
+      };
+      const second = await move(1, "b");
+      const third = await move(2, "c");
+      const fourth = await move(3, "d");
+      store.proposeGoal({ ...proposal, title: "Another Goal" }, origin);
+      const fifth = await move(4, "e");
+      const sixth = await move(5, "ff");
+      assert.deepEqual(events("session.base-tree-removed"), [
+        { reason: "over-cap", commit: second, bytes: 1 },
+      ]);
+      const current = await move(6, "oversized");
+
+      assert.deepEqual(
+        events("session.base-tree-removed").reverse(),
+        [second, third, fifth].map((commit) => ({
+          reason: "over-cap",
+          commit,
+          bytes: 1,
+        })),
+      );
+      assert.deepEqual(
+        await commitTrees(mount),
+        [first, fourth, sixth, current].sort(),
+      );
+      assert.equal(await base.current(), current);
+      assert.ok(base.context(first));
+      assert.ok(base.context(sixth));
+
+      setTime(LIVE_BASE_GRACE_MS + 7);
+      await base.refresh();
+      assert.deepEqual(
+        await commitTrees(mount),
+        [first, fourth, current].sort(),
+      );
+      assert.deepEqual(events("session.base-tree-removed")[0], {
+        reason: "retired",
+        commit: sixth,
+        bytes: 2,
+      });
+    },
+  );
+});
+
+test("retired trees survive audit failure and recursive removal leaves external symlink targets intact", async () => {
+  await fixture(
+    async ({ root, repo, store, mount, events, setTime, start }) => {
+      const outside = join(root, "outside");
+      await mkdir(outside);
+      await writeFile(join(outside, "file"), "keep");
+      const first = await advance(repo, "first");
+      const firstTree = join(mount, ".commits", first);
+      const base = await start({
+        async extract(dir, commit, goalRepository) {
+          const snapshot = await extractConciergeTree(
+            repo,
+            root,
+            dir,
+            commit,
+            goalRepository,
+          );
+          if (commit === first) await symlink(outside, join(dir, "external"));
+          return snapshot;
+        },
+      });
+      await advance(repo, "second");
+      await base.refresh();
+
+      const record = store.recordSessionBaseEvent.bind(store);
+      store.recordSessionBaseEvent = (sessionId, event) => {
+        if (event.kind === "base-tree-removed") throw new Error("audit failed");
+        record(sessionId, event);
+      };
+      setTime(LIVE_BASE_GRACE_MS + 1);
+      await base.refresh();
+      assert.ok((await lstat(firstTree)).isDirectory());
+      assert.ok(base.context(first));
+      assert.deepEqual(events("session.base-tree-removed"), []);
+
+      store.recordSessionBaseEvent = (sessionId, event) => {
+        if (event.kind === "base-tree-removed")
+          assert.ok(lstatSync(firstTree).isDirectory());
+        record(sessionId, event);
+      };
+      await base.refresh();
+      await assert.rejects(lstat(firstTree), { code: "ENOENT" });
+      assert.equal(await readFile(join(outside, "file"), "utf8"), "keep");
+      assert.deepEqual(events("session.base-tree-removed"), [
+        { reason: "retired", commit: first, bytes: 5 },
+      ]);
+    },
+  );
+});
+
+test("a retired tree replaced with a symlink is dropped without removal", async () => {
+  await fixture(async ({ root, repo, mount, events, setTime, start }) => {
+    const first = await advance(repo, "first");
+    const base = await start();
+    await advance(repo, "second");
+    await base.refresh();
+    const path = join(mount, ".commits", first);
+    await rm(path, { recursive: true });
+    await symlink(root, path);
+    setTime(LIVE_BASE_GRACE_MS + 1);
+    await base.refresh();
+    assert.equal(base.context(first), undefined);
+    assert.equal(await readlink(path), root);
+    assert.deepEqual(events("session.base-tree-removed"), []);
+  });
+});
+
+test("startup and refresh sweep sessions after 15 minutes and other snapshots after 24 hours", async () => {
+  await fixture(async ({ mount, store, events, start }) => {
+    const parent = dirname(mount);
+    const ended = store.startSession("Concierge", randomUUID()).id;
+    store.endSession(ended);
+    const active = store.startSession("Concierge", randomUUID()).id;
+    const young = randomUUID();
+    const pinned = randomUUID();
+    const fakeSession = randomUUID();
+    const orphan = randomUUID();
+    const unsafeLink = randomUUID();
+    const wrongMode = randomUUID();
+    const nonUuid = "other";
+    const discard = `.discard-${randomUUID()}`;
+    const discardLink = `.discard-${randomUUID()}`;
+    const old = new Date(Date.now() - LIVE_BASE_GRACE_MS - 60_000);
+    const orphanAge = new Date(Date.now() - LIVE_BASE_ORPHAN_MS - 60_000);
+    const sessions = new Set<string>([ended, active, young, wrongMode]);
+    for (const entry of [
+      ended,
+      active,
+      young,
+      pinned,
+      fakeSession,
+      orphan,
+      wrongMode,
+      nonUuid,
+      discard,
+    ]) {
+      const path = join(parent, entry);
+      await mkdir(path, { mode: 0o700 });
+      if (sessions.has(entry)) await mkdir(join(path, ".commits"));
+      if (entry === wrongMode) await chmod(path, 0o500);
+      if (entry !== young && entry !== discard)
+        await utimes(
+          path,
+          entry === orphan ? orphanAge : old,
+          entry === orphan ? orphanAge : old,
+        );
+    }
+    await symlink(
+      join(parent, active, ".commits"),
+      join(parent, fakeSession, ".commits"),
+    );
+    await utimes(join(parent, fakeSession), old, old);
+    await symlink(join(parent, nonUuid), join(parent, unsafeLink));
+    await symlink(join(parent, nonUuid), join(parent, discardLink));
+    const base = await start();
+    await assert.rejects(lstat(join(parent, ended)), { code: "ENOENT" });
+    await assert.rejects(lstat(join(parent, orphan)), { code: "ENOENT" });
+    await waitForRemoval(join(parent, discard));
+    assert.ok((await lstat(mount)).isDirectory());
+    for (const dir of [active, young, pinned, fakeSession, wrongMode, nonUuid])
+      assert.ok((await lstat(join(parent, dir))).isDirectory());
+    for (const link of [unsafeLink, discardLink])
+      assert.ok((await lstat(join(parent, link))).isSymbolicLink());
+    assert.equal(events("session.base-tree-removed").length, 2);
+    for (const entry of [ended, orphan])
+      assert.deepEqual(
+        events("session.base-tree-removed").find(
+          (data) => (data as { entry: string }).entry === entry,
+        ),
+        { reason: "previous-run", entry },
+      );
+
+    const record = store.recordSessionBaseEvent.bind(store);
+    store.recordSessionBaseEvent = (id, event) => {
+      if (event.kind === "base-tree-removed") throw new Error("audit failed");
+      record(id, event);
+    };
+    await utimes(join(parent, young), old, old);
+    await utimes(mount, old, old);
+    await base.refresh();
+    assert.ok((await lstat(join(parent, young))).isDirectory());
+    assert.equal(events("session.base-tree-removed").length, 2);
+    store.recordSessionBaseEvent = record;
+    await base.refresh();
+    await assert.rejects(lstat(join(parent, young)), { code: "ENOENT" });
+    assert.ok((await lstat(mount)).isDirectory());
+    assert.deepEqual(events("session.base-tree-removed")[0], {
+      reason: "previous-run",
+      entry: young,
+    });
+    await chmod(join(parent, wrongMode), 0o700);
+  });
+});
+
+test("prune retries owned temporary and discarded leftovers without auditing them", async () => {
+  await fixture(async ({ mount, events, start }) => {
+    const commits = join(mount, ".commits");
+    const temp = join(commits, ".tmp-leftover");
+    const discard = join(commits, ".discard-leftover");
+    const link = join(commits, ".tmp-link");
+    const firstAttempt = Promise.withResolvers<void>();
+    let attempts = 0;
+    const base = await start({
+      async remove(path, options) {
+        if (path === temp && ++attempts === 1) {
+          firstAttempt.resolve();
+          throw new Error("remove failed");
+        }
+        await rm(path, options);
+      },
+    });
+    await mkdir(temp);
+    await mkdir(discard);
+    await symlink(temp, link);
+    await base.refresh();
+    await firstAttempt.promise;
+    assert.ok((await lstat(temp)).isDirectory());
+    await base.refresh();
+    await waitForRemoval(temp);
+    await waitForRemoval(discard);
+    assert.equal(attempts, 2);
+    assert.ok((await lstat(link)).isSymbolicLink());
+    assert.deepEqual(events("session.base-tree-removed"), []);
+  });
+});
+
+test("start, current, and refresh proceed during removal while stop waits for the active item", async () => {
+  await fixture(async ({ repo, mount, start }) => {
+    const parentDiscard = join(dirname(mount), `.discard-${randomUUID()}`);
+    const temp = join(mount, ".commits", ".tmp-leftover");
+    const queued = join(mount, ".commits", ".tmp-queued");
+    await mkdir(parentDiscard, { mode: 0o700 });
+    const paths: string[] = [];
+    const releaseParent = Promise.withResolvers<void>();
+    const releaseTemp = Promise.withResolvers<void>();
+    const tempStarted = Promise.withResolvers<void>();
+    const deadline = delay(3000, undefined, { ref: false }).then(() => {
+      throw new Error("Timed out while a background remove was stalled");
+    });
+    try {
+      const base = await Promise.race([
+        start({
+          async remove(path, options) {
+            paths.push(String(path));
+            if (path === parentDiscard) await releaseParent.promise;
+            if (path === temp) {
+              tempStarted.resolve();
+              await releaseTemp.promise;
+            }
+            await rm(path, options);
+          },
+        }),
+        deadline,
+      ]);
+      assert.deepEqual(paths, [parentDiscard]);
+      await mkdir(temp);
+      const next = await advance(repo, "next");
+      const refresh = base.refresh();
+      const current = base.current();
+      await Promise.race([refresh, deadline]);
+      assert.equal(await Promise.race([current, deadline]), next);
+      assert.deepEqual(paths, [parentDiscard]);
+      releaseParent.resolve();
+      await Promise.race([tempStarted.promise, deadline]);
+      await mkdir(queued);
+      await Promise.race([base.refresh(), deadline]);
+      assert.deepEqual(paths, [parentDiscard, temp]);
+      const stopping = base.stop();
+      assert.equal(
+        await Promise.race([
+          stopping.then(() => "stopped"),
+          delay(0, "waiting"),
+        ]),
+        "waiting",
+      );
+      releaseTemp.resolve();
+      await Promise.race([stopping, deadline]);
+      await assert.rejects(lstat(temp), { code: "ENOENT" });
+      assert.deepEqual(paths, [parentDiscard, temp]);
+      assert.ok((await lstat(queued)).isDirectory());
+    } finally {
+      releaseParent.resolve();
+      releaseTemp.resolve();
+    }
+  });
+});
+
+test("refresh skips cleanup through a symlink above the snapshots directory", async () => {
+  await fixture(async ({ root, repo, mount, events, setTime, start }) => {
+    const parent = dirname(mount);
+    const targetState = dirname(parent);
+    const relocated = join(root, "relocated");
+    const stale = randomUUID();
+    const old = new Date(Date.now() - LIVE_BASE_ORPHAN_MS - 60_000);
+    const first = await advance(repo, "first");
+    const base = await start();
+    await advance(repo, "second");
+    await base.refresh();
+    await mkdir(join(parent, stale), { mode: 0o700 });
+    await utimes(join(parent, stale), old, old);
+    await rename(targetState, relocated);
+    await symlink(relocated, targetState);
+    setTime(LIVE_BASE_GRACE_MS + 1);
+    await base.refresh();
+    assert.ok((await lstat(join(relocated, "snapshots", stale))).isDirectory());
+    assert.ok((await lstat(join(mount, ".commits", first))).isDirectory());
+    assert.deepEqual(events("session.base-tree-removed"), []);
   });
 });

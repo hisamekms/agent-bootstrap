@@ -132,6 +132,7 @@ export interface Config {
   claude?: Record<string, unknown>;
   profiles?: Profiles;
   profileResources?: ProfileResourceOverrides;
+  concierge?: { baseTreesMaxBytes: number };
   egress?: Partial<Record<EgressActor, readonly string[]>>;
   publish?: Partial<PublishConfig>;
   environment?: EnvironmentLayers & {
@@ -629,7 +630,7 @@ function validateProfileResources(value: unknown, next: ConfigFix) {
   }
 }
 
-const privateProfileResources =
+const privateExecutionSetting =
   "Allowed only in user configuration or private local.json.";
 
 export function parseConfig(
@@ -649,14 +650,16 @@ export function parseConfig(
       "environment",
       "publish",
       "profileResources",
+      "concierge",
     );
   if (layer === "user")
     keys.push("volumes", "secrets", "microsandbox", "repositories");
   if (layer === "local") keys.push("hostChecks", "review");
   if (layer !== "user") keys.push("commits");
   const raw = record(value, key, next);
-  if (Object.hasOwn(raw, "profileResources") && layer === "approved")
-    invalid("profileResources", privateProfileResources, next);
+  for (const field of ["profileResources", "concierge"])
+    if (layer === "approved" && Object.hasOwn(raw, field))
+      invalid(field, privateExecutionSetting, next);
   if (Object.hasOwn(raw, "hostChecks") && layer !== "local")
     invalid("hostChecks", "Allowed only in private local.json.", next);
   if (Object.hasOwn(raw, "review") && layer !== "local")
@@ -686,6 +689,22 @@ export function parseConfig(
     invalid("version", "Expected configuration version 1.", next);
   if (Object.hasOwn(raw, "profileResources"))
     validateProfileResources(raw.profileResources, next);
+  if (Object.hasOwn(raw, "concierge")) {
+    const { baseTreesMaxBytes } = record(raw.concierge, "concierge", next, [
+      "baseTreesMaxBytes",
+    ]);
+    if (
+      typeof baseTreesMaxBytes !== "number" ||
+      !Number.isSafeInteger(baseTreesMaxBytes) ||
+      baseTreesMaxBytes < 0 ||
+      baseTreesMaxBytes > 1024 ** 4
+    )
+      invalid(
+        "concierge.baseTreesMaxBytes",
+        "Expected an integer from 0 to 1099511627776 bytes (1 TiB).",
+        next,
+      );
+  }
   if ("commits" in raw) {
     const commits = record(raw.commits, "commits", next, [
       "convention",
@@ -1225,12 +1244,13 @@ export function mergeConfig(
     sources.hostChecks = "local";
   }
   const layers = { user, approved, local };
-  if (approved && Object.hasOwn(approved, "profileResources"))
-    invalid(
-      "profileResources",
-      privateProfileResources,
-      layerFile("approved", env, directory),
-    );
+  for (const field of ["profileResources", "concierge"])
+    if (approved && Object.hasOwn(approved, field))
+      invalid(
+        field,
+        privateExecutionSetting,
+        layerFile("approved", env, directory),
+      );
   if (approved)
     validateActorConfig(
       approved as unknown as Record<string, unknown>,
@@ -1240,6 +1260,10 @@ export function mergeConfig(
   for (const layer of ["user", "approved", "local"] as const) {
     const current = layers[layer];
     if (!current) continue;
+    if (current.concierge) {
+      config.concierge = current.concierge;
+      sources["concierge.baseTreesMaxBytes"] = layer;
+    }
     if (current.actors?.Executor) {
       config.actors = { Executor: current.actors.Executor };
       sources["actors.Executor"] = layer;

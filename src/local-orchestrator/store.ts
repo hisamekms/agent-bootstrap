@@ -321,6 +321,14 @@ export const SESSION_BASE_FAILURE_CODES = [
 export type SessionBaseFailureCode =
   (typeof SESSION_BASE_FAILURE_CODES)[number];
 
+export const SESSION_BASE_TREE_REMOVAL_REASONS = [
+  "retired",
+  "over-cap",
+  "previous-run",
+] as const;
+export const snapshotDirectoryId =
+  /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+
 export class OrchestratorStoreError extends Error {
   readonly code: StoreErrorCode;
   constructor(code: StoreErrorCode, message?: string) {
@@ -8105,17 +8113,50 @@ ${result.tail}`,
           kind: "base-refresh-failed";
           source: SessionSnapshotSource["source"];
           code: SessionBaseFailureCode;
+        }
+      | {
+          kind: "base-tree-removed";
+          reason: "retired" | "over-cap";
+          commit: string;
+          bytes: number;
+        }
+      | {
+          kind: "base-tree-removed";
+          reason: "previous-run";
+          entry: string;
         },
   ): void {
     const id = identifier(sessionId);
-    const { kind, ...data } = event;
-    this.#write((at) => {
-      if (kind === "base-authorized") {
-        if (this.#hostCheckJob())
-          throw new OrchestratorStoreError("host-check-blocked");
-        if (!this.isActiveConciergeSession(id))
-          throw new OrchestratorStoreError("session-inactive");
+    const { kind, ...fields } = event;
+    let data = fields;
+    if (kind === "base-tree-removed") {
+      if (
+        !("reason" in fields) ||
+        !SESSION_BASE_TREE_REMOVAL_REASONS.includes(fields.reason)
+      )
+        throw new ContractError();
+      if (fields.reason === "previous-run") {
+        if (
+          typeof fields.entry !== "string" ||
+          !snapshotDirectoryId.test(fields.entry) ||
+          "commit" in fields ||
+          "bytes" in fields
+        )
+          throw new ContractError();
+        data = { reason: fields.reason, entry: fields.entry };
+      } else {
+        const { reason, bytes } = fields;
+        const commit = gitCommit(fields.commit);
+        if (!Number.isSafeInteger(bytes) || bytes < 0 || "entry" in fields)
+          throw new ContractError();
+        data = { reason, commit, bytes };
       }
+    }
+    this.#write((at) => {
+      if (kind === "base-authorized" && this.#hostCheckJob())
+        throw new OrchestratorStoreError("host-check-blocked");
+      if (kind !== "base-refresh-failed" && !this.isActiveConciergeSession(id))
+        throw new OrchestratorStoreError("session-inactive");
       this.#event(at, `session.${kind}`, "session", id, data, {
         sessionId: id,
       });

@@ -2,6 +2,7 @@ import { addProject } from "../src/config/projects.ts";
 import { configEnv, initConfigRepo } from "./config-fixture.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
 import {
   copyFileSync,
   mkdtempSync,
@@ -266,6 +267,68 @@ test("exports a private consistent store snapshot and skips unchanged re-exports
       store.close();
     }
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("exports only validated base tree removal fields", () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "lo-analysis-"));
+  const db = join(root, "state.db");
+  const obs = join(root, "export");
+  const store = OrchestratorStore.open(db, null);
+  try {
+    const { id } = store.startSession("Concierge", randomUUID());
+    const commit = "a".repeat(64);
+    const entry = "00000000-0000-0000-0000-000000000000";
+    for (const data of [
+      { reason: "retired", commit, bytes: 0 },
+      { reason: "previous-run", entry },
+    ] as const)
+      store.recordSessionBaseEvent(id, { kind: "base-tree-removed", ...data });
+
+    // Exercise export filtering even when older rows bypassed validation.
+    const { Database } = createRequire(import.meta.url)("bun:sqlite");
+    const raw = new Database(db);
+    try {
+      for (const data of [
+        { reason: "over-cap", commit: "/private/path", bytes: -1 },
+        { reason: "previous-run", entry: "/private/path" },
+      ])
+        raw.run(
+          `INSERT INTO events (id, at, kind, subject_kind, subject_id, session_id, data)
+           VALUES (?, ?, 'session.base-tree-removed', 'session', ?, ?, ?)`,
+          randomUUID(),
+          new Date().toISOString(),
+          id,
+          id,
+          JSON.stringify(data),
+        );
+    } finally {
+      raw.close();
+    }
+
+    exportOrchestrator(db, obs);
+    const events = join(obs, "orchestrator", "events");
+    const rows = jsonlFiles(events)
+      .flatMap((file) =>
+        readFileSync(join(events, file), "utf8").trimEnd().split("\n"),
+      )
+      .map((line) => JSON.parse(line))
+      .filter(({ kind }) => kind === "session.base-tree-removed")
+      .map(({ reason, commit, bytes, entry }) => ({
+        reason,
+        commit,
+        bytes,
+        entry,
+      }));
+    assert.deepEqual(rows, [
+      { reason: "retired", commit, bytes: 0, entry: null },
+      { reason: "previous-run", commit: null, bytes: null, entry },
+      { reason: "over-cap", commit: null, bytes: null, entry: null },
+      { reason: "previous-run", commit: null, bytes: null, entry: null },
+    ]);
+  } finally {
+    store.close();
     rmSync(root, { recursive: true, force: true });
   }
 });

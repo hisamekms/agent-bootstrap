@@ -83,6 +83,53 @@ test("local Verification accepts the Debian Bun profile", () => {
   );
 });
 
+test("the Concierge tree cap is a private setting and the target can override it with zero", (t) => {
+  const { repo, env } = fixture(t);
+  const project = addProject(repo, undefined, env);
+  const directory = projectConfigDirectory(project.name, env);
+  const user = parseConfig(
+    { version: 1, concierge: { baseTreesMaxBytes: 1024 ** 4 } },
+    "user",
+  );
+  const local = parseConfig(
+    { version: 1, concierge: { baseTreesMaxBytes: 0 } },
+    "local",
+  );
+  writePrivateConfig(userConfigPath(env), configRoot(env), user);
+  writePrivateConfig(join(directory, "local.json"), configRoot(env), local);
+  assert.deepEqual(loadConfig(env).config.concierge, user.concierge);
+  const { config, sources } = loadConfig(env, directory);
+  assert.deepEqual(config.concierge, local.concierge);
+  assert.equal(sources["concierge.baseTreesMaxBytes"], "local");
+
+  const privateOnly =
+    /concierge.*Allowed only in user configuration or private local.json/;
+  commitDeclaration(repo, JSON.stringify(user));
+  assert.throws(() => readDeclaration(project), privateOnly);
+  assert.throws(() => parseConfig(user, "approved"), privateOnly);
+  assert.throws(
+    () => mergeConfig(user, user, local, env, directory),
+    privateOnly,
+  );
+
+  for (const layer of ["user", "local"] as const)
+    for (const baseTreesMaxBytes of [
+      -1,
+      0.5,
+      "5",
+      null,
+      undefined,
+      NaN,
+      Infinity,
+      1024 ** 4 + 1,
+    ])
+      assert.throws(
+        () =>
+          parseConfig({ version: 1, concierge: { baseTreesMaxBytes } }, layer),
+        /concierge.baseTreesMaxBytes.*Expected an integer/,
+      );
+});
+
 test("private profile limits layer by profile and field", (t) => {
   const { repo, env } = fixture(t);
   const project = addProject(repo, undefined, env);
