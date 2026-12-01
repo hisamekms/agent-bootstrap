@@ -2355,6 +2355,18 @@ const publishFailures = {
     "PR を閉じられませんでした",
     "GitHub で PR の状態を確認してください。",
   ],
+  "publish-close-unconfirmed": [
+    "PR が開いたままです",
+    "Goal は残しています。GitHub で PR の状態を確認してください。",
+  ],
+  "publish-branch-delete-failed": [
+    "リモートブランチを削除できませんでした",
+    "Goal は残しています。GitHub の接続と書き込み権限を確認してください。",
+  ],
+  "publish-branch-delete-rejected": [
+    "GitHub がリモートブランチの削除を拒否しました",
+    "Goal は残しています。GitHub のルールと書き込み権限を確認してください。",
+  ],
   "publish-checks-failed": [
     "チェック失敗",
     "GitHub で失敗したチェックを確認してください。",
@@ -5099,6 +5111,7 @@ function prBlock(publish: GoalPublishView) {
 }
 
 function prShortState(publish: GoalPublishView): string {
+  if (publish.closeDiscard) return "PR を閉じて取り消しています";
   if (publish.failure) return publishFailures[publish.failure][0];
   if (publish.prActionOutcome === "unknown") return "結果を確認中";
   if (publish.autoMergeEnabled)
@@ -5345,22 +5358,27 @@ function prControls(
     merge: ["マージの確認", "マージを確定"],
     auto: ["自動マージの確認", "自動マージを確定"],
     close: ["PR を閉じる確認", "閉じるを確定"],
+    closeDiscard: ["PR を閉じて Goal を取り消す確認", "取り消しを確定"],
     off: ["自動マージ解除の確認", "解除を確定"],
   } as const;
 
   function ask(kind: keyof typeof procedures, trigger: HTMLElement) {
     const selected = method;
+    const dangerous = kind === "close" || kind === "closeDiscard";
     const confirm =
       kind === "merge"
         ? permissions.merge?.[selected]
         : kind === "close"
           ? permissions.close
-          : permissions.autoMerge?.[kind === "off" ? "off" : selected];
+          : kind === "closeDiscard"
+            ? permissions.closeAndDiscard
+            : permissions.autoMerge?.[kind === "off" ? "off" : selected];
     if (!confirm) return;
     const messages = {
       merge: `PR #${number} を ${selected} でマージします。${noChecks ? " チェックがありません。" : " チェックは通過しています。"}`,
       auto: `${noChecks ? "マージ可能になったら" : "チェックが通ったら"}、PR #${number} を ${selected} で自動マージします。`,
       close: `PR #${number} を閉じます。Goal は「あなたの番」に移ります。`,
+      closeDiscard: `PR #${number} を閉じ、リモートブランチ ${publish.branch} を削除して Goal を取り消します。Workplace から元に戻すことはできません。`,
       off: `PR #${number} の自動マージを解除します。`,
     };
     const reset = () => {
@@ -5392,27 +5410,33 @@ function prControls(
               })
             : kind === "close"
               ? channel.request("goal.closePr", { id, confirm })
-              : channel.request("goal.setAutoMerge", {
-                  id,
-                  method: kind === "off" ? "off" : selected,
-                  confirm,
-                });
+              : kind === "closeDiscard"
+                ? channel.request("goal.closePrAndDiscard", { id, confirm })
+                : channel.request("goal.setAutoMerge", {
+                    id,
+                    method: kind === "off" ? "off" : selected,
+                    confirm,
+                  });
         void request
           .then((result) => {
             reset();
             const message =
               kind === "off"
                 ? "自動マージの解除を受け付けました。"
-                : kind === "auto"
-                  ? "自動マージの設定を受け付けました。"
-                  : "state" in result && result.state === "merged"
-                    ? `PR #${number} をマージしました。${"goalCompleted" in result && result.goalCompleted ? "Goal を完了にしました。" : ""}`
-                    : "state" in result && result.state === "closed"
-                      ? `PR #${number} を閉じました。送り直すか、Goal を取り消せます。`
-                      : "prActionOutcome" in result &&
-                          result.prActionOutcome === "unknown"
-                        ? "結果を確認中"
-                        : `PR #${number} の状態を確認しています。`;
+                : kind === "closeDiscard"
+                  ? "status" in result && result.status === "closing"
+                    ? "PR を閉じて Goal を取り消す処理を続けています。GitHub に届いたら自動で終わります。"
+                    : `PR #${number} を閉じて Goal を取り消しました。`
+                  : kind === "auto"
+                    ? "自動マージの設定を受け付けました。"
+                    : "state" in result && result.state === "merged"
+                      ? `PR #${number} をマージしました。${"goalCompleted" in result && result.goalCompleted ? "Goal を完了にしました。" : ""}`
+                      : "state" in result && result.state === "closed"
+                        ? `PR #${number} を閉じました。送り直すか、Goal を取り消せます。`
+                        : "prActionOutcome" in result &&
+                            result.prActionOutcome === "unknown"
+                          ? "結果を確認中"
+                          : `PR #${number} の状態を確認しています。`;
             status.textContent = message;
             status.hidden = false;
             refresh(message);
@@ -5420,22 +5444,30 @@ function prControls(
           .catch((error: unknown) => {
             reset();
             const code = error instanceof Error ? error.message : "";
-            status.textContent = Object.hasOwn(publishFailures, code)
-              ? publishFailures[code as PublishFailure].join("。 ")
-              : "操作を完了できませんでした。最新の PR の状態を確認してください。";
+            status.textContent =
+              code === "goal-pr-state-unavailable"
+                ? "GitHub に届かないため Goal は残しています。接続を確認してください。"
+                : kind === "closeDiscard" && code === "goal-busy"
+                  ? "Goal の処理が進行中です。終わってから取り消してください。"
+                  : kind === "closeDiscard" && code === "host-check-blocked"
+                    ? "ホスト検査が終わってから取り消してください。"
+                    : Object.hasOwn(publishFailures, code)
+                      ? publishFailures[code as PublishFailure].join("。 ")
+                      : "操作を完了できませんでした。最新の PR の状態を確認してください。";
             status.hidden = false;
             trigger.focus();
             refresh(status.textContent);
           });
       },
-      kind === "close"
+      dangerous
         ? "btn danger"
         : kind === "merge" && noChecks
           ? "btn secondary"
           : "btn primary",
     );
-    strip.className =
-      kind === "close" ? "confirm reject pr-confirm" : "confirm pr-confirm";
+    strip.className = dangerous
+      ? "confirm reject pr-confirm"
+      : "confirm pr-confirm";
     strip.setAttribute("aria-label", label);
     strip.replaceChildren(
       textElement("span", messages[kind], "grow"),
@@ -5472,6 +5504,10 @@ function prControls(
     return node;
   }
 
+  const closeDiscard = permissions.closeAndDiscard
+    ? button("PRを閉じてGoalを取り消す", "closeDiscard", "btn danger")
+    : null;
+
   if (armed) {
     if (layout === "detail" && !publish.failure && !publish.prActionOutcome) {
       actions.className += " pr-armed";
@@ -5491,6 +5527,7 @@ function prControls(
           "btn secondary",
         ),
       );
+    if (closeDiscard) actions.append(closeDiscard);
     return controls;
   }
 
@@ -5561,6 +5598,7 @@ function prControls(
     if (link) actions.append(link);
   }
   if (close && (layout === "detail" || !mainAction)) actions.append(close);
+  if (closeDiscard) actions.append(closeDiscard);
   if (layout === "detail") {
     if (auto) actions.append(auto);
     if (merge)
@@ -5852,8 +5890,9 @@ export function goalPublishPanel(
     return [];
 
   const isPr = publish.prNumber !== undefined;
-  const stateLabel =
-    goal.prState === "open"
+  const stateLabel = publish.closeDiscard
+    ? prShortState(publish)
+    : goal.prState === "open"
       ? publish.failure || publish.prActionOutcome
         ? prShortState(publish)
         : publish.autoMergeEnabled

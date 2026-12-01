@@ -226,6 +226,13 @@ async function pullRequest(
   value: unknown,
   destination: PublishDestination,
   scan?: CredentialScanner,
+  {
+    anyBase = false,
+    detectRetarget = false,
+  }: {
+    anyBase?: boolean;
+    detectRetarget?: boolean;
+  } = {},
 ): Promise<PublishPullRequest> {
   if (!value || typeof value !== "object")
     throw new PublishError("publish-pr-failed");
@@ -251,10 +258,14 @@ async function pullRequest(
     typeof headRefOid !== "string" ||
     !headPattern.test(headRefOid) ||
     row.headRefName !== destination.branch ||
-    row.baseRefName !== destination.base ||
+    !validPublishRef(row.baseRefName) ||
     row.isCrossRepository !== false
   )
     throw new PublishError("publish-pr-failed");
+  if (!anyBase && row.baseRefName !== destination.base)
+    throw new PublishError(
+      detectRetarget ? "publish-destination-changed" : "publish-pr-failed",
+    );
   const request = row.autoMergeRequest as
     { mergeMethod?: unknown } | null | undefined;
   const method =
@@ -429,31 +440,125 @@ export function githubGh(
     "--repo",
     `github.com/${destination.repository}`,
   ];
+  const listPullRequests = async (
+    destination: PublishDestination,
+    state: "all" | "open",
+    anyBase = false,
+  ) => {
+    const value = json(
+      output(
+        await gh([
+          "pr",
+          "list",
+          ...repo(destination),
+          "--head",
+          destination.branch,
+          ...(anyBase ? [] : ["--base", destination.base]),
+          "--state",
+          state,
+          "--limit",
+          "100",
+          "--json",
+          prFields,
+        ]),
+        "publish-pr-failed",
+      ),
+    );
+    if (!Array.isArray(value)) throw new PublishError("publish-pr-failed");
+    return value.filter(
+      (item) =>
+        item && typeof item === "object" && item.isCrossRepository === false,
+    );
+  };
+
+  const remoteHead = async (destination: PublishDestination) => {
+    const { fetchUrl } = await checkDestination(destination);
+    await checkTransferUrl(fetchUrl, false);
+    const stdout = output(
+      await git([
+        ...preventRedirects(fetchUrl),
+        "ls-remote",
+        "--refs",
+        "--upload-pack=git-upload-pack",
+        "--",
+        fetchUrl,
+        ref(destination),
+      ]),
+      "publish-poll-failed",
+    ).trim();
+    if (!stdout) return null;
+    const [head, name] = stdout.split("\t");
+    if (!head || !headPattern.test(head) || name !== ref(destination))
+      throw new PublishError("publish-poll-failed");
+    return head;
+  };
+  const pushRef = async (
+    destination: PublishDestination,
+    refspec: string,
+    lease?: string,
+  ) => {
+    const { pushUrl } = await checkDestination(destination);
+    await checkTransferUrl(pushUrl, true);
+    return git([
+      ...preventRedirects(pushUrl),
+      "push",
+      "--porcelain",
+      "--no-verify",
+      "--no-signed",
+      "--no-follow-tags",
+      "--recurse-submodules=no",
+      "--receive-pack=git-receive-pack",
+      ...(lease ? [`--force-with-lease=${lease}`] : []),
+      "--",
+      pushUrl,
+      refspec,
+    ]);
+  };
 
   return {
     async repository(remote) {
       return (await remoteDestination(remote)).repository;
     },
-    async remoteHead(destination) {
-      const { fetchUrl } = await checkDestination(destination);
-      await checkTransferUrl(fetchUrl, false);
-      const stdout = output(
-        await git([
-          ...preventRedirects(fetchUrl),
-          "ls-remote",
-          "--refs",
-          "--upload-pack=git-upload-pack",
-          "--",
-          fetchUrl,
-          ref(destination),
-        ]),
-        "publish-poll-failed",
-      ).trim();
-      if (!stdout) return null;
-      const [head, name] = stdout.split("\t");
-      if (!head || !headPattern.test(head) || name !== ref(destination))
-        throw new PublishError("publish-poll-failed");
-      return head;
+    remoteHead,
+    async deleteBranch(destination, expectedHead) {
+      if (
+        !validPublishRef(destination.branch) ||
+        !destination.branch.startsWith("ab/")
+      )
+        throw new PublishError("publish-destination-invalid");
+      if (!headPattern.test(expectedHead))
+        throw new PublishError("publish-stale-head");
+      const head = await remoteHead(destination);
+      if (head === null) return "absent";
+      if (head !== expectedHead)
+        throw new PublishError("publish-remote-head-changed");
+      const branchRef = ref(destination);
+      const result = await pushRef(
+        destination,
+        `:${branchRef}`,
+        `${branchRef}:${expectedHead}`,
+      );
+      if (!result.ok) {
+        const stale =
+          /^!\t[^\t\n]+\t\[rejected\] \((?:stale info|remote ref updated since checkout)\)\r?$/m.test(
+            result.stdout,
+          );
+        const refused =
+          /^!\t[^\t\r\n]+\t\[remote rejected\](?: \([^\r\n]*\))?\r?$/m.test(
+            result.stdout,
+          ) ||
+          /^(?:remote: (?:Write access to repository not granted\.|Permission to [^\r\n]+ denied to [^\r\n]+\.)|ERROR: Permission to [^\r\n]+ denied to [^\r\n]+\.)\r?$/m.test(
+            result.diagnostic,
+          );
+        throw new PublishError(
+          stale
+            ? "publish-remote-head-changed"
+            : refused
+              ? "publish-branch-delete-rejected"
+              : "publish-branch-delete-failed",
+        );
+      }
+      return "deleted";
     },
     async push(destination, head, expectedRemoteHead) {
       if (
@@ -467,21 +572,7 @@ export function githubGh(
           .ok
       )
         throw new PublishError("publish-non-fast-forward");
-      const { pushUrl } = await checkDestination(destination);
-      await checkTransferUrl(pushUrl, true);
-      const result = await git([
-        ...preventRedirects(pushUrl),
-        "push",
-        "--porcelain",
-        "--no-verify",
-        "--no-signed",
-        "--no-follow-tags",
-        "--recurse-submodules=no",
-        "--receive-pack=git-receive-pack",
-        "--",
-        pushUrl,
-        `${head}:${ref(destination)}`,
-      ]);
+      const result = await pushRef(destination, `${head}:${ref(destination)}`);
       if (!result.ok) {
         const rejected =
           /^!\t[^\t\n]+\t\[rejected\] \((?:non-fast-forward|fetch first)\)\r?$/m.test(
@@ -584,44 +675,28 @@ export function githubGh(
       if (!(await isPinned())) throw new PublishError(code);
     },
     async findPullRequest(destination, recoveringHead, afterPrNumber = 0) {
-      const value = json(
-        output(
-          await gh([
-            "pr",
-            "list",
-            ...repo(destination),
-            "--head",
-            destination.branch,
-            "--base",
-            destination.base,
-            "--state",
-            recoveringHead ? "all" : "open",
-            "--limit",
-            "100",
-            "--json",
-            prFields,
-          ]),
-          "publish-pr-failed",
-        ),
+      const value = await listPullRequests(
+        destination,
+        recoveringHead ? "all" : "open",
       );
-      if (!Array.isArray(value)) throw new PublishError("publish-pr-failed");
-      const candidates = value
-        .filter(
-          (item) =>
-            item &&
-            typeof item === "object" &&
-            item.isCrossRepository === false,
-        )
-        .filter(
-          (item) =>
-            typeof item.number === "number" && item.number > afterPrNumber,
-        );
+      const candidates = value.filter(
+        (item) =>
+          typeof item.number === "number" && item.number > afterPrNumber,
+      );
       const candidate =
         candidates.find((item) => item.state === "OPEN") ??
         candidates.find((item) => item.headRefOid === recoveringHead);
       return candidate ? pullRequest(candidate, destination, scan) : null;
     },
-    async readPullRequest(destination, number) {
+    async findOpenBranchPullRequest(destination) {
+      await checkDestination(destination);
+      const candidates = await listPullRequests(destination, "open", true);
+      const candidate = candidates.find((item) => item.state === "OPEN");
+      return candidate
+        ? pullRequest(candidate, destination, scan, { anyBase: true })
+        : null;
+    },
+    async readPullRequest(destination, number, options) {
       const pr = await pullRequest(
         json(
           output(
@@ -638,6 +713,7 @@ export function githubGh(
         ),
         destination,
         scan,
+        options,
       );
       if (pr.number !== number) throw new PublishError("publish-pr-failed");
       return pr;

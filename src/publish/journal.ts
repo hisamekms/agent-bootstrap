@@ -5,7 +5,11 @@ import type {
   PublishFailure,
   PublishPullRequest,
 } from "./port.ts";
-import type { GoalPrActionFailure, GoalPublishView } from "./protocol.ts";
+import type {
+  GoalCloseDiscard,
+  GoalPrActionFailure,
+  GoalPublishView,
+} from "./protocol.ts";
 
 export type PublishEventKind =
   | "publish.authorized"
@@ -14,6 +18,7 @@ export type PublishEventKind =
   | "publish.pr-opened"
   | "publish.pr-merged"
   | "publish.pr-closed"
+  | "publish.branch-deleted"
   | "publish.title-set"
   | "publish.auto-merge-set"
   | "publish.auto-merge-unavailable"
@@ -54,6 +59,7 @@ export interface GoalPublishRecord {
   phase: "push" | "pr" | "auto-merge" | "complete";
   pushedHead?: string;
   pendingMutation?: PublishMutation | undefined;
+  closeDiscard?: GoalCloseDiscard | undefined;
   pr?: PublishPullRequest;
   reviewBaseUnavailable?: true | undefined;
   lastCheckedAt?: string;
@@ -145,6 +151,11 @@ export function publishView(
           pr.autoMerge !== "off" && { autoMergeEnabled: pr.autoMerge }),
       }),
     ...(lastCheckedAt && { lastCheckedAt }),
+    ...(record?.closeDiscard && {
+      closeDiscard: {
+        stage: record.closeDiscard.stage,
+      },
+    }),
     ...(record?.prActionOutcome && { prActionOutcome: record.prActionOutcome }),
     ...(pr?.state === "open" &&
       record?.prActionFailure && { prActionFailure: record.prActionFailure }),

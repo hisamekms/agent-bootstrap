@@ -10042,6 +10042,15 @@ function fakePublishRemote(
       calls.push("remote-head");
       return remoteHead;
     },
+    async deleteBranch(destination, expectedHead) {
+      calls.push("delete-branch");
+      if (remoteHead === null) return "absent";
+      if (remoteHead !== expectedHead)
+        throw new PublishError("publish-remote-head-changed");
+      mutations.push(`delete-branch ${expectedHead}:${destination.branch}`);
+      remoteHead = null;
+      return "deleted";
+    },
     async push(destination, head, expectedRemoteHead) {
       calls.push("push");
       await controls.beforePush?.();
@@ -10067,6 +10076,9 @@ function fakePublishRemote(
         (pr.state === "open" || pr.head === recoveringHead)
         ? pr
         : null;
+    },
+    async findOpenBranchPullRequest(destination) {
+      return provider.findPullRequest(destination);
     },
     async readPullRequest() {
       calls.push("read-pr");
@@ -10773,6 +10785,690 @@ function publishAudit(db: InstanceType<typeof Database>) {
     )
     .all();
 }
+
+async function closeDiscardFixture(state: TaskState, withTask = false) {
+  const { store } = state;
+  const f = goalBaseFixture(state);
+  const taskId = withTask ? task(store, f.goalId) : undefined;
+  const goal = store.getGoal(f.goalId)!;
+  const branch = remoteGoalBranch(goal);
+  const remote = fakePublishRemote("passed");
+  const destination = {
+    remote: "origin",
+    repository: "fixture/project",
+    base: "main",
+    branch,
+  };
+  await remote.provider.push(destination, f.base, null);
+  await remote.provider.openPullRequest(destination, "Fixture", "");
+  const pr = remote.controls.pr!;
+  const record = {
+    destination,
+    head: f.base,
+    pushedHead: f.base,
+    phase: "complete" as const,
+    pr,
+  };
+  store.recordGoalPublish(goal.id, "publish.pr-opened", record);
+  const publisher = (
+    config?: ConstructorParameters<typeof GoalPublisher>[4],
+    provider = remote.provider,
+  ) => new GoalPublisher(store, f.directory, f.repoRoot, provider, config);
+  const params = {
+    id: goal.id,
+    confirm: store.goalPrActions(goal.id).closeAndDiscard!,
+  };
+  assert.ok(params.confirm);
+  const run = (service: GoalPublisher, confirm = params.confirm) =>
+    goalPublishAction(store, service, "goal.closePrAndDiscard", {
+      ...params,
+      confirm,
+    });
+  const authorize = () => {
+    const closeDiscard = {
+      prNumber: pr.number,
+      head: pr.head,
+      stage: "close-pr" as const,
+      authorizedAt: new Date().toISOString(),
+    };
+    store.recordGoalPublish(
+      goal.id,
+      "publish.authorized",
+      { ...record, closeDiscard },
+      {
+        step: "close-discard",
+        origin: "operator-ui",
+        destination,
+        prNumber: pr.number,
+        head: pr.head,
+      },
+    );
+    return closeDiscard;
+  };
+  remote.mutations.length = 0;
+  return {
+    ...f,
+    goal,
+    branch,
+    remote,
+    record,
+    pr,
+    publisher,
+    params,
+    run,
+    authorize,
+    taskId,
+  };
+}
+
+test(
+  "close-and-discard authorizes every mutation and returns the cancelled Goal",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-close-discard-");
+    const { store } = state;
+    const f = await closeDiscardFixture(state);
+    using db = new Database(state.filename);
+    const events = () =>
+      db
+        .query<{ kind: string; data: string }>(
+          "SELECT kind, data FROM events WHERE subject_id = ? ORDER BY rowid",
+        )
+        .all(f.goalId)
+        .map(({ kind, data }) => ({ kind, ...JSON.parse(data) }));
+    const publisher = f.publisher(undefined, {
+      ...f.remote.provider,
+      async closePullRequest(...args) {
+        assert.partialDeepStrictEqual(events().at(-1), {
+          kind: "publish.authorized",
+          step: "close-discard",
+          origin: "operator-ui",
+          record: {
+            closeDiscard: {
+              stage: "close-pr",
+              head: f.base,
+              prNumber: f.pr.number,
+            },
+          },
+        });
+        await f.remote.provider.closePullRequest(...args);
+      },
+      async deleteBranch(destination, head) {
+        assert.partialDeepStrictEqual(events().at(-2), {
+          kind: "publish.pr-closed",
+          record: { closeDiscard: { stage: "delete-branch" } },
+        });
+        assert.partialDeepStrictEqual(events().at(-1), {
+          kind: "publish.authorized",
+          step: "delete-branch",
+          expectedHead: f.base,
+        });
+        assert.deepEqual(destination, f.record.destination);
+        assert.equal(head, f.base);
+        return f.remote.provider.deleteBranch(destination, head);
+      },
+    });
+    const start = events().length;
+    assert.deepEqual(await f.run(publisher), {
+      result: { id: f.goalId, ref: f.goal.ref, status: "cancelled" },
+    });
+    assert.deepEqual(
+      events()
+        .slice(start)
+        .map(({ kind }) => kind),
+      [
+        "publish.authorized",
+        "publish.pr-closed",
+        "publish.authorized",
+        "publish.branch-deleted",
+        "goal.discard-authorized",
+        "goal.status",
+        "publish.polled",
+      ],
+    );
+    assert.partialDeepStrictEqual(events().at(-3), {
+      observedPr: { state: "closed", head: f.base },
+      origin: { kind: "operator", channel: "operator-ui" },
+    });
+    assert.equal(store.getGoal(f.goalId)?.status, "cancelled");
+    assert.equal(store.goalPublishRecord(f.goalId)?.closeDiscard, undefined);
+    assert.equal(f.bareGit(["for-each-ref", f.ref]), "");
+    assert.equal(
+      await f.remote.provider.remoteHead(f.record.destination),
+      null,
+    );
+  },
+);
+
+test(
+  "close-and-discard rejects unauthorized origin, stale confirmation, and foreign PR head",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-close-discard-");
+    const f = await closeDiscardFixture(state);
+    using db = new Database(state.filename);
+    const start = publishAudit(db).length;
+    const publisher = f.publisher();
+    await assert.rejects(
+      publisher.closePrAndDiscard(f.goalId, f.params.confirm, "cli"),
+      { code: "approval-forbidden" },
+    );
+    assert.deepEqual(await f.run(publisher, "wrong"), {
+      error: { code: "stale-confirmation" },
+    });
+    f.remote.controls.overrideReadHead = "e".repeat(40);
+    assert.deepEqual(await f.run(publisher), {
+      error: { code: "publish-remote-head-changed" },
+    });
+    assert.deepEqual(f.remote.mutations, []);
+    assert.equal(publishAudit(db).length, start);
+    assert.equal(state.store.getGoal(f.goalId)?.status, "active");
+  },
+);
+
+test(
+  "close-and-discard fails closed when the close authorization cannot be audited",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-close-discard-");
+    const f = await closeDiscardFixture(state);
+    using db = new Database(state.filename);
+    db.exec(`CREATE TRIGGER fail_close_discard BEFORE INSERT ON goal_publish_audit
+    WHEN NEW.kind = 'publish.authorized' BEGIN SELECT RAISE(ABORT, 'fixture'); END`);
+    assert.deepEqual(await f.run(f.publisher()), {
+      error: { code: "publish-audit-failed" },
+    });
+    assert.deepEqual(f.remote.mutations, []);
+    assert.equal(f.remote.controls.pr?.state, "open");
+  },
+);
+
+test(
+  "close-and-discard keeps the Goal while GitHub is unreachable and retries with backoff",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-close-discard-");
+    const { store } = state;
+    const f = await closeDiscardFixture(state);
+    const publisher = f.publisher(undefined, {
+      ...f.remote.provider,
+      async closePullRequest(...args) {
+        await f.remote.provider.closePullRequest(...args);
+        f.remote.controls.rejectPoll = true;
+      },
+    });
+    assert.deepEqual(await f.run(publisher), {
+      result: {
+        id: f.goalId,
+        ref: f.goal.ref,
+        status: "closing",
+        stage: "close-pr",
+      },
+    });
+    assert.equal(store.getGoal(f.goalId)?.status, "active");
+    assert.equal(
+      store.goalPublishRecord(f.goalId)?.closeDiscard?.stage,
+      "close-pr",
+    );
+    assert.deepEqual(store.goalPrActions(f.goalId), {});
+    await assert.rejects(publisher.publish(f.goalId, f.base), {
+      code: "publish-busy",
+    });
+    await assert.rejects(
+      publisher.actOnPullRequest(f.goalId, "close", "", "operator-ui"),
+      { code: "publish-busy" },
+    );
+    await assert.rejects(
+      store.discardGoal(f.goalId, f.base, async () => {}),
+      { code: "goal-busy" },
+    );
+    const now = Date.now();
+    const calls = f.remote.calls.length;
+    await publisher.tick(now + 1);
+    assert.equal(f.remote.calls.length, calls);
+    await publisher.tick(now + 2_001);
+    assert.equal(f.remote.calls.length, calls + 1);
+    f.remote.controls.rejectPoll = false;
+    await publisher.tick(now + 2_002);
+    assert.equal(f.remote.calls.length, calls + 1);
+    assert.equal(store.getGoal(f.goalId)?.status, "active");
+    await publisher.tick(now + 6_001);
+    assert.equal(store.getGoal(f.goalId)?.status, "cancelled");
+    assert.deepEqual(f.remote.mutations, [
+      "close-pr",
+      `delete-branch ${f.base}:${f.branch}`,
+    ]);
+  },
+);
+
+for (const stage of ["close-pr", "delete-branch", "discard"] as const) {
+  test(
+    `close-and-discard resumes at ${stage} after publisher restart`,
+    gitTestOptions,
+    async () => {
+      using state = orchestratorFixture("lo-close-discard-");
+      const { store } = state;
+      const f = await closeDiscardFixture(state);
+      const marker = f.authorize();
+      f.remote.controls.pr = { ...f.pr, state: "closed" };
+      if (stage === "discard") f.remote.deleteBranch();
+      store.recordGoalPublish(f.goalId, "publish.polled", {
+        ...f.record,
+        pr: stage === "close-pr" ? f.pr : f.remote.controls.pr,
+        closeDiscard: { ...marker, stage },
+      });
+      await f.publisher({ enabled: false }).tick();
+      assert.equal(store.getGoal(f.goalId)?.status, "cancelled");
+      assert.equal(store.goalPublishRecord(f.goalId)?.closeDiscard, undefined);
+      assert.deepEqual(
+        f.remote.mutations,
+        stage === "discard" ? [] : [`delete-branch ${f.base}:${f.branch}`],
+      );
+    },
+  );
+}
+
+test(
+  "close-and-discard ignores a stored marker without operator authorization",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-close-discard-");
+    const { store } = state;
+    const f = await closeDiscardFixture(state);
+    const pr = { ...f.pr, state: "closed" as const };
+    f.remote.controls.pr = pr;
+    store.recordGoalPublish(f.goalId, "publish.pr-closed", {
+      ...f.record,
+      pr,
+      closeDiscard: {
+        prNumber: pr.number,
+        head: pr.head,
+        stage: "delete-branch",
+        authorizedAt: new Date().toISOString(),
+      },
+    });
+    await f.publisher().tick();
+    assert.equal(store.goalPublishRecord(f.goalId)?.closeDiscard, undefined);
+    assert.equal(store.goalPublishRecord(f.goalId)?.pr?.state, "closed");
+    assert.equal(store.getGoal(f.goalId)?.status, "active");
+    assert.deepEqual(f.remote.mutations, []);
+    assert.equal(f.head(), f.base);
+  },
+);
+
+test(
+  "close-and-discard aborts a resumed open PR without sending another close",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-close-discard-");
+    const { store } = state;
+    const f = await closeDiscardFixture(state);
+    const publisher = f.publisher(undefined, {
+      ...f.remote.provider,
+      async closePullRequest(...args) {
+        await f.remote.provider.closePullRequest(...args);
+        f.remote.controls.rejectPoll = true;
+      },
+    });
+    assert.partialDeepStrictEqual(await f.run(publisher), {
+      result: { status: "closing", stage: "close-pr" },
+    });
+    f.remote.controls.pr = f.pr;
+    f.remote.controls.rejectPoll = false;
+    await f.publisher().tick();
+    assert.equal(store.goalPublishRecord(f.goalId)?.closeDiscard, undefined);
+    assert.equal(store.getGoal(f.goalId)?.status, "active");
+    assert.deepEqual(f.remote.mutations, ["close-pr"]);
+    using db = new Database(state.filename);
+    assert.partialDeepStrictEqual(JSON.parse(publishAudit(db).at(-1)!.data), {
+      closeDiscard: "aborted",
+      code: "publish-close-unconfirmed",
+    });
+  },
+);
+
+test(
+  "close-and-discard reports a successful close command that leaves the PR open",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-close-discard-");
+    const f = await closeDiscardFixture(state);
+    const publisher = f.publisher(undefined, {
+      ...f.remote.provider,
+      async closePullRequest() {},
+    });
+    assert.deepEqual(await f.run(publisher), {
+      error: { code: "publish-close-unconfirmed" },
+    });
+    assert.equal(
+      state.store.goalPublishRecord(f.goalId)?.closeDiscard,
+      undefined,
+    );
+    assert.equal(state.store.getGoal(f.goalId)?.status, "active");
+    assert.deepEqual(f.remote.mutations, []);
+  },
+);
+
+test(
+  "close-and-discard refuses an in-flight publish mutation before authorization",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-close-discard-");
+    const f = await closeDiscardFixture(state);
+    state.store.recordGoalPublish(f.goalId, "publish.polled", {
+      ...f.record,
+      pendingMutation: { step: "push", head: f.base },
+    });
+    using db = new Database(state.filename);
+    const before = publishAudit(db);
+    const calls = f.remote.calls.length;
+    assert.deepEqual(await f.run(f.publisher()), {
+      error: { code: "publish-busy" },
+    });
+    assert.deepEqual(publishAudit(db), before);
+    assert.equal(f.remote.calls.length, calls);
+    assert.deepEqual(f.remote.mutations, []);
+  },
+);
+
+test(
+  "close-and-discard blocks ready Task claims and aborts a permanent branch deletion rejection",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-close-discard-");
+    const { store } = state;
+    const f = await closeDiscardFixture(state, true);
+    assert.equal(store.readyTasks(10, [])[0]?.id, f.taskId);
+    let attempts = 0;
+    const publisher = f.publisher(undefined, {
+      ...f.remote.provider,
+      async deleteBranch() {
+        attempts++;
+        assert.deepEqual(store.readyTasks(10, []), []);
+        assert.equal(store.claimTask(f.taskId!), null);
+        assert.throws(
+          () =>
+            store.createExecution({
+              actor: "Planner",
+              mode: "planning",
+              requestedBy: { kind: "host" },
+              goalId: f.goalId,
+            }),
+          { code: "goal-busy" },
+        );
+        throw new PublishError("publish-branch-delete-rejected");
+      },
+    });
+    assert.deepEqual(await f.run(publisher), {
+      error: { code: "publish-branch-delete-rejected" },
+    });
+    assert.equal(store.goalPublishRecord(f.goalId)?.closeDiscard, undefined);
+    assert.equal(store.readyTasks(10, [])[0]?.id, f.taskId);
+    assert.equal(store.getGoal(f.goalId)?.status, "active");
+    await publisher.tick(Date.now() + 60_000);
+    assert.equal(attempts, 1);
+    assert.deepEqual(f.remote.mutations, ["close-pr"]);
+    using db = new Database(state.filename);
+    assert.partialDeepStrictEqual(JSON.parse(publishAudit(db).at(-1)!.data), {
+      closeDiscard: "aborted",
+      code: "publish-branch-delete-rejected",
+    });
+  },
+);
+
+test(
+  "close-and-discard retries a private branch read failure at the discard stage",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-close-discard-");
+    const { store } = state;
+    const f = await closeDiscardFixture(state);
+    const gitHead = join(f.directory, "repository.git", "HEAD");
+    const savedHead = readFileSync(gitHead);
+    const publisher = f.publisher(undefined, {
+      ...f.remote.provider,
+      async deleteBranch(...args) {
+        const result = await f.remote.provider.deleteBranch(...args);
+        writeFileSync(gitHead, "invalid HEAD\n");
+        return result;
+      },
+    });
+    assert.partialDeepStrictEqual(await f.run(publisher), {
+      result: { status: "closing", stage: "discard" },
+    });
+    assert.equal(
+      store.goalPublishRecord(f.goalId)?.closeDiscard?.stage,
+      "discard",
+    );
+    assert.equal(store.getGoal(f.goalId)?.status, "active");
+    writeFileSync(gitHead, savedHead);
+    await publisher.tick(Date.now() + 4_001);
+    assert.equal(store.getGoal(f.goalId)?.status, "cancelled");
+    assert.equal(store.goalPublishRecord(f.goalId)?.closeDiscard, undefined);
+    assert.deepEqual(f.remote.mutations, [
+      "close-pr",
+      `delete-branch ${f.base}:${f.branch}`,
+    ]);
+  },
+);
+
+test(
+  "close-and-discard retries a Git ref read failure during final local deletion",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-close-discard-");
+    const { store } = state;
+    const f = await closeDiscardFixture(state);
+    const packedRefs = join(f.directory, "repository.git", "packed-refs");
+    let invalidateRefRead = true;
+    const publisher = f.publisher(undefined, {
+      ...f.remote.provider,
+      async readPullRequest(...args) {
+        const pr = await f.remote.provider.readPullRequest(...args);
+        if (
+          invalidateRefRead &&
+          store.goalPublishRecord(f.goalId)?.closeDiscard?.stage === "discard"
+        )
+          writeFileSync(packedRefs, "invalid packed ref\n");
+        return pr;
+      },
+    });
+    assert.partialDeepStrictEqual(await f.run(publisher), {
+      result: { status: "closing", stage: "discard" },
+    });
+    assert.ok(existsSync(packedRefs));
+    assert.equal(store.getGoal(f.goalId)?.status, "active");
+    invalidateRefRead = false;
+    unlinkSync(packedRefs);
+    await publisher.tick(Date.now() + 4_001);
+    assert.equal(store.getGoal(f.goalId)?.status, "cancelled");
+    assert.equal(store.goalPublishRecord(f.goalId)?.closeDiscard, undefined);
+    assert.deepEqual(f.remote.mutations, [
+      "close-pr",
+      `delete-branch ${f.base}:${f.branch}`,
+    ]);
+  },
+);
+
+test(
+  "close-and-discard aborts a definitive error during local discard",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-close-discard-");
+    const { store } = state;
+    const f = await closeDiscardFixture(state);
+    using db = new Database(state.filename);
+    const publisher = f.publisher(undefined, {
+      ...f.remote.provider,
+      async readPullRequest(...args) {
+        if (
+          store.goalPublishRecord(f.goalId)?.closeDiscard?.stage === "discard"
+        )
+          throw new PublishError("publish-destination-changed");
+        return f.remote.provider.readPullRequest(...args);
+      },
+    });
+    assert.deepEqual(await f.run(publisher), {
+      error: { code: "publish-destination-changed" },
+    });
+    assert.equal(store.goalPublishRecord(f.goalId)?.closeDiscard, undefined);
+    assert.equal(store.getGoal(f.goalId)?.status, "active");
+    assert.equal(f.head(), f.base);
+    assert.partialDeepStrictEqual(JSON.parse(publishAudit(db).at(-1)!.data), {
+      closeDiscard: "aborted",
+      code: "publish-destination-changed",
+    });
+    const calls = f.remote.calls.length;
+    await publisher.tick(Date.now() + 60_000);
+    assert.equal(f.remote.calls.length, calls);
+  },
+);
+
+test("close-and-discard refuses a busy Goal", gitTestOptions, async () => {
+  using state = orchestratorFixture("lo-close-discard-");
+  const { store } = state;
+  const f = await closeDiscardFixture(state);
+  const publisher = f.publisher();
+  store.createExecution({
+    actor: "Planner",
+    mode: "planning",
+    requestedBy: { kind: "host" },
+    goalId: f.goalId,
+  });
+  using db = new Database(state.filename);
+  const start = publishAudit(db).length;
+  assert.deepEqual(await f.run(publisher), { error: { code: "goal-busy" } });
+  assert.equal(publishAudit(db).length, start);
+  assert.deepEqual(f.remote.mutations, []);
+});
+
+test(
+  "close-and-discard keeps the Goal when the PR reopens after remote deletion",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-close-discard-");
+    const { store } = state;
+    const f = await closeDiscardFixture(state);
+    const publisher = f.publisher(undefined, {
+      ...f.remote.provider,
+      async deleteBranch(...args) {
+        const result = await f.remote.provider.deleteBranch(...args);
+        f.remote.controls.pr = f.pr;
+        return result;
+      },
+    });
+    assert.deepEqual(await f.run(publisher), {
+      error: { code: "invalid-transition" },
+    });
+    assert.equal(store.goalPublishRecord(f.goalId)?.closeDiscard, undefined);
+    assert.equal(store.goalPublishRecord(f.goalId)?.pr?.state, "open");
+    assert.equal(store.getGoal(f.goalId)?.status, "active");
+    assert.ok(f.bareGit(["for-each-ref", f.ref]));
+  },
+);
+
+test(
+  "close-and-discard aborts recovery if the private branch moves",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-close-discard-");
+    const { store } = state;
+    const f = await closeDiscardFixture(state);
+    const marker = f.authorize();
+    f.remote.controls.pr = { ...f.pr, state: "closed" };
+    store.recordGoalPublish(f.goalId, "publish.pr-closed", {
+      ...f.record,
+      pr: f.remote.controls.pr,
+      closeDiscard: { ...marker, stage: "delete-branch" },
+    });
+    f.git(["push", f.bare, `${f.next}:${f.ref}`]);
+    await f.publisher().tick();
+    assert.equal(store.goalPublishRecord(f.goalId)?.closeDiscard, undefined);
+    assert.equal(store.getGoal(f.goalId)?.status, "active");
+    assert.equal(f.head(), f.next);
+    assert.ok(!f.remote.calls.includes("delete-branch"));
+  },
+);
+
+test(
+  "close-and-discard leaves the branch when another PR uses the bound head",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-close-discard-");
+    const { store } = state;
+    const f = await closeDiscardFixture(state);
+    const publisher = f.publisher(undefined, {
+      ...f.remote.provider,
+      async findOpenBranchPullRequest() {
+        return { ...f.pr, number: f.pr.number + 1 };
+      },
+    });
+    assert.deepEqual(await f.run(publisher), {
+      error: { code: "stale-confirmation" },
+    });
+    assert.equal(store.goalPublishRecord(f.goalId)?.closeDiscard, undefined);
+    assert.equal(store.getGoal(f.goalId)?.status, "active");
+    assert.deepEqual(f.remote.mutations, ["close-pr"]);
+  },
+);
+
+test(
+  "close-and-discard clears the marker when a failed close leaves the PR open",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-close-discard-");
+    const { store } = state;
+    const f = await closeDiscardFixture(state);
+    const publisher = f.publisher(undefined, {
+      ...f.remote.provider,
+      async closePullRequest() {
+        throw new PublishError("publish-close-failed");
+      },
+    });
+    assert.deepEqual(await f.run(publisher), {
+      error: { code: "publish-close-failed" },
+    });
+    const record = store.goalPublishRecord(f.goalId);
+    assert.equal(record?.closeDiscard, undefined);
+    assert.equal(record?.prActionFailure?.code, "publish-close-failed");
+    assert.equal(store.getGoal(f.goalId)?.status, "active");
+    assert.deepEqual(f.remote.mutations, []);
+  },
+);
+
+test(
+  "close-and-discard aborts if the PR merges during the close and completes the Goal through merge",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-close-discard-");
+    const { store } = state;
+    const f = await integratedGoal(state);
+    const remote = fakePublishRemote("passed");
+    const publisher = new GoalPublisher(
+      store,
+      f.directory,
+      f.repoRoot,
+      {
+        ...remote.provider,
+        async closePullRequest() {
+          remote.controls.pr = { ...remote.controls.pr!, state: "merged" };
+          throw new PublishError("publish-close-failed");
+        },
+      },
+      { enabled: true },
+    );
+    await publisher.publish(f.goalId, f.integratedHead);
+    const confirm = store.goalPrActions(f.goalId).closeAndDiscard!;
+    await assert.rejects(
+      publisher.closePrAndDiscard(f.goalId, confirm, "operator-ui"),
+      { code: "invalid-transition" },
+    );
+    assert.equal(store.goalPublishRecord(f.goalId)?.closeDiscard, undefined);
+    assert.equal(store.goalPublishRecord(f.goalId)?.pr?.state, "merged");
+    assert.equal(store.getGoal(f.goalId)?.status, "done");
+    assert.ok(!remote.calls.includes("delete-branch"));
+  },
+);
 
 for (const kind of [
   "task.integrated",

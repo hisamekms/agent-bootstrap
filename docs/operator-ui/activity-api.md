@@ -202,11 +202,25 @@ TTY confirmations.
 | `goal.retryDecomposition` | `{"id":"g12"}`                                                      | `{"id":"<uuid>"}`                                                 |
 | `task.retry`              | `{"id":"g12-3","expectedRetries":1}`                                | `{"id":"<uuid>","ref":"G12-3","status":"registered","retries":2}` |
 | `goal.discard`            | `{"id":"g12","confirm":"G12","expectedHead":null,"withoutPr":true}` | `{"id":"<uuid>","ref":"G12","status":"cancelled"}`                |
+| `goal.closePrAndDiscard`  | `{"id":"g12","confirm":"<prActions.closeAndDiscard>"}`              | `{"id":"<uuid>","ref":"G12","status":"cancelled"}`                |
 | `concierge.draft`         | `{"text":"Review the failed check"}`                                | `{"characters":23}`                                               |
 
 Decomposition retry requires an active Goal whose `decomposition.retryable`
 is true. It resets the decomposition intent for the scheduler and requests
 another automatic attempt.
+
+`goal.closePr` closes an open PR and keeps its branch.
+`goal.closePrAndDiscard` is available on the human operator socket and web
+bridge. Pass the `prActions.closeAndDiscard` token from the Goal detail. It binds
+the confirmation to the PR number and full head SHA. The host verifies and
+closes the PR, deletes the Goal's remote branch with a lease, then discards the
+Goal. If an error leaves the authorized operation pending, the action
+returns `{"id":"<uuid>","ref":"G12","status":"closing","stage":"close-pr"}`.
+The stage is `close-pr`, `delete-branch`, or `discard`. The host retries
+from the recorded stage. Errors before authorization or after an abort
+are returned as errors. For example, an unreadable PR before authorization
+returns `goal-pr-state-unavailable`, and a PR still open after a successful
+close command returns `publish-close-unconfirmed`.
 
 Task retry requires a failed Task in a Goal that has not been cancelled, with
 the retry count provided by the current Problem or Task detail. It records

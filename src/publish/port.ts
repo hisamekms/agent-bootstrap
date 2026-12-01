@@ -93,6 +93,9 @@ export type PublishFailure =
   | "publish-pr-failed"
   | "publish-merge-failed"
   | "publish-close-failed"
+  | "publish-close-unconfirmed"
+  | "publish-branch-delete-failed"
+  | "publish-branch-delete-rejected"
   | "publish-checks-failed"
   | "publish-checks-pending"
   | "publish-checks-unknown"
@@ -116,6 +119,10 @@ export class PublishError extends Error {
 export interface PublishProvider {
   repository(remote: string): Promise<string>;
   remoteHead(destination: PublishDestination): Promise<string | null>;
+  deleteBranch(
+    destination: PublishDestination,
+    expectedHead: string,
+  ): Promise<"deleted" | "absent">;
   push(
     destination: PublishDestination,
     head: string,
@@ -132,9 +139,13 @@ export interface PublishProvider {
     recoveringHead?: string,
     afterPrNumber?: number,
   ): Promise<PublishPullRequest | null>;
+  findOpenBranchPullRequest(
+    destination: PublishDestination,
+  ): Promise<PublishPullRequest | null>;
   readPullRequest(
     destination: PublishDestination,
     number: number,
+    options?: { detectRetarget: true },
   ): Promise<PublishPullRequest>;
   openPullRequest(
     destination: PublishDestination,

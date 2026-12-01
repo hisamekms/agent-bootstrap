@@ -223,6 +223,7 @@ export type StoreErrorCode =
   | "integration-uncertain"
   | "goal-pr-open"
   | "goal-pr-state-unavailable"
+  | "publish-busy"
   | "publish-disabled";
 
 function readTaskEnvironment(
@@ -316,7 +317,11 @@ type HostCheckLapseReason =
 type ApprovalPolicy = EffectivePolicy;
 type SettingsOrigin = "cli" | "operator-ui";
 export type GoalDiscardBinding =
-  | { readonly expectedClosedPrNumber: number; readonly withoutPr?: never }
+  | {
+      readonly expectedClosedPrNumber: number;
+      readonly withoutPr?: never;
+      readonly closeDiscard?: true;
+    }
   | { readonly withoutPr: true; readonly expectedClosedPrNumber?: never };
 export type ClosedGoalPrObservation = {
   readonly number: number;
@@ -2002,7 +2007,12 @@ export class OrchestratorStore {
   }
 
   #taskApprovalError(task: TaskContent, goal: ReturnType<typeof goalRecord>) {
-    if (this.#goalPrBlocksChanges(goal.id)) return "goal-pr-open";
+    const publishing = this.goalPublishRecord(goal.id);
+    if (
+      publishing?.closeDiscard ||
+      this.#goalPrBlocksChanges(goal.id, publishing)
+    )
+      return "goal-pr-open";
     if (goal.status !== "active") return "goal-inactive";
     if (
       task.supersedes !== undefined ||
@@ -2014,6 +2024,7 @@ export class OrchestratorStore {
   }
 
   #registerTask(row: ProposalRow, task: TaskContent, at: string): string {
+    this.#assertGoalNotClosing(task.goalId);
     const id = randomUUID();
     const goalRef = required(this.#goal(task.goalId)).ref;
     const sequence = this.#db
@@ -2056,6 +2067,7 @@ export class OrchestratorStore {
       )
         throw new OrchestratorStoreError("context-mismatch");
       this.#assertGoalPrAllowsChanges(goalId);
+      this.#assertGoalNotClosing(goalId);
       const dependsOn = input.dependsOn.map((id) => this.#task(id)?.id ?? id);
       if (new Set(dependsOn).size !== dependsOn.length)
         throw new OrchestratorStoreError("task-constraints");
@@ -2626,6 +2638,7 @@ export class OrchestratorStore {
       task.status === "registered" &&
       task.content.actor === "Executor" &&
       this.#goal(task.goalId)?.status === "active" &&
+      !this.goalPublishRecord(task.goalId)?.closeDiscard &&
       !this.#goalIntegrationInProgress(task.goalId) &&
       task.content.dependsOn.every(
         (id) => this.#taskDependency(task.goalId, id)?.status === "succeeded",
@@ -5586,6 +5599,8 @@ ${result.tail}`,
         throw new OrchestratorStoreError("host-check-blocked");
       const goal = required(this.#goal(identifier(id)));
       const record = this.goalPublishRecord(goal.id);
+      if (record?.closeDiscard)
+        throw new OrchestratorStoreError("publish-busy");
       const pr = record?.pr;
       if (
         autoMerge !== "off" &&
@@ -5623,6 +5638,7 @@ ${result.tail}`,
       !goal ||
       goal.status === "cancelled" ||
       pr?.state !== "open" ||
+      record?.closeDiscard ||
       record?.prActionOutcome === "unknown"
     )
       return {};
@@ -5638,6 +5654,10 @@ ${result.tail}`,
       return pr.autoMerge !== "off" ? { autoMerge } : {};
     return {
       close: goalPrConfirmation(goal.ref, pr, "close"),
+      ...(goal.status === "active" &&
+        !record?.pendingMutation && {
+          closeAndDiscard: goalPrConfirmation(goal.ref, pr, "close-discard"),
+        }),
       ...(reviewPaths &&
         integrationHead === pr.head &&
         this.goalIsPublishReady(id) && {
@@ -5729,6 +5749,24 @@ ${result.tail}`,
         .get(id);
       if (!row) return null;
       const { record } = JSON.parse(row.data) as { record: GoalPublishRecord };
+      const discard = record.closeDiscard;
+      // Resume a staged discard only with its matching operator authorization.
+      if (
+        discard &&
+        !this.#db
+          .query(
+            `SELECT 1 FROM goal_publish_audit WHERE goal_id = ?
+             AND kind = 'publish.authorized'
+             AND json_extract(data, '$.step') = 'close-discard'
+             AND json_extract(data, '$.origin') = 'operator-ui'
+             AND json_extract(data, '$.prNumber') = ?
+             AND json_extract(data, '$.head') = ?
+             AND json_extract(data, '$.record.closeDiscard.authorizedAt') = ?
+             LIMIT 1`,
+          )
+          .get(id, discard.prNumber, discard.head, discard.authorizedAt)
+      )
+        delete record.closeDiscard;
       const code = record.failure;
       // Older journal records stored PR action failures as publish failures.
       if (code === "publish-merge-failed" || code === "publish-close-failed") {
@@ -5741,6 +5779,7 @@ ${result.tail}`,
 
   #goalPrBlocksChanges(id: string, record = this.goalPublishRecord(id)) {
     return (
+      Boolean(record?.closeDiscard) ||
       record?.pr?.state === "open" ||
       record?.pr?.state === "merged" ||
       record?.pendingMutation?.step === "open-pr"
@@ -5750,6 +5789,11 @@ ${result.tail}`,
   #assertGoalPrAllowsChanges(id: string) {
     if (this.#goalPrBlocksChanges(id))
       throw new OrchestratorStoreError("goal-pr-open");
+  }
+
+  #assertGoalNotClosing(id: string) {
+    if (this.goalPublishRecord(id)?.closeDiscard)
+      throw new OrchestratorStoreError("goal-busy");
   }
 
   goalPreviousPushedHead(id: string) {
@@ -5798,6 +5842,17 @@ ${result.tail}`,
       const goal = required(this.#goal(identifier(id)));
       if (record && record.destination.branch !== remoteGoalBranch(goal))
         throw new OrchestratorStoreError("context-mismatch");
+      if (
+        kind === "publish.authorized" &&
+        (detail.step === "close-discard" || detail.step === "delete-branch")
+      ) {
+        if (
+          detail.step === "close-discard" &&
+          this.goalPublishRecord(id)?.pendingMutation
+        )
+          throw new OrchestratorStoreError("publish-busy");
+        this.#assertGoalCloseDiscardPreflight(id, gitCommit(detail.head));
+      }
       if (authorization) {
         const integrationHead = this.goalIntegrationHead(id);
         const head = gitCommit(authorization.head);
@@ -6305,6 +6360,7 @@ ${result.tail}`,
     approvalProposalId: string | null = null,
     id: string = randomUUID(),
   ) {
+    if (goalId !== null) this.#assertGoalNotClosing(goalId);
     this.#run(
       "INSERT INTO executions VALUES (?, ?, ?, ?, ?, ?, 'queued', NULL, NULL, NULL)",
       id,
@@ -6437,7 +6493,11 @@ ${result.tail}`,
   enqueueGoalDecomposition(goalId: string): string | null {
     const id = identifier(goalId);
     return this.#write((at) => {
-      if (this.#hostCheckJob() || this.#goal(id)?.status !== "active")
+      if (
+        this.#hostCheckJob() ||
+        this.#goal(id)?.status !== "active" ||
+        this.goalPublishRecord(id)?.closeDiscard
+      )
         return null;
       const intent = this.#db
         .query<{
@@ -6493,6 +6553,7 @@ ${result.tail}`,
     return this.#write((at) => {
       const id = this.#goalId(key);
       this.#activeGoal(id);
+      this.#assertGoalNotClosing(id);
       const intent = this.goalDecomposition(id);
       if (!intent) throw new OrchestratorStoreError("not-found");
       if (!intent.retryable)
@@ -6841,6 +6902,7 @@ ${result.tail}`,
   #eligibleGoalBase(id: string, branchless: boolean): string | null {
     const goal = this.#goal(id);
     this.#assertGoalPrAllowsChanges(id);
+    this.#assertGoalNotClosing(id);
     if (goal?.status === "cancelled")
       throw new OrchestratorStoreError("goal-inactive");
     if (
@@ -7026,6 +7088,24 @@ ${result.tail}`,
     publisher?: GoalDiscardPublisherAttestation | null,
   ): void {
     const { expectedClosedPrNumber, withoutPr } = binding ?? {};
+    const record = this.goalPublishRecord(id);
+    const pending = record?.closeDiscard;
+    const closeDiscard =
+      binding && "closeDiscard" in binding && binding.closeDiscard;
+    if (pending && !closeDiscard) throw new OrchestratorStoreError("goal-busy");
+    if (closeDiscard) {
+      if (
+        pending?.stage !== "discard" ||
+        pending.prNumber !== expectedClosedPrNumber ||
+        pending.head !== record?.pr?.head ||
+        pending.head !== record.pushedHead ||
+        channel !== "operator-ui"
+      )
+        throw new OrchestratorStoreError("stale-confirmation");
+      if (this.#hostCheckJob())
+        throw new OrchestratorStoreError("host-check-blocked");
+      this.#assertGoalCloseDiscardPreflight(id, pending.head);
+    }
     if (
       ((channel === "operator-ui" || binding !== undefined) &&
         withoutPr === undefined &&
@@ -7039,7 +7119,6 @@ ${result.tail}`,
       const observedPr = publisher?.observedPr;
       if (publisher !== undefined && (!publisher?.locked || !observedPr))
         throw new OrchestratorStoreError("goal-pr-state-unavailable");
-      const record = this.goalPublishRecord(id);
       const pr = record?.pr;
       if (pr?.state !== "closed" || pr.number !== expectedClosedPrNumber)
         throw new OrchestratorStoreError("stale-confirmation");
@@ -7056,7 +7135,6 @@ ${result.tail}`,
       if (publisher !== undefined && step && step !== "auto-merge")
         throw new OrchestratorStoreError("goal-busy");
     } else if (binding === undefined) {
-      const record = this.goalPublishRecord(id);
       if (this.#goalPrBlocksChanges(id, record))
         throw new OrchestratorStoreError("goal-pr-open");
       if (record?.pr) throw new OrchestratorStoreError("stale-confirmation");
@@ -7067,14 +7145,41 @@ ${result.tail}`,
       )
         throw new OrchestratorStoreError("goal-busy");
     }
-    this.#activeGoal(id);
-    if (withoutPr && this.goalHasPublishActivity(id))
+    if (!closeDiscard) {
+      this.#activeGoal(id);
+      if (withoutPr && this.goalHasPublishActivity(id))
+        throw new OrchestratorStoreError("stale-confirmation");
+      this.#assertGoalDiscardWorkIdle(
+        id,
+        Boolean(withoutPr && channel === "operator-ui"),
+      );
+    }
+  }
+
+  assertGoalCloseDiscardPreflight(id: string, expectedHead: string): void {
+    this.#read(() => this.#assertGoalCloseDiscardPreflight(id, expectedHead));
+  }
+
+  #assertGoalCloseDiscardPreflight(id: string, expectedHead: string): void {
+    this.#assertGoalDiscardWorkIdle(id, true);
+    if (
+      (this.goalIntegrationHead(id) ?? this.#goal(id)?.baseCommit) !==
+      expectedHead
+    )
       throw new OrchestratorStoreError("stale-confirmation");
+  }
+
+  #assertGoalDiscardWorkIdle(
+    id: string,
+    blockQueuedDecomposition: boolean,
+  ): void {
+    this.#activeGoal(id);
     if (!this.#ownsGoalBranch(id))
       throw new OrchestratorStoreError("context-mismatch");
     // Pending host-check proposals are opened and lapsed with the task's
     // awaiting-host-check state. Workplace no-PR discard treats queued
-    // decomposition as busy. CLI and closed-PR discard can cancel it.
+    // decomposition as busy, as does close-and-discard. CLI and plain
+    // closed-PR discard can cancel it.
     if (
       this.#db
         .query(
@@ -7091,7 +7196,7 @@ ${result.tail}`,
               AND json_extract(content_json, '$.goalId') = ?1
           )`,
         )
-        .get(id, withoutPr && channel === "operator-ui" ? 1 : 0)
+        .get(id, blockQueuedDecomposition ? 1 : 0)
     )
       throw new OrchestratorStoreError("goal-busy");
   }
@@ -7126,6 +7231,14 @@ ${result.tail}`,
       const id = this.#goalId(key);
       this.#eligibleGoalDiscard(id, binding, channel, publisher ?? null);
       const observedPr = publisher?.observedPr;
+      if (
+        binding &&
+        "closeDiscard" in binding &&
+        binding.closeDiscard &&
+        head !== null &&
+        head !== observedPr?.head
+      )
+        throw new OrchestratorStoreError("stale-confirmation");
       const pendingMutation =
         withoutPr === undefined
           ? this.goalPublishRecord(id)?.pendingMutation?.step
@@ -8587,12 +8700,13 @@ ${result.tail}`,
           'goal.decomposition-blocked', 'goal.decomposition-retried',
           'goal.exported', 'goal.auto-merge-set', 'publish.pushed', 'publish.pr-opened',
           'publish.auto-merge-set', 'publish.auto-merge-unavailable', 'publish.failed', 'publish.polled',
-          'publish.pr-merged', 'publish.pr-closed',
+          'publish.pr-merged', 'publish.pr-closed', 'publish.branch-deleted',
           'task.registered', 'task.auto-registered', 'task.status', 'task.integrated',
           'task.retried', 'task.scope-requested', 'task.budget-exceeded',
           'goal.proposed', 'task.proposed', 'proposal.created', 'proposal.blocked', 'proposal.decided',
           'project.defaults-set', 'project.rule-set', 'goal.policy-set', 'task.policy-set',
           'concierge.supersede-drafted')
+          OR (kind = 'publish.authorized' AND json_extract(data, '$.step') = 'close-discard')
       `,
           )
           .get()!.revision,

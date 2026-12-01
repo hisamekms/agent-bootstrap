@@ -363,6 +363,7 @@ test("Concierge cannot draft a Task with supersedes or call Task retirement tool
     data: { code: "invalid-arguments" },
   });
   for (const method of [
+    "goal.closePrAndDiscard",
     "task.withdrawPreview",
     "task.withdraw",
     "task.supersedePreview",

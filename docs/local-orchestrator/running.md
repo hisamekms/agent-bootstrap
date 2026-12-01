@@ -1013,6 +1013,20 @@ or on GitHub, then retry. For a merged PR, Workplace records completion or the
 operator can use `complete-goal`. If PR creation is pending, wait for Workplace
 to reconcile it.
 
+In Workplace, **PRを閉じてGoalを取り消す** asks for one confirmation bound to
+the PR number and full head SHA. The host verifies the open PR, closes it,
+verifies closure, deletes the Goal's remote `ab/` branch with a lease, and
+discards the Goal through the closed-PR path. The host journals each stage
+with authorization before the corresponding side effect. Once confirmed, a
+pending operation resumes automatically, including after a restart, without
+another confirmation. Workplace has no control to cancel it. Transient
+failures retry with backoff. A definitive failure aborts the operation and
+keeps the Goal. If the PR was already closed, the Goal stays with a closed
+PR, and its remote branch may already be deleted. Publish again or discard it
+with the closed-PR action. If the close outcome was unreadable, the host checks the PR
+again. A PR that is still open ends the operation and requires a new
+confirmation to try closing it again.
+
 When publish activity exists without a PR, the CLI waits briefly for the
 publisher lock. If the publisher stays busy, discard returns `goal-busy`.
 Retry after the publishing activity settles. Once the lock is held, a pending
@@ -1302,15 +1316,19 @@ are integrated, Workplace shows an open PR under the operator's turn. It
 records the Goal as done when the PR merges the current host-pushed head.
 In Workplace, merge or close the PR from the decision card or Goal overview.
 The merge method defaults to `publish.mergeMethod`. When GitHub auto-merge
-is armed, the PR appears in the folded auto-merge section. Closing the PR
-keeps its branch.
-If the PR closes without merging, use the Goal overview to publish again or
-discard the Goal. A retry recreates a deleted remote branch. If the branch
-points to an unexpected commit, restore the last host-pushed head before
-retrying. Git rejects non-fast-forward pushes.
+is armed, the PR appears in the folded auto-merge section. A plain close
+from Workplace or `close-goal-pr` keeps the remote branch. Close-and-discard
+deletes the remote branch.
+
+When a PR closes without merging, including when closed on GitHub, Workplace
+records the closure. Use the Goal overview to publish again or discard the
+Goal through the existing closed-PR action. A retry recreates a deleted
+remote branch. If the branch points to an unexpected commit, restore the last
+host-pushed head before retrying. Git rejects non-fast-forward pushes.
 
 Task registration, integration and Goal base updates return `goal-pr-open`
-while the Goal's PR is open or merged. Close an open PR to continue.
+while the Goal's PR is open or merged or a close-and-discard is pending.
+Close an open PR to continue.
 For previously cancelled Goals with a PR still recorded as open, Workplace
 performs an audited auto-merge disable even when publishing is disabled. It retries failures
 reported as `auto-merge-disarm-failed`. When publishing is enabled,

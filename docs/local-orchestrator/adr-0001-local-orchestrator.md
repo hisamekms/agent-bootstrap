@@ -291,6 +291,13 @@ host. Repository creation, branch protection and merging when auto-merge
 is off remain human responsibilities. The operator controls each Goal's
 auto-merge setting.
 
+Amended 2026-12-01: The trusted host may close a Goal's PR, delete the
+Goal's own `ab/` branch with a lease, and discard the Goal after one human
+confirmation bound to the PR number and head. The host journals
+each stage and records authorization before the corresponding side effect.
+Pending stages resume after restart and verify the PR state before acting.
+Recovery checks the result of a close without sending another close command.
+
 ## Consequences
 
 - The host owns scheduling, scope checks and lifecycle state for local work.

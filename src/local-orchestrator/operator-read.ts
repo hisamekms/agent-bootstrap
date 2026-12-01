@@ -1311,6 +1311,7 @@ function goalPublishPreview(
 ) {
   if (
     !publish.enabled ||
+    publish.closeDiscard ||
     goal.status === "cancelled" ||
     publish.state === "merged" ||
     publish.state === "merged-stale" ||
@@ -1375,6 +1376,7 @@ function goalNextAction(
   if (goal.status === "cancelled") return;
   if (facts.hostCheck)
     return { kind: "host-check" as const, proposal: facts.hostCheck };
+  if (publish.closeDiscard) return;
   if (publish.state === "merged" || publish.state === "merged-stale") {
     if (goal.status !== "active") return;
     const completion = store.goalMergeCompletion(goal.id);
