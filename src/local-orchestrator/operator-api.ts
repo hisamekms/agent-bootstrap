@@ -127,6 +127,7 @@ interface OperatorApiOptions extends InboxSource {
         GoalPublisher,
         | "wake"
         | "actOnPullRequest"
+        | "closePrAndDiscard"
         | "withClosedPrObservation"
         | "withIdlePublisher"
       >
@@ -332,6 +333,7 @@ const shutdownBlockedMethods = new Set([
   "goal.setAutoMerge",
   "goal.merge",
   "goal.closePr",
+  "goal.closePrAndDiscard",
   "goal.updateBase",
   "goal.retryDecomposition",
   "proposal.answer",
@@ -842,7 +844,8 @@ export async function goalPublishAction(
     | "goal.setAutoMerge"
     | "goal.completeAfterMerge"
     | "goal.merge"
-    | "goal.closePr",
+    | "goal.closePr"
+    | "goal.closePrAndDiscard",
   params: unknown,
 ): Promise<Reply> {
   try {
@@ -896,6 +899,18 @@ export async function goalPublishAction(
           input.operatorTitle,
         ),
       };
+    }
+    if (method === "goal.closePrAndDiscard") {
+      const { id, confirm } = fields(params, ["id", "confirm"]);
+      if (typeof confirm !== "string") throw new ContractError();
+      if (!publisher?.closePrAndDiscard) return failure("publish-disabled");
+      const result = await publisher.closePrAndDiscard(
+        identifier(id),
+        confirm,
+        "operator-ui",
+      );
+      publisher.wake?.();
+      return { result };
     }
     if (method === "goal.merge" || method === "goal.closePr") {
       const input = fields(
@@ -1337,6 +1352,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
         case "goal.setAutoMerge":
         case "goal.merge":
         case "goal.closePr":
+        case "goal.closePrAndDiscard":
           return goalPublishAction(store, options.publisher, method, params);
         case "workplace.stopPreview":
         case "workplace.stop":

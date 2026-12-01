@@ -95,6 +95,7 @@ export const operatorBridgeMethods: ReadonlySet<string> = new Set([
   "goal.setAutoMerge",
   "goal.merge",
   "goal.closePr",
+  "goal.closePrAndDiscard",
   "goal.updateBase",
   "goal.retryDecomposition",
   "environment.status",

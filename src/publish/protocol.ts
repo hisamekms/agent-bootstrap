@@ -12,6 +12,13 @@ export interface GoalPrActionFailure {
   at: string;
 }
 
+export interface GoalCloseDiscard {
+  prNumber: number;
+  head: string;
+  stage: "close-pr" | "delete-branch" | "discard";
+  authorizedAt: string;
+}
+
 export interface GoalPublishView extends PublishPrFacts {
   enabled: boolean;
   state:
@@ -36,6 +43,7 @@ export interface GoalPublishView extends PublishPrFacts {
   lastCheckedAt?: string;
   prActionOutcome?: "unknown";
   prActionFailure?: GoalPrActionFailure;
+  closeDiscard?: Pick<GoalCloseDiscard, "stage">;
   failure?: PublishFailure;
   autoMergeUnavailable?: true;
   humanReviewPaths?: readonly string[];
@@ -66,16 +74,19 @@ export type GoalAutoMergeConfirmations = Record<AutoMerge, string>;
 export interface GoalPrActions {
   merge?: Record<MergeMethod, string>;
   close?: string;
+  closeAndDiscard?: string;
   autoMerge?: GoalAutoMergeConfirmations;
 }
 
 export function goalPrConfirmation(
   ref: string,
   pr: Pick<PublishPullRequest, "number" | "head" | "checks">,
-  operation: MergeMethod | "close",
+  operation: MergeMethod | "close" | "close-discard",
   reviewDigest?: string,
 ) {
   const review = reviewDigest ? ` human-review-paths=${reviewDigest}` : "";
+  if (operation === "close-discard")
+    return `close-discard-goal ${ref} #${pr.number} ${pr.head}`;
   return operation === "close"
     ? `close-goal-pr ${ref} #${pr.number} ${pr.head}`
     : `merge-goal ${ref} #${pr.number} ${pr.head} ${operation} checks=${pr.checks ?? "unknown"}${review}`;
@@ -98,6 +109,13 @@ export interface GoalPublishMethods {
   "goal.closePr": {
     params: { id: string; confirm: string };
     result: GoalPrResult;
+  };
+  "goal.closePrAndDiscard": {
+    params: { id: string; confirm: string };
+    result: { id: string; ref: string } & (
+      | { status: "cancelled" }
+      | { status: "closing"; stage: GoalCloseDiscard["stage"] }
+    );
   };
   "goal.publish": { params: GoalPublishParams; result: GoalPublishView };
   "goal.completeAfterMerge": {

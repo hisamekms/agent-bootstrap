@@ -4192,6 +4192,82 @@ test("Workplace offers a PR title in the publish retry confirmation", async (t) 
   ]);
 });
 
+for (const pending of [false, true]) {
+  test(`Goal overview confirms close-and-discard and reports ${pending ? "pending" : "completion"}`, async (t) => {
+    const { click, findAction } = decisionDocument(t);
+    const methods = createPreviewMethods(
+      () => {},
+      () => {},
+    );
+    const goal = methods["goal.get"]({ id: "G11" });
+    if (pending)
+      methods["goal.closePrAndDiscard"] = () => ({
+        id: goal.id,
+        ref: goal.ref,
+        status: "closing",
+        stage: "close-pr",
+      });
+    const requests: unknown[] = [];
+    const messages: (string | undefined)[] = [];
+    const root = new TestElement();
+    const key = `pr-closeDiscard:${goal.id}`;
+    const render = (detail: GoalDetail) =>
+      root.replaceChildren(
+        ...(goalPublishPanel(
+          {
+            async request<M extends keyof Methods>(
+              method: M,
+              params: Methods[M]["params"],
+            ) {
+              requests.push({ method, params });
+              return methods[method](params);
+            },
+          },
+          detail,
+          "",
+          (message) => messages.push(message),
+        ) as unknown as TestElement[]),
+      );
+    render({
+      ...goal,
+      prActions: {},
+      publish: {
+        ...goal.publish,
+        closeDiscard: { stage: "close-pr" },
+      },
+    });
+    assert.match(root.visibleText, /PR を閉じて取り消しています/);
+    assert.equal(findAction(key, root), undefined);
+    render(goal);
+    assert.equal(
+      findAction(key, root)?.visibleText,
+      "PRを閉じてGoalを取り消す",
+    );
+    const confirm = goal.prActions!.closeAndDiscard!;
+    click(key, root);
+    assert.ok(
+      root.visibleText.includes(
+        `PR #12 を閉じ、リモートブランチ ${goal.publish.branch} を削除して Goal を取り消します。Workplace から元に戻すことはできません。`,
+      ),
+    );
+    assert.deepEqual(requests, []);
+    click(`${key}:confirm`, root);
+    await settle();
+    assert.deepEqual(requests, [
+      {
+        method: "goal.closePrAndDiscard",
+        params: { id: goal.id, confirm },
+      },
+    ]);
+    assert.deepEqual(messages, [
+      pending
+        ? "PR を閉じて Goal を取り消す処理を続けています。GitHub に届いたら自動で終わります。"
+        : "PR #12 を閉じて Goal を取り消しました。",
+    ]);
+    assert.equal(goal.status, pending ? "active" : "cancelled");
+  });
+}
+
 test("Goal overview shows PR facts, confirms its project method, and limits links", async (t) => {
   const { click, findAction } = decisionDocument(t);
   const methods = createPreviewMethods(

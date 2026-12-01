@@ -134,6 +134,106 @@ const failed = (stdout: string, diagnostic: string) => ({
   diagnostic,
 });
 
+test("GitHub branch deletion validates inputs and leases only the expected Goal ref", async () => {
+  const url = "https://github.com/fixture/project.git";
+  const ref = `refs/heads/${destination.branch}`;
+  const commands: (readonly string[])[] = [];
+  let remoteHead: string | null = head;
+  let pushResult = ok(`-\t:${ref}\t[deleted]\n`);
+  const provider = githubGh("/checkout", {}, async (_binary, args) => {
+    commands.push(args);
+    if (args.includes("get-url") || args.includes("--get-url"))
+      return ok(`${url}\n`);
+    if (args.includes("-v")) return ok(pushRemoteListing(url));
+    if (args.includes("ls-remote"))
+      return ok(remoteHead ? `${remoteHead}\t${ref}\n` : "");
+    assert.ok(args.includes("push"));
+    return pushResult;
+  });
+  for (const branch of ["main", "ab/../foreign", "ab/"])
+    await assert.rejects(
+      provider.deleteBranch({ ...destination, branch }, head),
+      {
+        code: "publish-destination-invalid",
+      },
+    );
+  await assert.rejects(provider.deleteBranch(destination, "bad-sha"), {
+    code: "publish-stale-head",
+  });
+  assert.equal(commands.length, 0);
+  assert.equal(await provider.deleteBranch(destination, head), "deleted");
+  assert.deepEqual(commands.at(-1)?.slice(-11), [
+    "push",
+    "--porcelain",
+    "--no-verify",
+    "--no-signed",
+    "--no-follow-tags",
+    "--recurse-submodules=no",
+    "--receive-pack=git-receive-pack",
+    `--force-with-lease=${ref}:${head}`,
+    "--",
+    url,
+    `:${ref}`,
+  ]);
+  assert.ok(commands.at(-1)?.includes(`http.${url}.followRedirects=false`));
+  pushResult = failed(`!\t:${ref}\t[rejected] (stale info)\n`, "");
+  await assert.rejects(provider.deleteBranch(destination, head), {
+    code: "publish-remote-head-changed",
+  });
+  pushResult = failed("", "push failed");
+  await assert.rejects(provider.deleteBranch(destination, head), {
+    code: "publish-branch-delete-failed",
+  });
+  for (const rejection of [
+    failed(`!\t:${ref}\t[remote rejected] (repository rule violations)\n`, ""),
+    failed("", "remote: Write access to repository not granted.\n"),
+  ]) {
+    pushResult = rejection;
+    await assert.rejects(provider.deleteBranch(destination, head), {
+      code: "publish-branch-delete-rejected",
+    });
+  }
+  const attempts = commands.filter((args) => args.includes("push")).length;
+  remoteHead = "a".repeat(40);
+  await assert.rejects(provider.deleteBranch(destination, head), {
+    code: "publish-remote-head-changed",
+  });
+  remoteHead = null;
+  assert.equal(await provider.deleteBranch(destination, head), "absent");
+  assert.equal(
+    commands.filter((args) => args.includes("push")).length,
+    attempts,
+  );
+});
+
+test("GitHub branch deletion check finds open PRs into other bases", async () => {
+  const pr = { ...prJson, baseRefName: "release" };
+  const provider = githubGh("/checkout", {}, async (binary, args) => {
+    if (binary === "git") return ok("https://github.com/fixture/project.git\n");
+    if (args.includes("view")) return ok(JSON.stringify(pr));
+    assert.ok(args.includes("list"));
+    assert.ok(!args.includes("--base"));
+    assert.equal(args[args.indexOf("--head") + 1], destination.branch);
+    assert.equal(args[args.indexOf("--state") + 1], "open");
+    return ok(JSON.stringify([pr]));
+  });
+  assert.equal(
+    (await provider.findOpenBranchPullRequest(destination))?.number,
+    5,
+  );
+  await assert.rejects(provider.readPullRequest(destination, 5), {
+    code: "publish-pr-failed",
+  });
+  await assert.rejects(
+    provider.readPullRequest(destination, 5, {
+      detectRetarget: true,
+    }),
+    {
+      code: "publish-destination-changed",
+    },
+  );
+});
+
 test("GitHub adapter uses explicit repo and refs, strips token variables and feeds PR body through stdin", async () => {
   const commands: Parameters<NonNullable<Parameters<typeof githubGh>[2]>>[] =
     [];

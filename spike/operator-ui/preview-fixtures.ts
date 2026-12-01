@@ -476,6 +476,7 @@ export function createPreviewMethods(
         rebase: goalPrConfirmation(entry.ref, current, "rebase"),
       },
       close: goalPrConfirmation(entry.ref, current, "close"),
+      closeAndDiscard: goalPrConfirmation(entry.ref, current, "close-discard"),
       autoMerge: entry.autoMergeConfirmations,
     };
   }
@@ -1945,7 +1946,7 @@ export function createPreviewMethods(
     throw new PreviewError("unknown-method");
   };
 
-  return {
+  const methods: PreviewMethods = {
     "device.list": unavailable,
     "device.revoke": unavailable,
     "device.pairingCode": unavailable,
@@ -2331,6 +2332,21 @@ export function createPreviewMethods(
       finishPullRequest(id, method, confirm),
     "goal.closePr": ({ id, confirm }) =>
       finishPullRequest(id, "close", confirm),
+    "goal.closePrAndDiscard": ({ id, confirm }) => {
+      const entry = find(goals, id);
+      const number = entry.publish.prNumber;
+      if (!number || entry.prState !== "open" || entry.status !== "active")
+        throw new PreviewError("invalid-transition");
+      if (confirm !== entry.prActions?.closeAndDiscard)
+        throw new PreviewError("stale-confirmation");
+      finishPullRequest(id, "close", entry.prActions.close!);
+      return methods["goal.discard"]({
+        id,
+        confirm: entry.ref,
+        expectedHead: entry.head,
+        expectedClosedPrNumber: number,
+      });
+    },
     "goal.publish": ({ id, expectedHead, confirm, expectedPr }) => {
       const entry = find(goals, id);
       if (!entry.publish.enabled) throw new PreviewError("publish-disabled");
@@ -2552,6 +2568,7 @@ export function createPreviewMethods(
     "concierge.input": () => ({}),
     "concierge.resize": () => ({}),
   };
+  return methods;
 }
 
 type AnswerError = Extract<

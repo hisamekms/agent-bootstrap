@@ -26,6 +26,8 @@ import {
 import {
   goalCommitSubject,
   previewGoalBranchExport,
+  previewGoalDiscard,
+  readGoalBranchHead,
 } from "../local-orchestrator/tasks.ts";
 import {
   publishView,
@@ -48,6 +50,7 @@ import {
 } from "./port.ts";
 import {
   goalPrConfirmation,
+  type GoalCloseDiscard,
   type GoalPublishConfirmationPr,
 } from "./protocol.ts";
 
@@ -82,6 +85,29 @@ const transientFailures = new Set([
   "stale-confirmation",
   "auto-merge-disarm-failed",
 ]);
+const closeDiscardTransientFailures = new Set([
+  "goal-head-unavailable",
+  "git-failed",
+  "goal-pr-state-unavailable",
+  "publish-poll-failed",
+  "publish-branch-delete-failed",
+  "host-check-blocked",
+  "goal-busy",
+  "publish-busy",
+]);
+const closeDiscardPreflightFailures = new Set([
+  "goal-inactive",
+  "goal-busy",
+  "context-mismatch",
+  "stale-confirmation",
+]);
+
+function failureCode(error: unknown) {
+  return error instanceof PublishError ||
+    error instanceof OrchestratorStoreError
+    ? error.code
+    : undefined;
+}
 
 function oneLine(text: string) {
   return text
@@ -331,7 +357,7 @@ export class GoalPublisher {
     await this.#cycle?.catch(() => {});
   }
 
-  tick(now = Date.now()): Promise<void> {
+  tick(now?: number): Promise<void> {
     if (this.#stopped) return Promise.resolve();
     this.#cycle ??= this.#runCycle(now).finally(() => {
       this.#cycle = undefined;
@@ -339,7 +365,16 @@ export class GoalPublisher {
     return this.#cycle;
   }
 
-  async #runCycle(now: number) {
+  #backOff(id: string, now: number) {
+    const delay = Math.min(
+      (this.#retry.get(id)?.delay ?? activeCycleDelay) * 2,
+      60_000,
+    );
+    this.#retry.set(id, { next: now + delay, delay });
+  }
+
+  async #runCycle(at?: number) {
+    const now = at ?? Date.now();
     const hostCheck = this.#store.hostCheckJob();
     if (hostCheck?.status === "running") return;
     // Recording an opt-in can change Goal state. A blocked cycle only polls
@@ -359,12 +394,23 @@ export class GoalPublisher {
         optIn === null &&
         record?.pr?.state !== "merged" &&
         record?.pr?.state !== "open" &&
+        !record?.closeDiscard &&
         !opening
       )
         continue;
       try {
         if ((this.#retry.get(id)?.next ?? 0) > now) continue;
-        if (!block && record?.pr?.state === "merged")
+        if (record?.closeDiscard) {
+          if (block) continue;
+          const resumed = await this.withIdlePublisher(async () => {
+            if ((this.#retry.get(id)?.next ?? 0) > now) return false;
+            const latest = this.#store.goalPublishRecord(id);
+            if (latest?.closeDiscard)
+              await this.#resumeCloseDiscard(goal, latest);
+            return true;
+          });
+          if (!resumed) continue;
+        } else if (!block && record?.pr?.state === "merged")
           this.#store.reconcileMergedGoal(id);
         else if (
           !block &&
@@ -375,25 +421,33 @@ export class GoalPublisher {
         else await this.#cycleGoal(goal, record, optIn, now);
         this.#retry.delete(id);
       } catch (error) {
-        if (
-          (error instanceof PublishError ||
-            error instanceof OrchestratorStoreError) &&
-          transientFailures.has(error.code)
-        ) {
-          const delay = Math.min(
-            (this.#retry.get(id)?.delay ?? activeCycleDelay) * 2,
-            60_000,
-          );
-          this.#retry.set(id, { next: now + delay, delay });
+        let pending = false;
+        try {
+          pending = Boolean(this.#store.goalPublishRecord(id)?.closeDiscard);
+        } catch {
+          // A closed or quarantined store fails the next cycle anyway.
+        }
+        if (pending) {
+          this.#backOff(id, at ?? Date.now());
+        } else if (transientFailures.has(failureCode(error) ?? "")) {
+          this.#backOff(id, now);
         } else {
           this.#retry.delete(id);
         }
       } finally {
-        if (
-          optIn === null &&
-          this.#store.goalPublishRecord(id)?.pr?.state === "open"
-        )
-          this.#cycleDelay = activeCycleDelay;
+        if (optIn === null) {
+          const latest = this.#store.goalPublishRecord(id);
+          if (latest?.closeDiscard)
+            this.#cycleDelay = Math.min(
+              this.#cycleDelay,
+              Math.max(
+                activeCycleDelay,
+                (this.#retry.get(id)?.next ?? now) - (at ?? Date.now()),
+              ),
+            );
+          else if (latest?.pr?.state === "open")
+            this.#cycleDelay = activeCycleDelay;
+        }
       }
     }
   }
@@ -463,6 +517,7 @@ export class GoalPublisher {
     if (this.#stopped || this.#store.hostCheckJob()) return;
 
     const latest = this.#store.goalPublishRecord(id);
+    if (latest?.closeDiscard) return;
     if (!this.#store.goalReviewPathsIfAvailable(id, latest?.pr)) return;
     if (latest?.prActionOutcome === "unknown") return;
     if (optIn === null) {
@@ -550,6 +605,7 @@ export class GoalPublisher {
   #eligible(goal: Goal, record: GoalPublishRecord | null) {
     return (
       goal.status !== "cancelled" &&
+      !record?.closeDiscard &&
       (record?.pr?.state === "open" || this.#store.goalIsPublishReady(goal.id))
     );
   }
@@ -565,8 +621,10 @@ export class GoalPublisher {
       throw new OrchestratorStoreError("approval-forbidden");
     if (operatorTitle !== undefined && origin !== "operator-ui")
       throw new OrchestratorStoreError("approval-forbidden");
-    if (!this.#config.enabled) throw new PublishError("publish-disabled");
     const goal = this.#store.getGoal(id);
+    if (goal && this.#store.goalPublishRecord(goal.id)?.closeDiscard)
+      throw new PublishError("publish-busy");
+    if (!this.#config.enabled) throw new PublishError("publish-disabled");
     if (!goal) throw new OrchestratorStoreError("not-found");
     await this.#publish(goal, expectedHead, true, expectedPr, operatorTitle);
     return publishView(
@@ -608,43 +666,398 @@ export class GoalPublisher {
     prNumber: number,
     apply: (observed: ClosedGoalPrObservation) => Promise<T>,
   ): Promise<T> {
-    return this.withIdlePublisher(async () => {
-      const record = this.#store.goalPublishRecord(goalId);
-      if (record?.pr?.state !== "closed" || record.pr.number !== prNumber)
-        throw new OrchestratorStoreError("stale-confirmation");
-      if (this.#store.hostCheckJob()?.status === "running")
-        throw new OrchestratorStoreError("host-check-blocked");
-      let pr: PublishPullRequest;
+    return this.withIdlePublisher(() =>
+      this.#withClosedPrObservation(goalId, prNumber, apply),
+    );
+  }
+
+  async #withClosedPrObservation<T>(
+    goalId: string,
+    prNumber: number,
+    apply: (observed: ClosedGoalPrObservation) => Promise<T>,
+    resumeCloseDiscard = false,
+  ): Promise<T> {
+    const record = this.#store.goalPublishRecord(goalId);
+    const marker = record?.closeDiscard;
+    if (marker && !resumeCloseDiscard)
+      throw new OrchestratorStoreError("goal-busy");
+    if (record?.pr?.state !== "closed" || record.pr.number !== prNumber)
+      throw new OrchestratorStoreError("stale-confirmation");
+    if (this.#store.hostCheckJob()?.status === "running")
+      throw new OrchestratorStoreError("host-check-blocked");
+    const pr = marker
+      ? await this.#readPrForDiscard(record.destination, prNumber)
+      : await this.#provider
+          .readPullRequest(record.destination, prNumber)
+          .catch(() => {
+            throw new OrchestratorStoreError("goal-pr-state-unavailable");
+          });
+    if (marker) {
+      this.#assertNoHostCheck();
+      this.#validateCloseDiscardPr(goalId, record, marker, pr);
+    }
+    if (pr.number !== prNumber)
+      throw new OrchestratorStoreError("stale-confirmation");
+    // Like #poll, record nothing if a host check started during the read.
+    if (this.#store.hostCheckJob()?.status === "running")
+      throw new OrchestratorStoreError("host-check-blocked");
+    if (pr.state !== "closed") {
       try {
-        pr = await this.#provider.readPullRequest(record.destination, prNumber);
-      } catch {
-        throw new OrchestratorStoreError("goal-pr-state-unavailable");
-      }
-      if (pr.number !== prNumber)
-        throw new OrchestratorStoreError("stale-confirmation");
-      // Like #poll, record nothing if a host check started during the read.
-      if (this.#store.hostCheckJob()?.status === "running")
-        throw new OrchestratorStoreError("host-check-blocked");
-      if (pr.state !== "closed") {
-        try {
-          await this.#observePr(goalId, record, pr, Date.now());
-        } catch (error) {
-          if (error instanceof PublishError) {
-            if (error.code === "publish-audit-failed") throw error;
-          } else if (
-            !(error instanceof OrchestratorStoreError) ||
-            error.code === "write-failed" ||
-            error.code === "closed"
-          ) {
-            throw error;
-          }
+        await this.#observePr(goalId, record, pr, Date.now());
+      } catch (error) {
+        if (error instanceof PublishError) {
+          if (error.code === "publish-audit-failed") throw error;
+        } else if (
+          !(error instanceof OrchestratorStoreError) ||
+          error.code === "write-failed" ||
+          error.code === "closed"
+        ) {
+          throw error;
         }
-        throw new OrchestratorStoreError("goal-pr-open");
       }
-      if (pr.head !== record.pr.head)
-        throw new OrchestratorStoreError("stale-confirmation");
-      return apply({ number: pr.number, state: pr.state, head: pr.head });
+      throw new OrchestratorStoreError("goal-pr-open");
+    }
+    if (pr.head !== record.pr.head)
+      throw new OrchestratorStoreError("stale-confirmation");
+    return apply({ number: pr.number, state: pr.state, head: pr.head });
+  }
+
+  #assertNoHostCheck() {
+    if (this.#store.hostCheckJob())
+      throw new OrchestratorStoreError("host-check-blocked");
+  }
+
+  async #readPrForDiscard(destination: PublishDestination, number: number) {
+    try {
+      return await this.#provider.readPullRequest(destination, number, {
+        detectRetarget: true,
+      });
+    } catch (error) {
+      if (error instanceof PublishError && error.code !== "publish-pr-failed")
+        throw error;
+      throw new OrchestratorStoreError("goal-pr-state-unavailable");
+    }
+  }
+
+  #assertBoundOpenPr(
+    record: GoalPublishRecord,
+    current: PublishPullRequest,
+    number: number,
+  ) {
+    if (current.number !== number || current.state !== "open")
+      throw new OrchestratorStoreError("invalid-transition");
+    if (current.head !== record.pushedHead)
+      throw new PublishError("publish-remote-head-changed");
+  }
+
+  async #assertPrivateDiscardHead(id: string, expectedHead: string) {
+    const actual = await readGoalBranchHead(this.#directory, id).catch(() => {
+      throw new OrchestratorStoreError("goal-head-unavailable");
     });
+    if (actual !== null && actual !== expectedHead)
+      throw new OrchestratorStoreError("stale-confirmation");
+  }
+
+  async #closePr(record: GoalPublishRecord, number: number) {
+    try {
+      await this.#provider.closePullRequest(record.destination, number);
+    } catch {
+      throw new PublishError("publish-close-failed");
+    }
+  }
+
+  async closePrAndDiscard(id: string, confirm: string, origin: string) {
+    if (origin !== "operator-ui")
+      throw new OrchestratorStoreError("approval-forbidden");
+    try {
+      return await this.withIdlePublisher(async () => {
+        this.#assertNoHostCheck();
+        const goal = this.#store.getGoal(id);
+        if (!goal) throw new OrchestratorStoreError("not-found");
+        const record = this.#store.goalPublishRecord(goal.id);
+        if (
+          record?.closeDiscard ||
+          record?.pendingMutation ||
+          record?.prActionOutcome === "unknown"
+        )
+          throw new PublishError("publish-busy");
+        const pr = record?.pr;
+        if (!record || pr?.state !== "open")
+          throw new OrchestratorStoreError("invalid-transition");
+        if (goalPrConfirmation(goal.ref, pr, "close-discard") !== confirm)
+          throw new OrchestratorStoreError("stale-confirmation");
+        if (pr.head !== record.pushedHead)
+          throw new PublishError("publish-remote-head-changed");
+        if (record.destination.branch !== remoteGoalBranch(goal))
+          throw new PublishError("publish-destination-invalid");
+        this.#store.assertGoalCloseDiscardPreflight(goal.id, pr.head);
+        await this.#assertPrivateDiscardHead(goal.id, pr.head);
+        const current = await this.#readPrForDiscard(
+          record.destination,
+          pr.number,
+        );
+        this.#assertBoundOpenPr(record, current, pr.number);
+        const closeDiscard: GoalCloseDiscard = {
+          prNumber: pr.number,
+          head: pr.head,
+          stage: "close-pr",
+          authorizedAt: new Date().toISOString(),
+        };
+        const next = { ...record, closeDiscard };
+        this.#record(goal.id, "publish.authorized", next, {
+          step: "close-discard",
+          destination: record.destination,
+          prNumber: pr.number,
+          head: pr.head,
+          origin,
+        });
+        try {
+          await this.#resumeCloseDiscard(goal, next, current);
+        } catch (error) {
+          const pending = this.#store.goalPublishRecord(goal.id)?.closeDiscard;
+          if (!pending) throw error;
+          this.#backOff(goal.id, Date.now());
+          return {
+            id: goal.id,
+            ref: goal.ref,
+            status: "closing" as const,
+            stage: pending.stage,
+          };
+        }
+        this.#retry.delete(goal.id);
+        return { id: goal.id, ref: goal.ref, status: "cancelled" as const };
+      });
+    } finally {
+      this.wake();
+    }
+  }
+
+  #abortCloseDiscard(
+    id: string,
+    record: GoalPublishRecord,
+    code: string,
+    changes: Partial<GoalPublishRecord> = {},
+  ) {
+    this.#record(
+      id,
+      "publish.failed",
+      { ...record, ...changes, closeDiscard: undefined },
+      {
+        closeDiscard: "aborted",
+        code,
+        prNumber: record.closeDiscard!.prNumber,
+      },
+    );
+  }
+
+  #validateCloseDiscardPr(
+    id: string,
+    record: GoalPublishRecord,
+    marker: GoalCloseDiscard,
+    pr: PublishPullRequest,
+    allowOpen = false,
+  ) {
+    if (pr.number !== marker.prNumber) {
+      this.#abortCloseDiscard(id, record, "stale-confirmation");
+      throw new OrchestratorStoreError("stale-confirmation");
+    }
+    if (pr.head !== marker.head) {
+      this.#abortCloseDiscard(id, record, "publish-remote-head-changed", {
+        pr,
+        ...(pr.state === "open" && {
+          pollFailure: "publish-remote-head-changed",
+        }),
+      });
+      throw new PublishError("publish-remote-head-changed");
+    }
+    if (pr.state === "merged" || (pr.state === "open" && !allowOpen)) {
+      this.#abortCloseDiscard(id, record, "invalid-transition", { pr });
+      throw new OrchestratorStoreError("invalid-transition");
+    }
+  }
+
+  async #resumeCloseDiscard(
+    goal: Goal,
+    record: GoalPublishRecord,
+    initialPr?: PublishPullRequest,
+  ) {
+    try {
+      await this.#continueCloseDiscard(goal, record, initialPr);
+    } catch (error) {
+      const code =
+        error instanceof GitIntegrationError && error.code === "git-failed"
+          ? error.code
+          : (failureCode(error) ?? "publish-close-discard-failed");
+      if (!closeDiscardTransientFailures.has(code)) {
+        const latest = this.#store.goalPublishRecord(goal.id);
+        if (latest?.closeDiscard)
+          this.#abortCloseDiscard(goal.id, latest, code);
+      }
+      throw error;
+    }
+  }
+
+  async #continueCloseDiscard(
+    goal: Goal,
+    record: GoalPublishRecord,
+    initialPr?: PublishPullRequest,
+  ) {
+    this.#assertNoHostCheck();
+    const { id } = goal;
+    const { destination } = record;
+    const marker = record.closeDiscard!;
+    const { prNumber, head } = marker;
+    const currentGoal = this.#store.getGoal(id);
+    const finish = () =>
+      this.#record(
+        id,
+        "publish.polled",
+        { ...record, closeDiscard: undefined },
+        { closeDiscard: "completed", prNumber },
+      );
+    if (marker.stage === "discard" && currentGoal?.status === "cancelled") {
+      finish();
+      return;
+    }
+    if (currentGoal?.status !== "active")
+      throw new OrchestratorStoreError("goal-inactive");
+    if (destination.branch !== remoteGoalBranch(goal))
+      throw new PublishError("publish-destination-invalid");
+    if (
+      record.pr?.number !== prNumber ||
+      record.pushedHead !== head ||
+      record.pr.head !== head
+    )
+      throw new OrchestratorStoreError("stale-confirmation");
+
+    const read = async () => {
+      const pr = await this.#readPrForDiscard(destination, prNumber);
+      this.#assertNoHostCheck();
+      return pr;
+    };
+    if (marker.stage === "close-pr") {
+      let pr = initialPr ?? (await read());
+      this.#validateCloseDiscardPr(id, record, marker, pr, true);
+      let failed = false;
+      // The initial call alone can issue a close. A restart can only observe
+      // its outcome because an open PR could have been reopened by a human.
+      if (initialPr) {
+        await this.#assertPrivateDiscardHead(id, head);
+        this.#assertNoHostCheck();
+        this.#store.assertGoalCloseDiscardPreflight(id, head);
+        failed = await this.#closePr(record, prNumber).then(
+          () => false,
+          () => true,
+        );
+        pr = await read();
+        this.#validateCloseDiscardPr(id, record, marker, pr, true);
+      }
+      if (pr.state === "open") {
+        const code = failed
+          ? "publish-close-failed"
+          : "publish-close-unconfirmed";
+        this.#abortCloseDiscard(id, record, code, {
+          pr,
+          ...(failed && {
+            prActionFailure: {
+              code: "publish-close-failed" as const,
+              at: new Date().toISOString(),
+            },
+          }),
+        });
+        throw new PublishError(code);
+      }
+      record = {
+        ...record,
+        pr,
+        lastCheckedAt: new Date().toISOString(),
+        closeDiscard: { ...marker, stage: "delete-branch" },
+        pendingMutation: undefined,
+        prActionFailure: undefined,
+        pollFailure: undefined,
+        disarmFailure: undefined,
+        failure: undefined,
+      };
+      this.#record(id, "publish.pr-closed", record, { prNumber, head });
+    }
+
+    if (record.closeDiscard?.stage === "delete-branch") {
+      this.#validateCloseDiscardPr(id, record, marker, await read());
+      await this.#assertPrivateDiscardHead(id, head);
+      // A closed PR can still report the bound head after a new PR starts
+      // using the same branch. A Git lease only verifies the ref's commit.
+      const open = await this.#provider
+        .findOpenBranchPullRequest(destination)
+        .catch((error: unknown) => {
+          if (
+            error instanceof PublishError &&
+            error.code !== "publish-pr-failed"
+          )
+            throw error;
+          throw new OrchestratorStoreError("goal-pr-state-unavailable");
+        });
+      this.#assertNoHostCheck();
+      if (open?.state === "open")
+        this.#validateCloseDiscardPr(id, record, marker, open);
+      this.#record(id, "publish.authorized", null, {
+        step: "delete-branch",
+        destination,
+        branch: destination.branch,
+        prNumber,
+        head,
+        expectedHead: head,
+        origin: "operator-ui",
+      });
+      let result: "deleted" | "absent";
+      try {
+        result = await this.#provider.deleteBranch(destination, head);
+      } catch (error) {
+        const code =
+          error instanceof PublishError
+            ? error.code
+            : "publish-branch-delete-failed";
+        if (closeDiscardTransientFailures.has(code))
+          this.#record(
+            id,
+            "publish.failed",
+            { ...record, failure: code },
+            {
+              step: "delete-branch",
+              code,
+              prNumber,
+            },
+          );
+        else this.#abortCloseDiscard(id, record, code, { failure: code });
+        throw new PublishError(code);
+      }
+      record = {
+        ...record,
+        closeDiscard: { ...marker, stage: "discard" },
+        failure: undefined,
+      };
+      this.#record(id, "publish.branch-deleted", record, {
+        prNumber,
+        head,
+        result,
+      });
+    }
+
+    this.#assertNoHostCheck();
+    const discard = await previewGoalDiscard(
+      this.#store,
+      this.#directory,
+      id,
+      "operator-ui",
+      { expectedClosedPrNumber: prNumber, closeDiscard: true },
+      {
+        withClosedPrObservation: (goalId, number, apply) =>
+          this.#withClosedPrObservation(goalId, number, apply, true),
+      },
+    );
+    if (discard.head !== null && discard.head !== head)
+      throw new OrchestratorStoreError("stale-confirmation");
+    await discard.apply();
+    finish();
   }
 
   async actOnPullRequest(
@@ -667,6 +1080,7 @@ export class GoalPublisher {
       const goal = this.#store.getGoal(id);
       if (!goal) throw new OrchestratorStoreError("not-found");
       let record = this.#store.goalPublishRecord(goal.id);
+      if (record?.closeDiscard) throw new PublishError("publish-busy");
       const pr = record?.pr;
       if (!record || pr?.state !== "open" || goal.status === "cancelled")
         throw new OrchestratorStoreError("invalid-transition");
@@ -685,10 +1099,7 @@ export class GoalPublisher {
         destination,
         pr.number,
       );
-      if (current.number !== pr.number || current.state !== "open")
-        throw new OrchestratorStoreError("invalid-transition");
-      if (current.head !== record.pushedHead)
-        throw new PublishError("publish-remote-head-changed");
+      this.#assertBoundOpenPr(record, current, pr.number);
       if (operation !== "close") {
         const { baseHead: _previousBase, ...displayed } = pr;
         // Record the base verification without replacing the displayed checks
@@ -766,8 +1177,7 @@ export class GoalPublisher {
       authorizedGoalId = goal.id;
 
       try {
-        if (operation === "close")
-          await this.#provider.closePullRequest(destination, pr.number);
+        if (operation === "close") await this.#closePr(record, pr.number);
         else
           await this.#provider.mergePullRequest(
             destination,
@@ -858,7 +1268,12 @@ export class GoalPublisher {
     try {
       const record = this.#store.goalPublishRecord(id);
       const pr = record?.pr;
-      if (!record || pr?.state !== "open" || pr.head !== record.pushedHead)
+      if (
+        !record ||
+        record.closeDiscard ||
+        pr?.state !== "open" ||
+        pr.head !== record.pushedHead
+      )
         return;
       const reviewBaseUnavailable = await this.#reviewBaseUnavailable(
         id,
@@ -892,7 +1307,11 @@ export class GoalPublisher {
           error.code === "stale-confirmation" ||
           error.code === "human-review-required" ||
           error.code === humanReviewDiffUnavailable ||
-          error.code === "host-check-blocked"
+          error.code === "host-check-blocked" ||
+          ((detail.step === "close-discard" ||
+            detail.step === "delete-branch") &&
+            (closeDiscardPreflightFailures.has(error.code) ||
+              error.code === "publish-busy"))
         )
           throw error;
         if (authorization && error.code === "invalid-transition")
@@ -978,6 +1397,7 @@ export class GoalPublisher {
     const { id } = goal;
     const current = this.#store.getGoal(id);
     let previous = this.#store.goalPublishRecord(id);
+    if (previous?.closeDiscard) throw new PublishError("publish-busy");
     if (
       expectedPr !== undefined &&
       (previous?.pr?.number !== expectedPr?.number ||
@@ -1514,7 +1934,7 @@ export class GoalPublisher {
     try {
       const record = this.#store.goalPublishRecord(id);
       const pending = record?.pendingMutation;
-      if (!record || !pending) return;
+      if (!record || record.closeDiscard || !pending) return;
       const { destination, head } = record;
       if (pending.step === "open-pr") {
         let pr;
@@ -1797,6 +2217,7 @@ export class GoalPublisher {
       const latest = this.#store.goalPublishRecord(goal.id);
       if (
         latest?.pr?.state !== "open" ||
+        latest.closeDiscard ||
         latest.pr.number !== record.pr?.number
       )
         return false;
