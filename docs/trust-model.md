@@ -20,16 +20,16 @@ human approval to the request and pinned candidate and base. Before integrating,
 it rechecks the expected base, review evidence, and verification results.
 
 **Host check.** A host check executes untrusted candidate code outside every
-VM, with the host user's access to files, network, and Keychain. The design
-requires a human to approve each run against a pinned candidate. The current
-implementation validates private declarations and reports them in doctor.
-An undelegated operator approval pins the candidate and check inputs. The
+VM, with the host user's access to files, network, and Keychain. An undelegated operator approval pins the candidate and
+check inputs. Private declarations can opt in to carrying that approval over
+within the same Task attempt and base when every required check still has
+matching inputs. The
 operator Unix socket and the dev-bridge count as the operator UI. Any process
 running as the user can impersonate them, so an agent running on the host
 can submit an approval that looks human. With an allowed remote origin, tailnet
 devices holding the full bridge URL are part of the operator UI, and any
 device that can reach it can hold its unauthenticated connection slots.
-The target store records host-check start and finish audit events. [Host checks ADR](host-checks/adr-0001-host-checks.md)
+The target store records host-check start, finish, and any approval carry-over. [Host checks ADR](host-checks/adr-0001-host-checks.md)
 
 **Task scope and retirement.** Any process running under the operator UID
 can reach the operator Unix socket, including host-side agent sessions such

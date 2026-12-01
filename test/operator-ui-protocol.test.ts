@@ -988,3 +988,86 @@ test("proposal file validators accept escaped previews, binary patches, and with
   );
   assert.equal(isProposalFileContent({ ...content, tooLarge: true }), false);
 });
+
+test("Workplace validates carried-over host-check provenance, paths and pin evidence", () => {
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const proposal = methods["proposal.get"]({ id: "proposal-host-check-2" });
+  assert.ok(proposal.kind === "host-check");
+  const carriedOver = {
+    sourceProposalId: "old-gate",
+    sourceApprovalId: "old-answer",
+    approvedAt: "2026-12-01T08:00:00.000Z",
+    approver: { kind: "human", channel: "operator-ui" },
+  };
+  const check = proposal.checks[0]!;
+  const carryOver = {
+    pathsDigest: "a".repeat(64),
+    executableSha256: "b".repeat(64),
+    executablePath: "/fixture/check",
+    environmentArchiveDigest: null,
+    protectedPathsDigest: "c".repeat(64),
+    since: {
+      proposalId: "old-gate",
+      changedPaths: [],
+      truncated: true,
+      declarationChanged: false,
+      executableChanged: false,
+      keychainChanged: false,
+      environmentChanged: false,
+      protectedPathsChanged: true,
+    },
+  };
+  const evidence = (value: unknown) => ({
+    ...proposal,
+    carriedOver,
+    checks: [{ ...check, carryOver: value }],
+  });
+  assert.ok(isProposal(evidence(carryOver)));
+  for (const invalid of [
+    { ...carryOver, executablePath: "relative/check" },
+    { ...carryOver, environmentArchiveDigest: "bad" },
+    { ...carryOver, protectedPathsDigest: false },
+    { ...carryOver, since: { ...carryOver.since, environmentChanged: null } },
+    { ...carryOver, since: { ...carryOver.since, protectedPathsChanged: 1 } },
+  ])
+    assert.equal(isProposal(evidence(invalid)), false);
+  assert.equal(
+    isProposal({
+      ...evidence(carryOver),
+      carriedOver: { ...carriedOver, sourceApprovalId: null },
+    }),
+    false,
+  );
+
+  const event = {
+    ...carriedOver,
+    proposalId: "new-gate",
+    changedPaths: ["outside/one", "outside/two"],
+    truncated: true,
+  };
+  const task = {
+    status: "awaiting-host-check",
+    canSupersede: false,
+    canWithdraw: false,
+  };
+  assert.ok(
+    validTaskChanges("task.get", { ...task, hostCheckCarryOvers: [event] }),
+  );
+  for (const changedPaths of [
+    ["/absolute"],
+    ["../escape"],
+    ["z", "a"],
+    ["duplicate", "duplicate"],
+    Array.from({ length: 257 }, (_, index) => String(index).padStart(3, "0")),
+  ])
+    assert.equal(
+      validTaskChanges("task.get", {
+        ...task,
+        hostCheckCarryOvers: [{ ...event, changedPaths }],
+      }),
+      false,
+    );
+});

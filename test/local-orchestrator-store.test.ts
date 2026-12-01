@@ -1,12 +1,20 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, test } from "node:test";
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import {
+  mkdtempSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   ContractError,
+  contentDigest,
   goalBranch,
   resolvePolicy,
 } from "../src/local-orchestrator/model.ts";
@@ -20,6 +28,13 @@ import {
   type Operator,
   type Origin,
 } from "../src/local-orchestrator/store.ts";
+import {
+  type HostCheckContent,
+  type HostCheckDeclaration,
+  validateHostCheckContent,
+} from "../src/local-orchestrator/host-checks.ts";
+import { hostCheckApproval } from "../src/local-orchestrator/host-check-carry-over.ts";
+import { readOperatorTask } from "../src/local-orchestrator/operator-read.ts";
 import { remoteGoalBranch } from "../src/publish/journal.ts";
 
 const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
@@ -102,7 +117,7 @@ test("upgrades v10 state without host-check run tables", () => {
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 16,
+      user_version: 17,
     });
     assert.deepEqual(upgraded.query("PRAGMA foreign_key_check").all(), []);
   } finally {
@@ -167,7 +182,7 @@ test("upgrades v11 host-check runs and preserves their result foreign keys", () 
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 16,
+      user_version: 17,
     });
     assert.deepEqual(upgraded.query(runs).all(), previousRuns);
     assert.deepEqual(upgraded.query(results).all(), previousResults);
@@ -1301,7 +1316,7 @@ test("version 12 upgrades to 13 by adding only the decomposition table", () => {
   const migrated = new Database(filename);
   try {
     assert.deepEqual(migrated.query("PRAGMA user_version").get(), {
-      user_version: 16,
+      user_version: 17,
     });
     assert.deepEqual(
       [schema, runs, results].map((sql) => migrated.query(sql).all()),
@@ -1341,7 +1356,7 @@ test("upgrades v13 state and preserves existing Tasks and retry events", async (
   const migrated = new Database(filename);
   try {
     assert.deepEqual(migrated.query("PRAGMA user_version").get(), {
-      user_version: 16,
+      user_version: 17,
     });
     assert.deepEqual(migrated.query("PRAGMA foreign_key_check").all(), []);
   } finally {
@@ -1949,6 +1964,809 @@ test("host-check migration preserves legacy evidence and constrains the new appr
     db.close();
   }
 });
+
+test("migrates v16 without carry-over records or changes to existing evidence", () => {
+  const goal = goalId();
+  const events = store.listEvents({ limit: 20 });
+  store.close();
+  const legacy = new Database(filename);
+  try {
+    const { sql } = legacy
+      .query("SELECT sql FROM sqlite_schema WHERE name = 'events'")
+      .get() as { sql: string };
+    const oldEvents = sql
+      .replace(
+        /^CREATE TABLE (?:"events"|events) /,
+        "CREATE TABLE fixture_events ",
+      )
+      .replace(/ *WHEN 'host-check\.carried-over' THEN \d+\n/, "");
+    legacy.exec(`
+      DROP TABLE host_check_carry_overs;
+      ${oldEvents};
+      INSERT INTO fixture_events SELECT * FROM events ORDER BY rowid;
+      DROP TABLE events;
+      ALTER TABLE fixture_events RENAME TO events;
+      PRAGMA user_version=16;
+    `);
+  } finally {
+    legacy.close();
+  }
+  store = OrchestratorStore.open(filename, null);
+  assert.ok(store.getGoal(goal));
+  assert.deepEqual(store.listEvents({ limit: 20 }), events);
+  const upgraded = new Database(filename);
+  try {
+    assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
+      user_version: 17,
+    });
+    assert.deepEqual(
+      upgraded.query("SELECT * FROM host_check_carry_overs").all(),
+      [],
+    );
+    assert.deepEqual(upgraded.query("PRAGMA foreign_key_check").all(), []);
+  } finally {
+    upgraded.close();
+  }
+});
+
+const hostCheckApprover = { kind: "human", channel: "operator-ui" } as const;
+
+function carryOverGate(
+  taskId: string,
+  goal: string,
+  base = "a".repeat(40),
+  hostCheck?: HostCheckContent["hostCheck"],
+) {
+  assert.ok(store.claimTask(taskId));
+  const pin = { base, candidate: "b".repeat(40), digest: "c".repeat(64) };
+  const verification = store.createExecution({
+    actor: "Reviewer",
+    mode: "verification",
+    taskId,
+    requestedBy: host,
+  });
+  store.startExecution(verification.id);
+  store.finishExecution(verification.id, "succeeded", { pin, tokens: 0 });
+  const review = store.createExecution({
+    actor: "Reviewer",
+    mode: "review",
+    taskId,
+    requestedBy: host,
+  });
+  store.startExecution(review.id);
+  store.finishExecution(review.id, "succeeded", {
+    review: "pass",
+    pin,
+    tokens: 0,
+  });
+  const content: HostCheckContent = {
+    ...pin,
+    taskId,
+    goalId: goal,
+    branch: goalBranch(goal),
+    changedPaths: task.paths,
+    review: { result: "pass" },
+    verified: true,
+    symlinks: [],
+    hostCheck: hostCheck ?? {
+      digest: "d".repeat(64),
+      protectedPaths: [],
+      checks: [
+        {
+          name: "fixture",
+          declarationDigest: "e".repeat(64),
+          argv: ["/fixture/check"],
+          matchedPaths: task.paths,
+          envNames: [],
+          keychainServices: ["fixture-item", "second-item"],
+          vmCount: 0,
+          carryOver: {
+            pathsDigest: "f".repeat(64),
+            executableSha256: "a".repeat(64),
+            executablePath: "/fixture/check",
+            environmentArchiveDigest: null,
+            protectedPathsDigest: contentDigest([]),
+          },
+        },
+      ],
+    },
+  };
+  return { id: store.proposeHostCheck(content, review.id), content };
+}
+
+function carryOverTask(id: string) {
+  const registered = store.proposeTask({ ...task, goalId: id }, host);
+  assert.equal(registered.status, "registered");
+  return registered.taskId;
+}
+
+function approveCarryOverSource(hostCheck?: HostCheckContent["hostCheck"]) {
+  const goal = goalId();
+  const taskId = carryOverTask(goal);
+  const { id, content } = carryOverGate(taskId, goal, undefined, hostCheck);
+  store.decide(id, {
+    digest: store.getProposal(id)!.digest,
+    decision: "approve",
+    approvalDigest: content.hostCheck.digest,
+    acknowledgeExposure: true,
+    answerer: hostCheckApprover,
+    integrateOnPass: { acknowledgeProtected: [] },
+  });
+  const source = store.hostCheckCarryOverSource(taskId, content.base);
+  assert.ok(source);
+  const check = content.hostCheck.checks[0]!;
+  const { carryOver, ...withoutCarryOver } = check;
+  assert.ok(carryOver);
+  const since = {
+    proposalId: id,
+    changedPaths: [],
+    declarationChanged: false,
+    executableChanged: false,
+    keychainChanged: false,
+    environmentChanged: false,
+    protectedPathsChanged: false,
+  };
+  return {
+    id,
+    goal,
+    taskId,
+    source,
+    since,
+    content,
+    carryOver,
+    withoutCarryOver,
+    replacement: {
+      ...content.hostCheck,
+      digest: "b".repeat(64),
+      carryOverDiff: { changedPaths: ["outside.txt"] },
+      checks: [{ ...check, carryOver: { ...carryOver, since } }],
+    },
+  };
+}
+
+test("carry-over closes the new gate atomically and chains directly to the human answer", () => {
+  const { id, taskId, source, replacement } = approveCarryOverSource();
+  store.lapseHostCheck(id, "approval-inputs-changed", replacement);
+  const [first] = store.activeHostCheckGates();
+  assert.equal(first?.status, "approved");
+  assert.notEqual(first.id, id);
+  assert.equal(store.hasApprovedHostCheck(), true);
+  assert.deepEqual(
+    store.hostCheckCarryOverSource(taskId, first.content.base),
+    source,
+  );
+
+  const [check] = replacement.checks;
+  const wrongSource = {
+    ...check!.carryOver,
+    since: { ...check!.carryOver.since, proposalId: first.id },
+  };
+  store.lapseHostCheck(first.id, "approval-inputs-changed", {
+    ...replacement,
+    checks: [{ ...check!, carryOver: wrongSource }],
+  });
+  const [pending] = store.activeHostCheckGates();
+  assert.equal(pending?.status, "pending");
+  store.lapseHostCheck(pending.id, "approval-inputs-changed", replacement);
+  const [second] = store.activeHostCheckGates();
+  assert.equal(second?.status, "approved");
+
+  const db = new Database(filename);
+  try {
+    assert.deepEqual(
+      db
+        .query("SELECT proposal_id FROM approvals WHERE gate = 'host-check'")
+        .all(),
+      [{ proposal_id: id }],
+    );
+    assert.deepEqual(
+      db
+        .query(
+          `
+      SELECT source_proposal_id, source_approval_id, host_check_digest
+      FROM host_check_carry_overs WHERE proposal_id = ?
+    `,
+        )
+        .get(second.id),
+      {
+        source_proposal_id: id,
+        source_approval_id: source.approvalId,
+        host_check_digest: replacement.digest,
+      },
+    );
+    assert.partialDeepStrictEqual(
+      store
+        .listEvents({ subjectId: taskId, limit: 40 })
+        .find(({ kind }) => kind === "host-check.carried-over"),
+      {
+        data: {
+          proposalId: second.id,
+          sourceProposalId: id,
+          sourceApprovalId: source.approvalId,
+          approvedAt: source.approvedAt,
+          approver: hostCheckApprover,
+          digest: replacement.digest,
+          changedPaths: ["outside.txt"],
+          checks: [
+            {
+              name: check!.name,
+              pathsDigest: check!.carryOver.pathsDigest,
+              executableSha256: check!.carryOver.executableSha256,
+              declarationDigest: check!.declarationDigest,
+            },
+          ],
+        },
+      },
+    );
+    assert.deepEqual(store.getProposalDetails(second.id)?.carriedOver, {
+      sourceProposalId: source.proposalId,
+      sourceApprovalId: source.approvalId,
+      approvedAt: source.approvedAt,
+      approver: source.approver,
+    });
+    store.beginHostCheck(second.id, 0, null);
+    assert.partialDeepStrictEqual(
+      store
+        .listEvents({ subjectId: taskId, limit: 40 })
+        .find(({ kind }) => kind === "host-check.started"),
+      {
+        data: {
+          approvalId: source.approvalId,
+          approver: hostCheckApprover,
+          carriedOverFrom: id,
+        },
+      },
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test("carry-over requires all check inputs and deltas to match", () => {
+  const { id, replacement, carryOver, since, withoutCarryOver, content } =
+    approveCarryOverSource();
+  const [check] = replacement.checks;
+  let pendingId = id;
+  for (const checks of [
+    [withoutCarryOver],
+    [check!, { ...withoutCarryOver, name: "non-opted-in" }],
+    [{ ...check!, carryOver }],
+    [{ ...check!, name: "new-check" }],
+    [
+      {
+        ...check!,
+        carryOver: { ...check!.carryOver, pathsDigest: "0".repeat(64) },
+      },
+    ],
+    [{ ...check!, declarationDigest: "0".repeat(64) }],
+    [
+      {
+        ...check!,
+        carryOver: { ...check!.carryOver, executableSha256: "0".repeat(64) },
+      },
+    ],
+    ...[
+      { environmentArchiveDigest: "0".repeat(64) },
+      { protectedPathsDigest: "0".repeat(64) },
+      { executablePath: "/another/check" },
+    ].map((changed) => [
+      { ...check!, carryOver: { ...carryOver, since, ...changed } },
+    ]),
+    [{ ...check!, keychainServices: [...check!.keychainServices].reverse() }],
+    ...[
+      { changedPaths: ["outside-integration.ts"] },
+      { truncated: true as const },
+      { declarationChanged: true },
+      { executableChanged: true },
+      { keychainChanged: true },
+    ].map((delta) => [
+      { ...check!, carryOver: { ...carryOver, since: { ...since, ...delta } } },
+    ]),
+  ]) {
+    store.lapseHostCheck(pendingId, "approval-inputs-changed", {
+      ...replacement,
+      checks,
+    });
+    const [pending] = store.activeHostCheckGates();
+    assert.equal(pending?.status, "pending", JSON.stringify(checks));
+    assert.notEqual(pending.id, pendingId);
+    pendingId = pending.id;
+  }
+  for (const invalid of [
+    { ...carryOver, extra: true },
+    { ...carryOver, executablePath: "relative/command" },
+    { ...carryOver, environmentArchiveDigest: "not-a-digest" },
+    { ...carryOver, protectedPathsDigest: null },
+    { ...carryOver, since: { ...since, environmentChanged: null } },
+    { ...carryOver, since: { ...since, protectedPathsChanged: 1 } },
+    { ...carryOver, pathsDigest: "G".repeat(64) },
+    { ...carryOver, since: { ...since, changedPaths: ["z", "a"] } },
+    { ...carryOver, since: { ...since, changedPaths: ["a", "a"] } },
+    { ...carryOver, since: { ...since, changedPaths: ["../escape"] } },
+    { ...carryOver, since: { ...since, executableChanged: 0 } },
+    { ...carryOver, since: { ...since, truncated: false } },
+    {
+      ...carryOver,
+      since: {
+        ...since,
+        changedPaths: Array.from({ length: 257 }, (_, i) => String(i)),
+      },
+    },
+  ])
+    assert.throws(
+      () =>
+        validateHostCheckContent({
+          ...content,
+          hostCheck: {
+            ...replacement,
+            checks: [{ ...check!, carryOver: invalid }],
+          },
+        }),
+      ContractError,
+    );
+});
+
+test("carry-over requires the same checks in the approved order", () => {
+  const goal = goalId();
+  const taskId = carryOverTask(goal);
+  const { id, content } = carryOverGate(taskId, goal);
+  const check = content.hostCheck.checks[0]!;
+  const checks = [check, { ...check, name: "second" }];
+  store.lapseHostCheck(id, "approval-inputs-changed", {
+    ...content.hostCheck,
+    checks,
+  });
+  const [source] = store.activeHostCheckGates();
+  assert.ok(source);
+  const original = source.id;
+  store.decide(original, {
+    digest: source.digest,
+    approvalDigest: content.hostCheck.digest,
+    decision: "approve",
+    acknowledgeExposure: true,
+    answerer: hostCheckApprover,
+  });
+  const comparable = checks.map((check) => ({
+    ...check,
+    carryOver: {
+      ...check.carryOver!,
+      since: {
+        proposalId: original,
+        changedPaths: [],
+        declarationChanged: false,
+        executableChanged: false,
+        keychainChanged: false,
+        environmentChanged: false,
+        protectedPathsChanged: false,
+      },
+    },
+  }));
+  let pendingId = original;
+  for (const changed of [comparable.slice(0, 1), [...comparable].reverse()]) {
+    store.lapseHostCheck(pendingId, "approval-inputs-changed", {
+      ...content.hostCheck,
+      carryOverDiff: { changedPaths: [] },
+      checks: changed,
+    });
+    const [pending] = store.activeHostCheckGates();
+    assert.equal(pending?.status, "pending");
+    pendingId = pending.id;
+  }
+});
+
+for (const { input, flag } of [
+  { input: "archive", flag: "environmentChanged" },
+  { input: "protected paths", flag: "protectedPathsChanged" },
+  { input: "executable real path", flag: "executableChanged" },
+] as const) {
+  test(`changing only the ${input} leaves the host-check gate pending`, async () => {
+    const argv0 = join(folder, "command");
+    const executables = [join(folder, "before"), join(folder, "after")];
+    for (const path of executables)
+      writeFileSync(path, "identical executable contents", { mode: 0o700 });
+    symlinkSync(executables[0]!, argv0);
+    const declaration: HostCheckDeclaration = {
+      argv: [argv0],
+      name: "fixture",
+      timeoutMs: 1000,
+      vmCount: 0,
+      approvalCarryOver: true,
+    };
+    const required = [{ declaration, matched: [] }];
+    const pin = { base: "a".repeat(40), candidate: "b".repeat(40) };
+    const git = {
+      async commitTreeEntries() {
+        return [];
+      },
+      async commitTreeChanges() {
+        return [];
+      },
+    };
+    const first = await hostCheckApproval(pin, required, [], null, {
+      git,
+      source: () => undefined,
+    });
+    const { id, source } = approveCarryOverSource(first);
+    if (input === "executable real path") {
+      unlinkSync(argv0);
+      symlinkSync(executables[1]!, argv0);
+    }
+    const replacement = await hostCheckApproval(
+      pin,
+      required,
+      input === "protected paths" ? task.paths : [],
+      input === "archive" ? "9".repeat(64) : null,
+      { git, source: () => source },
+    );
+    assert.notEqual(first.digest, replacement.digest);
+    const initial = first.checks[0]?.carryOver;
+    const current = replacement.checks[0]?.carryOver;
+    assert.ok(initial && current);
+    assert.equal(initial.executableSha256, current.executableSha256);
+    assert.deepEqual(current.since, {
+      proposalId: id,
+      changedPaths: [],
+      declarationChanged: false,
+      executableChanged: false,
+      environmentChanged: false,
+      keychainChanged: false,
+      protectedPathsChanged: false,
+      [flag]: true,
+    });
+    store.lapseHostCheck(id, "approval-inputs-changed", replacement);
+    const [pending] = store.activeHostCheckGates();
+    assert.equal(pending?.status, "pending");
+    assert.deepEqual(pending.content.hostCheck.checks[0]?.carryOver, current);
+  });
+}
+
+test("older source evidence requires a new human host-check approval", () => {
+  const taskId = carryOverTask(goalId());
+  const taskRow = store.getTask(taskId)!;
+  const { id, content } = carryOverGate(taskId, taskRow.goalId);
+  const check = content.hostCheck.checks[0]!;
+  const { pathsDigest, executableSha256 } = check.carryOver!;
+  store.lapseHostCheck(id, "approval-inputs-changed", {
+    ...content.hostCheck,
+    checks: [{ ...check, carryOver: { pathsDigest, executableSha256 } }],
+  });
+  const [legacy] = store.activeHostCheckGates();
+  assert.ok(legacy);
+  store.decide(legacy.id, {
+    digest: legacy.digest,
+    approvalDigest: legacy.content.hostCheck.digest,
+    decision: "approve",
+    acknowledgeExposure: true,
+    answerer: hostCheckApprover,
+  });
+  store.lapseHostCheck(legacy.id, "approval-inputs-changed", {
+    ...content.hostCheck,
+    carryOverDiff: { changedPaths: [] },
+    checks: [
+      {
+        ...check,
+        carryOver: {
+          ...check.carryOver!,
+          since: {
+            proposalId: legacy.id,
+            changedPaths: [],
+            declarationChanged: false,
+            executableChanged: false,
+            keychainChanged: false,
+            environmentChanged: false,
+            protectedPathsChanged: false,
+          },
+        },
+      },
+    ],
+  });
+  assert.equal(store.activeHostCheckGates()[0]?.status, "pending");
+});
+
+test("carry-over excludes other tasks, bases and earlier Task retries", () => {
+  const { id, goal, taskId, content, replacement } = approveCarryOverSource();
+  const otherTask = carryOverGate(
+    carryOverTask(goal),
+    goal,
+    content.base,
+    replacement,
+  );
+  assert.equal(store.getProposal(otherTask.id)?.status, "pending");
+  assert.equal(
+    store.hostCheckCarryOverSource(otherTask.content.taskId, content.base),
+    undefined,
+  );
+  const otherBase = "0".repeat(40);
+  assert.equal(store.hostCheckCarryOverSource(taskId, otherBase), undefined);
+  store.lapseHostCheck(id, "approval-inputs-changed");
+  const differentBase = carryOverGate(taskId, goal, otherBase, replacement);
+  assert.equal(store.getProposal(differentBase.id)?.status, "pending");
+
+  store.lapseHostCheck(differentBase.id, "approval-inputs-changed");
+  assert.equal(store.getTask(taskId)?.retries, 2);
+  assert.equal(store.hostCheckCarryOverSource(taskId, content.base), undefined);
+  const newAttempt = carryOverGate(taskId, goal, content.base, replacement);
+  assert.equal(store.getProposal(newAttempt.id)?.status, "pending");
+});
+
+test("carry-over excludes sources with unsafe runs, even after clear", () => {
+  const { id, taskId, content, replacement } = approveCarryOverSource();
+  store.beginHostCheck(id, 0, null);
+  const db = new Database(filename);
+  try {
+    let currentId = id;
+    for (const status of ["tampered", "host-fault", "interrupted", "cleared"]) {
+      db.query(
+        "UPDATE host_check_runs SET status = ? WHERE proposal_id = ? RETURNING proposal_id",
+      ).get(status, id);
+      assert.equal(
+        store.hostCheckCarryOverSource(taskId, content.base),
+        undefined,
+        status,
+      );
+      store.lapseHostCheck(currentId, "approval-inputs-changed", replacement);
+      const [pending] = store.activeHostCheckGates();
+      assert.equal(pending?.status, "pending");
+      currentId = pending.id;
+    }
+  } finally {
+    db.close();
+  }
+});
+
+test("a carried-over host check rechecks its original approval before a run", () => {
+  const { id, replacement, taskId } = approveCarryOverSource();
+  store.lapseHostCheck(id, "approval-inputs-changed", replacement);
+  const [carried] = store.activeHostCheckGates();
+  assert.equal(carried?.status, "approved");
+  const db = new Database(filename);
+  try {
+    db.query(
+      `
+        INSERT INTO events
+        (id, at, kind, subject_kind, subject_id, data)
+        VALUES ('fixture-retry', 'fixture-time', 'task.retried', 'task', ?, '{}')
+        RETURNING id
+      `,
+    ).get(taskId);
+    assert.throws(() => store.beginHostCheck(carried.id, 0, null), {
+      code: "invalid-transition",
+    });
+    assert.equal(store.hostCheckJob(), null);
+  } finally {
+    db.close();
+  }
+});
+
+test("sources of unsafe carried-over runs cannot authorize another gate", () => {
+  const { id, replacement, taskId, content } = approveCarryOverSource();
+  store.lapseHostCheck(id, "approval-inputs-changed", replacement);
+  const [carried] = store.activeHostCheckGates();
+  assert.equal(carried?.status, "approved");
+  store.beginHostCheck(carried.id, 0, null);
+  const db = new Database(filename);
+  try {
+    for (const status of ["tampered", "host-fault", "interrupted", "cleared"]) {
+      db.query(
+        "UPDATE host_check_runs SET status = ? WHERE proposal_id = ? RETURNING proposal_id",
+      ).get(status, carried.id);
+      assert.equal(
+        store.hostCheckCarryOverSource(taskId, content.base),
+        undefined,
+        status,
+      );
+    }
+    store.lapseHostCheck(carried.id, "approval-inputs-changed", replacement);
+    assert.equal(store.activeHostCheckGates()[0]?.status, "pending");
+  } finally {
+    db.close();
+  }
+});
+
+test("Task detail skips malformed carry-over events and preserves valid rows", async () => {
+  const { id, replacement, taskId } = approveCarryOverSource();
+  const changedPaths = Array.from(
+    { length: 256 },
+    (_, index) => `outside/${String(index).padStart(3, "0")}-${"a".repeat(20)}`,
+  );
+  store.lapseHostCheck(id, "approval-inputs-changed", {
+    ...replacement,
+    carryOverDiff: { changedPaths, truncated: true },
+  });
+  const expected = store.hostCheckCarryOverEvents(taskId);
+  assert.equal(expected.length, 1);
+  assert.deepEqual(expected[0]?.changedPaths, changedPaths);
+  assert.equal(expected[0]?.truncated, true);
+  const db = new Database(filename);
+  try {
+    const valid = store
+      .listEvents({ subjectId: taskId, limit: 20 })
+      .find(({ kind }) => kind === "host-check.carried-over")?.data;
+    assert.ok(valid);
+    const inserted = db.query(`
+      INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
+      SELECT ?, at, kind, subject_kind, subject_id, ?
+      FROM events WHERE kind = 'host-check.carried-over' AND subject_id = ?
+      ORDER BY rowid LIMIT 1 RETURNING id
+    `);
+    for (const [index, data] of [
+      null,
+      [],
+      { ...valid, approver: { kind: "agent" } },
+      { ...valid, changedPaths: ["../escape"] },
+      { ...valid, checks: [null] },
+    ].entries()) {
+      inserted.get(`malformed-${index}`, JSON.stringify(data), taskId);
+    }
+    const detail = await readOperatorTask(store, folder, taskId);
+    assert.deepEqual(detail?.hostCheckCarryOvers, expected);
+    const longPaths = Array.from(
+      { length: 256 },
+      (_, i) => `outside/${String(i).padStart(3, "0")}/${"z".repeat(3000)}`,
+    );
+    inserted.get(
+      "large-valid-event",
+      JSON.stringify({
+        ...valid,
+        changedPaths: longPaths,
+        truncated: undefined,
+      }),
+      taskId,
+    );
+    assert.deepEqual(
+      store.hostCheckCarryOverEvents(taskId)[0]?.changedPaths,
+      longPaths,
+    );
+    const bounded = await readOperatorTask(store, folder, taskId);
+    const preview = bounded?.hostCheckCarryOvers?.[0];
+    assert.ok(preview?.truncated);
+    assert.ok(preview.changedPaths.length > 0);
+    assert.ok(preview.changedPaths.length < longPaths.length);
+    assert.deepEqual(
+      preview.changedPaths,
+      longPaths.slice(0, preview.changedPaths.length),
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test("clearing a carried-over host fault requires a human answer after a refresh", () => {
+  const { id, replacement, taskId, content } = approveCarryOverSource();
+  store.lapseHostCheck(id, "approval-inputs-changed", replacement);
+  const [carried] = store.activeHostCheckGates();
+  assert.equal(carried?.status, "approved");
+  store.beginHostCheck(carried.id, 0, null);
+  store.recordHostCheck(
+    carried.id,
+    {
+      exitStatus: null,
+      timedOut: false,
+      durationMs: 0,
+      stdoutDigest: "0".repeat(64),
+      stderrDigest: "0".repeat(64),
+      failure: "setup",
+      tail: "",
+    },
+    false,
+  );
+  store.clearInterruptedHostCheck(carried.id, "operator-ui");
+  const [pending] = store.activeHostCheckGates();
+  assert.equal(pending?.status, "pending");
+  assert.deepEqual(
+    pending.content.hostCheck.checks[0]?.carryOver,
+    content.hostCheck.checks[0]?.carryOver,
+  );
+  assert.equal(pending.content.hostCheck.carryOverDiff, undefined);
+  assert.deepEqual(validateHostCheckContent(pending.content), pending.content);
+  assert.equal(pending.digest, contentDigest(pending.content));
+  assert.equal(store.hostCheckCarryOverSource(taskId, content.base), undefined);
+  store.lapseHostCheck(pending.id, "approval-inputs-changed", replacement);
+  assert.equal(store.activeHostCheckGates()[0]?.status, "pending");
+});
+
+test("tamper evidence includes a lapsed source approval and its carry-over record", () => {
+  const { id, replacement, taskId, source } = approveCarryOverSource();
+  const other = approveCarryOverSource();
+  store.lapseHostCheck(other.id, "approval-inputs-changed", other.replacement);
+  const [otherCarried] = store
+    .activeHostCheckGates()
+    .filter(({ content }) => content.taskId === other.taskId);
+  assert.equal(otherCarried?.status, "approved");
+  store.lapseHostCheck(otherCarried.id, "approval-inputs-changed");
+  assert.ok(store.claimTask(other.taskId));
+  store.failTask(other.taskId, "test-failed");
+  store.lapseHostCheck(id, "approval-inputs-changed", replacement);
+  const [carried] = store.activeHostCheckGates();
+  assert.equal(carried?.status, "approved");
+  const db = new Database(filename);
+  try {
+    store.beginHostCheck(carried.id, 0, null);
+    const snapshot = () => store.hostCheckTamperDigest(carried.id, taskId);
+    const before = snapshot();
+    store.retryTask(other.taskId, 1);
+    assert.equal(store.getTask(other.taskId)?.retries, 2);
+    assert.equal(snapshot(), before);
+    db.query(
+      "UPDATE proposals SET created_at = ? WHERE id = ? RETURNING id",
+    ).get("fixture-time", other.id);
+    db.query("UPDATE approvals SET at = ? WHERE id = ? RETURNING id").get(
+      "fixture-time",
+      other.source.approvalId,
+    );
+    db.query(
+      "UPDATE host_check_carry_overs SET at = ? WHERE proposal_id = ? RETURNING proposal_id",
+    ).get("fixture-time", otherCarried.id);
+    assert.equal(snapshot(), before);
+    db.query("UPDATE approvals SET at = ? WHERE id = ? RETURNING id").get(
+      "fixture-time",
+      source.approvalId,
+    );
+    assert.notEqual(snapshot(), before);
+    db.query("UPDATE approvals SET at = ? WHERE id = ? RETURNING id").get(
+      source.approvedAt,
+      source.approvalId,
+    );
+    assert.equal(snapshot(), before);
+    db.query(
+      "UPDATE host_check_carry_overs SET at = ? WHERE proposal_id = ? RETURNING proposal_id",
+    ).get("fixture-time", carried.id);
+    assert.notEqual(snapshot(), before);
+  } finally {
+    db.close();
+  }
+});
+
+for (const failure of ["audit event", "carry-over row"]) {
+  test(`carry-over rolls back when the ${failure} cannot be inserted`, () => {
+    const { id, replacement, withoutCarryOver } = approveCarryOverSource();
+    store.lapseHostCheck(id, "approval-inputs-changed", {
+      ...replacement,
+      checks: [withoutCarryOver],
+    });
+    const [pending] = store.activeHostCheckGates();
+    assert.equal(pending?.status, "pending");
+    const db = new Database(filename);
+    try {
+      db.exec(
+        failure === "audit event"
+          ? `CREATE TRIGGER fail_carry_audit BEFORE INSERT ON events
+        WHEN NEW.kind = 'host-check.carried-over' BEGIN SELECT RAISE(ABORT, 'fixture'); END;`
+          : `CREATE TRIGGER fail_carry_row BEFORE INSERT ON host_check_carry_overs
+        BEGIN SELECT RAISE(ABORT, 'fixture'); END;`,
+      );
+      assert.throws(
+        () =>
+          store.lapseHostCheck(
+            pending.id,
+            "approval-inputs-changed",
+            replacement,
+          ),
+        { code: "write-failed" },
+      );
+      assert.equal(store.getProposal(pending.id)?.status, "pending");
+      assert.equal(store.hasApprovedHostCheck(), false);
+      assert.deepEqual(
+        db.query("SELECT * FROM host_check_carry_overs").all(),
+        [],
+      );
+      assert.deepEqual(
+        db
+          .query("SELECT * FROM events WHERE kind = 'host-check.carried-over'")
+          .all(),
+        [],
+      );
+      assert.deepEqual(
+        db
+          .query("SELECT proposal_id FROM approvals WHERE gate='host-check'")
+          .all(),
+        [{ proposal_id: id }],
+      );
+    } finally {
+      db.close();
+    }
+  });
+}
 
 test("rejects fabricated, non-Reviewer, non-approval, queued and finished executions", () => {
   store.setProjectDefaults({ "goal-registration": "agent" }, operator);

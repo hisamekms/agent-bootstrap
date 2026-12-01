@@ -3,8 +3,8 @@ import {
   hashHostCheckFile,
   type HostCheckRunner,
 } from "./host-check-run.ts";
+import { hostCheckApproval } from "./host-check-carry-over.ts";
 import {
-  hostCheckApproval,
   hostCheckRequirement,
   readHostCheckPin,
   validateHostCheckHome,
@@ -178,6 +178,7 @@ export interface TaskFlow {
   diffSize?(candidate: PinnedCandidate): Promise<DiffSize>;
   hostChecks?: {
     declarations: readonly HostCheckDeclaration[];
+    git?: Pick<LocalGitIntegration, "commitTreeEntries" | "commitTreeChanges">;
     protectedPaths(pin: PinnedCandidate): Promise<readonly string[]>;
     archiveDigest(pin: PinnedCandidate): Promise<string | null>;
   };
@@ -936,6 +937,7 @@ export function createTaskExecutor(options: {
       ...(declarations.length > 0 && {
         hostChecks: {
           declarations,
+          git,
           protectedPaths: (pin: PinnedCandidate) =>
             integration.protectedPaths(pin),
           archiveDigest: (pin) => archiveDigest(pin, verification),
@@ -1102,6 +1104,7 @@ export function createTaskExecutor(options: {
                 required,
                 protectedPaths,
                 archive,
+                carryOverContext(store, task.id, content.base, git),
               );
               await scan?.(JSON.stringify({ ...content, hostCheck: approval }));
               return { reason: "approval-inputs-changed", approval } as const;
@@ -1705,6 +1708,7 @@ export async function runTask(
                 required,
                 await host.protectedPaths(pin),
                 archive,
+                carryOverContext(store, task.id, pin.base, host.git),
               ),
             };
             await scan?.(JSON.stringify(content));
@@ -1758,6 +1762,16 @@ export function taskJournal(
     retries === 0 ? root : join(root, `retry-${retries}`),
     taskId,
   );
+}
+
+function carryOverContext(
+  store: OrchestratorStore,
+  taskId: string,
+  base: string,
+  git?: Pick<LocalGitIntegration, "commitTreeEntries" | "commitTreeChanges">,
+) {
+  if (git)
+    return { git, source: () => store.hostCheckCarryOverSource(taskId, base) };
 }
 
 export async function integrateApprovedProposal(
@@ -1882,6 +1896,7 @@ export async function integrateApprovedProposal(
                 required,
                 protectedPaths,
                 archive,
+                carryOverContext(store, task.id, content.base, git),
               ).catch(() => undefined)
             : undefined;
         if (replacement)

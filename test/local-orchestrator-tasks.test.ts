@@ -4282,6 +4282,7 @@ function stage3Fixture(
   hostCheckRun?: Parameters<typeof createTaskExecutor>[0]["hostCheckRun"],
   firstCandidateText?: string,
   instructionPath?: string,
+  stableTrigger = false,
 ) {
   const { root, store } = state;
   const f = goalBaseFixture(
@@ -4322,6 +4323,8 @@ function stage3Fixture(
           (attempt === 1 ? firstCandidateText : undefined) ??
             `Candidate ${attempt}\n`,
         );
+        if (stableTrigger)
+          writeFileSync(join(scratch, "docs/trigger.md"), "Stable input\n");
         const paths = ["docs"];
         if (instructionPath) {
           writeFileSync(
@@ -5350,6 +5353,8 @@ function hostCheckFixture(
     protectedPaths?: () => readonly string[];
     hostCheckRun?: Parameters<typeof createTaskExecutor>[0]["hostCheckRun"];
     firstCandidateText?: string;
+    approvalCarryOver?: true;
+    stableTrigger?: boolean;
   } = {},
 ) {
   const command = join(state.root, "fake-host-check");
@@ -5363,6 +5368,9 @@ function hostCheckFixture(
       vmCount: 0,
       timeoutMs: 1000,
       triggers,
+      ...(options.approvalCarryOver && {
+        approvalCarryOver: options.approvalCarryOver,
+      }),
     },
   ];
   const flow = stage3Fixture(
@@ -5380,6 +5388,8 @@ function hostCheckFixture(
     false,
     options.hostCheckRun,
     options.firstCandidateText,
+    undefined,
+    options.stableTrigger,
   );
   return {
     ...flow,
@@ -5424,6 +5434,116 @@ const checkPassed = {
   stderrDigest: hostCheckHash(""),
   tail: "",
 };
+
+for (const touchesTrigger of [false, true]) {
+  test(
+    `host-check revision ${touchesTrigger ? "shows the changed trigger path" : "carries approval across unrelated changes"}`,
+    gitTestOptions,
+    async () => {
+      using state = orchestratorFixture("lo-host-carry-over-");
+      const { store } = state;
+      let runs = 0;
+      const f = hostCheckFixture(
+        state,
+        touchesTrigger ? ["docs/a.md"] : ["docs/trigger.md"],
+        {
+          approvalCarryOver: true,
+          stableTrigger: true,
+          hostCheckRun: {
+            configFiles: [],
+            runner: {
+              async run() {
+                return { ...checkPassed, exitStatus: ++runs === 1 ? 1 : 0 };
+              },
+            },
+          },
+        },
+      );
+      const first = await f.gate();
+      assert.ok(first.content.hostCheck.checks[0]?.carryOver);
+      authorizeHostRun(store, first, true);
+      await f.work.drain();
+      const [second] = store.activeHostCheckGates();
+      assert.ok(second);
+      assert.notEqual(second.content.candidate, first.content.candidate);
+      assert.equal(second.content.base, first.content.base);
+      assert.equal(store.getTask(f.taskId)?.retries, 0);
+      const delta = second.content.hostCheck.checks[0]?.carryOver?.since;
+      assert.deepEqual(delta, {
+        proposalId: first.id,
+        changedPaths: touchesTrigger ? ["docs/a.md"] : [],
+        declarationChanged: false,
+        executableChanged: false,
+        keychainChanged: false,
+        environmentChanged: false,
+        protectedPathsChanged: false,
+      });
+      assert.deepEqual(second.content.hostCheck.carryOverDiff, {
+        changedPaths: ["docs/a.md"],
+      });
+      if (touchesTrigger) {
+        assert.equal(second.status, "pending");
+        const detail = await operatorProposal(store, f.directory, second.id);
+        assert.ok(detail?.kind === "host-check");
+        assert.deepEqual(detail.checks[0]?.carryOver?.since, delta);
+        await f.work.drain();
+        assert.equal(runs, 1);
+      } else {
+        assert.equal(second.status, "approved");
+        await f.work.drain();
+        assert.equal(runs, 2);
+        const detail = await readOperatorTask(store, f.directory, f.taskId);
+        assert.partialDeepStrictEqual(detail, {
+          hostCheckCarryOvers: [
+            {
+              proposalId: second.id,
+              sourceProposalId: first.id,
+              approver: panelAnswerer,
+              changedPaths: ["docs/a.md"],
+            },
+          ],
+        });
+        const gateDetail = await operatorProposal(
+          store,
+          f.directory,
+          second.id,
+        );
+        assert.ok(gateDetail?.kind === "host-check");
+        const [event] = detail?.hostCheckCarryOvers ?? [];
+        assert.ok(event);
+        assert.deepEqual(gateDetail.carriedOver, {
+          sourceProposalId: first.id,
+          sourceApprovalId: event.sourceApprovalId,
+          approvedAt: event.approvedAt,
+          approver: panelAnswerer,
+        });
+        const events = store.listEvents({ subjectId: f.taskId, limit: 100 });
+        assert.equal(
+          events.filter(({ kind }) => kind === "host-check.answered").length,
+          1,
+        );
+        assert.partialDeepStrictEqual(
+          events.find(({ kind }) => kind === "host-check.started"),
+          {
+            data: {
+              proposalId: second.id,
+              approver: panelAnswerer,
+              carriedOverFrom: first.id,
+            },
+          },
+        );
+        assert.equal(store.pendingIntegrations()[0]?.status, "pending");
+        assert.equal(
+          store.combinedHostCheckProtectedPaths(
+            store.pendingIntegrations()[0]!.id,
+          ),
+          undefined,
+        );
+        assert.equal(f.head(), f.base);
+      }
+    },
+  );
+}
 
 test(
   "approved host checks run in order in the actor slot and combine with integration",

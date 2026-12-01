@@ -947,12 +947,54 @@ function replacementContent(
   );
 }
 
+const carryOverProvenanceKeys = [
+  "sourceProposalId",
+  "sourceApprovalId",
+  "approvedAt",
+  "approver",
+];
+
+function validCarryOverProvenance(value: Record<string, unknown>) {
+  return (
+    taskId(value.sourceProposalId) &&
+    taskId(value.sourceApprovalId) &&
+    typeof value.approvedAt === "string" &&
+    token(value.approvedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/) &&
+    Number.isFinite(Date.parse(value.approvedAt)) &&
+    record(value.approver) &&
+    keys(value.approver, ["kind", "channel"]) &&
+    value.approver.kind === "human" &&
+    value.approver.channel === "operator-ui"
+  );
+}
+
+function validHostCheckCarryOverEvents(events: unknown) {
+  return (
+    Array.isArray(events) &&
+    events.every(
+      (event: unknown) =>
+        record(event) &&
+        keys(event, [
+          "proposalId",
+          ...carryOverProvenanceKeys,
+          "changedPaths",
+          "truncated",
+        ]) &&
+        taskId(event.proposalId) &&
+        validCarryOverProvenance(event) &&
+        validCarryOverPaths(event),
+    )
+  );
+}
+
 export function validTaskChanges(method: keyof Methods, value: unknown) {
   switch (method) {
     case "task.get":
       return (
         record(value) &&
         validTaskRetirement(value) &&
+        (!Object.hasOwn(value, "hostCheckCarryOvers") ||
+          validHostCheckCarryOverEvents(value.hostCheckCarryOvers)) &&
         taskChangeFlags(
           value,
           value.status === "failed" || value.status === "registered",
@@ -1352,6 +1394,83 @@ function validVerificationSteps(value: Record<string, unknown>) {
   );
 }
 
+function validCarryOverPaths(value: Record<string, unknown>) {
+  return (
+    textList(
+      value.changedPaths,
+      256,
+      0,
+      (path): path is string =>
+        taskScopePath(path) &&
+        !path.includes("\\") &&
+        !/^[a-z]:/i.test(path) &&
+        path
+          .replace(/\/$/, "")
+          .split("/")
+          .every(
+            (segment) => segment !== "" && segment !== "." && segment !== "..",
+          ),
+    ) &&
+    value.changedPaths.every(
+      (path, index, paths) => index === 0 || paths[index - 1]! < path,
+    ) &&
+    (!Object.hasOwn(value, "truncated") || value.truncated === true)
+  );
+}
+
+function isHostCheckCarryOver(value: unknown) {
+  if (
+    !record(value) ||
+    !keys(value, [
+      "pathsDigest",
+      "executableSha256",
+      "environmentArchiveDigest",
+      "protectedPathsDigest",
+      "executablePath",
+      "since",
+    ]) ||
+    !token(value.pathsDigest, digestPattern) ||
+    !token(value.executableSha256, digestPattern) ||
+    (Object.hasOwn(value, "environmentArchiveDigest") &&
+      value.environmentArchiveDigest !== null &&
+      !token(value.environmentArchiveDigest, digestPattern)) ||
+    (Object.hasOwn(value, "protectedPathsDigest") &&
+      !token(value.protectedPathsDigest, digestPattern)) ||
+    (Object.hasOwn(value, "executablePath") &&
+      !(
+        typeof value.executablePath === "string" &&
+        value.executablePath.startsWith("/") &&
+        value.executablePath.length <= 4096 &&
+        !value.executablePath.includes("\0")
+      ))
+  )
+    return false;
+  if (!Object.hasOwn(value, "since")) return true;
+  const since = value.since;
+  return (
+    record(since) &&
+    keys(since, [
+      "proposalId",
+      "changedPaths",
+      "declarationChanged",
+      "executableChanged",
+      "keychainChanged",
+      "environmentChanged",
+      "protectedPathsChanged",
+      "truncated",
+    ]) &&
+    taskId(since.proposalId) &&
+    validCarryOverPaths(since) &&
+    typeof since.declarationChanged === "boolean" &&
+    typeof since.executableChanged === "boolean" &&
+    typeof since.keychainChanged === "boolean" &&
+    (!Object.hasOwn(since, "environmentChanged") ||
+      typeof since.environmentChanged === "boolean") &&
+    (!Object.hasOwn(since, "protectedPathsChanged") ||
+      typeof since.protectedPathsChanged === "boolean")
+  );
+}
+
 function isHostCheckEvidence(value: Record<string, unknown>) {
   const { diff, checks } = value;
   return (
@@ -1364,6 +1483,7 @@ function isHostCheckEvidence(value: Record<string, unknown>) {
       "humanReviewPaths",
       "humanReviewPathsOmitted",
       "checks",
+      "carriedOver",
       "verificationSteps",
       "approvalDigest",
       "exposure",
@@ -1373,6 +1493,10 @@ function isHostCheckEvidence(value: Record<string, unknown>) {
       "maskedFields",
     ]) &&
     value.maskedFields === undefined &&
+    (!Object.hasOwn(value, "carriedOver") ||
+      (record(value.carriedOver) &&
+        keys(value.carriedOver, carryOverProvenanceKeys) &&
+        validCarryOverProvenance(value.carriedOver))) &&
     validVerificationSteps(value) &&
     (value.title === undefined || plainText(value.title)) &&
     value.gate === "host-check" &&
@@ -1421,7 +1545,10 @@ function isHostCheckEvidence(value: Record<string, unknown>) {
           "envNames",
           "keychainServices",
           "vmCount",
+          "carryOver",
         ]) &&
+        (!Object.hasOwn(check, "carryOver") ||
+          isHostCheckCarryOver(check.carryOver)) &&
         plainText(check.name) &&
         token(check.declarationDigest, digestPattern) &&
         textList(

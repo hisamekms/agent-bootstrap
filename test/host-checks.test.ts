@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { selectVerificationSteps } from "../src/local-orchestrator/verification-steps.ts";
 import {
+  chmodSync,
   cpSync,
   mkdirSync,
   mkdtempSync,
@@ -28,12 +29,17 @@ import { bunAdapter } from "../src/environments/bun.ts";
 import { LocalGitIntegration } from "../src/git-integration.ts";
 import { BUN_VERSION } from "../src/image-recipes.ts";
 import {
+  hostCheckApproval,
+  hostCheckPathsDigest,
+} from "../src/local-orchestrator/host-check-carry-over.ts";
+import {
   hostCheckDigest,
   matchHostCheck,
   parseHostChecks,
   recomputeHostCheckApprovalDigest,
   validateHostCheckHome,
 } from "../src/local-orchestrator/host-checks.ts";
+import { contentDigest } from "../src/local-orchestrator/model.ts";
 import { runBootstrap } from "../src/onboarding/cli.ts";
 import { doctor, systemHost } from "../src/onboarding/prerequisites.ts";
 import { configEnv, fixtureGit, initConfigRepo } from "./config-fixture.ts";
@@ -211,25 +217,225 @@ test("host check declarations validate triggers and VM fields", () => {
 test("only private target config can declare host checks and supplies the source", (t) => {
   const { env, repo, project, directory, local, user } = fixture(t);
   const denial = /hostChecks\. Allowed only in private local\.json\./;
-  user({ hostChecks: [] });
+  const optedIn = { ...basic, approvalCarryOver: true };
+  user({ hostChecks: [optedIn] });
   assert.throws(() => loadConfig(env, directory), denial);
   user({});
   mkdirSync(join(repo, ".agent-bootstrap"));
   writeFileSync(
     join(repo, ".agent-bootstrap/project.json"),
-    JSON.stringify({ version: 1, hostChecks: [] }),
+    JSON.stringify({ version: 1, hostChecks: [optedIn] }),
   );
   fixtureGit(repo, "add", ".agent-bootstrap/project.json");
   fixtureGit(repo, "commit", "-m", "Disallowed project declaration");
   assert.throws(() => readDeclaration(project), denial);
   assert.throws(
-    () => parseConfig({ version: 1, hostChecks: [] }, "approved"),
+    () => parseConfig({ version: 1, hostChecks: [optedIn] }, "approved"),
     denial,
   );
-  local([basic]);
+  local([optedIn]);
   const loaded = loadConfig(env, directory);
-  assert.deepEqual(loaded.config.hostChecks, [parse()]);
+  assert.deepEqual(loaded.config.hostChecks, [{ ...optedIn, vmCount: 0 }]);
   assert.equal(loaded.sources.hostChecks, "local");
+});
+
+test("approval carry-over accepts only booleans and preserves declaration digests by default", () => {
+  for (const approvalCarryOver of [undefined, null, 0, 1, "true", {}])
+    assert.throws(() => parse({ approvalCarryOver }), /\.approvalCarryOver/);
+  assert.deepEqual(parse({ approvalCarryOver: false }), parse());
+  const legacyDigest = hostCheckDigest(parse());
+  assert.equal(legacyDigest, contentDigest({ ...basic, vmCount: 0 }));
+  assert.equal(
+    hostCheckDigest(parse({ approvalCarryOver: false })),
+    legacyDigest,
+  );
+  assert.equal(parse({ approvalCarryOver: true }).approvalCarryOver, true);
+  assert.notEqual(
+    hostCheckDigest(parse({ approvalCarryOver: true })),
+    legacyDigest,
+  );
+});
+
+test("carry-over hashes the pinned tree's trigger, baseline and special-mode entries", async (t) => {
+  const { root, repo } = fixture(t);
+  const bare = join(root, "evidence.git");
+  mkdirSync(bare);
+  fixtureGit(bare, "init", "--bare", "--template=", "--object-format=sha1");
+  const integration = new LocalGitIntegration({
+    binary: "/usr/bin/git",
+    repository: bare,
+    stagingRoot: root,
+    branch: "main",
+  });
+  const digest = async (message: string, stage = true) => {
+    if (stage) fixtureGit(repo, "add", "-A");
+    fixtureGit(repo, "commit", "-m", message);
+    cpSync(join(repo, ".git/objects"), join(bare, "objects"), {
+      recursive: true,
+    });
+    const commit = fixtureGit(repo, "rev-parse", "HEAD");
+    const tree = await integration.commitTreeEntries(commit);
+    return [
+      hostCheckPathsDigest(["tracked/"], tree),
+      hostCheckPathsDigest(undefined, tree),
+    ] as const;
+  };
+
+  mkdirSync(join(repo, "tracked"));
+  for (const path of ["tracked/input", "package.json", "bun.lock", "outside"])
+    writeFileSync(join(repo, path), "initial");
+  const before = await digest("initial content");
+  writeFileSync(join(repo, "outside"), "unrelated regular content");
+  const unrelated = await digest("regular file");
+  assert.equal(unrelated[0], before[0]);
+  assert.notEqual(unrelated[1], before[1]);
+  let previous = unrelated[0];
+  for (const path of ["tracked/input", "package.json", "bun.lock"]) {
+    writeFileSync(join(repo, path), "changed");
+    const [current] = await digest(path);
+    assert.notEqual(current, previous, path);
+    previous = current;
+  }
+  symlinkSync("outside", join(repo, "link"));
+  const [linked] = await digest("add symlink");
+  assert.notEqual(linked, previous);
+  chmodSync(join(repo, "outside"), 0o755);
+  const [executable] = await digest("change mode");
+  assert.notEqual(executable, linked);
+  fixtureGit(
+    repo,
+    "update-index",
+    "--add",
+    "--cacheinfo",
+    `160000,${fixtureGit(repo, "rev-parse", "HEAD")},gitlink`,
+  );
+  const [gitlinked] = await digest("add gitlink", false);
+  assert.notEqual(gitlinked, executable);
+});
+
+test("carry-over evidence bounds the delta and omits it when Git comparison fails", async () => {
+  const declaration = parse({
+    argv: ["/bin/sh"],
+    triggers: ["tracked/"],
+    approvalCarryOver: true,
+  });
+  const pin = { base: "a".repeat(40), candidate: "b".repeat(40) };
+  const required = [{ declaration, matched: [] }];
+  const git = {
+    async commitTreeEntries() {
+      return [];
+    },
+    async commitTreeChanges() {
+      return [
+        { path: "elsewhere/run", oldMode: "100755", newMode: "100755" },
+        { path: "elsewhere/plain", oldMode: "100644", newMode: "100644" },
+        ...Array.from({ length: 256 }, (_, i) => ({
+          path: `tracked/${String(i).padStart(3, "0")}`,
+          oldMode: "100644",
+          newMode: "100644",
+        })).reverse(),
+      ];
+    },
+  };
+  const source = () => ({
+    proposalId: "old-gate",
+    candidate: "c".repeat(40),
+    checks: [],
+  });
+  const approval = await hostCheckApproval(pin, required, [], null, {
+    git,
+    source,
+  });
+  const delta = approval.checks[0]?.carryOver?.since;
+  assert.ok(delta);
+  assert.deepEqual(delta, {
+    proposalId: "old-gate",
+    changedPaths: [
+      "elsewhere/run",
+      ...Array.from(
+        { length: 255 },
+        (_, i) => `tracked/${String(i).padStart(3, "0")}`,
+      ),
+    ],
+    truncated: true,
+    declarationChanged: true,
+    executableChanged: true,
+    keychainChanged: true,
+    environmentChanged: true,
+    protectedPathsChanged: true,
+  });
+  assert.deepEqual(approval.carryOverDiff, {
+    changedPaths: [
+      "elsewhere/plain",
+      "elsewhere/run",
+      ...Array.from(
+        { length: 254 },
+        (_, i) => `tracked/${String(i).padStart(3, "0")}`,
+      ),
+    ],
+    truncated: true,
+  });
+
+  const unavailable = await hostCheckApproval(pin, required, [], null, {
+    source,
+    git: {
+      ...git,
+      async commitTreeChanges() {
+        throw new Error("fixture source object missing");
+      },
+    },
+  });
+  assert.equal(unavailable.checks[0]?.carryOver, undefined);
+  assert.equal(unavailable.digest, approval.digest);
+});
+
+test("carry-over omits unrepresentable paths without losing comparison evidence", async () => {
+  const declaration = parse({
+    argv: ["/bin/sh"],
+    triggers: ["tracked/"],
+    approvalCarryOver: true,
+  });
+  const pin = { base: "a".repeat(40), candidate: "b".repeat(40) };
+  const required = [{ declaration, matched: [] }];
+  const git = {
+    async commitTreeEntries() {
+      return [];
+    },
+    async commitTreeChanges() {
+      return ["tracked/valid", "tracked/invalid\nname", "unrelated"].map(
+        (path) => ({ path, oldMode: "100644", newMode: "100644" }),
+      );
+    },
+  };
+  const initial = await hostCheckApproval(pin, required, [], null, {
+    git,
+    source: () => undefined,
+  });
+  const updated = await hostCheckApproval(pin, required, [], null, {
+    git,
+    source: () => ({
+      proposalId: "old-gate",
+      candidate: "c".repeat(40),
+      checks: initial.checks,
+    }),
+  });
+  assert.deepEqual(updated.checks[0]?.carryOver, {
+    ...initial.checks[0]?.carryOver,
+    since: {
+      proposalId: "old-gate",
+      changedPaths: ["tracked/valid"],
+      truncated: true,
+      declarationChanged: false,
+      executableChanged: false,
+      keychainChanged: false,
+      environmentChanged: false,
+      protectedPathsChanged: false,
+    },
+  });
+  assert.deepEqual(updated.carryOverDiff, {
+    changedPaths: ["tracked/valid", "unrelated"],
+    truncated: true,
+  });
 });
 
 test("VM checks use a home distinct from the configured, overridden or default agent home", (t) => {
