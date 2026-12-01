@@ -254,6 +254,11 @@ test("delegation and Goal export methods are explicitly allowlisted on the bridg
     "policy.setRules",
     "settings.getProjectInstructions",
     "settings.setProjectInstructions",
+    "memory.search",
+    "memory.get",
+    "memory.put",
+    "memory.delete",
+    "memory.markSeen",
     "goal.setPolicy",
     "task.setIntegrationPolicy",
     "decision.history",
@@ -268,6 +273,7 @@ test("delegation and Goal export methods are explicitly allowlisted on the bridg
   ])
     assert.equal(operatorBridgeMethods.has(method), true);
   assert.equal(operatorBridgeMethods.has("policy.reset"), false);
+  assert.equal(operatorBridgeMethods.has("memory_get"), false);
   assert.equal(operatorBridgeMethods.has("draft_task"), false);
   assert.equal(operatorBridgeMethods.has("reconcile"), false);
 });

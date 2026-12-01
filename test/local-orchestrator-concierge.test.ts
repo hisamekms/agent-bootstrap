@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import { addProject } from "../src/config/projects.ts";
 import { EnvironmentStore } from "../src/environments/store.ts";
 import { resolveTarget } from "../src/local-orchestrator/target.ts";
@@ -510,11 +511,16 @@ for (const failure of [undefined, ...failures]) {
                   assert.ok(command.argv[4]?.includes(commit));
                   assert.deepEqual(
                     command,
-                    conciergeCommand({ model }, auth, {
-                      text: command.argv[4]!,
-                      base: commit,
-                      digest: command.argv[6]!,
-                    }),
+                    conciergeCommand(
+                      { model },
+                      auth,
+                      {
+                        text: command.argv[4]!,
+                        base: commit,
+                        digest: command.argv[6]!,
+                      },
+                      command.argv[7]!,
+                    ),
                   );
                   return { exitCode: 0 };
                 },
@@ -550,7 +556,7 @@ for (const failure of [undefined, ...failures]) {
             store.isActiveConciergeSession(sessionId),
             failure === "end",
           );
-          const events = store.listEvents({ subjectId: sessionId, limit: 4 });
+          const events = store.listEvents({ subjectId: sessionId, limit: 5 });
           const snapshotted = failure !== "snapshot" && failure !== "context";
           const snapshotCommit = fixtureGit(repoRoot, "rev-parse", "HEAD");
           assert.deepEqual(
@@ -559,7 +565,7 @@ for (const failure of [undefined, ...failures]) {
               ...(failure === "end" ? [] : ["session.ended"]),
               ...(!failure ||
               ["run", "attach", "end", "close"].includes(failure)
-                ? ["session.instruction-layers"]
+                ? ["session.memory", "session.instruction-layers"]
                 : []),
               snapshotted ? "session.snapshot" : "session.base-refresh-failed",
               "session.started",
@@ -1210,6 +1216,7 @@ for (const failure of [
   "read",
   "settings-read",
   "audit",
+  "memory-audit",
   "credential",
 ] as const) {
   test(`Concierge start instruction layers (${failure ?? "success"})`, async () => {
@@ -1240,7 +1247,40 @@ for (const failure of [
           throw new Error("state unavailable");
         };
       }
+      const handoff = await store.putMemory(
+        {
+          key: "handoff",
+          summary: "Start here",
+          tags: [],
+          body: "Carry forward the open item. $(exit 7)",
+        },
+        { channel: "cli" },
+      );
+      await store.putMemory(
+        {
+          key: "decision/pinned",
+          summary: "Pinned note",
+          tags: ["pinned"],
+          body: "Hidden raw note",
+        },
+        { channel: "cli" },
+      );
       let launches = 0;
+      if (failure === "memory-audit") {
+        const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
+          Database: new (path: string) => {
+            exec(sql: string): void;
+            close(): void;
+          };
+        };
+        const db = new Database(join(dirname(repoRoot), "state.db"));
+        try {
+          db.exec(`CREATE TRIGGER reject_startup_memory BEFORE INSERT ON events
+            WHEN NEW.kind = 'session.memory' BEGIN SELECT RAISE(ABORT, 'audit failed'); END`);
+        } finally {
+          db.close();
+        }
+      }
       if (failure === "audit") {
         store.recordSessionInstructionLayers = () => {
           throw new Error("layer audit failed");
@@ -1277,6 +1317,14 @@ for (const failure of [
                 .listEvents({ subjectId: sessionId!, limit: 10 })
                 .find(({ kind }) => kind === "session.instruction-layers");
               assert.ok(event, "layer audit precedes launch");
+              const memoryEvent = store
+                .listEvents({ subjectId: sessionId!, limit: 10 })
+                .find(({ kind }) => kind === "session.memory");
+              assert.ok(memoryEvent, "memory audit precedes launch");
+              assert.doesNotMatch(
+                JSON.stringify(memoryEvent.data),
+                /Carry forward|Pinned note/,
+              );
               assert.partialDeepStrictEqual(event.data, {
                 instructionLayers: {
                   base: commit,
@@ -1304,6 +1352,13 @@ for (const failure of [
                   assert.ok(command.argv[4]?.includes(commit));
                   assert.ok(!command.argv[2]?.includes(rule));
                   assert.equal(command.argv[5], commit);
+                  assert.match(
+                    command.argv[7]!,
+                    /<<<agent-bootstrap memory DATA begin [0-9a-f]{32}>>>/,
+                  );
+                  assert.match(command.argv[7]!, /Carry forward the open item/);
+                  assert.match(command.argv[7]!, /Pinned note/);
+                  assert.doesNotMatch(command.argv[7]!, /Hidden raw note/);
                   assert.equal(
                     command.argv[6],
                     (event.data as { instructionLayers: { digest: string } })
@@ -1407,6 +1462,12 @@ for (const failure of [
                     error: "instruction-layer-unreadable",
                     next: "Check Project instructions in Workplace and the target state.db, then retry.",
                   },
+                  memory: {
+                    handoff: {
+                      updatedAt: handoff.updatedAt,
+                      version: handoff.version,
+                    },
+                  },
                 });
               } finally {
                 requests.end();
@@ -1451,11 +1512,13 @@ for (const failure of [
         await assert.rejects(result, { code: "credential-leak" });
       } else if (failure === "audit") {
         await assert.rejects(result, /layer audit failed/);
+      } else if (failure === "memory-audit") {
+        await assert.rejects(result, { code: "audit-unavailable" });
       } else {
         assert.equal((await result).outcome, "ok");
       }
       assert.equal(launches, failure ? 0 : 1);
-      if (failure === "audit") return;
+      if (failure === "audit" || failure === "memory-audit") return;
       const stateRoot = dirname(repoRoot);
       const analysis = join(stateRoot, "analysis");
       exportOrchestrator(join(stateRoot, "state.db"), analysis);

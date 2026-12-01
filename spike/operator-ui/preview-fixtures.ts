@@ -1,4 +1,11 @@
 import {
+  memoryPut,
+  memorySnippet,
+  normalizeMemoryText,
+  parseMemoryQuery,
+  type MemoryEntry,
+} from "../../src/local-orchestrator/memory.ts";
+import {
   InstructionLayerError,
   validateProjectInstructionText,
 } from "../../src/instruction-layers.ts";
@@ -1952,6 +1959,22 @@ export function createPreviewMethods(
     throw new PreviewError("unknown-method");
   };
 
+  const memories = new Map([
+    [
+      "preference/review",
+      {
+        key: "preference/review",
+        summary: "レビューでは検証結果を先に確認する",
+        body: "レビューの概要には、実行した検証と結果を書きます。",
+        tags: ["pinned"],
+        author: "concierge",
+        updatedAt: new Date().toISOString(),
+        version: 1,
+      } satisfies MemoryEntry,
+    ],
+  ] as [string, MemoryEntry][]);
+  const memoryVersions = new Map([["preference/review", 1]]);
+  const seenMemories = new Set<string>();
   const methods: PreviewMethods = {
     "device.list": unavailable,
     "device.revoke": unavailable,
@@ -2012,6 +2035,76 @@ export function createPreviewMethods(
         recentTasks: [],
         publish: { ...publishConfig },
       };
+    },
+    "memory.search": (query) => {
+      const { terms, tags, key, author, updatedAfter, updatedBefore, limit } =
+        parseMemoryQuery(query);
+      const matches = [...memories.values()]
+        .filter(
+          (entry) =>
+            (!key ||
+              (key.endsWith("/")
+                ? entry.key.startsWith(key)
+                : entry.key === key)) &&
+            (!author || author === entry.author) &&
+            (!updatedAfter || entry.updatedAt > updatedAfter) &&
+            (!updatedBefore || entry.updatedAt < updatedBefore) &&
+            (!tags.all || tags.all.every((tag) => entry.tags.includes(tag))) &&
+            (!tags.any || tags.any.some((tag) => entry.tags.includes(tag))) &&
+            (!tags.none ||
+              tags.none.every((tag) => !entry.tags.includes(tag))) &&
+            terms.every((term) =>
+              [entry.key, entry.summary, entry.body].some((text) =>
+                normalizeMemoryText(text).includes(term),
+              ),
+            ),
+        )
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      return {
+        items: matches.slice(0, limit).map(({ body, ...entry }) => {
+          const snippet = memorySnippet({ ...entry, body }, terms);
+          return {
+            ...entry,
+            unseen:
+              entry.author === "concierge" && !seenMemories.has(entry.key),
+            ...(snippet === undefined ? {} : { snippet }),
+          };
+        }),
+        truncated: matches.length > limit,
+      };
+    },
+    "memory.get": ({ key }) => memories.get(key) ?? null,
+    "memory.put": (input) => {
+      const { expectedVersion, ...entry } = memoryPut(input);
+      if (expectedVersion !== (memories.get(entry.key)?.version ?? 0))
+        throw new PreviewError("memory-stale");
+      const version = (memoryVersions.get(entry.key) ?? 0) + 1;
+      const updatedAt = new Date().toISOString();
+      memoryVersions.set(entry.key, version);
+      memories.set(entry.key, {
+        ...entry,
+        version,
+        updatedAt,
+        author: "human",
+      });
+      return { key: entry.key, version, updatedAt };
+    },
+    "memory.delete": ({ key, expectedVersion }) => {
+      if (memories.get(key)?.version !== expectedVersion)
+        throw new PreviewError("memory-stale");
+      memories.delete(key);
+      memoryVersions.set(key, expectedVersion + 1);
+      return {
+        key,
+        version: expectedVersion + 1,
+        updatedAt: new Date().toISOString(),
+      };
+    },
+    "memory.markSeen": ({ key, expectedVersion }) => {
+      if (memories.get(key)?.version !== expectedVersion)
+        throw new PreviewError("memory-stale");
+      seenMemories.add(key);
+      return { ok: true };
     },
     "settings.getProjectInstructions": () => projectInstructions,
     "settings.setProjectInstructions": ({ text, expectedVersion }) => {

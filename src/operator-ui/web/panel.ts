@@ -1,3 +1,4 @@
+import { memoryPanel } from "./memory-panel.ts";
 import { escapeTerminalControls } from "../../local-orchestrator/display-text.ts";
 import { commitSubjectLimit } from "../../commit-convention.ts";
 import {
@@ -6459,6 +6460,7 @@ export function workplaceStopControls(
       return {
         lines: [
           "Workplace のセッションを終了します。",
+          "引き継ぎを保存する場合は、終了を確定する前に Concierge の画面に戻って続けてください。次のターンでホストから handoff の更新を促します。",
           ...(runningTasks
             ? [
                 `実行中の Task が ${runningTasks} 件あります。終了処理に時間がかかる場合があります。`,
@@ -7851,6 +7853,7 @@ type View = {
 };
 const settingsSections = {
   delegation: "delegation",
+  memory: "memory-settings",
   display: "display-settings",
   connection: "connection-settings",
   notifications: "notification-settings",
@@ -7869,6 +7872,7 @@ export function createHostPanel(
   let settingsTrigger: HTMLElement | undefined;
   let previousView = "";
   let previousPolicy = "";
+  const memory = channel && memoryPanel(channel);
   const delegationSettings = group("div", "stack", empty("読み込み中…"));
   const projectInstructions =
     channel && projectInstructionsEditor(channel, formatTimestamp);
@@ -8986,6 +8990,14 @@ export function createHostPanel(
     updateVisibility();
     element(`settings-${section}`).focus();
     if (section === "notifications") openNotifications();
+    if (section === "memory") {
+      const panel = element("memory-settings");
+      if (!memory) panel.replaceChildren(empty("ホストに接続されていません。"));
+      else {
+        if (!memory.element.isConnected) panel.replaceChildren(memory.element);
+        void memory.search();
+      }
+    }
     if (section === "delegation" && !previousPolicy)
       delegationSettings.replaceChildren(
         empty(disconnected ? "ホストに接続されていません。" : "読み込み中…"),
@@ -9975,6 +9987,7 @@ export function createHostPanel(
     },
     connect() {
       disconnected = false;
+      if (settings === "memory") void memory?.search();
       inbox?.invalidate();
       void refresh();
     },

@@ -1,4 +1,25 @@
 import {
+  MEMORY_CAP,
+  MEMORY_STARTUP_BYTES,
+  memoryEntrySources,
+  memoryKey,
+  memoryLike,
+  memoryMatch,
+  memoryOrigin,
+  memoryPut,
+  memorySnippet,
+  memoryStartupText,
+  memoryWriteKey,
+  normalizeMemoryText,
+  parseMemoryQuery,
+  screenMemorySources,
+  type MemoryEntry,
+  type MemoryOrigin,
+  type MemoryReceipt,
+  type MemorySearchResult,
+  type MemoryStartup,
+} from "./memory.ts";
+import {
   operatorDeviceSchema,
   type OperatorDeviceEvent,
 } from "../operator-ui/push/schema.ts";
@@ -191,6 +212,9 @@ export type StoreErrorCode =
   | "stale-digest"
   | "stale-policy"
   | "project-instructions-stale"
+  | "memory-stale"
+  | "memory-capacity"
+  | "audit-unavailable"
   | "invalid-params"
   | "invalid-transition"
   | "task-retry-limit"
@@ -430,7 +454,7 @@ export function validateRetryNote(value: unknown): string | undefined {
 }
 
 const applicationId = 0x4c4f5231;
-const schemaVersion = 18;
+const schemaVersion = 19;
 const environmentBuildAuthorization = "environment.build-authorized";
 const eventDataLimit = 4096;
 // Each scope path can contain 4096 UTF-16 code units. Allow for UTF-8 and audit metadata.
@@ -544,6 +568,43 @@ const projectInstructionsSchema = `
     WHEN NEW.version <> (SELECT COALESCE(MAX(version), 0) + 1 FROM project_instruction_versions)
     BEGIN SELECT RAISE(ABORT, 'Expected the next project instruction version'); END;
 `;
+
+const memorySchema = `
+  CREATE TABLE IF NOT EXISTS memory_versions (
+    id INTEGER PRIMARY KEY,
+    key TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    summary TEXT,
+    tags TEXT CHECK (json_valid(tags)),
+    body TEXT,
+    author TEXT NOT NULL CHECK (author IN ('concierge', 'human')),
+    updated_at TEXT NOT NULL,
+    UNIQUE (key, version),
+    CHECK ((summary IS NULL AND tags IS NULL AND body IS NULL)
+        OR (summary IS NOT NULL AND tags IS NOT NULL AND body IS NOT NULL))
+  ) STRICT;
+  CREATE TRIGGER IF NOT EXISTS memory_version_no_update BEFORE UPDATE ON memory_versions
+    BEGIN SELECT RAISE(ABORT, 'Memory versions are append-only'); END;
+  CREATE TRIGGER IF NOT EXISTS memory_version_no_delete BEFORE DELETE ON memory_versions
+    BEGIN SELECT RAISE(ABORT, 'Memory versions are append-only'); END;
+  CREATE TRIGGER IF NOT EXISTS memory_version_sequence BEFORE INSERT ON memory_versions
+    WHEN NEW.version <> (SELECT COALESCE(MAX(version), 0) + 1 FROM memory_versions WHERE key = NEW.key)
+      OR EXISTS (SELECT 1 FROM memory_versions WHERE id = NEW.id)
+    BEGIN SELECT RAISE(ABORT, 'Expected the next memory version'); END;
+  CREATE TABLE IF NOT EXISTS memory_current (
+    key TEXT PRIMARY KEY,
+    version_id INTEGER NOT NULL UNIQUE REFERENCES memory_versions(id),
+    seen INTEGER NOT NULL DEFAULT 0 CHECK (seen IN (0, 1))
+  ) STRICT;
+  CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(key, summary, body, tokenize='trigram');
+`;
+
+type MemoryRow = Omit<MemoryEntry, "tags"> & { tags: string };
+const memoryColumns =
+  "v.key, v.summary, v.tags, v.body, v.author, v.updated_at AS updatedAt, v.version";
+function memoryEntry(row: MemoryRow): MemoryEntry {
+  return { ...row, tags: JSON.parse(row.tags) as string[] };
+}
 
 const delegationSchema = `
   CREATE TABLE delegation_rules (id INTEGER PRIMARY KEY CHECK (id = 1), rules_json TEXT NOT NULL) STRICT;
@@ -1277,6 +1338,7 @@ export class OrchestratorStore {
               version !== 15 &&
               version !== 16 &&
               version !== 17 &&
+              version !== 18 &&
               version !== schemaVersion
             ) {
               throw new Error();
@@ -1432,8 +1494,9 @@ export class OrchestratorStore {
             `);
           }
           if (version < 17) connection.exec(hostCheckCarryOversSchema);
-          if (version < 18) {
-            connection.exec(projectInstructionsSchema);
+          if (version < 18) connection.exec(projectInstructionsSchema);
+          if (version < 19) {
+            connection.exec(memorySchema);
             connection.exec(`PRAGMA user_version=${schemaVersion}`);
           }
         })
@@ -1650,6 +1713,372 @@ export class OrchestratorStore {
           .get(),
       ).json,
     ) as Gate[];
+  }
+
+  async searchMemory(
+    query: unknown,
+    human = false,
+    scan?: CredentialScanner,
+  ): Promise<MemorySearchResult> {
+    const {
+      key,
+      tags,
+      author,
+      updatedAfter,
+      updatedBefore,
+      terms,
+      sort,
+      limit,
+    } = parseMemoryQuery(query);
+    const predicates: string[] = [];
+    const values: Binding[] = [];
+    const filter = (sql: string, ...bindings: Binding[]) => {
+      predicates.push(sql);
+      values.push(...bindings);
+    };
+    const longTerms: string[] = [];
+    const shortTerms: string[] = [];
+    for (const term of terms) {
+      if ([...term].length >= 3) longTerms.push(term);
+      else {
+        shortTerms.push(term);
+        const pattern = `%${memoryLike(term)}%`;
+        filter(
+          "(memory_fts.key LIKE ? ESCAPE '\\' OR memory_fts.summary LIKE ? ESCAPE '\\' OR memory_fts.body LIKE ? ESCAPE '\\')",
+          pattern,
+          pattern,
+          pattern,
+        );
+      }
+    }
+    if (longTerms.length) filter("memory_fts MATCH ?", memoryMatch(longTerms));
+    if (key?.endsWith("/"))
+      filter("v.key LIKE ? ESCAPE '\\'", memoryLike(key) + "%");
+    else if (key) filter("v.key = ?", key);
+    for (const tag of tags.all ?? [])
+      filter("EXISTS (SELECT 1 FROM json_each(v.tags) WHERE value = ?)", tag);
+    if (tags.any) {
+      filter(
+        tags.any.length
+          ? `EXISTS (SELECT 1 FROM json_each(v.tags) WHERE value IN (${tags.any.map(() => "?").join(",")}))`
+          : "0",
+        ...tags.any,
+      );
+    }
+    for (const tag of tags.none ?? [])
+      filter(
+        "NOT EXISTS (SELECT 1 FROM json_each(v.tags) WHERE value = ?)",
+        tag,
+      );
+    if (author) filter("v.author = ?", author);
+    if (updatedAfter) filter("v.updated_at > ?", updatedAfter);
+    if (updatedBefore) filter("v.updated_at < ?", updatedBefore);
+    const order: string[] = [];
+    if (sort === "relevance") {
+      if (longTerms.length) order.push("bm25(memory_fts)");
+      if (shortTerms.length) {
+        const hits = shortTerms.flatMap((term) =>
+          ["key", "summary", "body"].map((column) => {
+            values.push(term);
+            return `(length(memory_fts.${column}) - length(replace(memory_fts.${column}, ?, '')))`;
+          }),
+        );
+        order.push(`(${hits.join(" + ")}) DESC`);
+      }
+    }
+    order.push("v.updated_at DESC", "v.id DESC");
+    const where = predicates.length ? `WHERE ${predicates.join(" AND ")}` : "";
+    const rows = this.#read(() =>
+      this.#db
+        .query<MemoryRow & { seen: number }>(
+          `
+        SELECT v.key, v.summary, v.tags, ${terms.length ? "v.body" : "'' AS body"},
+          v.author, v.updated_at AS updatedAt, v.version, c.seen
+        FROM memory_current c
+        JOIN memory_versions v ON v.id = c.version_id
+        ${terms.length ? "JOIN memory_fts ON memory_fts.rowid = c.version_id" : ""}
+        ${where} ORDER BY ${order.join(", ")} LIMIT ?
+      `,
+        )
+        .all(...values, limit + 1),
+    );
+    const sources: string[] = [];
+    const items = rows.slice(0, limit).map(({ seen, ...row }) => {
+      const entry = memoryEntry(row);
+      const snippet = memorySnippet(entry, terms);
+      if (snippet !== undefined) sources.push(...memoryEntrySources(entry));
+      else sources.push(entry.key, entry.summary, ...entry.tags);
+      const { body: _body, ...metadata } = entry;
+      return {
+        ...metadata,
+        ...(snippet === undefined ? {} : { snippet }),
+        ...(human ? { unseen: !seen && entry.author === "concierge" } : {}),
+      };
+    });
+    const result = { items, truncated: rows.length > limit };
+    await screenMemorySources([...sources, JSON.stringify(result)], scan);
+    return result;
+  }
+
+  getMemory(value: unknown): MemoryEntry | null {
+    const key = memoryKey(value);
+    return this.#read(() => {
+      const row = this.#db
+        .query<MemoryRow>(
+          `
+        SELECT ${memoryColumns} FROM memory_current c
+        JOIN memory_versions v ON v.id = c.version_id WHERE c.key = ?
+      `,
+        )
+        .get(key);
+      return row && memoryEntry(row);
+    });
+  }
+
+  memoryHandoff(): { updatedAt: string; version: number } | null {
+    return this.#read(() =>
+      this.#db
+        .query<{ updatedAt: string; version: number }>(
+          `
+      SELECT v.updated_at AS updatedAt, v.version FROM memory_current c
+      JOIN memory_versions v ON v.id = c.version_id WHERE c.key = 'handoff'
+    `,
+        )
+        .get(),
+    );
+  }
+
+  async putMemory(
+    value: unknown,
+    origin: MemoryOrigin,
+    scan?: CredentialScanner,
+  ): Promise<MemoryReceipt> {
+    const { key, summary, tags, body, expectedVersion } = memoryPut(value);
+    const entry = { key, summary, tags, body };
+    await screenMemorySources(memoryEntrySources(entry), scan);
+    return this.#writeMemory(key, expectedVersion, origin, entry);
+  }
+
+  deleteMemory(value: unknown, origin: MemoryOrigin): MemoryReceipt {
+    const { key, expectedVersion } = memoryWriteKey(value, true);
+    return this.#writeMemory(key, expectedVersion, origin);
+  }
+
+  #writeMemory(
+    key: string,
+    expectedVersion: number,
+    origin: MemoryOrigin,
+    entry?: Pick<MemoryEntry, "summary" | "tags" | "body">,
+  ): MemoryReceipt {
+    const source = memoryOrigin(origin);
+    return this.#write((updatedAt) => {
+      const sessionId =
+        source.channel === "concierge" ? source.sessionId : undefined;
+      if (sessionId !== undefined && !this.isActiveConciergeSession(sessionId))
+        throw new OrchestratorStoreError("session-inactive");
+      const author = sessionId === undefined ? "human" : "concierge";
+      const previous = this.#db
+        .query<{ id: number; version: number; live: number }>(
+          `
+        SELECT id, version, body IS NOT NULL AS live FROM memory_versions
+        WHERE key = ? ORDER BY version DESC LIMIT 1
+      `,
+        )
+        .get(key);
+      if (expectedVersion !== (previous?.live ? previous.version : 0))
+        throw new OrchestratorStoreError("memory-stale");
+      if (
+        entry &&
+        !previous?.live &&
+        required(
+          this.#db
+            .query<{ count: number }>(
+              "SELECT count(*) AS count FROM memory_current",
+            )
+            .get(),
+        ).count >= MEMORY_CAP
+      )
+        throw new OrchestratorStoreError("memory-capacity");
+      const version = (previous?.version ?? 0) + 1;
+      const tags = entry ? JSON.stringify(entry.tags) : null;
+      const { id } = required(
+        this.#db
+          .query<{ id: number }>(
+            `
+        INSERT INTO memory_versions (key, version, summary, tags, body, author, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id
+      `,
+          )
+          .get(
+            key,
+            version,
+            entry?.summary ?? null,
+            tags,
+            entry?.body ?? null,
+            author,
+            updatedAt,
+          ),
+      );
+      if (previous?.live) {
+        this.#run("DELETE FROM memory_current WHERE key = ?", key);
+        this.#run("DELETE FROM memory_fts WHERE rowid = ?", previous.id);
+      }
+      if (entry) {
+        this.#run(
+          "INSERT INTO memory_current (key, version_id) VALUES (?, ?)",
+          key,
+          id,
+        );
+        this.#run(
+          "INSERT INTO memory_fts (rowid, key, summary, body) VALUES (?, ?, ?, ?)",
+          id,
+          key,
+          normalizeMemoryText(entry.summary),
+          normalizeMemoryText(entry.body),
+        );
+      }
+      this.#event(
+        updatedAt,
+        entry ? "memory.put" : "memory.delete",
+        "memory",
+        key,
+        {
+          key,
+          version,
+          previousVersion: previous?.version ?? 0,
+          author,
+          origin: source.channel,
+          summaryBytes: Buffer.byteLength(entry?.summary ?? ""),
+          tagsBytes: Buffer.byteLength(tags ?? ""),
+          bodyBytes: Buffer.byteLength(entry?.body ?? ""),
+          sha256: createHash("sha256")
+            .update(JSON.stringify(entry ?? null))
+            .digest("hex"),
+        },
+        sessionId === undefined ? {} : { sessionId },
+      );
+      return { key, version, updatedAt };
+    });
+  }
+
+  markMemorySeen(value: unknown, origin: "operator-ui" | "cli"): { ok: true } {
+    const { key, expectedVersion } = memoryWriteKey(value, true);
+    oneOf(origin, ["operator-ui", "cli"]);
+    return this.#write((at) => {
+      const row = this.#db
+        .query<{ version: number; author: string; seen: number }>(
+          `
+        SELECT v.version, v.author, c.seen FROM memory_current c
+        JOIN memory_versions v ON v.id = c.version_id WHERE c.key = ?
+      `,
+        )
+        .get(key);
+      if (row?.version !== expectedVersion)
+        throw new OrchestratorStoreError("memory-stale");
+      if (row.author === "concierge" && !row.seen) {
+        this.#run("UPDATE memory_current SET seen = 1 WHERE key = ?", key);
+        this.#event(at, "memory.seen", "memory", key, {
+          key,
+          version: expectedVersion,
+          origin,
+        });
+      }
+      return { ok: true };
+    });
+  }
+
+  #auditMemoryRead(
+    sessionId: string,
+    kind: "memory.get" | "session.memory",
+    data: object,
+  ) {
+    try {
+      this.#write((at) => {
+        if (!this.isActiveConciergeSession(sessionId))
+          throw new OrchestratorStoreError("session-inactive");
+        this.#event(at, kind, "session", sessionId, data, { sessionId });
+      });
+    } catch {
+      throw new OrchestratorStoreError("audit-unavailable");
+    }
+  }
+
+  async readConciergeMemory(
+    value: unknown,
+    sessionId: string,
+    scan?: CredentialScanner,
+  ) {
+    const key = memoryKey(value);
+    const entry = this.getMemory(key);
+    await screenMemorySources(entry ? memoryEntrySources(entry) : [key], scan);
+    this.#auditMemoryRead(sessionId, "memory.get", {
+      key,
+      version: entry?.version ?? null,
+      bodyBytes: Buffer.byteLength(entry?.body ?? ""),
+      sha256: entry
+        ? createHash("sha256").update(entry.body).digest("hex")
+        : null,
+    });
+    return entry;
+  }
+
+  async conciergeMemoryStartup(
+    sessionId: string,
+    scan?: CredentialScanner,
+  ): Promise<string> {
+    const memory = this.#read(() =>
+      this.#db
+        .transaction(() => {
+          const entry = this.getMemory("handoff");
+          const pinned = this.#db
+            .query<MemoryStartup["pinned"][number]>(
+              `
+        SELECT v.key, v.summary, v.updated_at AS updatedAt FROM memory_current c
+        JOIN memory_versions v ON v.id = c.version_id
+        WHERE EXISTS (SELECT 1 FROM json_each(v.tags) WHERE value = 'pinned')
+        ORDER BY v.updated_at DESC, v.id DESC
+      `,
+            )
+            .all();
+          const memory: MemoryStartup = {
+            handoff: entry && {
+              body: entry.body,
+              updatedAt: entry.updatedAt,
+              version: entry.version,
+            },
+            pinned: [],
+            pinnedTruncated: false,
+          };
+          let bytes = Buffer.byteLength(JSON.stringify(memory));
+          for (const item of pinned) {
+            bytes += Buffer.byteLength(JSON.stringify(item)) + 1;
+            if (bytes > MEMORY_STARTUP_BYTES - 512) {
+              memory.pinnedTruncated = true;
+              break;
+            }
+            memory.pinned.push(item);
+          }
+          return memory;
+        })
+        .deferred(),
+    );
+    const text = memoryStartupText(memory);
+    if (Buffer.byteLength(text) > MEMORY_STARTUP_BYTES)
+      throw new OrchestratorStoreError("read-failed");
+    const sources = [
+      text,
+      memory.handoff?.body ?? "",
+      ...memory.pinned.flatMap(({ key, summary }) => [key, summary]),
+    ];
+    await screenMemorySources(sources, scan);
+    this.#auditMemoryRead(sessionId, "session.memory", {
+      handoffVersion: memory.handoff?.version ?? null,
+      pinnedCount: memory.pinned.length,
+      pinnedTruncated: memory.pinnedTruncated,
+      bytes: Buffer.byteLength(text),
+      sha256: createHash("sha256").update(text).digest("hex"),
+    });
+    return text;
   }
 
   getProjectInstructions(): ProjectInstructions | null {

@@ -1,3 +1,4 @@
+import type { HandoffDue } from "./memory.ts";
 import { createDeviceRegistry } from "../operator-ui/push/devices.ts";
 import { createPushNotifier } from "../operator-ui/push/notifier.ts";
 import type { PushFetch } from "../operator-ui/push/send.ts";
@@ -35,6 +36,7 @@ export async function runWorkplace<T>(
   run: (
     terminal: ConciergeTerminalHub,
     stopOperatorWrites: () => Promise<void>,
+    workplaceHandoffDue: () => HandoffDue | undefined,
   ) => Promise<T>,
   dev?: Pick<
     Parameters<typeof startDevBridge>[0],
@@ -47,6 +49,15 @@ export async function runWorkplace<T>(
 ) {
   const terminal = createConciergeTerminalHub();
   let writesStopped = false;
+  let handoffDeadline = 0;
+  const workplace = options.workplace;
+  const workplaceHandoffDue = (): HandoffDue | undefined =>
+    Date.now() < handoffDeadline
+      ? {
+          reason: "workplace-stop",
+          deadline: new Date(handoffDeadline).toISOString(),
+        }
+      : undefined;
   const devices =
     dev?.allowOrigin === undefined
       ? undefined
@@ -78,6 +89,14 @@ export async function runWorkplace<T>(
   try {
     api = await listenOperatorApi({
       ...options,
+      ...(workplace && {
+        workplace: {
+          ...workplace,
+          requestHandoff() {
+            handoffDeadline = Date.now() + 5 * 60_000;
+          },
+        },
+      }),
       terminal,
       ...(devices
         ? {
@@ -101,11 +120,15 @@ export async function runWorkplace<T>(
       if (bridge.remoteUrl) dev.printUrl(bridge.remoteUrl);
     }
     const stopWrites = api.stopWrites;
-    return await run(terminal, () => {
-      writesStopped = true;
-      devices?.notifier.close();
-      return stopWrites();
-    });
+    return await run(
+      terminal,
+      () => {
+        writesStopped = true;
+        devices?.notifier.close();
+        return stopWrites();
+      },
+      workplaceHandoffDue,
+    );
   } finally {
     writesStopped = true;
     devices?.notifier.close();

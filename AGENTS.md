@@ -51,6 +51,8 @@
   profile locks.
   `src/environments/` owns adapter recipes, environment caching and the Provisioner.
   `src/local-orchestrator/` owns the local orchestrator (see `docs/local-orchestrator/`).
+  Within it, `memory.ts` owns memory validation and search semantics, and
+  `store.ts` owns memory persistence and audit.
   `test/` owns executable
   examples and fake agents and sandbox. `docs/` owns the trust model and
   milestone evidence. `.codex/` configures development roles and models.

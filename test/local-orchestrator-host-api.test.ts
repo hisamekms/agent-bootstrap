@@ -276,6 +276,10 @@ test("negotiates MCP versions, lists scoped tools and pipelines notifications", 
       "status",
       "get_inbox",
       "get_instruction_layers",
+      "memory_search",
+      "memory_get",
+      "memory_put",
+      "memory_delete",
       "list_proposals",
       "get_proposal",
       "list_goals",
@@ -1422,6 +1426,7 @@ test("get_instruction_layers can redeliver text and requires both audit writes",
     data: {
       items: [],
       instructionLayers: { commit: current.base, digest: current.digest },
+      memory: { handoff: null },
     },
   });
   current = forCommit("b".repeat(40), "界".repeat(10_000), "文".repeat(5_000));
@@ -1467,7 +1472,7 @@ test("get_instruction_layers can redeliver text and requires both audit writes",
   );
   assert.deepEqual(await getInbox(), {
     isError: false,
-    data: { items: [], instructionLayers: envelope },
+    data: { items: [], instructionLayers: envelope, memory: { handoff: null } },
   });
   current = forCommit("c".repeat(40), "Bearer " + "a".repeat(25));
   assert.deepEqual(await getLayers(), {
@@ -1854,3 +1859,133 @@ test("get_instruction_layers reports a scanner fault as a tool failure", async (
   assert.equal(isError, true);
   assert.equal(data.code, "tool-failed");
 });
+
+test("Concierge MCP exposes only Concierge memory actions and returns a host handoff reminder", async (t) => {
+  const { store, options, connectInMemory } = hostFixture(t);
+  const handoffDue = {
+    reason: "workplace-stop",
+    deadline: "2026-12-01T15:00:00Z",
+  } as const;
+  const client = connectInMemory({ memoryHandoffDue: () => handoffDue });
+  const entry = {
+    key: "handoff",
+    summary: "Work in progress",
+    tags: ["pinned"],
+    body: "次の手順を確認する",
+  };
+  const put = await client.call("memory_put", entry);
+  assert.equal(put.isError, false);
+  assert.equal(put.data.version, 1);
+  const { updatedAt, version } = put.data;
+  assert.deepEqual(await client.call("memory_get", { key: entry.key }), {
+    isError: false,
+    data: { body: entry.body, updatedAt, version },
+  });
+  const { data: found } = await client.call("memory_search", {
+    text: "次の手順",
+  });
+  assert.equal(found.items[0].summary, entry.summary);
+  assert.equal(found.items[0].author, "concierge");
+  assert.equal(Object.hasOwn(found.items[0], "unseen"), false);
+  assert.equal(Object.hasOwn(found.items[0], "body"), false);
+  const inbox = await client.call("get_inbox");
+  assert.deepEqual(inbox.data.memory, {
+    handoff: { updatedAt, version },
+    handoffDue,
+  });
+  assert.deepEqual(inbox.data.items, []);
+  assert.deepEqual((await client.call("memory_put", entry)).data, {
+    code: "memory-stale",
+  });
+  assert.deepEqual(
+    (await client.call("memory_search", { body: "unknown" })).data,
+    { code: "invalid-arguments" },
+  );
+  assert.deepEqual(
+    (
+      await client.call("memory_put", {
+        ...entry,
+        body: "Bearer " + "a".repeat(25),
+      })
+    ).data,
+    { code: "credential-leak" },
+  );
+  for (const name of ["memory_markSeen", "memory.markSeen"])
+    assert.deepEqual((await client.call(name, { key: entry.key })).data, {
+      code: "unknown-tool",
+    });
+  const privateKey = "sk-ant-" + "a".repeat(24);
+  assert.deepEqual(
+    (await client.call("memory_get", { key: privateKey })).data,
+    { code: "credential-leak" },
+  );
+  const events = store.listEvents({ subjectId: options.sessionId, limit: 100 });
+  assert.ok(!JSON.stringify(events).includes(privateKey));
+  const audit = events.find(({ kind }) => kind === "memory.get");
+  assert.ok(audit);
+  assert.doesNotMatch(JSON.stringify(audit.data), /次の手順/);
+  assert.equal(
+    (
+      await client.call("memory_delete", {
+        key: entry.key,
+        expectedVersion: version,
+      })
+    ).data.version,
+    2,
+  );
+  assert.deepEqual((await client.call("memory_get", { key: entry.key })).data, {
+    code: "not-found",
+  });
+});
+
+test("Concierge MCP withholds a body if its read audit fails", async (t) => {
+  const { store, folder, connectInMemory } = hostFixture(t);
+  await store.putMemory(
+    { key: "handoff", summary: "Summary", tags: [], body: "Do not disclose" },
+    { channel: "cli" },
+  );
+  const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
+    Database: new (filename: string) => {
+      exec(sql: string): void;
+      close(): void;
+    };
+  };
+  const db = new Database(join(folder, "state.db"));
+  try {
+    db.exec(`CREATE TRIGGER reject_memory_get BEFORE INSERT ON events
+      WHEN NEW.kind = 'memory.get' BEGIN SELECT RAISE(ABORT, 'audit failed'); END`);
+    const client = connectInMemory({});
+    assert.deepEqual(await client.call("memory_get", { key: "handoff" }), {
+      isError: true,
+      data: { code: "audit-unavailable" },
+    });
+  } finally {
+    db.close();
+  }
+});
+
+for (const actor of [
+  "Planner",
+  "Executor",
+  "Reviewer",
+  "Researcher",
+] as const) {
+  test(`${actor} cannot discover or call the Concierge memory API`, async (t) => {
+    const { store, connectInMemory } = hostFixture(t);
+    const sessionId = store.startSession(actor, "test-runtime").id;
+    await store.putMemory(
+      { key: "handoff", summary: "Summary", tags: [], body: "Private" },
+      { channel: "cli" },
+    );
+    const client = connectInMemory({ sessionId });
+    const reply = await client.request("tools/list");
+    assert.equal(reply.result, undefined);
+    assert.equal(reply.error.message, "Session inactive");
+    client.socket.destroy();
+    const calls = connectInMemory({ sessionId });
+    assert.deepEqual(await calls.call("memory_get", { key: "handoff" }), {
+      isError: true,
+      data: { code: "session-inactive" },
+    });
+  });
+}

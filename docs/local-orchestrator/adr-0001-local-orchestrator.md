@@ -380,6 +380,17 @@ environment, verification and publish destinations through terminal-only
 configuration. Workplace can edit judgement policy in `state.db`,
 including delegation and project instructions, within those host limits.
 
+## 追記（2026-12-01） Concierge のセッション間の記憶
+
+記憶は target の `state.db` に持たせ、Concierge 専用の MCP と人の operator API で
+扱う。本文、要約、起動時の `handoff` と `pinned` は信頼しないデータとする。
+委任された actor には MCP、DB のマウント、記憶のプロンプトを渡さない。
+書き込みは追記専用の版と監査を同時に確定し、監査が失敗すればロールバックする。
+Concierge の本文取得と起動時の配送も監査を前提にする。日本語を含む部分一致には
+FTS5 の trigram を採用し、短い語は正規化済みの列にエスケープした LIKE を使う。
+予約キー `handoff` は起動時に読み、寿命と Workplace の終了確認は
+`get_inbox` のホスト通知で更新を促す。
+
 ## Consequences
 
 - The host owns scheduling, scope checks and lifecycle state for local work.

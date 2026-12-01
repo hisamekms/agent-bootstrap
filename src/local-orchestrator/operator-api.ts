@@ -1,4 +1,9 @@
 import {
+  memoryEntrySources,
+  memoryKey,
+  screenMemorySources,
+} from "./memory.ts";
+import {
   validateProjectInstructionText,
   InstructionLayerError,
   instructionLayerFiles,
@@ -128,7 +133,7 @@ interface OperatorApiOptions extends InboxSource {
   observeInbox?: (items: ReturnType<typeof operatorInbox>) => void;
   observeInboxActive?: () => boolean;
   terminal?: ConciergeTerminalHub;
-  workplace?: { signal: AbortSignal; stop(): void };
+  workplace?: { signal: AbortSignal; stop(): void; requestHandoff?(): void };
   environment?: WorkplaceEnvironment;
   publisher?: Pick<GoalPublisher, "publish"> &
     Partial<
@@ -283,10 +288,12 @@ export async function screenOperatorReadReply(
   serialized: string,
   scan?: CredentialScanner,
 ): Promise<void> {
-  // Project instructions are screened before these replies are constructed.
+  // These read paths screen the original source before constructing the reply.
   if (
     method === "settings.getProjectInstructions" ||
-    method === "settings.setProjectInstructions"
+    method === "settings.setProjectInstructions" ||
+    method === "memory.search" ||
+    method === "memory.get"
   )
     return;
   const check =
@@ -362,6 +369,9 @@ const shutdownBlockedMethods = new Set([
   "policy.setDefault",
   "policy.setRules",
   "settings.setProjectInstructions",
+  "memory.put",
+  "memory.delete",
+  "memory.markSeen",
   "concierge.draft",
   "concierge.input",
   "concierge.resize",
@@ -989,8 +999,11 @@ export function workplaceStopAction(
     );
     if (!workplace) return failure("workplace-unavailable");
     if (workplace.signal.aborted) return failure("workplace-stopping");
-    if (method === "workplace.stopPreview")
-      return { result: store.workplaceStopPreview() };
+    if (method === "workplace.stopPreview") {
+      const result = store.workplaceStopPreview();
+      workplace.requestHandoff?.();
+      return { result };
+    }
     if (
       typeof input.confirm !== "string" ||
       typeof input.revision !== "string" ||
@@ -1162,6 +1175,22 @@ export async function dispatchPolicy(
   const origin = "operator-ui";
   try {
     switch (method) {
+      case "memory.search":
+        return { result: await store.searchMemory(params, true, scan) };
+      case "memory.get": {
+        const { key } = fields(params, ["key"]);
+        const entry = store.getMemory(memoryKey(key));
+        if (entry) await screenMemorySources(memoryEntrySources(entry), scan);
+        return { result: entry };
+      }
+      case "memory.put":
+        return {
+          result: await store.putMemory(params, { channel: origin }, scan),
+        };
+      case "memory.delete":
+        return { result: store.deleteMemory(params, { channel: origin }) };
+      case "memory.markSeen":
+        return { result: store.markMemorySeen(params, origin) };
       case "settings.getProjectInstructions": {
         fields(params, []);
         const current = store.getProjectInstructions();
@@ -1276,7 +1305,7 @@ export async function dispatchPolicy(
     return { result: { ok: true } };
   } catch (error) {
     if (
-      method.startsWith("settings.") &&
+      (method.startsWith("settings.") || method.startsWith("memory.")) &&
       error instanceof ClaudeRunError &&
       error.code === "credential-leak"
     )
@@ -1297,7 +1326,9 @@ export async function dispatchPolicy(
     return failure(
       method === "policy.get" ||
         method === "decision.history" ||
-        method === "settings.getProjectInstructions"
+        method === "settings.getProjectInstructions" ||
+        method === "memory.get" ||
+        method === "memory.search"
         ? "read-failed"
         : "write-failed",
     );

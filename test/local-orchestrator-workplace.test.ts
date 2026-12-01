@@ -1,3 +1,4 @@
+import { createConnection } from "node:net";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
@@ -302,4 +303,43 @@ test("Workplace stop cannot begin when its authorization record fails", () => {
   } finally {
     db.close();
   }
+});
+
+test("opening the Workplace stop preview publishes a bounded host reminder before shutdown", async () => {
+  using fixture = orchestratorFixture(
+    "lo-work-reminder-",
+    realpathSync("/tmp"),
+  );
+  const { root, store } = fixture;
+  const controller = new AbortController();
+  const workplace = {
+    signal: controller.signal,
+    stop: () => controller.abort(),
+  };
+  await runWorkplace(
+    { stateDirectory: root, store, target: "/fixture", workplace },
+    async (_terminal, _stopWrites, handoffDue) => {
+      assert.equal(handoffDue(), undefined);
+      const socket = createConnection(join(root, "operator", "api.sock"));
+      const lines = createInterface({ input: socket })[Symbol.asyncIterator]();
+      try {
+        await once(socket, "connect");
+        socket.write(
+          JSON.stringify({
+            id: 1,
+            method: "workplace.stopPreview",
+            params: {},
+          }) + "\n",
+        );
+        assert.ok(JSON.parse((await lines.next()).value!).result.revision);
+        const due = handoffDue();
+        assert.equal(due?.reason, "workplace-stop");
+        assert.ok(Date.parse(due.deadline) > Date.now());
+        assert.ok(Date.parse(due.deadline) <= Date.now() + 5 * 60_000);
+        assert.equal(controller.signal.aborted, false);
+      } finally {
+        socket.destroy();
+      }
+    },
+  );
 });

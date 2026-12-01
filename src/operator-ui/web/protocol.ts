@@ -1,3 +1,10 @@
+import type {
+  MemoryEntry,
+  MemoryPut,
+  MemoryQuery,
+  MemoryReceipt,
+  MemorySearchResult,
+} from "../../local-orchestrator/memory.ts";
 import { INSTRUCTION_LAYER_MAX_BYTES } from "../../instruction-layer-limits.ts";
 import type {
   DeviceRegistry,
@@ -300,6 +307,17 @@ export interface Methods extends GoalPublishMethods {
     result: { result: PushResult };
   };
   status: { params: Record<string, never>; result: Status };
+  "memory.search": { params: MemoryQuery; result: MemorySearchResult };
+  "memory.get": { params: { key: string }; result: MemoryEntry | null };
+  "memory.put": { params: MemoryPut; result: MemoryReceipt };
+  "memory.delete": {
+    params: { key: string; expectedVersion: number };
+    result: MemoryReceipt;
+  };
+  "memory.markSeen": {
+    params: { key: string; expectedVersion: number };
+    result: { ok: true };
+  };
   "settings.getProjectInstructions": {
     params: Record<string, never>;
     result: ProjectInstructions | null;

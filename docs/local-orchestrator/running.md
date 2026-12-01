@@ -1360,6 +1360,44 @@ Text and the inbox summary are returned separately, so their sizes do not
 add in one result. The limit also bounds what other orchestrator tools can
 place in the Concierge's context.
 
+### Concierge の記憶と引き継ぎ
+
+Concierge と人は target の `state.db`（スキーマ 19）に判断、好み、背景、手順を保存できる。
+Concierge は必要に応じて `memory_search` で探し、`memory_get` で本文を読む。
+検索では本文全体を返さず、要約、タグ、作成者、更新日時、版、該当箇所の短い抜粋を返す。
+本文、要約、キーを NFC と小文字化（`toLowerCase`）でそろえる。空白区切りの語は
+すべて照合し、二重引用符で囲んだ語句はひとまとまりにする。3 文字以上の語句は
+ホストが引用して FTS5 の trigram に渡し、1〜2 文字はエスケープした LIKE で照合する。
+全文検索語は最大 512 UTF-16 コード単位、検索条件のタグは各集合 50 個まで。
+検索語があるときは関連度順（trigram のスコアと短い語の一致数）、それ以外は更新順が既定。更新日時の範囲は ISO 形式の日時で指定し、両端を含まない。
+表示件数は既定 20、最大 50。Workplace の「設定」→「記憶」では同じ条件で検索し、
+追加・編集・削除できる。未読の Concierge 版は「新着」と表示し、本文を開くとその版が既読になる。
+専用 CLI コマンドは設けていない。
+
+保存できる現行エントリは 500 件。キーは小文字英数字と `._/-` で 128 文字まで。
+`decision/`、`preference/`、`context/`、`howto/` は任意の接頭辞。要約は空でない
+1 行で 160 文字まで。タグは小文字英数字と `_-` で 1 個 32 文字、8 個まで。本文は
+UTF-8 で 4096 バイトまで。改行とタブは本文で使える。認証情報に一致すると
+`credential-leak`、件数上限に達すると `memory-capacity` を返す。新規保存は
+`expectedVersion` を省略するか 0 を指定する。編集・削除には現行の版が必要で、
+競合すると `memory-stale` を返す。削除や同じキーでの再登録も履歴に版を追加する。
+保存と削除の履歴は、本文や要約を含まない監査と同じトランザクションで確定する。
+
+起動時は `handoff` の本文、更新日時、版と、`pinned` のキー、要約、更新日時を
+信頼しないデータとして渡す。全体を 32 KiB に抑え、収まる範囲で新しい pinned 項目から載せる。
+残りは `pinned` タグで検索できる。会話がリセットされたり要約されたりした後は、
+必要に応じて `memory_get` で現行の `handoff` を読み直す。起動時の検査や監査に
+失敗すると Concierge は起動を中断する。
+`memory_get` の監査に失敗した場合も本文を返さず、`audit-unavailable` を返す。
+記憶はシステム指示を変更できない。委任された actor には記憶の道具、マウント、
+起動データを渡さない。
+
+寿命の残りが 15 分または全体の 10% の短い方に達すると、`get_inbox` にホストの
+`handoffDue` が出る。Workplace の終了確認を開いた場合にも、5 分間の終了用の
+通知が出る。終了前に Concierge に戻って会話を続けると、次のターンで通知を読み、
+残作業と次の一手を更新できる。終了確定や OS の終了シグナルは既存の停止処理に
+直ちに移るため、ホストは会話を起こす代理入力や停止の待ち合わせを行わない。
+
 ### Private execution settings and Workplace policy
 
 The target's private `local.json` stays terminal-only. It controls what

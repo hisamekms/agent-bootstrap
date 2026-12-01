@@ -1,3 +1,4 @@
+import { memoryPanel } from "../src/operator-ui/web/memory-panel.ts";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { createPreviewMethods } from "../spike/operator-ui/preview-fixtures.ts";
@@ -1663,6 +1664,8 @@ function hostDocument(t: TestContext) {
     "connection",
     "settings-back",
     "settings-delegation",
+    "settings-memory",
+    "memory-settings",
     "settings-display",
     "settings-connection",
     "settings-workplace",
@@ -6999,4 +7002,61 @@ test("Project instructions editor can clear withheld text and surfaces a host ch
   ]);
   assert.match(root.textContent, /バージョン 2/);
   assert.doesNotMatch(root.textContent, /本文を表示できません/);
+});
+
+test("memory view marks a Concierge version seen and preserves an edit on conflict", async (t) => {
+  const { click } = decisionDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const calls: Array<[string, unknown]> = [];
+  const panel = memoryPanel({
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      calls.push([method, params]);
+      return methods[method](params);
+    },
+  });
+  const root = panel.element as unknown as TestElement;
+  const key = "preference/review";
+  await panel.search();
+  assert.match(root.visibleText, /新着/);
+  click(`memory:open:${key}`, root);
+  await settle();
+  assert.doesNotMatch(root.visibleText, /新着/);
+  assert.ok(
+    calls.some(
+      ([method, params]) =>
+        method === "memory.markSeen" &&
+        (params as { expectedVersion: number }).expectedVersion === 1,
+    ),
+  );
+
+  const entry = methods["memory.get"]({ key })!;
+  const { summary, tags, body: latestBody } = entry;
+  methods["memory.put"]({
+    key,
+    summary,
+    tags,
+    body: latestBody,
+    expectedVersion: 1,
+  });
+  const body = root.find(({ tag }) => tag === "textarea")!;
+  body.value = "Workplace draft";
+  const form = body.parent?.parent;
+  assert.equal(form?.tag, "form");
+  form!.dispatchEvent(new Event("submit", { cancelable: true }));
+  await settle();
+  assert.equal(body.value, "Workplace draft");
+  assert.match(root.visibleText, /最新の版と競合しました/);
+  assert.ok(
+    calls.some(
+      ([method, params]) =>
+        method === "memory.put" &&
+        (params as { expectedVersion: number }).expectedVersion === 1,
+    ),
+  );
 });

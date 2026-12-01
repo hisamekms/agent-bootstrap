@@ -1,3 +1,4 @@
+import type { MemorySearchResult } from "../src/local-orchestrator/memory.ts";
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -3092,4 +3093,64 @@ test("operator scope grants reject known directories without a trailing slash", 
     error,
   );
   assert.equal(store.getTask(id)?.status, "failed");
+});
+
+test("the operator API supports human memory edits and per-version seen state", async () => {
+  using fixture = orchestratorFixture("lo-op-memory-");
+  const { store } = fixture;
+  const sessionId = store.startSession("Concierge", "test").id;
+  const key = "context/example";
+  const entry = {
+    key,
+    summary: "Example",
+    tags: ["pinned"],
+    body: "Japanese 日本語 body",
+  };
+  await store.putMemory(entry, { channel: "concierge", sessionId });
+  const call = (method: string, params: object) =>
+    dispatchPolicy(store, method, params);
+  const search = async () => {
+    const reply = await call("memory.search", {
+      text: "日本語",
+      key: "context/",
+      tags: { all: ["pinned"] },
+    });
+    assert.ok(reply && "result" in reply);
+    const result = reply.result as MemorySearchResult;
+    assert.ok(result.items[0]);
+    return result.items[0];
+  };
+  assert.equal((await search()).unseen, true);
+  assert.equal(Object.hasOwn(await search(), "body"), false);
+  assert.deepEqual(await call("memory.get", { key }), {
+    result: store.getMemory(key),
+  });
+  assert.deepEqual(await call("memory.markSeen", { key, expectedVersion: 1 }), {
+    result: { ok: true },
+  });
+  assert.equal((await search()).unseen, false);
+  assert.deepEqual(await call("memory.put", { ...entry, expectedVersion: 0 }), {
+    error: { code: "memory-stale" },
+  });
+  assert.deepEqual(
+    await call("memory.put", {
+      ...entry,
+      expectedVersion: 1,
+      author: "concierge",
+    }),
+    { error: { code: "invalid-params" } },
+  );
+  assert.partialDeepStrictEqual(
+    await call("memory.put", { ...entry, expectedVersion: 1 }),
+    { result: { version: 2 } },
+  );
+  assert.equal((await search()).author, "human");
+  assert.deepEqual(await call("memory.delete", { key, expectedVersion: 1 }), {
+    error: { code: "memory-stale" },
+  });
+  assert.partialDeepStrictEqual(
+    await call("memory.delete", { key, expectedVersion: 2 }),
+    { result: { version: 3 } },
+  );
+  assert.deepEqual(await call("memory.get", { key }), { result: null });
 });
