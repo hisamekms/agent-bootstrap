@@ -28,6 +28,7 @@ export type GitIntegrationCode =
   | "invalid-input"
   | "unsafe-repository"
   | "unsafe-input-symlink"
+  | "snapshot-too-large"
   | "invalid-object"
   | "invalid-candidate"
   | "stale-base"

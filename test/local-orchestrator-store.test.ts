@@ -2346,6 +2346,73 @@ test("rolls back an approval and its preceding event when registration evidence 
   }
 });
 
+test("Goal approval uses the proposal snapshot and only requires a fresh base for unpinned drafts", async () => {
+  const designed = "a".repeat(40);
+  const moved = "b".repeat(40);
+  let current: string | undefined;
+  store.close();
+  store = OrchestratorStore.open(filename, async () => {
+    if (!current) throw new Error("Local main unavailable");
+    return current;
+  });
+  const { id: sessionId } = store.startSession("Concierge", "runtime-1");
+  const origin = { kind: "actor", actor: "Concierge", sessionId } as const;
+  store.recordSessionSnapshot(sessionId, moved);
+  const pinned = store.proposeGoal(goal, origin, designed);
+  const unpinned = store.proposeGoal(goal, origin, null);
+  const approve = ({ id, digest }: { id: string; digest: string }) =>
+    store.decideAsync(id, { digest, decision: "approve", answerer: human });
+  const registered = (id: string) =>
+    store
+      .listEvents({ subjectId: id, limit: 10 })
+      .find(({ kind }) => kind === "goal.registered")?.data;
+
+  const { goalId: pinnedId } = await approve(pinned);
+  assert.ok(pinnedId);
+  assert.equal(store.getGoal(pinnedId)?.planningCommit, designed);
+  assert.deepEqual(registered(pinnedId), {
+    proposalId: pinned.id,
+    autoMerge: "off",
+    planningCommit: designed,
+    conciergeCommit: designed,
+  });
+
+  await assert.rejects(
+    approve(unpinned),
+    new OrchestratorStoreError("local-main-unavailable"),
+  );
+  assert.equal(store.getProposal(unpinned.id)?.status, "pending");
+  current = moved;
+  const { goalId: unpinnedId } = await approve(unpinned);
+  assert.ok(unpinnedId);
+  assert.equal(store.getGoal(unpinnedId)?.planningCommit, moved);
+  assert.deepEqual(registered(unpinnedId), {
+    proposalId: unpinned.id,
+    autoMerge: "off",
+    planningCommit: moved,
+    baseAtApproval: moved,
+  });
+});
+
+test("snapshot recording refuses an inactive session without writing an event", () => {
+  const session = store.startSession("Concierge", "runtime-1");
+  const original = "a".repeat(40);
+  store.recordSessionSnapshot(session.id, original);
+  store.endSession(session.id);
+  assert.throws(
+    () => store.recordSessionSnapshot(session.id, "b".repeat(40)),
+    new OrchestratorStoreError("session-inactive"),
+  );
+  assert.equal(store.sessionSnapshotCommit(session.id), original);
+  assert.deepEqual(
+    store
+      .listEvents({ subjectId: session.id, limit: 10 })
+      .filter(({ kind }) => kind === "session.snapshot")
+      .map(({ data }) => data),
+    [{ snapshotCommit: original, source: "local-main" }],
+  );
+});
+
 test("enforces execution and session transitions and keeps results out of events", () => {
   const session = store.startSession("Concierge", "runtime-1");
   const execution = store.createExecution({

@@ -9,13 +9,14 @@ has succeeded. Planner jobs, Executor and Reviewer runs, optional
 verification, and agent approvals share one actor slot alongside the
 Concierge. Researcher Tasks are reserved for a later stage.
 
-Goals are designed and executed against local `main`. Update local
-`main` before starting a Concierge session, for example after merging
-PRs. The launcher pins its commit for the Concierge snapshot and
-records it in the session row and the `session.snapshot` event.
-Planner context for new Goals comes from that snapshot. When planning
+Goals are designed and executed against the target's base: local `main`,
+or the publish base on the remote when publish is enabled. The host
+refreshes the Concierge's read-only snapshot while the session runs (see
+[Start or resume](running.md#start-or-resume)) and records each commit in
+the session row and a `session.snapshot` event.
+Planner context for new Goals comes from the commit the Concierge sees. When planning
 Tasks for an existing Goal, the Planner uses that Goal's pinned commit
-even if local `main` has since advanced.
+even if the base has since advanced.
 
 On the first eligible Task, the host imports the pinned commit into
 `.local/local-orchestrator/repository.git`, records it as the Goal's

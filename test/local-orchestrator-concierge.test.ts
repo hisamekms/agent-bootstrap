@@ -11,6 +11,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  readlink,
   rm,
   symlink,
   writeFile,
@@ -35,8 +36,18 @@ import {
   type ConciergeDeps,
 } from "../src/local-orchestrator/concierge.ts";
 import { createConciergeTerminalHub } from "../src/local-orchestrator/concierge-terminal.ts";
-import type { ExecutionRequester } from "../src/local-orchestrator/host-api.ts";
-import { goalBranch } from "../src/local-orchestrator/model.ts";
+import {
+  draftConciergeGoal,
+  type ExecutionRequester,
+} from "../src/local-orchestrator/host-api.ts";
+import {
+  LiveBase,
+  LIVE_BASE_ON_DEMAND_MS,
+} from "../src/local-orchestrator/live-base.ts";
+import {
+  goalBranch,
+  validateGoalContent,
+} from "../src/local-orchestrator/model.ts";
 import { OrchestratorStore } from "../src/local-orchestrator/store.ts";
 import { localMainCommit } from "../src/local-orchestrator/tasks.ts";
 import { MICROSANDBOX_LIMITS } from "../src/microsandbox.ts";
@@ -61,6 +72,7 @@ async function fixture<T>(
     root: string,
     store: OrchestratorStore,
     target: Awaited<ReturnType<typeof resolveTarget>>,
+    bindLiveBase: (current: (() => Promise<string>) | undefined) => void,
   ) => Promise<T>,
 ) {
   // macOS keeps the socket path short under /private/tmp; Linux CI has /tmp.
@@ -69,13 +81,22 @@ async function fixture<T>(
   );
   try {
     const repo = initConfigRepo(join(root, "repo"));
-    const store = OrchestratorStore.open(join(root, "state.db"), () =>
-      localMainCommit(repo, true),
+    let readLiveBase: (() => Promise<string>) | undefined;
+    const store = OrchestratorStore.open(
+      join(root, "state.db"),
+      () => readLiveBase?.() ?? localMainCommit(repo, true),
     );
     try {
       const env = configEnv(root);
       addProject(repo, undefined, env);
-      return await run(repo, store, await resolveTarget(repo, repo, env));
+      return await run(
+        repo,
+        store,
+        await resolveTarget(repo, repo, env),
+        (current) => {
+          readLiveBase = current;
+        },
+      );
     } finally {
       store.close();
     }
@@ -83,8 +104,6 @@ async function fixture<T>(
     await rm(root, { recursive: true, force: true });
   }
 }
-
-const snapshotCommit = "a".repeat(40);
 
 for (const [signal, exitCode] of [
   ["SIGINT", 130],
@@ -227,13 +246,7 @@ for (const [signal, exitCode] of [
           install,
           config: { version: 1 },
           baseImage: ALPINE_3_23.reference,
-          async snapshot() {
-            return {
-              dir: await mkdtemp(join(repoRoot, "snapshot-")),
-              commit: snapshotCommit,
-              files: [],
-            };
-          },
+          snapshot: snapshotConciergeRepo,
           async listen() {
             return { async close() {} };
           },
@@ -301,11 +314,7 @@ for (const cancelled of [false, true]) {
             baseImage: ALPINE_3_23.reference,
             auth,
             install,
-            snapshot: async () => ({
-              dir: await mkdtemp(join(repoRoot, "snapshot-")),
-              commit: snapshotCommit,
-              files: [],
-            }),
+            snapshot: snapshotConciergeRepo,
             async listen() {
               return { async close() {} };
             },
@@ -413,22 +422,22 @@ for (const failure of [undefined, ...failures]) {
           baseImage: ALPINE_3_23.reference,
           auth,
           install,
-          async snapshot(root, session) {
-            step("snapshot");
-            assert.equal(root, repoRoot);
-            assert.equal(session, sessionId);
-            assert.ok(store.isActiveConciergeSession(session));
-            snapshotDir = await mkdtemp(join(repoRoot, "snapshot-"));
-            if (failure === "context") {
-              // A malformed snapshot fixture makes context collection fail before listen.
-              await rm(snapshotDir, { recursive: true });
-              await writeFile(snapshotDir, "not a directory");
-            }
-            return {
-              dir: snapshotDir,
-              commit: snapshotCommit,
-              files: ["README.md"],
-            };
+          snapshot: snapshotConciergeRepo,
+          createLiveBase(options) {
+            snapshotDir = options.mountDir;
+            assert.equal(options.sessionId, sessionId);
+            assert.ok(store.isActiveConciergeSession(options.sessionId));
+            return new LiveBase({
+              ...options,
+              async extract(...args) {
+                step("snapshot");
+                return options.extract(...args);
+              },
+              async context(snapshot) {
+                if (failure === "context") throw new Error("context");
+                return options.context(snapshot);
+              },
+            });
           },
           async listen(options) {
             assert.equal(options.sessionId, sessionId);
@@ -458,6 +467,16 @@ for (const failure of [undefined, ...failures]) {
             },
             async runConcierge(plan, id, use) {
               step("run");
+              const commit = fixtureGit(repoRoot, "rev-parse", "HEAD");
+              assert.equal(
+                await readlink(join(snapshotDir!, "current")),
+                `.commits/${commit}`,
+              );
+              assert.ok(
+                (
+                  await lstat(join(snapshotDir!, ".commits", commit))
+                ).isDirectory(),
+              );
               assert.equal(id, runtimeId);
               assert.deepEqual(plan, {
                 sandbox: {
@@ -512,12 +531,13 @@ for (const failure of [undefined, ...failures]) {
             failure === "end",
           );
           const events = store.listEvents({ subjectId: sessionId, limit: 3 });
-          const snapshotted = failure !== "snapshot";
+          const snapshotted = failure !== "snapshot" && failure !== "context";
+          const snapshotCommit = fixtureGit(repoRoot, "rev-parse", "HEAD");
           assert.deepEqual(
             events.map(({ kind }) => kind),
             [
               ...(failure === "end" ? [] : ["session.ended"]),
-              ...(snapshotted ? ["session.snapshot"] : []),
+              snapshotted ? "session.snapshot" : "session.base-refresh-failed",
               "session.started",
             ],
           );
@@ -528,7 +548,7 @@ for (const failure of [undefined, ...failures]) {
           if (snapshotted)
             assert.deepEqual(
               events.find(({ kind }) => kind === "session.snapshot")?.data,
-              { snapshotCommit },
+              { snapshotCommit, source: "local-main" },
             );
         }
         for (const dir of [snapshotDir, socketDir])
@@ -556,12 +576,14 @@ for (const failure of [undefined, ...failures]) {
 }
 
 test(
-  "an active Concierge registers a Goal against local main and the Planner and first Task use its pin",
+  "drafting after an on-demand refresh plans and runs against the pre-refresh snapshot",
   { timeout: 15_000 },
   async () => {
-    await fixture(async (repoRoot, store, target) => {
+    await fixture(async (repoRoot, store, target, bindLiveBase) => {
+      let now = 0;
       await writeFile(join(repoRoot, "README.md"), "Original main\n");
-      fixtureGit(repoRoot, "add", "README.md");
+      await writeFile(join(repoRoot, "src"), "Original file\n");
+      fixtureGit(repoRoot, "add", ".");
       fixtureGit(repoRoot, "commit", "-m", "Add original README");
       const original = fixtureGit(repoRoot, "rev-parse", "HEAD");
       let api: Parameters<NonNullable<ConciergeDeps["listen"]>>[0];
@@ -588,6 +610,8 @@ test(
           auth,
           install,
           snapshot: snapshotConciergeRepo,
+          createLiveBase: (options) =>
+            new LiveBase({ ...options, clock: () => now }),
           async listen(options) {
             api = options;
             return { async close() {} };
@@ -596,36 +620,85 @@ test(
             async prepareConciergeVolume() {
               return { reused: false };
             },
-            async runConcierge(_plan, id, use) {
+            async runConcierge(plan, id, use) {
+              const interactive = plan.sandbox.interactive;
+              assert.ok(interactive && "snapshotDir" in interactive);
+              const { snapshotDir: mount } = interactive;
+              assert.equal(
+                await readlink(join(mount, "current")),
+                `.commits/${original}`,
+              );
               await use({
                 async attach() {
                   const { sessionId } = api;
-                  const proposal = store.proposeGoal(
-                    {
+                  await writeFile(join(repoRoot, "README.md"), "Pinned main\n");
+                  await rm(join(repoRoot, "src"));
+                  await mkdir(join(repoRoot, "src"));
+                  await writeFile(join(repoRoot, "src", "index.ts"), "");
+                  fixtureGit(repoRoot, "add", ".");
+                  fixtureGit(repoRoot, "commit", "-m", "Advance main");
+                  pinned = fixtureGit(repoRoot, "rev-parse", "HEAD");
+                  fixtureGit(repoRoot, "checkout", "-b", "work", original);
+                  now += LIVE_BASE_ON_DEMAND_MS + 1;
+                  const proposal = await draftConciergeGoal(
+                    validateGoalContent({
                       title: "Goal",
                       description: "",
                       acceptance: ["Pass"],
                       scope: {
-                        paths: task.paths,
+                        paths: [...task.paths, "src"],
                         profiles: [task.profile],
                         actors: [task.actor],
                         maxTasks: 1,
                         budgets,
                       },
-                    },
-                    { kind: "actor", actor: "Concierge", sessionId },
+                    }),
+                    api,
                   );
-                  await writeFile(join(repoRoot, "README.md"), "Pinned main\n");
-                  fixtureGit(repoRoot, "add", "README.md");
-                  fixtureGit(repoRoot, "commit", "-m", "Advance main");
-                  pinned = fixtureGit(repoRoot, "rev-parse", "HEAD");
-                  fixtureGit(repoRoot, "checkout", "-b", "work", original);
+                  assert.ok(typeof proposal === "object");
+                  assert.equal(store.sessionSnapshotCommit(sessionId), pinned);
+                  assert.partialDeepStrictEqual(
+                    store
+                      .listEvents({
+                        subjectId: proposal.id,
+                        limit: 10,
+                      })
+                      .find(({ kind }) => kind === "goal.proposed")?.data,
+                    {
+                      snapshotCommit: original,
+                    },
+                  );
                   const receipt = await store.decideAsync(proposal.id, {
                     digest: proposal.digest,
                     decision: "approve",
                     answerer: { kind: "human", channel: "operator-ui" },
                   });
                   assert.ok(receipt.goalId);
+                  assert.equal(
+                    await readlink(join(mount, "current")),
+                    `.commits/${pinned}`,
+                  );
+                  assert.equal(
+                    await readFile(join(mount, "current", "README.md"), "utf8"),
+                    "Pinned main\n",
+                  );
+                  assert.equal(
+                    await readFile(
+                      join(mount, ".commits", original, "README.md"),
+                      "utf8",
+                    ),
+                    "Original main\n",
+                  );
+                  assert.deepEqual(
+                    store
+                      .listEvents({ subjectId: sessionId, limit: 20 })
+                      .filter(({ kind }) => kind === "session.snapshot")
+                      .map(({ data }) => data),
+                    [pinned, original].map((snapshotCommit) => ({
+                      snapshotCommit,
+                      source: "local-main",
+                    })),
+                  );
                   goalId = receipt.goalId;
                   const newer = fixtureGit(
                     repoRoot,
@@ -654,10 +727,7 @@ test(
                   } finally {
                     clearTimeout(deadline);
                   }
-                  assert.equal(
-                    store.sessionSnapshotCommit(sessionId),
-                    original,
-                  );
+                  assert.equal(store.sessionSnapshotCommit(sessionId), pinned);
                   return { exitCode: 0 };
                 },
               });
@@ -692,14 +762,16 @@ test(
             },
           },
         },
-        { repoRoot, target, model },
+        { repoRoot, target, model, onLiveBase: bindLiveBase },
       );
-      assert.equal(store.getGoal(goalId!)?.planningCommit, pinned!);
+      assert.equal(store.getGoal(goalId!)?.planningCommit, original);
       const registration = store
         .listEvents({ subjectId: goalId!, limit: 20 })
         .find(({ kind }) => kind === "goal.registered");
       assert.partialDeepStrictEqual(registration?.data, {
-        planningCommit: pinned!,
+        planningCommit: original,
+        conciergeCommit: original,
+        baseAtApproval: pinned!,
       });
       const planningId = store.goalDecomposition(goalId!)?.executionId;
       assert.ok(planningId);
@@ -709,18 +781,18 @@ test(
       });
       assert.equal(
         JSON.parse(plannerFiles!["request.json"]!).repositoryCommit,
-        pinned!,
+        original,
       );
-      assert.equal(plannerFiles!["repo/README.md"], "Pinned main\n");
+      assert.equal(plannerFiles!["repo/README.md"], "Original main\n");
       assert.match(plannerFiles!["repo/files.txt"]!, /README\.md/);
-      assert.equal(await workerBase.promise, pinned!);
+      assert.equal(await workerBase.promise, original);
       assert.equal(
         fixtureGit(
           join(target.directory, "repository.git"),
           "rev-parse",
           goalBranch(goalId!),
         ),
-        pinned!,
+        original,
       );
     });
   },
@@ -736,7 +808,6 @@ for (const autoBuild of [undefined, false, true]) {
       );
       fixtureGit(repoRoot, "add", "package.json", "bun.lock");
       fixtureGit(repoRoot, "commit", "-m", "Add Bun inputs");
-      const commit = fixtureGit(repoRoot, "rev-parse", "HEAD");
       const budgets = { maxExecutionMs: 1000, maxRetries: 0, maxTokens: 500 };
       const goal = store.proposeGoal(
         {
@@ -823,11 +894,7 @@ for (const autoBuild of [undefined, false, true]) {
           baseImage: ALPINE_3_23.reference,
           auth,
           install,
-          snapshot: async () => ({
-            dir: await mkdtemp(join(repoRoot, "snapshot-")),
-            commit,
-            files: [],
-          }),
+          snapshot: snapshotConciergeRepo,
           async listen() {
             return { async close() {} };
           },
@@ -1003,11 +1070,7 @@ test("Concierge refuses further Planner work after a failed execution audit writ
       baseImage: ALPINE_3_23.reference,
       auth,
       install,
-      snapshot: async () => ({
-        dir: await mkdtemp(join(repoRoot, "snapshot-")),
-        commit: snapshotCommit,
-        files: [],
-      }),
+      snapshot: snapshotConciergeRepo,
       async listen(options) {
         api = options;
         return { async close() {} };
@@ -1077,6 +1140,9 @@ for (const status of ["interrupted", "tampered", "host-fault"] as const) {
         install,
         async snapshot() {
           return assert.fail("blocked Concierge tried to snapshot");
+        },
+        createLiveBase() {
+          return assert.fail("blocked Concierge tried to create a live base");
         },
         async listen() {
           return assert.fail("blocked Concierge tried to listen");

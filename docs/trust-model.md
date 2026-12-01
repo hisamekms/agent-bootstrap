@@ -56,7 +56,19 @@ access and redact secrets before persistence. Process output by itself
 provides partial observation.
 
 The Concierge runs in an interactive VM with a read-only repository snapshot
-and a named session volume. It reaches the Host API through a dedicated
+and a named session volume. The snapshot holds only tracked files
+materialized from Git objects, never the live checkout, so untracked and
+ignored files, uncommitted edits and `.local` stay out. The host can add
+newer base commits beside the old ones under the same mount and moves the
+`current` symlink by an atomic rename. It writes the mount root only from
+the host and validates each commit ID before using it as a path. With
+publish enabled, the host fetches the base into its private repository
+through the publish Git path, after recording an audit event, and never
+updates the checkout. The mount can also show in-progress `.commits/.tmp-*`
+trees and `.current-*` links; they hold only tracked content of base
+commits. Mounted content is not credential-screened, as before; with
+publish it can include remote commits the operator has not pulled. Tree
+`.gitattributes` cannot alter the materialized files. It reaches the Host API through a dedicated
 Unix socket exposed over vsock. The Host API binds actions to the session
 and reserves approval for the operator.
 
