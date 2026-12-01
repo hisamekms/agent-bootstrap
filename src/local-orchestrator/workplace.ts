@@ -3,7 +3,16 @@ import { createDeviceRegistry } from "../operator-ui/push/devices.ts";
 import { createPushNotifier } from "../operator-ui/push/notifier.ts";
 import type { PushFetch } from "../operator-ui/push/send.ts";
 import { loadOrCreateVapidKeys } from "../operator-ui/push/vapid.ts";
-import { parseConciergeArgs } from "./concierge.ts";
+import {
+  parseConciergeArgs,
+  parseConciergeMode,
+  workplaceCodeRevision,
+} from "./concierge.ts";
+import {
+  createConciergeRecycleController,
+  type ConciergeSessionOptions,
+  type ConciergeSessionResult,
+} from "./concierge-recycle.ts";
 import {
   createConciergeTerminalHub,
   type ConciergeTerminalHub,
@@ -31,24 +40,28 @@ export function parseWorkplaceArgs(args: readonly string[]) {
   };
 }
 
+type WorkplaceOptions = Parameters<typeof listenOperatorApi>[0];
+type WorkplaceBridge = Pick<
+  Parameters<typeof startDevBridge>[0],
+  "allowHostChecks" | "port" | "allowOrigin"
+> & {
+  loadAssets(): Promise<Parameters<typeof startDevBridge>[0]["assets"]>;
+  printUrl(url: string): void;
+  pushFetch?: PushFetch;
+};
+
 export async function runWorkplace<T>(
-  options: Omit<Parameters<typeof listenOperatorApi>[0], "terminal">,
+  options: WorkplaceOptions,
   run: (
     terminal: ConciergeTerminalHub,
     stopOperatorWrites: () => Promise<void>,
     workplaceHandoffDue: () => HandoffDue | undefined,
     onSandboxStarted: (startedAt: number, lifetimeMs: number) => void,
+    canSignal: () => boolean,
   ) => Promise<T>,
-  dev?: Pick<
-    Parameters<typeof startDevBridge>[0],
-    "allowHostChecks" | "port" | "allowOrigin"
-  > & {
-    loadAssets(): Promise<Parameters<typeof startDevBridge>[0]["assets"]>;
-    printUrl(url: string): void;
-    pushFetch?: PushFetch;
-  },
+  dev?: WorkplaceBridge,
 ) {
-  const terminal = createConciergeTerminalHub();
+  const terminal = options.terminal ?? createConciergeTerminalHub();
   let writesStopped = false;
   let handoffDeadline = 0;
   let conciergeLifetime: { startedAt: number; lifetimeMs: number } | undefined;
@@ -101,7 +114,13 @@ export async function runWorkplace<T>(
       }),
       terminal,
       memoryLifetimeHandoffDue: () => {
-        if (conciergeLifetime && !writesStopped && !workplace?.signal.aborted)
+        if (
+          conciergeLifetime &&
+          !writesStopped &&
+          !workplace?.signal.aborted &&
+          (!options.conciergeLifecycle ||
+            options.conciergeLifecycle()?.state === "running")
+        )
           return lifetimeHandoffDue(
             conciergeLifetime.startedAt,
             conciergeLifetime.lifetimeMs,
@@ -141,6 +160,8 @@ export async function runWorkplace<T>(
       (startedAt, lifetimeMs) => {
         conciergeLifetime = { startedAt, lifetimeMs };
       },
+      () =>
+        !writesStopped && !workplace?.signal.aborted && !workplaceHandoffDue(),
     );
   } finally {
     writesStopped = true;
@@ -156,6 +177,74 @@ export async function runWorkplace<T>(
       }
     }
   }
+}
+
+export function runRecyclingWorkplace(
+  options: WorkplaceOptions & {
+    workplace: NonNullable<WorkplaceOptions["workplace"]>;
+    bootstrapRoot: string;
+    mode?: ReturnType<typeof parseConciergeMode>;
+    initialResume?: boolean;
+  },
+  launch: (
+    session: ConciergeSessionOptions & {
+      terminal: ConciergeTerminalHub;
+      stopOperatorWrites: () => Promise<void>;
+      workplaceHandoffDue: () => HandoffDue | undefined;
+    },
+  ) => Promise<ConciergeSessionResult>,
+  dev?: WorkplaceBridge,
+) {
+  const terminal = createConciergeTerminalHub({ managed: true });
+  const { bootstrapRoot, mode = "auto", initialResume, ...api } = options;
+  const staleCode = workplaceCodeRevision(bootstrapRoot);
+  let controller:
+    ReturnType<typeof createConciergeRecycleController> | undefined;
+  return runWorkplace(
+    {
+      ...api,
+      terminal,
+      conciergeLifecycle: () => controller?.status(),
+      restartConcierge: () =>
+        controller ? controller.restart() : "concierge-not-stopped",
+    },
+    async (
+      _terminal,
+      stopOperatorWrites,
+      workplaceHandoffDue,
+      onSandboxStarted,
+      canSignal,
+    ) => {
+      controller = createConciergeRecycleController({
+        terminal,
+        store: api.store,
+        signal: api.workplace.signal,
+        staleCode,
+        mode,
+        ...(initialResume !== undefined && { initialResume }),
+        canSignal,
+        launch: (session) =>
+          launch({
+            ...session,
+            terminal,
+            stopOperatorWrites,
+            workplaceHandoffDue,
+            onSandboxStarted(startedAt, lifetimeMs) {
+              onSandboxStarted(startedAt, lifetimeMs);
+              session.onSandboxStarted(startedAt, lifetimeMs);
+            },
+          }),
+      });
+      try {
+        const result = await controller.run();
+        terminal.exit({ exitCode: result.exitCode });
+        return result;
+      } finally {
+        await stopOperatorWrites();
+      }
+    },
+    dev,
+  );
 }
 
 type Listener = () => void;

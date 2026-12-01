@@ -10,6 +10,7 @@ import { test } from "node:test";
 import { loadWorkplaceAssets } from "../src/operator-ui/assets.ts";
 import {
   runWorkplace,
+  runRecyclingWorkplace,
   workplaceStop,
 } from "../src/local-orchestrator/workplace.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
@@ -355,3 +356,55 @@ test("opening the Workplace stop preview publishes a bounded host reminder befor
     },
   );
 });
+
+test(
+  "Workplace keeps operator reads and shutdown available after Concierge startup fails",
+  { timeout: 5000 },
+  async () => {
+    using fixture = orchestratorFixture("lo-work-", realpathSync("/tmp"));
+    const workplace = new AbortController();
+    const starting = Promise.withResolvers<void>();
+    const running = runRecyclingWorkplace(
+      {
+        store: fixture.store,
+        stateDirectory: fixture.root,
+        target: "/fixture",
+        bootstrapRoot: fixture.root,
+        workplace: { signal: workplace.signal, stop: () => workplace.abort() },
+      },
+      async () => {
+        starting.resolve();
+        throw new Error("fake Concierge startup failure");
+      },
+    );
+    try {
+      await Promise.race([starting.promise, running]);
+      const socket = createConnection(
+        join(fixture.root, "operator", "api.sock"),
+      );
+      const lines = createInterface({ input: socket })[Symbol.asyncIterator]();
+      try {
+        await once(socket, "connect");
+        let id = 0;
+        async function request(method: string) {
+          socket.write(JSON.stringify({ id: ++id, method, params: {} }) + "\n");
+          const reply = JSON.parse((await lines.next()).value!);
+          assert.equal(reply.id, id);
+          return reply;
+        }
+        const { result } = await request("activity.get");
+        assert.equal(result.concierge.state, "stopped");
+        assert.equal(result.concierge.errorCode, "concierge-start-failed");
+        assert.deepEqual((await request("concierge.restart")).error, {
+          code: "concierge-retry-later",
+        });
+        assert.ok((await request("workplace.stopPreview")).result.revision);
+      } finally {
+        socket.destroy();
+      }
+    } finally {
+      workplace.abort();
+      assert.equal((await running).outcome, "cancelled");
+    }
+  },
+);

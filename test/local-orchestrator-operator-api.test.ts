@@ -3240,3 +3240,205 @@ test("the operator can delete screened memory and acknowledge Concierge deletion
     result: { items: [], truncated: false },
   });
 });
+
+test("managed terminal keeps clients, replay and input ownership across a recycle", async () => {
+  const hub = createConciergeTerminalHub({ managed: true });
+  const before = Promise.withResolvers<TerminalExit>();
+  const after = Promise.withResolvers<TerminalExit>();
+  const received: { method: string; params: { code?: string } | object }[] = [];
+  const owner = (event: (typeof received)[number]) => received.push(event);
+  const terminal = { write() {}, resize() {} };
+  const signalId = "f".repeat(32);
+  const onAbortPaste = () => false;
+  hub.data(Buffer.from("❯ 1. Confirm"));
+  hub.start({ terminal, finished: before.promise });
+  assert.throws(
+    () => hub.pasteLifecycleSignal(signalId, onAbortPaste),
+    /unavailable/,
+  );
+  hub.data(Buffer.from("\x1b[2J"));
+  hub.data(Buffer.from(" ".repeat(4100)));
+  hub.data(Buffer.from(" Do you want to continue?"));
+  hub.data(Buffer.from("\r\n❯ "));
+  assert.throws(
+    () => hub.pasteLifecycleSignal(signalId, onAbortPaste),
+    /unavailable/,
+  );
+  hub.data(Buffer.from("\x1b[2J"));
+  hub.attach(owner);
+  hub.data(Buffer.from("old output"));
+  hub.write(Buffer.from("draft"));
+  assert.throws(
+    () => hub.pasteLifecycleSignal(signalId, onAbortPaste),
+    /unavailable/,
+  );
+  hub.write(Buffer.from("\r"));
+  hub.data(Buffer.from("sent"));
+  assert.throws(
+    () => hub.pasteLifecycleSignal(signalId + "\n", onAbortPaste),
+    /signal ID/,
+  );
+  hub.pasteLifecycleSignal(signalId, onAbortPaste);
+  hub.data(Buffer.from("\r"));
+  hub.data(
+    Buffer.from(`\x1b[2K❯ [agent-bootstrap host lifecycle signal ${signalId}]`),
+  );
+  hub.submitLifecycleSignal();
+  hub.beginRecycle();
+  assert.equal(hub.status, "terminal-restarting");
+  assert.equal(hub.ownsInput(owner), true);
+  assert.throws(() => hub.write(Buffer.from("hi")), /terminal-restarting/);
+  assert.throws(() => hub.resize(80, 24), /terminal-restarting/);
+  hub.start({ terminal, finished: after.promise });
+  before.resolve({ exitCode: null });
+  await before.promise;
+  hub.finishRecycle();
+  assert.equal(hub.status, "ready");
+  assert.equal(hub.ownsInput(owner), true);
+  hub.data(Buffer.from("new output"));
+  assert.match(
+    Buffer.from(hub.attach(owner), "base64").toString(),
+    /old output[\s\S]*Concierge VM restart[\s\S]*new output/,
+  );
+  assert.deepEqual(
+    received
+      .filter(({ method }) => method === "concierge.notice")
+      .map(({ params }) => params),
+    [
+      { code: "host-signal" },
+      { code: "recycle-started" },
+      { code: "recycle-finished" },
+    ],
+  );
+  assert.equal(
+    received.some(({ method }) => method === "concierge.exit"),
+    false,
+  );
+  hub.exit({ exitCode: 0 });
+  assert.deepEqual(received.at(-1), {
+    method: "concierge.exit",
+    params: { exitCode: 0 },
+  });
+});
+
+test(
+  "operator concierge.restart validates parameters, publishes state and respects write stop",
+  { timeout: 5000 },
+  async () => {
+    const { state, options, path } = socketFixture();
+    using _fixture = state;
+    let attempts = 0;
+    const concierge = {
+      state: "stopped",
+      automaticSignalEnabled: true,
+      errorCode: "concierge-start-failed",
+      nextRetryAt: "2026-12-01T12:00:00.000Z",
+    } as const;
+    const api = await listenOperatorApi({
+      ...options,
+      conciergeLifecycle: () => concierge,
+      restartConcierge: () => {
+        attempts++;
+      },
+    });
+    try {
+      const client = await operatorClient(path, "");
+      try {
+        assert.deepEqual(
+          (await client.request("activity.get")).result.concierge,
+          concierge,
+        );
+        assert.deepEqual(
+          (await client.request("concierge.restart", { force: true })).error,
+          { code: "invalid-params" },
+        );
+        assert.deepEqual(
+          (await client.request("concierge.restart")).result,
+          {},
+        );
+        await api.stopWrites();
+        assert.deepEqual((await client.request("concierge.restart")).error, {
+          code: "workplace-stopping",
+        });
+        assert.equal(attempts, 1);
+        assert.deepEqual(
+          (await client.request("activity.get")).result.concierge,
+          concierge,
+        );
+      } finally {
+        client.socket.destroy();
+      }
+    } finally {
+      await api.close();
+    }
+  },
+);
+
+test("terminal draft tracking distinguishes editing, controls and observed submit", () => {
+  const hub = createConciergeTerminalHub({ managed: true });
+  hub.start({
+    terminal: { write() {}, resize() {} },
+    finished: new Promise(() => {}),
+  });
+  const write = (data: string) => hub.write(Buffer.from(data));
+  const output = () => hub.data(Buffer.from("redraw"));
+  const draft = (expected: boolean) =>
+    assert.equal(hub.activity.pendingDraft, expected);
+  for (const control of [
+    "\x1b[I",
+    "\x1b[O",
+    "\x1b[A",
+    "\x1bOD",
+    "\x1b",
+    "\x1b[<0;10;8M",
+    "\x1b[M !!",
+    "\x03",
+    "\x15",
+  ]) {
+    write(control);
+    draft(false);
+  }
+  write("本文");
+  draft(true);
+  for (const newline of ["\x1b\r", "\\\r", "combined\r\n", "abc\rx"]) {
+    write(newline);
+    output();
+    draft(true);
+  }
+  write("\\");
+  write("\r");
+  output();
+  draft(true);
+  write("\x1b");
+  write("\r");
+  output();
+  draft(true);
+  write("\r");
+  draft(true);
+  write("\x1b[I");
+  output();
+  draft(false);
+  write("\x1b[200~\x1b[201~");
+  draft(true);
+  write("\x1b[200~first\rsecond\x1b[201~");
+  write("\x15");
+  write("\x7f");
+  output();
+  draft(true);
+  write("追加\r");
+  draft(true);
+  output();
+  draft(false);
+  write("\x1b[20");
+  write("0~first\r");
+  output();
+  draft(true);
+  write("second\x1b[20");
+  write("1~\r");
+  draft(true);
+  output();
+  draft(false);
+  write("draft");
+  write("\x03");
+  draft(false);
+});

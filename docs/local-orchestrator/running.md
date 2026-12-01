@@ -1442,8 +1442,71 @@ Workplace にも通知が出る。Workplace の終了確認を開くと、`get_i
 `get_inbox` の `memory` に `error` と `next` が出る。
 寿命の通知と終了確認には「Concierge に handoff の更新を頼む」ボタンがある。
 人がボタンを押すと、ホストは記憶の内容を含まない定型文を端末に下書きし、
-人が Enter で送信する。ホストが自動で端末に入力したり送信したりすることはない。
-Workplace の終了は人が確認した時点で進み、OS の終了シグナルでも既存の停止処理に移る。
+人が Enter で送信する。
+
+Workplace は Concierge の VM を寿命の前に入れ替える。新しいセッションでは
+`/state` の会話を継続し、最新の記憶を読み込む。ブラウザーの接続先や端末の入力権は
+引き継がれ、入れ替え中の入力は受け付けない。Workplace パネルには直近の入れ替えの
+時刻と結果が残る。
+
+寿命の通知が出てから、auto モードで端末への入力が 2 分以上なく、出力が 30 秒以上なく、
+未送信の下書きやその Concierge が依頼した実行中の actor がいないときに、ホストが
+引き継ぎを自動で依頼する。最後の画面消去や切り替えから画面下部の空行を除く 8 行に
+対話メニューが見えている間は貼り付けを見送る。ホストは英小文字だけの ID を記録してから
+定型文を貼り付ける。貼り付け後は同じ画面下部と貼り付け以降の出力を確認する。
+5 秒以内に入力行の先頭（プロンプト記号や空白の後）で定型文のラベルと ID の先頭を
+確認でき、メニューの表示や人の入力がなければ、送信を監査に記録してから Enter を送る。
+検証を中断した場合は、貼り付けた定型文だけが入力行にあり、カーソルが末尾にあると
+確認できた場合にだけ定型文を消す。エコーを確認できない場合や対話メニューや人の入力で
+中断した場合は、中断を記録し、そのセッションでの自動入力を打ち切り、寿命の残り 3 分
+まで待つ。監査を書き込めない場合は Enter を送らず入れ替えを試みる。
+未送信の下書きは Ctrl-C か、貼り付け外の Enter に続く
+端末出力で送信を確認したときに解除する。Ctrl-U や Backspace の後も下書きありとして扱う。
+auto 以外のモードでは `get_inbox` に
+引き継ぎ予定を出す。Workplace の終了用の通知が優先され、その間は自動送信しない。
+
+Concierge は `get_inbox` の `memory.handoffDue.signalId` と照合し、引き継ぎを
+更新する。ホストは同じセッションによる引き継ぎの更新を確認し、その後に出力が
+30 秒間途切れるまで最大 3 分待つ。送信の待機後は実行中の作業が終わるのを待つ。
+VM の寿命が残り 3 分になれば停止を始める。入れ替え時は、古い ActorRunner の終了を
+待ってから次の Concierge を起動する。この待機に時間制限はなく、待機中は Concierge を
+利用できず、Workplace パネルにタスクの終了待ちと表示される。待機を切り上げるには
+Workplace を停止する。その場合は ActorRunner の待機を最大 6 分（360 秒）とする。
+バックエンドで寿命切れになった場合も、10 分以上動いたセッションは入れ替える。
+
+Concierge の起動や停止に失敗したときや、VM が途中で異常終了したときは、
+Workplace で引き続き確認や操作ができる。画面に理由と「Concierge を再試行」が
+表示される。再試行までの待ち時間は最初は 30 秒で、失敗が続くと 2 倍ずつ、
+最大 15 分まで延びる。10 分以上動いたセッションの後は 30 秒に戻る。
+会話を継続する起動で端末が準備できてから 10 分未満で非ゼロ終了した場合、次回の
+手動再試行は新しい会話で開始し、引き継ぎメモリを読み込む。
+古い VM の削除に失敗した場合、再試行では削除を確認してから新しい VM を起動する。
+セッション終了の記録や API、スナップショット、ソケットの後処理で例外が発生した場合も、
+予定された入れ替えを中断して Concierge を停止状態にする。
+
+`concierge-cleanup-required` が表示された場合は次の手順で復旧する。
+
+1. Workplace を停止する。
+2. ホスト監査で対象の Concierge の呼び出しに紐づくサンドボックス ID を確認する。
+   起動時と同じ `MSB_HOME` で対応する残存 VM をホストの Microsandbox 管理手順で
+   確認・削除する。Concierge の状態ボリューム
+   `lo-concierge-<name の先頭 40 文字>-<project ID>` は保持する。
+   この状態ボリューム専用の agent-bootstrap 修復コマンドはない。
+3. 暗号化マウントを使っている場合は project の mount 設定の `volume` 名を確認し、
+   `agent-bootstrap volume status <name>` と `agent-bootstrap doctor` でリースの
+   stale 状態を確認する。残存 VM や他の実行、ボリュームシェルが終了したことを
+   ホストで確認してから、`agent-bootstrap volume detach <name> --force` で
+   stale なリースを解除する。
+4. Workplace を起動する。
+
+Claude Code を正常終了した場合は Workplace も終了する。Workplace は人が終了を
+確認したときと、OS の終了シグナルを受けたときにも停止する。
+
+Workplace の起動時と以後 10 分ごとに、起動時の agent-bootstrap のコミットに
+含まれないローカルの `main` があるか確認する。更新があれば Workplace パネルに
+再起動が必要と表示する。確認にはローカルの Git 情報を使う。各 Concierge セッションの
+終了時と Workplace の終了時に監査をエクスポートする。セッション終了時のエクスポートに
+失敗した場合は未エクスポートとして記録し、Workplace は稼働を続ける。
 
 ### Private execution settings and Workplace policy
 
@@ -1451,7 +1514,11 @@ The target's private `local.json` stays terminal-only. It controls what
 the host executes and grants, including `hostChecks`, `secretEnv`, auth,
 mounts, egress, environment, verification argv and triggers, and
 `publish.remote`. A browser session cannot change host execution, which
-secrets or network it grants, or where it publishes.
+secrets or network it grants, or where it publishes. Set the Concierge VM
+lifetime in this file with `"concierge": { "lifetimeMinutes": 480 }`.
+It accepts an integer from 60 to 720 and defaults to 480 minutes. The host
+reads it at the start of each Concierge session. A change takes effect the
+next time a session starts, including after a Workplace recycle.
 
 Set `concierge.baseTreesMaxBytes` in user configuration or the target's
 private `local.json` to an integer from 0 to 1 TiB in bytes. The target's

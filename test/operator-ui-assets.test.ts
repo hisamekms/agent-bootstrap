@@ -55,6 +55,7 @@ test("the workplace serves self-contained assets under its strict CSP", async ()
   assert.match(html, /id="pairing"[^>]*hidden/);
   assert.match(html, /id="settings-notifications"[^>]*>通知/);
   assert.match(html, /id="notification-settings"[^>]*hidden/);
+  assert.match(html, /id="concierge-lifecycle-notice"[^>]*hidden/);
   assert.doesNotMatch(html, /<style\b|\s(?:style|on[a-z]+)\s*=/i);
   assert.match(html, /id="host-tabs" role="tablist"/);
   assert.deepEqual(
@@ -124,6 +125,10 @@ test("the workplace serves self-contained assets under its strict CSP", async ()
   assert.match(js, /読んだ内容で確定します/);
   assert.match(js, /activity\.subscribe/);
   assert.match(js, /activity\.changed/);
+  assert.match(js, /concierge\.restart/);
+  assert.match(js, /ホストからの通知を Concierge に送りました/);
+  assert.match(js, /Concierge の VM を入れ替えました（会話は継続）/);
+  assert.match(js, /agent-bootstrap の main が更新されています/);
   assert.doesNotMatch(js, /接続の詳細を開く/);
   assert.match(js, /内容が変わりました。もう一度確認してください/);
   assert.match(js, /資格情報のような文字列を含むため隠しました/);

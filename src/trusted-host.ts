@@ -56,6 +56,7 @@ import {
   isDebugMount,
   INTERACTIVE_MAX_LIFETIME_MS,
   isConciergeVolumeName,
+  isSandboxCancellation,
   isTerminalSize,
   permitsProviderHeader,
   sameProvider,
@@ -118,6 +119,19 @@ import {
 } from "./verification-output.ts";
 
 type Operation = NonNullable<AuditInput["operation"]>;
+type InteractiveFailure =
+  | "lifetime-expired"
+  | "cleanup-failed"
+  | "concierge-cleanup-required"
+  | "concierge-session-failed";
+
+type ConciergeCleanup = {
+  invocationId: string;
+  handle: SandboxHandle;
+  leases: MountLease[];
+  recovery?: Promise<boolean>;
+};
+
 type RunFailureCode = ClaudeFailureCode | CodexFailureCode;
 
 type Outcome = NonNullable<AuditInput["outcome"]>;
@@ -345,6 +359,7 @@ type Invoke = {
   readonly sandbox: SandboxSpec;
   readonly context: ExecutionContext | undefined;
   readonly options: TrustedHostRunOptions | undefined;
+  readonly interactiveSignal?: AbortSignal;
   readonly shellMount?: string;
   readonly debugEgress?: readonly HostPort[];
 } & (
@@ -455,6 +470,8 @@ export class TrustedHost {
       readonly gateway: HostGateway;
     }
   >();
+  // A failed create can leave a sandbox without returning a usable handle.
+  readonly #conciergeCleanup = new Map<string, ConciergeCleanup | null>();
   #observerFailures = 0;
 
   /** Omitting options retains the existing mandatory audit for offline callers. */
@@ -738,12 +755,12 @@ export class TrustedHost {
     id: string,
     use: (terminal: ConciergeTerminal) => Promise<T>,
     context?: ExecutionContext,
-    options?: TrustedHostRunOptions,
+    options?: TrustedHostRunOptions & { signal?: AbortSignal },
   ): Promise<{
     id: string;
     outcome: Outcome;
     value?: T;
-    code?: RunFailureCode;
+    code?: RunFailureCode | InteractiveFailure;
   }> {
     const attach = this.#sandbox.attachTerminal?.bind(this.#sandbox);
     const {
@@ -785,6 +802,45 @@ export class TrustedHost {
       throw new Error(
         "Concierge requires an audited interactive sandbox with the Anthropic API provider",
       );
+    options?.signal?.throwIfAborted();
+    const volume = interactive.stateVolume;
+    const pendingCleanup = this.#conciergeCleanup.get(volume);
+    if (
+      (pendingCleanup &&
+        !(await (pendingCleanup.recovery ??= this.#recoverConciergeCleanup(
+          volume,
+          pendingCleanup,
+        ).finally(() => {
+          delete pendingCleanup.recovery;
+        })))) ||
+      pendingCleanup === null
+    ) {
+      const audit = this.#required.audit;
+      const code =
+        this.#conciergeCleanup.get(volume) === null
+          ? "concierge-cleanup-required"
+          : "cleanup-failed";
+      try {
+        for (const event of [
+          { kind: "invocation.started" },
+          { kind: "operation.requested", operation: "sandbox.create" },
+          {
+            kind: "operation.denied",
+            operation: "sandbox.create",
+            outcome: "denied",
+          },
+          { kind: "invocation.finished", outcome: "denied" },
+        ] as const) {
+          if (!audit.isV5Writable) throw new HostAuditError(id);
+          await audit.append({ ...event, invocationId: id, role: "Concierge" });
+        }
+        if (!audit.isV5Writable) throw new HostAuditError(id);
+      } catch {
+        throw new HostAuditError(id);
+      }
+      return { id, outcome: "failed", code };
+    }
+    options?.signal?.throwIfAborted();
     const sandbox: SandboxSpec = {
       profile,
       ...(provider ? { provider } : {}),
@@ -797,7 +853,7 @@ export class TrustedHost {
       ...(tools ? { tools: tools.map((tool) => ({ ...tool })) } : {}),
       maxLifetimeMs: maxLifetimeMs ?? DEFAULT_CONCIERGE_LIFETIME_MS,
     };
-    const { outcome, value, code } = await this.#invoke({
+    const { outcome, value, code, interactiveFailure } = await this.#invoke({
       id,
       role: "Concierge",
       sandbox,
@@ -806,10 +862,59 @@ export class TrustedHost {
       context:
         context === undefined ? undefined : parseExecutionContext(context),
       options,
+      ...(options?.signal && { interactiveSignal: options.signal }),
     });
+    const failure = interactiveFailure ?? code;
     return outcome === "ok"
       ? { id, outcome, value: value as T }
-      : { id, outcome, ...(code ? { code } : {}) };
+      : { id, outcome, ...(failure ? { code: failure } : {}) };
+  }
+
+  async #recoverConciergeCleanup(volume: string, pending: ConciergeCleanup) {
+    const { invocationId, handle } = pending;
+    const audit = this.#required!.audit;
+    const ensureAudit = () => {
+      if (!audit.isV5Writable) throw new HostAuditError(invocationId);
+    };
+    const append = async (event: Pick<AuditInput, "kind" | "outcome">) => {
+      ensureAudit();
+      try {
+        await audit.append({
+          ...event,
+          invocationId,
+          role: "Concierge",
+          operation: "sandbox.destroy",
+        });
+      } catch {
+        throw new HostAuditError(invocationId);
+      }
+      ensureAudit();
+    };
+    await append({ kind: "operation.requested" });
+    await append({ kind: "operation.allowed" });
+    let removed = false;
+    try {
+      await this.#sandbox.destroy(handle);
+      removed = true;
+    } catch {
+      // The fixed cleanup status leaves the original handle available for another retry.
+    }
+    await append({
+      kind: "operation.finished",
+      outcome: removed ? "ok" : "failed",
+    });
+    if (!removed) return false;
+    let released = true;
+    for (const lease of pending.leases) {
+      try {
+        lease.finish();
+      } catch {
+        released = false;
+      }
+    }
+    if (released) this.#conciergeCleanup.delete(volume);
+    else this.#conciergeCleanup.set(volume, null);
+    return released;
   }
 
   async runVolumeShell(name: string) {
@@ -1091,6 +1196,7 @@ export class TrustedHost {
   async #invoke(input: Invoke): Promise<{
     outcome: Outcome;
     code?: RunFailureCode;
+    interactiveFailure?: InteractiveFailure;
     artifacts?: CollectedArtifacts;
     collectionFailed?: true;
     response?: Uint8Array;
@@ -1134,6 +1240,12 @@ export class TrustedHost {
     )
       throw new Error("Mounts are assigned by the trusted host");
 
+    const conciergeVolume =
+      role === "Concierge" &&
+      sandbox.interactive &&
+      "vsock" in sandbox.interactive
+        ? sandbox.interactive.stateVolume
+        : undefined;
     const claude =
       sandbox.claude && role !== "Verification" && role !== "Coordinator"
         ? this.#claude
@@ -1469,14 +1581,27 @@ export class TrustedHost {
     let createAuthorized = false;
     let orphanedSandbox = false;
     let code: RunFailureCode | undefined;
+    let interactiveFailure: InteractiveFailure | undefined;
+    const recordConciergeError = (error: unknown) => {
+      if (
+        role === "Concierge" &&
+        input.interactiveSignal &&
+        !isSandboxCancellation(error, input.interactiveSignal)
+      )
+        interactiveFailure ??= "concierge-session-failed";
+    };
     let leaseNext: string | undefined;
     let reportedVolumeCode: ClaudeFailureCode | undefined;
     const leases: MountLease[] = [];
     const finishLeases = (quarantine: boolean) => {
+      const recovery =
+        conciergeVolume && this.#conciergeCleanup.get(conciergeVolume);
       for (const lease of leases.splice(0).reverse()) {
         try {
-          if (quarantine) lease.quarantine();
-          else lease.finish();
+          if (quarantine) {
+            if (recovery) recovery.leases.push(lease);
+            lease.quarantine();
+          } else lease.finish();
         } catch (error) {
           report(error);
         }
@@ -1794,6 +1919,7 @@ export class TrustedHost {
               // Mark leases that may outlive an incomplete backend create.
               for (const lease of leases) lease.prepare();
               ensureAudit();
+              input.interactiveSignal?.throwIfAborted();
               handle = await required.runtime.createBound(
                 Object.freeze({ ...spec, expectedNetRuleDigest: digest }),
                 sandboxId,
@@ -1811,6 +1937,10 @@ export class TrustedHost {
           if (error instanceof HostAuditError) throw error;
           orphanedSandbox =
             error instanceof SandboxRuntimeError && error.cleanupFailed;
+          if (orphanedSandbox && conciergeVolume) {
+            this.#conciergeCleanup.set(conciergeVolume, null);
+            interactiveFailure = "concierge-cleanup-required";
+          } else recordConciergeError(error);
           failure = { error };
           if (
             siwcWorker &&
@@ -1908,6 +2038,13 @@ export class TrustedHost {
           } catch (error) {
             if (error instanceof HostAuditError) throw error;
             attachFailure = { error };
+            if (
+              role === "Concierge" &&
+              error instanceof SandboxRuntimeError &&
+              error.code === "lifetime-expired"
+            )
+              interactiveFailure = "lifetime-expired";
+            else recordConciergeError(error);
             attachOutcome =
               error instanceof SandboxRuntimeError &&
               (error.code === "lifetime-expired" || error.code === "timed-out")
@@ -2026,6 +2163,7 @@ export class TrustedHost {
           ]);
           if (result === expired) {
             accepting = false;
+            if (role === "Concierge") interactiveFailure = "lifetime-expired";
             // The attach races the same deadline and can finish auditing even
             // if the adapter has yet to stop its terminal client.
             await Promise.race([
@@ -2040,6 +2178,7 @@ export class TrustedHost {
           }
         } catch (error) {
           if (error instanceof HostAuditError) throw error;
+          recordConciergeError(error);
           if (outcome === "ok") outcome = "failed";
         } finally {
           accepting = false;
@@ -2416,7 +2555,16 @@ export class TrustedHost {
         } catch (error) {
           if (error instanceof HostAuditError) throw error;
           destroyed = "failed";
-          if (role === "Verification" && outcome === "timed-out") {
+          if (conciergeVolume) {
+            this.#conciergeCleanup.set(conciergeVolume, {
+              invocationId: id,
+              handle,
+              leases: [],
+            });
+            finishLeases(true);
+            interactiveFailure = "cleanup-failed";
+            outcome = "failed";
+          } else if (role === "Verification" && outcome === "timed-out") {
             cleanupFailedSandboxId = handle.id;
           } else if ("plan" in input || outcome === "ok") {
             outcome = "failed";
@@ -2512,6 +2660,7 @@ export class TrustedHost {
       return {
         outcome,
         ...(code ? { code } : {}),
+        ...(interactiveFailure ? { interactiveFailure } : {}),
         ...(artifacts ? { artifacts } : {}),
         ...(collectionFailed ? { collectionFailed } : {}),
         ...(response ? { response } : {}),
@@ -2533,6 +2682,14 @@ export class TrustedHost {
             sandboxDestroyed = true;
           } catch {
             // The adapter's sandbox lifetime bounds failed emergency cleanup.
+            if (conciergeVolume) {
+              this.#conciergeCleanup.set(conciergeVolume, {
+                invocationId: id,
+                handle,
+                leases: [],
+              });
+              finishLeases(true);
+            }
           }
         }
         await closing;

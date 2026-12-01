@@ -2681,6 +2681,7 @@ export function createPreviewMethods(
       return { id };
     },
     "problem.list": ({ includeResolved }) => problems(includeResolved),
+    "concierge.restart": unavailable,
     "concierge.attach": () => ({
       replay: Buffer.from(
         "Workplace preview\r\nConcierge is available as a placeholder.\r\n",

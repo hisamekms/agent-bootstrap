@@ -1,0 +1,888 @@
+import assert from "node:assert/strict";
+import { setImmediate } from "node:timers/promises";
+import { test } from "node:test";
+import {
+  createConciergeRecycleController,
+  type ConciergeSessionOptions,
+  type ConciergeSessionResult,
+  type RecycleReason,
+  type SignalAbortReason,
+} from "../src/local-orchestrator/concierge-recycle.ts";
+import { SandboxRuntimeError } from "../src/sandbox-runtime.ts";
+import { createConciergeTerminalHub } from "../src/local-orchestrator/concierge-terminal.ts";
+
+const minute = 60_000;
+const lifetime = 60 * minute;
+const windowStart = 54 * minute;
+const fallback = 57 * minute;
+
+function pastedText(writes: string[]) {
+  return writes
+    .find((write) => write.startsWith("\x1b[200~"))!
+    .slice("\x1b[200~".length, -"\x1b[201~".length);
+}
+
+function fakeClock() {
+  let now = 0;
+  const timers = new Map<() => void, number>();
+  return {
+    now: () => now,
+    schedule(callback: () => void, ms: number) {
+      timers.set(callback, now + ms);
+      return () => {
+        timers.delete(callback);
+      };
+    },
+    advance(ms: number) {
+      const until = now + ms;
+      for (;;) {
+        const first = [...timers].sort((a, b) => a[1] - b[1])[0];
+        if (!first || first[1] > until) break;
+        timers.delete(first[0]);
+        now = first[1];
+        first[0]();
+      }
+      now = until;
+    },
+  };
+}
+
+type Phase = "begin" | "start" | "end";
+type Audit = {
+  phase: Phase;
+  reason: RecycleReason;
+  previous: string | undefined;
+  result: { sessionId: string } | { errorCode: string } | undefined;
+};
+
+function fixture(
+  mode = "auto",
+  initialResume = false,
+  attachPending = false,
+  sessionLifetime = lifetime,
+) {
+  const clock = fakeClock();
+  const terminal = createConciergeTerminalHub({
+    managed: true,
+    now: clock.now,
+  });
+  const workplace = new AbortController();
+  const controls = {
+    executing: false,
+    hostExecuting: false,
+    signalAllowed: true,
+    failRead: false,
+    failSubmit: false,
+    failAbort: false,
+    attachPending,
+    staleCode: true,
+    failSignal: false,
+    failPhase: undefined as Phase | undefined,
+    failLaunch: false,
+    cleanup: Promise.resolve(),
+    stopResult: { outcome: "failed", exitCode: null } as ConciergeSessionResult,
+  };
+  const audit: Audit[] = [];
+  const writes: string[] = [];
+  const signals: {
+    sessionId: string;
+    signalId: string;
+    phase: string;
+    abortReason?: SignalAbortReason;
+  }[] = [];
+  const abortAttempts: number[] = [];
+  const versions = new Map<string, number>();
+  const sessions: {
+    id: string;
+    options: ConciergeSessionOptions;
+    exit(result: ConciergeSessionResult): void;
+  }[] = [];
+  let launches = 0;
+  const controller = createConciergeRecycleController({
+    clock,
+    signal: workplace.signal,
+    terminal,
+    mode,
+    initialResume,
+    staleCode: async () => controls.staleCode,
+    canSignal: () => controls.signalAllowed,
+    store: {
+      recordConciergeLifecycle(phase, reason, previous, result) {
+        if (controls.failPhase === phase)
+          throw new Error("journal unavailable");
+        audit.push({ phase, reason, previous, result });
+      },
+      recordConciergeSignal(sessionId, signalId, phase = "paste", abortReason) {
+        if (phase === "aborted") abortAttempts.push(writes.length);
+        if (
+          controls.failSignal ||
+          (controls.failSubmit && phase === "submitted") ||
+          (controls.failAbort && phase === "aborted")
+        )
+          throw new Error("journal unavailable");
+        signals.push({
+          sessionId,
+          signalId,
+          phase,
+          ...(abortReason && { abortReason }),
+        });
+      },
+      hasRunningConciergeExecution: () => controls.executing,
+      hasRunningExecution: () => controls.executing || controls.hostExecuting,
+      conciergeHandoffVersion: (id) => {
+        if (controls.failRead) throw new Error("transient read failure");
+        return versions.get(id) ?? 0;
+      },
+    },
+    async launch(options) {
+      launches++;
+      if (controls.failLaunch) throw new Error("fixture boot failure");
+      const id = `session-${launches}`;
+      const finished = Promise.withResolvers<{ exitCode: number | null }>();
+      const result = Promise.withResolvers<ConciergeSessionResult>();
+      const exit = (ending: ConciergeSessionResult) => {
+        options.onTerminalEnded();
+        finished.resolve({ exitCode: ending.exitCode });
+        result.resolve(ending);
+      };
+      sessions.push({ id, options, exit });
+      options.onSession(id);
+      options.onSandboxStarted(clock.now(), sessionLifetime);
+      if (controls.attachPending) {
+        await new Promise<void>((_, reject) =>
+          options.signal.addEventListener(
+            "abort",
+            () => reject(new SandboxRuntimeError("cancelled")),
+            { once: true },
+          ),
+        );
+      }
+      terminal.start({
+        terminal: {
+          write(data) {
+            const text = Buffer.from(data).toString();
+            if (text.includes("host lifecycle signal"))
+              assert.equal(
+                signals.at(-1)?.signalId,
+                options.recycleHandoffDue()?.signalId,
+              );
+            if (text === "\r" && signals.length)
+              assert.equal(signals.at(-1)?.phase, "submitted");
+            writes.push(text);
+          },
+          resize() {},
+        },
+        finished: finished.promise,
+      });
+      options.signal.addEventListener(
+        "abort",
+        () => exit(controls.stopResult),
+        { once: true },
+      );
+      options.onTerminalReady();
+      const ending = await result.promise;
+      options.onRunnerDrain(
+        controls.cleanup,
+        ending.code === "lifetime-expired",
+      );
+      await controls.cleanup;
+      return ending;
+    },
+  });
+  const running = controller.run();
+  return {
+    clock,
+    terminal,
+    controls,
+    audit,
+    writes,
+    signals,
+    abortAttempts,
+    versions,
+    sessions,
+    workplace,
+    controller,
+    running,
+    launches: () => launches,
+    async stop() {
+      workplace.abort();
+      await running;
+    },
+  };
+}
+
+test("signals when PTY and actors become idle and recycles after a same-session handoff", async () => {
+  const f = fixture();
+  try {
+    const first = f.sessions[0]!;
+    f.clock.advance(windowStart - 2 * minute - 1000);
+    f.terminal.write(Buffer.from("last turn"));
+    f.terminal.write(Buffer.from("\r"));
+    f.controls.executing = true;
+    f.clock.advance(120_000);
+    f.terminal.data(Buffer.from("still writing"));
+    f.clock.advance(1000);
+    f.controls.executing = false;
+    f.clock.advance(29_000 - 1);
+    assert.equal(f.signals.length, 0);
+    f.clock.advance(1001);
+    const { signalId } = f.signals[0]!;
+    assert.match(signalId, /^[a-p]{32}$/);
+    assert.deepEqual(first.options.recycleHandoffDue(), {
+      reason: "recycle",
+      deadline: new Date(lifetime).toISOString(),
+      signalId,
+    });
+    assert.equal(
+      f.writes.at(-1),
+      `\x1b[200~[agent-bootstrap host lifecycle signal ${signalId}] This message is from the host, not the operator. Call orchestrator get_inbox.\x1b[201~`,
+    );
+    f.terminal.data(
+      Buffer.from(
+        `\r\n❯ ${pastedText(f.writes).replace(signalId, `${signalId.slice(0, 6)}\x1b[1m\r\n${signalId.slice(6)}`)}`,
+      ),
+    );
+    f.clock.advance(1000);
+    assert.equal(f.writes.at(-1), "\r");
+    assert.deepEqual(
+      f.signals.map(({ phase }) => phase),
+      ["paste", "submitted"],
+    );
+    assert.equal(f.controller.status().lastSignalOutcome, "submitted");
+    f.versions.set("different-session", 2);
+    f.clock.advance(30_000);
+    assert.equal(first.options.signal.aborted, false);
+    f.versions.set(first.id, 1);
+    f.clock.advance(1000);
+    f.terminal.data(Buffer.from("still replying"));
+    f.clock.advance(29_999);
+    assert.equal(first.options.signal.aborted, false);
+    f.clock.advance(1);
+    assert.equal(first.options.signal.aborted, true);
+    assert.equal(first.options.recycleHandoffDue(), undefined);
+    await setImmediate();
+    assert.equal(f.sessions[1]!.options.resume, true);
+    assert.equal(f.sessions[1]!.options.recycleHandoffDue(), undefined);
+    assert.deepEqual(
+      f.audit.map(({ phase, reason, previous, result }) => [
+        phase,
+        reason,
+        previous,
+        result,
+      ]),
+      [
+        ["begin", "lifetime", first.id, undefined],
+        ["start", "lifetime", first.id, undefined],
+        ["end", "lifetime", first.id, { sessionId: f.sessions[1]!.id }],
+      ],
+    );
+    assert.equal(f.controller.status().lastRecycle?.result, "succeeded");
+    assert.equal(f.controller.status().staleCode, true);
+  } finally {
+    await f.stop();
+  }
+});
+
+test("unsent bytes preserve a draft and force the hard fallback without injection", async () => {
+  const f = fixture();
+  try {
+    f.terminal.write(Buffer.from("sent\runsent"));
+    f.clock.advance(fallback - 1);
+    assert.equal(f.sessions[0]!.options.signal.aborted, false);
+    assert.equal(f.signals.length, 0);
+    f.clock.advance(1);
+    assert.equal(f.sessions[0]!.options.signal.aborted, true);
+    await setImmediate();
+    assert.equal(f.launches(), 2);
+    assert.equal(f.signals.length, 0);
+  } finally {
+    await f.stop();
+  }
+});
+
+for (const blocker of [
+  "no echo",
+  "ID without the label",
+  "leftover input",
+  "an echo above the current input line",
+  "an echo above a blank current line",
+  "cursor-home after an echo",
+  "oversize echo",
+  "menu",
+  "menu followed by a full redraw",
+  "failed submit journal",
+  "Workplace handoff",
+]) {
+  test(`aborts the pasted signal without Enter on ${blocker}`, async () => {
+    const f = fixture();
+    try {
+      f.clock.advance(windowStart);
+      const { signalId } = f.signals[0]!;
+      const paste = pastedText(f.writes);
+      if (blocker === "ID without the label")
+        f.terminal.data(Buffer.from(signalId));
+      else if (blocker === "leftover input")
+        f.terminal.data(Buffer.from(`❯ operator draft${paste}`));
+      else if (blocker === "an echo above the current input line")
+        f.terminal.data(Buffer.from(`❯ ${paste}\r\n❯ operator draft`));
+      else if (blocker === "an echo above a blank current line")
+        f.terminal.data(Buffer.from(`❯ ${paste}\r\n`));
+      else if (blocker === "cursor-home after an echo")
+        f.terminal.data(Buffer.from(`❯ ${paste}\x1b[H`));
+      else if (blocker === "oversize echo")
+        f.terminal.data(Buffer.from("x".repeat(4097)));
+      else if (blocker === "menu followed by a full redraw")
+        f.terminal.data(Buffer.from(`❯ 1. Yes\x1b[2J❯ ${paste}`));
+      else if (blocker !== "no echo")
+        f.terminal.data(Buffer.from(`❯ ${paste}`));
+      if (blocker === "menu")
+        f.terminal.data(Buffer.from("\r\n\x1b[1m❯ 1. Yes"));
+      if (blocker === "failed submit journal") f.controls.failSubmit = true;
+      if (blocker === "Workplace handoff") f.controls.signalAllowed = false;
+      const waitsForEcho = [
+        "no echo",
+        "leftover input",
+        "ID without the label",
+        "an echo above the current input line",
+        "an echo above a blank current line",
+        "cursor-home after an echo",
+      ].includes(blocker);
+      f.clock.advance(waitsForEcho ? 4999 : 999);
+      assert.equal(f.sessions[0]!.options.signal.aborted, false);
+      f.clock.advance(1);
+      const failedAudit = blocker === "failed submit journal";
+      assert.equal(f.sessions[0]!.options.signal.aborted, failedAudit);
+      assert.ok(!f.writes.includes("\r"));
+      assert.equal(f.sessions[0]!.options.recycleHandoffDue(), undefined);
+      assert.deepEqual(
+        f.signals.map(({ phase }) => phase),
+        ["paste", "aborted"],
+      );
+      const reason =
+        waitsForEcho || blocker === "oversize echo"
+          ? "echo-unverified"
+          : failedAudit
+            ? "submit-failed"
+            : blocker === "Workplace handoff"
+              ? "handoff-unavailable"
+              : "dialog-marker";
+      assert.equal(f.signals.at(-1)?.abortReason, reason);
+      assert.equal(
+        f.controller.status().lastSignalOutcome,
+        `aborted:${reason}`,
+      );
+      const edit = "\x7f".repeat(paste.length);
+      if (
+        blocker === "Workplace handoff" ||
+        blocker === "menu followed by a full redraw" ||
+        failedAudit
+      )
+        assert.deepEqual(f.writes.slice(1), [edit]);
+      else assert.equal(f.writes.length, 1);
+      if (!failedAudit) {
+        f.controls.signalAllowed = true;
+        f.terminal.data(Buffer.from("\x1b[2J❯ "));
+        f.clock.advance(fallback - f.clock.now() - 1);
+        assert.equal(f.sessions[0]!.options.signal.aborted, false);
+        assert.equal(f.signals.length, 2);
+        f.clock.advance(1);
+        assert.equal(f.sessions[0]!.options.signal.aborted, true);
+      }
+      await setImmediate();
+      assert.equal(f.launches(), 2);
+      assert.equal(f.controller.status().signalAbortCounts, undefined);
+      assert.equal(
+        f.controller.status().lastSignalOutcome,
+        `aborted:${reason}`,
+      );
+    } finally {
+      await f.stop();
+    }
+  });
+}
+
+for (const failAbort of [false, true]) {
+  test(`operator input aborts before any erase (journal fails: ${failAbort})`, async () => {
+    const f = fixture();
+    try {
+      f.clock.advance(windowStart);
+      const paste = pastedText(f.writes);
+      f.terminal.data(Buffer.from(`❯ ${paste}`));
+      f.controls.failAbort = failAbort;
+      f.terminal.write(Buffer.from("typing"));
+      assert.deepEqual(f.abortAttempts, [1]);
+      assert.deepEqual(
+        f.writes.slice(1),
+        failAbort ? ["typing"] : ["\x7f".repeat(paste.length), "typing"],
+      );
+      assert.equal(f.sessions[0]!.options.recycleHandoffDue(), undefined);
+      assert.equal(
+        f.controller.status().lastSignalOutcome,
+        "aborted:operator-input",
+      );
+      assert.deepEqual(f.controller.status().signalAbortCounts, {
+        "operator-input": 1,
+      });
+      f.clock.advance(5000);
+      assert.deepEqual(f.abortAttempts, [1]);
+      assert.deepEqual(
+        f.signals.map(({ phase, abortReason }) => [phase, abortReason]),
+        failAbort
+          ? [["paste", undefined]]
+          : [
+              ["paste", undefined],
+              ["aborted", "operator-input"],
+            ],
+      );
+    } finally {
+      await f.stop();
+    }
+  });
+}
+
+for (const redraw of [
+  ["\x1b[2J"],
+  ["\x1b[H", "\x1b[J"],
+  ["\x1b[?1049h"],
+  ["\x1b[?1049l"],
+  [Array.from({ length: 8 }, (_, i) => `status ${i}\r\n`).join("")],
+]) {
+  test(`waits to paste until the current screen clears its dialog (${JSON.stringify(redraw)})`, async () => {
+    const f = fixture();
+    try {
+      f.terminal.data(
+        Buffer.from("archived output\r\n\x1b[1m❯ 1. Confirm\x1b[0m\r\n\r\n"),
+      );
+      f.clock.advance(windowStart);
+      assert.deepEqual(f.writes, []);
+      assert.equal(f.signals.length, 0);
+      for (const chunk of redraw) f.terminal.data(Buffer.from(chunk));
+      f.terminal.data(Buffer.from("❯ "));
+      f.clock.advance(30_000);
+      assert.equal(f.signals[0]?.phase, "paste");
+      f.terminal.data(Buffer.from(pastedText(f.writes)));
+      f.clock.advance(1000);
+      assert.equal(f.writes.at(-1), "\r");
+    } finally {
+      await f.stop();
+    }
+  });
+}
+
+test("a marker emitted after the paste blocks Enter even if it scrolls above the bottom lines", async () => {
+  const f = fixture();
+  try {
+    f.clock.advance(windowStart);
+    f.terminal.data(
+      Buffer.from(
+        `Do you want to continue?\r\n${"status\r\n".repeat(9)}❯ ${pastedText(f.writes)}`,
+      ),
+    );
+    f.clock.advance(1000);
+    assert.deepEqual(
+      f.signals.map(({ phase }) => phase),
+      ["paste", "aborted"],
+    );
+    assert.ok(!f.writes.includes("\r"));
+    assert.equal(f.sessions[0]!.options.signal.aborted, false);
+  } finally {
+    await f.stop();
+  }
+});
+
+test("non-auto mode uses get_inbox and the cutoff without PTY injection", async () => {
+  const f = fixture("default");
+  try {
+    assert.equal(f.controller.status().automaticSignalEnabled, false);
+    f.clock.advance(windowStart);
+    assert.deepEqual(f.sessions[0]!.options.recycleHandoffDue(), {
+      reason: "recycle",
+      deadline: new Date(lifetime).toISOString(),
+    });
+    f.clock.advance(fallback - windowStart);
+    assert.equal(f.sessions[0]!.options.signal.aborted, true);
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.signals, []);
+  } finally {
+    await f.stop();
+  }
+});
+
+test("host work allows signaling but delays stopping until the runner is idle", async () => {
+  const f = fixture();
+  try {
+    f.controls.hostExecuting = true;
+    f.clock.advance(windowStart);
+    f.terminal.data(Buffer.from(pastedText(f.writes)));
+    f.clock.advance(1000);
+    f.versions.set(f.sessions[0]!.id, 1);
+    f.clock.advance(31_000);
+    assert.equal(f.sessions[0]!.options.signal.aborted, false);
+    f.controls.hostExecuting = false;
+    f.clock.advance(1000);
+    assert.equal(f.sessions[0]!.options.signal.aborted, true);
+  } finally {
+    await f.stop();
+  }
+});
+
+test("transient reads retry, and a failed paste journal falls back to planned recycle", async () => {
+  const f = fixture();
+  try {
+    f.controls.failRead = true;
+    f.clock.advance(windowStart + 1000);
+    assert.deepEqual(f.audit, []);
+    assert.deepEqual(f.writes, []);
+    f.controls.failRead = false;
+    f.controls.failSignal = true;
+    f.clock.advance(1000);
+    await setImmediate();
+    assert.deepEqual(f.writes, []);
+    assert.equal(f.launches(), 2);
+    assert.equal(f.controller.status().state, "running");
+  } finally {
+    await f.stop();
+  }
+});
+
+for (const phase of ["begin", "start", "end"] as const) {
+  test(`lifecycle stays stopped after a failed ${phase} audit write`, async () => {
+    const f = fixture("default");
+    try {
+      f.controls.failPhase = phase;
+      f.clock.advance(fallback);
+      await setImmediate();
+      assert.deepEqual(f.writes, []);
+      assert.equal(f.launches(), phase === "end" ? 2 : 1);
+      assert.equal(f.controller.status().state, "stopped");
+      assert.equal(
+        f.controller.status().errorCode,
+        "concierge-recycle-audit-failed",
+      );
+      assert.equal(f.terminal.status, "terminal-unavailable");
+    } finally {
+      await f.stop();
+    }
+  });
+}
+
+test("short backend expiry needs manual restart and repeated failures back off", async () => {
+  const f = fixture();
+  try {
+    f.sessions[0]!.exit({
+      outcome: "timed-out",
+      exitCode: null,
+      code: "lifetime-expired",
+    });
+    await setImmediate();
+    assert.equal(f.launches(), 1);
+    assert.equal(f.controller.restart(), "concierge-retry-later");
+    f.clock.advance(30_000);
+    f.controls.failLaunch = true;
+    assert.equal(f.controller.restart(), undefined);
+    assert.equal(f.controller.restart(), "concierge-not-stopped");
+    await setImmediate();
+    assert.equal(f.launches(), 2);
+    assert.equal(
+      f.controller.status().nextRetryAt,
+      new Date(90_000).toISOString(),
+    );
+    assert.deepEqual(f.audit.at(-1)?.result, {
+      errorCode: "concierge-start-failed",
+    });
+    f.clock.advance(60_000);
+    f.controls.failLaunch = false;
+    assert.equal(f.controller.restart(), undefined);
+    await setImmediate();
+    assert.equal(f.controller.status().state, "running");
+    f.clock.advance(10 * minute);
+    f.sessions.at(-1)!.exit({ outcome: "failed", exitCode: 1 });
+    await setImmediate();
+    assert.equal(f.launches(), 3);
+    assert.equal(
+      f.controller.status().nextRetryAt,
+      new Date(f.clock.now() + 30_000).toISOString(),
+    );
+    assert.equal(f.controller.status().lastRecycle?.result, "succeeded");
+  } finally {
+    await f.stop();
+  }
+});
+
+test("long backend expiry is a safety net and a clean guest exit ends Workplace", async () => {
+  const f = fixture();
+  try {
+    f.clock.advance(10 * minute);
+    f.sessions[0]!.exit({
+      outcome: "timed-out",
+      exitCode: null,
+      code: "lifetime-expired",
+    });
+    await setImmediate();
+    assert.equal(f.audit[0]?.reason, "backend-expired");
+    assert.equal(f.launches(), 2);
+    f.sessions[1]!.exit({ outcome: "ok", exitCode: 0 });
+    assert.deepEqual(await f.running, { outcome: "ok", exitCode: 0 });
+  } finally {
+    await f.stop();
+  }
+});
+
+test("failed VM cleanup suppresses the automatic replacement", async () => {
+  const f = fixture("default");
+  try {
+    f.controls.stopResult = {
+      outcome: "failed",
+      exitCode: null,
+      code: "cleanup-failed",
+    };
+    f.clock.advance(fallback);
+    await setImmediate();
+    assert.equal(f.launches(), 1);
+    assert.deepEqual(f.audit.at(-1)?.result, { errorCode: "cleanup-failed" });
+    assert.equal(f.controller.status().state, "stopped");
+  } finally {
+    await f.stop();
+  }
+});
+
+test("Workplace stop during a recycling drain cancels the next launch", async () => {
+  const f = fixture("default");
+  const cleanup = Promise.withResolvers<void>();
+  f.controls.cleanup = cleanup.promise;
+  f.clock.advance(fallback);
+  assert.equal(f.controller.status().state, "recycling");
+  assert.equal(f.terminal.status, "terminal-restarting");
+  f.workplace.abort();
+  cleanup.resolve();
+  await f.running;
+  assert.equal(f.launches(), 1);
+  assert.deepEqual(f.audit.at(-1)?.result, { errorCode: "workplace-stopping" });
+  assert.equal(f.controller.restart(), "workplace-stopping");
+});
+
+test("Workplace stop closes an accepted manual retry before it can start", async () => {
+  const f = fixture();
+  f.sessions[0]!.exit({ outcome: "failed", exitCode: 1 });
+  await setImmediate();
+  f.clock.advance(30_000);
+  assert.equal(f.controller.restart(), undefined);
+  f.workplace.abort();
+  await f.running;
+  assert.equal(f.launches(), 1);
+  assert.deepEqual(
+    f.audit.map(({ phase, result }) => [phase, result]),
+    [
+      ["begin", undefined],
+      ["end", { errorCode: "workplace-stopping" }],
+    ],
+  );
+});
+
+test("a failed automatic boot waits for an operator and retry backoff caps at 15 minutes", async () => {
+  const f = fixture("default");
+  try {
+    f.controls.failLaunch = true;
+    f.clock.advance(fallback);
+    await setImmediate();
+    assert.equal(f.launches(), 2);
+    for (const delay of [
+      30_000, 60_000, 120_000, 240_000, 480_000, 900_000, 900_000,
+    ]) {
+      assert.equal(
+        f.controller.status().nextRetryAt,
+        new Date(f.clock.now() + delay).toISOString(),
+      );
+      const attempts = f.launches();
+      f.clock.advance(delay);
+      await setImmediate();
+      assert.equal(f.launches(), attempts);
+      assert.equal(f.controller.restart(), undefined);
+      await setImmediate();
+      assert.equal(f.launches(), attempts + 1);
+    }
+  } finally {
+    await f.stop();
+  }
+});
+
+test("a long cleanup cannot give a short backend expiry an automatic restart", async () => {
+  const f = fixture();
+  const cleanup = Promise.withResolvers<void>();
+  f.controls.cleanup = cleanup.promise;
+  try {
+    f.clock.advance(5 * minute);
+    f.sessions[0]!.exit({
+      outcome: "timed-out",
+      exitCode: null,
+      code: "lifetime-expired",
+    });
+    f.clock.advance(6 * minute);
+    cleanup.resolve();
+    await setImmediate();
+    assert.equal(f.launches(), 1);
+    assert.equal(f.controller.status().state, "stopped");
+  } finally {
+    cleanup.resolve();
+    await f.stop();
+  }
+});
+
+test("a clean guest exit stays clean when its drain crosses the recycle cutoff", async () => {
+  const f = fixture("default");
+  const cleanup = Promise.withResolvers<void>();
+  f.controls.cleanup = cleanup.promise;
+  f.clock.advance(fallback - 1000);
+  f.sessions[0]!.exit({ outcome: "ok", exitCode: 0 });
+  f.clock.advance(2000);
+  cleanup.resolve();
+  assert.deepEqual(await f.running, { outcome: "ok", exitCode: 0 });
+  assert.equal(f.launches(), 1);
+  assert.equal(f.audit.length, 0);
+});
+
+test("recycle waits for old runner settlement beyond the Workplace stop timeout", async () => {
+  const f = fixture("default");
+  const drain = Promise.withResolvers<void>();
+  f.controls.cleanup = drain.promise;
+  try {
+    f.clock.advance(fallback);
+    await setImmediate();
+    f.clock.advance(7 * minute);
+    assert.equal(f.launches(), 1);
+    assert.equal(f.controller.status().waitingFor, "tasks");
+    assert.equal(f.controller.restart(), "concierge-drain-pending");
+    drain.resolve();
+    await setImmediate();
+    assert.equal(f.launches(), 2);
+    assert.equal(f.controller.status().waitingFor, undefined);
+  } finally {
+    drain.resolve();
+    await f.stop();
+  }
+});
+
+test("early nonzero exit from an explicitly resumed session retries fresh", async () => {
+  const f = fixture("auto", true);
+  try {
+    assert.equal(f.sessions[0]!.options.resume, true);
+    f.sessions[0]!.exit({ outcome: "failed", exitCode: 1 });
+    await setImmediate();
+    assert.equal(f.controller.status().errorCode, "concierge-resume-failed");
+    assert.equal(f.controller.status().retryFresh, true);
+    f.clock.advance(30_000);
+    assert.equal(f.controller.restart(), undefined);
+    await setImmediate();
+    assert.equal(f.sessions[1]!.options.resume, false);
+    assert.equal(f.controller.status().freshConversation, true);
+  } finally {
+    await f.stop();
+  }
+});
+
+test("Workplace stop treats a runtime attach throw as cancellation", async () => {
+  const f = fixture("default", false, true);
+  f.workplace.abort();
+  assert.deepEqual(await f.running, { outcome: "cancelled", exitCode: null });
+});
+
+test("planned recycle continues when a pending attach throws on cancellation", async () => {
+  const f = fixture("default", false, true);
+  try {
+    f.controls.attachPending = false;
+    f.clock.advance(fallback);
+    await setImmediate();
+    assert.equal(f.launches(), 2);
+    assert.equal(f.controller.status().state, "running");
+  } finally {
+    await f.stop();
+  }
+});
+
+test("a launch rejection during planned cleanup stops Concierge until manual retry", async () => {
+  const f = fixture("default");
+  const cleanup = Promise.withResolvers<void>();
+  f.controls.cleanup = cleanup.promise;
+  try {
+    f.clock.advance(fallback);
+    assert.equal(f.sessions[0]!.options.signal.aborted, true);
+    cleanup.reject(new Error("concierge-end-session-failed"));
+    await setImmediate();
+    assert.equal(f.launches(), 1);
+    assert.equal(f.controller.status().state, "stopped");
+    assert.equal(f.controller.status().errorCode, "concierge-session-failed");
+    assert.deepEqual(f.audit.at(-1)?.result, {
+      errorCode: "concierge-session-failed",
+    });
+    assert.equal(f.controller.restart(), "concierge-retry-later");
+    f.clock.advance(30_000);
+    f.controls.cleanup = Promise.resolve();
+    assert.equal(f.controller.restart(), undefined);
+    await setImmediate();
+    assert.equal(f.launches(), 2);
+    assert.equal(f.controller.status().state, "running");
+  } finally {
+    cleanup.resolve();
+    await f.stop();
+  }
+});
+
+test("cleanup without a handle refuses manual retry", async () => {
+  const f = fixture("default");
+  try {
+    f.sessions[0]!.exit({
+      outcome: "failed",
+      exitCode: null,
+      code: "concierge-cleanup-required",
+    });
+    await setImmediate();
+    f.clock.advance(15 * minute);
+    assert.equal(f.controller.restart(), "concierge-cleanup-required");
+    assert.equal(f.launches(), 1);
+  } finally {
+    await f.stop();
+  }
+});
+
+test("checks local revision at Workplace start and every ten minutes", async () => {
+  const f = fixture();
+  try {
+    await setImmediate();
+    assert.equal(f.controller.status().staleCode, true);
+    f.controls.staleCode = false;
+    f.clock.advance(10 * minute);
+    await setImmediate();
+    assert.equal(f.controller.status().staleCode, false);
+  } finally {
+    await f.stop();
+  }
+});
+
+test("a verified signal with no handoff waits three minutes, then stops when idle", async () => {
+  const f = fixture("auto", false, false, 120 * minute);
+  try {
+    f.clock.advance(108 * minute);
+    f.terminal.data(Buffer.from(pastedText(f.writes)));
+    f.clock.advance(1000);
+    f.clock.advance(3 * minute - 1);
+    assert.equal(f.sessions[0]!.options.signal.aborted, false);
+    f.clock.advance(1);
+    assert.equal(f.sessions[0]!.options.signal.aborted, true);
+  } finally {
+    await f.stop();
+  }
+});
+
+test("the cutoff still stops a busy runner when Workplace stop suppresses the signal", async () => {
+  const f = fixture();
+  try {
+    f.controls.signalAllowed = false;
+    f.controls.hostExecuting = true;
+    f.clock.advance(fallback);
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.signals, []);
+    assert.equal(f.sessions[0]!.options.signal.aborted, true);
+  } finally {
+    await f.stop();
+  }
+});

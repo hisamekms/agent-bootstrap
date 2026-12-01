@@ -1,3 +1,4 @@
+import { INTERACTIVE_MAX_LIFETIME_MS } from "../sandbox-runtime.ts";
 import {
   checkArtifactsConfig,
   checkMiseConfig,
@@ -119,6 +120,8 @@ export interface SecretEnvGrant {
   readonly secret: string;
   readonly actors: readonly SecretActor[];
 }
+export const DEFAULT_CONCIERGE_LIFETIME_MINUTES = 480;
+
 export interface Config {
   version: 1;
   actors?: { Executor?: Harness };
@@ -128,11 +131,11 @@ export interface Config {
   verification?: VerificationConfig;
   review?: { humanPaths: readonly string[] };
   commits?: CommitConvention;
+  concierge?: { lifetimeMinutes?: number; baseTreesMaxBytes?: number };
   hostChecks?: readonly HostCheckDeclaration[];
   claude?: Record<string, unknown>;
   profiles?: Profiles;
   profileResources?: ProfileResourceOverrides;
-  concierge?: { baseTreesMaxBytes: number };
   egress?: Partial<Record<EgressActor, readonly string[]>>;
   publish?: Partial<PublishConfig>;
   environment?: EnvironmentLayers & {
@@ -633,6 +636,54 @@ function validateProfileResources(value: unknown, next: ConfigFix) {
 const privateExecutionSetting =
   "Allowed only in user configuration or private local.json.";
 
+function parseConciergeSettings(value: unknown, layer: Layer, next: ConfigFix) {
+  const settings = record(value, "concierge", next, [
+    "lifetimeMinutes",
+    "baseTreesMaxBytes",
+  ]);
+  const result: NonNullable<Config["concierge"]> = {};
+  if (Object.hasOwn(settings, "lifetimeMinutes")) {
+    if (layer !== "local")
+      invalid(
+        "concierge.lifetimeMinutes",
+        "Allowed only in private local.json.",
+        next,
+      );
+    const { lifetimeMinutes } = settings;
+    const max = INTERACTIVE_MAX_LIFETIME_MS / 60_000;
+    if (
+      typeof lifetimeMinutes !== "number" ||
+      !Number.isInteger(lifetimeMinutes) ||
+      lifetimeMinutes < 60 ||
+      lifetimeMinutes > max
+    )
+      invalid(
+        "concierge.lifetimeMinutes",
+        `Expected an integer from 60 to ${max}.`,
+        next,
+      );
+    result.lifetimeMinutes = lifetimeMinutes;
+  }
+  if (Object.hasOwn(settings, "baseTreesMaxBytes")) {
+    const { baseTreesMaxBytes } = settings;
+    if (
+      typeof baseTreesMaxBytes !== "number" ||
+      !Number.isSafeInteger(baseTreesMaxBytes) ||
+      baseTreesMaxBytes < 0 ||
+      baseTreesMaxBytes > 1024 ** 4
+    )
+      invalid(
+        "concierge.baseTreesMaxBytes",
+        "Expected an integer from 0 to 1099511627776 bytes (1 TiB).",
+        next,
+      );
+    result.baseTreesMaxBytes = baseTreesMaxBytes;
+  }
+  if (!Object.keys(result).length)
+    invalid("concierge", "Expected a Concierge setting.", next);
+  return result;
+}
+
 export function parseConfig(
   value: unknown,
   layer: Layer,
@@ -664,6 +715,8 @@ export function parseConfig(
     invalid("hostChecks", "Allowed only in private local.json.", next);
   if (Object.hasOwn(raw, "review") && layer !== "local")
     invalid("review.humanPaths", "Allowed only in private local.json.", next);
+  if (Object.hasOwn(raw, "concierge"))
+    parseConciergeSettings(raw.concierge, layer, next);
   validateActorConfig(raw, layer !== "approved", next);
   if (Object.hasOwn(raw, "microsandbox") && layer !== "user")
     invalid(
@@ -689,22 +742,6 @@ export function parseConfig(
     invalid("version", "Expected configuration version 1.", next);
   if (Object.hasOwn(raw, "profileResources"))
     validateProfileResources(raw.profileResources, next);
-  if (Object.hasOwn(raw, "concierge")) {
-    const { baseTreesMaxBytes } = record(raw.concierge, "concierge", next, [
-      "baseTreesMaxBytes",
-    ]);
-    if (
-      typeof baseTreesMaxBytes !== "number" ||
-      !Number.isSafeInteger(baseTreesMaxBytes) ||
-      baseTreesMaxBytes < 0 ||
-      baseTreesMaxBytes > 1024 ** 4
-    )
-      invalid(
-        "concierge.baseTreesMaxBytes",
-        "Expected an integer from 0 to 1099511627776 bytes (1 TiB).",
-        next,
-      );
-  }
   if ("commits" in raw) {
     const commits = record(raw.commits, "commits", next, [
       "convention",
@@ -1227,7 +1264,8 @@ export function mergeConfig(
     sources["repositories.root"] = "user";
   }
   for (const layer of ["user", "approved"] as const) {
-    if (Object.hasOwn(layer === "user" ? user : (approved ?? {}), "review"))
+    const settings = layer === "user" ? user : (approved ?? {});
+    if (Object.hasOwn(settings, "review"))
       invalid(
         "review.humanPaths",
         "Allowed only in private local.json.",
@@ -1260,9 +1298,15 @@ export function mergeConfig(
   for (const layer of ["user", "approved", "local"] as const) {
     const current = layers[layer];
     if (!current) continue;
-    if (current.concierge) {
-      config.concierge = current.concierge;
-      sources["concierge.baseTreesMaxBytes"] = layer;
+    if (Object.hasOwn(current, "concierge")) {
+      const settings = parseConciergeSettings(
+        current.concierge,
+        layer,
+        layerFile(layer, env, directory),
+      );
+      config.concierge = { ...config.concierge, ...settings };
+      for (const key of Object.keys(settings))
+        sources[`concierge.${key}`] = layer;
     }
     if (current.actors?.Executor) {
       config.actors = { Executor: current.actors.Executor };

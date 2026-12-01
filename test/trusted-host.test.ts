@@ -14,6 +14,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -23,6 +24,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { createRequire } from "node:module";
 import { type AuditSink, SqliteAudit, auditSchemaSql } from "../src/audit.ts";
+import { exportAudit } from "../src/audit-export.ts";
 import { HostRequests } from "../src/host-requests.ts";
 import { bunAdapter } from "../src/environments/bun.ts";
 import { writeWorkspaceTar } from "../src/oci-image.ts";
@@ -1413,7 +1415,8 @@ function observedFixture(
   failWrite?: string,
   options?: Partial<TrustedHostOptions>,
 ) {
-  const db = new SqliteAudit(fixture(t));
+  const filename = fixture(t);
+  const db = new SqliteAudit(filename);
   t.after(() => db.close());
   const calls: string[] = [];
   const fake = fakeGateway(calls);
@@ -1526,6 +1529,7 @@ function observedFixture(
   return {
     host,
     db,
+    filename,
     audit,
     calls,
     fake,
@@ -2572,6 +2576,34 @@ const conciergePlan = {
   },
 } as const;
 
+test("managed Concierge preserves failures racing with cancellation", async (t) => {
+  const reason = new Error("session abort reason");
+  for (const [error, expectedCode] of [
+    [new Error("backend rejected attach"), "concierge-session-failed"],
+    [new SandboxRuntimeError("cancelled"), undefined],
+    [new DOMException("operation aborted", "AbortError"), undefined],
+    [reason, undefined],
+  ] as const) {
+    const abort = new AbortController();
+    const id = randomUUID();
+    const { host, calls } = observedFixture(t, {
+      async attachTerminal() {
+        abort.abort(reason);
+        throw error;
+      },
+    });
+    const result = await host.runConcierge(
+      conciergePlan,
+      id,
+      ({ attach }) => attach({ argv: ["claude"], signal: abort.signal }),
+      undefined,
+      { signal: abort.signal },
+    );
+    assert.equal(result.code, expectedCode);
+    assert.ok(calls.includes("destroy"));
+  }
+});
+
 test("Concierge preserves audit and attachment lifetime with a terminal sink", async (t) => {
   const id = randomUUID();
   const { promise: finished, resolve } = Promise.withResolvers<{
@@ -2915,7 +2947,11 @@ test("an idle Concierge callback cannot retain the VM and gateway past its lifet
       return new Promise(() => {});
     },
   );
-  assert.deepEqual(result, { id, outcome: "timed-out" });
+  assert.deepEqual(result, {
+    id,
+    outcome: "timed-out",
+    code: "lifetime-expired",
+  });
   await assert.rejects(attachAfterExpiry!(), /unknown-handle/);
   assert.equal(db.read(id).at(-1)?.outcome, "timed-out");
   assert.ok(calls.indexOf("gateway.close") < calls.indexOf("destroy"));
@@ -2934,7 +2970,11 @@ test("Concierge tears down at the host deadline when the adapter never settles a
     id,
     ({ attach }) => attach({ argv: ["claude"] }),
   );
-  assert.deepEqual(result, { id, outcome: "timed-out" });
+  assert.deepEqual(result, {
+    id,
+    outcome: "timed-out",
+    code: "lifetime-expired",
+  });
   assert.ok(calls.includes("attach"));
   assert.ok(calls.indexOf("gateway.close") < calls.indexOf("destroy"));
   assert.equal(
@@ -3583,4 +3623,154 @@ test("external-mode collection screens named files and standalone trees before r
     assert.equal(run.outcome, "failed");
     assert.equal(run.artifacts, undefined);
   }
+});
+
+test("Concierge retry audits and confirms failed cleanup before creating another VM", async (t) => {
+  let destroyAllowed = false;
+  const managed = fixture(t) + ".managed";
+  writeFileSync(managed, "{}");
+  let leaseState: "acquired" | "quarantined" | "free" = "free";
+  const { host, calls, db, filename } = observedFixture(
+    t,
+    {
+      async attachTerminal() {
+        return { exitCode: 0 };
+      },
+      async destroy() {
+        calls.push("destroy");
+        if (!destroyAllowed)
+          throw new SandboxRuntimeError("cleanup-failed", true);
+      },
+    },
+    undefined,
+    {
+      claude: {
+        auth: "external",
+        mounts: { fixture: { ...plannerMount, actors: ["Concierge"] } },
+        managedSettings: () => managed,
+        note() {},
+        async beginMount() {
+          assert.equal(leaseState, "free");
+          leaseState = "acquired";
+          return {
+            directory: () => "/fixture/actors",
+            prepare() {},
+            ready() {},
+            quarantine() {
+              leaseState = "quarantined";
+            },
+            finish() {
+              assert.ok(destroyAllowed);
+              leaseState = "free";
+            },
+          };
+        },
+      },
+    },
+  );
+  const run = (id: string) =>
+    host.runConcierge(
+      {
+        sandbox: {
+          profile: conciergePlan.sandbox.profile,
+          interactive: conciergePlan.sandbox.interactive,
+          claude: true,
+        },
+      },
+      id,
+      ({ attach }) => attach({ argv: ["claude"] }),
+    );
+  const initial = randomUUID();
+  assert.deepEqual(await run(initial), {
+    id: initial,
+    outcome: "failed",
+    code: "cleanup-failed",
+  });
+  assert.equal(calls.filter((call) => call === "create").length, 1);
+  const refused = randomUUID();
+  assert.deepEqual(await run(refused), {
+    id: refused,
+    outcome: "failed",
+    code: "cleanup-failed",
+  });
+  assert.equal(calls.filter((call) => call === "create").length, 1);
+
+  assert.equal(leaseState, "quarantined");
+  assert.deepEqual(
+    db
+      .read(refused)
+      .map(({ kind, operation, outcome }) => [kind, operation, outcome]),
+    [
+      ["invocation.started", undefined, undefined],
+      ["operation.requested", "sandbox.create", undefined],
+      ["operation.denied", "sandbox.create", "denied"],
+      ["invocation.finished", undefined, "denied"],
+    ],
+  );
+  const root = realpathSync(dirname(filename));
+  assert.doesNotThrow(() => exportAudit(filename, root));
+  const auditDir = join(root, "audit");
+  const projected = readdirSync(auditDir)
+    .filter((name) => name.endsWith(".jsonl"))
+    .flatMap((name) =>
+      readFileSync(join(auditDir, name), "utf8").trimEnd().split("\n"),
+    )
+    .map((line) => JSON.parse(line))
+    .filter(
+      (line) =>
+        line.executionId === refused && line.action === "sandbox.create",
+    );
+  assert.equal(projected.length, 2);
+  assert.ok(projected[0].operationId);
+  assert.equal(projected[1].operationId, projected[0].operationId);
+  assert.equal(projected[1].result, "deny");
+
+  destroyAllowed = true;
+  assert.equal((await run(randomUUID())).outcome, "ok");
+  assert.equal(calls.filter((call) => call === "create").length, 2);
+  assert.deepEqual(
+    db
+      .read(initial)
+      .filter(
+        (event) =>
+          event.operation === "sandbox.destroy" &&
+          event.kind === "operation.finished",
+      )
+      .map(({ outcome }) => outcome),
+    ["failed", "failed", "ok"],
+  );
+});
+
+test("Concierge refuses a new invocation after a create failure without a usable handle", async (t) => {
+  let creates = 0;
+  const { host, db } = observedFixture(t, {
+    async attachTerminal() {
+      assert.fail("unexpected attach");
+    },
+    async createBound() {
+      creates++;
+      throw new SandboxRuntimeError("cleanup-failed", true);
+    },
+  });
+  for (let invocation = 0; invocation < 2; invocation++) {
+    const id = randomUUID();
+    assert.deepEqual(
+      await host.runConcierge(conciergePlan, id, async () => {}),
+      {
+        id,
+        outcome: "failed",
+        code: "concierge-cleanup-required",
+      },
+    );
+    if (invocation === 1)
+      assert.ok(
+        db
+          .read(id)
+          .some(
+            ({ kind, operation }) =>
+              kind === "operation.denied" && operation === "sandbox.create",
+          ),
+      );
+  }
+  assert.equal(creates, 1);
 });

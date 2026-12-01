@@ -163,7 +163,13 @@ host.addEventListener("click", () => {
 });
 
 type TerminalState =
-  "attaching" | "interactive" | "read-only" | "ended" | "unavailable";
+  | "attaching"
+  | "interactive"
+  | "read-only"
+  | "ended"
+  | "unavailable"
+  | "restarting";
+let terminalOwner = false;
 let terminalState: TerminalState = "attaching";
 const terminalLabels: Record<TerminalState, string> = {
   attaching: "接続しています",
@@ -171,6 +177,7 @@ const terminalLabels: Record<TerminalState, string> = {
   "read-only": "読み取り専用",
   ended: "終了",
   unavailable: "未接続",
+  restarting: "VM を入れ替え中",
 };
 let lastSize: ReturnType<typeof clampSize> | undefined;
 
@@ -181,8 +188,7 @@ function setTerminalState(state: TerminalState) {
 }
 
 function fitTerminal() {
-  if (conversation.hidden || drawer.collapsed) return;
-  fit.fit();
+  if (!conversation.hidden && !drawer.collapsed) fit.fit();
   if (!channel || terminalState !== "interactive") return;
   const size = clampSize(term.cols, term.rows);
   if (size.cols === lastSize?.cols && size.rows === lastSize.rows) return;
@@ -195,7 +201,8 @@ function fitTerminal() {
 new ResizeObserver(fitTerminal).observe(terminal);
 
 function transferInput() {
-  if (terminalState === "ended") return;
+  terminalOwner = false;
+  if (terminalState !== "interactive") return;
   setTerminalState("read-only");
   terminalNotice.textContent =
     "別の画面で Concierge に入力しているため、ここでは読み取り専用です。";
@@ -203,6 +210,8 @@ function transferInput() {
 
 function terminalError(error: Error) {
   if (error.message === "terminal-read-only") transferInput();
+  else if (error.message === "terminal-restarting")
+    setTerminalState("restarting");
   else if (error.message !== "disconnected" && terminalState === "interactive")
     terminalNotice.textContent = "Concierge に入力を送れませんでした。";
 }
@@ -247,7 +256,33 @@ function openChannel() {
             : `Concierge が終了しました（コード: ${params.exitCode}）。`;
         break;
       case "concierge.notice":
-        if (params.code === "input-transferred") transferInput();
+        switch (params.code) {
+          case "input-transferred":
+            transferInput();
+            break;
+          case "host-signal":
+            terminalNotice.textContent =
+              "ホストからの通知を Concierge に送りました";
+            break;
+          case "recycle-started":
+            setTerminalState("restarting");
+            terminalNotice.textContent = "Concierge の VM を入れ替えています。";
+            break;
+          case "terminal-ready":
+          case "recycle-finished":
+            setTerminalState(terminalOwner ? "interactive" : "read-only");
+            lastSize = undefined;
+            fitTerminal();
+            terminalNotice.textContent =
+              params.code === "recycle-finished"
+                ? "Concierge の VM を入れ替えました（会話は継続）"
+                : "";
+            break;
+          case "concierge-stopped":
+            setTerminalState("unavailable");
+            terminalNotice.textContent = "Concierge が停止しました。";
+            break;
+        }
         break;
     }
   });
@@ -302,6 +337,7 @@ if (channel) {
       socket.readyState === WebSocket.OPEN;
     reconnect.disabled = true;
     lastSize = undefined;
+    terminalOwner = false;
     term.reset();
     terminalNotice.textContent = "";
     setTerminalState("attaching");
@@ -350,10 +386,17 @@ if (channel) {
         });
       void workplaceChannel
         .request("concierge.attach", {})
-        .then(({ replay }) => {
+        .then(({ replay, status }) => {
           if (!current()) return;
+          terminalOwner = true;
           term.write(decodeBase64(replay));
-          if (terminalState === "attaching") setTerminalState("interactive");
+          setTerminalState(
+            status === "terminal-restarting"
+              ? "restarting"
+              : status === "terminal-unavailable"
+                ? "unavailable"
+                : "interactive",
+          );
           fitTerminal();
         })
         .catch(() => {

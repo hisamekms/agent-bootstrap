@@ -1,3 +1,5 @@
+import type { ConciergeLifecycleStatus } from "../../local-orchestrator/concierge-recycle.ts";
+import type { ConciergeNoticeCode } from "../../local-orchestrator/concierge-terminal.ts";
 import type {
   HandoffDue,
   MemoryEntry,
@@ -101,6 +103,7 @@ export type GoalDetail = NonNullable<
 >;
 export type Activity = ReturnType<typeof operatorActivity> & {
   handoffDue?: HandoffDue;
+  concierge?: ConciergeLifecycleStatus;
 };
 type RunningActivityRow = Activity["running"][number];
 export type SlowExecution = NonNullable<RunningActivityRow["slow"]>;
@@ -481,9 +484,13 @@ export interface Methods extends GoalPublishMethods {
     result: { id: string };
   };
   "problem.list": { params: { includeResolved?: boolean }; result: Problem[] };
+  "concierge.restart": { params: Record<string, never>; result: object };
   "concierge.attach": {
     params: Record<string, never>;
-    result: { replay: string };
+    result: {
+      replay: string;
+      status?: "terminal-restarting" | "terminal-unavailable";
+    };
   };
   "concierge.input": { params: { data: string }; result: object };
   "concierge.resize": {
@@ -501,7 +508,7 @@ export type Push =
   | { method: "inbox.changed"; params: { ids: string[] } }
   | { method: "concierge.output"; params: { data: string } }
   | { method: "concierge.exit"; params: { exitCode: number | null } }
-  | { method: "concierge.notice"; params: { code: "input-transferred" } };
+  | { method: "concierge.notice"; params: { code: ConciergeNoticeCode } };
 
 function record(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
