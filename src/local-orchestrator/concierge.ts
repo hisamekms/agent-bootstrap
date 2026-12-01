@@ -4,6 +4,7 @@ import {
   type HandoffDue,
 } from "./memory.ts";
 import { CONCIERGE_MCP_OUTPUT_TOKENS } from "../instruction-layer-limits.ts";
+import { CONCIERGE_RECYCLE_ABORT } from "./concierge-recycle.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   configRoot,
@@ -68,6 +69,8 @@ import { isSafeSymlinkTarget } from "../workspace-tree.ts";
 import { MICROSANDBOX_LIMITS } from "../microsandbox.ts";
 import {
   INTERACTIVE_MAX_LIFETIME_MS,
+  isSandboxCancellation,
+  SandboxRuntimeError,
   type SandboxFile,
   type TerminalAttachment,
   type TerminalCommand,
@@ -1376,15 +1379,28 @@ export async function startConcierge(
       await stoppedBase;
       if (liveBase) options.onLiveBase?.(undefined);
     });
+    // A planned host recycle is not a session failure. Cleanup failures after
+    // this point still fail the recycle in the lifecycle audit.
+    const recycled =
+      options.signal?.reason === CONCIERGE_RECYCLE_ABORT &&
+      code === undefined &&
+      (exitCode === null || exitCode === 0) &&
+      (!failure ||
+        (isSandboxCancellation(failure.error, options.signal) &&
+          !(
+            failure.error instanceof SandboxRuntimeError &&
+            failure.error.cleanupFailed
+          )));
     await cleanup("concierge-end-session-failed", () =>
       store.endSession(sessionId, {
         mode,
-        status:
-          !failure && outcome === "ok" && exitCode === 0
+        status: recycled
+          ? "cancelled"
+          : !failure && outcome === "ok" && exitCode === 0
             ? "succeeded"
             : "failed",
         exitCode,
-        ...(code ? { code } : {}),
+        ...(recycled ? { code: "recycled" } : code ? { code } : {}),
       }),
     );
     const closing = cleanup("concierge-close-api-failed", () =>

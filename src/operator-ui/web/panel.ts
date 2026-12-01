@@ -7959,10 +7959,13 @@ export function createHostPanel(
         ),
       );
     if (concierge?.state === "stopped") {
+      const exited = concierge.errorCode === "concierge-exited";
       lifecycleNotice.append(
         textElement(
           "p",
-          `Concierge が停止しました（${concierge.errorCode ?? "concierge-exited"}）。`,
+          exited
+            ? "Concierge を終了しました。再開できます。"
+            : `Concierge が停止しました（${concierge.errorCode ?? "concierge-exited"}）。`,
         ),
       );
       if (concierge.errorCode === "concierge-cleanup-required") {
@@ -7984,22 +7987,26 @@ export function createHostPanel(
               "次回の再試行では新しい会話を開始し、引き継ぎメモリを読み込みます。",
             ),
           );
-        const button = action("Concierge を再試行", "concierge-restart", () => {
-          button.disabled = true;
-          void channel.request("concierge.restart", {}).then(
-            () => void refresh(true),
-            (error: Error) => {
-              result.textContent =
-                error.message === "concierge-retry-later"
-                  ? "再試行できる時刻までお待ちください。"
-                  : error.message === "concierge-drain-pending"
-                    ? "実行中のタスクが終了するまでお待ちください。"
-                    : "Concierge の再試行を開始できませんでした。";
-              button.disabled = false;
-              void refresh(true);
-            },
-          );
-        });
+        const button = action(
+          exited ? "Concierge を再開" : "Concierge を再試行",
+          "concierge-restart",
+          () => {
+            button.disabled = true;
+            void channel.request("concierge.restart", {}).then(
+              () => void refresh(true),
+              (error: Error) => {
+                result.textContent =
+                  error.message === "concierge-retry-later"
+                    ? "再試行できる時刻までお待ちください。"
+                    : error.message === "concierge-drain-pending"
+                      ? "実行中のタスクが終了するまでお待ちください。"
+                      : "Concierge の再試行を開始できませんでした。";
+                button.disabled = false;
+                void refresh(true);
+              },
+            );
+          },
+        );
         button.disabled = waiting;
         const result = textElement(
           "p",

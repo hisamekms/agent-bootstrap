@@ -7180,6 +7180,16 @@ test("Workplace shows the managed recycle banner and persistent results", async 
   assert.match(notice.visibleText, /submitted/);
   concierge = {
     state: "stopped",
+    errorCode: "concierge-exited",
+    automaticSignalEnabled: false,
+  };
+  await host.refresh();
+  assert.match(notice.visibleText, /Concierge を終了しました。再開できます。/);
+  const restart = findAction("concierge-restart", notice);
+  assert.equal(restart?.textContent, "Concierge を再開");
+  assert.equal(restart?.disabled, false);
+  concierge = {
+    state: "stopped",
     errorCode: "concierge-cleanup-required",
     automaticSignalEnabled: false,
   };

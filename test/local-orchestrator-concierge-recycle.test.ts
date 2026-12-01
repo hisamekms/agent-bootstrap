@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { setImmediate } from "node:timers/promises";
 import { test } from "node:test";
 import {
+  CONCIERGE_RECYCLE_ABORT,
   createConciergeRecycleController,
   type ConciergeSessionOptions,
   type ConciergeSessionResult,
@@ -576,6 +577,11 @@ for (const phase of ["begin", "start", "end"] as const) {
       await setImmediate();
       assert.deepEqual(f.writes, []);
       assert.equal(f.launches(), phase === "end" ? 2 : 1);
+      if (phase === "begin")
+        assert.notEqual(
+          f.sessions[0]?.options.signal.reason,
+          CONCIERGE_RECYCLE_ABORT,
+        );
       assert.equal(f.controller.status().state, "stopped");
       assert.equal(
         f.controller.status().errorCode,
@@ -631,8 +637,12 @@ test("short backend expiry needs manual restart and repeated failures back off",
   }
 });
 
-test("long backend expiry is a safety net and a clean guest exit ends Workplace", async () => {
+test("long backend expiry is a safety net and a clean guest exit stops only Concierge", async () => {
   const f = fixture();
+  let settled = false;
+  void f.running.then(() => {
+    settled = true;
+  });
   try {
     f.clock.advance(10 * minute);
     f.sessions[0]!.exit({
@@ -643,8 +653,21 @@ test("long backend expiry is a safety net and a clean guest exit ends Workplace"
     await setImmediate();
     assert.equal(f.audit[0]?.reason, "backend-expired");
     assert.equal(f.launches(), 2);
+    const lastRecycle = f.controller.status().lastRecycle;
     f.sessions[1]!.exit({ outcome: "ok", exitCode: 0 });
-    assert.deepEqual(await f.running, { outcome: "ok", exitCode: 0 });
+    await setImmediate();
+    assert.equal(settled, false);
+    assert.equal(f.controller.status().state, "stopped");
+    assert.equal(f.controller.status().errorCode, "concierge-exited");
+    assert.equal(f.controller.status().nextRetryAt, undefined);
+    assert.deepEqual(f.controller.status().lastRecycle, lastRecycle);
+    assert.equal(f.controller.restart(), undefined);
+    await setImmediate();
+    assert.equal(f.sessions[2]?.options.resume, true);
+    assert.equal(f.controller.status().state, "running");
+    assert.equal(settled, false);
+    f.workplace.abort();
+    assert.deepEqual(await f.running, { outcome: "cancelled", exitCode: null });
   } finally {
     await f.stop();
   }
@@ -754,13 +777,60 @@ test("a clean guest exit stays clean when its drain crosses the recycle cutoff",
   const f = fixture("default");
   const cleanup = Promise.withResolvers<void>();
   f.controls.cleanup = cleanup.promise;
-  f.clock.advance(fallback - 1000);
-  f.sessions[0]!.exit({ outcome: "ok", exitCode: 0 });
-  f.clock.advance(2000);
-  cleanup.resolve();
-  assert.deepEqual(await f.running, { outcome: "ok", exitCode: 0 });
-  assert.equal(f.launches(), 1);
-  assert.equal(f.audit.length, 0);
+  let settled = false;
+  void f.running.then(() => {
+    settled = true;
+  });
+  try {
+    f.clock.advance(fallback - 1000);
+    f.sessions[0]!.exit({ outcome: "ok", exitCode: 0 });
+    f.clock.advance(2000);
+    cleanup.resolve();
+    await setImmediate();
+    assert.equal(settled, false);
+    assert.equal(f.launches(), 1);
+    assert.equal(f.audit.length, 0);
+    assert.equal(f.controller.status().state, "stopped");
+    assert.equal(f.controller.status().errorCode, "concierge-exited");
+    assert.equal(f.controller.status().nextRetryAt, undefined);
+    assert.equal(f.controller.restart(), undefined);
+    await setImmediate();
+    assert.equal(f.sessions[1]?.options.resume, true);
+    assert.equal(settled, false);
+    f.workplace.abort();
+    assert.deepEqual(await f.running, { outcome: "cancelled", exitCode: null });
+  } finally {
+    cleanup.resolve();
+    await f.stop();
+  }
+});
+
+test("clean guest exits neither increase nor reset the failure backoff", async () => {
+  const f = fixture("default");
+  try {
+    for (const [session, cleanRuntime, delay] of [
+      [0, 0, 30_000],
+      [2, 10 * minute, 60_000],
+    ] as const) {
+      f.clock.advance(cleanRuntime);
+      f.sessions[session]!.exit({ outcome: "ok", exitCode: 0 });
+      await setImmediate();
+      assert.equal(f.controller.status().nextRetryAt, undefined);
+      assert.equal(f.controller.restart(), undefined);
+      await setImmediate();
+      f.sessions[session + 1]!.exit({ outcome: "failed", exitCode: 1 });
+      await setImmediate();
+      assert.equal(
+        f.controller.status().nextRetryAt,
+        new Date(f.clock.now() + delay).toISOString(),
+      );
+      f.clock.advance(delay);
+      assert.equal(f.controller.restart(), undefined);
+      await setImmediate();
+    }
+  } finally {
+    await f.stop();
+  }
 });
 
 test("recycle waits for old runner settlement beyond the Workplace stop timeout", async () => {
@@ -813,6 +883,7 @@ test("planned recycle continues when a pending attach throws on cancellation", a
   try {
     f.controls.attachPending = false;
     f.clock.advance(fallback);
+    assert.equal(f.sessions[0]?.options.signal.reason, CONCIERGE_RECYCLE_ABORT);
     await setImmediate();
     assert.equal(f.launches(), 2);
     assert.equal(f.controller.status().state, "running");

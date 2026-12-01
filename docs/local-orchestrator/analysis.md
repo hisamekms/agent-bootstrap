@@ -61,6 +61,10 @@ generation of each stream, so raw rotation globs can show older versions of
 rows. Query the views for current state. The audit and telemetry artifacts have
 the same sensitivity as the regular observability exports.
 
+A planned host recycle that ends without errors is exported in
+`session.ended` with status `cancelled` and code `recycled`. It contributes
+to the session count and duration statistics.
+
 ## View reference
 
 | View                 | Rows and fields                                                                                                                                                                                                                                                          |

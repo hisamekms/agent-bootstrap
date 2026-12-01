@@ -193,6 +193,13 @@ function fixture(store: OrchestratorStore) {
     exitCode: 0,
   });
   store.recordSessionAuditExport(sessionId, true);
+  const recycled = store.startSession("Concierge", randomUUID());
+  store.endSession(recycled.id, {
+    mode: "plan",
+    status: "cancelled",
+    exitCode: null,
+    code: "recycled",
+  });
   return { planner, worker, goalId, taskId };
 }
 
@@ -232,6 +239,10 @@ test("exports a private consistent store snapshot and skips unchanged re-exports
       assert.match(
         output,
         /"kind":"session.audit-export"[^\n]*"exported":true/,
+      );
+      assert.match(
+        output,
+        /"kind":"session.ended"[^\n]*"status":"cancelled","code":"recycled"/,
       );
       const checkpoint = readFileSync(
         join(obs, "orchestrator/export-state.json"),
@@ -482,7 +493,11 @@ SELECT CASE WHEN (SELECT count(*) FROM actor_runs) = 12
       AND answerer_cost_usd = 0.125 AND answerer_status = 'succeeded')
       FROM gate_latency WHERE answerer_kind = 'agent')
  AND (SELECT count(*) = 2 AND bool_and(planner_requests = 1 AND mode = 'plan' AND session_outcome = 'succeeded')
-      FROM concierge_sessions)
+      FROM concierge_sessions WHERE session_outcome = 'succeeded')
+ AND (SELECT count(*) = 2 AND bool_and(planner_requests = 0 AND mode = 'plan' AND failure_code IS NULL)
+      FROM concierge_sessions WHERE session_outcome = 'cancelled')
+ AND (SELECT count(*) = 2 AND bool_and(runs = 2 AND succeeded = 1 AND failed = 0 AND success_rate = 1)
+      FROM actor_summary WHERE actor = 'Concierge')
  AND (SELECT count(*) = 2 AND bool_and(failures_by_code ->> 'path-violation' = '1' AND success_rate = 0.5)
       FROM actor_summary WHERE actor = 'Executor')
  AND (SELECT count(*) = 3 AND bool_and(target = '${target.slug}' AND hostname = 'blocked.example')

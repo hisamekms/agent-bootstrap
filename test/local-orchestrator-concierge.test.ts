@@ -45,6 +45,7 @@ import {
   type ConciergeDeps,
 } from "../src/local-orchestrator/concierge.ts";
 import { exportOrchestrator } from "../src/local-orchestrator/export.ts";
+import { CONCIERGE_RECYCLE_ABORT } from "../src/local-orchestrator/concierge-recycle.ts";
 import { createConciergeTerminalHub } from "../src/local-orchestrator/concierge-terminal.ts";
 import {
   draftConciergeGoal,
@@ -65,7 +66,11 @@ import { localMainCommit } from "../src/local-orchestrator/tasks.ts";
 import { MICROSANDBOX_LIMITS } from "../src/microsandbox.ts";
 import { workplaceStop } from "../src/local-orchestrator/workplace.ts";
 import { ProfileCatalog } from "../src/sandbox-profiles.ts";
-import { TrustedHost, type BoundSandboxRuntime } from "../src/trusted-host.ts";
+import {
+  HostAuditError,
+  TrustedHost,
+  type BoundSandboxRuntime,
+} from "../src/trusted-host.ts";
 import { fakeGateway } from "./fake-gateway.ts";
 import { conciergeFailure } from "../spike/local-orchestrator/concierge.ts";
 
@@ -308,11 +313,20 @@ for (const [signal, exitCode] of [
   );
 }
 
-for (const ending of ["exit", "stop", "recycle"] as const) {
+for (const ending of [
+  "exit",
+  "stop",
+  "recycle",
+  "recycle-nonzero",
+  "recycle-cleanup-failed",
+  "recycle-api-close-failed",
+  "recycle-audit-failed",
+] as const) {
+  const recycle = ending.startsWith("recycle");
   const cancelled = ending !== "exit";
   test(
-    ending === "recycle"
-      ? "recycle closes the session without stopping Workplace writes"
+    recycle
+      ? `Concierge records the session outcome for ${ending} without stopping Workplace writes`
       : cancelled
         ? "workplace cancellation ends the Concierge attachment and session"
         : "workplace feeds filtered PTY output to the hub and reports the Concierge exit",
@@ -321,14 +335,15 @@ for (const ending of ["exit", "stop", "recycle"] as const) {
       await fixture(async (repoRoot, store, target) => {
         const hub = createConciergeTerminalHub();
         const controller = new AbortController();
-        const workplace =
-          ending === "recycle" ? new AbortController() : controller;
+        const workplace = new AbortController();
+        const signal = AbortSignal.any([workplace.signal, controller.signal]);
+        let sessionId!: string;
         let operatorStops = 0;
         const deadline = "2026-12-01T00:00:00.000Z";
         const workplaceDue = { reason: "workplace-stop", deadline } as const;
-        const exitCode = cancelled ? null : 7;
+        const exitCode = cancelled && ending !== "recycle-nonzero" ? null : 7;
         const finished = Promise.withResolvers<{ exitCode: number | null }>();
-        const result = await startConcierge(
+        const started = startConcierge(
           {
             store,
             config: { version: 1 },
@@ -338,7 +353,16 @@ for (const ending of ["exit", "stop", "recycle"] as const) {
             snapshot: snapshotConciergeRepo,
             async listen(options) {
               assert.deepEqual(options.memoryHandoffDue?.(), workplaceDue);
-              return { async close() {} };
+              return {
+                async close() {
+                  assert.equal(
+                    store.isActiveConciergeSession(options.sessionId),
+                    false,
+                  );
+                  if (ending === "recycle-api-close-failed")
+                    throw new Error("close failed");
+                },
+              };
             },
             host: {
               async prepareConciergeVolume() {
@@ -347,14 +371,14 @@ for (const ending of ["exit", "stop", "recycle"] as const) {
               async runConcierge(_plan, id, use) {
                 const session = use({
                   async attach(command, sink) {
-                    assert.equal(command.signal, controller.signal);
+                    assert.equal(command.signal, signal);
                     assert.ok(sink);
                     assert.deepEqual([sink.cols, sink.rows], [120, 36]);
                     sink.data(Buffer.from("hello\x1b]52;c;hidden\x07!"));
                     command.signal.addEventListener(
                       "abort",
                       () => {
-                        finished.resolve({ exitCode: null });
+                        finished.resolve({ exitCode });
                       },
                       { once: true },
                     );
@@ -371,13 +395,21 @@ for (const ending of ["exit", "stop", "recycle"] as const) {
                     hub.attach(() => {}),
                     Buffer.from("hello!").toString("base64"),
                   );
-                  if (cancelled) controller.abort();
+                  if (recycle) controller.abort(CONCIERGE_RECYCLE_ABORT);
+                  else if (cancelled) workplace.abort();
                 } finally {
-                  if (!cancelled || !controller.signal.aborted)
-                    finished.resolve({ exitCode });
+                  if (!signal.aborted) finished.resolve({ exitCode });
                   await session;
                 }
-                return { id, outcome: "failed" };
+                if (ending === "recycle-audit-failed")
+                  throw new HostAuditError(id);
+                return {
+                  id,
+                  outcome: "failed",
+                  ...(ending === "recycle-cleanup-failed" && {
+                    code: "cleanup-failed",
+                  }),
+                };
               },
               async runPlanner() {
                 throw new Error("unexpected Planner");
@@ -392,7 +424,10 @@ for (const ending of ["exit", "stop", "recycle"] as const) {
             target,
             model,
             terminal: hub,
-            signal: controller.signal,
+            signal,
+            onSession(id) {
+              sessionId = id;
+            },
             workplaceSignal: workplace.signal,
             workplaceHandoffDue: () => workplaceDue,
             recycleHandoffDue: () => ({ reason: "recycle", deadline }),
@@ -401,10 +436,31 @@ for (const ending of ["exit", "stop", "recycle"] as const) {
             },
           },
         );
+        if (
+          ending === "recycle-audit-failed" ||
+          ending === "recycle-api-close-failed"
+        )
+          await assert.rejects(started);
+        else assert.equal((await started).exitCode, exitCode);
         assert.equal(operatorStops, ending === "stop" ? 1 : 0);
-        assert.equal(result.exitCode, exitCode);
         assert.equal(hub.status, "terminal-exited");
-        assert.equal(store.isActiveConciergeSession(result.sessionId), false);
+        assert.equal(store.isActiveConciergeSession(sessionId), false);
+        // API close runs after the session end record; its failure fails the
+        // recycle in the lifecycle audit instead.
+        const recycled =
+          ending === "recycle" || ending === "recycle-api-close-failed";
+        assert.deepEqual(
+          store.listEvents({ subjectId: sessionId, limit: 1 })[0]?.data,
+          {
+            mode: "auto",
+            status: recycled ? "cancelled" : "failed",
+            exitCode,
+            ...(recycled && { code: "recycled" }),
+            ...(ending === "recycle-cleanup-failed" && {
+              code: "cleanup-failed",
+            }),
+          },
+        );
       });
     },
   );
