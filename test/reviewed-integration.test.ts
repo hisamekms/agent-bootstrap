@@ -847,7 +847,7 @@ for (const kind of ["requested", "review.authorized"] as const) {
       git,
       host,
       new FailingJournal(journalDir, journal.id),
-      { ...plan, instructionLayersBase: base },
+      { ...plan, instructionLayersBase: base, recordInstructionLayers() {} },
     );
     await assert.rejects(
       kind === "requested"
@@ -858,6 +858,19 @@ for (const kind of ["requested", "review.authorized"] as const) {
     assert.deepEqual(calls, kind === "requested" ? [] : ["worker"]);
   });
 }
+
+test("a missing instruction layer audit hook prevents launching the Worker", async (t) => {
+  const { plan, git, host, journal, calls } = await fixture(t);
+  const flow = new ReviewedIntegration(git, host, journal, {
+    ...plan,
+    instructionLayersBase: await git.head(),
+  });
+  await assert.rejects(
+    flow.prepareCandidate(),
+    /Missing instruction layer audit hook/,
+  );
+  assert.deepEqual(calls, []);
+});
 
 test("verification must be configured unless the caller explicitly opts out", async (t) => {
   const { git, host, journal, plan } = await fixture(t);

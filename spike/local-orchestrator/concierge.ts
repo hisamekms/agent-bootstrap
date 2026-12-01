@@ -19,6 +19,7 @@ import { ActorConfigError, ConfigError } from "../../src/config/messages.ts";
 import { MsbHomeError, requireMsbHome } from "../../src/config/msb-home.ts";
 import { driftWarning } from "../../src/config/projects.ts";
 import { GitIntegrationError } from "../../src/git-integration.ts";
+import { InstructionLayerError } from "../../src/instruction-layers.ts";
 import { execFile } from "node:child_process";
 import { access, readFile, realpath } from "node:fs/promises";
 import { userInfo } from "node:os";
@@ -155,6 +156,8 @@ export function conciergeFailure(stage: string, error: unknown): string {
         : "config-invalid",
       error.next,
     );
+  if (error instanceof InstructionLayerError)
+    return withCause(error.code, error.next);
   if (error instanceof VolumeError)
     return withCause(`volume/${error.code}`, error.next);
   if (error instanceof MsbHomeError)

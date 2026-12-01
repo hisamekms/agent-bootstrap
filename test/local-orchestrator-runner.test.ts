@@ -6,13 +6,15 @@ import {
   readInstructionLayers,
   INSTRUCTION_LAYER_MAX_BYTES,
   INSTRUCTION_LAYERS_FILE,
+  CODEX_INSTRUCTION_LAYERS_FILE,
+  CODEX_INSTRUCTION_PREFIX,
 } from "../src/instruction-layers.ts";
 import { fixtureGit, initConfigRepo } from "./config-fixture.ts";
 import { createCredentialScanner } from "../src/local-orchestrator/credential-scan.ts";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
-import { claudeRoleHarness } from "../src/actors.ts";
+import { claudeRoleHarness, codexRoleHarness } from "../src/actors.ts";
 import {
   ActorRunner,
   type RunnerDeps,
@@ -34,6 +36,8 @@ import {
   openTestStore,
   orchestratorFixture,
 } from "./local-orchestrator-fixture.ts";
+
+declare const Bun: { TOML: { parse(value: string): unknown } };
 
 const budgets = { maxExecutionMs: 1000, maxRetries: 1, maxTokens: 1000 };
 const goal = {
@@ -1986,10 +1990,15 @@ test("Planner delivers the pinned private base on each attempt and audits before
   writeFileSync(join(root, "AGENTS.md"), "DIRTY WORKTREE");
   const goalId = registerGoal(store);
   store.recordGoalCommit(goalId, base, "base");
+  store.setProjectInstructions("FIRST OPERATOR POLICY", "operator-ui", 0);
   const digests: string[] = [];
   let layerReads = 0;
   const work = runner(store, {
     currentMain: async () => main,
+    plannerHarness: codexRoleHarness(
+      { model, endpoint: { kind: "host-service", port: 18080 } },
+      [],
+    ),
     instructionLayers: (...args) => {
       layerReads++;
       return readTargetInstructionLayers(root, gitRoot, ...args);
@@ -2001,12 +2010,24 @@ test("Planner delivers the pinned private base on each attempt and audits before
     },
     async runPlanner(plan, invocationId, context) {
       const document = file(plan, INSTRUCTION_LAYERS_FILE);
+      assert.deepEqual(
+        Bun.TOML.parse(
+          CODEX_INSTRUCTION_PREFIX + file(plan, CODEX_INSTRUCTION_LAYERS_FILE),
+        ),
+        { developer_instructions: document },
+      );
       assert.match(document, /\nPINNED BASE\n/);
       assert.match(document, /\nPINNED PLANNER\n/);
       assert.doesNotMatch(
         document,
         /TARGET MAIN|CANDIDATE RULES|DIRTY WORKTREE/,
       );
+      if (digests.length === 0) {
+        assert.match(document, /\nFIRST OPERATOR POLICY\n/);
+      } else {
+        assert.match(document, /layer 2 project-settings \(absent\)/);
+        assert.doesNotMatch(document, /FIRST OPERATOR POLICY/);
+      }
       const executionId = context?.retryOfExecutionId ?? invocationId;
       const evidence = store.listEvents({
         subjectId: executionId,
@@ -2023,7 +2044,11 @@ test("Planner delivers the pinned private base on each attempt and audits before
             digest,
             layers: [
               { name: "product-invariants", present: true },
-              { name: "project-settings", present: false },
+              {
+                name: "project-settings",
+                present: digests.length === 1,
+                version: digests.length,
+              },
               { name: "agents-md", present: true, bytes: 11 },
               { name: "role", present: true, bytes: 14 },
             ],
@@ -2032,12 +2057,17 @@ test("Planner delivers the pinned private base on each attempt and audits before
       });
       assert.doesNotMatch(
         JSON.stringify(evidence),
-        /PINNED BASE|PINNED PLANNER/,
+        /PINNED BASE|PINNED PLANNER|FIRST OPERATOR POLICY/,
       );
-      return response(
-        invocationId,
-        digests.length === 1 ? {} : { tasks: [task] },
-      );
+      if (digests.length === 1)
+        store.setProjectInstructions("", "operator-ui", 1);
+      return {
+        id: invocationId,
+        outcome: "ok",
+        response: Buffer.from(
+          JSON.stringify(digests.length === 1 ? {} : { tasks: [task] }),
+        ),
+      };
     },
   });
   const executionId = store.enqueueGoalDecomposition(goalId);
@@ -2083,6 +2113,14 @@ for (const source of ["no Goal", "unpinned Goal", "pinned Goal"] as const) {
           plannerOrigin,
         )
       : store.proposeGoal(goal, plannerOrigin);
+    const settings =
+      source === "pinned Goal"
+        ? store.setProjectInstructions(
+            "Approval project policy",
+            "operator-ui",
+            0,
+          )
+        : null;
     const work = runner(store, {
       currentMain: async () => {
         assert.notEqual(source, "pinned Goal");
@@ -2102,6 +2140,7 @@ for (const source of ["no Goal", "unpinned Goal", "pinned Goal"] as const) {
           source === "pinned Goal" ? /\nPRIVATE\n/ : /\nON MAIN\n/,
         );
         assert.doesNotMatch(document, /UNCOMMITTED/);
+        if (settings) assert.match(document, /\nApproval project policy\n/);
         const evidence = store.listEvents({ subjectId: id, limit: 1 })[0];
         assert.partialDeepStrictEqual(evidence, {
           kind: "execution.instruction-layers",
@@ -2112,7 +2151,14 @@ for (const source of ["no Goal", "unpinned Goal", "pinned Goal"] as const) {
               digest: createHash("sha256").update(document).digest("hex"),
               layers: [
                 { name: "product-invariants", present: true },
-                { name: "project-settings", present: false },
+                settings
+                  ? {
+                      name: "project-settings",
+                      present: true,
+                      version: settings.version,
+                      digest: settings.sha256,
+                    }
+                  : { name: "project-settings", present: false },
                 { name: "agents-md", present: true, bytes: 7 },
                 {
                   name: "role",
@@ -2300,6 +2346,34 @@ test("Planner rejects bad committed layers before writing attempt evidence or la
   }
 });
 
+test("Planner screens committed layers with the built-in scanner before launch", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store, root } = state;
+  const project = initConfigRepo(join(root, "project"));
+  writeFileSync(join(project, "AGENTS.md"), "Bearer " + "a".repeat(25));
+  fixtureGit(project, "add", "AGENTS.md");
+  fixtureGit(project, "commit", "-m", "Add fixture token");
+  const base = fixtureGit(project, "rev-parse", "HEAD");
+  const work = runner(store, {
+    currentMain: async () => base,
+    instructionLayers: (...args) =>
+      readTargetInstructionLayers(root, project, ...args),
+    runPlanner: async () =>
+      assert.fail("credential screening must prevent launch"),
+  });
+  const id = await work.requestPlanner(goalRequest);
+  await work.drain();
+  assert.partialDeepStrictEqual(store.getExecution(id), {
+    status: "failed",
+    result: { code: "credential-leak", attempts: 0 },
+  });
+  assert.ok(
+    !store
+      .listEvents({ subjectId: id, limit: 10 })
+      .some(({ kind }) => kind === "execution.instruction-layers"),
+  );
+});
+
 test("a failed pre-run layer audit write prevents a Planner sandbox", async () => {
   using state = orchestratorFixture("local-runner-");
   const { store } = state;
@@ -2356,4 +2430,28 @@ test("approval instruction errors stop model retries and surface on the pending 
   const displayed = await operatorProposal(store, root, proposal.id);
   assert.ok(isProposal(displayed));
   assert.partialDeepStrictEqual(displayed, { approvalFailure });
+});
+
+test("Planner fails closed when project instructions cannot be read", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  const goalId = registerGoal(store);
+  const work = runner(store, {
+    async runPlanner() {
+      return assert.fail("Planner must not launch");
+    },
+  });
+  store.getProjectInstructions = () => {
+    throw new Error("state unavailable");
+  };
+  const id = store.enqueueGoalDecomposition(goalId);
+  assert.ok(id);
+  await work.drain();
+  assert.partialDeepStrictEqual(store.getExecution(id), {
+    status: "failed",
+    result: {
+      code: "instruction-layer-unreadable",
+      next: "Check Project instructions in Workplace and the target state.db, then retry.",
+    },
+  });
 });

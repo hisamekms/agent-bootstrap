@@ -1,6 +1,7 @@
 import {
   isInstructionLayerCode,
   isInstructionLayerNext,
+  validInstructionLayersRecord,
 } from "../instruction-layers.ts";
 import { declarationFailureNote } from "../environments/declarations.ts";
 import { codexFailureActions, isCodexFailureCode } from "../codex-exec.ts";
@@ -40,10 +41,18 @@ export function executionDisplay(result: unknown): {
   code?: string;
   next?: string;
   errorClass?: string;
+  projectInstructionsVersion?: number;
 } {
-  if (!result || typeof result !== "object" || !("code" in result)) return {};
-  const { code } = result;
-  if (typeof code !== "string") return {};
+  if (!result || typeof result !== "object") return {};
+  const version =
+    "instructionLayers" in result &&
+    validInstructionLayersRecord(result.instructionLayers)
+      ? result.instructionLayers.layers[1]?.version
+      : undefined;
+  const project =
+    version === undefined ? {} : { projectInstructionsVersion: version };
+  const code = "code" in result ? result.code : undefined;
+  if (typeof code !== "string") return project;
   const errorClass =
     "errorClass" in result ? safeErrorClass(result.errorClass) : undefined;
   const next =
@@ -66,6 +75,7 @@ export function executionDisplay(result: unknown): {
               ? result.next
               : undefined;
   return {
+    ...project,
     code: escapeTerminalControls(boundField(code)),
     ...(errorClass && { errorClass }),
     ...(next !== undefined && {

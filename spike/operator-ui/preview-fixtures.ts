@@ -1,4 +1,8 @@
 import {
+  InstructionLayerError,
+  validateProjectInstructionText,
+} from "../../src/instruction-layers.ts";
+import {
   POLICY_INVARIANTS,
   resolveDelegation,
   validateDelegationRules,
@@ -1942,6 +1946,8 @@ export function createPreviewMethods(
     build: null,
   };
   const settingsReceipt = { ok: true } as const;
+  let projectInstructions: Methods["settings.getProjectInstructions"]["result"] =
+    null;
   const unavailable = () => {
     throw new PreviewError("unknown-method");
   };
@@ -2006,6 +2012,28 @@ export function createPreviewMethods(
         recentTasks: [],
         publish: { ...publishConfig },
       };
+    },
+    "settings.getProjectInstructions": () => projectInstructions,
+    "settings.setProjectInstructions": ({ text, expectedVersion }) => {
+      if (expectedVersion !== (projectInstructions?.version ?? 0))
+        throw new PreviewError("project-instructions-stale");
+      try {
+        validateProjectInstructionText(text);
+      } catch (error) {
+        if (error instanceof InstructionLayerError)
+          throw new PreviewError(error.code);
+        throw error;
+      }
+      projectInstructions = {
+        text,
+        version: expectedVersion + 1,
+        bytes: Buffer.byteLength(text),
+        sha256: createHash("sha256").update(text).digest("hex"),
+        createdAt: new Date().toISOString(),
+        origin: "operator-ui",
+      };
+      changed();
+      return projectInstructions;
     },
     "policy.get": () => policy,
     "policy.setDefault": ({ gate, policy: value }) => {

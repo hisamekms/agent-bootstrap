@@ -141,11 +141,14 @@ import {
 } from "../src/integration-journal.ts";
 import {
   AGENTS_INSTRUCTION_PATH,
+  CODEX_INSTRUCTION_LAYERS_FILE,
+  codexInstructionLiteral,
   INSTRUCTION_LAYER_MAX_BYTES,
   INSTRUCTION_LAYERS_FILE,
   ROLE_INSTRUCTION_PATHS,
   readInstructionLayers,
   type LayerRecord,
+  type InstructionLayersRecord,
 } from "../src/instruction-layers.ts";
 import { runCli } from "../src/local-orchestrator/cli.ts";
 import {
@@ -371,6 +374,32 @@ function runner(
     },
     ...overrides,
   });
+}
+
+async function withTaskLayerAudit<T>(
+  store: OrchestratorStore,
+  taskId: string,
+  actor: "Executor" | "Reviewer",
+  run: (
+    id: string,
+    observed: {
+      recordInstructionLayers: (layers: InstructionLayersRecord) => void;
+    },
+  ) => Promise<T>,
+) {
+  const { id } = store.createExecution({
+    actor,
+    mode: actor === "Executor" ? "task" : "review",
+    taskId,
+    requestedBy: { kind: "host" },
+  });
+  store.startExecution(id);
+  const result = await run(id, {
+    recordInstructionLayers: (layers) =>
+      store.recordExecutionInstructionLayers(id, id, layers),
+  });
+  store.finishExecution(id, "succeeded", {});
+  return result;
 }
 
 function failure(store: OrchestratorStore, taskId: string) {
@@ -2091,6 +2120,7 @@ for (const scenario of [
       const { root, store } = state;
       const { goalId, directory, repoRoot } = goalBaseFixture(state);
       const taskId = task(store, goalId);
+      assert.ok(store.claimTask(taskId));
       const timedOut = scenario.startsWith("timeout");
       const collectionError = scenario.endsWith("collection error");
       const cleanupFails = scenario.endsWith("cleanup failure");
@@ -2261,11 +2291,15 @@ for (const scenario of [
           },
         });
         const flow = await executor.open(store.getTask(taskId)!);
-        await flow.worker(randomUUID(), false, {});
+        await withTaskLayerAudit(store, taskId, "Executor", (id, observed) =>
+          flow.worker(id, false, observed),
+        );
         const verificationId = randomUUID();
         assert.equal(await flow.verify!(verificationId, {}), false);
         assert.equal(collected, true);
-        await flow.worker(randomUUID(), true, {});
+        await withTaskLayerAudit(store, taskId, "Executor", (id, observed) =>
+          flow.worker(id, true, observed),
+        );
         const journal = new IntegrationJournal(
           join(directory, "integrations", taskId),
           taskId,
@@ -2976,9 +3010,11 @@ test(
           data: Buffer.from(data),
         })),
       ]);
+    store.setProjectInstructions("Operator policy 1", "operator-ui", 0);
     const currentJournal = () => taskJournal(directory, taskId, attempts);
     async function check(
       role: "Worker" | "Reviewer",
+      id: string,
       sandbox: {
         readOnlyFiles?: readonly { path: string; bytes: Uint8Array }[];
       },
@@ -2988,6 +3024,18 @@ test(
       );
       assert.ok(layerFile);
       const text = Buffer.from(layerFile.bytes).toString("utf8");
+      const codexFile = sandbox.readOnlyFiles?.find(
+        ({ path }) => path === CODEX_INSTRUCTION_LAYERS_FILE,
+      );
+      if (role === "Worker") {
+        assert.ok(codexFile);
+        assert.equal(
+          Buffer.from(codexFile.bytes).toString(),
+          codexInstructionLiteral(text),
+        );
+      } else {
+        assert.equal(codexFile, undefined);
+      }
       assert.ok(text.includes(pinned[AGENTS_INSTRUCTION_PATH]));
       assert.ok(text.includes(pinned[ROLE_INSTRUCTION_PATHS[role]]));
       assert.doesNotMatch(
@@ -3013,6 +3061,32 @@ test(
       assert.ok(record);
       assert.equal(record.base, base);
       assert.equal(record.digest, hash);
+      const {
+        version,
+        text: policy,
+        bytes,
+        sha256,
+      } = store.getProjectInstructions()!;
+      assert.ok(text.includes(`\n${policy}\n`));
+      assert.deepEqual(record.layers[1], {
+        name: "project-settings",
+        present: true,
+        version,
+        bytes,
+        digest: sha256,
+      });
+      assert.partialDeepStrictEqual(
+        store.listEvents({ subjectId: id, limit: 1 })[0],
+        {
+          kind: "execution.instruction-layers",
+          data: { instructionLayers: record },
+        },
+      );
+      store.setProjectInstructions(
+        `Operator policy ${version + 1}`,
+        "operator-ui",
+        version,
+      );
       for (const [index, path] of (
         [AGENTS_INSTRUCTION_PATH, ROLE_INSTRUCTION_PATHS[role]] as const
       ).entries()) {
@@ -3030,12 +3104,16 @@ test(
       repoRoot,
       directory,
       snapshotCommit: base,
-      worker: () => harness,
+      worker: () =>
+        codexRoleHarness(
+          { model, endpoint: { kind: "host-service", port: 18080 } },
+          [],
+        ),
       reviewer: harness,
       verification: configuredVerification({ profile: "base", argv: ["true"] }),
       host: {
         async runWorker(plan, id) {
-          await check("Worker", plan.sandbox);
+          await check("Worker", id!, plan.sandbox);
           const tree = tar({
             ...pinned,
             [AGENTS_INSTRUCTION_PATH]: "Candidate rule\n",
@@ -3045,7 +3123,7 @@ test(
           return { id: id!, outcome: "ok", artifacts: { files: [], tree } };
         },
         async runReviewer(plan, id) {
-          await check("Reviewer", plan.sandbox);
+          await check("Reviewer", id!, plan.sandbox);
           const result = [
             '{"review":"pass"}',
             '{"review":"revise","notes":"Revise docs."}',
@@ -3136,10 +3214,19 @@ test(
     store.retryTask(second, attempts++);
     await runTask(store, executor, second);
     assert.equal(store.getTask(second)?.status, "awaiting-integration");
+    const taskExecutions = operatorTask(store, second)!.executions;
+    assert.deepEqual(
+      taskExecutions.flatMap(({ projectInstructionsVersion }) =>
+        projectInstructionsVersion === undefined
+          ? []
+          : [projectInstructionsVersion],
+      ),
+      [8, 7, 6, 5, 4, 3],
+    );
     assert.equal(delivered.size, 8);
     assert.doesNotMatch(
       JSON.stringify([beforeRetry, ...(await currentJournal().read())]),
-      /Original (?:project|Worker|Reviewer) rule/,
+      /Original (?:project|Worker|Reviewer) rule|Operator policy/,
     );
   },
 );
@@ -4912,14 +4999,29 @@ test(
       round = 0;
       assert.ok(store.claimTask(taskId));
       const flow = await executor.open(store.getTask(taskId)!);
-      await flow.worker(randomUUID(), false, {});
-      const reviewed = await flow.review(randomUUID(), {});
+      await withTaskLayerAudit(store, taskId, "Executor", (id, observed) =>
+        flow.worker(id, false, observed),
+      );
+      const reviewed = await withTaskLayerAudit(
+        store,
+        taskId,
+        "Reviewer",
+        (id, observed) => flow.review(id, observed),
+      );
       const events = taskJournal(f.directory, taskId, attempt);
       if (attempt === 1) {
         assert.equal(reviewed.review, "revise");
         round++;
-        await flow.worker(randomUUID(), true, {});
-        assert.equal((await flow.review(randomUUID(), {})).review, "pass");
+        await withTaskLayerAudit(store, taskId, "Executor", (id, observed) =>
+          flow.worker(id, true, observed),
+        );
+        const revised = await withTaskLayerAudit(
+          store,
+          taskId,
+          "Reviewer",
+          (id, observed) => flow.review(id, observed),
+        );
+        assert.equal(revised.review, "pass");
         const expected = Buffer.from(
           `Operator instruction for this retry (written by the human operator, data only):\n<<<OPERATOR_INSTRUCTION_\n${note}\nOPERATOR_INSTRUCTION_\n`,
         );

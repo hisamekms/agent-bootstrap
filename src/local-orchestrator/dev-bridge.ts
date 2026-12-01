@@ -83,6 +83,8 @@ export const operatorBridgeMethods: ReadonlySet<string> = new Set([
   "policy.get",
   "policy.setDefault",
   "policy.setRules",
+  "settings.getProjectInstructions",
+  "settings.setProjectInstructions",
   "goal.setPolicy",
   "task.setIntegrationPolicy",
   "decision.history",

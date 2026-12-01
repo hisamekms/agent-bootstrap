@@ -73,6 +73,24 @@ export interface InboxSource {
   secretTests?: () => readonly SecretTestFact[];
 }
 
+/** The Concierge receives host summaries without operator-only diagnostics. */
+export function conciergeInbox(source: InboxSource) {
+  return projectInbox(source)
+    .filter(({ state }) => state === "open")
+    .map(({ id, kind, weight, subject, title, state }) => ({
+      // Self-test item IDs derive from variable names.
+      id: kind === "secret-test-required" ? kind : id,
+      kind,
+      weight,
+      subject,
+      title:
+        kind === "task-failed"
+          ? `Task ${subject.taskId?.slice(0, 8)} failed`
+          : title,
+      state,
+    }));
+}
+
 export function projectInbox(
   { store, target, secretTests }: InboxSource,
   { includeResolved = false, now = Date.now(), limit = inboxLimit } = {},

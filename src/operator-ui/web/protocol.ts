@@ -1,3 +1,4 @@
+import { INSTRUCTION_LAYER_MAX_BYTES } from "../../instruction-layer-limits.ts";
 import type {
   DeviceRegistry,
   PushSettings,
@@ -117,6 +118,19 @@ export type AgentDecision = ReturnType<
   OrchestratorStore["decisionHistory"]
 >[number];
 export type SettingsReceipt = { ok: true };
+type StoredProjectInstructions = NonNullable<
+  ReturnType<OrchestratorStore["getProjectInstructions"]>
+>;
+export type ProjectInstructions =
+  | (StoredProjectInstructions & { withheld?: never })
+  | (Omit<StoredProjectInstructions, "text"> & {
+      withheld: true;
+      text?: never;
+    });
+
+type ProjectInstructionsReceipt = StoredProjectInstructions & {
+  warning?: string;
+};
 
 export const gateLabels: Record<Gate, string> = {
   "goal-registration": "Goal の登録",
@@ -286,6 +300,14 @@ export interface Methods extends GoalPublishMethods {
     result: { result: PushResult };
   };
   status: { params: Record<string, never>; result: Status };
+  "settings.getProjectInstructions": {
+    params: Record<string, never>;
+    result: ProjectInstructions | null;
+  };
+  "settings.setProjectInstructions": {
+    params: { text: string; expectedVersion: number };
+    result: ProjectInstructionsReceipt;
+  };
   "policy.get": { params: Record<string, never>; result: PolicySettings };
   "policy.setDefault": {
     params: { gate: PolicyGate; policy: Policy };
@@ -984,6 +1006,43 @@ function validHostCheckCarryOverEvents(events: unknown) {
         validCarryOverProvenance(event) &&
         validCarryOverPaths(event),
     )
+  );
+}
+
+export function validProjectInstructions(
+  method: keyof Methods,
+  value: unknown,
+) {
+  if (
+    method !== "settings.getProjectInstructions" &&
+    method !== "settings.setProjectInstructions"
+  )
+    return true;
+  if (value === null) return method === "settings.getProjectInstructions";
+  if (!record(value)) return false;
+  const hasWarning =
+    method === "settings.setProjectInstructions" &&
+    typeof value.warning === "string" &&
+    value.warning.length > 0;
+  return (
+    Object.keys(value).length === 6 + Number(hasWarning) &&
+    typeof value.version === "number" &&
+    Number.isSafeInteger(value.version) &&
+    value.version > 0 &&
+    typeof value.bytes === "number" &&
+    Number.isSafeInteger(value.bytes) &&
+    value.bytes >= 0 &&
+    value.bytes <= INSTRUCTION_LAYER_MAX_BYTES &&
+    typeof value.sha256 === "string" &&
+    /^[a-f0-9]{64}$/.test(value.sha256) &&
+    typeof value.createdAt === "string" &&
+    Number.isFinite(Date.parse(value.createdAt)) &&
+    (value.origin === "cli" || value.origin === "operator-ui") &&
+    (method === "settings.getProjectInstructions" && value.withheld === true
+      ? !Object.hasOwn(value, "text")
+      : typeof value.text === "string" &&
+        value.text.isWellFormed() &&
+        new TextEncoder().encode(value.text).byteLength === value.bytes)
   );
 }
 

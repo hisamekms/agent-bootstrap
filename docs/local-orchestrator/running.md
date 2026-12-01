@@ -1263,8 +1263,8 @@ current private policy again before advancing the Goal branch.
 ### Project and per-actor instructions
 
 Put shared rules in the repository-root `AGENTS.md`. Put actor-specific
-rules in `.agent-bootstrap/actors/planner.md`, `executor.md`, or
-`reviewer.md` in that directory. Researcher Tasks use the Executor's file.
+rules in `.agent-bootstrap/actors/` using `planner.md`, `executor.md`,
+`reviewer.md`, or `concierge.md`. Researcher Tasks use the Executor's file.
 Both Task and approval reviews use the Reviewer's file.
 
 The host reads committed Git objects. Task runs and their retries use the
@@ -1275,31 +1275,103 @@ For a new Goal or a Goal with neither a branch nor a pin, they use local
 legacy Goal branch without a pin uses the base recorded by its first
 integration. If that base is unavailable, update the Goal base in Workplace
 or recreate the Goal. Candidate changes affect future runs after they merge
-and the pinned base includes them.
+and the pinned base includes them. The Concierge uses its live base,
+including remote commits held in the private `repository.git`.
 
 Upper layers win. Product invariants and host-authored role instructions
-have the highest priority, followed by root `AGENTS.md`, the actor's file,
-and the Task data and accompanying notes. Project settings
-have no free-text instruction layer. Lower layers can add constraints.
-The host enforces scope, budgets, tools and network access from settings.
+rank first. Project instructions from the human operator are layer 2,
+followed by root `AGENTS.md` and the actor's file. Layers 3 and 4 are
+untrusted, committed repository content that agents can propose changes
+to. The host fences all layers with a fresh nonce and identifies layer 2
+as operator policy, bounded by layer 1 and host enforcement. Task data and
+accompanying notes are layer 5.
 
-The limits are 32 KiB per file and 48 KiB for the assembled document,
-including framing. Direct symlinks and other non-regular entries, invalid
-UTF-8, and NUL bytes fail before the actor starts. Git treats paths under
-a symlinked parent as absent. Missing files are recorded as absent. Empty
-files are present. Error codes are
-`instruction-layer-too-large`, `instruction-layer-invalid`, and
-`instruction-layer-unreadable`. Fix the file on `main` through human review.
-A pinned Goal needs a new base that contains the fix before retrying.
+Edit project instructions in Workplace under the project delegation
+settings. Each save appends a version to the target's `state.db` and
+records the previous and new digests in the same transaction. Clearing the
+editor saves an empty version and removes layer 2 from the prompt.
+Every actor run reads the latest version at assembly time, including
+retries. The Goal base pins only layers 3 and 4. Edits require the version
+shown in the editor. If a concurrent save wins, Workplace keeps your draft
+and shows the new version and update time. **再読み込み** replaces the draft
+with the latest saved text and uses that version for future edits.
+If credential screening withholds stored text, Workplace still shows its
+version and allows you to replace or clear it. An active host-check job
+blocks saves.
 
-The integration journal records the base, assembled SHA-256 digest, and
-each layer's presence, path where applicable, byte count and digest before
-each run. Planner and approval Reviewer record the same evidence in the
-execution event log and include the latest invocation's record in the
-execution result. The host delivers the document through a read-only
-`/review/instruction-layers.txt` input. The `concierge.md` name is reserved
-for interactive Concierge, whose runtime currently has no layer delivery
-channel.
+The limits are 32 KiB per source and 48 KiB for the assembled document,
+including framing. Workplace checks the proposed text against the active
+Concierge snapshot or, when there is none, the target's local `main`. It
+checks all four roles against the assembled and Codex argument limits
+before saving and rejects text only when the repository layers fit
+without it and fail with it. If the base or an instruction file cannot be
+read, or the repository layers already fail on their own, Workplace saves
+with a warning that the combined size could not be checked, so you can
+always shrink or clear the text.
+Older pinned Goal bases are checked again at run time. Project
+instructions allow UTF-8 text with tabs and LF line endings. The host
+rejects CR and other control characters. In repository
+layers, direct symlinks, other non-regular entries, invalid UTF-8, and NUL
+bytes fail before the actor starts. Git treats paths under a symlinked
+parent as absent. Missing files are absent, and empty files are present.
+Error codes are `instruction-layer-too-large`, `instruction-layer-invalid`,
+and `instruction-layer-unreadable`. For project settings errors, check
+Project instructions in Workplace and the target's `state.db`. For
+repository errors, fix the file on `main` through human review. A pinned
+Goal needs a new base containing the fix before retrying.
+
+The execution event log and Task integration journal record the base,
+assembled SHA-256 digest and each layer's presence, path where applicable,
+byte count and digest before launch. They include the settings version
+even for a cleared version. The execution result includes the latest
+invocation's record. The Claude guest reads the host's read-only
+`/review/instruction-layers.txt` and passes it as `--append-system-prompt`.
+For Codex the host also writes `/review/instruction-layers.toml` with a single
+TOML basic string literal. The guest passes the literal as
+`-c developer_instructions=<literal>`. The full argument, including its
+prefix and trailing NUL, must fit Linux's 128 KiB per-argument limit.
+Layer 5 stays in the user message.
+
+The Concierge system prompt records the startup layers, commit and digest.
+Those layers are authoritative on `--continue` until the new process sees
+a different digest in `get_inbox`. Replacements from earlier processes in
+the transcript are void. Each `get_inbox` returns inbox items and the
+current layer commit and digest. The Concierge calls the read-only
+`get_instruction_layers` for the matching text whenever the digest changes
+or it loses the text during compaction. The host screens the text and
+records `session.instruction-layers` before startup and each text delivery.
+If the audit fails, startup stops or the text tool returns
+`audit-unavailable`.
+
+Inbox reads use the last resolved base immediately while a remote refresh
+runs. If the layers cannot be assembled or the host has no
+consistent base, the inbox still returns its items and an
+`instructionLayers` error and recovery hint. The Concierge keeps the
+layers it holds for the current process and tells the operator. Invalid
+repository layers can prevent a live-base move and cause the host to back
+off before retrying the commit.
+
+The Concierge starts Claude Code with `MAX_MCP_OUTPUT_TOKENS=100000`.
+A token is at least one byte, so a result of at most 100,000 UTF-8 bytes
+is never truncated. `get_instruction_layers` refuses a larger result with
+`instruction-layer-too-large` instead of delivering text the Concierge
+might not see; ordinary 48 KiB layers with JSON escaping of newlines fit.
+Text and the inbox summary are returned separately, so their sizes do not
+add in one result. The limit also bounds what other orchestrator tools can
+place in the Concierge's context.
+
+### Private execution settings and Workplace policy
+
+The target's private `local.json` stays terminal-only. It controls what
+the host executes and grants, including `hostChecks`, `secretEnv`, auth,
+mounts, egress, environment, verification argv and triggers, and
+`publish.remote`. A browser session cannot change host execution, which
+secrets or network it grants, or where it publishes.
+
+The target's `state.db` holds Workplace-editable judgement policy, including
+delegation defaults, delegation rules and project instructions. The operator
+can adjust how agents make decisions within host-enforced limits. The host
+audits these edits and keeps the project instruction versions append-only.
 
 ### Require a commit convention
 

@@ -6,12 +6,15 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { createInterface } from "node:readline";
+import { Duplex, PassThrough } from "node:stream";
 import {
   lstat,
   mkdir,
   mkdtemp,
   readFile,
   readlink,
+  readdir,
   rm,
   symlink,
   writeFile,
@@ -21,6 +24,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { SqliteAudit } from "../src/audit.ts";
+import {
+  CODEX_INSTRUCTION_LITERAL_MAX_BYTES,
+  INSTRUCTION_LAYERS_MAX_BYTES,
+  InstructionLayerError,
+} from "../src/instruction-layers.ts";
 import { ALPINE_3_23 } from "../src/image-recipes.ts";
 import {
   claudeCodeProvider,
@@ -35,9 +43,12 @@ import {
   startConcierge,
   type ConciergeDeps,
 } from "../src/local-orchestrator/concierge.ts";
+import { exportOrchestrator } from "../src/local-orchestrator/export.ts";
 import { createConciergeTerminalHub } from "../src/local-orchestrator/concierge-terminal.ts";
 import {
   draftConciergeGoal,
+  serveHostApiConnection,
+  type HostApiOptions,
   type ExecutionRequester,
 } from "../src/local-orchestrator/host-api.ts";
 import {
@@ -55,6 +66,7 @@ import { workplaceStop } from "../src/local-orchestrator/workplace.ts";
 import { ProfileCatalog } from "../src/sandbox-profiles.ts";
 import { TrustedHost, type BoundSandboxRuntime } from "../src/trusted-host.ts";
 import { fakeGateway } from "./fake-gateway.ts";
+import { conciergeFailure } from "../spike/local-orchestrator/concierge.ts";
 
 const auth = {
   mode: "operator-credential",
@@ -495,7 +507,15 @@ for (const failure of [undefined, ...failures]) {
               const value = await use({
                 async attach(command) {
                   step("attach");
-                  assert.deepEqual(command, conciergeCommand({ model }, auth));
+                  assert.ok(command.argv[4]?.includes(commit));
+                  assert.deepEqual(
+                    command,
+                    conciergeCommand({ model }, auth, {
+                      text: command.argv[4]!,
+                      base: commit,
+                      digest: command.argv[6]!,
+                    }),
+                  );
                   return { exitCode: 0 };
                 },
               });
@@ -530,13 +550,17 @@ for (const failure of [undefined, ...failures]) {
             store.isActiveConciergeSession(sessionId),
             failure === "end",
           );
-          const events = store.listEvents({ subjectId: sessionId, limit: 3 });
+          const events = store.listEvents({ subjectId: sessionId, limit: 4 });
           const snapshotted = failure !== "snapshot" && failure !== "context";
           const snapshotCommit = fixtureGit(repoRoot, "rev-parse", "HEAD");
           assert.deepEqual(
             events.map(({ kind }) => kind),
             [
               ...(failure === "end" ? [] : ["session.ended"]),
+              ...(!failure ||
+              ["run", "attach", "end", "close"].includes(failure)
+                ? ["session.instruction-layers"]
+                : []),
               snapshotted ? "session.snapshot" : "session.base-refresh-failed",
               "session.started",
             ],
@@ -1181,12 +1205,309 @@ for (const status of ["interrupted", "tampered", "host-fault"] as const) {
   });
 }
 
+for (const failure of [
+  undefined,
+  "read",
+  "settings-read",
+  "audit",
+  "credential",
+] as const) {
+  test(`Concierge start instruction layers (${failure ?? "success"})`, async () => {
+    await fixture(async (repoRoot, store, target) => {
+      const rule = "Concierge's committed rule: $(exit 8)";
+      const actors = join(repoRoot, ".agent-bootstrap", "actors");
+      await mkdir(actors, { recursive: true });
+      const file = join(actors, "concierge.md");
+      if (failure === "read") await symlink("../../README.md", file);
+      else
+        await writeFile(
+          file,
+          failure === "credential" ? "Bearer " + "a".repeat(25) : rule,
+        );
+      fixtureGit(repoRoot, "add", ".agent-bootstrap/actors/concierge.md");
+      fixtureGit(repoRoot, "commit", "-m", "Concierge rule");
+      const commit = await localMainCommit(repoRoot);
+      let sessionId: string | undefined;
+      let apiOptions: HostApiOptions | undefined;
+      let repositoryReads = 0;
+      const first = store.setProjectInstructions(
+        "Original operator policy",
+        "operator-ui",
+        0,
+      );
+      if (failure === "settings-read") {
+        store.getProjectInstructions = () => {
+          throw new Error("state unavailable");
+        };
+      }
+      let launches = 0;
+      if (failure === "audit") {
+        store.recordSessionInstructionLayers = () => {
+          throw new Error("layer audit failed");
+        };
+      }
+      const result = startConcierge(
+        {
+          store,
+          config: { version: 1 },
+          baseImage: ALPINE_3_23.reference,
+          auth,
+          install,
+          snapshot: snapshotConciergeRepo,
+          createLiveBase(options) {
+            return new LiveBase({
+              ...options,
+              readLayers(commit) {
+                repositoryReads++;
+                return options.readLayers(commit);
+              },
+            });
+          },
+          async listen(options) {
+            apiOptions = options;
+            return { async close() {} };
+          },
+          host: {
+            async prepareConciergeVolume() {
+              return { reused: false };
+            },
+            async runConcierge(_plan, id, use) {
+              launches++;
+              const event = store
+                .listEvents({ subjectId: sessionId!, limit: 10 })
+                .find(({ kind }) => kind === "session.instruction-layers");
+              assert.ok(event, "layer audit precedes launch");
+              assert.partialDeepStrictEqual(event.data, {
+                instructionLayers: {
+                  base: commit,
+                  layers: [
+                    { name: "product-invariants" },
+                    {
+                      name: "project-settings",
+                      present: true,
+                      version: first.version,
+                      digest: first.sha256,
+                    },
+                    { name: "agents-md" },
+                    { name: "role" },
+                  ],
+                },
+              });
+              assert.doesNotMatch(
+                JSON.stringify(event.data),
+                /committed rule|operator policy/,
+              );
+              await use({
+                async attach(command) {
+                  assert.ok(command.argv[4]?.includes(rule));
+                  assert.ok(command.argv[4]?.includes(first.text));
+                  assert.ok(command.argv[4]?.includes(commit));
+                  assert.ok(!command.argv[2]?.includes(rule));
+                  assert.equal(command.argv[5], commit);
+                  assert.equal(
+                    command.argv[6],
+                    (event.data as { instructionLayers: { digest: string } })
+                      .instructionLayers.digest,
+                  );
+                  assert.match(
+                    command.argv[2]!,
+                    /Startup instruction layers: commit \$2, digest \$3/,
+                  );
+                  assert.match(
+                    command.argv[2]!,
+                    /Discard replacements from previous processes/,
+                  );
+                  assert.match(
+                    command.argv[2]!,
+                    /get_instruction_layers whenever the inbox digest differs/,
+                  );
+                  assert.match(
+                    command.argv[2]!,
+                    /MAX_MCP_OUTPUT_TOKENS=100000 /,
+                  );
+                  assert.match(command.argv[2]!, /--continue/);
+                  assert.match(
+                    command.argv[2]!,
+                    /--append-system-prompt "\$system_prompt"/,
+                  );
+                  return { exitCode: 0 };
+                },
+              });
+              assert.ok(apiOptions);
+              const requests = new PassThrough();
+              const responses = new PassThrough();
+              const socket = Duplex.from({
+                readable: requests,
+                writable: responses,
+              });
+              const serving = serveHostApiConnection(
+                { socket, stop: new AbortController() },
+                apiOptions,
+              );
+              const replies = createInterface({ input: responses })[
+                Symbol.asyncIterator
+              ]();
+              let requestId = 0;
+              const call = async (name: string) => {
+                requests.write(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: ++requestId,
+                    method: "tools/call",
+                    params: { name, arguments: {} },
+                  }) + "\n",
+                );
+                const { result } = JSON.parse((await replies.next()).value!);
+                assert.equal(result.isError, undefined);
+                return JSON.parse(result.content[0].text);
+              };
+              const inbox = async () =>
+                (await call("get_inbox")).instructionLayers;
+              const getLayers = () => call("get_instruction_layers");
+              try {
+                const original = await inbox();
+                assert.equal(original.commit, commit);
+                assert.equal(original.text, undefined);
+                const second = store.setProjectInstructions(
+                  "Updated operator policy",
+                  "operator-ui",
+                  1,
+                );
+                const updated = await inbox();
+                assert.equal(updated.commit, commit);
+                assert.notEqual(updated.digest, original.digest);
+                assert.equal(updated.text, undefined);
+                assert.partialDeepStrictEqual(await getLayers(), updated);
+                assert.match(
+                  (await getLayers()).text,
+                  /Updated operator policy/,
+                );
+                assert.deepEqual(await inbox(), {
+                  commit,
+                  digest: updated.digest,
+                });
+                store.setProjectInstructions("", "operator-ui", second.version);
+                const cleared = await inbox();
+                assert.match(
+                  (await getLayers()).text,
+                  /layer 2 project-settings \(absent\)/,
+                );
+                assert.notEqual(cleared.digest, updated.digest);
+                assert.deepEqual(await inbox(), {
+                  commit,
+                  digest: cleared.digest,
+                });
+                assert.equal(repositoryReads, 1);
+                store.getProjectInstructions = () => {
+                  throw new Error("state unavailable");
+                };
+                assert.deepEqual(await call("get_inbox"), {
+                  items: [],
+                  instructionLayers: {
+                    error: "instruction-layer-unreadable",
+                    next: "Check Project instructions in Workplace and the target state.db, then retry.",
+                  },
+                });
+              } finally {
+                requests.end();
+                await serving;
+                responses.destroy();
+              }
+              return { id, outcome: "ok" };
+            },
+            async runPlanner() {
+              return assert.fail("Planner unexpectedly started");
+            },
+            async runReviewer() {
+              return assert.fail("Reviewer unexpectedly started");
+            },
+          },
+        },
+        {
+          repoRoot,
+          target,
+          model,
+          continue: true,
+          onSession(id) {
+            sessionId = id;
+          },
+        },
+      );
+
+      if (failure === "read") {
+        await assert.rejects(result, (error: unknown) => {
+          assert.ok(error instanceof InstructionLayerError);
+          assert.equal(error.code, "instruction-layer-invalid");
+          assert.ok(conciergeFailure("start", error).includes(error.next));
+          return true;
+        });
+      } else if (failure === "settings-read") {
+        await assert.rejects(result, {
+          code: "instruction-layer-unreadable",
+          source: "project-settings",
+          next: "Check Project instructions in Workplace and the target state.db, then retry.",
+        });
+      } else if (failure === "credential") {
+        await assert.rejects(result, { code: "credential-leak" });
+      } else if (failure === "audit") {
+        await assert.rejects(result, /layer audit failed/);
+      } else {
+        assert.equal((await result).outcome, "ok");
+      }
+      assert.equal(launches, failure ? 0 : 1);
+      if (failure === "audit") return;
+      const stateRoot = dirname(repoRoot);
+      const analysis = join(stateRoot, "analysis");
+      exportOrchestrator(join(stateRoot, "state.db"), analysis);
+      const eventsDir = join(analysis, "orchestrator", "events");
+      const events = (
+        await Promise.all(
+          (await readdir(eventsDir))
+            .filter((name) => name.endsWith(".jsonl"))
+            .map((name) => readFile(join(eventsDir, name), "utf8")),
+        )
+      ).join("");
+      assert.doesNotMatch(events, /committed rule|operator policy/);
+      const rows = events
+        .trimEnd()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      assert.ok(rows.some(({ kind }) => kind === "session.started"));
+      if (failure === "read") {
+        assert.partialDeepStrictEqual(
+          rows.find(({ kind }) => kind === "session.base-refresh-failed"),
+          { code: "instruction-layer-invalid", source: "local-main" },
+        );
+      } else if (!failure) {
+        assert.deepEqual(
+          rows
+            .filter(({ kind }) => kind === "session.instruction-layers")
+            .map(({ instruction_layers, project_instructions_version }) => ({
+              commit: instruction_layers.base,
+              project_instructions_version,
+            })),
+          [1, 2, 2, 3].map((version) => ({
+            commit,
+            project_instructions_version: version,
+          })),
+        );
+        assert.deepEqual(
+          rows
+            .filter(({ kind }) => kind === "project.instructions-set")
+            .map(({ version }) => version),
+          [1, 2, 3],
+        );
+      }
+    });
+  });
+}
+
 test("Concierge guest command admits only validated options and uses a fixed relay and guest state", () => {
   const alpine = conciergeCommand({ model }, auth);
   const [shell, flags, script] = alpine.argv;
   assert.equal(shell, "/bin/sh");
   assert.equal(flags, "-ec");
-  assert.equal(alpine.argv.length, 3);
+  assert.deepEqual(alpine.argv.slice(3), ["concierge", "", "", ""]);
   assert.equal(alpine.workdir, "/repo");
   execFileSync("/bin/sh", ["-n"], { input: script! });
   assert.match(script!, /sha256sum -c/);
@@ -1197,9 +1518,10 @@ test("Concierge guest command admits only validated options and uses a fixed rel
   assert.ok(script!.includes('["STDIO","VSOCK-CONNECT:2:5000"]'));
   assert.doesNotMatch(script!, /managed-settings/);
   assert.match(script!, /--strict-mcp-config --setting-sources ''/);
+  assert.match(script!, /--append-system-prompt "\$system_prompt"/);
   assert.match(
     script!,
-    /--append-system-prompt '[^']*get_inbox[^']*Only the operator can answer gates[^']*' \\\n/,
+    /system_prompt='[^']*get_inbox[^']*Only the operator can answer gates[^']*'\n/,
   );
   assert.match(script!, /exec env -i .*HOME=\/state\/home/);
   assert.ok(script!.includes("claude_config=/state/claude"));
@@ -1379,7 +1701,7 @@ test("Planner selection reserves space for request.json and instruction layers a
       dir,
       files: [".local/private", "AGENTS.md", ...names, ...listing],
     });
-    assert.equal(context.length, files - 2);
+    assert.equal(context.length, files - 3);
     const index = context[0]!;
     assert.equal(index.path, "files.txt");
     const indexText = Buffer.from(index.bytes).toString("utf8");
@@ -1393,8 +1715,12 @@ test("Planner selection reserves space for request.json and instruction layers a
       !context.some(({ path }) => path === names[2] || path === "AGENTS.md"),
     );
     assert.ok(
-      context.reduce((size, { bytes }) => size + bytes.byteLength, fileBytes) <=
-        workspaceBytes,
+      context.reduce(
+        (size, { bytes }) => size + bytes.byteLength,
+        fileBytes +
+          INSTRUCTION_LAYERS_MAX_BYTES +
+          CODEX_INSTRUCTION_LITERAL_MAX_BYTES,
+      ) <= workspaceBytes,
     );
   });
 });

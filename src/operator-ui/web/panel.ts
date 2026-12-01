@@ -17,6 +17,7 @@ import { diffViewer } from "./diff-viewer.ts";
 import {
   delegationPanel,
   goalDelegation,
+  projectInstructionsEditor,
   taskDelegation,
 } from "./delegation-panel.ts";
 import { taskStages } from "../../local-orchestrator/operator-estimates.ts";
@@ -4337,6 +4338,7 @@ function taskDetail(
               harness,
               model,
               environment,
+              projectInstructionsVersion,
               code,
               next,
             }) =>
@@ -4348,6 +4350,15 @@ function taskDetail(
                   `${actor === "Executor" && harness === "codex" ? "Executor（Codex）" : actor}${model ? ` / ${model}` : ""} / ${mode} / ${status} · ${formatTimestamp(startedAt)} → ${formatTimestamp(finishedAt)}${environment ? ` · 環境 ${environment.key}（${environment.failure ? failureReason(environment.failure) : environment.cacheHit ? "キャッシュ" : "ビルド"}）` : ""}`,
                   "meta",
                 ),
+                ...(projectInstructionsVersion === undefined
+                  ? []
+                  : [
+                      textElement(
+                        "p",
+                        `プロジェクト指示 バージョン ${projectInstructionsVersion}`,
+                        "meta",
+                      ),
+                    ]),
                 ...tokenBudget(tokens, task.budgets.maxTokens),
                 ...(code ? [textElement("code", code)] : []),
                 ...(next ? [textElement("p", next, "meta")] : []),
@@ -7858,6 +7869,9 @@ export function createHostPanel(
   let settingsTrigger: HTMLElement | undefined;
   let previousView = "";
   let previousPolicy = "";
+  const delegationSettings = group("div", "stack", empty("読み込み中…"));
+  const projectInstructions =
+    channel && projectInstructionsEditor(channel, formatTimestamp);
   let previousWorkplace = "";
   let previousHistory = "";
   let pendingFocus: string | undefined;
@@ -8973,8 +8987,13 @@ export function createHostPanel(
     element(`settings-${section}`).focus();
     if (section === "notifications") openNotifications();
     if (section === "delegation" && !previousPolicy)
-      element("delegation").replaceChildren(
+      delegationSettings.replaceChildren(
         empty(disconnected ? "ホストに接続されていません。" : "読み込み中…"),
+      );
+    if (section === "delegation" && !delegationSettings.isConnected)
+      element("delegation").replaceChildren(
+        delegationSettings,
+        ...(projectInstructions ? [projectInstructions.element] : []),
       );
     void refresh(false);
   }
@@ -9403,6 +9422,7 @@ export function createHostPanel(
           goal,
           task,
           policy,
+          projectInstructionsResult,
           history,
           activityResult,
           environmentResult,
@@ -9428,6 +9448,9 @@ export function createHostPanel(
             : undefined,
           section === "delegation"
             ? channel.request("policy.get", {})
+            : undefined,
+          section === "delegation"
+            ? channel.request("settings.getProjectInstructions", {})
             : undefined,
           decisionTab ? channel.request("decision.history", {}) : undefined,
           channel.request("activity.get", {}),
@@ -9501,6 +9524,7 @@ export function createHostPanel(
           goal,
           task,
           policy,
+          projectInstructionsResult,
           history,
           activityResult,
         ];
@@ -9522,7 +9546,12 @@ export function createHostPanel(
         else if (section === "workplace") notice.textContent = "";
 
         if (section === "delegation") {
-          const panel = element("delegation");
+          const panel = delegationSettings;
+          projectInstructions?.update(
+            projectInstructionsResult.status === "fulfilled"
+              ? projectInstructionsResult.value
+              : undefined,
+          );
           if (policy.status === "fulfilled" && policy.value) {
             const value = policy.value;
             const snapshot = JSON.stringify(value);

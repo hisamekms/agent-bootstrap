@@ -3,9 +3,15 @@ import {
   type OperatorDeviceEvent,
 } from "../operator-ui/push/schema.ts";
 import {
+  INSTRUCTION_LAYER_CODES,
+  INSTRUCTION_LAYER_MAX_BYTES,
+  InstructionLayerError,
+  validateProjectInstructionText,
+  instructionLayersRecord,
   isInstructionLayerCode,
   validInstructionLayersRecord,
   type InstructionLayersRecord,
+  type InstructionLayerCode,
 } from "../instruction-layers.ts";
 import { WORKER_SCOPE_REQUEST_LIMIT } from "../sandbox-runtime.ts";
 import {
@@ -176,6 +182,7 @@ const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
 };
 
 export type StoreErrorCode =
+  | InstructionLayerCode
   | "open-failed"
   | "closed"
   | "write-failed"
@@ -183,6 +190,7 @@ export type StoreErrorCode =
   | "not-found"
   | "stale-digest"
   | "stale-policy"
+  | "project-instructions-stale"
   | "invalid-params"
   | "invalid-transition"
   | "task-retry-limit"
@@ -267,13 +275,18 @@ type TaskScopeRequest = ScopeRequestEvidence & {
 export type SessionSnapshotSource =
   { source: "local-main" } | { source: "remote"; remote: string; base: string };
 
+export const SESSION_BASE_FAILURE_CODES = [
+  "base-unavailable",
+  "base-fetch-failed",
+  "base-authorization-failed",
+  "snapshot-failed",
+  "snapshot-too-large",
+  "snapshot-record-failed",
+  ...INSTRUCTION_LAYER_CODES,
+] as const;
+
 export type SessionBaseFailureCode =
-  | "base-unavailable"
-  | "base-fetch-failed"
-  | "base-authorization-failed"
-  | "snapshot-failed"
-  | "snapshot-too-large"
-  | "snapshot-record-failed";
+  (typeof SESSION_BASE_FAILURE_CODES)[number];
 
 export class OrchestratorStoreError extends Error {
   readonly code: StoreErrorCode;
@@ -329,6 +342,15 @@ type HostCheckLapseReason =
   "stale-base" | "candidate-changed" | "approval-inputs-changed";
 type ApprovalPolicy = EffectivePolicy;
 type SettingsOrigin = "cli" | "operator-ui";
+
+export interface ProjectInstructions {
+  readonly version: number;
+  readonly text: string;
+  readonly bytes: number;
+  readonly sha256: string;
+  readonly createdAt: string;
+  readonly origin: SettingsOrigin;
+}
 export type GoalDiscardBinding =
   | {
       readonly expectedClosedPrNumber: number;
@@ -408,7 +430,7 @@ export function validateRetryNote(value: unknown): string | undefined {
 }
 
 const applicationId = 0x4c4f5231;
-const schemaVersion = 17;
+const schemaVersion = 18;
 const environmentBuildAuthorization = "environment.build-authorized";
 const eventDataLimit = 4096;
 // Each scope path can contain 4096 UTF-16 code units. Allow for UTF-8 and audit metadata.
@@ -505,6 +527,24 @@ const hostCheckInputsSchema = `
     content_json TEXT NOT NULL CHECK (json_valid(content_json))
   ) STRICT;
 `;
+const projectInstructionsSchema = `
+  CREATE TABLE IF NOT EXISTS project_instruction_versions (
+    version INTEGER PRIMARY KEY,
+    text TEXT NOT NULL,
+    bytes INTEGER NOT NULL CHECK (bytes BETWEEN 0 AND ${INSTRUCTION_LAYER_MAX_BYTES} AND bytes = length(CAST(text AS BLOB))),
+    sha256 TEXT NOT NULL CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+    created_at TEXT NOT NULL,
+    origin TEXT NOT NULL CHECK (origin IN ('cli', 'operator-ui'))
+  ) STRICT;
+  CREATE TRIGGER IF NOT EXISTS project_instruction_no_update BEFORE UPDATE ON project_instruction_versions
+    BEGIN SELECT RAISE(ABORT, 'Project instruction versions are append-only'); END;
+  CREATE TRIGGER IF NOT EXISTS project_instruction_no_delete BEFORE DELETE ON project_instruction_versions
+    BEGIN SELECT RAISE(ABORT, 'Project instruction versions are append-only'); END;
+  CREATE TRIGGER IF NOT EXISTS project_instruction_sequence BEFORE INSERT ON project_instruction_versions
+    WHEN NEW.version <> (SELECT COALESCE(MAX(version), 0) + 1 FROM project_instruction_versions)
+    BEGIN SELECT RAISE(ABORT, 'Expected the next project instruction version'); END;
+`;
+
 const delegationSchema = `
   CREATE TABLE delegation_rules (id INTEGER PRIMARY KEY CHECK (id = 1), rules_json TEXT NOT NULL) STRICT;
   INSERT INTO delegation_rules VALUES (1, '[]');
@@ -738,6 +778,7 @@ const schema = `
   CREATE TABLE events (${eventDefinition}) STRICT;
   ${eventGuards}
   ${delegationSchema}
+  ${projectInstructionsSchema}
 `;
 
 function required<T>(row: T | null): T {
@@ -1235,6 +1276,7 @@ export class OrchestratorStore {
               version !== 14 &&
               version !== 15 &&
               version !== 16 &&
+              version !== 17 &&
               version !== schemaVersion
             ) {
               throw new Error();
@@ -1389,8 +1431,9 @@ export class OrchestratorStore {
               ) STRICT;
             `);
           }
-          if (version < 17) {
-            connection.exec(hostCheckCarryOversSchema);
+          if (version < 17) connection.exec(hostCheckCarryOversSchema);
+          if (version < 18) {
+            connection.exec(projectInstructionsSchema);
             connection.exec(`PRAGMA user_version=${schemaVersion}`);
           }
         })
@@ -1607,6 +1650,62 @@ export class OrchestratorStore {
           .get(),
       ).json,
     ) as Gate[];
+  }
+
+  getProjectInstructions(): ProjectInstructions | null {
+    return this.#read(() =>
+      this.#db
+        .query<ProjectInstructions>(
+          "SELECT version, text, bytes, sha256, created_at AS createdAt, origin FROM project_instruction_versions ORDER BY version DESC LIMIT 1",
+        )
+        .get(),
+    );
+  }
+
+  setProjectInstructions(
+    text: unknown,
+    origin: SettingsOrigin,
+    expectedVersion: number,
+  ): ProjectInstructions {
+    oneOf(origin, ["cli", "operator-ui"]);
+    if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 0)
+      throw new ContractError();
+    try {
+      validateProjectInstructionText(text);
+    } catch (error) {
+      if (error instanceof InstructionLayerError)
+        throw new OrchestratorStoreError(error.code, error.next);
+      throw error;
+    }
+    const bytes = Buffer.byteLength(text);
+    const sha256 = createHash("sha256").update(text).digest("hex");
+    return this.#write((createdAt) => {
+      if (this.#hostCheckJob())
+        throw new OrchestratorStoreError("host-check-blocked");
+      const current = this.getProjectInstructions();
+      const previousVersion = current?.version ?? 0;
+      if (expectedVersion !== previousVersion)
+        throw new OrchestratorStoreError("project-instructions-stale");
+      const version = previousVersion + 1;
+      this.#run(
+        "INSERT INTO project_instruction_versions VALUES (?, ?, ?, ?, ?, ?)",
+        version,
+        text,
+        bytes,
+        sha256,
+        createdAt,
+        origin,
+      );
+      this.#event(createdAt, "project.instructions-set", "project", "project", {
+        version,
+        previousVersion,
+        bytes,
+        beforeSha256: current?.sha256 ?? null,
+        sha256,
+        origin,
+      });
+      return { version, text, bytes, sha256, createdAt, origin };
+    });
   }
 
   setProjectDefaults(
@@ -4754,6 +4853,11 @@ export class OrchestratorStore {
         .transaction(() =>
           contentDigest([
             this.#db.query("SELECT * FROM delegation_rules ORDER BY id").all(),
+            this.#db
+              .query(
+                "SELECT * FROM project_instruction_versions ORDER BY version",
+              )
+              .all(),
             this.#db.query("SELECT * FROM project_policy ORDER BY id").all(),
             this.#db.query("SELECT * FROM task_policy ORDER BY task_id").all(),
             this.#db
@@ -7059,11 +7163,14 @@ ${result.tail}`,
       const row = required(this.#execution(id));
       if (
         row.status !== "running" ||
-        (row.actor !== "Planner" &&
-          (row.actor !== "Reviewer" || row.mode !== "approval"))
+        row.actor === "Concierge" ||
+        row.actor === "Researcher" ||
+        row.mode === "verification" ||
+        !validInstructionLayersRecord(
+          instructionLayers,
+          row.actor === "Executor" ? "Worker" : row.actor,
+        )
       )
-        throw new OrchestratorStoreError("invalid-transition");
-      if (!validInstructionLayersRecord(instructionLayers, row.actor))
         throw new OrchestratorStoreError("invalid-transition");
       this.#event(
         at,
@@ -7330,6 +7437,31 @@ ${result.tail}`,
       this.#event(at, `session.${kind}`, "session", id, data, {
         sessionId: id,
       });
+    });
+  }
+
+  recordSessionInstructionLayers(
+    sessionId: string,
+    layers: InstructionLayersRecord,
+  ): void {
+    const id = identifier(sessionId);
+    const record = instructionLayersRecord(layers);
+    if (
+      record.base === null ||
+      !validInstructionLayersRecord(record, "Concierge")
+    )
+      throw new ContractError();
+    this.#write((at) => {
+      if (!this.isActiveConciergeSession(id))
+        throw new OrchestratorStoreError("session-inactive");
+      this.#event(
+        at,
+        "session.instruction-layers",
+        "session",
+        id,
+        { instructionLayers: record },
+        { sessionId: id },
+      );
     });
   }
 

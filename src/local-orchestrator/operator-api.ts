@@ -1,4 +1,11 @@
 import {
+  validateProjectInstructionText,
+  InstructionLayerError,
+  instructionLayerFiles,
+  ROLE_INSTRUCTION_PATHS,
+  type InstructionLayerRole,
+} from "../instruction-layers.ts";
+import {
   goalPublishConfirmation,
   type GoalPublishConfirmationPr,
 } from "../publish/protocol.ts";
@@ -29,6 +36,7 @@ import {
 } from "./supersede-contradictions.ts";
 import { escapeTerminalControls } from "./analysis.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
+import { readTargetInstructionLayers } from "./concierge.ts";
 import type { ConciergeTerminalHub } from "./concierge-terminal.ts";
 import {
   builtInCredentialScanner,
@@ -99,6 +107,7 @@ import {
   type StoreErrorCode,
 } from "./store.ts";
 import {
+  localMainCommit,
   previewGoalBranchExport,
   previewGoalBaseUpdate,
   previewGoalDiscard,
@@ -209,7 +218,8 @@ export type TaskSupersedePreview = ReturnType<
   }[];
 };
 
-type Reply = { result: unknown } | { error: { code: ErrorCode } };
+type Reply =
+  { result: unknown } | { error: { code: ErrorCode; message?: string } };
 
 function replyHasModelNoteText(result: unknown) {
   return (
@@ -273,6 +283,12 @@ export async function screenOperatorReadReply(
   serialized: string,
   scan?: CredentialScanner,
 ): Promise<void> {
+  // Project instructions are screened before these replies are constructed.
+  if (
+    method === "settings.getProjectInstructions" ||
+    method === "settings.setProjectInstructions"
+  )
+    return;
   const check =
     method === "goal.get" ||
     method === "task.get" ||
@@ -345,6 +361,7 @@ const shutdownBlockedMethods = new Set([
   "task.setIntegrationPolicy",
   "policy.setDefault",
   "policy.setRules",
+  "settings.setProjectInstructions",
   "concierge.draft",
   "concierge.input",
   "concierge.resize",
@@ -1091,15 +1108,93 @@ function ruleText({
   return [ruleId, ruleName].filter((value) => value !== undefined);
 }
 
+async function checkProjectInstructionFit(
+  store: OrchestratorStore,
+  text: string,
+  target?: Pick<OperatorApiOptions, "stateDirectory" | "target">,
+) {
+  if (!target) return false;
+  let base: string;
+  try {
+    base =
+      store.activeConciergeSnapshotCommit() ??
+      (await localMainCommit(target.target));
+  } catch {
+    return false;
+  }
+  let readable = true;
+  for (const role of Object.keys(
+    ROLE_INSTRUCTION_PATHS,
+  ) as InstructionLayerRole[]) {
+    let layers: Awaited<ReturnType<typeof readTargetInstructionLayers>>;
+    try {
+      // Reading also assembles without layer 2. Repository layers that are
+      // already invalid or too large must not block clearing or shrinking it.
+      layers = await readTargetInstructionLayers(
+        target.stateDirectory,
+        target.target,
+        base,
+        role,
+        "planning",
+      );
+      instructionLayerFiles(layers.reassemble(null), "codex", "target");
+    } catch {
+      readable = false;
+      continue;
+    }
+    // Reject only text that breaks layers that fit without it.
+    instructionLayerFiles(
+      layers.reassemble({ text, version: 1 }),
+      "codex",
+      "project-settings",
+    );
+  }
+  return readable;
+}
+
 export async function dispatchPolicy(
   store: OrchestratorStore,
   method: string,
   params: unknown,
   scan?: CredentialScanner,
+  target?: Pick<OperatorApiOptions, "stateDirectory" | "target">,
 ): Promise<Reply | undefined> {
   const origin = "operator-ui";
   try {
     switch (method) {
+      case "settings.getProjectInstructions": {
+        fields(params, []);
+        const current = store.getProjectInstructions();
+        if (!current) return { result: null };
+        const { text, ...metadata } = current;
+        try {
+          await checkWorkplaceText(scan, text);
+        } catch {
+          return { result: { ...metadata, withheld: true } };
+        }
+        return { result: current };
+      }
+      case "settings.setProjectInstructions": {
+        const { text, expectedVersion } = fields(params, [
+          "text",
+          "expectedVersion",
+        ]);
+        const version = integer(expectedVersion, 0, Number.MAX_SAFE_INTEGER);
+        validateProjectInstructionText(text);
+        await checkWorkplaceText(scan, text);
+        if (store.hostCheckJob()) return failure("host-check-blocked");
+        const checked = await checkProjectInstructionFit(store, text, target);
+        const saved = store.setProjectInstructions(text, origin, version);
+        return {
+          result: checked
+            ? saved
+            : {
+                ...saved,
+                warning:
+                  "Project instructions were saved, but the target base could not be read or its repository layers are already invalid, so the combined size was not checked.",
+              },
+        };
+      }
       case "policy.get": {
         fields(params, []);
         const settings = store.policySettings();
@@ -1180,10 +1275,29 @@ export async function dispatchPolicy(
     }
     return { result: { ok: true } };
   } catch (error) {
+    if (
+      method.startsWith("settings.") &&
+      error instanceof ClaudeRunError &&
+      error.code === "credential-leak"
+    )
+      return failure("credential-leak");
+    if (error instanceof InstructionLayerError) {
+      if (error.code === "instruction-layer-too-large")
+        return {
+          error: {
+            code: error.code,
+            message:
+              "Project instructions must fit within 32 KiB and, with the repository layers, within the 48 KiB prompt and 128 KiB Codex argument limits.",
+          },
+        };
+      return failure(error.code);
+    }
     if (error instanceof ContractError) return failure("invalid-params");
     if (error instanceof OrchestratorStoreError) return failure(error.code);
     return failure(
-      method === "policy.get" || method === "decision.history"
+      method === "policy.get" ||
+        method === "decision.history" ||
+        method === "settings.getProjectInstructions"
         ? "read-failed"
         : "write-failed",
     );
@@ -1513,7 +1627,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
           return { result: { subscribed: true } };
         default:
           return (
-            (await dispatchPolicy(store, method, params, scan)) ??
+            (await dispatchPolicy(store, method, params, scan, options)) ??
             failure("unknown-method")
           );
       }

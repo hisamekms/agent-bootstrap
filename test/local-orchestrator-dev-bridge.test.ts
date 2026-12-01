@@ -252,6 +252,8 @@ test("delegation and Goal export methods are explicitly allowlisted on the bridg
     "policy.get",
     "policy.setDefault",
     "policy.setRules",
+    "settings.getProjectInstructions",
+    "settings.setProjectInstructions",
     "goal.setPolicy",
     "task.setIntegrationPolicy",
     "decision.history",

@@ -18,11 +18,13 @@ import {
   type TreeChange,
 } from "./git-integration.ts";
 import {
-  INSTRUCTION_LAYERS_FILE,
+  instructionLayerFiles,
   InstructionLayerError,
   instructionLayersRecord,
+  readProjectInstructionLayer,
+  type ProjectInstructionLayer,
+  type InstructionLayersRecord,
   readInstructionLayers,
-  type InstructionLayerRole,
 } from "./instruction-layers.ts";
 import {
   EXECUTOR_PATHS_NOTE_LIMIT_BYTES,
@@ -143,7 +145,9 @@ type IntegrationGit = Pick<
   | "instructionFile"
   | "hasInstructionCommit"
 >;
-type RunInstructions = Awaited<ReturnType<typeof readInstructionLayers>>;
+type RunInstructions = Awaited<ReturnType<typeof readInstructionLayers>> & {
+  readonly files: readonly SandboxFile[];
+};
 
 /** Extra sandbox inputs for model-driven roles. Verification gets none. */
 type RoleSandbox = Pick<
@@ -346,6 +350,14 @@ type Plan = {
   readonly operatorInstruction?: Uint8Array;
   /** The pinned Goal base can differ from the current integration head. */
   readonly instructionLayersBase?: string | null;
+  readonly readProjectInstructions?: () => ProjectInstructionLayer | null;
+  readonly recordInstructionLayers?: (
+    role: "Worker" | "Reviewer",
+    layers: InstructionLayersRecord,
+  ) => void | Promise<void>;
+  readonly instructionLayerHarnesses?: Readonly<
+    Partial<Record<"Worker" | "Reviewer", "claude" | "codex">>
+  >;
   readonly ensureEnvironment?: EnsureTaskEnvironment;
   readonly previousAttempt?: IntegrationJournal;
   readonly prepareEnvironmentUpdate?: (
@@ -806,6 +818,15 @@ export class ReviewedIntegration {
       ...(plan.instructionLayersBase !== undefined && {
         instructionLayersBase: plan.instructionLayersBase,
       }),
+      ...(plan.readProjectInstructions && {
+        readProjectInstructions: plan.readProjectInstructions,
+      }),
+      ...(plan.recordInstructionLayers && {
+        recordInstructionLayers: plan.recordInstructionLayers,
+      }),
+      ...(plan.instructionLayerHarnesses && {
+        instructionLayerHarnesses: { ...plan.instructionLayerHarnesses },
+      }),
       ...(plan.operatorInstruction && {
         operatorInstruction: new Uint8Array(plan.operatorInstruction),
       }),
@@ -992,7 +1013,7 @@ export class ReviewedIntegration {
     }
   }
 
-  async #readInstructions(role: InstructionLayerRole) {
+  async #readInstructions(role: "Worker" | "Reviewer") {
     const base = this.#plan.instructionLayersBase;
     if (base === undefined) return;
     if (base === null || !(await this.#git.hasInstructionCommit(base)))
@@ -1001,14 +1022,42 @@ export class ReviewedIntegration {
         null,
         "goal-base",
       );
-    const instructions = await readInstructionLayers(
+    const repoLayers = await readInstructionLayers(
       this.#git,
       base,
       role,
       "goal-base",
     );
-    await this.#plan.scanCandidate?.(instructions.bytes);
-    return instructions;
+    const project = readProjectInstructionLayer(
+      this.#plan.readProjectInstructions,
+    );
+    const instructions = project
+      ? { ...repoLayers, ...repoLayers.reassemble(project) }
+      : repoLayers;
+    await (this.#plan.scanCandidate ?? builtInCredentialScanner)(
+      instructions.bytes,
+    );
+    return {
+      ...instructions,
+      files: instructionLayerFiles(
+        instructions,
+        this.#plan.instructionLayerHarnesses?.[role],
+        "goal-base",
+      ),
+    };
+  }
+
+  async #recordInstructionLayers(
+    role: "Worker" | "Reviewer",
+    instructions: RunInstructions | undefined,
+  ) {
+    if (!instructions) return;
+    if (!this.#plan.recordInstructionLayers)
+      throw new Error("Missing instruction layer audit hook");
+    await this.#plan.recordInstructionLayers(
+      role,
+      instructionLayersRecord(instructions),
+    );
   }
 
   async #review(
@@ -1018,8 +1067,7 @@ export class ReviewedIntegration {
     id?: string,
   ) {
     const files = await this.#candidateFiles(pin, diff);
-    if (instructions)
-      files.push({ path: INSTRUCTION_LAYERS_FILE, bytes: instructions.bytes });
+    if (instructions) files.push(...instructions.files);
     files.push(...this.#operatorFiles());
     if (this.#plan.tree)
       files.push({
@@ -1041,6 +1089,7 @@ export class ReviewedIntegration {
         });
       }
     }
+    await this.#recordInstructionLayers("Reviewer", instructions);
     return this.#host.runReviewer(
       {
         sandbox: {
@@ -1096,9 +1145,7 @@ export class ReviewedIntegration {
     instructions: RunInstructions | undefined,
   ): SandboxFile[] {
     return [
-      ...(instructions
-        ? [{ path: INSTRUCTION_LAYERS_FILE, bytes: instructions.bytes }]
-        : []),
+      ...(instructions?.files ?? []),
       ...files,
       ...this.#operatorFiles(),
       ...this.#suiteFiles(),
@@ -1182,6 +1229,7 @@ export class ReviewedIntegration {
     const profile =
       this.#plan.workerSandbox?.profile ?? this.#plan.verification?.profile;
     const allReadOnly = this.#workerFiles(readOnlyFiles, instructions);
+    await this.#recordInstructionLayers("Worker", instructions);
     const worker = await this.#host.runWorker(
       {
         sandbox: {
@@ -1341,6 +1389,7 @@ export class ReviewedIntegration {
         profile,
         executionId: id,
       });
+      await this.#recordInstructionLayers("Worker", instructions);
       const worker = await this.#host.runWorker(
         {
           sandbox: {

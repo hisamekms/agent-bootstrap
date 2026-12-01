@@ -1,5 +1,11 @@
-import { isInstructionLayerCode } from "../instruction-layers.ts";
-import { projectInbox, type InboxSource } from "./inbox.ts";
+import { CONCIERGE_MCP_OUTPUT_TOKENS } from "../instruction-layer-limits.ts";
+import {
+  isInstructionLayerCode,
+  InstructionLayerError,
+  type InstructionLayersRecord,
+  type InstructionLayerCode,
+} from "../instruction-layers.ts";
+import { conciergeInbox, type InboxSource } from "./inbox.ts";
 import {
   builtInCredentialScanner,
   type CredentialScanner,
@@ -22,6 +28,7 @@ import { randomUUID } from "node:crypto";
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { basename, dirname, isAbsolute } from "node:path";
+import type { Duplex } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   allowsPath,
@@ -88,6 +95,33 @@ export interface HostApiOptions {
   readonly maxLineBytes?: number;
   readonly onTaskRegistered?: () => void;
   readonly inbox?: Omit<InboxSource, "store">;
+  readonly inboxLayers?: {
+    current(options: { refresh: boolean }): DeliveredInstructionLayers;
+  };
+}
+
+type DeliveredInstructionLayers = InstructionLayersRecord & { text: string };
+
+function currentInstructionLayers(options: HostApiOptions, refresh = false) {
+  if (!options.inboxLayers) throw new Error("Concierge base unavailable");
+  return options.inboxLayers.current({ refresh });
+}
+
+class LayerOutputTooLarge extends Error {}
+class LayerScanFailed extends Error {}
+
+function layerReadError(error: unknown) {
+  if (error instanceof LayerOutputTooLarge)
+    return {
+      error: "instruction-layer-too-large" as const,
+      next: "The instruction layers exceed the Concierge tool output budget. Shorten AGENTS.md, .agent-bootstrap/actors/concierge.md or the Project instructions.",
+    };
+  return error instanceof InstructionLayerError
+    ? { error: error.code, next: error.next }
+    : {
+        error: "instruction-layer-unreadable" as const,
+        next: "The Concierge base is unavailable. Retry after the host resolves the base.",
+      };
 }
 
 function schema(
@@ -106,7 +140,14 @@ const idSchema = {
 const contentSchema = { type: "object" };
 const tools = {
   status: ["Summarize local orchestrator state", schema()],
-  get_inbox: ["Read current operator inbox items", schema()],
+  get_inbox: [
+    "Read current operator inbox items and instruction layer metadata",
+    schema(),
+  ],
+  get_instruction_layers: [
+    "Read the current system instruction layers",
+    schema(),
+  ],
   list_proposals: [
     "List proposals",
     schema({ status: { type: "string", enum: proposalStatuses } }),
@@ -370,22 +411,9 @@ function prepareTool(
     case "status":
       return () => store.getHostApiStatus();
     case "get_inbox":
-      return () =>
-        projectInbox({ store, target: "", ...options.inbox })
-          .filter(({ state }) => state === "open")
-          .map(({ id, kind, weight, subject, title, state }) => ({
-            // Self-test item ids derive from variable names; keep them opaque.
-            id: kind === "secret-test-required" ? kind : id,
-            kind,
-            weight,
-            subject,
-            // The operator sees the failure code and diagnostics on the host.
-            title:
-              kind === "task-failed"
-                ? `Task ${subject.taskId?.slice(0, 8)} failed`
-                : title,
-            state,
-          }));
+      return () => conciergeInbox({ store, target: "", ...options.inbox });
+    case "get_instruction_layers":
+      return () => currentInstructionLayers(options);
     case "list_proposals": {
       const filter = Object.hasOwn(input, "status")
         ? { status: oneOf(input.status, proposalStatuses) }
@@ -606,6 +634,7 @@ const legacyStoreCodes: readonly string[] = [
 ];
 
 type ToolCode =
+  | InstructionLayerCode
   | (typeof reportedStoreCodes)[number]
   | "credential-leak"
   | "ok"
@@ -618,7 +647,7 @@ type ToolCode =
   | "audit-unavailable";
 type SessionState = "active" | "inactive" | "unavailable";
 type Connection = {
-  socket: Socket;
+  socket: Duplex;
   stop: AbortController;
   wait?: Promise<void>;
 };
@@ -689,6 +718,7 @@ async function callTool(
   let outcome: "ok" | "denied" | "error" =
     code === "audit-unavailable" ? "error" : "denied";
   let result: string | undefined;
+  let deliveredLayers: DeliveredInstructionLayers | undefined;
   let errorMessage: string | undefined;
   let taskRegistered = false;
   let executionId: string | undefined;
@@ -730,42 +760,81 @@ async function callTool(
           if (tool === "get_execution" || tool === "wait_execution")
             executionId = identifier(value.id);
         }
-        let serialized = JSON.stringify(value);
-        // Failure evidence can include model text, so always screen the reply.
-        const scanReply =
-          tool === "get_task_failure"
-            ? (options.scan ?? builtInCredentialScanner)
-            : options.scan;
-        try {
-          await scanReply?.(serialized);
-        } catch (error) {
-          if (
-            tool !== "get_task_failure" ||
-            !isObject(value) ||
-            !isObject(value.failure)
-          )
-            throw error;
-          if (
-            Object.hasOwn(value.failure, "workerNote") &&
-            !isWithheld(value.failure.workerNote)
-          ) {
-            value.failure.workerNote = withheldField;
-          } else if (
-            isObject(value.failure.scopeRequest) &&
-            !isWithheld(value.failure.scopeRequest.reason)
-          ) {
-            value.failure.scopeRequest.reason = withheldField;
-          } else {
-            throw error;
+        let serialized: string;
+        if (tool === "get_instruction_layers") {
+          const layers = value as DeliveredInstructionLayers;
+          const { base: commit, digest, text } = layers;
+          try {
+            await (options.scan ?? builtInCredentialScanner)(text);
+          } catch (error) {
+            if (error instanceof ClaudeRunError) throw error;
+            // A scanner fault is not a base or layer problem.
+            throw new LayerScanFailed();
           }
+          serialized = JSON.stringify({ commit, digest, text });
+          // A truncated result would be audited as delivered but never seen.
+          if (Buffer.byteLength(serialized) > CONCIERGE_MCP_OUTPUT_TOKENS)
+            throw new LayerOutputTooLarge();
+          deliveredLayers = layers;
+        } else {
           serialized = JSON.stringify(value);
-          await scanReply?.(serialized);
+          // Failure evidence can include model text, so always screen the reply.
+          const scanReply =
+            tool === "get_task_failure"
+              ? (options.scan ?? builtInCredentialScanner)
+              : options.scan;
+          try {
+            await scanReply?.(serialized);
+          } catch (error) {
+            if (
+              tool !== "get_task_failure" ||
+              !isObject(value) ||
+              !isObject(value.failure)
+            )
+              throw error;
+            if (
+              Object.hasOwn(value.failure, "workerNote") &&
+              !isWithheld(value.failure.workerNote)
+            ) {
+              value.failure.workerNote = withheldField;
+            } else if (
+              isObject(value.failure.scopeRequest) &&
+              !isWithheld(value.failure.scopeRequest.reason)
+            ) {
+              value.failure.scopeRequest.reason = withheldField;
+            } else {
+              throw error;
+            }
+            serialized = JSON.stringify(value);
+            await scanReply?.(serialized);
+          }
+          if (tool === "get_inbox") {
+            let instructionLayers;
+            try {
+              const { base: commit, digest } = currentInstructionLayers(
+                options,
+                true,
+              );
+              instructionLayers = { commit, digest };
+            } catch (error) {
+              instructionLayers = layerReadError(error);
+            }
+            serialized = JSON.stringify({ items: value, instructionLayers });
+          }
         }
         result = serialized;
         outcome = "ok";
       }
     } catch (error) {
-      if (error instanceof ScopePathError) {
+      if (
+        tool === "get_instruction_layers" &&
+        !(error instanceof ClaudeRunError) &&
+        !(error instanceof LayerScanFailed)
+      ) {
+        const failed = layerReadError(error);
+        code = failed.error;
+        errorMessage = failed.next;
+      } else if (error instanceof ScopePathError) {
         code = error.code;
         errorMessage =
           tool === "draft_supersede"
@@ -801,6 +870,8 @@ async function callTool(
   }
 
   try {
+    if (result !== undefined && deliveredLayers)
+      store.recordSessionInstructionLayers(sessionId, deliveredLayers);
     store.recordApiCall(sessionId, {
       kind: "call",
       callId,
@@ -811,12 +882,12 @@ async function callTool(
       ...(executionId === undefined ? {} : { executionId }),
     });
   } catch {
-    return toolError("audit-unavailable");
+    return { result: toolError("audit-unavailable") };
   }
   if (taskRegistered) options.onTaskRegistered?.();
   return result === undefined
-    ? toolError(code, errorMessage)
-    : toolResult(result);
+    ? { result: toolError(code, errorMessage) }
+    : { result: toolResult(result) };
 }
 
 type RequestId = string | number | null;
@@ -863,13 +934,13 @@ async function dispatch(
   if (method === "tools/call") {
     return {
       close: session !== "active",
-      result: await callTool(
+      ...(await callTool(
         params,
         options,
         session,
         id === undefined,
         connection,
-      ),
+      )),
     };
   }
   if (session !== "active") {
@@ -913,7 +984,7 @@ async function dispatch(
   }
 }
 
-function send(socket: Socket, response: object): Promise<void> {
+function send(socket: Duplex, response: object): Promise<void> {
   return new Promise((resolve, reject) => {
     socket.write(JSON.stringify(response) + "\n", (error) => {
       if (error) reject(error);
@@ -922,10 +993,11 @@ function send(socket: Socket, response: object): Promise<void> {
   });
 }
 
-async function serve(
+/** Serve MCP over a connected stream. The listener owns connection auditing. */
+export async function serveHostApiConnection(
   connection: Connection,
   options: HostApiOptions,
-  maxLineBytes: number,
+  maxLineBytes: number = mib,
 ) {
   const { socket, stop } = connection;
   async function handle(
@@ -933,7 +1005,7 @@ async function serve(
     id: RequestId | undefined,
   ) {
     const dispatched = await dispatch(message, id, options, connection);
-    if (id !== undefined && !socket.destroyed)
+    if (id !== undefined && !socket.destroyed) {
       await send(
         socket,
         dispatched.error ?? {
@@ -942,6 +1014,7 @@ async function serve(
           result: dispatched.result,
         },
       );
+    }
     return dispatched.close === true;
   }
 
@@ -1108,7 +1181,7 @@ export class HostApiServer {
         // The connection is already closed and SQLite may be unavailable.
       }
     });
-    void serve(connection, this.#options, this.#maxLineBytes)
+    void serveHostApiConnection(connection, this.#options, this.#maxLineBytes)
       .catch(() => {})
       .finally(() => {
         stop.abort();
