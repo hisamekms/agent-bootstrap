@@ -146,6 +146,7 @@ test("screen resizing crops without reflow, pads and clamps both buffers", () =>
   assert.equal(screen.cols, 500);
   assert.equal(screen.rows().length, 200);
   assert.equal(screen.trusted, false);
+  assert.equal(screen.untrustedReason, "screen-limit");
   assert.equal(screen.rows()[0], "ab");
   screen.resize(0, Number.NaN);
   screen.write("\x1b[?2026h\x1b[7m");
@@ -197,5 +198,25 @@ test("screen trusts only the CSI commands it models or that only reply", () => {
     assert.equal(screen.trusted, false, JSON.stringify(sequence));
     screen.reset();
     assert.equal(screen.trusted, true);
+  }
+});
+
+test("screen remembers its first loss of trust until reset", () => {
+  for (const [sequence, reason] of [
+    ["\x1b[5b", "unsupported-control"],
+    ["\x1b[1\x072H", "embedded-control"],
+    ["\x1b[2;3r", "scroll-region"],
+    ["\x1b[4h", "insert-mode"],
+  ]) {
+    const screen = createTerminalScreen(10, 3);
+    screen.write(sequence!);
+    assert.equal(screen.untrustedReason, reason);
+    screen.write("\x1b[?2J");
+    screen.resize(501, 3);
+    assert.equal(screen.untrustedReason, reason);
+    screen.resize(10, 3);
+    assert.equal(screen.untrustedReason, reason);
+    screen.reset();
+    assert.equal(screen.untrustedReason, undefined);
   }
 });

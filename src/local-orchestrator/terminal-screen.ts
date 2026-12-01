@@ -1,6 +1,16 @@
 // Exact input-box matching gates Enter. The filter strips unmodelled ESC 7/8
 // and RI. Custom DECSTBM margins, CSI s/u, REP, IRM and embedded C0 controls
 // can cause divergence, so they disable verification until reset.
+export const SCREEN_UNTRUSTED_REASONS = [
+  "unsupported-control",
+  "embedded-control",
+  "scroll-region",
+  "insert-mode",
+  "screen-limit",
+] as const;
+
+export type ScreenUntrustedReason = (typeof SCREEN_UNTRUSTED_REASONS)[number];
+
 type Cell = Readonly<{ text: string; inverse: boolean; width: 0 | 1 | 2 }>;
 type ScreenBuffer = {
   cells: Cell[][];
@@ -61,7 +71,9 @@ export function createTerminalScreen(initialCols: number, initialRows: number) {
   let cols = dimension(initialCols, maxCols);
   let height = dimension(initialRows, maxRows);
   let clamped = cols !== initialCols || height !== initialRows;
-  let trusted = !clamped;
+  let untrustedReason: ScreenUntrustedReason | undefined = clamped
+    ? "screen-limit"
+    : undefined;
   let blankRow = makeBlankRow();
   let main = emptyBuffer();
   let alternate: ScreenBuffer | undefined;
@@ -190,7 +202,7 @@ export function createTerminalScreen(initialCols: number, initialRows: number) {
   }
 
   function csi(params: string, command: string) {
-    if (embeddedControl.test(params)) trusted = false;
+    if (embeddedControl.test(params)) untrustedReason ??= "embedded-control";
     if ((command === "h" || command === "l") && /^\?[\d;]+$/u.test(params)) {
       modes(params.slice(1), command === "h");
       return;
@@ -203,7 +215,7 @@ export function createTerminalScreen(initialCols: number, initialRows: number) {
       // Allow only the private queries and keyboard, cursor-style and modifier
       // modes Claude Code emits. Anything else may change xterm state.
       if (!/^(?:[<>=?][\d;]*[cmnqu]|\d* q)$/u.test(params + command))
-        trusted = false;
+        untrustedReason ??= "unsupported-control";
       return;
     }
     const [first = 0, second = 0] = params.split(";").map(Number);
@@ -271,19 +283,19 @@ export function createTerminalScreen(initialCols: number, initialRows: number) {
         // Claude Code wraps the full-screen margin reset in ESC 7/8, which the
         // filter drops, so leave the cursor where the restore would put it.
         if (first <= 1 && (second === 0 || second >= height)) return;
-        trusted = false;
+        untrustedReason ??= "scroll-region";
         return;
       case "h":
       case "l":
         if (params.split(";").some((mode) => Number(mode) === 4))
-          trusted = false; // IRM
+          untrustedReason ??= "insert-mode"; // IRM
         return;
       case "c": // Device attributes and status reports only reply.
       case "n":
         return;
       default:
         // REP, CSI s/u, tab stops and other unmodelled commands.
-        trusted = false;
+        untrustedReason ??= "unsupported-control";
     }
   }
 
@@ -331,7 +343,10 @@ export function createTerminalScreen(initialCols: number, initialRows: number) {
       return synchronizing;
     },
     get trusted() {
-      return trusted;
+      return untrustedReason === undefined;
+    },
+    get untrustedReason() {
+      return untrustedReason;
     },
     rows() {
       return buffer.cells.map(rowText);
@@ -383,7 +398,7 @@ export function createTerminalScreen(initialCols: number, initialRows: number) {
       height = dimension(newRows, maxRows);
       clamped = cols !== newCols || height !== newRows;
       // Resizing back cannot recover output lost at the clamped dimensions.
-      if (clamped) trusted = false;
+      if (clamped) untrustedReason ??= "screen-limit";
       if (cols !== oldCols) blankRow = makeBlankRow();
       for (const target of [main, alternate]) {
         if (!target) continue;
@@ -409,7 +424,7 @@ export function createTerminalScreen(initialCols: number, initialRows: number) {
       alternate = undefined;
       inverse = synchronizing = false;
       autowrap = true;
-      trusted = !clamped;
+      untrustedReason = clamped ? "screen-limit" : undefined;
     },
   };
 }

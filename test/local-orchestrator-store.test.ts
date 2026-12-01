@@ -3338,6 +3338,62 @@ test("Concierge uses separate signal and drain checks and journals signal phases
     "aborted",
     "echo-unverified",
   );
+  assert.throws(
+    () => store.recordConciergeSignalBlocked(session.id, "unknown" as never),
+    ContractError,
+  );
+  assert.throws(
+    () =>
+      store.recordConciergeSignalBlocked(
+        session.id,
+        "screen-untrusted",
+        "unknown" as never,
+      ),
+    ContractError,
+  );
+  assert.throws(
+    () =>
+      store.recordConciergeSignalBlocked(
+        session.id,
+        "dialog-visible",
+        "unsupported-control",
+      ),
+    ContractError,
+  );
+  assert.throws(
+    () =>
+      store.recordConciergeSignal(
+        session.id,
+        signalId,
+        "aborted",
+        "unknown" as never,
+      ),
+    ContractError,
+  );
+  assert.throws(
+    () =>
+      store.recordConciergeSignal(
+        session.id,
+        signalId,
+        "aborted",
+        "screen-untrusted",
+        "unknown" as never,
+      ),
+    ContractError,
+  );
+  store.recordConciergeSignalBlocked(session.id, "dialog-visible");
+  store.recordConciergeSignalBlocked(
+    session.id,
+    "screen-untrusted",
+    "unsupported-control",
+  );
+  store.recordConciergeSignal(
+    session.id,
+    signalId,
+    "aborted",
+    "screen-untrusted",
+    "unsupported-control",
+  );
   const phases = store
     .listEvents({ subjectId: session.id, limit: 100 })
     .filter(({ kind }) => kind.startsWith("concierge."));
@@ -3345,15 +3401,43 @@ test("Concierge uses separate signal and drain checks and journals signal phases
     "concierge.host-signal",
     "concierge.host-signal",
     "concierge.signal-aborted",
+    "concierge.signal-aborted",
+    "concierge.signal-blocked",
+    "concierge.signal-blocked",
     "concierge.signal-submitted",
   ]);
   assert.deepEqual(
-    phases.find(({ kind }) => kind === "concierge.signal-aborted")?.data,
-    {
-      signalId: "a".repeat(32),
-      reason: "recycle",
-      abortReason: "echo-unverified",
-    },
+    phases
+      .filter(({ kind }) => kind === "concierge.signal-aborted")
+      .map(({ data }) => data)
+      .reverse(),
+    [
+      {
+        signalId: "a".repeat(32),
+        reason: "recycle",
+        abortReason: "echo-unverified",
+      },
+      {
+        signalId,
+        reason: "recycle",
+        abortReason: "screen-untrusted",
+        screenReason: "unsupported-control",
+      },
+    ],
+  );
+  assert.deepEqual(
+    phases
+      .filter(({ kind }) => kind === "concierge.signal-blocked")
+      .map(({ data }) => data)
+      .reverse(),
+    [
+      { reason: "recycle", blockReason: "dialog-visible" },
+      {
+        reason: "recycle",
+        blockReason: "screen-untrusted",
+        screenReason: "unsupported-control",
+      },
+    ],
   );
   store.endSession(session.id);
 });

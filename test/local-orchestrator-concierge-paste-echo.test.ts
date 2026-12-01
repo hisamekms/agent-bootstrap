@@ -73,6 +73,39 @@ for (const name of idleCaptures) {
 const idle = capture("idle-120x36.json");
 const sync = capture("idle-120x36-sync.json");
 
+test("assistant text above a narrow input box still allows Enter", () => {
+  const fixture = capture("idle-50x36.json");
+  const { hub, writes } = terminal(fixture);
+  hub.data(
+    Buffer.from("\x1b[4;1HDo you want another example?\r\n1. foo\x1b[7;3H"),
+  );
+  assert.equal(hub.canPasteLifecycleSignal, true);
+  hub.pasteLifecycleSignal(signalId, () => true);
+  hub.data(Buffer.from(fixture.echo));
+  assert.equal(hub.lifecycleSignalVerification(), "echoed");
+  hub.submitLifecycleSignal();
+  assert.deepEqual(writes, [fixture.pasted, "\r"]);
+});
+
+test("a missing box waits even with an old assistant question above it", () => {
+  const { hub, writes } = terminal(idle);
+  hub.data(Buffer.from("\x1b[5;1HWould you like me to continue?\x1b[7;3H"));
+  hub.pasteLifecycleSignal(signalId, () => true);
+  hub.data(Buffer.from("\x1b[6;1H\x1b[J"));
+  assert.equal(hub.lifecycleSignalVerification(), "waiting");
+  assert.throws(() => hub.submitLifecycleSignal(), /not verified/);
+  assert.deepEqual(writes, [idle.pasted]);
+});
+
+test("unsupported CSI blocks paste and reports the screen reason", () => {
+  const { hub, writes } = terminal(idle);
+  hub.data(Buffer.from("\x1b[?2026h\x1b[5b"));
+  assert.equal(hub.lifecycleSignalBlock, "screen-untrusted");
+  assert.equal(hub.screenUntrustedReason, "unsupported-control");
+  assert.equal(hub.canPasteLifecycleSignal, false);
+  assert.deepEqual(writes, []);
+});
+
 const variations = [
   [
     "different signal ID",
@@ -115,6 +148,7 @@ test("recalled text blocks paste even without a tracked draft", () => {
   assert.equal(hub.canPasteLifecycleSignal, true);
   hub.data(Buffer.from("\x1b[113Gdraft\x1b[3G"));
   assert.equal(hub.activity.pendingDraft, false);
+  assert.equal(hub.lifecycleSignalBlock, "input-not-empty");
   assert.equal(hub.canPasteLifecycleSignal, false);
   assert.deepEqual(writes, []);
 });
@@ -134,6 +168,7 @@ test("resize invalidates an echoed paste and prevents submission or erase", () =
 test("a clamped screen cannot authorize a paste even with a visible empty box", () => {
   const { hub } = terminal(idle);
   hub.resize(idle.cols, 201);
+  assert.equal(hub.screenUntrustedReason, "screen-limit");
   assert.equal(hub.canPasteLifecycleSignal, false);
 });
 
@@ -143,7 +178,9 @@ test("an unmodelled scroll region prevents submission of an exact echo", () => {
   hub.data(Buffer.from(idle.echo));
   assert.equal(hub.lifecycleSignalVerification(), "echoed");
   hub.data(Buffer.from("\x1b[2;20r"));
-  assert.equal(hub.lifecycleSignalVerification(), "echo-unverified");
+  assert.equal(hub.lifecycleSignalVerification(), "screen-untrusted");
+  assert.equal(hub.screenUntrustedReason, "scroll-region");
+  assert.throws(() => hub.submitLifecycleSignal(), /not verified/);
   hub.abortLifecycleSignal(true);
   assert.deepEqual(writes, [idle.pasted]);
 });
@@ -208,11 +245,13 @@ test("workspace trust wording drawn with CHA blocks paste beside a valid box", (
   const { hub } = terminal(idle);
   assert.equal(hub.canPasteLifecycleSignal, true);
   hub.data(Buffer.from("\x1b[19;1HQuick\x1b[7Gsafety\x1b[14Gcheck"));
+  assert.equal(hub.lifecycleSignalBlock, "dialog-visible");
   assert.equal(hub.canPasteLifecycleSignal, false);
 });
 
 test("the workspace trust dialog has no safe input box", () => {
   const { hub, writes } = terminal(capture("trust-dialog-120x36.json"));
+  assert.equal(hub.lifecycleSignalBlock, "input-box-missing");
   assert.equal(hub.canPasteLifecycleSignal, false);
   assert.throws(
     () => hub.pasteLifecycleSignal(signalId, () => true),

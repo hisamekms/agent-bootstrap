@@ -7159,9 +7159,19 @@ test("Workplace shows the managed recycle banner and persistent results", async 
     ...concierge,
     automaticSignalEnabled: false,
     lastSignalOutcome: "aborted:echo-unverified",
+    signalBlockReasons: ["screen-untrusted", "dialog-visible"],
+    screenUntrustedReason: "unsupported-control",
   };
   await host.refresh();
   assert.match(notice.visibleText, /aborted:echo-unverified/);
+  assert.match(
+    notice.visibleText,
+    /自動引き継ぎ通知を見送った理由（screen-untrusted, dialog-visible）/,
+  );
+  assert.match(
+    notice.visibleText,
+    /端末画面を検証できなかった理由（unsupported-control）/,
+  );
   assert.match(handoff.visibleText, /入れ替え予定.*handoff を更新/);
   assert.doesNotMatch(handoff.visibleText, /自動/);
   assert.ok(findAction("memory:handoff-draft", handoff));
@@ -7179,6 +7189,7 @@ test("Workplace shows the managed recycle banner and persistent results", async 
   await host.refresh();
   assert.match(notice.visibleText, /入れ替えました（新しい会話）/);
   assert.match(notice.visibleText, /submitted/);
+  assert.doesNotMatch(notice.visibleText, /dialog-visible|unsupported-control/);
   concierge = {
     state: "stopped",
     errorCode: "concierge-exited",
