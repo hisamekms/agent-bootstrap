@@ -3302,6 +3302,62 @@ test("base tree removal events validate reason and field pairing before writing"
   );
 });
 
+test("Concierge uses separate signal and drain checks and journals signal phases", () => {
+  const session = store.startSession("Concierge", "signal-invocation", true);
+  const hostRun = store.createExecution({
+    actor: "Reviewer",
+    mode: "approval",
+    requestedBy: host,
+  });
+  store.startExecution(hostRun.id);
+  assert.equal(store.hasRunningExecution(), true);
+  assert.equal(store.hasRunningConciergeExecution(session.id), false);
+
+  const turnRun = store.createExecution({
+    actor: "Planner",
+    mode: "plan",
+    requestedBy: { kind: "actor", actor: "Concierge", sessionId: session.id },
+  });
+  store.startExecution(turnRun.id);
+  assert.equal(store.hasRunningConciergeExecution(session.id), true);
+  store.finishExecution(hostRun.id, "succeeded");
+  store.finishExecution(turnRun.id, "succeeded");
+  assert.equal(store.hasRunningExecution(), false);
+
+  assert.throws(
+    () => store.recordConciergeSignal(session.id, "1".repeat(32)),
+    ContractError,
+  );
+  const signalId = "abcdefghijklmnop".repeat(2);
+  store.recordConciergeSignal(session.id, signalId);
+  store.recordConciergeSignal(session.id, signalId, "submitted");
+  store.recordConciergeSignal(session.id, "a".repeat(32));
+  store.recordConciergeSignal(
+    session.id,
+    "a".repeat(32),
+    "aborted",
+    "echo-unverified",
+  );
+  const phases = store
+    .listEvents({ subjectId: session.id, limit: 100 })
+    .filter(({ kind }) => kind.startsWith("concierge."));
+  assert.deepEqual(phases.map(({ kind }) => kind).sort(), [
+    "concierge.host-signal",
+    "concierge.host-signal",
+    "concierge.signal-aborted",
+    "concierge.signal-submitted",
+  ]);
+  assert.deepEqual(
+    phases.find(({ kind }) => kind === "concierge.signal-aborted")?.data,
+    {
+      signalId: "a".repeat(32),
+      reason: "recycle",
+      abortReason: "echo-unverified",
+    },
+  );
+  store.endSession(session.id);
+});
+
 test("enforces execution and session transitions and keeps results out of events", () => {
   const session = store.startSession("Concierge", "runtime-1");
   const execution = store.createExecution({

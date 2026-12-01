@@ -237,6 +237,30 @@ test("encrypted image initialization and independent directory leases keep passp
   assert.deepEqual(first.status(), { mounted: false, active: 0, stale: false });
 });
 
+test("releasing a recovered sandbox lease clears its quarantine", async (t) => {
+  const { volume: makeVolume } = fixture(t);
+  const volume = makeVolume();
+  volume.init();
+  const lease = await volume.acquire("fixture", "rw", "Concierge", () => {});
+  lease.prepare();
+  lease.quarantine();
+  assert.equal(volume.status().stale, true);
+  await assert.rejects(
+    volume.acquire("fixture", "rw", "Concierge", () => {}),
+    {
+      code: "volume-detached",
+    },
+  );
+  lease.release();
+  assert.deepEqual(volume.status(), {
+    mounted: false,
+    active: 0,
+    stale: false,
+  });
+  const next = await volume.acquire("fixture", "rw", "Concierge", () => {});
+  next.release();
+});
+
 for (const [fault, code, message] of [
   ["symlink", "config-invalid", /Mount "example" root.*symbolic link/],
   ["owner", "config-invalid", /Mount "example" root.*not owned/],

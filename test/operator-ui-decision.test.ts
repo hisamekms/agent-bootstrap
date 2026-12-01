@@ -1670,6 +1670,7 @@ function hostDocument(t: TestContext) {
     "inbox",
     "inbox-notice",
     "memory-handoff-notice",
+    "concierge-lifecycle-notice",
     "now-toggle",
     "now-popover",
     "settings-toggle",
@@ -7120,6 +7121,77 @@ test("the lifetime notice offers a fixed handoff draft and disappears when the s
   await host.refresh();
   assert.equal(notice.hidden, true);
   assert.equal(findAction("memory:handoff-draft", notice), undefined);
+});
+
+test("Workplace shows the managed recycle banner and persistent results", async (t) => {
+  const { elements, findAction } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const activity = methods["activity.get"]({});
+  const at = "2026-12-01T00:00:00.000Z";
+  let concierge: Activity["concierge"] = {
+    state: "running",
+    automaticSignalEnabled: true,
+  };
+  let handoffDue: Activity["handoffDue"] = { reason: "lifetime", deadline: at };
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      if (method === "activity.get")
+        return { ...activity, handoffDue, concierge };
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  const handoff = elements.get("memory-handoff-notice")!;
+  const notice = elements.get("concierge-lifecycle-notice")!;
+  host.connect();
+  await settle();
+  assert.match(handoff.visibleText, /入れ替え予定.*下書きが未送信/);
+  assert.ok(findAction("memory:handoff-draft", handoff));
+  assert.match(notice.visibleText, /none/);
+  concierge = {
+    ...concierge,
+    automaticSignalEnabled: false,
+    lastSignalOutcome: "aborted:echo-unverified",
+  };
+  await host.refresh();
+  assert.match(notice.visibleText, /aborted:echo-unverified/);
+  assert.match(handoff.visibleText, /入れ替え予定.*handoff を更新/);
+  assert.doesNotMatch(handoff.visibleText, /自動/);
+  assert.ok(findAction("memory:handoff-draft", handoff));
+  handoffDue = undefined;
+  concierge = { ...concierge, state: "recycling", waitingFor: "tasks" };
+  await host.refresh();
+  assert.match(notice.visibleText, /タスクの終了を待っています/);
+  concierge = {
+    state: "running",
+    automaticSignalEnabled: false,
+    lastRecycle: { at, result: "succeeded" },
+    lastSignalOutcome: "submitted",
+    freshConversation: true,
+  };
+  await host.refresh();
+  assert.match(notice.visibleText, /入れ替えました（新しい会話）/);
+  assert.match(notice.visibleText, /submitted/);
+  concierge = {
+    state: "stopped",
+    errorCode: "concierge-cleanup-required",
+    automaticSignalEnabled: false,
+  };
+  await host.refresh();
+  assert.match(notice.visibleText, /Workplace を停止.*MSB_HOME/u);
+  assert.match(notice.visibleText, /agent-bootstrap volume status <name>/u);
+  assert.match(notice.visibleText, /agent-bootstrap doctor/u);
+  assert.match(
+    notice.visibleText,
+    /agent-bootstrap volume detach <name> --force/u,
+  );
+  assert.equal(findAction("concierge-restart", notice), undefined);
 });
 
 test("memory panel protects drafts, isolates text, and supports recovery actions", async (t) => {

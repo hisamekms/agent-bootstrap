@@ -7901,20 +7901,124 @@ export function createHostPanel(
 ) {
   const notice = element("inbox-notice");
   const handoffNotice = element("memory-handoff-notice");
-  let handoffDeadline: string | undefined;
-  function showHandoff(deadline?: string) {
-    if (deadline === handoffDeadline) return;
-    handoffDeadline = deadline;
+  let handoffView = "";
+  function showHandoff(deadline?: string, concierge?: Activity["concierge"]) {
+    const key = JSON.stringify([
+      deadline,
+      !!concierge,
+      concierge?.automaticSignalEnabled,
+    ]);
+    if (key === handoffView) return;
+    handoffView = key;
     handoffNotice.hidden = !deadline;
     handoffNotice.replaceChildren();
     if (deadline && channel)
       handoffNotice.append(
         textElement(
           "p",
-          `Concierge の終了予定は ${formatTimestamp(deadline)} です。必要に応じて handoff を更新してください。`,
+          concierge?.automaticSignalEnabled
+            ? `Concierge VM の入れ替え予定は ${formatTimestamp(deadline)} です。ホストは端末がアイドル状態のときに引き継ぎを自動で依頼します。下書きが未送信の間は自動送信されません。`
+            : `${concierge ? "Concierge VM の入れ替え予定" : "Concierge の終了予定"}は ${formatTimestamp(deadline)} です。必要に応じて handoff を更新してください。`,
         ),
         handoffDraft(channel, focusConcierge),
       );
+  }
+  const lifecycleNotice = element("concierge-lifecycle-notice");
+  let lifecycleView = "";
+  function showConciergeLifecycle(concierge?: Activity["concierge"]) {
+    if (!channel) return;
+    const retryAt = concierge?.nextRetryAt;
+    const waiting = retryAt !== undefined && Date.parse(retryAt) > Date.now();
+    const key = JSON.stringify([concierge, waiting]);
+    if (key === lifecycleView) return;
+    lifecycleView = key;
+    lifecycleNotice.replaceChildren();
+    if (concierge)
+      lifecycleNotice.append(
+        textElement(
+          "p",
+          `直近の Concierge 自動引き継ぎ通知（${concierge.lastSignalOutcome ?? "none"}）`,
+        ),
+      );
+    if (concierge?.lastRecycle) {
+      const { at, result } = concierge.lastRecycle;
+      lifecycleNotice.append(
+        textElement(
+          "p",
+          result === "succeeded"
+            ? `Concierge の VM を ${formatTimestamp(at)} に入れ替えました（${concierge.freshConversation ? "新しい会話" : "会話は継続"}）。`
+            : `Concierge VM の入れ替えに失敗しました（${formatTimestamp(at)}）。`,
+        ),
+      );
+    }
+    if (concierge?.waitingFor === "tasks")
+      lifecycleNotice.append(
+        textElement(
+          "p",
+          "Concierge VM の入れ替え前に実行中のタスクの終了を待っています。",
+        ),
+      );
+    if (concierge?.state === "stopped") {
+      lifecycleNotice.append(
+        textElement(
+          "p",
+          `Concierge が停止しました（${concierge.errorCode ?? "concierge-exited"}）。`,
+        ),
+      );
+      if (concierge.errorCode === "concierge-cleanup-required") {
+        lifecycleNotice.append(
+          textElement(
+            "p",
+            "Workplace を停止してください。ホスト監査の Concierge のサンドボックス ID を手掛かりに、起動時と同じ MSB_HOME で残存 VM を確認・削除し、状態ボリュームは保持してください。",
+          ),
+          textElement(
+            "p",
+            "暗号化ボリュームをマウントしていた場合は、agent-bootstrap volume status <name> と agent-bootstrap doctor で隔離されたリースによる stale 状態を確認してください。VM が残っておらず、他の実行やボリュームシェルも終了したことを確認してから、agent-bootstrap volume detach <name> --force で復旧し、Workplace を起動してください。Concierge の状態ボリューム専用の修復コマンドはありません。",
+          ),
+        );
+      } else {
+        if (concierge.retryFresh)
+          lifecycleNotice.append(
+            textElement(
+              "p",
+              "次回の再試行では新しい会話を開始し、引き継ぎメモリを読み込みます。",
+            ),
+          );
+        const button = action("Concierge を再試行", "concierge-restart", () => {
+          button.disabled = true;
+          void channel.request("concierge.restart", {}).then(
+            () => void refresh(true),
+            (error: Error) => {
+              result.textContent =
+                error.message === "concierge-retry-later"
+                  ? "再試行できる時刻までお待ちください。"
+                  : error.message === "concierge-drain-pending"
+                    ? "実行中のタスクが終了するまでお待ちください。"
+                    : "Concierge の再試行を開始できませんでした。";
+              button.disabled = false;
+              void refresh(true);
+            },
+          );
+        });
+        button.disabled = waiting;
+        const result = textElement(
+          "p",
+          waiting && retryAt
+            ? `${formatTimestamp(retryAt)} から再試行できます。`
+            : "",
+        );
+        result.setAttribute("role", "status");
+        lifecycleNotice.append(button, result);
+      }
+    }
+    if (concierge?.staleCode)
+      lifecycleNotice.append(
+        textElement(
+          "p",
+          "agent-bootstrap の main が更新されています。反映には Workplace の再起動が必要です",
+        ),
+      );
+    lifecycleNotice.hidden = !lifecycleNotice.childElementCount;
   }
   let view: View = { tab: "goals" };
   let settings: SettingsSection | undefined;
@@ -9534,7 +9638,8 @@ export function createHostPanel(
           goals = goalResult.value;
         if (activityResult.status === "fulfilled") {
           activity = activityResult.value;
-          showHandoff(activity?.handoffDue?.deadline);
+          showHandoff(activity?.handoffDue?.deadline, activity?.concierge);
+          showConciergeLifecycle(activity.concierge);
         }
         if (environmentResult.status === "fulfilled")
           environment = environmentResult.value;
@@ -10015,6 +10120,7 @@ export function createHostPanel(
   let poll = 0;
   if (channel) {
     window.setInterval(() => {
+      if (!disconnected) showConciergeLifecycle(activity?.concierge);
       void refresh(++poll % 4 === 0);
       for (const elapsed of document.querySelectorAll<HTMLElement>(
         ".elapsed",
@@ -10049,10 +10155,12 @@ export function createHostPanel(
     disconnect() {
       disconnected = true;
       showHandoff();
+      showConciergeLifecycle();
       updateHostCheck?.();
     },
     sessionEnded() {
       showHandoff();
+      showConciergeLifecycle();
       now.close(false);
       nowButton.setAttribute("disabled", "");
       nowButton.removeAttribute("aria-label");

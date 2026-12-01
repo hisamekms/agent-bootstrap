@@ -308,16 +308,24 @@ for (const [signal, exitCode] of [
   );
 }
 
-for (const cancelled of [false, true]) {
+for (const ending of ["exit", "stop", "recycle"] as const) {
+  const cancelled = ending !== "exit";
   test(
-    cancelled
-      ? "workplace cancellation ends the Concierge attachment and session"
-      : "workplace feeds filtered PTY output to the hub and reports the Concierge exit",
+    ending === "recycle"
+      ? "recycle closes the session without stopping Workplace writes"
+      : cancelled
+        ? "workplace cancellation ends the Concierge attachment and session"
+        : "workplace feeds filtered PTY output to the hub and reports the Concierge exit",
     { timeout: 5000 },
     async () => {
       await fixture(async (repoRoot, store, target) => {
         const hub = createConciergeTerminalHub();
         const controller = new AbortController();
+        const workplace =
+          ending === "recycle" ? new AbortController() : controller;
+        let operatorStops = 0;
+        const deadline = "2026-12-01T00:00:00.000Z";
+        const workplaceDue = { reason: "workplace-stop", deadline } as const;
         const exitCode = cancelled ? null : 7;
         const finished = Promise.withResolvers<{ exitCode: number | null }>();
         const result = await startConcierge(
@@ -328,7 +336,8 @@ for (const cancelled of [false, true]) {
             auth,
             install,
             snapshot: snapshotConciergeRepo,
-            async listen() {
+            async listen(options) {
+              assert.deepEqual(options.memoryHandoffDue?.(), workplaceDue);
               return { async close() {} };
             },
             host: {
@@ -378,8 +387,21 @@ for (const cancelled of [false, true]) {
               },
             },
           },
-          { repoRoot, target, model, terminal: hub, signal: controller.signal },
+          {
+            repoRoot,
+            target,
+            model,
+            terminal: hub,
+            signal: controller.signal,
+            workplaceSignal: workplace.signal,
+            workplaceHandoffDue: () => workplaceDue,
+            recycleHandoffDue: () => ({ reason: "recycle", deadline }),
+            async stopOperatorWrites() {
+              operatorStops++;
+            },
+          },
         );
+        assert.equal(operatorStops, ending === "stop" ? 1 : 0);
         assert.equal(result.exitCode, exitCode);
         assert.equal(hub.status, "terminal-exited");
         assert.equal(store.isActiveConciergeSession(result.sessionId), false);
@@ -1601,6 +1623,10 @@ test("Concierge guest command admits only validated options and uses a fixed rel
   assert.doesNotMatch(script!, /managed-settings/);
   assert.match(script!, /--strict-mcp-config --setting-sources ''/);
   assert.match(script!, /--append-system-prompt "\$system_prompt"/);
+  assert.match(
+    script!,
+    /host lifecycle signal <id>.*handoffDue\.signalId exactly matches <id>/,
+  );
   assert.match(
     script!,
     /system_prompt='[^']*get_inbox[^']*Only the operator can answer gates[^']*'\n/,

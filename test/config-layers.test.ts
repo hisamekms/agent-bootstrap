@@ -1464,3 +1464,47 @@ test("human review paths are bounded and allowed only in private local.json", (t
       ConfigError,
     );
 });
+
+test("Concierge lifetime is an integer from 60 to 720 in the private layer", () => {
+  const base = { version: 1 } as const;
+  for (const lifetimeMinutes of [60, 480, 720]) {
+    const value = { ...base, concierge: { lifetimeMinutes } };
+    const local = parseConfig(value, "local");
+    const { config, sources } = mergeConfig(base, undefined, local);
+    assert.deepEqual(config.concierge, { lifetimeMinutes });
+    assert.equal(sources["concierge.lifetimeMinutes"], "local");
+    for (const layer of ["user", "approved"] as const)
+      assert.throws(() => parseConfig(value, layer), /private local.json/);
+  }
+  for (const lifetimeMinutes of [undefined, null, 59, 721, 60.5, "480"])
+    assert.throws(
+      () => parseConfig({ ...base, concierge: { lifetimeMinutes } }, "local"),
+      /integer from 60 to 720/,
+    );
+  assert.equal(mergeConfig(base, undefined, base).config.concierge, undefined);
+});
+
+test("Concierge lifetime and tree cap layer independently", () => {
+  const user = parseConfig(
+    { version: 1, concierge: { baseTreesMaxBytes: 64 } },
+    "user",
+  );
+  const local = parseConfig(
+    { version: 1, concierge: { lifetimeMinutes: 60 } },
+    "local",
+  );
+  const { config, sources } = mergeConfig(user, undefined, local);
+  assert.deepEqual(config.concierge, {
+    baseTreesMaxBytes: 64,
+    lifetimeMinutes: 60,
+  });
+  assert.equal(sources["concierge.baseTreesMaxBytes"], "user");
+  assert.equal(sources["concierge.lifetimeMinutes"], "local");
+  assert.deepEqual(
+    mergeConfig(user, undefined, {
+      version: 1,
+      concierge: { lifetimeMinutes: 60, baseTreesMaxBytes: 0 },
+    }).config.concierge,
+    { baseTreesMaxBytes: 0, lifetimeMinutes: 60 },
+  );
+});

@@ -66,9 +66,13 @@ const taskContent = {
   budgets,
 };
 
-function hostFixture(t: TestContext, verificationProfile?: "bun-glibc") {
+function hostFixture(
+  t: TestContext,
+  verificationProfile?: "bun-glibc",
+  directory = "/tmp",
+) {
   // A short prefix leaves room for the socket on platforms with short sun_path.
-  const state = orchestratorFixture("lo-api-", "/tmp", verificationProfile);
+  const state = orchestratorFixture("lo-api-", directory, verificationProfile);
   const { root: folder, store } = state;
   let server: Promise<HostApiServer> | undefined;
   let cleaningUp = false;
@@ -2102,4 +2106,39 @@ test("get_inbox returns its other sections when memory metadata cannot be read",
   } finally {
     store.memoryHandoff = original;
   }
+});
+
+test("get_inbox delivers the current host recycle signal and stops exposing it when cleared", async (t) => {
+  const { connectInMemory, store, options } = hostFixture(
+    t,
+    undefined,
+    process.cwd(),
+  );
+  const signal = {
+    reason: "recycle",
+    deadline: "2026-12-01T10:00:00.000Z",
+    signalId: "abcdefghijklmnopabcdefghijklmnop",
+  } as const;
+  store.recordConciergeSignal(options.sessionId, signal.signalId);
+  const audit = store
+    .listEvents({ subjectId: options.sessionId, limit: 20 })
+    .find(({ kind }) => kind === "concierge.host-signal");
+  assert.ok(audit?.at);
+  assert.equal(audit.sessionId, options.sessionId);
+  assert.deepEqual(audit.data, {
+    reason: "recycle",
+    signalId: signal.signalId,
+  });
+  let due: typeof signal | undefined = signal;
+  const client = connectInMemory({ memoryHandoffDue: () => due });
+  const delivered = await client.call("get_inbox");
+  assert.equal(delivered.isError, false);
+  assert.deepEqual(delivered.data.memory, {
+    handoff: null,
+    handoffDue: signal,
+  });
+  due = undefined;
+  assert.deepEqual((await client.call("get_inbox")).data.memory, {
+    handoff: null,
+  });
 });

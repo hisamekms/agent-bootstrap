@@ -108,9 +108,14 @@ export interface MemoryStartup {
 }
 
 export type HandoffDue = {
-  reason: "lifetime" | "workplace-stop";
+  reason: "lifetime" | "workplace-stop" | "recycle";
+  signalId?: string;
   deadline: string;
 };
+
+export function isLifecycleSignalId(id: string): boolean {
+  return id.length === 32 && /^[a-p]{32}$/u.test(id);
+}
 
 export type MemoryReceipt = { key: string; version: number; updatedAt: string };
 
@@ -399,13 +404,17 @@ export function memoryStartupText(memory: MemoryStartup): string {
   ].join("\n");
 }
 
+export function lifetimeHandoffWindow(lifetimeMs: number) {
+  return Math.min(15 * 60_000, Math.ceil(lifetimeMs / 10));
+}
+
 export function lifetimeHandoffDue(
   startedAt: number,
   lifetimeMs: number,
   now: number,
 ): HandoffDue | undefined {
   const deadline = startedAt + lifetimeMs;
-  const window = Math.min(15 * 60_000, Math.ceil(lifetimeMs / 10));
+  const window = lifetimeHandoffWindow(lifetimeMs);
   if (now >= deadline - window && now < deadline)
     return { reason: "lifetime", deadline: new Date(deadline).toISOString() };
 }

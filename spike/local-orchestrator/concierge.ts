@@ -14,7 +14,11 @@ import { siwcProvider, siwcSandboxCredential } from "../../src/siwc.ts";
 import { listenOperatorApi } from "../../src/local-orchestrator/operator-api.ts";
 import { DevBridgePortInUseError } from "../../src/local-orchestrator/dev-bridge.ts";
 import { secretTestFacts } from "../../src/local-orchestrator/secret-test-record.ts";
-import { loadConfig, readLayer } from "../../src/config/layers.ts";
+import {
+  DEFAULT_CONCIERGE_LIFETIME_MINUTES,
+  loadConfig,
+  readLayer,
+} from "../../src/config/layers.ts";
 import { ActorConfigError, ConfigError } from "../../src/config/messages.ts";
 import { MsbHomeError, requireMsbHome } from "../../src/config/msb-home.ts";
 import { driftWarning } from "../../src/config/projects.ts";
@@ -46,7 +50,7 @@ import {
 import {
   openWorkplaceLifeline,
   parseWorkplaceArgs,
-  runWorkplace,
+  runRecyclingWorkplace,
   workplaceStop,
 } from "../../src/local-orchestrator/workplace.ts";
 import { createWorkplaceEnvironment } from "../../src/local-orchestrator/workplace-environment.ts";
@@ -456,7 +460,25 @@ async function launchConcierge(
   let readLiveBase: (() => Promise<string>) | undefined;
   let publisher: GoalPublisher | undefined;
   let observed: Awaited<ReturnType<typeof createObservedHost>> | undefined;
-  let sessionId: string | undefined;
+  const sessionIds: string[] = [];
+  async function exportSessionAudit(ids: readonly string[]) {
+    if (!sessionIds.length || !observed || !store) return;
+    let exported = false;
+    try {
+      if (scan) await exportAuditChecked(auditPath, config.directory, scan);
+      else exportAudit(auditPath, config.directory);
+      exported = true;
+    } catch {
+      console.error("concierge-audit-export-failed");
+    }
+    for (const id of ids) {
+      try {
+        store.recordSessionAuditExport(id, exported);
+      } catch {
+        console.error("concierge-audit-export-evidence-failed");
+      }
+    }
+  }
   let operator: Awaited<ReturnType<typeof listenOperatorApi>> | undefined;
   let interrupted = false;
   const stopOperator = async (signal: NodeJS.Signals) => {
@@ -588,13 +610,25 @@ async function launchConcierge(
         ConciergeOptions,
         | "terminal"
         | "signal"
+        | "workplaceSignal"
+        | "onSession"
+        | "continue"
+        | "onTerminalReady"
+        | "onTerminalEnded"
+        | "onRunnerDrain"
+        | "recycleHandoffDue"
         | "stopOperatorWrites"
         | "workplaceHandoffDue"
         | "onSandboxStarted"
       > = {},
     ) => {
       setStage("launch or clean up session");
-      publisher?.start(sessionOptions.signal);
+      sessionOptions.signal?.throwIfAborted();
+      const lifetime =
+        readLayer("local", configDirectory, {
+          ...process.env,
+          MSB_HOME: home,
+        }).concierge?.lifetimeMinutes ?? DEFAULT_CONCIERGE_LIFETIME_MINUTES;
       return startConcierge(
         {
           host,
@@ -670,24 +704,30 @@ async function launchConcierge(
         {
           ...options,
           ...sessionOptions,
+          lifetimeMs: lifetime * 60_000,
           repoRoot,
           target,
           onLiveBase(current) {
             readLiveBase = current;
           },
           onSession: (id) => {
-            sessionId = id;
+            sessionIds.push(id);
+            sessionOptions.onSession?.(id);
             console.log(`Concierge session ${id}`);
           },
         },
       );
     };
-    let result: Awaited<ReturnType<typeof startConcierge>>;
+    let result: Awaited<ReturnType<typeof runRecyclingWorkplace>>;
     if (workplace) {
       workplace.signal.throwIfAborted();
-      result = await runWorkplace(
+      publisher.start(workplace.signal);
+      result = await runRecyclingWorkplace(
         {
           ...apiOptions,
+          bootstrapRoot,
+          mode: flags.mode,
+          initialResume: flags.continue,
           workplace,
           environment: createWorkplaceEnvironment({
             target,
@@ -700,14 +740,22 @@ async function launchConcierge(
             journal: store,
           }),
         },
-        (terminal, stopOperatorWrites, workplaceHandoffDue, onSandboxStarted) =>
-          launchSession({
-            terminal,
-            signal: workplace.signal,
-            stopOperatorWrites,
-            workplaceHandoffDue,
-            onSandboxStarted,
-          }),
+        async ({ resume, onSession, ...session }) => {
+          let id: string | undefined;
+          try {
+            return await launchSession({
+              ...session,
+              onSession(sessionId) {
+                id = sessionId;
+                onSession(sessionId);
+              },
+              continue: resume,
+              workplaceSignal: workplace.signal,
+            });
+          } finally {
+            if (id) await exportSessionAudit([id]);
+          }
+        },
         workplace.devBridge
           ? {
               allowHostChecks: workplace.devBridgeHostChecks,
@@ -726,6 +774,7 @@ async function launchConcierge(
       operator = await listenOperatorApi(apiOptions);
       process.on("SIGINT", interrupt);
       process.on("SIGTERM", terminate);
+      publisher.start();
       result = await launchSession();
     }
     console.log(
@@ -733,9 +782,11 @@ async function launchConcierge(
     );
     if (workplace)
       process.exitCode =
-        result.exitCode === 0 && result.outcome !== "ok"
-          ? 1
-          : (result.exitCode ?? 1);
+        result.outcome === "cancelled" && workplace.signal.aborted
+          ? 0
+          : result.outcome === "ok"
+            ? (result.exitCode ?? 1)
+            : 1;
     else if (result.outcome !== "ok" || result.exitCode !== 0)
       process.exitCode = 1;
   } finally {
@@ -747,21 +798,8 @@ async function launchConcierge(
       telemetry.shutdown(),
     ]);
     try {
-      if (sessionId && observed && store) {
-        let exported = false;
-        try {
-          if (scan) await exportAuditChecked(auditPath, config.directory, scan);
-          else exportAudit(auditPath, config.directory);
-          exported = true;
-        } catch {
-          console.error("concierge-audit-export-failed");
-        }
-        try {
-          store.recordSessionAuditExport(sessionId, exported);
-        } catch {
-          console.error("concierge-audit-export-evidence-failed");
-        }
-      }
+      // The final flush can include additional host shutdown evidence.
+      await exportSessionAudit(workplace ? [] : sessionIds);
     } finally {
       try {
         store?.close();

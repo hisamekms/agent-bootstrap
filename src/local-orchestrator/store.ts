@@ -1,8 +1,10 @@
+import type { RecycleReason, SignalAbortReason } from "./concierge-recycle.ts";
 import {
   MEMORY_CAP,
   MEMORY_SESSION_WRITES,
   MEMORY_STARTUP_BYTES,
   escapeMemoryControls,
+  isLifecycleSignalId,
   memoryEntrySources,
   memoryKey,
   memoryLike,
@@ -8752,6 +8754,89 @@ ${result.tail}`,
       this.#event(at, "session.ended", "session", id, result ?? {}, {
         sessionId: id,
       });
+    });
+  }
+
+  hasRunningConciergeExecution(sessionId: string): boolean {
+    const id = identifier(sessionId);
+    return this.#read(
+      () =>
+        !!this.#db
+          .query(
+            `SELECT 1 FROM executions WHERE status = 'running'
+        AND json_extract(requested_by_json, '$.kind') = 'actor'
+        AND json_extract(requested_by_json, '$.sessionId') = ? LIMIT 1`,
+          )
+          .get(id),
+    );
+  }
+
+  hasRunningExecution(): boolean {
+    return this.#read(
+      () =>
+        !!this.#db
+          .query("SELECT 1 FROM executions WHERE status = 'running' LIMIT 1")
+          .get(),
+    );
+  }
+
+  conciergeHandoffVersion(sessionId: string): number {
+    const id = identifier(sessionId);
+    return this.#read(
+      () =>
+        this.#db
+          .query<{ version: number }>(
+            `SELECT json_extract(data, '$.version') AS version FROM events
+      WHERE session_id = ? AND kind = 'memory.put' AND subject_id = 'handoff'
+      ORDER BY rowid DESC LIMIT 1`,
+          )
+          .get(id)?.version ?? 0,
+    );
+  }
+
+  recordConciergeSignal(
+    sessionId: string,
+    signalId: string,
+    phase: "paste" | "submitted" | "aborted" = "paste",
+    abortReason?: SignalAbortReason,
+  ): void {
+    const id = identifier(sessionId);
+    if (!isLifecycleSignalId(signalId)) throw new ContractError();
+    this.#write((at) => {
+      if (!this.isActiveConciergeSession(id))
+        throw new OrchestratorStoreError("session-inactive");
+      this.#event(
+        at,
+        phase === "paste"
+          ? "concierge.host-signal"
+          : `concierge.signal-${phase}`,
+        "session",
+        id,
+        { signalId, reason: "recycle", ...(abortReason && { abortReason }) },
+        { sessionId: id },
+      );
+    });
+  }
+
+  recordConciergeLifecycle(
+    phase: "begin" | "start" | "end",
+    reason: RecycleReason,
+    previousSessionId?: string,
+    result?: { sessionId: string } | { errorCode: string },
+  ): void {
+    const id =
+      previousSessionId === undefined
+        ? undefined
+        : identifier(previousSessionId);
+    this.#write((at) => {
+      this.#event(
+        at,
+        `concierge.recycle-${phase}`,
+        id ? "session" : "policy",
+        id ?? "workplace",
+        { reason, ...result },
+        id ? { sessionId: id } : {},
+      );
     });
   }
 

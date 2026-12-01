@@ -418,3 +418,14 @@ export class SandboxRuntimeError extends Error {
     this.sandboxId = sandboxId;
   }
 }
+
+export function isSandboxCancellation(
+  error: unknown,
+  signal: AbortSignal,
+): boolean {
+  return (
+    (error instanceof Error && error.name === "AbortError") ||
+    (error instanceof SandboxRuntimeError && error.code === "cancelled") ||
+    (signal.aborted && error === signal.reason)
+  );
+}

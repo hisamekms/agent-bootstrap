@@ -1,3 +1,7 @@
+import type {
+  ConciergeLifecycleStatus,
+  RestartError,
+} from "./concierge-recycle.ts";
 import {
   memoryEntrySources,
   memoryKey,
@@ -135,6 +139,8 @@ interface OperatorApiOptions extends InboxSource {
   observeInboxActive?: () => boolean;
   terminal?: ConciergeTerminalHub;
   workplace?: { signal: AbortSignal; stop(): void; requestHandoff?(): void };
+  conciergeLifecycle?: () => ConciergeLifecycleStatus | undefined;
+  restartConcierge?: () => RestartError | undefined;
   memoryLifetimeHandoffDue?: () => HandoffDue | undefined;
   environment?: WorkplaceEnvironment;
   publisher?: Pick<GoalPublisher, "publish"> &
@@ -199,6 +205,8 @@ type ErrorCode =
   | "invalid-params"
   | "unknown-method"
   | "terminal-unavailable"
+  | "terminal-restarting"
+  | RestartError
   | "terminal-exited"
   | "terminal-read-only"
   | "export-unavailable"
@@ -206,7 +214,6 @@ type ErrorCode =
   | "already-exported"
   | "credential-leak"
   | "workplace-unavailable"
-  | "workplace-stopping"
   | WorkplaceEnvironmentError["code"]
   | "stale-base";
 export type TaskSupersedePreview = ReturnType<
@@ -365,6 +372,7 @@ const shutdownBlockedMethods = new Set([
   "proposal.answerMany",
   "environment.build",
   "workplace.stop",
+  "concierge.restart",
   "inbox.markSeen",
   "goal.setPolicy",
   "task.setIntegrationPolicy",
@@ -1392,6 +1400,8 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
 
   const clients = new Map<Socket, Client>();
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  const activityRevision = () =>
+    `${operatorActivityRevision(options)}:${JSON.stringify(options.conciergeLifecycle?.() ?? null)}`;
   const project = (includeResolved = false) =>
     operatorInbox(store, projectInbox(options, { includeResolved }));
 
@@ -1410,12 +1420,21 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
       return undefined;
     if (!terminal) return failure("terminal-unavailable");
     const status = terminal.status;
-    if (status !== "ready") return failure(status);
     try {
-      if (method === "concierge.attach") {
+      if (
+        method === "concierge.attach" &&
+        (status === "ready" ||
+          (terminal.managed && status !== "terminal-exited"))
+      ) {
         fields(params, []);
-        return { result: { replay: terminal.attach(client.send) } };
+        return {
+          result: {
+            replay: terminal.attach(client.send),
+            ...(status !== "ready" && { status }),
+          },
+        };
       }
+      if (status !== "ready") return failure(status);
       if (!terminal.ownsInput(client.send))
         return failure("terminal-read-only");
       if (method === "concierge.input") {
@@ -1504,6 +1523,12 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
         case "workplace.stopPreview":
         case "workplace.stop":
           return workplaceStopAction(store, options.workplace, method, params);
+        case "concierge.restart": {
+          fields(params, []);
+          if (!options.restartConcierge) return failure("terminal-unavailable");
+          const error = options.restartConcierge();
+          return error ? failure(error) : { result: {} };
+        }
         case "environment.status":
         case "environment.buildPreview":
         case "environment.build":
@@ -1515,10 +1540,12 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
         case "activity.get": {
           fields(params, []);
           const handoffDue = options.memoryLifetimeHandoffDue?.();
+          const concierge = options.conciergeLifecycle?.();
           return {
             result: {
               ...operatorActivity(options),
               ...(handoffDue && { handoffDue }),
+              ...(concierge && { concierge }),
             },
           };
         }
@@ -1740,8 +1767,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
                 if (message.method === "inbox.subscribe")
                   subscribedSnapshot = inboxSnapshot(project(true));
                 else if (message.method === "activity.subscribe")
-                  subscribedActivityRevision =
-                    operatorActivityRevision(options);
+                  subscribedActivityRevision = activityRevision();
                 // Screen decision inputs before writing. Operator action
                 // receipts contain host-generated metadata or already-screened paths.
                 else if (
@@ -1758,6 +1784,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
                   message.method !== "goal.updateBase" &&
                   message.method !== "goal.retryDecomposition" &&
                   message.method !== "workplace.stop" &&
+                  message.method !== "concierge.restart" &&
                   message.method !== "environment.build"
                 ) {
                   const serialized = JSON.stringify(reply.result);
@@ -1862,7 +1889,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
         )
       ) {
         try {
-          const revision = operatorActivityRevision(options);
+          const revision = activityRevision();
           for (const [socket, client] of clients) {
             if (
               client.activityRevision === undefined ||

@@ -649,10 +649,12 @@ export class Volume {
       prepare: () => update(id, pendingId),
       ready: () => update(pendingId, id),
       release: () => {
+        // TrustedHost also releases quarantined leases after a confirmed destroy.
         const detachFailed = this.#locked((db) => {
-          const removed = db.run("DELETE FROM lease WHERE id IN (?, ?)", [
+          const removed = db.run("DELETE FROM lease WHERE id IN (?, ?, ?)", [
             id,
             pendingId,
+            `orphan-${id}`,
           ]).changes;
           const { active, dead, quarantined } = this.#leases(db);
           if (
