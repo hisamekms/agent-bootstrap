@@ -23,6 +23,8 @@ import {
   type HumanReviewReader,
 } from "./human-review-paths.ts";
 import {
+  carryOverPathsLimit,
+  validateHostCheckCarryOverDiff,
   validateHostCheckContent,
   type HostCheckContent,
 } from "./host-checks.ts";
@@ -406,9 +408,12 @@ export function validateRetryNote(value: unknown): string | undefined {
 }
 
 const applicationId = 0x4c4f5231;
-const schemaVersion = 16;
+const schemaVersion = 17;
 const environmentBuildAuthorization = "environment.build-authorized";
 const eventDataLimit = 4096;
+// Each scope path can contain 4096 UTF-16 code units. Allow for UTF-8 and audit metadata.
+const hostCheckCarryOverEventLimit =
+  carryOverPathsLimit * (4096 * 3 + 3) + 8192;
 const maxSupersessionDepth = 1024;
 const taskAncestorsSql = `
   WITH RECURSIVE ancestors(id, depth) AS (
@@ -543,6 +548,95 @@ const hostCheckRunsSchema = `
     PRIMARY KEY (proposal_id, check_name)
   ) STRICT;
 `;
+const hostCheckCarryOversSchema = `
+  CREATE TABLE IF NOT EXISTS host_check_carry_overs (
+    proposal_id TEXT PRIMARY KEY REFERENCES proposals(id),
+    source_proposal_id TEXT NOT NULL REFERENCES proposals(id),
+    source_approval_id TEXT NOT NULL REFERENCES approvals(id),
+    host_check_digest TEXT NOT NULL CHECK (
+      length(host_check_digest) = 64
+      AND length(CAST(host_check_digest AS BLOB)) = 64
+      AND host_check_digest NOT GLOB '*[^0-9a-f]*'
+    ),
+    at TEXT NOT NULL
+  ) STRICT;
+`;
+
+type HostCheckProposal = Extract<
+  ReturnType<typeof proposalRecord>,
+  { kind: "host-check" }
+>;
+type HostCheckCarryOverProvenance = {
+  sourceProposalId: string;
+  sourceApprovalId: string;
+  approvedAt: string;
+  approver: { kind: "human"; channel: "operator-ui" };
+};
+
+function parseHostCheckCarryOverEvent(json: string) {
+  const { proposalId, digest, checks, changedPaths, truncated, ...provenance } =
+    fields(JSON.parse(json), [
+      "proposalId",
+      "digest",
+      "checks",
+      "changedPaths",
+      "truncated",
+      "sourceProposalId",
+      "sourceApprovalId",
+      "approvedAt",
+      "approver",
+    ]);
+  const hash = (value: unknown) =>
+    typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+  if (
+    !hash(digest) ||
+    !Array.isArray(checks) ||
+    checks.length < 1 ||
+    checks.length > 8 ||
+    !checks.every((check: unknown) => {
+      const data = fields(check, [
+        "name",
+        "pathsDigest",
+        "executableSha256",
+        "declarationDigest",
+      ]);
+      return (
+        typeof data.name === "string" &&
+        data.name.length >= 1 &&
+        data.name.length <= 32 &&
+        hash(data.pathsDigest) &&
+        hash(data.executableSha256) &&
+        hash(data.declarationDigest)
+      );
+    })
+  )
+    throw new ContractError();
+  const { approvedAt } = provenance;
+  const approver = parseAnswerer(provenance.approver);
+  if (
+    typeof approvedAt !== "string" ||
+    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(approvedAt) ||
+    !Number.isFinite(Date.parse(approvedAt)) ||
+    approver.kind !== "human" ||
+    approver.channel !== "operator-ui"
+  )
+    throw new ContractError();
+  const original: HostCheckCarryOverProvenance = {
+    sourceProposalId: identifier(provenance.sourceProposalId),
+    sourceApprovalId: identifier(provenance.sourceApprovalId),
+    approvedAt,
+    approver: { kind: approver.kind, channel: approver.channel },
+  };
+  return {
+    proposalId: identifier(proposalId),
+    ...original,
+    ...validateHostCheckCarryOverDiff({
+      changedPaths,
+      ...(truncated !== undefined && { truncated }),
+    }),
+  };
+}
+
 type HostCheckRunRow = {
   proposalId: string;
   taskId: string;
@@ -571,6 +665,7 @@ const eventDefinition = `
   data TEXT NOT NULL CHECK (
     length(CAST(data AS BLOB)) <= CASE kind
       WHEN '${environmentBuildAuthorization}' THEN ${environmentAuthorizationLimit}
+      WHEN 'host-check.carried-over' THEN ${hostCheckCarryOverEventLimit}
       WHEN 'host-check.skipped' THEN ${hostCheckSkipLimit}
       ELSE ${eventDataLimit} END
     AND json_valid(data)
@@ -584,6 +679,15 @@ const eventGuards = `
   CREATE TRIGGER events_no_replace BEFORE INSERT ON events
     WHEN EXISTS (SELECT 1 FROM events WHERE id = NEW.id OR rowid = NEW.rowid)
     BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+`;
+// Activity revisions and event ordering use the original rowids.
+const rebuildEvents = `
+  CREATE TABLE next_events (${eventDefinition}) STRICT;
+  INSERT INTO next_events (rowid, id, at, kind, subject_kind, subject_id, session_id, execution_id, data)
+    SELECT rowid, id, at, kind, subject_kind, subject_id, session_id, execution_id, data FROM events;
+  DROP TABLE events;
+  ALTER TABLE next_events RENAME TO events;
+  ${eventGuards}
 `;
 const publishAuditSchema = `
   CREATE TABLE goal_publish_audit (
@@ -618,6 +722,7 @@ const schema = `
   CREATE TABLE tasks (${taskColumnsSql}) STRICT;
   CREATE INDEX tasks_goal ON tasks(goal_id);
   CREATE TABLE approvals (${hostCheckApprovalColumnsSql}) STRICT;
+  ${hostCheckCarryOversSchema}
   CREATE TABLE executions (
     id TEXT PRIMARY KEY, actor TEXT NOT NULL, mode TEXT NOT NULL, requested_by_json TEXT NOT NULL,
     goal_id TEXT REFERENCES goals(id), task_id TEXT REFERENCES tasks(id),
@@ -1129,6 +1234,7 @@ export class OrchestratorStore {
               version !== 13 &&
               version !== 14 &&
               version !== 15 &&
+              version !== 16 &&
               version !== schemaVersion
             ) {
               throw new Error();
@@ -1158,17 +1264,15 @@ export class OrchestratorStore {
                 throw new Error();
             }
             if (version < 7) connection.exec(refsMigration);
-            if (version < 10) {
-              // Activity revisions and event ordering use the original rowids.
-              connection.exec(`
-                CREATE TABLE next_events (${eventDefinition}) STRICT;
-                INSERT INTO next_events (rowid, id, at, kind, subject_kind, subject_id, session_id, execution_id, data)
-                  SELECT rowid, id, at, kind, subject_kind, subject_id, session_id, execution_id, data FROM events;
-                DROP TABLE events;
-                ALTER TABLE next_events RENAME TO events;
-                ${eventGuards}
-              `);
-            }
+            if (
+              version < 10 ||
+              !connection
+                .query(
+                  "SELECT 1 FROM sqlite_schema WHERE name = 'events' AND instr(sql, ?) > 0",
+                )
+                .get("WHEN 'host-check.carried-over' THEN")
+            )
+              connection.exec(rebuildEvents);
             if (version < 9) connection.exec(publishAuditSchema);
             if (version < 10) {
               for (const [table, definition] of [
@@ -1283,8 +1387,11 @@ export class OrchestratorStore {
                 revision TEXT NOT NULL,
                 at TEXT NOT NULL
               ) STRICT;
-              PRAGMA user_version=${schemaVersion};
             `);
+          }
+          if (version < 17) {
+            connection.exec(hostCheckCarryOversSchema);
+            connection.exec(`PRAGMA user_version=${schemaVersion}`);
           }
         })
         .immediate();
@@ -1399,7 +1506,9 @@ export class OrchestratorStore {
           ? environmentAuthorizationLimit
           : kind === "host-check.skipped"
             ? hostCheckSkipLimit
-            : eventDataLimit,
+            : kind === "host-check.carried-over"
+              ? hostCheckCarryOverEventLimit
+              : eventDataLimit,
       ),
     );
     return id;
@@ -3752,7 +3861,182 @@ export class OrchestratorStore {
       "host-check-awaiting-approval",
       at,
     );
+    this.#carryOverHostCheck(at, row.id, content);
     return row.id;
+  }
+
+  hostCheckCarryOverSource(taskId: string, base: string) {
+    return this.#read(() => this.#hostCheckCarryOverSource(taskId, base));
+  }
+
+  #hostCheckCarryOverSource(taskId: string, base: string) {
+    // Worker revisions leave task.retried untouched. A clear also requires
+    // a new human answer, even if a later refresh replaces the pending gate.
+    const candidates = this.#db
+      .query<{ id: string }>(
+        `
+      SELECT p.id FROM proposals p
+      JOIN tasks t ON t.id = json_extract(p.content_json, '$.taskId')
+      JOIN approvals a ON a.proposal_id = p.id
+      WHERE p.kind = 'host-check' AND t.id = ?1
+        AND json_extract(p.content_json, '$.goalId') = t.goal_id
+        AND json_extract(p.content_json, '$.base') = ?2
+        AND a.gate = 'host-check' AND a.decision = 'approve'
+        AND NOT EXISTS (SELECT 1 FROM host_check_carry_overs c WHERE c.proposal_id = p.id)
+        AND EXISTS (
+          SELECT 1 FROM events opened
+          WHERE opened.subject_kind = 'task' AND opened.subject_id = t.id
+            AND opened.kind = 'host-check.opened'
+            AND json_extract(opened.data, '$.proposalId') = p.id
+            AND opened.rowid > coalesce((
+              SELECT max(boundary.rowid) FROM events boundary
+              WHERE boundary.subject_kind = 'task' AND boundary.subject_id = t.id
+                AND boundary.kind IN ('task.retried', 'host-check.cleared')
+            ), 0)
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM host_check_runs r WHERE r.proposal_id = p.id
+            AND r.status IN ('tampered', 'host-fault', 'interrupted', 'cleared')
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM host_check_carry_overs c
+          JOIN host_check_runs r ON r.proposal_id = c.proposal_id
+          WHERE c.source_proposal_id = p.id
+            AND r.status IN ('tampered', 'host-fault', 'interrupted', 'cleared')
+        )
+      ORDER BY p.rowid DESC
+    `,
+      )
+      .all(taskId, base);
+    for (const { id } of candidates) {
+      const proposal = this.#hostCheckSourceProposal(id);
+      if (!proposal) continue;
+      const direct = this.#directHostCheckApproval(proposal);
+      if (!direct) continue;
+      return {
+        proposalId: id,
+        approvalId: direct.approval.id,
+        approvedAt: direct.approval.at,
+        approver: direct.approver,
+        candidate: proposal.content.candidate,
+        checks: proposal.content.hostCheck.checks,
+      };
+    }
+  }
+
+  #carryOverHostCheck(at: string, id: string, content: HostCheckContent) {
+    const { taskId, goalId, base, hostCheck } = content;
+    const task = this.#task(taskId);
+    if (
+      task?.status !== "awaiting-host-check" ||
+      task.goalId !== goalId ||
+      this.#goal(goalId)?.status !== "active" ||
+      !hostCheck.carryOverDiff
+    )
+      return;
+    const source = this.#hostCheckCarryOverSource(taskId, base);
+    if (!source || !this.#matchesHostCheckCarryOver(hostCheck, source)) return;
+    const checks = hostCheck.checks.map(
+      ({ name, declarationDigest, carryOver }) => ({
+        name,
+        declarationDigest,
+        pathsDigest: carryOver!.pathsDigest,
+        executableSha256: carryOver!.executableSha256,
+      }),
+    );
+    this.#event(at, "host-check.carried-over", "task", taskId, {
+      proposalId: id,
+      sourceProposalId: source.proposalId,
+      sourceApprovalId: source.approvalId,
+      approvedAt: source.approvedAt,
+      approver: source.approver,
+      digest: hostCheck.digest,
+      checks,
+      ...hostCheck.carryOverDiff,
+    });
+    this.#run(
+      "INSERT INTO host_check_carry_overs VALUES (?, ?, ?, ?, ?)",
+      id,
+      source.proposalId,
+      source.approvalId,
+      hostCheck.digest,
+      at,
+    );
+    this.#run(
+      "UPDATE proposals SET status = 'approved', decided_at = ? WHERE id = ?",
+      at,
+      id,
+    );
+    this.#setTaskStatus(
+      taskId,
+      "awaiting-host-check",
+      "host-check-approved-pending-run",
+      at,
+    );
+  }
+
+  #matchesHostCheckCarryOver(
+    { checks }: HostCheckContent["hostCheck"],
+    source: {
+      proposalId: string;
+      checks: HostCheckContent["hostCheck"]["checks"];
+    },
+  ) {
+    if (checks.length !== source.checks.length) return false;
+    return checks.every((check, index) => {
+      const carryOver = check.carryOver;
+      const since = carryOver?.since;
+      const previous = source.checks[index];
+      return (
+        carryOver !== undefined &&
+        since !== undefined &&
+        since.proposalId === source.proposalId &&
+        since.changedPaths.length === 0 &&
+        !since.truncated &&
+        !since.declarationChanged &&
+        !since.executableChanged &&
+        !since.keychainChanged &&
+        since.environmentChanged === false &&
+        since.protectedPathsChanged === false &&
+        previous?.carryOver !== undefined &&
+        previous.name === check.name &&
+        previous.declarationDigest === check.declarationDigest &&
+        carryOver.environmentArchiveDigest !== undefined &&
+        previous.carryOver.environmentArchiveDigest ===
+          carryOver.environmentArchiveDigest &&
+        carryOver.protectedPathsDigest !== undefined &&
+        previous.carryOver.protectedPathsDigest ===
+          carryOver.protectedPathsDigest &&
+        carryOver.executablePath !== undefined &&
+        previous.carryOver.executablePath === carryOver.executablePath &&
+        previous.carryOver.pathsDigest === carryOver.pathsDigest &&
+        previous.carryOver.executableSha256 === carryOver.executableSha256 &&
+        previous.keychainServices.length === check.keychainServices.length &&
+        previous.keychainServices.every(
+          (service, index) => service === check.keychainServices[index],
+        )
+      );
+    });
+  }
+
+  hostCheckCarryOverEvents(taskId: string) {
+    return this.#read(() =>
+      this.#db
+        .query<{ data: string }>(
+          `
+      SELECT data FROM events WHERE subject_kind = 'task' AND subject_id = ?
+        AND kind = 'host-check.carried-over' ORDER BY rowid DESC
+    `,
+        )
+        .all(taskId)
+        .flatMap(({ data }) => {
+          try {
+            return [parseHostCheckCarryOverEvent(data)];
+          } catch {
+            return [];
+          }
+        }),
+    );
   }
 
   #hostCheckVerification(
@@ -4281,7 +4565,23 @@ export class OrchestratorStore {
           if (proposal.kind !== "host-check")
             throw new OrchestratorStoreError("invalid-transition");
           const { executionId } = required(this.#integrationReview(id));
-          this.#openHostCheck(at, proposal.content, executionId);
+          const {
+            carryOverDiff: _diff,
+            checks,
+            ...hostCheck
+          } = proposal.content.hostCheck;
+          const reopened = validateHostCheckContent({
+            ...proposal.content,
+            hostCheck: {
+              ...hostCheck,
+              checks: checks.map(({ carryOver, ...check }) => {
+                if (!carryOver) return check;
+                const { since: _since, ...inputs } = carryOver;
+                return { ...check, carryOver: inputs };
+              }),
+            },
+          });
+          this.#openHostCheck(at, reopened, executionId);
         }
       }
       return { id };
@@ -4300,38 +4600,112 @@ export class OrchestratorStore {
     const task = required(this.#task(proposal.content.taskId));
     if (
       task.status !== "awaiting-host-check" ||
+      task.goalId !== proposal.content.goalId ||
       this.#latestOpenHostCheckId(task.id) !== id
     )
       throw new OrchestratorStoreError("invalid-transition");
     this.#activeGoal(task.goalId);
-    const approval = required(
-      this.#db
-        .query<{
-          id: string;
-          answererJson: string;
-          combined: number;
-        }>(
-          `SELECT id, answerer_json AS answererJson, integrate_on_pass AS combined
+    const direct = this.#directHostCheckApproval(proposal);
+    if (direct) return { proposal, task, ...direct };
+    const carried = this.#hostCheckCarryOverRecord(proposal);
+    const source =
+      carried && this.#hostCheckCarryOverSource(task.id, proposal.content.base);
+    if (
+      !carried ||
+      !source ||
+      source.proposalId !== carried.sourceProposalId ||
+      source.approvalId !== carried.sourceApprovalId ||
+      !this.#matchesHostCheckCarryOver(proposal.content.hostCheck, source)
+    )
+      throw new OrchestratorStoreError("invalid-transition");
+    return {
+      proposal,
+      task,
+      approval: { id: source.approvalId, combined: 0 },
+      approver: source.approver,
+      carriedOver: true as const,
+      sourceProposalId: source.proposalId,
+    };
+  }
+
+  #hostCheckCarryOverRecord(proposal: HostCheckProposal) {
+    return this.#db
+      .query<{ sourceProposalId: string; sourceApprovalId: string }>(
+        `
+      SELECT source_proposal_id AS sourceProposalId, source_approval_id AS sourceApprovalId
+      FROM host_check_carry_overs WHERE proposal_id = ? AND host_check_digest = ?
+    `,
+      )
+      .get(proposal.id, proposal.content.hostCheck.digest);
+  }
+
+  #hostCheckCarryOverProvenance(
+    proposal: HostCheckProposal,
+  ): HostCheckCarryOverProvenance | undefined {
+    const carried = this.#hostCheckCarryOverRecord(proposal);
+    if (!carried) return;
+    const source = this.#hostCheckSourceProposal(carried.sourceProposalId);
+    const original = source && this.#directHostCheckApproval(source);
+    if (original?.approval.id === carried.sourceApprovalId)
+      return {
+        ...carried,
+        approvedAt: original.approval.at,
+        approver: original.approver,
+      };
+  }
+
+  #hostCheckSourceProposal(id: string) {
+    const row = this.#proposal(id);
+    if (!row || row.kind !== "host-check") return;
+    try {
+      const proposal = proposalRecord(row);
+      if (
+        proposal.kind === "host-check" &&
+        proposal.source.kind === "host" &&
+        contentDigest(proposal.content) === proposal.digest
+      )
+        return proposal;
+    } catch {
+      // Unusable source evidence cannot authorize a carry-over.
+    }
+  }
+
+  #directHostCheckApproval(proposal: HostCheckProposal) {
+    const approval = this.#db
+      .query<{
+        id: string;
+        answererJson: string;
+        combined: number;
+        at: string;
+      }>(
+        `SELECT id, answerer_json AS answererJson, integrate_on_pass AS combined, at
         FROM approvals WHERE proposal_id = ? AND digest = ?
           AND host_check_digest = ? AND decision = 'approve' AND gate = 'host-check'
-          AND policy = 'human' AND policy_source = 'invariant' AND answerer_kind = 'human'`,
-        )
-        .get(id, proposal.digest, proposal.content.hostCheck.digest),
-    );
-    const approver = parseAnswerer(JSON.parse(approval.answererJson));
-    if (
-      approver.kind !== "human" ||
-      approver.channel !== "operator-ui" ||
-      approver.delegate !== undefined
-    )
-      throw new OrchestratorStoreError("approval-forbidden");
-    return { proposal, task, approval, approver };
+          AND policy = 'human' AND policy_source = 'invariant' AND answerer_kind = 'human'
+          AND NOT EXISTS (SELECT 1 FROM host_check_carry_overs WHERE proposal_id = approvals.proposal_id)`,
+      )
+      .get(proposal.id, proposal.digest, proposal.content.hostCheck.digest);
+    if (!approval) return;
+    try {
+      const approver = parseAnswerer(JSON.parse(approval.answererJson));
+      if (
+        approver.kind === "human" &&
+        approver.channel === "operator-ui" &&
+        approver.delegate === undefined
+      )
+        return {
+          approval,
+          approver: { kind: approver.kind, channel: approver.channel },
+        };
+    } catch {
+      // A malformed stored answer cannot authorize a host check.
+    }
   }
 
   beginHostCheck(id: string, index: number, msbHome: string | null) {
     this.#write((at) => {
-      const { proposal, task, approval, approver } =
-        this.#approvedHostCheck(id);
+      const approved = this.#approvedHostCheck(id);
+      const { proposal, task, approval, approver } = approved;
       const check = required(proposal.content.hostCheck.checks[index] ?? null);
       const job = this.#hostCheckJob();
       if (index === 0) {
@@ -4367,6 +4741,9 @@ export class OrchestratorStore {
         name: check.name,
         approver,
         keychainServices: check.keychainServices,
+        ...("carriedOver" in approved && {
+          carriedOverFrom: approved.sourceProposalId,
+        }),
       });
     });
   }
@@ -4399,9 +4776,11 @@ export class OrchestratorStore {
                   'goal.registered', 'goal.status', 'goal.auto-merge-set',
                   'goal.base-pinned', 'goal.base-updated', 'proposal.created', 'human-review.paths')
                   OR kind LIKE 'publish.%'
+                  OR (subject_kind = 'task' AND subject_id = ?1
+                    AND kind IN ('host-check.carried-over', 'host-check.opened', 'host-check.cleared', 'task.retried'))
                   OR (kind IN ('host-check.passed', 'host-check.finished', 'host-check.failed')
-                    AND (subject_kind <> 'task' OR subject_id <> ?
-                      OR json_extract(data, '$.proposalId') IS NOT ?))
+                    AND (subject_kind <> 'task' OR subject_id <> ?1
+                      OR json_extract(data, '$.proposalId') IS NOT ?2))
                 ORDER BY rowid`,
               )
               .all(taskId, proposalId),
@@ -4423,15 +4802,26 @@ export class OrchestratorStore {
               .all(),
             this.#db
               .query(
-                `SELECT * FROM proposals WHERE status IN ('pending', 'approved') ORDER BY id`,
+                `SELECT * FROM proposals
+                WHERE status IN ('pending', 'approved')
+                  OR (kind = 'host-check' AND json_extract(content_json, '$.taskId') = ?)
+                ORDER BY id`,
               )
-              .all(),
+              .all(taskId),
             this.#db
               .query(
                 `SELECT a.* FROM approvals a JOIN proposals p ON p.id = a.proposal_id
-        WHERE p.status IN ('pending', 'approved') ORDER BY a.id`,
+        WHERE p.status IN ('pending', 'approved')
+          OR (a.gate = 'host-check' AND json_extract(p.content_json, '$.taskId') = ?)
+        ORDER BY a.id`,
               )
-              .all(),
+              .all(taskId),
+            this.#db
+              .query(
+                `SELECT c.* FROM host_check_carry_overs c JOIN proposals p ON p.id = c.proposal_id
+                WHERE json_extract(p.content_json, '$.taskId') = ? ORDER BY c.proposal_id`,
+              )
+              .all(taskId),
           ]),
         )
         .deferred(),
@@ -7975,6 +8365,10 @@ ${result.tail}`,
         includeDelegation && answererJson
           ? parseAnswerer(JSON.parse(answererJson))
           : undefined;
+      const carriedOver =
+        proposal.kind === "host-check"
+          ? this.#hostCheckCarryOverProvenance(proposal)
+          : undefined;
       return freeze({
         ...proposal,
         ...this.#proposalRefs(proposal),
@@ -7990,6 +8384,7 @@ ${result.tail}`,
           policy.source,
         ),
         origin: proposal.source,
+        ...(carriedOver && { carriedOver }),
         ...(includeHostCheckReviewPaths &&
           proposal.kind === "host-check" && {
             hostCheckHumanReviewPaths: this.#reviewPathsForHead(
@@ -8815,6 +9210,7 @@ ${result.tail}`,
           'publish.pr-merged', 'publish.pr-closed', 'publish.branch-deleted',
           'task.registered', 'task.auto-registered', 'task.status', 'task.integrated',
           'task.retried', 'task.scope-requested', 'task.budget-exceeded',
+          'host-check.carried-over',
           'goal.proposed', 'task.proposed', 'proposal.created', 'proposal.blocked', 'proposal.decided',
           'project.defaults-set', 'project.rule-set', 'goal.policy-set', 'task.policy-set',
           'concierge.supersede-drafted')

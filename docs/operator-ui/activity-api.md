@@ -153,6 +153,21 @@ that Goal, with the affected Task ID, ref, and status. A registered Task
 summary includes `waitingFor` when prerequisites remain. Entries contain
 Task refs or `null` when a ref is unavailable.
 
+Task detail includes `hostCheckCarryOvers` when the journal has
+`host-check.carried-over` events for the Task. Each entry identifies the
+new proposal, the source proposal and human approval, and the original
+approval time and answerer. `changedPaths` lists files changed since the
+source candidate, including paths outside the check's triggers. The list
+is sorted and bounded, with `truncated: true` when paths are omitted.
+Task detail also limits the combined path payload for the operator
+transport.
+A carried-over run's `host-check.started` event also includes
+`carriedOverFrom` with the source proposal ID.
+
+For a carried-over host-check proposal, `proposal.get` includes
+`carriedOver` with `sourceProposalId`, `sourceApprovalId`, `approvedAt`,
+and `approver`.
+
 `activity.get` includes `queuedAt` when an execution's enqueue time or a
 Task's registration or retry time is available. Registered Task rows also
 include `waitingFor` when prerequisites remain. The 「いま」 popover uses

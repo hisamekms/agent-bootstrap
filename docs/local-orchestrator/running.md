@@ -615,6 +615,7 @@ Set `hostChecks` only in the target's private `local.json`. Open it with
       "env": { "MSB_HOME": "/private/tmp/target-msb" },
       "keychain": [{ "service": "target-runner-key", "env": "RUNNER_KEY" }],
       "triggers": ["packages/runtime/", "test/runtime.ts"],
+      "approvalCarryOver": true,
       "vmCount": 1
     }
   ]
@@ -659,6 +660,41 @@ integration gate separately, or **承認して、通ったら統合** to integra
 after every check passes. A match in the human-review paths requires a
 separate integration answer. Use **ダイジェストをコピー** to copy the full
 approval digest. **却下** fails the Task.
+
+Set `approvalCarryOver` to `true` on each check whose approval may carry
+over. The default is off. Every required check must match the latest
+eligible direct human approval for the same Task, expected base, and
+Task attempt. An Executor revision stays in the same attempt. An operator
+retry or host requeue recorded as `task.retried` starts a new one. An
+interrupted, tampered, host-fault, or cleared run disqualifies its source
+approval, including when the run used carry-over.
+
+The host compares trigger and baseline path contents and modes in the
+pinned commit, including executable and non-regular entries throughout
+the tree. The check declaration, the real path and SHA-256 of `argv[0]`,
+the ordered Keychain service names, the dependency environment archive
+digest, and the sorted, unique protected paths must also match. The same
+checks must be required in the same order.
+
+With carry-over, the trigger list becomes a code-execution boundary.
+When the other approval inputs match, a revision that changes only
+ordinary files outside the triggers and baseline runs on the host with
+the declared Keychain values without a human seeing the changes. Cover
+all code the check executes with
+triggers, or omit triggers to require an identical tree. When all
+required checks opt in, the approval screen explains this behavior
+before approval. When another answer is needed,
+**前回の承認から変わった入力** shows the available changes for each check.
+A changed path that the UI cannot represent (for example one with a
+backslash or a control character) anywhere in the diff also forces a
+human answer.
+
+The `host-check.carried-over` event and Task detail show the original
+approval and the bounded list of files changed since its candidate.
+Before each check, the host rechecks the current pin and confirms that
+the same source proposal and approval are still eligible. The tamper
+snapshot includes the running Task's carry-over records. Integration
+goes through its own gate.
 
 To approve through the loopback dev-bridge, launch Workplace with both
 `--dev-bridge` and `--dev-bridge-host-checks`. With only `--dev-bridge`,

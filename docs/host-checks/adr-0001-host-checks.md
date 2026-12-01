@@ -140,7 +140,8 @@ immediately before each check in the ordered list starts, covers:
 - the Keychain item service names.
 
 If any of these changes, including a new candidate produced by a revision
-or by `stale-base` handling, the approval lapses. The gate opens again.
+or by `stale-base` handling, the approval lapses. The gate opens again. See
+the addendum for when the new gate can reuse a direct human approval.
 
 **What the gate shows.**
 
@@ -180,8 +181,9 @@ does.
 - **Tamper detection after the run.** Before and after the process runs,
   the host hashes:
   - the target's `local.json` and the user `config.json`;
-  - the delegation rules, the Goal policies and the open approval rows in
-    the store.
+  - the delegation rules, the Goal policies, open approvals, and the
+    running Task's carry-over records, historical host-check approvals, and
+    carry-over journal evidence.
 
   If any hash changed, the run fails. Integration and revision stay
   blocked until a human looks. This is a best-effort detector, not a
@@ -244,8 +246,8 @@ check passes. Task detail and the integration gate show both.
   executor of untrusted code.
 - A host check is more dangerous than running the candidate by hand,
   because the host injects the declared Keychain values automatically. The
-  difference from running it by hand is that a human approves every run
-  and the host records it.
+  host runs a candidate under direct or carried-over human approval and
+  records the run.
 - A candidate whose lock differs from the base environment runs with the
   base packages, as Verification does today. This gap is shared.
 
@@ -255,7 +257,8 @@ check passes. Task detail and the integration gate show both.
   account.
 - Fetching the artifacts a check needs. The user fetches them, and a check
   can verify them itself.
-- Running checks without human approval, for example for trusted paths.
+- Running checks without a direct or carried-over human approval. See the
+  [approval carry-over addendum](#addendum-2026-12-01-approval-carry-over).
 - Authenticating the human behind the operator UI beyond the local
   channel. This gap is shared with the `integration` gate.
 - Model-driven work on the host. This is left to dagq-lite.
@@ -269,3 +272,56 @@ check passes. Task detail and the integration gate show both.
    and the revision path, with a fake check in tests.
 4. Task detail and the decision UI (done).
 5. A live run with wadachi's `msb` check.
+
+## Addendum 2026-12-01: approval carry-over
+
+A check can opt in with `approvalCarryOver: true` in the target's private
+`local.json`. The gate may reuse the latest eligible direct, undelegated
+human approval from the operator UI for the same Task, attempt, and expected
+base. The host compares the gate's opening event with the most recent
+`task.retried` event in journal order. Executor revisions stay within
+that attempt. A tampered, host-fault, interrupted, or cleared run
+disqualifies its direct source approval, including when the run used
+carry-over. Clearing a block requires a new human answer before
+approvals can carry over again. Carry-over always points back to a
+direct approval.
+
+Every required check must opt in, and the required checks must appear
+in the approved order. The host compares the following inputs
+against the original approval.
+
+- Contents and modes of trigger and baseline paths and of entries whose
+  mode differs from `100644`, from the pinned candidate commit.
+- The check declaration.
+- The resolved real path and SHA-256 of `argv[0]`.
+- The ordered Keychain service names.
+- The dependency environment archive digest, including the absence of an archive.
+- The gate's sorted, unique protected paths.
+
+The host also checks the Git diff for relevant changes, including
+file-to-directory replacements. With no triggers, the candidate tree
+must be identical. With carry-over, the trigger list becomes a
+code-execution boundary. When the other approval inputs match, a revision
+that changes only ordinary files outside the triggers and baseline runs
+on the host with the declared Keychain values without a human seeing
+the changes. Cover all code the
+check executes with triggers, or omit triggers to require an identical
+tree. The approval screen includes a notice explaining when the approval
+will be reused and which changes will go unseen.
+
+The host writes `host-check.carried-over` and the carry-over record in
+the same transaction as opening and approving the new gate. Store schema
+version 17 adds the `host_check_carry_overs` table. A failed write rolls
+back the transaction. Missing comparison evidence, or a changed path
+anywhere in the diff that the UI cannot represent, requires a fresh
+human answer. The event and Task detail show the original approval and
+the bounded list of all files changed since its candidate, including
+files outside the triggers.
+
+Before each check, the host recomputes the current pin, compares the
+configuration snapshots, and verifies that the same source proposal and
+approval are still eligible. The tamper snapshot includes the running
+Task's carry-over records. An integrate-on-pass decision applies only to
+the directly approved proposal. Integration remains a separate gate
+after a carried-over check. When the gate needs an answer, Workplace
+shows the available input changes since the source approval.

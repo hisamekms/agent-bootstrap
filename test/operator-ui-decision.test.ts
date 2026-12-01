@@ -24,6 +24,7 @@ import type { WorkplaceChannel } from "../src/operator-ui/web/channel.ts";
 import {
   aiPending,
   countYourTurn,
+  isProposal,
   pendingDecisions,
   type Activity,
   type AgentDecision,
@@ -3747,6 +3748,10 @@ test("host-check decisions require a single-item read and both acknowledgements"
   click("host-check:copy", detail);
   await settle();
   assert.deepEqual(copied, [proposal.approvalDigest]);
+  assert.doesNotMatch(
+    detail.visibleText,
+    /この承認は、同じ Task の同じ試行かつ同じベースで/,
+  );
   const viewer = detail.querySelector(".diff-viewer")!;
   assert.equal(viewer.open, false);
   assert.match(viewer.visibleText, /ファイルと差分/);
@@ -3872,6 +3877,62 @@ test("Task detail opens the host-check decision and sends protected paths for co
   );
   const proposal = methods["proposal.get"]({ id: "proposal-host-check-2" });
   assert.equal(proposal.kind, "host-check");
+  const check = proposal.checks[0]!;
+  const carryOver = {
+    pathsDigest: "c".repeat(64),
+    executableSha256: "e".repeat(64),
+    executablePath: "/fixture/check",
+    environmentArchiveDigest: null,
+    protectedPathsDigest: "f".repeat(64),
+    since: {
+      proposalId: "earlier-host-check",
+      changedPaths: ["elsewhere/trigger.ts"],
+      declarationChanged: true,
+      executableChanged: false,
+      keychainChanged: true,
+      environmentChanged: true,
+      protectedPathsChanged: false,
+      truncated: true as const,
+    },
+  };
+  const withEvidence = {
+    ...proposal,
+    checks: [{ ...check, carryOver }, ...proposal.checks.slice(1)],
+  };
+  assert.ok(isProposal(withEvidence));
+  assert.equal(
+    isProposal({
+      ...withEvidence,
+      checks: [
+        {
+          ...check,
+          carryOver: {
+            ...carryOver,
+            since: { ...carryOver.since, changedPaths: ["../escape"] },
+          },
+        },
+      ],
+    }),
+    false,
+  );
+  const originalProposal = methods["proposal.get"];
+  methods["proposal.get"] = (params) =>
+    params.id === proposal.id ? withEvidence : originalProposal(params);
+  const originalTask = methods["task.get"];
+  methods["task.get"] = (params) => ({
+    ...originalTask(params),
+    hostCheckCarryOvers: [
+      {
+        proposalId: "carried-gate",
+        sourceProposalId: "source-gate",
+        sourceApprovalId: "source-approval",
+        approvedAt: "2026-12-01T08:00:00.000Z",
+        approver: { kind: "human", channel: "operator-ui" },
+        changedPaths: ["outside/triggers.ts"],
+        truncated: true,
+      },
+    ],
+  });
   const requests: Methods["proposal.answer"]["params"][] = [];
   const originalAnswer = methods["proposal.answer"];
   methods["proposal.answer"] = (params) => {
@@ -3896,9 +3957,32 @@ test("Task detail opens the host-check decision and sends protected paths for co
   await settle();
   click("task-G25-2", goals);
   await settle();
+  const carryOverCard = goals.find(
+    (node) =>
+      node.tag === "details" &&
+      node.firstElementChild?.textContent ===
+        "前回のホスト検査の承認を引き継ぎました",
+  );
+  assert.ok(carryOverCard);
+  carryOverCard.open = true;
+  assert.match(goals.visibleText, /前回の承認からの変更ファイル/);
+  assert.match(goals.visibleText, /outside\/triggers\.ts/);
+  assert.match(goals.visibleText, /ほか省略/);
   click("task-decision", goals);
   await settle();
   const detail = elements.get("host-check-detail")!;
+  assert.match(detail.visibleText, /前回の承認から変わった入力/);
+  assert.match(detail.visibleText, /elsewhere\/trigger\.ts/);
+  assert.match(detail.visibleText, /ほか省略/);
+  assert.match(detail.visibleText, /検査の宣言変更あり/);
+  assert.match(detail.visibleText, /argv\[0\] の実パス・SHA-256変更なし/);
+  assert.match(detail.visibleText, /キーチェーン項目変更あり/);
+  assert.match(detail.visibleText, /依存パッケージの環境変更あり/);
+  assert.match(detail.visibleText, /保護パス変更なし/);
+  assert.match(
+    detail.visibleText,
+    /この承認は、同じ Task の同じ試行かつ同じベースで.*トリガーに含まれないファイルの変更は確認されません。/,
+  );
   for (const key of ["host-check:exposure", "host-check:paths"]) {
     const box = findAction(key, detail)!;
     box.checked = true;

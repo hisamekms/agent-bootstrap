@@ -1202,13 +1202,10 @@ export class LocalGitIntegration {
       .trim();
     if (parents !== `${candidate} ${base}`)
       throw new GitIntegrationError("invalid-candidate");
-    const raw = await this.#run(treeDiffArgs(base, candidate), {
-      gitDir: this.#config.repository,
-      cwd: this.#config.repository,
-      maxBuffer: treeDiffMaxBuffer,
-      timeout: 60_000,
-    });
-    const { changes, symlinks } = parseTreeDiff(raw, expectation);
+    const { changes, symlinks } = parseTreeDiff(
+      await this.#treeDiff(base, candidate),
+      expectation,
+    );
     if (changes.length === 0)
       throw new GitIntegrationError("invalid-candidate");
     const links = symlinks.length
@@ -1232,6 +1229,15 @@ export class LocalGitIntegration {
       ...change,
       target: targets.get(path),
     }));
+  }
+
+  #treeDiff(base: string, candidate: string) {
+    return this.#run(treeDiffArgs(base, candidate), {
+      gitDir: this.#config.repository,
+      cwd: this.#config.repository,
+      maxBuffer: treeDiffMaxBuffer,
+      timeout: 60_000,
+    });
   }
 
   async #checkInputSymlinks(entries: readonly { path: string; oid: string }[]) {
@@ -1296,6 +1302,34 @@ export class LocalGitIntegration {
         target,
       }))
       .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  }
+
+  /** Read path, mode and object ID from a pinned bare-repository commit. */
+  async commitTreeEntries(commit: string) {
+    oid(commit);
+    await this.#repository();
+    await this.#commit(commit);
+    return (
+      await this.#entries(
+        this.#config.repository,
+        this.#config.repository,
+        commit,
+      )
+    ).map(({ path, mode, oid }) => ({ path, mode, oid }));
+  }
+
+  /** Compare two pinned commits, including sibling revisions and identical trees. */
+  async commitTreeChanges(before: string, after: string) {
+    oid(before);
+    oid(after);
+    await this.#repository();
+    await this.#commit(before);
+    await this.#commit(after);
+    return parseTreeDiff(
+      await this.#treeDiff(before, after),
+      undefined,
+      true,
+    ).changes.map(({ path, oldMode, newMode }) => ({ path, oldMode, newMode }));
   }
 
   async #diffNumstat(base: string, candidate: string) {

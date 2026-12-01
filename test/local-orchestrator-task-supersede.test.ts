@@ -917,7 +917,7 @@ test("v15 rebuilds Task retirements from events when reopening v14", async () =>
     [db.query(supersessions).all(), db.query(withdrawals).all()],
     original,
   );
-  assert.deepEqual(db.query("PRAGMA user_version").get(), { user_version: 16 });
+  assert.deepEqual(db.query("PRAGMA user_version").get(), { user_version: 17 });
   assert.deepEqual(db.query("PRAGMA foreign_key_check").all(), []);
   assert.deepEqual(reopened.store.taskDependency(id, old), {
     ref: receipt.replacementRef,
@@ -1431,7 +1431,7 @@ test("host-check pass requires an independent integration decision unless the op
   }
 });
 
-test("v16 migrates v15 and keeps one pending draft across store reopens", async () => {
+test("v17 migrates v15 and keeps one pending draft across store reopens", async () => {
   using state = orchestratorFixture("lo-supersede-");
   const { store } = state;
   const id = register(store, goal(store));
@@ -1454,7 +1454,7 @@ test("v16 migrates v15 and keeps one pending draft across store reopens", async 
     );
     return preview;
   })();
-  assert.deepEqual(db.query("PRAGMA user_version").get(), { user_version: 16 });
+  assert.deepEqual(db.query("PRAGMA user_version").get(), { user_version: 17 });
   assert.equal(db.query("SELECT * FROM task_supersede_drafts").all().length, 1);
   using reopened = openTestStore(state.filename);
   const draft = reopened.store.taskSupersedeDraft(id);

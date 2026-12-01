@@ -417,10 +417,12 @@ export async function readScopeRequest(
   };
 }
 
-function hostCheckPathPreview(paths: readonly string[]) {
+function hostCheckPathPreview(
+  paths: readonly string[],
+  remainingBytes = 16 * 1024,
+) {
   const shown: string[] = [];
   // Bound bytes as well as entries to accommodate long Git paths.
-  let remainingBytes = 16 * 1024;
   for (const path of paths) {
     remainingBytes -= Buffer.byteLength(JSON.stringify(path)) + 1;
     if (shown.length === 500 || remainingBytes < 0) break;
@@ -678,17 +680,35 @@ export async function screenOperatorProposal(
       taskRef: proposal.taskRef,
       ...proposalPolicy(proposal),
       origin: { kind: "host" as const },
+      ...(proposal.carriedOver && { carriedOver: proposal.carriedOver }),
       diff: { branch, base, candidate, digest },
       protectedPaths: protectedPreview.shown,
       protectedPathsOmitted: protectedPreview.omitted,
       humanReviewPaths: humanReviewPreview.shown,
       humanReviewPathsOmitted: humanReviewPreview.omitted,
-      checks: checks.map(({ matchedPaths, ...check }) => {
+      checks: checks.map(({ matchedPaths, carryOver, ...check }) => {
         const preview = hostCheckPathPreview(matchedPaths);
+        const since = carryOver?.since;
+        const deltaPreview = since && hostCheckPathPreview(since.changedPaths);
         return {
           ...check,
           matchedPaths: preview.shown,
           matchedPathsOmitted: preview.omitted,
+          ...(carryOver && {
+            carryOver: {
+              ...carryOver,
+              ...(since &&
+                deltaPreview && {
+                  since: {
+                    ...since,
+                    changedPaths: deltaPreview.shown,
+                    ...((since.truncated || deltaPreview.omitted) && {
+                      truncated: true as const,
+                    }),
+                  },
+                }),
+            },
+          }),
         };
       }),
       ...(proposal.content.verificationSelection && {
@@ -2144,6 +2164,22 @@ export async function readOperatorTask(
     ...check,
     tail: escapeMultilineText(check.tail),
   }));
+  // Leave room in the operator response for the rest of Task detail.
+  let carryOverPathBytes = 512 * 1024;
+  const hostCheckCarryOvers = store
+    .hostCheckCarryOverEvents(task.id)
+    .map((event) => {
+      const { shown, omitted } = hostCheckPathPreview(
+        event.changedPaths,
+        carryOverPathBytes,
+      );
+      carryOverPathBytes -= Buffer.byteLength(JSON.stringify(shown));
+      return {
+        ...event,
+        changedPaths: shown,
+        ...(omitted > 0 && { truncated: true as const }),
+      };
+    });
   const runningHostCheck = store.runningHostCheck(task.id);
   const hostCheckJob = store.blockedHostCheck();
   const retryHistory = store
@@ -2183,6 +2219,7 @@ export async function readOperatorTask(
     ...verification,
     ...(executorFailure && { executorFailure }),
     ...(hostChecks.length && { hostChecks }),
+    ...(hostCheckCarryOvers.length && { hostCheckCarryOvers }),
     ...(runningHostCheck && { runningHostCheck }),
     ...(hostCheckJob && { hostCheckJob }),
   };

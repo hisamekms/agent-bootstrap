@@ -4367,7 +4367,12 @@ function taskDetail(
 type OperatorRequest = Pick<WorkplaceChannel, "request">;
 
 function hostCheckResults(task: TaskDetail) {
-  if (!task.runningHostCheck && !task.hostChecks?.length) return [];
+  if (
+    !task.runningHostCheck &&
+    !task.hostChecks?.length &&
+    !task.hostCheckCarryOvers?.length
+  )
+    return [];
   const card = group(
     "section",
     "card stack",
@@ -4388,6 +4393,38 @@ function hostCheckResults(task: TaskDetail) {
         chip("実行中", "ai"),
         textElement("span", name),
         elapsed,
+      ),
+    );
+  }
+  for (const {
+    proposalId,
+    sourceProposalId,
+    approvedAt,
+    approver,
+    changedPaths,
+    truncated,
+  } of task.hostCheckCarryOvers ?? []) {
+    card.append(
+      group(
+        "details",
+        "stack",
+        textElement("summary", "前回のホスト検査の承認を引き継ぎました"),
+        facts([
+          ["今回の提案", proposalId],
+          ["承認元の提案", sourceProposalId],
+          [
+            "承認者",
+            approver.channel === "operator-ui" ? "操作画面の操作者" : "人",
+          ],
+          ["承認日時", new Date(approvedAt).toLocaleString("ja-JP")],
+          [
+            "前回の承認からの変更ファイル",
+            proposalList([
+              ...changedPaths.map(escapeTerminalControls),
+              ...(truncated ? ["ほか省略"] : []),
+            ]),
+          ],
+        ]),
       ),
     );
   }
@@ -4583,6 +4620,47 @@ function hostCheckDecision(
     }
   }
 
+  const inputDelta = (
+    since: NonNullable<
+      NonNullable<HostCheckProposal["checks"][number]["carryOver"]>["since"]
+    >,
+  ) =>
+    group(
+      "div",
+      "stack",
+      textElement("h5", "前回の承認から変わった入力", "section-title"),
+      facts([
+        [
+          "トリガー・既定の監視対象などのパス",
+          proposalList([
+            ...since.changedPaths.map(escapeTerminalControls),
+            ...(since.truncated ? ["ほか省略"] : []),
+          ]),
+        ],
+        ["検査の宣言", since.declarationChanged ? "変更あり" : "変更なし"],
+        [
+          "argv[0] の実パス・SHA-256",
+          since.executableChanged ? "変更あり" : "変更なし",
+        ],
+        ["キーチェーン項目", since.keychainChanged ? "変更あり" : "変更なし"],
+        ...(since.environmentChanged === undefined
+          ? []
+          : [
+              [
+                "依存パッケージの環境",
+                since.environmentChanged ? "変更あり" : "変更なし",
+              ] as const,
+            ]),
+        ...(since.protectedPathsChanged === undefined
+          ? []
+          : [
+              [
+                "保護パス",
+                since.protectedPathsChanged ? "変更あり" : "変更なし",
+              ] as const,
+            ]),
+      ]),
+    );
   const checkEvidence = proposal.checks.map((check) =>
     group(
       "section",
@@ -4607,6 +4685,7 @@ function hostCheckDecision(
         ["キーチェーンのサービス名", proposalList(check.keychainServices)],
         ["VM の数", String(check.vmCount)],
       ]),
+      ...(check.carryOver?.since ? [inputDelta(check.carryOver.since)] : []),
     ),
   );
   return {
@@ -4645,6 +4724,14 @@ function hostCheckDecision(
           "ここに表示した環境変数やキーチェーン項目は、検査に渡す最低限のものです。検査は一覧にない項目にもアクセスできます。",
         ),
         textElement("p", "この承認だけが歯止めです。", "title"),
+        ...(proposal.checks.every(({ carryOver }) => carryOver)
+          ? [
+              textElement(
+                "p",
+                "この承認は、同じ Task の同じ試行かつ同じベースで、トリガーとベースラインのパス・宣言・argv[0]・Keychain 項目・依存パッケージの環境・保護パスが変わらない後続の候補にも引き継がれ、確認なしで実行されます。トリガーに含まれないファイルの変更は確認されません。",
+              ),
+            ]
+          : []),
         group(
           "label",
           "rowline",

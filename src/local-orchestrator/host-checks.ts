@@ -11,6 +11,7 @@ import {
   ContractError,
   contentDigest,
   fields,
+  identifier,
   integer,
   scopePath,
   string,
@@ -31,6 +32,7 @@ export interface HostCheckDeclaration {
   }[];
   readonly triggers?: readonly string[];
   readonly vmCount: number;
+  readonly approvalCarryOver?: true;
 }
 
 type Fix = string | ConfigFix;
@@ -45,6 +47,7 @@ const fieldsAllowed = [
   "keychain",
   "triggers",
   "vmCount",
+  "approvalCarryOver",
 ];
 
 function object(
@@ -244,8 +247,16 @@ export function parseHostChecks(
       }
     }
 
+    if (
+      "approvalCarryOver" in raw &&
+      typeof raw.approvalCarryOver !== "boolean"
+    )
+      invalid(`${key}.approvalCarryOver`, "Use true or false.", next);
     return {
       name,
+      ...(raw.approvalCarryOver === true && {
+        approvalCarryOver: true as const,
+      }),
       argv: [command, ...args],
       timeoutMs,
       ...(env && { env }),
@@ -339,9 +350,10 @@ export function validateHostCheckHomes(
 }
 
 export function hostCheckDigest(declaration: HostCheckDeclaration): string {
-  const { env, keychain, ...fields } = declaration;
+  const { env, keychain, approvalCarryOver, ...fields } = declaration;
   return contentDigest({
     ...fields,
+    ...(approvalCarryOver === true && { approvalCarryOver }),
     ...(env && Object.keys(env).length > 0 && { env }),
     ...(keychain?.length && { keychain }),
   });
@@ -410,8 +422,6 @@ export function matchTriggers(
   if (triggers === undefined) return { required: true, matched: [] };
   const matched = fileDirectoryReplacements(changes);
   for (const { path, oldMode, newMode } of changes) {
-    const folded = foldTreePath(path);
-    const basename = folded.slice(folded.lastIndexOf("/") + 1);
     if (
       oldMode === "120000" ||
       newMode === "120000" ||
@@ -419,18 +429,152 @@ export function matchTriggers(
         oldMode !== "000000" &&
         newMode !== "000000" &&
         oldMode !== newMode) ||
-      baselineNames.has(basename) ||
-      /^\.?mise\..*\.toml$/s.test(basename) ||
-      /(?:^|\/)\.config\/mise\//.test(folded) ||
-      /(?:^|\/)(?:\.?mise\/config|\.config\/mise)\.toml$/.test(folded) ||
-      basename.startsWith(".env.") ||
-      (basename.startsWith("tsconfig") && basename.endsWith(".json")) ||
-      matchesBunEnvironmentPath(folded) ||
-      matchesTreePaths(path, triggers)
+      matchesHostCheckPath(triggers, path)
     )
       matched.add(path);
   }
   return { required: matched.size > 0, matched: [...matched].sort() };
+}
+
+export function matchesHostCheckPath(
+  triggers: readonly string[] | undefined,
+  path: string,
+): boolean {
+  if (triggers === undefined) return true;
+  const folded = foldTreePath(path);
+  const basename = folded.slice(folded.lastIndexOf("/") + 1);
+  return (
+    baselineNames.has(basename) ||
+    /^\.?mise\..*\.toml$/s.test(basename) ||
+    /(?:^|\/)\.config\/mise\//.test(folded) ||
+    /(?:^|\/)(?:\.?mise\/config|\.config\/mise)\.toml$/.test(folded) ||
+    basename.startsWith(".env.") ||
+    (basename.startsWith("tsconfig") && basename.endsWith(".json")) ||
+    matchesBunEnvironmentPath(folded) ||
+    matchesTreePaths(path, triggers)
+  );
+}
+
+export interface HostCheckCarryOverDiff {
+  readonly changedPaths: readonly string[];
+  readonly truncated?: true;
+}
+
+export interface HostCheckCarryOver {
+  readonly pathsDigest: string;
+  readonly executableSha256: string;
+  // Optional for proposals stored before these pin inputs were recorded.
+  readonly environmentArchiveDigest?: string | null;
+  readonly protectedPathsDigest?: string;
+  readonly executablePath?: string;
+  readonly since?: HostCheckCarryOverDiff & {
+    readonly proposalId: string;
+    readonly declarationChanged: boolean;
+    readonly executableChanged: boolean;
+    readonly keychainChanged: boolean;
+    readonly environmentChanged?: boolean;
+    readonly protectedPathsChanged?: boolean;
+  };
+}
+
+export const carryOverPathsLimit = 256;
+
+function carryOverDigest(value: unknown) {
+  const hash = string(value, 64, 64);
+  if (!/^[a-f0-9]{64}$/.test(hash)) throw new ContractError();
+  return hash;
+}
+
+export function validateHostCheckCarryOverDiff(
+  value: unknown,
+): HostCheckCarryOverDiff {
+  const { changedPaths: rawPaths, ...data } = fields(value, [
+    "changedPaths",
+    "truncated",
+  ]);
+  const changedPaths = unique(rawPaths, 0, carryOverPathsLimit, scopePath);
+  if (
+    changedPaths.some(
+      (path, index) => index > 0 && path < changedPaths[index - 1]!,
+    ) ||
+    (Object.hasOwn(data, "truncated") && data.truncated !== true)
+  )
+    throw new ContractError();
+  return { changedPaths, ...(data.truncated === true && { truncated: true }) };
+}
+
+function validateCarryOver(value: unknown): HostCheckCarryOver {
+  const data = fields(value, [
+    "pathsDigest",
+    "executableSha256",
+    "environmentArchiveDigest",
+    "protectedPathsDigest",
+    "executablePath",
+    "since",
+  ]);
+  const executablePath = Object.hasOwn(data, "executablePath")
+    ? string(data.executablePath, 1, 4096)
+    : undefined;
+  if (executablePath !== undefined && !isAbsolute(executablePath))
+    throw new ContractError();
+  const evidence = {
+    pathsDigest: carryOverDigest(data.pathsDigest),
+    executableSha256: carryOverDigest(data.executableSha256),
+    ...(executablePath !== undefined && { executablePath }),
+    ...(Object.hasOwn(data, "environmentArchiveDigest") && {
+      environmentArchiveDigest:
+        data.environmentArchiveDigest === null
+          ? null
+          : carryOverDigest(data.environmentArchiveDigest),
+    }),
+    ...(Object.hasOwn(data, "protectedPathsDigest") && {
+      protectedPathsDigest: carryOverDigest(data.protectedPathsDigest),
+    }),
+  };
+  if (!Object.hasOwn(data, "since")) return evidence;
+  const delta = fields(data.since, [
+    "proposalId",
+    "changedPaths",
+    "truncated",
+    "declarationChanged",
+    "executableChanged",
+    "keychainChanged",
+    "environmentChanged",
+    "protectedPathsChanged",
+  ]);
+  const {
+    proposalId,
+    declarationChanged,
+    executableChanged,
+    keychainChanged,
+    environmentChanged,
+    protectedPathsChanged,
+    ...diff
+  } = delta;
+  if (
+    typeof declarationChanged !== "boolean" ||
+    typeof executableChanged !== "boolean" ||
+    typeof keychainChanged !== "boolean" ||
+    (Object.hasOwn(delta, "environmentChanged") &&
+      typeof environmentChanged !== "boolean") ||
+    (Object.hasOwn(delta, "protectedPathsChanged") &&
+      typeof protectedPathsChanged !== "boolean")
+  )
+    throw new ContractError();
+  return {
+    ...evidence,
+    since: {
+      proposalId: identifier(proposalId),
+      ...validateHostCheckCarryOverDiff(diff),
+      declarationChanged,
+      executableChanged,
+      keychainChanged,
+      ...(typeof environmentChanged === "boolean" && { environmentChanged }),
+      ...(typeof protectedPathsChanged === "boolean" && {
+        protectedPathsChanged,
+      }),
+    },
+  };
 }
 
 export const HOST_CHECK_PATH = "/usr/bin:/bin:/usr/sbin:/sbin";
@@ -446,6 +590,7 @@ export interface HostCheckContent extends IntegrationContent {
   readonly hostCheck: {
     readonly digest: string;
     readonly protectedPaths: readonly string[];
+    readonly carryOverDiff?: HostCheckCarryOverDiff;
     readonly checks: readonly {
       readonly name: string;
       readonly declarationDigest: string;
@@ -454,6 +599,7 @@ export interface HostCheckContent extends IntegrationContent {
       readonly envNames: readonly string[];
       readonly keychainServices: readonly string[];
       readonly vmCount: number;
+      readonly carryOver?: HostCheckCarryOver;
     }[];
   };
 }
@@ -474,7 +620,12 @@ export function validateHostCheckContent(value: unknown): HostCheckContent {
     "hostCheck",
   ]);
   const integration = validateIntegrationContent(pin);
-  const data = fields(hostCheck, ["digest", "protectedPaths", "checks"]);
+  const data = fields(hostCheck, [
+    "digest",
+    "protectedPaths",
+    "checks",
+    "carryOverDiff",
+  ]);
   const digest = string(data.digest, 64, 64);
   if (
     !/^[a-f0-9]{64}$/.test(digest) ||
@@ -492,6 +643,16 @@ export function validateHostCheckContent(value: unknown): HostCheckContent {
       return result;
     });
   const checks = data.checks.map((check: unknown) => {
+    const checkData = fields(check, [
+      "name",
+      "declarationDigest",
+      "matchedPaths",
+      "argv",
+      "envNames",
+      "keychainServices",
+      "vmCount",
+      "carryOver",
+    ]);
     const {
       name,
       declarationDigest,
@@ -500,15 +661,7 @@ export function validateHostCheckContent(value: unknown): HostCheckContent {
       envNames,
       keychainServices,
       vmCount,
-    } = fields(check, [
-      "name",
-      "declarationDigest",
-      "matchedPaths",
-      "argv",
-      "envNames",
-      "keychainServices",
-      "vmCount",
-    ]);
+    } = checkData;
     if (
       !Array.isArray(argv) ||
       argv.length < 1 ||
@@ -531,11 +684,21 @@ export function validateHostCheckContent(value: unknown): HostCheckContent {
         string(service, 1, 128),
       ),
       vmCount: integer(vmCount, 0, 4),
+      ...(Object.hasOwn(checkData, "carryOver") && {
+        carryOver: validateCarryOver(checkData.carryOver),
+      }),
     };
   });
   return {
     ...integration,
-    hostCheck: { digest, protectedPaths: paths(data.protectedPaths), checks },
+    hostCheck: {
+      digest,
+      protectedPaths: paths(data.protectedPaths),
+      checks,
+      ...(Object.hasOwn(data, "carryOverDiff") && {
+        carryOverDiff: validateHostCheckCarryOverDiff(data.carryOverDiff),
+      }),
+    },
   };
 }
 
@@ -623,34 +786,4 @@ export function hostCheckRequirement(
     else skipped.push(declaration.name);
   }
   return { required, skipped };
-}
-
-export async function hostCheckApproval(
-  pin: Pick<IntegrationContent, "base" | "candidate">,
-  required: readonly RequiredCheck[],
-  protectedPaths: readonly string[],
-  environmentArchiveDigest: string | null,
-): Promise<HostCheckContent["hostCheck"]> {
-  return {
-    digest: await recomputeHostCheckApprovalDigest(
-      pin,
-      required.map(({ declaration }) => declaration),
-      environmentArchiveDigest,
-      protectedPaths,
-    ),
-    protectedPaths,
-    checks: required.map(({ declaration, matched }) => ({
-      name: declaration.name,
-      declarationDigest: hostCheckDigest(declaration),
-      matchedPaths: matched,
-      argv: declaration.argv,
-      envNames: [
-        ...Object.keys(declaration.env ?? {}),
-        ...(declaration.keychain?.map(({ env }) => env) ?? []),
-      ].sort(),
-      keychainServices:
-        declaration.keychain?.map(({ service }) => service) ?? [],
-      vmCount: declaration.vmCount,
-    })),
-  };
 }
