@@ -110,15 +110,53 @@ for (const [name, fixture, echo] of variations) {
   });
 }
 
-test("existing input is allowed at paste time but leftover draft text blocks Enter", () => {
+test("recalled text blocks paste even without a tracked draft", () => {
   const { hub, writes } = terminal(idle);
-  hub.data(Buffer.from("\x1b[113Gdraft\x1b[3G"));
   assert.equal(hub.canPasteLifecycleSignal, true);
+  hub.data(Buffer.from("\x1b[113Gdraft\x1b[3G"));
+  assert.equal(hub.activity.pendingDraft, false);
+  assert.equal(hub.canPasteLifecycleSignal, false);
+  assert.deepEqual(writes, []);
+});
+
+test("resize invalidates an echoed paste and prevents submission or erase", () => {
+  const { hub, writes } = terminal(idle);
   hub.pasteLifecycleSignal(signalId, () => true);
   hub.data(Buffer.from(idle.echo));
-  assert.equal(hub.lifecycleSignalVerification(), "waiting");
+  assert.equal(hub.lifecycleSignalVerification(), "echoed");
+  hub.resize(idle.cols, idle.rows + 1);
+  assert.equal(hub.lifecycleSignalVerification(), "echo-unverified");
+  assert.throws(() => hub.submitLifecycleSignal(), /not verified/);
   hub.abortLifecycleSignal(true);
   assert.deepEqual(writes, [idle.pasted]);
+});
+
+test("a clamped screen cannot authorize a paste even with a visible empty box", () => {
+  const { hub } = terminal(idle);
+  hub.resize(idle.cols, 201);
+  assert.equal(hub.canPasteLifecycleSignal, false);
+});
+
+test("an unmodelled scroll region prevents submission of an exact echo", () => {
+  const { hub, writes } = terminal(idle);
+  hub.pasteLifecycleSignal(signalId, () => true);
+  hub.data(Buffer.from(idle.echo));
+  assert.equal(hub.lifecycleSignalVerification(), "echoed");
+  hub.data(Buffer.from("\x1b[2;20r"));
+  assert.equal(hub.lifecycleSignalVerification(), "echo-unverified");
+  hub.abortLifecycleSignal(true);
+  assert.deepEqual(writes, [idle.pasted]);
+});
+
+test("a MiB of display clears during a paste completes within two seconds", () => {
+  const { hub } = terminal(idle);
+  hub.pasteLifecycleSignal(signalId, () => true);
+  const clears = Buffer.from("\x1b[2J".repeat(256 * 1024));
+  const start = performance.now();
+  hub.data(clears);
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed < 2000, `display clears took ${elapsed.toFixed(0)} ms`);
+  assert.equal(hub.lifecycleSignalVerification(), "echo-unverified");
 });
 
 for (const cleanup of [

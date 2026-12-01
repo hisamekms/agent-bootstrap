@@ -51,6 +51,7 @@ const label = (value: unknown, pattern = word) =>
 const known = (value: unknown, names: readonly string[]) =>
   typeof value === "string" && names.includes(value) ? value : null;
 
+// Also includes non-failure session end codes such as recycled.
 const failureCodes = [
   ...CLAUDE_FAILURE_CODES,
   ...INSTRUCTION_LAYER_CODES,

@@ -544,7 +544,7 @@ export function createConciergeRecycleController({
             result?.outcome === "ok" &&
             result.exitCode === 0 &&
             !sessionSignal.aborted;
-          if (!cleanExit && ranLongEnough) retryDelay = retryMinMs;
+          if (ranLongEnough) retryDelay = retryMinMs;
           if (attempt) continue;
           if (
             !errorCode &&

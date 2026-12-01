@@ -1,3 +1,6 @@
+// Exact input-box matching gates Enter. The filter strips unmodelled ESC 7/8
+// and RI. Custom DECSTBM margins, CSI s/u, REP, IRM and embedded C0 controls
+// can cause divergence, so they disable verification until reset.
 type Cell = Readonly<{ text: string; inverse: boolean; width: 0 | 1 | 2 }>;
 type ScreenBuffer = {
   cells: Cell[][];
@@ -8,7 +11,12 @@ type ScreenBuffer = {
 
 const blank: Cell = { text: " ", inverse: false, width: 1 };
 const mark = /^\p{Mark}$/u;
+const format = /^\p{Cf}$/u;
 const emoji = /^\p{Emoji_Presentation}$/u;
+const maxCols = 500;
+const maxRows = 200;
+// oxlint-disable-next-line no-control-regex -- C0 controls inside CSI affect xterm state.
+const embeddedControl = /[\x00-\x1f]/u;
 // The input has already passed through createTerminalFilter.
 const tokens =
   // oxlint-disable-next-line no-control-regex -- Match complete CSI sequences and code points.
@@ -37,13 +45,6 @@ function dimension(value: number, maximum: number) {
   return Math.min(maximum, Math.max(1, Math.trunc(value) || 1));
 }
 
-function rowText(cells: readonly Cell[]) {
-  return cells
-    .map(({ text }) => text)
-    .join("")
-    .trimEnd();
-}
-
 // Column operations and resizing can split a wide glyph at either edge.
 function repairWideCells(cells: Cell[]) {
   for (let col = 0; col < cells.length; col++) {
@@ -57,24 +58,42 @@ function repairWideCells(cells: Cell[]) {
 }
 
 export function createTerminalScreen(initialCols: number, initialRows: number) {
-  let cols = dimension(initialCols, 1000);
-  let height = dimension(initialRows, 500);
+  let cols = dimension(initialCols, maxCols);
+  let height = dimension(initialRows, maxRows);
+  let clamped = cols !== initialCols || height !== initialRows;
+  let trusted = !clamped;
+  let blankRow = makeBlankRow();
   let main = emptyBuffer();
   let alternate: ScreenBuffer | undefined;
   let buffer = main;
   let inverse = false;
   let autowrap = true;
   let synchronizing = false;
-  const dirty = new Set<number>();
   let observation: { pending: Set<number>; seen: WeakSet<Cell[]> } | undefined;
 
-  function blankRow() {
-    return Array<Cell>(cols).fill(blank);
+  function makeBlankRow() {
+    const cells = Array<Cell>(cols).fill(blank);
+    Object.freeze(cells);
+    return cells;
+  }
+
+  function writableRow(row: number) {
+    const cells = buffer.cells[row]!;
+    if (cells !== blankRow) return cells;
+    return (buffer.cells[row] = blankRow.slice());
+  }
+
+  function rowText(cells: readonly Cell[]) {
+    if (cells === blankRow) return "";
+    return cells
+      .map(({ text }) => text)
+      .join("")
+      .trimEnd();
   }
 
   function emptyBuffer(): ScreenBuffer {
     return {
-      cells: Array.from({ length: height }, blankRow),
+      cells: Array<Cell[]>(height).fill(blankRow),
       col: 0,
       row: 0,
       wrap: false,
@@ -82,9 +101,8 @@ export function createTerminalScreen(initialCols: number, initialRows: number) {
   }
 
   function changed(start: number, end = start + 1, edited = true) {
+    if (!observation) return;
     for (let row = start; row < end; row++) {
-      dirty.add(row);
-      if (!observation) continue;
       const cells = buffer.cells[row]!;
       if (edited) observation.seen.delete(cells);
       if (!observation.seen.has(cells)) observation.pending.add(row);
@@ -98,10 +116,7 @@ export function createTerminalScreen(initialCols: number, initialRows: number) {
   }
 
   function scroll(start: number, count: number, down: boolean) {
-    const lines = Array.from(
-      { length: Math.min(count, height - start) },
-      blankRow,
-    );
+    const lines = Array<Cell[]>(Math.min(count, height - start)).fill(blankRow);
     if (down) {
       buffer.cells.splice(start, 0, ...lines);
       buffer.cells.length = height;
@@ -122,21 +137,21 @@ export function createTerminalScreen(initialCols: number, initialRows: number) {
     const cells = buffer.cells[row]!;
     if (cells[start]?.width === 0) start--;
     if (cells[end]?.width === 0) end++;
-    cells.fill(blank, start, end);
+    if (start === 0 && end === cols) buffer.cells[row] = blankRow;
+    else if (cells !== blankRow) cells.fill(blank, start, end);
     changed(row);
   }
 
   function clearDisplay(mode: number) {
     if (mode === 2) {
-      buffer.cells = Array.from({ length: height }, blankRow);
+      buffer.cells.fill(blankRow);
       changed(0, height);
     } else if (mode === 0 || mode === 1) {
       const { col, row } = buffer;
       clearColumns(row, mode === 0 ? col : 0, mode === 0 ? cols : col + 1);
       const start = mode === 0 ? row + 1 : 0;
       const end = mode === 0 ? height : row;
-      for (let index = start; index < end; index++)
-        buffer.cells[index] = blankRow();
+      buffer.cells.fill(blankRow, start, end);
       changed(start, end);
     }
     // ED 3 clears scrollback, which this screen does not retain.
@@ -175,6 +190,7 @@ export function createTerminalScreen(initialCols: number, initialRows: number) {
   }
 
   function csi(params: string, command: string) {
+    if (embeddedControl.test(params)) trusted = false;
     if ((command === "h" || command === "l") && /^\?[\d;]+$/u.test(params)) {
       modes(params.slice(1), command === "h");
       return;
@@ -183,7 +199,13 @@ export function createTerminalScreen(initialCols: number, initialRows: number) {
       rendition(params);
       return;
     }
-    if (!/^[\d;]*$/u.test(params)) return;
+    if (!/^[\d;]*$/u.test(params)) {
+      // Allow only the private queries and keyboard, cursor-style and modifier
+      // modes Claude Code emits. Anything else may change xterm state.
+      if (!/^(?:[<>=?][\d;]*[cmnqu]|\d* q)$/u.test(params + command))
+        trusted = false;
+      return;
+    }
     const [first = 0, second = 0] = params.split(";").map(Number);
     const count = first || 1;
     const { col, row } = buffer;
@@ -219,6 +241,8 @@ export function createTerminalScreen(initialCols: number, initialRows: number) {
       case "@":
       case "P": {
         const cells = buffer.cells[row]!;
+        buffer.wrap = false;
+        if (cells === blankRow) return;
         const length = Math.min(count, cols - col);
         const blanks = Array<Cell>(length).fill(blank);
         if (command === "@") {
@@ -243,10 +267,28 @@ export function createTerminalScreen(initialCols: number, initialRows: number) {
         return scroll(0, count, false);
       case "T":
         return scroll(0, count, true);
+      case "r":
+        // Claude Code wraps the full-screen margin reset in ESC 7/8, which the
+        // filter drops, so leave the cursor where the restore would put it.
+        if (first <= 1 && (second === 0 || second >= height)) return;
+        trusted = false;
+        return;
+      case "h":
+      case "l":
+        if (params.split(";").some((mode) => Number(mode) === 4))
+          trusted = false; // IRM
+        return;
+      case "c": // Device attributes and status reports only reply.
+      case "n":
+        return;
+      default:
+        // REP, CSI s/u, tab stops and other unmodelled commands.
+        trusted = false;
     }
   }
 
   function print(character: string, flush: () => void) {
+    if (format.test(character)) return;
     if (mark.test(character)) {
       const cells = buffer.cells[buffer.row]!;
       let previous = buffer.col - (buffer.wrap ? 0 : 1);
@@ -270,7 +312,7 @@ export function createTerminalScreen(initialCols: number, initialRows: number) {
     }
     const { col, row } = buffer;
     clearColumns(row, col, col + width);
-    const cells = buffer.cells[row]!;
+    const cells = writableRow(row);
     cells[col] = { text: character, inverse, width };
     if (width === 2) cells[col + 1] = { text: "", inverse, width: 0 };
     const next = col + width;
@@ -288,16 +330,14 @@ export function createTerminalScreen(initialCols: number, initialRows: number) {
     get synchronizing() {
       return synchronizing;
     },
+    get trusted() {
+      return trusted;
+    },
     rows() {
       return buffer.cells.map(rowText);
     },
     cells(row: number): readonly Cell[] {
       return buffer.cells[row] ?? [];
-    },
-    takeDirtyRows() {
-      const rows = [...dirty];
-      dirty.clear();
-      return rows;
     },
     write(text: string, onRowWritten?: (text: string) => void) {
       const current = onRowWritten && {
@@ -337,32 +377,39 @@ export function createTerminalScreen(initialCols: number, initialRows: number) {
       observation = undefined;
     },
     resize(newCols: number, newRows: number) {
-      cols = dimension(newCols, 1000);
-      height = dimension(newRows, 500);
+      const oldCols = cols;
+      const oldBlankRow = blankRow;
+      cols = dimension(newCols, maxCols);
+      height = dimension(newRows, maxRows);
+      clamped = cols !== newCols || height !== newRows;
+      // Resizing back cannot recover output lost at the clamped dimensions.
+      if (clamped) trusted = false;
+      if (cols !== oldCols) blankRow = makeBlankRow();
       for (const target of [main, alternate]) {
         if (!target) continue;
+        // Like xterm, drop rows from the top only as far as needed to keep
+        // the cursor row on the bottom row.
+        const start = target.row >= height ? target.row - height + 1 : 0;
         target.cells = Array.from({ length: height }, (_, row) => {
-          const cells = blankRow();
-          target.cells[row]?.slice(0, cols).forEach((cell, col) => {
-            cells[col] = cell;
-          });
+          const oldCells = target.cells[row + start];
+          if (!oldCells || oldCells === oldBlankRow) return blankRow;
+          if (cols === oldCols) return oldCells;
+          const cells = oldCells.slice(0, cols);
+          while (cells.length < cols) cells.push(blank);
           repairWideCells(cells);
           return cells;
         });
         target.col = Math.min(target.col, cols - 1);
-        target.row = Math.min(target.row, height - 1);
+        target.row -= start;
         target.wrap = false;
       }
-      dirty.clear();
-      changed(0, height);
     },
     reset() {
       buffer = main = emptyBuffer();
       alternate = undefined;
       inverse = synchronizing = false;
       autowrap = true;
-      dirty.clear();
-      changed(0, height);
+      trusted = !clamped;
     },
   };
 }

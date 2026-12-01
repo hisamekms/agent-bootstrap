@@ -84,11 +84,13 @@ export function createConciergeTerminalHub({
         outputBytes: number;
         dialogSeen: boolean;
         overflow: boolean;
+        resized: boolean;
         onAbortPaste(reason: "operator-input"): boolean;
       }
     | undefined;
 
   function inputBox(rows: string[]) {
+    if (!screen.trusted) return;
     const isBorder = (row: string) =>
       row.length * 2 >= screen.cols && /^─+$/u.test(row);
     const bottom = rows.findLastIndex(isBorder);
@@ -197,7 +199,14 @@ export function createConciergeTerminalHub({
         return false;
       const rows = screen.rows();
       const box = inputBox(rows);
-      return Boolean(box && !visibleDialog(rows, box.top));
+      return Boolean(
+        box &&
+        box.bottom - box.top === 2 &&
+        screen.cursor.row === box.top + 1 &&
+        rows[box.top + 1]!.trim() === "❯" &&
+        signalEcho("", rows, box) &&
+        !visibleDialog(rows, box.top),
+      );
     },
     pasteLifecycleSignal(
       signalId: string,
@@ -216,6 +225,7 @@ export function createConciergeTerminalHub({
         outputBytes: 0,
         dialogSeen: false,
         overflow: false,
+        resized: false,
         onAbortPaste,
       };
       attached!.terminal.write(Buffer.from(`${pasteStart}${text}${pasteEnd}`));
@@ -223,6 +233,8 @@ export function createConciergeTerminalHub({
     lifecycleSignalVerification() {
       const paste = signalPaste;
       if (!paste || hub.status !== "ready") return "terminal-unavailable";
+      if (paste.overflow || paste.resized || !screen.trusted)
+        return "echo-unverified";
       const rows = screen.rows();
       const box = inputBox(rows);
       if (
@@ -231,7 +243,6 @@ export function createConciergeTerminalHub({
         hasDialogMarker(paste.output.replace(ansiCsi, " "))
       )
         return "dialog-marker";
-      if (paste.overflow) return "echo-unverified";
       // Enter and erase both require a complete, exact echo with Ink's
       // cursor at its end. A dialog stays disqualifying after it is erased.
       // A cursor parked above the box can be the start of a new redraw.
@@ -306,7 +317,7 @@ export function createConciergeTerminalHub({
         lastOutputAt = now();
       }
       const paste = signalPaste;
-      if (paste && !paste.overflow) {
+      if (paste && !paste.overflow && !paste.resized) {
         paste.outputBytes += chunk.length;
         paste.overflow = paste.outputBytes > outputLimit;
       }
@@ -324,7 +335,7 @@ export function createConciergeTerminalHub({
       else
         screen.write(
           output,
-          paste && !paste.dialogSeen
+          paste && !paste.overflow && !paste.resized && !paste.dialogSeen
             ? (row) => {
                 paste.dialogSeen ||= hasDialogMarker(row);
               }
@@ -414,6 +425,7 @@ export function createConciergeTerminalHub({
     },
     resize(cols: number, rows: number) {
       if (hub.status !== "ready") throw new Error(hub.status);
+      if (signalPaste) signalPaste.resized = true;
       attached!.terminal.resize(cols, rows);
       screen.resize(cols, rows);
     },

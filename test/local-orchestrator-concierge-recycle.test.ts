@@ -31,9 +31,11 @@ function inputBox(text = "", row = 6) {
   // Wrap inside the box with room for the prompt indent and Ink's cursor.
   const lines = text.match(/.{1,116}/gu) ?? [""];
   return (
-    `\x1b[${row};1H${border}\r\n❯\u00a0` +
+    `\x1b[${row};1H${border}\r\n\x1b[2K❯\u00a0` +
     lines.join("\r\n  ") +
-    `\x1b[7m \x1b[27m\r\n${border}\r\n  ⏵⏵ auto mode on`
+    `\x1b[7m \x1b[27m\r\n${border}\r\n  ⏵⏵ auto mode on` +
+    // Ink parks the hidden cursor on the last input row.
+    "\r\x1b[2A\x1b[3G"
   );
 }
 
@@ -240,7 +242,7 @@ test("signals when PTY and actors become idle and recycles after a same-session 
     f.terminal.write(Buffer.from("\r"));
     f.controls.executing = true;
     f.clock.advance(120_000);
-    f.terminal.data(Buffer.from("still writing"));
+    f.terminal.data(Buffer.from("still writing" + redrawBox()));
     f.clock.advance(1000);
     f.controls.executing = false;
     f.clock.advance(29_000 - 1);
@@ -805,12 +807,13 @@ test("a clean guest exit stays clean when its drain crosses the recycle cutoff",
   }
 });
 
-test("clean guest exits neither increase nor reset the failure backoff", async () => {
+test("clean guest exits reset the failure backoff after a long run", async () => {
   const f = fixture("default");
   try {
     for (const [session, cleanRuntime, delay] of [
       [0, 0, 30_000],
-      [2, 10 * minute, 60_000],
+      [2, 0, 60_000],
+      [4, 10 * minute, 30_000],
     ] as const) {
       f.clock.advance(cleanRuntime);
       f.sessions[session]!.exit({ outcome: "ok", exitCode: 0 });

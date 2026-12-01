@@ -3261,7 +3261,7 @@ test("managed terminal keeps clients, replay and input ownership across a recycl
   const inputBox = (text = "") =>
     `\x1b[30;1H${border}\r\n❯\u00a0` +
     (text.match(/.{1,116}/gu) ?? [""]).join("\r\n  ") +
-    `\x1b[7m \x1b[27m\r\n${border}\r\n  ⏵⏵ auto mode on`;
+    `\x1b[7m \x1b[27m\r\n${border}\r\n  ⏵⏵ auto mode on\r\x1b[2A\x1b[3G`;
   const signalId = "f".repeat(32);
   const onAbortPaste = () => false;
   hub.data(Buffer.from(inputBox() + "\x1b[34;1H❯ 1. Confirm"));
@@ -3270,7 +3270,8 @@ test("managed terminal keeps clients, replay and input ownership across a recycl
     () => hub.pasteLifecycleSignal(signalId, onAbortPaste),
     /unavailable/,
   );
-  hub.data(Buffer.from("\x1b[2K"));
+  // Erase the menu row and park the cursor on the prompt row again.
+  hub.data(Buffer.from("\x1b[2K\x1b[31;3H"));
   assert.equal(hub.canPasteLifecycleSignal, true);
   hub.data(Buffer.from("\x1b[2J\x1b[H"));
   hub.data(Buffer.from(" ".repeat(4100)));
@@ -3290,7 +3291,7 @@ test("managed terminal keeps clients, replay and input ownership across a recycl
     /unavailable/,
   );
   hub.write(Buffer.from("\r"));
-  hub.data(Buffer.from("sent"));
+  hub.data(Buffer.from("sent\x1b[2J" + inputBox()));
   assert.throws(
     () => hub.pasteLifecycleSignal(signalId + "\n", onAbortPaste),
     /signal ID/,

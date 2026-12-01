@@ -7997,10 +7997,14 @@ export function createHostPanel(
               (error: Error) => {
                 result.textContent =
                   error.message === "concierge-retry-later"
-                    ? "再試行できる時刻までお待ちください。"
+                    ? exited
+                      ? "再開できる時刻までお待ちください。"
+                      : "再試行できる時刻までお待ちください。"
                     : error.message === "concierge-drain-pending"
                       ? "実行中のタスクが終了するまでお待ちください。"
-                      : "Concierge の再試行を開始できませんでした。";
+                      : exited
+                        ? "Concierge を再開できませんでした。"
+                        : "Concierge の再試行を開始できませんでした。";
                 button.disabled = false;
                 void refresh(true);
               },
