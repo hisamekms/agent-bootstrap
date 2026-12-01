@@ -7124,7 +7124,7 @@ test("the lifetime notice offers a fixed handoff draft and disappears when the s
 });
 
 test("Workplace shows the managed recycle banner and persistent results", async (t) => {
-  const { elements, findAction } = hostDocument(t);
+  const { elements, click, findAction } = hostDocument(t);
   const methods = createPreviewMethods(
     () => {},
     () => {},
@@ -7144,6 +7144,7 @@ test("Workplace shows the managed recycle banner and persistent results", async 
     ) {
       if (method === "activity.get")
         return { ...activity, handoffDue, concierge };
+      if (method === "concierge.restart") throw new Error("restart failed");
       return methods[method](params);
     },
   } as unknown as WorkplaceChannel);
@@ -7178,6 +7179,19 @@ test("Workplace shows the managed recycle banner and persistent results", async 
   await host.refresh();
   assert.match(notice.visibleText, /入れ替えました（新しい会話）/);
   assert.match(notice.visibleText, /submitted/);
+  concierge = {
+    state: "stopped",
+    errorCode: "concierge-exited",
+    automaticSignalEnabled: false,
+  };
+  await host.refresh();
+  assert.match(notice.visibleText, /Concierge を終了しました。再開できます。/);
+  const restart = findAction("concierge-restart", notice);
+  assert.equal(restart?.textContent, "Concierge を再開");
+  assert.equal(restart?.disabled, false);
+  click("concierge-restart", notice);
+  await settle();
+  assert.match(notice.visibleText, /Concierge を再開できませんでした。/u);
   concierge = {
     state: "stopped",
     errorCode: "concierge-cleanup-required",

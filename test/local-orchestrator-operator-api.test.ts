@@ -19,7 +19,10 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { createCredentialScanner } from "../src/local-orchestrator/credential-scan.ts";
-import { createConciergeTerminalHub } from "../src/local-orchestrator/concierge-terminal.ts";
+import {
+  conciergeTerminalSize,
+  createConciergeTerminalHub,
+} from "../src/local-orchestrator/concierge-terminal.ts";
 import type { TerminalExit } from "../src/sandbox-runtime.ts";
 import {
   dispatchPolicy,
@@ -3247,24 +3250,39 @@ test("managed terminal keeps clients, replay and input ownership across a recycl
   const after = Promise.withResolvers<TerminalExit>();
   const received: { method: string; params: { code?: string } | object }[] = [];
   const owner = (event: (typeof received)[number]) => received.push(event);
-  const terminal = { write() {}, resize() {} };
+  const writes: string[] = [];
+  const terminal = {
+    write(input: Uint8Array) {
+      writes.push(Buffer.from(input).toString());
+    },
+    resize() {},
+  };
+  const border = "─".repeat(conciergeTerminalSize.cols);
+  const inputBox = (text = "") =>
+    `\x1b[30;1H${border}\r\n❯\u00a0` +
+    (text.match(/.{1,116}/gu) ?? [""]).join("\r\n  ") +
+    `\x1b[7m \x1b[27m\r\n${border}\r\n  ⏵⏵ auto mode on\r\x1b[2A\x1b[3G`;
   const signalId = "f".repeat(32);
   const onAbortPaste = () => false;
-  hub.data(Buffer.from("❯ 1. Confirm"));
+  hub.data(Buffer.from(inputBox() + "\x1b[34;1H❯ 1. Confirm"));
   hub.start({ terminal, finished: before.promise });
   assert.throws(
     () => hub.pasteLifecycleSignal(signalId, onAbortPaste),
     /unavailable/,
   );
-  hub.data(Buffer.from("\x1b[2J"));
+  // Erase the menu row and park the cursor on the prompt row again.
+  hub.data(Buffer.from("\x1b[2K\x1b[31;3H"));
+  assert.equal(hub.canPasteLifecycleSignal, true);
+  hub.data(Buffer.from("\x1b[2J\x1b[H"));
   hub.data(Buffer.from(" ".repeat(4100)));
   hub.data(Buffer.from(" Do you want to continue?"));
-  hub.data(Buffer.from("\r\n❯ "));
+  // Redraw a valid box above the marker after the long output run.
+  hub.data(Buffer.from(inputBox()));
   assert.throws(
     () => hub.pasteLifecycleSignal(signalId, onAbortPaste),
     /unavailable/,
   );
-  hub.data(Buffer.from("\x1b[2J"));
+  hub.data(Buffer.from("\x1b[2J" + inputBox() + "\x1b[H"));
   hub.attach(owner);
   hub.data(Buffer.from("old output"));
   hub.write(Buffer.from("draft"));
@@ -3273,16 +3291,14 @@ test("managed terminal keeps clients, replay and input ownership across a recycl
     /unavailable/,
   );
   hub.write(Buffer.from("\r"));
-  hub.data(Buffer.from("sent"));
+  hub.data(Buffer.from("sent\x1b[2J" + inputBox()));
   assert.throws(
     () => hub.pasteLifecycleSignal(signalId + "\n", onAbortPaste),
     /signal ID/,
   );
   hub.pasteLifecycleSignal(signalId, onAbortPaste);
-  hub.data(Buffer.from("\r"));
-  hub.data(
-    Buffer.from(`\x1b[2K❯ [agent-bootstrap host lifecycle signal ${signalId}]`),
-  );
+  const paste = writes.at(-1)!.slice("\x1b[200~".length, -"\x1b[201~".length);
+  hub.data(Buffer.from("\x1b[2J" + inputBox(paste)));
   hub.submitLifecycleSignal();
   hub.beginRecycle();
   assert.equal(hub.status, "terminal-restarting");

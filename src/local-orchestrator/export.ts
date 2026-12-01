@@ -51,6 +51,7 @@ const label = (value: unknown, pattern = word) =>
 const known = (value: unknown, names: readonly string[]) =>
   typeof value === "string" && names.includes(value) ? value : null;
 
+// Also includes non-failure session end codes such as recycled.
 const failureCodes = [
   ...CLAUDE_FAILURE_CODES,
   ...INSTRUCTION_LAYER_CODES,
@@ -88,6 +89,7 @@ const failureCodes = [
   "prompt-too-large",
   "queue-full",
   "read-failed",
+  "recycled",
   "revision-limit",
   "review-concern",
   "secret-test-required",
@@ -205,7 +207,7 @@ function eventFields(kind: unknown, data: Row) {
     case "session.ended":
       return {
         mode: known(data.mode, ["default", "acceptEdits", "plan", "auto"]),
-        status: known(data.status, ["succeeded", "failed"]),
+        status: known(data.status, ["succeeded", "failed", "cancelled"]),
         code: failureCode(data.code),
       };
     case "session.audit-export":

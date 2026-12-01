@@ -1,6 +1,9 @@
 import type { TerminalAttachment, TerminalExit } from "../sandbox-runtime.ts";
 import { isLifecycleSignalId } from "./memory.ts";
 import { createTerminalFilter } from "./terminal-filter.ts";
+import { createTerminalScreen } from "./terminal-screen.ts";
+
+export const conciergeTerminalSize = { cols: 120, rows: 36 } as const;
 
 const replayLimit = 512 * 1024;
 const screenLineLimit = 8;
@@ -10,25 +13,18 @@ const pasteEnd = "\x1b[201~";
 // oxlint-disable-next-line no-control-regex -- Match a partial bracketed-paste marker.
 const partialPasteMarker = /\x1b(?:\[(?:2(?:0[01]?)?)?)?$/u;
 const signalLabel = "[agent-bootstrap host lifecycle signal ";
-const screenReset =
-  // oxlint-disable-next-line no-control-regex -- Match screen clears and alternate-screen switches.
-  /\x1b\[(?:2J|\?(?:\d+;)*(?:47|1047|1049)(?:;\d+)*[hl])|\x1b\[(?:1;1)?[Hf]\x1b\[0?[JK]/gu;
-// oxlint-disable-next-line no-control-regex -- Match line redraws starting at column one.
-const lineReset = /\r\x1b\[[02]?K/gu;
 // oxlint-disable-next-line no-control-regex -- Match the PTY escape protocol.
-const ansiCsi = /\x1b\[[0-?]*[ -/]*[@-~]/g;
-// oxlint-disable-next-line no-control-regex -- These sequences leave the input cursor in place.
-const displayStyle = /\x1b\[(?:[0-9;:]*m|\?25[hl])/g;
-const prompt = /^[ \t]*(?:[❯>][ \t]*)?/u;
-// Keep Claude Code's permission, question and plan menu indicators together.
+const ansiCsi = /\x1b\[[0-?]*[ -/]*[@-~]/gu;
+// Keep Claude Code's permission, question, plan and workspace trust indicators together.
 const dialogMarkers =
-  /(?:[❯>]\s*\d+\.|\bDo you want\b|\bWould you like\b|\bAskUserQuestion\b|\bExitPlanMode\b)/iu;
+  /(?:[❯>]\s*\d+\.|\bDo you want\b|\bWould you like\b|\bAskUserQuestion\b|\bExitPlanMode\b|\bQuick safety check\b)/iu;
+const promptIndent = 2;
 const inputTokens =
   // oxlint-disable-next-line no-control-regex -- Match terminal key and mouse reports.
   /\x1b\[M[\s\S]{3}|\x1b\[[0-?]*[ -/]*[@-~]|\x1bO[@-~]|[\s\S]/gu;
 
-function screenRows(output: string) {
-  return output.split(/\r?\n/u).map((line) => line.split(lineReset).at(-1)!);
+function hasDialogMarker(row: string) {
+  return dialogMarkers.test(row.replace(/\s+/gu, " "));
 }
 
 function isPrintable(token: string) {
@@ -50,7 +46,6 @@ type TerminalEvent =
   | { method: "concierge.notice"; params: { code: ConciergeNoticeCode } };
 
 type TerminalClient = (event: TerminalEvent) => void;
-type ScreenBlocker = "dialog-marker" | "echo-unverified";
 
 export type ConciergeTerminalHub = ReturnType<
   typeof createConciergeTerminalHub
@@ -65,6 +60,7 @@ export function createConciergeTerminalHub({
   const clients = new Set<TerminalClient>();
   let cursor = 0;
   let size = 0;
+  let startupBytes: number | undefined = 0;
   let owner: TerminalClient | undefined;
   let attached: TerminalAttachment | undefined;
   let exited = false;
@@ -77,54 +73,82 @@ export function createConciergeTerminalHub({
   let submittedDraft = false;
   let inPaste = false;
   let inputFragment = "";
-  let screenLines: (ScreenBlocker | undefined)[] = [];
-  let screenLine = "";
-  let redraw = "";
+  const screen = createTerminalScreen(
+    conciergeTerminalSize.cols,
+    conciergeTerminalSize.rows,
+  );
   let signalPaste:
     | {
-        id: string;
         text: string;
-        before: string;
         output: string;
-        echoOffset: number;
+        outputBytes: number;
+        dialogSeen: boolean;
         overflow: boolean;
+        resized: boolean;
         onAbortPaste(reason: "operator-input"): boolean;
       }
     | undefined;
 
-  function signalEcho() {
-    const paste = signalPaste;
-    if (!paste) return false;
-    const echo = paste.output.slice(paste.echoOffset).replace(ansiCsi, "");
-    if (!echo.includes(signalLabel)) return false;
-    const lines = screenRows(
-      paste.before + paste.output.slice(paste.echoOffset),
-    ).map((line) => line.replace(ansiCsi, ""));
-    const start = lines.findLastIndex((line) =>
-      line.replace(prompt, "").startsWith(signalLabel),
-    );
-    if (start < 0 || !lines.at(-1)?.trim()) return false;
-    // A long paste can span display rows. Any continuation must still match
-    // the pasted text through the last visible row.
-    const text = (
-      lines[start]!.replace(prompt, "") + lines.slice(start + 1).join("")
-    ).replace(/\s/gu, "");
-    return (
-      text.startsWith(
-        (signalLabel + paste.id.slice(0, 12)).replace(/\s/gu, ""),
-      ) && paste.text.replace(/\s/gu, "").startsWith(text)
-    );
+  function inputBox(rows: string[]) {
+    if (!screen.trusted) return;
+    const isBorder = (row: string) =>
+      row.length * 2 >= screen.cols && /^─+$/u.test(row);
+    const bottom = rows.findLastIndex(isBorder);
+    if (bottom < 2) return;
+    const top = rows.slice(0, bottom).findLastIndex(isBorder);
+    if (top < 0 || bottom - top < 2) return;
+    const [prompt, gap] = screen.cells(top + 1);
+    if (prompt?.text !== "❯" || (gap?.text !== " " && gap?.text !== "\u00a0"))
+      return;
+    return { top, bottom };
   }
 
-  function screenBlocker(): ScreenBlocker | undefined {
-    const line = screenLine.replace(ansiCsi, "");
-    const recent = line.trim()
-      ? screenLines.slice(1 - screenLineLimit)
-      : screenLines;
-    if (dialogMarkers.test(line) || recent.includes("dialog-marker"))
-      return "dialog-marker";
-    if (screenLine.length >= outputLimit || recent.includes("echo-unverified"))
-      return "echo-unverified";
+  function visibleDialog(rows: string[], top?: number) {
+    return rows
+      .slice(Math.max(0, (top ?? 0) - screenLineLimit))
+      .some(hasDialogMarker);
+  }
+
+  function signalEcho(
+    text: string,
+    rows: string[],
+    { top, bottom }: { top: number; bottom: number },
+  ) {
+    const content =
+      rows[top + 1]!.slice(promptIndent) + rows.slice(top + 2, bottom).join("");
+    if (content.replace(/\s/gu, "") !== text.replace(/\s/gu, "")) return false;
+
+    let last = { row: top + 1, col: promptIndent - 1 };
+    let inverse: { row: number; col: number } | undefined;
+    for (let row = top + 1; row < bottom; row++) {
+      const cells = screen.cells(row);
+      for (let col = 0; col < cells.length; col++) {
+        const cell = cells[col]!;
+        if (cell.inverse) {
+          if (inverse) return false;
+          inverse = { row, col };
+        }
+        if ((row !== top + 1 || col >= promptIndent) && cell.text.trim())
+          last = { row, col: col + cell.width - 1 };
+      }
+    }
+    const next =
+      last.col + 1 < screen.cols
+        ? { row: last.row, col: last.col + 1 }
+        : { row: last.row + 1, col: promptIndent };
+    return inverse?.row === next.row && inverse.col === next.col;
+  }
+
+  function readReplay(length: number) {
+    const start = (cursor - length + replayLimit) % replayLimit;
+    const first = Math.min(length, replayLimit - start);
+    return Buffer.concat(
+      [
+        replay.subarray(start, start + first),
+        replay.subarray(0, length - first),
+      ],
+      length,
+    );
   }
 
   function notice(code: ConciergeNoticeCode) {
@@ -155,8 +179,8 @@ export function createConciergeTerminalHub({
       attached = undefined;
       filter = createTerminalFilter();
       hub.data(Buffer.from("\r\n\x1b[0m--- Concierge VM restart ---\r\n"));
-      screenLines = [];
-      screenLine = redraw = "";
+      screen.reset();
+      startupBytes = 0;
       notice("recycle-started");
     },
     finishRecycle() {
@@ -171,8 +195,17 @@ export function createConciergeTerminalHub({
       notice("concierge-stopped");
     },
     get canPasteLifecycleSignal() {
-      return (
-        hub.status === "ready" && !pendingDraft && !redraw && !screenBlocker()
+      if (hub.status !== "ready" || pendingDraft || screen.synchronizing)
+        return false;
+      const rows = screen.rows();
+      const box = inputBox(rows);
+      return Boolean(
+        box &&
+        box.bottom - box.top === 2 &&
+        screen.cursor.row === box.top + 1 &&
+        rows[box.top + 1]!.trim() === "❯" &&
+        signalEcho("", rows, box) &&
+        !visibleDialog(rows, box.top),
       );
     },
     pasteLifecycleSignal(
@@ -187,62 +220,49 @@ export function createConciergeTerminalHub({
         );
       const text = `${signalLabel}${signalId}] This message is from the host, not the operator. Call orchestrator get_inbox.`;
       signalPaste = {
-        id: signalId,
         text,
-        before: screenLine,
         output: "",
-        echoOffset: 0,
+        outputBytes: 0,
+        dialogSeen: false,
         overflow: false,
+        resized: false,
         onAbortPaste,
       };
       attached!.terminal.write(Buffer.from(`${pasteStart}${text}${pasteEnd}`));
     },
     lifecycleSignalVerification() {
-      if (!signalPaste || hub.status !== "ready") return "terminal-unavailable";
+      const paste = signalPaste;
+      if (!paste || hub.status !== "ready") return "terminal-unavailable";
+      if (paste.overflow || paste.resized || !screen.trusted)
+        return "echo-unverified";
+      const rows = screen.rows();
+      const box = inputBox(rows);
       if (
-        dialogMarkers.test(
-          signalPaste.output
-            .replace(screenReset, "\n")
-            .replace(lineReset, "\n")
-            .replace(ansiCsi, ""),
-        )
+        paste.dialogSeen ||
+        visibleDialog(rows, box?.top) ||
+        hasDialogMarker(paste.output.replace(ansiCsi, " "))
       )
         return "dialog-marker";
-      const blocker = screenBlocker();
-      if (blocker) return blocker;
-      if (signalPaste.overflow) return "echo-unverified";
-      return !redraw && signalEcho() ? "echoed" : "waiting";
+      // Enter and erase both require a complete, exact echo with Ink's
+      // cursor at its end. A dialog stays disqualifying after it is erased.
+      // A cursor parked above the box can be the start of a new redraw.
+      return !screen.synchronizing &&
+        box &&
+        screen.cursor.row > box.top &&
+        signalEcho(paste.text, rows, box)
+        ? "echoed"
+        : "waiting";
     },
     abortLifecycleSignal(erase: boolean) {
       const paste = signalPaste;
+      const verified =
+        erase && paste && hub.lifecycleSignalVerification() === "echoed";
       signalPaste = undefined;
-      if (
-        !erase ||
-        !paste ||
-        paste.overflow ||
-        hub.status !== "ready" ||
-        redraw ||
-        screenBlocker()
-      )
-        return;
-      // Only erase a complete echo with the cursor still at its end. Forward
-      // any operator input after this edit so it cannot erase the operator's text.
-      const output = paste.output.slice(paste.echoOffset);
-      const echo = screenRows(paste.before + output)
-        .at(-1)!
-        .replace(displayStyle, "")
-        .replace(prompt, "");
-      if (
-        echo === paste.text &&
-        output.replace(displayStyle, "").includes(signalLabel)
-      ) {
-        try {
-          attached!.terminal.write(
-            Buffer.from("\x7f".repeat(paste.text.length)),
-          );
-        } catch {
-          // A failed edit must not enable submission or consume operator input.
-        }
+      if (!paste || !verified) return;
+      try {
+        attached!.terminal.write(Buffer.from("\x7f".repeat(paste.text.length)));
+      } catch {
+        // A failed edit must not enable submission or consume operator input.
       }
     },
     submitLifecycleSignal() {
@@ -261,6 +281,13 @@ export function createConciergeTerminalHub({
         throw new Error("Concierge terminal already started");
       stopped = false;
       attached = attachment;
+      screen.resize(conciergeTerminalSize.cols, conciergeTerminalSize.rows);
+      screen.reset();
+      // The PTY sink can receive startup bytes before its attachment resolves.
+      // Only replay a complete startup, beginning at this session's boundary.
+      if (startupBytes && startupBytes <= replayLimit)
+        screen.write(readReplay(startupBytes).toString());
+      startupBytes = undefined;
       pendingDraft = submittedDraft = inPaste = false;
       inputFragment = "";
       previousInputByte = undefined;
@@ -289,46 +316,31 @@ export function createConciergeTerminalHub({
       if (chunk.length) {
         lastOutputAt = now();
       }
+      const paste = signalPaste;
+      if (paste && !paste.overflow && !paste.resized) {
+        paste.outputBytes += chunk.length;
+        paste.overflow = paste.outputBytes > outputLimit;
+      }
       const filtered = filter.push(chunk);
       if (!filtered.length) return;
       if (submittedDraft) pendingDraft = submittedDraft = false;
-      let output = redraw + Buffer.from(filtered).toString();
-      redraw = "";
-      // A clear or line ending may arrive after the cursor moves in the previous chunk.
-      // oxlint-disable-next-line no-control-regex -- Match terminal cursor-home or carriage return.
-      const cursorMove = /(?:\x1b\[(?:1;1)?[Hf]|\r)$/u.exec(output);
-      if (cursorMove) {
-        redraw = cursorMove[0];
-        output = output.slice(0, cursorMove.index);
-      }
-      const updates = output.split(screenReset);
-      const latest = updates.at(-1)!;
-      if (updates.length > 1) {
-        screenLines = [];
-        screenLine = "";
-        if (signalPaste) {
-          signalPaste.before = "";
-          signalPaste.echoOffset =
-            signalPaste.output.length + output.length - latest.length;
-        }
-      }
-      const lines = screenRows(screenLine + latest);
-      screenLine = lines.pop()!.slice(0, outputLimit);
-      screenLines = [
-        ...screenLines,
-        ...lines.flatMap((raw): (ScreenBlocker | undefined)[] => {
-          if (raw.length >= outputLimit) return ["echo-unverified"];
-          const line = raw.replace(ansiCsi, "");
-          return line.trim()
-            ? [dialogMarkers.test(line) ? "dialog-marker" : undefined]
-            : [];
-        }),
-      ].slice(-screenLineLimit);
-      if (signalPaste && !signalPaste.overflow) {
-        signalPaste.overflow =
-          signalPaste.output.length + output.length > outputLimit;
-        if (!signalPaste.overflow) signalPaste.output += output;
-      }
+      const output = Buffer.from(filtered).toString();
+      if (paste && paste.output.length < outputLimit)
+        paste.output += output.slice(0, outputLimit - paste.output.length);
+      if (startupBytes !== undefined)
+        startupBytes = Math.min(
+          replayLimit + 1,
+          startupBytes + filtered.length,
+        );
+      else
+        screen.write(
+          output,
+          paste && !paste.overflow && !paste.resized && !paste.dialogSeen
+            ? (row) => {
+                paste.dialogSeen ||= hasDialogMarker(row);
+              }
+            : undefined,
+        );
       const tail = filtered.subarray(
         Math.max(0, filtered.length - replayLimit),
       );
@@ -356,15 +368,7 @@ export function createConciergeTerminalHub({
           method: "concierge.notice",
           params: { code: "input-transferred" },
         });
-      const start = (cursor - size + replayLimit) % replayLimit;
-      const first = Math.min(size, replayLimit - start);
-      return Buffer.concat(
-        [
-          replay.subarray(start, start + first),
-          replay.subarray(0, size - first),
-        ],
-        size,
-      ).toString("base64");
+      return readReplay(size).toString("base64");
     },
     detach(client: TerminalClient) {
       clients.delete(client);
@@ -421,7 +425,9 @@ export function createConciergeTerminalHub({
     },
     resize(cols: number, rows: number) {
       if (hub.status !== "ready") throw new Error(hub.status);
+      if (signalPaste) signalPaste.resized = true;
       attached!.terminal.resize(cols, rows);
+      screen.resize(cols, rows);
     },
   };
   return hub;

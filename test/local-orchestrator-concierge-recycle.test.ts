@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { setImmediate } from "node:timers/promises";
 import { test } from "node:test";
 import {
+  CONCIERGE_RECYCLE_ABORT,
   createConciergeRecycleController,
   type ConciergeSessionOptions,
   type ConciergeSessionResult,
@@ -9,7 +10,10 @@ import {
   type SignalAbortReason,
 } from "../src/local-orchestrator/concierge-recycle.ts";
 import { SandboxRuntimeError } from "../src/sandbox-runtime.ts";
-import { createConciergeTerminalHub } from "../src/local-orchestrator/concierge-terminal.ts";
+import {
+  conciergeTerminalSize,
+  createConciergeTerminalHub,
+} from "../src/local-orchestrator/concierge-terminal.ts";
 
 const minute = 60_000;
 const lifetime = 60 * minute;
@@ -20,6 +24,23 @@ function pastedText(writes: string[]) {
   return writes
     .find((write) => write.startsWith("\x1b[200~"))!
     .slice("\x1b[200~".length, -"\x1b[201~".length);
+}
+
+function inputBox(text = "", row = 6) {
+  const border = "─".repeat(conciergeTerminalSize.cols);
+  // Wrap inside the box with room for the prompt indent and Ink's cursor.
+  const lines = text.match(/.{1,116}/gu) ?? [""];
+  return (
+    `\x1b[${row};1H${border}\r\n\x1b[2K❯\u00a0` +
+    lines.join("\r\n  ") +
+    `\x1b[7m \x1b[27m\r\n${border}\r\n  ⏵⏵ auto mode on` +
+    // Ink parks the hidden cursor on the last input row.
+    "\r\x1b[2A\x1b[3G"
+  );
+}
+
+function redrawBox(text = "") {
+  return "\x1b[2J" + inputBox(text);
 }
 
 function fakeClock() {
@@ -179,6 +200,7 @@ function fixture(
         () => exit(controls.stopResult),
         { once: true },
       );
+      terminal.data(Buffer.from(inputBox()));
       options.onTerminalReady();
       const ending = await result.promise;
       options.onRunnerDrain(
@@ -220,7 +242,7 @@ test("signals when PTY and actors become idle and recycles after a same-session 
     f.terminal.write(Buffer.from("\r"));
     f.controls.executing = true;
     f.clock.advance(120_000);
-    f.terminal.data(Buffer.from("still writing"));
+    f.terminal.data(Buffer.from("still writing" + redrawBox()));
     f.clock.advance(1000);
     f.controls.executing = false;
     f.clock.advance(29_000 - 1);
@@ -237,11 +259,7 @@ test("signals when PTY and actors become idle and recycles after a same-session 
       f.writes.at(-1),
       `\x1b[200~[agent-bootstrap host lifecycle signal ${signalId}] This message is from the host, not the operator. Call orchestrator get_inbox.\x1b[201~`,
     );
-    f.terminal.data(
-      Buffer.from(
-        `\r\n❯ ${pastedText(f.writes).replace(signalId, `${signalId.slice(0, 6)}\x1b[1m\r\n${signalId.slice(6)}`)}`,
-      ),
-    );
+    f.terminal.data(Buffer.from(redrawBox(pastedText(f.writes))));
     f.clock.advance(1000);
     assert.equal(f.writes.at(-1), "\r");
     assert.deepEqual(
@@ -320,21 +338,29 @@ for (const blocker of [
       const { signalId } = f.signals[0]!;
       const paste = pastedText(f.writes);
       if (blocker === "ID without the label")
-        f.terminal.data(Buffer.from(signalId));
+        f.terminal.data(Buffer.from(redrawBox(signalId)));
       else if (blocker === "leftover input")
-        f.terminal.data(Buffer.from(`❯ operator draft${paste}`));
+        f.terminal.data(Buffer.from(redrawBox(`operator draft${paste}`)));
       else if (blocker === "an echo above the current input line")
-        f.terminal.data(Buffer.from(`❯ ${paste}\r\n❯ operator draft`));
+        f.terminal.data(
+          Buffer.from(redrawBox(paste) + inputBox("operator draft", 16)),
+        );
       else if (blocker === "an echo above a blank current line")
-        f.terminal.data(Buffer.from(`❯ ${paste}\r\n`));
-      else if (blocker === "cursor-home after an echo")
-        f.terminal.data(Buffer.from(`❯ ${paste}\x1b[H`));
-      else if (blocker === "oversize echo")
-        f.terminal.data(Buffer.from("x".repeat(4097)));
-      else if (blocker === "menu followed by a full redraw")
-        f.terminal.data(Buffer.from(`❯ 1. Yes\x1b[2J❯ ${paste}`));
+        f.terminal.data(Buffer.from(redrawBox(paste) + inputBox("", 16)));
+      else if (blocker === "cursor-home after an echo") {
+        f.terminal.data(Buffer.from(redrawBox(paste)));
+        assert.equal(f.terminal.lifecycleSignalVerification(), "echoed");
+        f.terminal.data(Buffer.from("\x1b[H"));
+      } else if (blocker === "oversize echo") {
+        f.terminal.data(Buffer.from("x".repeat(4097) + redrawBox(paste)));
+        assert.equal(
+          f.terminal.lifecycleSignalVerification(),
+          "echo-unverified",
+        );
+      } else if (blocker === "menu followed by a full redraw")
+        f.terminal.data(Buffer.from("\x1b[16;1H❯ 1. Yes" + redrawBox(paste)));
       else if (blocker !== "no echo")
-        f.terminal.data(Buffer.from(`❯ ${paste}`));
+        f.terminal.data(Buffer.from(redrawBox(paste)));
       if (blocker === "menu")
         f.terminal.data(Buffer.from("\r\n\x1b[1m❯ 1. Yes"));
       if (blocker === "failed submit journal") f.controls.failSubmit = true;
@@ -372,16 +398,12 @@ for (const blocker of [
         `aborted:${reason}`,
       );
       const edit = "\x7f".repeat(paste.length);
-      if (
-        blocker === "Workplace handoff" ||
-        blocker === "menu followed by a full redraw" ||
-        failedAudit
-      )
+      if (blocker === "Workplace handoff" || failedAudit)
         assert.deepEqual(f.writes.slice(1), [edit]);
       else assert.equal(f.writes.length, 1);
       if (!failedAudit) {
         f.controls.signalAllowed = true;
-        f.terminal.data(Buffer.from("\x1b[2J❯ "));
+        f.terminal.data(Buffer.from(redrawBox()));
         f.clock.advance(fallback - f.clock.now() - 1);
         assert.equal(f.sessions[0]!.options.signal.aborted, false);
         assert.equal(f.signals.length, 2);
@@ -407,7 +429,7 @@ for (const failAbort of [false, true]) {
     try {
       f.clock.advance(windowStart);
       const paste = pastedText(f.writes);
-      f.terminal.data(Buffer.from(`❯ ${paste}`));
+      f.terminal.data(Buffer.from(redrawBox(paste)));
       f.controls.failAbort = failAbort;
       f.terminal.write(Buffer.from("typing"));
       assert.deepEqual(f.abortAttempts, [1]);
@@ -445,22 +467,23 @@ for (const redraw of [
   ["\x1b[H", "\x1b[J"],
   ["\x1b[?1049h"],
   ["\x1b[?1049l"],
-  [Array.from({ length: 8 }, (_, i) => `status ${i}\r\n`).join("")],
+  ["\x1b[36;1H" + "status\r\n".repeat(36)],
 ]) {
   test(`waits to paste until the current screen clears its dialog (${JSON.stringify(redraw)})`, async () => {
     const f = fixture();
     try {
-      f.terminal.data(
-        Buffer.from("archived output\r\n\x1b[1m❯ 1. Confirm\x1b[0m\r\n\r\n"),
-      );
+      if (redraw[0] === "\x1b[?1049l")
+        f.terminal.data(Buffer.from("\x1b[?1049h" + inputBox()));
+      f.terminal.data(Buffer.from("\x1b[2;1H\x1b[1m❯ 1. Confirm\x1b[0m"));
+      assert.equal(f.terminal.canPasteLifecycleSignal, false);
       f.clock.advance(windowStart);
       assert.deepEqual(f.writes, []);
       assert.equal(f.signals.length, 0);
       for (const chunk of redraw) f.terminal.data(Buffer.from(chunk));
-      f.terminal.data(Buffer.from("❯ "));
+      f.terminal.data(Buffer.from(inputBox()));
       f.clock.advance(30_000);
       assert.equal(f.signals[0]?.phase, "paste");
-      f.terminal.data(Buffer.from(pastedText(f.writes)));
+      f.terminal.data(Buffer.from(redrawBox(pastedText(f.writes))));
       f.clock.advance(1000);
       assert.equal(f.writes.at(-1), "\r");
     } finally {
@@ -475,7 +498,9 @@ test("a marker emitted after the paste blocks Enter even if it scrolls above the
     f.clock.advance(windowStart);
     f.terminal.data(
       Buffer.from(
-        `Do you want to continue?\r\n${"status\r\n".repeat(9)}❯ ${pastedText(f.writes)}`,
+        "\x1b[36;1HDo you want to continue?\r\n" +
+          "status\r\n".repeat(36) +
+          redrawBox(pastedText(f.writes)),
       ),
     );
     f.clock.advance(1000);
@@ -513,7 +538,7 @@ test("host work allows signaling but delays stopping until the runner is idle", 
   try {
     f.controls.hostExecuting = true;
     f.clock.advance(windowStart);
-    f.terminal.data(Buffer.from(pastedText(f.writes)));
+    f.terminal.data(Buffer.from(redrawBox(pastedText(f.writes))));
     f.clock.advance(1000);
     f.versions.set(f.sessions[0]!.id, 1);
     f.clock.advance(31_000);
@@ -554,6 +579,11 @@ for (const phase of ["begin", "start", "end"] as const) {
       await setImmediate();
       assert.deepEqual(f.writes, []);
       assert.equal(f.launches(), phase === "end" ? 2 : 1);
+      if (phase === "begin")
+        assert.notEqual(
+          f.sessions[0]?.options.signal.reason,
+          CONCIERGE_RECYCLE_ABORT,
+        );
       assert.equal(f.controller.status().state, "stopped");
       assert.equal(
         f.controller.status().errorCode,
@@ -609,8 +639,12 @@ test("short backend expiry needs manual restart and repeated failures back off",
   }
 });
 
-test("long backend expiry is a safety net and a clean guest exit ends Workplace", async () => {
+test("long backend expiry is a safety net and a clean guest exit stops only Concierge", async () => {
   const f = fixture();
+  let settled = false;
+  void f.running.then(() => {
+    settled = true;
+  });
   try {
     f.clock.advance(10 * minute);
     f.sessions[0]!.exit({
@@ -621,8 +655,21 @@ test("long backend expiry is a safety net and a clean guest exit ends Workplace"
     await setImmediate();
     assert.equal(f.audit[0]?.reason, "backend-expired");
     assert.equal(f.launches(), 2);
+    const lastRecycle = f.controller.status().lastRecycle;
     f.sessions[1]!.exit({ outcome: "ok", exitCode: 0 });
-    assert.deepEqual(await f.running, { outcome: "ok", exitCode: 0 });
+    await setImmediate();
+    assert.equal(settled, false);
+    assert.equal(f.controller.status().state, "stopped");
+    assert.equal(f.controller.status().errorCode, "concierge-exited");
+    assert.equal(f.controller.status().nextRetryAt, undefined);
+    assert.deepEqual(f.controller.status().lastRecycle, lastRecycle);
+    assert.equal(f.controller.restart(), undefined);
+    await setImmediate();
+    assert.equal(f.sessions[2]?.options.resume, true);
+    assert.equal(f.controller.status().state, "running");
+    assert.equal(settled, false);
+    f.workplace.abort();
+    assert.deepEqual(await f.running, { outcome: "cancelled", exitCode: null });
   } finally {
     await f.stop();
   }
@@ -732,13 +779,61 @@ test("a clean guest exit stays clean when its drain crosses the recycle cutoff",
   const f = fixture("default");
   const cleanup = Promise.withResolvers<void>();
   f.controls.cleanup = cleanup.promise;
-  f.clock.advance(fallback - 1000);
-  f.sessions[0]!.exit({ outcome: "ok", exitCode: 0 });
-  f.clock.advance(2000);
-  cleanup.resolve();
-  assert.deepEqual(await f.running, { outcome: "ok", exitCode: 0 });
-  assert.equal(f.launches(), 1);
-  assert.equal(f.audit.length, 0);
+  let settled = false;
+  void f.running.then(() => {
+    settled = true;
+  });
+  try {
+    f.clock.advance(fallback - 1000);
+    f.sessions[0]!.exit({ outcome: "ok", exitCode: 0 });
+    f.clock.advance(2000);
+    cleanup.resolve();
+    await setImmediate();
+    assert.equal(settled, false);
+    assert.equal(f.launches(), 1);
+    assert.equal(f.audit.length, 0);
+    assert.equal(f.controller.status().state, "stopped");
+    assert.equal(f.controller.status().errorCode, "concierge-exited");
+    assert.equal(f.controller.status().nextRetryAt, undefined);
+    assert.equal(f.controller.restart(), undefined);
+    await setImmediate();
+    assert.equal(f.sessions[1]?.options.resume, true);
+    assert.equal(settled, false);
+    f.workplace.abort();
+    assert.deepEqual(await f.running, { outcome: "cancelled", exitCode: null });
+  } finally {
+    cleanup.resolve();
+    await f.stop();
+  }
+});
+
+test("clean guest exits reset the failure backoff after a long run", async () => {
+  const f = fixture("default");
+  try {
+    for (const [session, cleanRuntime, delay] of [
+      [0, 0, 30_000],
+      [2, 0, 60_000],
+      [4, 10 * minute, 30_000],
+    ] as const) {
+      f.clock.advance(cleanRuntime);
+      f.sessions[session]!.exit({ outcome: "ok", exitCode: 0 });
+      await setImmediate();
+      assert.equal(f.controller.status().nextRetryAt, undefined);
+      assert.equal(f.controller.restart(), undefined);
+      await setImmediate();
+      f.sessions[session + 1]!.exit({ outcome: "failed", exitCode: 1 });
+      await setImmediate();
+      assert.equal(
+        f.controller.status().nextRetryAt,
+        new Date(f.clock.now() + delay).toISOString(),
+      );
+      f.clock.advance(delay);
+      assert.equal(f.controller.restart(), undefined);
+      await setImmediate();
+    }
+  } finally {
+    await f.stop();
+  }
 });
 
 test("recycle waits for old runner settlement beyond the Workplace stop timeout", async () => {
@@ -791,6 +886,7 @@ test("planned recycle continues when a pending attach throws on cancellation", a
   try {
     f.controls.attachPending = false;
     f.clock.advance(fallback);
+    assert.equal(f.sessions[0]?.options.signal.reason, CONCIERGE_RECYCLE_ABORT);
     await setImmediate();
     assert.equal(f.launches(), 2);
     assert.equal(f.controller.status().state, "running");
@@ -862,7 +958,7 @@ test("a verified signal with no handoff waits three minutes, then stops when idl
   const f = fixture("auto", false, false, 120 * minute);
   try {
     f.clock.advance(108 * minute);
-    f.terminal.data(Buffer.from(pastedText(f.writes)));
+    f.terminal.data(Buffer.from(redrawBox(pastedText(f.writes))));
     f.clock.advance(1000);
     f.clock.advance(3 * minute - 1);
     assert.equal(f.sessions[0]!.options.signal.aborted, false);

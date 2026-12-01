@@ -8730,7 +8730,7 @@ ${result.tail}`,
     sessionId: string,
     result?: {
       mode: string;
-      status: "succeeded" | "failed";
+      status: "succeeded" | "failed" | "cancelled";
       exitCode: number | null;
       code?: string;
     },

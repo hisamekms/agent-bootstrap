@@ -12,6 +12,8 @@ const retryMaxMs = 15 * minute;
 const echoWaitMs = 5000;
 const quietMs = 30_000;
 
+export const CONCIERGE_RECYCLE_ABORT = Symbol("Concierge recycle");
+
 export type RecycleReason = "lifetime" | "backend-expired" | "manual-retry";
 
 export type SignalAbortReason =
@@ -228,7 +230,9 @@ export function createConciergeRecycleController({
             }
             if (!planned.attempt) terminal.stopSession();
             due = undefined;
-            sessionAbort.abort();
+            sessionAbort.abort(
+              planned.attempt ? CONCIERGE_RECYCLE_ABORT : undefined,
+            );
           }
 
           function recordAbort(reason: SignalAbortReason): boolean {
@@ -485,7 +489,6 @@ export function createConciergeRecycleController({
           const ranLongEnough =
             readyAt !== undefined &&
             (endedAt ?? now()) - readyAt >= earlyStopMs;
-          if (ranLongEnough) retryDelay = retryMinMs;
           attempt = planned.attempt;
           errorCode = planned.errorCode ?? errorCode;
           if (
@@ -496,13 +499,13 @@ export function createConciergeRecycleController({
             result?.code === "concierge-drain-pending"
           )
             errorCode = result.code;
+          const nonzeroExit = result?.exitCode != null && result.exitCode !== 0;
           if (
             !sessionSignal.aborted &&
             resume &&
             readyAt !== undefined &&
             !ranLongEnough &&
-            result?.exitCode != null &&
-            result.exitCode !== 0
+            nonzeroExit
           ) {
             retryFresh = true;
             errorCode ??= "concierge-resume-failed";
@@ -535,13 +538,13 @@ export function createConciergeRecycleController({
             return errorCode
               ? { outcome: "failed", exitCode: null, code: errorCode }
               : { outcome: "cancelled", exitCode: null };
-          if (
+          const cleanExit =
             !errorCode &&
+            result?.code === undefined &&
             result?.outcome === "ok" &&
             result.exitCode === 0 &&
-            !sessionSignal.aborted
-          )
-            return result;
+            !sessionSignal.aborted;
+          if (ranLongEnough) retryDelay = retryMinMs;
           if (attempt) continue;
           if (
             !errorCode &&
@@ -562,17 +565,29 @@ export function createConciergeRecycleController({
             requested.attempt = next;
             restart.resolve();
           };
-          failed(
-            errorCode ??
-              result?.code ??
-              (readyAt === undefined
-                ? "concierge-start-failed"
-                : "concierge-exited"),
-            !!(currentAttempt && !attemptFinished) ||
-              sessionSignal.aborted ||
-              planned.attempt !== undefined ||
-              (errorCode !== undefined && result?.code === "lifetime-expired"),
-          );
+          if (cleanExit) {
+            retryAt = 0;
+            const { nextRetryAt: _retry, ...prior } = status;
+            status = {
+              ...prior,
+              state: "stopped",
+              errorCode: "concierge-exited",
+            };
+            terminal.stopSession();
+          } else {
+            failed(
+              errorCode ??
+                result?.code ??
+                (readyAt === undefined
+                  ? "concierge-start-failed"
+                  : "concierge-session-failed"),
+              !!(currentAttempt && !attemptFinished) ||
+                sessionSignal.aborted ||
+                planned.attempt !== undefined ||
+                (errorCode !== undefined &&
+                  result?.code === "lifetime-expired"),
+            );
+          }
           await Promise.race([stopped.promise, restart.promise]);
           retry = undefined;
           attempt = requested.attempt;
