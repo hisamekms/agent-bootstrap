@@ -330,6 +330,56 @@ removed directory inside a running VM within about one second. During the
 swap a guest lookup of `current` briefly failed with `ENOENT`. See
 [milestones](../milestones.md#concierge-live-mount-real-vm-probe).
 
+## Addendum (2026-12-01): instruction layers in the system prompt
+
+Deliver layers 1–4 through Claude Code's appended system prompt or Codex's
+developer instructions so the harness gives the host's instruction framing
+priority over Task input. Repository layers remain untrusted, fenced Git
+content to follow only within the upper layers. Layer 5 stays in the user
+message because Task fields, review notes and operator input apply to the
+current work within those rules.
+
+Claude reads the host's read-only text file. Codex receives a separate
+read-only file with the host-encoded TOML literal for its
+`-c developer_instructions=<literal>` override. The host bounds that argument
+with its prefix and terminating NUL.
+
+Layer 2 holds human project policy in the target's `state.db`. The human
+operator socket screens text and checks the expected version before
+appending a new version. It checks the assembled and Codex argument limits
+for every role at the active Concierge snapshot or local `main`. An
+unreadable base, or repository layers that already fail without layer 2,
+allows a save with a warning, so the operator can always shrink or clear it. An active host check blocks
+the write. The edit and metadata-only audit commit together, and a failed
+audit rolls back the edit. An empty version clears the layer. Workplace
+keeps a stale draft until the operator reloads or rebases it onto the
+latest version. Screened stored text is
+withheld while its version remains editable.
+The Concierge MCP API has no settings mutation. Layer 2 ranks above the
+repository files that actors can propose edits to, and below product
+invariants and host-authored role rules. Host enforcement is independent
+of the text. Each run uses the latest settings at assembly time. The Goal
+base pins only the repository files. Run evidence includes the settings
+version alongside the layer digests.
+
+The Concierge system prompt includes the startup layers, commit and digest.
+These remain authoritative on `--continue` until the latest `get_inbox`
+from the current process indicates a different digest. Prior-process
+replacements are void. Inbox results carry layer metadata and preserve
+items if assembly fails. The host uses the last resolved base during refresh.
+The read-only `get_instruction_layers` returns matching text for digest
+changes and recovery after compaction. Credential screening and durable
+audit precede each text delivery. Invalid repository layers prevent a
+commit from becoming the live base. The Concierge sets
+`MAX_MCP_OUTPUT_TOKENS=100000`. `get_instruction_layers` refuses a result
+over 100,000 bytes, so the CLI never truncates audited layer text. Inbox
+items travel in a separate result.
+
+Private `local.json` controls host commands, secrets, network, mounts,
+environment, verification and publish destinations through terminal-only
+configuration. Workplace can edit judgement policy in `state.db`,
+including delegation and project instructions, within those host limits.
+
 ## Consequences
 
 - The host owns scheduling, scope checks and lifecycle state for local work.

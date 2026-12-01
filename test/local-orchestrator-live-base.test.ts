@@ -113,6 +113,14 @@ async function fixture(
           extract: (dir, commit, goalRepository) =>
             extractConciergeTree(repo, root, dir, commit, goalRepository),
           context: conciergeContext,
+          readLayers: (commit) =>
+            readTargetInstructionLayers(
+              root,
+              repo,
+              commit,
+              "Concierge",
+              "planning",
+            ),
           ...overrides,
         });
         bases.push(base);
@@ -126,6 +134,65 @@ async function fixture(
     await rm(root, { recursive: true, force: true });
   }
 }
+
+test("invalid Concierge layers prevent a live base move and back off", async () => {
+  await fixture(
+    async ({
+      root,
+      repo,
+      store,
+      sessionId,
+      mountLink,
+      events,
+      setTime,
+      start,
+    }) => {
+      const first = await advance(repo, "good base");
+      let reads = 0;
+      const base = await start({
+        readLayers(commit) {
+          reads++;
+          return readTargetInstructionLayers(
+            root,
+            repo,
+            commit,
+            "Concierge",
+            "planning",
+          );
+        },
+      });
+      const original = await base.currentLayers();
+      assert.equal(original.base, first);
+      await symlink("/outside/README.md", join(repo, "AGENTS.md"));
+      await advance(repo, "invalid layer");
+      await base.refresh();
+      assert.equal(await mountLink(), `.commits/${first}`);
+      assert.deepEqual(await base.currentLayers(), original);
+      assert.equal(store.sessionSnapshotCommit(sessionId), first);
+      assert.deepEqual(events("session.base-refresh-failed"), [
+        {
+          source: "local-main",
+          code: "instruction-layer-invalid",
+        },
+      ]);
+      await base.refresh();
+      assert.equal(reads, 2);
+      setTime(LIVE_BASE_RETRY_MS);
+      await base.refresh();
+      assert.equal(reads, 3);
+
+      await rm(join(repo, "AGENTS.md"));
+      await writeFile(join(repo, "AGENTS.md"), "Updated project rules");
+      const next = await advance(repo, "valid layer");
+      await base.refresh();
+      const current = await base.currentLayers();
+      assert.equal(current.base, next);
+      assert.notEqual(current.digest, original.digest);
+      assert.match(current.text, /Updated project rules/);
+      assert.equal(await mountLink(), `.commits/${next}`);
+    },
+  );
+});
 
 test("live local base refreshes once per check and stops its poll", async () => {
   await fixture(
@@ -404,6 +471,38 @@ test("snapshot preflight rejects oversized blob totals and entry counts", async 
   });
 });
 
+test("instruction layer reads use the last resolved base during a slow refresh", async () => {
+  await fixture(async ({ repo, start, store, setTime }) => {
+    const first = await advance(repo, "first");
+    let baseReads = 0;
+    let pending: Promise<string> | undefined;
+    const base = await start({
+      readLocal() {
+        baseReads++;
+        return pending ?? Promise.resolve(first);
+      },
+    });
+    const original = base.resolvedLayers();
+    const second = await advance(repo, "second");
+    const refresh = Promise.withResolvers<string>();
+    pending = refresh.promise;
+    setTime(LIVE_BASE_ON_DEMAND_MS + 1);
+    try {
+      assert.equal(base.resolvedLayers(), original);
+      assert.equal(baseReads, 1);
+      assert.equal(base.resolvedLayers({ refresh: true }), original);
+      assert.equal(baseReads, 2);
+      store.setProjectInstructions("Current operator policy", "operator-ui", 0);
+      const updated = base.resolvedLayers();
+      assert.equal(updated.base, first);
+      assert.match(updated.text, /Current operator policy/);
+    } finally {
+      refresh.resolve(second);
+    }
+    assert.equal((await base.currentLayers()).base, second);
+  });
+});
+
 test("a blocked rollback withholds the base until the previous link can be restored", async () => {
   await fixture(async ({ repo, store, mount, mountLink, start }) => {
     const first = await advance(repo, "first");
@@ -417,6 +516,7 @@ test("a blocked rollback withholds the base until the previous link can be resto
     };
     await base.refresh();
     await assert.rejects(base.current(), /Concierge base unavailable/);
+    assert.throws(() => base.resolvedLayers(), /Concierge base unavailable/);
     assert.equal(store.activeConciergeSnapshotCommit(), first);
     await rm(current, { recursive: true });
     fixtureGit(repo, "update-ref", "refs/heads/main", first);
@@ -488,6 +588,9 @@ test("remote base fetch is audited before transfer and remote-only commits work 
         },
       });
       assert.equal(await mountLink(), `.commits/${remoteHead}`);
+      const conciergeLayers = await base.currentLayers();
+      assert.equal(conciergeLayers.base, remoteHead);
+      assert.match(conciergeLayers.text, /Remote target instructions/);
       assert.deepEqual(events("session.snapshot"), [
         {
           snapshotCommit: remoteHead,

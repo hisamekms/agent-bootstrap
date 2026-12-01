@@ -2,6 +2,11 @@ import { randomUUID } from "node:crypto";
 import { renameSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import { mkdir, mkdtemp, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
+import {
+  InstructionLayerError,
+  readProjectInstructionLayer,
+  type readInstructionLayers,
+} from "../instruction-layers.ts";
 import { GitIntegrationError } from "../git-integration.ts";
 import {
   publishDefaults,
@@ -25,6 +30,9 @@ export const LIVE_BASE_GRACE_MS = 15 * 60_000;
 export const LIVE_BASE_RETRY_MS = 10 * 60_000;
 
 type PlannerContext = Awaited<ReturnType<typeof conciergeContext>>;
+type AssembleLayers = Awaited<
+  ReturnType<typeof readInstructionLayers>
+>["reassemble"];
 type BaseProvider = Pick<
   PublishProvider,
   "repository" | "remoteHead" | "ensureReviewBase"
@@ -36,6 +44,7 @@ export interface LiveBaseOptions {
   readonly mountDir: string;
   readonly store: Pick<
     OrchestratorStore,
+    | "getProjectInstructions"
     | "hostCheckJob"
     | "pendingGoalSnapshotCommits"
     | "recordSessionBaseEvent"
@@ -49,6 +58,9 @@ export interface LiveBaseOptions {
     commit: string,
     goalRepository: boolean,
   ) => Promise<ConciergeSnapshot>;
+  readonly readLayers: (
+    commit: string,
+  ) => ReturnType<typeof readInstructionLayers>;
   readonly context: (snapshot: ConciergeSnapshot) => Promise<PlannerContext>;
   readonly clock?: () => number;
   readonly poll?: (tick: () => void, ms: number) => () => void;
@@ -64,11 +76,16 @@ export class LiveBase {
     Extract<SessionSnapshotSource, { source: "remote" }> | undefined;
   readonly #trees = new Map<
     string,
-    { context: PlannerContext; retiredAt: number }
+    {
+      context: PlannerContext;
+      assembleLayers: AssembleLayers;
+      retiredAt: number;
+    }
   >();
   readonly #discarded = new Set<string>();
   readonly #retryAt = new Map<string, number>();
   #commit: string | undefined;
+  #layers: ReturnType<AssembleLayers> | undefined;
   #source: SessionSnapshotSource["source"] | undefined;
   #rollback: { current: string; link: string | undefined } | undefined;
   #checkedAt = -Infinity;
@@ -128,6 +145,30 @@ export class LiveBase {
     if (!this.#commit || this.#rollback)
       throw new Error("Concierge base unavailable");
     return this.#commit;
+  }
+
+  async currentLayers() {
+    await this.current();
+    return this.resolvedLayers();
+  }
+
+  // MCP reads use the last published snapshot while a base refresh runs.
+  resolvedLayers({ refresh = false } = {}) {
+    if (refresh && this.#clock() - this.#checkedAt > LIVE_BASE_ON_DEMAND_MS)
+      void this.refresh().catch(() => {});
+    const commit = this.#commit;
+    if (!commit || this.#rollback || this.#stopped)
+      throw new Error("Concierge base unavailable");
+    const project = readProjectInstructionLayer(() =>
+      this.#options.store.getProjectInstructions(),
+    );
+    if (
+      this.#layers &&
+      this.#layers.base === commit &&
+      this.#layers.layers[1]?.version === project?.version
+    )
+      return this.#layers;
+    return (this.#layers = this.#trees.get(commit)!.assembleLayers(project));
   }
 
   context(commit: string | null): PlannerContext | undefined {
@@ -226,6 +267,7 @@ export class LiveBase {
           error.code === "snapshot-too-large"
         )
           code = error.code;
+        if (error instanceof InstructionLayerError) code = error.code;
         throw error;
       }
       if (this.#stopped || (source.source === "remote" && store.hostCheckJob()))
@@ -277,12 +319,19 @@ export class LiveBase {
       } catch {
         // A failed audit write must not break the last good base.
       }
-      if (!this.#commit && source.source === "local-main") throw error;
+      if (
+        !this.#commit &&
+        (source.source === "local-main" ||
+          error instanceof InstructionLayerError)
+      )
+        throw error;
     }
   }
 
   async #materialize(commit: string, goalRepository: boolean): Promise<void> {
     if (this.#trees.has(commit)) return;
+    const { reassemble: assembleLayers } =
+      await this.#options.readLayers(commit);
     const temp = await mkdtemp(join(this.#commits, ".tmp-"));
     try {
       const snapshot = await this.#options.extract(
@@ -294,7 +343,11 @@ export class LiveBase {
         throw new Error("Concierge snapshot mismatch");
       const context = await this.#options.context(snapshot);
       await rename(temp, join(this.#commits, commit));
-      this.#trees.set(commit, { context, retiredAt: this.#clock() });
+      this.#trees.set(commit, {
+        context,
+        assembleLayers,
+        retiredAt: this.#clock(),
+      });
     } catch (error) {
       await rm(temp, { recursive: true, force: true }).catch(() => {});
       throw error;

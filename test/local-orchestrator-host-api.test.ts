@@ -11,16 +11,23 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { createConnection, type Socket } from "node:net";
+import { createConnection } from "node:net";
+import { Duplex, PassThrough } from "node:stream";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   HostApiServer,
+  serveHostApiConnection,
   type ExecutionRequester,
   type HostApiOptions,
 } from "../src/local-orchestrator/host-api.ts";
+import {
+  assembleInstructionLayers,
+  InstructionLayerError,
+  PRODUCT_INVARIANTS,
+} from "../src/instruction-layers.ts";
 import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
 import { builtInCredentialScanner } from "../src/local-orchestrator/credential-scan.ts";
 import { declarationFailureNote } from "../src/environments/declarations.ts";
@@ -63,7 +70,8 @@ function hostFixture(t: TestContext, verificationProfile?: "bun-glibc") {
   const { root: folder, store } = state;
   let server: Promise<HostApiServer> | undefined;
   let cleaningUp = false;
-  const sockets: Socket[] = [];
+  const sockets: Duplex[] = [];
+  let serving: Promise<void> | undefined;
   const plannerCalls: Parameters<ExecutionRequester["requestPlanner"]>[0][] =
     [];
   t.after(async () => {
@@ -71,6 +79,7 @@ function hostFixture(t: TestContext, verificationProfile?: "bun-glibc") {
     try {
       for (const socket of sockets) socket.destroy();
       await close();
+      await serving;
     } finally {
       state[Symbol.dispose]();
     }
@@ -100,12 +109,17 @@ function hostFixture(t: TestContext, verificationProfile?: "bun-glibc") {
   async function connect() {
     assert.ok(!cleaningUp, "Host fixture is closing");
     const socket = createConnection(options.socketPath);
+    const client = clientFor(socket);
+    await once(socket, "connect");
+    return client;
+  }
+
+  function clientFor(socket: Duplex) {
     sockets.push(socket);
     const closed = new Promise<void>((resolve) =>
       socket.once("close", () => resolve()),
     );
     const lines = createInterface({ input: socket })[Symbol.asyncIterator]();
-    await once(socket, "connect");
     let id = 0;
     return {
       socket,
@@ -143,6 +157,22 @@ function hostFixture(t: TestContext, verificationProfile?: "bun-glibc") {
     return connect();
   }
 
+  function connectInMemory(overrides: Partial<HostApiOptions>) {
+    const requests = new PassThrough();
+    const responses = new PassThrough();
+    const client = Duplex.from({ readable: responses, writable: requests });
+    const socket = Duplex.from({ readable: requests, writable: responses });
+    const stop = new AbortController();
+    sockets.push(socket);
+    serving = serveHostApiConnection(
+      { socket, stop },
+      { ...options, ...overrides },
+    ).catch((error: unknown) => {
+      if (!cleaningUp) throw error;
+    });
+    return clientFor(client);
+  }
+
   async function close() {
     const active = await server?.catch(() => undefined);
     await active?.close();
@@ -161,6 +191,7 @@ function hostFixture(t: TestContext, verificationProfile?: "bun-glibc") {
     options,
     plannerCalls,
     connect,
+    connectInMemory,
     listen,
     apiCalls,
     close,
@@ -244,6 +275,7 @@ test("negotiates MCP versions, lists scoped tools and pipelines notifications", 
     [
       "status",
       "get_inbox",
+      "get_instruction_layers",
       "list_proposals",
       "get_proposal",
       "list_goals",
@@ -1240,7 +1272,7 @@ test("an outcome audit failure reports an error and leaves the committed draft",
 });
 
 test("get_inbox returns only host summaries and audits the call", async (t) => {
-  const { store, options, listen, apiCalls } = hostFixture(t);
+  const { store, options, connectInMemory, apiCalls } = hostFixture(t);
   const { id, digest } = store.proposeGoal(goalContent, { kind: "operator" });
   const decision = store.decide(id, {
     digest,
@@ -1262,7 +1294,15 @@ test("get_inbox returns only host summaries and audits the call", async (t) => {
   );
   const seen = store.proposeGoal(goalContent, { kind: "operator" });
   store.markInboxSeen([`goal-registration:${seen.id}`]);
-  const client = await listen({
+  const client = connectInMemory({
+    inboxLayers: {
+      current() {
+        throw new InstructionLayerError(
+          "instruction-layer-too-large",
+          "AGENTS.md",
+        );
+      },
+    },
     inbox: {
       target: "/private/host/path",
       secretTests: () => [
@@ -1272,11 +1312,16 @@ test("get_inbox returns only host summaries and audits the call", async (t) => {
   });
   const { data, isError } = await client.call("get_inbox");
   assert.equal(isError, false);
+  const { items, instructionLayers } = data;
+  assert.deepEqual(instructionLayers, {
+    error: "instruction-layer-too-large",
+    next: "Fix AGENTS.md on the target's main through human review, then retry.",
+  });
   assert.deepEqual(
-    new Set(data.map(({ kind }: { kind: string }) => kind)),
+    new Set(items.map(({ kind }: { kind: string }) => kind)),
     new Set(["secret-test-required", "task-failed", "goal-registration"]),
   );
-  for (const item of data)
+  for (const item of items)
     assert.deepEqual(Object.keys(item).sort(), [
       "id",
       "kind",
@@ -1286,14 +1331,14 @@ test("get_inbox returns only host summaries and audits the call", async (t) => {
       "weight",
     ]);
   assert.partialDeepStrictEqual(
-    data.find(({ kind }: { kind: string }) => kind === "task-failed"),
+    items.find(({ kind }: { kind: string }) => kind === "task-failed"),
     {
       title: `Task ${taskId.slice(0, 8)} failed`,
       subject: { goalId, taskId, ref: "G1-1", goalRef: "G1", taskRef: "G1-1" },
     },
   );
   assert.ok(
-    data.some(
+    items.some(
       ({ subject }: { subject: { proposalId?: string } }) =>
         subject.proposalId === pending.id,
     ),
@@ -1316,6 +1361,124 @@ test("get_inbox returns only host summaries and audits the call", async (t) => {
           kind === "host-api.authorized" &&
           (data as { tool?: string }).tool === "get_inbox",
       ),
+  );
+});
+
+test("Concierge MCP cannot read or write Workplace settings", async (t) => {
+  const { store, connectInMemory } = hostFixture(t);
+  const client = connectInMemory({});
+  const { result } = await client.request("tools/list");
+  assert.ok(
+    result.tools.some(
+      ({ name }: { name: string }) => name === "get_instruction_layers",
+    ),
+  );
+  for (const method of [
+    "settings.getProjectInstructions",
+    "settings.setProjectInstructions",
+  ]) {
+    assert.ok(
+      result.tools.every(({ name }: { name: string }) => name !== method),
+    );
+    assert.deepEqual((await client.request(method, {})).error, {
+      code: -32601,
+      message: "Method not found",
+    });
+    assert.deepEqual(
+      await client.call(method, { text: "agent edit", expectedVersion: 0 }),
+      { isError: true, data: { code: "unknown-tool" } },
+    );
+  }
+  assert.equal(store.getProjectInstructions(), null);
+});
+
+test("get_instruction_layers can redeliver text and requires both audit writes", async (t) => {
+  const { store, options, connectInMemory } = hostFixture(t);
+  const forCommit = (
+    base: string,
+    rule = `Rule for ${base}`,
+    agents?: string,
+  ) => ({
+    base,
+    ...assembleInstructionLayers({
+      role: "Concierge",
+      base,
+      invariants: PRODUCT_INVARIANTS,
+      agents:
+        agents === undefined
+          ? { state: "absent" }
+          : { state: "present", bytes: Buffer.from(agents) },
+      roleFile: { state: "present", bytes: Buffer.from(rule) },
+    }),
+  });
+  let current = forCommit("a".repeat(40));
+  const client = connectInMemory({
+    inboxLayers: { current: () => current },
+  });
+  const getInbox = () => client.call("get_inbox");
+  const getLayers = () => client.call("get_instruction_layers");
+  assert.deepEqual(await getInbox(), {
+    isError: false,
+    data: {
+      items: [],
+      instructionLayers: { commit: current.base, digest: current.digest },
+    },
+  });
+  current = forCommit("b".repeat(40), "界".repeat(10_000), "文".repeat(5_000));
+
+  const audit = store.recordSessionInstructionLayers.bind(store);
+  store.recordSessionInstructionLayers = () => {
+    throw new Error("layer audit failed");
+  };
+  assert.deepEqual(await getLayers(), {
+    isError: true,
+    data: { code: "audit-unavailable" },
+  });
+  store.recordSessionInstructionLayers = audit;
+
+  const recordApiCall = store.recordApiCall.bind(store);
+  store.recordApiCall = (id, event) => {
+    if (event.kind === "call") throw new Error("outcome audit failed");
+    recordApiCall(id, event);
+  };
+  assert.deepEqual(await getLayers(), {
+    isError: true,
+    data: { code: "audit-unavailable" },
+  });
+  store.recordApiCall = recordApiCall;
+
+  const envelope = { commit: current.base, digest: current.digest };
+  for (let i = 0; i < 2; i++)
+    assert.deepEqual(await getLayers(), {
+      isError: false,
+      data: { ...envelope, text: current.text },
+    });
+  const layerEvents = store
+    .listEvents({ subjectId: options.sessionId, limit: 30 })
+    .filter(({ kind }) => kind === "session.instruction-layers");
+  const { base, digest, layers } = current;
+  assert.deepEqual(
+    layerEvents.map(({ data }) => data),
+    [
+      { instructionLayers: { base, digest, layers } },
+      { instructionLayers: { base, digest, layers } },
+      { instructionLayers: { base, digest, layers } },
+    ],
+  );
+  assert.deepEqual(await getInbox(), {
+    isError: false,
+    data: { items: [], instructionLayers: envelope },
+  });
+  current = forCommit("c".repeat(40), "Bearer " + "a".repeat(25));
+  assert.deepEqual(await getLayers(), {
+    isError: true,
+    data: { code: "credential-leak" },
+  });
+  assert.equal(
+    store
+      .listEvents({ subjectId: options.sessionId, limit: 30 })
+      .filter(({ kind }) => kind === "session.instruction-layers").length,
+    3,
   );
 });
 
@@ -1641,4 +1804,53 @@ test("Concierge drafts an exact-file replacement for a failed Task without chang
     isError: true,
     data: { code: "invalid-transition" },
   });
+});
+
+test("get_instruction_layers refuses text over the Concierge tool output budget", async (t) => {
+  const { store, options, connectInMemory } = hostFixture(t);
+  const base = "c".repeat(40);
+  // Control bytes expand sixfold in JSON, past the output budget.
+  const current = {
+    base,
+    ...assembleInstructionLayers({
+      role: "Concierge",
+      base,
+      invariants: PRODUCT_INVARIANTS,
+      agents: { state: "absent" },
+      roleFile: { state: "present", bytes: Buffer.alloc(30_000, 1) },
+    }),
+  };
+  const client = connectInMemory({ inboxLayers: { current: () => current } });
+  const { isError, data } = await client.call("get_instruction_layers");
+  assert.equal(isError, true);
+  assert.equal(data.code, "instruction-layer-too-large");
+  assert.doesNotMatch(JSON.stringify(data), /\\u0001/);
+  assert.equal(
+    store
+      .listEvents({ subjectId: options.sessionId, limit: 30 })
+      .filter(({ kind }) => kind === "session.instruction-layers").length,
+    0,
+  );
+});
+
+test("get_instruction_layers reports a scanner fault as a tool failure", async (t) => {
+  const { connectInMemory } = hostFixture(t);
+  const base = "d".repeat(40);
+  const current = {
+    base,
+    ...assembleInstructionLayers({
+      role: "Concierge",
+      base,
+      invariants: PRODUCT_INVARIANTS,
+      agents: { state: "absent" },
+      roleFile: { state: "absent" },
+    }),
+  };
+  const client = connectInMemory({
+    inboxLayers: { current: () => current },
+    scan: () => Promise.reject(new Error("scanner unavailable")),
+  });
+  const { isError, data } = await client.call("get_instruction_layers");
+  assert.equal(isError, true);
+  assert.equal(data.code, "tool-failed");
 });

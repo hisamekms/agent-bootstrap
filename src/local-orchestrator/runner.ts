@@ -1,15 +1,19 @@
 import { GitIntegrationError } from "../git-integration.ts";
 import {
   AGENTS_INSTRUCTION_PATH,
-  INSTRUCTION_LAYERS_FILE,
+  instructionLayerFiles,
   InstructionLayerError,
   instructionLayersRecord,
+  readProjectInstructionLayer,
   readInstructionLayers,
   type InstructionLayerRole,
 } from "../instruction-layers.ts";
 import { goalPrOpenGuidance } from "../publish/protocol.ts";
 import { unsafeInputSymlinkNext } from "../workspace-tree.ts";
-import type { CredentialScanner } from "./credential-scan.ts";
+import {
+  builtInCredentialScanner,
+  type CredentialScanner,
+} from "./credential-scan.ts";
 import { SecretTestRequiredError } from "./secret-launch.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
 import { randomUUID } from "node:crypto";
@@ -838,18 +842,22 @@ export class ActorRunner {
     return main ?? fallback?.() ?? null;
   }
 
-  #instructionLayers(
+  async #instructionLayers(
     commit: string | null,
     role: InstructionLayerRole,
     source: Parameters<RunnerDeps["instructionLayers"]>[2],
   ): ReturnType<RunnerDeps["instructionLayers"]> {
-    return commit === null
+    const inputs = await (commit === null
       ? readInstructionLayers(
           { instructionFile: async () => ({ state: "absent" }) },
           null,
           role,
         )
-      : this.#deps.instructionLayers(commit, role, source);
+      : this.#deps.instructionLayers(commit, role, source));
+    const project = readProjectInstructionLayer(() =>
+      this.#deps.store.getProjectInstructions(),
+    );
+    return project ? { ...inputs, ...inputs.reassemble(project) } : inputs;
   }
 
   #goalBranchHead(goalId: string) {
@@ -920,7 +928,9 @@ export class ActorRunner {
       base != null ||
         (layerCommit === commit && initialLayers.goalRepository === true),
     );
-    if (context.length > MICROSANDBOX_LIMITS.files - 2)
+    const plannerHarness = this.#deps.plannerHarness ?? harness;
+    const hostFileCount = plannerHarness.harness === "codex" ? 3 : 2;
+    if (context.length > MICROSANDBOX_LIMITS.files - hostFileCount)
       throw new RunnerError("file-limits");
     const files = [
       jsonFile("request.json", {
@@ -956,19 +966,28 @@ export class ActorRunner {
       if (store.getExecution(id)?.status !== "running")
         return { status: "failed", result: { code: "invalid-transition" } };
       const invocationId = attempt === 0 ? id : randomUUID();
-      const layers = attempt === 0 ? initialLayers : initialLayers.reassemble();
+      const layers =
+        attempt === 0
+          ? initialLayers
+          : initialLayers.reassemble(
+              readProjectInstructionLayer(() => store.getProjectInstructions()),
+            );
       const plan = this.#plan(
         "Planner",
         boundedFiles([
           ...files,
-          { path: INSTRUCTION_LAYERS_FILE, bytes: layers.bytes },
+          ...instructionLayerFiles(
+            layers,
+            plannerHarness.harness,
+            source === "target" ? "target" : "goal-base",
+          ),
         ]),
         undefined,
         mode === "task-decomposition" && !this.#deps.executorRequiresBase
           ? PLAN_TASK_PROMPT
           : PLANNER_PROMPT,
       );
-      await this.#deps.scan?.(layers.bytes);
+      await (this.#deps.scan ?? builtInCredentialScanner)(layers.bytes);
       store.recordExecutionInstructionLayers(
         id,
         invocationId,
@@ -990,7 +1009,7 @@ export class ActorRunner {
           parseClaudeCodeResult(run.response)?.text ?? "",
         );
       recordResult(
-        harness.harness === "claude"
+        plannerHarness.harness === "claude"
           ? parseClaudeCodeResult(run.response)
           : null,
       );
@@ -1004,7 +1023,7 @@ export class ActorRunner {
 
       let drafts: { goal: GoalContent } | { tasks: TaskDraft[] };
       try {
-        const answer = parseAnswer(harness, run.response);
+        const answer = parseAnswer(plannerHarness, run.response);
         drafts =
           mode === "goal-design"
             ? { goal: goalDraft(answer, store.toolchainProfile) }
@@ -1203,12 +1222,18 @@ export class ActorRunner {
         });
       }
     }
-    await this.#deps.scan?.(...files.map(({ bytes }) => bytes), layers.bytes);
+    if (this.#deps.scan)
+      await this.#deps.scan(...files.map(({ bytes }) => bytes), layers.bytes);
+    else await builtInCredentialScanner(layers.bytes);
     const plan = this.#plan(
       "Reviewer",
       boundedFiles([
         ...files,
-        { path: INSTRUCTION_LAYERS_FILE, bytes: layers.bytes },
+        ...instructionLayerFiles(
+          layers,
+          harness.harness,
+          base || goal?.planningCommit ? "goal-base" : "target",
+        ),
       ]),
       task?.content.budgets.maxExecutionMs,
       operatorInstruction

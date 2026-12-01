@@ -1,3 +1,4 @@
+import type { InstructionLayersRecord } from "../instruction-layers.ts";
 import {
   emptyHostCheckOutcome,
   hashHostCheckFile,
@@ -137,6 +138,7 @@ type ActorResult = Partial<ReturnType<typeof readClaudeRunMetrics>> & {
   outcome?: string;
   code?: string;
   invocationId?: string;
+  recordInstructionLayers?: (layers: InstructionLayersRecord) => void;
   environmentArchiveDigest?: string;
   verificationSelection?: VerificationSelection;
   tokens?: number;
@@ -808,6 +810,17 @@ export function createTaskExecutor(options: {
       {
         tree: {},
         instructionLayersBase,
+        readProjectInstructions: () => store.getProjectInstructions(),
+        recordInstructionLayers: (role, layers) => {
+          const result = role === "Worker" ? workerResult : reviewerResult;
+          if (!result.recordInstructionLayers)
+            throw new Error("Missing instruction layer audit hook");
+          result.recordInstructionLayers(layers);
+        },
+        instructionLayerHarnesses: {
+          Worker: worker.harness,
+          Reviewer: reviewer.harness,
+        },
         scopeRequestPaths: task.content.paths,
         ...(operatorInstruction && { operatorInstruction }),
         ...(commits && { commits }),
@@ -1352,7 +1365,16 @@ export async function runTask(
     }>,
   ) {
     const executionId = begin(actor, mode, agent);
-    const observed: ActorResult = {};
+    const observed: ActorResult = {
+      ...(mode !== "verification" && {
+        recordInstructionLayers: (layers) =>
+          store.recordExecutionInstructionLayers(
+            executionId,
+            executionId,
+            layers,
+          ),
+      }),
+    };
     let completion: Awaited<ReturnType<typeof run>> | undefined;
     let failure: string | undefined;
     let next: string | undefined;

@@ -1,3 +1,4 @@
+import { INSTRUCTION_LAYER_MAX_BYTES } from "../src/instruction-layers.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, test } from "node:test";
@@ -117,7 +118,7 @@ test("upgrades v10 state without host-check run tables", () => {
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 17,
+      user_version: 18,
     });
     assert.deepEqual(upgraded.query("PRAGMA foreign_key_check").all(), []);
   } finally {
@@ -182,7 +183,7 @@ test("upgrades v11 host-check runs and preserves their result foreign keys", () 
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 17,
+      user_version: 18,
     });
     assert.deepEqual(upgraded.query(runs).all(), previousRuns);
     assert.deepEqual(upgraded.query(results).all(), previousResults);
@@ -1316,7 +1317,7 @@ test("version 12 upgrades to 13 by adding only the decomposition table", () => {
   const migrated = new Database(filename);
   try {
     assert.deepEqual(migrated.query("PRAGMA user_version").get(), {
-      user_version: 17,
+      user_version: 18,
     });
     assert.deepEqual(
       [schema, runs, results].map((sql) => migrated.query(sql).all()),
@@ -1356,7 +1357,7 @@ test("upgrades v13 state and preserves existing Tasks and retry events", async (
   const migrated = new Database(filename);
   try {
     assert.deepEqual(migrated.query("PRAGMA user_version").get(), {
-      user_version: 17,
+      user_version: 18,
     });
     assert.deepEqual(migrated.query("PRAGMA foreign_key_check").all(), []);
   } finally {
@@ -1997,7 +1998,7 @@ test("migrates v16 without carry-over records or changes to existing evidence", 
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 17,
+      user_version: 18,
     });
     assert.deepEqual(
       upgraded.query("SELECT * FROM host_check_carry_overs").all(),
@@ -3524,4 +3525,154 @@ test("schema 6 migration preserves legacy Goal policies over project defaults", 
     store.effectivePolicy("task-registration", { goalId: id }),
     legacy,
   );
+});
+
+test("a host check blocks Project instruction writes", () => {
+  const original = store.setProjectInstructions("original", "operator-ui", 0);
+  const { id } = approveCarryOverSource();
+  store.beginHostCheck(id, 0, null);
+  assert.throws(() => store.setProjectInstructions("", "operator-ui", 1), {
+    code: "host-check-blocked",
+  });
+  assert.deepEqual(store.getProjectInstructions(), original);
+  assert.equal(
+    store
+      .listEvents({ limit: 100 })
+      .filter(({ kind }) => kind === "project.instructions-set").length,
+    1,
+  );
+});
+
+test("project instructions append audited versions and reject stale, invalid and nonhuman edits", () => {
+  assert.equal(store.getProjectInstructions(), null);
+  for (const text of [null, 1, "\ud800", "x\0", "x\r\ny", "x\x1b", "x\x85"]) {
+    assert.throws(() => store.setProjectInstructions(text, "cli", 0), {
+      code: "instruction-layer-invalid",
+    });
+  }
+  assert.throws(
+    () =>
+      store.setProjectInstructions(
+        "é".repeat(INSTRUCTION_LAYER_MAX_BYTES / 2) + "x",
+        "cli",
+        0,
+      ),
+    { code: "instruction-layer-too-large" },
+  );
+  assert.throws(
+    () => store.setProjectInstructions("agent text", "Concierge" as "cli", 0),
+    ContractError,
+  );
+  assert.throws(
+    () => store.setProjectInstructions("text", "cli", -1),
+    ContractError,
+  );
+  assert.equal(store.getProjectInstructions(), null);
+  const text = "方針\n\tLiteral <b>text</b>";
+  const first = store.setProjectInstructions(text, "cli", 0);
+  assert.partialDeepStrictEqual(first, {
+    text,
+    version: 1,
+    bytes: Buffer.byteLength(text),
+    sha256: createHash("sha256").update(text).digest("hex"),
+    origin: "cli",
+  });
+  assert.equal(new Date(first.createdAt).toISOString(), first.createdAt);
+  assert.throws(() => store.setProjectInstructions("stale", "operator-ui", 0), {
+    code: "project-instructions-stale",
+  });
+  assert.deepEqual(store.getProjectInstructions(), first);
+  const cleared = store.setProjectInstructions("", "operator-ui", 1);
+  assert.partialDeepStrictEqual(cleared, { version: 2, bytes: 0, text: "" });
+  assert.deepEqual(store.getProjectInstructions(), cleared);
+  const events = store
+    .listEvents({ limit: 10 })
+    .filter(({ kind }) => kind === "project.instructions-set");
+  assert.deepEqual(
+    events.map(({ data }) => data),
+    [
+      {
+        version: 2,
+        previousVersion: 1,
+        bytes: 0,
+        beforeSha256: first.sha256,
+        sha256: cleared.sha256,
+        origin: "operator-ui",
+      },
+      {
+        version: 1,
+        previousVersion: 0,
+        bytes: first.bytes,
+        beforeSha256: null,
+        sha256: first.sha256,
+        origin: "cli",
+      },
+    ],
+  );
+  const db = new Database(filename);
+  try {
+    for (const statement of [
+      "UPDATE project_instruction_versions SET origin = 'cli' WHERE version = 2",
+      "DELETE FROM project_instruction_versions WHERE version = 1",
+      "INSERT OR REPLACE INTO project_instruction_versions SELECT * FROM project_instruction_versions WHERE version = 1",
+      "INSERT INTO project_instruction_versions SELECT 4, text, bytes, sha256, created_at, origin FROM project_instruction_versions WHERE version = 1",
+    ])
+      assert.throws(() => db.exec(statement));
+    assert.deepEqual(
+      db
+        .query(
+          "SELECT version, text FROM project_instruction_versions ORDER BY version",
+        )
+        .all(),
+      [
+        { version: 1, text },
+        { version: 2, text: "" },
+      ],
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test("a failed project instruction audit rolls back the version", () => {
+  const db = new Database(filename);
+  try {
+    db.exec(`CREATE TRIGGER deny_project_instruction_audit BEFORE INSERT ON events
+      WHEN NEW.kind = 'project.instructions-set' BEGIN SELECT RAISE(ABORT, 'audit failure'); END;`);
+    assert.throws(
+      () => store.setProjectInstructions("operator policy", "operator-ui", 0),
+      { code: "write-failed" },
+    );
+    assert.equal(store.getProjectInstructions(), null);
+  } finally {
+    db.close();
+  }
+});
+
+test("migrates version 17 state with no project instructions", () => {
+  const defaults = store.policySettings();
+  store.close();
+  const legacy = new Database(filename);
+  try {
+    legacy.exec(
+      "DROP TABLE project_instruction_versions; PRAGMA user_version=17;",
+    );
+  } finally {
+    legacy.close();
+  }
+  store = OrchestratorStore.open(filename, null);
+  assert.deepEqual(store.policySettings(), defaults);
+  assert.equal(store.getProjectInstructions(), null);
+  assert.equal(store.setProjectInstructions("New policy", "cli", 0).version, 1);
+  const upgraded = new Database(filename);
+  try {
+    assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
+      user_version: 18,
+    });
+    assert.throws(() =>
+      upgraded.exec("DELETE FROM project_instruction_versions"),
+    );
+  } finally {
+    upgraded.close();
+  }
 });

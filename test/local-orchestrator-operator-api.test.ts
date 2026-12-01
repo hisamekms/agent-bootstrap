@@ -359,6 +359,155 @@ test("operator no-PR discard validates confirmation and preserves the target bra
   await checkEligibility(unreadable.id, false);
 });
 
+test("operator settings dispatch screens project instruction reads and writes and reports a stale version", async () => {
+  using fixture = orchestratorFixture("lo-op-project-instructions-");
+  const { store } = fixture;
+  const screen = createCredentialScanner(
+    { leakPatterns: ["fixture-private-pattern"] },
+    fixture.root,
+    () => {},
+  );
+  const get = () =>
+    dispatchPolicy(store, "settings.getProjectInstructions", {}, screen);
+  const set = (text: unknown, expectedVersion: unknown, extra = {}) =>
+    dispatchPolicy(
+      store,
+      "settings.setProjectInstructions",
+      { text, expectedVersion, ...extra },
+      screen,
+    );
+  assert.deepEqual(
+    await dispatchPolicy(
+      store,
+      "settings.setProjectInstructions",
+      { text: "operator policy", expectedVersion: 0 },
+      async () => {
+        throw new Error("scanner unavailable");
+      },
+    ),
+    { error: { code: "write-failed" } },
+  );
+  assert.equal(store.getProjectInstructions(), null);
+  assert.deepEqual(await get(), { result: null });
+  assert.deepEqual(await set("fixture-private-pattern", 0), {
+    error: { code: "credential-leak" },
+  });
+  assert.equal(store.getProjectInstructions(), null);
+  assert.deepEqual(await set("text", undefined), {
+    error: { code: "invalid-params" },
+  });
+  assert.deepEqual(await set("text", 0, { origin: "Concierge" }), {
+    error: { code: "invalid-params" },
+  });
+  assert.deepEqual(await set("text\r", 0), {
+    error: { code: "instruction-layer-invalid" },
+  });
+  assert.partialDeepStrictEqual(await set("方針", 0), {
+    result: { text: "方針", bytes: 6, version: 1, origin: "operator-ui" },
+  });
+  assert.deepEqual(await get(), { result: store.getProjectInstructions() });
+  assert.deepEqual(await set("text", 0), {
+    error: { code: "project-instructions-stale" },
+  });
+  store.setProjectInstructions("fixture-private-pattern", "cli", 1);
+  const { text: _withheld, ...metadata } = store.getProjectInstructions()!;
+  assert.deepEqual(await get(), { result: { ...metadata, withheld: true } });
+  assert.partialDeepStrictEqual(await set("", 2), {
+    result: { text: "", version: 3 },
+  });
+});
+
+test("saving Project instructions validates every role against committed target files", async () => {
+  using fixture = orchestratorFixture("lo-op-project-fit-");
+  const { root, store } = fixture;
+  const target = initConfigRepo(join(root, "checkout"));
+  const options = { target, stateDirectory: root };
+  const set = (text: string, expectedVersion = 0) =>
+    dispatchPolicy(
+      store,
+      "settings.setProjectInstructions",
+      { text, expectedVersion },
+      undefined,
+      options,
+    );
+  writeFileSync(join(target, "AGENTS.md"), "a".repeat(17 * 1024));
+  fixtureGit(target, "add", ".");
+  fixtureGit(target, "commit", "-m", "Add target-wide instructions");
+  assert.partialDeepStrictEqual(await set("p".repeat(32 * 1024)), {
+    error: { code: "instruction-layer-too-large" },
+  });
+
+  const actors = join(target, ".agent-bootstrap", "actors");
+  mkdirSync(actors, { recursive: true });
+  writeFileSync(join(actors, "reviewer.md"), "r".repeat(20 * 1024));
+  fixtureGit(target, "add", ".");
+  fixtureGit(target, "commit", "-m", "Add Reviewer instructions");
+  assert.partialDeepStrictEqual(await set("p".repeat(12 * 1024)), {
+    error: { code: "instruction-layer-too-large" },
+  });
+  assert.equal(store.getProjectInstructions(), null);
+
+  writeFileSync(join(actors, "reviewer.md"), "\x01".repeat(23 * 1024));
+  fixtureGit(target, "add", ".");
+  fixtureGit(
+    target,
+    "commit",
+    "-m",
+    "Add instructions that exceed the Codex literal limit",
+  );
+  // Repository layers that fail on their own must not block layer 2 edits.
+  const repositoryTooLarge = (await set("small")) as {
+    result: Record<string, unknown>;
+  };
+  assert.equal(repositoryTooLarge.result.version, 1);
+  assert.match(String(repositoryTooLarge.result.warning), /could not be read/);
+
+  fixtureGit(target, "branch", "review-base");
+  fixtureGit(target, "rm", "-r", ".agent-bootstrap");
+  fixtureGit(target, "commit", "-m", "Shorten the local layers");
+  const session = store.startSession("Concierge", "fixture-run", true);
+  store.recordSessionSnapshot(
+    session.id,
+    fixtureGit(target, "rev-parse", "review-base"),
+    { source: "local-main" },
+  );
+  // The active Concierge base, not local main, is checked.
+  assert.match(
+    String(
+      ((await set("", 1)) as { result: Record<string, unknown> }).result
+        .warning,
+    ),
+    /could not be read/,
+  );
+  store.endSession(session.id);
+  assert.partialDeepStrictEqual(await set("p".repeat(32 * 1024), 2), {
+    error: { code: "instruction-layer-too-large" },
+  });
+  const { result } = (await set("small", 2)) as {
+    result: Record<string, unknown>;
+  };
+  assert.equal(result.version, 3);
+  assert.equal(result.warning, undefined);
+});
+
+test("saving Project instructions warns and persists when the base cannot be read", async () => {
+  using fixture = orchestratorFixture("lo-op-unreadable-project-");
+  const { store, root } = fixture;
+  const reply = await dispatchPolicy(
+    store,
+    "settings.setProjectInstructions",
+    { text: "new policy", expectedVersion: 0 },
+    undefined,
+    { target: join(root, "missing-checkout"), stateDirectory: root },
+  );
+  assert.partialDeepStrictEqual(reply, { result: { version: 1 } });
+  assert.match(
+    (reply as { result: { warning: string } }).result.warning,
+    /target base could not be read/,
+  );
+  assert.equal(store.getProjectInstructions()?.text, "new policy");
+});
+
 test("operator delegation methods validate, audit and expose the effective settings", async () => {
   using fixture = orchestratorFixture("lo-op-policy-");
   const { store } = fixture;

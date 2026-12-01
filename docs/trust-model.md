@@ -144,12 +144,35 @@ disabled. The system prompt still carries Git status and branch names.
 
 For Planner, Worker and both Reviewer runs, the trusted host explicitly
 reads the root and role instruction blobs from the pinned Goal base or the
-committed planning source. The guest reads the resulting read-only file
-before the role prompt. The host quotes repository layers with fresh
-nonce-bearing fences. Lower layers can only add constraints, and the host
-enforces settings independently. Candidate and worktree edits have no
-effect on a pinned run. The root and role files require human review by
-default. Audit evidence includes the base and digests.
+committed planning source. The guest reads the read-only host inputs and
+passes layers 1–4 in Claude's appended system prompt or Codex's
+`developer_instructions` override. Task fields and notes remain in the user
+message. The Concierge gets startup layers, commit and digest in its
+appended system prompt. On continuation, prior-process replacements are
+void. `get_inbox` reports the current commit and digest. The read-only
+`get_instruction_layers` supplies matching text for a new digest or to
+recover it after compaction. If layer resolution fails, the inbox still
+reports its items and a recovery hint.
+
+Layer 1 contains product invariants and host-authored role rules. Layer 2
+is human project policy, fenced by the host and subject to its invariants
+and enforcement. Only the human operator channel can write it. Each
+credential-screened edit appends a version to the target's `state.db`
+atomically with a metadata audit. Workplace checks the assembled and
+Codex argument sizes against the current base for every role, warns when
+it cannot read the base, and blocks saves during a host-check job. Runs use
+the latest version at assembly time. Workplace can edit judgement policy in `state.db`. Private
+`local.json` remains terminal-only for host execution and grants.
+
+The host quotes repository layers 3 and 4 as untrusted data with fresh nonce-bearing
+fences. Agents follow those rules within the upper layers, and lower layers
+can only add constraints. The host enforces settings independently.
+Candidate and worktree edits have no effect on a pinned run. The root and
+role files require human review by default. Audit evidence includes the base
+and digests. The host screens all delivered layer text, using its built-in
+credential scanner when no scanner is configured. It requires durable
+instruction-layer audit evidence before actor launch or Concierge text
+delivery.
 
 ## Runtime observability
 

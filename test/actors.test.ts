@@ -148,7 +148,7 @@ test("Codex Worker diagnostics preserve the default command and report bounded f
   // Hash of the default script with the pinned Codex binary.
   assert.equal(
     createHash("sha256").update(normal.argv[2]!).digest("hex"),
-    "9ea5f6dd2ddbfc5544035ac108eb9079b5ca0d0a7eca59942eaa72a939040a94",
+    "11d775f418e0e25470245bf9d917a84e149298a89bdc3f8e1b5e5cb5e6e3a69c",
   );
 
   const directory = mkdtempSync(join(tmpdir(), "bootstrap-codex-worker-"));
@@ -578,7 +578,7 @@ test("harnesses set the profile and pick guest-specific tools and commands", () 
   const script = worker.argv[2]!;
   assert.match(script, /\/proc\/net\/route/);
   assert.match(script, /command -v ip/);
-  assert.doesNotMatch(script, /\$\{/);
+  assert.doesNotMatch(script.slice(0, script.indexOf("cd /workspace")), /\$\{/);
   assert.ok(!script.includes("\nx"));
   const auth = { mode: "api-key" as const, credential: "host-secret" as const };
   const tools = [

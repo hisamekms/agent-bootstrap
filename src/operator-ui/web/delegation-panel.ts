@@ -1,3 +1,4 @@
+import { INSTRUCTION_LAYER_MAX_BYTES } from "../../instruction-layer-limits.ts";
 import type {
   DelegationRule,
   RuleConditions,
@@ -19,6 +20,7 @@ import {
   settingLabel,
   type GoalDetail,
   type PolicySettings,
+  type ProjectInstructions,
   type TaskDetail,
 } from "./protocol.ts";
 
@@ -406,6 +408,187 @@ function ruleForm(
     });
   });
   return form;
+}
+
+export function projectInstructionsEditor(
+  channel: Pick<WorkplaceChannel, "request">,
+  formatTime: (value: string) => string,
+) {
+  let current: ProjectInstructions | null | undefined;
+  let busy = false;
+  let stale = false;
+  const input = document.createElement("textarea");
+  input.rows = 8;
+  input.dataset.focusKey = "project-instructions";
+  const counter = textElement("p", "", "meta");
+  const metadata = textElement("p", "読み込み中…", "meta");
+  const status = textElement("p", "", "policy-status");
+  status.setAttribute("role", "status");
+  const save = action(
+    "保存",
+    "save-project-instructions",
+    () => void saveInstructions(),
+    "btn primary",
+  );
+
+  const reload = action(
+    "再読み込み",
+    "reload-project-instructions",
+    () => void reloadInstructions(),
+  );
+
+  const keep = action(
+    "編集内容を残して最新に合わせる",
+    "rebase-project-instructions",
+    () => void reloadInstructions(true),
+  );
+
+  function versionLabel(value: ProjectInstructions | null) {
+    return value
+      ? `バージョン ${value.version} · 更新 ${formatTime(value.createdAt)}`
+      : "未設定 · バージョン 0";
+  }
+
+  function dirty() {
+    return input.value !== (current?.text ?? "");
+  }
+
+  function updateControls() {
+    const bytes = new TextEncoder().encode(input.value).byteLength;
+    counter.textContent = `${bytes.toLocaleString("ja-JP")} / ${INSTRUCTION_LAYER_MAX_BYTES.toLocaleString("ja-JP")} バイト（UTF-8）`;
+    input.disabled = busy || current === undefined;
+    save.disabled =
+      input.disabled ||
+      stale ||
+      (!dirty() && !current?.withheld) ||
+      bytes > INSTRUCTION_LAYER_MAX_BYTES;
+    reload.hidden = !stale;
+    reload.disabled = busy;
+    keep.hidden = !stale;
+    keep.disabled = busy;
+  }
+
+  function show(value: ProjectInstructions | null, draft?: string) {
+    current = value;
+    input.value = draft ?? value?.text ?? "";
+    metadata.textContent =
+      versionLabel(value) +
+      (value?.withheld
+        ? " · 認証情報の検査で本文を表示できません。新しい指示に置き換えるか、空欄で保存して解除できます。"
+        : "");
+    updateControls();
+  }
+
+  async function saveInstructions() {
+    if (save.disabled) return;
+    busy = true;
+    updateControls();
+    status.textContent = "保存中…";
+    try {
+      const saved = await channel.request("settings.setProjectInstructions", {
+        text: input.value,
+        expectedVersion: current?.version ?? 0,
+      });
+      show(saved);
+      status.textContent = saved.warning
+        ? "プロジェクト指示を保存しました。対象のベースを読み込めないか、リポジトリの指示がすでに上限を超えているため、指示全体のサイズは確認できませんでした。"
+        : "プロジェクト指示を保存しました。";
+    } catch (error) {
+      const code = error instanceof Error ? error.message : "";
+      if (code === "project-instructions-stale") {
+        stale = true;
+        try {
+          const latest = await channel.request(
+            "settings.getProjectInstructions",
+            {},
+          );
+          status.textContent = `新しいプロジェクト指示があります（${versionLabel(latest)}）。再読み込みすると編集中の内容を置き換えます。編集内容を残す場合は、最新の版に合わせてから保存し直してください。`;
+        } catch {
+          status.textContent =
+            "プロジェクト指示が変わりました。再読み込みで最新の内容を取得できます。";
+        }
+      } else {
+        status.textContent =
+          code === "instruction-layer-too-large"
+            ? "プロジェクト指示を 32 KiB 以内にし、リポジトリの指示と合わせて 48 KiB の上限と Codex の引数上限に収めてください。"
+            : code === "instruction-layer-invalid"
+              ? "指示に使えない文字が含まれています。"
+              : code === "credential-leak"
+                ? "認証情報を含む指示は保存できません。"
+                : code === "host-check-blocked"
+                  ? "ホスト検査が完了するか、停止中の検査に対応してから保存してください。"
+                  : "プロジェクト指示を保存できませんでした。";
+      }
+    } finally {
+      busy = false;
+      updateControls();
+    }
+  }
+
+  /** With keepDraft, the next save is based on the latest version. */
+  async function reloadInstructions(keepDraft = false) {
+    if (!stale || busy) return;
+    const draft = input.value;
+    busy = true;
+    updateControls();
+    try {
+      const latest = await channel.request(
+        "settings.getProjectInstructions",
+        {},
+      );
+      stale = false;
+      show(latest, keepDraft ? draft : undefined);
+      status.textContent = keepDraft
+        ? `編集中の内容を残し、${versionLabel(latest)} に合わせました。保存すると最新の版を置き換えます。`
+        : "最新のプロジェクト指示を読み込みました。";
+    } catch {
+      status.textContent =
+        "最新の指示を読み込めませんでした。編集中の内容は保持されています。";
+    } finally {
+      busy = false;
+      updateControls();
+    }
+  }
+
+  input.addEventListener("input", updateControls);
+  updateControls();
+  return {
+    element: group(
+      "section",
+      "stack",
+      sectionTitle("プロジェクト指示"),
+      group(
+        "div",
+        "card stack rule-form",
+        textElement(
+          "p",
+          "すべてのエージェントと Concierge にシステムプロンプトの第 2 層として渡します。ホストの制御を緩めることはできません。",
+          "meta",
+        ),
+        metadata,
+        labeled("指示（空欄で保存すると解除）", input),
+        counter,
+        group("div", "actions", save, reload, keep),
+        status,
+      ),
+    ),
+    update(value: ProjectInstructions | null | undefined) {
+      if (busy || stale || dirty()) return;
+      if (value === undefined) {
+        current = undefined;
+        input.value = "";
+        metadata.textContent = "プロジェクト指示を取得できませんでした。";
+        updateControls();
+      } else if (
+        current === undefined ||
+        (value?.version === current?.version &&
+          value?.withheld !== current?.withheld) ||
+        (value?.version ?? 0) > (current?.version ?? 0)
+      ) {
+        show(value);
+      }
+    },
+  };
 }
 
 export function delegationPanel(

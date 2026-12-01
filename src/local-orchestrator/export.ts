@@ -14,6 +14,7 @@ import {
 } from "./claude-config.ts";
 import { safeErrorClass } from "./execution-display.ts";
 import { ACTOR_KINDS } from "./model.ts";
+import { SESSION_BASE_FAILURE_CODES } from "./store.ts";
 import { readTokenReport } from "./token-usage.ts";
 
 type Row = Record<string, unknown>;
@@ -114,14 +115,42 @@ function object(value: unknown): Row {
     : {};
 }
 
+function instructionFields(value: unknown, role?: "Concierge") {
+  const record = validInstructionLayersRecord(value, role) ? value : null;
+  return {
+    instruction_layers: record,
+    project_instructions_version: record?.layers[1]?.version ?? null,
+  };
+}
+
+function nonnegativeInteger(value: unknown) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : null;
+}
+
 function eventFields(kind: unknown, data: Row) {
   switch (kind) {
     case "execution.instruction-layers":
       return {
         invocation_id: label(data.invocationId),
-        instruction_layers: validInstructionLayersRecord(data.instructionLayers)
-          ? data.instructionLayers
-          : null,
+        ...instructionFields(data.instructionLayers),
+      };
+    case "session.instruction-layers":
+      return instructionFields(data.instructionLayers, "Concierge");
+    case "project.instructions-set":
+      return {
+        version: nonnegativeInteger(data.version),
+        previous_version: nonnegativeInteger(data.previousVersion),
+        bytes: nonnegativeInteger(data.bytes),
+        sha256: label(data.sha256, /^[a-f0-9]{64}$/),
+        before_sha256: label(data.beforeSha256, /^[a-f0-9]{64}$/),
+        origin: known(data.origin, ["cli", "operator-ui"]),
+      };
+    case "session.base-refresh-failed":
+      return {
+        source: known(data.source, ["local-main", "remote"]),
+        code: known(data.code, SESSION_BASE_FAILURE_CODES),
       };
     case "task.status":
       return {
@@ -209,11 +238,7 @@ const queries = {
           row.mode === "approval" ? label(result.proposalId) : null,
         failure_code: failureCode(result.code),
         error_class: errorClass ?? null,
-        instruction_layers: validInstructionLayersRecord(
-          result.instructionLayers,
-        )
-          ? result.instructionLayers
-          : null,
+        ...instructionFields(result.instructionLayers),
         review_verdict: known(result.review, ["pass", "revise", "concern"]),
         revision: typeof result.revision === "boolean" ? result.revision : null,
         verification_phase: known(result.phase, ["integration"]),

@@ -5,6 +5,7 @@ import { workerNoChangesReason } from "../src/local-orchestrator/operator-attent
 import { goalPublishConfirmation } from "../src/publish/protocol.ts";
 import {
   goalDelegation,
+  projectInstructionsEditor,
   taskDelegation,
 } from "../src/operator-ui/web/delegation-panel.ts";
 import { disclosure, restoreFocus } from "../src/operator-ui/web/dom.ts";
@@ -6860,4 +6861,142 @@ test("Task detail offers Concierge drafts only for a failed Task", async (t) => 
   assert.ok(findAction(key, goals));
   assert.equal(findAction(`${key}:consult`, goals), undefined);
   assert.equal(findAction(`${key}:draft`, goals), undefined);
+});
+
+test("Project instructions editor preserves a stale draft until explicit reload", async (t) => {
+  const { click } = decisionDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const get = "settings.getProjectInstructions";
+  const set = "settings.setProjectInstructions";
+  const calls: Array<{ method: string; params: unknown }> = [];
+  const editor = projectInstructionsEditor(
+    {
+      request(method: string, params: unknown) {
+        calls.push({ method, params });
+        return Promise.resolve().then(() =>
+          method === get
+            ? methods[get]({})
+            : methods[set](params as Methods[typeof set]["params"]),
+        );
+      },
+    } as Pick<WorkplaceChannel, "request">,
+    (value) => value,
+  );
+  const root = editor.element as unknown as TestElement;
+  const input = root.querySelector("textarea")!;
+  const save = root.find(
+    ({ dataset }) => dataset.focusKey === "save-project-instructions",
+  )!;
+  function edit(value: string) {
+    input.value = value;
+    input.dispatchEvent(new Event("input"));
+  }
+  const wait = () => new Promise<void>((resolve) => setImmediate(resolve));
+  editor.update(null);
+  assert.match(root.textContent, /バージョン 0/);
+  assert.equal(save.disabled, true);
+  edit("é".repeat(16384) + "x");
+  assert.match(root.textContent, /32,769 \/ 32,768/);
+  assert.equal(save.disabled, true);
+  const text = "方針 <mark>safe</mark>";
+  edit(text);
+  click("save-project-instructions", root);
+  await wait();
+  assert.deepEqual(calls, [
+    { method: set, params: { text, expectedVersion: 0 } },
+  ]);
+  assert.equal(input.value, text);
+  assert.equal(root.querySelector("mark"), undefined);
+  assert.match(root.textContent, /バージョン 1 · 更新/);
+  assert.match(root.textContent, /保存しました/);
+
+  const other = methods[set]({ text: "Other operator", expectedVersion: 1 });
+  edit("Unsubmitted draft");
+  editor.update(other);
+  assert.equal(input.value, "Unsubmitted draft");
+  click("save-project-instructions", root);
+  await wait();
+  assert.deepEqual(calls.slice(1), [
+    { method: set, params: { text: "Unsubmitted draft", expectedVersion: 1 } },
+    { method: get, params: {} },
+  ]);
+  assert.equal(input.value, "Unsubmitted draft");
+  assert.match(root.textContent, /バージョン 2 · 更新/);
+  assert.match(
+    root.textContent,
+    new RegExp(other.createdAt.replaceAll(".", "\\.")),
+  );
+  assert.equal(save.disabled, true);
+  click("reload-project-instructions", root);
+  await wait();
+  assert.equal(input.value, "Other operator");
+  assert.match(root.textContent, /最新のプロジェクト指示を読み込みました/);
+  edit("");
+  click("save-project-instructions", root);
+  await wait();
+  assert.deepEqual(calls.at(-1), {
+    method: set,
+    params: { text: "", expectedVersion: 2 },
+  });
+  assert.match(root.textContent, /バージョン 3 · 更新/);
+
+  methods[set]({ text: "Third operator", expectedVersion: 3 });
+  edit("Second draft");
+  click("save-project-instructions", root);
+  await wait();
+  assert.equal(save.disabled, true);
+  click("rebase-project-instructions", root);
+  await wait();
+  assert.equal(input.value, "Second draft");
+  assert.match(root.textContent, /編集中の内容を残し、バージョン 4/);
+  assert.equal(save.disabled, false);
+  click("save-project-instructions", root);
+  await wait();
+  assert.deepEqual(calls.at(-1), {
+    method: set,
+    params: { text: "Second draft", expectedVersion: 4 },
+  });
+  assert.match(root.textContent, /バージョン 5 · 更新/);
+});
+
+test("Project instructions editor can clear withheld text and surfaces a host check block", async (t) => {
+  const { click } = decisionDocument(t);
+  const requests: unknown[] = [];
+  let blocked = true;
+  const editor = projectInstructionsEditor(
+    {
+      async request(_method: string, params: unknown) {
+        requests.push(params);
+        if (blocked) throw new Error("host-check-blocked");
+        return { ...metadata, version: 2, text: "", bytes: 0 };
+      },
+    } as Pick<WorkplaceChannel, "request">,
+    (value) => value,
+  );
+  const metadata = {
+    version: 1,
+    createdAt: "2026-12-01T00:00:00.000Z",
+    origin: "operator-ui",
+    sha256: "a".repeat(64),
+    bytes: 50,
+  } as const;
+  const root = editor.element as unknown as TestElement;
+  editor.update({ ...metadata, withheld: true });
+  assert.equal(root.querySelector("textarea")!.disabled, false);
+  assert.match(root.textContent, /本文を表示できません/);
+  click("save-project-instructions", root);
+  await settle();
+  assert.match(root.textContent, /ホスト検査が完了/);
+  blocked = false;
+  click("save-project-instructions", root);
+  await settle();
+  assert.deepEqual(requests, [
+    { text: "", expectedVersion: 1 },
+    { text: "", expectedVersion: 1 },
+  ]);
+  assert.match(root.textContent, /バージョン 2/);
+  assert.doesNotMatch(root.textContent, /本文を表示できません/);
 });

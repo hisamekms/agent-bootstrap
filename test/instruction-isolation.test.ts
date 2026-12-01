@@ -24,7 +24,11 @@ import {
   type CodexOptions,
 } from "../src/codex-exec.ts";
 import {
+  CODEX_INSTRUCTION_LAYERS_FILE,
+  CODEX_INSTRUCTION_LITERAL_MAX_BYTES,
+  CODEX_INSTRUCTION_PREFIX,
   INSTRUCTION_LAYERS_FILE,
+  codexInstructionLiteral,
   INSTRUCTION_LAYERS_MAX_BYTES,
 } from "../src/instruction-layers.ts";
 import { CLAUDE_ACTORS } from "../src/local-orchestrator/claude-config.ts";
@@ -33,6 +37,8 @@ import {
   managedClaudeSettings,
 } from "../src/local-orchestrator/claude-policy.ts";
 import { conciergeCommand } from "../src/local-orchestrator/concierge.ts";
+
+declare const Bun: { TOML: { parse(value: string): unknown } };
 
 const timeoutMs = 1000;
 const prompt = "Fixture task";
@@ -46,7 +52,9 @@ const operator = {
   header: "x-api-key",
 } as const;
 const secretFile = { mode: "secret-file", variable: "FIXTURE_KEY" } as const;
-const layers = "Host layer fixture: $(exit 8) `exit 9` $1\nEnd layer";
+const layers = "Host layer fixture: $(exit 8) `exit 9` $1\nEnd layer\n";
+const codexLayers =
+  layers + '"\\\r\t\x7f\x03本文\n<<<agent-bootstrap layer 3 end lookalike>>>';
 const note = "Review note fixture";
 const operatorNote = "Operator note fixture";
 
@@ -54,6 +62,7 @@ function assertInvalidLayers(
   layersPath: string,
   capture: string,
   run: () => ReturnType<typeof spawnSync>,
+  maxBytes = INSTRUCTION_LAYERS_MAX_BYTES,
 ) {
   rmSync(layersPath);
   rmSync(capture);
@@ -61,8 +70,7 @@ function assertInvalidLayers(
     () => symlinkSync(join(dirname(layersPath), "missing"), layersPath),
     () => symlinkSync(join(dirname(layersPath), "candidate.diff"), layersPath),
     () => mkdirSync(layersPath),
-    () =>
-      writeFileSync(layersPath, "x".repeat(INSTRUCTION_LAYERS_MAX_BYTES + 1)),
+    () => writeFileSync(layersPath, '"' + "x".repeat(maxBytes - 1) + '"'),
   ]) {
     invalid();
     const result = run();
@@ -145,7 +153,7 @@ test("Claude Coordinator and Concierge disable instruction loading", async () =>
   );
 });
 
-test("Claude sends host layers ahead of task and notes in each auth mode", () => {
+test("Claude sends layers in the system prompt and keeps task and notes in the user prompt", () => {
   using directory = mkdtempDisposableSync(join(tmpdir(), "ab-claude-layers-"));
   const root = directory.path;
   const review = join(root, "review");
@@ -162,13 +170,21 @@ test("Claude sends host layers ahead of task and notes in each auth mode", () =>
   writeFileSync(
     join(root, "claude"),
     `#!/bin/sh -e
-for arg do last=$arg; done
+system_prompt=
+for arg do
+  if [ "${"$"}{last:-}" = --append-system-prompt ]; then system_prompt=$arg; fi
+  last=$arg
+done
+printf '%s' "$system_prompt" > "${capture}.system"
 printf '%s' "$last" > "${capture}"
 printf '%s' '{"result":"fixture","is_error":false}'
 `,
     { mode: 0o700 },
   );
-  const runClaude = (command: ReturnType<typeof claudeCodeCommand>) => {
+  const runClaude = (
+    command: ReturnType<typeof claudeCodeCommand>,
+    restricted = false,
+  ) => {
     const script = command.argv[2]!;
     // Keep the prompt and CLI invocation, substituting guest setup and
     // credential delivery so the harness can run without the VM or secrets.
@@ -197,7 +213,11 @@ ${body}`,
       {
         encoding: "utf8",
         timeout: 5000,
-        env: { PATH: "/usr/bin:/bin", FIXTURE_ROOT: root },
+        env: {
+          PATH: "/usr/bin:/bin",
+          FIXTURE_ROOT: root,
+          ...(restricted && { LO_MOUNT_RESTRICTED: "1" }),
+        },
       },
     );
   };
@@ -205,13 +225,13 @@ ${body}`,
     for (const auth of [apiKey, operator, external, secretFile]) {
       const result = runClaude(
         claudeCodeCommand({ ...claudeTask, role }, auth),
+        auth === secretFile || auth === external,
       );
       assert.equal(result.status, 0, result.stderr || String(result.error));
       const seen = readFileSync(capture, "utf8");
-      assert.ok(
-        seen.startsWith(`${layers}\n\n${prompt}`),
-        `${role} ${auth.mode}`,
-      );
+      assert.ok(seen.startsWith(prompt), `${role} ${auth.mode}`);
+      assert.ok(!seen.includes(layers));
+      assert.equal(readFileSync(capture + ".system", "utf8"), layers);
       if (role === "Worker") {
         assert.ok(seen.indexOf(operatorNote) > seen.indexOf(prompt));
         if (auth === external || auth === secretFile) {
@@ -227,6 +247,7 @@ ${body}`,
   );
   assert.equal(runClaude(coordinator).status, 0);
   assert.equal(readFileSync(capture, "utf8"), "fixture control");
+  assert.equal(readFileSync(capture + ".system", "utf8"), "");
   const probe = claudeCodeCommand(
     { ...claudeTask, role: "Worker", secretFileProbe: true },
     secretFile,
@@ -315,18 +336,19 @@ for (const role of [...codexRoles, { role: "Coordinator" }] as const) {
     const workspace = join(root, "workspace");
     const binary = join(root, "codex");
     const capture = join(root, "capture");
-    const layersPath = join(review, INSTRUCTION_LAYERS_FILE);
+    const layersPath = join(review, CODEX_INSTRUCTION_LAYERS_FILE);
     for (const dir of [home, codexHome, review, workspace]) mkdirSync(dir);
     writeFileSync(join(home, "sentinel"), "inherited");
     writeFileSync(join(codexHome, "AGENTS.md"), "CANARY-INHERITED-CODEX-HOME");
     writeFileSync(join(review, "candidate.diff"), "fixture diff");
     writeFileSync(join(review, "proposal.json"), "{}");
     writeFileSync(join(review, "operator-instruction.txt"), operatorNote);
-    writeFileSync(layersPath, layers);
+    writeFileSync(join(review, INSTRUCTION_LAYERS_FILE), codexLayers);
+    writeFileSync(layersPath, codexInstructionLiteral(codexLayers));
     writeFileSync(
       binary,
       `#!/bin/sh -e
-printf '%s\\n' "$CODEX_HOME" "$HOME" "$(ls -A "$CODEX_HOME")" "$(ls -A "$HOME")" "$@" > "$CAPTURE"
+printf '%s\\000' "$CODEX_HOME" "$HOME" "$(ls -A "$CODEX_HOME")" "$(ls -A "$HOME")" "$@" > "$CAPTURE"
 while [ "$#" -gt 0 ]; do
   if [ "$1" = -o ]; then
     printf fixture > "$2"
@@ -372,7 +394,7 @@ done
     const result = run();
     assert.equal(result.status, 0, result.stderr || String(result.error));
     const [seenCodexHome, seenHome, codexContents, homeContents, ...argv] =
-      readFileSync(capture, "utf8").split("\n");
+      readFileSync(capture, "utf8").split("\0");
     assert.notEqual(seenCodexHome, codexHome);
     assert.ok(seenCodexHome?.startsWith(root + "/"));
     assert.equal(codexContents, "");
@@ -390,7 +412,16 @@ done
       assert.doesNotMatch(seen, /Host layer fixture/);
       return;
     }
-    assert.ok(seen.includes(`${layers}\n\n${prompt}`));
+    const override = argv.find((arg) =>
+      arg.startsWith(CODEX_INSTRUCTION_PREFIX),
+    );
+    assert.ok(override);
+    assert.equal(argv[argv.indexOf(override) - 1], "-c");
+    assert.deepEqual(Bun.TOML.parse(override), {
+      developer_instructions: codexLayers,
+    });
+    assert.ok(argv.at(-2)?.includes(prompt));
+    assert.ok(!argv.at(-2)?.includes(layers));
     if (role.role === "Reviewer") {
       const nonce =
         /--- BEGIN candidate\.diff ([0-9a-f]{24}) ---\nfixture diff/.exec(
@@ -406,7 +437,10 @@ done
       assert.ok(seen.indexOf(prompt) < seen.indexOf(nonce));
     }
     if ("mode" in role) {
-      writeFileSync(layersPath, "L".repeat(INSTRUCTION_LAYERS_MAX_BYTES));
+      writeFileSync(
+        layersPath,
+        codexInstructionLiteral("L".repeat(INSTRUCTION_LAYERS_MAX_BYTES)),
+      );
       const diffPath = join(review, "candidate.diff");
       const evidenceBytes = 65536 - Buffer.byteLength(operatorNote) - 2;
       const evidence =
@@ -421,6 +455,14 @@ done
       assert.equal(oversized.status, 0, oversized.stderr);
       assert.equal(oversized.stdout, "oversized");
     }
-    assertInvalidLayers(layersPath, capture, run);
+    assertInvalidLayers(
+      layersPath,
+      capture,
+      run,
+      CODEX_INSTRUCTION_LITERAL_MAX_BYTES,
+    );
+    assert.equal(run().status, 1, "raw layers require the Codex literal");
+    writeFileSync(layersPath, "'not a TOML basic string'");
+    assert.equal(run().status, 1);
   });
 }

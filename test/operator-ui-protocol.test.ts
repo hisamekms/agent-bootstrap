@@ -24,6 +24,7 @@ import {
   statusRepository,
   validReviewFindings,
   validRetryOffers,
+  validProjectInstructions,
   validTaskChanges,
   type Activity,
   type PanelInboxItem,
@@ -1070,4 +1071,56 @@ test("Workplace validates carried-over host-check provenance, paths and pin evid
       }),
       false,
     );
+});
+
+test("Workplace project instruction protocol validates versioned text and stale saves", () => {
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const get = "settings.getProjectInstructions";
+  const set = "settings.setProjectInstructions";
+  assert.equal(methods[get]({}), null);
+  assert.equal(validProjectInstructions(get, null), true);
+  assert.equal(validProjectInstructions(set, null), false);
+  const first = methods[set]({
+    text: "方針 <b>literal</b>",
+    expectedVersion: 0,
+  });
+  assert.equal(first.bytes, new TextEncoder().encode(first.text).byteLength);
+  assert.equal(validProjectInstructions(set, first), true);
+  assert.equal(validProjectInstructions(get, methods[get]({})), true);
+  const { text, ...metadata } = first;
+  assert.equal(
+    validProjectInstructions(get, { ...metadata, withheld: true }),
+    true,
+  );
+  assert.equal(
+    validProjectInstructions(get, { ...metadata, text, withheld: true }),
+    false,
+  );
+  assert.equal(
+    validProjectInstructions(set, { ...metadata, withheld: true }),
+    false,
+  );
+  assert.equal(
+    validProjectInstructions(set, { ...first, warning: "Base unavailable" }),
+    true,
+  );
+  for (const bad of [
+    { ...first, version: 0 },
+    { ...first, version: 1.2 },
+    { ...first, bytes: first.text.length },
+    { ...first, sha256: "bad" },
+    { ...first, createdAt: "bad" },
+    { ...first, origin: "Concierge" },
+    { ...first, extra: true },
+  ])
+    assert.equal(validProjectInstructions(get, bad), false);
+  assert.throws(() => methods[set]({ text: "stale", expectedVersion: 0 }), {
+    message: "project-instructions-stale",
+  });
+  const cleared = methods[set]({ text: "", expectedVersion: first.version });
+  assert.partialDeepStrictEqual(cleared, { version: 2, bytes: 0, text: "" });
+  assert.equal(validProjectInstructions(get, cleared), true);
 });
