@@ -13,6 +13,9 @@ import {
   CLAUDE_FAILURE_CODES,
   RETIRED_CLAUDE_FAILURE_CODES,
 } from "./claude-config.ts";
+import { SIGNAL_ABORT_REASONS } from "./concierge-recycle.ts";
+import { SIGNAL_BLOCK_REASONS } from "./concierge-terminal.ts";
+import { SCREEN_UNTRUSTED_REASONS } from "./terminal-screen.ts";
 import { safeErrorClass } from "./execution-display.ts";
 import { ACTOR_KINDS } from "./model.ts";
 import {
@@ -165,6 +168,16 @@ function eventFields(kind: unknown, data: Row) {
         commit: label(data.commit, oid),
         bytes: nonnegativeInteger(data.bytes),
         entry: label(data.entry, snapshotDirectoryId),
+      };
+    case "concierge.signal-blocked":
+      return {
+        block_reason: known(data.blockReason, SIGNAL_BLOCK_REASONS),
+        screen_reason: known(data.screenReason, SCREEN_UNTRUSTED_REASONS),
+      };
+    case "concierge.signal-aborted":
+      return {
+        abort_reason: known(data.abortReason, SIGNAL_ABORT_REASONS),
+        screen_reason: known(data.screenReason, SCREEN_UNTRUSTED_REASONS),
       };
     case "task.status":
       return {

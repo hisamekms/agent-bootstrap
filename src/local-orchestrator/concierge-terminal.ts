@@ -6,7 +6,7 @@ import { createTerminalScreen } from "./terminal-screen.ts";
 export const conciergeTerminalSize = { cols: 120, rows: 36 } as const;
 
 const replayLimit = 512 * 1024;
-const screenLineLimit = 8;
+const menuRowsAboveInput = 8;
 const outputLimit = 4096;
 const pasteStart = "\x1b[200~";
 const pasteEnd = "\x1b[201~";
@@ -31,6 +31,20 @@ function isPrintable(token: string) {
   const code = token.codePointAt(0)!;
   return code >= 32 && (code < 127 || code > 159);
 }
+
+export const SIGNAL_BLOCK_REASONS = [
+  "terminal-unavailable",
+  "pending-draft",
+  "synchronizing",
+  "screen-untrusted",
+  "input-box-missing",
+  "input-not-empty",
+  "cursor-outside-input",
+  "input-cursor-unverified",
+  "dialog-visible",
+] as const;
+
+export type SignalBlockReason = (typeof SIGNAL_BLOCK_REASONS)[number];
 
 export type ConciergeNoticeCode =
   | "input-transferred"
@@ -90,7 +104,6 @@ export function createConciergeTerminalHub({
     | undefined;
 
   function inputBox(rows: string[]) {
-    if (!screen.trusted) return;
     const isBorder = (row: string) =>
       row.length * 2 >= screen.cols && /^─+$/u.test(row);
     const bottom = rows.findLastIndex(isBorder);
@@ -103,10 +116,11 @@ export function createConciergeTerminalHub({
     return { top, bottom };
   }
 
-  function visibleDialog(rows: string[], top?: number) {
+  function menuOptionAboveInput(rows: string[], top: number) {
+    // A dialog may keep a bordered free-text field below its menu options.
     return rows
-      .slice(Math.max(0, (top ?? 0) - screenLineLimit))
-      .some(hasDialogMarker);
+      .slice(Math.max(0, top - menuRowsAboveInput), top)
+      .some((row) => /^\s*[❯>]\s*\d+\./u.test(row.replace(/\s+/gu, " ")));
   }
 
   function signalEcho(
@@ -194,19 +208,28 @@ export function createConciergeTerminalHub({
       stopped = true;
       notice("concierge-stopped");
     },
-    get canPasteLifecycleSignal() {
-      if (hub.status !== "ready" || pendingDraft || screen.synchronizing)
-        return false;
+    get screenUntrustedReason() {
+      return screen.untrustedReason;
+    },
+    get lifecycleSignalBlock(): SignalBlockReason | undefined {
+      if (hub.status !== "ready") return "terminal-unavailable";
+      if (!screen.trusted) return "screen-untrusted";
+      if (pendingDraft) return "pending-draft";
+      if (screen.synchronizing) return "synchronizing";
       const rows = screen.rows();
       const box = inputBox(rows);
-      return Boolean(
-        box &&
-        box.bottom - box.top === 2 &&
-        screen.cursor.row === box.top + 1 &&
-        rows[box.top + 1]!.trim() === "❯" &&
-        signalEcho("", rows, box) &&
-        !visibleDialog(rows, box.top),
-      );
+      if (!box) return "input-box-missing";
+      if (menuOptionAboveInput(rows, box.top)) return "dialog-visible";
+      if (box.bottom - box.top !== 2 || rows[box.top + 1]!.trim() !== "❯")
+        return "input-not-empty";
+      if (rows.slice(box.bottom + 1).some(hasDialogMarker))
+        return "dialog-visible";
+      if (screen.cursor.row !== box.top + 1) return "cursor-outside-input";
+      if (!signalEcho("", rows, box)) return "input-cursor-unverified";
+      return undefined;
+    },
+    get canPasteLifecycleSignal(): boolean {
+      return hub.lifecycleSignalBlock === undefined;
     },
     pasteLifecycleSignal(
       signalId: string,
@@ -233,13 +256,15 @@ export function createConciergeTerminalHub({
     lifecycleSignalVerification() {
       const paste = signalPaste;
       if (!paste || hub.status !== "ready") return "terminal-unavailable";
-      if (paste.overflow || paste.resized || !screen.trusted)
-        return "echo-unverified";
+      if (paste.overflow || paste.resized) return "echo-unverified";
+      if (!screen.trusted) return "screen-untrusted";
       const rows = screen.rows();
       const box = inputBox(rows);
       if (
         paste.dialogSeen ||
-        visibleDialog(rows, box?.top) ||
+        (box &&
+          (menuOptionAboveInput(rows, box.top) ||
+            rows.slice(box.bottom + 1).some(hasDialogMarker))) ||
         hasDialogMarker(paste.output.replace(ansiCsi, " "))
       )
         return "dialog-marker";

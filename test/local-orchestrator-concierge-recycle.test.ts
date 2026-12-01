@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { setImmediate } from "node:timers/promises";
 import { test } from "node:test";
 import {
@@ -13,7 +14,9 @@ import { SandboxRuntimeError } from "../src/sandbox-runtime.ts";
 import {
   conciergeTerminalSize,
   createConciergeTerminalHub,
+  type SignalBlockReason,
 } from "../src/local-orchestrator/concierge-terminal.ts";
+import type { ScreenUntrustedReason } from "../src/local-orchestrator/terminal-screen.ts";
 
 const minute = 60_000;
 const lifetime = 60 * minute;
@@ -95,6 +98,7 @@ function fixture(
     failRead: false,
     failSubmit: false,
     failAbort: false,
+    failBlock: false,
     attachPending,
     staleCode: true,
     failSignal: false,
@@ -110,6 +114,12 @@ function fixture(
     signalId: string;
     phase: string;
     abortReason?: SignalAbortReason;
+    screenReason?: ScreenUntrustedReason;
+  }[] = [];
+  const blockAttempts: {
+    sessionId: string;
+    blockReason: SignalBlockReason;
+    screenReason: ScreenUntrustedReason | undefined;
   }[] = [];
   const abortAttempts: number[] = [];
   const versions = new Map<string, number>();
@@ -133,7 +143,13 @@ function fixture(
           throw new Error("journal unavailable");
         audit.push({ phase, reason, previous, result });
       },
-      recordConciergeSignal(sessionId, signalId, phase = "paste", abortReason) {
+      recordConciergeSignal(
+        sessionId,
+        signalId,
+        phase = "paste",
+        abortReason,
+        screenReason,
+      ) {
         if (phase === "aborted") abortAttempts.push(writes.length);
         if (
           controls.failSignal ||
@@ -146,7 +162,12 @@ function fixture(
           signalId,
           phase,
           ...(abortReason && { abortReason }),
+          ...(screenReason && { screenReason }),
         });
+      },
+      recordConciergeSignalBlocked(sessionId, blockReason, screenReason) {
+        blockAttempts.push({ sessionId, blockReason, screenReason });
+        if (controls.failBlock) throw new Error("journal unavailable");
       },
       hasRunningConciergeExecution: () => controls.executing,
       hasRunningExecution: () => controls.executing || controls.hostExecuting,
@@ -220,6 +241,7 @@ function fixture(
     writes,
     signals,
     abortAttempts,
+    blockAttempts,
     versions,
     sessions,
     workplace,
@@ -474,7 +496,9 @@ for (const redraw of [
     try {
       if (redraw[0] === "\x1b[?1049l")
         f.terminal.data(Buffer.from("\x1b[?1049h" + inputBox()));
-      f.terminal.data(Buffer.from("\x1b[2;1H\x1b[1m❯ 1. Confirm\x1b[0m"));
+      f.terminal.data(
+        Buffer.from("\x1b[11;1H\x1b[1m❯ 1. Confirm\x1b[0m\x1b[7;3H"),
+      );
       assert.equal(f.terminal.canPasteLifecycleSignal, false);
       f.clock.advance(windowStart);
       assert.deepEqual(f.writes, []);
@@ -491,6 +515,245 @@ for (const redraw of [
     }
   });
 }
+
+test("submits a real paste echo with an old question and numbered list above the input", async () => {
+  const capture: { startup: string; pasted: string; echo: string } = JSON.parse(
+    readFileSync(
+      new URL("./fixtures/claude-code-paste/idle-120x36.json", import.meta.url),
+      "utf8",
+    ),
+  );
+  const f = fixture();
+  try {
+    f.terminal.data(
+      Buffer.from(
+        "\x1b[2J\x1b[H" +
+          capture.startup +
+          "\x1b[4;1H1. first step\x1b[5;1HWould you like me to continue?\x1b[7;3H",
+      ),
+    );
+    assert.equal(f.terminal.canPasteLifecycleSignal, true);
+    f.clock.advance(windowStart);
+    const { signalId } = f.signals[0]!;
+    const recordedId = "abcdefghijklmnopabcdefghijklmnop";
+    f.terminal.data(Buffer.from(capture.echo.replace(recordedId, signalId)));
+    f.clock.advance(1000);
+    assert.deepEqual(f.writes, [
+      capture.pasted.replace(recordedId, signalId),
+      "\r",
+    ]);
+    assert.equal(f.controller.status().lastSignalOutcome, "submitted");
+  } finally {
+    await f.stop();
+  }
+});
+
+test("the recorded workspace trust dialog blocks paste once across repeated polls", async () => {
+  const capture: { startup: string } = JSON.parse(
+    readFileSync(
+      new URL(
+        "./fixtures/claude-code-paste/trust-dialog-120x36.json",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  const f = fixture();
+  try {
+    f.terminal.data(Buffer.from("\x1b[2J\x1b[H" + capture.startup));
+    f.clock.advance(windowStart + 60_000);
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.signals, []);
+    assert.deepEqual(f.blockAttempts, [
+      {
+        sessionId: "session-1",
+        blockReason: "input-box-missing",
+        screenReason: undefined,
+      },
+    ]);
+  } finally {
+    await f.stop();
+  }
+});
+
+test("an option eight rows above the box blocks paste while a more distant option is ignored", async () => {
+  const f = fixture();
+  try {
+    f.terminal.data(
+      Buffer.from(
+        "\x1b[2J\x1b[1;1H❯ 1. Older option\x1b[2;1H❯ 1. Yes" + inputBox("", 10),
+      ),
+    );
+    f.clock.advance(windowStart);
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.controller.status().signalBlockReasons, [
+      "dialog-visible",
+    ]);
+    assert.deepEqual(f.blockAttempts, [
+      {
+        sessionId: "session-1",
+        blockReason: "dialog-visible",
+        screenReason: undefined,
+      },
+    ]);
+    f.terminal.data(Buffer.from("\x1b[2;1H\x1b[2K\x1b[11;3H"));
+    f.clock.advance(30_000);
+    assert.equal(f.signals[0]?.phase, "paste");
+    f.terminal.data(Buffer.from(redrawBox(pastedText(f.writes))));
+    f.clock.advance(1000);
+    assert.equal(f.writes.at(-1), "\r");
+    assert.equal(f.controller.status().signalBlockReasons, undefined);
+  } finally {
+    await f.stop();
+  }
+});
+
+test("an exact echo waits for 500 ms of quiet before Enter", async () => {
+  const f = fixture();
+  try {
+    f.clock.advance(windowStart + 900);
+    f.terminal.data(Buffer.from(redrawBox(pastedText(f.writes))));
+    assert.equal(f.terminal.lifecycleSignalVerification(), "echoed");
+    for (let i = 0; i < 4; i++) {
+      f.clock.advance(300);
+      assert.equal(f.writes.length, 1);
+      f.terminal.data(Buffer.from("\x1b[0m"));
+    }
+    f.clock.advance(499);
+    assert.equal(f.writes.length, 1);
+    f.clock.advance(1);
+    assert.equal(f.writes.at(-1), "\r");
+  } finally {
+    await f.stop();
+  }
+});
+
+test("an exact echo without time to settle aborts at the verification deadline", async () => {
+  const f = fixture();
+  try {
+    f.clock.advance(windowStart + 4600);
+    f.terminal.data(Buffer.from(redrawBox(pastedText(f.writes))));
+    assert.equal(f.terminal.lifecycleSignalVerification(), "echoed");
+    f.clock.advance(400);
+    assert.equal(f.signals.at(-1)?.abortReason, "echo-unverified");
+    assert.ok(!f.writes.includes("\r"));
+  } finally {
+    await f.stop();
+  }
+});
+
+test("an option row drawn during echo settlement aborts without Enter", async () => {
+  const f = fixture();
+  try {
+    f.clock.advance(windowStart + 900);
+    f.terminal.data(Buffer.from(redrawBox(pastedText(f.writes))));
+    assert.equal(f.terminal.lifecycleSignalVerification(), "echoed");
+    f.clock.advance(200);
+    assert.equal(f.writes.length, 1);
+    f.terminal.data(Buffer.from("\x1b[5;1H❯ 1. Yes"));
+    f.clock.advance(300);
+    assert.equal(f.signals.at(-1)?.abortReason, "dialog-marker");
+    assert.ok(!f.writes.includes("\r"));
+  } finally {
+    await f.stop();
+  }
+});
+
+for (const failBlock of [false, true]) {
+  test(`reports each block once per session (journal fails: ${failBlock})`, async () => {
+    const f = fixture();
+    try {
+      f.controls.failBlock = failBlock;
+      f.terminal.data(
+        Buffer.from("\x1b[11;1HDo you want to proceed?\x1b[7;3H"),
+      );
+      f.controls.executing = true;
+      f.clock.advance(windowStart + 5000);
+      assert.equal(f.blockAttempts.length, 0);
+      f.controls.executing = false;
+      f.clock.advance(5000);
+      f.terminal.data(Buffer.from("\x1b[5b"));
+      f.clock.advance(40_000);
+      assert.deepEqual(f.blockAttempts, [
+        {
+          sessionId: "session-1",
+          blockReason: "dialog-visible",
+          screenReason: undefined,
+        },
+        {
+          sessionId: "session-1",
+          blockReason: "screen-untrusted",
+          screenReason: "unsupported-control",
+        },
+      ]);
+      assert.deepEqual(f.controller.status().signalBlockReasons, [
+        "dialog-visible",
+        "screen-untrusted",
+      ]);
+      assert.equal(
+        f.controller.status().screenUntrustedReason,
+        "unsupported-control",
+      );
+      assert.deepEqual(f.writes, []);
+      assert.deepEqual(f.signals, []);
+      f.clock.advance(fallback - f.clock.now());
+      await setImmediate();
+      assert.equal(f.launches(), 2);
+      assert.equal(f.controller.status().signalBlockReasons, undefined);
+      assert.equal(f.controller.status().screenUntrustedReason, undefined);
+
+      f.terminal.data(
+        Buffer.from("\x1b[11;1HDo you want to proceed?\x1b[7;3H"),
+      );
+      f.clock.advance(windowStart + 5000);
+      assert.equal(f.blockAttempts.length, 3);
+      assert.equal(f.blockAttempts.at(-1)?.sessionId, "session-2");
+      assert.deepEqual(f.controller.status().signalBlockReasons, [
+        "dialog-visible",
+      ]);
+    } finally {
+      await f.stop();
+    }
+  });
+}
+
+test("an untrusted screen during verification aborts with its reason and no Enter", async () => {
+  const f = fixture();
+  try {
+    f.clock.advance(windowStart);
+    f.terminal.data(Buffer.from(redrawBox(pastedText(f.writes)) + "\x1b[5b"));
+    f.clock.advance(1000);
+    assert.deepEqual(f.signals.at(-1), {
+      ...f.signals[0],
+      phase: "aborted",
+      abortReason: "screen-untrusted",
+      screenReason: "unsupported-control",
+    });
+    assert.equal(
+      f.controller.status().lastSignalOutcome,
+      "aborted:screen-untrusted",
+    );
+    assert.equal(
+      f.controller.status().screenUntrustedReason,
+      "unsupported-control",
+    );
+    assert.equal(f.writes.length, 1);
+    assert.ok(!f.writes.includes("\r"));
+    f.clock.advance(fallback - f.clock.now());
+    await setImmediate();
+    assert.equal(f.launches(), 2);
+    assert.equal(
+      f.controller.status().lastSignalOutcome,
+      "aborted:screen-untrusted",
+    );
+    assert.equal(
+      f.controller.status().screenUntrustedReason,
+      "unsupported-control",
+    );
+  } finally {
+    await f.stop();
+  }
+});
 
 test("a marker emitted after the paste blocks Enter even if it scrolls above the bottom lines", async () => {
   const f = fixture();

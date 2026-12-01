@@ -1,7 +1,11 @@
 import { randomBytes } from "node:crypto";
 import type { AuditInput } from "../audit.ts";
 import { isSandboxCancellation } from "../sandbox-runtime.ts";
-import type { ConciergeTerminalHub } from "./concierge-terminal.ts";
+import type {
+  ConciergeTerminalHub,
+  SignalBlockReason,
+} from "./concierge-terminal.ts";
+import type { ScreenUntrustedReason } from "./terminal-screen.ts";
 import { lifetimeHandoffWindow, type HandoffDue } from "./memory.ts";
 import type { OrchestratorStore } from "./store.ts";
 
@@ -10,28 +14,35 @@ const earlyStopMs = 10 * minute;
 const retryMinMs = 30_000;
 const retryMaxMs = 15 * minute;
 const echoWaitMs = 5000;
+const echoSettleMs = 500;
 const quietMs = 30_000;
 
 export const CONCIERGE_RECYCLE_ABORT = Symbol("Concierge recycle");
 
 export type RecycleReason = "lifetime" | "backend-expired" | "manual-retry";
 
-export type SignalAbortReason =
-  | "operator-input"
-  | "dialog-marker"
-  | "echo-unverified"
-  | "terminal-unavailable"
-  | "handoff-unavailable"
-  | "cutoff"
-  | "paste-failed"
-  | "submit-failed"
-  | "session-ended";
+export const SIGNAL_ABORT_REASONS = [
+  "operator-input",
+  "dialog-marker",
+  "echo-unverified",
+  "terminal-unavailable",
+  "handoff-unavailable",
+  "cutoff",
+  "paste-failed",
+  "submit-failed",
+  "session-ended",
+  "screen-untrusted",
+] as const;
+
+export type SignalAbortReason = (typeof SIGNAL_ABORT_REASONS)[number];
 
 export interface ConciergeLifecycleStatus {
   state: "running" | "recycling" | "stopped";
   automaticSignalEnabled: boolean;
   lastSignalOutcome?: "submitted" | `aborted:${SignalAbortReason}`;
   signalAbortCounts?: Partial<Record<SignalAbortReason, number>>;
+  signalBlockReasons?: SignalBlockReason[];
+  screenUntrustedReason?: ScreenUntrustedReason;
   lastRecycle?: { at: string; result: "succeeded" | "failed" };
   errorCode?: string;
   nextRetryAt?: string;
@@ -70,6 +81,7 @@ type Journal = Pick<
   OrchestratorStore,
   | "recordConciergeLifecycle"
   | "recordConciergeSignal"
+  | "recordConciergeSignalBlocked"
   | "hasRunningConciergeExecution"
   | "hasRunningExecution"
   | "conciergeHandoffVersion"
@@ -203,6 +215,7 @@ export function createConciergeRecycleController({
           let readyAt: number | undefined;
           let endedAt: number | undefined;
           let sessionId: string | undefined;
+          const blockReasons = new Set<SignalBlockReason>();
           let due: HandoffDue | undefined;
           let cancelTimer: (() => void) | undefined;
           let verifying:
@@ -240,8 +253,13 @@ export function createConciergeRecycleController({
             const { id } = verifying;
             verifying = undefined;
             due = undefined;
+            const screenReason =
+              reason === "screen-untrusted"
+                ? terminal.screenUntrustedReason
+                : undefined;
             status = {
               ...status,
+              ...(screenReason && { screenUntrustedReason: screenReason }),
               lastSignalOutcome: `aborted:${reason}`,
               signalAbortCounts: {
                 ...status.signalAbortCounts,
@@ -249,7 +267,13 @@ export function createConciergeRecycleController({
               },
             };
             try {
-              store.recordConciergeSignal(sessionId, id, "aborted", reason);
+              store.recordConciergeSignal(
+                sessionId,
+                id,
+                "aborted",
+                reason,
+                screenReason,
+              );
               return true;
             } catch {
               return false;
@@ -275,15 +299,19 @@ export function createConciergeRecycleController({
               due = signalAllowed
                 ? { reason: "recycle", deadline: iso(deadline) }
                 : undefined;
+            let nextPollAt = at + 1000;
             if (verifying) {
               let verification: ReturnType<
                 ConciergeTerminalHub["lifecycleSignalVerification"]
               > = "waiting";
+              let settledAt = Infinity;
               try {
+                settledAt = terminal.activity.lastOutputAt + echoSettleMs;
                 verification = terminal.lifecycleSignalVerification();
               } catch {
                 // Continue polling until we can establish what the PTY displayed.
               }
+              const settledEcho = verification === "echoed" && at >= settledAt;
               if (!signalAllowed) {
                 abortPaste("handoff-unavailable");
               } else if (
@@ -293,10 +321,10 @@ export function createConciergeRecycleController({
                 abortPaste(verification);
               } else if (
                 at > verifying.until ||
-                (verification === "waiting" && at >= verifying.until)
+                (!settledEcho && at >= verifying.until)
               ) {
                 abortPaste("echo-unverified");
-              } else if (verification === "echoed") {
+              } else if (settledEcho) {
                 const { id, baseline } = verifying;
                 try {
                   store.recordConciergeSignal(sessionId, id, "submitted");
@@ -307,8 +335,15 @@ export function createConciergeRecycleController({
                   return;
                 }
                 verifying = undefined;
-                status = { ...status, lastSignalOutcome: "submitted" };
+                const {
+                  signalBlockReasons: _blocks,
+                  screenUntrustedReason: _screen,
+                  ...prior
+                } = status;
+                status = { ...prior, lastSignalOutcome: "submitted" };
                 signalWait = { until: at + 3 * minute, baseline };
+              } else if (verification === "echoed") {
+                nextPollAt = settledAt;
               }
             } else {
               let baseline: number | undefined;
@@ -337,12 +372,33 @@ export function createConciergeRecycleController({
                   automaticSignalEnabled &&
                   !status.signalAbortCounts &&
                   signalAllowed &&
-                  terminal.canPasteLifecycleSignal &&
                   at - lastInputAt >= 2 * minute &&
                   at - lastOutputAt >= quietMs &&
                   !store.hasRunningConciergeExecution(sessionId)
                 ) {
-                  baseline = store.conciergeHandoffVersion(sessionId);
+                  const block = terminal.lifecycleSignalBlock;
+                  if (!block) {
+                    baseline = store.conciergeHandoffVersion(sessionId);
+                  } else if (!blockReasons.has(block)) {
+                    const screenReason =
+                      block === "screen-untrusted"
+                        ? terminal.screenUntrustedReason
+                        : undefined;
+                    // Report each reason once, even if the audit write fails.
+                    blockReasons.add(block);
+                    status = {
+                      ...status,
+                      signalBlockReasons: [...blockReasons],
+                      ...(screenReason && {
+                        screenUntrustedReason: screenReason,
+                      }),
+                    };
+                    store.recordConciergeSignalBlocked(
+                      sessionId,
+                      block,
+                      screenReason,
+                    );
+                  }
                 }
               } catch {}
               if (baseline !== undefined) {
@@ -367,7 +423,7 @@ export function createConciergeRecycleController({
               }
             }
             const next = Math.min(
-              at + 1000,
+              nextPollAt,
               cutoff,
               verifying?.until ?? Infinity,
             );
@@ -418,8 +474,18 @@ export function createConciergeRecycleController({
               recycleHandoffDue: () => due,
               onSession(id) {
                 previousSessionId = sessionId = id;
-                const { signalAbortCounts: _aborts, ...prior } = status;
-                status = prior;
+                blockReasons.clear();
+                const {
+                  signalAbortCounts: _aborts,
+                  signalBlockReasons: _blocks,
+                  screenUntrustedReason,
+                  ...prior
+                } = status;
+                status = {
+                  ...prior,
+                  ...(prior.lastSignalOutcome === "aborted:screen-untrusted" &&
+                    screenUntrustedReason && { screenUntrustedReason }),
+                };
               },
               onSandboxStarted(at, lifetime) {
                 const deadline = at + lifetime;

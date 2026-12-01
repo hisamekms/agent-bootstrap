@@ -7940,6 +7940,20 @@ export function createHostPanel(
           `直近の Concierge 自動引き継ぎ通知（${concierge.lastSignalOutcome ?? "none"}）`,
         ),
       );
+    if (concierge?.signalBlockReasons?.length)
+      lifecycleNotice.append(
+        textElement(
+          "p",
+          `自動引き継ぎ通知を見送った理由（${concierge.signalBlockReasons.join(", ")}）`,
+        ),
+      );
+    if (concierge?.screenUntrustedReason)
+      lifecycleNotice.append(
+        textElement(
+          "p",
+          `Concierge の端末画面を検証できなかった理由（${concierge.screenUntrustedReason}）`,
+        ),
+      );
     if (concierge?.lastRecycle) {
       const { at, result } = concierge.lastRecycle;
       lifecycleNotice.append(

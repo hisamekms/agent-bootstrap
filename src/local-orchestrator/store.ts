@@ -1,4 +1,16 @@
-import type { RecycleReason, SignalAbortReason } from "./concierge-recycle.ts";
+import {
+  SIGNAL_ABORT_REASONS,
+  type RecycleReason,
+  type SignalAbortReason,
+} from "./concierge-recycle.ts";
+import {
+  SIGNAL_BLOCK_REASONS,
+  type SignalBlockReason,
+} from "./concierge-terminal.ts";
+import {
+  SCREEN_UNTRUSTED_REASONS,
+  type ScreenUntrustedReason,
+} from "./terminal-screen.ts";
 import {
   MEMORY_CAP,
   MEMORY_SESSION_WRITES,
@@ -8799,9 +8811,18 @@ ${result.tail}`,
     signalId: string,
     phase: "paste" | "submitted" | "aborted" = "paste",
     abortReason?: SignalAbortReason,
+    screenReason?: ScreenUntrustedReason,
   ): void {
     const id = identifier(sessionId);
-    if (!isLifecycleSignalId(signalId)) throw new ContractError();
+    if (
+      !isLifecycleSignalId(signalId) ||
+      (abortReason !== undefined &&
+        (phase !== "aborted" || !SIGNAL_ABORT_REASONS.includes(abortReason))) ||
+      (screenReason !== undefined &&
+        (abortReason !== "screen-untrusted" ||
+          !SCREEN_UNTRUSTED_REASONS.includes(screenReason)))
+    )
+      throw new ContractError();
     this.#write((at) => {
       if (!this.isActiveConciergeSession(id))
         throw new OrchestratorStoreError("session-inactive");
@@ -8812,7 +8833,43 @@ ${result.tail}`,
           : `concierge.signal-${phase}`,
         "session",
         id,
-        { signalId, reason: "recycle", ...(abortReason && { abortReason }) },
+        {
+          signalId,
+          reason: "recycle",
+          ...(abortReason && { abortReason }),
+          ...(screenReason && { screenReason }),
+        },
+        { sessionId: id },
+      );
+    });
+  }
+
+  recordConciergeSignalBlocked(
+    sessionId: string,
+    blockReason: SignalBlockReason,
+    screenReason?: ScreenUntrustedReason,
+  ): void {
+    const id = identifier(sessionId);
+    if (
+      !SIGNAL_BLOCK_REASONS.includes(blockReason) ||
+      (screenReason !== undefined &&
+        (blockReason !== "screen-untrusted" ||
+          !SCREEN_UNTRUSTED_REASONS.includes(screenReason)))
+    )
+      throw new ContractError();
+    this.#write((at) => {
+      if (!this.isActiveConciergeSession(id))
+        throw new OrchestratorStoreError("session-inactive");
+      this.#event(
+        at,
+        "concierge.signal-blocked",
+        "session",
+        id,
+        {
+          reason: "recycle",
+          blockReason,
+          ...(screenReason && { screenReason }),
+        },
         { sessionId: id },
       );
     });

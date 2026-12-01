@@ -344,6 +344,115 @@ test("exports only validated base tree removal fields", () => {
   }
 });
 
+test("exports only recognized Concierge signal reason codes", () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "lo-analysis-"));
+  const db = join(root, "state.db");
+  const obs = join(root, "export");
+  const store = OrchestratorStore.open(db, null);
+  try {
+    const { id } = store.startSession("Concierge", randomUUID());
+    const signalId = "a".repeat(32);
+    store.recordConciergeSignalBlocked(
+      id,
+      "screen-untrusted",
+      "unsupported-control",
+    );
+    store.recordConciergeSignalBlocked(id, "dialog-visible");
+    store.recordConciergeSignal(
+      id,
+      signalId,
+      "aborted",
+      "screen-untrusted",
+      "scroll-region",
+    );
+    store.recordConciergeSignal(id, signalId, "aborted", "echo-unverified");
+
+    const { Database } = createRequire(import.meta.url)("bun:sqlite");
+    const raw = new Database(db);
+    try {
+      for (const kind of [
+        "concierge.signal-blocked",
+        "concierge.signal-aborted",
+      ])
+        raw.run(
+          `INSERT INTO events (id, at, kind, subject_kind, subject_id, session_id, data)
+           VALUES (?, ?, ?, 'session', ?, ?, ?)`,
+          randomUUID(),
+          new Date().toISOString(),
+          kind,
+          id,
+          id,
+          JSON.stringify({
+            blockReason: "unknown-block",
+            abortReason: "unknown-abort",
+            screenReason: "unknown-screen",
+            row: "private text",
+            signalId,
+          }),
+        );
+    } finally {
+      raw.close();
+    }
+
+    exportOrchestrator(db, obs);
+    const events = join(obs, "orchestrator", "events");
+    const rows = jsonlFiles(events)
+      .flatMap((file) =>
+        readFileSync(join(events, file), "utf8").trimEnd().split("\n"),
+      )
+      .map((line) => JSON.parse(line))
+      .filter(({ kind }) => kind.startsWith("concierge.signal-"))
+      .map(
+        ({
+          sequence: _sequence,
+          id: _id,
+          at: _at,
+          subject_kind: _subject_kind,
+          subject_id: _subject_id,
+          session_id: _session_id,
+          execution_id: _execution_id,
+          generation: _generation,
+          ...fields
+        }) => fields,
+      );
+    assert.deepEqual(rows, [
+      {
+        kind: "concierge.signal-blocked",
+        block_reason: "screen-untrusted",
+        screen_reason: "unsupported-control",
+      },
+      {
+        kind: "concierge.signal-blocked",
+        block_reason: "dialog-visible",
+        screen_reason: null,
+      },
+      {
+        kind: "concierge.signal-aborted",
+        abort_reason: "screen-untrusted",
+        screen_reason: "scroll-region",
+      },
+      {
+        kind: "concierge.signal-aborted",
+        abort_reason: "echo-unverified",
+        screen_reason: null,
+      },
+      {
+        kind: "concierge.signal-blocked",
+        block_reason: null,
+        screen_reason: null,
+      },
+      {
+        kind: "concierge.signal-aborted",
+        abort_reason: null,
+        screen_reason: null,
+      },
+    ]);
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("discovers registered targets after a worktree disappears", async () => {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "lo-analysis-"));
   try {
