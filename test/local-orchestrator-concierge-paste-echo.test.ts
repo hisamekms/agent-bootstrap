@@ -1,0 +1,184 @@
+import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
+import { test } from "node:test";
+import { createConciergeTerminalHub } from "../src/local-orchestrator/concierge-terminal.ts";
+
+const directory = new URL("./fixtures/claude-code-paste/", import.meta.url);
+const signalId = "abcdefghijklmnopabcdefghijklmnop";
+
+type Capture = {
+  cols: number;
+  rows: number;
+  pasted: string;
+  startup: string;
+  echo: string;
+  afterInterrupt: string;
+};
+
+function capture(name: string): Capture {
+  return JSON.parse(readFileSync(new URL(name, directory), "utf8"));
+}
+
+function terminal(fixture: Capture) {
+  const hub = createConciergeTerminalHub({ managed: true });
+  const writes: string[] = [];
+  hub.start({
+    terminal: {
+      write(data) {
+        writes.push(Buffer.from(data).toString());
+      },
+      resize() {},
+    },
+    finished: new Promise(() => {}),
+  });
+  hub.resize(fixture.cols, fixture.rows);
+  hub.data(Buffer.from(fixture.startup));
+  return { hub, writes };
+}
+
+const idleCaptures = readdirSync(directory).filter((name) =>
+  /^idle-.*\.json$/u.test(name),
+);
+assert.ok(idleCaptures.length);
+
+for (const name of idleCaptures) {
+  const fixture = capture(name);
+  const echo = Buffer.from(fixture.echo);
+  for (const chunkSize of [echo.length, 1, 7]) {
+    test(`${name} verifies the echo delivered in ${chunkSize}-byte chunks`, () => {
+      const { hub, writes } = terminal(fixture);
+      assert.equal(hub.canPasteLifecycleSignal, true);
+      hub.pasteLifecycleSignal(signalId, () => true);
+      assert.deepEqual(writes, [fixture.pasted]);
+      for (let offset = 0; offset < echo.length; offset += chunkSize)
+        hub.data(echo.subarray(offset, offset + chunkSize));
+      assert.equal(hub.lifecycleSignalVerification(), "echoed");
+      hub.submitLifecycleSignal();
+      assert.deepEqual(writes, [fixture.pasted, "\r"]);
+    });
+  }
+
+  test(`${name} invalidates its verified echo after interruption`, () => {
+    const { hub, writes } = terminal(fixture);
+    hub.pasteLifecycleSignal(signalId, () => true);
+    hub.data(echo);
+    assert.equal(hub.lifecycleSignalVerification(), "echoed");
+    hub.data(Buffer.from(fixture.afterInterrupt));
+    assert.equal(hub.lifecycleSignalVerification(), "waiting");
+    hub.abortLifecycleSignal(true);
+    assert.deepEqual(writes, [fixture.pasted]);
+  });
+}
+
+const idle = capture("idle-120x36.json");
+const sync = capture("idle-120x36-sync.json");
+
+const variations = [
+  [
+    "different signal ID",
+    idle,
+    idle.echo.replace(signalId, "p" + signalId.slice(1)),
+  ],
+  ["extra text", idle, idle.echo.replace("\x1b[7m", "x\x1b[7m")],
+  [
+    "cursor before the end",
+    idle,
+    idle.echo.replace("\x1b[7m ", "\x1b[7m\x1b[1D."),
+  ],
+  ["two inverse cells", idle, idle.echo.replace("\x1b[7m ", "\x1b[7m  ")],
+  [
+    "truncated before the bottom border",
+    idle,
+    idle.echo.slice(0, idle.echo.indexOf("─")),
+  ],
+  [
+    "unfinished synchronized output",
+    sync,
+    sync.echo.slice(0, -"\x1b[?2026l".length),
+  ],
+] as const;
+
+for (const [name, fixture, echo] of variations) {
+  test(`waits on ${name}`, () => {
+    const { hub, writes } = terminal(fixture);
+    hub.pasteLifecycleSignal(signalId, () => true);
+    hub.data(Buffer.from(echo));
+    assert.equal(hub.lifecycleSignalVerification(), "waiting");
+    assert.throws(() => hub.submitLifecycleSignal(), /not verified/);
+    hub.abortLifecycleSignal(true);
+    assert.deepEqual(writes, [fixture.pasted]);
+  });
+}
+
+test("existing input is allowed at paste time but leftover draft text blocks Enter", () => {
+  const { hub, writes } = terminal(idle);
+  hub.data(Buffer.from("\x1b[113Gdraft\x1b[3G"));
+  assert.equal(hub.canPasteLifecycleSignal, true);
+  hub.pasteLifecycleSignal(signalId, () => true);
+  hub.data(Buffer.from(idle.echo));
+  assert.equal(hub.lifecycleSignalVerification(), "waiting");
+  hub.abortLifecycleSignal(true);
+  assert.deepEqual(writes, [idle.pasted]);
+});
+
+for (const cleanup of [
+  "",
+  "\x1b[2K",
+  "\r\n".repeat(36) + idle.startup + idle.echo,
+]) {
+  test(`a dialog below the input blocks Enter and erase (cleanup length ${cleanup.length})`, () => {
+    const { hub, writes } = terminal(idle);
+    hub.pasteLifecycleSignal(signalId, () => true);
+    hub.data(Buffer.from(idle.echo));
+    assert.equal(hub.lifecycleSignalVerification(), "echoed");
+    // Write the words out of order so only the screen can see the marker.
+    hub.data(Buffer.from("\x1b[19;8Hwant\x1b[1GDo\x1b[4Gyou" + cleanup));
+    assert.equal(hub.lifecycleSignalVerification(), "dialog-marker");
+    assert.throws(() => hub.submitLifecycleSignal(), /not verified/);
+    hub.abortLifecycleSignal(true);
+    assert.deepEqual(writes, [idle.pasted]);
+  });
+}
+
+test("a full final text row allows the inverse cursor on the next input row", () => {
+  const { hub, writes } = terminal(idle);
+  hub.pasteLifecycleSignal(signalId, () => true);
+  const text = idle.pasted.slice("\x1b[200~".length, -"\x1b[201~".length);
+  const border = "─".repeat(idle.cols);
+  const first = text.slice(0, idle.cols - 2);
+  const last = text.slice(first.length);
+  hub.data(
+    Buffer.from(
+      `\x1b[2J\x1b[H${border}\r\n❯\u00a0${first}\r\n\x1b[${idle.cols - last.length + 1}G${last}` +
+        `\r\n  \x1b[7m \x1b[27m\r\n${border}\r\n  ⏵⏵ auto mode on`,
+    ),
+  );
+  assert.equal(hub.lifecycleSignalVerification(), "echoed");
+  hub.submitLifecycleSignal();
+  assert.deepEqual(writes, [idle.pasted, "\r"]);
+});
+
+test("the raw output fallback recognizes a marker separated by CSI", () => {
+  const { hub } = terminal(idle);
+  hub.pasteLifecycleSignal(signalId, () => true);
+  hub.data(Buffer.from(idle.echo));
+  hub.data(Buffer.from("\x1b[19;1HDo\x1b[1Gyou\x1b[1Gwant"));
+  assert.equal(hub.lifecycleSignalVerification(), "dialog-marker");
+});
+
+test("workspace trust wording drawn with CHA blocks paste beside a valid box", () => {
+  const { hub } = terminal(idle);
+  assert.equal(hub.canPasteLifecycleSignal, true);
+  hub.data(Buffer.from("\x1b[19;1HQuick\x1b[7Gsafety\x1b[14Gcheck"));
+  assert.equal(hub.canPasteLifecycleSignal, false);
+});
+
+test("the workspace trust dialog has no safe input box", () => {
+  const { hub, writes } = terminal(capture("trust-dialog-120x36.json"));
+  assert.equal(hub.canPasteLifecycleSignal, false);
+  assert.throws(
+    () => hub.pasteLifecycleSignal(signalId, () => true),
+    /unavailable/,
+  );
+  assert.deepEqual(writes, []);
+});

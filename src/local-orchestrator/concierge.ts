@@ -91,7 +91,10 @@ import {
 } from "./claude-config.ts";
 import { orchestratorMcp, SECRET_EXECUTOR_SHELL } from "./claude-policy.ts";
 import { HostApiServer, type HostApiOptions } from "./host-api.ts";
-import type { ConciergeTerminalHub } from "./concierge-terminal.ts";
+import {
+  conciergeTerminalSize,
+  type ConciergeTerminalHub,
+} from "./concierge-terminal.ts";
 import { gitCommit } from "./model.ts";
 import { parseAllowedOrigin } from "./dev-bridge.ts";
 import { ActorRunner } from "./runner.ts";
@@ -1314,8 +1317,7 @@ export async function startConcierge(
                 ...(options.signal ? { signal: options.signal } : {}),
               },
               {
-                cols: 120,
-                rows: 36,
+                ...conciergeTerminalSize,
                 data(chunk) {
                   if (!options.signal?.aborted) options.terminal?.data(chunk);
                 },
