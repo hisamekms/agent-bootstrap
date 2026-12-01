@@ -937,6 +937,9 @@ export async function startConcierge(
       mountDir: snapshotDir,
       store,
       ...(config.publish && { publish: config.publish }),
+      ...(config.concierge?.baseTreesMaxBytes !== undefined && {
+        maxTreeBytes: config.concierge.baseTreesMaxBytes,
+      }),
       ...(deps.liveBaseProvider && { provider: deps.liveBaseProvider }),
       readLocal: () => localMainCommit(repoRoot),
       extract: (dir, commit, goalRepository) =>

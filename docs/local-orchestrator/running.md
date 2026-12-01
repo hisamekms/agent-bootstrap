@@ -143,8 +143,16 @@ of file data or 200,000 entries are refused with `snapshot-too-large`. At
 start, a failed or skipped remote check falls back to local `main`, and
 the host keeps following local `main` until a remote check succeeds. Goals
 drafted meanwhile use local commits; `session.snapshot` shows the source. Each
-check removes commit directories swapped out more than 15 minutes earlier,
-unless a pending Goal proposal from this session was drafted against them.
+check removes trees retired for more than 15 minutes unless a pending Goal
+proposal uses them. The best-effort cap defaults to 4 GiB and counts the
+logical size of regular files. Over the cap, the host keeps the current tree
+and guarantees the 15-minute grace period only for the most recently retired
+tree. It removes other trees oldest first, starting with those without pending
+proposals. It keeps pending trees if the always-kept trees alone exceed the cap.
+The host writes `session.base-tree-removed` before it starts removing a tree.
+If removal fails, a later check may record it again. Deletion runs in the
+background. Previous-session directories are swept after 15 minutes and other
+leftover snapshot directories after 24 hours.
 
 Each Goal proposal records the commit the Concierge saw when it drafted
 the proposal (`snapshotCommit` in `goal.proposed`). Approval uses that
@@ -1444,6 +1452,11 @@ the host executes and grants, including `hostChecks`, `secretEnv`, auth,
 mounts, egress, environment, verification argv and triggers, and
 `publish.remote`. A browser session cannot change host execution, which
 secrets or network it grants, or where it publishes.
+
+Set `concierge.baseTreesMaxBytes` in user configuration or the target's
+private `local.json` to an integer from 0 to 1 TiB in bytes. The target's
+setting takes precedence. For example, a cap of 2 GiB is
+`{ "version": 1, "concierge": { "baseTreesMaxBytes": 2147483648 } }`.
 
 The target's `state.db` holds Workplace-editable judgement policy, including
 delegation defaults, delegation rules and project instructions. The operator

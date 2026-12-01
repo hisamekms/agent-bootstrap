@@ -1,7 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { renameSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
-import { mkdir, mkdtemp, rename, rm } from "node:fs/promises";
-import { join } from "node:path";
+import {
+  lstatSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+} from "node:fs";
+import { lstat, mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+import { checkDirectory } from "../config/layers.ts";
 import {
   InstructionLayerError,
   readProjectInstructionLayer,
@@ -18,6 +25,7 @@ import type { ConciergeSnapshot, conciergeContext } from "./concierge.ts";
 import { gitCommit } from "./model.ts";
 import {
   OrchestratorStoreError,
+  snapshotDirectoryId,
   type OrchestratorStore,
   type SessionBaseFailureCode,
   type SessionSnapshotSource,
@@ -27,6 +35,8 @@ import { ensurePrivateRepository } from "./tasks.ts";
 export const LIVE_BASE_POLL_MS = 60_000;
 export const LIVE_BASE_ON_DEMAND_MS = 10_000;
 export const LIVE_BASE_GRACE_MS = 15 * 60_000;
+export const LIVE_BASE_ORPHAN_MS = 24 * 60 * 60_000;
+export const LIVE_BASE_MAX_TREE_BYTES = 4 * 1024 ** 3;
 export const LIVE_BASE_RETRY_MS = 10 * 60_000;
 
 type PlannerContext = Awaited<ReturnType<typeof conciergeContext>>;
@@ -46,12 +56,15 @@ export interface LiveBaseOptions {
     OrchestratorStore,
     | "getProjectInstructions"
     | "hostCheckJob"
+    | "isActiveConciergeSession"
     | "pendingGoalSnapshotCommits"
     | "recordSessionBaseEvent"
     | "recordSessionSnapshot"
   >;
   readonly publish?: Partial<PublishConfig>;
   readonly provider?: BaseProvider;
+  readonly maxTreeBytes?: number;
+  readonly remove?: typeof rm;
   readonly readLocal: () => Promise<string>;
   readonly extract: (
     dir: string,
@@ -67,6 +80,31 @@ export interface LiveBaseOptions {
 }
 
 const localSource = { source: "local-main" } as const;
+const discardPrefix = ".discard-";
+const tempPrefix = ".tmp-";
+
+// Count logical bytes of regular files only. Directories and links cost zero.
+async function treeBytes(path: string): Promise<number> {
+  const info = await lstat(path);
+  if (info.isFile()) return info.size;
+  if (!info.isDirectory()) return 0;
+  let bytes = 0;
+  for (const name of await readdir(path))
+    bytes += await treeBytes(join(path, name));
+  return bytes;
+}
+
+function ownedDirectory(path: string) {
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  return info?.isDirectory() && info.uid === process.getuid?.()
+    ? info
+    : undefined;
+}
+
+function ownedSnapshotParent(path: string): boolean {
+  checkDirectory(path);
+  return !!ownedDirectory(path);
+}
 
 export class LiveBase {
   readonly #options: LiveBaseOptions;
@@ -80,16 +118,19 @@ export class LiveBase {
       context: PlannerContext;
       assembleLayers: AssembleLayers;
       retiredAt: number;
+      bytes: number;
     }
   >();
   readonly #discarded = new Set<string>();
   readonly #retryAt = new Map<string, number>();
   #commit: string | undefined;
+  #latestRetired: string | undefined;
   #layers: ReturnType<AssembleLayers> | undefined;
   #source: SessionSnapshotSource["source"] | undefined;
   #rollback: { current: string; link: string | undefined } | undefined;
   #checkedAt = -Infinity;
   #flight: Promise<void> | undefined;
+  #drain: Promise<void> | undefined;
   #clearPoll: (() => void) | undefined;
   #stopped = false;
 
@@ -125,6 +166,7 @@ export class LiveBase {
     this.#stopped = true;
     this.#clearPoll?.();
     await this.#flight?.catch(() => {});
+    await this.#drain?.catch(() => {});
   }
 
   refresh(): Promise<void> {
@@ -132,6 +174,7 @@ export class LiveBase {
     return (this.#flight ??= this.#refresh().finally(() => {
       this.#checkedAt = this.#clock();
       this.#flight = undefined;
+      this.#startDrain();
     }));
   }
 
@@ -186,8 +229,10 @@ export class LiveBase {
       if (!this.#stopped && this.#source !== "remote")
         await this.#check(localSource);
     } finally {
-      if (!this.#stopped && !this.#rollback)
+      if (!this.#stopped && !this.#rollback) {
         await this.#prune().catch(() => {});
+        await this.#sweepSnapshots().catch(() => {});
+      }
     }
   }
 
@@ -302,7 +347,10 @@ export class LiveBase {
       }
       this.#commit = commit;
       this.#source = source.source;
-      if (previous) this.#trees.get(previous)!.retiredAt = this.#clock();
+      if (previous && previous !== commit) {
+        this.#trees.get(previous)!.retiredAt = this.#clock();
+        this.#latestRetired = previous;
+      }
     } catch (error) {
       if (
         this.#stopped ||
@@ -332,26 +380,19 @@ export class LiveBase {
     if (this.#trees.has(commit)) return;
     const { reassemble: assembleLayers } =
       await this.#options.readLayers(commit);
-    const temp = await mkdtemp(join(this.#commits, ".tmp-"));
-    try {
-      const snapshot = await this.#options.extract(
-        temp,
-        commit,
-        goalRepository,
-      );
-      if (snapshot.dir !== temp || snapshot.commit !== commit)
-        throw new Error("Concierge snapshot mismatch");
-      const context = await this.#options.context(snapshot);
-      await rename(temp, join(this.#commits, commit));
-      this.#trees.set(commit, {
-        context,
-        assembleLayers,
-        retiredAt: this.#clock(),
-      });
-    } catch (error) {
-      await rm(temp, { recursive: true, force: true }).catch(() => {});
-      throw error;
-    }
+    const temp = await mkdtemp(join(this.#commits, tempPrefix));
+    const snapshot = await this.#options.extract(temp, commit, goalRepository);
+    if (snapshot.dir !== temp || snapshot.commit !== commit)
+      throw new Error("Concierge snapshot mismatch");
+    const bytes = await treeBytes(temp);
+    const context = await this.#options.context(snapshot);
+    await rename(temp, join(this.#commits, commit));
+    this.#trees.set(commit, {
+      context,
+      assembleLayers,
+      retiredAt: this.#clock(),
+      bytes,
+    });
   }
 
   #createLink(commit: string): string {
@@ -370,31 +411,166 @@ export class LiveBase {
   }
 
   async #prune(): Promise<void> {
-    const { store, sessionId } = this.#options;
+    const {
+      store,
+      sessionId,
+      maxTreeBytes = LIVE_BASE_MAX_TREE_BYTES,
+    } = this.#options;
+    if (this.#stopped || !this.#ownsCommitDirectory()) return;
+    const entries = await readdir(this.#commits);
+    if (this.#stopped || !this.#ownsCommitDirectory()) return;
+    for (const entry of entries) {
+      if (!entry.startsWith(tempPrefix) && !entry.startsWith(discardPrefix))
+        continue;
+      const path = join(this.#commits, entry);
+      if (ownedDirectory(path)) this.#discarded.add(path);
+    }
+
     const pending = new Set(store.pendingGoalSnapshotCommits(sessionId));
     const cutoff = this.#clock() - LIVE_BASE_GRACE_MS;
-    for (const [commit, { retiredAt }] of this.#trees) {
-      if (this.#stopped) return;
-      if (commit === this.#commit || retiredAt >= cutoff || pending.has(commit))
-        continue;
-      const discarded = join(this.#commits, `.tmp-${randomUUID()}`);
-      try {
-        // Retire the tree atomically so a failed recursive removal cannot
-        // leave a partial snapshot available for reuse by commit.
-        await rename(join(this.#commits, commit), discarded);
-        this.#discarded.add(discarded);
-        this.#trees.delete(commit);
-      } catch {
-        // Retry on a subsequent refresh.
+    const candidates: [commit: string, retiredAt: number, bytes: number][] = [];
+    let protectedBytes = 0;
+    for (const [commit, { retiredAt, bytes }] of this.#trees) {
+      if (
+        commit === this.#commit ||
+        (commit === this.#latestRetired && retiredAt >= cutoff)
+      )
+        protectedBytes += bytes;
+      else if (
+        retiredAt >= cutoff ||
+        pending.has(commit) ||
+        !this.#discardTree(commit, bytes, "retired")
+      )
+        candidates.push([commit, retiredAt, bytes]);
+    }
+    let total = 0;
+    for (const { bytes } of this.#trees.values()) total += bytes;
+    if (total > maxTreeBytes) {
+      candidates.sort(
+        ([a, aTime], [b, bTime]) =>
+          Number(pending.has(a)) - Number(pending.has(b)) || aTime - bTime,
+      );
+      for (const [commit, , bytes] of candidates) {
+        if (total <= maxTreeBytes) break;
+        if (protectedBytes > maxTreeBytes && pending.has(commit)) break;
+        if (!this.#discardTree(commit, bytes, "over-cap")) break;
+        total -= bytes;
       }
     }
+  }
+
+  #startDrain(): void {
+    if (this.#stopped || this.#drain || !this.#discarded.size) return;
+    this.#drain = this.#removeDiscarded().finally(() => {
+      this.#drain = undefined;
+      this.#startDrain();
+    });
+  }
+
+  async #removeDiscarded(): Promise<void> {
+    const { mountDir, remove = rm } = this.#options;
     for (const discarded of this.#discarded) {
       if (this.#stopped) return;
       try {
-        await rm(discarded, { recursive: true, force: true });
-        this.#discarded.delete(discarded);
+        const own = dirname(discarded) === this.#commits;
+        if (
+          own
+            ? !this.#ownsCommitDirectory()
+            : !ownedSnapshotParent(dirname(mountDir))
+        )
+          continue;
+        const info = ownedDirectory(discarded);
+        if (info && (own || (info.mode & 0o777) === 0o700))
+          await remove(discarded, { recursive: true, force: true });
       } catch {
-        // Retry on a subsequent refresh.
+        // A later scan retries paths left on disk.
+      } finally {
+        this.#discarded.delete(discarded);
+      }
+    }
+  }
+
+  #ownsCommitDirectory(): boolean {
+    const { mountDir } = this.#options;
+    return !!(
+      ownedSnapshotParent(dirname(mountDir)) &&
+      ownedDirectory(mountDir) &&
+      ownedDirectory(this.#commits)
+    );
+  }
+
+  #discardTree(commit: string, bytes: number, reason: "retired" | "over-cap") {
+    const { store, sessionId } = this.#options;
+    const path = join(this.#commits, commit);
+    try {
+      if (ownedDirectory(path)) {
+        store.recordSessionBaseEvent(sessionId, {
+          kind: "base-tree-removed",
+          reason,
+          commit,
+          bytes,
+        });
+        // Isolate an audited tree before recursive deletion, which can fail
+        // partway through. A later refresh can then materialize this commit.
+        const discarded = join(this.#commits, discardPrefix + randomUUID());
+        renameSync(path, discarded);
+        this.#discarded.add(discarded);
+      }
+      this.#trees.delete(commit);
+      if (commit === this.#latestRetired) this.#latestRetired = undefined;
+      return true;
+    } catch {
+      // Leave the tree available and retry on a subsequent refresh.
+      return false;
+    }
+  }
+
+  async #sweepSnapshots(): Promise<void> {
+    const { store, sessionId, mountDir } = this.#options;
+    const parent = dirname(mountDir);
+    if (this.#stopped || !ownedSnapshotParent(parent)) return;
+    const now = Date.now();
+    for (const entry of await readdir(parent)) {
+      if (this.#stopped) return;
+      const discarded =
+        entry.startsWith(discardPrefix) &&
+        snapshotDirectoryId.test(entry.slice(discardPrefix.length));
+      if (
+        !discarded &&
+        (!snapshotDirectoryId.test(entry) ||
+          entry === sessionId ||
+          entry === basename(mountDir))
+      )
+        continue;
+      if (!ownedSnapshotParent(parent)) return;
+      try {
+        let path = join(parent, entry);
+        const info = ownedDirectory(path);
+        if (!info || (info.mode & 0o777) !== 0o700) continue;
+        if (!discarded) {
+          const previousSession = lstatSync(join(path, ".commits"), {
+            throwIfNoEntry: false,
+          })?.isDirectory();
+          const age = previousSession
+            ? LIVE_BASE_GRACE_MS
+            : LIVE_BASE_ORPHAN_MS;
+          if (
+            info.mtimeMs >= now - age ||
+            store.isActiveConciergeSession(entry)
+          )
+            continue;
+          store.recordSessionBaseEvent(sessionId, {
+            kind: "base-tree-removed",
+            reason: "previous-run",
+            entry,
+          });
+          const destination = join(parent, discardPrefix + randomUUID());
+          renameSync(path, destination);
+          path = destination;
+        }
+        this.#discarded.add(path);
+      } catch {
+        // Sweep failures leave other candidates available for this pass.
       }
     }
   }

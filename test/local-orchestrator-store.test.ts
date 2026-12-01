@@ -1,6 +1,6 @@
 import { INSTRUCTION_LAYER_MAX_BYTES } from "../src/instruction-layers.ts";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, test } from "node:test";
 import {
   mkdtempSync,
@@ -3230,6 +3230,75 @@ test("snapshot recording refuses an inactive session without writing an event", 
       .filter(({ kind }) => kind === "session.snapshot")
       .map(({ data }) => data),
     [{ snapshotCommit: original, source: "local-main" }],
+  );
+});
+
+test("base tree removals require an active Concierge session", () => {
+  const concierge = store.startSession("Concierge", "runtime-1").id;
+  const planner = store.startSession("Planner", "runtime-2").id;
+  const data = {
+    reason: "over-cap",
+    commit: "a".repeat(40),
+    bytes: 0,
+  } as const;
+  const event = {
+    kind: "base-tree-removed",
+    ...data,
+    path: "/private/path",
+  } as const;
+  store.recordSessionBaseEvent(concierge, event);
+  store.endSession(concierge);
+  for (const id of [concierge, planner, "missing"])
+    assert.throws(
+      () => store.recordSessionBaseEvent(id, event),
+      new OrchestratorStoreError("session-inactive"),
+    );
+  assert.deepEqual(
+    store
+      .listEvents({ limit: 10 })
+      .filter(({ kind }) => kind === "session.base-tree-removed")
+      .map(({ subjectId, sessionId, data }) => ({
+        subjectId,
+        sessionId,
+        data,
+      })),
+    [{ subjectId: concierge, sessionId: concierge, data }],
+  );
+});
+
+test("base tree removal events validate reason and field pairing before writing", () => {
+  const { id } = store.startSession("Concierge", "runtime-1");
+  const commit = "a".repeat(40);
+  const entry = randomUUID();
+  const invalid = [
+    { reason: "unknown", commit, bytes: 1 },
+    { reason: "retired", commit: "/private/path", bytes: 1 },
+    { reason: "retired", commit },
+    ...[-1, 0.5, Number.MAX_SAFE_INTEGER + 1, "1"].map((bytes) => ({
+      reason: "over-cap",
+      commit,
+      bytes,
+    })),
+    { reason: "over-cap", commit, bytes: 1, entry },
+    { reason: "previous-run", entry: "/private/path" },
+    { reason: "previous-run", entry: [entry] },
+    { reason: "previous-run", entry, commit },
+    { reason: "previous-run", entry, bytes: 0 },
+  ];
+  type BaseEvent = Parameters<OrchestratorStore["recordSessionBaseEvent"]>[1];
+  for (const data of invalid)
+    assert.throws(
+      () =>
+        store.recordSessionBaseEvent(id, {
+          kind: "base-tree-removed",
+          ...data,
+        } as BaseEvent),
+      ContractError,
+    );
+  assert.ok(
+    store
+      .listEvents({ subjectId: id, limit: 100 })
+      .every(({ kind }) => kind !== "session.base-tree-removed"),
   );
 });
 
