@@ -102,10 +102,18 @@ import type { TrustedHost } from "../trusted-host.ts";
 import { isBunProfile, type ProfileName } from "../sandbox-profiles.ts";
 import {
   allowsPath,
+  contentDigest,
   gitCommit,
   goalBranch,
   type IntegrationContent,
+  type VerificationSelection,
 } from "./model.ts";
+import {
+  checkVerificationSelection,
+  sameVerificationSelection,
+  VerificationDiffUnavailableError,
+  stepsIdentity,
+} from "./verification-steps.ts";
 import { rawReviewerAnswer, taskReviewerOutput } from "./reviewer-answer.ts";
 import {
   GoalBaseIneligibleError,
@@ -130,6 +138,7 @@ type ActorResult = Partial<ReturnType<typeof readClaudeRunMetrics>> & {
   code?: string;
   invocationId?: string;
   environmentArchiveDigest?: string;
+  verificationSelection?: VerificationSelection;
   tokens?: number;
   usage?: TokenUsage;
   isError?: boolean;
@@ -178,7 +187,7 @@ export interface TaskExecutor {
   open(task: Task): Promise<TaskFlow>;
   existingBase?(goalId: string): Promise<string | null>;
   diff(content: IntegrationContent): Promise<Uint8Array>;
-  integrate?(proposalId: string): Promise<void>;
+  integrate?(proposalId: string): Promise<void | "deferred">;
   resumeHostChecks?(): Promise<void>;
 }
 
@@ -573,6 +582,15 @@ export async function candidateDiffStat(
 
 class TaskError extends Error {}
 
+function verificationConfigDigest(verification: Verification | undefined) {
+  if (!verification?.steps) return;
+  return contentDigest([
+    verification.profile ?? "base",
+    verification.command.timeoutMs,
+    stepsIdentity(verification.steps, verification.command.argv[3] ?? "verify"),
+  ]);
+}
+
 export function createTaskExecutor(options: {
   repoRoot: string;
   directory: string;
@@ -582,6 +600,7 @@ export function createTaskExecutor(options: {
   worker: (profile: ProfileName) => RoleHarness;
   reviewer: RoleHarness;
   verification?: Verification;
+  readVerification?: () => Verification | undefined;
   commits?: CommitConvention;
   protectedPaths?: () => readonly string[];
   hostChecks?:
@@ -595,14 +614,18 @@ export function createTaskExecutor(options: {
   environment?: TaskEnvironmentOptions;
   scan?: CredentialScanner;
 }): TaskExecutor {
-  const { directory, repoRoot, store, host, verification, scan, commits } =
-    options;
+  const { directory, repoRoot, store, host, scan, commits } = options;
+  const readVerification =
+    options.readVerification ?? (() => options.verification);
   const readHostChecks = () =>
     typeof options.hostChecks === "function"
       ? options.hostChecks()
       : (options.hostChecks ?? []);
   const repository = join(directory, "repository.git");
-  const archiveDigest = ({ candidate }: PinnedCandidate) =>
+  const archiveDigest = (
+    { candidate }: PinnedCandidate,
+    verification: Verification | undefined,
+  ) =>
     hostCheckArchiveDigest(
       options.environment,
       repository,
@@ -615,6 +638,7 @@ export function createTaskExecutor(options: {
     git: LocalGitIntegration,
     journal: IntegrationJournal,
     declarations: readonly HostCheckDeclaration[] = [],
+    { verification } = { verification: readVerification() },
   ) {
     const goal = store.getGoal(task.goalId);
     const instructionLayersBase =
@@ -775,6 +799,10 @@ export function createTaskExecutor(options: {
           ? {
               verification: {
                 ...verification,
+                ...(verification.steps && {
+                  changes: ({ base, candidate }: PinnedCandidate) =>
+                    git.candidateChanges(base, candidate),
+                }),
                 command: {
                   ...verification.command,
                   timeoutMs: Math.min(
@@ -820,7 +848,9 @@ export function createTaskExecutor(options: {
         ? {
             async verify(id, observed) {
               verificationResult = observed;
-              const { passed, failure } = await integration.verifyCandidate(id);
+              const { passed, failure, selection } =
+                await integration.verifyCandidate(id);
+              if (selection) observed.verificationSelection = selection;
               if (failure) observed.code = failure;
               if (passed && observed.environmentArchiveDigest !== undefined) {
                 const { candidate } = await integration.currentCandidate();
@@ -866,7 +896,7 @@ export function createTaskExecutor(options: {
           declarations,
           protectedPaths: (pin: PinnedCandidate) =>
             integration.protectedPaths(pin),
-          archiveDigest,
+          archiveDigest: (pin) => archiveDigest(pin, verification),
         },
       }),
     };
@@ -976,7 +1006,17 @@ export function createTaskExecutor(options: {
           const base = await git.branchHead();
           if (base !== content.base) return { reason: "stale-base" } as const;
           const journal = taskJournal(directory, task.id, task.retries);
-          const { integration } = taskFlow(task, git, journal);
+          const verification = readVerification();
+          const { integration } = taskFlow(task, git, journal, [], {
+            verification,
+          });
+          if (
+            !sameVerificationSelection(
+              await integration.verificationSelection(content),
+              content.verificationSelection,
+            )
+          )
+            return { reason: "approval-inputs-changed" } as const;
           if (!(await integration.reviewedPin(content)))
             return { reason: "candidate-changed" } as const;
           const changes = await git.candidateChanges(base, content.candidate);
@@ -987,7 +1027,7 @@ export function createTaskExecutor(options: {
               content,
             );
             let archiveFault: "archive-missing" | "archive-read" | undefined;
-            const archive = await archiveDigest(content).catch(
+            const archive = await archiveDigest(content, verification).catch(
               (error: unknown) => {
                 if (
                   run &&
@@ -1017,7 +1057,13 @@ export function createTaskExecutor(options: {
                 protectedPaths,
               );
               if (pin.digest === previous)
-                return { pin, declarations, archive, archiveFault };
+                return {
+                  pin,
+                  declarations,
+                  archive,
+                  archiveFault,
+                  profile: verification?.profile,
+                };
               const approval = await hostCheckApproval(
                 content,
                 required,
@@ -1116,7 +1162,7 @@ export function createTaskExecutor(options: {
                         options.environment,
                         repository,
                         content.candidate,
-                        verification?.profile,
+                        inputs.profile,
                       ),
                   })
                   .catch(() => emptyHostCheckOutcome("setup"));
@@ -1166,12 +1212,15 @@ export function createTaskExecutor(options: {
       }
     },
     integrate(proposalId) {
+      const verification = readVerification();
+      const planned = verificationConfigDigest(verification);
       return integrateApprovedProposal(
         store,
         directory,
         proposalId,
         verification !== undefined,
-        (task, git, journal) => taskFlow(task, git, journal).integration,
+        (task, git, journal) =>
+          taskFlow(task, git, journal, [], { verification }).integration,
         scan,
         options.environment?.autoBuild === true
           ? async (task, git, content) => {
@@ -1184,7 +1233,15 @@ export function createTaskExecutor(options: {
             }
           : undefined,
         readHostChecks,
-        archiveDigest,
+        (pin) => archiveDigest(pin, verification),
+        options.readVerification &&
+          (() => {
+            try {
+              return verificationConfigDigest(readVerification()) === planned;
+            } catch {
+              return false;
+            }
+          }),
       );
     },
     async diff(content) {
@@ -1482,6 +1539,7 @@ export async function runTask(
       }
       let verified = false;
       let verifiedArchiveDigest: string | null = null;
+      let verificationSelection: VerificationSelection | undefined;
       if (flow.verify) {
         const verify = flow.verify;
         const verification = await execute(
@@ -1490,6 +1548,7 @@ export async function runTask(
           undefined,
           async (runId, observed) => {
             const passed = await verify(runId, observed);
+            verificationSelection = observed.verificationSelection;
             verifiedArchiveDigest = observed.environmentArchiveDigest ?? null;
             if (!passed && observed.code === "verification-infrastructure")
               return {
@@ -1583,6 +1642,7 @@ export async function runTask(
         changedPaths,
         symlinks,
         verified,
+        ...(verificationSelection && { verificationSelection }),
         review: {
           result: "pass" as const,
           ...(review.value.notes ? { notes: review.value.notes } : {}),
@@ -1685,7 +1745,8 @@ export async function integrateApprovedProposal(
   ) => Promise<boolean>,
   readHostChecks?: () => readonly HostCheckDeclaration[],
   archiveDigest?: (pin: PinnedCandidate) => Promise<string | null>,
-): Promise<void> {
+  verificationConfigCurrent?: () => boolean,
+): Promise<void | "deferred"> {
   let resolveStale: (() => Promise<boolean>) | undefined;
   let isPreGitFailure: (() => Promise<boolean>) | undefined;
   let outcome: "completed" | "denied" | "uncertain";
@@ -1695,11 +1756,38 @@ export async function integrateApprovedProposal(
       store.approvedIntegration(proposalId);
     const content = proposal.content;
     const { branch, base, candidate, digest, changedPaths } = content;
+    // Removing step verification after approval must not integrate unverified.
+    if (!verified && content.verificationSelection) {
+      store.lapseIntegrationVerification(proposalId);
+      return;
+    }
     if (!verified && answerer.kind !== "human")
       throw new OrchestratorStoreError("approval-forbidden");
     const git = localGit(directory, branch);
     const journal = taskJournal(directory, task.id, task.retries);
     const integration = open(task, git, journal);
+    if (shouldResolveStale)
+      resolveStale = () =>
+        shouldResolveStale(task, git, content).catch(() => false);
+    const selection = await integration.verificationSelection(content);
+    if (!sameVerificationSelection(selection, content.verificationSelection)) {
+      // Validate the reviewed candidate even when a declaration change also
+      // changes the journal target. A moved branch uses the normal stale path.
+      if (
+        !(await integration.reviewedPin(content, {
+          forSelectionLapse: true,
+        }))
+      )
+        throw new TaskError("candidate-mismatch");
+      if ((await git.branchHead()) !== base)
+        throw new GitIntegrationError("stale-base");
+      if (
+        !checkVerificationSelection(selection, content.verificationSelection)
+      ) {
+        store.lapseIntegrationVerification(proposalId);
+        return;
+      }
+    }
     const pin = await integration.reviewedPin();
     if (
       !pin ||
@@ -1725,9 +1813,6 @@ export async function integrateApprovedProposal(
       );
 
     const protectedPaths = await integration.protectedPaths(pin);
-    if (shouldResolveStale)
-      resolveStale = () =>
-        shouldResolveStale(task, git, content).catch(() => false);
     if ((await git.branchHead()) !== base)
       throw new GitIntegrationError("stale-base");
     const required = readHostChecks
@@ -1814,16 +1899,31 @@ export async function integrateApprovedProposal(
           !events.some((event) => event.kind === "integration.authorized"),
         () => false,
       );
-    await integration.decide(pin, "approve", {
-      approvalId,
-      answererKind: answerer.kind,
-      delegated: answerer.kind === "human" && answerer.delegate !== undefined,
-      ...(humanReviewPaths.length && { humanReviewPaths }),
-      ...(protectedPaths.length
-        ? { acknowledgeProtected: protectedPaths }
-        : {}),
-    });
+    // A deferred reselection can leave the durable decision ready to reuse.
+    const previousDecision =
+      content.verificationSelection && (await journal.read()).at(-1);
+    if (
+      previousDecision?.kind !== "human.decided" ||
+      previousDecision.decision !== "approve" ||
+      previousDecision.approvalId !== approvalId ||
+      previousDecision.base !== base ||
+      previousDecision.candidate !== candidate ||
+      previousDecision.digest !== digest
+    )
+      await integration.decide(pin, "approve", {
+        approvalId,
+        answererKind: answerer.kind,
+        delegated: answerer.kind === "human" && answerer.delegate !== undefined,
+        ...(humanReviewPaths.length && { humanReviewPaths }),
+        ...(protectedPaths.length
+          ? { acknowledgeProtected: protectedPaths }
+          : {}),
+      });
     outcome = await integration.integrate(randomUUID(), {
+      ...(verificationConfigCurrent && { verificationConfigCurrent }),
+      ...(content.verificationSelection && {
+        verificationSelection: content.verificationSelection,
+      }),
       authorize: () =>
         store.assertIntegrationAuthorization(proposalId, approvalId),
       ...(verified
@@ -1877,6 +1977,13 @@ export async function integrateApprovedProposal(
             : last.reason;
     }
   } catch (error) {
+    if (error instanceof VerificationDiffUnavailableError) {
+      store.deferIntegrationForVerificationDiff(
+        proposalId,
+        isPreGitFailure !== undefined,
+      );
+      return "deferred";
+    }
     if (
       error instanceof OrchestratorStoreError &&
       [

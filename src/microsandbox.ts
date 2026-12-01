@@ -94,6 +94,7 @@ import {
   verificationDirectScript,
   verificationOutputScript,
   verificationRootCommandScript,
+  verificationStepCount,
   verificationSetupScript,
   verificationShellScript,
 } from "./verification-output.ts";
@@ -1590,10 +1591,13 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     const count = requested.length;
     boundedInteger(count, 128);
     const args = Array.from({ length: count }, (_, index) => requested[index]!);
+    const stepsWrapper = state.verification && verificationStepCount(args) > 0;
     if (
       args.some(
-        (arg) =>
-          typeof arg !== "string" || arg.length > 8192 || arg.includes("\0"),
+        (arg, index) =>
+          typeof arg !== "string" ||
+          (arg.length > 8192 && !(stepsWrapper && index === 2)) ||
+          arg.includes("\0"),
       )
     )
       invalid();
@@ -1601,12 +1605,13 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     // drops privileges before running the suite.
     const captureVerification =
       state.verification &&
-      args[0] === "/bin/sh" &&
-      args[1] === "-c" &&
-      ((args[2] === verificationCommandScript && args[3] === "verify") ||
-        (args[2] === verificationRootCommandScript &&
-          args[3] === "verify-root")) &&
-      args.length > 4;
+      (stepsWrapper ||
+        (args[0] === "/bin/sh" &&
+          args[1] === "-c" &&
+          args.length > 4 &&
+          ((args[2] === verificationCommandScript && args[3] === "verify") ||
+            (args[2] === verificationRootCommandScript &&
+              args[3] === "verify-root"))));
     const suite = state.verification
       ? [
           "/bin/sh",

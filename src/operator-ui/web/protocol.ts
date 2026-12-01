@@ -1324,6 +1324,34 @@ const proposalIdentity = [
   "diffStat",
 ];
 
+function validVerificationSteps(value: Record<string, unknown>) {
+  if (!Object.hasOwn(value, "verificationSteps")) return true;
+  const steps = value.verificationSteps;
+  return (
+    Array.isArray(steps) &&
+    count(steps.length, 1, 16) &&
+    steps.every(
+      (step) =>
+        record(step) &&
+        keys(step, [
+          "name",
+          "status",
+          "reason",
+          "matchedPaths",
+          "matchedPathsOmitted",
+        ]) &&
+        token(step.name, /^[a-z0-9][a-z0-9._-]{0,63}$/) &&
+        (step.status === "skipped"
+          ? step.reason === "no-trigger"
+          : step.status === "ran" &&
+            choice(step.reason, ["always", "matched", "diff-unavailable"])) &&
+        textList(step.matchedPaths, 512) &&
+        (!Object.hasOwn(step, "matchedPathsOmitted") ||
+          count(step.matchedPathsOmitted, 1, 10_000)),
+    )
+  );
+}
+
 function isHostCheckEvidence(value: Record<string, unknown>) {
   const { diff, checks } = value;
   return (
@@ -1336,6 +1364,7 @@ function isHostCheckEvidence(value: Record<string, unknown>) {
       "humanReviewPaths",
       "humanReviewPathsOmitted",
       "checks",
+      "verificationSteps",
       "approvalDigest",
       "exposure",
       "patch",
@@ -1344,6 +1373,7 @@ function isHostCheckEvidence(value: Record<string, unknown>) {
       "maskedFields",
     ]) &&
     value.maskedFields === undefined &&
+    validVerificationSteps(value) &&
     (value.title === undefined || plainText(value.title)) &&
     value.gate === "host-check" &&
     value.effectivePolicy === "human" &&
@@ -1521,7 +1551,9 @@ export function isProposal(value: unknown): value is Proposal {
         "protectedDigest",
         "hostChecksPassed",
         "verified",
+        "verificationSteps",
       ]) &&
+      validVerificationSteps(value) &&
       (["protectedPaths", "humanReviewPaths", "protectedDigest"].every(
         (key) => !Object.hasOwn(value, key),
       ) ||

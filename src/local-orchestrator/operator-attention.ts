@@ -110,6 +110,7 @@ const failureLabels = new Map([
   ["unsafe-input-symlink", "入力のシンボリックリンクが不正"],
   ["verification-failed", "検証の失敗"],
   ["verification-infrastructure", "検証環境の失敗"],
+  ["verification-selection-changed", "検証手順の選択が変更されました"],
   ["volume-detached", "ボリュームの切断"],
 ]);
 

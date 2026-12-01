@@ -16,6 +16,7 @@
     "test/**/*.ts",
     "bin/**/*.ts",
     "spike/images/build-profile.ts",
-    "spike/local-orchestrator/concierge.ts"
+    "spike/local-orchestrator/concierge.ts",
+    "spike/local-orchestrator/verification-steps-smoke.ts"
   ]
 }

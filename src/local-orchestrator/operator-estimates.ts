@@ -126,6 +126,8 @@ interface TaskTiming {
   activeExecution?: TimelineEvent;
   lastReviewMode?: "review" | "verification";
   failureCode?: string;
+  integrationNotice?:
+    "verification-selection-changed" | "verification-diff-unavailable";
   missingEnvironmentRole?: TimelineEvent["missingEnvironmentRole"];
 }
 
@@ -141,6 +143,14 @@ export function taskTimings(events: readonly TimelineEvent[]) {
       tasks.set(taskId, task);
     }
     if (event.executionStatus === "running") task.activeExecution = event;
+    if (status) {
+      if (
+        event.code === "verification-selection-changed" ||
+        event.code === "verification-diff-unavailable"
+      )
+        task.integrationNotice = event.code;
+      else delete task.integrationNotice;
+    }
     if (status === "failed" || status === "cancelled") {
       task.endedAt = at;
       if (status === "failed" && event.code) {

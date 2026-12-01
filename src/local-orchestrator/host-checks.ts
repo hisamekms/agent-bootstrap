@@ -14,6 +14,7 @@ import {
   integer,
   scopePath,
   string,
+  triggerPaths,
   unique,
   validateIntegrationContent,
   type IntegrationContent,
@@ -237,7 +238,7 @@ export function parseHostChecks(
         );
       const paths = boundedArray(raw.triggers, triggerKey, 1, 64, next);
       try {
-        triggers = paths.map(scopePath);
+        triggers = triggerPaths(paths);
       } catch {
         invalid(triggerKey, "Use relative scope paths.", next);
       }
@@ -399,7 +400,13 @@ export function matchHostCheck(
   declaration: HostCheckDeclaration,
   changes: readonly ChangedPath[],
 ): { required: boolean; matched: string[] } {
-  const { triggers } = declaration;
+  return matchTriggers(declaration.triggers, changes);
+}
+
+export function matchTriggers(
+  triggers: readonly string[] | undefined,
+  changes: readonly ChangedPath[],
+): { required: boolean; matched: string[] } {
   if (triggers === undefined) return { required: true, matched: [] };
   const matched = fileDirectoryReplacements(changes);
   for (const { path, oldMode, newMode } of changes) {
@@ -461,6 +468,7 @@ export function validateHostCheckContent(value: unknown): HostCheckContent {
     "digest",
     "changedPaths",
     "verified",
+    "verificationSelection",
     "symlinks",
     "review",
     "hostCheck",

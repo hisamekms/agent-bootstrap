@@ -381,6 +381,7 @@ async function launchConcierge(
   const verificationConfig = volumeShell
     ? undefined
     : layers.config.verification;
+  let verificationStepsSeen = verificationConfig?.steps !== undefined;
   if (verificationConfig && !profiles.has(verificationConfig.profile))
     throw new Error(
       "The profile lock must include the configured Verification profile",
@@ -603,6 +604,25 @@ async function launchConcierge(
           readHostChecks: () =>
             loadConfig({ ...process.env, MSB_HOME: home }, configDirectory)
               .config.hostChecks ?? [],
+          ...(!volumeShell && {
+            readVerification() {
+              const current = loadConfig(
+                { ...process.env, MSB_HOME: home },
+                configDirectory,
+              ).config.verification;
+              if (current?.steps) verificationStepsSeen = true;
+              // Single-command sessions keep their startup command.
+              const verification = verificationStepsSeen
+                ? current
+                : verificationConfig;
+              if (!verification) return;
+              if (!profiles.has(verification.profile))
+                throw new Error(
+                  "The profile lock must include the configured Verification profile",
+                );
+              return configuredVerification(verification);
+            },
+          }),
           baseImage,
           ...(effective.config.environment?.enabled
             ? {

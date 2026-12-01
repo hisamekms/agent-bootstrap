@@ -4938,6 +4938,57 @@ ${result.tail}`,
     });
   }
 
+  #lapseVerificationApproval(id: string, task: TaskRow, at: string) {
+    const reason = "verification-selection-changed";
+    if (this.#latestIntegrationProposalId(task.id) !== id)
+      throw new OrchestratorStoreError("invalid-transition");
+    this.#run(
+      "UPDATE proposals SET status = 'lapsed', decided_at = coalesce(decided_at, ?) WHERE id = ?",
+      at,
+      id,
+    );
+    this.#event(at, "proposal.lapsed", "proposal", id, {
+      reason,
+      taskId: task.id,
+    });
+    if (!this.#requeueTask(task, at, undefined, reason))
+      this.#setTaskStatus(task.id, "failed", reason, at);
+  }
+
+  lapseIntegrationVerification(id: string) {
+    this.#writeWithReview(this.#proposalReviewTargets(id), (at) => {
+      const { proposal } = this.#approvedIntegration(id);
+      const task = required(this.#task(proposal.content.taskId));
+      this.#lapseVerificationApproval(id, task, at);
+    });
+  }
+
+  deferIntegrationForVerificationDiff(id: string, started: boolean) {
+    this.#write((at) => {
+      const proposal = proposalRecord(required(this.#proposal(id)));
+      if (proposal.kind !== "integration" || proposal.status !== "approved")
+        throw new OrchestratorStoreError("invalid-transition");
+      const task = required(this.#task(proposal.content.taskId));
+      const progress = started ? this.#integrationProgress(task.id) : undefined;
+      if (
+        this.#latestIntegrationProposalId(task.id) !== id ||
+        (started
+          ? task.status !== "running" ||
+            progress?.proposalId !== id ||
+            progress.code !== "integration-in-progress"
+          : task.status !== "awaiting-integration")
+      )
+        throw new OrchestratorStoreError("invalid-transition");
+      this.#setTaskStatus(
+        task.id,
+        "awaiting-integration",
+        "verification-diff-unavailable",
+        at,
+        id,
+      );
+    });
+  }
+
   beginIntegration(id: string, digest: string, approvalId: string) {
     this.#writeWithReview(this.#proposalReviewTargets(id), (at) => {
       const current = this.#approvedIntegration(id);
@@ -4982,9 +5033,14 @@ ${result.tail}`,
     });
   }
 
-  #requeueTask(task: TaskRow, at: string, lockConflictProposal?: string) {
+  #requeueTask(
+    task: TaskRow,
+    at: string,
+    lockConflictProposal?: string,
+    reason?: string,
+  ) {
     if (task.retries >= MAX_TASK_RETRIES) return false;
-    this.#setTaskStatus(task.id, "registered", null, at);
+    this.#setTaskStatus(task.id, "registered", reason ?? null, at);
     this.#event(at, "task.retried", "task", task.id, {
       retries: task.retries + 1,
       origin: { kind: "host" },
@@ -5091,6 +5147,8 @@ ${result.tail}`,
         this.#integrationSucceeded(at, id, proposal.content);
       else if (outcome === "uncertain")
         this.#setTaskStatus(taskId, "running", "integration-uncertain", at, id);
+      else if (code === "verification-selection-changed")
+        this.#lapseVerificationApproval(id, task, at);
       else if (!(
         code === "stale-base" &&
         resolveLockConflict &&
