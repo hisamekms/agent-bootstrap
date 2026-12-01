@@ -112,18 +112,55 @@ and live refresh races. [Sign in with ChatGPT evidence record](../codex-subscrip
 
 ## Start or resume
 
-The launcher pins local `main` for the Concierge's read-only repository
-snapshot. The host reads local `main` again when a Goal is registered and
-records the planning commit in `goal.registered`. The Planner and first Task
-use that pin. You can merge changes to local `main` and register new Goals
-without restarting Workplace. Restart or resume Concierge to refresh its own
-repository snapshot.
+The Concierge reads the target's base through a read-only mount at
+`/repo`. The host materializes each base commit from Git objects into
+`/repo/.commits/<commit>/` (tracked files only, `.local` excluded, unsafe
+symlinks rejected) and points the relative symlink `/repo/current` at it.
+The Concierge works from `/repo` and reads files through `/repo/current`.
+`readlink /repo/current` shows the commit it sees.
 
-Goal design reads current local `main` and stops if it cannot read that ref.
-Goal approval also stops and leaves the proposal pending if local `main`
-cannot be read. Restore the local branch before retrying. The Concierge
-session snapshot is only used for Goal design when it matches the current
-commit.
+The host refreshes the base without a restart. With `publish.enabled`, the
+base is `publish.base` on `publish.remote` (default `main` on `origin`).
+The host reads the remote head with `git ls-remote` and fetches the commit
+into the private `repository.git` through the same host Git path that
+publish uses, then pins it as `refs/ab/concierge-base`. It records
+`session.base-authorized` before each fetch or pin and does not proceed if
+that audit write fails. The `ls-remote` read itself is not audited. The
+host never changes your checkout, branches or remote-tracking refs.
+Without publish, the base is local `main`, as before. The host checks
+every 60 seconds, and again before Goal design and Goal approval when the
+last check is older than 10 seconds. It skips the remote check while a
+host check job runs.
+
+A moved base is materialized next to the old one and swapped in by an
+atomic rename of `current`. A guest lookup of `current` can fail for up to
+a second during the swap; read the file again. The host then records
+`session.snapshot` with the new commit and its source (`local-main` or
+`remote`). If a check fails, the Concierge keeps the last good commit and
+the host records `session.base-refresh-failed` with a fixed code. A commit
+that failed to materialize is retried after 10 minutes. Trees over 1 GiB
+of file data or 200,000 entries are refused with `snapshot-too-large`. At
+start, a failed or skipped remote check falls back to local `main`, and
+the host keeps following local `main` until a remote check succeeds. Goals
+drafted meanwhile use local commits; `session.snapshot` shows the source. Each
+check removes commit directories swapped out more than 15 minutes earlier,
+unless a pending Goal proposal from this session was drafted against them.
+
+Each Goal proposal records the commit the Concierge saw when it drafted
+the proposal (`snapshotCommit` in `goal.proposed`). Approval uses that
+commit as the planning commit, so a base that moves after drafting does
+not change the Goal. `goal.registered` records it as `planningCommit` and
+`conciergeCommit`, and records the base read at approval as
+`baseAtApproval`. A difference means the base moved after drafting.
+To plan on a newer base, draft the Goal again. [Updating the Goal base](#update-an-untouched-goal-to-local-main)
+still targets local `main`, which can be behind the remote base when
+publish is enabled.
+A proposal without a recorded commit uses the base read at approval, and
+approval stops and leaves the proposal pending if that read fails. The
+operator CLI in another process reads the active Concierge session's
+current commit, or local `main` when no session is active. A session
+left active by a crashed launcher counts as active until it is reconciled.
+After the Concierge stops, Workplace approvals use local `main`.
 
 Register the bootstrap checkout once. From the repository root, preview
 the launch with the direct launcher command. The linked command starts an
@@ -436,8 +473,9 @@ Run the launcher and operator CLI from agent-bootstrap. Use the same
 leading `--target` for operator commands to select the target's state.
 The target must be a registered local SHA-1 Git worktree root with a
 local `main` commit. Relative paths resolve from the operator's current
-working directory. The launcher uses the target's local `main` regardless of
-the checked-out branch. For Task planning, Planner context comes from the
+working directory. Without publish, the launcher uses the target's local
+`main` regardless of the checked-out branch. With publish, it uses the
+publish base as described in [Start or resume](#start-or-resume). For Task planning, Planner context comes from the
 Goal's pinned commit and includes the target's `AGENTS.md`, `README.md`,
 and tracked file listing.
 The harnesses do not auto-load the target's `AGENTS.md` or `CLAUDE.md`.

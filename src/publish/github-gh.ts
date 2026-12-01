@@ -594,7 +594,10 @@ export function githubGh(
           GIT_NO_LAZY_FETCH: "1",
         });
       const code = "publish-poll-failed";
-      const ref = `refs/ab/remote-base/${destination.branch}`;
+      const ref =
+        destination.branch === destination.base
+          ? "refs/ab/concierge-base"
+          : `refs/ab/remote-base/${destination.branch}`;
       validateRepositoryConfig(
         output(
           await local([

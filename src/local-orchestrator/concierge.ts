@@ -88,6 +88,7 @@ import {
 } from "./scope-directories.ts";
 import { secretVariable, withActorSecret } from "./secret-launch.ts";
 import type { OrchestratorStore } from "./store.ts";
+import { LiveBase, type LiveBaseOptions } from "./live-base.ts";
 import {
   createTaskExecutor,
   localGit,
@@ -128,6 +129,9 @@ export interface ConciergeSnapshot {
   readonly files: readonly string[];
 }
 
+export const CONCIERGE_TREE_MAX_BYTES = 1024 ** 3;
+export const CONCIERGE_TREE_MAX_FILES = 200_000;
+
 type ConciergeHost = Pick<
   TrustedHost,
   "runPlanner" | "runReviewer" | "prepareConciergeVolume"
@@ -149,6 +153,8 @@ export interface ConciergeDeps {
   readonly scan?: CredentialScanner;
   readonly host: ConciergeHost;
   readonly store: OrchestratorStore;
+  readonly liveBaseProvider?: LiveBaseOptions["provider"];
+  readonly createLiveBase?: (options: LiveBaseOptions) => LiveBase;
   readonly snapshot: (
     repoRoot: string,
     sessionId: string,
@@ -184,6 +190,7 @@ export interface ConciergeOptions {
   readonly continue?: boolean;
   readonly lifetimeMs?: number;
   readonly onSession?: (sessionId: string) => void;
+  readonly onLiveBase?: (current: (() => Promise<string>) | undefined) => void;
   readonly stopOperatorWrites?: () => Promise<void>;
   readonly terminal?: ConciergeTerminalHub;
   readonly signal?: AbortSignal;
@@ -232,7 +239,7 @@ EOF
       NODE_EXTRA_CA_CERTS="\${NODE_EXTRA_CA_CERTS:-}" TERM=xterm-256color \\
       ${CLAUDE_CODE.guestPath} --mcp-config /tmp/lo-mcp.json --strict-mcp-config --setting-sources '' \\
       --disable-slash-commands \\
-      --append-system-prompt 'At the start of each operator turn, call orchestrator get_inbox. Tell the operator about new action items using their host titles and IDs. For gates, direct the operator to the host panel if available or the operator CLI. Only the operator can answer gates. Never claim to have answered a gate. The host starts Task decomposition automatically after a Goal is approved. Check list_goals or get_goal for decomposition status and its executionId. Use wait_execution with that ID to wait and report the result. If decomposition is retryable, direct the operator to the Goal overview to retry. If turn reason is empty-decomposition, the Planner produced no Tasks; offer to request a new plan. To propose a replacement for a failed Task, call get_task_failure and then draft_supersede. Only the operator can confirm a replacement in Workplace. Never claim to have replaced a Task.' \\
+      --append-system-prompt 'At the start of each operator turn, call orchestrator get_inbox. Tell the operator about new action items using their host titles and IDs. For gates, direct the operator to the host panel if available or the operator CLI. Only the operator can answer gates. Never claim to have answered a gate. The host starts Task decomposition automatically after a Goal is approved. Check list_goals or get_goal for decomposition status and its executionId. Use wait_execution with that ID to wait and report the result. If decomposition is retryable, direct the operator to the Goal overview to retry. If turn reason is empty-decomposition, the Planner produced no Tasks; offer to request a new plan. To propose a replacement for a failed Task, call get_task_failure and then draft_supersede. Only the operator can confirm a replacement in Workplace. Never claim to have replaced a Task. The target base is read-only at /repo/current. The host moves it to newer base commits during the session. Run readlink /repo/current to see .commits/<commit>. Read files through /repo/current and re-read them after the base moves.' \\
       "$@" --model '${model}' --permission-mode ${mode}${options.continue ? " --continue" : ""}
   `;
   return { argv: ["/bin/sh", "-ec", script], workdir: "/repo" };
@@ -268,6 +275,7 @@ async function withGitObjectStore<T>(
   parent: string,
   base: string,
   objectDirectory: string | undefined,
+  alternate: string,
   use: (options: GitObjectStoreOptions) => Promise<T>,
 ): Promise<T> {
   const git = "/usr/bin/git";
@@ -287,6 +295,9 @@ async function withGitObjectStore<T>(
     ).stdout.replace(/\n$/, "");
   if (!isAbsolute(objects) || /[\0\r\n]/.test(objects))
     throw new Error("Invalid Git object directory");
+  const useAlternate =
+    objectDirectory === undefined &&
+    (await lstat(alternate).catch(missing))?.isDirectory();
 
   // Expose only objects to Git commands that read the tree.
   const metadata = await mkdtemp(join(parent, ".git-"));
@@ -301,9 +312,24 @@ async function withGitObjectStore<T>(
       ],
       { cwd: metadata, env: gitEnv, timeout: 15_000, maxBuffer: 4096 },
     );
+    const info = join(metadata, "info");
+    await mkdir(info, { recursive: true, mode: 0o700 });
+    await writeFile(
+      join(info, "attributes"),
+      "* -export-subst -export-ignore\n",
+      {
+        mode: 0o600,
+      },
+    );
     return await use({
       cwd: metadata,
-      env: { ...gitEnv, GIT_OBJECT_DIRECTORY: objects },
+      env: {
+        ...gitEnv,
+        GIT_OBJECT_DIRECTORY: objects,
+        ...(useAlternate && {
+          GIT_ALTERNATE_OBJECT_DIRECTORIES: JSON.stringify(alternate),
+        }),
+      },
       timeout: 15_000,
       maxBuffer: 8 * 1024 * 1024,
     });
@@ -349,6 +375,7 @@ export async function readTargetInstructionLayers(
       directory,
       base,
       undefined,
+      join(directory, "repository.git", "objects"),
       async (options) => {
         const git = async (args: string[]) =>
           (
@@ -394,16 +421,11 @@ export async function readTargetInstructionLayers(
   }
 }
 
-/** Export a pinned local main tree without reading worktree files or downloading objects. */
-export async function snapshotConciergeRepo(
-  repoRoot: string,
+async function createSnapshotDirectory(
   sessionId: string,
-  commit?: string,
-  goalRepository = false,
-  target?: ConciergeOptions["target"],
-): Promise<ConciergeSnapshot> {
+  target: NonNullable<ConciergeOptions["target"]>,
+) {
   if (!/^[a-f0-9-]{36}$/.test(sessionId)) throw new Error("Invalid session ID");
-  target ??= await resolveTarget(repoRoot, repoRoot);
   const root = await prepareTargetDirectory(
     target.bootstrapRoot,
     target.directory,
@@ -414,89 +436,183 @@ export async function snapshotConciergeRepo(
   await checkDirectory(parent);
   const dir = join(parent, sessionId);
   await mkdir(dir, { mode: 0o700 });
+  return dir;
+}
+
+/** Export a pinned tree without reading worktree files or downloading objects. */
+export async function snapshotConciergeRepo(
+  repoRoot: string,
+  sessionId: string,
+  commit?: string,
+  goalRepository = false,
+  target?: ConciergeOptions["target"],
+): Promise<ConciergeSnapshot> {
+  target ??= await resolveTarget(repoRoot, repoRoot);
+  const dir = await createSnapshotDirectory(sessionId, target);
   try {
-    await chmod(dir, 0o700);
     const base =
       commit === undefined
         ? await localMainCommit(resolve(repoRoot))
         : gitCommit(commit);
-    return await withGitObjectStore(
+    return await extractConciergeTree(
       repoRoot,
-      parent,
+      target.directory,
+      dir,
       base,
-      goalRepository ? join(root, "repository.git", "objects") : undefined,
-      async (gitOptions) => {
-        const { stdout: listing } = await runFile(
-          "/usr/bin/git",
-          ["ls-tree", "-r", "-l", "-z", base],
-          gitOptions,
-        );
-        const files: string[] = [];
-        for (const entry of listing.split("\0")) {
-          if (!entry) continue;
-          const tab = entry.indexOf("\t");
-          if (tab < 0) throw new Error("Concierge tree listing failed");
-          const path = entry.slice(tab + 1);
-          if (/^\.local(?:\/|$)/i.test(path)) continue;
-          files.push(path);
-          if (!entry.startsWith("120000 ")) continue;
-          const link = /^120000 blob ([a-f0-9]{40}|[a-f0-9]{64}) +(\d+)$/.exec(
-            entry.slice(0, tab),
-          );
-          if (!link || Number(link[2]) > 4096)
-            throw new GitIntegrationError("unsafe-input-symlink");
-          const { stdout: bytes } = await runFile(
-            "/usr/bin/git",
-            ["cat-file", "blob", link[1]!],
-            { ...gitOptions, encoding: "buffer", maxBuffer: 4096 },
-          );
-          if (!isSafeSymlinkTarget(path, bytes))
-            throw new GitIntegrationError("unsafe-input-symlink");
-        }
-        const archive = spawn(
-          "/usr/bin/git",
-          [
-            "archive",
-            "--format=tar",
-            base,
-            "--",
-            ".",
-            ":(exclude,icase,top).local",
-          ],
-          {
-            cwd: gitOptions.cwd,
-            env: gitOptions.env,
-            timeout: 120_000,
-            killSignal: "SIGKILL",
-            stdio: ["ignore", "pipe", "ignore"],
-          },
-        );
-        const extract = spawn(
-          "/usr/bin/tar",
-          ["-xf", "-", "--no-same-owner", "--no-same-permissions"],
-          {
-            cwd: dir,
-            env: { PATH: "/usr/bin:/bin" },
-            timeout: 120_000,
-            killSignal: "SIGKILL",
-            stdio: ["pipe", "ignore", "ignore"],
-          },
-        );
-        const results = await Promise.allSettled([
-          exited(archive),
-          exited(extract),
-          pipeline(archive.stdout, extract.stdin),
-        ]);
-        if (results.some(({ status }) => status === "rejected"))
-          throw new Error("Concierge archive failed");
-        await privateSubdirectories(dir);
-        return { dir, commit: base, files };
-      },
+      goalRepository,
     );
   } catch (error) {
     await rm(dir, { recursive: true, force: true });
     throw error;
   }
+}
+
+export interface ConciergeTreeLimits {
+  readonly bytes: number;
+  readonly files: number;
+}
+
+const conciergeTreeLimits: ConciergeTreeLimits = {
+  bytes: CONCIERGE_TREE_MAX_BYTES,
+  files: CONCIERGE_TREE_MAX_FILES,
+};
+
+async function listConciergeTree(
+  base: string,
+  options: GitObjectStoreOptions,
+  limits: ConciergeTreeLimits,
+) {
+  const listing = spawn("/usr/bin/git", ["ls-tree", "-r", "-l", "-z", base], {
+    cwd: options.cwd,
+    env: options.env,
+    timeout: options.timeout,
+    killSignal: "SIGKILL",
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  const completed = exited(listing).then(
+    () => true,
+    () => false,
+  );
+  const files: string[] = [];
+  const symlinks: { path: string; oid: string; size: number }[] = [];
+  let count = 0;
+  let totalBytes = 0;
+  let pending = "";
+  try {
+    for await (const chunk of listing.stdout.setEncoding("utf8")) {
+      pending += chunk;
+      let start = 0;
+      for (
+        let end = pending.indexOf("\0");
+        end !== -1;
+        end = pending.indexOf("\0", start)
+      ) {
+        const entry = pending.slice(start, end);
+        start = end + 1;
+        const tab = entry.indexOf("\t");
+        const header = /^(\d+) (blob|commit) ([a-f0-9]+) +(\d+|-)$/u.exec(
+          entry.slice(0, tab),
+        );
+        if (tab < 0 || !header)
+          throw new Error("Concierge tree listing failed");
+        const [, mode, type, oid, bytes] = header;
+        const size = type === "blob" ? Number(bytes) : 0;
+        if (!Number.isFinite(size))
+          throw new Error("Concierge tree listing failed");
+        totalBytes += size;
+        if (++count > limits.files || totalBytes > limits.bytes)
+          throw new GitIntegrationError("snapshot-too-large");
+        const path = entry.slice(tab + 1);
+        if (/^\.local(?:\/|$)/i.test(path)) continue;
+        files.push(path);
+        if (mode === "120000") symlinks.push({ path, oid: oid!, size });
+      }
+      pending = pending.slice(start);
+    }
+    if (!(await completed) || pending)
+      throw new Error("Concierge tree listing failed");
+  } finally {
+    listing.kill("SIGKILL");
+    await completed;
+  }
+  return { files, symlinks };
+}
+
+/** Materialize a commit into an empty directory owned by the caller. */
+export async function extractConciergeTree(
+  repoRoot: string,
+  targetDir: string,
+  dir: string,
+  base: string,
+  goalRepository: boolean,
+  limits: ConciergeTreeLimits = conciergeTreeLimits,
+): Promise<ConciergeSnapshot> {
+  gitCommit(base);
+  await chmod(dir, 0o700);
+  const objects = join(targetDir, "repository.git", "objects");
+  return withGitObjectStore(
+    repoRoot,
+    targetDir,
+    base,
+    goalRepository ? objects : undefined,
+    objects,
+    async (gitOptions) => {
+      const { files, symlinks } = await listConciergeTree(
+        base,
+        gitOptions,
+        limits,
+      );
+      if (files.length === 0) return { dir, commit: base, files };
+      for (const { path, oid, size } of symlinks) {
+        if (size > 4096) throw new GitIntegrationError("unsafe-input-symlink");
+        const { stdout: bytes } = await runFile(
+          "/usr/bin/git",
+          ["cat-file", "blob", oid],
+          { ...gitOptions, encoding: "buffer", maxBuffer: 4096 },
+        );
+        if (!isSafeSymlinkTarget(path, bytes))
+          throw new GitIntegrationError("unsafe-input-symlink");
+      }
+      const archive = spawn(
+        "/usr/bin/git",
+        [
+          "archive",
+          "--format=tar",
+          base,
+          "--",
+          ".",
+          ":(exclude,icase,top).local",
+        ],
+        {
+          cwd: gitOptions.cwd,
+          env: gitOptions.env,
+          timeout: 120_000,
+          killSignal: "SIGKILL",
+          stdio: ["ignore", "pipe", "ignore"],
+        },
+      );
+      const extract = spawn(
+        "/usr/bin/tar",
+        ["-xf", "-", "--no-same-owner", "--no-same-permissions"],
+        {
+          cwd: dir,
+          env: { PATH: "/usr/bin:/bin" },
+          timeout: 120_000,
+          killSignal: "SIGKILL",
+          stdio: ["pipe", "ignore", "ignore"],
+        },
+      );
+      const results = await Promise.allSettled([
+        exited(archive),
+        exited(extract),
+        pipeline(archive.stdout, extract.stdin),
+      ]);
+      if (results.some(({ status }) => status === "rejected"))
+        throw new Error("Concierge archive failed");
+      await privateSubdirectories(dir);
+      return { dir, commit: base, files };
+    },
+  );
 }
 
 async function readContextFile(dir: string, path: string, limit: number) {
@@ -726,6 +842,7 @@ export async function startConcierge(
   const invocationId = randomUUID();
   const { id: sessionId } = store.startSession("Concierge", invocationId, true);
   let snapshotDir: string | undefined;
+  let liveBase: LiveBase | undefined;
   let socketDir: string | undefined;
   let server: Pick<HostApiServer, "close"> | undefined;
   let drain: Promise<void> | undefined;
@@ -753,17 +870,32 @@ export async function startConcierge(
   try {
     options.signal?.throwIfAborted();
     options.onSession?.(sessionId);
-    const snapshot = await deps.snapshot(
-      repoRoot,
+    snapshotDir = await createSnapshotDirectory(sessionId, target);
+    await chmod(snapshotDir, 0o700);
+    const liveOptions: LiveBaseOptions = {
       sessionId,
-      undefined,
-      false,
-      target,
-    );
-    snapshotDir = snapshot.dir;
+      targetDir: target.directory,
+      mountDir: snapshotDir,
+      store,
+      ...(config.publish && { publish: config.publish }),
+      ...(deps.liveBaseProvider && { provider: deps.liveBaseProvider }),
+      readLocal: () => localMainCommit(repoRoot),
+      extract: (dir, commit, goalRepository) =>
+        extractConciergeTree(
+          repoRoot,
+          target.directory,
+          dir,
+          commit,
+          goalRepository,
+        ),
+      context: (snapshot) => conciergeContext(snapshot, target.isDefault),
+    };
+    const base = (liveBase =
+      deps.createLiveBase?.(liveOptions) ?? new LiveBase(liveOptions));
+    await base.start();
     options.signal?.throwIfAborted();
-    store.recordSessionSnapshot(sessionId, snapshot.commit);
-    const context = await conciergeContext(snapshot, target?.isDefault);
+    const currentMain = () => base.current();
+    options.onLiveBase?.(currentMain);
     socketDir = await mkdtemp(join(socketRoot(), "lo-"));
     const socket = join(socketDir, "h.sock");
     const scan = deps.scan;
@@ -873,7 +1005,6 @@ export async function startConcierge(
           })
         : undefined;
 
-    const currentMain = () => localMainCommit(repoRoot);
     const projectTree = gitScopeTreeReader(target.project.identity);
     const privateTree = gitScopeTreeReader(
       join(target.directory, "repository.git"),
@@ -910,7 +1041,9 @@ export async function startConcierge(
           source,
         ),
       context: async (commit, goalRepository) => {
-        if (commit === null || commit === snapshot.commit) return context;
+        const context = base.context(commit);
+        if (context !== undefined) return context;
+        if (commit === null) throw new Error("Concierge base unavailable");
         const pinned = await deps.snapshot(
           repoRoot,
           randomUUID(),
@@ -1048,6 +1181,7 @@ export async function startConcierge(
     throw error;
   } finally {
     stopping = true;
+    const stoppedBase = liveBase?.stop();
     releaseConciergeBoot?.();
     clearInterval(scheduler);
     const cleanup = async (code: string, effect: () => unknown) => {
@@ -1060,6 +1194,10 @@ export async function startConcierge(
     await cleanup("concierge-operator-drain-failed", () =>
       options.stopOperatorWrites?.(),
     );
+    await cleanup("concierge-stop-live-base-failed", async () => {
+      await stoppedBase;
+      if (liveBase) options.onLiveBase?.(undefined);
+    });
     await cleanup("concierge-end-session-failed", () =>
       store.endSession(sessionId, {
         mode,

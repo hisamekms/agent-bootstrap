@@ -1185,10 +1185,12 @@ export async function runCli(
     if (db === undefined)
       await prepareTargetDirectory(bootstrapRoot, directory, env);
     const config = loadConfig(env, target?.configDirectory).config;
-    const store = OrchestratorStore.open(
+    const store: OrchestratorStore = OrchestratorStore.open(
       db ?? join(directory!, "state.db"),
       async () => {
         if (!target) throw new Error("Goal registration requires a target");
+        const snapshot = store.activeConciergeSnapshotCommit();
+        if (snapshot !== null) return snapshot;
         return localMainCommit(repoRoot, true);
       },
       config.verification?.profile,

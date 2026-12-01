@@ -36,6 +36,7 @@ import {
   validateGoalContent,
   validateTaskContent,
   TASK_CATEGORIES,
+  type GoalContent,
 } from "./model.ts";
 import {
   assertNoSlashlessDirectories,
@@ -325,6 +326,36 @@ export async function readTaskFailure(
   };
 }
 
+export async function draftConciergeGoal(
+  content: GoalContent,
+  {
+    store,
+    sessionId,
+    currentMain,
+    scopeTree,
+  }: Pick<HostApiOptions, "store" | "sessionId" | "currentMain" | "scopeTree">,
+) {
+  const snapshotCommit = store.sessionSnapshotCommit(sessionId);
+  if (scopeTree) {
+    const main = await readCurrentMain(currentMain);
+    await assertNoSlashlessDirectories(
+      content.scope.paths,
+      snapshotCommit ?? main,
+      scopeTree,
+    );
+  }
+  if (!store.isActiveConciergeSession(sessionId)) return inactiveSession;
+  return {
+    ...store.proposeGoal(
+      content,
+      { kind: "actor", actor: "Concierge", sessionId },
+      snapshotCommit,
+    ),
+    message:
+      "The operator can answer this proposal in the host panel or with the host CLI.",
+  };
+}
+
 function prepareTool(
   tool: Tool,
   args: unknown,
@@ -444,20 +475,7 @@ function prepareTool(
         input.content,
         store.toolchainProfile,
       );
-      return async () => {
-        if (scopeTree)
-          await assertNoSlashlessDirectories(
-            content.scope.paths,
-            await readCurrentMain(currentMain),
-            scopeTree,
-          );
-        if (!store.isActiveConciergeSession(sessionId)) return inactiveSession;
-        return {
-          ...store.proposeGoal(content, origin),
-          message:
-            "The operator can answer this proposal in the host panel or with the host CLI.",
-        };
-      };
+      return () => draftConciergeGoal(content, options);
     }
     case "draft_task": {
       const content = validateTaskContent(input.content);

@@ -262,6 +262,17 @@ type TaskScopeRequest = ScopeRequestEvidence & {
   humanReviewPaths?: readonly string[];
 };
 
+export type SessionSnapshotSource =
+  { source: "local-main" } | { source: "remote"; remote: string; base: string };
+
+export type SessionBaseFailureCode =
+  | "base-unavailable"
+  | "base-fetch-failed"
+  | "base-authorization-failed"
+  | "snapshot-failed"
+  | "snapshot-too-large"
+  | "snapshot-record-failed";
+
 export class OrchestratorStoreError extends Error {
   readonly code: StoreErrorCode;
   constructor(code: StoreErrorCode, message?: string) {
@@ -1899,7 +1910,11 @@ export class OrchestratorStore {
       return proposal.content.profile;
   }
 
-  proposeGoal(content: unknown, origin: Origin): GoalReceipt {
+  proposeGoal(
+    content: unknown,
+    origin: Origin,
+    snapshotCommit?: string | null,
+  ): GoalReceipt {
     const goal = validateGoalContent(content, this.toolchainProfile);
     for (const profile of goal.scope.profiles)
       this.assertToolchainProfile(profile);
@@ -1907,12 +1922,24 @@ export class OrchestratorStore {
     return this.#write((at) => {
       const policy = this.#goalPolicy(goal, source);
       const row = this.#newProposal("goal", goal, source, "pending", at);
+      const commit =
+        snapshotCommit === undefined
+          ? source.kind === "actor" && source.sessionId
+            ? this.#sessionSnapshotCommit(source.sessionId)
+            : null
+          : snapshotCommit === null
+            ? null
+            : gitCommit(snapshotCommit);
       this.#event(
         at,
         "goal.proposed",
         "proposal",
         row.id,
-        { digest: row.digest, ...policy },
+        {
+          digest: row.digest,
+          ...policy,
+          ...(commit && { snapshotCommit: commit }),
+        },
         source.kind === "actor" ? source : {},
       );
       return freeze({
@@ -2148,7 +2175,7 @@ export class OrchestratorStore {
     answer: ProposalAnswer,
     expectedRule?: ExpectedDecisionRule,
   ): Promise<DecisionReceipt> {
-    let planningCommit: string | undefined;
+    let localMain: string | undefined;
     if (this.#readLocalMain && answer.decision === "approve") {
       const row = this.#read(() => this.#proposal(identifier(proposalId)));
       if (
@@ -2157,13 +2184,25 @@ export class OrchestratorStore {
         row.digest === answer.digest
       ) {
         try {
-          planningCommit = gitCommit(await this.#readLocalMain());
+          localMain = gitCommit(await this.#readLocalMain());
         } catch {
-          throw new OrchestratorStoreError("local-main-unavailable");
+          // The decision requires this read only when the proposal has no snapshot.
         }
       }
     }
-    return this.#decide(proposalId, answer, expectedRule, planningCommit);
+    return this.#decide(proposalId, answer, expectedRule, localMain);
+  }
+
+  #goalProposalSnapshotCommit(id: string): string | null {
+    return (
+      this.#db
+        .query<{ commit: string | null }>(
+          `SELECT json_extract(data, '$.snapshotCommit') AS "commit" FROM events
+           WHERE subject_kind = 'proposal' AND subject_id = ? AND kind = 'goal.proposed'
+           ORDER BY rowid DESC LIMIT 1`,
+        )
+        .get(id)?.commit ?? null
+    );
   }
 
   #decide(
@@ -2432,10 +2471,15 @@ export class OrchestratorStore {
           if (error) throw new OrchestratorStoreError(error);
         }
       }
+      const conciergeCommit =
+        decision === "approve" && proposal.kind === "goal"
+          ? this.#goalProposalSnapshotCommit(id)
+          : null;
       if (
         decision === "approve" &&
         proposal.kind === "goal" &&
         this.#readLocalMain !== null &&
+        conciergeCommit === null &&
         localMain === undefined
       )
         throw new OrchestratorStoreError("local-main-unavailable");
@@ -2586,6 +2630,7 @@ export class OrchestratorStore {
         });
       }
       const planningCommit =
+        conciergeCommit ??
         localMain ??
         (origin.kind === "actor" && origin.sessionId
           ? this.#sessionSnapshotCommit(origin.sessionId)
@@ -2612,6 +2657,8 @@ export class OrchestratorStore {
           proposalId: id,
           autoMerge: this.#publishConfig.autoMerge,
           planningCommit,
+          ...(conciergeCommit && { conciergeCommit }),
+          ...(localMain && { baseAtApproval: localMain }),
         },
         correlation,
       );
@@ -6836,21 +6883,86 @@ ${result.tail}`,
     return this.#read(() => this.#sessionSnapshotCommit(identifier(sessionId)));
   }
 
-  recordSessionSnapshot(sessionId: string, commit: string): void {
+  activeConciergeSnapshotCommit(): string | null {
+    return this.#read(
+      () =>
+        this.#db
+          .query<{ snapshotCommit: string }>(
+            `SELECT snapshot_commit AS snapshotCommit FROM actor_sessions
+         WHERE actor = 'Concierge' AND status = 'active' AND snapshot_commit IS NOT NULL
+         ORDER BY rowid DESC LIMIT 1`,
+          )
+          .get()?.snapshotCommit ?? null,
+    );
+  }
+
+  pendingGoalSnapshotCommits(sessionId: string): string[] {
+    const id = identifier(sessionId);
+    return this.#read(() =>
+      this.#db
+        .query<{ commit: string }>(
+          `SELECT DISTINCT json_extract(e.data, '$.snapshotCommit') AS "commit"
+         FROM events e JOIN proposals p ON e.subject_id = p.id
+         WHERE e.subject_kind = 'proposal' AND e.kind = 'goal.proposed'
+           AND e.session_id = ? AND p.kind = 'goal' AND p.status = 'pending'
+           AND json_type(e.data, '$.snapshotCommit') = 'text'`,
+        )
+        .all(id)
+        .map(({ commit }) => commit),
+    );
+  }
+
+  recordSessionBaseEvent(
+    sessionId: string,
+    event:
+      | {
+          kind: "base-authorized";
+          step: "fetch-base" | "pin-base";
+          remote: string;
+          base: string;
+          commit: string;
+        }
+      | {
+          kind: "base-refresh-failed";
+          source: SessionSnapshotSource["source"];
+          code: SessionBaseFailureCode;
+        },
+  ): void {
+    const id = identifier(sessionId);
+    const { kind, ...data } = event;
+    this.#write((at) => {
+      if (kind === "base-authorized") {
+        if (this.#hostCheckJob())
+          throw new OrchestratorStoreError("host-check-blocked");
+        if (!this.isActiveConciergeSession(id))
+          throw new OrchestratorStoreError("session-inactive");
+      }
+      this.#event(at, `session.${kind}`, "session", id, data, {
+        sessionId: id,
+      });
+    });
+  }
+
+  recordSessionSnapshot(
+    sessionId: string,
+    commit: string,
+    source: SessionSnapshotSource = { source: "local-main" },
+  ): void {
     const id = identifier(sessionId);
     const snapshotCommit = gitCommit(commit);
     this.#write((at) => {
-      this.#run(
-        "UPDATE actor_sessions SET snapshot_commit = ? WHERE id = ? AND actor = 'Concierge' AND status = 'active' AND snapshot_commit IS NULL",
-        snapshotCommit,
-        id,
-      );
+      const { changes } = this.#db
+        .query(
+          "UPDATE actor_sessions SET snapshot_commit = ? WHERE id = ? AND actor = 'Concierge' AND status = 'active'",
+        )
+        .run(snapshotCommit, id);
+      if (changes !== 1) throw new OrchestratorStoreError("session-inactive");
       this.#event(
         at,
         "session.snapshot",
         "session",
         id,
-        { snapshotCommit },
+        { snapshotCommit, ...source },
         { sessionId: id },
       );
     });

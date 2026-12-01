@@ -298,6 +298,38 @@ each stage and records authorization before the corresponding side effect.
 Pending stages resume after restart and verify the PR state before acting.
 Recovery checks the result of a close without sending another close command.
 
+## Addendum (2026-12-01): live base for the Concierge
+
+D6 mounted a read-only snapshot of local `main` taken once at Concierge
+start. Publish merges PRs on GitHub, so local `main` fell behind
+`origin/main` and Workplace needed a restart to see a moved base.
+
+- Keep materializing tracked files from Git objects. Do not mount the live
+  checkout: it would expose untracked and ignored files such as `.env`,
+  `.local` and `node_modules`, uncommitted edits and an unpinned commit.
+- Mount a parent directory at `/repo`. It holds `.commits/<commit>/` trees
+  and a relative `current` symlink that the host swaps by an atomic rename.
+  The Concierge keeps `/repo` as its working directory, because a working
+  directory inside `current` would stay on a pruned commit.
+- With publish enabled, the base is the publish base on the publish remote.
+  The host reads its head with `ls-remote` and fetches it into the private
+  `repository.git` through the publish adapter's host Git path, after an
+  audit event. Otherwise the base is local `main`. The host polls every
+  60 seconds and checks again before Goal design and approval. A failed
+  check keeps the last good commit and records an event.
+- Record each refresh as `session.snapshot`. Goal proposals record the
+  commit the Concierge saw, and approval uses it as the planning commit.
+  Registration also records the base read at approval, so a moved base is
+  visible in the audit.
+- Old commit directories are pruned 15 minutes after they are swapped
+  out unless a pending Goal proposal from the session references them.
+
+A real-VM probe with pinned Microsandbox 0.7.16 confirmed that a read-only
+`--mount-dir` shows new directories, a renamed `current` symlink and a
+removed directory inside a running VM within about one second. During the
+swap a guest lookup of `current` briefly failed with `ENOENT`. See
+[milestones](../milestones.md#concierge-live-mount-real-vm-probe).
+
 ## Consequences
 
 - The host owns scheduling, scope checks and lifecycle state for local work.

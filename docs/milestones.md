@@ -1006,6 +1006,28 @@ Each VM took 0.6–0.7 s, or about 2.1–2.7 s with a timed-out step.
 bun spike/local-orchestrator/verification-steps-smoke.ts base bun-glibc
 ```
 
+## Concierge live mount real-VM probe
+
+On 2026-12-01, `spike/local-orchestrator/live-mount-probe.ts` ran one VM
+with the locked `base` image, pinned Microsandbox 0.7.16, no credentials and
+no network grant. The host mounted a directory read-only at `/mnt/probe`
+holding `c1/` and a relative `current -> c1` symlink. While the guest polled
+once per second, the host added `c2/` and renamed a new symlink over
+`current`, then 20 seconds later added `c3/`, swapped again and removed
+`c1/`.
+
+| Host change                          | Guest observation                                          |
+| ------------------------------------ | ---------------------------------------------------------- |
+| Add `c2/`, swap `current` to `c2`    | `c2/` listed; one poll saw no `current`, the next saw `c2` |
+| Add `c3/`, swap to `c3`, remove `c1` | `c1/` gone; one poll saw no `current`, the next saw `c3`   |
+
+The guest saw each change within about one second. A lookup of `current`
+can fail with `ENOENT` for about one poll during the swap.
+
+```sh
+bun spike/local-orchestrator/live-mount-probe.ts --run
+```
+
 ## Planned: credential fallback per actor
 
 Status: planned, not implemented (recorded on 2026-11-22).

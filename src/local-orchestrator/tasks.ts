@@ -223,6 +223,20 @@ async function privateDirectory(path: string) {
   await checkPrivateDirectory(path);
 }
 
+/** Initialize only a missing or empty private Goal repository. */
+export async function ensurePrivateRepository(directory: string) {
+  const repository = join(directory, "repository.git");
+  await privateDirectory(repository);
+  if (!(await readdir(repository)).length)
+    await git(repository, [
+      "init",
+      "--bare",
+      "--template=",
+      "--object-format=sha1",
+    ]);
+  return repository;
+}
+
 export function localGit(directory: string, branch: string) {
   return new LocalGitIntegration({
     binary: gitBinary,
@@ -296,34 +310,61 @@ export async function localMainCommit(
 }
 
 /** Import a pinned commit using a clean bare Git configuration. */
-async function importGoalBase(
+export async function importGoalBase(
   repoRoot: string,
   repository: string,
   base: string,
   instructionSource?: InstructionLayerSource,
 ): Promise<void> {
-  const { stdout: objectPath } = await git(repoRoot, [
-    "rev-parse",
-    "--path-format=absolute",
-    "--git-path",
-    "objects",
-  ]);
-  const objects = objectPath.replace(/\n$/, "");
-  if (
-    !/^[a-f0-9]{40}$/.test(base) ||
-    !isAbsolute(objects) ||
-    objects.includes("\n")
-  )
-    throw new Error("Invalid Goal base");
+  if (!/^[a-f0-9]{40}$/.test(base)) throw new Error("Invalid Goal base");
+  const present = await git(repository, [
+    "--git-dir=.",
+    "cat-file",
+    "-e",
+    `${base}^{commit}`,
+  ]).then(
+    () => true,
+    (error: unknown) => {
+      if (!(error instanceof Error && "code" in error && error.code === 128))
+        throw error;
+      return false;
+    },
+  );
+  let checkoutObjects: string | undefined;
+  if (!present) {
+    const { stdout: objectPath } = await git(repoRoot, [
+      "rev-parse",
+      "--path-format=absolute",
+      "--git-path",
+      "objects",
+    ]);
+    checkoutObjects = objectPath.replace(/\n$/, "");
+    if (!isAbsolute(checkoutObjects) || /[\0\r\n]/.test(checkoutObjects))
+      throw new Error("Invalid Goal base");
+  }
   const options = {
     cwd: repository,
     timeout: 120_000,
     killSignal: "SIGKILL",
   } as const;
   if (instructionSource) {
+    const alternate = join(repository, "objects");
+    const alternateDirectory = checkoutObjects
+      ? await lstat(alternate).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+        })
+      : undefined;
     const inspect = {
       ...options,
-      env: { ...gitEnv, GIT_OBJECT_DIRECTORY: objects },
+      env: checkoutObjects
+        ? {
+            ...gitEnv,
+            GIT_OBJECT_DIRECTORY: checkoutObjects,
+            ...(alternateDirectory?.isDirectory() && {
+              GIT_ALTERNATE_OBJECT_DIRECTORIES: JSON.stringify(alternate),
+            }),
+          }
+        : gitEnv,
       maxBuffer: 4096,
     };
     if (
@@ -338,9 +379,10 @@ async function importGoalBase(
         instructionSource,
       );
   }
+  if (!checkoutObjects) return;
   const pack = spawn(gitBinary, ["pack-objects", "--stdout", "--revs"], {
     ...options,
-    env: { ...gitEnv, GIT_OBJECT_DIRECTORY: objects },
+    env: { ...gitEnv, GIT_OBJECT_DIRECTORY: checkoutObjects },
     stdio: ["pipe", "pipe", "ignore"],
   });
   const index = spawn(gitBinary, ["index-pack", "--stdin", "--strict"], {
@@ -948,16 +990,7 @@ export function createTaskExecutor(options: {
         if (head.code === "unsafe-repository") {
           // Initialize only an empty private repository directory.
           if ((await readdir(repository)).length) throw head;
-          await runFile(
-            gitBinary,
-            ["init", "--bare", "--template=", "--object-format=sha1"],
-            {
-              cwd: repository,
-              env: gitEnv,
-              timeout: 15_000,
-              maxBuffer: 4096,
-            },
-          );
+          await ensurePrivateRepository(directory);
         }
         await git.targetId();
         const source =

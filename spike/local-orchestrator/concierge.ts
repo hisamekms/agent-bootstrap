@@ -450,6 +450,7 @@ async function launchConcierge(
   const scan = volumeShell ? undefined : claude.scan;
   const telemetry = createTelemetry(config.telemetry, config.directory);
   let store: OrchestratorStore | undefined;
+  let readLiveBase: (() => Promise<string>) | undefined;
   let publisher: GoalPublisher | undefined;
   let observed: Awaited<ReturnType<typeof createObservedHost>> | undefined;
   let sessionId: string | undefined;
@@ -473,7 +474,7 @@ async function launchConcierge(
     if (!volumeShell)
       store = OrchestratorStore.open(
         join(directory, "state.db"),
-        () => localMainCommit(repoRoot, true),
+        () => readLiveBase?.() ?? localMainCommit(repoRoot, true),
         verificationConfig?.profile,
       );
     console.log(`Audit database ${displayedAuditPath}`);
@@ -547,11 +548,12 @@ async function launchConcierge(
           }).review?.humanPaths ?? [],
       ),
     );
+    const publishProvider = githubGh(repoRoot, target.env, undefined, scan);
     publisher = new GoalPublisher(
       store,
       directory,
       repoRoot,
-      githubGh(repoRoot, target.env, undefined, scan),
+      publishProvider,
       effective.config.publish,
       scan,
       effective.config.commits,
@@ -591,6 +593,7 @@ async function launchConcierge(
           host,
           store: apiOptions.store,
           snapshot: snapshotConciergeRepo,
+          liveBaseProvider: publishProvider,
           ...(scan ? { scan } : {}),
           install,
           auth,
@@ -662,6 +665,9 @@ async function launchConcierge(
           ...sessionOptions,
           repoRoot,
           target,
+          onLiveBase(current) {
+            readLiveBase = current;
+          },
           onSession: (id) => {
             sessionId = id;
             console.log(`Concierge session ${id}`);
