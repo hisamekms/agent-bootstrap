@@ -28,6 +28,13 @@ export interface ActorFailure {
 
 const tailLimit = 2048;
 
+/** A CLI subtype reaches Concierge, so keep only identifier-shaped values. */
+function safeSubtype(value: unknown) {
+  return typeof value === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(value)
+    ? value
+    : undefined;
+}
+
 function clean(text: string) {
   return (
     text
@@ -133,9 +140,7 @@ export async function captureActorFailure(input: {
   if (input.withheld) return { ...failure, redacted: true };
   return screenFailureText(
     failure,
-    claude?.subtype?.length && claude.subtype.length <= 128
-      ? clean(claude.subtype)
-      : undefined,
+    safeSubtype(claude?.subtype),
     boundedTail(stderr.trim() || claude?.text || fallback),
     input.scan,
     input.matchesSecret,
@@ -241,12 +246,7 @@ function failureFields(
   };
   if ("redacted" in value && value.redacted === true)
     return { ...failure, redacted: true };
-  const subtype =
-    "subtype" in value &&
-    typeof value.subtype === "string" &&
-    value.subtype.length <= 128
-      ? clean(value.subtype)
-      : undefined;
+  const subtype = "subtype" in value ? safeSubtype(value.subtype) : undefined;
   const tail =
     includeTail &&
     "tail" in value &&
