@@ -3804,11 +3804,16 @@ export class OrchestratorStore {
   #ready(
     task: ReturnType<typeof taskRecord>,
     waitingGoals?: ReadonlySet<string>,
+    waitingForBase?: ReadonlySet<string>,
   ): boolean {
+    const goal = this.#goal(task.goalId);
     return (
       task.status === "registered" &&
       task.content.actor === "Executor" &&
-      this.#goal(task.goalId)?.status === "active" &&
+      goal?.status === "active" &&
+      (goal.planningCommit !== null ||
+        goal.baseCommit !== null ||
+        !waitingForBase?.has(task.goalId)) &&
       !(waitingGoals?.has(task.goalId) ?? this.#goalWaiting(task.goalId)) &&
       !this.goalPublishRecord(task.goalId)?.closeDiscard &&
       !this.#goalIntegrationInProgress(task.goalId) &&
@@ -3818,7 +3823,11 @@ export class OrchestratorStore {
     );
   }
 
-  readyTasks(limit: number, excluding: readonly string[]) {
+  readyTasks(
+    limit: number,
+    excluding: readonly string[],
+    waitingForBase?: ReadonlySet<string>,
+  ) {
     return this.#read(() => {
       const ready: ReturnType<typeof taskRecord>[] = [];
       if (!limit || this.#hostCheckJob()) return ready;
@@ -3838,7 +3847,7 @@ export class OrchestratorStore {
         .all()) {
         if (excluding.includes(row.id)) continue;
         const task = taskRecord(row);
-        if (this.#ready(task, waitingGoals)) ready.push(task);
+        if (this.#ready(task, waitingGoals, waitingForBase)) ready.push(task);
         if (ready.length === limit) break;
       }
       return ready;
@@ -8503,15 +8512,20 @@ ${result.tail}`,
     goalId: string,
     commit: string,
     kind: "planning" | "base",
-  ): void {
+    { activeOnly = false } = {},
+  ): boolean {
     const key = identifier(goalId);
     const value = gitCommit(commit);
-    this.#write((at) => {
-      const { id, planningCommit, baseCommit } = required(this.#goal(key));
+    return this.#write((at) => {
+      const { id, status, planningCommit, baseCommit } = required(
+        this.#goal(key),
+      );
+      if (activeOnly && status !== "active") return false;
       const pinned = baseCommit ?? planningCommit;
       if (pinned !== null && pinned !== value)
         throw new OrchestratorStoreError("context-mismatch");
-      if (kind === "planning" ? pinned !== null : baseCommit !== null) return;
+      if (kind === "planning" ? pinned !== null : baseCommit !== null)
+        return true;
       if (kind === "planning") {
         this.#run(
           "UPDATE goals SET planning_commit = ? WHERE id = ?",
@@ -8525,6 +8539,7 @@ ${result.tail}`,
         this.#run("UPDATE goals SET base_commit = ? WHERE id = ?", value, id);
         this.#event(at, "goal.base-pinned", "goal", id, { baseCommit: value });
       }
+      return true;
     });
   }
 

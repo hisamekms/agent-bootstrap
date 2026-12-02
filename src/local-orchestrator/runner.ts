@@ -40,7 +40,11 @@ import {
   type GoalContent,
   type TaskContent,
 } from "./model.ts";
-import type { ReadCurrentMain } from "./live-base.ts";
+import {
+  FreshBaseUnavailableError,
+  LIVE_BASE_RETRY_MS,
+  type ReadCurrentMain,
+} from "./live-base.ts";
 import { rawReviewerAnswer, unfenceAnswer } from "./reviewer-answer.ts";
 import {
   assertNoSlashlessDirectories,
@@ -81,6 +85,7 @@ export interface RunnerDeps {
   /** Model configured for the Reviewer in the harness. */
   readonly model: string;
   readonly currentMain?: ReadCurrentMain;
+  readonly clock?: () => number;
   readonly goalBranchHead?: (goalId: string) => Promise<string | null>;
   readonly scopeTree?: ScopeTreeReader;
   readonly instructionLayers: (
@@ -161,7 +166,8 @@ type Completion = {
 };
 
 class RunnerError extends Error {
-  readonly code: "queue-full" | "file-limits" | "invalid-context-path";
+  readonly code:
+    "queue-full" | "file-limits" | "invalid-context-path" | "base-unavailable";
 
   constructor(code: RunnerError["code"]) {
     super(code);
@@ -405,6 +411,10 @@ export class ActorRunner {
   readonly #plannerTimeoutMs: number;
   readonly #approvalTimeoutMs: number;
   readonly #queue: Job[] = [];
+  readonly #baseRetries = new Map<
+    string,
+    { deadline: number; delay: number }
+  >();
   #draining: Promise<void> | undefined;
   #nextHostCheckRefresh = 0;
 
@@ -501,7 +511,7 @@ export class ActorRunner {
         }
         for (;;) {
           if (this.#deps.store.hostCheckJob()) break;
-          this.#scheduleGoalDecompositions();
+          await this.#scheduleGoalDecompositions();
           const next = this.#queue[0];
           if (!(
             next?.kind === "planner" && next.input.sessionId === undefined
@@ -566,32 +576,78 @@ export class ActorRunner {
     return this.#draining;
   }
 
-  #scheduleGoalDecompositions() {
+  async #pinGoalPlanningBase(goalId: string): Promise<boolean> {
+    const { store, currentMain, clock = () => performance.now() } = this.#deps;
+    const goal = store.getGoal(goalId);
+    if (!goal || goal.status !== "active") {
+      this.#baseRetries.delete(goalId);
+      return false;
+    }
+    if (!goal.content.dependsOn || goal.planningCommit || goal.baseCommit) {
+      this.#baseRetries.delete(goalId);
+      return true;
+    }
+    const retry = this.#baseRetries.get(goalId);
+    if (retry && clock() < retry.deadline) return false;
+    let commit: string;
+    try {
+      if (!currentMain)
+        throw new InstructionLayerError(
+          "instruction-layer-unreadable",
+          AGENTS_INSTRUCTION_PATH,
+        );
+      commit = await currentMain({ fresh: true });
+    } catch (error) {
+      if (!(error instanceof FreshBaseUnavailableError)) throw error;
+      const delay = retry
+        ? Math.min(retry.delay * 2, LIVE_BASE_RETRY_MS)
+        : 15_000;
+      this.#baseRetries.set(goalId, { delay, deadline: clock() + delay });
+      return false;
+    }
+    if (this.#deps.canScheduleTasks?.() === false) return false;
+    const pinned = store.recordGoalCommit(goalId, commit, "planning", {
+      activeOnly: true,
+    });
+    this.#baseRetries.delete(goalId);
+    return pinned;
+  }
+
+  async #scheduleGoalDecompositions() {
     const { store, canScheduleTasks } = this.#deps;
-    const capacity = this.#maxQueued - this.#queue.length;
-    if (capacity <= 0 || canScheduleTasks?.() === false) return;
+    if (this.#queue.length >= this.#maxQueued || canScheduleTasks?.() === false)
+      return;
     const queued = new Set(this.#queue.map(({ id }) => id));
-    const jobs: Job[] = [];
     for (const {
       goalId,
       executionId,
     } of store.schedulableGoalDecompositions()) {
-      if (jobs.length >= capacity) break;
+      if (
+        canScheduleTasks?.() === false ||
+        this.#queue.length >= this.#maxQueued
+      )
+        break;
       if (executionId && queued.has(executionId)) continue;
+      if (!(await this.#pinGoalPlanningBase(goalId))) continue;
+      if (
+        canScheduleTasks?.() === false ||
+        this.#queue.length >= this.#maxQueued
+      )
+        break;
       const id = store.enqueueGoalDecomposition(goalId);
-      if (id)
-        jobs.push({
-          id,
-          kind: "planner",
-          input: { mode: "task-decomposition", goalId },
-        });
+      if (id) {
+        const firstTask = this.#queue.findIndex(({ kind }) => kind === "task");
+        this.#queue.splice(
+          firstTask === -1 ? this.#queue.length : firstTask,
+          0,
+          {
+            id,
+            kind: "planner",
+            input: { mode: "task-decomposition", goalId },
+          },
+        );
+      }
     }
-    const firstTask = this.#queue.findIndex(({ kind }) => kind === "task");
-    this.#queue.splice(
-      firstTask === -1 ? this.#queue.length : firstTask,
-      0,
-      ...jobs,
-    );
   }
 
   async #scheduleRegistrationApprovals() {
@@ -667,11 +723,24 @@ export class ActorRunner {
     const queued = this.#queue
       .filter(({ kind }) => kind === "task")
       .map(({ id }) => id);
+    const now = this.#deps.clock?.() ?? performance.now();
+    const waitingForBase = new Set<string>();
+    for (const [goalId, retry] of this.#baseRetries) {
+      if (retry.deadline > now) waitingForBase.add(goalId);
+    }
     for (const task of store.readyTasks(
       this.#maxQueued - this.#queue.length,
       queued,
-    ))
+      waitingForBase,
+    )) {
+      if (!(await this.#pinGoalPlanningBase(task.goalId))) continue;
+      if (
+        canScheduleTasks?.() === false ||
+        this.#queue.length >= this.#maxQueued
+      )
+        break;
       this.#queue.push({ kind: "task", id: task.id });
+    }
   }
 
   #checkQueue() {
@@ -850,7 +919,9 @@ export class ActorRunner {
       const readMain = this.#deps.currentMain;
       main = await (options ? readMain?.(options) : readMain?.());
       if (options?.fresh && !main) throw new Error("Base unavailable");
-    } catch {
+    } catch (error) {
+      if (options?.fresh && error instanceof FreshBaseUnavailableError)
+        throw new RunnerError("base-unavailable");
       const snapshot = fallback?.();
       if (snapshot) return snapshot;
       throw new InstructionLayerError(
@@ -1102,12 +1173,14 @@ export class ActorRunner {
       if (store.getExecution(id)?.status !== "running")
         return { status: "failed", result: { code: "invalid-transition" } };
       const pinnedCommit = base == null ? commit : (layerBase ?? commit);
-      if (planningGoal && pinnedCommit !== null)
+      if (planningGoal && pinnedCommit !== null) {
         store.recordGoalCommit(
           planningGoal.id,
           pinnedCommit,
           base == null ? "planning" : "base",
         );
+        this.#baseRetries.delete(planningGoal.id);
+      }
       await this.#deps.scan?.(JSON.stringify(drafts));
       const proposals = this.#submit(
         id,

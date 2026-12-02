@@ -4044,7 +4044,9 @@ function failureCard(
         chip("失敗", "danger"),
         textElement(
           "code",
-          code.startsWith("instruction-layer-") ? failureReason(code) : code,
+          code === "base-unavailable" || code.startsWith("instruction-layer-")
+            ? failureReason(code)
+            : code,
           "grow",
         ),
         ...(retry ? [retry.copy, retry.status] : []),
@@ -8432,9 +8434,11 @@ export function createHostPanel(
               ]
                 .filter(Boolean)
                 .join("。")
-            : decomposition.status === "timed-out"
-              ? "Planner の実行が時間切れになりました。"
-              : "Planner の実行を完了できませんでした。",
+            : decomposition.failureCode
+              ? failureReason(decomposition.failureCode)
+              : decomposition.status === "timed-out"
+                ? "Planner の実行が時間切れになりました。"
+                : "Planner の実行を完了できませんでした。",
         "muted",
       );
       status.setAttribute("role", "status");

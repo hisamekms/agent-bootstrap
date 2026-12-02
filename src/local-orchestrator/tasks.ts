@@ -109,7 +109,10 @@ import {
   type IntegrationContent,
   type VerificationSelection,
 } from "./model.ts";
-import type { ReadCurrentMain } from "./live-base.ts";
+import {
+  FreshBaseUnavailableError,
+  type ReadCurrentMain,
+} from "./live-base.ts";
 import {
   checkVerificationSelection,
   sameVerificationSelection,
@@ -1762,6 +1765,8 @@ export async function runTask(
         throw error;
       });
       code = worker.failure ?? error.code;
+    } else if (error instanceof FreshBaseUnavailableError) {
+      code = "base-unavailable";
     } else {
       code =
         error instanceof ClaudeRunError || error instanceof EnvironmentError

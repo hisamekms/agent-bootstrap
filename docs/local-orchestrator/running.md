@@ -1046,9 +1046,12 @@ Goal is waiting. Any older pending Task proposal stays pending until the
 Goal can proceed.
 
 Done means the dependency's PR was merged and the host recorded completion,
-or an operator completed the Goal after merging it. When planning starts,
-the Planner reads and pins the live base after a fresh check. It uses the
-remote base branch when publishing is enabled and local `main` otherwise.
+or an operator completed the Goal after merging it. When the wait ends,
+the host checks and pins the live base before queueing automatic
+decomposition or claiming a Task. It uses the remote base branch when
+publishing is enabled and local `main` otherwise. If the live base is
+temporarily unavailable, the host retries automatically. Decomposition
+stays queued and Tasks stay registered without a failed attempt.
 
 In Goal detail, choose **依存を外す** on any unfinished dependency and
 confirm to plan and run without waiting for that Goal. Without publishing,
@@ -1063,9 +1066,10 @@ shows the cancellation and blocks approval.
 Goal and Task registration cards flag overlapping paths with other active
 Goals. The warning uses registered and pending Task paths when available,
 or the other Goal's scope when those Tasks have no paths. It skips Goals
-already ordered by dependencies. Use the warning when deciding whether to add
-`dependsOn` to a Goal proposal. The warning is a live read, is absent from
-the audit log, and leaves the approval decision available.
+already ordered by dependencies. The warning is best-effort. It checks at
+most 64 paths per other Goal and lists at most 16 Goals. Use it when deciding
+whether to add `dependsOn` to a Goal proposal. The warning is a live read, is
+absent from the audit log, and leaves the approval decision available.
 
 ## Update an untouched Goal to local main
 

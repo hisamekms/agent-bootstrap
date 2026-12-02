@@ -19,12 +19,17 @@ Planner context for new Goals comes from the commit the Concierge sees. When pla
 Tasks for an existing Goal, the Planner uses that Goal's pinned commit
 even if the base has since advanced.
 
-A Goal with declared dependencies defers its planning pin until planning
-starts. The Planner reads and pins the live base after a fresh check. It
-uses the remote base branch when publishing is enabled and local `main`
-otherwise. If a registered Task starts before the pin exists, its executor
-also checks the live base afresh. Without publishing, a dependency never
-reaches done, so releasing it (**依存を外す**) is the only way to proceed.
+A Goal with declared dependencies defers its planning pin until the wait
+ends. The host checks and pins the live base before queueing automatic
+decomposition or claiming a Task. It uses the remote base branch when
+publishing is enabled and local `main` otherwise. If the live base is
+temporarily unavailable, the host retries with backoff. Decomposition
+and Tasks remain pending without a failed attempt. Without publishing, a
+dependency never reaches done, so releasing it (**依存を外す**) is the only
+way to proceed.
+
+The overlap warning on Goal and Task proposals is best-effort. It checks
+at most 64 paths per other Goal and lists at most 16 Goals.
 
 On the first eligible Task, the host imports the pinned commit into
 `.local/local-orchestrator/repository.git`, records it as the Goal's

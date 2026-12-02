@@ -11,6 +11,7 @@ import {
 } from "../src/instruction-layers.ts";
 import { fixtureGit, initConfigRepo } from "./config-fixture.ts";
 import { createCredentialScanner } from "../src/local-orchestrator/credential-scan.ts";
+import { FreshBaseUnavailableError } from "../src/local-orchestrator/live-base.ts";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
@@ -227,7 +228,7 @@ test("approved Goal decompositions survive reopens before and after enqueue", as
   }
 });
 
-test("the Planner pins a freshly checked live base for a dependent Goal", async () => {
+test("automatic decomposition waits and retries before pinning a dependent Goal", async () => {
   using state = orchestratorFixture("local-runner-");
   const { store } = state;
   const dependency = registerGoal(store);
@@ -235,19 +236,29 @@ test("the Planner pins a freshly checked live base for a dependent Goal", async 
   const originalMain = "a".repeat(40);
   const mergedMain = "b".repeat(40);
   let unavailable = true;
+  let now = 0;
   const reads: unknown[][] = [];
   const sessionId = store.startSession("Concierge", "runtime").id;
   store.recordSessionSnapshot(sessionId, originalMain);
   const commits: string[] = [];
   const work = runner(store, {
+    clock: () => now,
     currentMain: async (...args) => {
       reads.push(args);
       if (!args[0]?.fresh) return originalMain;
-      if (unavailable) throw new Error("Live base unavailable");
+      if (unavailable) throw new FreshBaseUnavailableError();
       return mergedMain;
     },
     runPlanner: async (plan, id) => {
       const request = JSON.parse(file(plan, "request.json"));
+      if (request.goal.id === dependent) {
+        assert.equal(store.getGoal(dependent)?.planningCommit, mergedMain);
+        assert.ok(
+          store
+            .listEvents({ subjectId: dependent, limit: 20 })
+            .some(({ kind }) => kind === "goal.planning-pinned"),
+        );
+      }
       commits.push(request.repositoryCommit);
       return response(id, { tasks: [task] });
     },
@@ -269,18 +280,168 @@ test("the Planner pins a freshly checked live base for a dependent Goal", async 
   await work.drain();
   assert.deepEqual(commits, [originalMain]);
   assert.equal(store.getGoal(dependent)?.planningCommit, null);
+  assert.deepEqual(store.goalDecomposition(dependent), {
+    executionId: null,
+    blockedReason: null,
+    status: null,
+    retryable: false,
+  });
+  const reserved = store.unresolvedGoalDecompositionExecution(dependent)!;
+  assert.equal(
+    store.pendingGoalDecompositionExecution(reserved)?.status,
+    "queued",
+  );
+  assert.equal(store.getExecution(reserved), null);
+  now = 14_999;
+  await work.drain();
+  assert.equal(reads.length, 2);
+  now++;
+  await work.drain();
+  assert.equal(reads.length, 3);
+  unavailable = false;
+  now += 29_999;
+  await work.drain();
+  assert.equal(reads.length, 3);
+  now++;
+  await work.drain();
+  assert.deepEqual(reads, [
+    [],
+    [{ fresh: true }],
+    [{ fresh: true }],
+    [{ fresh: true }],
+  ]);
+  assert.deepEqual(commits, [originalMain, mergedMain]);
+  assert.equal(store.getGoal(dependent)?.planningCommit, mergedMain);
+  const pin = store
+    .listEvents({ subjectId: dependent, limit: 20 })
+    .filter(({ kind }) => kind === "goal.planning-pinned");
+  assert.equal(pin.length, 1);
+  assert.deepEqual(pin[0]?.data, { planningCommit: mergedMain });
+  assert.equal(store.goalDecomposition(dependent)?.executionId, reserved);
+  assert.equal(store.goalDecomposition(dependent)?.status, "succeeded");
+});
+
+test("unexpected read and audit errors fail closed before decomposition admission", async () => {
+  for (const phase of ["read", "audit"]) {
+    using state = orchestratorFixture("local-runner-");
+    const { store } = state;
+    const dependency = registerGoal(store);
+    const dependent = registerGoal(store, { ...goal, dependsOn: [dependency] });
+    using db = new Database(state.filename);
+    db.query("UPDATE goals SET status = 'done' WHERE id = ?").run(dependency);
+    const failure = new Error(`unexpected ${phase} failure`);
+    if (phase === "audit")
+      db.exec(`CREATE TRIGGER fail_planning_pin BEFORE INSERT ON events
+        WHEN NEW.kind = 'goal.planning-pinned'
+        BEGIN SELECT RAISE(ABORT, 'audit failed'); END`);
+    const work = runner(store, {
+      currentMain: async () => {
+        if (phase === "read") throw failure;
+        return "b".repeat(40);
+      },
+      runPlanner: async () => assert.fail("unexpected Planner"),
+    });
+    await assert.rejects(work.drain(), (error) =>
+      phase === "read"
+        ? error === failure
+        : error instanceof OrchestratorStoreError &&
+          error.code === "write-failed",
+    );
+    assert.deepEqual(store.goalDecomposition(dependent), {
+      executionId: null,
+      blockedReason: null,
+      status: null,
+      retryable: false,
+    });
+    assert.equal(store.getGoal(dependent)?.planningCommit, null);
+  }
+});
+
+test("a Goal discarded during a fresh read is not pinned or enqueued", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  const dependency = registerGoal(store);
+  const dependent = registerGoal(store, { ...goal, dependsOn: [dependency] });
+  using db = new Database(state.filename);
+  db.query("UPDATE goals SET status = 'done' WHERE id = ?").run(dependency);
+  const work = runner(store, {
+    currentMain: async () => {
+      await store.discardGoal(dependent, null, async () => {});
+      return "b".repeat(40);
+    },
+    runPlanner: async () => assert.fail("unexpected Planner"),
+  });
+  await work.drain();
+  assert.partialDeepStrictEqual(store.getGoal(dependent), {
+    status: "cancelled",
+    planningCommit: null,
+  });
+  assert.equal(store.goalDecomposition(dependent)?.executionId, null);
+});
+
+test("a Concierge Planner fallback reports base-unavailable", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  const dependency = registerGoal(store);
+  const dependent = registerGoal(store, { ...goal, dependsOn: [dependency] });
+  using db = new Database(state.filename);
+  db.query("UPDATE goals SET status = 'done' WHERE id = ?").run(dependency);
+  const sessionId = store.startSession("Concierge", "runtime").id;
+  const work = runner(store, {
+    currentMain: async (options) => {
+      assert.deepEqual(options, { fresh: true });
+      throw new FreshBaseUnavailableError();
+    },
+    runPlanner: async () => assert.fail("unexpected Planner"),
+  });
+  const id = await work.requestPlanner({
+    mode: "replanning",
+    goalId: dependent,
+    brief: "Plan Tasks",
+    sessionId,
+  });
+  await work.drain();
+  assert.partialDeepStrictEqual(store.getExecution(id), {
+    status: "failed",
+    result: { code: "base-unavailable", attempts: 0 },
+  });
+  assert.equal(store.goalDecomposition(dependent)?.executionId, null);
+});
+
+test("an automatic Planner fallback with base-unavailable remains retryable", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  const dependency = registerGoal(store);
+  const dependent = registerGoal(store, { ...goal, dependsOn: [dependency] });
+  using db = new Database(state.filename);
+  db.query("UPDATE goals SET status = 'done' WHERE id = ?").run(dependency);
+  let reads = 0;
+  const work = runner(store, {
+    currentMain: async () => {
+      if (++reads === 2) throw new FreshBaseUnavailableError();
+      return "b".repeat(40);
+    },
+    tryVmJobSlot: () => {
+      // Exercise the fallback by clearing the pin after admission.
+      db.query("UPDATE goals SET planning_commit = NULL WHERE id = ?").run(
+        dependent,
+      );
+      return () => {};
+    },
+    runPlanner: async () => assert.fail("unexpected Planner"),
+  });
+  await work.drain();
   const failed = store.goalDecomposition(dependent);
   assert.partialDeepStrictEqual(failed, { status: "failed", retryable: true });
   assert.partialDeepStrictEqual(store.getExecution(failed!.executionId!), {
-    result: { code: "instruction-layer-unreadable" },
+    result: { code: "base-unavailable", attempts: 0 },
   });
-  unavailable = false;
+  assert.partialDeepStrictEqual(
+    operatorGoalList(store).find(({ id }) => id === dependent)?.decomposition,
+    { failureCode: "base-unavailable", retryable: true },
+  );
   store.retryGoalDecomposition(dependent);
-  await work.drain();
-  assert.deepEqual(reads, [[], [{ fresh: true }], [{ fresh: true }]]);
-  assert.deepEqual(commits, [originalMain, mergedMain]);
-  assert.equal(store.getGoal(dependent)?.planningCommit, mergedMain);
-  assert.equal(store.goalDecomposition(dependent)?.status, "succeeded");
+  assert.equal(store.goalDecomposition(dependent)?.executionId, null);
 });
 
 test("the decomposition brief preserves acceptance labels when an item exceeds its budget", async () => {

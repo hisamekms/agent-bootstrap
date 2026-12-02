@@ -185,6 +185,7 @@ import {
   resolveTarget,
 } from "../src/local-orchestrator/target.ts";
 import { configuredVerification } from "../src/local-orchestrator/verification.ts";
+import { FreshBaseUnavailableError } from "../src/local-orchestrator/live-base.ts";
 import { verificationStepsVersion } from "../src/verification-output.ts";
 import {
   createTaskExecutor,
@@ -3353,6 +3354,75 @@ test(
     );
   },
 );
+
+test("Task admission leaves an unpinned dependent Goal's Task registered until the base is readable", async () => {
+  using state = orchestratorFixture("lo-task-pin-");
+  const { store } = state;
+  const dependency = goal(store);
+  const dependent = approve(
+    store,
+    store.proposeGoal(
+      { ...store.getGoal(dependency)!.content, dependsOn: [dependency] },
+      origin,
+    ),
+  ).goalId!;
+  using db = new Database(state.filename);
+  db.query("UPDATE goals SET status = 'done' WHERE id = ?").run(dependency);
+  const decomposition = store.enqueueGoalDecomposition(dependent)!;
+  store.startExecution(decomposition);
+  store.finishExecution(decomposition, "failed", { code: "actor-failed" });
+  const id = task(store, dependent);
+  const { executor, calls } = fixture();
+  let now = 0;
+  let reads = 0;
+  const work = runner(store, executor, {
+    clock: () => now,
+    currentMain: async (options) => {
+      assert.deepEqual(options, { fresh: true });
+      if (++reads === 1) throw new FreshBaseUnavailableError();
+      return pin.base;
+    },
+  });
+  await work.drain();
+  assert.equal(reads, 1);
+  assert.deepEqual(calls, []);
+  assert.partialDeepStrictEqual(store.getTask(id), {
+    status: "registered",
+    attempts: 0,
+    retries: 0,
+  });
+  assert.equal(store.getGoal(dependent)?.planningCommit, null);
+  now = 14_999;
+  await work.drain();
+  assert.equal(reads, 1);
+  assert.equal(store.getTask(id)?.status, "registered");
+  now++;
+  await work.drain();
+  assert.equal(reads, 2);
+  assert.equal(store.getGoal(dependent)?.planningCommit, pin.base);
+  assert.deepEqual(calls, ["worker", "review"]);
+  assert.equal(store.getTask(id)?.status, "awaiting-integration");
+});
+
+test("a Task setup fallback reports base-unavailable before launching an Executor", async () => {
+  using state = orchestratorFixture("lo-task-base-unavailable-");
+  const { store } = state;
+  const id = task(store, goal(store));
+  const { executor } = fixture();
+  await runTask(
+    store,
+    {
+      ...executor,
+      async open() {
+        throw new FreshBaseUnavailableError();
+      },
+    },
+    id,
+  );
+  assert.equal(store.getTask(id)?.status, "failed");
+  assert.equal(operatorTask(store, id)?.failure?.code, "base-unavailable");
+  assert.deepEqual(store.getHostApiStatus().recentExecutions, []);
+});
 
 for (const injected of [false, true])
   test(

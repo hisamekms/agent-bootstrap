@@ -52,6 +52,13 @@ export type ReadCurrentMain = (options?: {
   fresh?: boolean;
 }) => Promise<string>;
 
+export class FreshBaseUnavailableError extends Error {
+  constructor(options?: ErrorOptions) {
+    super("Concierge base unavailable", options);
+    this.name = "FreshBaseUnavailableError";
+  }
+}
+
 export interface LiveBaseOptions {
   readonly sessionId: string;
   readonly targetDir: string;
@@ -185,9 +192,18 @@ export class LiveBase {
   async current({ fresh = false } = {}): Promise<string> {
     if (fresh) {
       while (this.#flight) await this.#flight.catch(() => {});
-      const commit = await this.refresh();
-      if (!commit || this.#rollback || this.#stopped)
-        throw new Error("Concierge base unavailable");
+      if (this.#stopped || this.#options.store.hostCheckJob())
+        throw new FreshBaseUnavailableError();
+      const commit = await this.refresh().catch((cause: unknown) => {
+        throw new FreshBaseUnavailableError({ cause });
+      });
+      if (
+        !commit ||
+        this.#rollback ||
+        this.#stopped ||
+        this.#options.store.hostCheckJob()
+      )
+        throw new FreshBaseUnavailableError();
       return commit;
     }
     if (this.#flight) await this.#flight;

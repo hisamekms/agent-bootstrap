@@ -105,6 +105,10 @@ const failureLabels = new Map([
     "依存先の Goal が見つからないか、取り消されています",
   ],
   ["goal-waiting", "依存先の Goal の完了を待っています"],
+  [
+    "base-unavailable",
+    "ベースをまだ読めません。少し待ってから再試行してください。",
+  ],
   ["host-error", "ホストエラー"],
   ["instruction-layer-too-large", "指示ファイルが大きすぎる"],
   ["instruction-layer-invalid", "指示ファイルが不正"],

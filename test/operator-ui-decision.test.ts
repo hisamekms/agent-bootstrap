@@ -5155,6 +5155,16 @@ test("the Goal list and overview retry automatic decomposition", async (t) => {
   await host.refresh();
   assert.match(goals.visibleText, /Planner の実行を完了できませんでした/);
   assert.ok(findAction("retry-decomposition:goal-1", goals));
+  goal.decomposition = {
+    ...goal.decomposition,
+    failureCode: "base-unavailable",
+  };
+  await host.refresh();
+  assert.match(
+    goals.visibleText,
+    /ベースをまだ読めません。少し待ってから再試行してください。/,
+  );
+  assert.ok(findAction("retry-decomposition:goal-1", goals));
   goal.decomposition = { ...goal.decomposition, retryable: false };
   goal.turn = { owner: "idle", reason: { kind: "idle" } };
   goal.nextAction = { kind: "waiting-for-work" };

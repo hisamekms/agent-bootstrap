@@ -781,6 +781,7 @@ const reportedStoreCodes = [
   "goal-inactive",
   "goal-dependency-invalid",
   "goal-waiting",
+  "base-unavailable",
   "stale-digest",
   "session-inactive",
   "memory-stale",

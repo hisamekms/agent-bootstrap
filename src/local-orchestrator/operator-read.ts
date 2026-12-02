@@ -1563,12 +1563,13 @@ function goalSummary(
   const { id, ref, status, createdAt, content } = goal;
   const { progress } = facts;
   const decomposition = store.goalDecomposition(id);
-  const instructionFailure =
+  const decompositionResult =
     decomposition?.status === "failed" && decomposition.executionId
-      ? instructionFailureDisplay(
-          store.getExecution(decomposition.executionId)?.result,
-        )
+      ? store.getExecution(decomposition.executionId)?.result
       : undefined;
+  const instructionFailure = instructionFailureDisplay(decompositionResult);
+  const baseUnavailable =
+    executionDisplay(decompositionResult).code === "base-unavailable";
   const turn = operatorGoalTurn(
     store,
     goal,
@@ -1600,6 +1601,7 @@ function goalSummary(
     decomposition: decomposition && {
       ...decomposition,
       ...(instructionFailure && { instructionFailure }),
+      ...(baseUnavailable && { failureCode: "base-unavailable" as const }),
     },
     slow: caution?.first ?? null,
     slowCount: caution?.count ?? 0,
