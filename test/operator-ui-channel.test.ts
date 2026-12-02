@@ -10,7 +10,8 @@ test("Workplace reconnects on resume when the socket has closed or stopped respo
   assert.equal(resumeAction(WebSocket.CLOSING, 0, true), "reconnect");
   assert.equal(resumeAction(WebSocket.CONNECTING, 9_999, false), "wait");
   assert.equal(resumeAction(WebSocket.CONNECTING, 10_000, false), "reconnect");
-  assert.equal(resumeAction(WebSocket.OPEN, 20_000, false), "wait");
+  assert.equal(resumeAction(WebSocket.OPEN, 9_999, false), "wait");
+  assert.equal(resumeAction(WebSocket.OPEN, 10_000, false), "reconnect");
   assert.equal(resumeAction(WebSocket.OPEN, 0, true), "probe");
   assert.equal(resumeAction(WebSocket.OPEN, 0, true, true), "reconnect");
 });

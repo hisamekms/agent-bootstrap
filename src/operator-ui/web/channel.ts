@@ -28,7 +28,10 @@ export function resumeAction(
   if (
     state === WebSocket.CLOSED ||
     state === WebSocket.CLOSING ||
-    (state === WebSocket.CONNECTING && connectionAgeMs >= 10_000)
+    // A socket that never finished connecting or subscribing is stale too.
+    ((state === WebSocket.CONNECTING ||
+      (state === WebSocket.OPEN && !connected)) &&
+      connectionAgeMs >= 10_000)
   )
     return "reconnect";
   if (state === WebSocket.OPEN && connected)

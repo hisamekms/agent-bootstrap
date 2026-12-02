@@ -352,12 +352,9 @@ if (channel) {
       void workplaceChannel
         .request("status", {}, 5_000)
         .catch((error: Error) => {
-          // Let the close listener handle the close code when it rejected the probe.
-          if (
-            socket.readyState === WebSocket.CLOSED &&
-            error.message === "disconnected"
-          )
-            return;
+          // Only a missing reply means a dead link. A server error reply
+          // proves the link works, and a close goes to the close listener.
+          if (error.message !== "timeout") return;
           if (
             socket === workplaceChannel.socket &&
             !disconnected &&
