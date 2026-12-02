@@ -100,6 +100,11 @@ const failureLabels = new Map([
   ["env-missing", "環境が未構築"],
   ["toolchain-profile", "対象プロジェクトの Bun プロファイルと不一致"],
   ["goal-base-mismatch", "Goal のベースの不一致"],
+  [
+    "goal-dependency-invalid",
+    "依存先の Goal が見つからないか、取り消されています",
+  ],
+  ["goal-waiting", "依存先の Goal の完了を待っています"],
   ["host-error", "ホストエラー"],
   ["instruction-layer-too-large", "指示ファイルが大きすぎる"],
   ["instruction-layer-invalid", "指示ファイルが不正"],

@@ -2303,6 +2303,10 @@ export function createPreviewMethods(
       changed();
       return { id: entry.id };
     },
+    "goal.releaseDependency": ({ id }) => {
+      find(goals, id);
+      throw new PreviewError("invalid-transition");
+    },
     "activity.get": activity,
     "activity.subscribe": () => ({ subscribed: true }),
     "task.retry": ({ id, expectedRetries, note, beyondLimit, confirm }) => {

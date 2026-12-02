@@ -74,6 +74,8 @@ const failureCodes = [
   "file-limits",
   "goal-base-mismatch",
   "goal-inactive",
+  "goal-dependency-invalid",
+  "goal-waiting",
   "host-error",
   "integration-evidence",
   "integration-in-progress",

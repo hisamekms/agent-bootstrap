@@ -368,6 +368,7 @@ const shutdownBlockedMethods = new Set([
   "goal.closePrAndDiscard",
   "goal.updateBase",
   "goal.retryDecomposition",
+  "goal.releaseDependency",
   "proposal.answer",
   "proposal.answerMany",
   "environment.build",
@@ -570,7 +571,8 @@ export async function operatorAction(
     | "goal.discard"
     | "goal.export"
     | "goal.updateBase"
-    | "goal.retryDecomposition",
+    | "goal.retryDecomposition"
+    | "goal.releaseDependency",
   params: unknown,
   destination?: GoalExportTarget,
 ): Promise<Reply> {
@@ -578,6 +580,11 @@ export async function operatorAction(
     if (method === "goal.retryDecomposition") {
       const { id } = fields(params, ["id"]);
       return { result: store.retryGoalDecomposition(identifier(id)) };
+    }
+    if (method === "goal.releaseDependency") {
+      const { id, dependencyId } = fields(params, ["id", "dependencyId"]);
+      store.releaseGoalDependency(identifier(id), identifier(dependencyId));
+      return { result: { ok: true } };
     }
     if (method === "task.withdrawPreview") {
       const { id } = fields(params, ["id"]);
@@ -1504,6 +1511,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
           };
         }
         case "goal.retryDecomposition":
+        case "goal.releaseDependency":
         case "task.retry":
         case "task.withdrawPreview":
         case "task.withdraw":
@@ -1658,6 +1666,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
             stateDirectory,
             identifier(id),
             scan,
+            maxPendingBytes - 1024,
           );
           return proposal ? { result: proposal } : failure("not-found");
         }
@@ -1783,6 +1792,7 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
                   message.method !== "goal.export" &&
                   message.method !== "goal.updateBase" &&
                   message.method !== "goal.retryDecomposition" &&
+                  message.method !== "goal.releaseDependency" &&
                   message.method !== "workplace.stop" &&
                   message.method !== "concierge.restart" &&
                   message.method !== "environment.build"

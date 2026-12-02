@@ -3355,6 +3355,57 @@ test(
 );
 
 test(
+  "the first Task of an unpinned dependent Goal imports current local main",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-task-dependent-main-");
+    const { root, store } = state;
+    const repoRoot = initConfigRepo(join(root, "source"));
+    const previousMain = fixtureGit(repoRoot, "rev-parse", "main");
+    const dependency = goal(store);
+    const dependent = approve(
+      store,
+      store.proposeGoal(
+        {
+          ...store.getGoal(dependency)!.content,
+          dependsOn: [dependency],
+        },
+        origin,
+        previousMain,
+      ),
+    ).goalId!;
+    const taskId = task(store, dependent);
+    writeFileSync(join(repoRoot, "merged.txt"), "merged\n");
+    fixtureGit(repoRoot, "add", "merged.txt");
+    fixtureGit(repoRoot, "commit", "-m", "merged dependency");
+    const currentMain = fixtureGit(repoRoot, "rev-parse", "main");
+    using db = new Database(state.filename);
+    db.query("UPDATE goals SET status = 'done' WHERE id = ?").run(dependency);
+    assert.notEqual(currentMain, previousMain);
+    assert.equal(store.getGoal(dependent)?.planningCommit, null);
+    assert.ok(store.claimTask(taskId));
+    const directory = join(root, "runtime");
+    mkdirSync(directory, { mode: 0o700 });
+    const neverLaunch = async () => assert.fail("unexpected sandbox");
+    const executor = createTaskExecutor({
+      store,
+      repoRoot,
+      directory,
+      snapshotCommit: previousMain,
+      worker: () => harness,
+      reviewer: harness,
+      host: {
+        runWorker: neverLaunch,
+        runReviewer: neverLaunch,
+        runVerification: neverLaunch,
+      },
+    });
+    await executor.open(store.getTask(taskId)!);
+    assert.equal(store.getGoal(dependent)?.baseCommit, currentMain);
+  },
+);
+
+test(
   "Task setup preserves localMainCommit errors",
   gitTestOptions,
   async () => {

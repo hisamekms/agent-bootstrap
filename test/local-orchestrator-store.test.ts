@@ -18,7 +18,12 @@ import {
   contentDigest,
   goalBranch,
   resolvePolicy,
+  validateGoalContent,
 } from "../src/local-orchestrator/model.ts";
+import {
+  goalDependencyCycle,
+  pathsOverlap,
+} from "../src/local-orchestrator/goal-overlap.ts";
 import {
   MAX_TASK_RETRIES,
   MAX_TASK_RETRY_OVERRIDES,
@@ -118,7 +123,7 @@ test("upgrades v10 state without host-check run tables", () => {
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 20,
+      user_version: 21,
     });
     assert.deepEqual(upgraded.query("PRAGMA foreign_key_check").all(), []);
   } finally {
@@ -183,7 +188,7 @@ test("upgrades v11 host-check runs and preserves their result foreign keys", () 
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 20,
+      user_version: 21,
     });
     assert.deepEqual(upgraded.query(runs).all(), previousRuns);
     assert.deepEqual(upgraded.query(results).all(), previousResults);
@@ -226,6 +231,365 @@ function goalId(content: unknown = goal): string {
   if (!registered.goalId) throw new Error("Goal registration failed");
   return registered.goalId;
 }
+
+test("Goal content validates and normalizes optional dependencies", () => {
+  const independent = validateGoalContent(goal);
+  assert.equal(Object.hasOwn(independent, "dependsOn"), false);
+  assert.equal(
+    contentDigest(independent),
+    "17fd8eae83222eba2c72e7f188309c5bbf96918141e71744628ec950f96ff792",
+  );
+  const id = randomUUID();
+  assert.deepEqual(
+    validateGoalContent({ ...goal, dependsOn: ["g17", id] }).dependsOn,
+    ["G17", id],
+  );
+  for (const dependsOn of [
+    [],
+    ["g17", "G17"],
+    [id, id],
+    ["bad id"],
+    ["not-a-uuid"],
+    ["G1", 2],
+    "G1",
+    null,
+    undefined,
+    Array.from({ length: 9 }, (_, i) => `G${i + 1}`),
+  ]) {
+    assert.throws(
+      () => validateGoalContent({ ...goal, dependsOn }),
+      ContractError,
+    );
+  }
+});
+
+test("Goal dependency cycles require a path back to the starting Goal", () => {
+  assert.equal(goalDependencyCycle(new Map([["a", ["a"]]]), "a"), true);
+  assert.equal(
+    goalDependencyCycle(
+      new Map([
+        ["a", ["b"]],
+        ["b", ["a"]],
+      ]),
+      "a",
+    ),
+    true,
+  );
+  assert.equal(
+    goalDependencyCycle(
+      new Map([
+        ["a", ["b"]],
+        ["b", ["c"]],
+        ["c", ["a"]],
+      ]),
+      "a",
+    ),
+    true,
+  );
+  assert.equal(
+    goalDependencyCycle(
+      new Map([
+        ["a", ["b", "c"]],
+        ["b", ["c"]],
+      ]),
+      "a",
+    ),
+    false,
+  );
+});
+
+test("Goal proposals bind canonical dependency IDs and refuse invalid dependencies", () => {
+  const first = goalId();
+  const second = goalId();
+  const receipt = store.proposeGoal(
+    { ...goal, dependsOn: ["g2", first] },
+    operator,
+  );
+  assert.deepEqual(store.getProposal(receipt.id)?.content, {
+    ...goal,
+    dependsOn: [second, first],
+  });
+  assert.equal(
+    receipt.digest,
+    contentDigest({ ...goal, dependsOn: [second, first] }),
+  );
+  for (const dependsOn of [["G99"], [randomUUID()], ["g1", first]]) {
+    assert.throws(() => store.proposeGoal({ ...goal, dependsOn }, operator), {
+      code: "goal-dependency-invalid",
+    });
+  }
+  const db = new Database(filename);
+  try {
+    db.query("UPDATE goals SET status = 'cancelled' WHERE id = ?").get(first);
+  } finally {
+    db.close();
+  }
+  assert.throws(
+    () => store.proposeGoal({ ...goal, dependsOn: ["G1"] }, operator),
+    {
+      code: "goal-dependency-invalid",
+    },
+  );
+});
+
+test("Dependent Goals defer planning pins, decomposition and Task claims until dependencies are done", () => {
+  const dependency = goalId();
+  const base = "b".repeat(40);
+  const proposal = store.proposeGoal(
+    { ...goal, dependsOn: ["G1"] },
+    operator,
+    base,
+  );
+  const { goalId: id } = approve(proposal);
+  assert.ok(id);
+  assert.equal(store.getGoal(id)?.planningCommit, null);
+  assert.partialDeepStrictEqual(
+    store
+      .listEvents({ subjectId: id, limit: 10 })
+      .find(({ kind }) => kind === "goal.registered")?.data,
+    { dependsOn: [dependency], planningDeferred: true },
+  );
+  const registered = store.proposeTask({ ...task, goalId: id }, operator);
+  assert.equal(registered.status, "registered");
+  if (registered.status !== "registered")
+    throw new Error("Task registration failed");
+  const { taskId } = registered;
+  assert.deepEqual(store.readyTasks(10, []), []);
+  assert.equal(store.claimTask(taskId), null);
+  assert.deepEqual(
+    store.activityRows().find(({ id }) => id === taskId)?.waitingForGoals,
+    ["G1"],
+  );
+  assert.ok(
+    !store.schedulableGoalDecompositions().some(({ goalId }) => goalId === id),
+  );
+  assert.equal(store.enqueueGoalDecomposition(id), null);
+  assert.throws(
+    () =>
+      store.createExecution({
+        actor: "Planner",
+        mode: "replanning",
+        goalId: id,
+        requestedBy: host,
+      }),
+    {
+      code: "goal-waiting",
+    },
+  );
+  const db = new Database(filename);
+  try {
+    db.query("UPDATE goals SET status = 'done' WHERE id = ?").get(dependency);
+  } finally {
+    db.close();
+  }
+  assert.deepEqual(
+    store.readyTasks(10, []).map(({ id }) => id),
+    [taskId],
+  );
+  assert.ok(store.claimTask(taskId));
+  assert.ok(
+    store.schedulableGoalDecompositions().some(({ goalId }) => goalId === id),
+  );
+  assert.ok(store.enqueueGoalDecomposition(id));
+  assert.throws(() => store.releaseGoalDependency(id, dependency), {
+    code: "invalid-transition",
+  });
+});
+
+test("Goal dependency release rolls back if the audit event cannot be written", () => {
+  const dependency = goalId();
+  const id = goalId({ ...goal, dependsOn: [dependency] });
+  const db = new Database(filename);
+  try {
+    db.exec(`CREATE TRIGGER refuse_release_event BEFORE INSERT ON events
+      WHEN NEW.kind = 'goal.dependency-released'
+      BEGIN SELECT RAISE(ABORT, 'fixture'); END`);
+    assert.throws(() => store.releaseGoalDependency(id, dependency), {
+      code: "write-failed",
+    });
+    assert.deepEqual(
+      db.query("SELECT * FROM goal_dependency_releases").all(),
+      [],
+    );
+    assert.equal(store.goalDependencies(id)[0]?.released, false);
+  } finally {
+    db.close();
+  }
+});
+
+test("Approving a dependent Goal does not require reading local main", async () => {
+  const dependency = goalId();
+  const proposal = store.proposeGoal(
+    { ...goal, dependsOn: [dependency] },
+    operator,
+  );
+  store.close();
+  let reads = 0;
+  store = OrchestratorStore.open(filename, async () => {
+    reads++;
+    throw new Error("local main unavailable");
+  });
+  const receipt = await store.decideAsync(proposal.id, {
+    digest: proposal.digest,
+    decision: "approve",
+    answerer: human,
+  });
+  assert.equal(reads, 0);
+  assert.equal(store.getGoal(receipt.goalId!)?.planningCommit, null);
+});
+
+test("v20 migrates to the same dependency release schema as a fresh store", () => {
+  const dependency = goalId();
+  const active = goalId();
+  store.close();
+  const db = new Database(filename);
+  const schema =
+    "SELECT name, type, tbl_name, sql FROM sqlite_schema ORDER BY name";
+  let fresh: unknown[];
+  try {
+    fresh = db.query(schema).all();
+    db.exec("DROP TABLE goal_dependency_releases; PRAGMA user_version=20");
+  } finally {
+    db.close();
+  }
+  store = OrchestratorStore.open(filename, null);
+  const dependent = goalId({ ...goal, dependsOn: [dependency] });
+  assert.throws(() => store.releaseGoalDependency(dependent, active), {
+    code: "invalid-transition",
+  });
+  store.releaseGoalDependency(dependent, dependency);
+  assert.throws(() => store.releaseGoalDependency(dependent, dependency), {
+    code: "invalid-transition",
+  });
+  const upgraded = new Database(filename);
+  try {
+    assert.deepEqual(upgraded.query(schema).all(), fresh);
+    assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
+      user_version: 21,
+    });
+    assert.deepEqual(upgraded.query("PRAGMA foreign_key_check").all(), []);
+    assert.partialDeepStrictEqual(
+      upgraded.query("SELECT * FROM goal_dependency_releases").get(),
+      {
+        goal_id: dependent,
+        dependency_goal_id: dependency,
+      },
+    );
+    assert.throws(
+      () => upgraded.exec("UPDATE goal_dependency_releases SET at = 'changed'"),
+      /append-only/,
+    );
+    assert.throws(
+      () => upgraded.exec("DELETE FROM goal_dependency_releases"),
+      /append-only/,
+    );
+    assert.throws(
+      () =>
+        upgraded.exec(
+          "INSERT OR REPLACE INTO goal_dependency_releases SELECT goal_id, dependency_goal_id, at FROM goal_dependency_releases",
+        ),
+      /append-only/,
+    );
+  } finally {
+    upgraded.close();
+  }
+});
+
+test("Scope overlap uses exact paths and directory descendants", () => {
+  assert.equal(pathsOverlap("src/a.ts", "src/a.ts"), true);
+  assert.equal(pathsOverlap("src/", "src/lib/a.ts"), true);
+  assert.equal(pathsOverlap("src/lib/", "src/"), true);
+  assert.equal(pathsOverlap("src/a.ts", "src/a.ts.bak"), false);
+  assert.equal(pathsOverlap("src/a/", "src/ab/"), false);
+  assert.equal(pathsOverlap("src/a", "src/a/child"), false);
+});
+
+test("Scope overlap uses live Task footprints and skips ordered or inactive Goals", () => {
+  const ancestor = goalId();
+  const middle = goalId({ ...goal, dependsOn: [ancestor] });
+  const own = goalId({ ...goal, dependsOn: [middle] });
+  const downstream = goalId({ ...goal, dependsOn: [own] });
+  const other = goalId();
+  const done = goalId();
+  const cancelled = goalId();
+  const research = goalId({
+    ...goal,
+    scope: { ...goal.scope, actors: ["Researcher"] },
+  });
+  assert.equal(
+    store.proposeTask(
+      {
+        ...task,
+        goalId: research,
+        actor: "Researcher",
+        paths: [],
+      },
+      operator,
+    ).status,
+    "registered",
+  );
+  const db = new Database(filename);
+  try {
+    db.query("UPDATE goals SET status = 'done' WHERE id = ?").get(done);
+    db.query("UPDATE goals SET status = 'cancelled' WHERE id = ?").get(
+      cancelled,
+    );
+  } finally {
+    db.close();
+  }
+  const source = { kind: "actor", actor: "Concierge" } as const;
+  const taskProposal = store.proposeTask({ ...task, goalId: own }, source);
+  const details = store.getProposalDetails(taskProposal.id)!;
+  assert.deepEqual(store.scopeOverlaps(details), [
+    {
+      goalId: other,
+      goalRef: "G5",
+      goalTitle: goal.title,
+      paths: ["src/x/a.ts", "src/x/"],
+      omitted: 0,
+    },
+    {
+      goalId: research,
+      goalRef: "G8",
+      goalTitle: goal.title,
+      paths: ["src/x/a.ts", "src/x/"],
+      omitted: 0,
+    },
+  ]);
+  const pending = store.proposeTask(
+    { ...task, goalId: other, paths: ["src/x/b.ts"] },
+    source,
+  );
+  assert.equal(pending.status, "pending");
+  assert.deepEqual(
+    store.scopeOverlaps(details).map(({ goalId }) => goalId),
+    [research],
+  );
+  const registered = store.proposeTask({ ...task, goalId: other }, operator);
+  assert.equal(registered.status, "registered");
+  assert.deepEqual(store.scopeOverlaps(details)[0]?.paths, ["src/x/a.ts"]);
+  const goalProposal = store.proposeGoal(
+    { ...goal, dependsOn: [downstream] },
+    operator,
+  );
+  const goalDetails = store.getProposalDetails(goalProposal.id)!;
+  assert.equal(goalDetails.kind, "goal");
+  assert.equal(details.kind, "task");
+  const batch = store.scopeOverlapsMany([details, goalDetails]);
+  assert.deepEqual(batch.get(details.id), store.scopeOverlaps(details));
+  assert.deepEqual(
+    batch.get(goalDetails.id)?.map(({ goalId, paths }) => ({ goalId, paths })),
+    [
+      { goalId: other, paths: ["src/x/", "src/x/a.ts", "src/x/b.ts"] },
+      { goalId: research, paths: ["src/x/"] },
+    ],
+  );
+  store.releaseGoalDependency(own, middle);
+  assert.deepEqual(
+    store.scopeOverlaps(details).map(({ goalId }) => goalId),
+    [ancestor, middle, other, research],
+  );
+});
 
 test("Goal defaults and Task proposals use the selected Bun toolchain", () => {
   store.close();
@@ -1317,7 +1681,7 @@ test("version 12 upgrades to 13 by adding only the decomposition table", () => {
   const migrated = new Database(filename);
   try {
     assert.deepEqual(migrated.query("PRAGMA user_version").get(), {
-      user_version: 20,
+      user_version: 21,
     });
     assert.deepEqual(
       [schema, runs, results].map((sql) => migrated.query(sql).all()),
@@ -1357,7 +1721,7 @@ test("upgrades v13 state and preserves existing Tasks and retry events", async (
   const migrated = new Database(filename);
   try {
     assert.deepEqual(migrated.query("PRAGMA user_version").get(), {
-      user_version: 20,
+      user_version: 21,
     });
     assert.deepEqual(migrated.query("PRAGMA foreign_key_check").all(), []);
   } finally {
@@ -1999,7 +2363,7 @@ test("migrates v16 without carry-over records or changes to existing evidence", 
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 20,
+      user_version: 21,
     });
     assert.deepEqual(
       upgraded.query("SELECT * FROM host_check_carry_overs").all(),
@@ -3877,7 +4241,7 @@ test("migrates version 17 state with no project instructions", () => {
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 20,
+      user_version: 21,
     });
     assert.throws(() =>
       upgraded.exec("DELETE FROM project_instruction_versions"),

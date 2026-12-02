@@ -1191,6 +1191,78 @@ test("returns fixed tool errors without leaking input into responses or audit", 
   );
 });
 
+test("Concierge can propose and inspect Goal ordering but cannot release dependencies", async (t) => {
+  const { store, connectInMemory } = hostFixture(t);
+  const client = connectInMemory({});
+  const first = store.proposeGoal(
+    { ...goalContent, title: `${goalContent.title}\u202e` },
+    { kind: "operator" },
+  );
+  const { goalId: dependency } = store.decide(first.id, {
+    digest: first.digest,
+    decision: "approve",
+    answerer: { kind: "human" },
+  });
+  assert.ok(dependency);
+  assert.deepEqual(
+    await client.call("draft_goal", {
+      content: { ...goalContent, dependsOn: ["G99"] },
+    }),
+    { isError: true, data: { code: "goal-dependency-invalid" } },
+  );
+  const draft = await client.call("draft_goal", {
+    content: { ...goalContent, dependsOn: ["g1"] },
+  });
+  assert.equal(draft.isError, false);
+  assert.partialDeepStrictEqual(
+    (await client.call("get_proposal", { id: draft.data.id })).data,
+    {
+      content: { dependsOn: [dependency] },
+      dependsOn: [
+        {
+          id: dependency,
+          ref: "G1",
+          title: `${goalContent.title}\\u202e`,
+          status: "active",
+        },
+      ],
+      overlaps: [],
+    },
+  );
+  const { goalId: dependent } = store.decide(draft.data.id, {
+    digest: draft.data.digest,
+    decision: "approve",
+    answerer: { kind: "human" },
+  });
+  assert.ok(dependent);
+  assert.deepEqual(
+    await client.call("request_planner", {
+      mode: "task-decomposition",
+      goalId: "g2",
+      brief: "Plan Tasks",
+    }),
+    { isError: true, data: { code: "goal-waiting" } },
+  );
+  assert.deepEqual(
+    await client.call("goal.releaseDependency", {
+      id: dependent,
+      dependencyId: dependency,
+    }),
+    {
+      isError: true,
+      data: { code: "unknown-tool" },
+    },
+  );
+  const unordered = await client.call("draft_goal", { content: goalContent });
+  assert.equal(unordered.isError, false);
+  assert.partialDeepStrictEqual(
+    (await client.call("get_proposal", { id: unordered.data.id })).data,
+    {
+      overlaps: ["G1", "G2"].map((goalRef) => ({ goalRef, paths: ["src/x/"] })),
+    },
+  );
+});
+
 test("an ended session returns an audited denial and closes the connection", async (t) => {
   const { store, options, listen, apiCalls } = hostFixture(t);
   const client = await listen();
@@ -1335,6 +1407,7 @@ test("get_inbox returns only host summaries and audits the call", async (t) => {
     assert.deepEqual(Object.keys(item).sort(), [
       "id",
       "kind",
+      ...(item.kind === "goal-registration" ? ["overlaps"] : []),
       "state",
       "subject",
       "title",

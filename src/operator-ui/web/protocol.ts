@@ -430,6 +430,10 @@ export interface Methods extends GoalPublishMethods {
     params: { id: string };
     result: ReturnType<OrchestratorStore["retryGoalDecomposition"]>;
   };
+  "goal.releaseDependency": {
+    params: { id: string; dependencyId: string };
+    result: { ok: true };
+  };
   "goal.discard": {
     params: {
       id: string;
@@ -1807,7 +1811,31 @@ export function isProposal(value: unknown): value is Proposal {
     )
   )
     return false;
-  const registration = [...common, "expectedToolchainProfile"];
+  if (
+    Object.hasOwn(value, "overlaps") &&
+    !(
+      Array.isArray(value.overlaps) &&
+      value.overlaps.length <= 16 &&
+      value.overlaps.every(
+        (overlap: unknown) =>
+          record(overlap) &&
+          keys(overlap, [
+            "goalId",
+            "goalRef",
+            "goalTitle",
+            "paths",
+            "omitted",
+          ]) &&
+          taskId(overlap.goalId) &&
+          token(overlap.goalRef, /^G[1-9][0-9]*$/) &&
+          plainText(overlap.goalTitle) &&
+          textList(overlap.paths, 8, 1) &&
+          count(overlap.omitted),
+      )
+    )
+  )
+    return false;
+  const registration = [...common, "expectedToolchainProfile", "overlaps"];
   if (value.kind === "goal")
     return (
       keys(value, [
@@ -1816,7 +1844,22 @@ export function isProposal(value: unknown): value is Proposal {
         "profiles",
         "actors",
         "maxTasks",
+        "dependsOn",
       ]) &&
+      (!Object.hasOwn(value, "dependsOn") ||
+        (Array.isArray(value.dependsOn) &&
+          value.dependsOn.length >= 1 &&
+          value.dependsOn.length <= 8 &&
+          value.dependsOn.every(
+            (dependency: unknown) =>
+              record(dependency) &&
+              keys(dependency, ["id", "ref", "title", "status"]) &&
+              plainText(dependency.id) &&
+              dependency.id.length > 0 &&
+              token(dependency.ref, /^G[1-9][0-9]*$/) &&
+              plainText(dependency.title) &&
+              choice(dependency.status, ["active", "done", "cancelled"]),
+          ))) &&
       (textList(value.paths, 64, 1) || withheld(value.paths)) &&
       textList(value.profiles, ROLE_PROFILES.Worker.length) &&
       value.profiles.every((profile) =>

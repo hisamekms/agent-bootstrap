@@ -1031,6 +1031,43 @@ records. The Concierge
 dependency arguments, and `get_task_failure` and `draft_supersede` Task
 arguments also take short refs.
 
+## Order Goals
+
+Add `"dependsOn": ["G17", "G18"]` to a Goal proposal to run its work
+after those Goals. Use one to eight distinct registered Goal refs or IDs
+from the same target. The approved proposal stores the resolved IDs.
+
+Approval registers the Goal and reserves automatic Task decomposition.
+Both Task planning and execution wait until the dependencies are done or
+released. While a dependency is active, the panel lists the waiting Goal
+under **止まっている** with **待機中（G17 の完了待ち）**. Pending Task
+proposals still appear in the inbox for approval.
+Approving a Task while its Goal waits registers it for later execution.
+When automatic decomposition starts, the Planner receives the existing
+Tasks and is instructed to avoid duplicating them.
+
+Done means the dependency's PR was merged and the host recorded completion,
+or an operator completed the Goal after merging it. Pull the merged changes
+into the target's local `main` after the merge, before the orchestrator
+starts planning the dependent Goal. Approval leaves the planning commit
+unset so the Planner can read and pin local `main` when it starts.
+
+In Goal detail, choose **依存を外す** on any unfinished dependency and
+confirm to plan and run without waiting for that Goal. In a project without
+publishing, this lets the dependent Goal proceed even if its dependency
+remains active. Releasing one dependency leaves the other dependencies in
+effect.
+If a dependency is cancelled, the inbox asks for a decision. Goal detail
+offers **依存を外す** for that dependency and, when available,
+**この Goal を取り消す** to cancel the dependent Goal.
+
+Goal and Task registration cards flag overlapping paths with other active
+Goals. The warning uses registered and pending Task paths when available,
+or the other Goal's scope when those Tasks have no paths. It skips Goals
+already ordered by dependencies. Use the warning when deciding whether to add
+`dependsOn` to a Goal proposal. The warning is a live read, is absent from
+the audit log, and leaves the approval decision available.
+
 ## Update an untouched Goal to local main
 
 If an active Goal needs changes from a newer local `main`, open Goal detail

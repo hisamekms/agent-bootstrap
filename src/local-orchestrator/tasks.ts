@@ -1013,7 +1013,7 @@ export function createTaskExecutor(options: {
         const base =
           goal.baseCommit ??
           goal.planningCommit ??
-          options.snapshotCommit ??
+          (goal.content.dependsOn ? undefined : options.snapshotCommit) ??
           (await localMainCommit(repoRoot));
         await importGoalBase(repoRoot, repository, base, source);
         if (!(await git.hasInstructionCommit(base)))

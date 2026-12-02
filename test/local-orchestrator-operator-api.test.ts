@@ -1654,6 +1654,102 @@ async function operatorClient(path: string, prefix = "concierge.") {
   };
 }
 
+function registeredGoalDependency(
+  store: ReturnType<typeof orchestratorFixture>["store"],
+) {
+  const register = (content: typeof goal & { dependsOn?: string[] }) => {
+    const { id, digest } = store.proposeGoal(content, { kind: "operator" });
+    const { goalId } = store.decide(id, {
+      digest,
+      decision: "approve",
+      answerer: { kind: "human" },
+    });
+    return store.getGoal(goalId!)!;
+  };
+  const prerequisite = register(goal);
+  const dependent = register({ ...goal, dependsOn: [prerequisite.ref] });
+  return { prerequisite, dependent };
+}
+
+test("operator action releases a Goal dependency once and validates both keys", async () => {
+  using fixture = orchestratorFixture("lo-op-release-dependency-");
+  const { store, root } = fixture;
+  const { prerequisite, dependent } = registeredGoalDependency(store);
+  const request = (params: object) =>
+    operatorAction(store, root, "goal.releaseDependency", params);
+  const params = { id: dependent.ref, dependencyId: prerequisite.ref };
+  assert.deepEqual(await request({ id: dependent.ref }), {
+    error: { code: "invalid-params" },
+  });
+  assert.deepEqual(await request({ ...params, dependencyId: dependent.id }), {
+    error: { code: "invalid-transition" },
+  });
+  const beforeRelease = store.activityRevision();
+  assert.deepEqual(await request(params), { result: { ok: true } });
+  assert.deepEqual(await request(params), {
+    error: { code: "invalid-transition" },
+  });
+  assert.partialDeepStrictEqual(store.goalDependencies(dependent.id), [
+    { id: prerequisite.id, released: true },
+  ]);
+  assert.ok(store.activityRevision() > beforeRelease);
+  assert.ok(
+    store
+      .schedulableGoalDecompositions()
+      .some(({ goalId }) => goalId === dependent.id),
+  );
+  assert.partialDeepStrictEqual(
+    store.listEvents({
+      subjectId: dependent.id,
+      limit: 1,
+    })[0],
+    {
+      kind: "goal.dependency-released",
+      data: {
+        dependencyGoalId: prerequisite.id,
+        dependencyRef: prerequisite.ref,
+        dependencyStatus: "active",
+        origin: "operator-ui",
+      },
+    },
+  );
+});
+
+test("operator socket releases a registered Goal dependency by ref", async (t) => {
+  const { state, options, path } = socketFixture();
+  using fixture = state;
+  const { prerequisite, dependent } = registeredGoalDependency(fixture.store);
+  const api = await listenOperatorApi(options).catch((error: unknown) => {
+    if (
+      typeof error === "object" &&
+      error &&
+      "code" in error &&
+      error.code === "EPERM"
+    ) {
+      t.skip("local sockets are unavailable");
+      return null;
+    }
+    throw error;
+  });
+  if (!api) return;
+  try {
+    const { request, socket } = await operatorClient(path, "");
+    try {
+      const method = "goal.releaseDependency";
+      const params = { id: dependent.ref, dependencyId: prerequisite.ref };
+      assert.deepEqual((await request(method, params)).result, { ok: true });
+      assert.partialDeepStrictEqual(
+        fixture.store.goalDependencies(dependent.id),
+        [{ id: prerequisite.id, released: true }],
+      );
+    } finally {
+      socket.destroy();
+    }
+  } finally {
+    await api.close();
+  }
+});
+
 test(
   "operator activity subscribes to execution changes and serves refs and actions",
   { timeout: 5000 },

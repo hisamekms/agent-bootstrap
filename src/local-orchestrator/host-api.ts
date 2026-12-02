@@ -19,6 +19,7 @@ import {
   type InstructionLayerCode,
 } from "../instruction-layers.ts";
 import { conciergeInbox, type InboxSource } from "./inbox.ts";
+import { escapeTerminalControls } from "./display-text.ts";
 import {
   builtInCredentialScanner,
   type CredentialScanner,
@@ -262,7 +263,7 @@ const tools = {
     ),
   ],
   draft_goal: [
-    'Draft a goal proposal. Use a trailing "/" for directories in scope.paths',
+    'Draft a Goal proposal. Use a trailing "/" for directories in scope.paths. Optional dependsOn takes 1..8 distinct registered Goal refs (G17) or IDs in this target. This Goal’s Tasks are planned and run only after every listed Goal is done (merged).',
     schema({ content: contentSchema }, ["content"]),
   ],
   draft_task: [
@@ -314,7 +315,7 @@ const toolList = (store: OrchestratorStore) =>
     name,
     description:
       name === "draft_goal"
-        ? `${description}. When scope.profiles is omitted it defaults to [${targetTaskProfiles(store.toolchainProfile).join(", ")}]. Use ${store.toolchainProfile} for Bun work on this target.`
+        ? `${description} When scope.profiles is omitted it defaults to [${targetTaskProfiles(store.toolchainProfile).join(", ")}]. Use ${store.toolchainProfile} for Bun work on this target.`
         : name === "draft_task"
           ? `${description} Choose a profile from [${targetTaskProfiles(store.toolchainProfile).join(", ")}]. Use ${store.toolchainProfile} for Bun work on this target.`
           : description,
@@ -551,23 +552,47 @@ function prepareTool(
       const id = identifier(input.id);
       return () => {
         const proposal = store.getProposalDetails(id);
-        return proposal?.kind === "host-check" ? null : proposal;
+        if (proposal?.kind === "host-check") return null;
+        if (proposal?.kind !== "goal" && proposal?.kind !== "task")
+          return proposal;
+        return {
+          ...proposal,
+          ...(proposal.kind === "goal" &&
+            proposal.content.dependsOn && {
+              dependsOn: store
+                .goalProposalDependencies(proposal.content)
+                .map((dependency) => ({
+                  ...dependency,
+                  title: escapeTerminalControls(dependency.title),
+                })),
+            }),
+          overlaps: store.scopeOverlaps(proposal),
+        };
       };
     }
     case "list_goals":
       return () => {
         const goals = store.listGoals();
-        const byGoal = store.goalTurnFacts(goals.map(({ id }) => id));
+        const ids = goals.map(({ id }) => id);
+        const byGoal = store.goalTurnFacts(ids);
+        const dependencies = store.goalDependenciesByGoal(ids);
         return goals.map((goal) => {
           const facts = byGoal.get(goal.id)!;
+          const decomposition = store.goalDecomposition(goal.id);
           return {
             id: goal.id,
             ref: goal.ref,
             title: goal.content.title,
             status: goal.status,
             ...(facts.progress.retired && { progress: facts.progress }),
-            decomposition: store.goalDecomposition(goal.id),
-            turn: operatorGoalTurn(store, goal, facts),
+            decomposition,
+            turn: operatorGoalTurn(
+              store,
+              goal,
+              facts,
+              decomposition,
+              dependencies.get(goal.id) ?? [],
+            ),
           };
         });
       };
@@ -577,10 +602,19 @@ function prepareTool(
         const goal = store.getGoal(id);
         if (!goal) return null;
         const facts = store.goalTurnFacts([goal.id]).get(goal.id)!;
+        const decomposition = store.goalDecomposition(goal.id);
+        const dependencies = store.goalDependencies(goal.id);
         return {
           ...goal,
-          decomposition: store.goalDecomposition(goal.id),
-          turn: operatorGoalTurn(store, goal, facts),
+          decomposition,
+          ...(dependencies.length > 0 && { dependencies }),
+          turn: operatorGoalTurn(
+            store,
+            goal,
+            facts,
+            decomposition,
+            dependencies,
+          ),
           ...(facts.progress.retired && { progress: facts.progress }),
           tasks: store.listTasks(goal.id).map((task) => {
             const usage = store.taskUsage(task.id);
@@ -736,6 +770,8 @@ const reportedStoreCodes = [
   "session-busy",
   "host-check-blocked",
   "goal-inactive",
+  "goal-dependency-invalid",
+  "goal-waiting",
   "stale-digest",
   "session-inactive",
   "memory-stale",
@@ -1001,6 +1037,10 @@ async function callTool(
                       reported === error.code &&
                       (tool === "draft_supersede" ||
                         tool === "get_task_failure" ||
+                        (tool === "draft_goal" &&
+                          reported === "goal-dependency-invalid") ||
+                        (tool === "request_planner" &&
+                          reported === "goal-waiting") ||
                         tool.startsWith("memory_") ||
                         legacyStoreCodes.includes(reported)),
                   ) ?? "tool-failed")

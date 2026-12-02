@@ -21,6 +21,8 @@ the actors, approval boundaries and scope of the local orchestrator.
   is limited to 4 KiB of structured metadata. Proposal text, model output and
   execution results stay in their state tables. Event reads return the newest
   matching records first.
+- `goal_dependency_releases` records operator releases. The release row and
+  its `goal.dependency-released` event commit together.
 
 Goals start as pending proposals. Canonical JSON sorts object keys and
 preserves array order so a SHA-256 digest covers both the text and the
@@ -31,6 +33,12 @@ also makes agent answers ineligible. Approving any requested loosening
 requires a human, even when it targets a different gate and the inherited
 registration policy is `agent`. The registered Goal or Task supplies its
 policy overrides to subsequent operations.
+
+Goal content may include `dependsOn` with one to eight distinct registered
+Goal refs or IDs in the same target. Goal refs are case-insensitive. The
+store resolves them to IDs before hashing, preserves their order, and
+rejects missing or cancelled dependencies and duplicate resolved IDs.
+Omit the field for an independent Goal.
 
 An agent answer must reference a running Reviewer execution in `approval`
 mode with origin `{ kind: "host" }`. Actors cannot request approval-mode
@@ -97,14 +105,17 @@ The socket identifies the Concierge session. The host checks that the
 session is active on each request. The tools read state, draft goal and
 task proposals, and queue Planner executions. Approving a Goal records a
 decomposition intent in the same transaction as Goal registration. The host
-enqueues one Planner execution from the approved Goal content and resumes
-pending or queued work on the next launcher start. Schema v13 adds the
+enqueues one Planner execution from the approved Goal content when its
+dependencies are satisfied and resumes pending or queued work on the
+next launcher start. Schema v13 adds the
 intent table without scheduling previously approved Goals. Concierge can find the
 execution ID in `list_goals` or `get_goal`, then call `wait_execution`. For
 manual `request_planner` calls, use the returned execution ID. A
 `task-decomposition` request for a Goal with a pending, queued, or running
-automatic decomposition returns the host execution ID, which Concierge
-can use with `wait_execution` even before admission. The optional
+automatic decomposition returns the host execution ID once the Goal's
+dependencies are satisfied. Concierge can use that ID with `wait_execution`
+even before admission. Task planning requests for a waiting Goal return
+`goal-waiting`. The optional
 `timeoutSeconds` is an integer from 1 to 60 and defaults to 30. The tool
 checks the store about every 500 ms and returns the `get_execution` shape
 (`id`, `status`, `result`) as soon as it observes `succeeded`, `failed`,

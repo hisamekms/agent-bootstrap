@@ -80,6 +80,7 @@ export interface RunnerDeps {
   /** Model configured for the Reviewer in the harness. */
   readonly model: string;
   readonly currentMain?: () => Promise<string>;
+  readonly currentLocalMain?: () => Promise<string>;
   readonly goalBranchHead?: (goalId: string) => Promise<string | null>;
   readonly scopeTree?: ScopeTreeReader;
   readonly instructionLayers: (
@@ -213,6 +214,8 @@ const goalContract = (toolchain: BunProfileName) => ({
     goals: [
       {
         ...commonContract,
+        "dependsOn?":
+          "1..8 distinct registered Goal refs (G17) or IDs in this target. This Goal's Tasks are planned and run only after every listed Goal is done (merged).",
         scope: {
           paths:
             '1..64 distinct repository-relative paths. Use a trailing "/" for directories to grant descendants. Other paths match exactly.',
@@ -443,6 +446,7 @@ export class ActorRunner {
       throw new ContractError();
     const goal = goalId === undefined ? undefined : this.#activeGoal(goalId);
     const { store } = this.#deps;
+    if (mode !== "goal-design" && goal) store.assertGoalPlanningReady(goal.id);
     if (mode === "task-decomposition" && goal) {
       const id = store.unresolvedGoalDecompositionExecution(goal.id);
       if (id) return id;
@@ -836,10 +840,16 @@ export class ActorRunner {
     }
   }
 
-  async #currentInstructionMain(fallback?: () => string | null) {
+  async #currentInstructionMain(
+    fallback?: () => string | null,
+    localOnly = false,
+  ) {
     let main: string | undefined;
     try {
-      main = await this.#deps.currentMain?.();
+      const readMain = localOnly
+        ? (this.#deps.currentLocalMain ?? this.#deps.currentMain)
+        : this.#deps.currentMain;
+      main = await readMain?.();
     } catch {
       const snapshot = fallback?.();
       if (snapshot) return snapshot;
@@ -888,6 +898,13 @@ export class ActorRunner {
     const brief =
       sessionId === undefined ? decompositionBrief(goal!.content) : input.brief;
     const tasks = goal ? store.listTasks(goal.id) : [];
+    let prompt =
+      mode === "task-decomposition" && !this.#deps.executorRequiresBase
+        ? PLAN_TASK_PROMPT
+        : PLANNER_PROMPT;
+    if (mode === "task-decomposition" && tasks.length)
+      prompt +=
+        " The Tasks listed in request.json are already registered. Do not duplicate them.";
     const maxTasks = goal?.content.scope.maxTasks ?? 0;
     const planningGoal = mode === "goal-design" ? undefined : goal;
     const existingHead =
@@ -912,13 +929,15 @@ export class ActorRunner {
       existingHead ??
       (planningGoal?.planningCommit ? null : recordedBase);
     const layerBase = recordedBase ?? existingHead;
+    const deferredPlanning = planningGoal?.content.dependsOn !== undefined;
     const commit =
       base ??
       planningGoal?.planningCommit ??
       (await this.#currentInstructionMain(
-        sessionId === undefined
+        sessionId === undefined || deferredPlanning
           ? undefined
           : () => store.sessionSnapshotCommit(sessionId),
+        deferredPlanning,
       ));
     const source =
       layerBase != null
@@ -992,9 +1011,7 @@ export class ActorRunner {
           ),
         ]),
         undefined,
-        mode === "task-decomposition" && !this.#deps.executorRequiresBase
-          ? PLAN_TASK_PROMPT
-          : PLANNER_PROMPT,
+        prompt,
       );
       await (this.#deps.scan ?? builtInCredentialScanner)(layers.bytes);
       store.recordExecutionInstructionLayers(
@@ -1177,6 +1194,11 @@ export class ActorRunner {
           proposal.kind === "goal" || proposal.kind === "task"
             ? reviewContent(proposal.content)
             : proposal.content,
+        // Readable refs for the digest-bound dependency ids in content.
+        ...(proposal.kind === "goal" &&
+          proposal.content.dependsOn && {
+            dependencies: store.goalProposalDependencies(proposal.content),
+          }),
         digest: proposal.digest,
         gate: proposal.gate,
         effectivePolicy: { policy: proposal.policy, source: proposal.source },

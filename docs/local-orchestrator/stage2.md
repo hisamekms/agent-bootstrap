@@ -4,10 +4,11 @@ The Concierge launcher runs a single host-side actor queue. The host checks
 for registered Executor Tasks when a Task registers, after a queued job
 finishes, and on drain. While the Concierge session is active it also
 checks the database once per second for operator decisions from another
-process. A Task is eligible when its Goal is active and every dependency
-has succeeded. Planner jobs, Executor and Reviewer runs, optional
-verification, and agent approvals share one actor slot alongside the
-Concierge. Researcher Tasks are reserved for a later stage.
+process. A Task is eligible when its Goal is active, every Goal dependency
+is done or released, and every Task dependency has succeeded. Planner
+jobs, Executor and Reviewer runs, optional verification, and agent
+approvals share one actor slot alongside the Concierge. Researcher Tasks
+are reserved for a later stage.
 
 Goals are designed and executed against the target's base: local `main`,
 or the publish base on the remote when publish is enabled. The host
@@ -17,6 +18,10 @@ the session row and a `session.snapshot` event.
 Planner context for new Goals comes from the commit the Concierge sees. When planning
 Tasks for an existing Goal, the Planner uses that Goal's pinned commit
 even if the base has since advanced.
+
+A Goal with declared dependencies defers its planning pin until planning
+starts. The Planner then pins current local `main`. If a registered Task
+starts before the pin exists, it also uses current local `main`.
 
 On the first eligible Task, the host imports the pinned commit into
 `.local/local-orchestrator/repository.git`, records it as the Goal's

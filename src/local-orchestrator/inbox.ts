@@ -6,9 +6,12 @@ import type { OrchestratorStore } from "./store.ts";
 
 export const inboxLimit = 200;
 const week = 7 * 24 * 60 * 60 * 1000;
+const inboxOverlapBytes = 32 * 1024;
+const inboxItemOverlapBytes = 4 * 1024;
 
 type Kind =
   | "goal-registration"
+  | "goal-dependency-cancelled"
   | "task-registration"
   | "integration"
   | "host-check"
@@ -75,9 +78,22 @@ export interface InboxSource {
 
 /** The Concierge receives host summaries without operator-only diagnostics. */
 export function conciergeInbox(source: InboxSource) {
-  return projectInbox(source)
-    .filter(({ state }) => state === "open")
-    .map(({ id, kind, weight, subject, title, state }) => ({
+  let availableOverlapBytes = inboxOverlapBytes;
+  const open = projectInbox(source).filter(({ state }) => state === "open");
+  const proposals = open.flatMap(({ kind, subject }) => {
+    if (
+      !subject.proposalId ||
+      (kind !== "goal-registration" && kind !== "task-registration")
+    )
+      return [];
+    const proposal = source.store.getProposal(subject.proposalId);
+    return proposal?.kind === "goal" || proposal?.kind === "task"
+      ? [proposal]
+      : [];
+  });
+  const overlapsByProposal = source.store.scopeOverlapsMany(proposals);
+  return open.map(({ id, kind, weight, subject, title, state, next }) => {
+    const item = {
       // Self-test item IDs derive from variable names.
       id: kind === "secret-test-required" ? kind : id,
       kind,
@@ -88,7 +104,45 @@ export function conciergeInbox(source: InboxSource) {
           ? `Task ${subject.taskId?.slice(0, 8)} failed`
           : title,
       state,
-    }));
+    };
+    if (kind === "goal-dependency-cancelled") return { ...item, next };
+    if (
+      !subject.proposalId ||
+      (kind !== "goal-registration" && kind !== "task-registration")
+    )
+      return item;
+    const matches = overlapsByProposal.get(subject.proposalId);
+    if (!matches) return item;
+    const itemBudget = Math.min(availableOverlapBytes, inboxItemOverlapBytes);
+    let remaining = itemBudget;
+    const overlaps = [];
+    for (const { goalRef, paths, omitted } of matches) {
+      const summary = {
+        goalRef,
+        paths: [] as string[],
+        omitted: omitted + paths.length,
+      };
+      const overhead = Buffer.byteLength(JSON.stringify(summary)) + 1;
+      if (overhead > remaining) break;
+      remaining -= overhead;
+      for (const path of paths) {
+        const bytes = Buffer.byteLength(JSON.stringify(path)) + 1;
+        if (bytes > remaining) continue;
+        remaining -= bytes;
+        summary.paths.push(path);
+        summary.omitted--;
+      }
+      overlaps.push(summary);
+    }
+    availableOverlapBytes -= itemBudget - remaining;
+    return {
+      ...item,
+      overlaps,
+      ...(overlaps.length < matches.length && {
+        overlapsOmitted: matches.length - overlaps.length,
+      }),
+    };
+  });
 }
 
 export function projectInbox(
@@ -164,6 +218,10 @@ export function projectInbox(
         title = `Execution ${executionId?.slice(0, 8)} exceeded its budget`;
         next = `show-execution ${executionId}`;
         break;
+      case "goal-dependency-cancelled":
+        title = `${goalRef} の依存先 ${row.modelText} が取り消されました`;
+        next = "Workplace で依存を外すか、この Goal を取り消してください。";
+        break;
       case "task-succeeded":
       case "task-running":
         weight = "info";
@@ -182,7 +240,12 @@ export function projectInbox(
       weight,
       title,
       at,
-      next: needsWorkplace ? workplace : `${command} ${next}`,
+      next:
+        kind === "goal-dependency-cancelled"
+          ? next
+          : needsWorkplace
+            ? workplace
+            : `${command} ${next}`,
       subject: {
         ...(goalId && { goalId }),
         ...(taskId && { taskId }),
@@ -192,9 +255,10 @@ export function projectInbox(
         ...(proposalId && { proposalId }),
         ...(executionId && { executionId }),
       },
-      ...(row.modelText && {
-        modelText: escapeTerminalControls(row.modelText),
-      }),
+      ...(kind !== "goal-dependency-cancelled" &&
+        row.modelText && {
+          modelText: escapeTerminalControls(row.modelText),
+        }),
       state: row.resolved ? "resolved" : "open",
     };
   });

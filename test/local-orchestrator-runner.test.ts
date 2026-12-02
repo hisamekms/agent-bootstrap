@@ -227,6 +227,61 @@ test("approved Goal decompositions survive reopens before and after enqueue", as
   }
 });
 
+test("the Planner waits to pin a dependent Goal against current local main", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  const dependency = registerGoal(store);
+  const dependent = registerGoal(store, { ...goal, dependsOn: ["g1"] });
+  const existing = store.proposeTask(
+    { ...task, goalId: dependent, title: "Already registered" },
+    operator,
+  );
+  assert.equal(existing.status, "registered");
+  const originalMain = "a".repeat(40);
+  const mergedMain = "b".repeat(40);
+  let main = originalMain;
+  const sessionId = store.startSession("Concierge", "runtime").id;
+  store.recordSessionSnapshot(sessionId, originalMain);
+  const commits: string[] = [];
+  const work = runner(store, {
+    currentMain: async () => originalMain,
+    currentLocalMain: async () => main,
+    runPlanner: async (plan, id) => {
+      const request = JSON.parse(file(plan, "request.json"));
+      commits.push(request.repositoryCommit);
+      if (request.goal.id === dependent) {
+        assert.partialDeepStrictEqual(request.tasks, [
+          { id: existing.taskId, title: "Already registered" },
+        ]);
+        assert.match(
+          plan.command.argv.join(" "),
+          /The Tasks listed in request.json are already registered. Do not duplicate them\./,
+        );
+      }
+      return response(id, { tasks: [task] });
+    },
+  });
+  await assert.rejects(
+    work.requestPlanner({
+      mode: "task-decomposition",
+      goalId: dependent,
+      brief: "Plan Tasks",
+      sessionId,
+    }),
+    { code: "goal-waiting" },
+  );
+  await work.drain();
+  assert.deepEqual(commits, [originalMain]);
+  assert.equal(store.getGoal(dependent)?.planningCommit, null);
+  using db = new Database(state.filename);
+  db.query("UPDATE goals SET status = 'done' WHERE id = ?").run(dependency);
+  main = mergedMain;
+  await work.drain();
+  assert.deepEqual(commits, [originalMain, mergedMain]);
+  assert.equal(store.getGoal(dependent)?.planningCommit, mergedMain);
+  assert.equal(store.goalDecomposition(dependent)?.status, "succeeded");
+});
+
 test("the decomposition brief preserves acceptance labels when an item exceeds its budget", async () => {
   using state = orchestratorFixture("local-runner-");
   const { store } = state;
@@ -265,6 +320,36 @@ test("delegated Goal approval schedules one host decomposition", async () => {
   assert.ok(decomposition?.executionId);
   assert.equal(decomposition.status, "succeeded");
   assert.deepEqual(calls, [decomposition.executionId]);
+});
+
+test("a Goal approval Reviewer receives readable dependencies with the stored digest", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  const dependency = registerGoal(store);
+  enableGoalAgentApproval(store);
+  const proposal = store.proposeGoal(
+    { ...goal, dependsOn: ["G1"] },
+    plannerOrigin,
+  );
+  const work = runner(store, {
+    async runReviewer(plan, id) {
+      assert.partialDeepStrictEqual(JSON.parse(file(plan, "proposal.json")), {
+        digest: proposal.digest,
+        content: { dependsOn: [dependency] },
+        dependencies: [
+          { id: dependency, ref: "G1", title: goal.title, status: "active" },
+        ],
+      });
+      return response(id, { decision: "approve", reasons: ["Fits the goal"] });
+    },
+  });
+  const id = await work.requestApproval(proposal.id);
+  await work.drain();
+  assert.equal(store.getExecution(id)?.status, "succeeded");
+  assert.partialDeepStrictEqual(store.getProposal(proposal.id), {
+    digest: proposal.digest,
+    content: { dependsOn: [dependency] },
+  });
 });
 
 test("queue saturation leaves decomposition pending and admits it before Tasks", async (t) => {
