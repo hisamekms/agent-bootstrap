@@ -724,6 +724,15 @@ ol {
   min-height: 0;
   overflow: hidden;
 }
+@media (pointer: coarse) {
+  #terminal {
+    touch-action: pinch-zoom;
+  }
+  #terminal .xterm-rows {
+    -webkit-user-select: none;
+    user-select: none;
+  }
+}
 @media (max-width: 840px) {
   #drawer-resizer {
     display: none;
