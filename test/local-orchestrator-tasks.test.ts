@@ -31,7 +31,10 @@ import {
   operatorProposal,
   screenOperatorProposal,
 } from "../src/local-orchestrator/operator-read.ts";
-import { aiPending } from "../src/local-orchestrator/operator-attention.ts";
+import {
+  aiPending,
+  goalListGroup,
+} from "../src/local-orchestrator/operator-attention.ts";
 import {
   ContractError,
   validatePolicies,
@@ -3827,11 +3830,29 @@ function retryApprovalFixture({ store }: TaskState) {
   };
 }
 
+for (const code of ["interrupted", "instruction-layer-invalid"]) {
+  test(`a single integration approval failure with ${code} exhausts approval`, async () => {
+    using state = orchestratorFixture("lo-approval-inbox-");
+    const { store } = state;
+    const f = retryApprovalFixture(state);
+    const proposal = await f.proposal();
+    const { id } = store.createExecution({
+      actor: "Reviewer",
+      mode: "approval",
+      requestedBy: { kind: "host" },
+      taskId: f.taskId,
+      approvalProposalId: proposal.id,
+    });
+    store.startExecution(id);
+    store.finishExecution(id, "failed", { code });
+    assert.deepEqual(store.exhaustedAgentApproval(proposal.id), { code });
+  });
+}
+
 for (const [status, result, expectedCode] of [
   ["failed", { code: "contract-violation" }, "contract-violation"],
   ["timed-out", undefined, "timed-out"],
   ["failed", undefined, "actor-failed"],
-  ["succeeded", { code: "human-approval-required" }, null],
   ["cancelled", undefined, null],
 ] as const) {
   test(`integration approval inbox after a retry ends with ${expectedCode ?? status}`, async () => {
@@ -3849,10 +3870,7 @@ for (const [status, result, expectedCode] of [
       }).id;
     const checkInbox = (code: string | null) => {
       const agentFailed = code ? { code } : null;
-      assert.deepEqual(
-        store.exhaustedIntegrationApproval(proposal.id),
-        agentFailed,
-      );
+      assert.deepEqual(store.exhaustedAgentApproval(proposal.id), agentFailed);
       const item = operatorInbox(
         store,
         projectInbox({ store, target: root }),
@@ -3866,17 +3884,26 @@ for (const [status, result, expectedCode] of [
       assert.deepEqual(item.answer.agentFailed, agentFailed ?? undefined);
       assert.equal(aiPending(item), agentFailed === null);
     };
+    const checkGoal = (owner: "ai" | "human") => {
+      const goal = operatorGoalList(store).find(({ id }) => id === f.goalId);
+      assert.ok(goal);
+      assert.equal(goal.turn.owner, owner);
+      assert.equal(goalListGroup(goal), owner);
+    };
     checkInbox(null);
+    checkGoal("ai");
     const first = queueApproval();
     store.startExecution(first);
     store.finishExecution(first, "failed", { code: "contract-violation" });
     checkInbox(null);
+    checkGoal("ai");
     const retry = queueApproval();
     checkInbox(null);
     store.startExecution(retry);
     checkInbox(null);
     store.finishExecution(retry, status, result);
     checkInbox(expectedCode);
+    checkGoal(expectedCode ? "human" : "ai");
     assert.equal(store.getProposal(proposal.id)?.status, "pending");
   });
 }

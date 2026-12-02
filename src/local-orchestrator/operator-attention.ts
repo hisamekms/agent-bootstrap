@@ -105,6 +105,7 @@ const failureLabels = new Map([
   ["instruction-layer-invalid", "指示ファイルが不正"],
   ["instruction-layer-unreadable", "指示ファイルを読めない"],
   ["integration-rejected", "統合の却下"],
+  ["interrupted", "中断"],
   ["invalid-commit-subject", "コミット件名が規約に従っていません"],
   ["mount-busy", "マウントが使用中"],
   ["no-changes", "変更なしで停止"],

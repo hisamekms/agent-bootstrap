@@ -190,9 +190,9 @@ export function createPushNotifier({
         decisions = 0;
         for (const item of items) {
           const kind = classify(item);
+          if (!kind) continue;
           if (kind === "decision") decisions++;
           if (
-            kind &&
             cutoff !== undefined &&
             !seen.has(item.id) &&
             (item.at === null

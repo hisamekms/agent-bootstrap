@@ -1037,6 +1037,14 @@ type EventRow = {
 
 const proposalColumns =
   "id, kind, content_json AS contentJson, digest, source_json AS sourceJson, status, created_at AS createdAt, decided_at AS decidedAt";
+const registrationApprovalRetryBlocked = `EXISTS (
+  SELECT 1 FROM proposal_approval_runs a
+  JOIN executions e ON e.id = a.execution_id
+  WHERE a.proposal_id = proposals.id
+  GROUP BY a.proposal_id
+  HAVING count(*) > 1 OR max(coalesce(json_extract(e.result_json, '$.code'), ''))
+    NOT IN ('human-approval-required', 'approval-forbidden')
+)`;
 const registeredColumns =
   "ref, id, proposal_id AS proposalId, content_json AS contentJson, digest, status, created_at AS createdAt";
 const goalColumns = `${registeredColumns}, planning_commit AS planningCommit, base_commit AS baseCommit`;
@@ -7403,14 +7411,7 @@ ${result.tail}`,
            EXISTS (SELECT 1 FROM proposal_approval_runs WHERE proposal_id = proposals.id) AS previouslyReviewed
          FROM proposals
          WHERE rowid > ? AND status = 'pending' AND kind IN ('goal', 'task')
-           AND NOT EXISTS (
-             SELECT 1 FROM proposal_approval_runs a
-             JOIN executions e ON e.id = a.execution_id
-             WHERE a.proposal_id = proposals.id
-             GROUP BY a.proposal_id
-             HAVING count(*) > 1 OR max(coalesce(json_extract(e.result_json, '$.code'), ''))
-               NOT IN ('human-approval-required', 'approval-forbidden')
-           )
+           AND NOT ${registrationApprovalRetryBlocked}
          ORDER BY rowid LIMIT ?`,
         )
         .all(cursor, limit);
@@ -7470,17 +7471,24 @@ ${result.tail}`,
     });
   }
 
-  exhaustedIntegrationApproval(proposalId: string): { code: string } | null {
+  exhaustedAgentApproval(proposalId: string): { code: string } | null {
     return this.#read(() => {
       const id = identifier(proposalId);
       const runs = this.#db
-        .query<{ status: ExecutionStatus; code: unknown }>(
+        .query<{
+          kind: ProposalRow["kind"];
+          status: ExecutionStatus;
+          code: unknown;
+        }>(
           `
-          SELECT e.status, json_extract(e.result_json, '$.code') AS code
-          FROM proposals AS p
-          JOIN proposal_approval_runs AS a ON a.proposal_id = p.id
+          SELECT proposals.kind, e.status, json_extract(e.result_json, '$.code') AS code
+          FROM proposals
+          JOIN proposal_approval_runs AS a ON a.proposal_id = proposals.id
           JOIN executions AS e ON e.id = a.execution_id
-          WHERE p.id = ? AND p.kind = 'integration' AND p.status = 'pending'
+          WHERE proposals.id = ? AND proposals.status = 'pending'
+            AND (proposals.kind = 'integration' OR (
+              proposals.kind IN ('goal', 'task') AND ${registrationApprovalRetryBlocked}
+            ))
           ORDER BY e.rowid DESC
         `,
         )
@@ -7492,7 +7500,8 @@ ${result.tail}`,
         runs.some(
           ({ status }) => status === "queued" || status === "running",
         ) ||
-        this.canRequestIntegrationApproval(id)
+        (latest.kind === "integration" &&
+          this.canRequestIntegrationApproval(id))
       )
         return null;
       return {
@@ -10266,15 +10275,9 @@ ${result.tail}`,
     let total = 0;
     const byGoal = new Map<string, number>();
     const hostCheckByGoal = new Map<string, { id: string; digest: string }>();
-    // Task registrations still open for any answerer, including an agent.
     const pendingTasksByGoal = new Map<string, number>();
     for (const { goalId, ...row } of rows) {
       const proposal = proposalRecord(row);
-      if (proposal.kind === "task" && goalId !== null)
-        pendingTasksByGoal.set(
-          goalId,
-          (pendingTasksByGoal.get(goalId) ?? 0) + 1,
-        );
       if (
         !forPublish &&
         proposal.kind === "host-check" &&
@@ -10295,12 +10298,21 @@ ${result.tail}`,
           gate.source,
         ),
       };
-      if (
+      const panelCannotAnswer =
         requirements &&
         !permitsPanelAnswer(proposal.source, requirements, "approve") &&
-        !permitsPanelAnswer(proposal.source, requirements, "reject")
-      )
-        continue;
+        !permitsPanelAnswer(proposal.source, requirements, "reject");
+      const exhausted =
+        !forPublish &&
+        gate?.policy === "agent" &&
+        (panelCannotAnswer || proposal.kind === "task") &&
+        this.exhaustedAgentApproval(proposal.id);
+      if (proposal.kind === "task" && goalId !== null && !exhausted)
+        pendingTasksByGoal.set(
+          goalId,
+          (pendingTasksByGoal.get(goalId) ?? 0) + 1,
+        );
+      if (panelCannotAnswer && !exhausted) continue;
       total++;
       if (goalId !== null) {
         byGoal.set(goalId, (byGoal.get(goalId) ?? 0) + 1);

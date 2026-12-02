@@ -380,13 +380,19 @@ function approvalVerdict(answer: unknown) {
   const choice = oneOf(decision, ["approve", "reject"]);
   // Reject excess reasons because dropping one could hide a material concern.
   if (!Array.isArray(reasons) || reasons.length > 16) throw new ContractError();
-  const validated = reasons.map((reason: unknown) => {
+  const truncatedReasons: [index: number, originalLength: number][] = [];
+  const validated = reasons.map((reason: unknown, index) => {
     if (typeof reason !== "string") throw new ContractError();
     if (reason.length <= 500) return reason;
+    truncatedReasons.push([index, reason.length]);
     const last = reason.charCodeAt(498);
     return reason.slice(0, last >= 0xd800 && last <= 0xdbff ? 498 : 499) + "…";
   });
-  return { decision: choice, reasons: validated };
+  return {
+    decision: choice,
+    reasons: validated,
+    ...(truncatedReasons.length > 0 && { truncatedReasons }),
+  };
 }
 
 export class ActorRunner {

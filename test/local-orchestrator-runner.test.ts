@@ -30,7 +30,16 @@ import {
 import { MICROSANDBOX_LIMITS } from "../src/microsandbox.ts";
 import type { ReviewerPlan, ReviewerRun } from "../src/trusted-host.ts";
 import { operatorAction } from "../src/local-orchestrator/operator-api.ts";
-import { operatorProposal } from "../src/local-orchestrator/operator-read.ts";
+import { projectInbox } from "../src/local-orchestrator/inbox.ts";
+import {
+  aiPending,
+  goalListGroup,
+} from "../src/local-orchestrator/operator-attention.ts";
+import {
+  operatorGoalList,
+  operatorInbox,
+  operatorProposal,
+} from "../src/local-orchestrator/operator-read.ts";
 import { isProposal } from "../src/operator-ui/web/protocol.ts";
 import {
   openTestStore,
@@ -1633,36 +1642,127 @@ test("Reviewer and Planner answers wrapped in one JSON code fence are accepted",
   const proposal = store.proposeGoal(goal, plannerOrigin);
   const id = await work.requestApproval(proposal.id);
   await work.drain();
-  assert.equal(store.getExecution(id)?.status, "succeeded");
+  const execution = store.getExecution(id);
+  assert.equal(execution?.status, "succeeded");
+  assert.ok(
+    execution.result && !Object.hasOwn(execution.result, "truncatedReasons"),
+  );
   assert.equal(store.getProposal(proposal.id)?.status, "approved");
 });
 
-test("Reviewer approval truncates long reasons without splitting a surrogate pair", async () => {
-  using state = orchestratorFixture("local-runner-");
-  const { store } = state;
-  enableGoalAgentApproval(store);
-  const proposal = store.proposeGoal(goal, plannerOrigin);
-  const work = runner(store, {
-    runReviewer: async (_, id) =>
-      response(id, {
+for (const humanApprovalRequired of [false, true]) {
+  const outcome = humanApprovalRequired
+    ? "human-approval-required"
+    : "approved";
+  test(`Reviewer records reason truncation for a verdict ending in ${outcome}`, async () => {
+    using state = orchestratorFixture("local-runner-");
+    const { store } = state;
+    enableGoalAgentApproval(store);
+    const proposal = store.proposeGoal(
+      humanApprovalRequired
+        ? { ...goal, policies: { integration: "agent" } }
+        : goal,
+      plannerOrigin,
+    );
+    const work = runner(store, {
+      autoApproveRegistrations: humanApprovalRequired,
+      runReviewer: async (_, id) =>
+        response(id, {
+          decision: "approve",
+          reasons: ["x".repeat(707), "y".repeat(498) + "😀" + "z".repeat(207)],
+        }),
+    });
+    const id = await work.requestApproval(proposal.id);
+    await work.drain();
+    const reasons = ["x".repeat(499) + "…", "y".repeat(498) + "…"];
+    assert.partialDeepStrictEqual(store.getExecution(id), {
+      status: "succeeded",
+      result: {
         decision: "approve",
-        reasons: ["x".repeat(707), "y".repeat(498) + "😀" + "z".repeat(207)],
-      }),
+        reasons,
+        truncatedReasons: [
+          [0, 707],
+          [1, 707],
+        ],
+        ...(humanApprovalRequired && { code: "human-approval-required" }),
+      },
+    });
+    assert.equal(
+      store.getProposal(proposal.id)?.status,
+      humanApprovalRequired ? "pending" : "approved",
+    );
+    assert.deepEqual(
+      store
+        .decisionHistory()
+        .find(({ proposalId }) => proposalId === proposal.id)?.reasons,
+      humanApprovalRequired ? undefined : reasons,
+    );
   });
-  const id = await work.requestApproval(proposal.id);
-  await work.drain();
-  const reasons = ["x".repeat(499) + "…", "y".repeat(498) + "…"];
-  assert.partialDeepStrictEqual(store.getExecution(id), {
-    status: "succeeded",
-    result: { decision: "approve", reasons },
+}
+
+for (const kind of ["goal", "task"] as const) {
+  test(`an exhausted ${kind} registration approval returns the decision to the human`, async () => {
+    using state = orchestratorFixture("local-runner-");
+    const { store, root } = state;
+    const goalId = kind === "task" ? registerGoal(store) : undefined;
+    if (goalId)
+      store.setGoalPolicy(goalId, "task-registration", "agent", "operator-ui");
+    else enableGoalAgentApproval(store);
+    const proposal = goalId
+      ? store.proposeTask({ ...task, goalId }, plannerOrigin)
+      : store.proposeGoal(goal, plannerOrigin);
+    if (goalId) {
+      const decomposition = store.enqueueGoalDecomposition(goalId);
+      assert.ok(decomposition);
+      store.startExecution(decomposition);
+      store.finishExecution(decomposition, "succeeded");
+      assert.deepEqual(
+        operatorGoalList(store).find(({ id }) => id === goalId)?.turn,
+        { owner: "ai", reason: { kind: "queued" } },
+      );
+    }
+    const inboxItem = () =>
+      operatorInbox(store, projectInbox({ store, target: root })).find(
+        ({ subject }) => subject.proposalId === proposal.id,
+      );
+
+    assert.equal(store.getProposalDetails(proposal.id)?.policy, "agent");
+    assert.deepEqual(store.pendingRegistrationApprovals(0, 100).ids, [
+      proposal.id,
+    ]);
+    const pending = inboxItem();
+    assert.ok(pending && aiPending(pending));
+
+    const work = runner(store, {
+      runReviewer: async (_, id) =>
+        response(id, { decision: "abstain", reasons: [] }),
+    });
+    const id = await work.requestApproval(proposal.id);
+    await work.drain();
+    assert.equal(store.getExecution(id)?.status, "failed");
+    const agentFailed = { code: "contract-violation" };
+    assert.deepEqual(store.exhaustedAgentApproval(proposal.id), agentFailed);
+    assert.deepEqual(store.pendingRegistrationApprovals(0, 100).ids, []);
+    const failed = inboxItem();
+    assert.ok(failed && "answer" in failed);
+    assert.deepEqual(failed.answer.agentFailed, agentFailed);
+    assert.equal(aiPending(failed), false);
+
+    if (goalId) {
+      const goal = operatorGoalList(store).find(({ id }) => id === goalId);
+      assert.ok(goal);
+      assert.deepEqual(goal.turn, {
+        owner: "human",
+        reason: { kind: "approvals", count: 1 },
+      });
+      assert.equal(goalListGroup(goal), "human");
+      assert.equal(
+        store.goalTurnFacts([goalId]).get(goalId)?.pendingTaskProposals,
+        0,
+      );
+    }
   });
-  assert.equal(store.getProposal(proposal.id)?.status, "approved");
-  assert.deepEqual(
-    store.decisionHistory().find(({ proposalId }) => proposalId === proposal.id)
-      ?.reasons,
-    reasons,
-  );
-});
+}
 
 for (const [name, answer] of [
   ["a non-string reason", { decision: "approve", reasons: [42] }],
