@@ -170,6 +170,7 @@ declare const Bun: {
       backpressureLimit: number;
       closeOnBackpressureLimit: boolean;
       idleTimeout: number;
+      sendPings: boolean;
       open(ws: WebSocket): void;
       message(ws: WebSocket, message: string | Buffer): void;
       close(ws: WebSocket): void;
@@ -342,7 +343,8 @@ export function startDevBridge(options: {
       maxPayloadLength: messageLimit,
       backpressureLimit: pendingLimit,
       closeOnBackpressureLimit: true,
-      idleTimeout: 0,
+      idleTimeout: 120,
+      sendPings: true,
       open(ws) {
         browsers.add(ws);
         ws.data.pending = true;

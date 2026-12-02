@@ -151,6 +151,28 @@ async function openWebSocket(
   };
 }
 
+test("bridge enables WebSocket keepalive with a finite idle timeout", async (t) => {
+  const { Bun } = globalThis as unknown as {
+    Bun: {
+      serve(options: {
+        websocket: { idleTimeout: number; sendPings: boolean };
+      }): { port: number; stop(): Promise<void> };
+    };
+  };
+  const serve = t.mock.method(
+    Bun,
+    "serve",
+    ({ websocket }: Parameters<typeof Bun.serve>[0]) => {
+      assert.equal(websocket.sendPings, true);
+      assert.equal(websocket.idleTimeout, 120);
+      return { port: 8050, async stop() {} };
+    },
+  );
+  const bridge = startDevBridge({ api: "/unused.sock", assets: new Map() });
+  await bridge.close();
+  assert.equal(serve.mock.callCount(), 1);
+});
+
 test("bridge parses canonical HTTPS DNS origins", () => {
   assert.deepEqual(parseAllowedOrigin(remoteOrigin), {
     origin: remoteOrigin,

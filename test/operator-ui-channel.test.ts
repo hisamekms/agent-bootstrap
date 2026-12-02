@@ -1,0 +1,67 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  resumeAction,
+  WorkplaceChannel,
+} from "../src/operator-ui/web/channel.ts";
+
+test("Workplace reconnects on resume when the socket has closed or stopped responding", () => {
+  assert.equal(resumeAction(WebSocket.CLOSED, 0, false), "reconnect");
+  assert.equal(resumeAction(WebSocket.CLOSING, 0, true), "reconnect");
+  assert.equal(resumeAction(WebSocket.CONNECTING, 9_999, false), "wait");
+  assert.equal(resumeAction(WebSocket.CONNECTING, 10_000, false), "reconnect");
+  assert.equal(resumeAction(WebSocket.OPEN, 20_000, false), "wait");
+  assert.equal(resumeAction(WebSocket.OPEN, 0, true), "probe");
+  assert.equal(resumeAction(WebSocket.OPEN, 0, true, true), "reconnect");
+});
+
+test("Workplace times out only the bounded request and removes it from pending", async (t) => {
+  const { OPEN } = WebSocket;
+  class FakeSocket extends EventTarget {
+    static readonly OPEN = OPEN;
+    readonly readyState = OPEN;
+
+    send() {}
+    close() {}
+  }
+
+  for (const [key, value] of [
+    ["location", { protocol: "https:", host: "workplace.example" }],
+    ["WebSocket", FakeSocket],
+  ] as const) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, key, previous);
+      else Reflect.deleteProperty(globalThis, key);
+    });
+  }
+
+  const channel = new WorkplaceChannel(() => {});
+  const reply = (id: number) =>
+    channel.socket.dispatchEvent(
+      new MessageEvent("message", { data: JSON.stringify({ id, result: {} }) }),
+    );
+  const bounded = channel.request("status", {}, 10);
+  const unbounded = channel.request("status", {});
+  assert.equal(channel["pending"].size, 2);
+  await assert.rejects(bounded, { message: "timeout" });
+  assert.deepEqual([...channel["pending"].keys()], [2]);
+  reply(1);
+  reply(2);
+  assert.deepEqual(await unbounded, {});
+
+  const answered = channel.request("status", {}, 1_000);
+  reply(3);
+  assert.deepEqual(await answered, {});
+
+  const abandoned = channel.request("status", {});
+  channel.reconnect();
+  await assert.rejects(abandoned, { message: "disconnected" });
+  assert.equal(channel["pending"].size, 0);
+
+  const interrupted = channel.request("status", {}, 1_000);
+  channel.socket.dispatchEvent(new Event("close"));
+  await assert.rejects(interrupted, { message: "disconnected" });
+  assert.equal(channel["pending"].size, 0);
+});

@@ -1,7 +1,7 @@
 import { workplaceEndedCode } from "../session-end.ts";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
-import { WorkplaceChannel } from "./channel.ts";
+import { resumeAction, WorkplaceChannel } from "./channel.ts";
 import { action, element, group, textElement } from "./dom.ts";
 import { createConciergeDrawer, createDrawerResizer } from "./drawer.ts";
 import { notificationView } from "./notification-text.ts";
@@ -37,7 +37,7 @@ const worker =
     : Promise.resolve(undefined);
 
 let connected = false;
-let retryRemoteConnection: (() => void) | undefined;
+let checkConnection: (() => void) | undefined;
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.addEventListener("message", ({ data }) => {
     if (data?.type !== "workplace-open") return;
@@ -46,14 +46,17 @@ if ("serviceWorker" in navigator) {
     if (connected) panel.show(view);
     else {
       pendingView = view;
-      retryRemoteConnection?.();
+      checkConnection?.();
     }
   });
 }
 document.addEventListener("visibilitychange", () => {
-  if (!connected && document.visibilityState === "visible")
-    retryRemoteConnection?.();
+  if (document.visibilityState === "visible") checkConnection?.();
 });
+window.addEventListener("pageshow", ({ persisted }) => {
+  if (persisted) checkConnection?.();
+});
+window.addEventListener("online", () => checkConnection?.());
 
 function retryWithBackoff(retry: () => void) {
   let delay = 2_000;
@@ -315,11 +318,6 @@ if (channel) {
   const authMessage = JSON.stringify(credentials);
   const isDevice = credentials && "device" in credentials;
   const retry = retryWithBackoff(reconnectSocket);
-  if (isDevice)
-    retryRemoteConnection = () => {
-      if (!connected && workplaceChannel.socket.readyState === WebSocket.CLOSED)
-        reconnectSocket();
-    };
   bindSocket(workplaceChannel.socket);
   reconnect.addEventListener("click", reconnectSocket);
 
@@ -332,6 +330,9 @@ if (channel) {
   }
 
   function bindSocket(socket: WebSocket) {
+    const startedAt = Date.now();
+    let probing = false;
+    let disconnected = false;
     const current = () =>
       socket === workplaceChannel.socket &&
       socket.readyState === WebSocket.OPEN;
@@ -342,6 +343,57 @@ if (channel) {
     terminalNotice.textContent = "";
     setTerminalState("attaching");
     connectionState("connecting", "接続しています");
+    checkConnection = () => {
+      const age = Date.now() - startedAt;
+      const action = resumeAction(socket.readyState, age, connected);
+      if (action === "reconnect") recover();
+      if (action !== "probe" || probing) return;
+      probing = true;
+      void workplaceChannel
+        .request("status", {}, 5_000)
+        .catch((error: Error) => {
+          // Let the close listener handle the close code when it rejected the probe.
+          if (
+            socket.readyState === WebSocket.CLOSED &&
+            error.message === "disconnected"
+          )
+            return;
+          if (
+            socket === workplaceChannel.socket &&
+            !disconnected &&
+            resumeAction(socket.readyState, age, connected, true) ===
+              "reconnect"
+          )
+            recover();
+        })
+        .finally(() => {
+          probing = false;
+        });
+    };
+
+    function recover() {
+      if (isDevice) reconnectSocket();
+      else if (!disconnected) {
+        showDisconnected();
+        socket.close();
+      }
+    }
+
+    function showDisconnected(ended = false) {
+      if (disconnected && !ended) return;
+      disconnected = true;
+      connected = false;
+      notifications.setAuth(undefined);
+      reconnect.disabled = ended && !isDevice;
+      setTerminalState(ended ? "ended" : "unavailable");
+      panel.disconnect();
+      if (ended && !isDevice) panel.sessionEnded();
+      connectionState(
+        "disconnected",
+        ended ? "Workplace は終了しました。" : "切断されました",
+      );
+    }
+
     socket.addEventListener("open", () => {
       if (!current()) return;
       socket.send(authMessage);
@@ -408,23 +460,13 @@ if (channel) {
     });
     socket.addEventListener("close", ({ code }) => {
       if (socket !== workplaceChannel.socket) return;
-      connected = false;
-      notifications.setAuth(undefined);
-      const ended = code === workplaceEndedCode;
-      reconnect.disabled = ended && !isDevice;
-      setTerminalState(ended ? "ended" : "unavailable");
-      panel.disconnect();
-      if (ended && !isDevice) panel.sessionEnded();
+      showDisconnected(code === workplaceEndedCode);
       if (isDevice) retry.schedule();
       if (isDevice && code === 1008)
         void readDeviceStatus().then((status) => {
           if (status === "unpaired" && socket === workplaceChannel.socket)
             location.reload();
         });
-      connectionState(
-        "disconnected",
-        ended ? "Workplace は終了しました。" : "切断されました",
-      );
     });
   }
 } else {
@@ -436,7 +478,7 @@ if (channel) {
     const screen = element("pairing");
     const button = action("再試行", "retry-host", () => void checkHost());
     const retry = retryWithBackoff(() => void checkHost());
-    retryRemoteConnection = () => void checkHost();
+    checkConnection = () => void checkHost();
     workplace.hidden = true;
     screen.setAttribute("aria-label", "接続");
     screen.replaceChildren(
@@ -467,7 +509,7 @@ if (channel) {
         retry.schedule();
         return;
       }
-      retryRemoteConnection = undefined;
+      checkConnection = undefined;
       if (status === "unpaired") showPairing();
       else {
         screen.hidden = true;
