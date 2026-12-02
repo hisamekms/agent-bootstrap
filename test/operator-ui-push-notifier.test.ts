@@ -300,6 +300,72 @@ test("manual test pushes are limited to one in-flight delivery and one attempt p
   }
 });
 
+test("notifier sends one decision push when an AI approval is exhausted", async () => {
+  using fixture = orchestratorFixture("push-approval-exhausted-");
+  const clock = fakeClock();
+  const registry = createDeviceRegistry({
+    store: fixture.store,
+    now: clock.now,
+  });
+  const device = registry.redeem(registry.issuePairingCode().code);
+  assert.ok(device.ok);
+  assert.ok(
+    registry.setSubscription(device.id, {
+      endpoint: "https://web.push.apple.com/test",
+      p256dh: createECDH("prime256v1").generateKeys().toString("base64url"),
+      auth: Buffer.alloc(16, 2).toString("base64url"),
+    }),
+  );
+  const topics: string[] = [];
+  const notifier = createPushNotifier({
+    registry,
+    keys: loadOrCreateVapidKeys(fixture.root),
+    subject: "https://workplace.example.ts.net",
+    fetch: async (_endpoint, init) => {
+      topics.push(new Headers(init.headers).get("Topic")!);
+      return new Response(null, { status: 201 });
+    },
+    ...clock,
+    debounceMs: 10,
+    minIntervalMs: 20,
+  });
+  try {
+    const pending = {
+      ...item("approval", "integration"),
+      answer: {
+        id: "proposal",
+        kind: "integration" as const,
+        digest: "digest",
+        title: null,
+        agentGates: [],
+        takeover: true as const,
+        approve: false,
+        reject: false,
+      },
+    };
+    notifier.observe([pending]);
+    await clock.advance(10);
+    assert.deepEqual(topics, []);
+
+    const exhausted = {
+      ...pending,
+      answer: {
+        ...pending.answer,
+        agentFailed: { code: "contract-violation" },
+      },
+    };
+    notifier.observe([exhausted]);
+    await clock.advance(10);
+    assert.deepEqual(topics, ["decision"]);
+
+    notifier.observe([exhausted]);
+    await clock.advance(30);
+    assert.deepEqual(topics, ["decision"]);
+  } finally {
+    notifier.close();
+  }
+});
+
 test("notifier ignores old items sliding into the window and re-baselines after inactivity", async () => {
   using fixture = orchestratorFixture("push-baseline-");
   const clock = fakeClock();

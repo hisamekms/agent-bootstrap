@@ -518,6 +518,7 @@ export function operatorInbox(store: OrchestratorStore, items: InboxItem[]) {
     const reject = permitsPanelAnswer(proposal.origin, proposal, "reject");
     const takeover = proposal.policy === "agent" && (!approve || !reject);
     if (!approve && !reject && !takeover) return item;
+    const agentFailed = takeover ? store.exhaustedAgentApproval(id) : null;
     const title =
       proposal.kind === "integration" || proposal.kind === "host-check"
         ? store.getTask(proposal.content.taskId)?.content.title
@@ -543,6 +544,7 @@ export function operatorInbox(store: OrchestratorStore, items: InboxItem[]) {
         }),
         reject,
         ...(takeover && { takeover: true as const }),
+        ...(agentFailed && { agentFailed }),
       },
     };
   });
