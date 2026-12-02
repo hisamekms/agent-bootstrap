@@ -85,7 +85,11 @@ export function groupProblems<T extends { taskId: string | null }>(
   return [...groups.values()];
 }
 
+export const researcherUnavailable =
+  "Researcher は未対応（取り下げるか置き換えてください）";
+
 const failureLabels = new Map([
+  ["actor-unavailable", researcherUnavailable],
   ["actor-failed", "エージェントの実行エラー"],
   ["human-review-required", "変更パスの確認が必要"],
   ["human-review-diff-unavailable", "確認対象の差分を取得できません"],

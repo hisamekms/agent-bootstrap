@@ -19,6 +19,7 @@ import {
   goalBranch,
   resolvePolicy,
   validateGoalContent,
+  validateTaskContent,
 } from "../src/local-orchestrator/model.ts";
 import {
   goalDependencyCycle,
@@ -627,24 +628,22 @@ test("Scope overlap uses live Task footprints and skips ordered or inactive Goal
   const other = goalId();
   const done = goalId();
   const cancelled = goalId();
-  const research = goalId({
-    ...goal,
-    scope: { ...goal.scope, actors: ["Researcher"] },
-  });
-  assert.equal(
-    store.proposeTask(
-      {
-        ...task,
-        goalId: research,
-        actor: "Researcher",
-        paths: [],
-      },
-      operator,
-    ).status,
-    "registered",
-  );
+  const research = goalId();
+  const legacyTask = store.proposeTask({ ...task, goalId: research }, operator);
+  assert.equal(legacyTask.status, "registered");
   const db = new Database(filename);
   try {
+    const content = validateTaskContent({
+      ...task,
+      goalId: research,
+      actor: "Researcher",
+      paths: [],
+    });
+    db.query("UPDATE tasks SET content_json = ?, digest = ? WHERE id = ?").get(
+      JSON.stringify(content),
+      contentDigest(content),
+      legacyTask.taskId,
+    );
     db.query("UPDATE goals SET status = 'done' WHERE id = ?").get(done);
     db.query("UPDATE goals SET status = 'cancelled' WHERE id = ?").get(
       cancelled,
@@ -3480,6 +3479,72 @@ test("auto-registers in scope and accepts only existing dependencies from the sa
   assert.equal(store.getProposal(unrelated.id)?.status, "pending");
 });
 
+test("host proposal writes reject Researcher regardless of drafting actor", () => {
+  const id = goalId();
+  for (const actor of ["Planner", "Concierge"] as const) {
+    const origin = { kind: "actor", actor, executionId: "draft" } as const;
+    assert.throws(
+      () =>
+        store.proposeGoal(
+          { ...goal, scope: { ...goal.scope, actors: ["Researcher"] } },
+          origin,
+        ),
+      { code: "actor-unavailable" },
+    );
+    assert.throws(
+      () =>
+        store.proposeTask(
+          { ...task, goalId: id, actor: "Researcher", paths: [] },
+          origin,
+        ),
+      { code: "actor-unavailable" },
+    );
+  }
+  assert.deepEqual(store.listProposals({ status: "pending" }), []);
+  assert.deepEqual(store.listTasks(id), []);
+});
+
+test("approval rejects pending Researcher proposals from before the upgrade", () => {
+  const id = goalId();
+  const concierge = { kind: "actor", actor: "Concierge" } as const;
+  for (const [row, content] of [
+    [
+      store.proposeGoal(goal, concierge),
+      validateGoalContent({
+        ...goal,
+        scope: { ...goal.scope, actors: ["Researcher"] },
+      }),
+    ],
+    [
+      store.proposeTask({ ...task, goalId: id }, concierge),
+      validateTaskContent({
+        ...task,
+        goalId: id,
+        actor: "Researcher",
+        paths: [],
+      }),
+    ],
+  ] as const) {
+    const digest = contentDigest(content);
+    const db = new Database(filename);
+    try {
+      db.query(
+        "UPDATE proposals SET content_json = ?, digest = ? WHERE id = ?",
+      ).get(JSON.stringify(content), digest, row.id);
+    } finally {
+      db.close();
+    }
+    assert.throws(() => approve({ id: row.id, digest }), {
+      code: "actor-unavailable",
+    });
+    assert.equal(store.getProposal(row.id)?.status, "pending");
+    store.decide(row.id, { digest, decision: "reject", answerer: human });
+    assert.equal(store.getProposal(row.id)?.status, "rejected");
+  }
+  assert.equal(store.listGoals().length, 1);
+  assert.deepEqual(store.listTasks(id), []);
+});
+
 test("registers explicit scope exceptions and policy changes, while rechecking hard limits", () => {
   const id = goalId({ ...goal, scope: { ...goal.scope, maxTasks: 1 } });
   const agent = startReviewer({ goalId: id });
@@ -3487,15 +3552,14 @@ test("registers explicit scope exceptions and policy changes, while rechecking h
     {
       ...task,
       goalId: id,
-      paths: [],
-      actor: "Researcher",
+      paths: ["outside/file.ts"],
       profile: "db",
     },
     operator,
   );
   assert.partialDeepStrictEqual(outOfScope, {
     status: "pending",
-    reasons: ["profile", "actor"],
+    reasons: ["paths", "profile"],
     gate: "task-registration",
     policy: "human",
   });
@@ -3578,7 +3642,7 @@ test("only humans can answer Task registrations outside the Goal scope", () => {
   for (const [reason, override] of [
     ["paths", { paths: [".github/workflows/"] }],
     ["profile", { profile: "db" }],
-    ["actor", { actor: "Researcher", paths: [] }],
+
     ["maxExecutionMs", { budgets: { ...budgets, maxExecutionMs: 1001 } }],
   ] as const) {
     const pending = store.proposeTask(

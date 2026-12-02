@@ -1008,6 +1008,20 @@ Both actions are available for failed Tasks in **問題** and for failed or
 registered Tasks in Task detail, while the Goal is active and has no open
 or merged PR.
 
+Researcher is unavailable. New Goal scopes and Task proposals that name
+Researcher fail with `actor-unavailable`, and the same check applies when
+approving a pending proposal. Reject any such pending proposal and draft a
+replacement using supported actors.
+
+A registered Researcher Task appears in **問題** and in Task detail as
+**Researcher は未対応（取り下げるか置き換えてください）**. Withdraw it if it has
+no dependents. To remove it along with its dependents, withdraw the dependent
+Tasks and reject the pending dependent proposals first. To keep the
+dependents, choose **範囲を足して置き換える**, enter the exact file paths the
+Executor needs, and confirm the replacement. The replacement uses the `base`
+profile. The dependent Tasks can proceed
+after the replacement succeeds.
+
 ## Use short Goal and Task refs
 
 Each target repository has its own Goal sequence. Approving a Goal assigns a
@@ -1312,7 +1326,7 @@ current private policy again before advancing the Goal branch.
 
 Put shared rules in the repository-root `AGENTS.md`. Put actor-specific
 rules in `.agent-bootstrap/actors/` using `planner.md`, `executor.md`,
-`reviewer.md`, or `concierge.md`. Researcher Tasks use the Executor's file.
+`reviewer.md`, or `concierge.md`.
 Both Task and approval reviews use the Reviewer's file.
 
 The host reads committed Git objects. Task runs and their retries use the

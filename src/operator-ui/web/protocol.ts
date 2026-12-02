@@ -1084,6 +1084,10 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
       return (
         record(value) &&
         validTaskRetirement(value) &&
+        (!Object.hasOwn(value, "attention") ||
+          (value.status === "registered" &&
+            value.actor === "Researcher" &&
+            typeof value.attention === "string")) &&
         (!Object.hasOwn(value, "hostCheckCarryOvers") ||
           validHostCheckCarryOverEvents(value.hostCheckCarryOvers)) &&
         taskChangeFlags(

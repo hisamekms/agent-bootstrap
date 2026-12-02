@@ -277,6 +277,7 @@ export type StoreErrorCode =
   | "goal-export-record-failed"
   | "export-head-mismatch"
   | "task-constraints"
+  | "actor-unavailable"
   | "toolchain-profile"
   | "context-mismatch"
   | "local-main-unavailable"
@@ -363,6 +364,17 @@ export class OrchestratorStoreError extends Error {
     this.name = "OrchestratorStoreError";
     this.code = code;
   }
+}
+
+export function assertAvailableProposalActor(
+  content: GoalContent | TaskContent,
+) {
+  if (
+    "scope" in content
+      ? content.scope.actors.includes("Researcher")
+      : content.actor === "Researcher"
+  )
+    throw new OrchestratorStoreError("actor-unavailable");
 }
 
 export type GoalBaseIneligibleReason =
@@ -2896,6 +2908,7 @@ export class OrchestratorStore {
     snapshotCommit?: string | null,
   ): GoalReceipt {
     const parsed = validateGoalContent(content, this.toolchainProfile);
+    assertAvailableProposalActor(parsed);
     for (const profile of parsed.scope.profiles)
       this.assertToolchainProfile(profile);
     const source = parseOrigin(origin);
@@ -3154,6 +3167,7 @@ export class OrchestratorStore {
   }
 
   #registerTask(row: ProposalRow, task: TaskContent, at: string): string {
+    assertAvailableProposalActor(task);
     this.#assertGoalNotClosing(task.goalId);
     const id = randomUUID();
     const goalRef = required(this.#goal(task.goalId)).ref;
@@ -3181,6 +3195,7 @@ export class OrchestratorStore {
     expectedPlanningCommit?: string,
   ): PendingReceipt | RegisteredReceipt {
     const input = validateTaskContent(content);
+    assertAvailableProposalActor(input);
     if (input.supersedes !== undefined)
       throw new OrchestratorStoreError("task-constraints");
     const source = parseOrigin(origin);
@@ -3567,6 +3582,8 @@ export class OrchestratorStore {
       }
 
       if (decision === "approve") {
+        if (proposal.kind === "goal" || proposal.kind === "task")
+          assertAvailableProposalActor(proposal.content);
         if (proposal.kind === "goal") {
           for (const id of proposal.content.dependsOn ?? []) {
             const dependency = this.#goal(id);
@@ -4261,17 +4278,16 @@ export class OrchestratorStore {
     } catch {
       throw new OrchestratorStoreError("scope-grant-invalid");
     }
+    // Legacy Researcher Tasks need an explicit file grant to run as Executor.
+    if (old.actor === "Researcher" && addedPaths.length === 0)
+      throw new OrchestratorStoreError("scope-grant-invalid");
     const paths = [...old.paths, ...addedPaths];
     const outsideGoalScope = paths.filter(
       (path) => !allowsPath(goal.scope.paths, path),
     );
     if ([...addedPaths, ...outsideGoalScope].some((path) => path.endsWith("/")))
       throw new OrchestratorStoreError("scope-grant-directory");
-    if (
-      outsideGoalScope.length > 8 ||
-      (addedPaths.length > 0 && old.actor !== "Executor") ||
-      new Set(paths).size !== paths.length
-    )
+    if (outsideGoalScope.length > 8 || new Set(paths).size !== paths.length)
       throw new OrchestratorStoreError("scope-grant-invalid");
     try {
       // Existing in-scope directory grants may be inherited by a replacement.
@@ -4285,6 +4301,8 @@ export class OrchestratorStore {
     try {
       content = validateTaskContent({
         ...old,
+        actor: "Executor",
+        ...(old.actor === "Researcher" && { profile: "base" }),
         ...(description !== undefined && { description }),
         ...(acceptance !== undefined && { acceptance }),
         paths,
@@ -9858,6 +9876,11 @@ ${result.tail}`,
               this.#checkIntegrationTask(proposal.content, proposal.id);
               this.assertGoalScheduling(proposal.content.goalId);
             }
+            if (
+              !allowRejectOnly &&
+              (proposal.kind === "goal" || proposal.kind === "task")
+            )
+              assertAvailableProposalActor(proposal.content);
             const mismatch = this.#proposalToolchainMismatch(proposal);
             if (!allowRejectOnly && mismatch)
               this.assertToolchainProfile(mismatch);
@@ -10736,6 +10759,7 @@ ${result.tail}`,
           cancelled: number;
           running: number;
           awaitingIntegration: number;
+          unavailableTaskRef: string | null;
           failedRef: string | null;
           failedCode: string;
           lastTaskRef: string | null;
@@ -10762,6 +10786,8 @@ ${result.tail}`,
                count(*) FILTER (WHERE t.status = 'cancelled') AS cancelled,
                count(*) FILTER (WHERE t.status = 'running') AS running,
                count(*) FILTER (WHERE t.status = 'awaiting-integration') AS awaitingIntegration,
+               min(t.rowid) FILTER (WHERE t.status = 'registered'
+                 AND json_extract(t.content_json, '$.actor') = 'Researcher') AS firstUnavailable,
                min(t.rowid) FILTER (WHERE t.status = 'failed') AS firstFailed,
                min(t.rowid) FILTER (WHERE t.status = 'running') AS firstRunning,
                max(t.status = 'registered') AS registered
@@ -10783,6 +10809,7 @@ ${result.tail}`,
              coalesce(t.retired, 0) AS retired,
              coalesce(t.running, 0) AS running, coalesce(t.cancelled, 0) AS cancelled,
              coalesce(t.awaitingIntegration, 0) AS awaitingIntegration,
+             unavailable.ref AS unavailableTaskRef,
              failed.ref AS failedRef, coalesce((
                SELECT json_extract(e.data, '$.code') FROM events e
                WHERE e.subject_id = failed.id AND e.subject_kind = 'task' AND e.kind = 'task.status'
@@ -10801,6 +10828,7 @@ ${result.tail}`,
                )
              )) AS exportable
            FROM selected g LEFT JOIN task_facts t ON t.goal_id = g.id
+           LEFT JOIN tasks unavailable ON unavailable.rowid = t.firstUnavailable
            LEFT JOIN tasks failed ON failed.rowid = t.firstFailed
            LEFT JOIN tasks running ON running.rowid = t.firstRunning
            LEFT JOIN tasks lastTask ON g.status = 'cancelled' AND lastTask.id = (
@@ -10895,6 +10923,14 @@ ${result.tail}`,
             AND json_extract(e.data, '$.status') IN ('failed', 'succeeded', 'running')
             AND (json_extract(e.data, '$.status') <> 'running' OR json_extract(e.data, '$.code') IS NULL)
           UNION ALL
+          SELECT 'task-failed', 'actor-unavailable', t.created_at, t.goal_id, t.id,
+                 NULL, NULL, json_extract(t.content_json, '$.title'),
+                 t.status <> 'registered' OR g.status <> 'active', 'actor-unavailable', NULL, 0, 0, NULL, NULL
+          FROM tasks AS t JOIN goals AS g ON t.goal_id = g.id
+          WHERE json_extract(t.content_json, '$.actor') = 'Researcher'
+            AND (t.status = 'registered' OR (?1 AND t.status = 'cancelled'))
+            AND (g.status = 'active' OR ?1)
+          UNION ALL
           SELECT 'task-failed', x.id, x.finished_at, t.goal_id, t.id, NULL, x.id,
                  json_extract(t.content_json, '$.title'),
                  EXISTS (
@@ -10953,7 +10989,7 @@ ${result.tail}`,
         ), items AS (
           SELECT history.*, CASE WHEN NOT ?3 THEN wasResolved OR coalesce(g.status = 'cancelled', 0)
             WHEN g.status IS NOT 'active' OR t.status IN ('succeeded', 'cancelled') THEN 1
-            WHEN kind = 'execution-over-budget' THEN wasResolved
+            WHEN kind = 'execution-over-budget' OR code = 'actor-unavailable' THEN wasResolved
             WHEN executionId IS NOT NULL THEN wasResolved
             ELSE wasResolved OR t.status IS NOT 'failed'
           END AS resolved
@@ -10964,7 +11000,7 @@ ${result.tail}`,
           SELECT *, ${
             problemsOnly
               ? `row_number() OVER (
-                  PARTITION BY kind, (code IS 'path-violation'), taskId,
+                  PARTITION BY kind, (code IS 'path-violation'), (code IS 'actor-unavailable'), taskId,
                                CASE WHEN taskId IS NULL THEN version END
                   ORDER BY at DESC, position DESC, version DESC
                 )`

@@ -388,6 +388,49 @@ test("Concierge sees the target toolchain and receives specific proposal errors"
   );
 });
 
+test("Concierge drafting schemas omit Researcher and the host rejects its proposals", async (t) => {
+  const { store, listen } = hostFixture(t);
+  const client = await listen();
+  const { result } = await client.request("tools/list");
+  const { inputSchema: goalSchema } = result.tools.find(
+    ({ name }: { name: string }) => name === "draft_goal",
+  );
+  const { inputSchema: taskSchema } = result.tools.find(
+    ({ name }: { name: string }) => name === "draft_task",
+  );
+  assert.deepEqual(
+    goalSchema.properties.content.properties.scope.properties.actors.items.enum,
+    ["Planner", "Executor", "Reviewer"],
+  );
+  assert.deepEqual(taskSchema.properties.content.properties.actor.enum, [
+    "Executor",
+  ]);
+
+  const row = store.proposeGoal(goalContent, { kind: "operator" });
+  const { goalId } = store.decide(row.id, {
+    decision: "approve",
+    answerer: { kind: "human" },
+    digest: row.digest,
+  });
+  for (const [tool, content] of [
+    [
+      "draft_goal",
+      {
+        ...goalContent,
+        scope: { ...goalContent.scope, actors: ["Researcher"] },
+      },
+    ],
+    ["draft_task", { ...taskContent, goalId, actor: "Researcher", paths: [] }],
+  ] as const) {
+    assert.deepEqual(await client.call(tool, { content }), {
+      isError: true,
+      data: { code: "actor-unavailable" },
+    });
+  }
+  assert.deepEqual(store.listProposals({ status: "pending" }), []);
+  assert.deepEqual(store.listTasks(goalId!), []);
+});
+
 test("Concierge cannot draft a Task with supersedes or call Task retirement tools", async (t) => {
   const { store, listen } = hostFixture(t);
   const draft = store.proposeGoal(goalContent, { kind: "operator" });

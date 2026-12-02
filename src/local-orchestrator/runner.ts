@@ -51,7 +51,11 @@ import {
   ScopePathError,
   type ScopeTreeReader,
 } from "./scope-directories.ts";
-import { OrchestratorStoreError, type OrchestratorStore } from "./store.ts";
+import {
+  assertAvailableProposalActor,
+  OrchestratorStoreError,
+  type OrchestratorStore,
+} from "./store.ts";
 import {
   OPERATOR_INSTRUCTION_MAX_BYTES,
   operatorInstructionDigest,
@@ -226,8 +230,7 @@ const goalContract = (toolchain: BunProfileName) => ({
           paths:
             '1..64 distinct repository-relative paths. Use a trailing "/" for directories to grant descendants. Other paths match exactly.',
           "profiles?": `Distinct sandbox profile names. Defaults to [${targetTaskProfiles(toolchain).join(", ")}]. Use ${toolchain} for Bun work on this target.`,
-          actors:
-            "distinct actor names (Planner, Researcher, Executor or Reviewer)",
+          actors: "distinct actor names (Planner, Executor or Reviewer)",
           maxTasks: "integer, 1..1000",
           budgets: budgetContract,
         },
@@ -249,13 +252,13 @@ function taskContract(
       tasks: [
         {
           ...commonContract,
-          actor: "Executor | Researcher",
+          actor: "Executor",
           "category?": "bugfix | docs | test | refactor | feature | chore",
           profile: executorRequiresBase
-            ? `Executor requires base. Researcher may use ${profiles}.`
+            ? "Executor requires base."
             : `${profiles}. Use ${toolchain} for Bun work on this target.`,
           paths:
-            '1..64 distinct repository-relative paths for Executor, empty for Researcher. Use a trailing "/" for directories to grant descendants. Other paths match exactly.',
+            '1..64 distinct repository-relative paths. Use a trailing "/" for directories to grant descendants. Other paths match exactly.',
           dependsOn:
             "up to 1000 distinct existing task IDs from this goal or #<zero-based index> of an earlier entry",
           budgets: budgetContract,
@@ -688,6 +691,7 @@ export class ActorRunner {
             "invalid-transition",
             "goal-inactive",
             "task-constraints",
+            "actor-unavailable",
             "goal-waiting",
             "toolchain-profile",
             "goal-pr-open",
@@ -1148,9 +1152,14 @@ export class ActorRunner {
         code = "contract-violation";
         continue;
       }
-      if ("tasks" in drafts)
-        for (const { content } of drafts.tasks)
+      if ("goal" in drafts) {
+        assertAvailableProposalActor(drafts.goal);
+      } else {
+        for (const { content } of drafts.tasks) {
+          assertAvailableProposalActor(content);
           store.assertToolchainProfile(content.profile);
+        }
+      }
       if (this.#deps.executorRequiresBase && "tasks" in drafts) {
         const index = drafts.tasks.findIndex(
           ({ content }) =>

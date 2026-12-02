@@ -65,6 +65,7 @@ import {
   type ScopeTreeReader,
 } from "./scope-directories.ts";
 import {
+  assertAvailableProposalActor,
   OrchestratorStoreError,
   proposalStatuses,
   type OrchestratorStore,
@@ -263,16 +264,38 @@ const tools = {
     ),
   ],
   draft_goal: [
-    'Draft a Goal proposal. Use a trailing "/" for directories in scope.paths. Optional dependsOn takes 1..8 distinct registered Goal refs (G17) or IDs in this target. This Goal’s Tasks are planned and run only after every listed Goal is done (merged).',
-    schema({ content: contentSchema }, ["content"]),
-  ],
-  draft_task: [
-    'Draft a task proposal for a Goal that is ready to plan Tasks. Use a trailing "/" for directories in paths. The optional category is a Planner claim.',
+    'Draft a Goal proposal. Available scope.actors are Planner, Executor, and Reviewer. Use a trailing "/" for directories in scope.paths. Optional dependsOn takes 1..8 distinct registered Goal refs (G17) or IDs in this target. This Goal’s Tasks are planned and run only after every listed Goal is done (merged).',
     schema(
       {
         content: {
           ...contentSchema,
           properties: {
+            scope: {
+              type: "object",
+              properties: {
+                actors: {
+                  type: "array",
+                  items: {
+                    type: "string",
+                    enum: ["Planner", "Executor", "Reviewer"],
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+      ["content"],
+    ),
+  ],
+  draft_task: [
+    'Draft an Executor Task proposal for a Goal that is ready to plan Tasks. Use a trailing "/" for directories in paths. The optional category is a Planner claim.',
+    schema(
+      {
+        content: {
+          ...contentSchema,
+          properties: {
+            actor: { type: "string", enum: ["Executor"] },
             category: { type: "string", enum: TASK_CATEGORIES },
           },
         },
@@ -459,6 +482,7 @@ export async function draftConciergeGoal(
     scopeTree,
   }: Pick<HostApiOptions, "store" | "sessionId" | "currentMain" | "scopeTree">,
 ) {
+  assertAvailableProposalActor(content);
   const snapshotCommit = store.sessionSnapshotCommit(sessionId);
   if (scopeTree) {
     const main = await readCurrentMain(currentMain);
@@ -664,6 +688,7 @@ function prepareTool(
       const content = validateTaskContent(input.content);
       if (content.supersedes !== undefined) throw new ContractError();
       return async () => {
+        assertAvailableProposalActor(content);
         store.assertGoalPlanningReady(content.goalId);
         if (scopeTree) {
           const goal = store.getGoal(content.goalId);
@@ -770,6 +795,7 @@ function prepareTool(
 
 const reportedStoreCodes = [
   "not-found",
+  "actor-unavailable",
   "goal-pr-open",
   "toolchain-profile",
   "invalid-transition",
@@ -1047,6 +1073,8 @@ async function callTool(
                       reported === error.code &&
                       (tool === "draft_supersede" ||
                         tool === "get_task_failure" ||
+                        ((tool === "draft_goal" || tool === "draft_task") &&
+                          reported === "actor-unavailable") ||
                         (tool === "draft_goal" &&
                           reported === "goal-dependency-invalid") ||
                         ((tool === "request_planner" ||

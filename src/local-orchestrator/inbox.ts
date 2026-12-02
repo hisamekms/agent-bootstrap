@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { publishFailure } from "../publish/journal.ts";
 import { escapeTerminalControls } from "./analysis.ts";
 import { secretTestCommand, shellWord } from "./secret-test-record.ts";
+import { researcherUnavailable } from "./operator-attention.ts";
 import type { OrchestratorStore } from "./store.ts";
 
 export const inboxLimit = 200;
@@ -100,7 +101,7 @@ export function conciergeInbox(source: InboxSource) {
       weight,
       subject,
       title:
-        kind === "task-failed"
+        kind === "task-failed" && title !== researcherUnavailable
           ? `Task ${subject.taskId?.slice(0, 8)} failed`
           : title,
       state,
@@ -205,6 +206,11 @@ export function projectInbox(
         break;
       }
       case "task-failed": {
+        if (row.code === "actor-unavailable") {
+          title = researcherUnavailable;
+          next = `show ${taskId}`;
+          break;
+        }
         const code = escapeTerminalControls(row.code ?? "unknown");
         const count =
           code === "path-violation"
