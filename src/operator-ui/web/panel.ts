@@ -1577,6 +1577,14 @@ export function createInboxPanel(
           ),
       ...refNodes(subjectRef, options.goalRef),
       ...(aiPending(item) ? [chip("AI が回答予定", "ai")] : []),
+      ...(answer?.agentFailed
+        ? [
+            chip(
+              `AI が判断できませんでした（${failureReason(answer.agentFailed.code)}）`,
+              "attention",
+            ),
+          ]
+        : []),
       reason,
     );
     const row = textElement(

@@ -31,6 +31,7 @@ import {
   operatorProposal,
   screenOperatorProposal,
 } from "../src/local-orchestrator/operator-read.ts";
+import { aiPending } from "../src/local-orchestrator/operator-attention.ts";
 import {
   ContractError,
   validatePolicies,
@@ -3824,6 +3825,60 @@ function retryApprovalFixture({ store }: TaskState) {
       return proposal;
     },
   };
+}
+
+for (const [status, result, expectedCode] of [
+  ["failed", { code: "contract-violation" }, "contract-violation"],
+  ["timed-out", undefined, "timed-out"],
+  ["failed", undefined, "actor-failed"],
+  ["succeeded", { code: "human-approval-required" }, null],
+  ["cancelled", undefined, null],
+] as const) {
+  test(`integration approval inbox after a retry ends with ${expectedCode ?? status}`, async () => {
+    using state = orchestratorFixture("lo-approval-inbox-");
+    const { store, root } = state;
+    const f = retryApprovalFixture(state);
+    const proposal = await f.proposal();
+    const queueApproval = () =>
+      store.createExecution({
+        actor: "Reviewer",
+        mode: "approval",
+        requestedBy: { kind: "host" },
+        taskId: f.taskId,
+        approvalProposalId: proposal.id,
+      }).id;
+    const checkInbox = (code: string | null) => {
+      const agentFailed = code ? { code } : null;
+      assert.deepEqual(
+        store.exhaustedIntegrationApproval(proposal.id),
+        agentFailed,
+      );
+      const item = operatorInbox(
+        store,
+        projectInbox({ store, target: root }),
+      ).find(({ subject }) => subject.proposalId === proposal.id);
+      assert.ok(item && "answer" in item);
+      assert.partialDeepStrictEqual(item.answer, {
+        approve: false,
+        reject: false,
+        takeover: true,
+      });
+      assert.deepEqual(item.answer.agentFailed, agentFailed ?? undefined);
+      assert.equal(aiPending(item), agentFailed === null);
+    };
+    checkInbox(null);
+    const first = queueApproval();
+    store.startExecution(first);
+    store.finishExecution(first, "failed", { code: "contract-violation" });
+    checkInbox(null);
+    const retry = queueApproval();
+    checkInbox(null);
+    store.startExecution(retry);
+    checkInbox(null);
+    store.finishExecution(retry, status, result);
+    checkInbox(expectedCode);
+    assert.equal(store.getProposal(proposal.id)?.status, "pending");
+  });
 }
 
 test("integration approval gets the exact attempt instruction and digest only when it has a note", async () => {

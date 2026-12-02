@@ -7470,6 +7470,42 @@ ${result.tail}`,
     });
   }
 
+  exhaustedIntegrationApproval(proposalId: string): { code: string } | null {
+    return this.#read(() => {
+      const id = identifier(proposalId);
+      const runs = this.#db
+        .query<{ status: ExecutionStatus; code: unknown }>(
+          `
+          SELECT e.status, json_extract(e.result_json, '$.code') AS code
+          FROM proposals AS p
+          JOIN proposal_approval_runs AS a ON a.proposal_id = p.id
+          JOIN executions AS e ON e.id = a.execution_id
+          WHERE p.id = ? AND p.kind = 'integration' AND p.status = 'pending'
+          ORDER BY e.rowid DESC
+        `,
+        )
+        .all(id);
+      const [latest] = runs;
+      if (
+        !latest ||
+        (latest.status !== "failed" && latest.status !== "timed-out") ||
+        runs.some(
+          ({ status }) => status === "queued" || status === "running",
+        ) ||
+        this.canRequestIntegrationApproval(id)
+      )
+        return null;
+      return {
+        code:
+          typeof latest.code === "string" && latest.code
+            ? latest.code
+            : latest.status === "timed-out"
+              ? latest.status
+              : "actor-failed",
+      };
+    });
+  }
+
   #approvalSuperseded(executionId: string) {
     return (
       this.#db

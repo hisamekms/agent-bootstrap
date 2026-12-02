@@ -2153,6 +2153,50 @@ test("the CLI copy command is in a disclosure and restores focus to its summary"
   assert.doesNotMatch(inbox.visibleText, /approve proposal/);
 });
 
+test("exhausted AI integration approvals show the human's turn and a takeover button", (t) => {
+  const { inbox, findAction } = decisionDocument(t);
+  const panel = createInboxPanel(
+    {
+      async request() {
+        throw new Error("Unexpected request");
+      },
+    },
+    () => {},
+    () => {},
+    () => {},
+  );
+  const base = row(first);
+  assert.ok("answer" in base);
+  const item = {
+    ...base,
+    id: "integration:proposal",
+    kind: "integration",
+    answer: {
+      ...base.answer,
+      kind: "integration",
+      approve: false,
+      reject: false,
+      takeover: true,
+      agentFailed: { code: "contract-violation" },
+    },
+  } satisfies PanelInboxItem;
+  panel.render(
+    [item],
+    () => [],
+    () => undefined,
+  );
+  assert.match(inbox.textContent, /あなたが答える/);
+  assert.doesNotMatch(inbox.textContent, /AI が回答予定/);
+  assert.match(
+    inbox.textContent,
+    /AI が判断できませんでした（回答の形式違反）/,
+  );
+  assert.equal(
+    findAction("takeover:integration:proposal")?.textContent,
+    "自分で答える",
+  );
+});
+
 test("decision counts agree across the tab, pill, popover, and Goal list", async (t) => {
   const { inbox, elements, click, findAction } = hostDocument(t);
   const goal = fixtureGoal("goal-1", "G1");

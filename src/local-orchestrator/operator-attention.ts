@@ -1,11 +1,21 @@
 import type { InboxItem } from "./inbox.ts";
 
 type DecisionItem = InboxItem & {
-  answer?: { takeover?: boolean; approve: boolean; reject: boolean };
+  answer?: {
+    takeover?: boolean;
+    approve: boolean;
+    reject: boolean;
+    agentFailed?: { code: string };
+  };
 };
 
 export function aiPending({ answer }: DecisionItem) {
-  return answer?.takeover === true && !answer.approve && !answer.reject;
+  return (
+    answer?.takeover === true &&
+    !answer.approve &&
+    !answer.reject &&
+    !answer.agentFailed
+  );
 }
 
 export function isPendingDecision({ weight, state, kind }: InboxItem) {
@@ -83,6 +93,7 @@ const failureLabels = new Map([
   ["budget-exceeded", "予算超過"],
   ["candidate-mismatch", "変更候補の不一致"],
   ["config-invalid", "設定エラー"],
+  ["contract-violation", "回答の形式違反"],
   ["credential-leak", "機密情報の検出"],
   ["directory-path", "ディレクトリのパスに末尾の / がありません"],
   ["env-update-disabled", "依存の更新が無効"],

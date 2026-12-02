@@ -1637,6 +1637,56 @@ test("Reviewer and Planner answers wrapped in one JSON code fence are accepted",
   assert.equal(store.getProposal(proposal.id)?.status, "approved");
 });
 
+test("Reviewer approval truncates long reasons without splitting a surrogate pair", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  enableGoalAgentApproval(store);
+  const proposal = store.proposeGoal(goal, plannerOrigin);
+  const work = runner(store, {
+    runReviewer: async (_, id) =>
+      response(id, {
+        decision: "approve",
+        reasons: ["x".repeat(707), "y".repeat(498) + "😀" + "z".repeat(207)],
+      }),
+  });
+  const id = await work.requestApproval(proposal.id);
+  await work.drain();
+  const reasons = ["x".repeat(499) + "…", "y".repeat(498) + "…"];
+  assert.partialDeepStrictEqual(store.getExecution(id), {
+    status: "succeeded",
+    result: { decision: "approve", reasons },
+  });
+  assert.equal(store.getProposal(proposal.id)?.status, "approved");
+  assert.deepEqual(
+    store.decisionHistory().find(({ proposalId }) => proposalId === proposal.id)
+      ?.reasons,
+    reasons,
+  );
+});
+
+for (const [name, answer] of [
+  ["a non-string reason", { decision: "approve", reasons: [42] }],
+  ["an invalid decision", { decision: "abstain", reasons: ["Unsure"] }],
+  ["17 reasons", { decision: "approve", reasons: Array(17).fill("Fits") }],
+] as const) {
+  test(`Reviewer approval rejects ${name} as a contract violation`, async () => {
+    using state = orchestratorFixture("local-runner-");
+    const { store } = state;
+    enableGoalAgentApproval(store);
+    const proposal = store.proposeGoal(goal, plannerOrigin);
+    const work = runner(store, {
+      runReviewer: async (_, id) => response(id, answer),
+    });
+    const id = await work.requestApproval(proposal.id);
+    await work.drain();
+    assert.partialDeepStrictEqual(store.getExecution(id), {
+      status: "failed",
+      result: { code: "contract-violation" },
+    });
+    assert.equal(store.getProposal(proposal.id)?.status, "pending");
+  });
+}
+
 test("Reviewer rejects an invalid verdict without retrying or deciding the proposal", async () => {
   using state = orchestratorFixture("local-runner-");
   const { store } = state;
