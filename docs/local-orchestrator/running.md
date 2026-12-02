@@ -1031,6 +1031,46 @@ records. The Concierge
 dependency arguments, and `get_task_failure` and `draft_supersede` Task
 arguments also take short refs.
 
+## Order Goals
+
+Add `"dependsOn": ["G17", "G18"]` to a Goal proposal to run its work
+after those Goals. Use one to eight distinct registered Goal refs or IDs
+from the same target. The approved proposal stores the resolved IDs.
+
+Approval registers the Goal and reserves automatic Task decomposition.
+Both Task planning and execution wait until the dependencies are done or
+released. While a dependency is active, the panel lists the waiting Goal
+under **止まっている** with **待機中（G17 の完了待ち）**. The host
+rejects new Task proposals, Task approvals, and Goal base updates while the
+Goal is waiting. Any older pending Task proposal stays pending until the
+Goal can proceed.
+
+Done means the dependency's PR was merged and the host recorded completion,
+or an operator completed the Goal after merging it. When the wait ends,
+the host checks and pins the live base before queueing automatic
+decomposition or claiming a Task. It uses the remote base branch when
+publishing is enabled and local `main` otherwise. If the live base is
+temporarily unavailable, the host retries automatically. Decomposition
+stays queued and Tasks stay registered without a failed attempt.
+
+In Goal detail, choose **依存を外す** on any unfinished dependency and
+confirm to plan and run without waiting for that Goal. Without publishing,
+a dependency never reaches done, so **依存を外す** is the only way to
+proceed. Releasing one dependency leaves the other dependencies in effect.
+If a dependency is cancelled, the inbox asks for a decision. Goal detail
+offers **依存を外す** for that dependency and, when available,
+**この Goal を取り消す** to cancel the dependent Goal. If the dependency
+is cancelled before the dependent Goal is approved, the registration card
+shows the cancellation and blocks approval.
+
+Goal and Task registration cards flag overlapping paths with other active
+Goals. The warning uses registered and pending Task paths when available,
+or the other Goal's scope when those Tasks have no paths. It skips Goals
+already ordered by dependencies. The warning is best-effort. It checks at
+most 64 paths per other Goal and lists at most 16 Goals. Use it when deciding
+whether to add `dependsOn` to a Goal proposal. The warning is a live read, is
+absent from the audit log, and leaves the approval decision available.
+
 ## Update an untouched Goal to local main
 
 If an active Goal needs changes from a newer local `main`, open Goal detail

@@ -28,6 +28,7 @@ import {
   readTargetInstructionLayers,
 } from "../src/local-orchestrator/concierge.ts";
 import {
+  FreshBaseUnavailableError,
   LiveBase,
   LIVE_BASE_GRACE_MS,
   LIVE_BASE_ON_DEMAND_MS,
@@ -300,6 +301,56 @@ test("live local base refreshes once per check and stops its poll", async () => 
   );
 });
 
+test("a fresh read bypasses the cache and starts another refresh after an in-flight check", async () => {
+  await fixture(async ({ repo, start }) => {
+    let head = await localMainCommit(repo);
+    let reads = 0;
+    const release = Promise.withResolvers<void>();
+    const base = await start({
+      readLocal: async () => {
+        const checked = head;
+        if (++reads === 3) await release.promise;
+        return checked;
+      },
+    });
+
+    const second = await advance(repo, "second");
+    head = second;
+    assert.notEqual(await base.current(), second);
+    assert.equal(await base.current({ fresh: true }), second);
+    assert.equal(reads, 2);
+
+    const third = await advance(repo, "third");
+    const inFlight = base.refresh();
+    head = third;
+    const fresh = base.current({ fresh: true });
+    assert.equal(reads, 3);
+    release.resolve();
+    await inFlight;
+    assert.equal(await fresh, third);
+    assert.equal(reads, 4);
+  });
+});
+
+test("a failed fresh local read reports unavailability and leaves the cached base readable", async () => {
+  await fixture(async ({ repo, start }) => {
+    const head = await localMainCommit(repo);
+    let fail = false;
+    const base = await start({
+      readLocal: async () => {
+        if (fail) throw new Error("local read failed");
+        return head;
+      },
+    });
+    fail = true;
+    await assert.rejects(
+      base.current({ fresh: true }),
+      FreshBaseUnavailableError,
+    );
+    assert.equal(await base.current(), head);
+  });
+});
+
 test("read, unsafe snapshot, and snapshot audit failures preserve the last good base", async () => {
   await fixture(async ({ repo, store, mount, mountLink, events, start }) => {
     const first = await advance(repo, "safe");
@@ -371,6 +422,10 @@ test("stop waits for an in-flight refresh and prevents it from swapping the base
       await Promise.all([stopping, refresh]);
     }
     assert.equal(await mountLink(), `.commits/${first}`);
+    await assert.rejects(
+      base.current({ fresh: true }),
+      FreshBaseUnavailableError,
+    );
     assert.deepEqual(events("session.snapshot"), [
       { snapshotCommit: first, source: "local-main" },
     ]);
@@ -552,6 +607,10 @@ test("a blocked rollback withholds the base until the previous link can be resto
     };
     await base.refresh();
     await assert.rejects(base.current(), /Concierge base unavailable/);
+    await assert.rejects(
+      base.current({ fresh: true }),
+      FreshBaseUnavailableError,
+    );
     assert.throws(() => base.resolvedLayers(), /Concierge base unavailable/);
     assert.equal(store.activeConciergeSnapshotCommit(), first);
     await rm(current, { recursive: true });
@@ -661,6 +720,10 @@ test("remote base fetch is audited before transfer and remote-only commits work 
 
       blocked = true;
       await base.refresh();
+      await assert.rejects(
+        base.current({ fresh: true }),
+        FreshBaseUnavailableError,
+      );
       assert.equal(heads, 1);
       assert.deepEqual(events("session.base-refresh-failed"), []);
       blocked = false;
@@ -715,8 +778,12 @@ test("initial remote failure falls back to local main and later recovery swaps t
     const nextLocal = await advance(repo, "local merge");
     await base.refresh();
     assert.equal(await base.current(), nextLocal);
+    await assert.rejects(
+      base.current({ fresh: true }),
+      FreshBaseUnavailableError,
+    );
     head = await advance(repo, "remote recovered");
-    await base.refresh();
+    assert.equal(await base.current({ fresh: true }), head);
     assert.equal(await mountLink(), `.commits/${head}`);
     assert.deepEqual(events("session.snapshot"), [
       {
@@ -756,13 +823,19 @@ test("a failed remote fetch backs off by commit instead of retrying every check"
     assert.equal(fetches, 1);
     assert.equal(await base.current(), local);
     setTime(LIVE_BASE_RETRY_MS - 1);
-    await base.refresh();
+    await assert.rejects(
+      base.current({ fresh: true }),
+      FreshBaseUnavailableError,
+    );
     assert.equal(fetches, 1);
     const failure = { source: "remote", code: "base-fetch-failed" };
     assert.deepEqual(events("session.base-refresh-failed"), [failure]);
     assert.equal(events("session.base-authorized").length, 1);
     setTime(LIVE_BASE_RETRY_MS);
-    await base.refresh();
+    await assert.rejects(
+      base.current({ fresh: true }),
+      FreshBaseUnavailableError,
+    );
     assert.equal(fetches, 2);
     assert.deepEqual(events("session.base-refresh-failed"), [failure, failure]);
   });

@@ -237,7 +237,16 @@ export async function answerFromPanel(
         ? { ruleId: proposal.ruleId, ruleName: proposal.ruleName }
         : undefined;
     if (decision === "approve") {
-      const display = await screenOperatorProposal(proposal, directory, scan);
+      const display = await screenOperatorProposal(
+        proposal,
+        directory,
+        scan,
+        undefined,
+        undefined,
+        proposal.kind === "goal"
+          ? store.goalProposalDependencies(proposal.content)
+          : undefined,
+      );
       if (proposalWithheldFields(display).length)
         throw new OrchestratorStoreError("write-failed");
       if (scan)

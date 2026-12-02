@@ -467,6 +467,10 @@ function answerError(code: string) {
       return "対象プロジェクトの Bun プロファイルに合わせて提案を作り直してください。";
     case "local-main-unavailable":
       return "対象リポジトリのローカル main を読み取れません。main を復元してから再度承認してください。";
+    case "goal-dependency-invalid":
+      return "依存先の Goal が見つからないか、取り消されています。依存先の指定を確認してください。";
+    case "goal-waiting":
+      return "依存先の Goal が完了すると Task の計画を始められます。";
     case "not-found":
       return "提案が見つかりません。";
     default:
@@ -746,6 +750,86 @@ function delegationWarning(
   );
 }
 
+function proposalHasCancelledDependency(proposal: ReviewableProposal) {
+  return (
+    proposal.kind === "goal" &&
+    proposal.dependsOn?.some(({ status }) => status === "cancelled")
+  );
+}
+
+function proposalDependencies(proposal: ReviewableProposal) {
+  if (proposal.kind !== "goal" || !proposal.dependsOn?.length) return [];
+  return [
+    facts([
+      [
+        "開始条件",
+        group(
+          "span",
+          "",
+          ...proposal.dependsOn.map(({ ref, title, status }, index) =>
+            group(
+              "span",
+              "",
+              textElement("span", `${index ? "、" : ""}${ref} `),
+              modelTitle("span", title),
+              textElement("span", `（${goalDependencyStatuses[status]}）`),
+            ),
+          ),
+          textElement("span", "の完了後"),
+        ),
+      ],
+    ]),
+    ...(proposal.status === "pending" &&
+    proposalHasCancelledDependency(proposal)
+      ? [
+          textElement(
+            "p",
+            "依存先の Goal が取り消されています。この提案は承認できません。",
+            "warning",
+          ),
+        ]
+      : []),
+  ];
+}
+
+function scopeOverlapWarning(proposal: ReviewableProposal) {
+  if (!("overlaps" in proposal) || !proposal.overlaps?.length) return [];
+  return [
+    group(
+      "div",
+      "stack warning",
+      group(
+        "p",
+        "visual",
+        icon("warning"),
+        textElement("strong", "他の Goal と範囲が重なっています"),
+      ),
+      group(
+        "ul",
+        "",
+        ...proposal.overlaps.map(({ goalRef, goalTitle, paths, omitted }) =>
+          group(
+            "li",
+            "model-content proposal-text",
+            textElement("span", `${goalRef} `),
+            modelTitle("span", goalTitle),
+            textElement(
+              "span",
+              `: ${paths.join("、")}${omitted ? `（ほか ${omitted} 件）` : ""}`,
+            ),
+          ),
+        ),
+      ),
+      textElement(
+        "p",
+        proposal.kind === "goal"
+          ? "先に終わらせたい Goal があれば、Goal 提案の dependsOn に加えてください。"
+          : "先に終わらせたい Goal があれば、この Task の Goal を依存させることを検討してください。",
+      ),
+    ),
+  ];
+}
+
 function proposalWarnings(
   proposal: ReviewableProposal,
   pendingGates: readonly (keyof typeof gateLabels)[],
@@ -755,6 +839,7 @@ function proposalWarnings(
   const hidden = proposalWithheldFields(proposal);
   const gates = [...new Set([...pendingGates, ...proposal.loosening])];
   return [
+    ...scopeOverlapWarning(proposal),
     ...(proposal.approvalFailure
       ? [
           textElement(
@@ -1207,11 +1292,19 @@ export function createInboxPanel(
     refresh();
   }
 
+  function invalidateProposal(item: PanelInboxItem, proposalId: string) {
+    previews.delete(proposalId);
+    cards.delete(item.id);
+    revision++;
+  }
+
   async function validate(answer: AnswerableProposal) {
     const proposal = await preview(answer.id, answer);
     if (proposal.digest !== answer.digest) throw new Error("stale-digest");
     if (proposal.status !== "pending") throw new Error("invalid-transition");
     if (proposalHasWithheld(proposal)) throw new Error("withheld");
+    if (proposalHasCancelledDependency(proposal))
+      throw new Error("goal-dependency-invalid");
     return proposal;
   }
 
@@ -1278,6 +1371,8 @@ export function createInboxPanel(
               outcome.error.code === "stale-policy",
               compact,
             );
+          if (outcome.error.code === "goal-dependency-invalid")
+            invalidateProposal(item, answer.id);
           report(outcome.error.code);
           continue;
         }
@@ -1318,6 +1413,9 @@ export function createInboxPanel(
       if (code === "stale-digest" || code === "stale-policy")
         for (const { answer, item } of pinned)
           staleAnswer(answer, item, code === "stale-policy", compact);
+      if (code === "goal-dependency-invalid")
+        for (const { item, answer } of pinned)
+          invalidateProposal(item, answer.id);
       report(code);
     } finally {
       for (const { id } of answers) chosen.delete(id);
@@ -1443,7 +1541,9 @@ export function createInboxPanel(
             if (code === "invalid-transition") refresh();
             return code === "withheld"
               ? withheldApproval
-              : code === "stale-digest" || code === "invalid-transition"
+              : code === "stale-digest" ||
+                  code === "invalid-transition" ||
+                  code === "goal-dependency-invalid"
                 ? answerError(code)
                 : "提案の詳細を取得できませんでした。";
           }
@@ -1540,6 +1640,25 @@ export function createInboxPanel(
         });
         cards.set(item.id, surfaces);
       }
+      return row;
+    }
+    if (item.kind === "goal-dependency-cancelled") {
+      const { goalId, goalRef } = item.subject;
+      const links = goalLink(goalId, goalRef);
+      for (const link of links)
+        if (link instanceof HTMLElement) {
+          const button = link.querySelector("button");
+          if (button) button.dataset.focusKey = `detail:${item.id}`;
+        }
+      const row = group(
+        options.batch ? "li" : "article",
+        "card stack",
+        statusMark("Goal の依存関係", "attention"),
+        textElement("h3", item.title, "title"),
+        textElement("p", item.next, "meta"),
+        ...links,
+      );
+      watch(row, item.state === "open" ? [item.id] : []);
       return row;
     }
     const reason = textElement(
@@ -1731,7 +1850,13 @@ export function createInboxPanel(
           "範囲外",
         (answer?.agentGates.length || viewed?.loosening.length) && "委任拡大",
         viewed?.maskedFields && "伏せ字あり",
-        approvalWithheld && "承認できません",
+        viewed &&
+          "overlaps" in viewed &&
+          viewed.overlaps?.length &&
+          "範囲が重複",
+        (approvalWithheld ||
+          (viewed && proposalHasCancelledDependency(viewed))) &&
+          "承認できません",
         viewed &&
           "expectedToolchainProfile" in viewed &&
           viewed.expectedToolchainProfile &&
@@ -1752,7 +1877,8 @@ export function createInboxPanel(
         !sending &&
         viewed?.status === "pending" &&
         viewed.digest === answer?.digest &&
-        !approvalWithheld
+        !approvalWithheld &&
+        !proposalHasCancelledDependency(viewed)
       );
     }
     function updateButtons() {
@@ -1968,11 +2094,12 @@ export function createInboxPanel(
         }
         restoreFocus(warnings, () =>
           warnings.replaceChildren(
+            ...proposalDependencies(proposal),
             ...proposalWarnings(proposal, answer?.agentGates ?? [], item.id),
           ),
         );
-        if (approvalWithheld) {
-          showCommand();
+        if (approvalWithheld) showCommand();
+        if (approvalWithheld || proposalHasCancelledDependency(proposal)) {
           if (answer && chosen.get(answer.id) === answer.digest) {
             cancelConfirmation?.(batch);
             chosen.delete(answer.id);
@@ -2429,6 +2556,10 @@ function turnReason(goal: GoalSummary): string {
       return `判断 ${reason.count} 件`;
     case "cancelled":
       return "取り消し済み";
+    case "waiting-for-goals":
+      return `待機中（${reason.goalRefs.join("、")} の完了待ち）`;
+    case "dependency-cancelled":
+      return `依存先の Goal が取り消されました（${reason.goalRefs.join("、")}）`;
     case "failed":
       return `${reason.taskRef} ${failureReason(reason.code)}`;
     case "decomposing":
@@ -2518,7 +2649,11 @@ function goalTurn(
         ? publishStateIcons[goal.publish.state]
         : null;
   const visible =
-    showReason || reason.kind === "failed" || resultGlyph !== null;
+    showReason ||
+    reason.kind === "failed" ||
+    reason.kind === "waiting-for-goals" ||
+    reason.kind === "dependency-cancelled" ||
+    resultGlyph !== null;
   const role = goalTurnRole(goal, owner);
   const mark = visual(
     resultGlyph ?? glyph,
@@ -2729,6 +2864,11 @@ function taskFlowState(
       };
     case "registered": {
       const dependencies = task.waitingFor ?? [];
+      if (task.waitingForGoals?.length)
+        return {
+          role: "neutral",
+          text: `${task.waitingForGoals.join("、")} の完了待ち`,
+        };
       if (!dependencies.length) return { role: "neutral", text: "順番待ち" };
       return {
         role: "neutral",
@@ -2977,6 +3117,8 @@ function nowDecisionState(item: PanelInboxItem): [string, string] {
       return ["PR のマージを判断", "公開"];
     case "host-check":
       return ["ホスト検査の実行を判断", "ホスト検査"];
+    case "goal-dependency-cancelled":
+      return [item.title, "Goal の依存関係"];
     case "goal-registration":
     case "task-registration":
     case "integration":
@@ -2994,6 +3136,8 @@ function nowGoalState(
   const next = goal.nextAction;
   const reason = goal.turn.reason;
   switch (next?.kind) {
+    case "dependency-cancelled":
+      return [turnReason(goal), "Goal の依存関係"];
     case "host-check":
       return [
         "ホスト検査の実行を判断",
@@ -3449,6 +3593,59 @@ function goalScope(goal: GoalDetail) {
   ]);
 }
 
+const goalDependencyStatuses = {
+  done: "完了",
+  active: "進行中",
+  cancelled: "取り消し",
+};
+
+function goalDependencies(
+  channel: OperatorRequest,
+  goal: GoalDetail,
+  selectGoal: (id: string) => void,
+  refresh: ActionRefresh,
+) {
+  if (!goal.dependencies?.length) return [];
+  const prominent =
+    goal.nextAction?.kind === "dependency-cancelled"
+      ? goal.nextAction.dependencies
+      : [];
+  return [
+    goalSection("依存先の Goal", [
+      group(
+        "ul",
+        "stack",
+        ...goal.dependencies.map(({ id, ref, title, status, released }) =>
+          group(
+            "li",
+            "rowline",
+            action(ref, `dependency:${id}`, () => selectGoal(id), "link"),
+            modelTitle("span", title),
+            textElement(
+              "span",
+              released ? "外した" : goalDependencyStatuses[status],
+              "meta",
+            ),
+            ...(goal.status === "active" &&
+            status !== "done" &&
+            !released &&
+            !prominent.some((dependency) => dependency.id === id)
+              ? [
+                  goalDependencyReleaseAction(
+                    channel,
+                    goal,
+                    { id, ref },
+                    refresh,
+                  ),
+                ]
+              : []),
+          ),
+        ),
+      ),
+    ]),
+  ];
+}
+
 function goalDelegationSection(
   goal: GoalDetail,
   controls: Node,
@@ -3493,6 +3690,7 @@ function goalDetail(
   delegation: Node,
   activity: PanelInboxItem[],
   selectTask: (id: string) => void,
+  dependencies: HTMLElement[],
   watch: Watch,
   supplementary: Node[],
   publication: HTMLElement,
@@ -3503,6 +3701,7 @@ function goalDetail(
     "goal-side",
     publication,
     goalDescription(goal, opened),
+    ...dependencies,
     goalScope(goal),
     goalHistory(goal, activity, watch, opened),
     goalDelegationSection(goal, delegation, opened),
@@ -3845,7 +4044,9 @@ function failureCard(
         chip("失敗", "danger"),
         textElement(
           "code",
-          code.startsWith("instruction-layer-") ? failureReason(code) : code,
+          code === "base-unavailable" || code.startsWith("instruction-layer-")
+            ? failureReason(code)
+            : code,
           "grow",
         ),
         ...(retry ? [retry.copy, retry.status] : []),
@@ -4856,7 +5057,7 @@ function labelGoalNextButton(button: HTMLButtonElement, ref: string) {
       "aria-label",
       label === "もう一度送る"
         ? `${ref} をもう一度送る`
-        : label === "Goal を取り消す"
+        : label === "Goal を取り消す" || label === "この Goal を取り消す"
           ? `${ref} を取り消す`
           : `${ref} の ${label}`,
     );
@@ -5954,10 +6155,11 @@ function goalDiscardWithoutPrAction(
   channel: OperatorRequest,
   goal: Pick<GoalSummary, "id" | "ref">,
   refresh: (message?: string) => void,
+  label = "Goal を取り消す",
 ) {
   const { id, ref } = goal;
   return confirmedAction(
-    "Goal を取り消す",
+    label,
     `discard-nopr:${id}`,
     async () => {
       const current = await channel.request("goal.get", { id });
@@ -5990,6 +6192,69 @@ function goalDiscardWithoutPrAction(
     undefined,
     "btn danger",
   );
+}
+
+function goalDependencyReleaseAction(
+  channel: OperatorRequest,
+  goal: Pick<GoalSummary, "id" | "ref">,
+  dependency: { id: string; ref: string },
+  refresh: ActionRefresh,
+) {
+  return confirmedAction(
+    `依存を外す（${dependency.ref}）`,
+    `release-dependency:${goal.id}:${dependency.id}`,
+    async () => {
+      const current = await channel.request("goal.get", { id: goal.id });
+      if (
+        current.ref !== goal.ref ||
+        current.status !== "active" ||
+        !current.dependencies?.some(
+          ({ id, ref, status, released }) =>
+            id === dependency.id &&
+            ref === dependency.ref &&
+            status !== "done" &&
+            !released,
+        )
+      )
+        throw new Error("stale-confirmation");
+      return {
+        lines: [
+          `${goal.ref} の依存先から ${dependency.ref} を外します。`,
+          `残りの依存先があればその条件を満たした後、${dependency.ref} の完了を待たずに Task を計画・実行します。`,
+        ],
+        submitLabel: "依存を外す",
+        apply: () =>
+          channel.request("goal.releaseDependency", {
+            id: goal.id,
+            dependencyId: dependency.id,
+          }),
+      };
+    },
+    refresh,
+  );
+}
+
+function goalDependencyControls(
+  channel: OperatorRequest,
+  goal: Pick<GoalSummary, "id" | "ref">,
+  next: Extract<GoalSummary["nextAction"], { kind: "dependency-cancelled" }>,
+  refresh: ActionRefresh,
+) {
+  return [
+    ...next.dependencies.map((dependency) =>
+      goalDependencyReleaseAction(channel, goal, dependency, refresh),
+    ),
+    ...(next.discard
+      ? [
+          goalDiscardWithoutPrAction(
+            channel,
+            goal,
+            refresh,
+            "この Goal を取り消す",
+          ),
+        ]
+      : []),
+  ];
 }
 
 export function goalPublishPanel(
@@ -6255,6 +6520,8 @@ const goalBaseBlockLabels: Record<
   string
 > = {
   "goal-inactive": "Goal が進行中でないため、ベースは更新できません。",
+  "goal-waiting":
+    "依存先の Goal の完了を待っているため、ベースは更新できません。",
   "branch-not-owned": "Goal のブランチを持たないため、ベースは更新できません。",
   "task-in-progress":
     "実行中か統合待ちの Task があるため、ベースは更新できません。",
@@ -8167,9 +8434,11 @@ export function createHostPanel(
               ]
                 .filter(Boolean)
                 .join("。")
-            : decomposition.status === "timed-out"
-              ? "Planner の実行が時間切れになりました。"
-              : "Planner の実行を完了できませんでした。",
+            : decomposition.failureCode
+              ? failureReason(decomposition.failureCode)
+              : decomposition.status === "timed-out"
+                ? "Planner の実行が時間切れになりました。"
+                : "Planner の実行を完了できませんでした。",
         "muted",
       );
       status.setAttribute("role", "status");
@@ -8236,6 +8505,12 @@ export function createHostPanel(
     };
     let guidance: string | undefined;
     switch (next?.kind) {
+      case "dependency-cancelled":
+        guidance = "依存を外すか、この Goal を取り消してください。";
+        controls.push(
+          ...goalDependencyControls(operator, goal, next, refreshAction),
+        );
+        break;
       case "host-check":
         guidance = "ホストで実行する検査の内容を確認して、判断してください。";
         controls.push(goalHostCheckButton(goal, next.proposal));
@@ -8347,7 +8622,7 @@ export function createHostPanel(
       if (next.discard)
         controls.push(goalClosedDiscardAction(operator, goal, refreshAction));
     }
-    if (goal.discardWithoutPr)
+    if (goal.discardWithoutPr && next?.kind !== "dependency-cancelled")
       controls.push(goalDiscardWithoutPrAction(operator, goal, refreshAction));
     if (
       next?.kind === "pr-closed" ||
@@ -8414,6 +8689,8 @@ export function createHostPanel(
             "decomposing",
             "retry-decomposition",
             "empty-decomposition",
+            "waiting-for-goals",
+            "dependency-cancelled",
           ].includes(entry.turn.reason.kind)
             ? [turnReason(entry)]
             : []),
@@ -8974,9 +9251,12 @@ export function createHostPanel(
             activity.queuedCount,
             activity.queued.map((row) => {
               const dependencies = row.waitingFor?.filter(Boolean);
-              const state = dependencies?.length
-                ? `${dependencies.join("、")} の統合を待っています`
-                : "順番待ち";
+              const goals = row.waitingForGoals;
+              const state = goals?.length
+                ? `${goals.join("、")} の完了を待っています`
+                : dependencies?.length
+                  ? `${dependencies.join("、")} の統合を待っています`
+                  : "順番待ち";
               return activityCard(row, state, row.queuedAt);
             }),
           ),
@@ -9667,8 +9947,21 @@ export function createHostPanel(
         }
         if (problemResult.status === "fulfilled" && problemResult.value)
           problems = groupProblems(problemResult.value);
-        if (goalResult.status === "fulfilled" && goalResult.value)
+        if (goalResult.status === "fulfilled" && goalResult.value) {
+          const previouslyCancelled = new Set(
+            goals
+              .filter(({ status }) => status === "cancelled")
+              .map(({ id }) => id),
+          );
           goals = goalResult.value;
+          if (
+            goals.some(
+              ({ id, status }) =>
+                status === "cancelled" && !previouslyCancelled.has(id),
+            )
+          )
+            inbox?.invalidate();
+        }
         if (activityResult.status === "fulfilled") {
           activity = activityResult.value;
           showHandoff(activity?.handoffDue?.deadline, activity?.concierge);
@@ -9840,7 +10133,8 @@ export function createHostPanel(
           const decisions = pending.filter(related);
           const goalDecisions = splitDecisions(decisions);
           const humanDecisions = goalDecisions.human.filter(
-            ({ kind }) => kind !== "pr-merge",
+            ({ kind }) =>
+              kind !== "pr-merge" && kind !== "goal-dependency-cancelled",
           );
           const compact = goalDecisionDisclosures.get(detail.id) ?? {};
           goalDecisionDisclosures.set(detail.id, compact);
@@ -9918,7 +10212,16 @@ export function createHostPanel(
                 )
               )
                 otherActions.push(goalHostCheckButton(detail, next.proposal));
-              if (detail.discardWithoutPr)
+              if (next?.kind === "dependency-cancelled")
+                otherActions.push(
+                  ...goalDependencyControls(
+                    channel,
+                    detail,
+                    next,
+                    () => void refresh(),
+                  ),
+                );
+              else if (detail.discardWithoutPr)
                 otherActions.push(
                   goalDiscardWithoutPrAction(
                     channel,
@@ -9940,6 +10243,12 @@ export function createHostPanel(
                 goalDelegation(detail, channel, savedPolicy),
                 recent,
                 openTask,
+                goalDependencies(
+                  channel,
+                  detail,
+                  (goalId) => navigate({ tab: "goals", goalId }),
+                  goalRefresh(),
+                ),
                 watch,
                 inbox && goalDecisions.ai.length
                   ? [

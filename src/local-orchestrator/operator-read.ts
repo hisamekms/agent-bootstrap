@@ -95,6 +95,7 @@ import {
   permitsPanelAnswer,
   type GoalDiscardBinding,
   type OrchestratorStore,
+  type ScopeOverlap,
 } from "./store.ts";
 
 type ProposalDetails = NonNullable<
@@ -555,6 +556,7 @@ export async function operatorProposal(
   stateDirectory: string,
   id: string,
   scan?: CredentialScanner,
+  maxReplyBytes = Infinity,
 ) {
   const proposal = store.getProposalDetails(id, {
     includeEvidence: true,
@@ -571,6 +573,9 @@ export async function operatorProposal(
     scan,
     proposal.digest,
     taskTitle,
+    proposal.kind === "goal"
+      ? store.goalProposalDependencies(proposal.content)
+      : undefined,
   );
   if (displayed.kind === "host-check") return displayed;
   const approvalFailure =
@@ -579,7 +584,37 @@ export async function operatorProposal(
           store.latestProposalApprovalResult(proposal.id),
         )
       : undefined;
-  return { ...displayed, ...(approvalFailure && { approvalFailure }) };
+  const reply: typeof displayed & {
+    approvalFailure?: NonNullable<typeof approvalFailure>;
+    overlaps?: readonly ScopeOverlap[];
+  } = { ...displayed, ...(approvalFailure && { approvalFailure }) };
+  if (
+    proposal.status !== "pending" ||
+    (proposal.kind !== "goal" && proposal.kind !== "task")
+  )
+    return reply;
+  const overlaps = store.scopeOverlaps(proposal);
+  if (!overlaps.length) return reply;
+  const withOverlaps = {
+    ...reply,
+    overlaps: overlaps.map(({ goalTitle, paths, ...overlap }) => ({
+      ...overlap,
+      goalTitle: escapeTerminalControls(goalTitle),
+      paths: paths.map(escapeTerminalControls),
+    })),
+  };
+  const serialized = JSON.stringify(withOverlaps);
+  if (Buffer.byteLength(serialized) > maxReplyBytes) return reply;
+  const check = proposalCredentialCheck(
+    scan ?? builtInCredentialScanner,
+    proposal.digest,
+  );
+  // Keep the registration card available if an overlap cannot be displayed.
+  return (await check([strictSources(overlaps), [serialized]])).every(
+    credentialScanClean,
+  )
+    ? withOverlaps
+    : reply;
 }
 
 type RawField = {
@@ -638,6 +673,7 @@ export async function screenOperatorProposal(
   scan?: CredentialScanner,
   displayDigest?: string,
   taskTitle?: string,
+  dependsOn?: ReturnType<OrchestratorStore["goalProposalDependencies"]>,
 ) {
   const check = proposalCredentialCheck(
     scan ?? builtInCredentialScanner,
@@ -808,7 +844,7 @@ export async function screenOperatorProposal(
         proposal.kind === "integration"
           ? proposal.content.symlinks
           : proposal.kind === "goal"
-            ? proposal.content.policies
+            ? { policies: proposal.content.policies, dependsOn }
             : {
                 category: proposal.content.category,
                 dependsOn: proposal.content.dependsOn,
@@ -1015,6 +1051,12 @@ export async function screenOperatorProposal(
       kind: proposal.kind,
       ...scope,
       paths: screenedPaths,
+      ...(dependsOn?.length && {
+        dependsOn: dependsOn.map((entry) => ({
+          ...entry,
+          title: escapeTerminalControls(entry.title),
+        })),
+      }),
       pathViolations: [],
     });
   }
@@ -1171,12 +1213,22 @@ function taskRetryOverride(
 type GoalTurnFacts = NonNullable<
   ReturnType<ReturnType<OrchestratorStore["goalTurnFacts"]>["get"]>
 >;
+type GoalDependencies = ReturnType<OrchestratorStore["goalDependencies"]>;
+
+function waitingGoalDependencies(goal: Goal, dependencies: GoalDependencies) {
+  return goal.status === "active"
+    ? dependencies.filter(
+        ({ status, released }) => status !== "done" && !released,
+      )
+    : [];
+}
 
 export function operatorGoalTurn(
   store: OrchestratorStore,
   goal: Goal,
   facts = store.goalTurnFacts([goal.id]).get(goal.id)!,
   decomposition = store.goalDecomposition(goal.id),
+  dependencies = store.goalDependencies(goal.id),
 ) {
   const {
     approvals,
@@ -1226,6 +1278,24 @@ export function operatorGoalTurn(
     return {
       owner: "stopped",
       reason: { kind: "pr-closed", prNumber: pr.number },
+    } as const;
+  const waiting = waitingGoalDependencies(goal, dependencies);
+  const cancelled = waiting.filter(({ status }) => status === "cancelled");
+  if (cancelled.length)
+    return {
+      owner: "human",
+      reason: {
+        kind: "dependency-cancelled",
+        goalRefs: cancelled.map(({ ref }) => ref),
+      },
+    } as const;
+  if (waiting.length)
+    return {
+      owner: "idle",
+      reason: {
+        kind: "waiting-for-goals",
+        goalRefs: waiting.map(({ ref }) => ref),
+      },
     } as const;
   if (decomposition?.retryable)
     return {
@@ -1394,6 +1464,7 @@ function goalNextAction(
   facts: GoalTurnFacts,
   turn: ReturnType<typeof operatorGoalTurn>,
   publish: ReturnType<typeof goalPublishView>,
+  dependencies: GoalDependencies,
 ) {
   if (goal.status === "cancelled") return;
   if (facts.hostCheck)
@@ -1418,6 +1489,14 @@ function goalNextAction(
   }
   const { reason } = turn;
   switch (reason.kind) {
+    case "dependency-cancelled":
+      return {
+        kind: reason.kind,
+        dependencies: dependencies
+          .filter(({ status, released }) => status === "cancelled" && !released)
+          .map(({ id, ref }) => ({ id, ref })),
+        discard: goalDiscardable(store, goal.id, { withoutPr: true }),
+      };
     case "approvals":
       return reason;
     case "pr-open":
@@ -1479,19 +1558,34 @@ function goalSummary(
   wallTime: number | null,
   facts: GoalTurnFacts,
   caution: GoalCaution | undefined,
+  dependencies: GoalDependencies,
 ) {
   const { id, ref, status, createdAt, content } = goal;
   const { progress } = facts;
   const decomposition = store.goalDecomposition(id);
-  const instructionFailure =
+  const decompositionResult =
     decomposition?.status === "failed" && decomposition.executionId
-      ? instructionFailureDisplay(
-          store.getExecution(decomposition.executionId)?.result,
-        )
+      ? store.getExecution(decomposition.executionId)?.result
       : undefined;
-  const turn = operatorGoalTurn(store, goal, facts, decomposition);
+  const instructionFailure = instructionFailureDisplay(decompositionResult);
+  const baseUnavailable =
+    executionDisplay(decompositionResult).code === "base-unavailable";
+  const turn = operatorGoalTurn(
+    store,
+    goal,
+    facts,
+    decomposition,
+    dependencies,
+  );
   const publish = goalPublishView(store, goal);
-  const nextAction = goalNextAction(store, goal, facts, turn, publish);
+  const nextAction = goalNextAction(
+    store,
+    goal,
+    facts,
+    turn,
+    publish,
+    dependencies,
+  );
   const discardWithoutPr =
     status === "active" &&
     turn.owner === "done" &&
@@ -1507,6 +1601,7 @@ function goalSummary(
     decomposition: decomposition && {
       ...decomposition,
       ...(instructionFailure && { instructionFailure }),
+      ...(baseUnavailable && { failureCode: "base-unavailable" as const }),
     },
     slow: caution?.first ?? null,
     slowCount: caution?.count ?? 0,
@@ -1551,6 +1646,7 @@ function goalList(
     executionCautions(store, store.runningExecutionRows(ids), now).byGoal;
   const wallTime = meanTaskWallTime(store.succeededTaskWallTimes());
   const facts = store.goalTurnFacts(ids);
+  const dependencies = store.goalDependenciesByGoal(ids);
   return goals.map((goal) =>
     goalSummary(
       store,
@@ -1558,6 +1654,7 @@ function goalList(
       wallTime,
       facts.get(goal.id)!,
       byGoal.get(goal.id),
+      dependencies.get(goal.id) ?? [],
     ),
   );
 }
@@ -1595,6 +1692,7 @@ function taskSummary(
   dependencyFor?: (
     id: string,
   ) => ReturnType<OrchestratorStore["taskDependency"]>,
+  waitingForGoals: readonly string[] = [],
 ) {
   const { id, ref, content, status, attempts, retries } = task;
   const timing = timings.get(id);
@@ -1644,6 +1742,8 @@ function taskSummary(
     ...(failureStage && { failureStage }),
     retries,
     ...(waitingFor.length ? { waitingFor } : {}),
+    ...(status === "registered" &&
+      waitingForGoals.length > 0 && { waitingForGoals }),
     attempt: {
       current: attempts,
       max:
@@ -1664,12 +1764,22 @@ function taskSummary(
 
 function taskSummaries(
   store: OrchestratorStore,
-  goalId: string,
+  goal: Goal,
   context: ReturnType<typeof taskContext>,
+  dependencies = store.goalDependencies(goal.id),
 ) {
-  const tasks = store.listTasks(goalId, inboxLimit);
+  const tasks = store.listTasks(goal.id, inboxLimit);
+  const waitingForGoals = waitingGoalDependencies(goal, dependencies).map(
+    ({ ref }) => ref,
+  );
   return tasks.map((task) =>
-    taskSummary(store, task, context, (id) => store.taskDependency(goalId, id)),
+    taskSummary(
+      store,
+      task,
+      context,
+      (id) => store.taskDependency(goal.id, id),
+      waitingForGoals,
+    ),
   );
 }
 
@@ -1687,12 +1797,14 @@ export function operatorGoal(
     now,
   );
   const { description, acceptance, policies, scope } = goal.content;
+  const dependencies = store.goalDependencies(id);
   const summary = goalSummary(
     store,
     goal,
     meanTaskWallTime(store.succeededTaskWallTimes()),
     store.goalTurnFacts([id]).get(id)!,
     byGoal.get(id),
+    dependencies,
   );
   const mergeCompletion =
     summary.nextAction?.kind === "merged"
@@ -1720,6 +1832,12 @@ export function operatorGoal(
     description,
     acceptance,
     scope,
+    ...(dependencies.length && {
+      dependencies: dependencies.map((dependency) => ({
+        ...dependency,
+        title: escapeTerminalControls(dependency.title),
+      })),
+    }),
     budgets: scope.budgets,
     baseCommit: goal.baseCommit,
     branch: goalBranch(id),
@@ -1729,7 +1847,12 @@ export function operatorGoal(
       integration: effectivePolicy("integration"),
     },
     autoMergeConfirmations: store.goalAutoMergeConfirmations(id),
-    tasks: taskSummaries(store, id, taskContext(store, id, now, byTask)),
+    tasks: taskSummaries(
+      store,
+      goal,
+      taskContext(store, id, now, byTask),
+      dependencies,
+    ),
     ...(blocked && blockedTask && blockedTask.goalId === id
       ? {
           hostCheckBlock: {
@@ -1769,11 +1892,7 @@ export function operatorTaskList(
     store.runningExecutionRows([goal.id]),
     now,
   );
-  return taskSummaries(
-    store,
-    goal.id,
-    taskContext(store, goal.id, now, byTask),
-  );
+  return taskSummaries(store, goal, taskContext(store, goal.id, now, byTask));
 }
 
 export function operatorTask(
@@ -1829,6 +1948,12 @@ export function operatorTask(
       ? category
       : undefined;
   const goal = store.getGoal(goalId)!;
+  const waitingForGoals =
+    task.status === "registered"
+      ? waitingGoalDependencies(goal, store.goalDependencies(goalId)).map(
+          ({ ref }) => ref,
+        )
+      : [];
   const pr = store.goalPublishRecord(goalId)?.pr;
   const taskIntegrationProposal = task.content.policies?.integration;
   const retryBeyondLimit = taskRetryOverride(store, task, goal);
@@ -1836,7 +1961,7 @@ export function operatorTask(
     (task.status === "registered" || task.status === "failed") &&
     taskChangeAllowed(store, goal);
   return {
-    ...taskSummary(store, task, context),
+    ...taskSummary(store, task, context, undefined, waitingForGoals),
     goalId,
     goalRef: goal.ref,
     canRetry: canRetryTask(task) && goal.status !== "cancelled",

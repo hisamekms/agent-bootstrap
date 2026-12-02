@@ -185,6 +185,7 @@ import {
   resolveTarget,
 } from "../src/local-orchestrator/target.ts";
 import { configuredVerification } from "../src/local-orchestrator/verification.ts";
+import { FreshBaseUnavailableError } from "../src/local-orchestrator/live-base.ts";
 import { verificationStepsVersion } from "../src/verification-output.ts";
 import {
   createTaskExecutor,
@@ -3353,6 +3354,137 @@ test(
     );
   },
 );
+
+test("Task admission leaves an unpinned dependent Goal's Task registered until the base is readable", async () => {
+  using state = orchestratorFixture("lo-task-pin-");
+  const { store } = state;
+  const dependency = goal(store);
+  const dependent = approve(
+    store,
+    store.proposeGoal(
+      { ...store.getGoal(dependency)!.content, dependsOn: [dependency] },
+      origin,
+    ),
+  ).goalId!;
+  using db = new Database(state.filename);
+  db.query("UPDATE goals SET status = 'done' WHERE id = ?").run(dependency);
+  const decomposition = store.enqueueGoalDecomposition(dependent)!;
+  store.startExecution(decomposition);
+  store.finishExecution(decomposition, "failed", { code: "actor-failed" });
+  const id = task(store, dependent);
+  const { executor, calls } = fixture();
+  let now = 0;
+  let reads = 0;
+  const work = runner(store, executor, {
+    clock: () => now,
+    currentMain: async (options) => {
+      assert.deepEqual(options, { fresh: true });
+      if (++reads === 1) throw new FreshBaseUnavailableError();
+      return pin.base;
+    },
+  });
+  await work.drain();
+  assert.equal(reads, 1);
+  assert.deepEqual(calls, []);
+  assert.partialDeepStrictEqual(store.getTask(id), {
+    status: "registered",
+    attempts: 0,
+    retries: 0,
+  });
+  assert.equal(store.getGoal(dependent)?.planningCommit, null);
+  now = 14_999;
+  await work.drain();
+  assert.equal(reads, 1);
+  assert.equal(store.getTask(id)?.status, "registered");
+  now++;
+  await work.drain();
+  assert.equal(reads, 2);
+  assert.equal(store.getGoal(dependent)?.planningCommit, pin.base);
+  assert.deepEqual(calls, ["worker", "review"]);
+  assert.equal(store.getTask(id)?.status, "awaiting-integration");
+});
+
+test("a Task setup fallback reports base-unavailable before launching an Executor", async () => {
+  using state = orchestratorFixture("lo-task-base-unavailable-");
+  const { store } = state;
+  const id = task(store, goal(store));
+  const { executor } = fixture();
+  await runTask(
+    store,
+    {
+      ...executor,
+      async open() {
+        throw new FreshBaseUnavailableError();
+      },
+    },
+    id,
+  );
+  assert.equal(store.getTask(id)?.status, "failed");
+  assert.equal(operatorTask(store, id)?.failure?.code, "base-unavailable");
+  assert.deepEqual(store.getHostApiStatus().recentExecutions, []);
+});
+
+for (const injected of [false, true])
+  test(
+    `the first Task of an unpinned dependent Goal imports ${injected ? "the freshly checked live base" : "local main in standalone mode"}`,
+    gitTestOptions,
+    async () => {
+      using state = orchestratorFixture("lo-task-dependent-main-");
+      const { root, store } = state;
+      const repoRoot = initConfigRepo(join(root, "source"));
+      const previousMain = fixtureGit(repoRoot, "rev-parse", "main");
+      const dependency = goal(store);
+      const dependent = approve(
+        store,
+        store.proposeGoal(
+          {
+            ...store.getGoal(dependency)!.content,
+            dependsOn: [dependency],
+          },
+          origin,
+          previousMain,
+        ),
+      ).goalId!;
+      writeFileSync(join(repoRoot, "merged.txt"), "merged\n");
+      fixtureGit(repoRoot, "add", "merged.txt");
+      fixtureGit(repoRoot, "commit", "-m", "merged dependency");
+      const currentMain = fixtureGit(repoRoot, "rev-parse", "main");
+      using db = new Database(state.filename);
+      db.query("UPDATE goals SET status = 'done' WHERE id = ?").run(dependency);
+      const taskId = task(store, dependent);
+      const reads: unknown[][] = [];
+      if (injected)
+        fixtureGit(repoRoot, "update-ref", "refs/heads/main", previousMain);
+      assert.notEqual(currentMain, previousMain);
+      assert.equal(store.getGoal(dependent)?.planningCommit, null);
+      assert.ok(store.claimTask(taskId));
+      const directory = join(root, "runtime");
+      mkdirSync(directory, { mode: 0o700 });
+      const neverLaunch = async () => assert.fail("unexpected sandbox");
+      const executor = createTaskExecutor({
+        store,
+        repoRoot,
+        directory,
+        snapshotCommit: previousMain,
+        ...(injected && {
+          currentMain: async (...args) => {
+            reads.push(args);
+            return currentMain;
+          },
+        }),
+        worker: () => harness,
+        reviewer: harness,
+        host: {
+          runWorker: neverLaunch,
+          runReviewer: neverLaunch,
+          runVerification: neverLaunch,
+        },
+      });
+      await executor.open(store.getTask(taskId)!);
+      assert.deepEqual(reads, injected ? [[{ fresh: true }]] : []);
+      assert.equal(store.getGoal(dependent)?.baseCommit, currentMain);
+    },
+  );
 
 test(
   "Task setup preserves localMainCommit errors",

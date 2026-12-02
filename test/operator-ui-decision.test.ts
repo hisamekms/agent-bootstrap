@@ -670,6 +670,115 @@ test("a stale approval reopens the card and previews the new digest before resub
   assert.deepEqual(submitted, [first, updated]);
 });
 
+test("Goal registration cards show dependencies and overlap warnings alongside approval controls", async (t) => {
+  const { inbox, findAction } = decisionDocument(t);
+  const proposal = {
+    ...details(first),
+    dependsOn: [
+      { id: "goal-16", ref: "G16", title: "準備する", status: "done" },
+      { id: "goal-18", ref: "G18", title: "確認する", status: "active" },
+    ],
+    overlaps: [
+      {
+        goalId: "goal-17",
+        goalRef: "G17",
+        goalTitle: "設定を整理する",
+        paths: ["src/a.ts", "src/b/"],
+        omitted: 2,
+      },
+    ],
+  };
+  assert.ok(isProposal(proposal));
+  assert.equal(
+    isProposal({
+      ...proposal,
+      dependsOn: [{ ...proposal.dependsOn[0], ref: "T16" }],
+    }),
+    false,
+  );
+  assert.equal(
+    isProposal({
+      ...proposal,
+      overlaps: [{ ...proposal.overlaps[0], paths: [] }],
+    }),
+    false,
+  );
+  const panel = createInboxPanel(
+    {
+      async request() {
+        return proposal as never;
+      },
+    },
+    () => {},
+    () => {},
+    () => {},
+  );
+  panel.render(
+    [row(first)],
+    () => [],
+    () => undefined,
+  );
+  await settle();
+  assert.match(
+    inbox.visibleText,
+    /開始条件G16 .*準備する（完了）、G18 .*確認する（進行中）の完了後/,
+  );
+  assert.match(inbox.visibleText, /他の Goal と範囲が重なっています/);
+  assert.match(
+    inbox.visibleText,
+    /G17 .*設定を整理する: src\/a\.ts、src\/b\/（ほか 2 件）/,
+  );
+  assert.match(inbox.visibleText, /Goal 提案の dependsOn/);
+  assert.equal(
+    findAction("approve:goal-registration:proposal")?.disabled,
+    false,
+  );
+  assert.equal(
+    findAction("reject:goal-registration:proposal")?.disabled,
+    false,
+  );
+});
+
+test("Goal registration cards disable approval for a cancelled dependency", async (t) => {
+  const { inbox, findAction } = decisionDocument(t);
+  const proposal = {
+    ...details(first),
+    dependsOn: [
+      { id: "goal-16", ref: "G16", title: "準備する", status: "cancelled" },
+    ],
+  };
+  assert.ok(isProposal(proposal));
+  const panel = createInboxPanel(
+    {
+      async request() {
+        return proposal as never;
+      },
+    },
+    () => {},
+    () => {},
+    () => {},
+  );
+  panel.render(
+    [row(first)],
+    () => [],
+    () => undefined,
+  );
+  await settle();
+  assert.match(inbox.visibleText, /準備する（取り消し）/);
+  assert.match(
+    inbox.visibleText,
+    /依存先の Goal が取り消されています。この提案は承認できません。/,
+  );
+  assert.equal(
+    findAction("approve:goal-registration:proposal")?.disabled,
+    true,
+  );
+  assert.equal(
+    findAction("reject:goal-registration:proposal")?.disabled,
+    false,
+  );
+});
+
 test("masked proposal fields show their names and allow single approval", async (t) => {
   const { inbox, click, findAction } = decisionDocument(t);
   const submitted: Methods["proposal.answer"]["params"][] = [];
@@ -2429,6 +2538,45 @@ test("opening and polling the activity popover refresh its cards from Settings",
   const failed = findAction("now-goal:goal-id", popover)!;
   assert.match(failed.visibleText, /G10-1 の失敗を確認/);
   assert.equal(failed.querySelector(".elapsed")!.dataset.startedAt, failure.at);
+});
+
+test("a displayed Goal registration card refreshes when its dependency is cancelled", async (t) => {
+  const { inbox, findAction, elements } = hostDocument(t);
+  const dependency = fixtureGoal("goal-16", "G16");
+  const channel = goalChannel([dependency]);
+  const request = channel.request.bind(channel);
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "inbox.list") return [row(first)] as Methods[M]["result"];
+    if (method === "goal.list")
+      return [{ ...dependency }] as Methods[M]["result"];
+    if (method === "proposal.get")
+      return {
+        ...details(first),
+        dependsOn: [
+          {
+            id: dependency.id,
+            ref: dependency.ref,
+            title: "準備する",
+            status: dependency.status,
+          },
+        ],
+      } as Methods[M]["result"];
+    return request(method, params);
+  };
+  const host = createHostPanel(channel);
+  host.connect();
+  elements.get("tab-decisions")!.dispatchEvent(new Event("click"));
+  await settle();
+  const button = "approve:goal-registration:proposal";
+  assert.equal(findAction(button)?.disabled, false);
+  dependency.status = "cancelled";
+  await host.refresh();
+  await settle();
+  assert.match(inbox.visibleText, /準備する（取り消し）/);
+  assert.equal(findAction(button)?.disabled, true);
 });
 
 test("AI decision history opens in the decision tab and back restores the link", async (t) => {
@@ -5007,11 +5155,184 @@ test("the Goal list and overview retry automatic decomposition", async (t) => {
   await host.refresh();
   assert.match(goals.visibleText, /Planner の実行を完了できませんでした/);
   assert.ok(findAction("retry-decomposition:goal-1", goals));
+  goal.decomposition = {
+    ...goal.decomposition,
+    failureCode: "base-unavailable",
+  };
+  await host.refresh();
+  assert.match(
+    goals.visibleText,
+    /ベースをまだ読めません。少し待ってから再試行してください。/,
+  );
+  assert.ok(findAction("retry-decomposition:goal-1", goals));
   goal.decomposition = { ...goal.decomposition, retryable: false };
   goal.turn = { owner: "idle", reason: { kind: "idle" } };
   goal.nextAction = { kind: "waiting-for-work" };
   await host.refresh();
   assert.equal(findAction("retry-decomposition:goal-1", goals), undefined);
+});
+
+test("a waiting Goal shows the dependency and confirms release after cancellation", async (t) => {
+  const { click, findAction, elements } = hostDocument(t);
+  const goal = fixtureGoal("goal-18", "G18");
+  const dependency = {
+    id: "goal-17",
+    ref: "G17",
+    title: "設定を整理する",
+    status: "active" as const,
+    released: false,
+  };
+  goal.turn = {
+    owner: "idle",
+    reason: { kind: "waiting-for-goals", goalRefs: ["G17"] },
+  };
+  goal.dependencies = [dependency];
+  goal.baseUpdateBlocked = { reason: "goal-waiting" };
+  delete goal.nextAction;
+  const channel = goalChannel([goal]);
+  const request = channel.request.bind(channel);
+  let releases = 0;
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "goal.releaseDependency") {
+      assert.deepEqual(params, { id: goal.id, dependencyId: dependency.id });
+      releases++;
+      goal.dependencies = [
+        { ...dependency, status: "cancelled", released: true },
+      ];
+      goal.turn = { owner: "idle", reason: { kind: "not-planned" } };
+      delete goal.baseUpdateBlocked;
+      delete goal.nextAction;
+      return { ok: true } as Methods[M]["result"];
+    }
+    return request(method, params);
+  };
+  const host = createHostPanel(channel);
+  const goals = elements.get("goal-content")!;
+  host.connect();
+  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  await settle();
+  assert.match(goals.visibleText, /待機中（G17 の完了待ち）/);
+  assert.doesNotMatch(goals.visibleText, /あなたの番/);
+  click(goal.id, goals);
+  await settle();
+  assert.match(goals.visibleText, /待機中（G17 の完了待ち）/);
+  assert.match(goals.visibleText, /依存先の GoalG17.*設定を整理する進行中/);
+  assert.match(
+    goals.visibleText,
+    /依存先の Goal の完了を待っているため、ベースは更新できません。/,
+  );
+
+  goal.dependencies = [{ ...dependency, status: "cancelled" }];
+  goal.turn = {
+    owner: "human",
+    reason: { kind: "dependency-cancelled", goalRefs: ["G17"] },
+  };
+  goal.nextAction = {
+    kind: "dependency-cancelled",
+    dependencies: [{ id: dependency.id, ref: dependency.ref }],
+    discard: true,
+  };
+  goal.discardWithoutPr = true;
+  await host.refresh();
+  assert.match(goals.visibleText, /依存先の Goal が取り消されました（G17）/);
+  assert.match(goals.visibleText, /依存先の GoalG17.*設定を整理する取り消し/);
+  assert.equal(
+    findAction("discard-nopr:goal-18", goals)?.textContent,
+    "この Goal を取り消す",
+  );
+  click("release-dependency:goal-18:goal-17", goals);
+  await settle();
+  assert.equal(releases, 0);
+  assert.match(goals.visibleText, /G18 の依存先から G17 を外します。/);
+  click("release-dependency:goal-18:goal-17:confirm", goals);
+  await settle();
+  assert.equal(releases, 1);
+  assert.match(goals.visibleText, /依存先の GoalG17.*設定を整理する外した/);
+  assert.equal(
+    findAction("release-dependency:goal-18:goal-17", goals),
+    undefined,
+  );
+});
+
+test("Goal detail confirms release of an active dependency and rechecks its status", async (t) => {
+  const { click, findAction, elements } = hostDocument(t);
+  const goal = fixtureGoal("goal-18", "G18");
+  const active = {
+    id: "goal-17",
+    ref: "G17",
+    title: "設定を整理する",
+    status: "active" as const,
+    released: false,
+  };
+  const done = {
+    ...active,
+    id: "goal-16",
+    ref: "G16",
+    status: "done" as const,
+  };
+  const released = { ...active, id: "goal-15", ref: "G15", released: true };
+  goal.dependencies = [active, done, released];
+  goal.turn = {
+    owner: "idle",
+    reason: { kind: "waiting-for-goals", goalRefs: [active.ref] },
+  };
+  delete goal.nextAction;
+  const channel = goalChannel([goal]);
+  const request = channel.request.bind(channel);
+  let releases = 0;
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "goal.releaseDependency") {
+      assert.deepEqual(params, { id: goal.id, dependencyId: active.id });
+      releases++;
+      goal.dependencies = [{ ...active, released: true }, done, released];
+      goal.turn = { owner: "idle", reason: { kind: "not-planned" } };
+      return { ok: true } as Methods[M]["result"];
+    }
+    return request(method, params);
+  };
+  const host = createHostPanel(channel);
+  const goals = elements.get("goal-content")!;
+  const action = "release-dependency:goal-18:goal-17";
+  host.connect();
+  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  await settle();
+  click(goal.id, goals);
+  await settle();
+  assert.ok(findAction(action, goals));
+  assert.equal(
+    findAction("release-dependency:goal-18:goal-16", goals),
+    undefined,
+  );
+  assert.equal(
+    findAction("release-dependency:goal-18:goal-15", goals),
+    undefined,
+  );
+
+  goal.dependencies = [{ ...active, status: "done" }, done, released];
+  click(action, goals);
+  await settle();
+  assert.equal(findAction(`${action}:confirm`, goals), undefined);
+  assert.equal(releases, 0);
+
+  goal.dependencies = [active, done, released];
+  await host.refresh();
+  click(action, goals);
+  await settle();
+  assert.equal(releases, 0);
+  assert.match(
+    goals.visibleText,
+    /G17 の完了を待たずに Task を計画・実行します/,
+  );
+  click(`${action}:confirm`, goals);
+  await settle();
+  assert.equal(releases, 1);
+  assert.equal(findAction(action, goals), undefined);
 });
 
 test("an empty successful decomposition offers the Concierge draft in the Goal list and overview", async (t) => {

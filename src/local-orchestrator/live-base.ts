@@ -48,6 +48,17 @@ type BaseProvider = Pick<
   "repository" | "remoteHead" | "ensureReviewBase"
 >;
 
+export type ReadCurrentMain = (options?: {
+  fresh?: boolean;
+}) => Promise<string>;
+
+export class FreshBaseUnavailableError extends Error {
+  constructor(options?: ErrorOptions) {
+    super("Concierge base unavailable", options);
+    this.name = "FreshBaseUnavailableError";
+  }
+}
+
 export interface LiveBaseOptions {
   readonly sessionId: string;
   readonly targetDir: string;
@@ -129,7 +140,7 @@ export class LiveBase {
   #source: SessionSnapshotSource["source"] | undefined;
   #rollback: { current: string; link: string | undefined } | undefined;
   #checkedAt = -Infinity;
-  #flight: Promise<void> | undefined;
+  #flight: Promise<string | undefined> | undefined;
   #drain: Promise<void> | undefined;
   #clearPoll: (() => void) | undefined;
   #stopped = false;
@@ -169,8 +180,8 @@ export class LiveBase {
     await this.#drain?.catch(() => {});
   }
 
-  refresh(): Promise<void> {
-    if (this.#stopped) return Promise.resolve();
+  refresh(): Promise<string | undefined> {
+    if (this.#stopped) return Promise.resolve(undefined);
     return (this.#flight ??= this.#refresh().finally(() => {
       this.#checkedAt = this.#clock();
       this.#flight = undefined;
@@ -178,7 +189,23 @@ export class LiveBase {
     }));
   }
 
-  async current(): Promise<string> {
+  async current({ fresh = false } = {}): Promise<string> {
+    if (fresh) {
+      while (this.#flight) await this.#flight.catch(() => {});
+      if (this.#stopped || this.#options.store.hostCheckJob())
+        throw new FreshBaseUnavailableError();
+      const commit = await this.refresh().catch((cause: unknown) => {
+        throw new FreshBaseUnavailableError({ cause });
+      });
+      if (
+        !commit ||
+        this.#rollback ||
+        this.#stopped ||
+        this.#options.store.hostCheckJob()
+      )
+        throw new FreshBaseUnavailableError();
+      return commit;
+    }
     if (this.#flight) await this.#flight;
     else if (
       this.#rollback ||
@@ -219,15 +246,18 @@ export class LiveBase {
     return key === undefined ? undefined : this.#trees.get(key)?.context;
   }
 
-  async #refresh(): Promise<void> {
+  async #refresh(): Promise<string | undefined> {
     const now = this.#clock();
     for (const [commit, retryAt] of this.#retryAt) {
       if (retryAt <= now) this.#retryAt.delete(commit);
     }
     try {
-      if (this.#remote) await this.#check(this.#remote);
-      if (!this.#stopped && this.#source !== "remote")
-        await this.#check(localSource);
+      const remote = this.#remote && (await this.#check(this.#remote));
+      const local =
+        !this.#stopped && this.#source !== "remote"
+          ? await this.#check(localSource)
+          : undefined;
+      return this.#remote ? remote : local;
     } finally {
       if (!this.#stopped && !this.#rollback) {
         await this.#prune().catch(() => {});
@@ -236,7 +266,7 @@ export class LiveBase {
     }
   }
 
-  async #check(source: SessionSnapshotSource): Promise<void> {
+  async #check(source: SessionSnapshotSource): Promise<string | undefined> {
     const { store, sessionId, provider, targetDir, readLocal } = this.#options;
     let code: SessionBaseFailureCode = "snapshot-record-failed";
     try {
@@ -301,7 +331,8 @@ export class LiveBase {
         }
         if (this.#stopped || store.hostCheckJob()) return;
       }
-      if (commit === this.#commit && source.source === this.#source) return;
+      if (commit === this.#commit && source.source === this.#source)
+        return commit;
       code = "snapshot-failed";
       try {
         await this.#materialize(commit, source.source === "remote");
@@ -351,6 +382,7 @@ export class LiveBase {
         this.#trees.get(previous)!.retiredAt = this.#clock();
         this.#latestRetired = previous;
       }
+      return commit;
     } catch (error) {
       if (
         this.#stopped ||

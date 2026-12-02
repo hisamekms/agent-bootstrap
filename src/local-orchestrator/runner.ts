@@ -40,6 +40,11 @@ import {
   type GoalContent,
   type TaskContent,
 } from "./model.ts";
+import {
+  FreshBaseUnavailableError,
+  LIVE_BASE_RETRY_MS,
+  type ReadCurrentMain,
+} from "./live-base.ts";
 import { rawReviewerAnswer, unfenceAnswer } from "./reviewer-answer.ts";
 import {
   assertNoSlashlessDirectories,
@@ -79,7 +84,8 @@ export interface RunnerDeps {
   readonly executorRequiresBase?: boolean;
   /** Model configured for the Reviewer in the harness. */
   readonly model: string;
-  readonly currentMain?: () => Promise<string>;
+  readonly currentMain?: ReadCurrentMain;
+  readonly clock?: () => number;
   readonly goalBranchHead?: (goalId: string) => Promise<string | null>;
   readonly scopeTree?: ScopeTreeReader;
   readonly instructionLayers: (
@@ -160,7 +166,8 @@ type Completion = {
 };
 
 class RunnerError extends Error {
-  readonly code: "queue-full" | "file-limits" | "invalid-context-path";
+  readonly code:
+    "queue-full" | "file-limits" | "invalid-context-path" | "base-unavailable";
 
   constructor(code: RunnerError["code"]) {
     super(code);
@@ -213,6 +220,8 @@ const goalContract = (toolchain: BunProfileName) => ({
     goals: [
       {
         ...commonContract,
+        "dependsOn?":
+          "1..8 distinct registered Goal refs (G17) or IDs in this target. This Goal's Tasks are planned and run only after every listed Goal is done (merged).",
         scope: {
           paths:
             '1..64 distinct repository-relative paths. Use a trailing "/" for directories to grant descendants. Other paths match exactly.',
@@ -402,6 +411,10 @@ export class ActorRunner {
   readonly #plannerTimeoutMs: number;
   readonly #approvalTimeoutMs: number;
   readonly #queue: Job[] = [];
+  readonly #baseRetries = new Map<
+    string,
+    { deadline: number; delay: number }
+  >();
   #draining: Promise<void> | undefined;
   #nextHostCheckRefresh = 0;
 
@@ -443,6 +456,7 @@ export class ActorRunner {
       throw new ContractError();
     const goal = goalId === undefined ? undefined : this.#activeGoal(goalId);
     const { store } = this.#deps;
+    if (mode !== "goal-design" && goal) store.assertGoalPlanningReady(goal.id);
     if (mode === "task-decomposition" && goal) {
       const id = store.unresolvedGoalDecompositionExecution(goal.id);
       if (id) return id;
@@ -497,7 +511,7 @@ export class ActorRunner {
         }
         for (;;) {
           if (this.#deps.store.hostCheckJob()) break;
-          this.#scheduleGoalDecompositions();
+          await this.#scheduleGoalDecompositions();
           const next = this.#queue[0];
           if (!(
             next?.kind === "planner" && next.input.sessionId === undefined
@@ -562,32 +576,96 @@ export class ActorRunner {
     return this.#draining;
   }
 
-  #scheduleGoalDecompositions() {
+  async #pinGoalPlanningBase(goalId: string): Promise<boolean> {
+    const { store, currentMain, clock = () => performance.now() } = this.#deps;
+    const retry = this.#baseRetries.get(goalId);
+    try {
+      const goal = store.getGoal(goalId);
+      if (!goal || goal.status !== "active") {
+        this.#baseRetries.delete(goalId);
+        return false;
+      }
+      if (!goal.content.dependsOn || goal.planningCommit || goal.baseCommit) {
+        this.#baseRetries.delete(goalId);
+        return true;
+      }
+      if (retry && clock() < retry.deadline) return false;
+      if (!currentMain)
+        throw new InstructionLayerError(
+          "instruction-layer-unreadable",
+          AGENTS_INSTRUCTION_PATH,
+        );
+      const commit = await currentMain({ fresh: true });
+      if (this.#deps.canScheduleTasks?.() === false) return false;
+      const pinned = store.recordGoalCommit(goalId, commit, "planning", {
+        activeOnly: true,
+      });
+      this.#baseRetries.delete(goalId);
+      return pinned;
+    } catch (error) {
+      let now = performance.now();
+      try {
+        now = clock();
+      } catch {
+        // Keep a retry deadline even if the supplied clock failed.
+      }
+      if (retry && now < retry.deadline) return false;
+      const delay = retry
+        ? Math.min(retry.delay * 2, LIVE_BASE_RETRY_MS)
+        : 15_000;
+      this.#baseRetries.set(goalId, { delay, deadline: now + delay });
+      try {
+        store.recordGoalPlanningPinDeferred(
+          goalId,
+          error instanceof OrchestratorStoreError ||
+            error instanceof InstructionLayerError
+            ? error.code
+            : error instanceof FreshBaseUnavailableError
+              ? "base-unavailable"
+              : "unexpected",
+        );
+      } catch {
+        // The diagnostic is best effort. Keep the retry deadline.
+      }
+      return false;
+    }
+  }
+
+  async #scheduleGoalDecompositions() {
     const { store, canScheduleTasks } = this.#deps;
-    const capacity = this.#maxQueued - this.#queue.length;
-    if (capacity <= 0 || canScheduleTasks?.() === false) return;
+    if (this.#queue.length >= this.#maxQueued || canScheduleTasks?.() === false)
+      return;
     const queued = new Set(this.#queue.map(({ id }) => id));
-    const jobs: Job[] = [];
     for (const {
       goalId,
       executionId,
     } of store.schedulableGoalDecompositions()) {
-      if (jobs.length >= capacity) break;
+      if (
+        canScheduleTasks?.() === false ||
+        this.#queue.length >= this.#maxQueued
+      )
+        break;
       if (executionId && queued.has(executionId)) continue;
+      if (!(await this.#pinGoalPlanningBase(goalId))) continue;
+      if (
+        canScheduleTasks?.() === false ||
+        this.#queue.length >= this.#maxQueued
+      )
+        break;
       const id = store.enqueueGoalDecomposition(goalId);
-      if (id)
-        jobs.push({
-          id,
-          kind: "planner",
-          input: { mode: "task-decomposition", goalId },
-        });
+      if (id) {
+        const firstTask = this.#queue.findIndex(({ kind }) => kind === "task");
+        this.#queue.splice(
+          firstTask === -1 ? this.#queue.length : firstTask,
+          0,
+          {
+            id,
+            kind: "planner",
+            input: { mode: "task-decomposition", goalId },
+          },
+        );
+      }
     }
-    const firstTask = this.#queue.findIndex(({ kind }) => kind === "task");
-    this.#queue.splice(
-      firstTask === -1 ? this.#queue.length : firstTask,
-      0,
-      ...jobs,
-    );
   }
 
   async #scheduleRegistrationApprovals() {
@@ -610,6 +688,7 @@ export class ActorRunner {
             "invalid-transition",
             "goal-inactive",
             "task-constraints",
+            "goal-waiting",
             "toolchain-profile",
             "goal-pr-open",
             "integration-uncertain",
@@ -662,11 +741,24 @@ export class ActorRunner {
     const queued = this.#queue
       .filter(({ kind }) => kind === "task")
       .map(({ id }) => id);
+    const now = this.#deps.clock?.() ?? performance.now();
+    const waitingForBase = new Set<string>();
+    for (const [goalId, retry] of this.#baseRetries) {
+      if (retry.deadline > now) waitingForBase.add(goalId);
+    }
     for (const task of store.readyTasks(
       this.#maxQueued - this.#queue.length,
       queued,
-    ))
+      waitingForBase,
+    )) {
+      if (!(await this.#pinGoalPlanningBase(task.goalId))) continue;
+      if (
+        canScheduleTasks?.() === false ||
+        this.#queue.length >= this.#maxQueued
+      )
+        break;
       this.#queue.push({ kind: "task", id: task.id });
+    }
   }
 
   #checkQueue() {
@@ -836,11 +928,18 @@ export class ActorRunner {
     }
   }
 
-  async #currentInstructionMain(fallback?: () => string | null) {
+  async #currentInstructionMain(
+    fallback?: () => string | null,
+    options?: Parameters<ReadCurrentMain>[0],
+  ) {
     let main: string | undefined;
     try {
-      main = await this.#deps.currentMain?.();
-    } catch {
+      const readMain = this.#deps.currentMain;
+      main = await (options ? readMain?.(options) : readMain?.());
+      if (options?.fresh && !main) throw new Error("Base unavailable");
+    } catch (error) {
+      if (options?.fresh && error instanceof FreshBaseUnavailableError)
+        throw new RunnerError("base-unavailable");
       const snapshot = fallback?.();
       if (snapshot) return snapshot;
       throw new InstructionLayerError(
@@ -888,6 +987,13 @@ export class ActorRunner {
     const brief =
       sessionId === undefined ? decompositionBrief(goal!.content) : input.brief;
     const tasks = goal ? store.listTasks(goal.id) : [];
+    let prompt =
+      mode === "task-decomposition" && !this.#deps.executorRequiresBase
+        ? PLAN_TASK_PROMPT
+        : PLANNER_PROMPT;
+    if (mode === "task-decomposition" && tasks.length)
+      prompt +=
+        " The Tasks listed in request.json are already registered. Do not duplicate them.";
     const maxTasks = goal?.content.scope.maxTasks ?? 0;
     const planningGoal = mode === "goal-design" ? undefined : goal;
     const existingHead =
@@ -912,13 +1018,15 @@ export class ActorRunner {
       existingHead ??
       (planningGoal?.planningCommit ? null : recordedBase);
     const layerBase = recordedBase ?? existingHead;
+    const deferredPlanning = planningGoal?.content.dependsOn !== undefined;
     const commit =
       base ??
       planningGoal?.planningCommit ??
       (await this.#currentInstructionMain(
-        sessionId === undefined
+        sessionId === undefined || deferredPlanning
           ? undefined
           : () => store.sessionSnapshotCommit(sessionId),
+        deferredPlanning ? { fresh: true } : undefined,
       ));
     const source =
       layerBase != null
@@ -992,9 +1100,7 @@ export class ActorRunner {
           ),
         ]),
         undefined,
-        mode === "task-decomposition" && !this.#deps.executorRequiresBase
-          ? PLAN_TASK_PROMPT
-          : PLANNER_PROMPT,
+        prompt,
       );
       await (this.#deps.scan ?? builtInCredentialScanner)(layers.bytes);
       store.recordExecutionInstructionLayers(
@@ -1085,12 +1191,14 @@ export class ActorRunner {
       if (store.getExecution(id)?.status !== "running")
         return { status: "failed", result: { code: "invalid-transition" } };
       const pinnedCommit = base == null ? commit : (layerBase ?? commit);
-      if (planningGoal && pinnedCommit !== null)
+      if (planningGoal && pinnedCommit !== null) {
         store.recordGoalCommit(
           planningGoal.id,
           pinnedCommit,
           base == null ? "planning" : "base",
         );
+        this.#baseRetries.delete(planningGoal.id);
+      }
       await this.#deps.scan?.(JSON.stringify(drafts));
       const proposals = this.#submit(
         id,
@@ -1177,6 +1285,11 @@ export class ActorRunner {
           proposal.kind === "goal" || proposal.kind === "task"
             ? reviewContent(proposal.content)
             : proposal.content,
+        // Readable refs for the digest-bound dependency ids in content.
+        ...(proposal.kind === "goal" &&
+          proposal.content.dependsOn && {
+            dependencies: store.goalProposalDependencies(proposal.content),
+          }),
         digest: proposal.digest,
         gate: proposal.gate,
         effectivePolicy: { policy: proposal.policy, source: proposal.source },

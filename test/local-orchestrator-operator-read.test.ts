@@ -10,6 +10,10 @@ import {
 } from "../src/integration-journal.ts";
 import { createCredentialScanner } from "../src/local-orchestrator/credential-scan.ts";
 import {
+  conciergeInbox,
+  projectInbox,
+} from "../src/local-orchestrator/inbox.ts";
+import {
   readOperatorGoal,
   readOperatorGoalList,
   screenOperatorReadReply,
@@ -19,7 +23,9 @@ import {
   type GoalContent,
 } from "../src/local-orchestrator/model.ts";
 import {
+  countYourTurn,
   failureLabel,
+  goalListGroup,
   verificationInfrastructureReason,
   workerNoChangesReason,
 } from "../src/local-orchestrator/operator-attention.ts";
@@ -49,6 +55,8 @@ import { isProposal } from "../src/operator-ui/web/protocol.ts";
 const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
   Database: new (filename: string) => {
     exec(sql: string): unknown;
+    query(sql: string): { run(...params: string[]): unknown };
+    [Symbol.dispose](): void;
     close(): void;
   };
 };
@@ -219,6 +227,184 @@ function setup(
   };
   return { approve, goalId, task };
 }
+
+test("Goal waiting stays idle with a legacy pending Task and a cancelled dependency counts once", async () => {
+  using fixture = orchestratorFixture("lo-goal-dependency-read-");
+  const { store, root } = fixture;
+  const origin = { kind: "operator" } as const;
+  const register = (content: typeof goal & { dependsOn?: string[] }) => {
+    const { id, digest } = store.proposeGoal(content, origin);
+    const { goalId } = store.decide(id, {
+      digest,
+      decision: "approve",
+      answerer: { kind: "human" },
+    });
+    return store.getGoal(goalId!)!;
+  };
+  const first = register(goal);
+  const second = register({ ...goal, dependsOn: [first.ref] });
+  using db = new Database(fixture.filename);
+  db.query("UPDATE goals SET status = 'done' WHERE id = ?").run(first.id);
+  const task = store.proposeTask(
+    {
+      title: "Waiting Task",
+      goalId: second.id,
+      description: "",
+      acceptance: ["Pass"],
+      actor: "Executor",
+      profile: "base",
+      paths: ["src/a.ts"],
+      budgets: goal.scope.budgets,
+      dependsOn: [],
+    },
+    { kind: "actor", actor: "Concierge" },
+  );
+  db.query("UPDATE goals SET status = 'active' WHERE id = ?").run(first.id);
+  assert.equal(task.status, "pending");
+  const source = { store, target: root };
+  const summary = () =>
+    operatorGoalList(store).find(({ id }) => id === second.id)!;
+  assert.deepEqual(summary().turn, {
+    owner: "idle",
+    reason: { kind: "waiting-for-goals", goalRefs: [first.ref] },
+  });
+  assert.equal(goalListGroup(summary()), "stopped");
+  assert.ok(
+    projectInbox(source).some(({ subject }) => subject.proposalId === task.id),
+  );
+  assert.equal(countYourTurn([summary()], projectInbox(source), []), 1);
+
+  await store.discardGoal(first.id, null, async () => {});
+  const cancelled = operatorGoal(store, second.id)!;
+  assert.deepEqual(cancelled.turn, {
+    owner: "human",
+    reason: { kind: "dependency-cancelled", goalRefs: [first.ref] },
+  });
+  assert.deepEqual(cancelled.dependencies, [
+    {
+      id: first.id,
+      ref: first.ref,
+      title: goal.title,
+      status: "cancelled",
+      released: false,
+    },
+  ]);
+  assert.deepEqual(cancelled.nextAction, {
+    kind: "dependency-cancelled",
+    dependencies: [{ id: first.id, ref: first.ref }],
+    discard: true,
+  });
+  const detail = await readOperatorGoal(store, root, second.id);
+  assert.equal(detail?.discardWithoutPr, true);
+  assert.deepEqual(detail?.discardBinding, { withoutPr: true });
+  const alert = (item: { kind: string }) =>
+    item.kind === "goal-dependency-cancelled";
+  const item = projectInbox(source).find(alert)!;
+  assert.partialDeepStrictEqual(item, {
+    title: `${second.ref} の依存先 ${first.ref} が取り消されました`,
+    subject: { goalId: second.id, goalRef: second.ref },
+    weight: "action",
+    state: "open",
+  });
+  assert.equal(conciergeInbox(source).find(alert)?.id, item.id);
+  assert.equal(countYourTurn([summary()], projectInbox(source), []), 1);
+
+  store.releaseGoalDependency(second.id, first.id);
+  assert.equal(summary().turn.reason.kind, "approvals");
+  assert.equal(conciergeInbox(source).find(alert), undefined);
+  assert.partialDeepStrictEqual(
+    projectInbox(source, { includeResolved: true }).find(alert),
+    { id: item.id, state: "resolved" },
+  );
+});
+
+test("Goal registration details resolve, escape, and strictly screen dependencies", async () => {
+  using fixture = orchestratorFixture("lo-goal-dependency-read-");
+  const { store, root } = fixture;
+  const origin = { kind: "operator" } as const;
+  const title = "Dependency\u202e";
+  const first = store.proposeGoal({ ...goal, title }, origin);
+  const { goalId } = store.decide(first.id, {
+    digest: first.digest,
+    decision: "approve",
+    answerer: { kind: "human" },
+  });
+  const pending = store.proposeGoal({ ...goal, dependsOn: ["G1"] }, origin);
+  const detail = await operatorProposal(store, root, pending.id);
+  assert.ok(isProposal(detail));
+  assert.partialDeepStrictEqual(detail, {
+    digest: pending.digest,
+    dependsOn: [
+      { id: goalId, ref: "G1", title: "Dependency\\u202e", status: "active" },
+    ],
+  });
+  await assert.rejects(
+    operatorProposal(store, root, pending.id, async (...parts) => {
+      if (parts.includes(title)) throw new Error();
+    }),
+    { code: "credential-leak" },
+  );
+});
+
+test("registration details screen live overlap text without blocking the proposal", async () => {
+  using fixture = orchestratorFixture("lo-goal-overlap-read-");
+  const { store, root } = fixture;
+  const origin = { kind: "operator" } as const;
+  const privateTitle = "private-overlap-title";
+  const first = store.proposeGoal({ ...goal, title: privateTitle }, origin);
+  const { goalId } = store.decide(first.id, {
+    digest: first.digest,
+    decision: "approve",
+    answerer: { kind: "human" },
+  });
+  const other = store.getGoal(goalId!)!;
+  const pending = store.proposeGoal(goal, origin);
+  const detail = () => operatorProposal(store, root, pending.id);
+  assert.partialDeepStrictEqual(await detail(), {
+    overlaps: [
+      { goalRef: other.ref, goalTitle: privateTitle, paths: ["src/"] },
+    ],
+  });
+  assert.partialDeepStrictEqual(
+    conciergeInbox({ store, target: root }).find(
+      ({ subject }) => subject.proposalId === pending.id,
+    ),
+    { overlaps: [{ goalRef: other.ref, paths: ["src/"] }] },
+  );
+  const screened = await operatorProposal(
+    store,
+    root,
+    pending.id,
+    async (...parts) => {
+      if (parts.some((part) => String(part).includes(privateTitle)))
+        throw new Error();
+    },
+  );
+  assert.ok(isProposal(screened));
+  assert.equal(Object.hasOwn(screened!, "overlaps"), false);
+  const bounded = await operatorProposal(
+    store,
+    root,
+    pending.id,
+    undefined,
+    Buffer.byteLength(JSON.stringify(screened)),
+  );
+  assert.deepEqual(bounded, screened);
+
+  const longPath = `src/${"界".repeat(2000)}`;
+  const verbose = store.proposeGoal(
+    { ...goal, scope: { ...goal.scope, paths: [longPath] } },
+    origin,
+  );
+  assert.partialDeepStrictEqual(
+    conciergeInbox({ store, target: root }).find(
+      ({ subject }) => subject.proposalId === verbose.id,
+    ),
+    { overlaps: [{ goalRef: other.ref, paths: ["src/"], omitted: 1 }] },
+  );
+  await store.discardGoal(other.id, null, async () => {});
+  assert.equal(Object.hasOwn((await detail())!, "overlaps"), false);
+});
 
 test("Workplace reads scope Reviewer findings to the current failed attempt", async (t) => {
   using state = orchestratorFixture("lo-review-findings-");

@@ -4,10 +4,11 @@ The Concierge launcher runs a single host-side actor queue. The host checks
 for registered Executor Tasks when a Task registers, after a queued job
 finishes, and on drain. While the Concierge session is active it also
 checks the database once per second for operator decisions from another
-process. A Task is eligible when its Goal is active and every dependency
-has succeeded. Planner jobs, Executor and Reviewer runs, optional
-verification, and agent approvals share one actor slot alongside the
-Concierge. Researcher Tasks are reserved for a later stage.
+process. A Task is eligible when its Goal is active, every Goal dependency
+is done or released, and every Task dependency has succeeded. Planner
+jobs, Executor and Reviewer runs, optional verification, and agent
+approvals share one actor slot alongside the Concierge. Researcher Tasks
+are reserved for a later stage.
 
 Goals are designed and executed against the target's base: local `main`,
 or the publish base on the remote when publish is enabled. The host
@@ -17,6 +18,22 @@ the session row and a `session.snapshot` event.
 Planner context for new Goals comes from the commit the Concierge sees. When planning
 Tasks for an existing Goal, the Planner uses that Goal's pinned commit
 even if the base has since advanced.
+
+A Goal with declared dependencies defers its planning pin until the wait
+ends. The host checks and pins the live base before queueing automatic
+decomposition or claiming a Task. It uses the remote base branch when
+publishing is enabled and local `main` otherwise. If the live base is
+temporarily unavailable, or another error stops the pin, the host retries
+that Goal with backoff and records a `goal.planning-pin-deferred` event
+with the failure code once per backoff step. Decomposition and Tasks
+remain pending without a failed attempt. If another writer pinned the Goal
+first, the host uses that pin. A failed audit write still quarantines the
+store writer, as for every audited write. Without publishing, a
+dependency never reaches done, so releasing it (**依存を外す**) is the only
+way to proceed.
+
+The overlap warning on Goal and Task proposals is best-effort. It checks
+at most 64 paths per other Goal and lists at most 16 Goals.
 
 On the first eligible Task, the host imports the pinned commit into
 `.local/local-orchestrator/repository.git`, records it as the Goal's

@@ -56,6 +56,7 @@ export interface GoalContent {
   readonly acceptance: readonly string[];
   readonly scope: GoalScope;
   readonly policies?: PolicySet;
+  readonly dependsOn?: readonly string[];
 }
 // Keep the quoted package list within the guest command argument limit.
 export const maxNamedUpdatePackages = 256;
@@ -474,7 +475,7 @@ export function validateGoalContent(
   value: unknown,
   defaultToolchain?: BunProfileName,
 ): GoalContent {
-  const input = fields(value, [...sharedKeys, "scope"]);
+  const input = fields(value, [...sharedKeys, "scope", "dependsOn"]);
   const scope = fields(input.scope, [
     "paths",
     "profiles",
@@ -484,6 +485,15 @@ export function validateGoalContent(
   ]);
   return freeze({
     ...shared(input),
+    ...(Object.hasOwn(input, "dependsOn") && {
+      dependsOn: unique(input.dependsOn, 1, 8, (item) => {
+        const id = identifier(item);
+        if (/^g[0-9]+$/i.test(id)) return id.toUpperCase();
+        if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id))
+          throw new ContractError();
+        return id;
+      }),
+    }),
     scope: {
       paths: unique(scope.paths, 1, 64, scopePath),
       profiles:

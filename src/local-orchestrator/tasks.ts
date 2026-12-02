@@ -110,6 +110,10 @@ import {
   type VerificationSelection,
 } from "./model.ts";
 import {
+  FreshBaseUnavailableError,
+  type ReadCurrentMain,
+} from "./live-base.ts";
+import {
   checkVerificationSelection,
   sameVerificationSelection,
   VerificationDiffUnavailableError,
@@ -641,6 +645,7 @@ export function createTaskExecutor(options: {
   directory: string;
   store: OrchestratorStore;
   snapshotCommit?: string;
+  currentMain?: ReadCurrentMain;
   host: TaskHost;
   worker: (profile: ProfileName) => RoleHarness;
   reviewer: RoleHarness;
@@ -1013,8 +1018,11 @@ export function createTaskExecutor(options: {
         const base =
           goal.baseCommit ??
           goal.planningCommit ??
-          options.snapshotCommit ??
-          (await localMainCommit(repoRoot));
+          (goal.content.dependsOn
+            ? await (options.currentMain
+                ? options.currentMain({ fresh: true })
+                : localMainCommit(repoRoot))
+            : (options.snapshotCommit ?? (await localMainCommit(repoRoot))));
         await importGoalBase(repoRoot, repository, base, source);
         if (!(await git.hasInstructionCommit(base)))
           throw new InstructionLayerError(
@@ -1757,6 +1765,8 @@ export async function runTask(
         throw error;
       });
       code = worker.failure ?? error.code;
+    } else if (error instanceof FreshBaseUnavailableError) {
+      code = "base-unavailable";
     } else {
       code =
         error instanceof ClaudeRunError || error instanceof EnvironmentError

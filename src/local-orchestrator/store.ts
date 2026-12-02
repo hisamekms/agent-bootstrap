@@ -178,6 +178,11 @@ import {
   type PolicySet,
   type TaskContent,
 } from "./model.ts";
+import {
+  goalDependencyCycle,
+  pathsOverlap,
+  reachableGoals,
+} from "./goal-overlap.ts";
 
 import {
   compareTokenBudget,
@@ -211,6 +216,7 @@ interface Connection {
   query<T>(sql: string): {
     get(...values: Binding[]): T | null;
     all(...values: Binding[]): T[];
+    iterate(...values: Binding[]): IterableIterator<T>;
     run(...values: Binding[]): { changes: number };
   };
   transaction<T>(work: () => T): { immediate(): T; deferred(): T };
@@ -259,6 +265,8 @@ export type StoreErrorCode =
   | "human-review-required"
   | "human-review-diff-unavailable"
   | "goal-inactive"
+  | "goal-dependency-invalid"
+  | "goal-waiting"
   | "goal-head-unavailable"
   | "goal-busy"
   | "goal-discard-record-failed"
@@ -485,7 +493,7 @@ export function validateRetryNote(value: unknown): string | undefined {
 }
 
 const applicationId = 0x4c4f5231;
-const schemaVersion = 20;
+const schemaVersion = 21;
 const environmentBuildAuthorization = "environment.build-authorized";
 const eventDataLimit = 4096;
 const memorySearchEventLimit = 8192;
@@ -860,6 +868,40 @@ const publishAuditSchema = `
     WHEN EXISTS (SELECT 1 FROM goal_publish_audit WHERE event_id = NEW.event_id)
     BEGIN SELECT RAISE(ABORT, 'append-only'); END;
 `;
+const goalDependencyReleaseSchema = `
+  CREATE TABLE IF NOT EXISTS goal_dependency_releases (
+    goal_id TEXT NOT NULL REFERENCES goals(id),
+    dependency_goal_id TEXT NOT NULL REFERENCES goals(id),
+    at TEXT NOT NULL,
+    PRIMARY KEY (goal_id, dependency_goal_id)
+  ) STRICT;
+  CREATE TRIGGER IF NOT EXISTS goal_dependency_releases_no_update
+    BEFORE UPDATE ON goal_dependency_releases
+    BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+  CREATE TRIGGER IF NOT EXISTS goal_dependency_releases_no_delete
+    BEFORE DELETE ON goal_dependency_releases
+    BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+  CREATE TRIGGER IF NOT EXISTS goal_dependency_releases_no_replace
+    BEFORE INSERT ON goal_dependency_releases
+    WHEN EXISTS (SELECT 1 FROM goal_dependency_releases
+      WHERE (goal_id = NEW.goal_id AND dependency_goal_id = NEW.dependency_goal_id)
+        OR rowid = NEW.rowid)
+    BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+`;
+const goalDependencyJoins = `
+  JOIN json_each(g.content_json, '$.dependsOn') AS declared
+  JOIN goals AS dependency ON dependency.id = declared.value
+  LEFT JOIN goal_dependency_releases AS release
+    ON release.goal_id = g.id AND release.dependency_goal_id = dependency.id
+`;
+const unsatisfiedGoalDependency = `
+  dependency.status <> 'done' AND release.goal_id IS NULL
+`;
+const proposalGoalId = "json_extract(proposals.content_json, '$.goalId')";
+const waitingGoal = (id: "?" | "d.goal_id" | typeof proposalGoalId) => `EXISTS (
+  SELECT 1 FROM goals AS g ${goalDependencyJoins}
+  WHERE g.id = ${id} AND g.status = 'active' AND ${unsatisfiedGoalDependency}
+)`;
 const schema = `
   ${inboxSeenSchema}
   CREATE TABLE project_policy (
@@ -997,6 +1039,23 @@ type GoalRow = RegisteredRow & {
   planningCommit: string | null;
   baseCommit: string | null;
 };
+export type GoalDependency = Readonly<{
+  id: string;
+  ref: string;
+  title: string;
+  status: GoalRow["status"];
+  released: boolean;
+}>;
+export type ScopeOverlap = Readonly<{
+  goalId: string;
+  goalRef: string;
+  goalTitle: string;
+  paths: readonly string[];
+  omitted: number;
+}>;
+type ScopeProposal =
+  | { id: string; kind: "goal"; content: GoalContent }
+  | { id: string; kind: "task"; content: TaskContent };
 type TaskRow = RegisteredRow & {
   goalId: string;
   status:
@@ -1402,6 +1461,7 @@ export class OrchestratorStore {
               version !== 17 &&
               version !== 18 &&
               version !== 19 &&
+              version !== 20 &&
               version !== schemaVersion
             ) {
               throw new Error();
@@ -1559,10 +1619,10 @@ export class OrchestratorStore {
           if (version < 17) connection.exec(hostCheckCarryOversSchema);
           if (version < 18) connection.exec(projectInstructionsSchema);
           if (version < 19) connection.exec(memorySchema);
-          if (version < 20) {
-            connection.exec(memoryReviewSchema);
+          if (version < 20) connection.exec(memoryReviewSchema);
+          if (version < 21) connection.exec(goalDependencyReleaseSchema);
+          if (version < schemaVersion)
             connection.exec(`PRAGMA user_version=${schemaVersion}`);
-          }
         })
         .immediate();
       connection.exec("PRAGMA foreign_keys=ON");
@@ -2835,11 +2895,12 @@ export class OrchestratorStore {
     origin: Origin,
     snapshotCommit?: string | null,
   ): GoalReceipt {
-    const goal = validateGoalContent(content, this.toolchainProfile);
-    for (const profile of goal.scope.profiles)
+    const parsed = validateGoalContent(content, this.toolchainProfile);
+    for (const profile of parsed.scope.profiles)
       this.assertToolchainProfile(profile);
     const source = parseOrigin(origin);
     return this.#write((at) => {
+      const goal = this.#resolveGoalDependencies(parsed);
       const policy = this.#goalPolicy(goal, source);
       const row = this.#newProposal("goal", goal, source, "pending", at);
       const commit =
@@ -2879,6 +2940,127 @@ export class OrchestratorStore {
         )
         .get(key)?.id ?? key
     );
+  }
+
+  #resolveGoalDependencies(goal: GoalContent): GoalContent {
+    if (!goal.dependsOn) return goal;
+    const dependsOn = goal.dependsOn.map((key) => {
+      const dependency = this.#goal(key);
+      if (!dependency || dependency.status === "cancelled")
+        throw new OrchestratorStoreError("goal-dependency-invalid");
+      return dependency.id;
+    });
+    const graph = this.#goalDependencyGraph(false);
+    // Registered Goals cannot point at a proposal that has yet to be approved.
+    const candidate = randomUUID();
+    graph.set(candidate, dependsOn);
+    if (
+      new Set(dependsOn).size !== dependsOn.length ||
+      goalDependencyCycle(graph, candidate)
+    )
+      throw new OrchestratorStoreError("goal-dependency-invalid");
+    return { ...goal, dependsOn };
+  }
+
+  #goalDependencyGraph(unreleasedOnly: boolean): Map<string, string[]> {
+    const graph = new Map<string, string[]>();
+    for (const { goalId, dependencyId } of this.#db
+      .query<{ goalId: string; dependencyId: string }>(
+        `SELECT g.id AS goalId, dependency.id AS dependencyId
+           FROM goals AS g ${goalDependencyJoins}
+           WHERE NOT ? OR release.goal_id IS NULL`,
+      )
+      .all(Number(unreleasedOnly))) {
+      const edges = graph.get(goalId) ?? [];
+      edges.push(dependencyId);
+      graph.set(goalId, edges);
+    }
+    return graph;
+  }
+
+  #goalWaiting(id: string): boolean {
+    return (
+      this.#db.query(`SELECT 1 WHERE ${waitingGoal("?")}`).get(id) !== null
+    );
+  }
+
+  assertGoalPlanningReady(goalKey: string): void {
+    this.#read(() => {
+      if (this.#goalWaiting(this.#goalId(identifier(goalKey))))
+        throw new OrchestratorStoreError("goal-waiting");
+    });
+  }
+
+  goalDependenciesByGoal(goalIds?: readonly string[]) {
+    return this.#read(() => {
+      const result = new Map<string, GoalDependency[]>();
+      const ids = goalIds?.map((id) => this.#goalId(identifier(id)));
+      for (const { goalId, released, ...dependency } of this.#db
+        .query<
+          Omit<GoalDependency, "released"> & { goalId: string; released: 0 | 1 }
+        >(
+          `SELECT g.id AS goalId, dependency.id, dependency.ref, dependency.status,
+             json_extract(dependency.content_json, '$.title') AS title,
+             release.goal_id IS NOT NULL AS released
+           FROM goals AS g ${goalDependencyJoins}
+           WHERE ?1 IS NULL OR g.id IN (SELECT value FROM json_each(?1))
+           ORDER BY g.rowid, declared.key`,
+        )
+        .all(ids === undefined ? null : JSON.stringify(ids))) {
+        const entries = result.get(goalId) ?? [];
+        entries.push({ ...dependency, released: released === 1 });
+        result.set(goalId, entries);
+      }
+      return result;
+    });
+  }
+
+  goalDependencies(goalKey: string): readonly GoalDependency[] {
+    return this.#read(() => {
+      const id = this.#goalId(identifier(goalKey));
+      return this.goalDependenciesByGoal([id]).get(id) ?? [];
+    });
+  }
+
+  goalProposalDependencies(
+    content: GoalContent,
+  ): readonly Omit<GoalDependency, "released">[] {
+    if (!content.dependsOn) return [];
+    return this.#read(() =>
+      this.#db
+        .query<Omit<GoalDependency, "released">>(
+          `SELECT g.id, g.ref, json_extract(g.content_json, '$.title') AS title, g.status
+           FROM json_each(?) AS declared JOIN goals AS g ON g.id = declared.value
+           ORDER BY declared.key`,
+        )
+        .all(JSON.stringify(content.dependsOn)),
+    );
+  }
+
+  releaseGoalDependency(goalKey: string, dependencyKey: string): void {
+    const key = identifier(goalKey);
+    const dependency = identifier(dependencyKey);
+    this.#write((at) => {
+      const goal = this.#goal(key);
+      const dependencyId = this.#goalId(dependency);
+      const entry =
+        goal?.status === "active" &&
+        this.goalDependencies(goal.id).find(({ id }) => id === dependencyId);
+      if (!goal || !entry || entry.released || entry.status === "done")
+        throw new OrchestratorStoreError("invalid-transition");
+      this.#run(
+        "INSERT INTO goal_dependency_releases VALUES (?, ?, ?)",
+        goal.id,
+        entry.id,
+        at,
+      );
+      this.#event(at, "goal.dependency-released", "goal", goal.id, {
+        dependencyGoalId: entry.id,
+        dependencyRef: entry.ref,
+        dependencyStatus: entry.status,
+        origin: "operator-ui",
+      });
+    });
   }
 
   #taskId(key: string): string {
@@ -2954,6 +3136,7 @@ export class OrchestratorStore {
   }
 
   #taskApprovalError(task: TaskContent, goal: ReturnType<typeof goalRecord>) {
+    if (this.#goalWaiting(goal.id)) return "goal-waiting";
     const publishing = this.goalPublishRecord(goal.id);
     if (
       publishing?.closeDiscard ||
@@ -3000,7 +3183,6 @@ export class OrchestratorStore {
     const input = validateTaskContent(content);
     if (input.supersedes !== undefined)
       throw new OrchestratorStoreError("task-constraints");
-    this.assertToolchainProfile(input.profile);
     const source = parseOrigin(origin);
     return this.#write((at) => {
       const {
@@ -3008,6 +3190,9 @@ export class OrchestratorStore {
         baseCommit,
         planningCommit,
       } = required(this.#goal(input.goalId));
+      if (this.#goalWaiting(goalId))
+        throw new OrchestratorStoreError("goal-waiting");
+      this.assertToolchainProfile(input.profile);
       if (
         expectedPlanningCommit !== undefined &&
         (baseCommit ?? planningCommit) !== expectedPlanningCommit
@@ -3097,12 +3282,16 @@ export class OrchestratorStore {
   ): Promise<DecisionReceipt> {
     let localMain: string | undefined;
     if (this.#readLocalMain && answer.decision === "approve") {
-      const row = this.#read(() => this.#proposal(identifier(proposalId)));
-      if (
-        row?.kind === "goal" &&
-        row.status === "pending" &&
-        row.digest === answer.digest
-      ) {
+      const proposal = this.#read(() => {
+        const row = this.#proposal(identifier(proposalId));
+        if (
+          row?.kind === "goal" &&
+          row.status === "pending" &&
+          row.digest === answer.digest
+        )
+          return proposalRecord(row);
+      });
+      if (proposal?.kind === "goal" && !proposal.content.dependsOn) {
         try {
           localMain = gitCommit(await this.#readLocalMain());
         } catch {
@@ -3378,6 +3567,13 @@ export class OrchestratorStore {
       }
 
       if (decision === "approve") {
+        if (proposal.kind === "goal") {
+          for (const id of proposal.content.dependsOn ?? []) {
+            const dependency = this.#goal(id);
+            if (!dependency || dependency.status === "cancelled")
+              throw new OrchestratorStoreError("goal-dependency-invalid");
+          }
+        }
         const mismatch = this.#proposalToolchainMismatch(proposal);
         if (mismatch) this.assertToolchainProfile(mismatch);
         if (task) {
@@ -3391,6 +3587,8 @@ export class OrchestratorStore {
           if (error) throw new OrchestratorStoreError(error);
         }
       }
+      const dependsOn =
+        proposal.kind === "goal" ? proposal.content.dependsOn : undefined;
       const conciergeCommit =
         decision === "approve" && proposal.kind === "goal"
           ? this.#goalProposalSnapshotCommit(id)
@@ -3398,6 +3596,7 @@ export class OrchestratorStore {
       if (
         decision === "approve" &&
         proposal.kind === "goal" &&
+        !dependsOn &&
         this.#readLocalMain !== null &&
         conciergeCommit === null &&
         localMain === undefined
@@ -3549,12 +3748,13 @@ export class OrchestratorStore {
           ref: required(this.#task(taskId)).ref,
         });
       }
-      const planningCommit =
-        conciergeCommit ??
-        localMain ??
-        (origin.kind === "actor" && origin.sessionId
-          ? this.#sessionSnapshotCommit(origin.sessionId)
-          : null);
+      const planningCommit = dependsOn
+        ? null
+        : (conciergeCommit ??
+          localMain ??
+          (origin.kind === "actor" && origin.sessionId
+            ? this.#sessionSnapshotCommit(origin.sessionId)
+            : null));
       const goalId = randomUUID();
       this.#run(
         `INSERT INTO goals (id, proposal_id, content_json, digest, status, created_at, planning_commit, ref)
@@ -3577,6 +3777,7 @@ export class OrchestratorStore {
           proposalId: id,
           autoMerge: this.#publishConfig.autoMerge,
           planningCommit,
+          ...(dependsOn && { dependsOn, planningDeferred: true }),
           ...(conciergeCommit && { conciergeCommit }),
           ...(localMain && { baseAtApproval: localMain }),
         },
@@ -3600,11 +3801,20 @@ export class OrchestratorStore {
     });
   }
 
-  #ready(task: ReturnType<typeof taskRecord>): boolean {
+  #ready(
+    task: ReturnType<typeof taskRecord>,
+    waitingGoals?: ReadonlySet<string>,
+    waitingForBase?: ReadonlySet<string>,
+  ): boolean {
+    const goal = this.#goal(task.goalId);
     return (
       task.status === "registered" &&
       task.content.actor === "Executor" &&
-      this.#goal(task.goalId)?.status === "active" &&
+      goal?.status === "active" &&
+      (goal.planningCommit !== null ||
+        goal.baseCommit !== null ||
+        !waitingForBase?.has(task.goalId)) &&
+      !(waitingGoals?.has(task.goalId) ?? this.#goalWaiting(task.goalId)) &&
       !this.goalPublishRecord(task.goalId)?.closeDiscard &&
       !this.#goalIntegrationInProgress(task.goalId) &&
       task.content.dependsOn.every(
@@ -3613,10 +3823,23 @@ export class OrchestratorStore {
     );
   }
 
-  readyTasks(limit: number, excluding: readonly string[]) {
+  readyTasks(
+    limit: number,
+    excluding: readonly string[],
+    waitingForBase?: ReadonlySet<string>,
+  ) {
     return this.#read(() => {
       const ready: ReturnType<typeof taskRecord>[] = [];
       if (!limit || this.#hostCheckJob()) return ready;
+      const waitingGoals = new Set(
+        this.#db
+          .query<{ id: string }>(
+            `SELECT DISTINCT g.id FROM goals AS g ${goalDependencyJoins}
+             WHERE g.status = 'active' AND ${unsatisfiedGoalDependency}`,
+          )
+          .all()
+          .map(({ id }) => id),
+      );
       for (const row of this.#db
         .query<TaskRow>(
           `SELECT ${taskColumns} FROM tasks WHERE status = 'registered' ORDER BY rowid`,
@@ -3624,7 +3847,7 @@ export class OrchestratorStore {
         .all()) {
         if (excluding.includes(row.id)) continue;
         const task = taskRecord(row);
-        if (this.#ready(task)) ready.push(task);
+        if (this.#ready(task, waitingGoals, waitingForBase)) ready.push(task);
         if (ready.length === limit) break;
       }
       return ready;
@@ -5590,6 +5813,7 @@ export class OrchestratorStore {
                 `SELECT rowid, * FROM events
                 WHERE kind IN ('task.integrated', 'task.superseded', 'task.withdrawn',
                   'goal.registered', 'goal.status', 'goal.auto-merge-set',
+                  'goal.dependency-released',
                   'goal.base-pinned', 'goal.base-updated', 'proposal.created', 'human-review.paths')
                   OR kind LIKE 'publish.%'
                   OR (subject_kind = 'task' AND subject_id = ?1
@@ -7412,6 +7636,7 @@ ${result.tail}`,
          FROM proposals
          WHERE rowid > ? AND status = 'pending' AND kind IN ('goal', 'task')
            AND NOT ${registrationApprovalRetryBlocked}
+           AND (kind <> 'task' OR NOT ${waitingGoal(proposalGoalId)})
          ORDER BY rowid LIMIT ?`,
         )
         .all(cursor, limit);
@@ -7650,7 +7875,15 @@ ${result.tail}`,
     approvalProposalId: string | null = null,
     id: string = randomUUID(),
   ) {
-    if (goalId !== null) this.#assertGoalNotClosing(goalId);
+    if (goalId !== null) {
+      if (
+        actor === "Planner" &&
+        mode !== "goal-design" &&
+        this.#goalWaiting(goalId)
+      )
+        throw new OrchestratorStoreError("goal-waiting");
+      this.#assertGoalNotClosing(goalId);
+    }
     this.#run(
       "INSERT INTO executions VALUES (?, ?, ?, ?, ?, ?, 'queued', NULL, NULL, NULL)",
       id,
@@ -7722,6 +7955,7 @@ ${result.tail}`,
       JOIN goals g ON g.id = d.goal_id
       LEFT JOIN executions e ON e.id = d.execution_id
       WHERE g.status = 'active' AND d.blocked_reason IS NULL
+        AND NOT ${waitingGoal("d.goal_id")}
         AND (d.execution_id IS NULL OR e.status = 'queued')
       ORDER BY d.execution_id IS NULL, d.rowid
     `,
@@ -7781,11 +8015,13 @@ ${result.tail}`,
   }
 
   enqueueGoalDecomposition(goalId: string): string | null {
-    const id = identifier(goalId);
+    const key = identifier(goalId);
     return this.#write((at) => {
+      const id = this.#goalId(key);
       if (
         this.#hostCheckJob() ||
         this.#goal(id)?.status !== "active" ||
+        this.#goalWaiting(id) ||
         this.goalPublishRecord(id)?.closeDiscard
       )
         return null;
@@ -8276,15 +8512,22 @@ ${result.tail}`,
     goalId: string,
     commit: string,
     kind: "planning" | "base",
-  ): void {
+    { activeOnly = false } = {},
+  ): boolean {
     const key = identifier(goalId);
     const value = gitCommit(commit);
-    this.#write((at) => {
-      const { id, planningCommit, baseCommit } = required(this.#goal(key));
+    return this.#write((at) => {
+      const { id, status, planningCommit, baseCommit } = required(
+        this.#goal(key),
+      );
+      if (activeOnly && status !== "active") return false;
       const pinned = baseCommit ?? planningCommit;
-      if (pinned !== null && pinned !== value)
+      if (pinned !== null && pinned !== value) {
+        if (activeOnly) return true;
         throw new OrchestratorStoreError("context-mismatch");
-      if (kind === "planning" ? pinned !== null : baseCommit !== null) return;
+      }
+      if (kind === "planning" ? pinned !== null : baseCommit !== null)
+        return true;
       if (kind === "planning") {
         this.#run(
           "UPDATE goals SET planning_commit = ? WHERE id = ?",
@@ -8298,7 +8541,18 @@ ${result.tail}`,
         this.#run("UPDATE goals SET base_commit = ? WHERE id = ?", value, id);
         this.#event(at, "goal.base-pinned", "goal", id, { baseCommit: value });
       }
+      return true;
     });
+  }
+
+  recordGoalPlanningPinDeferred(
+    goalId: string,
+    code: StoreErrorCode | "base-unavailable" | "unexpected",
+  ): void {
+    const id = identifier(goalId);
+    this.#write((at) =>
+      this.#event(at, "goal.planning-pin-deferred", "goal", id, { code }),
+    );
   }
 
   #ownsGoalBranch(id: string): boolean {
@@ -8317,6 +8571,8 @@ ${result.tail}`,
 
   #eligibleGoalBase(id: string, branchless: boolean): string | null {
     const goal = this.#goal(id);
+    if (goal && this.#goalWaiting(goal.id))
+      throw new OrchestratorStoreError("goal-waiting");
     this.#assertGoalPrAllowsChanges(id);
     this.#assertGoalNotClosing(id);
     if (goal?.status === "cancelled")
@@ -9364,6 +9620,119 @@ ${result.tail}`,
     };
   }
 
+  scopeOverlaps(
+    proposal: ScopeProposal | { kind: "integration" | "host-check" },
+  ): readonly ScopeOverlap[] {
+    if (proposal.kind !== "goal" && proposal.kind !== "task") return [];
+    return this.scopeOverlapsMany([proposal]).get(proposal.id) ?? [];
+  }
+
+  scopeOverlapsMany(
+    proposals: readonly ScopeProposal[],
+  ): ReadonlyMap<string, readonly ScopeOverlap[]> {
+    if (proposals.length === 0) return new Map();
+    return this.#read(() => {
+      const graph = this.#goalDependencyGraph(true);
+      const reversed = new Map<string, string[]>();
+      for (const [id, dependencies] of graph)
+        for (const dependency of dependencies) {
+          const dependents = reversed.get(dependency) ?? [];
+          dependents.push(id);
+          reversed.set(dependency, dependents);
+        }
+      const goalProposalIds = proposals
+        .filter(({ kind }) => kind === "goal")
+        .map(({ id }) => id);
+      const registeredGoals = new Map(
+        this.#db
+          .query<{ id: string; proposalId: string }>(
+            `SELECT id, proposal_id AS proposalId FROM goals
+             WHERE proposal_id IN (SELECT value FROM json_each(?))`,
+          )
+          .all(JSON.stringify(goalProposalIds))
+          .map(({ id, proposalId }) => [proposalId, id]),
+      );
+      const footprints = this.#db
+        .query<Omit<ScopeOverlap, "paths" | "omitted"> & { pathsJson: string }>(
+          `WITH candidates AS MATERIALIZED (
+             SELECT id, ref, content_json FROM goals WHERE status = 'active'
+           ), registrations AS (
+             SELECT g.id, t.content_json
+             FROM candidates g JOIN tasks t ON t.goal_id = g.id
+             WHERE t.status <> 'cancelled'
+               AND NOT EXISTS (SELECT 1 FROM task_supersessions s WHERE s.task_id = t.id)
+               AND NOT EXISTS (SELECT 1 FROM task_withdrawals w WHERE w.task_id = t.id)
+             UNION ALL
+             SELECT g.id, p.content_json
+             FROM proposals p JOIN candidates g ON g.id = json_extract(p.content_json, '$.goalId')
+             WHERE p.kind = 'task' AND p.status = 'pending'
+           ), distinct_paths AS (
+             SELECT DISTINCT r.id, path.value AS path
+             FROM registrations r JOIN json_each(r.content_json, '$.paths') AS path
+           ), ranked_paths AS (
+             SELECT id, path, row_number() OVER (PARTITION BY id ORDER BY path) AS rank
+             FROM distinct_paths
+           )
+           SELECT g.id AS goalId, g.ref AS goalRef,
+             json_extract(g.content_json, '$.title') AS goalTitle,
+             coalesce(nullif(p.paths, '[]'), json_extract(g.content_json, '$.scope.paths')) AS pathsJson
+           FROM candidates g LEFT JOIN (
+             SELECT id, json_group_array(path ORDER BY path) AS paths
+             FROM ranked_paths WHERE rank <= 64
+             GROUP BY id
+           ) p ON p.id = g.id
+           ORDER BY CAST(substr(g.ref, 2) AS INTEGER)`,
+        )
+        .all()
+        .map(({ pathsJson, ...goal }) => ({
+          goal,
+          paths: JSON.parse(pathsJson) as string[],
+        }));
+      const results = new Map<string, ScopeOverlap[]>();
+      for (const proposal of proposals) {
+        const ownId =
+          proposal.kind === "task"
+            ? proposal.content.goalId
+            : registeredGoals.get(proposal.id);
+        const ordered = new Set<string>();
+        if (ownId) {
+          ordered.add(ownId);
+          for (const id of reachableGoals(graph, ownId)) ordered.add(id);
+          for (const id of reachableGoals(reversed, ownId)) ordered.add(id);
+        } else if (proposal.kind === "goal") {
+          for (const dependency of proposal.content.dependsOn ?? []) {
+            ordered.add(dependency);
+            for (const id of reachableGoals(graph, dependency)) ordered.add(id);
+          }
+        }
+        const paths =
+          proposal.kind === "task"
+            ? proposal.content.paths
+            : proposal.content.scope.paths;
+        const overlaps: ScopeOverlap[] = [];
+        for (const { goal, paths: footprint } of footprints) {
+          if (ordered.has(goal.goalId)) continue;
+          const matches = new Set<string>();
+          for (const candidate of footprint)
+            for (const path of paths) {
+              if (!pathsOverlap(path, candidate)) continue;
+              matches.add(path);
+              matches.add(candidate);
+            }
+          if (matches.size === 0) continue;
+          overlaps.push({
+            ...goal,
+            paths: [...matches].slice(0, 8),
+            omitted: Math.max(0, matches.size - 8),
+          });
+          if (overlaps.length === 16) break;
+        }
+        results.set(proposal.id, overlaps);
+      }
+      return results;
+    });
+  }
+
   getProposalDetails(
     proposalId: string,
     {
@@ -10151,8 +10520,8 @@ ${result.tail}`,
   }
 
   activityRows() {
-    return this.#read(() =>
-      this.#db
+    return this.#read(() => {
+      const rows = this.#db
         .query<{
           id: string;
           actor: ActorKind;
@@ -10209,8 +10578,23 @@ ${result.tail}`,
         ) ORDER BY sourceOrder, position
       `,
         )
-        .all()
-        .map(({ preparingEnvironment, queuedAt, dependsOn, ...row }) => {
+        .all();
+      const goalIds = new Set(
+        rows.flatMap(({ status, goalId }) =>
+          status === "registered" && goalId ? [goalId] : [],
+        ),
+      );
+      const dependencies = this.goalDependenciesByGoal([...goalIds]);
+      return rows.map(
+        ({ preparingEnvironment, queuedAt, dependsOn, ...row }) => {
+          const waitingForGoals =
+            row.status === "registered" && row.goalId
+              ? (dependencies.get(row.goalId) ?? [])
+                  .filter(
+                    ({ status, released }) => status !== "done" && !released,
+                  )
+                  .map(({ ref }) => ref)
+              : [];
           const waitingFor =
             row.goalId && dependsOn
               ? (JSON.parse(dependsOn) as string[]).flatMap((id) => {
@@ -10224,6 +10608,7 @@ ${result.tail}`,
             ...row,
             ...(queuedAt && { queuedAt }),
             ...(waitingFor.length > 0 && { waitingFor }),
+            ...(waitingForGoals.length > 0 && { waitingForGoals }),
             ...(preparingEnvironment && {
               preparingEnvironment: true as const,
             }),
@@ -10232,8 +10617,9 @@ ${result.tail}`,
               ? { resolvingDependencies: true as const }
               : {}),
           };
-        }),
-    );
+        },
+      );
+    });
   }
 
   activityRevision() {
@@ -10246,7 +10632,7 @@ ${result.tail}`,
         WHERE kind IN ('execution.queued', 'execution.started', 'execution.finished',
           'environment.started', 'environment.finished',
           'goal.registered', 'goal.status', 'goal.base-pinned', 'goal.base-updated',
-          'goal.decomposition-blocked', 'goal.decomposition-retried',
+          'goal.decomposition-blocked', 'goal.decomposition-retried', 'goal.dependency-released',
           'goal.exported', 'goal.auto-merge-set', 'publish.pushed', 'publish.pr-opened',
           'publish.auto-merge-set', 'publish.auto-merge-unavailable', 'publish.failed', 'publish.polled',
           'publish.pr-merged', 'publish.pr-closed', 'publish.branch-deleted',
@@ -10554,6 +10940,16 @@ ${result.tail}`,
                  g.id, NULL, NULL, NULL, json_extract(g.content_json, '$.title'), 0, NULL, NULL, 1, 0,
                  NULL, NULL
           FROM goals AS g WHERE g.status = 'done'
+          UNION ALL
+          SELECT 'goal-dependency-cancelled', g.id || ':' || dependency.id, coalesce((
+                   SELECT e.at FROM events AS e WHERE e.subject_id = dependency.id
+                     AND e.subject_kind = 'goal' AND e.kind = 'goal.status'
+                     AND json_extract(e.data, '$.status') = 'cancelled' ORDER BY e.rowid DESC LIMIT 1
+                 ), dependency.created_at),
+                 g.id, NULL, NULL, NULL, dependency.ref,
+                 g.status <> 'active' OR release.goal_id IS NOT NULL, NULL, NULL, 0, 0, NULL, NULL
+          FROM goals AS g ${goalDependencyJoins}
+          WHERE NOT ?3 AND dependency.status = 'cancelled'
         ), items AS (
           SELECT history.*, CASE WHEN NOT ?3 THEN wasResolved OR coalesce(g.status = 'cancelled', 0)
             WHEN g.status IS NOT 'active' OR t.status IN ('succeeded', 'cancelled') THEN 1
