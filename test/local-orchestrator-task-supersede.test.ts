@@ -12,10 +12,15 @@ import {
 import {
   operatorGoal,
   operatorGoalList,
+  operatorProblems,
   operatorTask,
   readOperatorProblems,
   readOperatorTask,
 } from "../src/local-orchestrator/operator-read.ts";
+import {
+  conciergeInbox,
+  projectInbox,
+} from "../src/local-orchestrator/inbox.ts";
 import { screenOperatorReadReply } from "../src/local-orchestrator/operator-api.ts";
 import {
   answerFromPanel,
@@ -52,7 +57,7 @@ const goalContent = {
   scope: {
     paths: ["src/"],
     profiles: ["base"],
-    actors: ["Executor", "Researcher"],
+    actors: ["Executor"],
     maxTasks: 3,
     budgets,
   },
@@ -832,11 +837,121 @@ test("file scopes reject directories, invalid paths, duplicates, too many files 
   assert.throws(() => store.previewSupersedeTask(outsideDirectory, edit), {
     code: "scope-grant-directory",
   });
-  const researcher = register(store, id, { actor: "Researcher", paths: [] });
-  assert.throws(() => store.previewSupersedeTask(researcher, grant), {
+});
+
+test("legacy Researcher Tasks surface for human withdrawal or replacement without changing state", async () => {
+  using state = orchestratorFixture("lo-supersede-");
+  const { store } = state;
+  const goalId = goal(store);
+  const researcher = register(store, goalId);
+  const dependent = register(store, goalId, { dependsOn: [researcher] });
+  const unneeded = register(store, goalId);
+  {
+    using db = new Database(state.filename);
+    // Seed data as the previous host stored it, including the proposal digest.
+    const goal = store.getGoal(goalId)!;
+    const content = {
+      ...goal.content,
+      scope: { ...goal.content.scope, actors: ["Researcher"] },
+    };
+    for (const [table, id] of [
+      ["goals", goal.id],
+      ["proposals", goal.proposalId],
+    ]) {
+      db.query(
+        `UPDATE ${table} SET content_json = ?, digest = ? WHERE id = ?`,
+      ).run(canonicalJson(content), contentDigest(content), id!);
+    }
+    for (const id of [researcher, unneeded]) {
+      const task = store.getTask(id)!;
+      const content = validateTaskContent({
+        ...task.content,
+        actor: "Researcher",
+        profile: "db",
+        paths: [],
+      });
+      for (const [table, id] of [
+        ["tasks", task.id],
+        ["proposals", task.proposalId],
+      ]) {
+        db.query(
+          `UPDATE ${table} SET content_json = ?, digest = ? WHERE id = ?`,
+        ).run(canonicalJson(content), contentDigest(content), id!);
+      }
+    }
+  }
+  const source = { store, target: state.root };
+  const label = "Researcher は未対応（取り下げるか置き換えてください）";
+  for (const inbox of [projectInbox(source), conciergeInbox(source)]) {
+    assert.partialDeepStrictEqual(
+      inbox.find((item) => item.subject.taskId === researcher),
+      {
+        title: label,
+        state: "open",
+        weight: "action",
+      },
+    );
+  }
+  assert.partialDeepStrictEqual(
+    operatorProblems(store).find((row) => row.taskId === researcher),
+    {
+      code: "actor-unavailable",
+      detail: label,
+      canRetry: false,
+      canWithdraw: true,
+      canSupersede: true,
+    },
+  );
+  assert.partialDeepStrictEqual(operatorTask(store, researcher), {
+    status: "registered",
+    attention: label,
+    canRetry: false,
+    canWithdraw: true,
+    canSupersede: true,
+  });
+  assert.partialDeepStrictEqual(
+    operatorGoalList(store).find((row) => row.id === goalId),
+    {
+      turn: { owner: "human" },
+      progress: { failed: 0 },
+    },
+  );
+  assert.equal(store.claimTask(researcher), null);
+  assert.equal(store.claimTask(dependent), null);
+
+  assert.deepEqual(
+    store.previewWithdrawTask(researcher).dependents.map(({ id }) => id),
+    [dependent],
+  );
+  assert.throws(() => withdraw(store, researcher), {
+    code: "task-has-dependents",
+  });
+  assert.throws(() => store.previewSupersedeTask(researcher, edit), {
     code: "scope-grant-invalid",
   });
-  assert.ok((await supersede(store, researcher)).replacementTaskId);
+  assert.equal(withdraw(store, unneeded).status, "cancelled");
+  const input = { addedPaths: ["src/a.ts"] };
+  assert.partialDeepStrictEqual(
+    store.previewSupersedeTask(researcher, input).content,
+    {
+      actor: "Executor",
+      profile: "base",
+      paths: ["src/a.ts"],
+    },
+  );
+  const { replacementTaskId } = await supersede(store, researcher, input);
+  assert.equal(store.getTask(researcher)?.status, "cancelled");
+  assert.equal(store.getTask(replacementTaskId)?.content.actor, "Executor");
+  assert.deepEqual(operatorProblems(store), []);
+  assert.equal(
+    projectInbox(source).some(
+      (item) => item.state !== "resolved" && item.title === label,
+    ),
+    false,
+  );
+  assert.equal(store.claimTask(dependent), null);
+  runTask(store, replacementTaskId);
+  assert.ok(store.claimTask(dependent));
 });
 
 test("supersession cannot inherit legacy paths into a Git control directory", () => {

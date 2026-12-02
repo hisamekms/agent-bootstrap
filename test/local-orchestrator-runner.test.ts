@@ -1221,6 +1221,55 @@ test("Planner sees the target toolchain and rejects a mismatched Task batch befo
   assert.equal(store.listTasks(goalId).length, 0);
 });
 
+test("Planner rejects Researcher in Goal scopes and Task batches before writing proposals", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  const sessionId = store.startSession("Concierge", "runtime").id;
+  const design = runner(store, {
+    runPlanner: async (plan, id) => {
+      const { contract } = JSON.parse(file(plan, "request.json"));
+      assert.doesNotMatch(contract.answer.goals[0].scope.actors, /Researcher/);
+      return response(id, {
+        goals: [
+          {
+            ...goal,
+            scope: { ...goal.scope, actors: ["Executor", "Researcher"] },
+          },
+        ],
+      });
+    },
+  });
+  const designId = await design.requestPlanner({ ...goalRequest, sessionId });
+  await design.drain();
+  assert.partialDeepStrictEqual(store.getExecution(designId), {
+    status: "failed",
+    result: { code: "actor-unavailable" },
+  });
+  const goalId = registerGoal(store);
+  const work = runner(store, {
+    runPlanner: async (plan, id) => {
+      const { contract } = JSON.parse(file(plan, "request.json"));
+      assert.equal(contract.answer.tasks[0].actor, "Executor");
+      return response(id, {
+        tasks: [task, { ...task, actor: "Researcher", paths: [] }],
+      });
+    },
+  });
+  const workId = await work.requestPlanner({
+    ...goalRequest,
+    mode: "task-decomposition",
+    goalId,
+    sessionId,
+  });
+  await work.drain();
+  assert.partialDeepStrictEqual(store.getExecution(workId), {
+    status: "failed",
+    result: { code: "actor-unavailable" },
+  });
+  assert.deepEqual(store.listProposals({ status: "pending" }), []);
+  assert.deepEqual(store.listTasks(goalId), []);
+});
+
 test("Planner rejects a non-base profile for an Executor with a secret grant before proposing tasks", async () => {
   using state = orchestratorFixture("local-runner-");
   const { store } = state;

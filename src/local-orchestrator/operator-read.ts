@@ -56,6 +56,7 @@ import {
   environmentUpdateDisabledReason,
   failureLabel,
   failureReason,
+  researcherUnavailable,
   verificationInfrastructureReason,
   workerNoChangesReason,
   workerNeedsScopeReason,
@@ -1233,6 +1234,7 @@ export function operatorGoalTurn(
   const {
     approvals,
     progress,
+    unavailableTaskRef,
     failedRef,
     failedCode,
     runningRef,
@@ -1306,6 +1308,15 @@ export function operatorGoalTurn(
     return {
       owner: "human",
       reason: { kind: "approvals", count: approvals },
+    } as const;
+  if (goal.status === "active" && unavailableTaskRef)
+    return {
+      owner: "human",
+      reason: {
+        kind: "failed",
+        taskRef: unavailableTaskRef,
+        code: "actor-unavailable",
+      },
     } as const;
   if (failedRef)
     return {
@@ -1967,6 +1978,9 @@ export function operatorTask(
     canRetry: canRetryTask(task) && goal.status !== "cancelled",
     canWithdraw: canChange,
     canSupersede: canChange,
+    ...(actor === "Researcher" &&
+      task.status === "registered" &&
+      goal.status === "active" && { attention: researcherUnavailable }),
     ...(retryBeyondLimit && { retryBeyondLimit }),
     ...(pr && { pullRequest: { prNumber: pr.number, prUrl: pr.url } }),
     description,
@@ -2408,7 +2422,8 @@ function operatorProblemRows(
     const task = goal && taskId ? store.getTask(taskId) : null;
     const canChange = Boolean(
       goal &&
-      task?.status === "failed" &&
+      (task?.status === "failed" ||
+        (row.code === "actor-unavailable" && task?.status === "registered")) &&
       task.retries === row.retries &&
       taskChangeAllowed(store, goal),
     );
@@ -2433,6 +2448,15 @@ function operatorProblemRows(
       };
     }
     const code = row.code ?? "unknown";
+    if (code === "actor-unavailable")
+      return {
+        ...problem,
+        kind: "task-failed" as const,
+        code,
+        canRetry: false,
+        ...changeActions,
+        detail: researcherUnavailable,
+      };
     const canRetry = Boolean(row.canRetry && !row.resolved);
     const retryBeyondLimit =
       !canRetry &&
@@ -2484,7 +2508,12 @@ export async function readOperatorProblems(
   const rows = operatorProblemRows(store, includeResolved);
   const journals = rows.map((row) => {
     const { taskId, expectedRetries } = row;
-    if (row.kind !== "task-failed" || !taskId || expectedRetries === undefined)
+    if (
+      row.kind !== "task-failed" ||
+      row.code === "actor-unavailable" ||
+      !taskId ||
+      expectedRetries === undefined
+    )
       return;
     const journal = taskJournal(directory, taskId, expectedRetries);
     const events = journal.read();

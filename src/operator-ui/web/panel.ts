@@ -463,6 +463,8 @@ function answerError(code: string) {
       return "現在のポリシーではパネルから回答できません。";
     case "goal-pr-open":
       return goalPrOpenGuidance;
+    case "actor-unavailable":
+      return "Researcher は未対応です。この提案を却下し、利用できるアクターで作り直してください。";
     case "toolchain-profile":
       return "対象プロジェクトの Bun プロファイルに合わせて提案を作り直してください。";
     case "local-main-unavailable":
@@ -3453,7 +3455,9 @@ function goalHistory(
         item.kind === "task-running"
           ? `${ref} を開始`
           : item.kind === "task-failed"
-            ? `${ref} が失敗（${item.title}）`
+            ? item.title === failureReason("actor-unavailable")
+              ? `${ref} · ${item.title}`
+              : `${ref} が失敗（${item.title}）`
             : `${ref} が完了`;
       return {
         at: item.at,
@@ -4362,6 +4366,9 @@ function taskDetail(
       : []),
     ...(hostCheckClear ? [hostCheckClear] : []),
     ...failureCard(task, command, retry, renderFindings),
+    ...(task.attention
+      ? [textElement("p", task.attention, "card banner-attention")]
+      : []),
     ...(task.integrationNotice
       ? [
           textElement(
@@ -4388,7 +4395,12 @@ function taskDetail(
                 task.retired.kind === "withdrawn" ? "取り下げ" : "置き換え",
                 "neutral",
               )
-            : displayState(task.stage, Boolean(pending && !aiPending(pending))),
+            : task.attention
+              ? chip("判断待ち", "attention")
+              : displayState(
+                  task.stage,
+                  Boolean(pending && !aiPending(pending)),
+                ),
       ),
       ...(pr ? [prLine] : []),
       ...(task.retired
@@ -7297,6 +7309,15 @@ function taskChangeActions(
                       "div",
                       "card stack task-scope-delta",
                       textElement("p", "置き換えの変更内容", "title"),
+                      ...(task.actor !== preview.content.actor
+                        ? [
+                            textElement(
+                              "p",
+                              `実行者を ${task.actor} から ${preview.content.actor}（${preview.content.profile}）に変更`,
+                              "meta",
+                            ),
+                          ]
+                        : []),
                       ...(preview.contradictions.length
                         ? [
                             supersedeWarnings(
@@ -7973,7 +7994,9 @@ export function problemActions(
           : undefined,
       "canSupersede" in problem && problem.canSupersede === true,
       "canWithdraw" in problem && problem.canWithdraw === true,
-      "kind" in problem || problem.failed === true,
+      "kind" in problem
+        ? !("code" in problem) || problem.code !== "actor-unavailable"
+        : problem.failed === true,
       "supersedeDraft" in problem && problem.supersedeDraft === true,
       focusConcierge,
       area,
@@ -8563,9 +8586,12 @@ export function createHostPanel(
         const offer = task?.retryBeyondLimit;
         const expectedRetries = retry ?? offer?.retries;
         const canRetry = typeof retry === "number";
-        guidance = canRetry
-          ? `${next.taskRef} が失敗しました。原因を確認し、必要なら Task をやり直してください。`
-          : `${next.taskRef} が失敗しました。原因を確認してください。`;
+        guidance =
+          next.code === "actor-unavailable"
+            ? `${next.taskRef} · ${failureReason(next.code)}`
+            : canRetry
+              ? `${next.taskRef} が失敗しました。原因を確認し、必要なら Task をやり直してください。`
+              : `${next.taskRef} が失敗しました。原因を確認してください。`;
         if (task && expectedRetries !== undefined)
           controls.push(
             problemActions(

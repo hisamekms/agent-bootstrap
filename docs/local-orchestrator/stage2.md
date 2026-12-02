@@ -7,8 +7,10 @@ checks the database once per second for operator decisions from another
 process. A Task is eligible when its Goal is active, every Goal dependency
 is done or released, and every Task dependency has succeeded. Planner
 jobs, Executor and Reviewer runs, optional verification, and agent
-approvals share one actor slot alongside the Concierge. Researcher Tasks
-are reserved for a later stage.
+approvals share one actor slot alongside the Concierge. Researcher is
+unavailable. The host rejects new proposals and approvals that name it in a
+Goal scope or as a Task actor. For existing Tasks, see
+[Task recovery in Workplace](running.md#replace-a-task-with-a-wider-scope-or-withdraw-it).
 
 Goals are designed and executed against the target's base: local `main`,
 or the publish base on the remote when publish is enabled. The host
@@ -60,7 +62,7 @@ directory. A path rejection records `path-violation` and can start a
 revision. Verification failures and Reviewer requests for changes share
 the same retry budget, capped at three revisions. Every Executor Task
 that reaches review uses an automatic Reviewer run. Planners may mention
-review in acceptance criteria and can create Executor or Researcher Tasks.
+review in acceptance criteria and can create Executor Tasks.
 
 The Reviewer gets the Task fields as data and reads the candidate diff
 and message in `/review/`. Its prompt ends with the JSON answer contract
