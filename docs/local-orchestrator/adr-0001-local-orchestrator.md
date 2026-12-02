@@ -171,7 +171,8 @@ results include sources.
 
 This gives research access to public sources while keeping repository
 files out of the research VM. The request text can still disclose Goal
-content to third parties. Decide how to handle it before Stage 4.
+content to third parties. [ADR 0003](adr-0003-researcher.md) records it
+as gray instead of asking a human.
 
 ### D8. Test distributed behavior inside the Executor VM
 
@@ -422,9 +423,8 @@ Concierge は予約キー `handoff` と `pinned` を通じてセッションを�
 
 ## Open questions
 
-- **Research request text.** The Concierge may carry Goal content into a
-  research request and on to third parties. Before Stage 4, choose between
-  audit-only handling and human confirmation before sending the request.
+- **Research request text.** Resolved by
+  [ADR 0003](adr-0003-researcher.md): audit-only, recorded as gray.
 - **Goal scope schema.** Define the field types, path matching and how to
   account for task counts and budgets.
 - **Approver model.** Decide whether the agent approver should use a
