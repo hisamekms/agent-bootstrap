@@ -61,6 +61,10 @@
   evidence, and integrates approved changes. Require durable audit before real
   agent coding and fail closed before a privileged side effect if the
   prerequisite audit write fails.
+- Follow the design principle in `docs/trust-model.md`: stop only what is
+  truly dangerous, allow everything else, and allow and record the gray zone
+  as rule candidates for a human. Do not add a new human gate for an action
+  outside the listed hard stops.
 - Use the supplied `CODEX_BOOTSTRAP_INSTRUCTIONS.md` for detailed milestone
   requirements. Keep provider-specific details behind adapters. Validate
   dependency compatibility and licenses before adoption.
