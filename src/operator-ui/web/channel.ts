@@ -19,6 +19,26 @@ export function socketUrl(page: { protocol: string; host: string }) {
   return `${page.protocol === "https:" ? "wss:" : "ws:"}//${page.host}/ws`;
 }
 
+export function resumeAction(
+  state: number,
+  connectionAgeMs: number,
+  connected: boolean,
+  probeFailed = false,
+) {
+  if (
+    state === WebSocket.CLOSED ||
+    state === WebSocket.CLOSING ||
+    // A socket that never finished connecting or subscribing is stale too.
+    ((state === WebSocket.CONNECTING ||
+      (state === WebSocket.OPEN && !connected)) &&
+      connectionAgeMs >= 10_000)
+  )
+    return "reconnect";
+  if (state === WebSocket.OPEN && connected)
+    return probeFailed ? "reconnect" : "probe";
+  return "wait";
+}
+
 export class WorkplaceChannel {
   private currentSocket: WebSocket;
   get socket() {
@@ -33,6 +53,7 @@ export class WorkplaceChannel {
     number,
     {
       socket: WebSocket;
+      timer: ReturnType<typeof setTimeout> | undefined;
       resolve: (value: unknown) => void;
       reject: (error: Error) => void;
     }
@@ -47,9 +68,19 @@ export class WorkplaceChannel {
 
   reconnect() {
     this.currentSocket.close();
+    this.rejectPending(this.currentSocket);
     this.hostChecksAllowed = false;
     this.currentSocket = this.open();
     return this.currentSocket;
+  }
+
+  private rejectPending(socket: WebSocket) {
+    for (const [id, request] of this.pending) {
+      if (request.socket !== socket) continue;
+      this.pending.delete(id);
+      clearTimeout(request.timer);
+      request.reject(new Error("disconnected"));
+    }
   }
 
   private open() {
@@ -67,22 +98,18 @@ export class WorkplaceChannel {
       const request = this.pending.get(message.id);
       if (!request || request.socket !== socket) return;
       this.pending.delete(message.id);
+      clearTimeout(request.timer);
       if ("error" in message) request.reject(new Error(message.error.code));
       else request.resolve(message.result);
     });
-    socket.addEventListener("close", () => {
-      for (const [id, request] of this.pending) {
-        if (request.socket !== socket) continue;
-        this.pending.delete(id);
-        request.reject(new Error("disconnected"));
-      }
-    });
+    socket.addEventListener("close", () => this.rejectPending(socket));
     return socket;
   }
 
   request<M extends keyof Methods>(
     method: M,
     params: Methods[M]["params"],
+    timeoutMs?: number,
   ): Promise<Methods[M]["result"]> {
     return new Promise<unknown>((resolve, reject) => {
       if (this.socket.readyState !== WebSocket.OPEN) {
@@ -93,6 +120,13 @@ export class WorkplaceChannel {
       this.socket.send(JSON.stringify({ id, method, params }));
       this.pending.set(id, {
         socket: this.socket,
+        timer:
+          timeoutMs === undefined
+            ? undefined
+            : setTimeout(() => {
+                this.pending.delete(id);
+                reject(new Error("timeout"));
+              }, timeoutMs),
         reject,
         resolve(value) {
           if (
