@@ -18,6 +18,7 @@ import {
   encodeBase64,
   statusRepository,
 } from "./protocol.ts";
+import { installTerminalTouch } from "./terminal-touch.ts";
 
 const token = location.hash.slice(1);
 const url = new URL(location.href);
@@ -96,6 +97,7 @@ const terminalNotice = element("terminal-notice");
 const term = new Terminal({
   allowProposedApi: true,
   disableStdin: true,
+  scrollback: 10_000,
   linkHandler: { activate() {} },
   // xterm's default (Courier New first) draws block and box characters
   // wider than one cell on macOS, which breaks banners. Menlo keeps them
@@ -229,6 +231,12 @@ function sendInput(bytes: Uint8Array) {
 }
 
 const encoder = new TextEncoder();
+const resetTerminalTouch = installTerminalTouch(
+  terminal,
+  term,
+  () => terminalState === "interactive" && !term.options.disableStdin,
+  (text) => sendInput(encoder.encode(text)),
+);
 term.onData((text) => sendInput(encoder.encode(text)));
 term.onBinary((bytes) =>
   sendInput(Uint8Array.from(bytes, (byte) => byte.charCodeAt(0))),
@@ -339,6 +347,7 @@ if (channel) {
     reconnect.disabled = true;
     lastSize = undefined;
     terminalOwner = false;
+    resetTerminalTouch();
     term.reset();
     terminalNotice.textContent = "";
     setTerminalState("attaching");
