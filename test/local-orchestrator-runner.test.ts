@@ -1541,13 +1541,20 @@ test("Planner retries a failed actor invocation and succeeds", async () => {
   const work = runner(store, {
     runPlanner: async (_, id) =>
       ++calls === 1
-        ? { id, outcome: "failed" }
+        ? {
+            id,
+            outcome: "failed",
+            failure: { class: "overloaded", exitCode: 1 },
+          }
         : response(id, { goals: [goal] }),
   });
   const id = await work.requestPlanner(goalRequest);
   await work.drain();
   assert.equal(calls, 2);
-  assert.partialDeepStrictEqual(store.getExecution(id), {
+  const execution = store.getExecution(id);
+  assert.ok(execution?.result);
+  assert.equal(Object.hasOwn(execution.result, "failure"), false);
+  assert.partialDeepStrictEqual(execution, {
     status: "succeeded",
     result: {
       attempts: 2,
@@ -1594,7 +1601,7 @@ test("Planner records a timeout and drains the following execution", async () =>
   await work.drain();
   assert.partialDeepStrictEqual(store.getExecution(first), {
     status: "timed-out",
-    result: { code: "timed-out", attempts: 1 },
+    result: { code: "timed-out", attempts: 1, failure: { class: "timeout" } },
   });
   assert.equal(store.getExecution(second)?.status, "succeeded");
 });

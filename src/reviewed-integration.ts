@@ -8,6 +8,7 @@ import {
   type ScopeChange,
   type ScopeGrant,
 } from "./local-orchestrator/scope-growth.ts";
+import type { ActorFailure } from "./actor-failure.ts";
 import { summarizePackageDiff, type PackageDiff } from "./environments/lock.ts";
 import { EnvironmentError } from "./environments/adapter.ts";
 import { containsRoot, foldedPath } from "./environments/archive.ts";
@@ -153,6 +154,7 @@ type Review = "pass" | "revise" | "concern";
 type VerificationResult = {
   passed: boolean;
   failure?: "verification-infrastructure";
+  actorFailure?: ActorFailure;
   selection?: VerificationSelection;
 };
 type Decision = "approve" | "reject";
@@ -2169,6 +2171,7 @@ export class ReviewedIntegration {
           id: string,
           passed: boolean | null,
           failure?: "env-missing" | VerificationResult["failure"],
+          actorFailure?: ActorFailure,
         ): void;
       };
     },
@@ -2255,6 +2258,7 @@ export class ReviewedIntegration {
           verificationId!,
           result?.passed ?? null,
           missingEnvironment ? "env-missing" : result?.failure,
+          result?.actorFailure,
         );
       }
       if (!result?.passed) {
@@ -2492,8 +2496,16 @@ export class ReviewedIntegration {
       ...(tailDigest ? { tailDigest } : {}),
       ...(notes ? { notes } : {}),
     });
+    const actorFailure =
+      verification.failure ??
+      (timedOut
+        ? { class: "timeout" as const }
+        : verified === "concern"
+          ? { class: "unknown" as const }
+          : undefined);
     return {
       passed: verified === "pass",
+      ...(actorFailure && { actorFailure }),
       ...(selection && { selection }),
       ...(infrastructure ? { failure: "verification-infrastructure" } : {}),
     };

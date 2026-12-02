@@ -3741,6 +3741,69 @@ test("Task detail shows Verification verdicts and keeps earlier output collapsed
   assert.equal(output.querySelector("img"), undefined);
 });
 
+test("Task detail and Problems show a collapsed text-only actor failure", async (t) => {
+  const { elements, click } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "G1-1" });
+  const tail = "<img src=x onerror=alert(1)> API error 529";
+  const label = "Reviewer の実行に失敗（混雑）";
+  const actorFailure = { class: "overloaded", label, tail } as const;
+  task.failure = { code: "actor-failed", stage: "review", actorFailure };
+  methods["problem.list"] = () => [
+    {
+      ...failure,
+      goalId: task.goalId,
+      goalRef: task.goalRef,
+      taskId: task.id,
+      taskRef: task.ref,
+      ref: task.ref,
+      kind: "task-failed",
+      code: "actor-failed",
+      actorFailure,
+    },
+  ];
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  host.connect();
+  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  await settle();
+  const goals = elements.get("goal-content")!;
+  click(task.goalId, goals);
+  await settle();
+  click(task.id, goals);
+  await settle();
+
+  function assertDiagnostic(container: TestElement) {
+    assert.ok(container.visibleText.includes(label));
+    const disclosure = container.find(
+      (element) =>
+        element.tag === "details" &&
+        element.querySelector("summary")?.textContent === "実行エラーの出力",
+    );
+    assert.ok(disclosure);
+    assert.equal(disclosure.open, false);
+    assert.ok(!container.visibleText.includes(tail));
+    disclosure.open = true;
+    assert.equal(disclosure.querySelector("pre")?.visibleText, tail);
+    assert.equal(disclosure.querySelector("img"), undefined);
+  }
+
+  assertDiagnostic(goals.querySelector(".banner-danger")!);
+  elements.get("tab-problems")!.dispatchEvent(new Event("click"));
+  await settle();
+  assertDiagnostic(elements.get("problem-content")!);
+});
+
 test("Task detail renders the Executor reason and a collapsed text-only report", async (t) => {
   const { elements, click } = hostDocument(t);
   const methods = createPreviewMethods(

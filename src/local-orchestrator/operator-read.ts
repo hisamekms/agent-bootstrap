@@ -1,3 +1,8 @@
+import {
+  readActorFailure,
+  readActorFailures,
+  type ActorFailure,
+} from "../actor-failure.ts";
 import { isInstructionLayerCode } from "../instruction-layers.ts";
 import { createHash } from "node:crypto";
 import { humanReviewDigest } from "./human-review-paths.ts";
@@ -2269,6 +2274,42 @@ async function readVerificationHistory(
   return { verificationRounds, ...(verificationNote && { verificationNote }) };
 }
 
+type ActorFailureDisplay = ActorFailure & { label: string };
+
+const actorFailureLabels: Record<ActorFailure["class"], string> = {
+  "usage-limit": "利用上限",
+  "rate-limited": "リクエスト制限",
+  overloaded: "混雑",
+  auth: "認証",
+  "prompt-too-long": "入力が長すぎる",
+  "max-turns": "ターン数の上限",
+  timeout: "時間切れ",
+  "exit-nonzero": "異常終了",
+  unknown: "原因不明",
+};
+
+function taskActorFailureExecution(
+  store: OrchestratorStore,
+  taskId: string,
+  executionId: string | undefined,
+) {
+  const execution = executionId ? store.getExecution(executionId) : null;
+  return execution?.taskId === taskId ? execution : undefined;
+}
+
+function actorFailureDisplay(
+  execution: ReturnType<typeof taskActorFailureExecution>,
+  failure?: ActorFailure,
+): ActorFailureDisplay | undefined {
+  if (!failure || !execution) return;
+  const role =
+    execution.mode === "verification" ? "Verification" : execution.actor;
+  return {
+    ...failure,
+    label: `${role} の実行に失敗（${actorFailureLabels[failure.class]}）`,
+  };
+}
+
 export async function readOperatorTask(
   store: OrchestratorStore,
   directory: string,
@@ -2278,6 +2319,13 @@ export async function readOperatorTask(
   const task = operatorTask(store, key);
   if (!task) return null;
   const { failure, ...detail } = task;
+  const failureExecution = failure
+    ? taskActorFailureExecution(
+        store,
+        task.id,
+        store.taskFailureExecutionId(task.id),
+      )
+    : undefined;
   const executorDiagnostic:
     ExecutorFailure | Promise<ExecutorFailure | undefined> =
     failure?.code === "no-changes" || failure?.code === "needs-scope"
@@ -2289,6 +2337,7 @@ export async function readOperatorTask(
     reviewFindings,
     workerNote,
     scopeRequest,
+    actorFailure,
   ] = await Promise.all([
     readVerificationHistory(directory, task, scan),
     executorDiagnostic,
@@ -2299,6 +2348,9 @@ export async function readOperatorTask(
       ? readWorkerNote(directory, task, scan)
       : undefined,
     readScopeRequest(directory, task, scan),
+    readActorFailure(failureExecution?.result, scan, true).then((failure) =>
+      actorFailureDisplay(failureExecution, failure),
+    ),
   ]);
   let humanReviewPaths: readonly string[] | undefined;
   if (scopeRequest) {
@@ -2385,6 +2437,7 @@ export async function readOperatorTask(
     ...(failure && {
       failure: {
         ...failure,
+        ...(actorFailure && { actorFailure }),
         ...(reviewFindings !== undefined && { reviewFindings }),
         ...(workerNote !== undefined && { workerNote }),
         ...(scopeRequest && {
@@ -2420,6 +2473,7 @@ type ProblemFailure = Extract<ProblemSummary, { code: string }>;
 type OperatorProblem =
   | Exclude<ProblemSummary, ProblemFailure>
   | (ProblemFailure & {
+      actorFailure?: ActorFailureDisplay;
       reviewFindings?: ReviewFindings;
       workerNote?: ReviewFindings;
       cleanupFailedSandboxIds?: string[];
@@ -2577,6 +2631,16 @@ export async function readOperatorProblems(
   const notes = Promise.all(journals.map((entry) => entry?.worker)).then(
     (sources) => screenModelNotes(sources, scan, "workerNote"),
   );
+  const executions = rows.map((row) =>
+    row.kind === "task-failed" && row.taskId && "executionId" in row
+      ? taskActorFailureExecution(store, row.taskId, row.executionId)
+      : undefined,
+  );
+  const actorFailures = readActorFailures(
+    executions.map((execution) => execution?.result),
+    scan,
+    true,
+  );
   const problems = await Promise.all(
     rows.map(
       async (
@@ -2585,15 +2649,19 @@ export async function readOperatorProblems(
       ): Promise<OperatorProblem> => {
         const journal = journals[index];
         if (!journal) return problem;
-        const [events, reviewFindings, workerNote] = await Promise.all([
-          journal.events,
-          journal.review !== undefined
-            ? findings.then((values) => values[index])
-            : undefined,
-          journal.worker !== undefined
-            ? notes.then((values) => values[index])
-            : undefined,
-        ]);
+        const [events, reviewFindings, workerNote, actorFailure] =
+          await Promise.all([
+            journal.events,
+            journal.review !== undefined
+              ? findings.then((values) => values[index])
+              : undefined,
+            journal.worker !== undefined
+              ? notes.then((values) => values[index])
+              : undefined,
+            actorFailures.then((values) =>
+              actorFailureDisplay(executions[index], values[index]),
+            ),
+          ]);
         const cleanupFailedSandboxIds = events.flatMap((event) =>
           event.kind === "verification.finished" && event.cleanupFailedSandboxId
             ? [event.cleanupFailedSandboxId]
@@ -2601,6 +2669,7 @@ export async function readOperatorProblems(
         );
         return {
           ...problem,
+          ...(actorFailure && { actorFailure }),
           ...(cleanupFailedSandboxIds.length && { cleanupFailedSandboxIds }),
           ...(reviewFindings !== undefined && { reviewFindings }),
           ...(workerNote !== undefined && { workerNote }),
