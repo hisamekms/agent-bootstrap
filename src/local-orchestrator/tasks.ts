@@ -7,6 +7,7 @@ import {
   type ScopeGrowthFacts,
 } from "./scope-growth.ts";
 import { matchesTreePaths } from "../workspace-tree.ts";
+import type { ActorFailure } from "../actor-failure.ts";
 import type { InstructionLayersRecord } from "../instruction-layers.ts";
 import {
   emptyHostCheckOutcome,
@@ -148,6 +149,7 @@ type TaskHost = Pick<
   "runWorker" | "runReviewer" | "runVerification"
 >;
 type ActorResult = Partial<ReturnType<typeof readClaudeRunMetrics>> & {
+  failure?: ActorFailure | undefined;
   outcome?: string;
   code?: string;
   invocationId?: string;
@@ -779,6 +781,7 @@ export function createTaskExecutor(options: {
             ...runOptions,
             taskExecution: true,
           });
+          workerResult.failure = run.failure;
           workerResult.outcome = run.outcome;
           if (run.code) workerResult.code = run.code;
           workerResult.invocationId = run.id;
@@ -797,6 +800,7 @@ export function createTaskExecutor(options: {
               parseClaudeCodeResult(run.response)?.text ?? "",
             );
           reviewerResponse = run.response;
+          reviewerResult.failure = run.failure;
           reviewerResult.outcome = run.outcome;
           if (run.code) reviewerResult.code = run.code;
           reviewerResult.invocationId = run.id;
@@ -922,8 +926,9 @@ export function createTaskExecutor(options: {
         ? {
             async verify(id, observed) {
               verificationResult = observed;
-              const { passed, failure, selection } =
+              const { passed, failure, selection, actorFailure } =
                 await integration.verifyCandidate(id);
+              observed.failure = actorFailure;
               if (selection) observed.verificationSelection = selection;
               if (failure) observed.code = failure;
               if (passed && observed.environmentArchiveDigest !== undefined) {
@@ -1589,12 +1594,21 @@ export async function runTask(
         failure = "no-changes";
       }
     }
+    const actorFailure =
+      observed.failure ??
+      (observed.outcome === "timed-out"
+        ? { class: "timeout" as const }
+        : observed.outcome === "failed" ||
+            (observed.outcome === "ok" && failure === "review-concern")
+          ? { class: "unknown" as const }
+          : undefined);
     store.finishExecution(
       executionId,
       timedOut ? "timed-out" : failure ? "failed" : "succeeded",
       {
         ...completion?.result,
         ...(preflightViolations && { rejectedPaths: preflightViolations }),
+        ...(actorFailure && { failure: actorFailure }),
         ...(failure ? { code: failure } : {}),
         ...(errorClass &&
           (failure === "candidate-failed" || failure === "host-error") && {
@@ -1641,6 +1655,7 @@ export async function runTask(
     );
     return {
       executionId,
+      actorFailure,
       value: completion?.value,
       failure,
       rejectedPaths: completion?.result?.rejectedPaths ?? preflightViolations,
@@ -1713,6 +1728,7 @@ export async function runTask(
     return scopeViolations(changes, reasons, scan ?? builtInCredentialScanner);
   }
 
+  let failureExecutionId: string | undefined;
   try {
     const flow = await executor.open(task);
     for (
@@ -1720,6 +1736,7 @@ export async function runTask(
       attempt <= maxRetries;
       attempt++
     ) {
+      failureExecutionId = undefined;
       if (!canContinue()) {
         code = "session-ended";
         break;
@@ -1767,6 +1784,7 @@ export async function runTask(
       );
       if (worker.failure || !worker.value) {
         code = worker.failure ?? "host-error";
+        if (worker.actorFailure) failureExecutionId = worker.executionId;
         rejectedPaths =
           code === "path-violation" ? worker.rejectedPaths : undefined;
         if (code === "path-violation" || code === "invalid-commit-subject")
@@ -1815,6 +1833,8 @@ export async function runTask(
         );
         if (verification.failure || verification.value !== true) {
           code = verification.failure ?? "verification-failed";
+          if (verification.actorFailure)
+            failureExecutionId = verification.executionId;
           if (code === "verification-failed") continue;
           if (code === "env-missing") missingEnvironmentRole = "Verification";
           break;
@@ -1878,6 +1898,7 @@ export async function runTask(
       );
       if (review.failure || !review.value) {
         code = review.failure ?? "host-error";
+        if (review.actorFailure) failureExecutionId = review.executionId;
         break;
       }
       if (review.value.review !== "pass") {
@@ -1969,6 +1990,7 @@ export async function runTask(
     code,
     code === "path-violation" ? rejectedPaths : undefined,
     missingEnvironmentRole,
+    failureExecutionId,
   );
 }
 
@@ -2020,6 +2042,7 @@ export async function integrateApprovedProposal(
     changes: readonly ScopeChange[],
   ) => Promise<ScopeGrowthFacts>,
 ): Promise<void | "deferred"> {
+  let failureExecutionId: string | undefined;
   let resolveStale: (() => Promise<boolean>) | undefined;
   let isPreGitFailure: (() => Promise<boolean>) | undefined;
   let outcome: "completed" | "denied" | "uncertain";
@@ -2243,9 +2266,11 @@ export async function integrateApprovedProposal(
                 store.startExecution(id);
                 return id;
               },
-              finish(id, passed, failure) {
+              finish(id, passed, failure, actorFailure) {
+                if (actorFailure) failureExecutionId = id;
                 store.finishExecution(id, passed ? "succeeded" : "failed", {
                   phase: "integration",
+                  ...(actorFailure && { failure: actorFailure }),
                   ...(passed
                     ? {}
                     : {
@@ -2326,6 +2351,14 @@ export async function integrateApprovedProposal(
   }
   if (outcome === "denied" && code === "stale-base" && (await resolveStale?.()))
     store.finishIntegration(proposalId, outcome, code, true);
+  else if (failureExecutionId)
+    store.finishIntegration(
+      proposalId,
+      outcome,
+      code,
+      false,
+      failureExecutionId,
+    );
   else store.finishIntegration(proposalId, outcome, code);
 }
 export async function reconciliationIntegrationHeads(

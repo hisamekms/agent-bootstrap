@@ -148,7 +148,7 @@ test("Codex Worker diagnostics preserve the default command and report bounded f
   // Hash of the default script with the pinned Codex binary.
   assert.equal(
     createHash("sha256").update(normal.argv[2]!).digest("hex"),
-    "11d775f418e0e25470245bf9d917a84e149298a89bdc3f8e1b5e5cb5e6e3a69c",
+    "2ec5a5cd270a8b39cd96eb2618313bddabbccb04e974066873555752e56b1dbc",
   );
 
   const directory = mkdtempSync(join(tmpdir(), "bootstrap-codex-worker-"));
@@ -747,7 +747,7 @@ exit "$FAKE_STATUS"
       parseCodexWorkerReport(Buffer.from(result.stderr + "stderr")),
       undefined,
     );
-    assert.equal(result.stdout, status ? "" : '{"tool":"collect"}');
+    assert.equal(result.stdout, status ? diagnostic : '{"tool":"collect"}');
   }
 });
 

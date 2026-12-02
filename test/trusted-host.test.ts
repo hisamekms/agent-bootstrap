@@ -3774,3 +3774,152 @@ test("Concierge refuses a new invocation after a create failure without a usable
   }
   assert.equal(creates, 1);
 });
+
+test("Codex failure stdout is screened before disclosure and kept off the Worker stderr hook", async (t) => {
+  const audit = new SqliteAudit(fixture(t));
+  t.after(() => audit.close());
+  const { runtime } = adapter("");
+  const host = new TrustedHost(audit, runtime, profiles);
+  const workerPlan = {
+    ...plan,
+    command: { ...plan.command, argv: ["/bin/sh", "-ec", "exit 1", "codex"] },
+  };
+  const legacyStderr = "agent report";
+  const stderrHook: string[] = [];
+  for (const redact of [false, true]) {
+    runtime.exec = async () => ({
+      status: "exited",
+      exitCode: 1,
+      stdout: Buffer.from(
+        "CLI startup\nERROR: unexpected status 529" +
+          (redact ? ` Bearer ${"a".repeat(40)}` : ""),
+      ),
+      stderr: Buffer.from(legacyStderr),
+    });
+    const run = await host.runWorker(workerPlan, undefined, undefined, {
+      onWorkerStderr: (bytes) => {
+        stderrHook.push(Buffer.from(bytes).toString());
+      },
+    });
+    assert.equal(run.outcome, "failed");
+    assert.deepEqual(
+      run.failure,
+      redact
+        ? { class: "overloaded", exitCode: 1, redacted: true }
+        : {
+            class: "overloaded",
+            exitCode: 1,
+            tail: "CLI startup\nERROR: unexpected status 529",
+          },
+    );
+    assert.doesNotMatch(JSON.stringify(audit.read(run.id)), /529|Bearer/);
+  }
+  assert.deepEqual(stderrHook, [legacyStderr, legacyStderr]);
+});
+
+test("a failed Claude Reviewer captures its result and separately screens the new stderr", async (t) => {
+  const managed = fixture(t) + ".managed";
+  writeFileSync(managed, "{}");
+  const secret = "sk-ant-" + "a".repeat(32);
+  let diagnostic = "API request failed";
+  let hasEnvelope = true;
+  let completeFrame = true;
+  let timedOut = false;
+  const { host } = observedFixture(
+    t,
+    {
+      async exec() {
+        return {
+          status: timedOut ? "timed-out" : "exited",
+          exitCode: timedOut ? null : 1,
+          stdout: Buffer.from(
+            hasEnvelope
+              ? JSON.stringify({
+                  type: "result",
+                  subtype: "error_during_execution",
+                  is_error: true,
+                  api_error_status: 529,
+                  result: "API Error: 529",
+                })
+              : "earlier stderr output from the legacy fallback",
+          ),
+          stderr: Buffer.from(
+            "\nagent-bootstrap-actor-failure " +
+              Buffer.from(diagnostic).toString("base64") +
+              (completeFrame ? "\n" : ""),
+          ),
+        };
+      },
+    },
+    undefined,
+    {
+      claude: {
+        auth: "external",
+        managedSettings: () => managed,
+        scan: createCredentialScanner({}, dirname(managed), () => {}),
+        note() {},
+      },
+    },
+  );
+  const review = {
+    sandbox: { claude: true as const },
+    command: claudeCodeCommand(
+      {
+        role: "Reviewer",
+        model: "fixture-model",
+        prompt: "fixture",
+        maxTurns: 1,
+        timeoutMs: 500,
+      },
+      { mode: "external" },
+    ),
+  };
+  const run = await host.runReviewer(review);
+  assert.equal(run.response, undefined);
+  assert.deepEqual(run.failure, {
+    class: "overloaded",
+    subtype: "error_during_execution",
+    exitCode: 1,
+    tail: diagnostic,
+  });
+  diagnostic = `Bearer ${secret}`;
+  const redacted = await host.runReviewer(review);
+  assert.equal(redacted.outcome, run.outcome);
+  assert.equal(redacted.code, run.code);
+  assert.deepEqual(redacted.failure, {
+    class: "overloaded",
+    exitCode: 1,
+    redacted: true,
+  });
+  hasEnvelope = false;
+  diagnostic = "API error: 529 (overloaded)";
+  const plain = await host.runReviewer(review);
+  assert.deepEqual(plain.failure, {
+    class: "overloaded",
+    exitCode: 1,
+    tail: diagnostic,
+  });
+
+  completeFrame = false;
+  const malformed = await host.runReviewer(review);
+  assert.deepEqual(malformed.failure, {
+    class: "exit-nonzero",
+    exitCode: 1,
+    redacted: true,
+  });
+  timedOut = true;
+  diagnostic = secret;
+  const callbacks: Uint8Array[] = [];
+  const timed = await host.runWorker(
+    { ...review, collectPaths: [] },
+    undefined,
+    undefined,
+    {
+      onWorkerStderr: (bytes) => {
+        callbacks.push(bytes);
+      },
+    },
+  );
+  assert.deepEqual(timed.failure, { class: "timeout", redacted: true });
+  assert.deepEqual(callbacks, [new Uint8Array()]);
+});

@@ -829,6 +829,13 @@ key and cache/build status when available. Use **やり直す** in **問題**
 to confirm a retry. For `env-missing`, check the environment in
 **Settings > Workplace** and build it before retrying.
 
+When an actor process fails, the Task and **問題** show the actor and a
+diagnostic label such as **利用上限**, **混雑**, or **時間切れ**. A
+Reviewer or Verification execution failure has its own label. Expand
+**実行エラーの出力** to see up to 2 KiB of diagnostic text when it passes
+credential screening. Concierge receives the diagnostic class and any
+screened CLI subtype through `get_task_failure`.
+
 Use **次の試行への指示（任意）** to attach an instruction to the retry. The
 instruction can contain up to 2,000 Unicode characters, including tab and
 newline. The host rejects blank instructions, other control characters

@@ -722,6 +722,7 @@ ${
     ${task.secretFileProbe ? secretProbeEvidence : secretFile ? "tail -c 8192 /tmp/claude-err >&2" : ""}
     ${usageOutput}
     if test "$claude_status" -ne 0; then
+      ${secretFile || task.role === "Coordinator" ? "" : emitClaudeFailureStderr()}
       if test -s /tmp/claude-out.json; then
         head -c 65536 /tmp/claude-out.json
       else
@@ -752,6 +753,8 @@ ${
 export interface ClaudeCodeResult {
   readonly text: string;
   readonly isError: boolean;
+  readonly subtype?: string;
+  readonly apiErrorStatus?: number;
   readonly costUsd: number | null;
   readonly numTurns: number | null;
   readonly durationMs: number | null;
@@ -759,6 +762,43 @@ export interface ClaudeCodeResult {
   readonly outputTokens: number | null;
   readonly cacheReadInputTokens: number | null;
   readonly cacheCreationInputTokens: number | null;
+}
+
+// Keep new failure stderr separate from the existing Worker result report.
+const marker = "\nagent-bootstrap-actor-failure ";
+const maxEncodedLength = Math.ceil(8192 / 3) * 4;
+
+function emitClaudeFailureStderr(): string {
+  return `{
+        printf '\\nagent-bootstrap-actor-failure ' >&2
+        tail -c 8192 /tmp/claude-err | base64 | tr -d '\\n' >&2
+        printf '\\n' >&2
+      } || :`;
+}
+
+export function splitClaudeFailureStderr(bytes: Uint8Array): {
+  stderr: Uint8Array;
+  diagnostic?: Uint8Array;
+  withheld?: true;
+} {
+  const stderr = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const offset = stderr.lastIndexOf(marker);
+  if (offset < 0) return { stderr: bytes };
+  const legacy = stderr.subarray(0, offset);
+  const start = offset + marker.length;
+  const end = stderr.length - 1;
+  if (stderr[end] !== 0x0a || end < start || end - start > maxEncodedLength)
+    return { stderr: legacy, withheld: true };
+  const encoded = stderr.toString("latin1", start, end);
+  if (encoded.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded))
+    return { stderr: legacy, withheld: true };
+  return { stderr: legacy, diagnostic: Buffer.from(encoded, "base64") };
+}
+
+export function splitClaudeWorkerStderr(bytes: Uint8Array): Uint8Array {
+  const stderr = Buffer.from(bytes);
+  const start = stderr.lastIndexOf("\n" + CLAUDE_WORKER_USAGE_MARKER);
+  return start < 0 ? stderr : stderr.subarray(0, start);
 }
 
 export function parseClaudeWorkerResult(
@@ -809,14 +849,19 @@ export function readClaudeRunMetrics(value: unknown, attempts: 1 | 2 = 1) {
 /** Parse the CLI's `--output-format json` result. Untrusted guest data. */
 export function parseClaudeCodeResult(
   bytes: Uint8Array | undefined,
+  allowErrorEnvelope = false,
 ): ClaudeCodeResult | null {
   if (!bytes?.length || bytes.length > 65_536) return null;
   try {
     const value = JSON.parse(
       new TextDecoder("utf-8", { fatal: true }).decode(bytes),
     ) as Record<string, unknown>;
-    if (!value || typeof value !== "object" || typeof value.result !== "string")
-      return null;
+    if (!value || typeof value !== "object") return null;
+    const errorEnvelope =
+      allowErrorEnvelope &&
+      (value.is_error === true || typeof value.api_error_status === "number") &&
+      value.type === "result";
+    if (typeof value.result !== "string" && !errorEnvelope) return null;
     const usage = value.usage as Record<string, unknown> | undefined;
     const count = (key: string) => {
       const number = usage?.[key];
@@ -827,8 +872,20 @@ export function parseClaudeCodeResult(
         : null;
     };
     return {
-      text: value.result,
+      text:
+        typeof value.result === "string"
+          ? value.result
+          : ((Array.isArray(value.errors)
+              ? value.errors.find(
+                  (error): error is string => typeof error === "string",
+                )
+              : undefined) ?? ""),
       isError: value.is_error === true,
+      ...(typeof value.subtype === "string" && { subtype: value.subtype }),
+      ...(typeof value.api_error_status === "number" &&
+        Number.isInteger(value.api_error_status) && {
+          apiErrorStatus: value.api_error_status,
+        }),
       ...readClaudeRunMetrics({
         costUsd: value.total_cost_usd,
         numTurns: value.num_turns,

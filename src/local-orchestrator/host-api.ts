@@ -1,3 +1,4 @@
+import { readActorFailure } from "../actor-failure.ts";
 import {
   MEMORY_BODY_BYTES,
   MEMORY_KEY_PATTERN,
@@ -249,7 +250,7 @@ const tools = {
     schema({ id: idSchema }, ["id"]),
   ],
   get_task_failure: [
-    "Read a Task, its failure code, next step hint, the screened Worker note or scope request evidence, and the Goal scope paths. Use it before draft_supersede.",
+    "Read a Task, its failure code, actor process failure class and screened subtype when available, next step hint, screened Worker note or scope request evidence, and Goal scope paths. Use it before draft_supersede.",
     schema({ id: idSchema }, ["id"]),
   ],
   get_execution: [
@@ -363,6 +364,7 @@ function readExecution(store: OrchestratorStore, id: string) {
   if (result && typeof result === "object" && !Array.isArray(result)) {
     // Keep operator diagnostics, including host paths in recovery commands, on the host.
     const {
+      failure: _actorFailure,
       rawAnswer: _rawAnswer,
       rejectedPaths: _rejectedPaths,
       ...visible
@@ -430,6 +432,14 @@ export async function readTaskFailure(
   const goalScopePaths = store.getGoal(goalId)!.content.scope.paths;
   const supersedeDraft = store.taskSupersedeDraft(id);
   const code = failure?.code;
+  const failureExecutionId = failure && store.taskFailureExecutionId(id);
+  const execution = failureExecutionId
+    ? store.getExecution(failureExecutionId)
+    : null;
+  const actorFailure =
+    execution?.taskId === id
+      ? await readActorFailure(execution.result, options.scan)
+      : undefined;
   const next =
     isInstructionLayerCode(code) ||
     code === "no-changes" ||
@@ -460,6 +470,12 @@ export async function readTaskFailure(
       failure: {
         code: failure.code,
         stage: failure.stage,
+        ...(actorFailure && {
+          actorFailure: {
+            class: actorFailure.class,
+            ...(actorFailure.subtype && { subtype: actorFailure.subtype }),
+          },
+        }),
         ...(next && { next }),
         ...(scopeRequest && { scopeRequest }),
         ...(code === "no-changes" && {
@@ -1003,6 +1019,11 @@ async function callTool(
               !isWithheld(value.failure.scopeRequest.reason)
             ) {
               value.failure.scopeRequest.reason = withheldField;
+            } else if (
+              isObject(value.failure.actorFailure) &&
+              Object.hasOwn(value.failure.actorFailure, "subtype")
+            ) {
+              delete value.failure.actorFailure.subtype;
             } else {
               throw error;
             }

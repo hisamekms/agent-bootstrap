@@ -4052,6 +4052,21 @@ function workerScopeRequest(task: TaskDetail) {
     return failure.scopeRequest;
 }
 
+function actorFailureOutput(failure: { tail?: string; redacted?: true }) {
+  if (failure.tail)
+    return [
+      group(
+        "details",
+        "",
+        textElement("summary", "実行エラーの出力", "meta"),
+        textElement("pre", failure.tail, "model-content"),
+      ),
+    ];
+  return failure.redacted
+    ? [textElement("p", "実行エラーの出力は非表示です。", "meta")]
+    : [];
+}
+
 function failureCard(
   task: TaskDetail,
   command: string | undefined,
@@ -4059,7 +4074,7 @@ function failureCard(
   renderFindings: ModelNoteRenderer,
 ) {
   if (!task.failure) return [];
-  const { code, next, reviewFindings, workerNote } = task.failure;
+  const { code, next, reviewFindings, workerNote, actorFailure } = task.failure;
   const scopeRequest = workerScopeRequest(task);
   const { executorFailure } = task;
   const paths = executorFailure?.rejectedPaths ?? task.failure.rejectedPaths;
@@ -4076,9 +4091,11 @@ function failureCard(
         chip("失敗", "danger"),
         textElement(
           "code",
-          code === "base-unavailable" || code.startsWith("instruction-layer-")
-            ? failureReason(code)
-            : code,
+          actorFailure?.label ??
+            (code === "base-unavailable" ||
+            code.startsWith("instruction-layer-")
+              ? failureReason(code)
+              : code),
           "grow",
         ),
         ...(retry ? [retry.copy, retry.status] : []),
@@ -4093,6 +4110,7 @@ function failureCard(
             ),
           ]
         : []),
+      ...(actorFailure ? actorFailureOutput(actorFailure) : []),
       ...(next ? [textElement("p", next, "meta")] : []),
       ...(scopeRequest
         ? [
@@ -8166,6 +8184,8 @@ function problemReason(rows: Problem[]) {
   if (rows.some(({ kind }) => kind === "execution-over-budget"))
     return "予算超過";
   const failure = rows.find((row) => "code" in row);
+  if (failure && "actorFailure" in failure && failure.actorFailure)
+    return failure.actorFailure.label;
   return failure ? failureReason(failure.code) : "パス違反";
 }
 
@@ -8221,6 +8241,14 @@ function problemCard(
         "reason",
         ...(row !== first
           ? [time(row.at), document.createTextNode(" · ")]
+          : []),
+        ...("actorFailure" in row && row.actorFailure
+          ? [
+              ...(row === first
+                ? []
+                : [textElement("p", row.actorFailure.label)]),
+              ...actorFailureOutput(row.actorFailure),
+            ]
           : []),
         document.createTextNode(row.detail),
         ...("cleanupFailedSandboxIds" in row

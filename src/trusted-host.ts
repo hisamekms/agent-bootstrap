@@ -1,6 +1,8 @@
+import { captureActorFailure, type ActorFailure } from "./actor-failure.ts";
 import { EnvironmentError } from "./environments/adapter.ts";
 import {
   codexAuthExitCode,
+  codexWorkerStderr,
   codexFailureActions,
   codexProvider,
   isCodexFailureCode,
@@ -13,6 +15,8 @@ import {
   claudeWorkerMessage,
   parseClaudeCodeResult,
   parseClaudeWorkerResult,
+  splitClaudeFailureStderr,
+  splitClaudeWorkerStderr,
 } from "./claude-code.ts";
 import {
   type ClaudeActor,
@@ -160,6 +164,7 @@ export interface WorkerRun {
   readonly outcome: Outcome;
   readonly artifacts?: CollectedArtifacts;
   readonly code?: RunFailureCode;
+  readonly failure?: ActorFailure;
   readonly collectionFailed?: true;
 }
 
@@ -182,6 +187,7 @@ export interface ReviewerRun {
   readonly outcome: Outcome;
   readonly response?: Uint8Array;
   readonly code?: RunFailureCode;
+  readonly failure?: ActorFailure;
 }
 
 export interface CoordinatorSessionPlan {
@@ -1147,6 +1153,7 @@ export class TrustedHost {
       response,
       code,
       collectionFailed,
+      actorFailure,
       infrastructureFailure,
       failureTail,
       cleanupFailedSandboxId,
@@ -1176,6 +1183,7 @@ export class TrustedHost {
       outcome,
       ...(code ? { code } : {}),
       ...(collectionFailed ? { collectionFailed } : {}),
+      ...(actorFailure ? { failure: actorFailure } : {}),
       ...(outcome === "ok" && artifacts ? { artifacts } : {}),
       ...(response &&
       (outcome === "ok" ||
@@ -1199,6 +1207,7 @@ export class TrustedHost {
     interactiveFailure?: InteractiveFailure;
     artifacts?: CollectedArtifacts;
     collectionFailed?: true;
+    actorFailure?: ActorFailure;
     response?: Uint8Array;
     infrastructureFailure?: VerificationRun["infrastructureFailure"];
     failureTail?: Uint8Array;
@@ -1572,6 +1581,7 @@ export class TrustedHost {
     let collectionFailed: true | undefined;
     let response: Uint8Array | undefined;
     let failureTail: Uint8Array | undefined;
+    let actorFailure: ActorFailure | undefined;
     let cleanupFailedSandboxId: string | undefined;
     let value: unknown;
     let failure: { error: unknown } | undefined;
@@ -2257,6 +2267,23 @@ export class TrustedHost {
           exit.exitCode !== null &&
           exit.exitCode !== 0;
         let { result } = process;
+        let diagnosticStderr: Uint8Array | undefined;
+        let diagnosticWithheld = false;
+        if (
+          !secretFile &&
+          role !== "Coordinator" &&
+          "plan" in input &&
+          input.command.argv[3] === "claude-code" &&
+          process.outcome !== "ok" &&
+          result
+        ) {
+          const { stderr, diagnostic, withheld } = splitClaudeFailureStderr(
+            result.stderr,
+          );
+          diagnosticStderr = diagnostic;
+          diagnosticWithheld = withheld === true;
+          result = { ...result, stderr };
+        }
         outcome = process.outcome;
         failure = process.failure;
         value = process.value;
@@ -2327,7 +2354,9 @@ export class TrustedHost {
                 : undefined;
             await claude.scan(
               result.stdout,
-              result.stderr,
+              diagnosticWithheld
+                ? (process.result?.stderr ?? result.stderr)
+                : result.stderr,
               answer ?? "",
               workerAnswer ?? "",
             );
@@ -2384,13 +2413,68 @@ export class TrustedHost {
           role === "Verification" && "command" in input
             ? verificationStepCount(input.command.argv)
             : 0;
-        const lastStep =
+        const stepVerdict =
           selectedStepCount && outcome === "ok" && result
-            ? parseVerificationStepVerdict(
-                result.stdout,
-                selectedStepCount,
-              )?.at(-1)
+            ? parseVerificationStepVerdict(result.stdout, selectedStepCount)
             : undefined;
+        const lastStep = stepVerdict?.at(-1);
+        const codexActor = "plan" in input && input.command.argv[3] === "codex";
+        if (
+          role !== "Coordinator" &&
+          "plan" in input &&
+          (sandbox.claude || role === "Verification" || codexActor) &&
+          (outcome === "failed" ||
+            outcome === "timed-out" ||
+            (outcome === "ok" &&
+              result &&
+              ((role === "Worker" &&
+                guestRequest(result.stdout) === "unknown") ||
+                (selectedStepCount && !stepVerdict) ||
+                (sandbox.claude &&
+                  (role === "Reviewer" || role === "Planner") &&
+                  !parseClaudeCodeResult(result.stdout)))))
+        ) {
+          // A prior safety check can withhold the output. The private bytes
+          // still inform the fixed classification, never the disclosed text.
+          const diagnosticResult = result ?? process.result;
+          const parsed =
+            diagnosticResult && sandbox.claude
+              ? (parseClaudeCodeResult(diagnosticResult.stdout, true) ??
+                (role === "Worker"
+                  ? parseClaudeWorkerResult(diagnosticResult.stderr)
+                  : undefined))
+              : undefined;
+          const codexFailureOutput =
+            codexActor && outcome === "failed"
+              ? diagnosticResult?.stdout
+              : undefined;
+          let stderr = diagnosticStderr;
+          if (
+            !stderr?.length &&
+            !codexFailureOutput?.length &&
+            diagnosticResult
+          ) {
+            stderr = diagnosticResult.stderr;
+            if (role === "Worker")
+              stderr = sandbox.claude
+                ? splitClaudeWorkerStderr(stderr)
+                : codexWorkerStderr(stderr);
+          }
+          actorFailure = await captureActorFailure({
+            timedOut: outcome === "timed-out",
+            exitCode: exit.exitCode,
+            claude: parsed,
+            stderr,
+            fallback:
+              !parsed && sandbox.claude
+                ? diagnosticResult?.stdout
+                : codexFailureOutput,
+            authFailure: code === "codex-auth",
+            withheld: diagnosticWithheld || Boolean(process.result && !result),
+            matchesSecret: secretFile?.matches,
+            scan: this.#claude?.scan,
+          });
+        }
         if (
           role === "Verification" &&
           "plan" in input &&
@@ -2657,6 +2741,8 @@ export class TrustedHost {
           );
         infrastructureFailure = knownCode ? { code: knownCode } : {};
       }
+      if (!actorFailure && role === "Verification" && infrastructureFailure)
+        actorFailure = { class: "unknown" };
       return {
         outcome,
         ...(code ? { code } : {}),
@@ -2664,6 +2750,7 @@ export class TrustedHost {
         ...(artifacts ? { artifacts } : {}),
         ...(collectionFailed ? { collectionFailed } : {}),
         ...(response ? { response } : {}),
+        ...(actorFailure ? { actorFailure } : {}),
         ...(infrastructureFailure ? { infrastructureFailure } : {}),
         ...(failureTail ? { failureTail } : {}),
         ...(cleanupFailedSandboxId ? { cleanupFailedSandboxId } : {}),

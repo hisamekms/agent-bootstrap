@@ -760,7 +760,12 @@ for (const scenario of [
     );
     const timedOut = scenario === "timeout";
     assert.deepEqual(finishes, [
-      [run, false, timedOut ? undefined : "verification-infrastructure"],
+      [
+        run,
+        false,
+        timedOut ? undefined : "verification-infrastructure",
+        { class: timedOut ? "timeout" : "unknown" },
+      ],
     ]);
     assert.equal(await git.head(), pin.base);
     const [finished, denied] = (await journal.read()).slice(-2);

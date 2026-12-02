@@ -4128,6 +4128,7 @@ export class OrchestratorStore {
     proposalId?: string,
     rejectedPaths?: readonly PathViolation[],
     missingEnvironmentRole?: InboxRow["missingEnvironmentRole"],
+    failureExecutionId?: string,
   ) {
     if (
       status !== "awaiting-host-check" &&
@@ -4153,13 +4154,20 @@ export class OrchestratorStore {
       .query("DELETE FROM task_supersede_drafts WHERE task_id = ?")
       .run(id);
     this.#run("UPDATE tasks SET status = ? WHERE id = ?", status, id);
-    this.#event(at, "task.status", "task", id, {
-      status,
-      code,
-      ...(proposalId && { proposalId }),
-      ...(rejectedPaths && { rejectedPaths }),
-      ...(missingEnvironmentRole && { missingEnvironmentRole }),
-    });
+    this.#event(
+      at,
+      "task.status",
+      "task",
+      id,
+      {
+        status,
+        code,
+        ...(proposalId && { proposalId }),
+        ...(rejectedPaths && { rejectedPaths }),
+        ...(missingEnvironmentRole && { missingEnvironmentRole }),
+      },
+      failureExecutionId ? { executionId: failureExecutionId } : undefined,
+    );
   }
 
   claimTask(taskId: string) {
@@ -4193,6 +4201,7 @@ export class OrchestratorStore {
     missingEnvironmentRole: NonNullable<
       InboxRow["missingEnvironmentRole"]
     > = "Executor",
+    failureExecutionId?: string,
   ) {
     const reason = identifier(code);
     this.#write((at) => {
@@ -4207,6 +4216,7 @@ export class OrchestratorStore {
         undefined,
         rejectedPaths,
         reason === "env-missing" ? missingEnvironmentRole : undefined,
+        failureExecutionId,
       );
     });
   }
@@ -7180,6 +7190,7 @@ ${result.tail}`,
     outcome: "completed" | "denied" | "uncertain",
     code: string,
     resolveLockConflict = false,
+    failureExecutionId?: string,
   ) {
     const targets =
       outcome === "completed"
@@ -7217,6 +7228,7 @@ ${result.tail}`,
           undefined,
           undefined,
           code === "env-missing" ? "Verification" : undefined,
+          failureExecutionId,
         );
     });
   }
@@ -11016,6 +11028,19 @@ ${result.tail}`,
     );
   }
 
+  taskFailureExecutionId(taskId: string): string | undefined {
+    return this.#read(
+      () =>
+        this.#db
+          .query<{ executionId: string | null }>(
+            `SELECT execution_id AS executionId
+           FROM events WHERE subject_kind = 'task' AND subject_id = ? AND kind = 'task.status'
+           ORDER BY rowid DESC LIMIT 1`,
+          )
+          .get(identifier(taskId))?.executionId ?? undefined,
+    );
+  }
+
   getExecution(executionId: string) {
     const id = identifier(executionId);
     return this.#read(() => {
@@ -11456,7 +11481,8 @@ ${result.tail}`,
           UNION ALL
           SELECT CASE json_extract(e.data, '$.status') WHEN 'failed' THEN 'task-failed'
                     WHEN 'succeeded' THEN 'task-succeeded' ELSE 'task-running' END,
-                 e.id, e.at, t.goal_id, t.id, NULL, NULL, json_extract(t.content_json, '$.title'),
+                 e.id, e.at, t.goal_id, t.id, NULL,
+                 e.execution_id, json_extract(t.content_json, '$.title'),
                  CASE WHEN json_extract(e.data, '$.status') = 'succeeded' THEN 0 ELSE
                    ${laterTaskStatus} END,
                  json_extract(e.data, '$.code'), json_array_length(e.data, '$.rejectedPaths'),

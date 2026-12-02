@@ -79,6 +79,7 @@ import {
   operatorProblems,
   operatorTask,
   readOperatorTask,
+  readOperatorProblems,
 } from "../src/local-orchestrator/operator-read.ts";
 import {
   failureLabel,
@@ -2864,9 +2865,16 @@ test(
     const answers = [
       prose + "😀",
       longNotes,
+      null,
       '\n```\n{"review":"pass"}\n```  ',
     ];
     const reviewerIds: string[] = [];
+    const actorFailure = {
+      class: "overloaded" as const,
+      subtype: "error_during_execution",
+      exitCode: 1,
+      tail: "<error>API Error: 529</error>",
+    };
     const claudeResult = (result: string) =>
       JSON.stringify({
         result,
@@ -2896,6 +2904,8 @@ test(
         async runReviewer(_plan, id) {
           const answer = answers[reviewerIds.length]!;
           reviewerIds.push(id!);
+          if (answer === null)
+            return { id: id!, outcome: "failed", failure: actorFailure };
           return {
             id: id!,
             outcome: "ok",
@@ -2921,8 +2931,44 @@ test(
       store.retryTask(taskId, index);
     }
     await work.drain();
+    assert.deepEqual(failure(store, taskId), {
+      status: "failed",
+      code: "actor-failed",
+    });
+    assert.partialDeepStrictEqual(store.getExecution(reviewerIds[2]!), {
+      status: "failed",
+      result: { code: "actor-failed", failure: actorFailure },
+    });
+    const display = { ...actorFailure, label: "Reviewer の実行に失敗（混雑）" };
+    assert.deepEqual(
+      (await readOperatorTask(store, directory, taskId))?.failure?.actorFailure,
+      display,
+    );
+    const problems = await readOperatorProblems(store, directory);
+    assert.partialDeepStrictEqual(
+      problems.find(
+        ({ kind, taskId: id }) => kind === "task-failed" && id === taskId,
+      ),
+      { actorFailure: display },
+    );
+    const concierge = await readTaskFailure({ store }, taskId);
+    assert.deepEqual(concierge?.failure?.actorFailure, {
+      class: "overloaded",
+      subtype: "error_during_execution",
+    });
+    assert.doesNotMatch(JSON.stringify(concierge), /API Error/);
+    store.retryTask(taskId, 2);
+    await work.drain();
     assert.equal(store.getTask(taskId)?.status, "awaiting-integration");
-    const lastReview = store.getExecution(reviewerIds[2]!);
+    const historical = await readOperatorProblems(store, directory, true);
+    assert.partialDeepStrictEqual(
+      historical.find(
+        (problem) =>
+          "executionId" in problem && problem.executionId === reviewerIds[2],
+      ),
+      { actorFailure: display },
+    );
+    const lastReview = store.getExecution(reviewerIds[3]!);
     assert.partialDeepStrictEqual(lastReview, {
       status: "succeeded",
       result: { review: "pass" },
@@ -2931,7 +2977,7 @@ test(
       Object.hasOwn(lastReview?.result as object, "rawAnswer"),
       false,
     );
-    assert.equal(store.taskTokens(taskId), 12);
+    assert.equal(store.taskTokens(taskId), 14);
     assert.equal(store.getExecution(reviewerIds[0]!)?.status, "failed");
   },
 );
@@ -7689,6 +7735,11 @@ for (const phase of ["executor", "integration"] as const) {
             ...(phase === "integration" && { phase }),
           },
         },
+      );
+      assert.equal(
+        (await readOperatorTask(store, f.directory, f.taskId))?.failure
+          ?.actorFailure?.label,
+        "Verification の実行に失敗（原因不明）",
       );
       const events = await f.journal.read();
       assert.ok(!events.some(({ kind }) => kind === "revision.requested"));

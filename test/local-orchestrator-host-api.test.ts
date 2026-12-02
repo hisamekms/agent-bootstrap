@@ -1668,7 +1668,7 @@ test("Concierge drafts an exact-file replacement for a failed Task without chang
   const { folder, store, options, listen } = hostFixture(t);
   const pinned = "b".repeat(40);
   const goal = store.proposeGoal(
-    { ...goalContent, scope: { ...goalContent.scope, maxTasks: 4 } },
+    { ...goalContent, scope: { ...goalContent.scope, maxTasks: 5 } },
     { kind: "operator" },
   );
   const { goalId } = store.decide(goal.id, {
@@ -1693,6 +1693,31 @@ test("Concierge drafts an exact-file replacement for a failed Task without chang
   const taskId = register();
   const registered = register();
   const envTask = register();
+  const actorTask = register();
+  assert.ok(store.claimTask(actorTask));
+  const failedReview = store.createExecution({
+    taskId: actorTask,
+    actor: "Reviewer",
+    mode: "review",
+    requestedBy: { kind: "host" },
+  });
+  store.startExecution(failedReview.id);
+  store.finishExecution(failedReview.id, "failed", {
+    code: "actor-failed",
+    failure: {
+      class: "overloaded",
+      subtype: "error_during_execution",
+      exitCode: 1,
+      tail: "Fixture provider response",
+    },
+  });
+  store.failTask(
+    actorTask,
+    "actor-failed",
+    undefined,
+    "Executor",
+    failedReview.id,
+  );
   assert.ok(store.claimTask(taskId));
   store.failTask(taskId, "no-changes");
   assert.ok(store.claimTask(envTask));
@@ -1762,6 +1787,13 @@ test("Concierge drafts an exact-file replacement for a failed Task without chang
       await builtInCredentialScanner(...sources);
     },
   });
+  const failedActor = await client.call("get_task_failure", { id: actorTask });
+  assert.equal(failedActor.isError, false);
+  assert.deepEqual(failedActor.data.failure.actorFailure, {
+    class: "overloaded",
+    subtype: "error_during_execution",
+  });
+  assert.doesNotMatch(JSON.stringify(failedActor), /Fixture provider response/);
   const scoped = await client.call("get_task_failure", { id: scopeTask });
   assert.equal(scoped.isError, false);
   assert.partialDeepStrictEqual(scoped.data.failure, {

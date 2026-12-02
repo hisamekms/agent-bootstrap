@@ -1,3 +1,4 @@
+import type { ActorFailure } from "../actor-failure.ts";
 import { GitIntegrationError } from "../git-integration.ts";
 import {
   AGENTS_INSTRUCTION_PATH,
@@ -1083,6 +1084,7 @@ export class ActorRunner {
     ];
     const existingIds = new Set(tasks.map((task) => task.id));
     let code = "actor-failed";
+    let failure: ActorFailure | undefined;
     for (let attempt = 0; attempt < 2; attempt++) {
       if (store.getExecution(id)?.status !== "running")
         return { status: "failed", result: { code: "invalid-transition" } };
@@ -1133,10 +1135,24 @@ export class ActorRunner {
           : null,
       );
       if (run.outcome === "timed-out")
-        return { status: "timed-out", result: { code: "timed-out" } };
-      if (run.code) return { status: "failed", result: { code: run.code } };
+        return {
+          status: "timed-out",
+          result: {
+            code: "timed-out",
+            failure: run.failure ?? { class: "timeout" },
+          },
+        };
+      if (run.code)
+        return {
+          status: "failed",
+          result: {
+            code: run.code,
+            failure: run.failure ?? { class: "unknown" },
+          },
+        };
       if (run.outcome !== "ok") {
         code = "actor-failed";
+        failure = run.failure ?? { class: "unknown" };
         continue;
       }
 
@@ -1150,6 +1166,7 @@ export class ActorRunner {
       } catch (error) {
         if (!(error instanceof ContractError)) throw error;
         code = "contract-violation";
+        failure = run.failure ?? { class: "unknown", exitCode: 0 };
         continue;
       }
       if ("goal" in drafts) {
@@ -1217,7 +1234,7 @@ export class ActorRunner {
       );
       return { status: "succeeded", result: { proposals } };
     }
-    return { status: "failed", result: { code } };
+    return { status: "failed", result: { code, ...(failure && { failure }) } };
   }
 
   #submit(
@@ -1418,7 +1435,10 @@ export class ActorRunner {
     if (run.outcome !== "ok" || result?.isError)
       return {
         status: timedOut ? "timed-out" : "failed",
-        result: { code: run.code ?? (timedOut ? "timed-out" : "actor-failed") },
+        result: {
+          code: run.code ?? (timedOut ? "timed-out" : "actor-failed"),
+          failure: run.failure ?? { class: timedOut ? "timeout" : "unknown" },
+        },
       };
 
     let verdict: ReturnType<typeof approvalVerdict>;
@@ -1431,6 +1451,7 @@ export class ActorRunner {
         status: "failed",
         result: {
           code: "contract-violation",
+          failure: run.failure ?? { class: "unknown", exitCode: 0 },
           ...(rawAnswer === undefined ? {} : { rawAnswer }),
         },
       };
