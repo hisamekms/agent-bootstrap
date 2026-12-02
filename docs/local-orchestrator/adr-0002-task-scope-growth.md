@@ -2,6 +2,9 @@
 
 - Status: draft
 - Date: 2026-12-02
+- 改訂: 2026-12-02。[信頼の境界](../trust-model.md)の設計原則
+  「止める、許す、記録する」に合わせて、制限を止める・許す・グレーに
+  分け直した。
 
 ## 背景
 
@@ -41,136 +44,131 @@ wadachi の Goal G18 がこの形で 2 回失敗した。Goal の範囲は
   Microsandbox アダプターは Worker の終了後に木の tar、コミットメッセージ、
   `needs-scope.json` をまとめて回収する（`src/microsandbox.ts`）。実行中に
   ゲストのファイルをホストが読む経路は無い。
+- **Goal の範囲は人が承認した権限である。** Goal は `goal-registration`
+  ゲートで承認され、その範囲（`scope.paths`）は Goal のダイジェストに入る
+  （[ADR 0001](adr-0001-local-orchestrator.md) D5）。
 - **Goal の範囲内の Task でも、自動で登録されるとは限らない。**
   `store.proposeTask` は `fitsScope`（`model.ts`）に加えて、次の場合に
   `task-registration` ゲートへ回す。Goal の方針の出どころが `operator-goal`
   の場合、`task-registration` の明示の既定がある場合、有効な委任ルールが
   ある場合（`delegation.ts` の `ruleMatches` は `pathsWithin` と
   `pathsExclude` でパスにも反応する）、Concierge が出した提案の場合、Task の
-  `policies["task-registration"]` が `human` の場合である。したがって「Goal の
-  範囲内のパスなら Planner が最初から入れても自動登録された」とは言えない。
+  `policies["task-registration"]` が `human` の場合である。
 - **Goal の範囲外を含む統合は人が直接答える。** `integrationScopeException`
   （`store.ts`）に当たる統合提案は、AI や委任された人の答えを拒む。
   human-review パスを含む提案は operator UI の直接の人の答えだけを受ける
   （`#proposalHumanReviewPaths`）。
 - **置き換えは operator UI だけが確定できる。** `store.supersedeTask` は
   `channel !== "operator-ui"` を拒む。Concierge の `draft_supersede` は
-  下書きを作るだけである。置き換えでは Goal の範囲外のファイルを 8 件まで
-  足せる（`#supersedeContent`）。
+  下書きを作るだけである。
 - **依存の鍵ファイルは環境の再構築に効く。** 有効なアダプターの鍵ファイル
   （`src/environments/bun.ts` の `keyFiles`：`bun.lock`、`package.json`、
   ワークスペースのマニフェスト。`layers.ts` の `mise.toml`、`mise.lock`）が
-  変わると環境が作り直される。`tasks.ts` の `hasDerivedLockConflict` は
-  Task の `paths` でロックの衝突を判定している。
+  変わると、環境が VM の中で作り直される。外への通信は承認済みの宛先
+  （`bunAdapter.defaultEgress` の `registry.npmjs.org:443`）に限られる。
+  `tasks.ts` の `hasDerivedLockConflict` は Task の `paths` でロックの衝突を
+  判定している。
+- **ホストは Goal のブランチを人の macOS のチェックアウトへ書き出す。**
+  `treePath`（`git-integration.ts`）は大小を区別しないファイルシステムで
+  `.git` と見なされる要素を拒むが、別々のパスの大小の衝突は調べない。
 - **実行中の actor VM は Concierge のほかに 1 台である**（ADR 0001 D9）。
   同じ Goal の Task は同時には走らない。
 
+## 設計原則による分類
+
+[信頼の境界](../trust-model.md)の「止める、許す、記録する」に従い、この ADR
+のすべての制限を次のように分ける。人のルールは原則の外にある分類ではなく、人が決めた「止める・聞く」のルールである。
+
+- **止める**：本当に危ないものだけ。秘密の漏えい、VM の境界を越えること、
+  取り消せない外部への影響、agent が自分の権限を広げること、確かな監査の
+  無い特権の副作用。
+- **人のルール**：operator が設定したルール（human-review パス、保護パス、
+  パスで決まる委任ルールなど）。人の判断なので、これまでどおり効く。
+- **許す**：人に聞かずに許し、記録する。
+- **グレー**：許し、理由と分類を記録し、Workplace でルールの候補として
+  集める（[S8](#s8-グレーの記録)）。
+
+監査の書き込みが失敗したら、どの分類でも閉じる。
+
+| 対象                                                        | 分類       | 根拠                                                   |
+| ----------------------------------------------------------- | ---------- | ------------------------------------------------------ |
+| Goal の範囲内の既存ファイルの内容の変更、通常ファイルの追加 | 許す       | 人が承認した Goal の範囲の内側。権限は広がらない       |
+| Goal の範囲内の削除                                         | グレー     | git と統合ゲートで戻せる。境界を越えない               |
+| Goal の範囲内のモードの変更                                 | グレー     | 実行は VM の中か、人が答えるホストチェックだけ         |
+| 依存の鍵ファイル                                            | グレー     | 再構築は VM の中で、承認済みの宛先だけと通信する       |
+| 件数の目安（16 件）を超える付与                             | グレー     | 境界を越えない。量の多さは人がルールにできる           |
+| `task-registration` の一律のゲート（印なし）                | グレー     | 方針は登録に効くもので、付与は方針を変えない           |
+| human-review パス、保護パス                                 | 人のルール | operator が「人に聞く」と決めたパス                    |
+| パスで決まる委任ルールが人へ回す付与                        | 人のルール | operator が設定したルール                              |
+| 印を付けた一律のゲート、Task の `human` の方針              | 人のルール | 明示して締めた方針（D5：締める変更はどこからでも効く） |
+| Goal の範囲外                                               | 止める     | 人が承認した権限を agent が広げる                      |
+| Goal の範囲外を含む統合                                     | 止める     | 同上。人の直接の答えだけが通す                         |
+| シンボリックリンク                                          | 止める     | ワークスペースの外、ホストを指しうる                   |
+| `.git` の要素、無効なパス                                   | 止める     | ホストの git の制御に届く                              |
+| `.github/`、`.gitmodules`、`.gitattributes`                 | 止める     | CI の秘密、ホストの git のフィルターとサブモジュール   |
+| 大小の衝突                                                  | 止める     | macOS への書き出しで、レビューした木と違う木になる     |
+| パスや差分の中の認証情報                                    | 止める     | 秘密の漏えい                                           |
+| 監査の失敗                                                  | 止める     | 確かな監査の無い特権の副作用                           |
+
 ## 決定
 
-### S0. 範囲の拡張は、人が承認した Goal だけで有効にする
+### S0. 範囲の拡張は既定で有効にし、operator だけが締められる
 
-Goal の内容に任意のフィールド `scopeGrowth` を足す。値は `"within-goal"`
-だけで、無いときは無効とする。S1–S3 は、このフィールドを持つ Goal の Task に
-だけ効く。**根拠は、人が Goal 単位でこの拡張を承認したことである。**
-「Goal の範囲内なら自動登録と同じ」という論拠は使わない（背景を参照）。
+Goal の範囲内での範囲の拡張（S1）は、すべての Goal で既定で有効とする。
+根拠は、Goal の範囲が人の承認した権限であり、その内側で Task を広げても
+agent が自分の権限を広げることにならない点である（設計原則の 1 には
+当たらず、2 の「許す」に当たる）。
 
-- `scopeGrowth` は Goal の内容に入るので、Goal のダイジェストに含まれる。
-  Goal の登録カード（Workplace と CLI）に「Task の範囲を Goal の範囲内で
-  自動で広げる」と示す。
-- `scopeGrowth` を有効にする Goal の `goal-registration` は、人の直接の答え
-  だけが承認できる。ホストはこれを方針の不変条件として扱い、方針が `agent`
-  でも AI の承認と委任された人の答え（会話で operator が委任した Claude Code
-  セッションの答えを含む）を拒む。Concierge と Planner はフィールドを提案に
-  含められるが、自分では有効にできない。
-- 今の方針の下で `scopeGrowth` が効かない場合（S1 の方針の事前評価が常に
-  `policy` で拒む場合。たとえば `task-registration` の明示の既定や
-  `operator-goal` の方針で Task が一律に人へ回る場合）、Goal のカードと
-  Goal 詳細にその旨を示す。
-- 新しい Goal の既定は無効である。operator だけが変えられるプロジェクト設定
-  （ADR 0001 D5 の既定と同じ場所。actor が書けるワークスペースとリポジトリの
-  外）に `scopeGrowthDefault: "within-goal"` を置くと、ホストは新しい Goal の
-  提案の内容にこの値を入れる。入れた値もダイジェストとカードに含まれ、
-  上と同じく人の直接の答えを要する。
-- 既に登録された Goal は無効のままとする。Goal の内容を後から変える経路は
-  この ADR では足さない。必要なら新しい Goal を立てる。Goal の内容の改訂
-  （人の直接の答えで承認）は別の ADR で扱う。
+- operator だけが書けるプロジェクト設定 `scopeGrowth: "off"` で、
+  プロジェクト全体の拡張を止められる。Goal ごとの `off` も同じく operator
+  だけが書ける。どちらも operator socket と operator CLI だけで変えられ、
+  Concierge の Host API と MCP、actor、Goal と Task の内容からは書けない。
+  締める向きの設定なので ADR 0001 D5 に沿う。
+- 設定の変更は `settings.scope-growth-changed` として監査に残す。付与の
+  イベントは、そのときの設定の値を含む。
+- Goal の内容にはフィールドを足さない。
 
 ### S1. Goal の範囲内なら、同じ試行の中でホストが範囲を広げる
 
-`scopeGrowth` が有効な Goal で、Worker が Task の `paths` の外、かつ Goal の
-`scope.paths` の内側のファイルを変更した場合、ホストはそのファイルを
-その候補について**付与**する。Task は失敗せず、同じ試行の候補が検証、
-レビュー、統合提案へ進む。
+Worker が Task の `paths` の外、かつ Goal の `scope.paths` の内側のファイルを
+変更した場合、ホストはそのファイルをその候補について**付与**する。Task は
+失敗せず、同じ試行の候補が検証、レビュー、統合提案へ進む。
 
 **頼み方。** Worker は実行中に頼まない。**変更そのものが要求である。**
 前提で見たとおり、Worker は木全体を編集でき、ホストは終了後に回収した変更を
 調べる。実行中に頼む経路を足す必要はない（[却下した案](#却下した案)を参照）。
-`scopeGrowth` が有効な Goal では、Worker の指示を次のように変える。
+拡張が有効な Goal では、Worker の指示を次のように変える。
 
 - Task の `paths` の内側で作業するのが原則である。
 - 型の追従のように Task を終えるために必要なら、Goal の範囲の内側にある
-  既存のファイルの内容を変えてよく、新しいファイルを足してもよい。ホストは
-  それを監査に残し、レビューと統合の判断に示す。
+  ファイルを変えてよい。ホストはそれを監査に残し、レビューと統合の判断に
+  示す。
 - Goal の範囲は `/review/goal-scope.json` に読み取り専用で渡す。
   プロンプトの引数の上限（`tasks.ts` が 8192 バイトで `prompt-too-large`
   にする）に Goal の 64 パスを含めないためである。
-- 削除、モードの変更、依存の鍵ファイルなど、付与できない変更（S2）が必要なら、
-  その変更をせずに `needs-scope` を使う（S4）。
+- 止めるもの（S2）や人のルール（S3）に当たる変更が必要なら、その変更を
+  せずに `needs-scope` を使う（S4）。
 
 **判定の場所。** `runTask` の Worker コールバックにある範囲の検査で、
-外れたパスを次のように分類する。
-
-| 分類         | 条件                                      |
-| ------------ | ----------------------------------------- |
-| 付与できる   | S2 の条件をすべて満たす                   |
-| 付与できない | Goal の範囲外、または S2 のどれかに当たる |
-| 上限超過     | 付与できるが、S2 の件数の上限を超える     |
-
-外れたパスが**すべて**付与できる場合だけ付与する。付与できないパスか上限超過が
-1 件でもあれば、何も付与せず、今の `path-violation` の流れ（候補の却下と
-次の修正サイクル）に入る。`PathViolation` に任意の `reason`
-（`outside-goal`、`not-enabled`、`policy`、`human-review`、`protected`、
-`environment-key`、`symlink`、`deletion`、`mode`、`case-collision`、
-`invalid`、`limit`）を足し、Worker への却下ノートと Workplace に理由を示す。
-
-**方針の事前評価。** 付与の前に、ホストは「付与した後の Task」（`paths` と
-この候補で付与するパスの和）について、`proposeTask` と同じ登録の結果を
-すべて計算する。`fitsScope`、`#taskPolicy`、Concierge の提案、方針の緩和、
-`operator-delegation` の理由（`operator-goal` の方針、`task-registration` の
-明示の既定、有効なルール）をすべて評価し、ルールは `delegation.ts` の
-`ruleMatches` で、カテゴリ、`maxTokens`、パス（`pathsWithin`、
-`pathsExclude`）を含むすべての条件で評価し直す。付与するのは次のどちらかの
-場合だけである。
-
-- 結果が自動登録（ゲートなし）である。
-- 結果が、この Task を登録した答えと同じである。同じルール ID が同じ結果
-  （同じ答え手の種類と判断）を出す場合に限る。
-
-結果が明示の既定や `operator-goal` の方針による人への回付である場合、
-または新しい答えを要するルールに当たる場合は、付与しない（理由 `policy`）。
-Task の `policies["task-registration"]` が `human` の Task も同じく付与しない。
-付与は Goal と Task の方針を変えず、設定された方針を緩めない
-（[ADR 0001](adr-0001-local-orchestrator.md) D5：緩める変更は前の方針の下で
-承認する）。
-
-一律に人へ回す方針の下でも付与を認めたい operator のために、operator 専用の
-設定を足す。`task-registration` の明示の既定または個々のルールに、
-operator が明示する印 `allowScopeGrowth: true` を付けられる。印が付いた既定や
-ルールによる回付は、上の判定で付与を妨げない（パスの条件で新しく当たる
-ルールは除く）。印は operator socket と operator CLI だけが書け、Concierge の
-Host API と MCP、actor、Goal の内容からは書けない。Goal のフィールドには
-しない。設定の変更は監査に残す。
+外れたパスを S2 と S3 で判定する。外れたパスがどれも止めるものと人のルールに
+当たらない場合だけ付与する。1 件でも当たれば何も付与せず、今の
+`path-violation` の流れ（候補の却下と次の修正サイクル）に入る。
+`PathViolation` に任意の `reason`（`outside-goal`、`disabled`、`policy`、
+`human-review`、`protected`、`symlink`、`git-control`、`caution`、
+`case-collision`、`credential`、`invalid`）を足し、Worker への却下ノートと
+Workplace に理由を示す。グレーに当たるパスは付与し、S8 の記録を残す。
 
 **付与は候補ごと。** 付与は Task の内容（ダイジェストで束縛された承認対象）を
 書き換えない。別の表 `task_scope_grants` に、Task、候補のダイジェスト、
 パスの組で持つ。修正サイクルや再試行で新しい候補ができるたびに、その候補の
 外れたパスを改めて判定し、改めて記録する。前の候補の付与を引き継いで検査を
-省くことはない。件数の上限は Task 全体の異なるパスで数える。
+省くことはない。
 
 **監査が先。** 付与は次の順で確定し、最後まで済んだものだけが効く。
+許すことは記録に頼るので、この順序が「許して記録する」の前提である。
 
-1. SQLite に付与の行（`journaled = 0`）と `task.scope-granted` イベントを
-   同じトランザクションで書く。
+1. SQLite に付与の行（`journaled = 0`）、`task.scope-granted`、S8 の
+   グレーの記録を同じトランザクションで書く。
 2. 統合ジャーナルに `scope.granted` を追記する。
 3. 付与の行を `journaled = 1` にする。
 
@@ -182,8 +180,8 @@ Host API と MCP、actor、Goal の内容からは書けない。Goal のフィ�
 これらを引き継ぐこともない。
 
 **レビューと統合。** Reviewer には `/review/scope-grants.json`（この候補で
-付与したパス）を読み取り専用で渡す。Reviewer は追加の変更が受け入れ条件に
-必要かを判断し、不要なら `revise` で戻せる。
+付与したパスと、グレーの分類）を読み取り専用で渡す。Reviewer は追加の変更が
+受け入れ条件に必要かを判断し、不要なら `revise` で戻せる。
 
 統合提案の `grantedPaths`（[追加するデータとイベント](#追加するデータとイベント)）
 は、提案が渡す値を信用しない。`#assertIntegrationProposal` は同じ
@@ -194,76 +192,94 @@ Host API と MCP、actor、Goal の内容からは書けない。Goal のフィ�
 AI の承認（`APPROVAL_PROMPT` が読む `/review/proposal.json`）にも人にも見える。
 
 **統合の直前の再検査。** 統合する時点で、ホストは `grantedPaths` の各パスに
-S2 の検査を、その時点の human-review、保護パス、プロジェクト設定、Goal の
-`scopeGrowth` で行い直す。当たるものがあれば統合せず、Task を失敗させる。
-退けられた候補（`path-violation`、Reviewer の `revise`、承認の拒否）の付与は
-数えない。最終的な `changedPaths` に無いパスの付与は `grantedPaths` に入れない。
+止めるものと人のルールの検査を、その時点の human-review、保護パス、委任
+ルール、`scopeGrowth` の設定で行い直す。当たるものがあれば統合せず、Task を
+失敗させる。グレーは再検査で止めない（その間に人がグレーを止めるルールに
+した場合は、そのルールが人のルールとして当たる）。退けられた候補
+（`path-violation`、Reviewer の `revise`、承認の拒否）の付与は数えない。
+最終的な `changedPaths` に無いパスの付与は `grantedPaths` に入れない。
 
 Goal の範囲内の変更なので `integrationScopeException` には当たらない。
 統合ゲートの方針は今どおり働く。
 
-### S2. 付与の制限
+### S2. 止めるもの
 
-付与するパスはすべて、次を満たす。
+次に当たるパスは付与しない。設計原則の 1 に当たるためである。
 
-- Goal の `scopeGrowth` が `"within-goal"` である。
-- Goal の `scope.paths` に `allowsPath` で含まれる。
-- S1 の方針の事前評価に通る。
-- `needs-scope` と同じ検証に通る。`validScopeRequestPaths`
-  （`scope-request.ts`）の条件（`:`、前後の空白、端末制御文字、末尾の `/`、
-  折りたたんだ大小の重複、`.git` の要素を拒み、`treePath` に通る）と、
-  `slashlessDirectories` によるディレクトリの拒否を使う。
-- 大小を折りたたんだ形（`foldTreePath`）が、base の木にある別のエントリとも、
-  同じ候補が追加する他のパスとも衝突しない。
-- 認証情報の検査に通る。`needs-scope` と同じく、パスと JSON にしたパスを
-  `CredentialScanner` に渡す。当たれば付与せず、今の `path-violation` と
-  同じく検査の失敗として扱う。
-- human-review パスに当たらない。プロジェクトの設定と
-  `DEFAULT_HUMAN_REVIEW_PATHS`（`AGENTS.md`、`.agent-bootstrap/` など）の
-  両方で判定する。
-- `supersedePathNeedsCaution` に当たらない（`.github/`、`.gitmodules`、
-  `.gitattributes`）。
-- 保護パス（`readProtectedPaths`）に当たらない。
-- 有効な環境アダプターの鍵ファイルに当たらない（`bun.lock`、
-  `package.json`、ワークスペースのマニフェスト、`mise.toml`、`mise.lock`。
-  `environments/bun.ts` の `keyFiles` と `layers.ts` から求める）。一覧は
-  base ではなく**候補の木**から求め直すので、候補が新しく足すマニフェストも
-  鍵ファイルとして扱う。依存の変更は `needs-scope` で頼む。
-- 変更の種類が、既存のファイルの内容の変更（モードは同じ）か、通常の
-  ファイル（`100644`）の追加である。削除、モードの変更、シンボリックリンクは
-  付与しない。
-- Executor の Task である（置き換えと同じく `actor === "Executor"`）。
+- **Goal の範囲外。** `allowsPath(goal.scope.paths, path)` に通らない。
+  人が承認した権限を agent が広げることになる。統合でも今どおり人の直接の
+  答えだけが通す（`integrationScopeException`）。
+- **シンボリックリンク**の追加、変更、削除。ワークスペースの外やホストを
+  指しうる。
+- **`.git` の要素と無効なパス。** `needs-scope` と同じ検証を使う。
+  `validScopeRequestPaths`（`scope-request.ts`）の条件（`:`、前後の空白、
+  端末制御文字、末尾の `/`、折りたたんだ大小の重複、`.git` の要素を拒み、
+  `treePath` に通る）と、`slashlessDirectories` によるディレクトリの拒否で
+  ある。
+- **`supersedePathNeedsCaution` に当たるパス**（`.github/`、`.gitmodules`、
+  `.gitattributes`）。`.github/` のワークフローは push の後に CI の秘密を
+  持って動く。`.gitmodules` と `.gitattributes` はホストの git の取得や
+  フィルターに効く。
+- **大小の衝突。** 大小を折りたたんだ形（`foldTreePath`）が、base の木にある
+  別のエントリとも、同じ候補が追加する他のパスとも衝突する。macOS への
+  書き出しで片方が他方を上書きし、レビューした木と違う木になる。
+- **認証情報。** `needs-scope` と同じく、パスと JSON にしたパスを
+  `CredentialScanner` に渡す。差分は今どおり `scanCandidate` で調べる。
+- **拡張が無効。** S0 の設定で `off` になっている。
+- **Executor 以外の Task。** 置き換えと同じく `actor === "Executor"` に限る。
 
-件数は Task ごとに付与した異なるパスを **16** までとする（初期値。G18 の
-8 件に余裕を持たせた）。さらに `paths` と付与の合計は Task の `paths` の上限と
-同じ 64 件までとする。
+監査が書けない場合は S1 のとおり閉じる。
 
-`hasDerivedLockConflict`（`tasks.ts`）は、Task の `paths` に加えて、
-その候補の有効な付与を見て判定する。鍵ファイル自体は付与しないが、付与した
-パスがワークスペースの判定に入るためである。
+### S3. 人のルールは効き続ける
 
-### S3. human-review パスは自動で付与しない
+operator が設定したルールは、人の判断としてこれまでどおり効く。次に当たる
+パスは付与しない。
 
-`scopeGrowth` が有効でも、human-review パスは付与しない。Worker がそれを
-変更すると今の `path-violation` になる。Worker はそのパスを編集せずに
-`needs-scope` で頼み、人が置き換えで足す。足した後の統合は、今どおり
-human-review の直接の人の答えを要する。S2 の他の除外（注意が要るパス、
-保護パス、鍵ファイル）も同じ扱いとする。
+- **human-review パス。** プロジェクトの設定と `DEFAULT_HUMAN_REVIEW_PATHS`
+  （`AGENTS.md`、`.agent-bootstrap/` など）の両方で判定する。Worker はその
+  パスを編集せずに `needs-scope` で頼み、人が置き換えで足す。足した後の統合は
+  今どおり human-review の直接の人の答えを要する。
+- **保護パス**（`readProtectedPaths`）。
+- **パスで決まる委任ルール。** 付与の前に、ホストは「付与した後の Task」
+  （`paths` とこの候補で付与するパスの和）を、`delegation.ts` の
+  `ruleMatches` でカテゴリ、`maxTokens`、パス（`pathsWithin`、
+  `pathsExclude`）を含むすべての条件で評価し直す。付与によって新しく当たる
+  ルール、または結果が変わるルールが人へ回すなら、付与しない（理由
+  `policy`）。この Task を登録した答えと同じルール ID が同じ結果を出す場合は
+  妨げない。
+- **明示して締めた方針。** Task の `policies["task-registration"]` が
+  `human` の Task には付与しない。ADR 0001 D5 は、締める変更をどこから
+  来ても効かせる。
+
+**一律のゲート。** `task-registration` の明示の既定や `operator-goal` の方針で、
+範囲内の Task が一律に人へ回る場合がある。これは Task の**登録**についての
+方針であり、登録は既に済んでいる。付与はどの方針も変えないので、D5 の
+「下の層から方針を緩める」には当たらない。そこで、一律のゲートは次のように
+扱う。
+
+- operator が既定またはルールに印 `bindsScopeGrowth: true` を付けた場合は、
+  人のルールとして付与を止める（理由 `policy`）。Goal の詳細には、拡張が
+  この方針の下で効かないことを示す。
+- 印が無い場合は付与を許し、S8 のグレーの記録（分類 `uniform-gate`）を残す。
+
+印は operator socket と operator CLI だけが書け、Concierge の Host API と
+MCP、actor、Goal の内容からは書けない。変更は監査に残す。
 
 ### S4. Goal の範囲外を頼むとき、途中の変更を残す
 
-Goal の範囲外のファイル、または S2 で付与できない変更が必要になった Worker
-は、それまでの変更を残したまま `needs-scope.json` を書いて止まってよい。
-これは `scopeGrowth` の有無によらない。
+止めるもの（S2）か人のルール（S3）に当たる変更が必要になった Worker は、
+それまでの変更を残したまま `needs-scope.json` を書いて止まってよい。
 
 **ホストの判定。** `#produceTree` で、変更が 1 件以上あり、正常終了し、
 `needs-scope.json` がある場合に、次をすべて確かめる。
 
 1. 要求が今の検証（`validateScopeRequest`）に通る。ただし「すでに許されて
-   いるパスを除く」判定は、Task の `paths` と S2 で付与できるパスの和で行う。
-   残りが 0 件なら新しい理由 `all-grantable` で無効とする。
-2. 途中の変更のパスがすべて、Task の `paths` か S2 で付与できるパスである
-   （削除、モードの変更、鍵ファイルなどは途中の変更にも含められない）。
+   いるパスを除く」判定は、Task の `paths` と S1 で付与できるパスの和で行う。
+   残りが 0 件なら新しい理由 `all-grantable` で無効とする（付与できるなら
+   頼む必要が無い）。
+2. 途中の変更のパスがすべて、Task の `paths` か S1 で付与できるパスである。
+   止めるものと人のルールに当たる変更は、途中の変更にも含められない。
+   グレーに当たる変更は含めてよい。
 3. 途中の変更の差分が認証情報の検査に通る（`inspectWorkerTree` と
    `scanCandidate` の既存の検査）。
 4. 差分が上限（初期値：64 ファイル、1 MiB）以内である。
@@ -314,7 +330,7 @@ Goal の範囲外のファイル、または S2 で付与できない変更が�
 2. 競合したら持ち越しを使わず、素の先頭から試行を始める（`carry.rejected`、
    理由 `conflict`）。今と同じ結果になるので Task は失敗させない。
 3. 適用した結果を Worker の出力と同じく検査する。新しい Task の `paths`、
-   シンボリックリンク、認証情報を調べる。どれかに当たれば 2 と同じく使わない。
+   S2 の止めるもの、認証情報を調べる。どれかに当たれば 2 と同じく使わない。
 4. 結果の差分のダイジェストを `carry.applied` として試行ごとに記録し、
    結果を `prepareWorkspace` の `previous` として渡す。これは修正サイクルが
    前の候補から始めるのと同じ仕組みである。候補の差分は今どおり Goal
@@ -346,7 +362,6 @@ Worker には `/review/carried.diff`（検査済みの差分）を読み取り�
 Task の分解（`task-decomposition`）の前に、ホストは Goal の範囲にあるファイルを
 import している利用側のファイルの一覧を作り、Planner の `request.json` に
 `reverseImports` として渡す。**助言だけであり、何も付与しない。**
-`scopeGrowth` の有無によらない。
 
 - 計算はホストの新しいモジュール `src/local-orchestrator/reverse-imports.ts`
   が、計画に使うコミットの git オブジェクトから行う。リポジトリのコードや
@@ -375,54 +390,96 @@ import している利用側のファイルの一覧を作り、Planner の `req
 
 - **Worker と Reviewer の指示。** 今の Worker の指示「only within the
   Task's allowed paths」と Reviewer の「against ... allowed paths」は S1 と
-  食い違う。PR ① で、`scopeGrowth` が有効な Goal の Task だけ S1 の文面に
-  変え、Reviewer には `/review/scope-grants.json` を渡す。
+  食い違う。PR ① で、拡張が有効な Goal の Task について S1 の文面に変え、
+  Reviewer には `/review/scope-grants.json` を渡す。
 - **置き換え時の付与。** 付与は置き換えの Task に引き継がない。置き換え
   フォームに付与済みのパスを入れておき、人が確定すれば Task の `paths` に
   なる。
 - **持ち越しの当て直し。** 置き換えの Task の各試行で持ち越しを当て直す。
   持ち越しが悪ければ、人は持ち越しなしで置き換え直せる。
-- **委任された答え。** 委任された人の答えでは `scopeGrowth` を有効にできない
-  （S0）。
-
-## 信頼と監査の境界
-
-- **拡張を有効にするのは人だけ。** `scopeGrowth` は Goal のダイジェストに
-  含まれ、人の直接の答えでしか承認できない（S0）。Concierge、Planner、AI の
-  承認者、委任された答えはこれを有効にできない。既定は無効で、既定を変えられる
-  のは operator だけの設定である。
-- **Worker が自分の範囲を広げる。** 付与の上限は人が承認した Goal の範囲で
-  ある。付与は Goal の範囲、ゲートの方針、予算を変えない。登録の結果が自動登録か、Task を登録した答えと同じでなければ付与しない（S1）ので、設定された方針を緩めない（ADR 0001
-  D5）。件数の上限、`needs-scope` と同じ検証、大小の衝突、human-review・
-  保護パス・注意が要るパス・鍵ファイル・削除・モード・シンボリックリンクの
-  除外がかかる。付与は監査とジャーナルの両方に確定してから効き、Reviewer、
-  統合の承認者（AI でも人でも）、Workplace に示す。統合では `grantedPaths` を
-  ホストが計算し、記録済みの付与と照合し、その時点の設定で検査し直す。
-- **リポジトリの内容によるプロンプトインジェクション。** 悪意あるファイルが
-  Worker に Goal の範囲内の別のファイルの編集を促しうる。今は Task の
-  `paths` の内側で同じことが起きうる。S1 は、人が有効にした Goal で、その面を
-  Goal の範囲まで広げる。上の制限、Reviewer の判断、統合ゲート、ダイジェストの
-  束縛で抑える。依存の鍵ファイルを除くので、付与を通じて環境の作り直しは
-  起きない。逆参照の一覧はリポジトリ由来の信頼しないデータであり、ホストは
-  コードを実行せず、線形時間で走査し、件数とサイズを制限し、検証済みの
-  パスだけを出す。自由なテキストは含めない。一覧は何も許可しない。持ち越しの
-  変更は信頼しない Worker の出力であり、堅くした git で適用し、新しい base で
-  検査し直し、通常の候補としてレビューと承認を通る。持ち越しコミットの
-  メッセージはホストの固定文である。
-- **human-review パス。** 自動では付与しない（S3）。統合では今どおり
-  operator UI の直接の人の答えを要する。
-- **Concierge と AI の承認者は Goal の範囲外を付与できない。** 付与は
-  ホストの機械的な判定だけが行い、actor が付与を頼む API は足さない。
-  Goal の範囲外を Task に足せるのは今どおり operator UI の置き換えだけである。
-  Goal の範囲外を含む統合は今どおり直接の人の答えを要する
-  （`integrationScopeException`）。AI の統合承認者が承認できるのは、人が
-  有効にした Goal の範囲内の付与だけである。
-- **監査が失敗したら閉じる。** 付与と持ち越しは、SQLite と統合ジャーナルの
-  両方に確定した後にだけ効く。途中で失敗したら取り消すか捨てる（S1、S4）。
+- **鍵ファイルとロック。** `hasDerivedLockConflict`（`tasks.ts`）は、Task の
+  `paths` に加えて、その候補の有効な付与を見て判定する。鍵ファイルの一覧は
+  base ではなく**候補の木**から求め直すので、候補が新しく足すマニフェストも
+  鍵ファイルとして扱う。
 - **ホストチェックの承認の持ち越し。** 承認された候補より後に記録された付与が
   1 件でもあれば、その Task の承認の持ち越し（ホストチェックの ADR の追記）を
   使えなくする。前後は時刻ではなく、監査のイベントと統合ジャーナルの順序で
   決める。人がその候補について改めて答える。
+
+### S8. グレーの記録
+
+グレーに当たる付与ごとに、ホストは次のイベントを `task.scope-granted` と
+同じトランザクションで SQLite に書く。書けなければ S1 のとおり付与しない。
+ルールの候補を集めて示す仕組みと画面は、後の別の ADR で決める。この ADR が
+決めるのは、出すイベントの形だけである。
+
+- 種類：`policy.gray-allowed`
+- `category`：`scope-growth.deletion`、`scope-growth.mode`、
+  `scope-growth.environment-key`、`scope-growth.count`、
+  `scope-growth.uniform-gate` のどれか。
+- `reason`：ホストが決める固定の短い説明の識別子（例：
+  `deletion-within-goal`）。agent の書いた文は入れない。
+- `subject`：`{ kind: "task", id }`。`goalId`、`executionId`、
+  `candidateDigest` を添える。
+- `paths`：該当するパス（最大 20 件。`boundedPathViolation` と同じく制御文字を
+  エスケープし、認証情報の検査に通す）。
+- `ruleHint`：人がルールにするときの下書き。`{ action: "scope-growth",
+category, pathsWithin }` の形で、`pathsWithin` は該当するパスの共通の
+  ディレクトリとする。下書きであり、何も設定しない。
+- `settings`：そのときの `scopeGrowth` の設定と、一律のゲートの有無。
+
+各分類の根拠は次のとおり。
+
+- **削除**（`scope-growth.deletion`）：Goal の範囲内であり、git の履歴と
+  統合ゲートで戻せる。
+- **モードの変更**（`scope-growth.mode`）：実行のビットを立てても、実行
+  されるのは VM の中の検証か、人が答えるホストチェックだけである。
+- **依存の鍵ファイル**（`scope-growth.environment-key`）：変わると環境が
+  作り直されるが、作り直しは VM の中で行い、外への通信は承認済みの宛先に
+  限られる。VM の境界を越えず、取り消せない外部への影響も無い。依存の中身は
+  候補の差分（`bun.lock`）としてレビューと統合ゲートに示される。ホスト
+  チェックが `package.json` のスクリプトを動かす場合も、ホストチェックは
+  今どおり人の答えを要する。よって止めずにグレーとする。宛先の許可が
+  広がった場合は、この判断を見直す。
+- **件数**（`scope-growth.count`）：1 つの Task で付与した異なるパスが 16 件
+  （初期値。G18 の 8 件に余裕を持たせた）を超えたら、超えた付与に付ける。
+  上限としては止めない。候補の大きさは今どおり回収の上限
+  （`collectedTreeBytes` など）で抑える。
+- **一律のゲート**（`scope-growth.uniform-gate`）：S3 のとおり。
+
+## 信頼と監査の境界
+
+- **Worker が自分の範囲を広げる。** 付与の上限は人が承認した Goal の範囲で
+  あり、付与は Goal の範囲、ゲートの方針、予算を変えない。Goal の範囲外は
+  止める（S2）。operator のルールは効き続ける（S3）。付与は監査とジャーナルの
+  両方に確定してから効き、Reviewer、統合の承認者（AI でも人でも）、
+  Workplace に示す。統合では `grantedPaths` をホストが計算し、記録済みの付与と
+  照合し、その時点の設定とルールで検査し直す。これらが「許して記録する」を
+  信頼できるものにする。
+- **D5 との関係。** D5 は下の層から方針を緩めることを禁じる。付与は方針を
+  変えず、登録の方針は既に済んだ登録に効くものである。operator が締めた方針
+  （印を付けた一律のゲート、Task の `human`、パスのルール）は付与を止める。
+  拡張を止める設定と印は operator だけが書ける。
+- **リポジトリの内容によるプロンプトインジェクション。** 悪意あるファイルが
+  Worker に Goal の範囲内の別のファイルの編集を促しうる。今は Task の
+  `paths` の内側で同じことが起きうる。S1 はその面を Goal の範囲まで広げる。
+  止めるもの、人のルール、Reviewer の判断、統合ゲート、ダイジェストの束縛で
+  抑え、グレーは記録して人がルールにできるようにする。逆参照の一覧は
+  リポジトリ由来の信頼しないデータであり、ホストはコードを実行せず、
+  線形時間で走査し、件数とサイズを制限し、検証済みのパスだけを出す。自由な
+  テキストは含めない。一覧は何も許可しない。持ち越しの変更は信頼しない
+  Worker の出力であり、堅くした git で適用し、新しい base で検査し直し、
+  通常の候補としてレビューと承認を通る。持ち越しコミットのメッセージは
+  ホストの固定文である。
+- **Concierge と AI の承認者は Goal の範囲外を付与できない。** 付与は
+  ホストの機械的な判定だけが行い、actor が付与を頼む API は足さない。
+  Goal の範囲外を Task に足せるのは今どおり operator UI の置き換えだけである。
+  Goal の範囲外を含む統合は今どおり直接の人の答えを要する
+  （`integrationScopeException`）。拡張を止める設定と印も actor からは
+  書けない。
+- **監査が失敗したら閉じる。** 付与、グレーの記録、持ち越しは、SQLite と
+  統合ジャーナルの両方に確定した後にだけ効く。途中で失敗したら取り消すか
+  捨てる（S1、S4）。
 - **TOCTOU。** 付与は候補のダイジェストに、持ち越しは持ち越しコミットと差分の
   ダイジェストに束縛する。置き換えの確定は `carry.digest` を内容に含める。
   統合は `grantedPaths` を同じトランザクションで計算し、直前に検査し直す。
@@ -431,17 +488,18 @@ import している利用側のファイルの一覧を作り、Planner の `req
 
 SQLite（次のスキーマ版で追加）：
 
-- `GoalContent` に任意の `scopeGrowth`（`"within-goal"`）を足す。プロジェクト
-  設定に operator 専用の `scopeGrowthDefault` を足す。`task-registration` の
-  明示の既定と委任ルールに operator 専用の印 `allowScopeGrowth` を足す。
-- 表 `task_scope_grants`：`task_id`、`candidate_digest`、`path`、
-  `execution_id`、`retries`、`revision`、`journaled`、`revoked_at`、`at`。
-  主キーは `(task_id, candidate_digest, path)`。
+- operator 専用の設定：プロジェクトと Goal ごとの `scopeGrowth`（`"off"` で
+  止める。既定は有効）。`task-registration` の明示の既定と委任ルールに印
+  `bindsScopeGrowth` を足す。変更はイベント `settings.scope-growth-changed`。
+- 表 `task_scope_grants`：`task_id`、`candidate_digest`、`path`、`gray`
+  （分類、無ければ空）、`execution_id`、`retries`、`revision`、`journaled`、
+  `revoked_at`、`at`。主キーは `(task_id, candidate_digest, path)`。
 - 表 `task_carries`：`task_id`、`retries`、`base`、`commit`、`digest`、
   `paths_json`、`bytes`、`at`。
 - イベント `task.scope-granted`：`executionId`、`retries`、`revision`、
-  `paths`、`candidateDigest`、`total`、`limit`。
+  `paths`、`candidateDigest`、`total`、`settings`。
   `task.scope-grant-revoked`：`candidateDigest`、`paths`、`cause`。
+- イベント `policy.gray-allowed`（S8）。
 - イベント `task.carry-recorded`：`commit`、`base`、`digest`、`paths`、
   `bytes`。`task.carry-dropped`：`cause`（`too-large`、`audit`）。
 - イベント `task.carry-applied`（`digest`）と `task.carry-rejected`
@@ -464,28 +522,32 @@ SQLite（次のスキーマ版で追加）：
 
 ## Workplace の表示
 
-- **Goal の登録カードと Goal 詳細。** `scopeGrowth` の有無を示す。有効な
-  提案のカードは、人の直接の答えが要ることを示す。
 - **Task 詳細。** 「自動で足した範囲」として候補ごとの付与済みのパス、付与した
-  試行と修正サイクル、`n / 16` を示す。取り消した付与は取り消したと示す。
-  `path-violation` では各パスに理由を添える。
-- **統合の差分。** `proposal-files.ts` のファイルごとの印に `granted` を
-  足し、「自動追加」の印を付ける。並び順では範囲外、human-review と同じく
-  先頭へ寄せる。統合の判断画面に付与の件数と持ち越しの有無を示す。
+  試行と修正サイクル、件数を示す。グレーの付与には分類の印を付ける。
+  取り消した付与は取り消したと示す。`path-violation` では各パスに理由を
+  添える。
+- **統合の差分。** `proposal-files.ts` のファイルごとの印に `granted` と
+  グレーの分類を足し、「自動追加」の印を付ける。並び順では範囲外、
+  human-review と同じく先頭へ寄せる。統合の判断画面に付与の件数、グレーの
+  件数、持ち越しの有無を示す。
+- **Goal 詳細。** 拡張が `off` か、印を付けた一律のゲートで効かない場合は
+  その旨を示す。逆参照の一覧のうち Goal の範囲外の利用側を「範囲外の参照元」
+  として示す（S6）。
 - **`needs-scope` の失敗。** 持ち越しがあれば「途中の変更 n ファイル」と
   差分を示す。置き換えフォームに「途中の変更を引き継ぐ」を出し、プレビューで
   持ち越しの差分、ファイル、ダイジェストを示す。
 - **置き換えの Task。** 「引き継ぎ：適用済み」または「競合で使わず」を示し、
   置き換え元へのリンクと合計の使用量を示す。
-- **Goal 詳細。** 逆参照の一覧のうち Goal の範囲外の利用側を
-  「範囲外の参照元」として示す（S6）。
+- **ルールの候補。** `policy.gray-allowed` を集めて示す画面は後の ADR で
+  決める。それまでは Task 詳細と統合の差分の印、`events` で見られる。
 
 ## 移行と互換
 
-- 既存の Goal は `scopeGrowth` を持たないので無効のままとし、今の挙動を
-  変えない。新しい Goal も、operator が既定を変えない限り無効である。
-- `scopeGrowth`、`grantedPaths`、`carry` の無い既存の Goal、統合提案、Task は
-  有効なままとする。検証関数は欠けたフィールドを受け付ける。
+- PR ① が入ると、既定で有効なので、走っている Goal も含めて次の試行から
+  拡張が効く。今の挙動を保ちたい operator は、更新の前に `scopeGrowth: "off"`
+  を設定できる。
+- `grantedPaths`、`carry` の無い既存の統合提案と Task は有効なままとする。
+  検証関数は欠けたフィールドを受け付ける。
 - 持ち越しの無い既存の `needs-scope` の証拠は、今どおり `worker-signal` の
   置き換えに使える。
 - 新しいジャーナルの種類とスキーマ版は前に戻せない。古いバージョンへ戻す
@@ -500,10 +562,17 @@ SQLite（次のスキーマ版で追加）：
 
 ## 却下した案
 
-- **「Goal の範囲内なら自動登録と同じ」を根拠に、全 Goal で既定で有効に
-  する。** 自動登録は委任ルール、Goal と Task の方針、提案の出どころでも
-  ゲートに回る（背景を参照）。この論拠は成り立たない。人が Goal 単位で
-  有効にする形にした。
+- **Goal ごとに人が拡張を有効にする（前の版の S0）。** Goal の範囲は既に人が
+  承認した権限であり、その内側の拡張は agent が権限を広げることにならない。
+  人に聞く回数を増やすだけなので、設計原則の 2 に従い既定で許す。
+- **「Goal の範囲内なら自動登録と同じ」を根拠にする。** 自動登録は委任ルール、
+  Goal と Task の方針、提案の出どころでもゲートに回るので、この論拠は
+  成り立たない。根拠は Goal の範囲が人の承認した権限であることに置く。
+- **一律のゲートの下では常に付与を止める。** 一律のゲートは登録の方針であり、
+  付与は方針を変えない。止めたい operator は印を付けられる。印が無ければ
+  グレーとして記録し、人がルールにできる。
+- **削除、モードの変更、依存の鍵ファイル、件数の上限を止める（前の版）。**
+  どれも設計原則の 1 に当たらない。グレーとして記録する。
 - **実行中にファイルで頼み、ホストが読みに行く。** Microsandbox
   アダプターはゲストのファイルを終了後にしか回収しない。`codex exec` と
   `claude -p` は一度きりの実行で、返事を待つ仕組みが無い。待つ間 VM と
@@ -520,12 +589,11 @@ SQLite（次のスキーマ版で追加）：
   後の候補の権限になる。候補ごとに判定し直す。
 - **統合提案が渡す `grantedPaths` を使う。** 提案の内容は検証の対象であって
   権限の出どころではない。ホストが計算し、記録と照合する。
-- **削除、モードの変更、依存の鍵ファイルも付与する。** 影響が大きく、環境の
-  作り直しを伴う。`needs-scope` と置き換えで人が判断する。
 - **Task の `paths` だけを sparse checkout する。** 利用側のファイルが
   読めなくなり、型の追従が分からない。
 - **Goal の範囲外も自動で付与する、または AI の承認で付与する。** Goal の
-  範囲は人の承認した境界であり、ADR 0001 D5 と統合の不変条件に反する。
+  範囲は人の承認した境界であり、その外は agent が自分の権限を広げることに
+  なる。ADR 0001 D5 と統合の不変条件にも反する。
 - **持ち越しのパッチをゲストに当てさせる。** 適用がゲストの制御下に入る。
   ホストの堅くした git で適用し、検査する。
 - **持ち越しが競合したら Task を失敗させる。** 素の base から始めるのは
@@ -542,6 +610,8 @@ SQLite（次のスキーマ版で追加）：
    見直す。
 2. **逆参照の範囲。** TS/JS 以外の言語と、Goal の設計（`goal-design`）の段で
    範囲の候補として使うことは後に回す。
+3. **ルールの候補の集め方と画面。** `policy.gray-allowed` をまとめ、人が
+   止める・許す・聞くのルールに変える仕組みは別の ADR で決める。
 
 ## 展開
 
@@ -550,10 +620,9 @@ SQLite（次のスキーマ版で追加）：
 受ける（[CONTRIBUTING.md](../../CONTRIBUTING.md)）。テストはローカルの
 フィクスチャと偽の agent を使う。
 
-1. **PR ①（S0–S3）。** Goal の `scopeGrowth` と `scopeGrowthDefault`、人の
-   直接の答えの不変条件、登録カードと効かない場合の表示、`allowScopeGrowth`。
-   付与の判定と方針の事前評価、候補ごとの
-   表とイベント、SQLite → ジャーナル → `journaled` の順序と取り消し、
+1. **PR ①（S0–S3、S7、S8）。** `scopeGrowth` の設定と `bindsScopeGrowth`
+   の印。止めるもの、人のルール、グレーの判定。候補ごとの表とイベント、
+   `policy.gray-allowed`、SQLite → ジャーナル → `journaled` の順序と取り消し、
    `PathViolation.reason`、`hasDerivedLockConflict`、Worker と Reviewer の
    指示、`#assertIntegrationProposal` での `grantedPaths` の計算と照合、統合の
    直前の再検査、ホストチェックの承認の持ち越しの無効化、Task 詳細と統合の
@@ -565,5 +634,5 @@ SQLite（次のスキーマ版で追加）：
 3. **PR ③（S6）。** `reverse-imports.ts`、Planner の `request.json` と契約、
    Goal 詳細の表示。
 
-各 PR の後、`scopeGrowth` を有効にした G18 と同じ形の Goal（生成コードと
-利用側の追従）を wadachi で走らせ、結果を記録する。
+各 PR の後、G18 と同じ形の Goal（生成コードと利用側の追従）を wadachi で
+走らせ、結果を記録する。
