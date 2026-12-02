@@ -1,5 +1,26 @@
 # Trust boundaries
 
+## Design principle: stop, allow, record
+
+1. **Stop what is truly dangerous.** Limit hard stops to actions that are
+   irreversible or break a trust boundary:
+   - leaking secrets or credentials;
+   - crossing a VM boundary (touching the host, unapproved network access,
+     private networks or cloud metadata);
+   - irreversible external effects (protected-branch integration,
+     publication, remote deletion);
+   - an agent widening its own authority (loosening approval policy from a
+     lower layer, or acting for a human-only gate);
+   - a privileged side effect without durable audit.
+2. **Allow everything else.** Do not ask a human; record it.
+3. **Allow the gray zone and record it.** Record the reason and a category,
+   and collect these records in Workplace as rule candidates. A human then
+   turns a candidate into a rule: stop, allow, or ask.
+
+Fail closed when the audit write fails. Allowing an action relies on its
+record. Review existing human gates that fall outside the hard stops one at
+a time, each through an ADR or a pull request.
+
 The human authorizes integration through the trusted host. The host owns
 authoritative task and invocation state, workspaces, approvals, audit events,
 and artifact storage. These stores must live outside writable sandbox storage.
