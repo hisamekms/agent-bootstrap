@@ -321,41 +321,123 @@ test("automatic decomposition waits and retries before pinning a dependent Goal"
   assert.equal(store.goalDecomposition(dependent)?.status, "succeeded");
 });
 
-test("unexpected read and audit errors fail closed before decomposition admission", async () => {
-  for (const phase of ["read", "audit"]) {
+{
+  test("an unexpected fresh read error defers only its Goal", async () => {
+    using state = orchestratorFixture("local-runner-");
+    const { store } = state;
+    const dependency = registerGoal(store);
+    const dependent = registerGoal(store, { ...goal, dependsOn: [dependency] });
+    const other = registerGoal(store);
+    using db = new Database(state.filename);
+    db.query("UPDATE goals SET status = 'done' WHERE id = ?").run(dependency);
+    const commit = "b".repeat(40);
+    let now = 0;
+    let freshReads = 0;
+    const work = runner(store, {
+      clock: () => now,
+      currentMain: async (options) => {
+        if (options?.fresh && ++freshReads === 1)
+          throw new Error("unexpected read failure");
+        return commit;
+      },
+      runPlanner: async (_, id) => response(id, { tasks: [task] }),
+    });
+    await work.drain();
+    assert.equal(store.goalDecomposition(other)?.status, "succeeded");
+    assert.equal(store.goalDecomposition(dependent)?.executionId, null);
+    assert.equal(store.getGoal(dependent)?.planningCommit, null);
+    now = 14_999;
+    await work.drain();
+    assert.equal(freshReads, 1);
+    assert.deepEqual(
+      store
+        .listEvents({ subjectId: dependent, limit: 20 })
+        .filter(({ kind }) => kind === "goal.planning-pin-deferred")
+        .map(({ data }) => data),
+      [{ code: "unexpected" }],
+    );
+    now++;
+    await work.drain();
+    assert.equal(freshReads, 2);
+    assert.equal(store.goalDecomposition(dependent)?.status, "succeeded");
+    assert.equal(store.getGoal(dependent)?.planningCommit, commit);
+  });
+}
+
+test("a failed pin audit rolls back the pin and quarantines the store writer", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  const dependency = registerGoal(store);
+  const dependent = registerGoal(store, { ...goal, dependsOn: [dependency] });
+  using db = new Database(state.filename);
+  db.query("UPDATE goals SET status = 'done' WHERE id = ?").run(dependency);
+  db.exec(`CREATE TRIGGER fail_planning_pin BEFORE INSERT ON events
+    WHEN NEW.kind = 'goal.planning-pinned' AND NEW.subject_id = '${dependent}'
+    BEGIN SELECT RAISE(ABORT, 'audit failed'); END`);
+  const work = runner(store, {
+    clock: () => 0,
+    currentMain: async () => "b".repeat(40),
+    runPlanner: async (_, id) => response(id, { tasks: [task] }),
+  });
+  // The pin step itself does not throw out of the drain; the quarantined
+  // writer then fails closed on the next write, as for any failed audit.
+  await work.drain().catch(() => {});
+  assert.equal(store.goalDecomposition(dependent)?.executionId, null);
+  assert.equal(store.getGoal(dependent)?.planningCommit, null);
+  assert.throws(
+    () => store.recordGoalCommit(dependent, "c".repeat(40), "planning"),
+    { code: "write-failed" },
+  );
+});
+
+test(
+  "automatic decomposition uses the Goal base pinned while the fresh read is pending",
+  { timeout: 5_000 },
+  async () => {
     using state = orchestratorFixture("local-runner-");
     const { store } = state;
     const dependency = registerGoal(store);
     const dependent = registerGoal(store, { ...goal, dependsOn: [dependency] });
     using db = new Database(state.filename);
     db.query("UPDATE goals SET status = 'done' WHERE id = ?").run(dependency);
-    const failure = new Error(`unexpected ${phase} failure`);
-    if (phase === "audit")
-      db.exec(`CREATE TRIGGER fail_planning_pin BEFORE INSERT ON events
-        WHEN NEW.kind = 'goal.planning-pinned'
-        BEGIN SELECT RAISE(ABORT, 'audit failed'); END`);
+    const main = "a".repeat(40);
+    const pinned = "b".repeat(40);
+    const entered = Promise.withResolvers<void>();
+    const fresh = Promise.withResolvers<string>();
+    const planned: Array<{ goalId: string; commit: string }> = [];
     const work = runner(store, {
-      currentMain: async () => {
-        if (phase === "read") throw failure;
-        return "b".repeat(40);
+      currentMain: async (options) => {
+        if (!options?.fresh) return main;
+        entered.resolve();
+        return fresh.promise;
       },
-      runPlanner: async () => assert.fail("unexpected Planner"),
+      runPlanner: async (plan, id) => {
+        const request = JSON.parse(file(plan, "request.json"));
+        planned.push({
+          goalId: request.goal.id,
+          commit: request.repositoryCommit,
+        });
+        return response(id, { tasks: [task] });
+      },
     });
-    await assert.rejects(work.drain(), (error) =>
-      phase === "read"
-        ? error === failure
-        : error instanceof OrchestratorStoreError &&
-          error.code === "write-failed",
-    );
-    assert.deepEqual(store.goalDecomposition(dependent), {
-      executionId: null,
-      blockedReason: null,
-      status: null,
-      retryable: false,
-    });
-    assert.equal(store.getGoal(dependent)?.planningCommit, null);
-  }
-});
+    const drained = work.drain();
+    await Promise.race([
+      entered.promise,
+      drained.then(() => assert.fail("fresh read did not start")),
+    ]);
+    store.recordGoalCommit(dependent, pinned, "base");
+    fresh.resolve(main);
+    await drained;
+    assert.equal(store.goalDecomposition(dependent)?.status, "succeeded");
+    const later = registerGoal(store);
+    await work.drain();
+    assert.equal(store.goalDecomposition(later)?.status, "succeeded");
+    assert.deepEqual(planned, [
+      { goalId: dependent, commit: pinned },
+      { goalId: later, commit: main },
+    ]);
+  },
+);
 
 test("a Goal discarded during a fresh read is not pinned or enqueued", async () => {
   using state = orchestratorFixture("local-runner-");

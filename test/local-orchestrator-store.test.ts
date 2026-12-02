@@ -232,6 +232,26 @@ function goalId(content: unknown = goal): string {
   return registered.goalId;
 }
 
+test("active-only pinning accepts an existing different Goal pin without writing", () => {
+  for (const kind of ["planning", "base"] as const) {
+    const id = goalId();
+    const pinned = "a".repeat(40);
+    const stale = "b".repeat(40);
+    store.recordGoalCommit(id, pinned, kind);
+    const before = store.getGoal(id);
+    const events = store.listEvents({ subjectId: id, limit: 20 });
+    assert.equal(
+      store.recordGoalCommit(id, stale, "planning", { activeOnly: true }),
+      true,
+    );
+    assert.throws(() => store.recordGoalCommit(id, stale, "planning"), {
+      code: "context-mismatch",
+    });
+    assert.deepEqual(store.getGoal(id), before);
+    assert.deepEqual(store.listEvents({ subjectId: id, limit: 20 }), events);
+  }
+});
+
 test("Goal content validates and normalizes optional dependencies", () => {
   const independent = validateGoalContent(goal);
   assert.equal(Object.hasOwn(independent, "dependsOn"), false);

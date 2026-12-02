@@ -578,39 +578,57 @@ export class ActorRunner {
 
   async #pinGoalPlanningBase(goalId: string): Promise<boolean> {
     const { store, currentMain, clock = () => performance.now() } = this.#deps;
-    const goal = store.getGoal(goalId);
-    if (!goal || goal.status !== "active") {
-      this.#baseRetries.delete(goalId);
-      return false;
-    }
-    if (!goal.content.dependsOn || goal.planningCommit || goal.baseCommit) {
-      this.#baseRetries.delete(goalId);
-      return true;
-    }
     const retry = this.#baseRetries.get(goalId);
-    if (retry && clock() < retry.deadline) return false;
-    let commit: string;
     try {
+      const goal = store.getGoal(goalId);
+      if (!goal || goal.status !== "active") {
+        this.#baseRetries.delete(goalId);
+        return false;
+      }
+      if (!goal.content.dependsOn || goal.planningCommit || goal.baseCommit) {
+        this.#baseRetries.delete(goalId);
+        return true;
+      }
+      if (retry && clock() < retry.deadline) return false;
       if (!currentMain)
         throw new InstructionLayerError(
           "instruction-layer-unreadable",
           AGENTS_INSTRUCTION_PATH,
         );
-      commit = await currentMain({ fresh: true });
+      const commit = await currentMain({ fresh: true });
+      if (this.#deps.canScheduleTasks?.() === false) return false;
+      const pinned = store.recordGoalCommit(goalId, commit, "planning", {
+        activeOnly: true,
+      });
+      this.#baseRetries.delete(goalId);
+      return pinned;
     } catch (error) {
-      if (!(error instanceof FreshBaseUnavailableError)) throw error;
+      let now = performance.now();
+      try {
+        now = clock();
+      } catch {
+        // Keep a retry deadline even if the supplied clock failed.
+      }
+      if (retry && now < retry.deadline) return false;
       const delay = retry
         ? Math.min(retry.delay * 2, LIVE_BASE_RETRY_MS)
         : 15_000;
-      this.#baseRetries.set(goalId, { delay, deadline: clock() + delay });
+      this.#baseRetries.set(goalId, { delay, deadline: now + delay });
+      try {
+        store.recordGoalPlanningPinDeferred(
+          goalId,
+          error instanceof OrchestratorStoreError ||
+            error instanceof InstructionLayerError
+            ? error.code
+            : error instanceof FreshBaseUnavailableError
+              ? "base-unavailable"
+              : "unexpected",
+        );
+      } catch {
+        // The diagnostic is best effort. Keep the retry deadline.
+      }
       return false;
     }
-    if (this.#deps.canScheduleTasks?.() === false) return false;
-    const pinned = store.recordGoalCommit(goalId, commit, "planning", {
-      activeOnly: true,
-    });
-    this.#baseRetries.delete(goalId);
-    return pinned;
   }
 
   async #scheduleGoalDecompositions() {

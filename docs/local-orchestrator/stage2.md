@@ -23,8 +23,12 @@ A Goal with declared dependencies defers its planning pin until the wait
 ends. The host checks and pins the live base before queueing automatic
 decomposition or claiming a Task. It uses the remote base branch when
 publishing is enabled and local `main` otherwise. If the live base is
-temporarily unavailable, the host retries with backoff. Decomposition
-and Tasks remain pending without a failed attempt. Without publishing, a
+temporarily unavailable, or another error stops the pin, the host retries
+that Goal with backoff and records a `goal.planning-pin-deferred` event
+with the failure code once per backoff step. Decomposition and Tasks
+remain pending without a failed attempt. If another writer pinned the Goal
+first, the host uses that pin. A failed audit write still quarantines the
+store writer, as for every audited write. Without publishing, a
 dependency never reaches done, so releasing it (**依存を外す**) is the only
 way to proceed.
 

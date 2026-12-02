@@ -8522,8 +8522,10 @@ ${result.tail}`,
       );
       if (activeOnly && status !== "active") return false;
       const pinned = baseCommit ?? planningCommit;
-      if (pinned !== null && pinned !== value)
+      if (pinned !== null && pinned !== value) {
+        if (activeOnly) return true;
         throw new OrchestratorStoreError("context-mismatch");
+      }
       if (kind === "planning" ? pinned !== null : baseCommit !== null)
         return true;
       if (kind === "planning") {
@@ -8541,6 +8543,16 @@ ${result.tail}`,
       }
       return true;
     });
+  }
+
+  recordGoalPlanningPinDeferred(
+    goalId: string,
+    code: StoreErrorCode | "base-unavailable" | "unexpected",
+  ): void {
+    const id = identifier(goalId);
+    this.#write((at) =>
+      this.#event(at, "goal.planning-pin-deferred", "goal", id, { code }),
+    );
   }
 
   #ownsGoalBranch(id: string): boolean {
