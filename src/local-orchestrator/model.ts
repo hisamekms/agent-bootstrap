@@ -91,6 +91,7 @@ export interface IntegrationContent {
   readonly candidate: string;
   readonly digest: string;
   readonly changedPaths: readonly string[];
+  readonly grantedPaths?: readonly string[];
   readonly symlinks?: readonly string[];
   readonly verified?: boolean;
   readonly verificationSelection?: VerificationSelection;
@@ -222,6 +223,7 @@ export function validateIntegrationContent(value: unknown): IntegrationContent {
     "candidate",
     "digest",
     "changedPaths",
+    "grantedPaths",
     "symlinks",
     "verified",
     "verificationSelection",
@@ -248,7 +250,15 @@ export function validateIntegrationContent(value: unknown): IntegrationContent {
   if (Object.hasOwn(input, "verified") && typeof verified !== "boolean")
     throw new ContractError();
   const changed = new Set(changedPaths);
-  if (symlinks?.some((name) => !changed.has(name))) throw new ContractError();
+  const grantedPaths = Object.hasOwn(input, "grantedPaths")
+    ? unique(input.grantedPaths, 0, changedPaths.length, scopePath)
+    : undefined;
+  if (
+    [...(symlinks ?? []), ...(grantedPaths ?? [])].some(
+      (name) => !changed.has(name),
+    )
+  )
+    throw new ContractError();
   const selection = Object.hasOwn(input, "verificationSelection")
     ? validateVerificationSelection(input.verificationSelection)
     : undefined;
@@ -270,6 +280,7 @@ export function validateIntegrationContent(value: unknown): IntegrationContent {
     candidate: oid(input.candidate, 40),
     digest: oid(input.digest, 64),
     changedPaths,
+    ...(grantedPaths && { grantedPaths }),
     ...(symlinks === undefined ? {} : { symlinks }),
     ...(typeof verified === "boolean" ? { verified } : {}),
     ...(selection && { verificationSelection: selection }),

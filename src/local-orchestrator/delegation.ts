@@ -11,6 +11,7 @@ import {
   type PolicySource,
   type TaskCategory,
 } from "./model.ts";
+import { scopeGrowthBinding } from "./scope-growth-settings.ts";
 
 export const RULE_GATES = ["task-registration", "integration"] as const;
 export type RuleGate = (typeof RULE_GATES)[number];
@@ -64,6 +65,7 @@ export type DelegationRule = {
   enabled: boolean;
   order: number;
   conditions: RuleConditions;
+  bindsScopeGrowth?: boolean;
 };
 
 function glob(value: unknown, exclusion: boolean): string {
@@ -87,10 +89,26 @@ function glob(value: unknown, exclusion: boolean): string {
 export function validateDelegationRules(value: unknown): DelegationRule[] {
   const ids = new Set<string>();
   const rules = unique(value, 0, 50, (item) => {
-    const { id, name, gate, action, enabled, order, conditions } = fields(
-      item,
-      ["id", "name", "gate", "action", "enabled", "order", "conditions"],
-    );
+    const {
+      id,
+      name,
+      gate,
+      action,
+      enabled,
+      order,
+      conditions,
+      bindsScopeGrowth,
+    } = fields(item, [
+      "id",
+      "name",
+      "gate",
+      "action",
+      "enabled",
+      "order",
+      "conditions",
+      "bindsScopeGrowth",
+    ]);
+    const binding = scopeGrowthBinding(bindsScopeGrowth);
     if (
       typeof id !== "string" ||
       !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id) ||
@@ -137,6 +155,7 @@ export function validateDelegationRules(value: unknown): DelegationRule[] {
       enabled,
       order: integer(order, 0, 49),
       conditions: parsed,
+      ...(binding !== undefined && { bindsScopeGrowth: binding }),
     };
     // Both versions of one rule must fit in a single append-only event.
     canonicalJson(rule, 1750);

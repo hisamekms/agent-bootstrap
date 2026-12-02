@@ -246,6 +246,9 @@ export async function answerFromPanel(
         proposal.kind === "goal"
           ? store.goalProposalDependencies(proposal.content)
           : undefined,
+        proposal.kind === "host-check"
+          ? store.taskScopeGrants(proposal.content.taskId, proposal.content)
+          : undefined,
       );
       if (proposalWithheldFields(display).length)
         throw new OrchestratorStoreError("write-failed");

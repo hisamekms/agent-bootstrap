@@ -1536,6 +1536,10 @@ test("Concierge MCP cannot read or write Workplace settings", async (t) => {
   for (const method of [
     "settings.getProjectInstructions",
     "settings.setProjectInstructions",
+    "policy.setScopeGrowth",
+    "policy.setDefault",
+    "policy.setRules",
+    "goal.setPolicy",
   ]) {
     assert.ok(
       result.tools.every(({ name }: { name: string }) => name !== method),
@@ -1549,7 +1553,24 @@ test("Concierge MCP cannot read or write Workplace settings", async (t) => {
       { isError: true, data: { code: "unknown-tool" } },
     );
   }
+  for (const content of [
+    { ...goalContent, scopeGrowth: "off" },
+    {
+      ...goalContent,
+      policies: { "task-registration": "human", bindsScopeGrowth: true },
+    },
+  ])
+    assert.partialDeepStrictEqual(
+      await client.call("draft_goal", { content }),
+      {
+        isError: true,
+        data: { code: "invalid-arguments" },
+      },
+    );
   assert.equal(store.getProjectInstructions(), null);
+  assert.deepEqual(store.scopeGrowthSettings(), {
+    project: { scopeGrowth: "on", bindsScopeGrowth: false },
+  });
 });
 
 test("get_instruction_layers can redeliver text and requires both audit writes", async (t) => {

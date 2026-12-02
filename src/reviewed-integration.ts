@@ -1,3 +1,13 @@
+import { ClaudeRunError } from "./local-orchestrator/claude-errors.ts";
+import { allowsPath } from "./local-orchestrator/model.ts";
+import {
+  scopeCollisions,
+  scopeStop,
+  scopeTreeTypeChanges,
+  scopeViolations,
+  type ScopeChange,
+  type ScopeGrant,
+} from "./local-orchestrator/scope-growth.ts";
 import { summarizePackageDiff, type PackageDiff } from "./environments/lock.ts";
 import { EnvironmentError } from "./environments/adapter.ts";
 import { containsRoot, foldedPath } from "./environments/archive.ts";
@@ -68,7 +78,10 @@ import {
   type VerificationChanges,
   type VerificationStep,
 } from "./local-orchestrator/verification-steps.ts";
-import type { PathViolation } from "./local-orchestrator/path-violations.ts";
+import type {
+  PathViolation,
+  PathViolationReason,
+} from "./local-orchestrator/path-violations.ts";
 import {
   verificationExcerptFrame,
   verificationExcerptHeader,
@@ -88,6 +101,9 @@ import {
   diffWorkspace,
   parseLsTree,
   workspaceFiles,
+  WorkspaceSpecialFileError,
+  isSafeSymlinkTarget,
+  gitBlobOid,
 } from "./workspace-tree.ts";
 
 export class WorkerNoChangesError extends Error {
@@ -111,6 +127,26 @@ export class WorkerNeedsScopeError extends WorkerNoChangesError {
       ...reason,
     });
   }
+}
+
+export class WorkerScopeViolationError extends Error {
+  readonly code = "path-violation";
+
+  readonly violations: PathViolation[];
+
+  constructor(violations: PathViolation[]) {
+    super("Worker candidate failed scope checks");
+    this.violations = violations;
+  }
+}
+
+function pathRejectionNote(paths: PathViolation[] = []) {
+  return (
+    "The host rejected the previous candidate for changes outside the Task or another path violation. Restore the rejected paths to the base. " +
+    paths
+      .map(({ path, reason }) => `${path} (${reason ?? "path-violation"})`)
+      .join(", ")
+  );
 }
 
 type Review = "pass" | "revise" | "concern";
@@ -389,6 +425,8 @@ type Plan = {
   readonly tree?: TreePlan;
   /** Task paths when the caller checks scope on the complete candidate tree. */
   readonly scopeRequestPaths?: readonly string[];
+  readonly scopeGrowthGoalPaths?: readonly string[];
+  readonly scopeGrants?: (pin: PinnedCandidate) => readonly ScopeGrant[];
   readonly commits?: CommitConvention;
   /** Live host policy for integration approval, independent of the reviewed tree. */
   readonly readProtectedPaths?: () => readonly string[];
@@ -747,11 +785,12 @@ function preReviewVerification(
   events: IntegrationEvent[],
   pin: PinnedCandidate,
 ) {
-  const [before, authorized, finished] = events.slice(-3);
+  const phases = events.filter(({ kind }) => kind !== "scope.granted");
+  const [before, authorized, finished] = phases.slice(-3);
   const created =
     before?.kind === "environment.resolve-authorized" &&
     before.digest === pin.digest
-      ? events.at(-4)
+      ? phases.at(-4)
       : before;
   if (
     created?.kind === "candidate.created" &&
@@ -832,6 +871,10 @@ export class ReviewedIntegration {
       }),
       ...(plan.path !== undefined ? { path: plan.path } : {}),
       ...(plan.tree !== undefined ? { tree: copyTree(plan.tree) } : {}),
+      ...(plan.scopeGrowthGoalPaths && {
+        scopeGrowthGoalPaths: [...plan.scopeGrowthGoalPaths],
+      }),
+      ...(plan.scopeGrants && { scopeGrants: plan.scopeGrants }),
       ...(plan.scopeRequestPaths && {
         scopeRequestPaths: [...plan.scopeRequestPaths],
       }),
@@ -1068,6 +1111,12 @@ export class ReviewedIntegration {
   ) {
     const files = await this.#candidateFiles(pin, diff);
     if (instructions) files.push(...instructions.files);
+    const grants = this.#plan.scopeGrants?.(pin);
+    if (grants?.length)
+      files.push({
+        path: "scope-grants.json",
+        bytes: Buffer.from(JSON.stringify(grants)),
+      });
     files.push(...this.#operatorFiles());
     if (this.#plan.tree)
       files.push({
@@ -1318,7 +1367,24 @@ export class ReviewedIntegration {
       if (tree.byteLength < tarBlockBytes || tree.byteLength % tarBlockBytes)
         throw new Error("Incomplete workspace archive");
       const baseOutputs = held?.environment.outputs;
-      const workspace = workspaceFiles(tree, baseOutputs);
+      let workspace;
+      try {
+        workspace = workspaceFiles(tree, baseOutputs);
+      } catch (error) {
+        if (
+          !(error instanceof WorkspaceSpecialFileError) ||
+          !this.#plan.scopeGrowthGoalPaths ||
+          allowsPath(this.#plan.scopeRequestPaths ?? [], error.path)
+        )
+          throw error;
+        return {
+          violations: await scopeViolations(
+            [{ path: error.path, newMode: "special" }],
+            new Map([[error.path, "non-regular"]]),
+            this.#plan.scanCandidate ?? builtInCredentialScanner,
+          ),
+        };
+      }
       const baseFiles = parseLsTree(await this.#git.listTree(base));
       if (baseOutputs) {
         // A revision must be able to unpack the same base environment over
@@ -1353,6 +1419,67 @@ export class ReviewedIntegration {
           baseFiles.delete(path);
         }
       }
+      const goalPaths = this.#plan.scopeGrowthGoalPaths;
+      if (goalPaths) {
+        const taskPaths = this.#plan.scopeRequestPaths ?? [];
+        const changes: ScopeChange[] = [];
+        for (const [path, file] of workspace) {
+          const old = baseFiles.get(path);
+          if (old?.mode !== file.mode || old.oid !== gitBlobOid(file.bytes))
+            changes.push({
+              path,
+              newMode: file.mode,
+              ...(old && { oldMode: old.mode }),
+            });
+        }
+        for (const [path, entry] of baseFiles)
+          if (!workspace.has(path))
+            changes.push({ path, oldMode: entry.mode, newMode: "000000" });
+        const collisions = scopeCollisions(
+          baseFiles.keys(),
+          changes
+            .filter(({ oldMode }) => oldMode === undefined)
+            .map(({ path }) => path),
+        );
+        const typeChanges = scopeTreeTypeChanges(
+          new Set(baseFiles.keys()),
+          changes,
+        );
+        const reasons = new Map<string, PathViolationReason>();
+        const check = this.#plan.scanCandidate ?? builtInCredentialScanner;
+        for (const change of changes) {
+          const { path } = change;
+          if (allowsPath(taskPaths, path)) continue;
+          const stop = scopeStop(change, [path], { collisions, typeChanges });
+          // Keep ordinary path rejection on the pinned-candidate flow. Only
+          // short-circuit changes Git or credential screening would reject.
+          const bytes = workspace.get(path)?.bytes;
+          if (
+            stop === "invalid-path" ||
+            stop === "type-change" ||
+            stop === "case-collision" ||
+            (stop === "git-control" && /(^|\/)\.git(\/|$)/i.test(path)) ||
+            (change.newMode === "120000" &&
+              bytes &&
+              !isSafeSymlinkTarget(path, bytes))
+          ) {
+            reasons.set(path, stop ?? "symlink");
+            continue;
+          }
+          try {
+            await check(path, ...(bytes ? [bytes] : []));
+          } catch (error) {
+            if (
+              !(error instanceof ClaudeRunError) ||
+              error.code !== "credential-leak"
+            )
+              throw error;
+            reasons.set(path, "credential");
+          }
+        }
+        if (reasons.size)
+          return { violations: await scopeViolations(changes, reasons, check) };
+      }
       const result = diffWorkspace({
         base: baseFiles,
         workspace,
@@ -1376,7 +1503,7 @@ export class ReviewedIntegration {
           ...this.#workerOptions(),
           async inspectWorkerTree(tree: Uint8Array) {
             const result = await readChanges(tree);
-            await scan(...changeSources(result.changes));
+            if (result.changes) await scan(...changeSources(result.changes));
             inspected = result;
           },
         }
@@ -1423,7 +1550,21 @@ export class ReviewedIntegration {
           // A malformed tree cannot be used as a revision workspace.
         }
       }
-      if (!collected?.changes.length) {
+      if (collected?.violations?.length) {
+        const notes = await this.#journal.saveNote(
+          pathRejectionNote(collected.violations),
+          EXECUTOR_PATHS_NOTE_LIMIT_BYTES,
+        );
+        await this.#denyWorker(append, "path-violation", collected.violations);
+        await append({
+          kind: "candidate.preflight-rejected",
+          candidate: previous ?? executorBase,
+          digest: sha256(JSON.stringify(collected.violations)),
+          notes,
+        });
+        throw new WorkerScopeViolationError(collected.violations);
+      }
+      if (!collected?.changes?.length) {
         const reason =
           failure ?? (collected ? "no-changes" : "collection-failed");
         await this.#denyWorker(append, reason);
@@ -1536,11 +1677,14 @@ export class ReviewedIntegration {
     const events = await this.#journal.read();
     const target = await this.#target();
     const last = events.at(-1);
-    const messageRejected = last?.kind === "candidate.message-rejected";
-    const rejected = last?.kind === "candidate.rejected" || messageRejected;
+    const unavailableCandidate =
+      last?.kind === "candidate.message-rejected" ||
+      last?.kind === "candidate.preflight-rejected";
+    const rejected =
+      last?.kind === "candidate.rejected" || unavailableCandidate;
     const requested = events[0];
     const pin =
-      messageRejected &&
+      unavailableCandidate &&
       requested?.kind === "requested" &&
       requested.target === target
         ? {
@@ -1630,7 +1774,9 @@ export class ReviewedIntegration {
                 notes,
                 verificationFailed || hostCheckFailed
                   ? VERIFICATION_NOTE_LIMIT_BYTES
-                  : NOTE_LIMIT_BYTES,
+                  : rejected
+                    ? EXECUTOR_PATHS_NOTE_LIMIT_BYTES
+                    : NOTE_LIMIT_BYTES,
               ),
             },
           ];
@@ -1638,7 +1784,7 @@ export class ReviewedIntegration {
       return this.#produceTree(
         append,
         pin.base,
-        messageRejected && pin.candidate === pin.base
+        unavailableCandidate && pin.candidate === pin.base
           ? undefined
           : pin.candidate,
         readOnly,
@@ -1657,10 +1803,16 @@ export class ReviewedIntegration {
   ): Promise<void> {
     const events = await this.#journal.read();
     const pin = candidatePin(events, await this.#target());
-    if (events.at(-1)?.kind !== "candidate.created" || !samePin(candidate, pin))
+    const last = events.findLast(({ kind }) => kind !== "scope.granted");
+    if (
+      (last?.kind !== "candidate.created" &&
+        !preReviewVerification(events, pin)) ||
+      !samePin(candidate, pin)
+    )
       throw new Error("Candidate cannot be rejected");
     const notes = await this.#journal.saveNote(
-      "The host rejected the previous candidate for changing paths outside the Task. Restore all out-of-scope paths to the base and keep changes within the Task's allowed paths.",
+      pathRejectionNote(rejectedPaths),
+      EXECUTOR_PATHS_NOTE_LIMIT_BYTES,
     );
     const append = this.#writer(events.length);
     await this.#denyWorker(append, "path-violation", rejectedPaths);
@@ -1744,7 +1896,8 @@ export class ReviewedIntegration {
     const pin = candidatePin(events, await this.#target());
     if (
       !this.#plan.resolveCandidate ||
-      events.at(-1)?.kind !== "candidate.created"
+      events.findLast(({ kind }) => kind !== "scope.granted")?.kind !==
+        "candidate.created"
     )
       throw new Error("Candidate cannot be resolved");
     await this.#checkedDiff(pin);
@@ -1762,7 +1915,10 @@ export class ReviewedIntegration {
     if (!this.#plan.verification) return { passed: false };
     const events = await this.#journal.read();
     let pin = candidatePin(events, await this.#target());
-    if (events.at(-1)?.kind !== "candidate.created")
+    if (
+      events.findLast(({ kind }) => kind !== "scope.granted")?.kind !==
+      "candidate.created"
+    )
       throw new Error("Candidate cannot be verified");
     const append = this.#writer(events.length);
     let diff = await this.#checkedDiff(pin);
@@ -1867,7 +2023,7 @@ export class ReviewedIntegration {
   ): Promise<PinnedCandidate & { review: Review }> {
     const events = await this.#journal.read();
     const pin = candidatePin(events, await this.#target());
-    const last = events.at(-1);
+    const last = events.findLast(({ kind }) => kind !== "scope.granted");
     if (
       last?.kind !== "candidate.created" &&
       preReviewVerification(events, pin)?.review !== "pass"
@@ -2004,7 +2160,7 @@ export class ReviewedIntegration {
     id?: string,
     options?: {
       allowUnverified?: true;
-      authorize?: () => void;
+      authorize?: () => void | Promise<void>;
       verificationSelection?: VerificationSelection;
       verificationConfigCurrent?: () => boolean;
       verificationObserver?: {
@@ -2118,7 +2274,7 @@ export class ReviewedIntegration {
       return "denied";
     }
     try {
-      options?.authorize?.();
+      await options?.authorize?.();
     } catch (error) {
       await append({ kind: "denied", reason: "human-review-required" });
       throw error;

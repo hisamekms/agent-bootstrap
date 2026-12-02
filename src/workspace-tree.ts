@@ -109,6 +109,15 @@ export function parseLsTree(output: Uint8Array): Map<string, TreeEntry> {
  * A hardlink takes its target's data and mode (same inode). Symlinks become
  * 120000 with the UTF-8 link name as content. Devices and fifos are rejected.
  */
+export class WorkspaceSpecialFileError extends Error {
+  readonly path: string;
+
+  constructor(path: string) {
+    super("Special files are not allowed");
+    this.path = path;
+  }
+}
+
 export function workspaceFiles(
   tar: Uint8Array,
   excludedRoots: readonly string[] = [],
@@ -136,7 +145,7 @@ export function workspaceFiles(
     } else if (e.type === "symlink") {
       out.set(e.path, { mode: "120000", bytes: enc.encode(e.linkname) });
     } else if (e.type !== "directory") {
-      fail("Special files are not allowed");
+      throw new WorkspaceSpecialFileError(e.path);
     }
   }
   return out;

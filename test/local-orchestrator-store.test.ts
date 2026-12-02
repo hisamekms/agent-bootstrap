@@ -124,7 +124,7 @@ test("upgrades v10 state without host-check run tables", () => {
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 21,
+      user_version: 22,
     });
     assert.deepEqual(upgraded.query("PRAGMA foreign_key_check").all(), []);
   } finally {
@@ -189,7 +189,7 @@ test("upgrades v11 host-check runs and preserves their result foreign keys", () 
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 21,
+      user_version: 22,
     });
     assert.deepEqual(upgraded.query(runs).all(), previousRuns);
     assert.deepEqual(upgraded.query(results).all(), previousResults);
@@ -232,6 +232,97 @@ function goalId(content: unknown = goal): string {
   if (!registered.goalId) throw new Error("Goal registration failed");
   return registered.goalId;
 }
+
+test("scope growth only migrates human uniform gates into binding settings", () => {
+  const id = goalId();
+  const receipt = store.proposeTask({ ...task, goalId: id }, operator);
+  const taskId =
+    receipt.status === "registered" ? receipt.taskId : approve(receipt).taskId;
+  assert.ok(taskId);
+  store.setGoalPolicy(id, "task-registration", "human", "cli");
+  const rule = {
+    id: "human-uniform",
+    name: "Human uniform",
+    gate: "integration",
+    action: "human",
+    enabled: true,
+    order: 0,
+    conditions: { maxChangedFiles: 3 },
+  };
+  store.setRules(
+    [
+      rule,
+      { ...rule, id: "agent-uniform", action: "agent", order: 1 },
+      {
+        ...rule,
+        id: "human-path",
+        order: 2,
+        conditions: { pathsWithin: ["src/x/**"] },
+      },
+    ],
+    "cli",
+  );
+  assert.equal(store.policySettings().bindsScopeGrowth, false);
+  assert.equal(
+    store.scopeGrowthPolicy(store.getTask(taskId)!, "src/x/b.ts", {
+      changedFiles: 2,
+      changedLines: 2,
+    }).unmarkedUniformGate,
+    true,
+  );
+
+  store.close();
+  const legacy = new Database(filename);
+  try {
+    legacy.exec(`
+      DROP TABLE scope_growth_goal_bindings;
+      DROP TABLE scope_growth_goals;
+      DROP TABLE scope_growth_project;
+      PRAGMA user_version=21;
+    `);
+  } finally {
+    legacy.close();
+  }
+  store = OrchestratorStore.open(filename, null);
+  assert.equal(store.policySettings().bindsScopeGrowth, true);
+  assert.equal(
+    store.scopeGrowthSettings(id).goal?.bindsScopeGrowth["task-registration"],
+    true,
+  );
+  assert.deepEqual(
+    store
+      .policySettings()
+      .rules.map(({ bindsScopeGrowth }) => bindsScopeGrowth),
+    [true, undefined, undefined],
+  );
+  const subject = store.getTask(taskId)!;
+  const diffSize = { changedFiles: 2, changedLines: 2 };
+  assert.equal(
+    store.scopeGrowthPolicy(subject, "src/x/b.ts", diffSize).humanRule,
+    true,
+  );
+
+  store.setProjectDefaults(
+    { "task-registration": "agent" },
+    operator,
+    "cli",
+    false,
+  );
+  store.setGoalPolicy(
+    id,
+    "task-registration",
+    "agent",
+    "cli",
+    undefined,
+    false,
+  );
+  store.setRules([{ ...rule, action: "agent" }], "cli");
+  assert.deepEqual(store.scopeGrowthPolicy(subject, "src/x/b.ts", diffSize), {
+    disabled: false,
+    humanRule: false,
+    unmarkedUniformGate: true,
+  });
+});
 
 test("active-only pinning accepts an existing different Goal pin without writing", () => {
   for (const kind of ["planning", "base"] as const) {
@@ -581,7 +672,7 @@ test("v20 migrates to the same dependency release schema as a fresh store", () =
   try {
     assert.deepEqual(upgraded.query(schema).all(), fresh);
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 21,
+      user_version: 22,
     });
     assert.deepEqual(upgraded.query("PRAGMA foreign_key_check").all(), []);
     assert.partialDeepStrictEqual(
@@ -1841,7 +1932,7 @@ test("version 12 upgrades to 13 by adding only the decomposition table", () => {
   const migrated = new Database(filename);
   try {
     assert.deepEqual(migrated.query("PRAGMA user_version").get(), {
-      user_version: 21,
+      user_version: 22,
     });
     assert.deepEqual(
       [schema, runs, results].map((sql) => migrated.query(sql).all()),
@@ -1881,7 +1972,7 @@ test("upgrades v13 state and preserves existing Tasks and retry events", async (
   const migrated = new Database(filename);
   try {
     assert.deepEqual(migrated.query("PRAGMA user_version").get(), {
-      user_version: 21,
+      user_version: 22,
     });
     assert.deepEqual(migrated.query("PRAGMA foreign_key_check").all(), []);
   } finally {
@@ -2523,7 +2614,7 @@ test("migrates v16 without carry-over records or changes to existing evidence", 
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 21,
+      user_version: 22,
     });
     assert.deepEqual(
       upgraded.query("SELECT * FROM host_check_carry_overs").all(),
@@ -4466,7 +4557,7 @@ test("migrates version 17 state with no project instructions", () => {
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 21,
+      user_version: 22,
     });
     assert.throws(() =>
       upgraded.exec("DELETE FROM project_instruction_versions"),

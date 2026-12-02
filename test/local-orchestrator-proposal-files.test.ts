@@ -2,13 +2,15 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { LocalGitIntegration } from "../src/git-integration.ts";
+import { addProject } from "../src/config/projects.ts";
 import { createPreviewMethods } from "../spike/operator-ui/preview-fixtures.ts";
+import { runCli } from "../src/local-orchestrator/cli.ts";
 import { createCredentialScanner } from "../src/local-orchestrator/credential-scan.ts";
 import { goalBranch } from "../src/local-orchestrator/model.ts";
 import {
@@ -16,17 +18,27 @@ import {
   listenOperatorApi,
 } from "../src/local-orchestrator/operator-api.ts";
 import {
+  operatorProposal,
+  readOperatorTask,
+} from "../src/local-orchestrator/operator-read.ts";
+import {
   proposalFileContent,
   proposalFileDiff,
   proposalFiles,
 } from "../src/local-orchestrator/proposal-files.ts";
-import { localGit } from "../src/local-orchestrator/tasks.ts";
 import {
+  prepareTargetDirectory,
+  resolveTarget,
+} from "../src/local-orchestrator/target.ts";
+import { localGit, taskJournal } from "../src/local-orchestrator/tasks.ts";
+import {
+  isProposal,
   isProposalFileContent,
   isProposalFileDiff,
   isProposalFiles,
 } from "../src/operator-ui/web/protocol.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
+import { configEnv, initConfigRepo } from "./config-fixture.ts";
 
 type Tree = Record<
   string,
@@ -39,7 +51,11 @@ async function proposalFixture(
   state: ReturnType<typeof orchestratorFixture>,
   before: Tree,
   after: Tree,
-  options: { protectedPaths?: string[]; wrongDigest?: boolean } = {},
+  options: {
+    protectedPaths?: string[];
+    wrongDigest?: boolean;
+    environmentGrants?: readonly string[];
+  } = {},
 ) {
   const { root, store } = state;
   const repository = join(root, "repository.git");
@@ -105,7 +121,7 @@ async function proposalFixture(
       description: "",
       acceptance: ["Pass"],
       scope: {
-        paths: ["src/"],
+        paths: ["src/", ...(options.environmentGrants ?? [])],
         profiles: ["base"],
         actors: ["Executor"],
         maxTasks: 4,
@@ -137,7 +153,9 @@ async function proposalFixture(
       profile: "base",
       paths: [
         ...new Set(
-          changedPaths.map((path) => (path.startsWith("src/") ? "src/" : path)),
+          changedPaths
+            .filter((path) => !options.environmentGrants?.includes(path))
+            .map((path) => (path.startsWith("src/") ? "src/" : path)),
         ),
       ],
       budgets,
@@ -168,6 +186,22 @@ async function proposalFixture(
       .map(({ path }) => path),
     review: { result: "pass" as const },
   };
+  if (options.environmentGrants) {
+    const recorded = store.recordScopeGrants(taskId, pin, changed, {
+      environmentKeys: new Set(options.environmentGrants),
+    });
+    assert.ok(recorded.grantId);
+    mkdirSync(join(root, "integrations", taskId), {
+      recursive: true,
+      mode: 0o700,
+    });
+    await taskJournal(root, taskId, 0).append(0, {
+      kind: "scope.granted",
+      ...pin,
+      grant: recorded.grantId,
+    });
+    store.finishScopeGrant(taskId, recorded.grantId, true);
+  }
   if (options.protectedPaths) {
     const verification = store.createExecution({
       taskId,
@@ -213,6 +247,7 @@ async function proposalFixture(
   const { digest } = store.getProposal(id)!;
   return {
     id,
+    taskId,
     local,
     digest,
     diffDigest: pin.digest,
@@ -456,6 +491,110 @@ test("binds host-check previews and prioritizes protected paths", async () => {
   assert.ok(isProposalFileDiff(await fixture.diff("src/z")));
   assert.ok(isProposalFileContent(await fixture.content("src/z")));
 });
+
+test(
+  "shows pinned scope grants and environment changes on host-check approval",
+  { timeout: 15_000 },
+  async () => {
+    using state = orchestratorFixture("lo-scope-grant-display-");
+    const packageBefore = {
+      scripts: { verify: "old check", unchanged: "same" },
+    };
+    const packageAfter = {
+      scripts: { verify: "new check", unchanged: "same" },
+    };
+    const pin = await proposalFixture(
+      state,
+      {
+        "src/a": "before\n",
+        "package.json": JSON.stringify(packageBefore),
+        "bun.lock": "one\n",
+      },
+      {
+        "src/a": "after\n",
+        "package.json": JSON.stringify(packageAfter),
+        "bun.lock": "one\ntwo\n",
+      },
+      { protectedPaths: [], environmentGrants: ["bun.lock", "package.json"] },
+    );
+    const files = await pin.files();
+    assert.ok(isProposalFiles(files));
+    assert.deepEqual(
+      files.files
+        .filter(({ scopeGrant }) => scopeGrant)
+        .map(({ path }) => path),
+      ["bun.lock", "package.json"],
+    );
+    assert.ok(files.files[0]?.scopeGrant?.includes("environment-key"));
+    const task = await readOperatorTask(state.store, state.root, pin.taskId);
+    assert.deepEqual(
+      task?.scopeGrants?.map(({ path }) => path),
+      ["bun.lock", "package.json"],
+    );
+    const approval = await operatorProposal(state.store, state.root, pin.id);
+    assert.ok(isProposal(approval) && approval.kind === "host-check");
+    assert.deepEqual(approval.scopeGrowthEnvironment, {
+      paths: ["bun.lock", "package.json"],
+      scripts: [
+        {
+          path: "package.json",
+          diff: '- "verify": "old check"\n+ "verify": "new check"',
+        },
+      ],
+      lockfiles: [
+        { path: "bun.lock", status: "modified", added: 1, removed: 0 },
+      ],
+      truncated: false,
+    });
+    await assert.rejects(
+      operatorProposal(
+        state.store,
+        state.root,
+        pin.id,
+        createCredentialScanner(
+          { leakPatterns: ["^new check$"] },
+          state.root,
+          () => {},
+        ),
+      ),
+      /credential-leak/,
+    );
+    const checkout = initConfigRepo(join(state.root, "checkout"));
+    const env = configEnv(state.root);
+    addProject(checkout, undefined, env);
+    const { directory } = await resolveTarget(checkout, state.root, env);
+    await prepareTargetDirectory(state.root, directory, env);
+    renameSync(
+      join(state.root, "repository.git"),
+      join(directory, "repository.git"),
+    );
+    let shown: unknown;
+    let stderr = "";
+    const code = await runCli(
+      ["--db", state.filename, "--target", checkout, "show", pin.id],
+      {
+        stdin: process.stdin,
+        stdout: { write() {} },
+        stderr: {
+          write(text) {
+            stderr += text;
+          },
+        },
+        json(text) {
+          shown = JSON.parse(text);
+        },
+        isTTY: false,
+        prompt: () => assert.fail("show requested confirmation"),
+      },
+      state.root,
+      env,
+    );
+    assert.equal(code, 0, stderr);
+    assert.partialDeepStrictEqual(shown, {
+      scopeGrowthEnvironment: approval.scopeGrowthEnvironment,
+    });
+  },
+);
 
 test("bounds full patch, blob preview, JSON escaping and changed line metadata", async () => {
   using state = orchestratorFixture("lo-files-limits-");

@@ -1307,6 +1307,8 @@ export function createPreviewMethods(
     },
   ] satisfies PolicySettings["rules"];
   const policy: PolicySettings = {
+    scopeGrowth: "on",
+    bindsScopeGrowth: true,
     defaults: {
       "goal-registration": "human",
       "task-registration": "human",
@@ -1317,6 +1319,8 @@ export function createPreviewMethods(
     rules,
     invariants: POLICY_INVARIANTS,
   };
+  const goalScopeGrowth = new Map<string, "on" | "off">();
+  const goalScopeBindings = new Map<string, boolean>();
   const history: AgentDecision[] = [
     {
       id: "decision-example-test",
@@ -2129,10 +2133,36 @@ export function createPreviewMethods(
       return projectInstructions;
     },
     "policy.get": () => policy,
-    "policy.setDefault": ({ gate, policy: value }) => {
+    "policy.setDefault": ({ gate, policy: value, bindsScopeGrowth }) => {
       policy.defaults[gate] = value;
+      if (gate === "task-registration" && bindsScopeGrowth !== undefined)
+        policy.bindsScopeGrowth = bindsScopeGrowth;
       if (!policy.explicitDefaults.includes(gate))
         policy.explicitDefaults.push(gate);
+      changed();
+      return settingsReceipt;
+    },
+    "policy.getScopeGrowth": ({ goalId }) => {
+      const { scopeGrowth, bindsScopeGrowth } = policy;
+      const project = { scopeGrowth, bindsScopeGrowth };
+      if (goalId === undefined) return { project };
+      const entry = find(goals, goalId);
+      return {
+        project,
+        goal: {
+          scopeGrowth: goalScopeGrowth.get(entry.id) ?? "on",
+          bindsScopeGrowth: {
+            "task-registration":
+              goalScopeBindings.get(entry.id + "/task-registration") ?? false,
+            integration:
+              goalScopeBindings.get(entry.id + "/integration") ?? false,
+          },
+        },
+      };
+    },
+    "policy.setScopeGrowth": ({ goalId, scopeGrowth }) => {
+      if (goalId === undefined) policy.scopeGrowth = scopeGrowth;
+      else goalScopeGrowth.set(find(goals, goalId).id, scopeGrowth);
       changed();
       return settingsReceipt;
     },
@@ -2152,11 +2182,13 @@ export function createPreviewMethods(
       changed();
       return settingsReceipt;
     },
-    "goal.setPolicy": ({ goalId, gate, value, expected }) => {
+    "goal.setPolicy": ({ goalId, gate, value, expected, bindsScopeGrowth }) => {
       const entry = find(goals, goalId);
       if (expected !== undefined && entry.policyOverrides[gate] !== expected)
         throw new PreviewError("stale-policy");
       entry.policyOverrides[gate] = value;
+      if (bindsScopeGrowth !== undefined || value === "inherit")
+        goalScopeBindings.set(entry.id + "/" + gate, bindsScopeGrowth ?? false);
       changed();
       return settingsReceipt;
     },

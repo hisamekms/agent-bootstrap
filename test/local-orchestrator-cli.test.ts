@@ -626,8 +626,90 @@ test("policy set warns about agent approval and requires a confirmed operator up
     "task-registration": "human",
     integration: "agent",
     rules: [],
+    scopeGrowth: "on",
+    bindsScopeGrowth: false,
     overrides: { goals: [], tasks: [] },
   });
+});
+
+test("operator CLI toggles scope growth for a project or one Goal and edits binding marks", async () => {
+  using state = orchestratorFixture("local-orchestrator-cli-");
+  const proposal = state.store.proposeGoal(goal, origin);
+  const { goalId } = state.store.decide(proposal.id, {
+    digest: proposal.digest,
+    decision: "approve",
+    answerer: { kind: "human" },
+  });
+  assert.ok(goalId);
+  assert.equal((await cli(state, ["policy", "scope-growth", "off"])).code, 1);
+  assert.equal(
+    (await cli(state, ["policy", "scope-growth", "off"], { isTTY: true })).code,
+    0,
+  );
+  assert.equal(
+    (
+      await cli(state, ["policy", "scope-growth", "off", "--goal", goalId], {
+        isTTY: true,
+      })
+    ).code,
+    0,
+  );
+  assert.deepEqual(
+    JSON.parse(
+      (await cli(state, ["policy", "scope-growth", "show", "--goal", goalId]))
+        .stdout,
+    ),
+    {
+      project: { scopeGrowth: "off", bindsScopeGrowth: false },
+      goal: {
+        scopeGrowth: "off",
+        bindsScopeGrowth: { "task-registration": false, integration: false },
+      },
+    },
+  );
+  assert.equal(
+    (
+      await cli(
+        state,
+        [
+          "policy",
+          "set",
+          "task-registration",
+          "human",
+          "--binds-scope-growth",
+          "true",
+        ],
+        {
+          isTTY: true,
+          answer: () => "set task-registration human",
+        },
+      )
+    ).code,
+    0,
+  );
+  assert.equal(
+    (
+      await cli(
+        state,
+        [
+          "policy",
+          "goal",
+          goalId,
+          "integration",
+          "human",
+          "--binds-scope-growth",
+          "true",
+        ],
+        { isTTY: true },
+      )
+    ).code,
+    0,
+  );
+  assert.equal(
+    state.store.scopeGrowthSettings(goalId).goal?.bindsScopeGrowth.integration,
+    true,
+  );
+  assert.equal(state.store.policySettings().bindsScopeGrowth, true);
 });
 
 test("policy CLI edits ordered rules and per-Goal and per-Task overrides", async () => {

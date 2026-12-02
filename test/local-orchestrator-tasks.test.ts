@@ -1,3 +1,7 @@
+import {
+  scopeCollisions,
+  scopeTreeTypeChanges,
+} from "../src/local-orchestrator/scope-growth.ts";
 import { ReviewedIntegration } from "../src/reviewed-integration.ts";
 import { readTaskFailure } from "../src/local-orchestrator/host-api.ts";
 import {
@@ -729,7 +733,9 @@ test("revision and path violations share the retry cap", async () => {
   assert.deepEqual(failure(store, denied), {
     status: "failed",
     code: "path-violation",
-    rejectedPaths: [{ path: "docs-other/a.md", symlink: false }],
+    rejectedPaths: [
+      { path: "docs-other/a.md", symlink: false, reason: "outside-goal" },
+    ],
   });
   assert.equal(store.pendingIntegrations().length, 0);
 });
@@ -2623,6 +2629,7 @@ test(
             description: attack,
             acceptance: ["Valid docs"],
             paths: ["docs/"],
+            goalPaths: ["docs/"],
           });
           assert.equal(
             noteLimit,
@@ -3732,7 +3739,9 @@ test("out-of-scope symlink targets fail before review and in-scope links require
   assert.deepEqual(failure(store, denied), {
     status: "failed",
     code: "path-violation",
-    rejectedPaths: [{ path: "docs/link", symlink: true }],
+    rejectedPaths: [
+      { path: "docs/link", symlink: true, reason: "symlink-target" },
+    ],
   });
 
   task(store, goalId);
@@ -4584,6 +4593,10 @@ function stage3Fixture(
   firstCandidateText?: string,
   instructionPath?: string,
   stableTrigger = false,
+  scopeGrowth?: {
+    secondOnly?: boolean;
+    onReview?(files: readonly { path: string; bytes: Uint8Array }[]): void;
+  },
 ) {
   const { root, store } = state;
   const f = goalBaseFixture(
@@ -4597,7 +4610,15 @@ function stage3Fixture(
   const taskId = task(
     store,
     f.goalId,
-    instructionPath ? { paths: ["docs/", instructionPath] } : {},
+    scopeGrowth
+      ? {
+          paths: stableTrigger
+            ? ["docs/a.md", "docs/trigger.md"]
+            : ["docs/a.md"],
+        }
+      : instructionPath
+        ? { paths: ["docs/", instructionPath] }
+        : {},
   );
   const scratch = join(root, "candidate");
   mkdirSync(join(scratch, "docs"), { recursive: true });
@@ -4626,6 +4647,8 @@ function stage3Fixture(
         );
         if (stableTrigger)
           writeFileSync(join(scratch, "docs/trigger.md"), "Stable input\n");
+        if (scopeGrowth && (!scopeGrowth.secondOnly || attempt > 1))
+          writeFileSync(join(scratch, "docs/follow-up.md"), "Scope grant\n");
         const paths = ["docs"];
         if (instructionPath) {
           writeFileSync(
@@ -4662,7 +4685,8 @@ function stage3Fixture(
           },
         };
       },
-      async runReviewer(_plan, id) {
+      async runReviewer(plan, id) {
+        scopeGrowth?.onReview?.(plan.sandbox.readOnlyFiles ?? []);
         return {
           id: id!,
           outcome: "ok",
@@ -5629,7 +5653,7 @@ test(
         assert.ok(denial?.paths);
         assert.ok(detail && "rejectedPaths" in detail);
         assert.deepEqual(detail.rejectedPaths, [
-          { path: "<outside>.md", symlink: false },
+          { path: "<outside>.md", symlink: false, reason: "outside-goal" },
         ]);
         const screen = async (...sources: readonly (string | Uint8Array)[]) => {
           if (sources.includes("<outside>.md"))
@@ -5671,6 +5695,7 @@ function hostCheckFixture(
     firstCandidateText?: string;
     approvalCarryOver?: true;
     stableTrigger?: boolean;
+    grantOnRevision?: boolean;
   } = {},
 ) {
   const command = join(state.root, "fake-host-check");
@@ -5706,6 +5731,7 @@ function hostCheckFixture(
     options.firstCandidateText,
     undefined,
     options.stableTrigger,
+    options.grantOnRevision ? { secondOnly: true } : undefined,
   );
   return {
     ...flow,
@@ -15617,5 +15643,349 @@ test(
       state.store.getProposalDetails(proposal.id)?.status,
       "rejected",
     );
+  },
+);
+
+test(
+  "a candidate earns scope growth and integrates after review",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-scope-grants-");
+    const { store } = state;
+    const f = stage3Fixture(
+      state,
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      undefined,
+      false,
+      {
+        onReview(files) {
+          const file = files.find(({ path }) => path === "scope-grants.json");
+          assert.ok(file);
+          assert.deepEqual(JSON.parse(Buffer.from(file.bytes).toString()), [
+            {
+              path: "docs/follow-up.md",
+              categories: ["unmarked-uniform-gate"],
+            },
+          ]);
+        },
+      },
+    );
+    const proposal = await f.proposal();
+    assert.deepEqual(proposal.content.grantedPaths, ["docs/follow-up.md"]);
+    assert.ok(
+      (await f.journal.read()).some(
+        (event) =>
+          event.kind === "scope.granted" &&
+          event.digest === proposal.content.digest,
+      ),
+    );
+    assert.ok(
+      store
+        .listEvents({ subjectId: f.taskId, limit: 30 })
+        .some(
+          ({ kind, data }) =>
+            kind === "policy.gray-allowed" &&
+            (data as { category?: string }).category ===
+              "unmarked-uniform-gate",
+        ),
+    );
+    approve(store, proposal);
+    await f.work.drain();
+    assert.equal(
+      store.getTask(f.taskId)?.status,
+      "succeeded",
+      JSON.stringify(failure(store, f.taskId)),
+    );
+    assert.equal(
+      f.bareGit(["show", `${f.ref}:docs/follow-up.md`]),
+      "Scope grant",
+    );
+  },
+);
+
+test(
+  "integration ignores proposal-granted paths without host journal confirmation",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-scope-grants-");
+    const { store } = state;
+    const f = stage3Fixture(
+      state,
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      undefined,
+      false,
+      {},
+    );
+    const proposal = await f.proposal();
+    assert.deepEqual(proposal.content.grantedPaths, ["docs/follow-up.md"]);
+    approve(store, proposal);
+    using db = new Database(state.filename);
+    db.exec("UPDATE task_scope_grants SET journaled = 0");
+    await f.work.drain();
+    assert.equal(store.getTask(f.taskId)?.status, "failed");
+    assert.equal(f.bareGit(["rev-parse", f.ref]), f.base);
+  },
+);
+
+test(
+  "integration rechecks scope settings after verification",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-scope-grants-");
+    const { store } = state;
+    const f = stage3Fixture(
+      state,
+      {},
+      "pass",
+      undefined,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      (count) => {
+        if (count === 2) store.setScopeGrowth("off", "cli");
+      },
+      false,
+      undefined,
+      undefined,
+      undefined,
+      false,
+      {},
+    );
+    const proposal = await f.proposal();
+    assert.deepEqual(proposal.content.grantedPaths, ["docs/follow-up.md"]);
+    approve(store, proposal);
+    await f.work.drain();
+    assert.equal(f.verifications(), 2);
+    assert.equal(store.getTask(f.taskId)?.status, "failed");
+    assert.equal(f.bareGit(["rev-parse", f.ref]), f.base);
+  },
+);
+
+const scopeStopCases = [
+  ["outside-goal", { path: "outside/file", newMode: "100644" }],
+  ["symlink", { path: "docs/link", newMode: "120000", oldMode: "000000" }],
+  ["gitlink", { path: "docs/submodule", newMode: "160000", oldMode: "000000" }],
+  ["type-change", { path: "docs/link", newMode: "120000", oldMode: "100644" }],
+  ["non-regular", { path: "docs/file", newMode: "100600", oldMode: "000000" }],
+  ["invalid-path", { path: "docs/../file", newMode: "100644" }],
+  ["git-control", { path: "docs/.GIT/config", newMode: "100644" }],
+  ["git-control", { path: ".github/workflows/work.yml", newMode: "100644" }],
+  ["git-control", { path: "docs/.gitmodules", newMode: "100644" }],
+  ["git-control", { path: "docs/.gitattributes", newMode: "100644" }],
+  [
+    "human-review",
+    { path: ".agent-bootstrap/project.json", newMode: "100644" },
+  ],
+  ["protected", { path: "docs/protected.md", newMode: "100644" }],
+  ["case-collision", { path: "docs/FILE", newMode: "100644" }],
+  ["credential", { path: "docs/credential.txt", newMode: "100644" }],
+] as const;
+
+for (const [reason, change] of scopeStopCases) {
+  test(`scope growth denies ${change.path} for ${reason}`, async () => {
+    using state = orchestratorFixture("lo-scope-grants-");
+    const { store } = state;
+    const goalId = goal(
+      store,
+      {},
+      "base",
+      undefined,
+      change.path.startsWith(".github/")
+        ? ".github/"
+        : ".agent-bootstrap/project.json",
+    );
+    const taskId = task(store, goalId, {
+      paths: ["docs/a.md"],
+      budgets: { ...budgets, maxRetries: 0 },
+    });
+    const { executor, calls } = fixture({
+      async changes() {
+        return [change, { path: "docs/follow-up.md", newMode: "100644" }];
+      },
+      async scopeFacts() {
+        return {
+          collisions: new Set(["docs/FILE"]),
+          credentials: new Set(["docs/credential.txt"]),
+          protectedPaths: new Set(["docs/protected.md"]),
+        };
+      },
+      async journalScopeGrant() {
+        assert.fail("Denied candidate reached the journal");
+      },
+    });
+    await runTask(store, executor, taskId);
+    assert.deepEqual(calls, ["worker", "reject"]);
+    assert.equal(store.taskPathViolations(taskId)?.[0]?.reason, reason);
+    assert.deepEqual(store.taskScopeGrants(taskId), []);
+  });
+}
+
+test("scope growth case collision checks base and candidate directory spellings", () => {
+  assert.deepEqual(
+    [
+      ...scopeCollisions(
+        ["docs/Base/existing.md"],
+        [
+          "docs/base/add.md",
+          "docs/NEW/one.md",
+          "docs/new/two.md",
+          "docs/ok.md",
+        ],
+      ),
+    ],
+    ["docs/base/add.md", "docs/NEW/one.md", "docs/new/two.md"],
+  );
+});
+
+test("scope growth detects directory and file swaps", () => {
+  const deletion = { path: "docs/file", newMode: "000000", oldMode: "100644" };
+  const addition = {
+    path: "docs/file/child.md",
+    newMode: "100644",
+    oldMode: "000000",
+  };
+  assert.deepEqual(
+    scopeTreeTypeChanges(new Set([deletion.path]), [deletion, addition]),
+    new Set([deletion.path, addition.path]),
+  );
+  assert.deepEqual(
+    scopeTreeTypeChanges(new Set([addition.path]), [
+      { ...deletion, newMode: "100644", oldMode: "000000" },
+      { ...addition, newMode: "000000", oldMode: "100644" },
+    ]),
+    new Set([deletion.path, addition.path]),
+  );
+});
+
+for (const gate of ["task-human", "goal-off", "project-off"] as const) {
+  test(`scope growth respects ${gate}`, async () => {
+    using state = orchestratorFixture("lo-scope-grants-");
+    const { store } = state;
+    const goalId = goal(store);
+    if (gate !== "task-human")
+      store.setScopeGrowth(
+        "off",
+        "cli",
+        gate === "goal-off" ? goalId : undefined,
+      );
+    const taskId = task(store, goalId, {
+      paths: ["docs/a.md"],
+      budgets: { ...budgets, maxRetries: 0 },
+      ...(gate === "task-human" && {
+        policies: { "task-registration": "human" },
+      }),
+    });
+    const { executor } = fixture({
+      async changes() {
+        return [{ path: "docs/follow-up.md", newMode: "100644" }];
+      },
+      async journalScopeGrant() {
+        assert.fail("Denied candidate reached the journal");
+      },
+    });
+    await runTask(store, executor, taskId);
+    assert.equal(
+      store.taskPathViolations(taskId)?.[0]?.reason,
+      gate === "task-human" ? "human-rule" : "scope-growth-off",
+    );
+    assert.deepEqual(store.taskScopeGrants(taskId), []);
+  });
+}
+
+for (const failureKind of ["gray-write", "journal"] as const) {
+  test(`scope growth fails closed on ${failureKind} failure`, async () => {
+    using state = orchestratorFixture("lo-scope-grants-");
+    const { store } = state;
+    const goalId = goal(store);
+    const taskId = task(store, goalId, {
+      paths: ["docs/a.md"],
+      budgets: { ...budgets, maxRetries: 0 },
+    });
+    using db = new Database(state.filename);
+    if (failureKind === "gray-write")
+      db.exec(`
+      CREATE TRIGGER fixture_fail_gray BEFORE INSERT ON events
+      WHEN NEW.kind = 'policy.gray-allowed' BEGIN SELECT RAISE(ABORT, 'fixture'); END
+    `);
+    const { executor, calls } = fixture({
+      async changes() {
+        return [{ path: "docs/follow-up.md", newMode: "100644" }];
+      },
+      async journalScopeGrant() {
+        assert.equal(failureKind, "journal");
+        throw new Error("Fixture journal failure");
+      },
+    });
+    if (failureKind === "gray-write")
+      await assert.rejects(runTask(store, executor, taskId), {
+        code: "write-failed",
+      });
+    else await runTask(store, executor, taskId);
+    assert.deepEqual(calls, ["worker"]);
+    assert.deepEqual(store.taskScopeGrants(taskId), []);
+    const kinds = store
+      .listEvents({ subjectId: taskId, limit: 50 })
+      .map(({ kind }) => kind);
+    assert.equal(
+      kinds.includes("task.scope-grant-revoked"),
+      failureKind === "journal",
+    );
+    assert.equal(
+      kinds.includes("task.scope-granted"),
+      failureKind === "journal",
+    );
+    assert.deepEqual(store.pendingIntegrations(goalId), []);
+  });
+}
+
+test(
+  "a scope grant after direct host-check approval disables carry-over",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-scope-host-check-");
+    let runs = 0;
+    const f = hostCheckFixture(state, ["docs/trigger.md"], {
+      approvalCarryOver: true,
+      grantOnRevision: true,
+      stableTrigger: true,
+      hostCheckRun: {
+        configFiles: [],
+        runner: {
+          async run() {
+            runs++;
+            return { ...checkPassed, exitStatus: 1 };
+          },
+        },
+      },
+    });
+    const first = await f.gate();
+    authorizeHostRun(state.store, first, true);
+    await f.work.drain();
+    const [second] = state.store.activeHostCheckGates();
+    assert.ok(second);
+    assert.deepEqual(second.content.grantedPaths, ["docs/follow-up.md"]);
+    assert.equal(second.status, "pending");
+    assert.equal(runs, 1);
   },
 );
