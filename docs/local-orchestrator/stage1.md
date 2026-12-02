@@ -114,8 +114,10 @@ manual `request_planner` calls, use the returned execution ID. A
 `task-decomposition` request for a Goal with a pending, queued, or running
 automatic decomposition returns the host execution ID once the Goal's
 dependencies are satisfied. Concierge can use that ID with `wait_execution`
-even before admission. Task planning requests for a waiting Goal return
-`goal-waiting`. The optional
+even before admission. Task planning requests and Task proposals for a
+waiting Goal return `goal-waiting`. Existing Task proposals stay pending
+until the Goal is ready. Goal registration approval checks again that all
+declared dependencies exist and are not cancelled. The optional
 `timeoutSeconds` is an integer from 1 to 60 and defaults to 30. The tool
 checks the store about every 500 ms and returns the `get_execution` shape
 (`id`, `status`, `result`) as soon as it observes `succeeded`, `failed`,
@@ -211,7 +213,7 @@ status, `drain()` rejects and stops processing. The stored execution can
 remain running until the host recovers the state.
 
 An approval starts only for a pending proposal with an effective agent
-policy. The runner uses the store's public policy query and accounts for
+policy and, for a Task registration, a Goal that can proceed. The runner uses the store's public policy query and accounts for
 pending content that tightens the registration gate to human. The Reviewer
 gets the digest-bound proposal in `proposal.json` and, for a task, the
 registered Goal content in `goal.json`. The store checks the digest, policy

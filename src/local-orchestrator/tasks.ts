@@ -109,6 +109,7 @@ import {
   type IntegrationContent,
   type VerificationSelection,
 } from "./model.ts";
+import type { ReadCurrentMain } from "./live-base.ts";
 import {
   checkVerificationSelection,
   sameVerificationSelection,
@@ -641,6 +642,7 @@ export function createTaskExecutor(options: {
   directory: string;
   store: OrchestratorStore;
   snapshotCommit?: string;
+  currentMain?: ReadCurrentMain;
   host: TaskHost;
   worker: (profile: ProfileName) => RoleHarness;
   reviewer: RoleHarness;
@@ -1013,8 +1015,11 @@ export function createTaskExecutor(options: {
         const base =
           goal.baseCommit ??
           goal.planningCommit ??
-          (goal.content.dependsOn ? undefined : options.snapshotCommit) ??
-          (await localMainCommit(repoRoot));
+          (goal.content.dependsOn
+            ? await (options.currentMain
+                ? options.currentMain({ fresh: true })
+                : localMainCommit(repoRoot))
+            : (options.snapshotCommit ?? (await localMainCommit(repoRoot))));
         await importGoalBase(repoRoot, repository, base, source);
         if (!(await git.hasInstructionCommit(base)))
           throw new InstructionLayerError(

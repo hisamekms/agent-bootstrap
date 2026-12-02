@@ -20,8 +20,11 @@ Tasks for an existing Goal, the Planner uses that Goal's pinned commit
 even if the base has since advanced.
 
 A Goal with declared dependencies defers its planning pin until planning
-starts. The Planner then pins current local `main`. If a registered Task
-starts before the pin exists, it also uses current local `main`.
+starts. The Planner reads and pins the live base after a fresh check. It
+uses the remote base branch when publishing is enabled and local `main`
+otherwise. If a registered Task starts before the pin exists, its executor
+also checks the live base afresh. Without publishing, a dependency never
+reaches done, so releasing it (**依存を外す**) is the only way to proceed.
 
 On the first eligible Task, the host imports the pinned commit into
 `.local/local-orchestrator/repository.git`, records it as the Goal's

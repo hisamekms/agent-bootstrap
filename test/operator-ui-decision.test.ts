@@ -739,6 +739,46 @@ test("Goal registration cards show dependencies and overlap warnings alongside a
   );
 });
 
+test("Goal registration cards disable approval for a cancelled dependency", async (t) => {
+  const { inbox, findAction } = decisionDocument(t);
+  const proposal = {
+    ...details(first),
+    dependsOn: [
+      { id: "goal-16", ref: "G16", title: "準備する", status: "cancelled" },
+    ],
+  };
+  assert.ok(isProposal(proposal));
+  const panel = createInboxPanel(
+    {
+      async request() {
+        return proposal as never;
+      },
+    },
+    () => {},
+    () => {},
+    () => {},
+  );
+  panel.render(
+    [row(first)],
+    () => [],
+    () => undefined,
+  );
+  await settle();
+  assert.match(inbox.visibleText, /準備する（取り消し）/);
+  assert.match(
+    inbox.visibleText,
+    /依存先の Goal が取り消されています。この提案は承認できません。/,
+  );
+  assert.equal(
+    findAction("approve:goal-registration:proposal")?.disabled,
+    true,
+  );
+  assert.equal(
+    findAction("reject:goal-registration:proposal")?.disabled,
+    false,
+  );
+});
+
 test("masked proposal fields show their names and allow single approval", async (t) => {
   const { inbox, click, findAction } = decisionDocument(t);
   const submitted: Methods["proposal.answer"]["params"][] = [];
@@ -2498,6 +2538,45 @@ test("opening and polling the activity popover refresh its cards from Settings",
   const failed = findAction("now-goal:goal-id", popover)!;
   assert.match(failed.visibleText, /G10-1 の失敗を確認/);
   assert.equal(failed.querySelector(".elapsed")!.dataset.startedAt, failure.at);
+});
+
+test("a displayed Goal registration card refreshes when its dependency is cancelled", async (t) => {
+  const { inbox, findAction, elements } = hostDocument(t);
+  const dependency = fixtureGoal("goal-16", "G16");
+  const channel = goalChannel([dependency]);
+  const request = channel.request.bind(channel);
+  channel.request = async <M extends keyof Methods>(
+    method: M,
+    params: Methods[M]["params"],
+  ) => {
+    if (method === "inbox.list") return [row(first)] as Methods[M]["result"];
+    if (method === "goal.list")
+      return [{ ...dependency }] as Methods[M]["result"];
+    if (method === "proposal.get")
+      return {
+        ...details(first),
+        dependsOn: [
+          {
+            id: dependency.id,
+            ref: dependency.ref,
+            title: "準備する",
+            status: dependency.status,
+          },
+        ],
+      } as Methods[M]["result"];
+    return request(method, params);
+  };
+  const host = createHostPanel(channel);
+  host.connect();
+  elements.get("tab-decisions")!.dispatchEvent(new Event("click"));
+  await settle();
+  const button = "approve:goal-registration:proposal";
+  assert.equal(findAction(button)?.disabled, false);
+  dependency.status = "cancelled";
+  await host.refresh();
+  await settle();
+  assert.match(inbox.visibleText, /準備する（取り消し）/);
+  assert.equal(findAction(button)?.disabled, true);
 });
 
 test("AI decision history opens in the decision tab and back restores the link", async (t) => {
@@ -5098,6 +5177,7 @@ test("a waiting Goal shows the dependency and confirms release after cancellatio
     reason: { kind: "waiting-for-goals", goalRefs: ["G17"] },
   };
   goal.dependencies = [dependency];
+  goal.baseUpdateBlocked = { reason: "goal-waiting" };
   delete goal.nextAction;
   const channel = goalChannel([goal]);
   const request = channel.request.bind(channel);
@@ -5113,6 +5193,7 @@ test("a waiting Goal shows the dependency and confirms release after cancellatio
         { ...dependency, status: "cancelled", released: true },
       ];
       goal.turn = { owner: "idle", reason: { kind: "not-planned" } };
+      delete goal.baseUpdateBlocked;
       delete goal.nextAction;
       return { ok: true } as Methods[M]["result"];
     }
@@ -5129,6 +5210,10 @@ test("a waiting Goal shows the dependency and confirms release after cancellatio
   await settle();
   assert.match(goals.visibleText, /待機中（G17 の完了待ち）/);
   assert.match(goals.visibleText, /依存先の GoalG17.*設定を整理する進行中/);
+  assert.match(
+    goals.visibleText,
+    /依存先の Goal の完了を待っているため、ベースは更新できません。/,
+  );
 
   goal.dependencies = [{ ...dependency, status: "cancelled" }];
   goal.turn = {

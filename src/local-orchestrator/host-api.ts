@@ -267,7 +267,7 @@ const tools = {
     schema({ content: contentSchema }, ["content"]),
   ],
   draft_task: [
-    'Draft a task proposal. Use a trailing "/" for directories in paths. The optional category is a Planner claim.',
+    'Draft a task proposal for a Goal that is ready to plan Tasks. Use a trailing "/" for directories in paths. The optional category is a Planner claim.',
     schema(
       {
         content: {
@@ -566,7 +566,15 @@ function prepareTool(
                   title: escapeTerminalControls(dependency.title),
                 })),
             }),
-          overlaps: store.scopeOverlaps(proposal),
+          ...(proposal.status === "pending" && {
+            overlaps: store
+              .scopeOverlaps(proposal)
+              .map(({ goalTitle, paths, ...overlap }) => ({
+                ...overlap,
+                goalTitle: escapeTerminalControls(goalTitle),
+                paths: paths.map(escapeTerminalControls),
+              })),
+          }),
         };
       };
     }
@@ -656,6 +664,7 @@ function prepareTool(
       const content = validateTaskContent(input.content);
       if (content.supersedes !== undefined) throw new ContractError();
       return async () => {
+        store.assertGoalPlanningReady(content.goalId);
         if (scopeTree) {
           const goal = store.getGoal(content.goalId);
           if (goal)
@@ -1039,7 +1048,8 @@ async function callTool(
                         tool === "get_task_failure" ||
                         (tool === "draft_goal" &&
                           reported === "goal-dependency-invalid") ||
-                        (tool === "request_planner" &&
+                        ((tool === "request_planner" ||
+                          tool === "draft_task") &&
                           reported === "goal-waiting") ||
                         tool.startsWith("memory_") ||
                         legacyStoreCodes.includes(reported)),

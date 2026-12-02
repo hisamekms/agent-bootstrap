@@ -40,6 +40,7 @@ import {
   type GoalContent,
   type TaskContent,
 } from "./model.ts";
+import type { ReadCurrentMain } from "./live-base.ts";
 import { rawReviewerAnswer, unfenceAnswer } from "./reviewer-answer.ts";
 import {
   assertNoSlashlessDirectories,
@@ -79,8 +80,7 @@ export interface RunnerDeps {
   readonly executorRequiresBase?: boolean;
   /** Model configured for the Reviewer in the harness. */
   readonly model: string;
-  readonly currentMain?: () => Promise<string>;
-  readonly currentLocalMain?: () => Promise<string>;
+  readonly currentMain?: ReadCurrentMain;
   readonly goalBranchHead?: (goalId: string) => Promise<string | null>;
   readonly scopeTree?: ScopeTreeReader;
   readonly instructionLayers: (
@@ -614,6 +614,7 @@ export class ActorRunner {
             "invalid-transition",
             "goal-inactive",
             "task-constraints",
+            "goal-waiting",
             "toolchain-profile",
             "goal-pr-open",
             "integration-uncertain",
@@ -842,14 +843,13 @@ export class ActorRunner {
 
   async #currentInstructionMain(
     fallback?: () => string | null,
-    localOnly = false,
+    options?: Parameters<ReadCurrentMain>[0],
   ) {
     let main: string | undefined;
     try {
-      const readMain = localOnly
-        ? (this.#deps.currentLocalMain ?? this.#deps.currentMain)
-        : this.#deps.currentMain;
-      main = await readMain?.();
+      const readMain = this.#deps.currentMain;
+      main = await (options ? readMain?.(options) : readMain?.());
+      if (options?.fresh && !main) throw new Error("Base unavailable");
     } catch {
       const snapshot = fallback?.();
       if (snapshot) return snapshot;
@@ -937,7 +937,7 @@ export class ActorRunner {
         sessionId === undefined || deferredPlanning
           ? undefined
           : () => store.sessionSnapshotCommit(sessionId),
-        deferredPlanning,
+        deferredPlanning ? { fresh: true } : undefined,
       ));
     const source =
       layerBase != null

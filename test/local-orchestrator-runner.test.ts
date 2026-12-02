@@ -227,37 +227,28 @@ test("approved Goal decompositions survive reopens before and after enqueue", as
   }
 });
 
-test("the Planner waits to pin a dependent Goal against current local main", async () => {
+test("the Planner pins a freshly checked live base for a dependent Goal", async () => {
   using state = orchestratorFixture("local-runner-");
   const { store } = state;
   const dependency = registerGoal(store);
   const dependent = registerGoal(store, { ...goal, dependsOn: ["g1"] });
-  const existing = store.proposeTask(
-    { ...task, goalId: dependent, title: "Already registered" },
-    operator,
-  );
-  assert.equal(existing.status, "registered");
   const originalMain = "a".repeat(40);
   const mergedMain = "b".repeat(40);
-  let main = originalMain;
+  let unavailable = true;
+  const reads: unknown[][] = [];
   const sessionId = store.startSession("Concierge", "runtime").id;
   store.recordSessionSnapshot(sessionId, originalMain);
   const commits: string[] = [];
   const work = runner(store, {
-    currentMain: async () => originalMain,
-    currentLocalMain: async () => main,
+    currentMain: async (...args) => {
+      reads.push(args);
+      if (!args[0]?.fresh) return originalMain;
+      if (unavailable) throw new Error("Live base unavailable");
+      return mergedMain;
+    },
     runPlanner: async (plan, id) => {
       const request = JSON.parse(file(plan, "request.json"));
       commits.push(request.repositoryCommit);
-      if (request.goal.id === dependent) {
-        assert.partialDeepStrictEqual(request.tasks, [
-          { id: existing.taskId, title: "Already registered" },
-        ]);
-        assert.match(
-          plan.command.argv.join(" "),
-          /The Tasks listed in request.json are already registered. Do not duplicate them\./,
-        );
-      }
       return response(id, { tasks: [task] });
     },
   });
@@ -275,8 +266,18 @@ test("the Planner waits to pin a dependent Goal against current local main", asy
   assert.equal(store.getGoal(dependent)?.planningCommit, null);
   using db = new Database(state.filename);
   db.query("UPDATE goals SET status = 'done' WHERE id = ?").run(dependency);
-  main = mergedMain;
   await work.drain();
+  assert.deepEqual(commits, [originalMain]);
+  assert.equal(store.getGoal(dependent)?.planningCommit, null);
+  const failed = store.goalDecomposition(dependent);
+  assert.partialDeepStrictEqual(failed, { status: "failed", retryable: true });
+  assert.partialDeepStrictEqual(store.getExecution(failed!.executionId!), {
+    result: { code: "instruction-layer-unreadable" },
+  });
+  unavailable = false;
+  store.retryGoalDecomposition(dependent);
+  await work.drain();
+  assert.deepEqual(reads, [[], [{ fresh: true }], [{ fresh: true }]]);
   assert.deepEqual(commits, [originalMain, mergedMain]);
   assert.equal(store.getGoal(dependent)?.planningCommit, mergedMain);
   assert.equal(store.goalDecomposition(dependent)?.status, "succeeded");

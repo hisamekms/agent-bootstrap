@@ -300,6 +300,37 @@ test("live local base refreshes once per check and stops its poll", async () => 
   );
 });
 
+test("a fresh read bypasses the cache and starts another refresh after an in-flight check", async () => {
+  await fixture(async ({ repo, start }) => {
+    let head = await localMainCommit(repo);
+    let reads = 0;
+    const release = Promise.withResolvers<void>();
+    const base = await start({
+      readLocal: async () => {
+        const checked = head;
+        if (++reads === 3) await release.promise;
+        return checked;
+      },
+    });
+
+    const second = await advance(repo, "second");
+    head = second;
+    assert.notEqual(await base.current(), second);
+    assert.equal(await base.current({ fresh: true }), second);
+    assert.equal(reads, 2);
+
+    const third = await advance(repo, "third");
+    const inFlight = base.refresh();
+    head = third;
+    const fresh = base.current({ fresh: true });
+    assert.equal(reads, 3);
+    release.resolve();
+    await inFlight;
+    assert.equal(await fresh, third);
+    assert.equal(reads, 4);
+  });
+});
+
 test("read, unsafe snapshot, and snapshot audit failures preserve the last good base", async () => {
   await fixture(async ({ repo, store, mount, mountLink, events, start }) => {
     const first = await advance(repo, "safe");
@@ -715,8 +746,12 @@ test("initial remote failure falls back to local main and later recovery swaps t
     const nextLocal = await advance(repo, "local merge");
     await base.refresh();
     assert.equal(await base.current(), nextLocal);
+    await assert.rejects(
+      base.current({ fresh: true }),
+      /Concierge base unavailable/,
+    );
     head = await advance(repo, "remote recovered");
-    await base.refresh();
+    assert.equal(await base.current({ fresh: true }), head);
     assert.equal(await mountLink(), `.commits/${head}`);
     assert.deepEqual(events("session.snapshot"), [
       {

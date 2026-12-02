@@ -55,6 +55,8 @@ import { isProposal } from "../src/operator-ui/web/protocol.ts";
 const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
   Database: new (filename: string) => {
     exec(sql: string): unknown;
+    query(sql: string): { run(...params: string[]): unknown };
+    [Symbol.dispose](): void;
     close(): void;
   };
 };
@@ -226,7 +228,7 @@ function setup(
   return { approve, goalId, task };
 }
 
-test("Goal waiting stays idle while Task approvals stay visible and a cancelled dependency counts once", async () => {
+test("Goal waiting stays idle with a legacy pending Task and a cancelled dependency counts once", async () => {
   using fixture = orchestratorFixture("lo-goal-dependency-read-");
   const { store, root } = fixture;
   const origin = { kind: "operator" } as const;
@@ -241,6 +243,8 @@ test("Goal waiting stays idle while Task approvals stay visible and a cancelled 
   };
   const first = register(goal);
   const second = register({ ...goal, dependsOn: [first.ref] });
+  using db = new Database(fixture.filename);
+  db.query("UPDATE goals SET status = 'done' WHERE id = ?").run(first.id);
   const task = store.proposeTask(
     {
       title: "Waiting Task",
@@ -255,6 +259,7 @@ test("Goal waiting stays idle while Task approvals stay visible and a cancelled 
     },
     { kind: "actor", actor: "Concierge" },
   );
+  db.query("UPDATE goals SET status = 'active' WHERE id = ?").run(first.id);
   assert.equal(task.status, "pending");
   const source = { store, target: root };
   const summary = () =>

@@ -1193,9 +1193,21 @@ test("returns fixed tool errors without leaking input into responses or audit", 
 
 test("Concierge can propose and inspect Goal ordering but cannot release dependencies", async (t) => {
   const { store, connectInMemory } = hostFixture(t);
-  const client = connectInMemory({});
+  let checkScope = true;
+  const client = connectInMemory({
+    currentMain: async () => "a".repeat(40),
+    scopeTree: async () => {
+      assert.equal(checkScope, true, "waiting Task must not read the base");
+      return [];
+    },
+  });
+  const path = "src/x/\u202e/";
   const first = store.proposeGoal(
-    { ...goalContent, title: `${goalContent.title}\u202e` },
+    {
+      ...goalContent,
+      title: `${goalContent.title}\u202e`,
+      scope: { ...goalContent.scope, paths: [path] },
+    },
     { kind: "operator" },
   );
   const { goalId: dependency } = store.decide(first.id, {
@@ -1235,6 +1247,21 @@ test("Concierge can propose and inspect Goal ordering but cannot release depende
     answerer: { kind: "human" },
   });
   assert.ok(dependent);
+  assert.equal(
+    Object.hasOwn(
+      (await client.call("get_proposal", { id: draft.data.id })).data,
+      "overlaps",
+    ),
+    false,
+  );
+  checkScope = false;
+  assert.deepEqual(
+    await client.call("draft_task", {
+      content: { ...taskContent, goalId: "g2" },
+    }),
+    { isError: true, data: { code: "goal-waiting" } },
+  );
+  checkScope = true;
   assert.deepEqual(
     await client.call("request_planner", {
       mode: "task-decomposition",
@@ -1258,7 +1285,14 @@ test("Concierge can propose and inspect Goal ordering but cannot release depende
   assert.partialDeepStrictEqual(
     (await client.call("get_proposal", { id: unordered.data.id })).data,
     {
-      overlaps: ["G1", "G2"].map((goalRef) => ({ goalRef, paths: ["src/x/"] })),
+      overlaps: [
+        {
+          goalRef: "G1",
+          goalTitle: `${goalContent.title}\\u202e`,
+          paths: ["src/x/", "src/x/\\u202e/"],
+        },
+        { goalRef: "G2", paths: ["src/x/"] },
+      ],
     },
   );
 });

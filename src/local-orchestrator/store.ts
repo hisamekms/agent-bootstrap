@@ -897,7 +897,8 @@ const goalDependencyJoins = `
 const unsatisfiedGoalDependency = `
   dependency.status <> 'done' AND release.goal_id IS NULL
 `;
-const waitingGoal = (id: "?" | "d.goal_id") => `EXISTS (
+const proposalGoalId = "json_extract(proposals.content_json, '$.goalId')";
+const waitingGoal = (id: "?" | "d.goal_id" | typeof proposalGoalId) => `EXISTS (
   SELECT 1 FROM goals AS g ${goalDependencyJoins}
   WHERE g.id = ${id} AND g.status = 'active' AND ${unsatisfiedGoalDependency}
 )`;
@@ -3135,6 +3136,7 @@ export class OrchestratorStore {
   }
 
   #taskApprovalError(task: TaskContent, goal: ReturnType<typeof goalRecord>) {
+    if (this.#goalWaiting(goal.id)) return "goal-waiting";
     const publishing = this.goalPublishRecord(goal.id);
     if (
       publishing?.closeDiscard ||
@@ -3181,7 +3183,6 @@ export class OrchestratorStore {
     const input = validateTaskContent(content);
     if (input.supersedes !== undefined)
       throw new OrchestratorStoreError("task-constraints");
-    this.assertToolchainProfile(input.profile);
     const source = parseOrigin(origin);
     return this.#write((at) => {
       const {
@@ -3189,6 +3190,9 @@ export class OrchestratorStore {
         baseCommit,
         planningCommit,
       } = required(this.#goal(input.goalId));
+      if (this.#goalWaiting(goalId))
+        throw new OrchestratorStoreError("goal-waiting");
+      this.assertToolchainProfile(input.profile);
       if (
         expectedPlanningCommit !== undefined &&
         (baseCommit ?? planningCommit) !== expectedPlanningCommit
@@ -3563,6 +3567,13 @@ export class OrchestratorStore {
       }
 
       if (decision === "approve") {
+        if (proposal.kind === "goal") {
+          for (const id of proposal.content.dependsOn ?? []) {
+            const dependency = this.#goal(id);
+            if (!dependency || dependency.status === "cancelled")
+              throw new OrchestratorStoreError("goal-dependency-invalid");
+          }
+        }
         const mismatch = this.#proposalToolchainMismatch(proposal);
         if (mismatch) this.assertToolchainProfile(mismatch);
         if (task) {
@@ -7616,6 +7627,7 @@ ${result.tail}`,
          FROM proposals
          WHERE rowid > ? AND status = 'pending' AND kind IN ('goal', 'task')
            AND NOT ${registrationApprovalRetryBlocked}
+           AND (kind <> 'task' OR NOT ${waitingGoal(proposalGoalId)})
          ORDER BY rowid LIMIT ?`,
         )
         .all(cursor, limit);
@@ -8532,6 +8544,8 @@ ${result.tail}`,
 
   #eligibleGoalBase(id: string, branchless: boolean): string | null {
     const goal = this.#goal(id);
+    if (goal && this.#goalWaiting(goal.id))
+      throw new OrchestratorStoreError("goal-waiting");
     this.#assertGoalPrAllowsChanges(id);
     this.#assertGoalNotClosing(id);
     if (goal?.status === "cancelled")
@@ -9625,15 +9639,20 @@ ${result.tail}`,
              SELECT g.id, p.content_json
              FROM proposals p JOIN candidates g ON g.id = json_extract(p.content_json, '$.goalId')
              WHERE p.kind = 'task' AND p.status = 'pending'
+           ), distinct_paths AS (
+             SELECT DISTINCT r.id, path.value AS path
+             FROM registrations r JOIN json_each(r.content_json, '$.paths') AS path
+           ), ranked_paths AS (
+             SELECT id, path, row_number() OVER (PARTITION BY id ORDER BY path) AS rank
+             FROM distinct_paths
            )
            SELECT g.id AS goalId, g.ref AS goalRef,
              json_extract(g.content_json, '$.title') AS goalTitle,
              coalesce(nullif(p.paths, '[]'), json_extract(g.content_json, '$.scope.paths')) AS pathsJson
            FROM candidates g LEFT JOIN (
-             SELECT r.id, json_group_array(DISTINCT path.value ORDER BY path.value)
-               FILTER (WHERE path.value IS NOT NULL) AS paths
-             FROM registrations r LEFT JOIN json_each(r.content_json, '$.paths') AS path
-             GROUP BY r.id
+             SELECT id, json_group_array(path ORDER BY path) AS paths
+             FROM ranked_paths WHERE rank <= 64
+             GROUP BY id
            ) p ON p.id = g.id
            ORDER BY CAST(substr(g.ref, 2) AS INTEGER)`,
         )

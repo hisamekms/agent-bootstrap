@@ -349,11 +349,25 @@ test("Dependent Goals defer planning pins, decomposition and Task claims until d
       .find(({ kind }) => kind === "goal.registered")?.data,
     { dependsOn: [dependency], planningDeferred: true },
   );
-  const registered = store.proposeTask({ ...task, goalId: id }, operator);
-  assert.equal(registered.status, "registered");
-  if (registered.status !== "registered")
-    throw new Error("Task registration failed");
-  const { taskId } = registered;
+  assert.throws(() => store.proposeTask({ ...task, goalId: id }, operator), {
+    code: "goal-waiting",
+  });
+  // Seed a registered Task from before the waiting-Goal proposal guard.
+  const legacy = new Database(filename);
+  let taskId: string;
+  try {
+    legacy
+      .query("UPDATE goals SET status = 'done' WHERE id = ?")
+      .get(dependency);
+    const registered = store.proposeTask({ ...task, goalId: id }, operator);
+    assert.equal(registered.status, "registered");
+    taskId = registered.taskId;
+    legacy
+      .query("UPDATE goals SET status = 'active' WHERE id = ?")
+      .get(dependency);
+  } finally {
+    legacy.close();
+  }
   assert.deepEqual(store.readyTasks(10, []), []);
   assert.equal(store.claimTask(taskId), null);
   assert.deepEqual(
@@ -394,6 +408,87 @@ test("Dependent Goals defer planning pins, decomposition and Task claims until d
   assert.throws(() => store.releaseGoalDependency(id, dependency), {
     code: "invalid-transition",
   });
+});
+
+test("legacy Task proposals remain pending while a Goal is waiting", () => {
+  const dependency = goalId();
+  const id = goalId({ ...goal, dependsOn: [dependency] });
+  const origin = { kind: "actor", actor: "Planner" } as const;
+  const db = new Database(filename);
+  try {
+    db.query("UPDATE goals SET status = 'done' WHERE id = ?").get(dependency);
+    store.setProjectDefaults({ "task-registration": "agent" }, operator);
+    const proposal = store.proposeTask({ ...task, goalId: id }, origin);
+    assert.equal(proposal.status, "pending");
+    assert.deepEqual(store.pendingRegistrationApprovals(0, 10).ids, [
+      proposal.id,
+    ]);
+    db.query("UPDATE goals SET status = 'active' WHERE id = ?").get(dependency);
+
+    assert.throws(() => store.proposeTask({ ...task, goalId: id }, origin), {
+      code: "goal-waiting",
+    });
+    assert.deepEqual(store.pendingRegistrationApprovals(0, 10).ids, []);
+    assert.throws(() => store.getProposalForAgentApproval(proposal.id), {
+      code: "goal-waiting",
+    });
+    assert.throws(() => approve(proposal), { code: "goal-waiting" });
+    assert.equal(store.getProposal(proposal.id)?.status, "pending");
+
+    store.releaseGoalDependency(id, dependency);
+    assert.deepEqual(store.pendingRegistrationApprovals(0, 10).ids, [
+      proposal.id,
+    ]);
+    assert.ok(approve(proposal).taskId);
+  } finally {
+    db.close();
+  }
+});
+
+test("a waiting Goal refuses every base update path", async () => {
+  const id = goalId({ ...goal, dependsOn: [goalId()] });
+  const from = "a".repeat(40);
+  const to = "b".repeat(40);
+  const waiting = { code: "goal-waiting" };
+  for (const key of [id, store.getGoal(id)!.ref.toLowerCase()]) {
+    for (const branchless of [false, true])
+      assert.throws(() => store.goalBaseForUpdate(key, branchless), waiting);
+    for (const kind of ["branch", "branchless", "legacy"] as const)
+      assert.throws(
+        () => store.authorizeGoalBaseUpdate(key, from, to, kind),
+        waiting,
+      );
+    assert.throws(
+      () => store.repinBranchlessGoal(key, from, to, null, "cli"),
+      waiting,
+    );
+    await assert.rejects(
+      store.updateGoalBase(key, from, to, async () =>
+        assert.fail("unexpected ref update"),
+      ),
+      waiting,
+    );
+  }
+  assert.equal(store.getGoal(id)?.planningCommit, null);
+  assert.equal(store.getGoal(id)?.baseCommit, null);
+});
+
+test("human and agent approval recheck a Goal proposal's dependency inside the write", async () => {
+  const dependency = goalId();
+  store.setProjectDefaults({ "goal-registration": "agent" }, operator);
+  const proposal = store.proposeGoal(
+    { ...goal, dependsOn: [dependency] },
+    operator,
+  );
+  const reviewer = startReviewer({ approvalProposalId: proposal.id });
+  await store.discardGoal(dependency, null, async () => {});
+  for (const answerer of [human, reviewer]) {
+    assert.throws(() => approve(proposal, answerer), {
+      code: "goal-dependency-invalid",
+    });
+    assert.equal(store.getProposal(proposal.id)?.status, "pending");
+  }
+  assert.equal(store.listGoals().length, 1);
 });
 
 test("Goal dependency release rolls back if the audit event cannot be written", () => {
@@ -538,7 +633,16 @@ test("Scope overlap uses live Task footprints and skips ordered or inactive Goal
     db.close();
   }
   const source = { kind: "actor", actor: "Concierge" } as const;
-  const taskProposal = store.proposeTask({ ...task, goalId: own }, source);
+  // Use a legacy Task proposal so the unreleased dependency edges remain visible.
+  const legacy = new Database(filename);
+  let taskProposal;
+  try {
+    legacy.query("UPDATE goals SET status = 'done' WHERE id = ?").get(middle);
+    taskProposal = store.proposeTask({ ...task, goalId: own }, source);
+    legacy.query("UPDATE goals SET status = 'active' WHERE id = ?").get(middle);
+  } finally {
+    legacy.close();
+  }
   const details = store.getProposalDetails(taskProposal.id)!;
   assert.deepEqual(store.scopeOverlaps(details), [
     {
@@ -589,6 +693,43 @@ test("Scope overlap uses live Task footprints and skips ordered or inactive Goal
     store.scopeOverlaps(details).map(({ goalId }) => goalId),
     [ancestor, middle, other, research],
   );
+});
+
+test("Scope overlap caps sorted footprints at 64 paths and results at 16 Goals", () => {
+  const footprint = goalId();
+  const kept = Array.from(
+    { length: 64 },
+    (_, i) => `src/x/a${String(i).padStart(2, "0")}.ts`,
+  );
+  const omitted = "src/x/z.ts";
+  // Register the last path first to check sorting across Task footprints.
+  store.proposeTask(
+    { ...task, goalId: footprint, paths: [omitted, kept[0]] },
+    operator,
+  );
+  store.proposeTask(
+    { ...task, goalId: footprint, paths: kept.toReversed() },
+    operator,
+  );
+  const proposal = (paths: string[]) =>
+    store.getProposalDetails(
+      store.proposeGoal({ ...goal, scope: { ...goal.scope, paths } }, operator)
+        .id,
+    )!;
+  const exact = proposal([kept[63]!, omitted]);
+  assert.deepEqual(
+    store.scopeOverlaps(exact).map(({ goalId, paths }) => ({ goalId, paths })),
+    [{ goalId: footprint, paths: [kept[63]] }],
+  );
+
+  const others = Array.from({ length: 17 }, () => goalId());
+  const broad = proposal(goal.scope.paths);
+  const overlaps = store.scopeOverlaps(broad);
+  assert.deepEqual(
+    overlaps.map(({ goalId }) => goalId),
+    [footprint, ...others.slice(0, 15)],
+  );
+  assert.equal(overlaps[0]?.omitted, 57);
 });
 
 test("Goal defaults and Task proposals use the selected Bun toolchain", () => {

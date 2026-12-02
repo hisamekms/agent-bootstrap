@@ -168,6 +168,7 @@ type GoalNextAction = NonNullable<OperatorGoal["nextAction"]>;
 type FailedGoalAction = Extract<GoalNextAction, { kind: "failed" }>;
 export type GoalBaseBlockReason =
   | GoalBaseIneligibleReason
+  | "goal-waiting"
   | "tasks-pending"
   | "pr-open"
   | "stale-head"
@@ -419,7 +420,8 @@ export function draftToConcierge(
 export function goalBaseBlockReason(error: unknown): GoalBaseBlockReason {
   if (error instanceof GoalBaseIneligibleError) return error.reason;
   if (error instanceof OrchestratorStoreError) {
-    if (error.code === "goal-inactive") return "goal-inactive";
+    if (error.code === "goal-inactive" || error.code === "goal-waiting")
+      return error.code;
     if (error.code === "goal-base-tasks-pending") return "tasks-pending";
     if (error.code === "goal-pr-open") return "pr-open";
   }

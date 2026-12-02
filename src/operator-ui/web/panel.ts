@@ -750,6 +750,13 @@ function delegationWarning(
   );
 }
 
+function proposalHasCancelledDependency(proposal: ReviewableProposal) {
+  return (
+    proposal.kind === "goal" &&
+    proposal.dependsOn?.some(({ status }) => status === "cancelled")
+  );
+}
+
 function proposalDependencies(proposal: ReviewableProposal) {
   if (proposal.kind !== "goal" || !proposal.dependsOn?.length) return [];
   return [
@@ -772,6 +779,16 @@ function proposalDependencies(proposal: ReviewableProposal) {
         ),
       ],
     ]),
+    ...(proposal.status === "pending" &&
+    proposalHasCancelledDependency(proposal)
+      ? [
+          textElement(
+            "p",
+            "依存先の Goal が取り消されています。この提案は承認できません。",
+            "warning",
+          ),
+        ]
+      : []),
   ];
 }
 
@@ -1275,11 +1292,19 @@ export function createInboxPanel(
     refresh();
   }
 
+  function invalidateProposal(item: PanelInboxItem, proposalId: string) {
+    previews.delete(proposalId);
+    cards.delete(item.id);
+    revision++;
+  }
+
   async function validate(answer: AnswerableProposal) {
     const proposal = await preview(answer.id, answer);
     if (proposal.digest !== answer.digest) throw new Error("stale-digest");
     if (proposal.status !== "pending") throw new Error("invalid-transition");
     if (proposalHasWithheld(proposal)) throw new Error("withheld");
+    if (proposalHasCancelledDependency(proposal))
+      throw new Error("goal-dependency-invalid");
     return proposal;
   }
 
@@ -1346,6 +1371,8 @@ export function createInboxPanel(
               outcome.error.code === "stale-policy",
               compact,
             );
+          if (outcome.error.code === "goal-dependency-invalid")
+            invalidateProposal(item, answer.id);
           report(outcome.error.code);
           continue;
         }
@@ -1386,6 +1413,9 @@ export function createInboxPanel(
       if (code === "stale-digest" || code === "stale-policy")
         for (const { answer, item } of pinned)
           staleAnswer(answer, item, code === "stale-policy", compact);
+      if (code === "goal-dependency-invalid")
+        for (const { item, answer } of pinned)
+          invalidateProposal(item, answer.id);
       report(code);
     } finally {
       for (const { id } of answers) chosen.delete(id);
@@ -1511,7 +1541,9 @@ export function createInboxPanel(
             if (code === "invalid-transition") refresh();
             return code === "withheld"
               ? withheldApproval
-              : code === "stale-digest" || code === "invalid-transition"
+              : code === "stale-digest" ||
+                  code === "invalid-transition" ||
+                  code === "goal-dependency-invalid"
                 ? answerError(code)
                 : "提案の詳細を取得できませんでした。";
           }
@@ -1822,7 +1854,9 @@ export function createInboxPanel(
           "overlaps" in viewed &&
           viewed.overlaps?.length &&
           "範囲が重複",
-        approvalWithheld && "承認できません",
+        (approvalWithheld ||
+          (viewed && proposalHasCancelledDependency(viewed))) &&
+          "承認できません",
         viewed &&
           "expectedToolchainProfile" in viewed &&
           viewed.expectedToolchainProfile &&
@@ -1843,7 +1877,8 @@ export function createInboxPanel(
         !sending &&
         viewed?.status === "pending" &&
         viewed.digest === answer?.digest &&
-        !approvalWithheld
+        !approvalWithheld &&
+        !proposalHasCancelledDependency(viewed)
       );
     }
     function updateButtons() {
@@ -2063,8 +2098,8 @@ export function createInboxPanel(
             ...proposalWarnings(proposal, answer?.agentGates ?? [], item.id),
           ),
         );
-        if (approvalWithheld) {
-          showCommand();
+        if (approvalWithheld) showCommand();
+        if (approvalWithheld || proposalHasCancelledDependency(proposal)) {
           if (answer && chosen.get(answer.id) === answer.digest) {
             cancelConfirmation?.(batch);
             chosen.delete(answer.id);
@@ -6483,6 +6518,8 @@ const goalBaseBlockLabels: Record<
   string
 > = {
   "goal-inactive": "Goal が進行中でないため、ベースは更新できません。",
+  "goal-waiting":
+    "依存先の Goal の完了を待っているため、ベースは更新できません。",
   "branch-not-owned": "Goal のブランチを持たないため、ベースは更新できません。",
   "task-in-progress":
     "実行中か統合待ちの Task があるため、ベースは更新できません。",
@@ -9906,8 +9943,21 @@ export function createHostPanel(
         }
         if (problemResult.status === "fulfilled" && problemResult.value)
           problems = groupProblems(problemResult.value);
-        if (goalResult.status === "fulfilled" && goalResult.value)
+        if (goalResult.status === "fulfilled" && goalResult.value) {
+          const previouslyCancelled = new Set(
+            goals
+              .filter(({ status }) => status === "cancelled")
+              .map(({ id }) => id),
+          );
           goals = goalResult.value;
+          if (
+            goals.some(
+              ({ id, status }) =>
+                status === "cancelled" && !previouslyCancelled.has(id),
+            )
+          )
+            inbox?.invalidate();
+        }
         if (activityResult.status === "fulfilled") {
           activity = activityResult.value;
           showHandoff(activity?.handoffDue?.deadline, activity?.concierge);

@@ -1715,6 +1715,31 @@ test("operator action releases a Goal dependency once and validates both keys", 
   );
 });
 
+test("operator Goal detail and base update report a waiting dependency", async () => {
+  using fixture = orchestratorFixture("lo-op-waiting-base-");
+  const { store, root } = fixture;
+  const { dependent } = registeredGoalDependency(store);
+  const target = { target: root };
+  const detail = await readOperatorGoal(store, root, dependent.id, target);
+  assert.deepEqual(detail?.baseUpdateBlocked, { reason: "goal-waiting" });
+  assert.equal(detail?.baseUpdatePreview, undefined);
+  assert.deepEqual(
+    await operatorAction(
+      store,
+      root,
+      "goal.updateBase",
+      {
+        id: dependent.ref,
+        from: "a".repeat(40),
+        to: "b".repeat(40),
+        confirm: "update-goal-base G2 bbbbbbbbbbbb",
+      },
+      target,
+    ),
+    { error: { code: "goal-waiting" } },
+  );
+});
+
 test("operator socket releases a registered Goal dependency by ref", async (t) => {
   const { state, options, path } = socketFixture();
   using fixture = state;
