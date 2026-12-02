@@ -1,6 +1,6 @@
 # ADR 0002: Task の範囲を実行中に広げる
 
-- Status: draft
+- Status: accepted
 - Date: 2026-12-02
 
 ## 背景
