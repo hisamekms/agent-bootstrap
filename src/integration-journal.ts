@@ -67,6 +67,7 @@ const sha256 = (data: Uint8Array | string) =>
   createHash("sha256").update(data).digest("hex");
 
 const fields = {
+  grant: uuidPattern,
   target: /^[a-f0-9]{64}$/,
   base: /^[a-f0-9]{40}$/,
   candidate: /^[a-f0-9]{40}$/,
@@ -91,9 +92,11 @@ const eventFields = {
   "environment.resolve-authorized": ["run", "digest"],
   "candidate.authorized": ["run", "digest"],
   "candidate.created": ["candidate", "digest"],
+  "scope.granted": ["base", "candidate", "digest", "grant"],
   "candidate.failed": ["cleanup"],
   "candidate.rejected": ["digest", "notes"],
   "candidate.message-rejected": ["candidate", "digest", "notes"],
+  "candidate.preflight-rejected": ["candidate", "digest", "notes"],
   "review.authorized": ["base", "candidate", "digest"],
   "review.noted": ["run", "notes"],
   "review.submitted": ["run", "digest", "review"],
@@ -582,7 +585,7 @@ function decode(value: unknown): IntegrationEvent {
 
 // Reserve space for the initial candidate, a host update or rebase, and
 // integration, plus a possible lock write-back in each revision.
-const eventLimit = 22 + 12 * MAX_REVISIONS;
+const eventLimit = 24 + 14 * MAX_REVISIONS;
 
 export class IntegrationJournal {
   readonly #journal: PrivateJournal<IntegrationEvent>;

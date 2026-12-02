@@ -15,6 +15,7 @@ import {
   textElement,
 } from "./dom.ts";
 import { diffViewer } from "./diff-viewer.ts";
+import { scopeGrantChips } from "./scope-grants.ts";
 import {
   delegationPanel,
   goalDelegation,
@@ -3990,17 +3991,44 @@ function tokenBudget(
   ];
 }
 
+const pathViolationLabels = {
+  "outside-goal": "Goal の範囲外",
+  "invalid-path": "無効なパス",
+  "git-control": "Git・CI の制御ファイル",
+  symlink: "シンボリックリンク",
+  gitlink: "Git サブモジュール",
+  "type-change": "ファイルの種類の変更",
+  "non-regular": "通常のファイル以外",
+  "case-collision": "大文字・小文字を区別しない環境で名前が衝突",
+  credential: "認証情報の検出",
+  "human-review": "人の確認が必要なパス",
+  protected: "保護対象のパス",
+  "human-rule": "人が判断する委任ルール",
+  "scope-growth-off": "範囲付与が無効",
+  "symlink-target": "許可範囲外のリンク先",
+  "candidate-denied": "同じ候補に拒否されたパスがある",
+} as const;
+
 function rejectedPaths(
   paths: NonNullable<NonNullable<TaskDetail["failure"]>["rejectedPaths"]>,
 ) {
   return group(
     "ul",
     "stack",
-    ...paths.map(({ path, symlink }) =>
+    ...paths.map(({ path, symlink, reason }) =>
       group(
         "li",
         "",
-        textElement("code", symlink ? `${path}（シンボリックリンク）` : path),
+        textElement("code", escapeTerminalControls(path)),
+        ...(reason || symlink
+          ? [
+              textElement(
+                "span",
+                `（${reason ? pathViolationLabels[reason] : "シンボリックリンク"}）`,
+                "meta",
+              ),
+            ]
+          : []),
       ),
     ),
   );
@@ -4449,6 +4477,36 @@ function taskDetail(
         task.tokensIncomplete,
       ),
     ),
+    ...(task.scopeGrants
+      ? [
+          group(
+            "section",
+            "card stack",
+            sectionTitle("付与されたパス"),
+            group(
+              "ul",
+              "stack",
+              ...task.scopeGrants.map(({ path, categories }) =>
+                group(
+                  "li",
+                  "rowline",
+                  textElement("code", path),
+                  ...scopeGrantChips(categories),
+                ),
+              ),
+            ),
+            ...(task.scopeGrantsOmitted
+              ? [
+                  textElement(
+                    "p",
+                    `ほか ${task.scopeGrantsOmitted} 件を省略`,
+                    "meta",
+                  ),
+                ]
+              : []),
+          ),
+        ]
+      : []),
     ...hostCheckResults(task),
     delegation,
     group(
@@ -4758,6 +4816,83 @@ function hostCheckBlock(
   );
 }
 
+function hostCheckScopeEvidence(
+  evidence: NonNullable<HostCheckProposal["scopeGrowthEnvironment"]>,
+) {
+  const statuses = { added: "追加", deleted: "削除", modified: "変更" };
+  return group(
+    "section",
+    "stack",
+    sectionTitle("環境の鍵ファイルへの範囲付与"),
+    proposalList(evidence.paths),
+    textElement("h5", "package.json の scripts 差分"),
+    ...(evidence.scripts.length
+      ? evidence.scripts.map(({ path, diff, truncated }) =>
+          group(
+            "div",
+            "stack",
+            textElement("code", path),
+            diff
+              ? textElement("pre", diff)
+              : textElement(
+                  "p",
+                  diff === null || truncated
+                    ? "差分を表示できません。"
+                    : "変更なし",
+                  "meta",
+                ),
+            ...(truncated
+              ? [textElement("p", "一部を省略しました。", "meta")]
+              : []),
+          ),
+        )
+      : [
+          textElement(
+            "p",
+            evidence.truncated ? "表示できる差分はありません。" : "変更なし",
+            "meta",
+          ),
+        ]),
+    textElement("h5", "ロックファイルの変更"),
+    ...(evidence.lockfiles.length
+      ? [
+          group(
+            "ul",
+            "stack",
+            ...evidence.lockfiles.map(({ path, status, added, removed }) =>
+              group(
+                "li",
+                "rowline",
+                textElement("code", path),
+                textElement("span", statuses[status]),
+                textElement(
+                  "span",
+                  added === null ? "バイナリ" : `+${added} −${removed}`,
+                  "meta",
+                ),
+              ),
+            ),
+          ),
+        ]
+      : [
+          textElement(
+            "p",
+            evidence.truncated ? "表示できる変更はありません。" : "変更なし",
+            "meta",
+          ),
+        ]),
+    ...(evidence.truncated
+      ? [
+          textElement(
+            "p",
+            "一部を省略しました。ファイルと差分で全体を確認してください。",
+            "meta",
+          ),
+        ]
+      : []),
+  );
+}
+
 function hostCheckDecision(
   channel: Pick<WorkplaceChannel, "request">,
   proposal: HostCheckProposal,
@@ -4961,7 +5096,7 @@ function hostCheckDecision(
           ? [
               textElement(
                 "p",
-                "この承認は、同じ Task の同じ試行かつ同じベースで、トリガーとベースラインのパス・宣言・argv[0]・Keychain 項目・依存パッケージの環境・保護パスが変わらない後続の候補にも引き継がれ、確認なしで実行されます。トリガーに含まれないファイルの変更は確認されません。",
+                "この承認は、同じ Task の同じ試行かつ同じベースで、トリガーとベースラインのパス・宣言・argv[0]・Keychain 項目・依存パッケージの環境・保護パスが変わらず、新たな範囲付与も記録されていない後続の候補に引き継がれます。トリガーに含まれないファイルの変更は確認されません。",
               ),
             ]
           : []),
@@ -4996,6 +5131,9 @@ function hostCheckDecision(
         ]),
         ...(proposal.verificationSteps
           ? [verificationStepList(proposal.verificationSteps)]
+          : []),
+        ...(proposal.scopeGrowthEnvironment
+          ? [hostCheckScopeEvidence(proposal.scopeGrowthEnvironment)]
           : []),
         ...(truncated
           ? [

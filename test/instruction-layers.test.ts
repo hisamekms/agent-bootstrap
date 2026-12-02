@@ -417,6 +417,7 @@ test("human review protects instruction paths by default and adds private patter
   assert.deepEqual(DEFAULT_HUMAN_REVIEW_PATHS, [
     "AGENTS.md",
     ".agent-bootstrap",
+    ".agent-bootstrap/project.json",
     ".agent-bootstrap/actors",
     ".agent-bootstrap/actors/",
   ]);

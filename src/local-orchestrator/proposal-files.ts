@@ -52,6 +52,9 @@ type FileEntry = FileMetadata & {
   removed: number | null;
   outOfScope: boolean;
   humanReview: boolean;
+  scopeGrant?: ReturnType<
+    OrchestratorStore["taskScopeGrants"]
+  >[number]["categories"];
   withheld?: true;
   escapedPath?: true;
 };
@@ -387,6 +390,11 @@ export async function proposalFiles(
         ],
   );
   const paths = await safePaths(check, files);
+  const grants = new Map(
+    store
+      .taskScopeGrants(proposal.content.taskId, proposal.content)
+      .map(({ path, categories }) => [path, categories] as const),
+  );
   const ordered = files
     .map((file) => ({
       file,
@@ -396,7 +404,8 @@ export async function proposalFiles(
     .sort(
       (a, b) =>
         Number(b.outOfScope || b.humanReview || !paths.has(b.file.path)) -
-        Number(a.outOfScope || a.humanReview || !paths.has(a.file.path)),
+          Number(a.outOfScope || a.humanReview || !paths.has(a.file.path)) ||
+        Number(grants.has(b.file.path)) - Number(grants.has(a.file.path)),
     )
     .slice(0, fileLimit);
   const sizes = await git.blobSizes(
@@ -413,10 +422,12 @@ export async function proposalFiles(
   let bytes = Buffer.byteLength(JSON.stringify(result));
   for (const { file, outOfScope, humanReview } of ordered) {
     const path = paths.get(file.path);
+    const scopeGrant = path === undefined ? undefined : grants.get(file.path);
     const entry: FileEntry = {
       ...displayMetadata(file, paths, sizes),
       outOfScope,
       humanReview,
+      ...(scopeGrant && { scopeGrant }),
       added: file.added,
       removed: file.removed,
       ...(path !== undefined

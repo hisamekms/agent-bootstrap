@@ -1,5 +1,6 @@
 import type { WorkplaceChannel } from "./channel.ts";
 import { group, textElement } from "./dom.ts";
+import { scopeGrantChips } from "./scope-grants.ts";
 import type {
   Methods,
   Proposal,
@@ -120,6 +121,7 @@ function fileRow(file: FileEntry, select: () => void) {
       ...(file.humanReview
         ? [textElement("span", "要確認", "chip caution")]
         : []),
+      ...(file.scopeGrant ? scopeGrantChips(file.scopeGrant) : []),
       ...modeChips(file),
       ...escapedPathChips(file),
       ...(file.symlink
@@ -416,7 +418,11 @@ function renderFile(
   context: NonNullable<Parameters<typeof unifiedDiff>[1]>,
 ) {
   const isDiff = "patch" in result;
-  const chips = [...modeChips(result), ...escapedPathChips(entry)];
+  const chips = [
+    ...(entry.scopeGrant ? scopeGrantChips(entry.scopeGrant) : []),
+    ...modeChips(result),
+    ...escapedPathChips(entry),
+  ];
   const metadata = chips.length
     ? [group("div", "diff-viewer-file-meta", ...chips)]
     : [];

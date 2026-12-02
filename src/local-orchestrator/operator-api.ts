@@ -32,6 +32,10 @@ import {
   TASK_POLICIES,
   validateDelegationRules,
 } from "./delegation.ts";
+import {
+  SCOPE_GROWTH_MODES,
+  scopeGrowthBinding,
+} from "./scope-growth-settings.ts";
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { connect, createServer, type Socket } from "node:net";
@@ -380,6 +384,7 @@ const shutdownBlockedMethods = new Set([
   "task.setIntegrationPolicy",
   "policy.setDefault",
   "policy.setRules",
+  "policy.setScopeGrowth",
   "settings.setProjectInstructions",
   "memory.put",
   "memory.delete",
@@ -1264,11 +1269,36 @@ export async function dispatchPolicy(
         return { result: history };
       }
       case "policy.setDefault": {
-        const { gate, policy } = fields(params, ["gate", "policy"]);
+        const { gate, policy, bindsScopeGrowth } = fields(params, [
+          "gate",
+          "policy",
+          "bindsScopeGrowth",
+        ]);
         store.setProjectDefaults(
           { [oneOf(gate, GATES)]: oneOf(policy, ["human", "agent"]) },
           { kind: "operator" },
           origin,
+          scopeGrowthBinding(bindsScopeGrowth),
+        );
+        break;
+      }
+      case "policy.getScopeGrowth": {
+        const { goalId } = fields(params, ["goalId"]);
+        return {
+          result: store.scopeGrowthSettings(
+            goalId === undefined ? undefined : identifier(goalId),
+          ),
+        };
+      }
+      case "policy.setScopeGrowth": {
+        const { goalId, scopeGrowth } = fields(params, [
+          "goalId",
+          "scopeGrowth",
+        ]);
+        store.setScopeGrowth(
+          oneOf(scopeGrowth, SCOPE_GROWTH_MODES),
+          origin,
+          goalId === undefined ? undefined : identifier(goalId),
         );
         break;
       }
@@ -1289,18 +1319,17 @@ export async function dispatchPolicy(
         break;
       }
       case "goal.setPolicy": {
-        const { goalId, gate, value, expected } = fields(params, [
-          "goalId",
-          "gate",
-          "value",
-          "expected",
-        ]);
+        const { goalId, gate, value, expected, bindsScopeGrowth } = fields(
+          params,
+          ["goalId", "gate", "value", "expected", "bindsScopeGrowth"],
+        );
         store.setGoalPolicy(
           identifier(goalId),
           oneOf(gate, RULE_GATES),
           oneOf(value, GOAL_POLICIES),
           origin,
           expected === undefined ? undefined : oneOf(expected, GOAL_POLICIES),
+          scopeGrowthBinding(bindsScopeGrowth),
         );
         break;
       }

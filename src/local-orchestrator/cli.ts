@@ -33,6 +33,10 @@ import {
   type RuleGate,
   type TaskPolicy,
 } from "./delegation.ts";
+import {
+  SCOPE_GROWTH_MODES,
+  type ScopeGrowthMode,
+} from "./scope-growth-settings.ts";
 import { loadConfig, mergeConfig, readLayer } from "../config/layers.ts";
 import { ConfigError } from "../config/messages.ts";
 import {
@@ -53,6 +57,7 @@ import { ALPINE_3_23 } from "../image-recipes.ts";
 import { userStateDirectory } from "../config/layers.ts";
 import { secretTestFacts } from "./secret-test-record.ts";
 import {
+  operatorProposal,
   operatorStatus,
   operatorTask,
   readTaskExecutorFailure,
@@ -154,9 +159,10 @@ const usage = `Usage: bun run src/local-orchestrator/cli.ts [--db <path>] [--tar
   verification set --profile <name> [--timeout-ms <1..3600000>] -- <argv...>
   verification clear
   policy show
-  policy set <gate> <human|agent>
+  policy set <gate> <human|agent> [--binds-scope-growth <true|false>]
   policy rules set --file <json>
-  policy goal <goalId> <task-registration|integration> <inherit|human|agent>
+  policy goal <goalId> <task-registration|integration> <inherit|human|agent> [--binds-scope-growth <true|false>]
+  policy scope-growth <show|on|off> [--goal <goalId>]
   policy task <taskId> <rule|human|agent>
   events [--subject <id>] [--limit <1-1000>]`;
 
@@ -187,9 +193,25 @@ type Command =
     }
   | { kind: "verification-show" | "verification-clear" }
   | { kind: "verification-set"; config: VerificationConfig }
-  | { kind: "policy-set"; gate: Gate; value: Policy }
+  | {
+      kind: "policy-set";
+      gate: Gate;
+      value: Policy;
+      bindsScopeGrowth?: boolean;
+    }
   | { kind: "policy-rules"; file: string }
-  | { kind: "policy-goal"; id: string; gate: RuleGate; value: GoalPolicy }
+  | {
+      kind: "policy-goal";
+      id: string;
+      gate: RuleGate;
+      value: GoalPolicy;
+      bindsScopeGrowth?: boolean;
+    }
+  | {
+      kind: "policy-scope-growth";
+      value: ScopeGrowthMode | "show";
+      goalId?: string;
+    }
   | { kind: "policy-task"; id: string; value: TaskPolicy }
   | { kind: "events"; subjectId?: string; limit: number };
 
@@ -378,12 +400,22 @@ function parseCommand([kind, ...args]: readonly string[]): Command {
         args[3]
       )
         return { kind: "policy-rules", file: args[3] };
-      if (args.length === 4 && args[0] === "goal")
+      if ((args.length === 4 || args.length === 6) && args[0] === "goal")
         return {
           kind: "policy-goal",
           id: identifier(args[1]),
           gate: oneOf(args[2], RULE_GATES),
           value: oneOf(args[3], GOAL_POLICIES),
+          ...parseScopeGrowthBindingFlag(args.slice(4)),
+        };
+      if (
+        args[0] === "scope-growth" &&
+        (args.length === 2 || (args.length === 4 && args[2] === "--goal"))
+      )
+        return {
+          kind: "policy-scope-growth",
+          value: oneOf(args[1], ["show", ...SCOPE_GROWTH_MODES]),
+          ...(args.length === 4 && { goalId: identifier(args[3]) }),
         };
       if (args.length === 3 && args[0] === "task")
         return {
@@ -391,11 +423,12 @@ function parseCommand([kind, ...args]: readonly string[]): Command {
           id: identifier(args[1]),
           value: oneOf(args[2], TASK_POLICIES),
         };
-      if (args.length === 3 && args[0] === "set")
+      if ((args.length === 3 || args.length === 5) && args[0] === "set")
         return {
           kind: "policy-set",
           gate: oneOf(args[1], GATES),
           value: oneOf(args[2], ["human", "agent"]),
+          ...parseScopeGrowthBindingFlag(args.slice(3)),
         };
       break;
     case "events": {
@@ -421,6 +454,12 @@ function parseCommand([kind, ...args]: readonly string[]): Command {
     }
   }
   throw new ContractError();
+}
+
+function parseScopeGrowthBindingFlag([flag, value]: readonly string[]) {
+  if (flag === undefined) return {};
+  if (flag !== "--binds-scope-growth") throw new ContractError();
+  return { bindsScopeGrowth: oneOf(value, ["true", "false"]) === "true" };
 }
 
 function writeJson(io: CliIo, value: unknown): void {
@@ -469,7 +508,7 @@ async function execute(
     const [first] = paths;
     if (first)
       io.stdout.write(
-        `Rejected path ${first.path}${first.symlink ? " (symlink)" : ""}${paths.length > 1 ? ` and ${paths.length - 1} more listed` : ""}\n`,
+        `Rejected path ${escapeTerminalControls(first.path)}${first.reason || first.symlink ? ` (${first.reason ?? "symlink"})` : ""}${paths.length > 1 ? ` and ${paths.length - 1} more listed` : ""}\n`,
       );
   };
   switch (command.kind) {
@@ -926,6 +965,27 @@ async function execute(
           io,
           "Host checks require an answer through the operator UI.",
         );
+      let scopeGrowthEnvironment;
+      if (
+        proposal.kind === "host-check" &&
+        store
+          .taskScopeGrants(proposal.content.taskId, proposal.content)
+          .some(({ categories }) => categories.includes("environment-key"))
+      ) {
+        if (directory === undefined)
+          return refuse(
+            io,
+            "Host check scope growth evidence with --db also requires --target <path>.",
+          );
+        const display = await operatorProposal(
+          store,
+          directory,
+          proposal.id,
+          scan,
+        );
+        if (display?.kind === "host-check")
+          scopeGrowthEnvironment = display.scopeGrowthEnvironment;
+      }
       if (proposal.kind === "integration" && directory === undefined)
         return refuse(
           io,
@@ -973,6 +1033,7 @@ async function execute(
           scan,
         )),
         ...(approvalFailure && { approvalFailure }),
+        ...(scopeGrowthEnvironment && { scopeGrowthEnvironment }),
         ...(command.kind === "show" &&
         proposal.kind === "goal" &&
         proposal.status === "approved"
@@ -1015,10 +1076,13 @@ async function execute(
       return 0;
     }
     case "policy-show": {
-      const { defaults, rules } = store.policySettings();
+      const { defaults, rules, scopeGrowth, bindsScopeGrowth } =
+        store.policySettings();
       await writeCheckedJson({
         ...defaults,
         rules,
+        scopeGrowth,
+        bindsScopeGrowth,
         overrides: store.policyOverrides(),
       });
       return 0;
@@ -1048,7 +1112,14 @@ async function execute(
       )
         return refuse(io, "Confirmation did not match. Operation cancelled.");
       if (command.kind === "policy-goal")
-        store.setGoalPolicy(command.id, command.gate, command.value, "cli");
+        store.setGoalPolicy(
+          command.id,
+          command.gate,
+          command.value,
+          "cli",
+          undefined,
+          command.bindsScopeGrowth,
+        );
       else store.setTaskIntegrationPolicy(command.id, command.value, "cli");
       io.stdout.write("Delegation override updated.\n");
       return 0;
@@ -1057,8 +1128,15 @@ async function execute(
       store.setProjectDefaults(
         { [command.gate]: command.value },
         { kind: "operator" },
+        "cli",
+        command.bindsScopeGrowth,
       );
       io.stdout.write("Project default updated.\n");
+      return 0;
+    case "policy-scope-growth":
+      if (command.value !== "show")
+        store.setScopeGrowth(command.value, "cli", command.goalId);
+      await writeCheckedJson(store.scopeGrowthSettings(command.goalId));
       return 0;
     case "events": {
       const { kind: _kind, ...options } = command;
@@ -1122,7 +1200,7 @@ export async function runCli(
   }
 
   if (
-    [
+    ([
       "approve",
       "reject",
       "policy-set",
@@ -1141,7 +1219,8 @@ export async function runCli(
       "set-auto-merge",
       "verification-set",
       "verification-clear",
-    ].includes(command.kind) &&
+    ].includes(command.kind) ||
+      (command.kind === "policy-scope-growth" && command.value !== "show")) &&
     !io.isTTY
   )
     return refuse(io, "This command requires a terminal on stdin and stdout.");

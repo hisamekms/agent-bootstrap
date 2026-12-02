@@ -613,6 +613,7 @@ export function validateHostCheckContent(value: unknown): HostCheckContent {
     "candidate",
     "digest",
     "changedPaths",
+    "grantedPaths",
     "verified",
     "verificationSelection",
     "symlinks",

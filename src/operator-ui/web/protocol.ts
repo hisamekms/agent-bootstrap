@@ -77,6 +77,27 @@ import type {
 } from "../../local-orchestrator/proposal-files.ts";
 export type { ProposalFiles, ProposalFileDiff, ProposalFileContent };
 
+export const scopeGrowthLabels = {
+  deletion: "削除",
+  "executable-mode": "実行モード変更",
+  "environment-key": "環境の鍵ファイル",
+  "many-grants": "付与が多数",
+  "unmarked-uniform-gate": "印のない一律ゲート",
+} satisfies Record<
+  NonNullable<ProposalFiles["files"][number]["scopeGrant"]>[number],
+  string
+>;
+
+function validScopeCategories(value: unknown) {
+  const categories = Object.keys(scopeGrowthLabels);
+  return (
+    Array.isArray(value) &&
+    value.length <= categories.length &&
+    new Set(value).size === value.length &&
+    value.every((category: unknown) => choice(category, categories))
+  );
+}
+
 type HostProposal = NonNullable<Awaited<ReturnType<typeof operatorProposal>>>;
 type IntegrationProposal = Extract<HostProposal, { kind: "integration" }>;
 export type HostCheckProposal = Omit<
@@ -334,7 +355,15 @@ export interface Methods extends GoalPublishMethods {
   };
   "policy.get": { params: Record<string, never>; result: PolicySettings };
   "policy.setDefault": {
-    params: { gate: PolicyGate; policy: Policy };
+    params: { gate: PolicyGate; policy: Policy; bindsScopeGrowth?: boolean };
+    result: SettingsReceipt;
+  };
+  "policy.getScopeGrowth": {
+    params: { goalId?: string };
+    result: ReturnType<OrchestratorStore["scopeGrowthSettings"]>;
+  };
+  "policy.setScopeGrowth": {
+    params: { goalId?: string; scopeGrowth: "on" | "off" };
     result: SettingsReceipt;
   };
   "policy.setRules": {
@@ -347,6 +376,7 @@ export interface Methods extends GoalPublishMethods {
       gate: RuleGate;
       value: GoalPolicy;
       expected?: GoalPolicy;
+      bindsScopeGrowth?: boolean;
     };
     result: SettingsReceipt;
   };
@@ -645,6 +675,7 @@ export function isProposalFiles(value: unknown): value is ProposalFiles {
           "removed",
           "outOfScope",
           "humanReview",
+          "scopeGrant",
           "withheld",
           "escapedPath",
         ]) &&
@@ -652,11 +683,14 @@ export function isProposalFiles(value: unknown): value is ProposalFiles {
         validProposalFileMetadata(file) &&
         typeof file.outOfScope === "boolean" &&
         typeof file.humanReview === "boolean" &&
+        (file.scopeGrant === undefined ||
+          validScopeCategories(file.scopeGrant)) &&
         (file.binary
           ? file.added === null && file.removed === null
           : count(file.added) && count(file.removed)) &&
         (file.withheld === true
           ? withheld(file.path) &&
+            file.scopeGrant === undefined &&
             file.escapedPath === undefined &&
             file.renamedFrom === undefined &&
             file.renamedTo === undefined &&
@@ -1090,6 +1124,19 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
             typeof value.attention === "string")) &&
         (!Object.hasOwn(value, "hostCheckCarryOvers") ||
           validHostCheckCarryOverEvents(value.hostCheckCarryOvers)) &&
+        (value.scopeGrants === undefined
+          ? value.scopeGrantsOmitted === undefined
+          : Array.isArray(value.scopeGrants) &&
+            count(value.scopeGrants.length, 1, 500) &&
+            count(value.scopeGrantsOmitted) &&
+            value.scopeGrants.every(
+              (grant: unknown) =>
+                record(grant) &&
+                keys(grant, ["path", "categories"]) &&
+                plainText(grant.path) &&
+                grant.path.length > 0 &&
+                validScopeCategories(grant.categories),
+            )) &&
         taskChangeFlags(
           value,
           value.status === "failed" || value.status === "registered",
@@ -1566,6 +1613,36 @@ function isHostCheckCarryOver(value: unknown) {
   );
 }
 
+function validScopeGrowthEnvironment(value: unknown) {
+  return (
+    record(value) &&
+    keys(value, ["paths", "scripts", "lockfiles", "truncated"]) &&
+    textList(value.paths, 40) &&
+    typeof value.truncated === "boolean" &&
+    Array.isArray(value.scripts) &&
+    count(value.scripts.length, 0, 40) &&
+    value.scripts.every(
+      (item: unknown) =>
+        record(item) &&
+        keys(item, ["path", "diff", "truncated"]) &&
+        plainText(item.path) &&
+        (item.diff === null || multilineText(item.diff)) &&
+        (item.truncated === undefined || item.truncated === true),
+    ) &&
+    Array.isArray(value.lockfiles) &&
+    count(value.lockfiles.length, 0, 40) &&
+    value.lockfiles.every(
+      (item: unknown) =>
+        record(item) &&
+        keys(item, ["path", "status", "added", "removed"]) &&
+        plainText(item.path) &&
+        choice(item.status, ["added", "deleted", "modified"]) &&
+        ((item.added === null && item.removed === null) ||
+          (count(item.added) && count(item.removed))),
+    )
+  );
+}
+
 function isHostCheckEvidence(value: Record<string, unknown>) {
   const { diff, checks } = value;
   return (
@@ -1582,12 +1659,15 @@ function isHostCheckEvidence(value: Record<string, unknown>) {
       "verificationSteps",
       "approvalDigest",
       "exposure",
+      "scopeGrowthEnvironment",
       "patch",
       "patchTruncated",
       "diffStatTruncated",
       "maskedFields",
     ]) &&
     value.maskedFields === undefined &&
+    (value.scopeGrowthEnvironment === undefined ||
+      validScopeGrowthEnvironment(value.scopeGrowthEnvironment)) &&
     (!Object.hasOwn(value, "carriedOver") ||
       (record(value.carriedOver) &&
         keys(value.carriedOver, carryOverProvenanceKeys) &&

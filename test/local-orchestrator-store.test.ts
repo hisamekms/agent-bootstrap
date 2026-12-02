@@ -124,7 +124,7 @@ test("upgrades v10 state without host-check run tables", () => {
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 21,
+      user_version: 22,
     });
     assert.deepEqual(upgraded.query("PRAGMA foreign_key_check").all(), []);
   } finally {
@@ -189,7 +189,7 @@ test("upgrades v11 host-check runs and preserves their result foreign keys", () 
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 21,
+      user_version: 22,
     });
     assert.deepEqual(upgraded.query(runs).all(), previousRuns);
     assert.deepEqual(upgraded.query(results).all(), previousResults);
@@ -232,6 +232,257 @@ function goalId(content: unknown = goal): string {
   if (!registered.goalId) throw new Error("Goal registration failed");
   return registered.goalId;
 }
+
+test("scope growth only migrates human uniform gates into binding settings", () => {
+  const id = goalId();
+  const receipt = store.proposeTask({ ...task, goalId: id }, operator);
+  const taskId =
+    receipt.status === "registered" ? receipt.taskId : approve(receipt).taskId;
+  assert.ok(taskId);
+  store.setGoalPolicy(id, "task-registration", "human", "cli");
+  const rule = {
+    id: "human-uniform",
+    name: "Human uniform",
+    gate: "integration",
+    action: "human",
+    enabled: true,
+    order: 0,
+    conditions: { maxChangedFiles: 3 },
+  };
+  const disabledRule = {
+    ...rule,
+    id: "disabled-human-uniform",
+    enabled: false,
+    order: 3,
+  };
+  store.setRules(
+    [
+      rule,
+      { ...rule, id: "agent-uniform", action: "agent", order: 1 },
+      {
+        ...rule,
+        id: "human-path",
+        order: 2,
+        conditions: { pathsWithin: ["src/x/**"] },
+      },
+      disabledRule,
+    ],
+    "cli",
+  );
+  assert.equal(store.policySettings().bindsScopeGrowth, false);
+  assert.equal(
+    store.scopeGrowthSettings(id).goal?.bindsScopeGrowth["task-registration"],
+    false,
+  );
+  assert.ok(
+    store.policySettings().rules.every((rule) => !rule.bindsScopeGrowth),
+  );
+  assert.equal(
+    store.scopeGrowthPolicy(store.getTask(taskId)!, "src/x/b.ts", {
+      changedFiles: 2,
+      changedLines: 2,
+    }).unmarkedUniformGate,
+    true,
+  );
+
+  store.close();
+  const legacy = new Database(filename);
+  try {
+    legacy.exec(`
+      DROP TABLE scope_growth_goal_bindings;
+      DROP TABLE scope_growth_goals;
+      DROP TABLE scope_growth_project;
+      PRAGMA user_version=21;
+    `);
+  } finally {
+    legacy.close();
+  }
+  store = OrchestratorStore.open(filename, null);
+  assert.equal(store.policySettings().bindsScopeGrowth, true);
+  assert.equal(
+    store.scopeGrowthSettings(id).goal?.bindsScopeGrowth["task-registration"],
+    true,
+  );
+  assert.deepEqual(
+    store
+      .policySettings()
+      .rules.map(({ bindsScopeGrowth }) => bindsScopeGrowth),
+    [true, undefined, undefined, true],
+  );
+  const subject = store.getTask(taskId)!;
+  const diffSize = { changedFiles: 2, changedLines: 2 };
+  assert.equal(
+    store.scopeGrowthPolicy(subject, "src/x/b.ts", diffSize).humanRule,
+    true,
+  );
+
+  store.setProjectDefaults(
+    { "task-registration": "agent" },
+    operator,
+    "cli",
+    false,
+  );
+  store.setGoalPolicy(
+    id,
+    "task-registration",
+    "agent",
+    "cli",
+    undefined,
+    false,
+  );
+  const migratedBinding = store
+    .policySettings()
+    .rules.find(({ id }) => id === disabledRule.id)?.bindsScopeGrowth;
+  const migratedRule = {
+    ...disabledRule,
+    order: 0,
+    bindsScopeGrowth: migratedBinding,
+  };
+  store.setRules([migratedRule], "cli");
+  assert.deepEqual(store.scopeGrowthPolicy(subject, "src/x/b.ts", diffSize), {
+    disabled: false,
+    humanRule: false,
+    unmarkedUniformGate: false,
+  });
+  store.setRules([{ ...migratedRule, enabled: true }], "cli");
+  assert.deepEqual(store.scopeGrowthPolicy(subject, "src/x/b.ts", diffSize), {
+    disabled: false,
+    humanRule: true,
+    unmarkedUniformGate: false,
+  });
+});
+
+for (const source of [
+  "project default",
+  "operator-goal",
+  "uniform rule",
+] as const) {
+  test(`scope growth honors a binding mark only when the ${source} resolves to human`, () => {
+    const id = goalId();
+    const receipt = store.proposeTask({ ...task, goalId: id }, host);
+    assert.equal(receipt.status, "registered");
+    const subject = store.getTask(receipt.taskId)!;
+    store.setProjectDefaults({ "task-registration": "agent" }, operator);
+
+    for (const [policy, marked] of [
+      ["human", true],
+      ["human", false],
+      ["agent", true],
+      ["agent", false],
+    ] as const) {
+      switch (source) {
+        case "project default":
+          store.setProjectDefaults(
+            { "task-registration": policy },
+            operator,
+            "cli",
+            marked,
+          );
+          break;
+        case "operator-goal":
+          store.setGoalPolicy(
+            id,
+            "integration",
+            policy,
+            "cli",
+            undefined,
+            marked,
+          );
+          break;
+        case "uniform rule":
+          store.setRules(
+            [
+              {
+                id: "uniform",
+                name: "Uniform",
+                gate: "integration",
+                action: policy,
+                enabled: true,
+                order: 0,
+                conditions: { maxChangedFiles: 3 },
+                bindsScopeGrowth: marked,
+              },
+            ],
+            "cli",
+          );
+          break;
+      }
+      assert.deepEqual(
+        store.scopeGrowthPolicy(subject, "src/x/b.ts", {
+          changedFiles: 2,
+          changedLines: 2,
+        }),
+        {
+          disabled: false,
+          humanRule: policy === "human" && marked,
+          unmarkedUniformGate: policy === "human" && !marked,
+        },
+        `${policy}, marked=${marked}`,
+      );
+    }
+  });
+}
+
+test("scope growth respects an unmarked path-based human rule", () => {
+  const id = goalId();
+  const receipt = store.proposeTask({ ...task, goalId: id }, host);
+  assert.equal(receipt.status, "registered");
+  const subject = store.getTask(receipt.taskId)!;
+  store.setProjectDefaults({ "task-registration": "agent" }, operator);
+  store.setRules(
+    [
+      {
+        id: "path",
+        name: "Path",
+        gate: "integration",
+        action: "human",
+        enabled: true,
+        order: 0,
+        conditions: { pathsWithin: ["src/x/review/**"] },
+      },
+    ],
+    "cli",
+  );
+  assert.deepEqual(store.scopeGrowthPolicy(subject, "src/x/review/b.ts"), {
+    disabled: false,
+    humanRule: true,
+    unmarkedUniformGate: false,
+  });
+  assert.deepEqual(store.scopeGrowthPolicy(subject, "src/x/b.ts"), {
+    disabled: false,
+    humanRule: false,
+    unmarkedUniformGate: false,
+  });
+});
+
+test("scope grants must be recorded again for a retried Task with the same candidate", () => {
+  const id = goalId();
+  const receipt = store.proposeTask({ ...task, goalId: id }, host);
+  assert.equal(receipt.status, "registered");
+  const { taskId } = receipt;
+  const pin = {
+    base: "a".repeat(40),
+    candidate: "b".repeat(40),
+    digest: "c".repeat(64),
+  };
+  const changes = [{ path: "src/x/b.ts", newMode: "100644" }];
+  assert.ok(store.claimTask(taskId));
+  const first = store.recordScopeGrants(taskId, pin, changes, {});
+  assert.ok(first.grantId);
+  store.finishScopeGrant(taskId, first.grantId, true);
+  assert.deepEqual(store.taskScopeGrants(taskId, pin), first.grants);
+
+  store.failTask(taskId, "review-concern");
+  store.retryTask(taskId, 0);
+  assert.deepEqual(store.taskScopeGrants(taskId), []);
+  assert.ok(store.claimTask(taskId));
+  assert.deepEqual(store.taskScopeGrants(taskId, pin), []);
+  const second = store.recordScopeGrants(taskId, pin, changes, {});
+  assert.ok(second.grantId);
+  assert.notEqual(second.grantId, first.grantId);
+  store.finishScopeGrant(taskId, second.grantId, true);
+  assert.deepEqual(store.taskScopeGrants(taskId, pin), first.grants);
+});
 
 test("active-only pinning accepts an existing different Goal pin without writing", () => {
   for (const kind of ["planning", "base"] as const) {
@@ -581,7 +832,7 @@ test("v20 migrates to the same dependency release schema as a fresh store", () =
   try {
     assert.deepEqual(upgraded.query(schema).all(), fresh);
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 21,
+      user_version: 22,
     });
     assert.deepEqual(upgraded.query("PRAGMA foreign_key_check").all(), []);
     assert.partialDeepStrictEqual(
@@ -1841,7 +2092,7 @@ test("version 12 upgrades to 13 by adding only the decomposition table", () => {
   const migrated = new Database(filename);
   try {
     assert.deepEqual(migrated.query("PRAGMA user_version").get(), {
-      user_version: 21,
+      user_version: 22,
     });
     assert.deepEqual(
       [schema, runs, results].map((sql) => migrated.query(sql).all()),
@@ -1881,7 +2132,7 @@ test("upgrades v13 state and preserves existing Tasks and retry events", async (
   const migrated = new Database(filename);
   try {
     assert.deepEqual(migrated.query("PRAGMA user_version").get(), {
-      user_version: 21,
+      user_version: 22,
     });
     assert.deepEqual(migrated.query("PRAGMA foreign_key_check").all(), []);
   } finally {
@@ -2523,7 +2774,7 @@ test("migrates v16 without carry-over records or changes to existing evidence", 
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 21,
+      user_version: 22,
     });
     assert.deepEqual(
       upgraded.query("SELECT * FROM host_check_carry_overs").all(),
@@ -4466,7 +4717,7 @@ test("migrates version 17 state with no project instructions", () => {
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 21,
+      user_version: 22,
     });
     assert.throws(() =>
       upgraded.exec("DELETE FROM project_instruction_versions"),

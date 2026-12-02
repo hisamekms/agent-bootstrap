@@ -923,6 +923,34 @@ The CLI `retry-task` command stops at the normal limit. The Concierge Host API
 and MCP have no retry method. The host never requeues a Task automatically
 once it reaches the normal retry limit.
 
+### Scope growth within a Goal
+
+The host can grant a Worker candidate additional paths inside the approved
+Goal scope. Workplace shows the granted paths and gray categories in Task
+detail and the integration diff. Each grant is tied to one candidate, and
+the host rechecks current rules before integration.
+
+Use `policy scope-growth off` in the operator CLI to disable scope growth for
+the project, or add `--goal <goal-id>` to disable it for one Goal. Use
+`policy scope-growth on` to clear the switch at that level.
+Per-Task human integration overrides, path-based human rules, and protected
+or human-review paths block grants.
+Operators can mark a uniform task-registration default or Goal policy with
+`--binds-scope-growth true`, or set `bindsScopeGrowth` on a delegation rule.
+A fresh database starts with no marks. A uniform setting that resolves to
+`human` allows scope growth and records `policy.gray-allowed` until an operator
+marks it, at which point it blocks the grant. Settings that resolve to `agent`
+allow scope growth regardless of the mark. The upgrade from a database without
+scope-growth settings marks existing uniform human gates, including disabled
+human rules without path conditions.
+Other gray changes, such as deleting a file or changing an environment key
+file, also record `policy.gray-allowed` with the grant.
+
+For environment key files granted in the gray zone, the host-check detail
+and CLI `show <proposal-id>` list the affected paths, the `package.json`
+`scripts` diff, and lockfile changes. A grant recorded after a candidate's
+host-check approval prevents carrying that approval to a later candidate.
+
 ### Replace a Task with a wider scope or withdraw it
 
 In Workplace, use **範囲を足して置き換える** when a Task needs additional
@@ -947,7 +975,7 @@ The draft never changes the Task. Only the operator can confirm its
 replacement in Workplace. The host drops the draft when the Task changes
 state, including when it is superseded or withdrawn.
 
-A Worker that needs a file outside the Task paths can write
+A Worker that needs a file outside the Goal scope can write
 `{"outcome":"needs-scope","paths":["exact/file"],"reason":"..."}` to
 `/tmp/agent-bootstrap/needs-scope.json` instead of editing that file, and stop.
 The host reads this request only when the Worker exits normally with no
@@ -1311,7 +1339,7 @@ descendants of a matching directory. `*` matches within one path
 segment, and `**` occupies a whole segment and matches zero or more
 segments. The host compares the Goal base with the candidate commit,
 including the source and destination of renames and changes to modes and
-symlinks. Root `AGENTS.md`, files under `.agent-bootstrap/actors/`, and
+symlinks. Root `AGENTS.md`, `.agent-bootstrap/project.json`, files under `.agent-bootstrap/actors/`, and
 changes to the exact entries `.agent-bootstrap` or `.agent-bootstrap/actors`
 always require human review. The private list adds to these defaults.
 

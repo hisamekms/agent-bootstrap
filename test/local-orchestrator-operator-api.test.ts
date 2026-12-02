@@ -700,6 +700,70 @@ test("operator delegation methods validate, audit and expose the effective setti
   );
 });
 
+test("operator socket writes scope growth settings and delegation bindings", async () => {
+  using fixture = orchestratorFixture("lo-op-scope-growth-");
+  const { store } = fixture;
+  const proposal = store.proposeGoal(goal, { kind: "operator" });
+  const { goalId } = store.decide(proposal.id, {
+    digest: proposal.digest,
+    decision: "approve",
+    answerer: { kind: "human" },
+  });
+  assert.ok(goalId);
+  const call = (method: string, params: object) =>
+    dispatchPolicy(store, method, params);
+  const ok = { result: { ok: true } };
+  assert.deepEqual(
+    await call("policy.setScopeGrowth", { goalId, scopeGrowth: "off" }),
+    ok,
+  );
+  assert.deepEqual(
+    await call("policy.setDefault", {
+      gate: "task-registration",
+      policy: "human",
+      bindsScopeGrowth: true,
+    }),
+    ok,
+  );
+  assert.deepEqual(
+    await call("goal.setPolicy", {
+      goalId,
+      gate: "task-registration",
+      value: "human",
+      bindsScopeGrowth: true,
+    }),
+    ok,
+  );
+  assert.deepEqual(await call("policy.getScopeGrowth", { goalId }), {
+    result: {
+      project: { scopeGrowth: "on", bindsScopeGrowth: true },
+      goal: {
+        scopeGrowth: "off",
+        bindsScopeGrowth: { "task-registration": true, integration: false },
+      },
+    },
+  });
+  assert.deepEqual(
+    await call("policy.setScopeGrowth", { scopeGrowth: false }),
+    { error: { code: "invalid-params" } },
+  );
+  assert.deepEqual(
+    await call("policy.setDefault", {
+      gate: "integration",
+      policy: "human",
+      bindsScopeGrowth: true,
+    }),
+    { error: { code: "invalid-params" } },
+  );
+  assert.partialDeepStrictEqual(
+    store.listEvents({ subjectId: goalId, limit: 2 })[1],
+    {
+      kind: "goal.scope-growth-set",
+      data: { scopeGrowth: "off", origin: "operator-ui" },
+    },
+  );
+});
+
 test("policy settings screen rule names that may be masked in proposal evidence", async () => {
   using fixture = orchestratorFixture("lo-op-policy-mask-");
   const { root, store } = fixture;

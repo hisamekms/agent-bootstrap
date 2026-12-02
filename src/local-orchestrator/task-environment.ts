@@ -575,8 +575,14 @@ export function taskEnvironmentPlan({
     autoBuild && environment && task.retries > 0
       ? store.taskLockConflict(task.id, task.retries)
       : undefined;
-  const assertAllowed = (changed: readonly string[]) => {
-    if (changed.some((path) => !allowsPath(paths, path)))
+  const assertAllowed = (changed: readonly string[], allowLock = false) => {
+    if (
+      changed.some(
+        (path) =>
+          !allowsPath(paths, path) &&
+          !(allowLock && path === bunAdapter.lockPath),
+      )
+    )
       throw new EnvironmentError("env-lock-mismatch");
   };
   const requireEnvironment = () => {
@@ -589,10 +595,11 @@ export function taskEnvironmentPlan({
     startingTree: string,
     result: Awaited<ReturnType<NonNullable<typeof environment>["mutate"]>>,
     message: string,
+    allowLock = false,
   ) => {
     const changed = result.changedPaths ?? [];
     if (!changed.length) return startingTree;
-    assertAllowed(changed);
+    assertAllowed(changed, allowLock);
     const entries = await treeEntries(git, startingTree);
     const changes: TreeChange[] = changed.map((path) => {
       const bytes =
@@ -753,7 +760,10 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
             }
           }
           if (!autoBuild) throw new EnvironmentError("env-missing");
-          assertAllowed([bunAdapter.lockPath]);
+          const allowLock = store
+            .taskScopeGrants(task.id, pin)
+            .some(({ path }) => path === bunAdapter.lockPath);
+          assertAllowed([bunAdapter.lockPath], allowLock);
           await authorize([bunAdapter.lockPath]);
           try {
             const result = await environment.mutate(
@@ -767,6 +777,7 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
               pin.candidate,
               result,
               await candidateMessage(pin.candidate),
+              allowLock,
             );
             if (
               resolved === pin.candidate ||
@@ -806,7 +817,10 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
           const plan = await replayPlan(git, stale, base);
           if (!plan.derivedLockConflict)
             throw new GitIntegrationError("stale-base");
-          assertAllowed([bunAdapter.lockPath]);
+          // This only builds a private workspace. The new candidate must earn
+          // and journal its own scope grants on the new base.
+          const allowLock = stale.grantedPaths.includes(bunAdapter.lockPath);
+          assertAllowed([bunAdapter.lockPath], allowLock);
           const changes = await replayChanges(git, plan, bunAdapter.lockPath);
           const message = await candidateMessage(stale.candidate);
           const startingTree = changes.length
@@ -832,6 +846,7 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
             startingTree,
             result,
             message,
+            allowLock,
           );
           if (candidate === base) throw new GitIntegrationError("stale-base");
           // Also prepare the rebased environment when no Verification suite is configured.

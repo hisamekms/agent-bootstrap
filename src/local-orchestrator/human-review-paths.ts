@@ -14,6 +14,7 @@ export const humanReviewDiffUnavailable = "human-review-diff-unavailable";
 export const DEFAULT_HUMAN_REVIEW_PATHS = Object.freeze([
   AGENTS_INSTRUCTION_PATH,
   ".agent-bootstrap",
+  ".agent-bootstrap/project.json",
   ".agent-bootstrap/actors",
   ACTOR_INSTRUCTION_DIRECTORY,
 ] as const);
@@ -27,6 +28,10 @@ function matchesDefault(path: string) {
       : key === pattern ||
           (path === AGENTS_INSTRUCTION_PATH && key.startsWith(pattern + "/"));
   });
+}
+
+export function matchDefaultHumanReviewPaths(paths: readonly string[]) {
+  return paths.filter(matchesDefault);
 }
 
 export function supersedePathNeedsCaution(path: string) {

@@ -82,6 +82,7 @@ import {
 } from "./proposal-screening.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
 import { readPathViolations, type PathViolation } from "./path-violations.ts";
+import { scopeApprovalEvidence } from "./scope-approval.ts";
 import {
   candidateDiffStat,
   taskCommandTimeoutMs,
@@ -577,6 +578,9 @@ export async function operatorProposal(
     proposal.kind === "goal"
       ? store.goalProposalDependencies(proposal.content)
       : undefined,
+    proposal.kind === "host-check"
+      ? store.taskScopeGrants(proposal.content.taskId, proposal.content)
+      : undefined,
   );
   if (displayed.kind === "host-check") return displayed;
   const approvalFailure =
@@ -675,6 +679,7 @@ export async function screenOperatorProposal(
   displayDigest?: string,
   taskTitle?: string,
   dependsOn?: ReturnType<OrchestratorStore["goalProposalDependencies"]>,
+  grants?: ReturnType<OrchestratorStore["taskScopeGrants"]>,
 ) {
   const check = proposalCredentialCheck(
     scan ?? builtInCredentialScanner,
@@ -709,6 +714,16 @@ export async function screenOperatorProposal(
     const humanReviewPreview = hostCheckPathPreview(humanReviewPaths);
     const statLimit = 16 * 1024;
     const diffStatTruncated = diffStat.length > statLimit;
+    const environmentPaths = (grants ?? [])
+      .filter(({ categories }) => categories.includes("environment-key"))
+      .map(({ path }) => path);
+    const scopeApproval = environmentPaths.length
+      ? await scopeApprovalEvidence(
+          stateDirectory,
+          proposal.content,
+          environmentPaths,
+        )
+      : undefined;
     const response = {
       id: proposal.id,
       kind: proposal.kind,
@@ -757,6 +772,7 @@ export async function screenOperatorProposal(
       }),
       approvalDigest,
       exposure: hostCheckExposure,
+      ...(scopeApproval && { scopeGrowthEnvironment: scopeApproval.evidence }),
       diffStat: escapeMultilineText(
         diffStat.slice(0, statLimit).toWellFormed(),
       ),
@@ -777,6 +793,7 @@ export async function screenOperatorProposal(
             diffStat,
             verificationSelection: proposal.content.verificationSelection,
           }),
+          ...(scopeApproval ? [scopeApproval.sources] : []),
         ])
       ).every(credentialScanClean)
     )
@@ -2340,9 +2357,30 @@ export async function readOperatorTask(
       supersedeDraft = undefined;
     }
   }
+  const rawGrants = store.taskScopeGrants(task.id);
+  const { shown: shownGrantPaths, omitted: scopeGrantsOmitted } =
+    hostCheckPathPreview(rawGrants.map(({ path }) => path));
+  const scopeGrants = rawGrants
+    .slice(0, shownGrantPaths.length)
+    .map(({ path, categories }) => ({
+      path: escapeTerminalControls(path),
+      categories,
+    }));
+  if (scopeGrants.length) {
+    try {
+      await checkWorkplaceText(
+        scan,
+        ...strictSources(rawGrants.slice(0, shownGrantPaths.length)),
+        ...strictSources(scopeGrants),
+      );
+    } catch {
+      scopeGrants.length = 0;
+    }
+  }
   return {
     ...detail,
     retryHistory,
+    ...(scopeGrants.length && { scopeGrants, scopeGrantsOmitted }),
     ...(supersedeDraft && { supersedeDraft }),
     ...(failure && {
       failure: {

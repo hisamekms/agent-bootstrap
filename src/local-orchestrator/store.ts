@@ -1,4 +1,11 @@
 import {
+  classifyScopeGrowth,
+  scopeGrowthReasons,
+  type ScopeChange,
+  type ScopeGrant,
+  type ScopeGrowthFacts,
+} from "./scope-growth.ts";
+import {
   SIGNAL_ABORT_REASONS,
   type RecycleReason,
   type SignalAbortReason,
@@ -69,8 +76,15 @@ import {
   humanReviewDiffUnavailable,
   humanReviewDigest,
   humanReviewReason,
+  matchDefaultHumanReviewPaths,
   type HumanReviewReader,
 } from "./human-review-paths.ts";
+import {
+  SCOPE_GROWTH_MODES,
+  migrateScopeGrowthSettings,
+  scopeGrowthBinding,
+  type ScopeGrowthMode,
+} from "./scope-growth-settings.ts";
 import {
   carryOverPathsLimit,
   validateHostCheckCarryOverDiff,
@@ -505,7 +519,34 @@ export function validateRetryNote(value: unknown): string | undefined {
 }
 
 const applicationId = 0x4c4f5231;
-const schemaVersion = 21;
+const schemaVersion = 22;
+const scopeGrantsSchema = `
+  CREATE TABLE IF NOT EXISTS task_scope_grants (
+    grant_id TEXT NOT NULL,
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    retries INTEGER NOT NULL,
+    base TEXT NOT NULL,
+    candidate TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    path TEXT NOT NULL,
+    categories TEXT NOT NULL CHECK (json_valid(categories)),
+    journaled INTEGER NOT NULL DEFAULT 0 CHECK (journaled IN (0, 1)),
+    revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1)),
+    PRIMARY KEY (grant_id, path)
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS task_scope_grants_candidate
+    ON task_scope_grants(task_id, retries, digest, candidate);
+  CREATE UNIQUE INDEX IF NOT EXISTS task_scope_grants_live
+    ON task_scope_grants(task_id, retries, base, candidate, digest, path)
+    WHERE journaled = 1 AND revoked = 0;
+`;
+type ScopeGrantPin = Pick<IntegrationContent, "base" | "candidate" | "digest">;
+type ScopeIntegrationEvidence = {
+  changes: readonly ScopeChange[];
+  facts: ScopeGrowthFacts;
+  journaled: ReadonlySet<string>;
+  diffSize?: DiffSize | undefined;
+};
 const environmentBuildAuthorization = "environment.build-authorized";
 const eventDataLimit = 4096;
 const memorySearchEventLimit = 8192;
@@ -527,6 +568,9 @@ const eventDataLimits = new Map([
   [environmentBuildAuthorization, environmentAuthorizationLimit],
   ["host-check.carried-over", hostCheckCarryOverEventLimit],
   ["host-check.skipped", hostCheckSkipLimit],
+  ["task.scope-granted", 16 * 1024],
+  ["task.scope-grant-revoked", 16 * 1024],
+  ["policy.gray-allowed", 16 * 1024],
   ["memory.search", memorySearchEventLimit],
   ["session.memory", MEMORY_STARTUP_BYTES],
 ]);
@@ -658,9 +702,12 @@ const memorySchema = `
   CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(key, summary, body, tokenize='trigram');
 `;
 
-const memoryReviewSchema = `
+const memorySessionWritesIndex = `
   CREATE INDEX IF NOT EXISTS memory_session_writes ON events(session_id)
     WHERE kind IN ('memory.put', 'memory.delete');
+`;
+const memoryReviewSchema = `
+  ${memorySessionWritesIndex}
   CREATE TABLE IF NOT EXISTS memory_unseen_deletions (
     version_id INTEGER PRIMARY KEY REFERENCES memory_versions(id)
   ) STRICT;
@@ -1474,6 +1521,7 @@ export class OrchestratorStore {
               version !== 18 &&
               version !== 19 &&
               version !== 20 &&
+              version !== 21 &&
               version !== schemaVersion
             ) {
               throw new Error();
@@ -1509,9 +1557,11 @@ export class OrchestratorStore {
                 .query(
                   "SELECT 1 FROM sqlite_schema WHERE name = 'events' AND instr(sql, ?) > 0",
                 )
-                .get("WHEN 'memory.search' THEN")
-            )
+                .get("WHEN 'task.scope-granted' THEN")
+            ) {
               connection.exec(rebuildEvents);
+              if (version >= 20) connection.exec(memorySessionWritesIndex);
+            }
             if (version < 9) connection.exec(publishAuditSchema);
             if (version < 10) {
               for (const [table, definition] of [
@@ -1633,6 +1683,10 @@ export class OrchestratorStore {
           if (version < 19) connection.exec(memorySchema);
           if (version < 20) connection.exec(memoryReviewSchema);
           if (version < 21) connection.exec(goalDependencyReleaseSchema);
+          if (version < 22) {
+            connection.exec(scopeGrantsSchema);
+            migrateScopeGrowthSettings(connection, id === applicationId);
+          }
           if (version < schemaVersion)
             connection.exec(`PRAGMA user_version=${schemaVersion}`);
         })
@@ -2496,12 +2550,18 @@ export class OrchestratorStore {
     policies: PolicySet,
     by: Operator,
     origin: SettingsOrigin = "cli",
+    bindsScopeGrowth?: boolean,
   ): void {
     oneOf(origin, ["cli", "operator-ui"]);
     const requested = validatePolicies(policies);
+    const binding = scopeGrowthBinding(bindsScopeGrowth);
+    if (binding !== undefined && requested["task-registration"] === undefined)
+      throw new ContractError();
     if (parseOrigin(by).kind !== "operator") throw new ContractError();
     this.#write((at) => {
       const before = this.#defaults();
+      const beforeBindsScopeGrowth =
+        this.#scopeGrowthProject().bindsScopeGrowth;
       const defaults = { ...before, ...requested };
       const beforeExplicit = this.#explicitDefaults();
       const afterExplicit = GATES.filter(
@@ -2513,6 +2573,11 @@ export class OrchestratorStore {
         canonicalJson(defaults),
         canonicalJson(afterExplicit),
       );
+      if (binding !== undefined)
+        this.#run(
+          "UPDATE scope_growth_project SET binds_scope_growth = ? WHERE id = 1",
+          Number(binding),
+        );
       this.#event(at, "project.defaults-set", "project", "project", {
         defaults,
         before,
@@ -2520,7 +2585,102 @@ export class OrchestratorStore {
         beforeExplicit,
         afterExplicit,
         origin,
+        ...(binding !== undefined && {
+          beforeBindsScopeGrowth,
+          bindsScopeGrowth: binding,
+        }),
       });
+    });
+  }
+
+  #scopeGrowthProject() {
+    const { scopeGrowth, bindsScopeGrowth } = required(
+      this.#db
+        .query<{
+          scopeGrowth: ScopeGrowthMode;
+          bindsScopeGrowth: number;
+        }>(
+          "SELECT scope_growth AS scopeGrowth, binds_scope_growth AS bindsScopeGrowth FROM scope_growth_project WHERE id = 1",
+        )
+        .get(),
+    );
+    return { scopeGrowth, bindsScopeGrowth: bindsScopeGrowth === 1 };
+  }
+
+  #scopeGrowthGoal(goalId: string): ScopeGrowthMode {
+    return (
+      this.#db
+        .query<{ scopeGrowth: ScopeGrowthMode }>(
+          "SELECT scope_growth AS scopeGrowth FROM scope_growth_goals WHERE goal_id = ?",
+        )
+        .get(goalId)?.scopeGrowth ?? "on"
+    );
+  }
+
+  #scopeGrowthGoalBinding(goalId: string, gate: RuleGate): boolean {
+    return (
+      this.#db
+        .query(
+          "SELECT 1 FROM scope_growth_goal_bindings WHERE goal_id = ? AND gate = ?",
+        )
+        .get(goalId, gate) !== null
+    );
+  }
+
+  setScopeGrowth(
+    scopeGrowth: ScopeGrowthMode,
+    origin: SettingsOrigin,
+    goalId?: string,
+  ): void {
+    oneOf(scopeGrowth, SCOPE_GROWTH_MODES);
+    oneOf(origin, ["cli", "operator-ui"]);
+    this.#write((at) => {
+      if (goalId === undefined) {
+        const before = this.#scopeGrowthProject().scopeGrowth;
+        this.#run(
+          "UPDATE scope_growth_project SET scope_growth = ? WHERE id = 1",
+          scopeGrowth,
+        );
+        this.#event(at, "project.scope-growth-set", "project", "project", {
+          before,
+          scopeGrowth,
+          origin,
+        });
+        return;
+      }
+      const { id } = required(this.#goal(identifier(goalId)));
+      const before = this.#scopeGrowthGoal(id);
+      this.#run(
+        "INSERT INTO scope_growth_goals VALUES (?, ?) ON CONFLICT (goal_id) DO UPDATE SET scope_growth = excluded.scope_growth",
+        id,
+        scopeGrowth,
+      );
+      this.#event(at, "goal.scope-growth-set", "goal", id, {
+        before,
+        scopeGrowth,
+        origin,
+      });
+    });
+  }
+
+  scopeGrowthSettings(goalId?: string) {
+    return this.#read(() => {
+      const project = this.#scopeGrowthProject();
+      if (goalId === undefined) return { project };
+      const { id } = required(this.#goal(identifier(goalId)));
+      return {
+        project,
+        goal: {
+          scopeGrowth: this.#scopeGrowthGoal(id),
+          bindsScopeGrowth: {
+            "task-registration": this.#scopeGrowthGoalBinding(
+              id,
+              "task-registration",
+            ),
+            integration: this.#scopeGrowthGoalBinding(id, "integration"),
+          },
+        },
+      };
     });
   }
 
@@ -2592,6 +2752,7 @@ export class OrchestratorStore {
           return freeze({
             defaults: this.#defaults(),
             explicitDefaults: this.#explicitDefaults(),
+            ...this.#scopeGrowthProject(),
             rulesRevision: contentDigest(rules),
             rules: rules.map((rule) => ({
               ...rule,
@@ -2659,13 +2820,16 @@ export class OrchestratorStore {
     value: GoalPolicy,
     origin: SettingsOrigin,
     expected?: GoalPolicy,
+    bindsScopeGrowth?: boolean,
   ): void {
     oneOf(gate, RULE_GATES);
     oneOf(value, GOAL_POLICIES);
     oneOf(origin, ["cli", "operator-ui"]);
+    const binding = scopeGrowthBinding(bindsScopeGrowth);
     this.#write((at) => {
       const { id } = required(this.#goal(identifier(goalId)));
       const before = this.#goalPolicyOverride(id, gate);
+      const beforeBindsScopeGrowth = this.#scopeGrowthGoalBinding(id, gate);
       if (expected !== undefined && expected !== before)
         throw new OrchestratorStoreError("stale-policy");
       this.#run(
@@ -2674,11 +2838,27 @@ export class OrchestratorStore {
         gate,
         value,
       );
+      if (binding === true)
+        this.#run(
+          "INSERT OR IGNORE INTO scope_growth_goal_bindings VALUES (?, ?)",
+          id,
+          gate,
+        );
+      else if (binding === false)
+        this.#run(
+          "DELETE FROM scope_growth_goal_bindings WHERE goal_id = ? AND gate = ?",
+          id,
+          gate,
+        );
       this.#event(at, "goal.policy-set", "goal", id, {
         gate,
         origin,
         before,
         after: value,
+        ...(binding !== undefined && {
+          beforeBindsScopeGrowth,
+          bindsScopeGrowth: binding,
+        }),
       });
     });
   }
@@ -2834,6 +3014,75 @@ export class OrchestratorStore {
       rules: context.facts ? this.#rules() : [],
       facts: context.facts,
     });
+  }
+
+  scopeGrowthPolicy(
+    task: ReturnType<typeof taskRecord>,
+    path: string,
+    diffSize?: DiffSize,
+  ) {
+    return this.#read(() => this.#scopeGrowthPolicy(task, path, diffSize));
+  }
+
+  #scopeGrowthPolicy(
+    task: ReturnType<typeof taskRecord>,
+    path: string,
+    diffSize?: DiffSize,
+  ) {
+    const project = this.#scopeGrowthProject();
+    const disabled =
+      project.scopeGrowth === "off" ||
+      this.#scopeGrowthGoal(task.goalId) === "off";
+    if (disabled || task.content.policies?.["task-registration"] === "human")
+      return { disabled, humanRule: !disabled, unmarkedUniformGate: false };
+
+    const goal = goalRecord(required(this.#goal(task.goalId)));
+    const layers = this.#goalLayers(goal.content);
+    const explicit = this.#explicitDefaults();
+    const rules = this.#rules();
+    const facts: RuleFacts = {
+      paths: [path],
+      maxTokens: task.content.budgets.maxTokens,
+      category: this.#plannerCategory(task),
+      ...(diffSize && { diffSize }),
+    };
+    const taskOverride = this.#taskPolicyOverride(task.id);
+    let humanRule = false;
+    let unmarkedUniformGate = false;
+    for (const gate of RULE_GATES) {
+      const setting = resolveDelegation(gate, {
+        fallback: resolvePolicy(
+          gate,
+          explicit.includes(gate) ? { defaults: layers.defaults } : layers,
+        ),
+        task: taskOverride,
+        goal: this.#goalPolicyOverride(task.goalId, gate),
+        rules,
+        facts,
+      });
+      if (setting.policy !== "human") continue;
+      const rule = rules.find(({ id }) => id === setting.ruleId);
+      if (
+        setting.source === "operator-task" ||
+        rule?.conditions.pathsWithin ||
+        rule?.conditions.pathsExclude
+      ) {
+        humanRule = true;
+      } else if (
+        rule ||
+        setting.source === "operator-goal" ||
+        gate === "task-registration"
+      ) {
+        const binds = rule
+          ? rule.bindsScopeGrowth
+          : setting.source === "operator-goal"
+            ? this.#scopeGrowthGoalBinding(task.goalId, gate)
+            : setting.source === "default" && project.bindsScopeGrowth;
+        humanRule ||= !!binds;
+        unmarkedUniformGate ||= !binds;
+      }
+    }
+    return { disabled, humanRule, unmarkedUniformGate };
   }
 
   #taskPolicy(
@@ -4819,6 +5068,246 @@ export class OrchestratorStore {
     );
   }
 
+  #scopeGrants(taskId: string, retries: number, pin?: ScopeGrantPin) {
+    return this.#db
+      .query<{
+        path: string;
+        categories: string;
+        grantId: string;
+      }>(
+        `SELECT path, categories, grant_id AS grantId FROM task_scope_grants
+       WHERE task_id = ?1 AND retries = ?2 AND journaled = 1 AND revoked = 0
+         AND (?3 IS NULL OR (base = ?3 AND candidate = ?4 AND digest = ?5))
+       ORDER BY rowid`,
+      )
+      .all(
+        taskId,
+        retries,
+        pin?.base ?? null,
+        pin?.candidate ?? null,
+        pin?.digest ?? null,
+      );
+  }
+
+  taskScopeGrants(taskId: string, pin?: ScopeGrantPin): ScopeGrant[] {
+    return this.#read(() => {
+      const task = required(this.#task(taskId));
+      const projection =
+        pin === undefined && task.status !== "running"
+          ? this.#db
+              .query<{ content: string }>(
+                `SELECT content_json AS content FROM proposals WHERE kind IN ('host-check', 'integration')
+             AND json_extract(content_json, '$.taskId') = ? AND status <> 'lapsed'
+             ORDER BY rowid DESC LIMIT 1`,
+              )
+              .get(taskId)
+          : undefined;
+      const current =
+        pin ??
+        (projection
+          ? (JSON.parse(projection.content) as ScopeGrantPin)
+          : this.#db
+              .query<ScopeGrantPin>(
+                `SELECT base, candidate, digest FROM task_scope_grants
+             WHERE task_id = ? AND retries = ? AND journaled = 1 AND revoked = 0
+             ORDER BY rowid DESC LIMIT 1`,
+              )
+              .get(taskId, task.retries));
+      return current
+        ? this.#scopeGrants(task.id, task.retries, current).map(
+            ({ path, categories }) => ({
+              path,
+              categories: JSON.parse(categories),
+            }),
+          )
+        : [];
+    });
+  }
+
+  #classifyScopeCandidate(
+    task: ReturnType<typeof taskRecord>,
+    pin: ScopeGrantPin,
+    changes: readonly ScopeChange[],
+    facts: ScopeGrowthFacts,
+    diffSize?: DiffSize,
+  ) {
+    const outside = changes.filter(
+      ({ path }) => !allowsPath(task.content.paths, path),
+    );
+    const goal = this.#activeGoal(task.goalId);
+    const review = new Set(
+      this.matchHumanReviewPaths(outside.map(({ path }) => path)),
+    );
+    const { count } = required(
+      this.#db
+        .query<{ count: number }>(
+          `SELECT count(*) AS count FROM task_scope_grants
+       WHERE task_id = ? AND journaled = 1 AND revoked = 0
+         AND NOT (retries = ? AND base = ? AND candidate = ? AND digest = ?)`,
+        )
+        .get(task.id, task.retries, pin.base, pin.candidate, pin.digest),
+    );
+    return classifyScopeGrowth(
+      outside,
+      goal.scope.paths,
+      facts,
+      review,
+      count,
+      (path) => this.#scopeGrowthPolicy(task, path, diffSize),
+    );
+  }
+
+  recordScopeGrants(
+    taskId: string,
+    pin: ScopeGrantPin,
+    changes: readonly ScopeChange[],
+    facts: ScopeGrowthFacts,
+    diffSize?: DiffSize,
+  ) {
+    return this.#write((at) => {
+      const task = taskRecord(required(this.#task(taskId)));
+      if (task.status !== "running")
+        throw new OrchestratorStoreError("invalid-transition");
+      const { grants, denied } = this.#classifyScopeCandidate(
+        task,
+        pin,
+        changes,
+        facts,
+        diffSize,
+      );
+      if (denied.length || !grants.length) return { grants: [], denied };
+      const existing = this.#scopeGrants(task.id, task.retries, pin);
+      if (existing.length) {
+        const recorded = new Map(
+          existing.map(({ path, categories }) => [path, categories]),
+        );
+        if (
+          recorded.size !== grants.length ||
+          grants.some(
+            ({ path, categories }) =>
+              recorded.get(path) !== canonicalJson(categories),
+          )
+        )
+          throw new OrchestratorStoreError("invalid-transition");
+        return { grants, denied };
+      }
+      const grantId = randomUUID();
+      for (const { path, categories } of grants) {
+        this.#run(
+          `INSERT INTO task_scope_grants
+           (grant_id, task_id, retries, base, candidate, digest, path, categories)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          grantId,
+          taskId,
+          task.retries,
+          pin.base,
+          pin.candidate,
+          pin.digest,
+          path,
+          canonicalJson(categories),
+        );
+        this.#event(at, "task.scope-granted", "task", taskId, {
+          grantId,
+          ...pin,
+          path,
+          categories,
+        });
+        for (const category of categories)
+          this.#event(at, "policy.gray-allowed", "task", taskId, {
+            grantId,
+            category,
+            reason: scopeGrowthReasons[category],
+            subject: { kind: "task", id: taskId },
+            paths: [path],
+            digest: pin.digest,
+          });
+      }
+      return { grantId, grants, denied };
+    });
+  }
+
+  finishScopeGrant(taskId: string, grantId: string, journaled: boolean) {
+    this.#write((at) => {
+      const task = required(this.#task(taskId));
+      const { changes } = this.#db
+        .query(
+          `UPDATE task_scope_grants SET journaled = ?, revoked = ?
+         WHERE task_id = ? AND retries = ? AND grant_id = ? AND journaled = 0 AND revoked = 0`,
+        )
+        .run(
+          Number(journaled),
+          Number(!journaled),
+          taskId,
+          task.retries,
+          grantId,
+        );
+      if (!changes) throw new OrchestratorStoreError("invalid-transition");
+      if (!journaled)
+        this.#event(at, "task.scope-grant-revoked", "task", taskId, {
+          grantId,
+          reason: "journal-failed",
+        });
+    });
+  }
+
+  #assertIntegrationProposal(
+    task: ReturnType<typeof taskRecord>,
+    content: IntegrationContent,
+    evidence?: ScopeIntegrationEvidence,
+  ) {
+    const changedPaths =
+      evidence?.changes.map(({ path }) => path) ?? content.changedPaths;
+    if (
+      changedPaths.length !== content.changedPaths.length ||
+      changedPaths.some((path, index) => path !== content.changedPaths[index])
+    )
+      throw new OrchestratorStoreError("invalid-transition");
+    const grantedPaths = changedPaths.filter(
+      (path) => !allowsPath(task.content.paths, path),
+    );
+    if (!grantedPaths.length) return grantedPaths;
+    const grants = new Map(
+      this.#scopeGrants(task.id, task.retries, content)
+        .filter(({ grantId }) => !evidence || evidence.journaled.has(grantId))
+        .map((row) => [row.path, row]),
+    );
+    if (grantedPaths.some((path) => !grants.has(path)))
+      throw new OrchestratorStoreError("invalid-transition");
+    if (evidence) {
+      const current = this.#classifyScopeCandidate(
+        task,
+        content,
+        evidence.changes,
+        evidence.facts,
+        evidence.diffSize,
+      );
+      if (
+        current.denied.length ||
+        current.grants.some(({ path, categories }) =>
+          categories.some(
+            (category) =>
+              !(JSON.parse(grants.get(path)!.categories) as string[]).includes(
+                category,
+              ),
+          ),
+        )
+      )
+        throw new OrchestratorStoreError("approval-forbidden");
+    }
+    return grantedPaths;
+  }
+
+  #withScopePaths<T extends IntegrationContent>(
+    task: ReturnType<typeof taskRecord>,
+    input: T,
+  ): T {
+    const grantedPaths = this.#assertIntegrationProposal(task, input);
+    const content = { ...input };
+    if (grantedPaths.length) return { ...content, grantedPaths };
+    delete (content as { grantedPaths?: readonly string[] }).grantedPaths;
+    return content;
+  }
+
   #checkReviewedCandidate(
     task: ReturnType<typeof taskRecord>,
     content: IntegrationContent,
@@ -4839,8 +5328,7 @@ export class OrchestratorStore {
       result?.review !== "pass" ||
       result.pin?.base !== content.base ||
       result.pin?.candidate !== content.candidate ||
-      result.pin?.digest !== content.digest ||
-      content.changedPaths.some((path) => !allowsPath(task.content.paths, path))
+      result.pin?.digest !== content.digest
     )
       throw new OrchestratorStoreError("invalid-transition");
   }
@@ -4935,6 +5423,17 @@ export class OrchestratorStore {
         AND json_extract(p.content_json, '$.base') = ?2
         AND a.gate = 'host-check' AND a.decision = 'approve'
         AND NOT EXISTS (SELECT 1 FROM host_check_carry_overs c WHERE c.proposal_id = p.id)
+        AND NOT EXISTS (
+          SELECT 1 FROM events granted
+          WHERE granted.subject_kind = 'task' AND granted.subject_id = t.id
+            AND granted.kind = 'task.scope-granted'
+            AND granted.rowid > coalesce((
+              SELECT answered.rowid FROM events answered
+              WHERE answered.subject_kind = 'task' AND answered.subject_id = t.id
+                AND answered.kind = 'host-check.answered'
+                AND json_extract(answered.data, '$.approvalId') = a.id
+            ), 0)
+        )
         AND EXISTS (
           SELECT 1 FROM events opened
           WHERE opened.subject_kind = 'task' AND opened.subject_id = t.id
@@ -5134,7 +5633,7 @@ export class OrchestratorStore {
     const executionId = identifier(reviewedBy);
     return this.#write((at) => {
       const task = taskRecord(required(this.#task(input.taskId)));
-      const content = { ...input, taskId: task.id };
+      const content = this.#withScopePaths(task, { ...input, taskId: task.id });
       this.#checkVerifiedHostCheckCandidate(task, content, executionId);
       return this.#openHostCheck(at, content, executionId);
     });
@@ -5145,7 +5644,7 @@ export class OrchestratorStore {
     const executionId = identifier(reviewedBy);
     this.#write((at) => {
       const task = taskRecord(required(this.#task(input.taskId)));
-      const content = { ...input, taskId: task.id };
+      const content = this.#withScopePaths(task, { ...input, taskId: task.id });
       this.#checkVerifiedHostCheckCandidate(task, content, executionId);
       this.#run(
         "INSERT INTO host_check_inputs VALUES (?, ?, ?)",
@@ -5398,7 +5897,7 @@ export class OrchestratorStore {
     }
     return this.#writeWithReview([input], (at) => {
       const task = taskRecord(required(this.#task(input.taskId)));
-      const content = { ...input, taskId: task.id };
+      const content = this.#withScopePaths(task, { ...input, taskId: task.id });
       this.#checkReviewedCandidate(task, content, executionId);
       return this.#openIntegration(at, content, executionId, diffSize);
     });
@@ -6374,7 +6873,11 @@ ${result.tail}`,
     return { approval, answerer, humanReviewPaths };
   }
 
-  assertIntegrationAuthorization(id: string, approvalId: string) {
+  assertIntegrationAuthorization(
+    id: string,
+    approvalId: string,
+    evidence?: ScopeIntegrationEvidence,
+  ) {
     this.#read(() =>
       this.#withHumanReview(this.#proposalReviewTargets(id), () =>
         this.#db
@@ -6395,6 +6898,13 @@ ${result.tail}`,
               throw new OrchestratorStoreError("invalid-transition");
             this.#activeGoal(task.goalId);
             this.#assertGoalPrAllowsChanges(task.goalId);
+            const grantedPaths = this.#assertIntegrationProposal(
+              taskRecord(task),
+              proposal.content,
+              evidence,
+            );
+            if (grantedPaths.length && !evidence)
+              throw new OrchestratorStoreError("invalid-transition");
             if (this.#integrationApproval(proposal).approval.id !== approvalId)
               throw new OrchestratorStoreError("stale-digest");
           })
@@ -6497,7 +7007,12 @@ ${result.tail}`,
     });
   }
 
-  beginIntegration(id: string, digest: string, approvalId: string) {
+  beginIntegration(
+    id: string,
+    digest: string,
+    approvalId: string,
+    evidence?: ScopeIntegrationEvidence,
+  ) {
     this.#writeWithReview(this.#proposalReviewTargets(id), (at) => {
       const current = this.#approvedIntegration(id);
       if (
@@ -6505,6 +7020,33 @@ ${result.tail}`,
         current.approvalId !== approvalId
       )
         throw new OrchestratorStoreError("stale-digest");
+      const grantedPaths = this.#assertIntegrationProposal(
+        current.task,
+        current.proposal.content,
+        evidence,
+      );
+      if (grantedPaths.length && !evidence)
+        throw new OrchestratorStoreError("invalid-transition");
+      if (evidence) {
+        const kept = new Set(grantedPaths);
+        for (const { path, grantId } of this.#scopeGrants(
+          current.task.id,
+          current.task.retries,
+          current.proposal.content,
+        )) {
+          if (kept.has(path)) continue;
+          this.#run(
+            "UPDATE task_scope_grants SET revoked = 1 WHERE grant_id = ? AND path = ?",
+            grantId,
+            path,
+          );
+          this.#event(at, "task.scope-grant-revoked", "task", current.task.id, {
+            grantId,
+            path,
+            reason: "path-not-in-final-candidate",
+          });
+        }
+      }
       this.#setTaskStatus(
         current.task.id,
         "running",
@@ -6561,7 +7103,7 @@ ${result.tail}`,
   taskLockConflict(
     taskId: string,
     retries: number,
-  ): IntegrationContent | undefined {
+  ): (IntegrationContent & { grantedPaths: readonly string[] }) | undefined {
     return this.#read(() => {
       const row = this.#db
         .query<{ proposalId: string | null }>(
@@ -6579,7 +7121,12 @@ ${result.tail}`,
         proposal.content.taskId !== taskId
       )
         throw new OrchestratorStoreError("invalid-transition");
-      return proposal.content;
+      const grantedPaths = this.#scopeGrants(
+        taskId,
+        retries - 1,
+        proposal.content,
+      ).map(({ path }) => path);
+      return { ...proposal.content, grantedPaths };
     });
   }
 
@@ -6722,7 +7269,9 @@ ${result.tail}`,
 
   matchHumanReviewPaths(paths: readonly string[]) {
     return this.#read(
-      () => this.#readHumanReviewPaths?.matchPaths?.(paths) ?? [],
+      () =>
+        this.#readHumanReviewPaths?.matchPaths?.(paths) ??
+        matchDefaultHumanReviewPaths(paths),
     );
   }
 
@@ -10660,10 +11209,11 @@ ${result.tail}`,
           'publish.auto-merge-set', 'publish.auto-merge-unavailable', 'publish.failed', 'publish.polled',
           'publish.pr-merged', 'publish.pr-closed', 'publish.branch-deleted',
           'task.registered', 'task.auto-registered', 'task.status', 'task.integrated',
-          'task.retried', 'task.scope-requested', 'task.budget-exceeded',
+          'task.retried', 'task.scope-requested', 'task.scope-granted', 'task.scope-grant-revoked', 'task.budget-exceeded',
           'host-check.carried-over',
           'goal.proposed', 'task.proposed', 'proposal.created', 'proposal.blocked', 'proposal.decided',
           'project.defaults-set', 'project.rule-set', 'goal.policy-set', 'task.policy-set',
+          'project.scope-growth-set', 'goal.scope-growth-set',
           'concierge.supersede-drafted')
           OR (kind = 'publish.authorized' AND json_extract(data, '$.step') = 'close-discard')
       `,
