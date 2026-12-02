@@ -170,7 +170,8 @@ export function classifyScopeGrowth(
     const categories: ScopeGrowthCategory[] = [];
     if (newMode === "000000") categories.push("deletion");
     if (
-      (oldMode === "100644" && newMode === "100755") ||
+      ((!oldMode || oldMode === "000000" || oldMode === "100644") &&
+        newMode === "100755") ||
       (oldMode === "100755" && newMode === "100644")
     )
       categories.push("executable-mode");

@@ -933,12 +933,18 @@ the host rechecks current rules before integration.
 Use `policy scope-growth off` in the operator CLI to disable scope growth for
 the project, or add `--goal <goal-id>` to disable it for one Goal. Use
 `policy scope-growth on` to clear the switch at that level.
-Path-based human rules and protected or human-review paths block grants.
+Per-Task human integration overrides, path-based human rules, and protected
+or human-review paths block grants.
 Operators can mark a uniform task-registration default or Goal policy with
 `--binds-scope-growth true`, or set `bindsScopeGrowth` on a delegation rule.
-Existing uniform human gates receive the mark on upgrade.
-An unmarked uniform gate and other gray changes, such as deleting a file or
-changing an environment key file, record `policy.gray-allowed` with the grant.
+A fresh database starts with no marks. A uniform setting that resolves to
+`human` allows scope growth and records `policy.gray-allowed` until an operator
+marks it, at which point it blocks the grant. Settings that resolve to `agent`
+allow scope growth regardless of the mark. The upgrade from a database without
+scope-growth settings marks existing uniform human gates, including disabled
+human rules without path conditions.
+Other gray changes, such as deleting a file or changing an environment key
+file, also record `policy.gray-allowed` with the grant.
 
 For environment key files granted in the gray zone, the host-check detail
 and CLI `show <proposal-id>` list the affected paths, the `package.json`

@@ -249,6 +249,12 @@ test("scope growth only migrates human uniform gates into binding settings", () 
     order: 0,
     conditions: { maxChangedFiles: 3 },
   };
+  const disabledRule = {
+    ...rule,
+    id: "disabled-human-uniform",
+    enabled: false,
+    order: 3,
+  };
   store.setRules(
     [
       rule,
@@ -259,10 +265,18 @@ test("scope growth only migrates human uniform gates into binding settings", () 
         order: 2,
         conditions: { pathsWithin: ["src/x/**"] },
       },
+      disabledRule,
     ],
     "cli",
   );
   assert.equal(store.policySettings().bindsScopeGrowth, false);
+  assert.equal(
+    store.scopeGrowthSettings(id).goal?.bindsScopeGrowth["task-registration"],
+    false,
+  );
+  assert.ok(
+    store.policySettings().rules.every((rule) => !rule.bindsScopeGrowth),
+  );
   assert.equal(
     store.scopeGrowthPolicy(store.getTask(taskId)!, "src/x/b.ts", {
       changedFiles: 2,
@@ -293,7 +307,7 @@ test("scope growth only migrates human uniform gates into binding settings", () 
     store
       .policySettings()
       .rules.map(({ bindsScopeGrowth }) => bindsScopeGrowth),
-    [true, undefined, undefined],
+    [true, undefined, undefined, true],
   );
   const subject = store.getTask(taskId)!;
   const diffSize = { changedFiles: 2, changedLines: 2 };
@@ -316,12 +330,158 @@ test("scope growth only migrates human uniform gates into binding settings", () 
     undefined,
     false,
   );
-  store.setRules([{ ...rule, action: "agent" }], "cli");
+  const migratedBinding = store
+    .policySettings()
+    .rules.find(({ id }) => id === disabledRule.id)?.bindsScopeGrowth;
+  const migratedRule = {
+    ...disabledRule,
+    order: 0,
+    bindsScopeGrowth: migratedBinding,
+  };
+  store.setRules([migratedRule], "cli");
   assert.deepEqual(store.scopeGrowthPolicy(subject, "src/x/b.ts", diffSize), {
     disabled: false,
     humanRule: false,
-    unmarkedUniformGate: true,
+    unmarkedUniformGate: false,
   });
+  store.setRules([{ ...migratedRule, enabled: true }], "cli");
+  assert.deepEqual(store.scopeGrowthPolicy(subject, "src/x/b.ts", diffSize), {
+    disabled: false,
+    humanRule: true,
+    unmarkedUniformGate: false,
+  });
+});
+
+for (const source of [
+  "project default",
+  "operator-goal",
+  "uniform rule",
+] as const) {
+  test(`scope growth honors a binding mark only when the ${source} resolves to human`, () => {
+    const id = goalId();
+    const receipt = store.proposeTask({ ...task, goalId: id }, host);
+    assert.equal(receipt.status, "registered");
+    const subject = store.getTask(receipt.taskId)!;
+    store.setProjectDefaults({ "task-registration": "agent" }, operator);
+
+    for (const [policy, marked] of [
+      ["human", true],
+      ["human", false],
+      ["agent", true],
+      ["agent", false],
+    ] as const) {
+      switch (source) {
+        case "project default":
+          store.setProjectDefaults(
+            { "task-registration": policy },
+            operator,
+            "cli",
+            marked,
+          );
+          break;
+        case "operator-goal":
+          store.setGoalPolicy(
+            id,
+            "integration",
+            policy,
+            "cli",
+            undefined,
+            marked,
+          );
+          break;
+        case "uniform rule":
+          store.setRules(
+            [
+              {
+                id: "uniform",
+                name: "Uniform",
+                gate: "integration",
+                action: policy,
+                enabled: true,
+                order: 0,
+                conditions: { maxChangedFiles: 3 },
+                bindsScopeGrowth: marked,
+              },
+            ],
+            "cli",
+          );
+          break;
+      }
+      assert.deepEqual(
+        store.scopeGrowthPolicy(subject, "src/x/b.ts", {
+          changedFiles: 2,
+          changedLines: 2,
+        }),
+        {
+          disabled: false,
+          humanRule: policy === "human" && marked,
+          unmarkedUniformGate: policy === "human" && !marked,
+        },
+        `${policy}, marked=${marked}`,
+      );
+    }
+  });
+}
+
+test("scope growth respects an unmarked path-based human rule", () => {
+  const id = goalId();
+  const receipt = store.proposeTask({ ...task, goalId: id }, host);
+  assert.equal(receipt.status, "registered");
+  const subject = store.getTask(receipt.taskId)!;
+  store.setProjectDefaults({ "task-registration": "agent" }, operator);
+  store.setRules(
+    [
+      {
+        id: "path",
+        name: "Path",
+        gate: "integration",
+        action: "human",
+        enabled: true,
+        order: 0,
+        conditions: { pathsWithin: ["src/x/review/**"] },
+      },
+    ],
+    "cli",
+  );
+  assert.deepEqual(store.scopeGrowthPolicy(subject, "src/x/review/b.ts"), {
+    disabled: false,
+    humanRule: true,
+    unmarkedUniformGate: false,
+  });
+  assert.deepEqual(store.scopeGrowthPolicy(subject, "src/x/b.ts"), {
+    disabled: false,
+    humanRule: false,
+    unmarkedUniformGate: false,
+  });
+});
+
+test("scope grants must be recorded again for a retried Task with the same candidate", () => {
+  const id = goalId();
+  const receipt = store.proposeTask({ ...task, goalId: id }, host);
+  assert.equal(receipt.status, "registered");
+  const { taskId } = receipt;
+  const pin = {
+    base: "a".repeat(40),
+    candidate: "b".repeat(40),
+    digest: "c".repeat(64),
+  };
+  const changes = [{ path: "src/x/b.ts", newMode: "100644" }];
+  assert.ok(store.claimTask(taskId));
+  const first = store.recordScopeGrants(taskId, pin, changes, {});
+  assert.ok(first.grantId);
+  store.finishScopeGrant(taskId, first.grantId, true);
+  assert.deepEqual(store.taskScopeGrants(taskId, pin), first.grants);
+
+  store.failTask(taskId, "review-concern");
+  store.retryTask(taskId, 0);
+  assert.deepEqual(store.taskScopeGrants(taskId), []);
+  assert.ok(store.claimTask(taskId));
+  assert.deepEqual(store.taskScopeGrants(taskId, pin), []);
+  const second = store.recordScopeGrants(taskId, pin, changes, {});
+  assert.ok(second.grantId);
+  assert.notEqual(second.grantId, first.grantId);
+  store.finishScopeGrant(taskId, second.grantId, true);
+  assert.deepEqual(store.taskScopeGrants(taskId, pin), first.grants);
 });
 
 test("active-only pinning accepts an existing different Goal pin without writing", () => {

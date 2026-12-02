@@ -3046,6 +3046,7 @@ export class OrchestratorStore {
       category: this.#plannerCategory(task),
       ...(diffSize && { diffSize }),
     };
+    const taskOverride = this.#taskPolicyOverride(task.id);
     let humanRule = false;
     let unmarkedUniformGate = false;
     for (const gate of RULE_GATES) {
@@ -3054,13 +3055,19 @@ export class OrchestratorStore {
           gate,
           explicit.includes(gate) ? { defaults: layers.defaults } : layers,
         ),
+        task: taskOverride,
         goal: this.#goalPolicyOverride(task.goalId, gate),
         rules,
         facts,
       });
+      if (setting.policy !== "human") continue;
       const rule = rules.find(({ id }) => id === setting.ruleId);
-      if (rule?.conditions.pathsWithin || rule?.conditions.pathsExclude) {
-        humanRule ||= setting.policy === "human";
+      if (
+        setting.source === "operator-task" ||
+        rule?.conditions.pathsWithin ||
+        rule?.conditions.pathsExclude
+      ) {
+        humanRule = true;
       } else if (
         rule ||
         setting.source === "operator-goal" ||

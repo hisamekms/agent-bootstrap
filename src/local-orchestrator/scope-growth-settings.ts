@@ -45,8 +45,7 @@ export function migrateScopeGrowthSettings(
     SELECT goal_id, gate FROM goal_policy WHERE value = 'human';
     UPDATE delegation_rules SET rules_json = (
       SELECT json_group_array(json(CASE
-        WHEN json_extract(value, '$.enabled') = 1
-          AND json_extract(value, '$.action') = 'human'
+        WHEN json_extract(value, '$.action') = 'human'
           AND json_type(value, '$.conditions.pathsWithin') IS NULL
           AND json_type(value, '$.conditions.pathsExclude') IS NULL
         THEN json_set(value, '$.bindsScopeGrowth', json('true'))

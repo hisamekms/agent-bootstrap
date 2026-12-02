@@ -861,10 +861,12 @@ function command(
   cwd: string,
   args: string[],
   encoding?: "utf8",
+  input?: string,
 ) {
   const result = spawnSync(executable, args, {
     cwd,
     encoding,
+    input,
     env: {
       PATH: "/usr/bin:/bin",
       GIT_CONFIG_NOSYSTEM: "1",
@@ -10386,10 +10388,10 @@ for (const scenario of [
       }
       assert.equal(store.getTask(second)?.status, "registered");
       assert.equal(store.getProposal(secondProposal.id)?.status, "approved");
-      assert.deepEqual(
-        store.taskLockConflict(second, 1),
-        secondProposal.content,
-      );
+      assert.deepEqual(store.taskLockConflict(second, 1), {
+        ...secondProposal.content,
+        grantedPaths: [],
+      });
       await runTask(store, executor, second);
       assert.equal(resolveRuns, declaredLockOnly ? 0 : 1);
       assert.equal(updateRuns, declaredLockOnly ? 2 : 0);
@@ -15741,8 +15743,10 @@ test(
     approve(store, proposal);
     using db = new Database(state.filename);
     db.exec("UPDATE task_scope_grants SET journaled = 0");
-    await f.work.drain();
-    assert.equal(store.getTask(f.taskId)?.status, "failed");
+    await assert.rejects(f.executor.integrate!(proposal.id), {
+      code: "invalid-transition",
+    });
+    assert.equal(store.getTask(f.taskId)?.status, "awaiting-integration");
     assert.equal(f.bareGit(["rev-parse", f.ref]), f.base);
   },
 );
@@ -15779,6 +15783,112 @@ test(
     assert.equal(f.verifications(), 2);
     assert.equal(store.getTask(f.taskId)?.status, "failed");
     assert.equal(f.bareGit(["rev-parse", f.ref]), f.base);
+  },
+);
+
+test(
+  "scope growth rejects a pinned Git candidate with a case collision, credential content, and protected path",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-scope-facts-");
+    const { store } = state;
+    const f = goalBaseFixture(state);
+    const taskId = task(store, f.goalId, {
+      paths: ["docs/a.md"],
+      budgets: { ...budgets, maxRetries: 0 },
+    });
+    const bareGit = (args: string[], input: string) =>
+      String(
+        command(
+          "/usr/bin/git",
+          f.repoRoot,
+          [`--git-dir=${f.bare}`, ...args],
+          "utf8",
+          input,
+        ),
+      ).trim();
+    const secret = "sk-ant-6XX4TbRwxwZyOuIuFZzWa5vP6KJ";
+    const regular = bareGit(["hash-object", "-w", "--stdin"], "fixture\n");
+    const credential = bareGit(["hash-object", "-w", "--stdin"], secret);
+    const tree = (entries: string) => {
+      const docs = bareGit(["mktree"], entries);
+      return bareGit(["mktree"], `040000 tree ${docs}\tdocs\n`);
+    };
+    const base = f.bareGit([
+      "commit-tree",
+      tree(`100644 blob ${regular}\tCase.md\n`),
+      "-p",
+      f.base,
+      "-m",
+      "Base",
+    ]);
+    // A case-only rename has one spelling in each tree. Comparing it with
+    // the base still detects a collision.
+    const candidate = f.bareGit([
+      "commit-tree",
+      tree(
+        `100644 blob ${regular}\tcase.md\n` +
+          `100644 blob ${regular}\tprotected.md\n` +
+          `100644 blob ${credential}\tcredential.txt\n`,
+      ),
+      "-p",
+      base,
+      "-m",
+      "Candidate",
+    ]);
+    const gitExecutor = createTaskExecutor({
+      ...f,
+      store,
+      worker: () => harness,
+      reviewer: harness,
+      protectedPaths: () => ["docs/protected.md"],
+      host: {
+        async runWorker() {
+          assert.fail("The candidate is already pinned");
+        },
+        async runReviewer() {
+          assert.fail("Denied candidate reached review");
+        },
+        async runVerification() {
+          assert.fail("Denied candidate reached verification");
+        },
+      },
+    });
+    const { executor, calls } = fixture();
+    await runTask(
+      store,
+      {
+        ...gitExecutor,
+        async open(subject) {
+          // Starting from an existing pin exercises the post-commit check
+          // independently of Worker archive preflight.
+          const real = await gitExecutor.open(subject);
+          const fake = await executor.open(subject);
+          return {
+            ...real,
+            async worker() {
+              return { ...pin, base, candidate };
+            },
+            reject: fake.reject,
+          };
+        },
+      },
+      taskId,
+    );
+    assert.deepEqual(calls, ["reject"]);
+    assert.deepEqual(
+      store
+        .taskPathViolations(taskId)
+        ?.map(({ path, reason }) => ({ path, reason })),
+      [
+        { path: "docs/Case.md", reason: "candidate-denied" },
+        { path: "docs/case.md", reason: "case-collision" },
+        { path: "[withheld]", reason: "credential" },
+        { path: "docs/protected.md", reason: "protected" },
+      ],
+    );
+    assert.deepEqual(store.taskScopeGrants(taskId), []);
+    assert.deepEqual(store.pendingIntegrations(f.goalId), []);
   },
 );
 
@@ -15878,12 +15988,17 @@ test("scope growth detects directory and file swaps", () => {
   );
 });
 
-for (const gate of ["task-human", "goal-off", "project-off"] as const) {
+for (const gate of [
+  "task-human",
+  "operator-task",
+  "goal-off",
+  "project-off",
+] as const) {
   test(`scope growth respects ${gate}`, async () => {
     using state = orchestratorFixture("lo-scope-grants-");
     const { store } = state;
     const goalId = goal(store);
-    if (gate !== "task-human")
+    if (gate === "goal-off" || gate === "project-off")
       store.setScopeGrowth(
         "off",
         "cli",
@@ -15896,6 +16011,10 @@ for (const gate of ["task-human", "goal-off", "project-off"] as const) {
         policies: { "task-registration": "human" },
       }),
     });
+    if (gate === "operator-task") {
+      store.setGoalPolicy(goalId, "integration", "agent", "cli");
+      store.setTaskIntegrationPolicy(taskId, "human", "cli");
+    }
     const { executor } = fixture({
       async changes() {
         return [{ path: "docs/follow-up.md", newMode: "100644" }];
@@ -15907,11 +16026,62 @@ for (const gate of ["task-human", "goal-off", "project-off"] as const) {
     await runTask(store, executor, taskId);
     assert.equal(
       store.taskPathViolations(taskId)?.[0]?.reason,
-      gate === "task-human" ? "human-rule" : "scope-growth-off",
+      gate === "task-human" || gate === "operator-task"
+        ? "human-rule"
+        : "scope-growth-off",
     );
     assert.deepEqual(store.taskScopeGrants(taskId), []);
   });
 }
+
+test("scope growth records deletions, new executables, and many grants", async () => {
+  using state = orchestratorFixture("lo-scope-gray-");
+  const { store } = state;
+  const goalId = goal(store);
+  const taskId = task(store, goalId, { paths: ["docs/a.md"] });
+  store.setProjectDefaults({ "task-registration": "agent" }, origin);
+  const changes = [
+    { path: "docs/removed.md", oldMode: "100644", newMode: "000000" },
+    { path: "docs/tool", oldMode: "000000", newMode: "100755" },
+    ...Array.from({ length: 15 }, (_, i) => ({
+      path: `docs/added-${i}.md`,
+      newMode: "100644",
+    })),
+  ];
+  const { executor } = fixture({
+    async changes() {
+      return changes;
+    },
+    async journalScopeGrant() {},
+  });
+  await runTask(store, executor, taskId);
+  const grants = store.taskScopeGrants(taskId, pin);
+  assert.deepEqual(
+    grants,
+    changes.map(({ path }, index) => ({
+      path,
+      categories:
+        index === 0
+          ? ["deletion", "many-grants"]
+          : index === 1
+            ? ["executable-mode", "many-grants"]
+            : ["many-grants"],
+    })),
+  );
+  const gray = store
+    .listEvents({ subjectId: taskId, limit: 100 })
+    .filter(({ kind }) => kind === "policy.gray-allowed")
+    .map(({ data }) => {
+      const { category, paths } = data as { category: string; paths: string[] };
+      return { category, paths };
+    });
+  assert.deepEqual(
+    gray.reverse(),
+    grants.flatMap(({ path, categories }) =>
+      categories.map((category) => ({ category, paths: [path] })),
+    ),
+  );
+});
 
 for (const failureKind of ["gray-write", "journal"] as const) {
   test(`scope growth fails closed on ${failureKind} failure`, async () => {
