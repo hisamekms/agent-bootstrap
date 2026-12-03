@@ -887,7 +887,11 @@ test("public HTTPS audits DNS and CONNECT and checks the address after rebinding
   } = await dnsFixture(t, async () => [{ address, ttl: 120 }], {
     executionId,
     audit,
-    policy: new EgressPolicy({ allow: [], publicHttps: true }),
+    policy: new EgressPolicy(
+      { allow: [], publicHttps: true },
+      undefined,
+      () => ({}),
+    ),
     connect: (destination) => {
       destinations.push(destination);
       throw new Error("Fixture stops after recording the authorized dial");
@@ -897,16 +901,20 @@ test("public HTTPS audits DNS and CONNECT and checks the address after rebinding
   await once(connectRequest(publicRequest), "close");
   assert.equal(destinations.length, 0);
 
-  send(question(hostname));
+  send(question("a.example.com"));
   const messages = await replies(1, 1000);
   assert.deepEqual([...messages[0]!.subarray(-4)], [93, 184, 215, 14]);
+  send(question("z.example.com"));
+  await replies(2, 1000);
   await once(connectRequest(publicRequest), "close");
   assert.equal(destinations.length, 1);
+  await once(connectRequest(request([...mapped, 93, 184, 215, 14])), "close");
+  await once(connectRequest(request([...nat64, 93, 184, 215, 14])), "close");
 
   address = metadataAddress;
-  send(question(hostname));
-  await replies(2, 1000);
-  assert.deepEqual([...messages[1]!.subarray(-4)], [169, 254, 169, 254]);
+  send(question("z.example.com"));
+  await replies(3, 1000);
+  assert.deepEqual([...messages[2]!.subarray(-4)], [169, 254, 169, 254]);
   await once(connectRequest(request([169, 254, 169, 254])), "close");
   await proxy.close();
 
@@ -918,16 +926,29 @@ test("public HTTPS audits DNS and CONNECT and checks the address after rebinding
       .map((row) => [row.reasonCode, row.answerIps]),
     [
       ["public-https", [publicAddress]],
+      ["public-https", [publicAddress]],
       ["public-https", [metadataAddress]],
     ],
   );
   assert.deepEqual(
     rows.filter((row) => row.phase === "decided").map((row) => row.reasonCode),
-    ["unpinned-ip", "public-https", "reserved-range"],
+    [
+      "unpinned-ip",
+      "public-https",
+      "reserved-range",
+      "reserved-range",
+      "reserved-range",
+    ],
+  );
+  assert.equal(
+    rows
+      .filter((row) => row.phase === "decided")
+      .find((row) => row.reasonCode === "public-https")?.hostname,
+    "z.example.com",
   );
 });
 
-test("public DNS caps distinct pinned names including queries awaiting audit", async (t) => {
+test("public DNS caps lifetime admissions including expired pins and queries awaiting audit", async (t) => {
   const resolved: string[] = [];
   let expireFirst = false;
   const { audit, send, replies } = await dnsFixture(
@@ -937,7 +958,7 @@ test("public DNS caps distinct pinned names including queries awaiting audit", a
       return [
         {
           address: qtype === 1 ? "93.184.215.14" : "2606:4700::1111",
-          ttl: expireFirst && name === "site-0.example" ? 0 : 120,
+          ttl: expireFirst && name === "site-0.example.com" ? 0 : 120,
         },
       ];
     },
@@ -950,18 +971,18 @@ test("public DNS caps distinct pinned names including queries awaiting audit", a
     },
   );
   for (let i = 0; i < 255; i++) {
-    send(question(`site-${i}.example`));
+    send(question(`site-${i}.example.com`));
     const messages = await replies(i + 1, 1000);
     assert.equal(messages[i]!.readUInt16BE(6), 1);
   }
 
-  const heldName = "last.example";
-  const overflow = "overflow.example";
+  const heldName = "last.example.com";
+  const overflow = "overflow.example.com";
   const pendingAudit = Promise.withResolvers<void>();
   audit.dns = () =>
     audit.queries.at(-1)?.qname === heldName ? pendingAudit.promise : undefined;
   send(question(heldName));
-  send(question(heldName, 28));
+  send(question(heldName.toUpperCase(), 28));
   send(question(overflow));
   send(question(hostname));
   try {
@@ -987,12 +1008,13 @@ test("public DNS caps distinct pinned names including queries awaiting audit", a
   assert.equal(messages[258]!.readUInt16BE(6), 1);
 
   expireFirst = true;
-  send(question("site-0.example"));
+  send(question("site-0.example.com"));
   await replies(260, 1000);
   send(question(overflow));
   await replies(261, 1000);
-  assert.equal(messages[260]!.readUInt16BE(6), 1);
-  assert.ok(resolved.includes(overflow));
+  assert.equal(messages[260]![3]! & 15, 5);
+  assert.equal(messages[260]!.readUInt16BE(6), 0);
+  assert.ok(!resolved.includes(overflow));
 });
 
 test("public DNS audit failure refuses the answer and quarantines the gateway", async (t) => {
@@ -1002,7 +1024,7 @@ test("public DNS audit failure refuses the answer and quarantines the gateway", 
     { policy: new EgressPolicy({ allow: [], publicHttps: true }) },
   );
   audit.dns = failWrite;
-  send(question(hostname));
+  send(question("api.example.com"));
   const [reply] = await replies(1, 1000);
   assert.equal(reply![3]! & 15, 2);
   assert.equal(reply!.readUInt16BE(6), 0);

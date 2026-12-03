@@ -395,12 +395,13 @@ export function createTelemetry(
       "network.reason": event.payload.reasonCode,
     };
     if (event.eventType === "network.dns.query") {
-      const { qname, qtype, decision, queryId } = event.payload;
+      const { qname, qtype, decision, reasonCode, queryId } = event.payload;
       attributes["network.query_id"] = queryId;
       attributes["dns.qtype"] = qtype;
-      if (decision === "allow") attributes["dns.qname"] = qname;
+      if (decision === "allow" && reasonCode !== "public-https")
+        attributes["dns.qname"] = qname;
       else {
-        // Denied labels are guest-controlled and can themselves be payload.
+        // Guest-chosen labels can themselves be payload.
         attributes["dns.qname_hash"] = createHmac("sha256", dnsKey)
           .update(qname)
           .digest("hex");
@@ -412,6 +413,7 @@ export function createTelemetry(
         destinationPort,
         hostname,
         decision,
+        reasonCode,
         channel,
       } = event.payload;
       attributes["network.connection_id"] = connectionId;
@@ -419,7 +421,14 @@ export function createTelemetry(
       attributes["destination.port"] = destinationPort;
       if (destinationIp && isIP(destinationIp) && !destinationIp.includes("%"))
         attributes["destination.address"] = destinationIp;
-      if (decision === "allow") attributes["destination.hostname"] = hostname;
+      if (hostname !== undefined) {
+        if (reasonCode === "public-https")
+          attributes["destination.hostname_hash"] = createHmac("sha256", dnsKey)
+            .update(hostname)
+            .digest("hex");
+        else if (decision === "allow")
+          attributes["destination.hostname"] = hostname;
+      }
     }
     const { policyId } = event.payload;
     if (/^[a-f0-9]{64}$/.test(policyId))

@@ -223,13 +223,97 @@ describe("egress policy", () => {
     }
   });
 
+  test("public HTTPS denies reserved IPv4 and non-public IPv6 destinations", () => {
+    const policy = new EgressPolicy(
+      { allow: [], publicHttps: true },
+      undefined,
+      () => ({}),
+    );
+    for (const ip of [
+      "::ffff:93.184.215.14",
+      "::ffff:0:93.184.215.14",
+      "64:ff9b::93.184.215.14",
+      "192.88.99.1",
+      "2001:2::1",
+      "2001:10::1",
+      "2001:20::1",
+      "3fff:fff::1",
+      "5f00::1",
+      "1fff::1",
+      "4000::1",
+    ]) {
+      policy.dnsPins.pin(sandbox, "api.example.com", ip, 60);
+      assert.equal(
+        policy.decideConnect({ ip, port: 443, sandbox }).reasonCode,
+        "reserved-range",
+        ip,
+      );
+    }
+    const ip = "2001:3::1";
+    const allowIps = [{ ip, port: 443 }];
+    const destination = { ...allowIps[0]!, sandbox };
+    assert.equal(
+      new EgressPolicy({ allow: [], allowIps }).decideConnect(destination)
+        .reasonCode,
+      "allowlisted-ip",
+    );
+    assert.equal(
+      new EgressPolicy({
+        allow: [],
+        allowIps,
+        publicHttps: true,
+      }).decideConnect(destination).reasonCode,
+      "reserved-range",
+    );
+  });
+
+  test("public HTTPS refreshes host IPv4 and IPv6 interface prefixes on connect", () => {
+    const onLink = ["93.184.215.14", "93.184.215.62", "2606:4700:abcd:1fff::1"];
+    const offLink = ["93.184.215.64", "2606:4700:abcd:2000::1"];
+    let interfaces = {};
+    let enumerationFails = false;
+    const policy = new EgressPolicy(
+      {
+        allow: [],
+        allowIps: [{ ip: onLink[2]!, port: 443 }],
+        publicHttps: true,
+      },
+      undefined,
+      () => {
+        if (enumerationFails) throw new Error("Fixture enumeration failure");
+        return interfaces;
+      },
+    );
+    const decide = (ip: string) =>
+      policy.decideConnect({ ip, port: 443, sandbox });
+    for (const ip of [...onLink, ...offLink])
+      policy.dnsPins.pin(sandbox, "api.example.com", ip, 60);
+    assert.equal(decide(onLink[0]!).reasonCode, "public-https");
+    interfaces = {
+      en0: [
+        { address: "93.184.215.14", netmask: "255.255.255.192" },
+        {
+          address: "2606:4700:abcd:1234::10",
+          netmask: "ffff:ffff:ffff:f000::",
+        },
+      ],
+    };
+    for (const ip of onLink)
+      assert.equal(decide(ip).reasonCode, "reserved-range", ip);
+    for (const ip of offLink)
+      assert.equal(decide(ip).reasonCode, "public-https", ip);
+    enumerationFails = true;
+    assert.equal(decide(offLink[0]!).reasonCode, "reserved-range");
+  });
+
   test("public HTTPS accepts only A and AAAA queries for public DNS names", () => {
     const policy = new EgressPolicy({ allow: [], publicHttps: true });
     for (const qtype of [1, 28])
-      assert.deepEqual(
-        policy.decideDns({ qname: "API.EXAMPLE.TEST.", qtype }),
-        { decision: "allow", reasonCode: "public-https", hostname },
-      );
+      assert.deepEqual(policy.decideDns({ qname: "API.EXAMPLE.COM.", qtype }), {
+        decision: "allow",
+        reasonCode: "public-https",
+        hostname: "api.example.com",
+      });
     for (const qtype of [5, 12, 16, 65, 255])
       assert.equal(
         policy.decideDns({ qname: hostname, qtype }).reasonCode,
@@ -245,6 +329,14 @@ describe("egress policy", () => {
       HOST_SERVICE_NAME,
       "1.0.0.127.in-addr.arpa",
       "0.ip6.arpa",
+      "host.lan",
+      "host.home",
+      "host.corp",
+      "host.test",
+      "host.invalid",
+      "host.onion",
+      "host.alt",
+      "HOST.EXAMPLE.",
       "bad_label.example",
       "bad..example",
       publicIp,
@@ -259,7 +351,12 @@ describe("egress policy", () => {
   test("public HTTPS requires a live sandbox pin and TCP port 443", () => {
     let now = 0;
     const pins = new DnsPinTable(() => now);
-    const policy = new EgressPolicy({ allow: [], publicHttps: true }, pins);
+    const policy = new EgressPolicy(
+      { allow: [], publicHttps: true },
+      pins,
+      () => ({}),
+    );
+    const hostname = "api.example.com";
     const destination = { ip: publicIp, port: 443, sandbox };
     assert.equal(policy.decideConnect(destination).reasonCode, "unpinned-ip");
     pins.pin(sandbox, hostname, publicIp, 1);
@@ -284,6 +381,31 @@ describe("egress policy", () => {
     );
     now = 1000;
     assert.equal(policy.decideConnect(destination).reasonCode, "unpinned-ip");
+  });
+
+  test("public HTTPS picks the most recent live pin, including refreshed names", () => {
+    let now = 0;
+    const pins = new DnsPinTable(() => now);
+    const policy = new EgressPolicy(
+      { allow: [], publicHttps: true },
+      pins,
+      () => ({}),
+    );
+    const destination = { ip: publicIp, port: 443, sandbox };
+    const pin = (name: string, ttl: number) =>
+      pins.pin(sandbox, name, publicIp, ttl);
+    const hostname = () => {
+      const decision = policy.decideConnect(destination);
+      return decision.decision === "allow" ? decision.hostname : undefined;
+    };
+    pin("a.example.com", 60);
+    pin("z.example.com", 60);
+    pin("local.test", 60);
+    assert.equal(hostname(), "z.example.com");
+    pin("a.example.com", 1);
+    assert.equal(hostname(), "a.example.com");
+    now = 1000;
+    assert.equal(hostname(), "z.example.com");
   });
 
   const examples: [string, string | undefined][] = [

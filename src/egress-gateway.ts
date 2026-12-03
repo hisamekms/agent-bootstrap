@@ -32,6 +32,7 @@ import {
 import { DEFAULT_GATEWAY_LIMITS } from "./observability-config.ts";
 import {
   canonicalizeIp,
+  type ConnectDecision,
   type EgressPolicy,
   type IpPort,
 } from "./egress-policy.ts";
@@ -59,6 +60,13 @@ const MAX_PUBLIC_DNS_NAMES = 256;
 
 type EndReason = NetworkFinishedInput["endReason"];
 type Result = NetworkFinishedInput["result"];
+type GatewayConnectDecision =
+  | ConnectDecision
+  | {
+      readonly decision: "deny";
+      readonly reasonCode:
+        "auth-failed" | "capacity" | "invalid-destination" | "udp-refused";
+    };
 export type QuarantineReason =
   "audit-failure" | "listener-error" | "rate-limited" | "network-row-limit";
 
@@ -182,8 +190,8 @@ export class EgressGateway {
   readonly #username = Buffer.from(this.username);
   readonly #password = Buffer.from(randomBytes(32).toString("hex"));
   readonly #pinScope = randomUUID();
-  /** Public DNS names and the number of queries in flight for each. */
-  readonly #publicDnsNames = new Map<string, number>();
+  readonly #publicDnsNames = new Set<string>();
+  readonly #pendingPublicDnsNames = new Map<string, number>();
   readonly #source = new SequenceSource("egress-gateway");
   readonly #options: EgressGatewayOptions;
   readonly #identity: Pick<NetworkInput, "invocationId" | "sandboxId">;
@@ -624,7 +632,7 @@ export class EgressGateway {
     };
 
     const decide = async (
-      decision: Pick<NetworkInput, "decision" | "reasonCode">,
+      decision: GatewayConnectDecision,
       target: Pick<
         NetworkInput,
         "destinationIp" | "destinationPort" | "channel" | "hostname"
@@ -665,10 +673,16 @@ export class EgressGateway {
       decisionDurable = true;
       allowed = decision.decision === "allow";
       const eventTarget =
-        target.destinationIp === undefined
-          ? {}
+        target.destinationIp === undefined ||
+        target.destinationPort === undefined ||
+        target.channel === undefined
+          ? undefined
           : {
-              ...target,
+              destinationIp: target.destinationIp,
+              destinationPort: target.destinationPort,
+              ...(target.hostname === undefined
+                ? {}
+                : { hostname: target.hostname }),
               channel:
                 target.channel === "egress"
                   ? ("direct" as const)
@@ -677,17 +691,34 @@ export class EgressGateway {
       const eventConnection = {
         connectionId: identity.connectionId,
         protocol: "tcp" as const,
-        ...eventTarget,
       };
-      this.#observe("network.connect.requested", eventConnection);
-      if (decision.reasonCode === "capacity") this.#observeDenial("capacity");
-      else
+      this.#observe("network.connect.requested", {
+        ...eventConnection,
+        ...eventTarget,
+      });
+      const { decision: verdict, reasonCode } = decision;
+      if (reasonCode === "capacity") this.#observeDenial("capacity");
+      else if (
+        reasonCode === "auth-failed" ||
+        reasonCode === "invalid-destination" ||
+        reasonCode === "udp-refused"
+      )
         this.#observe("network.connect.decided", {
           ...eventConnection,
-          decision: decision.decision,
-          reasonCode: decision.reasonCode,
+          ...eventTarget,
+          decision: verdict,
+          reasonCode,
           policyId,
-        } as RuntimeEventPayloads["network.connect.decided"]);
+        });
+      else if (eventTarget)
+        this.#observe("network.connect.decided", {
+          ...eventConnection,
+          ...eventTarget,
+          ...(verdict === "allow"
+            ? { decision: verdict, reasonCode }
+            : { decision: verdict, reasonCode }),
+          policyId,
+        });
       const quarantineReason = this.quarantineReason;
       if (quarantineReason || this.#closing)
         stop(
@@ -718,10 +749,10 @@ export class EgressGateway {
     };
 
     const request = (message: Socks5Request, earlyData: Uint8Array) => {
+      const requestedIp =
+        "ip" in message.destination ? message.destination.ip : undefined;
       const ip =
-        "ip" in message.destination
-          ? canonicalizeIp(message.destination.ip)
-          : undefined;
+        requestedIp === undefined ? undefined : canonicalizeIp(requestedIp);
       const target =
         ip && message.port > 0
           ? {
@@ -732,6 +763,7 @@ export class EgressGateway {
           : {};
       if (
         message.command !== 1 ||
+        !requestedIp ||
         !ip ||
         earlyData.length > MAX_EARLY_DATA_BYTES
       ) {
@@ -745,7 +777,7 @@ export class EgressGateway {
         return;
       }
       const decision = this.#options.policy.decideConnect({
-        ip,
+        ip: requestedIp,
         port: message.port,
         sandbox: this.#pinScope,
       });
@@ -952,17 +984,14 @@ export class EgressGateway {
   }
 
   #reservePublicDnsName(hostname: string): boolean {
-    const existing = this.#publicDnsNames.get(hostname);
     if (
-      existing === undefined &&
+      !this.#publicDnsNames.has(hostname) &&
       this.#publicDnsNames.size >= MAX_PUBLIC_DNS_NAMES
-    ) {
-      const live = this.#options.policy.dnsPins.liveNames(this.#pinScope);
-      for (const [name, pending] of this.#publicDnsNames)
-        if (pending === 0 && !live.has(name)) this.#publicDnsNames.delete(name);
-      if (this.#publicDnsNames.size >= MAX_PUBLIC_DNS_NAMES) return false;
-    }
-    this.#publicDnsNames.set(hostname, (existing ?? 0) + 1);
+    )
+      return false;
+    this.#publicDnsNames.add(hostname);
+    const pending = this.#pendingPublicDnsNames.get(hostname) ?? 0;
+    this.#pendingPublicDnsNames.set(hostname, pending + 1);
     return true;
   }
 
@@ -1039,7 +1068,7 @@ export class EgressGateway {
         response.code === "NOERROR"
           ? [...new Set(response.addresses.map((ip) => canonicalizeIp(ip)!))]
           : [];
-      const query = {
+      const query: RuntimeEventPayloads["network.dns.query"] = {
         queryId: randomUUID(),
         protocol,
         qname,
@@ -1071,10 +1100,7 @@ export class EgressGateway {
         return;
       }
       settled?.();
-      this.#observe(
-        "network.dns.query",
-        query as RuntimeEventPayloads["network.dns.query"],
-      );
+      this.#observe("network.dns.query", query);
       if (this.#closing || this.quarantined || !clientAvailable()) return;
       const sent = await send(reply);
       if (
@@ -1093,8 +1119,12 @@ export class EgressGateway {
           );
       }
     } finally {
-      if (reservedPublicName)
-        this.#publicDnsNames.set(qname, this.#publicDnsNames.get(qname)! - 1);
+      if (reservedPublicName) {
+        const hostname = dnsDecision.hostname;
+        const pending = this.#pendingPublicDnsNames.get(hostname)!;
+        if (pending === 1) this.#pendingPublicDnsNames.delete(hostname);
+        else this.#pendingPublicDnsNames.set(hostname, pending - 1);
+      }
       this.#dnsQueries--;
     }
   }

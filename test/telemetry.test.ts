@@ -349,7 +349,7 @@ test("sampling combines periodic points with the forwarded terminal sample", asy
   }
 });
 
-test("network logs retain correlation and allowlisted destinations and redact denied DNS names", async () => {
+test("network logs retain correlation and allowlisted destinations and hash guest-chosen names", async () => {
   const exporters = memoryExporters();
   const telemetry = createTelemetry(
     { ...config, traceSamplingRatio: 0 },
@@ -393,19 +393,40 @@ test("network logs retain correlation and allowlisted destinations and redact de
     } as const;
     run.emit("network.dns.query", denied);
     run.emit("network.dns.query", denied);
+    const publicName = "guest-chosen.example.com";
+    run.emit("network.dns.query", {
+      ...denied,
+      queryId: "public-query-id",
+      qname: publicName,
+      decision: "allow",
+      reasonCode: "public-https",
+      answerIps: ["93.184.215.14"],
+    });
+    run.emit("network.connect.decided", {
+      connectionId: "public-connection-id",
+      policyId,
+      channel: "direct",
+      protocol: "tcp",
+      decision: "allow",
+      reasonCode: "public-https",
+      hostname: publicName,
+      destinationIp: "93.184.215.14",
+      destinationPort: 443,
+    });
     run.emit("execution.finished", { outcome: "succeeded", durationMs: 10 });
 
     await telemetry.shutdown();
     assert.equal(exporters.traces.getFinishedSpans().length, 0);
     const records = exporters.logs.getFinishedLogRecords();
-    assert.equal(records.length, 4);
+    assert.equal(records.length, 6);
     for (const record of records) {
       assert.equal(record.spanContext?.traceId, traceId);
       assert.equal(record.spanContext?.traceFlags, TraceFlags.NONE);
       assert.equal(record.attributes[executionKey], run.executionId);
       assert.equal(record.attributes[sandboxKey], sandboxId);
     }
-    const [connect, query, deniedQuery, repeated] = records;
+    const [connect, query, deniedQuery, repeated, publicQuery, publicConnect] =
+      records;
     assert.equal(connect?.attributes["network.connection_id"], "connection-id");
     assert.equal(
       connect?.attributes["destination.hostname"],
@@ -418,11 +439,19 @@ test("network logs retain correlation and allowlisted destinations and redact de
     const hash = deniedQuery?.attributes["dns.qname_hash"];
     assert.match(String(hash), /^[a-f0-9]{64}$/);
     assert.equal(repeated?.attributes["dns.qname_hash"], hash);
+    assert.equal(publicQuery?.attributes["dns.qname"], undefined);
+    assert.equal(publicConnect?.attributes["destination.hostname"], undefined);
+    const publicHash = publicQuery?.attributes["dns.qname_hash"];
+    assert.match(String(publicHash), /^[a-f0-9]{64}$/);
+    assert.equal(
+      publicConnect?.attributes["destination.hostname_hash"],
+      publicHash,
+    );
     assert.doesNotMatch(
       JSON.stringify(
         records.map(({ body, attributes }) => ({ body, attributes })),
       ),
-      /secret-label/,
+      /secret-label|guest-chosen/,
     );
   } finally {
     await telemetry.shutdown();

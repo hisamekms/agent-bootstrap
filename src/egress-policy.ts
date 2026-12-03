@@ -1,7 +1,13 @@
 import { createHash } from "node:crypto";
 import { isIP } from "node:net";
+import { networkInterfaces, type NetworkInterfaceInfo } from "node:os";
 
 export const HOST_SERVICE_NAME = "host-service.agent-bootstrap.internal";
+
+type NetworkInterfaceSource = () => Record<
+  string,
+  readonly Pick<NetworkInterfaceInfo, "address" | "netmask">[] | undefined
+>;
 
 export interface HostPort {
   readonly hostname: string;
@@ -118,17 +124,68 @@ function ipv6Words(ip: string): string[] {
       ];
 }
 
-function isReserved(ip: string): boolean {
+function addressWords(ip: string): number[] {
+  return ip.includes(":")
+    ? ipv6Words(ip).map((word) => Number.parseInt(word, 16))
+    : ip.split(".").map(Number);
+}
+
+function isOnHostNetwork(
+  ip: string,
+  interfaces: NetworkInterfaceSource,
+): boolean {
+  let snapshot: ReturnType<NetworkInterfaceSource>;
+  try {
+    snapshot = interfaces();
+  } catch {
+    // Public HTTPS cannot establish that the destination is off-link.
+    return true;
+  }
+  const family = isIP(ip);
+  const destination = addressWords(ip);
+  for (const entries of Object.values(snapshot)) {
+    for (const entry of entries ?? []) {
+      const address = entry.address.split("%", 1)[0]!;
+      const { netmask } = entry;
+      if (isIP(address) !== family || isIP(netmask) !== family) continue;
+      // Serialize IPv6 first to expand any dotted IPv4 tail without unmapping it.
+      const words = (value: string) =>
+        addressWords(
+          family === 6
+            ? new URL(`http://[${value}]`).hostname.slice(1, -1)
+            : value,
+        );
+      const host = words(address);
+      const mask = words(netmask);
+      if (
+        destination.every(
+          (word, i) => (word & mask[i]!) === (host[i]! & mask[i]!),
+        )
+      )
+        return true;
+    }
+  }
+  return false;
+}
+
+function isReserved(ip: string, publicHttps = false): boolean {
   if (ip.includes(":")) {
-    const [head = "", second, third, fourth] = ipv6Words(ip);
-    const first = Number.parseInt(head, 16);
+    const [first = 0, second = 0, third = 0, fourth = 0] = addressWords(ip);
     return (
+      (publicHttps && (first < 0x2000 || first >= 0x4000)) ||
       // Unspecified, loopback and deprecated IPv4-compatible addresses.
       (ip.startsWith("::") && ip.slice(2).split(":").length <= 2) ||
+      ip.startsWith("::ffff:0:") || // IPv4-translatable addresses.
       ip.startsWith("64:ff9b:1:") || // Local-use IPv4/IPv6 translation.
-      (first === 0x100 && second === "0" && third === "0" && fourth === "0") || // Discard-only prefix.
+      (first === 0x100 && second === 0 && third === 0 && fourth === 0) || // Discard-only prefix.
       first === 0x2002 || // 6to4 can route to an embedded IPv4 endpoint.
-      (first === 0x2001 && second === "0") || // Teredo.
+      (first === 0x2001 &&
+        ((publicHttps && second < 0x200) || // IETF protocol assignments.
+          second === 0 || // Teredo.
+          (second === 2 && third === 0) || // Benchmarking.
+          (second >= 0x10 && second < 0x30))) || // ORCHID and ORCHIDv2.
+      (first === 0x3fff && second < 0x1000) || // Documentation.
+      first === 0x5f00 || // Segment routing SIDs.
       first >= 0xfc00 // ULA (including the msb pool), link-local, site-local, multicast.
     );
   }
@@ -141,6 +198,7 @@ function isReserved(ip: string): boolean {
     (a === 169 && b === 254) ||
     (a === 172 && b >= 16 && b <= 31) ||
     (a === 192 && b === 0 && c === 0) ||
+    (a === 192 && b === 88 && c === 99) ||
     (a === 192 && b === 168) ||
     (a === 198 && (b === 18 || b === 19)) ||
     a >= 224
@@ -162,13 +220,24 @@ function isHostServiceName(name: string): boolean {
 
 function isPublicDnsName(name: string): boolean {
   return (
-    name.includes(".") &&
-    !name.endsWith(".localhost") &&
-    !name.endsWith(".local") &&
-    !name.endsWith(".internal") &&
-    !name.endsWith(".arpa")
+    name.includes(".") && !reservedDnsSuffixes.has(name.split(".").at(-1)!)
   );
 }
+
+const reservedDnsSuffixes = new Set([
+  "localhost",
+  "local",
+  "internal",
+  "arpa",
+  "lan",
+  "home",
+  "corp",
+  "test",
+  "invalid",
+  "onion",
+  "alt",
+  "example",
+]);
 
 interface SandboxPins {
   readonly addresses: Map<string, Map<string, number>>;
@@ -218,8 +287,9 @@ export class DnsPinTable {
       pins.nextSweepAt = now + 1000;
     }
     const names = pins.addresses.get(address) ?? new Map<string, number>();
-    if (ttlSeconds === 0) names.delete(name);
-    else names.set(name, now + ttlSeconds * 1000);
+    // Map insertion order tracks pin recency, including DNS refreshes.
+    names.delete(name);
+    if (ttlSeconds > 0) names.set(name, now + ttlSeconds * 1000);
     if (names.size === 0) pins.addresses.delete(address);
     else pins.addresses.set(address, names);
     if (pins.addresses.size === 0) this.clear(sandbox);
@@ -236,16 +306,7 @@ export class DnsPinTable {
     expireNames(names, this.#now());
     if (names.size === 0) addresses.delete(address);
     if (addresses.size === 0) this.clear(sandbox);
-    return [...names.keys()].sort();
-  }
-
-  liveNames(sandbox: string): ReadonlySet<string> {
-    const live = new Set<string>();
-    const now = this.#now();
-    for (const names of this.#pins.get(sandbox)?.addresses.values() ?? [])
-      for (const [name, expiresAt] of names)
-        if (expiresAt > now) live.add(name);
-    return live;
+    return [...names.keys()];
   }
 
   clear(sandbox: string): void {
@@ -313,12 +374,15 @@ export class EgressPolicy {
   readonly publicHttps?: true;
   readonly policyId: string;
   readonly dnsPins: DnsPinTable;
+  readonly #interfaces: NetworkInterfaceSource;
 
   constructor(
     config: EgressPolicyConfig,
     pins: DnsPinTable = new DnsPinTable(),
+    interfaces: NetworkInterfaceSource = networkInterfaces,
   ) {
     this.dnsPins = pins;
+    this.#interfaces = interfaces;
     if (config.publicHttps === true) this.publicHttps = true;
     this.allow = canonicalEntries(config.allow.map(normalizeHostPort));
     this.allowIps = canonicalEntries(
@@ -380,6 +444,8 @@ export class EgressPolicy {
     const address = canonicalizeIp(ip);
     if (protocol !== "tcp" || !address || !connectPort(port) || !sandbox)
       return deny("invalid-destination");
+    if (this.publicHttps && isIP(ip) === 6 && isIP(address) === 4)
+      return deny("reserved-range");
 
     const service = this.hostServices.find(
       (entry) => entry.ip === address && entry.port === port,
@@ -398,8 +464,10 @@ export class EgressPolicy {
       };
     }
     if (
-      isReserved(address) ||
-      (this.publicHttps && isDocumentationAddress(address))
+      isReserved(address, this.publicHttps) ||
+      (this.publicHttps &&
+        (isDocumentationAddress(address) ||
+          isOnHostNetwork(address, this.#interfaces)))
     )
       return deny("reserved-range");
 
@@ -413,9 +481,11 @@ export class EgressPolicy {
       allowedHosts.some((entry) => entry.hostname === binding.hostname);
     const hostname = provider
       ? binding.hostname
-      : names.find((name) =>
-          allowedHosts.some((entry) => entry.hostname === name),
-        );
+      : names
+          .toSorted()
+          .find((name) =>
+            allowedHosts.some((entry) => entry.hostname === name),
+          );
     if (hostname !== undefined)
       return {
         decision: "allow",
@@ -434,7 +504,7 @@ export class EgressPolicy {
         upstream,
       };
     if (this.publicHttps && port === 443) {
-      const publicName = names.find(isPublicDnsName);
+      const publicName = names.findLast(isPublicDnsName);
       if (publicName !== undefined)
         return {
           decision: "allow",

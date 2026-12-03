@@ -50,7 +50,10 @@ type AddressedDecision = ConnectionTarget &
     | {
         readonly decision: "allow";
         readonly reasonCode:
-          "allowlisted-host" | "allowlisted-ip" | "host-service";
+          | "allowlisted-host"
+          | "allowlisted-ip"
+          | "host-service"
+          | "public-https";
       }
     | {
         readonly decision: "deny";
@@ -67,12 +70,13 @@ type HandshakeFailure = (ConnectionTarget | UnaddressedConnection) & {
 type DnsDecision =
   | {
       readonly decision: "allow";
-      readonly reasonCode: "allowlisted-host" | "host-service";
+      readonly reasonCode: "allowlisted-host" | "host-service" | "public-https";
       readonly answerIps: readonly string[];
     }
   | {
       readonly decision: "deny";
-      readonly reasonCode: "dns-not-allowlisted" | "dns-type-refused";
+      readonly reasonCode:
+        "dns-not-allowlisted" | "dns-type-refused" | "capacity";
       readonly answerIps: readonly [];
     };
 
