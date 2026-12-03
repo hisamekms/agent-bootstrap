@@ -75,7 +75,8 @@ Researcher は ADR 0001 D7 と D12 で Stage 4 に置いたまま、実装して
 - ホストの `ResearchService` が、受付、待ち行列、プール、待機の VM をまとめて持つ。
   ほかの場所に待ち行列を置かない。
 - 運用者は、私的なユーザー層かローカル層で次を決める。
-  - `research.concurrency`：同時に動く Researcher の台数。1〜8、既定は 1。
+  - `research.concurrency`：同時に動く Researcher の台数。1 以上の整数で、上限は置かない。
+    既定は 1。台数はホストの資源とモデルの利用上限に合わせて運用者が決める。
   - `research.standby`：待機の VM の台数。0〜`concurrency`、既定は 1。
   - `research.queue`：待てる呼び出しの数。既定は `concurrency` の 4 倍。
 - 待ちの状態は store の `requested` を使う。中断の回復は既存の
