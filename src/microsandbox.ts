@@ -56,7 +56,9 @@ import {
   isSafeCredentialVariable,
   isTerminalSize,
   permitsProviderHeader,
+  RESEARCH_STANDBY_LIFETIME_MS,
   sameProvider,
+  SANDBOX_COMMAND_INPUT_LIMIT,
   SandboxRuntimeError,
   VERIFICATION_LIFETIME_GRACE_MS,
   VERIFICATION_TAIL_LIMIT,
@@ -201,6 +203,8 @@ const VERIFICATION_TIMEOUT_REMOVAL_MS = 3000;
 const TIMEOUT_TAIL_MS = 3000;
 const SANDBOX_NAME =
   /^bootstrap-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+const RESEARCHER_LABEL = "agent-bootstrap-researcher";
+const RESEARCHER_AVAILABILITY_TIMEOUT_MS = 3000;
 
 /** Conservative fixed bounds for this initial offline adapter. */
 export const MICROSANDBOX_LIMITS = {
@@ -756,6 +760,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     signal?: AbortSignal,
     extraEnv?: Record<string, string>,
     maxBuffer: number = MICROSANDBOX_LIMITS.outputBytes,
+    input?: Uint8Array,
   ): Promise<ProcessResult> {
     if (signal?.aborted)
       return Promise.resolve({
@@ -768,8 +773,10 @@ export class MicrosandboxRuntime implements SandboxRuntime {
       const child = spawn(this.#config.binary, [...args], {
         env: this.#env(extraEnv),
         cwd: this.#config.home,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
       });
+      const output = child.stdout!;
+      const errors = child.stderr!;
       const stdout: Buffer[] = [];
       const stderr: Buffer[] = [];
       let settled = false;
@@ -798,11 +805,12 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         }
         // A backend descendant can hold the pipes after the CLI has gone.
         // Do not wait for either the process or stdio close to settle.
-        child.stdout.destroy();
-        child.stderr.destroy();
+        child.stdin?.destroy();
+        output.destroy();
+        errors.destroy();
         child.unref();
       };
-      const capture = (pipe: typeof child.stdout, chunks: Buffer[]) => {
+      const capture = (pipe: typeof output, chunks: Buffer[]) => {
         let size = 0;
         pipe.on("data", (chunk: Buffer) => {
           if (settled) return;
@@ -820,10 +828,12 @@ export class MicrosandboxRuntime implements SandboxRuntime {
       child.once("close", (code) =>
         finish(code, code === null ? "backend-failure" : undefined),
       );
-      capture(child.stdout, stdout);
-      capture(child.stderr, stderr);
+      capture(output, stdout);
+      capture(errors, stderr);
+      child.stdin?.on("error", () => interrupt("backend-failure"));
       signal?.addEventListener("abort", cancel, { once: true });
       if (signal?.aborted) cancel();
+      if (!settled && input !== undefined) child.stdin!.end(input);
     });
   }
 
@@ -1056,8 +1066,12 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     return this.#create(spec, sandboxId, true);
   }
 
-  async #checkNameAvailable(sandboxId: string): Promise<void> {
-    const result = await this.#checked(["list", "--format", "json"]);
+  async #hasSandbox(sandboxId: string, timeoutMs?: number): Promise<boolean> {
+    const result = await this.#checked(
+      ["list", "--format", "json"],
+      undefined,
+      timeoutMs,
+    );
     let sandboxes: unknown;
     try {
       sandboxes = JSON.parse(result.stdout.toString("utf8"));
@@ -1069,9 +1083,9 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     for (const sandbox of sandboxes) {
       if (!sandbox || typeof sandbox.name !== "string")
         throw new SandboxRuntimeError("backend-failure");
-      if (sandbox.name === sandboxId)
-        throw new SandboxRuntimeError("name-collision");
+      if (sandbox.name === sandboxId) return true;
     }
+    return false;
   }
 
   async #create(
@@ -1118,7 +1132,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
       researcher &&
       (profileName !== "base" ||
         spec.claude !== true ||
-        spec.readOnlyFiles?.length !== 1 ||
+        spec.readOnlyFiles !== undefined ||
         spec.repository !== undefined ||
         spec.files !== undefined ||
         spec.environment !== undefined ||
@@ -1178,7 +1192,9 @@ export class MicrosandboxRuntime implements SandboxRuntime {
           ? VERIFICATION_TIMEOUT_LIMIT_MS + VERIFICATION_LIFETIME_GRACE_MS
           : taskExecution
             ? MICROSANDBOX_LIMITS.taskMaxLifetimeMs
-            : MICROSANDBOX_LIMITS.maxLifetimeMs,
+            : researcher
+              ? RESEARCH_STANDBY_LIFETIME_MS
+              : MICROSANDBOX_LIMITS.maxLifetimeMs,
     );
     const tools = checkTools(spec.tools ?? [], secretSocket !== undefined);
     if (
@@ -1287,7 +1303,6 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         bytes: Buffer.from(researchMcpConfig),
       });
     }
-    if (researcher && snapshots[1]?.[0]?.path !== "question.json") invalid();
     if (repository) await checkRepository(repository);
     let state: State | undefined;
     let directory: string | undefined;
@@ -1313,7 +1328,8 @@ export class MicrosandboxRuntime implements SandboxRuntime {
       if (version.stdout.toString("utf8").trim() !== "msb 0.7.16")
         throw new SandboxRuntimeError("unsupported-version");
       await this.#verifyImage(profile.image);
-      if (bound) await this.#checkNameAvailable(sandboxId);
+      if (bound && (await this.#hasSandbox(sandboxId)))
+        throw new SandboxRuntimeError("name-collision");
       await mkdir(this.#config.stagingRoot, { recursive: true, mode: 0o700 });
       directory = await mkdtemp(join(this.#config.stagingRoot, "msb-"));
       // Copy each tool into private staging and verify the copy, so the
@@ -1504,6 +1520,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
           ? ["--label", `agent-bootstrap-invocation=${invocationId}`]
           : []),
         ...(current.cleanupLabel ? ["--label", current.cleanupLabel] : []),
+        ...(researcher ? ["--label", `${RESEARCHER_LABEL}=${current.id}`] : []),
         "--pull",
         "never",
         ...networkArgs,
@@ -1516,7 +1533,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         ...(profile.cpus !== undefined ? ["--cpus", String(profile.cpus)] : []),
         "--copy-dir",
         `${workspace}:/workspace`,
-        ...(readOnly.length
+        ...(readOnly.length || researcher
           ? secretSocket || researcher
             ? ["--copy-dir", `${review}:/review`]
             : ["--mount-dir", `${review}:/review:ro`]
@@ -1609,6 +1626,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     signal?: AbortSignal,
     maxBuffer?: number,
     asVerifier = false,
+    input?: Uint8Array,
   ): Promise<ExecResult> {
     const remaining = state.deadline - performance.now();
     if (remaining <= 0) throw new SandboxRuntimeError("lifetime-expired");
@@ -1616,7 +1634,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     const result = await this.#run(
       [
         "exec",
-        "--no-stdin",
+        ...(input === undefined ? ["--no-stdin"] : []),
         "--no-tty",
         "--workdir",
         "/workspace",
@@ -1633,6 +1651,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
       signal,
       undefined,
       maxBuffer,
+      input,
     );
     if (
       result.failure === "backend-failure" ||
@@ -1652,6 +1671,13 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     command: SandboxCommand,
   ): Promise<ExecResult> {
     const state = this.#state(handle);
+    const input = command.input;
+    if (
+      input !== undefined &&
+      (!(input instanceof Uint8Array) ||
+        input.byteLength > SANDBOX_COMMAND_INPUT_LIMIT)
+    )
+      invalid();
     boundedInteger(
       command.timeoutMs,
       state.verification
@@ -1720,6 +1746,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         command.signal,
         undefined,
         state.verification && !captureVerification,
+        input,
       );
       if (result.status === "timed-out") {
         state.timedOut = true;
@@ -1847,6 +1874,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     if (state.verification) throw new SandboxRuntimeError("unsupported");
     boundedInteger(command.timeoutMs, MICROSANDBOX_LIMITS.commandTimeoutMs);
     if (
+      command.input !== undefined ||
       !command.argv.length ||
       command.argv.length > 128 ||
       command.argv.some(
@@ -2150,6 +2178,17 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     return this.#states.get(handle)?.deadline;
   }
 
+  async researcherAvailable(handle: SandboxHandle): Promise<boolean> {
+    const state = this.#states.get(handle);
+    return Boolean(
+      state &&
+      !state.closed &&
+      !state.removed &&
+      performance.now() < state.deadline &&
+      (await this.#hasSandbox(state.id, RESEARCHER_AVAILABILITY_TIMEOUT_MS)),
+    );
+  }
+
   finalResourceSample(handle: SandboxHandle): ResourceSample | null {
     const state = this.#states.get(handle);
     const sample = state?.finalSample;
@@ -2317,5 +2356,26 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     if (state.busy && !state.terminal)
       return Promise.reject(new SandboxRuntimeError("busy"));
     return this.#destroy(state);
+  }
+
+  async reapResearcher(sandboxId: string): Promise<void> {
+    if (
+      typeof sandboxId !== "string" ||
+      sandboxId.length !== 46 ||
+      !SANDBOX_NAME.test(sandboxId)
+    )
+      invalid();
+    // An exact label confines removal to Researcher creates even if a
+    // backend name was already occupied when the create attempt failed.
+    try {
+      await this.#checked([
+        "rm",
+        "--force",
+        "--label",
+        `${RESEARCHER_LABEL}=${sandboxId}`,
+      ]);
+    } catch (error) {
+      if (await this.#hasSandbox(sandboxId)) throw error;
+    }
   }
 }

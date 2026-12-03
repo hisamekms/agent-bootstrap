@@ -62,8 +62,36 @@ export const SECRET_LEAK_SINKS = [
 ] as const;
 export type SecretLeakSink = (typeof SECRET_LEAK_SINKS)[number];
 
+export const researchStandbyDiscardReasons = [
+  "idle",
+  "expired",
+  "shutdown",
+  "prepare-failed",
+  "spec-mismatch",
+  "unavailable",
+] as const;
+export type ResearchStandbyDiscardReason =
+  (typeof researchStandbyDiscardReasons)[number];
+
 type AuditDetail =
   | EnvironmentEvidence
+  | {
+      readonly event: "research.standby.created";
+      readonly sandboxId: string;
+      readonly specDigest: string;
+    }
+  | {
+      readonly event: "research.standby.discarded";
+      readonly sandboxId: string;
+      readonly reason: ResearchStandbyDiscardReason;
+    }
+  | {
+      readonly event: "research.dispatched";
+      readonly sandboxId: string;
+      readonly researchCallId: string;
+      readonly researcherExecutionId: string;
+      readonly callerExecutionId: string;
+    }
   | {
       readonly category: "research-report-blocked";
       readonly code: "config-invalid" | "credential-leak";
@@ -915,6 +943,62 @@ function parseAuditDetail(
     )
       return invalidEvent();
     return { category, code };
+  }
+  if (
+    present &&
+    role === "Researcher" &&
+    kind === "operation.requested" &&
+    value &&
+    typeof value === "object" &&
+    Object.hasOwn(value, "event")
+  ) {
+    const name = Object.getOwnPropertyDescriptor(value, "event")?.value;
+    if (name === "research.standby.created" && operation === "sandbox.create") {
+      const { specDigest, sandboxId: id } = dataFields(value, [
+        "event",
+        "sandboxId",
+        "specDigest",
+      ]);
+      if (typeof specDigest !== "string" || !imageDigest.test(specDigest))
+        return invalidEvent();
+      return { event: name, sandboxId: sandboxId(id), specDigest };
+    }
+    if (name === "research.dispatched" && operation === "sandbox.exec") {
+      const {
+        sandboxId: id,
+        researchCallId,
+        researcherExecutionId,
+        callerExecutionId,
+      } = dataFields(value, [
+        "event",
+        "sandboxId",
+        "researchCallId",
+        "researcherExecutionId",
+        "callerExecutionId",
+      ]);
+      return {
+        event: name,
+        sandboxId: sandboxId(id),
+        researchCallId: invocationId(researchCallId),
+        researcherExecutionId: invocationId(researcherExecutionId),
+        callerExecutionId: invocationId(callerExecutionId),
+      };
+    }
+    if (
+      name === "research.standby.discarded" &&
+      operation === "sandbox.destroy"
+    ) {
+      const { sandboxId: id, reason } = dataFields(value, [
+        "event",
+        "sandboxId",
+        "reason",
+      ]);
+      return {
+        event: name,
+        sandboxId: sandboxId(id),
+        reason: enumField(reason, researchStandbyDiscardReasons),
+      };
+    }
   }
   const claudeRole =
     role === "Concierge" ||
@@ -2280,6 +2364,43 @@ export class SqliteAudit implements AuditSink {
     } catch {
       throw new AuditStoreError("read-failed");
     }
+  }
+
+  researchStandbyOrphans(): { invocationId: string; sandboxId: string }[] {
+    if (this.#closed) throw new AuditStoreError("closed");
+    if (this.#version < 6) return [];
+    return this.#database
+      .query(
+        `
+      SELECT created.* FROM audit_events created
+      WHERE created.role = 'Researcher'
+        AND created.kind = 'operation.requested'
+        AND created.operation = 'sandbox.create'
+        AND json_extract(created.detail, '$.event') = 'research.standby.created'
+        AND NOT EXISTS (
+          SELECT 1 FROM audit_events destroyed
+          WHERE destroyed.invocation_id = created.invocation_id
+            AND destroyed.kind = 'operation.finished'
+            AND destroyed.operation = 'sandbox.destroy'
+            AND destroyed.outcome = 'ok'
+            AND destroyed.sequence > created.sequence
+        )
+    `,
+      )
+      .all()
+      .map((row) => {
+        const entry = parseRow(row);
+        if (
+          !entry.detail ||
+          !("event" in entry.detail) ||
+          entry.detail.event !== "research.standby.created"
+        )
+          return invalidEvent();
+        return {
+          invocationId: entry.invocationId,
+          sandboxId: entry.detail.sandboxId,
+        };
+      });
   }
 
   #readTable<K extends AuditExportTable>(

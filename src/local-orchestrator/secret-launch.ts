@@ -56,6 +56,26 @@ export function secretTestWarnings(
     );
 }
 
+export function requireActorSecretTest(
+  config: SecretConfig,
+  state: string,
+  variable: string,
+  baseImage: string,
+  target: string,
+): void {
+  if (
+    !hasSecretTestPass(
+      state,
+      variable,
+      undefined,
+      baseImage,
+      secretCommitMessageRequired(config, variable),
+      config.secretEnv?.[variable]?.research === true,
+    )
+  )
+    throw new SecretTestRequiredError(variable, target);
+}
+
 export async function withActorSecret<T>(
   config: SecretConfig,
   state: string,
@@ -79,17 +99,7 @@ export async function withActorSecret<T>(
       "The secret source is unavailable.",
       "Define the secret in the user configuration.",
     );
-  if (
-    !hasSecretTestPass(
-      state,
-      variable,
-      undefined,
-      baseImage,
-      secretCommitMessageRequired(config, variable),
-      grant?.research === true,
-    )
-  )
-    throw new SecretTestRequiredError(variable, target);
+  requireActorSecretTest(config, state, variable, baseImage, target);
   const root = await secretSocketRoot();
   const value = await read(definition.keychainService).catch(() => {
     throw new ConfigError(

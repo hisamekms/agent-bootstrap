@@ -1,7 +1,11 @@
 import { validPackageName } from "../environments/lock.ts";
 import { createHash } from "node:crypto";
 import { types } from "node:util";
-import { TASK_EXECUTION_LIMIT_MS } from "../sandbox-runtime.ts";
+import {
+  RESEARCH_QUESTION_MAX_BYTES,
+  SANDBOX_COMMAND_INPUT_LIMIT,
+  TASK_EXECUTION_LIMIT_MS,
+} from "../sandbox-runtime.ts";
 import {
   isBunProfile,
   ROLE_PROFILES,
@@ -94,11 +98,13 @@ export interface ResearchReport {
 export type ResearchCaller = Exclude<ActorKind, "Researcher">;
 
 export function validateResearchQuestion(value: unknown): string {
-  const question = string(value, 1, 8 * 1024);
+  const question = string(value, 1, RESEARCH_QUESTION_MAX_BYTES);
   if (
     !question.trim() ||
     !question.isWellFormed() ||
-    Buffer.byteLength(question) > 8 * 1024 ||
+    Buffer.byteLength(question) > RESEARCH_QUESTION_MAX_BYTES ||
+    Buffer.byteLength(JSON.stringify({ question })) >
+      SANDBOX_COMMAND_INPUT_LIMIT ||
     /(?![\n\t])\p{Cc}/u.test(question)
   )
     throw new ContractError();

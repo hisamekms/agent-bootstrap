@@ -256,15 +256,16 @@ function requestResearch(overrides: Partial<ResearchRequest> = {}) {
   return receipt.id;
 }
 
-test("Researcher question validation enforces UTF-8 size and control character limits", () => {
-  const question = "あ".repeat(2730) + "\n\t";
-  assert.equal(Buffer.byteLength(question), 8192);
+test("Researcher question validation bounds the UTF-8 JSON payload and rejects control characters", () => {
+  const question = "あ".repeat(2724) + "\n\tx";
+  assert.equal(Buffer.byteLength(JSON.stringify({ question })), 8192);
   assert.equal(validateResearchQuestion(question), question);
   for (const invalid of [
     null,
     "",
     " \t\n",
     question + "x",
+    "\\".repeat(4096),
     "a\0",
     "a\r",
     "a\u001b",

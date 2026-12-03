@@ -7,8 +7,10 @@ import {
 } from "../sandbox-runtime.ts";
 import {
   HostAuditError,
+  RESEARCH_STANDBY_IDLE_MS,
   ResearcherAuthUnavailableError,
   ResearcherCallerTimeError,
+  type PreparedResearcher,
   type TrustedHost,
 } from "../trusted-host.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
@@ -54,8 +56,11 @@ export function researchToolOutput(result: ResearchResult) {
 
 export interface ResearchServiceOptions {
   readonly store: OrchestratorStore;
-  readonly host: Pick<TrustedHost, "runResearcher">;
-  readonly pool: Pick<ResearchSettings, "concurrency" | "queue">;
+  readonly host: Pick<TrustedHost, "runResearcher"> &
+    Partial<Pick<TrustedHost, "prepareResearcher">>;
+  readonly pool: Pick<ResearchSettings, "concurrency" | "queue"> &
+    Partial<Pick<ResearchSettings, "standby">>;
+  readonly standbyWanted?: () => boolean;
   readonly scan?: CredentialScanner;
   /** Snapshot owned copies of host-held credentials. No Keychain prompts. */
   readonly knownSecrets?: (caller: ResearchCallerContext) => {
@@ -67,6 +72,127 @@ export interface ResearchServiceOptions {
 interface ResearchProvider {
   /** Runs one question and owns the VM through teardown. */
   readonly run: TrustedHost["runResearcher"];
+  refresh?(): Promise<void>;
+  shutdown?(): Promise<void>;
+}
+
+class StandbyResearchProvider implements ResearchProvider {
+  readonly #runResearcher: TrustedHost["runResearcher"];
+  readonly #prepareResearcher: TrustedHost["prepareResearcher"];
+  readonly #size: number;
+  readonly #standbyWanted: () => boolean;
+  readonly #noActiveCalls: () => boolean;
+  readonly #idle: { vm: PreparedResearcher; expiresAt: number }[] = [];
+  readonly #timer: ReturnType<typeof setInterval>;
+  #preparing: AbortController | undefined;
+  #maintaining: Promise<void> | undefined;
+  #closing: Promise<void> | undefined;
+  #cleanupFailed = false;
+
+  constructor(
+    runResearcher: TrustedHost["runResearcher"],
+    prepareResearcher: TrustedHost["prepareResearcher"],
+    size: number,
+    standbyWanted: () => boolean,
+    noActiveCalls: () => boolean,
+  ) {
+    this.#runResearcher = runResearcher;
+    this.#prepareResearcher = prepareResearcher;
+    this.#size = size;
+    this.#standbyWanted = standbyWanted;
+    this.#noActiveCalls = noActiveCalls;
+    this.#timer = setInterval(() => void this.refresh(), 1_000).unref();
+  }
+
+  #wanted() {
+    try {
+      return !this.#closing && this.#standbyWanted();
+    } catch {
+      // An unreadable store cannot authorize warming a VM.
+      return false;
+    }
+  }
+
+  run: TrustedHost["runResearcher"] = (input, id) => {
+    const now = performance.now();
+    const index = this.#wanted()
+      ? this.#idle.findIndex(({ expiresAt }) => expiresAt > now)
+      : -1;
+    const standby = index < 0 ? undefined : this.#idle.splice(index, 1)[0]?.vm;
+    return this.#runResearcher(input, id, standby);
+  };
+
+  async #discard(
+    vm: PreparedResearcher,
+    reason: "idle" | "expired" | "shutdown",
+  ) {
+    try {
+      await vm.destroy(reason);
+    } catch {
+      // Destruction failure is audited by the host. A failed VM never
+      // returns to the pool and still has the backend lifetime limit.
+      this.#cleanupFailed = true;
+    }
+  }
+
+  async #maintain() {
+    const wanted = this.#wanted();
+    const now = performance.now();
+    const retired = this.#idle.filter(
+      ({ expiresAt }) => !wanted || expiresAt <= now,
+    );
+    for (const entry of retired)
+      this.#idle.splice(this.#idle.indexOf(entry), 1);
+    const reason = this.#closing ? "shutdown" : wanted ? "expired" : "idle";
+    await Promise.all(retired.map(({ vm }) => this.#discard(vm, reason)));
+    while (
+      this.#idle.length < this.#size &&
+      this.#wanted() &&
+      this.#noActiveCalls()
+    ) {
+      let vm: PreparedResearcher;
+      const preparing = new AbortController();
+      this.#preparing = preparing;
+      try {
+        vm = await this.#prepareResearcher(preparing.signal);
+      } catch {
+        // The host records the failure. The next call can prepare cold.
+        return;
+      } finally {
+        this.#preparing = undefined;
+      }
+      if (!this.#wanted()) {
+        await this.#discard(vm, this.#closing ? "shutdown" : "idle");
+        return;
+      }
+      this.#idle.push({
+        vm,
+        expiresAt: performance.now() + RESEARCH_STANDBY_IDLE_MS,
+      });
+    }
+  }
+
+  refresh() {
+    if (this.#closing) return Promise.resolve();
+    if (this.#preparing && !this.#wanted()) this.#preparing.abort();
+    return (this.#maintaining ??= this.#maintain().finally(() => {
+      this.#maintaining = undefined;
+    }));
+  }
+
+  shutdown() {
+    if (this.#closing) return this.#closing;
+    clearInterval(this.#timer);
+    const maintaining = this.#maintaining;
+    this.#closing = Promise.resolve().then(async () => {
+      await maintaining;
+      await this.#maintain();
+      if (this.#cleanupFailed)
+        throw new Error("research-standby-cleanup-failed");
+    });
+    this.#preparing?.abort();
+    return this.#closing;
+  }
 }
 
 type SlotResult = "ready" | "interrupted" | "caller-time";
@@ -88,7 +214,25 @@ export class ResearchService {
 
   constructor(options: ResearchServiceOptions) {
     this.#options = options;
-    this.#provider = { run: options.host.runResearcher.bind(options.host) };
+    const { host, pool, standbyWanted } = options;
+    this.#provider =
+      host.prepareResearcher && pool.standby && standbyWanted
+        ? new StandbyResearchProvider(
+            host.runResearcher.bind(host),
+            host.prepareResearcher.bind(host),
+            pool.standby,
+            standbyWanted,
+            () => this.#running === 0,
+          )
+        : { run: host.runResearcher.bind(host) };
+  }
+
+  async refreshStandby() {
+    await this.#provider.refresh?.();
+  }
+
+  async shutdown() {
+    await this.#provider.shutdown?.();
   }
 
   #waitForSlot(
@@ -130,6 +274,7 @@ export class ResearchService {
   #releaseSlot() {
     this.#running--;
     this.#waiting.values().next().value?.();
+    if (this.#running === 0) void this.refreshStandby();
   }
 
   async research(
@@ -324,6 +469,7 @@ export class ResearchService {
           run = await this.#provider.run(
             {
               question,
+              researchCallId: id,
               callerExecutionId: caller.executionId,
               screenSecrets: values,
               onQuestionRefused: () => {
@@ -404,7 +550,6 @@ ${data}
           };
         }
       } finally {
-        if (hasSlot) this.#releaseSlot();
         if (!closed) {
           try {
             await store.failResearch(
@@ -419,6 +564,7 @@ ${data}
             // Preserve the original error if the writer is unavailable.
           }
         }
+        if (hasSlot) this.#releaseSlot();
       }
     } finally {
       for (const value of values) value.fill(0);

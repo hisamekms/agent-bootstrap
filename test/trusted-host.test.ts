@@ -1480,8 +1480,13 @@ function observedFixture(
       return auditAvailable && db.isV5Writable;
     },
     append: (event) =>
-      write([event.kind, event.operation].filter(Boolean).join(" "), () =>
-        db.append(event),
+      write(
+        event.detail &&
+          "event" in event.detail &&
+          event.detail.event.startsWith("research.")
+          ? event.detail.event
+          : [event.kind, event.operation].filter(Boolean).join(" "),
+        () => db.append(event),
       ),
     appendExecutionContext: (context) =>
       write("execution_contexts", () => db.appendExecutionContext(context)),
@@ -1605,10 +1610,11 @@ function researchFixture(
   overrides?: Partial<BoundSandboxRuntime>,
   failWrite?: string,
   policy?: Partial<NonNullable<TrustedHostOptions["claude"]>>,
+  prepare?: BoundSandboxRuntime["exec"],
 ) {
   const settings = fixture(t) + ".settings";
   writeFileSync(settings, JSON.stringify(managedClaudeSettings("Researcher")));
-  return observedFixture(t, overrides, failWrite, {
+  const setup = observedFixture(t, overrides, failWrite, {
     claude: {
       auth: "api-key",
       researcher: { model: "fixture", tools: [] },
@@ -1620,6 +1626,24 @@ function researchFixture(
       ...policy,
     },
   });
+  const exec = setup.runtime.exec;
+  setup.runtime.exec = async (handle, command) => {
+    if (command.argv[3] === "claude-researcher-prepare") {
+      setup.calls.push("prepare");
+      assert.equal(command.input, undefined);
+      assert.equal(command.claudeSecretVariable, undefined);
+      if (prepare) return await prepare(handle, command);
+      return {
+        status: "exited",
+        exitCode: 0,
+        stdout: Buffer.from("ignored prepare output"),
+        stderr: Buffer.alloc(0),
+      };
+    }
+    setup.calls.push("dispatch");
+    return await exec(handle, command);
+  };
+  return setup;
 }
 
 test("only Researcher managed settings enable built-in web tools", () => {
@@ -1649,7 +1673,7 @@ test("only Researcher managed settings enable built-in web tools", () => {
   }
 });
 
-test("Researcher runs with only question.json and audited provider egress", async (t) => {
+test("Researcher runs with only stdin question JSON and audited provider egress", async (t) => {
   const reply = JSON.stringify({
     report: "Fixture report",
     sources: [{ url: "https://example.com", title: "Fixture" }],
@@ -1659,15 +1683,8 @@ test("Researcher runs with only question.json and audited provider egress", asyn
     {
       netRuleDigest(spec) {
         assert.equal(spec.researcher, true);
-        assert.equal(spec.maxLifetimeMs, researchInput.maxLifetimeMs);
-        assert.deepEqual(spec.readOnlyFiles, [
-          {
-            path: "question.json",
-            bytes: Buffer.from(
-              JSON.stringify({ question: researchInput.question }),
-            ),
-          },
-        ]);
+        assert.equal(spec.maxLifetimeMs, 1_200_000);
+        assert.equal(spec.readOnlyFiles, undefined);
         for (const key of [
           "repository",
           "files",
@@ -1681,6 +1698,10 @@ test("Researcher runs with only question.json and audited provider egress", asyn
       },
       async exec(_handle, command) {
         assert.equal(command.timeoutMs, researchInput.timeoutMs);
+        assert.deepEqual(
+          command.input,
+          Buffer.from(JSON.stringify({ question: researchInput.question })),
+        );
         assert.match(command.argv[2]!, /--tools 'WebSearch,WebFetch'/);
         assert.match(command.argv[2]!, /--strict-mcp-config/);
         assert.ok(!command.argv.join(" ").includes(researchInput.question));
@@ -1750,12 +1771,216 @@ test("Researcher runs with only question.json and audited provider egress", asyn
   assert.equal(disclosure?.result, "allow");
 });
 
+test("Researcher standby creation and dispatch are fail closed", async (t) => {
+  const failedCreate = researchFixture(
+    t,
+    undefined,
+    "research.standby.created",
+  );
+  await assert.rejects(failedCreate.host.prepareResearcher(), HostAuditError);
+  assert.ok(failedCreate.calls.includes("research.standby.created"));
+  assert.ok(!failedCreate.calls.includes("create"));
+  assert.ok(!failedCreate.calls.includes("prepare"));
+
+  const fixture = researchFixture(t, undefined, "research.dispatched");
+  const standby = await fixture.host.prepareResearcher();
+  assert.ok(
+    fixture.calls.indexOf("research.standby.created") <
+      fixture.calls.indexOf("create"),
+  );
+  assert.deepEqual(
+    fixture.db.researchStandbyOrphans().map((row) => row.sandboxId),
+    [standby.sandboxId],
+  );
+  await assert.rejects(
+    fixture.host.runResearcher(researchInput, randomUUID(), standby),
+    HostAuditError,
+  );
+  assert.ok(
+    fixture.calls.indexOf("prepare") <
+      fixture.calls.indexOf("research.dispatched"),
+  );
+  assert.ok(!fixture.calls.includes("dispatch"));
+  assert.ok(fixture.calls.includes("destroy"));
+});
+
+const successfulResearch = {
+  status: "exited",
+  exitCode: 0,
+  stdout: Buffer.from(
+    JSON.stringify({ result: '{"report":"dispatch only","sources":[]}' }),
+  ),
+  stderr: Buffer.alloc(0),
+} as const;
+
+test("Researcher dispatch audit binds standby, call and caller before run", async (t) => {
+  const fixture = researchFixture(t, {
+    async exec(handle, command) {
+      assert.equal(handle.id, standby.sandboxId);
+      assert.deepEqual(
+        command.input,
+        Buffer.from(JSON.stringify({ question: researchInput.question })),
+      );
+      const orphan = fixture.db.researchStandbyOrphans()[0]!;
+      assert.deepEqual(
+        fixture.db
+          .read(orphan.invocationId)
+          .flatMap(({ detail }) =>
+            detail &&
+            "event" in detail &&
+            detail.event === "research.dispatched"
+              ? [detail]
+              : [],
+          ),
+        [
+          {
+            event: "research.dispatched",
+            sandboxId: standby.sandboxId,
+            researchCallId,
+            researcherExecutionId,
+            callerExecutionId: researchInput.callerExecutionId,
+          },
+        ],
+      );
+      return successfulResearch;
+    },
+  });
+  const standby = await fixture.host.prepareResearcher();
+  const researchCallId = randomUUID();
+  const researcherExecutionId = randomUUID();
+  const result = await fixture.host.runResearcher(
+    { ...researchInput, researchCallId },
+    researcherExecutionId,
+    standby,
+  );
+  assert.equal(
+    result.response?.toString(),
+    '{"report":"dispatch only","sources":[]}',
+  );
+  assert.ok(fixture.calls.includes("destroy"));
+  assert.deepEqual(fixture.db.researchStandbyOrphans(), []);
+});
+
+for (const reason of ["spec-mismatch", "unavailable"] as const) {
+  test(`Researcher discards a ${reason} standby and dispatches cold`, async (t) => {
+    const settings = fixture(t) + ".changed-settings";
+    writeFileSync(settings, "{}");
+    const dispatched: string[] = [];
+    const { host, db, calls } = researchFixture(
+      t,
+      {
+        async researcherAvailable() {
+          return reason !== "unavailable";
+        },
+        async exec(handle) {
+          dispatched.push(handle.id);
+          return successfulResearch;
+        },
+      },
+      undefined,
+      { managedSettings: () => settings },
+    );
+    const standby = await host.prepareResearcher();
+    const { invocationId } = db.researchStandbyOrphans()[0]!;
+    if (reason === "spec-mismatch") writeFileSync(settings, '{"changed":true}');
+    const run = await host.runResearcher(researchInput, randomUUID(), standby);
+    assert.equal(run.outcome, "ok");
+    assert.equal(dispatched.length, 1);
+    assert.notEqual(dispatched[0], standby.sandboxId);
+    assert.ok(calls.indexOf("destroy") < calls.lastIndexOf("create"));
+    assert.ok(
+      db
+        .read(invocationId)
+        .some(
+          ({ detail }) =>
+            detail &&
+            "event" in detail &&
+            detail.event === "research.standby.discarded" &&
+            detail.reason === reason,
+        ),
+    );
+  });
+}
+
+test("Researcher destroys a failed prepare and can prepare cold afterward", async (t) => {
+  let failures = 1;
+  const { host, calls } = researchFixture(
+    t,
+    {
+      async exec() {
+        return successfulResearch;
+      },
+    },
+    undefined,
+    undefined,
+    async () => ({
+      ...successfulResearch,
+      exitCode: failures-- > 0 ? 1 : 0,
+    }),
+  );
+  await assert.rejects(host.prepareResearcher(), /preparation failed/);
+  assert.ok(calls.includes("destroy"));
+  assert.ok(!calls.includes("dispatch"));
+  assert.equal((await host.runResearcher(researchInput)).outcome, "ok");
+  assert.equal(calls.filter((call) => call === "destroy").length, 2);
+});
+
+test("Researcher checks a current secret-file self-test at standby dispatch", async (t) => {
+  const secret = secretRunFixture(t);
+  let checks = 0;
+  const { host, calls } = researchFixture(t, undefined, undefined, {
+    auth: "external",
+    researcher: {
+      model: "fixture",
+      tools: [],
+      secret: {
+        variable: secret.channel.variable,
+        check() {
+          checks++;
+          throw new Error("Self-test revoked");
+        },
+        run: (consume) =>
+          consume({ secretFile: secret.channel, secretTest: "passed" }),
+      },
+    },
+  });
+  const standby = await host.prepareResearcher();
+  assert.equal(checks, 0);
+  await assert.rejects(
+    host.runResearcher(researchInput, randomUUID(), standby),
+    /Self-test revoked/,
+  );
+  assert.equal(checks, 1);
+  assert.ok(!secret.history.includes("armed"));
+  assert.ok(!calls.includes("dispatch"));
+  assert.ok(calls.includes("destroy"));
+});
+
+test("Researcher orphan recovery only removes audited sandbox IDs", async (t) => {
+  const reaped: string[] = [];
+  const { host, db } = researchFixture(t, {
+    async reapResearcher(id) {
+      reaped.push(id);
+    },
+  });
+  const standby = await host.prepareResearcher();
+  const orphans = db.researchStandbyOrphans();
+  assert.deepEqual(
+    orphans.map(({ sandboxId }) => sandboxId),
+    [standby.sandboxId],
+  );
+  await host.reapResearchStandbys(orphans);
+  assert.deepEqual(reaped, [standby.sandboxId]);
+  assert.deepEqual(db.researchStandbyOrphans(), []);
+  await standby.destroy();
+});
+
 test("Researcher reports caller time exhaustion if the adapter cannot launch before the deadline", async (t) => {
   const deadline = performance.now() + 20_000;
   const { host, calls } = researchFixture(t, {
     async createBound(spec) {
       assert.equal(spec.researcherDeadline, deadline);
-      assert.equal(spec.maxLifetimeMs, researchInput.maxLifetimeMs);
+      assert.equal(spec.maxLifetimeMs, 1_200_000);
       throw new SandboxRuntimeError("lifetime-expired");
     },
   });
@@ -1770,7 +1995,7 @@ test("Researcher reports caller time exhaustion if the adapter cannot launch bef
 
 test("Researcher bounds questions by their UTF-8 byte length", async (t) => {
   const { host, calls, db } = researchFixture(t);
-  const question = "界".repeat(2730) + "ab";
+  const question = "界".repeat(2725) + "ab";
   for (const invalid of [question + "c", "", "\ud800"])
     await assert.rejects(
       host.runResearcher({ ...researchInput, question: invalid }),
@@ -1783,7 +2008,7 @@ test("Researcher bounds questions by their UTF-8 byte length", async (t) => {
     .find(({ kind }) => kind === "policy.gray-allowed");
   const detail = disclosure?.detail;
   assert.ok(detail && "questionBytes" in detail);
-  assert.equal(detail.questionBytes, 8192);
+  assert.equal(detail.questionBytes, 8177);
   assert.ok(calls.includes("create"));
 });
 
@@ -1871,6 +2096,7 @@ test("external Researcher uses audited secret delivery with its configured varia
         tools: [],
         secret: {
           variable: secret.channel.variable,
+          check() {},
           run: (consume) =>
             consume({ secretFile: secret.channel, secretTest: "passed" }),
         },
@@ -1897,7 +2123,12 @@ test("external Researcher uses audited secret delivery with its configured varia
     events.flatMap(({ detail }) =>
       detail && "event" in detail ? [detail.event] : [],
     ),
-    ["secret.served", "secret.delivery"],
+    [
+      "research.standby.created",
+      "research.dispatched",
+      "secret.served",
+      "secret.delivery",
+    ],
   );
   assert.ok(!JSON.stringify(events).includes(secret.value.toString()));
 });
@@ -1912,6 +2143,7 @@ for (const failWrite of [undefined, "invocation.finished"] as const) {
         tools: [],
         secret: {
           variable: secret.channel.variable,
+          check() {},
           run: (consume) =>
             consume({ secretFile: secret.channel, secretTest: "passed" }),
         },
@@ -1953,6 +2185,7 @@ test("external Researcher refuses configured extra egress with a secret file", a
       tools: [],
       secret: {
         variable: secret.channel.variable,
+        check() {},
         run: (consume) =>
           consume({ secretFile: secret.channel, secretTest: "passed" }),
       },
@@ -2124,7 +2357,15 @@ test("Researcher withholds malformed reports and credential matches", async (t) 
     const exec = events.filter(({ operation }) => operation === "sandbox.exec");
     assert.deepEqual(
       exec.map(({ kind }) => kind),
-      ["operation.requested", "operation.allowed", "operation.denied"],
+      [
+        "operation.requested",
+        "operation.allowed",
+        "operation.finished",
+        "operation.requested",
+        "operation.requested",
+        "operation.allowed",
+        "operation.denied",
+      ],
     );
     assert.deepEqual(exec.at(-1)?.detail, {
       category: "research-report-blocked",
@@ -2168,13 +2409,16 @@ test("Researcher fails closed if the report denial cannot be written", async (t)
   );
   await assert.rejects(host.runResearcher(researchInput), HostAuditError);
   assert.ok(calls.includes("operation.denied sandbox.exec"));
-  assert.ok(!calls.includes("operation.finished sandbox.exec"));
+  assert.equal(
+    calls.filter((call) => call === "operation.finished sandbox.exec").length,
+    1,
+  );
   assert.ok(calls.includes("destroy"));
 });
 
 test("Researcher returns a failure class without guest failure text", async (t) => {
   const credential = "fixture-opaque-credential";
-  const { host } = researchFixture(t, {
+  const { host, calls } = researchFixture(t, {
     async exec() {
       return {
         status: "exited",
@@ -2189,6 +2433,7 @@ test("Researcher returns a failure class without guest failure text", async (t) 
     screenSecrets: [Buffer.from(credential)],
   });
   assert.equal(run.outcome, "failed");
+  assert.ok(calls.includes("destroy"));
   assert.deepEqual(run.failure, { class: "exit-nonzero" });
   assert.ok(!JSON.stringify(run).includes(credential));
 });

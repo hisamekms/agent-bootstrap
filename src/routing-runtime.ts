@@ -197,11 +197,20 @@ export class RoutingSandboxRuntime implements SandboxRuntime {
     return this.#owner(handle).lifetimeDeadline?.(handle);
   }
 
+  async researcherAvailable(handle: SandboxHandle): Promise<boolean> {
+    return (await this.#owner(handle).researcherAvailable?.(handle)) ?? true;
+  }
+
   finalResourceSample(handle: SandboxHandle): ResourceSample | null {
     return this.#owner(handle).finalResourceSample?.(handle) ?? null;
   }
 
   async destroy(handle: SandboxHandle): Promise<void> {
     return this.#owner(handle).destroy(handle);
+  }
+
+  async reapResearcher(sandboxId: string): Promise<void> {
+    const runtimes = new Set(this.#routes.map(({ runtime }) => runtime));
+    for (const runtime of runtimes) await runtime.reapResearcher?.(sandboxId);
   }
 }

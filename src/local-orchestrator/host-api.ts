@@ -266,7 +266,7 @@ const tools = {
           type: "string",
           minLength: 1,
           maxLength: RESEARCH_QUESTION_MAX_BYTES,
-          description: "Question, at most 8192 UTF-8 bytes.",
+          description: "Question. The UTF-8 JSON payload must fit in 8 KiB.",
         },
       },
       ["question"],
