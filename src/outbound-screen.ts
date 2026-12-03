@@ -31,7 +31,7 @@ const distinctiveTokenPatterns = [
 
 const tokenPatterns = [
   ...distinctiveTokenPatterns,
-  ["aws-key", /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/],
+  ["aws-key", /(?<![A-Z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Z0-9])/],
   ["openai-key", /sk-proj-[a-z0-9_-]{20,}/i],
   ["stripe-key", /(?:sk|rk)_live_[a-z0-9]{16,}/i],
   [
@@ -43,6 +43,8 @@ const tokenPatterns = [
 
 const compactTokenPatterns = [
   ...distinctiveTokenPatterns,
+  ["openai-key", /sk-proj-[a-z0-9_-]{20,}/i],
+  ["stripe-key", /(?:sk|rk)_live_[a-z0-9]{16,}/i],
   [
     "private-key",
     /-----BEGIN(?:[A-Z0-9]+)?PRIVATEKEY-----(?:(?:MII|b3BlbnNzaC1rZXktdjE)[A-Za-z0-9+/]{13,}|[A-Za-z0-9+/]{16,}={0,2}-----END(?:[A-Z0-9]+)?PRIVATEKEY-----)/,
@@ -285,6 +287,12 @@ function* decodedViews(
   }
 }
 
+class DecodeBudgetError extends Error {
+  constructor() {
+    super("Outbound decoding budget exceeded");
+  }
+}
+
 function* candidateViews(
   raw: string,
   checkBudget: () => void,
@@ -302,7 +310,7 @@ function* candidateViews(
       : (view.compact ? "compact:" : "text:") + view.text;
     if (seen.has(key)) return false;
     remaining -= view.bytes.length;
-    if (remaining < 0) throw new Error("Outbound decoding budget exceeded");
+    if (remaining < 0) throw new DecodeBudgetError();
     seen.add(key);
     return true;
   }
@@ -609,8 +617,12 @@ export function createOutboundScreen({
           suspiciousRule = "high-entropy";
       }
       checkBudget();
-    } catch {
-      return screenError();
+    } catch (error) {
+      // A large high-entropy paste exhausts the decode budget; name it so the
+      // refusal can be told apart from a real screening error.
+      return error instanceof DecodeBudgetError
+        ? { kind: "secret", rule: "decode-budget" }
+        : screenError();
     }
 
     // A configured scanner runs operator regexes in its own bounded worker.

@@ -57,10 +57,10 @@ test("outbound screen checks distinctive tokens embedded in other text", async (
     kind: "secret",
     rule: "github-token",
   });
-  assert.notEqual(
-    (await screen("prefixAKIAA1B2C3D4E5F6G7H8suffix")).kind,
-    "secret",
-  );
+  assert.deepEqual(await screen("prefixAKIAA1B2C3D4E5F6G7H8suffix"), {
+    kind: "secret",
+    rule: "aws-key",
+  });
   assert.deepEqual(
     await screen("How do I select task-configurelocalrouting for the build?"),
     {
@@ -418,7 +418,7 @@ test("outbound screen bounds decoding time on adversarial 64 KiB inputs", async 
     if (budgetExceeded)
       assert.deepEqual(
         verdict,
-        { kind: "secret", rule: "screen-error" },
+        { kind: "secret", rule: "decode-budget" },
         label,
       );
     else assert.notEqual(verdict.kind, "secret", label);
@@ -510,4 +510,30 @@ test("outbound screen fails closed when a scanner does not settle", async () => 
     kind: "secret",
     rule: "screen-error",
   });
+});
+
+test("outbound screen catches AWS keys glued to other characters", async () => {
+  const key = "AKIAIOSFODNN7EXAMPLE";
+  for (const question of [`key${key}`, `${key}xyz`, `AWS_KEY_${key}`]) {
+    assert.deepEqual(await screen(question), {
+      kind: "secret",
+      rule: "aws-key",
+    });
+  }
+  assert.notEqual(
+    (await screen("ASIAPACIFICECONOMICCOOPERATION report")).kind,
+    "secret",
+  );
+});
+
+test("outbound screen catches split Stripe and OpenAI project tokens", async () => {
+  const stripe = "sk_live_" + "a1B2c3D4e5F6g7H8i9J0";
+  const openai = "sk-proj-" + "Ab12Cd34Ef56Gh78Ij90Kl";
+  for (const [token, rule] of [
+    [stripe, "stripe-key"],
+    [openai, "openai-key"],
+  ] as const) {
+    const split = `${token.slice(0, 12)}\n${token.slice(12)}`;
+    assert.deepEqual(await screen(`see ${split}`), { kind: "secret", rule });
+  }
 });
