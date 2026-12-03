@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { once } from "node:events";
 import { createConnection } from "node:net";
+import { setImmediate, setTimeout } from "node:timers/promises";
 import {
   createResearchHttpServer,
   openResearchEndpoint,
@@ -16,11 +17,13 @@ import {
 } from "../src/local-orchestrator/research.ts";
 import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
 import { OrchestratorStoreError } from "../src/local-orchestrator/store.ts";
+import { tryStartVmJob } from "../src/local-orchestrator/vm-job.ts";
 import {
   HostAuditError,
   ResearcherAuthUnavailableError,
 } from "../src/trusted-host.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
+import { configEnv } from "./config-fixture.ts";
 
 const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
   Database: new (filename: string) => {
@@ -34,6 +37,7 @@ const report = {
   report: "The release notes are published online.\u202e",
   sources: [{ title: "Release notes", url: "https://example.com/releases" }],
 };
+const defaultPool = { concurrency: 1, queue: 4 };
 
 test("actor research screens a granted secret and refuses calls after execution finishes", async () => {
   using state = orchestratorFixture("lo-research-finished-");
@@ -47,6 +51,7 @@ test("actor research screens a granted secret and refuses calls after execution 
   let launches = 0;
   const research = new ResearchService({
     store,
+    pool: defaultPool,
     host: {
       async runResearcher() {
         launches++;
@@ -88,6 +93,7 @@ function fixture(options?: Partial<Omit<ResearchServiceOptions, "store">>) {
   const launches: string[] = [];
   const research = new ResearchService({
     store,
+    pool: defaultPool,
     host: {
       async runResearcher(input, id) {
         assert.ok(id);
@@ -120,6 +126,238 @@ function fixture(options?: Partial<Omit<ResearchServiceOptions, "store">>) {
       }),
   };
 }
+
+function poolFixture(concurrency: number, queue: number) {
+  const state = orchestratorFixture("lo-research-pool-");
+  const { store } = state;
+  const launches: string[] = [];
+  const running = new Map<string, () => void>();
+  const service = new ResearchService({
+    store,
+    pool: { concurrency, queue },
+    host: {
+      async runResearcher(input, id) {
+        assert.ok(id);
+        const [call] = store.researchCallsForExecution(input.callerExecutionId);
+        assert.equal(call?.status, "running");
+        const audit = store.listEvents({ subjectId: call!.id, limit: 10 });
+        assert.partialDeepStrictEqual(
+          audit.find(({ kind }) => kind === "research.started")?.data,
+          { researcherExecutionId: id },
+        );
+        launches.push(input.question);
+        const finish = Promise.withResolvers<void>();
+        running.set(input.question, () => finish.resolve());
+        assert.ok(running.size <= concurrency);
+        await finish.promise;
+        running.delete(input.question);
+        return {
+          id,
+          outcome: "ok",
+          response: Buffer.from(JSON.stringify(report)),
+        };
+      },
+    },
+  });
+  return {
+    ...state,
+    launches,
+    finish(value: string) {
+      const done = running.get(value);
+      assert.ok(done, `Expected ${value} to be running`);
+      done();
+    },
+    call(
+      value: string,
+      options: {
+        callerDeadline?: number;
+        signal?: AbortSignal;
+        concierge?: boolean;
+      } = {},
+    ) {
+      const actor = options.concierge ? "Concierge" : "Reviewer";
+      const { id } =
+        actor === "Concierge"
+          ? store.startSession(actor, "fixture")
+          : store.createExecution({
+              actor,
+              mode: "approval",
+              requestedBy: { kind: "host" },
+            });
+      if (actor !== "Concierge") store.startExecution(id);
+      const result = service.research(
+        {
+          caller: { actor, executionId: id },
+          question: value,
+          ...(options.callerDeadline !== undefined && {
+            callerDeadline: options.callerDeadline,
+          }),
+        },
+        options.signal,
+      );
+      return { result, record: () => store.researchCallsForExecution(id)[0]! };
+    },
+  };
+}
+
+for (const concurrency of [1, 3]) {
+  test(
+    `research launches in FIFO order with concurrency ${concurrency}`,
+    { timeout: 5_000 },
+    async () => {
+      using state = poolFixture(concurrency, 2);
+      const questions = Array.from(
+        { length: concurrency + 2 },
+        (_, index) => `Question ${index}`,
+      );
+      const calls = questions.map((value) => state.call(value));
+      await setImmediate();
+      assert.deepEqual(state.launches, questions.slice(0, concurrency));
+      assert.deepEqual(
+        calls.slice(concurrency).map((call) => call.record().status),
+        ["requested", "requested"],
+      );
+      await setTimeout(5);
+      for (const [index, value] of questions.entries()) {
+        state.finish(value);
+        assert.equal((await calls[index]!.result).status, "succeeded");
+        assert.deepEqual(
+          state.launches,
+          questions.slice(0, concurrency + index + 1),
+        );
+        const event = state.store
+          .listEvents({ subjectId: calls[index]!.record().id, limit: 10 })
+          .find(({ kind }) => kind === "research.started");
+        assert.ok(event);
+        const { queueWaitMs } = event.data as { queueWaitMs: number };
+        if (index < concurrency) assert.equal(queueWaitMs, 0);
+        else assert.ok(queueWaitMs > 0);
+      }
+    },
+  );
+}
+
+test(
+  "research refuses a full queue without storing the question or its digest",
+  { timeout: 5_000 },
+  async () => {
+    using state = poolFixture(1, 1);
+    const first = state.call("First");
+    const waiting = state.call("Waiting");
+    const refused = state.call("Overflow");
+    assert.partialDeepStrictEqual(await refused.result, {
+      status: "refused",
+      code: "research-limit",
+    });
+    assert.partialDeepStrictEqual(refused.record(), {
+      status: "refused",
+      question: null,
+      questionSha256: null,
+    });
+    assert.deepEqual(state.launches, ["First"]);
+    state.finish("First");
+    await first.result;
+    state.finish("Waiting");
+    await waiting.result;
+  },
+);
+
+test(
+  "a queued research expires without launching and records its wait",
+  { timeout: 5_000 },
+  async () => {
+    using state = poolFixture(1, 1);
+    const first = state.call("First");
+    await setImmediate();
+    const expired = state.call("Expired", {
+      callerDeadline: performance.now() + 45_100,
+    });
+    await setImmediate();
+    assert.equal(expired.record().status, "requested");
+    assert.partialDeepStrictEqual(await expired.result, {
+      status: "refused",
+      code: "research-caller-time",
+    });
+    // It never left the queue, so the store keeps none of the question and
+    // records the real reason as the failure detail.
+    assert.partialDeepStrictEqual(expired.record(), {
+      status: "failed",
+      failureCode: "interrupted",
+      question: null,
+      questionSha256: null,
+      researcherExecutionId: null,
+    });
+    const event = state.store
+      .listEvents({ subjectId: expired.record().id, limit: 10 })
+      .find(({ kind }) => kind === "research.failed");
+    assert.ok(event);
+    assert.ok((event.data as { queueWaitMs: number }).queueWaitMs > 0);
+    assert.equal(
+      (event.data as { detail?: string }).detail,
+      "research-caller-time",
+    );
+    assert.deepEqual(state.launches, ["First"]);
+    state.finish("First");
+    await first.result;
+  },
+);
+
+test(
+  "aborting queued research scrubs its question and frees the waiting place",
+  { timeout: 5_000 },
+  async () => {
+    using state = poolFixture(1, 1);
+    const first = state.call("First");
+    const controller = new AbortController();
+    const cancelled = state.call("Cancelled", { signal: controller.signal });
+    await setImmediate();
+    assert.equal(cancelled.record().status, "requested");
+    controller.abort();
+    assert.partialDeepStrictEqual(await cancelled.result, {
+      status: "failed",
+      code: "cancelled",
+    });
+    assert.partialDeepStrictEqual(cancelled.record(), {
+      status: "failed",
+      failureCode: "interrupted",
+      question: null,
+      questionSha256: null,
+    });
+    const next = state.call("Next");
+    await setImmediate();
+    assert.equal(next.record().status, "requested");
+    state.finish("First");
+    await first.result;
+    assert.deepEqual(state.launches, ["First", "Next"]);
+    state.finish("Next");
+    await next.result;
+  },
+);
+
+test(
+  "Concierge research launches under the pool while the global VM job is held",
+  { timeout: 5_000 },
+  async () => {
+    using state = poolFixture(1, 0);
+    const env = configEnv(state.root);
+    const release = tryStartVmJob(env);
+    assert.ok(release);
+    try {
+      const concierge = state.call("Concierge", { concierge: true });
+      const actor = state.call("Actor");
+      assert.partialDeepStrictEqual(await actor.result, {
+        status: "refused",
+        code: "research-limit",
+      });
+      assert.deepEqual(state.launches, ["Concierge"]);
+      assert.equal(tryStartVmJob(env), undefined);
+      state.finish("Concierge");
+      assert.equal((await concierge.result).status, "succeeded");
+    } finally {
+      release();
+    }
+  },
+);
 
 test("the research HTTP server bounds incoming headers, requests and connections", () => {
   const server = createResearchHttpServer(() => {});
@@ -205,6 +443,28 @@ test("research refuses a caller near expiry and caps both durations for a caller
   );
   const deadline = performance.now() + 60_000;
   assert.equal((await state.research(question, deadline)).status, "succeeded");
+});
+
+test("research rechecks the caller budget after writing the launch audit", async (t) => {
+  using state = fixture();
+  const start = state.store.startResearch.bind(state.store);
+  const now = performance.now.bind(performance);
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => now() + elapsed);
+  t.mock.method(
+    state.store,
+    "startResearch",
+    (...args: Parameters<typeof start>) => {
+      const started = start(...args);
+      elapsed = 20_000;
+      return started;
+    },
+  );
+  assert.partialDeepStrictEqual(
+    await state.research(question, performance.now() + 60_000),
+    { status: "refused", code: "research-caller-time" },
+  );
+  assert.deepEqual(state.launches, []);
 });
 
 test("research stores the report and returns a fresh nonce frame around untrusted data", async () => {
@@ -452,7 +712,7 @@ test("research records suspicious wording before starting and forwards only host
 for (const predicate of [
   "json_extract(NEW.data, '$.category') = 'research-disclosure'",
   "json_extract(NEW.data, '$.category') = 'research-suspicious'",
-  "NEW.kind = 'research.started'",
+  "NEW.kind = 'research.started' AND json_type(NEW.data, '$.queueWaitMs') = 'integer'",
 ]) {
   test(`research fails closed before launch when audit rejects ${predicate}`, async () => {
     using state = fixture();

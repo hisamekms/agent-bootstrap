@@ -2662,9 +2662,7 @@ test("secret-file research screens the granted value and adds only its host serv
   let launches = 0;
   const research = new ResearchService({
     store,
-    tryVmJobSlot() {
-      throw new Error("Caller already owns the VM-job slot");
-    },
+    pool: { concurrency: 1, queue: 4 },
     host: {
       async runResearcher(input, runId) {
         launches++;

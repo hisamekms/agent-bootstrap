@@ -87,6 +87,69 @@ test("local Verification accepts the Debian Bun profile", () => {
   );
 });
 
+test("research settings merge private layers and resolve defaults from effective concurrency", () => {
+  const empty = { version: 1 } as const;
+  assert.deepEqual(mergeConfig(empty, undefined, empty).config.research, {
+    concurrency: 1,
+    standby: 1,
+    queue: 4,
+  });
+  const user = parseConfig(
+    { version: 1, research: { concurrency: 1000, standby: 2 } },
+    "user",
+  );
+  const local = parseConfig(
+    { version: 1, research: { concurrency: 3 } },
+    "local",
+  );
+  const { config, sources } = mergeConfig(user, undefined, local);
+  assert.deepEqual(config.research, { concurrency: 3, standby: 2, queue: 12 });
+  assert.equal(sources["research.concurrency"], "local");
+  assert.equal(sources["research.standby"], "user");
+  assert.deepEqual(
+    mergeConfig(user, undefined, {
+      ...local,
+      research: { standby: 0, queue: 0 },
+    }).config.research,
+    { concurrency: 1000, standby: 0, queue: 0 },
+  );
+  assert.throws(
+    () =>
+      mergeConfig(user, undefined, { ...local, research: { concurrency: 1 } }),
+    /research.standby.*research.concurrency/,
+  );
+});
+
+test("research settings reject invalid bounds and project declarations", (t) => {
+  for (const [research, pattern] of [
+    [{ concurrency: 0 }, /research.concurrency/],
+    [{ concurrency: 1.5 }, /research.concurrency/],
+    [{ concurrency: Infinity }, /research.concurrency/],
+    [{ standby: -1 }, /research.standby/],
+    [{ standby: 0.5 }, /research.standby/],
+    [{ concurrency: 1, standby: 2 }, /research.standby/],
+    [{ queue: -1 }, /research.queue/],
+    [{ queue: "2" }, /research.queue/],
+    [{ unknown: 1 }, /research.*unknown/],
+  ] as const) {
+    assert.throws(() => parseConfig({ version: 1, research }, "user"), pattern);
+  }
+  const { repo, env } = fixture(t);
+  const declared = { version: 1, research: { concurrency: 3 } } as const;
+  commitDeclaration(repo, JSON.stringify(declared));
+  const project = addProject(repo, undefined, env);
+  const privateOnly = (error: unknown) =>
+    error instanceof ConfigError &&
+    /research.*Allowed only in user configuration or private local.json/.test(
+      error.message,
+    ) &&
+    error.next.includes("agent-bootstrap config edit");
+  assert.throws(() => readDeclaration(project), privateOnly);
+  assert.throws(() => parseConfig(declared, "approved"), privateOnly);
+  const empty = { version: 1 } as const;
+  assert.throws(() => mergeConfig(empty, declared, empty), privateOnly);
+});
+
 test("the Concierge tree cap is a private setting and the target can override it with zero", (t) => {
   const { repo, env } = fixture(t);
   const project = addProject(repo, undefined, env);

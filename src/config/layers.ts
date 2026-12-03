@@ -123,6 +123,12 @@ export interface SecretEnvGrant {
 }
 export const DEFAULT_CONCIERGE_LIFETIME_MINUTES = 480;
 
+export interface ResearchSettings {
+  concurrency: number;
+  standby: number;
+  queue: number;
+}
+
 export interface Config {
   version: 1;
   actors?: { Executor?: Harness };
@@ -133,6 +139,7 @@ export interface Config {
   review?: { humanPaths: readonly string[] };
   commits?: CommitConvention;
   concierge?: { lifetimeMinutes?: number; baseTreesMaxBytes?: number };
+  research?: Partial<ResearchSettings>;
   hostChecks?: readonly HostCheckDeclaration[];
   claude?: Record<string, unknown>;
   profiles?: Profiles;
@@ -637,6 +644,51 @@ function validateProfileResources(value: unknown, next: ConfigFix) {
 const privateExecutionSetting =
   "Allowed only in user configuration or private local.json.";
 
+function rejectSharedResearch(next: ConfigFix): never {
+  return invalid("research", privateExecutionSetting, {
+    ...next,
+    next: `Remove research from .agent-bootstrap/project.json on main. ${next.next} Use agent-bootstrap config edit (optionally with --project) to set it privately.`,
+  });
+}
+
+function validateResearchStandby(
+  standby: number,
+  concurrency: number,
+  next: ConfigFix,
+) {
+  if (standby > concurrency)
+    invalid(
+      "research.standby",
+      "Must be less than or equal to research.concurrency.",
+      next,
+    );
+}
+
+function parseResearchSettings(value: unknown, next: ConfigFix) {
+  const keys = ["concurrency", "standby", "queue"] as const;
+  const settings = record(value, "research", next, keys);
+  const result: Partial<ResearchSettings> = {};
+  for (const key of keys) {
+    if (!Object.hasOwn(settings, key)) continue;
+    const number = settings[key];
+    const minimum = key === "concurrency" ? 1 : 0;
+    if (
+      typeof number !== "number" ||
+      !Number.isInteger(number) ||
+      number < minimum
+    )
+      invalid(
+        `research.${key}`,
+        `Expected an integer of at least ${minimum}.`,
+        next,
+      );
+    result[key] = number;
+  }
+  if (result.standby !== undefined && result.concurrency !== undefined)
+    validateResearchStandby(result.standby, result.concurrency, next);
+  return result;
+}
+
 function parseConciergeSettings(value: unknown, layer: Layer, next: ConfigFix) {
   const settings = record(value, "concierge", next, [
     "lifetimeMinutes",
@@ -703,12 +755,17 @@ export function parseConfig(
       "publish",
       "profileResources",
       "concierge",
+      "research",
     );
   if (layer === "user")
     keys.push("volumes", "secrets", "microsandbox", "repositories");
   if (layer === "local") keys.push("hostChecks", "review");
   if (layer !== "user") keys.push("commits");
   const raw = record(value, key, next);
+  if (Object.hasOwn(raw, "research")) {
+    if (layer === "approved") rejectSharedResearch(next);
+    parseResearchSettings(raw.research, next);
+  }
   for (const field of ["profileResources", "concierge"])
     if (layer === "approved" && Object.hasOwn(raw, field))
       invalid(field, privateExecutionSetting, next);
@@ -1285,6 +1342,8 @@ export function mergeConfig(
     sources.hostChecks = "local";
   }
   const layers = { user, approved, local };
+  if (approved && Object.hasOwn(approved, "research"))
+    rejectSharedResearch(layerFile("approved", env, directory));
   for (const field of ["profileResources", "concierge"])
     if (approved && Object.hasOwn(approved, field))
       invalid(
@@ -1301,6 +1360,15 @@ export function mergeConfig(
   for (const layer of ["user", "approved", "local"] as const) {
     const current = layers[layer];
     if (!current) continue;
+    if (Object.hasOwn(current, "research")) {
+      const settings = parseResearchSettings(
+        current.research,
+        layerFile(layer, env, directory),
+      );
+      config.research = { ...config.research, ...settings };
+      for (const key of Object.keys(settings))
+        sources[`research.${key}`] = layer;
+    }
     if (Object.hasOwn(current, "concierge")) {
       const settings = parseConciergeSettings(
         current.concierge,
@@ -1519,7 +1587,26 @@ export function mergeConfig(
     }
   }
   validateSecretGrants(config, sources, actorHarnesses, env, directory);
-  return { config, sources, actorHarnesses };
+  const concurrency = config.research?.concurrency ?? 1;
+  const standby = config.research?.standby ?? 1;
+  const queue = config.research?.queue ?? 4 * concurrency;
+  validateResearchStandby(
+    standby,
+    concurrency,
+    // Name the layer that supplied the out-of-range standby value, or the
+    // concurrency it is compared with when standby is the default.
+    layerFile(
+      ((sources["research.standby"] ?? sources["research.concurrency"]) as
+        Layer | undefined) ?? "user",
+      env,
+      directory,
+    ),
+  );
+  return {
+    config: { ...config, research: { concurrency, standby, queue } },
+    sources,
+    actorHarnesses,
+  };
 }
 
 function validateSecretGrants(
