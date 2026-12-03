@@ -145,6 +145,12 @@ function isOnHostNetwork(
   const destination = addressWords(ip);
   for (const entries of Object.values(snapshot)) {
     for (const entry of entries ?? []) {
+      // A malformed entry cannot prove the destination is off-link.
+      if (
+        typeof entry?.address !== "string" ||
+        typeof entry.netmask !== "string"
+      )
+        return true;
       const address = entry.address.split("%", 1)[0]!;
       const { netmask } = entry;
       if (isIP(address) !== family || isIP(netmask) !== family) continue;

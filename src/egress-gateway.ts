@@ -191,7 +191,6 @@ export class EgressGateway {
   readonly #password = Buffer.from(randomBytes(32).toString("hex"));
   readonly #pinScope = randomUUID();
   readonly #publicDnsNames = new Set<string>();
-  readonly #pendingPublicDnsNames = new Map<string, number>();
   readonly #source = new SequenceSource("egress-gateway");
   readonly #options: EgressGatewayOptions;
   readonly #identity: Pick<NetworkInput, "invocationId" | "sandboxId">;
@@ -990,8 +989,6 @@ export class EgressGateway {
     )
       return false;
     this.#publicDnsNames.add(hostname);
-    const pending = this.#pendingPublicDnsNames.get(hostname) ?? 0;
-    this.#pendingPublicDnsNames.set(hostname, pending + 1);
     return true;
   }
 
@@ -1119,12 +1116,6 @@ export class EgressGateway {
           );
       }
     } finally {
-      if (reservedPublicName) {
-        const hostname = dnsDecision.hostname;
-        const pending = this.#pendingPublicDnsNames.get(hostname)!;
-        if (pending === 1) this.#pendingPublicDnsNames.delete(hostname);
-        else this.#pendingPublicDnsNames.set(hostname, pending - 1);
-      }
       this.#dnsQueries--;
     }
   }

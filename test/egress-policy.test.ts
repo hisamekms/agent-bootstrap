@@ -267,6 +267,20 @@ describe("egress policy", () => {
     );
   });
 
+  test("public HTTPS denies when an interface entry is malformed", () => {
+    const policy = new EgressPolicy(
+      { allow: [], publicHttps: true },
+      undefined,
+      () => ({ en0: [{ netmask: "255.255.255.0" }] }) as never,
+    );
+    policy.dnsPins.pin(sandbox, "api.example.com", "93.184.215.14", 60);
+    assert.equal(
+      policy.decideConnect({ ip: "93.184.215.14", port: 443, sandbox })
+        .decision,
+      "deny",
+    );
+  });
+
   test("public HTTPS refreshes host IPv4 and IPv6 interface prefixes on connect", () => {
     const onLink = ["93.184.215.14", "93.184.215.62", "2606:4700:abcd:1fff::1"];
     const offLink = ["93.184.215.64", "2606:4700:abcd:2000::1"];
