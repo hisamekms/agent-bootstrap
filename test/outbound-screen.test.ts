@@ -261,6 +261,10 @@ test("outbound screen catches reviewer probes for encoded GitHub tokens", async 
 });
 
 test("outbound screen detects distinctive token families after compaction", async () => {
+  assert.deepEqual(await screen("Check ASIA AABB CCDD EEFF GGHH please"), {
+    kind: "secret",
+    rule: "aws-key",
+  });
   const body = "MIIEvgIBADANBgkqhkiG9w0BAQE=";
   for (const [rule, token] of [
     ["github-token", "github_pat_" + "a1_".repeat(27)],
@@ -341,6 +345,8 @@ test("outbound screen allows realistic questions and common URLs", async () => {
   for (const question of [
     "What does asiainfrastructureinvestmentbank.org say about loans?",
     "Find the AsiaPacificEconomicCooperation 2024 report",
+    "What does the ASIA PACIFIC ECONOMICS REPORT cover?",
+    "ASIA PACIFIC ECONOMICS",
     "Explain typescript-eslint/no-unnecessary-type-assertion rule",
     "kubernetes-ingress-controller-configuration-examples",
     "How to send Authorization: Bearer accesstoken header in fetch?",
@@ -370,6 +376,7 @@ test("outbound screen allows ordinary sk- terms and flags weak shapes", async ()
   for (const input of [
     "Look up sk-learn-compatible-estimator-api docs",
     "Explain sk-learn-compatible-estimator-api-v2",
+    "Where is the sk-learn-v2-compatible-estimator-api documentation?",
     "Document sk-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   ]) {
     assert.deepEqual(await screen(input), {

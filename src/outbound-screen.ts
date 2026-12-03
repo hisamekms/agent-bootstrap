@@ -24,7 +24,6 @@ const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 const distinctiveTokenPatterns = [
   ["github-token", /(?:gh[pousr]_[a-z0-9]{30,}|github_pat_[a-z0-9_]{22,})/i],
-  ["aws-key", /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/],
   ["anthropic-key", /sk-ant-[a-z0-9_-]{24,}/i],
   ["slack-token", /xox[abprs]-[a-z0-9-]{10,}/i],
   ["google-key", /aiza[a-z0-9_-]{35}/i],
@@ -32,6 +31,7 @@ const distinctiveTokenPatterns = [
 
 const tokenPatterns = [
   ...distinctiveTokenPatterns,
+  ["aws-key", /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/],
   ["openai-key", /sk-proj-[a-z0-9_-]{20,}/i],
   ["stripe-key", /(?:sk|rk)_live_[a-z0-9]{16,}/i],
   [
@@ -50,8 +50,25 @@ const compactTokenPatterns = [
 ] as const;
 const bearer = /\bbearer\s+([a-z0-9._~+/-]+)=*/gi;
 const bareOpenAIKey = /(?<![a-z0-9])sk-([a-z0-9_-]+)/gi;
+const awsWhitespace = /[\s\p{White_Space}]+/u;
 const spacedAwsKey =
-  /\bA[\s\p{White_Space}]*(?:K[\s\p{White_Space}]*I|S[\s\p{White_Space}]*I)[\s\p{White_Space}]*A(?:[\s\p{White_Space}]*[A-Z0-9]){16}\b/u;
+  /\b(A[\s\p{White_Space}]*(?:K[\s\p{White_Space}]*I|S[\s\p{White_Space}]*I)[\s\p{White_Space}]*A)((?:[\s\p{White_Space}]*[A-Z0-9]){16})\b/gu;
+
+function hasSpacedAwsKey(text: string): boolean {
+  // Preserve source boundaries and avoid joining an upper-case phrase such
+  // as ASIA PACIFIC ECONOMICS into a key.
+  for (const [, prefix, body] of text.matchAll(spacedAwsKey)) {
+    if (awsWhitespace.test(prefix!) || /\d/.test(body!)) return true;
+    const chunks = body!.trim().split(awsWhitespace);
+    if (
+      chunks.length === 1 ||
+      chunks.some((chunk) => chunk.length === 1) ||
+      chunks.every((chunk) => chunk.length === 4)
+    )
+      return true;
+  }
+  return false;
+}
 
 // WHATWG named character references, from Python's standard-library HTML5 table.
 // Secrets are ASCII, so numeric references plus the common named ones suffice.
@@ -168,11 +185,9 @@ function decodeEscapedBytes(bytes: Buffer, marker: number): Buffer | undefined {
 
 function dictionaryLike(body: string): boolean {
   const segments = body.split("-");
-  if (segments.length < 2) return false;
-  // Technical slugs may have digits in a version suffix.
   return (
-    segments.slice(0, -1).every((segment) => /^[a-z]{2,}$/i.test(segment)) &&
-    /^[a-z]+\d*$/i.test(segments.at(-1)!)
+    segments.length >= 2 &&
+    segments.every((segment) => /^(?:[a-z]{2,}\d*|v?\d+)$/i.test(segment))
   );
 }
 
@@ -564,7 +579,7 @@ export function createOutboundScreen({
           if (pattern.test(view.text)) return { kind: "secret", rule };
         }
         if (view.compact) continue;
-        if (spacedAwsKey.test(view.text))
+        if (hasSpacedAwsKey(view.text))
           return { kind: "secret", rule: "aws-key" };
         for (const [, body] of view.text.matchAll(bareOpenAIKey)) {
           checkBudget();
