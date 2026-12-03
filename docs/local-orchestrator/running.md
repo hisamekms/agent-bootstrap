@@ -1465,12 +1465,16 @@ code out of questions. Planner, Executor, and Reviewer use a host service
 scoped to their invocation with Claude Code or Codex. Secret-file runs
 omit the tool and host service by default. To opt in for a grant, set
 `secretEnv.<VAR>.research` to `true` in the private user or local
-configuration. Omit it or set it to `false` to disable the tool. When
-enabled, the host also screens questions against the caller's granted
-secret. The operator bears the risk that transformed or split values may
-pass screening. Changing this setting requires a matching secret self-test.
-The current probe refuses to certify enabled grants until it can check the
-research service mapping.
+configuration and run `agent-bootstrap secrets test <VAR>` for that
+configuration. Omit the setting or set it to `false` to disable the tool.
+Each setting requires a matching pass. With research enabled, the self-test
+checks the real MCP wiring against a local stub, screens the HTTP request,
+and verifies that Bash cannot connect to the endpoint and that the model's
+file tools and Bash cannot read the granted value through the tested paths.
+The host screens research questions for literal and supported encodings of
+known secrets and for token patterns. A model with access to a secret could
+still deliberately disguise or split it to evade screening. The operator
+accepts that residual risk when opting in.
 The host screens and records the question before starting a disposable
 Researcher VM. Queries may be sent to the model provider and third-party
 search or fetch destinations. The host records the report and its sources

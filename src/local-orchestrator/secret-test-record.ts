@@ -173,6 +173,7 @@ export function recordSecretTestPass(
   version: string = CLAUDE_CODE.version,
   baseImage: string = ALPINE_3_23.reference,
   commitMessageRequired = false,
+  research = false,
 ): void {
   writePrivateConfig(
     recordPath(stateDirectory, variable, version, commitMessageRequired),
@@ -181,7 +182,7 @@ export function recordSecretTestPass(
       schema: 2,
       variable,
       version,
-      containment: containment(baseImage, commitMessageRequired, false),
+      containment: containment(baseImage, commitMessageRequired, research),
     },
   );
 }

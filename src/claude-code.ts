@@ -573,8 +573,7 @@ export function claudeCodeCommand(
     throw new Error("Invalid guest kind");
   const secretFile = auth.mode === "secret-file";
   const researcher = task.role === "Researcher";
-  const canResearch =
-    !researcher && task.role !== "Coordinator" && !task.secretFileProbe;
+  const canResearch = !researcher && task.role !== "Coordinator";
   if (research && !canResearch)
     throw new Error("Research is unavailable for this role");
   if (

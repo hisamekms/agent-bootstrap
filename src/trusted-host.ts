@@ -394,7 +394,12 @@ export interface TrustedHostOptions {
 export interface TrustedHostRunOptions {
   readonly hostServices?: readonly HostService[];
   /** Host-owned research capability for scheduled Planner, Worker and Reviewer runs. */
-  readonly research?: Pick<ResearchService, "research">;
+  readonly research?: Pick<ResearchService, "research"> & {
+    /** Screens probe HTTP request data. Undefined indicates an incomplete body. */
+    readonly screenProbeRequest?: (
+      data: Uint8Array | undefined,
+    ) => Promise<boolean>;
+  };
   readonly secretFile?: SecretFileDelivery;
   /** Operator opt-in from the grant that authorized this delivery. */
   readonly secretResearch?: true;
@@ -1430,7 +1435,10 @@ export class TrustedHost {
             researchActor !== "Executor" &&
             researchActor !== "Reviewer") ||
           !researchArgv ||
-          command.secretFileProbe ||
+          Boolean(command.secretFileProbe) !==
+            Boolean(research.screenProbeRequest) ||
+          (command.secretFileProbe &&
+            (!options?.secretFile || options.secretTest !== "running")) ||
           (plan.sandbox.claude && !this.#claude)
         )
           throw new Error("Research is unavailable for this invocation");
@@ -1452,6 +1460,7 @@ export class TrustedHost {
               signal,
               options?.secretFile?.snapshotForResearch,
             ),
+          research.screenProbeRequest,
         );
         command = { ...command, argv: researchArgv };
       }

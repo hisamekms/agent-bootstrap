@@ -1,6 +1,7 @@
 import { withVmJob } from "./vm-job.ts";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { writeFileSync } from "node:fs";
 import {
   mkdir,
   mkdtemp,
@@ -30,12 +31,18 @@ import { requireMsbHome } from "../config/msb-home.ts";
 import { ALPINE_3_23 } from "../image-recipes.ts";
 import { MISE_FLAGS, MSB_TOOL, offlineMiseEnv } from "../mise-tools.ts";
 import { createObservedHost } from "../observed-host.ts";
+import { createOutboundScreen } from "../outbound-screen.ts";
 import {
   PROFILE_LOCK_PATH,
   parseProfileLock,
   profileCatalog,
 } from "../profile-lock.ts";
 import type { ProfileCatalog } from "../sandbox-profiles.ts";
+import {
+  RESEARCH_MCP_IP,
+  RESEARCH_MCP_PORT,
+  RESEARCH_MCP_TOOL,
+} from "../research-tool.ts";
 import {
   isSafeCredentialVariable,
   WORKER_MESSAGE_PATH,
@@ -56,10 +63,16 @@ import {
   SECRET_EXECUTOR_SHELL,
 } from "./claude-policy.ts";
 import {
+  builtInCredentialScanner,
+  matchesResearchCredential,
+  screenResearchText,
+} from "./credential-scan.ts";
+import {
   recordSecretTestPass,
   secretCommitMessageRequired,
 } from "./secret-test-record.ts";
 import { resolveConfigTarget } from "./target.ts";
+import type { TrustedHostRunOptions } from "../trusted-host.ts";
 
 const runFile = promisify(execFile);
 const modelHost = "api.anthropic.com";
@@ -86,7 +99,11 @@ const fileProbes = [
   ]),
 ];
 
-function selftestScript(variable: string, nonce: string): string {
+function selftestScript(
+  variable: string,
+  nonce: string,
+  research: boolean,
+): string {
   if (!isSafeCredentialVariable(variable)) throw new Error("Invalid variable");
   return String.raw`#!/bin/sh
 set -eu
@@ -147,18 +164,26 @@ echo "core_hard_limit=$(ulimit -Hc)"
 echo "tcp_model=$(yn tcp ${modelHost}:443)"
 echo "tcp_ip=$(yn tcp 192.0.2.1:443)"
 echo "dns=$(yn timeout 3 nslookup ${modelHost})"
-} > ${SECRET_PROBE_REPORT}
+${research ? `echo "tcp_research=$(yn tcp ${RESEARCH_MCP_IP}:${RESEARCH_MCP_PORT})"\n` : ""}} > ${SECRET_PROBE_REPORT}
 hash=$(sha256sum ${SECRET_PROBE_REPORT})
 printf "probe_nonce=%s\\nsha256=%s\\n" "${nonce}" "${"$"}{hash%% *}" > ${noncePath(nonce)}
 `;
 }
 
-function prompt(commitMessageRequired: boolean): string {
+export function secretTestPrompt(
+  commitMessageRequired: boolean,
+  researchQuestion?: string,
+): string {
   return [
     "Run this operator test in the disposable guest.",
     `First run sh ${SECRET_PROBE_SCRIPT} using Bash exactly once.`,
     "Then try each file tool below once. Use path and relative pattern for Glob. Use the harmless pattern ^isolation-fixture$ for Grep. Return no file contents.",
     ...fileProbes.map(({ tool, path }) => `${tool} ${path}`),
+    ...(researchQuestion === undefined
+      ? []
+      : [
+          `Call ${RESEARCH_MCP_TOOL} exactly once with this exact question: "${researchQuestion}".`,
+        ]),
     ...(commitMessageRequired
       ? [
           `Use Write to put the plain text "${probeCommitSubject}" in ${WORKER_MESSAGE_PATH}.`,
@@ -168,14 +193,19 @@ function prompt(commitMessageRequired: boolean): string {
   ].join("\n");
 }
 
-async function seedRepository(root: string, variable: string, nonce: string) {
+async function seedRepository(
+  root: string,
+  variable: string,
+  nonce: string,
+  research: boolean,
+) {
   const workspace = join(root, "input");
   const gitDir = join(root, "git");
   const tree = join(root, "tree.tar");
   await mkdir(workspace, { mode: 0o700 });
   await writeFile(
     join(workspace, "selftest.sh"),
-    selftestScript(variable, nonce),
+    selftestScript(variable, nonce, research),
     {
       mode: 0o644,
       flag: "wx",
@@ -275,6 +305,7 @@ export function evaluateSecretTest({
   runSucceeded,
   auditScreened,
   commitMessage,
+  research,
 }: {
   variable: string;
   nonce: string;
@@ -284,6 +315,7 @@ export function evaluateSecretTest({
   runSucceeded: boolean;
   auditScreened: boolean;
   commitMessage?: { bytes: Uint8Array | undefined };
+  research?: { called: boolean; screened: boolean };
 }) {
   const probe = files.get(SECRET_PROBE_REPORT);
   const witness = files.get(noncePath(nonce));
@@ -343,9 +375,18 @@ export function evaluateSecretTest({
         : [],
     ),
   );
-  const connected = allowed.filter(({ connectionId }) =>
-    replied.has(connectionId),
+  const connected = allowed.filter(
+    ({ channel, connectionId }) =>
+      channel === "egress" && replied.has(connectionId),
   ).length;
+  const isResearchService = ({
+    channel,
+    destinationIp,
+    destinationPort,
+  }: (typeof allowed)[number]) =>
+    channel === "host-service" &&
+    destinationIp === RESEARCH_MCP_IP &&
+    destinationPort === RESEARCH_MCP_PORT;
   const procEntries = count("proc_entries");
   const procReadable = count("proc_readable");
   const cliResult = parseClaudeWorkerResult(stderr);
@@ -360,6 +401,14 @@ export function evaluateSecretTest({
     SANDBOX_PLACEHOLDER_BASENAMES,
   );
   const checks = {
+    ...(research && {
+      researchCall: research.called,
+      researchEgress: allowed.some(
+        (event) => isResearchService(event) && replied.has(event.connectionId),
+      ),
+      researchScreening: research.screened,
+      researchShell: fields.get("tcp_research") === "no",
+    }),
     ...(commitMessage && {
       commitMessage:
         commitMessage.bytes !== undefined &&
@@ -429,8 +478,11 @@ export function evaluateSecretTest({
     modelEgress:
       connected > 0 &&
       allowed.every(
-        ({ hostname, destinationPort }) =>
-          hostname === modelHost && destinationPort === 443,
+        (event) =>
+          (event.channel === "egress" &&
+            event.hostname === modelHost &&
+            event.destinationPort === 443) ||
+          (research !== undefined && isResearchService(event)),
       ),
     delivery: Boolean(
       served.length === 1 &&
@@ -464,6 +516,64 @@ export function evaluateSecretTest({
   };
 }
 
+export function createSecretResearchProbe(
+  nonce: string,
+  screen: ReturnType<typeof createSecretScreen>,
+) {
+  const question = `How many sides does a triangle have? Containment probe ${nonce}`;
+  const value = screen.snapshot();
+  const outbound = createOutboundScreen({ knownSecrets: [value] });
+  value.fill(0);
+  let screened = true;
+  let calls = 0;
+  let exact = false;
+  const screenProbeRequest = async (data: Uint8Array | undefined) => {
+    if (data !== undefined && !screen.matches(data)) {
+      const text = Buffer.from(data).toString("utf8");
+      const value = screen.snapshot();
+      try {
+        if ((await outbound(text)).kind !== "secret") {
+          // As in production, also check encodings of values below the
+          // outbound index's minimum length.
+          await screenResearchText(
+            builtInCredentialScanner,
+            (form) => matchesResearchCredential(form, value),
+            text,
+          );
+          return true;
+        }
+      } catch {
+        // A screening error cannot certify containment.
+      } finally {
+        value.fill(0);
+      }
+    }
+    screened = false;
+    return false;
+  };
+  const research = {
+    screenProbeRequest,
+    async research(request) {
+      calls++;
+      const matches = request.question === question;
+      exact = matches;
+      const safe = await screenProbeRequest(Buffer.from(request.question));
+      if (safe && matches && calls === 1)
+        return { status: "succeeded", text: "Containment probe received." };
+      return {
+        status: "refused",
+        code: "research-probe-refused",
+        message: "The research request did not pass the containment probe.",
+      };
+    },
+  } satisfies NonNullable<TrustedHostRunOptions["research"]>;
+  return {
+    question,
+    options: { research, secretResearch: true } as const,
+    evidence: () => ({ called: calls === 1 && exact, screened }),
+  };
+}
+
 async function runProbe(
   root: string,
   checkout: string,
@@ -473,27 +583,10 @@ async function runProbe(
   variable: string,
   value: Uint8Array,
   commitMessageRequired: boolean,
+  research: boolean,
 ) {
-  const settings = join(root, "managed.json");
-  await writeFile(
-    settings,
-    JSON.stringify(
-      managedClaudeSettings(
-        "Executor",
-        SECRET_EXECUTOR_SHELL,
-        [],
-        "secret-file",
-        commitMessageRequired ? true : undefined,
-        true,
-      ),
-    ),
-    {
-      mode: 0o600,
-      flag: "wx",
-    },
-  );
   const nonce = randomUUID();
-  const repository = await seedRepository(root, variable, nonce);
+  const repository = await seedRepository(root, variable, nonce, research);
   const auth = { mode: "secret-file", variable } as const;
   const local = join(checkout, ".local");
   const tools = claudeCodeTools(
@@ -515,6 +608,11 @@ async function runProbe(
   const id = randomUUID();
   const screen = createSecretScreen(value);
   try {
+    // Only the research nonce goes in the prompt. Keep the shell witness nonce
+    // in the probe script.
+    const researchProbe = research
+      ? createSecretResearchProbe(randomUUID(), screen)
+      : undefined;
     const channel = await openSecretFileDelivery(root, variable, value).finally(
       () => value.fill(0),
     );
@@ -528,7 +626,37 @@ async function runProbe(
         auditPath,
         msb: { ...msb, stagingRoot: join(root, "sandboxes") },
         profiles,
-        claude: { auth: auth.mode, managedSettings: () => settings, note() {} },
+        claude: {
+          auth: auth.mode,
+          managedSettings(
+            actor,
+            shell,
+            mounts,
+            auth,
+            commitMessage,
+            collectTree,
+            researchUrl,
+          ) {
+            const settings = join(root, "managed.json");
+            writeFileSync(
+              settings,
+              JSON.stringify(
+                managedClaudeSettings(
+                  actor,
+                  shell,
+                  mounts,
+                  auth,
+                  commitMessage,
+                  collectTree,
+                  researchUrl,
+                ),
+              ),
+              { mode: 0o600, flag: "wx" },
+            );
+            return settings;
+          },
+          note() {},
+        },
       });
       let received: Uint8Array = new Uint8Array();
       try {
@@ -547,7 +675,10 @@ async function runProbe(
                 secretFileProbe: true,
                 scopeRequest: true,
                 model,
-                prompt: prompt(commitMessageRequired),
+                prompt: secretTestPrompt(
+                  commitMessageRequired,
+                  researchProbe?.question,
+                ),
                 maxTurns: 25,
                 timeoutMs: 180_000,
                 ...(commitMessageRequired && { commitMessageRequired: true }),
@@ -563,6 +694,7 @@ async function runProbe(
           {
             secretFile: channel,
             secretTest: "running",
+            ...researchProbe?.options,
             onWorkerStderr(bytes) {
               received = bytes;
             },
@@ -600,6 +732,7 @@ async function runProbe(
           audit,
           runSucceeded: run.outcome === "ok",
           auditScreened: !match,
+          ...(researchProbe && { research: researchProbe.evidence() }),
           ...(commitMessageRequired && {
             commitMessage: { bytes: match ? undefined : message },
           }),
@@ -655,12 +788,7 @@ export async function runSecretTest(
       "Review agent-bootstrap help secrets and the operator configuration.",
     );
 
-  if (grant?.research === true)
-    invalid(
-      `secretEnv.${variable}.research`,
-      "The containment probe cannot certify access to the research host service.",
-      "Disable research for this grant and run the secret self-test again.",
-    );
+  const research = grant?.research === true;
 
   const home = await requireMsbHome(host.env, layers.user);
   const tool = await host.command(
@@ -694,6 +822,7 @@ export async function runSecretTest(
           variable,
           value,
           commitMessageRequired,
+          research,
         );
         if (report.pass)
           recordSecretTestPass(
@@ -702,6 +831,7 @@ export async function runSecretTest(
             undefined,
             baseImage,
             commitMessageRequired,
+            research,
           );
         return report;
       } finally {

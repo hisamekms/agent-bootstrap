@@ -62,6 +62,7 @@ export async function openResearchEndpoint(
     signal: AbortSignal,
     callerDeadline: number,
   ) => Promise<ResearchResult>,
+  screenRequest?: (data: Uint8Array | undefined) => Promise<boolean>,
 ) {
   const nonce = randomUUID();
   const path = `${RESEARCH_MCP_PATH}/${nonce}`;
@@ -72,29 +73,44 @@ export async function openResearchEndpoint(
     | { signal?: AbortSignal; ensureAudit: () => void; callerDeadline: number }
     | undefined;
 
-  async function handle(req: IncomingMessage, res: ServerResponse) {
-    if (
-      req.url !== path ||
-      !invocation ||
-      stop.signal.aborted ||
-      invocation.signal?.aborted
-    ) {
+  function route(req: IncomingMessage, res: ServerResponse): boolean {
+    if (req.url !== path) {
       res.writeHead(404).end();
-      return;
+      return false;
     }
     if (req.headers.origin !== undefined) {
       res.writeHead(403).end();
-      return;
+      return false;
     }
     if (req.method !== "POST") {
       res.writeHead(405, { Allow: "POST" }).end();
-      return;
+      return false;
     }
     if (
       req.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !==
       "application/json"
     ) {
       res.writeHead(415).end();
+      return false;
+    }
+    return true;
+  }
+
+  async function handle(req: IncomingMessage, res: ServerResponse) {
+    // Screen probe traffic even when no invocation is active, so a secret
+    // sent outside the active window still fails certification.
+    const screened =
+      !screenRequest ||
+      (await screenRequest(
+        Buffer.from([req.url, ...req.rawHeaders].join("\r\n"), "latin1"),
+      ));
+    if (!invocation || stop.signal.aborted || invocation.signal?.aborted) {
+      res.writeHead(404).end();
+      return;
+    }
+    if (!screenRequest && !route(req, res)) return;
+    if (!screened) {
+      res.writeHead(403).end();
       return;
     }
     const send = (payload: object) => {
@@ -108,22 +124,38 @@ export async function openResearchEndpoint(
     };
     const chunks: Buffer[] = [];
     let size = 0;
-    for await (const chunk of req as AsyncIterable<Buffer>) {
-      size += chunk.length;
-      if (size > maxBodyBytes) {
-        res.writeHead(413).end();
+    try {
+      for await (const chunk of req as AsyncIterable<Buffer>) {
+        size += chunk.length;
+        if (size > maxBodyBytes) {
+          await screenRequest?.(undefined);
+          res.writeHead(413).end();
+          return;
+        }
+        chunks.push(chunk);
+      }
+    } catch (error) {
+      await screenRequest?.(undefined);
+      throw error;
+    }
+    const body = Buffer.concat(chunks);
+    if (screenRequest) {
+      if (
+        !(await screenRequest(body)) ||
+        (req.rawTrailers?.length > 0 &&
+          !(await screenRequest(
+            Buffer.from(req.rawTrailers.join("\r\n"), "latin1"),
+          )))
+      ) {
+        res.writeHead(403).end();
         return;
       }
-      chunks.push(chunk);
+      if (!route(req, res)) return;
     }
     let message: Record<string, unknown> | undefined;
     try {
       message = object(
-        JSON.parse(
-          new TextDecoder("utf-8", { fatal: true }).decode(
-            Buffer.concat(chunks),
-          ),
-        ),
+        JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body)),
       );
     } catch {
       send({ id: null, error: { code: -32700, message: "Parse error" } });
