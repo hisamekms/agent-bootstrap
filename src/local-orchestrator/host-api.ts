@@ -885,7 +885,7 @@ type Connection = {
   socket: Duplex;
   stop: AbortController;
   wait?: Promise<void>;
-  research?: Promise<void>;
+  pendingResearch?: Promise<void>;
 };
 
 function toolResult(text: string, isError = false) {
@@ -913,6 +913,7 @@ async function callTool(
   session: SessionState,
   notification: boolean,
   connection: Connection,
+  researchBlocked: boolean,
 ) {
   const { store, sessionId } = options;
   const start = performance.now();
@@ -929,7 +930,7 @@ async function callTool(
       if (session === "active" && !notification) {
         if (tool === "wait_execution" && connection.wait) {
           code = "wait-in-progress";
-        } else if (tool === "research" && connection.research) {
+        } else if (tool === "research" && researchBlocked) {
           code = "research-limit";
         } else {
           run = prepareTool(
@@ -1232,6 +1233,7 @@ async function dispatch(
   id: RequestId | undefined,
   options: HostApiOptions,
   connection: Connection,
+  researchBlocked: boolean,
 ) {
   const { method, params } = message;
   let session: SessionState;
@@ -1252,6 +1254,7 @@ async function dispatch(
         session,
         id === undefined,
         connection,
+        researchBlocked,
       )),
     };
   }
@@ -1315,8 +1318,15 @@ export async function serveHostApiConnection(
   async function handle(
     message: Record<string, unknown>,
     id: RequestId | undefined,
+    researchBlocked = false,
   ) {
-    const dispatched = await dispatch(message, id, options, connection);
+    const dispatched = await dispatch(
+      message,
+      id,
+      options,
+      connection,
+      researchBlocked,
+    );
     if (id !== undefined && !socket.destroyed) {
       await send(
         socket,
@@ -1364,6 +1374,11 @@ export async function serveHostApiConnection(
         ) {
           response = rpcError(null, -32600, "Invalid request");
         } else {
+          const isResearch =
+            id !== undefined &&
+            message.method === "tools/call" &&
+            isObject(message.params) &&
+            message.params.name === "research";
           if (
             id !== undefined &&
             message.method === "tools/call" &&
@@ -1382,14 +1397,10 @@ export async function serveHostApiConnection(
               .finally(() => {
                 delete connection.wait;
               });
-          } else if (
-            id !== undefined &&
-            message.method === "tools/call" &&
-            isObject(message.params) &&
-            message.params.name === "research" &&
-            !connection.research
-          ) {
-            connection.research = handle(message, id)
+          } else if (isResearch && !connection.pendingResearch) {
+            // Reserve the connection's research slot before dispatch can yield.
+            connection.pendingResearch = Promise.resolve()
+              .then(() => handle(message, id))
               .then((close) => {
                 if (close) socket.destroy();
               })
@@ -1397,9 +1408,9 @@ export async function serveHostApiConnection(
                 socket.destroy();
               })
               .finally(() => {
-                delete connection.research;
+                delete connection.pendingResearch;
               });
-          } else if (await handle(message, id)) {
+          } else if (await handle(message, id, isResearch)) {
             return;
           }
           continue;
@@ -1410,7 +1421,7 @@ export async function serveHostApiConnection(
     }
   }
   stop.abort();
-  await Promise.all([connection.wait, connection.research]);
+  await Promise.all([connection.wait, connection.pendingResearch]);
 }
 
 function socketStat(path: string) {
@@ -1503,7 +1514,8 @@ export class HostApiServer {
       const release = () => {
         if (this.#client === connection) this.#client = undefined;
       };
-      if (connection.research) void connection.research.then(release, release);
+      if (connection.pendingResearch)
+        void connection.pendingResearch.then(release, release);
       else release();
       try {
         store.recordApiCall(sessionId, {
@@ -1532,7 +1544,7 @@ export class HostApiServer {
       client?.stop.abort();
       client?.socket.destroy();
     }).then(async () => {
-      await Promise.allSettled([client?.wait, client?.research]);
+      await Promise.allSettled([client?.wait, client?.pendingResearch]);
       const path = this.#options.socketPath;
       const current = socketStat(path);
       if (

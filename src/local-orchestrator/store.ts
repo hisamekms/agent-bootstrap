@@ -524,7 +524,7 @@ export function validateRetryNote(value: unknown): string | undefined {
 }
 
 const applicationId = 0x4c4f5231;
-const schemaVersion = 24;
+const schemaVersion = 25;
 const researchCallsTable = (
   table: "research_calls" | "next_research_calls",
   questionChecks: string,
@@ -1639,6 +1639,7 @@ export class OrchestratorStore {
               version !== 21 &&
               version !== 22 &&
               version !== 23 &&
+              version !== 24 &&
               version !== schemaVersion
             ) {
               throw new Error();
@@ -1815,7 +1816,8 @@ export class OrchestratorStore {
               ${researchCallsIndexes}
             `);
           // Version 24: a credential hit at launch scrubs the question and digest.
-          if (version < 24)
+          // Version 25: recovery can also scrub interrupted requests that never started.
+          if (version < 25)
             connection.exec(`
               ${researchCallsTable(
                 "next_research_calls",
@@ -1823,6 +1825,7 @@ export class OrchestratorStore {
                  CHECK (CASE
                    WHEN status = 'refused' THEN question IS NULL
                    WHEN status = 'failed' AND failure_code = 'credential-leak' THEN 1
+                   WHEN status = 'failed' AND failure_code = 'interrupted' AND started_at IS NULL THEN 1
                    ELSE question IS NOT NULL
                  END)`,
               )}
@@ -4653,12 +4656,47 @@ export class OrchestratorStore {
     detail?: string,
     scrubQuestion = false,
   ): void {
+    // Check the transition before writing so a disallowed scrub cannot trip
+    // the schema CHECK and stop every later store write.
+    const current = this.#read(() => required(this.#researchCall(id)));
+    if (current.status !== "requested" && current.status !== "running")
+      throw new OrchestratorStoreError("invalid-transition");
+    // A question that never launched was never disclosed: keep none of it.
+    const scrub =
+      scrubQuestion ||
+      (current.status === "requested" && code === "interrupted");
+    // Mirror the schema CHECK on a NULL question exactly.
+    if (
+      scrub &&
+      code !== "credential-leak" &&
+      !(code === "interrupted" && current.status === "requested")
+    )
+      throw new OrchestratorStoreError("invalid-transition");
     this.#write((at) => {
       const call = required(this.#researchCall(id));
-      if (call.status !== "requested" && call.status !== "running")
+      if (call.status !== current.status)
         throw new OrchestratorStoreError("invalid-transition");
-      this.#recordResearchFailure(call, at, code, detail, scrubQuestion);
+      this.#recordResearchFailure(call, at, code, detail, scrub);
     });
+    if (scrub) this.#checkpointResearchScrub();
+  }
+
+  #checkpointResearchScrub(): void {
+    // Best effort and never blocking: a reader's snapshot must not stall the
+    // event loop for the busy timeout.
+    try {
+      const { timeout } = this.#db
+        .query<{ timeout: number }>("PRAGMA busy_timeout")
+        .get()!;
+      try {
+        this.#db.exec("PRAGMA busy_timeout=0");
+        this.#db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+      } finally {
+        this.#db.exec(`PRAGMA busy_timeout=${Number(timeout)}`);
+      }
+    } catch {
+      // The scrub is committed even if the WAL cannot be truncated.
+    }
   }
 
   #recordResearchFailure(
@@ -4713,19 +4751,31 @@ export class OrchestratorStore {
   }
 
   recoverInterruptedResearch(): void {
-    this.#write((at) => this.#recoverInterruptedResearch(at));
+    const scrubbed = this.#write((at) => this.#recoverInterruptedResearch(at));
+    if (scrubbed) this.#checkpointResearchScrub();
   }
 
-  #recoverInterruptedResearch(at: string): void {
+  #recoverInterruptedResearch(at: string): boolean {
     const calls = this.#db
-      .query<Pick<ResearchCallRow, "id" | "callerExecutionId">>(
-        `SELECT id, caller_execution_id AS callerExecutionId FROM research_calls
+      .query<Pick<ResearchCallRow, "id" | "callerExecutionId" | "status">>(
+        `SELECT id, caller_execution_id AS callerExecutionId, status FROM research_calls
          WHERE status IN ('requested', 'running') AND created_at < ?
          ORDER BY created_at, rowid`,
       )
       .all(processStartedAt);
-    for (const call of calls)
-      this.#recordResearchFailure(call, at, "interrupted");
+    let scrubbed = false;
+    for (const call of calls) {
+      const scrubQuestion = call.status === "requested";
+      this.#recordResearchFailure(
+        call,
+        at,
+        "interrupted",
+        undefined,
+        scrubQuestion,
+      );
+      scrubbed ||= scrubQuestion;
+    }
+    return scrubbed;
   }
 
   researchCall(id: string): ResearchCall | null {
@@ -9447,7 +9497,7 @@ ${result.tail}`,
   startSession(actor: ActorKind, runtimeId: string, exclusive = false) {
     const kind = oneOf(actor, ACTOR_KINDS);
     const runtime = identifier(runtimeId);
-    return this.#write((at) => {
+    const { id, scrubbed } = this.#write((at) => {
       if (
         exclusive &&
         this.#db
@@ -9465,7 +9515,9 @@ ${result.tail}`,
           .get(kind)
       )
         throw new OrchestratorStoreError("session-busy");
-      if (exclusive && kind === "Concierge")
+      const scrubbed =
+        exclusive &&
+        kind === "Concierge" &&
         this.#recoverInterruptedResearch(at);
       const id = randomUUID();
       this.#run(
@@ -9483,8 +9535,10 @@ ${result.tail}`,
         { actor: kind },
         { sessionId: id },
       );
-      return freeze({ id, status: "active" as const });
+      return { id, scrubbed };
     });
+    if (scrubbed) this.#checkpointResearchScrub();
+    return freeze({ id, status: "active" as const });
   }
 
   #sessionSnapshotCommit(id: string): string | null {
@@ -10463,13 +10517,13 @@ ${result.tail}`,
           this.goalAutoMerge(content.goalId).method !== "off",
       )
       .map(({ content }) => content);
-    return this.#writeWithReview(targets, (at) => {
+    const { rows, scrubbed } = this.#writeWithReview(targets, (at) => {
       const rows = this.#interrupted();
       if (JSON.stringify(rows) !== JSON.stringify(expected))
         throw new OrchestratorStoreError("reconcile-changed");
       if (this.#hostCheckJob()?.status === "running")
         throw new OrchestratorStoreError("session-busy");
-      this.#recoverInterruptedResearch(at);
+      const scrubbed = this.#recoverInterruptedResearch(at);
       for (const id of rows.sessions) {
         this.#run(
           "UPDATE actor_sessions SET status = 'ended', ended_at = ? WHERE id = ?",
@@ -10525,8 +10579,10 @@ ${result.tail}`,
       for (const id of rows.tasks)
         if (!integrationTasks.has(id))
           this.#setTaskStatus(id, "failed", "interrupted", at);
-      return rows;
+      return { rows, scrubbed };
     });
+    if (scrubbed) this.#checkpointResearchScrub();
+    return rows;
   }
 
   #proposal(id: string) {

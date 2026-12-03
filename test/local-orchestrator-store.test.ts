@@ -129,7 +129,7 @@ test("upgrades v10 state without host-check run tables", () => {
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 24,
+      user_version: 25,
     });
     assert.deepEqual(upgraded.query("PRAGMA foreign_key_check").all(), []);
   } finally {
@@ -194,7 +194,7 @@ test("upgrades v11 host-check runs and preserves their result foreign keys", () 
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 24,
+      user_version: 25,
     });
     assert.deepEqual(upgraded.query(runs).all(), previousRuns);
     assert.deepEqual(upgraded.query(results).all(), previousResults);
@@ -656,7 +656,7 @@ test("Research failure drops detail on credential hits and scanner errors", asyn
 });
 
 test("Exclusive Concierge startup recovers only research interrupted before this process", async () => {
-  const pending = requestResearch();
+  const pending = requestResearch({ question: sampleCredential });
   const running = requestResearch({ callerExecutionId: "old-run" });
   store.startResearch(running, "research-run");
   const finished = requestResearch({ callerExecutionId: "finished-run" });
@@ -676,7 +676,18 @@ test("Exclusive Concierge startup recovers only research interrupted before this
   store.close();
   store = OrchestratorStore.open(filename, null);
   assert.equal(store.researchCall(pending)?.status, "requested");
+  const started = store.researchCall(running);
+  assert.ok(started?.question && started.questionSha256);
   store.startSession("Concierge", "runtime", true);
+  assert.equal(statSync(`${filename}-wal`).size, 0);
+  assert.partialDeepStrictEqual(store.researchCall(pending), {
+    question: null,
+    questionSha256: null,
+  });
+  assert.partialDeepStrictEqual(store.researchCall(running), {
+    question: started.question,
+    questionSha256: started.questionSha256,
+  });
   for (const id of [pending, running]) {
     const call = store.researchCall(id);
     assert.partialDeepStrictEqual(call, {
@@ -696,6 +707,32 @@ test("Exclusive Concierge startup recovers only research interrupted before this
   const events = store.listEvents({ limit: 20 });
   store.recoverInterruptedResearch();
   assert.deepEqual(store.listEvents({ limit: 20 }), events);
+});
+
+test("Launch-time scrubbing commits even when a reader prevents WAL truncation", async () => {
+  const id = requestResearch({ question: sampleCredential });
+  const reader = new Database(filename);
+  try {
+    reader.exec("BEGIN");
+    reader.query("SELECT question FROM research_calls").get();
+    await store.failResearch(id, "credential-leak", { scrubQuestion: true });
+    assert.partialDeepStrictEqual(store.researchCall(id), {
+      status: "failed",
+      failureCode: "credential-leak",
+      question: null,
+      questionSha256: null,
+    });
+    assert.ok(statSync(`${filename}-wal`).size > 0);
+    reader.exec("ROLLBACK");
+    const next = requestResearch({
+      callerExecutionId: "next-run",
+      question: sampleCredential,
+    });
+    await store.failResearch(next, "credential-leak", { scrubQuestion: true });
+    assert.equal(statSync(`${filename}-wal`).size, 0);
+  } finally {
+    reader.close();
+  }
 });
 
 for (const [field, value] of Object.entries({
@@ -870,7 +907,7 @@ test("Migration from version 22 adds the Researcher schema and preserves audit",
     store = OrchestratorStore.open(filename, null);
     assert.deepEqual(db.query(journal).all(), before);
     assert.deepEqual(db.query("PRAGMA user_version").get(), {
-      user_version: 24,
+      user_version: 25,
     });
     assert.deepEqual(db.query("PRAGMA foreign_key_check").all(), []);
     assert.equal(store.getTask(taskId)?.status, "running");
@@ -897,72 +934,98 @@ test("Migration from version 22 adds the Researcher schema and preserves audit",
   }
 });
 
-test("Migration from version 23 preserves research rows and allows atomic credential scrubbing", async () => {
-  const id = requestResearch();
-  store.startResearch(id, "research-run");
-  const expected = store.researchCall(id);
-  store.close();
-  const db = new Database(filename);
-  try {
-    const { sql } = db
-      .query("SELECT sql FROM sqlite_schema WHERE name = 'research_calls'")
-      .get() as { sql: string };
-    const previousSchema = sql
-      .replace(
+for (const version of [23, 24]) {
+  test(`Migration from version ${version} preserves research rows and allows scrubbing`, async () => {
+    const id = requestResearch();
+    const pending = requestResearch({
+      callerExecutionId: "old-run",
+      question: sampleCredential,
+    });
+    store.startResearch(id, "research-run");
+    const expected = store.researchCall(id);
+    const expectedPending = store.researchCall(pending);
+    store.close();
+    const db = new Database(filename);
+    try {
+      const { sql } = db
+        .query("SELECT sql FROM sqlite_schema WHERE name = 'research_calls'")
+        .get() as { sql: string };
+      const schema = sql.replace(
         /CREATE TABLE "?research_calls"?/,
         "CREATE TABLE previous_research_calls",
-      )
-      .replace(
-        /CHECK \(\(question IS NULL\) = \(question_sha256 IS NULL\)\),\s*CHECK \(CASE[\s\S]+?END\)/,
-        `CHECK ((question IS NULL) = (status = 'refused')),
-         CHECK ((question_sha256 IS NULL) = (status = 'refused'))`,
       );
-    db.exec(`
+      const previousSchema =
+        version === 23
+          ? schema.replace(
+              /CHECK \(\(question IS NULL\) = \(question_sha256 IS NULL\)\),\s*CHECK \(CASE[\s\S]+?END\)/,
+              `CHECK ((question IS NULL) = (status = 'refused')),
+             CHECK ((question_sha256 IS NULL) = (status = 'refused'))`,
+            )
+          : schema.replace(
+              /^\s*WHEN .*failure_code = 'interrupted'.* THEN 1$/m,
+              "",
+            );
+      db.exec(`
       ${previousSchema};
       INSERT INTO previous_research_calls SELECT * FROM research_calls;
       DROP TABLE research_calls;
       ALTER TABLE previous_research_calls RENAME TO research_calls;
       CREATE INDEX research_calls_caller ON research_calls(caller_execution_id, status);
       CREATE INDEX research_calls_researcher ON research_calls(researcher_execution_id);
-      PRAGMA user_version=23;
+      PRAGMA user_version=${version};
     `);
-    assert.throws(
-      () =>
-        db.exec(
-          "UPDATE research_calls SET question = NULL, question_sha256 = NULL, status = 'failed', failure_code = 'credential-leak'",
-        ),
-      /CHECK constraint failed/,
-    );
-    store = OrchestratorStore.open(filename, null);
-    assert.deepEqual(db.query("PRAGMA user_version").get(), {
-      user_version: 24,
-    });
-    assert.deepEqual(store.researchCall(id), expected);
-    assert.deepEqual(
-      db
-        .query(
-          "SELECT name FROM sqlite_schema WHERE type = 'index' AND name GLOB 'research_calls_*' ORDER BY name",
-        )
-        .all(),
-      [
-        { name: "research_calls_caller" },
-        { name: "research_calls_researcher" },
-      ],
-    );
-    await store.failResearch(id, "credential-leak", { scrubQuestion: true });
-    assert.partialDeepStrictEqual(store.researchCall(id), {
-      status: "failed",
-      failureCode: "credential-leak",
-      question: null,
-      questionSha256: null,
-    });
-    assert.deepEqual(store.listEvents({ subjectId: id, limit: 1 })[0]?.data, {
-      code: "credential-leak",
-    });
-  } finally {
-    db.close();
-  }
-});
+      assert.throws(
+        () =>
+          db
+            .query(
+              "UPDATE research_calls SET question = NULL, question_sha256 = NULL, status = 'failed', failure_code = 'interrupted' WHERE id = ?",
+            )
+            .get(pending),
+        /CHECK constraint failed/,
+      );
+      store = OrchestratorStore.open(filename, null);
+      assert.deepEqual(db.query("PRAGMA user_version").get(), {
+        user_version: 25,
+      });
+      assert.deepEqual(store.researchCall(id), expected);
+      assert.deepEqual(store.researchCall(pending), expectedPending);
+      db.query("UPDATE research_calls SET created_at = ? WHERE id = ?").get(
+        "2000-01-01T00:00:00.000Z",
+        pending,
+      );
+      store.recoverInterruptedResearch();
+      assert.partialDeepStrictEqual(store.researchCall(pending), {
+        status: "failed",
+        failureCode: "interrupted",
+        question: null,
+        questionSha256: null,
+      });
+      assert.deepEqual(
+        db
+          .query(
+            "SELECT name FROM sqlite_schema WHERE type = 'index' AND name GLOB 'research_calls_*' ORDER BY name",
+          )
+          .all(),
+        [
+          { name: "research_calls_caller" },
+          { name: "research_calls_researcher" },
+        ],
+      );
+      await store.failResearch(id, "credential-leak", { scrubQuestion: true });
+      assert.partialDeepStrictEqual(store.researchCall(id), {
+        status: "failed",
+        failureCode: "credential-leak",
+        question: null,
+        questionSha256: null,
+      });
+      assert.deepEqual(store.listEvents({ subjectId: id, limit: 1 })[0]?.data, {
+        code: "credential-leak",
+      });
+    } finally {
+      db.close();
+    }
+  });
+}
 
 test("scope growth only migrates human uniform gates into binding settings", () => {
   const id = goalId();
@@ -1563,7 +1626,7 @@ test("v20 migrates to the same dependency release schema as a fresh store", () =
   try {
     assert.deepEqual(upgraded.query(schema).all(), fresh);
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 24,
+      user_version: 25,
     });
     assert.deepEqual(upgraded.query("PRAGMA foreign_key_check").all(), []);
     assert.partialDeepStrictEqual(
@@ -2823,7 +2886,7 @@ test("version 12 upgrades to 13 by adding only the decomposition table", () => {
   const migrated = new Database(filename);
   try {
     assert.deepEqual(migrated.query("PRAGMA user_version").get(), {
-      user_version: 24,
+      user_version: 25,
     });
     assert.deepEqual(
       [schema, runs, results].map((sql) => migrated.query(sql).all()),
@@ -2863,7 +2926,7 @@ test("upgrades v13 state and preserves existing Tasks and retry events", async (
   const migrated = new Database(filename);
   try {
     assert.deepEqual(migrated.query("PRAGMA user_version").get(), {
-      user_version: 24,
+      user_version: 25,
     });
     assert.deepEqual(migrated.query("PRAGMA foreign_key_check").all(), []);
   } finally {
@@ -3505,7 +3568,7 @@ test("migrates v16 without carry-over records or changes to existing evidence", 
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 24,
+      user_version: 25,
     });
     assert.deepEqual(
       upgraded.query("SELECT * FROM host_check_carry_overs").all(),
@@ -5448,7 +5511,7 @@ test("migrates version 17 state with no project instructions", () => {
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 24,
+      user_version: 25,
     });
     assert.throws(() =>
       upgraded.exec("DELETE FROM project_instruction_versions"),
@@ -5463,4 +5526,29 @@ test("Research refusals keep no question digest for any code", () => {
   const call = store.researchCall(id);
   assert.equal(call?.question, null);
   assert.equal(call?.questionSha256, null);
+});
+
+test("Research failure of a never-launched call keeps no question", async () => {
+  const id = requestResearch();
+  await store.failResearch(id, "interrupted");
+  const call = store.researchCall(id);
+  assert.equal(call?.question, null);
+  assert.equal(call?.questionSha256, null);
+});
+
+test("Research refuses a disallowed scrub without stopping store writes", async () => {
+  const id = requestResearch();
+  store.startResearch(id, "research-scrub");
+  await assert.rejects(
+    store.failResearch(id, "timeout", { scrubQuestion: true }),
+    /invalid-transition/,
+  );
+  await store.failResearch(id, "timeout");
+  assert.equal(store.researchCall(id)?.status, "failed");
+  const pending = requestResearch({ callerExecutionId: "other-caller" });
+  await assert.rejects(
+    store.failResearch(pending, "research-limit", { scrubQuestion: true }),
+    /invalid-transition/,
+  );
+  requestResearch({ callerExecutionId: "third-caller" });
 });
