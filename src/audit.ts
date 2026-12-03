@@ -362,11 +362,12 @@ const schemaV4 = [
   ...claimSchema,
 ];
 
-const allowReasons = [
+const legacyAllowReasons = [
   "allowlisted-host",
   "allowlisted-ip",
   "host-service",
 ] as const;
+const allowReasons = [...legacyAllowReasons, "public-https"] as const;
 const denyReasons = [
   "not-allowlisted",
   "reserved-range",
@@ -378,8 +379,22 @@ const handshakeReasons = [
   "invalid-destination",
   "capacity",
 ] as const;
-const dnsAllowReasons = ["allowlisted-host", "host-service"] as const;
-const dnsDenyReasons = ["dns-not-allowlisted", "dns-type-refused"] as const;
+const dnsAllowReasons = [
+  "allowlisted-host",
+  "host-service",
+  "public-https",
+] as const;
+const legacyDnsDenyReasons = [
+  "dns-not-allowlisted",
+  "dns-type-refused",
+] as const;
+const dnsDenyReasons = [...legacyDnsDenyReasons, "capacity"] as const;
+const legacyNetworkReasons = enumSql([
+  ...legacyAllowReasons,
+  ...denyReasons,
+  ...handshakeReasons,
+  ...legacyDnsDenyReasons,
+]);
 const decisions = ["allow", "deny"] as const;
 const channels = ["egress", "provider-egress", "host-service"] as const;
 const egressModes = ["none", "gateway"] as const;
@@ -595,7 +610,7 @@ const v5Additions = [
       hostname TEXT CHECK (length(hostname) BETWEEN 1 AND 253 AND hostname NOT GLOB '*[^a-zA-Z0-9.-]*'),
       decision TEXT CHECK (decision IN (${enumSql(decisions)})),
       policy_id TEXT CHECK (${digestCheck("policy_id")}),
-      reason_code TEXT CHECK (reason_code IN (${enumSql([...allowReasons, ...denyReasons, ...handshakeReasons, ...dnsDenyReasons])})),
+      reason_code TEXT CHECK (reason_code IN (${legacyNetworkReasons})),
       result TEXT CHECK (result IN (${enumSql(networkResults)})),
       end_reason TEXT CHECK (end_reason IN (${enumSql(endReasons)})),
       bytes_sent INTEGER CHECK (bytes_sent BETWEEN 0 AND 9007199254740991),
@@ -705,7 +720,13 @@ const schemaV11 = [
   { name: "audit_events", sql: auditTableV11 },
   ...schemaV10.slice(1),
 ];
-const currentVersion = 11;
+const networkTableV12 = schemaV11
+  .find((entry) => entry.name === "network_events")!
+  .sql.replace(legacyNetworkReasons, `${legacyNetworkReasons},'public-https'`);
+const schemaV12 = schemaV11.map((entry) =>
+  entry.name === "network_events" ? { ...entry, sql: networkTableV12 } : entry,
+);
+const currentVersion = 12;
 const versionSchemas = {
   1: auditSchema,
   2: schema,
@@ -718,6 +739,7 @@ const versionSchemas = {
   9: schemaV9,
   10: schemaV10,
   11: schemaV11,
+  12: schemaV12,
 };
 
 type AuditVersion = keyof typeof versionSchemas;
@@ -1454,6 +1476,8 @@ function parseNetwork(value: unknown): NetworkInput {
     (target.channel === "provider-egress" &&
       reasonCode !== "allowlisted-host") ||
     (reasonCode === "allowlisted-host" && target.hostname === undefined) ||
+    (reasonCode === "public-https" &&
+      (target.hostname === undefined || target.destinationPort !== 443)) ||
     (reasonCode === "allowlisted-ip" && target.hostname !== undefined)
   )
     return invalidEvent();
@@ -1747,7 +1771,7 @@ export class SqliteAudit implements AuditSink {
         database.exec("PRAGMA journal_mode=WAL");
         database.exec("BEGIN IMMEDIATE");
         try {
-          for (const entry of schemaV11) database.exec(entry.sql);
+          for (const entry of schemaV12) database.exec(entry.sql);
           database.exec(
             `PRAGMA application_id=${applicationId}; PRAGMA user_version=${currentVersion}; COMMIT`,
           );
@@ -1773,6 +1797,7 @@ export class SqliteAudit implements AuditSink {
             foundVersion !== 8 &&
             foundVersion !== 9 &&
             foundVersion !== 10 &&
+            foundVersion !== 11 &&
             foundVersion !== currentVersion)
         )
           throw new AuditStoreError("invalid-database");
@@ -1844,7 +1869,8 @@ export class SqliteAudit implements AuditSink {
           version === 7 ||
           version === 8 ||
           version === 9 ||
-          version === 10)
+          version === 10 ||
+          version === 11)
       ) {
         const upgradedVersion = version === 1 ? 2 : currentVersion;
         database.exec("BEGIN IMMEDIATE");
@@ -1856,7 +1882,7 @@ export class SqliteAudit implements AuditSink {
             throw new AuditStoreError("invalid-database");
           if (version === 1) {
             for (const entry of claimSchema) database.exec(entry.sql);
-          } else {
+          } else if (version < 11) {
             if (version === 4)
               for (const entry of v5Additions) database.exec(entry.sql);
             // Rebuild only the table whose CHECK constraints changed. Copy
@@ -1886,6 +1912,27 @@ export class SqliteAudit implements AuditSink {
             database.exec(
               `ALTER TABLE network_events ADD COLUMN ${dnsResponseColumn}`,
             );
+          if (upgradedVersion === currentVersion) {
+            database.exec(
+              "ALTER TABLE network_events RENAME TO network_events_previous",
+            );
+            database.exec(networkTableV12);
+            // The reason CHECK is the only change from the v11 column layout.
+            database.exec(`
+              INSERT INTO network_events SELECT * FROM network_events_previous;
+              INSERT INTO sqlite_sequence (name, seq)
+                SELECT 'network_events', seq FROM sqlite_sequence
+                WHERE name = 'network_events_previous'
+                  AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'network_events');
+              UPDATE sqlite_sequence SET seq = max(seq, coalesce(
+                (SELECT seq FROM sqlite_sequence WHERE name = 'network_events_previous'), 0
+              )) WHERE name = 'network_events';
+              DROP TABLE network_events_previous;
+            `);
+            for (const entry of schemaV12)
+              if (entry.name.startsWith("network_events_no_"))
+                database.exec(entry.sql);
+          }
           database.exec(`PRAGMA user_version=${upgradedVersion}; COMMIT`);
           version = upgradedVersion;
         } catch {

@@ -4,7 +4,7 @@ import { createSocket, Socket as DgramSocket } from "node:dgram";
 import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
-import { connect, createServer, Server, type Socket } from "node:net";
+import { connect, createServer, Server, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -214,7 +214,9 @@ function dnsUdp(t: TestContext, proxy: EgressGateway, query: Buffer) {
 async function dnsFixture(
   t: TestContext,
   resolver: NonNullable<EgressGatewayOptions["resolver"]>,
+  options: Partial<EgressGatewayOptions> = {},
 ) {
+  const boundServers: Server[] = [];
   const boundSockets: DgramSocket[] = [];
   const listen = t.mock.method(Server.prototype, "listen", function (
     this: Server,
@@ -222,6 +224,7 @@ async function dnsFixture(
     _host: string,
     ready: () => void,
   ) {
+    boundServers.push(this);
     ready();
     return this;
   } as typeof Server.prototype.listen);
@@ -242,9 +245,10 @@ async function dnsFixture(
     return this;
   } as typeof DgramSocket.prototype.bind);
   try {
-    const { audit } = await gateway(t, { resolver });
+    const { proxy, audit } = await gateway(t, { resolver, ...options });
+    const [socks] = boundServers;
     const [udp] = boundSockets;
-    assert.ok(udp);
+    assert.ok(socks && udp);
     const messages: Buffer[] = [];
     t.mock.method(
       udp,
@@ -255,7 +259,23 @@ async function dnsFixture(
       },
     );
     return {
+      proxy,
       audit,
+      request: (packet: Buffer) => {
+        const client = new Socket();
+        t.mock.method(client, "write", () => true);
+        t.mock.method(client, "end", () => client.destroy());
+        socks.emit("connection", client);
+        client.emit(
+          "data",
+          Buffer.concat([
+            Buffer.from([5, 1, 2]),
+            credentials(proxy.username, proxy.password),
+            packet,
+          ]),
+        );
+        return client;
+      },
       send: (query: Buffer) =>
         udp.emit("message", query, { address: loopback, port: 43210 }),
       async replies(count: number, timeoutMs: number) {
@@ -846,6 +866,147 @@ test("default dial uses the proven host-service mapping and the real SQLite sche
     audit.close();
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("public HTTPS audits DNS and CONNECT and checks the address after rebinding", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "bootstrap-egress-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const audit = new SqliteAudit(join(directory, "audit.sqlite"));
+  t.after(() => audit.close());
+  const executionId = randomUUID();
+  audit.append({ invocationId: executionId, kind: "invocation.started" });
+  const publicAddress = "93.184.215.14";
+  const metadataAddress = "169.254.169.254";
+  let address = publicAddress;
+  const destinations: IpPort[] = [];
+  const {
+    proxy,
+    request: connectRequest,
+    send,
+    replies,
+  } = await dnsFixture(t, async () => [{ address, ttl: 120 }], {
+    executionId,
+    audit,
+    policy: new EgressPolicy({ allow: [], publicHttps: true }),
+    connect: (destination) => {
+      destinations.push(destination);
+      throw new Error("Fixture stops after recording the authorized dial");
+    },
+  });
+  const publicRequest = request([93, 184, 215, 14]);
+  await once(connectRequest(publicRequest), "close");
+  assert.equal(destinations.length, 0);
+
+  send(question(hostname));
+  const messages = await replies(1, 1000);
+  assert.deepEqual([...messages[0]!.subarray(-4)], [93, 184, 215, 14]);
+  await once(connectRequest(publicRequest), "close");
+  assert.equal(destinations.length, 1);
+
+  address = metadataAddress;
+  send(question(hostname));
+  await replies(2, 1000);
+  assert.deepEqual([...messages[1]!.subarray(-4)], [169, 254, 169, 254]);
+  await once(connectRequest(request([169, 254, 169, 254])), "close");
+  await proxy.close();
+
+  assert.deepEqual(destinations, [{ ip: publicAddress, port: 443 }]);
+  const rows = audit.readExecution(executionId).networkEvents;
+  assert.deepEqual(
+    rows
+      .filter((row) => row.phase === "dns")
+      .map((row) => [row.reasonCode, row.answerIps]),
+    [
+      ["public-https", [publicAddress]],
+      ["public-https", [metadataAddress]],
+    ],
+  );
+  assert.deepEqual(
+    rows.filter((row) => row.phase === "decided").map((row) => row.reasonCode),
+    ["unpinned-ip", "public-https", "reserved-range"],
+  );
+});
+
+test("public DNS caps distinct pinned names including queries awaiting audit", async (t) => {
+  const resolved: string[] = [];
+  let expireFirst = false;
+  const { audit, send, replies } = await dnsFixture(
+    t,
+    async (name, qtype) => {
+      resolved.push(name);
+      return [
+        {
+          address: qtype === 1 ? "93.184.215.14" : "2606:4700::1111",
+          ttl: expireFirst && name === "site-0.example" ? 0 : 120,
+        },
+      ];
+    },
+    {
+      policy: new EgressPolicy({
+        allow: [{ hostname, port: 443 }],
+        publicHttps: true,
+      }),
+      limits: { attemptBurst: 300, maxNetworkRows: 300 },
+    },
+  );
+  for (let i = 0; i < 255; i++) {
+    send(question(`site-${i}.example`));
+    const messages = await replies(i + 1, 1000);
+    assert.equal(messages[i]!.readUInt16BE(6), 1);
+  }
+
+  const heldName = "last.example";
+  const overflow = "overflow.example";
+  const pendingAudit = Promise.withResolvers<void>();
+  audit.dns = () =>
+    audit.queries.at(-1)?.qname === heldName ? pendingAudit.promise : undefined;
+  send(question(heldName));
+  send(question(heldName, 28));
+  send(question(overflow));
+  send(question(hostname));
+  try {
+    const messages = await replies(257, 1000);
+    assert.equal(messages[255]![3]! & 15, 5);
+    assert.equal(messages[256]!.readUInt16BE(6), 1);
+    assert.ok(!resolved.includes(overflow));
+    assert.deepEqual(
+      audit.queries
+        .filter((query) => query.qname === overflow)
+        .map(({ decision, reasonCode, responseCode }) => [
+          decision,
+          reasonCode,
+          responseCode,
+        ]),
+      [["deny", "capacity", "REFUSED"]],
+    );
+  } finally {
+    pendingAudit.resolve();
+  }
+  const messages = await replies(259, 1000);
+  assert.equal(messages[257]!.readUInt16BE(6), 1);
+  assert.equal(messages[258]!.readUInt16BE(6), 1);
+
+  expireFirst = true;
+  send(question("site-0.example"));
+  await replies(260, 1000);
+  send(question(overflow));
+  await replies(261, 1000);
+  assert.equal(messages[260]!.readUInt16BE(6), 1);
+  assert.ok(resolved.includes(overflow));
+});
+
+test("public DNS audit failure refuses the answer and quarantines the gateway", async (t) => {
+  const { proxy, audit, send, replies } = await dnsFixture(
+    t,
+    async () => [{ address: "93.184.215.14", ttl: 120 }],
+    { policy: new EgressPolicy({ allow: [], publicHttps: true }) },
+  );
+  audit.dns = failWrite;
+  send(question(hostname));
+  const [reply] = await replies(1, 1000);
+  assert.equal(reply![3]! & 15, 2);
+  assert.equal(reply!.readUInt16BE(6), 0);
+  assert.equal(proxy.quarantineReason, "audit-failure");
 });
 
 test("enforces handshake and relay limits and records idle timeout", async (t) => {

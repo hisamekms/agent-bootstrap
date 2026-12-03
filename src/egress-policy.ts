@@ -23,6 +23,7 @@ export interface EgressPolicyConfig {
   readonly allowIps?: readonly IpPort[];
   readonly hostServices?: readonly HostService[];
   readonly providerBinding?: HostPort;
+  readonly publicHttps?: true;
 }
 
 export interface ConnectDestination extends IpPort {
@@ -34,7 +35,7 @@ export type ConnectDecision =
   | {
       readonly decision: "allow";
       readonly reasonCode:
-        "allowlisted-host" | "allowlisted-ip" | "host-service";
+        "allowlisted-host" | "allowlisted-ip" | "host-service" | "public-https";
       readonly hostname?: string;
       readonly channel: "egress" | "provider-egress" | "host-service";
       readonly upstream: IpPort;
@@ -54,7 +55,7 @@ export type ConnectDecision =
 export type DnsDecision =
   | {
       readonly decision: "allow";
-      readonly reasonCode: "allowlisted-host" | "host-service";
+      readonly reasonCode: "allowlisted-host" | "host-service" | "public-https";
       readonly hostname: string;
       /** Present for local answers, including an empty answer for the other family. */
       readonly addresses?: readonly string[];
@@ -159,6 +160,16 @@ function isHostServiceName(name: string): boolean {
   return name === HOST_SERVICE_NAME || name.endsWith(`.${HOST_SERVICE_NAME}`);
 }
 
+function isPublicDnsName(name: string): boolean {
+  return (
+    name.includes(".") &&
+    !name.endsWith(".localhost") &&
+    !name.endsWith(".local") &&
+    !name.endsWith(".internal") &&
+    !name.endsWith(".arpa")
+  );
+}
+
 interface SandboxPins {
   readonly addresses: Map<string, Map<string, number>>;
   nextSweepAt: number;
@@ -228,6 +239,15 @@ export class DnsPinTable {
     return [...names.keys()].sort();
   }
 
+  liveNames(sandbox: string): ReadonlySet<string> {
+    const live = new Set<string>();
+    const now = this.#now();
+    for (const names of this.#pins.get(sandbox)?.addresses.values() ?? [])
+      for (const [name, expiresAt] of names)
+        if (expiresAt > now) live.add(name);
+    return live;
+  }
+
   clear(sandbox: string): void {
     this.#pins.delete(sandbox);
   }
@@ -279,6 +299,7 @@ export function gatewayPolicyDigest(policy: EgressPolicy): string {
         allowIps: policy.allowIps,
         hostServices: policy.hostServices,
         providerBinding: policy.providerBinding ?? null,
+        publicHttps: policy.publicHttps,
       }),
     )
     .digest("hex");
@@ -289,6 +310,7 @@ export class EgressPolicy {
   readonly allowIps: readonly IpPort[];
   readonly hostServices: readonly HostService[];
   readonly providerBinding: HostPort | undefined;
+  readonly publicHttps?: true;
   readonly policyId: string;
   readonly dnsPins: DnsPinTable;
 
@@ -297,6 +319,7 @@ export class EgressPolicy {
     pins: DnsPinTable = new DnsPinTable(),
   ) {
     this.dnsPins = pins;
+    if (config.publicHttps === true) this.publicHttps = true;
     this.allow = canonicalEntries(config.allow.map(normalizeHostPort));
     this.allowIps = canonicalEntries(
       (config.allowIps ?? []).map(normalizeIpPort),
@@ -340,6 +363,7 @@ export class EgressPolicy {
           allowIps: this.allowIps,
           hostServices: this.hostServices,
           providerBinding: this.providerBinding ?? null,
+          publicHttps: this.publicHttps,
         }),
       )
       .digest("hex");
@@ -373,7 +397,11 @@ export class EgressPolicy {
         upstream: { ip: "127.0.0.1", port: service.loopbackPort },
       };
     }
-    if (isReserved(address)) return deny("reserved-range");
+    if (
+      isReserved(address) ||
+      (this.publicHttps && isDocumentationAddress(address))
+    )
+      return deny("reserved-range");
 
     const upstream = { ip: address, port };
     const names = this.dnsPins.namesFor(sandbox, address);
@@ -405,6 +433,18 @@ export class EgressPolicy {
         channel: "egress",
         upstream,
       };
+    if (this.publicHttps && port === 443) {
+      const publicName = names.find(isPublicDnsName);
+      if (publicName !== undefined)
+        return {
+          decision: "allow",
+          reasonCode: "public-https",
+          hostname: publicName,
+          channel: "egress",
+          upstream,
+        };
+      if (names.length === 0) return deny("unpinned-ip");
+    }
     return deny(
       names.length === 0 && allowedHosts.length > 0
         ? "unpinned-ip"
@@ -446,6 +486,8 @@ export class EgressPolicy {
         };
       if (this.allow.some((entry) => entry.hostname === hostname))
         return { decision: "allow", reasonCode: "allowlisted-host", hostname };
+      if (this.publicHttps && isPublicDnsName(hostname))
+        return { decision: "allow", reasonCode: "public-https", hostname };
     }
     return {
       decision: "deny",

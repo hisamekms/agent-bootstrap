@@ -689,7 +689,7 @@ test("a new audit database uses schema 11 and records provider egress", (t) => {
   const reopened = new SqliteAudit(filename, { readonly: true });
   t.after(() => reopened.close());
   assert.equal(reopened.read(id).at(-1)?.operation, "provider.egress");
-  assert.equal(reopened.schemaVersion, 11);
+  assert.equal(reopened.schemaVersion, 12);
 });
 
 const { Database } = createRequire(import.meta.url)("bun:sqlite") as {

@@ -44,7 +44,7 @@ function fixture(t: TestContext): string {
 
 function legacy(
   filename: string,
-  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10,
+  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11,
 ): void {
   const db = new Database(filename, { create: true });
   try {
@@ -153,11 +153,11 @@ function v5Appends(audit: SqliteAudit): (() => void)[] {
   ];
 }
 
-test("fresh v9 stores and reopens every kind of evidence", (t) => {
+test("fresh v12 stores and reopens every kind of evidence", (t) => {
   const filename = fixture(t);
   const audit = new SqliteAudit(filename);
   t.after(() => audit.close());
-  assert.equal(audit.schemaVersion, 11);
+  assert.equal(audit.schemaVersion, 12);
   assert.equal(audit.isV5Writable, true);
   audit.append(started);
   audit.claimRequest(claim);
@@ -165,7 +165,7 @@ test("fresh v9 stores and reopens every kind of evidence", (t) => {
   audit.close();
 
   withDb(filename, (db) => {
-    assert.equal(db.query("PRAGMA user_version").get()?.user_version, 11);
+    assert.equal(db.query("PRAGMA user_version").get()?.user_version, 12);
     assert.equal(
       db
         .query("SELECT response_code FROM network_events WHERE phase = 'dns'")
@@ -343,7 +343,7 @@ test("read-only v4 is preserved and write-open upgrades without changing existin
 
   const writer = new SqliteAudit(filename);
   t.after(() => writer.close());
-  assert.equal(writer.schemaVersion, 11);
+  assert.equal(writer.schemaVersion, 12);
   assert.deepEqual(writer.readExecution(invocationId), expected);
   assert.equal(writer.claimRequest(claim).replayed, true);
   writer.appendExecutionContext(context);
@@ -681,7 +681,7 @@ test("v5 upgrade preserves existing history, the sequence watermark and append-o
 
   const audit = new SqliteAudit(filename);
   t.after(() => audit.close());
-  assert.equal(audit.schemaVersion, 11);
+  assert.equal(audit.schemaVersion, 12);
   assert.deepEqual(audit.readSince({}), oldRows);
   audit.append({
     invocationId,
@@ -747,7 +747,7 @@ test("v6 upgrade preserves Concierge detail and accepts Bun profile evidence", (
 
   const audit = new SqliteAudit(filename);
   t.after(() => audit.close());
-  assert.equal(audit.schemaVersion, 11);
+  assert.equal(audit.schemaVersion, 12);
   audit.append({
     invocationId,
     kind: "operation.requested",
@@ -774,7 +774,7 @@ test("audit v7 migration preserves evidence and adds Provisioner events", (t) =>
   });
   const audit = new SqliteAudit(filename);
   t.after(() => audit.close());
-  assert.equal(audit.schemaVersion, 11);
+  assert.equal(audit.schemaVersion, 12);
   audit.append({
     invocationId,
     role: "Provisioner",
@@ -809,7 +809,7 @@ test("v9 upgrade preserves the audit sequence and accepts bun-glibc", (t) => {
   });
   const audit = new SqliteAudit(filename);
   t.after(() => audit.close());
-  assert.equal(audit.schemaVersion, 11);
+  assert.equal(audit.schemaVersion, 12);
   audit.append({
     invocationId,
     kind: "operation.requested",
@@ -897,4 +897,74 @@ test("v11 rejects the unused Researcher disclosure shape on read and write", (t)
   });
   assert.throws(() => audit.read(invocationId), /read-failed/);
   assert.throws(() => new SqliteAudit(filename), /open-failed/);
+});
+
+test("v11 network migration preserves rows, sequence and append-only checks", (t) => {
+  const filename = fixture(t);
+  legacy(filename, 11);
+  withDb(filename, (db) => {
+    db.query(
+      `
+      INSERT INTO network_events
+        (sequence, recorded_at, invocation_id, sandbox_id, flow_id, phase, protocol,
+          hostname, decision, policy_id, reason_code, qtype, answer_ips, response_code)
+      VALUES (25, ?, ?, ?, ?, 'dns', 'udp', ?, 'allow', ?, 'allowlisted-host', 28, '[]', 'NOERROR')
+    `,
+    ).run(
+      new Date().toISOString(),
+      invocationId,
+      sandboxId,
+      dns.queryId,
+      dns.qname,
+      digest,
+    );
+    db.exec(
+      "UPDATE sqlite_sequence SET seq = 30 WHERE name = 'network_events'",
+    );
+  });
+
+  const legacyReader = new SqliteAudit(filename, { readonly: true });
+  assert.equal(legacyReader.schemaVersion, 11);
+  const original = legacyReader.readExecution(invocationId).networkEvents;
+  legacyReader.close();
+
+  const writer = new SqliteAudit(filename);
+  t.after(() => writer.close());
+  assert.equal(writer.schemaVersion, 12);
+  assert.deepEqual(writer.readExecution(invocationId).networkEvents, original);
+  writer.appendDnsQuery({
+    ...dns,
+    queryId: randomUUID(),
+    reasonCode: "public-https",
+  });
+  writer.appendNetwork({
+    ...network,
+    channel: "egress",
+    reasonCode: "public-https",
+  });
+  writer.close();
+  withDb(filename, (db) => {
+    assert.throws(
+      () => db.exec("UPDATE network_events SET hostname = NULL"),
+      /append-only/,
+    );
+    assert.throws(() => db.exec("DELETE FROM network_events"), /append-only/);
+  });
+  const reader = new SqliteAudit(filename, { readonly: true });
+  t.after(() => reader.close());
+  assert.deepEqual(
+    reader
+      .readExecution(invocationId)
+      .networkEvents.map((row) => [
+        row.sequence,
+        row.phase,
+        "reasonCode" in row ? row.reasonCode : undefined,
+      ]),
+    [
+      [25, "dns", "allowlisted-host"],
+      [31, "dns", "public-https"],
+      [32, "requested", undefined],
+      [33, "decided", "public-https"],
+    ],
+  );
 });

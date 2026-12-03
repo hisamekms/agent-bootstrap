@@ -55,6 +55,8 @@ const REFUSAL_DRAIN_MS = 250;
 const DNS_TIMEOUT_MS = 5000;
 const MAX_EARLY_DATA_BYTES = 65536;
 const MAX_ANSWER_TTL = 300;
+const MAX_PUBLIC_DNS_NAMES = 256;
+
 type EndReason = NetworkFinishedInput["endReason"];
 type Result = NetworkFinishedInput["result"];
 export type QuarantineReason =
@@ -180,6 +182,8 @@ export class EgressGateway {
   readonly #username = Buffer.from(this.username);
   readonly #password = Buffer.from(randomBytes(32).toString("hex"));
   readonly #pinScope = randomUUID();
+  /** Public DNS names and the number of queries in flight for each. */
+  readonly #publicDnsNames = new Map<string, number>();
   readonly #source = new SequenceSource("egress-gateway");
   readonly #options: EgressGatewayOptions;
   readonly #identity: Pick<NetworkInput, "invocationId" | "sandboxId">;
@@ -947,6 +951,21 @@ export class EgressGateway {
     ).catch(() => {});
   }
 
+  #reservePublicDnsName(hostname: string): boolean {
+    const existing = this.#publicDnsNames.get(hostname);
+    if (
+      existing === undefined &&
+      this.#publicDnsNames.size >= MAX_PUBLIC_DNS_NAMES
+    ) {
+      const live = this.#options.policy.dnsPins.liveNames(this.#pinScope);
+      for (const [name, pending] of this.#publicDnsNames)
+        if (pending === 0 && !live.has(name)) this.#publicDnsNames.delete(name);
+      if (this.#publicDnsNames.size >= MAX_PUBLIC_DNS_NAMES) return false;
+    }
+    this.#publicDnsNames.set(hostname, (existing ?? 0) + 1);
+    return true;
+  }
+
   async #answerDns(
     bytes: Uint8Array,
     protocol: "tcp" | "udp",
@@ -987,10 +1006,22 @@ export class EgressGateway {
     }
     if (!this.#admit(1)) return;
 
+    const policy = this.#options.policy;
+    const dnsDecision = policy.decideDns({ qname, qtype: question.qtype });
+    // Reserve before any await so concurrent A and AAAA queries share one slot.
+    const reservedPublicName =
+      dnsDecision.reasonCode === "public-https" &&
+      this.#reservePublicDnsName(dnsDecision.hostname);
+    const decision =
+      dnsDecision.reasonCode === "public-https" && !reservedPublicName
+        ? ({
+            decision: "deny",
+            reasonCode: "capacity",
+            response: "REFUSED",
+          } as const)
+        : dnsDecision;
     this.#dnsQueries++;
     try {
-      const policy = this.#options.policy;
-      const decision = policy.decideDns({ qname, qtype: question.qtype });
       const maxBytes =
         protocol === "tcp" ? DNS_MAX_MESSAGE_BYTES : DNS_UDP_REPLY_BYTES;
       const response: DnsResponse =
@@ -1040,7 +1071,10 @@ export class EgressGateway {
         return;
       }
       settled?.();
-      this.#observe("network.dns.query", query);
+      this.#observe(
+        "network.dns.query",
+        query as RuntimeEventPayloads["network.dns.query"],
+      );
       if (this.#closing || this.quarantined || !clientAvailable()) return;
       const sent = await send(reply);
       if (
@@ -1059,6 +1093,8 @@ export class EgressGateway {
           );
       }
     } finally {
+      if (reservedPublicName)
+        this.#publicDnsNames.set(qname, this.#publicDnsNames.get(qname)! - 1);
       this.#dnsQueries--;
     }
   }

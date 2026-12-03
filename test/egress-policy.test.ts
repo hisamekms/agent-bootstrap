@@ -4,6 +4,7 @@ import {
   canonicalizeIp,
   DnsPinTable,
   EgressPolicy,
+  gatewayPolicyDigest,
   HOST_SERVICE_NAME,
 } from "../src/egress-policy.ts";
 
@@ -142,6 +143,7 @@ describe("egress policy", () => {
     "127.0.0.1",
     "127.255.255.254",
     "169.254.1.2",
+    "169.254.169.254",
     "172.31.255.255",
     "192.0.0.0",
     "192.0.0.255",
@@ -162,11 +164,14 @@ describe("egress policy", () => {
     "2001:0:4136:e378:8000:63bf:3fff:fdd2",
     "fc00::1",
     "fd42:6d73:62:1::1",
+    "fd00::1",
     "fe80::1",
     "febf::1",
     "ff02::1",
     "::ffff:172.16.0.5",
+    "::ffff:10.0.0.1",
     "64:ff9b::ac10:5",
+    "64:ff9b::a00:1",
     "::ffff:127.0.0.1",
     "64:ff9b::7f00:1",
     "::ffff:169.254.169.254",
@@ -190,7 +195,96 @@ describe("egress policy", () => {
         channel: "egress",
         upstream: null,
       });
+      const publicPolicy = new EgressPolicy(
+        { allow: [], publicHttps: true },
+        policy.dnsPins,
+      );
+      assert.equal(
+        publicPolicy.decideConnect({ ip, port: 443, sandbox }).reasonCode,
+        "reserved-range",
+      );
     });
+
+  test("public HTTPS denies pinned documentation addresses", () => {
+    const policy = new EgressPolicy({ allow: [], publicHttps: true });
+    for (const ip of [
+      "192.0.2.1",
+      "198.51.100.1",
+      "203.0.113.1",
+      "2001:db8::1",
+      "::ffff:192.0.2.1",
+      "64:ff9b::cb00:7101",
+    ]) {
+      policy.dnsPins.pin(sandbox, hostname, ip, 60);
+      assert.equal(
+        policy.decideConnect({ ip, port: 443, sandbox }).reasonCode,
+        "reserved-range",
+      );
+    }
+  });
+
+  test("public HTTPS accepts only A and AAAA queries for public DNS names", () => {
+    const policy = new EgressPolicy({ allow: [], publicHttps: true });
+    for (const qtype of [1, 28])
+      assert.deepEqual(
+        policy.decideDns({ qname: "API.EXAMPLE.TEST.", qtype }),
+        { decision: "allow", reasonCode: "public-https", hostname },
+      );
+    for (const qtype of [5, 12, 16, 65, 255])
+      assert.equal(
+        policy.decideDns({ qname: hostname, qtype }).reasonCode,
+        "dns-type-refused",
+      );
+    for (const qname of [
+      "intranet",
+      "localhost",
+      "sub.localhost",
+      "host.local",
+      "example.internal",
+      "example.agent-bootstrap.internal.",
+      HOST_SERVICE_NAME,
+      "1.0.0.127.in-addr.arpa",
+      "0.ip6.arpa",
+      "bad_label.example",
+      "bad..example",
+      publicIp,
+    ])
+      assert.equal(
+        policy.decideDns({ qname, qtype: 1 }).reasonCode,
+        "dns-not-allowlisted",
+        qname,
+      );
+  });
+
+  test("public HTTPS requires a live sandbox pin and TCP port 443", () => {
+    let now = 0;
+    const pins = new DnsPinTable(() => now);
+    const policy = new EgressPolicy({ allow: [], publicHttps: true }, pins);
+    const destination = { ip: publicIp, port: 443, sandbox };
+    assert.equal(policy.decideConnect(destination).reasonCode, "unpinned-ip");
+    pins.pin(sandbox, hostname, publicIp, 1);
+    assert.deepEqual(policy.decideConnect(destination), {
+      decision: "allow",
+      reasonCode: "public-https",
+      hostname,
+      channel: "egress",
+      upstream: { ip: publicIp, port: 443 },
+    });
+    assert.equal(
+      policy.decideConnect({ ...destination, sandbox: "sandbox-b" }).reasonCode,
+      "unpinned-ip",
+    );
+    assert.equal(
+      policy.decideConnect({ ...destination, port: 8443 }).reasonCode,
+      "not-allowlisted",
+    );
+    assert.equal(
+      policy.decideConnect({ ...destination, protocol: "udp" }).reasonCode,
+      "udp-refused",
+    );
+    now = 1000;
+    assert.equal(policy.decideConnect(destination).reasonCode, "unpinned-ip");
+  });
 
   const examples: [string, string | undefined][] = [
     ["::ffff:93.184.215.14", publicIp],
@@ -271,6 +365,7 @@ describe("egress policy", () => {
         { hostname: provider, port: 8443 },
       ],
       providerBinding,
+      publicHttps: true,
       allowIps: [{ ip: publicIp, port: 443 }],
     });
     const destination = { ip: publicIp, port: 443, sandbox };
@@ -411,6 +506,36 @@ describe("egress policy", () => {
         channel: "host-service",
         upstream: { ip: "127.0.0.1", port: 8080 },
       },
+    );
+  });
+
+  test("public HTTPS preserves configured host services and changes both fingerprints", () => {
+    const config = {
+      allow: [],
+      hostServices: [
+        {
+          ip: hostServiceIp,
+          hostname: HOST_SERVICE_NAME,
+          port: 80,
+          loopbackPort: 8080,
+        },
+      ],
+    };
+    const baseline = new EgressPolicy(config);
+    const policy = new EgressPolicy({ ...config, publicHttps: true });
+    assert.notEqual(policy.policyId, baseline.policyId);
+    assert.notEqual(gatewayPolicyDigest(policy), gatewayPolicyDigest(baseline));
+    assert.deepEqual(
+      policy.decideConnect({ ip: hostServiceIp, port: 80, sandbox }),
+      baseline.decideConnect({ ip: hostServiceIp, port: 80, sandbox }),
+    );
+    assert.deepEqual(
+      policy.decideDns({ qname: HOST_SERVICE_NAME, qtype: 1 }),
+      baseline.decideDns({ qname: HOST_SERVICE_NAME, qtype: 1 }),
+    );
+    assert.equal(
+      baseline.decideDns({ qname: hostname, qtype: 1 }).reasonCode,
+      "dns-not-allowlisted",
     );
   });
 

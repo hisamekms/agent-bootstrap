@@ -226,7 +226,7 @@ test("required mode creates the durably bound sandbox and samples its original h
     ],
   });
   t.after(() => observed.close());
-  assert.equal(observed.audit.schemaVersion, 11);
+  assert.equal(observed.audit.schemaVersion, 12);
   assert.deepEqual(Object.keys(observed.runtime), ["sampleResources"]);
   assert.deepEqual(f.calls, ["gateway.open", "gateway.close"]);
   const run = await observed.host.runWorker(
