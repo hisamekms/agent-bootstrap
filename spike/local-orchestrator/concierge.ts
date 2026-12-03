@@ -60,6 +60,7 @@ import {
   resolveClaudeModel,
   userStateDirectory,
 } from "../../src/local-orchestrator/claude-config.ts";
+import { matchesResearchCredential } from "../../src/local-orchestrator/credential-scan.ts";
 import { createClaudePolicy } from "../../src/local-orchestrator/claude-policy.ts";
 import { selectsCodex } from "../../src/local-orchestrator/codex-executor.ts";
 import {
@@ -92,7 +93,11 @@ import {
 import { createTelemetry } from "../../src/telemetry.ts";
 import { VolumeError } from "../../src/volumes/volume.ts";
 import { unsafeInputSymlinkNext } from "../../src/workspace-tree.ts";
-import { secretTestWarnings } from "../../src/local-orchestrator/secret-launch.ts";
+import {
+  secretTestWarnings,
+  secretVariable,
+  withActorSecret,
+} from "../../src/local-orchestrator/secret-launch.ts";
 
 const usage =
   "Usage: bun run spike/local-orchestrator/concierge.ts --run [--continue] [--mode <m>] [--target <path>] [--claude-auth <mode>]";
@@ -509,13 +514,42 @@ async function launchConcierge(
           ? `Inspect proposals and approvals from another host terminal with ${operatorCli}`
           : "Inspect proposals and approvals with the operator CLI and the same --target argument.",
       );
+    const researcherVariable = secretVariable(effective.config, "Researcher");
+    const researcherAuth =
+      auth.mode === "external" && researcherVariable
+        ? ({ mode: "secret-file", variable: researcherVariable } as const)
+        : auth;
     setStage("open audited host");
     observed = await createObservedHost({
       config,
       auditPath,
       msb,
       profiles,
-      claude,
+      claude: volumeShell
+        ? claude
+        : {
+            ...claude,
+            researcher: {
+              model,
+              tools: claudeCodeTools(install, "alpine", researcherAuth),
+              ...(researcherAuth.mode === "secret-file" && {
+                secret: {
+                  variable: researcherAuth.variable,
+                  run: (consume) =>
+                    withActorSecret(
+                      effective.config,
+                      userStateDirectory(target.env),
+                      researcherAuth.variable,
+                      baseImage,
+                      repoRoot,
+                      consume,
+                    ),
+                },
+              }),
+              matchesCredential: (text) =>
+                matchesResearchCredential(text, credential),
+            },
+          },
       ...(codex
         ? {
             gatewayHosts: [

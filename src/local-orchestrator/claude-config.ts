@@ -17,7 +17,7 @@ export const CLAUDE_ACTORS = [
   "Executor",
   "Reviewer",
 ] as const;
-export type ClaudeActor = (typeof CLAUDE_ACTORS)[number];
+export type ClaudeActor = (typeof CLAUDE_ACTORS)[number] | "Researcher";
 export type ClaudeAuthMode = "api-key" | "external";
 const CLAUDE_PATTERN_CODES = [
   "auth-required",

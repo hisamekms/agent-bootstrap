@@ -239,7 +239,7 @@ export interface SandboxSpec {
    * credential substituted for a guest placeholder in the Authorization
    * header. The guest sees only `$<secretEnv>`, set to a placeholder. */
   readonly provider?: SandboxProvider;
-  /** Immutable host-provided snapshot, mounted under /review. */
+  /** Host-provided snapshot placed under /review. */
   readonly readOnlyFiles?: readonly SandboxFile[];
   readonly interactive?: InteractiveSandbox;
   /** Operator-only terminal mounts, including an empty list for a bare shell. */
@@ -255,6 +255,8 @@ export interface SandboxSpec {
   readonly maxLifetimeMs?: number;
   /** Assigned by the trusted host for an offline Verification command. */
   readonly verification?: true;
+  /** Assigned by the trusted host for a mount-free Researcher VM. */
+  readonly researcher?: true;
   /** Assigned by the trusted host for a Task Worker or Task Reviewer
    * command, which the Task flow bounds by the approved Task budget. It raises the
    * adapter's command and lifetime ceilings to the Task execution limit. */

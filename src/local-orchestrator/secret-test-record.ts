@@ -39,7 +39,9 @@ function containment(
     .update(
       JSON.stringify({
         launcher: secretFileLauncherTemplate(commitMessageRequired, true),
-        settings: (["Planner", "Executor", "Reviewer"] as const).map((actor) =>
+        settings: (
+          ["Planner", "Executor", "Reviewer", "Researcher"] as const
+        ).map((actor) =>
           managedClaudeSettings(
             actor,
             actor === "Executor" && SECRET_EXECUTOR_SHELL,

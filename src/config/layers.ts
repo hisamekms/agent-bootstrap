@@ -114,7 +114,7 @@ export interface MountDeclaration {
 export interface SecretDefinition {
   readonly keychainService: string;
 }
-const secretActors = ["Planner", "Executor", "Reviewer"] as const;
+const secretActors = ["Planner", "Executor", "Reviewer", "Researcher"] as const;
 export type SecretActor = (typeof secretActors)[number];
 export interface SecretEnvGrant {
   readonly secret: string;
@@ -1159,7 +1159,7 @@ export function parseConfig(
       )
         invalid(
           `${path}.actors`,
-          "Expected a nonempty list of distinct Planner, Executor or Reviewer actors.",
+          "Expected a nonempty list of distinct Planner, Executor, Reviewer or Researcher actors.",
           next,
         );
     }
@@ -1561,7 +1561,7 @@ function validateSecretGrants(
           `${actor} can receive one secret variable per run.`,
           fix,
         );
-      if (harnesses[actor] !== "claude")
+      if (actor !== "Researcher" && harnesses[actor] !== "claude")
         invalid(
           actorPath,
           `${actor} must use the Claude adapter for secret grants.`,

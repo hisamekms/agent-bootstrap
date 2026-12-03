@@ -543,7 +543,7 @@ function mountArgs(spec: SandboxSpec): string[] {
   if (spec.claudeManagedSettings !== undefined) {
     if (spec.claude !== true || !isMountHostPath(spec.claudeManagedSettings))
       invalid();
-    if (!spec.claudeSecretSocket)
+    if (!spec.claudeSecretSocket && spec.researcher !== true)
       args.push(
         "--mount-file",
         `${spec.claudeManagedSettings}:${CLAUDE_MANAGED_PATH}:ro`,
@@ -1095,8 +1095,25 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     const requestedInteractive = spec.interactive;
     const verification = spec.verification === true;
     const taskExecution = spec.taskExecution === true;
+    const researcher = spec.researcher === true;
+    if (
+      researcher &&
+      (profileName !== "base" ||
+        spec.claude !== true ||
+        spec.readOnlyFiles?.length !== 1 ||
+        spec.repository !== undefined ||
+        spec.files !== undefined ||
+        spec.environment !== undefined ||
+        spec.mounts !== undefined ||
+        spec.debugMounts !== undefined ||
+        requestedInteractive !== undefined ||
+        verification ||
+        taskExecution)
+    )
+      invalid();
     if (
       (spec.verification !== undefined && !verification) ||
+      (spec.researcher !== undefined && !researcher) ||
       (spec.taskExecution !== undefined && !taskExecution) ||
       (taskExecution &&
         (verification ||
@@ -1146,6 +1163,11 @@ export class MicrosandboxRuntime implements SandboxRuntime {
             : MICROSANDBOX_LIMITS.maxLifetimeMs,
     );
     const tools = checkTools(spec.tools ?? [], secretSocket !== undefined);
+    if (
+      researcher &&
+      tools.some((tool) => tool.guestPath === CLAUDE_MANAGED_STAGING)
+    )
+      invalid();
     const { args: networkArgs, gateway, provider } = this.#network(spec);
     const netRuleDigest = digestNetworkArgs([...networkArgs, ...channels]);
     if (
@@ -1227,6 +1249,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         return { path, bytes: new Uint8Array(bytes) };
       });
     });
+    if (researcher && snapshots[1]?.[0]?.path !== "question.json") invalid();
     if (repository) await checkRepository(repository);
     let state: State | undefined;
     let directory: string | undefined;
@@ -1297,7 +1320,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
       }
       let stagedTree: string | undefined;
       let stagedManaged: string | undefined;
-      if (secretSocket && managed) {
+      if ((secretSocket || researcher) && managed) {
         checkClaudeManagedSettings(managed);
         stagedManaged = join(directory, "claude-managed-settings.json");
         await copyFile(managed, stagedManaged);
@@ -1445,7 +1468,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         "--copy-dir",
         `${workspace}:/workspace`,
         ...(readOnly.length
-          ? secretSocket
+          ? secretSocket || researcher
             ? ["--copy-dir", `${review}:/review`]
             : ["--mount-dir", `${review}:/review:ro`]
           : []),

@@ -10,11 +10,14 @@ import {
   type CodexFailureCode,
 } from "./codex-exec.ts";
 import {
+  claudeCodeCommand,
+  claudeCodeProvider,
   claudeMountArgv,
   CLAUDE_MANAGED_PATH,
   claudeWorkerMessage,
   parseClaudeCodeResult,
   parseClaudeWorkerResult,
+  RESEARCH_QUESTION_MAX_BYTES,
   splitClaudeFailureStderr,
   splitClaudeWorkerStderr,
 } from "./claude-code.ts";
@@ -32,7 +35,12 @@ import type { Config, EgressActor, MountDeclaration } from "./config/layers.ts";
 import { ConfigError } from "./config/messages.ts";
 import { VolumeError } from "./volumes/volume.ts";
 import { readFileSync } from "node:fs";
-import type { CredentialScanner } from "./local-orchestrator/credential-scan.ts";
+import {
+  builtInCredentialScanner,
+  matchesResearchCredential,
+  screenResearchText,
+  type CredentialScanner,
+} from "./local-orchestrator/credential-scan.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { types } from "node:util";
 import type {
@@ -62,6 +70,8 @@ import {
   isConciergeVolumeName,
   isSandboxCancellation,
   isTerminalSize,
+  MODEL_COMMAND_TIMEOUT_MS,
+  MODEL_LIFETIME_MS,
   permitsProviderHeader,
   sameProvider,
   SandboxRuntimeError,
@@ -106,6 +116,7 @@ import type {
   SandboxRuntime,
   SandboxSession,
   SandboxSpec,
+  SandboxTool,
   AttachedTerminal,
   TerminalAttachment,
   TerminalCommand,
@@ -188,6 +199,15 @@ export interface ReviewerRun {
   readonly response?: Uint8Array;
   readonly code?: RunFailureCode;
   readonly failure?: ActorFailure;
+}
+
+export interface ResearcherInput {
+  /** Additional credential values resolved by the trusted caller for screening only. */
+  readonly screenSecrets?: readonly Uint8Array[];
+  readonly question: string;
+  readonly callerExecutionId: string;
+  readonly timeoutMs: number;
+  readonly maxLifetimeMs: number;
 }
 
 export interface CoordinatorSessionPlan {
@@ -313,6 +333,26 @@ export interface ClaudeHostPolicy {
   readonly mounts?: Config["mounts"];
   readonly egress?: Config["egress"];
   readonly scan?: CredentialScanner | undefined;
+  /** Trusted installation for the disposable Researcher VM. */
+  readonly researcher?:
+    | {
+        readonly model: string;
+        readonly tools: readonly SandboxTool[];
+        /** Matches credentials already held by the launcher without disclosing them. */
+        readonly matchesCredential?: (text: string) => boolean;
+        /** Installed by the launcher only for an explicit Researcher secretEnv grant. */
+        readonly secret?: {
+          readonly variable: string;
+          run(
+            consume: (
+              options: Required<Pick<TrustedHostRunOptions, "secretFile">> & {
+                readonly secretTest: "passed";
+              },
+            ) => Promise<ReviewerRun>,
+          ): Promise<ReviewerRun>;
+        };
+      }
+    | undefined;
   readonly errors?: readonly ClaudeErrorPattern[] | undefined;
   managedSettings(
     actor: ClaudeActor,
@@ -325,7 +365,7 @@ export interface ClaudeHostPolicy {
   beginMount?:
     | ((
         mount: MountDeclaration & { name: string },
-        holder: ClaudeActor | "operator shell",
+        holder: Exclude<ClaudeActor, "Researcher"> | "operator shell",
         ensureAudit: () => void,
         deadline: number,
       ) => Promise<MountLease>)
@@ -368,6 +408,10 @@ type Invoke = {
   readonly interactiveSignal?: AbortSignal;
   readonly shellMount?: string;
   readonly debugEgress?: readonly HostPort[];
+  readonly research?: Pick<
+    ResearcherInput,
+    "question" | "callerExecutionId" | "screenSecrets"
+  >;
 } & (
   | {
       readonly command: SandboxCommand;
@@ -422,6 +466,18 @@ function resourceKind(
   if (outcome === "cancelled") return "forced-termination";
 }
 
+export class ResearcherAuthUnavailableError extends ConfigError {
+  readonly code = "researcher-auth-unavailable";
+
+  constructor() {
+    super(
+      "secretEnv",
+      "Researcher has no Claude credential in external mode.",
+      "Grant a Claude credential variable to Researcher via secretEnv, or use a provider API key.",
+    );
+  }
+}
+
 export class HostAuditError extends Error {
   readonly invocationId: string;
 
@@ -449,6 +505,40 @@ function scopeRequestText(bytes: Uint8Array): string[] {
     // The integration validator will reject malformed evidence.
     return [];
   }
+}
+
+function parseResearchReport(text: string) {
+  const invalid = () => new Error("Invalid Researcher report");
+  const answer = JSON.parse(text) as {
+    report?: unknown;
+    sources?: unknown;
+  } | null;
+  if (
+    !answer ||
+    typeof answer !== "object" ||
+    Object.keys(answer).length !== 2 ||
+    typeof answer.report !== "string" ||
+    Buffer.byteLength(answer.report) > 24 * 1024 ||
+    !Array.isArray(answer.sources) ||
+    answer.sources.length > 32
+  )
+    throw invalid();
+  const sources = answer.sources.map((source: unknown) => {
+    if (
+      !source ||
+      typeof source !== "object" ||
+      Object.keys(source).length !== 2 ||
+      !("url" in source) ||
+      typeof source.url !== "string" ||
+      !source.url.startsWith("https://") ||
+      !URL.canParse(source.url) ||
+      !("title" in source) ||
+      typeof source.title !== "string"
+    )
+      throw invalid();
+    return { url: source.url, title: source.title };
+  });
+  return { report: answer.report, sources };
 }
 
 /** Executes isolated roles. Only Worker may request bounded collection. */
@@ -522,6 +612,21 @@ export class TrustedHost {
         egress: claude.egress,
         errors: claude.errors,
       }),
+      researcher: claude.researcher && {
+        model: claude.researcher.model,
+        tools: structuredClone(claude.researcher.tools),
+        ...(claude.researcher.secret && {
+          secret: {
+            variable: claude.researcher.secret.variable,
+            run: claude.researcher.secret.run.bind(claude.researcher.secret),
+          },
+        }),
+        ...(claude.researcher.matchesCredential && {
+          matchesCredential: claude.researcher.matchesCredential.bind(
+            claude.researcher,
+          ),
+        }),
+      },
       managedSettings: claude.managedSettings.bind(claude),
       note: claude.note.bind(claude),
       scan: claude.scan?.bind(claude),
@@ -630,6 +735,110 @@ export class TrustedHost {
     options?: TrustedHostRunOptions,
   ): Promise<ReviewerRun> {
     return this.#readOnly("Planner", plan, id, context, options);
+  }
+
+  async runResearcher(input: ResearcherInput): Promise<ReviewerRun> {
+    if (
+      Reflect.ownKeys(input).some(
+        (key) =>
+          key !== "question" &&
+          key !== "callerExecutionId" &&
+          key !== "timeoutMs" &&
+          key !== "maxLifetimeMs" &&
+          key !== "screenSecrets",
+      )
+    )
+      throw new Error(
+        "Researcher accepts only a question, caller execution ID, timeouts and host screening values",
+      );
+    const {
+      question,
+      callerExecutionId,
+      timeoutMs,
+      maxLifetimeMs,
+      screenSecrets,
+    } = input;
+    if (
+      typeof question !== "string" ||
+      !question.isWellFormed() ||
+      Buffer.byteLength(question) > RESEARCH_QUESTION_MAX_BYTES ||
+      !question.trim()
+    )
+      throw new Error("Researcher question must be 1 to 8192 UTF-8 bytes");
+    parseExecutionContext({ executionId: callerExecutionId });
+    if (
+      !Number.isSafeInteger(timeoutMs) ||
+      timeoutMs < 1 ||
+      timeoutMs > MODEL_COMMAND_TIMEOUT_MS ||
+      !Number.isSafeInteger(maxLifetimeMs) ||
+      maxLifetimeMs < timeoutMs ||
+      maxLifetimeMs > MODEL_LIFETIME_MS
+    )
+      throw new Error("Invalid Researcher timeouts");
+    if (!this.#required) throw new Error("Researcher requires durable audit");
+    if (
+      Object.values(this.#claude?.mounts ?? {}).some((mount) =>
+        mount.actors.includes("Researcher"),
+      )
+    )
+      throw new Error("Researcher cannot use mounts");
+    const harness = this.#claude?.researcher;
+    if (!harness)
+      throw new Error("Researcher requires a configured Claude harness");
+    const external =
+      this.#claude?.auth === "external" || this.#claude?.auth === "secret-file";
+    const secret = external ? harness.secret : undefined;
+    if (external && !secret) throw new ResearcherAuthUnavailableError();
+    const auth = secret
+      ? ({ mode: "secret-file", variable: secret.variable } as const)
+      : ({ mode: "api-key", credential: "host-secret" } as const);
+    const provider =
+      auth.mode === "api-key" ? claudeCodeProvider(auth) : undefined;
+    const id = randomUUID();
+    const screeningValues = screenSecrets?.map((value) => Buffer.from(value));
+    const run = async (
+      options?: TrustedHostRunOptions,
+    ): Promise<ReviewerRun> => {
+      const { outcome, response, code } = await this.#invoke({
+        id,
+        role: "Researcher",
+        sandbox: {
+          claude: true,
+          tools: harness.tools,
+          ...(provider ? { provider } : {}),
+          maxLifetimeMs,
+          readOnlyFiles: [
+            {
+              path: "question.json",
+              bytes: Buffer.from(JSON.stringify({ question })),
+            },
+          ],
+        },
+        command: claudeCodeCommand(
+          { role: "Researcher", model: harness.model, timeoutMs },
+          auth,
+        ),
+        research: {
+          question,
+          callerExecutionId,
+          ...(screeningValues ? { screenSecrets: screeningValues } : {}),
+        },
+        context: undefined,
+        options,
+        plan: { collectPaths: [] },
+      });
+      return {
+        id,
+        outcome,
+        ...(outcome === "ok" && response ? { response } : {}),
+        ...(code ? { code } : {}),
+      };
+    };
+    try {
+      return await (secret ? secret.run(run) : run());
+    } finally {
+      for (const value of screeningValues ?? []) value.fill(0);
+    }
   }
 
   /** Only the trusted host supplies control files; no repository or workspace
@@ -1232,7 +1441,10 @@ export class TrustedHost {
       throw new Error(
         "Task execution sandboxes are assigned by the trusted host",
       );
+    if ("researcher" in sandbox)
+      throw new Error("Researcher sandboxes are assigned by the trusted host");
     if (role === "Verification" && "plan" in input) sandbox.verification = true;
+    if (role === "Researcher") sandbox.researcher = true;
     // The Task flow bounds its Worker and Reviewer commands by the approved
     // Task budget; other roles and runs keep the adapter's model-role ceilings.
     if (
@@ -1310,7 +1522,10 @@ export class TrustedHost {
       (auth !== "secret-file" ||
         !secretFile ||
         secretFile.variable !== secretVariable ||
-        (role !== "Worker" && role !== "Reviewer" && role !== "Planner") ||
+        (role !== "Worker" &&
+          role !== "Reviewer" &&
+          role !== "Planner" &&
+          role !== "Researcher") ||
         !("plan" in input) ||
         !audit ||
         sandbox.provider ||
@@ -1323,7 +1538,7 @@ export class TrustedHost {
     if (claude && auth === "external" && sandbox.provider)
       throw new Error("External mode requires plain audited egress");
     const addedHosts =
-      role === "Verification"
+      role === "Verification" || role === "Researcher"
         ? []
         : (
             this.#claude?.egress?.[
@@ -1407,24 +1622,32 @@ export class TrustedHost {
       ? { hostname: provider.host, port: provider.port ?? 443 }
       : undefined;
     const policy =
-      audit &&
-      (input.debugEgress ||
-        providerBinding ||
-        hostServices?.length ||
-        plainHosts.length)
+      role === "Researcher"
         ? new EgressPolicy({
-            allow: [
-              ...(input.debugEgress ?? []),
-              ...(providerBinding ? [providerBinding] : []),
-              ...(role === "Concierge" && !shellMount && auth !== "external"
-                ? CONCIERGE_EXTRA_EGRESS
-                : []),
-              ...plainHosts.map((hostname) => ({ hostname, port: 443 })),
-            ],
+            // Researcher egress is scoped here for the public HTTPS follow-up.
+            allow: providerBinding
+              ? [providerBinding]
+              : [{ hostname: "api.anthropic.com", port: 443 }],
             ...(providerBinding ? { providerBinding } : {}),
-            ...(hostServices ? { hostServices } : {}),
           })
-        : undefined;
+        : audit &&
+            (input.debugEgress ||
+              providerBinding ||
+              hostServices?.length ||
+              plainHosts.length)
+          ? new EgressPolicy({
+              allow: [
+                ...(input.debugEgress ?? []),
+                ...(providerBinding ? [providerBinding] : []),
+                ...(role === "Concierge" && !shellMount && auth !== "external"
+                  ? CONCIERGE_EXTRA_EGRESS
+                  : []),
+                ...plainHosts.map((hostname) => ({ hostname, port: 443 })),
+              ],
+              ...(providerBinding ? { providerBinding } : {}),
+              ...(hostServices ? { hostServices } : {}),
+            })
+          : undefined;
     const policyDigest = policy && gatewayPolicyDigest(policy);
     const sandboxId = audit ? `bootstrap-${randomUUID()}` : undefined;
 
@@ -1511,6 +1734,18 @@ export class TrustedHost {
       }
       throw new ClaudeRunError("credential-leak");
     };
+    const screenResearch = (...sources: readonly string[]) =>
+      screenResearchText(
+        claude?.scan ?? builtInCredentialScanner,
+        (text) =>
+          (typeof text === "string" &&
+            claude?.researcher?.matchesCredential?.(text) === true) ||
+          secretFile?.matches(text) === true ||
+          input.research?.screenSecrets?.some((secret) =>
+            matchesResearchCredential(text, secret),
+          ) === true,
+        ...sources,
+      );
     const screenError = (error: unknown) =>
       screen(
         "journal-error",
@@ -1690,6 +1925,28 @@ export class TrustedHost {
           context,
         });
 
+      if (!failure && input.research) {
+        const { question, callerExecutionId } = input.research;
+        try {
+          await screenResearch(question);
+        } catch (error) {
+          report(error);
+          failure = { error };
+        }
+        if (!failure)
+          await append({
+            kind: "policy.gray-allowed",
+            detail: {
+              category: "research-disclosure",
+              questionDigest: createHash("sha256")
+                .update(question)
+                .digest("hex"),
+              questionBytes: Buffer.byteLength(question),
+              callerExecutionId,
+            },
+          });
+      }
+
       if (!failure && secretFile && sandbox.repository) {
         try {
           await checkSecretWorkspaceArchive(sandbox.repository.tree);
@@ -1715,12 +1972,14 @@ export class TrustedHost {
             sandbox.claudeSecretSocket = secretFile.hostPath;
             sandbox.claudeManagedSettingsDigest = settingsDigest;
           }
+          if (role === "Researcher" && settingsDigest)
+            sandbox.claudeManagedSettingsDigest = settingsDigest;
           const files = sandbox.readOnlyFiles ?? [];
-          if (files.length)
+          if (files.length && role !== "Researcher")
             await claude?.scan?.(
               ...files.flatMap(({ path, bytes }) => [path, bytes]),
             );
-          if (mounted.length) {
+          if (mounted.length && actor !== "Researcher") {
             const deadline = performance.now() + 30_000;
             for (const mount of mounted.sort(
               (a, b) =>
@@ -2311,6 +2570,7 @@ export class TrustedHost {
               kind,
             }),
           );
+        let reportBlocked: "config-invalid" | "credential-leak" | undefined;
         if (secretFile) {
           try {
             if (secretLeak) throw new ClaudeRunError("credential-leak");
@@ -2328,43 +2588,42 @@ export class TrustedHost {
               outcome = "failed";
           } catch (error) {
             if (error instanceof HostAuditError) throw error;
+            if (
+              input.research &&
+              outcome === "ok" &&
+              (secretLeak === "guest-output" ||
+                secretLeak === "result-envelope")
+            )
+              reportBlocked = "credential-leak";
             report(error);
             result = undefined;
           }
         }
-        await finish("sandbox.exec", outcome);
-        emit(
-          "process.exited",
-          {
-            outcome: executionOutcome(outcome),
-            signal: null,
-            ...exit,
-            durationMs,
-          },
-          operationId,
-        );
-        if (kind) emit("resource.limit_exceeded", { kind }, operationId);
-
-        if (claude?.scan && result) {
-          try {
-            const answer = parseClaudeCodeResult(result.stdout)?.text;
-            const workerAnswer =
-              role === "Worker"
-                ? parseClaudeWorkerResult(result.stderr)?.text
-                : undefined;
-            await claude.scan(
-              result.stdout,
-              diagnosticWithheld
-                ? (process.result?.stderr ?? result.stderr)
-                : result.stderr,
-              answer ?? "",
-              workerAnswer ?? "",
-            );
-          } catch (error) {
-            report(error);
-            result = undefined;
-          }
-        }
+        const finishExec = async () => {
+          if (reportBlocked)
+            await append({
+              kind: "operation.denied",
+              operation: "sandbox.exec",
+              outcome: "denied",
+              detail: {
+                category: "research-report-blocked",
+                code: reportBlocked,
+              },
+            });
+          else await finish("sandbox.exec", outcome);
+          emit(
+            "process.exited",
+            {
+              outcome: executionOutcome(outcome),
+              signal: null,
+              ...exit,
+              durationMs,
+            },
+            operationId,
+          );
+          if (kind) emit("resource.limit_exceeded", { kind }, operationId);
+        };
+        if (!input.research) await finishExec();
 
         const publishWorkerStderr = (result: ExecResult) => {
           if (role !== "Worker" || !input.options?.onWorkerStderr) return;
@@ -2378,35 +2637,100 @@ export class TrustedHost {
             // Worker diagnostics are best effort.
           }
         };
-        if (!secretFile && result) publishWorkerStderr(result);
 
-        // The guest controls this exit status. The egress audit observes TCP
-        // connections and cannot corroborate an HTTP credential rejection.
-        if (
-          siwcWorker &&
-          result?.status === "exited" &&
-          result.exitCode === codexAuthExitCode
-        )
-          code = "codex-auth";
+        // A research run defers its exec record until the report is checked;
+        // write it even if an unexpected error escapes that span.
+        try {
+          const scanOutput =
+            claude?.scan ??
+            (role === "Researcher" ? builtInCredentialScanner : undefined);
+          if (scanOutput && result) {
+            try {
+              const answer = parseClaudeCodeResult(result.stdout)?.text;
+              const workerAnswer =
+                role === "Worker"
+                  ? parseClaudeWorkerResult(result.stderr)?.text
+                  : undefined;
+              await scanOutput(
+                result.stdout,
+                diagnosticWithheld
+                  ? (process.result?.stderr ?? result.stderr)
+                  : result.stderr,
+                answer ?? "",
+                workerAnswer ?? "",
+              );
+            } catch (error) {
+              if (input.research && outcome === "ok") {
+                reportBlocked =
+                  error instanceof ClaudeRunError &&
+                  error.code === "credential-leak"
+                    ? "credential-leak"
+                    : "config-invalid";
+              }
+              report(error);
+              result = undefined;
+            }
+          }
 
-        if (sandbox.claude && result && result.status === "exited") {
-          const parsed =
-            role === "Worker"
-              ? (parseClaudeWorkerResult(result.stderr) ??
-                parseClaudeCodeResult(result.stdout))
-              : parseClaudeCodeResult(result.stdout);
-          if (outcome === "failed" || parsed?.isError) {
-            code = await classifyClaudeFailure(
-              result.stdout,
-              claude?.errors ?? [],
-            );
-            if (!code && parsed?.isError)
+          if (!secretFile && result) publishWorkerStderr(result);
+
+          // The guest controls this exit status. The egress audit observes TCP
+          // connections and cannot corroborate an HTTP credential rejection.
+          if (
+            siwcWorker &&
+            result?.status === "exited" &&
+            result.exitCode === codexAuthExitCode
+          )
+            code = "codex-auth";
+
+          if (sandbox.claude && result && result.status === "exited") {
+            const parsed =
+              role === "Worker"
+                ? (parseClaudeWorkerResult(result.stderr) ??
+                  parseClaudeCodeResult(result.stdout))
+                : parseClaudeCodeResult(result.stdout);
+            if (outcome === "failed" || parsed?.isError) {
               code = await classifyClaudeFailure(
-                Buffer.from(parsed.text),
+                result.stdout,
                 claude?.errors ?? [],
               );
-            if (parsed?.isError) outcome = "failed";
+              if (!code && parsed?.isError)
+                code = await classifyClaudeFailure(
+                  Buffer.from(parsed.text),
+                  claude?.errors ?? [],
+                );
+              if (parsed?.isError) outcome = "failed";
+            }
           }
+
+          if (input.research) {
+            if (outcome === "ok" && result) {
+              try {
+                const answer = parseClaudeCodeResult(result.stdout);
+                if (!answer) throw new Error("Invalid Researcher result");
+                const answerReport = parseResearchReport(answer.text);
+                await screenResearch(
+                  answerReport.report,
+                  ...answerReport.sources.flatMap(({ url, title }) => [
+                    url,
+                    title,
+                  ]),
+                );
+                response = Buffer.from(JSON.stringify(answerReport));
+              } catch (error) {
+                if (error instanceof HostAuditError) throw error;
+                reportBlocked =
+                  error instanceof ClaudeRunError &&
+                  error.code === "credential-leak"
+                    ? "credential-leak"
+                    : "config-invalid";
+                report(error);
+                result = undefined;
+              }
+            }
+          }
+        } finally {
+          if (input.research) await finishExec();
         }
 
         const selectedStepCount =
@@ -2514,7 +2838,7 @@ export class TrustedHost {
         if (outcome === "ok" && result && "plan" in input) {
           const request =
             role === "Worker" ? guestRequest(result.stdout) : "none";
-          if (role !== "Worker") response = result.stdout;
+          if (role !== "Worker" && !input.research) response = result.stdout;
           if (
             request === "collect" &&
             (input.plan.collectPaths.length > 0 || input.plan.collectTree)

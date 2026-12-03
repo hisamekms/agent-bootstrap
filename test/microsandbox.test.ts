@@ -29,6 +29,7 @@ import {
   MicrosandboxRuntime,
 } from "../src/microsandbox.ts";
 import { RoutingSandboxRuntime } from "../src/routing-runtime.ts";
+import { SECRET_FILE_PORT } from "../src/secret-file.ts";
 import { configuredVerification } from "../src/local-orchestrator/verification.ts";
 import {
   selectVerificationSteps,
@@ -461,6 +462,40 @@ test("readOnlyFiles stage regular files only under the /review mount", async (t)
     assert.equal(await readFile(staged, "utf8"), target);
     assert.ok((await lstat(link)).isSymbolicLink());
     assert.equal(await readFile(target, "utf8"), "outside review");
+  } finally {
+    await f.runtime.destroy(handle);
+  }
+  await assertCleanup(f);
+});
+
+test("Researcher copies its question and managed settings without host mounts", async (t) => {
+  const f = await fixture(t);
+  const managed = join(dirname(f.config.home), "managed.json");
+  await writeFile(managed, "{}", { mode: 0o600 });
+  const handle = await f.runtime.create({
+    researcher: true,
+    claude: true,
+    readOnlyFiles: [{ path: "question.json", bytes: bytes("{}") }],
+    claudeManagedSettings: managed,
+    claudeManagedSettingsDigest: createHash("sha256")
+      .update("{}")
+      .digest("hex"),
+  });
+  try {
+    const create = (await f.events()).find(({ args }) => args[0] === "create");
+    assert.ok(create?.workspace);
+    assert.ok(!create.args.includes("--mount-dir"));
+    assert.ok(!create.args.includes("--mount-file"));
+    const staging = dirname(create.workspace);
+    const review = join(staging, "review");
+    assert.ok(create.args.includes(`${review}:/review`));
+    assert.ok(
+      create.args.includes(
+        `${join(staging, "claude-managed-settings.json")}:/tmp/claude-managed-settings.json`,
+      ),
+    );
+    assert.deepEqual(await readdir(review), ["question.json"]);
+    assert.equal(await readFile(join(review, "question.json"), "utf8"), "{}");
   } finally {
     await f.runtime.destroy(handle);
   }
@@ -2155,6 +2190,41 @@ async function interactiveFixture(t: TestContext) {
   } as const;
   return { ...f, runtime, root, spec, interactive, socketAvailable };
 }
+
+test("Researcher can use a bound secret socket while keeping question staging mount-free", async (t) => {
+  const { runtime, root, interactive, events, socketAvailable } =
+    await interactiveFixture(t);
+  const managed = join(root, "managed.json");
+  await writeFile(managed, "{}", { mode: 0o600 });
+  const spec = {
+    researcher: true,
+    claude: true,
+    readOnlyFiles: [{ path: "question.json", bytes: bytes("{}") }],
+    claudeManagedSettings: managed,
+    claudeManagedSettingsDigest: createHash("sha256")
+      .update("{}")
+      .digest("hex"),
+    claudeSecretSocket: interactive.vsock.hostPath,
+  } as const;
+  await assert.rejects(runtime.create(spec), /invalid-input/);
+  if (!socketAvailable)
+    return t.skip("Unix socket bind is blocked by the execution sandbox");
+  const handle = await createBound(runtime, {
+    ...spec,
+    egressGateway: gateway,
+  });
+  try {
+    const create = (await events()).find(({ args }) => args[0] === "create");
+    assert.ok(create);
+    assert.ok(
+      create.args.includes(`${spec.claudeSecretSocket}:${SECRET_FILE_PORT}`),
+    );
+    assert.ok(!create.args.includes("--mount-dir"));
+    assert.ok(create.args.some((arg) => arg.endsWith(":/review")));
+  } finally {
+    await runtime.destroy(handle);
+  }
+});
 
 test("non-interactive digest still hashes the original network argv", async (t) => {
   const { runtime } = await fixture(t);

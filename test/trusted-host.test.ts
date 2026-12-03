@@ -3,7 +3,10 @@ import {
   CLAUDE_WORKER_USAGE_MARKER,
   claudeCodeCommand,
 } from "../src/claude-code.ts";
-import { createCredentialScanner } from "../src/local-orchestrator/credential-scan.ts";
+import {
+  createCredentialScanner,
+  matchesResearchCredential,
+} from "../src/local-orchestrator/credential-scan.ts";
 import {
   createClaudePolicy,
   managedClaudeSettings,
@@ -45,6 +48,7 @@ import {
 } from "../src/sandbox-runtime.ts";
 import {
   HostAuditError,
+  ResearcherAuthUnavailableError,
   TrustedHost,
   type BoundSandboxRuntime,
   type HostObservabilityAudit,
@@ -666,7 +670,7 @@ test("Coordinator session failures are audited in order and keep their codes", a
   assert.deepEqual(calls, ["create", "destroy"]);
 });
 
-test("a new audit database uses schema 9 and records provider egress", (t) => {
+test("a new audit database uses schema 11 and records provider egress", (t) => {
   const filename = fixture(t);
   const audit = new SqliteAudit(filename);
   const id = randomUUID();
@@ -685,7 +689,7 @@ test("a new audit database uses schema 9 and records provider egress", (t) => {
   const reopened = new SqliteAudit(filename, { readonly: true });
   t.after(() => reopened.close());
   assert.equal(reopened.read(id).at(-1)?.operation, "provider.egress");
-  assert.equal(reopened.schemaVersion, 10);
+  assert.equal(reopened.schemaVersion, 11);
 });
 
 const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
@@ -1542,6 +1546,486 @@ function observedFixture(
     },
   };
 }
+
+const researchInput = {
+  question: "公開済みのリリースノートはどこにありますか？",
+  callerExecutionId: randomUUID(),
+  timeoutMs: 1000,
+  maxLifetimeMs: 2000,
+};
+
+function researchFixture(
+  t: { after(fn: () => void): void },
+  overrides?: Partial<BoundSandboxRuntime>,
+  failWrite?: string,
+  policy?: Partial<NonNullable<TrustedHostOptions["claude"]>>,
+) {
+  const settings = fixture(t) + ".settings";
+  writeFileSync(settings, JSON.stringify(managedClaudeSettings("Researcher")));
+  return observedFixture(t, overrides, failWrite, {
+    claude: {
+      auth: "api-key",
+      researcher: { model: "fixture", tools: [] },
+      managedSettings(actor) {
+        assert.equal(actor, "Researcher");
+        return settings;
+      },
+      note() {},
+      ...policy,
+    },
+  });
+}
+
+test("only Researcher managed settings enable built-in web tools", () => {
+  const research = managedClaudeSettings("Researcher");
+  assert.deepEqual(research.permissions.allow, ["WebSearch", "WebFetch"]);
+  assert.equal(research.skipWebFetchPreflight, true);
+  for (const tool of ["Read", "Write", "Edit", "Bash", "Agent"])
+    assert.ok(research.permissions.deny.includes(tool));
+  assert.equal(research.autoMemoryEnabled, false);
+  assert.equal(research.allowManagedMcpServersOnly, true);
+  assert.deepEqual(research.allowedMcpServers, []);
+  for (const actor of [
+    "Concierge",
+    "Planner",
+    "Executor",
+    "Reviewer",
+  ] as const) {
+    for (const auth of [undefined, "secret-file"] as const) {
+      const settings = managedClaudeSettings(actor, false, [], auth);
+      assert.ok(!Object.hasOwn(settings, "skipWebFetchPreflight"));
+      for (const tool of ["WebSearch", "WebFetch"]) {
+        assert.ok(!settings.permissions.allow.includes(tool));
+        if (auth || actor === "Concierge")
+          assert.ok(settings.permissions.deny.includes(tool));
+      }
+    }
+  }
+});
+
+test("Researcher runs with only question.json and audited provider egress", async (t) => {
+  const reply = JSON.stringify({
+    report: "Fixture report",
+    sources: [{ url: "https://example.com", title: "Fixture" }],
+  });
+  const { host, calls, db, fake, filename } = researchFixture(
+    t,
+    {
+      netRuleDigest(spec) {
+        assert.equal(spec.researcher, true);
+        assert.equal(spec.maxLifetimeMs, researchInput.maxLifetimeMs);
+        assert.deepEqual(spec.readOnlyFiles, [
+          {
+            path: "question.json",
+            bytes: Buffer.from(
+              JSON.stringify({ question: researchInput.question }),
+            ),
+          },
+        ]);
+        for (const key of [
+          "repository",
+          "files",
+          "mounts",
+          "environment",
+          "claudeSecretSocket",
+        ])
+          assert.ok(!Object.hasOwn(spec, key), key);
+        assert.ok(spec.claudeManagedSettings);
+        return ruleDigest;
+      },
+      async exec(_handle, command) {
+        assert.equal(command.timeoutMs, researchInput.timeoutMs);
+        assert.match(command.argv[2]!, /--tools 'WebSearch,WebFetch'/);
+        assert.ok(!command.argv.join(" ").includes(researchInput.question));
+        return {
+          status: "exited",
+          exitCode: 0,
+          stdout: Buffer.from(JSON.stringify({ result: reply })),
+          stderr: Buffer.alloc(0),
+        };
+      },
+    },
+    undefined,
+    { egress: { Researcher: ["other.example:443"] } },
+  );
+  const run = await host.runResearcher(researchInput);
+  assert.equal(run.outcome, "ok");
+  assert.deepEqual(run.response, Buffer.from(reply));
+  assert.notEqual(run.id, researchInput.callerExecutionId);
+  assert.deepEqual(fake.opened?.policy.allow, [
+    { hostname: "api.anthropic.com", port: 443 },
+  ]);
+  assert.ok(
+    calls.indexOf("policy.gray-allowed") < calls.indexOf("gateway.open"),
+  );
+  assert.ok(calls.indexOf("gateway.open") < calls.indexOf("create"));
+  assert.ok(calls.includes("destroy"));
+  assert.ok(!calls.includes("collect"));
+  const events = db.read(run.id);
+  assert.ok(events.every(({ role }) => role === "Researcher"));
+  assert.deepEqual(
+    events.find(({ kind }) => kind === "policy.gray-allowed")?.detail,
+    {
+      category: "research-disclosure",
+      callerExecutionId: researchInput.callerExecutionId,
+      questionDigest: createHash("sha256")
+        .update(researchInput.question)
+        .digest("hex"),
+      questionBytes: Buffer.byteLength(researchInput.question),
+    },
+  );
+  assert.ok(!JSON.stringify(events).includes(researchInput.question));
+  const root = realpathSync(dirname(filename));
+  exportAudit(filename, root);
+  const auditDir = join(root, "audit");
+  const disclosure = readdirSync(auditDir)
+    .filter((name) => name.endsWith(".jsonl"))
+    .flatMap((name) =>
+      readFileSync(join(auditDir, name), "utf8").trimEnd().split("\n"),
+    )
+    .map((line) => JSON.parse(line))
+    .find(({ action }) => action === "policy.gray-allowed");
+  assert.equal(disclosure?.actor, "Researcher");
+  assert.equal(disclosure?.phase, "decision");
+  assert.equal(disclosure?.result, "allow");
+});
+
+test("Researcher bounds questions by their UTF-8 byte length", async (t) => {
+  const { host, calls, db } = researchFixture(t);
+  const question = "界".repeat(2730) + "ab";
+  for (const invalid of [question + "c", "", "\ud800"])
+    await assert.rejects(
+      host.runResearcher({ ...researchInput, question: invalid }),
+      /8192 UTF-8 bytes/,
+    );
+  assert.equal(calls.length, 0);
+  const run = await host.runResearcher({ ...researchInput, question });
+  const disclosure = db
+    .read(run.id)
+    .find(({ kind }) => kind === "policy.gray-allowed");
+  const detail = disclosure?.detail;
+  assert.ok(detail && "questionBytes" in detail);
+  assert.equal(detail.questionBytes, 8192);
+  assert.ok(calls.includes("create"));
+});
+
+test("Researcher refuses extra inputs and mounts before launch", async (t) => {
+  const { host, calls } = researchFixture(t);
+  for (const extra of [
+    { repository: { gitDir: "/repo", tree: "/tree" } },
+    { mounts: [] },
+    { instructionLayers: [] },
+    { memory: [] },
+    { secretGrants: {} },
+    { taskId: randomUUID() },
+    { goalTitle: "A Goal" },
+    { command: plan.command },
+  ]) {
+    await assert.rejects(
+      host.runResearcher({ ...researchInput, ...extra }),
+      /Researcher accepts only/,
+    );
+  }
+  const mounted = researchFixture(t, undefined, undefined, {
+    mounts: {
+      fixture: {
+        volume: "fixture",
+        dir: "fixture",
+        path: "/mnt/fixture",
+        actors: ["Researcher"],
+      },
+    },
+  });
+  await assert.rejects(
+    mounted.host.runResearcher(researchInput),
+    /Researcher cannot use mounts/,
+  );
+  assert.deepEqual(mounted.calls, []);
+  assert.deepEqual(calls, []);
+});
+
+test("external Researcher requires its own explicit secret grant before launch", async (t) => {
+  const { host, calls } = researchFixture(t, undefined, undefined, {
+    auth: "external",
+  });
+  await assert.rejects(host.runResearcher(researchInput), (error) => {
+    assert.ok(error instanceof ResearcherAuthUnavailableError);
+    assert.equal(error.code, "researcher-auth-unavailable");
+    assert.match(
+      error.next,
+      /Grant a Claude credential variable to Researcher via secretEnv, or use a provider API key/,
+    );
+    return true;
+  });
+  assert.deepEqual(calls, []);
+});
+
+test("external Researcher uses audited secret delivery with its configured variable", async (t) => {
+  const secret = secretRunFixture(t);
+  const { host, db, fake } = researchFixture(
+    t,
+    {
+      netRuleDigest(spec) {
+        assert.equal(spec.researcher, true);
+        assert.equal(spec.claudeSecretSocket, secret.channel.hostPath);
+        assert.equal(spec.provider, undefined);
+        assert.equal(spec.mounts, undefined);
+        return ruleDigest;
+      },
+      async exec(_handle, command) {
+        assert.equal(command.claudeSecretVariable, secret.channel.variable);
+        await secret.deliver();
+        return {
+          status: "exited",
+          exitCode: 0,
+          stdout: Buffer.from(
+            JSON.stringify({ result: '{"report":"ok","sources":[]}' }),
+          ),
+          stderr: Buffer.alloc(0),
+        };
+      },
+    },
+    undefined,
+    {
+      auth: "external",
+      researcher: {
+        model: "fixture",
+        tools: [],
+        secret: {
+          variable: secret.channel.variable,
+          run: (consume) =>
+            consume({ secretFile: secret.channel, secretTest: "passed" }),
+        },
+      },
+    },
+  );
+  const run = await host.runResearcher(researchInput);
+  assert.equal(run.outcome, "ok");
+  assert.deepEqual(fake.opened?.policy.allow, [
+    { hostname: "api.anthropic.com", port: 443 },
+  ]);
+  const events = db.read(run.id);
+  assert.ok(
+    events.some(
+      ({ kind, detail }) =>
+        kind === "invocation.started" &&
+        detail &&
+        "authMode" in detail &&
+        detail.authMode === "secret-file",
+    ),
+  );
+  assert.deepEqual(
+    events.flatMap(({ detail }) =>
+      detail && "event" in detail ? [detail.event] : [],
+    ),
+    ["secret.served", "secret.delivery"],
+  );
+  assert.ok(!JSON.stringify(events).includes(secret.value.toString()));
+});
+
+test("Researcher screens the question and requires a durable disclosure record", async (t) => {
+  const { host, calls } = researchFixture(t, undefined, "policy.gray-allowed");
+  const screened = await host.runResearcher({
+    ...researchInput,
+    question: "Bearer\t" + "a".repeat(30),
+  });
+  assert.equal(screened.code, "credential-leak");
+  assert.ok(!calls.includes("policy.gray-allowed"));
+  await assert.rejects(host.runResearcher(researchInput), HostAuditError);
+  assert.ok(calls.includes("policy.gray-allowed"));
+  for (const call of ["gateway.open", "create", "exec"])
+    assert.ok(!calls.includes(call));
+});
+
+test("Researcher screens encoded questions and matches a host-held credential", async (t) => {
+  const opaque = "fixture-provider-value-1234567890";
+  const { host, calls } = researchFixture(t, undefined, undefined, {
+    researcher: {
+      model: "fixture",
+      tools: [],
+      matchesCredential: (text) => matchesResearchCredential(text, opaque),
+    },
+  });
+  for (const question of [
+    "Bearer%20" + "a".repeat(30),
+    Buffer.from("Bearer " + "a".repeat(30)).toString("base64"),
+    Buffer.from(opaque).toString("base64url"),
+  ]) {
+    const run = await host.runResearcher({ ...researchInput, question });
+    assert.equal(run.code, "credential-leak");
+  }
+  assert.ok(!calls.includes("policy.gray-allowed"));
+  assert.ok(!calls.includes("gateway.open"));
+  assert.ok(!calls.includes("create"));
+});
+
+test("Researcher screens caller secrets in raw and decoded questions before any disclosure", async (t) => {
+  const { host, calls, db } = researchFixture(t);
+  const value = "fixture + caller / private credential";
+  const screenSecrets = [
+    Buffer.alloc(0),
+    Buffer.from(value),
+    Buffer.from([0xff, 0xfe, 0x2b, 0xfd]),
+  ];
+  for (const question of [
+    value,
+    encodeURIComponent(value),
+    "token=%ff%fe+%fd",
+    value.replace("+", String.raw`\u002b`),
+    Buffer.from("prefix " + value + " suffix").toString("base64url"),
+  ]) {
+    const run = await host.runResearcher({
+      ...researchInput,
+      question,
+      screenSecrets,
+    });
+    assert.equal(run.code, "credential-leak");
+    assert.ok(!JSON.stringify(db.read(run.id)).includes(question));
+  }
+  for (const call of ["policy.gray-allowed", "gateway.open", "create", "exec"])
+    assert.ok(!calls.includes(call));
+});
+
+test("Researcher withholds malformed reports and credential matches", async (t) => {
+  let answer: string;
+  const opaque = "fixture-value";
+  let exitCode = 0;
+  const callerSecret = "fixture caller credential / unrelated";
+  const { host, db } = researchFixture(
+    t,
+    {
+      async exec() {
+        return {
+          status: "exited",
+          exitCode,
+          stdout: Buffer.from(JSON.stringify({ result: answer })),
+          stderr: Buffer.alloc(0),
+        };
+      },
+    },
+    undefined,
+    {
+      researcher: {
+        model: "fixture",
+        tools: [],
+        matchesCredential: (text) => matchesResearchCredential(text, opaque),
+      },
+    },
+  );
+  for (const [text, code] of [
+    ["{}\n{}", "config-invalid"],
+    [
+      JSON.stringify({
+        report: "",
+        sources: [
+          {
+            url:
+              "https://example.com/token" +
+              Buffer.from(opaque).toString("base64url") +
+              "suffix",
+            title: "",
+          },
+        ],
+      }),
+      "credential-leak",
+    ],
+    [
+      JSON.stringify({ report: "界".repeat(8193), sources: [] }),
+      "config-invalid",
+    ],
+    [
+      JSON.stringify({
+        report: "",
+        sources: Array(33).fill({ url: "https://example.com", title: "" }),
+      }),
+      "config-invalid",
+    ],
+    [
+      JSON.stringify({
+        report: "",
+        sources: [{ url: "http://example.com", title: "" }],
+      }),
+      "config-invalid",
+    ],
+    [
+      '{"report":"Bearer\\u0020' + "a".repeat(30) + '","sources":[]}',
+      "credential-leak",
+    ],
+    [
+      JSON.stringify({
+        report: "",
+        sources: [
+          {
+            url: "https://example.com",
+            title: encodeURIComponent(callerSecret),
+          },
+        ],
+      }),
+      "credential-leak",
+    ],
+  ] as const) {
+    answer = text;
+    const bytes = Buffer.from(callerSecret);
+    const pending = host.runResearcher({
+      ...researchInput,
+      screenSecrets: [bytes],
+    });
+    bytes.fill(0);
+    const run = await pending;
+    assert.equal(run.outcome, "failed");
+    assert.equal(run.code, code);
+    assert.equal(run.response, undefined);
+    const events = db.read(run.id);
+    const exec = events.filter(({ operation }) => operation === "sandbox.exec");
+    assert.deepEqual(
+      exec.map(({ kind }) => kind),
+      ["operation.requested", "operation.allowed", "operation.denied"],
+    );
+    assert.deepEqual(exec.at(-1)?.detail, {
+      category: "research-report-blocked",
+      code,
+    });
+    assert.ok(!JSON.stringify(events).includes(callerSecret));
+  }
+  exitCode = 1;
+  answer = "ordinary process failure";
+  const failed = await host.runResearcher(researchInput);
+  assert.equal(failed.outcome, "failed");
+  assert.ok(
+    db
+      .read(failed.id)
+      .some(
+        ({ kind, operation, outcome }) =>
+          kind === "operation.finished" &&
+          operation === "sandbox.exec" &&
+          outcome === "failed",
+      ),
+  );
+  assert.ok(
+    !db.read(failed.id).some(({ kind }) => kind === "operation.denied"),
+  );
+});
+
+test("Researcher fails closed if the report denial cannot be written", async (t) => {
+  const { host, calls } = researchFixture(
+    t,
+    {
+      async exec() {
+        return {
+          status: "exited",
+          exitCode: 0,
+          stdout: Buffer.from("invalid envelope"),
+          stderr: Buffer.alloc(0),
+        };
+      },
+    },
+    "operation.denied sandbox.exec",
+  );
+  await assert.rejects(host.runResearcher(researchInput), HostAuditError);
+  assert.ok(calls.includes("operation.denied sandbox.exec"));
+  assert.ok(!calls.includes("operation.finished sandbox.exec"));
+  assert.ok(calls.includes("destroy"));
+});
 
 function secretRunFixture(t: { after(fn: () => void): void }) {
   const settings = fixture(t) + ".settings";
