@@ -291,7 +291,7 @@ export function claudeCodeGuestSetup(
   const bashSetup =
     guest === "alpine"
       ? `    printf '${packages}\\n' | sha256sum -c - >/dev/null
-    apk add --no-network --no-cache /tmp/apk-*.apk >/dev/null 2>&1 </dev/null
+    apk add --no-network --no-cache --repositories-file /dev/null /tmp/apk-*.apk >/dev/null 2>&1 </dev/null
 `
       : "";
   return `    printf '%s  ${CLAUDE_CODE.guestPath}\\n' '${CLAUDE_CODE_BUILDS[guest].sha256}' | sha256sum -c - >/dev/null
