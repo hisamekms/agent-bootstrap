@@ -61,6 +61,8 @@ import {
   userStateDirectory,
 } from "../../src/local-orchestrator/claude-config.ts";
 import { matchesResearchCredential } from "../../src/local-orchestrator/credential-scan.ts";
+import { ResearchService } from "../../src/local-orchestrator/research.ts";
+import { readKeychainSecretWithoutPrompt } from "../../src/secret-file.ts";
 import { createClaudePolicy } from "../../src/local-orchestrator/claude-policy.ts";
 import { selectsCodex } from "../../src/local-orchestrator/codex-executor.ts";
 import {
@@ -437,6 +439,15 @@ async function launchConcierge(
   let credential = provider
     ? await fromKeychain(effective.keychainService)
     : "";
+  const activeSecrets = new Map<Buffer, string | undefined>();
+  const retainSecret = (service: string | undefined, value: Uint8Array) => {
+    const copy = Buffer.from(value);
+    activeSecrets.set(copy, service);
+    return () => {
+      activeSecrets.delete(copy);
+      copy.fill(0);
+    };
+  };
   setStage("configure audited host");
   const claude = createClaudePolicy(
     volumeShell
@@ -543,6 +554,8 @@ async function launchConcierge(
                       baseImage,
                       repoRoot,
                       consume,
+                      undefined,
+                      retainSecret,
                     ),
                 },
               }),
@@ -572,7 +585,16 @@ async function launchConcierge(
                     if (!observed) throw new Error("Audited host unavailable");
                     return siwcSandboxCredential(observed.audit, (hooks) =>
                       siwcProvider({ checkout: bootstrapRoot, ...hooks }),
-                    ).withAccessToken(consume, invocationId);
+                    ).withAccessToken(async (value) => {
+                      const bytes = Buffer.from(value);
+                      const release = retainSecret(undefined, bytes);
+                      bytes.fill(0);
+                      try {
+                        return await consume(value);
+                      } finally {
+                        release();
+                      }
+                    }, invocationId);
                   },
                 },
               },
@@ -596,6 +618,37 @@ async function launchConcierge(
     }
     if (!store) throw new Error("Concierge state unavailable");
     const host = observed.host;
+    const grantServices = new Set(
+      Object.values(effective.config.secretEnv ?? {}).flatMap(({ secret }) => {
+        const definition = effective.config.secrets?.[secret];
+        return definition ? [definition.keychainService] : [];
+      }),
+    );
+    const research = new ResearchService({
+      store,
+      host,
+      ...(scan && { scan }),
+      tryVmJobSlot: () => tryStartVmJob(target.env),
+      knownSecrets() {
+        const values: Buffer[] = [...activeSecrets.keys()].map((value) =>
+          Buffer.from(value),
+        );
+        const heldServices = new Set(activeSecrets.values());
+        if (credential) {
+          values.push(Buffer.from(credential));
+          heldServices.add(effective.keychainService);
+        }
+        // The Codex provider only loads its credential during an authorized run.
+        let unavailable = codex && !heldServices.has(undefined) ? 1 : 0;
+        for (const service of grantServices) {
+          if (heldServices.has(service)) continue;
+          const value = readKeychainSecretWithoutPrompt(service);
+          if (value) values.push(value);
+          else unavailable++;
+        }
+        return { values, unavailable };
+      },
+    });
     setStage("open operator API");
     store.configureHumanReview(
       goalHumanReviewReader(
@@ -667,6 +720,8 @@ async function launchConcierge(
         {
           host,
           store: apiOptions.store,
+          research,
+          retainSecret,
           snapshot: snapshotConciergeRepo,
           liveBaseProvider: publishProvider,
           ...(scan ? { scan } : {}),

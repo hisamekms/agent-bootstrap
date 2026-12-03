@@ -66,6 +66,7 @@ export async function withActorSecret<T>(
     secretTest: "passed";
   }) => Promise<T>,
   read = readKeychainSecret,
+  retain?: (service: string, value: Uint8Array) => () => void,
 ): Promise<T> {
   const key = `secretEnv.${variable}`;
   const grant = config.secretEnv?.[variable];
@@ -94,19 +95,25 @@ export async function withActorSecret<T>(
       "Check the configured Keychain item for your account and retry.",
     );
   });
-  let delivery: SecretFileDelivery;
+  let release: (() => void) | undefined;
   try {
-    delivery = await openSecretFileDelivery(root, variable, value);
-  } finally {
-    value.fill(0);
-  }
-  try {
-    return await run({ secretFile: delivery, secretTest: "passed" });
-  } finally {
+    let delivery: SecretFileDelivery;
     try {
-      await delivery.close();
+      release = retain?.(definition.keychainService, value);
+      delivery = await openSecretFileDelivery(root, variable, value);
     } finally {
-      delivery.clearScreen();
+      value.fill(0);
     }
+    try {
+      return await run({ secretFile: delivery, secretTest: "passed" });
+    } finally {
+      try {
+        await delivery.close();
+      } finally {
+        delivery.clearScreen();
+      }
+    }
+  } finally {
+    release?.();
   }
 }

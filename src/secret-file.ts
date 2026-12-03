@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { chmod, mkdtemp, realpath, rm } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
+import { createRequire } from "node:module";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { isSafeCredentialVariable } from "./sandbox-runtime.ts";
@@ -48,6 +49,93 @@ export function readKeychainSecret(service: string): Promise<Buffer> {
       },
     );
   });
+}
+
+type KeychainFfi = {
+  dlopen(
+    path: string,
+    definitions: Record<string, { args: string[]; returns: string }>,
+  ): {
+    close(): void;
+    symbols: Record<string, (...args: (number | null)[]) => number>;
+  };
+  ptr(buffer: Buffer): number;
+  toArrayBuffer(pointer: number, offset: number, bytes: number): ArrayBuffer;
+};
+
+/** An ACL or locked keychain can make a secret unavailable for screening. */
+export function readKeychainSecretWithoutPrompt(
+  service: string,
+): Buffer | undefined {
+  if (process.platform !== "darwin") return;
+  try {
+    const { dlopen, ptr, toArrayBuffer } = createRequire(import.meta.url)(
+      "bun:ffi",
+    ) as KeychainFfi;
+    const library = dlopen(
+      "/System/Library/Frameworks/Security.framework/Security",
+      {
+        SecKeychainGetUserInteractionAllowed: { args: ["ptr"], returns: "i32" },
+        SecKeychainSetUserInteractionAllowed: { args: ["u8"], returns: "i32" },
+        SecKeychainFindGenericPassword: {
+          args: ["ptr", "u32", "ptr", "u32", "ptr", "ptr", "ptr", "ptr"],
+          returns: "i32",
+        },
+        SecKeychainItemFreeContent: { args: ["ptr", "ptr"], returns: "i32" },
+      },
+    );
+    try {
+      const {
+        SecKeychainGetUserInteractionAllowed: getInteraction,
+        SecKeychainSetUserInteractionAllowed: setInteraction,
+        SecKeychainFindGenericPassword: find,
+        SecKeychainItemFreeContent: free,
+      } = library.symbols;
+      const interaction = Buffer.alloc(1);
+      const name = Buffer.from(service);
+      const account = Buffer.from(userInfo().username);
+      const length = Buffer.alloc(4);
+      const data = Buffer.alloc(8);
+      if (getInteraction!(ptr(interaction)) !== 0 || setInteraction!(0) !== 0)
+        return;
+      // No asynchronous work while interaction is disabled in this process.
+      try {
+        if (
+          find!(
+            null,
+            name.length,
+            ptr(name),
+            account.length,
+            ptr(account),
+            ptr(length),
+            ptr(data),
+            null,
+          ) !== 0
+        )
+          return;
+        const bytes = length.readUInt32LE();
+        const pointer = Number(data.readBigUInt64LE());
+        if (!pointer) return;
+        try {
+          if (!bytes || bytes > 4096) return;
+          const value = new Uint8Array(toArrayBuffer(pointer, 0, bytes));
+          try {
+            return value.includes(0) ? undefined : Buffer.from(value);
+          } finally {
+            value.fill(0);
+          }
+        } finally {
+          free!(null, pointer);
+        }
+      } finally {
+        setInteraction!(interaction[0]!);
+      }
+    } finally {
+      library.close();
+    }
+  } catch {
+    return undefined;
+  }
 }
 
 export type SecretTransferOutcome = "acknowledged" | "unknown";

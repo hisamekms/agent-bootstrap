@@ -291,6 +291,7 @@ test("negotiates MCP versions, lists scoped tools and pipelines notifications", 
       "list_goals",
       "get_goal",
       "get_task_failure",
+      "research",
       "get_execution",
       "wait_execution",
       "draft_goal",
@@ -340,6 +341,114 @@ test("negotiates MCP versions, lists scoped tools and pipelines notifications", 
     });
   }
 });
+
+test("Concierge research advertises one bounded question and uses the authenticated caller", async (t) => {
+  const { options, connectInMemory } = hostFixture(t);
+  const received: unknown[] = [];
+  const client = connectInMemory({
+    research: {
+      async research(input) {
+        received.push(input);
+        return { status: "succeeded", text: "Public web report fixture" };
+      },
+    },
+  });
+  const { result } = await client.request("tools/list");
+  const tool = result.tools.find(
+    ({ name }: { name: string }) => name === "research",
+  );
+  assert.deepEqual(tool.inputSchema.required, ["question"]);
+  assert.deepEqual(Object.keys(tool.inputSchema.properties), ["question"]);
+  assert.equal(tool.inputSchema.properties.question.maxLength, 8192);
+  assert.equal(tool.inputSchema.additionalProperties, false);
+  for (const input of [
+    {},
+    { question: " " },
+    { question: "界".repeat(2731) },
+    {
+      question: "Public question",
+      caller: { executionId: "spoofed", actor: "Planner" },
+    },
+    { question: "Public question", screenSecrets: [], timeoutMs: 10 },
+  ]) {
+    const invalid = await client.call("research", input);
+    assert.equal(invalid.isError, true);
+    assert.equal(invalid.data.code, "invalid-arguments");
+  }
+  const question = "界".repeat(2730) + "ab";
+  const valid = await client.request("tools/call", {
+    name: "research",
+    arguments: { question },
+  });
+  assert.deepEqual(valid.result.content, [
+    { type: "text", text: "Public web report fixture" },
+  ]);
+  assert.deepEqual(received, [
+    {
+      caller: { executionId: options.sessionId, actor: "Concierge" },
+      question,
+    },
+  ]);
+});
+
+test(
+  "Concierge can pipeline requests while research is pending",
+  { timeout: 3000 },
+  async (t) => {
+    const { apiCalls, connectInMemory } = hostFixture(t);
+    let calls = 0;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const client = connectInMemory({
+      research: {
+        async research() {
+          calls++;
+          await promise;
+          return { status: "succeeded", text: "Public web report fixture" };
+        },
+      },
+    });
+    const request = (id: number, question: string) =>
+      wire("tools/call", id, { name: "research", arguments: { question } });
+    try {
+      client.socket.write(
+        request(100, "Public question") +
+          wire("ping", 101) +
+          request(102, "Unscreened second question"),
+      );
+      assert.deepEqual(await client.reply(), {
+        jsonrpc: "2.0",
+        id: 101,
+        result: {},
+      });
+      const { id, result } = await client.reply();
+      assert.equal(id, 102);
+      assert.equal(result.isError, true);
+      assert.deepEqual(JSON.parse(result.content[0].text), {
+        code: "research-limit",
+      });
+      assert.equal(calls, 1);
+      assert.partialDeepStrictEqual(apiCalls()[0]?.data, {
+        tool: "research",
+        code: "research-limit",
+        outcome: "denied",
+      });
+      assert.ok(
+        !JSON.stringify(apiCalls()).includes("Unscreened second question"),
+      );
+      resolve();
+      assert.equal((await client.reply()).id, 100);
+      client.socket.write(request(103, "Another public question"));
+      const next = await client.reply();
+      assert.equal(next.id, 103);
+      assert.deepEqual(next.result.content, [
+        { type: "text", text: "Public web report fixture" },
+      ]);
+      assert.equal(calls, 2);
+    } finally {
+      resolve();
+    }
+  },
+);
 
 test("Concierge sees the target toolchain and receives specific proposal errors", async (t) => {
   const { store, listen, apiCalls } = hostFixture(t, "bun-glibc");

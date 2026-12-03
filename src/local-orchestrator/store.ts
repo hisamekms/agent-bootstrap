@@ -524,9 +524,12 @@ export function validateRetryNote(value: unknown): string | undefined {
 }
 
 const applicationId = 0x4c4f5231;
-const schemaVersion = 23;
-const researchCallsSchema = `
-  CREATE TABLE IF NOT EXISTS research_calls (
+const schemaVersion = 24;
+const researchCallsTable = (
+  table: "research_calls" | "next_research_calls",
+  questionChecks: string,
+) => `
+  CREATE TABLE IF NOT EXISTS ${table} (
     id TEXT PRIMARY KEY,
     caller_execution_id TEXT NOT NULL,
     caller_actor TEXT NOT NULL CHECK (caller_actor IN ('Planner', 'Executor', 'Reviewer', 'Concierge')),
@@ -542,12 +545,13 @@ const researchCallsSchema = `
     created_at TEXT NOT NULL,
     started_at TEXT,
     finished_at TEXT,
-    CHECK ((question IS NULL) = (status = 'refused')),
-    CHECK ((question_sha256 IS NULL) = (status = 'refused')),
+    ${questionChecks},
     CHECK ((failure_code IS NOT NULL) = (status IN ('failed', 'refused'))),
     CHECK ((report_json IS NOT NULL) = (status = 'succeeded')),
     CHECK ((report_sha256 IS NOT NULL) = (status = 'succeeded'))
   ) STRICT;
+`;
+const researchCallsIndexes = `
   CREATE INDEX IF NOT EXISTS research_calls_caller ON research_calls(caller_execution_id, status);
   CREATE INDEX IF NOT EXISTS research_calls_researcher ON research_calls(researcher_execution_id);
 `;
@@ -569,6 +573,11 @@ export type ResearchLimitRefusal = {
   readonly status: "refused";
   readonly code: "research-limit";
 };
+interface ResearchScreening {
+  readonly suspiciousRule?: string;
+  readonly skippedKnownSecrets?: number;
+  readonly unavailableCredentials?: number;
+}
 export interface ResearchCall {
   readonly id: string;
   readonly callerExecutionId: string;
@@ -1629,6 +1638,7 @@ export class OrchestratorStore {
               version !== 20 &&
               version !== 21 &&
               version !== 22 &&
+              version !== 23 &&
               version !== schemaVersion
             ) {
               throw new Error();
@@ -1795,7 +1805,35 @@ export class OrchestratorStore {
             connection.exec(scopeGrantsSchema);
             migrateScopeGrowthSettings(connection, id === applicationId);
           }
-          if (version < 23) connection.exec(researchCallsSchema);
+          if (version < 23)
+            connection.exec(`
+              ${researchCallsTable(
+                "research_calls",
+                `CHECK ((question IS NULL) = (status = 'refused')),
+                 CHECK ((question_sha256 IS NULL) = (status = 'refused'))`,
+              )}
+              ${researchCallsIndexes}
+            `);
+          // Version 24: a credential hit at launch scrubs the question and digest.
+          if (version < 24)
+            connection.exec(`
+              ${researchCallsTable(
+                "next_research_calls",
+                `CHECK ((question IS NULL) = (question_sha256 IS NULL)),
+                 CHECK (CASE
+                   WHEN status = 'refused' THEN question IS NULL
+                   WHEN status = 'failed' AND failure_code = 'credential-leak' THEN 1
+                   ELSE question IS NOT NULL
+                 END)`,
+              )}
+              INSERT INTO next_research_calls (rowid, id, caller_execution_id, caller_actor,
+                goal_id, task_id, question, question_sha256, status, failure_code, report_json,
+                report_sha256, researcher_execution_id, created_at, started_at, finished_at)
+                SELECT rowid, * FROM research_calls ORDER BY rowid;
+              DROP TABLE research_calls;
+              ALTER TABLE next_research_calls RENAME TO research_calls;
+              ${researchCallsIndexes}
+            `);
           if (version < schemaVersion)
             connection.exec(`PRAGMA user_version=${schemaVersion}`);
         })
@@ -4336,23 +4374,28 @@ export class OrchestratorStore {
   // before calling this method. Screening failures go directly to refuseResearch.
   requestResearch(
     request: ResearchRequest,
+    screening?: ResearchScreening,
   ): { status: "requested"; id: string } | ResearchLimitRefusal {
-    return this.#recordResearchRequest(request, "requested");
+    return this.#recordResearchRequest(request, "requested", null, screening);
   }
 
   #recordResearchRequest(
     request: ResearchRequest,
     status: "requested",
+    failureCode: null,
+    screening?: ResearchScreening,
   ): { status: "requested"; id: string } | ResearchLimitRefusal;
   #recordResearchRequest(
     request: ResearchRequest,
     status: "refused",
     failureCode: string,
+    screening?: ResearchScreening,
   ): { status: "refused"; id: string };
   #recordResearchRequest(
     request: ResearchRequest,
     status: "requested" | "refused",
-    failureCode: string | null = null,
+    failureCode: string | null,
+    screening?: ResearchScreening,
   ): { status: "requested" | "refused"; id: string } | ResearchLimitRefusal {
     const callerExecutionId = identifier(request.callerExecutionId);
     const question = validateResearchQuestion(request.question);
@@ -4386,6 +4429,12 @@ export class OrchestratorStore {
           : createHash("sha256").update(question).digest("hex");
       const bytes = Buffer.byteLength(question);
       const id = randomUUID();
+      const skipped = screening?.skippedKnownSecrets;
+      const unavailable = screening?.unavailableCredentials;
+      const screeningDetail = {
+        ...(skipped ? { skippedKnownSecrets: skipped } : {}),
+        ...(unavailable ? { unavailableCredentials: unavailable } : {}),
+      };
       this.#run(
         `INSERT INTO research_calls
          (id, caller_execution_id, caller_actor, goal_id, task_id, question,
@@ -4411,11 +4460,11 @@ export class OrchestratorStore {
           id,
           {
             code: failureCode,
-            ...(digest === null ? {} : { digest }),
             bytes,
             callerActor,
             goalId,
             taskId,
+            ...screeningDetail,
           },
           { executionId: callerExecutionId },
         );
@@ -4430,15 +4479,29 @@ export class OrchestratorStore {
           category: "research-disclosure",
           reason: "The question may be disclosed to a research provider.",
           subject: { kind: "research-call", id },
-          digest,
           bytes,
           callerExecutionId,
           callerActor,
           goalId,
           taskId,
+          ...screeningDetail,
         },
         { executionId: callerExecutionId },
       );
+      if (screening?.suspiciousRule)
+        this.#event(
+          at,
+          "policy.gray-allowed",
+          "research-call",
+          id,
+          {
+            category: "research-suspicious",
+            reason: "The outbound screen flagged the question for review.",
+            subject: { kind: "research-call", id },
+            rule: identifier(screening.suspiciousRule),
+          },
+          { executionId: callerExecutionId },
+        );
       return { status, id };
     });
   }
@@ -4446,8 +4509,14 @@ export class OrchestratorStore {
   refuseResearch(
     request: ResearchRequest,
     code: string,
+    screening?: ResearchScreening,
   ): { status: "refused"; id: string } {
-    return this.#recordResearchRequest(request, "refused", identifier(code));
+    return this.#recordResearchRequest(
+      request,
+      "refused",
+      identifier(code),
+      screening,
+    );
   }
 
   startResearch(
@@ -4578,12 +4647,17 @@ export class OrchestratorStore {
     return call;
   }
 
-  #failResearch(id: string, code: string, detail?: string): void {
+  #failResearch(
+    id: string,
+    code: string,
+    detail?: string,
+    scrubQuestion = false,
+  ): void {
     this.#write((at) => {
       const call = required(this.#researchCall(id));
       if (call.status !== "requested" && call.status !== "running")
         throw new OrchestratorStoreError("invalid-transition");
-      this.#recordResearchFailure(call, at, code, detail);
+      this.#recordResearchFailure(call, at, code, detail, scrubQuestion);
     });
   }
 
@@ -4592,9 +4666,12 @@ export class OrchestratorStore {
     at: string,
     code: string,
     detail?: string,
+    scrubQuestion = false,
   ): void {
     this.#run(
-      "UPDATE research_calls SET status = 'failed', failure_code = ?, finished_at = ? WHERE id = ?",
+      `UPDATE research_calls SET status = 'failed', failure_code = ?, finished_at = ?
+       ${scrubQuestion ? ", question = NULL, question_sha256 = NULL" : ""}
+       WHERE id = ?`,
       code,
       at,
       call.id,
@@ -4612,11 +4689,13 @@ export class OrchestratorStore {
   async failResearch(
     id: string,
     code: string,
-    detail?: string,
+    detailOrOptions?: string | { scrubQuestion: boolean },
     scan: CredentialScanner = builtInCredentialScanner,
   ): Promise<void> {
     const callId = identifier(id);
     const failureCode = identifier(code);
+    let detail =
+      typeof detailOrOptions === "string" ? detailOrOptions : undefined;
     if (detail !== undefined) {
       detail = string(detail, 0, 512);
       try {
@@ -4625,7 +4704,12 @@ export class OrchestratorStore {
         detail = undefined;
       }
     }
-    this.#failResearch(callId, failureCode, detail);
+    this.#failResearch(
+      callId,
+      failureCode,
+      detail,
+      typeof detailOrOptions === "object" && detailOrOptions.scrubQuestion,
+    );
   }
 
   recoverInterruptedResearch(): void {

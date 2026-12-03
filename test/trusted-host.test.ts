@@ -38,7 +38,11 @@ import type {
   SandboxSpec,
 } from "../src/sandbox-runtime.ts";
 import { ProfileCatalog } from "../src/sandbox-profiles.ts";
-import { HOST_SERVICE_NAME } from "../src/egress-policy.ts";
+import {
+  EgressPolicy,
+  gatewayPolicyDigest,
+  HOST_SERVICE_NAME,
+} from "../src/egress-policy.ts";
 import type { RuntimeEvent } from "../src/runtime-events.ts";
 import {
   INTERACTIVE_MAX_LIFETIME_MS,
@@ -1482,6 +1486,7 @@ function observedFixture(
         );
         assert.equal(row.egressMode, "gateway");
         const policy = fake.opened!.policy;
+        assert.equal(policy.publicHttps, spec.researcher ? true : undefined);
         assert.equal(row.gatewayPolicyId, policy.policyId);
         const policyDigest = createHash("sha256")
           .update(
@@ -1491,6 +1496,7 @@ function observedFixture(
               allowIps: policy.allowIps,
               hostServices: policy.hostServices,
               providerBinding: policy.providerBinding ?? null,
+              publicHttps: policy.publicHttps,
             }),
           )
           .digest("hex");
@@ -1636,6 +1642,7 @@ test("Researcher runs with only question.json and audited provider egress", asyn
       async exec(_handle, command) {
         assert.equal(command.timeoutMs, researchInput.timeoutMs);
         assert.match(command.argv[2]!, /--tools 'WebSearch,WebFetch'/);
+        assert.match(command.argv[2]!, /--strict-mcp-config/);
         assert.ok(!command.argv.join(" ").includes(researchInput.question));
         return {
           status: "exited",
@@ -1649,9 +1656,22 @@ test("Researcher runs with only question.json and audited provider egress", asyn
     { egress: { Researcher: ["other.example:443"] } },
   );
   const run = await host.runResearcher(researchInput);
-  assert.equal(run.outcome, "ok");
+  assert.equal(run.outcome, "ok", JSON.stringify({ run, calls }));
   assert.deepEqual(run.response, Buffer.from(reply));
   assert.notEqual(run.id, researchInput.callerExecutionId);
+  const policy = fake.opened!.policy;
+  assert.equal(policy.publicHttps, true);
+  assert.notEqual(
+    gatewayPolicyDigest(policy),
+    gatewayPolicyDigest(
+      new EgressPolicy({
+        allow: policy.allow,
+        ...(policy.providerBinding && {
+          providerBinding: policy.providerBinding,
+        }),
+      }),
+    ),
+  );
   assert.deepEqual(fake.opened?.policy.allow, [
     { hostname: "api.anthropic.com", port: 443 },
   ]);
@@ -1801,6 +1821,7 @@ test("external Researcher uses audited secret delivery with its configured varia
   );
   const run = await host.runResearcher(researchInput);
   assert.equal(run.outcome, "ok");
+  assert.equal(fake.opened?.policy.publicHttps, true);
   assert.deepEqual(fake.opened?.policy.allow, [
     { hostname: "api.anthropic.com", port: 443 },
   ]);
@@ -1821,6 +1842,70 @@ test("external Researcher uses audited secret delivery with its configured varia
     ["secret.served", "secret.delivery"],
   );
   assert.ok(!JSON.stringify(events).includes(secret.value.toString()));
+});
+
+for (const failWrite of [undefined, "invocation.finished"] as const) {
+  test(`Researcher reports a launch secret-file hit before cleanup (audit failure: ${Boolean(failWrite)})`, async (t) => {
+    const secret = secretRunFixture(t);
+    const { host, calls } = researchFixture(t, undefined, failWrite, {
+      auth: "external",
+      researcher: {
+        model: "fixture",
+        tools: [],
+        secret: {
+          variable: secret.channel.variable,
+          run: (consume) =>
+            consume({ secretFile: secret.channel, secretTest: "passed" }),
+        },
+      },
+    });
+    let refusals = 0;
+    const pending = host.runResearcher({
+      ...researchInput,
+      question: secret.value.toString(),
+      onQuestionRefused() {
+        refusals++;
+      },
+    });
+    if (failWrite) await assert.rejects(pending, HostAuditError);
+    else
+      assert.partialDeepStrictEqual(await pending, {
+        outcome: "failed",
+        code: "credential-leak",
+      });
+    assert.equal(refusals, 1);
+    for (const call of [
+      "policy.gray-allowed",
+      "gateway.open",
+      "create",
+      "exec",
+    ])
+      assert.ok(!calls.includes(call));
+    assert.ok(!secret.history.includes("armed"));
+  });
+}
+
+test("external Researcher refuses configured extra egress with a secret file", async (t) => {
+  const secret = secretRunFixture(t);
+  const { host, calls } = researchFixture(t, undefined, undefined, {
+    auth: "external",
+    egress: { Researcher: ["extra.example:443"] },
+    researcher: {
+      model: "fixture",
+      tools: [],
+      secret: {
+        variable: secret.channel.variable,
+        run: (consume) =>
+          consume({ secretFile: secret.channel, secretTest: "passed" }),
+      },
+    },
+  });
+  await assert.rejects(
+    host.runResearcher(researchInput),
+    /cannot use added egress/,
+  );
+  assert.deepEqual(calls, []);
+  assert.deepEqual(secret.history, []);
 });
 
 test("Researcher screens the question and requires a durable disclosure record", async (t) => {
@@ -1969,6 +2054,8 @@ test("Researcher withholds malformed reports and credential matches", async (t) 
     const pending = host.runResearcher({
       ...researchInput,
       screenSecrets: [bytes],
+      onQuestionRefused: () =>
+        assert.fail("A report hit cannot refuse the question"),
     });
     bytes.fill(0);
     const run = await pending;
@@ -2025,6 +2112,27 @@ test("Researcher fails closed if the report denial cannot be written", async (t)
   assert.ok(calls.includes("operation.denied sandbox.exec"));
   assert.ok(!calls.includes("operation.finished sandbox.exec"));
   assert.ok(calls.includes("destroy"));
+});
+
+test("Researcher returns a failure class without guest failure text", async (t) => {
+  const credential = "fixture-opaque-credential";
+  const { host } = researchFixture(t, {
+    async exec() {
+      return {
+        status: "exited",
+        exitCode: 1,
+        stdout: Buffer.alloc(0),
+        stderr: Buffer.from(`Error from guest: ${credential}`),
+      };
+    },
+  });
+  const run = await host.runResearcher({
+    ...researchInput,
+    screenSecrets: [Buffer.from(credential)],
+  });
+  assert.equal(run.outcome, "failed");
+  assert.deepEqual(run.failure, { class: "exit-nonzero" });
+  assert.ok(!JSON.stringify(run).includes(credential));
 });
 
 function secretRunFixture(t: { after(fn: () => void): void }) {
@@ -2517,6 +2625,7 @@ test("required host durably binds the actual sandbox before create and audits th
   assert.equal(processResults[0]?.exitCode, 0);
   assert.equal(processResults[0]?.guestReported, true);
   assert.equal(fake.opened?.audit !== undefined, true);
+  assert.equal(fake.opened?.policy.publicHttps, undefined);
   assert.deepEqual(fake.opened?.policy.providerBinding, {
     hostname: provider.host,
     port: 443,

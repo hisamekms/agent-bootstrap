@@ -1043,7 +1043,7 @@ Both actions are available for failed Tasks in **問題** and for failed or
 registered Tasks in Task detail, while the Goal is active and has no open
 or merged PR.
 
-Researcher is unavailable. New Goal scopes and Task proposals that name
+Researcher is unavailable as a Task actor. New Goal scopes and Task proposals that name
 Researcher fail with `actor-unavailable`, and the same check applies when
 approving a pending proposal. Reject any such pending proposal and draft a
 replacement using supported actors.
@@ -1456,6 +1456,26 @@ might not see; ordinary 48 KiB layers with JSON escaping of newlines fit.
 Text and the inbox summary are returned separately, so their sizes do not
 add in one result. The limit also bounds what other orchestrator tools can
 place in the Concierge's context.
+
+### Public web research from Concierge
+
+Use the Concierge's `research` tool when a question needs public sources.
+The host screens and records the question before starting a disposable
+Researcher VM. Queries may be sent to the model provider and third-party
+search or fetch destinations. The host records the report and its sources
+against the Concierge session and returns them as untrusted data. The host
+omits questions rejected by credential screening before launch from the record.
+The default limits are eight calls per session, one at a time, and four minutes
+for the Researcher command.
+
+In API-key mode, Researcher uses the host's configured provider API key.
+In external mode, explicitly grant a Claude credential variable to
+`Researcher` in the target's `secretEnv` and run its secret self-test.
+A prompt-injected page can cause Researcher to exfiltrate a granted credential
+over public HTTPS, so use a dedicated value you can revoke.
+The screening record counts values the host could not read without a new
+prompt. A credential acquired only at launch is checked before public
+disclosure, after the initial screening record has been written.
 
 ### Concierge の記憶と引き継ぎ
 

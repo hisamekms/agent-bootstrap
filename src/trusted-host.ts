@@ -204,10 +204,13 @@ export interface ReviewerRun {
 export interface ResearcherInput {
   /** Additional credential values resolved by the trusted caller for screening only. */
   readonly screenSecrets?: readonly Uint8Array[];
+  /** Notify the trusted caller before cleanup or audit can fail. */
+  readonly onQuestionRefused?: () => void;
   readonly question: string;
   readonly callerExecutionId: string;
   readonly timeoutMs: number;
   readonly maxLifetimeMs: number;
+  readonly signal?: AbortSignal;
 }
 
 export interface CoordinatorSessionPlan {
@@ -410,7 +413,7 @@ type Invoke = {
   readonly debugEgress?: readonly HostPort[];
   readonly research?: Pick<
     ResearcherInput,
-    "question" | "callerExecutionId" | "screenSecrets"
+    "question" | "callerExecutionId" | "screenSecrets" | "onQuestionRefused"
   >;
 } & (
   | {
@@ -737,7 +740,10 @@ export class TrustedHost {
     return this.#readOnly("Planner", plan, id, context, options);
   }
 
-  async runResearcher(input: ResearcherInput): Promise<ReviewerRun> {
+  async runResearcher(
+    input: ResearcherInput,
+    id: string = randomUUID(),
+  ): Promise<ReviewerRun> {
     if (
       Reflect.ownKeys(input).some(
         (key) =>
@@ -745,11 +751,13 @@ export class TrustedHost {
           key !== "callerExecutionId" &&
           key !== "timeoutMs" &&
           key !== "maxLifetimeMs" &&
-          key !== "screenSecrets",
+          key !== "screenSecrets" &&
+          key !== "onQuestionRefused" &&
+          key !== "signal",
       )
     )
       throw new Error(
-        "Researcher accepts only a question, caller execution ID, timeouts and host screening values",
+        "Researcher accepts only a question, caller execution ID, timeouts, a signal and host screening options",
       );
     const {
       question,
@@ -757,6 +765,8 @@ export class TrustedHost {
       timeoutMs,
       maxLifetimeMs,
       screenSecrets,
+      onQuestionRefused,
+      signal,
     } = input;
     if (
       typeof question !== "string" ||
@@ -766,6 +776,8 @@ export class TrustedHost {
     )
       throw new Error("Researcher question must be 1 to 8192 UTF-8 bytes");
     parseExecutionContext({ executionId: callerExecutionId });
+    parseExecutionContext({ executionId: id });
+    signal?.throwIfAborted();
     if (
       !Number.isSafeInteger(timeoutMs) ||
       timeoutMs < 1 ||
@@ -794,12 +806,12 @@ export class TrustedHost {
       : ({ mode: "api-key", credential: "host-secret" } as const);
     const provider =
       auth.mode === "api-key" ? claudeCodeProvider(auth) : undefined;
-    const id = randomUUID();
     const screeningValues = screenSecrets?.map((value) => Buffer.from(value));
     const run = async (
       options?: TrustedHostRunOptions,
     ): Promise<ReviewerRun> => {
-      const { outcome, response, code } = await this.#invoke({
+      signal?.throwIfAborted();
+      const { outcome, response, code, actorFailure } = await this.#invoke({
         id,
         role: "Researcher",
         sandbox: {
@@ -814,14 +826,18 @@ export class TrustedHost {
             },
           ],
         },
-        command: claudeCodeCommand(
-          { role: "Researcher", model: harness.model, timeoutMs },
-          auth,
-        ),
+        command: {
+          ...claudeCodeCommand(
+            { role: "Researcher", model: harness.model, timeoutMs },
+            auth,
+          ),
+          ...(signal && { signal }),
+        },
         research: {
           question,
           callerExecutionId,
           ...(screeningValues ? { screenSecrets: screeningValues } : {}),
+          ...(onQuestionRefused ? { onQuestionRefused } : {}),
         },
         context: undefined,
         options,
@@ -832,6 +848,7 @@ export class TrustedHost {
         outcome,
         ...(outcome === "ok" && response ? { response } : {}),
         ...(code ? { code } : {}),
+        ...(actorFailure ? { failure: { class: actorFailure.class } } : {}),
       };
     };
     try {
@@ -1537,16 +1554,18 @@ export class TrustedHost {
       throw new Error("Invalid audited secret-file run");
     if (claude && auth === "external" && sandbox.provider)
       throw new Error("External mode requires plain audited egress");
-    const addedHosts =
-      role === "Verification" || role === "Researcher"
+    const configuredEgress =
+      role === "Verification"
         ? []
-        : (
-            this.#claude?.egress?.[
-              shellMount ? "shell" : (actor as EgressActor)
-            ] ?? []
-          ).map((endpoint) => endpoint.slice(0, -4));
-    if (auth === "secret-file" && addedHosts.length)
+        : (this.#claude?.egress?.[
+            shellMount ? "shell" : (actor as EgressActor)
+          ] ?? []);
+    if (auth === "secret-file" && configuredEgress.length)
       throw new Error("Secret-file runs cannot use added egress");
+    const addedHosts =
+      role === "Researcher"
+        ? []
+        : configuredEgress.map((endpoint) => endpoint.slice(0, -4));
     const plainHosts = [
       ...new Set([
         ...(claude && (auth === "external" || auth === "secret-file")
@@ -1624,7 +1643,7 @@ export class TrustedHost {
     const policy =
       role === "Researcher"
         ? new EgressPolicy({
-            // Researcher egress is scoped here for the public HTTPS follow-up.
+            publicHttps: true,
             allow: providerBinding
               ? [providerBinding]
               : [{ hostname: "api.anthropic.com", port: 443 }],
@@ -1930,6 +1949,11 @@ export class TrustedHost {
         try {
           await screenResearch(question);
         } catch (error) {
+          if (
+            error instanceof ClaudeRunError &&
+            error.code === "credential-leak"
+          )
+            input.research.onQuestionRefused?.();
           report(error);
           failure = { error };
         }
@@ -2189,6 +2213,8 @@ export class TrustedHost {
               for (const lease of leases) lease.prepare();
               ensureAudit();
               input.interactiveSignal?.throwIfAborted();
+              if (input.research && "command" in input)
+                input.command.signal?.throwIfAborted();
               handle = await required.runtime.createBound(
                 Object.freeze({ ...spec, expectedNetRuleDigest: digest }),
                 sandboxId,

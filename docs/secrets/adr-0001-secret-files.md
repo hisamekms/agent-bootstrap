@@ -255,6 +255,9 @@ This adds to `claude.leakPatterns`.
 - **Egress.** A secret actor gets no added egress in version 1. It
   reaches only the model API host through the audited gateway, and its
   sandboxed commands have no network (S5).
+  [ADR 0003](../local-orchestrator/adr-0003-researcher.md) makes an
+  exception for Researcher. With an explicit operator grant, Researcher runs
+  with public HTTPS access, and the operator bears the disclosure risk.
 - **Mounts.** A secret and a mount on the same actor are rejected in
   version 1.
 
