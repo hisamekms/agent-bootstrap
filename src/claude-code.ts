@@ -11,6 +11,12 @@ import { SECRET_FILE_PORT, SECRET_TOOL_DIRS } from "./secret-file.ts";
 import { FEATURES } from "./image-recipes.ts";
 import { OPERATOR_INSTRUCTION_MAX_BYTES } from "./operator-instruction.ts";
 import { readClaudeInstructionLayers } from "./instruction-layers-guest.ts";
+import {
+  RESEARCH_MCP_TOOL,
+  RESEARCH_MCP_GUEST_PATH,
+  RESEARCH_TOOL_INSTRUCTION,
+  RESEARCH_TOOL_TIMEOUT_MS,
+} from "./research-tool.ts";
 
 /** The pinned official Claude Code CLI build for Alpine/musl arm64 guests.
  * Checksum from https://downloads.claude.ai/claude-code-releases/2.1.332/manifest.json */
@@ -561,11 +567,16 @@ export function claudeCodeCommand(
   task: ClaudeCodeTask,
   auth: ClaudeCodeAuth = { mode: "api-key", credential: "host-secret" },
   guest: GuestKind = "alpine",
+  research = false,
 ): SandboxCommand {
   if (guest !== "alpine" && guest !== "debian")
     throw new Error("Invalid guest kind");
   const secretFile = auth.mode === "secret-file";
   const researcher = task.role === "Researcher";
+  const canResearch =
+    !researcher && task.role !== "Coordinator" && !task.secretFileProbe;
+  if (research && !canResearch)
+    throw new Error("Research is unavailable for this role");
   if (
     secretFile &&
     (!isSafeCredentialVariable(auth.variable) ||
@@ -612,8 +623,12 @@ export function claudeCodeCommand(
     : tools.tools;
   const cwd = task.role === "Worker" ? "/workspace" : "/review";
   const toolFlags = toolList.length
-    ? `--tools '${toolList.join(",")}'${credential ? ` --allowedTools '${toolList.join(",")}'` : ""}`
+    ? `--tools '${toolList.join(",")}'`
     : `--tools ''`;
+  const allowed = [
+    ...(credential ? toolList : []),
+    ...(research ? [RESEARCH_MCP_TOOL] : []),
+  ];
   // The Coordinator's prompt is the host-prepared control.json, read as
   // bounded data. The Researcher reads its question here to avoid offering file tools.
   const promptSetup =
@@ -728,11 +743,21 @@ ${
     ${placeholderCleanup ? 'placeholder_cleanup="$2"' : ""}
     ${placeholderCleanup && task.baseUrl ? 'tool_base_url="$3"' : ""}
     permission_mode=${credential ? tools.mode : "default"}
-    set -- ${toolFlags}
+    set -- ${toolFlags}${allowed.length ? ` --allowedTools '${allowed.join(",")}'` : ""}
     if test -n "\${LO_MOUNT_RESTRICTED:-}"; then
       permission_mode=default
-      set -- --tools '${tools.tools.join(",")}'
+      set -- --tools '${tools.tools.join(",")}'${research ? ` --allowedTools '${RESEARCH_MCP_TOOL}'` : ""}
     fi
+    ${
+      research
+        ? `research_config=$(mktemp /tmp/agent-bootstrap-research.XXXXXX)
+    cat ${RESEARCH_MCP_GUEST_PATH} > "$research_config"
+    chmod 0444 "$research_config"
+    set -- "$@" --mcp-config "$research_config"
+    prompt="$prompt
+${RESEARCH_TOOL_INSTRUCTION}"`
+        : ""
+    }
     ${
       task.role === "Coordinator" || researcher || task.secretFileProbe
         ? ""
@@ -750,7 +775,7 @@ ${
     }${researcher && !secretFile ? `{ printf '%s' "$prompt"; cat /review/question.json; } | ` : ""}env -i PATH=${secretFile ? path : guestPath} HOME="$claude_home" \\
       ${secretFile && task.environment ? `AGENT_BOOTSTRAP_CLAUDE_PATH=${guestPath}` : ""} \\
       ${secretFile ? `TMPDIR="$claude_tmp" ${secretGitEnv}` : ""} \\
-      CLAUDE_CONFIG_DIR="$claude_config" ENABLE_TOOL_SEARCH=false \\
+      CLAUDE_CONFIG_DIR="$claude_config" ENABLE_TOOL_SEARCH=false ${research ? `MCP_TOOL_TIMEOUT=${RESEARCH_TOOL_TIMEOUT_MS}` : ""} \\
       ${credential ? `${credential.variable}="$${credential.variable}"` : ""} \\
       NODE_EXTRA_CA_CERTS="\${NODE_EXTRA_CA_CERTS:-}" \\
       ${task.baseUrl ? `ANTHROPIC_BASE_URL=${baseUrl} ` : ""}\\
@@ -788,6 +813,10 @@ ${
       ...(placeholderCleanup ? [guestSetup] : []),
     ],
     timeoutMs: task.timeoutMs,
+    ...(canResearch &&
+      !research && {
+        researchArgv: claudeCodeCommand(task, auth, guest, true).argv,
+      }),
     ...(secretFile ? { claudeSecretVariable: auth.variable } : {}),
     ...(task.shell ? { claudeShell: true } : {}),
     ...(task.secretFileProbe ? { secretFileProbe: true } : {}),

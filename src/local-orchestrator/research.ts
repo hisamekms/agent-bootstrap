@@ -7,6 +7,7 @@ import {
 import {
   HostAuditError,
   ResearcherAuthUnavailableError,
+  ResearcherCallerTimeError,
   type TrustedHost,
 } from "../trusted-host.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
@@ -22,6 +23,14 @@ import type { OrchestratorStore, ResearchRequest } from "./store.ts";
 
 export const RESEARCH_TIMEOUT_MS = MODEL_COMMAND_TIMEOUT_MS;
 export const RESEARCH_LIFETIME_MS = MODEL_LIFETIME_MS;
+const CALLER_MARGIN_MS = 15_000;
+// Below this a Researcher VM cannot boot, search and answer in time.
+const MIN_RESEARCH_MS = 30_000;
+const callerTimeResult = {
+  status: "refused",
+  code: "research-caller-time",
+  message: "The calling invocation has too little time remaining for research.",
+} as const;
 
 export interface ResearchCallerContext {
   readonly executionId: string;
@@ -31,6 +40,16 @@ export interface ResearchCallerContext {
 export type ResearchResult =
   | { status: "succeeded"; text: string }
   | { status: "refused" | "failed"; code: string; message: string };
+
+export function researchToolOutput(result: ResearchResult) {
+  if (result.status === "succeeded")
+    return { content: [{ type: "text", text: result.text }] };
+  const { code, message } = result;
+  return {
+    content: [{ type: "text", text: JSON.stringify({ code, message }) }],
+    isError: true,
+  };
+}
 
 export interface ResearchServiceOptions {
   readonly store: OrchestratorStore;
@@ -61,8 +80,17 @@ export class ResearchService {
   }
 
   async research(
-    { caller, question }: { caller: ResearchCallerContext; question: string },
+    {
+      caller,
+      question,
+      callerDeadline,
+    }: {
+      caller: ResearchCallerContext;
+      question: string;
+      callerDeadline?: number;
+    },
     signal?: AbortSignal,
+    callerSecret?: () => Buffer,
   ): Promise<ResearchResult> {
     const { store, host, scan, knownSecrets, tryVmJobSlot } = this.#options;
     const request: ResearchRequest = {
@@ -70,10 +98,12 @@ export class ResearchService {
       callerActor: caller.actor,
       question: validateResearchQuestion(question),
     };
-    const { values, unavailable = 0 } = knownSecrets?.(caller) ?? {
+    const { values: knownValues, unavailable = 0 } = knownSecrets?.(caller) ?? {
       values: [],
     };
+    const values = [...knownValues];
     try {
+      if (callerSecret) values.push(callerSecret());
       const screen = createOutboundScreen({
         knownSecrets: values,
         ...(scan && { scanner: scan }),
@@ -100,11 +130,15 @@ export class ResearchService {
           };
         }
       }
-      if (
-        signal?.aborted ||
-        (caller.actor === "Concierge" &&
-          !store.isActiveConciergeSession(caller.executionId))
-      )
+      const execution =
+        caller.actor === "Concierge"
+          ? undefined
+          : store.getExecution(caller.executionId);
+      const active =
+        caller.actor === "Concierge"
+          ? store.isActiveConciergeSession(caller.executionId)
+          : execution?.status === "running" && execution.actor === caller.actor;
+      if (signal?.aborted || !active)
         return {
           status: "refused",
           code: "session-inactive",
@@ -135,6 +169,18 @@ export class ResearchService {
             screeningNote,
         };
       }
+      const deadline =
+        callerDeadline === undefined
+          ? undefined
+          : callerDeadline - CALLER_MARGIN_MS;
+      const remaining = () =>
+        deadline === undefined
+          ? RESEARCH_LIFETIME_MS
+          : Math.floor(deadline - performance.now());
+      if (remaining() < MIN_RESEARCH_MS) {
+        store.refuseResearch(request, callerTimeResult.code, screening);
+        return callerTimeResult;
+      }
       const requested = store.requestResearch(request, {
         ...screening,
         ...(verdict.kind === "suspicious" && { suspiciousRule: verdict.rule }),
@@ -159,14 +205,22 @@ export class ResearchService {
           await fail("research-limit");
           return researchLimit();
         }
-        const release = tryVmJobSlot?.();
-        if (tryVmJobSlot && !release)
+        // Actor invocations already run inside the scheduler's VM-job lease.
+        const acquireSlot =
+          caller.actor === "Concierge" ? tryVmJobSlot : undefined;
+        const release = acquireSlot?.();
+        if (acquireSlot && !release)
           return await fail(
             "vm-job-busy",
             "Another VM job is running. Retry research after it finishes.",
           );
         let run: Awaited<ReturnType<typeof host.runResearcher>>;
         try {
+          const maxLifetimeMs = Math.min(RESEARCH_LIFETIME_MS, remaining());
+          if (maxLifetimeMs < MIN_RESEARCH_MS) {
+            await fail(callerTimeResult.code);
+            return callerTimeResult;
+          }
           run = await host.runResearcher(
             {
               question,
@@ -175,13 +229,18 @@ export class ResearchService {
               onQuestionRefused: () => {
                 scrubQuestion = true;
               },
-              timeoutMs: RESEARCH_TIMEOUT_MS,
-              maxLifetimeMs: RESEARCH_LIFETIME_MS,
+              timeoutMs: Math.min(RESEARCH_TIMEOUT_MS, maxLifetimeMs),
+              maxLifetimeMs,
+              ...(deadline !== undefined && { deadline }),
               ...(signal && { signal }),
             },
             executionId,
           );
         } catch (error) {
+          if (error instanceof ResearcherCallerTimeError) {
+            await fail(callerTimeResult.code);
+            return callerTimeResult;
+          }
           if (error instanceof ResearcherAuthUnavailableError)
             return await fail("researcher-auth-unavailable", error.next);
           if (error instanceof HostAuditError)

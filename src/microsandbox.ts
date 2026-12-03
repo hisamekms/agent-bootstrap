@@ -31,6 +31,7 @@ import {
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { CredentialProvider } from "./credentials.ts";
+import { RESEARCH_MCP_CONFIG_FILE } from "./research-tool.ts";
 import { workerGitConfig } from "./git-integration.ts";
 import {
   checkSecretWorkspaceArchive,
@@ -48,6 +49,7 @@ import {
 } from "./sandbox-profiles.ts";
 import {
   DEBUG_SHELL_LIFETIME_MS,
+  DEFAULT_SANDBOX_LIFETIME_MS,
   isDebugMount,
   INTERACTIVE_MAX_LIFETIME_MS,
   isConciergeVolumeName,
@@ -207,7 +209,7 @@ export const MICROSANDBOX_LIMITS = {
   workspaceBytes: 1024 * 1024,
   outputBytes: 1024 * 1024,
   commandTimeoutMs: MODEL_COMMAND_TIMEOUT_MS,
-  defaultLifetimeMs: 120_000,
+  defaultLifetimeMs: DEFAULT_SANDBOX_LIFETIME_MS,
   maxLifetimeMs: MODEL_LIFETIME_MS,
   /** Ceilings for a host-assigned Task Worker or Reviewer sandbox. */
   taskCommandTimeoutMs: TASK_EXECUTION_LIMIT_MS,
@@ -974,6 +976,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     mounts?: SandboxSpec["mounts"],
     secretSocket?: string,
     invocationId?: string,
+    researcherDeadline?: number,
   ): Promise<void> {
     const create = async (env: Record<string, string>) => {
       if (gateway) {
@@ -1010,9 +1013,18 @@ export class MicrosandboxRuntime implements SandboxRuntime {
             invalid();
         }
       }
+      const remaining =
+        researcherDeadline === undefined
+          ? MICROSANDBOX_LIMITS.backendTimeoutMs
+          : Math.floor(state.deadline - performance.now());
+      if (remaining < 1) throw new SandboxRuntimeError("lifetime-expired");
       // A failed CLI create can leave a partially created sandbox.
       state.removed = false;
-      return this.#checked(args, env);
+      return this.#checked(
+        args,
+        env,
+        Math.min(remaining, MICROSANDBOX_LIMITS.backendTimeoutMs),
+      );
     };
     const credentials = this.#config.credentials;
     if (provider && credentials)
@@ -1096,6 +1108,12 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     const verification = spec.verification === true;
     const taskExecution = spec.taskExecution === true;
     const researcher = spec.researcher === true;
+    const researcherDeadline = spec.researcherDeadline;
+    if (
+      researcherDeadline !== undefined &&
+      (!researcher || !Number.isFinite(researcherDeadline))
+    )
+      invalid();
     if (
       researcher &&
       (profileName !== "base" ||
@@ -1249,6 +1267,26 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         return { path, bytes: new Uint8Array(bytes) };
       });
     });
+    const researchMcpConfig = spec.researchMcpConfig;
+    if (researchMcpConfig !== undefined) {
+      const review = snapshots[1]!;
+      if (
+        !bound ||
+        !gateway ||
+        verification ||
+        researcher ||
+        requestedInteractive ||
+        typeof researchMcpConfig !== "string" ||
+        Buffer.byteLength(researchMcpConfig) > 1024 ||
+        review.some(({ path }) => path === RESEARCH_MCP_CONFIG_FILE)
+      )
+        invalid();
+      // The host owns this fixed input, independently of the task file budget.
+      review.push({
+        path: RESEARCH_MCP_CONFIG_FILE,
+        bytes: Buffer.from(researchMcpConfig),
+      });
+    }
     if (researcher && snapshots[1]?.[0]?.path !== "question.json") invalid();
     if (repository) await checkRepository(repository);
     let state: State | undefined;
@@ -1426,7 +1464,10 @@ export class MicrosandboxRuntime implements SandboxRuntime {
           ? { cleanupLabel: `agent-bootstrap-create=${randomUUID()}` }
           : {}),
         directory,
-        deadline: performance.now() + lifetime,
+        deadline: Math.min(
+          performance.now() + lifetime,
+          researcherDeadline ?? Infinity,
+        ),
         interactive:
           requestedInteractive !== undefined || spec.debugMounts !== undefined,
         verification,
@@ -1447,6 +1488,14 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         removed: true,
       };
       state = current;
+      const durationArg = () => {
+        const seconds =
+          researcherDeadline === undefined
+            ? Math.ceil(lifetime / 1000)
+            : Math.floor((current.deadline - performance.now()) / 1000);
+        if (seconds < 1) throw new SandboxRuntimeError("lifetime-expired");
+        return `${seconds}s`;
+      };
       const createArgs = () => [
         "create",
         "--name",
@@ -1460,7 +1509,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         ...networkArgs,
         ...channels,
         "--max-duration",
-        `${Math.ceil(lifetime / 1000)}s`,
+        durationArg(),
         ...(profile.memoryMiB !== undefined
           ? ["--memory", `${profile.memoryMiB}M`]
           : []),
@@ -1496,6 +1545,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         mounts,
         secretSocket,
         invocationId,
+        researcherDeadline,
       );
       if (stagedTree) {
         const extracted = await this.#execute(
@@ -2094,6 +2144,10 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     } finally {
       delete state.sampling;
     }
+  }
+
+  lifetimeDeadline(handle: SandboxHandle): number | undefined {
+    return this.#states.get(handle)?.deadline;
   }
 
   finalResourceSample(handle: SandboxHandle): ResourceSample | null {

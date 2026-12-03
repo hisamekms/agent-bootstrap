@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
+import { once } from "node:events";
+import { createConnection } from "node:net";
+import {
+  createResearchHttpServer,
+  openResearchEndpoint,
+} from "../src/local-orchestrator/research-http.ts";
 import { test } from "node:test";
 import {
   RESEARCH_LIFETIME_MS,
@@ -28,6 +34,49 @@ const report = {
   report: "The release notes are published online.\u202e",
   sources: [{ title: "Release notes", url: "https://example.com/releases" }],
 };
+
+test("actor research screens a granted secret and refuses calls after execution finishes", async () => {
+  using state = orchestratorFixture("lo-research-finished-");
+  const { store } = state;
+  const { id } = store.createExecution({
+    actor: "Reviewer",
+    mode: "approval",
+    requestedBy: { kind: "host" },
+  });
+  store.startExecution(id);
+  let launches = 0;
+  const research = new ResearchService({
+    store,
+    host: {
+      async runResearcher() {
+        launches++;
+        throw new Error("Unexpected Researcher");
+      },
+    },
+  });
+  const caller = { executionId: id, actor: "Reviewer" } as const;
+  const secret = Buffer.from("fixture-reviewer-secret-7z8m9");
+  assert.partialDeepStrictEqual(
+    await research.research(
+      { caller, question: `Find ${secret.toString("base64")}` },
+      undefined,
+      () => Buffer.from(secret),
+    ),
+    { status: "refused", code: "research-question-refused" },
+  );
+  store.finishExecution(id, "succeeded");
+  assert.partialDeepStrictEqual(await research.research({ caller, question }), {
+    status: "refused",
+    code: "session-inactive",
+  });
+  assert.equal(launches, 0);
+  assert.deepEqual(
+    store
+      .researchCallsForExecution(id)
+      .map((call) => [call.status, call.question]),
+    [["refused", null]],
+  );
+});
 
 function fixture(options?: Partial<Omit<ResearchServiceOptions, "store">>) {
   const state = orchestratorFixture("lo-research-");
@@ -63,10 +112,100 @@ function fixture(options?: Partial<Omit<ResearchServiceOptions, "store">>) {
     ...state,
     caller,
     launches,
-    research: (value = question) =>
-      research.research({ caller, question: value }),
+    research: (value = question, callerDeadline?: number) =>
+      research.research({
+        caller,
+        question: value,
+        ...(callerDeadline !== undefined && { callerDeadline }),
+      }),
   };
 }
+
+test("the research HTTP server bounds incoming headers, requests and connections", () => {
+  const server = createResearchHttpServer(() => {});
+  assert.equal(server.headersTimeout, 10_000);
+  assert.ok(server.requestTimeout > RESEARCH_TIMEOUT_MS);
+  assert.ok(server.requestTimeout <= RESEARCH_LIFETIME_MS + 60_000);
+  assert.equal(server.maxConnections, 4);
+});
+
+test(
+  "the research HTTP bridge sheds a fifth simultaneous connection",
+  { timeout: 5_000 },
+  async () => {
+    const endpoint = await openResearchEndpoint(async () => {
+      throw new Error("Unexpected research");
+    });
+    const connect = () =>
+      createConnection({
+        host: "127.0.0.1",
+        port: endpoint.service.loopbackPort,
+      });
+    const sockets: ReturnType<typeof connect>[] = [];
+    try {
+      endpoint.activate(() => {}, undefined, performance.now() + 60_000);
+      for (let i = 0; i < 4; i++) {
+        const socket = connect();
+        sockets.push(socket);
+        await once(socket, "connect");
+        socket.write("POST / HTTP/1.1\r\nHost: localhost\r\n");
+      }
+      const excess = connect();
+      sockets.push(excess);
+      const closed = new Promise<void>((resolve) =>
+        excess.once("close", () => resolve()),
+      );
+      excess.on("error", (error: NodeJS.ErrnoException) => {
+        assert.equal(error.code, "ECONNRESET");
+      });
+      const timeout = AbortSignal.timeout(3_000);
+      await Promise.race([
+        closed,
+        once(timeout, "abort").then(() =>
+          assert.fail("Fifth connection stayed open"),
+        ),
+      ]);
+      assert.ok(sockets.slice(0, 4).every((socket) => !socket.destroyed));
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await endpoint.close();
+    }
+  },
+);
+
+test("research refuses a caller near expiry and caps both durations for a caller with time", async () => {
+  using state = fixture({
+    host: {
+      async runResearcher(input, id) {
+        assert.ok(id);
+        assert.equal(input.deadline, deadline - 15_000);
+        assert.equal(input.timeoutMs, input.maxLifetimeMs);
+        assert.ok(
+          input.maxLifetimeMs > 40_000 && input.maxLifetimeMs <= 45_000,
+        );
+        return {
+          id,
+          outcome: "ok",
+          response: Buffer.from(JSON.stringify(report)),
+        };
+      },
+    },
+  });
+  // 40 s leaves 25 s after the 15 s margin, below the 30 s minimum.
+  const refused = await state.research(question, performance.now() + 40_000);
+  assert.partialDeepStrictEqual(refused, {
+    status: "refused",
+    code: "research-caller-time",
+  });
+  assert.deepEqual(
+    state.store
+      .researchCallsForExecution(state.caller.executionId)
+      .map(({ status }) => status),
+    ["refused"],
+  );
+  const deadline = performance.now() + 60_000;
+  assert.equal((await state.research(question, deadline)).status, "succeeded");
+});
 
 test("research stores the report and returns a fresh nonce frame around untrusted data", async () => {
   using state = fixture();

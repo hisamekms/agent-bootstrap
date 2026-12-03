@@ -47,6 +47,7 @@ export function secretTestWarnings(
           undefined,
           baseImage,
           secretCommitMessageRequired(config, variable),
+          config.secretEnv?.[variable]?.research === true,
         ),
     )
     .map(
@@ -64,6 +65,7 @@ export async function withActorSecret<T>(
   run: (options: {
     secretFile: SecretFileDelivery;
     secretTest: "passed";
+    secretResearch?: true;
   }) => Promise<T>,
   read = readKeychainSecret,
   retain?: (service: string, value: Uint8Array) => () => void,
@@ -84,6 +86,7 @@ export async function withActorSecret<T>(
       undefined,
       baseImage,
       secretCommitMessageRequired(config, variable),
+      grant?.research === true,
     )
   )
     throw new SecretTestRequiredError(variable, target);
@@ -105,7 +108,11 @@ export async function withActorSecret<T>(
       value.fill(0);
     }
     try {
-      return await run({ secretFile: delivery, secretTest: "passed" });
+      return await run({
+        secretFile: delivery,
+        secretTest: "passed",
+        ...(grant?.research === true && { secretResearch: true as const }),
+      });
     } finally {
       try {
         await delivery.close();

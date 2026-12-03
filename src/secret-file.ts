@@ -196,6 +196,10 @@ export function createSecretScreen(value: Uint8Array) {
     offsets.writeUInt16BE(i + 1, slot);
   }
   return {
+    snapshot() {
+      if (closed) throw new Error("Secret screen is closed");
+      return Buffer.from(bytes);
+    },
     matches(data: string | Uint8Array) {
       const input =
         typeof data === "string"
@@ -356,6 +360,7 @@ export async function openSecretFileDelivery(
     hostPath,
     variable,
     matches: screen.matches,
+    snapshotForResearch: screen.snapshot,
     clearScreen: screen.close,
     authorize(audit: DeliveryAudit) {
       sender.authorize(audit);
