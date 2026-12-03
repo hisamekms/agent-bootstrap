@@ -1,3 +1,5 @@
+import { hash } from "node:crypto";
+import { crc32 } from "node:zlib";
 import { ClaudeRunError } from "./local-orchestrator/claude-errors.ts";
 import {
   builtInCredentialScanner,
@@ -11,27 +13,45 @@ export type OutboundVerdict =
 
 const maxInputBytes = 64 * 1024;
 const maxDecodedBytes = 256 * 1024;
-const maxDecodeDepth = 2;
-const maxPercentPasses = 3;
-const timeoutMs = 400;
+const maxDecodeDepth = 4;
+const maxTextPasses = 4;
+const decodeTimeoutMs = 400;
+// The configured scanner's worker can use up to 400 ms on its own.
+const scannerTimeoutMs = 500;
+const minSecretBytes = 12;
 const windowBytes = 16;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-const tokenPatterns = [
+const distinctiveTokenPatterns = [
   ["github-token", /(?:gh[pousr]_[a-z0-9]{30,}|github_pat_[a-z0-9_]{22,})/i],
-  ["aws-key", /(?:akia|asia)[a-z0-9]{16}/i],
+  ["aws-key", /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/],
   ["anthropic-key", /sk-ant-[a-z0-9_-]{24,}/i],
-  ["openai-key", /(?:sk-proj-|(?<![a-z0-9])sk-)[a-z0-9_-]{20,}/i],
   ["slack-token", /xox[abprs]-[a-z0-9-]{10,}/i],
   ["google-key", /aiza[a-z0-9_-]{35}/i],
+] as const;
+
+const tokenPatterns = [
+  ...distinctiveTokenPatterns,
+  ["openai-key", /sk-proj-[a-z0-9_-]{20,}/i],
   ["stripe-key", /(?:sk|rk)_live_[a-z0-9]{16,}/i],
-  ["private-key", /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/i],
-  ["jwt", /eyj[a-z0-9_-]+\.eyj[a-z0-9_-]+\./i],
   [
-    "bearer-token",
-    /\bauthorization[\t ]*:[\t ]*bearer[\t ]+[a-z0-9._~+/-]{8,}=*/i,
+    "private-key",
+    /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\t ]*(?:\r?\n[\t ]*)?[A-Za-z0-9+/]{16,}={0,2}(?=\s|$|-----END)/,
+  ],
+  ["jwt", /eyj[a-z0-9_-]+\.eyj[a-z0-9_-]+\.[a-z0-9_-]+/i],
+] as const;
+
+const compactTokenPatterns = [
+  ...distinctiveTokenPatterns,
+  [
+    "private-key",
+    /-----BEGIN(?:[A-Z0-9]+)?PRIVATEKEY-----(?:(?:MII|b3BlbnNzaC1rZXktdjE)[A-Za-z0-9+/]{13,}|[A-Za-z0-9+/]{16,}={0,2}-----END(?:[A-Z0-9]+)?PRIVATEKEY-----)/,
   ],
 ] as const;
+const bearer = /\bbearer\s+([a-z0-9._~+/-]+)=*/gi;
+const bareOpenAIKey = /(?<![a-z0-9])sk-([a-z0-9_-]+)/gi;
+const spacedAwsKey =
+  /\bA[\s\p{White_Space}]*(?:K[\s\p{White_Space}]*I|S[\s\p{White_Space}]*I)[\s\p{White_Space}]*A(?:[\s\p{White_Space}]*[A-Z0-9]){16}\b/u;
 
 // WHATWG named character references, from Python's standard-library HTML5 table.
 // Secrets are ASCII, so numeric references plus the common named ones suffice.
@@ -97,32 +117,25 @@ function decodeEntities(text: string): string {
   );
 }
 
-function unescapeBackslashes(text: string): string {
+function unescapeText(text: string): string {
+  const controls = new Map([
+    ["b", "\b"],
+    ["f", "\f"],
+    ["n", "\n"],
+    ["r", "\r"],
+    ["t", "\t"],
+  ]);
   return text.replace(
-    /\\(?:u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|(["'\\/bfnrt]))/g,
-    (
-      _,
-      unicode: string | undefined,
-      hex: string | undefined,
-      escaped: string,
-    ) => {
-      const code = unicode ?? hex;
-      if (code !== undefined)
-        return String.fromCharCode(Number.parseInt(code, 16));
-      switch (escaped) {
-        case "b":
-          return "\b";
-        case "f":
-          return "\f";
-        case "n":
-          return "\n";
-        case "r":
-          return "\r";
-        case "t":
-          return "\t";
-        default:
-          return escaped;
-      }
+    /\\(?:u\{([0-9a-f]{1,6})\}|u([0-9a-f]{4})|x([0-9a-f]{2})|([0-3][0-7]{2}|[0-7]{1,2})|(["'\\/bfnrt]))|%u([0-9a-f]{4})/gi,
+    (escape, point, unicode, hex, octal, literal, percentUnicode) => {
+      if (literal !== undefined) return controls.get(literal) ?? literal;
+      if (octal !== undefined)
+        return String.fromCharCode(Number.parseInt(octal, 8));
+      const code = Number.parseInt(
+        point ?? unicode ?? hex ?? percentUnicode,
+        16,
+      );
+      return code <= 0x10ffff ? String.fromCodePoint(code) : escape;
     },
   );
 }
@@ -133,13 +146,13 @@ function hexDigit(value: number): number {
   return lower >= 97 && lower <= 102 ? lower - 87 : -1;
 }
 
-function percentDecode(bytes: Buffer): Buffer | undefined {
-  if (!bytes.includes(37)) return;
+function decodeEscapedBytes(bytes: Buffer, marker: number): Buffer | undefined {
+  if (!bytes.includes(marker)) return;
   const output = Buffer.allocUnsafe(bytes.length);
   let length = 0;
   for (let i = 0; i < bytes.length; i++) {
     const byte = bytes[i]!;
-    if (byte === 37 && i + 2 < bytes.length) {
+    if (byte === marker && i + 2 < bytes.length) {
       const hi = hexDigit(bytes[i + 1]!);
       const lo = hexDigit(bytes[i + 2]!);
       if (hi >= 0 && lo >= 0) {
@@ -153,175 +166,309 @@ function percentDecode(bytes: Buffer): Buffer | undefined {
   if (length !== bytes.length) return output.subarray(0, length);
 }
 
-function decodeBase64(encoded: string, encoding: "base64" | "base64url") {
-  const bytes = Buffer.from(encoded, encoding);
-  // Buffer accepts malformed padding and unused bits. Require a round trip.
-  const canonical = bytes.toString(encoding);
-  const unpadded = canonical.replace(/=+$/, "");
-  const padded = unpadded.padEnd(Math.ceil(unpadded.length / 4) * 4, "=");
-  if (encoded === unpadded || encoded === padded) return bytes;
+function dictionaryLike(body: string): boolean {
+  const segments = body.split("-");
+  if (segments.length < 2) return false;
+  // Technical slugs may have digits in a version suffix.
+  return (
+    segments.slice(0, -1).every((segment) => /^[a-z]{2,}$/i.test(segment)) &&
+    /^[a-z]+\d*$/i.test(segments.at(-1)!)
+  );
+}
+
+const base32Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+function decodeBase32(encoded: string): Buffer {
+  const output = Buffer.allocUnsafe(Math.floor((encoded.length * 5) / 8));
+  let length = 0;
+  let bits = 0;
+  let carry = 0;
+  for (const char of encoded) {
+    if (char === "=") break;
+    carry = (carry << 5) | base32Alphabet.indexOf(char);
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      output[length++] = (carry >> bits) & 255;
+    }
+  }
+  return output.subarray(0, length);
 }
 
 type View = {
   text: string;
   bytes: Buffer;
   binary: boolean;
-  percentDecoded: boolean;
+  compact: boolean;
 };
 
-function candidateViews(raw: string, checkBudget: () => void): View[] {
-  const initial: View = {
-    text: raw,
-    bytes: Buffer.from(raw),
-    binary: false,
-    percentDecoded: false,
-  };
-  const views = [initial];
-  const seenText = new Set([raw]);
-  const seenBinary = new Set<string>();
-  let remaining = maxDecodedBytes;
+function makeView(value: string | Buffer, compact = false): View {
+  if (typeof value === "string")
+    return { text: value, bytes: Buffer.from(value), binary: false, compact };
+  try {
+    return { text: utf8.decode(value), bytes: value, binary: false, compact };
+  } catch {
+    return {
+      text: value.toString("utf8"),
+      bytes: value,
+      binary: true,
+      compact,
+    };
+  }
+}
 
-  function add(value: string | Buffer, next: View[], percentDecoded = false) {
+function* decodedViews(
+  view: View,
+  checkBudget: () => void,
+): Generator<Buffer | string> {
+  let current = view;
+  for (let pass = 0; pass < maxTextPasses; pass++) {
     checkBudget();
-    let text: string;
-    let bytes: Buffer;
-    let binary = false;
-    if (typeof value === "string") {
-      text = value;
-      bytes = Buffer.from(value);
-    } else {
-      bytes = value;
-      try {
-        text = utf8.decode(bytes);
-      } catch {
-        binary = true;
-        text = bytes.toString("utf8");
-      }
-    }
-    const seen = binary ? seenBinary : seenText;
-    const key = binary ? bytes.toString("latin1") : text;
-    if (seen.has(key)) return;
-    remaining -= bytes.length;
-    if (remaining < 0) throw new Error("Outbound decoding budget exceeded");
-    seen.add(key);
-    const view = { text, bytes, binary, percentDecoded };
-    views.push(view);
-    next.push(view);
+    const percent = decodeEscapedBytes(current.bytes, 37);
+    const quoted = decodeEscapedBytes(current.bytes, 61);
+    const entities = decodeEntities(current.text);
+    const unescaped = unescapeText(current.text);
+    if (percent) yield percent;
+    if (quoted) yield quoted;
+    if (entities !== current.text) yield entities;
+    if (unescaped !== current.text) yield unescaped;
+
+    // Keep the byte-preserving percent view when a decoded string contains
+    // invalid UTF-8, and apply the textual decoders together on each pass.
+    let combined = percent ? makeView(percent).text : current.text;
+    combined = unescapeText(decodeEntities(combined));
+    if (combined === current.text) break;
+    yield combined;
+    current = makeView(combined);
   }
 
-  let level = [initial];
-  for (let depth = 0; depth < maxDecodeDepth; depth++) {
+  for (const [run] of view.text.matchAll(/[0-9a-f]{24,}/gi)) {
+    for (let offset = 0; offset <= 1 && run.length - offset >= 24; offset++) {
+      checkBudget();
+      // Buffer discards a trailing nibble.
+      yield Buffer.from(run.slice(offset), "hex");
+    }
+  }
+  for (const [run] of view.text.matchAll(/[a-z0-9+/_-]{16,}/gi)) {
+    for (let offset = 0; offset <= 3 && run.length - offset >= 16; offset++) {
+      checkBudget();
+      // Buffer accepts both alphabets and consumes whole bytes from the
+      // final block, ignoring a lone trailing symbol and noncanonical bits.
+      yield Buffer.from(run.slice(offset), "base64");
+    }
+  }
+  for (const [run] of view.text.matchAll(/[A-Z2-7]{16,}={0,6}/g)) {
+    checkBudget();
+    yield decodeBase32(run);
+  }
+  for (const [list] of view.text.matchAll(
+    /\[\s*\d{1,3}(?:\s*,\s*\d{1,3}){11,}\s*\]/g,
+  )) {
+    checkBudget();
+    const bytes = list.match(/\d+/g)!.map(Number);
+    if (bytes.every((byte) => byte <= 255)) yield Buffer.from(bytes);
+  }
+}
+
+function* candidateViews(
+  raw: string,
+  checkBudget: () => void,
+): Generator<View> {
+  const seen = new Set<string>();
+  let remaining = maxDecodedBytes;
+  let level: View[] = [makeView(raw)];
+  seen.add("text:" + raw);
+  yield level[0]!;
+
+  function accept(view: View): boolean {
+    checkBudget();
+    const key = view.binary
+      ? "binary:" + view.bytes.toString("latin1")
+      : (view.compact ? "compact:" : "text:") + view.text;
+    if (seen.has(key)) return false;
+    remaining -= view.bytes.length;
+    if (remaining < 0) throw new Error("Outbound decoding budget exceeded");
+    seen.add(key);
+    return true;
+  }
+
+  for (let depth = 0; level.length && depth <= maxDecodeDepth; depth++) {
     const next: View[] = [];
     for (const view of level) {
-      if (!view.percentDecoded) {
-        let bytes = view.bytes;
-        for (let pass = 0; pass < maxPercentPasses; pass++) {
-          checkBudget();
-          const decoded = percentDecode(bytes);
-          if (decoded === undefined) break;
-          add(decoded, next, true);
-          bytes = decoded;
+      const variants = [view];
+      if (!view.binary) {
+        const normalized = view.text.normalize("NFKC").replace(/\p{Cf}+/gu, "");
+        if (normalized !== view.text) {
+          const variant = makeView(normalized, view.compact);
+          if (accept(variant)) {
+            variants.push(variant);
+            yield variant;
+          }
+        }
+        // Also covers hex byte lists, whose spaces are their separators.
+        const compact = normalized.replace(/[\s\p{White_Space}]+/gu, "");
+        if (compact !== normalized) {
+          const variant = makeView(compact, true);
+          if (accept(variant)) {
+            variants.push(variant);
+            yield variant;
+          }
         }
       }
-      const entities = decodeEntities(view.text);
-      if (entities !== view.text) add(entities, next);
-      const unescaped = unescapeBackslashes(view.text);
-      if (unescaped !== view.text) add(unescaped, next);
-      for (const match of view.text.matchAll(/[0-9a-f]{32,}/gi)) {
-        checkBudget();
-        if (match[0].length % 2 === 0) add(Buffer.from(match[0], "hex"), next);
-      }
-      for (const encoding of ["base64", "base64url"] as const) {
-        const runs =
-          encoding === "base64"
-            ? /[a-z0-9+/]{16,}={0,2}/gi
-            : /[a-z0-9_-]{16,}={0,2}/gi;
-        for (const match of view.text.matchAll(runs)) {
-          checkBudget();
-          const decoded = decodeBase64(match[0], encoding);
-          if (decoded) add(decoded, next);
+      if (depth === maxDecodeDepth) continue;
+      for (const variant of variants) {
+        for (const decoded of decodedViews(variant, checkBudget)) {
+          const candidate = makeView(
+            decoded,
+            variant.compact && typeof decoded === "string",
+          );
+          if (accept(candidate)) {
+            next.push(candidate);
+            yield candidate;
+          }
         }
       }
     }
     level = next;
   }
-  return views;
+}
+
+function digest(bytes: Buffer): string {
+  return hash("sha256", bytes, "base64");
 }
 
 function indexKnownSecrets(secrets: readonly Uint8Array[]) {
-  const whole = new Set<string>();
-  const windows = new Set<string>();
-  const base64 = new Set<string>();
-  const hex = new Set<string>();
-  const percent = new Set<string>();
+  const windows = new Map<number, Set<string>>();
+  const foldedHexWindows = new Map<number, Set<string>>();
+  const encodings = new Map<string, Map<number, Set<string>>>();
+  const foldedEncodings = new Map<string, Map<number, Set<string>>>();
+  // Reject most nonmatches cheaply. Only SHA-256 can confirm a match.
+  const fingerprints = new Set<number>();
   let size = 0;
-  for (const secret of secrets) {
-    size += Math.max(1, secret.byteLength);
-    if (size > maxDecodedBytes)
-      throw new Error("Outbound secret budget exceeded");
-    if (!secret.length) continue;
-    const bytes = Buffer.from(secret);
-    const value = bytes.toString("latin1");
-    if (bytes.length < windowBytes) whole.add(value);
-    for (let i = 0; i <= bytes.length - windowBytes; i++) {
-      windows.add(value.slice(i, i + windowBytes));
-    }
-    base64.add(bytes.toString("base64").replace(/=+$/, ""));
-    base64.add(bytes.toString("base64url"));
-    const hexValue = bytes.toString("hex");
-    hex.add(hexValue);
-    percent.add(hexValue.replace(/../g, "%$&"));
-    bytes.fill(0);
+
+  function addWindow(index: Map<number, Set<string>>, bytes: Buffer) {
+    let hashes = index.get(bytes.length);
+    if (!hashes) index.set(bytes.length, (hashes = new Set()));
+    if (bytes.length <= windowBytes) fingerprints.add(crc32(bytes));
+    hashes.add(digest(bytes));
   }
 
-  function includesAny(
-    text: string,
-    values: Set<string>,
+  function addEncoding(index: typeof encodings, value: string) {
+    const bytes = Buffer.from(value);
+    const prefix = bytes.subarray(0, windowBytes);
+    fingerprints.add(crc32(prefix));
+    const anchor = digest(prefix);
+    let candidates = index.get(anchor);
+    if (!candidates) index.set(anchor, (candidates = new Map()));
+    addWindow(candidates, bytes);
+  }
+
+  for (const secret of secrets) {
+    if (secret.byteLength < minSecretBytes) continue;
+    size += secret.byteLength;
+    if (size > maxDecodedBytes)
+      throw new Error("Outbound secret budget exceeded");
+    const bytes = Buffer.from(secret);
+    const ascii = bytes.toString("latin1");
+    const foldHex = /^[a-f0-9]+$/i.test(ascii);
+    const width = Math.min(bytes.length, windowBytes);
+    for (let i = 0; i <= bytes.length - width; i++) {
+      addWindow(windows, bytes.subarray(i, i + width));
+      if (foldHex)
+        addWindow(
+          foldedHexWindows,
+          Buffer.from(ascii.slice(i, i + width).toLowerCase()),
+        );
+    }
+    addEncoding(encodings, bytes.toString("base64").replace(/=+$/, ""));
+    addEncoding(encodings, bytes.toString("base64url"));
+    const hex = bytes.toString("hex");
+    addEncoding(foldedEncodings, hex);
+    addEncoding(foldedEncodings, hex.replace(/../g, "%$&"));
+  }
+
+  function matches(bytes: Buffer, checkBudget: () => void): boolean {
+    for (const [width, hashes] of windows) {
+      for (let i = 0; i <= bytes.length - width; i++) {
+        if (i % 1024 === 0) checkBudget();
+        const window = bytes.subarray(i, i + width);
+        if (fingerprints.has(crc32(window)) && hashes.has(digest(window)))
+          return true;
+      }
+    }
+    if (foldedHexWindows.size) {
+      const input = bytes.toString("latin1");
+      for (const [run] of input.matchAll(/[a-f0-9]{12,}/gi)) {
+        const folded = Buffer.from(run.toLowerCase());
+        for (const [width, hashes] of foldedHexWindows) {
+          for (let i = 0; i <= folded.length - width; i++) {
+            if (i % 1024 === 0) checkBudget();
+            const window = folded.subarray(i, i + width);
+            if (fingerprints.has(crc32(window)) && hashes.has(digest(window)))
+              return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  function matchesEncodedRun(
+    run: string,
+    index: typeof encodings,
     checkBudget: () => void,
   ) {
-    for (const value of values) {
-      checkBudget();
-      if (text.includes(value)) return true;
+    const bytes = Buffer.from(run);
+    for (let i = 0; i <= bytes.length - windowBytes; i++) {
+      if (i % 1024 === 0) checkBudget();
+      const anchor = bytes.subarray(i, i + windowBytes);
+      if (!fingerprints.has(crc32(anchor))) continue;
+      const candidates = index.get(digest(anchor));
+      if (!candidates) continue;
+      for (const [width, hashes] of candidates) {
+        checkBudget();
+        if (
+          i + width <= bytes.length &&
+          hashes.has(digest(bytes.subarray(i, i + width)))
+        )
+          return true;
+      }
     }
     return false;
   }
 
   return {
-    matchesEncoding(raw: string, checkBudget: () => void) {
-      return (
-        includesAny(raw, base64, checkBudget) ||
-        includesAny(raw.toLowerCase(), hex, checkBudget) ||
-        includesAny(
-          raw.replace(/%[0-9a-f]{2}/gi, (escape) => escape.toLowerCase()),
-          percent,
-          checkBudget,
-        )
-      );
-    },
-    matches(bytes: Buffer, checkBudget: () => void) {
-      if (!whole.size && !windows.size) return false;
-      const input = bytes.toString("latin1");
-      if (includesAny(input, whole, checkBudget)) return true;
-      if (!windows.size) return false;
-      for (let i = 0; i <= input.length - windowBytes; i++) {
-        if (i % 1024 === 0) checkBudget();
-        if (windows.has(input.slice(i, i + windowBytes))) return true;
+    matches,
+    matchesEncoding(text: string, checkBudget: () => void) {
+      if (!encodings.size) return false;
+      for (const [run] of text.matchAll(/[a-z0-9+/_-]{16,}/gi)) {
+        if (matchesEncodedRun(run, encodings, checkBudget)) return true;
+      }
+      for (const [run] of text.matchAll(
+        /[a-f0-9]{24,}|(?:%[a-f0-9]{2}){12,}/gi,
+      )) {
+        if (matchesEncodedRun(run.toLowerCase(), foldedEncodings, checkBudget))
+          return true;
       }
       return false;
     },
   };
 }
 
+function tokenEntropy(token: string): number {
+  const counts = new Map<string, number>();
+  for (const char of token) counts.set(char, (counts.get(char) ?? 0) + 1);
+  let entropy = 0;
+  for (const count of counts.values()) {
+    const frequency = count / token.length;
+    entropy -= frequency * Math.log2(frequency);
+  }
+  return entropy;
+}
+
 function hasHighEntropy(text: string): boolean {
   for (const [token] of text.matchAll(/[A-Za-z0-9+/_=-]{32,}/g)) {
-    const counts = new Map<string, number>();
-    for (const char of token) counts.set(char, (counts.get(char) ?? 0) + 1);
-    let entropy = 0;
-    for (const count of counts.values()) {
-      const frequency = count / token.length;
-      entropy -= frequency * Math.log2(frequency);
-    }
-    if (entropy >= 4) return true;
+    if (tokenEntropy(token) >= 4) return true;
   }
   return false;
 }
@@ -353,34 +500,48 @@ function suspiciousEntropy(text: string): boolean {
   return hasHighEntropy(text.slice(end));
 }
 
-/** Screen one outbound message. Separately submitted or split fragments can
- * evade matching when no individual fragment contains a recognizable token
- * or an intact secret window. */
+/**
+ * Screen one outbound message. Supply raw knownSecrets values, not whole
+ * credential files. The returned function exposes only the count of values
+ * shorter than 12 bytes that were skipped.
+ *
+ * Residuals include secrets split across calls, or split into pieces shorter
+ * than 16 bytes by ordinary separators that survive normalization. Paraphrase,
+ * ROT13, reversal, and homoglyphs not folded by NFKC can also evade screening.
+ * A supplied scanner applies its own policy, including any legacy rules.
+ */
 export function createOutboundScreen({
   knownSecrets,
   scanner = builtInCredentialScanner,
 }: {
   knownSecrets: readonly Uint8Array[];
   scanner?: CredentialScanner;
-}): (text: string) => Promise<OutboundVerdict> {
+}): ((text: string) => Promise<OutboundVerdict>) & {
+  readonly skippedKnownSecrets: number;
+} {
   const screenError = (): OutboundVerdict => ({
     kind: "secret",
     rule: "screen-error",
   });
+  let skippedKnownSecrets = 0;
   let known: ReturnType<typeof indexKnownSecrets> | undefined;
   try {
+    for (const secret of knownSecrets) {
+      if (secret.byteLength < minSecretBytes) skippedKnownSecrets++;
+    }
     known = indexKnownSecrets(knownSecrets);
   } catch {
     // An unusable secret index must fail closed for all messages.
   }
 
-  return async (text) => {
-    const deadline = performance.now() + timeoutMs;
+  async function screen(text: string): Promise<OutboundVerdict> {
+    const decodeDeadline = performance.now() + decodeTimeoutMs;
     const checkBudget = () => {
-      if (performance.now() >= deadline)
-        throw new Error("Outbound screen timed out");
+      if (performance.now() >= decodeDeadline)
+        throw new Error("Outbound decoding timed out");
     };
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    const sources = new Set<string>();
+    let suspiciousRule: string | undefined;
     try {
       if (
         text.length > maxInputBytes ||
@@ -389,42 +550,73 @@ export function createOutboundScreen({
         return { kind: "secret", rule: "too-large" };
       }
       if (!known) return screenError();
-      if (known.matchesEncoding(text, checkBudget))
-        return { kind: "secret", rule: "known-secret" };
-      const views = candidateViews(text, checkBudget);
-      const sources = new Set<string>();
-      let suspicious = false;
-      for (const view of views) {
+      for (const view of candidateViews(text, checkBudget)) {
         checkBudget();
-        if (known.matches(view.bytes, checkBudget))
+        if (
+          known.matches(view.bytes, checkBudget) ||
+          (!view.binary && known.matchesEncoding(view.text, checkBudget))
+        )
           return { kind: "secret", rule: "known-secret" };
-        for (const [rule, pattern] of tokenPatterns) {
+
+        for (const [rule, pattern] of view.compact
+          ? compactTokenPatterns
+          : tokenPatterns) {
           if (pattern.test(view.text)) return { kind: "secret", rule };
         }
-        sources.add(view.text);
-        sources.add(view.text.toLowerCase());
-        if (!suspicious && !view.binary)
-          suspicious = suspiciousEntropy(view.text);
+        if (view.compact) continue;
+        if (spacedAwsKey.test(view.text))
+          return { kind: "secret", rule: "aws-key" };
+        for (const [, body] of view.text.matchAll(bareOpenAIKey)) {
+          checkBudget();
+          if (
+            body!.length >= 20 &&
+            /[a-z]/i.test(body!) &&
+            /\d/.test(body!) &&
+            !dictionaryLike(body!)
+          )
+            return { kind: "secret", rule: "openai-key" };
+          suspiciousRule ??= "openai-key";
+        }
+        for (const [, token] of view.text.matchAll(bearer)) {
+          checkBudget();
+          if (token!.length >= 20 && tokenEntropy(token!) >= 3.5)
+            return { kind: "secret", rule: "bearer-token" };
+        }
+        // The default scanner still checks structured credentials. The outbound
+        // bearer rule above replaces its legacy length-only bearer heuristic.
+        const source =
+          scanner === builtInCredentialScanner
+            ? view.text.replace(/bearer(?=\s+[a-z0-9_./+=-])/gi, "bearer:")
+            : view.text;
+        sources.add(source);
+        sources.add(source.toLowerCase());
+        if (!suspiciousRule && !view.binary && suspiciousEntropy(view.text))
+          suspiciousRule = "high-entropy";
       }
       checkBudget();
+    } catch {
+      return screenError();
+    }
+
+    // A configured scanner runs operator regexes in its own bounded worker.
+    // The outer deadline also covers scanners that fail to settle.
+    const scannerDeadline = performance.now() + scannerTimeoutMs;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
       const timeout = new Promise<OutboundVerdict>((resolve) => {
-        timer = setTimeout(
-          () => resolve(screenError()),
-          deadline - performance.now(),
-        );
+        timer = setTimeout(() => resolve(screenError()), scannerTimeoutMs);
       });
       return await Promise.race([
-        // The configured scanner batches its operator patterns into one worker.
         scanner(...sources).then((): OutboundVerdict => {
-          checkBudget();
-          return suspicious
-            ? { kind: "suspicious", rule: "high-entropy" }
+          if (performance.now() >= scannerDeadline) return screenError();
+          return suspiciousRule
+            ? { kind: "suspicious", rule: suspiciousRule }
             : { kind: "clean" };
         }),
         timeout,
       ]);
     } catch (error) {
-      return performance.now() < deadline &&
+      return performance.now() < scannerDeadline &&
         error instanceof ClaudeRunError &&
         error.code === "credential-leak"
         ? { kind: "secret", rule: "credential-leak" }
@@ -432,5 +624,7 @@ export function createOutboundScreen({
     } finally {
       clearTimeout(timer);
     }
-  };
+  }
+
+  return Object.assign(screen, { skippedKnownSecrets });
 }
