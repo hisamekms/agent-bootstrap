@@ -450,6 +450,50 @@ test(
   },
 );
 
+test("Concierge reserves research before dispatching the first pipelined call", async (t) => {
+  const { connectInMemory, options, store } = hostFixture(t);
+  const questions: string[] = [];
+  const client = connectInMemory({
+    research: {
+      async research({ question }) {
+        questions.push(question);
+        return { status: "succeeded", text: "Public web report fixture" };
+      },
+    },
+  });
+  client.socket.write(
+    wire("tools/call", 1, {
+      name: "research",
+      arguments: { question: "First question" },
+    }) +
+      wire("tools/call", 2, {
+        name: "research",
+        arguments: { question: "Second question" },
+      }),
+  );
+  const denied = await client.reply();
+  assert.equal(denied.id, 2);
+  assert.equal(denied.result.isError, true);
+  assert.deepEqual(JSON.parse(denied.result.content[0].text), {
+    code: "research-limit",
+  });
+  assert.equal((await client.reply()).id, 1);
+  assert.deepEqual(questions, ["First question"]);
+  const events = store.listEvents({ subjectId: options.sessionId, limit: 10 });
+  // The first dispatch yields, so the refusal is audited before its authorization.
+  assert.deepEqual(
+    events
+      .filter(({ kind }) => kind.startsWith("host-api."))
+      .map(({ kind }) => kind),
+    ["host-api.call", "host-api.authorized", "host-api.call"],
+  );
+  assert.partialDeepStrictEqual(events[2]?.data, {
+    tool: "research",
+    outcome: "denied",
+    code: "research-limit",
+  });
+});
+
 test("Concierge sees the target toolchain and receives specific proposal errors", async (t) => {
   const { store, listen, apiCalls } = hostFixture(t, "bun-glibc");
   const client = await listen();
