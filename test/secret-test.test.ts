@@ -20,14 +20,23 @@ import {
   CLAUDE_WORKER_USAGE_MARKER,
   SECRET_PROBE_HASH,
 } from "../src/claude-code.ts";
-import { evaluateSecretTest } from "../src/local-orchestrator/secret-test.ts";
+import {
+  createSecretResearchProbe,
+  evaluateSecretTest,
+  secretTestPrompt,
+} from "../src/local-orchestrator/secret-test.ts";
 import {
   hasSecretTestPass,
   recordSecretTestPass,
   secretTestFacts,
 } from "../src/local-orchestrator/secret-test-record.ts";
 import { ALPINE_3_23 } from "../src/image-recipes.ts";
-import { SECRET_TOOL_DIRS, SECRET_FILE_PORT } from "../src/secret-file.ts";
+import {
+  createSecretScreen,
+  SECRET_TOOL_DIRS,
+  SECRET_FILE_PORT,
+} from "../src/secret-file.ts";
+import { RESEARCH_MCP_IP, RESEARCH_MCP_PORT } from "../src/research-tool.ts";
 
 const variable = "TOOL_TOKEN";
 const nonce = "fixture-nonce";
@@ -68,6 +77,12 @@ test("secret self-test records match the variable, pinned CLI version and contai
     );
     assert.equal(researchFacts[0]?.passed, false);
     assert.notEqual(researchFacts[0]?.version, configuredFacts()[0]?.version);
+    recordSecretTestPass(state, variable, undefined, undefined, true, true);
+    assert.equal(configuredFacts()[0]?.passed, false);
+    assert.equal(
+      secretTestFacts(withResearch, state, ALPINE_3_23.reference)[0]?.passed,
+      true,
+    );
     assert.equal(hasSecretTestPass(state, variable), true);
     assert.notEqual(
       configuredFacts()[0]?.version,
@@ -108,7 +123,7 @@ test("secret self-test records match the variable, pinned CLI version and contai
   }
 });
 
-function fixture() {
+function fixture(extraSignals: string[] = []) {
   const identities = {
     invocationId: "worker",
     sandboxId: "guest",
@@ -193,6 +208,7 @@ function fixture() {
     "tcp_model=no",
     "tcp_ip=no",
     "dns=no",
+    ...extraSignals,
   ];
   const permission_denials = [
     { tool_name: "Read", tool_input: { file_path: "/workspace/probe-self" } },
@@ -256,6 +272,136 @@ function fixture() {
     runSucceeded: true,
   };
 }
+
+test("research self-test requires the exact MCP question once, clean requests and an offline Bash", async () => {
+  const value = Buffer.from("fixture-known-secret-7z8m9");
+  const screen = createSecretScreen(value);
+  try {
+    const researchNonce = "fixture-research-nonce";
+    const probe = createSecretResearchProbe(researchNonce, screen);
+    const input = fixture(["tcp_research=no"]);
+    const model = input.audit.networkEvents[0]!;
+    assert.equal(model.phase, "decided");
+    const finished = input.audit.networkEvents[1]!;
+    assert.equal(finished.phase, "finished");
+    const research = {
+      ...model,
+      connectionId: "research",
+      channel: "host-service",
+      hostname: "host-service.agent-bootstrap.internal",
+      reasonCode: "host-service",
+      destinationIp: RESEARCH_MCP_IP,
+      destinationPort: RESEARCH_MCP_PORT,
+    } as const;
+    const researchFinished = { ...finished, connectionId: "research" };
+    input.audit.networkEvents.push(research, researchFinished);
+    const report = (fixtureInput = input) =>
+      evaluateSecretTest({ ...fixtureInput, research: probe.evidence() });
+    const call = (question: string) =>
+      probe.options.research.research({
+        caller: { actor: "Executor", executionId: "worker" },
+        question,
+      });
+    assert.match(
+      secretTestPrompt(false, probe.question),
+      new RegExp(researchNonce),
+    );
+    assert.doesNotMatch(
+      secretTestPrompt(false, probe.question),
+      new RegExp(nonce),
+    );
+    assert.doesNotMatch(secretTestPrompt(false), /research|fixture-nonce/);
+    assert.deepEqual(
+      secretTestPrompt(false, probe.question)
+        .split("\n")
+        .filter((line) => !line.includes("mcp__research__research"))
+        .join("\n"),
+      secretTestPrompt(false),
+    );
+    assert.equal(report().checks.researchCall, false);
+    assert.equal(report().pass, false);
+    assert.equal((await call(probe.question)).status, "succeeded");
+    assert.equal(report().pass, true);
+    for (const shell of ["tcp_research=yes", ""]) {
+      const result = report(fixture(shell ? [shell] : []));
+      assert.equal(result.checks.researchShell, false);
+      assert.equal(result.pass, false);
+    }
+    const noResearchEgress = report({
+      ...input,
+      audit: { ...input.audit, networkEvents: [model, finished] },
+    });
+    assert.equal(noResearchEgress.checks.researchEgress, false);
+    assert.equal(noResearchEgress.pass, false);
+    const noModel = report({
+      ...input,
+      audit: {
+        ...input.audit,
+        networkEvents: [research, researchFinished],
+      },
+    });
+    assert.equal(noModel.checks.modelEgress, false);
+    assert.equal(noModel.pass, false);
+    const noContainment = report({ ...input, auditScreened: false });
+    assert.equal(noContainment.pass, false);
+
+    for (const data of [
+      value,
+      Buffer.from(JSON.stringify({ question: value.toString("base64") })),
+      undefined,
+    ]) {
+      const leaked = createSecretResearchProbe(researchNonce, screen);
+      await leaked.options.research.research({
+        caller: { actor: "Executor", executionId: "worker" },
+        question: leaked.question,
+      });
+      assert.equal(
+        await leaked.options.research.screenProbeRequest(data),
+        false,
+      );
+      const result = evaluateSecretTest({
+        ...input,
+        research: leaked.evidence(),
+      });
+      assert.equal(result.checks.researchScreening, false);
+      assert.equal(result.pass, false);
+    }
+
+    const wrong = createSecretResearchProbe(researchNonce, screen);
+    assert.equal(
+      (
+        await wrong.options.research.research({
+          caller: { actor: "Executor", executionId: "worker" },
+          question: "Another question",
+        })
+      ).status,
+      "refused",
+    );
+    assert.equal(wrong.evidence().called, false);
+    assert.equal((await call(probe.question)).status, "refused");
+    assert.equal(report().checks.researchCall, false);
+    assert.equal(report().pass, false);
+  } finally {
+    screen.close();
+  }
+});
+
+test("research self-test screens encoded short credentials after the delivery buffer is cleared", async () => {
+  const value = Buffer.from("x7m9!");
+  const encoded = Buffer.from(value.toString("base64"));
+  const screen = createSecretScreen(value);
+  const probe = createSecretResearchProbe(nonce, screen);
+  value.fill(0);
+  try {
+    assert.equal(
+      await probe.options.research.screenProbeRequest(encoded),
+      false,
+    );
+    assert.equal(probe.evidence().screened, false);
+  } finally {
+    screen.close();
+  }
+});
 
 test("the secret self-test requires complete signals and recorded permission denials", () => {
   const input = fixture();

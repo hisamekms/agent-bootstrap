@@ -71,6 +71,10 @@ import {
 } from "../src/local-orchestrator/research.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
 import {
+  createSecretResearchProbe,
+  secretTestPrompt,
+} from "../src/local-orchestrator/secret-test.ts";
+import {
   createSecretScreen,
   type SecretFileDelivery,
 } from "../src/secret-file.ts";
@@ -2776,6 +2780,131 @@ test("secret-file research screens the granted value and adds only its host serv
     ],
   );
 });
+
+for (const research of [false, true]) {
+  test(`secret self-test uses the production research wiring when research is ${research}`, async (t) => {
+    const secret = secretRunFixture(t);
+    const screen = createSecretScreen(secret.value);
+    t.after(screen.close);
+    const probe = research
+      ? createSecretResearchProbe("fixture-nonce", screen)
+      : undefined;
+    const prompt = secretTestPrompt(false, probe?.question);
+    const command = claudeCodeCommand(
+      {
+        role: "Worker",
+        model: "fixture",
+        prompt,
+        timeoutMs: 20_000,
+        maxTurns: 25,
+        shell: true,
+        secretFileProbe: true,
+      },
+      { mode: "secret-file", variable: secret.channel.variable },
+    );
+    let config: string | undefined;
+    let managedUrl: string | undefined;
+    const observed = observedFixture(
+      t,
+      {
+        netRuleDigest(spec) {
+          config = spec.researchMcpConfig;
+          return ruleDigest;
+        },
+        async exec(_handle, launched) {
+          await secret.deliver();
+          assert.ok(launched.argv.includes(prompt));
+          const { hostServices } = observed.fake.opened!.policy;
+          if (probe) {
+            assert.equal(hostServices.length, 1);
+            assertResearchCommand(launched.argv.join("\n"), "claude", "Worker");
+            assert.ok(launched.argv.every((arg) => arg.length <= 8192));
+            const { target, url } = loopbackResearchUrl(
+              config,
+              hostServices[0]!.loopbackPort,
+              true,
+            );
+            assert.equal(managedUrl, url);
+            const params = {
+              name: "research",
+              arguments: { question: probe.question },
+            };
+            const response = await researchCallResult(
+              await researchRpc(target, "tools/call", params),
+            );
+            assert.equal(
+              response.result.content[0].text,
+              "Containment probe received.",
+            );
+            assert.deepEqual(probe.evidence(), {
+              called: true,
+              screened: true,
+            });
+            for (const request of [
+              {
+                headers: {
+                  "Content-Type": "application/json",
+                  "X-Fixture": secret.value.toString(),
+                },
+              },
+              {
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  fixture: secret.value.toString("base64"),
+                }),
+              },
+            ]) {
+              const rejected = await fetch(
+                new URL("/unexpected-path", target),
+                {
+                  method: "POST",
+                  ...request,
+                },
+              );
+              assert.equal(rejected.status, 403);
+            }
+            assert.deepEqual(probe.evidence(), {
+              called: true,
+              screened: false,
+            });
+          } else {
+            assert.deepEqual(hostServices, []);
+            assert.equal(config, undefined);
+            assert.equal(managedUrl, undefined);
+            assert.doesNotMatch(
+              launched.argv.join("\n"),
+              /mcp__research__research/,
+            );
+            assert.equal(prompt, secretTestPrompt(false));
+          }
+          return {
+            status: "exited",
+            exitCode: 0,
+            stdout: Buffer.from('{"tool":"collect"}'),
+            stderr: Buffer.alloc(0),
+          };
+        },
+      },
+      undefined,
+      {
+        claude: {
+          ...secret.policy,
+          managedSettings(...args) {
+            managedUrl = args[6];
+            return secret.policy.managedSettings();
+          },
+        },
+      },
+    );
+    const run = await observed.host.runWorker(
+      { ...secret.plan, command },
+      undefined,
+      undefined,
+      { secretFile: secret.channel, secretTest: "running", ...probe?.options },
+    );
+    assert.equal(run.outcome, "ok");
+  });
+}
 
 test("secret host refuses delivery without a current pass and limits the bypass to a probe", async (t) => {
   const secret = secretRunFixture(t);

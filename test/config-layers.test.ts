@@ -45,7 +45,10 @@ import {
   readDeclaration,
   removeProject,
 } from "../src/config/projects.ts";
-import { runSecretTest } from "../src/local-orchestrator/secret-test.ts";
+import {
+  PinnedMicrosandboxUnavailableError,
+  runSecretTest,
+} from "../src/local-orchestrator/secret-test.ts";
 import { OrchestratorStore } from "../src/local-orchestrator/store.ts";
 import { resolveTarget } from "../src/local-orchestrator/target.ts";
 import { runBootstrap, type BootstrapIo } from "../src/onboarding/cli.ts";
@@ -790,7 +793,7 @@ test("secret research opt-in is a boolean available only in operator layers", ()
   );
 });
 
-test("the secret self-test refuses to certify a research-enabled grant before VM setup", async (t) => {
+test("the secret self-test accepts a research-enabled grant before VM setup", async (t) => {
   const { repo, env } = fixture(t);
   addProject(repo, undefined, env);
   writePrivateConfig(userConfigPath(env), configRoot(env), {
@@ -804,15 +807,17 @@ test("the secret self-test refuses to certify a research-enabled grant before VM
       repo,
       {
         ...systemHost,
-        env,
-        async command() {
-          assert.fail("Unexpected VM setup");
+        env: { ...env, MSB_HOME: realpathSync("/tmp") },
+        async command(bin, args) {
+          assert.equal(bin, "mise");
+          assert.ok(args.includes("where"));
+          return { code: 1, stdout: "", stderr: "" };
         },
       },
       "TOOL_TOKEN",
       repo,
     ),
-    /secretEnv\.TOOL_TOKEN\.research.*cannot certify/,
+    PinnedMicrosandboxUnavailableError,
   );
 });
 

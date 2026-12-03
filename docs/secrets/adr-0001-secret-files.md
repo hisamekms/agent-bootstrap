@@ -261,14 +261,22 @@ This adds to `claude.leakPatterns`.
   For Planner, Executor and Reviewer using secret files, the invocation-scoped
   `research` tool and host service are off by default. The operator can opt in
   per grant with `secretEnv.<VAR>.research: true` in private user or local
-  configuration and bears the disclosure risk. The host screens questions
-  against the caller's granted secret before recording or sending them.
-  Transformed or split values can escape screening. The opt-in changes the
-  self-test fingerprint. The opt-in cannot be used yet: the current probe
-  refuses to certify opted-in grants
-  because it cannot check both sandboxed shell isolation and MCP reachability
-  with the Researcher service mapped. Other host services and configured
-  added egress remain refused, and sandboxed commands stay offline.
+  configuration. Run `agent-bootstrap secrets test <VAR>` for that
+  configuration. The pass certifies the research setting in effect during
+  the test. The probe attaches the production host-service mapping to a
+  local stub, requires the Claude MCP client to send the exact nonce-bearing
+  question once, and screens the received HTTP headers and body. The stub
+  answers locally without launching a Researcher or contacting search
+  services.
+  Bash must fail to connect to the research address and port. The managed
+  Bash network allowlist remains empty, and the research mapping is for the
+  Claude process. The probe also verifies that the model's file tools and
+  Bash cannot read the granted value through the tested paths.
+  Before launching Researcher, the host screens questions for known secret
+  values, including supported encodings, and token patterns. A model with
+  access to a secret could still deliberately disguise or split the value
+  to evade screening. The operator accepts that residual risk when opting
+  in. Other host services and configured added egress remain refused.
 - **Mounts.** A secret and a mount on the same actor are rejected in
   version 1.
 
