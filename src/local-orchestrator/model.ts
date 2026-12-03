@@ -83,6 +83,55 @@ export interface TaskContent {
   readonly policies?: PolicySet;
 }
 
+export interface ResearchReport {
+  readonly report: string;
+  readonly sources: readonly {
+    readonly url: string;
+    readonly title: string;
+  }[];
+}
+
+export type ResearchCaller = Exclude<ActorKind, "Researcher">;
+
+export function validateResearchQuestion(value: unknown): string {
+  const question = string(value, 1, 8 * 1024);
+  if (
+    !question.trim() ||
+    !question.isWellFormed() ||
+    Buffer.byteLength(question) > 8 * 1024 ||
+    /(?![\n\t])\p{Cc}/u.test(question)
+  )
+    throw new ContractError();
+  return question;
+}
+
+export function validateResearchReport(value: unknown): ResearchReport {
+  const input = fields(value, ["report", "sources"]);
+  const { report } = input;
+  if (
+    typeof report !== "string" ||
+    !report ||
+    Buffer.byteLength(report) > 24 * 1024
+  )
+    throw new ContractError();
+  const sources = array(input.sources, 0, 32, (value) => {
+    const source = fields(value, ["url", "title"]);
+    const url = string(source.url, 1, 2048);
+    const { title } = source;
+    if (
+      Buffer.byteLength(url) > 2048 ||
+      !/^https:\/\/[^/\\?#\s]/i.test(url) ||
+      !URL.canParse(url) ||
+      typeof title !== "string" ||
+      title.length > 400 ||
+      [...title].length > 200
+    )
+      throw new ContractError();
+    return { url, title };
+  });
+  return freeze({ report, sources });
+}
+
 export interface IntegrationContent {
   readonly taskId: string;
   readonly goalId: string;

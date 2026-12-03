@@ -176,11 +176,14 @@ import {
   requestedLoosening,
   resolvePolicy,
   scopePath,
+  string,
   taskLimitReasons,
   unique,
   validateGoalContent,
   validateIntegrationContent,
   validatePolicies,
+  validateResearchQuestion,
+  validateResearchReport,
   validateTaskContent,
   type ActorKind,
   type Gate,
@@ -190,6 +193,8 @@ import {
   type Policy,
   type PolicyLayers,
   type PolicySet,
+  type ResearchCaller,
+  type ResearchReport,
   type TaskContent,
 } from "./model.ts";
 import {
@@ -519,7 +524,91 @@ export function validateRetryNote(value: unknown): string | undefined {
 }
 
 const applicationId = 0x4c4f5231;
-const schemaVersion = 22;
+const schemaVersion = 23;
+const researchCallsSchema = `
+  CREATE TABLE IF NOT EXISTS research_calls (
+    id TEXT PRIMARY KEY,
+    caller_execution_id TEXT NOT NULL,
+    caller_actor TEXT NOT NULL CHECK (caller_actor IN ('Planner', 'Executor', 'Reviewer', 'Concierge')),
+    goal_id TEXT,
+    task_id TEXT,
+    question TEXT,
+    question_sha256 TEXT,
+    status TEXT NOT NULL CHECK (status IN ('requested', 'running', 'succeeded', 'failed', 'refused')),
+    failure_code TEXT,
+    report_json TEXT CHECK (json_valid(report_json)),
+    report_sha256 TEXT,
+    researcher_execution_id TEXT,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT,
+    CHECK ((question IS NULL) = (status = 'refused')),
+    CHECK ((question_sha256 IS NULL) = (status = 'refused')),
+    CHECK ((failure_code IS NOT NULL) = (status IN ('failed', 'refused'))),
+    CHECK ((report_json IS NOT NULL) = (status = 'succeeded')),
+    CHECK ((report_sha256 IS NOT NULL) = (status = 'succeeded'))
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS research_calls_caller ON research_calls(caller_execution_id, status);
+  CREATE INDEX IF NOT EXISTS research_calls_researcher ON research_calls(researcher_execution_id);
+`;
+export interface ResearchLimits {
+  readonly maxCalls?: number;
+  readonly maxConcurrent?: number;
+}
+const defaultResearchLimits = { maxCalls: 8, maxConcurrent: 1 } as const;
+const processStartedAt = new Date(performance.timeOrigin).toISOString();
+
+export interface ResearchRequest {
+  readonly callerExecutionId: string;
+  readonly callerActor: ResearchCaller;
+  readonly goalId?: string;
+  readonly taskId?: string;
+  readonly question: string;
+}
+export type ResearchLimitRefusal = {
+  readonly status: "refused";
+  readonly code: "research-limit";
+};
+export interface ResearchCall {
+  readonly id: string;
+  readonly callerExecutionId: string;
+  readonly callerActor: ResearchCaller;
+  readonly goalId: string | null;
+  readonly taskId: string | null;
+  readonly question: string | null;
+  readonly questionSha256: string | null;
+  readonly status: "requested" | "running" | "succeeded" | "failed" | "refused";
+  readonly failureCode: string | null;
+  readonly report: ResearchReport | null;
+  readonly reportSha256: string | null;
+  readonly researcherExecutionId: string | null;
+  readonly createdAt: string;
+  readonly startedAt: string | null;
+  readonly finishedAt: string | null;
+}
+type ResearchCallRow = Omit<ResearchCall, "report"> & {
+  reportJson: string | null;
+};
+const researchCallColumns = `
+  id, caller_execution_id AS callerExecutionId, caller_actor AS callerActor,
+  goal_id AS goalId, task_id AS taskId, question, question_sha256 AS questionSha256,
+  status, failure_code AS failureCode, report_json AS reportJson,
+  report_sha256 AS reportSha256, researcher_execution_id AS researcherExecutionId,
+  created_at AS createdAt, started_at AS startedAt,
+  finished_at AS finishedAt
+`;
+function researchCallRecord({
+  reportJson,
+  ...row
+}: ResearchCallRow): ResearchCall {
+  return {
+    ...row,
+    report:
+      reportJson === null
+        ? null
+        : validateResearchReport(JSON.parse(reportJson)),
+  };
+}
 const scopeGrantsSchema = `
   CREATE TABLE IF NOT EXISTS task_scope_grants (
     grant_id TEXT NOT NULL,
@@ -571,6 +660,8 @@ const eventDataLimits = new Map([
   ["task.scope-granted", 16 * 1024],
   ["task.scope-grant-revoked", 16 * 1024],
   ["policy.gray-allowed", 16 * 1024],
+  // A report can name 32 distinct hosts from up to 2048 bytes of URL each.
+  ["research.recorded", 128 * 1024],
   ["memory.search", memorySearchEventLimit],
   ["session.memory", MEMORY_STARTUP_BYTES],
 ]);
@@ -1402,6 +1493,7 @@ export class OrchestratorStore {
   readonly #db: Connection;
   readonly #readLocalMain: LocalMainReader;
   readonly #toolchainProfile: BunProfileName;
+  readonly #researchLimits: Required<ResearchLimits>;
   #closed = false;
   #writeFailed = false;
   #changingGoalBranch = false;
@@ -1418,16 +1510,30 @@ export class OrchestratorStore {
     db: Connection,
     readLocalMain: LocalMainReader,
     verificationProfile?: ProfileName,
+    researchLimits?: ResearchLimits,
   ) {
     this.#db = db;
     this.#readLocalMain = readLocalMain;
     this.#toolchainProfile = targetToolchainProfile(verificationProfile);
+    this.#researchLimits = {
+      maxCalls: integer(
+        researchLimits?.maxCalls ?? defaultResearchLimits.maxCalls,
+        0,
+        Number.MAX_SAFE_INTEGER,
+      ),
+      maxConcurrent: integer(
+        researchLimits?.maxConcurrent ?? defaultResearchLimits.maxConcurrent,
+        0,
+        Number.MAX_SAFE_INTEGER,
+      ),
+    };
   }
 
   static open(
     filename: string,
     readLocalMain: LocalMainReader,
     verificationProfile?: ProfileName,
+    options?: { readonly researchLimits?: ResearchLimits },
   ): OrchestratorStore {
     let db: Connection | undefined;
     try {
@@ -1453,7 +1559,7 @@ export class OrchestratorStore {
       });
       db = connection;
       connection.exec(
-        "PRAGMA busy_timeout=1000; PRAGMA foreign_keys=OFF; PRAGMA synchronous=FULL",
+        "PRAGMA busy_timeout=1000; PRAGMA foreign_keys=OFF; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON",
       );
       connection
         .transaction(() => {
@@ -1522,6 +1628,7 @@ export class OrchestratorStore {
               version !== 19 &&
               version !== 20 &&
               version !== 21 &&
+              version !== 22 &&
               version !== schemaVersion
             ) {
               throw new Error();
@@ -1552,12 +1659,13 @@ export class OrchestratorStore {
             }
             if (version < 7) connection.exec(refsMigration);
             if (
-              version < 10 ||
-              !connection
-                .query(
-                  "SELECT 1 FROM sqlite_schema WHERE name = 'events' AND instr(sql, ?) > 0",
-                )
-                .get("WHEN 'task.scope-granted' THEN")
+              version < 23 &&
+              (version < 10 ||
+                !connection
+                  .query(
+                    "SELECT 1 FROM sqlite_schema WHERE name = 'events' AND instr(sql, ?) > 0",
+                  )
+                  .get("WHEN 'research.recorded' THEN"))
             ) {
               connection.exec(rebuildEvents);
               if (version >= 20) connection.exec(memorySessionWritesIndex);
@@ -1687,6 +1795,7 @@ export class OrchestratorStore {
             connection.exec(scopeGrantsSchema);
             migrateScopeGrowthSettings(connection, id === applicationId);
           }
+          if (version < 23) connection.exec(researchCallsSchema);
           if (version < schemaVersion)
             connection.exec(`PRAGMA user_version=${schemaVersion}`);
         })
@@ -1702,6 +1811,7 @@ export class OrchestratorStore {
         connection,
         readLocalMain,
         verificationProfile,
+        options?.researchLimits,
       );
     } catch {
       try {
@@ -4192,6 +4302,367 @@ export class OrchestratorStore {
       this.#setTaskStatus(id, "running", null, at);
       return task;
     });
+  }
+
+  #researchCall(id: string) {
+    return this.#db
+      .query<ResearchCallRow>(
+        `SELECT ${researchCallColumns} FROM research_calls WHERE id = ?`,
+      )
+      .get(id);
+  }
+
+  #researchCounts(callerExecutionId: string) {
+    return this.#db
+      .query<{ calls: number; active: number; running: number }>(
+        `SELECT count(*) AS calls,
+           count(*) FILTER (WHERE status IN ('requested', 'running')) AS active,
+           count(*) FILTER (WHERE status = 'running') AS running
+         FROM research_calls
+         WHERE caller_execution_id = ? AND status IN ('requested', 'running', 'succeeded', 'failed')`,
+      )
+      .get(callerExecutionId)!;
+  }
+
+  #isResearcherExecution(id: string): boolean {
+    return (
+      this.#db
+        .query("SELECT 1 FROM research_calls WHERE researcher_execution_id = ?")
+        .get(id) !== null
+    );
+  }
+
+  // The host supplies authenticated caller metadata and screens the question
+  // before calling this method. Screening failures go directly to refuseResearch.
+  requestResearch(
+    request: ResearchRequest,
+  ): { status: "requested"; id: string } | ResearchLimitRefusal {
+    return this.#recordResearchRequest(request, "requested");
+  }
+
+  #recordResearchRequest(
+    request: ResearchRequest,
+    status: "requested",
+  ): { status: "requested"; id: string } | ResearchLimitRefusal;
+  #recordResearchRequest(
+    request: ResearchRequest,
+    status: "refused",
+    failureCode: string,
+  ): { status: "refused"; id: string };
+  #recordResearchRequest(
+    request: ResearchRequest,
+    status: "requested" | "refused",
+    failureCode: string | null = null,
+  ): { status: "requested" | "refused"; id: string } | ResearchLimitRefusal {
+    const callerExecutionId = identifier(request.callerExecutionId);
+    const question = validateResearchQuestion(request.question);
+    return this.#write((at) => {
+      const caller = this.#execution(callerExecutionId);
+      const callerActor = caller?.actor ?? request.callerActor;
+      if (
+        this.#isResearcherExecution(callerExecutionId) ||
+        callerActor === "Researcher" ||
+        caller?.mode === "verification" ||
+        (!caller &&
+          (callerActor !== "Concierge" ||
+            request.goalId !== undefined ||
+            request.taskId !== undefined))
+      )
+        throw new OrchestratorStoreError("context-mismatch");
+      const goalId = caller?.goalId ?? null;
+      const taskId = caller?.taskId ?? null;
+      if (status === "requested") {
+        const { calls, active } = this.#researchCounts(callerExecutionId);
+        if (
+          calls >= this.#researchLimits.maxCalls ||
+          active >= this.#researchLimits.maxConcurrent
+        )
+          return { status: "refused", code: "research-limit" };
+      }
+      // A refused question may hold a secret, so keep no digest of it.
+      const digest =
+        status === "refused"
+          ? null
+          : createHash("sha256").update(question).digest("hex");
+      const bytes = Buffer.byteLength(question);
+      const id = randomUUID();
+      this.#run(
+        `INSERT INTO research_calls
+         (id, caller_execution_id, caller_actor, goal_id, task_id, question,
+          question_sha256, status, failure_code, created_at, finished_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        id,
+        callerExecutionId,
+        callerActor,
+        goalId,
+        taskId,
+        status === "requested" ? question : null,
+        digest,
+        status,
+        failureCode,
+        at,
+        status === "refused" ? at : null,
+      );
+      if (status === "refused") {
+        this.#event(
+          at,
+          "research.refused",
+          "research-call",
+          id,
+          {
+            code: failureCode,
+            ...(digest === null ? {} : { digest }),
+            bytes,
+            callerActor,
+            goalId,
+            taskId,
+          },
+          { executionId: callerExecutionId },
+        );
+        return { status, id };
+      }
+      this.#event(
+        at,
+        "policy.gray-allowed",
+        "research-call",
+        id,
+        {
+          category: "research-disclosure",
+          reason: "The question may be disclosed to a research provider.",
+          subject: { kind: "research-call", id },
+          digest,
+          bytes,
+          callerExecutionId,
+          callerActor,
+          goalId,
+          taskId,
+        },
+        { executionId: callerExecutionId },
+      );
+      return { status, id };
+    });
+  }
+
+  refuseResearch(
+    request: ResearchRequest,
+    code: string,
+  ): { status: "refused"; id: string } {
+    return this.#recordResearchRequest(request, "refused", identifier(code));
+  }
+
+  startResearch(
+    id: string,
+    researcherExecutionId: string,
+  ): { status: "running" } | ResearchLimitRefusal {
+    const callId = identifier(id);
+    const runId = identifier(researcherExecutionId);
+    return this.#write((at) => {
+      const call = required(this.#researchCall(callId));
+      if (call.status !== "requested")
+        throw new OrchestratorStoreError("invalid-transition");
+      if (
+        runId === call.callerExecutionId ||
+        this.#isResearcherExecution(runId) ||
+        this.#isResearcherExecution(call.callerExecutionId) ||
+        this.#db
+          .query(
+            "SELECT 1 FROM research_calls WHERE caller_execution_id = ? LIMIT 1",
+          )
+          .get(runId) !== null
+      )
+        throw new OrchestratorStoreError("context-mismatch");
+      if (
+        this.#researchCounts(call.callerExecutionId).running >=
+        this.#researchLimits.maxConcurrent
+      )
+        return { status: "refused", code: "research-limit" };
+      this.#run(
+        `UPDATE research_calls
+         SET status = 'running', researcher_execution_id = ?, started_at = ? WHERE id = ?`,
+        runId,
+        at,
+        call.id,
+      );
+      this.#event(
+        at,
+        "research.started",
+        "research-call",
+        call.id,
+        { researcherExecutionId: runId },
+        { executionId: call.callerExecutionId },
+      );
+      return { status: "running" };
+    });
+  }
+
+  async completeResearch(
+    id: string,
+    researcherExecutionId: string,
+    value: unknown,
+    scan: CredentialScanner = builtInCredentialScanner,
+  ): Promise<
+    | { status: "succeeded"; report: ResearchReport }
+    | { status: "failed"; code: "credential-leak" }
+  > {
+    const callId = identifier(id);
+    const runId = identifier(researcherExecutionId);
+    this.#read(() => this.#runningResearch(callId, runId));
+    let report: ResearchReport;
+    try {
+      report = validateResearchReport(value);
+    } catch (error) {
+      if (error instanceof ContractError)
+        this.#failResearch(callId, "research-report-invalid");
+      throw error;
+    }
+    const sourceHosts = [
+      ...new Set(report.sources.map(({ url }) => new URL(url).hostname)),
+    ];
+    const json = canonicalJson(report);
+    try {
+      await scan(
+        json,
+        report.report,
+        ...report.sources.flatMap(({ url, title }) => [url, title]),
+        ...sourceHosts,
+      );
+    } catch {
+      this.#failResearch(callId, "credential-leak");
+      return { status: "failed", code: "credential-leak" };
+    }
+    const digest = createHash("sha256").update(json).digest("hex");
+    this.#write((at) => {
+      const call = this.#runningResearch(callId, runId);
+      this.#run(
+        `UPDATE research_calls
+         SET status = 'succeeded', report_json = ?, report_sha256 = ?, finished_at = ?
+         WHERE id = ?`,
+        json,
+        digest,
+        at,
+        call.id,
+      );
+      const correlation = { executionId: call.callerExecutionId };
+      this.#event(
+        at,
+        "research.recorded",
+        "research-call",
+        call.id,
+        { digest, bytes: Buffer.byteLength(json), sourceHosts },
+        correlation,
+      );
+      for (const hostname of sourceHosts)
+        this.#event(
+          at,
+          "policy.gray-allowed",
+          "research-call",
+          call.id,
+          {
+            category: "research-public-fetch",
+            reason: "A report cites a public HTTPS source.",
+            subject: { kind: "research-call", id: call.id },
+            hostname,
+          },
+          correlation,
+        );
+    });
+    return { status: "succeeded", report };
+  }
+
+  #runningResearch(id: string, researcherExecutionId: string) {
+    const call = required(this.#researchCall(id));
+    if (call.status !== "running")
+      throw new OrchestratorStoreError("invalid-transition");
+    if (call.researcherExecutionId !== researcherExecutionId)
+      throw new OrchestratorStoreError("context-mismatch");
+    return call;
+  }
+
+  #failResearch(id: string, code: string, detail?: string): void {
+    this.#write((at) => {
+      const call = required(this.#researchCall(id));
+      if (call.status !== "requested" && call.status !== "running")
+        throw new OrchestratorStoreError("invalid-transition");
+      this.#recordResearchFailure(call, at, code, detail);
+    });
+  }
+
+  #recordResearchFailure(
+    call: Pick<ResearchCallRow, "id" | "callerExecutionId">,
+    at: string,
+    code: string,
+    detail?: string,
+  ): void {
+    this.#run(
+      "UPDATE research_calls SET status = 'failed', failure_code = ?, finished_at = ? WHERE id = ?",
+      code,
+      at,
+      call.id,
+    );
+    this.#event(
+      at,
+      "research.failed",
+      "research-call",
+      call.id,
+      { code, ...(detail === undefined ? {} : { detail }) },
+      { executionId: call.callerExecutionId },
+    );
+  }
+
+  async failResearch(
+    id: string,
+    code: string,
+    detail?: string,
+    scan: CredentialScanner = builtInCredentialScanner,
+  ): Promise<void> {
+    const callId = identifier(id);
+    const failureCode = identifier(code);
+    if (detail !== undefined) {
+      detail = string(detail, 0, 512);
+      try {
+        await scan(detail);
+      } catch {
+        detail = undefined;
+      }
+    }
+    this.#failResearch(callId, failureCode, detail);
+  }
+
+  recoverInterruptedResearch(): void {
+    this.#write((at) => this.#recoverInterruptedResearch(at));
+  }
+
+  #recoverInterruptedResearch(at: string): void {
+    const calls = this.#db
+      .query<Pick<ResearchCallRow, "id" | "callerExecutionId">>(
+        `SELECT id, caller_execution_id AS callerExecutionId FROM research_calls
+         WHERE status IN ('requested', 'running') AND created_at < ?
+         ORDER BY created_at, rowid`,
+      )
+      .all(processStartedAt);
+    for (const call of calls)
+      this.#recordResearchFailure(call, at, "interrupted");
+  }
+
+  researchCall(id: string): ResearchCall | null {
+    const callId = identifier(id);
+    return this.#read(() => {
+      const call = this.#researchCall(callId);
+      return call === null ? null : researchCallRecord(call);
+    });
+  }
+
+  researchCallsForExecution(callerExecutionId: string): ResearchCall[] {
+    const runId = identifier(callerExecutionId);
+    return this.#read(() =>
+      this.#db
+        .query<ResearchCallRow>(
+          `SELECT ${researchCallColumns} FROM research_calls
+           WHERE caller_execution_id = ? ORDER BY rowid`,
+        )
+        .all(runId)
+        .map(researchCallRecord),
+    );
   }
 
   failTask(
@@ -8910,6 +9381,8 @@ ${result.tail}`,
           .get(kind)
       )
         throw new OrchestratorStoreError("session-busy");
+      if (exclusive && kind === "Concierge")
+        this.#recoverInterruptedResearch(at);
       const id = randomUUID();
       this.#run(
         "INSERT INTO actor_sessions VALUES (?, ?, ?, 'active', ?, NULL, NULL)",
@@ -9912,6 +10385,7 @@ ${result.tail}`,
         throw new OrchestratorStoreError("reconcile-changed");
       if (this.#hostCheckJob()?.status === "running")
         throw new OrchestratorStoreError("session-busy");
+      this.#recoverInterruptedResearch(at);
       for (const id of rows.sessions) {
         this.#run(
           "UPDATE actor_sessions SET status = 'ended', ended_at = ? WHERE id = ?",

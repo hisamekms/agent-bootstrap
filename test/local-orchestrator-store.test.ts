@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, test } from "node:test";
 import {
   mkdtempSync,
+  readFileSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -15,10 +16,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   ContractError,
+  canonicalJson,
   contentDigest,
   goalBranch,
   resolvePolicy,
   validateGoalContent,
+  validateResearchQuestion,
+  validateResearchReport,
   validateTaskContent,
 } from "../src/local-orchestrator/model.ts";
 import {
@@ -34,6 +38,7 @@ import {
   type GoalDiscardBinding,
   type Operator,
   type Origin,
+  type ResearchRequest,
 } from "../src/local-orchestrator/store.ts";
 import {
   type HostCheckContent,
@@ -124,7 +129,7 @@ test("upgrades v10 state without host-check run tables", () => {
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 22,
+      user_version: 23,
     });
     assert.deepEqual(upgraded.query("PRAGMA foreign_key_check").all(), []);
   } finally {
@@ -189,7 +194,7 @@ test("upgrades v11 host-check runs and preserves their result foreign keys", () 
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 22,
+      user_version: 23,
     });
     assert.deepEqual(upgraded.query(runs).all(), previousRuns);
     assert.deepEqual(upgraded.query(results).all(), previousResults);
@@ -232,6 +237,664 @@ function goalId(content: unknown = goal): string {
   if (!registered.goalId) throw new Error("Goal registration failed");
   return registered.goalId;
 }
+
+const researchReport = {
+  report: "The source describes the behavior.",
+  sources: [
+    { url: "https://example.com/private-path?q=1", title: "Reference" },
+  ],
+};
+const researchRequest = {
+  callerExecutionId: "caller-run",
+  callerActor: "Concierge",
+  question: "What does the source say?\n\t調査",
+} as const satisfies ResearchRequest;
+
+function requestResearch(overrides: Partial<ResearchRequest> = {}) {
+  const receipt = store.requestResearch({ ...researchRequest, ...overrides });
+  assert.equal(receipt.status, "requested");
+  return receipt.id;
+}
+
+test("Researcher question validation enforces UTF-8 size and control character limits", () => {
+  const question = "あ".repeat(2730) + "\n\t";
+  assert.equal(Buffer.byteLength(question), 8192);
+  assert.equal(validateResearchQuestion(question), question);
+  for (const invalid of [
+    null,
+    "",
+    " \t\n",
+    question + "x",
+    "a\0",
+    "a\r",
+    "a\u001b",
+    "a\u007f",
+    "a\u0085",
+    "a\ud800",
+  ])
+    assert.throws(() => validateResearchQuestion(invalid), ContractError);
+});
+
+test("Researcher report validation enforces UTF-8 sizes, counts and exact fields", () => {
+  const report = "あ".repeat(8192);
+  const url = "https://example.com/" + "あ".repeat(676);
+  assert.equal(Buffer.byteLength(url), 2048);
+  const source = { url, title: "😀".repeat(200) };
+  const sources = Array.from({ length: 32 }, () => source);
+  assert.deepEqual(validateResearchReport({ report, sources }), {
+    report,
+    sources,
+  });
+  assert.deepEqual(validateResearchReport({ report: "x", sources: [] }), {
+    report: "x",
+    sources: [],
+  });
+  for (const invalid of [
+    null,
+    { report: "", sources: [] },
+    { report: report + "x", sources: [] },
+    { report, sources: [...sources, source] },
+    { report, sources: [{ ...source, url: url + "x" }] },
+    { report, sources: [{ ...source, title: source.title + "x" }] },
+    { report, sources: [{ ...source, url: "http://example.com" }] },
+    { report, sources: [{ ...source, url: "https://" }] },
+    { report, sources: [{ ...source, url: "https:///example.com" }] },
+    { report, sources: [{ url }] },
+    { report, sources: [{ ...source, extra: true }] },
+    { report, sources, extra: true },
+  ])
+    assert.throws(() => validateResearchReport(invalid), ContractError);
+});
+
+test("Research requests persist the caller and atomically audit question metadata", () => {
+  const { callerExecutionId, question } = researchRequest;
+  const digest = createHash("sha256").update(question).digest("hex");
+  const id = requestResearch();
+  const call = store.researchCall(id);
+  assert.partialDeepStrictEqual(call, {
+    id,
+    callerExecutionId,
+    callerActor: "Concierge",
+    goalId: null,
+    taskId: null,
+    question,
+    questionSha256: digest,
+    status: "requested",
+    researcherExecutionId: null,
+    report: null,
+    reportSha256: null,
+    failureCode: null,
+    startedAt: null,
+    finishedAt: null,
+  });
+  assert.deepEqual(store.researchCallsForExecution(callerExecutionId), [call]);
+  assert.deepEqual(store.researchCallsForExecution("other-run"), []);
+  assert.equal(store.researchCall("missing"), null);
+  const [event] = store.listEvents({ subjectId: id, limit: 10 });
+  assert.equal(event?.kind, "policy.gray-allowed");
+  assert.equal(event.at, call?.createdAt);
+  assert.equal(event.executionId, callerExecutionId);
+  assert.partialDeepStrictEqual(event.data, {
+    category: "research-disclosure",
+    digest,
+    bytes: Buffer.byteLength(question),
+    callerExecutionId,
+    callerActor: "Concierge",
+    goalId: null,
+    taskId: null,
+    subject: { kind: "research-call", id },
+  });
+  assert.ok(!JSON.stringify(event.data).includes("What does the source say?"));
+});
+
+const limitRefusal = { status: "refused", code: "research-limit" } as const;
+
+test("Known caller executions supply authoritative actor, Goal and Task context", () => {
+  const goal = goalId();
+  const taskReceipt = store.proposeTask({ ...task, goalId: goal }, operator);
+  assert.equal(taskReceipt.status, "registered");
+  const taskId = taskReceipt.taskId!;
+  assert.ok(store.claimTask(taskId));
+  const executor = store.createExecution({
+    actor: "Executor",
+    mode: "task",
+    requestedBy: host,
+    taskId,
+  });
+  const verification = store.createExecution({
+    actor: "Reviewer",
+    mode: "verification",
+    requestedBy: host,
+    taskId,
+  });
+  const id = requestResearch({
+    callerExecutionId: executor.id,
+    callerActor: "Planner",
+    goalId: "unrelated-goal",
+    taskId: "unrelated-task",
+  });
+  const context = { callerActor: "Executor", goalId: goal, taskId };
+  assert.partialDeepStrictEqual(store.researchCall(id), context);
+  assert.partialDeepStrictEqual(
+    store.listEvents({ subjectId: id, limit: 1 })[0]?.data,
+    context,
+  );
+  assert.throws(
+    () =>
+      store.requestResearch({
+        ...researchRequest,
+        callerActor: "Reviewer",
+        callerExecutionId: verification.id,
+      }),
+    { code: "context-mismatch" },
+  );
+});
+
+test("Unknown research callers must be Concierge without Goal or Task context", () => {
+  for (const invalid of [
+    { ...researchRequest, callerActor: "Executor" },
+    { ...researchRequest, callerActor: "Researcher" },
+    { ...researchRequest, goalId: "goal" },
+    { ...researchRequest, taskId: "task" },
+  ] as const)
+    assert.throws(() => store.requestResearch(invalid as ResearchRequest), {
+      code: "context-mismatch",
+    });
+  assert.deepEqual(
+    store.researchCallsForExecution(researchRequest.callerExecutionId),
+    [],
+  );
+});
+
+test("Researcher execution IDs cannot be reused or call research recursively", async () => {
+  const id = requestResearch();
+  assert.throws(
+    () => store.startResearch(id, researchRequest.callerExecutionId),
+    {
+      code: "context-mismatch",
+    },
+  );
+  const otherCaller = "other-caller";
+  requestResearch({ callerExecutionId: otherCaller });
+  assert.throws(() => store.startResearch(id, otherCaller), {
+    code: "context-mismatch",
+  });
+  store.startResearch(id, "research-run");
+  const recursive = { ...researchRequest, callerExecutionId: "research-run" };
+  assert.throws(() => store.requestResearch(recursive), {
+    code: "context-mismatch",
+  });
+  assert.throws(() => store.refuseResearch(recursive, "credential-leak"), {
+    code: "context-mismatch",
+  });
+  await store.failResearch(id, "timeout");
+  assert.throws(() => store.requestResearch(recursive), {
+    code: "context-mismatch",
+  });
+  const nextId = requestResearch();
+  assert.throws(() => store.startResearch(nextId, "research-run"), {
+    code: "context-mismatch",
+  });
+  assert.deepEqual(store.startResearch(nextId, "different-research-run"), {
+    status: "running",
+  });
+});
+
+test("Research quotas count successful and failed calls and ignore refused calls", async () => {
+  // A failed call already disclosed its question, so it uses quota.
+  for (let index = 0; index < 4; index++) {
+    await store.failResearch(requestResearch(), "timeout");
+    store.refuseResearch(researchRequest, "credential-leak");
+  }
+  for (let index = 0; index < 4; index++) {
+    const id = requestResearch();
+    const runId = `research-${index}`;
+    store.startResearch(id, runId);
+    await store.completeResearch(id, runId, researchReport);
+  }
+  const events = store.listEvents({ limit: 100 });
+  assert.deepEqual(store.requestResearch(researchRequest), limitRefusal);
+  assert.deepEqual(store.listEvents({ limit: 100 }), events);
+  requestResearch({ callerExecutionId: "other-caller" });
+});
+
+test("Research concurrency counts pending requests and uses store configuration", async () => {
+  const first = requestResearch();
+  assert.deepEqual(store.requestResearch(researchRequest), limitRefusal);
+  store.startResearch(first, "research-one");
+  assert.deepEqual(store.requestResearch(researchRequest), limitRefusal);
+  await store.failResearch(first, "timeout", "VM deadline expired");
+  assert.deepEqual(store.listEvents({ subjectId: first, limit: 1 })[0]?.data, {
+    code: "timeout",
+    detail: "VM deadline expired",
+  });
+
+  store.close();
+  store = OrchestratorStore.open(filename, null, undefined, {
+    researchLimits: { maxCalls: 3, maxConcurrent: 2 },
+  });
+  const second = requestResearch();
+  const third = requestResearch();
+  assert.deepEqual(store.requestResearch(researchRequest), limitRefusal);
+  assert.deepEqual(store.startResearch(second, "research-two"), {
+    status: "running",
+  });
+  assert.deepEqual(store.startResearch(third, "research-three"), {
+    status: "running",
+  });
+
+  store.close();
+  store = OrchestratorStore.open(filename, null, undefined, {
+    researchLimits: { maxCalls: 1, maxConcurrent: 2 },
+  });
+  const other = { ...researchRequest, callerExecutionId: "other-caller" };
+  requestResearch(other);
+  assert.deepEqual(store.requestResearch(other), limitRefusal);
+});
+
+test("Research start enforces the store concurrency limit for queued calls", () => {
+  store.close();
+  store = OrchestratorStore.open(filename, null, undefined, {
+    researchLimits: { maxConcurrent: 2 },
+  });
+  const first = requestResearch();
+  const second = requestResearch();
+  store.startResearch(first, "research-one");
+  store.close();
+  store = OrchestratorStore.open(filename, null);
+  assert.deepEqual(store.startResearch(second, "research-two"), limitRefusal);
+  assert.equal(store.researchCall(second)?.status, "requested");
+  assert.equal(store.researchCall(second)?.researcherExecutionId, null);
+});
+
+test("Credential refusal is recorded at quota without question text or digest", () => {
+  store.close();
+  store = OrchestratorStore.open(filename, null, undefined, {
+    researchLimits: { maxCalls: 1 },
+  });
+  requestResearch();
+  assert.deepEqual(store.requestResearch(researchRequest), limitRefusal);
+  const question = "sk-ant-" + "z".repeat(32) + " 調査";
+  const digest = createHash("sha256").update(question).digest("hex");
+  const receipt = store.refuseResearch(
+    { ...researchRequest, question },
+    "credential-leak",
+  );
+  assert.equal(receipt.status, "refused");
+  assert.partialDeepStrictEqual(store.researchCall(receipt.id), {
+    status: "refused",
+    question: null,
+    questionSha256: null,
+    failureCode: "credential-leak",
+  });
+  const events = store.listEvents({ subjectId: receipt.id, limit: 10 });
+  assert.equal(events.length, 1);
+  assert.equal(events[0]?.kind, "research.refused");
+  assert.deepEqual(events[0]?.data, {
+    code: "credential-leak",
+    bytes: Buffer.byteLength(question),
+    callerActor: "Concierge",
+    goalId: null,
+    taskId: null,
+  });
+  assert.deepEqual(
+    store.operatorDeviceRead((db) => db.query("PRAGMA secure_delete").get()),
+    { secure_delete: 1 },
+  );
+  assert.ok(readFileSync(filename + "-wal").length > 0);
+  for (const path of [filename, filename + "-wal"]) {
+    const file = readFileSync(path);
+    assert.ok(!file.includes(Buffer.from(question)));
+    assert.ok(!file.includes(Buffer.from(digest)));
+  }
+  assert.throws(() => store.startResearch(receipt.id, "late"), {
+    code: "invalid-transition",
+  });
+});
+
+test("Research completion stores report and audits only digests, sizes and distinct hostnames", async () => {
+  const id = requestResearch();
+  store.startResearch(id, "research-run");
+  const report = {
+    ...researchReport,
+    sources: [
+      ...researchReport.sources,
+      { url: "https://EXAMPLE.COM/elsewhere", title: "Same host" },
+      { url: "https://example.org:443/reference", title: "Other host" },
+    ],
+  };
+  assert.deepEqual(await store.completeResearch(id, "research-run", report), {
+    status: "succeeded",
+    report,
+  });
+  const digest = contentDigest(report);
+  const call = store.researchCall(id);
+  assert.partialDeepStrictEqual(call, {
+    id,
+    status: "succeeded",
+    report,
+    reportSha256: digest,
+    researcherExecutionId: "research-run",
+    failureCode: null,
+  });
+  assert.ok(call?.startedAt && call.finishedAt);
+  const events = store.listEvents({ subjectId: id, limit: 10 });
+  const recorded = events.find(({ kind }) => kind === "research.recorded");
+  assert.equal(recorded?.at, call.finishedAt);
+  assert.equal(recorded?.executionId, researchRequest.callerExecutionId);
+  assert.deepEqual(recorded?.data, {
+    digest,
+    bytes: Buffer.byteLength(canonicalJson(report)),
+    sourceHosts: ["example.com", "example.org"],
+  });
+  const fetches = events.filter(
+    ({ data }) =>
+      (data as { category?: string }).category === "research-public-fetch",
+  );
+  assert.deepEqual(
+    fetches.map(({ data }) => (data as { hostname: string }).hostname).sort(),
+    ["example.com", "example.org"],
+  );
+  assert.ok(fetches.every(({ at }) => at === call.finishedAt));
+  assert.ok(!JSON.stringify(events).includes("private-path"));
+  assert.ok(!JSON.stringify(events).includes("Same host"));
+});
+
+test("Research completion fails on invalid output", async () => {
+  const id = requestResearch();
+  store.startResearch(id, "research-run");
+  await assert.rejects(
+    store.completeResearch(id, "research-run", {
+      ...researchReport,
+      report: "",
+    }),
+    ContractError,
+  );
+  assert.partialDeepStrictEqual(store.researchCall(id), {
+    status: "failed",
+    failureCode: "research-report-invalid",
+    report: null,
+    reportSha256: null,
+  });
+});
+
+test("Research completion requires the execution that started the call", async () => {
+  const id = requestResearch();
+  store.startResearch(id, "research-run");
+  const events = store.listEvents({ subjectId: id, limit: 10 });
+  await assert.rejects(
+    store.completeResearch(id, "wrong-run", researchReport),
+    { code: "context-mismatch" },
+  );
+  assert.equal(store.researchCall(id)?.status, "running");
+  assert.deepEqual(store.listEvents({ subjectId: id, limit: 10 }), events);
+});
+
+const sampleCredential = "sk-ant-" + "a".repeat(32);
+test("Research failure drops detail on credential hits and scanner errors", async () => {
+  for (const [detail, scan] of [
+    [sampleCredential, undefined],
+    [
+      "Sensitive provider detail",
+      async (subject: string | Uint8Array) => {
+        if (subject === "Sensitive provider detail") throw new Error("hit");
+      },
+    ],
+    [
+      "Ordinary provider detail",
+      async () => {
+        throw new Error("scanner unavailable");
+      },
+    ],
+  ] as const) {
+    const id = requestResearch();
+    await store.failResearch(id, "provider-failed", detail, scan);
+    const [event] = store.listEvents({ subjectId: id, limit: 1 });
+    assert.equal(event?.kind, "research.failed");
+    assert.deepEqual(event.data, { code: "provider-failed" });
+  }
+});
+
+test("Exclusive Concierge startup recovers only research interrupted before this process", async () => {
+  const pending = requestResearch();
+  const running = requestResearch({ callerExecutionId: "old-run" });
+  store.startResearch(running, "research-run");
+  const finished = requestResearch({ callerExecutionId: "finished-run" });
+  await store.failResearch(finished, "timeout");
+  const live = requestResearch({ callerExecutionId: "live-run" });
+  const db = new Database(filename);
+  try {
+    const age = db.query(
+      "UPDATE research_calls SET created_at = ? WHERE id = ?",
+    );
+    for (const id of [pending, running, finished])
+      age.get("2000-01-01T00:00:00.000Z", id);
+  } finally {
+    db.close();
+  }
+
+  store.close();
+  store = OrchestratorStore.open(filename, null);
+  assert.equal(store.researchCall(pending)?.status, "requested");
+  store.startSession("Concierge", "runtime", true);
+  for (const id of [pending, running]) {
+    const call = store.researchCall(id);
+    assert.partialDeepStrictEqual(call, {
+      status: "failed",
+      failureCode: "interrupted",
+    });
+    const failures = store
+      .listEvents({ subjectId: id, limit: 10 })
+      .filter(({ kind }) => kind === "research.failed");
+    assert.equal(failures.length, 1);
+    assert.equal(failures[0]?.at, call?.finishedAt);
+    assert.equal(failures[0]?.executionId, call?.callerExecutionId);
+    assert.deepEqual(failures[0]?.data, { code: "interrupted" });
+  }
+  assert.equal(store.researchCall(finished)?.failureCode, "timeout");
+  assert.equal(store.researchCall(live)?.status, "requested");
+  const events = store.listEvents({ limit: 20 });
+  store.recoverInterruptedResearch();
+  assert.deepEqual(store.listEvents({ limit: 20 }), events);
+});
+
+for (const [field, value] of Object.entries({
+  report: { ...researchReport, report: sampleCredential },
+  title: {
+    ...researchReport,
+    sources: [{ ...researchReport.sources[0]!, title: sampleCredential }],
+  },
+  url: {
+    ...researchReport,
+    sources: [{ url: `https://example.com/${sampleCredential}`, title: "" }],
+  },
+  hostname: {
+    ...researchReport,
+    sources: [
+      {
+        url: `https://${sampleCredential.replace("-", "%2D")}.example.com/`,
+        title: "",
+      },
+    ],
+  },
+  "serialized report": {
+    report: '"accessToken":"fixture-access"',
+    sources: [
+      { url: "https://example.com", title: '"refreshToken":"fixture-refresh"' },
+      { url: "https://example.org", title: '"expiresAt":123' },
+    ],
+  },
+})) {
+  test(`Researcher rejects a credential hit in the ${field}`, async () => {
+    const id = requestResearch();
+    store.startResearch(id, "research-run");
+    assert.deepEqual(await store.completeResearch(id, "research-run", value), {
+      status: "failed",
+      code: "credential-leak",
+    });
+    assert.partialDeepStrictEqual(store.researchCall(id), {
+      status: "failed",
+      failureCode: "credential-leak",
+      report: null,
+      reportSha256: null,
+    });
+    const events = store.listEvents({ subjectId: id, limit: 10 });
+    assert.equal(events[0]?.kind, "research.failed");
+    assert.deepEqual(events[0]?.data, { code: "credential-leak" });
+    assert.ok(
+      !events.some(
+        ({ kind, data }) =>
+          kind === "research.recorded" ||
+          (data as { category?: string }).category === "research-public-fetch",
+      ),
+    );
+    assert.ok(!JSON.stringify(events).includes(sampleCredential));
+    const db = new Database(filename);
+    try {
+      assert.deepEqual(
+        db.query("SELECT report_json, report_sha256 FROM research_calls").all(),
+        [{ report_json: null, report_sha256: null }],
+      );
+    } finally {
+      db.close();
+    }
+  });
+}
+
+for (const [operation, predicate] of [
+  ["request", "NEW.kind = 'policy.gray-allowed'"],
+  ["start", "NEW.kind = 'research.started'"],
+  ["screening refusal", "NEW.kind = 'research.refused'"],
+  ["fail", "NEW.kind = 'research.failed'"],
+  ["complete", "NEW.kind = 'research.recorded'"],
+  ["complete", "json_extract(NEW.data, '$.hostname') = 'example.org'"],
+] as const) {
+  test(`Research ${operation} rolls back when audit rejects ${predicate}`, async () => {
+    const id =
+      operation === "request" || operation === "screening refusal"
+        ? "unused"
+        : requestResearch();
+    if (operation === "complete") store.startResearch(id, "research-run");
+    const before = store.researchCallsForExecution(
+      researchRequest.callerExecutionId,
+    );
+    const events = store.listEvents({ limit: 50 });
+    const db = new Database(filename);
+    try {
+      db.exec(`CREATE TRIGGER deny_research_audit BEFORE INSERT ON events
+        WHEN ${predicate} BEGIN SELECT RAISE(ABORT, 'audit write failed'); END;`);
+      const operations = {
+        request: () => store.requestResearch(researchRequest),
+        start: () => store.startResearch(id, "research-run"),
+        "screening refusal": () =>
+          store.refuseResearch(
+            { ...researchRequest, question: sampleCredential },
+            "credential-leak",
+          ),
+        fail: () => store.failResearch(id, "timeout"),
+        complete: () =>
+          store.completeResearch(id, "research-run", {
+            ...researchReport,
+            sources: [
+              ...researchReport.sources,
+              { url: "https://example.org", title: "" },
+            ],
+          }),
+      };
+      await assert.rejects(async () => operations[operation](), {
+        code: "write-failed",
+      });
+      assert.deepEqual(
+        store.researchCallsForExecution(researchRequest.callerExecutionId),
+        before,
+      );
+      assert.deepEqual(store.listEvents({ limit: 50 }), events);
+    } finally {
+      db.close();
+    }
+  });
+}
+
+test("A Researcher result cannot complete a call that failed during screening", async () => {
+  const id = requestResearch();
+  store.startResearch(id, "research-run");
+  const scan = Promise.withResolvers<void>();
+  const pending = store.completeResearch(
+    id,
+    "research-run",
+    researchReport,
+    () => scan.promise,
+  );
+  await store.failResearch(id, "timeout");
+  scan.resolve();
+  await assert.rejects(pending, { code: "invalid-transition" });
+  assert.partialDeepStrictEqual(store.researchCall(id), {
+    status: "failed",
+    failureCode: "timeout",
+    report: null,
+  });
+});
+
+test("Migration from version 22 adds the Researcher schema and preserves audit", async () => {
+  const goal = goalId();
+  const taskReceipt = store.proposeTask({ ...task, goalId: goal }, operator);
+  assert.equal(taskReceipt.status, "registered");
+  const taskId = taskReceipt.taskId!;
+  assert.ok(store.claimTask(taskId));
+  const run = store.createExecution({
+    actor: "Executor",
+    mode: "task",
+    requestedBy: host,
+    taskId,
+  });
+  store.close();
+  const db = new Database(filename);
+  try {
+    db.exec(`DROP TABLE research_calls; PRAGMA user_version=22`);
+    const { sql } = db
+      .query("SELECT sql FROM sqlite_schema WHERE name = 'events'")
+      .get() as { sql: string };
+    const previousSchema = sql
+      .replace("CREATE TABLE events", "CREATE TABLE previous_events")
+      .replace(/^\s*WHEN 'research\.[^']+' THEN \d+$/gm, "");
+    db.exec(`
+        ${previousSchema};
+        INSERT INTO previous_events (rowid, id, at, kind, subject_kind, subject_id, session_id, execution_id, data)
+          SELECT rowid, id, at, kind, subject_kind, subject_id, session_id, execution_id, data FROM events;
+        DROP TABLE events;
+        ALTER TABLE previous_events RENAME TO events;
+      `);
+    const journal = "SELECT rowid, * FROM events ORDER BY rowid";
+    const before = db.query(journal).all();
+    store = OrchestratorStore.open(filename, null);
+    assert.deepEqual(db.query(journal).all(), before);
+    assert.deepEqual(db.query("PRAGMA user_version").get(), {
+      user_version: 23,
+    });
+    assert.deepEqual(db.query("PRAGMA foreign_key_check").all(), []);
+    assert.equal(store.getTask(taskId)?.status, "running");
+    assert.equal(store.getExecution(run.id)?.status, "queued");
+    const id = requestResearch({
+      goalId: goal,
+      taskId,
+      callerExecutionId: run.id,
+      callerActor: "Executor",
+    });
+    store.startResearch(id, "research-run");
+    await store.completeResearch(id, "research-run", {
+      report: "Sources with long hostnames",
+      sources: Array.from({ length: 32 }, (_, index) => ({
+        url: `https://${index}.${"x".repeat(150)}.example.com/`,
+        title: "",
+      })),
+    });
+    assert.equal(store.researchCall(id)?.status, "succeeded");
+    assert.equal(store.getTask(taskId)?.status, "running");
+    assert.equal(store.getExecution(run.id)?.status, "queued");
+  } finally {
+    db.close();
+  }
+});
 
 test("scope growth only migrates human uniform gates into binding settings", () => {
   const id = goalId();
@@ -832,7 +1495,7 @@ test("v20 migrates to the same dependency release schema as a fresh store", () =
   try {
     assert.deepEqual(upgraded.query(schema).all(), fresh);
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 22,
+      user_version: 23,
     });
     assert.deepEqual(upgraded.query("PRAGMA foreign_key_check").all(), []);
     assert.partialDeepStrictEqual(
@@ -2092,7 +2755,7 @@ test("version 12 upgrades to 13 by adding only the decomposition table", () => {
   const migrated = new Database(filename);
   try {
     assert.deepEqual(migrated.query("PRAGMA user_version").get(), {
-      user_version: 22,
+      user_version: 23,
     });
     assert.deepEqual(
       [schema, runs, results].map((sql) => migrated.query(sql).all()),
@@ -2132,7 +2795,7 @@ test("upgrades v13 state and preserves existing Tasks and retry events", async (
   const migrated = new Database(filename);
   try {
     assert.deepEqual(migrated.query("PRAGMA user_version").get(), {
-      user_version: 22,
+      user_version: 23,
     });
     assert.deepEqual(migrated.query("PRAGMA foreign_key_check").all(), []);
   } finally {
@@ -2774,7 +3437,7 @@ test("migrates v16 without carry-over records or changes to existing evidence", 
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 22,
+      user_version: 23,
     });
     assert.deepEqual(
       upgraded.query("SELECT * FROM host_check_carry_overs").all(),
@@ -4717,7 +5380,7 @@ test("migrates version 17 state with no project instructions", () => {
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 22,
+      user_version: 23,
     });
     assert.throws(() =>
       upgraded.exec("DELETE FROM project_instruction_versions"),
@@ -4725,4 +5388,11 @@ test("migrates version 17 state with no project instructions", () => {
   } finally {
     upgraded.close();
   }
+});
+
+test("Research refusals keep no question digest for any code", () => {
+  const { id } = store.refuseResearch(researchRequest, "screen-error");
+  const call = store.researchCall(id);
+  assert.equal(call?.question, null);
+  assert.equal(call?.questionSha256, null);
 });
