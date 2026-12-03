@@ -1,6 +1,6 @@
 # ADR 0003: Researcher を MCP ツールとして呼ぶ
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-03
 
 ## 背景
