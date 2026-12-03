@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { ResearchSettings } from "../config/layers.ts";
 import { createOutboundScreen } from "../outbound-screen.ts";
 import {
   MODEL_COMMAND_TIMEOUT_MS,
@@ -54,14 +55,21 @@ export function researchToolOutput(result: ResearchResult) {
 export interface ResearchServiceOptions {
   readonly store: OrchestratorStore;
   readonly host: Pick<TrustedHost, "runResearcher">;
+  readonly pool: Pick<ResearchSettings, "concurrency" | "queue">;
   readonly scan?: CredentialScanner;
   /** Snapshot owned copies of host-held credentials. No Keychain prompts. */
   readonly knownSecrets?: (caller: ResearchCallerContext) => {
     values: readonly Buffer[];
     unavailable?: number;
   };
-  readonly tryVmJobSlot?: () => (() => void) | undefined;
 }
+
+interface ResearchProvider {
+  /** Runs one question and owns the VM through teardown. */
+  readonly run: TrustedHost["runResearcher"];
+}
+
+type SlotResult = "ready" | "interrupted" | "caller-time";
 
 function researchLimit(): ResearchResult {
   return {
@@ -74,9 +82,54 @@ function researchLimit(): ResearchResult {
 
 export class ResearchService {
   readonly #options: ResearchServiceOptions;
+  readonly #provider: ResearchProvider;
+  readonly #waiting = new Set<() => void>();
+  #running = 0;
 
   constructor(options: ResearchServiceOptions) {
     this.#options = options;
+    this.#provider = { run: options.host.runResearcher.bind(options.host) };
+  }
+
+  #waitForSlot(
+    waitDeadline: number | undefined,
+    signal: AbortSignal | undefined,
+  ): SlotResult | Promise<SlotResult> {
+    if (signal?.aborted) return "interrupted";
+    if (this.#running < this.#options.pool.concurrency) {
+      this.#running++;
+      return "ready";
+    }
+    return new Promise((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finish = (result: SlotResult) => {
+        this.#waiting.delete(dispatch);
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", interrupt);
+        if (result === "ready") this.#running++;
+        resolve(result);
+      };
+      const interrupt = () => finish("interrupted");
+      const dispatch = () => finish("ready");
+      const checkDeadline = () => {
+        if (waitDeadline === undefined) return;
+        const left = waitDeadline - performance.now();
+        if (left <= 0) finish("caller-time");
+        else
+          timer = setTimeout(
+            checkDeadline,
+            Math.min(Math.ceil(left), 2 ** 31 - 1),
+          );
+      };
+      this.#waiting.add(dispatch);
+      signal?.addEventListener("abort", interrupt, { once: true });
+      checkDeadline();
+    });
+  }
+
+  #releaseSlot() {
+    this.#running--;
+    this.#waiting.values().next().value?.();
   }
 
   async research(
@@ -92,7 +145,7 @@ export class ResearchService {
     signal?: AbortSignal,
     callerSecret?: () => Buffer,
   ): Promise<ResearchResult> {
-    const { store, host, scan, knownSecrets, tryVmJobSlot } = this.#options;
+    const { store, pool, scan, knownSecrets } = this.#options;
     const request: ResearchRequest = {
       callerExecutionId: caller.executionId,
       callerActor: caller.actor,
@@ -130,15 +183,15 @@ export class ResearchService {
           };
         }
       }
-      const execution =
-        caller.actor === "Concierge"
-          ? undefined
-          : store.getExecution(caller.executionId);
-      const active =
-        caller.actor === "Concierge"
-          ? store.isActiveConciergeSession(caller.executionId)
-          : execution?.status === "running" && execution.actor === caller.actor;
-      if (signal?.aborted || !active)
+      const isActive = () => {
+        if (caller.actor === "Concierge")
+          return store.isActiveConciergeSession(caller.executionId);
+        const execution = store.getExecution(caller.executionId);
+        return (
+          execution?.status === "running" && execution.actor === caller.actor
+        );
+      };
+      if (signal?.aborted || !isActive())
         return {
           status: "refused",
           code: "session-inactive",
@@ -181,6 +234,13 @@ export class ResearchService {
         store.refuseResearch(request, callerTimeResult.code, screening);
         return callerTimeResult;
       }
+      if (
+        this.#running >= pool.concurrency &&
+        this.#waiting.size >= pool.queue
+      ) {
+        store.refuseResearch(request, "research-limit", screening);
+        return researchLimit();
+      }
       const requested = store.requestResearch(request, {
         ...screening,
         ...(verdict.kind === "suspicious" && { suspiciousRule: verdict.rule }),
@@ -190,38 +250,78 @@ export class ResearchService {
       const executionId = randomUUID();
       let closed = false;
       let scrubQuestion = false;
+      let hasSlot = false;
+      let queueWaitMs: number | undefined;
+      let started = false;
       const fail = async (
         code: string,
         message = "Research failed. Check the host research record for the failure code.",
+        failureCode = code,
       ): Promise<ResearchResult> => {
-        await store.failResearch(id, scrubQuestion ? "credential-leak" : code, {
-          scrubQuestion,
-        });
+        // A call that never left the queue was never disclosed. Record it as
+        // interrupted so the store keeps none of the question, and keep the
+        // real reason in the detail.
+        const queued = !started && !scrubQuestion;
+        await store.failResearch(
+          id,
+          scrubQuestion
+            ? "credential-leak"
+            : queued
+              ? "interrupted"
+              : failureCode,
+          {
+            scrubQuestion,
+            ...(queueWaitMs !== undefined && { queueWaitMs }),
+            ...(queued &&
+              failureCode !== "interrupted" && {
+                detail: failureCode,
+              }),
+          },
+        );
         closed = true;
         return { status: "failed", code, message: message + screeningNote };
       };
       try {
-        if (store.startResearch(id, executionId).status === "refused") {
+        const queuedAt = performance.now();
+        const slot = this.#waitForSlot(
+          deadline === undefined ? undefined : deadline - MIN_RESEARCH_MS,
+          signal,
+        );
+        const admission = typeof slot === "string" ? slot : await slot;
+        hasSlot = admission === "ready";
+        queueWaitMs =
+          typeof slot === "string"
+            ? 0
+            : Math.floor(performance.now() - queuedAt);
+        if (admission === "interrupted" || signal?.aborted || !isActive()) {
+          return await fail(
+            "cancelled",
+            "The calling session has ended.",
+            "interrupted",
+          );
+        }
+        if (admission === "caller-time" || remaining() < MIN_RESEARCH_MS) {
+          await fail(callerTimeResult.code);
+          return callerTimeResult;
+        }
+        // Both standalone Concierge calls and calls from an actor's VM job
+        // reserve only a Researcher pool slot. Commit the wait audit first.
+        if (
+          store.startResearch(id, executionId, queueWaitMs).status === "refused"
+        ) {
           await fail("research-limit");
           return researchLimit();
         }
-        // Actor invocations already run inside the scheduler's VM-job lease.
-        const acquireSlot =
-          caller.actor === "Concierge" ? tryVmJobSlot : undefined;
-        const release = acquireSlot?.();
-        if (acquireSlot && !release)
-          return await fail(
-            "vm-job-busy",
-            "Another VM job is running. Retry research after it finishes.",
-          );
-        let run: Awaited<ReturnType<typeof host.runResearcher>>;
+        started = true;
+        queueWaitMs = undefined;
+        const maxLifetimeMs = Math.min(RESEARCH_LIFETIME_MS, remaining());
+        if (maxLifetimeMs < MIN_RESEARCH_MS) {
+          await fail(callerTimeResult.code);
+          return callerTimeResult;
+        }
+        let run: Awaited<ReturnType<ResearchProvider["run"]>>;
         try {
-          const maxLifetimeMs = Math.min(RESEARCH_LIFETIME_MS, remaining());
-          if (maxLifetimeMs < MIN_RESEARCH_MS) {
-            await fail(callerTimeResult.code);
-            return callerTimeResult;
-          }
-          run = await host.runResearcher(
+          run = await this.#provider.run(
             {
               question,
               callerExecutionId: caller.executionId,
@@ -249,8 +349,6 @@ export class ResearchService {
           return await fail(
             signal?.aborted ? "cancelled" : "researcher-failed",
           );
-        } finally {
-          release?.();
         }
         if (scrubQuestion) return await fail("credential-leak");
         if (signal?.aborted) return await fail("cancelled");
@@ -306,12 +404,16 @@ ${data}
           };
         }
       } finally {
+        if (hasSlot) this.#releaseSlot();
         if (!closed) {
           try {
             await store.failResearch(
               id,
               scrubQuestion ? "credential-leak" : "interrupted",
-              { scrubQuestion },
+              {
+                scrubQuestion,
+                ...(queueWaitMs !== undefined && { queueWaitMs }),
+              },
             );
           } catch {
             // Preserve the original error if the writer is unavailable.

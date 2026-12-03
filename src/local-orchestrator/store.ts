@@ -4525,6 +4525,7 @@ export class OrchestratorStore {
   startResearch(
     id: string,
     researcherExecutionId: string,
+    queueWaitMs = 0,
   ): { status: "running" } | ResearchLimitRefusal {
     const callId = identifier(id);
     const runId = identifier(researcherExecutionId);
@@ -4560,7 +4561,7 @@ export class OrchestratorStore {
         "research.started",
         "research-call",
         call.id,
-        { researcherExecutionId: runId },
+        { researcherExecutionId: runId, queueWaitMs },
         { executionId: call.callerExecutionId },
       );
       return { status: "running" };
@@ -4655,6 +4656,7 @@ export class OrchestratorStore {
     code: string,
     detail?: string,
     scrubQuestion = false,
+    queueWaitMs?: number,
   ): void {
     // Check the transition before writing so a disallowed scrub cannot trip
     // the schema CHECK and stop every later store write.
@@ -4676,7 +4678,7 @@ export class OrchestratorStore {
       const call = required(this.#researchCall(id));
       if (call.status !== current.status)
         throw new OrchestratorStoreError("invalid-transition");
-      this.#recordResearchFailure(call, at, code, detail, scrub);
+      this.#recordResearchFailure(call, at, code, detail, scrub, queueWaitMs);
     });
     if (scrub) this.#checkpointResearchScrub();
   }
@@ -4705,6 +4707,7 @@ export class OrchestratorStore {
     code: string,
     detail?: string,
     scrubQuestion = false,
+    queueWaitMs?: number,
   ): void {
     this.#run(
       `UPDATE research_calls SET status = 'failed', failure_code = ?, finished_at = ?
@@ -4719,7 +4722,11 @@ export class OrchestratorStore {
       "research.failed",
       "research-call",
       call.id,
-      { code, ...(detail === undefined ? {} : { detail }) },
+      {
+        code,
+        ...(detail !== undefined && { detail }),
+        ...(queueWaitMs !== undefined && { queueWaitMs }),
+      },
       { executionId: call.callerExecutionId },
     );
   }
@@ -4727,13 +4734,17 @@ export class OrchestratorStore {
   async failResearch(
     id: string,
     code: string,
-    detailOrOptions?: string | { scrubQuestion: boolean },
+    detailOrOptions?:
+      | string
+      | { scrubQuestion: boolean; queueWaitMs?: number; detail?: string },
     scan: CredentialScanner = builtInCredentialScanner,
   ): Promise<void> {
     const callId = identifier(id);
     const failureCode = identifier(code);
     let detail =
-      typeof detailOrOptions === "string" ? detailOrOptions : undefined;
+      typeof detailOrOptions === "string"
+        ? detailOrOptions
+        : detailOrOptions?.detail;
     if (detail !== undefined) {
       detail = string(detail, 0, 512);
       try {
@@ -4747,6 +4758,9 @@ export class OrchestratorStore {
       failureCode,
       detail,
       typeof detailOrOptions === "object" && detailOrOptions.scrubQuestion,
+      typeof detailOrOptions === "object"
+        ? detailOrOptions.queueWaitMs
+        : undefined,
     );
   }
 

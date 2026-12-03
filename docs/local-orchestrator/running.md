@@ -1479,12 +1479,30 @@ The host screens and records the question before starting a disposable
 Researcher VM. Queries may be sent to the model provider and third-party
 search or fetch destinations. The host records the report and its sources
 against the caller execution or Concierge session and returns them as untrusted
-data. The host omits questions rejected by credential screening before launch
-from the record. The default limits are eight calls per execution or session,
-one at a time, and four minutes for the Researcher command. Any remaining
-caller time budget also applies. Research reserves 15 seconds for the caller
-and returns `research-caller-time` without starting a VM if too little time
-remains.
+data. The host omits questions refused by credential screening or a full
+queue from the record. Each execution or session can make eight calls and
+have one outstanding call at a time. The Researcher command can run for up
+to four minutes, subject to the caller's remaining time.
+
+All callers in the host process share a Researcher pool. Actor calls stay
+under their caller's VM job. Concierge research uses the pool without
+waiting for the global VM-job slot. When the pool is busy, accepted calls
+wait in arrival order with status `requested`. A full queue returns
+`research-limit`. Waiting ends when the caller has less than 45 seconds
+left (30 seconds for research and 15 seconds for the caller), returning
+`research-caller-time` without starting a VM. Cancelling a caller removes
+its waiting call. The host commits the measured `queueWaitMs` in the
+`research.started` audit event before launching Researcher.
+
+Use `agent-bootstrap config edit` for private user settings or add
+`--project <name>` for the target's private `local.json`.
+
+- `research.concurrency` is the number of concurrent Researchers. It accepts
+  integers of 1 or more and defaults to 1.
+- `research.queue` is the number of calls that may wait. It accepts integers
+  of 0 or more and defaults to four times the effective concurrency.
+- `research.standby` accepts integers from 0 through the effective
+  concurrency and defaults to 1. This setting is reserved for standby VMs.
 
 In API-key mode, Researcher uses the host's configured provider API key.
 In external mode, explicitly grant a Claude credential variable to

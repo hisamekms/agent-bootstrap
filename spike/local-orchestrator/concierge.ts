@@ -627,8 +627,8 @@ async function launchConcierge(
     const research = new ResearchService({
       store,
       host,
+      pool: layers.config.research,
       ...(scan && { scan }),
-      tryVmJobSlot: () => tryStartVmJob(target.env),
       knownSecrets() {
         const values: Buffer[] = [...activeSecrets.keys()].map((value) =>
           Buffer.from(value),

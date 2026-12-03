@@ -315,7 +315,7 @@ agent-bootstrap migrate
 Doctor shows effective configuration keys and their layer sources and reports declaration drift. Local settings take precedence for single values, followed by approved and user settings. Lists of grants are combined. Concierge chooses its Claude model from LO_CLAUDE_MODEL, then the effective claude.model setting, then the launcher default. Removal preserves state.
 
 **Next action**  
-Use config edit for user settings. For legacy external targets, pass the original worktree paths to migrate.
+Use config edit for private user settings or config edit --project <name> for private target settings. Set research.concurrency (integer ≥1, default 1), research.queue (integer ≥0, default four times concurrency), and research.standby (integer 0 to concurrency, default 1, reserved for standby VMs) in these private layers. For legacy external targets, pass the original worktree paths to migrate.
 
 **Human involvement**  
 Review the declaration at local main and the approval summary, then type the project name to accept the declaration.
