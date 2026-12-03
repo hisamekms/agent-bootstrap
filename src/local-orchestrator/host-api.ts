@@ -1,4 +1,6 @@
 import { readActorFailure } from "../actor-failure.ts";
+import { RESEARCH_QUESTION_MAX_BYTES } from "../claude-code.ts";
+import type { ResearchResult, ResearchService } from "./research.ts";
 import {
   MEMORY_BODY_BYTES,
   MEMORY_KEY_PATTERN,
@@ -56,6 +58,7 @@ import {
   oneOf,
   targetTaskProfiles,
   validateGoalContent,
+  validateResearchQuestion,
   validateTaskContent,
   TASK_CATEGORIES,
   type GoalContent,
@@ -108,6 +111,7 @@ export interface HostApiOptions {
   readonly socketPath: string;
   readonly sessionId: string;
   readonly requester: ExecutionRequester;
+  readonly research?: Pick<ResearchService, "research">;
   readonly maxLineBytes?: number;
   readonly onTaskRegistered?: () => void;
   readonly inbox?: Omit<InboxSource, "store">;
@@ -252,6 +256,20 @@ const tools = {
   get_task_failure: [
     "Read a Task, its failure code, actor process failure class and screened subtype when available, next step hint, screened Worker note or scope request evidence, and Goal scope paths. Use it before draft_supersede.",
     schema({ id: idSchema }, ["id"]),
+  ],
+  research: [
+    "Research a question using public web sources. Questions can be sent to third parties and are recorded by the host.",
+    schema(
+      {
+        question: {
+          type: "string",
+          minLength: 1,
+          maxLength: RESEARCH_QUESTION_MAX_BYTES,
+          description: "Question, at most 8192 UTF-8 bytes.",
+        },
+      },
+      ["question"],
+    ),
   ],
   get_execution: [
     "Read an execution and its result",
@@ -531,6 +549,16 @@ function prepareTool(
   const input = fields(args, Object.keys(tools[tool][1].properties));
   const origin = { kind: "actor", actor: "Concierge", sessionId } as const;
   switch (tool) {
+    case "research": {
+      const question = validateResearchQuestion(input.question);
+      return () => {
+        if (!options.research) throw new Error("Research service unavailable");
+        return options.research.research(
+          { caller: { executionId: sessionId, actor: "Concierge" }, question },
+          signal,
+        );
+      };
+    }
     case "status":
       return () => store.getHostApiStatus();
     case "get_inbox":
@@ -848,6 +876,7 @@ type ToolCode =
   | "invalid-arguments"
   | "invalid-request"
   | "wait-in-progress"
+  | "research-limit"
   | "directory-path"
   | "tool-failed"
   | "audit-unavailable";
@@ -856,6 +885,7 @@ type Connection = {
   socket: Duplex;
   stop: AbortController;
   wait?: Promise<void>;
+  research?: Promise<void>;
 };
 
 function toolResult(text: string, isError = false) {
@@ -899,6 +929,8 @@ async function callTool(
       if (session === "active" && !notification) {
         if (tool === "wait_execution" && connection.wait) {
           code = "wait-in-progress";
+        } else if (tool === "research" && connection.research) {
+          code = "research-limit";
         } else {
           run = prepareTool(
             tool,
@@ -927,6 +959,8 @@ async function callTool(
   let deliveredLayers: DeliveredInstructionLayers | undefined;
   let errorMessage: string | undefined;
   let memoryWithheld: MemoryWithheld | undefined;
+  let researchFailure:
+    Extract<ResearchResult, { status: "refused" | "failed" }> | undefined;
   let taskRegistered = false;
   let executionId: string | undefined;
   if (run) {
@@ -952,7 +986,16 @@ async function callTool(
       else if (tool === "draft_goal" || tool === "draft_task")
         await options.scan?.(JSON.stringify(params));
       const value = await run();
-      if (value === inactiveSession) {
+      if (tool === "research") {
+        const research = value as ResearchResult;
+        if (research.status === "succeeded") {
+          result = research.text;
+          outcome = "ok";
+        } else {
+          researchFailure = research;
+          outcome = research.status === "refused" ? "denied" : "error";
+        }
+      } else if (value === inactiveSession) {
         code = "session-inactive";
         outcome = "denied";
       } else if (value === null) {
@@ -1106,6 +1149,12 @@ async function callTool(
                   ) ?? "tool-failed")
                 : "tool-failed";
         if (
+          tool === "research" &&
+          error instanceof OrchestratorStoreError &&
+          error.code === "write-failed"
+        )
+          code = "audit-unavailable";
+        if (
           code === "toolchain-profile" &&
           error instanceof OrchestratorStoreError
         )
@@ -1126,7 +1175,7 @@ async function callTool(
       callId,
       tool,
       outcome,
-      code,
+      code: researchFailure?.code ?? code,
       durationMs: duration(start),
       ...(executionId === undefined ? {} : { executionId }),
     });
@@ -1137,6 +1186,16 @@ async function callTool(
   if (memoryWithheld)
     return {
       result: toolResult(JSON.stringify({ code, ...memoryWithheld }), true),
+    };
+  if (researchFailure)
+    return {
+      result: toolResult(
+        JSON.stringify({
+          code: researchFailure.code,
+          message: researchFailure.message,
+        }),
+        true,
+      ),
     };
   return result === undefined
     ? { result: toolError(code, errorMessage) }
@@ -1323,6 +1382,23 @@ export async function serveHostApiConnection(
               .finally(() => {
                 delete connection.wait;
               });
+          } else if (
+            id !== undefined &&
+            message.method === "tools/call" &&
+            isObject(message.params) &&
+            message.params.name === "research" &&
+            !connection.research
+          ) {
+            connection.research = handle(message, id)
+              .then((close) => {
+                if (close) socket.destroy();
+              })
+              .catch(() => {
+                socket.destroy();
+              })
+              .finally(() => {
+                delete connection.research;
+              });
           } else if (await handle(message, id)) {
             return;
           }
@@ -1334,7 +1410,7 @@ export async function serveHostApiConnection(
     }
   }
   stop.abort();
-  await connection.wait;
+  await Promise.all([connection.wait, connection.research]);
 }
 
 function socketStat(path: string) {
@@ -1424,7 +1500,11 @@ export class HostApiServer {
     socket.once("end", () => stop.abort());
     socket.once("close", () => {
       stop.abort();
-      this.#client = undefined;
+      const release = () => {
+        if (this.#client === connection) this.#client = undefined;
+      };
+      if (connection.research) void connection.research.then(release, release);
+      else release();
       try {
         store.recordApiCall(sessionId, {
           kind: "disconnected",
@@ -1452,7 +1532,7 @@ export class HostApiServer {
       client?.stop.abort();
       client?.socket.destroy();
     }).then(async () => {
-      await client?.wait;
+      await Promise.allSettled([client?.wait, client?.research]);
       const path = this.#options.socketPath;
       const current = socketStat(path);
       if (

@@ -1057,6 +1057,27 @@ test("Concierge drains the active Planner and cancels only session-owned queued 
     let hostId: string;
     const entered = Promise.withResolvers<void>();
     const finish = Promise.withResolvers<void>();
+    const interrupted = store.requestResearch({
+      callerExecutionId: "previous-concierge",
+      callerActor: "Concierge",
+      question: "Where are the public release notes?",
+    });
+    assert.equal(interrupted.status, "requested");
+    const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
+      Database: new (path: string) => {
+        query(sql: string): { run(...values: string[]): void };
+        close(): void;
+      };
+    };
+    const db = new Database(join(dirname(repoRoot), "state.db"));
+    try {
+      db.query("UPDATE research_calls SET created_at = ? WHERE id = ?").run(
+        "2000-01-01T00:00:00.000Z",
+        interrupted.id,
+      );
+    } finally {
+      db.close();
+    }
     const result = await startConcierge(
       {
         store,
@@ -1066,6 +1087,10 @@ test("Concierge drains the active Planner and cancels only session-owned queued 
         install,
         snapshot: snapshotConciergeRepo,
         async listen(options) {
+          assert.partialDeepStrictEqual(store.researchCall(interrupted.id), {
+            status: "failed",
+            failureCode: "interrupted",
+          });
           requester = options.requester;
           return {
             async close() {
@@ -1688,6 +1713,11 @@ test("Concierge guest command admits only validated options and uses a fixed rel
     /system_prompt='[^']*get_inbox[^']*Only the operator can answer gates[^']*'\n/,
   );
   assert.match(script!, /exec env -i .*HOME=\/state\/home/);
+  assert.match(script!, /MCP_TOOL_TIMEOUT=360000 \\/);
+  assert.match(
+    script!,
+    /Use orchestrator research when you need public web sources/,
+  );
   assert.ok(script!.includes("claude_config=/state/claude"));
   assert.ok(script!.includes('CLAUDE_CONFIG_DIR="$claude_config"'));
   assert.ok(

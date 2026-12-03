@@ -129,7 +129,7 @@ test("upgrades v10 state without host-check run tables", () => {
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 23,
+      user_version: 24,
     });
     assert.deepEqual(upgraded.query("PRAGMA foreign_key_check").all(), []);
   } finally {
@@ -194,7 +194,7 @@ test("upgrades v11 host-check runs and preserves their result foreign keys", () 
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 23,
+      user_version: 24,
     });
     assert.deepEqual(upgraded.query(runs).all(), previousRuns);
     assert.deepEqual(upgraded.query(results).all(), previousResults);
@@ -336,7 +336,6 @@ test("Research requests persist the caller and atomically audit question metadat
   assert.equal(event.executionId, callerExecutionId);
   assert.partialDeepStrictEqual(event.data, {
     category: "research-disclosure",
-    digest,
     bytes: Buffer.byteLength(question),
     callerExecutionId,
     callerActor: "Concierge",
@@ -345,6 +344,7 @@ test("Research requests persist the caller and atomically audit question metadat
     subject: { kind: "research-call", id },
   });
   assert.ok(!JSON.stringify(event.data).includes("What does the source say?"));
+  assert.ok(!JSON.stringify(event.data).includes(digest));
 });
 
 const limitRefusal = { status: "refused", code: "research-limit" } as const;
@@ -791,7 +791,8 @@ for (const [operation, predicate] of [
             { ...researchRequest, question: sampleCredential },
             "credential-leak",
           ),
-        fail: () => store.failResearch(id, "timeout"),
+        fail: () =>
+          store.failResearch(id, "credential-leak", { scrubQuestion: true }),
         complete: () =>
           store.completeResearch(id, "research-run", {
             ...researchReport,
@@ -869,7 +870,7 @@ test("Migration from version 22 adds the Researcher schema and preserves audit",
     store = OrchestratorStore.open(filename, null);
     assert.deepEqual(db.query(journal).all(), before);
     assert.deepEqual(db.query("PRAGMA user_version").get(), {
-      user_version: 23,
+      user_version: 24,
     });
     assert.deepEqual(db.query("PRAGMA foreign_key_check").all(), []);
     assert.equal(store.getTask(taskId)?.status, "running");
@@ -891,6 +892,73 @@ test("Migration from version 22 adds the Researcher schema and preserves audit",
     assert.equal(store.researchCall(id)?.status, "succeeded");
     assert.equal(store.getTask(taskId)?.status, "running");
     assert.equal(store.getExecution(run.id)?.status, "queued");
+  } finally {
+    db.close();
+  }
+});
+
+test("Migration from version 23 preserves research rows and allows atomic credential scrubbing", async () => {
+  const id = requestResearch();
+  store.startResearch(id, "research-run");
+  const expected = store.researchCall(id);
+  store.close();
+  const db = new Database(filename);
+  try {
+    const { sql } = db
+      .query("SELECT sql FROM sqlite_schema WHERE name = 'research_calls'")
+      .get() as { sql: string };
+    const previousSchema = sql
+      .replace(
+        /CREATE TABLE "?research_calls"?/,
+        "CREATE TABLE previous_research_calls",
+      )
+      .replace(
+        /CHECK \(\(question IS NULL\) = \(question_sha256 IS NULL\)\),\s*CHECK \(CASE[\s\S]+?END\)/,
+        `CHECK ((question IS NULL) = (status = 'refused')),
+         CHECK ((question_sha256 IS NULL) = (status = 'refused'))`,
+      );
+    db.exec(`
+      ${previousSchema};
+      INSERT INTO previous_research_calls SELECT * FROM research_calls;
+      DROP TABLE research_calls;
+      ALTER TABLE previous_research_calls RENAME TO research_calls;
+      CREATE INDEX research_calls_caller ON research_calls(caller_execution_id, status);
+      CREATE INDEX research_calls_researcher ON research_calls(researcher_execution_id);
+      PRAGMA user_version=23;
+    `);
+    assert.throws(
+      () =>
+        db.exec(
+          "UPDATE research_calls SET question = NULL, question_sha256 = NULL, status = 'failed', failure_code = 'credential-leak'",
+        ),
+      /CHECK constraint failed/,
+    );
+    store = OrchestratorStore.open(filename, null);
+    assert.deepEqual(db.query("PRAGMA user_version").get(), {
+      user_version: 24,
+    });
+    assert.deepEqual(store.researchCall(id), expected);
+    assert.deepEqual(
+      db
+        .query(
+          "SELECT name FROM sqlite_schema WHERE type = 'index' AND name GLOB 'research_calls_*' ORDER BY name",
+        )
+        .all(),
+      [
+        { name: "research_calls_caller" },
+        { name: "research_calls_researcher" },
+      ],
+    );
+    await store.failResearch(id, "credential-leak", { scrubQuestion: true });
+    assert.partialDeepStrictEqual(store.researchCall(id), {
+      status: "failed",
+      failureCode: "credential-leak",
+      question: null,
+      questionSha256: null,
+    });
+    assert.deepEqual(store.listEvents({ subjectId: id, limit: 1 })[0]?.data, {
+      code: "credential-leak",
+    });
   } finally {
     db.close();
   }
@@ -1495,7 +1563,7 @@ test("v20 migrates to the same dependency release schema as a fresh store", () =
   try {
     assert.deepEqual(upgraded.query(schema).all(), fresh);
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 23,
+      user_version: 24,
     });
     assert.deepEqual(upgraded.query("PRAGMA foreign_key_check").all(), []);
     assert.partialDeepStrictEqual(
@@ -2727,7 +2795,7 @@ test("version 12 upgrades to 13 by adding only the decomposition table", () => {
   store.close();
   const db = new Database(filename);
   const schema =
-    "SELECT * FROM sqlite_schema WHERE tbl_name NOT IN ('goal_decompositions', 'task_retry_notes') ORDER BY name";
+    "SELECT * FROM sqlite_schema WHERE tbl_name NOT IN ('goal_decompositions', 'task_retry_notes', 'research_calls') ORDER BY name";
   const runs = "SELECT rowid, * FROM host_check_runs";
   const results = "SELECT rowid, * FROM host_check_results";
   let before: unknown[][];
@@ -2755,7 +2823,7 @@ test("version 12 upgrades to 13 by adding only the decomposition table", () => {
   const migrated = new Database(filename);
   try {
     assert.deepEqual(migrated.query("PRAGMA user_version").get(), {
-      user_version: 23,
+      user_version: 24,
     });
     assert.deepEqual(
       [schema, runs, results].map((sql) => migrated.query(sql).all()),
@@ -2795,7 +2863,7 @@ test("upgrades v13 state and preserves existing Tasks and retry events", async (
   const migrated = new Database(filename);
   try {
     assert.deepEqual(migrated.query("PRAGMA user_version").get(), {
-      user_version: 23,
+      user_version: 24,
     });
     assert.deepEqual(migrated.query("PRAGMA foreign_key_check").all(), []);
   } finally {
@@ -3437,7 +3505,7 @@ test("migrates v16 without carry-over records or changes to existing evidence", 
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 23,
+      user_version: 24,
     });
     assert.deepEqual(
       upgraded.query("SELECT * FROM host_check_carry_overs").all(),
@@ -5380,7 +5448,7 @@ test("migrates version 17 state with no project instructions", () => {
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 23,
+      user_version: 24,
     });
     assert.throws(() =>
       upgraded.exec("DELETE FROM project_instruction_versions"),
