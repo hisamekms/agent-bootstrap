@@ -42,7 +42,8 @@ Researcher は ADR 0001 D7 と D12 で Stage 4 に置いたまま、実装して
    パターンとホストが持つ秘密の値で照合する。見つかれば拒否する。
    question と呼び出し元の実行を監査に書き、書けなければ起動しない。
 3. **Researcher の VM は question 1 つで使い捨てる。** リポジトリ、マウント、
-   指示の層、memory、秘密の付与を渡さない。Claude Code の組み込みの
+   指示の層、memory、呼び出し元の秘密の付与を渡さない。運用者が Researcher を
+   `secretEnv` に明示した場合は、その認証情報を渡す。Claude Code の組み込みの
    WebSearch と WebFetch を使う。外向き通信はモデルの API と公開の HTTPS である。
    gateway は解決した IP で内部の宛先を止める。
 4. **待機の VM を 1 台置く。** Goal が動いている間だけ、起動済みの VM を待たせる。

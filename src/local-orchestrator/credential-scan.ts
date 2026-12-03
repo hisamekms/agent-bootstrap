@@ -99,6 +99,67 @@ export const builtInCredentialScanner: CredentialScanner = async (
     throw new ClaudeRunError("credential-leak");
 };
 
+export function matchesResearchCredential(
+  text: string | Uint8Array,
+  credential: string | Uint8Array,
+) {
+  if (!credential.length) return false;
+  const bytes =
+    typeof credential === "string"
+      ? Buffer.from(credential)
+      : Buffer.from(
+          credential.buffer,
+          credential.byteOffset,
+          credential.byteLength,
+        );
+  const input =
+    typeof text === "string"
+      ? Buffer.from(text)
+      : Buffer.from(text.buffer, text.byteOffset, text.byteLength);
+  return (
+    input.includes(bytes) ||
+    input.includes(bytes.toString("base64").replace(/=+$/, "")) ||
+    input.includes(bytes.toString("base64url"))
+  );
+}
+
+/** Screen the text and common encodings before disclosure or return. */
+export async function screenResearchText(
+  scan: CredentialScanner,
+  matchesCredential: (data: string | Uint8Array) => boolean,
+  ...sources: readonly string[]
+) {
+  const forms = new Set(sources);
+  const addDecoded = (bytes: Buffer) => {
+    if (matchesCredential(bytes)) throw new ClaudeRunError("credential-leak");
+    const text = bytes.toString("utf8");
+    forms.add(text);
+    return text;
+  };
+  for (const source of sources) {
+    const normalized = normalize(source);
+    forms.add(normalized);
+    const parts = normalized.split(/((?:%[0-9a-f]{2})+)/gi);
+    const decoded =
+      parts.length === 1
+        ? normalized
+        : addDecoded(
+            Buffer.concat(
+              parts.map((part, index) =>
+                index % 2
+                  ? Buffer.from(part.replaceAll("%", ""), "hex")
+                  : Buffer.from(part),
+              ),
+            ),
+          );
+    for (const token of decoded.matchAll(/[A-Za-z0-9+/_-]{32,}={0,2}/g))
+      addDecoded(Buffer.from(token[0], "base64"));
+  }
+  const text = [...forms];
+  if (text.some(matchesCredential)) throw new ClaudeRunError("credential-leak");
+  await scan(...text);
+}
+
 export async function checkWorkplaceText(
   scan: CredentialScanner | undefined,
   ...sources: string[]

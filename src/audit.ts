@@ -3,7 +3,10 @@ import {
   type EnvironmentEvidence,
 } from "./environments/events.ts";
 import { isCodexFailureCode, type CodexFailureCode } from "./codex-exec.ts";
-import { CLAUDE_MANAGED_PATH } from "./claude-code.ts";
+import {
+  CLAUDE_MANAGED_PATH,
+  RESEARCH_QUESTION_MAX_BYTES,
+} from "./claude-code.ts";
 import {
   CLAUDE_FAILURE_CODES,
   RETIRED_CLAUDE_FAILURE_CODES,
@@ -59,13 +62,18 @@ export const SECRET_LEAK_SINKS = [
 ] as const;
 export type SecretLeakSink = (typeof SECRET_LEAK_SINKS)[number];
 
-const storedClaudeFailureCodes = [
-  ...CLAUDE_FAILURE_CODES,
-  ...RETIRED_CLAUDE_FAILURE_CODES,
-] as const;
-
 type AuditDetail =
   | EnvironmentEvidence
+  | {
+      readonly category: "research-report-blocked";
+      readonly code: "config-invalid" | "credential-leak";
+    }
+  | {
+      readonly category: "research-disclosure";
+      readonly questionDigest: string;
+      readonly questionBytes: number;
+      readonly callerExecutionId: string;
+    }
   | {
       readonly socketPath: string;
       readonly vsockPort: number;
@@ -113,6 +121,7 @@ export type AuditInput = {
     | "operation.denied"
     | "operation.finished"
     | "invocation.finished"
+    | "policy.gray-allowed"
     | "environment.started"
     | "environment.finished";
   readonly operation?:
@@ -130,6 +139,7 @@ export type AuditInput = {
     | "Worker"
     | "Planner"
     | "Reviewer"
+    | "Researcher"
     | "Coordinator"
     | "Verification"
     | "Concierge"
@@ -227,6 +237,7 @@ const uuid =
   /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const kinds = [
   "invocation.started",
+  "policy.gray-allowed",
   "operation.requested",
   "operation.allowed",
   "operation.denied",
@@ -257,6 +268,7 @@ const roles = [
   "Worker",
   "Planner",
   "Reviewer",
+  "Researcher",
   "Coordinator",
   "Verification",
   "Concierge",
@@ -680,7 +692,20 @@ const schemaV10 = [
   { name: "audit_events", sql: auditTableV10 },
   ...schemaV9.slice(1),
 ];
-const currentVersion = 10;
+const auditTableV11 = auditTableV10
+  .replace(
+    "'Concierge','Provisioner'))",
+    "'Concierge','Provisioner','Researcher'))",
+  )
+  .replace(
+    "'environment.finished'))",
+    "'environment.finished','policy.gray-allowed'))",
+  );
+const schemaV11 = [
+  { name: "audit_events", sql: auditTableV11 },
+  ...schemaV10.slice(1),
+];
+const currentVersion = 11;
 const versionSchemas = {
   1: auditSchema,
   2: schema,
@@ -692,6 +717,7 @@ const versionSchemas = {
   8: schemaV8,
   9: schemaV9,
   10: schemaV10,
+  11: schemaV11,
 };
 
 type AuditVersion = keyof typeof versionSchemas;
@@ -771,11 +797,15 @@ function parseInput(
   )
     throw new AuditStoreError("invalid-event");
   const environment = kind.startsWith("environment.");
-  const invocation = environment || kind.startsWith("invocation.");
+  const grayAllowed = kind === "policy.gray-allowed";
+  const invocation =
+    environment || grayAllowed || kind.startsWith("invocation.");
   if (
     (invocation && result.operation !== undefined) ||
     (environment &&
       (result.role !== "Provisioner" || result.outcome !== undefined)) ||
+    (grayAllowed &&
+      (result.role !== "Researcher" || result.outcome !== undefined)) ||
     (!invocation && result.operation === undefined) ||
     ((kind === "invocation.started" ||
       kind === "operation.requested" ||
@@ -815,6 +845,29 @@ function parseAuditDetail(
   stored: boolean,
 ): AuditDetail | LegacyAuditDetail | undefined {
   const { kind, operation, role, profile, outcome } = event;
+  if (kind === "policy.gray-allowed") {
+    if (!present) return invalidEvent();
+    const fields = dataFields(value, [
+      "category",
+      "questionDigest",
+      "questionBytes",
+      "callerExecutionId",
+    ]);
+    const { category, questionDigest, questionBytes, callerExecutionId } =
+      fields;
+    if (
+      category !== "research-disclosure" ||
+      typeof questionDigest !== "string" ||
+      !imageDigest.test(questionDigest)
+    )
+      return invalidEvent();
+    return {
+      category,
+      questionDigest,
+      questionBytes: integer(questionBytes, 1, RESEARCH_QUESTION_MAX_BYTES),
+      callerExecutionId: invocationId(callerExecutionId),
+    };
+  }
   if (kind === "environment.started" || kind === "environment.finished") {
     try {
       if (!present) return invalidEvent();
@@ -826,14 +879,30 @@ function parseAuditDetail(
       return invalidEvent();
     }
   }
+  if (
+    present &&
+    role === "Researcher" &&
+    kind === "operation.denied" &&
+    operation === "sandbox.exec"
+  ) {
+    const { category, code } = dataFields(value, ["category", "code"]);
+    if (
+      category !== "research-report-blocked" ||
+      (code !== "config-invalid" && code !== "credential-leak")
+    )
+      return invalidEvent();
+    return { category, code };
+  }
   const claudeRole =
     role === "Concierge" ||
     role === "Worker" ||
     role === "Planner" ||
-    role === "Reviewer";
+    role === "Reviewer" ||
+    role === "Researcher";
   if (
     present &&
-    (role === "Worker" || role === "Reviewer" || role === "Planner") &&
+    claudeRole &&
+    role !== "Concierge" &&
     kind === "operation.requested" &&
     operation === "sandbox.exec"
   ) {
@@ -920,12 +989,12 @@ function parseAuditDetail(
   ) {
     const { code } = dataFields(value, ["code"]);
     if (role === "Worker" && isCodexFailureCode(code)) return { code };
-    return {
-      code: enumField(
-        code,
-        stored ? storedClaudeFailureCodes : CLAUDE_FAILURE_CODES,
-      ),
-    };
+    if (
+      stored &&
+      RETIRED_CLAUDE_FAILURE_CODES.some((retired) => retired === code)
+    )
+      return { code: enumField(code, RETIRED_CLAUDE_FAILURE_CODES) };
+    return { code: enumField(code, CLAUDE_FAILURE_CODES) };
   }
   if (
     present &&
@@ -1678,7 +1747,7 @@ export class SqliteAudit implements AuditSink {
         database.exec("PRAGMA journal_mode=WAL");
         database.exec("BEGIN IMMEDIATE");
         try {
-          for (const entry of schemaV10) database.exec(entry.sql);
+          for (const entry of schemaV11) database.exec(entry.sql);
           database.exec(
             `PRAGMA application_id=${applicationId}; PRAGMA user_version=${currentVersion}; COMMIT`,
           );
@@ -1703,6 +1772,7 @@ export class SqliteAudit implements AuditSink {
             foundVersion !== 7 &&
             foundVersion !== 8 &&
             foundVersion !== 9 &&
+            foundVersion !== 10 &&
             foundVersion !== currentVersion)
         )
           throw new AuditStoreError("invalid-database");
@@ -1773,7 +1843,8 @@ export class SqliteAudit implements AuditSink {
           version === 6 ||
           version === 7 ||
           version === 8 ||
-          version === 9)
+          version === 9 ||
+          version === 10)
       ) {
         const upgradedVersion = version === 1 ? 2 : currentVersion;
         database.exec("BEGIN IMMEDIATE");
@@ -1793,7 +1864,7 @@ export class SqliteAudit implements AuditSink {
             database.exec(
               "ALTER TABLE audit_events RENAME TO audit_events_previous",
             );
-            database.exec(auditTableV10);
+            database.exec(auditTableV11);
             const detailColumn = version >= 6 ? ", detail" : "";
             database.exec(`
               INSERT INTO audit_events
@@ -1930,6 +2001,8 @@ export class SqliteAudit implements AuditSink {
   append(event: AuditInput): void {
     this.#requireWriter();
     const input = parseInput(event);
+    if (this.#version < 11 && input.role === "Researcher")
+      throw new AuditStoreError("invalid-event");
     if (this.#version < 8 && input.role === "Provisioner")
       throw new AuditStoreError("invalid-event");
     if (this.#version < 10 && input.profile === "bun-glibc")

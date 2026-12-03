@@ -49,6 +49,7 @@ export type ProfileRole =
   | "Planner"
   | "Worker"
   | "Reviewer"
+  | "Researcher"
   | "Verification"
   | "Concierge"
   | "Provisioner";
@@ -60,6 +61,7 @@ export const ROLE_PROFILES: Readonly<
   Coordinator: Object.freeze(["base"] as const),
   Planner: Object.freeze(["base"] as const),
   Reviewer: Object.freeze(["base"] as const),
+  Researcher: Object.freeze(["base"] as const),
   Worker: Object.freeze(["base", "db", "browser", ...BUN_PROFILES] as const),
   Verification: Object.freeze([
     "base",

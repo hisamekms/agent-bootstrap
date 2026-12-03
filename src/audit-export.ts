@@ -166,6 +166,11 @@ function project(rows: AuditExportRecord[], watermark: AuditSequenceWatermark) {
             line.phase = "decision";
             line.result = row.kind === "operation.allowed" ? "allow" : "deny";
             break;
+          case "policy.gray-allowed":
+            line.action = row.kind;
+            line.phase = "decision";
+            line.result = "allow";
+            break;
           default:
             line.result =
               row.kind === "environment.finished" &&
@@ -192,10 +197,14 @@ function project(rows: AuditExportRecord[], watermark: AuditSequenceWatermark) {
             open.push({ line, allowed: false });
             operations.set(key, open);
           } else {
-            const index = open.findIndex((entry) =>
-              row.kind === "operation.finished"
-                ? entry.allowed
-                : !entry.allowed,
+            const finishesAllowed =
+              row.kind === "operation.finished" ||
+              (row.kind === "operation.denied" &&
+                row.detail &&
+                "category" in row.detail &&
+                row.detail.category === "research-report-blocked");
+            const index = open.findIndex(
+              (entry) => entry.allowed === Boolean(finishesAllowed),
             );
             const entry = open[index];
             if (entry) {

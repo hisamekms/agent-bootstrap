@@ -531,6 +531,38 @@ test("exports Concierge create channels and volume reuse with the existing JSONL
   assert.deepEqual(bun?.attributes, { profile: "bun", image: policyId });
 });
 
+test("exports a blocked Researcher report as the terminal decision on its exec", (t) => {
+  const { db, obs, dir, audit } = fixture(t);
+  const operation = {
+    invocationId,
+    role: "Researcher",
+    operation: "sandbox.exec",
+  } as const;
+  audit.append({ ...operation, kind: "operation.requested" });
+  audit.append({ ...operation, kind: "operation.allowed" });
+  const detail = {
+    category: "research-report-blocked",
+    code: "credential-leak",
+  } as const;
+  audit.append({
+    ...operation,
+    kind: "operation.denied",
+    outcome: "denied",
+    detail,
+  });
+
+  exportAudit(db, obs, { now });
+  const records = lines(dir);
+  assert.equal(records.length, 3);
+  const [requested, allowed, blocked] = records;
+  assert.ok(requested?.operationId);
+  assert.equal(allowed?.operationId, requested.operationId);
+  assert.equal(blocked?.operationId, requested.operationId);
+  assert.equal(blocked?.phase, "decision");
+  assert.equal(blocked?.result, "deny");
+  assert.deepEqual(blocked?.attributes, detail);
+});
+
 test("checked audit export screens projected records before publication", async (t) => {
   const { root, db, obs, dir, audit } = fixture(t);
   audit.append({ ...start, role: "Worker" });
@@ -555,7 +587,7 @@ test("checked audit export screens projected records before publication", async 
 
 test("reopens a current audit with legacy Claude details, appends, and exports", (t) => {
   const { db, obs, dir, audit } = fixture(t);
-  assert.equal(audit.schemaVersion, 10);
+  assert.equal(audit.schemaVersion, 11);
   audit.close();
   const conciergeId = randomUUID();
   const reviewer = { invocationId, role: "Reviewer" } as const;
@@ -628,7 +660,7 @@ test("reopens a current audit with legacy Claude details, appends, and exports",
 
   const reopened = new SqliteAudit(db);
   t.after(() => reopened.close());
-  assert.equal(reopened.schemaVersion, 10);
+  assert.equal(reopened.schemaVersion, 11);
   for (const id of [invocationId, conciergeId]) {
     const expected = legacyEvents
       .filter((event) => event.invocationId === id)

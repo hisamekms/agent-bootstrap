@@ -11,6 +11,7 @@ import {
   AuditStoreError,
   SqliteAudit,
   auditSchemaSql,
+  type AuditInput,
   type AuditSequenceWatermark,
   type DnsQueryInput,
   type NetworkFinishedInput,
@@ -43,7 +44,7 @@ function fixture(t: TestContext): string {
 
 function legacy(
   filename: string,
-  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9,
+  version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10,
 ): void {
   const db = new Database(filename, { create: true });
   try {
@@ -156,7 +157,7 @@ test("fresh v9 stores and reopens every kind of evidence", (t) => {
   const filename = fixture(t);
   const audit = new SqliteAudit(filename);
   t.after(() => audit.close());
-  assert.equal(audit.schemaVersion, 10);
+  assert.equal(audit.schemaVersion, 11);
   assert.equal(audit.isV5Writable, true);
   audit.append(started);
   audit.claimRequest(claim);
@@ -164,7 +165,7 @@ test("fresh v9 stores and reopens every kind of evidence", (t) => {
   audit.close();
 
   withDb(filename, (db) => {
-    assert.equal(db.query("PRAGMA user_version").get()?.user_version, 10);
+    assert.equal(db.query("PRAGMA user_version").get()?.user_version, 11);
     assert.equal(
       db
         .query("SELECT response_code FROM network_events WHERE phase = 'dns'")
@@ -342,7 +343,7 @@ test("read-only v4 is preserved and write-open upgrades without changing existin
 
   const writer = new SqliteAudit(filename);
   t.after(() => writer.close());
-  assert.equal(writer.schemaVersion, 10);
+  assert.equal(writer.schemaVersion, 11);
   assert.deepEqual(writer.readExecution(invocationId), expected);
   assert.equal(writer.claimRequest(claim).replayed, true);
   writer.appendExecutionContext(context);
@@ -680,7 +681,7 @@ test("v5 upgrade preserves existing history, the sequence watermark and append-o
 
   const audit = new SqliteAudit(filename);
   t.after(() => audit.close());
-  assert.equal(audit.schemaVersion, 10);
+  assert.equal(audit.schemaVersion, 11);
   assert.deepEqual(audit.readSince({}), oldRows);
   audit.append({
     invocationId,
@@ -746,7 +747,7 @@ test("v6 upgrade preserves Concierge detail and accepts Bun profile evidence", (
 
   const audit = new SqliteAudit(filename);
   t.after(() => audit.close());
-  assert.equal(audit.schemaVersion, 10);
+  assert.equal(audit.schemaVersion, 11);
   audit.append({
     invocationId,
     kind: "operation.requested",
@@ -773,7 +774,7 @@ test("audit v7 migration preserves evidence and adds Provisioner events", (t) =>
   });
   const audit = new SqliteAudit(filename);
   t.after(() => audit.close());
-  assert.equal(audit.schemaVersion, 10);
+  assert.equal(audit.schemaVersion, 11);
   audit.append({
     invocationId,
     role: "Provisioner",
@@ -808,7 +809,7 @@ test("v9 upgrade preserves the audit sequence and accepts bun-glibc", (t) => {
   });
   const audit = new SqliteAudit(filename);
   t.after(() => audit.close());
-  assert.equal(audit.schemaVersion, 10);
+  assert.equal(audit.schemaVersion, 11);
   audit.append({
     invocationId,
     kind: "operation.requested",
@@ -821,4 +822,79 @@ test("v9 upgrade preserves the audit sequence and accepts bun-glibc", (t) => {
   assert.equal(start?.sequence, 25);
   assert.equal(create?.sequence, 31);
   assert.equal(create?.profile, "bun-glibc");
+});
+
+test("v10 upgrade preserves the audit sequence and accepts Researcher disclosures", (t) => {
+  const filename = fixture(t);
+  legacy(filename, 10);
+  withDb(filename, (db) => {
+    db.query(
+      "INSERT INTO audit_events (sequence, recorded_at, invocation_id, role, kind) VALUES (25, ?, ?, 'Reviewer', 'invocation.started')",
+    ).run(new Date().toISOString(), invocationId);
+    db.exec("UPDATE sqlite_sequence SET seq = 30 WHERE name = 'audit_events'");
+  });
+  const audit = new SqliteAudit(filename);
+  t.after(() => audit.close());
+  const detail = {
+    category: "research-disclosure",
+    questionDigest: digest,
+    questionBytes: 128,
+    callerExecutionId: randomUUID(),
+  } as const;
+  audit.append({
+    invocationId,
+    role: "Researcher",
+    kind: "policy.gray-allowed",
+    detail,
+  });
+  const [start, disclosure] = audit.read(invocationId);
+  assert.equal(start?.sequence, 25);
+  assert.equal(disclosure?.sequence, 31);
+  assert.equal(disclosure?.role, "Researcher");
+  assert.deepEqual(disclosure?.detail, detail);
+});
+
+test("v11 rejects the unused Researcher disclosure shape on read and write", (t) => {
+  const filename = fixture(t);
+  const legacyDetail = {
+    category: "research-disclosure",
+    requestDigest: digest,
+  };
+  const audit = new SqliteAudit(filename);
+  t.after(() => audit.close());
+  const append = (detail: unknown) =>
+    audit.append({
+      invocationId,
+      role: "Researcher",
+      kind: "policy.gray-allowed",
+      detail,
+    } as AuditInput);
+  assert.throws(() => append(legacyDetail), /invalid-event/);
+  const detail = {
+    category: "research-disclosure",
+    questionDigest: digest,
+    questionBytes: 8192,
+    callerExecutionId: randomUUID(),
+  };
+  assert.throws(
+    () => append({ ...detail, questionBytes: 8193 }),
+    /invalid-event/,
+  );
+  assert.throws(
+    () => append({ ...detail, callerExecutionId: "invalid" }),
+    /invalid-event/,
+  );
+  assert.throws(
+    () => append({ ...detail, question: "private" }),
+    /invalid-event/,
+  );
+  append(detail);
+  assert.deepEqual(audit.read(invocationId)[0]?.detail, detail);
+  withDb(filename, (db) => {
+    db.query(
+      "INSERT INTO audit_events (recorded_at, invocation_id, role, kind, detail) VALUES (?, ?, 'Researcher', 'policy.gray-allowed', ?)",
+    ).run(new Date().toISOString(), invocationId, JSON.stringify(legacyDetail));
+  });
+  assert.throws(() => audit.read(invocationId), /read-failed/);
+  assert.throws(() => new SqliteAudit(filename), /open-failed/);
 });

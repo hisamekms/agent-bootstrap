@@ -806,7 +806,6 @@ test("secret sources and grants accept only operator layers, safe names and supp
     [],
     ["Planner", "Planner"],
     ["Concierge"],
-    ["Researcher"],
     ["Verification"],
     ["Coordinator"],
     ["Worker"],
@@ -918,6 +917,33 @@ test("effective secret grants check names, sources, adapter, profile, auth, moun
   );
   local({ secretEnv, claude: { auth: "external" } });
   assert.deepEqual(loadConfig(env, directory).config.secretEnv, secretEnv);
+});
+
+test("Researcher can receive an explicit secret grant with external auth and provider-only config egress", (t) => {
+  const { repo, env } = fixture(t);
+  const { name } = addProject(repo, undefined, env);
+  const directory = projectConfigDirectory(name, env);
+  const grant = {
+    FIXTURE_TOKEN: {
+      secret: "tool",
+      actors: ["Planner", "Researcher"],
+    },
+  };
+  writePrivateConfig(userConfigPath(env), configRoot(env), {
+    version: 1,
+    secrets,
+    claude: { auth: "external" },
+    secretEnv: grant,
+  });
+  assert.deepEqual(loadConfig(env, directory).config.secretEnv, grant);
+  writePrivateConfig(join(directory, "local.json"), configRoot(env), {
+    version: 1,
+    egress: { Researcher: ["fixture.example:443"] },
+  });
+  assert.throws(
+    () => loadConfig(env, directory),
+    /egress\.Researcher.*added egress/,
+  );
 });
 
 test("approval rejects conflicting egress before saving and can remove an existing conflict", async (t) => {

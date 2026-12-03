@@ -59,6 +59,7 @@ export function managedClaudeSettings(
   collectTree?: true,
 ) {
   const concierge = actor === "Concierge";
+  const researcher = actor === "Researcher";
   const secretFile = auth === "secret-file";
   const toolDirs = Object.values(SECRET_TOOL_DIRS);
   const gitPaths = ["/workspace/.git/config", "/workspace/.git/hooks"];
@@ -66,24 +67,27 @@ export function managedClaudeSettings(
   const fileTools = ["Read", "Glob", "Grep", "Edit", "Write"];
   const allow = concierge
     ? ["mcp__orchestrator"]
-    : [
-        ...fileTools
-          .slice(0, actor === "Executor" ? 5 : 3)
-          .map((tool) => `${tool}(/${scope}/**)`),
-        ...(actor === "Executor" && commitMessageFileOnly
-          ? ["Read", "Edit", "Write"].map(
-              (tool) => `${tool}(/${WORKER_MESSAGE_PATH})`,
-            )
-          : []),
-        ...(actor === "Executor" && collectTree
-          ? ["Read", "Edit", "Write"].map(
-              (tool) => `${tool}(/${WORKER_SCOPE_REQUEST_PATH})`,
-            )
-          : []),
-        ...(actor === "Executor" && shell && !mounts.length ? ["Bash"] : []),
-      ];
+    : researcher
+      ? ["WebSearch", "WebFetch"]
+      : [
+          ...fileTools
+            .slice(0, actor === "Executor" ? 5 : 3)
+            .map((tool) => `${tool}(/${scope}/**)`),
+          ...(actor === "Executor" && commitMessageFileOnly
+            ? ["Read", "Edit", "Write"].map(
+                (tool) => `${tool}(/${WORKER_MESSAGE_PATH})`,
+              )
+            : []),
+          ...(actor === "Executor" && collectTree
+            ? ["Read", "Edit", "Write"].map(
+                (tool) => `${tool}(/${WORKER_SCOPE_REQUEST_PATH})`,
+              )
+            : []),
+          ...(actor === "Executor" && shell && !mounts.length ? ["Bash"] : []),
+        ];
   return {
     ...CLAUDE_MANAGED_INSTRUCTION_SETTINGS,
+    ...(researcher ? { skipWebFetchPreflight: true } : {}),
     disableAllHooks: true,
     allowManagedMcpServersOnly: true,
     allowedMcpServers: concierge
@@ -138,11 +142,13 @@ export function managedClaudeSettings(
         // The Concierge runs as root in its VM. Writing tools could plant a
         // program that a root process (for example git) later runs.
         ...(concierge ? ["Edit", "Write", "NotebookEdit"] : []),
-        ...(concierge || mounts.length
-          ? ["Bash", "WebFetch", "WebSearch", "Agent", "Skill"]
-          : secretFile
-            ? ["WebFetch", "WebSearch", "Agent", "Skill"]
-            : []),
+        ...(researcher
+          ? [...fileTools, "NotebookEdit", "Bash", "Agent", "Skill"]
+          : concierge || mounts.length
+            ? ["Bash", "WebFetch", "WebSearch", "Agent", "Skill"]
+            : secretFile
+              ? ["WebFetch", "WebSearch", "Agent", "Skill"]
+              : []),
       ],
     },
   };
