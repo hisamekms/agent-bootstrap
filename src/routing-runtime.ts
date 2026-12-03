@@ -193,6 +193,10 @@ export class RoutingSandboxRuntime implements SandboxRuntime {
     return (await this.#owner(handle).sampleResources?.(handle)) ?? null;
   }
 
+  lifetimeDeadline(handle: SandboxHandle): number | undefined {
+    return this.#owner(handle).lifetimeDeadline?.(handle);
+  }
+
   finalResourceSample(handle: SandboxHandle): ResourceSample | null {
     return this.#owner(handle).finalResourceSample?.(handle) ?? null;
   }

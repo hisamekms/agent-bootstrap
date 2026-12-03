@@ -50,11 +50,24 @@ test("secret self-test records match the variable, pinned CLI version and contai
         maxSubjectLength: 72,
       },
     } as const;
+    const withResearch = {
+      ...config,
+      secretEnv: {
+        [variable]: { ...config.secretEnv[variable], research: true },
+      },
+    };
     const configuredFacts = () =>
       secretTestFacts(config, state, ALPINE_3_23.reference);
     assert.equal(configuredFacts()[0]?.passed, false);
     recordSecretTestPass(state, variable, undefined, undefined, true);
     assert.equal(configuredFacts()[0]?.passed, true);
+    const researchFacts = secretTestFacts(
+      withResearch,
+      state,
+      ALPINE_3_23.reference,
+    );
+    assert.equal(researchFacts[0]?.passed, false);
+    assert.notEqual(researchFacts[0]?.version, configuredFacts()[0]?.version);
     assert.equal(hasSecretTestPass(state, variable), true);
     assert.notEqual(
       configuredFacts()[0]?.version,

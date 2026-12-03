@@ -842,7 +842,7 @@ export async function doctor(
         check(`claude-config-warning-${index + 1}`, "skipped", warning),
         false,
       );
-    for (const [variable, { actors }] of Object.entries(
+    for (const [variable, { actors, research }] of Object.entries(
       effective.config.secretEnv ?? {},
     )) {
       const passed = hasSecretTestPass(
@@ -851,6 +851,7 @@ export async function doctor(
         undefined,
         baseImage,
         secretCommitMessageRequired(effective.config, variable),
+        research === true,
       );
       add(
         check(

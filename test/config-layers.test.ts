@@ -45,6 +45,7 @@ import {
   readDeclaration,
   removeProject,
 } from "../src/config/projects.ts";
+import { runSecretTest } from "../src/local-orchestrator/secret-test.ts";
 import { OrchestratorStore } from "../src/local-orchestrator/store.ts";
 import { resolveTarget } from "../src/local-orchestrator/target.ts";
 import { runBootstrap, type BootstrapIo } from "../src/onboarding/cli.ts";
@@ -765,6 +766,55 @@ test("C5/C6/C8: merge sources, union grants and enforce actor and layer constrai
 
 const secretEnv = { TOOL_TOKEN: { secret: "tool", actors: ["Executor"] } };
 const secrets = { tool: { keychainService: "agent-bootstrap.tool" } };
+
+test("secret research opt-in is a boolean available only in operator layers", () => {
+  const config = (research: unknown) => ({
+    version: 1,
+    secretEnv: { TOOL_TOKEN: { ...secretEnv.TOOL_TOKEN, research } },
+  });
+  for (const layer of ["user", "local"] as const) {
+    for (const value of [true, false])
+      assert.equal(
+        parseConfig(config(value), layer).secretEnv?.TOOL_TOKEN?.research,
+        value,
+      );
+    for (const value of ["true", 1, null, undefined])
+      assert.throws(
+        () => parseConfig(config(value), layer),
+        /secretEnv\.TOOL_TOKEN\.research.*boolean/,
+      );
+  }
+  assert.throws(
+    () => parseConfig(config(true), "approved"),
+    /secretEnv.*disallowed/,
+  );
+});
+
+test("the secret self-test refuses to certify a research-enabled grant before VM setup", async (t) => {
+  const { repo, env } = fixture(t);
+  addProject(repo, undefined, env);
+  writePrivateConfig(userConfigPath(env), configRoot(env), {
+    version: 1,
+    claude: { auth: "external" },
+    secrets,
+    secretEnv: { TOOL_TOKEN: { ...secretEnv.TOOL_TOKEN, research: true } },
+  });
+  await assert.rejects(
+    runSecretTest(
+      repo,
+      {
+        ...systemHost,
+        env,
+        async command() {
+          assert.fail("Unexpected VM setup");
+        },
+      },
+      "TOOL_TOKEN",
+      repo,
+    ),
+    /secretEnv\.TOOL_TOKEN\.research.*cannot certify/,
+  );
+});
 
 test("secret sources and grants accept only operator layers, safe names and supported actors", (t) => {
   const { repo, env } = fixture(t);

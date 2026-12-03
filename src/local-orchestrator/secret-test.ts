@@ -637,7 +637,8 @@ export async function runSecretTest(
     undefined,
     layers,
   );
-  const service = effective.config.secretEnv?.[variable]?.secret;
+  const grant = effective.config.secretEnv?.[variable];
+  const service = grant?.secret;
   const commitMessageRequired = secretCommitMessageRequired(
     effective.config,
     variable,
@@ -652,6 +653,13 @@ export async function runSecretTest(
       "secretEnv",
       "The selected variable requires an effective secret grant and external authentication.",
       "Review agent-bootstrap help secrets and the operator configuration.",
+    );
+
+  if (grant?.research === true)
+    invalid(
+      `secretEnv.${variable}.research`,
+      "The containment probe cannot certify access to the research host service.",
+      "Disable research for this grant and run the secret self-test again.",
     );
 
   const home = await requireMsbHome(host.env, layers.user);

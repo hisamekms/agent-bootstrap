@@ -249,6 +249,8 @@ export interface SandboxSpec {
   readonly claudeManagedSettings?: string;
   /** Expected digest of the staged managed policy for a secret run. */
   readonly claudeManagedSettingsDigest?: string;
+  /** Private host-generated MCP configuration staged with the read-only inputs. */
+  readonly researchMcpConfig?: string;
   /** Trusted host's one-shot Unix socket, exposed to this guest via vsock. */
   readonly claudeSecretSocket?: string;
   readonly mounts?: readonly SandboxMount[];
@@ -257,6 +259,8 @@ export interface SandboxSpec {
   readonly verification?: true;
   /** Assigned by the trusted host for a mount-free Researcher VM. */
   readonly researcher?: true;
+  /** Monotonic host deadline for a Researcher launched by another invocation. */
+  readonly researcherDeadline?: number;
   /** Assigned by the trusted host for a Task Worker or Task Reviewer
    * command, which the Task flow bounds by the approved Task budget. It raises the
    * adapter's command and lifetime ceilings to the Task execution limit. */
@@ -296,6 +300,8 @@ export interface SandboxCommand {
   readonly claudeShell?: true;
   readonly claudeSecretVariable?: string;
   readonly secretFileProbe?: true;
+  /** Alternate argv that reads the host-staged research configuration. */
+  readonly researchArgv?: readonly string[];
 }
 
 export interface ExecResult {
@@ -331,6 +337,7 @@ export const VERIFICATION_TIMEOUT_LIMIT_MS = 3_600_000;
 export const TASK_EXECUTION_LIMIT_MS = VERIFICATION_TIMEOUT_LIMIT_MS;
 /** Default command limit and VM lifetime for model-driven roles. */
 export const MODEL_COMMAND_TIMEOUT_MS = 240_000;
+export const DEFAULT_SANDBOX_LIFETIME_MS = 120_000;
 export const MODEL_LIFETIME_MS = 300_000;
 // Allow for backend create, repository extraction and tree collection around
 // a Task command. This keeps the margin the 240-second limit already had.
@@ -401,6 +408,8 @@ export interface SandboxRuntime {
   sampleResources?(handle: SandboxHandle): Promise<ResourceSample | null>;
   /** Consumes the sample captured before successful backend removal. */
   finalResourceSample?(handle: SandboxHandle): ResourceSample | null;
+  /** Monotonic deadline of an active handle, including time already spent in guest setup. */
+  lifetimeDeadline?(handle: SandboxHandle): number | undefined;
   destroy(handle: SandboxHandle): Promise<void>;
 }
 

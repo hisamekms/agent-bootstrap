@@ -258,6 +258,17 @@ This adds to `claude.leakPatterns`.
   [ADR 0003](../local-orchestrator/adr-0003-researcher.md) makes an
   exception for Researcher. With an explicit operator grant, Researcher runs
   with public HTTPS access, and the operator bears the disclosure risk.
+  For Planner, Executor and Reviewer using secret files, the invocation-scoped
+  `research` tool and host service are off by default. The operator can opt in
+  per grant with `secretEnv.<VAR>.research: true` in private user or local
+  configuration and bears the disclosure risk. The host screens questions
+  against the caller's granted secret before recording or sending them.
+  Transformed or split values can escape screening. The opt-in changes the
+  self-test fingerprint. The opt-in cannot be used yet: the current probe
+  refuses to certify opted-in grants
+  because it cannot check both sandboxed shell isolation and MCP reachability
+  with the Researcher service mapped. Other host services and configured
+  added egress remain refused, and sandboxed commands stay offline.
 - **Mounts.** A secret and a mount on the same actor are rejected in
   version 1.
 

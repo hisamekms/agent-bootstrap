@@ -119,6 +119,7 @@ export type SecretActor = (typeof secretActors)[number];
 export interface SecretEnvGrant {
   readonly secret: string;
   readonly actors: readonly SecretActor[];
+  readonly research?: boolean;
 }
 export const DEFAULT_CONCIERGE_LIFETIME_MINUTES = 480;
 
@@ -1146,7 +1147,9 @@ export function parseConfig(
           "The adapter reserves this variable for header substitution.",
           next,
         );
-      const entry = record(value, path, next, ["secret", "actors"]);
+      const entry = record(value, path, next, ["secret", "actors", "research"]);
+      if ("research" in entry && typeof entry.research !== "boolean")
+        invalid(`${path}.research`, "Expected a boolean.", next);
       if (typeof entry.secret !== "string" || !projectName.test(entry.secret))
         invalid(`${path}.secret`, "Expected a valid secret source name.", next);
       if (

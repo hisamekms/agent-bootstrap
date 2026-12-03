@@ -24,6 +24,7 @@ import type { ClaudeActor, EffectiveClaudeConfig } from "./claude-config.ts";
 import { VolumeError, Volume, privateDirectory } from "../volumes/volume.ts";
 
 import { SECRET_TOOL_DIRS } from "../secret-file.ts";
+import { RESEARCH_MCP_TOOL } from "../research-tool.ts";
 import {
   WORKER_MESSAGE_PATH,
   WORKER_SCOPE_REQUEST_PATH,
@@ -57,6 +58,7 @@ export function managedClaudeSettings(
   auth?: "secret-file",
   commitMessageFileOnly?: true,
   collectTree?: true,
+  researchUrl?: string,
 ) {
   const concierge = actor === "Concierge";
   const researcher = actor === "Researcher";
@@ -84,6 +86,7 @@ export function managedClaudeSettings(
               )
             : []),
           ...(actor === "Executor" && shell && !mounts.length ? ["Bash"] : []),
+          ...(researchUrl ? [RESEARCH_MCP_TOOL] : []),
         ];
   return {
     ...CLAUDE_MANAGED_INSTRUCTION_SETTINGS,
@@ -92,7 +95,9 @@ export function managedClaudeSettings(
     allowManagedMcpServersOnly: true,
     allowedMcpServers: concierge
       ? [{ serverCommand: [orchestratorMcp.command, ...orchestratorMcp.args] }]
-      : [],
+      : !researcher && researchUrl
+        ? [{ serverUrl: researchUrl }]
+        : [],
     allowManagedPermissionRulesOnly: true,
     ...(secretFile
       ? {
@@ -175,6 +180,7 @@ export function createClaudePolicy(
       auth,
       commitMessageFileOnly,
       collectTree,
+      researchUrl,
     ) {
       const dir = join(state, "claude-policy");
       privateDirectory(dir);
@@ -186,8 +192,14 @@ export function createClaudePolicy(
           auth,
           commitMessageFileOnly,
           collectTree,
+          researchUrl,
         ),
       );
+      if (researchUrl) {
+        const path = join(dir, `research-${randomUUID()}.json`);
+        writeFileSync(path, content, { mode: 0o600, flag: "wx" });
+        return { path, close: () => rmSync(path, { force: true }) };
+      }
       const digest = createHash("sha256").update(content).digest("hex");
       const path = join(dir, `managed-${digest}.json`);
       // Publish only a complete file; concurrent runs may share the same policy.

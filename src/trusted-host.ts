@@ -41,6 +41,8 @@ import {
   screenResearchText,
   type CredentialScanner,
 } from "./local-orchestrator/credential-scan.ts";
+import { openResearchEndpoint } from "./local-orchestrator/research-http.ts";
+import type { ResearchService } from "./local-orchestrator/research.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { types } from "node:util";
 import type {
@@ -65,6 +67,7 @@ import {
 } from "./workspace-tree.ts";
 import {
   DEBUG_SHELL_LIFETIME_MS,
+  DEFAULT_SANDBOX_LIFETIME_MS,
   isDebugMount,
   INTERACTIVE_MAX_LIFETIME_MS,
   isConciergeVolumeName,
@@ -210,6 +213,7 @@ export interface ResearcherInput {
   readonly callerExecutionId: string;
   readonly timeoutMs: number;
   readonly maxLifetimeMs: number;
+  readonly deadline?: number;
   readonly signal?: AbortSignal;
 }
 
@@ -364,7 +368,8 @@ export interface ClaudeHostPolicy {
     auth?: "secret-file",
     commitMessageFileOnly?: true,
     collectTree?: true,
-  ): string;
+    researchUrl?: string,
+  ): string | { readonly path: string; close(): void };
   beginMount?:
     | ((
         mount: MountDeclaration & { name: string },
@@ -388,7 +393,11 @@ export interface TrustedHostOptions {
 
 export interface TrustedHostRunOptions {
   readonly hostServices?: readonly HostService[];
+  /** Host-owned research capability for scheduled Planner, Worker and Reviewer runs. */
+  readonly research?: Pick<ResearchService, "research">;
   readonly secretFile?: SecretFileDelivery;
+  /** Operator opt-in from the grant that authorized this delivery. */
+  readonly secretResearch?: true;
   /** Host authorization for delivery based on the self-test record or probe. */
   readonly secretTest?: "passed" | "running";
   /** Host-owned inspection of the changed files in a collected tree. */
@@ -408,6 +417,8 @@ type Invoke = {
   readonly sandbox: SandboxSpec;
   readonly context: ExecutionContext | undefined;
   readonly options: TrustedHostRunOptions | undefined;
+  readonly researchEndpoint?: Awaited<ReturnType<typeof openResearchEndpoint>>;
+  readonly researchDeadline?: number | undefined;
   readonly interactiveSignal?: AbortSignal;
   readonly shellMount?: string;
   readonly debugEgress?: readonly HostPort[];
@@ -467,6 +478,14 @@ function resourceKind(
   if (code === "lifetime-expired") return "lifetime-expired";
   if (outcome === "timed-out") return "timed-out";
   if (outcome === "cancelled") return "forced-termination";
+}
+
+export class ResearcherCallerTimeError extends Error {
+  readonly code = "research-caller-time";
+
+  constructor() {
+    super("The calling invocation has too little time remaining for research.");
+  }
 }
 
 export class ResearcherAuthUnavailableError extends ConfigError {
@@ -751,6 +770,7 @@ export class TrustedHost {
           key !== "callerExecutionId" &&
           key !== "timeoutMs" &&
           key !== "maxLifetimeMs" &&
+          key !== "deadline" &&
           key !== "screenSecrets" &&
           key !== "onQuestionRefused" &&
           key !== "signal",
@@ -764,6 +784,7 @@ export class TrustedHost {
       callerExecutionId,
       timeoutMs,
       maxLifetimeMs,
+      deadline,
       screenSecrets,
       onQuestionRefused,
       signal,
@@ -784,7 +805,8 @@ export class TrustedHost {
       timeoutMs > MODEL_COMMAND_TIMEOUT_MS ||
       !Number.isSafeInteger(maxLifetimeMs) ||
       maxLifetimeMs < timeoutMs ||
-      maxLifetimeMs > MODEL_LIFETIME_MS
+      maxLifetimeMs > MODEL_LIFETIME_MS ||
+      (deadline !== undefined && !Number.isFinite(deadline))
     )
       throw new Error("Invalid Researcher timeouts");
     if (!this.#required) throw new Error("Researcher requires durable audit");
@@ -811,6 +833,18 @@ export class TrustedHost {
       options?: TrustedHostRunOptions,
     ): Promise<ReviewerRun> => {
       signal?.throwIfAborted();
+      const remaining =
+        deadline === undefined
+          ? maxLifetimeMs
+          : Math.min(maxLifetimeMs, Math.floor(deadline - performance.now()));
+      if (remaining < 1_000 && deadline !== undefined)
+        throw new ResearcherCallerTimeError();
+      const budgetSignal =
+        deadline === undefined ? undefined : AbortSignal.timeout(remaining);
+      const runSignal =
+        budgetSignal && signal
+          ? AbortSignal.any([budgetSignal, signal])
+          : (budgetSignal ?? signal);
       const { outcome, response, code, actorFailure } = await this.#invoke({
         id,
         role: "Researcher",
@@ -818,7 +852,7 @@ export class TrustedHost {
           claude: true,
           tools: harness.tools,
           ...(provider ? { provider } : {}),
-          maxLifetimeMs,
+          maxLifetimeMs: remaining,
           readOnlyFiles: [
             {
               path: "question.json",
@@ -828,11 +862,16 @@ export class TrustedHost {
         },
         command: {
           ...claudeCodeCommand(
-            { role: "Researcher", model: harness.model, timeoutMs },
+            {
+              role: "Researcher",
+              model: harness.model,
+              timeoutMs: Math.min(timeoutMs, remaining),
+            },
             auth,
           ),
-          ...(signal && { signal }),
+          ...(runSignal && { signal: runSignal }),
         },
+        researchDeadline: deadline,
         research: {
           question,
           callerExecutionId,
@@ -1373,6 +1412,78 @@ export class TrustedHost {
     const validated =
       context === undefined ? undefined : parseExecutionContext(context);
     const invocationId = id ?? validated?.executionId ?? randomUUID();
+    const secretRun =
+      options?.secretFile || plan.command.claudeSecretVariable !== undefined;
+    const research =
+      secretRun && options?.secretResearch !== true
+        ? undefined
+        : options?.research;
+    const researchActor = role === "Worker" ? "Executor" : role;
+    let researchEndpoint: Invoke["researchEndpoint"];
+    let command = plan.command;
+    let run;
+    try {
+      if (research) {
+        const researchArgv = command.researchArgv;
+        if (
+          (researchActor !== "Planner" &&
+            researchActor !== "Executor" &&
+            researchActor !== "Reviewer") ||
+          !researchArgv ||
+          command.secretFileProbe ||
+          (plan.sandbox.claude && !this.#claude)
+        )
+          throw new Error("Research is unavailable for this invocation");
+        this.requireTaskEnvironmentAudit(invocationId);
+        const caller = {
+          executionId:
+            (role === "Planner" && validated?.retryOfExecutionId) ||
+            invocationId,
+          actor: researchActor,
+        } as const;
+        researchEndpoint = await openResearchEndpoint(
+          (question, signal, callerDeadline) =>
+            research.research(
+              {
+                caller,
+                question,
+                ...(callerDeadline !== undefined && { callerDeadline }),
+              },
+              signal,
+              options?.secretFile?.snapshotForResearch,
+            ),
+        );
+        command = { ...command, argv: researchArgv };
+      }
+      run = await this.#invoke({
+        id: invocationId,
+        role,
+        sandbox: plan.sandbox,
+        command,
+        plan: {
+          collectPaths: [...plan.collectPaths],
+          ...(plan.collectTree ? { collectTree: plan.collectTree } : {}),
+          ...(plan.commitMessageFileOnly
+            ? { commitMessageFileOnly: true }
+            : {}),
+          ...(role === "Verification" && plan.captureFailureTail
+            ? { captureFailureTail: true }
+            : {}),
+        },
+        context: validated,
+        options,
+        ...(researchEndpoint && { researchEndpoint }),
+      });
+    } finally {
+      try {
+        await researchEndpoint?.close();
+      } finally {
+        if (options?.secretFile) {
+          options.secretFile.clearScreen();
+          await options.secretFile.close();
+        }
+      }
+    }
     const {
       outcome,
       artifacts,
@@ -1383,27 +1494,7 @@ export class TrustedHost {
       infrastructureFailure,
       failureTail,
       cleanupFailedSandboxId,
-    } = await this.#invoke({
-      id: invocationId,
-      role,
-      sandbox: plan.sandbox,
-      command: plan.command,
-      plan: {
-        collectPaths: [...plan.collectPaths],
-        ...(plan.collectTree ? { collectTree: plan.collectTree } : {}),
-        ...(plan.commitMessageFileOnly ? { commitMessageFileOnly: true } : {}),
-        ...(role === "Verification" && plan.captureFailureTail
-          ? { captureFailureTail: true }
-          : {}),
-      },
-      context: validated,
-      options,
-    }).finally(async () => {
-      if (options?.secretFile) {
-        options.secretFile.clearScreen();
-        await options.secretFile.close();
-      }
-    });
+    } = run;
     return {
       id: invocationId,
       outcome,
@@ -1458,10 +1549,24 @@ export class TrustedHost {
       throw new Error(
         "Task execution sandboxes are assigned by the trusted host",
       );
-    if ("researcher" in sandbox)
+    if ("researcher" in sandbox || "researcherDeadline" in sandbox)
       throw new Error("Researcher sandboxes are assigned by the trusted host");
+    if ("researchMcpConfig" in sandbox)
+      throw new Error(
+        "Research MCP configuration is assigned by the trusted host",
+      );
+    if (input.researchEndpoint) {
+      const url = input.researchEndpoint.url;
+      sandbox.researchMcpConfig = sandbox.claude
+        ? JSON.stringify({ mcpServers: { research: { type: "http", url } } })
+        : url;
+    }
     if (role === "Verification" && "plan" in input) sandbox.verification = true;
-    if (role === "Researcher") sandbox.researcher = true;
+    if (role === "Researcher") {
+      sandbox.researcher = true;
+      if (input.researchDeadline !== undefined)
+        sandbox.researcherDeadline = input.researchDeadline;
+    }
     // The Task flow bounds its Worker and Reviewer commands by the approved
     // Task budget; other roles and runs keep the adapter's model-role ceilings.
     if (
@@ -1631,8 +1736,11 @@ export class TrustedHost {
         : this.#profileFor(role, sandbox.profile);
     const image = this.#profiles.imageDigest(profile);
     const provider = sandbox.provider;
-    const hostServices =
-      role === "Concierge" ? undefined : options?.hostServices;
+    const hostServices = input.researchEndpoint
+      ? [...(options?.hostServices ?? []), input.researchEndpoint.service]
+      : role === "Concierge"
+        ? undefined
+        : options?.hostServices;
     if (hostServices?.length && (!audit || role === "Verification"))
       throw new Error(
         "Host services require an audited gateway and an egress-capable role",
@@ -1893,6 +2001,8 @@ export class TrustedHost {
         this.#claude?.note(message, volumeError);
       } catch {}
     };
+    let closeManagedSettings: (() => void) | undefined;
+    let lifetimeDeadline = Infinity;
     try {
       let managed: string | undefined;
       let settingsDigest: string | undefined;
@@ -1902,7 +2012,7 @@ export class TrustedHost {
             mounted.length === 0 &&
             "command" in input &&
             input.command.claudeShell === true;
-          managed = claude.managedSettings(
+          const settings = claude.managedSettings(
             actor,
             shell,
             mounted.map(({ path }) => path),
@@ -1911,7 +2021,11 @@ export class TrustedHost {
             role === "Worker" && "plan" in input && input.plan.collectTree
               ? true
               : undefined,
+            input.researchEndpoint?.url,
           );
+          managed = typeof settings === "string" ? settings : settings.path;
+          if (typeof settings !== "string")
+            closeManagedSettings = () => settings.close();
           settingsDigest = createHash("sha256")
             .update(readFileSync(managed))
             .digest("hex");
@@ -1928,6 +2042,8 @@ export class TrustedHost {
                 authMode: auth,
                 settingsDigest,
                 managedPath: CLAUDE_MANAGED_PATH,
+                ...(secretFile &&
+                  input.researchEndpoint && { secretResearch: true }),
                 ...(mountAudit.length ? { mounts: mountAudit } : {}),
               },
             }
@@ -2170,6 +2286,9 @@ export class TrustedHost {
         if (!createAuthorized) await authorize("sandbox.create");
         const operationId = randomUUID();
         const createStarted = performance.now();
+        lifetimeDeadline =
+          createStarted +
+          (sandbox.maxLifetimeMs ?? DEFAULT_SANDBOX_LIFETIME_MS);
         const spec = Object.freeze({
           ...sandbox,
           profile,
@@ -2213,6 +2332,11 @@ export class TrustedHost {
               for (const lease of leases) lease.prepare();
               ensureAudit();
               input.interactiveSignal?.throwIfAborted();
+              if (
+                input.researchDeadline !== undefined &&
+                input.researchDeadline - performance.now() < 1_000
+              )
+                throw new ResearcherCallerTimeError();
               if (input.research && "command" in input)
                 input.command.signal?.throwIfAborted();
               handle = await required.runtime.createBound(
@@ -2527,6 +2651,14 @@ export class TrustedHost {
           setInterval(() => {
             if (auditUnavailable() || secretLeak) auditAbort.abort();
           }, AUDIT_HEALTH_POLL_MS);
+        input.researchEndpoint?.activate(
+          ensureAudit,
+          command.signal,
+          Math.min(
+            this.#sandbox.lifetimeDeadline?.(current) ?? lifetimeDeadline,
+            processStarted + command.timeoutMs,
+          ),
+        );
         const process = await this.#runProcess(
           input,
           current,
@@ -2535,7 +2667,19 @@ export class TrustedHost {
           () => emit("process.started", { outcome: "started" }, operationId),
         ).finally(async () => {
           clearInterval(monitor);
-          await closeDelivery();
+          try {
+            if (input.researchEndpoint) {
+              input.researchEndpoint.deactivate();
+              // Revoke the relay before releasing its destination port.
+              try {
+                await closeGateway();
+              } finally {
+                await input.researchEndpoint.close();
+              }
+            }
+          } finally {
+            await closeDelivery();
+          }
         });
         // Drain network observations before releasing any guest output.
         if (
@@ -3059,6 +3203,15 @@ export class TrustedHost {
       });
       if ("open" in input && failure) throw failure.error;
       if (
+        input.researchDeadline !== undefined &&
+        !handle &&
+        (failure?.error instanceof ResearcherCallerTimeError ||
+          (failure?.error instanceof SandboxRuntimeError &&
+            failure.error.code === "lifetime-expired" &&
+            !failure.error.cleanupFailed))
+      )
+        throw new ResearcherCallerTimeError();
+      if (
         sandbox.environment &&
         failure?.error instanceof SandboxRuntimeError &&
         (failure.error.code === "env-output-collision" ||
@@ -3141,7 +3294,11 @@ export class TrustedHost {
       try {
         await closeGateway();
       } finally {
-        finishLeases(orphanedSandbox || (!!handle && !sandboxDestroyed));
+        try {
+          finishLeases(orphanedSandbox || (!!handle && !sandboxDestroyed));
+        } finally {
+          closeManagedSettings?.();
+        }
       }
     }
   }

@@ -929,8 +929,12 @@ export async function startConcierge(
       context?: ExecutionContext,
       runOptions?: TrustedHostRunOptions,
     ): Promise<T> => {
+      const researchOptions =
+        deps.research && plan.command.researchArgv
+          ? { ...runOptions, research: deps.research }
+          : runOptions;
       const variable = plan.command.claudeSecretVariable;
-      if (!variable) return run(plan, id, context, runOptions);
+      if (!variable) return run(plan, id, context, researchOptions);
       try {
         return await withActorSecret(
           config,
@@ -938,7 +942,7 @@ export async function startConcierge(
           variable,
           baseImage,
           target.repoRoot,
-          (secret) => run(plan, id, context, { ...runOptions, ...secret }),
+          (secret) => run(plan, id, context, { ...researchOptions, ...secret }),
           undefined,
           deps.retainSecret,
         );
@@ -1236,9 +1240,13 @@ export async function startConcierge(
       current: (options) => base.resolvedLayers(options),
     };
     let sandboxStartedAt: number | undefined;
+    let researchCallerDeadline: number | undefined;
     server = await (deps.listen ?? HostApiServer.listen)({
       ...(scan ? { scan } : {}),
-      ...(deps.research && { research: deps.research }),
+      ...(deps.research && {
+        research: deps.research,
+        researchCallerDeadline: () => researchCallerDeadline,
+      }),
       store,
       currentMain,
       scopeTree,
@@ -1297,6 +1305,7 @@ export async function startConcierge(
       startupMemory,
     );
     sandboxStartedAt = Date.now();
+    researchCallerDeadline = performance.now() + lifetime;
     options.onSandboxStarted?.(sandboxStartedAt, lifetime);
     options.signal?.throwIfAborted();
     ({ outcome, code } = await host.runConcierge(

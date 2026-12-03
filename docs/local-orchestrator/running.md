@@ -1457,16 +1457,30 @@ Text and the inbox summary are returned separately, so their sizes do not
 add in one result. The limit also bounds what other orchestrator tools can
 place in the Concierge's context.
 
-### Public web research from Concierge
+### Public web research
 
-Use the Concierge's `research` tool when a question needs public sources.
+Concierge, Planner, Executor (Worker), and Reviewer can use `research` for
+public facts, documentation, and APIs. Keep repository secrets and private
+code out of questions. Planner, Executor, and Reviewer use a host service
+scoped to their invocation with Claude Code or Codex. Secret-file runs
+omit the tool and host service by default. To opt in for a grant, set
+`secretEnv.<VAR>.research` to `true` in the private user or local
+configuration. Omit it or set it to `false` to disable the tool. When
+enabled, the host also screens questions against the caller's granted
+secret. The operator bears the risk that transformed or split values may
+pass screening. Changing this setting requires a matching secret self-test.
+The current probe refuses to certify enabled grants until it can check the
+research service mapping.
 The host screens and records the question before starting a disposable
 Researcher VM. Queries may be sent to the model provider and third-party
 search or fetch destinations. The host records the report and its sources
-against the Concierge session and returns them as untrusted data. The host
-omits questions rejected by credential screening before launch from the record.
-The default limits are eight calls per session, one at a time, and four minutes
-for the Researcher command.
+against the caller execution or Concierge session and returns them as untrusted
+data. The host omits questions rejected by credential screening before launch
+from the record. The default limits are eight calls per execution or session,
+one at a time, and four minutes for the Researcher command. Any remaining
+caller time budget also applies. Research reserves 15 seconds for the caller
+and returns `research-caller-time` without starting a VM if too little time
+remains.
 
 In API-key mode, Researcher uses the host's configured provider API key.
 In external mode, explicitly grant a Claude credential variable to

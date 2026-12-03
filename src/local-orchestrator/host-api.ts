@@ -112,6 +112,7 @@ export interface HostApiOptions {
   readonly sessionId: string;
   readonly requester: ExecutionRequester;
   readonly research?: Pick<ResearchService, "research">;
+  readonly researchCallerDeadline?: () => number | undefined;
   readonly maxLineBytes?: number;
   readonly onTaskRegistered?: () => void;
   readonly inbox?: Omit<InboxSource, "store">;
@@ -553,8 +554,13 @@ function prepareTool(
       const question = validateResearchQuestion(input.question);
       return () => {
         if (!options.research) throw new Error("Research service unavailable");
+        const callerDeadline = options.researchCallerDeadline?.();
         return options.research.research(
-          { caller: { executionId: sessionId, actor: "Concierge" }, question },
+          {
+            caller: { executionId: sessionId, actor: "Concierge" },
+            question,
+            ...(callerDeadline !== undefined && { callerDeadline }),
+          },
           signal,
         );
       };

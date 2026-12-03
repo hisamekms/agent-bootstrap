@@ -86,6 +86,7 @@ type AuditDetail =
   | { readonly mounts: readonly AuditMount[] }
   | {
       readonly authMode: "api-key" | "external" | "secret-file";
+      readonly secretResearch?: true;
       readonly settingsDigest: string;
       readonly managedPath: typeof CLAUDE_MANAGED_PATH;
       readonly mounts?: readonly AuditMount[];
@@ -983,14 +984,22 @@ function parseAuditDetail(
         ...(groupPath ? { groupPath } : {}),
       };
     }
-    const { authMode, settingsDigest, managedPath, mounts } = dataFields(
-      value,
-      ["authMode", "settingsDigest", "managedPath", "mounts"],
-    );
+    const { authMode, settingsDigest, managedPath, mounts, secretResearch } =
+      dataFields(value, [
+        "authMode",
+        "settingsDigest",
+        "managedPath",
+        "mounts",
+        "secretResearch",
+      ]);
     if (
       (authMode !== "api-key" &&
         authMode !== "external" &&
         authMode !== "secret-file") ||
+      (secretResearch !== undefined &&
+        (secretResearch !== true ||
+          authMode !== "secret-file" ||
+          (role !== "Planner" && role !== "Worker" && role !== "Reviewer"))) ||
       typeof settingsDigest !== "string" ||
       !/^[a-f0-9]{64}$/.test(settingsDigest) ||
       managedPath !== CLAUDE_MANAGED_PATH
@@ -1001,6 +1010,7 @@ function parseAuditDetail(
       settingsDigest,
       managedPath,
       ...(mounts === undefined ? {} : { mounts: auditMounts(mounts) }),
+      ...(secretResearch === true && { secretResearch }),
     };
   }
   if (

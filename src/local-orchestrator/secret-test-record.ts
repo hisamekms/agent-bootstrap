@@ -15,6 +15,10 @@ import {
 import { ALPINE_3_23 } from "../image-recipes.ts";
 import { isSafeCredentialVariable } from "../sandbox-runtime.ts";
 import {
+  RESEARCH_MCP_BASE_URL,
+  RESEARCH_TOOL_TIMEOUT_MS,
+} from "../research-tool.ts";
+import {
   managedClaudeSettings,
   SECRET_EXECUTOR_SHELL,
 } from "./claude-policy.ts";
@@ -34,10 +38,12 @@ export function secretCommitMessageRequired(
 function containment(
   baseImage: string,
   commitMessageRequired: boolean,
+  research: boolean,
 ): string {
   return createHash("sha256")
     .update(
       JSON.stringify({
+        research,
         launcher: secretFileLauncherTemplate(commitMessageRequired, true),
         settings: (
           ["Planner", "Executor", "Reviewer", "Researcher"] as const
@@ -49,8 +55,12 @@ function containment(
             "secret-file",
             actor === "Executor" && commitMessageRequired ? true : undefined,
             actor === "Executor" ? true : undefined,
+            research && actor !== "Researcher"
+              ? `${RESEARCH_MCP_BASE_URL}/00000000-0000-0000-0000-000000000000`
+              : undefined,
           ),
         ),
+        researchToolTimeoutMs: RESEARCH_TOOL_TIMEOUT_MS,
         packages: SECRET_FILE_PACKAGES.map(({ name, sha256 }) => ({
           name,
           sha256,
@@ -106,15 +116,17 @@ export function secretTestFacts(
 ): SecretTestFact[] {
   return Object.keys(config.secretEnv ?? {}).map((variable) => {
     const required = secretCommitMessageRequired(config, variable);
+    const research = config.secretEnv?.[variable]?.research === true;
     return {
       variable,
-      version: `${CLAUDE_CODE.version}:${containment(baseImage, required)}`,
+      version: `${CLAUDE_CODE.version}:${containment(baseImage, required, research)}`,
       passed: hasSecretTestPass(
         stateDirectory,
         variable,
         undefined,
         baseImage,
         required,
+        research,
       ),
     };
   });
@@ -126,6 +138,7 @@ export function hasSecretTestPass(
   version: string = CLAUDE_CODE.version,
   baseImage: string = ALPINE_3_23.reference,
   commitMessageRequired = false,
+  research = false,
 ): boolean {
   try {
     const result = readPrivateConfig(
@@ -146,7 +159,8 @@ export function hasSecretTestPass(
       "version" in result &&
       result.version === version &&
       "containment" in result &&
-      result.containment === containment(baseImage, commitMessageRequired),
+      result.containment ===
+        containment(baseImage, commitMessageRequired, research),
     );
   } catch {
     return false;
@@ -167,7 +181,7 @@ export function recordSecretTestPass(
       schema: 2,
       variable,
       version,
-      containment: containment(baseImage, commitMessageRequired),
+      containment: containment(baseImage, commitMessageRequired, false),
     },
   );
 }

@@ -36,8 +36,12 @@ Researcher は ADR 0001 D7 と D12 で Stage 4 に置いたまま、実装して
 | Researcher が `research` を呼ぶ                                       | 止める | 再帰で上限を越える                 |
 
 1. **`research` は MCP ツールにする。** Planner、Executor、Reviewer、Concierge が
-   呼べる。Claude Code には vsock の MCP（Concierge と同じ形）、Codex には
-   host service の MCP で渡す。Verification は常にオフラインなので渡さない。
+   呼べる。Concierge は既存の vsock の MCP を使う。Planner、Executor、Reviewer は
+   Claude Code と Codex の両方で、実行ごとの host service の HTTP MCP を使う。
+   Verification は常にオフラインなので渡さない。秘密ファイルを使う
+   Planner、Executor、Reviewer では既定で無効とし、運用者が付与ごとに選ぶ。
+   [秘密ファイル ADR の S8](../secrets/adr-0001-secret-files.md#s8-adapters-profiles-and-egress)
+   に自己テストの条件を定める。
 2. **ホストが question を検査し、記録してから起動する。** 符号化を解き、
    パターンとホストが持つ秘密の値で照合する。見つかれば拒否する。
    question と呼び出し元の実行を監査に書き、書けなければ起動しない。
@@ -54,7 +58,13 @@ Researcher は ADR 0001 D7 と D12 で Stage 4 に置いたまま、実装して
    出典は `https://` のみ）。認証情報の形があれば返さない。呼び出し元の
    実行に結びつけて保存し、返す文には信頼しない入力だと示す。
 6. **呼び出しに上限を付ける。** 実行ごとの回数、同時に動く数、1 回の時間に上限を置く。
-   呼び出し元のツールの時間切れは、それより長くする。
+   呼び出し元のツールの時間切れは、それより長くする。Researcher のコマンドと
+   VM の寿命は、呼び出し元の残り時間から 15 秒を引いた範囲に収める。
+   残り時間が足りなければ起動しない。
+7. **VM ジョブ枠を共有する。** Planner、Executor、Reviewer からの呼び出しでは、
+   Researcher を呼び出し元の VM ジョブ枠の下で起動する。この間は 1 枠で
+   呼び出し元と Researcher の 2 台が同時に動く。Concierge からの呼び出しは
+   Researcher 用に共有枠を取得する。
 
 ## 守ること
 

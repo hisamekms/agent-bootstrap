@@ -41,6 +41,7 @@ import {
   verificationShellScript,
 } from "../src/verification-output.ts";
 import { ProfileCatalog } from "../src/sandbox-profiles.ts";
+import { RESEARCH_MCP_CONFIG_FILE } from "../src/research-tool.ts";
 import { parseConfig } from "../src/config/layers.ts";
 import {
   lockEntry,
@@ -472,7 +473,9 @@ test("Researcher copies its question and managed settings without host mounts", 
   const f = await fixture(t);
   const managed = join(dirname(f.config.home), "managed.json");
   await writeFile(managed, "{}", { mode: 0o600 });
+  const start = performance.now();
   const handle = await f.runtime.create({
+    researcherDeadline: start + 20_000,
     researcher: true,
     claude: true,
     readOnlyFiles: [{ path: "question.json", bytes: bytes("{}") }],
@@ -484,6 +487,10 @@ test("Researcher copies its question and managed settings without host mounts", 
   try {
     const create = (await f.events()).find(({ args }) => args[0] === "create");
     assert.ok(create?.workspace);
+    const duration = create.args[create.args.indexOf("--max-duration") + 1];
+    assert.match(duration ?? "", /^\d+s$/);
+    assert.ok(parseInt(duration!, 10) < 20);
+    assert.equal(f.runtime.lifetimeDeadline(handle), start + 20_000);
     assert.ok(!create.args.includes("--mount-dir"));
     assert.ok(!create.args.includes("--mount-file"));
     const staging = dirname(create.workspace);
@@ -1335,6 +1342,43 @@ test("Anthropic-style provider egress uses x-api-key, a custom port and an upstr
       }),
       (error: SandboxRuntimeError) => error.code === "invalid-input",
     );
+});
+
+test("research MCP configuration travels in private staging outside the task file budget", async (t) => {
+  const f = await fixture(t);
+  const runtime = new MicrosandboxRuntime({
+    ...f.config,
+    gatewayPassword: () => gatewayPassword,
+  });
+  const researchMcpConfig = "http://192.0.2.11:8080/mcp/private-fixture";
+  await assert.rejects(
+    createBound(runtime, { researchMcpConfig }),
+    /invalid-input/,
+  );
+  const handle = await createBound(runtime, {
+    egressGateway: gateway,
+    researchMcpConfig,
+    readOnlyFiles: Array.from(
+      { length: MICROSANDBOX_LIMITS.files },
+      (_, index) => ({
+        path: `evidence-${index}.txt`,
+        bytes: bytes("fixture"),
+      }),
+    ),
+  });
+  try {
+    const create = (await f.events()).find(({ args }) => args[0] === "create");
+    assert.ok(create?.workspace);
+    const review = join(dirname(create.workspace), "review");
+    assert.ok(create.args.includes(`${review}:/review:ro`));
+    assert.ok(!create.args.some((arg) => arg.includes(researchMcpConfig)));
+    const path = join(review, RESEARCH_MCP_CONFIG_FILE);
+    assert.equal(await readFile(path, "utf8"), researchMcpConfig);
+    assert.equal((await lstat(path)).mode & 0o777, 0o600);
+  } finally {
+    await runtime.destroy(handle);
+  }
+  await assertCleanup(f);
 });
 
 test("gateway mode binds exact argv and passes passwords only to create, with and without a provider", async (t) => {
