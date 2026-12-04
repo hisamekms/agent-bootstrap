@@ -60,9 +60,9 @@ a guest environment variable:
 - The variable name must pass `isSafeCredentialVariable`.
 - The name cannot be one that the adapter or its header substitution
   uses, such as `ANTHROPIC_API_KEY`.
-- `actors` may list Planner, Executor and Reviewer. Concierge needs the
-  orchestrator MCP channel, and Researcher needs web tools. Both are
-  future work. Verification and Coordinator never receive a secret.
+- `actors` may list Planner, Executor and Reviewer. See S11 for Concierge
+  and [ADR 0003](../local-orchestrator/adr-0003-researcher.md) for Researcher.
+  Verification and Coordinator never receive a secret.
 - An actor receives each variable from at most one grant.
 - Grants are named entries. The same variable name in two layers is an
   error, as for mounts (configuration ADR, C6).
@@ -317,6 +317,159 @@ accepted.
 8. **Network.** Sandboxed Bash cannot connect anywhere.
 9. **Concurrency.** Two runs at once each pass checks 1 to 8.
 
+### S11. Concierge を秘密ファイル方式で動かす
+
+- Status: proposed（承認後に実装する）
+- Date: 2026-12-04
+
+現在は `claude.auth: external` で私的な暗号化ボリュームを読み書きで
+マウントし、`env: CLAUDE_CONFIG_DIR` でログイン状態、会話履歴、設定を
+Claude Code に渡す。`claudeMountArgv` が付ける `LO_MOUNT_RESTRICTED` を
+`conciergeCommand` が見て `--tools ""` を指定するため、指示にある
+`/repo/current` も Read できない。
+
+**起動と寿命。** S1 の付与対象に Concierge を加える。運用者が私的な設定の
+`secretEnv.<VAR>.actors` に `Concierge` を加える。`claude.auth: external`
+のまま、実行時は `authMode: "secret-file"` として監査する。ホストは合格記録と
+ボリュームを確かめ、S3 の監査を書いてから、起動ごとに Keychain から認証情報を
+一度だけ渡す。ゲストの一時ファイルは Claude を起動する前に消す。
+数時間の対話中は Claude プロセスだけが値を環境に持つ。長期有効な認証情報を
+使い、VM 内での更新は行わない。入れ替え、再試行、通常の再起動、
+`--continue` はいずれも新しいプロセスの起動である。毎回同じ検査を通し、
+その時点の値を新しい経路で一度だけ渡す。`--continue` が引き継ぐのは会話で、
+以前のプロセスや配送経路は引き継がない。配送に失敗した起動は終了する。
+
+**ボリューム。** S6 と S8 の例外として、対象ごとに Concierge 専用の私的な
+暗号化ボリュームを一つ用意し、その中の履歴・設定ディレクトリだけを読み書きで許す。
+`mounts` では `env` を外し、ホストが検証したそのマウントだけを
+Claude の履歴・設定ディレクトリに割り当てる。ほかの宣言マウントとの併用は
+拒否する。ボリューム全体に排他的なリースを取り、検査から VM 終了後の検査まで
+保持する。運用者用シェルや他のマウントにも同時に貸さない。
+永続化するのは会話の履歴と設定、および CLI がそこに作る補助データに限る。
+既存の対話用の名前付きボリュームを `/state` に付ける経路は使わず、
+HOME、一時作業領域、配送先は起動ごとに作り直す。
+
+- 履歴・設定ディレクトリはゲストの Claude 実行ユーザーが所有する。
+  Bash は Claude の環境を継承せず、別のツール実行ユーザーとサンドボックスで
+  動かす。Bash とファイルツールには、履歴・設定ディレクトリの読み書きを許さない。
+  解決後のパスにも制限を適用する。
+- `settings.json`、hooks、MCP 設定、plugins、その他 Claude が起動時や実行中に
+  読み込む設定や実行するファイルへのツールからの書き込みを止める。
+  別名、リンク、親ディレクトリからの置き換えも含む。ホストの管理設定だけが
+  権限と MCP を決め、hooks、プラグインとリポジトリ設定の自動読み込みは無効にする。
+  残す設定は運用者が管理し、権限を変えたりコードを起動したりできる設定は採用しない。
+  S5 の git と起動ヘルパーの制約を適用する。
+- ログイン状態は置かない。ホストはリースを取った状態で、固定 CLI の既知の
+  認証ファイルと認証情報の形を検査し、見つかった場合や検査を完了できない場合は
+  配送前に起動を拒む。名前だけを変えたファイルも対象にする。
+  古いログイン状態は停止中に運用者が削除する。残す履歴と設定を判別できない
+  場合は空の専用ディレクトリから始める。起動処理による自動削除は行わない。
+
+**ツールと通信。** 上のマウントに限り、一律の `--tools ""` に代えて
+管理設定の許可リストを使う。Bash、Read、Grep、Glob で
+`/repo/current` を読める。スナップショット全体を読み取り専用に保ち、
+`current` の切り替えはホストが行う。Bash は隔離された一時領域に書ける。
+Write、Edit、NotebookEdit、WebFetch、WebSearch、Agent、Skill は無効のままとする。
+Bash の TCP、DNS と追加 egress は閉じる。Claude のモデル通信は固定の
+モデル API 宛てを監査付き gateway で許す。
+ホストが渡す MCP は orchestrator と、`secretEnv.<VAR>.research: true` の
+ときだけ orchestrator が公開する `research` とする。研究の検査、記録、上限は
+[ADR 0003](../local-orchestrator/adr-0003-researcher.md) に従う。
+
+**Bash から orchestrator を呼ぶ。** モデルと同じ操作だけを、同じセッションの
+Host API で認可、検査、監査できる経路を許す。人間用の操作や追加の転送先は渡さない。
+Bash 用の入口は接続先固定とし、同じ入力検証、権限、上限、秘密の検査を適用する。
+モデル用の入口は Bash から閉じる。両方の入口を同じホスト側セッションに結び付け、
+回数と同時実行の上限を共有し、Bash の接続でモデルの接続を追い出せないようにする。
+秘密配送口、別セッション、人間用ソケット、研究サービスの直接の入口へは接続させない。
+ホストは入口を識別して、セッションと実行の ID、ツール名、判断と理由、結果を
+記録する。Bash 用入口は同じ権限を別の経路から使うグレーな操作として記録し、
+Workplace のルール候補にする。入口はホストが識別し、リクエストの自己申告は使わない。
+同じ権限と監査を保証できない接続は閉じる。必要な監査が書けなければ作用の前に閉じる。
+
+**自己テスト。** `agent-bootstrap secrets test <VAR> --target <path>` は
+Concierge の付与があれば、Executor 用とは別に、同じ対話ランチャー、管理設定、
+マウント構成で使い捨てのボリュームを使う。S2 のホスト nonce と root 側の
+プロセス観測を使い、値を出力せずに成否を記録する。モデルの返答や拒否だけでは
+合格としない。
+
+- **A. 分離。** root 側から、Claude だけが値を持ち Bash は別 UID で動くことを確認する。
+  Bash の環境、procfs、隔離確認用ファイル、ptrace、プロセスのメモリ、コアダンプから値を取れない。
+  外向き TCP と DNS、配送後の秘密用 vsock、未承認の vsock、研究サービスへの直接接続は拒否する。
+  orchestrator は上記の入口と監査でだけ通る。
+  S10 のリンク、ファイルツール、起動ヘルパーの検査も行う。
+- **B. 永続状態。** Bash で履歴・設定を読み書きできず、設定、hook、MCP、plugin や起動時に読み込むファイルを仕込めない。
+  終了後、ホストがボリュームの全体を検査する。
+  会話記録、シェルのスナップショット、todos、キャッシュを含め、名前と内容に一致がない。
+- **C. 再開。** 最初のセッションでツールから履歴への無害なマーカーの混入と起動用ファイルへの仕込みを試す。
+  一時領域にもマーカーを置く。
+  次は同じボリュームで `--continue` し、会話を再開でき、仕込みが実行されず、一時領域が引き継がれないことを確かめる。
+  改めて A を行い、認証情報への新しい経路がないことと B の検査結果を確かめる。
+- **D. リポジトリ。** Bash とファイルツールで `/repo/current` の既知の内容を読める。
+  配下のファイルや `current` の参照先を VM から変更できない。
+- **E. MCP。** MCP クライアントから orchestrator のローカルスタブへ nonce 付きの要求が一回届く。
+  research が有効な構成では research のスタブにも一回届く。
+  受信した要求の引数、本文、ヘッダーを検査して一致がない。
+  research が無効な構成では公開せず、名前を直接指定した呼び出しも拒否し、スタブへの到達はゼロである。
+  Bash 用入口は別の試行で監査を照合し、権限外の操作が通らないことを確かめる。
+- **F. 出力。** 端末の出力、監査、テレメトリーを検査して一致がない。
+  直接の端末と Workplace の両方の経路を通す。
+
+B、E、F は S7 の完全一致とすべての 16 バイト窓に加え、研究で使う
+検査と同じ対応済みの符号化形式（Base64、Base64url、パーセント符号化）と
+トークンのパターンを検査する。セッションをまたぐ検査では各起動で渡した値を
+対象にする。本番でもホストの端末転送、MCP、監査、テレメトリーは送出・記録前に
+検査し、PTY の読み取り境界をまたぐ一致も扱う。ボリュームは起動前と終了後に
+検査する。一致や検査不能があれば送出や再開を止め、値や一致した内容を含めず
+行き先と理由を監査に残す。検査中はリンクをたどらず、検査できない項目を
+読み飛ばさない。異常終了やホストの停止で終了後の検査を確認できなかった
+ボリュームも隔離する。再利用には VM の停止とボリューム全体の検査を確認する。
+停止前に渡した値で検査できない場合は、運用者が空の専用ボリュームで再開する。
+
+合格は、変数名、固定 CLI 版、`actor = Concierge` と封じ込めの指紋に結び付ける。
+指紋にはイメージとパッケージ、マウントの構成（名前、対象ディレクトリ、ゲスト側の
+パス、モード）、ツールの許可リスト、research の有無、リレーの方針、
+ランチャーと管理設定を含める。内容が変われば再テストする。
+Concierge の合格は Concierge の起動だけに使い、既存の合格は Concierge に流用しない。
+複数の actor を同じ変数に付与しても記録を上書きしない。
+
+**止める、許す、記録する。** [信頼の境界](../trust-model.md)に従う。
+
+| 対象                                                             | 分類   | 根拠                                                           |
+| ---------------------------------------------------------------- | ------ | -------------------------------------------------------------- |
+| 読み取り専用のスナップショットと一時領域での Bash                | 許す   | 対象を調べられ、権限は増えない                                 |
+| Claude が履歴を保存し、次の起動で会話を再開する                  | グレー | 前の会話は信頼しない入力として扱い、再開と検査の成否を記録する |
+| 同じ権限で Bash から orchestrator を呼ぶ                         | グレー | 通った入口と判断を記録する                                     |
+| 許可した research に question を渡す                             | グレー | ホストの検査と監査を通り、外に出る範囲は question に限る       |
+| 認証情報の漏えい、ボリュームへのログイン状態の持ち込み           | 止める | 秘密が実行の境界を越える                                       |
+| 設定や起動用ファイルの仕込み、人間の承認操作、権限を広げるリレー | 止める | 自分の権限を広げる                                             |
+| 未承認の通信、必要な監査を保存できない操作                       | 止める | VM の境界と監査を守る                                          |
+
+値が長くプロセスに残る分、CLI や隔離に欠陥があると露出する時間も長い。
+履歴に残った指示が再開後の判断に影響しうる。履歴を後から検査しても、すでに
+行われた書き込みやモデル通信は取り消せない。分割、未知の符号化、派生した値は
+検査を抜けうる。失効できる認証情報を使い、漏えいが疑われたら停止して失効させる。
+
+**実装と切り替え。** PR は次の順とする。
+
+1. 設定とボリューム。Concierge の付与、専用マウントの制約、排他リース、
+   起動前後の検査を実装する。
+2. 対話起動とツール。S3 の配送は専用経路に保ち、対話 PTY と分ける。
+   ユーザーの分離、管理設定、読み取り専用のスナップショット、
+   MCP の入口と監査、出力検査を実装する。
+3. 認定と運用。A〜F と actor 別の合格記録を加え、合格を起動の条件にする。
+   固定 CLI での検証と独立したセキュリティレビューを経て有効にする。
+
+運用者は Concierge を停止し、旧ボリュームのログイン状態を削除する。
+残す履歴と設定を確認する。旧ボリュームが Concierge 専用なら再利用できる。
+共有していた場合は空の専用ボリュームを作り、確認した履歴と設定だけを移す。
+専用マウントから `env: CLAUDE_CONFIG_DIR` を外す。
+Keychain の長期有効な認証情報を参照する付与の `actors` に `Concierge` を足し、
+必要なら `research` を有効にする。
+`agent-bootstrap secrets test <VAR> --target <path>` を実行し、
+Concierge の合格を確認して起動する。
+履歴を残した場合は同じ対象で `--continue` を使える。
+
 ## Consequences
 
 - Executors keep Bash with a credential in the VM. The credential sits
@@ -346,7 +499,6 @@ accepted.
 - File-descriptor delivery. If a tool can read its credential from an
   inherited descriptor, the value would not sit in the tool's initial
   environment. A later decision can let the operator choose that.
-- Concierge and Researcher grants.
 
 ## Evidence
 

@@ -199,6 +199,9 @@ target and `MSB_HOME` from the same agent-bootstrap checkout.
 agent-bootstrap concierge --continue
 ```
 
+The planned secret-file mode and migration for the Concierge session volume
+are described in [Secret files ADR, S11](../secrets/adr-0001-secret-files.md#s11-concierge-を秘密ファイル方式で動かす).
+
 The default Claude Code permission mode is `auto`. If Claude Code reports
 that it cannot start in that mode, rerun with `--mode default`. The launcher
 also accepts `--mode acceptEdits` and `--mode plan`.
