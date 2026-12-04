@@ -445,6 +445,10 @@ type OutputLanguageConfig = {
   language: OutputLanguage;
   source: "user" | "approved" | "local";
 };
+export type OutputLanguageChoice = {
+  language: OutputLanguage;
+  source: OutputLanguageConfig["source"] | "workplace";
+};
 
 export interface ProjectInstructions {
   readonly version: number;
@@ -2824,6 +2828,13 @@ export class OrchestratorStore {
 
   outputLanguage(): OutputLanguage | undefined {
     return this.outputLanguageSettings().effective ?? undefined;
+  }
+
+  /** The effective language and where it came from, for execution audit. */
+  outputLanguageChoice(): OutputLanguageChoice | undefined {
+    const { workplace, config } = this.outputLanguageSettings();
+    if (workplace) return { language: workplace, source: "workplace" };
+    return config ?? undefined;
   }
 
   setScopeGrowth(
@@ -9503,11 +9514,16 @@ ${result.tail}`,
     executionId: string,
     invocationId: string,
     instructionLayers: InstructionLayersRecord,
+    outputLanguage?: OutputLanguageChoice,
   ): void {
     const id = identifier(executionId);
     const invocation = identifier(invocationId);
     if (!validInstructionLayersRecord(instructionLayers))
       throw new ContractError();
+    if (outputLanguage !== undefined) {
+      oneOf(outputLanguage.language, OUTPUT_LANGUAGES);
+      oneOf(outputLanguage.source, ["workplace", "user", "approved", "local"]);
+    }
     this.#write((at) => {
       const row = required(this.#execution(id));
       if (
@@ -9526,7 +9542,16 @@ ${result.tail}`,
         "execution.instruction-layers",
         "execution",
         id,
-        { invocationId: invocation, instructionLayers },
+        {
+          invocationId: invocation,
+          instructionLayers,
+          ...(outputLanguage && {
+            outputLanguage: {
+              language: outputLanguage.language,
+              source: outputLanguage.source,
+            },
+          }),
+        },
         { ...parseOrigin(JSON.parse(row.requestedByJson)), executionId: id },
       );
     });

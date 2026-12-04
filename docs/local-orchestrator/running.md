@@ -1779,10 +1779,15 @@ audits these edits and keeps the project instruction versions append-only.
 Set `"language": { "output": "ja" }` for Japanese or use `"en"` for
 English. File settings take precedence in this order, from highest to lowest:
 private `local.json`, approved `.agent-bootstrap/project.json`, and user
-`config.json`. In Workplace, open **任せ方 → AI が書く文の言語** to set a
-project override that takes precedence over every file setting. The host
-records each change as a `project.output-language-set` event. Choose **設定ファイルどおり** to clear the override and use
-the file setting. File changes take effect after restarting Workplace.
+`config.json`. A layer without `output` keeps the value from a lower layer.
+File changes take effect after restarting Workplace.
+
+In Workplace, open **任せ方 → AI が書く文の言語** to set a project override
+that takes precedence over every file setting and applies to the next run.
+Choose **設定ファイルどおり** to clear the override and use the file setting.
+The host records each change as a `project.output-language-set` event, and
+records the language and its source with each Planner run's instruction
+layers.
 
 This setting applies to the Planner's human-readable Goal and Task text,
 including titles, descriptions, acceptance criteria and plans. JSON keys,

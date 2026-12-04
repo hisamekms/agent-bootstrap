@@ -4,7 +4,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, test } from "node:test";
 import {
   mkdtempSync,
+  readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -13,7 +15,8 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { exportOrchestrator } from "../src/local-orchestrator/export.ts";
 import {
   ContractError,
   canonicalJson,
@@ -5419,6 +5422,22 @@ test("Workplace output language is audited and clearing restores the file settin
   );
   store.configureOutputLanguage(undefined);
   assert.equal(store.outputLanguage(), undefined);
+  const analysis = join(realpathSync(dirname(filename)), "analysis");
+  exportOrchestrator(filename, analysis);
+  const eventsDir = join(analysis, "orchestrator", "events");
+  const exported = readdirSync(eventsDir)
+    .filter((name) => name.endsWith(".jsonl"))
+    .flatMap((name) =>
+      readFileSync(join(eventsDir, name), "utf8").trimEnd().split("\n"),
+    )
+    .map((line) => JSON.parse(line))
+    .filter(({ kind }) => kind === "project.output-language-set")
+    .map(({ before, language, origin }) => ({ before, language, origin }));
+  assert.deepEqual(exported, [
+    { before: null, language: "ja", origin: "operator-ui" },
+    { before: "ja", language: "ja", origin: "operator-ui" },
+    { before: "ja", language: null, origin: "cli" },
+  ]);
 });
 
 test("a host check blocks Project instruction writes", () => {

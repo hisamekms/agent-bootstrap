@@ -170,6 +170,7 @@ for (const mode of [
   "replanning",
 ] as const) {
   test(`Planner ${mode} uses the effective output language for both attempts`, async () => {
+    let unsetPrompt: string | undefined;
     for (const setting of ["unset", "file", "workplace"] as const) {
       using state = orchestratorFixture("local-runner-");
       const { store } = state;
@@ -203,17 +204,34 @@ for (const mode of [
       await work.drain();
       assert.equal(store.getExecution(id)?.status, "succeeded");
       assert.equal(prompts.length, setting === "workplace" ? 2 : 1);
+      const recorded = store
+        .listEvents({ subjectId: id, limit: 100 })
+        .filter(({ kind }) => kind === "execution.instruction-layers")
+        .reverse()
+        .map(
+          ({ data }) => (data as { outputLanguage?: unknown }).outputLanguage,
+        );
       if (setting === "unset") {
         assert.doesNotMatch(
           prompts[0]!,
           /Write all text meant for human readers/,
         );
+        assert.deepEqual(recorded, [undefined]);
+        unsetPrompt = prompts[0];
         continue;
       }
       const language = setting === "file" ? "English (en)" : "Japanese (ja)";
       const instruction = ` Write all text meant for human readers (titles, descriptions, acceptance criteria, plans and reasons) in ${language}. Keep JSON keys, enum values, identifiers, file paths, commands and code unchanged.`;
       for (const prompt of prompts)
-        assert.ok(prompt.endsWith(instruction), prompt);
+        assert.equal(prompt, unsetPrompt + instruction);
+      const choice =
+        setting === "file"
+          ? { language: "en", source: "local" }
+          : { language: "ja", source: "workplace" };
+      assert.deepEqual(
+        recorded,
+        prompts.map(() => choice),
+      );
     }
   });
 }
