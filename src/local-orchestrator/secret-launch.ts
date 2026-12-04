@@ -7,6 +7,8 @@ import {
 } from "../secret-file.ts";
 import type { SecretFileDelivery } from "../secret-file.ts";
 import {
+  conciergeSecretTestMissing,
+  conciergeSecretTestNext,
   hasSecretTestPass,
   secretCommitMessageRequired,
   secretTestCommand,
@@ -18,6 +20,21 @@ export function secretVariable(config: SecretConfig, actor: SecretActor) {
   return Object.entries(config.secretEnv ?? {}).find(([, grant]) =>
     grant.actors.includes(actor),
   )?.[0];
+}
+
+export function requireConciergeLaunchEnabled(config: SecretConfig) {
+  const variable = secretVariable(config, "Concierge");
+  if (variable) throw new ConciergeSecretTestUnavailable(variable);
+}
+
+export class ConciergeSecretTestUnavailable extends ConfigError {
+  constructor(variable: string) {
+    super(
+      `secretEnv.${variable}`,
+      conciergeSecretTestMissing,
+      conciergeSecretTestNext,
+    );
+  }
 }
 
 export class SecretTestRequiredError extends ConfigError {

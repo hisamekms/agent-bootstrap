@@ -137,6 +137,7 @@ const failureLabels = new Map([
   ["verification-infrastructure", "検証環境の失敗"],
   ["verification-selection-changed", "検証手順の選択が変更されました"],
   ["volume-detached", "ボリュームの切断"],
+  ["volume-quarantined", "ボリュームの隔離"],
 ]);
 
 export function failureLabel(code: string | null) {

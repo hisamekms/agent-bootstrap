@@ -37,7 +37,8 @@ const { Database } = require("bun:sqlite") as {
 };
 
 export class VolumeError extends Error {
-  readonly code: "config-invalid" | "volume-detached" | "mount-busy";
+  readonly code:
+    "config-invalid" | "volume-detached" | "mount-busy" | "volume-quarantined";
   readonly next: string;
   readonly subject: string;
   readonly reason: string;
@@ -118,7 +119,32 @@ export function privateDirectory(
 
 const sha256 = (data: string | Buffer) =>
   createHash("sha256").update(data).digest("hex");
-type VolumeState = { mounted: boolean; stale: boolean; active: number };
+export type ConciergeScanFailure =
+  | "login-state"
+  | "credential-pattern"
+  | "delivered-secret"
+  | "unsafe-entry"
+  | "unreadable-entry"
+  | "size-budget"
+  | "screen-incomplete"
+  | "attachment-unverified"
+  | "post-scan-unconfirmed";
+export const conciergeQuarantineNext =
+  "Confirm the Concierge VM has stopped. Preserve the quarantined image for inspection and configure a new empty dedicated volume to resume.";
+type ConciergeScanEvent =
+  | { phase: "pre" | "post"; event: "start" }
+  | {
+      phase: "pre" | "post";
+      event: "result";
+      reason: ConciergeScanFailure | "clean";
+    }
+  | { phase: "post"; event: "quarantine"; reason: "post-scan-unconfirmed" };
+type VolumeState = {
+  mounted: boolean;
+  stale: boolean;
+  active: number;
+  quarantine?: ConciergeScanFailure;
+};
 type DiskEntity = { "mount-point"?: string; "dev-entry"?: string };
 type DiskImage = {
   "image-path"?: string;
@@ -304,10 +330,14 @@ export class Volume {
     const db = new Database(lock, { strict: true });
     try {
       db.run(`PRAGMA busy_timeout = ${busyTimeout}`);
+      db.run("PRAGMA synchronous = FULL");
       return db
         .transaction(() => {
           db.run(
             "CREATE TABLE IF NOT EXISTS lease (id TEXT PRIMARY KEY, pid INTEGER NOT NULL, dir TEXT, mode TEXT, holder TEXT)",
+          );
+          db.run(
+            "CREATE TABLE IF NOT EXISTS concierge_quarantine (slot INTEGER PRIMARY KEY CHECK (slot = 1), reason TEXT NOT NULL)",
           );
           return effect(db);
         })
@@ -378,10 +408,16 @@ export class Volume {
       const mounted = this.#mounted() !== undefined;
       const { dead, active, quarantined } = this.#leases(db);
       const expectedMounted = active > 0;
+      const quarantine = this.#conciergeQuarantine(db);
       return {
         mounted,
         active,
         stale: quarantined || dead.length > 0 || mounted !== expectedMounted,
+        ...(quarantine &&
+          (quarantine !== "post-scan-unconfirmed" ||
+            !active ||
+            quarantined ||
+            dead.length > 0) && { quarantine }),
       };
     });
   }
@@ -536,6 +572,9 @@ export class Volume {
 
   attach() {
     this.#locked((db) => {
+      if (db.query("SELECT id FROM lease WHERE dir IS NULL AND pid <> 0").get())
+        throw new MountBusy(this.#subject, "Concierge");
+      this.#requireUnquarantined(db);
       const { dead, active, quarantined, pending } = this.#leases(db);
       const mounted = this.#mounted() !== undefined;
       const expectedMounted = active > 0;
@@ -574,8 +613,132 @@ export class Volume {
     });
   }
 
-  async acquire(
+  acquire(
     dir: string,
+    mode: LeaseMode,
+    holder: LeaseHolder,
+    ensureAudit: () => void,
+    deadline = performance.now() + 30_000,
+    ensureOwnership?: () => void,
+  ) {
+    return this.#acquire(
+      dir,
+      mode,
+      holder,
+      ensureAudit,
+      deadline,
+      ensureOwnership,
+    );
+  }
+
+  async acquireConcierge(
+    ensureAudit: () => void,
+    deadline?: number,
+    ensureOwnership?: () => void,
+  ) {
+    const lease = await this.#acquire(
+      null,
+      "rw",
+      "Concierge",
+      ensureAudit,
+      deadline,
+      ensureOwnership,
+    );
+    let identity: string | undefined;
+    return {
+      ...lease,
+      verifyRoot: () => {
+        const device = this.#mounted()?.["dev-entry"];
+        if (!device || !/^\/dev\/disk[0-9]+(?:s[0-9]+)*$/.test(device))
+          throw this.#detached("The mounted device could not be verified.");
+        checkMountDirectory(this.mount, `${this.#subject} root`);
+        const root = lstatSync(this.mount);
+        const image = lstatSync(this.#config.image);
+        if (!image.isFile() || root.dev !== this.#mountIo.deviceNumber(device))
+          throw this.#detached(
+            "The root is not on the expected mounted device.",
+          );
+        const current = JSON.stringify([
+          device,
+          root.dev,
+          root.ino,
+          image.dev,
+          image.ino,
+        ]);
+        identity ??= current;
+        if (identity !== current)
+          throw this.#detached(
+            "The mounted volume identity changed during the lease.",
+          );
+      },
+    };
+  }
+
+  #conciergeQuarantine(db: Connection) {
+    return db
+      .query<{ reason: ConciergeScanFailure }>(
+        "SELECT reason FROM concierge_quarantine WHERE slot = 1",
+      )
+      .get()?.reason;
+  }
+
+  #requireUnquarantined(db: Connection) {
+    const reason = this.#conciergeQuarantine(db);
+    if (reason)
+      throw this.#error(
+        "volume-quarantined",
+        `The Concierge volume is quarantined (${reason}).`,
+        conciergeQuarantineNext,
+      );
+  }
+
+  #recordConciergeScan(db: Connection, id: string, scan: ConciergeScanEvent) {
+    if (
+      !db
+        .query("SELECT id FROM lease WHERE id = ? AND dir IS NULL AND pid = ?")
+        .get(id, process.pid)
+    )
+      throw new Error("The exclusive Concierge volume lease is unavailable.");
+    db.run(
+      "CREATE TABLE IF NOT EXISTS concierge_scan_audit (sequence INTEGER PRIMARY KEY, recorded_at TEXT NOT NULL, lease_id TEXT NOT NULL, destination TEXT NOT NULL, phase TEXT NOT NULL, event TEXT NOT NULL, reason TEXT)",
+    );
+    const append = (event: string, reason: string | null) => {
+      db.run(
+        "INSERT INTO concierge_scan_audit (recorded_at, lease_id, destination, phase, event, reason) VALUES (?, ?, ?, ?, ?, ?)",
+        [
+          new Date().toISOString(),
+          id,
+          this.#volumeName ?? sha256(this.#config.image).slice(0, 24),
+          scan.phase,
+          event,
+          reason,
+        ],
+      );
+    };
+    append(scan.event, "reason" in scan ? scan.reason : null);
+    if (scan.event === "start") return;
+    if (
+      scan.event === "result" &&
+      scan.reason === "clean" &&
+      scan.phase === "post"
+    ) {
+      db.run("DELETE FROM concierge_quarantine");
+      return;
+    }
+    if (scan.phase === "pre" && scan.reason !== "clean") return;
+    // Keep the scan result and reuse decision in the same durable transaction.
+    const reason =
+      scan.reason === "clean" ? "post-scan-unconfirmed" : scan.reason;
+    db.run(
+      "INSERT OR REPLACE INTO concierge_quarantine (slot, reason) VALUES (1, ?)",
+      [reason],
+    );
+    if (scan.phase === "post" && scan.event === "result")
+      append("quarantine", reason);
+  }
+
+  async #acquire(
+    dir: string | null,
     mode: LeaseMode,
     holder: LeaseHolder,
     ensureAudit: () => void,
@@ -596,16 +759,19 @@ export class Volume {
         const conflict = this.#locked(
           (db) => {
             const { dead, active, quarantined } = this.#leases(db);
-            if (dead.length || quarantined)
+            if (dead.length || quarantined) {
+              this.#requireUnquarantined(db);
               throw this.#detached(
                 "The volume has a stale attachment or lease.",
               );
+            }
             const conflict = db
               .query<{ holder: LeaseHolder }>(
-                "SELECT holder FROM lease WHERE dir = ? AND (mode = 'rw' OR ? = 'rw' OR id LIKE 'pending-%') LIMIT 1",
+                "SELECT holder FROM lease WHERE ? IS NULL OR (dir IS NULL AND pid <> 0) OR (dir = ? AND (mode = 'rw' OR ? = 'rw' OR id LIKE 'pending-%')) LIMIT 1",
               )
-              .get(dir, mode);
+              .get(dir, dir, mode);
             if (conflict) return conflict;
+            this.#requireUnquarantined(db);
             if (waited && performance.now() >= deadline) timeout();
             const mounted = this.#mounted() !== undefined;
             const expectedMounted = active > 0;
@@ -685,6 +851,8 @@ export class Volume {
             pendingId,
           ]);
         }),
+      recordConciergeScan: (scan: ConciergeScanEvent) =>
+        this.#locked((db) => this.#recordConciergeScan(db, id, scan)),
     };
   }
 

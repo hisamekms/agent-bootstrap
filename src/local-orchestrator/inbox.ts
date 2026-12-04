@@ -1,7 +1,12 @@
 import { createHash } from "node:crypto";
 import { publishFailure } from "../publish/journal.ts";
 import { escapeTerminalControls } from "./analysis.ts";
-import { secretTestCommand, shellWord } from "./secret-test-record.ts";
+import {
+  conciergeSecretTestMissing,
+  conciergeSecretTestNext,
+  secretTestCommand,
+  shellWord,
+} from "./secret-test-record.ts";
 import { researcherUnavailable } from "./operator-attention.ts";
 import type { OrchestratorStore } from "./store.ts";
 
@@ -49,6 +54,7 @@ export interface SecretTestFact {
   variable: string;
   version: string;
   passed: boolean;
+  actor?: "Concierge";
 }
 
 export interface InboxItem {
@@ -269,18 +275,30 @@ export function projectInbox(
     };
   });
   const checks: InboxItem[] = [];
-  for (const { variable, version, passed } of secretTests?.() ?? []) {
+  for (const { variable, version, passed, actor } of secretTests?.() ?? []) {
     if (passed && !includeResolved) continue;
     const key = createHash("sha256")
-      .update(JSON.stringify([variable, version]))
+      .update(
+        JSON.stringify(
+          actor ? [variable, version, actor] : [variable, version],
+        ),
+      )
       .digest("hex");
     checks.push({
       id: `secret-test-required:${key}`,
       kind: "secret-test-required",
       weight: "action",
       subject: {},
-      title: passed ? "Secret self-test passed" : "Secret self-test required",
-      next: passed ? `${command} inbox` : secretTestCommand(variable, target),
+      title: actor
+        ? conciergeSecretTestMissing
+        : passed
+          ? "Secret self-test passed"
+          : "Secret self-test required",
+      next: actor
+        ? conciergeSecretTestNext
+        : passed
+          ? `${command} inbox`
+          : secretTestCommand(variable, target),
       at: null,
       state: passed ? "resolved" : "open",
     });

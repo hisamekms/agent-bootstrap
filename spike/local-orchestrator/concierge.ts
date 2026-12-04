@@ -96,7 +96,9 @@ import { createTelemetry } from "../../src/telemetry.ts";
 import { VolumeError } from "../../src/volumes/volume.ts";
 import { unsafeInputSymlinkNext } from "../../src/workspace-tree.ts";
 import {
+  ConciergeSecretTestUnavailable,
   requireActorSecretTest,
+  requireConciergeLaunchEnabled,
   secretTestWarnings,
   secretVariable,
   withActorSecret,
@@ -161,6 +163,8 @@ export function conciergeFailure(stage: string, error: unknown): string {
   const message = `Concierge failed to ${stage}`;
   const withCause = (code: string, next: string) =>
     `${message} (${code})\nnext: ${escapeTerminalControls(next)}`;
+  if (error instanceof ConciergeSecretTestUnavailable)
+    return `${message} (secret-test-required)\n${escapeTerminalControls(error.message)}\nnext: ${escapeTerminalControls(error.next)}`;
   if (error instanceof ConfigError)
     return withCause(
       error instanceof ActorConfigError
@@ -319,6 +323,7 @@ async function launchConcierge(
   const { bootstrapRoot, directory, repoRoot, configDirectory } = target;
   setStage("load configuration");
   const layers = loadConfig(process.env, configDirectory);
+  if (!flags.volumeShell) requireConciergeLaunchEnabled(layers.config);
   setStage("resolve runtime home");
   const home = await requireMsbHome(process.env, layers.user);
   workplace?.signal.throwIfAborted();

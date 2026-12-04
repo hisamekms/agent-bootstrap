@@ -923,7 +923,6 @@ test("secret sources and grants accept only operator layers, safe names and supp
   for (const actors of [
     [],
     ["Planner", "Planner"],
-    ["Concierge"],
     ["Verification"],
     ["Coordinator"],
     ["Worker"],

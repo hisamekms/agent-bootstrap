@@ -68,6 +68,8 @@ import {
   screenResearchText,
 } from "./credential-scan.ts";
 import {
+  conciergeSecretTestMissing,
+  conciergeSecretTestNext,
   recordSecretTestPass,
   secretCommitMessageRequired,
 } from "./secret-test-record.ts";
@@ -771,6 +773,12 @@ export async function runSecretTest(
     layers,
   );
   const grant = effective.config.secretEnv?.[variable];
+  if (grant?.actors.length === 1 && grant.actors[0] === "Concierge")
+    invalid(
+      `secretEnv.${variable}`,
+      conciergeSecretTestMissing,
+      conciergeSecretTestNext,
+    );
   const service = grant?.secret;
   const commitMessageRequired = secretCommitMessageRequired(
     effective.config,

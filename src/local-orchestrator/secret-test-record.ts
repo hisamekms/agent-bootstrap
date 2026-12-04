@@ -89,6 +89,11 @@ const recordPath = (
 
 const next = "Run agent-bootstrap secrets test for the granted variable.";
 
+export const conciergeSecretTestMissing =
+  "The Concierge secret-file self-test is not available yet.";
+export const conciergeSecretTestNext =
+  "Wait for Concierge secret-file support, or remove the Concierge grant and restore the previous authentication configuration.";
+
 export function shellWord(target: string): string {
   let quoted = target;
   if (escapeTerminalControls(target) !== target) {
@@ -114,21 +119,31 @@ export function secretTestFacts(
   stateDirectory: string,
   baseImage: string,
 ): SecretTestFact[] {
-  return Object.keys(config.secretEnv ?? {}).map((variable) => {
+  return Object.entries(config.secretEnv ?? {}).flatMap(([variable, grant]) => {
     const required = secretCommitMessageRequired(config, variable);
     const research = config.secretEnv?.[variable]?.research === true;
-    return {
-      variable,
-      version: `${CLAUDE_CODE.version}:${containment(baseImage, required, research)}`,
-      passed: hasSecretTestPass(
-        stateDirectory,
+    const facts: SecretTestFact[] = [];
+    if (grant.actors.some((actor) => actor !== "Concierge"))
+      facts.push({
         variable,
-        undefined,
-        baseImage,
-        required,
-        research,
-      ),
-    };
+        version: `${CLAUDE_CODE.version}:${containment(baseImage, required, research)}`,
+        passed: hasSecretTestPass(
+          stateDirectory,
+          variable,
+          undefined,
+          baseImage,
+          required,
+          research,
+        ),
+      });
+    if (grant.actors.includes("Concierge"))
+      facts.push({
+        variable,
+        version: CLAUDE_CODE.version,
+        actor: "Concierge",
+        passed: false,
+      });
+    return facts;
   });
 }
 

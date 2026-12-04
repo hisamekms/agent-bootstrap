@@ -123,6 +123,46 @@ async function fixture<T>(
   }
 }
 
+test("Concierge secret grants refuse launch before touching the host", async () => {
+  await fixture(async (repoRoot, store, target) => {
+    const unavailable = async () => assert.fail("The host was touched");
+    const deps: ConciergeDeps = {
+      store,
+      config: {
+        version: 1,
+        secretEnv: {
+          FIXTURE_TOKEN: { secret: "fixture", actors: ["Concierge"] },
+        },
+      },
+      baseImage: ALPINE_3_23.reference,
+      auth: { mode: "external" },
+      install,
+      snapshot: unavailable,
+      host: {
+        runPlanner: unavailable,
+        runReviewer: unavailable,
+        runConcierge: unavailable,
+        prepareConciergeVolume: unavailable,
+      },
+    };
+    for (const resume of [false, true])
+      await assert.rejects(
+        startConcierge(deps, { repoRoot, target, model, continue: resume }),
+        (error: Error) => {
+          assert.match(
+            error.message,
+            /Concierge secret-file self-test is not available yet/,
+          );
+          assert.match(
+            conciergeFailure("start", error),
+            /Concierge secret-file self-test is not available yet/,
+          );
+          return true;
+        },
+      );
+  });
+});
+
 for (const [signal, exitCode] of [
   ["SIGINT", 130],
   ["SIGTERM", 143],

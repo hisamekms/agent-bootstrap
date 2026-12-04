@@ -199,8 +199,35 @@ target and `MSB_HOME` from the same agent-bootstrap checkout.
 agent-bootstrap concierge --continue
 ```
 
-The planned secret-file mode and migration for the Concierge session volume
-are described in [Secret files ADR, S11](../secrets/adr-0001-secret-files.md#s11-concierge-を秘密ファイル方式で動かす).
+Concierge secret-file configuration is accepted. Starting with a Concierge
+secret grant is blocked until the Concierge-specific self-test is available.
+`agent-bootstrap doctor --target <path>` reports that self-test as missing.
+
+To prepare for the migration, stop the Concierge. Remove old Claude login
+state from the encrypted volume and review the history and settings you want
+to keep. If the old volume was shared or you cannot identify what is safe
+to retain, start with a new empty dedicated volume. Move only reviewed
+history and settings if you choose to retain them. The host does not remove
+files automatically.
+
+Define the encrypted volume in user configuration. In the target's private
+`local.json`, declare one read-write mount whose only actor is `Concierge`.
+Reserve the volume for this target. Omit the mount's `env` field, including any previous
+`env: CLAUDE_CONFIG_DIR` assignment. The host assigns the history and
+settings directory. Remove any other mount declarations for this target.
+Keep `claude.auth` set to `external` and add `Concierge` to the actors of the
+credential's `secretEnv.<VAR>` grant in private configuration.
+
+Once Concierge secret-file launch is available, run
+`agent-bootstrap secrets test <VAR> --target <path>` and confirm the
+Concierge pass before starting. Use `--continue` for the same target if you
+kept the history. The host will scan the entire dedicated volume under an
+exclusive lease and refuse incomplete scans. The current scan budgets are
+64 KiB per file, 128 MiB total and 20,000 entries. The private volume lock
+database records scan starts, results and quarantine reasons. If a post-run scan
+quarantines the volume, confirm the VM is stopped, preserve the image for
+inspection and configure a new empty dedicated volume to resume.
+See [Secret files ADR, S11](../secrets/adr-0001-secret-files.md#s11-concierge-を秘密ファイル方式で動かす).
 
 The default Claude Code permission mode is `auto`. If Claude Code reports
 that it cannot start in that mode, rerun with `--mode default`. The launcher

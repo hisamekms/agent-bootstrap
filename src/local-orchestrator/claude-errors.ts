@@ -65,6 +65,8 @@ export function claudeNext(code: ClaudeFailureCode): string {
       return "Review the Claude configuration and run agent-bootstrap doctor.";
     case "volume-detached":
       return "Run agent-bootstrap doctor and check the volume status.";
+    case "volume-quarantined":
+      return "Confirm the VM has stopped and configure a new empty dedicated Concierge volume.";
     case "shell-disabled":
       return "Run shell commands through host verification.";
     case "credential-leak":

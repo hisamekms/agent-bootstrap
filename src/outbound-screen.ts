@@ -11,7 +11,7 @@ export type OutboundVerdict =
   | { kind: "secret"; rule: string }
   | { kind: "suspicious"; rule: string };
 
-const maxInputBytes = 64 * 1024;
+export const OUTBOUND_SCREEN_MAX_INPUT_BYTES = 64 * 1024;
 const maxDecodedBytes = 256 * 1024;
 const maxDecodeDepth = 4;
 const maxTextPasses = 4;
@@ -294,13 +294,17 @@ class DecodeBudgetError extends Error {
 }
 
 function* candidateViews(
-  raw: string,
+  raw: string | Buffer,
   checkBudget: () => void,
 ): Generator<View> {
   const seen = new Set<string>();
   let remaining = maxDecodedBytes;
   let level: View[] = [makeView(raw)];
-  seen.add("text:" + raw);
+  seen.add(
+    level[0]!.binary
+      ? "binary:" + level[0]!.bytes.toString("latin1")
+      : "text:" + level[0]!.text,
+  );
   yield level[0]!;
 
   function accept(view: View): boolean {
@@ -360,7 +364,7 @@ function digest(bytes: Buffer): string {
   return hash("sha256", bytes, "base64");
 }
 
-function indexKnownSecrets(secrets: readonly Uint8Array[]) {
+function indexKnownSecrets(secrets: readonly Uint8Array[], minimum: number) {
   const windows = new Map<number, Set<string>>();
   const foldedHexWindows = new Map<number, Set<string>>();
   const encodings = new Map<string, Map<number, Set<string>>>();
@@ -378,6 +382,11 @@ function indexKnownSecrets(secrets: readonly Uint8Array[]) {
 
   function addEncoding(index: typeof encodings, value: string) {
     const bytes = Buffer.from(value);
+    if (bytes.length < windowBytes) {
+      if (index === encodings) addWindow(windows, bytes);
+      else if (!value.startsWith("%")) addWindow(foldedHexWindows, bytes);
+      return;
+    }
     const prefix = bytes.subarray(0, windowBytes);
     fingerprints.add(crc32(prefix));
     const anchor = digest(prefix);
@@ -387,7 +396,7 @@ function indexKnownSecrets(secrets: readonly Uint8Array[]) {
   }
 
   for (const secret of secrets) {
-    if (secret.byteLength < minSecretBytes) continue;
+    if (secret.byteLength < minimum) continue;
     size += secret.byteLength;
     if (size > maxDecodedBytes)
       throw new Error("Outbound secret budget exceeded");
@@ -421,7 +430,8 @@ function indexKnownSecrets(secrets: readonly Uint8Array[]) {
     }
     if (foldedHexWindows.size) {
       const input = bytes.toString("latin1");
-      for (const [run] of input.matchAll(/[a-f0-9]{12,}/gi)) {
+      const runs = minimum < minSecretBytes ? /[a-f0-9]+/gi : /[a-f0-9]{12,}/gi;
+      for (const [run] of input.matchAll(runs)) {
         const folded = Buffer.from(run.toLowerCase());
         for (const [width, hashes] of foldedHexWindows) {
           for (let i = 0; i <= folded.length - width; i++) {
@@ -536,10 +546,12 @@ function suspiciousEntropy(text: string): boolean {
 export function createOutboundScreen({
   knownSecrets,
   scanner = builtInCredentialScanner,
+  includeShortSecrets = false,
 }: {
   knownSecrets: readonly Uint8Array[];
   scanner?: CredentialScanner;
-}): ((text: string) => Promise<OutboundVerdict>) & {
+  includeShortSecrets?: boolean;
+}): ((text: string | Buffer) => Promise<OutboundVerdict>) & {
   readonly skippedKnownSecrets: number;
 } {
   const screenError = (): OutboundVerdict => ({
@@ -547,17 +559,18 @@ export function createOutboundScreen({
     rule: "screen-error",
   });
   let skippedKnownSecrets = 0;
+  const minimum = includeShortSecrets ? 1 : minSecretBytes;
   let known: ReturnType<typeof indexKnownSecrets> | undefined;
   try {
     for (const secret of knownSecrets) {
-      if (secret.byteLength < minSecretBytes) skippedKnownSecrets++;
+      if (secret.byteLength < minimum) skippedKnownSecrets++;
     }
-    known = indexKnownSecrets(knownSecrets);
+    known = indexKnownSecrets(knownSecrets, minimum);
   } catch {
     // An unusable secret index must fail closed for all messages.
   }
 
-  async function screen(text: string): Promise<OutboundVerdict> {
+  async function screen(text: string | Buffer): Promise<OutboundVerdict> {
     const decodeDeadline = performance.now() + decodeTimeoutMs;
     const checkBudget = () => {
       if (performance.now() >= decodeDeadline)
@@ -567,8 +580,8 @@ export function createOutboundScreen({
     let suspiciousRule: string | undefined;
     try {
       if (
-        text.length > maxInputBytes ||
-        Buffer.byteLength(text) > maxInputBytes
+        text.length > OUTBOUND_SCREEN_MAX_INPUT_BYTES ||
+        Buffer.byteLength(text) > OUTBOUND_SCREEN_MAX_INPUT_BYTES
       ) {
         return { kind: "secret", rule: "too-large" };
       }
@@ -577,7 +590,7 @@ export function createOutboundScreen({
         checkBudget();
         if (
           known.matches(view.bytes, checkBudget) ||
-          (!view.binary && known.matchesEncoding(view.text, checkBudget))
+          known.matchesEncoding(view.text, checkBudget)
         )
           return { kind: "secret", rule: "known-secret" };
 

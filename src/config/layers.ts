@@ -114,7 +114,13 @@ export interface MountDeclaration {
 export interface SecretDefinition {
   readonly keychainService: string;
 }
-const secretActors = ["Planner", "Executor", "Reviewer", "Researcher"] as const;
+const secretActors = [
+  "Concierge",
+  "Planner",
+  "Executor",
+  "Reviewer",
+  "Researcher",
+] as const;
 export type SecretActor = (typeof secretActors)[number];
 export interface SecretEnvGrant {
   readonly secret: string;
@@ -1219,7 +1225,7 @@ export function parseConfig(
       )
         invalid(
           `${path}.actors`,
-          "Expected a nonempty list of distinct Planner, Executor, Reviewer or Researcher actors.",
+          "Expected a nonempty list of distinct Concierge, Planner, Executor, Reviewer or Researcher actors.",
           next,
         );
     }
@@ -1659,7 +1665,7 @@ function validateSecretGrants(
         );
       const role = actor === "Executor" ? "Worker" : actor;
       const profile = config.profiles?.[role] ?? "base";
-      if (profile !== "base") {
+      if (actor !== "Concierge" && profile !== "base") {
         const profilePath = `profiles.${role}`;
         invalid(
           profilePath,
@@ -1667,7 +1673,38 @@ function validateSecretGrants(
           layerFile(sources[profilePath] as Layer, env, directory),
         );
       }
-      if (mountedActors.has(actor))
+      // A user-layer grant may be read by machine-wide commands such as
+      // volume init. The local mount is available when a target is selected.
+      if (actor === "Concierge" && directory !== undefined) {
+        const mounts = Object.entries(config.mounts ?? {});
+        const [name, mount] = mounts[0] ?? [];
+        const local = layerFile("local", env, directory);
+        if (
+          mounts.length !== 1 ||
+          !name ||
+          !mount ||
+          mount.mode !== "rw" ||
+          mount.actors.length !== 1 ||
+          mount.actors[0] !== "Concierge"
+        )
+          invalid(
+            "mounts",
+            "A Concierge secret grant requires exactly one declared mount, dedicated to Concierge and writable.",
+            {
+              ...local,
+              next: "Declare a private encrypted volume and one read-write mount for Concierge in the target's local.json. Remove other mount declarations or remove the Concierge grant.",
+            },
+          );
+        if (mount.env !== undefined)
+          invalid(
+            `mounts.${name}.env`,
+            "The host assigns the Concierge history and settings directory.",
+            {
+              ...local,
+              next: "Remove env from the dedicated Concierge mount in local.json.",
+            },
+          );
+      } else if (actor !== "Concierge" && mountedActors.has(actor))
         invalid(
           actorPath,
           `${actor} has a mount and cannot receive a secret grant.`,
@@ -1744,11 +1781,23 @@ export function loadConfig(
     harnesses,
   );
   if (directory && Object.keys(merged.config.mounts ?? {}).length) {
+    const conciergeSecret = Object.values(merged.config.secretEnv ?? {}).some(
+      (grant) => grant.actors.includes("Concierge"),
+    );
     for (const project of listProjects(env)) {
       const other = projectConfigDirectory(project.name, env);
       if (other === directory) continue;
       const claims = localMountClaims(other, env);
       for (const [name, mount] of Object.entries(merged.config.mounts ?? {})) {
+        if (
+          conciergeSecret &&
+          claims.some((claim) => claim.volume === mount.volume)
+        )
+          invalid(
+            `mounts.${name}.volume`,
+            "A Concierge secret-file volume must be dedicated to this target.",
+            `Choose a dedicated encrypted volume or remove the volume claim in project ${project.name}, then run agent-bootstrap doctor.`,
+          );
         if (claims.some((claim) => conflictingClaims(claim, mount)))
           invalid(
             `mounts.${name}.dir`,
