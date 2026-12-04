@@ -7,6 +7,7 @@ import {
 } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import { RESEARCH_QUESTION_MAX_BYTES } from "../claude-code.ts";
+import { RESEARCH_TOOL_TIMEOUT_MS } from "../research-tool.ts";
 import type { HostService } from "../egress-policy.ts";
 import {
   RESEARCH_MCP_BASE_URL,
@@ -42,11 +43,12 @@ function object(value: unknown): Record<string, unknown> | undefined {
 }
 
 export function createResearchHttpServer(handle: RequestListener) {
-  // These limits cover receiving the request. tools/call streams its response.
+  // Keep the request timeout above the research tool timeout, so a runtime
+  // that applies it to the whole exchange cannot cut a running call short.
   const server = createServer(
     {
       headersTimeout: 10_000,
-      requestTimeout: 360_000,
+      requestTimeout: RESEARCH_TOOL_TIMEOUT_MS + 60_000,
       connectionsCheckingInterval: 1_000,
     },
     handle,

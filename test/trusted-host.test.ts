@@ -2721,6 +2721,10 @@ function assertResearchCommand(
       Number(script.match(/MCP_TOOL_TIMEOUT=(\d+)/)?.[1]) >
         RESEARCH_LIFETIME_MS,
     );
+    // A maximum framed report must fit the actor's MCP output budget.
+    assert.ok(
+      Number(script.match(/MAX_MCP_OUTPUT_TOKENS=(\d+)/)?.[1]) >= 100_000,
+    );
   } else {
     for (const flag of [
       String.raw`mcp_servers.research.url=\"$research_url\"`,

@@ -684,7 +684,7 @@ test(
 test("the research HTTP server bounds incoming headers, requests and connections", () => {
   const server = createResearchHttpServer(() => {});
   assert.equal(server.headersTimeout, 10_000);
-  assert.equal(server.requestTimeout, 360_000);
+  assert.ok(server.requestTimeout > RESEARCH_TOOL_TIMEOUT_MS);
   assert.equal(RESEARCH_TIMEOUT_MS, 900_000);
   assert.equal(RESEARCH_LIFETIME_MS, 1_200_000);
   assert.equal(RESEARCH_TOOL_TIMEOUT_MS, 1_260_000);

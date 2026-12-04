@@ -317,6 +317,9 @@ ${
 }`;
 }
 
+/** Fits a maximum research report and its sources after framing. */
+export const RESEARCH_MCP_OUTPUT_TOKENS = 100_000;
+
 const researcherHome = "/tmp/agent-bootstrap-research-home";
 const researcherConfig = "/tmp/agent-bootstrap-research-config";
 const researcherInstruction = `Read the question JSON from stdin and research it using WebSearch and WebFetch.
@@ -811,7 +814,7 @@ ${RESEARCH_TOOL_INSTRUCTION}"`
     env -i PATH=${secretFile ? path : guestPath} HOME="$claude_home" \\
       ${secretFile && task.environment ? `AGENT_BOOTSTRAP_CLAUDE_PATH=${guestPath}` : ""} \\
       ${secretFile ? `TMPDIR="$claude_tmp" ${secretGitEnv}` : ""} \\
-      CLAUDE_CONFIG_DIR="$claude_config" ENABLE_TOOL_SEARCH=false ${research ? `MCP_TOOL_TIMEOUT=${RESEARCH_TOOL_TIMEOUT_MS}` : ""} \\
+      CLAUDE_CONFIG_DIR="$claude_config" ENABLE_TOOL_SEARCH=false ${research ? `MCP_TOOL_TIMEOUT=${RESEARCH_TOOL_TIMEOUT_MS} MAX_MCP_OUTPUT_TOKENS=${RESEARCH_MCP_OUTPUT_TOKENS}` : ""} \\
       ${credential ? `${credential.variable}="$${credential.variable}"` : ""} \\
       NODE_EXTRA_CA_CERTS="\${NODE_EXTRA_CA_CERTS:-}" \\
       ${task.baseUrl ? `ANTHROPIC_BASE_URL=${baseUrl} ` : ""}\\
@@ -968,7 +971,8 @@ export function readClaudeRunMetrics(value: unknown, attempts: 1 | 2 = 1) {
 }
 
 function claudeResultBytes(researcher: boolean): number {
-  return (researcher ? 256 : 64) * 1024;
+  // A maximum report can double in size after JSON escaping in the CLI result.
+  return (researcher ? 768 : 64) * 1024;
 }
 
 /** Parse the CLI's `--output-format json` result. Untrusted guest data. */
