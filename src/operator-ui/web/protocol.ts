@@ -818,11 +818,27 @@ export function validRetryOffers(method: keyof Methods, value: unknown) {
   const validGoal = (goal: unknown) => {
     if (!record(goal)) return false;
     const next = goal.nextAction;
-    if (!record(next) || next.kind !== "failed" || !record(next.task))
-      return true;
-    return validRetryOffer(
-      next.task,
-      next.task.retry === null && goal.status !== "cancelled",
+    if (!record(next) || next.kind !== "failed") return true;
+    if (Object.hasOwn(next, "next") && !plainText(next.next)) return false;
+    if (next.task === null || next.task === undefined) return true;
+    const { task } = next;
+    return (
+      record(task) &&
+      choice(task.status, taskStatuses) &&
+      typeof task.canWithdraw === "boolean" &&
+      typeof task.canSupersede === "boolean" &&
+      (!Object.hasOwn(task, "supersedeDraft") ||
+        (task.status === "failed" &&
+          task.canSupersede &&
+          task.supersedeDraft === true)) &&
+      (!Object.hasOwn(task, "failedAt") ||
+        (typeof task.failedAt === "string" &&
+          token(
+            task.failedAt,
+            /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/,
+          ) &&
+          Number.isFinite(Date.parse(task.failedAt)))) &&
+      validRetryOffer(task, task.retry === null && goal.status !== "cancelled")
     );
   };
   switch (method) {

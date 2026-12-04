@@ -177,8 +177,8 @@ test("preview fixtures cover Workplace panes and keep answers in memory", () => 
     slowRuns[0]?.slow,
   );
   assert.equal(detailed.slowCount, 1);
-  // Includes the needs-scope Task fixture.
-  assert.equal(activity.yourTurn, 17);
+  // Includes the five replacement and failure examples.
+  assert.equal(activity.yourTurn, 21);
   const exportable = methods["goal.get"]({ id: "G5" });
   assert.equal(exportable.turn.reason.kind, "exportable");
   assert.ok(exportable.exportPreview);
@@ -455,11 +455,155 @@ test(
           response && typeof response === "object" && "result" in response,
         );
         assert.ok(Array.isArray(response.result) && response.result.length);
+
+        function receive(
+          client: WebSocket,
+          key: "id" | "method",
+          value: number | string,
+        ) {
+          return new Promise<Record<string, unknown>>((resolve, reject) => {
+            const timer = setTimeout(() => {
+              client.removeEventListener("message", onMessage);
+              reject(new Error(`No preview reply for ${value}`));
+            }, 1000);
+            function onMessage({ data }: MessageEvent) {
+              const message = JSON.parse(data as string) as Record<
+                string,
+                unknown
+              >;
+              if (message[key] !== value) return;
+              clearTimeout(timer);
+              client.removeEventListener("message", onMessage);
+              resolve(message);
+            }
+            client.addEventListener("message", onMessage);
+          });
+        }
+        const request = (
+          client: WebSocket,
+          id: number,
+          method: string,
+          params: object = {},
+        ) => {
+          const response = receive(client, "id", id);
+          client.send(JSON.stringify({ id, method, params }));
+          return response;
+        };
+        assert.ok((await request(socket, 2, "concierge.attach")).result);
+        const other = new Client(`ws://${url.host}/ws`, {
+          headers: { origin: url.origin },
+        });
+        try {
+          const ready = receive(other, "method", "bridge.ready");
+          other.addEventListener(
+            "open",
+            () => other.send(JSON.stringify({ token: url.hash.slice(1) })),
+            { once: true },
+          );
+          await ready;
+          const transferred = receive(socket, "method", "concierge.notice");
+          assert.ok((await request(other, 3, "concierge.attach")).result);
+          assert.deepEqual((await transferred).params, {
+            code: "input-transferred",
+          });
+          assert.deepEqual(
+            (
+              await request(socket, 4, "concierge.draft", {
+                text: "preview draft",
+              })
+            ).error,
+            { code: "terminal-read-only" },
+          );
+          assert.deepEqual(
+            (await request(socket, 5, "concierge.input", { data: "YQ==" }))
+              .error,
+            { code: "terminal-read-only" },
+          );
+          const returned = receive(other, "method", "concierge.notice");
+          assert.ok((await request(socket, 6, "concierge.attach")).result);
+          assert.deepEqual((await returned).params, {
+            code: "input-transferred",
+          });
+          assert.deepEqual(
+            (
+              await request(socket, 7, "concierge.draft", {
+                text: "preview draft",
+              })
+            ).result,
+            { characters: 13 },
+          );
+        } finally {
+          other.close();
+        }
       } finally {
         socket.close();
       }
     } finally {
       await preview.close();
     }
+  },
+);
+
+test(
+  "the prompt-size preview sends a draft update and starts the replacement",
+  { timeout: 5000 },
+  async () => {
+    const pushes: Push[] = [];
+    let notify: () => void = () => {};
+    const ready = new Promise<void>((resolve) => {
+      notify = resolve;
+    });
+    const methods = createPreviewMethods(
+      (push) => {
+        pushes.push(push);
+        if (push.method === "activity.changed") notify();
+      },
+      () => {},
+    );
+    const goal = methods["goal.list"]({}).find(
+      ({ nextAction }) =>
+        nextAction?.kind === "failed" && nextAction.code === "prompt-too-large",
+    )!;
+    const next = goal.nextAction;
+    assert.ok(next?.kind === "failed" && next.task?.canSupersede);
+    const task = methods["task.get"]({ id: next.task.id });
+    assert.equal(Array.from(task.description).length, 5696);
+    assert.equal(task.acceptance.length, 12);
+    methods["concierge.draft"]({
+      text: `${task.ref} 中身を短くしてください。`,
+    });
+    assert.equal(
+      methods["task.get"]({ id: task.id }).supersedeDraft,
+      undefined,
+    );
+    await ready;
+    assert.deepEqual(
+      pushes.map(({ method }) => method),
+      ["inbox.changed", "activity.changed"],
+    );
+    const latest = methods["goal.get"]({ id: goal.id }).nextAction;
+    assert.ok(latest?.kind === "failed" && latest.task?.supersedeDraft);
+    const draft = methods["task.get"]({ id: task.id }).supersedeDraft!;
+    assert.equal(Array.from(draft.description ?? "").length, 1840);
+    assert.equal(draft.acceptance?.length, 5);
+    const params = {
+      id: task.id,
+      description: draft.description!,
+      acceptance: [...draft.acceptance!],
+      addedPaths: [],
+    };
+    const { confirm, revision } = methods["task.supersedePreview"](params);
+    const result = methods["task.supersede"]({
+      ...params,
+      confirm,
+      revision,
+      source: "concierge-draft",
+    });
+    assert.equal(methods["task.get"]({ id: task.id }).status, "cancelled");
+    assert.equal(
+      methods["task.get"]({ id: result.replacementTaskId }).status,
+      "running",
+    );
+    assert.equal(methods["goal.get"]({ id: goal.id }).turn.owner, "ai");
   },
 );

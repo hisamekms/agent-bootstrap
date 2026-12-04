@@ -30,6 +30,7 @@ import {
 import { ClaudeRunError } from "./claude-errors.ts";
 import { goalPrOpenGuidance } from "../publish/protocol.ts";
 import { isCodexFailureCode } from "../codex-exec.ts";
+import { failureGuide, workplaceStep } from "./operator-attention.ts";
 import {
   operatorGoalTurn,
   operatorTask,
@@ -255,7 +256,7 @@ const tools = {
     schema({ id: idSchema }, ["id"]),
   ],
   get_task_failure: [
-    "Read a Task, its failure code, actor process failure class and screened subtype when available, next step hint, screened Worker note or scope request evidence, and Goal scope paths. Use it before draft_supersede.",
+    "Read a Task, its failure code, actor process failure class and screened subtype when available, next step hint, screened Worker note or scope request evidence, and Goal scope paths. It returns the Workplace next step (fix, why, workplace). Use it before draft_supersede.",
     schema({ id: idSchema }, ["id"]),
   ],
   research: [
@@ -459,7 +460,8 @@ export async function readTaskFailure(
     execution?.taskId === id
       ? await readActorFailure(execution.result, options.scan)
       : undefined;
-  const next =
+  const guide = failureGuide(code);
+  const showFailureNext =
     isInstructionLayerCode(code) ||
     code === "no-changes" ||
     code === "needs-scope" ||
@@ -467,9 +469,11 @@ export async function readTaskFailure(
     code === "env-missing" ||
     code === "env-update-disabled" ||
     code === "verification-infrastructure" ||
-    isCodexFailureCode(code)
-      ? failure?.next
-      : undefined;
+    isCodexFailureCode(code);
+  const next =
+    (showFailureNext ? failure?.next : undefined) ??
+    (guide.fix === "host-setup" ? guide.steps : undefined);
+  const replacementHint = guide.fix === "change-task" ? guide.ask : undefined;
   const scopeRequest = options.stateDirectory
     ? await readScopeRequest(options.stateDirectory, task, options.scan)
     : undefined;
@@ -490,6 +494,10 @@ export async function readTaskFailure(
       failure: {
         code: failure.code,
         stage: failure.stage,
+        fix: guide.fix,
+        why: guide.why,
+        workplace: workplaceStep(code),
+        ...(replacementHint && { replacementHint }),
         ...(actorFailure && {
           actorFailure: {
             class: actorFailure.class,

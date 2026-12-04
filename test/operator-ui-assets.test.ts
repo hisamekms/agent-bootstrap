@@ -84,7 +84,10 @@ test("the workplace serves self-contained assets under its strict CSP", async ()
     html,
     /<button\s+type="button"[^>]*id="drawer-toggle"[^>]*aria-label="Concierge をたたむ"[^>]*aria-expanded="true"[^>]*aria-controls="conversation-content"/,
   );
-  assert.match(html, /id="conversation-content">\s*<div id="terminal"/);
+  assert.match(
+    html,
+    /id="conversation-content">\s*<div id="terminal-notice" role="status"><\/div>\s*<div id="terminal"/,
+  );
   assert.doesNotMatch(html, /id="divider"/);
   for (const id of ["terminal-notice", "inbox-notice", "answer-results"])
     assert.match(html, new RegExp(`id="${id}" role="status"`));

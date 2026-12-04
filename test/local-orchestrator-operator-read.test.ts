@@ -24,6 +24,7 @@ import {
 } from "../src/local-orchestrator/model.ts";
 import {
   countYourTurn,
+  environmentMissingReason,
   failureLabel,
   goalListGroup,
   verificationInfrastructureReason,
@@ -615,10 +616,7 @@ test("Worker notes are screened and scoped to the current unresolved failure", a
   await store.retryTask(id, 0);
   const [resolved] = await readOperatorProblems(store, root, true);
   assert.ok(resolved && !Object.hasOwn(resolved, "workerNote"));
-  assert.match(
-    resolved && "detail" in resolved ? resolved.detail : "",
-    /^Worker が変更を加えずに停止しました。/,
-  );
+  assert.equal(resolved.detail, workerNoChangesReason);
   assert.ok(store.claimTask(id));
   store.failTask(id, "no-changes");
   const retryJournal = join(rootJournal, "retry-1");
@@ -1501,17 +1499,43 @@ test("Workplace reads Task retirements, replacement links, and change availabili
   assert.equal(operatorProblems(store).length, 0);
   assert.ok(store.claimTask(failed));
   assert.partialDeepStrictEqual(operatorTask(store, failed), unavailable);
-  store.failTask(failed, "test-failed");
+  store.failTask(failed, "prompt-too-large");
   assert.partialDeepStrictEqual(operatorTask(store, failed), flags);
   assert.partialDeepStrictEqual(operatorProblems(store), [
     { taskId: failed, ...flags },
   ]);
+  assert.doesNotMatch(operatorProblems(store)[0]!.detail, /再試行できます/);
+  const statusEvent = store
+    .listEvents({ subjectId: failed, limit: 10 })
+    .find(({ kind }) => kind === "task.status");
+  assert.ok(statusEvent);
+  assert.partialDeepStrictEqual(statusEvent.data, { status: "failed" });
+  for (const entry of [
+    operatorGoal(store, goalId),
+    operatorGoalList(store)[0],
+  ]) {
+    assert.partialDeepStrictEqual(entry?.nextAction, {
+      kind: "failed",
+      task: {
+        id: failed,
+        status: "failed",
+        ...flags,
+        failedAt: statusEvent.at,
+      },
+    });
+  }
 
   const blocked = store.previewWithdrawTask(failed);
   assert.deepEqual(blocked.dependents, [
     { id: dependent, ref: "G1-2", title: "Dependent", status: "registered" },
   ]);
   const input = { addedPaths: ["package.json"] };
+  const session = store.startSession("Concierge", "test-runtime");
+  store.draftTaskSupersede(failed, input, session.id);
+  assert.partialDeepStrictEqual(operatorGoal(store, goalId)?.nextAction, {
+    kind: "failed",
+    task: { id: failed, supersedeDraft: true },
+  });
   const { confirm, revision } = store.previewSupersedeTask(failed, input);
   const { replacementTaskId, replacementRef } = await store.supersedeTask(
     failed,
@@ -1555,6 +1579,21 @@ test("Workplace reads Task retirements, replacement links, and change availabili
   assert.partialDeepStrictEqual(operatorProblems(store, true), [
     { taskId: failed, ...unavailable },
   ]);
+});
+
+test("Workplace reads the verification environment next step on every failure surface", () => {
+  using fixture = orchestratorFixture("lo-read-failure-guide-");
+  const { store } = fixture;
+  const { goalId, task } = setup(store);
+  const id = task("Missing verification environment");
+  assert.ok(store.claimTask(id));
+  store.failTask(id, "env-missing", undefined, "Verification");
+
+  const next = environmentMissingReason(true);
+  assert.equal(operatorTask(store, id)?.failure?.next, next);
+  assert.equal(operatorProblems(store)[0]?.detail, next);
+  for (const goal of [operatorGoal(store, goalId), operatorGoalList(store)[0]])
+    assert.partialDeepStrictEqual(goal?.nextAction, { kind: "failed", next });
 });
 
 test("Task change availability closes when a Goal PR is open or merged", () => {

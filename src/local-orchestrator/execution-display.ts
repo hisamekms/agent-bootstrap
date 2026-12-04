@@ -4,6 +4,7 @@ import {
   validInstructionLayersRecord,
 } from "../instruction-layers.ts";
 import { declarationFailureNote } from "../environments/declarations.ts";
+import { commitMessageRevisionNote } from "../commit-convention.ts";
 import { codexFailureActions, isCodexFailureCode } from "../codex-exec.ts";
 import { escapeTerminalControls } from "./analysis.ts";
 import {
@@ -73,6 +74,8 @@ export function executionDisplay(result: unknown): {
                   typeof result.next === "string" &&
                   (code === "secret-test-required" ||
                     code === "env-missing" ||
+                    (code === "invalid-commit-subject" &&
+                      result.next === commitMessageRevisionNote) ||
                     (code === "env-build-failed" &&
                       result.next === declarationFailureNote))
                 ? result.next

@@ -50,6 +50,7 @@ import {
   inboxLimit,
   projectInbox,
   type InboxItem,
+  type InboxRow,
   type InboxSource,
 } from "./inbox.ts";
 import type { EffectivePolicy, RuleGate } from "./delegation.ts";
@@ -59,8 +60,8 @@ import {
   countYourTurn,
   environmentMissingReason,
   environmentUpdateDisabledReason,
+  failureGuide,
   failureLabel,
-  failureReason,
   researcherUnavailable,
   verificationInfrastructureReason,
   workerNoChangesReason,
@@ -1491,6 +1492,41 @@ function taskInstructionFailureNext(
     .find((execution) => execution.code === code)?.next;
 }
 
+function taskFailureNext(
+  store: OrchestratorStore,
+  taskId: string | null,
+  code: string | null | undefined,
+  missingEnvironmentRole: InboxRow["missingEnvironmentRole"] | undefined,
+  executions?: readonly ReturnType<typeof executionDisplay>[],
+) {
+  switch (code) {
+    case "no-changes":
+      return workerNoChangesReason;
+    case "needs-scope":
+      return workerNeedsScopeReason;
+    case "env-missing":
+      return environmentMissingReason(
+        missingEnvironmentRole === "Verification",
+      );
+    case "env-update-disabled":
+      return environmentUpdateDisabledReason;
+    case "verification-infrastructure":
+      return verificationInfrastructureReason;
+  }
+  if (isCodexFailureCode(code)) return codexFailureActions[code];
+  if (
+    taskId &&
+    (isInstructionLayerCode(code) ||
+      code === "env-build-failed" ||
+      code === "invalid-commit-subject" ||
+      code === "worker-path-rules-too-large" ||
+      code === "secret-test-required")
+  )
+    return executions
+      ? executions.find((execution) => execution.code === code)?.next
+      : taskInstructionFailureNext(store, taskId, code);
+}
+
 function goalNextAction(
   store: OrchestratorStore,
   goal: Goal,
@@ -1551,17 +1587,38 @@ function goalNextAction(
     case "failed": {
       const task = store.getTask(reason.taskRef);
       const retryBeyondLimit = task && taskRetryOverride(store, task, goal);
-      const next =
-        task && isInstructionLayerCode(reason.code)
-          ? taskInstructionFailureNext(store, task.id, reason.code)
+      const missingEnvironmentRole =
+        task && reason.code === "env-missing"
+          ? taskTimings(store.operatorTaskTimeline(goal.id, task.id)).get(
+              task.id,
+            )?.missingEnvironmentRole
           : undefined;
+      const next = taskFailureNext(
+        store,
+        task?.id ?? null,
+        reason.code,
+        missingEnvironmentRole,
+      );
+      const canChange =
+        (task?.status === "failed" || task?.status === "registered") &&
+        taskChangeAllowed(store, goal);
+      const failedAt = task && store.taskFailedAt(task.id);
       return {
         ...reason,
         ...(next && { next }),
         task: task && {
           id: task.id,
           title: task.content.title,
+          status: task.status,
           retry: canRetryTask(task) ? task.retries : null,
+          canWithdraw: canChange,
+          canSupersede: canChange,
+          ...(canChange &&
+            task.status === "failed" &&
+            store.taskSupersedeDraft(task.id) && {
+              supersedeDraft: true as const,
+            }),
+          ...(failedAt && { failedAt }),
           ...(retryBeyondLimit && { retryBeyondLimit }),
         },
       };
@@ -1967,12 +2024,15 @@ export function operatorTask(
       ...execution,
       ...executionDisplay(result),
     }));
-  const failureNote =
-    timing?.failureCode === "env-build-failed" ||
-    timing?.failureCode === "invalid-commit-subject" ||
-    timing?.failureCode === "worker-path-rules-too-large" ||
-    isInstructionLayerCode(timing?.failureCode)
-      ? executions.find(({ code }) => code === timing.failureCode)?.next
+  const failureNext =
+    task.status === "failed"
+      ? taskFailureNext(
+          store,
+          id,
+          timing?.failureCode,
+          timing?.missingEnvironmentRole,
+          executions,
+        )
       : undefined;
   const origin = category
     ? store.getProposal(task.proposalId)?.source
@@ -2031,23 +2091,7 @@ export function operatorTask(
       failure: {
         code: timing?.failureCode ?? "unknown",
         stage: timing?.lastStage ?? "registered",
-        ...(timing?.failureCode === "no-changes"
-          ? { next: workerNoChangesReason }
-          : timing?.failureCode === "needs-scope"
-            ? { next: workerNeedsScopeReason }
-            : timing?.failureCode === "env-missing"
-              ? {
-                  next: environmentMissingReason(
-                    timing.missingEnvironmentRole === "Verification",
-                  ),
-                }
-              : timing?.failureCode === "env-update-disabled"
-                ? { next: environmentUpdateDisabledReason }
-                : timing?.failureCode === "verification-infrastructure"
-                  ? { next: verificationInfrastructureReason }
-                  : isCodexFailureCode(timing?.failureCode)
-                    ? { next: codexFailureActions[timing.failureCode] }
-                    : failureNote && { next: failureNote }),
+        ...(failureNext && { next: failureNext }),
         ...(rejectedPaths && { rejectedPaths }),
       },
     }),
@@ -2558,21 +2602,17 @@ function operatorProblemRows(
       task.retries === row.retries &&
       taskRetryOverride(store, task, goal);
     const kind = code === "path-violation" ? "path-violation" : "task-failed";
-    const label = failureLabel(code);
-    const next =
-      task && !row.resolved && isInstructionLayerCode(code)
-        ? taskInstructionFailureNext(store, task.id, code)
-        : undefined;
-    const reason =
-      code === "env-update-disabled"
-        ? environmentUpdateDisabledReason
-        : code === "env-missing"
-          ? environmentMissingReason(
-              row.missingEnvironmentRole === "Verification",
-            )
-          : code === "no-changes"
-            ? "Worker が変更を加えずに停止しました。"
-            : `${label ? `Task が${label}で失敗しました` : failureReason(code)}。`;
+    const { fix, why } = failureGuide(code);
+    const next = taskFailureNext(
+      store,
+      taskId,
+      code,
+      row.missingEnvironmentRole,
+    );
+    const retryUnavailable =
+      (fix === "retry" || fix === "retry-with-notes") &&
+      !canRetry &&
+      !retryBeyondLimit;
     return {
       ...problem,
       kind,
@@ -2581,12 +2621,9 @@ function operatorProblemRows(
       ...changeActions,
       ...(retryBeyondLimit && { retryBeyondLimit }),
       detail:
-        next ??
-        (code === "needs-scope" && !row.resolved
-          ? `${workerNeedsScopeReason}${canRetry || retryBeyondLimit ? "" : "再試行できません。"}`
-          : code === "no-changes" && !row.resolved
-            ? `${workerNoChangesReason}${canRetry || retryBeyondLimit ? "" : "再試行できません。"}`
-            : `${reason}${canRetry ? "再試行できます。" : retryBeyondLimit ? "" : "再試行できません。"}`),
+        kind === "path-violation"
+          ? `Task が${failureLabel(code)}で失敗しました。${canRetry ? "再試行できます。" : retryBeyondLimit ? "" : "再試行できません。"}`
+          : `${next ?? why}${retryUnavailable ? "再試行できません。" : ""}`,
       ...(rejectedPaths && { rejectedPaths }),
     };
   });

@@ -1,0 +1,124 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { codexFailureActions } from "../src/codex-exec.ts";
+import { INSTRUCTION_LAYER_CODES } from "../src/instruction-layers.ts";
+import {
+  CLAUDE_FAILURE_CODES,
+  RETIRED_CLAUDE_FAILURE_CODES,
+} from "../src/local-orchestrator/claude-config.ts";
+import {
+  failureGuide,
+  failureGuides,
+  replacementRequest,
+} from "../src/local-orchestrator/operator-attention.ts";
+
+test("every known Task failure has a guide", () => {
+  const tasks = readFileSync(
+    new URL("../src/local-orchestrator/tasks.ts", import.meta.url),
+    "utf8",
+  );
+  const exportSource = readFileSync(
+    new URL("../src/local-orchestrator/export.ts", import.meta.url),
+    "utf8",
+  );
+  const exportedCodes = exportSource.match(
+    /const failureCodes = \[([\s\S]+?)\];/,
+  );
+  assert.ok(exportedCodes);
+  // Export also records retirements, lookup and validation errors, and gate outcomes.
+  // These entries do not describe actionable Task failures.
+  const nonFailures = new Set([
+    "withdrawn",
+    "superseded",
+    "closed",
+    "not-found",
+    "invalid-object",
+    "unsafe-repository",
+    "evidence",
+    "verification",
+    "candidate-failed",
+    "goal-inactive",
+    "integration-in-progress",
+    "invalid-context-path",
+    "no-approval",
+    "policy-loosening",
+    "stale-digest",
+    "approval-forbidden",
+  ]);
+  const known = new Set([
+    ...CLAUDE_FAILURE_CODES,
+    ...RETIRED_CLAUDE_FAILURE_CODES,
+    ...INSTRUCTION_LAYER_CODES,
+    ...Object.keys(codexFailureActions),
+    ...Array.from(
+      exportedCodes[1]!.matchAll(/"([\w-]+)"/g),
+      (match) => match[1]!,
+    ).filter((code) => !nonFailures.has(code)),
+    ...Array.from(
+      tasks.matchAll(/new TaskError\(\s*["']([\w-]+)["']/g),
+      (match) => match[1]!,
+    ),
+    "env-update-disabled",
+    "env-missing",
+    "env-fetch-failed",
+    "env-lock-mismatch",
+    "env-build-failed",
+    "env-output-collision",
+    "prompt-too-large",
+    "needs-scope",
+    "no-changes",
+    "directory-path",
+    "actor-unavailable",
+    "review-concern",
+    "revision-limit",
+    "verification-failed",
+    "invalid-commit-subject",
+    "integration-rejected",
+    "path-violation",
+    "actor-failed",
+    "host-error",
+    "session-ended",
+    "interrupted",
+    "verification-infrastructure",
+    "candidate-mismatch",
+    "verification-selection-changed",
+    "contract-violation",
+    "timed-out",
+    "budget-exceeded",
+    "base-unavailable",
+    "goal-waiting",
+    "toolchain-profile",
+    "worker-path-rules-too-large",
+    "secret-test-required",
+    "goal-base-mismatch",
+    "human-review-required",
+    "human-review-diff-unavailable",
+    "goal-dependency-invalid",
+    "task-constraints",
+  ]);
+  assert.deepEqual(
+    [...known].filter((code) => !failureGuides.has(code)),
+    [],
+  );
+});
+
+test("failure guides provide actionable Workplace labels and instructions", () => {
+  for (const [code, guide] of failureGuides) {
+    for (const field of ["label", "summary", "why", "outcome"] as const)
+      assert.ok(guide[field].trim(), `${code}: ${field}`);
+    assert.ok(Array.from(guide.action).length <= 7, code);
+    if (guide.fix === "change-task") assert.ok(guide.ask?.trim(), code);
+    if (guide.fix === "host-setup") assert.ok(guide.steps?.trim(), code);
+    if (guide.fix === "change-task" || guide.fix === "host-setup")
+      assert.notEqual(guide.action, "やり直す", code);
+  }
+  for (const code of ["rate-limited", "base-unavailable"])
+    assert.ok((failureGuide(code).waitMinutes ?? 0) > 0, code);
+});
+
+test("unknown failures are investigated and Task replacement requests explain the change", () => {
+  assert.equal(failureGuide("unknown-fixture-code").fix, "investigate");
+  assert.match(replacementRequest("G20-1", "prompt-too-large"), /短く/);
+  assert.match(replacementRequest("G1-1", "needs-scope"), /範囲を足/);
+});

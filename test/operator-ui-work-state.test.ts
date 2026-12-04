@@ -17,6 +17,7 @@ import {
   type WorkState,
   primaryLabelLimit,
   shortPrimaryLabel,
+  shortPrimaryLabels,
 } from "../src/operator-ui/web/work-state.ts";
 
 const initialGoal = {
@@ -482,14 +483,9 @@ test("remaining wording selects one hint and rounds at minute, five-minute and h
 
 test("primary buttons get short names that fit the fixed column", () => {
   for (const label of [
-    "Concierge に計画を頼む",
-    "Concierge に Task 分割を頼む",
-    "Task 分割をやり直す",
-    "ホスト検査の詳細を開く",
-    "ホスト検査を開く",
-    "やり直す（上限を超えて）",
-    "やり直す（指摘を添えて）",
-    "やり直す（指示を添えて）",
+    ...Object.keys(shortPrimaryLabels),
+    "待つ",
+    "案を作成中…",
     "もう一度送る",
     "手で完了にする",
     "やり直す",

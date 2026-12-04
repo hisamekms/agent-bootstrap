@@ -1752,6 +1752,10 @@ test("Concierge guest command admits only validated options and uses a fixed rel
     script!,
     /system_prompt='[^']*get_inbox[^']*Only the operator can answer gates[^']*'\n/,
   );
+  const systemPrompt = script!.match(/^\s*system_prompt='([^'\n]*)'$/m)?.[1];
+  assert.ok(systemPrompt);
+  for (const text of ["置き換えを頼む", "手順を見る", "prompt-too-large"])
+    assert.ok(systemPrompt.includes(text), text);
   assert.match(script!, /exec env -i .*HOME=\/state\/home/);
   assert.match(script!, /MCP_TOOL_TIMEOUT=1260000 \\/);
   assert.match(
