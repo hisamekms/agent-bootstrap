@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { Worker } from "node:worker_threads";
 import {
   loadClaudeConfig,
   readLegacyPrivateFile,
@@ -11,6 +10,7 @@ import {
 } from "./claude-config.ts";
 import { privateDirectory } from "../volumes/volume.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
+import { evaluateLeakPatterns } from "./leak-pattern-process.ts";
 import { wrapLeakPattern } from "./leak-pattern.ts";
 import { credentialMaskMarker } from "./proposal-screening.ts";
 
@@ -37,7 +37,6 @@ type Match = { span: Span; wholeValue?: true };
 type ScanResult = readonly (readonly Match[] | null)[] | null;
 
 const maxScanSize = 16 * 1024 * 1024;
-const scanTimeoutMs = 400;
 const maxNormalizationEdits = 64 * 1024;
 export const maxCredentialMasks = 32;
 const tokenPattern = /(?:sk-ant-|bearer\s+)[a-z0-9_./+=-]{24,}/i;
@@ -214,74 +213,13 @@ async function customScan(
     wrappedPatterns.push(wrapped);
   }
 
-  return new Promise<boolean | (Span[] | null)[] | null>((resolve) => {
-    const worker = new Worker(
-      `const { parentPort, workerData } = require("node:worker_threads");
-      const { text, wrappedPatterns, spans, maxMasks } = workerData;
-      function scan() {
-        if (!spans) {
-          for (const pattern of wrappedPatterns) {
-            const regex = new RegExp(pattern, "i");
-            for (const item of text) {
-              const match = regex.exec(item);
-              if (!match) return null;
-              if (match[match.length - 1] === undefined) return true;
-            }
-          }
-          return false;
-        }
-
-        const matches = text.map(() => []);
-        for (const pattern of wrappedPatterns) {
-          const regex = new RegExp(pattern, "gi");
-          for (let i = 0; i < text.length; i++) {
-            const spans = matches[i];
-            if (!spans) continue;
-            let complete = false;
-            for (const match of text[i].matchAll(regex)) {
-              if (match[match.length - 1] !== undefined) {
-                complete = true;
-                break;
-              }
-              if (!match[0].length || spans.length === maxMasks) {
-                matches[i] = null;
-                break;
-              }
-              spans.push([match.index, match.index + match[0].length]);
-            }
-            // JSC can stop iteration silently when its backtracking budget runs out.
-            if (!complete && matches[i] !== null) return null;
-          }
-        }
-        return matches;
-      }
-      parentPort.postMessage(scan());`,
-      {
-        eval: true,
-        workerData: {
-          text,
-          wrappedPatterns,
-          spans,
-          maxMasks: maxCredentialMasks,
-        },
-      },
-    );
-    let settled = false;
-    const finish = (result: boolean | (Span[] | null)[] | null) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", abort);
-      void worker.terminate();
-      resolve(result);
-    };
-    const abort = () => finish(null);
-    const timer = setTimeout(abort, scanTimeoutMs);
-    signal?.addEventListener("abort", abort, { once: true });
-    worker.once("message", finish);
-    worker.once("error", abort);
-    worker.once("exit", abort);
-  });
+  return evaluateLeakPatterns(
+    text,
+    wrappedPatterns,
+    spans,
+    maxCredentialMasks,
+    signal,
+  );
 }
 
 function builtInSpans(input: string): Match[] | null {
