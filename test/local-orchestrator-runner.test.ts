@@ -2997,3 +2997,119 @@ test("Planner fails closed when project instructions cannot be read", async () =
     },
   });
 });
+
+test("Planner gets loose Task size guidance and the broken-answer bound", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  const goalId = registerGoal(store);
+  let contract: { answer: { tasks: Record<string, string>[] }; rules: string };
+  const work = runner(store, {
+    runPlanner: async (plan, id) => {
+      ({ contract } = JSON.parse(file(plan, "request.json")));
+      return response(id, { tasks: [task] });
+    },
+  });
+  await work.drain();
+  assert.equal(store.goalDecomposition(goalId)?.status, "succeeded");
+  assert.match(
+    contract!.answer.tasks[0]!.description!,
+    /Aim for about 3000 characters; split a larger Task/,
+  );
+  assert.match(
+    contract!.answer.tasks[0]!.acceptance!,
+    /Aim for about 3000 characters in total/,
+  );
+  assert.match(contract!.rules, /rejects an answer over 65536 UTF-8 bytes/);
+});
+
+test("Planner asks again for an oversized Task and leaves the decomposition retryable", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  const goalId = registerGoal(store);
+  const oversized = { ...task, description: "x".repeat(20_000) };
+  const huge = {
+    ...oversized,
+    acceptance: ["a".repeat(20_000), "b".repeat(20_000), "c".repeat(6_000)],
+  };
+  let calls = 0;
+  const work = runner(store, {
+    runPlanner: async (_, id) => {
+      calls++;
+      return response(id, { tasks: [huge] });
+    },
+  });
+  await work.drain();
+  assert.equal(calls, 2);
+  assert.deepEqual(store.listTasks(goalId), []);
+  const failed = store.goalDecomposition(goalId);
+  assert.partialDeepStrictEqual(failed, { status: "failed", retryable: true });
+  const result = store.getExecution(failed!.executionId!)?.result;
+  assert.partialDeepStrictEqual(result, {
+    code: "contract-violation",
+    attempts: 2,
+  });
+
+  store.retryGoalDecomposition(goalId);
+  let answers = 0;
+  const retry = runner(store, {
+    runPlanner: async (_, id) =>
+      response(id, { tasks: [answers++ === 0 ? huge : oversized] }),
+  });
+  await retry.drain();
+  assert.equal(answers, 2);
+  assert.equal(store.listTasks(goalId).length, 1);
+});
+
+test("Task registration records sizes over the guidance and rejects only a broken size", () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  const goalId = registerGoal(store);
+  const large = {
+    ...task,
+    goalId,
+    description: "説".repeat(9_500),
+    acceptance: ["条".repeat(3_100)],
+  };
+  const receipt = store.proposeTask(large, plannerOrigin);
+  if (receipt.status === "pending")
+    store.decide(receipt.id, {
+      digest: receipt.digest,
+      answerer: { kind: "human" },
+      decision: "approve",
+    });
+  assert.equal(store.listTasks(goalId).length, 1);
+  using db = new Database(state.filename);
+  const event = (
+    db as unknown as {
+      query(sql: string): { get(): { data: string } | null };
+    }
+  )
+    .query(
+      "SELECT data FROM events WHERE kind IN ('task.registered', 'task.auto-registered')",
+    )
+    .get();
+  assert.deepEqual(JSON.parse(event!.data).size, {
+    descriptionChars: 9_500,
+    acceptanceChars: 3_100,
+    bytes: Buffer.byteLength(
+      JSON.stringify({
+        title: large.title,
+        description: large.description,
+        acceptance: large.acceptance,
+        paths: large.paths,
+      }),
+    ),
+    overGuideline: true,
+  });
+  assert.throws(
+    () =>
+      store.proposeTask(
+        { ...large, description: "説".repeat(20_000) },
+        plannerOrigin,
+      ),
+    (error: unknown) =>
+      error instanceof OrchestratorStoreError &&
+      error.code === "task-constraints",
+  );
+  assert.equal(store.listTasks(goalId).length, 1);
+});

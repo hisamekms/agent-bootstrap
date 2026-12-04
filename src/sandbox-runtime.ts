@@ -336,6 +336,23 @@ export const WORKER_SCOPE_REQUEST_PATH =
   "/tmp/agent-bootstrap/needs-scope.json";
 export const WORKER_SCOPE_REQUEST_LIMIT = 4096;
 export const WORKER_HUMAN_PATH_RULES_LIMIT = 64 * 1024;
+/** Host-framed Task fields for a Task's Worker and Reviewer runs, delivered
+ * read-only in /review so Task text never travels in a host argument. */
+export const TASK_FIELDS_FILE = "task-fields.txt";
+/**
+ * Linux bounds one exec argument at 128 KiB, including the trailing NUL.
+ * The guest joins this file with the host prompt (8192 characters, the
+ * Microsandbox argument bound), review notes (8 KiB), the operator
+ * instruction (12 KiB) and, by role, human path rules or review inputs
+ * into the one prompt argument of the harness CLI. 96 KiB leaves room for
+ * typical inputs. A larger sum fails closed in the guest (E2BIG).
+ */
+export const TASK_FIELDS_LIMIT = 96 * 1024;
+/** Prepends the framed Task fields to the prompt. Under `sh -e` the
+ * assignment fails closed when the file is missing. The fields stay in the
+ * user message (layer 5), as before. */
+export const taskFieldsPrompt = `$(cat /review/${TASK_FIELDS_FILE})
+`;
 export const workerHumanPathRulesPrompt = `if test -f /review/human-path-rules.json; then
       test "$(wc -c < /review/human-path-rules.json)" -le ${WORKER_HUMAN_PATH_RULES_LIMIT}
       prompt="$prompt

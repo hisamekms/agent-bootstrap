@@ -4,6 +4,7 @@ import {
   MODEL_COMMAND_TIMEOUT_MS,
   permitsProviderHeader,
   SANDBOX_COMMAND_INPUT_LIMIT,
+  taskFieldsPrompt,
   workerHumanPathRulesPrompt,
   workerScopeRequestInstruction,
   type SandboxCommand,
@@ -281,6 +282,9 @@ export type ClaudeCodeTask = ClaudePrompt & {
   readonly environment?: boolean;
   readonly commitMessageRequired?: true;
   readonly scopeRequest?: true;
+  /** Prepend the host-framed Task fields from /review (Task Worker and
+   * Reviewer only). */
+  readonly taskFields?: true;
   /** Override for local fixtures, e.g. `https://host.microsandbox.internal:8443`. */
   readonly baseUrl?: string;
   /** Opt-in Bash for the Worker only. Pre-approved through `--allowedTools`. */
@@ -664,6 +668,12 @@ export function claudeCodeCommand(
       task.prompt.includes("\0"))
   )
     throw new Error("Invalid prompt");
+  if (
+    task.taskFields !== undefined &&
+    (task.taskFields !== true ||
+      (task.role !== "Worker" && task.role !== "Reviewer"))
+  )
+    throw new Error("Invalid Task fields option");
   if (task.shell !== undefined && typeof task.shell !== "boolean")
     throw new Error("Invalid shell option");
   if (task.shell === true && task.role !== "Worker")
@@ -680,6 +690,7 @@ export function claudeCodeCommand(
     ...(credential ? toolList : []),
     ...(research ? [RESEARCH_MCP_TOOL] : []),
   ];
+  const promptAssignment = `prompt="${task.taskFields ? taskFieldsPrompt : ""}$1"`;
   const promptSetup =
     task.role === "Coordinator"
       ? `test "$(wc -c < /review/control.json)" -le 65536
@@ -687,9 +698,9 @@ export function claudeCodeCommand(
       : researcher
         ? ""
         : task.role === "Worker" && task.scopeRequest
-          ? `prompt="$1"'
+          ? `${promptAssignment}'
 ${workerScopeRequestInstruction}'`
-          : `prompt="$1"`;
+          : promptAssignment;
   const worker = task.role === "Worker";
   const configWorker = worker && (auth.mode === "external" || secretFile);
   const reviewNotes =

@@ -53,6 +53,8 @@ import {
   taskLifetimeMs,
   VERIFICATION_TAIL_LIMIT,
   WORKER_COMMIT_MESSAGE_BYTES,
+  TASK_FIELDS_FILE,
+  TASK_FIELDS_LIMIT,
   WORKER_HUMAN_PATH_RULES_LIMIT,
   WORKER_SCOPE_REQUEST_LIMIT,
   type SandboxCommand,
@@ -388,6 +390,8 @@ type EnvironmentCandidate = {
 
 type Plan = {
   readonly operatorInstruction?: Uint8Array;
+  /** Host-framed Task fields for the Worker and Reviewer, as data. */
+  readonly taskFields?: Uint8Array;
   /** The pinned Goal base can differ from the current integration head. */
   readonly instructionLayersBase?: string | null;
   readonly readProjectInstructions?: () => ProjectInstructionLayer | null;
@@ -892,6 +896,9 @@ export class ReviewedIntegration {
       ...(plan.operatorInstruction && {
         operatorInstruction: new Uint8Array(plan.operatorInstruction),
       }),
+      ...(plan.taskFields && {
+        taskFields: new Uint8Array(plan.taskFields),
+      }),
       ...(plan.path !== undefined ? { path: plan.path } : {}),
       ...(plan.tree !== undefined ? { tree: copyTree(plan.tree) } : {}),
       ...(plan.scopeGrowthGoalPaths && {
@@ -1163,7 +1170,7 @@ export class ReviewedIntegration {
         path: "scope-grants.json",
         bytes: Buffer.from(JSON.stringify(grants)),
       });
-    files.push(...this.#operatorFiles());
+    files.push(...(await this.#taskFieldsFiles()), ...this.#operatorFiles());
     if (this.#plan.tree)
       files.push({
         path: "candidate.message",
@@ -1235,6 +1242,26 @@ export class ReviewedIntegration {
       : [];
   }
 
+  async #taskFieldsFiles(): Promise<SandboxFile[]> {
+    const fields = this.#plan.taskFields;
+    if (!fields) return [];
+    if (fields.byteLength > TASK_FIELDS_LIMIT)
+      throw new Error("Task fields exceed the guest argument budget");
+    // Screen the Task text like any other host-delivered input, both as
+    // delivered and unescaped: JSON escapes can split a multi-line match.
+    const text = Buffer.from(fields).toString();
+    const strings: string[] = [];
+    JSON.parse(text.slice(text.indexOf("\n") + 1), (_, value: unknown) => {
+      if (typeof value === "string") strings.push(value);
+      return value;
+    });
+    await (this.#plan.scanCandidate ?? builtInCredentialScanner)(
+      fields,
+      ...strings,
+    );
+    return [{ path: TASK_FIELDS_FILE, bytes: new Uint8Array(fields) }];
+  }
+
   async #workerFiles(
     files: readonly SandboxFile[],
     instructions: RunInstructions | undefined,
@@ -1260,6 +1287,7 @@ export class ReviewedIntegration {
     return [
       ...(instructions?.files ?? []),
       ...filesWithRules,
+      ...(await this.#taskFieldsFiles()),
       ...this.#operatorFiles(),
       ...this.#suiteFiles(),
     ];

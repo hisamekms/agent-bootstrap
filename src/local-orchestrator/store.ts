@@ -200,6 +200,7 @@ import {
   type ResearchReport,
   type TaskContent,
 } from "./model.ts";
+import { taskContentTooLarge, taskSizeRecord } from "./task-fields.ts";
 import {
   goalDependencyCycle,
   pathsOverlap,
@@ -3643,7 +3644,7 @@ export class OrchestratorStore {
   ): PendingReceipt | RegisteredReceipt {
     const input = validateTaskContent(content);
     assertAvailableProposalActor(input);
-    if (input.supersedes !== undefined)
+    if (input.supersedes !== undefined || taskContentTooLarge(input))
       throw new OrchestratorStoreError("task-constraints");
     const source = parseOrigin(origin);
     return this.#write((at) => {
@@ -3694,7 +3695,12 @@ export class OrchestratorStore {
           "task.auto-registered",
           "task",
           taskId,
-          { proposalId: row.id, goalId: task.goalId, digest: row.digest },
+          {
+            proposalId: row.id,
+            goalId: task.goalId,
+            digest: row.digest,
+            size: taskSizeRecord(task),
+          },
           source.kind === "actor" ? source : {},
         );
         return freeze({
@@ -4204,7 +4210,7 @@ export class OrchestratorStore {
           "task.registered",
           "task",
           taskId,
-          { proposalId: id, goalId: task.goalId },
+          { proposalId: id, goalId: task.goalId, size: taskSizeRecord(task) },
           correlation,
         );
         return freeze({
@@ -5236,6 +5242,8 @@ export class OrchestratorStore {
     } catch {
       throw new OrchestratorStoreError("task-constraints");
     }
+    if (taskContentTooLarge(content))
+      throw new OrchestratorStoreError("task-constraints");
     if (contentDigest(content) === oldDigest)
       throw new OrchestratorStoreError("task-supersede-unchanged");
     return { content: { ...content, supersedes: task.id }, scopeDelta };
@@ -5637,6 +5645,7 @@ export class OrchestratorStore {
       this.#event(at, "task.registered", "task", replacementTaskId, {
         proposalId: row.id,
         goalId: task.goalId,
+        size: taskSizeRecord(content),
       });
       if (this.#taskPolicyOverride(task.id) === "human")
         this.#writeTaskIntegrationPolicy(
