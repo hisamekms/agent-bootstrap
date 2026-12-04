@@ -13,6 +13,10 @@ export type OutboundVerdict =
 
 export const OUTBOUND_SCREEN_MAX_INPUT_BYTES = 64 * 1024;
 const maxDecodedBytes = 256 * 1024;
+// Budget for the additional views generated from escaped transcript text and
+// the four base64 alignments of a pasted image.
+const volumeDecodedBytes = 128 * OUTBOUND_SCREEN_MAX_INPUT_BYTES;
+const volumeOperationLimit = 128 * 1024;
 const maxDecodeDepth = 4;
 const maxTextPasses = 4;
 const decodeTimeoutMs = 400;
@@ -24,10 +28,9 @@ const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /** Overlap for callers scanning a stream with the bounded message screen. */
 export function outboundScreenOverlap(knownSecrets: readonly Uint8Array[]) {
-  // Reserve half the input window for context around token matches (including
-  // delimiters and structured fields). Rules with unbounded whitespace, a
-  // custom regex, or repeated decoding can depend on more context than this.
-  let overlap = OUTBOUND_SCREEN_MAX_INPUT_BYTES / 2;
+  // Keep delimiters and context for ordinary token matches. Rules with
+  // unbounded whitespace, custom regexes, or repeated decoding may need more.
+  let overlap = 96;
   for (const { byteLength } of knownSecrets) {
     const length = Math.max(byteLength, windowBytes);
     // Bound exact bytes and indexed windows, padded base64/base64url and
@@ -322,9 +325,10 @@ class DecodeBudgetError extends Error {
 function* candidateViews(
   raw: string | Buffer,
   checkBudget: () => void,
+  decodedBytes: number,
 ): Generator<View> {
   const seen = new Set<string>();
-  let remaining = maxDecodedBytes;
+  let remaining = decodedBytes;
   let level: View[] = [makeView(raw)];
   seen.add(
     level[0]!.binary
@@ -573,10 +577,12 @@ export function createOutboundScreen({
   knownSecrets,
   scanner = builtInCredentialScanner,
   includeShortSecrets = false,
+  mode = "message",
 }: {
   knownSecrets: readonly Uint8Array[];
   scanner?: CredentialScanner;
   includeShortSecrets?: boolean;
+  mode?: "message" | "volume";
 }): ((text: string | Buffer) => Promise<OutboundVerdict>) & {
   readonly skippedKnownSecrets: number;
 } {
@@ -597,10 +603,17 @@ export function createOutboundScreen({
   }
 
   async function screen(text: string | Buffer): Promise<OutboundVerdict> {
-    const decodeDeadline = performance.now() + decodeTimeoutMs;
+    const volume = mode === "volume";
+    const decodeDeadline = volume
+      ? Infinity
+      : performance.now() + decodeTimeoutMs;
+    let operations = 0;
     const checkBudget = () => {
-      if (performance.now() >= decodeDeadline)
+      if (volume) {
+        if (++operations > volumeOperationLimit) throw new DecodeBudgetError();
+      } else if (performance.now() >= decodeDeadline) {
         throw new Error("Outbound decoding timed out");
+      }
     };
     const sources = new Set<string>();
     let suspiciousRule: string | undefined;
@@ -612,7 +625,11 @@ export function createOutboundScreen({
         return { kind: "secret", rule: "too-large" };
       }
       if (!known) return screenError();
-      for (const view of candidateViews(text, checkBudget)) {
+      for (const view of candidateViews(
+        text,
+        checkBudget,
+        volume ? volumeDecodedBytes : maxDecodedBytes,
+      )) {
         checkBudget();
         if (
           known.matches(view.bytes, checkBudget) ||
@@ -652,7 +669,12 @@ export function createOutboundScreen({
             : view.text;
         sources.add(source);
         sources.add(source.toLowerCase());
-        if (!suspiciousRule && !view.binary && suspiciousEntropy(view.text))
+        if (
+          !volume &&
+          !suspiciousRule &&
+          !view.binary &&
+          suspiciousEntropy(view.text)
+        )
           suspiciousRule = "high-entropy";
       }
       checkBudget();
@@ -666,18 +688,26 @@ export function createOutboundScreen({
 
     // A configured scanner runs operator regexes in its own bounded worker.
     // The outer deadline also covers scanners that fail to settle.
-    const scannerDeadline = performance.now() + scannerTimeoutMs;
+    const scannerDeadline = volume
+      ? Infinity
+      : performance.now() + scannerTimeoutMs;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
+      const done = (): OutboundVerdict =>
+        suspiciousRule
+          ? { kind: "suspicious", rule: suspiciousRule }
+          : { kind: "clean" };
+      if (volume) {
+        await scanner(...sources);
+        return done();
+      }
       const timeout = new Promise<OutboundVerdict>((resolve) => {
         timer = setTimeout(() => resolve(screenError()), scannerTimeoutMs);
       });
       return await Promise.race([
         scanner(...sources).then((): OutboundVerdict => {
           if (performance.now() >= scannerDeadline) return screenError();
-          return suspiciousRule
-            ? { kind: "suspicious", rule: suspiciousRule }
-            : { kind: "clean" };
+          return done();
         }),
         timeout,
       ]);

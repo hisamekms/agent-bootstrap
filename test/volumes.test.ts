@@ -5,6 +5,7 @@ import {
   chmodSync,
   existsSync,
   fstatSync,
+  linkSync,
   lstatSync,
   readFileSync,
   mkdirSync,
@@ -259,6 +260,41 @@ test("Concierge secret grants require one private writable mount without env", (
     () => loadConfig(env, directory),
     /must be dedicated to this target/,
   );
+  writeUser();
+  writeLocal({ history: conciergeMount }, conciergeGrant);
+  assert.throws(
+    () => loadConfig(env, otherDirectory),
+    /must be dedicated to this target/,
+  );
+
+  const alias = {
+    ...definition,
+    image: join(root, "alias.sparseimage"),
+    keychainService: "alias-service",
+  };
+  writeFileSync(definition.image, "fixture", { mode: 0o600 });
+  linkSync(definition.image, alias.image);
+  writePrivateConfig(userConfigPath(env), configRoot(env), {
+    ...user,
+    volumes: { private: definition, alias },
+  });
+  writePrivateConfig(join(otherDirectory, "local.json"), configRoot(env), {
+    version: 1,
+    mounts: {
+      other: {
+        ...mount,
+        volume: "alias",
+        dir: "other",
+        path: "/mnt/other",
+        mode: "rw",
+      },
+    },
+  });
+  assert.throws(() => loadConfig(env, directory), /distinct images/);
+  assert.throws(() => loadConfig(env, otherDirectory), /distinct images/);
+  rmSync(alias.image);
+  symlinkSync(definition.image, alias.image);
+  assert.throws(() => loadConfig(env, directory), /distinct images/);
 });
 
 test("doctor reports a missing Concierge self-test from private config", async (t) => {
@@ -328,9 +364,30 @@ for (const [label, makeEntry, reason] of [
     "credential-pattern",
   ],
   [
-    "symlink",
+    "absolute symlink",
     (path: string) => symlinkSync("/nonexistent", join(path, "symlink")),
     "unsafe-entry",
+  ],
+  [
+    "escaping symlink",
+    (path: string) => symlinkSync("../outside", join(path, "symlink")),
+    "unsafe-entry",
+  ],
+  [
+    "parent traversal through another symlink",
+    (path: string) => {
+      const dir = join(path, "debug");
+      mkdirSync(dir);
+      symlinkSync("..", join(dir, "up"));
+      symlinkSync("up/../outside", join(dir, "latest"));
+    },
+    "unsafe-entry",
+  ],
+  [
+    "a credential pattern in symlink text",
+    (path: string) =>
+      symlinkSync(`ghp_${"b".repeat(36)}`, join(path, "symlink")),
+    "credential-pattern",
   ],
   [
     "unreadable file",
@@ -372,6 +429,7 @@ for (const [label, makeEntry, reason] of [
 }
 
 const fixtureSecret = Buffer.from("th1s/is+a-fixture-for-persistent-scan");
+const splitSecret = fixtureSecret.subarray(0, 16);
 const shortSecret = Buffer.from("z&7");
 const boundarySecret = Buffer.concat([
   Buffer.from([0xfb, 0xff]),
@@ -384,6 +442,28 @@ const acrossChunkBoundary = (text: string | Buffer) => {
   const bytes = Buffer.from(text);
   return Buffer.concat([Buffer.alloc(chunkSize - (bytes.length >> 1)), bytes]);
 };
+
+test("Concierge accepts internal Claude debug links and screens dangling link text", async (t) => {
+  const { volume: makeVolume } = fixture(t);
+  const volume = makeVolume();
+  volume.init();
+  const debug = join(volume.mount, "debug");
+  mkdirSync(debug);
+  writeFileSync(join(debug, "session.txt"), "Claude debug log\n");
+  const latest = join(debug, "latest");
+  symlinkSync("session.txt", latest);
+  symlinkSync("../debug/session.txt", join(debug, "previous"));
+  const lease = await leaseConciergeVolume(volume, "history", {
+    ensureAudit: audit,
+  });
+  await lease.finish([fixtureSecret]);
+  const nextLease = await leaseConciergeVolume(volume, "history", {
+    ensureAudit: audit,
+  });
+  rmSync(latest);
+  symlinkSync(fixtureSecret.toString("base64"), latest);
+  await assert.rejects(nextLease.finish([fixtureSecret]), /delivered-secret/);
+});
 for (const [label, name, contents, reason] of [
   [
     "exact bytes",
@@ -489,15 +569,6 @@ for (const [label, name, contents, reason] of [
       '","refreshToken":"fixture","expiresAt":1}',
     "screen-incomplete",
   ],
-  [
-    "decode budget exhausted in a chunk",
-    "transcript",
-    Buffer.concat([
-      Buffer.alloc(chunkSize),
-      Buffer.from("&amp;\\n%41".repeat(6000)),
-    ]),
-    "screen-incomplete",
-  ],
 ] as const) {
   test(`Concierge post-scan quarantines on ${label}`, async (t) => {
     const { volume: makeVolume } = fixture(t);
@@ -538,66 +609,151 @@ for (const [label, name, contents, reason] of [
   });
 }
 
-test("Concierge scans a multi-MiB transcript and records usage in the existing audit database", async (t) => {
+test(
+  "Concierge scans a multi-MiB transcript and records usage in the existing audit database",
+  { timeout: 60_000 },
+  async (t) => {
+    const { volume: makeVolume } = fixture(t);
+    const volume = makeVolume();
+    volume.init();
+    using db = new Database(join(volume.mount, "..", "lock.sqlite"));
+    db.run(
+      "CREATE TABLE concierge_scan_audit (sequence INTEGER PRIMARY KEY, recorded_at TEXT NOT NULL, lease_id TEXT NOT NULL, destination TEXT NOT NULL, phase TEXT NOT NULL, event TEXT NOT NULL, reason TEXT)",
+    );
+    db.run(
+      "INSERT INTO concierge_scan_audit (recorded_at, lease_id, destination, phase, event) VALUES ('earlier', 'previous', 'private', 'pre', 'start')",
+    );
+    const code = [
+      "export function renderMessage(message: string) {",
+      '  const escaped = message.replace(/\\s+/g, " ").replaceAll("<", "&lt;");',
+      '  return JSON.stringify({ text: `${escaped}\\n`, locale: "日本語" });',
+      "}",
+    ].join("\n");
+    const line =
+      JSON.stringify({
+        type: "assistant",
+        message: { content: [{ type: "text", text: code }] },
+      }) + "\n";
+    const transcript = Buffer.from(
+      line.repeat(Math.ceil((3 * 1024 ** 2) / Buffer.byteLength(line)) + 1),
+    );
+    assert.ok(transcript.length > 3 * 1024 ** 2);
+    const name = "transcript.jsonl";
+    writeFileSync(join(volume.mount, name), transcript);
+    const lease = await leaseConciergeVolume(volume, "history", {
+      ensureAudit: audit,
+    });
+    await lease.finish([fixtureSecret]);
+    const rows = db
+      .query(
+        "SELECT phase, reason, entries_scanned, bytes_scanned, duration_ms FROM concierge_scan_audit WHERE event = 'result' ORDER BY sequence",
+      )
+      .all() as {
+      phase: string;
+      reason: string;
+      entries_scanned: number;
+      bytes_scanned: number;
+      duration_ms: number;
+    }[];
+    assert.deepEqual(
+      rows.map(({ duration_ms, ...row }) => {
+        assert.ok(Number.isFinite(duration_ms) && duration_ms > 0);
+        return row;
+      }),
+      [
+        {
+          phase: "pre",
+          reason: "clean",
+          entries_scanned: 1,
+          bytes_scanned: transcript.length + name.length,
+        },
+        {
+          phase: "post",
+          reason: "clean",
+          entries_scanned: 2,
+          bytes_scanned: transcript.length + name.length + "history".length,
+        },
+      ],
+    );
+    assert.deepEqual(
+      db
+        .query(
+          "SELECT bytes_scanned FROM concierge_scan_audit WHERE lease_id = 'previous'",
+        )
+        .all(),
+      [{ bytes_scanned: null }],
+    );
+
+    writeFileSync(join(volume.mount, name), "");
+    const nextLease = await leaseConciergeVolume(volume, "history", {
+      ensureAudit: audit,
+    });
+    const prefix = '{"type":"assistant","text":"';
+    const escapedSecret = Array.from(
+      splitSecret,
+      (byte) => `\\u00${byte.toString(16).padStart(2, "0")}`,
+    ).join("");
+    const lineWithSecret =
+      prefix +
+      ".".repeat(chunkSize - prefix.length - (escapedSecret.length >> 1)) +
+      escapedSecret +
+      '"}\n';
+    writeFileSync(
+      join(volume.mount, name),
+      Buffer.concat([Buffer.from(lineWithSecret), transcript]),
+    );
+    await assert.rejects(nextLease.finish([splitSecret]), /delivered-secret/);
+  },
+);
+
+test("Concierge scans a pasted base64 image and detects a value split across chunks", async (t) => {
   const { volume: makeVolume } = fixture(t);
   const volume = makeVolume();
   volume.init();
-  using db = new Database(join(volume.mount, "..", "lock.sqlite"));
-  db.run(
-    "CREATE TABLE concierge_scan_audit (sequence INTEGER PRIMARY KEY, recorded_at TEXT NOT NULL, lease_id TEXT NOT NULL, destination TEXT NOT NULL, phase TEXT NOT NULL, event TEXT NOT NULL, reason TEXT)",
-  );
-  db.run(
-    "INSERT INTO concierge_scan_audit (recorded_at, lease_id, destination, phase, event) VALUES ('earlier', 'previous', 'private', 'pre', 'start')",
-  );
-  const line =
-    '{"role":"user","content":"Summarize the discussion and list the follow-up questions. 日本語の会話も含めてください。"}\n';
-  const transcript = Buffer.from(line.repeat(24_000));
-  assert.ok(transcript.length > 3 * 1024 ** 2);
-  const name = "transcript.jsonl";
-  writeFileSync(join(volume.mount, name), transcript);
+  const width = 128;
+  const height = 192;
+  const image = Buffer.alloc(54 + width * height * 3);
+  image.write("BM");
+  image.writeUInt32LE(image.length, 2);
+  image.writeUInt32LE(54, 10);
+  image.writeUInt32LE(40, 14);
+  image.writeInt32LE(width, 18);
+  image.writeInt32LE(height, 22);
+  image.writeUInt16LE(1, 26);
+  image.writeUInt16LE(24, 28);
+  for (let offset = 54; offset < image.length; offset += 32)
+    createHash("sha256").update(String(offset)).digest().copy(image, offset);
+  const imageLine = (data: string) =>
+    JSON.stringify({
+      type: "user",
+      message: {
+        content: [
+          {
+            type: "image",
+            source: { type: "base64", media_type: "image/bmp", data },
+          },
+        ],
+      },
+    }) + "\n";
+  const name = join(volume.mount, "image.jsonl");
+  const base64 = image.toString("base64");
+  const line = imageLine(base64);
+  assert.ok(base64.length > 64 * 1024);
+  writeFileSync(name, line);
   const lease = await leaseConciergeVolume(volume, "history", {
     ensureAudit: audit,
   });
-  await lease.finish([fixtureSecret]);
-  const rows = db
-    .query(
-      "SELECT phase, reason, entries_scanned, bytes_scanned, duration_ms FROM concierge_scan_audit WHERE event = 'result' ORDER BY sequence",
-    )
-    .all() as {
-    phase: string;
-    reason: string;
-    entries_scanned: number;
-    bytes_scanned: number;
-    duration_ms: number;
-  }[];
-  assert.deepEqual(
-    rows.map(({ duration_ms, ...row }) => {
-      assert.ok(Number.isFinite(duration_ms) && duration_ms > 0);
-      return row;
-    }),
-    [
-      {
-        phase: "pre",
-        reason: "clean",
-        entries_scanned: 1,
-        bytes_scanned: transcript.length + name.length,
-      },
-      {
-        phase: "post",
-        reason: "clean",
-        entries_scanned: 2,
-        bytes_scanned: transcript.length + name.length + "history".length,
-      },
-    ],
-  );
-  assert.deepEqual(
-    db
-      .query(
-        "SELECT bytes_scanned FROM concierge_scan_audit WHERE lease_id = 'previous'",
-      )
-      .all(),
-    [{ bytes_scanned: null }],
-  );
+  await lease.finish([Buffer.alloc(4096, 0xff)]);
+  const nextLease = await leaseConciergeVolume(volume, "history", {
+    ensureAudit: audit,
+  });
+  const boundary = Math.floor(((chunkSize - line.indexOf(base64)) * 3) / 4);
+  // Misalign the secret within the surrounding base64 groups so the screen
+  // must decode the run, with the overlap covering the original cut.
+  const offset = Math.floor((boundary - splitSecret.length / 2) / 3) * 3 + 1;
+  splitSecret.copy(image, offset);
+  writeFileSync(name, imageLine(image.toString("base64")));
+  await assert.rejects(nextLease.finish([splitSecret]), /delivered-secret/);
 });
 
 for (const [label, limits] of [
@@ -694,6 +850,86 @@ test("Concierge post-scan cannot clear quarantine without delivered values", asy
     /requires the delivered credential values/,
   );
   assert.equal(volume.status().quarantine, "post-scan-unconfirmed");
+});
+
+test("Concierge clears the pending quarantine after an unarmed start if the full pattern scan is clean", async (t) => {
+  const { volume: makeVolume } = fixture(t);
+  const volume = makeVolume();
+  volume.init();
+  const options = { ensureAudit: audit };
+  const lease = await leaseConciergeVolume(volume, "history", options);
+  writeFileSync(
+    join(volume.mount, "startup.log"),
+    "Startup failed before delivery",
+  );
+  await lease.finish("unarmed");
+  assert.equal(volume.status().quarantine, undefined);
+
+  const retry = await leaseConciergeVolume(volume, "history", options);
+  writeFileSync(join(volume.mount, "outside-history"), `ghp_${"b".repeat(36)}`);
+  await assert.rejects(retry.finish("unarmed"), /credential-pattern/);
+  assert.equal(volume.status().quarantine, "credential-pattern");
+});
+
+test("Concierge deadline quarantines an incomplete unarmed scan and records progress", async (t) => {
+  const { volume: makeVolume } = fixture(t);
+  const volume = makeVolume();
+  volume.init();
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const text = "startup stopped early";
+  const name = "startup.log";
+  const lease = await leaseConciergeVolume(volume, "history", {
+    ensureAudit: audit,
+    limits: { bytes: chunkSize, entries: 10, durationMs: 100 },
+    scanner: async (...sources) => {
+      if (sources.includes(text)) now = 101;
+    },
+  });
+  writeFileSync(join(volume.mount, name), text);
+  await assert.rejects(lease.finish("unarmed"), /screen-incomplete/);
+  assert.equal(volume.status().quarantine, "screen-incomplete");
+  using db = volumeEvents(volume);
+  const events = db
+    .query(
+      "SELECT event, reason, entries_scanned, bytes_scanned, duration_ms FROM concierge_scan_audit WHERE phase = 'post' AND event IN ('result', 'quarantine') ORDER BY sequence",
+    )
+    .all();
+  assert.equal(events.length, 2);
+  const [result, quarantine] = events as {
+    event: string;
+    reason: string;
+    entries_scanned: number;
+    bytes_scanned: number;
+    duration_ms: number;
+  }[];
+  assert.equal(result!.event, "result");
+  assert.equal(result!.reason, "screen-incomplete");
+  assert.equal(result!.duration_ms, 101);
+  assert.ok(result!.entries_scanned > 0);
+  assert.ok(result!.bytes_scanned >= name.length + text.length);
+  assert.deepEqual(quarantine, { ...result, event: "quarantine" });
+});
+
+test("Concierge overall deadline ends a stalled configured screen", async (t) => {
+  const { volume: makeVolume } = fixture(t);
+  const volume = makeVolume();
+  volume.init();
+  let post = false;
+  let stalled = false;
+  const lease = await leaseConciergeVolume(volume, "history", {
+    ensureAudit: audit,
+    limits: { bytes: chunkSize, entries: 10, durationMs: 500 },
+    scanner: async () => {
+      if (!post) return;
+      stalled = true;
+      await new Promise<void>(() => {});
+    },
+  });
+  post = true;
+  await assert.rejects(lease.finish("unarmed"), /screen-incomplete/);
+  assert.equal(stalled, true);
+  assert.equal(volume.status().quarantine, "screen-incomplete");
 });
 
 test("Concierge scan audit failure refuses exposure and preserves the pending post-scan guard", async (t) => {

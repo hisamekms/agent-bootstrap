@@ -1,6 +1,7 @@
 import { constants } from "node:fs";
-import { lstat, open, readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, open, readdir, readlink } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
+import { clearTimeout, setTimeout } from "node:timers";
 import {
   createLoginStateCheck,
   type CredentialScanner,
@@ -21,9 +22,11 @@ import {
 interface ScanLimits {
   readonly entries: number;
   readonly bytes: number;
+  readonly durationMs?: number;
 }
 
 const scanLimits: ScanLimits = { entries: 200_000, bytes: 2 * 1024 ** 3 };
+const scanDurationMs = 30 * 60 * 1000;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const maxUtf8ContinuationBytes = 3;
 
@@ -45,11 +48,30 @@ function utf8Boundary(bytes: Buffer, cut: number): number {
   return lead >= 0xc2 && lead <= 0xf4 ? start : cut;
 }
 
+function safeLinkTarget(parent: string, target: string): boolean {
+  if (isAbsolute(target)) return false;
+  let depth = parent ? parent.split("/").length : 0;
+  let descended = false;
+  for (const part of target.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      // A preceding component could itself be a link to a shallower path.
+      // Check parent traversal only while still in the link's real ancestors.
+      if (descended || depth === 0) return false;
+      depth--;
+    } else {
+      descended = true;
+    }
+  }
+  return true;
+}
+
 async function scanVolume(
   root: string,
   knownSecrets: readonly Uint8Array[],
   limits: ScanLimits,
   usage: Pick<ConciergeScanUsage, "entriesScanned" | "bytesScanned">,
+  deadline: number,
   scanner?: CredentialScanner,
 ): Promise<ConciergeScanFailure | "clean"> {
   const chunkSize = OUTBOUND_SCREEN_MAX_INPUT_BYTES;
@@ -57,12 +79,24 @@ async function scanVolume(
   const screen = createOutboundScreen({
     knownSecrets,
     includeShortSecrets: true,
+    mode: "volume",
     ...(scanner && { scanner }),
   });
   async function inspect(
     bytes: Buffer,
   ): Promise<ConciergeScanFailure | undefined> {
-    const verdict = await screen(bytes);
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return "screen-incomplete";
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const verdict = await (scanner
+      ? Promise.race([
+          new Promise<undefined>((resolve) => {
+            timer = setTimeout(() => resolve(undefined), remaining);
+          }),
+          screen(bytes),
+        ]).finally(() => clearTimeout(timer))
+      : screen(bytes));
+    if (!verdict || performance.now() >= deadline) return "screen-incomplete";
     if (verdict.kind !== "secret") return;
     switch (verdict.rule) {
       case "known-secret":
@@ -85,12 +119,14 @@ async function scanVolume(
     const initial = await inspect(Buffer.alloc(0));
     if (initial) return initial;
     while (pending.length) {
+      if (performance.now() >= deadline) return "screen-incomplete";
       const relative = pending.pop()!;
       const path = join(root, relative);
       const names = await readdir(path, { encoding: "buffer" });
       if (usage.entriesScanned + names.length > limits.entries)
         return "size-budget";
       for (const bytes of names) {
+        if (performance.now() >= deadline) return "screen-incomplete";
         usage.entriesScanned++;
         const name = utf8.decode(bytes);
         const child = join(relative, name);
@@ -105,6 +141,17 @@ async function scanVolume(
         const entry = join(root, child);
         const info = await lstat(entry);
         if (info.dev !== rootInfo.dev) return "unsafe-entry";
+        if (info.isSymbolicLink()) {
+          const target = await readlink(entry, { encoding: "buffer" });
+          if (usage.bytesScanned + target.length > limits.bytes)
+            return "size-budget";
+          usage.bytesScanned += target.length;
+          const hit = await inspect(target);
+          if (!safeLinkTarget(relative, utf8.decode(target)))
+            return "unsafe-entry";
+          if (hit) return hit;
+          continue;
+        }
         if (info.isDirectory()) {
           pending.push(child);
           continue;
@@ -145,6 +192,7 @@ async function scanVolume(
               const length = Math.min(contents.length, info.size - offset);
               let filled = 0;
               while (filled < length) {
+                if (performance.now() >= deadline) return "screen-incomplete";
                 const { bytesRead } = await handle.read(
                   contents,
                   filled,
@@ -183,7 +231,7 @@ async function scanVolume(
         }
       }
     }
-    return "clean";
+    return performance.now() >= deadline ? "screen-incomplete" : "clean";
   } catch {
     return "unreadable-entry";
   }
@@ -225,8 +273,18 @@ export async function leaseConciergeVolume(
     try {
       if (values !== undefined) {
         lease.verifyRoot();
-        reason = await scanVolume(volume.mount, values, limits, usage, scanner);
+        const scanDeadline = started + (limits.durationMs ?? scanDurationMs);
+        reason = await scanVolume(
+          volume.mount,
+          values,
+          limits,
+          usage,
+          scanDeadline,
+          scanner,
+        );
         lease.verifyRoot();
+        if (reason === "clean" && performance.now() >= scanDeadline)
+          reason = "screen-incomplete";
       }
     } catch {
       reason = "attachment-unverified";
@@ -268,15 +326,18 @@ export async function leaseConciergeVolume(
   }
   return {
     directory,
-    /** Call after confirmed VM shutdown with every value delivered to that VM. */
-    async finish(delivered: readonly Uint8Array[]) {
+    /** After confirmed shutdown, supply every delivered value or confirm that
+     * startup stopped before any delivery channel was armed. */
+    async finish(delivered: readonly Uint8Array[] | "unarmed") {
       end();
       try {
         lease.recordConciergeScan({ phase: "post", event: "start" });
         const result = await scan(
-          !delivered.length || delivered.some((value) => !value.byteLength)
-            ? undefined
-            : delivered,
+          delivered === "unarmed"
+            ? []
+            : !delivered.length || delivered.some((value) => !value.byteLength)
+              ? undefined
+              : delivered,
         );
         lease.recordConciergeScan({
           phase: "post",

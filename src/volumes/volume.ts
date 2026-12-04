@@ -762,7 +762,7 @@ export class Volume {
       [reason],
     );
     if (scan.phase === "post" && scan.event === "result")
-      append("quarantine", reason);
+      append("quarantine", reason, scan.usage);
   }
 
   async #acquire(
