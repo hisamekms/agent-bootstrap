@@ -23,6 +23,10 @@ import {
   workplaceStopControls,
 } from "../src/operator-ui/web/panel.ts";
 import type { WorkplaceChannel } from "../src/operator-ui/web/channel.ts";
+import type {
+  ViewHistory,
+  ViewHistoryState,
+} from "../src/operator-ui/web/view-history.ts";
 import {
   aiPending,
   countYourTurn,
@@ -8359,4 +8363,325 @@ test("memory panel protects drafts, isolates text, and supports recovery actions
     assert.match(root.visibleText, message);
     assert.equal(calls.at(-1)?.[0], "memory.markSeen");
   }
+});
+
+function sessionHistory() {
+  const entries: unknown[] = [];
+  let index = -1;
+  const history: ViewHistory = {
+    push(state) {
+      entries.splice(index + 1);
+      entries.push(structuredClone(state));
+      index++;
+    },
+    replace(state) {
+      if (index < 0) index = 0;
+      entries[index] = structuredClone(state);
+    },
+  };
+  const screens = () =>
+    entries.map((entry) => (entry as ViewHistoryState).workplaceView);
+  return {
+    history,
+    screens,
+    get index() {
+      return index;
+    },
+    back(host: { restore(state: unknown): void }) {
+      assert.ok(index > 0);
+      host.restore(structuredClone(entries[--index]));
+    },
+    forward(host: { restore(state: unknown): void }) {
+      assert.ok(index < entries.length - 1);
+      host.restore(structuredClone(entries[++index]));
+    },
+  };
+}
+
+test("browser back and forward move between Goal list, Goal, Task, and tabs", async (t) => {
+  const { click, elements } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const requests: (keyof Methods)[] = [];
+  const session = sessionHistory();
+  const host = createHostPanel(
+    {
+      socket: { readyState: 1 },
+      async request<M extends keyof Methods>(
+        method: M,
+        params: Methods[M]["params"],
+      ) {
+        requests.push(method);
+        return methods[method](params);
+      },
+    } as unknown as WorkplaceChannel,
+    undefined,
+    undefined,
+    session.history,
+  );
+  const goals = elements.get("goal-content")!;
+  host.connect();
+  await settle();
+  assert.deepEqual(session.screens(), [{ tab: "goals" }]);
+
+  click("goal-G1", goals);
+  await settle();
+  const task = methods["goal.get"]({ id: "G1" }).tasks.find(
+    ({ ref }) => ref === "G1-7",
+  )!;
+  click("task-G1-7", goals);
+  await settle();
+  assert.deepEqual(session.screens(), [
+    { tab: "goals" },
+    { tab: "goals", goalId: "goal-G1" },
+    { tab: "goals", goalId: "goal-G1", taskId: task.id },
+  ]);
+  const heading = () => goals.querySelector("h1")?.visibleText ?? "";
+  assert.equal(heading(), task.title);
+
+  session.back(host);
+  await settle();
+  assert.equal(heading(), methods["goal.get"]({ id: "G1" }).title);
+  session.back(host);
+  await settle();
+  assert.ok(goals.find(({ dataset }) => dataset.focusKey === "goal-G1"));
+  assert.equal(
+    goals.find(({ dataset }) => dataset.focusKey === "back-list"),
+    undefined,
+  );
+  session.forward(host);
+  await settle();
+  assert.equal(heading(), methods["goal.get"]({ id: "G1" }).title);
+  // Moving through history never adds entries.
+  assert.equal(session.screens().length, 3);
+  assert.equal(session.index, 1);
+
+  // A new screen after going back replaces the forward entries.
+  elements.get("tab-decisions")!.dispatchEvent(new Event("click"));
+  await settle();
+  elements.get("tab-decisions")!.dispatchEvent(new Event("click"));
+  host.show("decisions");
+  elements.get("decision-history-open")!.dispatchEvent(new Event("click"));
+  await settle();
+  elements.get("tab-problems")!.dispatchEvent(new Event("click"));
+  await settle();
+  assert.deepEqual(session.screens(), [
+    { tab: "goals" },
+    { tab: "goals", goalId: "goal-G1" },
+    { tab: "decisions" },
+    { tab: "decisions", history: true },
+    { tab: "problems" },
+  ]);
+  session.back(host);
+  assert.equal(elements.get("decisions")!.hidden, false);
+  assert.equal(elements.get("decision-history-view")!.hidden, false);
+  assert.equal(elements.get("decision-queue")!.hidden, true);
+  session.back(host);
+  assert.equal(elements.get("decision-history-view")!.hidden, true);
+  assert.equal(elements.get("decision-queue")!.hidden, false);
+  assert.equal(
+    elements.get("tab-decisions")!.attributes.get("aria-selected"),
+    "true",
+  );
+  session.forward(host);
+  session.forward(host);
+  assert.equal(elements.get("problems")!.hidden, false);
+  assert.equal(session.screens().length, 5);
+
+  // Settings are not a screen of their own.
+  elements.get("settings-toggle")!.dispatchEvent(new Event("click"));
+  host.closeSettings();
+  assert.equal(session.screens().length, 5);
+  assert.ok(!requests.includes("goal.discard"));
+});
+
+test("browser history falls back to the Goal list for unknown screens", async (t) => {
+  const { elements } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const session = sessionHistory();
+  const host = createHostPanel(
+    {
+      socket: { readyState: 1 },
+      async request<M extends keyof Methods>(
+        method: M,
+        params: Methods[M]["params"],
+      ) {
+        return methods[method](params);
+      },
+    } as unknown as WorkplaceChannel,
+    undefined,
+    undefined,
+    session.history,
+  );
+  const goals = elements.get("goal-content")!;
+  host.connect();
+  await settle();
+  elements.get("tab-problems")!.dispatchEvent(new Event("click"));
+  await settle();
+  for (const state of [
+    null,
+    { workplaceView: { tab: "settings" } },
+    { workplaceView: { tab: "goals", goalId: "has space" } },
+  ]) {
+    elements.get("tab-problems")!.dispatchEvent(new Event("click"));
+    host.restore(state);
+    await settle();
+    await settle();
+    assert.equal(elements.get("goals")!.hidden, false, JSON.stringify(state));
+    assert.deepEqual(session.screens().at(session.index), { tab: "goals" });
+  }
+  for (const workplaceView of [
+    { tab: "goals", goalId: "goal-missing" },
+    { tab: "goals", goalId: "goal-G1", taskId: "task-missing" },
+    { tab: "goals", goalId: "<script>" },
+  ]) {
+    host.restore({ workplaceView });
+    await settle();
+    await settle();
+    assert.deepEqual(session.screens().at(session.index), { tab: "goals" });
+    assert.equal(
+      goals.find(({ dataset }) => dataset.focusKey === "back-list"),
+      undefined,
+    );
+    assert.ok(goals.find(({ dataset }) => dataset.focusKey === "goal-G1"));
+  }
+
+  // A restored screen that has loaded is not replaced when its Goal goes away.
+  host.restore({ workplaceView: { tab: "goals", goalId: "goal-G2" } });
+  await settle();
+  await settle();
+  assert.ok(goals.find(({ dataset }) => dataset.focusKey === "back-list"));
+  const get = methods["goal.get"];
+  methods["goal.get"] = () => {
+    throw new Error("not-found");
+  };
+  await host.refresh();
+  await settle();
+  methods["goal.get"] = get;
+  assert.ok(goals.find(({ dataset }) => dataset.focusKey === "back-list"));
+  assert.match(goals.visibleText, /取得できませんでした/);
+});
+
+test("browser back cancels a pending confirmation without answering it", async (t) => {
+  const { click, findAction, elements, inbox } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  methods["goal.get"]({ id: "G3" }).discardWithoutPr = true;
+  const requests: (keyof Methods)[] = [];
+  const session = sessionHistory();
+  const host = createHostPanel(
+    {
+      socket: { readyState: 1 },
+      allowHostChecks: true,
+      async request<M extends keyof Methods>(
+        method: M,
+        params: Methods[M]["params"],
+      ) {
+        requests.push(method);
+        return methods[method](params);
+      },
+    } as unknown as WorkplaceChannel,
+    undefined,
+    undefined,
+    session.history,
+  );
+  const goals = elements.get("goal-content")!;
+  host.connect();
+  await settle();
+  click("goal-G3", goals);
+  await settle();
+  chooseOperation(goals, "Goal", "Goal を取り消す");
+  click("discard-nopr:goal-G3", goals);
+  await settle();
+  assert.ok(findAction("discard-nopr:goal-G3:confirm", goals));
+  session.back(host);
+  await settle();
+  session.forward(host);
+  await settle();
+  assert.equal(findAction("discard-nopr:goal-G3:confirm", goals), undefined);
+  assert.equal(goals.querySelector("[data-operator-confirming]"), undefined);
+
+  // A decision being confirmed in the queue is closed, not answered.
+  elements.get("decisions")!.append(inbox);
+  elements.get("tab-decisions")!.dispatchEvent(new Event("click"));
+  await settle();
+  const card = methods["inbox.list"]({}).find(
+    (item) => "answer" in item && item.answer.kind !== "host-check",
+  )!;
+  const confirming = () =>
+    inbox
+      .querySelectorAll(".confirm")
+      .some((node) => !node.hidden && node.isConnected);
+  click(`reject:${card.id}`, inbox);
+  await settle();
+  assert.ok(confirming());
+  session.back(host);
+  await settle();
+  assert.equal(confirming(), false);
+  assert.equal(inbox.querySelector("[data-operator-confirming]"), undefined);
+  session.forward(host);
+  await settle();
+  assert.equal(confirming(), false);
+
+  // A host check returns from history, read again from the host.
+  const check = "inbox-proposal-host-check-1";
+  click(`detail:${check}`, inbox);
+  await settle();
+  const detail = elements.get("host-check-detail")!;
+  assert.equal(detail.hidden, false);
+  const entry = session.screens().at(-1)!;
+  assert.equal(entry.hostCheck?.id, "proposal-host-check-1");
+  assert.deepEqual(entry.hostCheck?.back, { tab: "decisions" });
+  session.back(host);
+  await settle();
+  assert.equal(detail.hidden, true);
+  const reads = requests.filter((method) => method === "proposal.get").length;
+  session.forward(host);
+  await settle();
+  assert.equal(detail.hidden, false);
+  assert.ok(findAction("host-check:approve", detail));
+  assert.equal(
+    requests.filter((method) => method === "proposal.get").length,
+    reads + 1,
+  );
+  click("host-check:back", detail);
+  await settle();
+  assert.deepEqual(session.screens().at(-1), { tab: "decisions" });
+  assert.ok(
+    !requests.some((method) =>
+      ["goal.discard", "proposal.answer", "inbox.answer"].includes(method),
+    ),
+  );
+
+  // A check that changed since its entry was made offers no approval.
+  session.back(host);
+  await settle();
+  host.restore({
+    workplaceView: {
+      ...entry,
+      hostCheck: { ...entry.hostCheck, digest: "b".repeat(64) },
+    },
+  });
+  await settle();
+  assert.equal(detail.hidden, false);
+  assert.equal(findAction("host-check:approve", detail), undefined);
+  assert.match(detail.visibleText, /内容が変わりました/);
+
+  // An answered check replaces its own entry instead of adding another.
+  host.restore({ workplaceView: entry });
+  await settle();
+  assert.deepEqual(session.screens().at(session.index), entry);
+  const before = session.screens().length;
+  click("host-check:reject", detail);
+  await settle();
+  assert.ok(requests.includes("proposal.answer"));
+  assert.equal(session.screens().length, before);
+  assert.deepEqual(session.screens().at(session.index), { tab: "decisions" });
 });

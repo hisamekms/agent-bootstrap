@@ -78,6 +78,18 @@ import {
 
 import { icon, visual, workStateMark } from "./icons.ts";
 import {
+  normalize,
+  tabs,
+  viewFromState,
+  viewKey,
+  viewState,
+  type BaseView,
+  type HostCheckView,
+  type Tab,
+  type View,
+  type ViewHistory,
+} from "./view-history.ts";
+import {
   compareWorkStates,
   goalProgressFraction,
   goalWorkState,
@@ -9033,15 +9045,6 @@ function problemCard(
   return card;
 }
 
-const tabs = ["goals", "decisions", "problems"] as const;
-type Tab = (typeof tabs)[number];
-type View = {
-  tab: Tab;
-  goalId?: string;
-  taskId?: string;
-  history?: true;
-  hostCheck?: true;
-};
 const settingsSections = {
   delegation: "delegation",
   memory: "memory-settings",
@@ -9056,6 +9059,7 @@ export function createHostPanel(
   channel?: WorkplaceChannel,
   focusConcierge = () => {},
   openNotifications = () => {},
+  viewHistory?: ViewHistory,
 ) {
   const notice = element("inbox-notice");
   const handoffNotice = element("memory-handoff-notice");
@@ -9200,6 +9204,10 @@ export function createHostPanel(
     lifecycleNotice.hidden = !lifecycleNotice.childElementCount;
   }
   let view: View = { tab: "goals" };
+  // The screen of the current history entry, so an unchanged screen is not
+  // pushed twice, and the screen restored from history until it has loaded.
+  let historyKey = viewKey(view);
+  let restoredView: View | undefined;
   let settings: SettingsSection | undefined;
   let settingsTrigger: HTMLElement | undefined;
   let previousView = "";
@@ -10527,7 +10535,18 @@ export function createHostPanel(
     return [nav];
   }
 
-  function navigate(next: View, decisionId?: string, fromGoalSwitcher = false) {
+  function navigate(
+    next: View,
+    decisionId?: string,
+    fromGoalSwitcher = false,
+    record: "push" | "replace" | "none" = "push",
+  ) {
+    const key = viewKey(next);
+    if (record === "replace") viewHistory?.replace(viewState(next));
+    else if (record === "push" && key !== historyKey)
+      viewHistory?.push(viewState(next));
+    historyKey = key;
+    restoredView = undefined;
     now.close(false);
     leaveWorkplaceSettings();
     settings = undefined;
@@ -10580,14 +10599,31 @@ export function createHostPanel(
 
   async function showHostCheck(
     expected: Pick<AnswerableProposal, "id" | "digest">,
-    back: View,
+    from: View,
     source: { itemId?: string; goalId?: string; title?: string },
+    record: "push" | "none" = "push",
   ) {
     if (!channel) return;
-    const current: View = { tab: "decisions", hostCheck: true };
+    // A check opened from another check returns where that one would.
+    const back: BaseView = from.hostCheck
+      ? from.hostCheck.back
+      : (normalize(from) as BaseView);
+    const hostCheck: HostCheckView = {
+      id: expected.id,
+      digest: expected.digest,
+      ...(source.itemId !== undefined && { itemId: source.itemId }),
+      ...(source.goalId !== undefined && { goalId: source.goalId }),
+      back,
+    };
+    const current: View = { tab: "decisions", hostCheck };
     const panel = element("host-check-detail");
-    const goBack = () =>
-      navigate(back, back.tab === "decisions" ? source.itemId : undefined);
+    const goBack = (record: "push" | "replace" = "push") =>
+      navigate(
+        back,
+        back.tab === "decisions" ? source.itemId : undefined,
+        false,
+        record,
+      );
     const backButton = action(
       back.tab === "goals"
         ? back.taskId
@@ -10595,12 +10631,12 @@ export function createHostPanel(
           : "← Goal"
         : "← 判断待ち",
       "host-check:back",
-      goBack,
+      () => goBack(),
       "link",
     );
     inbox?.cancelConfirmation(element("decisions"));
     updateHostCheck = undefined;
-    navigate(current);
+    navigate(current, undefined, false, record);
     panel.replaceChildren(backButton, empty("検査の詳細を読み込み中…"));
     backButton.focus();
     const socket = channel.socket;
@@ -10646,7 +10682,8 @@ export function createHostPanel(
             params.decision === "approve"
               ? "ホスト検査の承認を記録しました。"
               : "ホスト検査の却下を記録しました。";
-          goBack();
+          // The answered check is not a screen to come back to.
+          goBack("replace");
         },
       );
       updateHostCheck = form.update;
@@ -10959,6 +10996,13 @@ export function createHostPanel(
             "ja-JP",
           );
         if (current !== view || section !== settings) continue;
+        // Once a restored screen has loaded, it behaves like any other.
+        if (
+          current === restoredView &&
+          ((goal.status === "fulfilled" && goal.value) ||
+            (task.status === "fulfilled" && task.value))
+        )
+          restoredView = undefined;
         updateHostCheck?.();
         if (reads.some(({ status }) => status === "rejected"))
           notice.textContent = "作業の状況を一部更新できませんでした。";
@@ -11380,6 +11424,19 @@ export function createHostPanel(
             ],
             () => renderGoalList(human),
           );
+        } else if (
+          goalTab &&
+          current === restoredView &&
+          [goal, task].some(
+            (result) =>
+              result.status === "rejected" &&
+              result.reason instanceof Error &&
+              (result.reason.message === "not-found" ||
+                result.reason.message === "invalid-params"),
+          )
+        ) {
+          // A Goal or Task reached through history that no longer exists.
+          navigate({ tab: "goals" }, undefined, false, "replace");
         } else if (goalTab || problemTab) {
           renderWork(null, () => [
             empty("詳細または一覧を取得できませんでした。"),
@@ -11412,11 +11469,41 @@ export function createHostPanel(
     }, 5000);
     document.addEventListener("visibilitychange", () => void refresh());
   }
+  // Shows the screen of a history entry that the browser moved to.
+  function restore(state: unknown) {
+    // Leaving a screen through history never answers what it was confirming.
+    inbox?.cancelConfirmation(element("decisions"));
+    const restored = viewFromState(state);
+    if (!restored) {
+      navigate({ tab: "goals" }, undefined, false, "replace");
+      return;
+    }
+    if (restored.hostCheck) {
+      const { back, itemId, goalId } = restored.hostCheck;
+      if (!channel) navigate(back, undefined, false, "replace");
+      else
+        void showHostCheck(
+          restored.hostCheck,
+          back,
+          {
+            ...(itemId !== undefined && { itemId }),
+            ...(goalId !== undefined && { goalId }),
+          },
+          "none",
+        );
+      return;
+    }
+    navigate(restored, undefined, false, "none");
+    if (restored.goalId || restored.taskId) restoredView = view;
+  }
+
   updateVisibility();
+  viewHistory?.replace(viewState(view));
   return {
     refresh,
     closeSettings,
     closeNow: now.close,
+    restore,
     show(tab: "goals" | "decisions" | "problems") {
       navigate({ tab });
     },

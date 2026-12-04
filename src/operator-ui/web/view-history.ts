@@ -1,0 +1,140 @@
+// Browser history entries for the host panel's screens. Entries carry only
+// the screen (tab and record ids), never the connection token, and a restored
+// entry is validated before the panel uses it.
+
+export const tabs = ["goals", "decisions", "problems"] as const;
+export type Tab = (typeof tabs)[number];
+
+export type BaseView = {
+  tab: Tab;
+  goalId?: string;
+  taskId?: string;
+  history?: true;
+};
+export type HostCheckView = {
+  id: string;
+  digest: string;
+  itemId?: string;
+  goalId?: string;
+  back: BaseView;
+};
+export type View = BaseView & { hostCheck?: HostCheckView };
+
+export type ViewHistoryState = { workplaceView: View };
+export type ViewHistory = {
+  push(state: ViewHistoryState): void;
+  replace(state: ViewHistoryState): void;
+};
+
+const maxId = 256;
+
+function id(value: unknown) {
+  return typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= maxId &&
+    /^[\x21-\x7e]+$/.test(value)
+    ? value
+    : undefined;
+}
+
+function optionalId(record: Record<string, unknown>, key: string) {
+  if (!(key in record) || record[key] === undefined) return { ok: true };
+  const value = id(record[key]);
+  return value ? { ok: true, value } : { ok: false };
+}
+
+function record(value: unknown) {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function baseView(value: unknown): BaseView | undefined {
+  const entry = record(value);
+  if (!entry || !tabs.includes(entry.tab as Tab)) return;
+  const tab = entry.tab as Tab;
+  const goalId = optionalId(entry, "goalId");
+  const taskId = optionalId(entry, "taskId");
+  if (!goalId.ok || !taskId.ok) return;
+  if (entry.history !== undefined && entry.history !== true) return;
+  if (tab !== "goals" && (goalId.value || taskId.value)) return;
+  if (tab !== "decisions" && entry.history) return;
+  return normalize({
+    tab,
+    ...(goalId.value && { goalId: goalId.value }),
+    ...(taskId.value && { taskId: taskId.value }),
+    ...(entry.history === true && { history: true as const }),
+  });
+}
+
+function hostCheckView(value: unknown): HostCheckView | undefined {
+  const entry = record(value);
+  if (!entry) return;
+  const proposal = id(entry.id);
+  const digest = id(entry.digest);
+  const itemId = optionalId(entry, "itemId");
+  const goalId = optionalId(entry, "goalId");
+  const back = baseView(entry.back);
+  if (!proposal || !digest || !itemId.ok || !goalId.ok || !back) return;
+  return {
+    id: proposal,
+    digest,
+    ...(itemId.value && { itemId: itemId.value }),
+    ...(goalId.value && { goalId: goalId.value }),
+    back,
+  };
+}
+
+/** Copies only the fields a screen is made of, in a fixed order. */
+export function normalize(view: View): View {
+  const host = view.hostCheck;
+  return {
+    tab: view.tab,
+    ...(view.goalId !== undefined && { goalId: view.goalId }),
+    ...(view.taskId !== undefined && { taskId: view.taskId }),
+    ...(view.history && { history: true as const }),
+    ...(host && {
+      hostCheck: {
+        id: host.id,
+        digest: host.digest,
+        ...(host.itemId !== undefined && { itemId: host.itemId }),
+        ...(host.goalId !== undefined && { goalId: host.goalId }),
+        back: normalize(host.back) as BaseView,
+      },
+    }),
+  };
+}
+
+export function viewKey(view: View) {
+  return JSON.stringify(normalize(view));
+}
+
+export function viewState(view: View): ViewHistoryState {
+  return { workplaceView: normalize(view) };
+}
+
+/** Reads a history entry's screen; anything unexpected yields undefined. */
+export function viewFromState(state: unknown): View | undefined {
+  const entry = record(state);
+  const value = record(entry?.workplaceView);
+  if (!value) return;
+  const base = baseView({ ...value, hostCheck: undefined });
+  if (!base) return;
+  if (value.hostCheck === undefined) return base;
+  if (base.tab !== "decisions" || base.goalId || base.taskId || base.history)
+    return;
+  const hostCheck = hostCheckView(value.hostCheck);
+  return hostCheck && { tab: "decisions", hostCheck };
+}
+
+/** Uses the browser's session history and leaves the URL as it is. */
+export function browserViewHistory(history: History): ViewHistory {
+  return {
+    push(state) {
+      history.pushState(state, "");
+    },
+    replace(state) {
+      history.replaceState(state, "");
+    },
+  };
+}
