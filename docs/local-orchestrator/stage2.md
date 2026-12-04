@@ -55,7 +55,14 @@ description, acceptance criteria, Task paths and Goal paths travel as the
 read-only file `/review/task-fields.txt`, never as a host argument. The
 guest prepends the file to the user message of the Worker and the
 Reviewer, so Task data stays in layer 5. The host screens the file for
-credentials before delivery. The prompt argument holds only host
+credentials before delivery. Task registration screens the Task text
+first: the built-in check always runs, and a configured scanner adds its
+patterns. Goal drafts keep the configured-scanner screen only. A
+Planner batch with a match fails with `credential-leak` before any Task
+registers, so the decomposition stays retryable. The Concierge
+`draft_task` and `draft_supersede` tools return `credential-leak`, and
+an operator supersede returns `scope-grant-credential`. No refusal
+echoes the value. The prompt argument holds only host
 instructions and the commit convention. The guest joins the file with
 the other inlined inputs into one argument, which Linux bounds at 128 KiB;
 a larger sum fails in the guest. Task fields over 96 KiB fail before the

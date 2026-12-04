@@ -1,4 +1,5 @@
 import { mkdtempDisposableSync, realpathSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { OrchestratorStore } from "../src/local-orchestrator/store.ts";
@@ -37,5 +38,34 @@ export function orchestratorFixture(
   } catch (error) {
     temp.remove();
     throw error;
+  }
+}
+
+const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
+  Database: new (filename: string) => {
+    query(sql: string): { run(...params: string[]): unknown };
+    close(): void;
+  };
+};
+
+/**
+ * Registration refuses credential-like Task text, so a test of the read-side
+ * screens writes it into stored Task and proposal content, as rows from
+ * before that check would hold it. Digests stay as registered.
+ */
+export function seedLegacyTaskText(
+  filename: string,
+  placeholder: string,
+  text: string,
+) {
+  const db = new Database(filename);
+  try {
+    const value = JSON.stringify(text).slice(1, -1);
+    for (const table of ["tasks", "proposals"])
+      db.query(
+        `UPDATE ${table} SET content_json = replace(content_json, ?, ?)`,
+      ).run(placeholder, value);
+  } finally {
+    db.close();
   }
 }

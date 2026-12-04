@@ -618,6 +618,44 @@ test("Concierge cannot draft a Task with supersedes or call Task retirement tool
   assert.equal(store.listProposals().length, 1);
 });
 
+for (const [name, scan] of [
+  ["no configured scanner", undefined],
+  ["a configured scanner without the built-in patterns", async () => {}],
+] as const)
+  test(`Concierge draft_task refuses credential-like text with ${name}`, async (t) => {
+    const { store, listen } = hostFixture(t);
+    const draft = store.proposeGoal(goalContent, { kind: "operator" });
+    const { goalId } = store.decide(draft.id, {
+      decision: "approve",
+      answerer: { kind: "human" },
+      digest: draft.digest,
+    });
+    assert.ok(goalId);
+    const client = await listen(scan ? { scan } : {});
+    const secret = "sk-ant-" + "x".repeat(28);
+    for (const content of [
+      { description: `Use ${secret}` },
+      { acceptance: [secret] },
+      { title: `Bearer ${"a".repeat(25)}` },
+      // JSON escapes the newline, so only the raw value matches.
+      { description: `Bearer\n${"a".repeat(25)}` },
+    ]) {
+      const result = await client.call("draft_task", {
+        content: { ...taskContent, goalId, ...content },
+      });
+      assert.deepEqual(result, {
+        isError: true,
+        data: { code: "credential-leak" },
+      });
+    }
+    assert.deepEqual(store.listProposals({ status: "pending" }), []);
+    assert.deepEqual(store.listTasks(goalId), []);
+    assert.doesNotMatch(
+      JSON.stringify(store.listEvents({ limit: 100 })),
+      /sk-ant-|Bearer /,
+    );
+  });
+
 test("Concierge drafts require a trailing slash for directories in the selected commit", async (t) => {
   const { store, listen, apiCalls } = hostFixture(t);
   const main = "a".repeat(40);

@@ -125,6 +125,7 @@ import {
 import type { Harness } from "../actors.ts";
 import { codexFailureActions } from "../codex-exec.ts";
 import {
+  builtInCredentialMatch,
   builtInCredentialScanner,
   type CredentialScanner,
 } from "./credential-scan.ts";
@@ -1100,6 +1101,12 @@ const schema = `
   ${delegationSchema}
   ${projectInstructionsSchema}
 `;
+
+/** Refuse Task text that the built-in check reads as a credential. */
+function assertNoBuiltInCredential(value: unknown) {
+  if (builtInCredentialMatch(...strictSources(value)))
+    throw new ClaudeRunError("credential-leak");
+}
 
 function required<T>(row: T | null): T {
   if (row === null) throw new OrchestratorStoreError("not-found");
@@ -3646,6 +3653,10 @@ export class OrchestratorStore {
     assertAvailableProposalActor(input);
     if (input.supersedes !== undefined || taskContentTooLarge(input))
       throw new OrchestratorStoreError("task-constraints");
+    // Every Task draft passes the built-in check, whatever scanner is
+    // configured, so registration never stores text that looks like a
+    // credential. The code names the refusal without the value.
+    assertNoBuiltInCredential(input);
     const source = parseOrigin(origin);
     return this.#write((at) => {
       const {
@@ -5344,6 +5355,9 @@ export class OrchestratorStore {
     expectedRevision?: string,
   ) {
     const id = identifier(sessionId);
+    // The supplied fields are the new text; the host API also screens the
+    // whole preview. Check before the write, which a throw would quarantine.
+    assertNoBuiltInCredential(input);
     return this.#write((at) => {
       const { task, goal } = this.#taskChangeSource(taskId);
       if (task.status !== "failed")
@@ -5554,10 +5568,13 @@ export class OrchestratorStore {
         .deferred(),
     );
     try {
-      await scan(
+      const sources = [
         ...strictSources(preview.content),
         ...strictSources(preview.scopeDelta),
-      );
+      ];
+      // A configured scanner adds patterns; the built-in check always runs.
+      if (builtInCredentialMatch(...sources)) throw new Error();
+      await scan(...sources);
     } catch {
       throw new OrchestratorStoreError("scope-grant-credential");
     }

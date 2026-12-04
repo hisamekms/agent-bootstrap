@@ -1,3 +1,4 @@
+import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
@@ -1532,6 +1533,65 @@ test("Planner rejects a forged supersedes field before submitting any Task", asy
     status: "failed",
     result: { code: "contract-violation" },
   });
+});
+
+for (const [name, scan] of [
+  ["no configured scanner", undefined],
+  ["a configured scanner without the built-in patterns", async () => {}],
+] as const)
+  test(`Planner Task drafts with a credential fail the decomposition before any Task registers, with ${name}`, async () => {
+    using state = orchestratorFixture("local-runner-");
+    const { store } = state;
+    const goalId = registerGoal(store);
+    const secret = "sk-ant-9ZTR5LF4_rZDsVhGdlNOCzIrUQ5";
+    const id = store.enqueueGoalDecomposition(goalId)!;
+    const work = runner(store, {
+      ...(scan && { scan }),
+      runPlanner: async (_, executionId) =>
+        response(executionId, {
+          tasks: [
+            { ...task, title: "Clean" },
+            { ...task, title: "Leaky", description: `Use ${secret}` },
+          ],
+        }),
+    });
+    await work.drain();
+    assert.deepEqual(store.listTasks(goalId), []);
+    assert.deepEqual(store.listProposals({ status: "pending" }), []);
+    const execution = store.getExecution(id);
+    assert.partialDeepStrictEqual(execution, {
+      status: "failed",
+      result: { code: "credential-leak", attempts: 1 },
+    });
+    assert.doesNotMatch(JSON.stringify(execution), new RegExp(secret));
+    assert.equal(store.goalDecomposition(goalId)?.retryable, true);
+  });
+
+test("proposeTask refuses credential-like Task text before writing anything", () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  const goalId = registerGoal(store);
+  const events = store.listEvents({ limit: 100 }).length;
+  for (const content of [
+    { description: "Use sk-ant-9ZTR5LF4_rZDsVhGdlNOCzIrUQ5" },
+    { acceptance: [`Bearer\n${"a".repeat(25)}`] },
+    { paths: [`src/sk-ant-${"x".repeat(28)}.ts`] },
+  ])
+    for (const origin of [plannerOrigin, operator])
+      assert.throws(
+        () => store.proposeTask({ ...task, goalId, ...content }, origin),
+        (error: unknown) =>
+          error instanceof ClaudeRunError &&
+          error.code === "credential-leak" &&
+          !/sk-ant-|Bearer/.test(error.message),
+      );
+  assert.deepEqual(store.listTasks(goalId), []);
+  assert.deepEqual(store.listProposals({ status: "pending" }), []);
+  assert.equal(store.listEvents({ limit: 100 }).length, events);
+  assert.equal(
+    store.proposeTask({ ...task, goalId }, plannerOrigin).status,
+    "registered",
+  );
 });
 
 test("Planner retries a failed actor invocation and succeeds", async () => {

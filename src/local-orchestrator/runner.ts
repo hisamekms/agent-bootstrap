@@ -12,11 +12,13 @@ import {
 import { goalPrOpenGuidance } from "../publish/protocol.ts";
 import { unsafeInputSymlinkNext } from "../workspace-tree.ts";
 import {
+  builtInCredentialMatch,
   builtInCredentialScanner,
   type CredentialScanner,
 } from "./credential-scan.ts";
 import { SecretTestRequiredError } from "./secret-launch.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
+import { strictSources } from "./proposal-screening.ts";
 import { randomUUID } from "node:crypto";
 import type { RoleHarness } from "../actors.ts";
 import {
@@ -1250,6 +1252,14 @@ export class ActorRunner {
         await this.#deps.scan?.(next);
         return { status: "failed", result: { code: error.code, next } };
       }
+      // Task drafts always pass the built-in check before any is submitted,
+      // so a refusal fails the whole decomposition, which stays retryable,
+      // instead of registering only the Tasks before it.
+      // A configured scanner adds patterns; it never replaces this check.
+      const sources = [JSON.stringify(drafts), ...strictSources(drafts)];
+      await this.#deps.scan?.(...sources);
+      if ("tasks" in drafts && builtInCredentialMatch(...sources))
+        throw new ClaudeRunError("credential-leak");
       if (store.getExecution(id)?.status !== "running")
         return { status: "failed", result: { code: "invalid-transition" } };
       const pinnedCommit = base == null ? commit : (layerBase ?? commit);
@@ -1261,7 +1271,6 @@ export class ActorRunner {
         );
         this.#baseRetries.delete(planningGoal.id);
       }
-      await this.#deps.scan?.(JSON.stringify(drafts));
       const proposals = this.#submit(
         id,
         sessionId,

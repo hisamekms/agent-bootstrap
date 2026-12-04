@@ -987,11 +987,11 @@ async function callTool(
   }
   if (run) {
     try {
-      if (tool === "draft_supersede")
+      if (tool === "draft_supersede" || tool === "draft_task")
         await (options.scan ?? builtInCredentialScanner)(
           JSON.stringify(params),
         );
-      else if (tool === "draft_goal" || tool === "draft_task")
+      else if (tool === "draft_goal")
         await options.scan?.(JSON.stringify(params));
       const value = await run();
       if (tool === "research") {
