@@ -51,7 +51,11 @@ import {
   ClaudeRunError,
   claudeNext,
 } from "../local-orchestrator/claude-errors.ts";
-import { VolumeError, Volume } from "../volumes/volume.ts";
+import {
+  conciergeQuarantineNext,
+  VolumeError,
+  Volume,
+} from "../volumes/volume.ts";
 import { resolveTarget } from "../local-orchestrator/target.ts";
 import { parseConciergeArgs } from "../local-orchestrator/concierge.ts";
 import {
@@ -683,6 +687,7 @@ export async function runBootstrap(
       if (action === "status") {
         const status = volume.status();
         print(status);
+        if (status.quarantine) hint(conciergeQuarantineNext);
         if (status.stale)
           hint(
             `Run agent-bootstrap doctor and confirm no VM is running before using agent-bootstrap volume detach ${name} --force.`,

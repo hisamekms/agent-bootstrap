@@ -1,0 +1,377 @@
+import { constants } from "node:fs";
+import { lstat, open, readdir, readlink } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
+import { missing, mountSegment } from "../config/layers.ts";
+import {
+  createLoginStateCheck,
+  type CredentialScanner,
+} from "../local-orchestrator/credential-scan.ts";
+import {
+  createOutboundScreen,
+  OUTBOUND_SCREEN_MAX_INPUT_BYTES,
+  outboundScreenOverlap,
+} from "../outbound-screen.ts";
+import {
+  conciergeQuarantineNext,
+  Volume,
+  VolumeError,
+  type ConciergeScanFailure,
+  type ConciergeScanUsage,
+} from "./volume.ts";
+
+interface ScanLimits {
+  readonly entries: number;
+  readonly bytes: number;
+  readonly durationMs?: number;
+}
+
+const scanLimits: ScanLimits = { entries: 200_000, bytes: 2 * 1024 ** 3 };
+const scanDurationMs = 30 * 60 * 1000;
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const maxUtf8ContinuationBytes = 3;
+
+// The pinned CLI can persist its credentials in this file on Linux.
+const loginFile = /^\.credentials\.json(?:$|[.~])/i;
+
+// Move a cut inside a UTF-8 code point back to its lead byte so the screen
+// can still apply Unicode normalization to text chunks. Leave binary runs
+// with no possible lead byte alone.
+function utf8Boundary(bytes: Buffer, cut: number): number {
+  let start = cut;
+  while (
+    start > 0 &&
+    cut - start < maxUtf8ContinuationBytes &&
+    (bytes[start]! & 0xc0) === 0x80
+  )
+    start--;
+  const lead = bytes[start]!;
+  return lead >= 0xc2 && lead <= 0xf4 ? start : cut;
+}
+
+function safeLinkTarget(depth: number, target: string): boolean {
+  if (isAbsolute(target)) return false;
+  let descended = false;
+  for (const part of target.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      // A preceding component could itself be a link to a shallower path.
+      // Check parent traversal only while still in the link's real ancestors.
+      if (descended || depth === 0) return false;
+      depth--;
+    } else {
+      descended = true;
+    }
+  }
+  return true;
+}
+
+async function scanVolume(
+  root: string,
+  mountedDir: string,
+  knownSecrets: readonly Uint8Array[],
+  limits: ScanLimits,
+  usage: Pick<ConciergeScanUsage, "entriesScanned" | "bytesScanned">,
+  deadline: number,
+  scanner?: CredentialScanner,
+): Promise<ConciergeScanFailure | "clean"> {
+  const chunkSize = OUTBOUND_SCREEN_MAX_INPUT_BYTES;
+  const overlap = outboundScreenOverlap(knownSecrets);
+  const screen = createOutboundScreen({
+    knownSecrets,
+    includeShortSecrets: true,
+    mode: "volume",
+    ...(scanner && { scanner }),
+  });
+  async function inspect(
+    bytes: Buffer,
+  ): Promise<ConciergeScanFailure | undefined> {
+    if (performance.now() >= deadline) return "screen-incomplete";
+    const verdict = await screen(bytes, deadline);
+    if (performance.now() >= deadline) return "screen-incomplete";
+    if (verdict.kind !== "secret") return;
+    switch (verdict.rule) {
+      case "known-secret":
+        return "delivered-secret";
+      case "too-large":
+        return "size-budget";
+      case "screen-incomplete":
+      case "decode-budget":
+        return "screen-incomplete";
+      default:
+        return "credential-pattern";
+    }
+  }
+
+  try {
+    const rootInfo = await lstat(root);
+    if (!rootInfo.isDirectory()) return "unsafe-entry";
+    if (!mountSegment.test(mountedDir)) return "unsafe-entry";
+    // APFS can resolve a configured name with different casing than readdir.
+    const mountedInfo = await lstat(join(root, mountedDir)).catch((error) => {
+      if (!missing(error)) throw error;
+    });
+    const pending = [{ relative: "", depth: 0 }];
+    // Initialize the screen even when the volume is empty.
+    const initial = await inspect(Buffer.alloc(0));
+    if (initial) return initial;
+    while (pending.length) {
+      if (performance.now() >= deadline) return "screen-incomplete";
+      const { relative, depth } = pending.pop()!;
+      const path = join(root, relative);
+      const names = await readdir(path, { encoding: "buffer" });
+      if (usage.entriesScanned + names.length > limits.entries)
+        return "size-budget";
+      for (const bytes of names) {
+        if (performance.now() >= deadline) return "screen-incomplete";
+        usage.entriesScanned++;
+        const name = utf8.decode(bytes);
+        const child = join(relative, name);
+        if (loginFile.test(name)) return "login-state";
+        const pathBytes = Buffer.from(child);
+        if (usage.bytesScanned + pathBytes.length > limits.bytes)
+          return "size-budget";
+        usage.bytesScanned += pathBytes.length;
+        const hit = await inspect(pathBytes);
+        if (hit) return hit;
+
+        const entry = join(root, child);
+        const info = await lstat(entry);
+        if (info.dev !== rootInfo.dev) return "unsafe-entry";
+        if (info.isSymbolicLink()) {
+          const target = await readlink(entry, { encoding: "buffer" });
+          if (usage.bytesScanned + target.length > limits.bytes)
+            return "size-budget";
+          usage.bytesScanned += target.length;
+          const hit = await inspect(target);
+          if (!safeLinkTarget(depth, utf8.decode(target)))
+            return "unsafe-entry";
+          if (hit) return hit;
+          continue;
+        }
+        if (info.isDirectory()) {
+          const mountRoot =
+            !relative &&
+            info.dev === mountedInfo?.dev &&
+            info.ino === mountedInfo.ino;
+          pending.push({ relative: child, depth: mountRoot ? 0 : depth + 1 });
+          continue;
+        }
+        if (!info.isFile()) return "unsafe-entry";
+        if ((info.mode & 0o444) === 0) return "unreadable-entry";
+        if (usage.bytesScanned + info.size > limits.bytes) return "size-budget";
+        // Leave space for UTF-8 alignment as well as the required overlap.
+        if (
+          info.size > chunkSize &&
+          overlap + 2 * maxUtf8ContinuationBytes >= chunkSize
+        )
+          return "screen-incomplete";
+
+        // No writers may hold the volume during a scan. Check identity again
+        // after opening and refuse a changed or partially read entry.
+        const handle = await open(
+          entry,
+          constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+        );
+        try {
+          const opened = await handle.stat();
+          if (
+            !opened.isFile() ||
+            opened.dev !== info.dev ||
+            opened.ino !== info.ino
+          )
+            return "unsafe-entry";
+          // One extra byte tells us whether the cut splits a code point.
+          const contents = Buffer.alloc(Math.min(info.size, chunkSize + 1));
+          const loginState =
+            info.size > chunkSize ? createLoginStateCheck() : undefined;
+          try {
+            let offset = 0;
+            let scannedThrough = 0;
+            let hit: ConciergeScanFailure | undefined;
+            do {
+              const length = Math.min(contents.length, info.size - offset);
+              let filled = 0;
+              while (filled < length) {
+                if (performance.now() >= deadline) return "screen-incomplete";
+                const { bytesRead } = await handle.read(
+                  contents,
+                  filled,
+                  length - filled,
+                  offset + filled,
+                );
+                if (!bytesRead) return "unreadable-entry";
+                filled += bytesRead;
+              }
+              const end =
+                length > chunkSize ? utf8Boundary(contents, chunkSize) : length;
+              const through = offset + end;
+              usage.bytesScanned += through - scannedThrough;
+              scannedThrough = through;
+              const chunk = contents.subarray(0, end);
+              hit = await inspect(chunk);
+              if (!hit && loginState?.inspect(chunk.toString("utf8")))
+                hit = "credential-pattern";
+              if (hit || through === info.size) break;
+              offset += utf8Boundary(contents, end - overlap);
+            } while (offset < info.size);
+            const after = await handle.stat();
+            if (
+              after.size !== info.size ||
+              after.mtimeMs !== info.mtimeMs ||
+              after.ctimeMs !== info.ctimeMs
+            )
+              return "unreadable-entry";
+            if (hit) return hit;
+            if (loginState?.incomplete()) return "screen-incomplete";
+          } finally {
+            contents.fill(0);
+          }
+        } finally {
+          await handle.close();
+        }
+      }
+    }
+    return performance.now() >= deadline ? "screen-incomplete" : "clean";
+  } catch {
+    return "unreadable-entry";
+  }
+}
+
+/** Hold this lease from pre-scan until the VM has stopped and a post-scan
+ * completes. Keep the lease quarantined when VM shutdown is unconfirmed. */
+export async function leaseConciergeVolume(
+  volume: Volume,
+  dir: string,
+  options: {
+    ensureAudit: () => void;
+    ensureOwnership?: () => void;
+    deadline?: number;
+    scanner?: CredentialScanner;
+    limits?: ScanLimits;
+  },
+) {
+  const {
+    ensureAudit,
+    ensureOwnership,
+    deadline,
+    scanner,
+    limits = scanLimits,
+  } = options;
+  const lease = await volume.acquireConcierge(
+    ensureAudit,
+    deadline,
+    ensureOwnership,
+  );
+  async function scan(values?: readonly Uint8Array[]) {
+    const started = performance.now();
+    const usage: ConciergeScanUsage = {
+      entriesScanned: 0,
+      bytesScanned: 0,
+      durationMs: 0,
+    };
+    let reason: ConciergeScanFailure | "clean" = "post-scan-unconfirmed";
+    try {
+      if (values !== undefined) {
+        lease.verifyRoot();
+        const scanDeadline = started + (limits.durationMs ?? scanDurationMs);
+        reason = await scanVolume(
+          volume.mount,
+          dir,
+          values,
+          limits,
+          usage,
+          scanDeadline,
+          scanner,
+        );
+        lease.verifyRoot();
+        if (reason === "clean" && performance.now() >= scanDeadline)
+          reason = "screen-incomplete";
+      }
+    } catch {
+      reason = "attachment-unverified";
+    }
+    usage.durationMs = performance.now() - started;
+    return { reason, usage };
+  }
+
+  let directory: string | undefined;
+  try {
+    lease.recordConciergeScan({ phase: "pre", event: "start" });
+    const result = await scan([]);
+    if (result.reason === "clean") {
+      ensureAudit();
+      ensureOwnership?.();
+      try {
+        directory = volume.directory(dir, true);
+      } catch {
+        result.reason = "unreadable-entry";
+      }
+    }
+    lease.recordConciergeScan({ phase: "pre", event: "result", ...result });
+    if (result.reason !== "clean" || directory === undefined)
+      throw new VolumeError(
+        "config-invalid",
+        "Concierge volume",
+        `The pre-start scan refused the volume (${result.reason}).`,
+        "With the Concierge stopped, remove old login state and resolve unreadable or oversized entries, or use a new empty dedicated volume.",
+      );
+  } catch (error) {
+    lease.release();
+    throw error;
+  }
+
+  let ended = false;
+  function end() {
+    if (ended) throw new Error("The Concierge volume lease has already ended.");
+    ended = true;
+  }
+  return {
+    directory,
+    /** After confirmed shutdown, supply every delivered value or confirm that
+     * startup stopped before any delivery channel was armed. */
+    async finish(delivered: readonly Uint8Array[] | "unarmed") {
+      end();
+      try {
+        lease.recordConciergeScan({ phase: "post", event: "start" });
+        const result = await scan(
+          delivered === "unarmed"
+            ? []
+            : !delivered.length || delivered.some((value) => !value.byteLength)
+              ? undefined
+              : delivered,
+        );
+        lease.recordConciergeScan({
+          phase: "post",
+          event: "result",
+          finishMode: delivered === "unarmed" ? "unarmed" : "delivered",
+          ...result,
+        });
+        const { reason } = result;
+        if (reason !== "clean")
+          throw new VolumeError(
+            "volume-quarantined",
+            "Concierge volume",
+            reason === "post-scan-unconfirmed"
+              ? "The post-run scan requires the delivered credential values."
+              : `The post-run scan quarantined the volume (${reason}).`,
+            conciergeQuarantineNext,
+          );
+      } finally {
+        lease.release();
+      }
+    },
+    /** Call when the VM may still be running or post-scan cannot be attempted. */
+    abandon() {
+      end();
+      try {
+        lease.recordConciergeScan({
+          phase: "post",
+          event: "quarantine",
+          reason: "post-scan-unconfirmed",
+        });
+      } finally {
+        lease.quarantine();
+      }
+    },
+  };
+}

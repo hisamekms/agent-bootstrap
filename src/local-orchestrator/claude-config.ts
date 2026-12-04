@@ -27,6 +27,7 @@ const CLAUDE_PATTERN_CODES = [
 export const CLAUDE_FAILURE_CODES = [
   ...CLAUDE_PATTERN_CODES,
   "volume-detached",
+  "volume-quarantined",
   "mount-busy",
   "shell-disabled",
   "credential-leak",

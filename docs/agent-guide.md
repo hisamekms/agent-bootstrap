@@ -383,7 +383,7 @@ agent-bootstrap volume shell <mount> [--target <path>]
 ```
 
 **Expected output**  
-Status reports attachment, active leases and stale state. The shell takes an exclusive lease and mounts the directory read-write.
+Status reports attachment, active leases, stale state and any Concierge quarantine. The shell takes an exclusive directory lease and mounts the directory read-write.
 
 **Next action**  
 For stale state, run doctor. Confirm no VM is running before using volume detach <name> --force.
@@ -404,7 +404,7 @@ agent-bootstrap secrets test "$variable" --target /path/to/project --json
 ```
 
 **Expected output**  
-The self-test runs a disposable Worker and reports check results and counts. A pass applies to the granted variable, pinned CLI version and current containment configuration.
+The self-test runs a disposable Worker and reports check results and counts. A pass applies to the granted variable, pinned CLI version and current containment configuration. A Concierge grant requires one dedicated read-write mount in local.json, with no env or additional mounts. Remove old login state while stopped or prepare an empty dedicated volume. Concierge launch remains blocked until its self-test is available.
 
 **Next action**  
 Set $variable to the granted variable name. Use --target for a project-local grant. Repeat the test when doctor reports that a current pass is required.
@@ -425,7 +425,7 @@ Provision the configured Keychain entry and authorize model API access before ru
 - `agent-bootstrap project add <path> [--name <name>] | project list | project show <name> | project move <name> <path> | project remove <name> | project approve <name>` → Project record, list of records, or a confirmation object.
 - `agent-bootstrap config edit [--project <name>]` → { edited: true } after the editor exits and file validation succeeds.
 - `agent-bootstrap migrate [<original-target-path>...]` → { projects, orphanedVolumes, volumeMigration? } with project names, legacy Concierge volume names and any mount migration guidance.
-- `agent-bootstrap volume <init|attach|detach|status> <name> [--force for detach] | volume shell <mount> [--target <path>]` → { mounted, active, stale } for status or { status } after a completed action.
+- `agent-bootstrap volume <init|attach|detach|status> <name> [--force for detach] | volume shell <mount> [--target <path>]` → { mounted, active, stale, quarantine? } for status or { status } after a completed action.
 - `agent-bootstrap secrets test <variable> [--target <path>] [--json]` → { pass, checks, counts }. Exit 1 can also return the failed check report.
 - `agent-bootstrap status` → { counts, pending, recentExecutions, recentTasks }
 - `agent-bootstrap inbox [--all] [--json]` → Array of inbox items with subject IDs, state and the next command.

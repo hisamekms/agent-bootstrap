@@ -19,7 +19,11 @@ import {
   validService,
   type ClaudeAuthMode,
 } from "../local-orchestrator/claude-config.ts";
-import { Volume, VolumeError } from "../volumes/volume.ts";
+import {
+  conciergeQuarantineNext,
+  Volume,
+  VolumeError,
+} from "../volumes/volume.ts";
 import {
   loadConfig,
   missing,
@@ -31,6 +35,8 @@ import { ConfigError } from "../config/messages.ts";
 import type { HostCheckDeclaration } from "../local-orchestrator/host-checks.ts";
 import { resolveMsbHome, type MsbHomeResolution } from "../config/msb-home.ts";
 import {
+  conciergeSecretTestMissing,
+  conciergeSecretTestNext,
   hasSecretTestPass,
   secretCommitMessageRequired,
   secretTestCommand,
@@ -845,6 +851,19 @@ export async function doctor(
     for (const [variable, { actors, research }] of Object.entries(
       effective.config.secretEnv ?? {},
     )) {
+      const otherActors = actors.filter((actor) => actor !== "Concierge");
+      if (actors.includes("Concierge"))
+        add(
+          check(
+            `secretEnv.${variable}${otherActors.length ? ".Concierge" : ""}`,
+            "missing",
+            conciergeSecretTestMissing,
+            [conciergeSecretTestNext],
+            false,
+            true,
+          ),
+        );
+      if (!otherActors.length) continue;
       const passed = hasSecretTestPass(
         userStateDirectory(host.env),
         variable,
@@ -857,7 +876,7 @@ export async function doctor(
         check(
           `secretEnv.${variable}`,
           passed ? "ok" : "missing",
-          `${actors.join(", ")}. Self-test for CLI ${CLAUDE_CODE.version} and current containment ${passed ? "passed" : "required"}.`,
+          `${otherActors.join(", ")}. Self-test for CLI ${CLAUDE_CODE.version} and current containment ${passed ? "passed" : "required"}.`,
           passed ? [] : [secretTestCommand(variable, secretTestTarget)],
           false,
           !passed,
@@ -947,21 +966,29 @@ export async function doctor(
           add(
             check(
               `volumes.${name}`,
-              status.stale ? "wrong" : image?.isFile() ? "ok" : "missing",
-              status.stale
-                ? "The volume has a stale attachment or lease."
-                : status.mounted
-                  ? "The volume is attached."
-                  : image?.isFile()
-                    ? "The volume attaches while a lease exists."
-                    : "The image is missing.",
-              status.stale
-                ? [
-                    `Confirm no VM is running, then use agent-bootstrap volume detach ${name} --force.`,
-                  ]
+              status.quarantine || status.stale
+                ? "wrong"
                 : image?.isFile()
-                  ? []
-                  : [`Run agent-bootstrap volume init ${name}.`],
+                  ? "ok"
+                  : "missing",
+              status.quarantine
+                ? `The Concierge volume is quarantined (${status.quarantine}).`
+                : status.stale
+                  ? "The volume has a stale attachment or lease."
+                  : status.mounted
+                    ? "The volume is attached."
+                    : image?.isFile()
+                      ? "The volume attaches while a lease exists."
+                      : "The image is missing.",
+              status.quarantine
+                ? [conciergeQuarantineNext]
+                : status.stale
+                  ? [
+                      `Confirm no VM is running, then use agent-bootstrap volume detach ${name} --force.`,
+                    ]
+                  : image?.isFile()
+                    ? []
+                    : [`Run agent-bootstrap volume init ${name}.`],
             ),
           );
         } catch (error) {

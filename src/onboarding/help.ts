@@ -280,7 +280,7 @@ export const helpTopics = {
       "agent-bootstrap volume shell <mount> [--target <path>]",
     ],
     output:
-      "Status reports attachment, active leases and stale state. The shell takes an exclusive lease and mounts the directory read-write.",
+      "Status reports attachment, active leases, stale state and any Concierge quarantine. The shell takes an exclusive directory lease and mounts the directory read-write.",
     next: "For stale state, run doctor. Confirm no VM is running before using volume detach <name> --force.",
     human:
       "Declare read-write mounts in a project's local.json for one actor and a dedicated directory.",
@@ -294,7 +294,7 @@ export const helpTopics = {
       `agent-bootstrap secrets test "$variable" --target ${exampleTarget} --json`,
     ],
     output:
-      "The self-test runs a disposable Worker and reports check results and counts. A pass applies to the granted variable, pinned CLI version and current containment configuration.",
+      "The self-test runs a disposable Worker and reports check results and counts. A pass applies to the granted variable, pinned CLI version and current containment configuration. A Concierge grant requires one dedicated read-write mount in local.json, with no env or additional mounts. Remove old login state while stopped or prepare an empty dedicated volume. Concierge launch remains blocked until its self-test is available.",
     next: "Set $variable to the granted variable name. Use --target for a project-local grant. Repeat the test when doctor reports that a current pass is required.",
     human:
       "Provision the configured Keychain entry and authorize model API access before running the test.",
@@ -478,7 +478,7 @@ export const onboardingOutputs = {
   volume: {
     usage:
       "volume <init|attach|detach|status> <name> [--force for detach] | volume shell <mount> [--target <path>]",
-    json: "{ mounted, active, stale } for status or { status } after a completed action.",
+    json: "{ mounted, active, stale, quarantine? } for status or { status } after a completed action.",
   },
   secrets: {
     usage: "secrets test <variable> [--target <path>] [--json]",

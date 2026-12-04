@@ -105,7 +105,11 @@ import {
   gitScopeTreeReader,
   type ScopeTreeReader,
 } from "./scope-directories.ts";
-import { secretVariable, withActorSecret } from "./secret-launch.ts";
+import {
+  requireConciergeLaunchEnabled,
+  secretVariable,
+  withActorSecret,
+} from "./secret-launch.ts";
 import type { ResearchService } from "./research.ts";
 import { RESEARCH_TOOL_TIMEOUT_MS } from "../research-tool.ts";
 import type { OrchestratorStore } from "./store.ts";
@@ -843,6 +847,7 @@ export async function startConcierge(
   deps: ConciergeDeps,
   options: ConciergeOptions,
 ) {
+  requireConciergeLaunchEnabled(deps.config);
   const { host, store, auth, install } = deps;
   const mode = parseConciergeMode(
     options.mode === undefined ? "auto" : options.mode,

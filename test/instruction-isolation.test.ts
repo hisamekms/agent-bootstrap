@@ -150,7 +150,7 @@ test("Claude Coordinator and Concierge disable instruction loading", async () =>
     assertClaudeIsolation(script);
     assert.match(script, /HOME=\/state\/home/);
   }
-  // Secret-file grants are available to delegated actors only.
+  // Concierge's interactive command remains unavailable in secret-file mode.
   assert.throws(
     () => conciergeCommand({ model }, secretFile),
     /Secret-file mode/,
