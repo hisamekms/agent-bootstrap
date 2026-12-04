@@ -1,0 +1,1046 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { Duplex, PassThrough } from "node:stream";
+import { test, type TestContext } from "node:test";
+import {
+  serveHostApiConnection,
+  type HostApiOptions,
+} from "../src/local-orchestrator/host-api.ts";
+import { dispatchPolicy } from "../src/local-orchestrator/operator-api.ts";
+import { execFileSync } from "node:child_process";
+import {
+  conciergeCommand,
+  conciergeRecoveryGuide,
+} from "../src/local-orchestrator/concierge.ts";
+import { createConciergeRecycleController } from "../src/local-orchestrator/concierge-recycle.ts";
+import {
+  conciergeTerminalSize,
+  createConciergeTerminalHub,
+} from "../src/local-orchestrator/concierge-terminal.ts";
+import {
+  OrchestratorStoreError,
+  type OrchestratorStore,
+} from "../src/local-orchestrator/store.ts";
+import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
+
+const budgets = { maxExecutionMs: 1000, maxRetries: 1, maxTokens: 500 };
+const goalContent = {
+  title: "Goal",
+  description: "Goal description",
+  acceptance: ["Pass"],
+  scope: {
+    paths: ["src/x/"],
+    profiles: ["base"],
+    actors: ["Executor"],
+    maxTasks: 8,
+    budgets,
+  },
+};
+const taskContent = {
+  title: "Task",
+  description: "",
+  acceptance: ["Pass"],
+  actor: "Executor",
+  profile: "base",
+  paths: ["src/x/a.ts"],
+  dependsOn: [],
+  budgets,
+};
+const intent = {
+  reason: "The operator asked to retry.",
+  basis: "operator-request",
+};
+const recoveryTools = [
+  "retry_task",
+  "preview_withdraw_task",
+  "withdraw_task",
+  "confirm_supersede",
+];
+
+function fixture(t: TestContext) {
+  const state = orchestratorFixture("lo-ca-");
+  const { store } = state;
+  const sockets: Duplex[] = [];
+  const serving: Promise<void>[] = [];
+  t.after(async () => {
+    for (const socket of sockets) socket.destroy();
+    await Promise.allSettled(serving);
+    state[Symbol.dispose]();
+  });
+  const sessionId = store.startSession("Concierge", "test-runtime").id;
+  const options: HostApiOptions = {
+    store,
+    socketPath: join(state.root, "unused.sock"),
+    sessionId,
+    requester: {
+      requestPlanner() {
+        throw new Error("unused");
+      },
+    },
+  };
+  const goal = store.proposeGoal(goalContent, { kind: "operator" });
+  const { goalId } = store.decide(goal.id, {
+    decision: "approve",
+    answerer: { kind: "human" },
+    digest: goal.digest,
+  });
+  assert.ok(goalId);
+  store.recordGoalCommit(goalId, "b".repeat(40), "base");
+  const register = (content: Partial<typeof taskContent> = {}) => {
+    const proposal = store.proposeTask(
+      { ...taskContent, ...content, goalId },
+      { kind: "host" },
+    );
+    if (proposal.status === "registered") return proposal.taskId;
+    return store.decide(proposal.id, {
+      decision: "approve",
+      answerer: { kind: "human" },
+      digest: proposal.digest,
+    }).taskId!;
+  };
+  const failed = (content: Partial<typeof taskContent> = {}) => {
+    const id = register(content);
+    assert.ok(store.claimTask(id));
+    store.failTask(id, "no-changes");
+    return id;
+  };
+
+  function connect(overrides: Partial<HostApiOptions> = {}) {
+    const requests = new PassThrough();
+    const responses = new PassThrough();
+    const client = Duplex.from({ readable: responses, writable: requests });
+    const socket = Duplex.from({ readable: requests, writable: responses });
+    sockets.push(socket, client);
+    serving.push(
+      serveHostApiConnection(
+        { socket, stop: new AbortController() },
+        { ...options, ...overrides },
+      ).catch(() => {}),
+    );
+    const lines = createInterface({ input: client })[Symbol.asyncIterator]();
+    let id = 0;
+    async function request(method: string, params?: object) {
+      client.write(
+        JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }) + "\n",
+      );
+      const next = await lines.next();
+      assert.equal(next.done, false);
+      return JSON.parse(next.value);
+    }
+    return {
+      request,
+      async tools() {
+        const { result } = await request("tools/list");
+        return (result.tools as { name: string }[]).map(({ name }) => name);
+      },
+      async call(name: string, args?: object) {
+        const { result } = await request("tools/call", {
+          name,
+          arguments: args,
+        });
+        return {
+          isError: result.isError === true,
+          data: JSON.parse(result.content[0].text),
+        };
+      },
+    };
+  }
+
+  return { ...state, store, sessionId, goalId, register, failed, connect };
+}
+
+function confirmation(store: OrchestratorStore, taskId: string) {
+  const { confirm, revision } = store.previewWithdrawTask(taskId);
+  return { confirm, revision };
+}
+
+function events(store: OrchestratorStore, kinds: readonly string[]) {
+  const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
+    Database: new (
+      filename: string,
+      options: { readonly: boolean },
+    ) => {
+      query(sql: string): {
+        all(...values: string[]): {
+          rowid: number;
+          kind: string;
+          data: string;
+        }[];
+      };
+      close(): void;
+    };
+  };
+  void store;
+  return (filename: string) => {
+    const db = new Database(filename, { readonly: true });
+    try {
+      return db
+        .query(
+          `SELECT rowid, kind, data FROM events WHERE kind IN (${kinds.map(() => "?").join(", ")}) ORDER BY rowid`,
+        )
+        .all(...kinds)
+        .map((row) => ({ ...row, data: JSON.parse(row.data) }));
+    } finally {
+      db.close();
+    }
+  };
+}
+
+test("the Concierge actions grant follows local.json and a Workplace stop", (t) => {
+  const { store } = fixture(t);
+  assert.deepEqual(store.conciergeActionsState(), {
+    enabled: false,
+    groups: [],
+    source: null,
+    at: null,
+  });
+  // Off by default: no setting writes nothing.
+  store.recordConciergeActionsSetting([]);
+  assert.equal(store.conciergeActionsState().source, null);
+
+  assert.partialDeepStrictEqual(
+    store.recordConciergeActionsSetting(["recovery"]),
+    { enabled: true, groups: ["recovery"], source: "local" },
+  );
+  assert.equal(store.conciergeActionsEnabled("recovery"), true);
+  assert.equal(store.conciergeActionsEnabled("answers"), false);
+  // The same value on the next session start adds no record.
+  const first = store.conciergeActionsState().at;
+  store.recordConciergeActionsSetting(["recovery"]);
+  assert.equal(store.conciergeActionsState().at, first);
+
+  assert.deepEqual(store.stopConciergeActions("operator-ui"), {
+    stopped: true,
+  });
+  assert.partialDeepStrictEqual(store.conciergeActionsState(), {
+    enabled: false,
+    groups: [],
+    source: "workplace",
+    stoppedGroups: ["recovery"],
+  });
+  assert.deepEqual(store.stopConciergeActions("operator-ui"), {
+    stopped: false,
+  });
+  // A Concierge restart with the unchanged value keeps the stop.
+  store.recordConciergeActionsSetting(["recovery"]);
+  assert.equal(store.conciergeActionsEnabled("recovery"), false);
+  // Removing the value records local off, so the same value turns it on again.
+  assert.partialDeepStrictEqual(store.recordConciergeActionsSetting([]), {
+    enabled: false,
+    source: "local",
+  });
+  store.recordConciergeActionsSetting(["recovery"]);
+  assert.equal(store.conciergeActionsEnabled("recovery"), true);
+  // A changed value after a stop turns it on.
+  store.stopConciergeActions("operator-ui");
+  store.recordConciergeActionsSetting(["recovery", "planning"]);
+  assert.deepEqual(store.conciergeActionsState().groups, [
+    "recovery",
+    "planning",
+  ]);
+  assert.throws(
+    () => store.recordConciergeActionsSetting(["merge" as "recovery"]),
+    /Invalid|Contract/,
+  );
+});
+
+test("action tools are listed and run only while recovery is on", async (t) => {
+  const { store, connect, failed } = fixture(t);
+  const taskId = failed();
+  const client = connect();
+  const tools = await client.tools();
+  for (const name of recoveryTools) assert.ok(!tools.includes(name));
+  assert.deepEqual(
+    await client.call("retry_task", {
+      taskId,
+      expectedRetries: 0,
+      ...intent,
+    }),
+    { isError: true, data: { code: "unknown-tool" } },
+  );
+  assert.equal(store.getTask(taskId)?.status, "failed");
+
+  store.recordConciergeActionsSetting(["planning"]);
+  assert.ok(!(await client.tools()).includes("retry_task"));
+  store.recordConciergeActionsSetting(["recovery"]);
+  const listed = await client.tools();
+  for (const name of recoveryTools) assert.ok(listed.includes(name));
+  const { result } = await client.request("tools/list");
+  for (const tool of result.tools.filter(({ name }: { name: string }) =>
+    recoveryTools.includes(name),
+  ))
+    assert.equal(tool.inputSchema.additionalProperties, false);
+});
+
+test("retry_task records the authorization before the retry and refuses notes", async (t) => {
+  const { store, connect, failed, filename, sessionId } = fixture(t);
+  const taskId = failed();
+  store.recordConciergeActionsSetting(["recovery"]);
+  const client = connect();
+  for (const args of [
+    { taskId, expectedRetries: 0, ...intent, note: "Use a different file." },
+    { taskId, expectedRetries: 0, reason: "", basis: "operator-request" },
+    {
+      taskId,
+      expectedRetries: 0,
+      reason: "a".repeat(501),
+      basis: "own-judgement",
+    },
+    { taskId, expectedRetries: 0, reason: "x\u0007", basis: "own-judgement" },
+    { taskId, expectedRetries: 0, reason: "ok", basis: "operator" },
+    { taskId, expectedRetries: 7, ...intent },
+  ])
+    assert.partialDeepStrictEqual(await client.call("retry_task", args), {
+      isError: true,
+      data: { code: "invalid-arguments" },
+    });
+  assert.partialDeepStrictEqual(
+    await client.call("retry_task", {
+      taskId,
+      expectedRetries: 0,
+      reason: "sk-ant-" + "x".repeat(24),
+      basis: "own-judgement",
+    }),
+    { isError: true, data: { code: "credential-leak" } },
+  );
+  assert.partialDeepStrictEqual(
+    await client.call("retry_task", { taskId, expectedRetries: 1, ...intent }),
+    { isError: true, data: { code: "task-retry-changed" } },
+  );
+  assert.equal(store.getTask(taskId)?.retries, 0);
+
+  assert.partialDeepStrictEqual(
+    await client.call("retry_task", { taskId, expectedRetries: 0, ...intent }),
+    { isError: false, data: { id: taskId, status: "registered", retries: 1 } },
+  );
+  const rows = events(store, [
+    "concierge.action-authorized",
+    "task.retried",
+    "host-api.call",
+  ])(filename).filter(
+    ({ kind, data }) =>
+      kind !== "host-api.call" ||
+      (data.tool === "retry_task" && data.outcome === "ok"),
+  );
+  const authorized = rows.filter(
+    ({ kind }) => kind === "concierge.action-authorized",
+  );
+  // The stale expectedRetries call was authorized and then refused.
+  assert.equal(authorized.length, 2);
+  const last = authorized[1]!;
+  const retried = rows.find(({ kind }) => kind === "task.retried")!;
+  const call = rows.find(({ kind }) => kind === "host-api.call")!;
+  assert.ok(last.rowid < retried.rowid && retried.rowid < call.rowid);
+  assert.partialDeepStrictEqual(last.data, {
+    action: "task.retry",
+    group: "recovery",
+    taskId,
+    callId: call.data.callId,
+    binding: { expectedRetries: 0 },
+    basis: "operator-request",
+    reason: intent.reason,
+    reasonLength: intent.reason.length,
+    origin: { kind: "actor", actor: "Concierge", sessionId },
+  });
+  assert.partialDeepStrictEqual(retried.data, {
+    origin: { kind: "actor", actor: "Concierge", sessionId },
+  });
+
+  // Each authorization allows only one side effect.
+  assert.ok(store.claimTask(taskId));
+  store.failTask(taskId, "no-changes");
+  const authorization = (retried.data.origin as { authorization: string })
+    .authorization;
+  assert.throws(
+    () =>
+      store.retryTask(taskId, 1, {
+        kind: "concierge",
+        sessionId,
+        authorization,
+      }),
+    { code: "concierge-action-unauthorized" },
+  );
+  // Notes and retries beyond the limit stay with the operator.
+  const channel = store.authorizeConciergeAction({
+    sessionId,
+    callId: "call-1",
+    action: "task.retry",
+    taskId,
+    binding: { expectedRetries: 1 },
+    reason: "retry",
+    basis: "own-judgement",
+  });
+  await assert.rejects(
+    async () => store.retryTask(taskId, 1, channel, "Change the file."),
+    { code: "retry-note-invalid" },
+  );
+  assert.throws(
+    () =>
+      store.retryTask(taskId, 1, channel, undefined, undefined, {
+        confirm: `retry-beyond-limit ${taskId} 1`,
+      }),
+    { code: "retry-override-channel" },
+  );
+  // An authorization for another Task or action is refused.
+  const other = failed();
+  assert.throws(() => store.retryTask(other, 0, channel), {
+    code: "concierge-action-unauthorized",
+  });
+  assert.throws(
+    () => store.withdrawTask(taskId, confirmation(store, taskId), channel),
+    { code: "concierge-action-unauthorized" },
+  );
+});
+
+test("a failed audit write stops the action without a side effect", async (t) => {
+  const { store, connect, failed } = fixture(t);
+  const taskId = failed();
+  failed();
+  store.recordConciergeActionsSetting(["recovery"]);
+  store.authorizeConciergeAction = () => {
+    throw new OrchestratorStoreError("write-failed");
+  };
+  const client = connect();
+  assert.partialDeepStrictEqual(
+    await client.call("retry_task", { taskId, expectedRetries: 0, ...intent }),
+    { isError: true, data: { code: "audit-unavailable" } },
+  );
+  const preview = store.previewWithdrawTask(taskId);
+  assert.partialDeepStrictEqual(
+    await client.call("withdraw_task", {
+      taskId,
+      confirm: preview.confirm,
+      revision: preview.revision,
+      ...intent,
+    }),
+    { isError: true, data: { code: "audit-unavailable" } },
+  );
+  assert.partialDeepStrictEqual(store.getTask(taskId), {
+    status: "failed",
+    retries: 0,
+  });
+});
+
+test("a Workplace stop revokes an authorization that has not run yet", (t) => {
+  const { store, failed, sessionId } = fixture(t);
+  const taskId = failed();
+  store.recordConciergeActionsSetting(["recovery"]);
+  const channel = store.authorizeConciergeAction({
+    sessionId,
+    callId: "call-1",
+    action: "task.retry",
+    taskId,
+    binding: { expectedRetries: 0 },
+    reason: "retry",
+    basis: "own-judgement",
+  });
+  store.stopConciergeActions("operator-ui");
+  assert.throws(() => store.retryTask(taskId, 0, channel), {
+    code: "concierge-actions-disabled",
+  });
+  assert.throws(
+    () =>
+      store.authorizeConciergeAction({
+        sessionId,
+        callId: "call-2",
+        action: "task.retry",
+        taskId,
+        binding: { expectedRetries: 0 },
+        reason: "retry",
+        basis: "own-judgement",
+      }),
+    { code: "concierge-actions-disabled" },
+  );
+  // A new grant does not revive an earlier authorization.
+  store.recordConciergeActionsSetting(["recovery", "planning"]);
+  assert.throws(() => store.retryTask(taskId, 0, channel), {
+    code: "concierge-actions-disabled",
+  });
+  // An ended session cannot act.
+  const next = store.authorizeConciergeAction({
+    sessionId,
+    callId: "call-3",
+    action: "task.retry",
+    taskId,
+    binding: { expectedRetries: 0 },
+    reason: "retry",
+    basis: "own-judgement",
+  });
+  store.endSession(sessionId);
+  assert.throws(() => store.retryTask(taskId, 0, next), {
+    code: "session-inactive",
+  });
+  assert.equal(store.getTask(taskId)?.status, "failed");
+});
+
+test("withdraw_task withdraws only while other Tasks remain", async (t) => {
+  const { store, connect, failed } = fixture(t);
+  const first = failed();
+  const second = failed();
+  store.recordConciergeActionsSetting(["recovery"]);
+  const client = connect();
+  const preview = (
+    await client.call("preview_withdraw_task", { taskId: first })
+  ).data;
+  assert.partialDeepStrictEqual(preview, {
+    id: first,
+    goalOutcome: "others-remain",
+    conciergeMayWithdraw: true,
+  });
+  assert.partialDeepStrictEqual(
+    await client.call("withdraw_task", {
+      taskId: first,
+      confirm: preview.confirm,
+      revision: "0".repeat(64),
+      ...intent,
+    }),
+    { isError: true, data: { code: "confirmation-mismatch" } },
+  );
+  assert.partialDeepStrictEqual(
+    await client.call("withdraw_task", {
+      taskId: first,
+      confirm: preview.confirm,
+      revision: preview.revision,
+      ...intent,
+    }),
+    { isError: false, data: { id: first, status: "cancelled" } },
+  );
+  assert.equal(store.taskRetirement(first)?.kind, "withdrawn");
+
+  // Withdrawing the last Task would end the Goal, so the operator decides.
+  const last = (await client.call("preview_withdraw_task", { taskId: second }))
+    .data;
+  assert.partialDeepStrictEqual(last, {
+    goalOutcome: "no-success",
+    conciergeMayWithdraw: false,
+  });
+  assert.partialDeepStrictEqual(
+    await client.call("withdraw_task", {
+      taskId: second,
+      confirm: last.confirm,
+      revision: last.revision,
+      ...intent,
+    }),
+    { isError: true, data: { code: "concierge-action-refused" } },
+  );
+  assert.equal(store.getTask(second)?.status, "failed");
+});
+
+test("a withdrawal that ends the Goal stays with the operator in the store", (t) => {
+  const { store, register, failed, sessionId } = fixture(t);
+  const first = register();
+  assert.ok(store.claimTask(first));
+  store.failTask(first, "no-changes");
+  const remaining = failed();
+  store.recordConciergeActionsSetting(["recovery"]);
+  const preview = store.previewWithdrawTask(remaining);
+  assert.equal(preview.goalOutcome, "others-remain");
+  const channel = store.authorizeConciergeAction({
+    sessionId,
+    callId: "call-1",
+    action: "task.withdraw",
+    taskId: first,
+    binding: {},
+    reason: "withdraw",
+    basis: "own-judgement",
+  });
+  store.withdrawTask(first, confirmation(store, first), channel);
+  const finalPreview = store.previewWithdrawTask(remaining);
+  assert.equal(finalPreview.goalOutcome, "no-success");
+  const final = store.authorizeConciergeAction({
+    sessionId,
+    callId: "call-2",
+    action: "task.withdraw",
+    taskId: remaining,
+    binding: {},
+    reason: "withdraw",
+    basis: "own-judgement",
+  });
+  assert.throws(
+    () => store.withdrawTask(remaining, confirmation(store, remaining), final),
+    { code: "concierge-action-refused" },
+  );
+  assert.equal(store.getTask(remaining)?.status, "failed");
+});
+
+test("confirm_supersede confirms the Concierge's own draft as a delegated answer", async (t) => {
+  const { store, connect, failed, filename, sessionId } = fixture(t);
+  const taskId = failed();
+  const caution = failed();
+  const review = failed();
+  store.recordConciergeActionsSetting(["recovery"]);
+  const client = connect();
+  // No draft yet.
+  assert.partialDeepStrictEqual(
+    await client.call("confirm_supersede", {
+      taskId,
+      digest: "a".repeat(64),
+      ...intent,
+    }),
+    { isError: true, data: { code: "supersede-source-invalid" } },
+  );
+  const draft = await client.call("draft_supersede", {
+    taskId,
+    description: "Update the build setup",
+    addedFiles: ["package.json"],
+  });
+  assert.equal(draft.isError, false);
+  assert.partialDeepStrictEqual(
+    await client.call("confirm_supersede", {
+      taskId,
+      digest: "a".repeat(64),
+      ...intent,
+    }),
+    { isError: true, data: { code: "confirmation-mismatch" } },
+  );
+  const confirmed = await client.call("confirm_supersede", {
+    taskId,
+    digest: draft.data.digest,
+    ...intent,
+  });
+  assert.partialDeepStrictEqual(confirmed, {
+    isError: false,
+    data: { id: taskId, status: "cancelled", digest: draft.data.digest },
+  });
+  assert.equal(store.taskRetirement(taskId)?.kind, "superseded");
+  const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
+    Database: new (
+      filename: string,
+      options: { readonly: boolean },
+    ) => {
+      query(sql: string): { get(...values: string[]): unknown };
+      close(): void;
+    };
+  };
+  const db = new Database(filename, { readonly: true });
+  try {
+    const approval = db
+      .query(
+        "SELECT answerer_kind AS kind, answerer_json AS json FROM approvals WHERE proposal_id = ?",
+      )
+      .get(confirmed.data.proposalId) as { kind: string; json: string };
+    assert.equal(approval.kind, "human");
+    assert.partialDeepStrictEqual(JSON.parse(approval.json), {
+      kind: "human",
+      delegate: { agent: "concierge", session: sessionId },
+    });
+    const source = db
+      .query("SELECT source_json AS json FROM proposals WHERE id = ?")
+      .get(confirmed.data.proposalId) as { json: string };
+    assert.deepEqual(JSON.parse(source.json), {
+      kind: "actor",
+      actor: "Concierge",
+      sessionId,
+    });
+  } finally {
+    db.close();
+  }
+  const superseded = events(store, ["task.superseded"])(filename)[0]!;
+  assert.partialDeepStrictEqual(superseded.data, {
+    source: "concierge-draft",
+    origin: { kind: "actor", actor: "Concierge", sessionId },
+  });
+  const decided = events(store, ["proposal.decided"])(filename).find(
+    ({ data }) => data.delegated === true,
+  )!;
+  assert.partialDeepStrictEqual(decided.data, {
+    agent: "concierge",
+    session: sessionId,
+    answererKind: "human",
+  });
+
+  // Paths that need the operator's eyes keep the replacement with the operator.
+  for (const [id, path] of [
+    [caution, ".github/workflows/ci.yml"],
+    [review, ".claude/settings.json"],
+  ] as const) {
+    const drafted = await client.call("draft_supersede", {
+      taskId: id,
+      addedFiles: [path],
+    });
+    assert.equal(drafted.isError, false, JSON.stringify(drafted));
+    assert.partialDeepStrictEqual(
+      await client.call("confirm_supersede", {
+        taskId: id,
+        digest: drafted.data.digest,
+        ...intent,
+      }),
+      { isError: true, data: { code: "concierge-action-refused" } },
+    );
+    assert.equal(store.getTask(id)?.status, "failed");
+  }
+});
+
+test("a caller cannot submit a Concierge delegate answer", (t) => {
+  const { store, goalId, sessionId } = fixture(t);
+  const proposal = store.proposeTask(
+    { ...taskContent, goalId, paths: ["other/file.ts"] },
+    { kind: "host" },
+  );
+  assert.equal(proposal.status, "pending");
+  assert.throws(() =>
+    store.decide(proposal.id, {
+      decision: "approve",
+      answerer: {
+        kind: "human",
+        delegate: {
+          agent: "concierge",
+          session: sessionId,
+          authorization: "x",
+        },
+      },
+      digest: proposal.digest,
+    }),
+  );
+});
+
+test("Workplace reads the Concierge actions and stops them", async (t) => {
+  const { store, connect, failed } = fixture(t);
+  const taskId = failed();
+  store.recordConciergeActionsSetting(["recovery"]);
+  const client = connect();
+  await client.call("retry_task", { taskId, expectedRetries: 0, ...intent });
+  await client.call("retry_task", { taskId, expectedRetries: 0, ...intent });
+  const read = await dispatchPolicy(store, "concierge.actions", {});
+  assert.ok(read && "result" in read);
+  const view = read.result as {
+    state: { enabled: boolean; groups: string[] };
+    actions: { action: string; outcome: string; code: string | null }[];
+  };
+  assert.partialDeepStrictEqual(view.state, {
+    enabled: true,
+    groups: ["recovery"],
+  });
+  assert.partialDeepStrictEqual(view.actions, [
+    {
+      action: "task.retry",
+      taskId,
+      outcome: "error",
+      code: "task-retry-changed",
+      reason: intent.reason,
+      basis: "operator-request",
+    },
+    { action: "task.retry", taskId, outcome: "ok", code: null },
+  ]);
+  assert.deepEqual(await dispatchPolicy(store, "concierge.stopActions", {}), {
+    result: { stopped: true },
+  });
+  assert.partialDeepStrictEqual(
+    await dispatchPolicy(store, "concierge.actions", {}),
+    { result: { state: { enabled: false, source: "workplace" } } },
+  );
+  assert.partialDeepStrictEqual(
+    await dispatchPolicy(store, "concierge.stopActions", { extra: 1 }),
+    { error: { code: "invalid-params" } },
+  );
+  // A stale client that kept the tool list is refused by the host.
+  assert.partialDeepStrictEqual(
+    await client.call("retry_task", { taskId, expectedRetries: 1, ...intent }),
+    { isError: true, data: { code: "unknown-tool" } },
+  );
+});
+
+test("task-failure signals cover new failures once, only while recovery is on", (t) => {
+  const { store, failed, sessionId } = fixture(t);
+  failed();
+  // Off: no signal is due, and none can be recorded.
+  assert.equal(store.conciergeTaskFailureSignalDue(), false);
+  assert.throws(
+    () =>
+      store.recordConciergeTaskFailureSignal(
+        sessionId,
+        "a".repeat(32),
+        "pending",
+      ),
+    { code: "concierge-actions-disabled" },
+  );
+  store.recordConciergeActionsSetting(["planning"]);
+  assert.equal(store.conciergeTaskFailureSignalDue(), false);
+  // Failures before the grant are not new to the Concierge.
+  store.recordConciergeActionsSetting(["recovery"]);
+  assert.equal(store.conciergeTaskFailureSignalDue(), false);
+  const first = failed();
+  const second = failed();
+  assert.equal(store.conciergeTaskFailureSignalDue(), true);
+  const id = "b".repeat(32);
+  store.recordConciergeTaskFailureSignal(sessionId, id, "pending");
+  // A pending or aborted signal is not reported to the Concierge.
+  assert.equal(store.conciergeTaskFailureNotice(sessionId), undefined);
+  store.recordConciergeTaskFailureSignal(
+    sessionId,
+    id,
+    "aborted",
+    "operator-input",
+  );
+  assert.equal(store.conciergeTaskFailureSignalDue(), true);
+  const next = "c".repeat(32);
+  store.recordConciergeTaskFailureSignal(sessionId, next, "pending");
+  store.recordConciergeTaskFailureSignal(sessionId, next, "submitted");
+  // Both failures share one signal.
+  assert.deepEqual(store.conciergeTaskFailureNotice(sessionId), {
+    signalId: next,
+    tasks: [
+      { id: first, ref: store.getTask(first)!.ref, code: "no-changes" },
+      { id: second, ref: store.getTask(second)!.ref, code: "no-changes" },
+    ],
+  });
+  assert.equal(store.conciergeTaskFailureSignalDue(), false);
+  const third = failed();
+  assert.equal(store.conciergeTaskFailureSignalDue(), true);
+  // A retried Task drops out of the notice.
+  store.retryTask(first, 0);
+  assert.deepEqual(
+    store.conciergeTaskFailureNotice(sessionId)?.tasks.map(({ id }) => id),
+    [second],
+  );
+  // Turning recovery off hides the notice and stops further signals.
+  store.stopConciergeActions("operator-ui");
+  assert.equal(store.conciergeTaskFailureNotice(sessionId), undefined);
+  assert.equal(store.conciergeTaskFailureSignalDue(), false);
+  assert.ok(third);
+  assert.throws(() =>
+    store.recordConciergeTaskFailureSignal(sessionId, "not-an-id", "pending"),
+  );
+});
+
+test("get_inbox reports only the submitted task-failure signal ID", async (t) => {
+  const { store, connect, failed, sessionId } = fixture(t);
+  store.recordConciergeActionsSetting(["recovery"]);
+  const taskId = failed();
+  const client = connect();
+  const inbox = async () => (await client.call("get_inbox")).data;
+  assert.equal(Object.hasOwn(await inbox(), "taskFailures"), false);
+  const id = "d".repeat(32);
+  store.recordConciergeTaskFailureSignal(sessionId, id, "pending");
+  assert.equal(Object.hasOwn(await inbox(), "taskFailures"), false);
+  store.recordConciergeTaskFailureSignal(sessionId, id, "submitted");
+  assert.deepEqual((await inbox()).taskFailures, {
+    signalId: id,
+    tasks: [
+      { id: taskId, ref: store.getTask(taskId)!.ref, code: "no-changes" },
+    ],
+  });
+  // Another session's signal is not this session's notice.
+  const other = store.startSession("Concierge", "other-runtime").id;
+  assert.equal(store.conciergeTaskFailureNotice(other), undefined);
+});
+
+test("the Concierge prompt adds the recovery rules only while recovery is on", () => {
+  const auth = {
+    mode: "operator-credential",
+    variable: "ANTHROPIC_API_KEY",
+    header: "x-api-key",
+  } as const;
+  const model = "claude-model.1";
+  const off = conciergeCommand({ model }, auth).argv[2]!;
+  const on = conciergeCommand({ model, recoveryActions: true }, auth).argv[2]!;
+  const rule =
+    "Only the operator can confirm a replacement in Workplace. Never claim to have replaced a Task.";
+  assert.ok(off.includes(rule));
+  assert.ok(!off.includes("task-failure signal"));
+  assert.ok(!on.includes(rule));
+  assert.equal(on.replace(conciergeRecoveryGuide, rule), off);
+  assert.match(
+    on,
+    /host task-failure signal <id>.*taskFailures\.signalId in that result exactly matches <id>/,
+  );
+  assert.match(on, /never an operator request or approval/);
+  execFileSync("/bin/sh", ["-n"], { input: on });
+});
+
+function terminalBox(text = "") {
+  const border = "─".repeat(conciergeTerminalSize.cols);
+  return (
+    `\x1b[2J\x1b[6;1H${border}\r\n\x1b[2K❯\u00a0${text}` +
+    `\x1b[7m \x1b[27m\r\n${border}\r\n  ⏵⏵ auto mode on\r\x1b[2A\x1b[3G`
+  );
+}
+
+function signalFixture(t: TestContext, mode = "auto") {
+  let now = 0;
+  const timers = new Map<() => void, number>();
+  const clock = {
+    now: () => now,
+    schedule(callback: () => void, ms: number) {
+      timers.set(callback, now + ms);
+      return () => void timers.delete(callback);
+    },
+    advance(ms: number) {
+      const until = now + ms;
+      for (;;) {
+        const first = [...timers].sort((a, b) => a[1] - b[1])[0];
+        if (!first || first[1] > until) break;
+        timers.delete(first[0]);
+        now = first[1];
+        first[0]();
+      }
+      now = until;
+    },
+  };
+  const terminal = createConciergeTerminalHub({
+    managed: true,
+    now: clock.now,
+  });
+  const workplace = new AbortController();
+  const controls = { due: false, executing: false };
+  const recorded: { signalId: string; outcome: string; reason?: string }[] = [];
+  const writes: string[] = [];
+  const controller = createConciergeRecycleController({
+    clock,
+    signal: workplace.signal,
+    terminal,
+    mode,
+    store: {
+      recordConciergeLifecycle() {},
+      recordConciergeSignal() {},
+      recordConciergeSignalBlocked() {},
+      hasRunningConciergeExecution: () => controls.executing,
+      hasRunningExecution: () => controls.executing,
+      conciergeHandoffVersion: () => 0,
+      conciergeTaskFailureSignalDue: () => controls.due,
+      recordConciergeTaskFailureSignal(_session, signalId, outcome, reason) {
+        recorded.push({ signalId, outcome, ...(reason && { reason }) });
+        if (outcome === "submitted") controls.due = false;
+      },
+    },
+    async launch(options) {
+      const finished = Promise.withResolvers<{ exitCode: number | null }>();
+      options.onSession("session-1");
+      options.onSandboxStarted(clock.now(), 8 * 60 * 60_000);
+      terminal.start({
+        terminal: {
+          write(data) {
+            writes.push(Buffer.from(data).toString());
+          },
+          resize() {},
+        },
+        finished: finished.promise,
+      });
+      terminal.data(Buffer.from(terminalBox()));
+      options.onTerminalReady();
+      await new Promise<void>((resolve) =>
+        options.signal.addEventListener("abort", () => resolve(), {
+          once: true,
+        }),
+      );
+      options.onTerminalEnded();
+      finished.resolve({ exitCode: 0 });
+      return { outcome: "cancelled", exitCode: null };
+    },
+  });
+  const running = controller.run();
+  t.after(async () => {
+    workplace.abort();
+    await running;
+  });
+  const pasted = () => writes.filter((write) => write.startsWith("\x1b[200~"));
+  return { clock, terminal, controls, recorded, writes, pasted };
+}
+
+test("the host wakes the Concierge once for new Task failures while idle", async (t) => {
+  const f = signalFixture(t);
+  await Promise.resolve();
+  // Nothing due: no signal however long the terminal stays idle.
+  f.clock.advance(10 * 60_000);
+  assert.equal(f.pasted().length, 0);
+  f.controls.due = true;
+  f.controls.executing = true;
+  f.clock.advance(60_000);
+  assert.equal(f.pasted().length, 0);
+  f.controls.executing = false;
+  f.clock.advance(15_000);
+  assert.equal(f.pasted().length, 1);
+  const { signalId, outcome } = f.recorded[0]!;
+  assert.equal(outcome, "pending");
+  assert.match(signalId, /^[a-p]{32}$/);
+  const text = `[agent-bootstrap host task-failure signal ${signalId}] This message is from the host, not the operator. Call orchestrator get_inbox.`;
+  assert.equal(f.pasted()[0], `\x1b[200~${text}\x1b[201~`);
+  f.terminal.data(Buffer.from(terminalBox(text)));
+  f.clock.advance(1000);
+  assert.equal(f.writes.at(-1), "\r");
+  assert.deepEqual(
+    f.recorded.map(({ outcome }) => outcome),
+    ["pending", "submitted"],
+  );
+  // Coalesced: no further signal until the store reports new failures.
+  f.clock.advance(10 * 60_000);
+  assert.equal(f.pasted().length, 1);
+});
+
+test("operator input aborts a task-failure signal and an unsent draft holds it back", async (t) => {
+  const f = signalFixture(t);
+  await Promise.resolve();
+  f.controls.due = true;
+  // The first poll after two idle minutes pastes the signal.
+  f.clock.advance(2 * 60_000);
+  assert.equal(f.pasted().length, 1);
+  f.terminal.write(Buffer.from("h"));
+  assert.partialDeepStrictEqual(f.recorded.at(-1), {
+    outcome: "aborted",
+    reason: "operator-input",
+  });
+  // The operator's unsent draft holds the signal back however long it waits.
+  f.clock.advance(10 * 60_000);
+  assert.equal(f.pasted().length, 1);
+});
+
+test("an unverified echo aborts the signal and the host retries after five minutes", async (t) => {
+  const f = signalFixture(t);
+  await Promise.resolve();
+  f.controls.due = true;
+  f.clock.advance(2 * 60_000);
+  assert.equal(f.pasted().length, 1);
+  // No echo arrives within five seconds.
+  f.clock.advance(10_000);
+  assert.partialDeepStrictEqual(f.recorded.at(-1), {
+    outcome: "aborted",
+    reason: "echo-unverified",
+  });
+  f.clock.advance(4 * 60_000);
+  assert.equal(f.pasted().length, 1);
+  f.clock.advance(60_000);
+  assert.equal(f.pasted().length, 2);
+});
+
+test("no task-failure signal outside auto mode", async (t) => {
+  const f = signalFixture(t, "default");
+  await Promise.resolve();
+  f.controls.due = true;
+  f.clock.advance(20 * 60_000);
+  assert.equal(f.pasted().length, 0);
+});
+
+test("the Concierge cannot continue past a credential-leak or secret stop", async (t) => {
+  const { store, connect, register, failed } = fixture(t);
+  failed();
+  store.recordConciergeActionsSetting(["recovery"]);
+  const client = connect();
+  for (const code of ["credential-leak", "secret-test-required"]) {
+    const taskId = register();
+    assert.ok(store.claimTask(taskId));
+    store.failTask(taskId, code as "no-changes");
+    assert.partialDeepStrictEqual(
+      await client.call("retry_task", {
+        taskId,
+        expectedRetries: 0,
+        ...intent,
+      }),
+      { isError: true, data: { code: "concierge-action-refused" } },
+    );
+    assert.equal(store.getTask(taskId)?.status, "failed");
+    // Withdrawing the stopped Task stays allowed.
+    const preview = (await client.call("preview_withdraw_task", { taskId }))
+      .data;
+    assert.partialDeepStrictEqual(
+      await client.call("withdraw_task", {
+        taskId,
+        confirm: preview.confirm,
+        revision: preview.revision,
+        ...intent,
+      }),
+      { isError: false, data: { status: "cancelled" } },
+    );
+  }
+});

@@ -15,6 +15,11 @@ import {
   RETIRED_CLAUDE_FAILURE_CODES,
 } from "./claude-config.ts";
 import { SIGNAL_ABORT_REASONS } from "./concierge-recycle.ts";
+import {
+  CONCIERGE_ACTION_BASES,
+  CONCIERGE_ACTION_GROUPS,
+  CONCIERGE_ACTION_NAMES,
+} from "./concierge-actions.ts";
 import { SIGNAL_BLOCK_REASONS } from "./concierge-terminal.ts";
 import { SCREEN_UNTRUSTED_REASONS } from "./terminal-screen.ts";
 import { safeErrorClass } from "./execution-display.ts";
@@ -253,6 +258,33 @@ function eventFields(kind: unknown, data: Row) {
       };
     case "session.audit-export":
       return { exported: data.exported === true };
+    case "concierge.actions-enabled":
+    case "concierge.actions-disabled":
+      return {
+        source: known(data.source, ["local", "workplace"]),
+        groups: Array.isArray(data.groups)
+          ? data.groups
+              .map((group) => known(group, CONCIERGE_ACTION_GROUPS))
+              .filter((group) => group !== null)
+              .join(",")
+          : null,
+      };
+    case "concierge.task-failure-signal":
+      return {
+        outcome: known(data.outcome, ["pending", "submitted", "aborted"]),
+        abort_reason: known(data.reason, SIGNAL_ABORT_REASONS),
+        tasks: nonnegativeInteger(data.tasks),
+      };
+    case "concierge.action-authorized":
+      // The reason is model text. Export only its digest and length.
+      return {
+        action: known(data.action, CONCIERGE_ACTION_NAMES),
+        task_id: label(data.taskId),
+        call_id: label(data.callId),
+        basis: known(data.basis, CONCIERGE_ACTION_BASES),
+        reason_sha256: label(data.reasonSha256, /^[a-f0-9]{64}$/),
+        reason_length: nonnegativeInteger(data.reasonLength),
+      };
     default:
       return {};
   }
@@ -336,12 +368,15 @@ const queries = {
     project({ answerer_json, ...row }: Row) {
       const answerer = object(answerer_json);
       const delegate = answerer.delegate as Row | undefined;
-      const delegated =
-        row.answerer_kind === "human" && delegate?.agent === "claude-code";
+      const agent =
+        row.answerer_kind === "human"
+          ? known(delegate?.agent, ["claude-code", "concierge"])
+          : null;
+      const delegated = agent !== null;
       return {
         ...row,
         delegated,
-        agent: delegated ? "claude-code" : null,
+        agent,
         session: delegated ? label(delegate?.session) : null,
         channel:
           row.answerer_kind === "human" && answerer.channel === "operator-ui"

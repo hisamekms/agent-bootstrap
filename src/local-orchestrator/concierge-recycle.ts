@@ -16,6 +16,17 @@ const retryMaxMs = 15 * minute;
 const echoWaitMs = 5000;
 const echoSettleMs = 500;
 const quietMs = 30_000;
+const failurePollMs = 15_000;
+const failureVerifyPollMs = 250;
+const failureRetryMs = 5 * minute;
+// Leave the Concierge a quiet period after one wake-up before the next.
+const failureSpacingMs = 2 * minute;
+
+function newSignalId() {
+  return Array.from(randomBytes(16), (byte) =>
+    String.fromCharCode(97 + (byte >> 4), 97 + (byte & 15)),
+  ).join("");
+}
 
 export const CONCIERGE_RECYCLE_ABORT = Symbol("Concierge recycle");
 
@@ -85,7 +96,14 @@ type Journal = Pick<
   | "hasRunningConciergeExecution"
   | "hasRunningExecution"
   | "conciergeHandoffVersion"
->;
+> &
+  // Task-failure wake-ups (ADR 0004). Absent in journals without them.
+  Partial<
+    Pick<
+      OrchestratorStore,
+      "conciergeTaskFailureSignalDue" | "recordConciergeTaskFailureSignal"
+    >
+  >;
 
 type Attempt = { reason: RecycleReason; previous?: string };
 
@@ -222,6 +240,10 @@ export function createConciergeRecycleController({
             { id: string; until: number; baseline: number } | undefined;
           let signalWait:
             { until: number; baseline: number; handoffAt?: number } | undefined;
+          let failureVerifying: { id: string; until: number } | undefined;
+          let failureRetryAt = 0;
+          let handoffOpenAt = Infinity;
+          let cancelFailureTimer: (() => void) | undefined;
           const freshRetry =
             currentAttempt?.reason === "manual-retry" && retryFresh;
           const resume = currentAttempt
@@ -282,6 +304,121 @@ export function createConciergeRecycleController({
 
           function abortPaste(reason: SignalAbortReason) {
             terminal.abortLifecycleSignal(recordAbort(reason));
+          }
+
+          function recordFailureAbort(reason: SignalAbortReason): boolean {
+            if (!failureVerifying || !sessionId) return false;
+            const { id } = failureVerifying;
+            failureVerifying = undefined;
+            failureRetryAt = now() + failureRetryMs;
+            try {
+              store.recordConciergeTaskFailureSignal?.(
+                sessionId,
+                id,
+                "aborted",
+                reason,
+              );
+              return true;
+            } catch {
+              return false;
+            }
+          }
+
+          function abortFailurePaste(reason: SignalAbortReason) {
+            terminal.abortLifecycleSignal(recordFailureAbort(reason));
+          }
+
+          // Wake the Concierge after new Task failures while recovery actions
+          // are on. It uses the lifecycle signal's paste, echo check and
+          // operator-input guard, and never runs during the handoff window.
+          function failurePoll() {
+            if (sessionSignal.aborted || !sessionId || endedAt !== undefined)
+              return;
+            const at = now();
+            let next = at + failurePollMs;
+            try {
+              if (failureVerifying) {
+                next = at + failureVerifyPollMs;
+                let verification: ReturnType<
+                  ConciergeTerminalHub["lifecycleSignalVerification"]
+                > = "waiting";
+                let settledAt = Infinity;
+                try {
+                  settledAt = terminal.activity.lastOutputAt + echoSettleMs;
+                  verification = terminal.lifecycleSignalVerification();
+                } catch {
+                  // Keep polling until the PTY display is known.
+                }
+                const settledEcho =
+                  verification === "echoed" && at >= settledAt;
+                if (!canSignal()) abortFailurePaste("handoff-unavailable");
+                else if (
+                  verification !== "waiting" &&
+                  verification !== "echoed"
+                )
+                  abortFailurePaste(verification);
+                else if (
+                  at > failureVerifying.until ||
+                  (!settledEcho && at >= failureVerifying.until)
+                )
+                  abortFailurePaste("echo-unverified");
+                else if (settledEcho) {
+                  const { id } = failureVerifying;
+                  next = at + failurePollMs;
+                  try {
+                    store.recordConciergeTaskFailureSignal?.(
+                      sessionId,
+                      id,
+                      "submitted",
+                    );
+                    terminal.submitLifecycleSignal();
+                    failureVerifying = undefined;
+                    failureRetryAt = at + failureSpacingMs;
+                  } catch {
+                    abortFailurePaste("submit-failed");
+                  }
+                }
+              } else if (
+                automaticSignalEnabled &&
+                !verifying &&
+                !signalWait &&
+                !terminal.signalPending &&
+                at < handoffOpenAt &&
+                at >= failureRetryAt &&
+                canSignal() &&
+                store.conciergeTaskFailureSignalDue?.()
+              ) {
+                const { lastInputAt, lastOutputAt } = terminal.activity;
+                if (
+                  at - lastInputAt >= 2 * minute &&
+                  at - lastOutputAt >= quietMs &&
+                  !store.hasRunningConciergeExecution(sessionId) &&
+                  !terminal.lifecycleSignalBlock
+                ) {
+                  const id = newSignalId();
+                  // Record the signal before its terminal input.
+                  store.recordConciergeTaskFailureSignal!(
+                    sessionId,
+                    id,
+                    "pending",
+                  );
+                  failureVerifying = { id, until: at + echoWaitMs };
+                  terminal.pasteLifecycleSignal(
+                    id,
+                    recordFailureAbort,
+                    "task-failure",
+                  );
+                  next = at + failureVerifyPollMs;
+                }
+              }
+            } catch {
+              if (failureVerifying) abortFailurePaste("paste-failed");
+              failureRetryAt = at + failureRetryMs;
+            }
+            cancelFailureTimer = schedule(
+              failurePoll,
+              Math.max(0, next - now()),
+            );
           }
 
           function poll(deadline: number) {
@@ -370,6 +507,7 @@ export function createConciergeRecycleController({
                   }
                 } else if (
                   automaticSignalEnabled &&
+                  !failureVerifying &&
                   !status.signalAbortCounts &&
                   signalAllowed &&
                   at - lastInputAt >= 2 * minute &&
@@ -402,9 +540,7 @@ export function createConciergeRecycleController({
                 }
               } catch {}
               if (baseline !== undefined) {
-                const id = Array.from(randomBytes(16), (byte) =>
-                  String.fromCharCode(97 + (byte >> 4), 97 + (byte & 15)),
-                ).join("");
+                const id = newSignalId();
                 try {
                   // Commit both authorization records before writing their PTY input.
                   store.recordConciergeSignal(sessionId, id);
@@ -491,6 +627,7 @@ export function createConciergeRecycleController({
                 const deadline = at + lifetime;
                 // Include the time spent attaching the PTY.
                 const open = deadline - lifetimeHandoffWindow(lifetime);
+                handoffOpenAt = open;
                 cancelTimer = schedule(
                   () => poll(deadline),
                   Math.max(0, open - now()),
@@ -533,9 +670,16 @@ export function createConciergeRecycleController({
                 if (freshRetry) retryFresh = false;
                 if (currentAttempt) terminal.finishRecycle();
                 else terminal.notice("terminal-ready");
+                if (
+                  automaticSignalEnabled &&
+                  store.conciergeTaskFailureSignalDue
+                )
+                  cancelFailureTimer = schedule(failurePoll, failurePollMs);
               },
               onTerminalEnded() {
                 abortPaste("session-ended");
+                abortFailurePaste("session-ended");
+                cancelFailureTimer?.();
                 endedAt = now();
                 cancelTimer?.();
                 due = undefined;
@@ -549,6 +693,7 @@ export function createConciergeRecycleController({
                   : "concierge-session-failed";
           } finally {
             cancelTimer?.();
+            cancelFailureTimer?.();
             due = undefined;
           }
 

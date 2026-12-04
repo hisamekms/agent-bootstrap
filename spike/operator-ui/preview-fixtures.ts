@@ -50,6 +50,7 @@ import {
   pendingDecisions,
   type ActivityRow,
   type AgentDecision,
+  type ConciergeActionsView,
   type GoalDetail,
   type GoalSummary,
   type HostCheckProposal,
@@ -2076,6 +2077,44 @@ export function createPreviewMethods(
     null;
   let projectInstructions: Methods["settings.getProjectInstructions"]["result"] =
     null;
+  const conciergeActions: ConciergeActionsView = {
+    state: {
+      enabled: true,
+      groups: ["recovery"],
+      source: "local",
+      at: new Date(Date.now() - 30 * 60_000).toISOString(),
+    },
+    actions: [
+      {
+        id: "preview-concierge-retry",
+        at: new Date(Date.now() - 5 * 60_000).toISOString(),
+        action: "task.retry",
+        taskId: "preview-retry-task",
+        taskRef: "G3-2",
+        goalId: "preview-concierge-goal",
+        goalRef: "G3",
+        title: "領収書の読み込みを検証する",
+        basis: "operator-request",
+        reason: "読み込みの検証をもう一度実行するよう頼まれました。",
+        outcome: "ok",
+        code: null,
+      },
+      {
+        id: "preview-concierge-withdraw",
+        at: new Date(Date.now() - 10 * 60_000).toISOString(),
+        action: "task.withdraw",
+        taskId: "preview-withdraw-task",
+        taskRef: "G3-1",
+        goalId: "preview-concierge-goal",
+        goalRef: "G3",
+        title: "領収書のサンプルを整理する",
+        basis: "own-judgement",
+        reason: "別の Task と作業が重複していると判断しました。",
+        outcome: "denied",
+        code: "concierge-action-refused",
+      },
+    ],
+  };
   const unavailable = () => {
     throw new PreviewError("unknown-method");
   };
@@ -2237,6 +2276,19 @@ export function createPreviewMethods(
       outputLanguage = language;
       changed();
       return settingsReceipt;
+    },
+    "concierge.actions": () => ({ ...conciergeActions }),
+    "concierge.stopActions": () => {
+      if (!conciergeActions.state.enabled) return { stopped: false };
+      conciergeActions.state = {
+        enabled: false,
+        groups: [],
+        source: "workplace",
+        at: new Date().toISOString(),
+        stoppedGroups: conciergeActions.state.groups,
+      };
+      changed();
+      return { stopped: true };
     },
     "settings.setProjectInstructions": ({ text, expectedVersion }) => {
       if (expectedVersion !== (projectInstructions?.version ?? 0))

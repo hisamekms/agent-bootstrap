@@ -742,11 +742,12 @@ async function launchConcierge(
     ) => {
       setStage("launch or clean up session");
       sessionOptions.signal?.throwIfAborted();
+      const localConcierge = readLayer("local", configDirectory, {
+        ...process.env,
+        MSB_HOME: home,
+      }).concierge;
       const lifetime =
-        readLayer("local", configDirectory, {
-          ...process.env,
-          MSB_HOME: home,
-        }).concierge?.lifetimeMinutes ?? DEFAULT_CONCIERGE_LIFETIME_MINUTES;
+        localConcierge?.lifetimeMinutes ?? DEFAULT_CONCIERGE_LIFETIME_MINUTES;
       return startConcierge(
         {
           host,
@@ -835,6 +836,7 @@ async function launchConcierge(
           ...options,
           ...sessionOptions,
           lifetimeMs: lifetime * 60_000,
+          conciergeActions: localConcierge?.actions ?? [],
           repoRoot,
           target,
           onLiveBase(current) {

@@ -1734,3 +1734,50 @@ test("Concierge lifetime and tree cap layer independently", () => {
     { baseTreesMaxBytes: 0, lifetimeMinutes: 60 },
   );
 });
+
+test("Concierge actions are a private local.json grant only", () => {
+  const base = { version: 1 } as const;
+  const value = {
+    ...base,
+    concierge: { actions: ["answers", "recovery"] },
+  };
+  const local = parseConfig(value, "local");
+  // The merged groups use a fixed order so equal settings compare equal.
+  const { config, sources } = mergeConfig(base, undefined, local);
+  assert.deepEqual(config.concierge?.actions, ["recovery", "answers"]);
+  assert.equal(sources["concierge.actions"], "local");
+  assert.deepEqual(
+    mergeConfig(
+      base,
+      undefined,
+      parseConfig({ ...base, concierge: { actions: [] } }, "local"),
+    ).config.concierge,
+    { actions: [] },
+  );
+  // The user layer applies to every project and the approved layer comes
+  // from the repository, which an agent can write.
+  for (const layer of ["user", "approved"] as const)
+    assert.throws(() => parseConfig(value, layer), /private local.json/);
+  assert.throws(
+    () =>
+      mergeConfig(
+        { version: 1, concierge: { actions: ["recovery"] } },
+        undefined,
+        base,
+      ),
+    /private local.json/,
+  );
+  for (const actions of [
+    "recovery",
+    ["recovery", "recovery"],
+    ["merge"],
+    [1],
+    ["recovery", "planning", "answers", "recovery"],
+    null,
+  ])
+    assert.throws(
+      () => parseConfig({ ...base, concierge: { actions } }, "local"),
+      /distinct groups/,
+    );
+  assert.equal(mergeConfig(base, undefined, base).config.concierge, undefined);
+});

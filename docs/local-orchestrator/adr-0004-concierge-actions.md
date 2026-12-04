@@ -1,0 +1,122 @@
+# ADR 0004: Concierge に操作を一時的に任せる
+
+- Status: accepted
+- Date: 2026-12-05
+
+## 背景
+
+wadachi の開発が進まない。失敗した Task の後始末、計画のやり直し、判断待ちの回答が、
+どれも Workplace で人が操作するのを待って止まる。人は Concierge と話しながら次の一手を
+決めているが、決めたあとで Workplace に移って同じことをもう一度確かめて押す必要がある。
+
+今の境界は次のとおりである。
+
+- Concierge は読む、下書きする、Planner を頼む、調べる、だけができる。
+  [ADR 0001 D6](adr-0001-local-orchestrator.md#d6-run-the-concierge-as-the-front-ui) は
+  「Concierge は決して承認しない」と定める。
+- Concierge が下書きした提案には `concierge-proposal` の不変条件が付き、人が判断する。
+- 人は D5 のとおり、Claude Code のセッションに 1 回ずつ委任して答えさせることができる
+  （委任回答）。
+- [信頼の境界](../trust-model.md)は「人だけのゲートをエージェントが代わりに答える」を
+  ハードストップに挙げる。
+
+人は当面 Concierge にできることを強めて開発を進め、必要な機能が見えたらそれを作って
+Concierge の権限を戻す、と決めた。この ADR は、その一時的な委任の範囲と仕組みを定める。
+
+## 決定
+
+[信頼の境界](../trust-model.md)の「止める、許す、記録する」に従う。
+この ADR は、人が private の設定で明示したときに限り、ハードストップ
+「人だけのゲートを代わりに答える」の一部を Concierge に委任する例外を定める。
+権限を広げるのは人であり、エージェントは自分の権限を広げられない。
+ほかのハードストップは委任しない。監査の書き込みが失敗したら、どの操作も閉じる。
+
+| 対象                                                                | 分類   | 根拠                                     |
+| ------------------------------------------------------------------- | ------ | ---------------------------------------- |
+| Task のやり直し（上限内、指示なし）                                 | グレー | 人が委任した。記録して Workplace に出す  |
+| Task の取り下げ（ほかの Task が残る場合）                           | グレー | 同上                                     |
+| Concierge 自身の下書きによる Task の置き換えの確定                  | グレー | 同上。自分の下書きの確定も委任に含む     |
+| Task が失敗したときに Concierge を起こす host の合図                | グレー | 同上。合図は承認ではない                 |
+| 分割のやり直し、依存を外す、ベースの更新（後の PR）                 | グレー | 同上                                     |
+| `human` ゲートの Goal、Task、統合の承認と却下（後の PR）            | グレー | 同上                                     |
+| Goal を終わらせる取り下げ、上限を越えるやり直し、指示付きのやり直し | 止める | 人に残す                                 |
+| human-review-paths、注意のパス、矛盾の警告がある置き換え            | 止める | 人の確認が要るものとして決めたもの       |
+| 実効の方針が `agent` のゲートへの回答                               | 止める | AI Reviewer の判断を横取りしない         |
+| 方針の緩め（loosening）を含む承認                                   | 止める | エージェントがエージェントの権限を広げる |
+| host-check の承認とブロック解除                                     | 止める | VM の境界を越える                        |
+| 機密情報の検出による停止の解除、秘密の扱い                          | 止める | 秘密の漏えい                             |
+| `policy.*`、`settings.*`、任せ方の変更、Workplace の停止            | 止める | 自分の権限を広げる、運用を止める         |
+| 公開とマージ（publish、merge、setAutoMerge、closePr、discard）      | 止める | 外への不可逆な効果                       |
+| 監査を書けない操作                                                  | 止める | 監査なしの副作用                         |
+
+1. **設定は人が private の local 層でだけオンにする。** キーは `concierge.actions` で、
+   値は群の配列（`recovery`、`planning`、`answers`）である。既定はオフ。user 層、
+   approved 層、リポジトリの `project.json` では拒否する。Concierge は設定を変える
+   手段を持たない。local.json は host の設定ディレクトリにあり、Concierge の VM には
+   マウントしない。
+2. **host は Concierge の起動時に許可を監査に書く。** 値が変わったときだけ
+   `concierge.actions-enabled`（群の一覧）か `concierge.actions-disabled` を書く。
+   人は Workplace の「Concierge の操作を止める」でいつでも `disabled` を書ける。
+   止めたあとは、local.json の値を変えて Concierge を起動し直すまでオフのままである
+   （同じ値に戻すには、一度値を外して起動し、戻して起動する）。Workplace から
+   オンにする手段は作らない。
+3. **Concierge は決めるだけで、副作用は host が起こす。** 確定のツールは、host が作った
+   確認文、revision、digest をそのまま受け取る。host は preview を作り直して照合し、
+   止める対象に当たらないことを確かめ、`concierge.action-authorized` を書いてから、
+   人の操作と同じ store のメソッドを呼ぶ。store は書き込みのトランザクションの中で、
+   その許可の記録が同じセッション、同じ操作、同じ Task のものであること、まだ使われて
+   いないこと、許可を書いた時点の grant が今も最新でオンであること、セッションが
+   動いていることを確かめる。許可のあとで人が止めると、その許可は使えない。
+4. **置き換えの確定は委任回答として記録する。** 置き換えの Task 提案の出どころは
+   Concierge、承認の回答者は `human` の委任回答（`delegate.agent = "concierge"`、
+   `session`、`authorization = concierge-action:<許可の記録の ID>`）とする。
+   この形は host だけが書く。CLI や Workplace から送られた `concierge` の委任回答は拒否する。
+5. **すべての操作に理由を付ける。** 理由（500 字まで、制御文字と見えない文字は不可）は
+   認証情報の検査を通し、監査に保存する。人に頼まれたか自分の判断か（`basis`）の
+   自己申告も残す。自己申告は信頼しない入力として扱う。監査の書き出しには理由の
+   SHA-256 と長さだけを出す。
+6. **回数の上限と在席の条件は付けない。** まず記録を見て、必要なら後で足す。
+   Task のやり直しの上限（6 回）は変えない。
+7. **Workplace に「Concierge がしたこと」を出す。** 「任せ方」の画面に、設定の状態、
+   止めるボタン、操作の一覧（時刻、操作、対象、結果、理由、自己申告）を出す。
+   元に戻す操作は作らない。
+8. **Task が失敗したら host が Concierge を起こす。** `recovery` がオンで Concierge が
+   auto モードのとき、host は新しい失敗をまとめて 1 回の合図
+   `[agent-bootstrap host task-failure signal <id>]` を Concierge の端末に入れる。
+   既存のライフサイクルの合図と同じ貼り付け、表示の確認、人の入力中の抑止を使い、
+   引き継ぎの時間帯には送らない。合図を貼る前に `concierge.task-failure-signal`
+   （`pending`）を書き、送ったら `submitted`、やめたら `aborted` を書く。
+   Concierge は `get_inbox` の `taskFailures.signalId` が合図の ID と一致したときだけ
+   後始末に進む。合図は人の依頼でも承認でもない。
+9. **見直して戻す。** 2 週間後か Goal 10 件のどちらか早い方で、記録をもとに必要な
+   機能を決め、設定をオフに戻す。この ADR はその時点で superseded にする。
+
+## 監査
+
+| イベント                                              | 書く時点                                 | 主な項目                                                                      |
+| ----------------------------------------------------- | ---------------------------------------- | ----------------------------------------------------------------------------- |
+| `concierge.actions-enabled` / `-disabled`             | Concierge の起動時（値の変化）、人の停止 | 群の一覧、出どころ（`local` か `workplace`）                                  |
+| `host-api.authorized`                                 | ツールの実行前（既存）                   | callId、ツール                                                                |
+| `concierge.action-authorized`                         | 副作用の前                               | 操作、群、Task、callId、grant、照合した値、理由、理由の SHA-256 と長さ、basis |
+| `task.retried` / `task.withdrawn` / `task.superseded` | 副作用と同じトランザクション             | `origin` は Concierge のセッションと許可の記録の ID                           |
+| `proposal.decided`                                    | 置き換えの承認と同じトランザクション     | `delegated`、`agent: "concierge"`、`session`                                  |
+| `concierge.task-failure-signal`                       | 合図の前、送信、中止                     | signalId、outcome、対象の Task、watermark                                     |
+| `host-api.call`                                       | ツールの終了時（既存）                   | callId、結果、コード                                                          |
+
+## 影響
+
+- ADR 0001 D5 と D6 に、この ADR の設定がオンのときの例外を追記する。
+- [信頼の境界](../trust-model.md)に、この例外と、オンのときは人のいないループ
+  （失敗 → 合図 → 後始末）が起こりうることを書く。公開とマージは人の操作か、
+  人が Goal ごとに選んだ auto-merge に残る。
+- operator ソケットのなりすましの問題（trust-model の「Task scope and retirement」）は
+  変わらない。Concierge の操作は vsock のソケットとセッションに結び付く。
+- export で、Concierge の委任回答を人の回答と分けて数える（`agent = concierge`）。
+
+## 実装
+
+| PR  | 内容                                                                               |
+| --- | ---------------------------------------------------------------------------------- |
+| 1   | この ADR、設定、止めるボタン、「Concierge がしたこと」、後始末のツール、失敗の合図 |
+| 2   | 計画まわり（分割のやり直し、依存を外す、ベースの更新）                             |
+| 3   | 判断待ちへの回答と統合の差分の読み出し                                             |

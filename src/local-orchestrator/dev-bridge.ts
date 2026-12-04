@@ -129,6 +129,8 @@ export const operatorBridgeMethods: ReadonlySet<string> = new Set([
   "concierge.input",
   "concierge.draft",
   "concierge.resize",
+  "concierge.actions",
+  "concierge.stopActions",
 ]);
 const messageLimit = 64 * 1024;
 const pendingLimit = 1024 * 1024;

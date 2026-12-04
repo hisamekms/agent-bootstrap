@@ -157,6 +157,35 @@ export type AgentDecision = ReturnType<
   OrchestratorStore["decisionHistory"]
 >[number];
 export type SettingsReceipt = { ok: true };
+const conciergeActionGroups = ["recovery", "planning", "answers"] as const;
+export type ConciergeActionGroup = (typeof conciergeActionGroups)[number];
+
+export interface ConciergeActionRecord {
+  id: string;
+  at: string;
+  action: "task.retry" | "task.withdraw" | "task.supersede";
+  taskId: string;
+  taskRef: string | null;
+  goalId: string;
+  goalRef: string | null;
+  title: string;
+  basis: "operator-request" | "own-judgement";
+  reason: string;
+  outcome: "ok" | "denied" | "error" | "pending";
+  code: string | null;
+}
+
+export interface ConciergeActionsView {
+  state: {
+    enabled: boolean;
+    groups: ConciergeActionGroup[];
+    source: "local" | "workplace" | null;
+    at: string | null;
+    stoppedGroups?: ConciergeActionGroup[];
+  };
+  actions: ConciergeActionRecord[];
+}
+
 type StoredProjectInstructions = NonNullable<
   ReturnType<OrchestratorStore["getProjectInstructions"]>
 >;
@@ -340,6 +369,14 @@ export interface Methods extends GoalPublishMethods {
     result: { result: PushResult };
   };
   status: { params: Record<string, never>; result: Status };
+  "concierge.actions": {
+    params: Record<string, never>;
+    result: ConciergeActionsView;
+  };
+  "concierge.stopActions": {
+    params: Record<string, never>;
+    result: { stopped: boolean };
+  };
   "memory.search": { params: MemoryQuery; result: MemorySearchResult };
   "memory.get": { params: { key: string }; result: MemoryEntry | null };
   "memory.put": { params: MemoryPut; result: MemoryReceipt };
@@ -1128,6 +1165,76 @@ export function validOutputLanguageSettings(
       config.source === "local") &&
     value.effective === (value.workplace ?? config.language)
   );
+}
+
+function validConciergeActionGroups(
+  value: unknown,
+): value is ConciergeActionGroup[] {
+  if (!Array.isArray(value)) return false;
+  for (const group of value)
+    if (!choice(group, conciergeActionGroups)) return false;
+  return true;
+}
+
+function validConciergeAction(value: unknown) {
+  return (
+    record(value) &&
+    keys(value, [
+      "id",
+      "at",
+      "action",
+      "taskId",
+      "taskRef",
+      "goalId",
+      "goalRef",
+      "title",
+      "basis",
+      "reason",
+      "outcome",
+      "code",
+    ]) &&
+    typeof value.id === "string" &&
+    typeof value.at === "string" &&
+    choice(value.action, ["task.retry", "task.withdraw", "task.supersede"]) &&
+    typeof value.taskId === "string" &&
+    (value.taskRef === null || typeof value.taskRef === "string") &&
+    typeof value.goalId === "string" &&
+    (value.goalRef === null || typeof value.goalRef === "string") &&
+    typeof value.title === "string" &&
+    choice(value.basis, ["operator-request", "own-judgement"]) &&
+    typeof value.reason === "string" &&
+    choice(value.outcome, ["ok", "denied", "error", "pending"]) &&
+    (value.code === null || typeof value.code === "string")
+  );
+}
+
+export function validConciergeActions(method: keyof Methods, value: unknown) {
+  if (method === "concierge.stopActions")
+    return (
+      record(value) &&
+      keys(value, ["stopped"]) &&
+      typeof value.stopped === "boolean"
+    );
+  if (method !== "concierge.actions") return true;
+  if (!record(value) || !keys(value, ["state", "actions"])) return false;
+  const { state, actions } = value;
+  if (
+    !record(state) ||
+    !keys(state, ["enabled", "groups", "source", "at", "stoppedGroups"]) ||
+    typeof state.enabled !== "boolean" ||
+    !validConciergeActionGroups(state.groups) ||
+    state.enabled !== state.groups.length > 0 ||
+    (state.source !== null && !choice(state.source, ["local", "workplace"])) ||
+    (state.at !== null && typeof state.at !== "string") ||
+    (Object.hasOwn(state, "stoppedGroups") &&
+      (state.source !== "workplace" ||
+        !validConciergeActionGroups(state.stoppedGroups))) ||
+    !Array.isArray(actions) ||
+    actions.length > 100
+  )
+    return false;
+  for (const action of actions) if (!validConciergeAction(action)) return false;
+  return true;
 }
 
 export function validProjectInstructions(

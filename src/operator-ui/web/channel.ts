@@ -4,6 +4,7 @@ import {
   isProposalFileDiff,
   isProposalFileContent,
   validReviewFindings,
+  validConciergeActions,
   validOutputLanguageSettings,
   validProjectInstructions,
   validRetryOffers,
@@ -140,7 +141,8 @@ export class WorkplaceChannel {
             !validTaskChanges(method, value) ||
             !validReviewFindings(method, value) ||
             !validProjectInstructions(method, value) ||
-            !validOutputLanguageSettings(method, value)
+            !validOutputLanguageSettings(method, value) ||
+            !validConciergeActions(method, value)
           )
             reject(new Error("invalid-response"));
           else resolve(value);

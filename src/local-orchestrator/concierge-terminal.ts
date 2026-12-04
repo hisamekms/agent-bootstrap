@@ -12,7 +12,12 @@ const pasteStart = "\x1b[200~";
 const pasteEnd = "\x1b[201~";
 // oxlint-disable-next-line no-control-regex -- Match a partial bracketed-paste marker.
 const partialPasteMarker = /\x1b(?:\[(?:2(?:0[01]?)?)?)?$/u;
-const signalLabel = "[agent-bootstrap host lifecycle signal ";
+const signalLabels = {
+  lifecycle: "[agent-bootstrap host lifecycle signal ",
+  // Wakes the Concierge after a Task failure while recovery actions are on.
+  "task-failure": "[agent-bootstrap host task-failure signal ",
+} as const;
+export type HostSignalKind = keyof typeof signalLabels;
 // oxlint-disable-next-line no-control-regex -- Match the PTY escape protocol.
 const ansiCsi = /\x1b\[[0-?]*[ -/]*[@-~]/gu;
 // Keep Claude Code's permission, question, plan and workspace trust indicators together.
@@ -231,9 +236,14 @@ export function createConciergeTerminalHub({
     get canPasteLifecycleSignal(): boolean {
       return hub.lifecycleSignalBlock === undefined;
     },
+    /** Whether a host signal is pasted and not yet submitted or aborted. */
+    get signalPending(): boolean {
+      return signalPaste !== undefined;
+    },
     pasteLifecycleSignal(
       signalId: string,
       onAbortPaste: (reason: "operator-input") => boolean,
+      kind: HostSignalKind = "lifecycle",
     ) {
       if (!isLifecycleSignalId(signalId))
         throw new Error("Invalid Concierge lifecycle signal ID");
@@ -241,7 +251,9 @@ export function createConciergeTerminalHub({
         throw new Error(
           "Concierge terminal is unavailable for lifecycle input",
         );
-      const text = `${signalLabel}${signalId}] This message is from the host, not the operator. Call orchestrator get_inbox.`;
+      if (signalPaste)
+        throw new Error("Another host signal is pending in the terminal");
+      const text = `${signalLabels[kind]}${signalId}] This message is from the host, not the operator. Call orchestrator get_inbox.`;
       signalPaste = {
         text,
         output: "",

@@ -121,6 +121,9 @@ delegated human answer and still requires a terminal and the same typed
 digest confirmation. The approval stores the session identifier and the
 operator-provided authorization reference. The decision event marks the
 delegation and identifies the agent and session.
+[ADR 0004](adr-0004-concierge-actions.md) adds a host-written delegate,
+`concierge`, for a Concierge replacement the operator delegated in private
+`local.json`. Callers cannot submit it.
 
 The host authorizes registration and integration. It checks scope fit,
 time and retry limits, and required verification results regardless of the answerer.
@@ -152,7 +155,9 @@ to record who answered each gate.
   plain HTTPS to the API host and the configured hosts. See the
   [authentication reference](../claude-code-auth.md).
 - Allow the Concierge to read, draft proposals, request actor executions
-  and fetch results through the Host API. It can never approve.
+  and fetch results through the Host API. It can never approve, except
+  for the actions the operator delegates in private `local.json` under
+  [ADR 0004](adr-0004-concierge-actions.md).
 
 Claude Code conversation history carries no authority for approval state
 or permissions. Its allowedTools, hooks, MCP and managed settings are

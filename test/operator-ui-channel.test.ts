@@ -60,6 +60,13 @@ test("Workplace times out only the bounded request and removes it from pending",
   reply(4, { workplace: null, config: null, effective: "en" });
   await assert.rejects(language, { message: "invalid-response" });
 
+  const actions = channel.request("concierge.actions", {});
+  reply(5, {
+    state: { enabled: true, groups: [], source: "local", at: null },
+    actions: [],
+  });
+  await assert.rejects(actions, { message: "invalid-response" });
+
   const abandoned = channel.request("status", {});
   channel.reconnect();
   await assert.rejects(abandoned, { message: "disconnected" });

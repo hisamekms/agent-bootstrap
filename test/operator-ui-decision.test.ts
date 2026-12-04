@@ -4,6 +4,7 @@ import {
 } from "../src/local-orchestrator/operator-attention.ts";
 import { memoryPanel } from "../src/operator-ui/web/memory-panel.ts";
 import { outputLanguageSetting } from "../src/operator-ui/web/output-language-setting.ts";
+import { conciergeActionsPanel } from "../src/operator-ui/web/concierge-actions-panel.ts";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { createPreviewMethods } from "../spike/operator-ui/preview-fixtures.ts";
@@ -40,6 +41,7 @@ import {
   type Activity,
   type AgentDecision,
   type GoalDetail,
+  type ConciergeActionsView,
   type Methods,
   type PanelInboxItem,
   type Proposal,
@@ -7991,6 +7993,146 @@ test("output language settings show the effective source and save the Workplace 
   assert.equal(status.textContent, "言語を変えられませんでした。");
   assert.equal(japanese.getAttribute("aria-pressed"), "true");
   assert.equal(file.disabled, false);
+});
+
+test("Concierge actions show the audit and stop immediately without accepting a stale read", async (t) => {
+  const { click, findAction } = decisionDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const get = "concierge.actions";
+  const stop = "concierge.stopActions";
+  const calls: Array<{ method: string; params: unknown }> = [];
+  const initial = methods[get]({});
+  const reason = "<b>もう一度試してください</b>";
+  const stale = Promise.withResolvers<ConciergeActionsView>();
+  let nextRead: Promise<ConciergeActionsView> | undefined;
+  const panel = conciergeActionsPanel(
+    {
+      async request(method: string, params: unknown) {
+        calls.push({ method, params });
+        if (method === stop) return methods[stop]({});
+        if (nextRead) {
+          const pending = nextRead;
+          nextRead = undefined;
+          return pending;
+        }
+        const view = methods[get]({});
+        return {
+          ...view,
+          actions: view.actions.map((record) =>
+            record.action === "task.retry"
+              ? { ...record, reason }
+              : { ...record, taskRef: null },
+          ),
+        };
+      },
+    } as Pick<WorkplaceChannel, "request">,
+    (value) => `時刻 ${value}`,
+  );
+  const root = panel.element as unknown as TestElement;
+  const button = findAction("concierge-stop-actions", root)!;
+  assert.equal(button.disabled, true);
+  await panel.load();
+  assert.equal(button.disabled, false);
+  assert.match(root.textContent, /いま：オン（後始末）/);
+  assert.match(root.textContent, /Concierge がしたこと/);
+  const [retry, withdraw] = root.querySelectorAll("li");
+  assert.ok(retry && withdraw);
+  assert.equal(
+    retry.querySelector("time")?.textContent,
+    `時刻 ${initial.actions[0]?.at}`,
+  );
+  assert.match(
+    retry.textContent,
+    /やり直し · G3-2 領収書の読み込みを検証する · 済み/,
+  );
+  assert.match(retry.textContent, /人に頼まれた（Concierge の申告）/);
+  assert.equal(
+    retry.querySelector("small")?.textContent,
+    "理由（Concierge が書いた文）",
+  );
+  assert.equal(retry.querySelector(".proposal-text")?.textContent, reason);
+  assert.equal(retry.querySelector("b"), undefined);
+  assert.match(
+    withdraw.textContent,
+    /取り下げ · 領収書のサンプルを整理する · 断られた（concierge-action-refused）/,
+  );
+  assert.match(withdraw.textContent, /Concierge の判断（Concierge の申告）/);
+
+  nextRead = stale.promise;
+  const pending = panel.load();
+  click("concierge-stop-actions", root);
+  assert.equal(button.disabled, true);
+  await settle();
+  assert.deepEqual(calls, [
+    { method: get, params: {} },
+    { method: get, params: {} },
+    { method: stop, params: {} },
+    { method: get, params: {} },
+  ]);
+  stale.resolve(initial);
+  await pending;
+  assert.equal(button.disabled, true);
+  assert.ok(
+    root.textContent.includes(
+      "いま：オフ（Workplace で止めました。local.json の値を変えて Concierge を起動し直すと戻ります）",
+    ),
+  );
+  assert.equal(root.querySelectorAll("li").length, 2);
+});
+
+test("Concierge actions report read and stop failures and show an empty history", async (t) => {
+  const { click, findAction } = decisionDocument(t);
+  let view: ConciergeActionsView | undefined;
+  const panel = conciergeActionsPanel(
+    {
+      async request(method: string) {
+        if (method === "concierge.actions" && view) return view;
+        throw new Error("unavailable");
+      },
+    } as Pick<WorkplaceChannel, "request">,
+    (value) => value,
+  );
+  const root = panel.element as unknown as TestElement;
+  const button = findAction("concierge-stop-actions", root)!;
+  const status = root.find((node) => node.getAttribute("role") === "status")!;
+  await panel.load();
+  assert.equal(
+    status.textContent,
+    "Concierge の操作の記録を読み込めませんでした。",
+  );
+  assert.equal(button.disabled, true);
+
+  view = {
+    state: { enabled: false, groups: [], source: null, at: null },
+    actions: [],
+  };
+  await panel.load();
+  assert.match(root.textContent, /いま：オフ/);
+  assert.match(root.textContent, /まだありません。/);
+  assert.equal(button.disabled, true);
+  assert.equal(status.textContent, "");
+
+  view.state = {
+    enabled: true,
+    groups: ["recovery", "planning", "answers"],
+    source: "local",
+    at: "2026-12-04T09:00:00.000Z",
+  };
+  await panel.load();
+  assert.match(
+    root.textContent,
+    /いま：オン（後始末・計画・判断待ちへの回答）/,
+  );
+  click("concierge-stop-actions", root);
+  await settle();
+  assert.equal(
+    status.textContent,
+    "止められませんでした。もう一度押してください。",
+  );
+  assert.equal(button.disabled, false);
 });
 
 test("Project instructions editor preserves a stale draft until explicit reload", async (t) => {

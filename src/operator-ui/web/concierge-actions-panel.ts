@@ -1,0 +1,155 @@
+import type { WorkplaceChannel } from "./channel.ts";
+import { action, group, sectionTitle, textElement } from "./dom.ts";
+import type {
+  ConciergeActionGroup,
+  ConciergeActionRecord,
+  ConciergeActionsView,
+} from "./protocol.ts";
+
+const groupLabels: Record<ConciergeActionGroup, string> = {
+  recovery: "後始末",
+  planning: "計画",
+  answers: "判断待ちへの回答",
+};
+const actionLabels: Record<ConciergeActionRecord["action"], string> = {
+  "task.retry": "やり直し",
+  "task.withdraw": "取り下げ",
+  "task.supersede": "置き換えの確定",
+};
+const outcomeLabels: Record<ConciergeActionRecord["outcome"], string> = {
+  ok: "済み",
+  denied: "断られた",
+  error: "失敗",
+  pending: "結果の記録なし",
+};
+const basisLabels: Record<ConciergeActionRecord["basis"], string> = {
+  "operator-request": "人に頼まれた（Concierge の申告）",
+  "own-judgement": "Concierge の判断（Concierge の申告）",
+};
+
+export function conciergeActionsPanel(
+  channel: Pick<WorkplaceChannel, "request">,
+  formatTimestamp: (value: string) => string,
+) {
+  const effective = textElement("small", "読み込み中…");
+  const status = textElement("p", "", "policy-status");
+  status.setAttribute("role", "status");
+  const stopButton = action(
+    "Concierge の操作を止める",
+    "concierge-stop-actions",
+    () => void stop(),
+    "btn danger",
+  );
+  const history = group("ul", "stack");
+  const element = group(
+    "section",
+    "stack",
+    sectionTitle("Concierge に任せる操作"),
+    group(
+      "div",
+      "card",
+      group(
+        "div",
+        "setting",
+        group(
+          "div",
+          "label",
+          textElement(
+            "small",
+            "local.json の concierge.actions で人がオンにしたときだけ、Concierge が Task の後始末（やり直し・取り下げ・置き換えの確定）をします。オンに戻せるのは local.json だけです。",
+          ),
+          effective,
+        ),
+        stopButton,
+      ),
+      status,
+      textElement("h4", "Concierge がしたこと"),
+      history,
+    ),
+  );
+
+  let state: ConciergeActionsView["state"] | undefined;
+  let busy = false;
+  let revision = 0;
+
+  function updateButton() {
+    stopButton.disabled = busy || !state?.enabled;
+  }
+
+  function actionRow(record: ConciergeActionRecord) {
+    const { at, action, taskRef, title, outcome, code, basis, reason } = record;
+    const time = textElement("time", formatTimestamp(at));
+    time.dateTime = at;
+    const task = taskRef === null ? title : `${taskRef} ${title}`;
+    const result =
+      outcomeLabels[outcome] + (code === null ? "" : `（${code}）`);
+    return group(
+      "li",
+      "",
+      group(
+        "p",
+        "meta",
+        time,
+        textElement("span", ` · ${actionLabels[action]} · ${task} · ${result}`),
+      ),
+      textElement("p", basisLabels[basis], "meta"),
+      group(
+        "div",
+        "",
+        textElement("small", "理由（Concierge が書いた文）", "meta"),
+        textElement("p", reason, "proposal-text model-content"),
+      ),
+    );
+  }
+
+  async function read() {
+    const current = ++revision;
+    try {
+      const value = await channel.request("concierge.actions", {});
+      if (current !== revision) return;
+      state = value.state;
+      effective.textContent = state.enabled
+        ? `いま：オン（${state.groups.map((name) => groupLabels[name]).join("・")}）`
+        : state.source === "workplace"
+          ? "いま：オフ（Workplace で止めました。local.json の値を変えて Concierge を起動し直すと戻ります）"
+          : "いま：オフ";
+      history.replaceChildren(
+        ...(value.actions.length
+          ? value.actions.map(actionRow)
+          : [textElement("li", "まだありません。")]),
+      );
+      status.textContent = "";
+      updateButton();
+    } catch {
+      if (current !== revision) return;
+      if (!state) effective.textContent = "";
+      status.textContent = "Concierge の操作の記録を読み込めませんでした。";
+    }
+  }
+
+  async function load() {
+    if (!busy) await read();
+  }
+
+  async function stop() {
+    if (busy || !state?.enabled) return;
+    busy = true;
+    revision++;
+    status.textContent = "";
+    updateButton();
+    try {
+      await channel.request("concierge.stopActions", {});
+      state = undefined;
+      effective.textContent = "読み込み中…";
+      await read();
+    } catch {
+      status.textContent = "止められませんでした。もう一度押してください。";
+    } finally {
+      busy = false;
+      updateButton();
+    }
+  }
+
+  updateButton();
+  return { element, load };
+}

@@ -72,10 +72,17 @@ import {
 } from "./scope-directories.ts";
 import {
   assertAvailableProposalActor,
+  MAX_TASK_RETRIES,
   OrchestratorStoreError,
   proposalStatuses,
   type OrchestratorStore,
 } from "./store.ts";
+import {
+  CONCIERGE_ACTION_BASES,
+  CONCIERGE_REASON_LIMIT,
+  validateConciergeReason,
+  type ConciergeAction,
+} from "./concierge-actions.ts";
 
 const plannerModes = [
   "goal-design",
@@ -354,21 +361,117 @@ const tools = {
     ),
   ],
 } as const;
-type Tool = keyof typeof tools;
-const toolList = (store: OrchestratorStore) =>
-  Object.entries(tools).map(([name, [description, inputSchema]]) => ({
+const reasonSchema = {
+  type: "string",
+  minLength: 1,
+  maxLength: CONCIERGE_REASON_LIMIT,
+  description:
+    "Why you take this action, in at most 500 characters. The operator reads it in Workplace.",
+};
+const basisSchema = {
+  type: "string",
+  enum: CONCIERGE_ACTION_BASES,
+  description:
+    "operator-request when the operator asked for this action, own-judgement otherwise.",
+};
+// Listed only while the operator's private grant turns on the recovery group
+// (ADR 0004). The host records each call before its side effect.
+const actionTools = {
+  retry_task: [
+    "Retry a failed Task within its retry limit on the operator's behalf. Pass the Task's current retries as expectedRetries. A retry note or a retry beyond the limit stays with the operator.",
+    schema(
+      {
+        taskId: idSchema,
+        expectedRetries: {
+          type: "integer",
+          minimum: 0,
+          maximum: MAX_TASK_RETRIES,
+        },
+        reason: reasonSchema,
+        basis: basisSchema,
+      },
+      ["taskId", "expectedRetries", "reason", "basis"],
+    ),
+  ],
+  preview_withdraw_task: [
+    "Preview withdrawing a registered or failed Task. Returns confirm and revision for withdraw_task, dependents, the Goal outcome and whether you may withdraw it.",
+    schema({ taskId: idSchema }, ["taskId"]),
+  ],
+  withdraw_task: [
+    "Withdraw a Task with confirm and revision from preview_withdraw_task. A withdrawal that would end the Goal stays with the operator.",
+    schema(
+      {
+        taskId: idSchema,
+        confirm: { type: "string", minLength: 1, maxLength: 300 },
+        revision: { type: "string", minLength: 1, maxLength: 200 },
+        reason: reasonSchema,
+        basis: basisSchema,
+      },
+      ["taskId", "confirm", "revision", "reason", "basis"],
+    ),
+  ],
+  confirm_supersede: [
+    "Confirm your current draft_supersede replacement for a failed Task. Pass the draft digest. A draft that touches human-review paths, .github/, .gitmodules or .gitattributes, or whose text appears to exclude an added file, stays with the operator.",
+    schema(
+      {
+        taskId: idSchema,
+        digest: { type: "string", pattern: "^[a-f0-9]{64}$" },
+        reason: reasonSchema,
+        basis: basisSchema,
+      },
+      ["taskId", "digest", "reason", "basis"],
+    ),
+  ],
+} as const;
+type ActionTool = keyof typeof actionTools;
+type Tool = keyof typeof tools | ActionTool;
+function isActionTool(tool: string): tool is ActionTool {
+  return Object.hasOwn(actionTools, tool);
+}
+function recoveryEnabled(store: OrchestratorStore) {
+  try {
+    return store.conciergeActionsEnabled("recovery");
+  } catch {
+    return false;
+  }
+}
+const toolList = (store: OrchestratorStore) => {
+  const recovery = recoveryEnabled(store);
+  return [
+    ...Object.entries(tools),
+    ...(recovery ? Object.entries(actionTools) : []),
+  ].map(([name, [description, inputSchema]]) => ({
     name,
     description:
-      name === "draft_goal"
-        ? `${description} When scope.profiles is omitted it defaults to [${targetTaskProfiles(store.toolchainProfile).join(", ")}]. Use ${store.toolchainProfile} for Bun work on this target.`
-        : name === "draft_task"
-          ? `${description} Choose a profile from [${targetTaskProfiles(store.toolchainProfile).join(", ")}]. Use ${store.toolchainProfile} for Bun work on this target.`
-          : description,
+      name === "draft_supersede" && recovery
+        ? `${description} While Concierge actions are on, you can also confirm it with confirm_supersede.`
+        : name === "draft_goal"
+          ? `${description} When scope.profiles is omitted it defaults to [${targetTaskProfiles(store.toolchainProfile).join(", ")}]. Use ${store.toolchainProfile} for Bun work on this target.`
+          : name === "draft_task"
+            ? `${description} Choose a profile from [${targetTaskProfiles(store.toolchainProfile).join(", ")}]. Use ${store.toolchainProfile} for Bun work on this target.`
+            : description,
     inputSchema,
   }));
+};
 
 function isTool(value: unknown): value is Tool {
-  return typeof value === "string" && Object.hasOwn(tools, value);
+  return (
+    typeof value === "string" &&
+    (Object.hasOwn(tools, value) || isActionTool(value))
+  );
+}
+
+function toolProperties(tool: Tool) {
+  return Object.keys(
+    (isActionTool(tool) ? actionTools[tool] : tools[tool])[1].properties,
+  );
+}
+
+function actionIntent(input: Record<string, unknown>) {
+  return {
+    reason: validateConciergeReason(input.reason),
+    basis: oneOf(input.basis, CONCIERGE_ACTION_BASES),
+  };
 }
 
 function readExecution(store: OrchestratorStore, id: string) {
@@ -563,11 +666,158 @@ function prepareTool(
   options: HostApiOptions,
   signal: AbortSignal,
   start: number,
+  callId: string,
 ): () => unknown {
   const { store, sessionId, requester, currentMain, scopeTree } = options;
-  const input = fields(args, Object.keys(tools[tool][1].properties));
+  const input = fields(args, toolProperties(tool));
   const origin = { kind: "actor", actor: "Concierge", sessionId } as const;
+  const requireRecovery = () => {
+    if (!store.conciergeActionsEnabled("recovery"))
+      throw new OrchestratorStoreError("concierge-actions-disabled");
+  };
+  // Record the action, its binding and reason before the side effect. A
+  // failed write stops the action.
+  const authorize = (
+    action: ConciergeAction,
+    taskId: string,
+    binding: Record<string, string | number>,
+    intent: ReturnType<typeof actionIntent>,
+  ) =>
+    store.authorizeConciergeAction({
+      sessionId,
+      callId,
+      action,
+      taskId,
+      binding,
+      ...intent,
+    });
   switch (tool) {
+    case "retry_task": {
+      const taskId = identifier(input.taskId);
+      const expectedRetries = integer(
+        input.expectedRetries,
+        0,
+        MAX_TASK_RETRIES,
+      );
+      const intent = actionIntent(input);
+      return () => {
+        requireRecovery();
+        const task = store.getTask(taskId);
+        if (!task) return null;
+        const channel = authorize(
+          "task.retry",
+          task.id,
+          { expectedRetries },
+          intent,
+        );
+        return store.retryTask(task.id, expectedRetries, channel);
+      };
+    }
+    case "preview_withdraw_task": {
+      const taskId = identifier(input.taskId);
+      return () => {
+        requireRecovery();
+        const task = store.getTask(taskId);
+        if (!task) return null;
+        const preview = store.previewWithdrawTask(task.id);
+        return {
+          ...preview,
+          dependents: preview.dependents.map((dependent) => ({
+            ...dependent,
+            title: escapeTerminalControls(dependent.title),
+          })),
+          conciergeMayWithdraw:
+            preview.dependents.length === 0 &&
+            preview.goalOutcome === "others-remain",
+        };
+      };
+    }
+    case "withdraw_task": {
+      const taskId = identifier(input.taskId);
+      const { confirm, revision } = input;
+      if (typeof confirm !== "string" || typeof revision !== "string")
+        throw new ContractError();
+      const intent = actionIntent(input);
+      return () => {
+        requireRecovery();
+        const task = store.getTask(taskId);
+        if (!task) return null;
+        const preview = store.previewWithdrawTask(task.id);
+        if (preview.confirm !== confirm || preview.revision !== revision)
+          throw new OrchestratorStoreError("confirmation-mismatch");
+        if (preview.dependents.length)
+          throw new OrchestratorStoreError("task-has-dependents");
+        if (preview.goalOutcome !== "others-remain")
+          throw new OrchestratorStoreError("concierge-action-refused");
+        const channel = authorize(
+          "task.withdraw",
+          task.id,
+          { confirm, revision },
+          intent,
+        );
+        return store.withdrawTask(task.id, { confirm, revision }, channel);
+      };
+    }
+    case "confirm_supersede": {
+      const taskId = identifier(input.taskId);
+      const { digest } = input;
+      if (typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest))
+        throw new ContractError();
+      const intent = actionIntent(input);
+      return async () => {
+        requireRecovery();
+        const task = store.getTask(taskId);
+        if (!task) return null;
+        const draft = store.taskSupersedeDraft(task.id);
+        if (!draft)
+          throw new OrchestratorStoreError("supersede-source-invalid");
+        const request = {
+          addedPaths: [...draft.addedFiles],
+          ...(draft.description !== undefined && {
+            description: draft.description,
+          }),
+          ...(draft.acceptance !== undefined && {
+            acceptance: [...draft.acceptance],
+          }),
+        };
+        const preview = store.previewSupersedeTask(task.id, request);
+        if (preview.digest !== digest)
+          throw new OrchestratorStoreError("confirmation-mismatch");
+        store.assertConciergeSupersede(preview);
+        if (scopeTree) {
+          const goal = store.getGoal(task.goalId)!;
+          await assertNoSlashlessDirectories(
+            [
+              ...request.addedPaths,
+              ...task.content.paths.filter(
+                (path) => !allowsPath(goal.content.scope.paths, path),
+              ),
+            ],
+            store.goalIntegrationHead(goal.id) ??
+              goal.baseCommit ??
+              goal.planningCommit,
+            scopeTree,
+          );
+        }
+        const channel = authorize(
+          "task.supersede",
+          task.id,
+          { digest, revision: preview.revision, confirm: preview.confirm },
+          intent,
+        );
+        return store.supersedeTask(
+          task.id,
+          {
+            ...request,
+            confirm: preview.confirm,
+            revision: preview.revision,
+            source: "concierge-draft",
+          },
+          channel,
+          options.scan ?? builtInCredentialScanner,
+        );
+      };
+    }
     case "research": {
       const question = validateResearchQuestion(input.question);
       return () => {
@@ -891,9 +1141,35 @@ const legacyStoreCodes: readonly string[] = [
   "toolchain-profile",
 ];
 
+// Codes an action tool reports so the Concierge can tell the operator why.
+const actionCodes = [
+  "not-found",
+  "invalid-transition",
+  "task-retry-changed",
+  "task-retry-limit",
+  "host-check-blocked",
+  "session-busy",
+  "session-inactive",
+  "goal-inactive",
+  "goal-pr-open",
+  "confirmation-mismatch",
+  "task-has-dependents",
+  "task-supersede-unchanged",
+  "task-constraints",
+  "toolchain-profile",
+  "stale-digest",
+  "supersede-source-invalid",
+  "scope-grant-invalid",
+  "scope-grant-credential",
+  "concierge-actions-disabled",
+  "concierge-action-unauthorized",
+  "concierge-action-refused",
+] as const;
+
 type ToolCode =
   | InstructionLayerCode
   | (typeof reportedStoreCodes)[number]
+  | (typeof actionCodes)[number]
   | "credential-leak"
   | "ok"
   | "unknown-tool"
@@ -949,7 +1225,11 @@ async function callTool(
     const input = fields(params, ["name", "arguments", "_meta"]);
     if (typeof input.name !== "string" || !validRequestMeta(input))
       throw new ContractError();
-    if (isTool(input.name)) {
+    // Action tools exist only while the private grant turns recovery on.
+    if (
+      isTool(input.name) &&
+      (!isActionTool(input.name) || recoveryEnabled(store))
+    ) {
       tool = input.name;
       if (session === "active" && !notification) {
         if (tool === "wait_execution" && connection.wait) {
@@ -963,6 +1243,7 @@ async function callTool(
             options,
             connection.stop.signal,
             start,
+            callId,
           );
         }
       }
@@ -1004,7 +1285,11 @@ async function callTool(
   }
   if (run) {
     try {
-      if (tool === "draft_supersede" || tool === "draft_task")
+      if (
+        tool === "draft_supersede" ||
+        tool === "draft_task" ||
+        isActionTool(tool)
+      )
         await (options.scan ?? builtInCredentialScanner)(
           JSON.stringify(params),
         );
@@ -1124,10 +1409,20 @@ async function callTool(
                 next: "Retry get_inbox to check the handoff again.",
               };
             }
+            // Present only while recovery actions are on and a task-failure
+            // signal was submitted in this session. The Concierge matches
+            // its signalId against the terminal message before acting.
+            let taskFailures;
+            try {
+              taskFailures = store.conciergeTaskFailureNotice(sessionId);
+            } catch {
+              taskFailures = { error: "read-failed" };
+            }
             serialized = JSON.stringify({
               items: value,
               instructionLayers,
               memory,
+              ...(taskFailures && { taskFailures }),
             });
           }
         }
@@ -1149,6 +1444,16 @@ async function callTool(
           tool === "draft_supersede"
             ? "A scope grant names a directory. Use exact file paths."
             : error.message;
+      } else if (
+        isActionTool(tool) &&
+        error instanceof OrchestratorStoreError &&
+        !(error.code === "scope-grant-directory")
+      ) {
+        code =
+          error.code === "write-failed"
+            ? "audit-unavailable"
+            : (actionCodes.find((reported) => reported === error.code) ??
+              "tool-failed");
       } else {
         code =
           error instanceof ClaudeRunError && error.code === "credential-leak"
