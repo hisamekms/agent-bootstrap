@@ -51,9 +51,22 @@ retry uses a fresh journal in `integrations/<taskId>/retry-<number>/`.
 Host staging lives under `worktrees/` alongside the database.
 
 The Executor uses the existing Worker plan in tree mode. The Task title,
-description, acceptance criteria and paths travel as a single prompt
-argument. A prompt that exceeds the runtime argument bound fails with
-`prompt-too-large`. The host compares the candidate to the pinned base
+description, acceptance criteria, Task paths and Goal paths travel as the
+read-only file `/review/task-fields.txt`, never as a host argument. The
+guest prepends the file to the user message of the Worker and the
+Reviewer, so Task data stays in layer 5. The host screens the file for
+credentials before delivery. The prompt argument holds only host
+instructions and the commit convention. The guest joins the file with
+the other inlined inputs into one argument, which Linux bounds at 128 KiB;
+a larger sum fails in the guest. Task fields over 96 KiB fail before the
+run with `prompt-too-large`, as does a prompt over the 8192-character
+Microsandbox argument bound. The host rejects a Task draft above 64 KiB
+of title, description, acceptance and paths with `task-constraints`, and
+Planner answers are bounded at 64 KiB, so new Tasks fail at drafting
+rather than just before a run. The Planner contract asks for about 3000
+characters of description and of acceptance criteria. Larger Tasks still
+run; the `task.registered` and `task.auto-registered` events record their
+sizes, with `overGuideline` when they exceed the guidance. The host compares the candidate to the pinned base
 before starting verification or review. A path ending in `/` grants
 descendants and other paths grant an exact match. Include the trailing `/`
 when drafting a Task that names a directory. A changed symlink's
@@ -64,7 +77,7 @@ the same retry budget, capped at six revisions. Every Executor Task
 that reaches review uses an automatic Reviewer run. Planners may mention
 review in acceptance criteria and can create Executor Tasks.
 
-The Reviewer gets the Task fields as data and reads the candidate diff
+The Reviewer gets the Task fields file as data and reads the candidate diff
 and message in `/review/`. Its prompt ends with the JSON answer contract
 and asks for at most 1500 characters of revision notes. The host accepts
 Claude result text enclosed in a single plain or JSON Markdown fence.

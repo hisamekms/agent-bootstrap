@@ -65,6 +65,11 @@ import {
 } from "../operator-instruction.ts";
 import { runTask, type TaskExecutor } from "./tasks.ts";
 import {
+  TASK_ACCEPTANCE_GUIDELINE_CHARS,
+  TASK_CONTENT_LIMIT_BYTES,
+  TASK_DESCRIPTION_GUIDELINE_CHARS,
+} from "./task-fields.ts";
+import {
   actorRunMetrics,
   reportedUsage,
   sumRunMetrics,
@@ -251,6 +256,11 @@ const goalContract = (toolchain: BunProfileName) => ({
     "Return exactly one goal. Keys marked ? are optional, without the ? in the answer. Use only the specified keys.",
 });
 
+// Bounds every actor answer. A Planner Task above TASK_CONTENT_LIMIT_BYTES
+// cannot fit, so it fails as a contract violation, is retried once, and
+// leaves the decomposition retryable instead of failing just before a run.
+const ANSWER_LIMIT_BYTES = TASK_CONTENT_LIMIT_BYTES;
+
 function taskContract(
   maxTasks: number,
   toolchain: BunProfileName,
@@ -262,6 +272,8 @@ function taskContract(
       tasks: [
         {
           ...commonContract,
+          description: `string, up to 20000 characters. Aim for about ${TASK_DESCRIPTION_GUIDELINE_CHARS} characters; split a larger Task into smaller Tasks.`,
+          acceptance: `1..32 distinct non-empty strings of up to 20000 characters each. Aim for about ${TASK_ACCEPTANCE_GUIDELINE_CHARS} characters in total.`,
           actor: "Executor",
           "category?": "bugfix | docs | test | refactor | feature | chore",
           profile: executorRequiresBase
@@ -285,7 +297,7 @@ function taskContract(
         },
       ],
     },
-    rules: `Return 1..${maxTasks} tasks in dependency order. Every Executor Task is automatically reviewed by a Reviewer after it runs. Do not create separate Reviewer Tasks. Acceptance criteria may mention review. Keys marked ? are optional, without the ? in the answer. Use only the specified keys.`,
+    rules: `Return 1..${maxTasks} tasks in dependency order. Every Executor Task is automatically reviewed by a Reviewer after it runs. Do not create separate Reviewer Tasks. Acceptance criteria may mention review. The host rejects an answer over ${ANSWER_LIMIT_BYTES} UTF-8 bytes as a broken answer. Keys marked ? are optional, without the ? in the answer. Use only the specified keys.`,
   };
 }
 
@@ -331,7 +343,7 @@ function parseAnswer(
   const extracted = harness.reviewerOutput
     ? harness.reviewerOutput(response)
     : response;
-  if (!extracted?.length || extracted.byteLength > 65_536)
+  if (!extracted?.length || extracted.byteLength > ANSWER_LIMIT_BYTES)
     throw new ContractError();
   // A Claude Code answer may wrap its JSON in one Markdown code fence.
   const bytes = unfenceAnswer(harness, extracted);
