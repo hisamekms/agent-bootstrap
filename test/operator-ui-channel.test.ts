@@ -39,9 +39,9 @@ test("Workplace times out only the bounded request and removes it from pending",
   }
 
   const channel = new WorkplaceChannel(() => {});
-  const reply = (id: number) =>
+  const reply = (id: number, result: unknown = {}) =>
     channel.socket.dispatchEvent(
-      new MessageEvent("message", { data: JSON.stringify({ id, result: {} }) }),
+      new MessageEvent("message", { data: JSON.stringify({ id, result }) }),
     );
   const bounded = channel.request("status", {}, 10);
   const unbounded = channel.request("status", {});
@@ -55,6 +55,10 @@ test("Workplace times out only the bounded request and removes it from pending",
   const answered = channel.request("status", {}, 1_000);
   reply(3);
   assert.deepEqual(await answered, {});
+
+  const language = channel.request("settings.getOutputLanguage", {});
+  reply(4, { workplace: null, config: null, effective: "en" });
+  await assert.rejects(language, { message: "invalid-response" });
 
   const abandoned = channel.request("status", {});
   channel.reconnect();

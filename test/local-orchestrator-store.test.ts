@@ -5377,6 +5377,50 @@ test("schema 6 migration preserves legacy Goal policies over project defaults", 
   );
 });
 
+test("Workplace output language is audited and clearing restores the file setting", () => {
+  assert.equal(store.outputLanguage(), undefined);
+  const config = { language: "en", source: "approved" } as const;
+  store.configureOutputLanguage(config);
+  assert.deepEqual(store.outputLanguageSettings(), {
+    workplace: null,
+    config,
+    effective: "en",
+  });
+  const revision = store.activityRevision();
+  assert.throws(
+    () => store.setOutputLanguage("fr" as "en", "cli"),
+    ContractError,
+  );
+  assert.equal(store.activityRevision(), revision);
+  store.setOutputLanguage("ja", "operator-ui");
+  assert.notEqual(store.activityRevision(), revision);
+  assert.equal(store.outputLanguage(), "ja");
+  store.setOutputLanguage("ja", "operator-ui");
+  store.close();
+  store = OrchestratorStore.open(filename, null);
+  store.configureOutputLanguage(config);
+  assert.equal(store.outputLanguage(), "ja");
+  store.setOutputLanguage(null, "cli");
+  assert.deepEqual(store.outputLanguageSettings(), {
+    workplace: null,
+    config,
+    effective: "en",
+  });
+  assert.deepEqual(
+    store
+      .listEvents({ subjectId: "project", limit: 20 })
+      .filter(({ kind }) => kind === "project.output-language-set")
+      .map(({ data }) => data),
+    [
+      { before: "ja", language: null, origin: "cli" },
+      { before: "ja", language: "ja", origin: "operator-ui" },
+      { before: null, language: "ja", origin: "operator-ui" },
+    ],
+  );
+  store.configureOutputLanguage(undefined);
+  assert.equal(store.outputLanguage(), undefined);
+});
+
 test("a host check blocks Project instruction writes", () => {
   const original = store.setProjectInstructions("original", "operator-ui", 0);
   const { id } = approveCarryOverSource();

@@ -1,4 +1,5 @@
 import { INTERACTIVE_MAX_LIFETIME_MS } from "../sandbox-runtime.ts";
+import { isOutputLanguage, type OutputLanguage } from "../output-language.ts";
 import {
   checkArtifactsConfig,
   checkMiseConfig,
@@ -145,6 +146,7 @@ export interface Config {
   verification?: VerificationConfig;
   review?: { humanPaths: readonly string[] };
   commits?: CommitConvention;
+  language?: { output?: OutputLanguage };
   concierge?: { lifetimeMinutes?: number; baseTreesMaxBytes?: number };
   research?: Partial<ResearchSettings>;
   hostChecks?: readonly HostCheckDeclaration[];
@@ -750,7 +752,7 @@ export function parseConfig(
   next = layerFix(layer),
 ): Config {
   const key = "$";
-  const keys = ["version", "verification", "profiles", "egress"];
+  const keys = ["version", "verification", "profiles", "egress", "language"];
   if (layer !== "approved")
     keys.push(
       "claude",
@@ -805,6 +807,11 @@ export function parseConfig(
   record(raw, key, next, keys);
   if (raw.version !== 1)
     invalid("version", "Expected configuration version 1.", next);
+  if (Object.hasOwn(raw, "language")) {
+    const language = record(raw.language, "language", next, ["output"]);
+    if (Object.hasOwn(language, "output") && !isOutputLanguage(language.output))
+      invalid("language.output", 'Expected "ja" or "en".', next);
+  }
   if (Object.hasOwn(raw, "profileResources"))
     validateProfileResources(raw.profileResources, next);
   if ("commits" in raw) {
@@ -1367,6 +1374,11 @@ export function mergeConfig(
   for (const layer of ["user", "approved", "local"] as const) {
     const current = layers[layer];
     if (!current) continue;
+    const output = current.language?.output;
+    if (output !== undefined) {
+      config.language = { output };
+      sources["language.output"] = layer;
+    }
     if (Object.hasOwn(current, "research")) {
       const settings = parseResearchSettings(
         current.research,

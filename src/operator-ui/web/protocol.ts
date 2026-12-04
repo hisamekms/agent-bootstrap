@@ -9,6 +9,10 @@ import type {
   MemorySearchResult,
 } from "../../local-orchestrator/memory.ts";
 import { INSTRUCTION_LAYER_MAX_BYTES } from "../../instruction-layer-limits.ts";
+import {
+  isOutputLanguage,
+  type OutputLanguage,
+} from "../../output-language.ts";
 import type {
   DeviceRegistry,
   PushSettings,
@@ -354,6 +358,14 @@ export interface Methods extends GoalPublishMethods {
   "settings.setProjectInstructions": {
     params: { text: string; expectedVersion: number };
     result: ProjectInstructionsReceipt;
+  };
+  "settings.getOutputLanguage": {
+    params: Record<string, never>;
+    result: ReturnType<OrchestratorStore["outputLanguageSettings"]>;
+  };
+  "settings.setOutputLanguage": {
+    params: { language: OutputLanguage | null };
+    result: SettingsReceipt;
   };
   "policy.get": { params: Record<string, never>; result: PolicySettings };
   "policy.setDefault": {
@@ -1074,6 +1086,31 @@ function validHostCheckCarryOverEvents(events: unknown) {
         validCarryOverProvenance(event) &&
         validCarryOverPaths(event),
     )
+  );
+}
+
+export function validOutputLanguageSettings(
+  method: keyof Methods,
+  value: unknown,
+) {
+  if (method !== "settings.getOutputLanguage") return true;
+  if (
+    !record(value) ||
+    !keys(value, ["workplace", "config", "effective"]) ||
+    (value.workplace !== null && !isOutputLanguage(value.workplace)) ||
+    !Object.hasOwn(value, "effective")
+  )
+    return false;
+  const { config } = value;
+  if (config === null) return value.effective === value.workplace;
+  return (
+    record(config) &&
+    keys(config, ["language", "source"]) &&
+    isOutputLanguage(config.language) &&
+    (config.source === "user" ||
+      config.source === "approved" ||
+      config.source === "local") &&
+    value.effective === (value.workplace ?? config.language)
   );
 }
 

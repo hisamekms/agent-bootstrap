@@ -363,6 +363,38 @@ test("operator no-PR discard validates confirmation and preserves the target bra
   await checkEligibility(unreadable.id, false);
 });
 
+test("operator output language reads, sets and clears the Workplace override", async () => {
+  using fixture = orchestratorFixture("lo-op-language-");
+  const { store } = fixture;
+  const get = (params: unknown = {}) =>
+    dispatchPolicy(store, "settings.getOutputLanguage", params);
+  const set = (params: unknown) =>
+    dispatchPolicy(store, "settings.setOutputLanguage", params);
+  const config = { language: "en", source: "local" } as const;
+  store.configureOutputLanguage(config);
+  assert.deepEqual(await get(), {
+    result: { workplace: null, config, effective: "en" },
+  });
+  assert.deepEqual(await set({ language: "ja" }), { result: { ok: true } });
+  assert.deepEqual(await get(), {
+    result: { workplace: "ja", config, effective: "ja" },
+  });
+  for (const params of [
+    {},
+    { language: "fr" },
+    { language: 1 },
+    { language: "en", extra: true },
+  ])
+    assert.deepEqual(await set(params), { error: { code: "invalid-params" } });
+  assert.deepEqual(await get({ extra: true }), {
+    error: { code: "invalid-params" },
+  });
+  assert.deepEqual(await set({ language: null }), { result: { ok: true } });
+  assert.deepEqual(await get(), {
+    result: { workplace: null, config, effective: "en" },
+  });
+});
+
 test("operator settings dispatch screens project instruction reads and writes and reports a stale version", async () => {
   using fixture = orchestratorFixture("lo-op-project-instructions-");
   const { store } = fixture;
@@ -3150,6 +3182,11 @@ test(
         await request("task.withdrawPreview", { id: registered })
       ).result;
       assert.ok(replacement && withdrawal);
+      assert.deepEqual(
+        (await request("settings.setOutputLanguage", { language: "ja" }))
+          .result,
+        { ok: true },
+      );
       await api.stopWrites();
       for (const [method, params] of [
         [
@@ -3168,6 +3205,7 @@ test(
             revision: withdrawal.revision,
           },
         ],
+        ["settings.setOutputLanguage", { language: null }],
       ] as const)
         assert.deepEqual((await request(method, params)).error, {
           code: "workplace-stopping",
@@ -3179,6 +3217,10 @@ test(
       assert.deepEqual(
         (await request("task.supersedePreview", input)).result,
         replacement,
+      );
+      assert.deepEqual(
+        (await request("settings.getOutputLanguage", {})).result,
+        { workplace: "ja", config: null, effective: "ja" },
       );
       assert.equal(fixture.store.getTask(failed)?.status, "failed");
       assert.equal(fixture.store.getTask(registered)?.status, "registered");

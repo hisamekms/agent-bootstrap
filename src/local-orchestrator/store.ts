@@ -7,6 +7,7 @@ import {
   type ScopeGrowthFacts,
 } from "./scope-growth.ts";
 import { matchesTreePaths } from "../workspace-tree.ts";
+import { OUTPUT_LANGUAGES, type OutputLanguage } from "../output-language.ts";
 import {
   SIGNAL_ABORT_REASONS,
   type RecycleReason,
@@ -439,6 +440,11 @@ type HostCheckLapseReason =
   "stale-base" | "candidate-changed" | "approval-inputs-changed";
 type ApprovalPolicy = EffectivePolicy;
 type SettingsOrigin = "cli" | "operator-ui";
+
+type OutputLanguageConfig = {
+  language: OutputLanguage;
+  source: "user" | "approved" | "local";
+};
 
 export interface ProjectInstructions {
   readonly version: number;
@@ -1509,6 +1515,7 @@ export class OrchestratorStore {
       }
     | undefined;
   #publishConfig: PublishConfig = publishDefaults;
+  #outputLanguageConfig: OutputLanguageConfig | null = null;
 
   private constructor(
     db: Connection,
@@ -2771,6 +2778,52 @@ export class OrchestratorStore {
         )
         .get(goalId, gate) !== null
     );
+  }
+
+  configureOutputLanguage(config: OutputLanguageConfig | undefined): void {
+    this.#outputLanguageConfig = config ? { ...config } : null;
+  }
+
+  #latestOutputLanguage(): OutputLanguage | null {
+    return (
+      this.#db
+        .query<{ language: OutputLanguage | null }>(
+          `SELECT json_extract(data, '$.language') AS language FROM events
+           WHERE subject_kind = 'project' AND subject_id = 'project'
+             AND kind = 'project.output-language-set'
+           ORDER BY rowid DESC LIMIT 1`,
+        )
+        .get()?.language ?? null
+    );
+  }
+
+  setOutputLanguage(language: OutputLanguage | null, origin: SettingsOrigin) {
+    if (language !== null) oneOf(language, OUTPUT_LANGUAGES);
+    oneOf(origin, ["cli", "operator-ui"]);
+    this.#write((at) => {
+      const before = this.#latestOutputLanguage();
+      this.#event(at, "project.output-language-set", "project", "project", {
+        before,
+        language,
+        origin,
+      });
+    });
+  }
+
+  outputLanguageSettings() {
+    return this.#read(() => {
+      const workplace = this.#latestOutputLanguage();
+      const config = this.#outputLanguageConfig;
+      return {
+        workplace,
+        config: config && { ...config },
+        effective: workplace ?? config?.language ?? null,
+      };
+    });
+  }
+
+  outputLanguage(): OutputLanguage | undefined {
+    return this.outputLanguageSettings().effective ?? undefined;
   }
 
   setScopeGrowth(
@@ -11992,7 +12045,7 @@ ${result.tail}`,
           'host-check.carried-over',
           'goal.proposed', 'task.proposed', 'proposal.created', 'proposal.blocked', 'proposal.decided',
           'project.defaults-set', 'project.rule-set', 'goal.policy-set', 'task.policy-set',
-          'project.scope-growth-set', 'goal.scope-growth-set',
+          'project.scope-growth-set', 'goal.scope-growth-set', 'project.output-language-set',
           'concierge.supersede-drafted')
           OR (kind = 'publish.authorized' AND json_extract(data, '$.step') = 'close-discard')
       `,

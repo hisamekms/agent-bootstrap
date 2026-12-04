@@ -68,7 +68,7 @@ previous installation has legacy state, run `agent-bootstrap migrate` with
 the original paths of any external targets before launching. Stop any
 active runs and release active leases and attachments first.
 
-A project can request verification, profiles, and egress in
+A project can declare verification, profiles, egress, and `language.output` in
 `.agent-bootstrap/project.json` committed to local `main`. Run
 `agent-bootstrap project approve <name>` and type the name after reviewing
 the diff. Doctor shows the effective settings and their sources. Use

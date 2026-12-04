@@ -1957,6 +1957,8 @@ export function createPreviewMethods(
     build: null,
   };
   const settingsReceipt = { ok: true } as const;
+  let outputLanguage: Methods["settings.setOutputLanguage"]["params"]["language"] =
+    null;
   let projectInstructions: Methods["settings.getProjectInstructions"]["result"] =
     null;
   const unavailable = () => {
@@ -2111,6 +2113,16 @@ export function createPreviewMethods(
       return { ok: true };
     },
     "settings.getProjectInstructions": () => projectInstructions,
+    "settings.getOutputLanguage": () => ({
+      workplace: outputLanguage,
+      config: null,
+      effective: outputLanguage,
+    }),
+    "settings.setOutputLanguage": ({ language }) => {
+      outputLanguage = language;
+      changed();
+      return settingsReceipt;
+    },
     "settings.setProjectInstructions": ({ text, expectedVersion }) => {
       if (expectedVersion !== (projectInstructions?.version ?? 0))
         throw new PreviewError("project-instructions-stale");

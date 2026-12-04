@@ -1263,7 +1263,7 @@ export async function runCli(
     }
     if (db === undefined)
       await prepareTargetDirectory(bootstrapRoot, directory, env);
-    const config = loadConfig(env, target?.configDirectory).config;
+    const { config, sources } = loadConfig(env, target?.configDirectory);
     const store: OrchestratorStore = OrchestratorStore.open(
       db ?? join(directory!, "state.db"),
       async () => {
@@ -1306,6 +1306,13 @@ export async function runCli(
           ),
         );
       store.configureGoalPublishing(publishConfig);
+      const language = config.language?.output;
+      const source = sources["language.output"];
+      store.configureOutputLanguage(
+        language && typeof source === "string"
+          ? { language, source }
+          : undefined,
+      );
       const publisher =
         [
           "publish-goal",

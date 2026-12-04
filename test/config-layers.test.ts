@@ -313,6 +313,70 @@ test("profile limits validate resource fields, catalog bounds and host caps", (t
 
 const verification = (arg: string) => ({ profile: "bun", argv: ["bun", arg] });
 
+test("output language is optional and validates the same values in every layer", () => {
+  for (const layer of ["user", "approved", "local"] as const) {
+    for (const output of ["ja", "en"])
+      assert.deepEqual(
+        parseConfig({ version: 1, language: { output } }, layer).language,
+        { output },
+      );
+    assert.deepEqual(
+      parseConfig({ version: 1, language: {} }, layer).language,
+      {},
+    );
+    for (const output of ["fr", "", 1, "JA", null])
+      assert.throws(
+        () => parseConfig({ version: 1, language: { output } }, layer),
+        /language.output.*Expected "ja" or "en"/,
+      );
+    assert.throws(
+      () => parseConfig({ version: 1, language: { input: "ja" } }, layer),
+      /language.*unknown or disallowed key/,
+    );
+  }
+});
+
+test("output language follows user, approved declaration, and local precedence", async (t) => {
+  const { repo, env } = fixture(t);
+  const project = addProject(repo, undefined, env);
+  const directory = projectConfigDirectory(project.name, env);
+  const check = (output: string | undefined, source: string | undefined) => {
+    const { config, sources } = loadConfig(env, directory);
+    assert.equal(config.language?.output, output);
+    assert.equal(sources["language.output"], source);
+  };
+  check(undefined, undefined);
+  writePrivateConfig(userConfigPath(env), configRoot(env), {
+    version: 1,
+    language: { output: "ja" },
+  });
+  commitDeclaration(
+    repo,
+    JSON.stringify({ version: 1, language: { output: "en" } }),
+  );
+  check("ja", "user");
+  const approvalOutput: string[] = [];
+  await approveProject(project.name, env, {
+    isTTY: true,
+    write: (line) => approvalOutput.push(line),
+    confirm: async () => project.name,
+  });
+  assert.ok(
+    approvalOutput.includes(
+      `language: ${JSON.stringify({ output: "en" }, null, 2)}\n`,
+    ),
+  );
+  check("en", "approved");
+  const local = join(directory, "local.json");
+  writePrivateConfig(local, configRoot(env), { version: 1, language: {} });
+  check("en", "approved");
+  writePrivateConfig(local, configRoot(env), {
+    version: 1,
+    language: { output: "ja" },
+  });
+  check("ja", "local");
+});
+
 test("commit conventions come from the approved declaration or a whole local override", async (t) => {
   const { repo, env } = fixture(t);
   const project = addProject(repo, undefined, env);
