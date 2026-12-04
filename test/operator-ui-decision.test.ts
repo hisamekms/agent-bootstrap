@@ -230,6 +230,54 @@ function byName(root: TestElement, name: string | RegExp) {
   });
 }
 
+function openWorkFold(root: TestElement, key: string) {
+  const summary = root.find(
+    (node) => node.tag === "summary" && node.dataset.focusKey === key,
+  );
+  assert.ok(summary?.parent, key);
+  summary.parent.open = true;
+  return summary.parent;
+}
+
+function operationsMenu(root: TestElement, subject: "Goal" | "Task") {
+  const trigger = root.find(
+    (node) =>
+      node.tag === "button" &&
+      node.getAttribute("aria-label") === `${subject} の操作`,
+  );
+  assert.ok(trigger);
+  if (trigger.getAttribute("aria-expanded") === "false") trigger.click();
+  const menu = root.find(
+    (node) =>
+      node.getAttribute("role") === "menu" &&
+      node.id === trigger.getAttribute("aria-controls"),
+  );
+  assert.ok(menu && !menu.hidden);
+  return { trigger, menu };
+}
+
+function operationItem(menu: TestElement, label: string) {
+  const item = menu.find(
+    (node) =>
+      node.getAttribute("role") === "menuitem" && node.textContent === label,
+  );
+  assert.ok(item, label);
+  return item;
+}
+
+function chooseOperation(
+  root: TestElement,
+  subject: "Goal" | "Task",
+  label: string,
+) {
+  const { menu, trigger } = operationsMenu(root, subject);
+  const item = operationItem(menu, label);
+  assert.equal(item.getAttribute("aria-disabled"), null, label);
+  item.click();
+  assert.ok(menu.hidden, label);
+  assert.equal(trigger.getAttribute("aria-expanded"), "false");
+}
+
 function assertUniqueGoalDecisions(
   root: TestElement,
   goal: GoalDetail,
@@ -327,6 +375,294 @@ function decisionDocument(t: TestContext, ids: string[] = []) {
 const id = "proposal";
 const first = "a".repeat(64);
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+test("Goal operation menus reveal controls and explain unavailable actions", async (t) => {
+  const { click, findAction, elements } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const noPr = methods["goal.get"]({ id: "G3" });
+  noPr.discardWithoutPr = true;
+  const requests: (keyof Methods)[] = [];
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      requests.push(method);
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  const goals = elements.get("goal-content")!;
+  host.connect();
+  await settle();
+  async function view(ref: string) {
+    if (findAction("back-list", goals)) {
+      click("back-list", goals);
+      await settle();
+    }
+    click(`goal-${ref}`, goals);
+    await settle();
+  }
+
+  await view("G1");
+  const { trigger, menu } = operationsMenu(goals, "Goal");
+  assert.equal(trigger.getAttribute("aria-haspopup"), "menu");
+  assert.equal(trigger.getAttribute("aria-expanded"), "true");
+  assert.equal(document.activeElement, operationItem(menu, "Concierge に相談"));
+  const anchor = trigger.parent!;
+  const press = (key: string) =>
+    anchor.dispatchEvent(
+      Object.assign(new Event("keydown", { cancelable: true }), { key }),
+    );
+  press("ArrowDown");
+  assert.equal(document.activeElement, operationItem(menu, "任せ方を変える"));
+  const unavailable = operationItem(menu, "PR を作る");
+  assert.equal(unavailable.getAttribute("aria-disabled"), "true");
+  const reason = menu.find(
+    ({ id }) => id === unavailable.getAttribute("aria-describedby"),
+  );
+  assert.match(reason?.visibleText ?? "", /PR 公開が無効|統合/);
+  unavailable.click();
+  assert.equal(menu.hidden, false);
+  press("Escape");
+  assert.equal(document.activeElement, trigger);
+  assert.equal(menu.hidden, true);
+  assert.equal(trigger.getAttribute("aria-expanded"), "false");
+  assert.ok(!menu.textContent.includes("Goal を取り消す"));
+  assert.equal(
+    goals.querySelector(".work-task-marks")!.children.length,
+    methods["goal.get"]({ id: "G1" }).tasks.length,
+  );
+
+  for (const [label, key] of [
+    ["任せ方を変える", "goal-delegation:goal-G1"],
+    ["ベースを更新", "goal-base:goal-G1"],
+  ] as const) {
+    chooseOperation(goals, "Goal", label);
+    assert.equal(document.activeElement, findAction(key, goals));
+    assert.equal(findAction(key, goals)?.getAttribute("aria-expanded"), "true");
+  }
+  chooseOperation(goals, "Goal", "任せ方を変える");
+  assert.equal(
+    findAction("goal-delegation:goal-G1", goals)?.getAttribute("aria-expanded"),
+    "true",
+  );
+
+  await view("G2");
+  assert.ok(!requests.includes("decision.history"));
+  openWorkFold(goals, "goal-info:goal-G2");
+  const history = openWorkFold(goals, "goal-agent-history:goal-G2");
+  history.dispatchEvent(new Event("toggle"));
+  await settle();
+  assert.ok(requests.includes("decision.history"));
+  assert.match(history.visibleText, /小さなテストの登録/);
+  assert.ok(byName(history, "AI が却下"));
+
+  await view("G3");
+  assert.ok(
+    operationItem(
+      operationsMenu(goals, "Goal").menu,
+      "Goal を取り消す",
+    ).closest(".work-menu-danger"),
+  );
+  chooseOperation(goals, "Goal", "Goal を取り消す");
+  assert.equal(
+    document.activeElement,
+    findAction("discard-nopr:goal-G3", goals),
+  );
+  chooseOperation(goals, "Goal", "Concierge に相談");
+  await settle();
+  assert.ok(requests.includes("concierge.draft"));
+
+  await view("G5");
+  chooseOperation(goals, "Goal", "書き出し");
+  assert.equal(document.activeElement, findAction("export:goal-G5", goals));
+
+  await view("G11");
+  for (const [label, key, danger] of [
+    ["届け方を変える", "goal-delivery:goal-G11", false],
+    ["マージ", "pr-merge:goal-G11", false],
+    ["自動マージ", "pr-auto:goal-G11", false],
+    ["PR を閉じる", "pr-close:goal-G11", true],
+    ["PR を閉じて Goal を取り消す", "pr-closeDiscard:goal-G11", true],
+  ] as const) {
+    assert.equal(
+      Boolean(
+        operationItem(operationsMenu(goals, "Goal").menu, label).closest(
+          ".work-menu-danger",
+        ),
+      ),
+      danger,
+    );
+    chooseOperation(goals, "Goal", label);
+    assert.equal(document.activeElement, findAction(key, goals));
+  }
+
+  await view("G15");
+  chooseOperation(goals, "Goal", "手で完了にする");
+  assert.equal(
+    document.activeElement,
+    findAction("complete-after-merge:goal-G15", goals),
+  );
+
+  await view("G19");
+  chooseOperation(goals, "Goal", "もう一度送る");
+  assert.equal(
+    document.activeElement,
+    findAction("attention:publish:goal-G19", goals),
+  );
+
+  await view("G24");
+  chooseOperation(goals, "Goal", "Task 分割をやり直す");
+  assert.equal(
+    document.activeElement,
+    findAction("retry-decomposition:goal-G24", goals),
+  );
+  assert.ok(
+    !requests.some((method) =>
+      [
+        "goal.publish",
+        "goal.export",
+        "goal.discard",
+        "goal.closePr",
+        "goal.closePrAndDiscard",
+        "goal.merge",
+        "goal.setAutoMerge",
+        "goal.updateBase",
+      ].includes(method),
+    ),
+  );
+});
+
+test("Task operation menus reach retry, replacement, withdrawal, policy, consultation, and copy", async (t) => {
+  const { click, findAction, elements } = hostDocument(t);
+  const id = "task-G1-5";
+  const command = `agent-bootstrap retry-task ${id}`;
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const inbox = methods["inbox.list"];
+  methods["inbox.list"] = (params) =>
+    inbox(params).map((item) =>
+      item.kind === "task-failed" && item.subject.taskId === id
+        ? { ...item, next: command }
+        : item,
+    );
+  const copied: string[] = [];
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: {
+      async writeText(value: string) {
+        copied.push(value);
+      },
+    },
+  });
+  t.after(() => {
+    if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+    else Reflect.deleteProperty(navigator, "clipboard");
+  });
+  const requests: (keyof Methods)[] = [];
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      requests.push(method);
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  const goals = elements.get("goal-content")!;
+  host.connect();
+  await settle();
+  click("goal-G1", goals);
+  await settle();
+  click(id, goals);
+  await settle();
+
+  const stages = goals.querySelector(".work-stages")!;
+  assert.deepEqual(
+    stages.children.map(({ visibleText }) => visibleText),
+    ["順番", "実行", "検証・レビュー", "統合", "完了"],
+  );
+  assert.equal(stages.children[1]?.getAttribute("aria-current"), "step");
+  const folds = goals.querySelector(".work-detail-folds")!;
+  assert.deepEqual(
+    folds.children.map(({ visibleText, open }) => [visibleText, open]),
+    [
+      ["情報", false],
+      ["記録", false],
+    ],
+  );
+  for (const [label, key, danger] of [
+    ["やり直す", `retry:${id}`, false],
+    ["範囲を足して置き換える", `task-supersede:${id}`, false],
+    ["取り下げる", `task-withdraw:${id}`, true],
+    ["やり直すコマンドをコピー", "copy-retry", false],
+  ] as const) {
+    assert.equal(
+      Boolean(
+        operationItem(operationsMenu(goals, "Task").menu, label).closest(
+          ".work-menu-danger",
+        ),
+      ),
+      danger,
+    );
+    chooseOperation(goals, "Task", label);
+    assert.equal(document.activeElement, findAction(key, goals));
+  }
+  await settle();
+  assert.deepEqual(copied, [command]);
+  chooseOperation(goals, "Task", "統合の判断者を変える");
+  assert.equal(folds.children[0]?.open, true);
+  assert.ok(
+    folds.children[0]?.contains(
+      document.activeElement as unknown as TestElement,
+    ),
+  );
+  chooseOperation(goals, "Task", "Concierge に相談");
+  await settle();
+  assert.ok(requests.includes("concierge.draft"));
+  assert.ok(
+    !requests.some((method) =>
+      [
+        "task.retry",
+        "task.supersede",
+        "task.withdraw",
+        "task.setIntegrationPolicy",
+      ].includes(method),
+    ),
+  );
+
+  click("back-goal", goals);
+  await settle();
+  click("task-G1-7", goals);
+  await settle();
+  const { menu } = operationsMenu(goals, "Task");
+  for (const label of [
+    "やり直す",
+    "範囲を足して置き換える",
+    "取り下げる",
+    "やり直すコマンドをコピー",
+    "Concierge に相談",
+  ]) {
+    const item = operationItem(menu, label);
+    assert.equal(item.getAttribute("aria-disabled"), "true");
+    const reason = menu.find(
+      ({ id }) => id === item.getAttribute("aria-describedby"),
+    );
+    assert.ok(reason?.visibleText);
+    item.click();
+    assert.equal(menu.hidden, false);
+  }
+  assert.ok(operationItem(menu, "取り下げる").closest(".work-menu-danger"));
+  assert.ok(!menu.textContent.includes("実行を止める"));
+});
 
 test("Goal base controls show both commits and send the fresh preview phrase", async (t) => {
   const { click, findAction } = decisionDocument(t);
@@ -2784,11 +3120,9 @@ test("slow runs surface on the next poll across the Workplace and keep separate 
       .every((entry) => !entry.className.includes("caution")),
   );
   const task = findAction("task-G1-7", content)!;
-  assert.equal(byName(content, /いつもより長い 38 分/), task);
-  assert.equal(
-    task.querySelector(".caution")?.textContent,
-    "▲ 38 分（ふだん 10 分）",
-  );
+  const progress = task.closest("li")!.querySelector(".work-row-progress")!;
+  assert.equal(progress.querySelector(".danger")?.textContent, "長引いている");
+  assert.equal(progress.title, "38 分（ふだん 10 分）");
   const switcher = content.querySelector("select")!;
   assert.match(
     switcher.children.find(({ value }) => value === "goal-G1")?.textContent ??
@@ -2836,8 +3170,9 @@ test("a near-timeout caution keeps a running Goal in the AI group", async (t) =>
   click(goal.id, content);
   await settle();
   assert.equal(
-    findAction(task.id, content)?.querySelector(".caution")?.textContent,
-    "▲ 3 分",
+    findAction(task.id, content)?.closest("li")?.querySelector(".danger")
+      ?.textContent,
+    "長引いている",
   );
   assert.ok(
     content
@@ -3485,6 +3820,21 @@ test("Workplace preview fixtures render refs, turns, and Goal detail disclosures
   click("goal-G1", goals);
   await settle();
   assert.equal(goals.querySelectorAll(".goal-decision-row").length, 6);
+  const decisionsToggle = findAction("open:goal-decisions:goal-G1", goals)!;
+  const integrationRow = findAction(
+    "detail:inbox-proposal-import-integration",
+    goals,
+  )!.closest(".work-row")!;
+  assert.equal(integrationRow.children[3]?.visibleText, "却下");
+  assert.equal(integrationRow.children[4]?.visibleText, "統合");
+  decisionsToggle.click();
+  assert.equal(decisionsToggle.getAttribute("aria-expanded"), "false");
+  assert.doesNotMatch(
+    goals.visibleText,
+    /インポートの列名を照合する1 ファイル.*却下統合/,
+  );
+  decisionsToggle.click();
+  assert.equal(decisionsToggle.getAttribute("aria-expanded"), "true");
   assertUniqueGoalDecisions(
     goals,
     methods["goal.get"]({ id: "goal-G1" }),
@@ -3500,7 +3850,7 @@ test("Workplace preview fixtures render refs, turns, and Goal detail disclosures
     ["withheld", "承認できません"],
   ]) {
     const row = findAction(`detail:inbox-proposal-${id}`, goals)!;
-    const mark = row.querySelector(".caution")!;
+    const mark = row.closest(".goal-decision")!.querySelector(".caution")!;
     assert.equal(mark.visibleText, `▲ ${label}`);
     assert.equal(
       mark.querySelector(".status-glyph")?.getAttribute("aria-hidden"),
@@ -3520,25 +3870,33 @@ test("Workplace preview fixtures render refs, turns, and Goal detail disclosures
   assert.equal(registration.getAttribute("aria-expanded"), "false");
   assert.equal(integration.getAttribute("aria-expanded"), "true");
   assert.match(
-    integration.parent!.visibleText,
+    integration.closest(".goal-decision")!.visibleText,
     /src\/receipts\/import.ts\+14 −4Reviewer: 指摘なし/,
   );
   const diffToggle = findAction("diff:proposal-import-integration", goals)!;
-  const diff = integration.parent!.find(
-    ({ id }) => id === diffToggle.getAttribute("aria-controls"),
-  )!;
+  const diff = integration
+    .closest(".goal-decision")!
+    .find(({ id }) => id === diffToggle.getAttribute("aria-controls"))!;
   assert.equal(diff.hidden, true);
   click("diff:proposal-import-integration", goals);
   assert.equal(diff.hidden, false);
-  assert.match(integration.parent!.visibleText, /14 insertions/);
-  assert.ok(integration.parent!.querySelector(".diff-viewer"));
+  assert.match(
+    integration.closest(".goal-decision")!.visibleText,
+    /14 insertions/,
+  );
+  assert.ok(
+    integration.closest(".goal-decision")!.querySelector(".diff-viewer"),
+  );
   assert.ok(findAction("approve:inbox-proposal-import-integration", goals));
   click("detail:inbox-proposal-withheld", goals);
   await settle();
   assert.equal(integration.getAttribute("aria-expanded"), "false");
-  const withheld = findAction("detail:inbox-proposal-withheld", goals)!.parent!;
+  const withheld = findAction("detail:inbox-proposal-withheld", goals)!.closest(
+    ".goal-decision",
+  )!;
   assert.match(withheld.visibleText, /CLI コマンドをコピー/);
   assert.ok(findAction("approve:inbox-proposal-withheld", withheld)?.hidden);
+  openWorkFold(goals, "goal-info:goal-G1");
   for (const [key, expected] of [
     ["goal-delegation:goal-G1", /この Goal の任せ方/],
     ["goal-history:goal-G1", /履歴.*統合/],
@@ -3579,14 +3937,14 @@ test("Workplace preview fixtures render refs, turns, and Goal detail disclosures
   click("goal-G2", goals);
   await settle();
   const concern = "detail:inbox-proposal-review-concern";
-  const concernRow = findAction(concern, goals)!;
+  const concernRow = findAction(concern, goals)!.closest(".goal-decision")!;
   assert.equal(
     concernRow.querySelector(".caution")?.visibleText,
     "▲ Reviewer: 懸念あり",
   );
   click(concern, goals);
   await settle();
-  const evidence = concernRow.parent!.querySelector(".decision-detail")!;
+  const evidence = concernRow.querySelector(".decision-detail")!;
   assert.equal(
     evidence.querySelector(".caution")?.visibleText,
     "Reviewer: 懸念あり",
@@ -3899,7 +4257,7 @@ test("Task detail shows Verification verdicts and keeps earlier output collapsed
   const detail = goals.find(
     (node) =>
       node.tag === "details" &&
-      node.querySelector(":scope > summary")?.textContent === "Task の詳細",
+      node.querySelector(":scope > summary")?.textContent === "記録",
   );
   assert.ok(detail);
   detail.open = true;
@@ -4088,6 +4446,8 @@ for (const status of ["tampered", "interrupted", "host-fault"] as const)
     await settle();
     click(task.id, goals);
     await settle();
+    click("primary:clear-host-check", goals);
+    assert.equal(document.activeElement, findAction("clear-host-check", goals));
     assert.match(
       goals.visibleText,
       status === "tampered"
@@ -4101,6 +4461,7 @@ for (const status of ["tampered", "interrupted", "host-fault"] as const)
         goals.querySelector(".banner-danger")?.visibleText ?? "",
         /cleanup.*SIGABRT/,
       );
+      openWorkFold(goals, `task-record:${task.id}`);
       const results = goals.find(
         (node) =>
           node.tag === "section" &&
@@ -4416,6 +4777,7 @@ test("Task detail opens the host-check decision and sends protected paths for co
   await settle();
   click("task-G25-2", goals);
   await settle();
+  openWorkFold(goals, "task-record:task-G25-2");
   const carryOverCard = goals.find(
     (node) =>
       node.tag === "details" &&
@@ -4427,7 +4789,7 @@ test("Task detail opens the host-check decision and sends protected paths for co
   assert.match(goals.visibleText, /前回の承認からの変更ファイル/);
   assert.match(goals.visibleText, /outside\/triggers\.ts/);
   assert.match(goals.visibleText, /ほか省略/);
-  click("task-decision", goals);
+  click("primary:task-decision", goals);
   await settle();
   const detail = elements.get("host-check-detail")!;
   assert.match(detail.visibleText, /前回の承認から変わった入力/);
@@ -4459,6 +4821,8 @@ test("Task detail opens the host-check decision and sends protected paths for co
       integrateOnPass: { acknowledgeProtected: [...proposal.protectedPaths] },
     },
   ]);
+  assert.match(goals.visibleText, /ホスト検査中 · あなたは待つだけ/);
+  openWorkFold(goals, "task-record:task-G25-2");
   assert.match(goals.visibleText, /実行中runtime/);
 });
 
@@ -4562,6 +4926,8 @@ test("Task detail shows running elapsed time, passed results, and a collapsed ma
     await settle();
     click(`task-G25-${number}`, goals);
     await settle();
+    openWorkFold(goals, `task-record:task-G25-${number}`);
+    if (number >= 6) click("primary:clear-host-check", goals);
   }
   await openTask(3);
   assert.match(goals.visibleText, /実行中runtime/);
@@ -4580,7 +4946,9 @@ test("Task detail shows running elapsed time, passed results, and a collapsed ma
       assert.doesNotMatch(goals.visibleText, /runtime fixture failed/);
       const output = goals.find(
         (node) =>
-          node.tag === "details" && node.visibleText.includes("検査の出力"),
+          node.tag === "details" &&
+          (node.firstElementChild?.textContent.startsWith("検査の出力") ??
+            false),
       )!;
       assert.equal(output.open, false);
       output.open = true;
@@ -5108,6 +5476,7 @@ test("Workplace PR cards use a split menu, confirm the choice, and move armed PR
   await settle();
   click("task-G11-1", goals);
   await settle();
+  openWorkFold(goals, "task-info:task-G11-1");
   assert.match(goals.visibleText, /この Task は PR #12 に含まれます/);
   assert.equal(
     goals
@@ -5370,11 +5739,7 @@ test("the Goal list and overview retry automatic decomposition", async (t) => {
   assert.equal(findAction("plan:G1", goals), undefined);
   click("goal-1", goals);
   await settle();
-  assert.match(goals.visibleText, /Task◆Task に分けています/);
-  assert.match(
-    goals.querySelector(".goal-decomposition-status")!.visibleText,
-    /Task に分けています▲ 38 分（ふだん 10 分）/,
-  );
+  assert.match(goals.visibleText, /Task · 0Task に分けています長引いている/);
   const switcher = () => goals.find(({ id }) => id === "goal-switcher")!;
   assert.match(switcher().textContent, /Task に分けています/);
   goal.decomposition = {
@@ -5471,6 +5836,7 @@ test("a waiting Goal shows the dependency and confirms release after cancellatio
   click(goal.id, goals);
   await settle();
   assert.match(goals.visibleText, /待機中（G17 の完了待ち）/);
+  openWorkFold(goals, "goal-info:goal-18");
   assert.match(goals.visibleText, /依存先の GoalG17.*設定を整理する進行中/);
   assert.match(
     goals.visibleText,
@@ -5520,6 +5886,7 @@ test("a waiting Goal shows the dependency and confirms release after cancellatio
   );
   click(goal.id, goals);
   await settle();
+  openWorkFold(goals, "goal-info:goal-18");
   assert.match(goals.visibleText, /依存先の GoalG17.*設定を整理する外した/);
   assert.equal(
     findAction("release-dependency:goal-18:goal-17", goals),
@@ -5585,6 +5952,8 @@ test("Goal detail confirms release of an active dependency and rechecks its stat
   );
 
   goal.dependencies = [{ ...active, status: "done" }, done, released];
+  chooseOperation(goals, "Goal", "依存を外す（G17）");
+  assert.equal(document.activeElement, findAction(action, goals));
   click(action, goals);
   await settle();
   assert.equal(findAction(`${action}:confirm`, goals), undefined);
@@ -5663,7 +6032,7 @@ test("an empty successful decomposition offers the Concierge draft in the Goal l
   ]);
 });
 
-test("Goal details use two columns and remember decisions and disclosures across renders", async (t) => {
+test("Goal details show Task progress, decisions, and collapsible information", async (t) => {
   const { click, findAction, elements } = hostDocument(t);
   const firstGoal = fixtureGoal("goal-1", "G1");
   firstGoal.tasks.push({
@@ -5722,26 +6091,21 @@ test("Goal details use two columns and remember decisions and disclosures across
     ],
   );
   assert.match(detail.querySelector("h1")!.visibleText, /G1 の案内を整える/);
-  assert.ok(byName(detail, "1 件中 失敗 1"));
-  assert.ok(byName(detail, "あと約 12 分（現時点の計画では）"));
-  assert.equal(
-    detail.querySelector(".goal-head-meta")!.visibleText,
-    "1 件中 0 件完了あと約 12 分判断 1 件",
+  assert.ok(byName(detail, /G1-1.*失敗/));
+  const progress = detail.querySelector(".thick")!;
+  assert.equal(progress.getAttribute("aria-valuenow"), "0");
+  assert.match(
+    detail.querySelector(".work-header-progress")!.visibleText,
+    /あなた待ち0 割ほど/,
   );
-
   const main = detail.querySelector(".goal-main")!;
   const side = detail.querySelector(".goal-side")!;
-  assert.deepEqual(
-    main.querySelectorAll("h2").map(({ visibleText }) => visibleText),
-    ["止まっている 1", "あなたの番 1", "Task"],
-  );
-  assert.deepEqual(
-    main.querySelectorAll(".goal-count").map(({ textContent }) => textContent),
-    ["1 件", "1 件"],
-  );
+  assert.equal(side.closest("details")!.open, false);
+  assert.equal(main.querySelector("h2")!.visibleText, "あなた · 2");
+  assert.match(main.visibleText, /判断 1.*Task · 1/);
   assert.deepEqual(
     side.querySelectorAll("h2").map(({ visibleText }) => visibleText),
-    ["公開", "説明", "範囲と予算", "履歴", "任せ方"],
+    ["説明", "範囲と予算", "公開", "任せ方", "履歴"],
   );
   assert.ok(
     !side
@@ -5754,18 +6118,22 @@ test("Goal details use two columns and remember decisions and disclosures across
   );
   const cards = main.querySelectorAll(".attention-card");
   assert.equal(cards.length, 1);
-  assert.match(cards[0]!.visibleText, /G1-1.*取り込みを検証する.*失敗の出力/);
-  const glyph = cards[0]!.querySelector(".status-glyph")!;
-  assert.equal(glyph.textContent, "✕");
-  assert.equal(glyph.getAttribute("aria-hidden"), "true");
+  const card = cards[0]!;
+  assert.match(card.visibleText, /G1-1.*取り込みを検証する/);
+  assert.ok(byName(card, "失敗"));
+  assert.equal(card.querySelector(".work-fold")!.open, false);
+  click("open:goal-failure:G1-1", card);
+  assert.match(card.visibleText, /失敗の出力/);
   const flow = main.querySelector("ol.task-flow")!;
   assert.equal(flow.children.length, 1);
   assert.match(
     flow.visibleText,
-    /G1-1.*取り込みを検証する.*検証で失敗.*1 分未満/,
+    /G1-1.*取り込みを検証する.*検証で失敗.*止まっている/,
   );
   assert.ok(findAction("failed-task", flow));
-  assert.match(main.visibleText, /AI が答える予定（1 件）/);
+  assert.doesNotMatch(main.visibleText, /AI が答える予定/);
+  openWorkFold(detail, "goal-info:goal-1");
+  assert.match(side.visibleText, /AI が答える予定（1 件）/);
   assert.doesNotMatch(main.visibleText, /AI の提案例|書き出す|判断待ちを開く/);
   assert.equal(main.querySelectorAll(".goal-decision-row").length, 1);
   const decision = main.querySelector(".goal-decision-row")!;
@@ -5873,11 +6241,14 @@ test("a stale answer reopens its compact decision and closes the other row", asy
   const reopened = findAction(integration, goals)!;
   assert.equal(reopened.getAttribute("aria-expanded"), "true");
   assert.match(
-    reopened.parent!.visibleText,
+    reopened.closest(".goal-decision")!.visibleText,
     /内容が変わりました。もう一度確認してください/,
   );
   click(integration, goals);
-  assert.match(reopened.visibleText, /▲ 内容が更新されました/);
+  assert.match(
+    reopened.closest(".goal-decision")!.visibleText,
+    /▲ 内容が更新されました/,
+  );
 });
 
 test("a stale prefetch does not close the decision the operator has open", async (t) => {
@@ -5915,17 +6286,17 @@ test("a stale prefetch does not close the decision the operator has open", async
   await settle();
   click("reject:inbox-proposal-import-integration", goals);
   const open = findAction(integration, goals)!;
-  assert.ok(findAction("submit-answer", open.parent!));
+  assert.ok(findAction("submit-answer", open.closest(".goal-decision")!));
   prefetched.resolve();
   await settle();
   assert.equal(open.getAttribute("aria-expanded"), "true");
-  assert.ok(findAction("submit-answer", open.parent!));
+  assert.ok(findAction("submit-answer", open.closest(".goal-decision")!));
   assert.equal(
     findAction(registration, goals)?.getAttribute("aria-expanded"),
     "false",
   );
   assert.match(
-    findAction(registration, goals)!.visibleText,
+    findAction(registration, goals)!.closest(".goal-decision")!.visibleText,
     /▲ 内容が更新されました/,
   );
 });
@@ -5972,6 +6343,8 @@ test("closing Goal settings cancels confirmations and permits a refresh", async 
   await settle();
   click(goal.id, goals);
   await settle();
+  chooseOperation(goals, "Goal", "PR を作る");
+  assert.equal(document.activeElement, findAction(`publish:${goal.id}`, goals));
   assert.match(goals.visibleText, /未公開。PR を作れます。PR を作る/);
   assert.equal(
     findAction(`goal-delivery:${goal.id}`, goals)?.getAttribute(
@@ -6325,10 +6698,11 @@ test("review findings render safely on the Goal, Task, and Problems views and ca
     elements,
     retriesSent,
   } = await mountReviewFailure(t, { text, masked: false });
+  click("open:goal-failure:G1-5", card);
   const findings = card.querySelector(".review-findings")!;
   assert.match(
     card.visibleText,
-    /レビューで指摘ありG1-5.*試行.*Reviewer の指摘/,
+    /G1-5.*レビューで指摘あり.*試行.*Reviewer の指摘/,
   );
   assert.equal(findings.querySelector("ol")?.querySelectorAll("li").length, 8);
   assert.equal(findings.querySelector("code")?.textContent, "src/cache.ts");
@@ -6393,6 +6767,7 @@ test("review findings render safely on the Goal, Task, and Problems views and ca
 
   click(id, goals);
   await settle();
+  openWorkFold(goals, `task-record:${id}`);
   assert.match(
     goals.querySelector(".banner-danger")!.visibleText,
     /Reviewer の指摘/,
@@ -6674,10 +7049,11 @@ test("Goal attention cards open the existing Task, review, and publish actions",
   )!;
   assert.equal(card.querySelector(".review-findings"), undefined);
   assert.equal(findAction("retry-plain:task-G1-5", card), undefined);
+  click("open:goal-failure:G1-5", card);
   click("attention-task:task-G1-5", card);
   await settle();
-  assert.match(goals.visibleText, /失敗.*旧 CSV の日付表記を変換する/);
-  click("retry:task-G1-5", goals);
+  assert.match(goals.visibleText, /旧 CSV の日付表記を変換する.*止まっている/);
+  click("primary:retry:task-G1-5", goals);
   assert.match(goals.visibleText, /次の試行への指示（任意）/);
   click("back:task-G1-5", goals);
   click("back-goal", goals);
@@ -6685,7 +7061,7 @@ test("Goal attention cards open the existing Task, review, and publish actions",
   const failure = findAction("attention-task:task-G1-5", goals)!.closest(
     "article",
   )!;
-  click("retry:task-G1-5", failure);
+  click("primary:retry:task-G1-5", failure);
   const note = "既存のテストも使う。";
   const input = failure.querySelector("textarea")!;
   input.value = note;
@@ -6724,13 +7100,11 @@ test("Goal attention cards open the existing Task, review, and publish actions",
   };
   await switchGoal("goal-G25");
   assertUniqueGoalDecisions(goals, hostCheckGoal, methods["inbox.list"]({}));
-  const anomalies = goals
-    .querySelectorAll("article.attention-card")
-    .filter((card) => card.className.split(" ").includes("danger"));
+  const anomalies = goals.querySelectorAll("article.attention-card");
   assert.equal(anomalies.length, hostCheckGoal.progress.failed);
-  assert.equal(
-    goals.querySelector(".goal-count")!.visibleText,
-    String(anomalies.length),
+  assert.match(
+    goals.querySelector(".work-attention")!.visibleText,
+    new RegExp(`あなた · ${anomalies.length + 1}`),
   );
   const currentOption = goals
     .querySelector("select")!
@@ -6742,7 +7116,7 @@ test("Goal attention cards open the existing Task, review, and publish actions",
   assert.equal(findAction(`attention-task:${block.taskId}`, goals), undefined);
   const blocked = findAction("attention-block:task-G25-6", goals)!;
   assert.match(blocked.closest("article")!.textContent, /ホスト検査が中断/);
-  click("attention-block:task-G25-6", goals);
+  click("primary:attention-block:task-G25-6", goals);
   await settle();
   assert.ok(findAction("clear-host-check", goals));
   click("back-goal", goals);
@@ -6750,14 +7124,18 @@ test("Goal attention cards open the existing Task, review, and publish actions",
   const decision = goals
     .querySelectorAll(".goal-decision-row")
     .find((row) =>
-      row.parent!.find(
-        ({ dataset }) => dataset.focusKey?.startsWith("host-check:") ?? false,
-      ),
+      row
+        .closest(".goal-decision")!
+        .find(
+          ({ dataset }) => dataset.focusKey?.startsWith("host-check:") ?? false,
+        ),
     )!;
   decision.dispatchEvent(new Event("click"));
-  const hostCheckAction = decision.parent!.find(
-    ({ dataset }) => dataset.focusKey?.startsWith("host-check:") ?? false,
-  )!;
+  const hostCheckAction = decision
+    .closest(".goal-decision")!
+    .find(
+      ({ dataset }) => dataset.focusKey?.startsWith("host-check:") ?? false,
+    )!;
   assert.equal(hostCheckAction.textContent, "ホスト検査の詳細");
   hostCheckAction.dispatchEvent(new Event("click"));
   await settle();
@@ -6771,7 +7149,7 @@ test("Goal attention cards open the existing Task, review, and publish actions",
     publish.visibleText,
     /PR タイトルがコミット規約に従っていません/,
   );
-  click("attention:publish:goal-G19", publish);
+  click("primary:attention:publish:goal-G19", publish);
   await settle();
   assert.match(publish.visibleText, /PR を公開します/);
   assert.equal(
@@ -6780,7 +7158,9 @@ test("Goal attention cards open the existing Task, review, and publish actions",
   );
   click("attention:publish:goal-G19:cancel", publish);
   await switchGoal("goal-G11");
+  chooseOperation(goals, "Goal", "マージ");
   const pr = goals.querySelector(".goal-publish")!;
+  assert.equal(document.activeElement, findAction("pr-merge:goal-G11", pr));
   assert.match(pr.visibleText, /PR #12.*チェック通過/);
   assert.equal(findAction("pr-merge:goal-G11", pr)?.visibleText, "マージ");
   assert.equal(
@@ -7156,6 +7536,8 @@ test("Problem and Task views confirm retirement and link to the replacement", as
 
   methods["task.withdrawPreview"] = withdraw;
   const replacementKey = `task-withdraw:${replacement.id}`;
+  chooseOperation(goals, "Task", "取り下げる");
+  assert.equal(document.activeElement, findAction(replacementKey, goals));
   click(replacementKey, goals);
   await settle();
   assert.equal(hasPhraseInput(goals), false);
@@ -7199,6 +7581,7 @@ test("Problem and Task views confirm retirement and link to the replacement", as
       ],
     ],
   );
+  openWorkFold(goals, `task-info:${replacement.id}`);
   assert.match(
     goals.visibleText,
     new RegExp(`${replacement.ref} を取り下げました`),
@@ -7210,7 +7593,14 @@ test("Problem and Task views confirm retirement and link to the replacement", as
   const flow = goals.querySelector(".task-flow")!;
   assert.match(flow.visibleText, new RegExp(`置き換え →${replacement.ref}`));
   assert.match(flow.visibleText, /取り下げ/);
-  assert.match(goals.visibleText, /完了、2 件取り下げまたは置き換え/);
+  assert.equal(
+    flow
+      .querySelectorAll(".work-state")
+      .filter(({ className }) => className.includes("done")).length,
+    methods["goal.get"]({ id: goalId }).tasks.filter(
+      ({ status }) => status === "cancelled" || status === "succeeded",
+    ).length,
+  );
   assert.equal(flow.querySelector("img"), undefined);
 });
 
@@ -7381,6 +7771,7 @@ test("Task detail previews a Worker scope request and submits it only on confirm
   click(id, goals);
   await settle();
 
+  openWorkFold(goals, `task-record:${id}`);
   const card = goals.querySelector(".banner-danger")!;
   // The scope request replaces the generic no-changes label.
   assert.doesNotMatch(card.visibleText, /変更なしで停止/);
@@ -7401,32 +7792,35 @@ test("Task detail previews a Worker scope request and submits it only on confirm
   assert.equal(evidence.querySelector(".goal-markdown")!.textContent, html);
   assert.equal(evidence.querySelector("img"), undefined);
   const key = `task-supersede:${id}`;
-  const trigger = findAction(`${key}:worker`, card)!;
+  chooseOperation(goals, "Task", "この案で置き換える");
+  const actions = goals.querySelector(".work-attention-item")!;
+  const trigger = findAction(`${key}:worker`, actions)!;
+  assert.equal(document.activeElement, trigger);
   assert.equal(trigger.textContent, "この案で置き換える");
   assert.equal(trigger.className, "btn secondary");
 
   signalAvailable = false;
-  click(`${key}:worker`, card);
+  click(`${key}:worker`, actions);
   await settle();
-  assert.match(card.visibleText, /Worker の案は使えなくなりました。/);
+  assert.match(actions.visibleText, /Worker の案は使えなくなりました。/);
   assert.ok(
-    card.querySelectorAll("textarea").every(({ value }) => value === ""),
+    actions.querySelectorAll("textarea").every(({ value }) => value === ""),
   );
   assert.equal(
     requests.some(([method]) => method === "task.supersedePreview"),
     false,
   );
-  click(`${key}:cancel`, card);
+  click(`${key}:cancel`, actions);
 
   signalAvailable = true;
-  click(`${key}:worker`, card);
+  click(`${key}:worker`, actions);
   await settle();
   assert.deepEqual(
-    card.querySelectorAll("textarea").map(({ value }) => value),
+    actions.querySelectorAll("textarea").map(({ value }) => value),
     [signal.paths.join("\n"), task.description, ...task.acceptance],
   );
   assert.ok(
-    card
+    actions
       .querySelectorAll(".chip")
       .some(
         ({ className, textContent }) =>
@@ -7434,7 +7828,7 @@ test("Task detail previews a Worker scope request and submits it only on confirm
           textContent.includes("Worker の案（未確認）"),
       ),
   );
-  const delta = card.querySelector(".task-scope-delta")!;
+  const delta = actions.querySelector(".task-scope-delta")!;
   assert.match(delta.visibleText, /置き換えの変更内容/);
   assert.ok(delta.querySelector(".supersede-contradictions"));
   const params = { id, addedPaths: signal.paths };
@@ -7448,19 +7842,19 @@ test("Task detail previews a Worker scope request and submits it only on confirm
   );
   const { confirm, revision } = methods["task.supersedePreview"](params);
   const submitted = { ...params, confirm, revision, source: "worker-signal" };
-  click(`${key}:confirm`, card);
+  click(`${key}:confirm`, actions);
   await settle();
   assert.deepEqual(
     requests.filter(([method]) => method === "task.supersede"),
     [["task.supersede", submitted]],
   );
-  assert.match(card.visibleText, /案は使えなくなりました。/);
-  assert.equal(findAction(`${key}:confirm`, card), undefined);
-  assert.equal(card.querySelector("fieldset")!.disabled, true);
-  click(`${key}:cancel`, card);
+  assert.match(actions.visibleText, /案は使えなくなりました。/);
+  assert.equal(findAction(`${key}:confirm`, actions), undefined);
+  assert.equal(actions.querySelector("fieldset")!.disabled, true);
+  click(`${key}:cancel`, actions);
   // The expired suggestion no longer offers its button.
-  assert.equal(findAction(`${key}:worker`, card), undefined);
-  assert.ok(findAction(key, card));
+  assert.equal(findAction(`${key}:worker`, actions), undefined);
+  assert.ok(findAction(key, actions));
   assert.deepEqual(
     requests.filter(([method]) => method === "task.supersede"),
     [["task.supersede", submitted]],
