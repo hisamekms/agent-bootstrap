@@ -344,7 +344,7 @@ test("the activity pill reports waiting, queued work and human turns", () => {
         },
       ],
     }),
-    "AI 作業中 1 · 待ち 2 · あなたの番 3",
+    "AI が作業中 1 · 待ち 2 · あなたの番 3",
   );
   assert.equal(
     planningDraft("G12", "ログを見やすくする"),

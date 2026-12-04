@@ -1028,7 +1028,7 @@ export function createPreviewMethods(
     taskId: failed.id,
     goalId: failed.goalId,
     title: failed.title,
-    detail: "許可された範囲の外にあるファイルを変更しました。再試行できます。",
+    detail: "許可された範囲の外にあるファイルを変更しました。やり直せます。",
     rejectedPaths,
     at: minutesAgo(1),
   };
@@ -1061,7 +1061,7 @@ export function createPreviewMethods(
     taskId: reviewStoppedTask.id,
     goalId: reviewStoppedTask.goalId,
     title: reviewStoppedTask.title,
-    detail: "レビューで変更を求められました。再試行できます。",
+    detail: "レビューで変更を求められました。やり直せます。",
     at: minutesAgo(2),
   } satisfies Problem;
   const hostCheckExamples = [protectedGate, combinedGate].map(

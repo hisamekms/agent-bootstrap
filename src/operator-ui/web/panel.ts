@@ -24,7 +24,7 @@ import {
 } from "./delegation-panel.ts";
 import { taskStages } from "../../local-orchestrator/operator-estimates.ts";
 import {
-  failureReason,
+  failureReason as sharedFailureReason,
   workerNoChangesReason,
 } from "../../local-orchestrator/operator-attention.ts";
 import {
@@ -76,7 +76,13 @@ import {
   type VerificationRound,
 } from "./protocol.ts";
 
-import { icon, visual } from "./icons.ts";
+import { icon, visual, workStateMark } from "./icons.ts";
+import {
+  goalWorkState,
+  taskWorkState,
+  workStateLabel,
+  type WorkState,
+} from "./work-state.ts";
 import {
   parseModelMarkdown,
   type MarkdownBlock,
@@ -84,19 +90,19 @@ import {
 } from "./model-markdown.ts";
 
 const labels = {
-  registered: "登録",
+  registered: "待ち · 順番",
   running: "実行",
   review: "レビュー",
   "awaiting-integration": "統合待ち",
-  "awaiting-host-check": "ホスト検証待ち",
+  "awaiting-host-check": "ホスト検査待ち",
   done: "完了",
   failed: "失敗",
-  cancelled: "キャンセル",
+  cancelled: "取り下げ済み",
   active: "進行中",
 } as const;
 
 const answerLabels = {
-  "host-check": "ホスト検証",
+  "host-check": "ホスト検査",
   goal: "Goal の提案",
   task: "Task の提案",
   integration: "統合",
@@ -177,19 +183,21 @@ function cautionSnapshot(key: string, value: unknown) {
   return value;
 }
 
-function displayState(state: keyof typeof labels, human = false) {
-  const tone = {
-    registered: "ai",
-    running: "ai",
-    review: "ai",
-    "awaiting-integration": human ? "attention" : "ai",
-    "awaiting-host-check": human ? "attention" : "ai",
-    done: "done",
-    failed: "danger",
-    cancelled: "neutral",
-    active: "ai",
-  } as const;
-  return chip(labels[state], tone[state]);
+function guidanceWording(text: string) {
+  return text
+    .replaceAll("ホストチェック", "ホスト検査")
+    .replaceAll("ホスト検証", "ホスト検査")
+    .replaceAll("再試行する", "やり直す")
+    .replaceAll("再試行してください", "やり直してください")
+    .replaceAll("再試行でき", "やり直せ");
+}
+
+function failureReason(code: string | null) {
+  return guidanceWording(sharedFailureReason(code));
+}
+
+function workStateChip(state: WorkState, note: string) {
+  return group("span", "chip", workStateMark(state), textElement("span", note));
 }
 
 function modelAttribution() {
@@ -931,7 +939,7 @@ function proposalEvidence(
     ["適用ポリシー", policy],
     [
       "予算",
-      `${formatDuration(budgets.maxExecutionMs)} / ${formatTokens(budgets.maxTokens)} トークン / 再試行 ${budgets.maxRetries} 回`,
+      `${formatDuration(budgets.maxExecutionMs)} / ${formatTokens(budgets.maxTokens)} トークン / やり直し ${budgets.maxRetries} 回`,
     ],
   ];
 
@@ -1460,7 +1468,7 @@ export function createInboxPanel(
     const protectedEvidence = group("div", "stack");
     protectedEvidence.hidden = true;
     let acknowledgeProtected: string | undefined;
-    const cancel = action("戻す", "cancel-answer", () => {
+    const cancel = action("戻る", "cancel-answer", () => {
       close();
       trigger.focus();
     });
@@ -1721,7 +1729,7 @@ export function createInboxPanel(
     const warnings = group("div", "stack decision-warnings");
     if (hostCheck)
       warnings.append(
-        textElement("p", "ホスト検証の承認には詳細画面が必要です。", "muted"),
+        textElement("p", "ホスト検査の承認には詳細画面が必要です。", "muted"),
       );
     if (answer?.agentGates.length)
       warnings.append(delegationWarning(answer.agentGates, item.id));
@@ -2552,7 +2560,7 @@ const publishFailures = {
 const emptyDecompositionAction = "Concierge に Task 分割を頼む";
 const emptyDecompositionMessage = "Task が登録されていません。";
 
-function turnReason(goal: GoalSummary): string {
+function turnReason(goal: GoalSummary, prSeparator = " · "): string {
   const { reason } = goal.turn;
   switch (reason.kind) {
     case "approvals":
@@ -2568,15 +2576,15 @@ function turnReason(goal: GoalSummary): string {
     case "decomposing":
       return "Task に分けています";
     case "retry-decomposition":
-      return "Task 分割を再試行";
+      return "Task 分割をやり直す";
     case "empty-decomposition":
       return emptyDecompositionAction;
     case "planning":
-      return "計画中";
+      return "AI が計画中";
     case "running":
       return "作業中";
     case "queued":
-      return "順番待ち";
+      return "待ち · 順番";
     case "not-planned":
       return "計画前";
     case "exportable":
@@ -2586,42 +2594,18 @@ function turnReason(goal: GoalSummary): string {
     case "publishing":
       return "公開中";
     case "pr-open":
-      return `PR #${reason.prNumber} · ${prShortState(goal.publish)}`;
+      return `PR #${reason.prNumber}${prSeparator}${prShortState(goal.publish)}`;
     case "merged":
-      return `PR #${reason.prNumber} · ${publishStateLabels[goal.publish.state]}`;
+      return `PR #${reason.prNumber}${prSeparator}${publishStateLabels[goal.publish.state]}`;
     case "pr-closed":
-      return `PR #${reason.prNumber} · クローズ済み`;
+      return `PR #${reason.prNumber}${prSeparator}クローズ済み`;
     case "publish-failed":
       return publishFailures[reason.code][0];
     case "completed":
-      return "作業完了";
+      return "完了";
     case "idle":
       return "作業なし";
   }
-}
-
-function goalTurnRole(goal: GoalSummary, owner = goal.turn.owner): StatusRole {
-  const { reason } = goal.turn;
-  if (reason.kind === "failed" || reason.kind === "publish-failed")
-    return "danger";
-  if (
-    reason.kind === "pr-open" &&
-    (goal.publish.checks === "failed" || prBlock(goal.publish))
-  )
-    return "danger";
-  if (
-    goal.nextAction?.kind === "waiting-for-pr" ||
-    (reason.kind === "pr-open" &&
-      (goal.publish.checks === "pending" || goal.publish.autoMergeEnabled))
-  )
-    return "neutral";
-  return {
-    human: "attention",
-    stopped: "neutral",
-    ai: "ai",
-    idle: "neutral",
-    done: "done",
-  }[owner] as StatusRole;
 }
 
 function goalTurn(
@@ -2631,38 +2615,24 @@ function goalTurn(
   owner = goal.turn.owner,
 ) {
   const { reason } = goal.turn;
-  const [glyph, label] = (
-    {
-      human: ["person", "あなたの番"],
-      stopped: ["stop", "止まっています"],
-      ai: ["robot", "AI の番"],
-      idle: ["idle", "待機中"],
-      done: ["check", "完了"],
-    } as const
-  )[owner];
+  const state = goalWorkState(goal);
   const explanation = turnReason(goal);
-  const resultGlyph =
-    reason.kind === "exported"
-      ? "export"
-      : reason.kind === "pr-open" ||
-          reason.kind === "publishing" ||
-          reason.kind === "merged" ||
-          reason.kind === "pr-closed" ||
-          reason.kind === "publish-failed"
-        ? publishStateIcons[goal.publish.state]
-        : null;
   const visible =
     showReason ||
     reason.kind === "failed" ||
     reason.kind === "waiting-for-goals" ||
     reason.kind === "dependency-cancelled" ||
-    resultGlyph !== null;
-  const role = goalTurnRole(goal, owner);
-  const mark = visual(
-    resultGlyph ?? glyph,
-    `${label}。 ${explanation}`,
-    `owner status-text ${role}`,
+    reason.kind === "exported" ||
+    reason.kind === "pr-open" ||
+    reason.kind === "publishing" ||
+    reason.kind === "merged" ||
+    reason.kind === "pr-closed" ||
+    reason.kind === "publish-failed";
+  const mark = workStateMark(
+    state,
+    `${workStateLabel(state)}。 ${explanation}`,
   );
+  mark.className += " owner";
   mark.dataset.owner = owner;
   mark.title = explanation;
   const prLink = linkPr ? goalPrLink(goal.publish) : null;
@@ -2713,7 +2683,7 @@ export function goalProgress(goal: GoalSummary) {
     ["waiting", "hourglass", waiting, "待機"],
     ["failed", "cross", failed, "失敗"],
     ["cancelled", "rejected", retired, "取り下げまたは置き換え"],
-    ["cancelled", "rejected", cancelled - retired, "キャンセル"],
+    ["cancelled", "rejected", cancelled - retired, "取り下げ済み"],
   ] as const;
   const bar = group("span", "goal-progress-bar");
   for (const [stage, glyph, count, name] of segments) {
@@ -2737,7 +2707,7 @@ export function goalProgress(goal: GoalSummary) {
       `${done}/${total}${retired ? ` 完了、${retired} 件取り下げまたは置き換え` : ""}`,
     ),
   );
-  const label = `Task ${done} / ${total} 完了、実行中 ${running}、待機 ${waiting}、失敗 ${failed}${retired ? `、取り下げまたは置き換え ${retired}` : ""}${cancelled > retired ? `、キャンセル ${cancelled - retired}` : ""}`;
+  const label = `Task ${done} / ${total} 完了、実行中 ${running}、待機 ${waiting}、失敗 ${failed}${retired ? `、取り下げまたは置き換え ${retired}` : ""}${cancelled > retired ? `、取り下げ済み ${cancelled - retired}` : ""}`;
   summary.setAttribute("role", "img");
   summary.setAttribute("aria-label", label);
   summary.title = label;
@@ -2763,6 +2733,7 @@ function goalRow(
   );
   const prLink = goalPrLink(goal.publish);
   const armed = goal.publish.autoMergeEnabled && !goal.publish.prActionOutcome;
+  const state = goalWorkState(goal);
   const turn =
     goal.turn.reason.kind === "pr-open" &&
     goal.nextAction?.kind !== "waiting-for-pr" &&
@@ -2770,9 +2741,9 @@ function goalRow(
       ? group(
           "div",
           "turn-line pr-list-row",
-          statusMark(
-            armed ? "自動マージ待ち" : "PR のマージ",
-            armed ? "neutral" : "attention",
+          workStateMark(
+            state,
+            `${workStateLabel(state)}。 ${armed ? "自動マージ待ち" : "PR のマージ"}`,
           ),
           prLink,
           prCheckMark(goal.publish),
@@ -2837,16 +2808,18 @@ function cancelledGoalRow(goal: GoalSummary, open: () => void) {
   );
 }
 
-function taskFlowState(
+function taskFlowNote(
   task: TaskSummary,
   run: ActivityRow | undefined,
   blocked: boolean,
   needsDecision: boolean,
-): { role: StatusRole; text: string } {
-  if (blocked) return { role: "danger", text: "ホスト検査で停止" };
+): string {
+  if (blocked) return "ホスト検査で停止";
   switch (task.stage) {
     case "done":
-      return { role: "done", text: "統合済み" };
+      return "完了";
+    case "cancelled":
+      return "完了 · 取り下げ済み";
     case "failed": {
       const stage = task.verification
         ? "検証"
@@ -2855,56 +2828,43 @@ function taskFlowState(
           : task.failureStage === "awaiting-integration"
             ? "統合"
             : "実行";
-      return {
-        role: "danger",
-        text: stage === "レビュー" ? "レビューで指摘" : `${stage}で失敗`,
-      };
+      return stage === "レビュー" ? "レビューで指摘" : `${stage}で失敗`;
     }
-    case "cancelled":
-      return {
-        role: "neutral",
-        text: task.retired?.kind === "withdrawn" ? "取り下げ" : "キャンセル",
-      };
     case "registered": {
       const dependencies = task.waitingFor ?? [];
       if (task.waitingForGoals?.length)
-        return {
-          role: "neutral",
-          text: `${task.waitingForGoals.join("、")} の完了待ち`,
-        };
-      if (!dependencies.length) return { role: "neutral", text: "順番待ち" };
-      return {
-        role: "neutral",
-        text: dependencies.every((ref) => ref !== null)
-          ? `${dependencies.join("、")} 待ち`
-          : "依存 Task 待ち",
-      };
+        return `${task.waitingForGoals.join("、")} の完了待ち`;
+      if (!dependencies.length) return "待ち · 順番";
+      return dependencies.every((ref) => ref !== null)
+        ? `${dependencies.join("、")} 待ち`
+        : "依存 Task 待ち";
     }
     case "running":
-      return {
-        role: "ai",
-        text: run?.resolvingDependencies
-          ? "依存を解決中"
-          : run?.preparingEnvironment
-            ? "環境を準備中"
-            : "Executor 実行中",
-      };
+      return run ? runningState(run) : "AI が実行中";
     case "review":
-      return {
-        role: "ai",
-        text: task.verification ? "検証中" : "レビュー中",
-      };
+      return task.verification ? "検証中" : "レビュー中";
     case "awaiting-host-check":
-      if (run) return { role: "ai", text: "ホスト検査中" };
-      return {
-        role: needsDecision ? "attention" : "neutral",
-        text: needsDecision ? "ホスト検査の判断待ち" : "ホスト検査待ち",
-      };
+      if (run) return "ホスト検査中";
+      return needsDecision ? "ホスト検査の判断待ち" : "ホスト検査待ち";
     case "awaiting-integration":
-      return needsDecision
-        ? { role: "attention", text: "統合の判断待ち" }
-        : { role: "neutral", text: "統合待ち" };
+      return needsDecision ? "統合の判断待ち" : "統合待ち";
   }
+}
+
+function taskFlowState(
+  task: TaskSummary,
+  run: ActivityRow | undefined,
+  blocked: boolean,
+  needsDecision: boolean,
+) {
+  return {
+    state: taskWorkState(task, {
+      blocked,
+      needsDecision,
+      running: Boolean(run),
+    }),
+    text: taskFlowNote(task, run, blocked, needsDecision),
+  };
 }
 
 function slowComparedDuration(slow: SlowExecution) {
@@ -2926,7 +2886,7 @@ function taskFlow(
     "ol",
     "task-flow",
     ...goal.tasks.map((task) => {
-      const { role, text } = taskFlowState(
+      const { state, text } = taskFlowState(
         task,
         runs.get(task.id),
         goal.hostCheckBlock?.taskId === task.id,
@@ -2979,7 +2939,7 @@ function taskFlow(
       row.append(
         textElement("span", task.ref ?? "", "ref"),
         modelTitle("span", task.title, "goal-row-title"),
-        chip(text, role),
+        workStateChip(state, text),
         elapsed,
       );
       return group("li", "", row);
@@ -3026,7 +2986,7 @@ function runningState(run: ActivityRow) {
   if (run.resolvingDependencies) return "依存を解決中";
   if (run.preparingEnvironment) return "環境を準備中";
   if (run.mode === "task-decomposition") return "Task に分けています";
-  return "実行中";
+  return run.actor === "Planner" ? "AI が計画中" : "AI が実行中";
 }
 
 function runningLine(run: ActivityRow, open: () => void, local?: string) {
@@ -3038,14 +2998,8 @@ function runningLine(run: ActivityRow, open: () => void, local?: string) {
     "running-line",
     textElement("span", "", "now-dot"),
     ...refNodes(run.taskRef ?? run.goalRef, local),
-    modelTitle("span", run.taskTitle ?? run.goalTitle ?? run.actor, "grow"),
-    textElement(
-      "span",
-      run.preparingEnvironment || run.resolvingDependencies
-        ? runningState(run)
-        : run.actor,
-      "meta",
-    ),
+    modelTitle("span", run.taskTitle ?? run.goalTitle ?? "", "grow"),
+    textElement("span", runningState(run), "meta"),
     elapsed,
   );
   if (!run.taskId && !run.goalId) return row;
@@ -3182,7 +3136,7 @@ function nowGoalState(
   if (kind === "empty-decomposition" || kind === "retry-decomposition")
     return [
       kind === "retry-decomposition"
-        ? "Task 分割を再試行"
+        ? "Task 分割をやり直す"
         : emptyDecompositionAction,
       "Task 分割",
     ];
@@ -3301,13 +3255,13 @@ function goalProgressHeader(goal: GoalDetail, human: PanelInboxItem[]) {
   );
   const decisions = Math.min(idle, awaiting.size);
   const segments = [
-    ["done", "統合", done],
+    ["done", "完了", done],
     ["danger", "失敗", failed],
     ["attention", "判断待ち", decisions],
-    ["ai", "AI 作業中", running],
+    ["ai", "AI が作業中", running],
     ["neutral", "待ち", idle - decisions],
     ["cancelled", "取り下げまたは置き換え", retired],
-    ["cancelled", "キャンセル", cancelled - retired],
+    ["cancelled", "取り下げ済み", cancelled - retired],
   ] as const;
   const track = group("div", "goal-detail-progress");
   track.setAttribute("role", "img");
@@ -3344,13 +3298,13 @@ function goalProgressHeader(goal: GoalDetail, human: PanelInboxItem[]) {
         "span",
         retired
           ? `${done}/${total} 完了、${retired} 件取り下げまたは置き換え`
-          : `${total} 件中 ${done} 件統合`,
+          : `${total} 件中 ${done} 件完了`,
       ),
       ...shortEta(goal.estimate),
       textElement(
         "span",
-        turnReason(goal).replaceAll(" · ", "、"),
-        `status-text ${goalTurnRole(goal)}`,
+        turnReason(goal, "、"),
+        `work-state ${goalWorkState(goal)}`,
       ),
     ),
   );
@@ -3389,9 +3343,9 @@ function goalAttentionCard(
 }
 
 const hostCheckBlockLabels = {
-  tampered: "ホストチェック後に改変を検出",
-  interrupted: "ホストチェックが中断",
-  "host-fault": "ホストチェックでホスト側のエラーが発生",
+  tampered: "ホスト検査後に改変を検出",
+  interrupted: "ホスト検査が中断",
+  "host-fault": "ホスト検査でホスト側のエラーが発生",
 } as const;
 
 function goalIssues(goal: GoalSummary | GoalDetail, problems: Problem[][]) {
@@ -3593,7 +3547,7 @@ function goalScope(goal: GoalDetail) {
       ],
       ["時間", `1 Task ${formatDuration(maxExecutionMs)}まで`],
       ["トークン", `1 Task ${formatTokens(maxTokens)} まで`],
-      ["再試行", `${maxRetries} 回まで`],
+      ["やり直す", `${maxRetries} 回まで`],
     ]),
   ]);
 }
@@ -3601,7 +3555,7 @@ function goalScope(goal: GoalDetail) {
 const goalDependencyStatuses = {
   done: "完了",
   active: "進行中",
-  cancelled: "取り消し",
+  cancelled: "取り消し済み",
 };
 
 function goalDependencies(
@@ -3874,7 +3828,7 @@ export function goalExport(
     feedback.textContent = "";
     feedback.hidden = true;
     start.hidden = true;
-    const cancel = action("戻す", `back-export:${key}`, () => reset());
+    const cancel = action("戻る", `back-export:${key}`, () => reset());
     const submit = action(
       "書き出しを確定",
       `confirm-export:${key}`,
@@ -4037,8 +3991,8 @@ function rejectedPaths(
 const executorFailureLabels: Record<ExecutorFailure["reason"], string> = {
   "no-changes": "変更なしで停止",
   "path-violation": "パス違反",
-  "executor-failed": "Executor の実行エラー",
-  "executor-timeout": "Executor の時間切れ",
+  "executor-failed": "AI の実行エラー",
+  "executor-timeout": "AI の実行が時間切れ",
   "collection-failed": "変更の収集に失敗",
 };
 
@@ -4079,7 +4033,7 @@ function failureCard(
   const { executorFailure } = task;
   const paths = executorFailure?.rejectedPaths ?? task.failure.rejectedPaths;
   const retry = command
-    ? commandControls(command, "再試行コマンドをコピー", "copy-retry", true)
+    ? commandControls(command, "やり直しコマンドをコピー", "copy-retry", true)
     : undefined;
   return [
     group(
@@ -4179,7 +4133,7 @@ function failureCard(
             group(
               "details",
               "",
-              textElement("summary", "Executor の報告", "meta"),
+              textElement("summary", "AI の実行報告", "meta"),
               textElement("pre", executorFailure.report, "model-content"),
             ),
           ]
@@ -4340,6 +4294,12 @@ function taskDetail(
   renderFindings: ModelNoteRenderer,
   openTask: (id: string) => void,
 ) {
+  const needsDecision = Boolean(pending && !aiPending(pending));
+  const taskState = taskWorkState(task, {
+    blocked: Boolean(task.hostCheckJob),
+    needsDecision,
+    running: Boolean(task.runningHostCheck),
+  });
   const current = task.failure?.stage ?? task.stage;
   const showHostCheck =
     current === "awaiting-host-check" ||
@@ -4434,19 +4394,20 @@ function taskDetail(
         "rowline",
         ...refNodes(task.ref),
         modelTitle("h2", task.title, "title large grow"),
-        task.runningHostCheck
-          ? chip("ホスト検査中", "ai")
-          : task.retired
-            ? chip(
-                task.retired.kind === "withdrawn" ? "取り下げ" : "置き換え",
-                "neutral",
-              )
-            : task.attention
-              ? chip("判断待ち", "attention")
-              : displayState(
-                  task.stage,
-                  Boolean(pending && !aiPending(pending)),
-                ),
+        workStateChip(
+          taskState,
+          task.runningHostCheck
+            ? "ホスト検査中"
+            : hostCheckClear
+              ? "ホスト検査で停止"
+              : taskState === "done"
+                ? "完了"
+                : task.attention
+                  ? "判断待ち"
+                  : task.stage === "running"
+                    ? "AI が実行中"
+                    : labels[task.stage],
+        ),
       ),
       ...(pr ? [prLine] : []),
       ...(task.retired
@@ -4548,7 +4509,7 @@ function taskDetail(
             ]
           : []),
       ...(task.category
-        ? [modelBox("Planner の申告カテゴリー", [task.category])]
+        ? [modelBox("計画で申告されたカテゴリー", [task.category])]
         : []),
       ...(task.description ? [modelBox("説明", [task.description])] : []),
       modelBox("受け入れ条件", task.acceptance),
@@ -4606,14 +4567,14 @@ function taskDetail(
         : []),
       ...(task.retryHistory.length
         ? [
-            sectionTitle("再試行の履歴"),
+            sectionTitle("やり直しの履歴"),
             ...task.retryHistory.map(({ attempt, at, note }) =>
               group(
                 "div",
                 "stack",
                 textElement(
                   "p",
-                  `再試行 ${attempt}（${formatTimestamp(at)}）`,
+                  `やり直し ${attempt}（${formatTimestamp(at)}）`,
                   "meta",
                 ),
                 note === null
@@ -4801,7 +4762,7 @@ function hostCheckBlock(
       interrupted:
         "doctor で検査の MSB_HOME を確認し、残っている VM を片付けてから解除してください。",
       "host-fault":
-        "エラーの原因を解消してから解除してください。ホストチェックには再承認が必要です。",
+        "エラーの原因を解消してから解除してください。ホスト検査には再承認が必要です。",
     } as const
   )[status];
   return group(
@@ -4817,7 +4778,7 @@ function hostCheckBlock(
     ),
     textElement("p", instructions),
     confirmedAction(
-      "ホストチェックのブロックを解除",
+      "ホスト検査のブロックを解除",
       "clear-host-check",
       async () => ({
         lines: [instructions],
@@ -5308,7 +5269,7 @@ function confirmedAction(
             title.autocomplete = "off";
             title.maxLength = commitSubjectLimit * 2;
           }
-          const cancel = action("キャンセル", `${key}:cancel`, () => {
+          const cancel = action("戻る", `${key}:cancel`, () => {
             if (cancelPending()) start.focus();
           });
           const submit = action(
@@ -5425,13 +5386,13 @@ function confirmedAction(
     }
     if (key.includes("publish-discard:") && code === "host-check-blocked")
       status.textContent =
-        "ホストチェックが実行中です。完了後にもう一度お試しください。";
+        "ホスト検査が実行中です。完了後にもう一度お試しください。";
     if (code === "goal-pr-open") status.textContent = goalPrOpenGuidance;
     if (code === "goal-pr-state-unavailable")
       status.textContent = goalPrStateUnavailable;
     if (code === "goal-base-tasks-pending")
       status.textContent =
-        "未完了の Task があります。先に Task を取り消してください。";
+        "未完了の Task があります。先に Task を取り下げてください。";
     refresh(status.textContent, lost);
   }
 }
@@ -5845,7 +5806,7 @@ function prControls(
     merge: ["マージの確認", "マージを確定"],
     auto: ["自動マージの確認", "自動マージを確定"],
     close: ["PR を閉じる確認", "閉じるを確定"],
-    closeDiscard: ["PR を閉じて Goal を取り消す確認", "取り消しを確定"],
+    closeDiscard: ["PR を閉じて Goal を取り消す確認", "取り消す"],
     off: ["自動マージ解除の確認", "解除を確定"],
   } as const;
 
@@ -5876,7 +5837,7 @@ function prControls(
     };
     const [label, submitText] = procedures[kind];
     const key = `pr-${kind}:${id}`;
-    const back = action("戻す", `${key}:cancel`, () => {
+    const back = action("戻る", `${key}:cancel`, () => {
       reset();
       trigger.focus();
       refresh();
@@ -6290,7 +6251,7 @@ function goalClosedDiscardAction(
         throw new Error("goal-busy");
       return {
         lines: [`${current.ref} を取り消します。取り消すと戻せません。`],
-        submitLabel: "取り消しを確定",
+        submitLabel: "取り消す",
         danger: true,
         apply: () =>
           channel.request("goal.discard", {
@@ -6345,7 +6306,7 @@ function goalDiscardWithoutPrAction(
           `${ref} を取り消します。取り消すと戻せません。`,
           ...goalDiscardWithoutPrLines(current),
         ],
-        submitLabel: "取り消しを確定",
+        submitLabel: "取り消す",
         danger: true,
         apply: () =>
           channel.request("goal.discard", {
@@ -7104,7 +7065,7 @@ const withdrawalOutcomes: Record<
   complete: "取り下げると Goal は完了します",
   "others-remain": "ほかの Task が残っています",
   "no-success":
-    "取り下げても Goal は完了しません。成功した Task がありません。Goal を計画し直すか破棄してください。",
+    "取り下げても Goal は完了しません。成功した Task がありません。Goal を計画し直すか取り消してください。",
 };
 
 function normalizeTaskText(value: string) {
@@ -7324,7 +7285,7 @@ function taskChangeActions(
                 if (!dependents.length) {
                   const submit = confirm(
                     preview.confirm,
-                    "取り下げを確定",
+                    "取り下げる",
                     (phrase) =>
                       channel.request("task.withdraw", {
                         id,
@@ -7772,7 +7733,7 @@ export function problemActions(
     danger: boolean,
     send: (note?: string) => Promise<unknown>,
     receipt: "retried" | "cancelled",
-    noteLabel = "指示を添えて再試行",
+    noteLabel = "やり直す（指示を添えて）",
     withFindings?: ReviewFindings | false,
   ) {
     status.textContent = "";
@@ -7813,7 +7774,7 @@ export function problemActions(
         )
       : undefined;
     const counter = textElement("span", `0 / ${retryNoteLimit}`, "meta");
-    const cancel = action("戻す", `back:${key}`, () => {
+    const cancel = action("戻る", `back:${key}`, () => {
       // An emptied textarea clears the saved draft so the findings prefill returns.
       if (
         note &&
@@ -7870,13 +7831,13 @@ export function problemActions(
                     : code === "task-retry-changed"
                       ? "Task が変わりました。もう一度確認してください。"
                       : code === "task-retry-override-limit"
-                        ? "上限を超えた再試行を使い切りました。"
+                        ? "上限を超えてやり直せる回数を使い切りました。"
                         : code === "host-check-blocked"
-                          ? "先に Workplace の Task 詳細でホストチェックのブロックを解除してください。"
+                          ? "先に Workplace の Task 詳細でホスト検査のブロックを解除してください。"
                           : "操作を確定できませんでした。";
             if (receipt === "cancelled" && code === "host-check-blocked")
               status.textContent =
-                "ホストチェックが実行中です。完了後にもう一度お試しください。";
+                "ホスト検査が実行中です。完了後にもう一度お試しください。";
             if (code === "goal-pr-open")
               status.textContent = goalPrOpenGuidance;
             if (code === "goal-pr-state-unavailable")
@@ -8035,7 +7996,7 @@ export function problemActions(
                 `${goal.ref}「${goal.title || goalTitle || goal.ref}」を取り消します。`,
                 ...(binding.withoutPr ? goalDiscardWithoutPrLines(goal) : []),
               ],
-              "取り消しを確定",
+              "取り消す",
               discard,
               true,
               () =>
@@ -8064,7 +8025,7 @@ export function problemActions(
       ? problem.retryBeyondLimit
       : undefined;
   if (taskId && typeof expectedRetries === "number" && (canRetry || offer)) {
-    const overrideLabel = "上限を超えて再試行";
+    const overrideLabel = "やり直す（上限を超えて）";
     const retryButton = (
       label: string,
       focusKey: string,
@@ -8078,9 +8039,9 @@ export function problemActions(
           if (buttons.hidden) return;
           confirm(
             offer
-              ? `「${problem.title}」は再試行の上限（${offer.limit} 回）に達しています。使った回数は ${offer.retries} 回です。上限を超えて 1 回だけやり直します（残り ${offer.overrideLimit - offer.overrides} 回）。人が上限を超えたことを監査に残します。指示を書くと次の試行に渡します。`
+              ? `「${problem.title}」はやり直しの上限（${offer.limit} 回）に達しています。使った回数は ${offer.retries} 回です。上限を超えて 1 回だけやり直します（残り ${offer.overrideLimit - offer.overrides} 回）。人が上限を超えたことを監査に残します。指示を書くと次の試行に渡します。`
               : `「${problem.title}」をやり直します（予算はリセット）。指示を書くと次の試行に渡します。`,
-            offer ? overrideLabel : "やり直しを確定",
+            offer ? overrideLabel : "やり直す",
             retry,
             false,
             (note) =>
@@ -8114,7 +8075,7 @@ export function problemActions(
         "review-choices",
         choice(
           retryButton(
-            offer ? overrideLabel : "指摘を添えて再試行",
+            offer ? overrideLabel : "やり直す（指摘を添えて）",
             `retry:${key}`,
             "btn primary",
             review.findings,
@@ -8123,7 +8084,7 @@ export function problemActions(
             (review.findings &&
             "text" in review.findings &&
             !review.findings.masked
-              ? "指摘を下書きに入れます。直してから送ると、次の Executor、Reviewer、統合の承認に 1 回だけ届きます。"
+              ? "指摘を下書きに入れます。直してから送ると、次の実行、レビュー、統合の承認に 1 回だけ届きます。"
               : "自分で指示を書くと、次の試行に 1 回だけ届きます。"),
         ),
         ...(offer
@@ -8131,7 +8092,7 @@ export function problemActions(
           : [
               choice(
                 retryButton(
-                  "そのまま再試行",
+                  "やり直す（そのまま）",
                   `retry-plain:${key}`,
                   "btn secondary",
                   false,
@@ -8181,7 +8142,7 @@ function problemReceipt(
 ) {
   const text =
     receipt === "retried"
-      ? [chip("受け付けました", "ai"), textElement("span", "順番待ち")]
+      ? [chip("受け付けました", "ai"), textElement("span", "待ち · 順番")]
       : [textElement("span", `${problem.goalRef} を取り消しました。`)];
   return group(
     "div",
@@ -8261,7 +8222,7 @@ function problemCard(
               ...actorFailureOutput(row.actorFailure),
             ]
           : []),
-        document.createTextNode(row.detail),
+        document.createTextNode(guidanceWording(row.detail)),
         ...("cleanupFailedSandboxIds" in row
           ? row.cleanupFailedSandboxIds.map(verificationCleanupFailure)
           : []),
@@ -8473,11 +8434,11 @@ export function createHostPanel(
           lifecycleNotice.append(
             textElement(
               "p",
-              "次回の再試行では新しい会話を開始し、引き継ぎメモリを読み込みます。",
+              "次にやり直すときは新しい会話を開始し、引き継ぎメモリを読み込みます。",
             ),
           );
         const button = action(
-          exited ? "Concierge を再開" : "Concierge を再試行",
+          exited ? "Concierge を再開" : "Concierge をやり直す",
           "concierge-restart",
           () => {
             button.disabled = true;
@@ -8488,12 +8449,12 @@ export function createHostPanel(
                   error.message === "concierge-retry-later"
                     ? exited
                       ? "再開できる時刻までお待ちください。"
-                      : "再試行できる時刻までお待ちください。"
+                      : "やり直せる時刻までお待ちください。"
                     : error.message === "concierge-drain-pending"
                       ? "実行中のタスクが終了するまでお待ちください。"
                       : exited
                         ? "Concierge を再開できませんでした。"
-                        : "Concierge の再試行を開始できませんでした。";
+                        : "Concierge をやり直せませんでした。";
                 button.disabled = false;
                 void refresh(true);
               },
@@ -8504,7 +8465,7 @@ export function createHostPanel(
         const result = textElement(
           "p",
           waiting && retryAt
-            ? `${formatTimestamp(retryAt)} から再試行できます。`
+            ? `${formatTimestamp(retryAt)} からやり直せます。`
             : "",
         );
         result.setAttribute("role", "status");
@@ -8626,7 +8587,7 @@ export function createHostPanel(
       const status = textElement(
         "span",
         decomposition.blockedReason
-          ? "Planner を待ち行列に追加できませんでした。"
+          ? "計画を待ち行列に追加できませんでした。"
           : decomposition.instructionFailure
             ? [
                 failureReason(decomposition.instructionFailure.code),
@@ -8637,13 +8598,13 @@ export function createHostPanel(
             : decomposition.failureCode
               ? failureReason(decomposition.failureCode)
               : decomposition.status === "timed-out"
-                ? "Planner の実行が時間切れになりました。"
-                : "Planner の実行を完了できませんでした。",
+                ? "AI の計画が時間切れになりました。"
+                : "AI が計画を完了できませんでした。",
         "muted",
       );
       status.setAttribute("role", "status");
       const retry = action(
-        "Task 分割を再試行",
+        "Task 分割をやり直す",
         `retry-decomposition:${goal.id}`,
         () => {
           if (!channel || retry.disabled) return;
@@ -8652,7 +8613,7 @@ export function createHostPanel(
             .request("goal.retryDecomposition", { id: goal.id })
             .then(() => refresh(false))
             .catch(() => {
-              status.textContent = "再試行を受け付けられませんでした。";
+              status.textContent = "やり直しを受け付けられませんでした。";
               retry.disabled = false;
             });
         },
@@ -8795,7 +8756,7 @@ export function createHostPanel(
         guidance = "Task に分けています";
         break;
       case "retry-decomposition":
-        guidance = "Task 分割を再試行してください。";
+        guidance = "Task 分割をやり直してください。";
         controls.push(...decompositionControls(goal));
         break;
       case "not-planned":
@@ -8897,7 +8858,7 @@ export function createHostPanel(
           ].includes(entry.turn.reason.kind)
             ? [turnReason(entry)]
             : []),
-        ].join("、") || turnReason(entry).replaceAll(" · ", "、");
+        ].join("、") || turnReason(entry, "、");
       const option = textElement(
         "option",
         `${entry.ref} ${entry.title}（${state}）`,
@@ -8974,7 +8935,7 @@ export function createHostPanel(
       group(
         "div",
         "stack",
-        textElement("p", workerNoChangesReason, "body-text"),
+        textElement("p", guidanceWording(workerNoChangesReason), "body-text"),
         ...(note !== undefined
           ? [
               renderReviewFindings(
@@ -9000,7 +8961,7 @@ export function createHostPanel(
       const card = goalAttentionCard(
         hostCheckBlockLabels[block.status],
         { ref: block.taskRef, title: subject?.title ?? goal.title },
-        "ホストチェックのブロックを解除するまで、作業は停止しています。",
+        "ホスト検査のブロックを解除するまで、作業は停止しています。",
         open(block.taskId, "ホスト検査の詳細を開く", "attention-block"),
       );
       watchFailure(card, block.taskId);
@@ -9090,7 +9051,7 @@ export function createHostPanel(
         cards.push(card);
         continue;
       }
-      const { text } = taskFlowState(task, undefined, false, false);
+      const text = taskFlowNote(task, undefined, false, false);
       cards.push(
         goalAttentionCard(
           failed ? failureReason(failed.code) : "Task に失敗",
@@ -9286,7 +9247,7 @@ export function createHostPanel(
       : textElement(
           "span",
           queued || (decomposition && !decomposition.executionId)
-            ? "順番待ち"
+            ? "待ち · 順番"
             : goal?.progress.total
               ? "Task を分けました"
               : "",
@@ -9323,11 +9284,11 @@ export function createHostPanel(
             ]
           : []),
         step(
-          "Planner が Task を分ける",
+          "AI が Task を分ける",
           decomposition?.retryable
             ? textElement(
                 "span",
-                "Task 分割を完了できませんでした。Goal の概要から再試行できます。",
+                "Task 分割を完了できませんでした。Goal の概要からやり直せます。",
                 "muted",
               )
             : plannerStatus,
@@ -9383,8 +9344,8 @@ export function createHostPanel(
   function renderNow(pending: PanelInboxItem[]) {
     const preparing = environment?.build?.state === "running";
     const working = activity.running.length;
-    const workLabel = `AI 作業中 ${working} 件`;
-    const queueLabel = `順番待ち ${activity.queuedCount} 件`;
+    const workLabel = `AI が作業中 ${working} 件`;
+    const queueLabel = `待ち · 順番 ${activity.queuedCount} 件`;
     const turnLabel = `あなたの番 ${activity.yourTurn} 件`;
     const status = preparing
       ? "。環境を準備中"
@@ -9440,7 +9401,7 @@ export function createHostPanel(
         nowPopover.replaceChildren(
           nowSection(
             "robot",
-            "AI 作業中",
+            "AI が作業中",
             "ai",
             working,
             activity.running.map((row) =>
@@ -9449,7 +9410,7 @@ export function createHostPanel(
           ),
           nowSection(
             "hourglass",
-            "順番待ち",
+            "待ち · 順番",
             "neutral",
             activity.queuedCount,
             activity.queued.map((row) => {
@@ -9459,7 +9420,7 @@ export function createHostPanel(
                 ? `${goals.join("、")} の完了を待っています`
                 : dependencies?.length
                   ? `${dependencies.join("、")} の統合を待っています`
-                  : "順番待ち";
+                  : "待ち · 順番";
               return activityCard(row, state, row.queuedAt);
             }),
           ),
@@ -9512,7 +9473,7 @@ export function createHostPanel(
         `now-run:${row.id}`,
         row.taskRef ?? row.goalRef,
         state,
-        row.actor,
+        state.startsWith("AI が") ? "" : "AI",
         since,
         () => {
           if (row.goalId || row.taskId) selectRun(row);
@@ -10214,9 +10175,14 @@ export function createHostPanel(
           `判断待ち。あなたが答える ${human.length} 件、AI が答える予定 ${ai.length} 件`,
         );
         badge("problems", problems.length);
-        badge(
-          "goals",
-          goals.filter(({ status }) => status === "active").length,
+        const yourGoals = goals.filter((goal) => {
+          const state = goalWorkState(goal);
+          return state === "failed" || state === "yours";
+        }).length;
+        badge("goals", yourGoals);
+        element("tab-goals").setAttribute(
+          "aria-label",
+          yourGoals ? `Goal。あなたの番 ${yourGoals} 件` : "Goal",
         );
         const reads = [
           itemResult,

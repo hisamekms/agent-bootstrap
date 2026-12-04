@@ -764,7 +764,7 @@ test("Goal registration cards disable approval for a cancelled dependency", asyn
     () => undefined,
   );
   await settle();
-  assert.match(inbox.visibleText, /準備する（取り消し）/);
+  assert.match(inbox.visibleText, /準備する（取り消し済み）/);
   assert.match(
     inbox.visibleText,
     /依存先の Goal が取り消されています。この提案は承認できません。/,
@@ -1038,7 +1038,7 @@ test("the closed card confirms on one line; opening detail approves the viewed d
   await settle();
   assert.equal(
     inbox.querySelector(".confirm")?.textContent,
-    "「Title」を承認します。戻す承認を確定",
+    "「Title」を承認します。戻る承認を確定",
   );
   assert.doesNotMatch(inbox.visibleText, /AI の記述/);
   click("cancel-answer");
@@ -1126,7 +1126,7 @@ test("batch confirmation warns about masked proposals and excludes withheld ones
   await settle();
   assert.equal(
     batch.querySelector(".confirm")?.textContent,
-    "2 件を承認します。 伏せ字を含む提案があります。戻す承認を確定",
+    "2 件を承認します。 伏せ字を含む提案があります。戻る承認を確定",
   );
   click("submit-answer");
   await settle();
@@ -1234,7 +1234,7 @@ test("Problems drafts do not submit input and retry uses the displayed retry cou
   );
   click("confirm:task-id", root);
   await settle();
-  assert.match(root.textContent, /受け付けました順番待ちG10/);
+  assert.match(root.textContent, /受け付けました待ち · 順番G10/);
   assert.deepEqual(receipts, ["retried"]);
   assert.deepEqual(calls, [
     [
@@ -1267,7 +1267,7 @@ test("Problems shows the override link only when offered and confirms one retry 
       () => {},
       () => {},
     ) as unknown as TestElement;
-  const label = "上限を超えて再試行";
+  const label = "やり直す（上限を超えて）";
   assert.doesNotMatch(render(failure).textContent, new RegExp(label));
   assert.doesNotMatch(
     render({ ...failure, canRetry: false, expectedRetries: 6 }).textContent,
@@ -1287,7 +1287,7 @@ test("Problems shows the override link only when offered and confirms one retry 
   assert.deepEqual(calls, []);
   assert.match(
     root.querySelector(".confirm")!.textContent,
-    /「README の例を直す」は再試行の上限（3 回）に達しています。使った回数は 4 回です。上限を超えて 1 回だけやり直します（残り 2 回）。人が上限を超えたことを監査に残します。指示を書くと次の試行に渡します。/,
+    /「README の例を直す」はやり直しの上限（3 回）に達しています。使った回数は 4 回です。上限を超えて 1 回だけやり直します（残り 2 回）。人が上限を超えたことを監査に残します。指示を書くと次の試行に渡します。/,
   );
   const note = root.querySelector("textarea")!;
   note.value = "既存のテストを使う。";
@@ -1329,7 +1329,7 @@ test("Problems retry directs the operator to clear a blocked host check", async 
   await settle();
   assert.match(
     root.textContent,
-    /先に Workplace の Task 詳細でホストチェックのブロックを解除してください。/,
+    /先に Workplace の Task 詳細でホスト検査のブロックを解除してください。/,
   );
 });
 
@@ -1376,7 +1376,7 @@ test("retry confirmation counts code points and keeps the note editable after ho
     field.dispatchEvent(new Event("input"));
   };
   update(" \t");
-  assert.equal(submit.textContent, "やり直しを確定");
+  assert.equal(submit.textContent, "やり直す");
   update("🛠".repeat(1000));
   field.selectionStart = field.selectionEnd = field.value.length;
   const enter = Object.assign(new Event("beforeinput", { cancelable: true }), {
@@ -1393,7 +1393,7 @@ test("retry confirmation counts code points and keeps the note editable after ho
   const note = " 🛠\n前のテストを使う。 ";
   update(note);
   assert.match(field.parentElement!.parentElement!.textContent, /13 \/ 2000/);
-  assert.equal(submit.textContent, "指示を添えて再試行");
+  assert.equal(submit.textContent, "やり直す（指示を添えて）");
   click("confirm:task-id", root);
   await settle();
   assert.equal(field.value, note);
@@ -1410,7 +1410,7 @@ test("retry confirmation counts code points and keeps the note editable after ho
   assert.equal(restored.value, note);
   assert.equal(
     findAction("confirm:task-id", root)!.textContent,
-    "指示を添えて再試行",
+    "やり直す（指示を添えて）",
   );
   // Clearing the note and failing again drops the saved draft.
   restored.value = "　";
@@ -1821,6 +1821,76 @@ function hostDocument(t: TestContext) {
   ]);
 }
 
+test("Goal badge counts failed Goals and Goals with operator actions, and clears at zero", async (t) => {
+  const { elements } = hostDocument(t);
+  const human = fixtureGoal("human", "G1");
+  const failed: GoalDetail = {
+    ...fixtureGoal("failed", "G2"),
+    turn: {
+      owner: "stopped",
+      reason: { kind: "failed", taskRef: "G2-1", code: "host-error" },
+    },
+    nextAction: {
+      kind: "failed",
+      taskRef: "G2-1",
+      code: "host-error",
+      task: null,
+    },
+  };
+  const working: GoalDetail = {
+    ...fixtureGoal("working", "G3"),
+    turn: { owner: "ai", reason: { kind: "planning" } },
+  };
+  const waiting: GoalDetail = {
+    ...fixtureGoal("waiting", "G4"),
+    turn: {
+      owner: "idle",
+      reason: { kind: "waiting-for-goals", goalRefs: ["G3"] },
+    },
+  };
+  const cancelled: GoalDetail = {
+    ...fixtureGoal("cancelled", "G5"),
+    status: "cancelled",
+    turn: { owner: "stopped", reason: { kind: "cancelled" } },
+  };
+  let goals = [human, failed, working, waiting, cancelled];
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(method: M) {
+      const result = {
+        "goal.list": goals,
+        "inbox.list": [],
+        "problem.list": [],
+        "activity.get": {
+          running: [],
+          queued: [],
+          queuedCount: 0,
+          yourTurn: 0,
+        },
+      } as Partial<Record<keyof Methods, unknown>>;
+      return (result[method] ?? []) as Methods[M]["result"];
+    },
+  } as unknown as WorkplaceChannel);
+
+  host.connect();
+  await settle();
+  const badge = elements.get("badge-goals")!;
+  const tab = elements.get("tab-goals")!;
+  assert.equal(badge.textContent, "○2");
+  assert.equal(tab.getAttribute("aria-label"), "Goal。あなたの番 2 件");
+  const mark = elements
+    .get("goal-content")!
+    .querySelectorAll(".work-state")
+    .find(({ className }) => className.split(" ").includes("failed"));
+  assert.match(mark?.getAttribute("aria-label") ?? "", /^失敗。/);
+  assert.ok(mark?.querySelector("svg"));
+
+  goals = [working, waiting, cancelled];
+  await host.refresh();
+  assert.equal(badge.textContent, "");
+  assert.equal(tab.getAttribute("aria-label"), "Goal");
+});
+
 test("the popover links to decisions and groups goal-less problems while the inbox tracks approved Goal planning", async (t) => {
   const { inbox, click, elements, findAction } = hostDocument(t);
   const pill = elements.get("now-toggle")!;
@@ -1926,7 +1996,7 @@ test("the popover links to decisions and groups goal-less problems while the inb
   host.connect();
   await settle();
   assert.ok(
-    byName(pill, "いま。 AI 作業中 1 件、順番待ち 0 件、あなたの番 2 件"),
+    byName(pill, "いま。 AI が作業中 1 件、待ち · 順番 0 件、あなたの番 2 件"),
   );
   assert.equal(elements.get("badge-decisions")!.textContent, "●1");
   assert.equal(elements.get("badge-problems")!.textContent, "✕1");
@@ -1935,14 +2005,14 @@ test("the popover links to decisions and groups goal-less problems while the inb
     popover
       .querySelectorAll(".section-title")
       .map(({ textContent }) => textContent),
-    ["AI 作業中1", "順番待ち0", "あなたの番2"],
+    ["AI が作業中1", "待ち · 順番0", "あなたの番2"],
   );
-  assert.match(popover.visibleText, /順番待ち0いまはありません/);
-  assert.ok(byName(popover, /^G2-1 実行中 Executor /));
+  assert.match(popover.visibleText, /待ち · 順番0いまはありません/);
+  assert.ok(byName(popover, /^G2-1 AI が実行中 /));
   const problemCard = byName(popover, /^G10-1 予算超過 問題 /)!;
   assert.equal(problemCard.tag, "button");
   assert.equal(popover.querySelectorAll(".now-card").length, 3);
-  assert.doesNotMatch(popover.textContent, /[·・]/);
+  assert.doesNotMatch(popover.textContent, /・/);
   problemCard.focus();
   assert.equal(host.closeNow(), true);
   assert.equal(document.activeElement, pill);
@@ -1988,7 +2058,7 @@ test("the popover links to decisions and groups goal-less problems while the inb
   assert.equal(inbox.querySelector(".decision-key-fact"), undefined);
   assert.ok(findAction("goal:goal-id", inbox));
   assert.equal(findAction("plan:G12", inbox), undefined);
-  assert.match(inbox.textContent, /Planner が Task を分ける順番待ち/);
+  assert.match(inbox.textContent, /AI が Task を分ける待ち · 順番/);
   assert.equal(focuses, 0);
   assert.equal(
     calls.some(([method]) => method === "concierge.draft"),
@@ -2358,7 +2428,7 @@ test("decision counts agree across the tab, pill, popover, and Goal list", async
     /あなたが答える 1 件、AI が答える予定 2 件/,
   );
   assert.ok(
-    byName(pill, "いま。 AI 作業中 0 件、順番待ち 0 件、あなたの番 1 件"),
+    byName(pill, "いま。 AI が作業中 0 件、待ち · 順番 0 件、あなたの番 1 件"),
   );
   assert.match(
     inbox.visibleText,
@@ -2412,7 +2482,7 @@ test("decision counts agree across the tab, pill, popover, and Goal list", async
   assert.equal(inbox.querySelector("details.fold")!.open, true);
   assert.equal(elements.get("badge-decisions")!.textContent, "");
   assert.ok(
-    byName(pill, "いま。 AI 作業中 0 件、順番待ち 0 件、あなたの番 0 件"),
+    byName(pill, "いま。 AI が作業中 0 件、待ち · 順番 0 件、あなたの番 0 件"),
   );
   pill.dispatchEvent(new Event("click"));
   await settle();
@@ -2421,8 +2491,8 @@ test("decision counts agree across the tab, pill, popover, and Goal list", async
       .querySelectorAll(".now-section")
       .map(({ visibleText }) => visibleText),
     [
-      "AI 作業中0いまはありません",
-      "順番待ち0いまはありません",
+      "AI が作業中0いまはありません",
+      "待ち · 順番0いまはありません",
       "あなたの番0いまはありません",
     ],
   );
@@ -2575,7 +2645,7 @@ test("a displayed Goal registration card refreshes when its dependency is cancel
   dependency.status = "cancelled";
   await host.refresh();
   await settle();
-  assert.match(inbox.visibleText, /準備する（取り消し）/);
+  assert.match(inbox.visibleText, /準備する（取り消し済み）/);
   assert.equal(findAction(button)?.disabled, true);
 });
 
@@ -3115,10 +3185,10 @@ test("Goal row actions reuse the existing confirmation payloads and navigation",
   assert.deepEqual(calls("goal.discard"), []);
   assert.equal(
     findAction(`${discard}:confirm`, goals)?.textContent,
-    "取り消しを確定",
+    "取り消す",
   );
-  assert.ok(byName(goals, "G13 の 取り消しを確定"));
-  assert.ok(byName(goals, "G13 の キャンセル"));
+  assert.ok(byName(goals, "G13 の 取り消す"));
+  assert.ok(byName(goals, "G13 の 戻る"));
   click(`${discard}:cancel`, goals);
   await settle();
   assert.deepEqual(calls("goal.discard"), []);
@@ -3129,7 +3199,7 @@ test("Goal row actions reuse the existing confirmation payloads and navigation",
     ],
     [
       "host-check-blocked",
-      /ホストチェックが実行中です。完了後にもう一度お試しください/,
+      /ホスト検査が実行中です。完了後にもう一度お試しください/,
     ],
   ] as const) {
     discardError = code;
@@ -3176,18 +3246,18 @@ test("Goal row actions reuse the existing confirmation payloads and navigation",
   click(`retry:${task.id}`, goals);
   assert.match(goals.visibleText, /をやり直します（予算はリセット）/);
   assert.match(goals.visibleText, /次の試行への指示（任意）/);
-  assert.ok(byName(goals, "G4 の やり直しを確定"));
-  assert.ok(byName(goals, "G4 の 戻す"));
+  assert.ok(byName(goals, "G4 の やり直す"));
+  assert.ok(byName(goals, "G4 の 戻る"));
   const field = goals.querySelector("textarea")!;
   for (const edit of ["続き", "続きをお願いします。"]) {
     field.value = edit;
     field.dispatchEvent(new Event("input"));
-    assert.ok(byName(goals, "G4 の 指示を添えて再試行"));
-    assert.ok(byName(goals, "G4 の 戻す"));
+    assert.ok(byName(goals, "G4 の やり直す（指示を添えて）"));
+    assert.ok(byName(goals, "G4 の 戻る"));
   }
   field.value = "";
   field.dispatchEvent(new Event("input"));
-  assert.ok(byName(goals, "G4 の やり直しを確定"));
+  assert.ok(byName(goals, "G4 の やり直す"));
   assert.deepEqual(calls("task.retry"), []);
   click(`confirm:${task.id}`, goals);
   await settle();
@@ -3255,13 +3325,10 @@ test("Workplace preview fixtures render refs, turns, and Goal detail disclosures
       .querySelectorAll("svg")
       .map((svg) => svg.querySelector("path")?.attributes.get("d")),
   );
-  assert.match(
-    popover.visibleText,
-    /G1-6G1-5 の統合を待っています\d+ 分Executor/,
-  );
+  assert.match(popover.visibleText, /G1-6G1-5 の統合を待っています\d+ 分AI/);
   assert.doesNotMatch(
     popover.textContent,
-    /[·・]|自動マージ待ち|環境を作る|Workplace を終える/,
+    /・|自動マージ待ち|環境を作る|Workplace を終える/,
   );
   click("now-run:activity-task-G1-6", popover);
   assert.equal(popover.hidden, true);
@@ -3278,7 +3345,7 @@ test("Workplace preview fixtures render refs, turns, and Goal detail disclosures
   elements.get("tab-goals")!.dispatchEvent(new Event("click"));
   await settle();
   const goals = elements.get("goal-content")!;
-  assert.ok(byName(goals, "PR のマージ"));
+  assert.ok(byName(goals, "あなたの番。 PR のマージ"));
   assert.match(goals.visibleText, /PR #12マージできます/);
   const prLink = goals.find(
     (node) => node.tag === "a" && node.textContent === "PR #12",
@@ -3379,7 +3446,7 @@ test("Workplace preview fixtures render refs, turns, and Goal detail disclosures
   );
   for (const [id, reason] of [
     ["goal-G4", /止まっている.*G4-1/],
-    ["goal-G9", /Task.*Executor 実行中/],
+    ["goal-G9", /Task.*AI が実行中/],
     ["goal-G6", /書き出し済み/],
     ["goal-G7", /PR #1.*マージ済み/],
   ] as const) {
@@ -3836,7 +3903,7 @@ test("Task detail renders the Executor reason and a collapsed text-only report",
   assert.match(failure.visibleText, /変更なし/);
   const output = failure.querySelector("details")!;
   assert.equal(output.open, false);
-  assert.equal(output.visibleText, "Executor の報告");
+  assert.equal(output.visibleText, "AI の実行報告");
   output.open = true;
   assert.equal(output.querySelector("pre")?.visibleText, report);
   assert.equal(output.querySelector("img"), undefined);
@@ -3906,10 +3973,10 @@ for (const status of ["tampered", "interrupted", "host-fault"] as const)
     assert.match(
       goals.visibleText,
       status === "tampered"
-        ? /ホストチェック後に改変を検出/
+        ? /ホスト検査後に改変を検出/
         : status === "interrupted"
-          ? /ホストチェックが中断.*doctor で検査の MSB_HOME を確認/
-          : /ホストチェックでホスト側のエラーが発生/,
+          ? /ホスト検査が中断.*doctor で検査の MSB_HOME を確認/
+          : /ホスト検査でホスト側のエラーが発生/,
     );
     if (status === "host-fault") {
       assert.match(
@@ -4409,7 +4476,7 @@ test("Task detail shows running elapsed time, passed results, and a collapsed ma
       const banner = goals.querySelector(".banner-danger")!;
       assert.match(
         banner.visibleText,
-        number === 6 ? /ホストチェックが中断/ : /ホストチェック後に改変を検出/,
+        number === 6 ? /ホスト検査が中断/ : /ホスト検査後に改変を検出/,
       );
       assert.match(
         banner.visibleText,
@@ -5171,7 +5238,7 @@ test("the Goal list and overview retry automatic decomposition", async (t) => {
   host.connect();
   elements.get("tab-goals")!.dispatchEvent(new Event("click"));
   await settle();
-  assert.match(goals.visibleText, /次にやること: Task 分割を再試行/);
+  assert.match(goals.visibleText, /次にやること: Task 分割をやり直してください/);
   click("retry-decomposition:goal-1", goals);
   await settle();
   assert.equal(retries, 1);
@@ -5198,11 +5265,8 @@ test("the Goal list and overview retry automatic decomposition", async (t) => {
   const attention = goals.find(({ className }) =>
     className.includes("goal-main"),
   )!;
-  assert.match(
-    attention.visibleText,
-    /Planner を待ち行列に追加できませんでした/,
-  );
-  assert.match(switcher().textContent, /Task 分割を再試行/);
+  assert.match(attention.visibleText, /計画を待ち行列に追加できませんでした/);
+  assert.match(switcher().textContent, /Task 分割をやり直す/);
   click("retry-decomposition:goal-1", attention);
   await settle();
   assert.equal(retries, 2);
@@ -5216,7 +5280,7 @@ test("the Goal list and overview retry automatic decomposition", async (t) => {
   };
   showRetry();
   await host.refresh();
-  assert.match(goals.visibleText, /Planner の実行を完了できませんでした/);
+  assert.match(goals.visibleText, /AI が計画を完了できませんでした/);
   assert.ok(findAction("retry-decomposition:goal-1", goals));
   goal.decomposition = {
     ...goal.decomposition,
@@ -5225,7 +5289,7 @@ test("the Goal list and overview retry automatic decomposition", async (t) => {
   await host.refresh();
   assert.match(
     goals.visibleText,
-    /ベースをまだ読めません。少し待ってから再試行してください。/,
+    /ベースをまだ読めません。少し待ってからやり直してください。/,
   );
   assert.ok(findAction("retry-decomposition:goal-1", goals));
   goal.decomposition = { ...goal.decomposition, retryable: false };
@@ -5301,7 +5365,10 @@ test("a waiting Goal shows the dependency and confirms release after cancellatio
   goal.discardWithoutPr = true;
   await host.refresh();
   assert.match(goals.visibleText, /依存先の Goal が取り消されました（G17）/);
-  assert.match(goals.visibleText, /依存先の GoalG17.*設定を整理する取り消し/);
+  assert.match(
+    goals.visibleText,
+    /依存先の GoalG17.*設定を整理する取り消し済み/,
+  );
   assert.equal(
     findAction("discard-nopr:goal-18", goals)?.textContent,
     "この Goal を取り消す",
@@ -5512,7 +5579,7 @@ test("Goal details use two columns and remember decisions and disclosures across
     switcher.children.map(({ textContent }) => textContent),
     [
       "G1 G1 の案内を整える（異常 1、判断待ち 1）",
-      "G2 G2 の案内を整える（順番待ち）",
+      "G2 G2 の案内を整える（待ち · 順番）",
     ],
   );
   assert.match(detail.querySelector("h1")!.visibleText, /G1 の案内を整える/);
@@ -5520,7 +5587,7 @@ test("Goal details use two columns and remember decisions and disclosures across
   assert.ok(byName(detail, "あと約 12 分（現時点の計画では）"));
   assert.equal(
     detail.querySelector(".goal-head-meta")!.visibleText,
-    "1 件中 0 件統合あと約 12 分判断 1 件",
+    "1 件中 0 件完了あと約 12 分判断 1 件",
   );
 
   const main = detail.querySelector(".goal-main")!;
@@ -5871,7 +5938,7 @@ test("Workplace Goal attention and Task detail confirm an offered retry override
   click(goal.id, goals);
   await settle();
 
-  const label = "上限を超えて再試行";
+  const label = "やり直す（上限を超えて）";
   const confirmRetry = async (root: TestElement) => {
     const link = findAction(`retry:${id}`, root);
     assert.equal(link?.textContent, label);
@@ -6065,7 +6132,7 @@ test("Worker notes render safely on the Goal, Task, and Problems cards", async (
         assert.match(container.visibleText, /変更なしで停止/);
         assert.doesNotMatch(
           container.visibleText,
-          /Executor の報告|Duplicate note/,
+          /AI の実行報告|Duplicate note/,
         );
         const note = container.querySelector(".review-findings")!;
         assert.match(note.visibleText, /Worker のメモ/);
@@ -6160,7 +6227,7 @@ test("review findings render safely on the Goal, Task, and Problems views and ca
   click(`back:${id}`, currentCard);
   assert.equal(
     findAction(`retry:${id}`, currentCard)?.textContent,
-    "指摘を添えて再試行",
+    "やり直す（指摘を添えて）",
   );
   click(`retry:${id}`, currentCard);
   assert.deepEqual(retriesSent, []);
@@ -6382,9 +6449,12 @@ test("review retry beyond the limit preloads a valid draft and preserves human e
   );
   assert.equal(
     findAction(`retry:${id}`, card)?.textContent,
-    "上限を超えて再試行",
+    "やり直す（上限を超えて）",
   );
-  assert.doesNotMatch(card.visibleText, /指摘を添えて再試行|そのまま再試行/);
+  assert.doesNotMatch(
+    card.visibleText,
+    /やり直す（指摘を添えて）|やり直す（そのまま）/,
+  );
   click(`retry:${id}`, card);
   const note = card.querySelector("textarea")!;
   assert.equal(
@@ -6436,7 +6506,7 @@ test("Goal attention cards open the existing Task, review, and publish actions",
       goalRef: hostCheckGoal.ref,
       goalId: hostCheckGoal.id,
       title: "中断した検査から復旧する",
-      detail: "ホストチェックが中断しました。",
+      detail: "ホスト検査が中断しました。",
       at: hostCheckGoal.createdAt,
     },
   ];
@@ -6498,7 +6568,7 @@ test("Goal attention cards open the existing Task, review, and publish actions",
   assert.equal(findAction("attention-task:task-G1-5", goals), undefined);
   click("task-G1-5", goals);
   await settle();
-  assert.match(goals.textContent, /再試行の履歴/);
+  assert.match(goals.textContent, /やり直しの履歴/);
   assert.ok(
     goals
       .querySelectorAll("pre.model-content")
@@ -6532,7 +6602,7 @@ test("Goal attention cards open the existing Task, review, and publish actions",
   );
   assert.equal(findAction(`attention-task:${block.taskId}`, goals), undefined);
   const blocked = findAction("attention-block:task-G25-6", goals)!;
-  assert.match(blocked.closest("article")!.textContent, /ホストチェックが中断/);
+  assert.match(blocked.closest("article")!.textContent, /ホスト検査が中断/);
   click("attention-block:task-G25-6", goals);
   await settle();
   assert.ok(findAction("clear-host-check", goals));
@@ -6951,7 +7021,7 @@ test("Problem and Task views confirm retirement and link to the replacement", as
   await settle();
   assert.equal(hasPhraseInput(goals), false);
   const confirm = findAction(`${replacementKey}:confirm`, goals)!;
-  assert.equal(confirm.textContent, "取り下げを確定");
+  assert.equal(confirm.textContent, "取り下げる");
   assert.equal(confirm.disabled, false);
   const withdrawal = withdraw({ id: replacement.id });
   click(`${replacementKey}:confirm`, goals);

@@ -171,11 +171,11 @@ export const gateLabels: Record<Gate, string> = {
   "goal-registration": "Goal の登録",
   "task-registration": "Task の登録",
   integration: "統合",
-  "host-check": "ホスト検証",
+  "host-check": "ホスト検査",
 };
 
 export const invariantLabels: Record<PolicyInvariant, string> = {
-  "host-check": "ホスト検証は操作画面で人が判断します。",
+  "host-check": "ホスト検査は操作画面で人が判断します。",
   "human-review-paths": "指定されたパスの変更は操作画面で人が判断します。",
   "integration-verification": "検証に合格していない統合は人が判断します。",
   "integration-symlinks":
@@ -189,7 +189,7 @@ export const invariantLabels: Record<PolicyInvariant, string> = {
   "scope-exception": "Goal の範囲外に関わる変更は人が判断します。",
   "policy-loosening": "モデルからの委任拡大は人の承認が必要です。",
   "operator-commands":
-    "Goal の破棄とブランチのエクスポートはオペレーターが行います。",
+    "Goal を取り消す操作とブランチのエクスポートはオペレーターが行います。",
 };
 
 export function settingLabel(setting: EffectivePolicy): string {
@@ -2080,7 +2080,7 @@ export function activityLabel({ running, queuedCount, yourTurn }: Activity) {
     : running.some(({ preparingEnvironment }) => preparingEnvironment)
       ? "環境を準備中"
       : running.length
-        ? `AI 作業中 ${running.length}`
+        ? `AI が作業中 ${running.length}`
         : "AI は待機中";
   const queue = running.length || queuedCount ? ` · 待ち ${queuedCount}` : "";
   return `${work}${queue}${yourTurn ? ` · あなたの番 ${yourTurn}` : ""}`;
