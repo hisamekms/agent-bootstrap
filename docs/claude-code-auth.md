@@ -16,9 +16,12 @@ the project and the Keychain entry. Both modes use host-managed Claude
 permissions. Output credential screening also applies in `api-key` mode.
 The switches that disable instruction files and auto memory apply in every
 authentication mode.
-`claude.leakPatterns` can add screening patterns. Built-in screening
-remains active, so keep fixtures that resemble credentials out of agent
-outputs and collected artifacts. Set additional failure mappings in
+`claude.leakPatterns` can add screening patterns. If matching times out or
+the regex engine gives up, screening treats the text as unchecked and stops.
+Outside character classes, decimal escapes must refer to capture groups.
+Use `\xNN` for a literal character.
+Built-in screening remains active, so keep fixtures that resemble credentials
+out of agent outputs and collected artifacts. Set additional failure mappings in
 `claude.errors`.
 
 ## Encrypted volumes and mounts

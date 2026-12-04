@@ -11,6 +11,7 @@ import {
 } from "./claude-config.ts";
 import { privateDirectory } from "../volumes/volume.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
+import { wrapLeakPattern } from "./leak-pattern.ts";
 import { credentialMaskMarker } from "./proposal-screening.ts";
 
 type CredentialSources = readonly (string | Uint8Array)[];
@@ -199,46 +200,70 @@ export async function checkWorkplaceText(
   if (sources.length) await (scan ?? builtInCredentialScanner)(...sources);
 }
 
-function customScan(
+async function customScan(
   text: readonly string[],
   patterns: readonly string[],
   spans: boolean,
   signal?: AbortSignal,
 ) {
+  if (signal?.aborted) return null;
+  const wrappedPatterns: string[] = [];
+  for (const pattern of patterns) {
+    const wrapped = wrapLeakPattern(pattern);
+    if (wrapped === undefined) return null;
+    wrappedPatterns.push(wrapped);
+  }
+
   return new Promise<boolean | (Span[] | null)[] | null>((resolve) => {
-    if (signal?.aborted) {
-      resolve(null);
-      return;
-    }
     const worker = new Worker(
       `const { parentPort, workerData } = require("node:worker_threads");
-      const { text, patterns, spans, maxMasks } = workerData;
-      if (!spans) {
-        parentPort.postMessage(patterns.some((pattern) => {
-          const regex = new RegExp(pattern, "i");
-          return text.some((item) => regex.test(item));
-        }));
-      } else {
+      const { text, wrappedPatterns, spans, maxMasks } = workerData;
+      function scan() {
+        if (!spans) {
+          for (const pattern of wrappedPatterns) {
+            const regex = new RegExp(pattern, "i");
+            for (const item of text) {
+              const match = regex.exec(item);
+              if (!match) return null;
+              if (match[match.length - 1] === undefined) return true;
+            }
+          }
+          return false;
+        }
+
         const matches = text.map(() => []);
-        for (const pattern of patterns) {
+        for (const pattern of wrappedPatterns) {
           const regex = new RegExp(pattern, "gi");
           for (let i = 0; i < text.length; i++) {
             const spans = matches[i];
             if (!spans) continue;
+            let complete = false;
             for (const match of text[i].matchAll(regex)) {
+              if (match[match.length - 1] !== undefined) {
+                complete = true;
+                break;
+              }
               if (!match[0].length || spans.length === maxMasks) {
                 matches[i] = null;
                 break;
               }
               spans.push([match.index, match.index + match[0].length]);
             }
+            // JSC can stop iteration silently when its backtracking budget runs out.
+            if (!complete && matches[i] !== null) return null;
           }
         }
-        parentPort.postMessage(matches);
-      }`,
+        return matches;
+      }
+      parentPort.postMessage(scan());`,
       {
         eval: true,
-        workerData: { text, patterns, spans, maxMasks: maxCredentialMasks },
+        workerData: {
+          text,
+          wrappedPatterns,
+          spans,
+          maxMasks: maxCredentialMasks,
+        },
       },
     );
     let settled = false;
