@@ -115,8 +115,8 @@ function fileRow(file: FileEntry, select: () => void) {
       "span",
       "diff-viewer-file-meta",
       textElement("span", statusLabels[file.status], "chip"),
-      ...(file.outOfScope
-        ? [textElement("span", "範囲外", "chip caution")]
+      ...(file.outOfScope && !file.scopeGrant?.includes("goal-scope-outside")
+        ? [textElement("span", "グレー・Goal の範囲外", "chip caution")]
         : []),
       ...(file.humanReview
         ? [textElement("span", "要確認", "chip caution")]

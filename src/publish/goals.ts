@@ -12,7 +12,12 @@ import {
   validCommitSubject,
   type CommitConvention,
 } from "../commit-convention.ts";
-import { GitIntegrationError } from "../git-integration.ts";
+import {
+  GitIntegrationError,
+  localGoalChangedPaths,
+} from "../git-integration.ts";
+import { escapeTerminalControls } from "../local-orchestrator/display-text.ts";
+import { allowsPath } from "../local-orchestrator/model.ts";
 import { ClaudeRunError } from "../local-orchestrator/claude-errors.ts";
 import {
   builtInCredentialScanner,
@@ -143,6 +148,7 @@ export function buildGoalPullRequest(
   goal: Goal,
   head: string,
   publishTitle?: string,
+  changedPaths: readonly string[] = [],
 ) {
   const { title, description, acceptance } = goal.content;
   const tasks = store.listTasks(goal.id);
@@ -159,6 +165,21 @@ Goal ${goal.ref} · ${goal.id}
 ### 受け入れ条件
 
 `;
+  const outsideGoal = changedPaths.filter(
+    (path) => !allowsPath(goal.content.scope.paths, path),
+  );
+  let scopeSection = "";
+  if (outsideGoal.length) {
+    scopeSection = "\n\n## Goal の範囲外の変更（グレー）\n\n";
+    for (const [index, path] of outsideGoal.entries()) {
+      const line = `    ${escapeTerminalControls(path)}\n`;
+      if (bytes(scopeSection) + bytes(line) > 8 * 1024) {
+        scopeSection += `\nほか ${outsideGoal.length - index} 件を省略しました。\n`;
+        break;
+      }
+      scopeSection += line;
+    }
+  }
   const taskHeading = "\n\n## Task 一覧\n\n";
   const omitted = tasks.length - shown.length;
   const summary = `${omitted ? `\n\nほか ${omitted} 件の Task を省略しました。` : ""}
@@ -187,7 +208,8 @@ ${shown
       status === "succeeded" ? true : status === "failed" ? false : null;
     return `    ${ref} ${resultIcon(result)} `;
   });
-  const fixed = intro + taskHeading + prefixes.join("\n") + summary + note;
+  const fixed =
+    intro + scopeSection + taskHeading + prefixes.join("\n") + summary + note;
   const available = maxBodyBytes - bytes(fixed);
   const acceptanceLines = acceptance.map((item) => `    - ${oneLine(item)}`);
   const minimumAcceptance = acceptanceLines
@@ -222,6 +244,7 @@ ${shown
   const body =
     intro +
     acceptancePreview +
+    scopeSection +
     taskHeading +
     prefixes.map((prefix, index) => prefix + taskTitles[index]).join("\n") +
     summary +
@@ -231,6 +254,7 @@ ${shown
     title,
     description,
     ...acceptance,
+    ...outsideGoal,
     ...tasks.map((task) => task.content.title),
   ];
   return {
@@ -1634,8 +1658,22 @@ export class GoalPublisher {
         }
       }
 
+      const goalBase =
+        current.baseCommit ?? this.#store.goalIntegrationBase(id);
       const text = !record.pr
-        ? buildGoalPullRequest(this.#store, current, head, title)
+        ? buildGoalPullRequest(
+            this.#store,
+            current,
+            head,
+            title,
+            goalBase
+              ? localGoalChangedPaths(
+                  join(this.#directory, "repository.git"),
+                  goalBase,
+                  head,
+                )
+              : [],
+          )
         : undefined;
       if (text) {
         try {

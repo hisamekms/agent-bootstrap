@@ -7509,14 +7509,17 @@ function taskChangeActions(
                                     chip("ファイル", "neutral"),
                                     chip("追加", "neutral"),
                                     ...(outside.has(path)
-                                      ? [chip("Goal 範囲外", "neutral")]
+                                      ? [
+                                          chip(
+                                            "グレー・Goal の範囲外",
+                                            "neutral",
+                                          ),
+                                        ]
                                       : []),
-                                    ...(humanReview || outside.has(path)
+                                    ...(humanReview
                                       ? [
                                           cautionMark(
-                                            humanReview
-                                              ? "人の確認が必要（確認対象パス）"
-                                              : "人の確認が必要",
+                                            "人の確認が必要（確認対象パス）",
                                           ),
                                         ]
                                       : []),
@@ -7534,8 +7537,16 @@ function taskChangeActions(
                                     escapeTerminalControls(path),
                                   ),
                                   chip("引き継ぎ", "neutral"),
-                                  chip("Goal 範囲外", "neutral"),
-                                  cautionMark("人の確認が必要"),
+                                  chip("グレー・Goal の範囲外", "neutral"),
+                                  ...(preview.inheritedHumanReviewPaths?.includes(
+                                    path,
+                                  )
+                                    ? [
+                                        cautionMark(
+                                          "人の確認が必要（確認対象パス）",
+                                        ),
+                                      ]
+                                    : []),
                                 ),
                               ),
                             ),

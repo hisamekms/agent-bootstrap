@@ -1,10 +1,12 @@
 import {
   classifyScopeGrowth,
+  scopeStop,
   scopeGrowthReasons,
   type ScopeChange,
   type ScopeGrant,
   type ScopeGrowthFacts,
 } from "./scope-growth.ts";
+import { matchesTreePaths } from "../workspace-tree.ts";
 import {
   SIGNAL_ABORT_REASONS,
   type RecycleReason,
@@ -76,6 +78,7 @@ import {
   humanReviewDiffUnavailable,
   humanReviewDigest,
   humanReviewReason,
+  DEFAULT_HUMAN_REVIEW_PATHS,
   matchDefaultHumanReviewPaths,
   type HumanReviewReader,
 } from "./human-review-paths.ts";
@@ -1365,15 +1368,6 @@ function integrationInvariant(
   if (proposal.content.symlinks?.length !== 0) return "integration-symlinks";
 }
 
-function integrationScopeException(
-  content: IntegrationContent,
-  goal: GoalContent,
-) {
-  return content.changedPaths.some(
-    (path) => !allowsPath(goal.scope.paths, path),
-  );
-}
-
 function proposalAnswerRequirements(
   proposal: ReturnType<typeof proposalRecord>,
   policy: ApprovalPolicy["policy"] | null,
@@ -1507,6 +1501,7 @@ export class OrchestratorStore {
   #writeFailed = false;
   #changingGoalBranch = false;
   #readHumanReviewPaths?: HumanReviewReader;
+  #readIntegrationProtectedPaths?: () => readonly string[];
   #reviewSnapshot:
     | {
         paths: Map<string, readonly string[] | null>;
@@ -3895,9 +3890,10 @@ export class OrchestratorStore {
         if (
           answerer.kind === "human" &&
           answerer.delegate !== undefined &&
-          integrationScopeException(
+          this.#hasOutsideGoalProtectedPaths(
             integration,
             this.#activeGoal(integration.goalId),
+            id,
           )
         )
           throw new OrchestratorStoreError("approval-forbidden");
@@ -5776,7 +5772,7 @@ export class OrchestratorStore {
         )
         .get(task.id, task.retries, pin.base, pin.candidate, pin.digest),
     );
-    return classifyScopeGrowth(
+    const result = classifyScopeGrowth(
       outside,
       goal.scope.paths,
       facts,
@@ -5784,6 +5780,16 @@ export class OrchestratorStore {
       count,
       (path) => this.#scopeGrowthPolicy(task, path, diffSize),
     );
+    for (const change of changes) {
+      if (
+        allowsPath(task.content.paths, change.path) &&
+        !allowsPath(goal.scope.paths, change.path)
+      ) {
+        const reason = scopeStop(change, facts);
+        if (reason) result.denied.push({ path: change.path, reason });
+      }
+    }
+    return result;
   }
 
   recordScopeGrants(
@@ -5894,7 +5900,7 @@ export class OrchestratorStore {
     const grantedPaths = changedPaths.filter(
       (path) => !allowsPath(task.content.paths, path),
     );
-    if (!grantedPaths.length) return grantedPaths;
+    if (!grantedPaths.length && !evidence) return grantedPaths;
     const grants = new Map(
       this.#scopeGrants(task.id, task.retries, content)
         .filter(({ grantId }) => !evidence || evidence.journaled.has(grantId))
@@ -6537,7 +6543,7 @@ export class OrchestratorStore {
     content: IntegrationContent,
     executionId: string,
     diffSize?: DiffSize,
-    hostCheckDigest?: string,
+    hostCheck?: HostCheckContent["hostCheck"],
   ) {
     const task = required(this.#task(content.taskId));
     const row = this.#newProposal(
@@ -6553,6 +6559,19 @@ export class OrchestratorStore {
       content.changedPaths.length,
       diffSize?.changedLines ?? null,
     );
+    const protectedPaths = this.#readIntegrationProtectedPaths?.() ?? [];
+    const checkedPaths = new Set(hostCheck?.protectedPaths);
+    const goal = this.#activeGoal(task.goalId);
+    const protectedOutside = content.changedPaths.filter(
+      (path) =>
+        !allowsPath(goal.scope.paths, path) &&
+        (checkedPaths.has(path) || matchesTreePaths(path, protectedPaths)),
+    );
+    if (protectedOutside.length)
+      this.#event(at, "proposal.integration-protected", "proposal", row.id, {
+        paths: protectedOutside,
+        digest: row.digest,
+      });
     const {
       gate,
       loosening: _loosening,
@@ -6580,7 +6599,7 @@ export class OrchestratorStore {
         digest: row.digest,
         taskId: task.id,
         goalId: task.goalId,
-        ...(hostCheckDigest && { hostCheckDigest }),
+        ...(hostCheck && { hostCheckDigest: hostCheck.digest }),
       },
       { executionId },
     );
@@ -7181,7 +7200,7 @@ export class OrchestratorStore {
           content,
           executionId,
           diffSize,
-          hostCheck.digest,
+          hostCheck,
         );
         if (
           !approval.combined ||
@@ -7195,7 +7214,13 @@ export class OrchestratorStore {
           integration.id,
           id,
         );
-        if (integrationScopeException(content, this.#activeGoal(task.goalId)))
+        if (
+          this.#hasOutsideGoalProtectedPaths(
+            content,
+            this.#activeGoal(task.goalId),
+            integration.id,
+          )
+        )
           return;
         const setting = {
           policy: "human",
@@ -7473,11 +7498,12 @@ ${result.tail}`,
     const answerer = parseAnswerer(JSON.parse(approval.answererJson));
     if (
       answerer.kind !== approval.answererKind ||
-      (integrationScopeException(
-        proposal.content,
-        this.#activeGoal(proposal.content.goalId),
-      ) &&
-        (answerer.kind !== "human" || answerer.delegate !== undefined)) ||
+      ((answerer.kind !== "human" || answerer.delegate !== undefined) &&
+        this.#hasOutsideGoalProtectedPaths(
+          proposal.content,
+          this.#activeGoal(proposal.content.goalId),
+          proposal.id,
+        )) ||
       (answerer.kind === "agent" &&
         (approval.policy !== "agent" ||
           proposalAnswerRequirements(proposal, "agent", [])
@@ -7894,8 +7920,43 @@ ${result.tail}`,
     );
   }
 
+  configureIntegrationProtectedPaths(read: () => readonly string[]) {
+    this.#readIntegrationProtectedPaths = read;
+  }
+
+  #hasOutsideGoalProtectedPaths(
+    content: IntegrationContent,
+    goal: GoalContent,
+    proposalId: string,
+  ) {
+    const outside = content.changedPaths.filter(
+      (path) => !allowsPath(goal.scope.paths, path),
+    );
+    if (!outside.length) return false;
+    if (
+      this.#db
+        .query(
+          "SELECT 1 FROM events WHERE subject_kind = 'proposal' AND subject_id = ? AND kind = 'proposal.integration-protected' LIMIT 1",
+        )
+        .get(proposalId)
+    )
+      return true;
+    const protectedPaths = this.#readIntegrationProtectedPaths?.() ?? [];
+    const combined = new Set(this.combinedHostCheckProtectedPaths(proposalId));
+    return outside.some(
+      (path) => combined.has(path) || matchesTreePaths(path, protectedPaths),
+    );
+  }
+
   configureHumanReview(reader: HumanReviewReader) {
     this.#readHumanReviewPaths = reader;
+  }
+
+  humanReviewPathRules() {
+    return this.#read(() => ({
+      defaults: DEFAULT_HUMAN_REVIEW_PATHS,
+      privatePatterns: this.#readHumanReviewPaths?.privatePatterns?.() ?? [],
+    }));
   }
 
   matchHumanReviewPaths(paths: readonly string[]) {
@@ -10756,8 +10817,8 @@ ${result.tail}`,
         (!evidence && proposal.status === "pending"
           ? "integration-symlink-evidence"
           : undefined) ??
-        (integrationScopeException(proposal.content, goal)
-          ? "scope-exception"
+        (this.#hasOutsideGoalProtectedPaths(proposal.content, goal, proposal.id)
+          ? "integration-protected-paths"
           : undefined));
     return this.#resolveGate(
       "integration",

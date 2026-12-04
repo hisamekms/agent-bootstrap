@@ -982,12 +982,14 @@ The CLI `retry-task` command stops at the normal limit. The Concierge Host API
 and MCP have no retry method. The host never requeues a Task automatically
 once it reaches the normal retry limit.
 
-### Scope growth within a Goal
+### Scope growth
 
-The host can grant a Worker candidate additional paths inside the approved
-Goal scope. Workplace shows the granted paths and gray categories in Task
-detail and the integration diff. Each grant is tied to one candidate, and
-the host rechecks current rules before integration.
+The host can grant a Worker candidate paths outside the Task plan. The
+Goal scope states the intended work. Workplace shows the granted paths and
+gray categories in Task detail and the integration diff. Grants outside the
+Goal scope record `goal-scope-outside`. The host rechecks current rules before
+integration. The Reviewer and PR description list changes outside the Goal
+scope so they get attention.
 
 Use `policy scope-growth off` in the operator CLI to disable scope growth for
 the project, or add `--goal <goal-id>` to disable it for one Goal. Use
@@ -1034,7 +1036,8 @@ The draft never changes the Task. Only the operator can confirm its
 replacement in Workplace. The host drops the draft when the Task changes
 state, including when it is superseded or withdrawn.
 
-A Worker that needs a file outside the Goal scope can write
+A Worker that needs a file outside the Task plan covered by a human-review or
+protected path rule can write
 `{"outcome":"needs-scope","paths":["exact/file"],"reason":"..."}` to
 `/tmp/agent-bootstrap/needs-scope.json` instead of editing that file, and stop.
 The host reads this request only when the Worker exits normally with no
@@ -1046,7 +1049,8 @@ the normal flow (for example `path-violation`) applies.
 - `paths` lists 1 to 8 exact repository files. The host rejects directories
   (with or without a trailing `/`), `.git`, `:`, control characters, case-folded
   duplicates, invalid scope paths and paths that contain credentials. It drops
-  paths that the Task already allows.
+  paths that the Task already allows and paths without a matching human-review
+  or protected path rule.
 - `reason` is at most 500 characters. The host masks credentials in it and keeps
   it only in the attempt journal.
 - An invalid request is dropped and recorded as invalid in the journal. The
@@ -1075,13 +1079,9 @@ The preview warns when the description or acceptance criteria appear to
 exclude an added file. Each warning links to the relevant line in the editor,
 and you can still confirm the replacement while warnings are visible.
 
-An integration that changes a file outside the Goal scope requires a direct
-human answer in Workplace or in the CLI on a TTY. Use Workplace when the
-proposal includes paths configured for human review. A combined host check
-leaves an out-of-scope integration proposal pending for a separate answer.
-The host refuses to integrate out-of-scope proposals approved by an agent or a
-delegated human before this version. It rejects the approved integration and
-marks the Task failed, so the operator can retry, supersede, or withdraw it.
+Integration follows the existing approval policy. Use Workplace when the
+proposal includes paths configured for human review. Other changes outside the
+Goal scope are shown as gray in the diff and PR description.
 
 Use **この Task を取り下げる** when the Task is no longer needed. The
 preview lists dependent Tasks and pending Task proposals. Resolve them before

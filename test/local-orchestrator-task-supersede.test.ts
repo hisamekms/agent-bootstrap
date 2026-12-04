@@ -1134,7 +1134,7 @@ test("queued and running executions and blocked host checks prevent either chang
   await rejectChanges("session-busy");
 });
 
-test("G15 can finish after a scope grant and requires a direct human integration decision", async () => {
+test("G15 can finish after a scope grant under its integration policy", async () => {
   using state = orchestratorFixture("lo-supersede-");
   const { store } = state;
   for (let i = 0; i < 14; i++) goal(store);
@@ -1205,23 +1205,27 @@ test("G15 can finish after a scope grant and requires a direct human integration
   const integration = integrateProposal(store, receipt.replacementTaskId, [
     "package.json",
   ]);
-  assert.partialDeepStrictEqual(integration, {
-    policy: "human",
-    source: "invariant",
-    invariant: "scope-exception",
-    humanAnswerRequired: true,
+  assert.partialDeepStrictEqual(
+    store.getProposalForAgentApproval(integration.id),
+    {
+      policy: "agent",
+      source: "operator-task",
+    },
+  );
+  const replacementReviewer = store.createExecution({
+    taskId: receipt.replacementTaskId,
+    goalId: id,
+    actor: "Reviewer",
+    mode: "approval",
+    requestedBy: host,
+    approvalProposalId: integration.id,
   });
-  assert.throws(() => store.getProposalForAgentApproval(integration.id), {
-    code: "approval-forbidden",
+  store.startExecution(replacementReviewer.id);
+  approve(store, integration, {
+    ...answerer,
+    executionId: replacementReviewer.id,
   });
-  assert.throws(() => approve(store, integration, answerer), {
-    code: "approval-forbidden",
-  });
-  assert.throws(() => approve(store, integration, delegate), {
-    code: "approval-forbidden",
-  });
-  assert.equal(store.getProposal(integration.id)?.status, "pending");
-  approve(store, integration);
+  store.finishExecution(replacementReviewer.id, "succeeded");
   assert.equal(store.goalIsPublishReady(id), false);
   finishIntegration(store, integration);
   assert.equal(store.goalIsPublishReady(id), true);
@@ -1265,7 +1269,6 @@ async function legacyOutOfScopeFailure(
 ) {
   const { store } = state;
   const id = goal(store);
-  store.setGoalPolicy(id, "integration", "agent", "operator-ui");
   const pending = store.proposeTask(
     { ...taskContent, paths: ["package.json"], goalId: id },
     operator,
@@ -1275,16 +1278,19 @@ async function legacyOutOfScopeFailure(
   });
   const outsideTask = approve(store, pending).taskId!;
   const proposal = integrateProposal(store, outsideTask, ["package.json"]);
-  assert.equal(proposal.invariant, "scope-exception");
   approve(store, proposal);
 
-  // Rewrite the human approval as a legacy row recorded by an agent or a
-  // delegate, which older stores could hold for an out-of-scope Task.
+  // Simulate a legacy row whose recorded identity disagrees with its answerer.
   {
     using db = new Database(state.filename);
     db.query(
       "UPDATE approvals SET answerer_kind = ?, answerer_json = ?, policy = ? WHERE proposal_id = ?",
-    ).run(answerer.kind, canonicalJson(answerer), "agent", proposal.id);
+    ).run(
+      answerer.kind === "agent" ? "human" : "agent",
+      canonicalJson(answerer),
+      "agent",
+      proposal.id,
+    );
   }
   assert.throws(() => store.approvedIntegration(proposal.id), {
     code: "approval-forbidden",
@@ -1306,7 +1312,7 @@ async function legacyOutOfScopeFailure(
 }
 
 for (const [label, answerer] of legacyAnswerers)
-  test(`an older out-of-scope integration with a recorded ${label} approval fails as approval-forbidden`, async () => {
+  test(`an out-of-Goal integration with mismatched ${label} identity fails as approval-forbidden`, async () => {
     using state = orchestratorFixture("lo-supersede-");
     await legacyOutOfScopeFailure(state, answerer);
   });
@@ -1343,7 +1349,7 @@ for (const [label, answerer] of legacyAnswerers)
       assert.equal(store.getProposal(proposal.id)?.status, "approved");
     });
 
-test("specific integration invariants precede scope while scope still forbids delegation", () => {
+test("specific integration invariants still require a human answer outside the Goal", () => {
   using state = orchestratorFixture("lo-supersede-");
   const { store } = state;
   const goalId = goal(store);
@@ -1371,7 +1377,7 @@ test("specific integration invariants precede scope while scope still forbids de
       invariant,
       humanAnswerRequired: true,
     });
-    assert.throws(() => approve(store, proposal, delegate), {
+    assert.throws(() => store.getProposalForAgentApproval(proposal.id), {
       code: "approval-forbidden",
     });
   }
@@ -1423,6 +1429,28 @@ test("supersession retains an explicit human Task integration policy and Planner
       ruleId: "human-bugfix",
     },
   );
+});
+
+test("out-of-Goal protected paths retain the direct-human route when reopened", () => {
+  using state = orchestratorFixture("lo-protected-integration-");
+  const { store } = state;
+  const goalId = goal(store);
+  store.setGoalPolicy(goalId, "integration", "agent", "operator-ui");
+  store.configureIntegrationProtectedPaths(() => ["package.json"]);
+  const taskId = register(store, goalId, { paths: ["package.json"] });
+  const proposal = integrateProposal(store, taskId, ["package.json"]);
+  using reopened = openTestStore(state.filename);
+  assert.partialDeepStrictEqual(
+    reopened.store.getProposalDetails(proposal.id),
+    {
+      policy: "human",
+      invariant: "integration-protected-paths",
+    },
+  );
+  assert.throws(() => approve(reopened.store, proposal, delegate), {
+    code: "approval-forbidden",
+  });
+  approve(reopened.store, proposal);
 });
 
 test("host-check pass requires an independent integration decision unless the operator explicitly combines it", () => {
@@ -1524,7 +1552,7 @@ test("host-check pass requires an independent integration decision unless the op
       assert.partialDeepStrictEqual(details, {
         policy: "human",
         source: "invariant",
-        invariant: "scope-exception",
+        invariant: "integration-protected-paths",
         humanAnswerRequired: true,
       });
       assert.throws(() => store.getProposalForAgentApproval(integration.id), {

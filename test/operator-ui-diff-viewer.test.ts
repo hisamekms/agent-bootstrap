@@ -212,7 +212,7 @@ test("the file list opens lazily and renders marked files, counts and withheld p
   assert.equal(rows.length, 3);
   assert.match(
     rows[0]!.textContent,
-    /src\/main\.tssrc\/old\.ts から名前変更追加範囲外要確認実行可能\+2−1/,
+    /src\/main\.tssrc\/old\.ts から名前変更追加グレー・Goal の範囲外要確認実行可能\+2−1/,
   );
   assert.match(
     rows[1]!.textContent,

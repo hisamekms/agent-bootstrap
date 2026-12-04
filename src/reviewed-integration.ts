@@ -178,6 +178,7 @@ type IntegrationGit = Pick<
   | "cleanupWorkspace"
   | "createCandidateTree"
   | "candidateMessage"
+  | "candidateChanges"
   | "listTree"
   | "protectedPaths"
   | "instructionFile"
@@ -427,6 +428,16 @@ type Plan = {
   readonly tree?: TreePlan;
   /** Task paths when the caller checks scope on the complete candidate tree. */
   readonly scopeRequestPaths?: readonly string[];
+  readonly scopeRequestHumanPaths?: (
+    paths: readonly string[],
+  ) => readonly string[];
+  readonly workerHumanPathRules?: () => {
+    readonly humanReview: {
+      readonly defaults: readonly string[];
+      readonly privatePatterns: readonly string[];
+    };
+    readonly protectedPaths: readonly string[];
+  };
   readonly scopeGrowthGoalPaths?: readonly string[];
   readonly scopeGrants?: (pin: PinnedCandidate) => readonly ScopeGrant[];
   readonly commits?: CommitConvention;
@@ -877,6 +888,12 @@ export class ReviewedIntegration {
         scopeGrowthGoalPaths: [...plan.scopeGrowthGoalPaths],
       }),
       ...(plan.scopeGrants && { scopeGrants: plan.scopeGrants }),
+      ...(plan.scopeRequestHumanPaths && {
+        scopeRequestHumanPaths: plan.scopeRequestHumanPaths,
+      }),
+      ...(plan.workerHumanPathRules && {
+        workerHumanPathRules: plan.workerHumanPathRules,
+      }),
       ...(plan.scopeRequestPaths && {
         scopeRequestPaths: [...plan.scopeRequestPaths],
       }),
@@ -1021,6 +1038,7 @@ export class ReviewedIntegration {
             this.#plan.scopeRequestPaths ?? this.#plan.tree?.scope,
             parseLsTree(await this.#git.listTree(base)).keys(),
             this.#plan.scanCandidate,
+            this.#plan.scopeRequestHumanPaths,
           )
         : ({ status: "invalid", cause: "unavailable" } as const);
       if (signal.status === "invalid") {
@@ -1113,6 +1131,22 @@ export class ReviewedIntegration {
   ) {
     const files = await this.#candidateFiles(pin, diff);
     if (instructions) files.push(...instructions.files);
+    const goalPaths = this.#plan.scopeGrowthGoalPaths;
+    if (goalPaths) {
+      const changes = await this.#git.candidateChanges(pin.base, pin.candidate);
+      const paths = changes
+        .map(({ path }) => path)
+        .filter((path) => !allowsPath(goalPaths, path));
+      await (this.#plan.scanCandidate ?? builtInCredentialScanner)(
+        ...paths,
+        JSON.stringify(paths),
+      );
+      if (paths.length)
+        files.push({
+          path: "outside-goal.json",
+          bytes: Buffer.from(JSON.stringify(paths)),
+        });
+    }
     const grants = this.#plan.scopeGrants?.(pin);
     if (grants?.length)
       files.push({
@@ -1191,13 +1225,28 @@ export class ReviewedIntegration {
       : [];
   }
 
-  #workerFiles(
+  async #workerFiles(
     files: readonly SandboxFile[],
     instructions: RunInstructions | undefined,
-  ): SandboxFile[] {
+  ): Promise<SandboxFile[]> {
+    const rules = this.#plan.workerHumanPathRules?.();
+    const filesWithRules = [...files];
+    if (rules) {
+      const json = JSON.stringify(rules);
+      await (this.#plan.scanCandidate ?? builtInCredentialScanner)(
+        json,
+        ...rules.humanReview.defaults,
+        ...rules.humanReview.privatePatterns,
+        ...rules.protectedPaths,
+      );
+      filesWithRules.push({
+        path: "human-path-rules.json",
+        bytes: Buffer.from(json),
+      });
+    }
     return [
       ...(instructions?.files ?? []),
-      ...files,
+      ...filesWithRules,
       ...this.#operatorFiles(),
       ...this.#suiteFiles(),
     ];
@@ -1279,7 +1328,7 @@ export class ReviewedIntegration {
     const path = this.#plan.path!;
     const profile =
       this.#plan.workerSandbox?.profile ?? this.#plan.verification?.profile;
-    const allReadOnly = this.#workerFiles(readOnlyFiles, instructions);
+    const allReadOnly = await this.#workerFiles(readOnlyFiles, instructions);
     await this.#recordInstructionLayers("Worker", instructions);
     const worker = await this.#host.runWorker(
       {
@@ -1355,7 +1404,7 @@ export class ReviewedIntegration {
     const { scope, protectedPaths } = this.#plan.tree!;
     const profile =
       this.#plan.workerSandbox?.profile ?? this.#plan.verification?.profile;
-    const allReadOnly = this.#workerFiles(readOnlyFiles, instructions);
+    const allReadOnly = await this.#workerFiles(readOnlyFiles, instructions);
     const prepared = await this.#git.prepareWorkspace({
       base,
       ...((previous ?? executorBase) !== base
@@ -1376,7 +1425,8 @@ export class ReviewedIntegration {
         if (
           !(error instanceof WorkspaceSpecialFileError) ||
           !this.#plan.scopeGrowthGoalPaths ||
-          allowsPath(this.#plan.scopeRequestPaths ?? [], error.path)
+          (allowsPath(this.#plan.scopeRequestPaths ?? [], error.path) &&
+            allowsPath(this.#plan.scopeGrowthGoalPaths, error.path))
         )
           throw error;
         return {
@@ -1451,8 +1501,9 @@ export class ReviewedIntegration {
         const check = this.#plan.scanCandidate ?? builtInCredentialScanner;
         for (const change of changes) {
           const { path } = change;
-          if (allowsPath(taskPaths, path)) continue;
-          const stop = scopeStop(change, [path], { collisions, typeChanges });
+          if (allowsPath(taskPaths, path) && allowsPath(goalPaths, path))
+            continue;
+          const stop = scopeStop(change, { collisions, typeChanges });
           // Keep ordinary path rejection on the pinned-candidate flow. Only
           // short-circuit changes Git or credential screening would reject.
           const bytes = workspace.get(path)?.bytes;

@@ -82,6 +82,7 @@ export const scopeGrowthLabels = {
   "executable-mode": "実行モード変更",
   "environment-key": "環境の鍵ファイル",
   "many-grants": "付与が多数",
+  "goal-scope-outside": "Goal の範囲外",
   "unmarked-uniform-gate": "印のない一律ゲート",
 } satisfies Record<
   NonNullable<ProposalFiles["files"][number]["scopeGrant"]>[number],
@@ -181,6 +182,7 @@ export const invariantLabels: Record<PolicyInvariant, string> = {
     "シンボリックリンクの変更を含む統合は人が判断します。",
   "integration-symlink-evidence":
     "シンボリックリンクの確認記録がない統合は人が判断します。",
+  "integration-protected-paths": "保護パスの変更を含む統合は人が判断します。",
   "integration-review":
     "統合を AI に任せるにはレビューに合格している必要があります。",
   "concierge-proposal": "Concierge の提案は人が判断します。",
@@ -1234,7 +1236,7 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
       )
         return false;
       const {
-        scopeDelta: { addedPaths },
+        scopeDelta: { addedPaths, outsideGoalScope },
         digest,
         original,
         content,
@@ -1254,6 +1256,7 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
           "goalPaths",
           "addedFiles",
           "contradictions",
+          "inheritedHumanReviewPaths",
         ]) &&
         value.confirm ===
           `supersede-task ${value.ref} ${(digest as string).slice(0, 12)}` &&
@@ -1279,6 +1282,16 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
         textList(original.acceptance, 32, 1, taskText) &&
         textList(original.paths, 64, 0, taskScopePath) &&
         textList(value.goalPaths, 64, 1, taskScopePath) &&
+        (value.inheritedHumanReviewPaths === undefined ||
+          textList(
+            value.inheritedHumanReviewPaths,
+            8,
+            1,
+            (path): path is string =>
+              taskScopePath(path) &&
+              outsideGoalScope.includes(path) &&
+              !addedPaths.includes(path),
+          )) &&
         Array.isArray(addedFiles) &&
         addedFiles.length === addedPaths.length &&
         addedFiles.every(

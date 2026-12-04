@@ -92,6 +92,7 @@ export type HumanReviewReader = ((
 ) => readonly string[]) & {
   enabled?: (base: string | null, head: string | null) => boolean;
   matchPaths?: (paths: readonly string[]) => readonly string[];
+  privatePatterns?: () => readonly string[];
 };
 
 export function goalHumanReviewReader(
@@ -150,6 +151,7 @@ export function goalHumanReviewReader(
     if (cache.size > 32) cache.delete(cache.keys().next().value!);
     return matched;
   };
+  read.privatePatterns = readPrivatePatterns;
   read.matchPaths = (paths) => matcher(readPrivatePatterns())(paths);
   read.enabled = (base, head) => {
     if (readPrivatePatterns().length) return true;

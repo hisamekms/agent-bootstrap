@@ -550,6 +550,11 @@ test("only tree Worker commands include the scope request instructions", () => {
   });
   // Both harnesses embed the instruction in single quotes.
   assert.ok(!workerScopeRequestInstruction.includes("'"));
+  assert.match(
+    workerScopeRequestInstruction,
+    /human-review or protected path rule/,
+  );
+  assert.doesNotMatch(workerScopeRequestInstruction, /outside the Goal scope/);
   assert.ok(
     workerScopeRequestInstruction.includes(
       "/tmp/agent-bootstrap/needs-scope.json",
@@ -571,6 +576,32 @@ test("only tree Worker commands include the scope request instructions", () => {
       }
     }
   }
+});
+
+test("Codex inlines Goal scope review evidence and Claude inlines Worker rules", () => {
+  const codex = codexRoleHarness(
+    { endpoint: { kind: "host-port", port: 8080 }, model: "gpt-6.2-sol" },
+    [],
+  );
+  const task = { prompt: "do it", timeoutMs: 1000 };
+  for (const mode of [undefined, "approval"] as const) {
+    const command = codex.command({
+      ...task,
+      role: "Reviewer",
+      ...(mode && { mode }),
+    });
+    assert.match(command.argv[2]!, /for input in [^\n]*outside-goal\.json/);
+    assert.match(command.argv[2]!, /--- BEGIN \$input \$nonce ---/);
+  }
+  const claude = claudeRoleHarness({
+    auth: { mode: "api-key", credential: "host-secret" },
+    model: "claude-opus-5-5",
+    tools: [],
+  });
+  assert.match(
+    claude.command({ ...task, role: "Worker", scopeRequest: true }).argv[2]!,
+    /\$\(cat \/review\/human-path-rules\.json\)/,
+  );
 });
 
 test("harnesses set the profile and pick guest-specific tools and commands", () => {

@@ -25,6 +25,7 @@ export const POLICY_INVARIANTS = [
   "integration-verification",
   "integration-symlinks",
   "integration-symlink-evidence",
+  "integration-protected-paths",
   "integration-review",
   "concierge-proposal",
   "scope-exception",

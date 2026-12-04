@@ -56,8 +56,8 @@ The target store records host-check start, finish, and any approval carry-over. 
 can reach the operator Unix socket, including host-side agent sessions such
 as Claude Code or Codex and code run by an approved host check. Devices
 holding the full dev-bridge URL can reach the dev bridge. Workplace uses
-this same operator channel for direct human answers on out-of-scope
-integrations and for Task supersession and withdrawal. Processes with that
+this same operator channel for direct human answers on human-review paths
+and for Task supersession and withdrawal. Processes with that
 access can impersonate the operator. A human presence check such as Touch ID
 is deferred.
 
