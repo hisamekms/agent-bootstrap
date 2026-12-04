@@ -9156,33 +9156,29 @@ export function createHostPanel(
           lifecycleNotice.append(
             textElement(
               "p",
-              "次にやり直すときは新しい会話を開始し、引き継ぎメモリを読み込みます。",
+              "次に再開するときは新しい会話を開始し、引き継ぎメモリを読み込みます。",
             ),
           );
-        const button = action(
-          exited ? "Concierge を再開" : "Concierge をやり直す",
-          "concierge-restart",
-          () => {
-            button.disabled = true;
-            void channel.request("concierge.restart", {}).then(
-              () => void refresh(true),
-              (error: Error) => {
-                result.textContent =
-                  error.message === "concierge-retry-later"
-                    ? exited
-                      ? "再開できる時刻までお待ちください。"
-                      : "やり直せる時刻までお待ちください。"
-                    : error.message === "concierge-drain-pending"
-                      ? "実行中のタスクが終了するまでお待ちください。"
-                      : exited
-                        ? "Concierge を再開できませんでした。"
-                        : "Concierge をやり直せませんでした。";
-                button.disabled = false;
-                void refresh(true);
-              },
-            );
-          },
-        );
+        const button = action("Concierge を再開", "concierge-restart", () => {
+          button.disabled = true;
+          void channel.request("concierge.restart", {}).then(
+            () => void refresh(true),
+            (error: Error) => {
+              result.textContent =
+                error.message === "concierge-retry-later"
+                  ? exited
+                    ? "再開できる時刻までお待ちください。"
+                    : "再開できる時刻までお待ちください。"
+                  : error.message === "concierge-drain-pending"
+                    ? "実行中のタスクが終了するまでお待ちください。"
+                    : exited
+                      ? "Concierge を再開できませんでした。"
+                      : "Concierge を再開できませんでした。";
+              button.disabled = false;
+              void refresh(true);
+            },
+          );
+        });
         button.disabled = waiting;
         const result = textElement(
           "p",
