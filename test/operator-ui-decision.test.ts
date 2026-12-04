@@ -6721,7 +6721,12 @@ test("Problem and Task views confirm retirement and link to the replacement", as
   task.title = html;
   task.description = `${html}\r\nOriginal description`;
   task.acceptance = ["Original\r\ncriterion"];
-  task.paths = [...task.paths, "inherited.txt"];
+  task.paths = [...task.paths, "inherited.txt", "inherited-human.txt"];
+  const previewSupersede = methods["task.supersedePreview"];
+  methods["task.supersedePreview"] = (params) => ({
+    ...previewSupersede(params),
+    inheritedHumanReviewPaths: ["inherited-human.txt"],
+  });
   const requests: Array<[string, unknown]> = [];
   const withdraw = methods["task.withdrawPreview"];
   const commitWithdrawal = methods["task.withdraw"];
@@ -6830,20 +6835,21 @@ test("Problem and Task views confirm retirement and link to the replacement", as
   await settle();
   const delta = problems.querySelector(".task-scope-delta")!;
   assert.ok(delta);
-  const [inScope, protectedFile, outside, inherited] =
+  const [inScope, protectedFile, outside, inherited, inheritedHuman] =
     delta.querySelectorAll("li");
   assert.match(inScope!.visibleText, /src\/receipts\/new\\u202e.ts.*ファイル/);
   assert.ok(!inScope!.visibleText.includes("\u202e"));
   assert.doesNotMatch(inScope!.visibleText, /Goal 範囲外|人の確認が必要/);
   assert.match(
     protectedFile!.visibleText,
-    /package.json.*ファイル.*Goal 範囲外.*人の確認が必要/,
+    /package.json.*ファイル.*グレー・Goal の範囲外.*人の確認が必要/,
   );
   assert.match(
     protectedFile!.querySelector(".caution")!.visibleText,
     /確認対象パス/,
   );
-  assert.match(outside!.visibleText, /Goal 範囲外.*人の確認が必要/);
+  assert.match(outside!.visibleText, /グレー・Goal の範囲外/);
+  assert.doesNotMatch(outside!.visibleText, /人の確認が必要/);
   assert.doesNotMatch(outside!.visibleText, /確認対象パス/);
   assert.match(outside!.visibleText, /追加/);
   assert.ok(
@@ -6853,7 +6859,12 @@ test("Problem and Task views confirm retirement and link to the replacement", as
   );
   assert.match(
     inherited!.visibleText,
-    /inherited\.txt.*引き継ぎ.*Goal 範囲外.*人の確認が必要/,
+    /inherited\.txt.*引き継ぎ.*グレー・Goal の範囲外/,
+  );
+  assert.doesNotMatch(inherited!.visibleText, /人の確認が必要/);
+  assert.match(
+    inheritedHuman!.visibleText,
+    /inherited-human\.txt.*引き継ぎ.*グレー・Goal の範囲外.*確認対象パス/,
   );
   assert.doesNotMatch(delta.visibleText, /説明を変更|完了条件を変更/);
   const previewParams = {

@@ -766,7 +766,7 @@ test("revision and path violations share the retry cap", async () => {
     status: "failed",
     code: "path-violation",
     rejectedPaths: [
-      { path: "docs-other/a.md", symlink: false, reason: "outside-goal" },
+      { path: "docs-other/a.md", symlink: false, reason: "candidate-denied" },
     ],
   });
   assert.equal(store.pendingIntegrations().length, 0);
@@ -4674,6 +4674,7 @@ function stage3Fixture(
   stableTrigger = false,
   scopeGrowth?: {
     secondOnly?: boolean;
+    path?: string;
     onReview?(files: readonly { path: string; bytes: Uint8Array }[]): void;
   },
 ) {
@@ -4726,9 +4727,12 @@ function stage3Fixture(
         );
         if (stableTrigger)
           writeFileSync(join(scratch, "docs/trigger.md"), "Stable input\n");
-        if (scopeGrowth && (!scopeGrowth.secondOnly || attempt > 1))
-          writeFileSync(join(scratch, "docs/follow-up.md"), "Scope grant\n");
         const paths = ["docs"];
+        if (scopeGrowth && (!scopeGrowth.secondOnly || attempt > 1)) {
+          const path = scopeGrowth.path ?? "docs/follow-up.md";
+          writeFileSync(join(scratch, path), "Scope grant\n");
+          if (!path.startsWith("docs/")) paths.push(path);
+        }
         if (instructionPath) {
           writeFileSync(
             join(scratch, instructionPath),
@@ -5390,6 +5394,178 @@ test(
   },
 );
 
+for (const policy of [
+  "project-off",
+  "goal-off",
+  "path-rule",
+  "binding-goal",
+  "task-human",
+] as const) {
+  test(
+    `needs-scope reaches the operator under ${policy}`,
+    gitTestOptions,
+    async () => {
+      using state = orchestratorFixture("lo-worker-scope-policy-");
+      const { store } = state;
+      const f = goalBaseFixture(state);
+      const taskId = task(store, f.goalId, {
+        ...(policy === "task-human" && {
+          policies: { "task-registration": "human" },
+        }),
+      });
+      const path = "outside.md";
+      const off = policy === "project-off" || policy === "goal-off";
+      const conditions = { pathsWithin: [path] };
+      if (off)
+        store.setScopeGrowth(
+          "off",
+          "cli",
+          policy === "goal-off" ? f.goalId : undefined,
+        );
+      if (policy === "path-rule")
+        store.setRules(
+          [
+            {
+              id: "review-outside",
+              name: "Review outside.md",
+              action: "human",
+              gate: "integration",
+              enabled: true,
+              order: 0,
+              conditions,
+            },
+          ],
+          "cli",
+        );
+      if (policy === "binding-goal")
+        store.setGoalPolicy(
+          f.goalId,
+          "integration",
+          "human",
+          "cli",
+          undefined,
+          true,
+        );
+      let runs = 0;
+      const worker =
+        policy === "goal-off"
+          ? codexRoleHarness(
+              { model: "fixture", endpoint: { kind: "host-port", port: 8080 } },
+              [],
+            )
+          : harness;
+      const executor = createTaskExecutor({
+        ...f,
+        store,
+        worker: () => worker,
+        reviewer: harness,
+        host: {
+          async runWorker(plan, id) {
+            runs++;
+            assert.match(
+              plan.command.argv.join("\n"),
+              /scope growth is off: request scope for any file outside the Task paths instead of editing it/,
+            );
+            assert.match(
+              plan.command.argv.join("\n"),
+              /Human path rules from the host/,
+            );
+            const rules = plan.sandbox.readOnlyFiles?.find(
+              ({ path }) => path === "human-path-rules.json",
+            );
+            assert.ok(rules);
+            const info = JSON.parse(Buffer.from(rules.bytes).toString());
+            assert.equal(info.scopeGrowthOff, off);
+            assert.equal(info.taskRegistrationHuman, policy === "task-human");
+            if (policy === "path-rule") {
+              assert.partialDeepStrictEqual(info.rules, [
+                {
+                  action: "human",
+                  gate: "integration",
+                  conditions,
+                },
+              ]);
+            }
+            if (policy === "binding-goal")
+              assert.partialDeepStrictEqual(
+                info.gates.find(
+                  ({ gate }: { gate: string }) => gate === "integration",
+                ),
+                { goal: "human", goalBindsScopeGrowth: true },
+              );
+            return {
+              id: id!,
+              outcome: "ok",
+              artifacts: {
+                files: [],
+                tree: writeWorkspaceTar([]),
+                scopeRequest: Buffer.from(
+                  JSON.stringify({
+                    outcome: "needs-scope",
+                    paths: [path],
+                    reason: "Need to update a call site",
+                  }),
+                ),
+              },
+            };
+          },
+          async runReviewer() {
+            assert.fail("unexpected review");
+          },
+          async runVerification() {
+            assert.fail("unexpected verification");
+          },
+        },
+      });
+      await runTask(store, executor, taskId);
+      assert.equal(runs, 1);
+      const detail = await readOperatorTask(store, f.directory, taskId);
+      assert.equal(detail?.failure?.code, "needs-scope");
+      assert.deepEqual(detail?.failure?.scopeRequest?.paths, [path]);
+    },
+  );
+}
+
+test(
+  "oversized human path rules fail before Worker launch",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-worker-path-rules-limit-");
+    const { store } = state;
+    const f = goalBaseFixture(state);
+    const taskId = task(store, f.goalId);
+    let launched = false;
+    const executor = createTaskExecutor({
+      ...f,
+      store,
+      worker: () => harness,
+      reviewer: harness,
+      protectedPaths: () =>
+        Array.from(
+          { length: 200 },
+          (_, i) => `docs/${"例".repeat(120)}${i}.md`,
+        ),
+      host: {
+        async runWorker() {
+          launched = true;
+          assert.fail("unexpected Worker launch");
+        },
+        async runReviewer() {
+          assert.fail("unexpected review");
+        },
+        async runVerification() {
+          assert.fail("unexpected verification");
+        },
+      },
+    });
+    await runTask(store, executor, taskId);
+    assert.equal(launched, false);
+    const detail = await readOperatorTask(store, f.directory, taskId);
+    assert.equal(detail?.failure?.code, "worker-path-rules-too-large");
+    assert.match(detail?.failure?.next ?? "", /64 KiB/);
+  },
+);
+
 test(
   "needs-scope records screened evidence and preserves scope across retries",
   gitTestOptions,
@@ -5403,17 +5579,23 @@ test(
       goalHumanReviewReader(f.directory, () => [".github/**"]),
     );
     const protectedPath = ".github/workflows/test.yml";
+    const secondHumanPath = "protected.txt";
     const token = "sk-ant-" + "a".repeat(40);
     const scopeRequest = Buffer.from(
       JSON.stringify({
         outcome: "needs-scope",
-        paths: [protectedPath, "docs/in-scope.md", "package.json"],
+        paths: [
+          protectedPath,
+          "docs/in-scope.md",
+          secondHumanPath,
+          "package.json",
+        ],
         reason: `Need CI\r\n${token}`,
       }),
     );
     const masked = "Need CI\n［伏せ字］";
     const expected = {
-      paths: [protectedPath, "package.json"],
+      paths: [protectedPath, secondHumanPath],
       reasonDigest: createHash("sha256").update(masked).digest("hex"),
       reasonBytes: Buffer.byteLength(masked),
       humanReviewPaths: [protectedPath],
@@ -5424,8 +5606,21 @@ test(
       store,
       worker: () => harness,
       reviewer: harness,
+      protectedPaths: () => [secondHumanPath],
       host: {
-        async runWorker(_plan, id) {
+        async runWorker(plan, id) {
+          assert.match(plan.command.argv.join("\n"), /Task paths are the plan/);
+          assert.doesNotMatch(
+            plan.command.argv.join("\n"),
+            /Use needs-scope for any required change outside the Goal paths/,
+          );
+          const rules = plan.sandbox.readOnlyFiles?.find(
+            ({ path }) => path === "human-path-rules.json",
+          );
+          assert.ok(rules);
+          const info = JSON.parse(Buffer.from(rules.bytes).toString());
+          assert.deepEqual(info.humanReview.privatePatterns, [".github/**"]);
+          assert.deepEqual(info.protectedPaths, [secondHumanPath]);
           runs++;
           const changed = runs === 2;
           return {
@@ -5437,7 +5632,7 @@ test(
                 changed
                   ? [
                       {
-                        path: "out-of-scope.txt",
+                        path: secondHumanPath,
                         type: "file",
                         mode: 0o644,
                         data: Buffer.from("unexpected change"),
@@ -5511,7 +5706,7 @@ test(
     const afterRetry = await readOperatorTask(store, f.directory, taskId);
     assert.deepEqual(afterRetry?.failure?.scopeRequest, {
       ...detail?.failure?.scopeRequest,
-      observedPaths: ["out-of-scope.txt"],
+      observedPaths: [secondHumanPath],
     });
     const concierge = await readTaskFailure(
       { store, stateDirectory: f.directory },
@@ -5523,7 +5718,7 @@ test(
       scopeRequest: {
         paths: expected.paths,
         reason: { text: masked, masked: true },
-        observedPaths: ["out-of-scope.txt"],
+        observedPaths: [secondHumanPath],
       },
     });
     assert.equal(
@@ -5600,6 +5795,8 @@ test(
       const taskId = task(store, f.goalId, {
         budgets: { ...budgets, maxRetries: 0 },
       });
+      if (reason === "path-violation")
+        store.setScopeGrowth("off", "cli", f.goalId);
       const reportEnd = Buffer.concat([
         Buffer.from("\n\u202e\0\u2028\u2029"),
         Buffer.from([0xff]),
@@ -5732,7 +5929,7 @@ test(
         assert.ok(denial?.paths);
         assert.ok(detail && "rejectedPaths" in detail);
         assert.deepEqual(detail.rejectedPaths, [
-          { path: "<outside>.md", symlink: false, reason: "outside-goal" },
+          { path: "<outside>.md", symlink: false, reason: "scope-growth-off" },
         ]);
         const screen = async (...sources: readonly (string | Uint8Array)[]) => {
           if (sources.includes("<outside>.md"))
@@ -15797,6 +15994,119 @@ test(
   },
 );
 
+test("PR text explains an unavailable Goal diff", () => {
+  using state = orchestratorFixture("lo-publish-no-goal-diff-");
+  const { store } = state;
+  const id = goal(store);
+  const text = buildGoalPullRequest(
+    store,
+    store.getGoal(id)!,
+    "a".repeat(40),
+    undefined,
+    null,
+  );
+  assert.match(
+    text.body,
+    /PR 作成時に Goal の範囲外の変更一覧を取得できませんでした/,
+  );
+  assert.doesNotMatch(text.body, /Goal の範囲外の変更（グレー）/);
+});
+
+test(
+  "out-of-Goal changes are audited, reviewed, integrated and listed in the PR",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-goal-scope-advisory-");
+    const { store } = state;
+    const path = "follow-up.md";
+    const outsideGoal = (
+      files: readonly { path: string; bytes: Uint8Array }[],
+    ) =>
+      JSON.parse(
+        Buffer.from(
+          files.find(({ path }) => path === "outside-goal.json")!.bytes,
+        ).toString(),
+      );
+    let reviews = 0;
+    let approvals = 0;
+    const f = stage3Fixture(
+      state,
+      { integration: "agent" },
+      "pass",
+      {
+        async runReviewer(plan, id) {
+          assert.deepEqual(outsideGoal(plan.sandbox.readOnlyFiles ?? []), [
+            path,
+          ]);
+          approvals++;
+          return {
+            id,
+            outcome: "ok",
+            response: Buffer.from(
+              JSON.stringify({ result: '{"decision":"approve","reasons":[]}' }),
+            ),
+          };
+        },
+      },
+      undefined,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      undefined,
+      false,
+      {
+        path,
+        onReview(files) {
+          assert.deepEqual(outsideGoal(files), [path]);
+          const grants = files.find(
+            ({ path }) => path === "scope-grants.json",
+          )!;
+          assert.partialDeepStrictEqual(
+            JSON.parse(Buffer.from(grants.bytes).toString()),
+            [
+              {
+                path,
+                categories: ["goal-scope-outside", "unmarked-uniform-gate"],
+              },
+            ],
+          );
+          reviews++;
+        },
+      },
+    );
+    await f.work.drain();
+    assert.equal(reviews, 1);
+    assert.equal(approvals, 1);
+    assert.equal(store.getTask(f.taskId)?.status, "succeeded");
+    assert.equal(f.bareGit(["show", `${f.ref}:${path}`]), "Scope grant");
+    const gray = store
+      .listEvents({ subjectId: f.taskId, limit: 50 })
+      .find(
+        ({ kind, data }) =>
+          kind === "policy.gray-allowed" &&
+          (data as { category?: string }).category === "goal-scope-outside",
+      );
+    assert.partialDeepStrictEqual(gray?.data, { paths: [path] });
+    const remote = fakePublishRemote();
+    const publisher = new GoalPublisher(
+      store,
+      f.directory,
+      f.repoRoot,
+      remote.provider,
+      { enabled: true },
+    );
+    await publisher.publish(f.goalId, store.goalIntegrationHead(f.goalId)!);
+    const body = remote.files[0]!.body;
+    assert.match(body, /Goal の範囲外の変更（グレー）\n\n    follow-up\.md/);
+    assert.match(body, /この一覧は PR 作成時点の差分です/);
+    assert.doesNotMatch(body, /docs\/a\.md/);
+  },
+);
+
 test(
   "integration ignores proposal-granted paths without host journal confirmation",
   gitTestOptions,
@@ -15975,7 +16285,6 @@ test(
 );
 
 const scopeStopCases = [
-  ["outside-goal", { path: "outside/file", newMode: "100644" }],
   ["symlink", { path: "docs/link", newMode: "120000", oldMode: "000000" }],
   ["gitlink", { path: "docs/submodule", newMode: "160000", oldMode: "000000" }],
   ["type-change", { path: "docs/link", newMode: "120000", oldMode: "100644" }],
@@ -15983,30 +16292,57 @@ const scopeStopCases = [
   ["invalid-path", { path: "docs/../file", newMode: "100644" }],
   ["git-control", { path: "docs/.GIT/config", newMode: "100644" }],
   ["git-control", { path: ".github/workflows/work.yml", newMode: "100644" }],
-  ["git-control", { path: "docs/.gitmodules", newMode: "100644" }],
+  ["git-control", { path: ".gitmodules", newMode: "100644" }],
   ["git-control", { path: "docs/.gitattributes", newMode: "100644" }],
   [
     "human-review",
     { path: ".agent-bootstrap/project.json", newMode: "100644" },
   ],
-  ["protected", { path: "docs/protected.md", newMode: "100644" }],
+  ["protected", { path: "protected.md", newMode: "100644" }],
   ["case-collision", { path: "docs/FILE", newMode: "100644" }],
   ["credential", { path: "docs/credential.txt", newMode: "100644" }],
 ] as const;
+
+test("scope diagnostics omit allowed Task paths outside the Goal", async () => {
+  using state = orchestratorFixture("lo-scope-allowed-task-path-");
+  const { store } = state;
+  const goalId = goal(store);
+  const taskId = task(store, goalId, {
+    paths: ["planned.md", "planned-link", "planned-special"],
+    budgets: { ...budgets, maxRetries: 0 },
+  });
+  const { executor } = fixture({
+    async changes() {
+      return [
+        { path: "planned.md", newMode: "100644" },
+        { path: "planned-link", newMode: "120000", target: "planned.md" },
+        { path: "planned-special", newMode: "160000" },
+        { path: "denied.md", newMode: "100644" },
+      ];
+    },
+    async journalScopeGrant() {
+      assert.fail("Denied candidate reached the journal");
+    },
+  });
+  store.setScopeGrowth("off", "cli", goalId);
+  await runTask(store, executor, taskId);
+  assert.deepEqual(
+    store
+      .taskPathViolations(taskId)
+      ?.map(({ path, reason }) => ({ path, reason })),
+    [
+      { path: "planned-link", reason: "symlink" },
+      { path: "planned-special", reason: "gitlink" },
+      { path: "denied.md", reason: "scope-growth-off" },
+    ],
+  );
+});
 
 for (const [reason, change] of scopeStopCases) {
   test(`scope growth denies ${change.path} for ${reason}`, async () => {
     using state = orchestratorFixture("lo-scope-grants-");
     const { store } = state;
-    const goalId = goal(
-      store,
-      {},
-      "base",
-      undefined,
-      change.path.startsWith(".github/")
-        ? ".github/"
-        : ".agent-bootstrap/project.json",
-    );
+    const goalId = goal(store, {}, "base", undefined, undefined);
     const taskId = task(store, goalId, {
       paths: ["docs/a.md"],
       budgets: { ...budgets, maxRetries: 0 },
@@ -16019,7 +16355,7 @@ for (const [reason, change] of scopeStopCases) {
         return {
           collisions: new Set(["docs/FILE"]),
           credentials: new Set(["docs/credential.txt"]),
-          protectedPaths: new Set(["docs/protected.md"]),
+          protectedPaths: new Set(["docs/protected.md", "protected.md"]),
         };
       },
       async journalScopeGrant() {
@@ -16099,7 +16435,7 @@ for (const gate of [
     }
     const { executor } = fixture({
       async changes() {
-        return [{ path: "docs/follow-up.md", newMode: "100644" }];
+        return [{ path: "outside.md", newMode: "100644" }];
       },
       async journalScopeGrant() {
         assert.fail("Denied candidate reached the journal");
@@ -16170,6 +16506,7 @@ for (const failureKind of ["gray-write", "journal"] as const) {
     using state = orchestratorFixture("lo-scope-grants-");
     const { store } = state;
     const goalId = goal(store);
+    store.setProjectDefaults({ "task-registration": "agent" }, origin);
     const taskId = task(store, goalId, {
       paths: ["docs/a.md"],
       budgets: { ...budgets, maxRetries: 0 },
@@ -16182,7 +16519,7 @@ for (const failureKind of ["gray-write", "journal"] as const) {
     `);
     const { executor, calls } = fixture({
       async changes() {
-        return [{ path: "docs/follow-up.md", newMode: "100644" }];
+        return [{ path: "outside.md", newMode: "100644" }];
       },
       async journalScopeGrant() {
         assert.equal(failureKind, "journal");

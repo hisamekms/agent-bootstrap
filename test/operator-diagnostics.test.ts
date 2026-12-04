@@ -360,7 +360,7 @@ test("rejected paths are bounded and escaped per attempt and on final Task failu
   assert.equal(rejections, 2);
   const first = JSON.parse(await show("show-execution", ids[0]!));
   assert.deepEqual(first.result.rejectedPaths, [
-    { path: "first/reject", symlink: false, reason: "outside-goal" },
+    { path: "first/reject", symlink: false, reason: "candidate-denied" },
   ]);
   const last = JSON.parse(await show("show-execution", ids[1]!));
   assert.equal(last.result.code, "path-violation");

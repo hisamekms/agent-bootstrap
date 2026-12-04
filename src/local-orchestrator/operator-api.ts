@@ -230,6 +230,7 @@ export type TaskSupersedePreview = ReturnType<
   >;
   goalPaths: readonly string[];
   contradictions: readonly SupersedeContradiction[];
+  inheritedHumanReviewPaths?: readonly string[];
   addedFiles: readonly {
     path: string;
     humanReview: boolean;
@@ -698,8 +699,16 @@ export async function operatorAction(
         paths: task.content.paths,
       };
       const goalPaths = goal.content.scope.paths;
+      const { addedPaths: addedScopePaths, outsideGoalScope } =
+        preview.scopeDelta;
+      const added = new Set(addedScopePaths);
       const humanReview = new Set(
-        store.matchHumanReviewPaths(preview.scopeDelta.addedPaths),
+        store.matchHumanReviewPaths([
+          ...new Set([...addedScopePaths, ...outsideGoalScope]),
+        ]),
+      );
+      const inheritedHumanReviewPaths = outsideGoalScope.filter(
+        (path) => !added.has(path) && humanReview.has(path),
       );
       const result: TaskSupersedePreview = {
         ...preview,
@@ -709,7 +718,8 @@ export async function operatorAction(
           preview.content,
           preview.scopeDelta.addedPaths,
         ),
-        addedFiles: preview.scopeDelta.addedPaths.map((path) => ({
+        ...(inheritedHumanReviewPaths.length && { inheritedHumanReviewPaths }),
+        addedFiles: addedScopePaths.map((path) => ({
           path,
           humanReview: humanReview.has(path),
           caution: supersedePathNeedsCaution(path),

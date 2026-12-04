@@ -125,6 +125,7 @@ const failureLabels = new Map([
   ["needs-scope", "範囲外のファイルが必要"],
   ["path-violation", "パス違反"],
   ["prompt-too-large", "入力サイズ超過"],
+  ["worker-path-rules-too-large", "Worker のパスルールが 64 KiB を超過"],
   ["rate-limited", "利用頻度の上限"],
   ["review-concern", "レビューで指摘あり"],
   ["revision-limit", "修正回数の上限"],
@@ -167,3 +168,6 @@ export const environmentUpdateDisabledReason =
 
 export const workerNeedsScopeReason =
   "Worker が範囲外のファイルを求めています。内容を確かめ、必要なら範囲を足して置き換えてください。";
+
+export const workerPathRulesTooLargeReason =
+  "Worker のパスルールが 64 KiB を超えています。保護パス、human-review のパターン、または委任ルールを減らして再試行してください。";

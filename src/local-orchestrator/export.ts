@@ -92,6 +92,7 @@ const failureCodes = [
   "path-violation",
   "policy-loosening",
   "prompt-too-large",
+  "worker-path-rules-too-large",
   "queue-full",
   "read-failed",
   "recycled",

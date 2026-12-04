@@ -17,6 +17,7 @@ export const scopeRequestInvalidCauses = [
   "invalid-paths",
   "directory-path",
   "all-in-scope",
+  "no-human-rule",
   "invalid-reason",
   "credential",
   "evidence-unavailable",
@@ -62,6 +63,7 @@ export async function validateScopeRequest(
   taskPaths: readonly string[] | undefined,
   treePaths: Iterable<string>,
   scan: CredentialScanner = builtInCredentialScanner,
+  humanPaths?: (paths: readonly string[]) => readonly string[],
 ): Promise<
   | { status: "valid"; paths: string[]; reason: string }
   | { status: "invalid"; cause: ScopeRequestInvalidCause }
@@ -107,7 +109,9 @@ export async function validateScopeRequest(
     const masked = await maskCredentials(reason, [], scan);
     if (!masked) return invalid("credential");
     await scan(masked.text, JSON.stringify(masked.text));
-    return { status: "valid", paths: requested, reason: masked.text };
+    const eligible = humanPaths?.(requested) ?? requested;
+    if (!eligible.length) return invalid("no-human-rule");
+    return { status: "valid", paths: [...eligible], reason: masked.text };
   } catch {
     return invalid("credential");
   }

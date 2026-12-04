@@ -37,7 +37,10 @@ import {
   parseCodexWorkerReport,
 } from "../src/codex-exec.ts";
 import { EgressPolicy, HOST_SERVICE_NAME } from "../src/egress-policy.ts";
-import { workerScopeRequestInstruction } from "../src/sandbox-runtime.ts";
+import {
+  workerHumanPathRulesPrompt,
+  workerScopeRequestInstruction,
+} from "../src/sandbox-runtime.ts";
 import {
   COORDINATOR_TOOLS,
   coordinatorPrompt,
@@ -550,6 +553,11 @@ test("only tree Worker commands include the scope request instructions", () => {
   });
   // Both harnesses embed the instruction in single quotes.
   assert.ok(!workerScopeRequestInstruction.includes("'"));
+  assert.match(
+    workerScopeRequestInstruction,
+    /human-review and protected paths/,
+  );
+  assert.doesNotMatch(workerScopeRequestInstruction, /outside the Goal scope/);
   assert.ok(
     workerScopeRequestInstruction.includes(
       "/tmp/agent-bootstrap/needs-scope.json",
@@ -568,8 +576,29 @@ test("only tree Worker commands include the scope request instructions", () => {
           command.argv[2]!.includes(workerScopeRequestInstruction),
           role === "Worker" && scopeRequest === true,
         );
+        assert.equal(
+          command.argv[2]!.includes(workerHumanPathRulesPrompt),
+          role === "Worker" && scopeRequest === true,
+        );
       }
     }
+  }
+});
+
+test("Codex inlines Goal scope review evidence", () => {
+  const codex = codexRoleHarness(
+    { endpoint: { kind: "host-port", port: 8080 }, model: "gpt-6.2-sol" },
+    [],
+  );
+  const task = { prompt: "do it", timeoutMs: 1000 };
+  for (const mode of [undefined, "approval"] as const) {
+    const command = codex.command({
+      ...task,
+      role: "Reviewer",
+      ...(mode && { mode }),
+    });
+    assert.match(command.argv[2]!, /for input in [^\n]*outside-goal\.json/);
+    assert.match(command.argv[2]!, /--- BEGIN \$input \$nonce ---/);
   }
 });
 

@@ -16,7 +16,8 @@ export const scopeGrowthReasons = {
     "Execution remains subject to the VM or a host-check approval.",
   "environment-key":
     "The active environment adapter rebuilds under its existing restrictions.",
-  "many-grants": "The granted files remain inside the approved Goal.",
+  "many-grants": "The candidate needs a large number of path grants.",
+  "goal-scope-outside": "The change is outside the Goal’s declared intent.",
   "unmarked-uniform-gate": "The uniform gate does not bind scope growth.",
 } as const;
 
@@ -99,7 +100,6 @@ export function scopeTreeTypeChanges(
 
 export function scopeStop(
   { path, oldMode = "000000", newMode }: ScopeChange,
-  goalPaths: readonly string[],
   facts: ScopeGrowthFacts,
 ): PathViolationReason | undefined {
   if (facts.credentials?.has(path)) return "credential";
@@ -118,7 +118,6 @@ export function scopeStop(
   } catch {
     return "invalid-path";
   }
-  if (!allowsPath(goalPaths, path)) return "outside-goal";
   const kind = (mode: string) => mode.slice(0, 2);
   if (oldMode === "160000" || newMode === "160000") return "gitlink";
   if (
@@ -150,7 +149,7 @@ export function classifyScopeGrowth(
   const denied: { path: string; reason: PathViolationReason }[] = [];
   for (const change of changes) {
     const { path, oldMode, newMode } = change;
-    const stop = scopeStop(change, goalPaths, facts);
+    const stop = scopeStop(change, facts);
     const policy = stop ? undefined : policyFor(path);
     const reason =
       stop ??
@@ -168,6 +167,7 @@ export function classifyScopeGrowth(
       continue;
     }
     const categories: ScopeGrowthCategory[] = [];
+    if (!allowsPath(goalPaths, path)) categories.push("goal-scope-outside");
     if (newMode === "000000") categories.push("deletion");
     if (
       ((!oldMode || oldMode === "000000" || oldMode === "100644") &&

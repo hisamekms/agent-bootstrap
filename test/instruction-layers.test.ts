@@ -414,7 +414,7 @@ test("human review protects instruction paths by default and adds private patter
   using fixture = bareFixture();
   let privatePatterns: readonly string[] = [];
   const reader = goalHumanReviewReader(fixture.root, () => privatePatterns);
-  assert.deepEqual(DEFAULT_HUMAN_REVIEW_PATHS, [
+  assert.deepEqual(DEFAULT_HUMAN_REVIEW_PATHS.slice(0, 5), [
     "AGENTS.md",
     ".agent-bootstrap",
     ".agent-bootstrap/project.json",
@@ -457,6 +457,46 @@ test("human review protects instruction paths by default and adds private patter
     "docs/AGENTS.md",
   ]);
   assert.throws(() => reader(base, restore, undefined, "0".repeat(40)));
+});
+
+test("default human review covers host and CI configuration", () => {
+  using fixture = bareFixture();
+  const base = fixture.commit();
+  const paths = [
+    ".claude/settings.json",
+    ".claude/hooks/setup.sh",
+    ".mcp.json",
+    "CLAUDE.md",
+    ".envrc",
+    ".husky/pre-commit",
+    "lefthook.yml",
+    ".lefthook.yml",
+    ".vscode/tasks.json",
+    ".vscode/settings.json",
+    ".circleci/config.yml",
+    ".gitlab-ci.yml",
+    ".buildkite/pipeline.yml",
+    ".pre-commit-config.yaml",
+    ".devcontainer/devcontainer.json",
+  ];
+  for (const path of [...paths, ".vscode/extensions.json", "docs/CLAUDE.md"])
+    fixture.write(path, "fixture");
+  const head = fixture.commit(".");
+  const reader = goalHumanReviewReader(fixture.root, () => []);
+  assert.equal(reader.enabled?.(base, head), true);
+  assert.deepEqual(reader(base, head), paths.sort());
+  const directoryEntries = [
+    ".claude",
+    ".husky",
+    ".vscode",
+    ".circleci",
+    ".buildkite",
+    ".devcontainer",
+  ];
+  assert.deepEqual(
+    reader.matchPaths?.([...directoryEntries, ".vscode/extensions.json"]),
+    directoryEntries,
+  );
 });
 
 test("default review protects exact instruction ancestors and leaves unrelated files eligible", () => {

@@ -4,6 +4,7 @@ import {
   MODEL_COMMAND_TIMEOUT_MS,
   permitsProviderHeader,
   SANDBOX_COMMAND_INPUT_LIMIT,
+  workerHumanPathRulesPrompt,
   workerScopeRequestInstruction,
   type SandboxCommand,
   type SandboxProvider,
@@ -711,6 +712,8 @@ $(cat /review/review-notes.txt)"
 $(cat /review/operator-instruction.txt)"
     fi`
       : "";
+  const humanPathRules =
+    worker && task.scopeRequest ? workerHumanPathRulesPrompt : "";
   const usageOutput =
     worker && (task.reportWorkerUsage || configWorker || secretFile)
       ? `if test "$(wc -c < /tmp/claude-out.json)" -le 65536; then
@@ -782,6 +785,7 @@ ${
 
     ${reviewNotes}
     ${operatorInstruction}
+    ${humanPathRules}
     ${placeholderCleanup ? 'placeholder_cleanup="$2"' : ""}
     ${placeholderCleanup && task.baseUrl ? 'tool_base_url="$3"' : ""}
     permission_mode=${credential ? tools.mode : "default"}
