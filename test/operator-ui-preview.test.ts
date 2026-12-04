@@ -278,23 +278,23 @@ test("preview fixtures cover Workplace panes and keep answers in memory", () => 
   const limited = methods["problem.list"]({}).find(
     (row) => "retryBeyondLimit" in row && row.retryBeyondLimit,
   );
-  assert.ok(limited?.taskId && limited.expectedRetries === 3);
+  assert.ok(limited?.taskId && limited.expectedRetries === 6);
   const overrideTaskId = limited.taskId;
   const taskParams = { id: overrideTaskId };
   assert.deepEqual(methods["task.get"](taskParams).retryBeyondLimit, {
-    limit: 3,
-    retries: 3,
+    limit: 6,
+    retries: 6,
     overrides: 0,
-    overrideLimit: 3,
+    overrideLimit: 6,
   });
   assert.equal(
     methods["task.retry"]({
       ...taskParams,
-      expectedRetries: 3,
+      expectedRetries: 6,
       beyondLimit: true,
-      confirm: `retry-beyond-limit ${overrideTaskId} 3`,
+      confirm: `retry-beyond-limit ${overrideTaskId} 6`,
     }).retries,
-    4,
+    7,
   );
   assert.equal(methods["task.get"](taskParams).retryBeyondLimit, undefined);
   assert.ok(

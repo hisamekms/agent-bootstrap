@@ -62,7 +62,7 @@ export function isExecutorFailureReason(
   return executorFailureReasons.some((reason) => reason === value);
 }
 /** Revised candidates allowed after the first one. */
-export const MAX_REVISIONS = 3;
+export const MAX_REVISIONS = 6;
 const sha256 = (data: Uint8Array | string) =>
   createHash("sha256").update(data).digest("hex");
 

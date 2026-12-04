@@ -6,6 +6,8 @@ import { isCodexFailureCode, type CodexFailureCode } from "./codex-exec.ts";
 import {
   CLAUDE_MANAGED_PATH,
   RESEARCH_QUESTION_MAX_BYTES,
+  CLAUDE_MAX_TURNS,
+  type ClaudeActorMetrics,
 } from "./claude-code.ts";
 import {
   CLAUDE_FAILURE_CODES,
@@ -122,6 +124,9 @@ type AuditDetail =
       readonly mounts?: readonly AuditMount[];
     }
   | { readonly code: ClaudeFailureCode | CodexFailureCode }
+  | (ClaudeActorMetrics & {
+      readonly code?: ClaudeFailureCode | CodexFailureCode;
+    })
   | {
       readonly event: "siwc-refresh";
       readonly status: "started" | "ok";
@@ -1101,18 +1106,38 @@ function parseAuditDetail(
   }
   if (
     present &&
-    claudeRole &&
-    kind === "invocation.finished" &&
-    outcome === "failed"
+    (claudeRole || role === "Coordinator") &&
+    kind === "invocation.finished"
   ) {
-    const { code } = dataFields(value, ["code"]);
-    if (role === "Worker" && isCodexFailureCode(code)) return { code };
+    const { code, maxTurns, numTurns, durationMs } = dataFields(value, [
+      "code",
+      "maxTurns",
+      "numTurns",
+      "durationMs",
+    ]);
+    let metrics: ClaudeActorMetrics | undefined;
+    if (
+      maxTurns !== undefined ||
+      numTurns !== undefined ||
+      durationMs !== undefined
+    ) {
+      if (role === "Concierge") return invalidEvent();
+      metrics = {
+        maxTurns: integer(maxTurns, 1, CLAUDE_MAX_TURNS),
+        numTurns: numTurns === null ? null : integer(numTurns, 0, 10_000),
+        durationMs: integer(durationMs, 0, 86_400_000),
+      };
+    }
+    if (code === undefined && metrics) return metrics;
+    if (!claudeRole || outcome !== "failed") return invalidEvent();
+    if (role === "Worker" && isCodexFailureCode(code))
+      return { ...metrics, code };
     if (
       stored &&
       RETIRED_CLAUDE_FAILURE_CODES.some((retired) => retired === code)
     )
       return { code: enumField(code, RETIRED_CLAUDE_FAILURE_CODES) };
-    return { code: enumField(code, CLAUDE_FAILURE_CODES) };
+    return { ...metrics, code: enumField(code, CLAUDE_FAILURE_CODES) };
   }
   if (
     present &&

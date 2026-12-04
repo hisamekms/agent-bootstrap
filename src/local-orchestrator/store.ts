@@ -559,7 +559,7 @@ export interface ResearchLimits {
   readonly maxCalls?: number;
   readonly maxConcurrent?: number;
 }
-const defaultResearchLimits = { maxCalls: 8, maxConcurrent: 1 } as const;
+const defaultResearchLimits = { maxCalls: 32, maxConcurrent: 1 } as const;
 const processStartedAt = new Date(performance.timeOrigin).toISOString();
 
 export interface ResearchRequest {
@@ -701,8 +701,8 @@ const refsMigration = `
     .join("")}
 `;
 const inboxSeenSchema = "CREATE TABLE inbox_seen (id TEXT PRIMARY KEY) STRICT;";
-export const MAX_TASK_RETRIES = 3;
-export const MAX_TASK_RETRY_OVERRIDES = 3;
+export const MAX_TASK_RETRIES = 6;
+export const MAX_TASK_RETRY_OVERRIDES = 6;
 type TaskRetryOverride = { confirm: string };
 const proposalColumnsSql = `
     id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('goal', 'task', 'integration', 'host-check')),

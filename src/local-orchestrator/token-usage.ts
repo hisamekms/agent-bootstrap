@@ -1,18 +1,37 @@
-import { readClaudeRunMetrics, type ClaudeCodeResult } from "../claude-code.ts";
+import {
+  readClaudeRunMetrics,
+  type ClaudeActorMetrics,
+  type ClaudeCodeResult,
+} from "../claude-code.ts";
 
-export function sumRunMetrics(runs: readonly (ClaudeCodeResult | null)[]) {
+export type ClaudeUsageResult = ReturnType<typeof readClaudeRunMetrics> & {
+  maxTurns?: number;
+};
+
+export function actorRunMetrics(
+  result: ClaudeCodeResult | null,
+  metrics?: ClaudeActorMetrics,
+): ClaudeUsageResult {
+  return { ...readClaudeRunMetrics(result), ...metrics };
+}
+
+export function sumRunMetrics(runs: readonly ClaudeUsageResult[]) {
   // A retry with missing metrics makes the corresponding total unavailable.
   const total = (key: keyof ReturnType<typeof readClaudeRunMetrics>) => {
     if (!runs.length) return null;
     let sum = 0;
     for (const run of runs) {
-      const value = run?.[key];
+      const value = run[key];
       if (value == null) return null;
       sum += value;
     }
     return sum;
   };
   return {
+    ...(runs[0]?.maxTurns !== undefined &&
+      runs.every((run) => run.maxTurns === runs[0]?.maxTurns) && {
+        maxTurns: runs[0].maxTurns,
+      }),
     costUsd: total("costUsd"),
     numTurns: total("numTurns"),
     durationMs: total("durationMs"),

@@ -138,6 +138,7 @@ import {
   type OrchestratorStore,
 } from "./store.ts";
 import {
+  actorRunMetrics,
   emptyTokenUsage,
   reportedUsage,
   type TokenUsage,
@@ -149,6 +150,7 @@ type TaskHost = Pick<
   "runWorker" | "runReviewer" | "runVerification"
 >;
 type ActorResult = Partial<ReturnType<typeof readClaudeRunMetrics>> & {
+  maxTurns?: number;
   failure?: ActorFailure | undefined;
   outcome?: string;
   code?: string;
@@ -781,6 +783,7 @@ export function createTaskExecutor(options: {
             ...runOptions,
             taskExecution: true,
           });
+          Object.assign(workerResult, run.claudeMetrics);
           workerResult.failure = run.failure;
           workerResult.outcome = run.outcome;
           if (run.code) workerResult.code = run.code;
@@ -807,7 +810,10 @@ export function createTaskExecutor(options: {
           if (reviewer.harness === "claude") {
             const result = parseClaudeCodeResult(run.response);
             Object.assign(reviewerResult, reportedUsage(result));
-            Object.assign(reviewerResult, readClaudeRunMetrics(result));
+            Object.assign(
+              reviewerResult,
+              actorRunMetrics(result, run.claudeMetrics),
+            );
             if (result?.isError) reviewerResult.isError = true;
           }
           return run;
@@ -1642,6 +1648,7 @@ export async function runTask(
           ? {}
           : { revision: observed.revision }),
         ...readClaudeRunMetrics(observed),
+        ...(observed.maxTurns !== undefined && { maxTurns: observed.maxTurns }),
         tokens: mode === "verification" ? 0 : (observed.tokens ?? null),
         usage:
           mode === "verification"

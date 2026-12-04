@@ -2469,13 +2469,13 @@ test("Researcher withholds malformed reports and credential matches", async (t) 
       "credential-leak",
     ],
     [
-      JSON.stringify({ report: "界".repeat(8193), sources: [] }),
+      JSON.stringify({ report: "界".repeat(21846), sources: [] }),
       "config-invalid",
     ],
     [
       JSON.stringify({
         report: "",
-        sources: Array(33).fill({ url: "https://example.com", title: "" }),
+        sources: Array(65).fill({ url: "https://example.com", title: "" }),
       }),
       "config-invalid",
     ],
@@ -2536,6 +2536,18 @@ test("Researcher withholds malformed reports and credential matches", async (t) 
     });
     assert.ok(!JSON.stringify(events).includes(callerSecret));
   }
+  const fullReport = {
+    report: "界".repeat(21845) + "x",
+    sources: Array(64).fill({ url: "https://example.com", title: "Source" }),
+  };
+  answer = JSON.stringify(fullReport);
+  const full = await host.runResearcher(researchInput);
+  assert.equal(full.outcome, "ok");
+  assert.deepEqual(
+    JSON.parse(Buffer.from(full.response!).toString()),
+    fullReport,
+  );
+
   exitCode = 1;
   answer = "ordinary process failure";
   const failed = await host.runResearcher(researchInput);
@@ -2708,6 +2720,10 @@ function assertResearchCommand(
     assert.ok(
       Number(script.match(/MCP_TOOL_TIMEOUT=(\d+)/)?.[1]) >
         RESEARCH_LIFETIME_MS,
+    );
+    // A maximum framed report must fit the actor's MCP output budget.
+    assert.ok(
+      Number(script.match(/MAX_MCP_OUTPUT_TOKENS=(\d+)/)?.[1]) >= 100_000,
     );
   } else {
     for (const flag of [
@@ -3024,7 +3040,9 @@ test("secret-file runs omit the research host service, client and tool by defaul
         return {
           status: "exited",
           exitCode: 0,
-          stdout: Buffer.from('{"result":"Approved"}'),
+          stdout: Buffer.from(
+            '{"result":"Approved","num_turns":2,"duration_ms":1234}',
+          ),
           stderr: Buffer.alloc(0),
         };
       },
@@ -3055,6 +3073,12 @@ test("secret-file runs omit the research host service, client and tool by defaul
     },
   );
   assert.equal(run.outcome, "ok");
+  assert.deepEqual(run.claudeMetrics, {
+    maxTurns: 2,
+    numTurns: 2,
+    durationMs: 1234,
+  });
+  assert.deepEqual(observed.db.read(run.id).at(-1)?.detail, run.claudeMetrics);
 });
 
 test("secret-file research screens the granted value and adds only its host service", async (t) => {

@@ -234,11 +234,12 @@ test("a Task command follows the approved budget up to the Task ceiling", () => 
       taskLifetimeMs(timeoutMs) >= timeoutMs + TASK_LIFETIME_GRACE_MS,
       String(timeoutMs),
     );
-  // Short budgets keep the earlier 300-second model-role lifetime.
-  assert.equal(taskLifetimeMs(1000), 300_000);
-  assert.equal(taskLifetimeMs(240_000), 300_000);
-  assert.equal(taskLifetimeMs(1_350_000), 1_410_000);
-  assert.equal(taskLifetimeMs(TASK_EXECUTION_LIMIT_MS), 3_660_000);
+  // Short budgets keep the 20-minute model-role lifetime.
+  assert.equal(taskLifetimeMs(1000), 1_200_000);
+  assert.equal(taskLifetimeMs(240_000), 1_200_000);
+  assert.equal(taskLifetimeMs(1_350_000), 1_650_000);
+  assert.equal(taskLifetimeMs(TASK_EXECUTION_LIMIT_MS), 3_900_000);
+  assert.equal(taskLifetimeMs(TASK_EXECUTION_LIMIT_MS, "Worker"), 3_660_000);
 });
 const model = "claude-fixture";
 const harness = claudeRoleHarness({
@@ -274,6 +275,7 @@ function goal(
   profile: TaskContent["profile"] = "base",
   title = "Goal",
   extraPath?: string,
+  goalBudgets = budgets,
 ) {
   return approve(
     store,
@@ -290,7 +292,7 @@ function goal(
           profiles: [profile],
           actors: ["Executor"],
           maxTasks: 8,
-          budgets,
+          budgets: goalBudgets,
         },
         ...(policies ? { policies } : {}),
       },
@@ -689,6 +691,35 @@ test("integration approval shows the explicit default and omits superseded Goal 
       .filter((row) => row.kind === "integration").length,
     1,
   );
+});
+
+test("Task with a higher retry budget can run six revisions", async () => {
+  using state = orchestratorFixture("lo-tasks-");
+  const { store } = state;
+  const revisionBudgets = { ...budgets, maxRetries: 10 };
+  const goalId = goal(
+    store,
+    undefined,
+    "base",
+    "Goal",
+    undefined,
+    revisionBudgets,
+  );
+  const id = task(store, goalId, { budgets: revisionBudgets });
+  const { executor, calls } = fixture({
+    async review(_id, observed) {
+      observed.tokens = 0;
+      calls.push("review");
+      return { ...pin, review: "revise" };
+    },
+  });
+  await runner(store, executor).drain();
+  assert.equal(store.getTask(id)?.attempts, 7);
+  assert.equal(calls.filter((call) => call === "revise").length, 6);
+  assert.deepEqual(failure(store, id), {
+    status: "failed",
+    code: "revision-limit",
+  });
 });
 
 test("revision and path violations share the retry cap", async () => {
@@ -2274,7 +2305,7 @@ for (const scenario of [
             async runWorker(plan, id, _context, runOptions) {
               assert.equal(runOptions?.taskExecution, true);
               assert.equal(plan.command.timeoutMs, 300_000);
-              assert.equal(plan.sandbox.maxLifetimeMs, 360_000);
+              assert.equal(plan.sandbox.maxLifetimeMs, 1_200_000);
               revisionNote = plan.sandbox.readOnlyFiles?.find(
                 ({ path }) => path === "review-notes.txt",
               )?.bytes;

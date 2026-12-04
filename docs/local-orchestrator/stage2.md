@@ -60,7 +60,7 @@ when drafting a Task that names a directory. A changed symlink's
 normalized target must fit the Task's paths when resolved from the link's
 directory. A path rejection records `path-violation` and can start a
 revision. Verification failures and Reviewer requests for changes share
-the same retry budget, capped at three revisions. Every Executor Task
+the same retry budget, capped at six revisions. Every Executor Task
 that reaches review uses an automatic Reviewer run. Planners may mention
 review in acceptance criteria and can create Executor Tasks.
 
@@ -116,7 +116,7 @@ ends sessions and marks unfinished executions and running Tasks
 `failed` with code `interrupted`. An operator can use the terminal-only
 `retry-task <taskId>` command to re-register a failed Task. The host
 records each retry as `task.retried` in the same transaction and allows
-up to three per Task. The scheduler applies the usual eligibility checks.
+up to six per Task. The scheduler applies the usual eligibility checks.
 Each event records a budget reset. Only executions queued after the
 latest retry event count toward the current window. The CLI
 `show <taskId>` and Host API `get_goal` show both the current window and
@@ -124,6 +124,12 @@ the lifetime token total. CLI and Host API `status` show usage for recent
 Tasks and executions. CLI `show-execution` shows the execution's usage
 and budget comparison. Older results retain their originally recorded
 counts.
+
+Claude invocations also record the configured `maxTurns`, reported `numTurns`
+and duration, including in secret-file mode. When the CLI produces no usable
+result, turns are unavailable and the host records elapsed command time.
+A Planner execution with two invocations retains the total turns and duration
+when available. Its `maxTurns` is the limit for each invocation.
 
 A passing review creates one `integration` proposal and atomically sets
 the Task to `awaiting-integration`. The proposal binds the branch, base,

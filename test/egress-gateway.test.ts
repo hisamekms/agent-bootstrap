@@ -948,74 +948,80 @@ test("public HTTPS audits DNS and CONNECT and checks the address after rebinding
   );
 });
 
-test("public DNS caps lifetime admissions including expired pins and queries awaiting audit", async (t) => {
-  const resolved: string[] = [];
-  let expireFirst = false;
-  const { audit, send, replies } = await dnsFixture(
-    t,
-    async (name, qtype) => {
-      resolved.push(name);
-      return [
-        {
-          address: qtype === 1 ? "93.184.215.14" : "2606:4700::1111",
-          ttl: expireFirst && name === "site-0.example.com" ? 0 : 120,
-        },
-      ];
-    },
-    {
-      policy: new EgressPolicy({
-        allow: [{ hostname, port: 443 }],
-        publicHttps: true,
-      }),
-      limits: { attemptBurst: 300, maxNetworkRows: 300 },
-    },
-  );
-  for (let i = 0; i < 255; i++) {
-    send(question(`site-${i}.example.com`));
-    const messages = await replies(i + 1, 1000);
-    assert.equal(messages[i]!.readUInt16BE(6), 1);
-  }
-
-  const heldName = "last.example.com";
-  const overflow = "overflow.example.com";
-  const pendingAudit = Promise.withResolvers<void>();
-  audit.dns = () =>
-    audit.queries.at(-1)?.qname === heldName ? pendingAudit.promise : undefined;
-  send(question(heldName));
-  send(question(heldName.toUpperCase(), 28));
-  send(question(overflow));
-  send(question(hostname));
-  try {
-    const messages = await replies(257, 1000);
-    assert.equal(messages[255]![3]! & 15, 5);
-    assert.equal(messages[256]!.readUInt16BE(6), 1);
-    assert.ok(!resolved.includes(overflow));
-    assert.deepEqual(
-      audit.queries
-        .filter((query) => query.qname === overflow)
-        .map(({ decision, reasonCode, responseCode }) => [
-          decision,
-          reasonCode,
-          responseCode,
-        ]),
-      [["deny", "capacity", "REFUSED"]],
+test(
+  "public DNS caps lifetime admissions including expired pins and queries awaiting audit",
+  { timeout: 30_000 },
+  async (t) => {
+    const resolved: string[] = [];
+    let expireFirst = false;
+    const { audit, send, replies } = await dnsFixture(
+      t,
+      async (name, qtype) => {
+        resolved.push(name);
+        return [
+          {
+            address: qtype === 1 ? "93.184.215.14" : "2606:4700::1111",
+            ttl: expireFirst && name === "site-0.example.com" ? 0 : 120,
+          },
+        ];
+      },
+      {
+        policy: new EgressPolicy({
+          allow: [{ hostname, port: 443 }],
+          publicHttps: true,
+        }),
+        limits: { attemptBurst: 1100, maxNetworkRows: 1100 },
+      },
     );
-  } finally {
-    pendingAudit.resolve();
-  }
-  const messages = await replies(259, 1000);
-  assert.equal(messages[257]!.readUInt16BE(6), 1);
-  assert.equal(messages[258]!.readUInt16BE(6), 1);
+    for (let i = 0; i < 1023; i++) {
+      send(question(`site-${i}.example.com`));
+      const messages = await replies(i + 1, 1000);
+      assert.equal(messages[i]!.readUInt16BE(6), 1);
+    }
 
-  expireFirst = true;
-  send(question("site-0.example.com"));
-  await replies(260, 1000);
-  send(question(overflow));
-  await replies(261, 1000);
-  assert.equal(messages[260]![3]! & 15, 5);
-  assert.equal(messages[260]!.readUInt16BE(6), 0);
-  assert.ok(!resolved.includes(overflow));
-});
+    const heldName = "last.example.com";
+    const overflow = "overflow.example.com";
+    const pendingAudit = Promise.withResolvers<void>();
+    audit.dns = () =>
+      audit.queries.at(-1)?.qname === heldName
+        ? pendingAudit.promise
+        : undefined;
+    send(question(heldName));
+    send(question(heldName.toUpperCase(), 28));
+    send(question(overflow));
+    send(question(hostname));
+    try {
+      const messages = await replies(1025, 1000);
+      assert.equal(messages[1023]![3]! & 15, 5);
+      assert.equal(messages[1024]!.readUInt16BE(6), 1);
+      assert.ok(!resolved.includes(overflow));
+      assert.deepEqual(
+        audit.queries
+          .filter((query) => query.qname === overflow)
+          .map(({ decision, reasonCode, responseCode }) => [
+            decision,
+            reasonCode,
+            responseCode,
+          ]),
+        [["deny", "capacity", "REFUSED"]],
+      );
+    } finally {
+      pendingAudit.resolve();
+    }
+    const messages = await replies(1027, 1000);
+    assert.equal(messages[1025]!.readUInt16BE(6), 1);
+    assert.equal(messages[1026]!.readUInt16BE(6), 1);
+
+    expireFirst = true;
+    send(question("site-0.example.com"));
+    await replies(1028, 1000);
+    send(question(overflow));
+    await replies(1029, 1000);
+    assert.equal(messages[1028]![3]! & 15, 5);
+    assert.equal(messages[1028]!.readUInt16BE(6), 0);
+    assert.ok(!resolved.includes(overflow));
+  },
+);
 
 test("public DNS audit failure refuses the answer and quarantines the gateway", async (t) => {
   const { proxy, audit, send, replies } = await dnsFixture(

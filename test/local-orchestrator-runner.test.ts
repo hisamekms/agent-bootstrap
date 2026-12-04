@@ -965,7 +965,7 @@ test("Planner keeps the brief and context in files, records usage and submits a 
     runPlanner: async (plan, id) => {
       calledId = id;
       assert.equal(store.getExecution(id)?.status, "running");
-      assert.equal(plan.sandbox.maxLifetimeMs, 300_000);
+      assert.equal(plan.sandbox.maxLifetimeMs, 1_200_000);
       assert.equal(plan.command.timeoutMs, 1234);
       assert.equal(
         plan.command.argv.at(-1),
@@ -982,7 +982,7 @@ test("Planner keeps the brief and context in files, records usage and submits a 
         .goals[0].scope;
       assert.match(budgets.maxTokens, /60,000.*Executor \+ Reviewer/);
       assert.match(budgets.maxTokens, /advisory.*recorded for comparison/);
-      assert.match(budgets.maxRetries, /three revision cycles/);
+      assert.match(budgets.maxRetries, /six revision cycles/);
       assert.equal(file(plan, "repo/src/main.ts"), repoText);
       return response(id, { goals: [goal] });
     },
@@ -1545,8 +1545,12 @@ test("Planner retries a failed actor invocation and succeeds", async () => {
             id,
             outcome: "failed",
             failure: { class: "overloaded", exitCode: 1 },
+            claudeMetrics: { maxTurns: 50, numTurns: 3, durationMs: 150 },
           }
-        : response(id, { goals: [goal] }),
+        : {
+            ...response(id, { goals: [goal] }),
+            claudeMetrics: { maxTurns: 50, numTurns: 2, durationMs: 80 },
+          },
   });
   const id = await work.requestPlanner(goalRequest);
   await work.drain();
@@ -1558,6 +1562,9 @@ test("Planner retries a failed actor invocation and succeeds", async () => {
     status: "succeeded",
     result: {
       attempts: 2,
+      maxTurns: 50,
+      numTurns: 5,
+      durationMs: 230,
       tokens: 19,
       usage: "unavailable",
       rawUsage: [{ input: 10, output: 5, cacheRead: 2, cacheCreation: 3 }],

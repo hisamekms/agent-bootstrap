@@ -368,7 +368,8 @@ test("the Researcher reads stdin and uses only built-in web tools", () => {
     script,
     /--(?:allowedTools|tools) '[^']*(?:Read|Write|Edit|Bash|Agent|mcp__)/,
   );
-  assert.match(script, /--max-turns 30/);
+  assert.match(script, /--max-turns 50/);
+  assert.match(script, /head -c 786432 \/tmp\/claude-out\.json/);
   assert.ok(
     script.includes(
       '{"report":"<markdown>","sources":[{"url":"https://example.com","title":"<title>"}]}',

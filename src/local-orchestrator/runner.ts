@@ -63,7 +63,12 @@ import {
   operatorInstructionFile,
 } from "../operator-instruction.ts";
 import { runTask, type TaskExecutor } from "./tasks.ts";
-import { reportedUsage, sumRunMetrics } from "./token-usage.ts";
+import {
+  actorRunMetrics,
+  reportedUsage,
+  sumRunMetrics,
+  type ClaudeUsageResult,
+} from "./token-usage.ts";
 
 type PlannerCall = (
   plan: ReviewerPlan,
@@ -216,7 +221,7 @@ const commonContract = {
 const budgetContract = {
   maxExecutionMs: "integer, 1..3600000",
   maxRetries:
-    "integer, 0..10. Executor Tasks allow up to three revision cycles. Include revisions in the token estimate.",
+    "integer, 0..10. Executor Tasks allow up to six revision cycles. Include revisions in the token estimate.",
   maxTokens:
     "integer, 1..10000000 budgeted tokens. Allow about 60,000 for one Executor + Reviewer pair, plus more for revisions and agent approval. Budgeted tokens count input, output, cache creation and one tenth of cache reads (rounded up per run). Token budgets are advisory and recorded for comparison.",
 };
@@ -800,7 +805,11 @@ export class ActorRunner {
     const { harness, plannerHarness } = this.#deps;
     const selected = role === "Planner" ? (plannerHarness ?? harness) : harness;
     return {
-      sandbox: { ...selected.sandbox, readOnlyFiles, maxLifetimeMs: 300_000 },
+      sandbox: {
+        ...selected.sandbox,
+        readOnlyFiles,
+        maxLifetimeMs: MICROSANDBOX_LIMITS.maxLifetimeMs,
+      },
       command: selected.command({
         role,
         prompt,
@@ -841,8 +850,13 @@ export class ActorRunner {
     let attempts = 0;
     let operatorInstructionDigest: string | undefined;
     const results: (ClaudeCodeResult | null)[] = [];
-    const recordResult = (result: ClaudeCodeResult | null) => {
+    const metrics: ClaudeUsageResult[] = [];
+    const recordResult = (
+      result: ClaudeCodeResult | null,
+      measured: ReviewerRun["claudeMetrics"],
+    ) => {
       results.push(result);
+      metrics.push(actorRunMetrics(result, measured));
     };
     let completion: Completion = {
       status: "failed",
@@ -918,7 +932,7 @@ export class ActorRunner {
             ? { attempts }
             : { proposalId: job.proposalId }),
           ...(operatorInstructionDigest && { operatorInstructionDigest }),
-          ...sumRunMetrics(results.length === expected ? results : []),
+          ...sumRunMetrics(metrics.length === expected ? metrics : []),
           tokens:
             reported.length === 0
               ? null
@@ -984,7 +998,10 @@ export class ActorRunner {
   async #runPlanner(
     { id, input }: Extract<Job, { kind: "planner" }>,
     onAttempt: () => void,
-    recordResult: (result: ClaudeCodeResult | null) => void,
+    recordResult: (
+      result: ClaudeCodeResult | null,
+      metrics: ReviewerRun["claudeMetrics"],
+    ) => void,
   ): Promise<Completion> {
     const { store, harness } = this.#deps;
     const { mode, goalId, sessionId } = input;
@@ -1133,6 +1150,7 @@ export class ActorRunner {
         plannerHarness.harness === "claude"
           ? parseClaudeCodeResult(run.response)
           : null,
+        run.claudeMetrics,
       );
       if (run.outcome === "timed-out")
         return {
@@ -1296,7 +1314,10 @@ export class ActorRunner {
 
   async #runApproval(
     { id, proposalId }: Extract<Job, { kind: "approval" }>,
-    recordResult: (result: ClaudeCodeResult | null) => void,
+    recordResult: (
+      result: ClaudeCodeResult | null,
+      metrics: ReviewerRun["claudeMetrics"],
+    ) => void,
     recordOperatorInstructionDigest: (digest: string) => void,
   ): Promise<Completion> {
     const { store, harness } = this.#deps;
@@ -1430,7 +1451,7 @@ export class ActorRunner {
     const result =
       harness.harness === "claude" ? parseClaudeCodeResult(run.response) : null;
     if (run.response) await this.#deps.scan?.(run.response, result?.text ?? "");
-    recordResult(result);
+    recordResult(result, run.claudeMetrics);
     const timedOut = run.outcome === "timed-out";
     if (run.outcome !== "ok" || result?.isError)
       return {

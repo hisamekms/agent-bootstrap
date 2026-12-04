@@ -210,27 +210,31 @@ test("a revision is a new candidate that needs its own review and approval", asy
       );
 });
 
-test("a concern can be revised without notes, and revisions are capped", async (t) => {
-  const reviews = Array.from({ length: MAX_REVISIONS + 1 }, (_, index) =>
-    index === 0 ? "not json" : '{"review":"revise"}',
-  );
-  const { flow, journal, workers } = await fixture(t, reviews);
-  await flow.prepareCandidate();
-  assert.equal((await flow.reviewCandidate()).review, "concern");
-  for (let index = 0; index < MAX_REVISIONS; index++) {
-    await flow.revise();
-    assert.equal((await flow.reviewCandidate()).review, "revise");
-  }
-  await assert.rejects(flow.revise(), /Revision limit/);
-  assert.equal(workers.length, 1 + MAX_REVISIONS);
-  assert.ok(workers.every((spec) => spec.readOnlyFiles === undefined));
-  assert.equal(
-    (await journal.read()).filter(
-      (event) => event.kind === "revision.requested",
-    ).length,
-    MAX_REVISIONS,
-  );
-});
+test(
+  "a concern can be revised without notes, and revisions are capped",
+  { timeout: 30_000 },
+  async (t) => {
+    const reviews = Array.from({ length: MAX_REVISIONS + 1 }, (_, index) =>
+      index === 0 ? "not json" : '{"review":"revise"}',
+    );
+    const { flow, journal, workers } = await fixture(t, reviews);
+    await flow.prepareCandidate();
+    assert.equal((await flow.reviewCandidate()).review, "concern");
+    for (let index = 0; index < MAX_REVISIONS; index++) {
+      await flow.revise();
+      assert.equal((await flow.reviewCandidate()).review, "revise");
+    }
+    await assert.rejects(flow.revise(), /Revision limit/);
+    assert.equal(workers.length, 1 + MAX_REVISIONS);
+    assert.ok(workers.every((spec) => spec.readOnlyFiles === undefined));
+    assert.equal(
+      (await journal.read()).filter(
+        (event) => event.kind === "revision.requested",
+      ).length,
+      MAX_REVISIONS,
+    );
+  },
+);
 
 test("malformed or oversized review notes are a concern without notes", async (t) => {
   for (const response of [

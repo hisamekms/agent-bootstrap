@@ -1713,7 +1713,7 @@ test("Concierge guest command admits only validated options and uses a fixed rel
     /system_prompt='[^']*get_inbox[^']*Only the operator can answer gates[^']*'\n/,
   );
   assert.match(script!, /exec env -i .*HOME=\/state\/home/);
-  assert.match(script!, /MCP_TOOL_TIMEOUT=360000 \\/);
+  assert.match(script!, /MCP_TOOL_TIMEOUT=1260000 \\/);
   assert.match(
     script!,
     /Use orchestrator research when you need public web sources/,

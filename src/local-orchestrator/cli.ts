@@ -141,7 +141,7 @@ const usage = `Usage: bun run src/local-orchestrator/cli.ts [--db <path>] [--tar
   status
   inbox [--all] [--json]
   watch
-  retry-task <taskId>
+  retry-task <taskId>  (up to ${MAX_TASK_RETRIES} regular retries per Task)
   update-goal-base <goalId>
   discard-goal <goalId>
   export-goal-branch <goalId> [--target <checkout>]

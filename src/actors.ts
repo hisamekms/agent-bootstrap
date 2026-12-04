@@ -2,6 +2,7 @@ import {
   claudeCodeCommand,
   claudeCodeProvider,
   parseClaudeCodeResult,
+  CLAUDE_MAX_TURNS,
   type ClaudeCodeAuth,
   type GuestKind,
 } from "./claude-code.ts";
@@ -152,7 +153,7 @@ export function claudeRoleHarness(options: {
           role: task.role,
           prompt: task.prompt,
           model: options.model,
-          maxTurns: options.maxTurns ?? 8,
+          maxTurns: options.maxTurns ?? CLAUDE_MAX_TURNS,
           timeoutMs: task.timeoutMs,
           ...(task.environment ? { environment: true } : {}),
           ...(task.commitMessageRequired

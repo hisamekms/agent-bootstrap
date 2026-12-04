@@ -91,7 +91,7 @@ with plumbing commands only:
 Version 1 allows only these keys:
 
 - `verification`: `profile`, `argv`, and optional integer `timeoutMs`
-  from 1 to 3,600,000, with a default of 240,000 milliseconds.
+  from 1 to 3,600,000, with a default of 900,000 milliseconds.
 - `commits`: the target's commit convention. Use `convention: "conventional"`,
   `types` and `maxSubjectLength`, with optional `scopes` and
   `subjectLanguage`. The approved declaration shares repository policy

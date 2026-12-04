@@ -5831,9 +5831,9 @@ test("Workplace Goal attention and Task detail confirm an offered retry override
   );
   const id = "task-G1-5";
   const task = methods["task.get"]({ id });
-  task.retries = 3;
+  task.retries = 6;
   const goal = methods["goal.get"]({ id: task.goalId });
-  const offer = { limit: 3, retries: 3, overrides: 0, overrideLimit: 3 };
+  const offer = { limit: 6, retries: 6, overrides: 0, overrideLimit: 6 };
   const getGoal = methods["goal.get"];
   methods["goal.get"] = (params) => ({
     ...getGoal(params),
@@ -5854,7 +5854,7 @@ test("Workplace Goal attention and Task detail confirm an offered retry override
   const requests: Methods["task.retry"]["params"][] = [];
   methods["task.retry"] = (params) => {
     requests.push(params);
-    return { id, ref: task.ref, status: "registered", retries: 4 };
+    return { id, ref: task.ref, status: "registered", retries: 7 };
   };
   const host = createHostPanel({
     socket: { readyState: 1 },
@@ -5894,9 +5894,9 @@ test("Workplace Goal attention and Task detail confirm an offered retry override
     requests,
     Array(2).fill({
       id,
-      expectedRetries: 3,
+      expectedRetries: 6,
       beyondLimit: true,
-      confirm: `retry-beyond-limit ${id} 3`,
+      confirm: `retry-beyond-limit ${id} 6`,
     }),
   );
 });

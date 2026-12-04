@@ -1081,8 +1081,8 @@ test("Verification adapter allows one hour and collects a bounded diagnostic", a
 
 test("Task execution sandboxes allow the Task ceiling while other sandboxes keep model-role limits", async (t) => {
   const f = await fixture(t);
-  assert.equal(MICROSANDBOX_LIMITS.commandTimeoutMs, 240_000);
-  assert.equal(MICROSANDBOX_LIMITS.maxLifetimeMs, 300_000);
+  assert.equal(MICROSANDBOX_LIMITS.commandTimeoutMs, 900_000);
+  assert.equal(MICROSANDBOX_LIMITS.maxLifetimeMs, 1_200_000);
   assert.equal(MICROSANDBOX_LIMITS.taskCommandTimeoutMs, 3_600_000);
   const maxLifetimeMs = TASK_EXECUTION_LIMIT_MS + TASK_LIFETIME_GRACE_MS;
   assert.equal(MICROSANDBOX_LIMITS.taskMaxLifetimeMs, maxLifetimeMs);
@@ -1127,7 +1127,7 @@ test("Task execution sandboxes allow the Task ceiling while other sandboxes keep
     events.some(
       ({ args }) =>
         args[0] === "create" &&
-        args[args.indexOf("--max-duration") + 1] === "3660s",
+        args[args.indexOf("--max-duration") + 1] === "3900s",
     ),
   );
   const exec = events.find(({ args }) => args.includes("fixture-write"))!.args;

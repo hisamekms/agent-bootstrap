@@ -106,7 +106,8 @@ import {
   type ScopeTreeReader,
 } from "./scope-directories.ts";
 import { secretVariable, withActorSecret } from "./secret-launch.ts";
-import { RESEARCH_LIFETIME_MS, type ResearchService } from "./research.ts";
+import type { ResearchService } from "./research.ts";
+import { RESEARCH_TOOL_TIMEOUT_MS } from "../research-tool.ts";
 import type { OrchestratorStore } from "./store.ts";
 import {
   LiveBase,
@@ -344,7 +345,7 @@ $4"
     exec env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=/state/home \\
       CLAUDE_CONFIG_DIR="$claude_config" ${secretEnv ? `${secretEnv}="$${secretEnv}"` : ""} \\
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 \\
-      MCP_TOOL_TIMEOUT=${RESEARCH_LIFETIME_MS + 60_000} \\
+      MCP_TOOL_TIMEOUT=${RESEARCH_TOOL_TIMEOUT_MS} \\
       MAX_MCP_OUTPUT_TOKENS=${CONCIERGE_MCP_OUTPUT_TOKENS} DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 \\
       ${CLAUDE_CODE_INSTRUCTION_ENV.join(" ")} \\
       NODE_EXTRA_CA_CERTS="\${NODE_EXTRA_CA_CERTS:-}" TERM=xterm-256color \\
@@ -819,11 +820,11 @@ async function waitForDrain(drain: Promise<void>, workplace?: AbortSignal) {
   let timedOut = false;
   const timeout = Promise.withResolvers<void>();
   const onStop = () => {
-    // Use the six-minute limit only after a real Workplace stop.
+    // Allow one full model VM lifetime and a minute for cleanup after a real stop.
     timer = setTimeout(() => {
       timedOut = true;
       timeout.resolve();
-    }, 360_000);
+    }, MICROSANDBOX_LIMITS.maxLifetimeMs + 60_000);
   };
   if (!workplace || workplace.aborted) onStop();
   else workplace.addEventListener("abort", onStop, { once: true });

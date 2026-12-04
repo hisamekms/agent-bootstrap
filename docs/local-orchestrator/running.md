@@ -528,16 +528,16 @@ same command.
 The credential-free Verification sandbox runs the fixed argv in the pinned
 candidate workspace. Set `verification.timeoutMs` in `local.json` or use
 `--timeout-ms` to set an integer from 1 to 3,600,000 milliseconds. The default
-is 240,000 milliseconds. Verification uses the smaller of this timeout and
+is 900,000 milliseconds. Verification uses the smaller of this timeout and
 the Task's `maxExecutionMs`. Set both budgets high enough for the suite.
 The Task's `maxExecutionMs`, from 1 to 3,600,000 milliseconds, also limits
 each Executor command and each Task review command. The limit applies to each
 command, not to the whole Task, so every revision and review gets its own
-limit. The VM lifetime is the larger of 300 seconds and that limit plus 60
-seconds for sandbox setup and collection. Setup that takes longer than this
-margin shortens the command. When the command reaches the limit, the host
-stops the VM and records the run as `timed-out`. Planner, approval review,
-Coordinator, Concierge and the secrets self-test keep their own shorter limits.
+limit. The VM lifetime is the larger of 20 minutes and the command limit
+plus time for sandbox setup and collection. Executor gets a 60-second
+margin and Task review gets a five-minute margin. Setup that takes longer
+than this margin shortens the command. When the command reaches the limit,
+the host stops the VM and records the run as `timed-out`.
 A nonzero exit uses the Task's revision budget. When available, the last
 16 KiB of combined output is screened for credentials and saved in the
 Executor's private revision notes. Task detail shows the latest screened
@@ -905,19 +905,19 @@ agent-bootstrap retry-task <taskId>
 For a failed Task, type the confirmation shown at the host terminal prompt.
 The prompt displays the canonical short ref if you invoked the command with one. The scheduler can pick up the registered Task during an
 active Concierge session or the next launch. The normal retry limit is
-three per Task. Each retry starts a fresh token budget window.
+six per Task. Each retry starts a fresh token budget window.
 Use `show <taskId>` to see the current budgeted usage and the total
 across all attempts. Use the same `--db` as the launcher if you supplied
 a custom path.
 
 ### Retry beyond the limit
 
-After three normal retries, a failed Task offers **上限を超えて再試行**
+After six normal retries, a failed Task offers **上限を超えて再試行**
 in Workplace. The confirmation shows the Task title, the normal retry limit,
 the retries used, and the overrides remaining. It states that the override
 is recorded in the audit. Each confirmation grants exactly one more attempt,
-and the same optional instruction rules apply. A Task can receive up to three
-overrides, for a maximum of six retries (seven attempts).
+and the same optional instruction rules apply. A Task can receive up to six
+overrides, for a maximum of twelve retries (thirteen attempts).
 
 The `task.retried` audit event records `retries`, `origin.channel` set to
 `operator-ui`, `budgetReset: true`, `beyondLimit: true`, the normal `limit`,
@@ -1482,9 +1482,16 @@ Queries may be sent to the model provider and third-party
 search or fetch destinations. The host records the report and its sources
 against the caller execution or Concierge session and returns them as untrusted
 data. The host omits questions refused by credential screening or a full
-queue from the record. Each execution or session can make eight calls and
+queue from the record. Each execution or session can make 32 calls and
 have one outstanding call at a time. The Researcher command can run for up
-to four minutes, subject to the caller's remaining time.
+to 15 minutes in a VM with a 20-minute lifetime, subject to the caller's
+remaining time. The Research MCP tool timeout is 21 minutes. The report can
+contain up to 64 KiB of Markdown and 64 HTTPS sources. Each Researcher VM
+can query up to 1024 distinct public DNS names.
+
+Headless Planner and Reviewer runs default to a 15-minute command timeout
+(with a 20-minute VM lifetime for planning, decomposition and approval).
+The Claude role harness and Researcher default to 50 turns.
 
 All callers in the host process share a Researcher pool. Actor calls stay
 under their caller's VM job. Concierge research uses the pool without

@@ -280,11 +280,11 @@ test("Researcher question validation bounds the UTF-8 question and rejects contr
 });
 
 test("Researcher report validation enforces UTF-8 sizes, counts and exact fields", () => {
-  const report = "あ".repeat(8192);
+  const report = "あ".repeat(21845) + "x";
   const url = "https://example.com/" + "あ".repeat(676);
   assert.equal(Buffer.byteLength(url), 2048);
   const source = { url, title: "😀".repeat(200) };
-  const sources = Array.from({ length: 32 }, () => source);
+  const sources = Array.from({ length: 64 }, () => source);
   assert.deepEqual(validateResearchReport({ report, sources }), {
     report,
     sources,
@@ -446,11 +446,11 @@ test("Researcher execution IDs cannot be reused or call research recursively", a
 
 test("Research quotas count successful and failed calls and ignore refused calls", async () => {
   // A failed call already disclosed its question, so it uses quota.
-  for (let index = 0; index < 4; index++) {
+  for (let index = 0; index < 16; index++) {
     await store.failResearch(requestResearch(), "timeout");
     store.refuseResearch(researchRequest, "credential-leak");
   }
-  for (let index = 0; index < 4; index++) {
+  for (let index = 0; index < 16; index++) {
     const id = requestResearch();
     const runId = `research-${index}`;
     store.startResearch(id, runId);
@@ -3058,6 +3058,8 @@ test("retry override refusals leave the task, audit and retry notes unchanged", 
 test("retry override grants one attempt per confirmation, with a separate hard cap", async () => {
   const limit = MAX_TASK_RETRIES;
   const overrideLimit = MAX_TASK_RETRY_OVERRIDES;
+  assert.equal(limit, 6);
+  assert.equal(overrideLimit, 6);
   const normal = failedRetryTask(limit - 1);
   const confirmation = (id: string, retries: number) => ({
     confirm: `retry-beyond-limit ${id} ${retries}`,

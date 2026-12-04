@@ -316,7 +316,7 @@ includes regular files at `AGENTS.md`, `README.md` and
 aggregate limits.
 
 The launcher ends the session, closes the Host API, cancels queued Planner
-jobs and gives an in-flight Planner invocation up to six minutes to
+jobs and gives an in-flight Planner invocation up to 21 minutes to
 finish cleanup. It then removes the snapshot and socket directory. The
 volume and host records persist. The library defaults to eight hours and
 accepts a lifetime of up to twelve hours.

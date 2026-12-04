@@ -56,7 +56,7 @@ const REFUSAL_DRAIN_MS = 250;
 const DNS_TIMEOUT_MS = 5000;
 const MAX_EARLY_DATA_BYTES = 65536;
 const MAX_ANSWER_TTL = 300;
-const MAX_PUBLIC_DNS_NAMES = 256;
+const MAX_PUBLIC_DNS_NAMES = 1024;
 
 type EndReason = NetworkFinishedInput["endReason"];
 type Result = NetworkFinishedInput["result"];
