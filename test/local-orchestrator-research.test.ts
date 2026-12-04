@@ -1,3 +1,4 @@
+import { RESEARCH_TOOL_TIMEOUT_MS } from "../src/research-tool.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
@@ -683,8 +684,10 @@ test(
 test("the research HTTP server bounds incoming headers, requests and connections", () => {
   const server = createResearchHttpServer(() => {});
   assert.equal(server.headersTimeout, 10_000);
-  assert.ok(server.requestTimeout > RESEARCH_TIMEOUT_MS);
-  assert.ok(server.requestTimeout <= RESEARCH_LIFETIME_MS + 60_000);
+  assert.equal(server.requestTimeout, 360_000);
+  assert.equal(RESEARCH_TIMEOUT_MS, 900_000);
+  assert.equal(RESEARCH_LIFETIME_MS, 1_200_000);
+  assert.equal(RESEARCH_TOOL_TIMEOUT_MS, 1_260_000);
   assert.equal(server.maxConnections, 4);
 });
 
@@ -1053,14 +1056,14 @@ for (const predicate of [
 
 test("research returns a clear per-execution limit without another launch", async () => {
   using state = fixture();
-  for (let count = 0; count < 8; count++)
+  for (let count = 0; count < 32; count++)
     assert.equal((await state.research()).status, "succeeded");
   const result = await state.research();
   assert.partialDeepStrictEqual(result, {
     status: "refused",
     code: "research-limit",
   });
-  assert.equal(state.launches.length, 8);
+  assert.equal(state.launches.length, 32);
 });
 
 for (const [code, failure] of [

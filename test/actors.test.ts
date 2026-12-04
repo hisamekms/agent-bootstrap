@@ -130,6 +130,23 @@ test("Codex role commands take the prompt as one argv entry and follow the role 
   assert.equal(codexRoleHarness(fixture, [], 8080).sandbox.hostTcpPort, 8080);
 });
 
+test("Claude role commands default to 50 turns", () => {
+  const harness = claudeRoleHarness({
+    auth: { mode: "external" },
+    model: "fixture",
+    tools: [],
+  });
+  for (const role of ["Planner", "Worker", "Reviewer"] as const) {
+    const command = harness.command({
+      role,
+      prompt: "fixture",
+      timeoutMs: 1000,
+    });
+    assert.equal(command.claudeMaxTurns, 50);
+    assert.match(command.argv[2]!, /--max-turns 50 /);
+  }
+});
+
 test("Codex Worker diagnostics preserve the default command and report bounded failure stderr", (t) => {
   const task = {
     role: "Worker" as const,

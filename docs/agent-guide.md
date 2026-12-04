@@ -284,7 +284,7 @@ agent-bootstrap --target /path/to/project update-goal-base "$goal_id"
 ```
 
 **Expected output**  
-Verification show returns the effective command or null. Set and clear edit the local layer after confirmation. Use `--timeout-ms` before the delimiter to set a positive integer up to 3,600,000 milliseconds. The default is 240,000 milliseconds, and the Task's `maxExecutionMs` can lower it. Base updates require an eligible, untouched Goal and preview both commits.
+Verification show returns the effective command or null. Set and clear edit the local layer after confirmation. Use `--timeout-ms` before the delimiter to set a positive integer up to 3,600,000 milliseconds. The default is 900,000 milliseconds, and the Task's `maxExecutionMs` can lower it. Base updates require an eligible, untouched Goal and preview both commits.
 
 **Next action**  
 Launch with the same target. Keep verification configured until its integration proposals are resolved.
@@ -437,7 +437,7 @@ Provision the configured Keychain entry and authorize model API access before ru
 - `agent-bootstrap policy show | policy set <gate> <human|agent> | policy rules set --file <json> | policy goal <goalId> <task-registration|integration> <inherit|human|agent> | policy task <taskId> <rule|human|agent>` → Gate defaults, ordered rules with recent hits, and Goal and Task overrides for show.
 - `agent-bootstrap events [--subject <id>] [--limit <1-1000>]` → Array of event records.
 - `agent-bootstrap show-execution <executionId>` → One execution record with available outcome and usage.
-- `agent-bootstrap retry-task <taskId>` → Updated Task record.
+- `agent-bootstrap retry-task <taskId>` → Updated Task record. Each Task allows up to six regular retries.
 - `agent-bootstrap reconcile` → { reconciled } with sessions, executions, and tasks.
 - `agent-bootstrap update-goal-base <goalId>` → { preview, result } with old and new commits and updated Goal.
 - `agent-bootstrap discard-goal <goalId>` → { goalId, branch, head, withoutPr?, expectedClosedPrNumber?, prCheck? } preview, followed by the cancelled Goal record on confirmation.

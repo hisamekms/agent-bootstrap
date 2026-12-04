@@ -1286,7 +1286,7 @@ export class ReviewedIntegration {
         sandbox: {
           ...this.#plan.workerSandbox,
           ...(profile !== undefined ? { profile } : {}),
-          maxLifetimeMs: taskLifetimeMs(this.#plan.worker.timeoutMs),
+          maxLifetimeMs: taskLifetimeMs(this.#plan.worker.timeoutMs, "Worker"),
           files: [{ path, bytes: source }],
           ...(allReadOnly.length ? { readOnlyFiles: allReadOnly } : {}),
         },
@@ -1524,7 +1524,10 @@ export class ReviewedIntegration {
           sandbox: {
             ...this.#plan.workerSandbox,
             ...(profile !== undefined ? { profile } : {}),
-            maxLifetimeMs: taskLifetimeMs(this.#plan.worker.timeoutMs),
+            maxLifetimeMs: taskLifetimeMs(
+              this.#plan.worker.timeoutMs,
+              "Worker",
+            ),
             repository: { gitDir: prepared.gitDir, tree: prepared.tree },
             ...(held ? { environment: held.environment } : {}),
             ...(allReadOnly.length ? { readOnlyFiles: allReadOnly } : {}),

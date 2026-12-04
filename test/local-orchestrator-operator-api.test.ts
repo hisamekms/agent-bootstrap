@@ -1314,18 +1314,18 @@ test("operator retry override requires explicit confirmation and accepts the hig
   using fixture = orchestratorFixture("lo-op-override-");
   const { store, root } = fixture;
   const { failed: id } = readFixture(store);
-  for (let retries = 0; retries < 3; retries++) {
+  for (let retries = 0; retries < 6; retries++) {
     store.retryTask(id, retries);
     assert.ok(store.claimTask(id));
     store.failTask(id, "test-failed");
   }
   const request = (params: object) =>
     operatorAction(store, root, "task.retry", params);
-  const base = { id, expectedRetries: 3 };
+  const base = { id, expectedRetries: 6 };
   const override = {
     ...base,
     beyondLimit: true,
-    confirm: `retry-beyond-limit ${id} 3`,
+    confirm: `retry-beyond-limit ${id} 6`,
   };
   const events = store.listEvents({ subjectId: id, limit: 50 });
   for (const params of [
@@ -1335,7 +1335,7 @@ test("operator retry override requires explicit confirmation and accepts the hig
     { ...override, beyondLimit: false },
     { ...override, beyondLimit: "true" },
     { ...override, extra: true },
-    { ...override, expectedRetries: 7 },
+    { ...override, expectedRetries: 13 },
   ]) {
     assert.deepEqual(await request(params), {
       error: { code: "invalid-params" },
@@ -1346,17 +1346,17 @@ test("operator retry override requires explicit confirmation and accepts the hig
   });
   assert.deepEqual(store.listEvents({ subjectId: id, limit: 50 }), events);
   assert.partialDeepStrictEqual(await request(override), {
-    result: { id, status: "registered", retries: 4 },
+    result: { id, status: "registered", retries: 7 },
   });
   assert.ok(store.claimTask(id));
   store.failTask(id, "test-failed");
   assert.partialDeepStrictEqual(
     await request({
       ...override,
-      expectedRetries: 4,
-      confirm: `retry-beyond-limit ${id} 4`,
+      expectedRetries: 7,
+      confirm: `retry-beyond-limit ${id} 7`,
     }),
-    { result: { retries: 5 } },
+    { result: { retries: 8 } },
   );
 });
 

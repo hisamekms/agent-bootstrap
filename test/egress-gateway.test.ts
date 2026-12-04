@@ -967,10 +967,10 @@ test("public DNS caps lifetime admissions including expired pins and queries awa
         allow: [{ hostname, port: 443 }],
         publicHttps: true,
       }),
-      limits: { attemptBurst: 300, maxNetworkRows: 300 },
+      limits: { attemptBurst: 1100, maxNetworkRows: 1100 },
     },
   );
-  for (let i = 0; i < 255; i++) {
+  for (let i = 0; i < 1023; i++) {
     send(question(`site-${i}.example.com`));
     const messages = await replies(i + 1, 1000);
     assert.equal(messages[i]!.readUInt16BE(6), 1);
@@ -986,9 +986,9 @@ test("public DNS caps lifetime admissions including expired pins and queries awa
   send(question(overflow));
   send(question(hostname));
   try {
-    const messages = await replies(257, 1000);
-    assert.equal(messages[255]![3]! & 15, 5);
-    assert.equal(messages[256]!.readUInt16BE(6), 1);
+    const messages = await replies(1025, 1000);
+    assert.equal(messages[1023]![3]! & 15, 5);
+    assert.equal(messages[1024]!.readUInt16BE(6), 1);
     assert.ok(!resolved.includes(overflow));
     assert.deepEqual(
       audit.queries
@@ -1003,17 +1003,17 @@ test("public DNS caps lifetime admissions including expired pins and queries awa
   } finally {
     pendingAudit.resolve();
   }
-  const messages = await replies(259, 1000);
-  assert.equal(messages[257]!.readUInt16BE(6), 1);
-  assert.equal(messages[258]!.readUInt16BE(6), 1);
+  const messages = await replies(1027, 1000);
+  assert.equal(messages[1025]!.readUInt16BE(6), 1);
+  assert.equal(messages[1026]!.readUInt16BE(6), 1);
 
   expireFirst = true;
   send(question("site-0.example.com"));
-  await replies(260, 1000);
+  await replies(1028, 1000);
   send(question(overflow));
-  await replies(261, 1000);
-  assert.equal(messages[260]![3]! & 15, 5);
-  assert.equal(messages[260]!.readUInt16BE(6), 0);
+  await replies(1029, 1000);
+  assert.equal(messages[1028]![3]! & 15, 5);
+  assert.equal(messages[1028]!.readUInt16BE(6), 0);
   assert.ok(!resolved.includes(overflow));
 });
 

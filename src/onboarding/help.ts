@@ -208,7 +208,7 @@ export const helpTopics = {
       `${target} update-goal-base "$goal_id"`,
     ],
     output:
-      "Verification show returns the effective command or null. Set and clear edit the local layer after confirmation. Use `--timeout-ms` before the delimiter to set a positive integer up to 3,600,000 milliseconds. The default is 240,000 milliseconds, and the Task's `maxExecutionMs` can lower it. Base updates require an eligible, untouched Goal and preview both commits.",
+      "Verification show returns the effective command or null. Set and clear edit the local layer after confirmation. Use `--timeout-ms` before the delimiter to set a positive integer up to 3,600,000 milliseconds. The default is 900,000 milliseconds, and the Task's `maxExecutionMs` can lower it. Base updates require an eligible, untouched Goal and preview both commits.",
     next: "Launch with the same target. Keep verification configured until its integration proposals are resolved.",
     human: `The operator confirms verification changes and eligible base updates from a host TTY. ${humanRepo}`,
   },
@@ -357,7 +357,7 @@ export const operatorOutputs = {
   },
   "retry-task": {
     usage: "retry-task <taskId>",
-    json: "Updated Task record.",
+    json: "Updated Task record. Each Task allows up to six regular retries.",
     next: "Check status during an active Concierge session.",
   },
   reconcile: {

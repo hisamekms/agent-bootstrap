@@ -1,3 +1,7 @@
+import {
+  RESEARCH_REPORT_MAX_BYTES,
+  RESEARCH_REPORT_MAX_SOURCES,
+} from "./research-tool.ts";
 import { captureActorFailure, type ActorFailure } from "./actor-failure.ts";
 import { EnvironmentError } from "./environments/adapter.ts";
 import {
@@ -17,6 +21,7 @@ import {
   CLAUDE_MANAGED_PATH,
   claudeWorkerMessage,
   parseClaudeCodeResult,
+  type ClaudeActorMetrics,
   parseClaudeWorkerResult,
   RESEARCH_QUESTION_MAX_BYTES,
   splitClaudeFailureStderr,
@@ -183,6 +188,7 @@ export interface WorkerRun {
   readonly artifacts?: CollectedArtifacts;
   readonly code?: RunFailureCode;
   readonly failure?: ActorFailure;
+  readonly claudeMetrics?: ClaudeActorMetrics;
   readonly collectionFailed?: true;
 }
 
@@ -206,6 +212,7 @@ export interface ReviewerRun {
   readonly response?: Uint8Array;
   readonly code?: RunFailureCode;
   readonly failure?: ActorFailure;
+  readonly claudeMetrics?: ClaudeActorMetrics;
 }
 
 export { RESEARCH_STANDBY_IDLE_MS } from "./sandbox-runtime.ts";
@@ -582,9 +589,9 @@ function parseResearchReport(text: string) {
     typeof answer !== "object" ||
     Object.keys(answer).length !== 2 ||
     typeof answer.report !== "string" ||
-    Buffer.byteLength(answer.report) > 24 * 1024 ||
+    Buffer.byteLength(answer.report) > RESEARCH_REPORT_MAX_BYTES ||
     !Array.isArray(answer.sources) ||
-    answer.sources.length > 32
+    answer.sources.length > RESEARCH_REPORT_MAX_SOURCES
   )
     throw invalid();
   const sources = answer.sources.map((source: unknown) => {
@@ -1038,42 +1045,44 @@ export class TrustedHost {
       );
       if (dispatch?.deadline !== undefined && maxLifetimeMs < 1_000)
         throw new ResearcherCallerTimeError();
-      const { outcome, response, code, actorFailure } = await this.#invoke({
-        id,
-        role: "Researcher",
-        sandbox: {
-          claude: true,
-          tools: harness.tools,
-          ...(provider ? { provider } : {}),
-          maxLifetimeMs,
-        },
-        command: claudeCodeCommand(
-          {
-            role: "Researcher",
-            model: harness.model,
-            timeoutMs: MODEL_COMMAND_TIMEOUT_MS,
+      const { outcome, response, code, actorFailure, claudeMetrics } =
+        await this.#invoke({
+          id,
+          role: "Researcher",
+          sandbox: {
+            claude: true,
+            tools: harness.tools,
+            ...(provider ? { provider } : {}),
+            maxLifetimeMs,
           },
-          auth,
-        ),
-        researchDeadline: dispatch?.deadline,
-        ...(dispatch && { research: dispatch }),
-        researchPreparation: {
-          command: claudeResearcherPrepareCommand(auth),
-          signal,
-          onPrepared,
-          ...(secret && { checkSecretTest: secret.check }),
-          ...(ready && { ready }),
-        },
-        context: undefined,
-        options,
-        plan: { collectPaths: [] },
-      });
+          command: claudeCodeCommand(
+            {
+              role: "Researcher",
+              model: harness.model,
+              timeoutMs: MODEL_COMMAND_TIMEOUT_MS,
+            },
+            auth,
+          ),
+          researchDeadline: dispatch?.deadline,
+          ...(dispatch && { research: dispatch }),
+          researchPreparation: {
+            command: claudeResearcherPrepareCommand(auth),
+            signal,
+            onPrepared,
+            ...(secret && { checkSecretTest: secret.check }),
+            ...(ready && { ready }),
+          },
+          context: undefined,
+          options,
+          plan: { collectPaths: [] },
+        });
       return {
         id,
         outcome,
         ...(outcome === "ok" && response ? { response } : {}),
         ...(code ? { code } : {}),
         ...(actorFailure ? { failure: { class: actorFailure.class } } : {}),
+        ...(claudeMetrics ? { claudeMetrics } : {}),
       };
     };
     return await (secret ? secret.run(run) : run());
@@ -1677,6 +1686,7 @@ export class TrustedHost {
       code,
       collectionFailed,
       actorFailure,
+      claudeMetrics,
       infrastructureFailure,
       failureTail,
       cleanupFailedSandboxId,
@@ -1687,6 +1697,7 @@ export class TrustedHost {
       ...(code ? { code } : {}),
       ...(collectionFailed ? { collectionFailed } : {}),
       ...(actorFailure ? { failure: actorFailure } : {}),
+      ...(claudeMetrics ? { claudeMetrics } : {}),
       ...(outcome === "ok" && artifacts ? { artifacts } : {}),
       ...(response &&
       (outcome === "ok" ||
@@ -1711,6 +1722,7 @@ export class TrustedHost {
     artifacts?: CollectedArtifacts;
     collectionFailed?: true;
     actorFailure?: ActorFailure;
+    claudeMetrics?: ClaudeActorMetrics;
     response?: Uint8Array;
     infrastructureFailure?: VerificationRun["infrastructureFailure"];
     failureTail?: Uint8Array;
@@ -2134,6 +2146,7 @@ export class TrustedHost {
     let response: Uint8Array | undefined;
     let failureTail: Uint8Array | undefined;
     let actorFailure: ActorFailure | undefined;
+    let claudeMetrics: ClaudeActorMetrics | undefined;
     let cleanupFailedSandboxId: string | undefined;
     let value: unknown;
     let failure: { error: unknown } | undefined;
@@ -3117,6 +3130,12 @@ export class TrustedHost {
           await closeGateway();
         ensureAudit();
         const durationMs = performance.now() - processStarted;
+        const parseResult = (stdout: Uint8Array, allowErrorEnvelope = false) =>
+          parseClaudeCodeResult(
+            stdout,
+            allowErrorEnvelope,
+            role === "Researcher",
+          );
         const { exit, kind } = process;
         guestReportedNonzeroExit =
           role === "Verification" &&
@@ -3190,8 +3209,8 @@ export class TrustedHost {
               await screen("guest-output", result.stdout, result.stderr);
               await screen(
                 "result-envelope",
-                parseClaudeCodeResult(result.stdout)?.text ?? "",
-                parseClaudeWorkerResult(result.stderr)?.text ?? "",
+                parseResult(result.stdout, true)?.text ?? "",
+                parseClaudeWorkerResult(result.stderr, true)?.text ?? "",
                 claudeWorkerMessage(result.stderr) ?? "",
               );
             }
@@ -3257,10 +3276,10 @@ export class TrustedHost {
             (role === "Researcher" ? builtInCredentialScanner : undefined);
           if (scanOutput && result) {
             try {
-              const answer = parseClaudeCodeResult(result.stdout)?.text;
+              const answer = parseResult(result.stdout, true)?.text;
               const workerAnswer =
                 role === "Worker"
-                  ? parseClaudeWorkerResult(result.stderr)?.text
+                  ? parseClaudeWorkerResult(result.stderr, true)?.text
                   : undefined;
               await scanOutput(
                 result.stdout,
@@ -3283,6 +3302,20 @@ export class TrustedHost {
             }
           }
 
+          if (command.claudeMaxTurns !== undefined) {
+            const parsed =
+              result && (!secretFile || secretFile.acknowledged)
+                ? ((role === "Worker"
+                    ? parseClaudeWorkerResult(result.stderr, true)
+                    : null) ?? parseResult(result.stdout, true))
+                : null;
+            claudeMetrics = {
+              maxTurns: command.claudeMaxTurns,
+              numTurns: parsed?.numTurns ?? null,
+              durationMs: parsed?.durationMs ?? Math.round(durationMs),
+            };
+          }
+
           if (!secretFile && result) publishWorkerStderr(result);
 
           // The guest controls this exit status. The egress audit observes TCP
@@ -3298,8 +3331,8 @@ export class TrustedHost {
             const parsed =
               role === "Worker"
                 ? (parseClaudeWorkerResult(result.stderr) ??
-                  parseClaudeCodeResult(result.stdout))
-                : parseClaudeCodeResult(result.stdout);
+                  parseResult(result.stdout, true))
+                : parseResult(result.stdout, true);
             if (outcome === "failed" || parsed?.isError) {
               code = await classifyClaudeFailure(
                 result.stdout,
@@ -3317,7 +3350,7 @@ export class TrustedHost {
           if (research) {
             if (outcome === "ok" && result) {
               try {
-                const answer = parseClaudeCodeResult(result.stdout);
+                const answer = parseResult(result.stdout);
                 if (!answer) throw new Error("Invalid Researcher result");
                 const answerReport = parseResearchReport(answer.text);
                 await screenResearch(
@@ -3374,7 +3407,7 @@ export class TrustedHost {
           const diagnosticResult = result ?? process.result;
           const parsed =
             diagnosticResult && sandbox.claude
-              ? (parseClaudeCodeResult(diagnosticResult.stdout, true) ??
+              ? (parseResult(diagnosticResult.stdout, true) ??
                 (role === "Worker"
                   ? parseClaudeWorkerResult(diagnosticResult.stderr)
                   : undefined))
@@ -3644,7 +3677,11 @@ export class TrustedHost {
       await append({
         kind: "invocation.finished",
         outcome,
-        ...(code ? { detail: { code } } : {}),
+        ...(claudeMetrics
+          ? { detail: { ...claudeMetrics, ...(code ? { code } : {}) } }
+          : code
+            ? { detail: { code } }
+            : {}),
       });
       executionFinished = true;
       emit("execution.finished", {
@@ -3712,6 +3749,7 @@ export class TrustedHost {
         ...(collectionFailed ? { collectionFailed } : {}),
         ...(response ? { response } : {}),
         ...(actorFailure ? { actorFailure } : {}),
+        ...(claudeMetrics ? { claudeMetrics } : {}),
         ...(infrastructureFailure ? { infrastructureFailure } : {}),
         ...(failureTail ? { failureTail } : {}),
         ...(cleanupFailedSandboxId ? { cleanupFailedSandboxId } : {}),

@@ -1,3 +1,7 @@
+import {
+  RESEARCH_REPORT_MAX_BYTES,
+  RESEARCH_REPORT_MAX_SOURCES,
+} from "../research-tool.ts";
 import { validPackageName } from "../environments/lock.ts";
 import { createHash } from "node:crypto";
 import { types } from "node:util";
@@ -117,24 +121,29 @@ export function validateResearchReport(value: unknown): ResearchReport {
   if (
     typeof report !== "string" ||
     !report ||
-    Buffer.byteLength(report) > 24 * 1024
+    Buffer.byteLength(report) > RESEARCH_REPORT_MAX_BYTES
   )
     throw new ContractError();
-  const sources = array(input.sources, 0, 32, (value) => {
-    const source = fields(value, ["url", "title"]);
-    const url = string(source.url, 1, 2048);
-    const { title } = source;
-    if (
-      Buffer.byteLength(url) > 2048 ||
-      !/^https:\/\/[^/\\?#\s]/i.test(url) ||
-      !URL.canParse(url) ||
-      typeof title !== "string" ||
-      title.length > 400 ||
-      [...title].length > 200
-    )
-      throw new ContractError();
-    return { url, title };
-  });
+  const sources = array(
+    input.sources,
+    0,
+    RESEARCH_REPORT_MAX_SOURCES,
+    (value) => {
+      const source = fields(value, ["url", "title"]);
+      const url = string(source.url, 1, 2048);
+      const { title } = source;
+      if (
+        Buffer.byteLength(url) > 2048 ||
+        !/^https:\/\/[^/\\?#\s]/i.test(url) ||
+        !URL.canParse(url) ||
+        typeof title !== "string" ||
+        title.length > 400 ||
+        [...title].length > 200
+      )
+        throw new ContractError();
+      return { url, title };
+    },
+  );
   return freeze({ report, sources });
 }
 

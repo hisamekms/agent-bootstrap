@@ -1071,7 +1071,7 @@ test("retry-task confirms on a terminal, records retries and rejects ineligible 
     auditDb.close();
   }
 
-  for (let retries = 1; retries <= 3; retries++) {
+  for (let retries = 1; retries <= 6; retries++) {
     const result = await cli(state, args, tty);
     assert.equal(result.code, 0);
     assert.deepEqual(result.questions, [`Type "${phrase}" to confirm: `]);
@@ -1097,16 +1097,16 @@ test("retry-task confirms on a terminal, records retries and rejects ineligible 
     store.failTask(id, "review-concern");
   }
   assert.match((await cli(state, args, tty)).stderr, /retry limit/);
-  assert.throws(() => store.retryTask(id, 3), { code: "task-retry-limit" });
+  assert.throws(() => store.retryTask(id, 6), { code: "task-retry-limit" });
   assert.equal(store.getTask(id)?.status, "failed");
-  assert.equal(store.getTask(id)?.retries, 3);
+  assert.equal(store.getTask(id)?.retries, 6);
 
   const db = new Database(filename);
   try {
     for (const status of ["awaiting-integration", "succeeded", "cancelled"]) {
       db.query("UPDATE tasks SET status = ? WHERE id = ?").run(status, id);
       assert.match((await cli(state, args, tty)).stderr, /Only failed Tasks/);
-      assert.throws(() => store.retryTask(id, 3), {
+      assert.throws(() => store.retryTask(id, 6), {
         code: "invalid-transition",
       });
       assert.equal(store.getTask(id)?.status, status);

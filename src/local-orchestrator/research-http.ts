@@ -13,7 +13,6 @@ import {
   RESEARCH_MCP_IP,
   RESEARCH_MCP_PATH,
   RESEARCH_MCP_PORT,
-  RESEARCH_TOOL_TIMEOUT_MS,
 } from "../research-tool.ts";
 import { validateResearchQuestion } from "./model.ts";
 import { researchToolOutput, type ResearchResult } from "./research.ts";
@@ -47,7 +46,7 @@ export function createResearchHttpServer(handle: RequestListener) {
   const server = createServer(
     {
       headersTimeout: 10_000,
-      requestTimeout: RESEARCH_TOOL_TIMEOUT_MS,
+      requestTimeout: 360_000,
       connectionsCheckingInterval: 1_000,
     },
     handle,

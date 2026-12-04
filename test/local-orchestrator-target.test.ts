@@ -458,7 +458,7 @@ test("verification validates argv and timeout bounds", () => {
   const config = { profile: "base", argv: ["true"] };
   assert.equal(
     configuredVerification(parseVerificationConfig(config)).command.timeoutMs,
-    240_000,
+    900_000,
   );
   for (const timeoutMs of [1, 240_001, 3_600_000])
     assert.equal(

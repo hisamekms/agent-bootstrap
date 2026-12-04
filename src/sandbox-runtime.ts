@@ -300,6 +300,8 @@ export interface SandboxCommand {
   readonly input?: Uint8Array;
   readonly signal?: AbortSignal;
   readonly claudeShell?: true;
+  /** Turn limit set by the host when constructing a Claude command. */
+  readonly claudeMaxTurns?: number;
   readonly claudeSecretVariable?: string;
   readonly secretFileProbe?: true;
   /** Alternate argv that reads the host-staged research configuration. */
@@ -343,20 +345,23 @@ export const VERIFICATION_TIMEOUT_LIMIT_MS = 3_600_000;
  * Reviewer command, matching Verification. */
 export const TASK_EXECUTION_LIMIT_MS = VERIFICATION_TIMEOUT_LIMIT_MS;
 /** Default command limit and VM lifetime for model-driven roles. */
-export const MODEL_COMMAND_TIMEOUT_MS = 240_000;
+export const MODEL_COMMAND_TIMEOUT_MS = 15 * 60_000;
 export const DEFAULT_SANDBOX_LIFETIME_MS = 120_000;
-export const MODEL_LIFETIME_MS = 300_000;
+export const MODEL_LIFETIME_MS = 20 * 60_000;
 export const RESEARCH_STANDBY_IDLE_MS = 15 * 60_000;
 export const RESEARCH_STANDBY_LIFETIME_MS =
   MODEL_LIFETIME_MS + RESEARCH_STANDBY_IDLE_MS;
-// Allow for backend create, repository extraction and tree collection around
-// a Task command. This keeps the margin the 240-second limit already had.
+// Allow for backend setup and cleanup around a Task review command.
 export const TASK_LIFETIME_GRACE_MS =
   MODEL_LIFETIME_MS - MODEL_COMMAND_TIMEOUT_MS;
 
 /** VM lifetime for a Task command limited to `timeoutMs`. */
-export function taskLifetimeMs(timeoutMs: number): number {
-  return Math.max(MODEL_LIFETIME_MS, timeoutMs + TASK_LIFETIME_GRACE_MS);
+export function taskLifetimeMs(
+  timeoutMs: number,
+  role: "Worker" | "Reviewer" = "Reviewer",
+): number {
+  const graceMs = role === "Worker" ? 60_000 : TASK_LIFETIME_GRACE_MS;
+  return Math.max(MODEL_LIFETIME_MS, timeoutMs + graceMs);
 }
 // Allow for backend create, repository extraction and diagnostic collection.
 export const VERIFICATION_LIFETIME_GRACE_MS = 150_000;
