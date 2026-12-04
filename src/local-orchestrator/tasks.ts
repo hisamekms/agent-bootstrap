@@ -786,13 +786,10 @@ export function createTaskExecutor(options: {
           : "") +
         taskFieldsNote +
         `\nKeep revision notes within ${NOTE_LIMIT_BYTES} UTF-8 bytes.` +
-        '\nReply with only one JSON object, no code fences, no other text: {"review":"pass"} or {"review":"revise","notes":"..."} with notes at most 1500 characters.' +
+        `\nReply with only one JSON object, no code fences, no other text: {"review":"pass"} or {"review":"revise","notes":"..."} with notes at most ${language === "ja" ? "about 600" : "1500"} characters.` +
         (language
           ? outputLanguageInstruction(language, "revision notes") +
-            ` The ${NOTE_LIMIT_BYTES}-byte limit counts UTF-8 bytes, so non-ASCII text fits fewer characters.` +
-            (language === "ja"
-              ? " Keep Japanese notes within about 600 characters."
-              : "")
+            ` The ${NOTE_LIMIT_BYTES}-byte limit counts UTF-8 bytes, so non-ASCII text fits fewer characters.`
           : ""),
     });
 

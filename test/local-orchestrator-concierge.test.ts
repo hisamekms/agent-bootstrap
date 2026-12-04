@@ -1762,6 +1762,15 @@ test("Concierge guest command admits only validated options and uses a fixed rel
     assert.equal(localizedScript.replace(appended, ""), script);
     execFileSync("/bin/sh", ["-n"], { input: localizedScript });
   }
+  for (const outputLanguage of ["fr", "ja'; echo injected; '", ""])
+    assert.throws(
+      () =>
+        conciergeCommand(
+          { model, outputLanguage: outputLanguage as "ja" },
+          auth,
+        ),
+      /Invalid output language/,
+    );
   assert.equal(shell, "/bin/sh");
   assert.equal(flags, "-ec");
   assert.deepEqual(alpine.argv.slice(3), ["concierge", "", "", ""]);

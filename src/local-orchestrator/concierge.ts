@@ -1,5 +1,6 @@
 import { workplaceActionGuide } from "./operator-attention.ts";
 import {
+  isOutputLanguage,
   outputLanguageInstruction,
   type OutputLanguage,
 } from "../output-language.ts";
@@ -322,6 +323,11 @@ export function conciergeCommand(
     throw new Error("Invalid Concierge startup memory");
   if (typeof model !== "string" || !/^[a-z0-9][a-z0-9.-]{0,80}$/.test(model))
     throw new Error("Invalid Claude model");
+  if (
+    options.outputLanguage !== undefined &&
+    !isOutputLanguage(options.outputLanguage)
+  )
+    throw new Error("Invalid output language");
   if (options.continue !== undefined && typeof options.continue !== "boolean")
     throw new Error("Invalid continuation option");
   const mode = parseConciergeMode(

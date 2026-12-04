@@ -2703,7 +2703,7 @@ testActorOutputLanguage(
         async runReviewer(plan, id) {
           const suffix = language
             ? japaneseInstruction("revision notes") +
-              " The 2048-byte limit counts UTF-8 bytes, so non-ASCII text fits fewer characters. Keep Japanese notes within about 600 characters."
+              " The 2048-byte limit counts UTF-8 bytes, so non-ASCII text fits fewer characters."
             : "";
           assertPromptSuffix(plan.command.argv[4]!, suffix);
           calls.push("review");
@@ -2731,7 +2731,7 @@ testActorOutputLanguage(
           );
           assert.equal(
             contract,
-            'Reply with only one JSON object, no code fences, no other text: {"review":"pass"} or {"review":"revise","notes":"..."} with notes at most 1500 characters.' +
+            `Reply with only one JSON object, no code fences, no other text: {"review":"pass"} or {"review":"revise","notes":"..."} with notes at most ${language ? "about 600" : "1500"} characters.` +
               suffix,
           );
           assert.ok(plan.command.argv[4]!.endsWith(contract!));
