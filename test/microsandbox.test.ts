@@ -143,7 +143,7 @@ if (args[0] === '--version') {
   if (mode === 'list-malformed') console.log('{"name":"unknown"}');
   else console.log(JSON.stringify(readdirSync(guests, { withFileTypes: true })
     .filter(entry => entry.isDirectory())
-    .map(({ name }) => ({ name }))));
+    .map(({ name }) => ({ name, status: mode === 'listed-stopped' ? 'Stopped' : 'Running' }))));
 } else if (args[0] === 'create') {
   const passwordIndex = args.indexOf('--socks5-password-env');
   if (passwordIndex !== -1) {
@@ -529,6 +529,9 @@ test("startup reaps only the audited Researcher label and can repeat cleanup", a
   try {
     const restarted = new MicrosandboxRuntime(f.config);
     assert.equal(await f.runtime.researcherAvailable(researcher), true);
+    await f.setMode("listed-stopped");
+    assert.equal(await f.runtime.researcherAvailable(researcher), false);
+    await f.setMode("normal");
     await assert.rejects(restarted.reapResearcher("--all"), /invalid-input/);
     await restarted.reapResearcher(other.id);
     await restarted.reapResearcher(researcher.id);

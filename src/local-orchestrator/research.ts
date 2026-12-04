@@ -7,7 +7,6 @@ import {
 } from "../sandbox-runtime.ts";
 import {
   HostAuditError,
-  RESEARCH_STANDBY_IDLE_MS,
   ResearcherAuthUnavailableError,
   ResearcherCallerTimeError,
   type PreparedResearcher,
@@ -29,6 +28,8 @@ export const RESEARCH_LIFETIME_MS = MODEL_LIFETIME_MS;
 const CALLER_MARGIN_MS = 15_000;
 // Below this a Researcher VM cannot boot, search and answer in time.
 const MIN_RESEARCH_MS = 30_000;
+const INITIAL_STANDBY_RETRY_MS = 30_000;
+const MAX_STANDBY_RETRY_MS = 15 * 60_000;
 const callerTimeResult = {
   status: "refused",
   code: "research-caller-time",
@@ -88,6 +89,9 @@ class StandbyResearchProvider implements ResearchProvider {
   #maintaining: Promise<void> | undefined;
   #closing: Promise<void> | undefined;
   #cleanupFailed = false;
+  #wasWanted = false;
+  #retryAt = 0;
+  #retryDelay = INITIAL_STANDBY_RETRY_MS;
 
   constructor(
     runResearcher: TrustedHost["runResearcher"],
@@ -104,22 +108,57 @@ class StandbyResearchProvider implements ResearchProvider {
     this.#timer = setInterval(() => void this.refresh(), 1_000).unref();
   }
 
+  #resetRetry = () => {
+    this.#retryAt = 0;
+    this.#retryDelay = INITIAL_STANDBY_RETRY_MS;
+  };
+
   #wanted() {
+    let wanted = false;
     try {
-      return !this.#closing && this.#standbyWanted();
+      wanted = !this.#closing && this.#standbyWanted();
     } catch {
       // An unreadable store cannot authorize warming a VM.
-      return false;
     }
+    if (wanted && !this.#wasWanted) this.#resetRetry();
+    this.#wasWanted = wanted;
+    return wanted;
   }
 
-  run: TrustedHost["runResearcher"] = (input, id) => {
+  #takeStandby() {
     const now = performance.now();
     const index = this.#wanted()
       ? this.#idle.findIndex(({ expiresAt }) => expiresAt > now)
       : -1;
-    const standby = index < 0 ? undefined : this.#idle.splice(index, 1)[0]?.vm;
-    return this.#runResearcher(input, id, standby);
+    return index < 0 ? undefined : this.#idle.splice(index, 1)[0]?.vm;
+  }
+
+  run: TrustedHost["runResearcher"] = async (input, id) => {
+    let standby = this.#takeStandby();
+    if (!standby && this.#preparing) {
+      const remaining =
+        input.deadline === undefined
+          ? input.maxLifetimeMs
+          : Math.floor(input.deadline - performance.now()) - MIN_RESEARCH_MS;
+      if (remaining < 1) throw new ResearcherCallerTimeError();
+      const timer = AbortSignal.timeout(remaining);
+      const ready = Promise.withResolvers<void>();
+      const interrupt = () => ready.resolve();
+      const signal = input.signal
+        ? AbortSignal.any([input.signal, timer])
+        : timer;
+      signal.throwIfAborted();
+      signal.addEventListener("abort", interrupt, { once: true });
+      try {
+        await Promise.race([this.#maintaining, ready.promise]);
+      } finally {
+        signal.removeEventListener("abort", interrupt);
+      }
+      input.signal?.throwIfAborted();
+      if (timer.aborted) throw new ResearcherCallerTimeError();
+      standby = this.#takeStandby();
+    }
+    return this.#runResearcher(input, id, standby, this.#resetRetry);
   };
 
   async #discard(
@@ -148,7 +187,8 @@ class StandbyResearchProvider implements ResearchProvider {
     while (
       this.#idle.length < this.#size &&
       this.#wanted() &&
-      this.#noActiveCalls()
+      this.#noActiveCalls() &&
+      performance.now() >= this.#retryAt
     ) {
       let vm: PreparedResearcher;
       const preparing = new AbortController();
@@ -156,25 +196,32 @@ class StandbyResearchProvider implements ResearchProvider {
       try {
         vm = await this.#prepareResearcher(preparing.signal);
       } catch {
-        // The host records the failure. The next call can prepare cold.
+        if (!preparing.signal.aborted) {
+          this.#retryAt = performance.now() + this.#retryDelay;
+          this.#retryDelay = Math.min(
+            this.#retryDelay * 2,
+            MAX_STANDBY_RETRY_MS,
+          );
+        }
         return;
       } finally {
         this.#preparing = undefined;
       }
+      this.#resetRetry();
       if (!this.#wanted()) {
         await this.#discard(vm, this.#closing ? "shutdown" : "idle");
         return;
       }
       this.#idle.push({
         vm,
-        expiresAt: performance.now() + RESEARCH_STANDBY_IDLE_MS,
+        expiresAt: vm.vmDeadline - RESEARCH_LIFETIME_MS,
       });
     }
   }
 
   refresh() {
     if (this.#closing) return Promise.resolve();
-    if (this.#preparing && !this.#wanted()) this.#preparing.abort();
+    if (!this.#wanted()) this.#preparing?.abort();
     return (this.#maintaining ??= this.#maintain().finally(() => {
       this.#maintaining = undefined;
     }));

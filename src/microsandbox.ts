@@ -866,7 +866,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     throw new SandboxRuntimeError(
       failure instanceof SandboxRuntimeError ? failure.code : "backend-failure",
       cleanupFailed,
-      cleanupFailed ? state.id : undefined,
+      cleanupFailed && !state.removed ? state.id : undefined,
     );
   }
 
@@ -1066,7 +1066,11 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     return this.#create(spec, sandboxId, true);
   }
 
-  async #hasSandbox(sandboxId: string, timeoutMs?: number): Promise<boolean> {
+  async #hasSandbox(
+    sandboxId: string,
+    timeoutMs?: number,
+    runningOnly = false,
+  ): Promise<boolean> {
     const result = await this.#checked(
       ["list", "--format", "json"],
       undefined,
@@ -1083,7 +1087,12 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     for (const sandbox of sandboxes) {
       if (!sandbox || typeof sandbox.name !== "string")
         throw new SandboxRuntimeError("backend-failure");
-      if (sandbox.name === sandboxId) return true;
+      if (sandbox.name === sandboxId)
+        return (
+          !runningOnly ||
+          (typeof sandbox.status === "string" &&
+            sandbox.status.toLowerCase() === "running")
+        );
     }
     return false;
   }
@@ -2185,7 +2194,11 @@ export class MicrosandboxRuntime implements SandboxRuntime {
       !state.closed &&
       !state.removed &&
       performance.now() < state.deadline &&
-      (await this.#hasSandbox(state.id, RESEARCHER_AVAILABILITY_TIMEOUT_MS)),
+      (await this.#hasSandbox(
+        state.id,
+        RESEARCHER_AVAILABILITY_TIMEOUT_MS,
+        true,
+      )),
     );
   }
 

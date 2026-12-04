@@ -152,7 +152,7 @@ function poolFixture(
     ...(standby && { standbyWanted: standby.wanted }),
     host: {
       ...(standby && { prepareResearcher: standby.prepare }),
-      async runResearcher(input, id, prepared) {
+      async runResearcher(input, id, prepared, onColdPrepared) {
         assert.ok(id);
         const [call] = store.researchCallsForExecution(input.callerExecutionId);
         assert.equal(call?.status, "running");
@@ -164,6 +164,7 @@ function poolFixture(
         );
         launches.push(input.question);
         dispatched.push(prepared?.sandboxId);
+        if (!prepared) onColdPrepared?.();
         const finish = Promise.withResolvers<void>();
         running.set(input.question, () => finish.resolve());
         assert.ok(running.size <= concurrency);
@@ -234,10 +235,13 @@ function standbyFixture(
     wanted: () => wanted,
     async prepare(signal) {
       const sandboxId = `standby-${++attempts}`;
+      const vmDeadline =
+        performance.now() + RESEARCH_LIFETIME_MS + RESEARCH_STANDBY_IDLE_MS;
       await beforePrepare(signal);
       prepared.push(sandboxId);
       return {
         sandboxId,
+        vmDeadline,
         async destroy(reason) {
           destroyed.push([sandboxId, reason]);
         },
@@ -248,6 +252,9 @@ function standbyFixture(
     ...state,
     prepared,
     destroyed,
+    get attempts() {
+      return attempts;
+    },
     setWanted(next: boolean) {
       wanted = next;
     },
@@ -302,16 +309,21 @@ test("ready standbys leave all research slots available, dispatch FIFO, and repl
 });
 
 test("expired standbys are replaced while any Goal work is pending and disposed once it ends", async (t) => {
-  await using state = standbyFixture(1);
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  await using state = standbyFixture(1, async () => {
+    now += 20_000;
+  });
   state.setWanted(false);
   await state.service.refreshStandby();
   assert.deepEqual(state.prepared, []);
-  let now = 0;
-  t.mock.method(performance, "now", () => now);
   state.setWanted(true);
   await state.service.refreshStandby();
   assert.deepEqual(state.prepared, ["standby-1"]);
-  now += RESEARCH_STANDBY_IDLE_MS + 1;
+  now = RESEARCH_STANDBY_IDLE_MS - 1;
+  await state.service.refreshStandby();
+  assert.deepEqual(state.prepared, ["standby-1"]);
+  now++;
   await state.service.refreshStandby();
   assert.deepEqual(state.prepared, ["standby-1", "standby-2"]);
   assert.deepEqual(state.destroyed, [["standby-1", "expired"]]);
@@ -335,6 +347,114 @@ test("a failed standby preparation leaves the next research call on the cold pat
   assert.deepEqual(state.dispatched, [undefined]);
   state.finish("Cold start");
   assert.equal((await research.result).status, "succeeded");
+});
+
+test("standby retries double from 30 seconds to 15 minutes and reset after a pause", async (t) => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  await using state = standbyFixture(1, async () => {
+    throw new Error("standby prepare failed");
+  });
+  await state.service.refreshStandby();
+  assert.equal(state.attempts, 1);
+  for (const [index, delay] of [30, 60, 120, 240, 480, 900, 900].entries()) {
+    now += delay * 1_000 - 1;
+    await state.service.refreshStandby();
+    assert.equal(state.attempts, index + 1);
+    now++;
+    await state.service.refreshStandby();
+    assert.equal(state.attempts, index + 2);
+  }
+  state.setWanted(false);
+  await state.service.refreshStandby();
+  state.setWanted(true);
+  await state.service.refreshStandby();
+  assert.equal(state.attempts, 9);
+  now += 30_000;
+  await state.service.refreshStandby();
+  assert.equal(state.attempts, 10);
+});
+
+test("standby and cold prepare successes each reset the retry delay", async (t) => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  let fail = true;
+  await using state = standbyFixture(1, async () => {
+    if (fail) throw new Error("standby prepare failed");
+  });
+  await state.service.refreshStandby();
+  now = 30_000;
+  await state.service.refreshStandby();
+  assert.equal(state.attempts, 2);
+
+  const cold = state.call("Cold start");
+  await setImmediate();
+  assert.deepEqual(state.dispatched, [undefined]);
+  state.finish("Cold start");
+  assert.equal((await cold.result).status, "succeeded");
+  await state.service.refreshStandby();
+  assert.equal(state.attempts, 3);
+
+  fail = false;
+  now += 30_000;
+  await state.service.refreshStandby();
+  assert.deepEqual(state.prepared, ["standby-4"]);
+  fail = true;
+  now += RESEARCH_STANDBY_IDLE_MS;
+  await state.service.refreshStandby();
+  assert.equal(state.attempts, 5);
+  now += 30_000;
+  await state.service.refreshStandby();
+  assert.equal(state.attempts, 6);
+});
+
+test("overlapping refreshes and a research call share the prepare in flight", async () => {
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  await using state = standbyFixture(1, async () => {
+    started.resolve();
+    await finish.promise;
+  });
+  const first = state.service.refreshStandby();
+  await started.promise;
+  const second = state.service.refreshStandby();
+  const call = state.call("Wait for standby");
+  try {
+    await setImmediate();
+    assert.equal(state.attempts, 1);
+    assert.deepEqual(state.dispatched, []);
+  } finally {
+    finish.resolve();
+  }
+  await Promise.all([first, second]);
+  await setImmediate();
+  assert.deepEqual(state.dispatched, ["standby-1"]);
+  state.finish("Wait for standby");
+  assert.equal((await call.result).status, "succeeded");
+});
+
+test("a ready standby dispatches while another standby is preparing", async () => {
+  const secondStarted = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  let attempts = 0;
+  await using state = standbyFixture(2, async () => {
+    if (++attempts === 2) {
+      secondStarted.resolve();
+      await finish.promise;
+    }
+  });
+  const warming = state.service.refreshStandby();
+  await secondStarted.promise;
+  const call = state.call("Use the ready standby");
+  try {
+    await setImmediate();
+    assert.deepEqual(state.dispatched, ["standby-1"]);
+    state.finish("Use the ready standby");
+    assert.equal((await call.result).status, "succeeded");
+  } finally {
+    finish.resolve();
+    await warming;
+  }
 });
 
 for (const reason of ["idle", "shutdown"] as const) {

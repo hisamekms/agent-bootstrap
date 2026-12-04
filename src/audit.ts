@@ -66,6 +66,8 @@ export const researchStandbyDiscardReasons = [
   "idle",
   "expired",
   "shutdown",
+  "invalid-request",
+  "create-failed",
   "prepare-failed",
   "spec-mismatch",
   "unavailable",
@@ -2378,12 +2380,17 @@ export class SqliteAudit implements AuditSink {
         AND created.operation = 'sandbox.create'
         AND json_extract(created.detail, '$.event') = 'research.standby.created'
         AND NOT EXISTS (
-          SELECT 1 FROM audit_events destroyed
-          WHERE destroyed.invocation_id = created.invocation_id
-            AND destroyed.kind = 'operation.finished'
-            AND destroyed.operation = 'sandbox.destroy'
-            AND destroyed.outcome = 'ok'
-            AND destroyed.sequence > created.sequence
+          SELECT 1 FROM audit_events cleared
+          WHERE cleared.invocation_id = created.invocation_id
+            AND cleared.operation = 'sandbox.destroy'
+            AND cleared.sequence > created.sequence
+            AND (
+              (cleared.kind = 'operation.finished' AND cleared.outcome = 'ok')
+              OR (cleared.kind = 'operation.requested'
+                AND json_extract(cleared.detail, '$.event') = 'research.standby.discarded'
+                AND json_extract(cleared.detail, '$.reason') = 'create-failed'
+                AND json_extract(cleared.detail, '$.sandboxId') = json_extract(created.detail, '$.sandboxId'))
+            )
         )
     `,
       )
@@ -2401,6 +2408,24 @@ export class SqliteAudit implements AuditSink {
           sandboxId: entry.detail.sandboxId,
         };
       });
+  }
+
+  researchDispatchInvocation(researchId: string): string | undefined {
+    if (this.#closed) throw new AuditStoreError("closed");
+    if (this.#version < 6) return undefined;
+    const id = invocationId(researchId);
+    const row = this.#database
+      .query(
+        `SELECT invocation_id FROM audit_events
+         WHERE role = 'Researcher' AND kind = 'operation.requested'
+           AND operation = 'sandbox.exec'
+           AND json_extract(detail, '$.event') = 'research.dispatched'
+           AND (json_extract(detail, '$.researcherExecutionId') = ?
+             OR json_extract(detail, '$.researchCallId') = ?)
+         ORDER BY sequence DESC LIMIT 1`,
+      )
+      .get(id, id);
+    return row ? invocationId(record(row).invocation_id) : undefined;
   }
 
   #readTable<K extends AuditExportTable>(

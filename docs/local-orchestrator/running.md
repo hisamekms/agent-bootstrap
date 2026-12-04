@@ -1501,10 +1501,16 @@ work, such as decomposition, a Task attempt, verification, or review.
 An active Goal waiting for a human does not keep VMs warm. Preparing a
 standby sets up the guest without starting the model or acquiring the global
 VM-job slot. A call uses the oldest ready standby or prepares a fresh VM if
-none can be used. Each dispatch is audited and its VM is destroyed after the
-call, whether it succeeds or fails. Workplace replenishes the pool after
-research finishes, replaces idle standbys after 15 minutes while work is
-pending, and destroys idle standbys when the work ends or Workplace shuts down.
+none can be used. In secret-file mode, the host holds the credential in memory
+while the VM waits and arms the delivery channel at dispatch. Each dispatch is
+audited and its VM is destroyed after the call, whether it succeeds or fails.
+Workplace replenishes the pool after research finishes. A standby expires when
+its VM deadline can no longer accommodate a full research run. Workplace also
+destroys idle standbys when the work ends or Workplace shuts down.
+After a failed standby preparation, the next attempt waits 30 seconds.
+Consecutive failures double that delay up to 15 minutes. A successful standby
+or cold preparation, or a return to Goal work after a pause, resets the delay.
+Calls can still prepare a fresh VM during this wait, within the caller's deadline.
 Each standby uses the Researcher profile's VM memory in addition to any
 dispatched Researcher and other running VMs.
 After session reconciliation following a crash, the next launch uses the

@@ -29,6 +29,7 @@ import test from "node:test";
 import { createRequire } from "node:module";
 import { type AuditSink, SqliteAudit, auditSchemaSql } from "../src/audit.ts";
 import { exportAudit } from "../src/audit-export.ts";
+import { readInvocationTrace } from "../src/task-trace.ts";
 import { HostRequests } from "../src/host-requests.ts";
 import { bunAdapter } from "../src/environments/bun.ts";
 import { writeWorkspaceTar } from "../src/oci-image.ts";
@@ -47,6 +48,7 @@ import {
 import type { RuntimeEvent } from "../src/runtime-events.ts";
 import {
   INTERACTIVE_MAX_LIFETIME_MS,
+  RESEARCH_STANDBY_LIFETIME_MS,
   SandboxRuntimeError,
   VERIFICATION_FAILURE_VERDICT,
   VERIFICATION_TAIL_PATH,
@@ -1683,7 +1685,7 @@ test("Researcher runs with only stdin question JSON and audited provider egress"
     {
       netRuleDigest(spec) {
         assert.equal(spec.researcher, true);
-        assert.equal(spec.maxLifetimeMs, 1_200_000);
+        assert.equal(spec.maxLifetimeMs, researchInput.maxLifetimeMs);
         assert.equal(spec.readOnlyFiles, undefined);
         for (const key of [
           "repository",
@@ -1814,7 +1816,15 @@ const successfulResearch = {
 } as const;
 
 test("Researcher dispatch audit binds standby, call and caller before run", async (t) => {
+  const vmDeadline = performance.now() + RESEARCH_STANDBY_LIFETIME_MS;
   const fixture = researchFixture(t, {
+    lifetimeDeadline() {
+      return vmDeadline;
+    },
+    netRuleDigest(spec) {
+      assert.equal(spec.maxLifetimeMs, RESEARCH_STANDBY_LIFETIME_MS);
+      return ruleDigest;
+    },
     async exec(handle, command) {
       assert.equal(handle.id, standby.sandboxId);
       assert.deepEqual(
@@ -1846,6 +1856,8 @@ test("Researcher dispatch audit binds standby, call and caller before run", asyn
     },
   });
   const standby = await fixture.host.prepareResearcher();
+  assert.equal(standby.vmDeadline, vmDeadline);
+  const { invocationId } = fixture.db.researchStandbyOrphans()[0]!;
   const researchCallId = randomUUID();
   const researcherExecutionId = randomUUID();
   const result = await fixture.host.runResearcher(
@@ -1859,6 +1871,19 @@ test("Researcher dispatch audit binds standby, call and caller before run", asyn
   );
   assert.ok(fixture.calls.includes("destroy"));
   assert.deepEqual(fixture.db.researchStandbyOrphans(), []);
+  for (const id of [researchCallId, researcherExecutionId]) {
+    const trace = readInvocationTrace(fixture.db, id);
+    assert.equal(trace?.id, invocationId);
+    assert.equal(trace?.sandboxBindings[0]?.sandboxId, standby.sandboxId);
+    assert.ok(
+      trace?.events.some(
+        ({ kind, operation, outcome }) =>
+          kind === "operation.finished" &&
+          operation === "sandbox.destroy" &&
+          outcome === "ok",
+      ),
+    );
+  }
 });
 
 for (const reason of ["spec-mismatch", "unavailable"] as const) {
@@ -1902,6 +1927,53 @@ for (const reason of ["spec-mismatch", "unavailable"] as const) {
   });
 }
 
+for (const step of ["availability check", "exec authorization"] as const) {
+  test(`Researcher switches to a cold VM if the standby expires during its ${step}`, async (t) => {
+    let now = 1_000;
+    t.mock.method(performance, "now", () => now);
+    const vmDeadline = now + RESEARCH_STANDBY_LIFETIME_MS;
+    const dispatched: string[] = [];
+    const { host, calls, db } = researchFixture(t, {
+      lifetimeDeadline() {
+        return vmDeadline;
+      },
+      async researcherAvailable() {
+        if (step === "availability check") now += 2;
+        return true;
+      },
+      async exec({ id }) {
+        dispatched.push(id);
+        return successfulResearch;
+      },
+    });
+    const standby = await host.prepareResearcher();
+    const append = db.append.bind(db);
+    if (step === "exec authorization")
+      t.mock.method(
+        db,
+        "append",
+        (event: Parameters<SqliteAudit["append"]>[0]) => {
+          if (
+            event.kind === "operation.allowed" &&
+            event.operation === "sandbox.exec"
+          )
+            now += 2;
+          return append(event);
+        },
+      );
+    now = vmDeadline - RESEARCH_LIFETIME_MS - 1;
+    const result = await host.runResearcher(
+      researchInput,
+      randomUUID(),
+      standby,
+    );
+    assert.equal(result.outcome, "ok");
+    assert.equal(dispatched.length, 1);
+    assert.notEqual(dispatched[0], standby.sandboxId);
+    assert.ok(calls.indexOf("destroy") < calls.lastIndexOf("create"));
+  });
+}
+
 test("Researcher destroys a failed prepare and can prepare cold afterward", async (t) => {
   let failures = 1;
   const { host, calls } = researchFixture(
@@ -1921,8 +1993,72 @@ test("Researcher destroys a failed prepare and can prepare cold afterward", asyn
   await assert.rejects(host.prepareResearcher(), /preparation failed/);
   assert.ok(calls.includes("destroy"));
   assert.ok(!calls.includes("dispatch"));
-  assert.equal((await host.runResearcher(researchInput)).outcome, "ok");
+  const prepared = () => calls.push("cold prepared");
+  assert.equal(
+    (await host.runResearcher(researchInput, randomUUID(), undefined, prepared))
+      .outcome,
+    "ok",
+  );
+  assert.ok(calls.indexOf("cold prepared") < calls.indexOf("dispatch"));
   assert.equal(calls.filter((call) => call === "destroy").length, 2);
+});
+
+test("Researcher reports standby cleanup failure instead of retrying a failed dispatch", async (t) => {
+  const { host, db, calls } = researchFixture(t, {
+    async researcherAvailable() {
+      return false;
+    },
+    async destroy() {
+      throw new SandboxRuntimeError("backend-failure");
+    },
+  });
+  const standby = await host.prepareResearcher();
+  const { invocationId } = db.researchStandbyOrphans()[0]!;
+  await assert.rejects(
+    host.runResearcher(researchInput, randomUUID(), standby),
+    /Prepared Researcher cleanup failed/,
+  );
+  assert.equal(calls.filter((call) => call === "create").length, 1);
+  assert.ok(!calls.includes("dispatch"));
+  assert.ok(
+    db
+      .read(invocationId)
+      .some(
+        ({ operation, outcome }) =>
+          operation === "sandbox.destroy" && outcome === "failed",
+      ),
+  );
+});
+
+test("Researcher discards a reserved standby with an invalid-request reason on validation failure", async (t) => {
+  const { host, db, calls } = researchFixture(t);
+  const standby = await host.prepareResearcher();
+  const { invocationId } = db.researchStandbyOrphans()[0]!;
+  await assert.rejects(
+    host.runResearcher(
+      { ...researchInput, question: "" },
+      randomUUID(),
+      standby,
+    ),
+    /8192 UTF-8 bytes/,
+  );
+  assert.ok(calls.includes("destroy"));
+  assert.ok(!calls.includes("dispatch"));
+  assert.deepEqual(
+    db
+      .read(invocationId)
+      .find(
+        ({ detail }) =>
+          detail &&
+          "event" in detail &&
+          detail.event === "research.standby.discarded",
+      )?.detail,
+    {
+      event: "research.standby.discarded",
+      sandboxId: standby.sandboxId,
+      reason: "invalid-request",
+    },
+  );
 });
 
 test("Researcher checks a current secret-file self-test at standby dispatch", async (t) => {
@@ -1975,17 +2111,44 @@ test("Researcher orphan recovery only removes audited sandbox IDs", async (t) =>
   await standby.destroy();
 });
 
+test("Researcher create failures remain recoverable only when cleanup may have left a VM", async (t) => {
+  for (const [cleanupFailed, vmMayRemain] of [
+    [false, false],
+    [true, false],
+    [true, true],
+  ]) {
+    let sandboxId: string | undefined;
+    const { host, db } = researchFixture(t, {
+      async createBound(_spec, id) {
+        sandboxId = id;
+        throw new SandboxRuntimeError(
+          "backend-failure",
+          cleanupFailed,
+          vmMayRemain ? id : undefined,
+        );
+      },
+    });
+    await assert.rejects(host.prepareResearcher(), /preparation failed/);
+    assert.ok(sandboxId);
+    assert.deepEqual(
+      db.researchStandbyOrphans().map((row) => row.sandboxId),
+      vmMayRemain ? [sandboxId] : [],
+    );
+  }
+});
+
 test("Researcher reports caller time exhaustion if the adapter cannot launch before the deadline", async (t) => {
-  const deadline = performance.now() + 20_000;
+  t.mock.method(performance, "now", () => 1_000);
+  const deadline = performance.now() + 45_000;
   const { host, calls } = researchFixture(t, {
     async createBound(spec) {
       assert.equal(spec.researcherDeadline, deadline);
-      assert.equal(spec.maxLifetimeMs, 1_200_000);
+      assert.equal(spec.maxLifetimeMs, 45_000);
       throw new SandboxRuntimeError("lifetime-expired");
     },
   });
   await assert.rejects(
-    host.runResearcher({ ...researchInput, deadline }),
+    host.runResearcher({ ...researchInput, maxLifetimeMs: 60_000, deadline }),
     ResearcherCallerTimeError,
   );
   assert.ok(calls.includes("operation.finished sandbox.create"));
