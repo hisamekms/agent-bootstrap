@@ -49,6 +49,7 @@ import {
 } from "../src/local-orchestrator/operator-read.ts";
 import { taskJournal } from "../src/local-orchestrator/tasks.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
+import { expireFirstScanTimer } from "./scan-timer.ts";
 import { remoteGoalBranch } from "../src/publish/journal.ts";
 import { isProposal } from "../src/operator-ui/web/protocol.ts";
 
@@ -1207,7 +1208,9 @@ test("configured proposal screening masks fields and withholds on failed re-scan
   };
   for (const display of [
     await check(["Keep demo-12 private"], ["demo-\\d+", "伏せ字"]),
-    await check(["a".repeat(120) + "!"], ["^(a+)+$"]),
+    await expireFirstScanTimer(() =>
+      check(["a".repeat(120) + "!"], ["^(a+)+$"]),
+    ),
     await check(
       Array.from(
         { length: 11 },

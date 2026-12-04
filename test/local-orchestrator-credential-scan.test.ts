@@ -4,6 +4,7 @@ import {
   builtInCredentialScanner,
   maskCredentials,
 } from "../src/local-orchestrator/credential-scan.ts";
+import { expireFirstScanTimer } from "./scan-timer.ts";
 
 const token = "sk-ant-" + "x".repeat(30);
 const marker = "［伏せ字］";
@@ -127,7 +128,10 @@ test("a credential match that covers whitespace withholds the entire source", as
 
 test("credential masking stops on timeout, invalid text or too many matches", async () => {
   const slow = "a".repeat(120) + "!";
-  assert.equal(await maskCredentials(slow, ["(a+)+$"]), null);
+  assert.equal(
+    await expireFirstScanTimer(() => maskCredentials(slow, ["(a+)+$"])),
+    null,
+  );
   assert.equal(await maskCredentials(Uint8Array.of(0xff)), null);
   assert.equal(await maskCredentials("\ud800"), null);
   assert.equal(await maskCredentials(Array(33).fill(token).join(" ")), null);
