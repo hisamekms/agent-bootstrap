@@ -94,7 +94,7 @@ Goal の範囲外では、Task の計画に含まれるパスでもシンボリ�
 `needs-scope` による停滞を招いた。
 
 既定の human-review には `AGENTS.md` と `.agent-bootstrap` の既存のルールに加え、
-`.claude/`、`.mcp.json`、`CLAUDE.md`、`.envrc`、`.husky/`、`lefthook.yml`、
+`.claude/`、`.codex/`、`.cursor/`、`.gemini/`、`.mcp.json`、`CLAUDE.md`、`.envrc`、`.husky/`、`lefthook.yml`、
 `.lefthook.yml`、`.vscode/tasks.json`、`.vscode/settings.json`、`.circleci/`、
 `.gitlab-ci.yml`、`.buildkite/`、`.pre-commit-config.yaml`、`.devcontainer/` を含める。
 対象の設定ディレクトリ自体をシンボリックリンクなどに置き換える変更も確認する。
