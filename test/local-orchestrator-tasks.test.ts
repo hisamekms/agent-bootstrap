@@ -2603,6 +2603,8 @@ testActorOutputLanguage(
                   " Commit messages follow only the commit rules above."
               : "",
           );
+          // A change after the prompts are built must not alter this run's audit.
+          if (language) store.setOutputLanguage("en", "operator-ui");
           assert.equal(Object.hasOwn(plan.sandbox, "environment"), false);
           assert.equal(plan.command.timeoutMs, 125_000);
           assert.match(
@@ -2701,7 +2703,7 @@ testActorOutputLanguage(
         async runReviewer(plan, id) {
           const suffix = language
             ? japaneseInstruction("revision notes") +
-              " The 2048-byte limit counts UTF-8 bytes, so non-ASCII text fits fewer characters."
+              " The 2048-byte limit counts UTF-8 bytes, so non-ASCII text fits fewer characters. Keep Japanese notes within about 600 characters."
             : "";
           assertPromptSuffix(plan.command.argv[4]!, suffix);
           calls.push("review");

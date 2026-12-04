@@ -1787,7 +1787,9 @@ that takes precedence over every file setting and applies to the next run.
 Choose **設定ファイルどおり** to clear the override and use the file setting.
 The host records each change as a `project.output-language-set` event, and
 records the language and its source with the instruction layers of each
-Planner, Executor and Reviewer run and each Concierge start.
+Planner, Executor and Reviewer run and each Concierge start. A Concierge
+keeps its startup language when its instruction layers are replaced during
+the session, so only the startup event records it.
 
 The language setting applies to the following text.
 
