@@ -1940,6 +1940,8 @@ export class LocalGitIntegration {
           "transfer.fsckObjects=true",
           "-c",
           "gc.auto=0",
+          "-c",
+          "maintenance.auto=false",
           "fetch",
           "--quiet",
           "--no-tags",
