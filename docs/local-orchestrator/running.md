@@ -1476,8 +1476,8 @@ known secrets and for token patterns. A model with access to a secret could
 still deliberately disguise or split it to evade screening. The operator
 accepts that residual risk when opting in.
 The host screens and records the question before assigning a disposable
-Researcher VM. The host sends up to 8 KiB of JSON to the model command over
-standard input.
+Researcher VM. The question is up to 8 KiB of UTF-8. The host sends it as
+JSON to the model command over standard input.
 Queries may be sent to the model provider and third-party
 search or fetch destinations. The host records the report and its sources
 against the caller execution or Concierge session and returns them as untrusted

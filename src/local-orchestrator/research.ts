@@ -28,6 +28,8 @@ export const RESEARCH_LIFETIME_MS = MODEL_LIFETIME_MS;
 const CALLER_MARGIN_MS = 15_000;
 // Below this a Researcher VM cannot boot, search and answer in time.
 const MIN_RESEARCH_MS = 30_000;
+/** How long a call waits for an in-flight standby before a cold start. */
+const STANDBY_WAIT_MS = 15_000;
 const INITIAL_STANDBY_RETRY_MS = 30_000;
 const MAX_STANDBY_RETRY_MS = 15 * 60_000;
 const callerTimeResult = {
@@ -141,7 +143,9 @@ class StandbyResearchProvider implements ResearchProvider {
           ? input.maxLifetimeMs
           : Math.floor(input.deadline - performance.now()) - MIN_RESEARCH_MS;
       if (remaining < 1) throw new ResearcherCallerTimeError();
-      const timer = AbortSignal.timeout(remaining);
+      // Wait briefly for a standby already being prepared, then cold start.
+      const capped = remaining > STANDBY_WAIT_MS;
+      const timer = AbortSignal.timeout(Math.min(remaining, STANDBY_WAIT_MS));
       const ready = Promise.withResolvers<void>();
       const interrupt = () => ready.resolve();
       const signal = input.signal
@@ -155,7 +159,7 @@ class StandbyResearchProvider implements ResearchProvider {
         signal.removeEventListener("abort", interrupt);
       }
       input.signal?.throwIfAborted();
-      if (timer.aborted) throw new ResearcherCallerTimeError();
+      if (timer.aborted && !capped) throw new ResearcherCallerTimeError();
       standby = this.#takeStandby();
     }
     return this.#runResearcher(input, id, standby, this.#resetRetry);

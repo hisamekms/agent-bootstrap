@@ -2158,7 +2158,7 @@ test("Researcher reports caller time exhaustion if the adapter cannot launch bef
 
 test("Researcher bounds questions by their UTF-8 byte length", async (t) => {
   const { host, calls, db } = researchFixture(t);
-  const question = "界".repeat(2725) + "ab";
+  const question = "界".repeat(2730) + "ab";
   for (const invalid of [question + "c", "", "\ud800"])
     await assert.rejects(
       host.runResearcher({ ...researchInput, question: invalid }),
@@ -2171,7 +2171,7 @@ test("Researcher bounds questions by their UTF-8 byte length", async (t) => {
     .find(({ kind }) => kind === "policy.gray-allowed");
   const detail = disclosure?.detail;
   assert.ok(detail && "questionBytes" in detail);
-  assert.equal(detail.questionBytes, 8177);
+  assert.equal(detail.questionBytes, 8192);
   assert.ok(calls.includes("create"));
 });
 

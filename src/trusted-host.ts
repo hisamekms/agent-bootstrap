@@ -79,6 +79,7 @@ import {
   MODEL_LIFETIME_MS,
   RESEARCH_STANDBY_LIFETIME_MS,
   permitsProviderHeader,
+  SANDBOX_COMMAND_INPUT_LIMIT,
   sameProvider,
   SandboxRuntimeError,
   terminalEnvEntries,
@@ -944,14 +945,13 @@ export class TrustedHost {
         !question.isWellFormed() ||
         !question.trim()
       )
-        throw new Error(
-          "Researcher question JSON must be 1 to 8192 UTF-8 bytes",
-        );
+        throw new Error("Researcher question must be 1 to 8192 UTF-8 bytes");
       const bytes = Buffer.from(JSON.stringify({ question }));
-      if (bytes.length > RESEARCH_QUESTION_MAX_BYTES)
-        throw new Error(
-          "Researcher question JSON must be 1 to 8192 UTF-8 bytes",
-        );
+      if (
+        Buffer.byteLength(question) > RESEARCH_QUESTION_MAX_BYTES ||
+        bytes.length > SANDBOX_COMMAND_INPUT_LIMIT
+      )
+        throw new Error("Researcher question must be 1 to 8192 UTF-8 bytes");
       parseExecutionContext({ executionId: callerExecutionId });
       parseExecutionContext({ executionId: id });
       const researchCallId = input.researchCallId ?? id;
