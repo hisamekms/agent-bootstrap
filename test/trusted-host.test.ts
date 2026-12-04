@@ -2744,6 +2744,10 @@ function assertResearchCommand(
         1000 >
         RESEARCH_LIFETIME_MS,
     );
+    // A maximum framed report must reach the model untruncated.
+    assert.ok(
+      Number(script.match(/tool_output_token_limit=(\d+)/)?.[1]) >= 100_000,
+    );
   }
   assert.match(
     script,

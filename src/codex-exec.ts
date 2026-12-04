@@ -6,6 +6,7 @@ import {
   RESEARCH_TOOL_INSTRUCTION,
   RESEARCH_TOOL_TIMEOUT_MS,
   RESEARCH_MCP_GUEST_PATH,
+  RESEARCH_MCP_OUTPUT_TOKENS,
 } from "./research-tool.ts";
 import {
   isSafeCredentialVariable,
@@ -336,6 +337,8 @@ export function codexRoleCommand(
         `-c 'mcp_servers.research.enabled_tools=["research"]'`,
         `-c 'mcp_servers.research.tool_timeout_sec=${RESEARCH_TOOL_TIMEOUT_MS / 1000}'`,
         `-c 'mcp_servers.research.default_tools_approval_mode="approve"'`,
+        // Let a maximum framed research report reach the model untruncated.
+        `-c 'tool_output_token_limit=${RESEARCH_MCP_OUTPUT_TOKENS}'`,
       ].join(" ") + " "
     : "";
   const exec = `${CODEX.guestPath} exec --ignore-user-config --ignore-rules --ephemeral --skip-git-repo-check --color never ${codexConfigFlags(options)} ${researchFlags}"$@"`;
