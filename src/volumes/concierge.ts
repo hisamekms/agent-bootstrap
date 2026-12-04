@@ -1,16 +1,21 @@
 import { constants } from "node:fs";
 import { lstat, open, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import type { CredentialScanner } from "../local-orchestrator/credential-scan.ts";
+import {
+  createLoginStateCheck,
+  type CredentialScanner,
+} from "../local-orchestrator/credential-scan.ts";
 import {
   createOutboundScreen,
   OUTBOUND_SCREEN_MAX_INPUT_BYTES,
+  outboundScreenOverlap,
 } from "../outbound-screen.ts";
 import {
   conciergeQuarantineNext,
   Volume,
   VolumeError,
   type ConciergeScanFailure,
+  type ConciergeScanUsage,
 } from "./volume.ts";
 
 interface ScanLimits {
@@ -18,20 +23,37 @@ interface ScanLimits {
   readonly bytes: number;
 }
 
-const scanLimits: ScanLimits = { entries: 20_000, bytes: 128 * 1024 * 1024 };
+const scanLimits: ScanLimits = { entries: 200_000, bytes: 2 * 1024 ** 3 };
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const maxUtf8ContinuationBytes = 3;
 
 // The pinned CLI can persist its credentials in this file on Linux.
 const loginFile = /^\.credentials\.json(?:$|[.~])/i;
+
+// Move a cut inside a UTF-8 code point back to its lead byte so the screen
+// can still apply Unicode normalization to text chunks. Leave binary runs
+// with no possible lead byte alone.
+function utf8Boundary(bytes: Buffer, cut: number): number {
+  let start = cut;
+  while (
+    start > 0 &&
+    cut - start < maxUtf8ContinuationBytes &&
+    (bytes[start]! & 0xc0) === 0x80
+  )
+    start--;
+  const lead = bytes[start]!;
+  return lead >= 0xc2 && lead <= 0xf4 ? start : cut;
+}
 
 async function scanVolume(
   root: string,
   knownSecrets: readonly Uint8Array[],
   limits: ScanLimits,
+  usage: Pick<ConciergeScanUsage, "entriesScanned" | "bytesScanned">,
   scanner?: CredentialScanner,
 ): Promise<ConciergeScanFailure | "clean"> {
-  let entriesLeft = limits.entries;
-  let bytesLeft = limits.bytes;
+  const chunkSize = OUTBOUND_SCREEN_MAX_INPUT_BYTES;
+  const overlap = outboundScreenOverlap(knownSecrets);
   const screen = createOutboundScreen({
     knownSecrets,
     includeShortSecrets: true,
@@ -66,15 +88,18 @@ async function scanVolume(
       const relative = pending.pop()!;
       const path = join(root, relative);
       const names = await readdir(path, { encoding: "buffer" });
-      entriesLeft -= names.length;
-      if (entriesLeft < 0) return "size-budget";
+      if (usage.entriesScanned + names.length > limits.entries)
+        return "size-budget";
       for (const bytes of names) {
+        usage.entriesScanned++;
         const name = utf8.decode(bytes);
         const child = join(relative, name);
         if (loginFile.test(name)) return "login-state";
-        bytesLeft -= Buffer.byteLength(child);
-        if (bytesLeft < 0) return "size-budget";
-        const hit = await inspect(Buffer.from(child));
+        const pathBytes = Buffer.from(child);
+        if (usage.bytesScanned + pathBytes.length > limits.bytes)
+          return "size-budget";
+        usage.bytesScanned += pathBytes.length;
+        const hit = await inspect(pathBytes);
         if (hit) return hit;
 
         const entry = join(root, child);
@@ -86,9 +111,13 @@ async function scanVolume(
         }
         if (!info.isFile()) return "unsafe-entry";
         if ((info.mode & 0o444) === 0) return "unreadable-entry";
-        bytesLeft -= info.size;
-        if (bytesLeft < 0 || info.size > OUTBOUND_SCREEN_MAX_INPUT_BYTES)
-          return "size-budget";
+        if (usage.bytesScanned + info.size > limits.bytes) return "size-budget";
+        // Leave space for UTF-8 alignment as well as the required overlap.
+        if (
+          info.size > chunkSize &&
+          overlap + 2 * maxUtf8ContinuationBytes >= chunkSize
+        )
+          return "screen-incomplete";
 
         // No writers may hold the volume during a scan. Check identity again
         // after opening and refuse a changed or partially read entry.
@@ -104,19 +133,39 @@ async function scanVolume(
             opened.ino !== info.ino
           )
             return "unsafe-entry";
-          const contents = Buffer.alloc(info.size);
+          // One extra byte tells us whether the cut splits a code point.
+          const contents = Buffer.alloc(Math.min(info.size, chunkSize + 1));
+          const loginState =
+            info.size > chunkSize ? createLoginStateCheck() : undefined;
           try {
             let offset = 0;
-            while (offset < contents.length) {
-              const { bytesRead } = await handle.read(
-                contents,
-                offset,
-                contents.length - offset,
-                offset,
-              );
-              if (!bytesRead) return "unreadable-entry";
-              offset += bytesRead;
-            }
+            let scannedThrough = 0;
+            let hit: ConciergeScanFailure | undefined;
+            do {
+              const length = Math.min(contents.length, info.size - offset);
+              let filled = 0;
+              while (filled < length) {
+                const { bytesRead } = await handle.read(
+                  contents,
+                  filled,
+                  length - filled,
+                  offset + filled,
+                );
+                if (!bytesRead) return "unreadable-entry";
+                filled += bytesRead;
+              }
+              const end =
+                length > chunkSize ? utf8Boundary(contents, chunkSize) : length;
+              const through = offset + end;
+              usage.bytesScanned += through - scannedThrough;
+              scannedThrough = through;
+              const chunk = contents.subarray(0, end);
+              hit = await inspect(chunk);
+              if (!hit && loginState?.inspect(chunk.toString("utf8")))
+                hit = "credential-pattern";
+              if (hit || through === info.size) break;
+              offset += utf8Boundary(contents, end - overlap);
+            } while (offset < info.size);
             const after = await handle.stat();
             if (
               after.size !== info.size ||
@@ -124,8 +173,8 @@ async function scanVolume(
               after.ctimeMs !== info.ctimeMs
             )
               return "unreadable-entry";
-            const hit = await inspect(contents);
             if (hit) return hit;
+            if (loginState?.incomplete()) return "screen-incomplete";
           } finally {
             contents.fill(0);
           }
@@ -165,36 +214,46 @@ export async function leaseConciergeVolume(
     deadline,
     ensureOwnership,
   );
-  async function scan(values: readonly Uint8Array[]) {
+  async function scan(values?: readonly Uint8Array[]) {
+    const started = performance.now();
+    const usage: ConciergeScanUsage = {
+      entriesScanned: 0,
+      bytesScanned: 0,
+      durationMs: 0,
+    };
+    let reason: ConciergeScanFailure | "clean" = "post-scan-unconfirmed";
     try {
-      lease.verifyRoot();
-      const reason = await scanVolume(volume.mount, values, limits, scanner);
-      lease.verifyRoot();
-      return reason;
+      if (values !== undefined) {
+        lease.verifyRoot();
+        reason = await scanVolume(volume.mount, values, limits, usage, scanner);
+        lease.verifyRoot();
+      }
     } catch {
-      return "attachment-unverified";
+      reason = "attachment-unverified";
     }
+    usage.durationMs = performance.now() - started;
+    return { reason, usage };
   }
 
   let directory: string | undefined;
   try {
     lease.recordConciergeScan({ phase: "pre", event: "start" });
-    let reason = await scan([]);
-    if (reason === "clean") {
+    const result = await scan([]);
+    if (result.reason === "clean") {
       ensureAudit();
       ensureOwnership?.();
       try {
         directory = volume.directory(dir, true);
       } catch {
-        reason = "unreadable-entry";
+        result.reason = "unreadable-entry";
       }
     }
-    lease.recordConciergeScan({ phase: "pre", event: "result", reason });
-    if (reason !== "clean" || directory === undefined)
+    lease.recordConciergeScan({ phase: "pre", event: "result", ...result });
+    if (result.reason !== "clean" || directory === undefined)
       throw new VolumeError(
         "config-invalid",
         "Concierge volume",
-        `The pre-start scan refused the volume (${reason}).`,
+        `The pre-start scan refused the volume (${result.reason}).`,
         "With the Concierge stopped, remove old login state and resolve unreadable or oversized entries, or use a new empty dedicated volume.",
       );
   } catch (error) {
@@ -214,11 +273,17 @@ export async function leaseConciergeVolume(
       end();
       try {
         lease.recordConciergeScan({ phase: "post", event: "start" });
-        const reason =
+        const result = await scan(
           !delivered.length || delivered.some((value) => !value.byteLength)
-            ? "post-scan-unconfirmed"
-            : await scan(delivered);
-        lease.recordConciergeScan({ phase: "post", event: "result", reason });
+            ? undefined
+            : delivered,
+        );
+        lease.recordConciergeScan({
+          phase: "post",
+          event: "result",
+          ...result,
+        });
+        const { reason } = result;
         if (reason !== "clean")
           throw new VolumeError(
             "volume-quarantined",

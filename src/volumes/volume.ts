@@ -131,12 +131,18 @@ export type ConciergeScanFailure =
   | "post-scan-unconfirmed";
 export const conciergeQuarantineNext =
   "Confirm the Concierge VM has stopped. Preserve the quarantined image for inspection and configure a new empty dedicated volume to resume.";
+export type ConciergeScanUsage = {
+  entriesScanned: number;
+  bytesScanned: number;
+  durationMs: number;
+};
 type ConciergeScanEvent =
   | { phase: "pre" | "post"; event: "start" }
   | {
       phase: "pre" | "post";
       event: "result";
       reason: ConciergeScanFailure | "clean";
+      usage: ConciergeScanUsage;
     }
   | { phase: "post"; event: "quarantine"; reason: "post-scan-unconfirmed" };
 type VolumeState = {
@@ -700,11 +706,26 @@ export class Volume {
     )
       throw new Error("The exclusive Concierge volume lease is unavailable.");
     db.run(
-      "CREATE TABLE IF NOT EXISTS concierge_scan_audit (sequence INTEGER PRIMARY KEY, recorded_at TEXT NOT NULL, lease_id TEXT NOT NULL, destination TEXT NOT NULL, phase TEXT NOT NULL, event TEXT NOT NULL, reason TEXT)",
+      "CREATE TABLE IF NOT EXISTS concierge_scan_audit (sequence INTEGER PRIMARY KEY, recorded_at TEXT NOT NULL, lease_id TEXT NOT NULL, destination TEXT NOT NULL, phase TEXT NOT NULL, event TEXT NOT NULL, reason TEXT, entries_scanned INTEGER, bytes_scanned INTEGER, duration_ms REAL)",
     );
-    const append = (event: string, reason: string | null) => {
+    const columns = db
+      .query<{ name: string }>("PRAGMA table_info(concierge_scan_audit)")
+      .all();
+    for (const [name, type] of [
+      ["entries_scanned", "INTEGER"],
+      ["bytes_scanned", "INTEGER"],
+      ["duration_ms", "REAL"],
+    ]) {
+      if (!columns.some((column) => column.name === name))
+        db.run(`ALTER TABLE concierge_scan_audit ADD COLUMN ${name} ${type}`);
+    }
+    const append = (
+      event: string,
+      reason: string | null,
+      usage?: ConciergeScanUsage,
+    ) => {
       db.run(
-        "INSERT INTO concierge_scan_audit (recorded_at, lease_id, destination, phase, event, reason) VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO concierge_scan_audit (recorded_at, lease_id, destination, phase, event, reason, entries_scanned, bytes_scanned, duration_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
           new Date().toISOString(),
           id,
@@ -712,10 +733,17 @@ export class Volume {
           scan.phase,
           event,
           reason,
+          usage?.entriesScanned ?? null,
+          usage?.bytesScanned ?? null,
+          usage?.durationMs ?? null,
         ],
       );
     };
-    append(scan.event, "reason" in scan ? scan.reason : null);
+    append(
+      scan.event,
+      "reason" in scan ? scan.reason : null,
+      scan.event === "result" ? scan.usage : undefined,
+    );
     if (scan.event === "start") return;
     if (
       scan.event === "result" &&

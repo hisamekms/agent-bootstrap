@@ -66,6 +66,24 @@ function builtInMatch(input: string): boolean {
   );
 }
 
+/** Recognize the login-state fields even when a file spans screen calls. */
+export function createLoginStateCheck() {
+  const found = new Set<RegExp>();
+  const keys = new Set<string>();
+  return {
+    inspect(input: string) {
+      const text = normalize(input);
+      for (const pattern of jsonPatterns)
+        if (!found.has(pattern) && pattern.test(text)) found.add(pattern);
+      for (const [, key] of text.matchAll(new RegExp(jsonKey, "gi")))
+        keys.add(key!.toLowerCase());
+      return found.size === jsonPatterns.length;
+    },
+    // A value can be too long to verify in one chunk even though its key fits.
+    incomplete: () => keys.size === jsonPatterns.length,
+  };
+}
+
 export function serializedTextSpan(
   text: string,
   itemStart: number,

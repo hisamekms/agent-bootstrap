@@ -22,6 +22,32 @@ const minSecretBytes = 12;
 const windowBytes = 16;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
+/** Overlap for callers scanning a stream with the bounded message screen. */
+export function outboundScreenOverlap(knownSecrets: readonly Uint8Array[]) {
+  // Reserve half the input window for context around token matches (including
+  // delimiters and structured fields). Rules with unbounded whitespace, a
+  // custom regex, or repeated decoding can depend on more context than this.
+  let overlap = OUTBOUND_SCREEN_MAX_INPUT_BYTES / 2;
+  for (const { byteLength } of knownSecrets) {
+    const length = Math.max(byteLength, windowBytes);
+    // Bound exact bytes and indexed windows, padded base64/base64url and
+    // base32, hex, percent and quoted-printable triplets, compact decimal
+    // lists, and single-layer character escapes (e.g. a braced Unicode
+    // escape or a numeric HTML reference without extra leading zeros).
+    overlap = Math.max(
+      overlap,
+      length,
+      4 * Math.ceil(length / 3),
+      8 * Math.ceil(length / 5),
+      2 * length,
+      3 * length,
+      4 * length + 1,
+      "\\u{10ffff}".length * length,
+    );
+  }
+  return overlap;
+}
+
 const distinctiveTokenPatterns = [
   ["github-token", /(?:gh[pousr]_[a-z0-9]{30,}|github_pat_[a-z0-9_]{22,})/i],
   ["anthropic-key", /sk-ant-[a-z0-9_-]{24,}/i],

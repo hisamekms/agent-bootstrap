@@ -222,10 +222,18 @@ Once Concierge secret-file launch is available, run
 `agent-bootstrap secrets test <VAR> --target <path>` and confirm the
 Concierge pass before starting. Use `--continue` for the same target if you
 kept the history. The host will scan the entire dedicated volume under an
-exclusive lease and refuse incomplete scans. The current scan budgets are
-64 KiB per file, 128 MiB total and 20,000 entries. The private volume lock
-database records scan starts, results and quarantine reasons. If a post-run scan
-quarantines the volume, confirm the VM is stopped, preserve the image for
+exclusive lease and refuse incomplete scans. Files are screened in overlapping
+chunks of up to 64 KiB, each with its own decode budget. The overlap covers the
+delivered credentials and their directly indexed encodings and keeps at least
+32 KiB of context for token patterns. Patterns that depend on more context,
+such as arbitrary operator regexes or tokens spread out by normalization,
+can cross beyond that window.
+
+Each scan has a 2 GiB total budget for file data and relative paths and a
+200,000-entry limit. The private volume lock database records scan starts,
+results and quarantine reasons. Result rows include entries examined, bytes
+screened (counting overlapping file data once) and scan duration in milliseconds.
+If a post-run scan quarantines the volume, confirm the VM is stopped, preserve the image for
 inspection and configure a new empty dedicated volume to resume.
 See [Secret files ADR, S11](../secrets/adr-0001-secret-files.md#s11-concierge-を秘密ファイル方式で動かす).
 

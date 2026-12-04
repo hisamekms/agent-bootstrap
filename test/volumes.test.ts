@@ -38,6 +38,7 @@ import {
 import { runBootstrap, type BootstrapIo } from "../src/onboarding/cli.ts";
 import { localActorHarnesses } from "../src/actors.ts";
 import { doctor, systemHost } from "../src/onboarding/prerequisites.ts";
+import { OUTBOUND_SCREEN_MAX_INPUT_BYTES } from "../src/outbound-screen.ts";
 import { leaseConciergeVolume } from "../src/volumes/concierge.ts";
 import {
   MountBusy,
@@ -337,11 +338,6 @@ for (const [label, makeEntry, reason] of [
       writeFileSync(join(path, "unreadable"), "unreadable", { mode: 0 }),
     "unreadable-entry",
   ],
-  [
-    "oversized file",
-    (path: string) => writeFileSync(join(path, "large"), Buffer.alloc(65_537)),
-    "size-budget",
-  ],
 ] as const) {
   test(`Concierge pre-scan refuses ${label} and releases its lease`, async (t) => {
     const { volume: makeVolume } = fixture(t);
@@ -377,8 +373,17 @@ for (const [label, makeEntry, reason] of [
 
 const fixtureSecret = Buffer.from("th1s/is+a-fixture-for-persistent-scan");
 const shortSecret = Buffer.from("z&7");
+const boundarySecret = Buffer.concat([
+  Buffer.from([0xfb, 0xff]),
+  fixtureSecret.subarray(0, 23),
+]);
 const allPercent = (bytes: Buffer) =>
   bytes.toString("hex").replace(/../g, "%$&");
+const chunkSize = OUTBOUND_SCREEN_MAX_INPUT_BYTES;
+const acrossChunkBoundary = (text: string | Buffer) => {
+  const bytes = Buffer.from(text);
+  return Buffer.concat([Buffer.alloc(chunkSize - (bytes.length >> 1)), bytes]);
+};
 for (const [label, name, contents, reason] of [
   [
     "exact bytes",
@@ -429,7 +434,70 @@ for (const [label, name, contents, reason] of [
     `ghp_${"b".repeat(36)}`,
     "credential-pattern",
   ],
-  ["file budget", "transcript", Buffer.alloc(65_537), "size-budget"],
+  [
+    "exact bytes across a chunk boundary",
+    "transcript",
+    acrossChunkBoundary(shortSecret),
+    "delivered-secret",
+  ],
+  [
+    "16-byte window across a chunk boundary",
+    "transcript",
+    acrossChunkBoundary(fixtureSecret.subarray(8, 24)),
+    "delivered-secret",
+  ],
+  ...(["base64", "base64url"] as const).map(
+    (encoding) =>
+      [
+        `${encoding} across a chunk boundary`,
+        "transcript",
+        acrossChunkBoundary(boundarySecret.toString(encoding)),
+        "delivered-secret",
+      ] as const,
+  ),
+  [
+    "percent encoding across a chunk boundary",
+    "transcript",
+    acrossChunkBoundary(allPercent(boundarySecret)),
+    "delivered-secret",
+  ],
+  [
+    "token pattern across a chunk boundary",
+    "transcript",
+    acrossChunkBoundary(`ghp_${"b".repeat(36)}`),
+    "credential-pattern",
+  ],
+  [
+    "normalized token across a UTF-8 chunk boundary",
+    "transcript",
+    acrossChunkBoundary(`ｇｈｐ＿${"ｂ".repeat(35)}`),
+    "credential-pattern",
+  ],
+  [
+    "structured login state spread across chunks",
+    "transcript",
+    '{"accessToken":"fixture",' +
+      " ".repeat(chunkSize) +
+      '"refreshToken":"fixture","expiresAt":1}',
+    "credential-pattern",
+  ],
+  [
+    "login-state value longer than a chunk",
+    "transcript",
+    '{"accessToken":"' +
+      ".".repeat(chunkSize) +
+      '","refreshToken":"fixture","expiresAt":1}',
+    "screen-incomplete",
+  ],
+  [
+    "decode budget exhausted in a chunk",
+    "transcript",
+    Buffer.concat([
+      Buffer.alloc(chunkSize),
+      Buffer.from("&amp;\\n%41".repeat(6000)),
+    ]),
+    "screen-incomplete",
+  ],
 ] as const) {
   test(`Concierge post-scan quarantines on ${label}`, async (t) => {
     const { volume: makeVolume } = fixture(t);
@@ -441,10 +509,13 @@ for (const [label, name, contents, reason] of [
     const cache = join(volume.mount, "outside-history", "nested");
     mkdirSync(cache, { recursive: true });
     writeFileSync(join(cache, name), contents);
-    await assert.rejects(lease.finish([fixtureSecret, shortSecret]), {
-      code: "volume-quarantined",
-      message: new RegExp(reason),
-    });
+    await assert.rejects(
+      lease.finish([fixtureSecret, shortSecret, boundarySecret]),
+      {
+        code: "volume-quarantined",
+        message: new RegExp(reason),
+      },
+    );
     assert.equal(makeVolume().status().quarantine, reason);
     volume.detach(true);
     await assert.rejects(
@@ -464,6 +535,90 @@ for (const [label, name, contents, reason] of [
     ]);
     assert.ok(!JSON.stringify(events).includes(fixtureSecret.toString()));
     assert.ok(!JSON.stringify(events).includes(shortSecret.toString()));
+  });
+}
+
+test("Concierge scans a multi-MiB transcript and records usage in the existing audit database", async (t) => {
+  const { volume: makeVolume } = fixture(t);
+  const volume = makeVolume();
+  volume.init();
+  using db = new Database(join(volume.mount, "..", "lock.sqlite"));
+  db.run(
+    "CREATE TABLE concierge_scan_audit (sequence INTEGER PRIMARY KEY, recorded_at TEXT NOT NULL, lease_id TEXT NOT NULL, destination TEXT NOT NULL, phase TEXT NOT NULL, event TEXT NOT NULL, reason TEXT)",
+  );
+  db.run(
+    "INSERT INTO concierge_scan_audit (recorded_at, lease_id, destination, phase, event) VALUES ('earlier', 'previous', 'private', 'pre', 'start')",
+  );
+  const line =
+    '{"role":"user","content":"Summarize the discussion and list the follow-up questions. 日本語の会話も含めてください。"}\n';
+  const transcript = Buffer.from(line.repeat(24_000));
+  assert.ok(transcript.length > 3 * 1024 ** 2);
+  const name = "transcript.jsonl";
+  writeFileSync(join(volume.mount, name), transcript);
+  const lease = await leaseConciergeVolume(volume, "history", {
+    ensureAudit: audit,
+  });
+  await lease.finish([fixtureSecret]);
+  const rows = db
+    .query(
+      "SELECT phase, reason, entries_scanned, bytes_scanned, duration_ms FROM concierge_scan_audit WHERE event = 'result' ORDER BY sequence",
+    )
+    .all() as {
+    phase: string;
+    reason: string;
+    entries_scanned: number;
+    bytes_scanned: number;
+    duration_ms: number;
+  }[];
+  assert.deepEqual(
+    rows.map(({ duration_ms, ...row }) => {
+      assert.ok(Number.isFinite(duration_ms) && duration_ms > 0);
+      return row;
+    }),
+    [
+      {
+        phase: "pre",
+        reason: "clean",
+        entries_scanned: 1,
+        bytes_scanned: transcript.length + name.length,
+      },
+      {
+        phase: "post",
+        reason: "clean",
+        entries_scanned: 2,
+        bytes_scanned: transcript.length + name.length + "history".length,
+      },
+    ],
+  );
+  assert.deepEqual(
+    db
+      .query(
+        "SELECT bytes_scanned FROM concierge_scan_audit WHERE lease_id = 'previous'",
+      )
+      .all(),
+    [{ bytes_scanned: null }],
+  );
+});
+
+for (const [label, limits] of [
+  ["entry", { entries: 1, bytes: chunkSize * 2 }],
+  ["total byte", { entries: 3, bytes: chunkSize }],
+] as const) {
+  test(`Concierge post-scan quarantines when the ${label} budget is exceeded`, async (t) => {
+    const { volume: makeVolume } = fixture(t);
+    const volume = makeVolume();
+    volume.init();
+    const lease = await leaseConciergeVolume(volume, "history", {
+      ensureAudit: audit,
+      limits,
+    });
+    for (const name of ["first", "second"])
+      writeFileSync(join(volume.mount, name), Buffer.alloc(chunkSize / 2));
+    await assert.rejects(lease.finish([fixtureSecret]), {
+      code: "volume-quarantined",
+      message: /size-budget/,
+    });
+    assert.equal(volume.status().quarantine, "size-budget");
   });
 }
 
