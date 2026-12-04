@@ -8,6 +8,7 @@ import {
   type Config,
 } from "../config/layers.ts";
 import { ConfigError, type ConfigFix } from "../config/messages.ts";
+import { wrapLeakPattern } from "./leak-pattern.ts";
 
 export { userConfigPath, userStateDirectory } from "../config/layers.ts";
 
@@ -128,11 +129,7 @@ function leakPatterns(value: unknown, layer: Layer): string[] {
       looksLikeSecret(pattern)
     )
       reject();
-    try {
-      new RegExp(pattern, "i");
-    } catch {
-      reject();
-    }
+    if (wrapLeakPattern(pattern) === undefined) reject();
     return pattern;
   });
 }

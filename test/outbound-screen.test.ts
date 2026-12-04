@@ -472,6 +472,37 @@ test("outbound screen uses built-in and configured scanner rules on decoded view
   }
 });
 
+for (const mode of ["message", "volume"] as const) {
+  test(
+    "outbound " +
+      mode +
+      " screen blocks an interrupted configured credential scan",
+    { timeout: 5000 },
+    async (t) => {
+      const state = await mkdtemp(
+        join(await realpath(tmpdir()), "outbound-screen-"),
+      );
+      t.after(() => rm(state, { recursive: true, force: true }));
+      const scanner = createCredentialScanner(
+        { leakPatterns: ["^(?:a+?)+$|SECRET"] },
+        state,
+        () => {},
+      );
+      const configured = createOutboundScreen({
+        knownSecrets: [],
+        mode,
+        scanner,
+      });
+      // Lowercase input yields a single scanner source, so one engine cutoff
+      // stays under the 400 ms timer and used to be reported clean.
+      assert.equal(
+        (await configured("a".repeat(48) + "!secret")).kind,
+        "secret",
+      );
+    },
+  );
+}
+
 test("volume screen checks all alignments for delivered windows in long base64 runs", async () => {
   const secret = Buffer.from(probeSecret);
   const image = Buffer.alloc(4096, 0xfb);

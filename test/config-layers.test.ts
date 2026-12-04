@@ -87,6 +87,25 @@ test("local Verification accepts the Debian Bun profile", () => {
   );
 });
 
+test("Claude leak patterns reject decimal escapes without a matching group", () => {
+  for (const layer of ["user", "local"] as const) {
+    for (const pattern of [String.raw`\1x`, "["]) {
+      assert.throws(
+        () =>
+          parseConfig(
+            { version: 1, claude: { leakPatterns: [pattern] } },
+            layer,
+          ),
+        /claude\.leakPatterns/,
+      );
+    }
+    const claude = {
+      leakPatterns: [String.raw`\x01x`, String.raw`(a)\1`, String.raw`[\1]`],
+    };
+    assert.deepEqual(parseConfig({ version: 1, claude }, layer).claude, claude);
+  }
+});
+
 test("research settings merge private layers and resolve defaults from effective concurrency", () => {
   const empty = { version: 1 } as const;
   assert.deepEqual(mergeConfig(empty, undefined, empty).config.research, {
