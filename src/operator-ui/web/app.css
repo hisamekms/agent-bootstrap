@@ -1448,6 +1448,7 @@ pre,
   white-space: nowrap;
 }
 .goal-head,
+.turn-line,
 .running-line,
 .plan-action,
 .tracking-steps li {
@@ -2590,4 +2591,7 @@ code.diff-viewer-path,
 }
 .work-replacement {
   flex-wrap: wrap;
+}
+.goal-row-actions .link.danger {
+  color: var(--danger);
 }

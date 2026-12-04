@@ -371,11 +371,7 @@ function ruleForm(
   const submit = textElement("button", "ルールを保存");
   submit.type = "submit";
   submit.className = "btn primary";
-  fields.append(
-    categoryRow,
-    submit,
-    action("キャンセル", "cancel-rule", cancel),
-  );
+  fields.append(categoryRow, submit, action("戻る", "cancel-rule", cancel));
   form.append(fields);
   form.addEventListener("submit", (event) => {
     event.preventDefault();

@@ -2856,6 +2856,12 @@ function goalRow(
   }
 
   function toggleDetails() {
+    // Keep an open two-step confirmation visible until it is answered or backed out.
+    if (
+      !details.hidden &&
+      details.querySelector("[data-operator-confirming], [data-policy-editing]")
+    )
+      return;
     setExpanded(Boolean(details.hidden));
   }
 
@@ -3575,7 +3581,12 @@ function goalProgressHeader(
       detailProgress(
         fraction,
         remaining,
-        `${Math.round(fraction * 10)} 割ほど`,
+        fraction >= 1
+          ? "済み"
+          : fraction <= 0
+            ? "これから"
+            : // Never claim 0 or 10 割 while work is still in between.
+              `${Math.min(9, Math.max(1, Math.round(fraction * 10)))} 割ほど`,
       ),
     ),
   );
@@ -3931,7 +3942,7 @@ function goalScope(goal: GoalDetail) {
       ],
       ["時間", `1 Task ${formatDuration(maxExecutionMs)}まで`],
       ["トークン", `1 Task ${formatTokens(maxTokens)} まで`],
-      ["やり直す", `${maxRetries} 回まで`],
+      ["やり直し", `${maxRetries} 回まで`],
     ]),
   ]);
 }
@@ -4870,14 +4881,17 @@ function taskDetail(
   openTask: (id: string) => void,
 ) {
   const needsDecision = Boolean(pending && !aiPending(pending));
-  const taskState = task.hostCheckJob
+  // A blocked host check stops all work, but only its own Task failed.
+  const ownBlock = task.hostCheckJob?.taskId === task.id;
+  const ownClear = ownBlock ? hostCheckClear : undefined;
+  const taskState = ownBlock
     ? "failed"
     : taskWorkState(task, {
         blocked: false,
         needsDecision,
         running: Boolean(task.runningHostCheck),
       });
-  const current = task.hostCheckJob
+  const current = ownBlock
     ? "awaiting-host-check"
     : (task.failure?.stage ?? task.stage);
   const currentIndex =
@@ -4911,7 +4925,19 @@ function taskDetail(
       const item = group(
         "li",
         `work-stage${index <= currentIndex ? " passed" : ""}${failed ? " danger" : ""}`,
-        workStateMark(owner),
+        workStateMark(
+          owner,
+          // Name who acts at this step, not the step's progress.
+          owner === "yours"
+            ? "あなた"
+            : owner === "failed"
+              ? "失敗"
+              : owner === "done"
+                ? "済み"
+                : owner === "waiting"
+                  ? "待ち"
+                  : "AI",
+        ),
         textElement("span", stageLabels[index]!, "work-stage-label"),
       );
       if (active) item.setAttribute("aria-current", "step");
@@ -4922,7 +4948,7 @@ function taskDetail(
   stages.setAttribute("aria-label", "工程");
   const note = task.runningHostCheck
     ? "ホスト検査中"
-    : hostCheckClear
+    : ownClear
       ? "ホスト検査で停止"
       : taskFlowNote(task, undefined, false, needsDecision);
   const summary =
@@ -4974,22 +5000,21 @@ function taskDetail(
           taskState === "failed" ? "あなた" : "あなたの番",
           "work-title",
         ),
-        task.hostCheckJob
+        ownBlock && task.hostCheckJob
           ? hostCheckBlockLabels[task.hostCheckJob.status]
           : task.failure
             ? failureReason(task.failure.code)
             : (task.attention ?? note),
         detailFold("対応の詳細", `task-attention:${task.id}`, [
-          ...(hostCheckClear ? [hostCheckClear] : []),
+          ...(ownClear ? [ownClear] : []),
           ...(decision ? [decision] : []),
           ...(taskState === "failed" ? [changes] : []),
           ...(task.attention ? [textElement("p", task.attention, "meta")] : []),
         ]),
         {
-          primary:
-            hostCheckClear?.querySelector("button") ?? decision ?? retryButton,
-          primaryLabel: hostCheckClear ? "ホスト検査を開く" : undefined,
-          revealOnly: Boolean(hostCheckClear),
+          primary: ownClear?.querySelector("button") ?? decision ?? retryButton,
+          primaryLabel: ownClear ? "ホスト検査を開く" : undefined,
+          revealOnly: Boolean(ownClear),
         },
       )
     : undefined;
@@ -5127,6 +5152,8 @@ function taskDetail(
       : []),
   ]);
   const record = detailFold("記録", `task-record:${task.id}`, [
+    // Another Task's block still stops this one; keep its controls reachable.
+    ...(hostCheckClear && !ownClear ? [hostCheckClear] : []),
     ...(!attention && decision ? [decision] : []),
     ...(taskState !== "failed" && retry ? [changes] : []),
     ...failure,
@@ -9510,7 +9537,10 @@ export function createHostPanel(
       openDecision(decisions.find((item) => "answer" in item));
     for (const button of controls.querySelectorAll("button")) {
       labelGoalNextButton(button, goal.ref);
-      button.className = "link";
+      // Text links in the expanded row; destructive ones stay red.
+      button.className = /\bdanger\b/.test(button.className)
+        ? "link danger"
+        : "link";
     }
     return {
       guidance,

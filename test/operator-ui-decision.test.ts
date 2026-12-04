@@ -6096,7 +6096,7 @@ test("Goal details show Task progress, decisions, and collapsible information", 
   assert.equal(progress.getAttribute("aria-valuenow"), "0");
   assert.match(
     detail.querySelector(".work-header-progress")!.visibleText,
-    /あなた待ち0 割ほど/,
+    /あなた待ちこれから/,
   );
   const main = detail.querySelector(".goal-main")!;
   const side = detail.querySelector(".goal-side")!;
