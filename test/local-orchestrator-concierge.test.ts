@@ -524,6 +524,8 @@ for (const failure of [undefined, ...failures]) {
       : "Concierge starts and cleans up in order with an exact interactive plan",
     async () => {
       await fixture(async (repoRoot, store, target) => {
+        if (!failure)
+          store.configureOutputLanguage({ language: "en", source: "local" });
         const log: string[] = [];
         const step = (name: string) => {
           log.push(name);
@@ -594,6 +596,7 @@ for (const failure of [undefined, ...failures]) {
             async prepareConciergeVolume(name) {
               assert.equal(name, target.volume);
               step("volume");
+              if (!failure) store.setOutputLanguage("ja", "operator-ui");
               return { reused: true };
             },
             async runConcierge(plan, id, use) {
@@ -630,7 +633,7 @@ for (const failure of [undefined, ...failures]) {
                   assert.deepEqual(
                     command,
                     conciergeCommand(
-                      { model },
+                      { model, outputLanguage: failure ? undefined : "ja" },
                       auth,
                       {
                         text: command.argv[4]!,
@@ -697,6 +700,14 @@ for (const failure of [undefined, ...failures]) {
             assert.deepEqual(
               events.find(({ kind }) => kind === "session.snapshot")?.data,
               { snapshotCommit, source: "local-main" },
+            );
+          const layerEvent = events.find(
+            ({ kind }) => kind === "session.instruction-layers",
+          );
+          if (layerEvent)
+            assert.deepEqual(
+              (layerEvent.data as { outputLanguage?: unknown }).outputLanguage,
+              failure ? undefined : { language: "ja", source: "workplace" },
             );
         }
         for (const dir of [snapshotDir, socketDir])
@@ -1730,6 +1741,27 @@ for (const failure of [
 test("Concierge guest command admits only validated options and uses a fixed relay and guest state", () => {
   const alpine = conciergeCommand({ model }, auth);
   const [shell, flags, script] = alpine.argv;
+  assert.doesNotMatch(script!, /Keep JSON keys, enum values, identifiers/);
+  for (const [language, name] of [
+    ["ja", "Japanese"],
+    ["en", "English"],
+  ] as const) {
+    const localized = conciergeCommand(
+      { model, outputLanguage: language },
+      auth,
+    );
+    const instruction = ` Write replies to the operator and the titles, descriptions and acceptance criteria of drafts in ${name} (${language}). Keep JSON keys, enum values, identifiers, file paths, commands and code unchanged.`;
+    const localizedScript = localized.argv[2]!;
+    const systemPrompt = localizedScript.match(
+      /system_prompt='([^']*)'\n/,
+    )?.[1];
+    assert.ok(systemPrompt);
+    assert.ok(systemPrompt.endsWith(instruction));
+    const appended = systemPrompt.slice(-instruction.length);
+    assert.doesNotMatch(appended, /'/);
+    assert.equal(localizedScript.replace(appended, ""), script);
+    execFileSync("/bin/sh", ["-n"], { input: localizedScript });
+  }
   assert.equal(shell, "/bin/sh");
   assert.equal(flags, "-ec");
   assert.deepEqual(alpine.argv.slice(3), ["concierge", "", "", ""]);

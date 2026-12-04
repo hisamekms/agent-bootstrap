@@ -1430,6 +1430,7 @@ export class ActorRunner {
     if (this.#deps.scan)
       await this.#deps.scan(...files.map(({ bytes }) => bytes), layers.bytes);
     else await builtInCredentialScanner(layers.bytes);
+    const outputLanguage = store.outputLanguageChoice();
     const plan = this.#plan(
       "Reviewer",
       boundedFiles([
@@ -1441,9 +1442,9 @@ export class ActorRunner {
         ),
       ]),
       task?.content.budgets.maxExecutionMs,
-      operatorInstruction
-        ? APPROVAL_PROMPT + APPROVAL_OPERATOR_INSTRUCTION
-        : APPROVAL_PROMPT,
+      APPROVAL_PROMPT +
+        (operatorInstruction ? APPROVAL_OPERATOR_INSTRUCTION : "") +
+        outputLanguageInstruction(outputLanguage?.language, "reasons"),
     );
     const cancel = new AbortController();
     const signal = plan.command.signal
@@ -1472,6 +1473,7 @@ export class ActorRunner {
         id,
         id,
         instructionLayersRecord(layers),
+        outputLanguage,
       );
       run = await this.#deps.runReviewer(
         { ...plan, command: { ...plan.command, signal } },

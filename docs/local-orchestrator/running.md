@@ -1786,14 +1786,31 @@ In Workplace, open **任せ方 → AI が書く文の言語** to set a project o
 that takes precedence over every file setting and applies to the next run.
 Choose **設定ファイルどおり** to clear the override and use the file setting.
 The host records each change as a `project.output-language-set` event, and
-records the language and its source with each Planner run's instruction
-layers.
+records the language and its source with the instruction layers of each
+Planner, Executor and Reviewer run and each Concierge start.
 
-This setting applies to the Planner's human-readable Goal and Task text,
-including titles, descriptions, acceptance criteria and plans. JSON keys,
-enum values, identifiers, paths, commands and code stay unchanged. When no
-language is set, the Planner uses its usual prompt. Commit subjects use
-`commits.subjectLanguage`.
+The language setting applies to the following text.
+
+- Planner Goal and Task text, including titles, descriptions, acceptance
+  criteria and plans.
+- Reviewer revision notes and approval reasons.
+- Executor notes and scope request reasons.
+- Concierge replies and the titles, descriptions and acceptance criteria of
+  Goal, Task and supersede drafts.
+- Fixed text in the Goal pull request body template. The default template is
+  Japanese.
+
+The Concierge picks up a Workplace change the next time it starts or
+restarts. The next Planner run, Task run, agent approval or Goal pull request creation
+uses the new setting. When no language is set, actors use their usual prompts.
+A set language adds one sentence of about 200 bytes to each actor prompt, so
+a Task whose prompt was close to the 8 KiB argument limit can fail with
+`prompt-too-large`.
+
+Commit messages follow the commit rules, with subjects using
+`commits.subjectLanguage`. The setting does not change machine-readable
+content such as JSON keys, enum values, identifiers, paths, commands and code.
+Audit records and Researcher reports are also outside its scope.
 
 ### Require a commit convention
 

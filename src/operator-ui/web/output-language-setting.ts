@@ -49,7 +49,10 @@ export function outputLanguageSetting(
         group(
           "div",
           "label",
-          textElement("small", "Task と Goal の文に使います。"),
+          textElement(
+            "small",
+            "AI が人に向けて書く文に使います。コミットの件名は除きます。",
+          ),
           effective,
         ),
         control,
