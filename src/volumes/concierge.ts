@@ -1,7 +1,7 @@
 import { constants } from "node:fs";
 import { lstat, open, readdir, readlink } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
-import { clearTimeout, setTimeout } from "node:timers";
+import { missing, mountSegment } from "../config/layers.ts";
 import {
   createLoginStateCheck,
   type CredentialScanner,
@@ -48,9 +48,8 @@ function utf8Boundary(bytes: Buffer, cut: number): number {
   return lead >= 0xc2 && lead <= 0xf4 ? start : cut;
 }
 
-function safeLinkTarget(parent: string, target: string): boolean {
+function safeLinkTarget(depth: number, target: string): boolean {
   if (isAbsolute(target)) return false;
-  let depth = parent ? parent.split("/").length : 0;
   let descended = false;
   for (const part of target.split("/")) {
     if (part === "" || part === ".") continue;
@@ -68,6 +67,7 @@ function safeLinkTarget(parent: string, target: string): boolean {
 
 async function scanVolume(
   root: string,
+  mountedDir: string,
   knownSecrets: readonly Uint8Array[],
   limits: ScanLimits,
   usage: Pick<ConciergeScanUsage, "entriesScanned" | "bytesScanned">,
@@ -85,25 +85,16 @@ async function scanVolume(
   async function inspect(
     bytes: Buffer,
   ): Promise<ConciergeScanFailure | undefined> {
-    const remaining = deadline - performance.now();
-    if (remaining <= 0) return "screen-incomplete";
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const verdict = await (scanner
-      ? Promise.race([
-          new Promise<undefined>((resolve) => {
-            timer = setTimeout(() => resolve(undefined), remaining);
-          }),
-          screen(bytes),
-        ]).finally(() => clearTimeout(timer))
-      : screen(bytes));
-    if (!verdict || performance.now() >= deadline) return "screen-incomplete";
+    if (performance.now() >= deadline) return "screen-incomplete";
+    const verdict = await screen(bytes, deadline);
+    if (performance.now() >= deadline) return "screen-incomplete";
     if (verdict.kind !== "secret") return;
     switch (verdict.rule) {
       case "known-secret":
         return "delivered-secret";
       case "too-large":
         return "size-budget";
-      case "screen-error":
+      case "screen-incomplete":
       case "decode-budget":
         return "screen-incomplete";
       default:
@@ -114,13 +105,18 @@ async function scanVolume(
   try {
     const rootInfo = await lstat(root);
     if (!rootInfo.isDirectory()) return "unsafe-entry";
-    const pending = [""];
+    if (!mountSegment.test(mountedDir)) return "unsafe-entry";
+    // APFS can resolve a configured name with different casing than readdir.
+    const mountedInfo = await lstat(join(root, mountedDir)).catch((error) => {
+      if (!missing(error)) throw error;
+    });
+    const pending = [{ relative: "", depth: 0 }];
     // Initialize the screen even when the volume is empty.
     const initial = await inspect(Buffer.alloc(0));
     if (initial) return initial;
     while (pending.length) {
       if (performance.now() >= deadline) return "screen-incomplete";
-      const relative = pending.pop()!;
+      const { relative, depth } = pending.pop()!;
       const path = join(root, relative);
       const names = await readdir(path, { encoding: "buffer" });
       if (usage.entriesScanned + names.length > limits.entries)
@@ -147,13 +143,17 @@ async function scanVolume(
             return "size-budget";
           usage.bytesScanned += target.length;
           const hit = await inspect(target);
-          if (!safeLinkTarget(relative, utf8.decode(target)))
+          if (!safeLinkTarget(depth, utf8.decode(target)))
             return "unsafe-entry";
           if (hit) return hit;
           continue;
         }
         if (info.isDirectory()) {
-          pending.push(child);
+          const mountRoot =
+            !relative &&
+            info.dev === mountedInfo?.dev &&
+            info.ino === mountedInfo.ino;
+          pending.push({ relative: child, depth: mountRoot ? 0 : depth + 1 });
           continue;
         }
         if (!info.isFile()) return "unsafe-entry";
@@ -276,6 +276,7 @@ export async function leaseConciergeVolume(
         const scanDeadline = started + (limits.durationMs ?? scanDurationMs);
         reason = await scanVolume(
           volume.mount,
+          dir,
           values,
           limits,
           usage,
@@ -342,6 +343,7 @@ export async function leaseConciergeVolume(
         lease.recordConciergeScan({
           phase: "post",
           event: "result",
+          finishMode: delivered === "unarmed" ? "unarmed" : "delivered",
           ...result,
         });
         const { reason } = result;

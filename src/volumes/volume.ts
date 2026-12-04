@@ -138,12 +138,13 @@ export type ConciergeScanUsage = {
 };
 type ConciergeScanEvent =
   | { phase: "pre" | "post"; event: "start" }
-  | {
-      phase: "pre" | "post";
+  | ({
       event: "result";
       reason: ConciergeScanFailure | "clean";
       usage: ConciergeScanUsage;
-    }
+    } & (
+      { phase: "pre" } | { phase: "post"; finishMode: "unarmed" | "delivered" }
+    ))
   | { phase: "post"; event: "quarantine"; reason: "post-scan-unconfirmed" };
 type VolumeState = {
   mounted: boolean;
@@ -706,7 +707,7 @@ export class Volume {
     )
       throw new Error("The exclusive Concierge volume lease is unavailable.");
     db.run(
-      "CREATE TABLE IF NOT EXISTS concierge_scan_audit (sequence INTEGER PRIMARY KEY, recorded_at TEXT NOT NULL, lease_id TEXT NOT NULL, destination TEXT NOT NULL, phase TEXT NOT NULL, event TEXT NOT NULL, reason TEXT, entries_scanned INTEGER, bytes_scanned INTEGER, duration_ms REAL)",
+      "CREATE TABLE IF NOT EXISTS concierge_scan_audit (sequence INTEGER PRIMARY KEY, recorded_at TEXT NOT NULL, lease_id TEXT NOT NULL, destination TEXT NOT NULL, phase TEXT NOT NULL, event TEXT NOT NULL, reason TEXT, entries_scanned INTEGER, bytes_scanned INTEGER, duration_ms REAL, finish_mode TEXT)",
     );
     const columns = db
       .query<{ name: string }>("PRAGMA table_info(concierge_scan_audit)")
@@ -715,6 +716,7 @@ export class Volume {
       ["entries_scanned", "INTEGER"],
       ["bytes_scanned", "INTEGER"],
       ["duration_ms", "REAL"],
+      ["finish_mode", "TEXT"],
     ]) {
       if (!columns.some((column) => column.name === name))
         db.run(`ALTER TABLE concierge_scan_audit ADD COLUMN ${name} ${type}`);
@@ -725,7 +727,7 @@ export class Volume {
       usage?: ConciergeScanUsage,
     ) => {
       db.run(
-        "INSERT INTO concierge_scan_audit (recorded_at, lease_id, destination, phase, event, reason, entries_scanned, bytes_scanned, duration_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO concierge_scan_audit (recorded_at, lease_id, destination, phase, event, reason, entries_scanned, bytes_scanned, duration_ms, finish_mode) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
           new Date().toISOString(),
           id,
@@ -736,6 +738,7 @@ export class Volume {
           usage?.entriesScanned ?? null,
           usage?.bytesScanned ?? null,
           usage?.durationMs ?? null,
+          event === "result" && "finishMode" in scan ? scan.finishMode : null,
         ],
       );
     };

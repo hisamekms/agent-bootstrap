@@ -225,18 +225,20 @@ kept the history. The host will scan the entire dedicated volume under an
 exclusive lease and refuse incomplete scans. Files are screened in overlapping
 chunks of up to 64 KiB, each with deterministic decode and operation budgets.
 The overlap covers the delivered credentials and their directly indexed
-encodings and keeps at least 96 bytes of context for token patterns. Patterns
+encodings and keeps at least 4 KiB of context for token patterns. Patterns
 that depend on more context, such as arbitrary operator regexes or tokens spread
 out by normalization, can cross beyond that window. Configured regexes still
-run in a worker with its own timeout. The host screens relative symlink targets
-as text.
-Parent traversal is allowed through the link's own ancestors within the volume.
+run in a worker with its own timeout. The scanner checks all four base64
+alignments of long runs and limits those runs to one decode. The host screens
+relative symlink targets as text. Within the directory mounted in the guest,
+parent traversal can reach only the link's own ancestors in that directory.
 
 Each scan has a 2 GiB total budget for file data, relative paths and symlink
 targets, a 200,000-entry limit and a 30-minute overall deadline. The private
 volume lock database records scan starts, results and quarantine reasons.
 Result rows include entries examined, bytes
 screened (counting overlapping file data once) and scan duration in milliseconds.
+Post-scan result rows also record the finish mode as `unarmed` or `delivered`.
 A failed start before any credential delivery channel was armed can clear the
 pending quarantine with a full pattern-only scan after confirming shutdown.
 

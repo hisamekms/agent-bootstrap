@@ -13,9 +13,22 @@ import { privateDirectory } from "../volumes/volume.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
 import { credentialMaskMarker } from "./proposal-screening.ts";
 
-export type CredentialScanner = (
-  ...text: readonly (string | Uint8Array)[]
-) => Promise<void>;
+type CredentialSources = readonly (string | Uint8Array)[];
+export type CredentialScanner = ((
+  ...text: CredentialSources
+) => Promise<void>) & {
+  withSignal?: (
+    signal: AbortSignal,
+    ...sources: CredentialSources
+  ) => Promise<void>;
+};
+
+// Preserve the refusal code for callers that only handle credential-leak.
+export class CredentialScanIncomplete extends ClaudeRunError {
+  constructor() {
+    super("credential-leak");
+  }
+}
 
 export type CredentialSpan = [start: number, end: number];
 type Span = CredentialSpan;
@@ -106,8 +119,9 @@ function coversCredentialSpans(
 export const builtInCredentialScanner: CredentialScanner = async (
   ...sources
 ) => {
+  if (sources.reduce((size, item) => size + item.length, 0) > maxScanSize)
+    throw new CredentialScanIncomplete();
   if (
-    sources.reduce((size, item) => size + item.length, 0) > maxScanSize ||
     sources.some((source) =>
       builtInMatch(
         typeof source === "string" ? source : new TextDecoder().decode(source),
@@ -189,8 +203,13 @@ function customScan(
   text: readonly string[],
   patterns: readonly string[],
   spans: boolean,
+  signal?: AbortSignal,
 ) {
   return new Promise<boolean | (Span[] | null)[] | null>((resolve) => {
+    if (signal?.aborted) {
+      resolve(null);
+      return;
+    }
     const worker = new Worker(
       `const { parentPort, workerData } = require("node:worker_threads");
       const { text, patterns, spans, maxMasks } = workerData;
@@ -227,13 +246,16 @@ function customScan(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
       void worker.terminate();
       resolve(result);
     };
-    const timer = setTimeout(() => finish(null), scanTimeoutMs);
+    const abort = () => finish(null);
+    const timer = setTimeout(abort, scanTimeoutMs);
+    signal?.addEventListener("abort", abort, { once: true });
     worker.once("message", finish);
-    worker.once("error", () => finish(null));
-    worker.once("exit", () => finish(null));
+    worker.once("error", abort);
+    worker.once("exit", abort);
   });
 }
 
@@ -585,18 +607,37 @@ export function createCredentialScanner(
     } catch {}
     return written;
   }
-  const scan: CredentialScanner = async (...sources) => {
+  const scanWithSignal = async (
+    signal: AbortSignal | undefined,
+    ...sources: CredentialSources
+  ) => {
     try {
       await builtInCredentialScanner(...sources);
       if (!patterns.length) return;
       const text = sources.map((source) =>
         typeof source === "string" ? source : new TextDecoder().decode(source),
       );
-      if ((await customScan(text, patterns, false)) === false) return;
-    } catch {}
-    evidence();
-    throw new ClaudeRunError("credential-leak");
+      const result = await customScan(text, patterns, false, signal);
+      if (result === false) return;
+      if (result === null) throw new CredentialScanIncomplete();
+      throw new ClaudeRunError("credential-leak");
+    } catch (error) {
+      const failure =
+        error instanceof ClaudeRunError
+          ? error
+          : new CredentialScanIncomplete();
+      if (
+        !signal ||
+        (!signal.aborted && !(failure instanceof CredentialScanIncomplete))
+      )
+        evidence();
+      throw failure;
+    }
   };
+  const scan: CredentialScanner = Object.assign(
+    (...sources: CredentialSources) => scanWithSignal(undefined, ...sources),
+    { withSignal: scanWithSignal },
+  );
   scannerOptions.set(scan, { patterns, evidence });
   return scan;
 }

@@ -5,7 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { createCredentialScanner } from "../src/local-orchestrator/credential-scan.ts";
+import {
+  builtInCredentialScanner,
+  createCredentialScanner,
+} from "../src/local-orchestrator/credential-scan.ts";
 import { createOutboundScreen } from "../src/outbound-screen.ts";
 
 const screen = createOutboundScreen({ knownSecrets: [] });
@@ -467,6 +470,54 @@ test("outbound screen uses built-in and configured scanner rules on decoded view
   } finally {
     await rm(state, { recursive: true, force: true });
   }
+});
+
+test("volume screen checks all alignments for delivered windows in long base64 runs", async () => {
+  const secret = Buffer.from(probeSecret);
+  const image = Buffer.alloc(4096, 0xfb);
+  secret.copy(image, 2049, 0, 16);
+  const volumeScreen = createOutboundScreen({
+    knownSecrets: [secret],
+    mode: "volume",
+  });
+  for (let offset = 0; offset < 4; offset++) {
+    const input = Buffer.concat([
+      Buffer.from([0xff, 0x22]),
+      Buffer.from("A".repeat(offset) + image.toString("base64")),
+    ]);
+    assert.deepEqual(await volumeScreen(input), {
+      kind: "secret",
+      rule: "known-secret",
+    });
+  }
+});
+
+test("volume screen reports an exhausted built-in scanner as incomplete", async () => {
+  const volumeScreen = createOutboundScreen({
+    knownSecrets: [],
+    mode: "volume",
+    scanner: () => builtInCredentialScanner(" ".repeat(16 * 1024 ** 2 + 1)),
+  });
+  assert.deepEqual(await volumeScreen("fixture"), {
+    kind: "secret",
+    rule: "screen-incomplete",
+  });
+});
+
+test("volume screen respects the fixed Google key prefix inside base64 text", async () => {
+  const volumeScreen = createOutboundScreen({
+    knownSecrets: [],
+    mode: "volume",
+  });
+  const run = "+/".repeat(1024);
+  const body = "b".repeat(35);
+  assert.deepEqual(await volumeScreen(run + "aiza" + body + run), {
+    kind: "clean",
+  });
+  assert.deepEqual(await volumeScreen(run + "AIza" + body + run), {
+    kind: "secret",
+    rule: "google-key",
+  });
 });
 
 test("outbound screen bounds UTF-8 input and fails closed on errors", async () => {

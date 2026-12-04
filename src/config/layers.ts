@@ -1544,10 +1544,22 @@ export function mergeConfig(
   for (const [name, volume] of Object.entries(config.volumes ?? {})) {
     // Existing images can share a canonical path through aliases, or share
     // the same file through hard links. Definitions can also precede init.
-    const image = statSync(volume.image, {
-      bigint: true,
-      throwIfNoEntry: false,
-    });
+    let image;
+    try {
+      image = statSync(volume.image, {
+        bigint: true,
+        throwIfNoEntry: false,
+      });
+    } catch {
+      invalid(
+        `volumes.${name}.image`,
+        "The volume image path could not be inspected.",
+        {
+          ...layerFile("user", env),
+          next: "Check the configured image path and restore access to its parent directories, then retry.",
+        },
+      );
+    }
     const identity = image && `${image.dev}:${image.ino}`;
     if (
       images.has(volume.image) ||
