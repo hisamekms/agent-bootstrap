@@ -14,6 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createConnection } from "node:net";
+import { tmpdir } from "node:os";
 import { Duplex, PassThrough } from "node:stream";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -35,6 +36,7 @@ import { builtInCredentialScanner } from "../src/local-orchestrator/credential-s
 import { declarationFailureNote } from "../src/environments/declarations.ts";
 import { operatorTask } from "../src/local-orchestrator/operator-read.ts";
 import {
+  failureGuide,
   workerNoChangesReason,
   workerNeedsScopeReason,
 } from "../src/local-orchestrator/operator-attention.ts";
@@ -1584,7 +1586,11 @@ test("an outcome audit failure reports an error and leaves the committed draft",
 });
 
 test("get_inbox returns only host summaries and audits the call", async (t) => {
-  const { store, options, connectInMemory, apiCalls } = hostFixture(t);
+  const { store, options, connectInMemory, apiCalls } = hostFixture(
+    t,
+    undefined,
+    tmpdir(),
+  );
   const { id, digest } = store.proposeGoal(goalContent, { kind: "operator" });
   const decision = store.decide(id, {
     digest,
@@ -1642,6 +1648,7 @@ test("get_inbox returns only host summaries and audits the call", async (t) => {
       "subject",
       "title",
       "weight",
+      ...(item.kind === "task-failed" ? ["workplace"] : []),
     ]);
   assert.partialDeepStrictEqual(
     items.find(({ kind }: { kind: string }) => kind === "task-failed"),
@@ -1649,6 +1656,11 @@ test("get_inbox returns only host summaries and audits the call", async (t) => {
       title: `Task ${taskId.slice(0, 8)} failed`,
       subject: { goalId, taskId, ref: "G1-1", goalRef: "G1", taskRef: "G1-1" },
     },
+  );
+  assert.match(
+    items.find(({ kind }: { kind: string }) => kind === "task-failed")
+      .workplace,
+    /^Workplace: G1 の行 — .*指示して直す/,
   );
   assert.ok(
     items.some(
@@ -1818,10 +1830,14 @@ test("get_instruction_layers can redeliver text and requires both audit writes",
 });
 
 test("Concierge drafts an exact-file replacement for a failed Task without changing it", async (t) => {
-  const { folder, store, options, listen } = hostFixture(t);
+  const { folder, store, options, connectInMemory } = hostFixture(
+    t,
+    undefined,
+    tmpdir(),
+  );
   const pinned = "b".repeat(40);
   const goal = store.proposeGoal(
-    { ...goalContent, scope: { ...goalContent.scope, maxTasks: 5 } },
+    { ...goalContent, scope: { ...goalContent.scope, maxTasks: 8 } },
     { kind: "operator" },
   );
   const { goalId } = store.decide(goal.id, {
@@ -1846,7 +1862,13 @@ test("Concierge drafts an exact-file replacement for a failed Task without chang
   const taskId = register();
   const registered = register();
   const envTask = register();
+  const missingEnvTask = register();
+  const longTask = register();
   const actorTask = register();
+  assert.ok(store.claimTask(missingEnvTask));
+  store.failTask(missingEnvTask, "env-missing");
+  assert.ok(store.claimTask(longTask));
+  store.failTask(longTask, "prompt-too-large");
   assert.ok(store.claimTask(actorTask));
   const failedReview = store.createExecution({
     taskId: actorTask,
@@ -1889,6 +1911,23 @@ test("Concierge drafts an exact-file replacement for a failed Task without chang
   });
   store.failTask(envTask, "env-build-failed");
 
+  const secretTask = register();
+  assert.ok(store.claimTask(secretTask));
+  const secret = store.createExecution({
+    taskId: secretTask,
+    actor: "Executor",
+    mode: "task",
+    requestedBy: { kind: "host" },
+  });
+  store.startExecution(secret.id);
+  const secretCommand = `agent-bootstrap secrets test FIXTURE_VALUE --target ${hostPath}`;
+  store.finishExecution(secret.id, "failed", {
+    code: "secret-test-required",
+    next: secretCommand,
+  });
+  store.failTask(secretTask, "secret-test-required");
+  assert.equal(operatorTask(store, secretTask)?.failure?.next, secretCommand);
+
   mkdirSync(join(folder, "integrations", taskId), {
     recursive: true,
     mode: 0o700,
@@ -1919,7 +1958,7 @@ test("Concierge drafts an exact-file replacement for a failed Task without chang
   });
   let hideNoteInReply = true;
   let duringTreeRead: (() => void) | undefined;
-  const client = await listen({
+  const client = connectInMemory({
     stateDirectory,
     scopeTree: async (commit) => {
       assert.equal(commit, pinned);
@@ -2009,8 +2048,38 @@ test("Concierge drafts an exact-file replacement for a failed Task without chang
   );
   const envFailure = await client.call("get_task_failure", { id: envTask });
   assert.equal(envFailure.data.failure.code, "env-build-failed");
-  assert.equal(Object.hasOwn(envFailure.data.failure, "next"), false);
+  assert.equal(
+    envFailure.data.failure.next,
+    failureGuide("env-build-failed").steps,
+  );
   assert.ok(!JSON.stringify(envFailure).includes(hostPath));
+  const secretFailure = await client.call("get_task_failure", {
+    id: secretTask,
+  });
+  assert.equal(secretFailure.isError, false);
+  assert.partialDeepStrictEqual(secretFailure.data.failure, {
+    code: "secret-test-required",
+    next: failureGuide("secret-test-required").steps,
+  });
+  assert.doesNotMatch(JSON.stringify(secretFailure), /--target/);
+  assert.ok(!JSON.stringify(secretFailure).includes(hostPath));
+  const missingEnvFailure = await client.call("get_task_failure", {
+    id: missingEnvTask,
+  });
+  assert.partialDeepStrictEqual(missingEnvFailure.data.failure, {
+    code: "env-missing",
+    fix: "host-setup",
+  });
+  assert.match(missingEnvFailure.data.failure.next, /environment build/);
+  const longFailure = await client.call("get_task_failure", { id: longTask });
+  assert.partialDeepStrictEqual(longFailure.data.failure, {
+    code: "prompt-too-large",
+    fix: "change-task",
+  });
+  assert.match(longFailure.data.failure.replacementHint, /短く/);
+  assert.match(longFailure.data.failure.workplace, /置き換えを頼む/);
+  assert.ok(longFailure.data.failure.why);
+  assert.equal(Object.hasOwn(longFailure.data.failure, "next"), false);
   assert.equal(
     (await client.call("get_task_failure", { id: "missing" })).data.code,
     "not-found",

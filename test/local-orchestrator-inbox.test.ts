@@ -70,6 +70,44 @@ const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
   };
 };
 
+test("inbox recommends replacement or retry according to the failure guide", () => {
+  using state = orchestratorFixture("inbox-failure-guide-");
+  const { store } = state;
+  const { goalId } = answer(store, store.proposeGoal(inboxGoal, operator));
+  assert.ok(goalId);
+  store.recordGoalCommit(goalId, "a".repeat(40), "base");
+  const receipt = store.proposeTask({ ...taskContent, goalId }, host);
+  assert.ok(receipt.status === "registered");
+  const { taskId } = receipt;
+  const read = () =>
+    projectInbox({ store, target: state.root }).find(
+      (item) => item.kind === "task-failed" && item.subject.taskId === taskId,
+    );
+
+  assert.ok(store.claimTask(taskId));
+  store.failTask(taskId, "prompt-too-large");
+  assert.ok(read()?.next.endsWith(` show ${taskId}`));
+  assert.match(
+    read()?.workplace ?? "",
+    /^Workplace: G1 の行 — .*置き換えを頼む/,
+  );
+
+  store.retryTask(taskId, 0);
+  assert.ok(store.claimTask(taskId));
+  store.failTask(taskId, "review-concern");
+  assert.ok(read()?.next.endsWith(` retry-task ${taskId}`));
+
+  const timed = store.proposeTask({ ...taskContent, goalId }, host);
+  assert.ok(timed.status === "registered");
+  assert.ok(store.claimTask(timed.taskId));
+  store.failTask(timed.taskId, "rate-limited");
+  const wait = projectInbox({ store, target: state.root }).find(
+    (item) =>
+      item.kind === "task-failed" && item.subject.taskId === timed.taskId,
+  );
+  assert.ok(wait?.next.endsWith(` retry-task ${timed.taskId}`));
+});
+
 test("inbox projects gates, failure, retry, budget, integration, and completion", async (t) => {
   using state = orchestratorFixture("inbox-");
   const { store } = state;

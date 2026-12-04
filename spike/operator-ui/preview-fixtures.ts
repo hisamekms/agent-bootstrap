@@ -1,4 +1,8 @@
 import {
+  environmentMissingReason,
+  failureGuide,
+} from "../../src/local-orchestrator/operator-attention.ts";
+import {
   memoryPut,
   memorySnippet,
   normalizeMemoryText,
@@ -634,12 +638,48 @@ export function createPreviewMethods(
     status: null,
     retryable: false,
   };
+  const failureExamples = [
+    [
+      "G32",
+      "dt を 0.17.0 に上げてモデルと生成コードを合わせる",
+      "prompt-too-large",
+    ],
+    ["G31", "請求書の PDF 出力を足す", "env-missing"],
+    ["G27", "月次の集計を速くする", "rate-limited"],
+    ["G28", "取引先の一覧を取り込む", "credential-leak"],
+  ].map(([ref, title, code]) => {
+    const parent = goal(ref!, title!, {
+      owner: "stopped",
+      reason: { kind: "failed", taskRef: `${ref}-1`, code: code! },
+    });
+    const entry = task(parent, 1, title!, "failed");
+    entry.failure = {
+      code: code!,
+      stage: "running",
+      ...(code === "env-missing" && { next: environmentMissingReason(false) }),
+    };
+    return { parent, entry };
+  });
+  const replacementExample = failureExamples[0]!;
+  const repeatDescription = (sentence: string, length: number) =>
+    sentence.repeat(Math.ceil(length / sentence.length)).slice(0, length);
+  replacementExample.entry.description = repeatDescription(
+    "dt の更新に合わせて、モデル定義と生成コードの互換性を確認する。",
+    5696,
+  );
+  replacementExample.entry.acceptance = Array.from(
+    { length: 12 },
+    (_, i) => `モデルと生成コードの互換性を確認する（ケース ${i + 1}）。`,
+  );
+  const failureTime = new Date(Date.now() - 2 * 60_000).toISOString();
+  let draftingReplacement = false;
   const goals = [
     main,
     active,
     idle,
     stopped,
     scopeStopped,
+    ...failureExamples.map(({ parent }) => parent),
     exportable,
     goal("G6", "レシート一覧の読み込みを速くする", {
       owner: "done",
@@ -920,6 +960,7 @@ export function createPreviewMethods(
     stoppedTask,
     scopeStoppedTask,
     reviewStoppedTask,
+    ...failureExamples.map(({ entry }) => entry),
     task(main, 1, "サンプル CSV を追加する", "done"),
     task(main, 2, "空欄の扱いを確認する", "running"),
     task(main, 3, "列の並び順を検証する", "review"),
@@ -1259,6 +1300,23 @@ export function createPreviewMethods(
       at: minutesAgo(1),
       next: `agent-bootstrap retry-task ${failed.ref}`,
     },
+    ...failureExamples.map(({ entry }): PanelInboxItem => ({
+      id: `failure:${entry.id}`,
+      kind: "task-failed",
+      weight: "action",
+      state: "open",
+      subject: {
+        goalId: entry.goalId,
+        goalRef: entry.goalRef,
+        taskId: entry.id,
+        taskRef: entry.ref,
+        ref: entry.ref,
+      },
+      title: failureGuide(entry.failure?.code).label,
+      modelText: entry.title,
+      at: failureTime,
+      next: `agent-bootstrap show ${entry.ref}`,
+    })),
     ...tasks
       .filter(({ ref }) => ["G1-1", "G1-2", "G5-1"].includes(ref))
       .map((entry): PanelInboxItem => ({
@@ -1388,14 +1446,26 @@ export function createPreviewMethods(
           return { kind: "merged", completion: entry.mergeCompletion ?? null };
         return;
       case "failed": {
-        const task = entry.tasks.find(({ ref }) => ref === reason.taskRef);
+        const task = tasks.find(({ ref }) => ref === reason.taskRef);
+        const next = task?.failure?.next;
         return {
           ...reason,
+          ...(next && { next }),
           task: task
             ? {
                 id: task.id,
                 title: task.title,
+                status: task.status,
                 retry: task.retries < MAX_TASK_RETRIES ? task.retries : null,
+                ...taskChangeFlags(task.status, entry),
+                ...(task.status === "failed" &&
+                  task.supersedeDraft &&
+                  taskChangeFlags(task.status, entry).canSupersede && {
+                    supersedeDraft: true as const,
+                  }),
+                ...(reason.code === "rate-limited" && {
+                  failedAt: failureTime,
+                }),
                 ...retryOffer(task, entry),
               }
             : null,
@@ -1494,6 +1564,24 @@ export function createPreviewMethods(
           scopeStoppedTask.retired?.kind === "superseded")
       ) {
         entry.turn = { owner: "ai", reason: { kind: "queued" } };
+      }
+      const example = failureExamples.find(({ parent }) => parent === entry);
+      if (
+        example &&
+        entry.status === "active" &&
+        example.entry.status !== "failed"
+      ) {
+        const running = entry.tasks.find(({ status }) => status === "running");
+        entry.turn = running
+          ? {
+              owner: "ai",
+              reason: {
+                kind: "running",
+                actor: "Executor",
+                taskRef: running.ref,
+              },
+            }
+          : { owner: "ai", reason: { kind: "queued" } };
       }
       const check = decisions.find(
         (row) =>
@@ -1834,6 +1922,29 @@ export function createPreviewMethods(
         : includeResolved
           ? [{ ...reviewProblem, canRetry: false }]
           : []),
+      ...failureExamples.flatMap(({ parent, entry }): Problem[] => {
+        const open = entry.status === "failed" && parent.status === "active";
+        if (!open && !includeResolved) return [];
+        const failure = entry.failure;
+        return [
+          {
+            kind: "task-failed",
+            code: failure?.code ?? "unknown",
+            at: failureTime,
+            goalId: parent.id,
+            goalRef: parent.ref,
+            taskId: entry.id,
+            taskRef: entry.ref,
+            ref: entry.ref,
+            title: entry.title,
+            expectedRetries: entry.retries,
+            canRetry: open && entry.retries < MAX_TASK_RETRIES,
+            ...taskChangeFlags(open ? entry.status : "cancelled", parent),
+            ...(open && entry.supersedeDraft && { supersedeDraft: true }),
+            detail: failure?.next ?? failureGuide(failure?.code).why,
+          },
+        ];
+      }),
     ];
   }
 
@@ -1896,10 +2007,14 @@ export function createPreviewMethods(
       else entry.status = entry.stage = "failed";
     } else if (decision === "approve") {
       if (proposal.kind === "goal") {
-        const created = goal(`G${goals.length + 1}`, row.title, {
-          owner: "ai",
-          reason: { kind: "decomposing" },
-        });
+        const created = goal(
+          `G${Math.max(...goals.map(({ ref }) => Number(ref.slice(1)))) + 1}`,
+          row.title,
+          {
+            owner: "ai",
+            reason: { kind: "decomposing" },
+          },
+        );
         created.decomposition = pendingDecomposition;
         goals.push(created);
         proposal.ref =
@@ -2399,7 +2514,13 @@ export function createPreviewMethods(
       return { id: entry.id, ref: entry.ref, status: "cancelled" };
     },
     "task.supersedePreview": previewSupersession,
-    "task.supersede": ({ confirm, revision, ...params }) => {
+    "task.supersede": ({ confirm, revision, source, ...params }) => {
+      if (
+        source === "concierge-draft" &&
+        params.id === replacementExample.entry.id &&
+        !replacementExample.entry.supersedeDraft
+      )
+        throw new PreviewError("supersede-source-invalid");
       const preview = previewSupersession(params);
       if (confirm !== preview.confirm || revision !== preview.revision)
         throw new PreviewError("confirmation-mismatch");
@@ -2410,7 +2531,12 @@ export function createPreviewMethods(
             .filter(({ goalId }) => goalId === parent.id)
             .map(({ ref }) => Number(ref.split("-").at(-1))),
         ) + 1;
-      const replacement = task(parent, sequence, entry.title, "registered");
+      const replacement = task(
+        parent,
+        sequence,
+        entry.title,
+        entry === replacementExample.entry ? "running" : "registered",
+      );
       Object.assign(replacement, {
         paths: preview.content.paths,
         description: preview.content.description,
@@ -2656,7 +2782,33 @@ export function createPreviewMethods(
       changed();
       return { state: "running", key: environmentKey };
     },
-    "concierge.draft": ({ text }) => ({ characters: Array.from(text).length }),
+    "concierge.draft": ({ text }) => {
+      const { entry } = replacementExample;
+      if (
+        entry.status === "failed" &&
+        !entry.supersedeDraft &&
+        !draftingReplacement &&
+        text.startsWith(`${entry.ref} `) &&
+        text.includes("短く")
+      ) {
+        draftingReplacement = true;
+        setTimeout(() => {
+          draftingReplacement = false;
+          if (entry.status !== "failed") return;
+          entry.supersedeDraft = {
+            description: repeatDescription(
+              "dt を更新し、モデルの互換性を確認する。",
+              1840,
+            ),
+            acceptance: entry.acceptance.slice(0, 5),
+            addedFiles: [],
+            at: new Date().toISOString(),
+          };
+          changed([`failure:${entry.id}`]);
+        }, 2000);
+      }
+      return { characters: Array.from(text).length };
+    },
     "goal.get": ({ id }) => {
       const entry = find(listGoals(), id);
       for (const gate of ["task-registration", "integration"] as const)

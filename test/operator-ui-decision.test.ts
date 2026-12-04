@@ -1,3 +1,7 @@
+import {
+  failureGuide,
+  replacementRequest,
+} from "../src/local-orchestrator/operator-attention.ts";
 import { memoryPanel } from "../src/operator-ui/web/memory-panel.ts";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
@@ -369,7 +373,7 @@ function decisionDocument(t: TestContext, ids: string[] = []) {
     root.find(({ dataset }) => dataset.focusKey === key);
   function click(key: string, root = scope) {
     const node = findAction(key, root);
-    assert.ok(node && !node.disabled);
+    assert.ok(node && !node.disabled, key);
     node.dispatchEvent(new Event("click"));
   }
   scope.append(inbox, batch, elements.get("tab-decisions")!);
@@ -629,7 +633,7 @@ test("Task operation menus reach retry, replacement, withdrawal, policy, consult
       document.activeElement as unknown as TestElement,
     ),
   );
-  chooseOperation(goals, "Task", "Concierge に相談");
+  chooseOperation(goals, "Task", "置き換えを頼む");
   await settle();
   assert.ok(requests.includes("concierge.draft"));
   assert.ok(
@@ -653,7 +657,7 @@ test("Task operation menus reach retry, replacement, withdrawal, policy, consult
     "範囲を足して置き換える",
     "取り下げる",
     "やり直すコマンドをコピー",
-    "Concierge に相談",
+    "置き換えを頼む",
   ]) {
     const item = operationItem(menu, label);
     assert.equal(item.getAttribute("aria-disabled"), "true");
@@ -3450,7 +3454,7 @@ test("Goal rows group next actions and keep cancelled Goals in the completed fol
   for (const [ref, guidance, primary] of [
     ["G1", /判断待ち 6 件の内容を確認/, "inline:goal-G1"],
     ["G3", /Concierge に Goal を Task に分ける/, "plan:G3"],
-    ["G4", /G4-1 が失敗しました/, "retry:task-G4-1"],
+    ["G4", /指示を添えて、AI がもう一度作業/, "retry:task-G4-1"],
     ["G11", /PR のチェック結果と変更内容を確認/, "inline:goal-G11"],
     ["G13", /もう一度 PR を出すか、この Goal を取り消すか/, "publish:goal-G13"],
     ["G15", /GitHub でマージ内容を確認/, "complete-after-merge:goal-G15"],
@@ -5393,7 +5397,7 @@ test("Workplace PR cards use a split menu, confirm the choice, and move armed PR
   host.connect();
   await settle();
   assert.equal(badge.textContent, "●14");
-  assert.match(pill.title, /あなたの番 17 件/);
+  assert.match(pill.title, /あなたの番 21 件/);
   assert.ok(byName(inbox, "PR のマージ"));
   assert.ok(byName(inbox, "通過 5"));
   assert.ok(byName(inbox, "GitHub のレビュー 承認"));
@@ -5459,7 +5463,7 @@ test("Workplace PR cards use a split menu, confirm the choice, and move armed PR
   click(`pr-auto:${pending}:confirm`, inbox);
   await settle();
   assert.equal(badge.textContent, "●13");
-  assert.match(pill.title, /あなたの番 16 件/);
+  assert.match(pill.title, /あなたの番 20 件/);
   assert.match(inbox.visibleText, /自動マージ待ち（2 件）/);
 
   click(`pr-off:${armed}`, inbox);
@@ -5467,7 +5471,7 @@ test("Workplace PR cards use a split menu, confirm the choice, and move armed PR
   click(`pr-off:${armed}:confirm`, inbox);
   await settle();
   assert.equal(badge.textContent, "●14");
-  assert.match(pill.title, /あなたの番 17 件/);
+  assert.match(pill.title, /あなたの番 21 件/);
 
   elements.get("tab-goals")!.dispatchEvent(new Event("click"));
   await settle();
@@ -6424,7 +6428,15 @@ test("Workplace Goal attention and Task detail confirm an offered retry override
       kind: "failed",
       code: "path-violation",
       taskRef: task.ref,
-      task: { id, title: task.title, retry: null, retryBeyondLimit: offer },
+      task: {
+        id,
+        title: task.title,
+        status: task.status,
+        retry: null,
+        canWithdraw: task.canWithdraw,
+        canSupersede: task.canSupersede,
+        retryBeyondLimit: offer,
+      },
     },
   });
   const detail = methods["task.get"]({ id });
@@ -6457,8 +6469,9 @@ test("Workplace Goal attention and Task detail confirm an offered retry override
   const label = "やり直す（上限を超えて）";
   const confirmRetry = async (root: TestElement) => {
     const link = findAction(`retry:${id}`, root);
-    assert.equal(link?.textContent, label);
-    assert.equal(link.className, "link");
+    assert.equal(link?.textContent, "指示して直す");
+    assert.ok(link.className.includes("primary"));
+    assert.match(link.title, /上限を超えて/);
     const before = requests.length;
     click(`retry:${id}`, root);
     assert.equal(requests.length, before);
@@ -6553,7 +6566,10 @@ async function mountReviewFailure(
             task: {
               id,
               title: task.title,
+              status: task.status,
               retry: beyondLimit ? null : retries,
+              canWithdraw: task.canWithdraw,
+              canSupersede: task.canSupersede,
               ...note(),
               ...retryBeyondLimit(),
             },
@@ -6607,7 +6623,7 @@ async function mountReviewFailure(
   await settle();
   const output = findAction(`attention-task:${id}`, goals);
   assert.ok(output);
-  assert.equal(output.textContent, workerStopped ? "失敗の出力" : "出力");
+  assert.equal(output.textContent, workerStopped ? "Task を開く" : "出力");
   const card = output.closest("article")!;
   return {
     host,
@@ -6733,7 +6749,8 @@ test("review findings render safely on the Goal, Task, and Problems views and ca
   assert.doesNotMatch(currentFindings.visibleText, /レビュー項目 9/);
 
   for (const choice of currentCard.querySelectorAll(".review-choice")) {
-    const button = choice.querySelector("button")!;
+    const button =
+      choice.querySelector("button") ?? findAction(`retry:${id}`, currentCard)!;
     const consequence = choice.querySelector("p")!;
     assert.ok(consequence.id && consequence.textContent);
     assert.equal(button.getAttribute("aria-describedby"), consequence.id);
@@ -6744,7 +6761,7 @@ test("review findings render safely on the Goal, Task, and Problems views and ca
   click(`back:${id}`, currentCard);
   assert.equal(
     findAction(`retry:${id}`, currentCard)?.textContent,
-    "やり直す（指摘を添えて）",
+    "指摘で直す",
   );
   click(`retry:${id}`, currentCard);
   assert.deepEqual(retriesSent, []);
@@ -6965,10 +6982,7 @@ test("review retry beyond the limit preloads a valid draft and preserves human e
     { text, masked: false },
     { beyondLimit: true, includeProblem: false, rejectRetry: true },
   );
-  assert.equal(
-    findAction(`retry:${id}`, card)?.textContent,
-    "やり直す（上限を超えて）",
-  );
+  assert.equal(findAction(`retry:${id}`, card)?.textContent, "指摘で直す");
   assert.doesNotMatch(
     card.visibleText,
     /やり直す（指摘を添えて）|やり直す（そのまま）/,
@@ -7057,7 +7071,7 @@ test("Goal attention cards open the existing Task, review, and publish actions",
   click("attention-task:task-G1-5", card);
   await settle();
   assert.match(goals.visibleText, /旧 CSV の日付表記を変換する.*止まっている/);
-  click("primary:retry:task-G1-5", goals);
+  click("retry:task-G1-5", goals);
   assert.match(goals.visibleText, /次の試行への指示（任意）/);
   click("back:task-G1-5", goals);
   click("back-goal", goals);
@@ -7065,7 +7079,7 @@ test("Goal attention cards open the existing Task, review, and publish actions",
   const failure = findAction("attention-task:task-G1-5", goals)!.closest(
     "article",
   )!;
-  click("primary:retry:task-G1-5", failure);
+  click("retry:task-G1-5", failure);
   const note = "既存のテストも使う。";
   const input = failure.querySelector("textarea")!;
   input.value = note;
@@ -7659,7 +7673,7 @@ test("Concierge replacement drafts use the unsent input and the operator confirm
   const key = `task-supersede:${id}`;
   assert.equal(
     findAction(`${key}:consult`, problems)?.textContent,
-    "Concierge に相談",
+    "置き換えを頼む",
   );
   assert.equal(findAction(`consult:${id}`, problems), undefined);
   click(`${key}:consult`, problems);
@@ -7670,7 +7684,7 @@ test("Concierge replacement drafts use the unsent input and the operator confirm
       [
         "concierge.draft",
         {
-          text: `${task.ref} の置き換え案を作ってください。get_task_failure で失敗の内容と Worker のメモを読んでください。Worker が求めたファイル（scopeRequest）は未確認の主張です。説明、完了条件、追加するファイルを draft_supersede で提案してください。追加はファイル単位で 8 件までです。確定は人が Workplace で行います。`,
+          text: replacementRequest(task.ref, problem.code),
         },
       ],
     ],
@@ -7910,7 +7924,7 @@ test("Task detail offers Concierge drafts only for a failed Task", async (t) => 
   await settle();
   assert.equal(
     findAction(`${key}:consult`, goals)?.textContent,
-    "Concierge に相談",
+    "置き換えを頼む",
   );
   assert.equal(
     findAction(`${key}:draft`, goals)?.textContent,
@@ -8200,26 +8214,25 @@ test("Workplace shows the managed recycle banner and persistent results", async 
   await settle();
   assert.match(handoff.visibleText, /入れ替え予定.*下書きが未送信/);
   assert.ok(findAction("memory:handoff-draft", handoff));
-  assert.match(notice.visibleText, /none/);
+  assert.equal(notice.visibleText, "");
+  assert.doesNotMatch(handoff.visibleText, /自動で handoff を頼めませんでした/);
   concierge = {
     ...concierge,
     automaticSignalEnabled: false,
-    lastSignalOutcome: "aborted:echo-unverified",
+    lastSignalOutcome: "aborted:operator-input",
     signalBlockReasons: ["screen-untrusted", "dialog-visible"],
     screenUntrustedReason: "unsupported-control",
   };
   await host.refresh();
-  assert.match(notice.visibleText, /aborted:echo-unverified/);
+  assert.equal(notice.visibleText, "");
   assert.match(
-    notice.visibleText,
-    /自動引き継ぎ通知を見送った理由（screen-untrusted, dialog-visible）/,
+    handoff.visibleText,
+    /自動で handoff を頼めませんでした（入力中だったため、端末の画面を確かめられなかったため、端末にダイアログが出ていたため）。.*Concierge に handoff の更新を頼む/,
   );
-  assert.match(
-    notice.visibleText,
-    /端末画面を検証できなかった理由（unsupported-control）/,
+  assert.doesNotMatch(
+    handoff.visibleText,
+    /operator-input|screen-untrusted|dialog-visible|unsupported-control/,
   );
-  assert.match(handoff.visibleText, /入れ替え予定.*handoff を更新/);
-  assert.doesNotMatch(handoff.visibleText, /自動/);
   assert.ok(findAction("memory:handoff-draft", handoff));
   handoffDue = undefined;
   concierge = { ...concierge, state: "recycling", waitingFor: "tasks" };
@@ -8234,7 +8247,8 @@ test("Workplace shows the managed recycle banner and persistent results", async 
   };
   await host.refresh();
   assert.match(notice.visibleText, /入れ替えました（新しい会話）/);
-  assert.match(notice.visibleText, /submitted/);
+  assert.doesNotMatch(notice.visibleText, /submitted/);
+  assert.equal(handoff.visibleText, "");
   assert.doesNotMatch(notice.visibleText, /dialog-visible|unsupported-control/);
   concierge = {
     state: "stopped",
@@ -8684,4 +8698,407 @@ test("browser back cancels a pending confirmation without answering it", async (
   assert.ok(requests.includes("proposal.answer"));
   assert.equal(session.screens().length, before);
   assert.deepEqual(session.screens().at(session.index), { tab: "decisions" });
+});
+
+test("failed Goal rows show one action and explain the failure and next step", async (t) => {
+  const { elements, click, findAction } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const getGoals = methods["goal.list"];
+  methods["goal.list"] = (params) =>
+    getGoals(params).map((goal) =>
+      goal.ref === "G4" && goal.nextAction?.kind === "failed"
+        ? { ...goal, nextAction: { ...goal.nextAction, code: "host-error" } }
+        : goal,
+    );
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  t.after(() => host.disconnect());
+  host.connect();
+  await settle();
+  const goals = elements.get("goal-content")!;
+  const row = (ref: string) =>
+    findAction(`goal-${ref}`, goals)!.closest(".goal-row")!;
+  const [prompt, setup, review, timed, investigate, retry] = [
+    "G32",
+    "G31",
+    "G26",
+    "G27",
+    "G28",
+    "G4",
+  ].map(row);
+  const primary = (entry: TestElement) => {
+    const buttons = entry.querySelectorAll("button.primary");
+    assert.equal(buttons.length, 1, entry.dataset.goalRef);
+    return buttons[0]!;
+  };
+  assert.equal(primary(prompt!).textContent, "置き換えを頼む");
+  assert.ok(!findAction("retry:task-G32-1", prompt));
+  assert.match(
+    prompt!.querySelector(".work-note")!.textContent,
+    /G32-1 · 中身が長すぎて起動できない/,
+  );
+  assert.match(prompt!.querySelector(".work-note")!.className, /danger/);
+  assert.equal(primary(setup!).textContent, "手順を見る");
+  assert.equal(primary(review!).textContent, "指摘で直す");
+  assert.equal(primary(investigate!).textContent, "詳細を見る");
+  click("expand-goal:goal-G28", investigate);
+  assert.match(investigate!.visibleText, /ほかの操作/);
+  const rowRetry = findAction("retry:task-G28-1", investigate);
+  assert.equal(rowRetry?.textContent, "やり直す");
+  assert.equal(rowRetry?.className, "link");
+  assert.equal(primary(retry!).textContent, "やり直す");
+  assert.equal(primary(timed!).disabled, true);
+  assert.match(primary(timed!).textContent, /^\d\d:\d\d から$/);
+  assert.match(primary(timed!).title, /^\d\d:\d\d 以降にやり直せます$/);
+  assert.match(primary(timed!).className, /failure-ghost/);
+  assert.ok(!findAction("retry:task-G27-1", timed));
+  click("expand-goal:goal-G32", prompt);
+  const guide = failureGuide("prompt-too-large");
+  assert.deepEqual(
+    prompt!
+      .querySelector(".goal-row-facts")!
+      .children.slice(0, 4)
+      .map(({ textContent }) => textContent),
+    ["なぜ", guide.why, "押すと", guide.outcome],
+  );
+  primary(setup!).click();
+  await settle();
+  assert.equal(primary(row("G31")).textContent, "やり直す");
+  assert.match(row("G31").visibleText, /このキーの環境がありません/);
+  assert.equal(
+    row("G31").querySelector(".failure-steps")?.querySelector("code")
+      ?.textContent,
+    failureGuide("env-missing").command,
+  );
+  primary(row("G26")).click();
+  assert.equal(document.activeElement, row("G26").querySelector("textarea"));
+  primary(row("G28")).click();
+  await settle();
+  const detailRetry = findAction("retry:task-G28-1", goals);
+  assert.equal(detailRetry?.textContent, "やり直す");
+  assert.equal(detailRetry?.className, "btn secondary");
+  assert.ok(!goals.querySelectorAll("button.primary").includes(detailRetry!));
+  assert.equal(
+    goals.querySelector(".work-attention-item")?.querySelector("button.primary")
+      ?.textContent,
+    "詳細を見る",
+  );
+  click("failure-detail:task-G28-1", goals);
+  assert.equal(
+    findAction("task-record:task-G28-1", goals)?.closest("details")?.open,
+    true,
+  );
+  host.show("goals");
+  await settle();
+  click("goal-G28", goals);
+  await settle();
+  const goalRetry = findAction("retry:task-G28-1", goals);
+  assert.equal(goalRetry?.className, "btn secondary");
+  assert.equal(
+    primary(goalRetry!.closest("article")!).textContent,
+    "詳細を見る",
+  );
+  host.show("problems");
+  await settle();
+  const problemRetry = findAction(
+    "retry:task-G28-1",
+    elements.get("problem-content")!,
+  );
+  assert.equal(problemRetry?.className, "btn secondary");
+  assert.equal(
+    primary(problemRetry!.closest("article")!).textContent,
+    "詳細を見る",
+  );
+});
+
+test("the Goal row opens nonfailed Tasks and uses their independent withdrawal flag", async (t) => {
+  const { elements, click, findAction } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const id = "task-G32-1";
+  const getTask = methods["task.get"];
+  methods["task.get"] = (params) => {
+    const task = getTask(params);
+    const { failure: _failure, ...registered } = task;
+    return task.id === id
+      ? {
+          ...registered,
+          status: "registered",
+          stage: "registered",
+          canRetry: false,
+        }
+      : task;
+  };
+  let code = "actor-unavailable";
+  const list = methods["goal.list"];
+  methods["goal.list"] = (params) =>
+    list(params).map((goal) => {
+      const next = goal.nextAction;
+      if (next?.kind !== "failed" || next.task?.id !== id) return goal;
+      return {
+        ...goal,
+        nextAction: {
+          ...next,
+          code,
+          task: {
+            ...next.task,
+            status: "registered",
+            retry: null,
+            canWithdraw: false,
+          },
+        },
+      };
+    });
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  t.after(() => host.disconnect());
+  host.connect();
+  await settle();
+  const goals = elements.get("goal-content")!;
+  const row = () => findAction("goal-G32", goals)!.closest(".goal-row")!;
+  click("expand-goal:goal-G32", row());
+  for (const failure of ["actor-unavailable", "prompt-too-large"]) {
+    code = failure;
+    await host.refresh();
+    assert.equal(
+      row().querySelector("button.primary")?.textContent,
+      "詳細を見る",
+    );
+    assert.equal(findAction(`task-supersede:${id}:consult`, row()), undefined);
+    assert.equal(findAction(`task-withdraw:${id}`, row()), undefined);
+  }
+  click(`failure-detail:${id}`, row());
+  await settle();
+  assert.ok(findAction(`task-supersede:${id}`, goals));
+});
+
+test("replacement requests, takeover, and the row comparison use the task draft", async (t) => {
+  const { elements, click, findAction } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const id = "task-G32-1";
+  const task = methods["task.get"]({ id });
+  const sent: Array<[string, unknown]> = [];
+  let owner = false;
+  let takeovers = 0;
+  let focuses = 0;
+  const draftCalls: string[] = [];
+  methods["concierge.draft"] = ({ text }) => {
+    if (!owner) throw new Error("terminal-read-only");
+    draftCalls.push(text);
+    return { characters: Array.from(text).length };
+  };
+  const channel = {
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      sent.push([method, params]);
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel;
+  const host = createHostPanel(
+    channel,
+    () => focuses++,
+    undefined,
+    undefined,
+    async () => {
+      takeovers++;
+      owner = true;
+      return true;
+    },
+  );
+  t.after(() => host.disconnect());
+  host.connect();
+  await settle();
+  const goals = elements.get("goal-content")!;
+  const problems = elements.get("problem-content")!;
+  const consult = `task-supersede:${id}:consult`;
+  const row = () => findAction("goal-G32", goals)!.closest(".goal-row")!;
+  const assertReplacement = (root: TestElement) => {
+    const primary = root.querySelectorAll("button.primary");
+    assert.equal(primary.length, 1);
+    assert.equal(primary[0]?.textContent, "置き換えを頼む");
+    assert.ok(!primary[0]?.dataset.focusKey?.startsWith("retry:"));
+  };
+  assertReplacement(row());
+  click("goal-G32", goals);
+  await settle();
+  assertReplacement(findAction(consult, goals)!.closest("article")!);
+  click(id, goals);
+  await settle();
+  assertReplacement(goals.querySelector(".work-attention-item")!);
+  assert.match(
+    goals.querySelector(".banner-danger")!.textContent,
+    /説明と完了条件が長すぎて/,
+  );
+  host.show("problems");
+  await settle();
+  assertReplacement(findAction(consult, problems)!.closest("article")!);
+  host.show("goals");
+  await settle();
+  click(consult, row());
+  await settle();
+  assert.match(
+    row().visibleText,
+    /別の画面が Concierge に入力中のため、頼めませんでした。/,
+  );
+  assert.equal(
+    findAction(`${consult}:takeover`, row())?.textContent,
+    "この画面で入力する",
+  );
+  click(`${consult}:takeover`, row());
+  await settle();
+  assert.equal(takeovers, 1);
+  assert.equal(findAction(consult, row())?.disabled, false);
+  assert.match(
+    row().visibleText,
+    /この画面で入力できるようにしました。もう一度押してください。/,
+  );
+  click(consult, row());
+  await settle();
+  assert.equal(focuses, 1);
+  assert.match(draftCalls[0]!, /G32-1.*短く/);
+  assert.equal(
+    row().querySelector("button.primary")?.textContent,
+    "案を作成中…",
+  );
+  assert.equal(row().querySelector("button.primary")?.disabled, true);
+  assert.match(row().visibleText, /Concierge の端末で Enter を押すと頼めます/);
+  const again = `${consult}:again`;
+  assert.equal(findAction(again, row())?.textContent, "もう一度頼む");
+  assert.equal(findAction(again, row())?.className, "link");
+  assert.ok(findAction(again, row().querySelector(".goal-row-primary")));
+  host.show("problems");
+  await settle();
+  assert.equal(findAction(again, problems)?.textContent, "もう一度頼む");
+  click(again, problems);
+  await settle();
+  assert.equal(draftCalls[1], draftCalls[0]);
+  host.show("goals");
+  await settle();
+  const now = Date.now;
+  Date.now = () => now() + 10 * 60_000 + 1;
+  try {
+    host.show("problems");
+    await settle();
+    host.show("goals");
+    await settle();
+    assertReplacement(row());
+    assert.equal(findAction(again, row()), undefined);
+  } finally {
+    Date.now = now;
+  }
+  click("task-supersede:task-G29-1:consult", goals);
+  await settle();
+  assert.match(draftCalls[2]!, /G29-1.*範囲を足/);
+
+  task.description = "😀".repeat(1200);
+  task.acceptance = ["旧条件1", "旧条件2"];
+  task.supersedeDraft = {
+    description: "package.json は変えない。\r\n案",
+    acceptance: ["新条件"],
+    addedFiles: ["package.json"],
+    at: new Date().toISOString(),
+  };
+  await host.refresh();
+  assert.equal(row().querySelector("button.primary")?.textContent, "案を確認");
+  assert.match(row().visibleText, /置き換えの案ができました.*あなた待ち/);
+  assert.doesNotMatch(row().querySelector(".work-note")!.className, /danger/);
+  click(`failure-compare:${id}`, row());
+  await settle();
+  assert.equal(row().querySelector(".goal-row-details")?.hidden, false);
+  assert.deepEqual(
+    row()
+      .querySelector(".failure-compare-grid")
+      ?.children.map(({ textContent }) => textContent),
+    [
+      "",
+      "いま",
+      "案",
+      "説明",
+      "1,200 字",
+      "21 字",
+      "完了条件",
+      "2 項目",
+      "1 項目",
+      "追加するファイル",
+      "0 件",
+      "1 件",
+    ],
+  );
+  assert.match(
+    row().querySelector(".failure-compare")!.visibleText,
+    /禁じています.*グレー・Goal の範囲外.*人の確認が必要/,
+  );
+  assert.match(
+    row().querySelector(".failure-compare-acceptance")!.visibleText,
+    /新条件/,
+  );
+  assert.match(
+    row().querySelector(".failure-compare-description")!.visibleText,
+    /package\.json は変えない。\n案/,
+  );
+  assert.ok(findAction(`compare:${id}:full`, row()));
+  assert.ok(!sent.some(([method]) => method === "task.supersede"));
+  click(`compare:${id}:back`, row());
+  assert.equal(row().querySelector(".failure-compare"), undefined);
+  assert.equal(row().querySelector("button.primary")?.disabled, false);
+  click(`failure-compare:${id}`, row());
+  await settle();
+  click(`compare:${id}:full`, row());
+  await settle();
+  assert.ok(goals.querySelector(".task-change-confirm"));
+  assert.equal(
+    goals.querySelectorAll("textarea")[1]?.value,
+    task.supersedeDraft.description,
+  );
+  host.show("goals");
+  await settle();
+  click(`failure-compare:${id}`, row());
+  await settle();
+  const params = {
+    id,
+    addedPaths: ["package.json"],
+    description: "package.json は変えない。\n案",
+    acceptance: ["新条件"],
+  };
+  const { confirm, revision } = methods["task.supersedePreview"](params);
+  assert.deepEqual(
+    sent.filter(([method]) => method === "task.supersedePreview").at(-1),
+    ["task.supersedePreview", params],
+  );
+  click(`compare:${id}:apply`, row());
+  await settle();
+  assert.deepEqual(
+    sent.find(([method]) => method === "task.supersede"),
+    [
+      "task.supersede",
+      { ...params, confirm, revision, source: "concierge-draft" },
+    ],
+  );
+  assert.equal(row().querySelector("button.primary"), undefined);
+  assert.equal(methods["task.get"]({ id: "G32-2" }).status, "running");
 });

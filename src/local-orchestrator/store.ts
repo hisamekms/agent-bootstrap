@@ -11804,6 +11804,19 @@ ${result.tail}`,
     );
   }
 
+  taskFailedAt(taskId: string): string | undefined {
+    return this.#read(
+      () =>
+        this.#db
+          .query<{ at: string }>(
+            `SELECT at
+           FROM events WHERE subject_kind = 'task' AND subject_id = ? AND kind = 'task.status'
+           ORDER BY rowid DESC LIMIT 1`,
+          )
+          .get(identifier(taskId))?.at,
+    );
+  }
+
   getExecution(executionId: string) {
     const id = identifier(executionId);
     return this.#read(() => {

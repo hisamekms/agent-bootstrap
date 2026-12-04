@@ -17,6 +17,7 @@ import {
   decodeBase64,
   encodeBase64,
   statusRepository,
+  type Methods,
 } from "./protocol.ts";
 import { installTerminalTouch } from "./terminal-touch.ts";
 import { browserViewHistory } from "./view-history.ts";
@@ -180,7 +181,7 @@ let terminalState: TerminalState = "attaching";
 const terminalLabels: Record<TerminalState, string> = {
   attaching: "接続しています",
   interactive: "入力できます",
-  "read-only": "読み取り専用",
+  "read-only": "別の画面で入力中",
   ended: "終了",
   unavailable: "未接続",
   restarting: "VM を入れ替え中",
@@ -206,12 +207,73 @@ function fitTerminal() {
 }
 new ResizeObserver(fitTerminal).observe(terminal);
 
+function terminalAttached({
+  replay,
+  status,
+}: Methods["concierge.attach"]["result"]) {
+  terminalOwner = true;
+  term.write(decodeBase64(replay));
+  lastSize = undefined;
+  setTerminalState(
+    status === "terminal-restarting"
+      ? "restarting"
+      : status === "terminal-unavailable"
+        ? "unavailable"
+        : "interactive",
+  );
+  fitTerminal();
+}
+
+export async function takeConciergeInput(): Promise<boolean> {
+  if (!channel) return false;
+  const socket = channel.socket;
+  const error = "Concierge に接続できませんでした。";
+  try {
+    const attached = await channel.request("concierge.attach", {});
+    if (channel.socket !== socket) return false;
+    term.reset();
+    terminalAttached(attached);
+    if (attached.status === "terminal-restarting") {
+      terminalNotice.textContent = "Concierge の VM を入れ替え中です。";
+      return true;
+    }
+    terminalNotice.textContent = attached.status ? error : "";
+    return !attached.status;
+  } catch {
+    if (channel.socket === socket) {
+      if (terminalState === "read-only") showTerminalTakeover(error);
+      else terminalNotice.textContent = error;
+    }
+    return false;
+  }
+}
+
+function showTerminalTakeover(message: string) {
+  const button = action(
+    "この画面で入力する",
+    "terminal-takeover",
+    () => {
+      if (button.disabled) return;
+      button.disabled = true;
+      void takeConciergeInput().finally(() => {
+        button.disabled = false;
+      });
+    },
+    "btn primary",
+  );
+  terminalNotice.replaceChildren(message, button);
+}
+
 function transferInput() {
   terminalOwner = false;
-  if (terminalState !== "interactive") return;
+  if (
+    terminalState !== "interactive" &&
+    terminalState !== "attaching" &&
+    terminalState !== "read-only"
+  )
+    return;
   setTerminalState("read-only");
-  terminalNotice.textContent =
-    "別の画面で Concierge に入力しているため、ここでは読み取り専用です。";
+  showTerminalTakeover("入力は別の画面にあります");
 }
 
 function terminalError(error: Error) {
@@ -273,6 +335,7 @@ function openChannel() {
             transferInput();
             break;
           case "host-signal":
+            if (terminalState === "read-only") break;
             terminalNotice.textContent =
               "ホストからの通知を Concierge に送りました";
             break;
@@ -285,6 +348,10 @@ function openChannel() {
             setTerminalState(terminalOwner ? "interactive" : "read-only");
             lastSize = undefined;
             fitTerminal();
+            if (!terminalOwner) {
+              transferInput();
+              break;
+            }
             terminalNotice.textContent =
               params.code === "recycle-finished"
                 ? "Concierge の VM を入れ替えました（会話は継続）"
@@ -309,6 +376,7 @@ const panel = createHostPanel(
   },
   notifications.open,
   browserViewHistory(history),
+  takeConciergeInput,
 );
 // Entries hold only the screen; the token stays out of the URL and the state.
 // Each screen sets its own scroll position.
@@ -450,18 +518,8 @@ if (channel) {
         });
       void workplaceChannel
         .request("concierge.attach", {})
-        .then(({ replay, status }) => {
-          if (!current()) return;
-          terminalOwner = true;
-          term.write(decodeBase64(replay));
-          setTerminalState(
-            status === "terminal-restarting"
-              ? "restarting"
-              : status === "terminal-unavailable"
-                ? "unavailable"
-                : "interactive",
-          );
-          fitTerminal();
+        .then((attached) => {
+          if (current()) terminalAttached(attached);
         })
         .catch(() => {
           if (current()) {

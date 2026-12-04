@@ -67,6 +67,7 @@ export async function startWorkplacePreview(port = 0) {
   const expected = Buffer.from(token);
   const clients = new Set<Browser>();
   let closing: Promise<void> | undefined;
+  let inputOwner: Browser | undefined;
 
   function send(ws: Browser, message: unknown) {
     ws.sendText(JSON.stringify(message));
@@ -202,7 +203,21 @@ export async function startWorkplacePreview(port = 0) {
         try {
           if (!params || typeof params !== "object" || Array.isArray(params))
             throw new ContractError();
+          if (
+            (method === "concierge.draft" || method === "concierge.input") &&
+            ws !== inputOwner
+          )
+            throw new PreviewError("terminal-read-only");
           const result = dispatch(method as keyof Methods, params);
+          if (method === "concierge.attach" && ws !== inputOwner) {
+            const previous = inputOwner;
+            inputOwner = ws;
+            if (previous)
+              send(previous, {
+                method: "concierge.notice",
+                params: { code: "input-transferred" },
+              });
+          }
           if (method === "inbox.subscribe") ws.data.inbox = true;
           if (method === "activity.subscribe") ws.data.activity = true;
           send(ws, { id, result });
@@ -218,6 +233,7 @@ export async function startWorkplacePreview(port = 0) {
       },
       close(ws) {
         clients.delete(ws);
+        if (inputOwner === ws) inputOwner = undefined;
         clearTimeout(ws.data.authTimer);
       },
     },

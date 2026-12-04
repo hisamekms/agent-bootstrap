@@ -7,7 +7,11 @@ import {
   secretTestCommand,
   shellWord,
 } from "./secret-test-record.ts";
-import { researcherUnavailable } from "./operator-attention.ts";
+import {
+  failureGuide,
+  researcherUnavailable,
+  workplaceStep,
+} from "./operator-attention.ts";
 import type { OrchestratorStore } from "./store.ts";
 
 export const inboxLimit = 200;
@@ -73,6 +77,7 @@ export interface InboxItem {
   title: string;
   modelText?: string;
   next: string;
+  workplace?: string;
   at: string | null;
   state: "open" | "seen" | "resolved";
 }
@@ -99,7 +104,8 @@ export function conciergeInbox(source: InboxSource) {
       : [];
   });
   const overlapsByProposal = source.store.scopeOverlapsMany(proposals);
-  return open.map(({ id, kind, weight, subject, title, state, next }) => {
+  return open.map((entry) => {
+    const { id, kind, weight, subject, title, state, next } = entry;
     const item = {
       // Self-test item IDs derive from variable names.
       id: kind === "secret-test-required" ? kind : id,
@@ -111,6 +117,7 @@ export function conciergeInbox(source: InboxSource) {
           ? `Task ${subject.taskId?.slice(0, 8)} failed`
           : title,
       state,
+      ...(entry.workplace && { workplace: entry.workplace }),
     };
     if (kind === "goal-dependency-cancelled") return { ...item, next };
     if (
@@ -218,12 +225,17 @@ export function projectInbox(
           break;
         }
         const code = escapeTerminalControls(row.code ?? "unknown");
+        const { fix } = failureGuide(row.code);
+        const canRetry =
+          !row.resolved &&
+          row.canRetry &&
+          (fix === "retry" || fix === "retry-with-notes" || fix === "wait");
         const count =
           code === "path-violation"
             ? `, ${row.rejectedCount ?? 0} rejected paths recorded`
             : "";
         title = `Task ${task} failed (${code}${count})`;
-        next = `${!row.resolved && row.canRetry ? "retry-task" : "show"} ${taskId}`;
+        next = `${canRetry ? "retry-task" : "show"} ${taskId}`;
         break;
       }
       case "execution-over-budget":
@@ -252,6 +264,9 @@ export function projectInbox(
       weight,
       title,
       at,
+      ...(kind === "task-failed" && {
+        workplace: `Workplace: ${goalRef ?? task} の行 — ${workplaceStep(row.code)}`,
+      }),
       next:
         kind === "goal-dependency-cancelled"
           ? next
@@ -393,5 +408,6 @@ export function formatInboxItem(item: InboxItem): string {
   const model = item.modelText
     ? ` | untrusted model text: "${item.modelText.replaceAll('"', '\\"')}"`
     : "";
-  return `[${item.weight}] ${item.kind} ${item.state}${ids ? ` ${ids}` : ""} | ${item.title} | ${item.next}${model}\n`;
+  const workplace = item.workplace ? `  ${item.workplace}\n` : "";
+  return `[${item.weight}] ${item.kind} ${item.state}${ids ? ` ${ids}` : ""} | ${item.title} | ${item.next}${model}\n${workplace}`;
 }

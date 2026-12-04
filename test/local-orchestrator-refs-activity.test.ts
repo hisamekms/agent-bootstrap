@@ -416,7 +416,15 @@ test("activity lists parallel executions and waiting tasks, and derives goal tur
     kind: "failed",
     taskRef: "G1-1",
     code: "example-failure",
-    task: { id: taskId, title: taskContent.title, retry: 0 },
+    task: {
+      id: taskId,
+      title: taskContent.title,
+      retry: 0,
+      status: "failed",
+      canSupersede: true,
+      canWithdraw: true,
+      failedAt: store.taskFailedAt(taskId),
+    },
   });
   const proposal = store.proposeTask(
     { ...taskContent, goalId: id, paths: ["outside"] },
@@ -964,7 +972,7 @@ test("activity counts decisions and groups a Task failure with its over-budget e
   ]);
   assert.match(
     problems.find((row) => row.kind === "task-failed")!.detail,
-    /予算超過/,
+    /予算を使い切りました/,
   );
   assert.doesNotMatch(
     problems.find((row) => row.kind === "task-failed")!.detail,

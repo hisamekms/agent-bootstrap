@@ -52,12 +52,44 @@ test("Workplace validates retry override offers on each read surface", () => {
   };
   const goal = {
     status: "active",
-    nextAction: { kind: "failed", task: { retry: null, retryBeyondLimit } },
+    nextAction: {
+      kind: "failed",
+      next: "Retry the Task after verification.",
+      task: {
+        status: "failed",
+        retry: null,
+        retryBeyondLimit,
+        canSupersede: true,
+        canWithdraw: true,
+        supersedeDraft: true,
+        failedAt: "2026-12-04T00:00:00.000Z",
+      },
+    },
   };
   assert.equal(validRetryOffers("task.get", task), true);
   assert.equal(validRetryOffers("problem.list", [problem]), true);
   assert.equal(validRetryOffers("goal.get", goal), true);
   assert.equal(validRetryOffers("goal.list", [goal]), true);
+  for (const invalidTask of [
+    { status: "unknown" },
+    { status: "registered" },
+    { canWithdraw: undefined },
+    { canWithdraw: "true" },
+    { failedAt: "yesterday" },
+    { canSupersede: false },
+    { canSupersede: undefined },
+    { supersedeDraft: false },
+  ]) {
+    const invalidGoal = {
+      ...goal,
+      nextAction: {
+        ...goal.nextAction,
+        task: { ...goal.nextAction.task, ...invalidTask },
+      },
+    };
+    assert.equal(validRetryOffers("goal.get", invalidGoal), false);
+    assert.equal(validRetryOffers("goal.list", [invalidGoal]), false);
+  }
   assert.equal(
     validRetryOffers("task.get", { ...task, canRetry: true }),
     false,

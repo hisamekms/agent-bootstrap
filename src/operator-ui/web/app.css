@@ -692,11 +692,31 @@ ol {
 }
 #conversation-content {
   display: grid;
-  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  grid-template: auto minmax(0, 1fr) / minmax(0, 1fr);
   min-height: 0;
   padding: 8px;
   background: #101419;
   color-scheme: dark;
+}
+#terminal-notice:not(:empty) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: -8px -8px 8px;
+  padding: 8px 16px;
+  border-bottom: 1px solid #2a323c;
+  background: #1b222b;
+  color: #aab4c0;
+  font: var(--type-meta);
+}
+#terminal-notice button {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font: var(--type-label);
+  white-space: nowrap;
 }
 #terminal {
   position: relative;
@@ -1583,7 +1603,12 @@ pre,
   flex-wrap: wrap;
   gap: var(--work-space-8) var(--work-space-12);
 }
-.goal-row-actions > div:has(.confirm:not([hidden])) {
+.goal-row-actions
+  > div:has(
+    .confirm:not([hidden]),
+    .failure-compare,
+    .failure-steps:not([hidden])
+  ) {
   flex-basis: 100%;
 }
 .goal-row-actions .link,
@@ -1598,6 +1623,49 @@ pre,
 .goal-row-actions :is(p, .actions):empty,
 .goal-row-retry > .actions:not(:has(button)),
 .goal-row:has(.goal-row-retry > .confirm) .work-primary {
+  display: none;
+}
+.btn.failure-ghost:disabled {
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--text-2);
+  opacity: 1;
+}
+.failure-pending-actions {
+  display: grid;
+  justify-items: center;
+  gap: 4px;
+}
+.failure-compare {
+  width: 100%;
+}
+.failure-compare-grid {
+  display: grid;
+  grid-template-columns: minmax(96px, auto) minmax(0, 1fr) minmax(0, 1fr);
+  gap: 4px 12px;
+  align-items: baseline;
+}
+.failure-compare-description {
+  max-height: 12em;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.failure-compare .link {
+  align-self: start;
+}
+.failure-compare-actions {
+  justify-content: flex-end;
+  gap: 12px;
+}
+.failure-steps code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.work-attention-item:has([data-operator-confirming])
+  .failure-primary:not(.failure-ghost),
+.goal-next:has([data-operator-confirming])
+  .failure-primary:not(.failure-ghost) {
   display: none;
 }
 .pr-check .visual-icon {
