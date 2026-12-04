@@ -4648,10 +4648,9 @@ test("Goal list opens its host-check proposal and explains when approval is disa
   await settle();
   const goals = elements.get("goal-content")!;
   const action = `next-host-check:${goal.id}`;
-  assert.equal(
-    findAction(action, goals)?.textContent,
-    "ホスト検査の詳細を開く",
-  );
+  // The primary column shows a short name; the full label stays in title.
+  assert.equal(findAction(action, goals)?.textContent, "検査を開く");
+  assert.equal(findAction(action, goals)?.title, "ホスト検査の詳細を開く");
   assert.equal(findAction(`next-decision:${goal.id}`, goals), undefined);
   click(goal.id, goals);
   await settle();
@@ -6007,7 +6006,8 @@ test("an empty successful decomposition offers the Concierge draft in the Goal l
     ({ className, visibleText }) =>
       className.includes("goal-group") && visibleText.startsWith("あなた · 1"),
   )!;
-  assert.equal(findAction("plan:G1", humanGroup)?.textContent, label);
+  assert.equal(findAction("plan:G1", humanGroup)?.textContent, "分割を頼む");
+  assert.equal(findAction("plan:G1", humanGroup)?.title, label);
   assert.match(elements.get("now-toggle")!.title, /あなたの番 1 件/);
   click("goal-1", goals);
   await settle();

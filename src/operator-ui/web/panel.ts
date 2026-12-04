@@ -82,6 +82,7 @@ import {
   goalProgressFraction,
   goalWorkState,
   remainingWording,
+  shortPrimaryLabel,
   taskProgressFraction,
   taskWorkState,
   workStateLabel,
@@ -2869,8 +2870,7 @@ function goalRow(
   const otherActions = next.controls;
   if (primary) {
     primary.className = "btn primary work-primary";
-    // The fixed-width column may cut a long label; hovering shows all of it.
-    primary.title ||= primary.textContent ?? "";
+    shortenPrimary(primary);
     if (!decisionButton && goal.nextAction?.kind !== "host-check")
       primary.addEventListener("click", () => setExpanded(true), {
         capture: true,
@@ -3652,7 +3652,7 @@ function attentionRow(
       },
       "btn primary work-primary",
     );
-  if (perform) perform.title = perform.textContent ?? "";
+  if (perform) shortenPrimary(perform);
   return group(
     "article",
     "work-attention-item",
@@ -5884,6 +5884,18 @@ function hostCheckDecision(
       ),
     ],
   };
+}
+
+// Show a short name in the fixed primary column and keep the full label for
+// hover and screen readers.
+function shortenPrimary(button: HTMLElement) {
+  const full = button.textContent ?? "";
+  const short = shortPrimaryLabel(full);
+  button.title ||= full;
+  if (short === full) return;
+  if (!button.getAttribute("aria-label"))
+    button.setAttribute("aria-label", full);
+  button.textContent = short;
 }
 
 function labelGoalNextButton(button: HTMLButtonElement, ref: string) {

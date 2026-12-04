@@ -247,3 +247,22 @@ export function remainingWording({
       : 5 * Math.round(minutes / 5);
   return { text: `あと ${rounded} 分`, tone: "text" };
 }
+
+// Primary buttons sit in a fixed 120px column. These short names fit it; the
+// full label stays in the button's title and aria-label.
+const shortPrimaryLabels: Readonly<Record<string, string>> = {
+  "Concierge に計画を頼む": "計画を頼む",
+  "Concierge に Task 分割を頼む": "分割を頼む",
+  "Task 分割をやり直す": "分割をやり直す",
+  ホスト検査の詳細を開く: "検査を開く",
+  ホスト検査を開く: "検査を開く",
+  "やり直す（上限を超えて）": "上限を超える",
+  "やり直す（指摘を添えて）": "やり直す",
+  "やり直す（指示を添えて）": "やり直す",
+};
+
+export const primaryLabelLimit = 7;
+
+export function shortPrimaryLabel(label: string) {
+  return shortPrimaryLabels[label] ?? label;
+}

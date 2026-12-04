@@ -29,13 +29,13 @@ Goal と Task のどちらも、次の 5 つのどれか 1 つで表す。一覧
 
 **Goal**：`turn.owner` と `nextAction` から決める。
 
-| 状態        | 対応するもの                                                                                                                                    |
-| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| 失敗        | `nextAction` が `failed`、`publish-failed`、`pr-closed`、`retry-decomposition`、`dependency-cancelled`                                          |
-| あなたの番  | 上のどれでもない人の `nextAction`。`approvals`、`pr-review`、`host-check`、`not-planned`、`empty-decomposition`、`merged`（手で完了にする）など |
-| AI が作業中 | `owner` が `ai`                                                                                                                                 |
-| 待ち        | `owner` が `idle`（`waiting-for-goals` を含む）。`waiting-for-pr`、`waiting-for-work`、自動マージ待ち、GitHub のチェック中                      |
-| 完了        | `done`、`cancelled`                                                                                                                             |
+| 状態        | 対応するもの                                                                                                                                                                                 |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 失敗        | `nextAction` が `failed`、`publish-failed`、`pr-closed`、`retry-decomposition`、`dependency-cancelled`                                                                                       |
+| あなたの番  | 上のどれでもない人の `nextAction`。`approvals`、`pr-review`、`host-check`、`not-planned`、`empty-decomposition`、`merged`（手で完了にする）、`idle`（Task が残っているのに進んでいない）など |
+| AI が作業中 | `owner` が `ai`                                                                                                                                                                              |
+| 待ち        | ほかの Goal の完了待ち（`waiting-for-goals`）。`waiting-for-pr`、`waiting-for-work`、自動マージ待ち、GitHub のチェック中                                                                     |
+| 完了        | `done`、`cancelled`                                                                                                                                                                          |
 
 **Task**：`status` と `stage` から決める。
 
@@ -69,6 +69,7 @@ Goal と Task のどちらも、次の 5 つのどれか 1 つで表す。一覧
   - 一覧は `20px | 1fr | 96px（進み） | 120px（主ボタン） | 36px（開閉）`。
   - 詳細は `20px | 1fr | 96px（進み） | 56px（副） | 120px（主ボタン） | 36px（開閉）`。
   - 右側の列は幅を固定し、使わない行でも空けておく。こうするとボタンの縦の位置がそろう。主ボタンの幅は 120px で固定する。
+  - 主ボタンには 120px に収まる短い名前を出し、全文は `title` と `aria-label` に残す。
 
 ## 進みと残り時間
 
