@@ -1668,7 +1668,6 @@ pre,
   white-space: nowrap;
 }
 .goal-head,
-.turn-line,
 .running-line,
 .plan-action,
 .tracking-steps li {
@@ -1693,45 +1692,132 @@ pre,
   flex: 1;
   text-align: start;
 }
-.goal-next {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px 12px;
-  padding-inline-start: 2.75rem;
-}
-.goal-next-text {
-  flex: 1 1 18rem;
-}
-.goal-next-feedback {
-  flex-basis: 100%;
-}
-.goal-next a,
-.goal-row .turn-line a {
-  display: inline-flex;
-  align-items: center;
-}
-.goal-next button,
-.goal-next a,
-.goal-row .turn-line a,
-.goal-row .turn-line button,
-.goal-head .goal-title,
-#goal-content .fold > summary {
+#goal-content .fold > summary,
+.goal-head .goal-title {
   min-height: 36px;
   min-width: 36px;
 }
-.goal-group-empty {
-  border: 1px dashed var(--line);
+.goal-list {
+  display: grid;
+  gap: var(--work-space-8);
+  color: var(--text);
+  --ai: var(--text-2);
+  --ai-soft: var(--raised);
+  --attention: var(--text);
+  --attention-soft: var(--raised);
+  --caution: var(--danger);
+  --caution-soft: var(--raised);
+  --done: var(--text-2);
+  --done-soft: var(--raised);
+}
+.goal-list > .goal-group {
+  display: grid;
+  gap: var(--work-space-8);
+  margin-bottom: calc(var(--work-space-32) - var(--work-space-8));
+}
+.goal-list .work-heading {
+  margin: 0;
+}
+.goal-list > .fold {
+  padding: 0;
+}
+.goal-list > .fold[open] > summary {
+  margin-bottom: 0;
+}
+.goal-list > .fold > summary {
+  box-sizing: border-box;
+  padding: var(--work-space-12) var(--work-card-padding);
+  min-height: var(--work-row-height);
+  font: 700 16px/1.4 var(--font);
+}
+.goal-list-rows {
+  border: 1px solid var(--line);
   border-radius: 8px;
-  padding: 10px 16px;
+  background: var(--surface);
 }
-.cancelled-goal-row {
-  gap: 8px 12px;
+.goal-list > .fold > .goal-list-rows {
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0 0 10px 10px;
 }
-@media (max-width: 540px) {
-  .goal-next {
-    padding-inline-start: 0;
-  }
+.goal-row + .goal-row {
+  border-top: 1px solid var(--line);
+}
+.goal-row-title-cell {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--work-space-4);
+}
+.goal-row-title-cell .work-title {
+  text-align: start;
+  font: var(--type-body);
+  font-weight: 700;
+}
+.goal-row-title-cell .work-note {
+  grid-column: 1 / -1;
+  max-inline-size: 14em;
+}
+.goal-row-progress {
+  display: grid;
+  gap: var(--work-space-4);
+}
+.goal-row-progress .danger {
+  color: var(--danger);
+}
+.goal-row-progress .text {
+  color: var(--text);
+}
+.goal-row .work-primary {
+  padding: 0 var(--work-space-8);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.goal-row-toggle {
+  display: grid;
+  place-items: center;
+  height: 36px;
+}
+.goal-row-toggle[aria-expanded="true"] svg {
+  rotate: 180deg;
+}
+.goal-row-details {
+  display: grid;
+  gap: var(--work-space-8);
+  padding: 0 var(--work-card-padding) var(--work-card-padding);
+  font: var(--type-body);
+}
+.goal-row-facts {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--work-space-4) var(--work-space-12);
+  align-items: baseline;
+  margin: 0;
+}
+.goal-row-facts dd {
+  margin: 0;
+}
+.goal-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--work-space-8) var(--work-space-12);
+}
+.goal-row-actions > div:has(.confirm:not([hidden])) {
+  flex-basis: 100%;
+}
+.goal-row-actions .link,
+.goal-row-actions a {
+  min-height: 36px;
+}
+.goal-row-actions a {
+  display: inline-flex;
+  align-items: center;
+}
+.goal-row-details > :empty,
+.goal-row-actions :is(p, .actions):empty,
+.goal-row-retry > .actions:not(:has(button)),
+.goal-row:has(.goal-row-retry > .confirm) .work-primary {
+  display: none;
 }
 .pr-check .visual-icon {
   width: 12px;
@@ -1956,7 +2042,6 @@ pre,
 }
 
 .pr-facts,
-.pr-list-row,
 .pr-detail-header,
 .pr-armed-row {
   font: var(--type-row);
@@ -2417,5 +2502,36 @@ code.diff-viewer-path,
   }
   .work-row > :nth-child(3) {
     display: none;
+  }
+}
+@media (max-width: 520px) {
+  .goal-row > .work-row {
+    grid-template-rows: 1fr 1fr;
+  }
+  .goal-row
+    > .work-row
+    > :is(.work-state, .goal-row-primary, .goal-row-toggle) {
+    grid-row: 1 / -1;
+  }
+  .goal-row > .work-row > .work-state {
+    grid-column: 1;
+  }
+  .goal-row-title-cell {
+    grid-area: 1 / 2;
+    align-self: end;
+  }
+  .goal-row-title-cell .work-note {
+    display: none;
+  }
+  .goal-row > .work-row > .goal-row-progress {
+    display: grid;
+    grid-area: 2 / 2;
+    align-self: start;
+  }
+  .goal-row-primary {
+    grid-column: 3;
+  }
+  .goal-row-toggle {
+    grid-column: 4;
   }
 }
