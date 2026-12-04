@@ -4,7 +4,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, test } from "node:test";
 import {
   mkdtempSync,
+  readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -13,7 +15,8 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { exportOrchestrator } from "../src/local-orchestrator/export.ts";
 import {
   ContractError,
   canonicalJson,
@@ -5375,6 +5378,70 @@ test("schema 6 migration preserves legacy Goal policies over project defaults", 
     store.effectivePolicy("task-registration", { goalId: id }),
     legacy,
   );
+});
+
+test("Workplace output language is audited and clearing restores the file setting", () => {
+  assert.equal(store.outputLanguage(), undefined);
+  const config = { language: "en", source: "approved" } as const;
+  store.configureOutputLanguage(config);
+  assert.deepEqual(store.outputLanguageSettings(), {
+    workplace: null,
+    config,
+    effective: "en",
+  });
+  const revision = store.activityRevision();
+  assert.throws(
+    () => store.setOutputLanguage("fr" as "en", "operator-ui"),
+    ContractError,
+  );
+  assert.throws(
+    () => store.setOutputLanguage("ja", "cli" as "operator-ui"),
+    ContractError,
+  );
+  assert.equal(store.activityRevision(), revision);
+  store.setOutputLanguage("ja", "operator-ui");
+  assert.notEqual(store.activityRevision(), revision);
+  assert.equal(store.outputLanguage(), "ja");
+  store.setOutputLanguage("ja", "operator-ui");
+  store.close();
+  store = OrchestratorStore.open(filename, null);
+  store.configureOutputLanguage(config);
+  assert.equal(store.outputLanguage(), "ja");
+  store.setOutputLanguage(null, "operator-ui");
+  assert.deepEqual(store.outputLanguageSettings(), {
+    workplace: null,
+    config,
+    effective: "en",
+  });
+  assert.deepEqual(
+    store
+      .listEvents({ subjectId: "project", limit: 20 })
+      .filter(({ kind }) => kind === "project.output-language-set")
+      .map(({ data }) => data),
+    [
+      { before: "ja", language: null, origin: "operator-ui" },
+      { before: "ja", language: "ja", origin: "operator-ui" },
+      { before: null, language: "ja", origin: "operator-ui" },
+    ],
+  );
+  store.configureOutputLanguage(undefined);
+  assert.equal(store.outputLanguage(), undefined);
+  const analysis = join(realpathSync(dirname(filename)), "analysis");
+  exportOrchestrator(filename, analysis);
+  const eventsDir = join(analysis, "orchestrator", "events");
+  const exported = readdirSync(eventsDir)
+    .filter((name) => name.endsWith(".jsonl"))
+    .flatMap((name) =>
+      readFileSync(join(eventsDir, name), "utf8").trimEnd().split("\n"),
+    )
+    .map((line) => JSON.parse(line))
+    .filter(({ kind }) => kind === "project.output-language-set")
+    .map(({ before, language, origin }) => ({ before, language, origin }));
+  assert.deepEqual(exported, [
+    { before: null, language: "ja", origin: "operator-ui" },
+    { before: "ja", language: "ja", origin: "operator-ui" },
+    { before: "ja", language: null, origin: "operator-ui" },
+  ]);
 });
 
 test("a host check blocks Project instruction writes", () => {

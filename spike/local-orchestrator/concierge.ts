@@ -635,6 +635,11 @@ async function launchConcierge(
       return;
     }
     if (!store) throw new Error("Concierge state unavailable");
+    const language = layers.config.language?.output;
+    const source = layers.sources["language.output"];
+    store.configureOutputLanguage(
+      language && typeof source === "string" ? { language, source } : undefined,
+    );
     const { host, audit } = observed;
     const grantServices = new Set(
       Object.values(effective.config.secretEnv ?? {}).flatMap(({ secret }) => {

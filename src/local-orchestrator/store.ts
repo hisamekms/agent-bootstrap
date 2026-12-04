@@ -8,6 +8,11 @@ import {
 } from "./scope-growth.ts";
 import { matchesTreePaths } from "../workspace-tree.ts";
 import {
+  isOutputLanguage,
+  OUTPUT_LANGUAGES,
+  type OutputLanguage,
+} from "../output-language.ts";
+import {
   SIGNAL_ABORT_REASONS,
   type RecycleReason,
   type SignalAbortReason,
@@ -441,6 +446,15 @@ type HostCheckLapseReason =
   "stale-base" | "candidate-changed" | "approval-inputs-changed";
 type ApprovalPolicy = EffectivePolicy;
 type SettingsOrigin = "cli" | "operator-ui";
+
+type OutputLanguageConfig = {
+  language: OutputLanguage;
+  source: "user" | "approved" | "local";
+};
+export type OutputLanguageChoice = {
+  language: OutputLanguage;
+  source: OutputLanguageConfig["source"] | "workplace";
+};
 
 export interface ProjectInstructions {
   readonly version: number;
@@ -1517,6 +1531,7 @@ export class OrchestratorStore {
       }
     | undefined;
   #publishConfig: PublishConfig = publishDefaults;
+  #outputLanguageConfig: OutputLanguageConfig | null = null;
 
   private constructor(
     db: Connection,
@@ -2779,6 +2794,60 @@ export class OrchestratorStore {
         )
         .get(goalId, gate) !== null
     );
+  }
+
+  configureOutputLanguage(config: OutputLanguageConfig | undefined): void {
+    this.#outputLanguageConfig = config ? { ...config } : null;
+  }
+
+  #latestOutputLanguage(): OutputLanguage | null {
+    // Recorded events are trusted, but read only the closed set into prompts.
+    const latest = this.#db
+      .query<{ language: unknown }>(
+        `SELECT json_extract(data, '$.language') AS language FROM events
+           WHERE subject_kind = 'project' AND subject_id = 'project'
+             AND kind = 'project.output-language-set'
+           ORDER BY rowid DESC LIMIT 1`,
+      )
+      .get()?.language;
+    return isOutputLanguage(latest) ? latest : null;
+  }
+
+  // Only Workplace sets the language. There is no CLI command for it.
+  setOutputLanguage(language: OutputLanguage | null, origin: "operator-ui") {
+    if (language !== null) oneOf(language, OUTPUT_LANGUAGES);
+    oneOf(origin, ["operator-ui"]);
+    this.#write((at) => {
+      const before = this.#latestOutputLanguage();
+      this.#event(at, "project.output-language-set", "project", "project", {
+        before,
+        language,
+        origin,
+      });
+    });
+  }
+
+  outputLanguageSettings() {
+    return this.#read(() => {
+      const workplace = this.#latestOutputLanguage();
+      const config = this.#outputLanguageConfig;
+      return {
+        workplace,
+        config: config && { ...config },
+        effective: workplace ?? config?.language ?? null,
+      };
+    });
+  }
+
+  outputLanguage(): OutputLanguage | undefined {
+    return this.outputLanguageSettings().effective ?? undefined;
+  }
+
+  /** The effective language and where it came from, for execution audit. */
+  outputLanguageChoice(): OutputLanguageChoice | undefined {
+    const { workplace, config } = this.outputLanguageSettings();
+    if (workplace) return { language: workplace, source: "workplace" };
+    return config ?? undefined;
   }
 
   setScopeGrowth(
@@ -9476,11 +9545,16 @@ ${result.tail}`,
     executionId: string,
     invocationId: string,
     instructionLayers: InstructionLayersRecord,
+    outputLanguage?: OutputLanguageChoice,
   ): void {
     const id = identifier(executionId);
     const invocation = identifier(invocationId);
     if (!validInstructionLayersRecord(instructionLayers))
       throw new ContractError();
+    if (outputLanguage !== undefined) {
+      oneOf(outputLanguage.language, OUTPUT_LANGUAGES);
+      oneOf(outputLanguage.source, ["workplace", "user", "approved", "local"]);
+    }
     this.#write((at) => {
       const row = required(this.#execution(id));
       if (
@@ -9499,7 +9573,16 @@ ${result.tail}`,
         "execution.instruction-layers",
         "execution",
         id,
-        { invocationId: invocation, instructionLayers },
+        {
+          invocationId: invocation,
+          instructionLayers,
+          ...(outputLanguage && {
+            outputLanguage: {
+              language: outputLanguage.language,
+              source: outputLanguage.source,
+            },
+          }),
+        },
         { ...parseOrigin(JSON.parse(row.requestedByJson)), executionId: id },
       );
     });
@@ -12018,7 +12101,7 @@ ${result.tail}`,
           'host-check.carried-over',
           'goal.proposed', 'task.proposed', 'proposal.created', 'proposal.blocked', 'proposal.decided',
           'project.defaults-set', 'project.rule-set', 'goal.policy-set', 'task.policy-set',
-          'project.scope-growth-set', 'goal.scope-growth-set',
+          'project.scope-growth-set', 'goal.scope-growth-set', 'project.output-language-set',
           'concierge.supersede-drafted')
           OR (kind = 'publish.authorized' AND json_extract(data, '$.step') = 'close-discard')
       `,

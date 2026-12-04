@@ -97,6 +97,7 @@ Version 1 allows only these keys:
   `subjectLanguage`. The approved declaration shares repository policy
   and grants no host capabilities. A private `local.json` can replace the
   entire object. The user config cannot set it.
+- `language`: optional `output` of `"ja"` (Japanese) or `"en"` (English).
 - `profiles`: sandbox profiles. They must stay within each role's
   allowlist in `src/sandbox-profiles.ts`. A declaration cannot widen that
   allowlist.

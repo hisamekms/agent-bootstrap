@@ -1,4 +1,5 @@
 import { memoryPanel } from "../src/operator-ui/web/memory-panel.ts";
+import { outputLanguageSetting } from "../src/operator-ui/web/output-language-setting.ts";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { createPreviewMethods } from "../spike/operator-ui/preview-fixtures.ts";
@@ -7925,6 +7926,57 @@ test("Task detail offers Concierge drafts only for a failed Task", async (t) => 
   assert.ok(findAction(key, goals));
   assert.equal(findAction(`${key}:consult`, goals), undefined);
   assert.equal(findAction(`${key}:draft`, goals), undefined);
+});
+
+test("output language settings show the effective source and save the Workplace choice", async (t) => {
+  const { click, findAction } = decisionDocument(t);
+  const get = "settings.getOutputLanguage";
+  const set = "settings.setOutputLanguage";
+  const calls: Array<{ method: string; params: unknown }> = [];
+  const config = { language: "en", source: "local" } as const;
+  let workplace: Methods[typeof set]["params"]["language"] = null;
+  let rejectSave = false;
+  const setting = outputLanguageSetting({
+    async request(method: string, params: unknown) {
+      calls.push({ method, params });
+      if (method === get)
+        return { workplace, config, effective: workplace ?? config.language };
+      if (rejectSave) throw new Error("write-failed");
+      workplace = (params as Methods[typeof set]["params"]).language;
+      return { ok: true };
+    },
+  } as Pick<WorkplaceChannel, "request">);
+  const root = setting.element as unknown as TestElement;
+  const file = findAction("output-language-config", root)!;
+  const japanese = findAction("output-language-ja", root)!;
+  const status = root.find((node) => node.getAttribute("role") === "status")!;
+  const wait = () => new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(file.disabled, true);
+  await setting.load();
+  assert.equal(file.getAttribute("aria-pressed"), "true");
+  assert.equal(japanese.getAttribute("aria-pressed"), "false");
+  assert.match(root.textContent, /いま：English（設定ファイル local.json）/);
+  click("output-language-ja", root);
+  assert.equal(file.disabled, true);
+  assert.equal(japanese.disabled, true);
+  await wait();
+  assert.deepEqual(calls, [
+    { method: get, params: {} },
+    { method: set, params: { language: "ja" } },
+    { method: get, params: {} },
+  ]);
+  assert.equal(file.disabled, false);
+  assert.equal(file.getAttribute("aria-pressed"), "false");
+  assert.equal(japanese.getAttribute("aria-pressed"), "true");
+  assert.match(root.textContent, /いま：日本語（Workplace）/);
+  assert.equal(status.textContent, "");
+
+  rejectSave = true;
+  click("output-language-config", root);
+  await wait();
+  assert.equal(status.textContent, "言語を変えられませんでした。");
+  assert.equal(japanese.getAttribute("aria-pressed"), "true");
+  assert.equal(file.disabled, false);
 });
 
 test("Project instructions editor preserves a stale draft until explicit reload", async (t) => {

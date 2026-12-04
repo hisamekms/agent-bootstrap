@@ -1,4 +1,5 @@
 import type { ActorFailure } from "../actor-failure.ts";
+import { outputLanguageInstruction } from "../output-language.ts";
 import { GitIntegrationError } from "../git-integration.ts";
 import {
   AGENTS_INSTRUCTION_PATH,
@@ -1036,6 +1037,8 @@ export class ActorRunner {
     if (mode === "task-decomposition" && tasks.length)
       prompt +=
         " The Tasks listed in request.json are already registered. Do not duplicate them.";
+    const outputLanguage = store.outputLanguageChoice();
+    prompt += outputLanguageInstruction(outputLanguage?.language);
     const maxTasks = goal?.content.scope.maxTasks ?? 0;
     const planningGoal = mode === "goal-design" ? undefined : goal;
     const existingHead =
@@ -1150,6 +1153,7 @@ export class ActorRunner {
         id,
         invocationId,
         instructionLayersRecord(layers),
+        outputLanguage,
       );
       onAttempt();
       const run =

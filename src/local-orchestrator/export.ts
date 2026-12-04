@@ -1,3 +1,4 @@
+import { OUTPUT_LANGUAGES } from "../output-language.ts";
 import {
   INSTRUCTION_LAYER_CODES,
   validInstructionLayersRecord,
@@ -148,6 +149,22 @@ function eventFields(kind: unknown, data: Row) {
       return {
         invocation_id: label(data.invocationId),
         ...instructionFields(data.instructionLayers),
+        ...(data.outputLanguage !== undefined && {
+          output_language: known(
+            (data.outputLanguage as Row | null)?.language,
+            OUTPUT_LANGUAGES,
+          ),
+          output_language_source: known(
+            (data.outputLanguage as Row | null)?.source,
+            ["workplace", "user", "approved", "local"],
+          ),
+        }),
+      };
+    case "project.output-language-set":
+      return {
+        language: known(data.language, OUTPUT_LANGUAGES),
+        before: known(data.before, OUTPUT_LANGUAGES),
+        origin: known(data.origin, ["operator-ui"]),
       };
     case "session.instruction-layers":
       return instructionFields(data.instructionLayers, "Concierge");

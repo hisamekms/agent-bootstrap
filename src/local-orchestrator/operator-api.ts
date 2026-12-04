@@ -1,3 +1,4 @@
+import { OUTPUT_LANGUAGES } from "../output-language.ts";
 import type {
   ConciergeLifecycleStatus,
   RestartError,
@@ -387,6 +388,7 @@ const shutdownBlockedMethods = new Set([
   "policy.setRules",
   "policy.setScopeGrowth",
   "settings.setProjectInstructions",
+  "settings.setOutputLanguage",
   "memory.put",
   "memory.delete",
   "memory.markSeen",
@@ -1225,6 +1227,17 @@ export async function dispatchPolicy(
         return { result: store.deleteMemory(params, { channel: origin }) };
       case "memory.markSeen":
         return { result: store.markMemorySeen(params, origin) };
+      case "settings.getOutputLanguage":
+        fields(params, []);
+        return { result: store.outputLanguageSettings() };
+      case "settings.setOutputLanguage": {
+        const { language } = fields(params, ["language"]);
+        store.setOutputLanguage(
+          language === null ? null : oneOf(language, OUTPUT_LANGUAGES),
+          origin,
+        );
+        break;
+      }
       case "settings.getProjectInstructions": {
         fields(params, []);
         const current = store.getProjectInstructions();
@@ -1385,6 +1398,7 @@ export async function dispatchPolicy(
       method === "policy.get" ||
         method === "decision.history" ||
         method === "settings.getProjectInstructions" ||
+        method === "settings.getOutputLanguage" ||
         method === "memory.get" ||
         method === "memory.search"
         ? "read-failed"

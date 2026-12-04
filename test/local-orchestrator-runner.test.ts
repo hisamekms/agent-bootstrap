@@ -165,6 +165,78 @@ function enableGoalAgentApproval(store: OrchestratorStore) {
   store.setProjectDefaults({ "goal-registration": "agent" }, operator);
 }
 
+for (const mode of [
+  "goal-design",
+  "task-decomposition",
+  "replanning",
+] as const) {
+  test(`Planner ${mode} uses the effective output language for both attempts`, async () => {
+    let unsetPrompt: string | undefined;
+    for (const setting of ["unset", "file", "workplace"] as const) {
+      using state = orchestratorFixture("local-runner-");
+      const { store } = state;
+      const goalId = mode === "goal-design" ? undefined : registerGoal(store);
+      const sessionId = store.startSession("Concierge", "runtime").id;
+      if (setting !== "unset")
+        store.configureOutputLanguage({ language: "en", source: "local" });
+      if (setting === "workplace") store.setOutputLanguage("ja", "operator-ui");
+      const prompts: string[] = [];
+      const work = runner(store, {
+        async runPlanner(plan, id) {
+          if (JSON.parse(file(plan, "request.json")).mode !== mode)
+            return response(id, { tasks: [] });
+          prompts.push(plan.command.argv.at(-1)!);
+          if (prompts.length === 1 && setting === "workplace") {
+            store.setOutputLanguage(null, "operator-ui");
+            return response(id, {});
+          }
+          return response(
+            id,
+            mode === "goal-design" ? { goals: [goal] } : { tasks: [task] },
+          );
+        },
+      });
+      const id = await work.requestPlanner({
+        ...goalRequest,
+        mode,
+        ...(goalId === undefined ? {} : { goalId }),
+        sessionId,
+      });
+      await work.drain();
+      assert.equal(store.getExecution(id)?.status, "succeeded");
+      assert.equal(prompts.length, setting === "workplace" ? 2 : 1);
+      const recorded = store
+        .listEvents({ subjectId: id, limit: 100 })
+        .filter(({ kind }) => kind === "execution.instruction-layers")
+        .reverse()
+        .map(
+          ({ data }) => (data as { outputLanguage?: unknown }).outputLanguage,
+        );
+      if (setting === "unset") {
+        assert.doesNotMatch(
+          prompts[0]!,
+          /Write all text meant for human readers/,
+        );
+        assert.deepEqual(recorded, [undefined]);
+        unsetPrompt = prompts[0];
+        continue;
+      }
+      const language = setting === "file" ? "English (en)" : "Japanese (ja)";
+      const instruction = ` Write all text meant for human readers (titles, descriptions, acceptance criteria, plans and reasons) in ${language}. Keep JSON keys, enum values, identifiers, file paths, commands and code unchanged.`;
+      for (const prompt of prompts)
+        assert.equal(prompt, unsetPrompt + instruction);
+      const choice =
+        setting === "file"
+          ? { language: "en", source: "local" }
+          : { language: "ja", source: "workplace" };
+      assert.deepEqual(
+        recorded,
+        prompts.map(() => choice),
+      );
+    }
+  });
+}
+
 test("approved Goal decompositions survive reopens before and after enqueue", async () => {
   for (const enqueueBeforeRestart of [false, true]) {
     using state = orchestratorFixture("local-runner-");

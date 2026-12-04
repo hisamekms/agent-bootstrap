@@ -14,6 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createConnection } from "node:net";
+import { tmpdir } from "node:os";
 import { Duplex, PassThrough } from "node:stream";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -1716,7 +1717,11 @@ test("get_inbox returns only host summaries and audits the call", async (t) => {
 });
 
 test("Concierge MCP cannot read or write Workplace settings", async (t) => {
-  const { store, connectInMemory } = hostFixture(t);
+  const { store, connectInMemory } = hostFixture(
+    t,
+    undefined,
+    realpathSync(tmpdir()),
+  );
   const client = connectInMemory({});
   const { result } = await client.request("tools/list");
   assert.ok(
@@ -1727,6 +1732,8 @@ test("Concierge MCP cannot read or write Workplace settings", async (t) => {
   for (const method of [
     "settings.getProjectInstructions",
     "settings.setProjectInstructions",
+    "settings.getOutputLanguage",
+    "settings.setOutputLanguage",
     "policy.setScopeGrowth",
     "policy.setDefault",
     "policy.setRules",
@@ -1759,6 +1766,7 @@ test("Concierge MCP cannot read or write Workplace settings", async (t) => {
       },
     );
   assert.equal(store.getProjectInstructions(), null);
+  assert.equal(store.outputLanguage(), undefined);
   assert.deepEqual(store.scopeGrowthSettings(), {
     project: { scopeGrowth: "on", bindsScopeGrowth: false },
   });

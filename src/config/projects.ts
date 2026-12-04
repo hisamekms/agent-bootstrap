@@ -533,6 +533,8 @@ export async function approveProject(
   for (const entry of added) io.write(`+ ${entry}\n`);
   if (JSON.stringify(old?.commits) !== JSON.stringify(next.commits))
     io.write(`commits: ${escapedJson(next.commits ?? null)}\n`);
+  if (JSON.stringify(old?.language) !== JSON.stringify(next.language))
+    io.write(`language: ${escapedJson(next.language ?? null)}\n`);
   if (!added.length && !removed.length)
     io.write("No changes to the approved settings.\n");
   for (const [actor, after] of Object.entries(destinations(next))) {
@@ -594,7 +596,12 @@ function changes(before?: Config, after?: Config) {
           `egress.${actor} (${count} destination${count === 1 ? "" : "s"})`,
         );
   }
-  for (const key of ["verification", "profiles", "commits"] as const) {
+  for (const key of [
+    "verification",
+    "profiles",
+    "commits",
+    "language",
+  ] as const) {
     const lhs = before?.[key];
     const rhs = after?.[key];
     if (key === "profiles") {

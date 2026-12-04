@@ -25,6 +25,7 @@ import {
   validReviewFindings,
   validRetryOffers,
   validProjectInstructions,
+  validOutputLanguageSettings,
   validTaskChanges,
   type Activity,
   type PanelInboxItem,
@@ -1071,6 +1072,29 @@ test("Workplace validates carried-over host-check provenance, paths and pin evid
       }),
       false,
     );
+});
+
+test("Workplace output language protocol checks values, sources and precedence", () => {
+  const get = "settings.getOutputLanguage";
+  const config = { language: "en", source: "local" };
+  const file = { workplace: null, config, effective: "en" };
+  for (const reply of [
+    { workplace: null, config: null, effective: null },
+    file,
+    { ...file, workplace: "ja", effective: "ja" },
+  ])
+    assert.equal(validOutputLanguageSettings(get, reply), true);
+  for (const reply of [
+    null,
+    { workplace: null, effective: null },
+    { workplace: null, config: null },
+    { ...file, workplace: "fr" },
+    { ...file, config: { ...config, language: "FR" } },
+    { ...file, config: { ...config, source: "Workplace" } },
+    { ...file, workplace: "ja" },
+    { ...file, extra: true },
+  ])
+    assert.equal(validOutputLanguageSettings(get, reply), false);
 });
 
 test("Workplace project instruction protocol validates versioned text and stale saves", () => {

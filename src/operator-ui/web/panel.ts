@@ -1,4 +1,5 @@
 import { memoryPanel } from "./memory-panel.ts";
+import { outputLanguageSetting } from "./output-language-setting.ts";
 import { escapeTerminalControls } from "../../local-orchestrator/display-text.ts";
 import { commitSubjectLimit } from "../../commit-convention.ts";
 import {
@@ -9216,6 +9217,7 @@ export function createHostPanel(
   const delegationSettings = group("div", "stack", empty("読み込み中…"));
   const projectInstructions =
     channel && projectInstructionsEditor(channel, formatTimestamp);
+  const outputLanguage = channel && outputLanguageSetting(channel);
   let previousWorkplace = "";
   let previousHistory = "";
   let pendingFocus: string | undefined;
@@ -10380,6 +10382,7 @@ export function createHostPanel(
       element("delegation").replaceChildren(
         delegationSettings,
         ...(projectInstructions ? [projectInstructions.element] : []),
+        ...(outputLanguage ? [outputLanguage.element] : []),
       );
     void refresh(false);
   }
@@ -10893,6 +10896,7 @@ export function createHostPanel(
           channel.request("activity.get", {}),
           channel.request("environment.status", {}),
           section === "connection" ? channel.request("status", {}) : undefined,
+          section === "delegation" ? outputLanguage?.load() : undefined,
         ] as const);
         if (disconnected || socket !== channel.socket) continue;
         if (itemResult.status === "fulfilled" && itemResult.value) {

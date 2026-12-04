@@ -344,6 +344,85 @@ test("exports only validated base tree removal fields", () => {
   }
 });
 
+test("exports output language settings and choices with only known values", () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "lo-analysis-"));
+  const db = join(root, "state.db");
+  const obs = join(root, "export");
+  let store = OrchestratorStore.open(db, null);
+  try {
+    store.setOutputLanguage("ja", "operator-ui");
+    store.close();
+    // Exercise export filtering even when older rows bypassed validation.
+    const { Database } = createRequire(import.meta.url)("bun:sqlite");
+    const raw = new Database(db);
+    const insert = (kind: string, subject: string, data: unknown) =>
+      raw.run(
+        `INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        randomUUID(),
+        new Date().toISOString(),
+        kind,
+        subject,
+        subject === "project" ? "project" : randomUUID(),
+        JSON.stringify(data),
+      );
+    try {
+      insert("execution.instruction-layers", "execution", {
+        invocationId: randomUUID(),
+        outputLanguage: { language: "en", source: "local" },
+      });
+      insert("execution.instruction-layers", "execution", {
+        invocationId: randomUUID(),
+        outputLanguage: { language: "fr", source: "private text" },
+      });
+      insert("execution.instruction-layers", "execution", {
+        invocationId: randomUUID(),
+      });
+      insert("project.output-language-set", "project", {
+        before: "ja",
+        language: "private text",
+        origin: "cli",
+      });
+    } finally {
+      raw.close();
+    }
+    store = OrchestratorStore.open(db, null);
+    // An unknown recorded value never reaches a prompt.
+    assert.equal(store.outputLanguageSettings().workplace, null);
+
+    exportOrchestrator(db, obs);
+    const events = join(obs, "orchestrator", "events");
+    const rows = jsonlFiles(events)
+      .flatMap((file) =>
+        readFileSync(join(events, file), "utf8").trimEnd().split("\n"),
+      )
+      .map((line) => JSON.parse(line));
+    assert.deepEqual(
+      rows
+        .filter(({ kind }) => kind === "project.output-language-set")
+        .map(({ before, language, origin }) => ({ before, language, origin })),
+      [
+        { before: null, language: "ja", origin: "operator-ui" },
+        { before: "ja", language: null, origin: null },
+      ],
+    );
+    assert.deepEqual(
+      rows
+        .filter(({ kind }) => kind === "execution.instruction-layers")
+        .map((row) => [row.output_language, row.output_language_source]),
+      [
+        ["en", "local"],
+        [null, null],
+        [undefined, undefined],
+      ],
+    );
+    assert.doesNotMatch(JSON.stringify(rows), /private text/);
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("exports only recognized Concierge signal reason codes", () => {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "lo-analysis-"));
   const db = join(root, "state.db");
