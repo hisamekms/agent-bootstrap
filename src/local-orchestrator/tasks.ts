@@ -1,3 +1,4 @@
+import { outputLanguageInstruction } from "../output-language.ts";
 import {
   scopeCollisions,
   scopeStop,
@@ -137,6 +138,7 @@ import { rawReviewerAnswer, taskReviewerOutput } from "./reviewer-answer.ts";
 import {
   GoalBaseIneligibleError,
   OrchestratorStoreError,
+  type OutputLanguageChoice,
   type GoalDiscardBinding,
   type GoalDiscardPublisherAttestation,
   type OrchestratorStore,
@@ -159,7 +161,10 @@ type ActorResult = Partial<ReturnType<typeof readClaudeRunMetrics>> & {
   outcome?: string;
   code?: string;
   invocationId?: string;
-  recordInstructionLayers?: (layers: InstructionLayersRecord) => void;
+  recordInstructionLayers?: (
+    layers: InstructionLayersRecord,
+    outputLanguage?: OutputLanguageChoice,
+  ) => void;
   environmentArchiveDigest?: string;
   verificationSelection?: VerificationSelection;
   tokens?: number;
@@ -739,6 +744,9 @@ export function createTaskExecutor(options: {
       verificationProfile: verification?.profile,
       scan,
     });
+    // Read once so the prompts and the audit record use the same language.
+    const languageChoice = store.outputLanguageChoice();
+    const language = languageChoice?.language;
     const workerCommand = worker.command({
       role: "Worker",
       timeoutMs,
@@ -756,7 +764,15 @@ export function createTaskExecutor(options: {
           : worker.harness === "claude" && !worker.sandbox.provider
             ? `If you propose a commit message, answer with one JSON object {"commitMessage":"..."} with a subject at most 72 characters and an optional body. Keep ${workerCommitMessageBudget}.\n`
             : `If /review/review-notes.txt is present, consider the feedback for this revision. You may create /tmp/agent-bootstrap and write a short commit message (subject at most 72 characters, optional body) to ${WORKER_MESSAGE_PATH}. Keep ${workerCommitMessageBudget}. The host treats it as untrusted data.\n`) +
-        taskFieldsNote,
+        taskFieldsNote +
+        (language
+          ? "\n" +
+            outputLanguageInstruction(
+              language,
+              "notes and scope request reasons for the operator",
+            ).trimStart() +
+            " Commit messages follow only the commit rules above."
+          : ""),
     });
     const reviewerCommand = reviewer.command({
       role: "Reviewer",
@@ -770,7 +786,11 @@ export function createTaskExecutor(options: {
           : "") +
         taskFieldsNote +
         `\nKeep revision notes within ${NOTE_LIMIT_BYTES} UTF-8 bytes.` +
-        '\nReply with only one JSON object, no code fences, no other text: {"review":"pass"} or {"review":"revise","notes":"..."} with notes at most 1500 characters.',
+        `\nReply with only one JSON object, no code fences, no other text: {"review":"pass"} or {"review":"revise","notes":"..."} with notes at most ${language === "ja" ? "about 600" : "1500"} characters.` +
+        (language
+          ? outputLanguageInstruction(language, "revision notes") +
+            ` The ${NOTE_LIMIT_BYTES}-byte limit counts UTF-8 bytes, so non-ASCII text fits fewer characters.`
+          : ""),
     });
 
     // Prompts now carry only host-authored instructions and the configured
@@ -848,7 +868,7 @@ export function createTaskExecutor(options: {
           const result = role === "Worker" ? workerResult : reviewerResult;
           if (!result.recordInstructionLayers)
             throw new Error("Missing instruction layer audit hook");
-          result.recordInstructionLayers(layers);
+          result.recordInstructionLayers(layers, languageChoice);
         },
         instructionLayerHarnesses: {
           Worker: worker.harness,
@@ -1540,11 +1560,12 @@ export async function runTask(
     const executionId = begin(actor, mode, agent);
     const observed: ActorResult = {
       ...(mode !== "verification" && {
-        recordInstructionLayers: (layers) =>
+        recordInstructionLayers: (layers, outputLanguage) =>
           store.recordExecutionInstructionLayers(
             executionId,
             executionId,
             layers,
+            outputLanguage,
           ),
       }),
     };

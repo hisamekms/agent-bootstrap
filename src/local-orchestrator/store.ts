@@ -456,6 +456,16 @@ export type OutputLanguageChoice = {
   source: OutputLanguageConfig["source"] | "workplace";
 };
 
+function outputLanguageRecord({
+  language,
+  source,
+}: OutputLanguageChoice): OutputLanguageChoice {
+  return {
+    language: oneOf(language, OUTPUT_LANGUAGES),
+    source: oneOf(source, ["workplace", "user", "approved", "local"]),
+  };
+}
+
 export interface ProjectInstructions {
   readonly version: number;
   readonly text: string;
@@ -9551,10 +9561,7 @@ ${result.tail}`,
     const invocation = identifier(invocationId);
     if (!validInstructionLayersRecord(instructionLayers))
       throw new ContractError();
-    if (outputLanguage !== undefined) {
-      oneOf(outputLanguage.language, OUTPUT_LANGUAGES);
-      oneOf(outputLanguage.source, ["workplace", "user", "approved", "local"]);
-    }
+    const language = outputLanguage && outputLanguageRecord(outputLanguage);
     this.#write((at) => {
       const row = required(this.#execution(id));
       if (
@@ -9576,12 +9583,7 @@ ${result.tail}`,
         {
           invocationId: invocation,
           instructionLayers,
-          ...(outputLanguage && {
-            outputLanguage: {
-              language: outputLanguage.language,
-              source: outputLanguage.source,
-            },
-          }),
+          ...(language && { outputLanguage: language }),
         },
         { ...parseOrigin(JSON.parse(row.requestedByJson)), executionId: id },
       );
@@ -9887,6 +9889,7 @@ ${result.tail}`,
   recordSessionInstructionLayers(
     sessionId: string,
     layers: InstructionLayersRecord,
+    outputLanguage?: OutputLanguageChoice,
   ): void {
     const id = identifier(sessionId);
     const record = instructionLayersRecord(layers);
@@ -9895,6 +9898,7 @@ ${result.tail}`,
       !validInstructionLayersRecord(record, "Concierge")
     )
       throw new ContractError();
+    const language = outputLanguage && outputLanguageRecord(outputLanguage);
     this.#write((at) => {
       if (!this.isActiveConciergeSession(id))
         throw new OrchestratorStoreError("session-inactive");
@@ -9903,7 +9907,10 @@ ${result.tail}`,
         "session.instruction-layers",
         "session",
         id,
-        { instructionLayers: record },
+        {
+          instructionLayers: record,
+          ...(language && { outputLanguage: language }),
+        },
         { sessionId: id },
       );
     });

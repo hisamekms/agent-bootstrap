@@ -137,6 +137,20 @@ function instructionFields(value: unknown, role?: "Concierge") {
   };
 }
 
+function outputLanguageFields(value: unknown) {
+  if (value === undefined) return {};
+  const choice = value && typeof value === "object" ? (value as Row) : {};
+  return {
+    output_language: known(choice.language, OUTPUT_LANGUAGES),
+    output_language_source: known(choice.source, [
+      "workplace",
+      "user",
+      "approved",
+      "local",
+    ]),
+  };
+}
+
 function nonnegativeInteger(value: unknown) {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
     ? value
@@ -149,16 +163,7 @@ function eventFields(kind: unknown, data: Row) {
       return {
         invocation_id: label(data.invocationId),
         ...instructionFields(data.instructionLayers),
-        ...(data.outputLanguage !== undefined && {
-          output_language: known(
-            (data.outputLanguage as Row | null)?.language,
-            OUTPUT_LANGUAGES,
-          ),
-          output_language_source: known(
-            (data.outputLanguage as Row | null)?.source,
-            ["workplace", "user", "approved", "local"],
-          ),
-        }),
+        ...outputLanguageFields(data.outputLanguage),
       };
     case "project.output-language-set":
       return {
@@ -167,7 +172,10 @@ function eventFields(kind: unknown, data: Row) {
         origin: known(data.origin, ["operator-ui"]),
       };
     case "session.instruction-layers":
-      return instructionFields(data.instructionLayers, "Concierge");
+      return {
+        ...instructionFields(data.instructionLayers, "Concierge"),
+        ...outputLanguageFields(data.outputLanguage),
+      };
     case "project.instructions-set":
       return {
         version: nonnegativeInteger(data.version),

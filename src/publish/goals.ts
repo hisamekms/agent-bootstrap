@@ -139,30 +139,72 @@ function prTitle(title: string) {
 const maxBodyBytes = 24 * 1024;
 const maxBodyTasks = 180;
 
+const goalPrCopy = {
+  ja: {
+    goal: "目標",
+    acceptance: "受け入れ条件",
+    scopeUnavailable:
+      "PR 作成時に Goal の範囲外の変更一覧を取得できませんでした。",
+    outsideScope: "Goal の範囲外の変更（グレー）",
+    omittedPaths: (count: number) => `ほか ${count} 件を省略しました。`,
+    scopeSnapshot: "この一覧は PR 作成時点の差分です。",
+    tasks: "Task 一覧",
+    omittedTasks: (count: number) => `ほか ${count} 件の Task を省略しました。`,
+    verification: "検証とレビュー",
+    resultOrder: "結果は検証、レビューの順です。",
+    revisions: (count: number) => `（やり直し ${count} 回）`,
+    audit: "監査情報",
+    exportedCommit: "書き出したコミット",
+    shortened: "一部の文章を短くしました。",
+  },
+  en: {
+    goal: "Goal",
+    acceptance: "Acceptance criteria",
+    scopeUnavailable:
+      "The list of changes outside the Goal could not be read when creating the PR.",
+    outsideScope: "Changes outside the Goal (gray)",
+    omittedPaths: (count: number) => `${count} more omitted.`,
+    scopeSnapshot: "This list reflects the diff when the PR was created.",
+    tasks: "Tasks",
+    omittedTasks: (count: number) => `${count} more Tasks omitted.`,
+    verification: "Verification and review",
+    resultOrder: "Results are listed as verification, then review.",
+    revisions: (count: number) =>
+      ` (${count} ${count === 1 ? "revision" : "revisions"})`,
+    audit: "Audit",
+    exportedCommit: "Exported commit",
+    shortened: "Some text was shortened.",
+  },
+};
+
 function resultIcon(passed: boolean | null) {
   return passed === null ? "–" : passed ? "✓" : "✕";
 }
 
 export function buildGoalPullRequest(
-  store: Pick<OrchestratorStore, "listTasks" | "goalPublishEvidence">,
+  store: Pick<
+    OrchestratorStore,
+    "listTasks" | "goalPublishEvidence" | "outputLanguage"
+  >,
   goal: Goal,
   head: string,
   publishTitle?: string,
   changedPaths: readonly string[] | null = [],
 ) {
+  const copy = goalPrCopy[store.outputLanguage() ?? "ja"];
   const { title, description, acceptance } = goal.content;
   const tasks = store.listTasks(goal.id);
   const evidence = store.goalPublishEvidence(goal.id);
   const shown = tasks.slice(0, maxBodyTasks);
   const bytes = Buffer.byteLength;
   // Indent model text so Markdown, mentions and images are displayed as text.
-  const intro = `## 目標
+  const intro = `## ${copy.goal}
 
     ${oneLine(title)}
 
 Goal ${goal.ref} · ${goal.id}
 
-### 受け入れ条件
+### ${copy.acceptance}
 
 `;
   const outsideGoal = (changedPaths ?? []).filter(
@@ -170,27 +212,26 @@ Goal ${goal.ref} · ${goal.id}
   );
   let scopeSection = "";
   if (changedPaths === null) {
-    scopeSection =
-      "\n\nPR 作成時に Goal の範囲外の変更一覧を取得できませんでした。\n";
+    scopeSection = `\n\n${copy.scopeUnavailable}\n`;
   } else if (outsideGoal.length) {
-    scopeSection = "\n\n## Goal の範囲外の変更（グレー）\n\n";
+    scopeSection = `\n\n## ${copy.outsideScope}\n\n`;
     for (const [index, path] of outsideGoal.entries()) {
       const line = `    ${escapeTerminalControls(path)}\n`;
       if (bytes(scopeSection) + bytes(line) > 8 * 1024) {
-        scopeSection += `\nほか ${outsideGoal.length - index} 件を省略しました。\n`;
+        scopeSection += `\n${copy.omittedPaths(outsideGoal.length - index)}\n`;
         break;
       }
       scopeSection += line;
     }
-    scopeSection += "\nこの一覧は PR 作成時点の差分です。\n";
+    scopeSection += `\n${copy.scopeSnapshot}\n`;
   }
-  const taskHeading = "\n\n## Task 一覧\n\n";
+  const taskHeading = `\n\n## ${copy.tasks}\n\n`;
   const omitted = tasks.length - shown.length;
-  const summary = `${omitted ? `\n\nほか ${omitted} 件の Task を省略しました。` : ""}
+  const summary = `${omitted ? `\n\n${copy.omittedTasks(omitted)}` : ""}
 
-## 検証とレビュー
+## ${copy.verification}
 
-結果は検証、レビューの順です。
+${copy.resultOrder}
 
 ${shown
   .map(({ id, ref }) => {
@@ -198,15 +239,15 @@ ${shown
     const revisions = result?.revisions ?? 0;
     const verification = resultIcon(result?.verification ?? null);
     const review = resultIcon(result?.review ?? null);
-    return `    ${ref} ${verification} / ${review}${revisions ? `（やり直し ${revisions} 回）` : ""}`;
+    return `    ${ref} ${verification} / ${review}${revisions ? copy.revisions(revisions) : ""}`;
   })
   .join("\n")}
 
-## 監査情報
+## ${copy.audit}
 
-書き出したコミット ${head}
+${copy.exportedCommit} ${head}
 `;
-  const note = "\n一部の文章を短くしました。\n";
+  const note = `\n${copy.shortened}\n`;
   const prefixes = shown.map(({ ref, status }) => {
     const result =
       status === "succeeded" ? true : status === "failed" ? false : null;

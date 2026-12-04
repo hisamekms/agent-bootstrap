@@ -2464,10 +2464,34 @@ for (const scenario of [
   );
 }
 
-test(
+function testActorOutputLanguage(
+  name: string,
+  options: { timeout?: number },
+  run: (language: "ja" | undefined) => Promise<void>,
+) {
+  for (const language of [undefined, "ja"] as const)
+    test(`${name} (output language: ${language ?? "unset"})`, options, () =>
+      run(language),
+    );
+}
+
+// Unset prompts carry no language sentence. A set language only appends one.
+function assertPromptSuffix(prompt: string, suffix: string) {
+  assert.ok(prompt.endsWith(suffix), prompt);
+  assert.doesNotMatch(
+    prompt.slice(0, prompt.length - suffix.length),
+    /Keep JSON keys, enum values, identifiers/,
+  );
+}
+
+function japaneseInstruction(subjects: string) {
+  return ` Write ${subjects} in Japanese (ja). Keep JSON keys, enum values, identifiers, file paths, commands and code unchanged.`;
+}
+
+testActorOutputLanguage(
   "real Git composes tree mode, path rejection, verification, review and operator CLI",
   gitTestOptions,
-  async () => {
+  async (language) => {
     using state = orchestratorFixture("lo-tasks-");
     const { root, filename, store } = state;
     const repoRoot = join(root, "source");
@@ -2569,6 +2593,18 @@ test(
       }),
       host: {
         async runWorker(plan, id, _context, options) {
+          assertPromptSuffix(
+            plan.command.argv[4]!,
+            language
+              ? "\n" +
+                  japaneseInstruction(
+                    "notes and scope request reasons for the operator",
+                  ).trimStart() +
+                  " Commit messages follow only the commit rules above."
+              : "",
+          );
+          // A change after the prompts are built must not alter this run's audit.
+          if (language) store.setOutputLanguage("en", "operator-ui");
           assert.equal(Object.hasOwn(plan.sandbox, "environment"), false);
           assert.equal(plan.command.timeoutMs, 125_000);
           assert.match(
@@ -2665,6 +2701,11 @@ test(
           };
         },
         async runReviewer(plan, id) {
+          const suffix = language
+            ? japaneseInstruction("revision notes") +
+              " The 2048-byte limit counts UTF-8 bytes, so non-ASCII text fits fewer characters."
+            : "";
+          assertPromptSuffix(plan.command.argv[4]!, suffix);
           calls.push("review");
           invocationIds.push(id!);
           assert.equal(plan.command.timeoutMs, 125_000);
@@ -2690,7 +2731,8 @@ test(
           );
           assert.equal(
             contract,
-            'Reply with only one JSON object, no code fences, no other text: {"review":"pass"} or {"review":"revise","notes":"..."} with notes at most 1500 characters.',
+            `Reply with only one JSON object, no code fences, no other text: {"review":"pass"} or {"review":"revise","notes":"..."} with notes at most ${language ? "about 600" : "1500"} characters.` +
+              suffix,
           );
           assert.ok(plan.command.argv[4]!.endsWith(contract!));
           assert.ok(
@@ -2717,7 +2759,18 @@ test(
         },
       },
     });
+    if (language) store.setOutputLanguage(language, "operator-ui");
     await runner(store, executor).drain();
+    const recordedLanguages = store
+      .listEvents({ limit: 1000 })
+      .filter(({ kind }) => kind === "execution.instruction-layers")
+      .map(({ data }) => (data as { outputLanguage?: unknown }).outputLanguage);
+    assert.ok(recordedLanguages.length >= 2);
+    for (const recorded of recordedLanguages)
+      assert.deepEqual(
+        recorded,
+        language ? { language, source: "workplace" } : undefined,
+      );
     assert.deepEqual(
       calls,
       ["worker", "worker", "verification", "worker", "verification", "review"],
@@ -4147,7 +4200,13 @@ for (const [status, result, expectedCode] of [
   });
 }
 
-test("integration approval gets the exact attempt instruction and digest only when it has a note", async () => {
+testActorOutputLanguage(
+  "integration approval gets the exact attempt instruction and digest only when it has a note",
+  {},
+  checkIntegrationApprovalRetryNote,
+);
+
+async function checkIntegrationApprovalRetryNote(language: "ja" | undefined) {
   using state = orchestratorFixture("lo-approval-note-");
   const { store } = state;
   const f = retryApprovalFixture(state);
@@ -4158,6 +4217,10 @@ test("integration approval gets the exact attempt instruction and digest only wh
   let decision: "approve" | "reject";
   const work = runner(store, f.executor, {
     async runReviewer(plan, id) {
+      assertPromptSuffix(
+        plan.command.argv[4]!,
+        language ? japaneseInstruction("reasons") : "",
+      );
       deliveries.set(id, {
         bytes: plan.sandbox.readOnlyFiles?.find(
           ({ path }) => path === retryApprovalPath,
@@ -4238,6 +4301,12 @@ test("integration approval gets the exact attempt instruction and digest only wh
 
   const first = await f.proposal();
   assert.equal(store.integrationProposalRetryNote(first.id)?.attempt, 0);
+  const layerEvents = () =>
+    store
+      .listEvents({ limit: 1000 })
+      .filter(({ kind }) => kind === "execution.instruction-layers");
+  const earlierLayerEvents = layerEvents().length;
+  if (language) store.setOutputLanguage(language, "operator-ui");
   await review(first, "reject");
   await store.retryTask(f.taskId, 0, "operator-ui", retryApprovalNote);
   const withNote = await f.proposal();
@@ -4255,7 +4324,14 @@ test("integration approval gets the exact attempt instruction and digest only wh
     3,
   );
   await review(operatorRetry, "approve");
-});
+  const recorded = layerEvents();
+  assert.ok(recorded.length > earlierLayerEvents);
+  for (const { data } of recorded.slice(0, -earlierLayerEvents || undefined))
+    assert.deepEqual(
+      (data as { outputLanguage?: unknown }).outputLanguage,
+      language ? { language, source: "workplace" } : undefined,
+    );
+}
 
 for (const withNote of [false, true]) {
   test(`the store refuses mismatched integration approval digests ${withNote ? "with" : "without"} a retry note`, async () => {
@@ -15085,25 +15161,65 @@ test("PR text keeps each bounded task row, abbreviates model text and screens ev
     },
   }));
   const head = "a".repeat(40);
-  const { body, screened } = buildGoalPullRequest(
-    {
-      listTasks: () => tasks,
-      goalPublishEvidence: () =>
-        new Map([["0", { verification: false, review: true, revisions: 2 }]]),
-    },
-    {
-      ...originalGoal,
-      content: {
-        ...originalGoal.content,
-        title,
-        description,
-        acceptance: [acceptance],
+  const build = () =>
+    buildGoalPullRequest(
+      {
+        listTasks: () => tasks,
+        goalPublishEvidence: () =>
+          new Map([["0", { verification: false, review: true, revisions: 2 }]]),
+        outputLanguage: () => store.outputLanguage(),
       },
-    },
-    head,
-  );
-
+      {
+        ...originalGoal,
+        content: {
+          ...originalGoal.content,
+          title,
+          description,
+          acceptance: [acceptance],
+        },
+      },
+      head,
+      undefined,
+      [
+        "outside.md",
+        ...Array.from(
+          { length: 20 },
+          (_, i) => `extra/${i}-${"x".repeat(500)}`,
+        ),
+      ],
+    );
+  const japanese = build();
+  const { body, screened } = japanese;
   assert.ok(Buffer.byteLength(body) <= 24 * 1024);
+  store.setOutputLanguage("ja", "operator-ui");
+  assert.deepEqual(build(), japanese);
+
+  store.setOutputLanguage("en", "operator-ui");
+  const english = build();
+  assert.equal(english.title, japanese.title);
+  assert.deepEqual(english.screened, screened);
+  assert.ok(Buffer.byteLength(english.body) <= 24 * 1024);
+  for (const line of [
+    "## Goal",
+    "### Acceptance criteria",
+    "## Changes outside the Goal (gray)",
+    "    outside.md",
+    "This list reflects the diff when the PR was created.",
+    "## Tasks",
+    "3 more Tasks omitted.",
+    "## Verification and review",
+    "Results are listed as verification, then review.",
+    "    G1-1 ✕ / ✓ (2 revisions)",
+    "## Audit",
+    `Exported commit ${head}`,
+    "Some text was shortened.",
+  ])
+    assert.ok(english.body.split("\n").includes(line), line);
+  assert.match(english.body, /^\d+ more omitted\.$/m);
+  const englishTasks = english.body
+    .split("## Tasks")[1]!
+    .split("## Verification and review")[0]!;
+  assert.equal(englishTasks.match(/^    G1-\d+ [✓✕–]/gm)?.length, 180);
   assert.ok(body.includes("## 目標"));
   assert.ok(body.includes(title));
   assert.ok(body.includes(`Goal G1 · ${id}`));
@@ -16029,6 +16145,19 @@ test("PR text explains an unavailable Goal diff", () => {
     /PR 作成時に Goal の範囲外の変更一覧を取得できませんでした/,
   );
   assert.doesNotMatch(text.body, /Goal の範囲外の変更（グレー）/);
+  store.setOutputLanguage("en", "operator-ui");
+  const english = buildGoalPullRequest(
+    store,
+    store.getGoal(id)!,
+    "a".repeat(40),
+    undefined,
+    null,
+  );
+  assert.match(
+    english.body,
+    /The list of changes outside the Goal could not be read when creating the PR\./,
+  );
+  assert.doesNotMatch(english.body, /## Changes outside the Goal/);
 });
 
 test(
