@@ -297,6 +297,49 @@ test("a timeout escalates against the process group even if the child ignores TE
   assert.match(status, /^(?:Z.*)?$/);
 });
 
+// macOS reports EPERM, not ESRCH, while every member of the group is an
+// unreaped zombie.
+function refuseGroupKills(t: TestContext, times: number) {
+  const kill = process.kill.bind(process);
+  let refused = 0;
+  t.mock.method(process, "kill", (pid: number, signal?: NodeJS.Signals) => {
+    if (pid < 0 && refused < times) {
+      refused++;
+      throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+    }
+    return kill(pid, signal);
+  });
+  return () => refused;
+}
+
+test("the runner retries EPERM from a group of unreaped zombies", async (t) => {
+  const { root, input } = await fixture(t);
+  const refused = refuseGroupKills(t, 3);
+  const result = await new LocalHostCheckRunner({
+    tempRoot: root,
+    excludedRoots: [],
+  }).run({ ...input, check: { ...input.check, timeoutMs: 30_000 } });
+  assert.equal(refused(), 3);
+  assert.equal(result.failure, undefined);
+  assert.equal(result.exitStatus, 0);
+  assert.equal(result.timedOut, false);
+});
+
+test("a group that stays unkillable still fails the run", async (t) => {
+  const { root, input } = await fixture(t);
+  const refused = refuseGroupKills(t, Infinity);
+  // Each reading moves the clock a second to reach the retry limit quickly.
+  let now = 0;
+  t.mock.method(performance, "now", () => (now += 1000));
+  const result = await new LocalHostCheckRunner({
+    tempRoot: root,
+    excludedRoots: [],
+  }).run({ ...input, check: { ...input.check, timeoutMs: 30_000 } });
+  assert.ok(refused() > 1);
+  assert.equal(result.failure, "spawn");
+  assert.equal(result.exitStatus, null);
+});
+
 test("a missing Keychain item and an executable swap both fail before spawn", async (t) => {
   const { root, input } = await fixture(t);
   const executable = join(root, "check");

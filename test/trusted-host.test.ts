@@ -5560,7 +5560,11 @@ test("Codex failure stdout is screened before disclosure and kept off the Worker
             tail: "CLI startup\nERROR: unexpected status 529",
           },
     );
-    assert.doesNotMatch(JSON.stringify(audit.read(run.id)), /529|Bearer/);
+    // Match the stdout text itself: recordedAt can end in .529Z.
+    assert.doesNotMatch(
+      JSON.stringify(audit.read(run.id)),
+      /CLI startup|unexpected status|Bearer/,
+    );
   }
   assert.deepEqual(stderrHook, [legacyStderr, legacyStderr]);
 });

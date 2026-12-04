@@ -1072,7 +1072,25 @@ test("Concierge quarantines an operator regex timeout as an incomplete screen", 
     scanner,
   });
   writeFileSync(join(lease.directory, "notes"), "a".repeat(48) + "!");
-  await assert.rejects(lease.finish("unarmed"), /screen-incomplete/);
+  // JSC stops this backtracking after a fixed step budget and reports no
+  // match. A fast host can reach that before the real 400 ms scan timer, so
+  // drive the timer while the worker is still running.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    let settled = false;
+    const finished = assert
+      .rejects(lease.finish("unarmed"), /screen-incomplete/)
+      .finally(() => {
+        settled = true;
+      });
+    while (!settled) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      t.mock.timers.tick(400);
+    }
+    await finished;
+  } finally {
+    t.mock.timers.reset();
+  }
   assert.equal(volume.status().quarantine, "screen-incomplete");
   assert.equal(existsSync(join(root, "evidence")), false);
 });

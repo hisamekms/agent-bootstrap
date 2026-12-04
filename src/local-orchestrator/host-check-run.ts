@@ -258,6 +258,8 @@ export async function hashHostCheckFile(path: string) {
 }
 
 const marker = "[REDACTED]";
+const zombieReapGraceMs = 5000;
+const zombieRetryMs = 10;
 
 async function runProcess(
   check: HostCheckDeclaration,
@@ -319,12 +321,24 @@ async function runProcess(
   let received = 0;
   let timedOut = false;
   let escalation: Promise<void> | undefined;
-  const killGroup = (signal: NodeJS.Signals) => {
+  let exitKill: Promise<void> | undefined;
+  // macOS reports EPERM for a group whose remaining members are all zombies:
+  // a timed-out leader that the runtime has not reaped yet, or orphaned
+  // descendants that launchd has not reaped yet. Retry for a bounded time.
+  // A member that stays unkillable still fails the run.
+  const killGroup = async (signal: NodeJS.Signals) => {
     if (!child.pid) return;
-    try {
-      process.kill(-child.pid, signal);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    const deadline = performance.now() + zombieReapGraceMs;
+    for (;;) {
+      try {
+        process.kill(-child.pid, signal);
+        return;
+      } catch (error) {
+        const { code } = error as NodeJS.ErrnoException;
+        if (code === "ESRCH") return;
+        if (code !== "EPERM" || performance.now() >= deadline) throw error;
+      }
+      await delay(zombieRetryMs);
     }
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -365,11 +379,8 @@ async function runProcess(
       });
       child.once("exit", () => {
         // Descendants can hold the output pipes open after the leader exits.
-        try {
-          killGroup("SIGKILL");
-        } catch (error) {
-          reject(error);
-        }
+        exitKill = killGroup("SIGKILL");
+        void exitKill.catch(reject);
       });
       child.once("close", (code, signal) => done([code, signal]));
       if (!child.pid) {
@@ -380,9 +391,9 @@ async function runProcess(
       timer = setTimeout(() => {
         timedOut = true;
         escalation = (async () => {
-          killGroup("SIGTERM");
+          await killGroup("SIGTERM");
           await delay(150);
-          killGroup("SIGKILL");
+          await killGroup("SIGKILL");
           child.stdout.destroy();
           child.stderr.destroy();
         })();
@@ -393,9 +404,10 @@ async function runProcess(
     clearTimeout(timer);
     try {
       await escalation;
+      await exitKill;
     } finally {
       try {
-        killGroup("SIGKILL");
+        await killGroup("SIGKILL");
       } finally {
         child.stdout?.destroy();
         child.stderr?.destroy();
