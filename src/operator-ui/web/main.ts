@@ -19,6 +19,7 @@ import {
   statusRepository,
 } from "./protocol.ts";
 import { installTerminalTouch } from "./terminal-touch.ts";
+import { browserViewHistory } from "./view-history.ts";
 
 const token = location.hash.slice(1);
 const url = new URL(location.href);
@@ -307,7 +308,12 @@ const panel = createHostPanel(
     term.focus();
   },
   notifications.open,
+  browserViewHistory(history),
 );
+// Entries hold only the screen; the token stays out of the URL and the state.
+// Each screen sets its own scroll position.
+history.scrollRestoration = "manual";
+window.addEventListener("popstate", ({ state }) => panel.restore(state));
 
 function connectionState(
   state: "connecting" | "connected" | "disconnected",
