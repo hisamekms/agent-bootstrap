@@ -20,6 +20,7 @@ import { OrchestratorStoreError } from "../src/local-orchestrator/store.ts";
 import { tryStartVmJob } from "../src/local-orchestrator/vm-job.ts";
 import {
   HostAuditError,
+  RESEARCH_STANDBY_IDLE_MS,
   ResearcherAuthUnavailableError,
 } from "../src/trusted-host.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
@@ -127,30 +128,49 @@ function fixture(options?: Partial<Omit<ResearchServiceOptions, "store">>) {
   };
 }
 
-function poolFixture(concurrency: number, queue: number) {
+type PrepareResearcher = NonNullable<
+  ResearchServiceOptions["host"]["prepareResearcher"]
+>;
+
+function poolFixture(
+  concurrency: number,
+  queue: number,
+  standby?: {
+    size: number;
+    wanted: () => boolean;
+    prepare: PrepareResearcher;
+  },
+) {
   const state = orchestratorFixture("lo-research-pool-");
   const { store } = state;
   const launches: string[] = [];
+  const dispatched: (string | undefined)[] = [];
   const running = new Map<string, () => void>();
   const service = new ResearchService({
     store,
-    pool: { concurrency, queue },
+    pool: { concurrency, queue, standby: standby?.size ?? 0 },
+    ...(standby && { standbyWanted: standby.wanted }),
     host: {
-      async runResearcher(input, id) {
+      ...(standby && { prepareResearcher: standby.prepare }),
+      async runResearcher(input, id, prepared, onColdPrepared) {
         assert.ok(id);
         const [call] = store.researchCallsForExecution(input.callerExecutionId);
         assert.equal(call?.status, "running");
+        assert.equal(input.researchCallId, call?.id);
         const audit = store.listEvents({ subjectId: call!.id, limit: 10 });
         assert.partialDeepStrictEqual(
           audit.find(({ kind }) => kind === "research.started")?.data,
           { researcherExecutionId: id },
         );
         launches.push(input.question);
+        dispatched.push(prepared?.sandboxId);
+        if (!prepared) onColdPrepared?.();
         const finish = Promise.withResolvers<void>();
         running.set(input.question, () => finish.resolve());
         assert.ok(running.size <= concurrency);
         await finish.promise;
         running.delete(input.question);
+        await prepared?.destroy();
         return {
           id,
           outcome: "ok",
@@ -161,7 +181,9 @@ function poolFixture(concurrency: number, queue: number) {
   });
   return {
     ...state,
+    service,
     launches,
+    dispatched,
     finish(value: string) {
       const done = running.get(value);
       assert.ok(done, `Expected ${value} to be running`);
@@ -199,6 +221,305 @@ function poolFixture(concurrency: number, queue: number) {
     },
   };
 }
+
+function standbyFixture(
+  size: number,
+  beforePrepare: (signal?: AbortSignal) => Promise<void> = async () => {},
+) {
+  let wanted = true;
+  let attempts = 0;
+  const prepared: string[] = [];
+  const destroyed: [string, string | undefined][] = [];
+  const state = poolFixture(size, 0, {
+    size,
+    wanted: () => wanted,
+    async prepare(signal) {
+      const sandboxId = `standby-${++attempts}`;
+      const vmDeadline =
+        performance.now() + RESEARCH_LIFETIME_MS + RESEARCH_STANDBY_IDLE_MS;
+      await beforePrepare(signal);
+      prepared.push(sandboxId);
+      return {
+        sandboxId,
+        vmDeadline,
+        async destroy(reason) {
+          destroyed.push([sandboxId, reason]);
+        },
+      };
+    },
+  });
+  return {
+    ...state,
+    prepared,
+    destroyed,
+    get attempts() {
+      return attempts;
+    },
+    setWanted(next: boolean) {
+      wanted = next;
+    },
+    async [Symbol.asyncDispose]() {
+      try {
+        await state.service.shutdown();
+      } finally {
+        state[Symbol.dispose]();
+      }
+    },
+  };
+}
+
+test("ready standbys leave all research slots available, dispatch FIFO, and replenish after calls finish", async () => {
+  await using state = standbyFixture(2);
+  const env = configEnv(state.root);
+  const release = tryStartVmJob(env);
+  assert.ok(release);
+  try {
+    await state.service.refreshStandby();
+    assert.deepEqual(state.prepared, ["standby-1", "standby-2"]);
+    const first = state.call("First");
+    const second = state.call("Second");
+    await setImmediate();
+    assert.deepEqual(state.dispatched, ["standby-1", "standby-2"]);
+    await state.service.refreshStandby();
+    assert.deepEqual(state.prepared, ["standby-1", "standby-2"]);
+    state.finish("First");
+    assert.equal((await first.result).status, "succeeded");
+    await state.service.refreshStandby();
+    assert.deepEqual(state.prepared, ["standby-1", "standby-2"]);
+    state.finish("Second");
+    assert.equal((await second.result).status, "succeeded");
+    await state.service.refreshStandby();
+    assert.deepEqual(state.prepared, [
+      "standby-1",
+      "standby-2",
+      "standby-3",
+      "standby-4",
+    ]);
+    assert.equal(tryStartVmJob(env), undefined);
+    await state.service.shutdown();
+    assert.deepEqual(state.destroyed, [
+      ["standby-1", undefined],
+      ["standby-2", undefined],
+      ["standby-3", "shutdown"],
+      ["standby-4", "shutdown"],
+    ]);
+  } finally {
+    release();
+  }
+});
+
+test("expired standbys are replaced while any Goal work is pending and disposed once it ends", async (t) => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  await using state = standbyFixture(1, async () => {
+    now += 20_000;
+  });
+  state.setWanted(false);
+  await state.service.refreshStandby();
+  assert.deepEqual(state.prepared, []);
+  state.setWanted(true);
+  await state.service.refreshStandby();
+  assert.deepEqual(state.prepared, ["standby-1"]);
+  now = RESEARCH_STANDBY_IDLE_MS - 1;
+  await state.service.refreshStandby();
+  assert.deepEqual(state.prepared, ["standby-1"]);
+  now++;
+  await state.service.refreshStandby();
+  assert.deepEqual(state.prepared, ["standby-1", "standby-2"]);
+  assert.deepEqual(state.destroyed, [["standby-1", "expired"]]);
+  state.setWanted(false);
+  await state.service.refreshStandby();
+  assert.deepEqual(state.prepared, ["standby-1", "standby-2"]);
+  assert.deepEqual(state.destroyed, [
+    ["standby-1", "expired"],
+    ["standby-2", "idle"],
+  ]);
+});
+
+test("a failed standby preparation leaves the next research call on the cold path", async () => {
+  await using state = standbyFixture(1, async () => {
+    throw new Error("standby prepare failed");
+  });
+  await state.service.refreshStandby();
+  assert.deepEqual(state.prepared, []);
+  const research = state.call("Cold start");
+  await setImmediate();
+  assert.deepEqual(state.dispatched, [undefined]);
+  state.finish("Cold start");
+  assert.equal((await research.result).status, "succeeded");
+});
+
+test("standby retries double from 30 seconds to 15 minutes and reset after a pause", async (t) => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  await using state = standbyFixture(1, async () => {
+    throw new Error("standby prepare failed");
+  });
+  await state.service.refreshStandby();
+  assert.equal(state.attempts, 1);
+  for (const [index, delay] of [30, 60, 120, 240, 480, 900, 900].entries()) {
+    now += delay * 1_000 - 1;
+    await state.service.refreshStandby();
+    assert.equal(state.attempts, index + 1);
+    now++;
+    await state.service.refreshStandby();
+    assert.equal(state.attempts, index + 2);
+  }
+  state.setWanted(false);
+  await state.service.refreshStandby();
+  state.setWanted(true);
+  await state.service.refreshStandby();
+  assert.equal(state.attempts, 9);
+  now += 30_000;
+  await state.service.refreshStandby();
+  assert.equal(state.attempts, 10);
+});
+
+test("standby and cold prepare successes each reset the retry delay", async (t) => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  let fail = true;
+  await using state = standbyFixture(1, async () => {
+    if (fail) throw new Error("standby prepare failed");
+  });
+  await state.service.refreshStandby();
+  now = 30_000;
+  await state.service.refreshStandby();
+  assert.equal(state.attempts, 2);
+
+  const cold = state.call("Cold start");
+  await setImmediate();
+  assert.deepEqual(state.dispatched, [undefined]);
+  state.finish("Cold start");
+  assert.equal((await cold.result).status, "succeeded");
+  await state.service.refreshStandby();
+  assert.equal(state.attempts, 3);
+
+  fail = false;
+  now += 30_000;
+  await state.service.refreshStandby();
+  assert.deepEqual(state.prepared, ["standby-4"]);
+  fail = true;
+  now += RESEARCH_STANDBY_IDLE_MS;
+  await state.service.refreshStandby();
+  assert.equal(state.attempts, 5);
+  now += 30_000;
+  await state.service.refreshStandby();
+  assert.equal(state.attempts, 6);
+});
+
+test("overlapping refreshes and a research call share the prepare in flight", async () => {
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  await using state = standbyFixture(1, async () => {
+    started.resolve();
+    await finish.promise;
+  });
+  const first = state.service.refreshStandby();
+  await started.promise;
+  const second = state.service.refreshStandby();
+  const call = state.call("Wait for standby");
+  try {
+    await setImmediate();
+    assert.equal(state.attempts, 1);
+    assert.deepEqual(state.dispatched, []);
+  } finally {
+    finish.resolve();
+  }
+  await Promise.all([first, second]);
+  await setImmediate();
+  assert.deepEqual(state.dispatched, ["standby-1"]);
+  state.finish("Wait for standby");
+  assert.equal((await call.result).status, "succeeded");
+});
+
+test("a ready standby dispatches while another standby is preparing", async () => {
+  const secondStarted = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  let attempts = 0;
+  await using state = standbyFixture(2, async () => {
+    if (++attempts === 2) {
+      secondStarted.resolve();
+      await finish.promise;
+    }
+  });
+  const warming = state.service.refreshStandby();
+  await secondStarted.promise;
+  const call = state.call("Use the ready standby");
+  try {
+    await setImmediate();
+    assert.deepEqual(state.dispatched, ["standby-1"]);
+    state.finish("Use the ready standby");
+    assert.equal((await call.result).status, "succeeded");
+  } finally {
+    finish.resolve();
+    await warming;
+  }
+});
+
+for (const reason of ["idle", "shutdown"] as const) {
+  test(`standby preparation aborts on ${reason} and destroys any returned VM`, async () => {
+    const started = Promise.withResolvers<AbortSignal | undefined>();
+    const finish = Promise.withResolvers<void>();
+    await using state = standbyFixture(1, async (signal) => {
+      started.resolve(signal);
+      await finish.promise;
+    });
+    const preparing = state.service.refreshStandby();
+    const signal = await started.promise;
+    state.setWanted(false);
+    const stopping =
+      reason === "idle"
+        ? state.service.refreshStandby()
+        : state.service.shutdown();
+    finish.resolve();
+    assert.ok(signal?.aborted);
+    await Promise.all([preparing, stopping]);
+    assert.deepEqual(state.destroyed, [["standby-1", reason]]);
+  });
+}
+
+test("the standby predicate requires queued or running work scoped to a Goal", () => {
+  using state = orchestratorFixture("lo-research-goal-");
+  const { store } = state;
+  const { id, digest } = store.proposeGoal(
+    {
+      title: "Goal",
+      description: "Goal description",
+      acceptance: ["Pass"],
+      scope: {
+        paths: ["src/"],
+        profiles: ["base"],
+        actors: ["Executor"],
+        maxTasks: 4,
+        budgets: { maxExecutionMs: 1_000, maxRetries: 1, maxTokens: 1_000 },
+      },
+    },
+    { kind: "operator" },
+  );
+  const { goalId } = store.decide(id, {
+    digest,
+    answerer: { kind: "human" },
+    decision: "approve",
+  });
+  assert.ok(goalId);
+  assert.equal(store.getGoal(goalId)?.status, "active");
+  assert.equal(store.hasQueuedOrRunningGoalExecution(), false);
+  const nonGoal = store.createExecution({
+    actor: "Reviewer",
+    mode: "approval",
+    requestedBy: { kind: "host" },
+  });
+  store.startExecution(nonGoal.id);
+  assert.equal(store.hasQueuedOrRunningGoalExecution(), false);
+  const executionId = store.enqueueGoalDecomposition(goalId);
+  assert.ok(executionId);
+  assert.equal(store.hasQueuedOrRunningGoalExecution(), true);
+  store.startExecution(executionId);
+  assert.equal(store.hasQueuedOrRunningGoalExecution(), true);
+  store.finishExecution(executionId, "failed", { code: "fixture" });
+  assert.equal(store.hasQueuedOrRunningGoalExecution(), false);
+});
 
 for (const concurrency of [1, 3]) {
   test(

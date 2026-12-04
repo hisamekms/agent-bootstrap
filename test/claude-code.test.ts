@@ -16,6 +16,7 @@ import {
   claudeWorkerMessage,
   ClaudeCodeUnsupportedError,
   claudeCodeCommand,
+  claudeResearcherPrepareCommand,
   claudeCodeProvider,
   claudeCodeTools,
   parseClaudeCodeResult,
@@ -340,7 +341,7 @@ test("the Claude Coordinator gets no tools and reads its prompt from control.jso
   assert.match(script, /head -c 65536 \/tmp\/claude-out\.json/);
 });
 
-test("the Researcher reads question.json and uses only built-in web tools", () => {
+test("the Researcher reads stdin and uses only built-in web tools", () => {
   const research = {
     role: "Researcher",
     model: task.model,
@@ -350,7 +351,11 @@ test("the Researcher reads question.json and uses only built-in web tools", () =
   const script = command.argv[2]!;
   assert.equal(command.argv.length, 4);
   assert.match(script, /cd \/review/);
-  assert.match(script, /cat \/review\/question\.json; } \| env -i/);
+  assert.match(
+    script,
+    /--append-system-prompt 'Read the question JSON from stdin/,
+  );
+  assert.doesNotMatch(script, /question\.json/);
   assert.doesNotMatch(script, /-- "\$prompt" <\/dev\/null/);
   assert.match(
     script,
@@ -361,7 +366,7 @@ test("the Researcher reads question.json and uses only built-in web tools", () =
   assert.match(script, /Cite only HTTPS sources/);
   assert.doesNotMatch(
     script,
-    /--(?:allowedTools|tools) '[^']*(?:Read|Write|Edit|Bash|Agent|mcp__)|--append-system-prompt/,
+    /--(?:allowedTools|tools) '[^']*(?:Read|Write|Edit|Bash|Agent|mcp__)/,
   );
   assert.match(script, /--max-turns 30/);
   assert.ok(
@@ -385,18 +390,22 @@ test("secret-file Researcher keeps question input separate from the credential p
   const script = command.argv[2]!;
   assert.ok(script.length <= 8192);
   execFileSync("/bin/sh", ["-n"], { input: script });
-  assert.equal(script.match(/mv .*claude-managed-settings\.json/g)?.length, 1);
-  assert.match(
+  const prepare = claudeResearcherPrepareCommand({
+    mode: "secret-file",
+    variable: "FIXTURE_TOKEN",
+  }).argv[2]!;
+  execFileSync("/bin/sh", ["-n"], { input: prepare });
+  assert.equal(prepare.match(/mv .*claude-managed-settings\.json/g)?.length, 1);
+  assert.doesNotMatch(prepare, /VSOCK-CONNECT|--output-format|question/);
+  assert.doesNotMatch(
     script,
-    /cat \/review\/question\.json; } >\/tmp\/agent-bootstrap-research-prompt/,
+    /question\.json|research-prompt|mv .*claude-managed-settings/,
   );
-  assert.match(
-    script,
-    /<\/tmp\/agent-bootstrap-research-prompt" -- agent tool-secret/,
-  );
+  assert.match(script, /exec 3<&0/);
+  assert.match(script, /<&3 3<&-" -- agent tool-secret/);
   assert.match(script, /run\/secrets\/FIXTURE_TOKEN/);
   assert.match(script, /--tools 'WebSearch,WebFetch'/);
-  assert.doesNotMatch(script, /--append-system-prompt|-- "\$prompt"/);
+  assert.doesNotMatch(script, /-- "\$prompt"/);
 });
 
 test("shell adds Bash for the Worker only, and only as a boolean", () => {

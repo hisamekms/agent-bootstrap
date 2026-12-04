@@ -186,7 +186,11 @@ function project(rows: AuditExportRecord[], watermark: AuditSequenceWatermark) {
         if (row.detail && "event" in row.detail) {
           line.action = row.detail.event;
           line.phase =
-            row.detail.event === "secret.served" ? "intent" : "outcome";
+            row.detail.event === "secret.served" ||
+            row.detail.event === "research.standby.created" ||
+            row.detail.event === "research.dispatched"
+              ? "intent"
+              : "outcome";
           break;
         }
         if (row.operation) {

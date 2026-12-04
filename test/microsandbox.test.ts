@@ -49,6 +49,8 @@ import {
   profileCatalog,
 } from "../src/profile-lock.ts";
 import {
+  RESEARCH_STANDBY_LIFETIME_MS,
+  SANDBOX_COMMAND_INPUT_LIMIT,
   SandboxRuntimeError,
   TASK_EXECUTION_LIMIT_MS,
   TASK_LIFETIME_GRACE_MS,
@@ -141,7 +143,7 @@ if (args[0] === '--version') {
   if (mode === 'list-malformed') console.log('{"name":"unknown"}');
   else console.log(JSON.stringify(readdirSync(guests, { withFileTypes: true })
     .filter(entry => entry.isDirectory())
-    .map(({ name }) => ({ name }))));
+    .map(({ name }) => ({ name, status: mode === 'listed-stopped' ? 'Stopped' : 'Running' }))));
 } else if (args[0] === 'create') {
   const passwordIndex = args.indexOf('--socks5-password-env');
   if (passwordIndex !== -1) {
@@ -166,8 +168,8 @@ if (args[0] === '--version') {
   if (existsSync(join(guests, name))) fail();
   for (const c of event.copyFiles) if (c.endsWith(':/tmp/agent-bootstrap-tree.tar')) cpSync(c.split(':')[0], join(guests, name + '.tree'));
   cpSync(source, join(guests, name), { recursive: true });
-  const cleanupLabel = args.find((a, i) => args[i - 1] === '--label' && a.startsWith('agent-bootstrap-create='));
-  if (cleanupLabel) writeFileSync(join(guests, name, '.fixture-cleanup-label'), cleanupLabel);
+  const labels = args.filter((a, i) => args[i - 1] === '--label');
+  if (labels.length) writeFileSync(join(guests, name, '.fixture-labels'), JSON.stringify(labels));
   if (mode === 'gateway-create-failure') {
     process.stderr.write(process.env[args[passwordIndex + 1]] ?? '');
     process.exit(2);
@@ -192,6 +194,10 @@ if (args[0] === '--version') {
   }
   else if (command[0] === 'fixture-write') writeFileSync(join(workspace, command[1]), command[2]);
   else if (command[0] === 'fixture-cat') process.stdout.write(readFileSync(join(workspace, command[1])));
+  else if (command[0] === 'fixture-stdin') {
+    if (args.includes('--no-stdin')) process.stdout.write('stdin disabled');
+    else for await (const chunk of process.stdin) process.stdout.write(chunk);
+  }
   else if (command[0] === 'fixture-fail') { process.stderr.write('synthetic guest failure'); process.exitCode = 7; }
   else if (command[0] === 'fixture-sleep') await new Promise(resolve => setTimeout(resolve, 30000));
   else if (command[0] === 'fixture-held-pipes' || command[0] === 'fixture-exited-with-pipes') {
@@ -282,8 +288,8 @@ if (args[0] === '--version') {
   const names = args[2] === '--label'
     ? readdirSync(guests, { withFileTypes: true }).filter(entry => {
         if (!entry.isDirectory()) return false;
-        const marker = join(guests, entry.name, '.fixture-cleanup-label');
-        return existsSync(marker) && readFileSync(marker, 'utf8') === args[3];
+        const marker = join(guests, entry.name, '.fixture-labels');
+        return existsSync(marker) && JSON.parse(readFileSync(marker, 'utf8')).includes(args[3]);
       }).map(entry => entry.name)
     : [args[2]];
   for (const name of names) {
@@ -469,28 +475,36 @@ test("readOnlyFiles stage regular files only under the /review mount", async (t)
   await assertCleanup(f);
 });
 
-test("Researcher copies its question and managed settings without host mounts", async (t) => {
+test("standby Researcher stages managed settings and an empty review directory without host mounts", async (t) => {
   const f = await fixture(t);
   const managed = join(dirname(f.config.home), "managed.json");
   await writeFile(managed, "{}", { mode: 0o600 });
-  const start = performance.now();
-  const handle = await f.runtime.create({
-    researcherDeadline: start + 20_000,
+  const spec = {
     researcher: true,
     claude: true,
-    readOnlyFiles: [{ path: "question.json", bytes: bytes("{}") }],
+    maxLifetimeMs: RESEARCH_STANDBY_LIFETIME_MS,
     claudeManagedSettings: managed,
     claudeManagedSettingsDigest: createHash("sha256")
       .update("{}")
       .digest("hex"),
-  });
+  } as const;
+  await assert.rejects(
+    f.runtime.create({
+      ...spec,
+      readOnlyFiles: [{ path: "question.json", bytes: bytes("{}") }],
+    }),
+    /invalid-input/,
+  );
+  await assert.rejects(
+    f.runtime.create({ maxLifetimeMs: RESEARCH_STANDBY_LIFETIME_MS }),
+    /invalid-input/,
+  );
+  const handle = await f.runtime.create(spec);
   try {
     const create = (await f.events()).find(({ args }) => args[0] === "create");
     assert.ok(create?.workspace);
     const duration = create.args[create.args.indexOf("--max-duration") + 1];
-    assert.match(duration ?? "", /^\d+s$/);
-    assert.ok(parseInt(duration!, 10) < 20);
-    assert.equal(f.runtime.lifetimeDeadline(handle), start + 20_000);
+    assert.equal(duration, `${RESEARCH_STANDBY_LIFETIME_MS / 1000}s`);
     assert.ok(!create.args.includes("--mount-dir"));
     assert.ok(!create.args.includes("--mount-file"));
     const staging = dirname(create.workspace);
@@ -501,12 +515,45 @@ test("Researcher copies its question and managed settings without host mounts", 
         `${join(staging, "claude-managed-settings.json")}:/tmp/claude-managed-settings.json`,
       ),
     );
-    assert.deepEqual(await readdir(review), ["question.json"]);
-    assert.equal(await readFile(join(review, "question.json"), "utf8"), "{}");
+    assert.deepEqual(await readdir(review), []);
   } finally {
     await f.runtime.destroy(handle);
   }
   await assertCleanup(f);
+});
+
+test("startup reaps only the audited Researcher label and can repeat cleanup", async (t) => {
+  const f = await fixture(t);
+  const researcher = await f.runtime.create({ researcher: true, claude: true });
+  const other = await f.runtime.create({});
+  try {
+    const restarted = new MicrosandboxRuntime(f.config);
+    assert.equal(await f.runtime.researcherAvailable(researcher), true);
+    await f.setMode("listed-stopped");
+    assert.equal(await f.runtime.researcherAvailable(researcher), false);
+    await f.setMode("normal");
+    await assert.rejects(restarted.reapResearcher("--all"), /invalid-input/);
+    await restarted.reapResearcher(other.id);
+    await restarted.reapResearcher(researcher.id);
+    assert.equal(await f.runtime.researcherAvailable(researcher), false);
+    await restarted.reapResearcher(researcher.id);
+    assert.deepEqual(await readdir(f.guests), [other.id]);
+    const removals = (await f.events())
+      .filter(({ args }) => args[0] === "rm")
+      .map(({ args }) => args);
+    assert.deepEqual(
+      removals,
+      [other.id, researcher.id, researcher.id].map((id) => [
+        "rm",
+        "--force",
+        "--label",
+        `agent-bootstrap-researcher=${id}`,
+      ]),
+    );
+  } finally {
+    await f.runtime.destroy(other);
+    await f.runtime.destroy(researcher);
+  }
 });
 
 test("invalid paths and workspace bounds reject before backend invocation", async (t) => {
@@ -644,6 +691,48 @@ test("nonzero guest command triggers cleanup and preserves guest exit status", a
     }),
     /unknown-handle/,
   );
+});
+
+test("exec forwards bounded stdin bytes and closes the pipe only when input is supplied", async (t) => {
+  const f = await fixture(t);
+  const handle = await f.runtime.create({});
+  const command = { argv: ["fixture-stdin"], timeoutMs: 1000 };
+  const input = Uint8Array.from(
+    { length: SANDBOX_COMMAND_INPUT_LIMIT },
+    (_, index) => index % 256,
+  );
+  try {
+    await assert.rejects(
+      f.runtime.exec(handle, {
+        ...command,
+        input: new Uint8Array(SANDBOX_COMMAND_INPUT_LIMIT + 1),
+      }),
+      /invalid-input/,
+    );
+    const withoutInput = await f.runtime.exec(handle, command);
+    const withInput = await f.runtime.exec(handle, { ...command, input });
+    const withEmptyInput = await f.runtime.exec(handle, {
+      ...command,
+      input: new Uint8Array(),
+    });
+    assert.equal(text(withoutInput.stdout), "stdin disabled");
+    assert.deepEqual(withInput.stdout, Buffer.from(input));
+    assert.equal(withEmptyInput.stdout.byteLength, 0);
+    for (const result of [withoutInput, withInput, withEmptyInput])
+      assert.equal(result.exitCode, 0);
+    const execs = (await f.events()).filter(({ args }) => args[0] === "exec");
+    assert.deepEqual(
+      execs.map(({ args }) => args.includes("--no-stdin")),
+      [true, false, false],
+    );
+    assert.deepEqual(
+      execs[0]!.args.filter((arg) => arg !== "--no-stdin"),
+      execs[1]!.args,
+    );
+    assert.deepEqual(execs[1]!.args, execs[2]!.args);
+  } finally {
+    await f.runtime.destroy(handle);
+  }
 });
 
 test("command timeout terminates its subprocess and cleans the sandbox", async (t) => {
@@ -2235,7 +2324,7 @@ async function interactiveFixture(t: TestContext) {
   return { ...f, runtime, root, spec, interactive, socketAvailable };
 }
 
-test("Researcher can use a bound secret socket while keeping question staging mount-free", async (t) => {
+test("standby Researcher can use a bound secret socket without host mounts", async (t) => {
   const { runtime, root, interactive, events, socketAvailable } =
     await interactiveFixture(t);
   const managed = join(root, "managed.json");
@@ -2243,7 +2332,6 @@ test("Researcher can use a bound secret socket while keeping question staging mo
   const spec = {
     researcher: true,
     claude: true,
-    readOnlyFiles: [{ path: "question.json", bytes: bytes("{}") }],
     claudeManagedSettings: managed,
     claudeManagedSettingsDigest: createHash("sha256")
       .update("{}")

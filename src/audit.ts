@@ -62,8 +62,38 @@ export const SECRET_LEAK_SINKS = [
 ] as const;
 export type SecretLeakSink = (typeof SECRET_LEAK_SINKS)[number];
 
+export const researchStandbyDiscardReasons = [
+  "idle",
+  "expired",
+  "shutdown",
+  "invalid-request",
+  "create-failed",
+  "prepare-failed",
+  "spec-mismatch",
+  "unavailable",
+] as const;
+export type ResearchStandbyDiscardReason =
+  (typeof researchStandbyDiscardReasons)[number];
+
 type AuditDetail =
   | EnvironmentEvidence
+  | {
+      readonly event: "research.standby.created";
+      readonly sandboxId: string;
+      readonly specDigest: string;
+    }
+  | {
+      readonly event: "research.standby.discarded";
+      readonly sandboxId: string;
+      readonly reason: ResearchStandbyDiscardReason;
+    }
+  | {
+      readonly event: "research.dispatched";
+      readonly sandboxId: string;
+      readonly researchCallId: string;
+      readonly researcherExecutionId: string;
+      readonly callerExecutionId: string;
+    }
   | {
       readonly category: "research-report-blocked";
       readonly code: "config-invalid" | "credential-leak";
@@ -915,6 +945,62 @@ function parseAuditDetail(
     )
       return invalidEvent();
     return { category, code };
+  }
+  if (
+    present &&
+    role === "Researcher" &&
+    kind === "operation.requested" &&
+    value &&
+    typeof value === "object" &&
+    Object.hasOwn(value, "event")
+  ) {
+    const name = Object.getOwnPropertyDescriptor(value, "event")?.value;
+    if (name === "research.standby.created" && operation === "sandbox.create") {
+      const { specDigest, sandboxId: id } = dataFields(value, [
+        "event",
+        "sandboxId",
+        "specDigest",
+      ]);
+      if (typeof specDigest !== "string" || !imageDigest.test(specDigest))
+        return invalidEvent();
+      return { event: name, sandboxId: sandboxId(id), specDigest };
+    }
+    if (name === "research.dispatched" && operation === "sandbox.exec") {
+      const {
+        sandboxId: id,
+        researchCallId,
+        researcherExecutionId,
+        callerExecutionId,
+      } = dataFields(value, [
+        "event",
+        "sandboxId",
+        "researchCallId",
+        "researcherExecutionId",
+        "callerExecutionId",
+      ]);
+      return {
+        event: name,
+        sandboxId: sandboxId(id),
+        researchCallId: invocationId(researchCallId),
+        researcherExecutionId: invocationId(researcherExecutionId),
+        callerExecutionId: invocationId(callerExecutionId),
+      };
+    }
+    if (
+      name === "research.standby.discarded" &&
+      operation === "sandbox.destroy"
+    ) {
+      const { sandboxId: id, reason } = dataFields(value, [
+        "event",
+        "sandboxId",
+        "reason",
+      ]);
+      return {
+        event: name,
+        sandboxId: sandboxId(id),
+        reason: enumField(reason, researchStandbyDiscardReasons),
+      };
+    }
   }
   const claudeRole =
     role === "Concierge" ||
@@ -2280,6 +2366,66 @@ export class SqliteAudit implements AuditSink {
     } catch {
       throw new AuditStoreError("read-failed");
     }
+  }
+
+  researchStandbyOrphans(): { invocationId: string; sandboxId: string }[] {
+    if (this.#closed) throw new AuditStoreError("closed");
+    if (this.#version < 6) return [];
+    return this.#database
+      .query(
+        `
+      SELECT created.* FROM audit_events created
+      WHERE created.role = 'Researcher'
+        AND created.kind = 'operation.requested'
+        AND created.operation = 'sandbox.create'
+        AND json_extract(created.detail, '$.event') = 'research.standby.created'
+        AND NOT EXISTS (
+          SELECT 1 FROM audit_events cleared
+          WHERE cleared.invocation_id = created.invocation_id
+            AND cleared.operation = 'sandbox.destroy'
+            AND cleared.sequence > created.sequence
+            AND (
+              (cleared.kind = 'operation.finished' AND cleared.outcome = 'ok')
+              OR (cleared.kind = 'operation.requested'
+                AND json_extract(cleared.detail, '$.event') = 'research.standby.discarded'
+                AND json_extract(cleared.detail, '$.reason') = 'create-failed'
+                AND json_extract(cleared.detail, '$.sandboxId') = json_extract(created.detail, '$.sandboxId'))
+            )
+        )
+    `,
+      )
+      .all()
+      .map((row) => {
+        const entry = parseRow(row);
+        if (
+          !entry.detail ||
+          !("event" in entry.detail) ||
+          entry.detail.event !== "research.standby.created"
+        )
+          return invalidEvent();
+        return {
+          invocationId: entry.invocationId,
+          sandboxId: entry.detail.sandboxId,
+        };
+      });
+  }
+
+  researchDispatchInvocation(researchId: string): string | undefined {
+    if (this.#closed) throw new AuditStoreError("closed");
+    if (this.#version < 6) return undefined;
+    const id = invocationId(researchId);
+    const row = this.#database
+      .query(
+        `SELECT invocation_id FROM audit_events
+         WHERE role = 'Researcher' AND kind = 'operation.requested'
+           AND operation = 'sandbox.exec'
+           AND json_extract(detail, '$.event') = 'research.dispatched'
+           AND (json_extract(detail, '$.researcherExecutionId') = ?
+             OR json_extract(detail, '$.researchCallId') = ?)
+         ORDER BY sequence DESC LIMIT 1`,
+      )
+      .get(id, id);
+    return row ? invocationId(record(row).invocation_id) : undefined;
   }
 
   #readTable<K extends AuditExportTable>(

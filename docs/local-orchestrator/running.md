@@ -1475,8 +1475,10 @@ The host screens research questions for literal and supported encodings of
 known secrets and for token patterns. A model with access to a secret could
 still deliberately disguise or split it to evade screening. The operator
 accepts that residual risk when opting in.
-The host screens and records the question before starting a disposable
-Researcher VM. Queries may be sent to the model provider and third-party
+The host screens and records the question before assigning a disposable
+Researcher VM. The question is up to 8 KiB of UTF-8. The host sends it as
+JSON to the model command over standard input.
+Queries may be sent to the model provider and third-party
 search or fetch destinations. The host records the report and its sources
 against the caller execution or Concierge session and returns them as untrusted
 data. The host omits questions refused by credential screening or a full
@@ -1492,7 +1494,27 @@ wait in arrival order with status `requested`. A full queue returns
 left (30 seconds for research and 15 seconds for the caller), returning
 `research-caller-time` without starting a VM. Cancelling a caller removes
 its waiting call. The host commits the measured `queueWaitMs` in the
-`research.started` audit event before launching Researcher.
+`research.started` audit event before dispatching Researcher.
+
+Workplace keeps prepared Researcher VMs while a Goal has queued or running
+work, such as decomposition, a Task attempt, verification, or review.
+An active Goal waiting for a human does not keep VMs warm. Preparing a
+standby sets up the guest without starting the model or acquiring the global
+VM-job slot. A call uses the oldest ready standby or prepares a fresh VM if
+none can be used. In secret-file mode, the host holds the credential in memory
+while the VM waits and arms the delivery channel at dispatch. Each dispatch is
+audited and its VM is destroyed after the call, whether it succeeds or fails.
+Workplace replenishes the pool after research finishes. A standby expires when
+its VM deadline can no longer accommodate a full research run. Workplace also
+destroys idle standbys when the work ends or Workplace shuts down.
+After a failed standby preparation, the next attempt waits 30 seconds.
+Consecutive failures double that delay up to 15 minutes. A successful standby
+or cold preparation, or a return to Goal work after a pause, resets the delay.
+Calls can still prepare a fresh VM during this wait, within the caller's deadline.
+Each standby uses the Researcher profile's VM memory in addition to any
+dispatched Researcher and other running VMs.
+After session reconciliation following a crash, the next launch uses the
+target's audit to remove leftover Researcher VMs.
 
 Use `agent-bootstrap config edit` for private user settings or add
 `--project <name>` for the target's private `local.json`.
@@ -1501,12 +1523,15 @@ Use `agent-bootstrap config edit` for private user settings or add
   integers of 1 or more and defaults to 1.
 - `research.queue` is the number of calls that may wait. It accepts integers
   of 0 or more and defaults to four times the effective concurrency.
-- `research.standby` accepts integers from 0 through the effective
-  concurrency and defaults to 1. This setting is reserved for standby VMs.
+- `research.standby` is the number of prepared VMs to keep. It accepts
+  integers from 0 through the effective concurrency and defaults to 1.
+  Set it to 0 to prepare a fresh VM for every call.
 
 In API-key mode, Researcher uses the host's configured provider API key.
 In external mode, explicitly grant a Claude credential variable to
 `Researcher` in the target's `secretEnv` and run its secret self-test.
+Rerun `agent-bootstrap secrets test <VAR>` after updating to the launcher
+that delivers questions over standard input.
 A prompt-injected page can cause Researcher to exfiltrate a granted credential
 over public HTTPS, so use a dedicated value you can revoke.
 The screening record counts values the host could not read without a new

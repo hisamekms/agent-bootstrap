@@ -10297,6 +10297,19 @@ ${result.tail}`,
     );
   }
 
+  hasQueuedOrRunningGoalExecution(): boolean {
+    return this.#read(
+      () =>
+        !!this.#db
+          .query(
+            `SELECT 1 FROM executions AS x LEFT JOIN tasks AS t ON t.id = x.task_id
+             WHERE x.status IN ('queued', 'running')
+               AND coalesce(x.goal_id, t.goal_id) IS NOT NULL LIMIT 1`,
+          )
+          .get(),
+    );
+  }
+
   conciergeHandoffVersion(sessionId: string): number {
     const id = identifier(sessionId);
     return this.#read(

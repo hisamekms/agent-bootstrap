@@ -7,7 +7,7 @@ import type {
 import type { CoordinatorTask } from "./coordinator.ts";
 
 type AuditReader = Pick<SqliteAudit, "read"> &
-  Partial<Pick<SqliteAudit, "readExecution">>;
+  Partial<Pick<SqliteAudit, "readExecution" | "researchDispatchInvocation">>;
 type DnsQuery = Extract<NetworkEvent, { phase: "dns" }>;
 type ConnectionPhase = Exclude<NetworkEvent, DnsQuery>;
 type ConnectionResult = Extract<
@@ -53,6 +53,17 @@ export function escapeControls(text: string): string {
 }
 
 export function readInvocationTrace(
+  audit: AuditReader,
+  id: string,
+): InvocationTrace | undefined {
+  const direct = readHostInvocation(audit, id);
+  if (direct) return direct;
+  const dispatched = audit.researchDispatchInvocation?.(id);
+  if (dispatched && dispatched !== id)
+    return readHostInvocation(audit, dispatched);
+}
+
+function readHostInvocation(
   audit: AuditReader,
   id: string,
 ): InvocationTrace | undefined {

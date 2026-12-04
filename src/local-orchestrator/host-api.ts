@@ -266,7 +266,7 @@ const tools = {
           type: "string",
           minLength: 1,
           maxLength: RESEARCH_QUESTION_MAX_BYTES,
-          description: "Question, at most 8192 UTF-8 bytes.",
+          description: "Question, up to 8 KiB of UTF-8.",
         },
       },
       ["question"],

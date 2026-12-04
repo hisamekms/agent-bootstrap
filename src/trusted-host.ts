@@ -12,6 +12,7 @@ import {
 import {
   claudeCodeCommand,
   claudeCodeProvider,
+  claudeResearcherPrepareCommand,
   claudeMountArgv,
   CLAUDE_MANAGED_PATH,
   claudeWorkerMessage,
@@ -53,6 +54,7 @@ import type {
   NetworkInput,
   ProcessResultInput,
   ResourceEventInput,
+  ResearchStandbyDiscardReason,
   SandboxBindingInput,
   SecretLeakSink,
 } from "./audit.ts";
@@ -75,7 +77,9 @@ import {
   isTerminalSize,
   MODEL_COMMAND_TIMEOUT_MS,
   MODEL_LIFETIME_MS,
+  RESEARCH_STANDBY_LIFETIME_MS,
   permitsProviderHeader,
+  SANDBOX_COMMAND_INPUT_LIMIT,
   sameProvider,
   SandboxRuntimeError,
   terminalEnvEntries,
@@ -204,7 +208,22 @@ export interface ReviewerRun {
   readonly failure?: ActorFailure;
 }
 
+export { RESEARCH_STANDBY_IDLE_MS } from "./sandbox-runtime.ts";
+
+export interface PreparedResearcher {
+  readonly sandboxId: string;
+  /** Actual VM lifetime deadline on the host's monotonic clock. */
+  readonly vmDeadline: number;
+  destroy(
+    reason?: Extract<
+      ResearchStandbyDiscardReason,
+      "idle" | "expired" | "shutdown" | "invalid-request"
+    >,
+  ): Promise<void>;
+}
+
 export interface ResearcherInput {
+  readonly researchCallId?: string;
   /** Additional credential values resolved by the trusted caller for screening only. */
   readonly screenSecrets?: readonly Uint8Array[];
   /** Notify the trusted caller before cleanup or audit can fail. */
@@ -216,6 +235,25 @@ export interface ResearcherInput {
   readonly deadline?: number;
   readonly signal?: AbortSignal;
 }
+
+type ResearchDispatch = ResearcherInput & {
+  readonly researchCallId: string;
+  readonly researcherExecutionId: string;
+  readonly input: Uint8Array;
+};
+
+type ResearchPreparation = {
+  readonly command: SandboxCommand;
+  readonly signal?: AbortSignal | undefined;
+  readonly checkSecretTest?: () => void;
+  readonly onPrepared?: (() => void) | undefined;
+  readonly ready?: (
+    id: string,
+    vmDeadline: number,
+  ) => Promise<ResearchDispatch | ResearchStandbyDiscardReason>;
+};
+
+class ResearchStandbyUnavailableError extends Error {}
 
 export interface CoordinatorSessionPlan {
   readonly sandbox: Pick<
@@ -350,6 +388,7 @@ export interface ClaudeHostPolicy {
         /** Installed by the launcher only for an explicit Researcher secretEnv grant. */
         readonly secret?: {
           readonly variable: string;
+          check(): void;
           run(
             consume: (
               options: Required<Pick<TrustedHostRunOptions, "secretFile">> & {
@@ -427,10 +466,8 @@ type Invoke = {
   readonly interactiveSignal?: AbortSignal;
   readonly shellMount?: string;
   readonly debugEgress?: readonly HostPort[];
-  readonly research?: Pick<
-    ResearcherInput,
-    "question" | "callerExecutionId" | "screenSecrets" | "onQuestionRefused"
-  >;
+  readonly research?: ResearchDispatch;
+  readonly researchPreparation?: ResearchPreparation;
 } & (
   | {
       readonly command: SandboxCommand;
@@ -645,6 +682,9 @@ export class TrustedHost {
         ...(claude.researcher.secret && {
           secret: {
             variable: claude.researcher.secret.variable,
+            check: claude.researcher.secret.check.bind(
+              claude.researcher.secret,
+            ),
             run: claude.researcher.secret.run.bind(claude.researcher.secret),
           },
         }),
@@ -764,56 +804,210 @@ export class TrustedHost {
     return this.#readOnly("Planner", plan, id, context, options);
   }
 
+  readonly #standbys = new WeakMap<
+    PreparedResearcher,
+    {
+      readonly assign: (dispatch: ResearchDispatch) => void;
+      readonly finished: Promise<ReviewerRun>;
+    }
+  >();
+
+  async reapResearchStandbys(
+    orphans: readonly { invocationId: string; sandboxId: string }[],
+  ): Promise<void> {
+    if (!orphans.length) return;
+    if (!this.#required || !this.#sandbox.reapResearcher)
+      throw new Error("Researcher sandbox recovery is unavailable");
+    let removalFailed = false;
+    for (const { invocationId, sandboxId } of orphans) {
+      const append = async (
+        event: Omit<AuditInput, "invocationId" | "role">,
+      ) => {
+        try {
+          if (!this.#required?.audit.isV5Writable) throw new Error();
+          await this.#audit.append({
+            ...event,
+            invocationId,
+            role: "Researcher",
+          });
+          if (!this.#required.audit.isV5Writable) throw new Error();
+        } catch {
+          throw new HostAuditError(invocationId);
+        }
+      };
+      await append({
+        kind: "operation.requested",
+        operation: "sandbox.destroy",
+        detail: {
+          event: "research.standby.discarded",
+          sandboxId,
+          reason: "unavailable",
+        },
+      });
+      await append({
+        kind: "operation.requested",
+        operation: "sandbox.destroy",
+      });
+      await append({ kind: "operation.allowed", operation: "sandbox.destroy" });
+      try {
+        await this.#sandbox.reapResearcher(sandboxId);
+      } catch {
+        removalFailed = true;
+        await append({
+          kind: "operation.finished",
+          operation: "sandbox.destroy",
+          outcome: "failed",
+        });
+        continue;
+      }
+      await append({
+        kind: "operation.finished",
+        operation: "sandbox.destroy",
+        outcome: "ok",
+      });
+    }
+    if (removalFailed) throw new Error("Researcher orphan cleanup failed");
+  }
+
+  async prepareResearcher(signal?: AbortSignal): Promise<PreparedResearcher> {
+    const ready =
+      Promise.withResolvers<
+        Pick<PreparedResearcher, "sandboxId" | "vmDeadline">
+      >();
+    const assignment = Promise.withResolvers<
+      ResearchDispatch | ResearchStandbyDiscardReason
+    >();
+    const finished = this.#launchResearcher(
+      randomUUID(),
+      undefined,
+      signal,
+      (sandboxId, vmDeadline) => {
+        ready.resolve({ sandboxId, vmDeadline });
+        return assignment.promise;
+      },
+    );
+    void finished.then(
+      () =>
+        ready.reject(
+          new ResearchStandbyUnavailableError("Researcher preparation failed"),
+        ),
+      ready.reject,
+    );
+    const prepared = await ready.promise;
+    const standby = Object.freeze<PreparedResearcher>({
+      ...prepared,
+      destroy: async (reason = "shutdown") => {
+        assignment.resolve(reason);
+        this.#standbys.delete(standby);
+        await finished;
+      },
+    });
+    this.#standbys.set(standby, { assign: assignment.resolve, finished });
+    return standby;
+  }
+
   async runResearcher(
     input: ResearcherInput,
     id: string = randomUUID(),
+    standby?: PreparedResearcher,
+    onColdPrepared?: () => void,
   ): Promise<ReviewerRun> {
-    if (
-      Reflect.ownKeys(input).some(
-        (key) =>
-          key !== "question" &&
-          key !== "callerExecutionId" &&
-          key !== "timeoutMs" &&
-          key !== "maxLifetimeMs" &&
-          key !== "deadline" &&
-          key !== "screenSecrets" &&
-          key !== "onQuestionRefused" &&
-          key !== "signal",
+    const reservation = standby && this.#standbys.get(standby);
+    let screeningValues: Buffer[] | undefined;
+    try {
+      if (
+        Reflect.ownKeys(input).some(
+          (key) =>
+            key !== "question" &&
+            key !== "researchCallId" &&
+            key !== "callerExecutionId" &&
+            key !== "timeoutMs" &&
+            key !== "maxLifetimeMs" &&
+            key !== "deadline" &&
+            key !== "screenSecrets" &&
+            key !== "onQuestionRefused" &&
+            key !== "signal",
+        )
       )
-    )
-      throw new Error(
-        "Researcher accepts only a question, caller execution ID, timeouts, a signal and host screening options",
+        throw new Error(
+          "Researcher accepts only a question, research call ID, caller execution ID, timeouts, a signal and host screening options",
+        );
+      const {
+        question,
+        callerExecutionId,
+        timeoutMs,
+        maxLifetimeMs,
+        deadline,
+        signal,
+      } = input;
+      if (
+        typeof question !== "string" ||
+        !question.isWellFormed() ||
+        !question.trim()
+      )
+        throw new Error("Researcher question must be 1 to 8192 UTF-8 bytes");
+      const bytes = Buffer.from(JSON.stringify({ question }));
+      if (
+        Buffer.byteLength(question) > RESEARCH_QUESTION_MAX_BYTES ||
+        bytes.length > SANDBOX_COMMAND_INPUT_LIMIT
+      )
+        throw new Error("Researcher question must be 1 to 8192 UTF-8 bytes");
+      parseExecutionContext({ executionId: callerExecutionId });
+      parseExecutionContext({ executionId: id });
+      const researchCallId = input.researchCallId ?? id;
+      parseExecutionContext({ executionId: researchCallId });
+      signal?.throwIfAborted();
+      if (
+        !Number.isSafeInteger(timeoutMs) ||
+        timeoutMs < 1 ||
+        timeoutMs > MODEL_COMMAND_TIMEOUT_MS ||
+        !Number.isSafeInteger(maxLifetimeMs) ||
+        maxLifetimeMs < timeoutMs ||
+        maxLifetimeMs > MODEL_LIFETIME_MS ||
+        (deadline !== undefined && !Number.isFinite(deadline))
+      )
+        throw new Error("Invalid Researcher timeouts");
+      screeningValues = input.screenSecrets?.map((value) => Buffer.from(value));
+      const dispatch: ResearchDispatch = {
+        ...input,
+        researchCallId,
+        researcherExecutionId: id,
+        input: bytes,
+        ...(screeningValues && { screenSecrets: screeningValues }),
+      };
+      if (standby && reservation && this.#standbys.delete(standby)) {
+        reservation.assign(dispatch);
+        try {
+          return { ...(await reservation.finished), id };
+        } catch (error) {
+          if (!(error instanceof ResearchStandbyUnavailableError)) throw error;
+        }
+      }
+      return await this.#launchResearcher(
+        id,
+        dispatch,
+        signal,
+        undefined,
+        onColdPrepared,
       );
-    const {
-      question,
-      callerExecutionId,
-      timeoutMs,
-      maxLifetimeMs,
-      deadline,
-      screenSecrets,
-      onQuestionRefused,
-      signal,
-    } = input;
-    if (
-      typeof question !== "string" ||
-      !question.isWellFormed() ||
-      Buffer.byteLength(question) > RESEARCH_QUESTION_MAX_BYTES ||
-      !question.trim()
-    )
-      throw new Error("Researcher question must be 1 to 8192 UTF-8 bytes");
-    parseExecutionContext({ executionId: callerExecutionId });
-    parseExecutionContext({ executionId: id });
+    } finally {
+      try {
+        if (standby && this.#standbys.has(standby))
+          await standby.destroy("invalid-request");
+      } finally {
+        for (const value of screeningValues ?? []) value.fill(0);
+      }
+    }
+  }
+
+  async #launchResearcher(
+    id: string,
+    dispatch?: ResearchDispatch,
+    signal?: AbortSignal,
+    ready?: ResearchPreparation["ready"],
+    onPrepared?: () => void,
+  ): Promise<ReviewerRun> {
     signal?.throwIfAborted();
-    if (
-      !Number.isSafeInteger(timeoutMs) ||
-      timeoutMs < 1 ||
-      timeoutMs > MODEL_COMMAND_TIMEOUT_MS ||
-      !Number.isSafeInteger(maxLifetimeMs) ||
-      maxLifetimeMs < timeoutMs ||
-      maxLifetimeMs > MODEL_LIFETIME_MS ||
-      (deadline !== undefined && !Number.isFinite(deadline))
-    )
-      throw new Error("Invalid Researcher timeouts");
     if (!this.#required) throw new Error("Researcher requires durable audit");
     if (
       Object.values(this.#claude?.mounts ?? {}).some((mount) =>
@@ -833,23 +1027,17 @@ export class TrustedHost {
       : ({ mode: "api-key", credential: "host-secret" } as const);
     const provider =
       auth.mode === "api-key" ? claudeCodeProvider(auth) : undefined;
-    const screeningValues = screenSecrets?.map((value) => Buffer.from(value));
     const run = async (
       options?: TrustedHostRunOptions,
     ): Promise<ReviewerRun> => {
-      signal?.throwIfAborted();
-      const remaining =
-        deadline === undefined
-          ? maxLifetimeMs
-          : Math.min(maxLifetimeMs, Math.floor(deadline - performance.now()));
-      if (remaining < 1_000 && deadline !== undefined)
+      const maxLifetimeMs = Math.min(
+        dispatch?.maxLifetimeMs ?? RESEARCH_STANDBY_LIFETIME_MS,
+        dispatch?.deadline === undefined
+          ? Infinity
+          : Math.floor(dispatch.deadline - performance.now()),
+      );
+      if (dispatch?.deadline !== undefined && maxLifetimeMs < 1_000)
         throw new ResearcherCallerTimeError();
-      const budgetSignal =
-        deadline === undefined ? undefined : AbortSignal.timeout(remaining);
-      const runSignal =
-        budgetSignal && signal
-          ? AbortSignal.any([budgetSignal, signal])
-          : (budgetSignal ?? signal);
       const { outcome, response, code, actorFailure } = await this.#invoke({
         id,
         role: "Researcher",
@@ -857,31 +1045,24 @@ export class TrustedHost {
           claude: true,
           tools: harness.tools,
           ...(provider ? { provider } : {}),
-          maxLifetimeMs: remaining,
-          readOnlyFiles: [
-            {
-              path: "question.json",
-              bytes: Buffer.from(JSON.stringify({ question })),
-            },
-          ],
+          maxLifetimeMs,
         },
-        command: {
-          ...claudeCodeCommand(
-            {
-              role: "Researcher",
-              model: harness.model,
-              timeoutMs: Math.min(timeoutMs, remaining),
-            },
-            auth,
-          ),
-          ...(runSignal && { signal: runSignal }),
-        },
-        researchDeadline: deadline,
-        research: {
-          question,
-          callerExecutionId,
-          ...(screeningValues ? { screenSecrets: screeningValues } : {}),
-          ...(onQuestionRefused ? { onQuestionRefused } : {}),
+        command: claudeCodeCommand(
+          {
+            role: "Researcher",
+            model: harness.model,
+            timeoutMs: MODEL_COMMAND_TIMEOUT_MS,
+          },
+          auth,
+        ),
+        researchDeadline: dispatch?.deadline,
+        ...(dispatch && { research: dispatch }),
+        researchPreparation: {
+          command: claudeResearcherPrepareCommand(auth),
+          signal,
+          onPrepared,
+          ...(secret && { checkSecretTest: secret.check }),
+          ...(ready && { ready }),
         },
         context: undefined,
         options,
@@ -895,11 +1076,7 @@ export class TrustedHost {
         ...(actorFailure ? { failure: { class: actorFailure.class } } : {}),
       };
     };
-    try {
-      return await (secret ? secret.run(run) : run());
-    } finally {
-      for (const value of screeningValues ?? []) value.fill(0);
-    }
+    return await (secret ? secret.run(run) : run());
   }
 
   /** Only the trusted host supplies control files; no repository or workspace
@@ -1541,6 +1718,10 @@ export class TrustedHost {
     value?: unknown;
   }> {
     const { id, role, options } = input;
+    const preparation = input.researchPreparation;
+    let research = input.research;
+    let discardResearcher: ResearchStandbyDiscardReason | undefined;
+    let researchDispatchError: { error: unknown } | undefined;
     const required = this.#required;
     const audit = required?.audit;
     if (this.#disabled)
@@ -1726,7 +1907,7 @@ export class TrustedHost {
 
     if (sandbox.provider)
       sandbox.provider = Object.freeze({ ...sandbox.provider });
-    const command =
+    let command =
       "command" in input
         ? {
             ...input.command,
@@ -1877,7 +2058,7 @@ export class TrustedHost {
           (typeof text === "string" &&
             claude?.researcher?.matchesCredential?.(text) === true) ||
           secretFile?.matches(text) === true ||
-          input.research?.screenSecrets?.some((secret) =>
+          research?.screenSecrets?.some((secret) =>
             matchesResearchCredential(text, secret),
           ) === true,
         ...sources,
@@ -2010,6 +2191,44 @@ export class TrustedHost {
         this.#claude?.note(message, volumeError);
       } catch {}
     };
+    const screenQuestion = async (dispatch: ResearchDispatch) => {
+      const { question, callerExecutionId } = dispatch;
+      try {
+        await screenResearch(question);
+      } catch (error) {
+        if (error instanceof ClaudeRunError && error.code === "credential-leak")
+          dispatch.onQuestionRefused?.();
+        report(error);
+        return { error };
+      }
+      await append({
+        kind: "policy.gray-allowed",
+        detail: {
+          category: "research-disclosure",
+          questionDigest: createHash("sha256").update(question).digest("hex"),
+          questionBytes: Buffer.byteLength(question),
+          callerExecutionId,
+        },
+      });
+    };
+    const managedSettings = () => {
+      if (!claude) throw new Error("Missing Claude settings");
+      const shell =
+        mounted.length === 0 &&
+        "command" in input &&
+        input.command.claudeShell === true;
+      return claude.managedSettings(
+        actor,
+        shell,
+        mounted.map(({ path }) => path),
+        auth === "secret-file" ? auth : undefined,
+        "plan" in input ? input.plan.commitMessageFileOnly : undefined,
+        role === "Worker" && "plan" in input && input.plan.collectTree
+          ? true
+          : undefined,
+        input.researchEndpoint?.url,
+      );
+    };
     let closeManagedSettings: (() => void) | undefined;
     let lifetimeDeadline = Infinity;
     try {
@@ -2017,21 +2236,7 @@ export class TrustedHost {
       let settingsDigest: string | undefined;
       if (claude) {
         try {
-          const shell =
-            mounted.length === 0 &&
-            "command" in input &&
-            input.command.claudeShell === true;
-          const settings = claude.managedSettings(
-            actor,
-            shell,
-            mounted.map(({ path }) => path),
-            auth === "secret-file" ? auth : undefined,
-            "plan" in input ? input.plan.commitMessageFileOnly : undefined,
-            role === "Worker" && "plan" in input && input.plan.collectTree
-              ? true
-              : undefined,
-            input.researchEndpoint?.url,
-          );
+          const settings = managedSettings();
           managed = typeof settings === "string" ? settings : settings.path;
           if (typeof settings !== "string")
             closeManagedSettings = () => settings.close();
@@ -2069,32 +2274,7 @@ export class TrustedHost {
           context,
         });
 
-      if (!failure && input.research) {
-        const { question, callerExecutionId } = input.research;
-        try {
-          await screenResearch(question);
-        } catch (error) {
-          if (
-            error instanceof ClaudeRunError &&
-            error.code === "credential-leak"
-          )
-            input.research.onQuestionRefused?.();
-          report(error);
-          failure = { error };
-        }
-        if (!failure)
-          await append({
-            kind: "policy.gray-allowed",
-            detail: {
-              category: "research-disclosure",
-              questionDigest: createHash("sha256")
-                .update(question)
-                .digest("hex"),
-              questionBytes: Buffer.byteLength(question),
-              callerExecutionId,
-            },
-          });
-      }
+      if (!failure && research) failure = await screenQuestion(research);
 
       if (!failure && secretFile && sandbox.repository) {
         try {
@@ -2287,6 +2467,8 @@ export class TrustedHost {
         }
       }
 
+      let researchSpecDigest: string | undefined;
+      let expectedResearchSpec: (() => string) | undefined;
       if (!failure) {
         if (policy && (provider || plainHosts.length)) {
           await authorize("provider.egress");
@@ -2312,6 +2494,54 @@ export class TrustedHost {
             const digest = required.runtime.netRuleDigest(spec);
             if (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest))
               throw new Error("Invalid sandbox network rule digest");
+            if (preparation) {
+              const fingerprint = (
+                netRuleDigest: string,
+                imageDigest: string,
+                managedDigest: string,
+              ) =>
+                createHash("sha256")
+                  .update(
+                    JSON.stringify({
+                      netRuleDigest,
+                      imageDigest,
+                      managedDigest,
+                      profile,
+                      policyDigest,
+                      auth,
+                      provider,
+                      tools: sandbox.tools,
+                      maxLifetimeMs: sandbox.maxLifetimeMs,
+                      prepare: preparation.command,
+                      run: command?.argv,
+                      secretVariable,
+                    }),
+                  )
+                  .digest("hex");
+              if (!settingsDigest)
+                throw new Error("Missing Researcher settings digest");
+              researchSpecDigest = fingerprint(digest, image, settingsDigest);
+              expectedResearchSpec = () => {
+                const settings = managedSettings();
+                try {
+                  return fingerprint(
+                    required.runtime.netRuleDigest(spec),
+                    this.#profiles.imageDigest(profile),
+                    createHash("sha256")
+                      .update(
+                        readFileSync(
+                          typeof settings === "string"
+                            ? settings
+                            : settings.path,
+                        ),
+                      )
+                      .digest("hex"),
+                  );
+                } finally {
+                  if (typeof settings !== "string") settings.close();
+                }
+              };
+            }
             await write(() =>
               required.audit.appendSandboxBinding({
                 invocationId: id,
@@ -2346,8 +2576,18 @@ export class TrustedHost {
                 input.researchDeadline - performance.now() < 1_000
               )
                 throw new ResearcherCallerTimeError();
-              if (input.research && "command" in input)
-                input.command.signal?.throwIfAborted();
+              preparation?.signal?.throwIfAborted();
+              if (researchSpecDigest)
+                await append({
+                  kind: "operation.requested",
+                  operation: "sandbox.create",
+                  detail: {
+                    event: "research.standby.created",
+                    sandboxId,
+                    specDigest: researchSpecDigest,
+                  },
+                });
+              preparation?.signal?.throwIfAborted();
               handle = await required.runtime.createBound(
                 Object.freeze({ ...spec, expectedNetRuleDigest: digest }),
                 sandboxId,
@@ -2390,6 +2630,185 @@ export class TrustedHost {
           operationId,
         );
       } else if (createAuthorized) await finish("sandbox.create", "failed");
+      if (researchSpecDigest && sandboxId && !handle) {
+        const createError = failure?.error;
+        const vmMayRemain =
+          createError instanceof SandboxRuntimeError &&
+          createError.cleanupFailed &&
+          createError.sandboxId === sandboxId;
+        await append({
+          kind: "operation.requested",
+          operation: "sandbox.destroy",
+          detail: {
+            event: "research.standby.discarded",
+            sandboxId,
+            reason: vmMayRemain ? "prepare-failed" : "create-failed",
+          },
+        });
+      }
+
+      if (!failure && preparation && handle && command) {
+        let standbyExecAuthorized = false;
+        try {
+          const prepareTimeout =
+            research?.deadline === undefined
+              ? preparation.command.timeoutMs
+              : Math.min(
+                  preparation.command.timeoutMs,
+                  Math.floor(research.deadline - performance.now()),
+                );
+          if (prepareTimeout < 1_000) throw new ResearcherCallerTimeError();
+          const timer = AbortSignal.timeout(prepareTimeout);
+          const auditAbort = new AbortController();
+          const signals = [
+            timer,
+            auditAbort.signal,
+            ...(preparation.signal ? [preparation.signal] : []),
+          ];
+          // Bootstrap is audited separately. Its output is never a report or an audit payload.
+          await authorize("sandbox.exec");
+          ensureAudit();
+          const monitor = setInterval(() => {
+            if (auditUnavailable() || secretLeak) auditAbort.abort();
+          }, AUDIT_HEALTH_POLL_MS);
+          const prepared = await this.#sandbox
+            .exec(handle, {
+              ...preparation.command,
+              timeoutMs: prepareTimeout,
+              signal: AbortSignal.any(signals),
+            })
+            .catch((error: unknown) => {
+              if (error instanceof HostAuditError) throw error;
+              return undefined;
+            })
+            .finally(() => clearInterval(monitor));
+          ensureAudit();
+          const preparedOk =
+            prepared?.status === "exited" && prepared.exitCode === 0;
+          await finish("sandbox.exec", preparedOk ? "ok" : "failed");
+          if (!preparedOk) {
+            discardResearcher = "prepare-failed";
+            if (
+              research?.deadline !== undefined &&
+              performance.now() >= research.deadline
+            )
+              throw new ResearcherCallerTimeError();
+          } else {
+            preparation.onPrepared?.();
+            if (preparation.ready) {
+              const vmDeadline =
+                this.#sandbox.lifetimeDeadline?.(handle) ?? lifetimeDeadline;
+              const assigned = await preparation.ready(handle.id, vmDeadline);
+              if (typeof assigned === "string") discardResearcher = assigned;
+              else research = assigned;
+            }
+          }
+          if (!failure && !discardResearcher && research) {
+            research.signal?.throwIfAborted();
+            const remaining =
+              research.deadline === undefined
+                ? research.maxLifetimeMs
+                : Math.min(
+                    research.maxLifetimeMs,
+                    Math.floor(research.deadline - performance.now()),
+                  );
+            if (research.deadline !== undefined && remaining < 30_000)
+              throw new ResearcherCallerTimeError();
+            let matchingSpec = false;
+            try {
+              matchingSpec = expectedResearchSpec?.() === researchSpecDigest;
+            } catch {
+              // Treat unreadable or invalid configuration as a changed spec.
+            }
+            const expires =
+              this.#sandbox.lifetimeDeadline?.(handle) ?? lifetimeDeadline;
+            if (!matchingSpec) discardResearcher = "spec-mismatch";
+            else if (
+              expires - performance.now() <
+              (preparation.ready ? MODEL_LIFETIME_MS : 1)
+            )
+              discardResearcher = "expired";
+            else if (preparation.ready && this.#sandbox.researcherAvailable) {
+              const available = await this.#sandbox
+                .researcherAvailable(handle)
+                .catch(() => false);
+              if (!available) discardResearcher = "unavailable";
+            }
+            ensureAudit();
+            if (discardResearcher)
+              throw new ResearchStandbyUnavailableError(
+                "Prepared Researcher is unavailable",
+              );
+            if (preparation.ready) failure = await screenQuestion(research);
+          }
+          if (!failure && !discardResearcher && research) {
+            preparation.checkSecretTest?.();
+            const expires =
+              this.#sandbox.lifetimeDeadline?.(handle) ?? lifetimeDeadline;
+            const checkStandbyLifetime = () => {
+              if (
+                preparation.ready &&
+                expires - performance.now() <= MODEL_LIFETIME_MS
+              ) {
+                discardResearcher = "expired";
+                throw new ResearchStandbyUnavailableError(
+                  "Prepared Researcher is unavailable",
+                );
+              }
+            };
+            checkStandbyLifetime();
+            const remaining =
+              research.deadline === undefined
+                ? research.maxLifetimeMs
+                : Math.min(
+                    research.maxLifetimeMs,
+                    Math.floor(research.deadline - performance.now()),
+                  );
+            if (research.deadline !== undefined && remaining < 30_000)
+              throw new ResearcherCallerTimeError();
+            research.signal?.throwIfAborted();
+            const timeoutMs = Math.min(
+              command.timeoutMs,
+              research.timeoutMs,
+              remaining,
+            );
+            const budget = AbortSignal.timeout(remaining);
+            command = {
+              ...command,
+              input: research.input,
+              timeoutMs,
+              signal: research.signal
+                ? AbortSignal.any([research.signal, budget])
+                : budget,
+            };
+            await append({
+              kind: "operation.requested",
+              operation: "sandbox.exec",
+              detail: {
+                event: "research.dispatched",
+                sandboxId: handle.id,
+                researchCallId: research.researchCallId,
+                researcherExecutionId: research.researcherExecutionId,
+                callerExecutionId: research.callerExecutionId,
+              },
+            });
+            if (preparation.ready) {
+              await authorize("sandbox.exec");
+              standbyExecAuthorized = true;
+            }
+            checkStandbyLifetime();
+            command.signal?.throwIfAborted();
+          }
+        } catch (error) {
+          if (error instanceof HostAuditError) throw error;
+          if (standbyExecAuthorized) await finish("sandbox.exec", "failed");
+          if (!failure) {
+            researchDispatchError = { error };
+            failure = researchDispatchError;
+          }
+        }
+        if (discardResearcher && !failure) failure = { error: undefined };
+      }
 
       if (!failure && handle && "attach" in input) {
         const current = handle;
@@ -2616,7 +3035,7 @@ export class TrustedHost {
         ensureAudit();
       } else if (!failure && handle && command && !("attach" in input)) {
         const current = handle;
-        await authorize("sandbox.exec");
+        if (!preparation?.ready) await authorize("sandbox.exec");
         const operationId = randomUUID();
         const processStarted = performance.now();
         const dispatchedAt = new Date().toISOString();
@@ -2722,6 +3141,19 @@ export class TrustedHost {
           diagnosticWithheld = withheld === true;
           result = { ...result, stderr };
         }
+        if (
+          preparation?.ready &&
+          process.failure?.error instanceof SandboxRuntimeError &&
+          (process.failure.error.code === "unknown-handle" ||
+            process.failure.error.code === "lifetime-expired")
+        ) {
+          discardResearcher = "unavailable";
+          researchDispatchError = {
+            error: new ResearchStandbyUnavailableError(
+              "Prepared Researcher disappeared",
+            ),
+          };
+        }
         outcome = process.outcome;
         failure = process.failure;
         value = process.value;
@@ -2768,7 +3200,7 @@ export class TrustedHost {
           } catch (error) {
             if (error instanceof HostAuditError) throw error;
             if (
-              input.research &&
+              research &&
               outcome === "ok" &&
               (secretLeak === "guest-output" ||
                 secretLeak === "result-envelope")
@@ -2802,7 +3234,7 @@ export class TrustedHost {
           );
           if (kind) emit("resource.limit_exceeded", { kind }, operationId);
         };
-        if (!input.research) await finishExec();
+        if (!research) await finishExec();
 
         const publishWorkerStderr = (result: ExecResult) => {
           if (role !== "Worker" || !input.options?.onWorkerStderr) return;
@@ -2839,7 +3271,7 @@ export class TrustedHost {
                 workerAnswer ?? "",
               );
             } catch (error) {
-              if (input.research && outcome === "ok") {
+              if (research && outcome === "ok") {
                 reportBlocked =
                   error instanceof ClaudeRunError &&
                   error.code === "credential-leak"
@@ -2882,7 +3314,7 @@ export class TrustedHost {
             }
           }
 
-          if (input.research) {
+          if (research) {
             if (outcome === "ok" && result) {
               try {
                 const answer = parseClaudeCodeResult(result.stdout);
@@ -2909,7 +3341,7 @@ export class TrustedHost {
             }
           }
         } finally {
-          if (input.research) await finishExec();
+          if (research) await finishExec();
         }
 
         const selectedStepCount =
@@ -3017,7 +3449,7 @@ export class TrustedHost {
         if (outcome === "ok" && result && "plan" in input) {
           const request =
             role === "Worker" ? guestRequest(result.stdout) : "none";
-          if (role !== "Worker" && !input.research) response = result.stdout;
+          if (role !== "Worker" && !research) response = result.stdout;
           if (
             request === "collect" &&
             (input.plan.collectPaths.length > 0 || input.plan.collectTree)
@@ -3128,6 +3560,16 @@ export class TrustedHost {
       await closeGateway();
       let destroyed: Outcome = "ok";
       if (handle) {
+        if (discardResearcher)
+          await append({
+            kind: "operation.requested",
+            operation: "sandbox.destroy",
+            detail: {
+              event: "research.standby.discarded",
+              sandboxId: handle.id,
+              reason: discardResearcher,
+            },
+          });
         await authorize("sandbox.destroy");
         const operationId = randomUUID();
         const destroyStarted = performance.now();
@@ -3210,6 +3652,13 @@ export class TrustedHost {
         ...(code ? { code } : {}),
         durationMs: performance.now() - startedAt,
       });
+      if (
+        preparation?.ready &&
+        (discardResearcher || researchDispatchError) &&
+        destroyed !== "ok"
+      )
+        throw new Error("Prepared Researcher cleanup failed");
+      if (researchDispatchError) throw researchDispatchError.error;
       if ("open" in input && failure) throw failure.error;
       if (
         input.researchDeadline !== undefined &&

@@ -217,6 +217,7 @@ export interface ConciergeDeps {
   readonly host: ConciergeHost;
   readonly store: OrchestratorStore;
   readonly research?: Pick<ResearchService, "research">;
+  readonly onSessionStarted?: () => Promise<void>;
   readonly retainSecret?: Parameters<typeof withActorSecret>[7];
   readonly liveBaseProvider?: LiveBaseOptions["provider"];
   readonly createLiveBase?: (options: LiveBaseOptions) => LiveBase;
@@ -1011,6 +1012,7 @@ export async function startConcierge(
 
   try {
     options.onSession?.(sessionId);
+    if (deps.onSessionStarted) await deps.onSessionStarted();
     options.signal?.throwIfAborted();
     snapshotDir = await createSnapshotDirectory(sessionId, target);
     await chmod(snapshotDir, 0o700);

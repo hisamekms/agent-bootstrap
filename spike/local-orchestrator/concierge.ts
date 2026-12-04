@@ -96,6 +96,7 @@ import { createTelemetry } from "../../src/telemetry.ts";
 import { VolumeError } from "../../src/volumes/volume.ts";
 import { unsafeInputSymlinkNext } from "../../src/workspace-tree.ts";
 import {
+  requireActorSecretTest,
   secretTestWarnings,
   secretVariable,
   withActorSecret,
@@ -473,6 +474,7 @@ async function launchConcierge(
   const scan = volumeShell ? undefined : claude.scan;
   const telemetry = createTelemetry(config.telemetry, config.directory);
   let store: OrchestratorStore | undefined;
+  let research: ResearchService | undefined;
   let readLiveBase: (() => Promise<string>) | undefined;
   let publisher: GoalPublisher | undefined;
   let observed: Awaited<ReturnType<typeof createObservedHost>> | undefined;
@@ -502,6 +504,9 @@ async function launchConcierge(
     interrupted = true;
     await operator?.close().catch(() => {
       console.error("operator-api-close-failed");
+    });
+    await research?.shutdown().catch(() => {
+      console.error("research-standby-cleanup-failed");
     });
     process.off("SIGINT", interrupt);
     process.off("SIGTERM", terminate);
@@ -546,6 +551,14 @@ async function launchConcierge(
               ...(researcherAuth.mode === "secret-file" && {
                 secret: {
                   variable: researcherAuth.variable,
+                  check: () =>
+                    requireActorSecretTest(
+                      effective.config,
+                      userStateDirectory(target.env),
+                      researcherAuth.variable,
+                      baseImage,
+                      repoRoot,
+                    ),
                   run: (consume) =>
                     withActorSecret(
                       effective.config,
@@ -617,17 +630,24 @@ async function launchConcierge(
       return;
     }
     if (!store) throw new Error("Concierge state unavailable");
-    const host = observed.host;
+    const { host, audit } = observed;
     const grantServices = new Set(
       Object.values(effective.config.secretEnv ?? {}).flatMap(({ secret }) => {
         const definition = effective.config.secrets?.[secret];
         return definition ? [definition.keychainService] : [];
       }),
     );
-    const research = new ResearchService({
+    const goalExecutionPending =
+      store.hasQueuedOrRunningGoalExecution.bind(store);
+    let standbyReady = false;
+    const researchForSession = new ResearchService({
       store,
       host,
       pool: layers.config.research,
+      standbyWanted: () =>
+        standbyReady &&
+        workplace?.signal.aborted !== true &&
+        goalExecutionPending(),
       ...(scan && { scan }),
       knownSecrets() {
         const values: Buffer[] = [...activeSecrets.keys()].map((value) =>
@@ -649,6 +669,7 @@ async function launchConcierge(
         return { values, unavailable };
       },
     });
+    research = researchForSession;
     setStage("open operator API");
     store.configureHumanReview(
       goalHumanReviewReader(
@@ -720,7 +741,17 @@ async function launchConcierge(
         {
           host,
           store: apiOptions.store,
-          research,
+          research: researchForSession,
+          async onSessionStarted() {
+            if (standbyReady) return;
+            try {
+              await host.reapResearchStandbys(audit.researchStandbyOrphans());
+            } catch {
+              console.error("research-standby-recovery-failed");
+            }
+            standbyReady = true;
+            void researchForSession.refreshStandby();
+          },
           retainSecret,
           snapshot: snapshotConciergeRepo,
           liveBaseProvider: publishProvider,
@@ -880,11 +911,14 @@ async function launchConcierge(
       process.exitCode = 1;
   } finally {
     credential = "";
+    const researchClosed = research?.shutdown() ?? Promise.resolve();
+    const continueClosing = researchClosed.catch(() => {});
     const closed = await Promise.allSettled([
       Promise.resolve().then(() => operator?.close()),
       Promise.resolve().then(() => publisher?.stop()),
-      Promise.resolve().then(() => observed?.close()),
-      telemetry.shutdown(),
+      researchClosed,
+      continueClosing.then(() => observed?.close()),
+      continueClosing.then(() => telemetry.shutdown()),
     ]);
     try {
       // The final flush can include additional host shutdown evidence.

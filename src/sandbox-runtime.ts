@@ -296,6 +296,8 @@ export interface ResourceSample {
 export interface SandboxCommand {
   readonly argv: readonly string[];
   readonly timeoutMs: number;
+  /** Bounded, host-supplied bytes written once to exec stdin before EOF. */
+  readonly input?: Uint8Array;
   readonly signal?: AbortSignal;
   readonly claudeShell?: true;
   readonly claudeSecretVariable?: string;
@@ -303,6 +305,11 @@ export interface SandboxCommand {
   /** Alternate argv that reads the host-staged research configuration. */
   readonly researchArgv?: readonly string[];
 }
+
+/** Host-supplied exec input. Holds a JSON-wrapped 8 KiB research question
+ * even when every character needs a two-byte JSON escape. */
+export const SANDBOX_COMMAND_INPUT_LIMIT = 32 * 1024;
+export const RESEARCH_QUESTION_MAX_BYTES = 8 * 1024;
 
 export interface ExecResult {
   readonly status: "exited" | "timed-out" | "cancelled";
@@ -339,6 +346,9 @@ export const TASK_EXECUTION_LIMIT_MS = VERIFICATION_TIMEOUT_LIMIT_MS;
 export const MODEL_COMMAND_TIMEOUT_MS = 240_000;
 export const DEFAULT_SANDBOX_LIFETIME_MS = 120_000;
 export const MODEL_LIFETIME_MS = 300_000;
+export const RESEARCH_STANDBY_IDLE_MS = 15 * 60_000;
+export const RESEARCH_STANDBY_LIFETIME_MS =
+  MODEL_LIFETIME_MS + RESEARCH_STANDBY_IDLE_MS;
 // Allow for backend create, repository extraction and tree collection around
 // a Task command. This keeps the margin the 240-second limit already had.
 export const TASK_LIFETIME_GRACE_MS =
@@ -410,7 +420,11 @@ export interface SandboxRuntime {
   finalResourceSample?(handle: SandboxHandle): ResourceSample | null;
   /** Monotonic deadline of an active handle, including time already spent in guest setup. */
   lifetimeDeadline?(handle: SandboxHandle): number | undefined;
+  /** Checks whether the backend still knows this prepared Researcher. */
+  researcherAvailable?(handle: SandboxHandle): Promise<boolean>;
   destroy(handle: SandboxHandle): Promise<void>;
+  /** Removes a previously audited Researcher VM by its exact creation ID. */
+  reapResearcher?(sandboxId: string): Promise<void>;
 }
 
 /** Fixed diagnostics contain no backend output, guest arguments or host paths. */
