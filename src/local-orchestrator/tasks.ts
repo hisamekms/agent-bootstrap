@@ -37,6 +37,7 @@ import {
 import {
   hasDerivedLockConflict,
   deliveredEnvironmentDigest,
+  EnvironmentScopeError,
   hostCheckArchiveDigest,
   readHostCheckArchive,
   taskEnvironmentPlan,
@@ -57,6 +58,7 @@ import {
 import { safeErrorClass } from "./execution-display.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
 import {
+  failureHasPaths,
   type PathViolation,
   type PathViolationReason,
 } from "./path-violations.ts";
@@ -1603,7 +1605,10 @@ export async function runTask(
           // An unknown thrown value may have an unreadable constructor.
         }
       }
-      if (error instanceof WorkerScopeViolationError)
+      if (
+        error instanceof WorkerScopeViolationError ||
+        error instanceof EnvironmentScopeError
+      )
         preflightViolations = error.violations;
       if (error instanceof WorkerNeedsScopeError)
         scopeRequest = error.scopeRequest;
@@ -1841,8 +1846,9 @@ export async function runTask(
       if (worker.failure || !worker.value) {
         code = worker.failure ?? "host-error";
         if (worker.actorFailure) failureExecutionId = worker.executionId;
-        rejectedPaths =
-          code === "path-violation" ? worker.rejectedPaths : undefined;
+        rejectedPaths = failureHasPaths(code)
+          ? worker.rejectedPaths
+          : undefined;
         if (code === "path-violation" || code === "invalid-commit-subject")
           continue;
         break;
@@ -2040,7 +2046,7 @@ export async function runTask(
   store.failTask(
     task.id,
     code,
-    code === "path-violation" ? rejectedPaths : undefined,
+    failureHasPaths(code) ? rejectedPaths : undefined,
     missingEnvironmentRole,
     failureExecutionId,
   );

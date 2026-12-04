@@ -157,7 +157,11 @@ import {
   operatorInstructionFile,
 } from "../operator-instruction.ts";
 import { slowSampleLimit } from "./slow-execution.ts";
-import { readPathViolations, type PathViolation } from "./path-violations.ts";
+import {
+  failureHasPaths,
+  readPathViolations,
+  type PathViolation,
+} from "./path-violations.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, lstatSync, openSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -11466,7 +11470,7 @@ ${result.tail}`,
         code?: string;
         rejectedPaths?: unknown;
       };
-      if (data?.code === "path-violation")
+      if (failureHasPaths(data?.code))
         return readPathViolations(data.rejectedPaths);
     });
   }

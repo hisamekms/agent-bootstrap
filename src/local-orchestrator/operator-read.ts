@@ -60,6 +60,7 @@ import {
   countYourTurn,
   environmentMissingReason,
   environmentUpdateDisabledReason,
+  environmentUpdateOutOfScopeNext,
   failureGuide,
   failureLabel,
   researcherUnavailable,
@@ -87,7 +88,11 @@ import {
   type ProposalScreenedField,
 } from "./proposal-screening.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
-import { readPathViolations, type PathViolation } from "./path-violations.ts";
+import {
+  failureHasPaths,
+  readPathViolations,
+  type PathViolation,
+} from "./path-violations.ts";
 import { scopeApprovalEvidence } from "./scope-approval.ts";
 import {
   candidateDiffStat,
@@ -1510,6 +1515,10 @@ function taskFailureNext(
       );
     case "env-update-disabled":
       return environmentUpdateDisabledReason;
+    case "env-update-out-of-scope":
+      return taskId
+        ? environmentUpdateOutOfScopeNext(store.taskPathViolations(taskId))
+        : undefined;
     case "verification-infrastructure":
       return verificationInfrastructureReason;
   }
@@ -2012,10 +2021,9 @@ export function operatorTask(
   );
   const context = taskContext(store, goalId, now, byTask, id);
   const timing = context.timings.get(id);
-  const rejectedPaths =
-    timing?.failureCode === "path-violation"
-      ? store.taskPathViolations(id)
-      : undefined;
+  const rejectedPaths = failureHasPaths(timing?.failureCode)
+    ? store.taskPathViolations(id)
+    : undefined;
   const usage = store.taskUsage(id);
   const packageDiff = store.taskPackageDiff(id);
   const executions = store
@@ -2572,7 +2580,7 @@ function operatorProblemRows(
         store.taskSupersedeDraft(task.id) && { supersedeDraft: true as const }),
     };
     const rejectedPaths =
-      row.code === "path-violation" && row.rejectedPathsJson !== null
+      failureHasPaths(row.code) && row.rejectedPathsJson !== null
         ? readPathViolations(JSON.parse(row.rejectedPathsJson))
         : undefined;
     if (executionId && row.code === "path-violation") {

@@ -36,6 +36,7 @@ import {
   operatorTask,
   readWorkerNote,
   readScopeRequest,
+  screenPathViolations,
 } from "./operator-read.ts";
 import {
   isWithheld,
@@ -468,12 +469,19 @@ export async function readTaskFailure(
     code === "worker-path-rules-too-large" ||
     code === "env-missing" ||
     code === "env-update-disabled" ||
+    code === "env-update-out-of-scope" ||
     code === "verification-infrastructure" ||
     isCodexFailureCode(code);
   const next =
     (showFailureNext ? failure?.next : undefined) ??
     (guide.fix === "host-setup" ? guide.steps : undefined);
   const replacementHint = guide.fix === "change-task" ? guide.ask : undefined;
+  const missingPaths =
+    code === "env-update-out-of-scope"
+      ? (
+          await screenPathViolations(store.taskPathViolations(id), options.scan)
+        )?.map(({ path }) => path)
+      : undefined;
   const scopeRequest = options.stateDirectory
     ? await readScopeRequest(options.stateDirectory, task, options.scan)
     : undefined;
@@ -506,6 +514,7 @@ export async function readTaskFailure(
         }),
         ...(next && { next }),
         ...(scopeRequest && { scopeRequest }),
+        ...(missingPaths?.length && { missingPaths }),
         ...(code === "no-changes" && {
           workerNote: options.stateDirectory
             ? await readWorkerNote(options.stateDirectory, task, options.scan)

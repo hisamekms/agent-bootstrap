@@ -6,6 +6,7 @@ import type { HostPort } from "../egress-policy.ts";
 export type EnvironmentOperation = "build" | "resolve" | "update" | "outdated";
 export type EnvironmentFailure =
   | "env-update-disabled"
+  | "env-update-out-of-scope"
   | "env-missing"
   | "env-fetch-failed"
   | "env-lock-mismatch"

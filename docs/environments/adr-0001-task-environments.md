@@ -159,6 +159,16 @@ agent-bootstrap changes.
 - Task updates and automatic resolution need `environment.autoBuild`
   in private configuration. A declared update without it fails with
   `env-update-disabled` before any VM starts.
+- **2026-12-05.** A declared update covers the adapter key files
+  (`bun.lock` and every workspace `package.json`) for the Provisioner, even
+  when the Task paths omit them. The journal records the changed key
+  files outside the Task paths as `implicitPaths` on
+  `environment.updated` or `environment.executor-base`. The Executor gains
+  no new scope: the candidate still passes the usual scope checks, where
+  these files are `environment-key` scope growth. When the scope-growth
+  policy would deny a changed key file (scope growth off, a human rule or a
+  human-review path), the Task fails with `env-update-out-of-scope` before
+  the Executor starts and lists the paths to add.
 
 **Locks are derived files.**
 
@@ -188,7 +198,8 @@ so this path needs no new channel.
   attempt and row budgets than a task VM, because package managers open
   many connections at once.
 - **Failure codes.** `env-missing`, `env-fetch-failed`, `env-lock-mismatch`,
-  `env-build-failed`, `env-update-disabled` and `env-lock-missing` (a warning).
+  `env-build-failed`, `env-update-disabled`, `env-update-out-of-scope` and
+  `env-lock-missing` (a warning).
 - **doctor.** It shows the environment state for each target (current,
   stale or missing), its key, and whether locks exist.
 - **Task detail.** It shows the declared update, the environment key and

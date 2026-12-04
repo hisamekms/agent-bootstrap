@@ -5,7 +5,17 @@ import {
   parseLsTree,
   type TreeEntry,
 } from "../workspace-tree.ts";
-import type { CredentialScanner } from "./credential-scan.ts";
+import {
+  builtInCredentialScanner,
+  type CredentialScanner,
+} from "./credential-scan.ts";
+import { ClaudeRunError } from "./claude-errors.ts";
+import {
+  boundedPathViolation,
+  MAX_PATH_VIOLATIONS,
+  type PathViolation,
+  type PathViolationReason,
+} from "./path-violations.ts";
 import { DeclarationError } from "../environments/declarations.ts";
 import {
   isBunProfile,
@@ -54,6 +64,42 @@ import { allowsPath, type DeclaredEnvironmentUpdate } from "./model.ts";
 import type { OrchestratorStore } from "./store.ts";
 
 const buildWaitMs = 5 * 60 * 1000;
+
+/**
+ * A dependency update would change files outside the Task's paths that the
+ * host does not cover implicitly. `violations` are screened for display.
+ */
+export class EnvironmentScopeError extends EnvironmentError {
+  readonly violations: PathViolation[];
+
+  constructor(violations: PathViolation[]) {
+    super("env-update-out-of-scope");
+    this.violations = violations;
+  }
+}
+
+async function screenedViolations(
+  entries: readonly (readonly [string, PathViolationReason | undefined])[],
+  scan: CredentialScanner,
+) {
+  const violations: PathViolation[] = [];
+  for (const [path, reason] of entries.slice(0, MAX_PATH_VIOLATIONS)) {
+    let display = path;
+    try {
+      await scan(path);
+    } catch (error) {
+      if (
+        !(error instanceof ClaudeRunError) ||
+        error.code !== "credential-leak"
+      )
+        throw error;
+      display = "[withheld]";
+    }
+    violations.push(boundedPathViolation(display, false, reason));
+  }
+  await scan(JSON.stringify(violations));
+  return violations;
+}
 
 export type TaskEnvironmentOptions = {
   readonly profile?: ProfileLockEntry | undefined;
@@ -595,11 +641,13 @@ export function taskEnvironmentPlan({
     startingTree: string,
     result: Awaited<ReturnType<NonNullable<typeof environment>["mutate"]>>,
     message: string,
-    allowLock = false,
+    // An update passes the key files it covers instead of the lock grant.
+    allowed: boolean | ReadonlySet<string> = false,
   ) => {
     const changed = result.changedPaths ?? [];
     if (!changed.length) return startingTree;
-    assertAllowed(changed, allowLock);
+    if (typeof allowed === "boolean") assertAllowed(changed, allowed);
+    else await updateScope(changed, allowed);
     const entries = await treeEntries(git, startingTree);
     const changes: TreeChange[] = changed.map((path) => {
       const bytes =
@@ -639,9 +687,51 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
     envOptions,
     candidateProfile,
   )?.image.slice(-64);
-  const validateUpdatePaths = async (commit: string) => {
-    const { keyFiles } = await bunAdapter.layout(await readTree(commit));
-    assertAllowed(keyFiles);
+  // An update declaration covers the adapter's key files (bun.lock and every
+  // workspace manifest) for the host-side Provisioner only. The candidate
+  // still passes the normal scope checks, where these files are
+  // environment-key scope growth like any other Executor change.
+  const updateKeyFiles = async (commit: string) =>
+    new Set((await bunAdapter.layout(await readTree(commit))).keyFiles);
+  const updated = (candidate: string, changedPaths: readonly string[]) => {
+    const implicitPaths = changedPaths.filter(
+      (path) => !allowsPath(paths, path),
+    );
+    return {
+      candidate,
+      changedPaths,
+      ...(implicitPaths.length > 0 && { implicitPaths }),
+    };
+  };
+  const updateScope = async (
+    changed: readonly string[],
+    keyFiles: ReadonlySet<string>,
+  ) => {
+    const implicitPaths = changed.filter((path) => !allowsPath(paths, path));
+    const review = new Set(
+      implicitPaths.length ? store.matchHumanReviewPaths(implicitPaths) : [],
+    );
+    const denied: (readonly [string, PathViolationReason | undefined])[] = [];
+    for (const path of implicitPaths) {
+      if (!keyFiles.has(path)) {
+        denied.push([path, undefined]);
+        continue;
+      }
+      // Fail before the Executor when the scope-growth check would deny it.
+      const policy = store.scopeGrowthPolicy(task, path);
+      const reason: PathViolationReason | undefined = policy.disabled
+        ? "scope-growth-off"
+        : review.has(path)
+          ? "human-review"
+          : policy.humanRule
+            ? "human-rule"
+            : undefined;
+      if (reason) denied.push([path, reason]);
+    }
+    if (denied.length)
+      throw new EnvironmentScopeError(
+        await screenedViolations(denied, scan ?? builtInCredentialScanner),
+      );
   };
   return {
     ...(environment && {
@@ -658,10 +748,10 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
       ) {
         const env = requireEnvironment();
         envOptions!.requireAudit(id);
-        await validateUpdatePaths(base);
+        const keyFiles = await updateKeyFiles(base);
         if (previous) {
-          assertAllowed(previous.changedPaths);
-          return previous;
+          await updateScope(previous.changedPaths, keyFiles);
+          return updated(previous.candidate, previous.changedPaths);
         }
         if (!isBunProfile(candidateProfile)) throw new EnvironmentError();
         const result = await env.mutate(
@@ -676,8 +766,9 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
           base,
           result,
           "Environment prepared by Provisioner",
+          keyFiles,
         );
-        return { candidate, changedPaths: result.changedPaths ?? [] };
+        return updated(candidate, result.changedPaths ?? []);
       },
     }),
     ...(environment &&
@@ -820,7 +911,8 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
           // This only builds a private workspace. The new candidate must earn
           // and journal its own scope grants on the new base.
           const allowLock = stale.grantedPaths.includes(bunAdapter.lockPath);
-          assertAllowed([bunAdapter.lockPath], allowLock);
+          // An update declaration covers bun.lock; writeEnvironment checks it.
+          if (!declaration) assertAllowed([bunAdapter.lockPath], allowLock);
           const changes = await replayChanges(git, plan, bunAdapter.lockPath);
           const message = await candidateMessage(stale.candidate);
           const startingTree = changes.length
@@ -832,7 +924,9 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
                 "environment",
               )
             : base;
-          if (declaration) await validateUpdatePaths(startingTree);
+          const keyFiles = declaration
+            ? await updateKeyFiles(startingTree)
+            : undefined;
           if (!isBunProfile(candidateProfile)) throw new EnvironmentError();
           const result = await environment.mutate(
             candidateProfile,
@@ -846,7 +940,7 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
             startingTree,
             result,
             message,
-            allowLock,
+            keyFiles ?? allowLock,
           );
           if (candidate === base) throw new GitIntegrationError("stale-base");
           // Also prepare the rebased environment when no Verification suite is configured.
@@ -857,7 +951,10 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
             executionId: id,
           });
           held.release();
-          return { candidate, changedPaths: result.changedPaths ?? [] };
+          const changedPaths = result.changedPaths ?? [];
+          return declaration
+            ? updated(candidate, changedPaths)
+            : { candidate, changedPaths };
         },
       }),
     ...(isBunProfile(executorProfile) && {

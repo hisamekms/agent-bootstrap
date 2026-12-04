@@ -82,6 +82,7 @@ import {
   readOperatorProblems,
 } from "../src/local-orchestrator/operator-read.ts";
 import {
+  failureGuide,
   failureLabel,
   verificationInfrastructureReason,
   workerNoChangesReason,
@@ -9508,7 +9509,8 @@ for (const scenario of [
   "resolve disabled without suite",
   "update",
   "update disabled",
-  "update workspace excluded",
+  "update workspace implicit",
+  "update out of scope",
   "update audit unavailable",
   "invalid manifest",
   "candidate invalid manifest",
@@ -9536,7 +9538,9 @@ for (const scenario of [
       const resolveDisabled = scenario === "resolve disabled without suite";
       const resolves =
         scenario === "resolve" || scenario === "resolve without suite";
-      const excludedWorkspace = scenario === "update workspace excluded";
+      const workspaceUpdate =
+        scenario === "update workspace implicit" ||
+        scenario === "update out of scope";
       const updating = scenario.startsWith("update");
       const successful = scenario === "build" || workspace || resolves;
       const update = {
@@ -9553,8 +9557,8 @@ for (const scenario of [
       const manifest =
         scenario === "invalid manifest"
           ? '{"workspaces":false}'
-          : excludedWorkspace
-            ? '{"name":"fixture","workspaces":["packages/*"]}'
+          : workspaceUpdate
+            ? '{"name":"fixture","workspaces":["packages/*"],"dependencies":{"@fixture/a":"^1.0.0"}}'
             : updating
               ? '\uFEFF{"name":"fixture","dependencies":{"@fixture/a":"^1.0.0"}}'
               : '{"name":"fixture"}';
@@ -9563,13 +9567,19 @@ for (const scenario of [
         : updating
           ? manifest.replace("^1.0.0", "^2.0.0")
           : '{"name":"candidate"}';
-      const packageManifest = '{"name":"a"}';
+      const packageManifest = workspaceUpdate
+        ? '{"name":"a","dependencies":{"@fixture/a":"^1.0.0"}}'
+        : '{"name":"a"}';
+      const changedPackageManifest = packageManifest.replace(
+        "^1.0.0",
+        "^2.0.0",
+      );
       const bunLock = '{"lockfileVersion":1,"packages":{}}';
       const changedLock =
         '{"lockfileVersion":1,"packages":{"@fixture/a":["@fixture/a@2.0.0"]}}';
       writeFileSync(join(repoRoot, "package.json"), manifest);
       writeFileSync(join(repoRoot, "bun.lock"), bunLock);
-      if (excludedWorkspace) {
+      if (workspaceUpdate) {
         mkdirSync(join(repoRoot, "packages/a"), { recursive: true });
         writeFileSync(
           join(repoRoot, "packages/a/package.json"),
@@ -9596,6 +9606,8 @@ for (const scenario of [
         noSuite ? { integration: "agent" } : undefined,
         "bun",
       );
+      if (scenario === "update out of scope")
+        store.setScopeGrowth("off", "cli", goalId);
       const taskId = task(store, goalId, {
         profile: "bun",
         ...(updating && { environment: { update } }),
@@ -9613,7 +9625,7 @@ for (const scenario of [
       const digest = "a".repeat(64);
       const keyFor = async (
         content: string,
-        workspace = false,
+        workspaceManifest: string | undefined,
         lock = bunLock,
       ) =>
         (
@@ -9622,7 +9634,9 @@ for (const scenario of [
               paths: [
                 "bun.lock",
                 "package.json",
-                ...(workspace ? ["packages/a/package.json"] : []),
+                ...(workspaceManifest === undefined
+                  ? []
+                  : ["packages/a/package.json"]),
               ],
               async read(path) {
                 return Buffer.from(
@@ -9630,7 +9644,7 @@ for (const scenario of [
                     ? lock
                     : path === "package.json"
                       ? content
-                      : packageManifest,
+                      : workspaceManifest!,
                 );
               },
             },
@@ -9640,11 +9654,11 @@ for (const scenario of [
         ).key;
       const baseKey = await keyFor(
         scenario === "invalid manifest" ? '{"name":"fixture"}' : manifest,
-        excludedWorkspace,
+        workspaceUpdate ? packageManifest : undefined,
       );
       const candidateKey = await keyFor(
         changedManifest,
-        workspace,
+        workspace || workspaceUpdate ? changedPackageManifest : undefined,
         resolves || updating ? changedLock : bunLock,
       );
       const entry = (
@@ -9662,6 +9676,9 @@ for (const scenario of [
       const updatedArchive = writeWorkspaceTar([
         entry("node_modules", "directory"),
         entry("node_modules/updated", "file", "updated"),
+        ...(workspaceUpdate
+          ? [entry("packages/a/node_modules", "directory")]
+          : []),
       ]);
       if (!executorMiss)
         await cache.publish(
@@ -9772,6 +9789,15 @@ for (const scenario of [
                             ? '{"dependencies":{"@fixture/a":"^2.0.0"},"name":"fixture"}\n'
                             : changedManifest,
                         ),
+                        ...(workspaceUpdate
+                          ? [
+                              entry(
+                                "packages/a/package.json",
+                                "file",
+                                changedPackageManifest,
+                              ),
+                            ]
+                          : []),
                       ])
                     : resource.endsWith("bun.lock")
                       ? changedLock
@@ -9831,6 +9857,16 @@ for (const scenario of [
                 ).toString(),
                 changedLock,
               );
+              if (workspaceUpdate) {
+                const workspaceEntry = tree.find(
+                  ({ path }) => path === "packages/a/package.json",
+                );
+                assert.ok(workspaceEntry);
+                assert.equal(
+                  Buffer.from(workspaceEntry.data).toString(),
+                  changedPackageManifest,
+                );
+              }
               assert.ok(cache.get(candidateKey));
             } else {
               assert.deepEqual(
@@ -9906,13 +9942,17 @@ for (const scenario of [
                         ),
                       ]
                     : []),
-                  ...(workspace
+                  ...(workspace || workspaceUpdate
                     ? [
                         entry(
                           "packages/a/package.json",
                           "file",
-                          packageManifest,
+                          changedPackageManifest,
                         ),
+                      ]
+                    : []),
+                  ...(workspace
+                    ? [
                         entry(
                           "packages/a/node_modules/generated",
                           "file",
@@ -10013,7 +10053,33 @@ for (const scenario of [
       const detail = operatorTask(store, taskId)!;
       if (updating) {
         assert.deepEqual(detail.environment, { update });
-        if (scenario !== "update") {
+        if (scenario === "update out of scope") {
+          assert.equal(detail.status, "failed");
+          assert.equal(detail.failure?.code, "env-update-out-of-scope");
+          assert.deepEqual(detail.failure?.rejectedPaths, [
+            {
+              path: "packages/a/package.json",
+              symlink: false,
+              reason: "scope-growth-off",
+            },
+          ]);
+          assert.match(
+            detail.failure?.next ?? "",
+            /packages\/a\/package\.json/,
+          );
+          assert.equal(workerRuns + verifyRuns + reviewerRuns, 0);
+          assert.ok(provisionerCommands > 0);
+          assert.deepEqual(operations, ["update"]);
+          assert.equal(
+            failureGuide("env-update-out-of-scope").fix,
+            "change-task",
+          );
+          return;
+        }
+        if (
+          scenario === "update disabled" ||
+          scenario === "update audit unavailable"
+        ) {
           assert.equal(
             workerRuns + verifyRuns + reviewerRuns + provisionerCommands,
             0,
@@ -10022,9 +10088,7 @@ for (const scenario of [
             detail.failure?.code,
             scenario === "update disabled"
               ? "env-update-disabled"
-              : excludedWorkspace
-                ? "env-lock-mismatch"
-                : "host-error",
+              : "host-error",
           );
           if (scenario === "update disabled")
             assert.match(detail.failure?.next ?? "", /environment.autoBuild/);
@@ -10053,7 +10117,14 @@ for (const scenario of [
           ({ kind }) => kind === "environment.updated",
         );
         assert.ok(updated?.kind === "environment.updated");
-        assert.deepEqual(updated.changedPaths, ["bun.lock", "package.json"]);
+        const changedPaths = [
+          "bun.lock",
+          "package.json",
+          ...(workspaceUpdate ? ["packages/a/package.json"] : []),
+        ];
+        assert.deepEqual(updated.changedPaths, changedPaths);
+        if (workspaceUpdate)
+          assert.deepEqual(updated.implicitPaths, ["packages/a/package.json"]);
         assert.match(
           String(
             command(
@@ -10087,7 +10158,7 @@ for (const scenario of [
                   kind === "environment.finished" &&
                   role === "Provisioner" &&
                   JSON.stringify(detail).includes(
-                    '"changedPaths":["bun.lock","package.json"]',
+                    `"changedPaths":${JSON.stringify(changedPaths)}`,
                   ),
               ),
           );
@@ -10096,6 +10167,13 @@ for (const scenario of [
         }
         const [firstProposal] = store.pendingIntegrations();
         assert.ok(firstProposal?.kind === "integration");
+        if (workspaceUpdate) {
+          assert.deepEqual(firstProposal.content.changedPaths, changedPaths);
+          const grant = store
+            .taskScopeGrants(taskId, firstProposal.content)
+            .find(({ path }) => path === "packages/a/package.json");
+          assert.ok(grant?.categories.includes("environment-key"));
+        }
         store.decide(firstProposal.id, {
           decision: "reject",
           digest: firstProposal.digest,
@@ -10117,6 +10195,7 @@ for (const scenario of [
           {
             candidate: updated.candidate,
             changedPaths: updated.changedPaths,
+            ...(workspaceUpdate && { implicitPaths: updated.implicitPaths }),
           },
         );
         return;
