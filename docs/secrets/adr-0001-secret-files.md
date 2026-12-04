@@ -319,7 +319,7 @@ accepted.
 
 ### S11. Concierge を秘密ファイル方式で動かす
 
-- Status: proposed（承認後に実装する）
+- Status: accepted（2026-12-04 承認。実装はこれから）
 - Date: 2026-12-04
 
 現在は `claude.auth: external` で私的な暗号化ボリュームを読み書きで
