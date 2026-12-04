@@ -4,6 +4,7 @@ import {
   MODEL_COMMAND_TIMEOUT_MS,
   permitsProviderHeader,
   SANDBOX_COMMAND_INPUT_LIMIT,
+  workerHumanPathRulesPrompt,
   workerScopeRequestInstruction,
   type SandboxCommand,
   type SandboxProvider,
@@ -712,14 +713,7 @@ $(cat /review/operator-instruction.txt)"
     fi`
       : "";
   const humanPathRules =
-    worker && task.scopeRequest
-      ? `if test -f /review/human-path-rules.json; then
-      test "$(wc -c < /review/human-path-rules.json)" -le 65536
-      prompt="$prompt
-Human path rules from the host (human-path-rules.json, JSON data):
-$(cat /review/human-path-rules.json)"
-    fi`
-      : "";
+    worker && task.scopeRequest ? workerHumanPathRulesPrompt : "";
   const usageOutput =
     worker && (task.reportWorkerUsage || configWorker || secretFile)
       ? `if test "$(wc -c < /tmp/claude-out.json)" -le 65536; then

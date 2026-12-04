@@ -9,6 +9,7 @@ import { escapeTerminalControls } from "./analysis.ts";
 import {
   workerNoChangesReason,
   workerNeedsScopeReason,
+  workerPathRulesTooLargeReason,
 } from "./operator-attention.ts";
 
 export function safeErrorClass(value: unknown): string | undefined {
@@ -60,20 +61,22 @@ export function executionDisplay(result: unknown): {
       ? workerNoChangesReason
       : code === "needs-scope"
         ? workerNeedsScopeReason
-        : isCodexFailureCode(code)
-          ? codexFailureActions[code]
-          : isInstructionLayerCode(code) &&
-              "next" in result &&
-              isInstructionLayerNext(result.next)
-            ? result.next
-            : "next" in result &&
-                typeof result.next === "string" &&
-                (code === "secret-test-required" ||
-                  code === "env-missing" ||
-                  (code === "env-build-failed" &&
-                    result.next === declarationFailureNote))
+        : code === "worker-path-rules-too-large"
+          ? workerPathRulesTooLargeReason
+          : isCodexFailureCode(code)
+            ? codexFailureActions[code]
+            : isInstructionLayerCode(code) &&
+                "next" in result &&
+                isInstructionLayerNext(result.next)
               ? result.next
-              : undefined;
+              : "next" in result &&
+                  typeof result.next === "string" &&
+                  (code === "secret-test-required" ||
+                    code === "env-missing" ||
+                    (code === "env-build-failed" &&
+                      result.next === declarationFailureNote))
+                ? result.next
+                : undefined;
   return {
     ...project,
     code: escapeTerminalControls(boundField(code)),

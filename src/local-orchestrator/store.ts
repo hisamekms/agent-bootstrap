@@ -3170,42 +3170,94 @@ export class OrchestratorStore {
     return this.#read(() => this.#scopeGrowthPolicy(task, path, diffSize));
   }
 
+  scopeGrowthRules(task: ReturnType<typeof taskRecord>) {
+    return this.#read(() => {
+      const { rules, ...policy } = this.#scopeGrowthRules(task);
+      return {
+        ...policy,
+        rules: rules.map(({ gate, action, conditions, bindsScopeGrowth }) => ({
+          gate,
+          action,
+          conditions,
+          bindsScopeGrowth,
+        })),
+      };
+    });
+  }
+
+  #scopeGrowthRules(task: ReturnType<typeof taskRecord>) {
+    const project = this.#scopeGrowthProject();
+    const scopeGrowthOff =
+      project.scopeGrowth === "off" ||
+      this.#scopeGrowthGoal(task.goalId) === "off";
+    const taskRegistrationHuman =
+      task.content.policies?.["task-registration"] === "human";
+    const maxTokens = task.content.budgets.maxTokens;
+    if (scopeGrowthOff || taskRegistrationHuman)
+      return {
+        scopeGrowthOff,
+        taskRegistrationHuman,
+        maxTokens,
+        gates: [],
+        rules: [],
+      };
+
+    const goal = goalRecord(required(this.#goal(task.goalId)));
+    const layers = this.#goalLayers(goal.content);
+    const explicit = this.#explicitDefaults();
+    const taskOverride = this.#taskPolicyOverride(task.id);
+    const gates = RULE_GATES.map((gate) => {
+      const fallback = resolvePolicy(
+        gate,
+        explicit.includes(gate) ? { defaults: layers.defaults } : layers,
+      );
+      return {
+        gate,
+        fallback,
+        task: gate === "integration" ? taskOverride : ("rule" as const),
+        goal: this.#goalPolicyOverride(task.goalId, gate),
+        goalBindsScopeGrowth: this.#scopeGrowthGoalBinding(task.goalId, gate),
+        defaultBindsScopeGrowth:
+          gate === "task-registration" &&
+          fallback.source === "default" &&
+          project.bindsScopeGrowth,
+      };
+    });
+    return {
+      scopeGrowthOff,
+      taskRegistrationHuman,
+      maxTokens,
+      category: this.#plannerCategory(task),
+      gates,
+      rules: this.#rules().filter(({ enabled }) => enabled),
+    };
+  }
+
   #scopeGrowthPolicy(
     task: ReturnType<typeof taskRecord>,
     path: string,
     diffSize?: DiffSize,
   ) {
-    const project = this.#scopeGrowthProject();
-    const disabled =
-      project.scopeGrowth === "off" ||
-      this.#scopeGrowthGoal(task.goalId) === "off";
-    if (disabled || task.content.policies?.["task-registration"] === "human")
+    const {
+      scopeGrowthOff: disabled,
+      taskRegistrationHuman,
+      maxTokens,
+      category,
+      gates,
+      rules,
+    } = this.#scopeGrowthRules(task);
+    if (disabled || taskRegistrationHuman)
       return { disabled, humanRule: !disabled, unmarkedUniformGate: false };
-
-    const goal = goalRecord(required(this.#goal(task.goalId)));
-    const layers = this.#goalLayers(goal.content);
-    const explicit = this.#explicitDefaults();
-    const rules = this.#rules();
     const facts: RuleFacts = {
       paths: [path],
-      maxTokens: task.content.budgets.maxTokens,
-      category: this.#plannerCategory(task),
+      maxTokens,
+      category,
       ...(diffSize && { diffSize }),
     };
-    const taskOverride = this.#taskPolicyOverride(task.id);
     let humanRule = false;
     let unmarkedUniformGate = false;
-    for (const gate of RULE_GATES) {
-      const setting = resolveDelegation(gate, {
-        fallback: resolvePolicy(
-          gate,
-          explicit.includes(gate) ? { defaults: layers.defaults } : layers,
-        ),
-        task: taskOverride,
-        goal: this.#goalPolicyOverride(task.goalId, gate),
-        rules,
-        facts,
-      });
+    for (const { gate, ...settings } of gates) {
+      const setting = resolveDelegation(gate, { ...settings, rules, facts });
       if (setting.policy !== "human") continue;
       const rule = rules.find(({ id }) => id === setting.ruleId);
       if (
@@ -3222,8 +3274,8 @@ export class OrchestratorStore {
         const binds = rule
           ? rule.bindsScopeGrowth
           : setting.source === "operator-goal"
-            ? this.#scopeGrowthGoalBinding(task.goalId, gate)
-            : setting.source === "default" && project.bindsScopeGrowth;
+            ? settings.goalBindsScopeGrowth
+            : settings.defaultBindsScopeGrowth;
         humanRule ||= !!binds;
         unmarkedUniformGate ||= !binds;
       }

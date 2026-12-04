@@ -53,6 +53,7 @@ import {
   taskLifetimeMs,
   VERIFICATION_TAIL_LIMIT,
   WORKER_COMMIT_MESSAGE_BYTES,
+  WORKER_HUMAN_PATH_RULES_LIMIT,
   WORKER_SCOPE_REQUEST_LIMIT,
   type SandboxCommand,
   type SandboxFile,
@@ -437,6 +438,7 @@ type Plan = {
       readonly privatePatterns: readonly string[];
     };
     readonly protectedPaths: readonly string[];
+    readonly scopeGrowthOff: boolean;
   };
   readonly scopeGrowthGoalPaths?: readonly string[];
   readonly scopeGrants?: (pin: PinnedCandidate) => readonly ScopeGrant[];
@@ -836,6 +838,14 @@ function latestPin(events: IntegrationEvent[], target: string) {
   return { pin, review: review.review, run: review.run };
 }
 
+export class WorkerPathRulesTooLargeError extends Error {
+  readonly code = "worker-path-rules-too-large";
+
+  constructor() {
+    super("Worker human-path-rules.json exceeds 64 KiB");
+  }
+}
+
 /** Host-only authority. Worker, Reviewer and verification get separate VMs.
  * The caller of decide must enforce the host approval policy. */
 export class ReviewedIntegration {
@@ -1233,6 +1243,9 @@ export class ReviewedIntegration {
     const filesWithRules = [...files];
     if (rules) {
       const json = JSON.stringify(rules);
+      const bytes = Buffer.from(json);
+      if (bytes.byteLength > WORKER_HUMAN_PATH_RULES_LIMIT)
+        throw new WorkerPathRulesTooLargeError();
       await (this.#plan.scanCandidate ?? builtInCredentialScanner)(
         json,
         ...rules.humanReview.defaults,
@@ -1241,7 +1254,7 @@ export class ReviewedIntegration {
       );
       filesWithRules.push({
         path: "human-path-rules.json",
-        bytes: Buffer.from(json),
+        bytes,
       });
     }
     return [

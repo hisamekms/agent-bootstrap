@@ -17,6 +17,22 @@ export const DEFAULT_HUMAN_REVIEW_PATHS = Object.freeze([
   ".agent-bootstrap/project.json",
   ".agent-bootstrap/actors",
   ACTOR_INSTRUCTION_DIRECTORY,
+  ".claude/",
+  ".mcp.json",
+  "CLAUDE.md",
+  ".envrc",
+  ".husky/",
+  "lefthook.yml",
+  ".lefthook.yml",
+  // An exact entry can replace the directory that contains these settings.
+  ".vscode",
+  ".vscode/tasks.json",
+  ".vscode/settings.json",
+  ".circleci/",
+  ".gitlab-ci.yml",
+  ".buildkite/",
+  ".pre-commit-config.yaml",
+  ".devcontainer/",
 ] as const);
 
 function matchesDefault(path: string) {
@@ -24,7 +40,7 @@ function matchesDefault(path: string) {
   return DEFAULT_HUMAN_REVIEW_PATHS.some((path) => {
     const pattern = foldTreePath(path);
     return pattern.endsWith("/")
-      ? key.startsWith(pattern)
+      ? key === pattern.slice(0, -1) || key.startsWith(pattern)
       : key === pattern ||
           (path === AGENTS_INSTRUCTION_PATH && key.startsWith(pattern + "/"));
   });

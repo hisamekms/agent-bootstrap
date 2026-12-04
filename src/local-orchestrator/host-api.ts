@@ -463,6 +463,7 @@ export async function readTaskFailure(
     isInstructionLayerCode(code) ||
     code === "no-changes" ||
     code === "needs-scope" ||
+    code === "worker-path-rules-too-large" ||
     code === "env-missing" ||
     code === "env-update-disabled" ||
     code === "verification-infrastructure" ||

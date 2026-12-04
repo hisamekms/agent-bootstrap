@@ -148,7 +148,7 @@ export function buildGoalPullRequest(
   goal: Goal,
   head: string,
   publishTitle?: string,
-  changedPaths: readonly string[] = [],
+  changedPaths: readonly string[] | null = [],
 ) {
   const { title, description, acceptance } = goal.content;
   const tasks = store.listTasks(goal.id);
@@ -165,11 +165,14 @@ Goal ${goal.ref} · ${goal.id}
 ### 受け入れ条件
 
 `;
-  const outsideGoal = changedPaths.filter(
+  const outsideGoal = (changedPaths ?? []).filter(
     (path) => !allowsPath(goal.content.scope.paths, path),
   );
   let scopeSection = "";
-  if (outsideGoal.length) {
+  if (changedPaths === null) {
+    scopeSection =
+      "\n\nPR 作成時に Goal の範囲外の変更一覧を取得できませんでした。\n";
+  } else if (outsideGoal.length) {
     scopeSection = "\n\n## Goal の範囲外の変更（グレー）\n\n";
     for (const [index, path] of outsideGoal.entries()) {
       const line = `    ${escapeTerminalControls(path)}\n`;
@@ -179,6 +182,7 @@ Goal ${goal.ref} · ${goal.id}
       }
       scopeSection += line;
     }
+    scopeSection += "\nこの一覧は PR 作成時点の差分です。\n";
   }
   const taskHeading = "\n\n## Task 一覧\n\n";
   const omitted = tasks.length - shown.length;
@@ -1658,23 +1662,29 @@ export class GoalPublisher {
         }
       }
 
-      const goalBase =
-        current.baseCommit ?? this.#store.goalIntegrationBase(id);
-      const text = !record.pr
-        ? buildGoalPullRequest(
-            this.#store,
-            current,
-            head,
-            title,
-            goalBase
-              ? localGoalChangedPaths(
-                  join(this.#directory, "repository.git"),
-                  goalBase,
-                  head,
-                )
-              : [],
-          )
-        : undefined;
+      let text: ReturnType<typeof buildGoalPullRequest> | undefined;
+      if (!record.pr) {
+        let changedPaths: readonly string[] | null = null;
+        try {
+          const goalBase =
+            current.baseCommit ?? this.#store.goalIntegrationBase(id);
+          if (goalBase)
+            changedPaths = localGoalChangedPaths(
+              join(this.#directory, "repository.git"),
+              goalBase,
+              head,
+            );
+        } catch {
+          // The advisory list is optional when the local comparison fails.
+        }
+        text = buildGoalPullRequest(
+          this.#store,
+          current,
+          head,
+          title,
+          changedPaths,
+        );
+      }
       if (text) {
         try {
           const key = createHash("sha256")

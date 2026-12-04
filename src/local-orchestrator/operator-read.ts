@@ -1970,6 +1970,7 @@ export function operatorTask(
   const failureNote =
     timing?.failureCode === "env-build-failed" ||
     timing?.failureCode === "invalid-commit-subject" ||
+    timing?.failureCode === "worker-path-rules-too-large" ||
     isInstructionLayerCode(timing?.failureCode)
       ? executions.find(({ code }) => code === timing.failureCode)?.next
       : undefined;

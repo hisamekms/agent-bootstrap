@@ -11,6 +11,7 @@ import {
 import {
   isSafeCredentialVariable,
   workerCommitMessageBudget,
+  workerHumanPathRulesPrompt,
   workerScopeRequestInstruction,
   WORKER_MESSAGE_PATH,
   type SandboxCommand,
@@ -354,7 +355,8 @@ In tree mode you may create /tmp/agent-bootstrap and write a short commit messag
         }"${
           task.scopeRequest
             ? `'
-${workerScopeRequestInstruction}'`
+${workerScopeRequestInstruction}'
+    ${workerHumanPathRulesPrompt}`
             : ""
         }
     ${exec} --dangerously-bypass-approvals-and-sandbox -C /workspace ${options.reportWorkerResult ? '-o "$codex_report" ' : ""}"$prompt" ${

@@ -988,8 +988,8 @@ The host can grant a Worker candidate paths outside the Task plan. The
 Goal scope states the intended work. Workplace shows the granted paths and
 gray categories in Task detail and the integration diff. Grants outside the
 Goal scope record `goal-scope-outside`. The host rechecks current rules before
-integration. The Reviewer and PR description list changes outside the Goal
-scope so they get attention.
+integration. The Reviewer sees changes outside the Goal scope. The PR
+description shows the list from the diff at PR creation when available.
 
 Use `policy scope-growth off` in the operator CLI to disable scope growth for
 the project, or add `--goal <goal-id>` to disable it for one Goal. Use

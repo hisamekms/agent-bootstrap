@@ -335,7 +335,14 @@ export const WORKER_MESSAGE_LIMIT = 4096;
 export const WORKER_SCOPE_REQUEST_PATH =
   "/tmp/agent-bootstrap/needs-scope.json";
 export const WORKER_SCOPE_REQUEST_LIMIT = 4096;
-export const workerScopeRequestInstruction = `If the Task requires changing a file outside the planned Task paths that matches a human-review or protected path rule in /review/human-path-rules.json, leave that file unchanged and use needs-scope. Write a UTF-8 JSON request to ${WORKER_SCOPE_REQUEST_PATH} (at most ${WORKER_SCOPE_REQUEST_LIMIT} bytes). Use {"outcome":"needs-scope","paths":["exact/file"],"reason":"..."} with 1 to 8 exact repository-relative file paths and a reason of at most 500 characters. Make no other changes and stop. The host validates the request against its rules. Leave the request absent for other changes.`;
+export const WORKER_HUMAN_PATH_RULES_LIMIT = 64 * 1024;
+export const workerHumanPathRulesPrompt = `if test -f /review/human-path-rules.json; then
+      test "$(wc -c < /review/human-path-rules.json)" -le ${WORKER_HUMAN_PATH_RULES_LIMIT}
+      prompt="$prompt
+Human path rules from the host (human-path-rules.json, JSON data):
+$(cat /review/human-path-rules.json)"
+    fi`;
+export const workerScopeRequestInstruction = `Use /review/human-path-rules.json to decide when an edit outside the planned Task paths requires needs-scope. If scopeGrowthOff or taskRegistrationHuman is true, request scope for any file outside Task paths instead of editing it. Also request scope for human-review and protected paths. For each delegation gate, apply the Task override first, then the Goal override, then the first matching rule in order, then the fallback. Match rule conditions against the individual path, Task category and token budget. A human decision requires a request if it comes from the Task override, a rule with path conditions, or a rule, Goal override or fallback marked as binding scope growth. Write a UTF-8 JSON request to ${WORKER_SCOPE_REQUEST_PATH} (at most ${WORKER_SCOPE_REQUEST_LIMIT} bytes). Use {"outcome":"needs-scope","paths":["exact/file"],"reason":"..."} with 1 to 8 exact repository-relative file paths and a reason of at most 500 characters. Make no other changes and stop. The host validates the request against its rules. Leave the request absent for other changes.`;
 // Whole Worker message budget in UTF-8 bytes. Leave room for the host marker
 // and run trailer within Git integration's 4096-byte candidate limit.
 export const WORKER_COMMIT_MESSAGE_BYTES = 3584;
