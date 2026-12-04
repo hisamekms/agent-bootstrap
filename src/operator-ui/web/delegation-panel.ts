@@ -255,11 +255,7 @@ const pathFields = [
   ["pathsExclude", "除外するパス（1 行に 1 パターン）"],
 ] as const;
 const numberFields = [
-  [
-    "maxTokens",
-    "予算の最大トークン数（Planner の計画値）",
-    "task-registration",
-  ],
+  ["maxTokens", "予算の最大トークン数（計画値）", "task-registration"],
   ["maxChangedLines", "最大変更行数", "integration"],
   ["maxChangedFiles", "最大変更ファイル数", "integration"],
 ] as const;
@@ -268,7 +264,7 @@ function describeConditions(conditions: RuleConditions) {
   const entries = [
     ...pathFields.map(([key, label]) => [key, label.split("（")[0]] as const),
     ...numberFields,
-    ["categories", "Planner の申告カテゴリー"] as const,
+    ["categories", "計画で申告されたカテゴリー"] as const,
   ];
   return entries.flatMap(([key, label]) => {
     const value = conditions[key];
@@ -367,7 +363,7 @@ function ruleForm(
   const categoryRow = document.createElement("fieldset");
   categoryRow.className = "policy-categories";
   categoryRow.append(
-    textElement("legend", "Planner の申告カテゴリー（絞り込み）"),
+    textElement("legend", "計画で申告されたカテゴリー（絞り込み）"),
   );
   for (const { category, input } of categoryFields)
     categoryRow.append(labeled(category, input));
@@ -375,11 +371,7 @@ function ruleForm(
   const submit = textElement("button", "ルールを保存");
   submit.type = "submit";
   submit.className = "btn primary";
-  fields.append(
-    categoryRow,
-    submit,
-    action("キャンセル", "cancel-rule", cancel),
-  );
+  fields.append(categoryRow, submit, action("戻る", "cancel-rule", cancel));
   form.append(fields);
   form.addEventListener("submit", (event) => {
     event.preventDefault();

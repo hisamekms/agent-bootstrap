@@ -1,4 +1,5 @@
 import { group } from "./dom.ts";
+import { workStateIcon, workStateLabel, type WorkState } from "./work-state.ts";
 
 const paths = {
   flag: "M5 21V3h14l-3 5 3 5H5",
@@ -12,6 +13,9 @@ const paths = {
   external: "M7 17 17 7M9 7h8v8",
   check: "m5 12 4 4L19 6",
   cross: "m6 6 12 12M18 6 6 18",
+  failed: "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0zM9 9l6 6m0-6-6 6",
+  sparkle: "M12 2l2.5 7.5L22 12l-7.5 2.5L12 22l-2.5-7.5L2 12l7.5-2.5z",
+  more: "M7 12a1 1 0 1 1-2 0 1 1 0 0 1 2 0zm6 0a1 1 0 1 1-2 0 1 1 0 0 1 2 0zm6 0a1 1 0 1 1-2 0 1 1 0 0 1 2 0z",
   file: "M6 3h8l4 4v14H6zM14 3v5h4M9 12h6m-6 4h6",
   tasks: "M6 3h14v14M3 7h14v14H3zM6 12l2 2 4-4",
   folder: "M3 6h7l2 3h9v11H3z",
@@ -67,4 +71,11 @@ export function visual(
   node.setAttribute("aria-label", label);
   node.title = label;
   return node;
+}
+
+export function workStateMark(
+  state: WorkState,
+  label: string = workStateLabel(state),
+) {
+  return visual(workStateIcon(state), label, `work-state ${state}`);
 }

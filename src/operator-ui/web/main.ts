@@ -482,7 +482,7 @@ if (channel) {
   if (deviceStatus === "unpaired") showPairing();
   if (deviceStatus === "unavailable") {
     const screen = element("pairing");
-    const button = action("再試行", "retry-host", () => void checkHost());
+    const button = action("やり直す", "retry-host", () => void checkHost());
     const retry = retryWithBackoff(() => void checkHost());
     checkConnection = () => void checkHost();
     workplace.hidden = true;
