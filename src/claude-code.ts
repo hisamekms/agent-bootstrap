@@ -16,6 +16,7 @@ import { readClaudeInstructionLayers } from "./instruction-layers-guest.ts";
 import {
   RESEARCH_MCP_TOOL,
   RESEARCH_MCP_GUEST_PATH,
+  RESEARCH_MCP_OUTPUT_TOKENS,
   RESEARCH_TOOL_INSTRUCTION,
   RESEARCH_TOOL_TIMEOUT_MS,
   RESEARCH_REPORT_MAX_BYTES,
@@ -316,9 +317,6 @@ ${
     : ""
 }`;
 }
-
-/** Fits a maximum research report and its sources after framing. */
-export const RESEARCH_MCP_OUTPUT_TOKENS = 100_000;
 
 const researcherHome = "/tmp/agent-bootstrap-research-home";
 const researcherConfig = "/tmp/agent-bootstrap-research-config";
