@@ -5391,7 +5391,11 @@ test("Workplace output language is audited and clearing restores the file settin
   });
   const revision = store.activityRevision();
   assert.throws(
-    () => store.setOutputLanguage("fr" as "en", "cli"),
+    () => store.setOutputLanguage("fr" as "en", "operator-ui"),
+    ContractError,
+  );
+  assert.throws(
+    () => store.setOutputLanguage("ja", "cli" as "operator-ui"),
     ContractError,
   );
   assert.equal(store.activityRevision(), revision);
@@ -5403,7 +5407,7 @@ test("Workplace output language is audited and clearing restores the file settin
   store = OrchestratorStore.open(filename, null);
   store.configureOutputLanguage(config);
   assert.equal(store.outputLanguage(), "ja");
-  store.setOutputLanguage(null, "cli");
+  store.setOutputLanguage(null, "operator-ui");
   assert.deepEqual(store.outputLanguageSettings(), {
     workplace: null,
     config,
@@ -5415,7 +5419,7 @@ test("Workplace output language is audited and clearing restores the file settin
       .filter(({ kind }) => kind === "project.output-language-set")
       .map(({ data }) => data),
     [
-      { before: "ja", language: null, origin: "cli" },
+      { before: "ja", language: null, origin: "operator-ui" },
       { before: "ja", language: "ja", origin: "operator-ui" },
       { before: null, language: "ja", origin: "operator-ui" },
     ],
@@ -5436,7 +5440,7 @@ test("Workplace output language is audited and clearing restores the file settin
   assert.deepEqual(exported, [
     { before: null, language: "ja", origin: "operator-ui" },
     { before: "ja", language: "ja", origin: "operator-ui" },
-    { before: "ja", language: null, origin: "cli" },
+    { before: "ja", language: null, origin: "operator-ui" },
   ]);
 });
 

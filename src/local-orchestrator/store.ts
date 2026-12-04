@@ -7,7 +7,11 @@ import {
   type ScopeGrowthFacts,
 } from "./scope-growth.ts";
 import { matchesTreePaths } from "../workspace-tree.ts";
-import { OUTPUT_LANGUAGES, type OutputLanguage } from "../output-language.ts";
+import {
+  isOutputLanguage,
+  OUTPUT_LANGUAGES,
+  type OutputLanguage,
+} from "../output-language.ts";
 import {
   SIGNAL_ABORT_REASONS,
   type RecycleReason,
@@ -2789,21 +2793,22 @@ export class OrchestratorStore {
   }
 
   #latestOutputLanguage(): OutputLanguage | null {
-    return (
-      this.#db
-        .query<{ language: OutputLanguage | null }>(
-          `SELECT json_extract(data, '$.language') AS language FROM events
+    // Recorded events are trusted, but read only the closed set into prompts.
+    const latest = this.#db
+      .query<{ language: unknown }>(
+        `SELECT json_extract(data, '$.language') AS language FROM events
            WHERE subject_kind = 'project' AND subject_id = 'project'
              AND kind = 'project.output-language-set'
            ORDER BY rowid DESC LIMIT 1`,
-        )
-        .get()?.language ?? null
-    );
+      )
+      .get()?.language;
+    return isOutputLanguage(latest) ? latest : null;
   }
 
-  setOutputLanguage(language: OutputLanguage | null, origin: SettingsOrigin) {
+  // Only Workplace sets the language. There is no CLI command for it.
+  setOutputLanguage(language: OutputLanguage | null, origin: "operator-ui") {
     if (language !== null) oneOf(language, OUTPUT_LANGUAGES);
-    oneOf(origin, ["cli", "operator-ui"]);
+    oneOf(origin, ["operator-ui"]);
     this.#write((at) => {
       const before = this.#latestOutputLanguage();
       this.#event(at, "project.output-language-set", "project", "project", {

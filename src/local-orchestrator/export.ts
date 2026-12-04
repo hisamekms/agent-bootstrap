@@ -164,7 +164,7 @@ function eventFields(kind: unknown, data: Row) {
       return {
         language: known(data.language, OUTPUT_LANGUAGES),
         before: known(data.before, OUTPUT_LANGUAGES),
-        origin: known(data.origin, ["cli", "operator-ui"]),
+        origin: known(data.origin, ["operator-ui"]),
       };
     case "session.instruction-layers":
       return instructionFields(data.instructionLayers, "Concierge");
