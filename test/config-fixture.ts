@@ -24,8 +24,13 @@ export function configEnv(
   return env;
 }
 
+// Commands such as commit and fetch start a detached `git maintenance run
+// --auto`, which creates and removes objects/maintenance.lock while a test
+// copies the object directory. Fixtures never need maintenance.
+const noMaintenance = ["-c", "maintenance.auto=false", "-c", "gc.auto=0"];
+
 export function fixtureGit(dir: string, ...args: string[]) {
-  return execFileSync("/usr/bin/git", args, {
+  return execFileSync("/usr/bin/git", [...noMaintenance, ...args], {
     cwd: dir,
     env: {
       PATH: "/usr/bin:/bin",

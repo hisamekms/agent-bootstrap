@@ -116,18 +116,27 @@ function coversCredentialSpans(
   );
 }
 
+/**
+ * The built-in check alone, synchronously, for a host write that must
+ * screen inside its own validation. It fails closed: input too large to
+ * check counts as a match.
+ */
+export function builtInCredentialMatch(...sources: CredentialSources) {
+  if (sources.reduce((size, item) => size + item.length, 0) > maxScanSize)
+    return true;
+  return sources.some((source) =>
+    builtInMatch(
+      typeof source === "string" ? source : new TextDecoder().decode(source),
+    ),
+  );
+}
+
 export const builtInCredentialScanner: CredentialScanner = async (
   ...sources
 ) => {
   if (sources.reduce((size, item) => size + item.length, 0) > maxScanSize)
     throw new CredentialScanIncomplete();
-  if (
-    sources.some((source) =>
-      builtInMatch(
-        typeof source === "string" ? source : new TextDecoder().decode(source),
-      ),
-    )
-  )
+  if (builtInCredentialMatch(...sources))
     throw new ClaudeRunError("credential-leak");
 };
 

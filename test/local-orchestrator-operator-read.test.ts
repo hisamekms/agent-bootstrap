@@ -48,7 +48,10 @@ import {
   type ReviewFindings,
 } from "../src/local-orchestrator/operator-read.ts";
 import { taskJournal } from "../src/local-orchestrator/tasks.ts";
-import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
+import {
+  orchestratorFixture,
+  seedLegacyTaskText,
+} from "./local-orchestrator-fixture.ts";
 import { expireFirstScanTimer } from "./scan-timer.ts";
 import { remoteGoalBranch } from "../src/publish/journal.ts";
 import { isProposal } from "../src/operator-ui/web/protocol.ts";
@@ -1127,7 +1130,7 @@ test("proposal detail returns checked scope and screens each model field before 
     {
       title: "Task",
       goalId,
-      description: synthetic,
+      description: "legacy-description",
       acceptance: ["First\r\nSecond\nThird\tline"],
       actor: "Executor",
       profile: "base",
@@ -1137,6 +1140,7 @@ test("proposal detail returns checked scope and screens each model field before 
     },
     host,
   );
+  seedLegacyTaskText(state.filename, "legacy-description", synthetic);
   const taskDetail = await operatorProposal(store, state.root, task.id);
   assert.ok(isProposal(taskDetail));
   assert.partialDeepStrictEqual(taskDetail, {

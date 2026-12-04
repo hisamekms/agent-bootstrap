@@ -993,18 +993,44 @@ test("supersede credential-scans added paths and each supplied text field before
   const fakeToken = "sk-ant-" + "x".repeat(28);
   using db = new Database(state.filename);
   const before = counts(db);
+  // A configured scanner adds patterns; it never replaces the built-in check.
+  for (const scan of [undefined, async () => {}])
+    for (const input of [
+      { addedPaths: [`src/${fakeToken}.txt`] },
+      { addedPaths: [], description: fakeToken },
+      { addedPaths: [], acceptance: [fakeToken] },
+    ]) {
+      const { confirm, revision } = store.previewSupersedeTask(task, input);
+      await assert.rejects(
+        store.supersedeTask(
+          task,
+          { ...input, confirm, revision },
+          "operator-ui",
+          scan,
+        ),
+        { code: "scope-grant-credential" },
+      );
+    }
+  assert.deepEqual(counts(db), before);
+});
+
+test("a Concierge supersede draft refuses credential-like text before writing", () => {
+  using state = orchestratorFixture("lo-supersede-");
+  const { store } = state;
+  const id = register(store, goal(store));
+  assert.ok(store.claimTask(id));
+  store.failTask(id, "no-changes");
+  const session = store.startSession("Concierge", "fixture").id;
+  const fakeToken = "sk-ant-" + "x".repeat(28);
   for (const input of [
     { addedPaths: [`src/${fakeToken}.txt`] },
     { addedPaths: [], description: fakeToken },
     { addedPaths: [], acceptance: [fakeToken] },
-  ]) {
-    const { confirm, revision } = store.previewSupersedeTask(task, input);
-    await assert.rejects(
-      store.supersedeTask(task, { ...input, confirm, revision }, "operator-ui"),
-      { code: "scope-grant-credential" },
-    );
-  }
-  assert.deepEqual(counts(db), before);
+  ])
+    assert.throws(() => store.draftTaskSupersede(id, input, session), {
+      code: "credential-leak",
+    });
+  assert.equal(store.taskSupersedeDraft(id), undefined);
 });
 
 test("v15 rebuilds Task retirements from events when reopening v14", async () => {

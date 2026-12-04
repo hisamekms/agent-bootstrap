@@ -54,7 +54,10 @@ import {
   answerManyFromPanel,
   parsePanelAnswer,
 } from "../src/local-orchestrator/proposal-answer.ts";
-import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
+import {
+  orchestratorFixture,
+  seedLegacyTaskText,
+} from "./local-orchestrator-fixture.ts";
 import { fixtureGit, initConfigRepo } from "./config-fixture.ts";
 import { PublishError } from "../src/publish/port.ts";
 import { remoteGoalBranch } from "../src/publish/journal.ts";
@@ -2636,7 +2639,8 @@ test("operator API keeps default problem.list scans scoped to replies with findi
   const { state, options, path } = socketFixture();
   using fixture = state;
   const title = "Check sk-ant-" + "a".repeat(32);
-  const { failed } = readFixture(fixture.store, title);
+  const { failed } = readFixture(fixture.store, "Legacy title");
+  seedLegacyTaskText(fixture.filename, "Legacy title", title);
   const api = await listenOperatorApi(options).catch((error: unknown) => {
     if (
       typeof error === "object" &&
@@ -2671,7 +2675,8 @@ test("operator API withholds findings without failing problem.list on an unrelat
   using fixture = state;
   const { store } = fixture;
   const title = "Check sk-ant-" + "a".repeat(32);
-  const { failed, reviewed, startReview } = readFixture(store, title);
+  const { failed, reviewed, startReview } = readFixture(store, "Legacy title");
+  seedLegacyTaskText(fixture.filename, "Legacy title", title);
   store.finishExecution(startReview(reviewed), "failed", {
     code: "review-concern",
     rawAnswer: "Check the update order.",
