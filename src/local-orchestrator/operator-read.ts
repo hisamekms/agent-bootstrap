@@ -2850,6 +2850,9 @@ export type TaskTimelineInputs = {
 };
 
 const timelineWaitReasons: Readonly<Record<string, string>> = {
+  "monitor-undelivered": "Monitor で届けた知らせが読まれなかったため",
+  "monitor-write-failed": "Monitor 用の知らせを書けなかったため",
+  "signal-covered": "ほかの知らせで既に届いていたため",
   "operator-active": "あなたが 2 分以内に入力していたため",
   "output-active": "Concierge が出力中だったため",
   "concierge-executing": "Concierge の依頼した実行が動いていたため",
@@ -3587,7 +3590,13 @@ export function taskTimeline(inputs: TaskTimelineInputs): TaskTimeline {
       }
       case "concierge.task-failure-signal":
         if (data.outcome === "delivered")
-          add(at, { tone: "neutral", text: "Concierge に失敗を知らせた" });
+          add(at, {
+            tone: "neutral",
+            text:
+              data.delivery === "monitor"
+                ? "Concierge に失敗を知らせた（Monitor）"
+                : "Concierge に失敗を知らせた",
+          });
         else if (data.outcome === "aborted")
           add(at, {
             tone: "waiting",

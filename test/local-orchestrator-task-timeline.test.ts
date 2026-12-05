@@ -103,9 +103,15 @@ test("the Task record groups events by attempt with origins, Concierge reasons a
     "task-failure",
   );
   const signalId = "a".repeat(32);
-  store.recordConciergeTaskFailureSignal(sessionId, signalId, "pending");
+  store.recordConciergeTaskFailureSignal(
+    sessionId,
+    signalId,
+    "pending",
+    undefined,
+    "monitor",
+  );
   store.recordConciergeTaskFailureSignal(sessionId, signalId, "submitted");
-  assert.ok(store.takeConciergeTaskFailureNotice(sessionId));
+  assert.ok(store.takeConciergeTaskFailureNotice(sessionId, signalId));
 
   // Attempt 2: the Concierge retries with its reason; the environment fails.
   const channel = store.authorizeConciergeAction({
@@ -212,7 +218,7 @@ test("the Task record groups events by attempt with origins, Concierge reasons a
       ["AI の実行が失敗で終わった", "neutral"],
       [oldest!.events[3]!.text, "failed"],
       ["Concierge への知らせを待たせた", "waiting"],
-      ["Concierge に失敗を知らせた", "neutral"],
+      ["Concierge に失敗を知らせた（Monitor）", "neutral"],
     ],
   );
   assert.equal(oldest!.events[4]!.note, "あなたが 2 分以内に入力していたため");

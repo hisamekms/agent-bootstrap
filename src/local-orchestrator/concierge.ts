@@ -1,3 +1,7 @@
+import {
+  createConciergeEventChannel,
+  type ConciergeEventChannel,
+} from "./concierge-events.ts";
 import { lifetimeHandoffDue, type HandoffDue } from "./memory.ts";
 import { CONCIERGE_RECYCLE_ABORT } from "./concierge-recycle.ts";
 import { setTimeout as delay } from "node:timers/promises";
@@ -239,6 +243,7 @@ export interface ConciergeDeps {
   readonly retainSecret?: Parameters<typeof withActorSecret>[7];
   readonly readSecret?: Parameters<typeof withActorSecret>[6];
   readonly openSecretDelivery?: typeof openSecretFileDelivery;
+  readonly createEventChannel?: typeof createConciergeEventChannel;
   readonly attachConsole?: typeof attachConciergeConsole;
   readonly recordSecretRefusal?: (
     invocationId: string,
@@ -299,6 +304,10 @@ export interface ConciergeOptions {
   readonly workplaceHandoffDue?: () => HandoffDue | undefined;
   readonly onSandboxStarted?: (startedAt: number, lifetimeMs: number) => void;
   readonly terminal?: ConciergeTerminalHub;
+  readonly onEventChannel?: (
+    channel: ConciergeEventChannel | undefined,
+    setupFailed?: boolean,
+  ) => void;
   readonly onTerminalReady?: () => void;
   readonly onTerminalEnded?: () => void;
   readonly onRunnerDrain?: (
@@ -1246,6 +1255,26 @@ export async function startConcierge(
       options.conciergeActions ?? config.concierge?.actions ?? [],
       options.conciergeActionsLaunch,
     );
+    const recoveryActions =
+      actions.enabled && actions.groups.includes("recovery");
+    let channel: ConciergeEventChannel | undefined;
+    let monitorSetupFailed = false;
+    if (conciergeVariable && recoveryActions) {
+      try {
+        channel = (deps.createEventChannel ?? createConciergeEventChannel)({
+          dir: join(snapshotDir, "events"),
+          sessionId,
+          store,
+        });
+      } catch {
+        monitorSetupFailed = true;
+        try {
+          store.recordConciergeMonitor(sessionId, "disabled", {
+            reason: "setup-failed",
+          });
+        } catch {}
+      }
+    }
     if (actions.enabled)
       deps.note?.(
         `Concierge actions are on (${actions.groups.join(", ")}). Workplace lists each action and can stop them.`,
@@ -1259,6 +1288,7 @@ export async function startConcierge(
       config.secretEnv?.[conciergeVariable]?.research === true;
     server = await (deps.listen ?? HostApiServer.listen)({
       ...(scan ? { scan } : {}),
+      ...(channel && { monitor: channel }),
       ...(conciergeVariable && {
         secretFile: {
           delivery: () => secretDelivery,
@@ -1334,7 +1364,8 @@ export async function startConcierge(
         ...options,
         mode,
         outputLanguage: outputLanguage?.language,
-        recoveryActions: actions.enabled && actions.groups.includes("recovery"),
+        recoveryActions,
+        monitor: channel !== undefined,
         secretResearch,
       },
       conciergeAuth,
@@ -1402,6 +1433,8 @@ export async function startConcierge(
       researchCallerDeadline = performance.now() + lifetime;
       options.onSandboxStarted?.(sandboxStartedAt, lifetime);
       options.signal?.throwIfAborted();
+      if (channel || monitorSetupFailed)
+        options.onEventChannel?.(channel, monitorSetupFailed);
       return host.runConcierge(
         {
           sandbox: {
@@ -1415,7 +1448,12 @@ export async function startConcierge(
             interactive: {
               vsock: { hostPath: socket, port: CONCIERGE_MCP_PORT },
               snapshotDir: mountDir,
-              ...(conciergeVariable ? { secretFile: true } : { stateVolume }),
+              ...(conciergeVariable
+                ? {
+                    secretFile: true,
+                    ...(channel && { eventsDir: channel.dir }),
+                  }
+                : { stateVolume }),
             },
           },
         },
@@ -1475,6 +1513,10 @@ export async function startConcierge(
         cleanupErrors.push(code);
       }
     };
+    if (conciergeVariable)
+      await cleanup("concierge-event-channel-end-failed", () =>
+        options.onEventChannel?.(undefined),
+      );
     if (!options.workplaceSignal || options.workplaceSignal.aborted)
       await cleanup("concierge-operator-drain-failed", () =>
         options.stopOperatorWrites?.(),

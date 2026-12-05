@@ -1,4 +1,8 @@
 import {
+  CONCIERGE_EVENTS_GUEST,
+  CONCIERGE_WATCH_COMMAND,
+} from "../concierge-events-guest.ts";
+import {
   configRoot,
   layerFile,
   loadConfig,
@@ -74,6 +78,7 @@ export function managedClaudeSettings(
         ...(secretFile
           ? [
               "Bash",
+              `Monitor(${CONCIERGE_WATCH_COMMAND})`,
               ...["Read", "Grep", "Glob"].map((tool) => `${tool}(//repo/**)`),
             ]
           : []),
@@ -126,7 +131,12 @@ export function managedClaudeSettings(
               ],
               allowWrite: [SECRET_TOOL_DIRS.tmp],
               denyWrite: concierge
-                ? ["/repo", ...mounts, "/etc/claude-code"]
+                ? [
+                    "/repo",
+                    ...mounts,
+                    "/etc/claude-code",
+                    CONCIERGE_EVENTS_GUEST,
+                  ]
                 : gitPaths,
             },
           },

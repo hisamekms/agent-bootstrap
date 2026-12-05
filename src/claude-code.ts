@@ -1,3 +1,4 @@
+import { conciergeWatchInstall } from "./concierge-events-guest.ts";
 import {
   CLAUDE_ENVIRONMENT_SETUP,
   isSafeCredentialVariable,
@@ -436,7 +437,7 @@ function inertGitEnv(directory: string): string {
 
 const secretGitEnv = inertGitEnv("/workspace");
 
-export const CLAUDE_CONCIERGE_SECRET_TOOLS = "Bash,Read,Grep,Glob";
+export const CLAUDE_CONCIERGE_SECRET_TOOLS = "Bash,Read,Grep,Glob,Monitor";
 
 /** Set up a fresh Concierge guest and hand its dedicated config mount to the CLI user. */
 export function claudeConciergeSecretSetup(configPath: string): string {
@@ -448,6 +449,7 @@ export function claudeConciergeSecretSetup(configPath: string): string {
   return `${claudeCodeGuestSetup(undefined, "alpine", true)}
     ${secretManagedSetup}
     ${secretAgentSetup}
+    ${conciergeWatchInstall()}
     claude_home=${SECRET_TOOL_DIRS.home}
     claude_tmp=${SECRET_TOOL_DIRS.tmp}
     claude_config=${configPath}

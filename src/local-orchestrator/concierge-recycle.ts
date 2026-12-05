@@ -1,10 +1,14 @@
-import { randomBytes } from "node:crypto";
 import type { AuditInput } from "../audit.ts";
 import { isSandboxCancellation } from "../sandbox-runtime.ts";
 import type {
   ConciergeTerminalHub,
   SignalBlockReason,
 } from "./concierge-terminal.ts";
+import {
+  conciergeEventLine,
+  newSignalId,
+  type ConciergeEventChannel,
+} from "./concierge-events.ts";
 import type { ScreenUntrustedReason } from "./terminal-screen.ts";
 import { lifetimeHandoffWindow, type HandoffDue } from "./memory.ts";
 import type { OrchestratorStore } from "./store.ts";
@@ -17,18 +21,14 @@ const echoWaitMs = 5000;
 const echoSettleMs = 500;
 const quietMs = 30_000;
 const failurePollMs = 15_000;
+const monitorDeliveryMs = 3 * minute;
+const monitorPollMs = 5_000;
 const failureVerifyPollMs = 250;
 const failureRetryMs = 5 * minute;
 // Leave the Concierge a quiet period after one wake-up before the next.
 const failureSpacingMs = 2 * minute;
 // Tell the operator when a due task-failure signal stays blocked this long.
 const failureStuckMs = 5 * minute;
-
-function newSignalId() {
-  return Array.from(randomBytes(16), (byte) =>
-    String.fromCharCode(97 + (byte >> 4), 97 + (byte & 15)),
-  ).join("");
-}
 
 export const CONCIERGE_RECYCLE_ABORT = Symbol("Concierge recycle");
 
@@ -45,6 +45,9 @@ export const SIGNAL_ABORT_REASONS = [
   "submit-failed",
   "session-ended",
   "screen-untrusted",
+  "monitor-undelivered",
+  "monitor-write-failed",
+  "signal-covered",
 ] as const;
 
 export type SignalAbortReason = (typeof SIGNAL_ABORT_REASONS)[number];
@@ -63,6 +66,11 @@ export type TaskFailureSignalBlockReason =
 export interface ConciergeLifecycleStatus {
   state: "running" | "recycling" | "stopped";
   automaticSignalEnabled: boolean;
+  monitor?: {
+    armed: boolean;
+    armedUntil?: string;
+    lastDelivery?: "monitor" | "paste";
+  };
   lastSignalOutcome?: "submitted" | `aborted:${SignalAbortReason}`;
   signalAbortCounts?: Partial<Record<SignalAbortReason, number>>;
   signalBlockReasons?: SignalBlockReason[];
@@ -98,6 +106,10 @@ export interface ConciergeSessionOptions {
   recycleHandoffDue(): HandoffDue | undefined;
   onSession(id: string): void;
   onSandboxStarted(startedAt: number, lifetimeMs: number): void;
+  onEventChannel(
+    channel: ConciergeEventChannel | undefined,
+    setupFailed?: boolean,
+  ): void;
   onTerminalReady(): void;
   onTerminalEnded(): void;
   onRunnerDrain(drain: Promise<void>, lifetimeExpired: boolean): void;
@@ -122,7 +134,10 @@ type Journal = Pick<
   Partial<
     Pick<
       OrchestratorStore,
-      "conciergeTaskFailureSignalDue" | "recordConciergeTaskFailureSignal"
+      | "conciergeTaskFailureSignalDue"
+      | "recordConciergeTaskFailureSignal"
+      | "conciergeTaskFailureSignalDelivered"
+      | "conciergeTaskFailureSignalCovered"
     >
   >;
 
@@ -165,6 +180,8 @@ export function createConciergeRecycleController({
   const { now, schedule } = clock;
   const iso = (at: number) => new Date(at).toISOString();
   const automaticSignalEnabled = mode === "auto";
+  let channel: ConciergeEventChannel | undefined;
+  let lastFailureDelivery: "monitor" | "paste" | undefined;
   let status: ConciergeLifecycleStatus = {
     state: "recycling",
     automaticSignalEnabled,
@@ -226,7 +243,18 @@ export function createConciergeRecycleController({
   }
 
   return {
-    status: () => status,
+    status(): ConciergeLifecycleStatus {
+      if (!channel) return status;
+      const until = channel.armedUntil();
+      return {
+        ...status,
+        monitor: {
+          armed: until !== undefined,
+          ...(until !== undefined && { armedUntil: iso(until) }),
+          ...(lastFailureDelivery && { lastDelivery: lastFailureDelivery }),
+        },
+      };
+    },
     restart(): RestartError | undefined {
       if (signal.aborted) return "workplace-stopping";
       if (drainPending) return "concierge-drain-pending";
@@ -262,6 +290,8 @@ export function createConciergeRecycleController({
           let signalWait:
             { until: number; baseline: number; handoffAt?: number } | undefined;
           let failureVerifying: { id: string; until: number } | undefined;
+          let monitorWaiting: { id: string; until: number } | undefined;
+          let monitorSetupFailed = false;
           let failureRetryAt = 0;
           // One due episode: from a due signal until it is submitted or no
           // longer due.
@@ -346,6 +376,7 @@ export function createConciergeRecycleController({
                 id,
                 "aborted",
                 reason,
+                "paste",
               );
               return true;
             } catch {
@@ -427,9 +458,75 @@ export function createConciergeRecycleController({
             } catch {}
           }
 
+          function abortMonitor(
+            id: string,
+            reason: "undelivered" | "write-failed",
+          ) {
+            monitorWaiting = undefined;
+            const code = `monitor-${reason}` as const;
+            try {
+              store.recordConciergeTaskFailureSignal!(
+                sessionId!,
+                id,
+                "aborted",
+                code,
+                "monitor",
+              );
+            } catch {}
+            channel?.disarm(reason);
+            clearMonitor();
+            failureBlockedSince ??= now();
+            showFailureWait(code);
+          }
+
+          function clearMonitor() {
+            try {
+              channel?.clear();
+            } catch {}
+          }
+
+          function publishMonitor(
+            at: number,
+            activeChannel: ConciergeEventChannel,
+          ) {
+            const id = newSignalId();
+            const refs =
+              store.recordConciergeTaskFailureSignal!(
+                sessionId!,
+                id,
+                "pending",
+                undefined,
+                "monitor",
+              ) ?? [];
+            try {
+              activeChannel.publish(conciergeEventLine(id, refs));
+              store.recordConciergeTaskFailureSignal!(
+                sessionId!,
+                id,
+                "submitted",
+                undefined,
+                "monitor",
+              );
+            } catch {
+              abortMonitor(id, "write-failed");
+              return;
+            }
+            monitorWaiting = { id, until: at + monitorDeliveryMs };
+          }
+
+          function startFailurePolling() {
+            if (
+              !cancelFailureTimer &&
+              readyAt !== undefined &&
+              endedAt === undefined &&
+              (automaticSignalEnabled || channel || monitorSetupFailed) &&
+              store.conciergeTaskFailureSignalDue
+            )
+              cancelFailureTimer = schedule(failurePoll, failurePollMs);
+          }
+
           // Wake the Concierge after new Task failures while recovery actions
-          // are on. It uses the lifecycle signal's paste, echo check and
-          // operator-input guard, and never runs during the handoff window.
+          // are on, outside the handoff window.
           function failurePoll() {
             if (sessionSignal.aborted || !sessionId || endedAt !== undefined)
               return;
@@ -463,59 +560,92 @@ export function createConciergeRecycleController({
                   abortFailurePaste("echo-unverified");
                 else if (settledEcho) {
                   const { id } = failureVerifying;
-                  next = at + failurePollMs;
                   try {
-                    store.recordConciergeTaskFailureSignal?.(
-                      sessionId,
-                      id,
-                      "submitted",
-                    );
-                    terminal.submitLifecycleSignal();
-                    failureVerifying = undefined;
-                    failureRetryAt = at + failureSpacingMs;
-                    clearFailureWait();
+                    if (
+                      store.conciergeTaskFailureSignalCovered?.(sessionId, id)
+                    ) {
+                      abortFailurePaste("signal-covered");
+                    } else if (
+                      now() - terminal.activity.lastOutputAt <
+                      echoSettleMs
+                    ) {
+                      if (now() >= failureVerifying.until)
+                        abortFailurePaste("echo-unverified");
+                    } else {
+                      next = at + failurePollMs;
+                      store.recordConciergeTaskFailureSignal?.(
+                        sessionId,
+                        id,
+                        "submitted",
+                        undefined,
+                        "paste",
+                      );
+                      terminal.submitLifecycleSignal();
+                      failureVerifying = undefined;
+                      failureRetryAt = at + failureSpacingMs;
+                      lastFailureDelivery = "paste";
+                      clearFailureWait();
+                    }
                   } catch {
                     abortFailurePaste("submit-failed");
                   }
                 }
+              } else if (monitorWaiting) {
+                const { id, until } = monitorWaiting;
+                if (
+                  store.conciergeTaskFailureSignalDelivered?.(sessionId, id)
+                ) {
+                  monitorWaiting = undefined;
+                  clearMonitor();
+                  failureRetryAt = at + failureSpacingMs;
+                  lastFailureDelivery = "monitor";
+                  clearFailureWait();
+                } else if (at >= until) {
+                  abortMonitor(id, "undelivered");
+                } else {
+                  next = at + monitorPollMs;
+                }
               } else if (
-                automaticSignalEnabled &&
-                !verifying &&
-                !signalWait &&
-                !terminal.signalPending &&
+                (automaticSignalEnabled || channel || monitorSetupFailed) &&
                 at < handoffOpenAt &&
                 at >= failureRetryAt &&
                 canSignal()
               ) {
-                const wait = !store.conciergeTaskFailureSignalDue?.()
-                  ? undefined
-                  : failureWaitReason(at);
-                if (wait === undefined) {
+                if (!store.conciergeTaskFailureSignalDue?.()) {
                   if (
                     failureBlockReasons.size ||
                     failureBlockedSince !== undefined
                   )
                     clearFailureWait();
-                } else {
-                  // The episode lasts until a signal is submitted.
+                } else if (channel && channel.armedUntil() !== undefined) {
+                  publishMonitor(at, channel);
+                  if (monitorWaiting) next = at + monitorPollMs;
+                } else if (
+                  !verifying &&
+                  !signalWait &&
+                  !terminal.signalPending
+                ) {
+                  const wait = failureWaitReason(at);
                   failureBlockedSince ??= at;
-                  if (wait) noteFailureWait(wait);
-                }
-                if (wait === false) {
-                  const id = newSignalId();
-                  // Record the signal before its terminal input.
-                  store.recordConciergeTaskFailureSignal!(
-                    sessionId,
-                    id,
-                    "pending",
-                  );
-                  failureVerifying = { id, until: at + echoWaitMs };
-                  terminal.pasteLifecycleSignal(
-                    id,
-                    recordFailureAbort,
-                    "task-failure",
-                  );
-                  next = at + failureVerifyPollMs;
+                  if (wait) {
+                    noteFailureWait(wait);
+                  } else {
+                    const id = newSignalId();
+                    store.recordConciergeTaskFailureSignal!(
+                      sessionId,
+                      id,
+                      "pending",
+                      undefined,
+                      "paste",
+                    );
+                    failureVerifying = { id, until: at + echoWaitMs };
+                    terminal.pasteLifecycleSignal(
+                      id,
+                      recordFailureAbort,
+                      "task-failure",
+                    );
+                    next = at + failureVerifyPollMs;
+                  }
                 }
               }
             } catch {
@@ -746,6 +876,12 @@ export function createConciergeRecycleController({
                   Math.max(0, open - now()),
                 );
               },
+              onEventChannel(next, setupFailed = false) {
+                if (endedAt !== undefined) return;
+                channel = next;
+                monitorSetupFailed = setupFailed;
+                startFailurePolling();
+              },
               onTerminalReady() {
                 sessionSignal.throwIfAborted();
                 hasAttached = true;
@@ -783,17 +919,16 @@ export function createConciergeRecycleController({
                 if (freshRetry) retryFresh = false;
                 if (currentAttempt) terminal.finishRecycle();
                 else terminal.notice("terminal-ready");
-                if (
-                  automaticSignalEnabled &&
-                  store.conciergeTaskFailureSignalDue
-                )
-                  cancelFailureTimer = schedule(failurePoll, failurePollMs);
+                startFailurePolling();
               },
               onTerminalEnded() {
                 abortPaste("session-ended");
                 abortFailurePaste("session-ended");
                 cancelFailureTimer?.();
                 endedAt = now();
+                monitorWaiting = undefined;
+                channel = undefined;
+                lastFailureDelivery = undefined;
                 cancelTimer?.();
                 due = undefined;
               },
@@ -807,6 +942,9 @@ export function createConciergeRecycleController({
           } finally {
             cancelTimer?.();
             cancelFailureTimer?.();
+            monitorWaiting = undefined;
+            channel = undefined;
+            lastFailureDelivery = undefined;
             due = undefined;
           }
 

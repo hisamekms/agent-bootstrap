@@ -451,6 +451,12 @@ test("exports only recognized Concierge signal reason codes", () => {
       "scroll-region",
     );
     store.recordConciergeSignal(id, signalId, "aborted", "echo-unverified");
+    store.recordConciergeMonitor(id, "armed", {
+      armedUntil: new Date().toISOString(),
+    });
+    store.recordConciergeMonitor(id, "disarmed", { reason: "undelivered" });
+    store.recordConciergeMonitor(id, "disabled", { reason: "rearm-limit" });
+    store.recordConciergeMonitor(id, "disabled", { reason: "setup-failed" });
 
     const { Database } = createRequire(import.meta.url)("bun:sqlite");
     const raw = new Database(db);
@@ -458,6 +464,8 @@ test("exports only recognized Concierge signal reason codes", () => {
       for (const kind of [
         "concierge.signal-blocked",
         "concierge.signal-aborted",
+        "concierge.task-failure-signal",
+        "concierge.monitor",
       ])
         raw.run(
           `INSERT INTO events (id, at, kind, subject_kind, subject_id, session_id, data)
@@ -473,6 +481,14 @@ test("exports only recognized Concierge signal reason codes", () => {
             screenReason: "unknown-screen",
             row: "private text",
             signalId,
+            ...(kind === "concierge.task-failure-signal"
+              ? {
+                  outcome: "aborted",
+                  delivery: "monitor",
+                  reason: "monitor-write-failed",
+                  tasks: 1,
+                }
+              : { outcome: "unknown-outcome", reason: "unknown-reason" }),
           }),
         );
     } finally {
@@ -486,7 +502,7 @@ test("exports only recognized Concierge signal reason codes", () => {
         readFileSync(join(events, file), "utf8").trimEnd().split("\n"),
       )
       .map((line) => JSON.parse(line))
-      .filter(({ kind }) => kind.startsWith("concierge.signal-"))
+      .filter(({ kind }) => kind.startsWith("concierge."))
       .map(
         ({
           sequence: _sequence,
@@ -529,6 +545,14 @@ test("exports only recognized Concierge signal reason codes", () => {
         abort_reason: "echo-unverified",
         screen_reason: null,
       },
+      { kind: "concierge.monitor", outcome: "armed", reason: null },
+      { kind: "concierge.monitor", outcome: "disarmed", reason: "undelivered" },
+      { kind: "concierge.monitor", outcome: "disabled", reason: "rearm-limit" },
+      {
+        kind: "concierge.monitor",
+        outcome: "disabled",
+        reason: "setup-failed",
+      },
       {
         kind: "concierge.signal-blocked",
         signal: null,
@@ -540,6 +564,14 @@ test("exports only recognized Concierge signal reason codes", () => {
         abort_reason: null,
         screen_reason: null,
       },
+      {
+        kind: "concierge.task-failure-signal",
+        outcome: "aborted",
+        delivery: "monitor",
+        abort_reason: "monitor-write-failed",
+        tasks: 1,
+      },
+      { kind: "concierge.monitor", outcome: null, reason: null },
     ]);
   } finally {
     store.close();

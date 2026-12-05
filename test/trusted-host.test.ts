@@ -1761,7 +1761,7 @@ test("secret-file managed settings retain pre-S11 containment bytes for existing
   }
 });
 
-test("secret-file Concierge restores only sandboxed shell and repository read tools", () => {
+test("secret-file Concierge allows sandboxed shell, repository reads, and one Monitor command", () => {
   const path = "/mnt/history";
   const settings = managedClaudeSettings(
     "Concierge",
@@ -1772,6 +1772,7 @@ test("secret-file Concierge restores only sandboxed shell and repository read to
   assert.deepEqual(settings.permissions.allow, [
     "mcp__orchestrator",
     "Bash",
+    "Monitor(/usr/local/libexec/lo-watch)",
     "Read(//repo/**)",
     "Grep(//repo/**)",
     "Glob(//repo/**)",
@@ -1813,7 +1814,7 @@ test("secret-file Concierge restores only sandboxed shell and repository read to
         path,
       ],
       allowWrite: [SECRET_TOOL_DIRS.tmp],
-      denyWrite: ["/repo", path, "/etc/claude-code"],
+      denyWrite: ["/repo", path, "/etc/claude-code", "/lo-events"],
     },
   });
   assert.deepEqual(settings.allowedMcpServers, [
@@ -4482,6 +4483,7 @@ const secretConciergePlan = {
     interactive: {
       vsock: conciergePlan.sandbox.interactive.vsock,
       snapshotDir: "/fixture/repo",
+      eventsDir: "/fixture/events",
       secretFile: true,
     },
   },
@@ -4583,8 +4585,10 @@ test("secret-file Concierge arms after audit, then scans the delivered value aft
     },
   );
   const chunks: Buffer[] = [];
+  const { eventsDir: _eventsDir, ...pasteOnly } =
+    secretConciergePlan.sandbox.interactive;
   const run = await host.runConcierge(
-    secretConciergePlan,
+    { sandbox: { ...secretConciergePlan.sandbox, interactive: pasteOnly } },
     id,
     (terminal) =>
       attachSecretConcierge(terminal, (chunk) =>
@@ -4594,6 +4598,7 @@ test("secret-file Concierge arms after audit, then scans the delivered value aft
     { secretFile: secret.channel, secretTest: "passed" },
   );
   assert.equal(run.outcome, "ok");
+  assert.deepEqual(spec?.interactive, pasteOnly);
   assert.deepEqual(chunks, [Buffer.from("ready")]);
   assert.deepEqual(spec?.mounts, [
     {

@@ -10090,6 +10090,9 @@ const settingsSections = {
 } satisfies Record<SettingsSection, string>;
 
 const handoffFailureReasons: Readonly<Record<string, string>> = {
+  "monitor-undelivered": "Monitor で届けた知らせが読まれなかったため",
+  "monitor-write-failed": "Monitor 用の知らせを書けなかったため",
+  "signal-covered": "ほかの知らせで既に届いていたため",
   "operator-input": "入力中だったため",
   "pending-draft": "未送信の下書きがあるため",
   "screen-untrusted": "端末の画面を確かめられなかったため",
@@ -10192,6 +10195,17 @@ export function createHostPanel(
           result === "succeeded"
             ? `Concierge の VM を ${formatTimestamp(at)} に入れ替えました（${concierge.freshConversation ? "新しい会話" : "会話は継続"}）。`
             : `Concierge VM の入れ替えに失敗しました（${formatTimestamp(at)}）。`,
+        ),
+      );
+    }
+    if (concierge?.monitor) {
+      const { armed, armedUntil } = concierge.monitor;
+      lifecycleNotice.append(
+        textElement(
+          "p",
+          armed && armedUntil
+            ? `失敗の知らせは Monitor で届けます（${formatTimestamp(armedUntil)} まで待ち受け）。`
+            : "Concierge の Monitor が止まっています。失敗の知らせは端末への貼り付けで届けます。",
         ),
       );
     }
