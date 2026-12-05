@@ -21,6 +21,8 @@ const failureVerifyPollMs = 250;
 const failureRetryMs = 5 * minute;
 // Leave the Concierge a quiet period after one wake-up before the next.
 const failureSpacingMs = 2 * minute;
+// Tell the operator when a due task-failure signal stays blocked this long.
+const failureStuckMs = 5 * minute;
 
 function newSignalId() {
   return Array.from(randomBytes(16), (byte) =>
@@ -47,6 +49,17 @@ export const SIGNAL_ABORT_REASONS = [
 
 export type SignalAbortReason = (typeof SIGNAL_ABORT_REASONS)[number];
 
+/** Why a due task-failure signal waits, besides the terminal's own blocks. */
+export const TASK_FAILURE_WAIT_REASONS = [
+  "operator-active",
+  "output-active",
+  "concierge-executing",
+  "signal-failed",
+] as const;
+
+export type TaskFailureSignalBlockReason =
+  SignalBlockReason | (typeof TASK_FAILURE_WAIT_REASONS)[number];
+
 export interface ConciergeLifecycleStatus {
   state: "running" | "recycling" | "stopped";
   automaticSignalEnabled: boolean;
@@ -54,6 +67,12 @@ export interface ConciergeLifecycleStatus {
   signalAbortCounts?: Partial<Record<SignalAbortReason, number>>;
   signalBlockReasons?: SignalBlockReason[];
   screenUntrustedReason?: ScreenUntrustedReason;
+  /** Why a due task-failure signal has not reached the Concierge yet. */
+  taskFailureSignalBlockReasons?: (
+    TaskFailureSignalBlockReason | SignalAbortReason
+  )[];
+  /** Set once a due task-failure signal has waited five minutes undelivered. */
+  taskFailureSignalStuckSince?: string;
   lastRecycle?: { at: string; result: "succeeded" | "failed" };
   errorCode?: string;
   nextRetryAt?: string;
@@ -244,6 +263,13 @@ export function createConciergeRecycleController({
             { until: number; baseline: number; handoffAt?: number } | undefined;
           let failureVerifying: { id: string; until: number } | undefined;
           let failureRetryAt = 0;
+          // One due episode: from a due signal until it is submitted or no
+          // longer due.
+          const failureBlockReasons = new Set<
+            TaskFailureSignalBlockReason | SignalAbortReason
+          >();
+          let failureBlockedSince: number | undefined;
+          let failureStuckNotified = false;
           let handoffOpenAt = Infinity;
           let cancelFailureTimer: (() => void) | undefined;
           const freshRetry =
@@ -313,6 +339,7 @@ export function createConciergeRecycleController({
             const { id } = failureVerifying;
             failureVerifying = undefined;
             failureRetryAt = now() + failureRetryMs;
+            showFailureWait(reason);
             try {
               store.recordConciergeTaskFailureSignal?.(
                 sessionId,
@@ -328,6 +355,76 @@ export function createConciergeRecycleController({
 
           function abortFailurePaste(reason: SignalAbortReason) {
             terminal.abortLifecycleSignal(recordFailureAbort(reason));
+          }
+
+          function clearFailureWait() {
+            failureBlockReasons.clear();
+            failureBlockedSince = undefined;
+            failureStuckNotified = false;
+            const {
+              taskFailureSignalBlockReasons: _reasons,
+              taskFailureSignalStuckSince: _stuck,
+              ...prior
+            } = status;
+            status = prior;
+          }
+
+          function showFailureWait(
+            reason: TaskFailureSignalBlockReason | SignalAbortReason,
+          ): boolean {
+            if (failureBlockReasons.has(reason)) return false;
+            failureBlockReasons.add(reason);
+            status = {
+              ...status,
+              taskFailureSignalBlockReasons: [...failureBlockReasons],
+            };
+            return true;
+          }
+
+          // Record each reason once per due episode, even if the write fails.
+          function noteFailureWait(reason: TaskFailureSignalBlockReason) {
+            if (!showFailureWait(reason)) return;
+            try {
+              const screenReason =
+                reason === "screen-untrusted"
+                  ? terminal.screenUntrustedReason
+                  : undefined;
+              store.recordConciergeSignalBlocked(
+                sessionId!,
+                reason,
+                screenReason,
+                "task-failure",
+              );
+            } catch {}
+          }
+
+          /** Why a due signal waits now, or false when it can be pasted. */
+          function failureWaitReason(
+            at: number,
+          ): TaskFailureSignalBlockReason | false {
+            const { lastInputAt, lastOutputAt } = terminal.activity;
+            if (at - lastInputAt < 2 * minute) return "operator-active";
+            if (at - lastOutputAt < quietMs) return "output-active";
+            if (store.hasRunningConciergeExecution(sessionId!))
+              return "concierge-executing";
+            return terminal.lifecycleSignalBlock ?? false;
+          }
+
+          function checkFailureStuck(at: number) {
+            if (
+              failureStuckNotified ||
+              failureBlockedSince === undefined ||
+              at - failureBlockedSince < failureStuckMs
+            )
+              return;
+            failureStuckNotified = true;
+            status = {
+              ...status,
+              taskFailureSignalStuckSince: iso(failureBlockedSince),
+            };
+            try {
+              terminal.notice("task-failure-signal-stuck");
+            } catch {}
           }
 
           // Wake the Concierge after new Task failures while recovery actions
@@ -376,6 +473,7 @@ export function createConciergeRecycleController({
                     terminal.submitLifecycleSignal();
                     failureVerifying = undefined;
                     failureRetryAt = at + failureSpacingMs;
+                    clearFailureWait();
                   } catch {
                     abortFailurePaste("submit-failed");
                   }
@@ -387,16 +485,23 @@ export function createConciergeRecycleController({
                 !terminal.signalPending &&
                 at < handoffOpenAt &&
                 at >= failureRetryAt &&
-                canSignal() &&
-                store.conciergeTaskFailureSignalDue?.()
+                canSignal()
               ) {
-                const { lastInputAt, lastOutputAt } = terminal.activity;
-                if (
-                  at - lastInputAt >= 2 * minute &&
-                  at - lastOutputAt >= quietMs &&
-                  !store.hasRunningConciergeExecution(sessionId) &&
-                  !terminal.lifecycleSignalBlock
-                ) {
+                const wait = !store.conciergeTaskFailureSignalDue?.()
+                  ? undefined
+                  : failureWaitReason(at);
+                if (wait === undefined) {
+                  if (
+                    failureBlockReasons.size ||
+                    failureBlockedSince !== undefined
+                  )
+                    clearFailureWait();
+                } else {
+                  // The episode lasts until a signal is submitted.
+                  failureBlockedSince ??= at;
+                  if (wait) noteFailureWait(wait);
+                }
+                if (wait === false) {
                   const id = newSignalId();
                   // Record the signal before its terminal input.
                   store.recordConciergeTaskFailureSignal!(
@@ -414,9 +519,12 @@ export function createConciergeRecycleController({
                 }
               }
             } catch {
+              failureBlockedSince ??= at;
               if (failureVerifying) abortFailurePaste("paste-failed");
+              else noteFailureWait("signal-failed");
               failureRetryAt = at + failureRetryMs;
             }
+            if (!failureVerifying) checkFailureStuck(at);
             cancelFailureTimer = schedule(
               failurePoll,
               Math.max(0, next - now()),
@@ -617,6 +725,8 @@ export function createConciergeRecycleController({
                 const {
                   signalAbortCounts: _aborts,
                   signalBlockReasons: _blocks,
+                  taskFailureSignalBlockReasons: _failureBlocks,
+                  taskFailureSignalStuckSince: _failureStuck,
                   screenUntrustedReason,
                   ...prior
                 } = status;

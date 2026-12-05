@@ -357,6 +357,10 @@ function openChannel() {
                 ? "Concierge の VM を入れ替えました（会話は継続）"
                 : "";
             break;
+          case "task-failure-signal-stuck":
+            terminalNotice.textContent =
+              "Concierge に失敗の知らせを 5 分以上届けられていません。下書きを送るか消してください。";
+            break;
           case "concierge-stopped":
             setTerminalState("unavailable");
             terminalNotice.textContent = "Concierge が停止しました。";

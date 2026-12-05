@@ -9,12 +9,12 @@ import {
   type ConciergeSessionResult,
   type RecycleReason,
   type SignalAbortReason,
+  type TaskFailureSignalBlockReason,
 } from "../src/local-orchestrator/concierge-recycle.ts";
 import { SandboxRuntimeError } from "../src/sandbox-runtime.ts";
 import {
   conciergeTerminalSize,
   createConciergeTerminalHub,
-  type SignalBlockReason,
 } from "../src/local-orchestrator/concierge-terminal.ts";
 import type { ScreenUntrustedReason } from "../src/local-orchestrator/terminal-screen.ts";
 
@@ -118,7 +118,7 @@ function fixture(
   }[] = [];
   const blockAttempts: {
     sessionId: string;
-    blockReason: SignalBlockReason;
+    blockReason: TaskFailureSignalBlockReason;
     screenReason: ScreenUntrustedReason | undefined;
   }[] = [];
   const abortAttempts: number[] = [];

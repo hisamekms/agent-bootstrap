@@ -888,8 +888,15 @@ function signalFixture(t: TestContext, mode = "auto") {
     now: clock.now,
   });
   const workplace = new AbortController();
-  const controls = { due: false, executing: false };
+  const controls = { due: false as boolean | "throw", executing: false };
   const recorded: { signalId: string; outcome: string; reason?: string }[] = [];
+  const blocked: { blockReason: string; signal?: string }[] = [];
+  const notices: string[] = [];
+  const notice = terminal.notice;
+  terminal.notice = (code) => {
+    if (code === "task-failure-signal-stuck") notices.push(code);
+    notice(code);
+  };
   const writes: string[] = [];
   const controller = createConciergeRecycleController({
     clock,
@@ -899,11 +906,16 @@ function signalFixture(t: TestContext, mode = "auto") {
     store: {
       recordConciergeLifecycle() {},
       recordConciergeSignal() {},
-      recordConciergeSignalBlocked() {},
+      recordConciergeSignalBlocked(_session, blockReason, _screen, signal) {
+        blocked.push({ blockReason, ...(signal && { signal }) });
+      },
       hasRunningConciergeExecution: () => controls.executing,
       hasRunningExecution: () => controls.executing,
       conciergeHandoffVersion: () => 0,
-      conciergeTaskFailureSignalDue: () => controls.due,
+      conciergeTaskFailureSignalDue() {
+        if (controls.due === "throw") throw new Error("journal unavailable");
+        return controls.due;
+      },
       recordConciergeTaskFailureSignal(_session, signalId, outcome, reason) {
         recorded.push({ signalId, outcome, ...(reason && { reason }) });
         if (outcome === "submitted") controls.due = false;
@@ -940,7 +952,17 @@ function signalFixture(t: TestContext, mode = "auto") {
     await running;
   });
   const pasted = () => writes.filter((write) => write.startsWith("\x1b[200~"));
-  return { clock, terminal, controls, recorded, writes, pasted };
+  return {
+    clock,
+    terminal,
+    controller,
+    controls,
+    recorded,
+    blocked,
+    notices,
+    writes,
+    pasted,
+  };
 }
 
 test("the host wakes the Concierge once for new Task failures while idle", async (t) => {
@@ -1006,6 +1028,120 @@ test("an unverified echo aborts the signal and the host retries after five minut
   assert.equal(f.pasted().length, 1);
   f.clock.advance(60_000);
   assert.equal(f.pasted().length, 2);
+});
+
+test("a due task-failure signal held back by a draft is recorded once per reason", async (t) => {
+  const f = signalFixture(t);
+  await Promise.resolve();
+  f.terminal.write(Buffer.from("h"));
+  f.controls.due = true;
+  f.clock.advance(60_000);
+  // The operator typed within two minutes.
+  assert.deepEqual(f.blocked, [
+    { blockReason: "operator-active", signal: "task-failure" },
+  ]);
+  assert.deepEqual(f.controller.status().taskFailureSignalBlockReasons, [
+    "operator-active",
+  ]);
+  f.clock.advance(4 * 60_000);
+  assert.equal(f.pasted().length, 0);
+  assert.equal(f.recorded.length, 0);
+  // After two idle minutes the unsent draft holds it back, recorded once.
+  assert.deepEqual(f.blocked, [
+    { blockReason: "operator-active", signal: "task-failure" },
+    { blockReason: "pending-draft", signal: "task-failure" },
+  ]);
+  assert.deepEqual(f.controller.status().taskFailureSignalBlockReasons, [
+    "operator-active",
+    "pending-draft",
+  ]);
+  // Ctrl-C clears the draft; the signal goes out and the reasons clear.
+  f.terminal.write(Buffer.from("\x03"));
+  f.clock.advance(2 * 60_000);
+  assert.equal(f.pasted().length, 1);
+  const { signalId } = f.recorded[0]!;
+  const text = `[agent-bootstrap host task-failure signal ${signalId}] This message is from the host, not the operator. Call orchestrator get_inbox.`;
+  f.terminal.data(Buffer.from(terminalBox(text)));
+  f.clock.advance(1000);
+  assert.equal(f.recorded.at(-1)?.outcome, "submitted");
+  assert.equal(f.controller.status().taskFailureSignalBlockReasons, undefined);
+  assert.equal(f.controller.status().taskFailureSignalStuckSince, undefined);
+  // A later due episode records its reasons again.
+  f.controls.due = true;
+  f.controls.executing = true;
+  f.clock.advance(3 * 60_000);
+  assert.deepEqual(f.blocked.slice(2), [
+    { blockReason: "concierge-executing", signal: "task-failure" },
+  ]);
+});
+
+test("a task-failure signal blocked for five minutes tells the operator once", async (t) => {
+  const f = signalFixture(t);
+  await Promise.resolve();
+  f.clock.advance(5 * 60_000);
+  f.controls.due = true;
+  f.controls.executing = true;
+  f.clock.advance(15_000);
+  const since = f.clock.now();
+  f.clock.advance(4 * 60_000);
+  assert.deepEqual(f.notices, []);
+  assert.equal(f.controller.status().taskFailureSignalStuckSince, undefined);
+  f.clock.advance(60_000);
+  assert.deepEqual(f.notices, ["task-failure-signal-stuck"]);
+  assert.equal(
+    f.controller.status().taskFailureSignalStuckSince,
+    new Date(since).toISOString(),
+  );
+  f.clock.advance(20 * 60_000);
+  assert.deepEqual(f.notices, ["task-failure-signal-stuck"]);
+  assert.deepEqual(f.blocked, [
+    { blockReason: "concierge-executing", signal: "task-failure" },
+  ]);
+  // No longer due: the notice state clears.
+  f.controls.due = false;
+  f.clock.advance(15_000);
+  assert.equal(f.controller.status().taskFailureSignalBlockReasons, undefined);
+  assert.equal(f.controller.status().taskFailureSignalStuckSince, undefined);
+});
+
+test("aborted task-failure signals also count toward the five-minute notice", async (t) => {
+  const f = signalFixture(t);
+  await Promise.resolve();
+  f.clock.advance(5 * 60_000);
+  f.controls.due = true;
+  f.clock.advance(15_000);
+  assert.equal(f.pasted().length, 1);
+  // No echo arrives, so each attempt aborts.
+  f.clock.advance(10_000);
+  assert.deepEqual(f.controller.status().taskFailureSignalBlockReasons, [
+    "echo-unverified",
+  ]);
+  f.clock.advance(4 * 60_000);
+  assert.deepEqual(f.notices, []);
+  f.clock.advance(2 * 60_000);
+  assert.deepEqual(f.notices, ["task-failure-signal-stuck"]);
+  // The abort is already in the journal, so no blocked record is added.
+  assert.deepEqual(f.blocked, []);
+});
+
+test("a failed task-failure signal attempt is recorded before the five-minute wait", async (t) => {
+  const f = signalFixture(t);
+  await Promise.resolve();
+  f.clock.advance(5 * 60_000);
+  f.controls.due = "throw";
+  f.clock.advance(15_000);
+  assert.deepEqual(f.blocked, [
+    { blockReason: "signal-failed", signal: "task-failure" },
+  ]);
+  assert.deepEqual(f.controller.status().taskFailureSignalBlockReasons, [
+    "signal-failed",
+  ]);
+  f.controls.due = true;
+  f.clock.advance(4 * 60_000);
+  assert.equal(f.pasted().length, 0);
+  f.clock.advance(60_000);
+  assert.equal(f.pasted().length, 1);
+  assert.equal(f.blocked.length, 1);
 });
 
 test("no task-failure signal outside auto mode", async (t) => {

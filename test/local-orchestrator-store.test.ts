@@ -4985,6 +4985,21 @@ test("Concierge uses separate signal and drain checks and journals signal phases
     () => store.recordConciergeSignalBlocked(session.id, "unknown" as never),
     ContractError,
   );
+  // Task-failure wait reasons belong only to task-failure signals.
+  assert.throws(
+    () => store.recordConciergeSignalBlocked(session.id, "operator-active"),
+    ContractError,
+  );
+  assert.throws(
+    () =>
+      store.recordConciergeSignalBlocked(
+        session.id,
+        "dialog-visible",
+        undefined,
+        "unknown" as never,
+      ),
+    ContractError,
+  );
   assert.throws(
     () =>
       store.recordConciergeSignalBlocked(
@@ -5030,6 +5045,12 @@ test("Concierge uses separate signal and drain checks and journals signal phases
     "screen-untrusted",
     "unsupported-control",
   );
+  store.recordConciergeSignalBlocked(
+    session.id,
+    "concierge-executing",
+    undefined,
+    "task-failure",
+  );
   store.recordConciergeSignal(
     session.id,
     signalId,
@@ -5045,6 +5066,7 @@ test("Concierge uses separate signal and drain checks and journals signal phases
     "concierge.host-signal",
     "concierge.signal-aborted",
     "concierge.signal-aborted",
+    "concierge.signal-blocked",
     "concierge.signal-blocked",
     "concierge.signal-blocked",
     "concierge.signal-submitted",
@@ -5080,6 +5102,7 @@ test("Concierge uses separate signal and drain checks and journals signal phases
         blockReason: "screen-untrusted",
         screenReason: "unsupported-control",
       },
+      { reason: "task-failure", blockReason: "concierge-executing" },
     ],
   );
   store.endSession(session.id);
