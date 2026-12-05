@@ -103,6 +103,99 @@ test("the Concierge launcher restores stdin after the private credential pipe", 
   assert.equal(output, "token\n:operator input");
 });
 
+test("the Concierge root launcher drops its copy before the privilege drop and waits in the foreground", () => {
+  for (const selfTest of [false, true]) {
+    const launch = claudeConciergeSecretExec("FIXTURE_TOKEN", selfTest);
+    const inner = launch.slice(
+      launch.indexOf("/bin/sh -ec '") + 13,
+      launch.lastIndexOf("' concierge-secret"),
+    );
+    execFileSync("/bin/sh", ["-n", "-c", inner]);
+    const unset = inner.indexOf("\n      unset secret\n");
+    const su = inner.indexOf('/bin/busybox su -p -s /bin/sh -c "IFS= read');
+    assert.ok(unset > 0 && unset < su);
+    // The value reaches the privilege drop only through the private pipe.
+    assert.ok(inner.slice(su).indexOf("<&4") > 0);
+    assert.doesNotMatch(inner.slice(unset), /"\$secret"|\$\{secret\}/);
+    assert.doesNotMatch(inner, /^\s*exec \/bin\/busybox su/m);
+    assert.equal(inner.includes("ab-observe"), selfTest);
+  }
+});
+
+test("the Concierge launcher passes the exact value through the private pipe", () => {
+  using dir = mkdtempDisposableSync(join(tmpdir(), "lo-launcher-"));
+  const file = join(dir.path, "FIXTURE_TOKEN");
+  const socat = join(dir.path, "socat");
+  const busybox = join(dir.path, "busybox");
+  // Backslash, dollar, backtick, the here-document delimiter on its own line
+  // and trailing newlines all pass through unchanged.
+  const value = "a $(id) `id` 'q\" \\ $HOME\nLO_SECRET\nsecond line\n\n";
+  writeFileSync(join(dir.path, "value"), value);
+  writeFileSync(
+    socat,
+    String.raw`chmod 600 "${file}"
+      cp "${join(dir.path, "value")}" "${file}"`,
+  );
+  writeFileSync(
+    busybox,
+    String.raw`command=$6
+      shift 8
+      case "$command" in "exec bwrap "*) exit 0;; esac
+      exec /bin/bash -ec "$command" "$@"`,
+  );
+  const launch = claudeConciergeSecretExec("FIXTURE_TOKEN")
+    .replace("/run/secrets/FIXTURE_TOKEN", file)
+    .replace("socat -t", `/bin/sh "${socat}" -t`)
+    .replaceAll("/bin/busybox su", `/bin/sh "${busybox}" su`);
+  const output = execFileSync(
+    "/bin/sh",
+    [
+      "-ec",
+      `${launch} /bin/bash -ec 'printf "%s" "$FIXTURE_TOKEN"; exit 7' fixture || echo "status=$?"`,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(output, value + "status=7\n");
+});
+
+test("the Concierge root launcher keeps running after a late terminal interrupt", () => {
+  using dir = mkdtempDisposableSync(join(tmpdir(), "lo-launcher-"));
+  const file = join(dir.path, "FIXTURE_TOKEN");
+  const socat = join(dir.path, "socat");
+  const busybox = join(dir.path, "busybox");
+  writeFileSync(
+    socat,
+    String.raw`chmod 600 "${file}"
+      printf token > "${file}"`,
+  );
+  writeFileSync(
+    busybox,
+    String.raw`command=$6
+      shift 8
+      case "$command" in "exec bwrap "*) exit 0;; esac
+      exec /bin/bash -ec "$command" "$@"`,
+  );
+  // Stand in for the root report: interrupt the root shell after the CLI
+  // exits, then show that the shell still reaches its report.
+  const launch = claudeConciergeSecretExec("FIXTURE_TOKEN")
+    .replace("/run/secrets/FIXTURE_TOKEN", file)
+    .replace("socat -t", `/bin/sh "${socat}" -t`)
+    .replaceAll("/bin/busybox su", `/bin/sh "${busybox}" su`)
+    .replace(
+      'trap "" INT QUIT TSTP\n      exec 4<&-\n',
+      // A function keeps "$$" literal in the replacement.
+      () =>
+        'trap "" INT QUIT TSTP\n      exec 4<&-\n      kill -INT $$; kill -QUIT $$; sleep 0.2; echo report-survived\n',
+    );
+  assert.match(launch, /report-survived/);
+  const output = execFileSync(
+    "/bin/sh",
+    ["-c", `${launch} /bin/bash -ec 'exit 0' fixture; echo "status=$?"`],
+    { encoding: "utf8" },
+  );
+  assert.equal(output, "report-survived\nstatus=0\n");
+});
+
 test("the CLI command takes the prompt only as one argv entry, with fixed flags", () => {
   const command = claudeCodeCommand(task);
   assert.equal(command.argv.length, 5);

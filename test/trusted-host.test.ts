@@ -1,3 +1,4 @@
+import { throwawayConciergeMount } from "../src/volumes/concierge.ts";
 import { VolumeError } from "../src/volumes/volume.ts";
 import {
   CLAUDE_MANAGED_PATH,
@@ -1761,6 +1762,20 @@ test("secret-file managed settings retain pre-S11 containment bytes for existing
   }
 });
 
+test("secret-file Worker and Executor keep Edit and Write denied on the temporary directory", () => {
+  for (const actor of ["Executor", "Planner", "Reviewer"] as const) {
+    const deny = managedClaudeSettings(
+      actor,
+      actor === "Executor",
+      [],
+      "secret-file",
+    ).permissions.deny;
+    for (const tool of ["Edit", "Write"])
+      for (const suffix of ["", "/**"])
+        assert.ok(deny.includes(`${tool}(/${SECRET_TOOL_DIRS.tmp}${suffix})`));
+  }
+});
+
 test("secret-file Concierge allows sandboxed shell, repository reads, and one Monitor command", () => {
   const path = "/mnt/history";
   const settings = managedClaudeSettings(
@@ -1787,10 +1802,14 @@ test("secret-file Concierge allows sandboxed shell, repository reads, and one Mo
       ...Object.values(SECRET_TOOL_DIRS),
       path,
     ].flatMap((dir) =>
-      ["Read", "Glob", "Grep", "Edit", "Write"].flatMap((tool) => [
-        `${tool}(/${dir})`,
-        `${tool}(/${dir}/**)`,
-      ]),
+      ["Read", "Glob", "Grep", "Edit", "Write"]
+        // Edit and Write denies also deny sandbox writes; Bash needs tmp.
+        .filter(
+          (tool) =>
+            dir !== SECRET_TOOL_DIRS.tmp ||
+            (tool !== "Edit" && tool !== "Write"),
+        )
+        .flatMap((tool) => [`${tool}(/${dir})`, `${tool}(/${dir}/**)`]),
     ),
     "Edit",
     "Write",
@@ -5024,7 +5043,7 @@ test("secret-file Concierge screens large clean PTY bursts in bounded blocks", a
     { secretFile: channel, secretTest: "passed" },
   );
   assert.equal(result.outcome, "ok");
-  assert.deepEqual(forwarded, chunks);
+  assert.deepEqual(Buffer.concat(forwarded), Buffer.concat(chunks));
   const overlap = outboundScreenOverlap([secret.value]);
   const step = OUTBOUND_SCREEN_MAX_INPUT_BYTES - overlap;
   const expected = chunks.flatMap(({ length }) =>
@@ -5035,6 +5054,62 @@ test("secret-file Concierge screens large clean PTY bursts in bounded blocks", a
   assert.equal(blocks.length, expected.length);
   for (const [i, length] of blocks.entries())
     assert.equal(length, expected[i]! + (i === 0 ? 0 : overlap));
+});
+
+test("secret-file Concierge flushes clean PTY output on idle and on exit", async (t) => {
+  const secret = secretRunFixture(t);
+  const overlap = outboundScreenOverlap([secret.value]);
+  const first = Buffer.alloc(overlap, 0x21);
+  const second = Buffer.from("prompt> ");
+  const last = Buffer.from("done\n");
+  const forwarded: Buffer[] = [];
+  const { host } = observedFixture(
+    t,
+    {
+      async attachTerminal(_, _command, sink) {
+        assert.ok(sink);
+        await secret.deliver();
+        sink.data(first);
+        assert.deepEqual(forwarded, []);
+        sink.data(second);
+        assert.deepEqual(
+          Buffer.concat(forwarded),
+          first.subarray(0, second.length),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        assert.deepEqual(
+          Buffer.concat(forwarded),
+          Buffer.concat([first, second]),
+        );
+        sink.data(last);
+        assert.deepEqual(
+          Buffer.concat(forwarded),
+          Buffer.concat([first, second]),
+        );
+        return {
+          finished: Promise.resolve({ exitCode: 0 }),
+          terminal: { write() {}, resize() {} },
+        };
+      },
+    },
+    undefined,
+    { claude: secretConciergePolicy(secret) },
+  );
+  const result = await host.runConcierge(
+    secretConciergePlan,
+    randomUUID(),
+    (terminal) =>
+      attachSecretConcierge(terminal, (chunk) =>
+        forwarded.push(Buffer.from(chunk)),
+      ),
+    undefined,
+    { secretFile: secret.channel, secretTest: "passed" },
+  );
+  assert.equal(result.outcome, "ok");
+  assert.deepEqual(
+    Buffer.concat(forwarded),
+    Buffer.concat([first, second, last]),
+  );
 });
 
 for (const encoding of [
@@ -5063,13 +5138,15 @@ for (const encoding of [
               : secret.value.toString(encoding);
     const split =
       encoding === "wrapped hex" ? 60 : Math.floor(value.length / 2);
+    const firstPart = Buffer.from(value.slice(0, split));
+    assert.ok(firstPart.byteLength <= outboundScreenOverlap([secret.value]));
     const output: string[] = [];
     const { host, db, calls } = observedFixture(
       t,
       {
         async attachTerminal(_, command, sink) {
           await secret.deliver();
-          sink?.data(Buffer.from(value.slice(0, split)));
+          sink?.data(firstPart);
           if (encoding === "hex" || encoding === "wrapped hex")
             assert.ok(!command.signal?.aborted);
           sink?.data(Buffer.from(value.slice(split)));
@@ -5097,7 +5174,7 @@ for (const encoding of [
     assert.equal(run.outcome, "failed");
     assert.equal(run.code, "credential-leak");
     assert.ok(calls.includes("destroy"));
-    assert.ok(!output.join("").includes(value.slice(split)));
+    assert.deepEqual(output, []);
     const events = db.read(id);
     assert.ok(!JSON.stringify(events).includes(value));
     assert.ok(
@@ -5115,6 +5192,97 @@ for (const encoding of [
         kind === "operation.requested" && operation === "sandbox.destroy",
     );
     assert.ok(finishExec >= 0 && finishExec < destroy);
+  });
+
+test("secret-file Concierge flushes a held prefix after an idle gap but still stops on the completed match", async (t) => {
+  // The hold-back is a speed bump: an idle flush can show a prefix.
+  const secret = secretRunFixture(t);
+  const id = randomUUID();
+  const value = secret.fragment.toString();
+  const split = Math.floor(value.length / 2);
+  const output: string[] = [];
+  const { host } = observedFixture(
+    t,
+    {
+      async attachTerminal(_, command, sink) {
+        await secret.deliver();
+        sink?.data(Buffer.from(value.slice(0, split)));
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        assert.ok(!command.signal?.aborted);
+        sink?.data(Buffer.from(value.slice(split)));
+        assert.ok(command.signal?.aborted);
+        return {
+          finished: new Promise(() => {}),
+          terminal: { write() {}, resize() {} },
+        };
+      },
+    },
+    undefined,
+    { claude: secretConciergePolicy(secret) },
+  );
+  const run = await host.runConcierge(
+    secretConciergePlan,
+    id,
+    (terminal) =>
+      attachSecretConcierge(terminal, (chunk) =>
+        output.push(Buffer.from(chunk).toString()),
+      ),
+    undefined,
+    { secretFile: secret.channel, secretTest: "passed" },
+  );
+  assert.equal(run.code, "credential-leak");
+  assert.equal(output.join(""), value.slice(0, split));
+});
+
+for (const throwaway of [false, true])
+  test(`a running Concierge self-test ${throwaway ? "delivers into" : "refuses"} ${throwaway ? "its throwaway lease" : "a dedicated volume lease"}`, async (t) => {
+    const secret = secretRunFixture(t);
+    const id = randomUUID();
+    let attached = false;
+    let leased = false;
+    const results: string[] = [];
+    const policy = secretConciergePolicy(secret);
+    const { host } = observedFixture(
+      t,
+      {
+        async attachTerminal() {
+          attached = true;
+          await secret.deliver();
+          return {
+            finished: Promise.resolve({ exitCode: 0 }),
+            terminal: { write() {}, resize() {} },
+          };
+        },
+      },
+      undefined,
+      {
+        claude: {
+          ...policy,
+          beginConciergeMount: throwaway
+            ? throwawayConciergeMount(
+                { pre: async () => "clean", post: async () => "clean" },
+                "/fixture/history",
+                results,
+              )
+            : async () => {
+                // A refused self-test never touches the dedicated volume.
+                leased = true;
+                return policy.beginConciergeMount();
+              },
+        },
+      },
+    );
+    const run = await host.runConcierge(
+      secretConciergePlan,
+      id,
+      (terminal) => attachSecretConcierge(terminal),
+      undefined,
+      { secretFile: secret.channel, secretTest: "running" },
+    );
+    assert.equal(attached, throwaway);
+    assert.equal(run.outcome, throwaway ? "ok" : "failed");
+    if (throwaway) assert.deepEqual(results, ["post:clean"]);
+    else assert.equal(leased, false);
   });
 
 test("managed Concierge preserves failures racing with cancellation", async (t) => {

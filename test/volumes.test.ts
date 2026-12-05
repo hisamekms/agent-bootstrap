@@ -342,7 +342,7 @@ test("doctor reports a missing Concierge self-test from private config", async (
   assert.equal(check?.status, "missing");
   assert.match(
     check?.detail ?? "",
-    /Concierge secret-file self-test is not available yet/,
+    /Concierge secret-file grant has no current self-test pass/,
   );
 });
 
@@ -1002,7 +1002,17 @@ for (const [path, kind] of [
   ["CLAUDE.md", "file"],
   ["settings.json", "file"],
   ["commands/x.md", "file"],
-  ["plugins", "directory"],
+  ["plugins/marketplaces/fixture", "directory"],
+  ["plugins/installed_plugins.json", "file"],
+  ["plugins/marketplaces", "file"],
+  ["plugins", "link"],
+  ["dev-mods/fixture", "directory"],
+  ["dev-mods/mod.ts", "file"],
+  ["dev-mods", "link"],
+  ["cache/model-catalog/settings.json", "file"],
+  ["sessions/hooks", "directory"],
+  ["daemon/alias", "link"],
+  ["seed-admin/deep/CLAUDE.md", "file"],
   ["hooks", "directory"],
   ["projects/-repo/CLAUDE.md", "file"],
   ["projects/-alias", "link"],
@@ -1072,6 +1082,11 @@ test("Concierge permits unchanged operator configuration and ordinary CLI writes
     "projects/-repo/conversation-id.jsonl",
     "projects/-repo/memory/MEMORY.md",
     "todos/x.json",
+    "cache/model-catalog/catalog.json",
+    "sessions/session.json",
+    "daemon/state.json",
+    "seed-admin/state.json",
+    ".cc-writes/write.tmp",
     "history.jsonl",
     ".claude.json",
     ".claude.json.backup.123",
@@ -1081,8 +1096,23 @@ test("Concierge permits unchanged operator configuration and ordinary CLI writes
     mkdirSync(dirname(entry), { recursive: true });
     writeFileSync(entry, "{}");
   }
+  // The pinned CLI creates these startup-loaded directories empty.
+  mkdirSync(join(root, "dev-mods"));
+  mkdirSync(join(root, "plugins/marketplaces"), { recursive: true });
   await lease.finish([fixtureSecret]);
   assert.equal(volume.status().quarantine, undefined);
+});
+
+test("Concierge refuses a pre-existing plugins directory beyond the CLI's clean-start shape", async (t) => {
+  const { volume: makeVolume } = fixture(t);
+  const volume = makeVolume();
+  volume.init();
+  const root = join(volume.mount, "history");
+  mkdirSync(join(root, "plugins/marketplaces/fixture"), { recursive: true });
+  await assert.rejects(
+    leaseConciergeVolume(volume, "history", { ensureAudit: audit }),
+    /planted-config/,
+  );
 });
 
 test("Concierge watches the effective configuration behind an operator-kept symlink", async (t) => {

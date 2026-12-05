@@ -52,6 +52,23 @@ const cliDirectories = new Set([
   "ide",
   ".claude.json.lock",
 ]);
+// Data directories that the pinned CLI 2.1.332 creates at the config root.
+// They are allowed, but names that the CLI loads as configuration and links
+// stay watched at any depth inside them, as under projects.
+const cliDataDirectories = new Set([
+  ".cc-writes",
+  "cache",
+  "daemon",
+  "seed-admin",
+  "sessions",
+]);
+// Startup-loaded directories that the pinned CLI creates on a clean start.
+// Only this exact shape is allowed: dev-mods empty, and plugins holding at
+// most an empty marketplaces directory. Anything else is planted.
+const cliShapeDirectories: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ["dev-mods", new Set<string>()],
+  ["plugins", new Set(["marketplaces"])],
+]);
 const cliFile =
   /^(?:history\.jsonl|\.claude\.json(?:\.backup.*|\.\d+\.[0-9a-z]+\.tmp)?)$/;
 const projectConfig =
@@ -240,7 +257,9 @@ async function scanVolume(
     const pending: {
       relative: string;
       depth: number;
-      scope: "volume" | "config" | "projects" | "other";
+      scope: "volume" | "config" | "projects" | "shape" | "other";
+      /** For scope "shape": the child names allowed here, all empty dirs. */
+      allowed?: ReadonlySet<string>;
       tracked: boolean;
     }[] = [{ relative: "", depth: 0, scope: "volume", tracked: false }];
     let planted = false;
@@ -250,7 +269,7 @@ async function scanVolume(
     if (initial) return initial;
     while (pending.length) {
       if (performance.now() >= deadline) return "screen-incomplete";
-      const { relative, depth, scope, tracked } = pending.pop()!;
+      const { relative, depth, scope, tracked, allowed } = pending.pop()!;
       const path = join(root, relative);
       const names = await readdir(path, { encoding: "buffer" });
       if (usage.entriesScanned + names.length > limits.entries)
@@ -286,6 +305,20 @@ async function scanVolume(
               }
             : undefined;
         if (configEntry) configEntries.set(child, configEntry);
+        const shape =
+          configEntry !== undefined &&
+          scope === "config" &&
+          info.isDirectory() &&
+          !info.isSymbolicLink()
+            ? cliShapeDirectories.get(name)
+            : undefined;
+        // Inside a shape directory only the listed empty directories may exist.
+        if (
+          configEntry !== undefined &&
+          scope === "shape" &&
+          (!allowed?.has(name) || !info.isDirectory())
+        )
+          planted = true;
         const watched =
           configEntry !== undefined &&
           (tracked ||
@@ -293,9 +326,13 @@ async function scanVolume(
             (scope === "projects" &&
               (projectConfig.test(name) || info.isSymbolicLink())) ||
             (scope === "config" &&
+              shape === undefined &&
               (projectConfig.test(name) ||
                 userConfig.test(name) ||
-                (!(info.isDirectory() && cliDirectories.has(name)) &&
+                (!(
+                  info.isDirectory() &&
+                  (cliDirectories.has(name) || cliDataDirectories.has(name))
+                ) &&
                   !(info.isFile() && cliFile.test(name))))));
         let changed = false;
         if (watched) {
@@ -327,10 +364,20 @@ async function scanVolume(
             depth: mountRoot ? 0 : depth + 1,
             scope: mountRoot
               ? "config"
-              : scope === "projects" ||
-                  (scope === "config" && name.toLowerCase() === "projects")
-                ? "projects"
-                : "other",
+              : shape !== undefined || scope === "shape"
+                ? "shape"
+                : scope === "projects" ||
+                    (scope === "config" &&
+                      (name.toLowerCase() === "projects" ||
+                        cliDataDirectories.has(name)))
+                  ? "projects"
+                  : "other",
+            // Allowed children of a shape directory must themselves be empty.
+            ...(shape !== undefined
+              ? { allowed: shape }
+              : scope === "shape"
+                ? { allowed: new Set<string>() }
+                : {}),
             tracked: watched,
           });
           continue;
@@ -581,4 +628,105 @@ export async function leaseConciergeVolume(
       }
     },
   };
+}
+
+/** Pre- and post-scans for a throwaway Concierge configuration directory.
+ * The Concierge self-test uses them in place of a dedicated volume, so that
+ * the probe never needs a Keychain-backed image. */
+export function throwawayConciergeScans(
+  root: string,
+  dir: string,
+  scanner?: CredentialScanner,
+) {
+  const baseline = {
+    entries: new Map<string, string>(),
+    linkTargets: new Map<string, string>(),
+  };
+  const scan = (post: boolean, values: readonly Uint8Array[]) =>
+    scanVolume(
+      root,
+      dir,
+      values,
+      scanLimits,
+      { entriesScanned: 0, bytesScanned: 0 },
+      performance.now() + scanDurationMs,
+      baseline,
+      post,
+      scanner,
+    ).catch((): ConciergeScanFailure => "unreadable-entry");
+  return {
+    pre: () => scan(false, []),
+    post: (values: readonly Uint8Array[]) => scan(true, values),
+  };
+}
+
+const throwawayLeases = new WeakSet<object>();
+
+/** A Concierge lease on a throwaway configuration directory that the
+ * self-test created. The trusted host accepts a running self-test only with
+ * a lease made here, so a dedicated volume never skips the pass check. */
+export function createThrowawayConciergeLease(
+  scans: ReturnType<typeof throwawayConciergeScans>,
+  directory: string,
+  results: string[],
+) {
+  return (async () => {
+    const pre = await scans.pre();
+    if (pre !== "clean") {
+      results.push(`pre:${pre}`);
+      throw new Error(`Self-test pre-scan refused (${pre})`);
+    }
+    let ended = false;
+    const lease = {
+      directory: () => directory,
+      async finish(delivered: readonly Uint8Array[] | "unarmed") {
+        if (ended) return;
+        ended = true;
+        const result =
+          delivered === "unarmed"
+            ? await scans.post([])
+            : delivered.length && delivered.every((value) => value.byteLength)
+              ? await scans.post(delivered)
+              : "post-scan-unconfirmed";
+        results.push(`post:${result}`);
+        if (result !== "clean")
+          throw new Error(`Self-test post-scan quarantined (${result})`);
+      },
+      abandon() {
+        ended = true;
+        results.push("post:abandoned");
+      },
+    };
+    throwawayLeases.add(lease);
+    return lease;
+  })();
+}
+
+export function isThrowawayConciergeLease(lease: object): boolean {
+  return throwawayLeases.has(lease);
+}
+
+const throwawayMounts = new WeakSet<object>();
+
+/** A beginConciergeMount for the self-test. The trusted host checks this
+ * brand before it acquires any lease for a running self-test. */
+export function throwawayConciergeMount(
+  scans: ReturnType<typeof throwawayConciergeScans>,
+  directory: string,
+  results: string[],
+) {
+  const begin = async (
+    _mount: unknown,
+    _variable: string,
+    ensureAudit: () => void,
+  ) => {
+    ensureAudit();
+    return createThrowawayConciergeLease(scans, directory, results);
+  };
+  throwawayMounts.add(begin);
+  return begin;
+}
+
+export function isThrowawayConciergeMount(begin: unknown): boolean {
+  return typeof begin === "function" && throwawayMounts.has(begin);
 }

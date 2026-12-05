@@ -202,8 +202,7 @@ agent-bootstrap concierge --continue
 
 Starting with a Concierge secret grant requires a current Concierge-specific
 self-test pass for the variable, pinned CLI and containment configuration.
-`agent-bootstrap doctor --target <path>` reports the pass state. The
-Concierge self-test command is not available yet, so this launch stays refused.
+`agent-bootstrap doctor --target <path>` reports the pass state.
 
 To prepare for the migration, stop the Concierge. Remove old Claude login
 state from the encrypted volume and review the history and settings you want
@@ -220,9 +219,16 @@ settings directory. Remove any other mount declarations for this target.
 Keep `claude.auth` set to `external` and add `Concierge` to the actors of the
 credential's `secretEnv.<VAR>` grant in private configuration.
 
-Once the Concierge self-test is available, run
-`agent-bootstrap secrets test <VAR> --target <path>` and confirm the
-Concierge pass before starting. Use `--continue` for the same target if you
+Run `agent-bootstrap secrets test <VAR> --target <path>` and confirm the
+Concierge pass before starting. The self-test uses the same interactive
+launcher, managed settings and mount layout with a throwaway history
+directory instead of the volume. It launches twice, the second time with
+`--continue`. The host types the containment probe as a `!` command so that
+it runs in the CLI's Bash sandbox without the model, then asks the model to
+try the file tools and the orchestrator stub. A root observer in the guest
+reports namespaces, `NoNewPrivs`, seccomp and which processes hold the value
+after the CLI exits. The pass is written only when this root-side and
+host-side evidence passes; model answers never count. Use `--continue` for the same target if you
 kept the history. The first secret-file start may have no history for
 `/repo` in the dedicated mount. When `--continue` finds no conversation
 file with content under `projects/-repo`, the launcher prints a notice and

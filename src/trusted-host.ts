@@ -44,6 +44,10 @@ import {
   type MountDeclaration,
 } from "./config/layers.ts";
 import { ConfigError } from "./config/messages.ts";
+import {
+  isThrowawayConciergeLease,
+  isThrowawayConciergeMount,
+} from "./volumes/concierge.ts";
 import { VolumeError } from "./volumes/volume.ts";
 import { readFileSync } from "node:fs";
 import {
@@ -177,6 +181,7 @@ type Outcome = NonNullable<AuditInput["outcome"]>;
 type AuditedProfile = NonNullable<AuditInput["profile"]>;
 
 const AUDIT_HEALTH_POLL_MS = 25;
+const TERMINAL_HOLD_FLUSH_MS = 25;
 const DEFAULT_CONCIERGE_LIFETIME_MS = 120_000;
 const verificationFailureVerdict = Buffer.from(VERIFICATION_FAILURE_VERDICT);
 const CONCIERGE_EXTRA_EGRESS = [
@@ -645,6 +650,8 @@ export class TrustedHost {
   readonly #sandbox: SandboxRuntime & Partial<ConciergeVolumeBackend>;
   readonly #profiles: ProfileCatalog;
   readonly #claude: ClaudeHostPolicy | undefined;
+  /** Whether the policy's Concierge mount is the self-test's throwaway one. */
+  readonly #throwawayConciergeMount: boolean;
 
   readonly #required:
     | {
@@ -735,6 +742,9 @@ export class TrustedHost {
       beginMount: claude.beginMount?.bind(claude),
       beginConciergeMount: claude.beginConciergeMount?.bind(claude),
     };
+    this.#throwawayConciergeMount = isThrowawayConciergeMount(
+      claude?.beginConciergeMount,
+    );
     this.#disabled = options?.config.audit.mode === "disabled";
     this.#observers = options?.config.telemetry.enabled
       ? [...(options.observers ?? [])]
@@ -1918,7 +1928,10 @@ export class TrustedHost {
         options?.secretTest) &&
       (secretProbe
         ? options?.secretTest !== "running" || role !== "Worker" || !secretFile
-        : options?.secretTest !== "passed")
+        : conciergeSecret && options?.secretTest === "running"
+          ? // The Concierge self-test runs on a throwaway volume to create the pass.
+            !secretFile
+          : options?.secretTest !== "passed")
     )
       throw new ConfigError(
         "secretEnv",
@@ -2502,12 +2515,33 @@ export class TrustedHost {
               ...files.flatMap(({ path, bytes }) => [path, bytes]),
             );
           if (conciergeSecret && secretFile) {
+            // Refuse before touching any dedicated volume.
+            if (
+              options?.secretTest === "running" &&
+              !this.#throwawayConciergeMount
+            )
+              throw new ConfigError(
+                "secretEnv",
+                "A Concierge self-test runs only on its throwaway configuration directory.",
+                "Run agent-bootstrap secrets test for the granted variable with the same target.",
+              );
             conciergeLease = await claude!.beginConciergeMount!(
               mounted[0]!,
               secretFile.variable,
               ensureAudit,
               performance.now() + 30_000,
             );
+            // Without a pass, deliver only into the self-test's throwaway
+            // configuration directory, never into a dedicated volume.
+            if (
+              options?.secretTest === "running" &&
+              !isThrowawayConciergeLease(conciergeLease)
+            )
+              throw new ConfigError(
+                "secretEnv",
+                "A Concierge self-test runs only on its throwaway configuration directory.",
+                "Run agent-bootstrap secrets test for the granted variable with the same target.",
+              );
             sandbox.mounts = [
               {
                 hostPath: conciergeLease.directory(),
@@ -3032,10 +3066,19 @@ export class TrustedHost {
           void refusal.catch(terminalFailure.reject);
         };
         let tail = Buffer.alloc(0);
+        let heldBytes = 0;
+        let flushTimer: ReturnType<typeof setTimeout> | undefined;
+        const discardTerminalOutput = () => {
+          clearTimeout(flushTimer);
+          tail.fill(0);
+          tail = Buffer.alloc(0);
+          heldBytes = 0;
+        };
         const overlap = conciergeSecretBytes
           ? outboundScreenOverlap([conciergeSecretBytes])
           : 0;
         const checkedTerminalOutput = (chunk: Uint8Array) => {
+          const previousTail = tail;
           const step = OUTBOUND_SCREEN_MAX_INPUT_BYTES - overlap;
           for (let offset = 0; offset < chunk.byteLength; offset += step) {
             const block = Buffer.concat([
@@ -3044,7 +3087,7 @@ export class TrustedHost {
             ]);
             try {
               if (matchesSecret(block)) return false;
-              tail.fill(0);
+              if (tail !== previousTail) tail.fill(0);
               tail = Buffer.from(
                 block.subarray(Math.max(0, block.length - overlap)),
               );
@@ -3073,7 +3116,11 @@ export class TrustedHost {
         });
         const execute = async (
           command: TerminalCommand,
-          pty?: { sink: TerminalSink; ready(terminal: AttachedTerminal): void },
+          pty?: {
+            sink: TerminalSink;
+            ready(terminal: AttachedTerminal): void;
+            finishOutput: ((flush: boolean) => void) | undefined;
+          },
         ) => {
           await authorize("sandbox.exec");
           ensureAudit();
@@ -3145,6 +3192,7 @@ export class TrustedHost {
               ]);
               if (result === expired)
                 throw new SandboxRuntimeError("lifetime-expired");
+              pty.finishOutput?.(true);
               ({ exitCode } = result);
             } else {
               if (pty || "terminal" in attachment)
@@ -3153,6 +3201,7 @@ export class TrustedHost {
             }
             attachOutcome = exitCode === 0 ? "ok" : "failed";
           } catch (error) {
+            pty?.finishOutput?.(false);
             const safeError = await checkedTerminalError(error);
             if (safeError instanceof HostAuditError) throw safeError;
             attachFailure = { error: safeError };
@@ -3226,37 +3275,94 @@ export class TrustedHost {
           ensureAudit();
           let request: TerminalCommand;
           let terminalSink: TerminalSink | undefined;
+          let finishOutput: ((flush: boolean) => void) | undefined;
           try {
             if (conciergeSecret && !sink)
               throw new SandboxRuntimeError("unsupported");
-            if (sink !== undefined) {
-              const { cols, rows } = sink;
-              if (!isTerminalSize(cols, rows))
-                throw new SandboxRuntimeError("invalid-input");
-              terminalSink = {
-                cols,
-                rows,
-                data: conciergeSecret
-                  ? (chunk) => {
-                      if (
-                        !accepting ||
-                        secretLeak ||
-                        terminalAbort?.signal.aborted
-                      )
-                        return;
-                      if (!checkedTerminalOutput(chunk))
-                        stopForSecret("terminal");
-                      else sink.data(chunk);
-                    }
-                  : sink.data.bind(sink),
-              };
-            }
             const { argv, env, workdir, signal } = command;
             const attachSignal = terminalAbort
               ? signal
                 ? AbortSignal.any([signal, terminalAbort.signal])
                 : terminalAbort.signal
               : signal;
+            if (sink !== undefined) {
+              const { cols, rows } = sink;
+              if (!isTerminalSize(cols, rows))
+                throw new SandboxRuntimeError("invalid-input");
+              terminalSink = { cols, rows, data: sink.data.bind(sink) };
+              if (conciergeSecret) {
+                let outputOpen = true;
+                const canForward = () =>
+                  outputOpen &&
+                  accepting &&
+                  !secretLeak &&
+                  !attachSignal?.aborted;
+                const flushHeld = () => {
+                  if (!canForward() || heldBytes === 0) return;
+                  // Retain the screening overlap even after an idle flush.
+                  const output = Buffer.from(
+                    tail.subarray(tail.length - heldBytes),
+                  );
+                  heldBytes = 0;
+                  sink.data(output);
+                };
+                finishOutput = (flush) => {
+                  try {
+                    if (flush) flushHeld();
+                  } finally {
+                    outputOpen = false;
+                    if (overlap > 0) discardTerminalOutput();
+                  }
+                };
+                terminalSink.data = (chunk) => {
+                  if (!canForward()) return;
+                  if (overlap === 0) {
+                    sink.data(chunk);
+                    return;
+                  }
+                  clearTimeout(flushTimer);
+                  const previousTail = tail;
+                  try {
+                    if (!checkedTerminalOutput(chunk)) {
+                      stopForSecret("terminal");
+                      return;
+                    }
+                    const readyBytes = Math.max(
+                      0,
+                      heldBytes + chunk.byteLength - overlap,
+                    );
+                    const readyFromTail = Math.min(readyBytes, heldBytes);
+                    const heldStart = previousTail.length - heldBytes;
+                    heldBytes += chunk.byteLength - readyBytes;
+                    if (heldBytes > 0) {
+                      flushTimer = setTimeout(() => {
+                        try {
+                          flushHeld();
+                        } catch (error) {
+                          terminalFailure.reject(error);
+                          terminalAbort?.abort();
+                        }
+                      }, TERMINAL_HOLD_FLUSH_MS);
+                    }
+                    if (readyBytes > 0) {
+                      sink.data(
+                        readyFromTail === 0
+                          ? chunk.subarray(0, readyBytes)
+                          : Buffer.concat([
+                              previousTail.subarray(
+                                heldStart,
+                                heldStart + readyFromTail,
+                              ),
+                              chunk.subarray(0, readyBytes - readyFromTail),
+                            ]),
+                      );
+                    }
+                  } finally {
+                    if (previousTail !== tail) previousTail.fill(0);
+                  }
+                };
+              }
+            }
             request = {
               argv:
                 Array.isArray(argv) && !shellMount && !conciergeSecret
@@ -3276,9 +3382,15 @@ export class TrustedHost {
             : undefined;
           const pty =
             terminalSink && started
-              ? { sink: terminalSink, ready: started.resolve }
+              ? { sink: terminalSink, ready: started.resolve, finishOutput }
               : undefined;
+          const outputSignal =
+            finishOutput && overlap > 0 ? request.signal : undefined;
+          outputSignal?.addEventListener("abort", discardTerminalOutput, {
+            once: true,
+          });
           const finished = execute(request, pty).finally(() => {
+            outputSignal?.removeEventListener("abort", discardTerminalOutput);
             pending = undefined;
           });
           pending = finished;
@@ -3298,6 +3410,7 @@ export class TrustedHost {
             return await input.use({ attach });
           } finally {
             accepting = false;
+            if (overlap > 0) discardTerminalOutput();
             await pending;
           }
         };
@@ -3330,6 +3443,7 @@ export class TrustedHost {
           if (outcome === "ok") outcome = "failed";
         } finally {
           accepting = false;
+          if (overlap > 0) discardTerminalOutput();
           try {
             if (terminalAbort) {
               terminalAbort.abort();
@@ -3344,7 +3458,6 @@ export class TrustedHost {
           } finally {
             clearInterval(monitor);
             clearTimeout(lifetimeTimer);
-            tail.fill(0);
           }
         }
         if (conciergeSecret) {

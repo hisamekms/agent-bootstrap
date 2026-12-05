@@ -190,11 +190,11 @@ test("Concierge secret grants refuse launch before touching the host", async () 
         (error: Error) => {
           assert.match(
             error.message,
-            /Concierge secret-file self-test is not available yet/,
+            /Concierge secret-file grant has no current self-test pass/,
           );
           assert.match(
             conciergeFailure("start", error),
-            /Concierge secret-file self-test is not available yet/,
+            /Concierge secret-file grant has no current self-test pass/,
           );
           return true;
         },
