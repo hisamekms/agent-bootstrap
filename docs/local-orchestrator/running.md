@@ -1162,6 +1162,16 @@ recycle. `get_inbox` then reports `taskFailures` with the same `signalId` and
 the failed Tasks, once per signal. The Concierge acts only on a matching ID
 and tells you what it did.
 
+While a signal is due but held back, the host records each reason once per
+session and due signal in `concierge.signal-blocked` with `reason:
+"task-failure"`: `operator-active`, `output-active`, `concierge-executing`,
+a terminal block such as `pending-draft`, or `signal-failed` when the host
+could not prepare the signal (it then waits five minutes). The Workplace
+panel shows **Concierge に失敗の知らせを届けられていません** with the reasons.
+After five minutes it also says so in the Concierge terminal pane, so you can
+send or clear the draft or tell the Concierge yourself. The message clears
+when the signal is sent, no failure is due, or a new session starts.
+
 In Workplace, open **任せ方** and find **Concierge に任せる操作**. It shows
 whether the actions are on, lists **Concierge がしたこと** with each action's
 time, Task, result, reason and basis, and offers **Concierge の操作を止める**.

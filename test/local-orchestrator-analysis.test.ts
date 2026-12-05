@@ -437,6 +437,12 @@ test("exports only recognized Concierge signal reason codes", () => {
       "unsupported-control",
     );
     store.recordConciergeSignalBlocked(id, "dialog-visible");
+    store.recordConciergeSignalBlocked(
+      id,
+      "operator-active",
+      undefined,
+      "task-failure",
+    );
     store.recordConciergeSignal(
       id,
       signalId,
@@ -497,12 +503,20 @@ test("exports only recognized Concierge signal reason codes", () => {
     assert.deepEqual(rows, [
       {
         kind: "concierge.signal-blocked",
+        signal: "recycle",
         block_reason: "screen-untrusted",
         screen_reason: "unsupported-control",
       },
       {
         kind: "concierge.signal-blocked",
+        signal: "recycle",
         block_reason: "dialog-visible",
+        screen_reason: null,
+      },
+      {
+        kind: "concierge.signal-blocked",
+        signal: "task-failure",
+        block_reason: "operator-active",
         screen_reason: null,
       },
       {
@@ -517,6 +531,7 @@ test("exports only recognized Concierge signal reason codes", () => {
       },
       {
         kind: "concierge.signal-blocked",
+        signal: null,
         block_reason: null,
         screen_reason: null,
       },

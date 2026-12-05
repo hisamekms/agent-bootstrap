@@ -118,15 +118,16 @@ Concierge の権限を戻す、と決めた。この ADR は、その一時的�
 
 ## 監査
 
-| イベント                                              | 書く時点                                 | 主な項目                                                                      |
-| ----------------------------------------------------- | ---------------------------------------- | ----------------------------------------------------------------------------- |
-| `concierge.actions-enabled` / `-disabled`             | Concierge の起動時（値の変化）、人の停止 | 群の一覧、出どころ（`local` か `workplace`）                                  |
-| `host-api.authorized`                                 | ツールの実行前（既存）                   | callId、ツール                                                                |
-| `concierge.action-authorized`                         | 副作用の前                               | 操作、群、Task、callId、grant、照合した値、理由、理由の SHA-256 と長さ、basis |
-| `task.retried` / `task.withdrawn` / `task.superseded` | 副作用と同じトランザクション             | `origin` は Concierge のセッションと許可の記録の ID                           |
-| `proposal.decided`                                    | 置き換えの承認と同じトランザクション     | `delegated`、`agent: "concierge"`、`session`                                  |
-| `concierge.task-failure-signal`                       | 合図の前、送信、中止、inbox で渡したとき | signalId、outcome、対象の Task、watermark                                     |
-| `host-api.call`                                       | ツールの終了時（既存）                   | callId、結果、コード                                                          |
+| イベント                                               | 書く時点                                    | 主な項目                                                                      |
+| ------------------------------------------------------ | ------------------------------------------- | ----------------------------------------------------------------------------- |
+| `concierge.actions-enabled` / `-disabled`              | Concierge の起動時（値の変化）、人の停止    | 群の一覧、出どころ（`local` か `workplace`）                                  |
+| `host-api.authorized`                                  | ツールの実行前（既存）                      | callId、ツール                                                                |
+| `concierge.action-authorized`                          | 副作用の前                                  | 操作、群、Task、callId、grant、照合した値、理由、理由の SHA-256 と長さ、basis |
+| `task.retried` / `task.withdrawn` / `task.superseded`  | 副作用と同じトランザクション                | `origin` は Concierge のセッションと許可の記録の ID                           |
+| `proposal.decided`                                     | 置き換えの承認と同じトランザクション        | `delegated`、`agent: "concierge"`、`session`                                  |
+| `concierge.task-failure-signal`                        | 合図の前、送信、中止、inbox で渡したとき    | signalId、outcome、対象の Task、watermark                                     |
+| `concierge.signal-blocked`（`reason: "task-failure"`） | 合図を待たせた理由ごとにセッション内で 1 回 | blockReason（人の入力、出力中、実行中、端末の状態、`signal-failed`）          |
+| `host-api.call`                                        | ツールの終了時（既存）                      | callId、結果、コード                                                          |
 
 ## 影響
 

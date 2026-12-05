@@ -57,6 +57,7 @@ export type ConciergeNoticeCode =
   | "host-signal"
   | "recycle-started"
   | "recycle-finished"
+  | "task-failure-signal-stuck"
   | "concierge-stopped";
 
 type TerminalEvent =

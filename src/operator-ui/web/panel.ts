@@ -9644,7 +9644,23 @@ const handoffFailureReasons: Readonly<Record<string, string>> = {
   "input-box-missing": "入力欄を見つけられなかったため",
   "cursor-outside-input": "カーソルが入力欄の外にあったため",
   "input-cursor-unverified": "入力欄のカーソルを確かめられなかったため",
+  "operator-active": "端末で入力していたため",
+  "output-active": "Concierge が出力中だったため",
+  "concierge-executing": "Concierge の依頼した実行が動いていたため",
+  "signal-failed": "知らせの準備に失敗したため",
 };
+
+function signalReasonText(codes: readonly string[]) {
+  return [
+    ...new Set(
+      codes.map((code) =>
+        Object.hasOwn(handoffFailureReasons, code)
+          ? handoffFailureReasons[code]!
+          : "端末の状態のため",
+      ),
+    ),
+  ].join("、");
+}
 
 export function createHostPanel(
   channel?: WorkplaceChannel,
@@ -9663,15 +9679,7 @@ export function createHostPanel(
       ...(outcome?.startsWith("aborted:") ? [outcome.slice(8)] : []),
       ...(concierge?.signalBlockReasons ?? []),
     ];
-    const explanation = [
-      ...new Set(
-        reasons.map((code) =>
-          Object.hasOwn(handoffFailureReasons, code)
-            ? handoffFailureReasons[code]!
-            : "端末の状態のため",
-        ),
-      ),
-    ].join("、");
+    const explanation = signalReasonText(reasons);
     const key = JSON.stringify([
       deadline,
       !!concierge,
@@ -9722,6 +9730,23 @@ export function createHostPanel(
             : `Concierge VM の入れ替えに失敗しました（${formatTimestamp(at)}）。`,
         ),
       );
+    }
+    const failureBlocks = concierge?.taskFailureSignalBlockReasons;
+    if (failureBlocks?.length) {
+      const blocked = textElement(
+        "p",
+        `Concierge に失敗の知らせを届けられていません（${signalReasonText(failureBlocks)}）。`,
+      );
+      lifecycleNotice.append(blocked);
+      if (concierge?.taskFailureSignalStuckSince) {
+        blocked.setAttribute("role", "alert");
+        lifecycleNotice.append(
+          textElement(
+            "p",
+            `${formatTimestamp(concierge.taskFailureSignalStuckSince)} から 5 分以上届けられていません。端末の下書きを送るか消すか、失敗した Task を Concierge に直接伝えてください。`,
+          ),
+        );
+      }
     }
     if (concierge?.waitingFor === "tasks")
       lifecycleNotice.append(

@@ -14,7 +14,10 @@ import {
   CLAUDE_FAILURE_CODES,
   RETIRED_CLAUDE_FAILURE_CODES,
 } from "./claude-config.ts";
-import { SIGNAL_ABORT_REASONS } from "./concierge-recycle.ts";
+import {
+  SIGNAL_ABORT_REASONS,
+  TASK_FAILURE_WAIT_REASONS,
+} from "./concierge-recycle.ts";
 import {
   CONCIERGE_ACTION_BASES,
   CONCIERGE_ACTION_GROUPS,
@@ -204,7 +207,12 @@ function eventFields(kind: unknown, data: Row) {
       };
     case "concierge.signal-blocked":
       return {
-        block_reason: known(data.blockReason, SIGNAL_BLOCK_REASONS),
+        // Records before task-failure signals have only "recycle".
+        signal: known(data.reason, ["recycle", "task-failure"]),
+        block_reason: known(data.blockReason, [
+          ...SIGNAL_BLOCK_REASONS,
+          ...(data.reason === "task-failure" ? TASK_FAILURE_WAIT_REASONS : []),
+        ]),
         screen_reason: known(data.screenReason, SCREEN_UNTRUSTED_REASONS),
       };
     case "concierge.signal-aborted":

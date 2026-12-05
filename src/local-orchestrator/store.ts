@@ -14,8 +14,10 @@ import {
 } from "../output-language.ts";
 import {
   SIGNAL_ABORT_REASONS,
+  TASK_FAILURE_WAIT_REASONS,
   type RecycleReason,
   type SignalAbortReason,
+  type TaskFailureSignalBlockReason,
 } from "./concierge-recycle.ts";
 import {
   SIGNAL_BLOCK_REASONS,
@@ -11245,14 +11247,27 @@ ${result.tail}`,
     });
   }
 
+  /**
+   * Record why a host signal waits. Recycle signals use the terminal's block
+   * reasons; task-failure signals also wait for the operator, output and
+   * Concierge executions, or a failed signal attempt.
+   */
   recordConciergeSignalBlocked(
     sessionId: string,
-    blockReason: SignalBlockReason,
+    blockReason: TaskFailureSignalBlockReason,
     screenReason?: ScreenUntrustedReason,
+    signal: "recycle" | "task-failure" = "recycle",
   ): void {
     const id = identifier(sessionId);
     if (
-      !SIGNAL_BLOCK_REASONS.includes(blockReason) ||
+      (signal !== "recycle" && signal !== "task-failure") ||
+      !(
+        SIGNAL_BLOCK_REASONS.includes(blockReason as SignalBlockReason) ||
+        (signal === "task-failure" &&
+          TASK_FAILURE_WAIT_REASONS.includes(
+            blockReason as (typeof TASK_FAILURE_WAIT_REASONS)[number],
+          ))
+      ) ||
       (screenReason !== undefined &&
         (blockReason !== "screen-untrusted" ||
           !SCREEN_UNTRUSTED_REASONS.includes(screenReason)))
@@ -11267,7 +11282,7 @@ ${result.tail}`,
         "session",
         id,
         {
-          reason: "recycle",
+          reason: signal,
           blockReason,
           ...(screenReason && { screenReason }),
         },

@@ -8443,6 +8443,20 @@ test("Workplace shows the managed recycle banner and persistent results", async 
   assert.match(notice.visibleText, /タスクの終了を待っています/);
   concierge = {
     state: "running",
+    automaticSignalEnabled: true,
+    taskFailureSignalBlockReasons: ["operator-active", "pending-draft"],
+  };
+  await host.refresh();
+  assert.match(
+    notice.visibleText,
+    /Concierge に失敗の知らせを届けられていません（端末で入力していたため、未送信の下書きがあるため）。/,
+  );
+  assert.doesNotMatch(notice.visibleText, /5 分以上|pending-draft/);
+  concierge = { ...concierge, taskFailureSignalStuckSince: at };
+  await host.refresh();
+  assert.match(notice.visibleText, /から 5 分以上届けられていません/);
+  concierge = {
+    state: "running",
     automaticSignalEnabled: false,
     lastRecycle: { at, result: "succeeded" },
     lastSignalOutcome: "submitted",
