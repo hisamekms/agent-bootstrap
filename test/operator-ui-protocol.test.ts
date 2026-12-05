@@ -23,6 +23,7 @@ import {
   settingLabel,
   statusRepository,
   validConciergeActions,
+  validGoalRecords,
   validReviewFindings,
   validRetryOffers,
   validProjectInstructions,
@@ -32,6 +33,189 @@ import {
   type PanelInboxItem,
   type Problem,
 } from "../src/operator-ui/web/protocol.ts";
+
+test("Workplace validates Goal records and their Task links", () => {
+  const milestone = {
+    at: "2026-12-01T08:00:00.000Z",
+    tone: "concierge",
+    taskRef: "G2-1",
+    text: "Concierge retried G2-1",
+  };
+  const detail = { ref: "G2", tasks: [{ ref: "G2-1" }, { ref: null }] };
+  const valid = (record: unknown) =>
+    validGoalRecords("goal.get", { ...detail, record });
+  assert.equal(valid({ entries: [] }), true);
+  assert.equal(valid({ entries: [], unavailable: true }), true);
+  assert.equal(
+    valid({
+      entries: [
+        {
+          ...milestone,
+          note: "n".repeat(1000),
+          reason: "First line\nSecond line",
+        },
+        { ...milestone, reasonWithheld: true },
+      ],
+      earlierEventsOmitted: true,
+    }),
+    true,
+  );
+  assert.equal(valid({ entries: Array(100).fill(milestone) }), true);
+  assert.equal(
+    valid({ entries: [{ ...milestone, text: "G2-1 を G2-10 に置き換えた" }] }),
+    true,
+  );
+  for (const record of [
+    undefined,
+    { entries: Array(101).fill(milestone) },
+    { entries: [], earlierEventsOmitted: false },
+    { entries: [], earlierEventsOmitted: undefined },
+    { entries: [], unavailable: false },
+    { entries: [], unavailable: undefined },
+    { entries: [milestone], unavailable: true },
+    { entries: [], unavailable: true, earlierEventsOmitted: true },
+    { entries: [], events: [] },
+  ])
+    assert.equal(valid(record), false);
+
+  for (const change of [
+    { at: "2026-12-01T08:00:00+09:00" },
+    { at: "2026-42-01T08:00:00.000Z" },
+    { tone: "other" },
+    { text: "" },
+    { text: "t".repeat(501) },
+    { text: "retry\u202e" },
+    { text: "Retried the Task" },
+    { text: "Retried G2-10" },
+    { text: "Retried G2-1 and G2-1" },
+    { text: "Retried OtherG2-1" },
+    { note: "n".repeat(1001) },
+    { note: "one\ntwo" },
+    { reason: "r".repeat(4097) },
+    { reason: "retry\u001b" },
+    { reason: "retry\u202e" },
+    { reason: undefined },
+    { reason: "", reasonWithheld: true },
+    { reasonWithheld: false },
+    { taskRef: null },
+    { taskRef: "G2-01" },
+    { taskRef: "G2-1<img" },
+    { taskRef: "G2/1" },
+    { taskRef: "G2..1" },
+    { taskRef: "G2-1\n" },
+    { taskRef: "G2-2" },
+    { taskRef: "G2" },
+    { output: {} },
+  ])
+    assert.equal(valid({ entries: [{ ...milestone, ...change }] }), false);
+
+  // An older Task can be outside the detail's paged Task list.
+  assert.equal(
+    validGoalRecords("goal.get", {
+      ref: "G2",
+      tasks: [],
+      record: { entries: [milestone] },
+    }),
+    true,
+  );
+  assert.equal(
+    validGoalRecords("goal.get", {
+      ref: "G21",
+      tasks: [{ ref: "G2-1" }],
+      record: { entries: [milestone] },
+    }),
+    false,
+  );
+});
+
+test("Workplace limits recent Goal events to their compact projection", () => {
+  const milestone = {
+    at: "2026-12-01T08:00:00Z",
+    tone: "success",
+    text: "Integrated G2-1",
+    goalRef: "G2",
+    taskRef: "G2-1",
+  };
+  const valid = (entries: unknown) =>
+    validGoalRecords("goal.recent", { entries });
+  const { taskRef: _, ...fields } = milestone;
+  const goalMilestone = { ...fields, text: "G2 が完了した" };
+  assert.equal(valid([milestone, goalMilestone]), true);
+  for (const text of [
+    "G20 が完了した",
+    "G2-1",
+    "G2 G2 が完了した",
+    "Goal が完了した",
+  ])
+    assert.equal(valid([{ ...goalMilestone, text }]), false);
+  assert.equal(valid([]), true);
+  assert.equal(valid(Array(20).fill(milestone)), true);
+  assert.equal(valid(Array(21).fill(milestone)), false);
+  assert.equal(
+    validGoalRecords("goal.recent", {
+      entries: [],
+      earlierEventsOmitted: true,
+    }),
+    false,
+  );
+  for (const change of [
+    { goalRef: "G2-1" },
+    { goalRef: "G2/1" },
+    { goalRef: "G2..1" },
+    { goalRef: "G2<" },
+    { tone: "other" },
+    { goalRef: "G02" },
+    { goalRef: "G2\n" },
+    { taskRef: "G20-1" },
+    { taskRef: "G1-3", text: "Integrated G1-3" },
+    { taskRef: "G2-0" },
+    { taskRef: undefined },
+    { text: "Integrated\nTask" },
+    { text: "Integrated the Task" },
+    { note: "extra" },
+    { reason: "extra" },
+    { reasonWithheld: true },
+    { id: "task-id" },
+  ])
+    assert.equal(valid([{ ...milestone, ...change }]), false);
+});
+
+test("preview Goal records and recent events share valid links and order", () => {
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const recent = methods["goal.recent"]({});
+  assert.ok(validGoalRecords("goal.recent", recent));
+  assert.ok(recent.entries.length >= 8);
+  assert.ok(recent.entries.some(({ taskRef }) => taskRef));
+  assert.ok(recent.entries.some(({ taskRef }) => !taskRef));
+  const newestFirst = (entries: { at: string }[]) =>
+    assert.deepEqual(
+      entries.map(({ at }) => at),
+      entries
+        .map(({ at }) => at)
+        .sort()
+        .reverse(),
+    );
+  newestFirst(recent.entries);
+  for (const goal of methods["goal.list"]({})) {
+    const detail = methods["goal.get"]({ id: goal.id });
+    assert.ok(validGoalRecords("goal.get", detail), goal.ref);
+    newestFirst(detail.record.entries);
+  }
+  for (const { goalRef, at, text, taskRef } of recent.entries) {
+    const detail = methods["goal.get"]({ id: goalRef });
+    assert.ok(
+      detail.record.entries.some(
+        (entry) =>
+          entry.at === at &&
+          entry.taskRef === taskRef &&
+          (!taskRef || entry.text === text),
+      ),
+    );
+  }
+});
 
 test("Workplace validates retry override offers on each read surface", () => {
   const retryBeyondLimit = {

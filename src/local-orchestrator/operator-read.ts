@@ -113,6 +113,7 @@ import {
   goalTasksComplete,
   permitsPanelAnswer,
   type GoalDiscardBinding,
+  type GoalTimelineEvent,
   type OrchestratorStore,
   type ScopeOverlap,
   type TaskTimelineEvent,
@@ -2915,6 +2916,396 @@ function hostCheckOutcome(data: Readonly<Record<string, unknown>>) {
     return `終了コード ${data.exitStatus}`;
 }
 
+/** One Goal-level milestone. */
+export type GoalTimelineEntry = {
+  at: string;
+  tone: TimelineTone;
+  text: string;
+  note?: string;
+  taskRef?: string;
+  reason?: string;
+  reasonWithheld?: true;
+};
+export type GoalTimeline = {
+  entries: GoalTimelineEntry[];
+  earlierEventsOmitted?: true;
+  unavailable?: true;
+};
+export type RecentGoalEvents = {
+  entries: (Pick<GoalTimelineEntry, "at" | "tone" | "text" | "taskRef"> & {
+    goalRef: string;
+  })[];
+};
+export type GoalTimelineInputs = {
+  events: readonly GoalTimelineEvent[];
+  earlierEventsOmitted?: boolean;
+  reasons?: ReadonlyMap<string, string | null>;
+  hostCheckNames?: ReadonlyMap<string, string | null>;
+};
+
+function taskMilestone(
+  status: unknown,
+  code: unknown,
+): Pick<GoalTimelineEntry, "tone" | "text"> | undefined {
+  switch (status) {
+    case "running":
+      return code == null ? { tone: "neutral", text: "を始めた" } : undefined;
+    case "failed":
+      return { tone: "failed", text: "が失敗した" };
+    case "succeeded":
+      return { tone: "success", text: "が完了した" };
+    case "cancelled":
+      return { tone: "neutral", text: "を中止した" };
+    case "awaiting-integration":
+      return {
+        tone: "waiting",
+        text:
+          code === "verification-diff-unavailable"
+            ? "が検証の差分待ちになった"
+            : "が統合の承認待ちになった",
+      };
+    case "awaiting-host-check":
+      return {
+        tone: "waiting",
+        text:
+          code === "host-check-approved-pending-run"
+            ? "がホスト検査の実行待ちになった"
+            : code === "approval-inputs-unavailable"
+              ? "がホスト検査の準備待ちになった"
+              : "がホスト検査の承認待ちになった",
+      };
+  }
+}
+
+function prLabel(data: GoalTimelineEvent["data"]) {
+  const record = data.record as
+    { pr?: { number?: unknown } } | null | undefined;
+  const number = data.prNumber ?? record?.pr?.number;
+  return typeof number === "number" &&
+    Number.isSafeInteger(number) &&
+    number > 0
+    ? `PR #${number}`
+    : "PR";
+}
+
+function publicationMilestone({
+  kind,
+  data,
+}: GoalTimelineEvent): Pick<GoalTimelineEntry, "text" | "tone"> | undefined {
+  const record = data.record as { pr?: { state?: unknown } } | null | undefined;
+  const observed = kind === "publish.polled" || kind === "publish.pr-opened";
+  if (
+    kind === "publish.pr-merged" ||
+    (observed && record?.pr?.state === "merged")
+  )
+    return { tone: "success", text: `${prLabel(data)} がマージされた` };
+  if (
+    kind === "publish.pr-closed" ||
+    (observed && record?.pr?.state === "closed")
+  )
+    return { tone: "neutral", text: `${prLabel(data)} を閉じた` };
+  if (kind === "publish.pr-opened")
+    return { tone: "neutral", text: `${prLabel(data)} を作った` };
+}
+
+function goalMilestone(
+  event: GoalTimelineEvent,
+): Pick<GoalTimelineEntry, "text" | "tone"> | undefined {
+  const { kind, data } = event;
+  const neutral = (text: string) => ({ tone: "neutral" as const, text });
+  switch (kind) {
+    case "goal.proposed":
+      return neutral("Goal を提案した");
+    case "proposal.decided":
+      if (data.decision === "approve") return neutral("Goal を承認した");
+      if (data.decision === "reject") return neutral("Goal を却下した");
+      return;
+    case "goal.registered":
+      return neutral("Goal を登録した");
+    case "goal.decomposition-requested":
+      return neutral("計画を依頼した");
+    case "goal.decomposition-retried":
+      return neutral("計画を依頼し直した");
+    case "goal.decomposition-blocked":
+      return { tone: "failed", text: "計画を始められなかった" };
+    case "goal.decomposition-finished": {
+      if (data.status === "failed" || data.status === "timed-out")
+        return { tone: "failed", text: "計画を立てられなかった" };
+      if (data.status !== "succeeded") return;
+      const count = data.taskCount;
+      return neutral(
+        typeof count === "number" && Number.isSafeInteger(count) && count >= 0
+          ? `計画を立てた（Task ${count} 件）`
+          : "計画を立てた",
+      );
+    }
+    case "goal.planning-pinned":
+      return neutral("計画の基点を記録した");
+    case "goal.status":
+      if (data.status === "done")
+        return { tone: "success", text: "Goal が完了した" };
+      if (data.status === "cancelled") return neutral("Goal を取り下げた");
+      return;
+    case "goal.auto-merge-set":
+      return neutral(
+        data.autoMerge === "off"
+          ? "自動マージの設定をオフにした"
+          : "自動マージの設定を変えた",
+      );
+    case "publish.auto-merge-set":
+      return neutral(
+        data.method === "off"
+          ? "自動マージを無効にした"
+          : "自動マージを有効にした",
+      );
+    case "publish.auto-merge-unavailable":
+      return { tone: "failed", text: "自動マージを有効にできなかった" };
+    case "publish.failed":
+      return { tone: "failed", text: "PR の公開や更新に失敗した" };
+    case "publish.completed-manually":
+      return neutral("マージ後に Goal の完了を確認した");
+    case "goal.exported":
+      return neutral("Goal のブランチを書き出した");
+    case "goal.discard-authorized":
+      return neutral("Goal の取り下げを承認した");
+    case "goal.discard-refused":
+      return { tone: "failed", text: "Goal を取り下げられなかった" };
+    default:
+      return publicationMilestone(event);
+  }
+}
+
+function goalTaskMilestone(
+  event: GoalTimelineEvent,
+  { reasons, hostCheckNames }: GoalTimelineInputs,
+): GoalTimelineEntry | undefined {
+  const { at, kind, data, taskRef, replacementRef } = event;
+  if (!taskRef) return;
+  const entry = (
+    text: string,
+    tone: TimelineTone = "neutral",
+  ): GoalTimelineEntry => ({ at, taskRef, text: `${taskRef} ${text}`, tone });
+  switch (kind) {
+    case "task.registered":
+    case "task.auto-registered":
+      return entry("を登録した");
+    case "task.integrated":
+      return entry("を統合した", "success");
+    case "task.status": {
+      const milestone = taskMilestone(data.status, data.code);
+      if (!milestone) return;
+      // Superseding or withdrawing has its own, more specific milestone.
+      if (
+        data.status === "cancelled" &&
+        (data.code === "superseded" || data.code === "withdrawn")
+      )
+        return;
+      const result = entry(milestone.text, milestone.tone);
+      if (data.status === "failed") {
+        const code = typeof data.code === "string" ? data.code : null;
+        result.note = failureReason(failureLabel(code) ? code : null);
+      }
+      return result;
+    }
+    case "task.retried":
+    case "task.withdrawn":
+    case "task.superseded": {
+      const source = data.origin as
+        { kind?: unknown; authorization?: unknown } | undefined;
+      const concierge = source?.kind === "actor";
+      const action =
+        kind === "task.retried"
+          ? "をやり直した"
+          : kind === "task.withdrawn"
+            ? "を取り下げた"
+            : `を ${replacementRef && replacementRef !== taskRef ? replacementRef : "新しい Task"} に置き換えた`;
+      if (!concierge) return entry(action);
+      return {
+        at,
+        taskRef,
+        tone: "concierge",
+        text: `Concierge が ${taskRef} ${action}`,
+        ...timelineReasonFields(reasons, source.authorization),
+      };
+    }
+    case "host-check.finished": {
+      const passed = hostCheckPassed(data);
+      const name = hostCheckNames
+        ? hostCheckNames.get(event.id)
+        : timelineText(data.name, 80);
+      const label =
+        name && !name.includes(taskRef)
+          ? `ホスト検査「${name}」`
+          : "ホスト検査";
+      const result = entry(
+        `が${label}${passed ? "を通った" : "で止まった"}`,
+        passed ? "success" : "failed",
+      );
+      if (name && label === "ホスト検査") result.note = name;
+      return result;
+    }
+    case "host-check.passed":
+      return entry("がホスト検査を通った", "success");
+    case "host-check.skipped":
+      return entry("のホスト検査を省略した");
+  }
+}
+
+/** The Goal's milestones, newest first, with repeated waits folded together. */
+export function goalTimeline(inputs: GoalTimelineInputs): GoalTimeline {
+  const entries: GoalTimelineEntry[] = [];
+  const lastTaskEvents = new Map<string, string>();
+  for (const event of [...inputs.events].sort(
+    (a, b) => a.position - b.position,
+  )) {
+    const { at, kind, taskRef, data } = event;
+    let entry: GoalTimelineEntry | undefined;
+    if (taskRef) {
+      const previous = lastTaskEvents.get(taskRef);
+      if (
+        kind === "task.status" &&
+        previous === "task.retried" &&
+        (data.status === "registered" || data.status === "running")
+      ) {
+        if (data.status === "running") lastTaskEvents.set(taskRef, kind);
+        continue;
+      }
+      entry = goalTaskMilestone(event, inputs);
+      if (entry) lastTaskEvents.set(taskRef, kind);
+    } else {
+      const milestone = goalMilestone(event);
+      if (milestone) entry = { at, ...milestone };
+    }
+    if (!entry) continue;
+    const previous = entries.at(-1);
+    if (
+      entry.tone === "waiting" &&
+      previous?.tone === "waiting" &&
+      previous.taskRef === entry.taskRef &&
+      previous.text === entry.text
+    )
+      entries.pop();
+    entries.push(entry);
+  }
+  const limit = 60;
+  return {
+    entries: entries.reverse().slice(0, limit),
+    ...(inputs.earlierEventsOmitted || entries.length > limit
+      ? { earlierEventsOmitted: true }
+      : {}),
+  };
+}
+
+export async function readGoalTimeline(
+  store: OrchestratorStore,
+  id: string,
+  scan?: CredentialScanner,
+): Promise<GoalTimeline> {
+  let history: ReturnType<OrchestratorStore["goalTimelineEvents"]>;
+  try {
+    history = store.goalTimelineEvents(id);
+  } catch {
+    // Goal detail remains available without its record.
+    return { entries: [], unavailable: true };
+  }
+  const reasons = new Map<string, string | null>();
+  await Promise.all(
+    history.events.flatMap(({ authorization }) =>
+      authorization
+        ? [
+            screenTimelineReason(
+              reasons,
+              scan,
+              authorization.id,
+              authorization.reason,
+            ),
+          ]
+        : [],
+    ),
+  );
+  const hostCheckNames = new Map<string, string | null>();
+  // Scan names in sequence so custom patterns can reuse the evaluator.
+  for (const { id: eventId, kind, data } of history.events) {
+    if (kind !== "host-check.finished" || typeof data.name !== "string")
+      continue;
+    const name = timelineText(data.name, 80);
+    try {
+      await checkWorkplaceText(scan, data.name, name);
+      hostCheckNames.set(eventId, name);
+    } catch {
+      hostCheckNames.set(eventId, null);
+    }
+  }
+  return goalTimeline({ ...history, reasons, hostCheckNames });
+}
+
+export function readOperatorRecentGoalEvents(
+  store: OrchestratorStore,
+): RecentGoalEvents {
+  const entries: RecentGoalEvents["entries"] = [];
+  for (const event of store.recentGoalEvents(10)) {
+    const { at, kind, goalRef, taskRef, data } = event;
+    const milestone = taskRef
+      ? kind === "task.scope-requested"
+        ? { tone: "waiting" as const, text: "が範囲の追加を求めた" }
+        : taskMilestone(data.status, data.code)
+      : kind === "goal.status"
+        ? { tone: "success" as const, text: "が完了した" }
+        : publicationMilestone(event);
+    if (milestone) {
+      entries.push({
+        at,
+        goalRef,
+        ...(taskRef && { taskRef }),
+        tone: milestone.tone,
+        text:
+          taskRef || kind === "goal.status"
+            ? `${taskRef ?? goalRef} ${milestone.text}`
+            : `${goalRef} で ${milestone.text}`,
+      });
+    }
+  }
+  return { entries };
+}
+
+function hostCheckPassed(data: TaskTimelineEvent["data"]) {
+  return (
+    data.exitStatus === 0 &&
+    data.timedOut !== true &&
+    data.tampered !== true &&
+    data.interrupted !== true &&
+    data.failure === undefined &&
+    data.cleanupFailed === undefined &&
+    data.signal === undefined
+  );
+}
+
+function timelineReasonFields(
+  reasons: ReadonlyMap<string, string | null> | undefined,
+  authorization: unknown,
+) {
+  if (typeof authorization !== "string") return {};
+  const reason = reasons?.get(authorization);
+  if (reason === undefined) return {};
+  return reason === null ? { reasonWithheld: true as const } : { reason };
+}
+
+async function screenTimelineReason(
+  reasons: Map<string, string | null>,
+  scan: CredentialScanner | undefined,
+  eventId: string,
+  value: unknown,
+) {
+  if (typeof value !== "string") return;
+  const reason = escapeMultilineText(value.replaceAll("\t", "    "));
+  try {
+    await checkWorkplaceText(scan, value, reason);
+    reasons.set(eventId, reason);
+  } catch {
+    reasons.set(eventId, null);
+  }
+}
+
 type DraftAttempt = TaskTimelineAttempt & {
   entries: (TaskTimelineEntry & { order: number })[];
   output?: NonNullable<TaskTimelineEntry["output"]>;
@@ -2966,12 +3357,8 @@ export function taskTimeline(inputs: TaskTimelineInputs): TaskTimeline {
     target.entries.push(item);
     return item;
   };
-  const reasonFields = (authorization: unknown) => {
-    if (typeof authorization !== "string") return {};
-    const reason = inputs.reasons?.get(authorization);
-    if (reason === undefined) return {};
-    return reason === null ? { reasonWithheld: true as const } : { reason };
-  };
+  const reasonFields = (authorization: unknown) =>
+    timelineReasonFields(inputs.reasons, authorization);
   const packages =
     inputs.updatePackages === "all"
       ? "すべて"
@@ -3101,14 +3488,7 @@ export function taskTimeline(inputs: TaskTimelineInputs): TaskTimeline {
         break;
       case "host-check.finished": {
         const outcome = hostCheckOutcome(data);
-        const passed =
-          data.exitStatus === 0 &&
-          data.timedOut !== true &&
-          data.tampered !== true &&
-          data.interrupted !== true &&
-          data.failure === undefined &&
-          data.cleanupFailed === undefined &&
-          data.signal === undefined;
+        const passed = hostCheckPassed(data);
         add(at, {
           tone: passed ? "success" : "neutral",
           text: `ホスト検査「${timelineText(data.name, 80)}」${passed ? "を通った" : "で止まった"}`,
@@ -3325,18 +3705,9 @@ export async function readTaskTimeline(
   await Promise.all([
     ...events
       .filter(({ kind }) => kind === "concierge.action-authorized")
-      .map(async ({ id: eventId, data }) => {
-        if (typeof data.reason !== "string") return;
-        const reason = escapeMultilineText(
-          data.reason.replaceAll("\t", "    "),
-        );
-        try {
-          await checkWorkplaceText(scan, data.reason, reason);
-          reasons.set(eventId, reason);
-        } catch {
-          reasons.set(eventId, null);
-        }
-      }),
+      .map(({ id: eventId, data }) =>
+        screenTimelineReason(reasons, scan, eventId, data.reason),
+      ),
     ...events
       .filter(
         ({ kind, data }) =>

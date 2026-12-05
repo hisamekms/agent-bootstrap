@@ -1622,6 +1622,182 @@ export type TaskTimelineEvent = {
   readonly mode: string | null;
 };
 
+export type GoalTimelineEvent = Pick<
+  TaskTimelineEvent,
+  "id" | "position" | "at" | "kind" | "data"
+> & {
+  readonly taskRef?: string;
+  readonly replacementRef?: string;
+  readonly authorization?: { id: string; reason: string };
+};
+
+export type RecentGoalEvent = GoalTimelineEvent & { readonly goalRef: string };
+
+type GoalEventRow = Pick<
+  GoalTimelineEvent,
+  "id" | "position" | "at" | "kind"
+> & {
+  data: string;
+};
+
+const goalTimelineRawLimit = 200;
+const goalEventColumns = "e.id, e.rowid AS position, e.at, e.kind, e.data";
+const goalTaskStatuses = [
+  "running",
+  "failed",
+  "succeeded",
+  "cancelled",
+  "awaiting-integration",
+  "awaiting-host-check",
+];
+const recentTaskStatuses = [
+  "failed",
+  "succeeded",
+  "awaiting-integration",
+  "awaiting-host-check",
+];
+const goalTaskMilestones = `subject_kind = 'task' AND (
+  kind IN ('task.registered', 'task.auto-registered', 'task.retried',
+    'task.superseded', 'task.withdrawn', 'task.integrated',
+    'host-check.finished', 'host-check.passed', 'host-check.skipped')
+  OR (kind = 'task.status' AND json_extract(data, '$.status') IN (${sqlList(goalTaskStatuses)}))
+)`;
+const observedPrState = `kind = 'publish.polled' AND
+  json_extract(data, '$.record.pr.state') IN ('merged', 'closed')`;
+const goalMilestones = `subject_kind = 'goal' AND (
+  kind IN ('goal.registered', 'goal.proposed', 'goal.planning-pinned',
+    'goal.status', 'goal.auto-merge-set', 'goal.exported', 'publish.pr-opened',
+    'publish.pr-merged', 'publish.pr-closed', 'publish.auto-merge-set',
+    'publish.auto-merge-unavailable', 'publish.completed-manually', 'publish.failed')
+  OR kind GLOB 'goal.decomposition-*' OR kind GLOB 'goal.discard-*'
+  OR (${observedPrState})
+)`;
+const goalProposalMilestones =
+  "subject_kind = 'proposal' AND kind IN ('goal.proposed', 'proposal.decided')";
+const goalRecordMilestones = `((${goalMilestones}) OR (${goalProposalMilestones}) OR (${goalTaskMilestones}))`;
+const recentGoalMilestones = `(
+  (subject_kind = 'task' AND (
+    kind = 'task.scope-requested'
+    OR (kind = 'task.status' AND json_extract(data, '$.status') IN (${sqlList(recentTaskStatuses)}))
+  ))
+  OR (subject_kind = 'goal' AND (
+    kind IN ('publish.pr-opened', 'publish.pr-merged')
+    OR (kind = 'goal.status' AND json_extract(data, '$.status') = 'done')
+    OR (kind = 'publish.polled' AND json_extract(data, '$.record.pr.state') = 'merged')
+  ))
+)`;
+const prEventNumber = `coalesce(json_extract(data, '$.record.pr.number'),
+  json_extract(data, '$.prNumber'))`;
+const prEventsWithState = `subject_kind = 'goal' AND kind GLOB 'publish.*' AND (
+  json_type(data, '$.record.pr.state') = 'text'
+  OR kind IN ('publish.pr-opened', 'publish.pr-merged', 'publish.pr-closed')
+)`;
+// Each index bounds the journal walk to the corresponding milestone source.
+// The PR lookup uses Goal and PR number to seek directly to the prior state.
+// Use a new index name when its definition changes.
+const goalTimelineIndexSchema = `
+  CREATE INDEX IF NOT EXISTS events_goal_record_milestones_v1 ON events(subject_id)
+    WHERE ${goalRecordMilestones};
+  CREATE INDEX IF NOT EXISTS events_recent_goal_milestones_v1 ON events(subject_kind)
+    WHERE ${recentGoalMilestones};
+  CREATE INDEX IF NOT EXISTS events_goal_pr_state_v1 ON events(subject_id, ${prEventNumber})
+    WHERE ${prEventsWithState};
+  CREATE INDEX IF NOT EXISTS executions_goal_decomposition_v1 ON executions(goal_id)
+    WHERE actor = 'Planner' AND mode = 'task-decomposition'
+      AND status IN ('succeeded', 'failed', 'timed-out');
+`;
+
+// A poll can record later changes to an already merged or closed PR. Only
+// the first observation of the new state (for that PR number) is a milestone.
+const prStateChanged = `(
+  e.kind <> 'publish.polled' OR json_extract(e.data, '$.record.pr.state') IS NOT (
+    SELECT coalesce(
+      json_extract(prior.data, '$.record.pr.state'),
+      CASE prior.kind WHEN 'publish.pr-opened' THEN 'open'
+        WHEN 'publish.pr-merged' THEN 'merged' WHEN 'publish.pr-closed' THEN 'closed' END
+    )
+    FROM events prior INDEXED BY events_goal_pr_state_v1
+    WHERE prior.subject_id = e.subject_id AND prior.rowid < e.rowid
+      AND ${prEventsWithState}
+      AND ${prEventNumber} = json_extract(e.data, '$.record.pr.number')
+    ORDER BY prior.rowid DESC LIMIT 1
+  )
+)`;
+
+export const goalTimelineSql = {
+  own: `SELECT ${goalEventColumns}
+    FROM events e INDEXED BY events_goal_record_milestones_v1
+    WHERE e.subject_id = ?1 AND ${goalRecordMilestones} AND (${goalMilestones})
+      AND ${prStateChanged}
+    ORDER BY e.rowid DESC LIMIT ?2`,
+  proposal: `SELECT ${goalEventColumns} FROM goals g
+    CROSS JOIN events e INDEXED BY events_goal_record_milestones_v1 ON e.subject_id = g.proposal_id
+    WHERE g.id = ?1 AND ${goalRecordMilestones} AND (${goalProposalMilestones})
+    ORDER BY e.rowid DESC LIMIT ?2`,
+  // Attempts can finish in a different order than they were queued.
+  plan: `SELECT e.id, e.rowid AS position, e.at, 'goal.decomposition-finished' AS kind,
+      json_object('status', x.status, 'taskCount', json_array_length(x.result_json, '$.proposals')) AS data
+    FROM executions x INDEXED BY executions_goal_decomposition_v1
+    CROSS JOIN events e ON e.rowid = (
+      SELECT rowid FROM events INDEXED BY events_subject
+      WHERE subject_id = x.id AND subject_kind = 'execution' AND kind = 'execution.finished'
+      ORDER BY rowid DESC LIMIT 1
+    )
+    WHERE x.goal_id = ?1 AND x.actor = 'Planner' AND x.mode = 'task-decomposition'
+      AND x.status IN ('succeeded', 'failed', 'timed-out')
+    ORDER BY e.rowid DESC LIMIT ?2`,
+  tasks: `WITH milestones AS MATERIALIZED (
+      SELECT ${goalEventColumns}, t.ref AS taskRef, t.id AS taskId
+      FROM tasks t INDEXED BY tasks_goal
+      CROSS JOIN events e ON e.rowid IN (
+        SELECT rowid FROM events INDEXED BY events_goal_record_milestones_v1
+        WHERE subject_id = t.id AND ${goalRecordMilestones} AND (${goalTaskMilestones})
+        ORDER BY rowid DESC LIMIT ?2
+      )
+      WHERE t.goal_id = ?1
+      ORDER BY e.rowid DESC LIMIT ?2
+    )
+    SELECT m.id, m.position, m.at, m.kind, m.data, m.taskRef, r.ref AS replacementRef,
+      a.id AS authorizationId, json_extract(a.data, '$.reason') AS reason
+    FROM milestones m
+    LEFT JOIN tasks r ON m.kind = 'task.superseded'
+    AND r.id = json_extract(m.data, '$.replacementTaskId') AND r.goal_id = ?1
+    LEFT JOIN events a ON m.kind IN ('task.retried', 'task.withdrawn', 'task.superseded')
+      AND json_extract(m.data, '$.origin.kind') = 'actor'
+      AND a.id = json_extract(m.data, '$.origin.authorization')
+      AND a.kind = 'concierge.action-authorized' AND a.subject_kind = 'actor'
+      AND a.subject_id = 'Concierge' AND json_extract(a.data, '$.taskId') = m.taskId
+    ORDER BY m.position DESC LIMIT ?2`,
+};
+
+// Drop repeated PR observations before the ceiling and cancelled Goals after it.
+const recentGoalCandidates = (kind: "goal" | "task") => `
+  WITH candidates AS MATERIALIZED (
+    SELECT ${goalEventColumns}, e.subject_id AS subjectId
+    FROM events e INDEXED BY events_recent_goal_milestones_v1
+    WHERE e.subject_kind = '${kind}' AND ${recentGoalMilestones}
+      ${kind === "goal" ? `AND ${prStateChanged}` : ""}
+    ORDER BY e.rowid DESC LIMIT ?2
+  )`;
+
+export const recentGoalEventsSql = {
+  goals: `${recentGoalCandidates("goal")}
+    SELECT c.id, c.position, c.at, c.kind, c.data, g.ref AS goalRef
+    FROM candidates c JOIN goals g ON g.id = c.subjectId
+    WHERE g.status <> 'cancelled'
+    ORDER BY c.position DESC LIMIT ?1`,
+  tasks: `${recentGoalCandidates("task")}
+    SELECT c.id, c.position, c.at, c.kind, c.data, g.ref AS goalRef, t.ref AS taskRef
+    FROM candidates c JOIN tasks t ON t.id = c.subjectId
+    JOIN goals g ON g.id = t.goal_id
+    WHERE g.status <> 'cancelled'
+    ORDER BY c.position DESC LIMIT ?1`,
+};
+
+function parseGoalEvent<Row extends GoalEventRow>({ data, ...row }: Row) {
+  return { ...row, data: JSON.parse(data) as GoalTimelineEvent["data"] };
+}
+
 export class OrchestratorStore {
   readonly #db: Connection;
   readonly #readLocalMain: LocalMainReader;
@@ -1861,6 +2037,7 @@ export class OrchestratorStore {
           connection.exec(hostCheckRunsSchema);
           connection.exec(executionBaselineSchema);
           connection.exec(executionTaskIndexSchema);
+          connection.exec(goalTimelineIndexSchema);
           connection.exec(operatorDeviceSchema);
           // Version 13: durable automatic Goal decomposition.
           if (version < 13) {
@@ -12353,6 +12530,79 @@ ${result.tail}`,
         )
         .all(),
     );
+  }
+
+  goalTimelineEvents(goalId: string): {
+    events: readonly GoalTimelineEvent[];
+    earlierEventsOmitted: boolean;
+  } {
+    return this.#read(() => {
+      const id = this.#goalId(identifier(goalId));
+      const limit = goalTimelineRawLimit + 1;
+      const own = this.#db
+        .query<GoalEventRow>(goalTimelineSql.own)
+        .all(id, limit);
+      const proposal = this.#db
+        .query<GoalEventRow>(goalTimelineSql.proposal)
+        .all(id, limit);
+      const plan = this.#db
+        .query<GoalEventRow>(goalTimelineSql.plan)
+        .all(id, limit);
+      const tasks = this.#db
+        .query<
+          GoalEventRow & {
+            taskRef: string;
+            replacementRef: string | null;
+            authorizationId: string | null;
+            reason: string | null;
+          }
+        >(goalTimelineSql.tasks)
+        .all(id, limit);
+      let cutoff = -Infinity;
+      // Every source is ordered newest first.
+      for (const source of [own, proposal, plan, tasks]) {
+        if (source.length === limit)
+          cutoff = Math.max(cutoff, source[goalTimelineRawLimit - 1]!.position);
+      }
+      return {
+        earlierEventsOmitted: cutoff !== -Infinity,
+        events: [
+          ...own.slice(0, goalTimelineRawLimit).map(parseGoalEvent),
+          ...proposal.slice(0, goalTimelineRawLimit).map(parseGoalEvent),
+          ...plan.slice(0, goalTimelineRawLimit).map(parseGoalEvent),
+          ...tasks
+            .slice(0, goalTimelineRawLimit)
+            .map(({ replacementRef, authorizationId, reason, ...row }) => ({
+              ...parseGoalEvent(row),
+              ...(replacementRef && { replacementRef }),
+              ...(authorizationId &&
+                typeof reason === "string" && {
+                  authorization: { id: authorizationId, reason },
+                }),
+            })),
+        ]
+          .filter(({ position }) => position >= cutoff)
+          .sort((a, b) => b.position - a.position),
+      };
+    });
+  }
+
+  recentGoalEvents(limit: number): readonly RecentGoalEvent[] {
+    const count = integer(limit, 0, 20);
+    return this.#read(() => {
+      const goals = this.#db
+        .query<GoalEventRow & { goalRef: string }>(recentGoalEventsSql.goals)
+        .all(count, goalTimelineRawLimit);
+      const tasks = this.#db
+        .query<GoalEventRow & { goalRef: string; taskRef: string }>(
+          recentGoalEventsSql.tasks,
+        )
+        .all(count, goalTimelineRawLimit);
+      return [...goals, ...tasks]
+        .sort((a, b) => b.position - a.position)
+        .slice(0, count)
+        .map(parseGoalEvent);
+    });
   }
 
   operatorGoalTimeline(goalId: string) {

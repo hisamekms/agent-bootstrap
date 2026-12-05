@@ -33,6 +33,7 @@ import type {
   ViewHistory,
   ViewHistoryState,
 } from "../src/operator-ui/web/view-history.ts";
+import { viewFromPath } from "../src/operator-ui/web/view-path.ts";
 import {
   aiPending,
   countYourTurn,
@@ -5582,6 +5583,7 @@ function fixtureGoal(id: string, ref: string): GoalDetail {
     autoMergeConfirmations: { off: "", squash: "", merge: "", rebase: "" },
     tasks: [],
     timeline: [],
+    record: { entries: [] },
     head: null,
     headAvailable: true,
     exportPreview: null,
@@ -5669,6 +5671,7 @@ function goalChannel(goals: GoalDetail[]): WorkplaceChannel {
       const result = {
         "inbox.list": rows,
         "goal.list": goals,
+        "goal.recent": { entries: [] },
         "goal.get": goals.find(
           (goal) => goal.id === (params as { id?: string }).id,
         ),
@@ -6090,6 +6093,10 @@ test("Goal details show Task progress, decisions, and collapsible information", 
   click("goal-1", goals);
   await settle();
   const detail = goals.querySelector(".goal-detail")!;
+  assert.match(
+    detail.querySelector(".goal-record")!.visibleText,
+    /まだ出来事はありません。/,
+  );
   const switcher = detail.querySelector("select")!;
   assert.equal(switcher.value, firstGoal.id);
   assert.equal(detail.querySelector("label")?.getAttribute("for"), switcher.id);
@@ -9538,4 +9545,231 @@ test("a single-attempt Task record lists its events without attempt groups", asy
     task.timeline.attempts[0]!.events.length,
   );
   assert.ok(!record.visibleText.includes("回ごと"));
+});
+
+test("Goal detail shows when the record could not be read", async (t) => {
+  const { elements, click } = hostDocument(t);
+  const goal = fixtureGoal("goal-1", "G1");
+  goal.record = { entries: [], unavailable: true };
+  const host = createHostPanel(goalChannel([goal]));
+  host.connect();
+  await settle();
+  const goals = elements.get("goal-content")!;
+  click(goal.id, goals);
+  await settle();
+  const record = goals.querySelector(".goal-record")!;
+  assert.match(record.visibleText, /記録を読めませんでした/);
+  assert.doesNotMatch(record.visibleText, /まだ出来事はありません。/);
+  assert.equal(record.querySelector("ol"), undefined);
+});
+
+test("Goal detail renders record events, screened reasons, and a Task link", async (t) => {
+  const { elements, click } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "G31-1" });
+  const goal = methods["goal.get"]({ id: task.goalId });
+  const reason = "<img src=x onerror=alert(1)> 作業範囲を確認";
+  goal.record = {
+    earlierEventsOmitted: true,
+    entries: [
+      {
+        at: new Date().toISOString(),
+        tone: "failed",
+        text: `${task.ref} が停止した`,
+        taskRef: task.ref,
+        note: "作業範囲を超過",
+      },
+      {
+        at: new Date(2020, 10, 28, 14, 52).toISOString(),
+        tone: "concierge",
+        text: "Concierge が操作した",
+        reason,
+      },
+      {
+        at: new Date(2020, 10, 27, 10).toISOString(),
+        tone: "concierge",
+        text: "Concierge が判断した",
+        reasonWithheld: true,
+      },
+    ],
+  };
+  const taskReads: string[] = [];
+  const session = sessionHistory();
+  const host = createHostPanel(
+    {
+      socket: { readyState: 1 },
+      async request<M extends keyof Methods>(
+        method: M,
+        params: Methods[M]["params"],
+      ) {
+        if (method === "task.get")
+          taskReads.push((params as { id: string }).id);
+        return methods[method](params);
+      },
+    } as unknown as WorkplaceChannel,
+    undefined,
+    undefined,
+    session.history,
+  );
+  host.connect();
+  await settle();
+  const goals = elements.get("goal-content")!;
+  click(goal.id, goals);
+  await settle();
+
+  const detail = goals.querySelector(".goal-detail")!;
+  const record = detail.querySelector(".goal-record")!;
+  assert.match(detail.className, /\bwork-split\b/);
+  assert.equal(record.getAttribute("aria-label"), "記録");
+  assert.deepEqual(
+    detail.children.map(({ className }) => className),
+    ["work-main", "work-side goal-record"],
+  );
+  assert.match(record.visibleText, /記録新しい順/);
+  const [failed, concierge, withheld] =
+    record.querySelectorAll("li.record-event");
+  assert.match(failed!.querySelector("time")!.textContent, /^\d\d:\d\d$/);
+  assert.equal(concierge!.querySelector("time")!.textContent, "11/28 14:52");
+  assert.equal(failed!.querySelector(".record-dot")!.dataset.tone, "failed");
+  assert.match(failed!.querySelector("p.strong")!.textContent, /失敗: /);
+  assert.match(failed!.visibleText, /作業範囲を超過/);
+  const reasons = concierge!.querySelector("details.record-details")!;
+  assert.ok(!reasons.visibleText.includes(reason));
+  reasons.open = true;
+  assert.ok(reasons.visibleText.includes(reason));
+  assert.equal(record.querySelector("img"), undefined);
+  assert.match(
+    withheld!.visibleText,
+    /理由は秘密情報の可能性があるため伏せました/,
+  );
+  assert.match(record.visibleText, /これより前の出来事は省略しました/);
+  const link = failed!.querySelector("a.record-link")!;
+  assert.equal(link.textContent, task.ref);
+  assert.equal(link.getAttribute("href"), `/tasks/${task.ref}`);
+  const hrefView = viewFromPath(link.getAttribute("href")!);
+  assert.equal(
+    link.dispatchEvent(
+      Object.assign(new Event("click", { cancelable: true }), { button: 1 }),
+    ),
+    true,
+  );
+  assert.deepEqual(taskReads, []);
+  assert.equal(
+    link.dispatchEvent(new Event("click", { cancelable: true })),
+    false,
+  );
+  await settle();
+  assert.deepEqual(taskReads, [task.id]);
+  const clicked = session.screens().at(-1);
+  assert.deepEqual(clicked, { tab: "goals", goalId: goal.id, taskId: task.id });
+  assert.equal(
+    methods["task.get"]({ id: hrefView!.taskId! }).id,
+    clicked?.taskId,
+  );
+  assert.ok(goals.querySelector(".task-record"));
+});
+
+test("Goal list refreshes recent events and links Goal and Task references", async (t) => {
+  const { elements } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "G31-1" });
+  const goal = methods["goal.get"]({ id: task.goalId });
+  const at = new Date().toISOString();
+  let recent: Methods["goal.recent"]["result"] = { entries: [] };
+  const requests: (keyof Methods)[] = [];
+  const session = sessionHistory();
+  const host = createHostPanel(
+    {
+      socket: { readyState: 1 },
+      async request<M extends keyof Methods>(
+        method: M,
+        params: Methods[M]["params"],
+      ) {
+        requests.push(method);
+        if (method === "goal.recent") return recent as Methods[M]["result"];
+        return methods[method](params);
+      },
+    } as unknown as WorkplaceChannel,
+    undefined,
+    undefined,
+    session.history,
+  );
+  host.connect();
+  await settle();
+  const goals = elements.get("goal-content")!;
+  const aside = () => goals.querySelector(".goal-recent")!;
+  assert.match(aside().visibleText, /最近の出来事はありません。/);
+
+  recent = {
+    entries: [
+      {
+        goalRef: goal.ref,
+        taskRef: task.ref,
+        at,
+        tone: "failed",
+        text: `${task.ref}0 の検証後、${task.ref} の検証で失敗した`,
+      },
+      {
+        goalRef: goal.ref,
+        at,
+        tone: "neutral",
+        text: `${goal.ref}0 と ${task.ref} を確認し、${goal.ref} を登録した`,
+      },
+    ],
+  };
+  await host.refresh(false);
+  assert.equal(aside().getAttribute("aria-label"), "最近の出来事");
+  assert.equal(aside().parent!.className, "work-split");
+  const links = aside().querySelectorAll("a.record-link");
+  assert.deepEqual(
+    links.map((link) => [link.textContent, link.getAttribute("href")]),
+    [
+      [task.ref, `/tasks/${task.ref}`],
+      [goal.ref, `/goals/${goal.ref}`],
+    ],
+  );
+  assert.deepEqual(
+    links.map((link) =>
+      link.parent!.children.slice(-3).map(({ textContent }) => textContent),
+    ),
+    [
+      [`${task.ref}0 の検証後、`, task.ref, " の検証で失敗した"],
+      [`${goal.ref}0 と ${task.ref} を確認し、`, goal.ref, " を登録した"],
+    ],
+  );
+  assert.ok(aside().visibleText.includes(goal.title));
+  assert.deepEqual(
+    requests.filter(
+      (method) => method === "goal.list" || method === "goal.recent",
+    ),
+    ["goal.list", "goal.recent", "goal.list", "goal.recent"],
+  );
+  links[1]!.click();
+  await settle();
+  assert.ok(goals.querySelector(".goal-record"));
+  assert.equal(requests.filter((method) => method === "goal.recent").length, 2);
+
+  session.back(host);
+  await settle();
+  const taskLink = aside().querySelector("a.record-link")!;
+  const hrefView = viewFromPath(taskLink.getAttribute("href")!);
+  taskLink.click();
+  await settle();
+  const clicked = session.screens().at(-1);
+  assert.deepEqual(clicked, {
+    tab: "goals",
+    goalId: goal.id,
+    taskId: task.id,
+  });
+  assert.equal(
+    methods["task.get"]({ id: hrefView!.taskId! }).id,
+    methods["task.get"]({ id: clicked!.taskId! }).id,
+  );
+  assert.ok(goals.querySelector(".task-record"));
 });

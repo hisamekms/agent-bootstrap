@@ -883,6 +883,7 @@ test(
           "task.setIntegrationPolicy",
           "decision.history",
           "goal.list",
+          "goal.recent",
           "goal.get",
           "task.list",
           "task.get",

@@ -5,6 +5,7 @@ import {
   isProposalFileContent,
   validReviewFindings,
   validConciergeActions,
+  validGoalRecords,
   validOutputLanguageSettings,
   validProjectInstructions,
   validRetryOffers,
@@ -139,6 +140,7 @@ export class WorkplaceChannel {
               !isProposalFileContent(value)) ||
             !validRetryOffers(method, value) ||
             !validTaskChanges(method, value) ||
+            !validGoalRecords(method, value) ||
             !validReviewFindings(method, value) ||
             !validProjectInstructions(method, value) ||
             !validOutputLanguageSettings(method, value) ||

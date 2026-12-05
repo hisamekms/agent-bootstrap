@@ -91,7 +91,10 @@ import {
   operatorProposal,
   operatorStatus,
   operatorTaskList,
+  readGoalTimeline,
+  type GoalTimeline,
   readOperatorProblems,
+  readOperatorRecentGoalEvents,
   readOperatorTask,
   readReviewFindings,
   readWorkerNote,
@@ -186,6 +189,7 @@ export type GoalBaseBlockReason =
   | "unavailable";
 
 type OperatorGoalDetail = Omit<OperatorGoal, "nextAction"> & {
+  record: GoalTimeline;
   nextAction?:
     | Exclude<GoalNextAction, FailedGoalAction>
     | (Omit<FailedGoalAction, "task"> & {
@@ -279,12 +283,23 @@ function withholdReplyModelNotes(method: string, result: unknown) {
     }
     return changed;
   };
+  const withholdReason = (entry: {
+    reason?: string;
+    reasonWithheld?: true;
+  }) => {
+    if (entry.reason === undefined) return false;
+    delete entry.reason;
+    entry.reasonWithheld = true;
+    return true;
+  };
   switch (method) {
     case "goal.get": {
-      const { nextAction } = result as OperatorGoalDetail;
-      return (
-        nextAction?.kind === "failed" && withhold(nextAction.task ?? undefined)
-      );
+      const { nextAction, record } = result as OperatorGoalDetail;
+      let changed =
+        nextAction?.kind === "failed" && withhold(nextAction.task ?? undefined);
+      for (const entry of record?.entries ?? [])
+        if (withholdReason(entry)) changed = true;
+      return changed;
     }
     case "task.get": {
       const task = result as NonNullable<
@@ -298,11 +313,7 @@ function withholdReplyModelNotes(method: string, result: unknown) {
       }
       for (const { events } of task.timeline?.attempts ?? [])
         for (const entry of events) {
-          if (entry.reason !== undefined) {
-            delete entry.reason;
-            entry.reasonWithheld = true;
-            changed = true;
-          }
+          if (withholdReason(entry)) changed = true;
           if (entry.output?.tail !== undefined) {
             const { tail: _tail, ...output } = entry.output;
             entry.output = { ...output, withheld: true };
@@ -324,6 +335,17 @@ function withholdReplyModelNotes(method: string, result: unknown) {
       return false;
   }
 }
+
+function withholdGoalRecordNotes({ record }: OperatorGoalDetail) {
+  let changed = false;
+  for (const entry of record?.entries ?? []) {
+    if (entry.note === undefined) continue;
+    delete entry.note;
+    changed = true;
+  }
+  return changed;
+}
+
 export async function screenOperatorReadReply(
   method: string,
   result: unknown,
@@ -349,6 +371,25 @@ export async function screenOperatorReadReply(
     await check?.(serialized);
   } catch (error) {
     // A credential pattern can span model text and adjacent response fields.
+    if (method === "goal.get") {
+      if (withholdReplyModelNotes(method, result)) {
+        try {
+          await check?.(JSON.stringify(result));
+          return;
+        } catch {
+          // Goal record notes may still match in the serialized reply.
+        }
+      }
+      if (withholdGoalRecordNotes(result as OperatorGoalDetail)) {
+        try {
+          await check?.(JSON.stringify(result));
+          return;
+        } catch {
+          throw error;
+        }
+      }
+      throw error;
+    }
     if (method === "task.get") {
       const task = result as Awaited<ReturnType<typeof readOperatorTask>>;
       if (task?.supersedeDraft) {
@@ -490,7 +531,11 @@ export async function readOperatorGoal(
     (head) => ({ head, headAvailable: true }),
     () => ({ head: null, headAvailable: false }),
   );
-  const [reviewFindings, workerNote] = await Promise.all([findings, note]);
+  const [reviewFindings, workerNote, record] = await Promise.all([
+    findings,
+    note,
+    readGoalTimeline(store, summary.id, destination?.scan),
+  ]);
   const nextAction =
     !head.headAvailable && next && "discard" in next && next.discard
       ? { ...next, discard: false }
@@ -511,6 +556,7 @@ export async function readOperatorGoal(
     : undefined;
   const goal = {
     ...detail,
+    record,
     ...(nextAction && { nextAction }),
     ...(discardBinding && { discardBinding }),
   };
@@ -1743,6 +1789,9 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
             ),
           };
         }
+        case "goal.recent":
+          fields(params, []);
+          return { result: readOperatorRecentGoalEvents(store) };
         case "goal.get": {
           const { id } = fields(params, ["id"]);
           const result = await readOperatorGoal(

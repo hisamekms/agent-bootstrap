@@ -2920,10 +2920,13 @@ test(
           code: "invalid-params",
         });
         reject = true;
+        // A refused reply may be rescanned after withholding notes.
+        const before = screened.length;
         assert.deepEqual((await client.request(method, params)).error, {
           code: "read-failed",
         });
-        assert.ok(screened.pop());
+        assert.ok(screened.length > before);
+        screened.length = before;
         reject = false;
       }
       for (const [method, params] of [

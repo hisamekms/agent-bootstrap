@@ -56,6 +56,7 @@ import {
   formatDuration,
   formatTimestamp,
   formatTokens,
+  linkedRecordRefIndex,
   pendingDecisions,
   planningDraft,
   groupProblems,
@@ -69,10 +70,12 @@ import {
   type ExecutorFailure,
   type GoalDetail,
   type GoalSummary,
+  type GoalTimelineEntry,
   type HostCheckProposal,
   type Methods,
   type PanelInboxItem,
   type Problem,
+  type RecentGoalEvents,
   type ReviewFindings,
   type ReviewableProposal,
   type SlowExecution,
@@ -4122,7 +4125,7 @@ function goalDetail(
   otherActions: Node[],
   delegation: Node,
   activity: PanelInboxItem[],
-  selectTask: (id: string) => void,
+  open: (view: View) => void,
   dependencies: HTMLElement[],
   watch: Watch,
   supplementary: Node[],
@@ -4172,9 +4175,9 @@ function goalDetail(
     attention.length + Number(decisions.length > 0) + otherCount;
   const tasks = goalTaskStates(goal, running, human);
   const header = goalProgressHeader(goal, tasks);
-  const root = group(
+  const main = group(
     "div",
-    "goal-detail work-detail",
+    "work-main",
     bar,
     header,
     group(
@@ -4211,10 +4214,18 @@ function goalDetail(
       group(
         "div",
         "work-detail-folds",
-        taskFlow(goal, tasks, selectTask),
+        taskFlow(goal, tasks, (taskId) =>
+          open({ tab: "goals", goalId: goal.id, taskId }),
+        ),
         detailFold("情報", `goal-info:${goal.id}`, [sections]),
       ),
     ),
+  );
+  const root = group(
+    "div",
+    "goal-detail work-detail work-split",
+    main,
+    goalRecord(goal, open),
   );
   header.append(workMenu(root, "Goal", goal.id, goalOperations(root, goal)));
   return [root];
@@ -5040,33 +5051,193 @@ function recordOrigin(attempt: TaskTimelineAttempt) {
   return attempt.beyondLimit ? `${who} · 上限を超えて` : who;
 }
 
-function recordEntry(task: TaskDetail, entry: TaskTimelineEntry) {
+function recordEvent(
+  at: string,
+  tone: TaskTimelineEntry["tone"],
+  body: Node,
+  format = recordTime,
+) {
   const dot = textElement("span", "", "record-dot");
-  dot.dataset.tone = entry.tone;
+  dot.dataset.tone = tone;
   dot.setAttribute("aria-hidden", "true");
+  return group("li", "record-event", recordClock(at, format), dot, body);
+}
+
+function recordEventText(
+  entry: Pick<GoalTimelineEntry, "tone" | "text">,
+  link?: HTMLAnchorElement,
+) {
   const tone = recordTones[entry.tone];
-  const text = group(
+  return group(
     "p",
     `record-text${entry.tone === "failed" ? " strong" : ""}`,
     ...(tone ? [textElement("span", `${tone}: `, "sr-only")] : []),
-    document.createTextNode(entry.text),
+    ...(link
+      ? linkedRecordText(entry.text, link)
+      : [document.createTextNode(entry.text)]),
   );
+}
+
+function recordReason(reason: string) {
+  return group(
+    "p",
+    "record-reason model-content",
+    textElement("span", "Concierge の理由（AI の記述）: ", "sr-only"),
+    textElement("span", "理由：", "meta"),
+    textElement("bdi", reason),
+  );
+}
+
+function recordReasonWithheld() {
+  return textElement("p", "理由は秘密情報の可能性があるため伏せました", "meta");
+}
+
+function goalRecordClock(at: string, today: string) {
+  return new Date(at).toDateString() === today ? goalHistoryTime : recordDay;
+}
+
+function recordRefLink(
+  ref: string,
+  view: View,
+  refs: Parameters<typeof viewPath>[1],
+  open: (view: View) => void,
+) {
+  const link = textElement("a", ref, "record-link");
+  link.setAttribute("href", viewPath(view, refs));
+  link.addEventListener("click", (event) => {
+    if (
+      event.button > 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.altKey ||
+      event.shiftKey
+    )
+      return;
+    event.preventDefault();
+    open(view);
+  });
+  return link;
+}
+
+function linkedRecordText(text: string, link: HTMLAnchorElement) {
+  const ref = link.textContent ?? "";
+  const index = linkedRecordRefIndex(text, ref);
+  if (index === undefined) return [document.createTextNode(text)];
+  return [
+    document.createTextNode(text.slice(0, index)),
+    link,
+    document.createTextNode(text.slice(index + ref.length)),
+  ];
+}
+
+function goalRecord(goal: GoalDetail, open: (view: View) => void) {
+  const { entries, earlierEventsOmitted, unavailable } = goal.record;
+  const today = new Date().toDateString();
+  const taskIds = new Map(goal.tasks.map(({ ref, id }) => [ref, id]));
+  const aside = group(
+    "section",
+    "work-side goal-record",
+    group(
+      "div",
+      "record-heading",
+      textElement("h2", "記録", "work-heading"),
+      textElement("span", "新しい順", "meta"),
+    ),
+    !unavailable && entries.length
+      ? group(
+          "ol",
+          "record-events",
+          ...entries.map((entry) => {
+            const { at, tone, taskRef, note, reason, reasonWithheld } = entry;
+            const link = taskRef
+              ? recordRefLink(
+                  taskRef,
+                  {
+                    tab: "goals",
+                    goalId: goal.id,
+                    taskId: taskIds.get(taskRef) ?? taskRef,
+                  },
+                  { goalRef: goal.ref, taskRef },
+                  open,
+                )
+              : undefined;
+            const body = group(
+              "div",
+              "record-body",
+              recordEventText(entry, link),
+            );
+            if (note) body.append(textElement("p", note, "meta"));
+            if (reason !== undefined)
+              body.append(
+                group(
+                  "details",
+                  "record-details",
+                  textElement("summary", "Concierge の理由を見る"),
+                  recordReason(reason),
+                ),
+              );
+            else if (reasonWithheld) body.append(recordReasonWithheld());
+            return recordEvent(at, tone, body, goalRecordClock(at, today));
+          }),
+        )
+      : textElement(
+          "p",
+          unavailable ? "記録を読めませんでした" : "まだ出来事はありません。",
+          "meta",
+        ),
+  );
+  aside.setAttribute("aria-label", "記録");
+  if (earlierEventsOmitted)
+    aside.append(textElement("p", "これより前の出来事は省略しました", "meta"));
+  return aside;
+}
+
+function recentGoalRecord(
+  recent: RecentGoalEvents,
+  goals: GoalSummary[],
+  open: (view: View) => void,
+) {
+  const today = new Date().toDateString();
+  const byRef = new Map(goals.map((goal) => [goal.ref, goal]));
+  const aside = group(
+    "section",
+    "work-side goal-recent",
+    textElement("h2", "最近の出来事", "work-heading"),
+    recent.entries.length
+      ? group(
+          "ol",
+          "record-events",
+          ...recent.entries.map((entry) => {
+            const { at, tone, goalRef, taskRef } = entry;
+            const goal = byRef.get(goalRef);
+            const goalId = goal?.id ?? goalRef;
+            const link = recordRefLink(
+              taskRef ?? goalRef,
+              { tab: "goals", goalId, ...(taskRef && { taskId: taskRef }) },
+              { goalRef, taskRef },
+              open,
+            );
+            const body = group(
+              "div",
+              "record-body",
+              recordEventText(entry, link),
+              ...(goal ? [modelTitle("span", goal.title, "meta")] : []),
+            );
+            return recordEvent(at, tone, body, goalRecordClock(at, today));
+          }),
+        )
+      : textElement("p", "最近の出来事はありません。", "meta"),
+  );
+  aside.setAttribute("aria-label", "最近の出来事");
+  return aside;
+}
+
+function taskRecordEntry(task: TaskDetail, entry: TaskTimelineEntry) {
+  const text = recordEventText(entry);
   const body = group("div", "record-body", text);
   if (entry.note) body.append(textElement("p", entry.note, "meta"));
-  if (entry.reason !== undefined)
-    body.append(
-      group(
-        "p",
-        "record-reason model-content",
-        textElement("span", "Concierge の理由（AI の記述）: ", "sr-only"),
-        textElement("span", "理由：", "meta"),
-        textElement("bdi", entry.reason),
-      ),
-    );
-  else if (entry.reasonWithheld)
-    body.append(
-      textElement("p", "理由は秘密情報の可能性があるため伏せました", "meta"),
-    );
+  if (entry.reason !== undefined) body.append(recordReason(entry.reason));
+  else if (entry.reasonWithheld) body.append(recordReasonWithheld());
   if (entry.retryNote !== undefined) {
     const note = task.retryHistory.find(
       ({ attempt }) => attempt === entry.retryNote,
@@ -5120,20 +5291,14 @@ function recordEntry(task: TaskDetail, entry: TaskTimelineEntry) {
         );
     }
   }
-  return group(
-    "li",
-    "record-event",
-    recordClock(entry.at, recordTime),
-    dot,
-    body,
-  );
+  return recordEvent(entry.at, entry.tone, body);
 }
 
 function recordEvents(task: TaskDetail, attempt: TaskTimelineAttempt) {
   const list = group(
     "ol",
     "record-events",
-    ...attempt.events.map((entry) => recordEntry(task, entry)),
+    ...attempt.events.map((entry) => taskRecordEntry(task, entry)),
   );
   return list;
 }
@@ -10185,6 +10350,7 @@ export function createHostPanel(
   let disconnected = true;
   let items: PanelInboxItem[] = [];
   let goals: GoalSummary[] = [];
+  let goalRecent: RecentGoalEvents = { entries: [] };
   let problems: Problem[][] = [];
   let lastGoal: GoalDetail | undefined;
   let lastTask: Methods["task.get"]["result"] | undefined;
@@ -11883,10 +12049,12 @@ export function createHostPanel(
         const decisionTab = loadWork && current.tab === "decisions";
         const problemTab = loadWork && current.tab === "problems";
         const goalTab = loadWork && current.tab === "goals";
+        const goalList = goalTab && !current.goalId && !current.taskId;
         const [
           itemResult,
           problemResult,
           goalResult,
+          recentResult,
           goal,
           task,
           policy,
@@ -11902,12 +12070,10 @@ export function createHostPanel(
           refreshBadges || loadWork || loadActivityCards
             ? channel.request("problem.list", {})
             : undefined,
-          refreshBadges ||
-          loadActivityCards ||
-          current.hostCheck ||
-          (goalTab && !current.goalId && !current.taskId)
+          refreshBadges || loadActivityCards || current.hostCheck || goalList
             ? channel.request("goal.list", {})
             : undefined,
+          goalList ? channel.request("goal.recent", {}) : undefined,
           goalTab && current.goalId && !current.taskId
             ? channel.request("goal.get", { id: current.goalId })
             : undefined,
@@ -11950,6 +12116,8 @@ export function createHostPanel(
           )
             inbox?.invalidate();
         }
+        if (recentResult.status === "fulfilled" && recentResult.value?.entries)
+          goalRecent = recentResult.value;
         if (activityResult.status === "fulfilled") {
           activity = activityResult.value;
           showHandoff(activity?.handoffDue?.deadline, activity?.concierge);
@@ -12012,6 +12180,7 @@ export function createHostPanel(
           itemResult,
           problemResult,
           goalResult,
+          recentResult,
           goal,
           task,
           policy,
@@ -12191,6 +12360,7 @@ export function createHostPanel(
                 ]),
               },
               Math.round(goalProgressFraction(detail, detail.tasks) * 100),
+              new Date().toDateString(),
               decisionSnapshot(decisions),
               inbox?.revision,
               decisionSnapshot(recent),
@@ -12259,7 +12429,7 @@ export function createHostPanel(
                 otherActions,
                 goalDelegation(detail, channel, savedPolicy),
                 recent,
-                openTask,
+                (next) => navigate(next),
                 goalDependencies(
                   channel,
                   detail,
@@ -12490,22 +12660,26 @@ export function createHostPanel(
                   : [empty("問題はありません。")]),
             ],
           );
-        } else if (
-          goalTab &&
-          !current.goalId &&
-          !current.taskId &&
-          goalResult.status === "fulfilled"
-        ) {
+        } else if (goalList && goalResult.status === "fulfilled") {
           renderWork(
             [
               goals,
+              goalRecent,
+              new Date().toDateString(),
               decisionSnapshot(pending),
               inbox?.revision,
               [...draftedPlans],
               [...draftedEmptyPlans],
               [...publishMessages],
             ],
-            () => renderGoalList(human),
+            () => [
+              group(
+                "div",
+                "work-split",
+                group("div", "work-main", ...renderGoalList(human)),
+                recentGoalRecord(goalRecent, goals, (next) => navigate(next)),
+              ),
+            ],
           );
         } else if (
           goalTab &&
