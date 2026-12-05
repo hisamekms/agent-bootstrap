@@ -50,18 +50,19 @@ export const GUEST_LINE_PREFIX = "| ";
 
 /**
  * Extra credential shapes common in package manager output, used for this
- * log on top of the built-in check and private leak patterns. A match that
- * spans lines (a PEM private key) cannot be masked, so the stream is withheld.
+ * log on top of the built-in check and private leak patterns. A PEM private
+ * key header contains whitespace, so it triggers withholding even when the
+ * closing delimiter is missing.
  */
 export const GUEST_OUTPUT_EXTRA_PATTERNS = [
   "gh[pousr]_[a-z0-9]{36,}",
   "github_pat_[a-z0-9_]{40,}",
   "npm_[a-z0-9]{36}",
-  "_auth(?:token)?\\s*=\\s*[^\\s\"']+",
-  "[a-z][a-z0-9+.-]*://[^/\\s:@]+:[^/\\s@]+@",
+  "(?=[^\\s\"'［])(?<=_auth(?:token)?\\s*=\\s*)[^\\s\"']+",
+  "(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://[^/\\s:@]+:[^/\\s@]+@",
   "akia[0-9a-z]{16}",
   "xox[abprs]-[a-z0-9-]{10,}",
-  "-----BEGIN [a-z ]*PRIVATE KEY-----[\\s\\S]*?-----END [a-z ]*PRIVATE KEY-----",
+  "-----BEGIN [a-z ]*PRIVATE KEY-----",
 ] as const;
 export const GUEST_OUTPUT_SCREEN_TIMEOUT_MS = 30_000;
 /** Screening for one log stops after this; later streams are withheld. */
