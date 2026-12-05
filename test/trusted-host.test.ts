@@ -1787,10 +1787,14 @@ test("secret-file Concierge allows sandboxed shell, repository reads, and one Mo
       ...Object.values(SECRET_TOOL_DIRS),
       path,
     ].flatMap((dir) =>
-      ["Read", "Glob", "Grep", "Edit", "Write"].flatMap((tool) => [
-        `${tool}(/${dir})`,
-        `${tool}(/${dir}/**)`,
-      ]),
+      ["Read", "Glob", "Grep", "Edit", "Write"]
+        // Edit and Write denies also deny sandbox writes; Bash needs tmp.
+        .filter(
+          (tool) =>
+            dir !== SECRET_TOOL_DIRS.tmp ||
+            (tool !== "Edit" && tool !== "Write"),
+        )
+        .flatMap((tool) => [`${tool}(/${dir})`, `${tool}(/${dir}/**)`]),
     ),
     "Edit",
     "Write",
@@ -5024,7 +5028,7 @@ test("secret-file Concierge screens large clean PTY bursts in bounded blocks", a
     { secretFile: channel, secretTest: "passed" },
   );
   assert.equal(result.outcome, "ok");
-  assert.deepEqual(forwarded, chunks);
+  assert.deepEqual(Buffer.concat(forwarded), Buffer.concat(chunks));
   const overlap = outboundScreenOverlap([secret.value]);
   const step = OUTBOUND_SCREEN_MAX_INPUT_BYTES - overlap;
   const expected = chunks.flatMap(({ length }) =>
@@ -5035,6 +5039,62 @@ test("secret-file Concierge screens large clean PTY bursts in bounded blocks", a
   assert.equal(blocks.length, expected.length);
   for (const [i, length] of blocks.entries())
     assert.equal(length, expected[i]! + (i === 0 ? 0 : overlap));
+});
+
+test("secret-file Concierge flushes clean PTY output on idle and on exit", async (t) => {
+  const secret = secretRunFixture(t);
+  const overlap = outboundScreenOverlap([secret.value]);
+  const first = Buffer.alloc(overlap, 0x21);
+  const second = Buffer.from("prompt> ");
+  const last = Buffer.from("done\n");
+  const forwarded: Buffer[] = [];
+  const { host } = observedFixture(
+    t,
+    {
+      async attachTerminal(_, _command, sink) {
+        assert.ok(sink);
+        await secret.deliver();
+        sink.data(first);
+        assert.deepEqual(forwarded, []);
+        sink.data(second);
+        assert.deepEqual(
+          Buffer.concat(forwarded),
+          first.subarray(0, second.length),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        assert.deepEqual(
+          Buffer.concat(forwarded),
+          Buffer.concat([first, second]),
+        );
+        sink.data(last);
+        assert.deepEqual(
+          Buffer.concat(forwarded),
+          Buffer.concat([first, second]),
+        );
+        return {
+          finished: Promise.resolve({ exitCode: 0 }),
+          terminal: { write() {}, resize() {} },
+        };
+      },
+    },
+    undefined,
+    { claude: secretConciergePolicy(secret) },
+  );
+  const result = await host.runConcierge(
+    secretConciergePlan,
+    randomUUID(),
+    (terminal) =>
+      attachSecretConcierge(terminal, (chunk) =>
+        forwarded.push(Buffer.from(chunk)),
+      ),
+    undefined,
+    { secretFile: secret.channel, secretTest: "passed" },
+  );
+  assert.equal(result.outcome, "ok");
+  assert.deepEqual(
+    Buffer.concat(forwarded),
+    Buffer.concat([first, second, last]),
+  );
 });
 
 for (const encoding of [
@@ -5063,13 +5123,15 @@ for (const encoding of [
               : secret.value.toString(encoding);
     const split =
       encoding === "wrapped hex" ? 60 : Math.floor(value.length / 2);
+    const firstPart = Buffer.from(value.slice(0, split));
+    assert.ok(firstPart.byteLength <= outboundScreenOverlap([secret.value]));
     const output: string[] = [];
     const { host, db, calls } = observedFixture(
       t,
       {
         async attachTerminal(_, command, sink) {
           await secret.deliver();
-          sink?.data(Buffer.from(value.slice(0, split)));
+          sink?.data(firstPart);
           if (encoding === "hex" || encoding === "wrapped hex")
             assert.ok(!command.signal?.aborted);
           sink?.data(Buffer.from(value.slice(split)));
@@ -5097,7 +5159,7 @@ for (const encoding of [
     assert.equal(run.outcome, "failed");
     assert.equal(run.code, "credential-leak");
     assert.ok(calls.includes("destroy"));
-    assert.ok(!output.join("").includes(value.slice(split)));
+    assert.deepEqual(output, []);
     const events = db.read(id);
     assert.ok(!JSON.stringify(events).includes(value));
     assert.ok(

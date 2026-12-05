@@ -65,6 +65,8 @@ export function conciergeCommand(
     readonly recoveryActions?: boolean;
     readonly monitor?: boolean;
     readonly secretResearch?: boolean;
+    /** Render the secret-file launcher with the root self-test observer. */
+    readonly selfTest?: true;
   },
   auth: ClaudeCodeAuth,
   layers?: {
@@ -169,7 +171,7 @@ ${claudeCodeGuestSetup(secretEnv, "alpine")}    umask 077
   const launcher =
     auth.mode === "secret-file"
       ? `cd /repo
-    exec ${claudeConciergeSecretExec(auth.variable)} ${CLAUDE_CODE.guestPath} \\`
+    exec ${claudeConciergeSecretExec(auth.variable, options.selfTest === true)} ${CLAUDE_CODE.guestPath} \\`
       : `set --
     if test -n "\${LO_MOUNT_RESTRICTED:-}"; then set -- --tools ""; fi
     cd /repo

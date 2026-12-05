@@ -153,10 +153,20 @@ export function managedClaudeSettings(
             : []),
           ...mounts,
         ].flatMap((path) =>
-          fileTools.flatMap((tool) => [
-            `${tool}(/${path})`,
-            `${tool}(/${path}/**)`,
-          ]),
+          fileTools
+            // The pinned CLI also turns Edit and Write deny rules into
+            // sandbox write denies. The secret-file Concierge has no Edit or
+            // Write tool, and its Bash needs the temporary directory.
+            .filter(
+              (tool) =>
+                !(
+                  concierge &&
+                  secretFile &&
+                  path === SECRET_TOOL_DIRS.tmp &&
+                  (tool === "Edit" || tool === "Write")
+                ),
+            )
+            .flatMap((tool) => [`${tool}(/${path})`, `${tool}(/${path}/**)`]),
         ),
         ...(secretFile && !concierge
           ? gitPaths.flatMap((path) =>

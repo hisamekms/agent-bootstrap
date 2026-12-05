@@ -68,12 +68,16 @@ import {
   screenResearchText,
 } from "./credential-scan.ts";
 import {
-  conciergeSecretTestMissing,
-  conciergeSecretTestNext,
+  conciergeContainmentInputs,
+  recordConciergeSecretTestPass,
   recordSecretTestPass,
   secretCommitMessageRequired,
 } from "./secret-test-record.ts";
 import { resolveConfigTarget } from "./target.ts";
+import {
+  runConciergeSecretTest,
+  withThrowawayRoot,
+} from "./concierge-secret-test.ts";
 import type { TrustedHostRunOptions } from "../trusted-host.ts";
 
 const runFile = promisify(execFile);
@@ -763,6 +767,13 @@ export async function runSecretTest(
   host: Host,
   variable: string,
   targetPath?: string,
+  options: {
+    /** Replaces the Keychain read, for a dummy-value VM check. */
+    readonly readSecret?: (service: string) => Promise<Buffer>;
+    readonly note?: (message: string) => void;
+    /** Receives each launch's terminal output, for a dummy-value VM check. */
+    readonly onOutput?: (phase: string, bytes: Uint8Array) => void;
+  } = {},
 ) {
   const target = await resolveConfigTarget(targetPath, checkout, host.env);
   const layers = loadConfig(host.env, target?.configDirectory);
@@ -773,12 +784,6 @@ export async function runSecretTest(
     layers,
   );
   const grant = effective.config.secretEnv?.[variable];
-  if (grant?.actors.length === 1 && grant.actors[0] === "Concierge")
-    invalid(
-      `secretEnv.${variable}`,
-      conciergeSecretTestMissing,
-      conciergeSecretTestNext,
-    );
   const service = grant?.secret;
   const commitMessageRequired = secretCommitMessageRequired(
     effective.config,
@@ -816,6 +821,55 @@ export async function runSecretTest(
     layers.config.profileResources,
   );
   const baseImage = profiles.get("base").image;
+  if (grant?.actors.includes("Concierge")) {
+    const conciergeProfile = profiles.has("concierge")
+      ? profiles.get("concierge")
+      : undefined;
+    if (
+      !conciergeProfile ||
+      !conciergeContainmentInputs(effective.config, variable, conciergeProfile)
+    )
+      invalid(
+        `secretEnv.${variable}`,
+        "The Concierge grant needs exactly one dedicated read-write mount for Concierge without env, and the pinned Concierge image.",
+        "Review agent-bootstrap help secrets and the Concierge mount, then retry.",
+      );
+    const conciergeReport = await withVmJob(host.env, async () =>
+      withThrowawayRoot(await secretSocketRoot(), async (root) => {
+        const value = await (options.readSecret ?? readKeychainSecret)(
+          definition.keychainService,
+        );
+        try {
+          return await runConciergeSecretTest({
+            checkout,
+            root,
+            config: effective.config,
+            variable,
+            value,
+            model: resolveClaudeModel(effective),
+            profiles,
+            msb: { binary, home },
+            ...(options.note && { note: options.note }),
+            ...(options.onOutput && { onOutput: options.onOutput }),
+          });
+        } finally {
+          value.fill(0);
+        }
+      }),
+    );
+    // Only root and host evidence from the run above can create the pass.
+    if (conciergeReport.pass)
+      recordConciergeSecretTestPass(
+        effective.config,
+        userStateDirectory(host.env),
+        variable,
+        conciergeProfile,
+      );
+    if (grant.actors.every((actor) => actor === "Concierge"))
+      return { ...conciergeReport, actor: "Concierge" as const };
+    if (!conciergeReport.pass)
+      return { ...conciergeReport, actor: "Concierge" as const };
+  }
   return withVmJob(host.env, async () => {
     const root = await mkdtemp(join(await secretSocketRoot(), "ab-test-"));
     try {

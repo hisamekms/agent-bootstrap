@@ -101,9 +101,9 @@ const recordPath = (
 const next = "Run agent-bootstrap secrets test for the granted variable.";
 
 export const conciergeSecretTestMissing =
-  "The Concierge secret-file self-test is not available yet.";
+  "The Concierge secret-file grant has no current self-test pass for the pinned CLI and containment.";
 export const conciergeSecretTestNext =
-  "Wait for the Concierge self-test command, or remove the Concierge grant and restore the previous authentication configuration.";
+  "Run agent-bootstrap secrets test <VAR> --target <path> for the Concierge grant, or remove the Concierge grant and restore the previous authentication configuration.";
 
 export function conciergeContainmentInputs(
   config: SecretCommitConfig,
@@ -150,14 +150,22 @@ export function conciergeContainmentInputs(
     researchToolTimeoutMs: RESEARCH_TOOL_TIMEOUT_MS,
     relay: { orchestrator: orchestratorMcp, bash: false },
     launcher: claudeConciergeSecretLauncherTemplate(),
-    commands: [false, true].map(
-      (resume) =>
+    commands: (
+      [
+        [false, false],
+        [true, false],
+        [false, true],
+        [true, true],
+      ] as const
+    ).map(
+      ([resume, selfTest]) =>
         conciergeCommand(
           {
             model: "fixture-model",
             mode: "default",
             continue: resume,
             secretResearch: research,
+            ...(selfTest && { selfTest: true as const }),
           },
           { mode: "secret-file", variable: "FIXTURE_TOKEN" },
           undefined,

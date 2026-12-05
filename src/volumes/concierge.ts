@@ -582,3 +582,33 @@ export async function leaseConciergeVolume(
     },
   };
 }
+
+/** Pre- and post-scans for a throwaway Concierge configuration directory.
+ * The Concierge self-test uses them in place of a dedicated volume, so that
+ * the probe never needs a Keychain-backed image. */
+export function throwawayConciergeScans(
+  root: string,
+  dir: string,
+  scanner?: CredentialScanner,
+) {
+  const baseline = {
+    entries: new Map<string, string>(),
+    linkTargets: new Map<string, string>(),
+  };
+  const scan = (post: boolean, values: readonly Uint8Array[]) =>
+    scanVolume(
+      root,
+      dir,
+      values,
+      scanLimits,
+      { entriesScanned: 0, bytesScanned: 0 },
+      performance.now() + scanDurationMs,
+      baseline,
+      post,
+      scanner,
+    ).catch((): ConciergeScanFailure => "unreadable-entry");
+  return {
+    pre: () => scan(false, []),
+    post: (values: readonly Uint8Array[]) => scan(true, values),
+  };
+}

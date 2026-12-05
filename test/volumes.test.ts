@@ -342,7 +342,7 @@ test("doctor reports a missing Concierge self-test from private config", async (
   assert.equal(check?.status, "missing");
   assert.match(
     check?.detail ?? "",
-    /Concierge secret-file self-test is not available yet/,
+    /Concierge secret-file grant has no current self-test pass/,
   );
 });
 

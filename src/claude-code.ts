@@ -1,5 +1,10 @@
 import { conciergeWatchInstall } from "./concierge-events-guest.ts";
 import {
+  conciergeObserverReport,
+  conciergeObserverStart,
+  conciergeProbeScript,
+} from "./concierge-self-test-guest.ts";
+import {
   CLAUDE_ENVIRONMENT_SETUP,
   isSafeCredentialVariable,
   MODEL_COMMAND_TIMEOUT_MS,
@@ -472,8 +477,14 @@ export function claudeConciergeSecretSetup(configPath: string): string {
 `;
 }
 
-/** Run the interactive CLI with the original terminal stdin restored after delivery. */
-export function claudeConciergeSecretExec(variable: string): string {
+/** Run the interactive CLI on the terminal. The root shell moves the value
+ * into a private pipe and drops its variable before the privilege drop, then
+ * waits in the foreground so terminal signals behave as before. With
+ * `selfTest`, a root observer samples the guest and reports after the CLI exits. */
+export function claudeConciergeSecretExec(
+  variable: string,
+  selfTest = false,
+): string {
   if (!isSafeCredentialVariable(variable))
     throw new Error("Invalid credential variable");
   return String.raw`env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$claude_home" \
@@ -483,13 +494,23 @@ export function claudeConciergeSecretExec(variable: string): string {
     DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 ${CLAUDE_CODE_INSTRUCTION_ENV.join(" ")} \
     CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 NODE_EXTRA_CA_CERTS="${"$"}{NODE_EXTRA_CA_CERTS:-}" TERM=xterm-256color \
     /bin/sh -ec '
+      ${selfTest ? conciergeObserverStart(variable) : ""}
       ${secretReceive(variable)}
-      exec 3<&0
-      printf "%s\000" "$secret" |
-        /bin/busybox su -p -s /bin/sh -c "IFS= read -r -d \"\" secret && test -n \"\$secret\" || exit 1
+      exec 4<<LO_SECRET
+$secret
+LO_SECRET
+      unset secret
+      status=0
+      /bin/busybox su -p -s /bin/sh -c "IFS= read -r -d \"\" secret <&4 || :
+          exec 4<&-
+          secret=${"\\${secret%?}"}
+          test -n \"\$secret\" || exit 1
           export ${variable}=\"\$secret\"
           unset secret
-          exec \"\$@\" <&3 3<&-" -- agent concierge-secret "$@"
+          exec \"\$@\"" -- agent concierge-secret "$@" || status=$?
+      exec 4<&-
+      ${selfTest ? conciergeObserverReport() : ""}
+      exit "$status"
     ' concierge-secret`;
 }
 
@@ -497,6 +518,8 @@ export function claudeConciergeSecretLauncherTemplate(): string[] {
   return [
     claudeConciergeSecretSetup("/mnt/fixture"),
     claudeConciergeSecretExec("FIXTURE_TOKEN"),
+    claudeConciergeSecretExec("FIXTURE_TOKEN", true),
+    conciergeProbeScript(),
     CLAUDE_CONCIERGE_SECRET_TOOLS,
   ];
 }

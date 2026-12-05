@@ -25,7 +25,10 @@ done
 `;
 
 export function conciergeWatchInstall(): string {
+  // The launcher runs under umask 077, so set the directory modes explicitly.
   return `mkdir -p /usr/local/libexec
+chown root:root /usr/local/libexec
+chmod 0755 /usr/local/libexec
 cat > ${CONCIERGE_WATCH_COMMAND} <<'LO_WATCH'
 ${conciergeWatchScript}LO_WATCH
 chown root:root ${CONCIERGE_WATCH_COMMAND}
