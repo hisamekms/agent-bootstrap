@@ -1,4 +1,5 @@
 import type { Config, SecretActor } from "../config/layers.ts";
+import type { ClaudeCodeAuth } from "../claude-code.ts";
 import { ConfigError } from "../config/messages.ts";
 import {
   openSecretFileDelivery,
@@ -9,12 +10,16 @@ import type { SecretFileDelivery } from "../secret-file.ts";
 import {
   conciergeSecretTestMissing,
   conciergeSecretTestNext,
+  hasConciergeSecretTestPass,
   hasSecretTestPass,
   secretCommitMessageRequired,
   secretTestCommand,
 } from "./secret-test-record.ts";
 
-type SecretConfig = Pick<Config, "secretEnv" | "secrets" | "commits">;
+type SecretConfig = Pick<
+  Config,
+  "secretEnv" | "secrets" | "commits" | "mounts"
+>;
 
 export function secretVariable(config: SecretConfig, actor: SecretActor) {
   return Object.entries(config.secretEnv ?? {}).find(([, grant]) =>
@@ -22,9 +27,23 @@ export function secretVariable(config: SecretConfig, actor: SecretActor) {
   )?.[0];
 }
 
-export function requireConciergeLaunchEnabled(config: SecretConfig) {
+export function requireConciergeSecretLaunch(
+  config: SecretConfig,
+  auth: ClaudeCodeAuth["mode"],
+  state: string,
+  image?: string,
+) {
   const variable = secretVariable(config, "Concierge");
-  if (variable) throw new ConciergeSecretTestUnavailable(variable);
+  if (!variable) return;
+  if (auth !== "external")
+    throw new ConfigError(
+      `secretEnv.${variable}`,
+      "Secret grants require claude.auth to be external.",
+      "Select external mode or remove the grant and retry.",
+    );
+  if (!hasConciergeSecretTestPass(config, state, variable, image))
+    throw new ConciergeSecretTestUnavailable(variable);
+  return variable;
 }
 
 export class ConciergeSecretTestUnavailable extends ConfigError {
@@ -58,6 +77,9 @@ export function secretTestWarnings(
   return Object.keys(config.secretEnv ?? {})
     .filter(
       (variable) =>
+        config.secretEnv?.[variable]?.actors.some(
+          (actor) => actor !== "Concierge",
+        ) &&
         !hasSecretTestPass(
           state,
           variable,
@@ -106,6 +128,7 @@ export async function withActorSecret<T>(
   }) => Promise<T>,
   read = readKeychainSecret,
   retain?: (service: string, value: Uint8Array) => () => void,
+  concierge?: { image: string; openDelivery?: typeof openSecretFileDelivery },
 ): Promise<T> {
   const key = `secretEnv.${variable}`;
   const grant = config.secretEnv?.[variable];
@@ -116,7 +139,12 @@ export async function withActorSecret<T>(
       "The secret source is unavailable.",
       "Define the secret in the user configuration.",
     );
-  requireActorSecretTest(config, state, variable, baseImage, target);
+  if (concierge) {
+    if (!hasConciergeSecretTestPass(config, state, variable, concierge.image))
+      throw new ConciergeSecretTestUnavailable(variable);
+  } else {
+    requireActorSecretTest(config, state, variable, baseImage, target);
+  }
   const root = await secretSocketRoot();
   const value = await read(definition.keychainService).catch(() => {
     throw new ConfigError(
@@ -130,7 +158,8 @@ export async function withActorSecret<T>(
     let delivery: SecretFileDelivery;
     try {
       release = retain?.(definition.keychainService, value);
-      delivery = await openSecretFileDelivery(root, variable, value);
+      const openDelivery = concierge?.openDelivery ?? openSecretFileDelivery;
+      delivery = await openDelivery(root, variable, value);
     } finally {
       value.fill(0);
     }

@@ -22,6 +22,7 @@ import { join } from "node:path";
 import type { ClaudeHostPolicy } from "../trusted-host.ts";
 import type { ClaudeActor, EffectiveClaudeConfig } from "./claude-config.ts";
 import { VolumeError, Volume, privateDirectory } from "../volumes/volume.ts";
+import { leaseConciergeVolume } from "../volumes/concierge.ts";
 
 import { SECRET_TOOL_DIRS } from "../secret-file.ts";
 import { RESEARCH_MCP_TOOL } from "../research-tool.ts";
@@ -68,7 +69,15 @@ export function managedClaudeSettings(
   const scope = actor === "Executor" ? "/workspace" : "/review";
   const fileTools = ["Read", "Glob", "Grep", "Edit", "Write"];
   const allow = concierge
-    ? ["mcp__orchestrator"]
+    ? [
+        "mcp__orchestrator",
+        ...(secretFile
+          ? [
+              "Bash",
+              ...["Read", "Grep", "Glob"].map((tool) => `${tool}(//repo/**)`),
+            ]
+          : []),
+      ]
     : researcher
       ? ["WebSearch", "WebFetch"]
       : [
@@ -113,9 +122,12 @@ export function managedClaudeSettings(
                 "/etc/claude-code",
                 SECRET_TOOL_DIRS.home,
                 SECRET_TOOL_DIRS.config,
+                ...(concierge ? mounts : []),
               ],
               allowWrite: [SECRET_TOOL_DIRS.tmp],
-              denyWrite: gitPaths,
+              denyWrite: concierge
+                ? ["/repo", ...mounts, "/etc/claude-code"]
+                : gitPaths,
             },
           },
         }
@@ -136,7 +148,7 @@ export function managedClaudeSettings(
             `${tool}(/${path}/**)`,
           ]),
         ),
-        ...(secretFile
+        ...(secretFile && !concierge
           ? gitPaths.flatMap((path) =>
               ["Write", "Edit"].flatMap((tool) => [
                 `${tool}(/${path})`,
@@ -144,16 +156,16 @@ export function managedClaudeSettings(
               ]),
             )
           : []),
-        // The Concierge runs as root in its VM. Writing tools could plant a
-        // program that a root process (for example git) later runs.
         ...(concierge ? ["Edit", "Write", "NotebookEdit"] : []),
         ...(researcher
           ? [...fileTools, "NotebookEdit", "Bash", "Agent", "Skill"]
-          : concierge || mounts.length
-            ? ["Bash", "WebFetch", "WebSearch", "Agent", "Skill"]
-            : secretFile
-              ? ["WebFetch", "WebSearch", "Agent", "Skill"]
-              : []),
+          : concierge && secretFile
+            ? ["WebFetch", "WebSearch", "Agent", "Skill"]
+            : concierge || mounts.length
+              ? ["Bash", "WebFetch", "WebSearch", "Agent", "Skill"]
+              : secretFile
+                ? ["WebFetch", "WebSearch", "Agent", "Skill"]
+                : []),
       ],
     },
   };
@@ -167,11 +179,107 @@ export function createClaudePolicy(
   env = process.env,
 ): ClaudeHostPolicy {
   const config = structuredClone(effective.config);
+  const scan = createCredentialScanner(effective, state, note);
+  function checkedVolume(
+    mount: Parameters<NonNullable<ClaudeHostPolicy["beginMount"]>>[0],
+    holder: Parameters<NonNullable<ClaudeHostPolicy["beginMount"]>>[1],
+    secretVariable?: string,
+  ) {
+    const definition = config.volumes?.[mount.volume];
+    if (!definition)
+      throw new VolumeError(
+        "config-invalid",
+        `Mount "${mount.name}"`,
+        "The mount's volume is undefined.",
+        "Define the volume or update the mount declaration, then restart the launcher.",
+      );
+    const changed = (): never =>
+      invalid(
+        `mounts.${mount.name}`,
+        "The registered project or mount grant changed before launch.",
+        "Restart the launcher to load the current configuration.",
+      );
+    let ensureOwnership: (() => void) | undefined;
+    if (project) {
+      const directory = projectConfigDirectory(project.name, env);
+      const root = projectsRoot(env);
+      const version = (path: string) => {
+        const info = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+        return info
+          ? `${info.dev}:${info.ino}:${info.ctimeNs}:${info.mtimeNs}:${info.size}`
+          : undefined;
+      };
+      const registryVersion = version(root);
+      let names: string[];
+      try {
+        privatePath(root, configRoot(env));
+        names = readdirSync(root).filter((name) => projectName.test(name));
+      } catch (error) {
+        if (!missing(error)) throw error;
+        names = [];
+      }
+      const paths = [
+        layerFile("user", env).path,
+        ...names.flatMap((name) => {
+          const projectDirectory = projectConfigDirectory(name, env);
+          return [
+            join(projectDirectory, "project.json"),
+            layerFile("local", env, projectDirectory).path,
+          ];
+        }),
+      ];
+      // Include other projects' claim files in the snapshot. While a
+      // lease waits, another project can claim the same directory.
+      const versions = paths.map(version);
+      const current = loadConfig(env, directory).config;
+      const declaration = current.mounts?.[mount.name];
+      const currentVolume = current.volumes?.[mount.volume];
+      if (
+        !declaration ||
+        !currentVolume ||
+        declaration.volume !== mount.volume ||
+        declaration.dir !== mount.dir ||
+        declaration.path !== mount.path ||
+        declaration.env !== mount.env ||
+        (holder !== "operator shell" &&
+          (declaration.mode !== mount.mode ||
+            !declaration.actors.includes(holder))) ||
+        currentVolume.image !== definition.image ||
+        currentVolume.keychainService !== definition.keychainService ||
+        (secretVariable !== undefined &&
+          (Object.keys(current.mounts ?? {}).length !== 1 ||
+            declaration.actors.length !== 1 ||
+            current.secretEnv?.[secretVariable]?.actors.includes(
+              "Concierge",
+            ) !== true ||
+            JSON.stringify(current.secretEnv[secretVariable]) !==
+              JSON.stringify(config.secretEnv?.[secretVariable])))
+      )
+        changed();
+      ensureOwnership = () => {
+        const registered = requireProject(project.name, env);
+        if (
+          registered.id !== project.id ||
+          registered.identity !== project.identity ||
+          version(root) !== registryVersion ||
+          paths.some((path, index) => version(path) !== versions[index])
+        )
+          changed();
+      };
+      ensureOwnership();
+    }
+    const volume = new Volume(definition, state, undefined, {
+      volume: mount.volume,
+      mount: mount.name,
+    });
+    return { volume, ensureOwnership };
+  }
   return {
     auth: effective.auth,
     mounts: config.mounts,
+    secretEnv: config.secretEnv,
     egress: config.egress,
-    scan: createCredentialScanner(effective, state, note),
+    scan,
     errors: effective.errors,
     managedSettings(
       actor,
@@ -212,86 +320,29 @@ export function createClaudePolicy(
       }
       return path;
     },
-    async beginMount(mount, holder, ensureAudit, deadline) {
-      const definition = config.volumes?.[mount.volume];
-      if (!definition)
-        throw new VolumeError(
-          "config-invalid",
-          `Mount "${mount.name}"`,
-          "The mount's volume is undefined.",
-          "Define the volume or update the mount declaration, then restart the launcher.",
-        );
-      const changed = (): never =>
-        invalid(
-          `mounts.${mount.name}`,
-          "The registered project or mount grant changed before launch.",
-          "Restart the launcher to load the current configuration.",
-        );
-      let ensureOwnership: (() => void) | undefined;
-      if (project) {
-        const directory = projectConfigDirectory(project.name, env);
-        const root = projectsRoot(env);
-        const version = (path: string) => {
-          const info = lstatSync(path, { bigint: true, throwIfNoEntry: false });
-          return info
-            ? `${info.dev}:${info.ino}:${info.ctimeNs}:${info.mtimeNs}:${info.size}`
-            : undefined;
-        };
-        const registryVersion = version(root);
-        let names: string[];
-        try {
-          privatePath(root, configRoot(env));
-          names = readdirSync(root).filter((name) => projectName.test(name));
-        } catch (error) {
-          if (!missing(error)) throw error;
-          names = [];
-        }
-        const paths = [
-          layerFile("user", env).path,
-          ...names.flatMap((name) => {
-            const projectDirectory = projectConfigDirectory(name, env);
-            return [
-              join(projectDirectory, "project.json"),
-              layerFile("local", env, projectDirectory).path,
-            ];
-          }),
-        ];
-        // Include other projects' claim files in the snapshot. While a
-        // lease waits, another project can claim the same directory.
-        const versions = paths.map(version);
-        const current = loadConfig(env, directory).config;
-        const declaration = current.mounts?.[mount.name];
-        const currentVolume = current.volumes?.[mount.volume];
-        if (
-          !declaration ||
-          !currentVolume ||
-          declaration.volume !== mount.volume ||
-          declaration.dir !== mount.dir ||
-          declaration.path !== mount.path ||
-          declaration.env !== mount.env ||
-          (holder !== "operator shell" &&
-            (declaration.mode !== mount.mode ||
-              !declaration.actors.includes(holder))) ||
-          currentVolume.image !== definition.image ||
-          currentVolume.keychainService !== definition.keychainService
-        )
-          changed();
-        ensureOwnership = () => {
-          const registered = requireProject(project.name, env);
-          if (
-            registered.id !== project.id ||
-            registered.identity !== project.identity ||
-            version(root) !== registryVersion ||
-            paths.some((path, index) => version(path) !== versions[index])
-          )
-            changed();
-        };
-        ensureOwnership();
-      }
-      const volume = new Volume(definition, state, undefined, {
-        volume: mount.volume,
-        mount: mount.name,
+    async beginConciergeMount(mount, variable, ensureAudit, deadline) {
+      const { volume, ensureOwnership } = checkedVolume(
+        mount,
+        "Concierge",
+        variable,
+      );
+      const lease = await leaseConciergeVolume(volume, mount.dir, {
+        ensureAudit,
+        deadline,
+        scanner: scan,
+        ...(ensureOwnership && { ensureOwnership }),
       });
+      return {
+        ...lease,
+        directory: () => {
+          ensureAudit();
+          ensureOwnership?.();
+          return lease.directory;
+        },
+      };
+    },
+    async beginMount(mount, holder, ensureAudit, deadline) {
+      const { volume, ensureOwnership } = checkedVolume(mount, holder);
       const lease = await volume.acquire(
         mount.dir,
         mount.mode ?? "ro",

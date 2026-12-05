@@ -470,6 +470,31 @@ Keychain の長期有効な認証情報を参照する付与の `actors` に `Co
 Concierge の合格を確認して起動する。
 履歴を残した場合は同じ対象で `--continue` を使える。
 
+#### 実装メモ（PR 2）
+
+対話ランチャー、専用ボリュームのリース、監査付きの一回限りの配送、
+管理設定、読み取り専用スナップショット、MCP と端末出力の検査を実装した。
+起動には Concierge 専用の合格記録が必要。A〜F を実行して記録を作る
+自己テストは PR 3 で追加する。
+
+Bash から orchestrator への入口は後続 PR に分け、ここでは閉じたままにする。
+Bash にはネットワークも vsock リレーもなく、モデル用の MCP 入口は
+Claude プロセス内にだけ置く。
+
+固定 CLI はサンドボックス化したコマンドに別 UID を指定できないため、
+Bash は Claude と同じ UID で CLI の bubblewrap サンドボックス内を動く。
+履歴・設定ディレクトリ、HOME、`/run/secrets`、`/etc/claude-code` は
+Bash の読み取りをサンドボックスで拒否し、ファイルツールからのアクセスを
+管理設定で拒否する。Bash の別 UID 化は未決であり、PR 3 の起動解禁前に決める。
+
+端末出力は読み取りの境界をまたいで検査するが、一致を完成させた読み取りだけを
+止めるため、それより前に送った 16 バイト未満の断片は表示されうる。
+root の起動シェルは Claude の終了まで値を変数に保持する（root 専用で、
+別の PID 名前空間にいる Bash からは読めない）。どちらも PR 3 の検証で扱う。
+
+Monitor は同じサンドボックスで、読み取り専用の `/lo-events` と root 所有の
+監視コマンドを使える構成とする。Workplace の表示は後続 PR に残す。
+
 ## Consequences
 
 - Executors keep Bash with a credential in the VM. The credential sits

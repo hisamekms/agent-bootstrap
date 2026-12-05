@@ -104,7 +104,7 @@ import { unsafeInputSymlinkNext } from "../../src/workspace-tree.ts";
 import {
   ConciergeSecretTestUnavailable,
   requireActorSecretTest,
-  requireConciergeLaunchEnabled,
+  requireConciergeSecretLaunch,
   secretTestWarnings,
   secretVariable,
   withActorSecret,
@@ -284,7 +284,7 @@ async function main(args: readonly string[]) {
   }
   if (!flags.run) {
     console.log(
-      `Dry run. The launcher would open the audited Concierge VM in ${flags.mode} mode${flags.continue ? " and resume the last conversation" : ""}, expose the Host API over vsock, and queue Planner runs.`,
+      `Dry run. The launcher would open the audited Concierge VM${flags.mode ? ` in ${flags.mode} mode` : ""}${flags.continue ? " and resume the last conversation" : ""}, expose the Host API over vsock, and queue Planner runs.`,
     );
     if (flags.target !== undefined) {
       const target = await resolveTarget(flags.target).catch(
@@ -329,7 +329,54 @@ async function launchConcierge(
   const { bootstrapRoot, directory, repoRoot, configDirectory } = target;
   setStage("load configuration");
   const layers = loadConfig(process.env, configDirectory);
-  if (!flags.volumeShell) requireConciergeLaunchEnabled(layers.config);
+  const effective = loadClaudeConfig(
+    process.env,
+    configDirectory,
+    flags.claudeAuth,
+    layers,
+  );
+  const volumeShell = flags.volumeShell;
+  const auth: ClaudeCodeAuth =
+    effective.auth === "external"
+      ? { mode: "external" }
+      : { mode: "api-key", credential: "host-secret" };
+  setStage("load runtime profiles");
+  const profileLock = parseProfileLock(
+    await readFile(join(bootstrapRoot, PROFILE_LOCK_PATH), "utf8"),
+  );
+  const profiles = profileCatalog(
+    ALPINE_3_23.reference,
+    profileLock,
+    layers.config.profileResources,
+  );
+  const conciergeImage = profileLock.profiles.concierge?.image;
+  const conciergeVariable = volumeShell
+    ? undefined
+    : requireConciergeSecretLaunch(
+        effective.config,
+        auth.mode,
+        userStateDirectory(target.env),
+        conciergeImage,
+      );
+  if (!conciergeImage)
+    throw new Error("The profile lock must include the Concierge image");
+  setStage("configure Concierge");
+  const model = resolveClaudeModel(effective);
+  const mode = flags.mode ?? (conciergeVariable ? "default" : "auto");
+  const options = { model, mode, continue: flags.continue } as const;
+  for (const warning of effective.warnings) console.error(warning);
+  if (!volumeShell)
+    conciergeCommand(
+      options,
+      conciergeVariable
+        ? { mode: "secret-file", variable: conciergeVariable }
+        : auth,
+      undefined,
+      undefined,
+      conciergeVariable
+        ? Object.values(effective.config.mounts ?? {})[0]?.path
+        : undefined,
+    );
   setStage("resolve runtime home");
   const home = await requireMsbHome(process.env, layers.user);
   workplace?.signal.throwIfAborted();
@@ -337,22 +384,6 @@ async function launchConcierge(
   if (warning) console.error(warning);
   setStage("prepare target state");
   await prepareTargetDirectory(bootstrapRoot, directory);
-  setStage("configure Concierge");
-  const effective = loadClaudeConfig(
-    process.env,
-    configDirectory,
-    flags.claudeAuth,
-    layers,
-  );
-  const model = resolveClaudeModel(effective);
-  const options = { model, mode: flags.mode, continue: flags.continue };
-  for (const warning of effective.warnings) console.error(warning);
-  const volumeShell = flags.volumeShell;
-  const auth: ClaudeCodeAuth =
-    effective.auth === "external"
-      ? { mode: "external" }
-      : { mode: "api-key", credential: "host-secret" };
-  if (!volumeShell) conciergeCommand(options, auth);
   const local = join(bootstrapRoot, ".local");
   const install = {
     binary:
@@ -392,18 +423,6 @@ async function launchConcierge(
   setStage("locate runtime");
   const binary = await microsandboxBinary();
   workplace?.signal.throwIfAborted();
-  setStage("load runtime profiles");
-  const profileLock = parseProfileLock(
-    await readFile(join(bootstrapRoot, PROFILE_LOCK_PATH), "utf8"),
-  );
-  const profiles = profileCatalog(
-    ALPINE_3_23.reference,
-    profileLock,
-    layers.config.profileResources,
-  );
-  if (!profiles.has("concierge"))
-    throw new Error("The profile lock must include the Concierge image");
-
   const verificationConfig = volumeShell
     ? undefined
     : layers.config.verification;
@@ -509,10 +528,18 @@ async function launchConcierge(
     }
   }
   let operator: Awaited<ReturnType<typeof listenOperatorApi>> | undefined;
+  const directStop =
+    !workplace && conciergeVariable ? new AbortController() : undefined;
   let interrupted = false;
   const stopOperator = async (signal: NodeJS.Signals) => {
     if (interrupted) return;
     interrupted = true;
+    if (directStop) {
+      process.exitCode =
+        signal === "SIGINT" ? 130 : signal === "SIGHUP" ? 129 : 143;
+      directStop.abort();
+      return;
+    }
     await operator?.close().catch(() => {
       console.error("operator-api-close-failed");
     });
@@ -525,6 +552,7 @@ async function launchConcierge(
   };
   const interrupt = () => void stopOperator("SIGINT");
   const terminate = () => void stopOperator("SIGTERM");
+  const hangup = () => void stopOperator("SIGHUP");
   setStage("open state");
   try {
     workplace?.signal.throwIfAborted();
@@ -721,8 +749,9 @@ async function launchConcierge(
       secretTests: () =>
         secretTestFacts(
           effective.config,
-          userStateDirectory(process.env),
+          userStateDirectory(target.env),
           baseImage,
+          conciergeImage,
         ),
       ...(scan ? { scan } : {}),
     };
@@ -773,6 +802,19 @@ async function launchConcierge(
             void researchForSession.refreshStandby();
           },
           retainSecret,
+          recordSecretLeak(invocationId, variable) {
+            return audit.append({
+              invocationId,
+              kind: "operation.requested",
+              operation: "sandbox.exec",
+              role: "Concierge",
+              detail: {
+                event: "secret-leak-suspected",
+                variable,
+                sink: "host-api",
+              },
+            });
+          },
           snapshot: snapshotConciergeRepo,
           liveBaseProvider: publishProvider,
           ...(scan ? { scan } : {}),
@@ -808,6 +850,7 @@ async function launchConcierge(
             },
           }),
           baseImage,
+          conciergeImage,
           ...(effective.config.environment?.enabled
             ? {
                 taskEnvironment: {
@@ -884,7 +927,7 @@ async function launchConcierge(
         {
           ...apiOptions,
           bootstrapRoot,
-          mode: flags.mode,
+          mode,
           initialResume: flags.continue,
           workplace,
           environment: createWorkplaceEnvironment({
@@ -932,8 +975,11 @@ async function launchConcierge(
       operator = await listenOperatorApi(apiOptions);
       process.on("SIGINT", interrupt);
       process.on("SIGTERM", terminate);
+      if (directStop) process.on("SIGHUP", hangup);
       publisher.start();
-      result = await launchSession();
+      result = await launchSession(
+        directStop ? { signal: directStop.signal } : undefined,
+      );
     }
     console.log(
       `Concierge outcome ${result.outcome}, exit code ${result.exitCode ?? "unavailable"}`,
@@ -945,7 +991,10 @@ async function launchConcierge(
           : result.outcome === "ok"
             ? (result.exitCode ?? 1)
             : 1;
-    else if (result.outcome !== "ok" || result.exitCode !== 0)
+    else if (
+      !directStop?.signal.aborted &&
+      (result.outcome !== "ok" || result.exitCode !== 0)
+    )
       process.exitCode = 1;
   } finally {
     credential = "";
@@ -970,6 +1019,7 @@ async function launchConcierge(
     }
     process.off("SIGINT", interrupt);
     process.off("SIGTERM", terminate);
+    process.off("SIGHUP", hangup);
     if (closed.some(({ status }) => status === "rejected")) {
       console.error("concierge-shutdown-failed");
       process.exitCode ||= 1;

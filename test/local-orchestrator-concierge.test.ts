@@ -46,7 +46,10 @@ import {
 } from "../src/local-orchestrator/concierge.ts";
 import { exportOrchestrator } from "../src/local-orchestrator/export.ts";
 import { CONCIERGE_RECYCLE_ABORT } from "../src/local-orchestrator/concierge-recycle.ts";
-import { createConciergeTerminalHub } from "../src/local-orchestrator/concierge-terminal.ts";
+import {
+  attachConciergeConsole,
+  createConciergeTerminalHub,
+} from "../src/local-orchestrator/concierge-terminal.ts";
 import {
   draftConciergeGoal,
   serveHostApiConnection,
@@ -73,6 +76,14 @@ import {
 } from "../src/trusted-host.ts";
 import { fakeGateway } from "./fake-gateway.ts";
 import { conciergeFailure } from "../spike/local-orchestrator/concierge.ts";
+import { userStateDirectory } from "../src/local-orchestrator/claude-config.ts";
+import { createSecretScreen } from "../src/secret-file.ts";
+import {
+  hasConciergeSecretTestPass,
+  recordConciergeSecretTestPass,
+  recordSecretTestPass,
+  secretTestFacts,
+} from "../src/local-orchestrator/secret-test-record.ts";
 
 const auth = {
   mode: "operator-credential",
@@ -84,6 +95,23 @@ const install = {
   packageDir: "/host/untrusted packages",
 };
 const model = "claude-model.1";
+const conciergeImage = `localhost/agent-bootstrap/concierge@sha256:${"c".repeat(64)}`;
+const conciergeSecretConfig = {
+  version: 1,
+  mounts: {
+    history: {
+      mode: "rw",
+      volume: "private",
+      dir: "history",
+      path: "/mnt/history",
+      actors: ["Concierge"],
+    },
+  },
+  secrets: { fixture: { keychainService: "test-only" } },
+  secretEnv: {
+    FIXTURE_TOKEN: { secret: "fixture", actors: ["Concierge", "Executor"] },
+  },
+} as const;
 
 async function fixture<T>(
   run: (
@@ -128,13 +156,9 @@ test("Concierge secret grants refuse launch before touching the host", async () 
     const unavailable = async () => assert.fail("The host was touched");
     const deps: ConciergeDeps = {
       store,
-      config: {
-        version: 1,
-        secretEnv: {
-          FIXTURE_TOKEN: { secret: "fixture", actors: ["Concierge"] },
-        },
-      },
+      config: conciergeSecretConfig,
       baseImage: ALPINE_3_23.reference,
+      conciergeImage,
       auth: { mode: "external" },
       install,
       snapshot: unavailable,
@@ -145,6 +169,14 @@ test("Concierge secret grants refuse launch before touching the host", async () 
         prepareConciergeVolume: unavailable,
       },
     };
+    const state = userStateDirectory(target.env);
+    recordSecretTestPass(state, "FIXTURE_TOKEN");
+    assert.deepEqual(
+      secretTestFacts(deps.config, state, deps.baseImage, conciergeImage).map(
+        ({ passed }) => passed,
+      ),
+      [true, false],
+    );
     for (const resume of [false, true])
       await assert.rejects(
         startConcierge(deps, { repoRoot, target, model, continue: resume }),
@@ -160,7 +192,250 @@ test("Concierge secret grants refuse launch before touching the host", async () 
           return true;
         },
       );
+    await assert.rejects(
+      startConcierge({ ...deps, auth }, { repoRoot, target, model }),
+      /Secret grants require claude.auth to be external/,
+    );
   });
+});
+
+test("a distinct Concierge pass allows a fresh secret-file launch and continuation", async () => {
+  await fixture(async (repoRoot, store, target) => {
+    const unavailable = async () =>
+      assert.fail("Unexpected legacy or scheduled host call");
+    await writeFile(join(repoRoot, "README.md"), "Fixture repository");
+    fixtureGit(repoRoot, "add", "README.md");
+    fixtureGit(repoRoot, "commit", "-m", "Add fixture file");
+    const state = userStateDirectory(target.env);
+    const variable = "FIXTURE_TOKEN";
+    const config = conciergeSecretConfig;
+    recordConciergeSecretTestPass(config, state, variable, conciergeImage);
+    assert.equal(
+      hasConciergeSecretTestPass(config, state, variable, conciergeImage),
+      true,
+    );
+    assert.equal(
+      hasConciergeSecretTestPass(
+        config,
+        state,
+        variable,
+        conciergeImage.replace(/c$/, "d"),
+      ),
+      false,
+    );
+    assert.equal(
+      hasConciergeSecretTestPass(
+        config,
+        state,
+        variable,
+        conciergeImage,
+        "1.0.0",
+      ),
+      false,
+    );
+    for (const revised of [
+      {
+        ...config,
+        mounts: { history: { ...config.mounts.history, dir: "different" } },
+      },
+      {
+        ...config,
+        secretEnv: {
+          FIXTURE_TOKEN: { ...config.secretEnv.FIXTURE_TOKEN, research: true },
+        },
+      },
+    ])
+      assert.equal(
+        hasConciergeSecretTestPass(revised, state, variable, conciergeImage),
+        false,
+      );
+    assert.deepEqual(
+      secretTestFacts(config, state, ALPINE_3_23.reference, conciergeImage).map(
+        ({ passed }) => passed,
+      ),
+      [false, true],
+    );
+
+    const sockets: string[] = [];
+    const cleaned: string[] = [];
+    let reads = 0;
+    const deps: ConciergeDeps = {
+      store,
+      config,
+      baseImage: ALPINE_3_23.reference,
+      conciergeImage,
+      auth: { mode: "external" },
+      install,
+      snapshot: unavailable,
+      async readSecret(service) {
+        assert.equal(service, "test-only");
+        return Buffer.from(`synthetic-value-${++reads}`);
+      },
+      async openSecretDelivery(root, variable, value) {
+        const hostPath = join(root, `fixture-secret-${reads}`);
+        const screen = createSecretScreen(value);
+        return {
+          hostPath,
+          variable,
+          matches: screen.matches,
+          snapshotForResearch: screen.snapshot,
+          authorize() {},
+          auditFailed: false,
+          acknowledged: false,
+          async close() {
+            cleaned.push(hostPath);
+          },
+          clearScreen: screen.close,
+        };
+      },
+      recordSecretLeak: unavailable,
+      async attachConsole(attach) {
+        const { finished } = await attach({ cols: 80, rows: 24, data() {} });
+        return finished;
+      },
+      async scan() {},
+      async listen({ secretFile }) {
+        assert.equal(secretFile?.research, false);
+        assert.equal(secretFile?.delivery(), undefined);
+        return {
+          async close() {
+            assert.equal(secretFile?.delivery(), undefined);
+          },
+        };
+      },
+      host: {
+        runPlanner: unavailable,
+        runReviewer: unavailable,
+        prepareConciergeVolume: unavailable,
+        async runConcierge(plan, id, use, context, options) {
+          assert.equal(plan.sandbox.provider, undefined);
+          assert.equal(context, undefined);
+          const spec = plan.sandbox.interactive;
+          assert.ok(spec && "secretFile" in spec);
+          assert.equal(spec.secretFile, true);
+          assert.equal("stateVolume" in spec, false);
+          assert.equal((await lstat(spec.snapshotDir)).mode & 0o777, 0o755);
+          assert.equal(
+            (await lstat(dirname(spec.snapshotDir))).mode & 0o777,
+            0o700,
+          );
+          assert.equal(
+            (await lstat(join(spec.snapshotDir, ".commits"))).mode & 0o777,
+            0o755,
+          );
+          assert.equal(
+            (await lstat(join(spec.snapshotDir, "current", "README.md"))).mode &
+              0o777,
+            0o644,
+          );
+          assert.equal(options?.secretTest, "passed");
+          assert.ok(options?.secretFile);
+          assert.ok(options.secretFile.matches(`synthetic-value-${reads}`));
+          assert.equal(options.secretFile.variable, variable);
+          sockets.push(options.secretFile.hostPath);
+          const value = await use({
+            async attach(command, sink) {
+              assert.equal(sink?.cols, 80);
+              assert.equal(sink?.rows, 24);
+              const script = command.argv[2]!;
+              assert.match(
+                script,
+                /--mcp-config .* --strict-mcp-config --setting-sources ''/,
+              );
+              assert.match(script, /--disable-slash-commands/);
+              assert.match(script, /--append-system-prompt "\$system_prompt"/);
+              assert.match(
+                script,
+                /--tools Bash,Read,Grep,Glob --model 'claude-model\.1' --permission-mode default/,
+              );
+              assert.equal(script.includes("--continue"), reads > 1);
+              assert.equal(script.includes("LO_MOUNT_RESTRICTED"), false);
+              assert.equal(script.includes("synthetic-value-"), false);
+              assert.equal(script.includes("Use orchestrator research"), false);
+              return {
+                terminal: { write() {}, resize() {} },
+                finished: Promise.resolve({ exitCode: 0 }),
+              };
+            },
+          });
+          return { id, outcome: "ok", value };
+        },
+      },
+    };
+    for (const mode of ["auto", "plan", "acceptEdits"] as const)
+      await assert.rejects(
+        startConcierge(deps, { repoRoot, target, model, mode }),
+        /requires permission mode default/,
+      );
+    assert.equal(reads, 0);
+    for (const resume of [false, true]) {
+      const result = await startConcierge(deps, {
+        repoRoot,
+        target,
+        model,
+        continue: resume,
+      });
+      assert.equal(result.exitCode, 0);
+    }
+    assert.equal(new Set(sockets).size, 2);
+    assert.deepEqual(cleaned, sockets);
+  });
+});
+
+test("the direct Concierge console restores the TTY when PTY input fails", async () => {
+  const input = Object.assign(new PassThrough(), {
+    isTTY: true,
+    isRaw: false,
+    setRawMode(value: boolean) {
+      this.isRaw = value;
+    },
+  });
+  const output = Object.assign(new PassThrough(), {
+    isTTY: true,
+    columns: 80,
+    rows: 24,
+  });
+  const failure = new Error("PTY write failed");
+  const received: string[] = [];
+  const sizes: [number, number][] = [];
+  const running = attachConciergeConsole(
+    async (sink) => {
+      assert.equal(sink.cols, 80);
+      assert.equal(sink.rows, 24);
+      sink.data(Buffer.from("hello\u001b]52;c;hidden\u0007!"));
+      return {
+        terminal: {
+          resize(cols, rows) {
+            sizes.push([cols, rows]);
+          },
+          write(chunk) {
+            received.push(Buffer.from(chunk).toString());
+            throw failure;
+          },
+        },
+        finished: new Promise(() => {}),
+      };
+    },
+    undefined,
+    input as unknown as typeof process.stdin,
+    output as unknown as typeof process.stdout,
+  );
+  const failed = assert.rejects(running, failure);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(input.isRaw, true);
+  output.columns = 100;
+  output.emit("resize");
+  input.write("interactive input");
+  await failed;
+  assert.equal(input.isRaw, false);
+  assert.equal(input.listenerCount("data"), 0);
+  assert.equal(output.listenerCount("resize"), 0);
+  assert.equal(output.read().toString(), "hello!");
+  assert.deepEqual(received, ["interactive input"]);
+  assert.deepEqual(sizes, [
+    [80, 24],
+    [100, 24],
+  ]);
 });
 
 for (const [signal, exitCode] of [

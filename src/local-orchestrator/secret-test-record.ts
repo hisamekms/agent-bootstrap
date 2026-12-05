@@ -4,7 +4,11 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import {
   CLAUDE_CODE,
+  CLAUDE_CODE_BUILDS,
+  CLAUDE_CODE_GUEST_PACKAGES,
+  CLAUDE_CONCIERGE_SECRET_TOOLS,
   SECRET_FILE_PACKAGES,
+  claudeConciergeSecretLauncherTemplate,
   secretFileLauncherTemplate,
 } from "../claude-code.ts";
 import {
@@ -20,10 +24,11 @@ import {
 } from "../research-tool.ts";
 import {
   managedClaudeSettings,
+  orchestratorMcp,
   SECRET_EXECUTOR_SHELL,
 } from "./claude-policy.ts";
 
-type SecretCommitConfig = Pick<Config, "secretEnv" | "commits">;
+type SecretCommitConfig = Pick<Config, "secretEnv" | "commits" | "mounts">;
 
 export function secretCommitMessageRequired(
   config: SecretCommitConfig,
@@ -76,6 +81,7 @@ const recordPath = (
   variable: string,
   version: string,
   commitMessageRequired: boolean,
+  actor?: "Concierge",
 ) => {
   if (!isSafeCredentialVariable(variable) || !/^\d+\.\d+\.\d+$/.test(version))
     throw new Error("Invalid secret self-test record");
@@ -83,7 +89,7 @@ const recordPath = (
     stateDirectory,
     "secret-tests",
     version,
-    `${variable}${commitMessageRequired ? ".commits" : ""}.json`,
+    `${variable}${actor ? ".concierge" : commitMessageRequired ? ".commits" : ""}.json`,
   );
 };
 
@@ -92,7 +98,61 @@ const next = "Run agent-bootstrap secrets test for the granted variable.";
 export const conciergeSecretTestMissing =
   "The Concierge secret-file self-test is not available yet.";
 export const conciergeSecretTestNext =
-  "Wait for Concierge secret-file support, or remove the Concierge grant and restore the previous authentication configuration.";
+  "Wait for the Concierge self-test command, or remove the Concierge grant and restore the previous authentication configuration.";
+
+function conciergeContainment(
+  config: SecretCommitConfig,
+  variable: string,
+  image: string | undefined,
+): string | undefined {
+  if (
+    !image ||
+    !/^localhost\/agent-bootstrap\/concierge@sha256:[0-9a-f]{64}$/.test(image)
+  )
+    return;
+  const mounts = Object.entries(config.mounts ?? {});
+  const [name, mount] = mounts[0] ?? [];
+  if (
+    mounts.length !== 1 ||
+    !name ||
+    !mount ||
+    mount.mode !== "rw" ||
+    mount.env !== undefined ||
+    mount.actors.length !== 1 ||
+    mount.actors[0] !== "Concierge"
+  )
+    return;
+  const grant = config.secretEnv?.[variable];
+  if (!grant?.actors.includes("Concierge")) return;
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        actor: "Concierge",
+        image,
+        cli: CLAUDE_CODE_BUILDS.alpine.sha256,
+        packages: [...CLAUDE_CODE_GUEST_PACKAGES, ...SECRET_FILE_PACKAGES],
+        mount: {
+          name,
+          volume: mount.volume,
+          dir: mount.dir,
+          path: mount.path,
+          mode: mount.mode,
+        },
+        tools: CLAUDE_CONCIERGE_SECRET_TOOLS,
+        research: grant.research === true,
+        researchToolTimeoutMs: RESEARCH_TOOL_TIMEOUT_MS,
+        relay: { orchestrator: orchestratorMcp, bash: false },
+        launcher: claudeConciergeSecretLauncherTemplate(),
+        settings: managedClaudeSettings(
+          "Concierge",
+          true,
+          [mount.path],
+          "secret-file",
+        ),
+      }),
+    )
+    .digest("hex");
+}
 
 export function shellWord(target: string): string {
   let quoted = target;
@@ -118,6 +178,7 @@ export function secretTestFacts(
   config: SecretCommitConfig,
   stateDirectory: string,
   baseImage: string,
+  conciergeImage?: string,
 ): SecretTestFact[] {
   return Object.entries(config.secretEnv ?? {}).flatMap(([variable, grant]) => {
     const required = secretCommitMessageRequired(config, variable);
@@ -139,12 +200,71 @@ export function secretTestFacts(
     if (grant.actors.includes("Concierge"))
       facts.push({
         variable,
-        version: CLAUDE_CODE.version,
+        version: `${CLAUDE_CODE.version}:${conciergeContainment(config, variable, conciergeImage) ?? "unavailable"}`,
         actor: "Concierge",
-        passed: false,
+        passed: hasConciergeSecretTestPass(
+          config,
+          stateDirectory,
+          variable,
+          conciergeImage,
+        ),
       });
     return facts;
   });
+}
+
+export function hasConciergeSecretTestPass(
+  config: SecretCommitConfig,
+  stateDirectory: string,
+  variable: string,
+  conciergeImage?: string,
+  version: string = CLAUDE_CODE.version,
+): boolean {
+  const containment = conciergeContainment(config, variable, conciergeImage);
+  if (!containment) return false;
+  try {
+    const record = readPrivateConfig(
+      recordPath(stateDirectory, variable, version, false, "Concierge"),
+      stateDirectory,
+      "secret-tests",
+      conciergeSecretTestNext,
+      512,
+    );
+    return Boolean(
+      record &&
+      typeof record === "object" &&
+      Object.keys(record).length === 5 &&
+      "schema" in record &&
+      record.schema === 2 &&
+      "actor" in record &&
+      record.actor === "Concierge" &&
+      "variable" in record &&
+      record.variable === variable &&
+      "version" in record &&
+      record.version === version &&
+      "containment" in record &&
+      record.containment === containment,
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function recordConciergeSecretTestPass(
+  config: SecretCommitConfig,
+  stateDirectory: string,
+  variable: string,
+  conciergeImage: string,
+  version: string = CLAUDE_CODE.version,
+): void {
+  const containment = conciergeContainment(config, variable, conciergeImage);
+  if (!containment)
+    throw new Error("Invalid Concierge secret self-test containment");
+  writePrivateConfig(
+    recordPath(stateDirectory, variable, version, false, "Concierge"),
+    stateDirectory,
+    { schema: 2, actor: "Concierge", variable, version, containment },
+  );
 }
 
 export function hasSecretTestPass(

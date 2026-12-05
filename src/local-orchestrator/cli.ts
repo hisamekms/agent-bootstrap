@@ -826,6 +826,7 @@ async function execute(
                 config,
                 userStateDirectory(env),
                 lockedBaseImage(ALPINE_3_23.reference, lock),
+                lock.profiles.concierge?.image,
               );
             },
           },

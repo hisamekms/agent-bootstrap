@@ -150,11 +150,22 @@ test("Claude Coordinator and Concierge disable instruction loading", async () =>
     assertClaudeIsolation(script);
     assert.match(script, /HOME=\/state\/home/);
   }
-  // Concierge's interactive command remains unavailable in secret-file mode.
+  // The secret-file Concierge needs its dedicated configuration mount.
   assert.throws(
     () => conciergeCommand({ model }, secretFile),
-    /Secret-file mode/,
+    /dedicated configuration mount/,
   );
+  const secretScript = conciergeCommand(
+    { model },
+    secretFile,
+    undefined,
+    undefined,
+    "/mnt/concierge",
+  ).argv[2]!;
+  assertClaudeIsolation(secretScript);
+  assert.doesNotMatch(secretScript, /\/state/);
+  assert.match(secretScript, /--tools Bash,Read,Grep,Glob/);
+  assert.match(secretScript, /--permission-mode default/);
 });
 
 test("Claude sends layers in the system prompt and keeps task and notes in the user prompt", () => {

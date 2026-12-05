@@ -509,6 +509,7 @@ function interactiveArgs(spec: SandboxSpec): string[] {
   if ("volumeShell" in interactive) {
     if (
       interactive.volumeShell !== true ||
+      "secretFile" in interactive ||
       spec.provider ||
       spec.mounts?.length !== 1 ||
       spec.mounts[0]?.readOnly !== false ||
@@ -520,7 +521,6 @@ function interactiveArgs(spec: SandboxSpec): string[] {
   if (!interactive.vsock) invalid();
   const {
     vsock: { hostPath, port },
-    stateVolume,
     snapshotDir,
   } = interactive;
   for (const path of [hostPath, snapshotDir])
@@ -533,12 +533,29 @@ function interactiveArgs(spec: SandboxSpec): string[] {
       invalid();
   if (Buffer.byteLength(hostPath) >= 100 || port < 1024) invalid();
   boundedInteger(port, 65_535);
-  checkVolumeName(stateVolume);
+  const namedMount: string[] = [];
+  if ("secretFile" in interactive) {
+    if (
+      interactive.secretFile !== true ||
+      "stateVolume" in interactive ||
+      spec.claude !== true ||
+      spec.provider !== undefined ||
+      spec.debugMounts !== undefined ||
+      spec.mounts?.length !== 1 ||
+      spec.mounts[0]?.readOnly !== false ||
+      spec.claudeSecretSocket === undefined ||
+      spec.claudeSecretSocket === hostPath ||
+      port !== 5000
+    )
+      invalid();
+  } else {
+    checkVolumeName(interactive.stateVolume);
+    namedMount.push("--mount-named", `${interactive.stateVolume}:/state`);
+  }
   return [
     "--vsock",
     `${hostPath}:${port}`,
-    "--mount-named",
-    `${stateVolume}:/state`,
+    ...namedMount,
     "--mount-dir",
     `${snapshotDir}:/repo:ro`,
   ];
@@ -578,17 +595,21 @@ function mountArgs(spec: SandboxSpec): string[] {
 function secretFileArgs(spec: SandboxSpec): string[] {
   const path = spec.claudeSecretSocket;
   if (path === undefined) return [];
+  const interactive = spec.interactive;
+  const concierge =
+    interactive &&
+    "secretFile" in interactive &&
+    interactive.secretFile === true;
   if (
     !isMountHostPath(path) ||
     Buffer.byteLength(path) >= 100 ||
     !spec.claudeManagedSettings ||
     !/^[a-f0-9]{64}$/.test(spec.claudeManagedSettingsDigest ?? "") ||
-    (spec.profile ?? "base") !== "base" ||
+    (spec.profile ?? "base") !== (concierge ? "concierge" : "base") ||
     !spec.egressGateway ||
     spec.provider ||
-    spec.interactive ||
     spec.debugMounts ||
-    spec.mounts?.length
+    (!concierge && (spec.interactive || spec.mounts?.length))
   )
     invalid();
   return ["--vsock", `${path}:${SECRET_FILE_PORT}`];
@@ -640,21 +661,26 @@ function checkInteractivePaths(spec: InteractiveSpec): void {
   const uid = process.getuid?.();
   if (uid === undefined) invalid();
   // Check from the root down so lstat never traverses an unchecked parent.
-  const checkDir = (path: string, snapshot = false): void => {
+  const checkDir = (path: string, privateMode?: number): void => {
     const parent = dirname(path);
     if (parent !== path) checkDir(parent);
     const info = lstatSync(path, { throwIfNoEntry: false });
     if (!info?.isDirectory()) invalid();
     const mode = info.mode & 0o7777;
     if (
-      snapshot
-        ? info.uid !== uid || mode !== 0o700
+      privateMode !== undefined
+        ? info.uid !== uid || mode !== privateMode
         : (info.uid !== uid && info.uid !== 0) ||
           ((mode & 0o022) !== 0 && !(info.uid === 0 && mode === 0o1777))
     )
       invalid();
   };
-  checkDir(snapshotDir, true);
+  if (spec.secretFile === true) {
+    checkDir(dirname(snapshotDir), 0o700);
+    checkDir(snapshotDir, 0o755);
+  } else {
+    checkDir(snapshotDir, 0o700);
+  }
   checkDir(dirname(hostPath));
   const socket = lstatSync(hostPath, { throwIfNoEntry: false });
   if (
@@ -1181,6 +1207,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         ? { ...requestedInteractive, vsock: { ...requestedInteractive.vsock } }
         : undefined;
     const managed = spec.claudeManagedSettings;
+    const managedDigest = spec.claudeManagedSettingsDigest;
     const secretSocket = spec.claudeSecretSocket;
     const mounts = spec.mounts?.map((mount) => ({ ...mount }));
     const channels = [
@@ -1387,10 +1414,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         checkClaudeManagedSettings(managed);
         stagedManaged = join(directory, "claude-managed-settings.json");
         await copyFile(managed, stagedManaged);
-        if (
-          (await sha256File(stagedManaged)) !== spec.claudeManagedSettingsDigest
-        )
-          invalid();
+        if ((await sha256File(stagedManaged)) !== managedDigest) invalid();
       }
       if (repository) {
         // Copy, then re-check the copy, so the bytes handed to the backend

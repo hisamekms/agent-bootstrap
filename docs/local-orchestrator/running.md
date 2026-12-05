@@ -184,9 +184,10 @@ bun run spike/local-orchestrator/concierge.ts
 agent-bootstrap concierge
 ```
 
-Run one Concierge per target. Launchers for the same target in the same
-agent-bootstrap checkout share the named session volume. The Concierge
-uses it for its guest home and its default configuration directory.
+Run one Concierge per target. Without a secret-file grant, launchers for
+the same target in the same agent-bootstrap checkout share the named session
+volume. The Concierge uses it for its guest home and its default configuration
+directory.
 A declared mount can replace that directory through the adapter's
 environment allowlist. The launcher prints its session ID and audit database
 path. Exit Claude Code to end the session and remove temporary files. If
@@ -199,9 +200,10 @@ target and `MSB_HOME` from the same agent-bootstrap checkout.
 agent-bootstrap concierge --continue
 ```
 
-Concierge secret-file configuration is accepted. Starting with a Concierge
-secret grant is blocked until the Concierge-specific self-test is available.
-`agent-bootstrap doctor --target <path>` reports that self-test as missing.
+Starting with a Concierge secret grant requires a current Concierge-specific
+self-test pass for the variable, pinned CLI and containment configuration.
+`agent-bootstrap doctor --target <path>` reports the pass state. The
+Concierge self-test command is not available yet, so this launch stays refused.
 
 To prepare for the migration, stop the Concierge. Remove old Claude login
 state from the encrypted volume and review the history and settings you want
@@ -218,7 +220,7 @@ settings directory. Remove any other mount declarations for this target.
 Keep `claude.auth` set to `external` and add `Concierge` to the actors of the
 credential's `secretEnv.<VAR>` grant in private configuration.
 
-Once Concierge secret-file launch is available, run
+Once the Concierge self-test is available, run
 `agent-bootstrap secrets test <VAR> --target <path>` and confirm the
 Concierge pass before starting. Use `--continue` for the same target if you
 kept the history. The host will scan the entire dedicated volume under an

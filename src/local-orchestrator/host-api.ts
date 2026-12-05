@@ -4,6 +4,12 @@ import {
   guestOutputForConcierge,
 } from "../guest-output.ts";
 import { RESEARCH_QUESTION_MAX_BYTES } from "../claude-code.ts";
+import {
+  createOutboundScreen,
+  outboundScreenOverlap,
+  OUTBOUND_SCREEN_MAX_INPUT_BYTES,
+} from "../outbound-screen.ts";
+import type { SecretFileDelivery } from "../secret-file.ts";
 import type { ResearchResult, ResearchService } from "./research.ts";
 import {
   MEMORY_BODY_BYTES,
@@ -115,6 +121,11 @@ export interface ExecutionRequester {
   }): Promise<string>;
 }
 
+type ActiveSecretDelivery = Pick<
+  SecretFileDelivery,
+  "variable" | "matches" | "snapshotForResearch"
+>;
+
 export interface HostApiOptions {
   readonly store: OrchestratorStore;
   readonly scopeTree?: ScopeTreeReader;
@@ -125,6 +136,11 @@ export interface HostApiOptions {
   readonly sessionId: string;
   readonly requester: ExecutionRequester;
   readonly research?: Pick<ResearchService, "research">;
+  readonly secretFile?: {
+    readonly delivery: () => ActiveSecretDelivery | undefined;
+    readonly research: boolean;
+    readonly recordLeak: (variable: string) => void | Promise<void>;
+  };
   readonly researchCallerDeadline?: () => number | undefined;
   readonly maxLineBytes?: number;
   readonly onTaskRegistered?: () => void;
@@ -439,10 +455,13 @@ function recoveryEnabled(store: OrchestratorStore) {
     return false;
   }
 }
-const toolList = (store: OrchestratorStore) => {
+const toolList = ({ store, secretFile }: HostApiOptions) => {
   const recovery = recoveryEnabled(store);
   return [
-    ...Object.entries(tools),
+    ...Object.entries(tools).filter(
+      ([name]) =>
+        name !== "research" || !secretFile || secretFile.research === true,
+    ),
     ...(recovery ? Object.entries(actionTools) : []),
   ].map(([name, [description, inputSchema]]) => ({
     name,
@@ -853,7 +872,11 @@ function prepareTool(
     case "research": {
       const question = validateResearchQuestion(input.question);
       return () => {
-        if (!options.research) throw new Error("Research service unavailable");
+        if (
+          !options.research ||
+          (options.secretFile && options.secretFile.research !== true)
+        )
+          throw new Error("Research service unavailable");
         const callerDeadline = options.researchCallerDeadline?.();
         return options.research.research(
           {
@@ -1239,6 +1262,67 @@ function duration(start: number) {
   return Math.max(0, performance.now() - start);
 }
 
+async function knownSecretInRequest(
+  params: unknown,
+  delivery: ActiveSecretDelivery,
+  scan?: CredentialScanner,
+): Promise<boolean> {
+  const bytes = Buffer.from(JSON.stringify(params) ?? "");
+  let known: Uint8Array | undefined;
+  try {
+    if (delivery.matches(bytes)) return true;
+    known = delivery.snapshotForResearch();
+    const screen = createOutboundScreen({
+      knownSecrets: [known],
+      includeShortSecrets: true,
+      ...(scan && { scanner: scan }),
+    });
+    if (bytes.length <= OUTBOUND_SCREEN_MAX_INPUT_BYTES)
+      return (await screen(bytes)).kind !== "clean";
+
+    const overlap = outboundScreenOverlap([known]);
+    if (overlap + 4 >= OUTBOUND_SCREEN_MAX_INPUT_BYTES) return true;
+    const boundary = (position: number) => {
+      while (position < bytes.length && (bytes[position]! & 0xc0) === 0x80)
+        position--;
+      return position;
+    };
+    for (let start = 0; ;) {
+      const end = boundary(
+        Math.min(bytes.length, start + OUTBOUND_SCREEN_MAX_INPUT_BYTES),
+      );
+      if ((await screen(bytes.subarray(start, end))).kind !== "clean")
+        return true;
+      if (end === bytes.length) return false;
+      start = boundary(end - overlap);
+    }
+  } finally {
+    bytes.fill(0);
+    known?.fill(0);
+  }
+}
+
+async function screenSecretRequest(
+  guard: NonNullable<HostApiOptions["secretFile"]>,
+  params: unknown,
+  scan?: CredentialScanner,
+): Promise<"ok" | "audit-unavailable" | "credential-leak"> {
+  const delivery = guard.delivery();
+  if (!delivery) return "audit-unavailable";
+  try {
+    if (!(await knownSecretInRequest(params, delivery, scan)))
+      return guard.delivery() === delivery ? "ok" : "audit-unavailable";
+  } catch {
+    // A request with incomplete screening remains blocked.
+  }
+  try {
+    await guard.recordLeak(delivery.variable);
+    return "credential-leak";
+  } catch {
+    return "audit-unavailable";
+  }
+}
+
 async function callTool(
   params: unknown,
   options: HostApiOptions,
@@ -1253,6 +1337,8 @@ async function callTool(
   let tool: Tool | "unknown" | "invalid" = "invalid";
   let code: ToolCode = "ok";
   let run: (() => unknown) | undefined;
+  if (options.secretFile && session === "active")
+    code = await screenSecretRequest(options.secretFile, params, options.scan);
   try {
     const input = fields(params, ["name", "arguments", "_meta"]);
     if (typeof input.name !== "string" || !validRequestMeta(input))
@@ -1260,10 +1346,13 @@ async function callTool(
     // Action tools exist only while the private grant turns recovery on.
     if (
       isTool(input.name) &&
+      (input.name !== "research" ||
+        !options.secretFile ||
+        options.secretFile.research === true) &&
       (!isActionTool(input.name) || recoveryEnabled(store))
     ) {
       tool = input.name;
-      if (session === "active" && !notification) {
+      if (session === "active" && !notification && code === "ok") {
         if (tool === "wait_execution" && connection.wait) {
           code = "wait-in-progress";
         } else if (tool === "research" && researchBlocked) {
@@ -1281,15 +1370,20 @@ async function callTool(
       }
     } else {
       tool = "unknown";
-      code = "unknown-tool";
+      if (code === "ok") code = "unknown-tool";
     }
   } catch {
-    code = "invalid-arguments";
+    if (code === "ok") code = "invalid-arguments";
   }
 
   if (session === "unavailable") code = "audit-unavailable";
   else if (session === "inactive") code = "session-inactive";
-  else if (notification) code = "invalid-request";
+  else if (
+    notification &&
+    code !== "credential-leak" &&
+    code !== "audit-unavailable"
+  )
+    code = "invalid-request";
 
   let outcome: "ok" | "denied" | "error" =
     code === "audit-unavailable" ? "error" : "denied";
@@ -1668,7 +1762,7 @@ async function dispatch(
     case "ping":
       return { result: {} };
     case "tools/list":
-      return { result: { tools: toolList(options.store) } };
+      return { result: { tools: toolList(options) } };
     default:
       return { error: rpcError(id, -32601, "Method not found") };
   }

@@ -1,9 +1,89 @@
-import type { TerminalAttachment, TerminalExit } from "../sandbox-runtime.ts";
+import {
+  isTerminalSize,
+  type TerminalAttachment,
+  type TerminalExit,
+  type TerminalSink,
+} from "../sandbox-runtime.ts";
 import { isLifecycleSignalId } from "./memory.ts";
 import { createTerminalFilter } from "./terminal-filter.ts";
 import { createTerminalScreen } from "./terminal-screen.ts";
 
 export const conciergeTerminalSize = { cols: 120, rows: 36 } as const;
+
+/** The standalone CLI still presents the host-screened PTY to the operator. */
+export async function attachConciergeConsole(
+  attach: (sink: TerminalSink) => Promise<TerminalAttachment>,
+  signal?: AbortSignal,
+  input = process.stdin,
+  output = process.stdout,
+): Promise<TerminalExit> {
+  if (!input.isTTY || !output.isTTY)
+    throw new Error("Concierge requires an operator TTY");
+  signal?.throwIfAborted();
+  const size = () =>
+    isTerminalSize(output.columns, output.rows)
+      ? { cols: output.columns, rows: output.rows }
+      : conciergeTerminalSize;
+  const filter = createTerminalFilter();
+  const { terminal, finished } = await attach({
+    ...size(),
+    data(chunk) {
+      if (!signal?.aborted) {
+        const filtered = filter.push(chunk);
+        if (filtered.length) output.write(filtered);
+      }
+    },
+  });
+  const raw = input.isRaw === true;
+  const flowing = input.readableFlowing === true;
+  const failed = Promise.withResolvers<never>();
+  let active = true;
+  const interact = (action: () => void) => {
+    if (!active || signal?.aborted) return;
+    try {
+      action();
+    } catch (error) {
+      active = false;
+      failed.reject(error);
+    }
+  };
+  const write = (chunk: Uint8Array | string) => {
+    interact(() => {
+      terminal.write(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+    });
+  };
+  const resize = () => {
+    const { cols, rows } = size();
+    interact(() => terminal.resize(cols, rows));
+  };
+  const restore = () => {
+    active = false;
+    input.off("data", write);
+    output.off("resize", resize);
+    if (!flowing) input.pause();
+    if (input.isRaw !== raw) input.setRawMode(raw);
+  };
+  const restoreOnAbort = () => {
+    try {
+      restore();
+    } catch (error) {
+      failed.reject(error);
+    }
+  };
+  try {
+    signal?.throwIfAborted();
+    signal?.addEventListener("abort", restoreOnAbort, { once: true });
+    input.setRawMode(true);
+    input.on("data", write);
+    output.on("resize", resize);
+    const exit = Promise.race([finished, failed.promise]);
+    resize();
+    return await exit;
+  } finally {
+    signal?.removeEventListener("abort", restoreOnAbort);
+    restore();
+  }
+}
 
 const replayLimit = 512 * 1024;
 const menuRowsAboveInput = 8;

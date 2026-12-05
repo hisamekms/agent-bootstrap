@@ -24,9 +24,11 @@ import { symlink } from "node:fs/promises";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+  digestNetworkArgs,
   MICROSANDBOX_LIMITS,
   type MicrosandboxConfig,
   MicrosandboxRuntime,
+  networkArgs,
 } from "../src/microsandbox.ts";
 import { RoutingSandboxRuntime } from "../src/routing-runtime.ts";
 import { SECRET_FILE_PORT } from "../src/secret-file.ts";
@@ -2364,6 +2366,129 @@ test("non-interactive digest still hashes the original network argv", async (t) 
     runtime.netRuleDigest({}),
     createHash("sha256").update('["--no-net"]').digest("hex"),
   );
+});
+
+test("secret Concierge opens only the audited interactive mount and socket channels", async (t) => {
+  const { runtime, root, interactive, events, socketAvailable } =
+    await interactiveFixture(t);
+  const snapshotDir = join(interactive.snapshotDir, "export");
+  const config = join(root, "config");
+  const managed = join(root, "managed.json");
+  const secretSocket = join(root, "secret.sock");
+  const spec = {
+    profile: "concierge",
+    interactive: { vsock: interactive.vsock, snapshotDir, secretFile: true },
+    claude: true,
+    claudeSecretSocket: secretSocket,
+    claudeManagedSettings: managed,
+    claudeManagedSettingsDigest: createHash("sha256")
+      .update("{}")
+      .digest("hex"),
+    egressGateway: gateway,
+    mounts: [{ hostPath: config, guestPath: "/mnt/claude", readOnly: false }],
+  } as const;
+  for (const candidate of [
+    { ...spec, egressGateway: undefined },
+    {
+      ...spec,
+      provider: { host: "api.anthropic.com", secretEnv: "FIXTURE_TOKEN" },
+    },
+    { ...spec, claudeSecretSocket: interactive.vsock.hostPath },
+    { ...spec, claudeManagedSettingsDigest: "invalid" },
+    {
+      ...spec,
+      claude: undefined,
+      claudeSecretSocket: undefined,
+      claudeManagedSettings: undefined,
+      interactive: { volumeShell: true, secretFile: true },
+    },
+    { ...spec, interactive: { ...spec.interactive, stateVolume: "lo-legacy" } },
+    {
+      ...spec,
+      interactive: {
+        ...spec.interactive,
+        vsock: { ...interactive.vsock, port: SECRET_FILE_PORT },
+      },
+    },
+    { ...spec, mounts: [] },
+    { ...spec, mounts: [{ ...spec.mounts[0], readOnly: true }] },
+    {
+      ...spec,
+      mounts: [...spec.mounts, { ...spec.mounts[0], guestPath: "/mnt/extra" }],
+    },
+  ])
+    assert.throws(
+      () => runtime.netRuleDigest(candidate as SandboxSpec),
+      /invalid-input/,
+    );
+
+  assert.equal(
+    runtime.netRuleDigest(spec),
+    digestNetworkArgs([
+      ...networkArgs(gateway),
+      "--vsock",
+      `${interactive.vsock.hostPath}:5000`,
+      "--mount-dir",
+      `${snapshotDir}:/repo:ro`,
+      "--mount-dir",
+      `${config}:/mnt/claude`,
+      "--vsock",
+      `${secretSocket}:${SECRET_FILE_PORT}`,
+    ]),
+  );
+  if (!socketAvailable)
+    return t.skip("Unix socket bind is blocked by the execution sandbox");
+  await mkdir(snapshotDir, { mode: 0o755 });
+  await mkdir(config, { mode: 0o700 });
+  await writeFile(managed, "{}", { mode: 0o600 });
+  const server = createServer();
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(secretSocket, resolve);
+  });
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  await chmod(secretSocket, 0o600);
+  await assert.rejects(
+    createBound(runtime, {
+      ...spec,
+      claudeManagedSettingsDigest: "0".repeat(64),
+    }),
+    /invalid-input/,
+  );
+  await chmod(interactive.snapshotDir, 0o755);
+  await assert.rejects(createBound(runtime, spec), /invalid-input/);
+  await chmod(interactive.snapshotDir, 0o700);
+  assert.equal(
+    (await events()).filter(({ args }) => args[0] === "create").length,
+    0,
+  );
+  const handle = await createBound(runtime, spec);
+  try {
+    const create = (await events()).find(({ args }) => args[0] === "create");
+    assert.ok(create);
+    const values = (flag: string) =>
+      create.args.flatMap((arg, index) =>
+        arg === flag ? [create.args[index + 1]] : [],
+      );
+    assert.deepEqual(values("--vsock"), [
+      `${interactive.vsock.hostPath}:5000`,
+      `${secretSocket}:${SECRET_FILE_PORT}`,
+    ]);
+    assert.deepEqual(values("--mount-dir"), [
+      `${snapshotDir}:/repo:ro`,
+      `${config}:/mnt/claude`,
+    ]);
+    assert.deepEqual(values("--mount-named"), []);
+    assert.deepEqual(values("--mount-file"), []);
+    assert.ok(
+      values("--copy-file").some((arg) =>
+        arg?.endsWith(":/tmp/claude-managed-settings.json"),
+      ),
+    );
+    assert.ok(!create.args.includes("--secret"));
+  } finally {
+    await runtime.destroy(handle);
+  }
 });
 
 test("interactive create hashes exact host channels without changing non-interactive digests", async (t) => {

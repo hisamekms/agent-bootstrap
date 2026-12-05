@@ -531,6 +531,55 @@ function indexKnownSecrets(secrets: readonly Uint8Array[], minimum: number) {
   };
 }
 
+/** Bounded, synchronous screening for guest bytes that must be handled before
+ * a terminal or network event callback returns. */
+export function createKnownSecretScreen(
+  secret: Uint8Array,
+  matches: (data: Uint8Array) => boolean,
+) {
+  const known = indexKnownSecrets([secret], 1);
+  const minBase64Length = Math.ceil(
+    (Math.min(secret.length, windowBytes) * 4) / 3,
+  );
+  return (input: string | Uint8Array) => {
+    const bytes =
+      typeof input === "string"
+        ? Buffer.from(input)
+        : Buffer.from(input.buffer, input.byteOffset, input.byteLength);
+    if (bytes.length > OUTBOUND_SCREEN_MAX_INPUT_BYTES || matches(bytes))
+      return true;
+    const encoded = bytes.toString("latin1");
+    if (
+      known.matches(bytes, () => {}) ||
+      known.matchesEncoding(encoded, () => {})
+    )
+      return true;
+    const percent = decodeEscapedBytes(bytes, 37);
+    if (percent) {
+      try {
+        if (matches(percent)) return true;
+      } finally {
+        percent.fill(0);
+      }
+    }
+    for (const [run] of encoded.matchAll(/[a-z0-9+/_-]{2,}/gi)) {
+      for (
+        let offset = 0;
+        offset < 4 && run.length - offset >= minBase64Length;
+        offset++
+      ) {
+        const decoded = Buffer.from(run.slice(offset), "base64");
+        try {
+          if (matches(decoded)) return true;
+        } finally {
+          decoded.fill(0);
+        }
+      }
+    }
+    return false;
+  };
+}
+
 function tokenEntropy(token: string): number {
   const counts = new Map<string, number>();
   for (const char of token) counts.set(char, (counts.get(char) ?? 0) + 1);

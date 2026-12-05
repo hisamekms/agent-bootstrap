@@ -6,7 +6,15 @@ import {
   symlinkSync,
   unlinkSync,
 } from "node:fs";
-import { lstat, mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  rename,
+  rm,
+} from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { checkDirectory } from "../config/layers.ts";
 import {
@@ -63,6 +71,7 @@ export interface LiveBaseOptions {
   readonly sessionId: string;
   readonly targetDir: string;
   readonly mountDir: string;
+  readonly guestReadable?: true;
   readonly store: Pick<
     OrchestratorStore,
     | "getProjectInstructions"
@@ -112,13 +121,14 @@ function ownedDirectory(path: string) {
     : undefined;
 }
 
-function ownedSnapshotParent(path: string): boolean {
-  checkDirectory(path);
+function ownedSnapshotParent(path: string, privateMode = false): boolean {
+  checkDirectory(path, privateMode);
   return !!ownedDirectory(path);
 }
 
 export class LiveBase {
   readonly #options: LiveBaseOptions;
+  readonly #sessionDirectory: string;
   readonly #commits: string;
   readonly #clock: () => number;
   readonly #remote:
@@ -147,6 +157,9 @@ export class LiveBase {
 
   constructor(options: LiveBaseOptions) {
     this.#options = options;
+    this.#sessionDirectory = options.guestReadable
+      ? dirname(options.mountDir)
+      : options.mountDir;
     this.#commits = join(options.mountDir, ".commits");
     this.#clock = options.clock ?? (() => performance.now());
     if (options.publish?.enabled === true) {
@@ -160,6 +173,7 @@ export class LiveBase {
 
   async start(): Promise<void> {
     await mkdir(this.#commits, { mode: 0o700 });
+    if (this.#options.guestReadable) await chmod(this.#commits, 0o755);
     await this.refresh();
     if (!this.#commit || this.#stopped)
       throw new Error("Concierge base unavailable");
@@ -500,7 +514,7 @@ export class LiveBase {
   }
 
   async #removeDiscarded(): Promise<void> {
-    const { mountDir, remove = rm } = this.#options;
+    const { remove = rm } = this.#options;
     for (const discarded of this.#discarded) {
       if (this.#stopped) return;
       try {
@@ -508,7 +522,7 @@ export class LiveBase {
         if (
           own
             ? !this.#ownsCommitDirectory()
-            : !ownedSnapshotParent(dirname(mountDir))
+            : !ownedSnapshotParent(dirname(this.#sessionDirectory))
         )
           continue;
         const info = ownedDirectory(discarded);
@@ -523,9 +537,9 @@ export class LiveBase {
   }
 
   #ownsCommitDirectory(): boolean {
-    const { mountDir } = this.#options;
+    const { mountDir, guestReadable } = this.#options;
     return !!(
-      ownedSnapshotParent(dirname(mountDir)) &&
+      ownedSnapshotParent(dirname(mountDir), guestReadable === true) &&
       ownedDirectory(mountDir) &&
       ownedDirectory(this.#commits)
     );
@@ -558,8 +572,8 @@ export class LiveBase {
   }
 
   async #sweepSnapshots(): Promise<void> {
-    const { store, sessionId, mountDir } = this.#options;
-    const parent = dirname(mountDir);
+    const { store, sessionId } = this.#options;
+    const parent = dirname(this.#sessionDirectory);
     if (this.#stopped || !ownedSnapshotParent(parent)) return;
     const now = Date.now();
     for (const entry of await readdir(parent)) {
@@ -571,7 +585,7 @@ export class LiveBase {
         !discarded &&
         (!snapshotDirectoryId.test(entry) ||
           entry === sessionId ||
-          entry === basename(mountDir))
+          entry === basename(this.#sessionDirectory))
       )
         continue;
       if (!ownedSnapshotParent(parent)) return;
@@ -580,9 +594,11 @@ export class LiveBase {
         const info = ownedDirectory(path);
         if (!info || (info.mode & 0o777) !== 0o700) continue;
         if (!discarded) {
-          const previousSession = lstatSync(join(path, ".commits"), {
-            throwIfNoEntry: false,
-          })?.isDirectory();
+          const exported = join(path, "export");
+          const previousSession =
+            ownedDirectory(join(path, ".commits")) ||
+            (ownedDirectory(exported) &&
+              ownedDirectory(join(exported, ".commits")));
           const age = previousSession
             ? LIVE_BASE_GRACE_MS
             : LIVE_BASE_ORPHAN_MS;
