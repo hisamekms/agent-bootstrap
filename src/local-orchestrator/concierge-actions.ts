@@ -1,3 +1,5 @@
+import { failureGuide } from "./operator-attention.ts";
+
 // Temporary Concierge powers (ADR 0004). The human turns groups on in the
 // target's private local.json only. The host records each grant and each
 // authorized action before the side effect.
@@ -29,18 +31,26 @@ export type ConciergeActionBasis = (typeof CONCIERGE_ACTION_BASES)[number];
 
 export const CONCIERGE_REASON_LIMIT = 500;
 
-/**
- * Failures the Concierge may not retry or replace. Continuing past them would
- * release a credential-leak stop, handle secrets, or skip a host-side check.
- * Withdrawing such a Task stays allowed.
- */
-export const OPERATOR_ONLY_FAILURES: ReadonlySet<string> = new Set([
-  "credential-leak",
+// Secret and host-check failures that Workplace classes as host setup or a
+// plain retry, but that only the operator may clear.
+const operatorOnlyFailures: ReadonlySet<string> = new Set([
   "secret-test-required",
-  "config-tampered",
-  "volume-quarantined",
   "host-check-verification-required",
+  "host-check-tampered",
+  "host-check-fault",
 ]);
+
+/**
+ * Failures the Concierge may not retry, replace or withdraw. They include
+ * every failure Workplace asks the operator to investigate, such as a
+ * credential-leak stop, so these stay in the operator's attention list.
+ */
+export function operatorOnlyFailure(code: string | null | undefined) {
+  return (
+    !!code &&
+    (operatorOnlyFailures.has(code) || failureGuide(code).fix === "investigate")
+  );
+}
 
 export function isConciergeActionGroup(
   value: unknown,

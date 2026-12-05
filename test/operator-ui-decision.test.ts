@@ -8033,7 +8033,8 @@ test("Concierge actions show the audit and stop immediately without accepting a 
   );
   const root = panel.element as unknown as TestElement;
   const button = findAction("concierge-stop-actions", root)!;
-  assert.equal(button.disabled, true);
+  // Stopping is safe, so the button works before the state is known.
+  assert.equal(button.disabled, false);
   await panel.load();
   assert.equal(button.disabled, false);
   assert.match(root.textContent, /いま：オン（後始末）/);
@@ -8077,7 +8078,7 @@ test("Concierge actions show the audit and stop immediately without accepting a 
   assert.equal(button.disabled, true);
   assert.ok(
     root.textContent.includes(
-      "いま：オフ（Workplace で止めました。local.json の値を変えて Concierge を起動し直すと戻ります）",
+      "いま：オフ（Workplace で止めました。もう一度オンにするには、local.json を保存し直してから Concierge を再起動します）",
     ),
   );
   assert.equal(root.querySelectorAll("li").length, 2);
@@ -8103,7 +8104,15 @@ test("Concierge actions report read and stop failures and show an empty history"
     status.textContent,
     "Concierge の操作の記録を読み込めませんでした。",
   );
-  assert.equal(button.disabled, true);
+  // A failed read must not hide the stop.
+  assert.equal(button.disabled, false);
+  click("concierge-stop-actions", root);
+  await settle();
+  assert.equal(
+    status.textContent,
+    "止められませんでした。もう一度押してください。",
+  );
+  assert.equal(button.disabled, false);
 
   view = {
     state: { enabled: false, groups: [], source: null, at: null },

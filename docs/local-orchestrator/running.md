@@ -1129,19 +1129,22 @@ While `recovery` is on, the Concierge gets four more tools:
 
 - `retry_task` retries a failed Task within its retry limit. It cannot add a
   retry note or retry beyond the limit.
-- `preview_withdraw_task` and `withdraw_task` withdraw a Task with the
+- `preview_withdraw_task` and `withdraw_task` withdraw a failed Task with the
   preview's phrase and revision, only while other Tasks in the Goal remain.
   A withdrawal that would end the Goal stays with you.
 - `confirm_supersede` confirms the Concierge's own current
   `draft_supersede` draft by its digest. The host refuses a draft that adds
   or keeps human-review paths, adds `.github/`, `.gitmodules` or
-  `.gitattributes`, or whose text appears to exclude an added file. The
-  approval is recorded as a delegated answer with agent `concierge`.
+  `.gitattributes`, keeps a policy looser than the current Goal or project
+  policy, or whose text appears to exclude an added file. The approval is
+  recorded as a delegated answer with agent `concierge`.
 
-The Concierge cannot retry or replace a Task that failed with
-`credential-leak`, `secret-test-required`, `config-tampered`,
-`volume-quarantined` or `host-check-verification-required`. It can still
-withdraw it.
+The Concierge leaves a Task alone, with no retry, replacement or withdrawal,
+when Workplace asks you to investigate its failure (for example
+`credential-leak`, `config-tampered`, `volume-quarantined` or an unknown
+code) or when it failed with `secret-test-required`,
+`host-check-verification-required`, `host-check-tampered` or
+`host-check-fault`.
 
 Each call carries a reason of up to 500 characters and a `basis`
 (`operator-request` or `own-judgement`, the Concierge's own claim). Before
@@ -1156,16 +1159,19 @@ terminal. One signal covers every failure since the previous one. The host
 sends it only when the operator has not typed for two minutes, the input box
 is empty and the Concierge is quiet, and never in the handoff window before a
 recycle. `get_inbox` then reports `taskFailures` with the same `signalId` and
-the failed Tasks. The Concierge acts only on a matching ID and tells you what
-it did.
+the failed Tasks, once per signal. The Concierge acts only on a matching ID
+and tells you what it did.
 
 In Workplace, open **任せ方** and find **Concierge に任せる操作**. It shows
 whether the actions are on, lists **Concierge がしたこと** with each action's
 time, Task, result, reason and basis, and offers **Concierge の操作を止める**.
 The button turns every Concierge action off at once and records
-`concierge.actions-disabled`. The stop lasts until the `concierge.actions`
-value in `local.json` changes. To turn the same value on again, remove it,
-start the Concierge, then add it back and start the Concierge again.
+`concierge.actions-disabled`. It stays usable when the panel cannot load. The
+stop lasts across Concierge restarts and recycles until you save `local.json`
+again after the stop, with the same or a changed value, and restart the
+Concierge. Workplace has no resume button, because any process on the host can
+reach the operator socket and only `local.json` may widen the Concierge's
+authority.
 
 ## Use short Goal and Task refs
 

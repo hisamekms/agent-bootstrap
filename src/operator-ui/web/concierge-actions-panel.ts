@@ -56,7 +56,7 @@ export function conciergeActionsPanel(
           "label",
           textElement(
             "small",
-            "local.json の concierge.actions で人がオンにしたときだけ、Concierge が Task の後始末（やり直し・取り下げ・置き換えの確定）をします。オンに戻せるのは local.json だけです。",
+            "local.json の concierge.actions で人がオンにしたときだけ、Concierge が失敗した Task の後始末（やり直し・取り下げ・置き換えの確定）をします。止めるのはここから、オンにするのは local.json からです（Workplace からはオンにできません）。",
           ),
           effective,
         ),
@@ -72,8 +72,10 @@ export function conciergeActionsPanel(
   let busy = false;
   let revision = 0;
 
+  // Stopping is the safe direction, so the button stays usable while the
+  // state is unknown, for example after a failed read.
   function updateButton() {
-    stopButton.disabled = busy || !state?.enabled;
+    stopButton.disabled = busy || state?.enabled === false;
   }
 
   function actionRow(record: ConciergeActionRecord) {
@@ -111,7 +113,7 @@ export function conciergeActionsPanel(
       effective.textContent = state.enabled
         ? `いま：オン（${state.groups.map((name) => groupLabels[name]).join("・")}）`
         : state.source === "workplace"
-          ? "いま：オフ（Workplace で止めました。local.json の値を変えて Concierge を起動し直すと戻ります）"
+          ? "いま：オフ（Workplace で止めました。もう一度オンにするには、local.json を保存し直してから Concierge を再起動します）"
           : "いま：オフ";
       history.replaceChildren(
         ...(value.actions.length
@@ -132,7 +134,7 @@ export function conciergeActionsPanel(
   }
 
   async function stop() {
-    if (busy || !state?.enabled) return;
+    if (busy || state?.enabled === false) return;
     busy = true;
     revision++;
     status.textContent = "";

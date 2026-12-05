@@ -394,11 +394,11 @@ const actionTools = {
     ),
   ],
   preview_withdraw_task: [
-    "Preview withdrawing a registered or failed Task. Returns confirm and revision for withdraw_task, dependents, the Goal outcome and whether you may withdraw it.",
+    "Preview withdrawing a failed Task. Returns confirm and revision for withdraw_task, dependents, the Goal outcome and whether you may withdraw it.",
     schema({ taskId: idSchema }, ["taskId"]),
   ],
   withdraw_task: [
-    "Withdraw a Task with confirm and revision from preview_withdraw_task. A withdrawal that would end the Goal stays with the operator.",
+    "Withdraw a failed Task with confirm and revision from preview_withdraw_task. A withdrawal that would end the Goal, and Tasks stopped for the operator to investigate, stay with the operator.",
     schema(
       {
         taskId: idSchema,
@@ -704,6 +704,7 @@ function prepareTool(
         requireRecovery();
         const task = store.getTask(taskId);
         if (!task) return null;
+        store.assertConciergeMayHandle(task.id);
         const channel = authorize(
           "task.retry",
           task.id,
@@ -727,6 +728,7 @@ function prepareTool(
             title: escapeTerminalControls(dependent.title),
           })),
           conciergeMayWithdraw:
+            task.status === "failed" &&
             preview.dependents.length === 0 &&
             preview.goalOutcome === "others-remain",
         };
@@ -747,8 +749,10 @@ function prepareTool(
           throw new OrchestratorStoreError("confirmation-mismatch");
         if (preview.dependents.length)
           throw new OrchestratorStoreError("task-has-dependents");
-        if (preview.goalOutcome !== "others-remain")
+        // Recovery withdraws failed Tasks only, and never the last ones.
+        if (task.status !== "failed" || preview.goalOutcome !== "others-remain")
           throw new OrchestratorStoreError("concierge-action-refused");
+        store.assertConciergeMayHandle(task.id);
         const channel = authorize(
           "task.withdraw",
           task.id,
@@ -783,7 +787,7 @@ function prepareTool(
         const preview = store.previewSupersedeTask(task.id, request);
         if (preview.digest !== digest)
           throw new OrchestratorStoreError("confirmation-mismatch");
-        store.assertConciergeSupersede(preview);
+        store.assertConciergeSupersede(task.id, preview);
         if (scopeTree) {
           const goal = store.getGoal(task.goalId)!;
           await assertNoSlashlessDirectories(
@@ -1409,12 +1413,12 @@ async function callTool(
                 next: "Retry get_inbox to check the handoff again.",
               };
             }
-            // Present only while recovery actions are on and a task-failure
-            // signal was submitted in this session. The Concierge matches
+            // Present once after a task-failure signal is submitted in this
+            // session, while recovery actions are on. The Concierge matches
             // its signalId against the terminal message before acting.
             let taskFailures;
             try {
-              taskFailures = store.conciergeTaskFailureNotice(sessionId);
+              taskFailures = store.takeConciergeTaskFailureNotice(sessionId);
             } catch {
               taskFailures = { error: "read-failed" };
             }

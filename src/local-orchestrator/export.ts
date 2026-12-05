@@ -271,7 +271,12 @@ function eventFields(kind: unknown, data: Row) {
       };
     case "concierge.task-failure-signal":
       return {
-        outcome: known(data.outcome, ["pending", "submitted", "aborted"]),
+        outcome: known(data.outcome, [
+          "pending",
+          "submitted",
+          "aborted",
+          "delivered",
+        ]),
         abort_reason: known(data.reason, SIGNAL_ABORT_REASONS),
         tasks: nonnegativeInteger(data.tasks),
       };

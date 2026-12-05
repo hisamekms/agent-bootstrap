@@ -80,7 +80,7 @@ import { MAX_REVISIONS } from "../integration-journal.ts";
 import { strictSources } from "./proposal-screening.ts";
 import {
   CONCIERGE_ACTIONS,
-  OPERATOR_ONLY_FAILURES,
+  operatorOnlyFailure,
   isConciergeActionGroup,
   normalizeConciergeActionGroups,
   type ConciergeAction,
@@ -5115,7 +5115,7 @@ export class OrchestratorStore {
       const task = required(this.#task(key));
       const { id, ref } = task;
       const origin = this.#taskChangeOrigin(channel, "task.retry", id);
-      if (origin.kind === "actor") this.#assertConciergeMayContinue(task);
+      if (origin.kind === "actor") this.#assertConciergeMayHandle(task);
       if (task.retries !== expectedRetries)
         throw new OrchestratorStoreError("task-retry-changed");
       const job = this.#hostCheckJob();
@@ -5280,11 +5280,15 @@ export class OrchestratorStore {
         throw new OrchestratorStoreError("task-has-dependents");
       // A withdrawal that ends the Goal (complete or with no success) can
       // lead to publication, so it stays with the operator.
+      // The Concierge cleans up failures only, so it cannot retire a Goal's
+      // remaining Tasks one by one.
       if (
         origin.kind === "actor" &&
-        goalWithdrawalOutcome(current.progress, false) !== "others-remain"
+        (task.status !== "failed" ||
+          goalWithdrawalOutcome(current.progress, false) !== "others-remain")
       )
         throw new OrchestratorStoreError("concierge-action-refused");
+      if (origin.kind === "actor") this.#assertConciergeMayHandle(task);
       this.#setTaskStatus(task.id, "cancelled", "withdrawn", at);
       this.#run("INSERT INTO task_withdrawals VALUES (?, ?)", task.id, at);
       this.#event(at, "task.withdrawn", "task", task.id, { origin });
@@ -5732,8 +5736,8 @@ export class OrchestratorStore {
             .get(task.id, revision, preview.digest)
         )
           throw new OrchestratorStoreError("supersede-source-invalid");
-        this.#assertConciergeSupersede(preview);
-        this.#assertConciergeMayContinue(task);
+        this.#assertConciergeSupersede(task, preview);
+        this.#assertConciergeMayHandle(task);
       }
       if (
         (source === "concierge-draft" &&
@@ -5762,6 +5766,9 @@ export class OrchestratorStore {
         proposer,
         scope.ok,
       );
+      // The Concierge cannot approve its own loosening of a stricter policy.
+      if (origin.kind === "actor" && loosening.length)
+        throw new OrchestratorStoreError("concierge-action-refused");
       const setting: EffectivePolicy =
         policy.source === "invariant"
           ? policy
@@ -8486,10 +8493,18 @@ ${result.tail}`,
 
   /**
    * Record the private local.json grant when a Concierge session starts.
-   * A Workplace stop stays in force while the configured value is unchanged.
+   * A Workplace stop stays in force until local.json is saved after it or
+   * its value changes. `savedAt` is the file's modification time.
    */
-  recordConciergeActionsSetting(groups: readonly ConciergeActionGroup[]) {
-    if (!groups.every(isConciergeActionGroup)) throw new ContractError();
+  recordConciergeActionsSetting(
+    groups: readonly ConciergeActionGroup[],
+    savedAt?: number,
+  ) {
+    if (
+      !groups.every(isConciergeActionGroup) ||
+      (savedAt !== undefined && !Number.isFinite(savedAt))
+    )
+      throw new ContractError();
     const wanted = normalizeConciergeActionGroups(groups);
     return this.#write((at) => {
       const current = this.#latestConciergeActionsGrant();
@@ -8505,7 +8520,13 @@ ${result.tail}`,
           });
       } else if (
         !(current?.enabled && same) &&
-        !(current && !current.enabled && current.source === "workplace" && same)
+        !(
+          current &&
+          !current.enabled &&
+          current.source === "workplace" &&
+          same &&
+          !(savedAt !== undefined && savedAt > Date.parse(current.at))
+        )
       )
         this.#event(at, "concierge.actions-enabled", "project", "project", {
           source: "local",
@@ -8634,15 +8655,26 @@ ${result.tail}`,
   }
 
   /** Refuse a Concierge replacement that the operator must confirm. */
-  assertConciergeSupersede(preview: {
-    content: TaskContent;
-    scopeDelta: TaskScopeDelta;
-  }) {
-    this.#read(() => this.#assertConciergeSupersede(preview));
+  assertConciergeSupersede(
+    taskId: string,
+    preview: { content: TaskContent; scopeDelta: TaskScopeDelta },
+  ) {
+    const key = identifier(taskId);
+    this.#read(() => {
+      const task = required(this.#task(key));
+      this.#assertConciergeSupersede(task, preview);
+      this.#assertConciergeMayHandle(task);
+    });
   }
 
-  /** A failure that only the operator may retry or replace. */
-  #assertConciergeMayContinue(task: TaskRow) {
+  /** Refuse a failed Task that only the operator may retry or retire. */
+  assertConciergeMayHandle(taskId: string) {
+    const key = identifier(taskId);
+    this.#read(() => this.#assertConciergeMayHandle(required(this.#task(key))));
+  }
+
+  /** A failure that only the operator may retry, replace or withdraw. */
+  #assertConciergeMayHandle(task: TaskRow) {
     const status = this.#db
       .query<{ code: string | null }>(
         `SELECT json_extract(data, '$.code') AS code FROM events
@@ -8650,18 +8682,28 @@ ${result.tail}`,
            ORDER BY rowid DESC LIMIT 1`,
       )
       .get(task.id);
-    if (status?.code && OPERATOR_ONLY_FAILURES.has(status.code))
+    if (operatorOnlyFailure(status?.code))
       throw new OrchestratorStoreError("concierge-action-refused");
   }
 
-  /** Paths and warnings that keep a replacement with the operator. */
-  #assertConciergeSupersede(preview: {
-    content: TaskContent;
-    scopeDelta: TaskScopeDelta;
-  }) {
+  /** Paths, warnings and loosening that keep a replacement with the operator. */
+  #assertConciergeSupersede(
+    task: TaskRow,
+    preview: { content: TaskContent; scopeDelta: TaskScopeDelta },
+  ) {
     const { addedPaths, outsideGoalScope } = preview.scopeDelta;
-    const paths = [...new Set([...addedPaths, ...outsideGoalScope])];
+    // Include every path of the replacement, also those carried over.
+    const paths = [
+      ...new Set([
+        ...preview.content.paths,
+        ...addedPaths,
+        ...outsideGoalScope,
+      ]),
+    ];
+    const goal = this.#activeGoal(task.goalId);
     if (
+      requestedLoosening(this.#goalLayers(goal), preview.content.policies ?? {})
+        .length ||
       addedPaths.some(supersedePathNeedsCaution) ||
       (
         this.#readHumanReviewPaths?.matchPaths?.(paths) ??
@@ -8775,42 +8817,80 @@ ${result.tail}`,
     });
   }
 
+  #taskFailureNotice(sessionId: string) {
+    const grant = this.#latestConciergeActionsGrant();
+    if (!grant?.enabled || !grant.groups.includes("recovery")) return;
+    const row = this.#db
+      .query<{ data: string }>(
+        `SELECT data FROM events WHERE kind = 'concierge.task-failure-signal'
+           AND session_id = ? AND json_extract(data, '$.outcome') = 'submitted'
+           AND rowid > ?
+         ORDER BY rowid DESC LIMIT 1`,
+      )
+      .get(sessionId, grant.rowid);
+    if (!row) return;
+    const data = JSON.parse(row.data) as {
+      signalId: string;
+      taskIds: string[];
+    };
+    // A signal ID is valid for one inbox read, so an old ID cannot be replayed.
+    if (
+      this.#db
+        .query(
+          `SELECT 1 FROM events WHERE kind = 'concierge.task-failure-signal'
+             AND session_id = ? AND json_extract(data, '$.signalId') = ?
+             AND json_extract(data, '$.outcome') = 'delivered' LIMIT 1`,
+        )
+        .get(sessionId, data.signalId)
+    )
+      return;
+    const tasks = data.taskIds.flatMap((taskId) => {
+      const task = this.#task(taskId);
+      if (task?.status !== "failed") return [];
+      const status = this.#db
+        .query<{ code: string | null }>(
+          `SELECT json_extract(data, '$.code') AS code FROM events
+             WHERE subject_kind = 'task' AND subject_id = ? AND kind = 'task.status'
+             ORDER BY rowid DESC LIMIT 1`,
+        )
+        .get(task.id);
+      return [{ id: task.id, ref: task.ref, code: status?.code ?? null }];
+    });
+    return freeze({ signalId: data.signalId, tasks });
+  }
+
   /**
-   * The latest submitted task-failure signal in this session, with the Tasks
-   * it covers that are still failed. The Concierge matches its ID against the
-   * terminal message before it acts.
+   * The latest submitted task-failure signal in this session that the
+   * Concierge has not read yet, with the Tasks it covers that are still failed.
    */
   conciergeTaskFailureNotice(sessionId: string) {
     const id = identifier(sessionId);
-    return this.#read(() => {
-      const grant = this.#latestConciergeActionsGrant();
-      if (!grant?.enabled || !grant.groups.includes("recovery")) return;
-      const row = this.#db
-        .query<{ data: string }>(
-          `SELECT data FROM events WHERE kind = 'concierge.task-failure-signal'
-             AND session_id = ? AND json_extract(data, '$.outcome') = 'submitted'
-             AND rowid > ?
-           ORDER BY rowid DESC LIMIT 1`,
-        )
-        .get(id, grant.rowid);
-      if (!row) return;
-      const data = JSON.parse(row.data) as {
-        signalId: string;
-        taskIds: string[];
-      };
-      const tasks = data.taskIds.flatMap((taskId) => {
-        const task = this.#task(taskId);
-        if (task?.status !== "failed") return [];
-        const status = this.#db
-          .query<{ code: string | null }>(
-            `SELECT json_extract(data, '$.code') AS code FROM events
-               WHERE subject_kind = 'task' AND subject_id = ? AND kind = 'task.status'
-               ORDER BY rowid DESC LIMIT 1`,
-          )
-          .get(task.id);
-        return [{ id: task.id, ref: task.ref, code: status?.code ?? null }];
-      });
-      return freeze({ signalId: data.signalId, tasks });
+    return this.#read(() => this.#taskFailureNotice(id));
+  }
+
+  /**
+   * Return the unread notice once and record its delivery. The Concierge
+   * matches its ID against the terminal message before it acts.
+   */
+  takeConciergeTaskFailureNotice(sessionId: string) {
+    const id = identifier(sessionId);
+    if (!this.#read(() => this.#taskFailureNotice(id))) return;
+    return this.#write((at) => {
+      const notice = this.#taskFailureNotice(id);
+      if (!notice) return;
+      this.#event(
+        at,
+        "concierge.task-failure-signal",
+        "session",
+        id,
+        {
+          signalId: notice.signalId,
+          outcome: "delivered",
+          tasks: notice.tasks.length,
+        },
+        { sessionId: id },
+      );
+      return notice;
     });
   }
 

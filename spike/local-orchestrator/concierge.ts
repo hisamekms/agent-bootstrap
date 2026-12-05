@@ -26,6 +26,7 @@ import { GitIntegrationError } from "../../src/git-integration.ts";
 import { InstructionLayerError } from "../../src/instruction-layers.ts";
 import { execFile } from "node:child_process";
 import { access, readFile, realpath } from "node:fs/promises";
+import { statSync } from "node:fs";
 import { userInfo } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
@@ -837,6 +838,13 @@ async function launchConcierge(
           ...sessionOptions,
           lifetimeMs: lifetime * 60_000,
           conciergeActions: localConcierge?.actions ?? [],
+          // Saving local.json after a Workplace stop turns the grant on again.
+          conciergeActionsSavedAt: statSync(
+            join(configDirectory, "local.json"),
+            {
+              throwIfNoEntry: false,
+            },
+          )?.mtimeMs,
           repoRoot,
           target,
           onLiveBase(current) {

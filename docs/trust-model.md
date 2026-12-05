@@ -28,13 +28,15 @@ the target's private `local.json`
 widens the authority, never an agent: the user layer, the approved project
 declaration and the Concierge cannot set it, and the Concierge VM does not
 mount the configuration directory. With `recovery` on, the Concierge can
-retry a failed Task within its limit, withdraw a Task while other Tasks in
-its Goal remain, and confirm its own replacement draft. The host also wakes
+retry a failed Task within its limit, withdraw a failed Task while other
+Tasks in its Goal remain, and confirm its own replacement draft unless it
+keeps a looser policy. The host also wakes
 the Concierge after a Task failure, so a loop without a human (failure,
 signal, recovery) can run. Each action is recorded with its reason before
 the side effect and listed in Workplace, and the operator can stop all of
 them at once. Retry notes, retries beyond the limit, withdrawals that end a
-Goal, replacements touching human-review or caution paths, host checks,
+Goal, Tasks whose failure Workplace asks the operator to investigate,
+replacements touching human-review or caution paths, host checks,
 secrets, credential-leak stops, settings, publication and merging stay with
 the operator.
 

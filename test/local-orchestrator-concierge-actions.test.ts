@@ -14,6 +14,7 @@ import {
   conciergeCommand,
   conciergeRecoveryGuide,
 } from "../src/local-orchestrator/concierge.ts";
+import { operatorOnlyFailure } from "../src/local-orchestrator/concierge-actions.ts";
 import { createConciergeRecycleController } from "../src/local-orchestrator/concierge-recycle.ts";
 import {
   conciergeTerminalSize,
@@ -1012,12 +1013,22 @@ test("no task-failure signal outside auto mode", async (t) => {
   assert.equal(f.pasted().length, 0);
 });
 
-test("the Concierge cannot continue past a credential-leak or secret stop", async (t) => {
-  const { store, connect, register, failed } = fixture(t);
+test("the Concierge leaves stops for the operator to investigate", async (t) => {
+  const { store, connect, register, failed, sessionId } = fixture(t);
   failed();
   store.recordConciergeActionsSetting(["recovery"]);
   const client = connect();
-  for (const code of ["credential-leak", "secret-test-required"]) {
+  for (const code of [
+    // The Goal allows eight Tasks. Workplace's investigate class covers the
+    // rest, such as volume-quarantined and branch-collision.
+    "credential-leak",
+    "secret-test-required",
+    "config-tampered",
+    "unsafe-input-symlink",
+    "codex-auth",
+    "host-check-fault",
+    "some-future-code",
+  ]) {
     const taskId = register();
     assert.ok(store.claimTask(taskId));
     store.failTask(taskId, code as "no-changes");
@@ -1028,9 +1039,8 @@ test("the Concierge cannot continue past a credential-leak or secret stop", asyn
         ...intent,
       }),
       { isError: true, data: { code: "concierge-action-refused" } },
+      code,
     );
-    assert.equal(store.getTask(taskId)?.status, "failed");
-    // Withdrawing the stopped Task stays allowed.
     const preview = (await client.call("preview_withdraw_task", { taskId }))
       .data;
     assert.partialDeepStrictEqual(
@@ -1040,7 +1050,200 @@ test("the Concierge cannot continue past a credential-leak or secret stop", asyn
         revision: preview.revision,
         ...intent,
       }),
-      { isError: false, data: { status: "cancelled" } },
+      { isError: true, data: { code: "concierge-action-refused" } },
+      code,
     );
+    // The store refuses too, even with a recorded authorization.
+    const channel = store.authorizeConciergeAction({
+      sessionId,
+      callId: `call-${code}`,
+      action: "task.withdraw",
+      taskId,
+      binding: {},
+      reason: "withdraw",
+      basis: "own-judgement",
+    });
+    assert.throws(
+      () => store.withdrawTask(taskId, confirmation(store, taskId), channel),
+      { code: "concierge-action-refused" },
+    );
+    assert.equal(store.getTask(taskId)?.status, "failed", code);
   }
+});
+
+test("the Concierge withdraws only failed Tasks, so it cannot end a Goal step by step", async (t) => {
+  const { store, connect, register, failed, sessionId } = fixture(t);
+  const pending = register();
+  const failure = failed();
+  store.recordConciergeActionsSetting(["recovery"]);
+  const client = connect();
+  const preview = (
+    await client.call("preview_withdraw_task", { taskId: pending })
+  ).data;
+  assert.partialDeepStrictEqual(preview, {
+    goalOutcome: "others-remain",
+    conciergeMayWithdraw: false,
+  });
+  assert.partialDeepStrictEqual(
+    await client.call("withdraw_task", {
+      taskId: pending,
+      confirm: preview.confirm,
+      revision: preview.revision,
+      ...intent,
+    }),
+    { isError: true, data: { code: "concierge-action-refused" } },
+  );
+  const channel = store.authorizeConciergeAction({
+    sessionId,
+    callId: "call-1",
+    action: "task.withdraw",
+    taskId: pending,
+    binding: {},
+    reason: "withdraw",
+    basis: "own-judgement",
+  });
+  assert.throws(
+    () => store.withdrawTask(pending, confirmation(store, pending), channel),
+    { code: "concierge-action-refused" },
+  );
+  assert.equal(store.getTask(pending)?.status, "registered");
+  assert.equal(store.getTask(failure)?.status, "failed");
+});
+
+test("confirm_supersede refuses a replacement that keeps a policy loosening", async (t) => {
+  const { store, connect, goalId } = fixture(t);
+  const proposal = store.proposeTask(
+    { ...taskContent, goalId, policies: { integration: "agent" } },
+    { kind: "host" },
+  );
+  assert.equal(proposal.status, "pending");
+  const { taskId } = store.decide(proposal.id, {
+    decision: "approve",
+    answerer: { kind: "human" },
+    digest: proposal.digest,
+  });
+  assert.ok(taskId);
+  assert.ok(store.claimTask(taskId));
+  store.failTask(taskId, "no-changes");
+  store.recordConciergeActionsSetting(["recovery"]);
+  const client = connect();
+  const draft = await client.call("draft_supersede", {
+    taskId,
+    description: "Narrow the change",
+    addedFiles: [],
+  });
+  assert.equal(draft.isError, false, JSON.stringify(draft));
+  assert.partialDeepStrictEqual(
+    await client.call("confirm_supersede", {
+      taskId,
+      digest: draft.data.digest,
+      ...intent,
+    }),
+    { isError: true, data: { code: "concierge-action-refused" } },
+  );
+  assert.equal(store.getTask(taskId)?.status, "failed");
+});
+
+test("confirm_supersede refuses a replacement that keeps a human-review path", async (t) => {
+  const { store, connect, goalId } = fixture(t);
+  const proposal = store.proposeTask(
+    { ...taskContent, goalId, paths: ["src/x/a.ts", ".claude/settings.json"] },
+    { kind: "host" },
+  );
+  const { taskId } =
+    proposal.status === "registered"
+      ? proposal
+      : store.decide(proposal.id, {
+          decision: "approve",
+          answerer: { kind: "human" },
+          digest: proposal.digest,
+        });
+  assert.ok(taskId);
+  assert.ok(store.claimTask(taskId));
+  store.failTask(taskId, "no-changes");
+  store.recordConciergeActionsSetting(["recovery"]);
+  const client = connect();
+  const draft = await client.call("draft_supersede", {
+    taskId,
+    addedFiles: ["src/x/b.ts"],
+  });
+  assert.equal(draft.isError, false, JSON.stringify(draft));
+  assert.partialDeepStrictEqual(
+    await client.call("confirm_supersede", {
+      taskId,
+      digest: draft.data.digest,
+      ...intent,
+    }),
+    { isError: true, data: { code: "concierge-action-refused" } },
+  );
+});
+
+test("get_inbox reports a task-failure signal ID only once", async (t) => {
+  const { store, connect, failed, sessionId } = fixture(t);
+  store.recordConciergeActionsSetting(["recovery"]);
+  failed();
+  const client = connect();
+  const id = "e".repeat(32);
+  store.recordConciergeTaskFailureSignal(sessionId, id, "pending");
+  store.recordConciergeTaskFailureSignal(sessionId, id, "submitted");
+  assert.equal((await client.call("get_inbox")).data.taskFailures.signalId, id);
+  assert.equal(
+    Object.hasOwn((await client.call("get_inbox")).data, "taskFailures"),
+    false,
+  );
+  assert.equal(store.conciergeTaskFailureNotice(sessionId), undefined);
+  // A new failure brings a new ID.
+  failed();
+  const next = "f".repeat(32);
+  store.recordConciergeTaskFailureSignal(sessionId, next, "pending");
+  store.recordConciergeTaskFailureSignal(sessionId, next, "submitted");
+  assert.equal(
+    (await client.call("get_inbox")).data.taskFailures.signalId,
+    next,
+  );
+});
+
+test("saving local.json after a Workplace stop turns the same grant on again", (t) => {
+  const { store } = fixture(t);
+  store.recordConciergeActionsSetting(["recovery"]);
+  store.stopConciergeActions("operator-ui");
+  const stoppedAt = Date.parse(store.conciergeActionsState().at!);
+  // A recycle with the file unchanged since before the stop keeps it off.
+  store.recordConciergeActionsSetting(["recovery"], stoppedAt - 1000);
+  assert.equal(store.conciergeActionsEnabled("recovery"), false);
+  store.recordConciergeActionsSetting(["recovery"]);
+  assert.equal(store.conciergeActionsEnabled("recovery"), false);
+  store.recordConciergeActionsSetting(["recovery"], stoppedAt + 1000);
+  assert.equal(store.conciergeActionsEnabled("recovery"), true);
+  assert.throws(() =>
+    store.recordConciergeActionsSetting(["recovery"], Number.NaN),
+  );
+});
+
+test("operator-only failures follow Workplace's investigate class", () => {
+  for (const code of [
+    "credential-leak",
+    "config-tampered",
+    "volume-quarantined",
+    "unsafe-input-symlink",
+    "host-check-tampered",
+    "host-check-fault",
+    "integration-uncertain",
+    "branch-collision",
+    "human-review-required",
+    "codex-auth",
+    "secret-test-required",
+    "host-check-verification-required",
+    "not-a-known-code",
+  ])
+    assert.equal(operatorOnlyFailure(code), true, code);
+  for (const code of [
+    "no-changes",
+    "needs-scope",
+    "verification-failed",
+    "timed-out",
+    null,
+    undefined,
+  ])
+    assert.equal(operatorOnlyFailure(code), false, String(code));
 });
