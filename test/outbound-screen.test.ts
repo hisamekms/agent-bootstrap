@@ -9,7 +9,64 @@ import {
   builtInCredentialScanner,
   createCredentialScanner,
 } from "../src/local-orchestrator/credential-scan.ts";
-import { createOutboundScreen } from "../src/outbound-screen.ts";
+import {
+  createKnownSecretScreen,
+  createOutboundScreen,
+  outboundScreenOverlap,
+} from "../src/outbound-screen.ts";
+import { createSecretScreen } from "../src/secret-file.ts";
+
+test("the Concierge screen decodes uppercase, wrapped, and misaligned hex", async () => {
+  const value = Buffer.from("fixture-synthetic-secret-bytes-123456789");
+  const raw = createSecretScreen(value);
+  try {
+    const screen = createKnownSecretScreen(value, raw.matches);
+    const outbound = createOutboundScreen({ knownSecrets: [value] });
+    const hex = value.toString("hex");
+    const wrapped = hex.match(/.{1,60}/g)!.join("\r\n");
+    const misalignedWindow = "f" + value.subarray(3, 19).toString("hex") + "f";
+    assert.ok(screen(hex.toUpperCase()));
+    assert.ok(screen(wrapped));
+    assert.ok(screen(misalignedWindow));
+    assert.deepEqual(await outbound(wrapped), {
+      kind: "secret",
+      rule: "known-secret",
+    });
+    assert.equal(screen(Buffer.alloc(4096, 0)), false);
+    assert.equal(
+      screen("b" + value.subarray(3, 18).toString("hex") + "0"),
+      false,
+    );
+    const length = 4096;
+    assert.ok(
+      outboundScreenOverlap([Buffer.alloc(length)]) >=
+        2 * length + 2 * Math.ceil((2 * length) / 60),
+    );
+  } finally {
+    raw.close();
+  }
+});
+
+test("the Concierge screen checks the exact hex of short values", async () => {
+  const value = Buffer.from("fixture09");
+  const raw = createSecretScreen(value);
+  try {
+    const encoded = value
+      .toString("hex")
+      .toUpperCase()
+      .replace(/.{6}/g, "$&\n");
+    assert.ok(createKnownSecretScreen(value, raw.matches)(encoded));
+    assert.deepEqual(
+      await createOutboundScreen({
+        knownSecrets: [value],
+        includeShortSecrets: true,
+      })(encoded),
+      { kind: "secret", rule: "known-secret" },
+    );
+  } finally {
+    raw.close();
+  }
+});
 
 const screen = createOutboundScreen({ knownSecrets: [] });
 const github = "ghp_" + "M".repeat(36);

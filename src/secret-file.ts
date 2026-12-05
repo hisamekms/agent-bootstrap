@@ -9,6 +9,9 @@ import { isSafeCredentialVariable } from "./sandbox-runtime.ts";
 
 export const SECRET_FILE_PORT = 5001;
 export const SECRET_FILE_DEADLINE_MS = 30_000;
+/** Concierge setup installs guest packages and validates and prepares the
+ * persistent configuration tree before connecting for one-shot delivery. */
+export const CONCIERGE_SECRET_DEADLINE_MS = 120_000;
 export const SECRET_TOOL_DIRS = {
   home: "/home/agent/run/home",
   config: "/home/agent/run/config",

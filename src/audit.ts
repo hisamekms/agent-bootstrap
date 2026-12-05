@@ -31,6 +31,7 @@ import {
   isSafeCredentialVariable,
 } from "./sandbox-runtime.ts";
 import { PROFILE_NAMES, type ProfileName } from "./sandbox-profiles.ts";
+import { OUTBOUND_CREDENTIAL_RULES } from "./outbound-screen.ts";
 
 interface AuditMount {
   readonly name: string;
@@ -65,6 +66,17 @@ export const SECRET_LEAK_SINKS = [
   "host-api",
 ] as const;
 export type SecretLeakSink = (typeof SECRET_LEAK_SINKS)[number];
+export type HostApiSecretRefusal =
+  | {
+      readonly event: "secret-leak-suspected";
+      readonly sink: "host-api";
+      readonly variable: string;
+    }
+  | {
+      readonly event: "credential-pattern-suspected";
+      readonly sink: "host-api";
+      readonly rule: string;
+    };
 
 export const researchStandbyDiscardReasons = [
   "idle",
@@ -81,6 +93,7 @@ export type ResearchStandbyDiscardReason =
 
 type AuditDetail =
   | EnvironmentEvidence
+  | Extract<HostApiSecretRefusal, { event: "credential-pattern-suspected" }>
   | {
       readonly event: "research.standby.created";
       readonly sandboxId: string;
@@ -1021,12 +1034,24 @@ function parseAuditDetail(
     kind === "operation.requested" &&
     operation === "sandbox.exec"
   ) {
-    const { event, variable, delivery, sink } = dataFields(value, [
+    const { event, variable, delivery, sink, rule } = dataFields(value, [
       "event",
       "variable",
       "delivery",
       "sink",
+      "rule",
     ]);
+    if (event === "credential-pattern-suspected") {
+      if (
+        role !== "Concierge" ||
+        sink !== "host-api" ||
+        Object.hasOwn(value as object, "variable") ||
+        Object.hasOwn(value as object, "delivery")
+      )
+        return invalidEvent();
+      return { event, sink, rule: enumField(rule, OUTBOUND_CREDENTIAL_RULES) };
+    }
+    if (Object.hasOwn(value as object, "rule")) return invalidEvent();
     if (!isSafeCredentialVariable(variable)) return invalidEvent();
     if (
       event === "secret.served" &&

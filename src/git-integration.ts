@@ -28,6 +28,7 @@ export type GitIntegrationCode =
   | "invalid-input"
   | "unsafe-repository"
   | "unsafe-input-symlink"
+  | "unsafe-snapshot-git-entry"
   | "snapshot-too-large"
   | "invalid-object"
   | "invalid-candidate"
@@ -42,13 +43,22 @@ export type GitIntegrationCode =
   | "non-fast-forward"
   | "already-exported";
 
+export const unsafeSnapshotGitEntryNext =
+  "Remove the .git entry from the target commit and retry with a corrected commit.";
+
 export class GitIntegrationError extends Error {
   readonly code: GitIntegrationCode;
   readonly cleanupFailed: boolean;
 
   constructor(code: GitIntegrationCode, cleanupFailed = false) {
+    const next =
+      code === "unsafe-input-symlink"
+        ? unsafeInputSymlinkNext
+        : code === "unsafe-snapshot-git-entry"
+          ? unsafeSnapshotGitEntryNext
+          : undefined;
     super(
-      `Local Git integration: ${code}${cleanupFailed ? "; cleanup failed" : ""}${code === "unsafe-input-symlink" ? `. ${unsafeInputSymlinkNext}` : ""}`,
+      `Local Git integration: ${code}${cleanupFailed ? "; cleanup failed" : ""}${next ? `. ${next}` : ""}`,
     );
     this.name = "GitIntegrationError";
     this.code = code;

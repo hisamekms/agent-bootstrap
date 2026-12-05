@@ -223,7 +223,10 @@ credential's `secretEnv.<VAR>` grant in private configuration.
 Once the Concierge self-test is available, run
 `agent-bootstrap secrets test <VAR> --target <path>` and confirm the
 Concierge pass before starting. Use `--continue` for the same target if you
-kept the history. The host will scan the entire dedicated volume under an
+kept the history. The first secret-file start may have no history for
+`/repo` in the dedicated mount. When `--continue` finds no conversation
+file with content under `projects/-repo`, the launcher prints a notice and
+starts a new conversation. The host will scan the entire dedicated volume under an
 exclusive lease and refuse incomplete scans. Files are screened in overlapping
 chunks of up to 64 KiB, each with deterministic decode and operation budgets.
 The overlap covers the delivered credentials and their directly indexed
@@ -238,6 +241,11 @@ parent traversal can reach only the link's own ancestors in that directory.
 Each scan has a 2 GiB total budget for file data, relative paths and symlink
 targets, a 200,000-entry limit and a 30-minute overall deadline. The private
 volume lock database records scan starts, results and quarantine reasons.
+Operator-managed configuration can stay if it is not replaced, rewritten or
+removed during the lease. The fingerprint covers the device, inode, size,
+modification time and entry type. Guest setup may correct ownership and
+permissions, which the post-scan does not treat as a change. Any other new or
+changed configuration entry quarantines the volume as `planted-config`.
 Result rows include entries examined, bytes
 screened (counting overlapping file data once) and scan duration in milliseconds.
 Post-scan result rows also record the finish mode as `unarmed` or `delivered`.

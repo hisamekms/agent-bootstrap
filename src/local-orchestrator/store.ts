@@ -395,6 +395,7 @@ export const SESSION_BASE_FAILURE_CODES = [
   "base-authorization-failed",
   "snapshot-failed",
   "snapshot-too-large",
+  "unsafe-snapshot-git-entry",
   "snapshot-record-failed",
   ...INSTRUCTION_LAYER_CODES,
 ] as const;

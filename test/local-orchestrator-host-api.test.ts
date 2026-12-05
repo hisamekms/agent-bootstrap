@@ -405,7 +405,7 @@ for (const granted of [false, true]) {
       screen.close();
       value.fill(0);
     });
-    const suspected: string[] = [];
+    const suspected: unknown[] = [];
     const received: string[] = [];
     const delivery = {
       variable: "FIXTURE_TOKEN",
@@ -417,9 +417,9 @@ for (const granted of [false, true]) {
       secretFile: {
         research: granted,
         delivery: () => delivery,
-        recordLeak(variable) {
+        recordRefusal(detail) {
           if (auditFails) throw new Error("unavailable");
-          suspected.push(variable);
+          suspected.push(detail);
         },
       },
       research: {
@@ -470,7 +470,14 @@ for (const granted of [false, true]) {
         data: { code: "credential-leak" },
       },
     );
-    assert.deepEqual(suspected, Array(6).fill("FIXTURE_TOKEN"));
+    assert.deepEqual(
+      suspected,
+      Array(6).fill({
+        event: "secret-leak-suspected",
+        sink: "host-api",
+        variable: "FIXTURE_TOKEN",
+      }),
+    );
     assert.deepEqual(received, granted ? [plain.question] : []);
     assert.equal(plannerCalls.length, 0);
     assert.equal(
@@ -533,6 +540,34 @@ for (const granted of [false, true]) {
       );
       assert.equal(suspected.length, 7);
     }
+    auditFails = false;
+    const credential = "ghp_" + "M".repeat(36);
+    assert.deepEqual(
+      await client.call("request_planner", {
+        mode: "goal-design",
+        brief: credential,
+      }),
+      { isError: true, data: { code: "credential-leak" } },
+    );
+    assert.deepEqual(suspected.at(-1), {
+      event: "credential-pattern-suspected",
+      sink: "host-api",
+      rule: "github-token",
+    });
+    assert.equal(JSON.stringify(suspected).includes(credential), false);
+    assert.deepEqual(
+      await client.call("request_planner", {
+        mode: "goal-design",
+        brief: credential + " " + piece.toString("hex"),
+      }),
+      { isError: true, data: { code: "credential-leak" } },
+    );
+    assert.deepEqual(suspected.at(-1), {
+      event: "secret-leak-suspected",
+      sink: "host-api",
+      variable: "FIXTURE_TOKEN",
+    });
+    assert.equal(plannerCalls.length, 0);
   });
 }
 

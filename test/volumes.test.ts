@@ -11,12 +11,13 @@ import {
   mkdirSync,
   mkdtempSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test, { type TestContext } from "node:test";
 import {
@@ -995,6 +996,111 @@ test("Concierge clears the pending quarantine after an unarmed start if the full
   writeFileSync(join(volume.mount, "outside-history"), `ghp_${"b".repeat(36)}`);
   await assert.rejects(retry.finish("unarmed"), /credential-pattern/);
   assert.equal(volume.status().quarantine, "credential-pattern");
+});
+
+for (const [path, kind] of [
+  ["CLAUDE.md", "file"],
+  ["settings.json", "file"],
+  ["commands/x.md", "file"],
+  ["plugins", "directory"],
+  ["hooks", "directory"],
+  ["projects/-repo/CLAUDE.md", "file"],
+  ["projects/-alias", "link"],
+  ["projects/-repo/deep/SeTTingsFixture.JsOn~old", "file"],
+  ["ClAuDe.Md.backup", "file"],
+  ["unknown-file", "file"],
+  ["settings.json", "link"],
+  ["projects/-repo/hooks/x.md", "changed"],
+  ["settings.json", "recreated"],
+  ["settings.json", "removed"],
+] as const) {
+  test(`Concierge quarantines planted config at ${path} (${kind})`, async (t) => {
+    const { volume: makeVolume } = fixture(t);
+    const volume = makeVolume();
+    volume.init();
+    const root = join(volume.mount, "history");
+    const entry = join(root, path);
+    if (kind === "changed" || kind === "recreated" || kind === "removed") {
+      mkdirSync(root, { mode: 0o700 });
+      mkdirSync(dirname(entry), { recursive: true });
+      writeFileSync(entry, "{}");
+    }
+    const lease = await leaseConciergeVolume(volume, "history", {
+      ensureAudit: audit,
+    });
+    mkdirSync(dirname(entry), { recursive: true });
+    if (kind === "directory") mkdirSync(entry);
+    else if (kind === "link") symlinkSync("history.jsonl", entry);
+    else if (kind === "removed") rmSync(entry);
+    else {
+      if (kind === "recreated") {
+        renameSync(entry, join(root, "settings.json.previous"));
+        writeFileSync(entry, "{}");
+        rmSync(join(root, "settings.json.previous"));
+      } else writeFileSync(entry, "fixture");
+    }
+    await assert.rejects(lease.finish([fixtureSecret]), {
+      code: "volume-quarantined",
+      message: /planted-config/,
+    });
+    using db = volumeEvents(volume);
+    assert.deepEqual(
+      db
+        .query(
+          "SELECT reason FROM concierge_scan_audit WHERE event = 'quarantine'",
+        )
+        .all(),
+      [{ reason: "planted-config" }],
+    );
+  });
+}
+
+test("Concierge permits unchanged operator configuration and ordinary CLI writes", async (t) => {
+  const { volume: makeVolume } = fixture(t);
+  const volume = makeVolume();
+  volume.init();
+  const root = join(volume.mount, "history");
+  mkdirSync(root, { mode: 0o700 });
+  writeFileSync(join(root, "settings.json"), "{}");
+  const lease = await leaseConciergeVolume(volume, "history", {
+    ensureAudit: audit,
+  });
+  mkdirSync(join(root, ".claude.json.lock"));
+  // The guest launcher may correct the mode of an operator-kept entry.
+  chmodSync(join(root, "settings.json"), 0o600);
+  for (const path of [
+    "projects/-repo/conversation-id.jsonl",
+    "projects/-repo/memory/MEMORY.md",
+    "todos/x.json",
+    "history.jsonl",
+    ".claude.json",
+    ".claude.json.backup.123",
+    ".claude.json.42.abc123.tmp",
+  ]) {
+    const entry = join(root, path);
+    mkdirSync(dirname(entry), { recursive: true });
+    writeFileSync(entry, "{}");
+  }
+  await lease.finish([fixtureSecret]);
+  assert.equal(volume.status().quarantine, undefined);
+});
+
+test("Concierge watches the effective configuration behind an operator-kept symlink", async (t) => {
+  const { volume: makeVolume } = fixture(t);
+  const volume = makeVolume();
+  volume.init();
+  const root = join(volume.mount, "history");
+  mkdirSync(root, { mode: 0o700 });
+  mkdirSync(join(root, "projects/-repo"), { recursive: true });
+  const target = join(root, "projects/-repo/shared.json");
+  writeFileSync(target, "{}");
+  symlinkSync("projects/-repo/shared.json", join(root, "settings.json"));
+  const options = { ensureAudit: audit };
+  const original = await leaseConciergeVolume(volume, "history", options);
+  await original.finish("unarmed");
+  const lease = await leaseConciergeVolume(volume, "history", options);
+  writeFileSync(target, '{ "fixture": true }');
+  await assert.rejects(lease.finish("unarmed"), /planted-config/);
 });
 
 test("Concierge deadline quarantines an incomplete unarmed scan and records progress", async (t) => {

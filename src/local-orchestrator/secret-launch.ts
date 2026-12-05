@@ -1,3 +1,4 @@
+import type { SandboxProfile } from "../sandbox-profiles.ts";
 import type { Config, SecretActor } from "../config/layers.ts";
 import type { ClaudeCodeAuth } from "../claude-code.ts";
 import { ConfigError } from "../config/messages.ts";
@@ -31,7 +32,7 @@ export function requireConciergeSecretLaunch(
   config: SecretConfig,
   auth: ClaudeCodeAuth["mode"],
   state: string,
-  image?: string,
+  profile?: SandboxProfile,
 ) {
   const variable = secretVariable(config, "Concierge");
   if (!variable) return;
@@ -41,7 +42,7 @@ export function requireConciergeSecretLaunch(
       "Secret grants require claude.auth to be external.",
       "Select external mode or remove the grant and retry.",
     );
-  if (!hasConciergeSecretTestPass(config, state, variable, image))
+  if (!hasConciergeSecretTestPass(config, state, variable, profile))
     throw new ConciergeSecretTestUnavailable(variable);
   return variable;
 }
@@ -128,7 +129,10 @@ export async function withActorSecret<T>(
   }) => Promise<T>,
   read = readKeychainSecret,
   retain?: (service: string, value: Uint8Array) => () => void,
-  concierge?: { image: string; openDelivery?: typeof openSecretFileDelivery },
+  concierge?: {
+    profile: SandboxProfile;
+    openDelivery?: typeof openSecretFileDelivery;
+  },
 ): Promise<T> {
   const key = `secretEnv.${variable}`;
   const grant = config.secretEnv?.[variable];
@@ -140,7 +144,7 @@ export async function withActorSecret<T>(
       "Define the secret in the user configuration.",
     );
   if (concierge) {
-    if (!hasConciergeSecretTestPass(config, state, variable, concierge.image))
+    if (!hasConciergeSecretTestPass(config, state, variable, concierge.profile))
       throw new ConciergeSecretTestUnavailable(variable);
   } else {
     requireActorSecretTest(config, state, variable, baseImage, target);

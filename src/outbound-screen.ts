@@ -13,6 +13,8 @@ export type OutboundVerdict =
   | { kind: "suspicious"; rule: string };
 
 export const OUTBOUND_SCREEN_MAX_INPUT_BYTES = 64 * 1024;
+/** Bump whenever the Concierge terminal or Host API screens change. */
+export const CONCIERGE_SCREEN_VERSION: number = 1;
 const maxDecodedBytes = 256 * 1024;
 // Budget for the additional views generated from escaped transcript text and
 // the four base64 alignments of a pasted image.
@@ -44,7 +46,8 @@ export function outboundScreenOverlap(knownSecrets: readonly Uint8Array[]) {
       length,
       4 * Math.ceil(length / 3),
       8 * Math.ceil(length / 5),
-      2 * length,
+      // xxd -p wraps at 60 columns. Allow CRLF and a partial first line.
+      2 * length + 2 * Math.ceil((2 * length) / 60),
       3 * length,
       4 * length + 1,
       "\\u{10ffff}".length * length,
@@ -80,6 +83,21 @@ const compactTokenPatterns = [
     /-----BEGIN(?:[A-Z0-9]+)?PRIVATEKEY-----(?:(?:MII|b3BlbnNzaC1rZXktdjE)[A-Za-z0-9+/]{13,}|[A-Za-z0-9+/]{16,}={0,2}-----END(?:[A-Z0-9]+)?PRIVATEKEY-----)/,
   ],
 ] as const;
+export const OUTBOUND_CREDENTIAL_RULES: readonly string[] = Object.freeze([
+  ...new Set([
+    ...[
+      ...distinctiveTokenPatterns,
+      ...tokenPatterns,
+      ...compactTokenPatterns,
+    ].map(([rule]) => rule),
+    "bearer-token",
+    "high-entropy",
+    "credential-leak",
+    "screen-error",
+    "decode-budget",
+    "too-large",
+  ]),
+]);
 const messageTokenPatterns = distinctiveTokenPatterns.map(
   ([rule, pattern]) => [rule, new RegExp(pattern.source, "i")] as const,
 );
@@ -516,12 +534,12 @@ function indexKnownSecrets(secrets: readonly Uint8Array[], minimum: number) {
   return {
     matches,
     matchesEncoding(text: string, checkBudget: () => void) {
-      if (!encodings.size) return false;
+      if (!encodings.size && !foldedEncodings.size) return false;
       for (const [run] of text.matchAll(/[a-z0-9+/_-]{16,}/gi)) {
         if (matchesEncodedRun(run, encodings, checkBudget)) return true;
       }
       for (const [run] of text.matchAll(
-        /[a-f0-9]{24,}|(?:%[a-f0-9]{2}){12,}/gi,
+        /[a-f0-9]{16,}|(?:%[a-f0-9]{2}){12,}/gi,
       )) {
         if (matchesEncodedRun(run.toLowerCase(), foldedEncodings, checkBudget))
           return true;
@@ -540,6 +558,11 @@ export function createKnownSecretScreen(
   const known = indexKnownSecrets([secret], 1);
   const minBase64Length = Math.ceil(
     (Math.min(secret.length, windowBytes) * 4) / 3,
+  );
+  // A 16-byte window needs 32 digits. Shorter values still get an exact check.
+  const hexRuns = new RegExp(
+    `[a-f0-9]{${2 * Math.max(1, Math.min(secret.length, windowBytes))},}`,
+    "g",
   );
   return (input: string | Uint8Array) => {
     const bytes =
@@ -560,6 +583,17 @@ export function createKnownSecretScreen(
         if (matches(percent)) return true;
       } finally {
         percent.fill(0);
+      }
+    }
+    const compact = encoded.toLowerCase().replace(/\s+/g, "");
+    for (const [run] of compact.matchAll(hexRuns)) {
+      for (let offset = 0; offset < 2; offset++) {
+        const decoded = Buffer.from(run.slice(offset), "hex");
+        try {
+          if (matches(decoded)) return true;
+        } finally {
+          decoded.fill(0);
+        }
       }
     }
     for (const [run] of encoded.matchAll(/[a-z0-9+/_-]{2,}/gi)) {

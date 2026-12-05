@@ -456,21 +456,15 @@ export function claudeConciergeSecretSetup(configPath: string): string {
     chown agent:agent "$claude_home" "$claude_tmp"
     test -d "$claude_config"
     test ! -L "$claude_config"
-    bash -o pipefail -ec '
-      device=$(stat -c %d -- "$1")
-      find "$1" -xdev -print0 | while IFS= read -r -d "" path; do
-        test "$(stat -c %d -- "$path")" = "$device" || exit 1
-        if test ! -L "$path"; then
-          if test -d "$path"; then
-            chmod 700 -- "$path"
-          else
-            test -f "$path" && test "$(stat -c %h -- "$path")" = 1 || exit 1
-            chmod 600 -- "$path"
-          fi
-        fi
-        chown -h agent:agent -- "$path"
-      done
-    ' setup-config "$claude_config"
+    # A pruned find can still see the mountpoint itself. Reject nested mounts
+    # from mountinfo, including empty mounts and same-device bind mounts.
+    awk -v prefix="$claude_config/" 'index($5, prefix) == 1 { exit 1 }' /proc/self/mountinfo
+    invalid=$(find "$claude_config" -xdev \\( \\( -type f -links +1 \\) -o \\( ! -type f ! -type d ! -type l \\) \\) -print)
+    test -z "$invalid"
+    # Change only metadata that differs from the expected owner and mode.
+    find "$claude_config" -xdev \\( ! -user agent -o ! -group agent \\) -exec chown -h agent:agent {} +
+    find "$claude_config" -xdev -type d ! -perm 0700 -exec chmod 700 {} +
+    find "$claude_config" -xdev -type f ! -perm 0600 -exec chmod 600 {} +
     /bin/busybox su -s /bin/sh -c 'test -d /repo/current && test -r /repo/current && test -x /repo/current' -- agent
     ${secretMountSetup}
 `;

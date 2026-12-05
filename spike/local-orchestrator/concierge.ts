@@ -26,7 +26,10 @@ import {
 import { ActorConfigError, ConfigError } from "../../src/config/messages.ts";
 import { MsbHomeError, requireMsbHome } from "../../src/config/msb-home.ts";
 import { driftWarning } from "../../src/config/projects.ts";
-import { GitIntegrationError } from "../../src/git-integration.ts";
+import {
+  GitIntegrationError,
+  unsafeSnapshotGitEntryNext,
+} from "../../src/git-integration.ts";
 import { InstructionLayerError } from "../../src/instruction-layers.ts";
 import { execFile } from "node:child_process";
 import { access, readFile, realpath } from "node:fs/promises";
@@ -194,7 +197,9 @@ export function conciergeFailure(stage: string, error: unknown): string {
       `git-integration/${error.code}`,
       error.code === "unsafe-input-symlink"
         ? unsafeInputSymlinkNext
-        : "Check the target checkout and local main, then run agent-bootstrap help troubleshoot.",
+        : error.code === "unsafe-snapshot-git-entry"
+          ? unsafeSnapshotGitEntryNext
+          : "Check the target checkout and local main, then run agent-bootstrap help troubleshoot.",
     );
   if (error instanceof OrchestratorStoreError)
     return withCause(
@@ -349,16 +354,18 @@ async function launchConcierge(
     profileLock,
     layers.config.profileResources,
   );
-  const conciergeImage = profileLock.profiles.concierge?.image;
+  const conciergeProfile = profiles.has("concierge")
+    ? profiles.get("concierge")
+    : undefined;
   const conciergeVariable = volumeShell
     ? undefined
     : requireConciergeSecretLaunch(
         effective.config,
         auth.mode,
         userStateDirectory(target.env),
-        conciergeImage,
+        conciergeProfile,
       );
-  if (!conciergeImage)
+  if (!conciergeProfile)
     throw new Error("The profile lock must include the Concierge image");
   setStage("configure Concierge");
   const model = resolveClaudeModel(effective);
@@ -751,7 +758,7 @@ async function launchConcierge(
           effective.config,
           userStateDirectory(target.env),
           baseImage,
-          conciergeImage,
+          conciergeProfile,
         ),
       ...(scan ? { scan } : {}),
     };
@@ -802,17 +809,13 @@ async function launchConcierge(
             void researchForSession.refreshStandby();
           },
           retainSecret,
-          recordSecretLeak(invocationId, variable) {
+          recordSecretRefusal(invocationId, detail) {
             return audit.append({
               invocationId,
               kind: "operation.requested",
               operation: "sandbox.exec",
               role: "Concierge",
-              detail: {
-                event: "secret-leak-suspected",
-                variable,
-                sink: "host-api",
-              },
+              detail,
             });
           },
           snapshot: snapshotConciergeRepo,
@@ -850,7 +853,7 @@ async function launchConcierge(
             },
           }),
           baseImage,
-          conciergeImage,
+          conciergeProfile,
           ...(effective.config.environment?.enabled
             ? {
                 taskEnvironment: {

@@ -489,6 +489,40 @@ function debugArgs(spec: SandboxSpec): string[] {
   ]);
 }
 
+export const CONCIERGE_MCP_PORT = 5000;
+
+function conciergeInteractiveArgs(
+  hostPath: string,
+  port: number,
+  snapshotDir: string,
+) {
+  return [
+    "--vsock",
+    `${hostPath}:${port}`,
+    "--mount-dir",
+    `${snapshotDir}:/repo:ro`,
+  ];
+}
+
+function secretSocketArgs(path: string) {
+  return ["--vsock", `${path}:${SECRET_FILE_PORT}`];
+}
+
+export function conciergeSecretChannelArgs(paths: {
+  readonly hostPath: string;
+  readonly snapshotDir: string;
+  readonly secretSocket: string;
+}) {
+  return [
+    ...conciergeInteractiveArgs(
+      paths.hostPath,
+      CONCIERGE_MCP_PORT,
+      paths.snapshotDir,
+    ),
+    ...secretSocketArgs(paths.secretSocket),
+  ];
+}
+
 function interactiveArgs(spec: SandboxSpec): string[] {
   const { interactive } = spec;
   if (interactive === undefined) {
@@ -533,7 +567,6 @@ function interactiveArgs(spec: SandboxSpec): string[] {
       invalid();
   if (Buffer.byteLength(hostPath) >= 100 || port < 1024) invalid();
   boundedInteger(port, 65_535);
-  const namedMount: string[] = [];
   if ("secretFile" in interactive) {
     if (
       interactive.secretFile !== true ||
@@ -545,17 +578,17 @@ function interactiveArgs(spec: SandboxSpec): string[] {
       spec.mounts[0]?.readOnly !== false ||
       spec.claudeSecretSocket === undefined ||
       spec.claudeSecretSocket === hostPath ||
-      port !== 5000
+      port !== CONCIERGE_MCP_PORT
     )
       invalid();
-  } else {
-    checkVolumeName(interactive.stateVolume);
-    namedMount.push("--mount-named", `${interactive.stateVolume}:/state`);
+    return conciergeInteractiveArgs(hostPath, port, snapshotDir);
   }
+  checkVolumeName(interactive.stateVolume);
   return [
     "--vsock",
     `${hostPath}:${port}`,
-    ...namedMount,
+    "--mount-named",
+    `${interactive.stateVolume}:/state`,
     "--mount-dir",
     `${snapshotDir}:/repo:ro`,
   ];
@@ -612,7 +645,7 @@ function secretFileArgs(spec: SandboxSpec): string[] {
     (!concierge && (spec.interactive || spec.mounts?.length))
   )
     invalid();
-  return ["--vsock", `${path}:${SECRET_FILE_PORT}`];
+  return secretSocketArgs(path);
 }
 
 function checkSecretSocket(path: string) {

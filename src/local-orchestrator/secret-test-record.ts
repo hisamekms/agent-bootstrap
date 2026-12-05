@@ -17,6 +17,11 @@ import {
   type Config,
 } from "../config/layers.ts";
 import { ALPINE_3_23 } from "../image-recipes.ts";
+import { SECRET_FILE_PLAIN_EGRESS } from "../egress-policy.ts";
+import { conciergeSecretChannelArgs } from "../microsandbox.ts";
+import { CONCIERGE_SCREEN_VERSION } from "../outbound-screen.ts";
+import type { SandboxProfile } from "../sandbox-profiles.ts";
+import { conciergeCommand } from "./concierge-command.ts";
 import { isSafeCredentialVariable } from "../sandbox-runtime.ts";
 import {
   RESEARCH_MCP_BASE_URL,
@@ -100,14 +105,16 @@ export const conciergeSecretTestMissing =
 export const conciergeSecretTestNext =
   "Wait for the Concierge self-test command, or remove the Concierge grant and restore the previous authentication configuration.";
 
-function conciergeContainment(
+export function conciergeContainmentInputs(
   config: SecretCommitConfig,
   variable: string,
-  image: string | undefined,
-): string | undefined {
+  profile: SandboxProfile | undefined,
+) {
   if (
-    !image ||
-    !/^localhost\/agent-bootstrap\/concierge@sha256:[0-9a-f]{64}$/.test(image)
+    !profile ||
+    !/^localhost\/agent-bootstrap\/concierge@sha256:[0-9a-f]{64}$/.test(
+      profile.image,
+    )
   )
     return;
   const mounts = Object.entries(config.mounts ?? {});
@@ -124,34 +131,69 @@ function conciergeContainment(
     return;
   const grant = config.secretEnv?.[variable];
   if (!grant?.actors.includes("Concierge")) return;
-  return createHash("sha256")
-    .update(
-      JSON.stringify({
-        actor: "Concierge",
-        image,
-        cli: CLAUDE_CODE_BUILDS.alpine.sha256,
-        packages: [...CLAUDE_CODE_GUEST_PACKAGES, ...SECRET_FILE_PACKAGES],
-        mount: {
-          name,
-          volume: mount.volume,
-          dir: mount.dir,
-          path: mount.path,
-          mode: mount.mode,
-        },
-        tools: CLAUDE_CONCIERGE_SECRET_TOOLS,
-        research: grant.research === true,
-        researchToolTimeoutMs: RESEARCH_TOOL_TIMEOUT_MS,
-        relay: { orchestrator: orchestratorMcp, bash: false },
-        launcher: claudeConciergeSecretLauncherTemplate(),
-        settings: managedClaudeSettings(
-          "Concierge",
-          true,
-          [mount.path],
-          "secret-file",
-        ),
-      }),
-    )
-    .digest("hex");
+  const research = grant.research === true;
+  return {
+    actor: "Concierge",
+    image: profile.image,
+    resources: { memoryMiB: profile.memoryMiB, cpus: profile.cpus },
+    cli: CLAUDE_CODE_BUILDS.alpine.sha256,
+    packages: [...CLAUDE_CODE_GUEST_PACKAGES, ...SECRET_FILE_PACKAGES],
+    mount: {
+      name,
+      volume: mount.volume,
+      dir: mount.dir,
+      path: mount.path,
+      mode: mount.mode,
+    },
+    tools: CLAUDE_CONCIERGE_SECRET_TOOLS,
+    research,
+    researchToolTimeoutMs: RESEARCH_TOOL_TIMEOUT_MS,
+    relay: { orchestrator: orchestratorMcp, bash: false },
+    launcher: claudeConciergeSecretLauncherTemplate(),
+    commands: [false, true].map(
+      (resume) =>
+        conciergeCommand(
+          {
+            model: "fixture-model",
+            mode: "default",
+            continue: resume,
+            secretResearch: research,
+          },
+          { mode: "secret-file", variable: "FIXTURE_TOKEN" },
+          undefined,
+          undefined,
+          mount.path,
+        ).argv,
+    ),
+    channels: conciergeSecretChannelArgs({
+      hostPath: "/fixture/orchestrator.sock",
+      snapshotDir: "/fixture/repo",
+      secretSocket: "/fixture/delivery.sock",
+    }),
+    egress: SECRET_FILE_PLAIN_EGRESS,
+    screening: CONCIERGE_SCREEN_VERSION,
+    settings: managedClaudeSettings(
+      "Concierge",
+      true,
+      [mount.path],
+      "secret-file",
+    ),
+  };
+}
+
+export function conciergeContainmentFingerprint(
+  inputs: NonNullable<ReturnType<typeof conciergeContainmentInputs>>,
+): string {
+  return createHash("sha256").update(JSON.stringify(inputs)).digest("hex");
+}
+
+function conciergeContainment(
+  config: SecretCommitConfig,
+  variable: string,
+  profile: SandboxProfile | undefined,
+) {
+  const inputs = conciergeContainmentInputs(config, variable, profile);
+  return inputs && conciergeContainmentFingerprint(inputs);
 }
 
 export function shellWord(target: string): string {
@@ -178,7 +220,7 @@ export function secretTestFacts(
   config: SecretCommitConfig,
   stateDirectory: string,
   baseImage: string,
-  conciergeImage?: string,
+  conciergeProfile?: SandboxProfile,
 ): SecretTestFact[] {
   return Object.entries(config.secretEnv ?? {}).flatMap(([variable, grant]) => {
     const required = secretCommitMessageRequired(config, variable);
@@ -200,13 +242,13 @@ export function secretTestFacts(
     if (grant.actors.includes("Concierge"))
       facts.push({
         variable,
-        version: `${CLAUDE_CODE.version}:${conciergeContainment(config, variable, conciergeImage) ?? "unavailable"}`,
+        version: `${CLAUDE_CODE.version}:${conciergeContainment(config, variable, conciergeProfile) ?? "unavailable"}`,
         actor: "Concierge",
         passed: hasConciergeSecretTestPass(
           config,
           stateDirectory,
           variable,
-          conciergeImage,
+          conciergeProfile,
         ),
       });
     return facts;
@@ -217,10 +259,10 @@ export function hasConciergeSecretTestPass(
   config: SecretCommitConfig,
   stateDirectory: string,
   variable: string,
-  conciergeImage?: string,
+  conciergeProfile?: SandboxProfile,
   version: string = CLAUDE_CODE.version,
 ): boolean {
-  const containment = conciergeContainment(config, variable, conciergeImage);
+  const containment = conciergeContainment(config, variable, conciergeProfile);
   if (!containment) return false;
   try {
     const record = readPrivateConfig(
@@ -254,10 +296,10 @@ export function recordConciergeSecretTestPass(
   config: SecretCommitConfig,
   stateDirectory: string,
   variable: string,
-  conciergeImage: string,
+  conciergeProfile: SandboxProfile,
   version: string = CLAUDE_CODE.version,
 ): void {
-  const containment = conciergeContainment(config, variable, conciergeImage);
+  const containment = conciergeContainment(config, variable, conciergeProfile);
   if (!containment)
     throw new Error("Invalid Concierge secret self-test containment");
   writePrivateConfig(

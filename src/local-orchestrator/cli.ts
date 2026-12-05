@@ -51,7 +51,7 @@ import { readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   PROFILE_LOCK_PATH,
-  lockedBaseImage,
+  profileCatalog,
   parseProfileLock,
 } from "../profile-lock.ts";
 import { ALPINE_3_23 } from "../image-recipes.ts";
@@ -822,11 +822,18 @@ async function execute(
               const lock = parseProfileLock(
                 readFileSync(join(bootstrapRoot, PROFILE_LOCK_PATH), "utf8"),
               );
+              const profiles = profileCatalog(
+                ALPINE_3_23.reference,
+                lock,
+                config.profileResources,
+              );
               return secretTestFacts(
                 config,
                 userStateDirectory(env),
-                lockedBaseImage(ALPINE_3_23.reference, lock),
-                lock.profiles.concierge?.image,
+                profiles.get("base").image,
+                profiles.has("concierge")
+                  ? profiles.get("concierge")
+                  : undefined,
               );
             },
           },

@@ -1,6 +1,6 @@
-import { constants } from "node:fs";
+import { constants, type Stats } from "node:fs";
 import { lstat, open, readdir, readlink } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { missing, mountSegment } from "../config/layers.ts";
 import {
   createLoginStateCheck,
@@ -32,6 +32,128 @@ const maxUtf8ContinuationBytes = 3;
 
 // The pinned CLI can persist its credentials in this file on Linux.
 const loginFile = /^\.credentials\.json(?:$|[.~])/i;
+
+// Only the pinned CLI's ordinary data directories and files may appear or
+// change at the config root. A link never qualifies as an ordinary CLI write.
+const cliDirectories = new Set([
+  "projects",
+  "todos",
+  "shell-snapshots",
+  "statsig",
+  "file-history",
+  "session-env",
+  "plans",
+  "debug",
+  "paste-cache",
+  "image-cache",
+  "backups",
+  "telemetry",
+  "tasks",
+  "ide",
+  ".claude.json.lock",
+]);
+const cliFile =
+  /^(?:history\.jsonl|\.claude\.json(?:\.backup.*|\.\d+\.[0-9a-z]+\.tmp)?)$/;
+const projectConfig =
+  /^(?:claude\.md|settings[^/]*\.json|commands|agents|skills|plugins|hooks)(?:$|[.~])/i;
+const userConfig =
+  /^(?:output-styles|keybindings\.json|\.?mcp[^/]*\.json)(?:$|[.~])/i;
+
+// ctime is left out: the guest launcher may correct owner and mode on
+// operator-kept entries, which is not a planted change. A write through the
+// CLI changes the inode, size or mtime.
+function configFingerprint(info: Stats): string {
+  return [
+    info.dev,
+    info.ino,
+    info.size,
+    info.mtimeMs,
+    info.mode & constants.S_IFMT,
+  ].join(":");
+}
+
+type ConfigEntry = {
+  fingerprint: string;
+  directory: boolean;
+  target?: string;
+};
+
+/** Resolve operator-kept config links against the scanned tree. A lookup
+ * using the host filesystem only stats one child of a known real directory,
+ * to resolve case aliases on APFS. It never opens a symbolic link. */
+async function configLinkTargets(
+  root: string,
+  configRoot: string,
+  entries: ReadonlyMap<string, ConfigEntry>,
+  links: readonly string[],
+  deadline: number,
+) {
+  const result = new Map<string, string>();
+  if (!links.length) return result;
+  const children = new Map<string, string[]>();
+  for (const path of entries.keys()) {
+    if (path === configRoot) continue;
+    const parent = dirname(path);
+    const list = children.get(parent);
+    if (list) list.push(path);
+    else children.set(parent, [path]);
+  }
+
+  async function resolve(target: string) {
+    // Linux limits pathname resolution to 40 symlinks.
+    for (let hops = 0; hops < 40; hops++) {
+      if (target === configRoot) return target;
+      if (!target.startsWith(configRoot + "/")) throw new Error("Unsafe link");
+      let path = configRoot;
+      let redirected = false;
+      const parts = target.slice(configRoot.length + 1).split("/");
+      for (const [i, part] of parts.entries()) {
+        if (performance.now() >= deadline) throw new Error("Scan expired");
+        const requested = join(path, part);
+        if (entries.has(requested)) path = requested;
+        else {
+          const info = await lstat(join(root, requested)).catch((error) => {
+            if (!missing(error)) throw error;
+          });
+          if (!info) return;
+          const fingerprint = configFingerprint(info);
+          const actual = children
+            .get(path)
+            ?.find((child) => entries.get(child)!.fingerprint === fingerprint);
+          if (!actual) throw new Error("Unverified link target");
+          path = actual;
+        }
+        const entry = entries.get(path)!;
+        if (entry.target !== undefined) {
+          result.set(path, entry.fingerprint);
+          target = join(dirname(path), entry.target, ...parts.slice(i + 1));
+          redirected = true;
+          break;
+        }
+        if (!entry.directory && i < parts.length - 1) return;
+      }
+      if (!redirected) return path;
+    }
+  }
+
+  const pending = [...links];
+  const seen = new Set<string>();
+  while (pending.length) {
+    if (performance.now() >= deadline) throw new Error("Scan expired");
+    const path = pending.pop()!;
+    if (seen.has(path)) continue;
+    seen.add(path);
+    const entry = entries.get(path)!;
+    result.set(path, entry.fingerprint);
+    if (entry.target !== undefined) {
+      const resolved = await resolve(join(dirname(path), entry.target));
+      if (resolved !== undefined) pending.push(resolved);
+    } else {
+      for (const child of children.get(path) ?? []) pending.push(child);
+    }
+  }
+  return result;
+}
 
 // Move a cut inside a UTF-8 code point back to its lead byte so the screen
 // can still apply Unicode normalization to text chunks. Leave binary runs
@@ -72,6 +194,8 @@ async function scanVolume(
   limits: ScanLimits,
   usage: Pick<ConciergeScanUsage, "entriesScanned" | "bytesScanned">,
   deadline: number,
+  baseline: { entries: Map<string, string>; linkTargets: Map<string, string> },
+  post: boolean,
   scanner?: CredentialScanner,
 ): Promise<ConciergeScanFailure | "clean"> {
   const chunkSize = OUTBOUND_SCREEN_MAX_INPUT_BYTES;
@@ -110,13 +234,23 @@ async function scanVolume(
     const mountedInfo = await lstat(join(root, mountedDir)).catch((error) => {
       if (!missing(error)) throw error;
     });
-    const pending = [{ relative: "", depth: 0 }];
+    let configRoot: string | undefined;
+    const configEntries = new Map<string, ConfigEntry>();
+    const configLinks: string[] = [];
+    const pending: {
+      relative: string;
+      depth: number;
+      scope: "volume" | "config" | "projects" | "other";
+      tracked: boolean;
+    }[] = [{ relative: "", depth: 0, scope: "volume", tracked: false }];
+    let planted = false;
+    let seenBaselineEntries = 0;
     // Initialize the screen even when the volume is empty.
     const initial = await inspect(Buffer.alloc(0));
     if (initial) return initial;
     while (pending.length) {
       if (performance.now() >= deadline) return "screen-incomplete";
-      const { relative, depth } = pending.pop()!;
+      const { relative, depth, scope, tracked } = pending.pop()!;
       const path = join(root, relative);
       const names = await readdir(path, { encoding: "buffer" });
       if (usage.entriesScanned + names.length > limits.entries)
@@ -137,23 +271,68 @@ async function scanVolume(
         const entry = join(root, child);
         const info = await lstat(entry);
         if (info.dev !== rootInfo.dev) return "unsafe-entry";
+        const mountRoot =
+          !relative &&
+          info.isDirectory() &&
+          info.dev === mountedInfo?.dev &&
+          info.ino === mountedInfo.ino;
+        if (mountRoot) configRoot = child;
+        const configEntry: ConfigEntry | undefined =
+          configRoot !== undefined &&
+          (mountRoot || child.startsWith(configRoot + "/"))
+            ? {
+                fingerprint: configFingerprint(info),
+                directory: info.isDirectory(),
+              }
+            : undefined;
+        if (configEntry) configEntries.set(child, configEntry);
+        const watched =
+          configEntry !== undefined &&
+          (tracked ||
+            (post && baseline.entries.has(child)) ||
+            (scope === "projects" &&
+              (projectConfig.test(name) || info.isSymbolicLink())) ||
+            (scope === "config" &&
+              (projectConfig.test(name) ||
+                userConfig.test(name) ||
+                (!(info.isDirectory() && cliDirectories.has(name)) &&
+                  !(info.isFile() && cliFile.test(name))))));
+        let changed = false;
+        if (watched) {
+          const fingerprint = configEntry.fingerprint;
+          if (post) {
+            const previous = baseline.entries.get(child);
+            if (previous !== undefined) seenBaselineEntries++;
+            changed = previous !== fingerprint;
+            planted ||= changed;
+          } else baseline.entries.set(child, fingerprint);
+        }
         if (info.isSymbolicLink()) {
           const target = await readlink(entry, { encoding: "buffer" });
           if (usage.bytesScanned + target.length > limits.bytes)
             return "size-budget";
           usage.bytesScanned += target.length;
           const hit = await inspect(target);
-          if (!safeLinkTarget(depth, utf8.decode(target)))
-            return "unsafe-entry";
+          const name = utf8.decode(target);
+          if (!safeLinkTarget(depth, name))
+            return changed ? "planted-config" : "unsafe-entry";
           if (hit) return hit;
+          if (configEntry) configEntry.target = name;
+          if (watched) configLinks.push(child);
           continue;
         }
         if (info.isDirectory()) {
-          const mountRoot =
-            !relative &&
-            info.dev === mountedInfo?.dev &&
-            info.ino === mountedInfo.ino;
-          pending.push({ relative: child, depth: mountRoot ? 0 : depth + 1 });
+          pending.push({
+            relative: child,
+            depth: mountRoot ? 0 : depth + 1,
+            scope: mountRoot
+              ? "config"
+              : scope === "projects" ||
+                  (scope === "config" && name.toLowerCase() === "projects")
+                ? "projects"
+                : "other",
+            tracked: watched,
+          });
           continue;
         }
         if (!info.isFile()) return "unsafe-entry";
@@ -231,9 +410,30 @@ async function scanVolume(
         }
       }
     }
-    return performance.now() >= deadline ? "screen-incomplete" : "clean";
+    if (post && seenBaselineEntries !== baseline.entries.size) planted = true;
+    if (configRoot && !planted) {
+      const targets = await configLinkTargets(
+        root,
+        configRoot,
+        configEntries,
+        configLinks,
+        deadline,
+      );
+      if (post) {
+        planted =
+          targets.size !== baseline.linkTargets.size ||
+          [...targets].some(
+            ([path, fingerprint]) =>
+              baseline.linkTargets.get(path) !== fingerprint,
+          );
+      } else baseline.linkTargets = targets;
+    }
+    if (performance.now() >= deadline) return "screen-incomplete";
+    return planted ? "planted-config" : "clean";
   } catch {
-    return "unreadable-entry";
+    return performance.now() >= deadline
+      ? "screen-incomplete"
+      : "unreadable-entry";
   }
 }
 
@@ -262,7 +462,11 @@ export async function leaseConciergeVolume(
     deadline,
     ensureOwnership,
   );
-  async function scan(values?: readonly Uint8Array[]) {
+  const baseline = {
+    entries: new Map<string, string>(),
+    linkTargets: new Map<string, string>(),
+  };
+  async function scan(post: boolean, values?: readonly Uint8Array[]) {
     const started = performance.now();
     const usage: ConciergeScanUsage = {
       entriesScanned: 0,
@@ -281,6 +485,8 @@ export async function leaseConciergeVolume(
           limits,
           usage,
           scanDeadline,
+          baseline,
+          post,
           scanner,
         );
         lease.verifyRoot();
@@ -297,7 +503,7 @@ export async function leaseConciergeVolume(
   let directory: string | undefined;
   try {
     lease.recordConciergeScan({ phase: "pre", event: "start" });
-    const result = await scan([]);
+    const result = await scan(false, []);
     if (result.reason === "clean") {
       ensureAudit();
       ensureOwnership?.();
@@ -334,6 +540,7 @@ export async function leaseConciergeVolume(
       try {
         lease.recordConciergeScan({ phase: "post", event: "start" });
         const result = await scan(
+          true,
           delivered === "unarmed"
             ? []
             : !delivered.length || delivered.some((value) => !value.byteLength)

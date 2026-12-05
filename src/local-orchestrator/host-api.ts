@@ -1,3 +1,4 @@
+import type { HostApiSecretRefusal } from "../audit.ts";
 import { readActorFailure } from "../actor-failure.ts";
 import {
   guestOutputDelivery,
@@ -5,6 +6,7 @@ import {
 } from "../guest-output.ts";
 import { RESEARCH_QUESTION_MAX_BYTES } from "../claude-code.ts";
 import {
+  createKnownSecretScreen,
   createOutboundScreen,
   outboundScreenOverlap,
   OUTBOUND_SCREEN_MAX_INPUT_BYTES,
@@ -139,7 +141,9 @@ export interface HostApiOptions {
   readonly secretFile?: {
     readonly delivery: () => ActiveSecretDelivery | undefined;
     readonly research: boolean;
-    readonly recordLeak: (variable: string) => void | Promise<void>;
+    readonly recordRefusal: (
+      detail: HostApiSecretRefusal,
+    ) => void | Promise<void>;
   };
   readonly researchCallerDeadline?: () => number | undefined;
   readonly maxLineBytes?: number;
@@ -1262,38 +1266,46 @@ function duration(start: number) {
   return Math.max(0, performance.now() - start);
 }
 
-async function knownSecretInRequest(
+async function requestScreenRule(
   params: unknown,
   delivery: ActiveSecretDelivery,
   scan?: CredentialScanner,
-): Promise<boolean> {
+): Promise<string | undefined> {
   const bytes = Buffer.from(JSON.stringify(params) ?? "");
   let known: Uint8Array | undefined;
   try {
-    if (delivery.matches(bytes)) return true;
+    if (delivery.matches(bytes)) return "known-secret";
     known = delivery.snapshotForResearch();
+    const matchesKnown = createKnownSecretScreen(known, delivery.matches);
     const screen = createOutboundScreen({
       knownSecrets: [known],
       includeShortSecrets: true,
       ...(scan && { scanner: scan }),
     });
-    if (bytes.length <= OUTBOUND_SCREEN_MAX_INPUT_BYTES)
-      return (await screen(bytes)).kind !== "clean";
-
     const overlap = outboundScreenOverlap([known]);
-    if (overlap + 4 >= OUTBOUND_SCREEN_MAX_INPUT_BYTES) return true;
+    if (
+      bytes.length > OUTBOUND_SCREEN_MAX_INPUT_BYTES &&
+      overlap + 4 >= OUTBOUND_SCREEN_MAX_INPUT_BYTES
+    )
+      return "screen-error";
     const boundary = (position: number) => {
       while (position < bytes.length && (bytes[position]! & 0xc0) === 0x80)
         position--;
       return position;
     };
+    let rule: string | undefined;
     for (let start = 0; ;) {
       const end = boundary(
         Math.min(bytes.length, start + OUTBOUND_SCREEN_MAX_INPUT_BYTES),
       );
-      if ((await screen(bytes.subarray(start, end))).kind !== "clean")
-        return true;
-      if (end === bytes.length) return false;
+      const block = bytes.subarray(start, end);
+      if (matchesKnown(block)) return "known-secret";
+      const result = await screen(block);
+      if (result.kind !== "clean") {
+        if (result.rule === "known-secret") return result.rule;
+        rule ??= result.rule;
+      }
+      if (end === bytes.length) return rule;
       start = boundary(end - overlap);
     }
   } finally {
@@ -1309,14 +1321,24 @@ async function screenSecretRequest(
 ): Promise<"ok" | "audit-unavailable" | "credential-leak"> {
   const delivery = guard.delivery();
   if (!delivery) return "audit-unavailable";
+  let rule: string | undefined;
   try {
-    if (!(await knownSecretInRequest(params, delivery, scan)))
-      return guard.delivery() === delivery ? "ok" : "audit-unavailable";
+    rule = await requestScreenRule(params, delivery, scan);
   } catch {
-    // A request with incomplete screening remains blocked.
+    rule = "screen-error";
   }
+  if (guard.delivery() !== delivery) return "audit-unavailable";
+  if (!rule) return "ok";
   try {
-    await guard.recordLeak(delivery.variable);
+    await guard.recordRefusal(
+      rule === "known-secret"
+        ? {
+            event: "secret-leak-suspected",
+            variable: delivery.variable,
+            sink: "host-api",
+          }
+        : { event: "credential-pattern-suspected", rule, sink: "host-api" },
+    );
     return "credential-leak";
   } catch {
     return "audit-unavailable";

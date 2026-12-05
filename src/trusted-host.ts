@@ -71,6 +71,7 @@ import type {
 import type { EgressGatewayOptions } from "./egress-gateway.ts";
 import {
   SECRET_FILE_DEADLINE_MS,
+  CONCIERGE_SECRET_DEADLINE_MS,
   type SecretFileDelivery,
 } from "./secret-file.ts";
 import {
@@ -107,6 +108,7 @@ import {
 import {
   EgressPolicy,
   gatewayPolicyDigest,
+  SECRET_FILE_PLAIN_EGRESS,
   type HostPort,
   type HostService,
 } from "./egress-policy.ts";
@@ -1947,7 +1949,11 @@ export class TrustedHost {
         : (this.#claude?.egress?.[
             shellMount ? "shell" : (actor as EgressActor)
           ] ?? []);
-    if (auth === "secret-file" && configuredEgress.length)
+    if (
+      auth === "secret-file" &&
+      !SECRET_FILE_PLAIN_EGRESS.allowAdditional &&
+      configuredEgress.length
+    )
       throw new Error("Secret-file runs cannot use added egress");
     const addedHosts =
       role === "Researcher"
@@ -1955,9 +1961,11 @@ export class TrustedHost {
         : configuredEgress.map((endpoint) => endpoint.slice(0, -4));
     const plainHosts = [
       ...new Set([
-        ...(claude && (auth === "external" || auth === "secret-file")
-          ? ["api.anthropic.com"]
-          : []),
+        ...(claude && auth === "secret-file"
+          ? SECRET_FILE_PLAIN_EGRESS.hosts
+          : claude && auth === "external"
+            ? ["api.anthropic.com"]
+            : []),
         ...addedHosts,
       ]),
     ];
@@ -2051,7 +2059,13 @@ export class TrustedHost {
                 ...(role === "Concierge" && !shellMount && auth === "api-key"
                   ? CONCIERGE_EXTRA_EGRESS
                   : []),
-                ...plainHosts.map((hostname) => ({ hostname, port: 443 })),
+                ...plainHosts.map((hostname) => ({
+                  hostname,
+                  port:
+                    auth === "secret-file"
+                      ? SECRET_FILE_PLAIN_EGRESS.port
+                      : 443,
+                })),
               ],
               ...(providerBinding ? { providerBinding } : {}),
               ...(hostServices ? { hostServices } : {}),
@@ -2187,7 +2201,7 @@ export class TrustedHost {
         }
         if (secretFile.auditFailed) throw new HostAuditError(id);
       })());
-    const armDelivery = (onDeadline?: () => void) => {
+    const armDelivery = (onDeadline?: (error?: unknown) => void) => {
       if (!secretFile) return;
       secretFile.authorize({
         beforeSend: () =>
@@ -2208,12 +2222,17 @@ export class TrustedHost {
           }),
       });
       deliveryArmed = true;
-      deliveryDeadline = setTimeout(() => {
-        void secretFile
-          .close()
-          .then(onDeadline)
-          .catch(onDeadline ?? (() => {}));
-      }, SECRET_FILE_DEADLINE_MS);
+      deliveryDeadline = setTimeout(
+        () => {
+          void closeDelivery().then(
+            () => onDeadline?.(),
+            (error: unknown) => onDeadline?.(error),
+          );
+        },
+        conciergeSecret
+          ? CONCIERGE_SECRET_DEADLINE_MS
+          : SECRET_FILE_DEADLINE_MS,
+      );
     };
     const finishConciergeLease = async (unconfirmed: boolean) => {
       const lease = conciergeLease;
@@ -3067,9 +3086,8 @@ export class TrustedHost {
               // the lease rechecks ownership immediately before arming.
               conciergeLease!.directory();
               ensureAudit();
-              armDelivery(() => {
-                if (secretFile!.auditFailed)
-                  terminalFailure.reject(new HostAuditError(id));
+              armDelivery((error) => {
+                if (error) terminalFailure.reject(error);
                 else if (!secretFile!.acknowledged) {
                   interactiveFailure = "concierge-session-failed";
                   terminalFailure.reject(

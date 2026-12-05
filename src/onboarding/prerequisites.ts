@@ -66,6 +66,7 @@ import {
 import {
   lockedBaseImage,
   parseProfileLock,
+  profileCatalog,
   PROFILE_LOCK_PATH,
   type ProfileLock,
 } from "../profile-lock.ts";
@@ -854,11 +855,16 @@ export async function doctor(
     )) {
       const otherActors = actors.filter((actor) => actor !== "Concierge");
       if (actors.includes("Concierge")) {
+        const profiles = profileCatalog(
+          ALPINE_3_23.reference,
+          lock,
+          effective.config.profileResources,
+        );
         const passed = hasConciergeSecretTestPass(
           effective.config,
           userStateDirectory(host.env),
           variable,
-          lock?.profiles.concierge?.image,
+          profiles.has("concierge") ? profiles.get("concierge") : undefined,
         );
         add(
           check(

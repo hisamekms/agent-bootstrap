@@ -4,6 +4,16 @@ import { networkInterfaces, type NetworkInterfaceInfo } from "node:os";
 
 export const HOST_SERVICE_NAME = "host-service.agent-bootstrap.internal";
 
+export const SECRET_FILE_PLAIN_EGRESS: Readonly<{
+  hosts: readonly string[];
+  port: number;
+  allowAdditional: boolean;
+}> = Object.freeze({
+  hosts: Object.freeze(["api.anthropic.com"]),
+  port: 443,
+  allowAdditional: false,
+});
+
 type NetworkInterfaceSource = () => Record<
   string,
   readonly Pick<NetworkInterfaceInfo, "address" | "netmask">[] | undefined

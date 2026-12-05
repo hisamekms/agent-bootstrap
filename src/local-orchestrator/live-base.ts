@@ -354,7 +354,8 @@ export class LiveBase {
         this.#retryAt.set(commit, this.#clock() + LIVE_BASE_RETRY_MS);
         if (
           error instanceof GitIntegrationError &&
-          error.code === "snapshot-too-large"
+          (error.code === "snapshot-too-large" ||
+            error.code === "unsafe-snapshot-git-entry")
         )
           code = error.code;
         if (error instanceof InstructionLayerError) code = error.code;

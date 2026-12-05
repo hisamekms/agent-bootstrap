@@ -4,7 +4,7 @@ import { EnvironmentStore } from "../src/environments/store.ts";
 import { resolveTarget } from "../src/local-orchestrator/target.ts";
 import { configEnv, fixtureGit, initConfigRepo } from "./config-fixture.ts";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { createInterface } from "node:readline";
@@ -79,6 +79,8 @@ import { conciergeFailure } from "../spike/local-orchestrator/concierge.ts";
 import { userStateDirectory } from "../src/local-orchestrator/claude-config.ts";
 import { createSecretScreen } from "../src/secret-file.ts";
 import {
+  conciergeContainmentFingerprint,
+  conciergeContainmentInputs,
   hasConciergeSecretTestPass,
   recordConciergeSecretTestPass,
   recordSecretTestPass,
@@ -95,7 +97,11 @@ const install = {
   packageDir: "/host/untrusted packages",
 };
 const model = "claude-model.1";
-const conciergeImage = `localhost/agent-bootstrap/concierge@sha256:${"c".repeat(64)}`;
+const conciergeProfile = {
+  image: `localhost/agent-bootstrap/concierge@sha256:${"c".repeat(64)}`,
+  memoryMiB: 2048,
+  cpus: 2,
+};
 const conciergeSecretConfig = {
   version: 1,
   mounts: {
@@ -158,7 +164,7 @@ test("Concierge secret grants refuse launch before touching the host", async () 
       store,
       config: conciergeSecretConfig,
       baseImage: ALPINE_3_23.reference,
-      conciergeImage,
+      conciergeProfile,
       auth: { mode: "external" },
       install,
       snapshot: unavailable,
@@ -172,7 +178,7 @@ test("Concierge secret grants refuse launch before touching the host", async () 
     const state = userStateDirectory(target.env);
     recordSecretTestPass(state, "FIXTURE_TOKEN");
     assert.deepEqual(
-      secretTestFacts(deps.config, state, deps.baseImage, conciergeImage).map(
+      secretTestFacts(deps.config, state, deps.baseImage, conciergeProfile).map(
         ({ passed }) => passed,
       ),
       [true, false],
@@ -199,6 +205,91 @@ test("Concierge secret grants refuse launch before touching the host", async () 
   });
 });
 
+test("Concierge containment changes with each launch and screening input", () => {
+  const variable = "FIXTURE_TOKEN";
+  const inputs = conciergeContainmentInputs(
+    conciergeSecretConfig,
+    variable,
+    conciergeProfile,
+  );
+  assert.ok(inputs);
+  const expected = conciergeContainmentFingerprint(inputs);
+  assert.match(inputs.commands[0]![2]!, /claude_config=\/mnt\/history/);
+  for (const changed of [
+    { commands: inputs.commands.map((argv) => [...argv, "changed"]) },
+    { channels: [...inputs.channels, "--changed"] },
+    { resources: { ...inputs.resources, memoryMiB: 3072 } },
+    { resources: { ...inputs.resources, cpus: 3 } },
+    { egress: { ...inputs.egress, hosts: ["changed.invalid"] } },
+    { egress: { ...inputs.egress, port: 8443 } },
+    { egress: { ...inputs.egress, allowAdditional: true } },
+    { screening: inputs.screening + 1 },
+  ])
+    assert.notEqual(
+      conciergeContainmentFingerprint({ ...inputs, ...changed }),
+      expected,
+    );
+  const research = conciergeContainmentInputs(
+    {
+      ...conciergeSecretConfig,
+      secretEnv: {
+        FIXTURE_TOKEN: {
+          ...conciergeSecretConfig.secretEnv.FIXTURE_TOKEN,
+          research: true,
+        },
+      },
+    },
+    variable,
+    conciergeProfile,
+  );
+  assert.ok(research);
+  assert.notDeepEqual(research.commands, inputs.commands);
+});
+
+test("secret-file continuation needs a local conversation file for /repo", async () => {
+  await fixture(async (repoRoot) => {
+    const command = conciergeCommand(
+      { model, continue: true },
+      { mode: "secret-file", variable: "FIXTURE_TOKEN" },
+      undefined,
+      undefined,
+      "/mnt/history",
+    );
+    const script = command.argv[2]!;
+    const check = script.slice(
+      script.indexOf("    resume=\n"),
+      script.indexOf("    cd /repo\n"),
+    );
+    const flags = script.match(/--permission-mode default([^\n]*)/)?.[1];
+    assert.ok(check && flags);
+    const run = () =>
+      spawnSync(
+        "/bin/sh",
+        [
+          "-ec",
+          'claude_config="$1"\n' + check + `printf '%s' ${flags}`,
+          "fixture",
+          repoRoot,
+        ],
+        { encoding: "utf8" },
+      );
+    for (const project of ["projects/-other", "projects/-repo"])
+      await mkdir(join(repoRoot, project), { recursive: true });
+    await writeFile(join(repoRoot, "projects/-other/other.jsonl"), "{}\n");
+    await writeFile(join(repoRoot, "projects/-repo/thread.jsonl"), "");
+    const fresh = run();
+    assert.equal(fresh.status, 0);
+    assert.equal(fresh.stdout, "");
+    assert.equal(fresh.stderr.trim().split("\n").length, 1);
+    assert.match(fresh.stderr, /no \/repo conversation history/);
+    await writeFile(join(repoRoot, "projects/-repo/thread.jsonl"), "{}\n");
+    const resumed = run();
+    assert.equal(resumed.status, 0);
+    assert.equal(resumed.stdout, "--continue");
+    assert.equal(resumed.stderr, "");
+  });
+});
+
 test("a distinct Concierge pass allows a fresh secret-file launch and continuation", async () => {
   await fixture(async (repoRoot, store, target) => {
     const unavailable = async () =>
@@ -209,18 +300,24 @@ test("a distinct Concierge pass allows a fresh secret-file launch and continuati
     const state = userStateDirectory(target.env);
     const variable = "FIXTURE_TOKEN";
     const config = conciergeSecretConfig;
-    recordConciergeSecretTestPass(config, state, variable, conciergeImage);
+    recordConciergeSecretTestPass(config, state, variable, conciergeProfile);
+    for (const resources of [{ memoryMiB: 3072 }, { cpus: 3 }])
+      assert.equal(
+        hasConciergeSecretTestPass(config, state, variable, {
+          ...conciergeProfile,
+          ...resources,
+        }),
+        false,
+      );
     assert.equal(
-      hasConciergeSecretTestPass(config, state, variable, conciergeImage),
+      hasConciergeSecretTestPass(config, state, variable, conciergeProfile),
       true,
     );
     assert.equal(
-      hasConciergeSecretTestPass(
-        config,
-        state,
-        variable,
-        conciergeImage.replace(/c$/, "d"),
-      ),
+      hasConciergeSecretTestPass(config, state, variable, {
+        ...conciergeProfile,
+        image: conciergeProfile.image.replace(/c$/, "d"),
+      }),
       false,
     );
     assert.equal(
@@ -228,7 +325,7 @@ test("a distinct Concierge pass allows a fresh secret-file launch and continuati
         config,
         state,
         variable,
-        conciergeImage,
+        conciergeProfile,
         "1.0.0",
       ),
       false,
@@ -246,13 +343,16 @@ test("a distinct Concierge pass allows a fresh secret-file launch and continuati
       },
     ])
       assert.equal(
-        hasConciergeSecretTestPass(revised, state, variable, conciergeImage),
+        hasConciergeSecretTestPass(revised, state, variable, conciergeProfile),
         false,
       );
     assert.deepEqual(
-      secretTestFacts(config, state, ALPINE_3_23.reference, conciergeImage).map(
-        ({ passed }) => passed,
-      ),
+      secretTestFacts(
+        config,
+        state,
+        ALPINE_3_23.reference,
+        conciergeProfile,
+      ).map(({ passed }) => passed),
       [false, true],
     );
 
@@ -263,7 +363,7 @@ test("a distinct Concierge pass allows a fresh secret-file launch and continuati
       store,
       config,
       baseImage: ALPINE_3_23.reference,
-      conciergeImage,
+      conciergeProfile,
       auth: { mode: "external" },
       install,
       snapshot: unavailable,
@@ -288,7 +388,7 @@ test("a distinct Concierge pass allows a fresh secret-file launch and continuati
           clearScreen: screen.close,
         };
       },
-      recordSecretLeak: unavailable,
+      recordSecretRefusal: unavailable,
       async attachConsole(attach) {
         const { finished } = await attach({ cols: 80, rows: 24, data() {} });
         return finished;

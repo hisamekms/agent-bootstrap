@@ -42,10 +42,15 @@ test("the Concierge launcher accepts only a dedicated config mount", () => {
     assert.throws(() => claudeConciergeSecretSetup(path), /config mount path/);
   assert.throws(() => claudeConciergeSecretExec("LD_FIXTURE_TOKEN"));
   const setup = claudeConciergeSecretSetup("/mnt/concierge");
-  assert.match(setup, /find "\$1" -xdev -print0/);
   assert.match(setup, /test ! -L "\$claude_config"/);
-  assert.match(setup, /if test ! -L "\$path"; then/);
-  assert.match(setup, /chown -h agent:agent/);
+  assert.match(setup, /\/proc\/self\/mountinfo/);
+  assert.match(setup, /find "\$claude_config" -xdev .* -type f -links \+1/);
+  assert.match(
+    setup,
+    /find "\$claude_config" -xdev .* -exec chown -h agent:agent \{\} \+/,
+  );
+  assert.match(setup, /-type d ! -perm 0700 -exec chmod 700 \{\} \+/);
+  assert.match(setup, /-type f ! -perm 0600 -exec chmod 600 \{\} \+/);
   assert.match(setup, /test -r \/repo\/current/);
   execFileSync("/bin/sh", ["-n", "-c", setup]);
 });
