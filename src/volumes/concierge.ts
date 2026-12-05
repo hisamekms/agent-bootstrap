@@ -52,6 +52,23 @@ const cliDirectories = new Set([
   "ide",
   ".claude.json.lock",
 ]);
+// Data directories that the pinned CLI 2.1.332 creates at the config root.
+// They are allowed, but names that the CLI loads as configuration and links
+// stay watched at any depth inside them, as under projects.
+const cliDataDirectories = new Set([
+  ".cc-writes",
+  "cache",
+  "daemon",
+  "seed-admin",
+  "sessions",
+]);
+// Startup-loaded directories that the pinned CLI creates on a clean start.
+// Only this exact shape is allowed: dev-mods empty, and plugins holding at
+// most an empty marketplaces directory. Anything else is planted.
+const cliShapeDirectories: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ["dev-mods", new Set<string>()],
+  ["plugins", new Set(["marketplaces"])],
+]);
 const cliFile =
   /^(?:history\.jsonl|\.claude\.json(?:\.backup.*|\.\d+\.[0-9a-z]+\.tmp)?)$/;
 const projectConfig =
@@ -240,7 +257,9 @@ async function scanVolume(
     const pending: {
       relative: string;
       depth: number;
-      scope: "volume" | "config" | "projects" | "other";
+      scope: "volume" | "config" | "projects" | "shape" | "other";
+      /** For scope "shape": the child names allowed here, all empty dirs. */
+      allowed?: ReadonlySet<string>;
       tracked: boolean;
     }[] = [{ relative: "", depth: 0, scope: "volume", tracked: false }];
     let planted = false;
@@ -250,7 +269,7 @@ async function scanVolume(
     if (initial) return initial;
     while (pending.length) {
       if (performance.now() >= deadline) return "screen-incomplete";
-      const { relative, depth, scope, tracked } = pending.pop()!;
+      const { relative, depth, scope, tracked, allowed } = pending.pop()!;
       const path = join(root, relative);
       const names = await readdir(path, { encoding: "buffer" });
       if (usage.entriesScanned + names.length > limits.entries)
@@ -286,6 +305,20 @@ async function scanVolume(
               }
             : undefined;
         if (configEntry) configEntries.set(child, configEntry);
+        const shape =
+          configEntry !== undefined &&
+          scope === "config" &&
+          info.isDirectory() &&
+          !info.isSymbolicLink()
+            ? cliShapeDirectories.get(name)
+            : undefined;
+        // Inside a shape directory only the listed empty directories may exist.
+        if (
+          configEntry !== undefined &&
+          scope === "shape" &&
+          (!allowed?.has(name) || !info.isDirectory())
+        )
+          planted = true;
         const watched =
           configEntry !== undefined &&
           (tracked ||
@@ -293,9 +326,13 @@ async function scanVolume(
             (scope === "projects" &&
               (projectConfig.test(name) || info.isSymbolicLink())) ||
             (scope === "config" &&
+              shape === undefined &&
               (projectConfig.test(name) ||
                 userConfig.test(name) ||
-                (!(info.isDirectory() && cliDirectories.has(name)) &&
+                (!(
+                  info.isDirectory() &&
+                  (cliDirectories.has(name) || cliDataDirectories.has(name))
+                ) &&
                   !(info.isFile() && cliFile.test(name))))));
         let changed = false;
         if (watched) {
@@ -327,10 +364,20 @@ async function scanVolume(
             depth: mountRoot ? 0 : depth + 1,
             scope: mountRoot
               ? "config"
-              : scope === "projects" ||
-                  (scope === "config" && name.toLowerCase() === "projects")
-                ? "projects"
-                : "other",
+              : shape !== undefined || scope === "shape"
+                ? "shape"
+                : scope === "projects" ||
+                    (scope === "config" &&
+                      (name.toLowerCase() === "projects" ||
+                        cliDataDirectories.has(name)))
+                  ? "projects"
+                  : "other",
+            // Allowed children of a shape directory must themselves be empty.
+            ...(shape !== undefined
+              ? { allowed: shape }
+              : scope === "shape"
+                ? { allowed: new Set<string>() }
+                : {}),
             tracked: watched,
           });
           continue;

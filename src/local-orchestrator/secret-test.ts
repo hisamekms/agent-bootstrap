@@ -773,6 +773,7 @@ export async function runSecretTest(
     readonly note?: (message: string) => void;
     /** Receives each launch's terminal output, for a dummy-value VM check. */
     readonly onOutput?: (phase: string, bytes: Uint8Array) => void;
+    readonly onConfigDir?: (dir: string) => Promise<void>;
   } = {},
 ) {
   const target = await resolveConfigTarget(targetPath, checkout, host.env);
@@ -851,6 +852,7 @@ export async function runSecretTest(
             msb: { binary, home },
             ...(options.note && { note: options.note }),
             ...(options.onOutput && { onOutput: options.onOutput }),
+            ...(options.onConfigDir && { onConfigDir: options.onConfigDir }),
           });
         } finally {
           value.fill(0);

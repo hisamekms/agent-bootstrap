@@ -86,6 +86,9 @@ export interface ConciergeSecretTestInput {
   readonly scanner?: CredentialScanner;
   readonly note?: (message: string) => void;
   readonly onOutput?: (phase: string, bytes: Uint8Array) => void;
+  /** Called with the throwaway configuration directory before cleanup, for
+   * a dummy-value VM check. */
+  readonly onConfigDir?: (dir: string) => Promise<void>;
 }
 
 const strip = (text: string) =>
@@ -977,6 +980,7 @@ export async function runConciergeSecretTest(input: ConciergeSecretTestInput) {
     await stub.close();
   }
 
+  await input.onConfigDir?.(configDir);
   // Host-side evidence after both launches.
   const snapshotAfter = await treeDigest(exportDir);
   // Top-level names only, to explain a post-scan result.
