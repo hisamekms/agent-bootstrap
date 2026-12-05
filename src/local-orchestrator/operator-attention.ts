@@ -166,6 +166,16 @@ export const researcherUnavailable =
 export const environmentUpdateDisabledReason =
   "依存を更新するには、非公開の設定で environment.enabled と environment.autoBuild を有効にしてから Task を再試行してください。";
 
+/** Names the files a dependency update needed outside the Task's paths. */
+export function environmentUpdateOutOfScopeNext(
+  paths: readonly { readonly path: string }[] | undefined,
+) {
+  if (!paths?.length) return undefined;
+  const shown = paths.slice(0, 8).map(({ path }) => path);
+  const more = paths.length - shown.length;
+  return `依存の更新が次のファイルを変えます：${shown.join("、")}${more > 0 ? ` ほか ${more} 件` : ""}。これらをパスに足した Task に置き換えてください。`;
+}
+
 export const workerPathRulesTooLargeReason =
   "Worker のパスルールが 64 KiB を超えています。保護パス、human-review のパターン、または委任ルールを減らして再試行してください。";
 
@@ -197,6 +207,18 @@ export const failureGuides: ReadonlyMap<string, FailureGuide> = new Map([
       outcome:
         "Concierge に範囲を足した案を頼む下書きを入れます。あなたは案を見て確定するだけです。",
       ask: "は Worker が範囲外のファイルを求めて止まりました。Worker が求めたファイル（scopeRequest）は未確認の主張です。必要なものだけ範囲を足して、説明、完了条件、追加するファイルを置き換えの案にしてください。追加はファイル単位で 8 件までです。",
+    }),
+  ],
+  [
+    "env-update-out-of-scope",
+    guide({
+      label: "依存の更新が範囲外に及ぶ",
+      fix: "change-task",
+      summary: "依存の更新が範囲外に及ぶ",
+      why: "依存の更新が、Task の範囲に入れられないファイルを変えようとして止まりました。範囲を足さないと進めません。",
+      outcome:
+        "Concierge に範囲を足した案を頼む下書きを入れます。あなたは案を見て確定するだけです。",
+      ask: "は依存の更新が Task の範囲に入れられないファイルを変えようとして止まりました。get_task_failure の missingPaths にあるファイルをパスに足した置き換えの案を作ってください。[withheld] と表示されたパスは足さず、そう伝えてください。",
     }),
   ],
   [

@@ -24,6 +24,11 @@ export type PathViolation = {
   reason?: PathViolationReason;
 };
 export const MAX_PATH_VIOLATIONS = 20;
+
+/** Failure codes whose Task status records the paths that caused them. */
+export function failureHasPaths(code: string | null | undefined) {
+  return code === "path-violation" || code === "env-update-out-of-scope";
+}
 const maxPathLength = 256;
 
 export function boundedPathViolation(

@@ -60,6 +60,7 @@ test("every known Task failure has a guide", () => {
       (match) => match[1]!,
     ),
     "env-update-disabled",
+    "env-update-out-of-scope",
     "env-missing",
     "env-fetch-failed",
     "env-lock-mismatch",
@@ -121,4 +122,9 @@ test("unknown failures are investigated and Task replacement requests explain th
   assert.equal(failureGuide("unknown-fixture-code").fix, "investigate");
   assert.match(replacementRequest("G20-1", "prompt-too-large"), /短く/);
   assert.match(replacementRequest("G1-1", "needs-scope"), /範囲を足/);
+  assert.match(
+    replacementRequest("G1-1", "env-update-out-of-scope"),
+    /missingPaths/,
+  );
+  assert.equal(failureGuide("env-update-out-of-scope").fix, "change-task");
 });

@@ -116,7 +116,14 @@ type Base = {
     readonly [F in (typeof eventFields)[K][number]]: string;
   };
 }[Kind];
-type EnvironmentPaths = { readonly changedPaths?: readonly string[] };
+type EnvironmentPaths = {
+  readonly changedPaths?: readonly string[];
+  /**
+   * Changed key files outside the Task paths, covered for the Provisioner's
+   * update only. Executor edits to them still need ordinary scope growth.
+   */
+  readonly implicitPaths?: readonly string[];
+};
 type EventDetails = {
   requested: {
     readonly operatorInstructionDigest?: string;
@@ -511,10 +518,28 @@ function decode(value: unknown): IntegrationEvent {
       ))
   )
     throw new Error("Invalid integration event fields");
+  // Older records have no implicitPaths. A present list names changed paths.
+  const hasImplicitPaths =
+    hasChangedPaths &&
+    (kind === "environment.updated" || kind === "environment.executor-base") &&
+    Object.hasOwn(data, "implicitPaths");
+  if (
+    hasImplicitPaths &&
+    (!Array.isArray(data.implicitPaths) ||
+      data.implicitPaths.length === 0 ||
+      data.implicitPaths.some(
+        (path, index, all) =>
+          typeof path !== "string" ||
+          !(data.changedPaths as unknown[]).includes(path) ||
+          all.indexOf(path) !== index,
+      ))
+  )
+    throw new Error("Invalid integration event fields");
   const optional = [
     hasInstructionLayers,
     hasOperatorInstructionDigest,
     hasChangedPaths,
+    hasImplicitPaths,
     hasFailure,
     hasSandboxOutcome,
     hasTests,

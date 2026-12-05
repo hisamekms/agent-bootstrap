@@ -386,6 +386,11 @@ export const environmentOutputCollisionNote =
 type EnvironmentCandidate = {
   candidate: string;
   changedPaths: readonly string[];
+  /**
+   * Changed key files outside the Task paths, covered for the Provisioner's
+   * update only. Executor edits to them still need ordinary scope growth.
+   */
+  implicitPaths?: readonly string[];
 };
 
 type Plan = {

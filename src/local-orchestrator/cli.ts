@@ -944,6 +944,7 @@ async function execute(
             ...(executorFailure && { executorFailure }),
             ...((failure?.code === "env-missing" ||
               failure?.code === "env-update-disabled" ||
+              failure?.code === "env-update-out-of-scope" ||
               failure?.code === "verification-infrastructure" ||
               failure?.code === "no-changes" ||
               failure?.code === "needs-scope" ||
