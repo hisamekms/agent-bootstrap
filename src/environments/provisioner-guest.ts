@@ -118,6 +118,18 @@ interface GuestOutput {
   declarations?: ReadonlyMap<string, Uint8Array>;
 }
 
+/**
+ * A package manager may remove an empty output root that setup created, for
+ * example `bun update` drops a workspace's `node_modules` when every
+ * dependency is hoisted. Recreate a missing root as an empty directory so
+ * the archive keeps every root. A symlink or other non-directory still fails.
+ */
+export function restoreOutputRoots(roots: readonly string[]) {
+  return `for root in ${roots.map(quote).join(" ")}; do
+if [ ! -e "$root" ] && [ ! -L "$root" ]; then mkdir -m 0755 -- "$root"; fi
+done`;
+}
+
 export async function runProvisionerGuest(
   name: string,
   step: EnvironmentStep,
@@ -200,7 +212,8 @@ export async function runProvisionerGuest(
       execArgs(
         name,
         capture(
-          `tar -cf - -- ${outputs}`,
+          `${restoreOutputRoots(roots)}
+tar -cf - -- ${outputs}`,
           "outputs.tar",
           environmentArchiveLimit,
         ),
