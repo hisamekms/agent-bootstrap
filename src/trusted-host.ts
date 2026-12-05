@@ -1267,6 +1267,7 @@ export class TrustedHost {
       "secretFile" in interactive &&
       (interactive.secretFile !== true ||
         "stateVolume" in interactive ||
+        typeof interactive.eventsDir !== "string" ||
         interactive.vsock?.port !== 5000 ||
         plan.sandbox.claude !== true ||
         this.#claude?.auth !== "external" ||
@@ -1282,6 +1283,7 @@ export class TrustedHost {
       !interactive ||
       !("vsock" in interactive) ||
       !interactive.vsock ||
+      ("eventsDir" in interactive && interactive.secretFile !== true) ||
       (maxLifetimeMs !== undefined &&
         (!Number.isSafeInteger(maxLifetimeMs) ||
           maxLifetimeMs < 1 ||
@@ -1354,8 +1356,8 @@ export class TrustedHost {
       interactive: Object.freeze({
         vsock: Object.freeze({ ...interactive.vsock }),
         snapshotDir: interactive.snapshotDir,
-        ...("secretFile" in interactive
-          ? { secretFile: true as const }
+        ...(interactive.secretFile === true
+          ? { secretFile: true as const, eventsDir: interactive.eventsDir }
           : { stateVolume: interactive.stateVolume }),
       }),
       ...(tools ? { tools: tools.map((tool) => ({ ...tool })) } : {}),

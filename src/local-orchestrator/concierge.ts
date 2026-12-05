@@ -1,3 +1,7 @@
+import {
+  createConciergeEventChannel,
+  type ConciergeEventChannel,
+} from "./concierge-events.ts";
 import { lifetimeHandoffDue, type HandoffDue } from "./memory.ts";
 import { CONCIERGE_RECYCLE_ABORT } from "./concierge-recycle.ts";
 import { setTimeout as delay } from "node:timers/promises";
@@ -299,6 +303,9 @@ export interface ConciergeOptions {
   readonly workplaceHandoffDue?: () => HandoffDue | undefined;
   readonly onSandboxStarted?: (startedAt: number, lifetimeMs: number) => void;
   readonly terminal?: ConciergeTerminalHub;
+  readonly onEventChannel?: (
+    channel: ConciergeEventChannel | undefined,
+  ) => void;
   readonly onTerminalReady?: () => void;
   readonly onTerminalEnded?: () => void;
   readonly onRunnerDrain?: (
@@ -1011,6 +1018,13 @@ export async function startConcierge(
       await mkdir(mountDir);
       await chmod(mountDir, 0o755);
     }
+    const channel = conciergeVariable
+      ? createConciergeEventChannel({
+          dir: join(snapshotDir, "events"),
+          sessionId,
+          store,
+        })
+      : undefined;
     const liveOptions: LiveBaseOptions = {
       sessionId,
       targetDir: target.directory,
@@ -1259,6 +1273,7 @@ export async function startConcierge(
       config.secretEnv?.[conciergeVariable]?.research === true;
     server = await (deps.listen ?? HostApiServer.listen)({
       ...(scan ? { scan } : {}),
+      ...(channel && { monitor: channel }),
       ...(conciergeVariable && {
         secretFile: {
           delivery: () => secretDelivery,
@@ -1402,6 +1417,7 @@ export async function startConcierge(
       researchCallerDeadline = performance.now() + lifetime;
       options.onSandboxStarted?.(sandboxStartedAt, lifetime);
       options.signal?.throwIfAborted();
+      if (channel) options.onEventChannel?.(channel);
       return host.runConcierge(
         {
           sandbox: {
@@ -1415,7 +1431,9 @@ export async function startConcierge(
             interactive: {
               vsock: { hostPath: socket, port: CONCIERGE_MCP_PORT },
               snapshotDir: mountDir,
-              ...(conciergeVariable ? { secretFile: true } : { stateVolume }),
+              ...(channel
+                ? { secretFile: true, eventsDir: channel.dir }
+                : { stateVolume }),
             },
           },
         },
@@ -1475,6 +1493,10 @@ export async function startConcierge(
         cleanupErrors.push(code);
       }
     };
+    if (conciergeVariable)
+      await cleanup("concierge-event-channel-end-failed", () =>
+        options.onEventChannel?.(undefined),
+      );
     if (!options.workplaceSignal || options.workplaceSignal.aborted)
       await cleanup("concierge-operator-drain-failed", () =>
         options.stopOperatorWrites?.(),

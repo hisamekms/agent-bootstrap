@@ -12,6 +12,10 @@ import {
   OUTBOUND_SCREEN_MAX_INPUT_BYTES,
 } from "../outbound-screen.ts";
 import type { SecretFileDelivery } from "../secret-file.ts";
+import {
+  ConciergeMonitorError,
+  type ConciergeEventChannel,
+} from "./concierge-events.ts";
 import type { ResearchResult, ResearchService } from "./research.ts";
 import {
   MEMORY_BODY_BYTES,
@@ -19,6 +23,7 @@ import {
   MEMORY_SEARCH_LIMIT,
   MEMORY_TAG_PATTERN,
   MEMORY_TEXT_LIMIT,
+  isLifecycleSignalId,
   memoryKey,
   memoryPut,
   memoryWriteKey,
@@ -134,6 +139,7 @@ export interface HostApiOptions {
   readonly currentMain?: () => Promise<string>;
   readonly scan?: CredentialScanner;
   readonly stateDirectory?: string;
+  readonly monitor?: Pick<ConciergeEventChannel, "acknowledge">;
   readonly socketPath: string;
   readonly sessionId: string;
   readonly requester: ExecutionRequester;
@@ -209,7 +215,14 @@ const tools = {
   status: ["Summarize local orchestrator state", schema()],
   get_inbox: [
     "Read current operator inbox items, instruction layer metadata, and host handoff reminders",
-    schema(),
+    schema({
+      monitor: {
+        type: "string",
+        pattern: "^[a-p]{32}$",
+        description:
+          "Token from the lo-watch ready line. Send it after you start or restart the lo-watch Monitor.",
+      },
+    }),
   ],
   get_instruction_layers: [
     "Read the current system instruction layers",
@@ -706,6 +719,7 @@ function prepareTool(
   signal: AbortSignal,
   start: number,
   callId: string,
+  prepared: { monitorToken?: string },
 ): () => unknown {
   const { store, sessionId, requester, currentMain, scopeTree } = options;
   const input = fields(args, toolProperties(tool));
@@ -895,6 +909,14 @@ function prepareTool(
     case "status":
       return () => store.getHostApiStatus();
     case "get_inbox":
+      if (Object.hasOwn(input, "monitor")) {
+        if (
+          typeof input.monitor !== "string" ||
+          !isLifecycleSignalId(input.monitor)
+        )
+          throw new ContractError();
+        prepared.monitorToken = input.monitor;
+      }
       return () => conciergeInbox({ store, target: "", ...options.inbox });
     case "get_instruction_layers":
       return () => currentInstructionLayers(options);
@@ -1359,6 +1381,7 @@ async function callTool(
   let tool: Tool | "unknown" | "invalid" = "invalid";
   let code: ToolCode = "ok";
   let run: (() => unknown) | undefined;
+  const prepared: { monitorToken?: string } = {};
   if (options.secretFile && session === "active")
     code = await screenSecretRequest(options.secretFile, params, options.scan);
   try {
@@ -1387,6 +1410,7 @@ async function callTool(
             connection.stop.signal,
             start,
             callId,
+            prepared,
           );
         }
       }
@@ -1563,9 +1587,24 @@ async function callTool(
                 next: "Retry get_inbox to check the handoff again.",
               };
             }
-            // Present once after a task-failure signal is submitted in this
-            // session, while recovery actions are on. The Concierge matches
-            // its signalId against the terminal message before acting.
+            let monitor;
+            if (prepared.monitorToken !== undefined) {
+              try {
+                const ack = options.monitor?.acknowledge(prepared.monitorToken);
+                monitor = ack
+                  ? { armed: true, until: ack.armedUntil }
+                  : { error: "monitor-unavailable" };
+              } catch (error) {
+                monitor = {
+                  error:
+                    error instanceof ConciergeMonitorError
+                      ? error.code
+                      : "audit-unavailable",
+                };
+              }
+            }
+            // Present once after submission. The Concierge matches the ID
+            // against the host signal before acting.
             let taskFailures;
             try {
               taskFailures = store.takeConciergeTaskFailureNotice(sessionId);
@@ -1577,6 +1616,7 @@ async function callTool(
               instructionLayers,
               memory,
               ...(taskFailures && { taskFailures }),
+              ...(monitor && { monitor }),
             });
           }
         }

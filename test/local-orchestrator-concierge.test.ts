@@ -215,6 +215,7 @@ test("Concierge containment changes with each launch and screening input", () =>
   assert.ok(inputs);
   const expected = conciergeContainmentFingerprint(inputs);
   assert.match(inputs.commands[0]![2]!, /claude_config=\/mnt\/history/);
+  assert.ok(inputs.channels.includes("/fixture/events:/lo-events:ro"));
   for (const changed of [
     { commands: inputs.commands.map((argv) => [...argv, "changed"]) },
     { channels: [...inputs.channels, "--changed"] },
@@ -299,6 +300,7 @@ test("a distinct Concierge pass allows a fresh secret-file launch and continuati
     fixtureGit(repoRoot, "commit", "-m", "Add fixture file");
     const state = userStateDirectory(target.env);
     const variable = "FIXTURE_TOKEN";
+    let hostMonitor: unknown;
     const config = conciergeSecretConfig;
     recordConciergeSecretTestPass(config, state, variable, conciergeProfile);
     for (const resources of [{ memoryMiB: 3072 }, { cpus: 3 }])
@@ -394,7 +396,9 @@ test("a distinct Concierge pass allows a fresh secret-file launch and continuati
         return finished;
       },
       async scan() {},
-      async listen({ secretFile }) {
+      async listen({ secretFile, monitor }) {
+        assert.ok(monitor);
+        hostMonitor = monitor;
         assert.equal(secretFile?.research, false);
         assert.equal(secretFile?.delivery(), undefined);
         return {
@@ -414,6 +418,11 @@ test("a distinct Concierge pass allows a fresh secret-file launch and continuati
           assert.ok(spec && "secretFile" in spec);
           assert.equal(spec.secretFile, true);
           assert.equal("stateVolume" in spec, false);
+          assert.equal(
+            spec.eventsDir,
+            join(dirname(spec.snapshotDir), "events"),
+          );
+          assert.equal((await lstat(spec.eventsDir)).mode & 0o777, 0o755);
           assert.equal((await lstat(spec.snapshotDir)).mode & 0o777, 0o755);
           assert.equal(
             (await lstat(dirname(spec.snapshotDir))).mode & 0o777,
@@ -446,7 +455,7 @@ test("a distinct Concierge pass allows a fresh secret-file launch and continuati
               assert.match(script, /--append-system-prompt "\$system_prompt"/);
               assert.match(
                 script,
-                /--tools Bash,Read,Grep,Glob --model 'claude-model\.1' --permission-mode default/,
+                /--tools Bash,Read,Grep,Glob,Monitor --model 'claude-model\.1' --permission-mode default/,
               );
               assert.equal(script.includes("--continue"), reads > 1);
               assert.equal(script.includes("LO_MOUNT_RESTRICTED"), false);
@@ -469,13 +478,16 @@ test("a distinct Concierge pass allows a fresh secret-file launch and continuati
       );
     assert.equal(reads, 0);
     for (const resume of [false, true]) {
+      const eventChannels: unknown[] = [];
       const result = await startConcierge(deps, {
         repoRoot,
         target,
         model,
         continue: resume,
+        onEventChannel: (channel) => eventChannels.push(channel),
       });
       assert.equal(result.exitCode, 0);
+      assert.deepEqual(eventChannels, [hostMonitor, undefined]);
     }
     assert.equal(new Set(sockets).size, 2);
     assert.deepEqual(cleaned, sockets);

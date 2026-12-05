@@ -2277,7 +2277,7 @@ test("tree collection failures and oversized tars clean up", async (t) => {
   }
 });
 
-async function interactiveFixture(t: TestContext) {
+async function interactiveFixture(t: TestContext, bindSocket = true) {
   const f = await fixture(t);
   // A Unix-domain socket needs a much shorter pathname than the worktree.
   const root = await mkdtemp(join(await realpath("/tmp"), "lo-msb-"));
@@ -2292,13 +2292,15 @@ async function interactiveFixture(t: TestContext) {
   });
   await mkdir(snapshotDir, { mode: 0o700 });
   await mkdir(socketDir, { mode: 0o700 });
-  const socketAvailable = await new Promise<boolean>((resolve, reject) => {
-    server.once("error", (error: NodeJS.ErrnoException) => {
-      if (error.code === "EPERM") resolve(false);
-      else reject(error);
-    });
-    server.listen(hostPath, () => resolve(true));
-  });
+  const socketAvailable =
+    bindSocket &&
+    (await new Promise<boolean>((resolve, reject) => {
+      server.once("error", (error: NodeJS.ErrnoException) => {
+        if (error.code === "EPERM") resolve(false);
+        else reject(error);
+      });
+      server.listen(hostPath, () => resolve(true));
+    }));
   if (socketAvailable) await chmod(hostPath, 0o600);
   const provider = {
     host: "api.anthropic.com",
@@ -2368,16 +2370,22 @@ test("non-interactive digest still hashes the original network argv", async (t) 
   );
 });
 
-test("secret Concierge opens only the audited interactive mount and socket channels", async (t) => {
-  const { runtime, root, interactive, events, socketAvailable } =
-    await interactiveFixture(t);
+async function secretInteractiveFixture(t: TestContext, bindSocket = true) {
+  const fixture = await interactiveFixture(t, bindSocket);
+  const { root, interactive } = fixture;
   const snapshotDir = join(interactive.snapshotDir, "export");
+  const eventsDir = join(interactive.snapshotDir, "events");
   const config = join(root, "config");
   const managed = join(root, "managed.json");
   const secretSocket = join(root, "secret.sock");
   const spec = {
     profile: "concierge",
-    interactive: { vsock: interactive.vsock, snapshotDir, secretFile: true },
+    interactive: {
+      vsock: interactive.vsock,
+      snapshotDir,
+      eventsDir,
+      secretFile: true,
+    },
     claude: true,
     claudeSecretSocket: secretSocket,
     claudeManagedSettings: managed,
@@ -2387,7 +2395,40 @@ test("secret Concierge opens only the audited interactive mount and socket chann
     egressGateway: gateway,
     mounts: [{ hostPath: config, guestPath: "/mnt/claude", readOnly: false }],
   } as const;
+  return {
+    ...fixture,
+    snapshotDir,
+    eventsDir,
+    config,
+    managed,
+    secretSocket,
+    spec,
+  };
+}
+
+test("secret Concierge digest covers the read-only event mount and validates its path", async (t) => {
+  const {
+    runtime,
+    root,
+    interactive,
+    snapshotDir,
+    eventsDir,
+    config,
+    secretSocket,
+    spec,
+  } = await secretInteractiveFixture(t, false);
   for (const candidate of [
+    { ...spec, interactive: { ...spec.interactive, eventsDir: undefined } },
+    {
+      ...spec,
+      interactive: { ...spec.interactive, eventsDir: join(root, "events") },
+    },
+    { ...spec, interactive: { ...spec.interactive, eventsDir: snapshotDir } },
+    {
+      ...spec,
+      claudeSecretSocket: undefined,
+      interactive: { ...interactive, eventsDir },
+    },
     { ...spec, egressGateway: undefined },
     {
       ...spec,
@@ -2431,14 +2472,32 @@ test("secret Concierge opens only the audited interactive mount and socket chann
       "--mount-dir",
       `${snapshotDir}:/repo:ro`,
       "--mount-dir",
+      `${eventsDir}:/lo-events:ro`,
+      "--mount-dir",
       `${config}:/mnt/claude`,
       "--vsock",
       `${secretSocket}:${SECRET_FILE_PORT}`,
     ]),
   );
+});
+
+test("secret Concierge opens only the audited interactive mount and socket channels", async (t) => {
+  const {
+    runtime,
+    interactive,
+    events,
+    socketAvailable,
+    snapshotDir,
+    eventsDir,
+    config,
+    managed,
+    secretSocket,
+    spec,
+  } = await secretInteractiveFixture(t);
   if (!socketAvailable)
     return t.skip("Unix socket bind is blocked by the execution sandbox");
   await mkdir(snapshotDir, { mode: 0o755 });
+  await mkdir(eventsDir, { mode: 0o755 });
   await mkdir(config, { mode: 0o700 });
   await writeFile(managed, "{}", { mode: 0o600 });
   const server = createServer();
@@ -2476,6 +2535,7 @@ test("secret Concierge opens only the audited interactive mount and socket chann
     ]);
     assert.deepEqual(values("--mount-dir"), [
       `${snapshotDir}:/repo:ro`,
+      `${eventsDir}:/lo-events:ro`,
       `${config}:/mnt/claude`,
     ]);
     assert.deepEqual(values("--mount-named"), []);

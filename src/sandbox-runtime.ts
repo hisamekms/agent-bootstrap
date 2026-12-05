@@ -77,8 +77,16 @@ interface InteractiveChannels {
 
 export type InteractiveSpec = InteractiveChannels &
   (
-    | { readonly stateVolume: string; readonly secretFile?: never }
-    | { readonly secretFile: true; readonly stateVolume?: never }
+    | {
+        readonly stateVolume: string;
+        readonly secretFile?: never;
+        readonly eventsDir?: never;
+      }
+    | {
+        readonly secretFile: true;
+        readonly eventsDir: string;
+        readonly stateVolume?: never;
+      }
   );
 
 export type InteractiveSandbox =

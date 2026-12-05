@@ -166,6 +166,7 @@ export function conciergeContainmentInputs(
         ).argv,
     ),
     channels: conciergeSecretChannelArgs({
+      eventsDir: "/fixture/events",
       hostPath: "/fixture/orchestrator.sock",
       snapshotDir: "/fixture/repo",
       secretSocket: "/fixture/delivery.sock",

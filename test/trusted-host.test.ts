@@ -1761,7 +1761,7 @@ test("secret-file managed settings retain pre-S11 containment bytes for existing
   }
 });
 
-test("secret-file Concierge restores only sandboxed shell and repository read tools", () => {
+test("secret-file Concierge allows sandboxed shell, repository reads, and one Monitor command", () => {
   const path = "/mnt/history";
   const settings = managedClaudeSettings(
     "Concierge",
@@ -1772,6 +1772,8 @@ test("secret-file Concierge restores only sandboxed shell and repository read to
   assert.deepEqual(settings.permissions.allow, [
     "mcp__orchestrator",
     "Bash",
+    "Monitor(/usr/local/libexec/lo-watch)",
+    "Bash(/usr/local/libexec/lo-watch)",
     "Read(//repo/**)",
     "Grep(//repo/**)",
     "Glob(//repo/**)",
@@ -1813,7 +1815,7 @@ test("secret-file Concierge restores only sandboxed shell and repository read to
         path,
       ],
       allowWrite: [SECRET_TOOL_DIRS.tmp],
-      denyWrite: ["/repo", path, "/etc/claude-code"],
+      denyWrite: ["/repo", path, "/etc/claude-code", "/lo-events"],
     },
   });
   assert.deepEqual(settings.allowedMcpServers, [
@@ -4482,6 +4484,7 @@ const secretConciergePlan = {
     interactive: {
       vsock: conciergePlan.sandbox.interactive.vsock,
       snapshotDir: "/fixture/repo",
+      eventsDir: "/fixture/events",
       secretFile: true,
     },
   },

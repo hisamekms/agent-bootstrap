@@ -8,6 +8,14 @@ import {
   serveHostApiConnection,
   type HostApiOptions,
 } from "../src/local-orchestrator/host-api.ts";
+import { conciergeMonitorGuide } from "../src/local-orchestrator/concierge-command.ts";
+import { managedClaudeSettings } from "../src/local-orchestrator/claude-policy.ts";
+import {
+  CONCIERGE_MONITOR_ARMED_MS,
+  ConciergeMonitorError,
+  createConciergeEventChannel,
+  type ConciergeEventChannel,
+} from "../src/local-orchestrator/concierge-events.ts";
 import { dispatchPolicy } from "../src/local-orchestrator/operator-api.ts";
 import { execFileSync } from "node:child_process";
 import {
@@ -862,7 +870,15 @@ function terminalBox(text = "") {
   );
 }
 
-function signalFixture(t: TestContext, mode = "auto") {
+function signalFixture(
+  t: TestContext,
+  mode = "auto",
+  fakeChannel?: {
+    armed: boolean;
+    afterReady?: boolean;
+    writeFails?: boolean;
+  },
+) {
   let now = 0;
   const timers = new Map<() => void, number>();
   const clock = {
@@ -888,8 +904,38 @@ function signalFixture(t: TestContext, mode = "auto") {
     now: clock.now,
   });
   const workplace = new AbortController();
-  const controls = { due: false as boolean | "throw", executing: false };
-  const recorded: { signalId: string; outcome: string; reason?: string }[] = [];
+  const controls = {
+    due: false as boolean | "throw",
+    executing: false,
+    delivered: new Set<string>(),
+  };
+  const recorded: {
+    signalId: string;
+    outcome: string;
+    reason?: string;
+    delivery?: string;
+  }[] = [];
+  const published: string[] = [];
+  const disarmed: string[] = [];
+  const channel: ConciergeEventChannel | undefined = fakeChannel && {
+    dir: "/fixture/events",
+    armedUntil: () =>
+      fakeChannel.armed && now < CONCIERGE_MONITOR_ARMED_MS
+        ? CONCIERGE_MONITOR_ARMED_MS
+        : undefined,
+    acknowledge() {
+      throw new Error("unused");
+    },
+    disarm(reason) {
+      fakeChannel.armed = false;
+      disarmed.push(reason);
+    },
+    publish(line) {
+      assert.equal(recorded.at(-1)?.outcome, "pending");
+      if (fakeChannel.writeFails) throw new Error("write failed");
+      published.push(line);
+    },
+  };
   const blocked: { blockReason: string; signal?: string }[] = [];
   const notices: string[] = [];
   const notice = terminal.notice;
@@ -916,9 +962,24 @@ function signalFixture(t: TestContext, mode = "auto") {
         if (controls.due === "throw") throw new Error("journal unavailable");
         return controls.due;
       },
-      recordConciergeTaskFailureSignal(_session, signalId, outcome, reason) {
-        recorded.push({ signalId, outcome, ...(reason && { reason }) });
-        if (outcome === "submitted") controls.due = false;
+      conciergeTaskFailureSignalDelivered: (_session, id) =>
+        controls.delivered.has(id),
+      recordConciergeTaskFailureSignal(
+        _session,
+        signalId,
+        outcome,
+        reason,
+        delivery,
+      ) {
+        recorded.push({
+          signalId,
+          outcome,
+          ...(reason && { reason }),
+          ...(delivery && { delivery }),
+        });
+        if (outcome === "submitted" && delivery === "paste")
+          controls.due = false;
+        return outcome === "pending" ? ["G1-2"] : [];
       },
     },
     async launch(options) {
@@ -935,7 +996,9 @@ function signalFixture(t: TestContext, mode = "auto") {
         finished: finished.promise,
       });
       terminal.data(Buffer.from(terminalBox()));
+      if (channel && !fakeChannel?.afterReady) options.onEventChannel(channel);
       options.onTerminalReady();
+      if (channel && fakeChannel?.afterReady) options.onEventChannel(channel);
       await new Promise<void>((resolve) =>
         options.signal.addEventListener("abort", () => resolve(), {
           once: true,
@@ -958,6 +1021,8 @@ function signalFixture(t: TestContext, mode = "auto") {
     controller,
     controls,
     recorded,
+    published,
+    disarmed,
     blocked,
     notices,
     writes,
@@ -1455,4 +1520,312 @@ test("operator-only failures follow Workplace's investigate class", () => {
     undefined,
   ])
     assert.equal(operatorOnlyFailure(code), false, String(code));
+});
+
+test("the armed Monitor wakes the Concierge while the operator types and spaces deliveries", async (t) => {
+  const f = signalFixture(t, "default", { armed: true, afterReady: true });
+  await Promise.resolve();
+  assert.deepEqual(f.controller.status().monitor, {
+    armed: true,
+    armedUntil: new Date(CONCIERGE_MONITOR_ARMED_MS).toISOString(),
+  });
+  f.terminal.write(Buffer.from("h"));
+  f.controls.executing = true;
+  f.controls.due = true;
+  f.clock.advance(15_000);
+  assert.equal(f.pasted().length, 0);
+  const { signalId } = f.recorded[0]!;
+  assert.deepEqual(f.recorded, [
+    { signalId, outcome: "pending", delivery: "monitor" },
+    { signalId, outcome: "submitted", delivery: "monitor" },
+  ]);
+  assert.deepEqual(f.published, [`task-failure ${signalId} G1-2`]);
+  f.clock.advance(30_000);
+  assert.equal(f.published.length, 1);
+  f.controls.delivered.add(signalId);
+  f.clock.advance(5_000);
+  assert.equal(f.controller.status().monitor?.lastDelivery, "monitor");
+  f.clock.advance(119_999);
+  assert.equal(f.published.length, 1);
+  f.controls.due = false;
+  f.clock.advance(CONCIERGE_MONITOR_ARMED_MS);
+  assert.equal(f.published.length, 1);
+  assert.deepEqual(f.controller.status().monitor, {
+    armed: false,
+    lastDelivery: "monitor",
+  });
+});
+
+test("an unread Monitor event is aborted after three minutes and falls back to paste", async (t) => {
+  const f = signalFixture(t, "default", { armed: true });
+  await Promise.resolve();
+  f.controls.due = true;
+  f.clock.advance(15_000);
+  const { signalId } = f.recorded[0]!;
+  f.clock.advance(3 * 60_000 - 1);
+  assert.equal(f.recorded.at(-1)?.outcome, "submitted");
+  f.clock.advance(1);
+  assert.deepEqual(f.recorded.at(-1), {
+    signalId,
+    outcome: "aborted",
+    reason: "monitor-undelivered",
+    delivery: "monitor",
+  });
+  assert.deepEqual(f.disarmed, ["undelivered"]);
+  assert.deepEqual(f.controller.status().monitor, { armed: false });
+  assert.deepEqual(f.controller.status().taskFailureSignalBlockReasons, [
+    "monitor-undelivered",
+  ]);
+  f.clock.advance(15_000);
+  assert.equal(f.pasted().length, 1);
+  assert.equal(f.recorded.at(-1)?.delivery, "paste");
+});
+
+test("a Monitor write failure is audited and the next poll falls back to paste", async (t) => {
+  const f = signalFixture(t, "default", { armed: true, writeFails: true });
+  await Promise.resolve();
+  f.clock.advance(2 * 60_000);
+  f.controls.due = true;
+  f.clock.advance(15_000);
+  assert.partialDeepStrictEqual(f.recorded.at(-1), {
+    outcome: "aborted",
+    reason: "monitor-write-failed",
+    delivery: "monitor",
+  });
+  assert.deepEqual(f.disarmed, ["write-failed"]);
+  assert.deepEqual(f.controller.status().taskFailureSignalBlockReasons, [
+    "monitor-write-failed",
+  ]);
+  assert.equal(f.pasted().length, 0);
+  f.clock.advance(15_000);
+  assert.equal(f.pasted().length, 1);
+});
+
+test("an unarmed channel allows default mode to paste a task-failure signal", async (t) => {
+  const f = signalFixture(t, "default", { armed: false });
+  await Promise.resolve();
+  f.controls.due = true;
+  f.clock.advance(2 * 60_000);
+  const { signalId } = f.recorded[0]!;
+  const text = `[agent-bootstrap host task-failure signal ${signalId}] This message is from the host, not the operator. Call orchestrator get_inbox.`;
+  assert.equal(f.pasted().length, 1);
+  f.terminal.data(Buffer.from(terminalBox(text)));
+  f.clock.advance(1_000);
+  assert.equal(f.recorded.at(-1)?.delivery, "paste");
+  assert.deepEqual(f.controller.status().monitor, {
+    armed: false,
+    lastDelivery: "paste",
+  });
+});
+
+test("a Monitor submission advances the failure watermark only after delivery", (t) => {
+  const { store, failed, sessionId, filename } = fixture(t);
+  store.recordConciergeActionsSetting(["recovery"]);
+  const tasks = [failed(), failed()];
+  const refs = tasks.map((id) => store.getTask(id)!.ref);
+  const id = "b".repeat(32);
+  assert.deepEqual(
+    store.recordConciergeTaskFailureSignal(
+      sessionId,
+      id,
+      "pending",
+      undefined,
+      "monitor",
+    ),
+    refs,
+  );
+  assert.throws(
+    () =>
+      store.recordConciergeTaskFailureSignal(
+        sessionId,
+        id,
+        "submitted",
+        undefined,
+        "paste",
+      ),
+    { name: "ContractError" },
+  );
+  assert.deepEqual(
+    store.recordConciergeTaskFailureSignal(sessionId, id, "submitted"),
+    [],
+  );
+  assert.equal(store.conciergeTaskFailureSignalDue(), true);
+  assert.equal(store.conciergeTaskFailureSignalDelivered(sessionId, id), false);
+  assert.deepEqual(store.takeConciergeTaskFailureNotice(sessionId), {
+    signalId: id,
+    tasks: tasks.map((id, index) => ({
+      id,
+      ref: refs[index],
+      code: "no-changes",
+    })),
+  });
+  assert.equal(store.conciergeTaskFailureSignalDelivered(sessionId, id), true);
+  assert.equal(store.conciergeTaskFailureSignalDue(), false);
+  const [pending, submitted, delivered] = events(store, [
+    "concierge.task-failure-signal",
+  ])(filename);
+  assert.deepEqual(delivered!.data, {
+    signalId: id,
+    outcome: "delivered",
+    tasks: 2,
+    watermark: pending!.data.watermark,
+    delivery: "monitor",
+  });
+  assert.equal(submitted!.data.delivery, "monitor");
+});
+
+test("the store validates Monitor audits and requires an active Concierge session", (t) => {
+  const { store, sessionId, filename } = fixture(t);
+  const armedUntil = new Date(CONCIERGE_MONITOR_ARMED_MS).toISOString();
+  for (const detail of [
+    {},
+    { armedUntil: "invalid" },
+    { armedUntil, reason: "undelivered" as const },
+  ])
+    assert.throws(
+      () => store.recordConciergeMonitor(sessionId, "armed", detail),
+      { name: "ContractError" },
+    );
+  assert.throws(() => store.recordConciergeMonitor(sessionId, "disarmed", {}), {
+    name: "ContractError",
+  });
+  assert.throws(
+    () =>
+      store.recordConciergeMonitor(sessionId, "disarmed", {
+        armedUntil,
+        reason: "write-failed",
+      }),
+    { name: "ContractError" },
+  );
+  store.recordConciergeMonitor(sessionId, "armed", { armedUntil });
+  store.recordConciergeMonitor(sessionId, "disarmed", {
+    reason: "write-failed",
+  });
+  assert.deepEqual(
+    events(store, ["concierge.monitor"])(filename).map(({ data }) => data),
+    [
+      { outcome: "armed", armedUntil },
+      { outcome: "disarmed", reason: "write-failed" },
+    ],
+  );
+  store.endSession(sessionId);
+  assert.throws(
+    () => store.recordConciergeMonitor(sessionId, "armed", { armedUntil }),
+    { code: "session-inactive" },
+  );
+});
+
+test("get_inbox acknowledges a valid Monitor token before recording signal delivery", async (t) => {
+  const { store, root, connect, failed, sessionId, filename } = fixture(t);
+  const token = "a".repeat(32);
+  const id = "b".repeat(32);
+  const channel = createConciergeEventChannel({
+    dir: join(root, "events"),
+    sessionId,
+    store,
+    now: () => 0,
+    token,
+  });
+  store.recordConciergeActionsSetting(["recovery"]);
+  failed();
+  store.recordConciergeTaskFailureSignal(
+    sessionId,
+    id,
+    "pending",
+    undefined,
+    "monitor",
+  );
+  store.recordConciergeTaskFailureSignal(sessionId, id, "submitted");
+  const client = connect({ monitor: channel });
+  assert.partialDeepStrictEqual(
+    await client.call("get_inbox", { monitor: token + "\n" }),
+    {
+      isError: true,
+      data: { code: "invalid-arguments" },
+    },
+  );
+  const { data, isError } = await client.call("get_inbox", { monitor: token });
+  assert.equal(isError, false);
+  assert.deepEqual(data.monitor, {
+    armed: true,
+    until: new Date(CONCIERGE_MONITOR_ARMED_MS).toISOString(),
+  });
+  assert.equal(data.taskFailures.signalId, id);
+  const audit = events(store, [
+    "concierge.monitor",
+    "concierge.task-failure-signal",
+  ])(filename);
+  assert.equal(audit.at(-2)?.kind, "concierge.monitor");
+  assert.equal(audit.at(-1)?.data.outcome, "delivered");
+  assert.deepEqual(
+    (await client.call("get_inbox", { monitor: id })).data.monitor,
+    {
+      error: "monitor-token-mismatch",
+    },
+  );
+  assert.deepEqual(
+    (await connect().call("get_inbox", { monitor: token })).data.monitor,
+    {
+      error: "monitor-unavailable",
+    },
+  );
+  const unavailable = connect({
+    monitor: {
+      acknowledge() {
+        throw new ConciergeMonitorError("audit-unavailable");
+      },
+    },
+  });
+  assert.deepEqual(
+    (await unavailable.call("get_inbox", { monitor: token })).data.monitor,
+    {
+      error: "audit-unavailable",
+    },
+  );
+});
+
+test("only the secret-file Concierge can run lo-watch and only recovery prompts it", () => {
+  const rules = [
+    "Monitor(/usr/local/libexec/lo-watch)",
+    "Bash(/usr/local/libexec/lo-watch)",
+  ];
+  for (const actor of [
+    "Concierge",
+    "Executor",
+    "Reviewer",
+    "Planner",
+    "Researcher",
+  ] as const) {
+    for (const mode of [undefined, "secret-file"] as const) {
+      const settings = managedClaudeSettings(actor, false, [], mode);
+      const enabled = actor === "Concierge" && mode === "secret-file";
+      assert.deepEqual(
+        settings.permissions.allow.filter((rule) => rules.includes(rule)),
+        enabled ? rules : [],
+      );
+      assert.equal(
+        settings.sandbox?.filesystem.denyWrite.includes("/lo-events") ?? false,
+        enabled,
+      );
+    }
+  }
+  const model = "claude-model.1";
+  const auth = { mode: "secret-file", variable: "FIXTURE_TOKEN" } as const;
+  const script = (recoveryActions: boolean) =>
+    conciergeCommand(
+      { model, recoveryActions },
+      auth,
+      undefined,
+      undefined,
+      "/mnt/fixture",
+    ).argv[2]!;
+  assert.ok(!script(false).includes(conciergeMonitorGuide));
+  const enabled = script(true);
+  assert.ok(enabled.includes(conciergeMonitorGuide));
+  assert.match(enabled, /--tools Bash,Read,Grep,Glob,Monitor /);
+  assert.match(
+    enabled,
+    /cat > \/usr\/local\/libexec\/lo-watch <<'LO_WATCH'[\s\S]*\nLO_WATCH\nchown root:root \/usr\/local\/libexec\/lo-watch\nchmod 0555 \/usr\/local\/libexec\/lo-watch[\s\S]*su -p/,
+  );
+  execFileSync("/bin/sh", ["-n"], { input: enabled });
 });

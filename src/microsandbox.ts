@@ -1,3 +1,4 @@
+import { CONCIERGE_EVENTS_GUEST } from "./concierge-events-guest.ts";
 import { EnvironmentError } from "./environments/adapter.ts";
 import {
   checkEnvironmentTree,
@@ -512,6 +513,7 @@ export function conciergeSecretChannelArgs(paths: {
   readonly hostPath: string;
   readonly snapshotDir: string;
   readonly secretSocket: string;
+  readonly eventsDir: string;
 }) {
   return [
     ...conciergeInteractiveArgs(
@@ -519,8 +521,13 @@ export function conciergeSecretChannelArgs(paths: {
       CONCIERGE_MCP_PORT,
       paths.snapshotDir,
     ),
+    ...conciergeEventsArgs(paths.eventsDir),
     ...secretSocketArgs(paths.secretSocket),
   ];
+}
+
+function conciergeEventsArgs(eventsDir: string) {
+  return ["--mount-dir", `${eventsDir}:${CONCIERGE_EVENTS_GUEST}:ro`];
 }
 
 function interactiveArgs(spec: SandboxSpec): string[] {
@@ -544,6 +551,7 @@ function interactiveArgs(spec: SandboxSpec): string[] {
     if (
       interactive.volumeShell !== true ||
       "secretFile" in interactive ||
+      "eventsDir" in interactive ||
       spec.provider ||
       spec.mounts?.length !== 1 ||
       spec.mounts[0]?.readOnly !== false ||
@@ -557,7 +565,11 @@ function interactiveArgs(spec: SandboxSpec): string[] {
     vsock: { hostPath, port },
     snapshotDir,
   } = interactive;
-  for (const path of [hostPath, snapshotDir])
+  for (const path of [
+    hostPath,
+    snapshotDir,
+    ...("secretFile" in interactive ? [interactive.eventsDir] : []),
+  ])
     if (
       typeof path !== "string" ||
       !isAbsolute(path) ||
@@ -571,6 +583,8 @@ function interactiveArgs(spec: SandboxSpec): string[] {
     if (
       interactive.secretFile !== true ||
       "stateVolume" in interactive ||
+      dirname(interactive.eventsDir) !== dirname(snapshotDir) ||
+      interactive.eventsDir === snapshotDir ||
       spec.claude !== true ||
       spec.provider !== undefined ||
       spec.debugMounts !== undefined ||
@@ -581,8 +595,12 @@ function interactiveArgs(spec: SandboxSpec): string[] {
       port !== CONCIERGE_MCP_PORT
     )
       invalid();
-    return conciergeInteractiveArgs(hostPath, port, snapshotDir);
+    return [
+      ...conciergeInteractiveArgs(hostPath, port, snapshotDir),
+      ...conciergeEventsArgs(interactive.eventsDir),
+    ];
   }
+  if ("eventsDir" in interactive) invalid();
   checkVolumeName(interactive.stateVolume);
   return [
     "--vsock",
@@ -711,6 +729,7 @@ function checkInteractivePaths(spec: InteractiveSpec): void {
   if (spec.secretFile === true) {
     checkDir(dirname(snapshotDir), 0o700);
     checkDir(snapshotDir, 0o755);
+    checkDir(spec.eventsDir, 0o755);
   } else {
     checkDir(snapshotDir, 0o700);
   }

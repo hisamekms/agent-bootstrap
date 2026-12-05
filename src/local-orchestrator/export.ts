@@ -287,6 +287,12 @@ function eventFields(kind: unknown, data: Row) {
         ]),
         abort_reason: known(data.reason, SIGNAL_ABORT_REASONS),
         tasks: nonnegativeInteger(data.tasks),
+        delivery: known(data.delivery, ["paste", "monitor"]),
+      };
+    case "concierge.monitor":
+      return {
+        outcome: known(data.outcome, ["armed", "disarmed"]),
+        reason: known(data.reason, ["undelivered", "write-failed"]),
       };
     case "concierge.action-authorized":
       // The reason is model text. Export only its digest and length.
