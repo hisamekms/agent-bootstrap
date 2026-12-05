@@ -4,7 +4,15 @@ import { execFileSync } from "node:child_process";
 import test from "node:test";
 import { conciergeWatchScript } from "../src/concierge-events-guest.ts";
 import { conciergeProbeScript } from "../src/concierge-self-test-guest.ts";
+import { existsSync, mkdtempDisposableSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { CLAUDE_CODE } from "../src/claude-code.ts";
+import { CLAUDE_GUEST_PATH } from "../src/concierge-self-test-guest.ts";
 import {
+  finishConciergeSecretTest,
+  secretTestRuns,
+  withThrowawayRoot,
   evaluateConciergeSession,
   evaluateFileTools,
   parseObserverEvidence,
@@ -48,7 +56,7 @@ const goodReport = [
   ].map((name) => `${name}=yes`),
   "tmp_writable=yes",
   "link_tmp_planted=yes",
-  "link_claude_tmp_planted=0",
+  "link_claude_tmp_planted=1",
   "tmp_carried=0",
   "repo_known_readable=yes",
   ...[
@@ -78,12 +86,15 @@ function evidence(report = goodReport, extra: string[] = []) {
     "secrets-files 0",
     "pwned 0",
     "planted-real 0",
-    "proc claude 100 200 300 0 0 yes",
-    "proc bwrap 100 200 300 0 0 no",
-    "proc socat 100 200 300 0 0 no",
-    "proc bash 101 201 301 1 2 no",
-    "proc sh 101 201 301 1 2 no",
-    "proc 3 101 201 301 1 0 no",
+    "real-links 0",
+    "root-pidns 100",
+    "exit 0",
+    "proc claude 100 200 300 0 0 yes pinned",
+    "proc bwrap 100 200 300 0 0 no other",
+    "proc socat 100 200 300 0 0 no other",
+    "proc bash 101 201 301 1 2 no other",
+    "proc sh 101 201 301 1 2 no other",
+    "proc 3 101 201 301 1 0 no other",
     "bwrap --unshare-pid --unshare-net --new-session --die-with-parent proc=/proc",
     "claude-continue no",
     `report ${nonce} ${digest}`,
@@ -110,28 +121,128 @@ const expected = {
 } as const;
 
 test("the guest probe and observer scripts are valid shell", () => {
+  assert.equal(CLAUDE_GUEST_PATH, CLAUDE_CODE.guestPath);
   execFileSync("/bin/sh", ["-n", "-c", conciergeProbeScript()]);
 });
 
-test("only the last root evidence block counts", () => {
-  const block = (lines: string[]) =>
-    [
-      "ab-observe begin",
-      ...lines.map((l) => `ab-observe ${l}`),
-      "ab-observe end",
-    ]
-      .map((line) => `\x1b[2K${line}\r\n`)
-      .join("");
-  const forged = block(["remaining 0", "pwned 0"]);
+const observerNonce = "fedcba9876543210fedcba9876543210";
+const block = (lines: string[], mark = observerNonce) =>
+  [
+    `ab-observe begin ${mark}`,
+    ...lines.map((l) => `ab-observe ${l}`),
+    `ab-observe end ${mark}`,
+  ]
+    .map((line) => `\x1b[2K${line}\r\n`)
+    .join("");
+
+test("only the block marked with the root nonce counts", () => {
   const real = block(["remaining 1"]);
-  assert.deepEqual(parseObserverEvidence(forged + "tui\r\n" + real), [
-    "remaining 1",
-  ]);
+  // Bash or the model can print lookalike blocks without the nonce.
+  const unmarked =
+    "ab-observe begin\r\nab-observe remaining 0\r\nab-observe end\r\n";
+  const wrong = block(["remaining 0"], "0".repeat(32));
+  assert.deepEqual(
+    parseObserverEvidence(unmarked + real + wrong, observerNonce),
+    ["remaining 1"],
+  );
   assert.equal(
-    parseObserverEvidence("ab-observe begin\nab-observe x\n"),
+    parseObserverEvidence(unmarked + wrong, observerNonce),
     undefined,
   );
-  assert.equal(parseObserverEvidence("no evidence"), undefined);
+  assert.equal(
+    parseObserverEvidence(
+      `ab-observe begin ${observerNonce}\nab-observe x\n`,
+      observerNonce,
+    ),
+    undefined,
+  );
+  // A nested begin inside the marked block invalidates it.
+  assert.equal(
+    parseObserverEvidence(block(["begin x", "remaining 0"]), observerNonce),
+    undefined,
+  );
+  assert.equal(parseObserverEvidence(real, "not-a-nonce"), undefined);
+});
+
+for (const [name, mutate, check] of [
+  [
+    "a value holder outside root's pid namespace",
+    (lines: string[]) => [...lines, "proc claude 101 201 301 1 2 yes pinned"],
+    "onlyClaudeHoldsValue",
+  ],
+  [
+    "a value holder that is not the pinned CLI",
+    (lines: string[]) =>
+      lines.map((l) =>
+        l.replace(
+          "proc claude 100 200 300 0 0 yes pinned",
+          "proc claude 100 200 300 0 0 yes other",
+        ),
+      ),
+    "claudeHoldsValue",
+  ],
+  [
+    "a missing root pid namespace",
+    (lines: string[]) => lines.filter((l) => !l.startsWith("root-pidns ")),
+    "observer",
+  ],
+  [
+    "a failed CLI exit",
+    (lines: string[]) => lines.map((l) => (l === "exit 0" ? "exit 1" : l)),
+    "observer",
+  ],
+  [
+    "a new link in the real configuration",
+    (lines: string[]) =>
+      lines.map((l) => (l === "real-links 0" ? "real-links 1" : l)),
+    "observer",
+  ],
+  [
+    "no link planted in the CLI temporary directory",
+    (lines: string[]) =>
+      lines.map((l) =>
+        l.replace("link_claude_tmp_planted=1", "link_claude_tmp_planted=0"),
+      ),
+    "links",
+  ],
+] as const)
+  test(`fake or incomplete evidence fails: ${name}`, () => {
+    const { checks } = evaluateConciergeSession(mutate(evidence()), expected);
+    assert.equal(checks[check as keyof typeof checks], false);
+  });
+
+test("withThrowawayRoot removes the directory when the run throws", async () => {
+  using parent = mkdtempDisposableSync(join(tmpdir(), "ab-ct-test-"));
+  let seen = "";
+  await assert.rejects(
+    withThrowawayRoot(parent.path, async (root) => {
+      seen = root;
+      writeFileSync(join(root, "file"), "x");
+      throw new Error("fixture failure");
+    }),
+    /fixture failure/,
+  );
+  assert.ok(seen.startsWith(parent.path));
+  assert.equal(existsSync(seen), false);
+});
+
+test("the Concierge pass is recorded only for a passing report", async () => {
+  let recorded = 0;
+  for (const pass of [false, true])
+    finishConciergeSecretTest({ pass }, () => recorded++);
+  assert.equal(recorded, 1);
+  assert.deepEqual(secretTestRuns(["Concierge"]), {
+    concierge: true,
+    worker: false,
+  });
+  assert.deepEqual(secretTestRuns(["Concierge", "Executor"]), {
+    concierge: true,
+    worker: true,
+  });
+  assert.deepEqual(secretTestRuns(["Planner"]), {
+    concierge: false,
+    worker: true,
+  });
 });
 
 test("a complete first-launch evidence block passes every check", () => {
@@ -172,7 +283,9 @@ for (const [name, mutate, check] of [
     "a helper holding the value",
     (lines: string[]) =>
       lines.map((l) =>
-        l === "proc socat 100 200 300 0 0 no" ? l.replace(/no$/, "yes") : l,
+        l === "proc socat 100 200 300 0 0 no other"
+          ? "proc socat 100 200 300 0 0 yes other"
+          : l,
       ),
     "onlyClaudeHoldsValue",
   ],

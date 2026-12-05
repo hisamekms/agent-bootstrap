@@ -493,7 +493,7 @@ export function claudeConciergeSecretExec(
     MCP_TOOL_TIMEOUT=${RESEARCH_TOOL_TIMEOUT_MS} MAX_MCP_OUTPUT_TOKENS=${CONCIERGE_MCP_OUTPUT_TOKENS} \
     DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 ${CLAUDE_CODE_INSTRUCTION_ENV.join(" ")} \
     CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 NODE_EXTRA_CA_CERTS="${"$"}{NODE_EXTRA_CA_CERTS:-}" TERM=xterm-256color \
-    /bin/sh -ec '
+    ${selfTest ? 'LO_OBSERVE_NONCE="${LO_OBSERVE_NONCE:-}" ' : ""}/bin/sh -ec '
       ${selfTest ? conciergeObserverStart(variable) : ""}
       ${secretReceive(variable)}
       exec 4<<LO_SECRET
@@ -508,6 +508,8 @@ LO_SECRET
           export ${variable}=\"\$secret\"
           unset secret
           exec \"\$@\"" -- agent concierge-secret "$@" || status=$?
+      # The CLI has exited. Terminal signals no longer stop this shell.
+      trap "" INT QUIT TSTP
       exec 4<&-
       ${selfTest ? conciergeObserverReport() : ""}
       exit "$status"

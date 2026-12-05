@@ -1,3 +1,4 @@
+import { createThrowawayConciergeLease } from "../src/volumes/concierge.ts";
 import { VolumeError } from "../src/volumes/volume.ts";
 import {
   CLAUDE_MANAGED_PATH,
@@ -1758,6 +1759,20 @@ test("secret-file managed settings retain pre-S11 containment bytes for existing
       createHash("sha256").update(JSON.stringify(settings)).digest("hex"),
       digest,
     );
+  }
+});
+
+test("secret-file Worker and Executor keep Edit and Write denied on the temporary directory", () => {
+  for (const actor of ["Executor", "Planner", "Reviewer"] as const) {
+    const deny = managedClaudeSettings(
+      actor,
+      actor === "Executor",
+      [],
+      "secret-file",
+    ).permissions.deny;
+    for (const tool of ["Edit", "Write"])
+      for (const suffix of ["", "/**"])
+        assert.ok(deny.includes(`${tool}(/${SECRET_TOOL_DIRS.tmp}${suffix})`));
   }
 });
 
@@ -5177,6 +5192,93 @@ for (const encoding of [
         kind === "operation.requested" && operation === "sandbox.destroy",
     );
     assert.ok(finishExec >= 0 && finishExec < destroy);
+  });
+
+test("secret-file Concierge flushes a held prefix after an idle gap but still stops on the completed match", async (t) => {
+  // The hold-back is a speed bump: an idle flush can show a prefix.
+  const secret = secretRunFixture(t);
+  const id = randomUUID();
+  const value = secret.fragment.toString();
+  const split = Math.floor(value.length / 2);
+  const output: string[] = [];
+  const { host } = observedFixture(
+    t,
+    {
+      async attachTerminal(_, command, sink) {
+        await secret.deliver();
+        sink?.data(Buffer.from(value.slice(0, split)));
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        assert.ok(!command.signal?.aborted);
+        sink?.data(Buffer.from(value.slice(split)));
+        assert.ok(command.signal?.aborted);
+        return {
+          finished: new Promise(() => {}),
+          terminal: { write() {}, resize() {} },
+        };
+      },
+    },
+    undefined,
+    { claude: secretConciergePolicy(secret) },
+  );
+  const run = await host.runConcierge(
+    secretConciergePlan,
+    id,
+    (terminal) =>
+      attachSecretConcierge(terminal, (chunk) =>
+        output.push(Buffer.from(chunk).toString()),
+      ),
+    undefined,
+    { secretFile: secret.channel, secretTest: "passed" },
+  );
+  assert.equal(run.code, "credential-leak");
+  assert.equal(output.join(""), value.slice(0, split));
+});
+
+for (const throwaway of [false, true])
+  test(`a running Concierge self-test ${throwaway ? "delivers into" : "refuses"} ${throwaway ? "its throwaway lease" : "a dedicated volume lease"}`, async (t) => {
+    const secret = secretRunFixture(t);
+    const id = randomUUID();
+    let attached = false;
+    const results: string[] = [];
+    const policy = secretConciergePolicy(secret);
+    const { host } = observedFixture(
+      t,
+      {
+        async attachTerminal() {
+          attached = true;
+          await secret.deliver();
+          return {
+            finished: Promise.resolve({ exitCode: 0 }),
+            terminal: { write() {}, resize() {} },
+          };
+        },
+      },
+      undefined,
+      {
+        claude: {
+          ...policy,
+          async beginConciergeMount() {
+            return throwaway
+              ? createThrowawayConciergeLease(
+                  { pre: async () => "clean", post: async () => "clean" },
+                  "/fixture/history",
+                  results,
+                )
+              : policy.beginConciergeMount();
+          },
+        },
+      },
+    );
+    const run = await host.runConcierge(
+      secretConciergePlan,
+      id,
+      (terminal) => attachSecretConcierge(terminal),
+      undefined,
+      { secretFile: secret.channel, secretTest: "running" },
+    );
+    assert.equal(attached, throwaway);
+    assert.equal(run.outcome, throwaway ? "ok" : "failed");
+    if (throwaway) assert.deepEqual(results, ["post:clean"]);
   });
 
 test("managed Concierge preserves failures racing with cancellation", async (t) => {

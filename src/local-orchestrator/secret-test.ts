@@ -75,7 +75,9 @@ import {
 } from "./secret-test-record.ts";
 import { resolveConfigTarget } from "./target.ts";
 import {
+  finishConciergeSecretTest,
   runConciergeSecretTest,
+  secretTestRuns,
   withThrowawayRoot,
 } from "./concierge-secret-test.ts";
 import type { TrustedHostRunOptions } from "../trusted-host.ts";
@@ -822,7 +824,8 @@ export async function runSecretTest(
     layers.config.profileResources,
   );
   const baseImage = profiles.get("base").image;
-  if (grant?.actors.includes("Concierge")) {
+  const runs = secretTestRuns(grant?.actors ?? []);
+  if (runs.concierge) {
     const conciergeProfile = profiles.has("concierge")
       ? profiles.get("concierge")
       : undefined;
@@ -860,16 +863,15 @@ export async function runSecretTest(
       }),
     );
     // Only root and host evidence from the run above can create the pass.
-    if (conciergeReport.pass)
+    finishConciergeSecretTest(conciergeReport, () =>
       recordConciergeSecretTestPass(
         effective.config,
         userStateDirectory(host.env),
         variable,
         conciergeProfile,
-      );
-    if (grant.actors.every((actor) => actor === "Concierge"))
-      return { ...conciergeReport, actor: "Concierge" as const };
-    if (!conciergeReport.pass)
+      ),
+    );
+    if (!runs.worker || !conciergeReport.pass)
       return { ...conciergeReport, actor: "Concierge" as const };
   }
   return withVmJob(host.env, async () => {

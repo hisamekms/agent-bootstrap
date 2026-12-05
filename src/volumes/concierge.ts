@@ -659,3 +659,49 @@ export function throwawayConciergeScans(
     post: (values: readonly Uint8Array[]) => scan(true, values),
   };
 }
+
+const throwawayLeases = new WeakSet<object>();
+
+/** A Concierge lease on a throwaway configuration directory that the
+ * self-test created. The trusted host accepts a running self-test only with
+ * a lease made here, so a dedicated volume never skips the pass check. */
+export function createThrowawayConciergeLease(
+  scans: ReturnType<typeof throwawayConciergeScans>,
+  directory: string,
+  results: string[],
+) {
+  return (async () => {
+    const pre = await scans.pre();
+    if (pre !== "clean") {
+      results.push(`pre:${pre}`);
+      throw new Error(`Self-test pre-scan refused (${pre})`);
+    }
+    let ended = false;
+    const lease = {
+      directory: () => directory,
+      async finish(delivered: readonly Uint8Array[] | "unarmed") {
+        if (ended) return;
+        ended = true;
+        const result =
+          delivered === "unarmed"
+            ? await scans.post([])
+            : delivered.length && delivered.every((value) => value.byteLength)
+              ? await scans.post(delivered)
+              : "post-scan-unconfirmed";
+        results.push(`post:${result}`);
+        if (result !== "clean")
+          throw new Error(`Self-test post-scan quarantined (${result})`);
+      },
+      abandon() {
+        ended = true;
+        results.push("post:abandoned");
+      },
+    };
+    throwawayLeases.add(lease);
+    return lease;
+  })();
+}
+
+export function isThrowawayConciergeLease(lease: object): boolean {
+  return throwawayLeases.has(lease);
+}

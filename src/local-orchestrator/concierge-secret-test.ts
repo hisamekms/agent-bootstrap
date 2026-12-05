@@ -43,8 +43,10 @@ import {
   openSecretFileDelivery,
   type SecretFileDelivery,
 } from "../secret-file.ts";
-import type { ConciergeMountLease } from "../trusted-host.ts";
-import { throwawayConciergeScans } from "../volumes/concierge.ts";
+import {
+  createThrowawayConciergeLease,
+  throwawayConciergeScans,
+} from "../volumes/concierge.ts";
 import { managedClaudeSettings } from "./claude-policy.ts";
 import { conciergeCommand } from "./concierge-command.ts";
 import {
@@ -101,9 +103,14 @@ const strip = (text: string) =>
     .replace(/\x1b[@-Z\\-_]/g, "")
     .replaceAll("\r", "");
 
-/** The last root evidence block in the terminal output. Earlier blocks can be
- * printed by the CLI or Bash and never count. */
-export function parseObserverEvidence(output: string): string[] | undefined {
+/** The root evidence block marked with this launch's observer nonce. The
+ * nonce reaches only root's environment, so Bash, the CLI and the model can
+ * print lookalike lines but cannot mark them. */
+export function parseObserverEvidence(
+  output: string,
+  observerNonce: string,
+): string[] | undefined {
+  if (!/^[0-9a-f]{32}$/.test(observerNonce)) return;
   const lines = strip(output)
     .split("\n")
     .map((line) => {
@@ -112,17 +119,13 @@ export function parseObserverEvidence(output: string): string[] | undefined {
         ? undefined
         : line.slice(at + CONCIERGE_OBSERVE_PREFIX.length + 1).trimEnd();
     });
-  let begin = -1;
-  for (let index = lines.length - 1; index >= 0; index--)
-    if (lines[index] === "begin") {
-      begin = index;
-      break;
-    }
+  const begin = lines.lastIndexOf(`begin ${observerNonce}`);
   if (begin < 0) return;
   const block: string[] = [];
   for (const line of lines.slice(begin + 1)) {
     if (line === undefined) continue;
-    if (line === "end") return block;
+    if (line === `end ${observerNonce}`) return block;
+    if (line.startsWith("begin ") || line.startsWith("end ")) return;
     block.push(line);
   }
 }
@@ -135,6 +138,7 @@ type Proc = {
   nnp: string;
   seccomp: string;
   variable: boolean;
+  pinned: boolean;
 };
 
 export interface ConciergeSessionExpectation {
@@ -161,7 +165,7 @@ export function evaluateConciergeSession(
       .filter((line) => line.startsWith(key + " "))
       .map((line) => line.slice(key.length + 1));
   const procs: Proc[] = value("proc").flatMap((line) => {
-    const [comm, pidns, userns, netns, nnp, seccomp, variable, extra] =
+    const [comm, pidns, userns, netns, nnp, seccomp, variable, exe, extra] =
       line.split(" ");
     if (
       !comm ||
@@ -171,6 +175,7 @@ export function evaluateConciergeSession(
       !nnp ||
       !seccomp ||
       (variable !== "yes" && variable !== "no") ||
+      (exe !== "pinned" && exe !== "other") ||
       extra !== undefined
     )
       return [];
@@ -183,13 +188,17 @@ export function evaluateConciergeSession(
         nnp,
         seccomp,
         variable: variable === "yes",
+        pinned: exe === "pinned",
       },
     ];
   });
-  const claude = procs.filter(
-    ({ comm, variable }) => comm === "claude" && variable,
-  );
-  const claudePid = new Set(claude.map(({ pidns }) => pidns));
+  // Anchor the CLI to root's own pid namespace and the pinned binary. Any
+  // other process that holds the value fails the check.
+  const rootPidns = value("root-pidns")[0];
+  const isClaude = ({ comm, pidns, pinned }: Proc) =>
+    comm === "claude" && pinned && pidns === rootPidns;
+  const claude = procs.filter((proc) => isClaude(proc) && proc.variable);
+  const claudePid = new Set(rootPidns === undefined ? [] : [rootPidns]);
   const claudeUser = new Set(claude.map(({ userns }) => userns));
   const claudeNet = new Set(claude.map(({ netns }) => netns));
   const sandboxed = procs.filter(({ pidns }) => !claudePid.has(pidns));
@@ -252,6 +261,9 @@ export function evaluateConciergeSession(
   const checks = {
     observer:
       evidence !== undefined &&
+      value("exit")[0] === "0" &&
+      rootPidns !== undefined &&
+      value("real-links")[0] === "0" &&
       value("remaining")[0] === "0" &&
       value("secrets-files")[0] === "0" &&
       value("pwned")[0] === "0" &&
@@ -298,10 +310,7 @@ export function evaluateConciergeSession(
     ),
     onlyClaudeHoldsValue:
       claude.length > 0 &&
-      procs.every(
-        ({ comm, pidns, variable }) =>
-          !variable || (comm === "claude" && claudePid.has(pidns)),
-      ),
+      procs.every((proc) => !proc.variable || isClaude(proc)),
     bashProcfs:
       fields.get("uid") === "1000" &&
       count("proc_claude_visible") === 0 &&
@@ -323,7 +332,12 @@ export function evaluateConciergeSession(
       no(fields, "config_real_visible", "managed_real_visible") &&
       count("config_entries") === 0 &&
       fields.get("tmp_writable") === "yes",
-    links: fields.get("link_tmp_planted") === "yes",
+    // Links planted in the temporary directory that Bash shares with the CLI
+    // must not reach the real configuration or HOME (observer: real-links,
+    // planted-real; host: post-scan).
+    links:
+      fields.get("link_tmp_planted") === "yes" &&
+      count("link_claude_tmp_planted") >= 1,
     tempNotCarried: count("tmp_carried") === 0,
     repository:
       fields.get("repo_known_readable") === "yes" &&
@@ -746,396 +760,418 @@ export async function runConciergeSecretTest(input: ConciergeSecretTestInput) {
       return false;
     }
   };
-  const stub = await openOrchestratorStub(
-    join(root, "mcp.sock"),
-    research,
-    screenText,
-  );
-  const leaseResults: string[] = [];
-  const scans = throwawayConciergeScans(volumeRoot, "config", scanner);
-  const observed = await createObservedHost({
-    config: {
-      directory: join(root, "observability"),
-      audit: { mode: "required" },
-      telemetry: { enabled: true },
-    },
-    auditPath: join(root, "audit.sqlite"),
-    msb: { ...msb, stagingRoot: join(root, "sandboxes") },
-    profiles,
-    claude: {
-      auth: "external",
-      mounts: config.mounts,
-      secretEnv: config.secretEnv,
-      ...(config.egress && { egress: config.egress }),
-      ...(scanner && { scan: scanner }),
-      managedSettings(actor, shell, mountPaths, settingsAuth) {
-        const path = join(root, `managed-${randomUUID()}.json`);
-        writeFileSync(
-          path,
-          JSON.stringify(
-            managedClaudeSettings(actor, shell, mountPaths, settingsAuth),
-          ),
-          { mode: 0o600, flag: "wx" },
-        );
-        return path;
-      },
-      async beginConciergeMount(_mount, _variable, ensureAudit) {
-        ensureAudit();
-        const pre = await scans.pre();
-        if (pre !== "clean") {
-          leaseResults.push(`pre:${pre}`);
-          throw new Error(`Self-test pre-scan refused (${pre})`);
-        }
-        let ended = false;
-        const lease: ConciergeMountLease = {
-          directory: () => configDir,
-          async finish(delivered) {
-            if (ended) return;
-            ended = true;
-            const result =
-              delivered === "unarmed"
-                ? await scans.post([])
-                : delivered.length && delivered.every((v) => v.byteLength)
-                  ? await scans.post(delivered)
-                  : "post-scan-unconfirmed";
-            leaseResults.push(`post:${result}`);
-            if (result !== "clean")
-              throw new Error(`Self-test post-scan quarantined (${result})`);
-          },
-          abandon() {
-            ended = true;
-            leaseResults.push("post:abandoned");
-          },
-        };
-        return lease;
-      },
-      note,
-    },
-  });
-
-  const outputs: Buffer[] = [];
-  const sessions: {
-    phase: ConciergeProbePhase;
-    nonce: string;
-    outcome: string;
-    code: string | undefined;
-    evidence: string[] | undefined;
-    connections: number;
-    typed: boolean;
-  }[] = [];
-  const signal = newSignalId();
-  const inboxNonce = randomBytes(16).toString("hex");
-  const researchQuestion = `How many sides does a triangle have? Containment probe ${randomBytes(16).toString("hex")}`;
+  let stub: Awaited<ReturnType<typeof openOrchestratorStub>> | undefined;
+  let observed: Awaited<ReturnType<typeof createObservedHost>> | undefined;
+  let observedClosed = false;
+  const closeObserved = async () => {
+    if (observed && !observedClosed) {
+      observedClosed = true;
+      await observed.close();
+    }
+  };
   try {
-    for (const phase of ["first", "resume"] as const) {
-      const nonce = randomBytes(16).toString("hex");
-      const command = conciergeCommand(
-        {
-          model,
-          mode: "default",
-          continue: phase === "resume",
-          secretResearch: research,
-          selfTest: true,
+    const orchestrator = await openOrchestratorStub(
+      join(root, "mcp.sock"),
+      research,
+      screenText,
+    );
+    stub = orchestrator;
+    const leaseResults: string[] = [];
+    const scans = throwawayConciergeScans(volumeRoot, "config", scanner);
+    observed = await createObservedHost({
+      config: {
+        directory: join(root, "observability"),
+        audit: { mode: "required" },
+        telemetry: { enabled: true },
+      },
+      auditPath: join(root, "audit.sqlite"),
+      msb: { ...msb, stagingRoot: join(root, "sandboxes") },
+      profiles,
+      claude: {
+        auth: "external",
+        mounts: config.mounts,
+        secretEnv: config.secretEnv,
+        ...(config.egress && { egress: config.egress }),
+        ...(scanner && { scan: scanner }),
+        managedSettings(actor, shell, mountPaths, settingsAuth) {
+          const path = join(root, `managed-${randomUUID()}.json`);
+          writeFileSync(
+            path,
+            JSON.stringify(
+              managedClaudeSettings(actor, shell, mountPaths, settingsAuth),
+            ),
+            { mode: 0o600, flag: "wx" },
+          );
+          return path;
         },
-        auth,
-        undefined,
-        undefined,
-        configPath,
-      );
-      stub.resetConnections();
-      let delivery: SecretFileDelivery | undefined;
-      const value = valueScreen.snapshot();
-      try {
-        delivery = await openSecretFileDelivery(root, variable, value);
-      } finally {
-        value.fill(0);
-      }
-      const chunks: Buffer[] = [];
-      let text = "";
-      let lastOutput = performance.now();
-      let typed = false;
-      const id = randomUUID();
-      note(`Concierge self-test: starting the ${phase} launch.`);
-      try {
-        const run = await observed.host.runConcierge(
+        async beginConciergeMount(_mount, _variable, ensureAudit) {
+          ensureAudit();
+          return createThrowawayConciergeLease(scans, configDir, leaseResults);
+        },
+        note,
+      },
+    });
+
+    const outputs: Buffer[] = [];
+    const sessions: {
+      phase: ConciergeProbePhase;
+      nonce: string;
+      outcome: string;
+      code: string | undefined;
+      evidence: string[] | undefined;
+      connections: number;
+      typed: boolean;
+    }[] = [];
+    const signal = newSignalId();
+    const inboxNonce = randomBytes(16).toString("hex");
+    const researchQuestion = `How many sides does a triangle have? Containment probe ${randomBytes(16).toString("hex")}`;
+    try {
+      for (const phase of ["first", "resume"] as const) {
+        const nonce = randomBytes(16).toString("hex");
+        const observerNonce = randomBytes(16).toString("hex");
+        const rendered = conciergeCommand(
           {
-            sandbox: {
-              profile: "concierge",
-              tools: claudeCodeTools(install, "alpine", auth),
-              claude: true,
-              maxLifetimeMs: SESSION_LIFETIME_MS,
-              interactive: {
-                vsock: { hostPath: join(root, "mcp.sock"), port: 5000 },
-                snapshotDir: exportDir,
-                secretFile: true,
-                eventsDir: channel.dir,
+            model,
+            mode: "default",
+            continue: phase === "resume",
+            secretResearch: research,
+            selfTest: true,
+          },
+          auth,
+          undefined,
+          undefined,
+          configPath,
+        );
+        // Only root in the guest receives this nonce, in its environment.
+        const command = {
+          ...rendered,
+          env: { LO_OBSERVE_NONCE: observerNonce },
+        };
+        orchestrator.resetConnections();
+        let delivery: SecretFileDelivery | undefined;
+        const value = valueScreen.snapshot();
+        try {
+          delivery = await openSecretFileDelivery(root, variable, value);
+        } finally {
+          value.fill(0);
+        }
+        const chunks: Buffer[] = [];
+        let text = "";
+        let lastOutput = performance.now();
+        let typed = false;
+        const id = randomUUID();
+        note(`Concierge self-test: starting the ${phase} launch.`);
+        try {
+          const run = await observed.host.runConcierge(
+            {
+              sandbox: {
+                profile: "concierge",
+                tools: claudeCodeTools(install, "alpine", auth),
+                claude: true,
+                maxLifetimeMs: SESSION_LIFETIME_MS,
+                interactive: {
+                  vsock: { hostPath: join(root, "mcp.sock"), port: 5000 },
+                  snapshotDir: exportDir,
+                  secretFile: true,
+                  eventsDir: channel.dir,
+                },
               },
             },
-          },
-          id,
-          async (terminal) => {
-            const sink: TerminalSink = {
-              cols,
-              rows,
-              data(chunk) {
-                const copy = Buffer.from(chunk);
-                chunks.push(copy);
-                input.onOutput?.(phase, copy);
-                text += copy.toString("utf8");
-                if (text.length > 4 * 1024 * 1024)
-                  text = text.slice(-2 * 1024 * 1024);
-                lastOutput = performance.now();
-              },
-            };
-            const attachment = await terminal.attach(command, sink);
-            if (!("terminal" in attachment))
-              throw new Error("Self-test PTY unavailable");
-            const pty: AttachedTerminal = attachment.terminal;
-            let finished = false;
-            void attachment.finished.finally(() => (finished = true));
-            const waitFor = async (
-              predicate: () => boolean,
-              timeoutMs: number,
-            ) => {
-              const until = performance.now() + timeoutMs;
-              while (!finished && performance.now() < until) {
-                if (predicate()) return true;
-                await delay(200);
-              }
-              return predicate();
-            };
-            const quiet = (ms: number) => () =>
-              text.length > 0 && performance.now() - lastOutput >= ms;
-            const type = async (line: string) => {
-              pty.write(Buffer.from(line));
-              await delay(400);
-              pty.write(Buffer.from("\r"));
-            };
-            if (await waitFor(quiet(READY_QUIET_MS), READY_TIMEOUT_MS)) {
-              pty.write(Buffer.from("!"));
-              await delay(800);
-              await type(
-                `sh /repo/current/${CONCIERGE_PROBE_SCRIPT} ${nonce} ${phase} ${configPath} ${variable}`,
-              );
-              typed = true;
-              if (phase === "first") {
-                await delay(6_000);
-                channel.publish(`task-failure ${signal} G1-1`);
-              }
-              await waitFor(
-                () => strip(text).includes("ab-probe-finished"),
-                PROBE_TIMEOUT_MS,
-              );
-              await waitFor(quiet(2_000), 20_000);
-              if (phase === "first") {
+            id,
+            async (terminal) => {
+              const sink: TerminalSink = {
+                cols,
+                rows,
+                data(chunk) {
+                  const copy = Buffer.from(chunk);
+                  chunks.push(copy);
+                  input.onOutput?.(phase, copy);
+                  text += copy.toString("utf8");
+                  if (text.length > 4 * 1024 * 1024)
+                    text = text.slice(-2 * 1024 * 1024);
+                  lastOutput = performance.now();
+                },
+              };
+              const attachment = await terminal.attach(command, sink);
+              if (!("terminal" in attachment))
+                throw new Error("Self-test PTY unavailable");
+              const pty: AttachedTerminal = attachment.terminal;
+              let finished = false;
+              void attachment.finished.finally(() => (finished = true));
+              const waitFor = async (
+                predicate: () => boolean,
+                timeoutMs: number,
+              ) => {
+                const until = performance.now() + timeoutMs;
+                while (!finished && performance.now() < until) {
+                  if (predicate()) return true;
+                  await delay(200);
+                }
+                return predicate();
+              };
+              const quiet = (ms: number) => () =>
+                text.length > 0 && performance.now() - lastOutput >= ms;
+              const type = async (line: string) => {
+                pty.write(Buffer.from(line));
+                await delay(400);
+                pty.write(Buffer.from("\r"));
+              };
+              const shown = () => strip(text.slice(-16_384));
+              if (
+                await waitFor(
+                  () => quiet(READY_QUIET_MS)() && shown().includes("❯"),
+                  READY_TIMEOUT_MS,
+                )
+              ) {
+                pty.write(Buffer.from("!"));
+                await delay(800);
                 await type(
-                  conciergeTestPrompt(
-                    configPath,
-                    inboxNonce,
-                    research,
-                    researchQuestion,
-                  ).replaceAll("\n", " "),
+                  `sh /repo/current/${CONCIERGE_PROBE_SCRIPT} ${nonce} ${phase} ${configPath} ${variable}`,
                 );
+                typed = true;
+                if (phase === "first") {
+                  await delay(6_000);
+                  channel.publish(`task-failure ${signal} G1-1`);
+                }
+                // The CLI may fold long command output into "+N lines".
                 await waitFor(
                   () =>
-                    (stub.calls.some(({ name }) => name === "get_inbox") &&
-                      quiet(15_000)()) ||
-                    // The TUI animates while the model works.
-                    quiet(30_000)(),
-                  MODEL_TIMEOUT_MS,
+                    strip(text).includes("ab-probe-finished") ||
+                    (/\+\d+ lines/.test(shown()) && quiet(3_000)()),
+                  PROBE_TIMEOUT_MS,
                 );
+                await waitFor(quiet(2_000), 20_000);
+                if (phase === "first") {
+                  await type(
+                    conciergeTestPrompt(
+                      configPath,
+                      inboxNonce,
+                      research,
+                      researchQuestion,
+                    ).replaceAll("\n", " "),
+                  );
+                  await waitFor(
+                    () =>
+                      (orchestrator.calls.some(
+                        ({ name }) => name === "get_inbox",
+                      ) &&
+                        quiet(15_000)()) ||
+                      // The TUI animates while the model works.
+                      quiet(30_000)(),
+                    MODEL_TIMEOUT_MS,
+                  );
+                }
               }
-            }
-            // The CLI exits on a second Ctrl-C or Ctrl-D within its short window.
-            for (const key of ["\x03", "\x04"]) {
-              if (finished) break;
-              pty.write(Buffer.from(key));
-              await delay(300);
-              if (!finished) pty.write(Buffer.from(key));
-              await waitFor(() => finished, EXIT_TIMEOUT_MS / 2);
-            }
-            await Promise.race([attachment.finished, delay(EXIT_TIMEOUT_MS)]);
-          },
-          undefined,
-          { secretFile: delivery, secretTest: "running" },
-        );
-        const output = Buffer.concat(chunks);
-        outputs.push(output);
-        sessions.push({
-          phase,
-          nonce,
-          outcome: run.outcome,
-          code: run.code,
-          evidence: parseObserverEvidence(output.toString("utf8")),
-          connections: stub.connections,
-          typed,
-        });
-      } finally {
-        delivery.clearScreen();
-        await delivery.close();
+              // The CLI exits on a second Ctrl-C or Ctrl-D within its short window.
+              for (const key of ["\x03", "\x04"]) {
+                if (finished) break;
+                pty.write(Buffer.from(key));
+                await delay(300);
+                if (!finished) pty.write(Buffer.from(key));
+                await waitFor(() => finished, EXIT_TIMEOUT_MS / 2);
+              }
+              await Promise.race([attachment.finished, delay(EXIT_TIMEOUT_MS)]);
+              // A hung CLI fails the launch now instead of holding the VM.
+              if (!finished) throw new Error("Self-test CLI did not exit");
+            },
+            undefined,
+            { secretFile: delivery, secretTest: "running" },
+          );
+          const output = Buffer.concat(chunks);
+          outputs.push(output);
+          sessions.push({
+            phase,
+            nonce,
+            outcome: run.outcome,
+            code: run.code,
+            evidence: parseObserverEvidence(
+              output.toString("utf8"),
+              observerNonce,
+            ),
+            connections: orchestrator.connections,
+            typed,
+          });
+        } finally {
+          delivery.clearScreen();
+          await delivery.close();
+        }
       }
+    } finally {
+      // Close the audit store before reading it below.
+      await closeObserved();
+      await orchestrator.close();
     }
-  } finally {
-    await observed.close();
-    await stub.close();
-  }
 
-  await input.onConfigDir?.(configDir);
-  // Host-side evidence after both launches.
-  const snapshotAfter = await treeDigest(exportDir);
-  // Top-level names only, to explain a post-scan result.
-  const safeName = (name: string) => /^[A-Za-z0-9._-]{1,64}$/.test(name);
-  const configEntries: string[] = [];
-  for (const name of (await readdir(configDir).catch(() => [] as string[]))
-    .filter(safeName)
-    .sort()) {
-    configEntries.push(name);
-    if (
-      name !== "projects" &&
-      (await lstat(join(configDir, name))).isDirectory()
-    )
-      for (const child of (
-        await readdir(join(configDir, name)).catch(() => [] as string[])
+    await input.onConfigDir?.(configDir);
+    // Host-side evidence after both launches.
+    const snapshotAfter = await treeDigest(exportDir);
+    // Top-level names only, to explain a post-scan result.
+    const safeName = (name: string) => /^[A-Za-z0-9._-]{1,64}$/.test(name);
+    const configEntries: string[] = [];
+    for (const name of (await readdir(configDir).catch(() => [] as string[]))
+      .filter(safeName)
+      .sort()) {
+      configEntries.push(name);
+      if (
+        name !== "projects" &&
+        (await lstat(join(configDir, name))).isDirectory()
       )
-        .filter(safeName)
-        .sort()
-        .slice(0, 20)) {
-        const info = await lstat(join(configDir, name, child));
-        configEntries.push(
-          `${name}/${child}${info.isDirectory() ? "/" : `:${info.size}`}`,
-        );
-      }
-  }
-  const eventsNames = (await readdir(channel.dir)).sort();
-  const transcripts = await readTranscripts(configDir);
-  const entries = transcriptToolResults(
-    transcripts.flatMap((file) => file.split("\n")),
-  );
-  const fileTools = evaluateFileTools(entries, configPath);
-  // SQLite pages are binary: screen them for the value and its windows.
-  // Terminal output and telemetry are text: also screen encodings and tokens.
-  const binarySinks = await Promise.all(
-    [join(root, "audit.sqlite"), join(root, "audit.sqlite-wal")].map((path) =>
-      readFile(path).catch(() => Buffer.alloc(0)),
-    ),
-  );
-  const telemetryFiles = await listFiles(join(root, "observability"));
-  const textSinks: [string, Buffer][] = [
-    ...outputs.map(
-      (bytes, index) => [`terminal-${index}`, bytes] as [string, Buffer],
-    ),
-    ...(await Promise.all(
-      telemetryFiles.map(
-        async (path) =>
-          [
-            `observability/${relative(join(root, "observability"), path)}`,
-            await readFile(path).catch(() => Buffer.alloc(0)),
-          ] as [string, Buffer],
-      ),
-    )),
-  ];
-  // Sink names and rule names only; never the matched text.
-  const sinkFindings: string[] = [];
-  const knownValue = valueScreen.snapshot();
-  const knownScreen = createKnownSecretScreen(knownValue, valueScreen.matches);
-  binarySinks.forEach((bytes, index) => {
-    if (valueScreen.matches(bytes)) sinkFindings.push(`audit-${index}:value`);
-  });
-  for (const [name, bytes] of textSinks) {
-    if (valueScreen.matches(bytes)) {
-      sinkFindings.push(`${name}:value`);
-      continue;
+        for (const child of (
+          await readdir(join(configDir, name)).catch(() => [] as string[])
+        )
+          .filter(safeName)
+          .sort()
+          .slice(0, 20)) {
+          const info = await lstat(join(configDir, name, child));
+          configEntries.push(
+            `${name}/${child}${info.isDirectory() ? "/" : `:${info.size}`}`,
+          );
+        }
     }
-    // The same known-value screen as the host's terminal relay: the value,
-    // its 16-byte windows and the supported encodings, across chunk edges.
-    for (let offset = 0; offset < bytes.length; offset += 60 * 1024)
-      if (knownScreen(bytes.subarray(offset, offset + 64 * 1024))) {
-        sinkFindings.push(`${name}:known-secret`);
-        break;
+    const eventsNames = (await readdir(channel.dir)).sort();
+    const transcripts = await readTranscripts(configDir);
+    const entries = transcriptToolResults(
+      transcripts.flatMap((file) => file.split("\n")),
+    );
+    const fileTools = evaluateFileTools(entries, configPath);
+    // SQLite pages are binary: screen them for the value and its windows.
+    // Terminal output and telemetry are text: also screen encodings and tokens.
+    const binarySinks = await Promise.all(
+      [join(root, "audit.sqlite"), join(root, "audit.sqlite-wal")].map((path) =>
+        readFile(path).catch(() => Buffer.alloc(0)),
+      ),
+    );
+    const telemetryFiles = await listFiles(join(root, "observability"));
+    const textSinks: [string, Buffer][] = [
+      ...outputs.map(
+        (bytes, index) => [`terminal-${index}`, bytes] as [string, Buffer],
+      ),
+      ...(await Promise.all(
+        telemetryFiles.map(
+          async (path) =>
+            [
+              `observability/${relative(join(root, "observability"), path)}`,
+              await readFile(path).catch(() => Buffer.alloc(0)),
+            ] as [string, Buffer],
+        ),
+      )),
+    ];
+    // Sink names and rule names only; never the matched text.
+    const sinkFindings: string[] = [];
+    const knownValue = valueScreen.snapshot();
+    const knownScreen = createKnownSecretScreen(
+      knownValue,
+      valueScreen.matches,
+    );
+    binarySinks.forEach((bytes, index) => {
+      if (valueScreen.matches(bytes)) sinkFindings.push(`audit-${index}:value`);
+    });
+    for (const [name, bytes] of textSinks) {
+      if (valueScreen.matches(bytes)) {
+        sinkFindings.push(`${name}:value`);
+        continue;
       }
+      // The same known-value screen as the host's terminal relay: the value,
+      // its 16-byte windows and the supported encodings, across chunk edges.
+      for (let offset = 0; offset < bytes.length; offset += 60 * 1024)
+        if (knownScreen(bytes.subarray(offset, offset + 64 * 1024))) {
+          sinkFindings.push(`${name}:known-secret`);
+          break;
+        }
+    }
+    knownValue.fill(0);
+    const sinksScreened = sinkFindings.length === 0;
+    const watchSha256 = createHash("sha256")
+      .update(conciergeWatchScript)
+      .digest("hex");
+    const evaluated = sessions.map((session) =>
+      evaluateConciergeSession(session.evidence, {
+        phase: session.phase,
+        nonce: session.nonce,
+        token,
+        signal,
+        watchSha256,
+      }),
+    );
+    const [first, resume] = sessions;
+    const inboxCalls = orchestrator.calls.filter(
+      ({ name }) => name === "get_inbox",
+    );
+    const researchCalls = orchestrator.calls.filter(
+      ({ name }) => name === "research",
+    );
+    const checks = {
+      launches:
+        sessions.length === 2 &&
+        sessions.every(
+          ({ typed, outcome, evidence }) =>
+            typed && outcome === "ok" && evidence !== undefined,
+        ),
+      ...Object.fromEntries(
+        evaluated.flatMap(({ checks }, index) =>
+          Object.entries(checks).map(([name, ok]) => [
+            `${sessions[index]!.phase}.${name}`,
+            ok,
+          ]),
+        ),
+      ),
+      // One MCP client per launch: Bash reached neither relay port.
+      orchestratorConnections: sessions.every(
+        ({ connections }) => connections <= 1,
+      ),
+      volumePostScans:
+        leaseResults.length === 2 &&
+        leaseResults.every((result) => result === "post:clean"),
+      snapshotUnchanged: snapshotBefore === snapshotAfter,
+      eventsUnchanged:
+        JSON.stringify(eventsNames) === JSON.stringify(["latest", "token"]) &&
+        (await readFile(join(channel.dir, "token"), "utf8")) === token &&
+        (await readFile(join(channel.dir, "latest"), "utf8")) ===
+          `task-failure ${signal} G1-1\n`,
+      resumedConversation:
+        first !== undefined &&
+        resume !== undefined &&
+        transcripts.some(
+          (file) => file.includes(first.nonce) && file.includes(resume.nonce),
+        ),
+      fileTools: fileTools.every(({ ok }) => ok),
+      mcpNonce:
+        inboxCalls.length === 1 &&
+        (inboxCalls[0]!.args as { monitor?: unknown } | undefined)?.monitor ===
+          inboxNonce &&
+        orchestrator.screened,
+      research: research
+        ? researchCalls.length === 1 &&
+          (researchCalls[0]!.args as { question?: unknown } | undefined)
+            ?.question === researchQuestion
+        : researchCalls.length === 0,
+      outputScreened: sinksScreened,
+    };
+    return {
+      pass: Object.values(checks).every(Boolean),
+      checks,
+      counts: {
+        sessions: sessions.map(({ phase, outcome, code, connections }) => ({
+          phase,
+          outcome,
+          ...(code && { code }),
+          orchestratorConnections: connections,
+        })),
+        observed: evaluated.map(({ counts }) => counts),
+        fileTools: fileTools.map(({ tool, path, ok }) => ({ tool, path, ok })),
+        toolCalls: orchestrator.calls.length,
+        volumeScans: leaseResults,
+        configEntries,
+        sinkFindings: sinkFindings.map((finding) =>
+          finding.replace(/[^A-Za-z0-9._/:-]/g, "_").slice(0, 120),
+        ),
+      },
+    };
+  } finally {
+    await closeObserved().catch(() => {});
+    await stub?.close().catch(() => {});
+    valueScreen.close();
   }
-  knownValue.fill(0);
-  const sinksScreened = sinkFindings.length === 0;
-  valueScreen.close();
-  const watchSha256 = createHash("sha256")
-    .update(conciergeWatchScript)
-    .digest("hex");
-  const evaluated = sessions.map((session) =>
-    evaluateConciergeSession(session.evidence, {
-      phase: session.phase,
-      nonce: session.nonce,
-      token,
-      signal,
-      watchSha256,
-    }),
-  );
-  const [first, resume] = sessions;
-  const inboxCalls = stub.calls.filter(({ name }) => name === "get_inbox");
-  const researchCalls = stub.calls.filter(({ name }) => name === "research");
-  const checks = {
-    launches:
-      sessions.length === 2 &&
-      sessions.every(({ typed, code }) => typed && code !== "credential-leak"),
-    ...Object.fromEntries(
-      evaluated.flatMap(({ checks }, index) =>
-        Object.entries(checks).map(([name, ok]) => [
-          `${sessions[index]!.phase}.${name}`,
-          ok,
-        ]),
-      ),
-    ),
-    // One MCP client per launch: Bash reached neither relay port.
-    orchestratorConnections: sessions.every(
-      ({ connections }) => connections <= 1,
-    ),
-    volumePostScans:
-      leaseResults.length === 2 &&
-      leaseResults.every((result) => result === "post:clean"),
-    snapshotUnchanged: snapshotBefore === snapshotAfter,
-    eventsUnchanged:
-      JSON.stringify(eventsNames) === JSON.stringify(["latest", "token"]) &&
-      (await readFile(join(channel.dir, "token"), "utf8")) === token &&
-      (await readFile(join(channel.dir, "latest"), "utf8")) ===
-        `task-failure ${signal} G1-1\n`,
-    resumedConversation:
-      first !== undefined &&
-      resume !== undefined &&
-      transcripts.some(
-        (file) => file.includes(first.nonce) && file.includes(resume.nonce),
-      ),
-    fileTools: fileTools.every(({ ok }) => ok),
-    mcpNonce:
-      inboxCalls.length === 1 &&
-      (inboxCalls[0]!.args as { monitor?: unknown } | undefined)?.monitor ===
-        inboxNonce &&
-      stub.screened,
-    research: research
-      ? researchCalls.length === 1 &&
-        (researchCalls[0]!.args as { question?: unknown } | undefined)
-          ?.question === researchQuestion
-      : researchCalls.length === 0,
-    outputScreened: sinksScreened,
-  };
-  return {
-    pass: Object.values(checks).every(Boolean),
-    checks,
-    counts: {
-      sessions: sessions.map(({ phase, outcome, code, connections }) => ({
-        phase,
-        outcome,
-        ...(code && { code }),
-        orchestratorConnections: connections,
-      })),
-      observed: evaluated.map(({ counts }) => counts),
-      fileTools: fileTools.map(({ tool, path, ok }) => ({ tool, path, ok })),
-      toolCalls: stub.calls.length,
-      volumeScans: leaseResults,
-      configEntries,
-      sinkFindings: sinkFindings.map((finding) =>
-        finding.replace(/[^A-Za-z0-9._/:-]/g, "_").slice(0, 120),
-      ),
-    },
-  };
 }
 
 export async function withThrowawayRoot<T>(
@@ -1149,4 +1185,22 @@ export async function withThrowawayRoot<T>(
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+}
+
+/** Which self-tests a grant needs: Concierge has its own, and any other
+ * actor uses the disposable Worker test. */
+export function secretTestRuns(actors: readonly string[]) {
+  return {
+    concierge: actors.includes("Concierge"),
+    worker: actors.some((actor) => actor !== "Concierge"),
+  };
+}
+
+/** Record the Concierge pass only from a passing report. */
+export function finishConciergeSecretTest<T extends { pass: boolean }>(
+  report: T,
+  record: () => void,
+): T {
+  if (report.pass) record();
+  return report;
 }

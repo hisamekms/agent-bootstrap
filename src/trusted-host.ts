@@ -44,6 +44,7 @@ import {
   type MountDeclaration,
 } from "./config/layers.ts";
 import { ConfigError } from "./config/messages.ts";
+import { isThrowawayConciergeLease } from "./volumes/concierge.ts";
 import { VolumeError } from "./volumes/volume.ts";
 import { readFileSync } from "node:fs";
 import {
@@ -2512,6 +2513,17 @@ export class TrustedHost {
               ensureAudit,
               performance.now() + 30_000,
             );
+            // Without a pass, deliver only into the self-test's throwaway
+            // configuration directory, never into a dedicated volume.
+            if (
+              options?.secretTest === "running" &&
+              !isThrowawayConciergeLease(conciergeLease)
+            )
+              throw new ConfigError(
+                "secretEnv",
+                "A Concierge self-test runs only on its throwaway configuration directory.",
+                "Run agent-bootstrap secrets test for the granted variable with the same target.",
+              );
             sandbox.mounts = [
               {
                 hostPath: conciergeLease.directory(),

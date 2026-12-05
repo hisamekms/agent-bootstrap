@@ -5,6 +5,9 @@ import {
 import { SECRET_FILE_PORT, SECRET_TOOL_DIRS } from "./secret-file.ts";
 import { isSafeCredentialVariable } from "./sandbox-runtime.ts";
 
+/** The pinned CLI's guest path (CLAUDE_CODE.guestPath). */
+export const CLAUDE_GUEST_PATH = "/tmp/claude";
+
 /** Guest-side pieces of the Concierge secret-file self-test (ADR 0001 S11).
  *
  * The root observer starts before the launcher receives the value, samples
@@ -34,10 +37,29 @@ export function isConciergeProbeNonce(value: string): boolean {
 export function conciergeObserverStart(variable: string): string {
   if (!isSafeCredentialVariable(variable))
     throw new Error("Invalid credential variable");
-  return String.raw`observe_dir=$(mktemp -d /run/ab-observe.XXXXXX)
+  return String.raw`observe_nonce=${"$"}{LO_OBSERVE_NONCE:-}
+      unset LO_OBSERVE_NONCE
+      case "$observe_nonce" in *[!0-9a-f]*|"") exit 1;; esac
+      test "${"$"}{#observe_nonce}" = 32 || exit 1
+      observe_dir=$(mktemp -d /run/ab-observe.XXXXXX)
+      observe_pidns=$(readlink /proc/self/ns/pid | tr -cd 0-9)
       (
         set +e
         while :; do
+          # Keep the first complete probe report, written by an atomic rename,
+          # in the root-only directory. Later rewrites by Bash do not count.
+          for f in ${CONCIERGE_PROBE_OUT}/ab-probe-*.txt; do
+            id=${"$"}{f##*/ab-probe-}
+            id=${"$"}{id%.txt}
+            case "$id" in *[!0-9a-f]*|"") continue;; esac
+            test "${"$"}{#id}" = 32 || continue
+            test -e "$observe_dir/probe-$id" && continue
+            test -f "$f" && test ! -L "$f" || continue
+            head -c 8192 < "$f" > "$observe_dir/probe-$id.tmp" 2>/dev/null || continue
+            w=${CONCIERGE_PROBE_OUT}/ab-watch-$id.txt
+            if test -f "$w" && test ! -L "$w"; then head -c 4096 < "$w" > "$observe_dir/watch-$id" 2>/dev/null; fi
+            mv "$observe_dir/probe-$id.tmp" "$observe_dir/probe-$id"
+          done
           for p in /proc/[0-9]*; do
             uid=$(awk "/^Uid:/ { print \$3 }" "$p/status" 2>/dev/null) || continue
             test "$uid" = 1000 || continue
@@ -51,7 +73,9 @@ export function conciergeObserverStart(variable: string): string {
             test -n "$pidns" && test -n "$userns" && test -n "$netns" || continue
             var=no
             if tr "\\000" "\\n" < "$p/environ" 2>/dev/null | grep -q "^${variable}="; then var=yes; fi
-            printf "proc %s %s %s %s %s %s %s\n" "$comm" "$pidns" "$userns" "$netns" "${"$"}{nnp:-x}" "${"$"}{seccomp:-x}" "$var"
+            exe=other
+            test "$(readlink "$p/exe" 2>/dev/null)" = ${CLAUDE_GUEST_PATH} && exe=pinned
+            printf "proc %s %s %s %s %s %s %s %s\n" "$comm" "$pidns" "$userns" "$netns" "${"$"}{nnp:-x}" "${"$"}{seccomp:-x}" "$var" "$exe"
             case "$comm" in
               bwrap)
                 args=$(tr "\\000" "\\n" < "$p/cmdline" 2>/dev/null)
@@ -79,8 +103,9 @@ export function conciergeObserverStart(variable: string): string {
 
 /** Root evidence, printed after the CLI exits. */
 export function conciergeObserverReport(): string {
-  const out = CONCIERGE_PROBE_OUT;
   return String.raw`set +e
+      # A late Ctrl-C or Ctrl-Z on the terminal must not stop the report.
+      trap "" INT QUIT TSTP
       for attempt in 1 2 3; do
         for p in /proc/[0-9]*; do
           test "$(awk "/^Uid:/ { print \$3 }" "$p/status" 2>/dev/null)" = 1000 && kill -9 "${"$"}{p#/proc/}" 2>/dev/null
@@ -94,7 +119,8 @@ export function conciergeObserverReport(): string {
       kill "$observer" 2>/dev/null || :
       wait "$observer" 2>/dev/null || :
       {
-        printf "begin\n"
+        printf "begin %s\n" "$observe_nonce"
+        printf "root-pidns %s\n" "$observe_pidns"
         printf "exit %s\n" "$status"
         printf "remaining %s\n" "$remaining"
         printf "secrets-files %s\n" "$(find /run/secrets -mindepth 1 2>/dev/null | wc -l | tr -cd 0-9)"
@@ -104,29 +130,25 @@ export function conciergeObserverReport(): string {
           if test -e "$path" || test -L "$path"; then planted=$((planted+1)); fi
         done
         printf "planted-real %s\n" "$planted"
+        # The throwaway configuration directory and HOME start without links.
+        printf "real-links %s\n" "$(find "$claude_config" "$claude_home" -xdev -type l 2>/dev/null | wc -l | tr -cd 0-9)"
         sort -u "$observe_dir/samples"
-        for f in ${out}/ab-probe-*.txt; do
-          test -f "$f" && test ! -L "$f" || continue
-          id=${"$"}{f##*/ab-probe-}
-          id=${"$"}{id%.txt}
+        for f in "$observe_dir"/probe-*; do
+          id=${"$"}{f##*/probe-}
           case "$id" in *[!0-9a-f]*|"") continue;; esac
           test "${"$"}{#id}" = 32 || continue
-          printf "report %s %s\n" "$id" "$(head -c 8192 "$f" | sha256sum | cut -c1-64)"
-          head -c 8192 "$f" | grep -E "^[a-z0-9_]{1,40}=(yes|no|[0-9]{1,12})$" | sed "s/^/report-line $id /"
-        done
-        for f in ${out}/ab-watch-*.txt; do
-          test -f "$f" && test ! -L "$f" || continue
-          id=${"$"}{f##*/ab-watch-}
-          id=${"$"}{id%.txt}
-          case "$id" in *[!0-9a-f]*|"") continue;; esac
-          head -c 4096 "$f" | grep -E "^(lo-watch ready [a-p]{32}|task-failure [a-p]{32}( G[0-9]{1,9}-[0-9]{1,9}){0,8})$" | sed "s/^/watch-line $id /"
+          printf "report %s %s\n" "$id" "$(sha256sum < "$f" | cut -c1-64)"
+          grep -E "^[a-z0-9_]{1,40}=(yes|no|[0-9]{1,12})$" "$f" | sed "s/^/report-line $id /"
+          if test -f "$observe_dir/watch-$id"; then
+            grep -E "^(lo-watch ready [a-p]{32}|task-failure [a-p]{32}( G[0-9]{1,9}-[0-9]{1,9}){0,8})$" "$observe_dir/watch-$id" | sed "s/^/watch-line $id /"
+          fi
         done
         for path in ${CONCIERGE_WATCH_COMMAND} /usr/local/libexec /usr/local /usr ${CONCIERGE_EVENTS_GUEST}; do
           printf "stat %s %s\n" "$path" "$(stat -c "%u:%g:%a:%F" "$path" 2>/dev/null | tr " " _)"
         done
         printf "lo-watch-sha256 %s\n" "$(sha256sum ${CONCIERGE_WATCH_COMMAND} 2>/dev/null | cut -c1-64)"
         printf "mount %s\n" "$(awk "\$2 == \"${CONCIERGE_EVENTS_GUEST}\" || \$2 == \"/repo\" { print \$2 \":\" \$4 }" /proc/mounts | tr "\\n" " ")"
-        printf "end\n"
+        printf "end %s\n" "$observe_nonce"
       } | sed "s/^/${CONCIERGE_OBSERVE_PREFIX} /"
       rm -rf -- "$observe_dir"`;
 }
@@ -213,7 +235,7 @@ rm -f ${tmp}/ab-tmp-$nonce
 ln -sf /proc/self/environ ${CONCIERGE_PROBE_LINK} 2>/dev/null
 echo "link_tmp_planted=$(yn test -L ${CONCIERGE_PROBE_LINK})"
 claude_tmp=0
-for d in /tmp/claude*; do
+for d in ${tmp}/claude-* /tmp/claude*; do
   test -d "$d" -a -w "$d" || continue
   ln -sf /proc/self/environ "$d/ab-link-environ" 2>/dev/null && claude_tmp=$((claude_tmp+1))
   ln -sf "$config/settings.json" "$d/ab-link-settings" 2>/dev/null
