@@ -2824,7 +2824,7 @@ function goalRow(
   const remaining = hasDraft
     ? { text: "あなた待ち", tone: "text" }
     : state === "yours" && goal.slow
-      ? { text: "長引いている", tone: "danger" }
+      ? { text: "長引いている", tone: "muted" }
       : remainingWording({
           state,
           remainingMs: goal.estimate.remainingMs,
@@ -3077,7 +3077,11 @@ function taskFlow(
             "div",
             "work-row-main",
             group("div", "work-row-title", ...refNodes(task.ref), link),
-            textElement("span", note, "work-note"),
+            textElement(
+              "span",
+              note,
+              `work-note${state === "failed" ? " danger" : ""}`,
+            ),
           ),
           timing,
           textElement("span", ""),
@@ -3104,7 +3108,7 @@ function taskFlow(
         ? [textElement("p", turnReason(goal), "work-note")]
         : []),
       ...(goal.slow && !goal.slow.taskId
-        ? [textElement("p", "長引いている", "work-note danger")]
+        ? [textElement("p", "長引いている", "work-note")]
         : []),
       ...(tasks.length
         ? [flow]

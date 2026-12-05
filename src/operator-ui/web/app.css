@@ -211,8 +211,15 @@
   --status-soft: var(--done-soft);
 }
 .danger {
-  --status-color: var(--danger);
-  --status-soft: var(--danger-soft);
+  --status-color: var(--text);
+  --status-soft: var(--neutral-soft);
+}
+.danger > :is(.status-glyph, .visual-icon) {
+  color: var(--danger);
+}
+.chip.danger,
+.count.danger {
+  font-weight: 600;
 }
 .neutral {
   --status-color: var(--neutral);
@@ -918,8 +925,13 @@ pre,
 .warning {
   color: var(--caution);
 }
-.status-error {
-  color: var(--danger);
+.status-error,
+.danger-text,
+.status-text.danger,
+.work-note.danger,
+.work-stage.danger {
+  color: var(--text);
+  font-weight: 600;
 }
 .progress::-webkit-progress-bar {
   background: transparent;
@@ -1563,7 +1575,6 @@ pre,
   --ai-soft: var(--raised);
   --attention: var(--text);
   --attention-soft: var(--raised);
-  --caution: var(--danger);
   --caution-soft: var(--raised);
   --done: var(--text-2);
   --done-soft: var(--raised);
@@ -1618,9 +1629,6 @@ pre,
 .goal-row-progress {
   display: grid;
   gap: var(--work-space-4);
-}
-.goal-row-progress .danger {
-  color: var(--danger);
 }
 .goal-row-progress .text {
   color: var(--text);
@@ -1780,7 +1788,6 @@ pre,
   color: var(--done);
 }
 .danger-text {
-  color: var(--danger);
   margin-inline-start: 6px;
 }
 .btn.quiet {
@@ -2282,7 +2289,7 @@ code.diff-viewer-path,
 .work-state.yours {
   color: var(--text);
 }
-.work-state.failed {
+.work-state.failed > .visual-icon {
   color: var(--danger);
 }
 .owner.work-state {
@@ -2392,56 +2399,6 @@ code.diff-viewer-path,
 .work-menu-danger :is(button, a):not(:disabled, [aria-disabled="true"]) {
   color: var(--danger);
 }
-@media (max-width: 520px) {
-  .work-row,
-  .work-row.detail {
-    gap: var(--work-space-4);
-    padding-inline: var(--work-space-8);
-  }
-  .work-row {
-    grid-template-columns: 20px minmax(0, 1fr) var(--work-primary-width) 36px;
-  }
-  .work-row.detail {
-    grid-template-columns:
-      20px minmax(0, 1fr) 56px var(--work-primary-width)
-      36px;
-  }
-  .work-row > :nth-child(3) {
-    display: none;
-  }
-}
-@media (max-width: 520px) {
-  .goal-row > .work-row {
-    grid-template-rows: 1fr 1fr;
-  }
-  .goal-row
-    > .work-row
-    > :is(.work-state, .goal-row-primary, .goal-row-toggle) {
-    grid-row: 1 / -1;
-  }
-  .goal-row > .work-row > .work-state {
-    grid-column: 1;
-  }
-  .goal-row-title-cell {
-    grid-area: 1 / 2;
-    align-self: end;
-  }
-  .goal-row-title-cell .work-note {
-    display: none;
-  }
-  .goal-row > .work-row > .goal-row-progress {
-    display: grid;
-    grid-area: 2 / 2;
-    align-self: start;
-  }
-  .goal-row-primary {
-    grid-column: 3;
-  }
-  .goal-row-toggle {
-    grid-column: 4;
-  }
-}
-
 .work-detail {
   --attention: var(--text);
   --attention-soft: var(--surface);
@@ -2451,8 +2408,6 @@ code.diff-viewer-path,
   --done-soft: var(--surface);
   --neutral: var(--text-2);
   --neutral-soft: var(--surface);
-  --caution: var(--danger);
-  --caution-soft: var(--danger-soft);
   display: grid;
   gap: var(--work-space-32);
   font: var(--type-body);
@@ -2480,14 +2435,9 @@ code.diff-viewer-path,
 .work-header-progress {
   gap: var(--work-space-4) var(--work-space-12);
 }
-.work-header-progress strong {
+.work-header-progress strong:not(.danger, .muted) {
   font-weight: 700;
   color: var(--text);
-}
-.work-header-progress .danger,
-.work-row .danger,
-.work-detail .work-note.danger {
-  color: var(--danger);
 }
 .work-task-marks .visual-icon,
 .work-row > .work-state .visual-icon {
@@ -2677,23 +2627,9 @@ code.diff-viewer-path,
 .work-stage.passed::before {
   background: var(--text-2);
 }
-.work-stage[aria-current="step"] {
+.work-stage[aria-current="step"]:not(.danger) {
   color: var(--text);
   font-weight: 700;
-}
-.work-stage.danger {
-  color: var(--danger);
-}
-@media (max-width: 520px) {
-  .task-flow > .work-row {
-    grid-template-columns: 20px minmax(0, 1fr) 68px 56px;
-  }
-  .task-flow > .work-row > .work-row-progress {
-    display: grid;
-  }
-  .task-flow > .work-row > :is(:nth-child(4), :last-child) {
-    display: none;
-  }
 }
 .work-decisions .goal-decision-row[aria-expanded="true"] .visual-icon {
   transform: rotate(180deg);
@@ -2742,6 +2678,118 @@ code.diff-viewer-path,
   border-radius: var(--work-space-8);
   background: var(--surface);
 }
+@media (max-width: 520px) {
+  .goal-list,
+  .goal-list > .goal-group,
+  .work-split,
+  .work-main,
+  .work-header-main,
+  .work-detail-sections,
+  .work-detail-folds,
+  .work-fold-content,
+  .work-decisions,
+  .goal-decision .decision-detail {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .goal-detail-bar {
+    flex-wrap: wrap;
+  }
+  .goal-detail-bar select {
+    flex: 1 1 12ch;
+    max-width: 100%;
+  }
+  .goal-heading h1,
+  .work-header-progress,
+  .work-task-marks,
+  .work-menu-anchor,
+  .work-row > * {
+    min-width: 0;
+  }
+  /* Keep the state icon beside the title and stack the controls under it. */
+  .work-row,
+  .work-row.detail {
+    grid-template-columns: 20px minmax(0, 1fr) 36px;
+    align-items: start;
+    height: auto;
+    min-height: var(--work-row-height);
+    gap: var(--work-space-8);
+    padding: var(--work-space-8);
+  }
+  .work-row > :not(.work-state) {
+    grid-column: 2;
+  }
+  .work-row > :empty {
+    display: none;
+  }
+  .work-row .work-title,
+  .work-row .work-note,
+  .work-row-title bdi,
+  .work-decision-note .goal-row-warnings,
+  .work-decision-note .goal-row-warnings > span {
+    overflow: visible;
+    text-overflow: clip;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .goal-row-title-cell .work-note {
+    max-inline-size: none;
+  }
+  .work-decision-note,
+  .work-decision-note .goal-row-warnings {
+    flex-wrap: wrap;
+  }
+  .work-row > :is(.goal-row-primary, .failure-pending-actions) {
+    justify-items: start;
+  }
+  .work-row > .work-primary {
+    justify-self: start;
+  }
+  /* The disclosure toggle stays at the top right of the row. */
+  .work-row > :is(.goal-row-toggle, .work-icon-button) {
+    grid-area: 1 / 3;
+    justify-self: end;
+    height: 36px;
+  }
+  /* Decision choices share one line: buttons first, then the reject link. */
+  .work-row:has(> .work-decision-choice) {
+    grid-template-columns: 20px auto minmax(0, 1fr) 36px;
+  }
+  .work-row:has(> .work-decision-choice) > .work-row-main {
+    grid-column: 2 / 4;
+  }
+  .work-row > .work-decision-choice {
+    grid-area: 2 / 3;
+    align-self: center;
+    justify-self: start;
+  }
+  .work-row > .work-decision-choice:has(.btn) {
+    grid-column: 2;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--work-space-8);
+  }
+  .work-row:has(> .work-decision-choice)
+    > :is(.goal-row-toggle, .work-icon-button) {
+    grid-column: 4;
+  }
+  .goal-row .work-row .work-primary,
+  .work-detail .work-row .work-primary,
+  .work-row .work-decision-choice .btn {
+    width: auto;
+    max-width: 100%;
+    height: auto;
+    min-height: 34px;
+    overflow: visible;
+    text-overflow: clip;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: start;
+  }
+  .work-decision-choice > .link {
+    min-height: 34px;
+    text-align: start;
+  }
+}
 @media (min-width: 1180px) {
   .col:has(> .work-split) {
     max-width: 1300px;
@@ -2757,13 +2805,6 @@ code.diff-viewer-path,
     max-height: calc(100dvh - 110px);
     overflow: auto;
   }
-}
-/* Failure is named in bold text; red stays on the status icon and dots. */
-.task-detail .work-header-progress .danger,
-.task-detail .work-note.danger,
-.task-detail .work-stage.danger {
-  color: var(--text);
-  font-weight: 600;
 }
 .record-heading {
   display: flex;
@@ -2928,14 +2969,6 @@ code.diff-viewer-path,
 }
 .task-detail .banner-danger {
   box-shadow: 0 0 0 1px var(--line);
-}
-.task-detail .chip.danger {
-  color: var(--text);
-  background: var(--neutral-soft);
-  font-weight: 600;
-}
-.task-detail .work-stage .work-state.failed {
-  color: var(--text);
 }
 #conversation[data-collapsed="true"] #drawer-toggle {
   order: -1;

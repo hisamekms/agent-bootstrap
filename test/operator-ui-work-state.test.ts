@@ -461,7 +461,7 @@ test("remaining wording selects one hint and rounds at minute, five-minute and h
   });
   assert.deepEqual(remainingWording({ ...waiting, slow }), {
     text: "長引いている",
-    tone: "danger",
+    tone: "muted",
   });
   assert.deepEqual(remainingWording(waiting), {
     text: "G2-1 のあと",

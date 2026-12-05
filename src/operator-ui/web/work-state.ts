@@ -231,7 +231,7 @@ export function remainingWording({
   if (state === "done") return { text: "済み", tone: "muted" };
   if (state === "failed") return { text: "止まっている", tone: "danger" };
   if (state === "yours") return { text: "あなた待ち", tone: "text" };
-  if (slow) return { text: "長引いている", tone: "danger" };
+  if (slow) return { text: "長引いている", tone: "muted" };
   if (dependencyRef) return { text: `${dependencyRef} のあと`, tone: "muted" };
   if (externalWait) return { text: "あと少し", tone: "muted" };
   if (remainingMs == null || !Number.isFinite(remainingMs) || remainingMs < 0)

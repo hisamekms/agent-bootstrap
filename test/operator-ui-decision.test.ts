@@ -3117,7 +3117,11 @@ test("slow runs surface on the next poll across the Workplace and keep separate 
   await settle();
   assert.equal(groupHeading(), originalGroup);
   assert.equal(pill.getAttribute("aria-label"), originalCounts);
-  assert.equal(goalRow().querySelector(".danger")?.textContent, "長引いている");
+  assert.equal(
+    goalRow().querySelector(".goal-row-progress")?.querySelector(".muted")
+      ?.textContent,
+    "長引いている",
+  );
   assert.equal(nowRun().querySelector(".caution")?.textContent, "▲38 分");
   assert.match(
     nowRun().getAttribute("aria-label") ?? "",
@@ -3133,7 +3137,7 @@ test("slow runs surface on the next poll across the Workplace and keep separate 
   );
   const task = findAction("task-G1-7", content)!;
   const progress = task.closest("li")!.querySelector(".work-row-progress")!;
-  assert.equal(progress.querySelector(".danger")?.textContent, "長引いている");
+  assert.equal(progress.querySelector(".muted")?.textContent, "長引いている");
   assert.equal(progress.title, "38 分（ふだん 10 分）");
   const switcher = content.querySelector("select")!;
   assert.match(
@@ -3177,13 +3181,16 @@ test("a near-timeout caution keeps a running Goal in the AI group", async (t) =>
     row.closest("details")?.querySelector("summary")?.textContent,
     "待つだけ · 1",
   );
-  assert.equal(row.querySelector(".danger")?.textContent, "長引いている");
-  assert.equal(row.querySelector(".danger")?.title, "時間切れが近い");
+  const time = row.querySelector(".goal-row-progress")?.querySelector(".muted");
+  assert.equal(time?.textContent, "長引いている");
+  assert.equal(time?.title, "時間切れが近い");
   click(goal.id, content);
   await settle();
   assert.equal(
-    findAction(task.id, content)?.closest("li")?.querySelector(".danger")
-      ?.textContent,
+    findAction(task.id, content)
+      ?.closest("li")
+      ?.querySelector(".work-row-progress")
+      ?.querySelector(".muted")?.textContent,
     "長引いている",
   );
   assert.ok(
