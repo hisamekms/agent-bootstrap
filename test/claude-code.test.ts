@@ -15,6 +15,8 @@ import {
   CLAUDE_WORKER_USAGE_MARKER,
   claudeWorkerMessage,
   ClaudeCodeUnsupportedError,
+  claudeConciergeSecretExec,
+  claudeConciergeSecretSetup,
   claudeCodeCommand,
   claudeResearcherPrepareCommand,
   claudeCodeProvider,
@@ -29,6 +31,77 @@ const task = {
   maxTurns: 4,
   timeoutMs: 120_000,
 };
+
+test("the Concierge launcher accepts only a dedicated config mount", () => {
+  for (const path of [
+    "/state",
+    "/mnt/../tmp",
+    "/mnt/nested/config",
+    "/mnt/x;id",
+  ])
+    assert.throws(() => claudeConciergeSecretSetup(path), /config mount path/);
+  assert.throws(() => claudeConciergeSecretExec("LD_FIXTURE_TOKEN"));
+  const setup = claudeConciergeSecretSetup("/mnt/concierge");
+  assert.match(setup, /test ! -L "\$claude_config"/);
+  assert.match(setup, /\/proc\/self\/mountinfo/);
+  assert.match(setup, /find "\$claude_config" -xdev .* -type f -links \+1/);
+  assert.match(
+    setup,
+    /find "\$claude_config" -xdev .* -exec chown -h agent:agent \{\} \+/,
+  );
+  assert.match(setup, /-type d ! -perm 0700 -exec chmod 700 \{\} \+/);
+  assert.match(setup, /-type f ! -perm 0600 -exec chmod 600 \{\} \+/);
+  assert.match(setup, /test -r \/repo\/current/);
+  execFileSync("/bin/sh", ["-n", "-c", setup]);
+});
+
+test("the Concierge launcher restores stdin after the private credential pipe", () => {
+  using dir = mkdtempDisposableSync(join(tmpdir(), "lo-launcher-"));
+  const file = join(dir.path, "FIXTURE_TOKEN");
+  const socat = join(dir.path, "socat");
+  const busybox = join(dir.path, "busybox");
+  writeFileSync(
+    socat,
+    String.raw`test "$5" = "VSOCK-CONNECT:2:5001,connect-timeout=15" || exit 1
+      chmod 600 "${file}"
+      printf 'token\n' > "${file}"`,
+  );
+  writeFileSync(
+    busybox,
+    String.raw`test "$1:$2:$5:$7:$8" = "su:-p:-c:--:agent" || exit 1
+      test -z "${"$"}{FIXTURE_TOKEN:-}" || exit 1
+      command=$6
+      shift 8
+      case "$command" in "exec bwrap "*) exit 0;; esac
+      exec /bin/bash -ec "$command" "$@"`,
+  );
+  const launch = claudeConciergeSecretExec("FIXTURE_TOKEN")
+    .replace("/run/secrets/FIXTURE_TOKEN", file)
+    .replace("socat -t", `/bin/sh "${socat}" -t`)
+    .replaceAll("/bin/busybox su", `/bin/sh "${busybox}" su`);
+  assert.doesNotMatch(launch, /CLAUDE_CODE_SKIP_PROMPT_HISTORY/);
+  assert.match(launch, /GIT_CONFIG_VALUE_4=\/repo\/current/);
+  const cli = String.raw`test ! -e "${file}"
+      test "$(ulimit -Sc):$(ulimit -Hc)" = 0:0
+      test "$CLAUDE_CODE_SUBPROCESS_ENV_SCRUB" = 1
+      test -z "${"$"}{PRIVATE_HOST_TOKEN:-}"
+      IFS= read -r input
+      printf "%s:%s" "$FIXTURE_TOKEN" "$input"`;
+  const output = execFileSync(
+    "/bin/sh",
+    ["-ec", `exec ${launch} /bin/bash -ec '${cli}' fixture`],
+    {
+      env: {
+        ...process.env,
+        FIXTURE_TOKEN: "ambient",
+        PRIVATE_HOST_TOKEN: "host",
+      },
+      input: "operator input\n",
+      encoding: "utf8",
+    },
+  );
+  assert.equal(output, "token\n:operator input");
+});
 
 test("the CLI command takes the prompt only as one argv entry, with fixed flags", () => {
   const command = claudeCodeCommand(task);

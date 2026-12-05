@@ -70,11 +70,16 @@ export interface SandboxEgressGateway {
   readonly passwordEnv: string;
 }
 
-export interface InteractiveSpec {
+interface InteractiveChannels {
   readonly vsock: { readonly hostPath: string; readonly port: number };
-  readonly stateVolume: string;
   readonly snapshotDir: string;
 }
+
+export type InteractiveSpec = InteractiveChannels &
+  (
+    | { readonly stateVolume: string; readonly secretFile?: never }
+    | { readonly secretFile: true; readonly stateVolume?: never }
+  );
 
 export type InteractiveSandbox =
   InteractiveSpec | { readonly volumeShell: true };

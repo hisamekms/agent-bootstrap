@@ -37,6 +37,7 @@ import { resolveMsbHome, type MsbHomeResolution } from "../config/msb-home.ts";
 import {
   conciergeSecretTestMissing,
   conciergeSecretTestNext,
+  hasConciergeSecretTestPass,
   hasSecretTestPass,
   secretCommitMessageRequired,
   secretTestCommand,
@@ -65,6 +66,7 @@ import {
 import {
   lockedBaseImage,
   parseProfileLock,
+  profileCatalog,
   PROFILE_LOCK_PATH,
   type ProfileLock,
 } from "../profile-lock.ts";
@@ -852,17 +854,31 @@ export async function doctor(
       effective.config.secretEnv ?? {},
     )) {
       const otherActors = actors.filter((actor) => actor !== "Concierge");
-      if (actors.includes("Concierge"))
+      if (actors.includes("Concierge")) {
+        const profiles = profileCatalog(
+          ALPINE_3_23.reference,
+          lock,
+          effective.config.profileResources,
+        );
+        const passed = hasConciergeSecretTestPass(
+          effective.config,
+          userStateDirectory(host.env),
+          variable,
+          profiles.has("concierge") ? profiles.get("concierge") : undefined,
+        );
         add(
           check(
             `secretEnv.${variable}${otherActors.length ? ".Concierge" : ""}`,
-            "missing",
-            conciergeSecretTestMissing,
-            [conciergeSecretTestNext],
+            passed ? "ok" : "missing",
+            passed
+              ? `Concierge self-test for CLI ${CLAUDE_CODE.version} and current containment passed.`
+              : conciergeSecretTestMissing,
+            passed ? [] : [conciergeSecretTestNext],
             false,
-            true,
+            !passed,
           ),
         );
+      }
       if (!otherActors.length) continue;
       const passed = hasSecretTestPass(
         userStateDirectory(host.env),

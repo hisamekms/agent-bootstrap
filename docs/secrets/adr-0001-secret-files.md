@@ -470,6 +470,68 @@ Keychain の長期有効な認証情報を参照する付与の `actors` に `Co
 Concierge の合格を確認して起動する。
 履歴を残した場合は同じ対象で `--continue` を使える。
 
+#### 実装メモ（PR 2）
+
+対話ランチャー、専用ボリュームのリース、監査付きの一回限りの配送、
+管理設定、読み取り専用スナップショット、MCP と端末出力の検査を実装した。
+起動には Concierge 専用の合格記録が必要。A〜F を実行して記録を作る
+自己テストは PR 3 で追加する。
+
+Bash から orchestrator への入口は後続 PR に分け、ここでは閉じたままにする。
+モデル用の MCP 入口は Claude に設定する。Bash からネットワークと vsock
+リレーに届かないことは未検証であり、PR 3 で root 側の観測に基づいて確認する。
+ネットワーク名前空間は AF_VSOCK を隔離しない可能性があり、CLI の seccomp
+がソケットのアドレスファミリーとして AF_UNIX だけを拒む可能性もある。
+Bash から vsock の 5000 番と 5001 番への接続が失敗することを確認する。
+5000 番に到達できる場合、ホストは Bash から読み取れない接続ごとの nonce
+でモデル用接続を認証するか、その経路を監査対象のグレーな Bash 入口として扱う。
+
+固定 CLI はサンドボックス化したコマンドに別 UID を指定できないため、
+Bash は Claude と同じ UID で CLI の bubblewrap サンドボックス内を動く。
+履歴・設定ディレクトリ、HOME、`/run/secrets`、`/etc/claude-code` は
+Bash の読み取り拒否をサンドボックスに設定し、ファイルツールからのアクセスは
+管理設定で拒否する。PID とユーザー名前空間による分離は未検証。
+PR 3 では S11-A の「別 UID」を「root から確認した別の pid と user 名前空間」
+に改める予定。
+
+Bash と Claude は UID と一時領域を共有するため、Bash がリンクを仕込んで
+Claude に設定を書かせる経路が考えられる。起動前の検査で運用者が残した設定と
+許可リスト外の最上位の項目の指紋を取り、終了後の検査で新しい、置き換わった、
+変わった、消えた項目があれば `planted-config` として隔離する。CLI が普段書く
+項目は許す。所有者と権限の調整は変更とみなさない。
+
+Host API は配送した値に一致した引数を `secret-leak-suspected`、一般のトークンの
+形に一致した引数を `credential-pattern-suspected` として記録して断る。
+合格の指紋は描画済みの起動コマンド、Microsandbox の引数、実効の資源と egress、
+端末と Host API の検査の版も含む。
+
+Concierge の配送期限は起動準備を含めて 120 秒とする。ゲスト内のパッケージ準備と
+履歴・設定ツリーの検査、所有権・権限の調整が配送の接続より先に走るためである。
+ほかの役割は S3 の 30 秒を適用する。
+
+端末出力は境界をまたいで生の値、Base64、Base64url、パーセント符号化と
+16 進表記（大文字と `xxd -p` の折り返しを含む）を検査する。一致を完成させた
+読み取りを止めても、それ以前に送った断片は表示されうる。長い分割や未知の
+符号化、派生値については上記の残留リスクがある。
+
+Monitor は後続 PR の予定。読み取り専用の `/lo-events` と root 所有の監視コマンド、
+Workplace の表示はその後の実装で扱う。
+
+##### PR 3 に残すもの
+
+- 同一 UID での分離を実証する。root から Bash と Claude の
+  `/proc/<pid>/ns/pid` と `/proc/<pid>/ns/user` の inode をそれぞれ比較し、
+  CLI の bwrap に `--unshare-pid`、`--unshare-user`、`--unshare-net` と新しい
+  `--proc` があること、`NoNewPrivs` と seccomp が有効であることを確認する。
+  Bash の `/proc` から Claude の PID が見えず、外部通信と上記の vsock 接続が
+  失敗することも root 側の観測と照合する。
+- 書き込み可能なディレクトリに置いた `/proc/self/environ` へのリンクを
+  自己テスト D と S10-2 で確認する。
+- Claude の終了まで値を変数に保持する root の起動シェルを検証する。
+  `unset` と `wait` の変更には VM の TTY テストが必要。
+- 端末出力の末尾を検査の重複幅だけ保留し、検査が済んだバイトを送る。
+- 合格記録は root 側から観測した証拠に基づいてのみ書き込む。
+
 ## Consequences
 
 - Executors keep Bash with a credential in the VM. The credential sits

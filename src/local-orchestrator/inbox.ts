@@ -304,15 +304,17 @@ export function projectInbox(
       kind: "secret-test-required",
       weight: "action",
       subject: {},
-      title: actor
-        ? conciergeSecretTestMissing
-        : passed
-          ? "Secret self-test passed"
+      title: passed
+        ? actor
+          ? "Concierge secret self-test passed"
+          : "Secret self-test passed"
+        : actor
+          ? conciergeSecretTestMissing
           : "Secret self-test required",
-      next: actor
-        ? conciergeSecretTestNext
-        : passed
-          ? `${command} inbox`
+      next: passed
+        ? `${command} inbox`
+        : actor
+          ? conciergeSecretTestNext
           : secretTestCommand(variable, target),
       at: null,
       state: passed ? "resolved" : "open",

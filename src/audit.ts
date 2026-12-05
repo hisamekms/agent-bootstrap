@@ -31,6 +31,7 @@ import {
   isSafeCredentialVariable,
 } from "./sandbox-runtime.ts";
 import { PROFILE_NAMES, type ProfileName } from "./sandbox-profiles.ts";
+import { OUTBOUND_CREDENTIAL_RULES } from "./outbound-screen.ts";
 
 interface AuditMount {
   readonly name: string;
@@ -61,8 +62,21 @@ export const SECRET_LEAK_SINKS = [
   "runtime-event",
   "network-audit",
   "collection",
+  "terminal",
+  "host-api",
 ] as const;
 export type SecretLeakSink = (typeof SECRET_LEAK_SINKS)[number];
+export type HostApiSecretRefusal =
+  | {
+      readonly event: "secret-leak-suspected";
+      readonly sink: "host-api";
+      readonly variable: string;
+    }
+  | {
+      readonly event: "credential-pattern-suspected";
+      readonly sink: "host-api";
+      readonly rule: string;
+    };
 
 export const researchStandbyDiscardReasons = [
   "idle",
@@ -79,6 +93,7 @@ export type ResearchStandbyDiscardReason =
 
 type AuditDetail =
   | EnvironmentEvidence
+  | Extract<HostApiSecretRefusal, { event: "credential-pattern-suspected" }>
   | {
       readonly event: "research.standby.created";
       readonly sandboxId: string;
@@ -110,7 +125,7 @@ type AuditDetail =
       readonly socketPath: string;
       readonly vsockPort: number;
       readonly snapshotDir: string;
-      readonly volumeName: string;
+      readonly volumeName?: string;
       readonly mounts?: readonly AuditMount[];
     }
   | { readonly volumeName: string; readonly reused?: boolean }
@@ -1016,16 +1031,27 @@ function parseAuditDetail(
   if (
     present &&
     claudeRole &&
-    role !== "Concierge" &&
     kind === "operation.requested" &&
     operation === "sandbox.exec"
   ) {
-    const { event, variable, delivery, sink } = dataFields(value, [
+    const { event, variable, delivery, sink, rule } = dataFields(value, [
       "event",
       "variable",
       "delivery",
       "sink",
+      "rule",
     ]);
+    if (event === "credential-pattern-suspected") {
+      if (
+        role !== "Concierge" ||
+        sink !== "host-api" ||
+        Object.hasOwn(value as object, "variable") ||
+        Object.hasOwn(value as object, "delivery")
+      )
+        return invalidEvent();
+      return { event, sink, rule: enumField(rule, OUTBOUND_CREDENTIAL_RULES) };
+    }
+    if (Object.hasOwn(value as object, "rule")) return invalidEvent();
     if (!isSafeCredentialVariable(variable)) return invalidEvent();
     if (
       event === "secret.served" &&
@@ -1039,8 +1065,15 @@ function parseAuditDetail(
       sink === undefined
     )
       return { event, variable, delivery };
-    if (event === "secret-leak-suspected" && delivery === undefined)
-      return { event, variable, sink: enumField(sink, SECRET_LEAK_SINKS) };
+    if (event === "secret-leak-suspected" && delivery === undefined) {
+      const target = enumField(sink, SECRET_LEAK_SINKS);
+      if (
+        (target === "terminal" || target === "host-api") &&
+        role !== "Concierge"
+      )
+        return invalidEvent();
+      return { event, variable, sink: target };
+    }
     return invalidEvent();
   }
   if (present && claudeRole && kind === "invocation.started") {
@@ -1241,11 +1274,16 @@ function parseAuditDetail(
       ...(stored ? ["group"] : []),
     ]);
     const { socketPath, snapshotDir, volumeName, mounts, group } = detail;
+    const mountDetails = mounts === undefined ? undefined : auditMounts(mounts);
     if (
       !isInteractiveAuditPath(socketPath) ||
       Buffer.byteLength(socketPath) >= 100 ||
       !isInteractiveAuditPath(snapshotDir) ||
-      !isConciergeVolumeName(volumeName) ||
+      (volumeName === undefined
+        ? mountDetails?.length !== 1 ||
+          mountDetails?.[0]?.mode !== "rw" ||
+          group !== undefined
+        : !isConciergeVolumeName(volumeName)) ||
       (group !== undefined && (!validAuditGroup(group) || mounts !== undefined))
     )
       return invalidEvent();
@@ -1253,8 +1291,8 @@ function parseAuditDetail(
       socketPath,
       vsockPort: integer(detail.vsockPort, 1024, 65535),
       snapshotDir,
-      volumeName,
-      ...(mounts === undefined ? {} : { mounts: auditMounts(mounts) }),
+      ...(typeof volumeName === "string" ? { volumeName } : {}),
+      ...(mountDetails === undefined ? {} : { mounts: mountDetails }),
       ...(validAuditGroup(group) ? { group } : {}),
     };
   }

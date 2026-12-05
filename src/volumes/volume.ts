@@ -122,6 +122,7 @@ const sha256 = (data: string | Buffer) =>
 export type ConciergeScanFailure =
   | "login-state"
   | "credential-pattern"
+  | "planted-config"
   | "delivered-secret"
   | "unsafe-entry"
   | "unreadable-entry"

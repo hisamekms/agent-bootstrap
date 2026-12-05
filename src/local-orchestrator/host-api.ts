@@ -1,9 +1,17 @@
+import type { HostApiSecretRefusal } from "../audit.ts";
 import { readActorFailure } from "../actor-failure.ts";
 import {
   guestOutputDelivery,
   guestOutputForConcierge,
 } from "../guest-output.ts";
 import { RESEARCH_QUESTION_MAX_BYTES } from "../claude-code.ts";
+import {
+  createKnownSecretScreen,
+  createOutboundScreen,
+  outboundScreenOverlap,
+  OUTBOUND_SCREEN_MAX_INPUT_BYTES,
+} from "../outbound-screen.ts";
+import type { SecretFileDelivery } from "../secret-file.ts";
 import type { ResearchResult, ResearchService } from "./research.ts";
 import {
   MEMORY_BODY_BYTES,
@@ -115,6 +123,11 @@ export interface ExecutionRequester {
   }): Promise<string>;
 }
 
+type ActiveSecretDelivery = Pick<
+  SecretFileDelivery,
+  "variable" | "matches" | "snapshotForResearch"
+>;
+
 export interface HostApiOptions {
   readonly store: OrchestratorStore;
   readonly scopeTree?: ScopeTreeReader;
@@ -125,6 +138,13 @@ export interface HostApiOptions {
   readonly sessionId: string;
   readonly requester: ExecutionRequester;
   readonly research?: Pick<ResearchService, "research">;
+  readonly secretFile?: {
+    readonly delivery: () => ActiveSecretDelivery | undefined;
+    readonly research: boolean;
+    readonly recordRefusal: (
+      detail: HostApiSecretRefusal,
+    ) => void | Promise<void>;
+  };
   readonly researchCallerDeadline?: () => number | undefined;
   readonly maxLineBytes?: number;
   readonly onTaskRegistered?: () => void;
@@ -439,10 +459,13 @@ function recoveryEnabled(store: OrchestratorStore) {
     return false;
   }
 }
-const toolList = (store: OrchestratorStore) => {
+const toolList = ({ store, secretFile }: HostApiOptions) => {
   const recovery = recoveryEnabled(store);
   return [
-    ...Object.entries(tools),
+    ...Object.entries(tools).filter(
+      ([name]) =>
+        name !== "research" || !secretFile || secretFile.research === true,
+    ),
     ...(recovery ? Object.entries(actionTools) : []),
   ].map(([name, [description, inputSchema]]) => ({
     name,
@@ -853,7 +876,11 @@ function prepareTool(
     case "research": {
       const question = validateResearchQuestion(input.question);
       return () => {
-        if (!options.research) throw new Error("Research service unavailable");
+        if (
+          !options.research ||
+          (options.secretFile && options.secretFile.research !== true)
+        )
+          throw new Error("Research service unavailable");
         const callerDeadline = options.researchCallerDeadline?.();
         return options.research.research(
           {
@@ -1239,6 +1266,85 @@ function duration(start: number) {
   return Math.max(0, performance.now() - start);
 }
 
+async function requestScreenRule(
+  params: unknown,
+  delivery: ActiveSecretDelivery,
+  scan?: CredentialScanner,
+): Promise<string | undefined> {
+  const bytes = Buffer.from(JSON.stringify(params) ?? "");
+  let known: Uint8Array | undefined;
+  try {
+    if (delivery.matches(bytes)) return "known-secret";
+    known = delivery.snapshotForResearch();
+    const matchesKnown = createKnownSecretScreen(known, delivery.matches);
+    const screen = createOutboundScreen({
+      knownSecrets: [known],
+      includeShortSecrets: true,
+      ...(scan && { scanner: scan }),
+    });
+    const overlap = outboundScreenOverlap([known]);
+    if (
+      bytes.length > OUTBOUND_SCREEN_MAX_INPUT_BYTES &&
+      overlap + 4 >= OUTBOUND_SCREEN_MAX_INPUT_BYTES
+    )
+      return "screen-error";
+    const boundary = (position: number) => {
+      while (position < bytes.length && (bytes[position]! & 0xc0) === 0x80)
+        position--;
+      return position;
+    };
+    let rule: string | undefined;
+    for (let start = 0; ;) {
+      const end = boundary(
+        Math.min(bytes.length, start + OUTBOUND_SCREEN_MAX_INPUT_BYTES),
+      );
+      const block = bytes.subarray(start, end);
+      if (matchesKnown(block)) return "known-secret";
+      const result = await screen(block);
+      if (result.kind !== "clean") {
+        if (result.rule === "known-secret") return result.rule;
+        rule ??= result.rule;
+      }
+      if (end === bytes.length) return rule;
+      start = boundary(end - overlap);
+    }
+  } finally {
+    bytes.fill(0);
+    known?.fill(0);
+  }
+}
+
+async function screenSecretRequest(
+  guard: NonNullable<HostApiOptions["secretFile"]>,
+  params: unknown,
+  scan?: CredentialScanner,
+): Promise<"ok" | "audit-unavailable" | "credential-leak"> {
+  const delivery = guard.delivery();
+  if (!delivery) return "audit-unavailable";
+  let rule: string | undefined;
+  try {
+    rule = await requestScreenRule(params, delivery, scan);
+  } catch {
+    rule = "screen-error";
+  }
+  if (guard.delivery() !== delivery) return "audit-unavailable";
+  if (!rule) return "ok";
+  try {
+    await guard.recordRefusal(
+      rule === "known-secret"
+        ? {
+            event: "secret-leak-suspected",
+            variable: delivery.variable,
+            sink: "host-api",
+          }
+        : { event: "credential-pattern-suspected", rule, sink: "host-api" },
+    );
+    return "credential-leak";
+  } catch {
+    return "audit-unavailable";
+  }
+}
+
 async function callTool(
   params: unknown,
   options: HostApiOptions,
@@ -1253,6 +1359,8 @@ async function callTool(
   let tool: Tool | "unknown" | "invalid" = "invalid";
   let code: ToolCode = "ok";
   let run: (() => unknown) | undefined;
+  if (options.secretFile && session === "active")
+    code = await screenSecretRequest(options.secretFile, params, options.scan);
   try {
     const input = fields(params, ["name", "arguments", "_meta"]);
     if (typeof input.name !== "string" || !validRequestMeta(input))
@@ -1260,10 +1368,13 @@ async function callTool(
     // Action tools exist only while the private grant turns recovery on.
     if (
       isTool(input.name) &&
+      (input.name !== "research" ||
+        !options.secretFile ||
+        options.secretFile.research === true) &&
       (!isActionTool(input.name) || recoveryEnabled(store))
     ) {
       tool = input.name;
-      if (session === "active" && !notification) {
+      if (session === "active" && !notification && code === "ok") {
         if (tool === "wait_execution" && connection.wait) {
           code = "wait-in-progress";
         } else if (tool === "research" && researchBlocked) {
@@ -1281,15 +1392,20 @@ async function callTool(
       }
     } else {
       tool = "unknown";
-      code = "unknown-tool";
+      if (code === "ok") code = "unknown-tool";
     }
   } catch {
-    code = "invalid-arguments";
+    if (code === "ok") code = "invalid-arguments";
   }
 
   if (session === "unavailable") code = "audit-unavailable";
   else if (session === "inactive") code = "session-inactive";
-  else if (notification) code = "invalid-request";
+  else if (
+    notification &&
+    code !== "credential-leak" &&
+    code !== "audit-unavailable"
+  )
+    code = "invalid-request";
 
   let outcome: "ok" | "denied" | "error" =
     code === "audit-unavailable" ? "error" : "denied";
@@ -1668,7 +1784,7 @@ async function dispatch(
     case "ping":
       return { result: {} };
     case "tools/list":
-      return { result: { tools: toolList(options.store) } };
+      return { result: { tools: toolList(options) } };
     default:
       return { error: rpcError(id, -32601, "Method not found") };
   }

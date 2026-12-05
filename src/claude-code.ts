@@ -14,6 +14,7 @@ import {
 import { SECRET_FILE_PORT, SECRET_TOOL_DIRS } from "./secret-file.ts";
 import { FEATURES } from "./image-recipes.ts";
 import { OPERATOR_INSTRUCTION_MAX_BYTES } from "./operator-instruction.ts";
+import { CONCIERGE_MCP_OUTPUT_TOKENS } from "./instruction-layer-limits.ts";
 import { readClaudeInstructionLayers } from "./instruction-layers-guest.ts";
 import {
   RESEARCH_MCP_TOOL,
@@ -368,23 +369,30 @@ export function claudeResearcherPrepareCommand(
 
 export const CLAUDE_WORKER_USAGE_MARKER = "agent-bootstrap-claude-result ";
 
-function secretFileSetup(cwd: string, worker: boolean): string {
-  return `
-    umask 077
+const secretManagedSetup = `umask 077
     test -f ${CLAUDE_MANAGED_STAGING}
     mkdir -p /etc/claude-code
     mv ${CLAUDE_MANAGED_STAGING} ${CLAUDE_MANAGED_PATH}
     chown root:root /etc/claude-code ${CLAUDE_MANAGED_PATH}
     chmod 755 /etc/claude-code
     chmod 644 ${CLAUDE_MANAGED_PATH}
-    chmod 755 ${CLAUDE_CODE.guestPath}
-    if verify_uid=$(id -u verify 2>/dev/null); then
+    chmod 755 ${CLAUDE_CODE.guestPath}`;
+
+const secretAgentSetup = `if verify_uid=$(id -u verify 2>/dev/null); then
       test "$verify_uid" = 1000 && test "$(id -g verify)" = 1000 || exit 1
       deluser verify
       rm -rf -- /home/verify
       if grep -q '^verify:' /etc/group; then delgroup verify; fi
     fi
-    adduser -D -H -u 1000 -s /bin/sh agent
+    adduser -D -H -u 1000 -s /bin/sh agent`;
+
+const secretMountSetup = `mkdir -m 700 /run/secrets
+    mount -t tmpfs -o mode=0700,nosuid,nodev,noexec,size=64k tmpfs /run/secrets`;
+
+function secretFileSetup(cwd: string, worker: boolean): string {
+  return `
+    ${secretManagedSetup}
+    ${secretAgentSetup}
     ${worker ? `chown -hR agent:agent ${cwd}` : `chmod -R a+rX ${cwd}`}
     claude_home=${SECRET_TOOL_DIRS.home}
     claude_config=${SECRET_TOOL_DIRS.config}
@@ -400,30 +408,96 @@ function secretFileSetup(cwd: string, worker: boolean): string {
     fi
     chown root:root /workspace
     chmod 1777 /workspace
-    mkdir -m 700 /run/secrets
-    mount -t tmpfs -o mode=0700,nosuid,nodev,noexec,size=64k tmpfs /run/secrets
+    ${secretMountSetup}
 `
     .slice(1)
     .replace(/^ {4,6}/gm, "");
 }
 
-const secretGitConfig = [
+const inertGitConfig = [
   ["core.fsmonitor", "false"],
   ["core.hooksPath", "/dev/null"],
   ["core.pager", "cat"],
   ["core.sshCommand", "false"],
-  ["safe.directory", "/workspace"],
 ] as const;
 
-const secretGitEnv = [
-  "GIT_CONFIG_NOSYSTEM=1",
-  "GIT_CONFIG_GLOBAL=/dev/null",
-  `GIT_CONFIG_COUNT=${secretGitConfig.length}`,
-  ...secretGitConfig.flatMap(([key, value], index) => [
-    `GIT_CONFIG_KEY_${index}=${key}`,
-    `GIT_CONFIG_VALUE_${index}=${value}`,
-  ]),
-].join(" ");
+function inertGitEnv(directory: string): string {
+  const config = [...inertGitConfig, ["safe.directory", directory]];
+  return [
+    "GIT_CONFIG_NOSYSTEM=1",
+    "GIT_CONFIG_GLOBAL=/dev/null",
+    `GIT_CONFIG_COUNT=${config.length}`,
+    ...config.flatMap(([key, value], index) => [
+      `GIT_CONFIG_KEY_${index}=${key}`,
+      `GIT_CONFIG_VALUE_${index}=${value}`,
+    ]),
+  ].join(" ");
+}
+
+const secretGitEnv = inertGitEnv("/workspace");
+
+export const CLAUDE_CONCIERGE_SECRET_TOOLS = "Bash,Read,Grep,Glob";
+
+/** Set up a fresh Concierge guest and hand its dedicated config mount to the CLI user. */
+export function claudeConciergeSecretSetup(configPath: string): string {
+  if (
+    typeof configPath !== "string" ||
+    !/^\/mnt\/[a-z0-9][a-z0-9._-]{0,63}$/.test(configPath)
+  )
+    throw new Error("Invalid Concierge config mount path");
+  return `${claudeCodeGuestSetup(undefined, "alpine", true)}
+    ${secretManagedSetup}
+    ${secretAgentSetup}
+    claude_home=${SECRET_TOOL_DIRS.home}
+    claude_tmp=${SECRET_TOOL_DIRS.tmp}
+    claude_config=${configPath}
+    mkdir -m 755 /home/agent /home/agent/run
+    mkdir -m 700 "$claude_home" "$claude_tmp"
+    chown agent:agent "$claude_home" "$claude_tmp"
+    test -d "$claude_config"
+    test ! -L "$claude_config"
+    # A pruned find can still see the mountpoint itself. Reject nested mounts
+    # from mountinfo, including empty mounts and same-device bind mounts.
+    awk -v prefix="$claude_config/" 'index($5, prefix) == 1 { exit 1 }' /proc/self/mountinfo
+    invalid=$(find "$claude_config" -xdev \\( \\( -type f -links +1 \\) -o \\( ! -type f ! -type d ! -type l \\) \\) -print)
+    test -z "$invalid"
+    # Change only metadata that differs from the expected owner and mode.
+    find "$claude_config" -xdev \\( ! -user agent -o ! -group agent \\) -exec chown -h agent:agent {} +
+    find "$claude_config" -xdev -type d ! -perm 0700 -exec chmod 700 {} +
+    find "$claude_config" -xdev -type f ! -perm 0600 -exec chmod 600 {} +
+    /bin/busybox su -s /bin/sh -c 'test -d /repo/current && test -r /repo/current && test -x /repo/current' -- agent
+    ${secretMountSetup}
+`;
+}
+
+/** Run the interactive CLI with the original terminal stdin restored after delivery. */
+export function claudeConciergeSecretExec(variable: string): string {
+  if (!isSafeCredentialVariable(variable))
+    throw new Error("Invalid credential variable");
+  return String.raw`env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$claude_home" \
+    TMPDIR="$claude_tmp" CLAUDE_CONFIG_DIR="$claude_config" ${inertGitEnv("/repo/current")} \
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 \
+    MCP_TOOL_TIMEOUT=${RESEARCH_TOOL_TIMEOUT_MS} MAX_MCP_OUTPUT_TOKENS=${CONCIERGE_MCP_OUTPUT_TOKENS} \
+    DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 ${CLAUDE_CODE_INSTRUCTION_ENV.join(" ")} \
+    CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 NODE_EXTRA_CA_CERTS="${"$"}{NODE_EXTRA_CA_CERTS:-}" TERM=xterm-256color \
+    /bin/sh -ec '
+      ${secretReceive(variable)}
+      exec 3<&0
+      printf "%s\000" "$secret" |
+        /bin/busybox su -p -s /bin/sh -c "IFS= read -r -d \"\" secret && test -n \"\$secret\" || exit 1
+          export ${variable}=\"\$secret\"
+          unset secret
+          exec \"\$@\" <&3 3<&-" -- agent concierge-secret "$@"
+    ' concierge-secret`;
+}
+
+export function claudeConciergeSecretLauncherTemplate(): string[] {
+  return [
+    claudeConciergeSecretSetup("/mnt/fixture"),
+    claudeConciergeSecretExec("FIXTURE_TOKEN"),
+    CLAUDE_CONCIERGE_SECRET_TOOLS,
+  ];
+}
 
 export const SECRET_PROBE_SCRIPT = SECRET_TOOL_DIRS.tmp + "/selftest.sh";
 export const SECRET_PROBE_REPORT = "probe.txt";
@@ -480,6 +554,26 @@ clean_placeholders() {
 }`;
 }
 
+function secretReceive(variable: string): string {
+  return String.raw`umask 077
+        ulimit -Sc 0
+        ulimit -Hc 0
+        file=/run/secrets/${variable}
+        trap "rm -f $file" EXIT
+        : > "$file"
+        chmod 400 "$file"
+        socat -t 5 -T 15 VSOCK-CONNECT:2:${SECRET_FILE_PORT},connect-timeout=15 \
+          SYSTEM:"len=\`dd bs=1 count=8 2>/dev/null\` && len=\`expr 0 + \$len\` && test \$len -gt 0 && test \$len -le 4096 && dd bs=1 count=\$len of=$file 2>/dev/null && test \"\`wc -c < $file\`\" -eq \$len && printf A"
+        test -s "$file"
+        secret=$(cat "$file" && printf .)
+        secret=${"$"}{secret%.}
+        rm "$file"
+        if ! /bin/busybox su -p -s /bin/sh -c "exec bwrap --ro-bind / / --unshare-all --proc /proc --dev /dev /bin/true" -- agent >/dev/null 2>&1; then
+          printf "%s\n" "${CLAUDE_BWRAP_FAILED}" >&2
+          exit 1
+        fi`;
+}
+
 function secretFileLaunch(
   variable: string,
   probe: boolean,
@@ -531,23 +625,7 @@ function secretFileLaunch(
   // preserves the question while the credential pipe occupies stdin.
   return String.raw`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 ${CLAUDE_CODE_INSTRUCTION_ENV.join(" ")} \
       CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 /bin/sh -ec '
-        umask 077
-        ulimit -Sc 0
-        ulimit -Hc 0
-        file=/run/secrets/${variable}
-        trap "rm -f $file" EXIT
-        : > "$file"
-        chmod 400 "$file"
-        socat -t 5 -T 15 VSOCK-CONNECT:2:${SECRET_FILE_PORT},connect-timeout=15 \
-          SYSTEM:"len=\`dd bs=1 count=8 2>/dev/null\` && len=\`expr 0 + \$len\` && test \$len -gt 0 && test \$len -le 4096 && dd bs=1 count=\$len of=$file 2>/dev/null && test \"\`wc -c < $file\`\" -eq \$len && printf A"
-        test -s "$file"
-        secret=$(cat "$file" && printf .)
-        secret=${"$"}{secret%.}
-        rm "$file"
-        if ! /bin/busybox su -p -s /bin/sh -c "exec bwrap --ro-bind / / --unshare-all --proc /proc --dev /dev /bin/true" -- agent >/dev/null 2>&1; then
-          printf "%s\n" "${CLAUDE_BWRAP_FAILED}" >&2
-          exit 1
-        fi
+        ${secretReceive(variable)}
         ${worker ? 'eval "$1"; shift; snapshot_placeholders' : ""}
         ${probe ? `printf "%s\\n" "${CLAUDE_BWRAP_OK}" >&2` : ""}
         ${observe}

@@ -44,6 +44,7 @@ import {
 import { goalBranch } from "../src/local-orchestrator/model.ts";
 import { taskJournal } from "../src/local-orchestrator/tasks.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
+import { createSecretScreen } from "../src/secret-file.ts";
 
 const budgets = { maxExecutionMs: 1000, maxRetries: 1, maxTokens: 500 };
 const goalContent = {
@@ -393,6 +394,182 @@ test("Concierge research advertises one bounded question and uses the authentica
     },
   ]);
 });
+
+for (const granted of [false, true]) {
+  test(`secret-file Host API enforces research grant ${granted} and screens arguments before dispatch`, async (t) => {
+    const { store, options, connectInMemory, plannerCalls, apiCalls } =
+      hostFixture(t);
+    const value = Buffer.from("fixture synthetic value 7Qm5Ty9P;=");
+    const screen = createSecretScreen(value);
+    t.after(() => {
+      screen.close();
+      value.fill(0);
+    });
+    const suspected: unknown[] = [];
+    const received: string[] = [];
+    const delivery = {
+      variable: "FIXTURE_TOKEN",
+      matches: screen.matches,
+      snapshotForResearch: screen.snapshot,
+    };
+    let auditFails = false;
+    const client = connectInMemory({
+      secretFile: {
+        research: granted,
+        delivery: () => delivery,
+        recordRefusal(detail) {
+          if (auditFails) throw new Error("unavailable");
+          suspected.push(detail);
+        },
+      },
+      research: {
+        async research({ question }) {
+          received.push(question);
+          return { status: "succeeded", text: "Public web report fixture" };
+        },
+      },
+    });
+    const { result } = await client.request("tools/list");
+    assert.equal(
+      result.tools.some(({ name }: { name: string }) => name === "research"),
+      granted,
+    );
+    const plain = { question: "Ordinary public question" };
+    if (granted) {
+      const { result } = await client.request("tools/call", {
+        name: "research",
+        arguments: plain,
+      });
+      assert.equal(result.content[0].text, "Public web report fixture");
+    } else {
+      assert.deepEqual(await client.call("research", plain), {
+        isError: true,
+        data: { code: "unknown-tool" },
+      });
+    }
+    const piece = value.subarray(7, 23);
+    for (const brief of [
+      value.toString(),
+      piece.toString(),
+      value.toString("base64"),
+      value.toString("base64url"),
+      encodeURIComponent(value.toString()),
+    ]) {
+      assert.deepEqual(
+        await client.call("request_planner", { mode: "goal-design", brief }),
+        {
+          isError: true,
+          data: { code: "credential-leak" },
+        },
+      );
+    }
+    assert.deepEqual(
+      await client.call("research", { question: value.toString("base64") }),
+      {
+        isError: true,
+        data: { code: "credential-leak" },
+      },
+    );
+    assert.deepEqual(
+      suspected,
+      Array(6).fill({
+        event: "secret-leak-suspected",
+        sink: "host-api",
+        variable: "FIXTURE_TOKEN",
+      }),
+    );
+    assert.deepEqual(received, granted ? [plain.question] : []);
+    assert.equal(plannerCalls.length, 0);
+    assert.equal(
+      apiCalls().filter(
+        ({ data }) => (data as { code: string }).code === "credential-leak",
+      ).length,
+      6,
+    );
+    assert.equal(
+      store
+        .listEvents({ subjectId: options.sessionId, limit: 100 })
+        .some(
+          ({ kind, data }) =>
+            kind === "host-api.authorized" &&
+            (data as { tool: string }).tool === "request_planner",
+        ),
+      false,
+    );
+    for (const text of [
+      value.toString(),
+      piece.toString(),
+      value.toString("base64"),
+      value.toString("base64url"),
+    ])
+      assert.equal(JSON.stringify(apiCalls()).includes(text), false);
+    auditFails = true;
+    assert.deepEqual(
+      await client.call("request_planner", {
+        mode: "goal-design",
+        brief: value.toString(),
+      }),
+      {
+        isError: true,
+        data: { code: "audit-unavailable" },
+      },
+    );
+    assert.equal((await client.call("status")).isError, false);
+    assert.equal(store.isActiveConciergeSession(options.sessionId), true);
+    if (granted) {
+      auditFails = false;
+      const content = {
+        ...goalContent,
+        description: "日".repeat(19_000),
+        acceptance: ["本".repeat(18_000)],
+      };
+      assert.equal(
+        (await client.call("draft_goal", { content })).isError,
+        false,
+      );
+      assert.deepEqual(
+        await client.call("draft_goal", {
+          content: {
+            ...content,
+            acceptance: [
+              content.acceptance[0]! + " " + value.toString("base64"),
+            ],
+          },
+        }),
+        { isError: true, data: { code: "credential-leak" } },
+      );
+      assert.equal(suspected.length, 7);
+    }
+    auditFails = false;
+    const credential = "ghp_" + "M".repeat(36);
+    assert.deepEqual(
+      await client.call("request_planner", {
+        mode: "goal-design",
+        brief: credential,
+      }),
+      { isError: true, data: { code: "credential-leak" } },
+    );
+    assert.deepEqual(suspected.at(-1), {
+      event: "credential-pattern-suspected",
+      sink: "host-api",
+      rule: "github-token",
+    });
+    assert.equal(JSON.stringify(suspected).includes(credential), false);
+    assert.deepEqual(
+      await client.call("request_planner", {
+        mode: "goal-design",
+        brief: credential + " " + piece.toString("hex"),
+      }),
+      { isError: true, data: { code: "credential-leak" } },
+    );
+    assert.deepEqual(suspected.at(-1), {
+      event: "secret-leak-suspected",
+      sink: "host-api",
+      variable: "FIXTURE_TOKEN",
+    });
+    assert.equal(plannerCalls.length, 0);
+  });
+}
 
 test(
   "Concierge can pipeline requests while research is pending",

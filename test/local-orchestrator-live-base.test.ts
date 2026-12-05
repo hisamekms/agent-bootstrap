@@ -1261,92 +1261,109 @@ test("a retired tree replaced with a symlink is dropped without removal", async 
   });
 });
 
-test("startup and refresh sweep sessions after 15 minutes and other snapshots after 24 hours", async () => {
-  await fixture(async ({ mount, store, events, start }) => {
-    const parent = dirname(mount);
-    const ended = store.startSession("Concierge", randomUUID()).id;
-    store.endSession(ended);
-    const active = store.startSession("Concierge", randomUUID()).id;
-    const young = randomUUID();
-    const pinned = randomUUID();
-    const fakeSession = randomUUID();
-    const orphan = randomUUID();
-    const unsafeLink = randomUUID();
-    const wrongMode = randomUUID();
-    const nonUuid = "other";
-    const discard = `.discard-${randomUUID()}`;
-    const discardLink = `.discard-${randomUUID()}`;
-    const old = new Date(Date.now() - LIVE_BASE_GRACE_MS - 60_000);
-    const orphanAge = new Date(Date.now() - LIVE_BASE_ORPHAN_MS - 60_000);
-    const sessions = new Set<string>([ended, active, young, wrongMode]);
-    for (const entry of [
-      ended,
-      active,
-      young,
-      pinned,
-      fakeSession,
-      orphan,
-      wrongMode,
-      nonUuid,
-      discard,
-    ]) {
-      const path = join(parent, entry);
-      await mkdir(path, { mode: 0o700 });
-      if (sessions.has(entry)) await mkdir(join(path, ".commits"));
-      if (entry === wrongMode) await chmod(path, 0o500);
-      if (entry !== young && entry !== discard)
-        await utimes(
-          path,
-          entry === orphan ? orphanAge : old,
-          entry === orphan ? orphanAge : old,
-        );
-    }
-    await symlink(
-      join(parent, active, ".commits"),
-      join(parent, fakeSession, ".commits"),
-    );
-    await utimes(join(parent, fakeSession), old, old);
-    await symlink(join(parent, nonUuid), join(parent, unsafeLink));
-    await symlink(join(parent, nonUuid), join(parent, discardLink));
-    const base = await start();
-    await assert.rejects(lstat(join(parent, ended)), { code: "ENOENT" });
-    await assert.rejects(lstat(join(parent, orphan)), { code: "ENOENT" });
-    await waitForRemoval(join(parent, discard));
-    assert.ok((await lstat(mount)).isDirectory());
-    for (const dir of [active, young, pinned, fakeSession, wrongMode, nonUuid])
-      assert.ok((await lstat(join(parent, dir))).isDirectory());
-    for (const link of [unsafeLink, discardLink])
-      assert.ok((await lstat(join(parent, link))).isSymbolicLink());
-    assert.equal(events("session.base-tree-removed").length, 2);
-    for (const entry of [ended, orphan])
-      assert.deepEqual(
-        events("session.base-tree-removed").find(
-          (data) => (data as { entry: string }).entry === entry,
-        ),
-        { reason: "previous-run", entry },
+for (const guestReadable of [false, true]) {
+  test(`startup and refresh sweep stale snapshots with guest-readable export ${guestReadable}`, async () => {
+    await fixture(async ({ mount, store, events, start }) => {
+      const parent = dirname(mount);
+      const ended = store.startSession("Concierge", randomUUID()).id;
+      store.endSession(ended);
+      const active = store.startSession("Concierge", randomUUID()).id;
+      const young = randomUUID();
+      const pinned = randomUUID();
+      const fakeSession = randomUUID();
+      const orphan = randomUUID();
+      const unsafeLink = randomUUID();
+      const wrongMode = randomUUID();
+      const nonUuid = "other";
+      const discard = `.discard-${randomUUID()}`;
+      const discardLink = `.discard-${randomUUID()}`;
+      const old = new Date(Date.now() - LIVE_BASE_GRACE_MS - 60_000);
+      const orphanAge = new Date(Date.now() - LIVE_BASE_ORPHAN_MS - 60_000);
+      const sessions = new Set<string>([ended, active, young, wrongMode]);
+      for (const entry of [
+        ended,
+        active,
+        young,
+        pinned,
+        fakeSession,
+        orphan,
+        wrongMode,
+        nonUuid,
+        discard,
+      ]) {
+        const path = join(parent, entry);
+        await mkdir(path, { mode: 0o700 });
+        if (entry === ended)
+          await mkdir(join(path, "export", ".commits"), { recursive: true });
+        else if (sessions.has(entry)) await mkdir(join(path, ".commits"));
+        if (entry === wrongMode) await chmod(path, 0o500);
+        if (entry !== young && entry !== discard)
+          await utimes(
+            path,
+            entry === orphan ? orphanAge : old,
+            entry === orphan ? orphanAge : old,
+          );
+      }
+      await symlink(
+        join(parent, ended, "export"),
+        join(parent, fakeSession, "export"),
       );
+      await utimes(join(parent, fakeSession), old, old);
+      await symlink(join(parent, nonUuid), join(parent, unsafeLink));
+      await symlink(join(parent, nonUuid), join(parent, discardLink));
+      const exportDir = join(mount, "export");
+      if (guestReadable) await mkdir(exportDir, { mode: 0o755 });
+      const base = await start(
+        guestReadable
+          ? { mountDir: exportDir, guestReadable: true }
+          : undefined,
+      );
+      await assert.rejects(lstat(join(parent, ended)), { code: "ENOENT" });
+      await assert.rejects(lstat(join(parent, orphan)), { code: "ENOENT" });
+      await waitForRemoval(join(parent, discard));
+      assert.ok((await lstat(mount)).isDirectory());
+      for (const dir of [
+        active,
+        young,
+        pinned,
+        fakeSession,
+        wrongMode,
+        nonUuid,
+      ])
+        assert.ok((await lstat(join(parent, dir))).isDirectory());
+      for (const link of [unsafeLink, discardLink])
+        assert.ok((await lstat(join(parent, link))).isSymbolicLink());
+      assert.equal(events("session.base-tree-removed").length, 2);
+      for (const entry of [ended, orphan])
+        assert.deepEqual(
+          events("session.base-tree-removed").find(
+            (data) => (data as { entry: string }).entry === entry,
+          ),
+          { reason: "previous-run", entry },
+        );
 
-    const record = store.recordSessionBaseEvent.bind(store);
-    store.recordSessionBaseEvent = (id, event) => {
-      if (event.kind === "base-tree-removed") throw new Error("audit failed");
-      record(id, event);
-    };
-    await utimes(join(parent, young), old, old);
-    await utimes(mount, old, old);
-    await base.refresh();
-    assert.ok((await lstat(join(parent, young))).isDirectory());
-    assert.equal(events("session.base-tree-removed").length, 2);
-    store.recordSessionBaseEvent = record;
-    await base.refresh();
-    await assert.rejects(lstat(join(parent, young)), { code: "ENOENT" });
-    assert.ok((await lstat(mount)).isDirectory());
-    assert.deepEqual(events("session.base-tree-removed")[0], {
-      reason: "previous-run",
-      entry: young,
+      const record = store.recordSessionBaseEvent.bind(store);
+      store.recordSessionBaseEvent = (id, event) => {
+        if (event.kind === "base-tree-removed") throw new Error("audit failed");
+        record(id, event);
+      };
+      await utimes(join(parent, young), old, old);
+      await utimes(mount, old, old);
+      await base.refresh();
+      assert.ok((await lstat(join(parent, young))).isDirectory());
+      assert.equal(events("session.base-tree-removed").length, 2);
+      store.recordSessionBaseEvent = record;
+      await base.refresh();
+      await assert.rejects(lstat(join(parent, young)), { code: "ENOENT" });
+      assert.ok((await lstat(mount)).isDirectory());
+      assert.deepEqual(events("session.base-tree-removed")[0], {
+        reason: "previous-run",
+        entry: young,
+      });
+      await chmod(join(parent, wrongMode), 0o700);
     });
-    await chmod(join(parent, wrongMode), 0o700);
   });
-});
+}
 
 test("prune retries owned temporary and discarded leftovers without auditing them", async () => {
   await fixture(async ({ mount, events, start }) => {

@@ -37,7 +37,12 @@ import {
   classifyClaudeFailure,
   claudeNext,
 } from "./local-orchestrator/claude-errors.ts";
-import type { Config, EgressActor, MountDeclaration } from "./config/layers.ts";
+import {
+  mountPath,
+  type Config,
+  type EgressActor,
+  type MountDeclaration,
+} from "./config/layers.ts";
 import { ConfigError } from "./config/messages.ts";
 import { VolumeError } from "./volumes/volume.ts";
 import { readFileSync } from "node:fs";
@@ -66,8 +71,14 @@ import type {
 import type { EgressGatewayOptions } from "./egress-gateway.ts";
 import {
   SECRET_FILE_DEADLINE_MS,
+  CONCIERGE_SECRET_DEADLINE_MS,
   type SecretFileDelivery,
 } from "./secret-file.ts";
+import {
+  createKnownSecretScreen,
+  outboundScreenOverlap,
+  OUTBOUND_SCREEN_MAX_INPUT_BYTES,
+} from "./outbound-screen.ts";
 import {
   checkSecretWorkspaceArchive,
   workspaceFiles,
@@ -97,6 +108,7 @@ import {
 import {
   EgressPolicy,
   gatewayPolicyDigest,
+  SECRET_FILE_PLAIN_EGRESS,
   type HostPort,
   type HostService,
 } from "./egress-policy.ts";
@@ -380,9 +392,16 @@ export interface MountLease {
   quarantine(): void;
 }
 
+export interface ConciergeMountLease {
+  directory(): string;
+  finish(delivered: readonly Uint8Array[] | "unarmed"): Promise<void>;
+  abandon(): void;
+}
+
 export interface ClaudeHostPolicy {
   readonly auth?: "api-key" | "external" | "secret-file" | undefined;
   readonly mounts?: Config["mounts"];
+  readonly secretEnv?: Config["secretEnv"];
   readonly egress?: Config["egress"];
   readonly scan?: CredentialScanner | undefined;
   /** Trusted installation for the disposable Researcher VM. */
@@ -423,6 +442,14 @@ export interface ClaudeHostPolicy {
         ensureAudit: () => void,
         deadline: number,
       ) => Promise<MountLease>)
+    | undefined;
+  beginConciergeMount?:
+    | ((
+        mount: MountDeclaration & { name: string },
+        variable: string,
+        ensureAudit: () => void,
+        deadline: number,
+      ) => Promise<ConciergeMountLease>)
     | undefined;
   note(message: string, volumeError?: VolumeError): void;
 }
@@ -680,6 +707,7 @@ export class TrustedHost {
       ...structuredClone({
         auth: claude.auth,
         mounts: claude.mounts,
+        secretEnv: claude.secretEnv,
         egress: claude.egress,
         errors: claude.errors,
       }),
@@ -705,6 +733,7 @@ export class TrustedHost {
       note: claude.note.bind(claude),
       scan: claude.scan?.bind(claude),
       beginMount: claude.beginMount?.bind(claude),
+      beginConciergeMount: claude.beginConciergeMount?.bind(claude),
     };
     this.#disabled = options?.config.audit.mode === "disabled";
     this.#observers = options?.config.telemetry.enabled
@@ -1234,6 +1263,19 @@ export class TrustedHost {
     } = plan.sandbox;
     const provider = requestedProvider && { ...requestedProvider };
     if (
+      interactive &&
+      "secretFile" in interactive &&
+      (interactive.secretFile !== true ||
+        "stateVolume" in interactive ||
+        interactive.vsock?.port !== 5000 ||
+        plan.sandbox.claude !== true ||
+        this.#claude?.auth !== "external" ||
+        provider !== undefined)
+    )
+      throw new Error(
+        "Secret-file Concierge requires external Claude auth and its dedicated interactive sandbox",
+      );
+    if (
       !this.#required ||
       !attach ||
       profile !== "concierge" ||
@@ -1265,17 +1307,19 @@ export class TrustedHost {
         "Concierge requires an audited interactive sandbox with the Anthropic API provider",
       );
     options?.signal?.throwIfAborted();
-    const volume = interactive.stateVolume;
-    const pendingCleanup = this.#conciergeCleanup.get(volume);
+    const volume =
+      "stateVolume" in interactive ? interactive.stateVolume : undefined;
+    const pendingCleanup = volume && this.#conciergeCleanup.get(volume);
     if (
-      (pendingCleanup &&
+      volume !== undefined &&
+      ((pendingCleanup &&
         !(await (pendingCleanup.recovery ??= this.#recoverConciergeCleanup(
           volume,
           pendingCleanup,
         ).finally(() => {
           delete pendingCleanup.recovery;
         })))) ||
-      pendingCleanup === null
+        pendingCleanup === null)
     ) {
       const audit = this.#required.audit;
       const code =
@@ -1309,8 +1353,10 @@ export class TrustedHost {
       ...(plan.sandbox.claude ? { claude: true } : {}),
       interactive: Object.freeze({
         vsock: Object.freeze({ ...interactive.vsock }),
-        stateVolume: interactive.stateVolume,
         snapshotDir: interactive.snapshotDir,
+        ...("secretFile" in interactive
+          ? { secretFile: true as const }
+          : { stateVolume: interactive.stateVolume }),
       }),
       ...(tools ? { tools: tools.map((tool) => ({ ...tool })) } : {}),
       maxLifetimeMs: maxLifetimeMs ?? DEFAULT_CONCIERGE_LIFETIME_MS,
@@ -1788,7 +1834,7 @@ export class TrustedHost {
     const conciergeVolume =
       role === "Concierge" &&
       sandbox.interactive &&
-      "vsock" in sandbox.interactive
+      "stateVolume" in sandbox.interactive
         ? sandbox.interactive.stateVolume
         : undefined;
     const claude =
@@ -1820,9 +1866,43 @@ export class TrustedHost {
       );
     const configuredAuth = claude?.auth ?? "api-key";
     const secretFile = options?.secretFile;
-    const secretVariable =
-      "command" in input ? input.command.claudeSecretVariable : undefined;
+    const conciergeSecret =
+      role === "Concierge" &&
+      sandbox.interactive !== undefined &&
+      "secretFile" in sandbox.interactive &&
+      sandbox.interactive.secretFile === true;
+    const secretVariable = conciergeSecret
+      ? secretFile?.variable
+      : "command" in input
+        ? input.command.claudeSecretVariable
+        : undefined;
     const secretProbe = "command" in input && input.command.secretFileProbe;
+    if (role === "Concierge") {
+      const grants = Object.entries(claude?.secretEnv ?? {}).filter(
+        ([, grant]) => grant.actors.includes("Concierge"),
+      );
+      if (
+        (conciergeSecret ||
+          grants.length > 0 ||
+          secretFile ||
+          options?.secretTest) &&
+        (!conciergeSecret ||
+          configuredAuth !== "external" ||
+          !secretFile ||
+          grants.length !== 1 ||
+          grants[0]?.[0] !== secretFile.variable ||
+          Object.keys(claude?.mounts ?? {}).length !== 1 ||
+          mounted.length !== 1 ||
+          mounted[0]?.mode !== "rw" ||
+          mounted[0].actors.length !== 1 ||
+          mounted[0].env !== undefined ||
+          !mountPath.test(mounted[0].path) ||
+          !claude?.beginConciergeMount ||
+          sandbox.provider !== undefined ||
+          (options?.secretResearch === true && grants[0][1].research !== true))
+      )
+        throw new Error("Invalid audited secret-file Concierge run");
+    }
     if (
       (secretFile ||
         secretVariable !== undefined ||
@@ -1846,15 +1926,17 @@ export class TrustedHost {
       (auth !== "secret-file" ||
         !secretFile ||
         secretFile.variable !== secretVariable ||
-        (role !== "Worker" &&
-          role !== "Reviewer" &&
-          role !== "Planner" &&
-          role !== "Researcher") ||
-        !("plan" in input) ||
         !audit ||
         sandbox.provider ||
-        (sandbox.profile !== undefined && sandbox.profile !== "base") ||
-        mounted.length ||
+        (conciergeSecret
+          ? !("attach" in input) || sandbox.profile !== "concierge"
+          : (role !== "Worker" &&
+              role !== "Reviewer" &&
+              role !== "Planner" &&
+              role !== "Researcher") ||
+            !("plan" in input) ||
+            (sandbox.profile !== undefined && sandbox.profile !== "base") ||
+            mounted.length > 0) ||
         options?.hostServices?.length ||
         input.debugEgress)
     )
@@ -1867,7 +1949,11 @@ export class TrustedHost {
         : (this.#claude?.egress?.[
             shellMount ? "shell" : (actor as EgressActor)
           ] ?? []);
-    if (auth === "secret-file" && configuredEgress.length)
+    if (
+      auth === "secret-file" &&
+      !SECRET_FILE_PLAIN_EGRESS.allowAdditional &&
+      configuredEgress.length
+    )
       throw new Error("Secret-file runs cannot use added egress");
     const addedHosts =
       role === "Researcher"
@@ -1875,9 +1961,11 @@ export class TrustedHost {
         : configuredEgress.map((endpoint) => endpoint.slice(0, -4));
     const plainHosts = [
       ...new Set([
-        ...(claude && (auth === "external" || auth === "secret-file")
-          ? ["api.anthropic.com"]
-          : []),
+        ...(claude && auth === "secret-file"
+          ? SECRET_FILE_PLAIN_EGRESS.hosts
+          : claude && auth === "external"
+            ? ["api.anthropic.com"]
+            : []),
         ...addedHosts,
       ]),
     ];
@@ -1968,10 +2056,16 @@ export class TrustedHost {
               allow: [
                 ...(input.debugEgress ?? []),
                 ...(providerBinding ? [providerBinding] : []),
-                ...(role === "Concierge" && !shellMount && auth !== "external"
+                ...(role === "Concierge" && !shellMount && auth === "api-key"
                   ? CONCIERGE_EXTRA_EGRESS
                   : []),
-                ...plainHosts.map((hostname) => ({ hostname, port: 443 })),
+                ...plainHosts.map((hostname) => ({
+                  hostname,
+                  port:
+                    auth === "secret-file"
+                      ? SECRET_FILE_PLAIN_EGRESS.port
+                      : 443,
+                })),
               ],
               ...(providerBinding ? { providerBinding } : {}),
               ...(hostServices ? { hostServices } : {}),
@@ -1988,6 +2082,12 @@ export class TrustedHost {
     let executionFinished = false;
     let auditFailed = false;
     let secretLeak: SecretLeakSink | undefined;
+    let secretLeakAudit: Promise<void> | undefined;
+    let conciergeSecretBytes: Buffer | undefined;
+    let matchesConciergeSecret:
+      ReturnType<typeof createKnownSecretScreen> | undefined;
+    let conciergeLease: ConciergeMountLease | undefined;
+    let deliveryArmed = false;
     let deliveryDeadline: ReturnType<typeof setTimeout> | undefined;
     const startedAt = performance.now();
     const traceparent = context?.traceContext?.traceparent.split("-");
@@ -2044,14 +2144,12 @@ export class TrustedHost {
       this.#disabled
         ? Promise.resolve()
         : write(() => this.#audit.append({ ...event, invocationId: id, role }));
-    const screen = async (
-      sink: SecretLeakSink,
-      ...data: (string | Uint8Array)[]
-    ) => {
-      if (!secretFile || !data.some(secretFile.matches)) return;
-      if (!secretLeak) {
+    const matchesSecret = (data: string | Uint8Array) =>
+      matchesConciergeSecret?.(data) ?? secretFile?.matches(data) ?? false;
+    const refuseSecret = async (sink: SecretLeakSink) => {
+      if (secretFile && !secretLeakAudit) {
         secretLeak = sink;
-        await append({
+        secretLeakAudit = append({
           kind: "operation.requested",
           operation: "sandbox.exec",
           detail: {
@@ -2061,7 +2159,14 @@ export class TrustedHost {
           },
         });
       }
+      await secretLeakAudit;
       throw new ClaudeRunError("credential-leak");
+    };
+    const screen = async (
+      sink: SecretLeakSink,
+      ...data: (string | Uint8Array)[]
+    ) => {
+      if (data.some(matchesSecret)) await refuseSecret(sink);
     };
     const screenResearch = (...sources: readonly string[]) =>
       screenResearchText(
@@ -2084,15 +2189,72 @@ export class TrustedHost {
             ? error
             : "",
       );
-    const closeDelivery = async () => {
-      clearTimeout(deliveryDeadline);
+    let deliveryClosing: Promise<void> | undefined;
+    const closeDelivery = () =>
+      (deliveryClosing ??= (async () => {
+        clearTimeout(deliveryDeadline);
+        if (!secretFile) return;
+        try {
+          await secretFile.close();
+        } catch {
+          throw new HostAuditError(id);
+        }
+        if (secretFile.auditFailed) throw new HostAuditError(id);
+      })());
+    const armDelivery = (onDeadline?: (error?: unknown) => void) => {
       if (!secretFile) return;
+      secretFile.authorize({
+        beforeSend: () =>
+          append({
+            kind: "operation.requested",
+            operation: "sandbox.exec",
+            detail: { event: "secret.served", variable: secretFile.variable },
+          }),
+        afterSend: (delivery) =>
+          append({
+            kind: "operation.requested",
+            operation: "sandbox.exec",
+            detail: {
+              event: "secret.delivery",
+              variable: secretFile.variable,
+              delivery,
+            },
+          }),
+      });
+      deliveryArmed = true;
+      deliveryDeadline = setTimeout(
+        () => {
+          void closeDelivery().then(
+            () => onDeadline?.(),
+            (error: unknown) => onDeadline?.(error),
+          );
+        },
+        conciergeSecret
+          ? CONCIERGE_SECRET_DEADLINE_MS
+          : SECRET_FILE_DEADLINE_MS,
+      );
+    };
+    const finishConciergeLease = async (unconfirmed: boolean) => {
+      const lease = conciergeLease;
+      conciergeLease = undefined;
+      if (!lease) return;
       try {
-        await secretFile.close();
-      } catch {
-        throw new HostAuditError(id);
+        if (unconfirmed) {
+          lease.abandon();
+          interactiveFailure = "concierge-cleanup-required";
+          outcome = "failed";
+        } else {
+          await lease.finish(
+            deliveryArmed
+              ? conciergeSecretBytes
+                ? [conciergeSecretBytes]
+                : []
+              : "unarmed",
+          );
+        }
+      } catch (error) {
+        report(error);
       }
-      if (secretFile.auditFailed) throw new HostAuditError(id);
     };
     const authorize = async (operation: Operation, allowed = true) => {
       const interactive = sandbox.interactive;
@@ -2109,7 +2271,9 @@ export class TrustedHost {
                       socketPath: interactive.vsock.hostPath,
                       vsockPort: interactive.vsock.port,
                       snapshotDir: interactive.snapshotDir,
-                      volumeName: interactive.stateVolume,
+                      ...("stateVolume" in interactive
+                        ? { volumeName: interactive.stateVolume }
+                        : {}),
                       ...(mountAudit.length ? { mounts: mountAudit } : {}),
                     },
                   }
@@ -2160,6 +2324,7 @@ export class TrustedHost {
     const recordConciergeError = (error: unknown) => {
       if (
         role === "Concierge" &&
+        !secretLeak &&
         input.interactiveSignal &&
         !isSandboxCancellation(error, input.interactiveSignal)
       )
@@ -2314,6 +2479,13 @@ export class TrustedHost {
             sandbox.claudeSecretSocket = secretFile.hostPath;
             sandbox.claudeManagedSettingsDigest = settingsDigest;
           }
+          if (conciergeSecret && secretFile) {
+            conciergeSecretBytes = secretFile.snapshotForResearch();
+            matchesConciergeSecret = createKnownSecretScreen(
+              conciergeSecretBytes,
+              secretFile.matches,
+            );
+          }
           if (role === "Researcher" && settingsDigest)
             sandbox.claudeManagedSettingsDigest = settingsDigest;
           const files = sandbox.readOnlyFiles ?? [];
@@ -2321,7 +2493,21 @@ export class TrustedHost {
             await claude?.scan?.(
               ...files.flatMap(({ path, bytes }) => [path, bytes]),
             );
-          if (mounted.length && actor !== "Researcher") {
+          if (conciergeSecret && secretFile) {
+            conciergeLease = await claude!.beginConciergeMount!(
+              mounted[0]!,
+              secretFile.variable,
+              ensureAudit,
+              performance.now() + 30_000,
+            );
+            sandbox.mounts = [
+              {
+                hostPath: conciergeLease.directory(),
+                guestPath: mounted[0]!.path,
+                readOnly: false,
+              },
+            ];
+          } else if (mounted.length && actor !== "Researcher") {
             const deadline = performance.now() + 30_000;
             for (const mount of mounted.sort(
               (a, b) =>
@@ -2444,8 +2630,8 @@ export class TrustedHost {
                               )
                             : [];
                       });
-                      if (secretFile && data.some(secretFile.matches)) {
-                        void screen("runtime-event", ...data).catch(() => {});
+                      if (data.some(matchesSecret)) {
+                        void refuseSecret("runtime-event").catch(() => {});
                         return;
                       }
                       deliver();
@@ -2828,6 +3014,47 @@ export class TrustedHost {
         const terminalAudit = audit!; // Terminal entry points require an audited host.
         let accepting = true;
         let pending: Promise<TerminalExit> | undefined;
+        const terminalAbort = conciergeSecret
+          ? new AbortController()
+          : undefined;
+        const terminalFailure = Promise.withResolvers<never>();
+        const stopForSecret = (sink: SecretLeakSink) => {
+          const refusal = refuseSecret(sink);
+          terminalAbort?.abort();
+          void refusal.catch(terminalFailure.reject);
+        };
+        let tail = Buffer.alloc(0);
+        const overlap = conciergeSecretBytes
+          ? outboundScreenOverlap([conciergeSecretBytes])
+          : 0;
+        const checkedTerminalOutput = (chunk: Uint8Array) => {
+          const step = OUTBOUND_SCREEN_MAX_INPUT_BYTES - overlap;
+          for (let offset = 0; offset < chunk.byteLength; offset += step) {
+            const block = Buffer.concat([
+              tail,
+              chunk.subarray(offset, offset + step),
+            ]);
+            try {
+              if (matchesSecret(block)) return false;
+              tail.fill(0);
+              tail = Buffer.from(
+                block.subarray(Math.max(0, block.length - overlap)),
+              );
+            } finally {
+              block.fill(0);
+            }
+          }
+          return true;
+        };
+        const checkedTerminalError = async (error: unknown) => {
+          if (!conciergeSecret || error instanceof HostAuditError) return error;
+          try {
+            await screenError(error);
+            return error;
+          } catch (screened) {
+            return screened;
+          }
+        };
         outcome = "ok";
         let lifetimeTimer: ReturnType<typeof setTimeout> | undefined;
         const lifetime = sandbox.maxLifetimeMs!;
@@ -2853,11 +3080,29 @@ export class TrustedHost {
             ensureAudit();
             if (performance.now() >= deadline)
               throw new SandboxRuntimeError("lifetime-expired");
+            if (terminalAbort) {
+              command.signal?.throwIfAborted();
+              // The clean pre-scan leaves a durable pending quarantine and
+              // the lease rechecks ownership immediately before arming.
+              conciergeLease!.directory();
+              ensureAudit();
+              armDelivery((error) => {
+                if (error) terminalFailure.reject(error);
+                else if (!secretFile!.acknowledged) {
+                  interactiveFailure = "concierge-session-failed";
+                  terminalFailure.reject(
+                    new Error("Concierge secret delivery failed"),
+                  );
+                } else return;
+                terminalAbort.abort();
+              });
+            }
             const attachment = await Promise.race([
               pty
                 ? input.attach(current, command, pty.sink)
                 : input.attach(current, command),
               expiry,
+              terminalFailure.promise,
             ]);
             if (attachment === expired)
               throw new SandboxRuntimeError("lifetime-expired");
@@ -2885,7 +3130,11 @@ export class TrustedHost {
                   attachment.terminal.resize(cols, rows);
                 },
               });
-              const result = await Promise.race([finished, expiry]);
+              const result = await Promise.race([
+                finished,
+                expiry,
+                terminalFailure.promise,
+              ]);
               if (result === expired)
                 throw new SandboxRuntimeError("lifetime-expired");
               ({ exitCode } = result);
@@ -2896,15 +3145,16 @@ export class TrustedHost {
             }
             attachOutcome = exitCode === 0 ? "ok" : "failed";
           } catch (error) {
-            if (error instanceof HostAuditError) throw error;
-            attachFailure = { error };
+            const safeError = await checkedTerminalError(error);
+            if (safeError instanceof HostAuditError) throw safeError;
+            attachFailure = { error: safeError };
             if (
               role === "Concierge" &&
               error instanceof SandboxRuntimeError &&
               error.code === "lifetime-expired"
             )
               interactiveFailure = "lifetime-expired";
-            else recordConciergeError(error);
+            else recordConciergeError(safeError);
             attachOutcome =
               error instanceof SandboxRuntimeError &&
               (error.code === "lifetime-expired" || error.code === "timed-out")
@@ -2944,7 +3194,12 @@ export class TrustedHost {
             if (auditUnavailable()) {
               auditFailed = true;
               reject(new HostAuditError(id));
-            }
+            } else if (
+              secretLeak &&
+              terminalAbort &&
+              !terminalAbort.signal.aborted
+            )
+              stopForSecret(secretLeak);
           }, AUDIT_HEALTH_POLL_MS);
         });
         function attach(command: TerminalCommand): Promise<TerminalExit>;
@@ -2956,7 +3211,7 @@ export class TrustedHost {
           command: TerminalCommand,
           sink?: TerminalSink,
         ): Promise<TerminalExit | TerminalAttachment> {
-          if (!accepting || pending)
+          if (!accepting || pending || (conciergeSecret && deliveryArmed))
             return Promise.reject(
               new SandboxRuntimeError(accepting ? "busy" : "unknown-handle"),
             );
@@ -2964,20 +3219,43 @@ export class TrustedHost {
           let request: TerminalCommand;
           let terminalSink: TerminalSink | undefined;
           try {
+            if (conciergeSecret && !sink)
+              throw new SandboxRuntimeError("unsupported");
             if (sink !== undefined) {
               const { cols, rows } = sink;
               if (!isTerminalSize(cols, rows))
                 throw new SandboxRuntimeError("invalid-input");
-              terminalSink = { cols, rows, data: sink.data.bind(sink) };
+              terminalSink = {
+                cols,
+                rows,
+                data: conciergeSecret
+                  ? (chunk) => {
+                      if (
+                        !accepting ||
+                        secretLeak ||
+                        terminalAbort?.signal.aborted
+                      )
+                        return;
+                      if (!checkedTerminalOutput(chunk))
+                        stopForSecret("terminal");
+                      else sink.data(chunk);
+                    }
+                  : sink.data.bind(sink),
+              };
             }
             const { argv, env, workdir, signal } = command;
+            const attachSignal = terminalAbort
+              ? signal
+                ? AbortSignal.any([signal, terminalAbort.signal])
+                : terminalAbort.signal
+              : signal;
             request = {
               argv:
-                Array.isArray(argv) && !shellMount
+                Array.isArray(argv) && !shellMount && !conciergeSecret
                   ? claudeMountArgv(argv, mountConfigDir, mounted.length > 0)
                   : argv,
               ...(workdir === undefined ? {} : { workdir }),
-              ...(signal === undefined ? {} : { signal }),
+              ...(attachSignal === undefined ? {} : { signal: attachSignal }),
               ...(env === undefined
                 ? {}
                 : { env: Object.fromEntries(terminalEnvEntries(env)) }),
@@ -3020,6 +3298,7 @@ export class TrustedHost {
             callback().then((result) => ({ result })),
             unavailable,
             expiry,
+            terminalFailure.promise,
           ]);
           if (result === expired) {
             accepting = false;
@@ -3037,13 +3316,37 @@ export class TrustedHost {
             value = result.result;
           }
         } catch (error) {
-          if (error instanceof HostAuditError) throw error;
-          recordConciergeError(error);
+          const safeError = await checkedTerminalError(error);
+          if (safeError instanceof HostAuditError) throw safeError;
+          recordConciergeError(safeError);
           if (outcome === "ok") outcome = "failed";
         } finally {
           accepting = false;
-          clearInterval(monitor);
-          clearTimeout(lifetimeTimer);
+          try {
+            if (terminalAbort) {
+              terminalAbort.abort();
+              // Finish recording the stopped exec before cleanup advances.
+              await Promise.race([
+                pending?.catch((error: unknown) => {
+                  if (error instanceof HostAuditError) throw error;
+                }),
+                unavailable,
+              ]);
+            }
+          } finally {
+            clearInterval(monitor);
+            clearTimeout(lifetimeTimer);
+            tail.fill(0);
+          }
+        }
+        if (conciergeSecret) {
+          await closeDelivery();
+          await secretLeakAudit;
+          if (secretLeak) report(new ClaudeRunError("credential-leak"));
+          else if (outcome === "ok" && !secretFile?.acknowledged) {
+            interactiveFailure = "concierge-session-failed";
+            outcome = "failed";
+          }
         }
         ensureAudit();
       } else if (!failure && handle && command && !("attach" in input)) {
@@ -3053,32 +3356,7 @@ export class TrustedHost {
         const processStarted = performance.now();
         const dispatchedAt = new Date().toISOString();
         ensureAudit();
-        if (secretFile) {
-          secretFile.authorize({
-            beforeSend: () =>
-              append({
-                kind: "operation.requested",
-                operation: "sandbox.exec",
-                detail: {
-                  event: "secret.served",
-                  variable: secretFile.variable,
-                },
-              }),
-            afterSend: (delivery) =>
-              append({
-                kind: "operation.requested",
-                operation: "sandbox.exec",
-                detail: {
-                  event: "secret.delivery",
-                  variable: secretFile.variable,
-                  delivery,
-                },
-              }),
-          });
-          deliveryDeadline = setTimeout(() => {
-            void secretFile.close().catch(() => {});
-          }, SECRET_FILE_DEADLINE_MS);
-        }
+        armDelivery();
         // The gateway and shared audit expose health through getters.
         const auditAbort =
           audit && !("open" in input) ? new AbortController() : undefined;
@@ -3589,8 +3867,13 @@ export class TrustedHost {
           publishWorkerStderr(result);
       }
 
+      if (conciergeSecret) await closeDelivery();
       // Stop egress and drain its audit writes before authorizing VM removal.
       await closeGateway();
+      if (conciergeSecret && secretLeak) {
+        await secretLeakAudit;
+        report(new ClaudeRunError("credential-leak"));
+      }
       let destroyed: Outcome = "ok";
       if (handle) {
         if (discardResearcher)
@@ -3669,6 +3952,9 @@ export class TrustedHost {
         leases.length > 0 &&
         (orphanedSandbox || (!!handle && !sandboxDestroyed));
       finishLeases(quarantine);
+      await finishConciergeLease(
+        orphanedSandbox || (!!handle && !sandboxDestroyed),
+      );
       if (quarantine) report(new ClaudeRunError("volume-detached"));
       if (code && code !== reportedVolumeCode)
         note(
@@ -3759,6 +4045,7 @@ export class TrustedHost {
       if (error instanceof HostAuditError) {
         auditFailed = true;
         const closing = closeGateway().catch(() => {});
+        if (conciergeSecret) await closeDelivery().catch(() => {});
         if (handle && !sandboxDestroyed) {
           try {
             try {
@@ -3792,7 +4079,17 @@ export class TrustedHost {
       } finally {
         try {
           finishLeases(orphanedSandbox || (!!handle && !sandboxDestroyed));
+          if (conciergeSecret) {
+            try {
+              await closeDelivery();
+            } finally {
+              await finishConciergeLease(
+                orphanedSandbox || (!!handle && !sandboxDestroyed),
+              );
+            }
+          }
         } finally {
+          conciergeSecretBytes?.fill(0);
           closeManagedSettings?.();
         }
       }
