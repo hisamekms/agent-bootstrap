@@ -364,6 +364,82 @@ test("guest output masks common registry tokens and withholds private keys", asy
   assert.match(text, /token ［伏せ字］ used/);
 });
 
+test("guest output screens long URL-like text and unterminated PEM headers quickly", async (t) => {
+  const directory = await state(t);
+  const log = createGuestOutputLog({ stateDirectory: directory, mode: "full" });
+  const schemeRun = "a".repeat(2_000_000);
+  const urlFragments = "x://u:".repeat(10_000);
+  const pemHeader = "-----BEGIN PRIVATE KEY-----";
+  log.add("package-command", {
+    code: 1,
+    stdout: `${schemeRun}\n${urlFragments}\n`,
+    stderr: `${pemHeader}\n`.repeat(50_000),
+  });
+  const started = performance.now();
+  const record = await log.persist();
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 10_000, `persist took ${elapsed} ms`);
+  assert.ok(record);
+  assert.equal(record.withheld, 1);
+  assert.equal(record.redactions, 0);
+  const text = await stored(directory, record.id);
+  assert.ok(text.includes(`-- stdout --\n| ${schemeRun}\n| ${urlFragments}\n`));
+  assert.match(text, /-- stderr --\n\[withheld:/);
+  assert.ok(!text.includes(pemHeader));
+});
+
+test("guest output masks spaced npm auth values and keeps surrounding text", async (t) => {
+  const directory = await state(t);
+  const log = createGuestOutputLog({ stateDirectory: directory, mode: "full" });
+  log.add("package-command", {
+    code: 0,
+    stdout: [
+      "//registry.npmjs.org/:_authToken = npm_secretvalue",
+      "_auth = abcSecret",
+      "unrelated output",
+    ].join("\n"),
+  });
+  const record = await log.persist();
+  assert.ok(record);
+  assert.equal(record.withheld, 0);
+  assert.equal(record.redactions, 2);
+  const text = await stored(directory, record.id);
+  assert.ok(!text.includes("npm_secretvalue"));
+  assert.ok(!text.includes("abcSecret"));
+  assert.ok(text.includes("| //registry.npmjs.org/:_authToken = ［伏せ字］\n"));
+  assert.match(text, /^\| _auth = ［伏せ字］$/m);
+  assert.match(text, /^\| unrelated output$/m);
+});
+
+test("guest output masks quoted auth values, prefixed URL credentials and tab PEM headers", async (t) => {
+  const directory = await state(t);
+  const log = createGuestOutputLog({ stateDirectory: directory, mode: "full" });
+  log.add("package-command", {
+    code: 1,
+    stdout: [
+      '_authToken="quotedSecret1"',
+      "_authToken='quotedSecret2'",
+      "-https://user:prefixSecret1@registry.example/pkg",
+      "1https://user:prefixSecret2@registry.example/pkg",
+      "_authToken=［prefixedSecret3",
+    ].join("\n"),
+    stderr: "-----BEGIN\tPRIVATE KEY-----\nkeybody\n",
+  });
+  const record = await log.persist();
+  assert.ok(record);
+  assert.equal(record.withheld, 1);
+  const text = await stored(directory, record.id);
+  for (const secret of [
+    "quotedSecret1",
+    "quotedSecret2",
+    "prefixSecret1",
+    "prefixSecret2",
+    "prefixedSecret3",
+    "keybody",
+  ])
+    assert.ok(!text.includes(secret), secret);
+});
+
 test("guest output stops the scanner's work when screening times out", async (t) => {
   const directory = await state(t);
   const signals: AbortSignal[] = [];
