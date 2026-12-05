@@ -252,6 +252,38 @@ requests inside permitted connections. An allowed destination can receive
 exfiltrated data. See the [v0.1 guarantees](observability/guarantees.md) for
 scope, evidence and operational limits.
 
+## Guest command output
+
+The Provisioner keeps the stdout and stderr of each guest command it runs
+(setup, the package command, and the archive, lock and declaration
+captures) so that a failed environment build can be debugged. The output
+comes from package managers and install scripts, so the host treats it as
+untrusted and possibly sensitive:
+
+- Before writing anything, the host screens each stream with the credential
+  scanner, including private leak patterns, and replaces each match with
+  ［伏せ字］. If screening fails or takes longer than 30 seconds, the host
+  keeps nothing from that stream and notes that it withheld it.
+- The host also escapes terminal control characters, so viewing the file
+  cannot drive a terminal. Binary captures go to their files as before; the
+  log keeps only their stderr, step name and exit code.
+- Logs live in the private project state directory
+  (`…/agent-bootstrap/projects/<name>/guest-output/`, directory 0700, files
+  0600). They never enter the repository or a VM. A log keeps about 4 MiB;
+  longer output keeps its head and tail with a marker. The host removes logs
+  older than 30 days when it writes a new one.
+- The private setting `diagnostics.guestOutput` in `local.json` selects
+  `full` (the default), `tail` (the last 64 KiB of each stream) or `off`.
+- The environment audit records only the log ID, size, SHA-256, the number
+  of masked spans and the number of withheld streams. Workplace shows the
+  last 60 lines of a failed Task's log, screened again, and the file path.
+  `get_task_failure` gives Concierge the last 8 KiB without the path,
+  marked as untrusted data.
+
+The scanner finds known credential shapes and configured patterns only.
+Other private data printed by an install script can stay in the log, so
+treat the log files like the audit database.
+
 ## Baseline evidence
 
 M0 exercises the TypeScript contracts using fake ports and fixtures. Actual

@@ -1,3 +1,4 @@
+import { guestOutputForOperator } from "../guest-output.ts";
 import { isInstructionLayerCode } from "../instruction-layers.ts";
 import { isBunProfile } from "../sandbox-profiles.ts";
 import { tryLockVmJob } from "./vm-job.ts";
@@ -932,6 +933,17 @@ async function execute(
                 : undefined;
           const hostChecks = store.hostCheckResults(task.id);
           const hostCheckJob = store.blockedHostCheck();
+          let guestOutput;
+          if (directory && failure?.code.startsWith("env-"))
+            try {
+              guestOutput = await guestOutputForOperator(
+                directory,
+                store.taskGuestOutput(task.id),
+                scan,
+              );
+            } catch {
+              // The rest of the Task stays readable without the log.
+            }
           await writeCheckedJson({
             ...task,
             ...usage,
@@ -942,6 +954,7 @@ async function execute(
             ...(rejectedPaths && { rejectedPaths }),
             ...(verificationNote ? { verificationNote } : {}),
             ...(executorFailure && { executorFailure }),
+            ...(guestOutput && { guestOutput }),
             ...((failure?.code === "env-missing" ||
               failure?.code === "env-update-disabled" ||
               failure?.code === "env-update-out-of-scope" ||

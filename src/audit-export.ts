@@ -64,6 +64,25 @@ type AuditLine = {
   derived?: true;
 };
 
+/** Flatten the guest output record: export attributes hold no nested records. */
+function flatDetail(
+  detail: NonNullable<
+    Extract<AuditExportRecord, { table: "audit_events" }>["detail"]
+  >,
+): AuditLine["attributes"] {
+  if (!("guestOutput" in detail) || !detail.guestOutput)
+    return detail as AuditLine["attributes"];
+  const { guestOutput, ...rest } = detail;
+  return {
+    ...rest,
+    guestOutputId: guestOutput.id,
+    guestOutputBytes: guestOutput.bytes,
+    guestOutputSha256: guestOutput.sha256,
+    guestOutputRedactions: guestOutput.redactions,
+    guestOutputWithheld: guestOutput.withheld,
+  } as AuditLine["attributes"];
+}
+
 function executionId(row: AuditExportRecord): string {
   return row.table === "execution_contexts"
     ? row.executionId
@@ -182,7 +201,8 @@ function project(rows: AuditExportRecord[], watermark: AuditSequenceWatermark) {
         if (row.profile && row.image) {
           line.attributes = { profile: row.profile, image: row.image };
         }
-        if (row.detail) line.attributes = { ...line.attributes, ...row.detail };
+        if (row.detail)
+          line.attributes = { ...line.attributes, ...flatDetail(row.detail) };
         if (row.detail && "event" in row.detail) {
           line.action = row.detail.event;
           line.phase =

@@ -1,3 +1,4 @@
+import { guestOutputForOperator } from "../guest-output.ts";
 import {
   readActorFailure,
   readActorFailures,
@@ -2415,6 +2416,17 @@ export async function readOperatorTask(
       // Task detail remains available when audit context cannot be read.
     }
   }
+  let guestOutput: Awaited<ReturnType<typeof guestOutputForOperator>>;
+  if (failure?.code.startsWith("env-"))
+    try {
+      guestOutput = await guestOutputForOperator(
+        directory,
+        store.taskGuestOutput(task.id),
+        scan,
+      );
+    } catch {
+      // Task detail remains available without the log.
+    }
   const rejectedPaths =
     executorFailure?.reason === "path-violation"
       ? executorFailure.rejectedPaths
@@ -2493,6 +2505,7 @@ export async function readOperatorTask(
         ...(actorFailure && { actorFailure }),
         ...(reviewFindings !== undefined && { reviewFindings }),
         ...(workerNote !== undefined && { workerNote }),
+        ...(guestOutput && { guestOutput }),
         ...(scopeRequest && {
           scopeRequest: {
             ...scopeRequest,

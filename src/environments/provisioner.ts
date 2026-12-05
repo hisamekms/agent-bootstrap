@@ -5,6 +5,11 @@ import { SqliteAudit, type AuditInput, type NetworkEvent } from "../audit.ts";
 import { environmentDestination } from "../config/layers.ts";
 import { EgressGateway, type EgressGatewayOptions } from "../egress-gateway.ts";
 import { EgressPolicy } from "../egress-policy.ts";
+import {
+  createGuestOutputLog,
+  type GuestOutputRecord,
+  type GuestOutputSink,
+} from "../guest-output.ts";
 import { withBuildSandbox } from "../image-build-sandbox.ts";
 import { MISE_RELEASE_SHA256 } from "../mise-tools.ts";
 import { publishPrivateFile } from "../private-journal.ts";
@@ -30,6 +35,7 @@ import {
   readOutput,
   runLayerGuest,
   runProvisionerGuest,
+  type GuestStep,
 } from "./provisioner-guest.ts";
 import { diffPackages, parseBunLock, summarizePackageDiff } from "./lock.ts";
 import {
@@ -77,6 +83,8 @@ export interface ProvisionerHost {
     options: EgressGatewayOptions,
   ) => Promise<HostGateway>;
   readonly openAudit?: (path: string) => SqliteAudit;
+  /** Where and how to keep screened guest command output. Absent keeps none. */
+  readonly guestOutput?: GuestOutputSink | undefined;
 }
 
 export function provisionerPolicy(
@@ -259,6 +267,11 @@ export async function provisionEnvironment(
   let packages: readonly string[] = [];
   let previousPackages: readonly string[] = [];
   let manifest: EnvironmentManifest | undefined;
+  const guestLog = createGuestOutputLog(host.guestOutput);
+  let guestStep: GuestStep | undefined;
+  const labelStep = (step: GuestStep | undefined) => {
+    guestStep = step;
+  };
   const initial = {
     key,
     operation,
@@ -359,7 +372,23 @@ export async function provisionEnvironment(
             return opened;
           },
           async run(args, timeoutMs, environment, signal) {
-            const result = await host.run(args, timeoutMs, environment, signal);
+            const step = args[0] === "exec" ? guestStep : undefined;
+            guestStep = undefined;
+            let result;
+            try {
+              result = await host.run(args, timeoutMs, environment, signal);
+            } catch (error) {
+              if (step)
+                guestLog.add(
+                  step,
+                  { code: null },
+                  "The command did not finish: it timed out, was stopped or could not start.",
+                );
+              throw error;
+            }
+            // Keep the full text for the guest output log. It is screened
+            // before the host writes it, and never shown from here.
+            if (step) guestLog.add(step, result);
             if (result.code !== 0) {
               // Classify fixed diagnostics only. Guest output can contain private data.
               const diagnostic = packageCommand ? (result.stderr ?? "") : "";
@@ -391,6 +420,7 @@ export async function provisionEnvironment(
                 write,
                 run,
                 phase,
+                labelStep,
               ));
               return;
             }
@@ -411,6 +441,7 @@ export async function provisionEnvironment(
               write,
               run,
               phase,
+              labelStep,
             ));
           },
         });
@@ -488,6 +519,13 @@ export async function provisionEnvironment(
           : failure.code,
         gatewayStopped,
       );
+    let guestOutput: GuestOutputRecord | undefined;
+    try {
+      guestOutput = await guestLog.persist();
+    } catch {
+      // A log that cannot be written leaves the build result unchanged.
+    }
+    if (failure && guestOutput) failure.guestOutput = guestOutput;
     const size = manifest?.size ?? archive?.byteLength ?? 0;
     const detail = {
       ...initial,
@@ -506,6 +544,7 @@ export async function provisionEnvironment(
       ...(failure?.gatewayStopped && {
         gatewayStopped: failure.gatewayStopped,
       }),
+      ...(guestOutput && { guestOutput }),
     };
     await record("environment.finished", detail);
     if (failure) throw failure;
@@ -541,6 +580,7 @@ type LayerBuildRecord = {
       durationMs: number;
       size: number;
       failure?: EnvironmentError["code"];
+      guestOutput?: GuestOutputRecord;
     }
 );
 
@@ -590,6 +630,8 @@ export async function buildEnvironmentPlan(
           size: 0,
           failure:
             error instanceof EnvironmentError ? error.code : "env-build-failed",
+          ...(error instanceof EnvironmentError &&
+            error.guestOutput && { guestOutput: error.guestOutput }),
         });
       throw error;
     }

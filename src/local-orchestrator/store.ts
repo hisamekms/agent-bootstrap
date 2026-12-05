@@ -6,6 +6,10 @@ import {
   type ScopeGrant,
   type ScopeGrowthFacts,
 } from "./scope-growth.ts";
+import {
+  parseGuestOutputRecord,
+  type GuestOutputRecord,
+} from "../guest-output-record.ts";
 import { matchesTreePaths } from "../workspace-tree.ts";
 import {
   isOutputLanguage,
@@ -12376,6 +12380,7 @@ ${result.tail}`,
           size: number;
           failure?: EnvironmentFailure;
           packageDiff?: PackageDiff;
+          guestOutput?: GuestOutputRecord;
         }
     ),
   ): void {
@@ -12384,6 +12389,16 @@ ${result.tail}`,
       packageDiff: undefined,
       ...event,
     };
+    if (event.kind === "environment.finished" && event.guestOutput) {
+      // Only the reference and its digest; the log text stays in its file.
+      if (!event.failure)
+        throw new OrchestratorStoreError("invalid-transition");
+      try {
+        parseGuestOutputRecord(event.guestOutput);
+      } catch {
+        throw new OrchestratorStoreError("invalid-transition");
+      }
+    }
     this.#write((at) => {
       const row = required(this.#execution(id));
       if (
@@ -12565,6 +12580,40 @@ ${result.tail}`,
           },
         ),
     );
+  }
+
+  /**
+   * The guest output log of the environment failure that ended the Task's
+   * latest run, if the Provisioner stored one.
+   */
+  taskGuestOutput(taskId: string): GuestOutputRecord | undefined {
+    return this.#read(() => {
+      const id = this.#taskId(identifier(taskId));
+      const row = this.#db
+        .query<{ data: string }>(
+          `WITH statuses AS (
+             SELECT rowid AS position FROM events
+             WHERE subject_kind = 'task' AND subject_id = ?1 AND kind = 'task.status'
+             ORDER BY rowid DESC LIMIT 2
+           )
+           SELECT e.data FROM events AS e JOIN executions AS x ON x.id = e.subject_id
+           WHERE e.subject_kind = 'execution' AND x.task_id = ?1
+             AND e.kind = 'environment.finished'
+             AND json_extract(e.data, '$.guestOutput') IS NOT NULL
+             AND e.rowid < (SELECT max(position) FROM statuses)
+             AND e.rowid > (SELECT CASE WHEN count(*) = 2 THEN min(position) ELSE 0 END FROM statuses)
+           ORDER BY e.rowid DESC LIMIT 1`,
+        )
+        .get(id);
+      if (!row) return;
+      try {
+        return parseGuestOutputRecord(
+          (JSON.parse(row.data) as { guestOutput?: unknown }).guestOutput,
+        );
+      } catch {
+        return;
+      }
+    });
   }
 
   taskFailureExecutionId(taskId: string): string | undefined {

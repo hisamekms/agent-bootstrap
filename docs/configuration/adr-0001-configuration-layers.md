@@ -174,6 +174,11 @@ private `local.json`. The user layer applies to every project and the project
 declaration comes from the repository, so both reject it.
 [ADR 0004](../local-orchestrator/adr-0004-concierge-actions.md)
 
+`diagnostics.guestOutput` chooses how much Provisioner guest command
+output the host keeps for debugging: `full` (default), `tail` or `off`.
+It is allowed only in the target's private `local.json`.
+[Guest command output](../trust-model.md#guest-command-output)
+
 The user config and private `local.json` can set `actors.Executor` to
 `codex` or `claude`. It defaults to `claude`. The other local actors use
 Claude. The same two files accept `codex` with a `model` ID that passes

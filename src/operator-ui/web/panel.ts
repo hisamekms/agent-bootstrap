@@ -4685,6 +4685,55 @@ function actorFailureOutput(failure: { tail?: string; redacted?: true }) {
     : [];
 }
 
+type GuestOutputView = NonNullable<
+  NonNullable<TaskDetail["failure"]>["guestOutput"]
+>;
+
+function guestOutputSection(output: GuestOutputView) {
+  const path = commandControls(
+    output.path,
+    "ログのパスをコピー",
+    "copy-guest-output-path",
+    false,
+  );
+  const notes = [
+    ...("redactions" in output && output.redactions
+      ? [`認証情報らしい ${output.redactions} か所を［伏せ字］にしています。`]
+      : []),
+    ...("withheldStreams" in output && output.withheldStreams
+      ? [
+          `検査を終えられなかった ${output.withheldStreams} 個の出力は保存していません。`,
+        ]
+      : []),
+    ...("truncated" in output && output.truncated
+      ? ["全体はログのファイルにあります。"]
+      : []),
+  ];
+  return [
+    group(
+      "details",
+      "",
+      textElement("summary", "VM のコマンドの出力（最後の 60 行まで）", "meta"),
+      "tail" in output && output.tail !== undefined
+        ? textElement("pre", output.tail, "model-content")
+        : textElement(
+            "p",
+            "出力は認証情報の検査を通らなかったため表示しません。",
+            "meta",
+          ),
+      ...notes.map((note) => textElement("p", note, "meta")),
+      group(
+        "div",
+        "actions",
+        textElement("code", output.path),
+        path.copy,
+        path.status,
+      ),
+      path.text,
+    ),
+  ];
+}
+
 function failureCard(
   task: TaskDetail,
   command: string | undefined,
@@ -4723,6 +4772,9 @@ function failureCard(
           ]
         : []),
       ...(actorFailure ? actorFailureOutput(actorFailure) : []),
+      ...(task.failure.guestOutput
+        ? guestOutputSection(task.failure.guestOutput)
+        : []),
       ...(next ? [textElement("p", next, "meta")] : []),
       ...(scopeRequest
         ? [

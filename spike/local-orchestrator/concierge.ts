@@ -1,3 +1,4 @@
+import { DEFAULT_GUEST_OUTPUT_MODE } from "../../src/guest-output.ts";
 import { projectEnvironmentProfile } from "../../src/onboarding/environment.ts";
 import { goalHumanReviewReader } from "../../src/local-orchestrator/human-review-paths.ts";
 import {
@@ -813,6 +814,13 @@ async function launchConcierge(
                     profileResources: effective.config.profileResources,
                     bootstrapRoot,
                     store: environmentStore,
+                    guestOutput: {
+                      stateDirectory: directory,
+                      mode:
+                        effective.config.diagnostics?.guestOutput ??
+                        DEFAULT_GUEST_OUTPUT_MODE,
+                      ...(scan && { scan }),
+                    },
                     run(args, timeout, extra, signal) {
                       return systemHost.command(
                         "mise",

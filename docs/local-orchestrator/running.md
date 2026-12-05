@@ -888,6 +888,13 @@ Reviewer or Verification execution failure has its own label. Expand
 credential screening. Concierge receives the diagnostic class and any
 screened CLI subtype through `get_task_failure`.
 
+When the Provisioner fails while preparing a Task's environment, expand
+**VM のコマンドの出力** in the failure card. It shows the last 60 lines of
+the guest command output after credential screening, and the path of the
+full log on the host with a copy button. Concierge gets the last 8 KiB
+through `get_task_failure`, marked as untrusted data. See
+[Guest command output](../trust-model.md#guest-command-output).
+
 Use **次の試行への指示（任意）** to attach an instruction to the retry. The
 instruction can contain up to 2,000 Unicode characters, including tab and
 newline. The host rejects blank instructions, other control characters

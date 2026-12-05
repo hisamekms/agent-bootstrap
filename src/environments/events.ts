@@ -8,6 +8,10 @@ import {
   type EnvironmentOperation,
 } from "./adapter.ts";
 import {
+  parseGuestOutputRecord,
+  type GuestOutputRecord,
+} from "../guest-output-record.ts";
+import {
   validPackage,
   validPackageName,
   validPackageVersion,
@@ -27,6 +31,7 @@ export interface EnvironmentEvidence {
   readonly warning?: typeof lockMissing;
   readonly failure?: EnvironmentFailure;
   readonly gatewayStopped?: GatewayStop;
+  readonly guestOutput?: GuestOutputRecord;
 }
 
 export type EnvironmentEvent = EnvironmentEvidence & {
@@ -78,6 +83,7 @@ export function parseEnvironmentEvidence(value: unknown): EnvironmentEvidence {
     warning,
     failure,
     gatewayStopped,
+    guestOutput,
   } = object(value);
   const { added, removed, changed, totals } = object(packageDiff);
   const counts = totals === undefined ? undefined : object(totals);
@@ -126,6 +132,8 @@ export function parseEnvironmentEvidence(value: unknown): EnvironmentEvidence {
         !GATEWAY_STOPS.includes(gatewayStopped as GatewayStop)))
   )
     throw new TypeError("Invalid environment evidence");
+  const storedOutput =
+    guestOutput === undefined ? undefined : parseGuestOutputRecord(guestOutput);
   return {
     key,
     operation,
@@ -160,5 +168,6 @@ export function parseEnvironmentEvidence(value: unknown): EnvironmentEvidence {
     ...(gatewayStopped !== undefined && {
       gatewayStopped: gatewayStopped as GatewayStop,
     }),
+    ...(storedOutput && { guestOutput: storedOutput }),
   };
 }
