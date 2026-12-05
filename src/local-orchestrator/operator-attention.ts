@@ -622,18 +622,6 @@ export const failureGuides: ReadonlyMap<string, FailureGuide> = new Map([
     }),
   ],
   [
-    "env-lock-mismatch",
-    guide({
-      label: "依存のロックの不一致",
-      fix: "host-setup",
-      summary: "依存のロックが合わない",
-      why: "依存のロックファイルと環境が合いません。やり直す前に環境を作り直す必要があります。",
-      steps:
-        "ロックファイルをコミットしてから、agent-bootstrap environment build --target <dir> --allow-network を実行してください。",
-      command: environmentBuild,
-    }),
-  ],
-  [
     "env-output-collision",
     guide({
       label: "環境の出力の衝突",
@@ -767,6 +755,17 @@ export const failureGuides: ReadonlyMap<string, FailureGuide> = new Map([
     }),
   ],
   // Investigate first: a safety stop or an unclear cause.
+  [
+    "env-lock-mismatch",
+    guide({
+      label: "依存のロックを確かめられない",
+      fix: "investigate",
+      summary: "依存のロックを確かめられない",
+      why: "依存のロックファイルを確かめられませんでした。原因はいくつかあります。ロックファイルが壊れている、package.json とロックファイルが食い違っている、ロックファイルが Task の範囲の外にある、などです。環境を作り直す前に、Task の詳細とベースのファイルで原因を確かめてください。",
+      outcome:
+        "原因がロックファイルの古さなら、ロックファイルをコミットしてから agent-bootstrap environment build --target <dir> --allow-network を実行します。範囲の問題なら、範囲を直した置き換えを頼みます。",
+    }),
+  ],
   [
     "integration-uncertain",
     guide({
