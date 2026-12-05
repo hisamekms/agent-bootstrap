@@ -9,6 +9,9 @@
   --type-meta: 400 12px/1.5 var(--font);
   --type-label: 600 12px/1.5 var(--font);
   --type-ref: 400 12px/1.5 var(--mono);
+  /* Root copies of the attention colors: Goal views reset --attention locally. */
+  --human: var(--attention);
+  --human-soft: var(--attention-soft);
   font: var(--type-body);
   color: var(--text);
   background: var(--bg);
@@ -283,6 +286,11 @@
 }
 .meta.status-text {
   color: var(--status-color, var(--neutral));
+}
+/* A caution mark asks the human to look, so it takes the attention color. */
+.meta.caution,
+.goal-detail .meta.caution {
+  color: var(--caution);
 }
 .facts:empty {
   display: none;
@@ -927,11 +935,19 @@ pre,
 }
 .status-error,
 .danger-text,
-.status-text.danger,
 .work-note.danger,
 .work-stage.danger {
   color: var(--text);
   font-weight: 600;
+}
+/* .danger already sets the normal text color through --status-color. */
+.status-text.danger {
+  font-weight: 600;
+}
+/* A slow run is not a failure: it reads as neutral grey. */
+.work-note.slow {
+  color: var(--text-2);
+  font-weight: 400;
 }
 .progress::-webkit-progress-bar {
   background: transparent;
@@ -1575,6 +1591,7 @@ pre,
   --ai-soft: var(--raised);
   --attention: var(--text);
   --attention-soft: var(--raised);
+  --caution: var(--human);
   --caution-soft: var(--raised);
   --done: var(--text-2);
   --done-soft: var(--raised);
@@ -2408,6 +2425,8 @@ code.diff-viewer-path,
   --done-soft: var(--surface);
   --neutral: var(--text-2);
   --neutral-soft: var(--surface);
+  --caution: var(--human);
+  --caution-soft: var(--human-soft);
   display: grid;
   gap: var(--work-space-32);
   font: var(--type-body);
@@ -2435,7 +2454,7 @@ code.diff-viewer-path,
 .work-header-progress {
   gap: var(--work-space-4) var(--work-space-12);
 }
-.work-header-progress strong:not(.danger, .muted) {
+.work-header-progress strong:not(.danger, .slow) {
   font-weight: 700;
   color: var(--text);
 }
@@ -2591,6 +2610,14 @@ code.diff-viewer-path,
   .goal-decision:has(.decision-actions[hidden])
   .work-decision-choice {
   visibility: hidden;
+}
+@media (max-width: 520px) {
+  /* On phones the hidden choices would still hold a row of their own. */
+  .work-decisions
+    .goal-decision:has(.decision-actions[hidden])
+    .work-decision-choice {
+    display: none;
+  }
 }
 .work-decisions .goal-pr-decision,
 .work-decisions .goal-decision > .stack:not(:empty) {

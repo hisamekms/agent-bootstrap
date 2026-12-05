@@ -225,13 +225,16 @@ export function remainingWording({
   externalWait,
   dependencyRef,
   slow,
-}: RemainingFacts): { text: string; tone: "danger" | "text" | "muted" } {
+}: RemainingFacts): {
+  text: string;
+  tone: "danger" | "text" | "muted" | "slow";
+} {
   // Completion and actions the operator can take outrank timing. Overruns
   // outrank wait details, which are more informative than a time estimate.
   if (state === "done") return { text: "済み", tone: "muted" };
   if (state === "failed") return { text: "止まっている", tone: "danger" };
   if (state === "yours") return { text: "あなた待ち", tone: "text" };
-  if (slow) return { text: "長引いている", tone: "muted" };
+  if (slow) return { text: "長引いている", tone: "slow" };
   if (dependencyRef) return { text: `${dependencyRef} のあと`, tone: "muted" };
   if (externalWait) return { text: "あと少し", tone: "muted" };
   if (remainingMs == null || !Number.isFinite(remainingMs) || remainingMs < 0)

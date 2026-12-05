@@ -3118,7 +3118,7 @@ test("slow runs surface on the next poll across the Workplace and keep separate 
   assert.equal(groupHeading(), originalGroup);
   assert.equal(pill.getAttribute("aria-label"), originalCounts);
   assert.equal(
-    goalRow().querySelector(".goal-row-progress")?.querySelector(".muted")
+    goalRow().querySelector(".goal-row-progress")?.querySelector(".slow")
       ?.textContent,
     "長引いている",
   );
@@ -3137,7 +3137,7 @@ test("slow runs surface on the next poll across the Workplace and keep separate 
   );
   const task = findAction("task-G1-7", content)!;
   const progress = task.closest("li")!.querySelector(".work-row-progress")!;
-  assert.equal(progress.querySelector(".muted")?.textContent, "長引いている");
+  assert.equal(progress.querySelector(".slow")?.textContent, "長引いている");
   assert.equal(progress.title, "38 分（ふだん 10 分）");
   const switcher = content.querySelector("select")!;
   assert.match(
@@ -3181,7 +3181,7 @@ test("a near-timeout caution keeps a running Goal in the AI group", async (t) =>
     row.closest("details")?.querySelector("summary")?.textContent,
     "待つだけ · 1",
   );
-  const time = row.querySelector(".goal-row-progress")?.querySelector(".muted");
+  const time = row.querySelector(".goal-row-progress")?.querySelector(".slow");
   assert.equal(time?.textContent, "長引いている");
   assert.equal(time?.title, "時間切れが近い");
   click(goal.id, content);
@@ -3190,7 +3190,7 @@ test("a near-timeout caution keeps a running Goal in the AI group", async (t) =>
     findAction(task.id, content)
       ?.closest("li")
       ?.querySelector(".work-row-progress")
-      ?.querySelector(".muted")?.textContent,
+      ?.querySelector(".slow")?.textContent,
     "長引いている",
   );
   assert.ok(

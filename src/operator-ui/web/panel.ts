@@ -2824,7 +2824,7 @@ function goalRow(
   const remaining = hasDraft
     ? { text: "あなた待ち", tone: "text" }
     : state === "yours" && goal.slow
-      ? { text: "長引いている", tone: "muted" }
+      ? { text: "長引いている", tone: "slow" }
       : remainingWording({
           state,
           remainingMs: goal.estimate.remainingMs,
