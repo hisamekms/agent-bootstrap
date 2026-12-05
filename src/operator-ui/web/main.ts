@@ -20,14 +20,22 @@ import {
   type Methods,
 } from "./protocol.ts";
 import { installTerminalTouch } from "./terminal-touch.ts";
-import { browserViewHistory } from "./view-history.ts";
+import { clearSessionToken, readSessionToken } from "./session-token.ts";
+import { browserViewHistory, type View } from "./view-history.ts";
+import { viewFromPath, viewPath } from "./view-path.ts";
 
-const token = location.hash.slice(1);
+const token = readSessionToken(location.hash);
 const url = new URL(location.href);
-let pendingView = notificationView(url.searchParams.get("view"));
-url.searchParams.delete("view");
-url.hash = "";
-history.replaceState(history.state, "", url);
+const notified = notificationView(url.searchParams.get("view"));
+const initialView = notified ? { tab: notified } : viewFromPath(url.pathname);
+let pendingView: View | undefined = initialView?.hostCheck
+  ? initialView
+  : undefined;
+if (url.hash || url.search) {
+  url.hash = "";
+  url.search = "";
+  history.replaceState(null, "", url);
+}
 
 const remote =
   location.protocol === "https:" && location.hostname !== "127.0.0.1";
@@ -48,7 +56,7 @@ if ("serviceWorker" in navigator) {
     if (!view) return;
     if (connected) panel.show(view);
     else {
-      pendingView = view;
+      pendingView = { tab: view };
       checkConnection?.();
     }
   });
@@ -305,10 +313,12 @@ term.onBinary((bytes) =>
   sendInput(Uint8Array.from(bytes, (byte) => byte.charCodeAt(0))),
 );
 
+const bridgeReadySockets = new WeakSet<WebSocket>();
 function openChannel() {
   return new WorkplaceChannel(({ method, params }) => {
     switch (method) {
       case "bridge.ready":
+        if (channel) bridgeReadySockets.add(channel.socket);
         notifications.setAuth(
           params.auth === "token" || params.auth === "device"
             ? params.auth
@@ -381,11 +391,15 @@ const panel = createHostPanel(
   notifications.open,
   browserViewHistory(history),
   takeConciergeInput,
+  initialView,
 );
 // Entries hold only the screen; the token stays out of the URL and the state.
 // Each screen sets its own scroll position.
 history.scrollRestoration = "manual";
-window.addEventListener("popstate", ({ state }) => panel.restore(state));
+window.addEventListener("popstate", ({ state }) => {
+  pendingView = undefined;
+  panel.restore(state, location.pathname);
+});
 
 function connectionState(
   state: "connecting" | "connected" | "disconnected",
@@ -534,6 +548,8 @@ if (channel) {
     });
     socket.addEventListener("close", ({ code }) => {
       if (socket !== workplaceChannel.socket) return;
+      if (token && code === 1008 && !bridgeReadySockets.has(socket))
+        clearSessionToken();
       showDisconnected(code === workplaceEndedCode);
       if (isDevice) retry.schedule();
       if (isDevice && code === 1008)
@@ -572,10 +588,9 @@ if (channel) {
       button.disabled = true;
       const status = await readDeviceStatus();
       if (status === "paired") {
-        if (pendingView) {
-          url.searchParams.set("view", pendingView);
-          location.replace(url);
-        } else location.reload();
+        const path = pendingView && viewPath(pendingView);
+        if (path && path !== location.pathname) location.replace(path);
+        else location.reload();
         return;
       }
       button.disabled = false;

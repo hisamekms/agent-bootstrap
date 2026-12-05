@@ -9,6 +9,10 @@ import {
   type BridgeDevices,
 } from "../operator-ui/push/bridge.ts";
 import { workplaceEndedCode } from "../operator-ui/session-end.ts";
+import {
+  isWorkplaceAppPath,
+  workplaceRequestPath,
+} from "../operator-ui/web/view-path.ts";
 import { OrchestratorStoreError, validateRetryNote } from "./store.ts";
 
 const csp =
@@ -336,9 +340,12 @@ export function startDevBridge(options: {
           return;
         return new Response(null, { status: 400, headers: responseHeaders });
       }
-      const asset = options.assets.get(
-        pathname === "/" ? "/index.html" : pathname,
-      );
+      const assetPath = workplaceRequestPath(request.url);
+      const asset =
+        options.assets.get(assetPath) ??
+        (isWorkplaceAppPath(assetPath)
+          ? options.assets.get("/index.html")
+          : undefined);
       if (!asset)
         return new Response(null, { status: 404, headers: responseHeaders });
       return new Response(Buffer.from(asset.body), {
@@ -368,8 +375,12 @@ export function startDevBridge(options: {
           return;
         }
         if (!ws.data.socket) {
-          const auth =
-            connections.size < 4 ? authenticate(ws, message) : undefined;
+          // A full bridge is not a rejected credential: the tab keeps its token.
+          if (connections.size >= 4) {
+            reject(ws, 1013);
+            return;
+          }
+          const auth = authenticate(ws, message);
           if (!auth) {
             reject(ws, 1008);
             return;

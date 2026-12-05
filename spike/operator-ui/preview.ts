@@ -6,6 +6,10 @@ import {
   identifier,
 } from "../../src/local-orchestrator/model.ts";
 import { loadWorkplaceAssets } from "../../src/operator-ui/assets.ts";
+import {
+  isWorkplaceAppPath,
+  workplaceRequestPath,
+} from "../../src/operator-ui/web/view-path.ts";
 import { workplaceEndedCode } from "../../src/operator-ui/session-end.ts";
 import type { Methods, Push } from "../../src/operator-ui/web/protocol.ts";
 import { createPreviewMethods, PreviewError } from "./preview-fixtures.ts";
@@ -134,7 +138,10 @@ export async function startWorkplacePreview(port = 0) {
         if (server.upgrade(request, { data: {}, headers })) return;
         return new Response(null, { status: 400, headers });
       }
-      const asset = assets.get(pathname === "/" ? "/index.html" : pathname);
+      const assetPath = workplaceRequestPath(request.url);
+      const asset =
+        assets.get(assetPath) ??
+        (isWorkplaceAppPath(assetPath) ? assets.get("/index.html") : undefined);
       return asset
         ? new Response(Buffer.from(asset.body), {
             headers: { ...headers, "Content-Type": asset.contentType },

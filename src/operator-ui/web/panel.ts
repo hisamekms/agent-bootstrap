@@ -90,10 +90,12 @@ import {
   viewState,
   type BaseView,
   type HostCheckView,
+  type SettingsSection,
   type Tab,
   type View,
   type ViewHistory,
 } from "./view-history.ts";
+import { viewPath } from "./view-path.ts";
 import {
   compareWorkStates,
   goalProgressFraction,
@@ -9675,8 +9677,7 @@ const settingsSections = {
   connection: "connection-settings",
   notifications: "notification-settings",
   workplace: "workplace-settings",
-} as const;
-type SettingsSection = keyof typeof settingsSections;
+} satisfies Record<SettingsSection, string>;
 
 const handoffFailureReasons: Readonly<Record<string, string>> = {
   "operator-input": "入力中だったため",
@@ -9720,6 +9721,7 @@ export function createHostPanel(
   openNotifications = () => {},
   viewHistory?: ViewHistory,
   takeConciergeInput = async () => false,
+  initialView?: View,
 ) {
   if (channel) conciergeTakeovers.set(channel, takeConciergeInput);
   const notice = element("inbox-notice");
@@ -9880,6 +9882,7 @@ export function createHostPanel(
   // The screen of the current history entry, so an unchanged screen is not
   // pushed twice, and the screen restored from history until it has loaded.
   let historyKey = viewKey(view);
+  let historyPath: string = viewPath(view);
   let restoredView: View | undefined;
   let settings: SettingsSection | undefined;
   let settingsTrigger: HTMLElement | undefined;
@@ -9943,6 +9946,7 @@ export function createHostPanel(
   let goals: GoalSummary[] = [];
   let problems: Problem[][] = [];
   let lastGoal: GoalDetail | undefined;
+  let lastTask: Methods["task.get"]["result"] | undefined;
   const exportMessages = new Map<string, string>();
   const publishMessages = new Map<string, string>();
   let prMessage = "";
@@ -11104,6 +11108,7 @@ export function createHostPanel(
   function openSettings(
     section: SettingsSection,
     trigger = document.activeElement,
+    record: "push" | "none" = "push",
   ) {
     now.close(false);
     if (!settings && trigger instanceof HTMLElement) settingsTrigger = trigger;
@@ -11112,6 +11117,8 @@ export function createHostPanel(
       if (section === "workplace") notice.textContent = "";
     }
     settings = section;
+    view.settings = section;
+    recordView(view, record);
     updateVisibility();
     element(`settings-${section}`).focus();
     if (section === "notifications") openNotifications();
@@ -11141,6 +11148,8 @@ export function createHostPanel(
     if (!settings) return false;
     leaveWorkplaceSettings();
     settings = undefined;
+    delete view.settings;
+    recordView(view, "push");
     updateVisibility();
     const target =
       settingsTrigger?.isConnected && !settingsTrigger.closest("[hidden]")
@@ -11288,17 +11297,41 @@ export function createHostPanel(
     return [nav];
   }
 
+  function pathFor(next: View) {
+    return viewPath(next, {
+      goalRef:
+        next.goalId === lastGoal?.id
+          ? lastGoal?.ref
+          : (goals.find(({ id }) => id === next.goalId)?.ref ??
+            (next.goalId === lastTask?.goalId ? lastTask?.goalRef : undefined)),
+      taskRef:
+        next.taskId === lastTask?.id
+          ? lastTask?.ref
+          : lastGoal?.tasks.find(({ id }) => id === next.taskId)?.ref,
+    });
+  }
+
+  function recordView(next: View, record: "push" | "replace" | "none") {
+    const key = viewKey(next);
+    if (record === "replace" || (record === "push" && key !== historyKey)) {
+      const path = pathFor(next);
+      viewHistory?.[record](viewState(next), path);
+      historyPath = path;
+    }
+    historyKey = key;
+  }
+
   function navigate(
     next: View,
     decisionId?: string,
     fromGoalSwitcher = false,
     record: "push" | "replace" | "none" = "push",
   ) {
-    const key = viewKey(next);
-    if (record === "replace") viewHistory?.replace(viewState(next));
-    else if (record === "push" && key !== historyKey)
-      viewHistory?.push(viewState(next));
-    historyKey = key;
+    if (next.settings) {
+      const { settings: _settings, ...base } = next;
+      next = base;
+    }
+    recordView(next, record);
     restoredView = undefined;
     now.close(false);
     leaveWorkplaceSettings();
@@ -11400,21 +11433,22 @@ export function createHostPanel(
       !settings &&
       !disconnected &&
       channel.socket === socket &&
-      (source.goalId
-        ? goals.some(
-            ({ id, nextAction }) =>
-              id === source.goalId &&
-              nextAction?.kind === "host-check" &&
-              nextAction.proposal.id === expected.id &&
-              nextAction.proposal.digest === expected.digest,
-          )
-        : pendingDecisions(items).some(
+      ((source.itemId === undefined &&
+        goals.some(
+          ({ id, nextAction }) =>
+            (source.goalId === undefined || id === source.goalId) &&
+            nextAction?.kind === "host-check" &&
+            nextAction.proposal.id === expected.id &&
+            nextAction.proposal.digest === expected.digest,
+        )) ||
+        (!source.goalId &&
+          pendingDecisions(items).some(
             (row) =>
               "answer" in row &&
               row.answer.kind === "host-check" &&
               row.answer.id === expected.id &&
               row.answer.digest === expected.digest,
-          ));
+          )));
     try {
       const proposal = await channel.request("proposal.get", {
         id: expected.id,
@@ -11761,6 +11795,23 @@ export function createHostPanel(
             (task.status === "fulfilled" && task.value))
         )
           restoredView = undefined;
+        const loadedGoal = goal.status === "fulfilled" ? goal.value : undefined;
+        const loadedTask = task.status === "fulfilled" ? task.value : undefined;
+        if (loadedGoal || loadedTask) {
+          if (loadedGoal) lastGoal = loadedGoal;
+          if (loadedTask) lastTask = loadedTask;
+          const resolved: View = {
+            ...current,
+            ...(loadedGoal && { goalId: loadedGoal.id }),
+            ...(loadedTask && {
+              taskId: loadedTask.id,
+              ...(current.goalId && { goalId: loadedTask.goalId }),
+            }),
+          };
+          if (viewKey(resolved) !== historyKey) view = resolved;
+          if (view !== current || pathFor(view) !== historyPath)
+            recordView(view, "replace");
+        }
         updateHostCheck?.();
         if (reads.some(({ status }) => status === "rejected"))
           notice.textContent = "作業の状況を一部更新できませんでした。";
@@ -11848,7 +11899,7 @@ export function createHostPanel(
             );
           }
         } else if (goal.status === "fulfilled" && goal.value) {
-          const detail = (lastGoal = goal.value);
+          const detail = goal.value;
           const exportMessage = exportMessages.get(detail.id) ?? "";
           const publishMessage = publishMessages.get(detail.id) ?? "";
           const tasks = new Set(detail.tasks.map(({ id }) => id));
@@ -12261,7 +12312,7 @@ export function createHostPanel(
     document.addEventListener("visibilitychange", () => void refresh());
   }
   // Shows the screen of a history entry that the browser moved to.
-  function restore(state: unknown) {
+  function restore(state: unknown, path?: string) {
     // Leaving a screen through history never answers what it was confirming.
     inbox?.cancelConfirmation(element("decisions"));
     const restored = viewFromState(state);
@@ -12269,40 +12320,46 @@ export function createHostPanel(
       navigate({ tab: "goals" }, undefined, false, "replace");
       return;
     }
-    if (restored.hostCheck) {
-      const { back, itemId, goalId } = restored.hostCheck;
-      if (!channel) navigate(back, undefined, false, "replace");
-      else
-        void showHostCheck(
-          restored.hostCheck,
-          back,
-          {
-            ...(itemId !== undefined && { itemId }),
-            ...(goalId !== undefined && { goalId }),
-          },
-          "none",
-        );
-      return;
-    }
-    navigate(restored, undefined, false, "none");
+    historyPath = path ?? pathFor(restored);
+    showView(restored, "none");
     if (restored.goalId || restored.taskId) restoredView = view;
   }
 
+  function showView(next: View, record: "push" | "none") {
+    if (next.settings) recordView(next, record);
+    const navigation = next.settings ? "none" : record;
+    if (next.hostCheck && channel && !disconnected) {
+      const { back, itemId, goalId } = next.hostCheck;
+      void showHostCheck(
+        next.hostCheck,
+        back,
+        {
+          ...(itemId !== undefined && { itemId }),
+          ...(goalId !== undefined && { goalId }),
+        },
+        navigation,
+      );
+    } else navigate(normalize(next), undefined, false, navigation);
+    if (next.settings) openSettings(next.settings, undefined, "none");
+  }
+
+  if (initialView) showView(initialView.hostCheck?.back ?? initialView, "none");
   updateVisibility();
-  viewHistory?.replace(viewState(view));
+  recordView(initialView ?? view, "replace");
   return {
     refresh,
     closeSettings,
     closeNow: now.close,
     restore,
-    show(tab: "goals" | "decisions" | "problems") {
-      navigate({ tab });
+    show(screen: Tab | View) {
+      showView(typeof screen === "string" ? { tab: screen } : screen, "push");
     },
     connect() {
       disconnected = false;
       if (settings === "memory") void memory?.search();
       inbox?.invalidate();
-      void refresh();
+      if (view.hostCheck) showView(view, "none");
+      else void refresh();
     },
     disconnect() {
       if (failureWake !== undefined) previousView = "";
