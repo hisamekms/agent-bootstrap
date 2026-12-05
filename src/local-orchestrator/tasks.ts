@@ -745,6 +745,7 @@ export function createTaskExecutor(options: {
       store,
       verificationProfile: verification?.profile,
       scan,
+      ...(options.protectedPaths && { protectedPaths: options.protectedPaths }),
     });
     // Read once so the prompts and the audit record use the same language.
     const languageChoice = store.outputLanguageChoice();

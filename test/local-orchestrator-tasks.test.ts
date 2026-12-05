@@ -9510,7 +9510,10 @@ for (const scenario of [
   "update",
   "update disabled",
   "update workspace implicit",
-  "update out of scope",
+  "update out of scope scope-growth-off",
+  "update out of scope human-review",
+  "update out of scope human-rule",
+  "update out of scope protected",
   "update audit unavailable",
   "invalid manifest",
   "candidate invalid manifest",
@@ -9540,7 +9543,10 @@ for (const scenario of [
         scenario === "resolve" || scenario === "resolve without suite";
       const workspaceUpdate =
         scenario === "update workspace implicit" ||
-        scenario === "update out of scope";
+        scenario.startsWith("update out of scope");
+      const deniedReason = scenario.startsWith("update out of scope ")
+        ? scenario.slice("update out of scope ".length)
+        : undefined;
       const updating = scenario.startsWith("update");
       const successful = scenario === "build" || workspace || resolves;
       const update = {
@@ -9606,10 +9612,20 @@ for (const scenario of [
         noSuite ? { integration: "agent" } : undefined,
         "bun",
       );
-      if (scenario === "update out of scope")
+      if (deniedReason === "scope-growth-off")
         store.setScopeGrowth("off", "cli", goalId);
+      if (deniedReason === "human-review")
+        store.configureHumanReview(
+          Object.assign(() => [], {
+            matchPaths: (paths: readonly string[]) =>
+              paths.filter((path) => path === "packages/a/package.json"),
+          }),
+        );
       const taskId = task(store, goalId, {
         profile: "bun",
+        ...(deniedReason === "human-rule" && {
+          policies: { "task-registration": "human" },
+        }),
         ...(updating && { environment: { update } }),
         paths:
           updating || noSuite || resolves || scenario === "mismatch"
@@ -9716,6 +9732,9 @@ for (const scenario of [
         store,
         worker: () => harness,
         reviewer: harness,
+        ...(deniedReason === "protected" && {
+          protectedPaths: () => ["packages/a/package.json"],
+        }),
         ...(!noSuite && {
           verification: configuredVerification({
             profile: "bun",
@@ -10053,14 +10072,14 @@ for (const scenario of [
       const detail = operatorTask(store, taskId)!;
       if (updating) {
         assert.deepEqual(detail.environment, { update });
-        if (scenario === "update out of scope") {
-          assert.equal(detail.status, "failed");
+        if (deniedReason) {
+          assert.equal(detail.status, "failed", detail.failure?.code);
           assert.equal(detail.failure?.code, "env-update-out-of-scope");
           assert.deepEqual(detail.failure?.rejectedPaths, [
             {
               path: "packages/a/package.json",
               symlink: false,
-              reason: "scope-growth-off",
+              reason: deniedReason,
             },
           ]);
           assert.match(

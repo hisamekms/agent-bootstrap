@@ -2,6 +2,7 @@ import { diffPackages, parseBunLock } from "../environments/lock.ts";
 import { emptyPackageDiff } from "../environments/events.ts";
 import {
   foldTreePath,
+  matchesTreePaths,
   parseLsTree,
   type TreeEntry,
 } from "../workspace-tree.ts";
@@ -596,6 +597,7 @@ export function taskEnvironmentPlan({
   store,
   verificationProfile,
   scan,
+  protectedPaths = () => [],
 }: {
   options: TaskEnvironmentOptions | undefined;
   repository: string;
@@ -604,6 +606,8 @@ export function taskEnvironmentPlan({
   store: OrchestratorStore;
   verificationProfile: ProfileName | undefined;
   scan: CredentialScanner | undefined;
+  /** Live host-protected paths, read when an update changes key files. */
+  protectedPaths?: () => readonly string[];
 }) {
   const {
     paths,
@@ -711,21 +715,25 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
     const review = new Set(
       implicitPaths.length ? store.matchHumanReviewPaths(implicitPaths) : [],
     );
+    const protectedList = implicitPaths.length ? protectedPaths() : [];
     const denied: (readonly [string, PathViolationReason | undefined])[] = [];
     for (const path of implicitPaths) {
       if (!keyFiles.has(path)) {
         denied.push([path, undefined]);
         continue;
       }
-      // Fail before the Executor when the scope-growth check would deny it.
+      // Fail before the Executor when the scope-growth check would deny it,
+      // in the same order as classifyScopeGrowth.
       const policy = store.scopeGrowthPolicy(task, path);
       const reason: PathViolationReason | undefined = policy.disabled
         ? "scope-growth-off"
         : review.has(path)
           ? "human-review"
-          : policy.humanRule
-            ? "human-rule"
-            : undefined;
+          : matchesTreePaths(path, protectedList)
+            ? "protected"
+            : policy.humanRule
+              ? "human-rule"
+              : undefined;
       if (reason) denied.push([path, reason]);
     }
     if (denied.length)

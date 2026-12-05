@@ -118,7 +118,10 @@ type Base = {
 }[Kind];
 type EnvironmentPaths = {
   readonly changedPaths?: readonly string[];
-  /** Changed key files outside the Task paths that an update covered. */
+  /**
+   * Changed key files outside the Task paths, covered for the Provisioner's
+   * update only. Executor edits to them still need ordinary scope growth.
+   */
   readonly implicitPaths?: readonly string[];
 };
 type EventDetails = {
