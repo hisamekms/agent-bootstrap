@@ -1,4 +1,7 @@
-import { DEFAULT_GUEST_OUTPUT_MODE } from "../../src/guest-output.ts";
+import {
+  DEFAULT_GUEST_OUTPUT_MODE,
+  pruneGuestOutput,
+} from "../../src/guest-output.ts";
 import { projectEnvironmentProfile } from "../../src/onboarding/environment.ts";
 import { goalHumanReviewReader } from "../../src/local-orchestrator/human-review-paths.ts";
 import {
@@ -727,6 +730,8 @@ async function launchConcierge(
       target.project.id,
       target.env,
     );
+    // Retention: remove guest output logs older than 30 days at startup.
+    await pruneGuestOutput(directory).catch(() => 0);
     const launchSession = (
       sessionOptions: Pick<
         ConciergeOptions,
@@ -819,7 +824,9 @@ async function launchConcierge(
                       mode:
                         effective.config.diagnostics?.guestOutput ??
                         DEFAULT_GUEST_OUTPUT_MODE,
-                      ...(scan && { scan }),
+                      // The configured scanner with private leak patterns,
+                      // also in volume-shell mode.
+                      scan: claude.scan,
                     },
                     run(args, timeout, extra, signal) {
                       return systemHost.command(

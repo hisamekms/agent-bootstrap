@@ -2068,6 +2068,13 @@ export class OrchestratorStore {
           code: string;
           durationMs: number;
           executionId?: string;
+          /** A guest output tail handed to Concierge: references only. */
+          guestOutput?: {
+            id: string;
+            logSha256: string;
+            tailSha256: string;
+            tailBytes: number;
+          };
         },
   ): void {
     const id = identifier(sessionId);

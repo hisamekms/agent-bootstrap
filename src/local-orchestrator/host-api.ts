@@ -1,5 +1,8 @@
 import { readActorFailure } from "../actor-failure.ts";
-import { guestOutputForConcierge } from "../guest-output.ts";
+import {
+  guestOutputDelivery,
+  guestOutputForConcierge,
+} from "../guest-output.ts";
 import { RESEARCH_QUESTION_MAX_BYTES } from "../claude-code.ts";
 import type { ResearchResult, ResearchService } from "./research.ts";
 import {
@@ -595,6 +598,7 @@ export async function readTaskFailure(
       guestOutput = await guestOutputForConcierge(
         options.stateDirectory,
         store.taskGuestOutput(id),
+        options.scan,
       );
     } catch {
       // Failure detail stays available without the log.
@@ -1296,6 +1300,7 @@ async function callTool(
   let researchFailure:
     Extract<ResearchResult, { status: "refused" | "failed" }> | undefined;
   let taskRegistered = false;
+  let guestOutputDelivered: ReturnType<typeof guestOutputDelivery>;
   let executionId: string | undefined;
   if (run) {
     try {
@@ -1459,6 +1464,13 @@ async function callTool(
             });
           }
         }
+        if (
+          tool === "get_task_failure" &&
+          isObject(value) &&
+          isObject(value.failure)
+        )
+          // Audit the log handed over, not its text.
+          guestOutputDelivered = guestOutputDelivery(value.failure.guestOutput);
         result = serialized;
         outcome = "ok";
       }
@@ -1541,6 +1553,7 @@ async function callTool(
       code: researchFailure?.code ?? code,
       durationMs: duration(start),
       ...(executionId === undefined ? {} : { executionId }),
+      ...(guestOutputDelivered && { guestOutput: guestOutputDelivered }),
     });
   } catch {
     return { result: toolError("audit-unavailable") };

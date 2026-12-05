@@ -1419,7 +1419,7 @@ test("Provisioner stores screened guest output and links it to the failure", asy
   assert.equal(createHash("sha256").update(bytes).digest("hex"), record.sha256);
   const text = bytes.toString("utf8");
   assert.ok(!text.includes(token));
-  assert.match(text, /== setup {2}exit 0 ==\n-- stderr --\nsetup note/);
+  assert.match(text, /== setup {2}exit 0 ==\n-- stderr --\n\| setup note/);
   assert.match(text, /== package-command {2}exit 1 ==/);
   assert.match(text, /resolving packages/);
   assert.match(text, /postinstall failed with ［伏せ字］/);

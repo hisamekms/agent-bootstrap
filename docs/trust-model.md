@@ -260,30 +260,44 @@ captures) so that a failed environment build can be debugged. The output
 comes from package managers and install scripts, so the host treats it as
 untrusted and possibly sensitive:
 
-- Before writing anything, the host screens each stream with the credential
-  scanner, including private leak patterns, and replaces each match with
-  ［伏せ字］. The host checks the masked text again. If screening fails or a
-  stream takes longer than 30 seconds (two minutes for the whole log), the
-  host keeps nothing from that stream and notes that it withheld it.
-- The host also escapes terminal control characters, so viewing the file
-  cannot drive a terminal. Binary captures go to their files as before; the
-  log keeps only their stderr, step name and exit code.
+- Before writing anything, the host screens each whole stream, then cuts
+  it to size, so a credential whose context spans lines is seen whole. Only
+  a stream larger than 8 MiB is cut before screening. The host replaces each
+  match with ［伏せ字］ and checks the masked text again. If screening fails,
+  finds more than 32 matches, or takes longer than 30 seconds for a stream
+  (two minutes for the whole log), the host stops the scanner and keeps
+  nothing from that stream, and notes that it withheld it.
+- The host escapes terminal control characters, so viewing the file cannot
+  drive a terminal. A carriage return counts as a line break. Each line from
+  the VM starts with `| `, so guest text cannot pose as a host line such as a
+  step header. Binary captures go to their files as before; the log keeps
+  only their stderr, step name and exit code.
 - Logs live in the private project state directory
   (`…/agent-bootstrap/projects/<name>/guest-output/`, directory 0700, files
   0600). They never enter the repository or a VM. A log keeps about 4 MiB;
   longer output keeps its head and tail with a marker. The host removes logs
-  older than 30 days when it writes a new one.
+  older than 30 days at Workplace startup and whenever a build finishes,
+  including with the setting off. It prunes and reads only a real private
+  directory and a private, unlinked regular file.
 - The private setting `diagnostics.guestOutput` in `local.json` selects
   `full` (the default), `tail` (the last 64 KiB of each stream) or `off`.
 - The environment audit records only the log ID, size, SHA-256, the number
   of masked spans and the number of withheld streams. Workplace shows the
   last 60 lines of a failed Task's log, screened again, and the file path.
-  `get_task_failure` gives Concierge the last 8 KiB without the path,
-  marked as untrusted data.
+- `get_task_failure` gives Concierge at most the last 200 lines and 8 KiB,
+  screened again, without the path. The tail is fenced by two lines with a
+  random boundary that changes on every call, and marked as untrusted data.
+  The `host-api.call` audit event records the log ID, the log's SHA-256 and
+  the SHA-256 and size of the tail handed over.
 
-The scanner finds known credential shapes and configured patterns only.
-Other private data printed by an install script can stay in the log, so
-treat the log files like the audit database.
+What the scanner covers: the built-in check (Anthropic keys, bearer
+tokens and the Claude login-state fields), the private `leakPatterns`, and
+for this log also GitHub and npm tokens, `_auth` and `_authToken` settings,
+user and password in URLs, AWS access key IDs and Slack tokens. A PEM
+private key spans lines and cannot be masked, so a stream that contains one
+is withheld. Other private data printed by an install script, such as
+tokens of other services or personal data, can stay in the log, so treat
+the log files like the audit database.
 
 ## Baseline evidence
 
