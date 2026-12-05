@@ -331,6 +331,7 @@ function openChannel() {
         break;
       case "concierge.output":
         term.write(decodeBase64(params.data));
+        drawer.notice("output");
         break;
       case "concierge.exit":
         setTerminalState("ended");
@@ -340,6 +341,7 @@ function openChannel() {
             : `Concierge が終了しました（コード: ${params.exitCode}）。`;
         break;
       case "concierge.notice":
+        if (params.code !== "terminal-ready") drawer.notice("notice");
         switch (params.code) {
           case "input-transferred":
             transferInput();

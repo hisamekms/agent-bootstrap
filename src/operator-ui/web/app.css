@@ -638,7 +638,8 @@ ol {
   --conversation-rail: 48px;
   position: relative;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  /* The open drawer overlays the right column; the main column keeps its width. */
+  grid-template-columns: minmax(0, 1fr) var(--conversation-rail);
   grid-template-rows: minmax(0, 1fr);
   height: 100dvh;
   overflow: hidden;
@@ -652,8 +653,52 @@ ol {
   background: var(--surface);
   border-inline-start: 1px solid var(--line);
 }
+#conversation:not([data-collapsed="true"]) {
+  position: absolute;
+  z-index: 10;
+  inset-block: 0;
+  inset-inline-end: 0;
+  max-inline-size: calc(100% - var(--conversation-rail));
+  box-shadow: -8px 0 24px rgba(0, 0, 0, 0.18);
+}
 #conversation[data-collapsed="true"] {
   inline-size: var(--conversation-rail);
+  background: var(--raised);
+}
+#drawer-toggle {
+  position: relative;
+}
+#drawer-toggle .rail-icon,
+#conversation[data-collapsed="true"] #drawer-toggle .drawer-glyph {
+  display: none;
+}
+#conversation[data-collapsed="true"] #drawer-toggle {
+  width: 40px;
+  height: 40px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+}
+#conversation[data-collapsed="true"] #drawer-toggle .rail-icon {
+  display: block;
+}
+.rail-pip {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 3px;
+  box-sizing: border-box;
+  border-radius: 8px;
+  background: var(--action-bg);
+  color: var(--on-action);
+  font: 600 11px/16px var(--font);
+  text-align: center;
+}
+.rail-pip[hidden] {
+  display: none;
 }
 #conversation > header {
   display: flex;
@@ -664,15 +709,22 @@ ol {
   border-bottom: 1px solid var(--line);
 }
 #conversation[data-collapsed="true"] > header {
-  justify-content: center;
-  padding: 0;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 12px;
+  padding: 8px 0 0;
+  border-bottom: 0;
 }
 .drawer-title {
   flex: 1;
   font: var(--type-section);
 }
 #conversation[data-collapsed="true"] .drawer-title {
-  display: none;
+  flex: none;
+  writing-mode: vertical-rl;
+  letter-spacing: 2px;
+  color: var(--text-2);
+  font: var(--type-meta);
 }
 #drawer-toggle {
   flex: none;
@@ -2862,4 +2914,7 @@ code.diff-viewer-path,
 }
 .task-detail .work-stage .work-state.failed {
   color: var(--text);
+}
+#conversation[data-collapsed="true"] #drawer-toggle {
+  order: -1;
 }

@@ -657,3 +657,67 @@ test("Concierge drawer restores the saved choice only on desktop and persists us
   assert.equal(reloaded.escape(), false);
   reloaded.check(false, 1);
 });
+
+test("the closed Concierge rail counts new notices and output until opened", () => {
+  class Node extends EventTarget {
+    readonly dataset: Record<string, string> = {};
+    readonly attributes = new Map<string, string>();
+    title = "";
+    hidden = false;
+    inert = false;
+    textContent = "";
+    readonly ownerDocument = { activeElement: null };
+    readonly parts = new Map<string, Node>();
+    querySelector(selector: string) {
+      return this.parts.get(selector) ?? null;
+    }
+    contains() {
+      return false;
+    }
+    setAttribute(name: string, value: string) {
+      this.attributes.set(name, value);
+    }
+    focus() {}
+  }
+  const [drawer, content, toggle, host, backdrop] = Array.from(
+    { length: 5 },
+    () => new Node(),
+  ) as Node[];
+  const glyph = new Node();
+  const pip = new Node();
+  toggle!.parts.set(".drawer-glyph", glyph);
+  toggle!.parts.set(".rail-pip", pip);
+  const saved = new Map([["workplace-concierge-collapsed", "true"]]);
+  const controls = createConciergeDrawer(
+    drawer as unknown as HTMLElement,
+    content as unknown as HTMLElement,
+    toggle as unknown as HTMLElement,
+    host as unknown as HTMLElement,
+    backdrop as unknown as HTMLElement,
+    Object.assign(new EventTarget(), { matches: false }),
+    () => {},
+    () => ({
+      getItem: (key: string) => saved.get(key) ?? null,
+      setItem: (key: string, value: string) => saved.set(key, value),
+    }),
+  );
+  assert.equal(controls.collapsed, true);
+  assert.equal(pip.hidden, true);
+  controls.notice("output");
+  controls.notice("output");
+  controls.notice("notice");
+  assert.equal(pip.hidden, false);
+  assert.equal(pip.textContent, "2");
+  assert.equal(
+    toggle!.attributes.get("aria-label"),
+    "Concierge を開く（新しい知らせ 2 件）",
+  );
+  controls.open();
+  assert.equal(pip.hidden, true);
+  assert.equal(toggle!.attributes.get("aria-label"), "Concierge をたたむ");
+  controls.notice("notice");
+  assert.equal(pip.hidden, true);
+  controls.close();
+  assert.equal(pip.hidden, true);
+  assert.equal(toggle!.attributes.get("aria-label"), "Concierge を開く");
+});

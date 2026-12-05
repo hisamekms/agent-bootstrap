@@ -283,7 +283,27 @@
             aria-controls="conversation-content"
             title="Concierge をたたむ"
           >
-            <span aria-hidden="true">→</span>
+            <span class="drawer-glyph" aria-hidden="true">→</span>
+            <svg
+              class="rail-icon"
+              width="20"
+              height="20"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M4 5h16v11H9l-5 4z"></path>
+            </svg>
+            <span
+              id="concierge-pip"
+              class="rail-pip"
+              aria-hidden="true"
+              hidden
+            ></span>
           </button>
         </header>
         <div id="conversation-content">
