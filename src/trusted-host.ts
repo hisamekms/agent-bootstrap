@@ -44,7 +44,10 @@ import {
   type MountDeclaration,
 } from "./config/layers.ts";
 import { ConfigError } from "./config/messages.ts";
-import { isThrowawayConciergeLease } from "./volumes/concierge.ts";
+import {
+  isThrowawayConciergeLease,
+  isThrowawayConciergeMount,
+} from "./volumes/concierge.ts";
 import { VolumeError } from "./volumes/volume.ts";
 import { readFileSync } from "node:fs";
 import {
@@ -647,6 +650,8 @@ export class TrustedHost {
   readonly #sandbox: SandboxRuntime & Partial<ConciergeVolumeBackend>;
   readonly #profiles: ProfileCatalog;
   readonly #claude: ClaudeHostPolicy | undefined;
+  /** Whether the policy's Concierge mount is the self-test's throwaway one. */
+  readonly #throwawayConciergeMount: boolean;
 
   readonly #required:
     | {
@@ -737,6 +742,9 @@ export class TrustedHost {
       beginMount: claude.beginMount?.bind(claude),
       beginConciergeMount: claude.beginConciergeMount?.bind(claude),
     };
+    this.#throwawayConciergeMount = isThrowawayConciergeMount(
+      claude?.beginConciergeMount,
+    );
     this.#disabled = options?.config.audit.mode === "disabled";
     this.#observers = options?.config.telemetry.enabled
       ? [...(options.observers ?? [])]
@@ -2507,6 +2515,16 @@ export class TrustedHost {
               ...files.flatMap(({ path, bytes }) => [path, bytes]),
             );
           if (conciergeSecret && secretFile) {
+            // Refuse before touching any dedicated volume.
+            if (
+              options?.secretTest === "running" &&
+              !this.#throwawayConciergeMount
+            )
+              throw new ConfigError(
+                "secretEnv",
+                "A Concierge self-test runs only on its throwaway configuration directory.",
+                "Run agent-bootstrap secrets test for the granted variable with the same target.",
+              );
             conciergeLease = await claude!.beginConciergeMount!(
               mounted[0]!,
               secretFile.variable,

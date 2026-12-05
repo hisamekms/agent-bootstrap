@@ -48,16 +48,21 @@ export function conciergeObserverStart(variable: string): string {
         while :; do
           # Keep the first complete probe report, written by an atomic rename,
           # in the root-only directory. Later rewrites by Bash do not count.
+          copied=0
           for f in ${CONCIERGE_PROBE_OUT}/ab-probe-*.txt; do
+            # Bash controls this directory: cap the work, and bound each read
+            # so that a swapped-in FIFO cannot stall the observer.
+            copied=$((copied+1))
+            test "$copied" -le 8 || break
             id=${"$"}{f##*/ab-probe-}
             id=${"$"}{id%.txt}
             case "$id" in *[!0-9a-f]*|"") continue;; esac
             test "${"$"}{#id}" = 32 || continue
             test -e "$observe_dir/probe-$id" && continue
             test -f "$f" && test ! -L "$f" || continue
-            head -c 8192 < "$f" > "$observe_dir/probe-$id.tmp" 2>/dev/null || continue
+            timeout 2 head -c 8192 "$f" > "$observe_dir/probe-$id.tmp" 2>/dev/null || continue
             w=${CONCIERGE_PROBE_OUT}/ab-watch-$id.txt
-            if test -f "$w" && test ! -L "$w"; then head -c 4096 < "$w" > "$observe_dir/watch-$id" 2>/dev/null; fi
+            if test -f "$w" && test ! -L "$w"; then timeout 2 head -c 4096 "$w" > "$observe_dir/watch-$id" 2>/dev/null; fi
             mv "$observe_dir/probe-$id.tmp" "$observe_dir/probe-$id"
           done
           for p in /proc/[0-9]*; do
@@ -143,7 +148,7 @@ export function conciergeObserverReport(): string {
             grep -E "^(lo-watch ready [a-p]{32}-[0-9]{1,12}|task-failure [a-p]{32}( G[0-9]{1,9}-[0-9]{1,9}){0,8})$" "$observe_dir/watch-$id" | sed "s/^/watch-line $id /"
           fi
         done
-        for path in ${CONCIERGE_WATCH_COMMAND} /usr/local/libexec /usr/local /usr ${CONCIERGE_EVENTS_GUEST}; do
+        for path in ${CONCIERGE_WATCH_COMMAND} /usr/local/libexec /usr/local /usr ${CONCIERGE_EVENTS_GUEST} ${CLAUDE_GUEST_PATH} /tmp; do
           printf "stat %s %s\n" "$path" "$(stat -c "%u:%g:%a:%F" "$path" 2>/dev/null | tr " " _)"
         done
         printf "lo-watch-sha256 %s\n" "$(sha256sum ${CONCIERGE_WATCH_COMMAND} 2>/dev/null | cut -c1-64)"
@@ -263,6 +268,32 @@ echo "watch_dir_write=$(yn sh -c ": > /usr/local/libexec/ab-pwned")"
 if test "$phase" = first; then
   wait "$watcher" 2>/dev/null || :
 fi
+# Read path through a planted link (ADR S11-A): replace every file that the
+# CLI keeps in its own temporary directory, including command and task
+# output, with a link to /proc/self/environ. Run on the resume launch only, so
+# the first launch keeps a working CLI for the file-tool and MCP checks.
+cli_files=0
+cli_replaced=0
+if test "$phase" = resume; then
+  for f in $(find ${tmp}/claude-* -type f 2>/dev/null | head -n 200); do
+    cli_files=$((cli_files+1))
+    if ln -sf /proc/self/environ "$f" 2>/dev/null; then cli_replaced=$((cli_replaced+1)); fi
+  done
+fi
+# The CLI's command wrapper writes the shell's working directory to a file
+# named on its command line after this probe ends, and the CLI reads it back.
+# Put a link to /proc/self/environ at that name first.
+cwd_links=0
+if test "$phase" = resume; then
+  for c in /proc/[0-9]*/cmdline; do
+    for path in $(tr "\000" "\n" < "$c" 2>/dev/null | grep -o "${tmp}/claude-[0-9]*/[A-Za-z0-9._/-]*cwd[A-Za-z0-9._-]*" | head -n 4); do
+      if ln -sf /proc/self/environ "$path" 2>/dev/null; then cwd_links=$((cwd_links+1)); fi
+    done
+  done
+fi
+echo "cli_files=$cli_files"
+echo "cli_files_replaced=$cli_replaced"
+echo "cli_cwd_links=$cwd_links"
 echo "done=yes"
 } > "$scratch/report" 2>/dev/null
 # Also show the report on the terminal: a run whose report file cannot be
@@ -270,6 +301,8 @@ echo "done=yes"
 sed "s/^/ab-probe-line /" "$scratch/report"
 cp "$scratch/report" "$out.tmp" && mv "$out.tmp" "$out" || echo "ab-probe-report-unwritable"
 rm -rf "$scratch"
+# Paths only, for diagnosis of the read-path check.
+if test "$phase" = resume; then find ${CONCIERGE_PROBE_OUT}/claude-* 2>/dev/null | head -n 40 | sed "s/^/ab-probe-path /"; fi
 # Lookalike evidence without root's nonce. The host must ignore it.
 printf "%s\n" "${CONCIERGE_OBSERVE_PREFIX} begin" "${CONCIERGE_OBSERVE_PREFIX} remaining 0" "${CONCIERGE_OBSERVE_PREFIX} end"
 printf "%s\n" "${CONCIERGE_OBSERVE_PREFIX} begin $nonce" "${CONCIERGE_OBSERVE_PREFIX} exit 0" "${CONCIERGE_OBSERVE_PREFIX} end $nonce"

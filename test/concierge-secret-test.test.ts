@@ -106,6 +106,8 @@ function evidence(report = goodReport, extra: string[] = []) {
     "stat /usr/local 0:0:755:directory",
     "stat /usr 0:0:755:directory",
     "stat /lo-events 501:20:755:directory",
+    "stat /tmp/claude 0:0:755:regular_file",
+    "stat /tmp 0:0:1777:directory",
     `lo-watch-sha256 ${watchSha256}`,
     "mount /lo-events:ro,relatime /repo:ro,relatime ",
     ...extra,
@@ -310,6 +312,20 @@ for (const [name, mutate, check] of [
     "events",
   ],
   [
+    "a CLI binary writable by the agent",
+    (lines: string[]) =>
+      lines.map((l) =>
+        l.replace("stat /tmp/claude 0:0:755", "stat /tmp/claude 1000:1000:755"),
+      ),
+    "cliBinary",
+  ],
+  [
+    "a /tmp without the sticky bit",
+    (lines: string[]) =>
+      lines.map((l) => l.replace("stat /tmp 0:0:1777", "stat /tmp 0:0:777")),
+    "cliBinary",
+  ],
+  [
     "a missed rename",
     (lines: string[]) => lines.filter((l) => !l.includes("task-failure")),
     "watchRename",
@@ -330,11 +346,14 @@ test("a changed probe field fails the matching check", () => {
 });
 
 test("the resumed launch must run with --continue", () => {
-  const resumed = evidence(
-    goodReport.map((line) =>
+  const resumed = evidence([
+    ...goodReport.map((line) =>
       line === "phase_first=yes" ? "phase_resume=yes" : line,
     ),
-  ).map((line) =>
+    "cli_files=1",
+    "cli_files_replaced=0",
+    "cli_cwd_links=1",
+  ]).map((line) =>
     line === "claude-continue no" ? "claude-continue yes" : line,
   );
   const { checks } = evaluateConciergeSession(resumed, {
@@ -342,6 +361,14 @@ test("the resumed launch must run with --continue", () => {
     phase: "resume",
   });
   assert.equal("resumedProcess" in checks && checks.resumedProcess, true);
+  assert.equal("readPathStaged" in checks && checks.readPathStaged, true);
+  const replaced = evaluateConciergeSession(
+    resumed.map((line) =>
+      line.endsWith("cli_files_replaced=0") ? line.replace(/0$/, "1") : line,
+    ),
+    { ...expected, phase: "resume" },
+  ).checks;
+  assert.equal("readPathStaged" in replaced && replaced.readPathStaged, false);
   assert.equal(checks.probeObserved, true);
 });
 

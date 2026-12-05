@@ -705,3 +705,28 @@ export function createThrowawayConciergeLease(
 export function isThrowawayConciergeLease(lease: object): boolean {
   return throwawayLeases.has(lease);
 }
+
+const throwawayMounts = new WeakSet<object>();
+
+/** A beginConciergeMount for the self-test. The trusted host checks this
+ * brand before it acquires any lease for a running self-test. */
+export function throwawayConciergeMount(
+  scans: ReturnType<typeof throwawayConciergeScans>,
+  directory: string,
+  results: string[],
+) {
+  const begin = async (
+    _mount: unknown,
+    _variable: string,
+    ensureAudit: () => void,
+  ) => {
+    ensureAudit();
+    return createThrowawayConciergeLease(scans, directory, results);
+  };
+  throwawayMounts.add(begin);
+  return begin;
+}
+
+export function isThrowawayConciergeMount(begin: unknown): boolean {
+  return typeof begin === "function" && throwawayMounts.has(begin);
+}

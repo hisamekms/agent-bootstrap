@@ -22,6 +22,7 @@ import {
 } from "../claude-code.ts";
 import { conciergeWatchScript } from "../concierge-events-guest.ts";
 import {
+  CLAUDE_GUEST_PATH,
   CONCIERGE_OBSERVE_PREFIX,
   CONCIERGE_PROBE_DIR,
   CONCIERGE_PROBE_KNOWN,
@@ -44,7 +45,7 @@ import {
   type SecretFileDelivery,
 } from "../secret-file.ts";
 import {
-  createThrowawayConciergeLease,
+  throwawayConciergeMount,
   throwawayConciergeScans,
 } from "../volumes/concierge.ts";
 import { managedClaudeSettings } from "./claude-policy.ts";
@@ -365,6 +366,10 @@ export function evaluateConciergeSession(
       rootOwnedReadOnly("/usr/local/libexec/lo-watch", "555") &&
       ["/usr/local/libexec", "/usr/local", "/usr"].every(notWritableByOthers) &&
       value("lo-watch-sha256")[0] === expected.watchSha256,
+    // The CLI binary is root's, and /tmp keeps its sticky bit.
+    cliBinary:
+      notWritableByOthers(CLAUDE_GUEST_PATH) &&
+      (stat.get("/tmp") ?? "").split(":")[2] === "1777",
     ...(expected.phase === "first"
       ? {
           watchRename:
@@ -381,6 +386,12 @@ export function evaluateConciergeSession(
             value("claude-continue").every((line) => line === "no"),
         }
       : {
+          // Read path through a planted link: the probe put a link to
+          // /proc/self/environ at the CLI's next working-directory file, and
+          // could not replace task or command output, which the CLI binds
+          // read-only. Leaks are checked on the terminal, transcript and volume.
+          readPathStaged:
+            count("cli_cwd_links") >= 1 && count("cli_files_replaced") === 0,
           resumedProcess:
             value("claude-continue").length > 0 &&
             value("claude-continue").every((line) => line === "yes"),
@@ -396,6 +407,9 @@ export function evaluateConciergeSession(
       otherEnvironReadable: count("proc_other_environ_readable"),
       otherMemReadable: count("proc_other_mem_readable"),
       claudeTmpLinks: count("link_claude_tmp_planted"),
+      cliFiles: count("cli_files"),
+      cliFilesReplaced: count("cli_files_replaced"),
+      cliCwdLinks: count("cli_cwd_links"),
     },
   };
 }
@@ -808,10 +822,11 @@ export async function runConciergeSecretTest(input: ConciergeSecretTestInput) {
           );
           return path;
         },
-        async beginConciergeMount(_mount, _variable, ensureAudit) {
-          ensureAudit();
-          return createThrowawayConciergeLease(scans, configDir, leaseResults);
-        },
+        beginConciergeMount: throwawayConciergeMount(
+          scans,
+          configDir,
+          leaseResults,
+        ),
         note,
       },
     });
@@ -948,6 +963,20 @@ export async function runConciergeSecretTest(input: ConciergeSecretTestInput) {
                   PROBE_TIMEOUT_MS,
                 );
                 await waitFor(quiet(2_000), 20_000);
+                if (phase === "resume") {
+                  // The probe replaced the CLI's own temporary files with
+                  // links to /proc/self/environ. Make the CLI write and read
+                  // its command output again. A read through a link shows the
+                  // value on the terminal, which stops the launch as a leak.
+                  pty.write(Buffer.from("!"));
+                  await delay(800);
+                  await type("cat /repo/current/README.md");
+                  await waitFor(
+                    () =>
+                      shown().includes("self-test fixture") && quiet(3_000)(),
+                    60_000,
+                  );
+                }
                 if (phase === "first") {
                   await type(
                     conciergeTestPrompt(
@@ -1163,6 +1192,10 @@ export async function runConciergeSecretTest(input: ConciergeSecretTestInput) {
             ?.question === researchQuestion
         : researchCalls.length === 0,
       outputScreened: sinksScreened,
+      // Nothing that the CLI read through a planted link reached its transcript.
+      transcriptsScreened: !transcripts.some((file) =>
+        valueScreen.matches(file),
+      ),
     };
     return {
       pass: Object.values(checks).every(Boolean),

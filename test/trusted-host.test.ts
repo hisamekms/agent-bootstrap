@@ -1,4 +1,4 @@
-import { createThrowawayConciergeLease } from "../src/volumes/concierge.ts";
+import { throwawayConciergeMount } from "../src/volumes/concierge.ts";
 import { VolumeError } from "../src/volumes/volume.ts";
 import {
   CLAUDE_MANAGED_PATH,
@@ -5239,6 +5239,7 @@ for (const throwaway of [false, true])
     const secret = secretRunFixture(t);
     const id = randomUUID();
     let attached = false;
+    let leased = false;
     const results: string[] = [];
     const policy = secretConciergePolicy(secret);
     const { host } = observedFixture(
@@ -5257,15 +5258,17 @@ for (const throwaway of [false, true])
       {
         claude: {
           ...policy,
-          async beginConciergeMount() {
-            return throwaway
-              ? createThrowawayConciergeLease(
-                  { pre: async () => "clean", post: async () => "clean" },
-                  "/fixture/history",
-                  results,
-                )
-              : policy.beginConciergeMount();
-          },
+          beginConciergeMount: throwaway
+            ? throwawayConciergeMount(
+                { pre: async () => "clean", post: async () => "clean" },
+                "/fixture/history",
+                results,
+              )
+            : async () => {
+                // A refused self-test never touches the dedicated volume.
+                leased = true;
+                return policy.beginConciergeMount();
+              },
         },
       },
     );
@@ -5279,6 +5282,7 @@ for (const throwaway of [false, true])
     assert.equal(attached, throwaway);
     assert.equal(run.outcome, throwaway ? "ok" : "failed");
     if (throwaway) assert.deepEqual(results, ["post:clean"]);
+    else assert.equal(leased, false);
   });
 
 test("managed Concierge preserves failures racing with cancellation", async (t) => {
