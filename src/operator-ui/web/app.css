@@ -44,6 +44,10 @@
   --diff-removed: #ff9fa7;
   --diff-removed-soft: #412731;
   --shadow: 0 0 0 1px rgba(255,255,255,.04),0 6px 18px rgba(0,0,0,.28);
+  --dot-failed: #ff8a80;
+  --dot-success: #5cd394;
+  --dot-concierge: #c4acf0;
+  --dot-neutral: #8b97a6;
 }
 :root.light {
   --bg: #eef1f5;
@@ -74,6 +78,10 @@
   --diff-removed: #922c40;
   --diff-removed-soft: #fbe7eb;
   --shadow: 0 0 0 1px #dce2e9,0 2px 6px rgba(16,24,40,.05);
+  --dot-failed: #b42d2d;
+  --dot-success: #2f7d4f;
+  --dot-concierge: #7a4fc7;
+  --dot-neutral: #5b6673;
 }
 .tabbar {
   position: relative;
@@ -2662,4 +2670,196 @@ code.diff-viewer-path,
 }
 .goal-row-actions .link.danger {
   color: var(--danger);
+}
+
+/* Task detail: a main column and the record beside it on wide screens. */
+.work-split {
+  display: grid;
+  gap: var(--work-space-32);
+}
+.work-main {
+  display: grid;
+  gap: var(--work-space-32);
+  min-width: 0;
+  align-content: start;
+}
+.work-side {
+  display: grid;
+  gap: var(--work-space-12);
+  align-content: start;
+  min-width: 0;
+  padding: var(--work-card-padding);
+  border: 1px solid var(--line);
+  border-radius: var(--work-space-8);
+  background: var(--surface);
+}
+@media (min-width: 1180px) {
+  .col:has(> .work-split) {
+    max-width: 1300px;
+  }
+  .work-split {
+    grid-template-columns: minmax(0, 860px) minmax(320px, 400px);
+    justify-content: space-between;
+    align-items: start;
+  }
+  .work-side {
+    position: sticky;
+    top: 0;
+    max-height: calc(100dvh - 110px);
+    overflow: auto;
+  }
+}
+/* Failure is named in bold text; red stays on the status icon and dots. */
+.task-detail .work-header-progress .danger,
+.task-detail .work-note.danger,
+.task-detail .work-stage.danger {
+  color: var(--text);
+  font-weight: 600;
+}
+.record-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--work-space-12);
+}
+.record-attempts > :not(:first-child) {
+  border-top: 1px solid var(--line);
+}
+.record-attempt {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto 18px;
+  gap: var(--work-space-8);
+  align-items: center;
+  width: 100%;
+  min-height: 44px;
+  padding: var(--work-space-8) 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: var(--type-row);
+  text-align: start;
+  cursor: pointer;
+}
+.record-attempt:hover .strong {
+  text-decoration: underline;
+}
+.record-attempt .visual-icon {
+  width: 18px;
+  height: 18px;
+  color: var(--text-2);
+  transition: transform 0.15s;
+}
+.record-attempt[aria-expanded="true"] .visual-icon {
+  transform: rotate(180deg);
+}
+.record-attempt-main {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.record-attempt .strong,
+.record-text.strong {
+  font-weight: 700;
+}
+.record-summary {
+  overflow-wrap: anywhere;
+}
+.record-time {
+  color: var(--text-2);
+  font: var(--type-meta);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.record-events {
+  display: grid;
+  padding-bottom: var(--work-space-8);
+}
+.record-event {
+  position: relative;
+  display: grid;
+  grid-template-columns: 58px 14px minmax(0, 1fr);
+  column-gap: var(--work-space-8);
+  align-items: start;
+  padding: 5px 0;
+  font: var(--type-row);
+}
+.record-event .record-time {
+  padding-top: 1px;
+}
+.record-event:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  top: 22px;
+  bottom: -5px;
+  left: 72px;
+  width: 2px;
+  background: var(--line);
+}
+.record-dot {
+  width: 10px;
+  height: 10px;
+  margin: 5px 2px 0;
+  border-radius: 50%;
+  background: var(--dot-neutral);
+}
+.record-dot[data-tone="failed"] {
+  background: var(--dot-failed);
+}
+.record-dot[data-tone="success"] {
+  background: var(--dot-success);
+}
+.record-dot[data-tone="concierge"] {
+  background: var(--dot-concierge);
+}
+.record-dot[data-tone="waiting"] {
+  box-sizing: border-box;
+  border: 2px solid var(--dot-neutral);
+  background: var(--surface);
+}
+.record-body {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.record-body .meta {
+  color: var(--text-2);
+}
+.record-reason {
+  margin-top: 2px;
+  padding-inline-start: var(--work-space-8);
+  border-inline-start: 2px solid var(--line);
+  white-space: pre-wrap;
+}
+.record-details {
+  margin-top: 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--work-space-8);
+  background: var(--raised);
+}
+.record-details > summary {
+  padding: 4px 8px;
+  color: var(--action);
+  font: var(--type-meta);
+  cursor: pointer;
+}
+.record-details > :not(summary) {
+  margin: 0;
+  padding: 6px 8px;
+  border-top: 1px solid var(--line);
+}
+.record-log {
+  font: 11px/1.5 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.task-detail .banner-danger {
+  box-shadow: 0 0 0 1px var(--line);
+}
+.task-detail .chip.danger {
+  color: var(--text);
+  background: var(--neutral-soft);
+  font-weight: 600;
+}
+.task-detail .work-stage .work-state.failed {
+  color: var(--text);
 }

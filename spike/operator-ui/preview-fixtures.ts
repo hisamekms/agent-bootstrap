@@ -236,6 +236,115 @@ function fixtureTimeline(status: TaskDetail["status"]): TaskDetail["timeline"] {
   };
 }
 
+/** A Task retried by the person and by the Concierge, as in a long failure. */
+function retriedTimeline(): TaskDetail["timeline"] {
+  const at = (minutes: number, seconds = 0) =>
+    new Date(Date.now() - minutes * 60_000 + seconds * 1000).toISOString();
+  return {
+    attempts: [
+      {
+        attempt: 4,
+        startedAt: at(12),
+        origin: "operator",
+        beyondLimit: true,
+        outcome: "failed",
+        summary: "依存の環境がない（env-missing）",
+        failureCode: "env-missing",
+        events: [
+          {
+            at: at(12),
+            tone: "neutral",
+            text: "やり直しを始めた",
+            note: "回数の上限を超えたやり直し。予算は戻した。",
+          },
+          {
+            at: at(12, 1),
+            tone: "neutral",
+            text: "依存の更新を始めた（pdfkit）",
+          },
+          {
+            at: at(11, 50),
+            tone: "success",
+            text: "依存の更新が終わった",
+            note: "pdfkit 0.15.0 → 0.16.0、ほか 172 件",
+          },
+          {
+            at: at(11, 52),
+            tone: "failed",
+            text: "依存の環境がありません",
+            output: {
+              path: "/Users/example/.local/state/agent-bootstrap/guest-output/7f3c.log",
+              lines: 4,
+              tail: "== archive  exit 2 ==\n-- stderr --\n| tar: packages/core/node_modules: Cannot stat: No such file or directory\n| tar: Exiting with failure status due to previous errors",
+            },
+          },
+          {
+            at: at(11, 54),
+            tone: "waiting",
+            text: "Concierge への知らせを待たせた",
+            note: "あなたが 2 分以内に入力していたため",
+          },
+          {
+            at: at(9),
+            tone: "neutral",
+            text: "Concierge に失敗を知らせた",
+          },
+        ],
+      },
+      {
+        attempt: 3,
+        startedAt: at(60),
+        origin: "operator",
+        outcome: "failed",
+        summary: "依存の環境がない（env-missing）",
+        failureCode: "env-missing",
+        events: [
+          { at: at(60), tone: "neutral", text: "やり直しを始めた" },
+          { at: at(59), tone: "failed", text: "依存の環境がありません" },
+        ],
+      },
+      {
+        attempt: 2,
+        startedAt: at(90),
+        origin: "concierge",
+        outcome: "failed",
+        summary: "依存の環境がない（env-missing）",
+        failureCode: "env-missing",
+        events: [
+          {
+            at: at(90),
+            tone: "concierge",
+            text: "Concierge がやり直しを始めた",
+            reason:
+              "範囲の外の package.json が原因で、agent-bootstrap で直った。環境の作り直しは要らない。",
+          },
+          { at: at(89), tone: "failed", text: "依存の環境がありません" },
+        ],
+      },
+      {
+        attempt: 1,
+        startedAt: at(300),
+        origin: "supersede",
+        outcome: "failed",
+        summary: "依存のロックを確かめられない（env-lock-mismatch）",
+        failureCode: "env-lock-mismatch",
+        events: [
+          {
+            at: at(300),
+            tone: "neutral",
+            text: "G31-0 の置き換えとして登録した",
+          },
+          {
+            at: at(299),
+            tone: "failed",
+            text: "依存のロックを確かめられません",
+          },
+        ],
+      },
+    ],
+  };
+}
+
 function task(
   parent: GoalDetail,
   number: number,
@@ -711,6 +820,7 @@ export function createPreviewMethods(
       stage: "running",
       ...(code === "env-missing" && { next: environmentMissingReason(false) }),
     };
+    if (code === "env-missing") entry.timeline = retriedTimeline();
     return { parent, entry };
   });
   const replacementExample = failureExamples[0]!;

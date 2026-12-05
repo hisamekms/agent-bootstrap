@@ -607,7 +607,7 @@ test("Task operation menus reach retry, replacement, withdrawal, policy, consult
     folds.children.map(({ visibleText, open }) => [visibleText, open]),
     [
       ["情報", false],
-      ["記録", false],
+      ["失敗の詳細", false],
     ],
   );
   for (const [label, key, danger] of [
@@ -4268,7 +4268,7 @@ test("Task detail shows Verification verdicts and keeps earlier output collapsed
   const detail = goals.find(
     (node) =>
       node.tag === "details" &&
-      node.querySelector(":scope > summary")?.textContent === "記録",
+      node.querySelector(":scope > summary")?.textContent === "検証結果",
   );
   assert.ok(detail);
   detail.open = true;
@@ -7104,7 +7104,7 @@ test("Goal attention cards open the existing Task, review, and publish actions",
   assert.equal(findAction("attention-task:task-G1-5", goals), undefined);
   click("task-G1-5", goals);
   await settle();
-  assert.match(goals.textContent, /やり直しの履歴/);
+  assert.match(goals.textContent, /やり直しの指示/);
   assert.ok(
     goals
       .querySelectorAll("pre.model-content")
@@ -9441,4 +9441,101 @@ test("replacement requests, takeover, and the row comparison use the task draft"
   );
   assert.equal(row().querySelector("button.primary"), undefined);
   assert.equal(methods["task.get"]({ id: "G32-2" }).status, "running");
+});
+
+test("Task detail shows the record by attempt with text-only Concierge reasons and output", async (t) => {
+  const { elements, click } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "G31-1" });
+  const reason = "<img src=x onerror=alert(1)> scope fixed";
+  const concierge = task.timeline.attempts[2]!.events[0]!;
+  concierge.reason = reason;
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  host.connect();
+  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  await settle();
+  const goals = elements.get("goal-content")!;
+  click(task.goalId, goals);
+  await settle();
+  click(task.id, goals);
+  await settle();
+
+  const record = goals.querySelector(".task-record")!;
+  assert.equal(record.getAttribute("aria-label"), "記録");
+  const toggles = record.querySelectorAll("button.record-attempt");
+  assert.deepEqual(
+    toggles.map((toggle) => toggle.getAttribute("aria-expanded")),
+    ["true", "false", "false", "false"],
+  );
+  assert.ok(toggles[0]!.visibleText.includes("4 回目"));
+  assert.ok(toggles[0]!.visibleText.includes("あなた · 上限を超えて"));
+  assert.ok(toggles[2]!.visibleText.includes("Concierge"));
+  assert.ok(toggles[3]!.visibleText.includes("置き換えで登録"));
+  const lists = record.querySelectorAll("ol.record-events");
+  assert.deepEqual(
+    lists.map(({ hidden }) => hidden),
+    [false, true, true, true],
+  );
+  // The failing event is bold, its dot red, and has a text equivalent.
+  const failed = lists[0]!
+    .querySelectorAll("span.record-dot")
+    .find((dot) => dot.dataset.tone === "failed")!;
+  const event = failed.parent!;
+  assert.ok(event.querySelector("p.strong"));
+  assert.ok(event.textContent.includes("失敗: "));
+  const output = event.querySelector("details.record-details")!;
+  assert.match(output.querySelector("summary")!.textContent, /最後の 4 行/);
+  assert.match(output.querySelector("pre")!.textContent, /Cannot stat/);
+  // Expanding an older attempt shows the Concierge reason as text only.
+  toggles[2]!.dispatchEvent(new Event("click"));
+  assert.equal(toggles[2]!.getAttribute("aria-expanded"), "true");
+  assert.equal(lists[2]!.hidden, false);
+  assert.ok(lists[2]!.visibleText.includes(reason));
+  assert.equal(record.querySelector("img"), undefined);
+  // Only status icons and dots carry the failure color, never the text.
+  assert.equal(record.querySelectorAll(".danger").length, 0);
+});
+
+test("a single-attempt Task record lists its events without attempt groups", async (t) => {
+  const { elements, click } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "G1-1" });
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  host.connect();
+  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  await settle();
+  const goals = elements.get("goal-content")!;
+  click(task.goalId, goals);
+  await settle();
+  click(task.id, goals);
+  await settle();
+  const record = goals.querySelector(".task-record")!;
+  assert.equal(record.querySelectorAll("button.record-attempt").length, 0);
+  assert.equal(
+    record.querySelectorAll("li.record-event").length,
+    task.timeline.attempts[0]!.events.length,
+  );
+  assert.ok(!record.visibleText.includes("回ごと"));
 });

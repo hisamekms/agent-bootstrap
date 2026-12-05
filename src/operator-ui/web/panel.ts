@@ -79,6 +79,8 @@ import {
   type TaskDetail,
   type TaskSummary,
   type VerificationRound,
+  type TaskTimelineAttempt,
+  type TaskTimelineEntry,
 } from "./protocol.ts";
 
 import { icon, visual, workStateMark } from "./icons.ts";
@@ -4994,6 +4996,246 @@ function verificationResults(rounds: readonly VerificationRound[]) {
   );
 }
 
+// Which attempts of a Task record the person opened or closed, by Task.
+const recordOpen = new Map<string, boolean>();
+const recordTime = new Intl.DateTimeFormat("ja-JP", {
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23",
+});
+const recordDay = new Intl.DateTimeFormat("ja-JP", {
+  month: "numeric",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+const recordTones: Record<TaskTimelineEntry["tone"], string> = {
+  failed: "失敗",
+  success: "成功",
+  waiting: "待ち",
+  concierge: "Concierge の操作",
+  neutral: "",
+};
+
+function recordClock(at: string, format: Intl.DateTimeFormat) {
+  const time = Date.parse(at);
+  const node = textElement(
+    "time",
+    Number.isFinite(time) ? format.format(time) : "—",
+    "record-time",
+  );
+  node.dateTime = at;
+  return node;
+}
+
+function recordOrigin(attempt: TaskTimelineAttempt) {
+  const who = {
+    operator: "あなた",
+    concierge: "Concierge",
+    host: "自動",
+    supersede: "置き換えで登録",
+    plan: "計画から登録",
+  }[attempt.origin];
+  return attempt.beyondLimit ? `${who} · 上限を超えて` : who;
+}
+
+function recordEntry(task: TaskDetail, entry: TaskTimelineEntry) {
+  const dot = textElement("span", "", "record-dot");
+  dot.dataset.tone = entry.tone;
+  dot.setAttribute("aria-hidden", "true");
+  const tone = recordTones[entry.tone];
+  const text = group(
+    "p",
+    `record-text${entry.tone === "failed" ? " strong" : ""}`,
+    ...(tone ? [textElement("span", `${tone}: `, "sr-only")] : []),
+    document.createTextNode(entry.text),
+  );
+  const body = group("div", "record-body", text);
+  if (entry.note) body.append(textElement("p", entry.note, "meta"));
+  if (entry.reason !== undefined)
+    body.append(
+      group(
+        "p",
+        "record-reason model-content",
+        textElement("span", "Concierge の理由（AI の記述）: ", "sr-only"),
+        textElement("span", "理由：", "meta"),
+        textElement("bdi", entry.reason),
+      ),
+    );
+  else if (entry.reasonWithheld)
+    body.append(
+      textElement("p", "理由は秘密情報の可能性があるため伏せました", "meta"),
+    );
+  if (entry.retryNote !== undefined) {
+    const note = task.retryHistory.find(
+      ({ attempt }) => attempt === entry.retryNote,
+    )?.note;
+    if (note)
+      body.append(
+        group(
+          "details",
+          "record-details",
+          textElement("summary", "やり直しの指示を見る"),
+          textElement("pre", note, "model-content"),
+        ),
+      );
+  }
+  if (entry.output) {
+    const { tail, withheld, lines, path, truncated } = entry.output;
+    body.append(
+      withheld
+        ? textElement(
+            "p",
+            "VM の出力は秘密情報の可能性があるため伏せました",
+            "meta",
+          )
+        : group(
+            "details",
+            "record-details",
+            textElement(
+              "summary",
+              `VM の出力を見る（最後の ${lines} 行${truncated ? "・途中から" : ""}）`,
+            ),
+            textElement("pre", tail ?? "", "record-log"),
+            textElement("p", `全体: ${path}`, "meta"),
+          ),
+    );
+  }
+  if (entry.verificationRound !== undefined) {
+    const round = task.verificationRounds.find(
+      ({ round }) => round === entry.verificationRound,
+    );
+    if (round) {
+      const [label] = verificationVerdicts[round.verdict];
+      text.append(document.createTextNode(`（${round.round} 回目: ${label}）`));
+      if (round.note || round.steps || round.failedStep)
+        body.append(
+          group(
+            "details",
+            "record-details",
+            textElement("summary", "検証の結果を見る"),
+            verificationResults([round]),
+          ),
+        );
+    }
+  }
+  return group(
+    "li",
+    "record-event",
+    recordClock(entry.at, recordTime),
+    dot,
+    body,
+  );
+}
+
+function recordEvents(task: TaskDetail, attempt: TaskTimelineAttempt) {
+  const list = group(
+    "ol",
+    "record-events",
+    ...attempt.events.map((entry) => recordEntry(task, entry)),
+  );
+  return list;
+}
+
+/** The Task record: attempts newest first, the latest one open. */
+function taskRecord(task: TaskDetail) {
+  const { attempts } = task.timeline;
+  const heading = group(
+    "div",
+    "record-heading",
+    textElement("h2", "記録", "work-heading"),
+    ...(attempts.length > 1
+      ? [textElement("span", "回ごと · 新しい順", "meta")]
+      : []),
+  );
+  const aside = group("section", "work-side task-record", heading);
+  aside.setAttribute("aria-label", "記録");
+  // Results the record could not place in an attempt stay readable below it.
+  const placed = attempts.flatMap(({ events }) => events);
+  const rounds = task.verificationRounds.filter(
+    ({ round }) =>
+      !placed.some(({ verificationRound }) => verificationRound === round),
+  );
+  const notes = task.retryHistory.filter(
+    ({ attempt, note }) =>
+      note !== null && !placed.some(({ retryNote }) => retryNote === attempt),
+  );
+  const extras = [
+    ...(rounds.length
+      ? [
+          group(
+            "details",
+            "record-details",
+            textElement("summary", "検証結果"),
+            verificationResults(rounds),
+          ),
+        ]
+      : []),
+    ...notes.map(({ attempt, at, note }) =>
+      group(
+        "details",
+        "record-details",
+        textElement(
+          "summary",
+          `やり直しの指示（${attempt + 1} 回目 · ${formatTimestamp(at)}）`,
+        ),
+        textElement("pre", note ?? "", "model-content"),
+      ),
+    ),
+  ];
+  if (!attempts.length) {
+    aside.append(textElement("p", "記録はまだありません。", "meta"), ...extras);
+    return aside;
+  }
+  if (attempts.length === 1) {
+    aside.append(recordEvents(task, attempts[0]!), ...extras);
+    return aside;
+  }
+  const list = group("div", "record-attempts");
+  attempts.forEach((attempt, index) => {
+    const key = `${task.id}:${attempt.attempt}`;
+    const open = recordOpen.get(key) ?? index === 0;
+    const events = recordEvents(task, attempt);
+    events.id = `record-${task.id}-${attempt.attempt}`.replace(
+      /[^A-Za-z0-9_-]/g,
+      "-",
+    );
+    events.hidden = !open;
+    const toggle = group(
+      "button",
+      "record-attempt",
+      group(
+        "span",
+        "record-attempt-main",
+        group(
+          "span",
+          "",
+          textElement("span", `${attempt.attempt} 回目`, "strong"),
+          textElement("span", ` · ${recordOrigin(attempt)}`, "meta"),
+        ),
+        textElement("span", attempt.summary, "meta record-summary"),
+      ),
+      recordClock(attempt.startedAt, recordDay),
+      icon("chevron"),
+    );
+    toggle.type = "button";
+    toggle.dataset.focusKey = `record:${key}`;
+    toggle.setAttribute("aria-expanded", String(open));
+    toggle.setAttribute("aria-controls", events.id);
+    toggle.addEventListener("click", () => {
+      const next = events.hidden === true;
+      events.hidden = !next;
+      toggle.setAttribute("aria-expanded", String(next));
+      recordOpen.set(key, next);
+    });
+    list.append(group("div", "record-attempt-group", toggle, events));
+  });
+  aside.append(list, ...extras);
+  return aside;
+}
+
 function taskDetail(
   task: TaskDetail,
   delegation: HTMLElement,
@@ -5294,7 +5536,7 @@ function taskDetail(
         ]
       : []),
   ]);
-  const record = detailFold("記録", `task-record:${task.id}`, [
+  const situationItems: Node[] = [
     // Another Task's block still stops this one; keep its controls reachable.
     ...(hostCheckClear && !ownClear ? [hostCheckClear] : []),
     ...(!attention && decision ? [decision] : []),
@@ -5312,88 +5554,75 @@ function taskDetail(
         ]
       : []),
     ...hostCheckResults(task),
-    ...(task.verificationRounds?.length
-      ? [sectionTitle("検証結果"), verificationResults(task.verificationRounds)]
-      : task.verificationNote
-        ? [
-            sectionTitle("検証の失敗出力"),
-            group(
-              "details",
-              "",
-              textElement("summary", "検証の出力", "meta"),
-              textElement("pre", task.verificationNote, "model-content"),
-            ),
-          ]
-        : []),
-    ...(task.retryHistory.length
+    ...(!task.verificationRounds?.length && task.verificationNote
       ? [
-          sectionTitle("やり直しの履歴"),
-          ...task.retryHistory.map(({ attempt, at, note }) =>
-            group(
-              "div",
-              "stack",
-              textElement(
-                "p",
-                `やり直し ${attempt}（${formatTimestamp(at)}）`,
-                "meta",
-              ),
-              note === null
-                ? textElement("p", "指示なし", "meta")
-                : textElement("pre", note, "model-content"),
-            ),
+          sectionTitle("検証の失敗出力"),
+          group(
+            "details",
+            "",
+            textElement("summary", "検証の出力", "meta"),
+            textElement("pre", task.verificationNote, "model-content"),
           ),
         ]
       : []),
-    sectionTitle("最近の実行"),
-    ...(task.executions.length
-      ? task.executions.map(
-          ({
-            actor,
-            mode,
-            status,
-            startedAt,
-            finishedAt,
-            tokens,
-            harness,
-            model,
-            environment,
-            projectInstructionsVersion,
-            code,
-            next,
-          }) =>
-            group(
-              "div",
-              "stack",
-              textElement(
-                "p",
-                `${actor === "Planner" ? "AI が計画" : actor === "Reviewer" ? "AI が検証・レビュー" : "AI が実行"}${harness === "codex" ? "（Codex）" : ""}${model ? ` / ${model}` : ""} / ${mode} / ${status} · ${formatTimestamp(startedAt)} → ${formatTimestamp(finishedAt)}${environment ? ` · 環境 ${environment.key}（${environment.failure ? failureReason(environment.failure) : environment.cacheHit ? "キャッシュ" : "ビルド"}）` : ""}`,
-                "meta",
+  ];
+  if (!situationItems.length)
+    situationItems.push(
+      textElement("p", "いま対応することはありません。", "meta"),
+    );
+  // The record is history; what still needs action stays in the main column.
+  const record = detailFold(
+    task.failure ? "失敗の詳細" : "いまの状況",
+    `task-record:${task.id}`,
+    situationItems,
+  );
+  info
+    .querySelector(".work-fold-content")
+    ?.append(
+      sectionTitle("最近の実行"),
+      ...(task.executions.length
+        ? task.executions.map(
+            ({
+              actor,
+              mode,
+              status,
+              startedAt,
+              finishedAt,
+              tokens,
+              harness,
+              model,
+              environment,
+              projectInstructionsVersion,
+              code,
+              next,
+            }) =>
+              group(
+                "div",
+                "stack",
+                textElement(
+                  "p",
+                  `${actor === "Planner" ? "AI が計画" : actor === "Reviewer" ? "AI が検証・レビュー" : "AI が実行"}${harness === "codex" ? "（Codex）" : ""}${model ? ` / ${model}` : ""} / ${mode} / ${status} · ${formatTimestamp(startedAt)} → ${formatTimestamp(finishedAt)}${environment ? ` · 環境 ${environment.key}（${environment.failure ? failureReason(environment.failure) : environment.cacheHit ? "キャッシュ" : "ビルド"}）` : ""}`,
+                  "meta",
+                ),
+                ...(projectInstructionsVersion === undefined
+                  ? []
+                  : [
+                      textElement(
+                        "p",
+                        `プロジェクト指示 バージョン ${projectInstructionsVersion}`,
+                        "meta",
+                      ),
+                    ]),
+                ...tokenBudget(tokens, task.budgets.maxTokens),
+                ...(code ? [textElement("code", code)] : []),
+                ...(next ? [textElement("p", next, "meta")] : []),
               ),
-              ...(projectInstructionsVersion === undefined
-                ? []
-                : [
-                    textElement(
-                      "p",
-                      `プロジェクト指示 バージョン ${projectInstructionsVersion}`,
-                      "meta",
-                    ),
-                  ]),
-              ...tokenBudget(tokens, task.budgets.maxTokens),
-              ...(code ? [textElement("code", code)] : []),
-              ...(next ? [textElement("p", next, "meta")] : []),
-            ),
-        )
-      : [textElement("p", "実行はありません。", "meta")]),
-    sectionTitle("最近のイベント"),
-    ...(task.events.length
-      ? task.events.map(({ kind, at }) =>
-          textElement("p", `${formatTimestamp(at)} · ${kind}`, "meta"),
-        )
-      : [textElement("p", "イベントはありません。", "meta")]),
-  ]);
-  const root = group(
+          )
+        : [textElement("p", "実行はありません。", "meta")]),
+    );
+  const main = group(
     "div",
-    "task-detail work-detail",
+    "work-main",
     header,
     group(
       "div",
@@ -5402,6 +5631,12 @@ function taskDetail(
       stages,
     ),
     group("div", "work-detail-folds", info, record),
+  );
+  const root = group(
+    "div",
+    "task-detail work-detail work-split",
+    main,
+    taskRecord(task),
   );
   header.append(
     workMenu(root, "Task", task.id, taskOperations(task, root, delegation)),
