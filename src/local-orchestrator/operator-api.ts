@@ -1,4 +1,8 @@
 import { OUTPUT_LANGUAGES } from "../output-language.ts";
+import {
+  localConfigFingerprint,
+  type LocalConfigFingerprint,
+} from "./concierge-actions.ts";
 import type {
   ConciergeLifecycleStatus,
   RestartError,
@@ -135,6 +139,8 @@ import {
 
 interface OperatorApiOptions extends InboxSource {
   stateDirectory: string;
+  /** The target's private local.json, fingerprinted when actions stop. */
+  localConfigFile?: string;
   tryHostCheckRecoverySlot?: () => (() => void) | undefined;
   repository?: { project: string; repositoryPath: string };
   scan?: CredentialScanner;
@@ -389,6 +395,7 @@ const shutdownBlockedMethods = new Set([
   "policy.setScopeGrowth",
   "settings.setProjectInstructions",
   "settings.setOutputLanguage",
+  "concierge.stopActions",
   "memory.put",
   "memory.delete",
   "memory.markSeen",
@@ -1201,12 +1208,17 @@ async function checkProjectInstructionFit(
   return readable;
 }
 
+const withheldConciergeReason = "（認証情報らしい文字列を含むため伏せました）";
+
 export async function dispatchPolicy(
   store: OrchestratorStore,
   method: string,
   params: unknown,
   scan?: CredentialScanner,
-  target?: Pick<OperatorApiOptions, "stateDirectory" | "target">,
+  target?: Pick<
+    OperatorApiOptions,
+    "stateDirectory" | "target" | "localConfigFile"
+  >,
 ): Promise<Reply | undefined> {
   const origin = "operator-ui";
   try {
@@ -1230,6 +1242,35 @@ export async function dispatchPolicy(
       case "settings.getOutputLanguage":
         fields(params, []);
         return { result: store.outputLanguageSettings() };
+      case "concierge.actions": {
+        fields(params, []);
+        const actions = await Promise.all(
+          store.conciergeActionRecords().map(async (record) => {
+            try {
+              await checkWorkplaceText(scan, record.reason, record.title);
+              return record;
+            } catch {
+              // The host screened the reason when it was written. A newer
+              // pattern can still match, so withhold the model text.
+              return { ...record, reason: withheldConciergeReason, title: "" };
+            }
+          }),
+        );
+        return { result: { state: store.conciergeActionsState(), actions } };
+      }
+      case "concierge.stopActions": {
+        fields(params, []);
+        let file: LocalConfigFingerprint | undefined;
+        try {
+          file =
+            target?.localConfigFile === undefined
+              ? undefined
+              : localConfigFingerprint(target.localConfigFile);
+        } catch {
+          // Stop anyway. Without a fingerprint only a value change lifts it.
+        }
+        return { result: store.stopConciergeActions(origin, file) };
+      }
       case "settings.setOutputLanguage": {
         const { language } = fields(params, ["language"]);
         store.setOutputLanguage(
@@ -1397,6 +1438,7 @@ export async function dispatchPolicy(
     return failure(
       method === "policy.get" ||
         method === "decision.history" ||
+        method === "concierge.actions" ||
         method === "settings.getProjectInstructions" ||
         method === "settings.getOutputLanguage" ||
         method === "memory.get" ||

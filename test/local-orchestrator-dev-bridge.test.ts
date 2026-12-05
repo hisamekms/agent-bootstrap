@@ -278,6 +278,8 @@ test("delegation and Goal export methods are explicitly allowlisted on the bridg
     "settings.setProjectInstructions",
     "settings.getOutputLanguage",
     "settings.setOutputLanguage",
+    "concierge.actions",
+    "concierge.stopActions",
     "memory.search",
     "memory.get",
     "memory.put",

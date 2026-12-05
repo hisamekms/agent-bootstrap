@@ -1109,6 +1109,74 @@ Executor needs, and confirm the replacement. The replacement uses the `base`
 profile. The dependent Tasks can proceed
 after the replacement succeeds.
 
+### Let the Concierge recover failed Tasks
+
+This is a temporary delegation under
+[ADR 0004](adr-0004-concierge-actions.md). It is off by default. To turn it
+on, add the `recovery` group to the target's private `local.json`:
+
+```json
+{ "version": 1, "concierge": { "actions": ["recovery"] } }
+```
+
+The user configuration and the approved project declaration reject
+`concierge.actions`. The host reads the value when each Concierge session
+starts, including after a Workplace recycle, and records each change as
+`concierge.actions-enabled` or `concierge.actions-disabled`. The `planning`
+and `answers` groups are accepted but have no tools yet.
+
+While `recovery` is on, the Concierge gets four more tools:
+
+- `retry_task` retries a failed Task within its retry limit. It cannot add a
+  retry note or retry beyond the limit.
+- `preview_withdraw_task` and `withdraw_task` withdraw a failed Task with the
+  preview's phrase and revision, only while other Tasks in the Goal remain.
+  A withdrawal that would end the Goal stays with you.
+- `confirm_supersede` confirms the Concierge's own current
+  `draft_supersede` draft by its digest. The host refuses a draft that adds
+  or keeps human-review paths, adds `.github/`, `.gitmodules` or
+  `.gitattributes`, keeps a policy looser than the current Goal or project
+  policy, or whose text appears to exclude an added file. The approval is
+  recorded as a delegated answer with agent `concierge`.
+
+The Concierge leaves a Task alone, with no retry, replacement or withdrawal,
+when Workplace asks you to investigate its failure (for example
+`credential-leak`, `config-tampered`, `volume-quarantined` or an unknown
+code) or when it failed with `secret-test-required`,
+`host-check-verification-required`, `host-check-tampered` or
+`host-check-fault`.
+
+Each call carries a reason of up to 500 characters and a `basis`
+(`operator-request` or `own-judgement`, the Concierge's own claim). Before
+the side effect, the host screens the reason for credentials and records
+`concierge.action-authorized`. If that write fails, nothing happens. The
+store then accepts the authorization once, for the same session, action and
+Task, and only while the same grant is still on.
+
+When a Task fails and the Concierge runs in `auto` mode, the host wakes it
+with `[agent-bootstrap host task-failure signal <id>]` in the Concierge
+terminal. One signal covers every failure since the previous one. The host
+sends it only when the operator has not typed for two minutes, the input box
+is empty and the Concierge is quiet, and never in the handoff window before a
+recycle. `get_inbox` then reports `taskFailures` with the same `signalId` and
+the failed Tasks, once per signal. The Concierge acts only on a matching ID
+and tells you what it did.
+
+In Workplace, open **任せ方** and find **Concierge に任せる操作**. It shows
+whether the actions are on, lists **Concierge がしたこと** with each action's
+time, Task, result, reason and basis, and offers **Concierge の操作を止める**.
+The button turns every Concierge action off at once and records
+`concierge.actions-disabled` with the inode, size and change time of
+`local.json`. It stays usable when the panel cannot load. Automatic lifetime
+recycles never lift the stop. To turn the same value on again, rewrite
+`local.json` after the stop (for example, save it in an editor), then restart
+the Concierge from Workplace or start the Workplace again. The host lifts the
+stop only when the file differs from the recorded one and its change time lies
+between the stop and now. Removing `concierge.actions` or changing its groups
+also takes effect at the next start. Workplace has no resume button, because any process on the host can
+reach the operator socket and only `local.json` may widen the Concierge's
+authority.
+
 ## Use short Goal and Task refs
 
 Each target repository has its own Goal sequence. Approving a Goal assigns a

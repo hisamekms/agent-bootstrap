@@ -168,6 +168,12 @@ only in the target's private `local.json`. Matching Goals also require a
 Workplace merge confirmation and are ineligible for auto-merge.
 [Require human review for sensitive paths](../local-orchestrator/running.md#require-human-review-for-sensitive-paths)
 
+`concierge.actions` lists the groups of operator actions the Concierge may
+take (`recovery`, `planning`, `answers`). It is allowed only in the target's
+private `local.json`. The user layer applies to every project and the project
+declaration comes from the repository, so both reject it.
+[ADR 0004](../local-orchestrator/adr-0004-concierge-actions.md)
+
 The user config and private `local.json` can set `actors.Executor` to
 `codex` or `claude`. It defaults to `claude`. The other local actors use
 Claude. The same two files accept `codex` with a `model` ID that passes

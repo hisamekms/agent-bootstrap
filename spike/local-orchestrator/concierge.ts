@@ -47,6 +47,8 @@ import {
   startConcierge,
   type ConciergeOptions,
 } from "../../src/local-orchestrator/concierge.ts";
+import type { RecycleReason } from "../../src/local-orchestrator/concierge-recycle.ts";
+import { localConfigFingerprint } from "../../src/local-orchestrator/concierge-actions.ts";
 import {
   openWorkplaceLifeline,
   parseWorkplaceArgs,
@@ -705,6 +707,7 @@ async function launchConcierge(
       store,
       publisher,
       stateDirectory: directory,
+      localConfigFile: join(configDirectory, "local.json"),
       target: repoRoot,
       tryHostCheckRecoverySlot: () => tryLockVmJob(target.env),
       repository: {
@@ -738,15 +741,16 @@ async function launchConcierge(
         | "stopOperatorWrites"
         | "workplaceHandoffDue"
         | "onSandboxStarted"
-      > = {},
+      > & { recycleReason?: RecycleReason } = {},
     ) => {
       setStage("launch or clean up session");
       sessionOptions.signal?.throwIfAborted();
+      const localConcierge = readLayer("local", configDirectory, {
+        ...process.env,
+        MSB_HOME: home,
+      }).concierge;
       const lifetime =
-        readLayer("local", configDirectory, {
-          ...process.env,
-          MSB_HOME: home,
-        }).concierge?.lifetimeMinutes ?? DEFAULT_CONCIERGE_LIFETIME_MINUTES;
+        localConcierge?.lifetimeMinutes ?? DEFAULT_CONCIERGE_LIFETIME_MINUTES;
       return startConcierge(
         {
           host,
@@ -835,6 +839,15 @@ async function launchConcierge(
           ...options,
           ...sessionOptions,
           lifetimeMs: lifetime * 60_000,
+          conciergeActions: localConcierge?.actions ?? [],
+          // Only an operator-started launch can lift a Workplace stop: the
+          // first launch or a Workplace restart, never a lifetime recycle.
+          conciergeActionsLaunch: {
+            operatorStarted:
+              sessionOptions.recycleReason === undefined ||
+              sessionOptions.recycleReason === "manual-retry",
+            file: localConfigFingerprint(join(configDirectory, "local.json")),
+          },
           repoRoot,
           target,
           onLiveBase(current) {

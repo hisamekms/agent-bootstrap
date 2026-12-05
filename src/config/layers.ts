@@ -1,4 +1,10 @@
 import { INTERACTIVE_MAX_LIFETIME_MS } from "../sandbox-runtime.ts";
+import {
+  CONCIERGE_ACTION_GROUPS,
+  isConciergeActionGroup,
+  normalizeConciergeActionGroups,
+  type ConciergeActionGroup,
+} from "../local-orchestrator/concierge-actions.ts";
 import { isOutputLanguage, type OutputLanguage } from "../output-language.ts";
 import {
   checkArtifactsConfig,
@@ -147,7 +153,11 @@ export interface Config {
   review?: { humanPaths: readonly string[] };
   commits?: CommitConvention;
   language?: { output?: OutputLanguage };
-  concierge?: { lifetimeMinutes?: number; baseTreesMaxBytes?: number };
+  concierge?: {
+    lifetimeMinutes?: number;
+    baseTreesMaxBytes?: number;
+    actions?: readonly ConciergeActionGroup[];
+  };
   research?: Partial<ResearchSettings>;
   hostChecks?: readonly HostCheckDeclaration[];
   claude?: Record<string, unknown>;
@@ -702,6 +712,7 @@ function parseConciergeSettings(value: unknown, layer: Layer, next: ConfigFix) {
   const settings = record(value, "concierge", next, [
     "lifetimeMinutes",
     "baseTreesMaxBytes",
+    "actions",
   ]);
   const result: NonNullable<Config["concierge"]> = {};
   if (Object.hasOwn(settings, "lifetimeMinutes")) {
@@ -740,6 +751,28 @@ function parseConciergeSettings(value: unknown, layer: Layer, next: ConfigFix) {
         next,
       );
     result.baseTreesMaxBytes = baseTreesMaxBytes;
+  }
+  if (Object.hasOwn(settings, "actions")) {
+    // Only the human's private file can widen what the Concierge may do.
+    if (layer !== "local")
+      invalid(
+        "concierge.actions",
+        "Allowed only in private local.json. Concierge actions are a private, temporary grant.",
+        next,
+      );
+    const { actions } = settings;
+    if (
+      !Array.isArray(actions) ||
+      actions.length > CONCIERGE_ACTION_GROUPS.length ||
+      !actions.every(isConciergeActionGroup) ||
+      new Set(actions).size !== actions.length
+    )
+      invalid(
+        "concierge.actions",
+        `Expected a list of distinct groups from ${CONCIERGE_ACTION_GROUPS.join(", ")}.`,
+        next,
+      );
+    result.actions = normalizeConciergeActionGroups(actions);
   }
   if (!Object.keys(result).length)
     invalid("concierge", "Expected a Concierge setting.", next);

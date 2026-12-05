@@ -22,6 +22,7 @@ import {
   retryCommand,
   settingLabel,
   statusRepository,
+  validConciergeActions,
   validReviewFindings,
   validRetryOffers,
   validProjectInstructions,
@@ -1127,6 +1128,55 @@ test("Workplace output language protocol checks values, sources and precedence",
     { ...file, extra: true },
   ])
     assert.equal(validOutputLanguageSettings(get, reply), false);
+});
+
+test("Workplace validates Concierge action state, history and stop replies", () => {
+  const get = "concierge.actions";
+  const stop = "concierge.stopActions";
+  const pushes: string[] = [];
+  const methods = createPreviewMethods(
+    ({ method }) => pushes.push(method),
+    () => {},
+  );
+  const view = methods[get]({});
+  const { state, actions } = view;
+  assert.equal(validConciergeActions(get, view), true);
+  assert.equal(actions.length, 2);
+  assert.equal(
+    validConciergeActions(get, {
+      ...view,
+      actions: Array.from({ length: 100 }, () => actions[0]),
+    }),
+    true,
+  );
+  for (const reply of [
+    { ...view, extra: true },
+    { ...view, state: { ...state, extra: true } },
+    { ...view, state: { ...state, source: "config" } },
+    { ...view, state: { ...state, groups: ["other"] } },
+    { ...view, state: { ...state, groups: [] } },
+    { ...view, state: { ...state, enabled: false } },
+    { ...view, state: { ...state, stoppedGroups: ["recovery"] } },
+    { ...view, actions: [{ ...actions[0], action: "task.delete" }] },
+    { ...view, actions: [{ ...actions[0], extra: true }] },
+    { ...view, actions: [{ ...actions[0], basis: "human" }] },
+    { ...view, actions: [{ ...actions[0], outcome: "done" }] },
+    { ...view, actions: [{ ...actions[0], reason: 1 }] },
+    { ...view, actions: Array.from({ length: 101 }, () => actions[0]) },
+  ])
+    assert.equal(validConciergeActions(get, reply), false);
+
+  const stopped = methods[stop]({});
+  assert.deepEqual(stopped, { stopped: true });
+  assert.equal(validConciergeActions(stop, stopped), true);
+  assert.deepEqual(methods[get]({}).state.stoppedGroups, ["recovery"]);
+  assert.equal(validConciergeActions(get, methods[get]({})), true);
+  assert.deepEqual(methods[stop]({}), { stopped: false });
+  assert.deepEqual(pushes, ["activity.changed"]);
+  assert.equal(validConciergeActions(stop, { stopped: false }), true);
+  for (const reply of [{}, { stopped: 1 }, { stopped: true, extra: true }])
+    assert.equal(validConciergeActions(stop, reply), false);
+  assert.equal(validConciergeActions("status", null), true);
 });
 
 test("Workplace project instruction protocol validates versioned text and stale saves", () => {

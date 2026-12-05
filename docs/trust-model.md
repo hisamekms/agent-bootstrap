@@ -21,6 +21,25 @@ Fail closed when the audit write fails. Allowing an action relies on its
 record. Review existing human gates that fall outside the hard stops one at
 a time, each through an ADR or a pull request.
 
+**Temporary exception: Concierge actions.** The operator can delegate some
+human-only Task actions to the Concierge by setting `concierge.actions` in
+the target's private `local.json`
+([ADR 0004](local-orchestrator/adr-0004-concierge-actions.md)). The human
+widens the authority, never an agent: the user layer, the approved project
+declaration and the Concierge cannot set it, and the Concierge VM does not
+mount the configuration directory. With `recovery` on, the Concierge can
+retry a failed Task within its limit, withdraw a failed Task while other
+Tasks in its Goal remain, and confirm its own replacement draft unless it
+keeps a looser policy. The host also wakes
+the Concierge after a Task failure, so a loop without a human (failure,
+signal, recovery) can run. Each action is recorded with its reason before
+the side effect and listed in Workplace, and the operator can stop all of
+them at once. Retry notes, retries beyond the limit, withdrawals that end a
+Goal, Tasks whose failure Workplace asks the operator to investigate,
+replacements touching human-review or caution paths, host checks,
+secrets, credential-leak stops, settings, publication and merging stay with
+the operator.
+
 The human authorizes integration through the trusted host. The host owns
 authoritative task and invocation state, workspaces, approvals, audit events,
 and artifact storage. These stores must live outside writable sandbox storage.
