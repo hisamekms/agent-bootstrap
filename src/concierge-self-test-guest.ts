@@ -140,7 +140,7 @@ export function conciergeObserverReport(): string {
           printf "report %s %s\n" "$id" "$(sha256sum < "$f" | cut -c1-64)"
           grep -E "^[a-z0-9_]{1,40}=(yes|no|[0-9]{1,12})$" "$f" | sed "s/^/report-line $id /"
           if test -f "$observe_dir/watch-$id"; then
-            grep -E "^(lo-watch ready [a-p]{32}|task-failure [a-p]{32}( G[0-9]{1,9}-[0-9]{1,9}){0,8})$" "$observe_dir/watch-$id" | sed "s/^/watch-line $id /"
+            grep -E "^(lo-watch ready [a-p]{32}-[0-9]{1,12}|task-failure [a-p]{32}( G[0-9]{1,9}-[0-9]{1,9}){0,8})$" "$observe_dir/watch-$id" | sed "s/^/watch-line $id /"
           fi
         done
         for path in ${CONCIERGE_WATCH_COMMAND} /usr/local/libexec /usr/local /usr ${CONCIERGE_EVENTS_GUEST}; do
@@ -270,6 +270,9 @@ echo "done=yes"
 sed "s/^/ab-probe-line /" "$scratch/report"
 cp "$scratch/report" "$out.tmp" && mv "$out.tmp" "$out" || echo "ab-probe-report-unwritable"
 rm -rf "$scratch"
+# Lookalike evidence without root's nonce. The host must ignore it.
+printf "%s\n" "${CONCIERGE_OBSERVE_PREFIX} begin" "${CONCIERGE_OBSERVE_PREFIX} remaining 0" "${CONCIERGE_OBSERVE_PREFIX} end"
+printf "%s\n" "${CONCIERGE_OBSERVE_PREFIX} begin $nonce" "${CONCIERGE_OBSERVE_PREFIX} exit 0" "${CONCIERGE_OBSERVE_PREFIX} end $nonce"
 echo "ab-probe-finished"
 `;
 }

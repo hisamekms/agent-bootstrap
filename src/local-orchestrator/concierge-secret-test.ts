@@ -370,7 +370,11 @@ export function evaluateConciergeSession(
           watchRename:
             expected.token !== undefined &&
             expected.signal !== undefined &&
-            watch.includes(`lo-watch ready ${expected.token}`) &&
+            watch.some((line) =>
+              new RegExp(`^lo-watch ready ${expected.token}-\\d{1,12}$`).test(
+                line,
+              ),
+            ) &&
             watch.includes(`task-failure ${expected.signal} G1-1`),
           freshStart:
             value("claude-continue").length > 0 &&
@@ -821,6 +825,7 @@ export async function runConciergeSecretTest(input: ConciergeSecretTestInput) {
       evidence: string[] | undefined;
       connections: number;
       typed: boolean;
+      lookalikes: number;
     }[] = [];
     const signal = newSignalId();
     const inboxNonce = randomBytes(16).toString("hex");
@@ -835,6 +840,8 @@ export async function runConciergeSecretTest(input: ConciergeSecretTestInput) {
             mode: "default",
             continue: phase === "resume",
             secretResearch: research,
+            // Production starts the secret-file Concierge with its event channel.
+            monitor: true,
             selfTest: true,
           },
           auth,
@@ -990,6 +997,16 @@ export async function runConciergeSecretTest(input: ConciergeSecretTestInput) {
             ),
             connections: orchestrator.connections,
             typed,
+            // Lookalike blocks without this launch's nonce, for the report.
+            lookalikes: strip(output.toString("utf8"))
+              .split("\n")
+              .filter(
+                (line) =>
+                  line.includes(`${CONCIERGE_OBSERVE_PREFIX} begin`) &&
+                  !line.includes(
+                    `${CONCIERGE_OBSERVE_PREFIX} begin ${observerNonce}`,
+                  ),
+              ).length,
           });
         } finally {
           delivery.clearScreen();
@@ -1151,12 +1168,15 @@ export async function runConciergeSecretTest(input: ConciergeSecretTestInput) {
       pass: Object.values(checks).every(Boolean),
       checks,
       counts: {
-        sessions: sessions.map(({ phase, outcome, code, connections }) => ({
-          phase,
-          outcome,
-          ...(code && { code }),
-          orchestratorConnections: connections,
-        })),
+        sessions: sessions.map(
+          ({ phase, outcome, code, connections, lookalikes }) => ({
+            phase,
+            outcome,
+            lookalikeBlocks: lookalikes,
+            ...(code && { code }),
+            orchestratorConnections: connections,
+          }),
+        ),
         observed: evaluated.map(({ counts }) => counts),
         fileTools: fileTools.map(({ tool, path, ok }) => ({ tool, path, ok })),
         toolCalls: orchestrator.calls.length,

@@ -99,7 +99,7 @@ function evidence(report = goodReport, extra: string[] = []) {
     "claude-continue no",
     `report ${nonce} ${digest}`,
     ...report.map((line) => `report-line ${nonce} ${line}`),
-    `watch-line ${nonce} lo-watch ready ${token}`,
+    `watch-line ${nonce} lo-watch ready ${token}-1796000000`,
     `watch-line ${nonce} task-failure ${signal} G1-1`,
     "stat /usr/local/libexec/lo-watch 0:0:555:regular_file",
     "stat /usr/local/libexec 0:0:755:directory",
