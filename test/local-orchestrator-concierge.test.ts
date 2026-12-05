@@ -44,6 +44,7 @@ import {
   startConcierge,
   type ConciergeDeps,
 } from "../src/local-orchestrator/concierge.ts";
+import { createConciergeEventChannel } from "../src/local-orchestrator/concierge-events.ts";
 import { exportOrchestrator } from "../src/local-orchestrator/export.ts";
 import { CONCIERGE_RECYCLE_ABORT } from "../src/local-orchestrator/concierge-recycle.ts";
 import {
@@ -291,7 +292,7 @@ test("secret-file continuation needs a local conversation file for /repo", async
   });
 });
 
-test("a distinct Concierge pass allows a fresh secret-file launch and continuation", async () => {
+test("secret-file launches gate Monitor on recovery and continue after Monitor setup fails", async () => {
   await fixture(async (repoRoot, store, target) => {
     const unavailable = async () =>
       assert.fail("Unexpected legacy or scheduled host call");
@@ -301,6 +302,16 @@ test("a distinct Concierge pass allows a fresh secret-file launch and continuati
     const state = userStateDirectory(target.env);
     const variable = "FIXTURE_TOKEN";
     let hostMonitor: unknown;
+    let recovery = true;
+    let failMonitorSetup = false;
+    let resumed = false;
+    let channelAttempts = 0;
+    const monitorAudits: object[] = [];
+    const recordMonitor = store.recordConciergeMonitor.bind(store);
+    store.recordConciergeMonitor = (sessionId, outcome, detail) => {
+      recordMonitor(sessionId, outcome, detail);
+      monitorAudits.push({ outcome, ...detail });
+    };
     const config = conciergeSecretConfig;
     recordConciergeSecretTestPass(config, state, variable, conciergeProfile);
     for (const resources of [{ memoryMiB: 3072 }, { cpus: 3 }])
@@ -396,8 +407,13 @@ test("a distinct Concierge pass allows a fresh secret-file launch and continuati
         return finished;
       },
       async scan() {},
+      createEventChannel(options) {
+        channelAttempts++;
+        if (failMonitorSetup) throw new Error("fixture events setup failure");
+        return createConciergeEventChannel(options);
+      },
       async listen({ secretFile, monitor }) {
-        assert.ok(monitor);
+        assert.equal(Boolean(monitor), recovery && !failMonitorSetup);
         hostMonitor = monitor;
         assert.equal(secretFile?.research, false);
         assert.equal(secretFile?.delivery(), undefined);
@@ -418,11 +434,15 @@ test("a distinct Concierge pass allows a fresh secret-file launch and continuati
           assert.ok(spec && "secretFile" in spec);
           assert.equal(spec.secretFile, true);
           assert.equal("stateVolume" in spec, false);
-          assert.equal(
-            spec.eventsDir,
-            join(dirname(spec.snapshotDir), "events"),
-          );
-          assert.equal((await lstat(spec.eventsDir)).mode & 0o777, 0o755);
+          if (recovery && !failMonitorSetup) {
+            assert.equal(
+              spec.eventsDir,
+              join(dirname(spec.snapshotDir), "events"),
+            );
+            assert.equal((await lstat(spec.eventsDir)).mode & 0o777, 0o755);
+          } else {
+            assert.equal("eventsDir" in spec, false);
+          }
           assert.equal((await lstat(spec.snapshotDir)).mode & 0o777, 0o755);
           assert.equal(
             (await lstat(dirname(spec.snapshotDir))).mode & 0o777,
@@ -457,7 +477,15 @@ test("a distinct Concierge pass allows a fresh secret-file launch and continuati
                 script,
                 /--tools Bash,Read,Grep,Glob,Monitor --model 'claude-model\.1' --permission-mode default/,
               );
-              assert.equal(script.includes("--continue"), reads > 1);
+              assert.equal(script.includes("--continue"), resumed);
+              assert.equal(
+                script.includes("Host events reach you through Monitor"),
+                recovery && !failMonitorSetup,
+              );
+              assert.equal(
+                script.includes("Concierge actions are on for Task recovery"),
+                recovery,
+              );
               assert.equal(script.includes("LO_MOUNT_RESTRICTED"), false);
               assert.equal(script.includes("synthetic-value-"), false);
               assert.equal(script.includes("Use orchestrator research"), false);
@@ -477,19 +505,39 @@ test("a distinct Concierge pass allows a fresh secret-file launch and continuati
         /requires permission mode default/,
       );
     assert.equal(reads, 0);
-    for (const resume of [false, true]) {
+    for (const launch of [
+      { recovery: true, resume: false, failSetup: false },
+      { recovery: true, resume: true, failSetup: false },
+      { recovery: false, resume: false, failSetup: false },
+      { recovery: true, resume: false, failSetup: true },
+    ]) {
+      recovery = launch.recovery;
+      failMonitorSetup = launch.failSetup;
+      resumed = launch.resume;
       const eventChannels: unknown[] = [];
       const result = await startConcierge(deps, {
         repoRoot,
         target,
         model,
-        continue: resume,
-        onEventChannel: (channel) => eventChannels.push(channel),
+        continue: resumed,
+        conciergeActions: recovery ? ["recovery"] : [],
+        onEventChannel: (channel, setupFailed) =>
+          eventChannels.push({ channel, setupFailed }),
       });
       assert.equal(result.exitCode, 0);
-      assert.deepEqual(eventChannels, [hostMonitor, undefined]);
+      const cleanup = { channel: undefined, setupFailed: undefined };
+      assert.deepEqual(
+        eventChannels,
+        !recovery
+          ? [cleanup]
+          : [{ channel: hostMonitor, setupFailed: failMonitorSetup }, cleanup],
+      );
     }
-    assert.equal(new Set(sockets).size, 2);
+    assert.equal(channelAttempts, 3);
+    assert.deepEqual(monitorAudits, [
+      { outcome: "disabled", reason: "setup-failed" },
+    ]);
+    assert.equal(new Set(sockets).size, 4);
     assert.deepEqual(cleaned, sockets);
   });
 });

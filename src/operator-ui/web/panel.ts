@@ -10092,6 +10092,7 @@ const settingsSections = {
 const handoffFailureReasons: Readonly<Record<string, string>> = {
   "monitor-undelivered": "Monitor で届けた知らせが読まれなかったため",
   "monitor-write-failed": "Monitor 用の知らせを書けなかったため",
+  "signal-covered": "ほかの知らせで既に届いていたため",
   "operator-input": "入力中だったため",
   "pending-draft": "未送信の下書きがあるため",
   "screen-untrusted": "端末の画面を確かめられなかったため",

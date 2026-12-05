@@ -9004,11 +9004,12 @@ ${result.tail}`,
       .query<{ watermark: number | null }>(
         `SELECT max(json_extract(data, '$.watermark')) AS watermark FROM events
            WHERE kind = 'concierge.task-failure-signal'
+             AND rowid > ?
              AND (json_extract(data, '$.outcome') = 'delivered'
                OR (json_extract(data, '$.outcome') = 'submitted'
                  AND coalesce(json_extract(data, '$.delivery'), 'paste') = 'paste'))`,
       )
-      .get();
+      .get(grant.rowid);
     return Math.max(grant.rowid, last?.watermark ?? 0);
   }
 
@@ -9067,13 +9068,14 @@ ${result.tail}`,
         const failures = this.#newTaskFailures(floor);
         if (!failures.length)
           throw new OrchestratorStoreError("invalid-transition");
-        refs = failures.slice(0, 8).map(({ ref }) => ref);
+        const listed = failures.slice(0, 20);
+        refs = listed.map(({ ref }) => ref);
         data = {
           delivery: delivery ?? "paste",
           watermark: failures.at(-1)!.rowid,
           tasks: failures.length,
           // Keep the event small. The inbox reads the current failures.
-          taskIds: failures.slice(0, 20).map((failure) => failure.id),
+          taskIds: listed.map(({ id }) => id),
         };
       } else {
         const pending = this.#db
@@ -9118,8 +9120,11 @@ ${result.tail}`,
 
   recordConciergeMonitor(
     sessionId: string,
-    outcome: "armed" | "disarmed",
-    detail: { armedUntil?: string; reason?: "undelivered" | "write-failed" },
+    outcome: "armed" | "disarmed" | "disabled",
+    detail: {
+      armedUntil?: string;
+      reason?: "undelivered" | "write-failed" | "rearm-limit" | "setup-failed";
+    },
   ): void {
     const id = identifier(sessionId);
     const { armedUntil, reason } = fields(detail, ["armedUntil", "reason"]);
@@ -9129,9 +9134,13 @@ ${result.tail}`,
           !Number.isFinite(Date.parse(armedUntil)) ||
           new Date(armedUntil).toISOString() !== armedUntil ||
           reason !== undefined
-        : outcome !== "disarmed" ||
-          armedUntil !== undefined ||
-          (reason !== "undelivered" && reason !== "write-failed")
+        : armedUntil !== undefined ||
+          !(
+            (outcome === "disarmed" &&
+              (reason === "undelivered" || reason === "write-failed")) ||
+            (outcome === "disabled" &&
+              (reason === "rearm-limit" || reason === "setup-failed"))
+          )
     )
       throw new ContractError();
     this.#write((at) => {
@@ -9173,26 +9182,70 @@ ${result.tail}`,
     return this.#read(() => this.#taskFailureSignalDelivered(id, signalId));
   }
 
-  #taskFailureNotice(sessionId: string) {
-    const grant = this.#latestConciergeActionsGrant();
-    if (!grant?.enabled || !grant.groups.includes("recovery")) return;
+  #taskFailureSignal(sessionId: string, signalId: string) {
     const row = this.#db
-      .query<{ data: string }>(
-        `SELECT data FROM events WHERE kind = 'concierge.task-failure-signal'
-           AND session_id = ? AND json_extract(data, '$.outcome') = 'submitted'
-           AND rowid > ?
+      .query<{ rowid: number; data: string }>(
+        `SELECT rowid, data FROM events WHERE kind = 'concierge.task-failure-signal'
+           AND session_id = ? AND json_extract(data, '$.signalId') = ?
          ORDER BY rowid DESC LIMIT 1`,
       )
-      .get(sessionId, grant.rowid);
+      .get(sessionId, signalId);
     if (!row) return;
-    const data = JSON.parse(row.data) as {
-      signalId: string;
-      taskIds: string[];
-      watermark: number;
-      delivery?: "paste" | "monitor";
+    return {
+      rowid: row.rowid,
+      data: JSON.parse(row.data) as {
+        outcome: "pending" | "submitted" | "aborted" | "delivered";
+        taskIds: string[];
+        watermark: number;
+        delivery?: "paste" | "monitor";
+      },
     };
-    // A signal ID is valid for one inbox read, so an old ID cannot be replayed.
-    if (this.#taskFailureSignalDelivered(sessionId, data.signalId)) return;
+  }
+
+  #deliveredTaskFailureWatermark(after: number): number {
+    return (
+      this.#db
+        .query<{ watermark: number | null }>(
+          `SELECT max(json_extract(data, '$.watermark')) AS watermark FROM events
+           WHERE kind = 'concierge.task-failure-signal' AND rowid > ?
+             AND json_extract(data, '$.outcome') = 'delivered'`,
+        )
+        .get(after)?.watermark ?? 0
+    );
+  }
+
+  conciergeTaskFailureSignalCovered(
+    sessionId: string,
+    signalId: string,
+  ): boolean {
+    const id = identifier(sessionId);
+    if (!isLifecycleSignalId(signalId)) throw new ContractError();
+    return this.#read(() => {
+      const signal = this.#taskFailureSignal(id, signalId);
+      if (!signal) return false;
+      const { outcome, watermark } = signal.data;
+      return (
+        outcome === "aborted" ||
+        outcome === "delivered" ||
+        watermark <=
+          this.#deliveredTaskFailureWatermark(
+            this.#latestConciergeActionsGrant()?.rowid ?? 0,
+          )
+      );
+    });
+  }
+
+  #taskFailureNotice(sessionId: string, signalId: string) {
+    const grant = this.#latestConciergeActionsGrant();
+    if (!grant?.enabled || !grant.groups.includes("recovery")) return;
+    const signal = this.#taskFailureSignal(sessionId, signalId);
+    if (!signal || signal.rowid <= grant.rowid) return;
+    const { data } = signal;
+    if (
+      (data.outcome !== "pending" && data.outcome !== "submitted") ||
+      data.watermark <= this.#deliveredTaskFailureWatermark(grant.rowid)
+    )
+      return;
     const tasks = data.taskIds.flatMap((taskId) => {
       const task = this.#task(taskId);
       if (task?.status !== "failed") return [];
@@ -9206,30 +9259,32 @@ ${result.tail}`,
       return [{ id: task.id, ref: task.ref, code: status?.code ?? null }];
     });
     return {
-      notice: freeze({ signalId: data.signalId, tasks }),
+      notice: freeze({ signalId, tasks }),
       watermark: data.watermark,
       delivery: data.delivery,
     };
   }
 
   /**
-   * The latest submitted task-failure signal in this session that the
-   * Concierge has not read yet, with the Tasks it covers that are still failed.
+   * An unsettled task-failure signal in this session, with the Tasks it covers
+   * that are still failed.
    */
-  conciergeTaskFailureNotice(sessionId: string) {
+  conciergeTaskFailureNotice(sessionId: string, signalId: string) {
     const id = identifier(sessionId);
-    return this.#read(() => this.#taskFailureNotice(id)?.notice);
+    if (!isLifecycleSignalId(signalId)) throw new ContractError();
+    return this.#read(() => this.#taskFailureNotice(id, signalId)?.notice);
   }
 
   /**
    * Return the unread notice once and record its delivery. The Concierge
    * matches its ID against the host signal before it acts.
    */
-  takeConciergeTaskFailureNotice(sessionId: string) {
+  takeConciergeTaskFailureNotice(sessionId: string, signalId: string) {
     const id = identifier(sessionId);
-    if (!this.#read(() => this.#taskFailureNotice(id))) return;
+    if (!isLifecycleSignalId(signalId)) throw new ContractError();
+    if (!this.#read(() => this.#taskFailureNotice(id, signalId))) return;
     return this.#write((at) => {
-      const result = this.#taskFailureNotice(id);
+      const result = this.#taskFailureNotice(id, signalId);
       if (!result) return;
       const { notice, watermark, delivery } = result;
       this.#event(
@@ -9246,7 +9301,7 @@ ${result.tail}`,
         },
         { sessionId: id },
       );
-      return notice;
+      return { notice, delivery: delivery ?? "paste" };
     });
   }
 

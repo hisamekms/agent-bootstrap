@@ -111,7 +111,7 @@ test("the Task record groups events by attempt with origins, Concierge reasons a
     "monitor",
   );
   store.recordConciergeTaskFailureSignal(sessionId, signalId, "submitted");
-  assert.ok(store.takeConciergeTaskFailureNotice(sessionId));
+  assert.ok(store.takeConciergeTaskFailureNotice(sessionId, signalId));
 
   // Attempt 2: the Concierge retries with its reason; the environment fails.
   const channel = store.authorizeConciergeAction({

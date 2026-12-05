@@ -291,8 +291,13 @@ function eventFields(kind: unknown, data: Row) {
       };
     case "concierge.monitor":
       return {
-        outcome: known(data.outcome, ["armed", "disarmed"]),
-        reason: known(data.reason, ["undelivered", "write-failed"]),
+        outcome: known(data.outcome, ["armed", "disarmed", "disabled"]),
+        reason: known(data.reason, [
+          "undelivered",
+          "write-failed",
+          "rearm-limit",
+          "setup-failed",
+        ]),
       };
     case "concierge.action-authorized":
       // The reason is model text. Export only its digest and length.

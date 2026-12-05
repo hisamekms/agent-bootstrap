@@ -1773,7 +1773,6 @@ test("secret-file Concierge allows sandboxed shell, repository reads, and one Mo
     "mcp__orchestrator",
     "Bash",
     "Monitor(/usr/local/libexec/lo-watch)",
-    "Bash(/usr/local/libexec/lo-watch)",
     "Read(//repo/**)",
     "Grep(//repo/**)",
     "Glob(//repo/**)",
@@ -4586,8 +4585,10 @@ test("secret-file Concierge arms after audit, then scans the delivered value aft
     },
   );
   const chunks: Buffer[] = [];
+  const { eventsDir: _eventsDir, ...pasteOnly } =
+    secretConciergePlan.sandbox.interactive;
   const run = await host.runConcierge(
-    secretConciergePlan,
+    { sandbox: { ...secretConciergePlan.sandbox, interactive: pasteOnly } },
     id,
     (terminal) =>
       attachSecretConcierge(terminal, (chunk) =>
@@ -4597,6 +4598,7 @@ test("secret-file Concierge arms after audit, then scans the delivered value aft
     { secretFile: secret.channel, secretTest: "passed" },
   );
   assert.equal(run.outcome, "ok");
+  assert.deepEqual(spec?.interactive, pasteOnly);
   assert.deepEqual(chunks, [Buffer.from("ready")]);
   assert.deepEqual(spec?.mounts, [
     {

@@ -47,6 +47,7 @@ export const SIGNAL_ABORT_REASONS = [
   "screen-untrusted",
   "monitor-undelivered",
   "monitor-write-failed",
+  "signal-covered",
 ] as const;
 
 export type SignalAbortReason = (typeof SIGNAL_ABORT_REASONS)[number];
@@ -105,7 +106,10 @@ export interface ConciergeSessionOptions {
   recycleHandoffDue(): HandoffDue | undefined;
   onSession(id: string): void;
   onSandboxStarted(startedAt: number, lifetimeMs: number): void;
-  onEventChannel(channel: ConciergeEventChannel | undefined): void;
+  onEventChannel(
+    channel: ConciergeEventChannel | undefined,
+    setupFailed?: boolean,
+  ): void;
   onTerminalReady(): void;
   onTerminalEnded(): void;
   onRunnerDrain(drain: Promise<void>, lifetimeExpired: boolean): void;
@@ -133,6 +137,7 @@ type Journal = Pick<
       | "conciergeTaskFailureSignalDue"
       | "recordConciergeTaskFailureSignal"
       | "conciergeTaskFailureSignalDelivered"
+      | "conciergeTaskFailureSignalCovered"
     >
   >;
 
@@ -286,6 +291,7 @@ export function createConciergeRecycleController({
             { until: number; baseline: number; handoffAt?: number } | undefined;
           let failureVerifying: { id: string; until: number } | undefined;
           let monitorWaiting: { id: string; until: number } | undefined;
+          let monitorSetupFailed = false;
           let failureRetryAt = 0;
           // One due episode: from a due signal until it is submitted or no
           // longer due.
@@ -456,6 +462,7 @@ export function createConciergeRecycleController({
             id: string,
             reason: "undelivered" | "write-failed",
           ) {
+            monitorWaiting = undefined;
             const code = `monitor-${reason}` as const;
             try {
               store.recordConciergeTaskFailureSignal!(
@@ -467,8 +474,15 @@ export function createConciergeRecycleController({
               );
             } catch {}
             channel?.disarm(reason);
+            clearMonitor();
             failureBlockedSince ??= now();
             showFailureWait(code);
+          }
+
+          function clearMonitor() {
+            try {
+              channel?.clear();
+            } catch {}
           }
 
           function publishMonitor(
@@ -486,17 +500,17 @@ export function createConciergeRecycleController({
               ) ?? [];
             try {
               activeChannel.publish(conciergeEventLine(id, refs));
+              store.recordConciergeTaskFailureSignal!(
+                sessionId!,
+                id,
+                "submitted",
+                undefined,
+                "monitor",
+              );
             } catch {
               abortMonitor(id, "write-failed");
               return;
             }
-            store.recordConciergeTaskFailureSignal!(
-              sessionId!,
-              id,
-              "submitted",
-              undefined,
-              "monitor",
-            );
             monitorWaiting = { id, until: at + monitorDeliveryMs };
           }
 
@@ -505,7 +519,7 @@ export function createConciergeRecycleController({
               !cancelFailureTimer &&
               readyAt !== undefined &&
               endedAt === undefined &&
-              (automaticSignalEnabled || channel) &&
+              (automaticSignalEnabled || channel || monitorSetupFailed) &&
               store.conciergeTaskFailureSignalDue
             )
               cancelFailureTimer = schedule(failurePoll, failurePollMs);
@@ -546,20 +560,32 @@ export function createConciergeRecycleController({
                   abortFailurePaste("echo-unverified");
                 else if (settledEcho) {
                   const { id } = failureVerifying;
-                  next = at + failurePollMs;
                   try {
-                    store.recordConciergeTaskFailureSignal?.(
-                      sessionId,
-                      id,
-                      "submitted",
-                      undefined,
-                      "paste",
-                    );
-                    terminal.submitLifecycleSignal();
-                    failureVerifying = undefined;
-                    failureRetryAt = at + failureSpacingMs;
-                    lastFailureDelivery = "paste";
-                    clearFailureWait();
+                    if (
+                      store.conciergeTaskFailureSignalCovered?.(sessionId, id)
+                    ) {
+                      abortFailurePaste("signal-covered");
+                    } else if (
+                      now() - terminal.activity.lastOutputAt <
+                      echoSettleMs
+                    ) {
+                      if (now() >= failureVerifying.until)
+                        abortFailurePaste("echo-unverified");
+                    } else {
+                      next = at + failurePollMs;
+                      store.recordConciergeTaskFailureSignal?.(
+                        sessionId,
+                        id,
+                        "submitted",
+                        undefined,
+                        "paste",
+                      );
+                      terminal.submitLifecycleSignal();
+                      failureVerifying = undefined;
+                      failureRetryAt = at + failureSpacingMs;
+                      lastFailureDelivery = "paste";
+                      clearFailureWait();
+                    }
                   } catch {
                     abortFailurePaste("submit-failed");
                   }
@@ -570,23 +596,27 @@ export function createConciergeRecycleController({
                   store.conciergeTaskFailureSignalDelivered?.(sessionId, id)
                 ) {
                   monitorWaiting = undefined;
+                  clearMonitor();
                   failureRetryAt = at + failureSpacingMs;
                   lastFailureDelivery = "monitor";
                   clearFailureWait();
                 } else if (at >= until) {
-                  monitorWaiting = undefined;
                   abortMonitor(id, "undelivered");
                 } else {
                   next = at + monitorPollMs;
                 }
               } else if (
-                (automaticSignalEnabled || channel) &&
+                (automaticSignalEnabled || channel || monitorSetupFailed) &&
                 at < handoffOpenAt &&
                 at >= failureRetryAt &&
                 canSignal()
               ) {
                 if (!store.conciergeTaskFailureSignalDue?.()) {
-                  clearFailureWait();
+                  if (
+                    failureBlockReasons.size ||
+                    failureBlockedSince !== undefined
+                  )
+                    clearFailureWait();
                 } else if (channel && channel.armedUntil() !== undefined) {
                   publishMonitor(at, channel);
                   if (monitorWaiting) next = at + monitorPollMs;
@@ -846,9 +876,10 @@ export function createConciergeRecycleController({
                   Math.max(0, open - now()),
                 );
               },
-              onEventChannel(next) {
+              onEventChannel(next, setupFailed = false) {
                 if (endedAt !== undefined) return;
                 channel = next;
+                monitorSetupFailed = setupFailed;
                 startFailurePolling();
               },
               onTerminalReady() {

@@ -79,7 +79,6 @@ export function managedClaudeSettings(
           ? [
               "Bash",
               `Monitor(${CONCIERGE_WATCH_COMMAND})`,
-              `Bash(${CONCIERGE_WATCH_COMMAND})`,
               ...["Read", "Grep", "Glob"].map((tool) => `${tool}(//repo/**)`),
             ]
           : []),

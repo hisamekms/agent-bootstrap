@@ -13,6 +13,7 @@ import {
 } from "../outbound-screen.ts";
 import type { SecretFileDelivery } from "../secret-file.ts";
 import {
+  CONCIERGE_MONITOR_READY_PATTERN,
   ConciergeMonitorError,
   type ConciergeEventChannel,
 } from "./concierge-events.ts";
@@ -139,7 +140,7 @@ export interface HostApiOptions {
   readonly currentMain?: () => Promise<string>;
   readonly scan?: CredentialScanner;
   readonly stateDirectory?: string;
-  readonly monitor?: Pick<ConciergeEventChannel, "acknowledge">;
+  readonly monitor?: Pick<ConciergeEventChannel, "acknowledge" | "delivered">;
   readonly socketPath: string;
   readonly sessionId: string;
   readonly requester: ExecutionRequester;
@@ -218,9 +219,15 @@ const tools = {
     schema({
       monitor: {
         type: "string",
+        pattern: CONCIERGE_MONITOR_READY_PATTERN,
+        description:
+          "Full token-start value from the lo-watch ready line. Send it on every get_inbox while lo-watch is running.",
+      },
+      taskFailureSignal: {
+        type: "string",
         pattern: "^[a-p]{32}$",
         description:
-          "Token from the lo-watch ready line. Send it after you start or restart the lo-watch Monitor.",
+          "ID from a host task-failure signal in the terminal message or Monitor line.",
       },
     }),
   ],
@@ -719,7 +726,7 @@ function prepareTool(
   signal: AbortSignal,
   start: number,
   callId: string,
-  prepared: { monitorToken?: string },
+  prepared: { monitorReady?: string; taskFailureSignal?: string },
 ): () => unknown {
   const { store, sessionId, requester, currentMain, scopeTree } = options;
   const input = fields(args, toolProperties(tool));
@@ -912,10 +919,19 @@ function prepareTool(
       if (Object.hasOwn(input, "monitor")) {
         if (
           typeof input.monitor !== "string" ||
-          !isLifecycleSignalId(input.monitor)
+          input.monitor.length !== 43 ||
+          !new RegExp(CONCIERGE_MONITOR_READY_PATTERN).test(input.monitor)
         )
           throw new ContractError();
-        prepared.monitorToken = input.monitor;
+        prepared.monitorReady = input.monitor;
+      }
+      if (Object.hasOwn(input, "taskFailureSignal")) {
+        if (
+          typeof input.taskFailureSignal !== "string" ||
+          !isLifecycleSignalId(input.taskFailureSignal)
+        )
+          throw new ContractError();
+        prepared.taskFailureSignal = input.taskFailureSignal;
       }
       return () => conciergeInbox({ store, target: "", ...options.inbox });
     case "get_instruction_layers":
@@ -1381,7 +1397,7 @@ async function callTool(
   let tool: Tool | "unknown" | "invalid" = "invalid";
   let code: ToolCode = "ok";
   let run: (() => unknown) | undefined;
-  const prepared: { monitorToken?: string } = {};
+  const prepared: { monitorReady?: string; taskFailureSignal?: string } = {};
   if (options.secretFile && session === "active")
     code = await screenSecretRequest(options.secretFile, params, options.scan);
   try {
@@ -1588,9 +1604,9 @@ async function callTool(
               };
             }
             let monitor;
-            if (prepared.monitorToken !== undefined) {
+            if (prepared.monitorReady !== undefined) {
               try {
-                const ack = options.monitor?.acknowledge(prepared.monitorToken);
+                const ack = options.monitor?.acknowledge(prepared.monitorReady);
                 monitor = ack
                   ? { armed: true, until: ack.armedUntil }
                   : { error: "monitor-unavailable" };
@@ -1603,13 +1619,19 @@ async function callTool(
                 };
               }
             }
-            // Present once after submission. The Concierge matches the ID
-            // against the host signal before acting.
             let taskFailures;
-            try {
-              taskFailures = store.takeConciergeTaskFailureNotice(sessionId);
-            } catch {
-              taskFailures = { error: "read-failed" };
+            if (prepared.taskFailureSignal !== undefined) {
+              try {
+                const result = store.takeConciergeTaskFailureNotice(
+                  sessionId,
+                  prepared.taskFailureSignal,
+                );
+                taskFailures = result?.notice;
+                if (result?.delivery === "monitor")
+                  options.monitor?.delivered();
+              } catch {
+                taskFailures = { error: "read-failed" };
+              }
             }
             serialized = JSON.stringify({
               items: value,

@@ -18,7 +18,9 @@ export {
   conciergeWatchScript,
 } from "../concierge-events-guest.ts";
 
-export const CONCIERGE_MONITOR_ARMED_MS = 28 * 60_000;
+export const CONCIERGE_MONITOR_ARMED_MS = 25 * 60_000;
+export const CONCIERGE_MONITOR_MAX_UNDELIVERED = 3;
+export const CONCIERGE_MONITOR_READY_PATTERN = "^[a-p]{32}-[0-9]{10}$";
 
 export function newSignalId(): string {
   return Array.from(randomBytes(16), (byte) =>
@@ -35,7 +37,6 @@ export function isConciergeEventLine(line: string): boolean {
     kind === "task-failure" &&
     id !== undefined &&
     isLifecycleSignalId(id) &&
-    refs.length <= 8 &&
     refs.every((ref) => taskRefPattern.test(ref))
   );
 }
@@ -46,14 +47,24 @@ export function conciergeEventLine(
 ): string {
   if (refs.some((ref) => /[\r\n]/.test(ref) || !taskRefPattern.test(ref)))
     throw new Error("Invalid Concierge event");
-  const line = ["task-failure", signalId, ...refs.slice(0, 8)].join(" ");
-  if (!isLifecycleSignalId(signalId) || !isConciergeEventLine(line))
+  if (!isLifecycleSignalId(signalId))
     throw new Error("Invalid Concierge event");
+  let line = `task-failure ${signalId}`;
+  // Valid IDs and refs are ASCII, so their character and byte counts agree.
+  for (const ref of refs) {
+    if (line.length + 1 + ref.length > 200) break;
+    line += ` ${ref}`;
+  }
   return line;
 }
 
 export class ConciergeMonitorError extends Error {
-  readonly code: "monitor-token-mismatch" | "audit-unavailable";
+  readonly code:
+    | "monitor-token-mismatch"
+    | "monitor-clock-skew"
+    | "monitor-expired"
+    | "monitor-disabled"
+    | "audit-unavailable";
 
   constructor(code: ConciergeMonitorError["code"]) {
     super(code);
@@ -66,9 +77,11 @@ type DisarmReason = "undelivered" | "write-failed";
 export interface ConciergeEventChannel {
   readonly dir: string;
   armedUntil(): number | undefined;
-  acknowledge(token: string): { armedUntil: string };
+  acknowledge(ready: string): { armedUntil: string };
   disarm(reason: DisarmReason): void;
+  delivered(): void;
   publish(line: string): void;
+  clear(): void;
 }
 
 export function createConciergeEventChannel({
@@ -101,15 +114,27 @@ export function createConciergeEventChannel({
 
   write("token", token);
   let until: number | undefined;
+  let undelivered = 0;
+  let disabled = false;
   return {
     dir,
     armedUntil() {
       return until !== undefined && now() < until ? until : undefined;
     },
-    acknowledge(received) {
-      if (received !== token)
+    acknowledge(ready) {
+      if (disabled) throw new ConciergeMonitorError("monitor-disabled");
+      if (
+        ready.length !== 43 ||
+        !new RegExp(CONCIERGE_MONITOR_READY_PATTERN).test(ready) ||
+        ready.slice(0, 32) !== token
+      )
         throw new ConciergeMonitorError("monitor-token-mismatch");
-      const next = now() + CONCIERGE_MONITOR_ARMED_MS;
+      const at = now();
+      const start = Number(ready.slice(33)) * 1000;
+      if (start > at + 60_000)
+        throw new ConciergeMonitorError("monitor-clock-skew");
+      const next = Math.min(start, at) + CONCIERGE_MONITOR_ARMED_MS;
+      if (next <= at) throw new ConciergeMonitorError("monitor-expired");
       const armedUntil = new Date(next).toISOString();
       try {
         store.recordConciergeMonitor(sessionId, "armed", { armedUntil });
@@ -125,11 +150,29 @@ export function createConciergeEventChannel({
       try {
         store.recordConciergeMonitor(sessionId, "disarmed", { reason });
       } catch {}
+      if (
+        reason === "undelivered" &&
+        !disabled &&
+        ++undelivered >= CONCIERGE_MONITOR_MAX_UNDELIVERED
+      ) {
+        disabled = true;
+        try {
+          store.recordConciergeMonitor(sessionId, "disabled", {
+            reason: "rearm-limit",
+          });
+        } catch {}
+      }
+    },
+    delivered() {
+      undelivered = 0;
     },
     publish(line) {
       if (!isConciergeEventLine(line))
         throw new Error("Invalid Concierge event");
       write("latest", `${line}\n`);
+    },
+    clear() {
+      write("latest", "");
     },
   };
 }

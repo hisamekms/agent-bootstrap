@@ -43,9 +43,13 @@ test("the Concierge channel atomically replaces latest with validated host event
   assert.equal(statSync(dir).mode & 0o777, 0o755);
   assert.equal(statSync(join(dir, "token")).mode & 0o777, 0o644);
   assert.equal(readFileSync(join(dir, "token"), "utf8"), token);
-  const refs = Array.from({ length: 9 }, (_, i) => `G1-${i + 1}`);
+  const refs = Array.from({ length: 35 }, (_, i) => `G1-${i + 1}`);
   const line = conciergeEventLine(id, refs);
-  assert.equal(line, `task-failure ${id} ${refs.slice(0, 8).join(" ")}`);
+  const included = line.split(" ").slice(2);
+  assert.ok(included.length > 8);
+  assert.deepEqual(included, refs.slice(0, included.length));
+  assert.ok(Buffer.byteLength(line) <= 200);
+  assert.ok(Buffer.byteLength(`${line} ${refs[included.length]}`) > 200);
   assert.equal(isConciergeEventLine(line), true);
   channel.publish(line);
   const latest = join(dir, "latest");
@@ -74,11 +78,13 @@ test("the Concierge channel atomically replaces latest with validated host event
     () => conciergeEventLine("invalid", []),
     /Invalid Concierge event/,
   );
+  channel.clear();
+  assert.equal(readFileSync(latest, "utf8"), "");
   assert.deepEqual(readdirSync(dir).sort(), ["latest", "token"]);
 });
 
-test("arming is audited before it takes effect and expires after 28 minutes", (t) => {
-  let now = 1_000;
+test("arming is audited and bounded by the watcher start and host clock", (t) => {
+  let now = 1_700_000_000_000;
   let failAudit = true;
   const journal: object[] = [];
   const channel = createConciergeEventChannel({
@@ -86,7 +92,6 @@ test("arming is audited before it takes effect and expires after 28 minutes", (t
     sessionId: "session",
     store: {
       recordConciergeMonitor(session, outcome, detail) {
-        assert.equal(channel.armedUntil(), undefined);
         if (failAudit) throw new Error("audit write failed");
         journal.push({ session, outcome, ...detail });
       },
@@ -94,39 +99,46 @@ test("arming is audited before it takes effect and expires after 28 minutes", (t
     now: () => now,
     token,
   });
-  assert.throws(() => channel.acknowledge(id), {
+  const ready = (at: number, value = token) =>
+    `${value}-${Math.floor(at / 1000)}`;
+  const start = now;
+  assert.throws(() => channel.acknowledge(ready(start, id)), {
     code: "monitor-token-mismatch",
   });
-  assert.throws(() => channel.acknowledge(token), {
+  assert.throws(() => channel.acknowledge(ready(start + 61_000)), {
+    code: "monitor-clock-skew",
+  });
+  assert.throws(() => channel.acknowledge(ready(start)), {
     code: "audit-unavailable",
   });
   assert.equal(channel.armedUntil(), undefined);
+  assert.deepEqual(journal, []);
   failAudit = false;
-  const until = now + CONCIERGE_MONITOR_ARMED_MS;
+
+  const until = start + CONCIERGE_MONITOR_ARMED_MS;
   const armedUntil = new Date(until).toISOString();
-  assert.deepEqual(channel.acknowledge(token), { armedUntil });
+  assert.deepEqual(channel.acknowledge(ready(start)), { armedUntil });
+  now += 120_000;
+  assert.deepEqual(channel.acknowledge(ready(start)), { armedUntil });
   assert.equal(channel.armedUntil(), until);
   now = until;
   assert.equal(channel.armedUntil(), undefined);
-  channel.acknowledge(token);
-  channel.disarm("undelivered");
-  assert.equal(channel.armedUntil(), undefined);
+  assert.throws(() => channel.acknowledge(ready(start)), {
+    code: "monitor-expired",
+  });
   assert.deepEqual(journal, [
     { session: "session", outcome: "armed", armedUntil },
-    {
-      session: "session",
-      outcome: "armed",
-      armedUntil: new Date(until + CONCIERGE_MONITOR_ARMED_MS).toISOString(),
-    },
-    { session: "session", outcome: "disarmed", reason: "undelivered" },
+    { session: "session", outcome: "armed", armedUntil },
   ]);
-  channel.acknowledge(token);
+
+  channel.acknowledge(ready(now + 60_000));
+  assert.equal(channel.armedUntil(), now + CONCIERGE_MONITOR_ARMED_MS);
   failAudit = true;
   channel.disarm("write-failed");
   assert.equal(channel.armedUntil(), undefined);
 });
 
-test("lo-watch emits readiness and each new valid line, without replay", async (t) => {
+test("lo-watch emits readiness, the seeded event and each changed valid line", async (t) => {
   const dir = directory(t);
   assert.ok(!conciergeWatchScript.includes("'"));
   execFileSync("/bin/sh", ["-n"], { input: conciergeWatchScript });
@@ -135,7 +147,7 @@ test("lo-watch emits readiness and each new valid line, without replay", async (
     script,
     conciergeWatchScript
       .replaceAll("/lo-events", dir)
-      .replace("sleep 2", "sleep 0.1"),
+      .replace("sleep 2", "echo polled; sleep 0.1"),
   );
   assert.throws(() => execFileSync("/bin/sh", [script]), {
     status: 1,
@@ -146,7 +158,9 @@ test("lo-watch emits readiness and each new valid line, without replay", async (
     writeFileSync(join(dir, "temp"), line + "\n");
     renameSync(join(dir, "temp"), join(dir, "latest"));
   };
-  publish(conciergeEventLine("c".repeat(32), []));
+  const seeded = conciergeEventLine("c".repeat(32), []);
+  publish(seeded);
+  const start = Math.floor(Date.now() / 1000);
   const child = spawn("/bin/sh", [script], {
     stdio: ["ignore", "pipe", "ignore"],
   });
@@ -158,21 +172,36 @@ test("lo-watch emits readiness and each new valid line, without replay", async (
     await exited;
   });
   const seen: string[] = [];
-  createInterface({ input: child.stdout }).on("line", (line) =>
-    seen.push(line),
-  );
-  async function waitFor(count: number) {
-    for (let i = 0; seen.length < count && i < 100; i++) await delay(20);
-    assert.equal(seen.length, count);
+  let polls = 0;
+  createInterface({ input: child.stdout }).on("line", (line) => {
+    if (line === "polled") polls++;
+    else seen.push(line);
+  });
+  async function waitForPolls(count: number) {
+    for (let i = 0; polls < count && i < 100; i++) await delay(20);
+    assert.ok(polls >= count);
   }
-  await waitFor(1);
-  await delay(250);
-  assert.deepEqual(seen, [`lo-watch ready ${token}`]);
-  const newLine = conciergeEventLine(id, ["G1-2"]);
+  await waitForPolls(2);
+  const ready = seen[0]!;
+  assert.match(ready, new RegExp(`^lo-watch ready ${token}-[0-9]{10}$`));
+  const epoch = Number(ready.slice(-10));
+  assert.ok(epoch >= start && epoch <= Math.floor(Date.now() / 1000));
+  assert.deepEqual(seen, [ready, seeded]);
+  const newLine = conciergeEventLine(
+    id,
+    Array.from({ length: 20 }, (_, i) => `G1-${i + 1}`),
+  );
   publish(newLine);
-  await waitFor(2);
-  await delay(250);
-  publish(`invalid\n${newLine}`);
-  await delay(250);
-  assert.deepEqual(seen, [`lo-watch ready ${token}`, newLine]);
+  await waitForPolls(polls + 2);
+  assert.deepEqual(seen, [ready, seeded, newLine]);
+
+  for (const bad of [
+    `invalid\n${newLine}`,
+    `task-failure ${id}` + " G123456789-123456789".repeat(10),
+    "",
+  ]) {
+    publish(bad);
+    await waitForPolls(polls + 2);
+    assert.deepEqual(seen, [ready, seeded, newLine]);
+  }
 });

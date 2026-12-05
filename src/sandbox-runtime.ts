@@ -84,7 +84,7 @@ export type InteractiveSpec = InteractiveChannels &
       }
     | {
         readonly secretFile: true;
-        readonly eventsDir: string;
+        readonly eventsDir?: string;
         readonly stateVolume?: never;
       }
   );

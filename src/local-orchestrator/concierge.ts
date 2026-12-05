@@ -243,6 +243,7 @@ export interface ConciergeDeps {
   readonly retainSecret?: Parameters<typeof withActorSecret>[7];
   readonly readSecret?: Parameters<typeof withActorSecret>[6];
   readonly openSecretDelivery?: typeof openSecretFileDelivery;
+  readonly createEventChannel?: typeof createConciergeEventChannel;
   readonly attachConsole?: typeof attachConciergeConsole;
   readonly recordSecretRefusal?: (
     invocationId: string,
@@ -305,6 +306,7 @@ export interface ConciergeOptions {
   readonly terminal?: ConciergeTerminalHub;
   readonly onEventChannel?: (
     channel: ConciergeEventChannel | undefined,
+    setupFailed?: boolean,
   ) => void;
   readonly onTerminalReady?: () => void;
   readonly onTerminalEnded?: () => void;
@@ -1018,13 +1020,6 @@ export async function startConcierge(
       await mkdir(mountDir);
       await chmod(mountDir, 0o755);
     }
-    const channel = conciergeVariable
-      ? createConciergeEventChannel({
-          dir: join(snapshotDir, "events"),
-          sessionId,
-          store,
-        })
-      : undefined;
     const liveOptions: LiveBaseOptions = {
       sessionId,
       targetDir: target.directory,
@@ -1260,6 +1255,26 @@ export async function startConcierge(
       options.conciergeActions ?? config.concierge?.actions ?? [],
       options.conciergeActionsLaunch,
     );
+    const recoveryActions =
+      actions.enabled && actions.groups.includes("recovery");
+    let channel: ConciergeEventChannel | undefined;
+    let monitorSetupFailed = false;
+    if (conciergeVariable && recoveryActions) {
+      try {
+        channel = (deps.createEventChannel ?? createConciergeEventChannel)({
+          dir: join(snapshotDir, "events"),
+          sessionId,
+          store,
+        });
+      } catch {
+        monitorSetupFailed = true;
+        try {
+          store.recordConciergeMonitor(sessionId, "disabled", {
+            reason: "setup-failed",
+          });
+        } catch {}
+      }
+    }
     if (actions.enabled)
       deps.note?.(
         `Concierge actions are on (${actions.groups.join(", ")}). Workplace lists each action and can stop them.`,
@@ -1349,7 +1364,8 @@ export async function startConcierge(
         ...options,
         mode,
         outputLanguage: outputLanguage?.language,
-        recoveryActions: actions.enabled && actions.groups.includes("recovery"),
+        recoveryActions,
+        monitor: channel !== undefined,
         secretResearch,
       },
       conciergeAuth,
@@ -1417,7 +1433,8 @@ export async function startConcierge(
       researchCallerDeadline = performance.now() + lifetime;
       options.onSandboxStarted?.(sandboxStartedAt, lifetime);
       options.signal?.throwIfAborted();
-      if (channel) options.onEventChannel?.(channel);
+      if (channel || monitorSetupFailed)
+        options.onEventChannel?.(channel, monitorSetupFailed);
       return host.runConcierge(
         {
           sandbox: {
@@ -1431,8 +1448,11 @@ export async function startConcierge(
             interactive: {
               vsock: { hostPath: socket, port: CONCIERGE_MCP_PORT },
               snapshotDir: mountDir,
-              ...(channel
-                ? { secretFile: true, eventsDir: channel.dir }
+              ...(conciergeVariable
+                ? {
+                    secretFile: true,
+                    ...(channel && { eventsDir: channel.dir }),
+                  }
                 : { stateVolume }),
             },
           },

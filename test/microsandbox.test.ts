@@ -2479,6 +2479,21 @@ test("secret Concierge digest covers the read-only event mount and validates its
       `${secretSocket}:${SECRET_FILE_PORT}`,
     ]),
   );
+  const { eventsDir: _eventsDir, ...pasteOnly } = spec.interactive;
+  assert.equal(
+    runtime.netRuleDigest({ ...spec, interactive: pasteOnly }),
+    digestNetworkArgs([
+      ...networkArgs(gateway),
+      "--vsock",
+      `${interactive.vsock.hostPath}:5000`,
+      "--mount-dir",
+      `${snapshotDir}:/repo:ro`,
+      "--mount-dir",
+      `${config}:/mnt/claude`,
+      "--vsock",
+      `${secretSocket}:${SECRET_FILE_PORT}`,
+    ]),
+  );
 });
 
 test("secret Concierge opens only the audited interactive mount and socket channels", async (t) => {

@@ -8466,6 +8466,19 @@ test("Workplace shows the managed recycle banner and persistent results", async 
     /Concierge に失敗の知らせを届けられていません（端末で入力していたため、未送信の下書きがあるため）。/,
   );
   assert.doesNotMatch(notice.visibleText, /5 分以上|pending-draft/);
+  concierge = { ...concierge, monitor: { armed: true, armedUntil: at } };
+  await host.refresh();
+  assert.match(
+    notice.visibleText,
+    /失敗の知らせは Monitor で届けます（.+ まで待ち受け）。/,
+  );
+  concierge = { ...concierge, monitor: { armed: false } };
+  await host.refresh();
+  assert.match(
+    notice.visibleText,
+    /Concierge の Monitor が止まっています。失敗の知らせは端末への貼り付けで届けます。/,
+  );
+  assert.doesNotMatch(notice.visibleText, /まで待ち受け/);
   concierge = { ...concierge, taskFailureSignalStuckSince: at };
   await host.refresh();
   assert.match(notice.visibleText, /から 5 分以上届けられていません/);

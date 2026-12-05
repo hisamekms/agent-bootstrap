@@ -455,6 +455,8 @@ test("exports only recognized Concierge signal reason codes", () => {
       armedUntil: new Date().toISOString(),
     });
     store.recordConciergeMonitor(id, "disarmed", { reason: "undelivered" });
+    store.recordConciergeMonitor(id, "disabled", { reason: "rearm-limit" });
+    store.recordConciergeMonitor(id, "disabled", { reason: "setup-failed" });
 
     const { Database } = createRequire(import.meta.url)("bun:sqlite");
     const raw = new Database(db);
@@ -545,6 +547,12 @@ test("exports only recognized Concierge signal reason codes", () => {
       },
       { kind: "concierge.monitor", outcome: "armed", reason: null },
       { kind: "concierge.monitor", outcome: "disarmed", reason: "undelivered" },
+      { kind: "concierge.monitor", outcome: "disabled", reason: "rearm-limit" },
+      {
+        kind: "concierge.monitor",
+        outcome: "disabled",
+        reason: "setup-failed",
+      },
       {
         kind: "concierge.signal-blocked",
         signal: null,

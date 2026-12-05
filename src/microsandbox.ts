@@ -568,7 +568,7 @@ function interactiveArgs(spec: SandboxSpec): string[] {
   for (const path of [
     hostPath,
     snapshotDir,
-    ...("secretFile" in interactive ? [interactive.eventsDir] : []),
+    ...("eventsDir" in interactive ? [interactive.eventsDir] : []),
   ])
     if (
       typeof path !== "string" ||
@@ -580,11 +580,13 @@ function interactiveArgs(spec: SandboxSpec): string[] {
   if (Buffer.byteLength(hostPath) >= 100 || port < 1024) invalid();
   boundedInteger(port, 65_535);
   if ("secretFile" in interactive) {
+    const { eventsDir } = interactive;
     if (
       interactive.secretFile !== true ||
       "stateVolume" in interactive ||
-      dirname(interactive.eventsDir) !== dirname(snapshotDir) ||
-      interactive.eventsDir === snapshotDir ||
+      (eventsDir !== undefined &&
+        (dirname(eventsDir) !== dirname(snapshotDir) ||
+          eventsDir === snapshotDir)) ||
       spec.claude !== true ||
       spec.provider !== undefined ||
       spec.debugMounts !== undefined ||
@@ -597,7 +599,7 @@ function interactiveArgs(spec: SandboxSpec): string[] {
       invalid();
     return [
       ...conciergeInteractiveArgs(hostPath, port, snapshotDir),
-      ...conciergeEventsArgs(interactive.eventsDir),
+      ...(eventsDir === undefined ? [] : conciergeEventsArgs(eventsDir)),
     ];
   }
   if ("eventsDir" in interactive) invalid();
@@ -729,7 +731,7 @@ function checkInteractivePaths(spec: InteractiveSpec): void {
   if (spec.secretFile === true) {
     checkDir(dirname(snapshotDir), 0o700);
     checkDir(snapshotDir, 0o755);
-    checkDir(spec.eventsDir, 0o755);
+    if (spec.eventsDir !== undefined) checkDir(spec.eventsDir, 0o755);
   } else {
     checkDir(snapshotDir, 0o700);
   }
