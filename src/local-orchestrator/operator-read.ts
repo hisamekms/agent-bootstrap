@@ -1,4 +1,8 @@
-import { guestOutputForOperator } from "../guest-output.ts";
+import {
+  GUEST_OUTPUT_DISPLAY_LINES,
+  guestOutputForOperator,
+  parseGuestOutputRecord,
+} from "../guest-output.ts";
 import {
   readActorFailure,
   readActorFailures,
@@ -64,6 +68,7 @@ import {
   environmentUpdateOutOfScopeNext,
   failureGuide,
   failureLabel,
+  failureReason,
   researcherUnavailable,
   verificationInfrastructureReason,
   workerNoChangesReason,
@@ -110,7 +115,9 @@ import {
   type GoalDiscardBinding,
   type OrchestratorStore,
   type ScopeOverlap,
+  type TaskTimelineEvent,
 } from "./store.ts";
+import type { PackageDiffSummary } from "../environments/lock.ts";
 
 type ProposalDetails = NonNullable<
   ReturnType<OrchestratorStore["getProposalDetails"]>
@@ -2245,6 +2252,7 @@ async function readVerificationHistory(
     steps: readonly VerificationStepResult[] | undefined;
     failedStep: string | undefined;
     retry: number;
+    at: string;
     round: VerificationRound;
   }[] = [];
   for (let retry = 0; retry <= retries; retry++) {
@@ -2266,6 +2274,7 @@ async function readVerificationHistory(
         steps: finished.steps,
         failedStep: finished.failedStep,
         retry,
+        at: finished.at,
         round: {
           round: results.length + 1,
           verdict:
@@ -2325,7 +2334,17 @@ async function readVerificationHistory(
           VERIFICATION_NOTE_LIMIT_BYTES,
         )
       : undefined;
-  return { verificationRounds, ...(verificationNote && { verificationNote }) };
+  return {
+    verificationRounds,
+    ...(verificationNote && { verificationNote }),
+    verificationTimeline: results
+      .slice(-verificationRoundLimit)
+      .map(({ retry, at, round }) => ({
+        attempt: retry + 1,
+        at,
+        round: round.round,
+      })),
+  };
 }
 
 type ActorFailureDisplay = ActorFailure & { label: string };
@@ -2494,9 +2513,29 @@ export async function readOperatorTask(
       scopeGrants.length = 0;
     }
   }
+  const { verificationTimeline, ...verificationDetail } = verification;
+  const timeline = await readTaskTimeline(store, directory, {
+    id: task.id,
+    status: task.status,
+    ...(task.supersedes && { supersedesRef: task.supersedes.ref }),
+    ...(task.retired?.kind === "superseded" && {
+      replacementRef: task.retired.replacement.ref,
+    }),
+    ...(task.environment && {
+      updatePackages: task.environment.update.packages,
+    }),
+    verification: verificationTimeline,
+    retryNotes: new Set(
+      retryHistory
+        .filter(({ note }) => note !== null)
+        .map(({ attempt }) => attempt),
+    ),
+    scan,
+  });
   return {
     ...detail,
     retryHistory,
+    timeline,
     ...(scopeGrants.length && { scopeGrants, scopeGrantsOmitted }),
     ...(supersedeDraft && { supersedeDraft }),
     ...(failure && {
@@ -2514,7 +2553,7 @@ export async function readOperatorTask(
         }),
       },
     }),
-    ...verification,
+    ...verificationDetail,
     ...(executorFailure && { executorFailure }),
     ...(hostChecks.length && { hostChecks }),
     ...(hostCheckCarryOvers.length && { hostCheckCarryOvers }),
@@ -2747,4 +2786,571 @@ function limitProblems<T>(problems: T[]): T[] {
     return bytes > 768 * 1024;
   });
   return limit < 0 ? problems : problems.slice(0, limit);
+}
+
+/** A dot in the Task record: what kind of milestone it is. */
+export type TimelineTone =
+  "failed" | "success" | "waiting" | "concierge" | "neutral";
+
+/** One human-relevant milestone. Every text is host-authored except `reason`. */
+export type TaskTimelineEntry = {
+  at: string;
+  tone: TimelineTone;
+  text: string;
+  note?: string;
+  /** The Concierge's own words for its action: screened, escaped model text. */
+  reason?: string;
+  reasonWithheld?: true;
+  /** Screened guest output under an environment failure. */
+  output?: {
+    path: string;
+    lines: number;
+    tail?: string;
+    withheld?: true;
+    truncated?: true;
+  };
+  /** The round in `verificationRounds` whose result belongs here. */
+  verificationRound?: number;
+  /** The `retryHistory` attempt whose instruction belongs here. */
+  retryNote?: number;
+};
+
+export type TaskTimelineAttempt = {
+  attempt: number;
+  startedAt: string;
+  origin: "operator" | "concierge" | "host" | "supersede" | "plan";
+  beyondLimit?: true;
+  outcome: "failed" | "succeeded" | "cancelled" | "active" | "interrupted";
+  summary: string;
+  failureCode?: string;
+  events: TaskTimelineEntry[];
+};
+
+export type TaskTimeline = { attempts: TaskTimelineAttempt[] };
+
+export type TaskTimelineInputs = {
+  events: readonly TaskTimelineEvent[];
+  status: Task["status"];
+  supersedesRef?: string;
+  replacementRef?: string;
+  updatePackages?: readonly string[] | "all";
+  verification?: readonly { attempt: number; at: string; round: number }[];
+  retryNotes?: ReadonlySet<number>;
+  /** Screened guest output by event id of the failed environment step. */
+  outputs?: ReadonlyMap<string, NonNullable<TaskTimelineEntry["output"]>>;
+  /** Screened Concierge reasons by authorization event id; null is withheld. */
+  reasons?: ReadonlyMap<string, string | null>;
+};
+
+const timelineWaitReasons: Readonly<Record<string, string>> = {
+  "operator-active": "あなたが 2 分以内に入力していたため",
+  "output-active": "Concierge が出力中だったため",
+  "concierge-executing": "Concierge の依頼した実行が動いていたため",
+  "signal-failed": "知らせの準備に失敗したため",
+  "operator-input": "あなたが入力していたため",
+  "pending-draft": "未送信の下書きがあったため",
+  "screen-untrusted": "端末の画面を確かめられなかったため",
+  "dialog-visible": "端末にダイアログが出ていたため",
+  "dialog-marker": "端末にダイアログが出ていたため",
+  "input-not-empty": "入力欄に文字が残っていたため",
+  "echo-unverified": "入力が反映されたか確かめられなかったため",
+  "terminal-unavailable": "端末を使えなかったため",
+  "handoff-unavailable": "handoff を使えなかったため",
+  cutoff: "自動で頼める時刻を過ぎたため",
+  "paste-failed": "端末に貼り付けられなかったため",
+  "submit-failed": "端末から送信できなかったため",
+  "session-ended": "端末のセッションが終了したため",
+  synchronizing: "端末を同期していたため",
+  "input-box-missing": "入力欄を見つけられなかったため",
+  "cursor-outside-input": "カーソルが入力欄の外にあったため",
+  "input-cursor-unverified": "入力欄のカーソルを確かめられなかったため",
+};
+
+const conciergeActionLabels: Readonly<Record<string, string>> = {
+  "task.retry": "やり直し",
+  "task.withdraw": "取り下げ",
+  "task.supersede": "置き換え",
+};
+
+function timelineText(value: unknown, limit = 200) {
+  if (typeof value !== "string") return "";
+  const text = escapeTerminalControls(value).replace(/\s+/g, " ").trim();
+  return Array.from(text).length > limit
+    ? `${Array.from(text).slice(0, limit).join("")}…`
+    : text;
+}
+
+function packageDiffNote(value: unknown) {
+  if (!value || typeof value !== "object") return;
+  const diff = value as PackageDiffSummary;
+  if (!Array.isArray(diff.changed) || !diff.totals) return;
+  const parts = [
+    ...diff.changed.map(
+      ({ name, from, to }) => `${name} ${from.join(", ")} → ${to.join(", ")}`,
+    ),
+    ...diff.added.map((name) => `追加 ${name}`),
+    ...diff.removed.map((name) => `削除 ${name}`),
+  ];
+  const total = diff.totals.changed + diff.totals.added + diff.totals.removed;
+  if (!total) return "依存の変更はない";
+  const shown = parts.slice(0, 3).map((part) => timelineText(part, 120));
+  return total > shown.length
+    ? `${shown.join("、")}、ほか ${total - shown.length} 件`
+    : shown.join("、");
+}
+
+function hostCheckOutcome(data: Readonly<Record<string, unknown>>) {
+  if (data.interrupted === true) return "中断された";
+  if (data.timedOut === true) return "時間切れ";
+  if (data.tampered === true) return "改変を検出";
+  if (typeof data.failure === "string") return timelineText(data.failure, 80);
+  if (typeof data.signal === "string") return timelineText(data.signal, 40);
+  if (typeof data.exitStatus === "number")
+    return `終了コード ${data.exitStatus}`;
+}
+
+type DraftAttempt = TaskTimelineAttempt & {
+  entries: (TaskTimelineEntry & { order: number })[];
+  output?: NonNullable<TaskTimelineEntry["output"]>;
+  lastStatus?: { status: unknown; code: unknown };
+  closed?: "withdrawn" | "superseded";
+};
+
+/**
+ * One Task's record grouped by attempt: newest attempt first, events within
+ * an attempt oldest first. Only milestones a person acts on are kept.
+ */
+export function taskTimeline(inputs: TaskTimelineInputs): TaskTimeline {
+  const attempts: DraftAttempt[] = [];
+  let order = 0;
+  const merged = new Set<string>();
+  for (const { kind, data } of inputs.events) {
+    const origin = data.origin as { authorization?: unknown } | undefined;
+    if (
+      (kind === "task.retried" ||
+        kind === "task.withdrawn" ||
+        kind === "task.superseded") &&
+      typeof origin?.authorization === "string"
+    )
+      merged.add(origin.authorization);
+  }
+  const start = (
+    at: string,
+    attempt: number,
+    origin: TaskTimelineAttempt["origin"],
+  ) => {
+    const draft: DraftAttempt = {
+      attempt,
+      startedAt: at,
+      origin,
+      outcome: "active",
+      summary: "",
+      events: [],
+      entries: [],
+    };
+    attempts.push(draft);
+    return draft;
+  };
+  const current = (at: string) =>
+    attempts.at(-1) ??
+    start(at, 1, inputs.supersedesRef ? "supersede" : "plan");
+  const add = (at: string, entry: Omit<TaskTimelineEntry, "at">) => {
+    const target = current(at);
+    const item = { at, ...entry, order: order++ };
+    target.entries.push(item);
+    return item;
+  };
+  const reasonFields = (authorization: unknown) => {
+    if (typeof authorization !== "string") return {};
+    const reason = inputs.reasons?.get(authorization);
+    if (reason === undefined) return {};
+    return reason === null ? { reasonWithheld: true as const } : { reason };
+  };
+  const packages =
+    inputs.updatePackages === "all"
+      ? "すべて"
+      : inputs.updatePackages?.map((name) => timelineText(name, 80)).join(", ");
+  for (const event of inputs.events) {
+    const { at, kind, data } = event;
+    switch (kind) {
+      case "task.registered":
+      case "task.auto-registered": {
+        const draft = attempts.length
+          ? current(at)
+          : start(at, 1, inputs.supersedesRef ? "supersede" : "plan");
+        draft.startedAt = at;
+        add(at, {
+          tone: "neutral",
+          text: inputs.supersedesRef
+            ? `${inputs.supersedesRef} の置き換えとして登録した`
+            : "計画から登録した",
+        });
+        break;
+      }
+      case "task.retried": {
+        const retries =
+          typeof data.retries === "number" && Number.isSafeInteger(data.retries)
+            ? data.retries
+            : attempts.length;
+        const source = data.origin as
+          { kind?: unknown; authorization?: unknown } | undefined;
+        const by =
+          source?.kind === "actor"
+            ? "concierge"
+            : source?.kind === "host"
+              ? "host"
+              : "operator";
+        const draft = start(at, retries + 1, by);
+        if (data.beyondLimit === true) draft.beyondLimit = true;
+        add(at, {
+          tone: by === "concierge" ? "concierge" : "neutral",
+          text:
+            by === "concierge"
+              ? "Concierge がやり直しを始めた"
+              : by === "host"
+                ? "自動でやり直した"
+                : "やり直しを始めた",
+          ...(data.beyondLimit === true
+            ? { note: "回数の上限を超えたやり直し。予算は戻した。" }
+            : by === "host" && typeof data.lockConflictProposal === "string"
+              ? { note: "統合の衝突のため、新しい main でやり直した" }
+              : {}),
+          ...(by === "concierge" && reasonFields(source?.authorization)),
+          ...(inputs.retryNotes?.has(retries) && { retryNote: retries }),
+        });
+        break;
+      }
+      case "task.status": {
+        const draft = current(at);
+        // A retry first sets the Task back to registered; that ends nothing.
+        if (
+          data.status === "failed" ||
+          data.status === "succeeded" ||
+          data.status === "cancelled"
+        )
+          draft.lastStatus = { status: data.status, code: data.code };
+        if (data.status === "failed") {
+          const code = typeof data.code === "string" ? data.code : null;
+          const output = draft.output;
+          delete draft.output;
+          add(at, {
+            tone: "failed",
+            text: failureReason(code),
+            ...(output && { output }),
+          });
+        } else if (data.status === "succeeded")
+          add(at, { tone: "success", text: "完了した" });
+        else if (data.status === "awaiting-integration")
+          add(at, { tone: "waiting", text: "統合の承認を待つ段に進んだ" });
+        else if (data.status === "awaiting-host-check")
+          add(at, {
+            tone: "waiting",
+            text: "ホスト検査の承認を待つ段に進んだ",
+          });
+        break;
+      }
+      case "task.superseded": {
+        current(at).closed = "superseded";
+        const source = data.origin as
+          { kind?: unknown; authorization?: unknown } | undefined;
+        const concierge = source?.kind === "actor";
+        add(at, {
+          tone: concierge ? "concierge" : "neutral",
+          text: `${concierge ? "Concierge が" : ""}${inputs.replacementRef ?? "新しい Task"} に置き換えた`,
+          ...(concierge && reasonFields(source?.authorization)),
+        });
+        break;
+      }
+      case "task.withdrawn": {
+        current(at).closed = "withdrawn";
+        const source = data.origin as
+          { kind?: unknown; authorization?: unknown } | undefined;
+        const concierge = source?.kind === "actor";
+        add(at, {
+          tone: concierge ? "concierge" : "neutral",
+          text: concierge ? "Concierge が取り下げた" : "取り下げた",
+          ...(concierge && reasonFields(source?.authorization)),
+        });
+        break;
+      }
+      case "task.integrated":
+        add(at, { tone: "success", text: "Goal のブランチに統合した" });
+        break;
+      case "task.budget-exceeded":
+        add(at, { tone: "neutral", text: "トークンの予算を超えた" });
+        break;
+      case "task.scope-requested": {
+        const paths = Array.isArray(data.paths) ? data.paths.length : 0;
+        add(at, {
+          tone: "waiting",
+          text: `範囲の追加を求めた${paths ? `（${paths} 件）` : ""}`,
+        });
+        break;
+      }
+      case "host-check.started":
+        add(at, {
+          tone: "neutral",
+          text: `ホスト検査「${timelineText(data.name, 80)}」を始めた`,
+        });
+        break;
+      case "host-check.finished": {
+        const outcome = hostCheckOutcome(data);
+        const passed =
+          data.exitStatus === 0 &&
+          data.timedOut !== true &&
+          data.tampered !== true &&
+          data.interrupted !== true &&
+          data.failure === undefined &&
+          data.cleanupFailed === undefined &&
+          data.signal === undefined;
+        add(at, {
+          tone: passed ? "success" : "neutral",
+          text: `ホスト検査「${timelineText(data.name, 80)}」${passed ? "を通った" : "で止まった"}`,
+          ...(!passed && outcome && { note: outcome }),
+        });
+        break;
+      }
+      case "host-check.skipped":
+        add(at, {
+          tone: "neutral",
+          text: "ホスト検査を省いた",
+          note: "前回の承認から検査の対象が変わっていない",
+        });
+        break;
+      case "execution.started":
+        if (event.actor === "Executor" && event.mode === "task")
+          add(at, {
+            tone: "neutral",
+            text: `AI が実行を始めた${data.harness === "codex" ? "（Codex）" : ""}`,
+            ...(typeof data.model === "string" && {
+              note: timelineText(data.model, 80),
+            }),
+          });
+        break;
+      case "execution.finished":
+        if (event.actor === "Executor" && event.mode === "task") {
+          const status = data.status;
+          if (status === "succeeded")
+            add(at, { tone: "success", text: "AI の実行が終わった" });
+          else
+            add(at, {
+              tone: "neutral",
+              text:
+                status === "timed-out"
+                  ? "AI の実行が時間切れで終わった"
+                  : status === "cancelled"
+                    ? "AI の実行を止めた"
+                    : "AI の実行が失敗で終わった",
+            });
+        }
+        break;
+      case "environment.started":
+        if (data.cacheHit === true) break;
+        add(at, {
+          tone: "neutral",
+          text:
+            data.operation === "update"
+              ? `依存の更新を始めた${packages ? `（${packages}）` : ""}`
+              : "依存の環境を作り始めた",
+        });
+        break;
+      case "environment.finished": {
+        if (data.failure !== undefined) {
+          const output = inputs.outputs?.get(event.id);
+          if (output) current(at).output = output;
+          break;
+        }
+        if (data.cacheHit === true) break;
+        add(at, {
+          tone: "success",
+          text:
+            data.operation === "update"
+              ? "依存の更新が終わった"
+              : "依存の環境を作った",
+        });
+        break;
+      }
+      case "environment.package-diff": {
+        const note = packageDiffNote(data.packageDiff);
+        if (!note) break;
+        const draft = current(at);
+        const last = draft.entries.findLast(
+          ({ text }) =>
+            text === "依存の更新が終わった" || text === "依存の環境を作った",
+        );
+        if (last && !last.note) last.note = note;
+        else add(at, { tone: "neutral", text: "依存が変わった", note });
+        break;
+      }
+      case "concierge.action-authorized": {
+        if (merged.has(event.id)) break;
+        const label =
+          typeof data.action === "string"
+            ? conciergeActionLabels[data.action]
+            : undefined;
+        add(at, {
+          tone: "concierge",
+          text: `Concierge が${label ?? "操作"}を決めた`,
+          note: "まだ実行されていない、または実行できなかった",
+          ...reasonFields(event.id),
+        });
+        break;
+      }
+      case "concierge.task-failure-signal":
+        if (data.outcome === "delivered")
+          add(at, { tone: "neutral", text: "Concierge に失敗を知らせた" });
+        else if (data.outcome === "aborted")
+          add(at, {
+            tone: "waiting",
+            text: "Concierge への知らせを取りやめた",
+            ...(typeof data.reason === "string" && {
+              note: timelineWaitReasons[data.reason] ?? "端末の状態のため",
+            }),
+          });
+        break;
+      case "concierge.signal-blocked": {
+        const note =
+          typeof data.blockReason === "string"
+            ? (timelineWaitReasons[data.blockReason] ?? "端末の状態のため")
+            : "端末の状態のため";
+        const last = current(at).entries.at(-1);
+        if (
+          last?.text === "Concierge への知らせを待たせた" &&
+          last.note === note
+        )
+          break;
+        add(at, {
+          tone: "waiting",
+          text: "Concierge への知らせを待たせた",
+          note,
+        });
+        break;
+      }
+    }
+  }
+  for (const { attempt, at, round } of inputs.verification ?? []) {
+    const draft = attempts.find((entry) => entry.attempt === attempt);
+    if (!draft) continue;
+    draft.entries.push({
+      at,
+      tone: "neutral",
+      text: "検証とレビューの結果が出た",
+      verificationRound: round,
+      order: order++,
+    });
+  }
+  const latest = attempts.at(-1);
+  return {
+    attempts: attempts
+      .map((draft) => {
+        const {
+          entries,
+          output: _output,
+          lastStatus,
+          closed,
+          ...attempt
+        } = draft;
+        const status = lastStatus?.status;
+        if (status === "failed") {
+          const code =
+            typeof lastStatus?.code === "string" ? lastStatus.code : null;
+          attempt.outcome = "failed";
+          attempt.summary = `${failureGuide(code).summary}${code ? `（${code}）` : ""}`;
+          if (code) attempt.failureCode = code;
+        } else if (status === "succeeded") {
+          attempt.outcome = "succeeded";
+          attempt.summary = "完了した";
+        } else if (closed || status === "cancelled") {
+          attempt.outcome = "cancelled";
+          attempt.summary =
+            closed === "superseded" ? "置き換えた" : "取り下げた";
+        } else if (draft === latest && inputs.status !== "cancelled") {
+          attempt.outcome = "active";
+          attempt.summary =
+            inputs.status === "registered" ? "順番を待っている" : "進行中";
+        } else {
+          attempt.outcome = "interrupted";
+          attempt.summary = "途中でやり直しになった";
+        }
+        attempt.events = entries
+          .sort((a, b) => a.at.localeCompare(b.at) || a.order - b.order)
+          .map(({ order: _order, ...entry }) => entry);
+        return attempt;
+      })
+      .reverse(),
+  };
+}
+
+// Guest output is read for the latest few environment failures only.
+const timelineOutputLimit = 3;
+
+/** Read one Task's record, screening model text and guest output. */
+export async function readTaskTimeline(
+  store: OrchestratorStore,
+  directory: string,
+  input: Omit<TaskTimelineInputs, "events" | "outputs" | "reasons"> & {
+    id: string;
+    scan?: CredentialScanner | undefined;
+  },
+): Promise<TaskTimeline> {
+  const { id, scan, ...rest } = input;
+  let events: readonly TaskTimelineEvent[];
+  try {
+    events = store.taskTimelineEvents(id);
+  } catch {
+    // Task detail remains available without its record.
+    return { attempts: [] };
+  }
+  const reasons = new Map<string, string | null>();
+  const outputs = new Map<string, NonNullable<TaskTimelineEntry["output"]>>();
+  await Promise.all([
+    ...events
+      .filter(({ kind }) => kind === "concierge.action-authorized")
+      .map(async ({ id: eventId, data }) => {
+        if (typeof data.reason !== "string") return;
+        const reason = escapeMultilineText(
+          data.reason.replaceAll("\t", "    "),
+        );
+        try {
+          await checkWorkplaceText(scan, data.reason, reason);
+          reasons.set(eventId, reason);
+        } catch {
+          reasons.set(eventId, null);
+        }
+      }),
+    ...events
+      .filter(
+        ({ kind, data }) =>
+          kind === "environment.finished" &&
+          data.failure !== undefined &&
+          data.guestOutput !== undefined,
+      )
+      .slice(-timelineOutputLimit)
+      .map(async ({ id: eventId, data }) => {
+        try {
+          const output = await guestOutputForOperator(
+            directory,
+            parseGuestOutputRecord(data.guestOutput),
+            scan,
+          );
+          if (!output) return;
+          const lines =
+            "tail" in output && output.tail
+              ? output.tail.split("\n").length
+              : 0;
+          outputs.set(eventId, {
+            path: output.path,
+            lines: Math.min(lines, GUEST_OUTPUT_DISPLAY_LINES),
+            ...("tail" in output && output.tail !== undefined
+              ? { tail: output.tail }
+              : { withheld: true as const }),
+            ...("truncated" in output &&
+              output.truncated && { truncated: true as const }),
+          });
+        } catch {
+          // A missing log leaves the event without its output.
+        }
+      }),
+  ]);
+  return taskTimeline({ events, ...rest, outputs, reasons });
 }

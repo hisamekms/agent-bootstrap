@@ -1087,6 +1087,7 @@ test("Workplace validates carried-over host-check provenance, paths and pin evid
     status: "awaiting-host-check",
     canSupersede: false,
     canWithdraw: false,
+    timeline: { attempts: [] },
   };
   assert.ok(
     validTaskChanges("task.get", { ...task, hostCheckCarryOvers: [event] }),

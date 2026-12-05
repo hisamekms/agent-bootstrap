@@ -143,6 +143,8 @@ export type TaskDetail = NonNullable<
   Awaited<ReturnType<typeof readOperatorTask>>
 >;
 export type VerificationRound = TaskDetail["verificationRounds"][number];
+export type TaskTimelineAttempt = TaskDetail["timeline"]["attempts"][number];
+export type TaskTimelineEntry = TaskTimelineAttempt["events"][number];
 export type ExecutorFailure = NonNullable<TaskDetail["executorFailure"]>;
 export type Problem = Awaited<ReturnType<typeof readOperatorProblems>>[number];
 export type { ReviewFindings } from "../../local-orchestrator/operator-read.ts";
@@ -1304,11 +1306,117 @@ export function validTaskGuestOutput(failure: unknown) {
   );
 }
 
+const timelineTones = ["failed", "success", "waiting", "concierge", "neutral"];
+const timelineOrigins = ["operator", "concierge", "host", "supersede", "plan"];
+const timelineOutcomes = [
+  "failed",
+  "succeeded",
+  "cancelled",
+  "active",
+  "interrupted",
+];
+
+function timelineTime(value: unknown) {
+  return (
+    token(value, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z$/) &&
+    Number.isFinite(Date.parse(value as string))
+  );
+}
+
+function boundedText(value: unknown, max: number, min = 0) {
+  return plainText(value) && value.length >= min && value.length <= max;
+}
+
+function validTimelineOutput(value: unknown) {
+  return (
+    record(value) &&
+    keys(value, ["path", "lines", "tail", "withheld", "truncated"]) &&
+    plainText(value.path) &&
+    value.path.startsWith("/") &&
+    value.path.length <= 4096 &&
+    count(value.lines, 0, 1000) &&
+    (Object.hasOwn(value, "withheld")
+      ? value.withheld === true && !Object.hasOwn(value, "tail")
+      : typeof value.tail === "string" &&
+        value.tail.length <= 64 * 1024 &&
+        multilineText(value.tail)) &&
+    (!Object.hasOwn(value, "truncated") || value.truncated === true)
+  );
+}
+
+function validTimelineEntry(value: unknown) {
+  return (
+    record(value) &&
+    keys(value, [
+      "at",
+      "tone",
+      "text",
+      "note",
+      "reason",
+      "reasonWithheld",
+      "output",
+      "verificationRound",
+      "retryNote",
+    ]) &&
+    timelineTime(value.at) &&
+    choice(value.tone, timelineTones) &&
+    boundedText(value.text, 500, 1) &&
+    (!Object.hasOwn(value, "note") || boundedText(value.note, 1000)) &&
+    (Object.hasOwn(value, "reasonWithheld")
+      ? value.reasonWithheld === true && !Object.hasOwn(value, "reason")
+      : !Object.hasOwn(value, "reason") ||
+        (typeof value.reason === "string" &&
+          value.reason.length <= 4096 &&
+          multilineText(value.reason))) &&
+    (!Object.hasOwn(value, "output") || validTimelineOutput(value.output)) &&
+    (!Object.hasOwn(value, "verificationRound") ||
+      count(value.verificationRound, 1, 10_000)) &&
+    (!Object.hasOwn(value, "retryNote") || count(value.retryNote, 1, 10_000))
+  );
+}
+
+/** The Task record: attempts newest first, each with bounded host text. */
+export function validTaskTimeline(value: unknown) {
+  if (!record(value) || !keys(value, ["attempts"])) return false;
+  const { attempts } = value;
+  if (!Array.isArray(attempts) || attempts.length > 100) return false;
+  let events = 0;
+  return attempts.every((attempt: unknown) => {
+    if (
+      !record(attempt) ||
+      !keys(attempt, [
+        "attempt",
+        "startedAt",
+        "origin",
+        "beyondLimit",
+        "outcome",
+        "summary",
+        "failureCode",
+        "events",
+      ]) ||
+      !count(attempt.attempt, 1, 10_000) ||
+      !timelineTime(attempt.startedAt) ||
+      !choice(attempt.origin, timelineOrigins) ||
+      (Object.hasOwn(attempt, "beyondLimit") && attempt.beyondLimit !== true) ||
+      !choice(attempt.outcome, timelineOutcomes) ||
+      !boundedText(attempt.summary, 500) ||
+      (Object.hasOwn(attempt, "failureCode") &&
+        (attempt.outcome !== "failed" ||
+          !token(attempt.failureCode, /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/))) ||
+      !Array.isArray(attempt.events)
+    )
+      return false;
+    events += attempt.events.length;
+    return events <= 1000 && attempt.events.every(validTimelineEntry);
+  });
+}
+
 export function validTaskChanges(method: keyof Methods, value: unknown) {
   switch (method) {
     case "task.get":
       return (
         record(value) &&
+        validTaskTimeline(value.timeline) &&
         validTaskRetirement(value) &&
         (!Object.hasOwn(value, "attention") ||
           (value.status === "registered" &&

@@ -1576,6 +1576,49 @@ type HumanReviewTarget = Pick<IntegrationContent, "goalId" | "candidate"> & {
 };
 type PrReviewTarget = { goalId: string; pr: PublishPullRequest | undefined };
 
+const taskTimelineTaskKinds = [
+  "task.registered",
+  "task.auto-registered",
+  "task.retried",
+  "task.status",
+  "task.superseded",
+  "task.withdrawn",
+  "task.integrated",
+  "task.budget-exceeded",
+  "task.scope-requested",
+  "host-check.started",
+  "host-check.finished",
+  "host-check.passed",
+  "host-check.skipped",
+] as const;
+const taskTimelineExecutionKinds = [
+  "execution.started",
+  "execution.finished",
+  "environment.started",
+  "environment.finished",
+  "environment.package-diff",
+] as const;
+// Older events fall off a long record; the latest attempts stay complete.
+const taskTimelineEventLimit = 600;
+
+function sqlList(values: readonly string[]) {
+  return values.map((value) => `'${value}'`).join(", ");
+}
+
+/** One stored event in a Task's record. `data` is the event's own JSON. */
+export type TaskTimelineEvent = {
+  readonly id: string;
+  readonly position: number;
+  readonly at: string;
+  readonly kind: string;
+  readonly subjectId: string;
+  readonly data: Readonly<Record<string, unknown>>;
+  readonly sessionId: string | null;
+  readonly executionId: string | null;
+  readonly actor: string | null;
+  readonly mode: string | null;
+};
+
 export class OrchestratorStore {
   readonly #db: Connection;
   readonly #readLocalMain: LocalMainReader;
@@ -12514,6 +12557,146 @@ ${result.tail}`,
       )
         return summarizePackageDiff(diff);
     });
+  }
+
+  /**
+   * The events a person reads in one Task's record, oldest first: the Task's
+   * own events, its executions' run and environment events, the Concierge
+   * actions authorized for it, and the Concierge task-failure signals (with
+   * their wait reasons) that covered it. Package diffs are reassembled.
+   */
+  taskTimelineEvents(taskId: string): readonly TaskTimelineEvent[] {
+    return this.#read(() => {
+      const id = this.#taskId(identifier(taskId));
+      type Row = {
+        id: string;
+        position: number;
+        at: string;
+        kind: string;
+        subjectId: string;
+        data: string;
+        sessionId: string | null;
+        executionId: string | null;
+        actor: string | null;
+        mode: string | null;
+      };
+      const columns = `e.id, e.rowid AS position, e.at, e.kind, e.subject_id AS subjectId, e.data,
+        e.session_id AS sessionId, e.execution_id AS executionId`;
+      const own = this.#db
+        .query<Row>(
+          `SELECT ${columns}, NULL AS actor, NULL AS mode FROM events e
+           WHERE e.subject_id = ?1 AND e.subject_kind = 'task' AND e.kind IN (${sqlList(taskTimelineTaskKinds)})`,
+        )
+        .all(id);
+      const runs = this.#db
+        .query<Row>(
+          `SELECT ${columns}, x.actor, x.mode FROM executions x
+           JOIN events e ON e.subject_id = x.id AND e.subject_kind = 'execution'
+           WHERE x.task_id = ?1 AND e.kind IN (${sqlList(taskTimelineExecutionKinds)})`,
+        )
+        .all(id);
+      const actions = this.#db
+        .query<Row>(
+          `SELECT ${columns}, NULL AS actor, NULL AS mode FROM events e
+           WHERE e.subject_id = 'Concierge' AND e.subject_kind = 'actor'
+             AND e.kind = 'concierge.action-authorized'
+             AND json_extract(e.data, '$.taskId') = ?1`,
+        )
+        .all(id);
+      // Signals live on the Concierge session; keep those that named this Task.
+      const sessionRows = this.#db
+        .query<Row>(
+          `SELECT ${columns}, NULL AS actor, NULL AS mode FROM events e
+           WHERE e.subject_kind = 'session'
+             AND e.subject_id IN (SELECT id FROM actor_sessions WHERE actor = 'Concierge')
+             AND e.kind IN ('concierge.task-failure-signal', 'concierge.signal-blocked')
+           ORDER BY e.rowid`,
+        )
+        .all();
+      const signals = new Set<string>();
+      const signal = new Map<string, Row[]>();
+      for (const row of sessionRows) {
+        if (row.kind !== "concierge.task-failure-signal") continue;
+        const data = JSON.parse(row.data) as {
+          signalId?: unknown;
+          taskIds?: unknown;
+        };
+        if (typeof data.signalId !== "string") continue;
+        const key = `${row.subjectId}/${data.signalId}`;
+        signal.set(key, [...(signal.get(key) ?? []), row]);
+        if (Array.isArray(data.taskIds) && data.taskIds.includes(id))
+          signals.add(key);
+      }
+      const related: Row[] = [];
+      const settled: number[] = [];
+      for (const key of signals)
+        for (const row of signal.get(key)!) {
+          related.push(row);
+          const { outcome } = JSON.parse(row.data);
+          if (outcome === "delivered" || outcome === "aborted")
+            settled.push(row.position);
+        }
+      // A wait is recorded before the signal is sent. It belongs to this Task
+      // while the Task is still failed and no signal covering it has settled.
+      const failures: number[] = [];
+      const leaves: number[] = [];
+      for (const row of own) {
+        if (row.kind === "task.retried") leaves.push(row.position);
+        else if (row.kind === "task.status")
+          (JSON.parse(row.data).status === "failed" ? failures : leaves).push(
+            row.position,
+          );
+      }
+      for (const row of sessionRows) {
+        if (row.kind !== "concierge.signal-blocked") continue;
+        if (JSON.parse(row.data).reason !== "task-failure") continue;
+        const failed = failures.findLast((position) => position < row.position);
+        if (
+          failed !== undefined &&
+          ![...leaves, ...settled].some(
+            (position) => position > failed && position < row.position,
+          )
+        )
+          related.push(row);
+      }
+      const rows = [...own, ...runs, ...actions, ...related]
+        .sort((a, b) => a.position - b.position)
+        .slice(-taskTimelineEventLimit);
+      return freeze(
+        rows.map(({ data, ...row }) => {
+          let eventData = JSON.parse(data) as Record<string, unknown>;
+          if (row.kind === "environment.package-diff") {
+            eventData = {
+              packageDiff: this.#packageDiff(row.subjectId, eventData),
+            };
+          }
+          return freeze({ ...row, data: eventData });
+        }),
+      );
+    });
+  }
+
+  #packageDiff(
+    executionId: string,
+    evidence: { packageDiff?: unknown; snapshot?: unknown },
+  ): PackageDiffSummary | undefined {
+    try {
+      let diff = evidence.packageDiff as PackageDiff | undefined;
+      if (typeof evidence.snapshot === "string") {
+        const parts = this.#db
+          .query<{ text: string }>(
+            `SELECT json_extract(data, '$.text') AS text FROM events
+             WHERE subject_kind = 'execution' AND subject_id = ? AND kind = 'environment.package-diff-part'
+               AND json_extract(data, '$.snapshot') = ?
+             ORDER BY rowid`,
+          )
+          .all(executionId, evidence.snapshot);
+        diff = JSON.parse(parts.map(({ text }) => text).join(""));
+      }
+      return diff && summarizePackageDiff(diff);
+    } catch {
+      // The record stays readable without an unreadable diff.
+    }
   }
 
   latestReviewConcernAnswer(taskId: string): string | undefined {

@@ -185,6 +185,57 @@ function taskChangeFlags(status: TaskDetail["status"], parent: GoalDetail) {
   return { canWithdraw: allowed, canSupersede: allowed };
 }
 
+function fixtureTimeline(status: TaskDetail["status"]): TaskDetail["timeline"] {
+  const started = status !== "registered";
+  return {
+    attempts: [
+      {
+        attempt: 1,
+        startedAt: minutesAgo(6),
+        origin: "plan",
+        outcome:
+          status === "succeeded"
+            ? "succeeded"
+            : status === "failed"
+              ? "failed"
+              : "active",
+        summary:
+          status === "succeeded"
+            ? "完了した"
+            : status === "registered"
+              ? "順番を待っている"
+              : "進行中",
+        events: [
+          { at: minutesAgo(6), tone: "neutral", text: "計画から登録した" },
+          ...(started
+            ? [
+                {
+                  at: minutesAgo(5),
+                  tone: "neutral" as const,
+                  text: "AI が実行を始めた",
+                },
+              ]
+            : []),
+          ...(status === "succeeded"
+            ? [
+                {
+                  at: minutesAgo(3),
+                  tone: "success" as const,
+                  text: "AI の実行が終わった",
+                },
+                {
+                  at: minutesAgo(2),
+                  tone: "success" as const,
+                  text: "Goal のブランチに統合した",
+                },
+              ]
+            : []),
+        ],
+      },
+    ],
+  };
+}
+
 function task(
   parent: GoalDetail,
   number: number,
@@ -223,6 +274,7 @@ function task(
     tokensIncomplete: false,
     verificationRounds: [],
     retryHistory: [],
+    timeline: fixtureTimeline(status),
     executions: [],
     events: [
       {
