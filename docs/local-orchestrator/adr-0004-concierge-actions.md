@@ -113,6 +113,8 @@ Concierge の権限を戻す、と決めた。この ADR は、その一時的�
    Concierge は `get_inbox` の `taskFailures.signalId` が合図の ID と一致したときだけ
    後始末に進む。host は各 ID を 1 回の `get_inbox` にだけ載せ、渡したことを
    `delivered` として記録するので、古い ID を使い回せない。合図は人の依頼でも承認でもない。
+   秘密ファイル方式の Concierge では Monitor を主な経路にし、貼り付けは予備にする
+   （[secret files ADR S11 の追補](../secrets/adr-0001-secret-files.md#追補-monitor-で失敗の知らせを届ける)）。
 9. **見直して戻す。** 2 週間後か Goal 10 件のどちらか早い方で、記録をもとに必要な
    機能を決め、設定をオフに戻す。この ADR はその時点で superseded にする。
 
@@ -125,7 +127,8 @@ Concierge の権限を戻す、と決めた。この ADR は、その一時的�
 | `concierge.action-authorized`                          | 副作用の前                                  | 操作、群、Task、callId、grant、照合した値、理由、理由の SHA-256 と長さ、basis |
 | `task.retried` / `task.withdrawn` / `task.superseded`  | 副作用と同じトランザクション                | `origin` は Concierge のセッションと許可の記録の ID                           |
 | `proposal.decided`                                     | 置き換えの承認と同じトランザクション        | `delegated`、`agent: "concierge"`、`session`                                  |
-| `concierge.task-failure-signal`                        | 合図の前、送信、中止、inbox で渡したとき    | signalId、outcome、対象の Task、watermark                                     |
+| `concierge.task-failure-signal`                        | 合図の前、送信、中止、inbox で渡したとき    | signalId、outcome、対象の Task、watermark、delivery（monitor か paste）       |
+| `concierge.monitor`                                    | Monitor の待ち受けの申告、解除              | outcome（armed か disarmed）、armedUntil、reason                              |
 | `concierge.signal-blocked`（`reason: "task-failure"`） | 合図を待たせた理由ごとにセッション内で 1 回 | blockReason（人の入力、出力中、実行中、端末の状態、`signal-failed`）          |
 | `host-api.call`                                        | ツールの終了時（既存）                      | callId、結果、コード                                                          |
 

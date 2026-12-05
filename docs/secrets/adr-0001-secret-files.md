@@ -514,8 +514,7 @@ Concierge の配送期限は起動準備を含めて 120 秒とする。ゲス�
 読み取りを止めても、それ以前に送った断片は表示されうる。長い分割や未知の
 符号化、派生値については上記の残留リスクがある。
 
-Monitor は後続 PR の予定。読み取り専用の `/lo-events` と root 所有の監視コマンド、
-Workplace の表示はその後の実装で扱う。
+Monitor による失敗の知らせは下の「追補: Monitor で失敗の知らせを届ける」で扱う。
 
 ##### PR 3 に残すもの
 
@@ -531,6 +530,116 @@ Workplace の表示はその後の実装で扱う。
   `unset` と `wait` の変更には VM の TTY テストが必要。
 - 端末出力の末尾を検査の重複幅だけ保留し、検査が済んだバイトを送る。
 - 合格記録は root 側から観測した証拠に基づいてのみ書き込む。
+
+#### 追補: Monitor で失敗の知らせを届ける
+
+- Status: accepted（2026-12-05。PR 2 に重ねる実装）
+- Date: 2026-12-05
+
+[ADR 0004](../local-orchestrator/adr-0004-concierge-actions.md) の 8 は、
+Task の失敗を `[agent-bootstrap host task-failure signal <id>]` の貼り付けで
+Concierge に知らせる。貼り付けは人の入力中、出力中、下書きがある間は待つため、
+実運用では 1 件届いて 5 件が止まった。秘密ファイル方式の Concierge は Bash を持ち、
+固定 CLI 2.1.332 の Monitor を使える。Monitor は Bash と同じ権限検査と
+bubblewrap サンドボックスでコマンドを動かし、出力の各行を CLI が安全な時点で
+モデルに渡す。端末には触れない。そこで秘密ファイル方式の Concierge では
+Monitor を主な経路にし、貼り付けは Monitor が待ち受けていないときの予備に残す。
+
+**`/lo-events`。** ホストはセッションのスナップショット用ディレクトリの隣に
+`events` を作り（0755）、`/lo-events` に読み取り専用の virtiofs で付ける。
+書くのはホストだけで、中身は次の 2 つに限る。
+
+- `token`: セッションごとの 32 文字（`a` から `p`）。起動時に一度書く。
+- `latest`: 最新の知らせ 1 行。`task-failure <signalId>` に最大 8 個の
+  Task ref（`G<n>-<n>`）を続ける。
+
+どちらも一時ファイルに書いてから rename で置き換え、追記はしない。ホストが生成した
+ID と ref だけを書き、秘密、Task の題名や失敗のコード、モデルや人の文章は書かない。
+1 行は 200 バイトまでとし、ホストと監視コマンドの両方で形を検査する。
+マウントは Microsandbox の引数と封じ込めの指紋に含めるため、Concierge の合格記録は
+取り直しになる。
+
+**監視コマンド。** ランチャーは root のうちに `/usr/local/libexec/lo-watch` を
+root 所有、0555 で置く。引数と環境変数を読まない。`token` を検査して
+`lo-watch ready <token>` を出し、起動時点の `latest` を既読として扱う。
+以後 2 秒ごとに `latest` を読み、変わっていて形が正しい行だけを出す。
+再起動で古い知らせを繰り返さない。
+
+**権限。** 管理設定の許可に `Monitor(/usr/local/libexec/lo-watch)` と
+`Bash(/usr/local/libexec/lo-watch)` だけを足し、`--tools` に Monitor を加える。
+Bash は PR 2 ですでにサンドボックス内で許しているため、Monitor が増やすのは
+同じサンドボックスで長く動くコマンドの出力をモデルに渡す経路だけである。
+サンドボックスの書き込み拒否に `/lo-events` を加える。読み取りは許す。
+`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` により権限モードは `default` のままである。
+
+**待ち受けの確認と張り直し。** ホストはゲストのプロセスを直接見られないため、
+モデルの申告と配達の記録を組み合わせる。
+
+1. Concierge は対話の最初の番と、Monitor が終わるか失敗したときに、
+   `lo-watch` を `timeout_ms 1800000`、`persistent false` で起動する。
+   Monitor は最長 30 分で終わるので張り直しが要る。
+2. 最初の行 `lo-watch ready <token>` を受けたら、`get_inbox` の `monitor` に
+   token を渡す。ホストは token の一致を確かめ、`concierge.monitor`（`armed`）を
+   書いてから、28 分間を待ち受け中とみなす。監査を書けなければ待ち受け中にしない。
+3. 待ち受け中なら、ホストは失敗の知らせを `latest` に書く。人の入力、出力、
+   下書き、Concierge の実行中は妨げにならない。引き継ぎの時間帯と
+   書き込み受付の停止後は送らない。
+4. 知らせは `get_inbox` で `delivered` になって初めて届いたとみなす。
+   3 分以内に届かなければ `aborted`（`monitor-undelivered`）と
+   `concierge.monitor`（`disarmed`）を書き、待ち受けを解く。
+
+token はモデルが Bash で読める。申告は信頼せず、配達の記録で確かめる。
+誤った申告で失うのは最大 3 分の遅れである。
+
+`delivered` は `get_inbox` が知らせを返したことを示すだけで、モデルが Monitor の行を
+受けたことまでは示さない。Monitor が止まったまま運用者の番で `get_inbox` が呼ばれると、
+知らせは届いた扱いになり、貼り付けで知らせ直さない。Concierge は受けていない
+signalId の `taskFailures` では後始末を始めず、失敗した Task の ref を運用者に 1 行で
+伝える。`get_inbox` が signalId を受け取って照合する形は後続で検討する。
+
+**貼り付けへの切り替え。** 待ち受けていない、書き込みに失敗した、配達を確認できない
+ときは、従来の貼り付け、表示の確認、人の入力中の抑止で同じ Task 群を知らせる。
+秘密ファイル方式の Concierge は `default` モードで動くため、Monitor の経路を持つ
+セッションに限り、失敗の知らせの貼り付けを `default` モードでも許す。
+寿命の引き継ぎの貼り付けは従来どおり `auto` モードだけで使う。
+Monitor の経路がない Concierge は変わらない。
+
+**監査。** `concierge.task-failure-signal` に `delivery`（`monitor` か `paste`）を
+加える。`pending` を書いてから `latest` を置き換え、続けて `submitted` を書く。
+Monitor の知らせの `submitted` は次の知らせの起点を進めない。起点は
+貼り付けの `submitted` か、`watermark` と `delivery` を持つ `delivered` で進む。
+これにより、届かなかった Monitor の知らせの Task も貼り付けで知らせ直す。
+`concierge.monitor` は `armed`（`armedUntil`）と `disarmed`（`undelivered` か
+`write-failed`）を記録する。中止の理由に `monitor-undelivered` と
+`monitor-write-failed` を加える。export は `delivery` と `concierge.monitor` の
+既知の値だけを出す。Workplace の状態は、Monitor の経路があるセッションで
+待ち受けの有無、期限、直近の届け方を示す。
+
+**止める、許す、記録する。**
+
+| 対象                                                    | 分類   | 根拠                                                     |
+| ------------------------------------------------------- | ------ | -------------------------------------------------------- |
+| サンドボックス内で `lo-watch` を Monitor で動かす       | 許す   | Bash と同じ封じ込めで、読むのはホストの書いた ID だけ    |
+| `get_inbox` で待ち受けを申告する                        | グレー | 申告は信頼せず、`armed` と配達の有無を記録して照合する   |
+| Monitor の知らせで Concierge が後始末を始める           | グレー | ADR 0004 の範囲と記録のまま。届け方を `delivery` に残す  |
+| `default` モードで失敗の知らせを貼り付ける（予備）      | グレー | 既存の貼り付けの検査を通し、理由と結果を記録する         |
+| `/lo-events` への書き込み、別の監視コマンドへの差し替え | 止める | ホストの知らせの偽装で、読み取り専用と root 所有で止める |
+| 監査を書けない待ち受けや知らせ                          | 止める | 作用の前に監査を書く                                     |
+
+**PR 3 で確かめること。**
+
+- Bash、Monitor、ファイルツールから `/lo-events` に書けない。
+  rename、リンク、親ディレクトリの置き換えも含む。
+- `lo-watch` とその親ディレクトリが root 所有で、agent ユーザーとサンドボックスから
+  書き換えられない。
+- Monitor の行が CLI の通知としてモデルに届き、30 分で終わったあとに張り直されること。
+  `persistent` の扱いと、終了の通知が来ない場合の振る舞い。
+- Monitor の WebSocket 形式がサンドボックスのネットワーク方針で拒否されること。
+- 権限モード `default` で、許可した以外の Monitor コマンドが運用者への確認を
+  求めないか、求めた場合の扱い。
+- virtiofs で rename した `latest` が 2 秒の読み取りで見えること。
+- Monitor の長時間実行が値の分離（S11-A）を変えないこと。
+- 張り直しのたびに増えるモデルの利用量を記録から見積もる。
 
 ## Consequences
 
