@@ -53,6 +53,7 @@ import {
   type ConciergeActionsView,
   type GoalDetail,
   type GoalSummary,
+  type GoalTimelineEntry,
   type HostCheckProposal,
   type Methods,
   type PanelInboxItem,
@@ -60,6 +61,7 @@ import {
   type Problem,
   type Proposal,
   type Push,
+  type RecentGoalEvents,
   type TaskDetail,
   type TaskSummary,
 } from "../../src/operator-ui/web/protocol.ts";
@@ -129,13 +131,14 @@ function goal(
   const branch = `lo/goal-${ref.slice(1).padStart(8, "0")}`;
   const id = `goal-${ref}`;
   const { reason } = turn;
+  const createdAt = minutesAgo(58);
   return {
     id,
     ref,
     title,
     status,
     turn,
-    createdAt: minutesAgo(58),
+    createdAt,
     decomposition: null,
     slow: null,
     slowCount: 0,
@@ -167,6 +170,9 @@ function goal(
     },
     tasks: [],
     timeline: [],
+    record: {
+      entries: [{ at: createdAt, tone: "neutral", text: "Goal を登録した" }],
+    },
     head: exportable || reason.kind === "exported" ? candidate : baseCommit,
     headAvailable: true,
     exportPreview: exportable
@@ -1219,6 +1225,147 @@ export function createPreviewMethods(
     failedTask,
     ...blockedTasks,
   );
+  const recentGoalEvents: RecentGoalEvents["entries"] = [];
+  function recentMilestone(
+    entry: GoalDetail,
+    event: GoalTimelineEntry,
+    recentText = event.text,
+  ) {
+    entry.record.entries.unshift(event);
+    const { at, tone, taskRef } = event;
+    recentGoalEvents.push({
+      at,
+      tone,
+      text: recentText,
+      goalRef: entry.ref,
+      ...(taskRef && { taskRef }),
+    });
+  }
+  const merged = find(goals, "G7");
+  merged.createdAt = minutesAgo(2 * 24 * 60);
+  merged.record.entries[0]!.at = merged.createdAt;
+  recentMilestone(
+    merged,
+    {
+      at: minutesAgo(24 * 60 + 1),
+      tone: "success",
+      text: "PR #1 がマージされた",
+    },
+    "G7 で PR #1 がマージされた",
+  );
+  recentMilestone(
+    merged,
+    {
+      at: minutesAgo(24 * 60),
+      tone: "success",
+      text: "Goal が完了した",
+    },
+    "G7 が完了した",
+  );
+  main.record.entries.unshift({
+    at: minutesAgo(39),
+    tone: "neutral",
+    text: "計画を立てた（Task 7 件）",
+  });
+  recentMilestone(main, {
+    at: minutesAgo(20),
+    tone: "success",
+    text: "G1-1 が完了した",
+    taskRef: "G1-1",
+  });
+  const exportTask = tasks.find(
+    ({ goalId, status }) => goalId === exportable.id && status === "succeeded",
+  )!;
+  recentMilestone(exportable, {
+    at: minutesAgo(12),
+    tone: "success",
+    text: `${exportTask.ref} が完了した`,
+    taskRef: exportTask.ref,
+  });
+  recentMilestone(
+    find(goals, "G11"),
+    {
+      at: minutesAgo(8),
+      tone: "neutral",
+      text: "PR #12 を作った",
+    },
+    "G11 で PR #12 を作った",
+  );
+  recentMilestone(hostCheckGoal, {
+    at: minutesAgo(6),
+    tone: "success",
+    text: `${passedTask.ref} が完了した`,
+    taskRef: passedTask.ref,
+  });
+  blockedDecomposition.record.entries.unshift({
+    at: minutesAgo(5),
+    tone: "failed",
+    text: "計画を立てられなかった",
+  });
+  recentMilestone(reviewStopped, {
+    at: minutesAgo(3),
+    tone: "failed",
+    text: `${reviewStoppedTask.ref} が失敗した`,
+    taskRef: reviewStoppedTask.ref,
+    note: "レビューで変更を求められた",
+  });
+  recentMilestone(hostCheckGoal, {
+    at: minutesAgo(2),
+    tone: "waiting",
+    text: `${protectedGate.ref} がホスト検査の承認待ちになった`,
+    taskRef: protectedGate.ref,
+  });
+  recentMilestone(main, {
+    at: minutesAgo(1),
+    tone: "failed",
+    text: `${failed.ref} が失敗した`,
+    taskRef: failed.ref,
+    note: "許可された範囲の外にあるファイルを変更した",
+  });
+  main.record.entries.splice(1, 0, {
+    at: minutesAgo(4),
+    tone: "concierge",
+    text: `Concierge が ${failed.ref} をやり直した`,
+    taskRef: failed.ref,
+    reason: "旧形式の日付の扱いを確認するため、同じ範囲でやり直します。",
+  });
+  // A longer Goal record whose oldest milestones fell off the cap.
+  main.record.entries.push(
+    {
+      at: minutesAgo(5),
+      tone: "waiting",
+      text: "G1-3 が統合の承認待ちになった",
+      taskRef: "G1-3",
+    },
+    {
+      at: minutesAgo(9),
+      tone: "failed",
+      text: `${failed.ref} が失敗した`,
+      taskRef: failed.ref,
+      note: "検証が通らなかった",
+    },
+    {
+      at: minutesAgo(16),
+      tone: "neutral",
+      text: `${failed.ref} を始めた`,
+      taskRef: failed.ref,
+    },
+    {
+      at: minutesAgo(19),
+      tone: "success",
+      text: "G1-1 を統合した",
+      taskRef: "G1-1",
+    },
+    {
+      at: minutesAgo(36),
+      tone: "neutral",
+      text: "G1-1 を始めた",
+      taskRef: "G1-1",
+    },
+    { at: minutesAgo(41), tone: "neutral", text: "Goal を承認した" },
+  );
+  main.record.entries.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+  main.record.earlierEventsOmitted = true;
   const problem: Problem = {
     canWithdraw: false,
     canSupersede: false,
@@ -2665,6 +2812,7 @@ export function createPreviewMethods(
             ...(lastTask && { lastTask }),
           }),
         ),
+    "goal.recent": () => ({ entries: recentGoalEvents.toReversed() }),
     "goal.retryDecomposition": ({ id }) => {
       const entry = find(goals, id);
       if (entry.status !== "active") throw new PreviewError("goal-inactive");

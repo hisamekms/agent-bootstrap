@@ -62,6 +62,12 @@ import type {
   operatorTaskList,
   readOperatorProblems,
   readOperatorTask,
+  RecentGoalEvents,
+} from "../../local-orchestrator/operator-read.ts";
+export type {
+  GoalTimeline,
+  GoalTimelineEntry,
+  RecentGoalEvents,
 } from "../../local-orchestrator/operator-read.ts";
 import {
   credentialMaskMarker,
@@ -564,6 +570,7 @@ export interface Methods extends GoalPublishMethods {
     result: { characters: number };
   };
   "goal.get": { params: { id: string }; result: GoalDetail };
+  "goal.recent": { params: Record<string, never>; result: RecentGoalEvents };
   "task.list": { params: { goalId: string }; result: TaskSummary[] };
   "task.get": { params: { id: string }; result: TaskDetail };
   "hostCheck.clearInterrupted": {
@@ -1327,6 +1334,119 @@ function boundedText(value: unknown, max: number, min = 0) {
   return plainText(value) && value.length >= min && value.length <= max;
 }
 
+function validTimelineReason(value: Record<string, unknown>) {
+  if (Object.hasOwn(value, "reasonWithheld"))
+    return value.reasonWithheld === true && !Object.hasOwn(value, "reason");
+  return (
+    !Object.hasOwn(value, "reason") ||
+    (typeof value.reason === "string" &&
+      value.reason.length <= 4096 &&
+      multilineText(value.reason))
+  );
+}
+
+function validMilestone(value: Record<string, unknown>) {
+  return (
+    timelineTime(value.at) &&
+    choice(value.tone, timelineTones) &&
+    boundedText(value.text, 500, 1)
+  );
+}
+
+function validGoalRef(value: unknown): value is string {
+  return plainText(value) && token(value, /^G[1-9][0-9]*$/);
+}
+
+/** Find the only standalone occurrence, excluding longer references. */
+export function linkedRecordRefIndex(text: string, ref: string) {
+  let index: number | undefined;
+  for (const match of text.matchAll(
+    /(?<![A-Za-z0-9_-])G[1-9][0-9]*(?:-[1-9][0-9]*)?(?![A-Za-z0-9_-])/g,
+  )) {
+    if (match[0] !== ref) continue;
+    if (index !== undefined) return undefined;
+    index = match.index;
+  }
+  return index;
+}
+
+function linkedTaskRef(
+  entry: Record<string, unknown>,
+  goalRef?: string,
+): boolean {
+  return (
+    !Object.hasOwn(entry, "taskRef") ||
+    (plainText(entry.taskRef) &&
+      taskRef(entry.taskRef) &&
+      (goalRef === undefined || entry.taskRef.startsWith(`${goalRef}-`)) &&
+      typeof entry.text === "string" &&
+      linkedRecordRefIndex(entry.text, entry.taskRef) !== undefined)
+  );
+}
+
+export function validGoalTimeline(value: unknown, goalRef?: string) {
+  return (
+    record(value) &&
+    keys(value, ["entries", "earlierEventsOmitted"]) &&
+    (!Object.hasOwn(value, "earlierEventsOmitted") ||
+      value.earlierEventsOmitted === true) &&
+    Array.isArray(value.entries) &&
+    value.entries.length <= 100 &&
+    value.entries.every(
+      (entry: unknown) =>
+        record(entry) &&
+        keys(entry, [
+          "at",
+          "tone",
+          "text",
+          "note",
+          "taskRef",
+          "reason",
+          "reasonWithheld",
+        ]) &&
+        validMilestone(entry) &&
+        (!Object.hasOwn(entry, "note") || boundedText(entry.note, 1000)) &&
+        linkedTaskRef(entry, goalRef) &&
+        validTimelineReason(entry),
+    )
+  );
+}
+
+export function validRecentGoalEvents(value: unknown) {
+  return (
+    record(value) &&
+    keys(value, ["entries"]) &&
+    Array.isArray(value.entries) &&
+    value.entries.length <= 20 &&
+    value.entries.every(
+      (entry: unknown) =>
+        record(entry) &&
+        keys(entry, ["at", "tone", "text", "goalRef", "taskRef"]) &&
+        validMilestone(entry) &&
+        validGoalRef(entry.goalRef) &&
+        linkedTaskRef(entry, entry.goalRef) &&
+        (Object.hasOwn(entry, "taskRef") ||
+          (typeof entry.text === "string" &&
+            linkedRecordRefIndex(entry.text, entry.goalRef) !== undefined)),
+    )
+  );
+}
+
+export function validGoalRecords(method: keyof Methods, value: unknown) {
+  switch (method) {
+    case "goal.get":
+      return (
+        record(value) &&
+        validGoalRef(value.ref) &&
+        validGoalTimeline(value.record, value.ref)
+      );
+    case "goal.recent":
+      return validRecentGoalEvents(value);
+    default:
+      return true;
+  }
+}
+
 function validTimelineOutput(value: unknown) {
   return (
     record(value) &&
@@ -1358,16 +1478,9 @@ function validTimelineEntry(value: unknown) {
       "verificationRound",
       "retryNote",
     ]) &&
-    timelineTime(value.at) &&
-    choice(value.tone, timelineTones) &&
-    boundedText(value.text, 500, 1) &&
+    validMilestone(value) &&
     (!Object.hasOwn(value, "note") || boundedText(value.note, 1000)) &&
-    (Object.hasOwn(value, "reasonWithheld")
-      ? value.reasonWithheld === true && !Object.hasOwn(value, "reason")
-      : !Object.hasOwn(value, "reason") ||
-        (typeof value.reason === "string" &&
-          value.reason.length <= 4096 &&
-          multilineText(value.reason))) &&
+    validTimelineReason(value) &&
     (!Object.hasOwn(value, "output") || validTimelineOutput(value.output)) &&
     (!Object.hasOwn(value, "verificationRound") ||
       count(value.verificationRound, 1, 10_000)) &&

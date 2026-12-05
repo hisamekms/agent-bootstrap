@@ -1040,9 +1040,6 @@ pre,
 #goals:has(.goal-detail) {
   padding: 0;
 }
-#goal-content:has(.goal-detail) {
-  max-width: 1240px;
-}
 :root {
   --goal-4: 4px;
   --goal-8: 8px;
@@ -2724,7 +2721,7 @@ code.diff-viewer-path,
   color: var(--danger);
 }
 
-/* Task detail: a main column and the record beside it on wide screens. */
+/* The record and recent events sit beside the main column on wide screens. */
 .work-split {
   display: grid;
   gap: var(--work-space-32);
@@ -2827,9 +2824,10 @@ code.diff-viewer-path,
   padding-bottom: var(--work-space-8);
 }
 .record-event {
+  --record-time-width: 58px;
   position: relative;
   display: grid;
-  grid-template-columns: 58px 14px minmax(0, 1fr);
+  grid-template-columns: var(--record-time-width) 14px minmax(0, 1fr);
   column-gap: var(--work-space-8);
   align-items: start;
   padding: 5px 0;
@@ -2843,7 +2841,9 @@ code.diff-viewer-path,
   position: absolute;
   top: 22px;
   bottom: -5px;
-  left: 72px;
+  inset-inline-start: calc(
+    var(--record-time-width) + var(--work-space-8) + 6px
+  );
   width: 2px;
   background: var(--line);
 }
@@ -2875,6 +2875,28 @@ code.diff-viewer-path,
 }
 .record-body .meta {
   color: var(--text-2);
+}
+.goal-record .record-event,
+.goal-recent .record-event {
+  --record-time-width: 74px;
+}
+.goal-recent .record-event {
+  padding-block: var(--work-space-4);
+}
+.goal-recent .record-event::after {
+  content: none;
+}
+.goal-record .record-body,
+.goal-recent .record-body {
+  overflow-wrap: anywhere;
+}
+.record-link {
+  color: var(--action);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.record-link:hover {
+  text-decoration: underline;
 }
 .record-reason {
   margin-top: 2px;
