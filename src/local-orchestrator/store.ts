@@ -943,6 +943,9 @@ const executionBaselineSchema = `
   CREATE INDEX IF NOT EXISTS executions_succeeded_actor_mode
     ON executions(actor, mode) WHERE status = 'succeeded';
 `;
+const executionTaskIndexSchema = `
+  CREATE INDEX IF NOT EXISTS executions_task ON executions(task_id);
+`;
 const hostCheckRunsSchema = `
   CREATE TABLE IF NOT EXISTS host_check_runs (${hostCheckRunColumns}) STRICT;
   CREATE UNIQUE INDEX IF NOT EXISTS host_check_job ON host_check_runs ((1))
@@ -1576,6 +1579,49 @@ type HumanReviewTarget = Pick<IntegrationContent, "goalId" | "candidate"> & {
 };
 type PrReviewTarget = { goalId: string; pr: PublishPullRequest | undefined };
 
+const taskTimelineTaskKinds = [
+  "task.registered",
+  "task.auto-registered",
+  "task.retried",
+  "task.status",
+  "task.superseded",
+  "task.withdrawn",
+  "task.integrated",
+  "task.budget-exceeded",
+  "task.scope-requested",
+  "host-check.started",
+  "host-check.finished",
+  "host-check.passed",
+  "host-check.skipped",
+] as const;
+const taskTimelineExecutionKinds = [
+  "execution.started",
+  "execution.finished",
+  "environment.started",
+  "environment.finished",
+  "environment.package-diff",
+] as const;
+// Older events fall off a long record; the latest attempts stay complete.
+const taskTimelineEventLimit = 600;
+
+function sqlList(values: readonly string[]) {
+  return values.map((value) => `'${value}'`).join(", ");
+}
+
+/** One stored event in a Task's record. `data` is the event's own JSON. */
+export type TaskTimelineEvent = {
+  readonly id: string;
+  readonly position: number;
+  readonly at: string;
+  readonly kind: string;
+  readonly subjectId: string;
+  readonly data: Readonly<Record<string, unknown>>;
+  readonly sessionId: string | null;
+  readonly executionId: string | null;
+  readonly actor: string | null;
+  readonly mode: string | null;
+};
+
 export class OrchestratorStore {
   readonly #db: Connection;
   readonly #readLocalMain: LocalMainReader;
@@ -1814,6 +1860,7 @@ export class OrchestratorStore {
           connection.exec(hostCheckInputsSchema);
           connection.exec(hostCheckRunsSchema);
           connection.exec(executionBaselineSchema);
+          connection.exec(executionTaskIndexSchema);
           connection.exec(operatorDeviceSchema);
           // Version 13: durable automatic Goal decomposition.
           if (version < 13) {
@@ -11287,6 +11334,14 @@ ${result.tail}`,
     this.#write((at) => {
       if (!this.isActiveConciergeSession(id))
         throw new OrchestratorStoreError("session-inactive");
+      const floor =
+        signal === "task-failure" ? this.#taskFailureSignalFloor() : undefined;
+      const taskIds =
+        floor === undefined
+          ? []
+          : this.#newTaskFailures(floor)
+              .slice(0, 20)
+              .map(({ id }) => id);
       this.#event(
         at,
         "concierge.signal-blocked",
@@ -11295,6 +11350,7 @@ ${result.tail}`,
         {
           reason: signal,
           blockReason,
+          ...(taskIds.length && { taskIds }),
           ...(screenReason && { screenReason }),
         },
         { sessionId: id },
@@ -12514,6 +12570,172 @@ ${result.tail}`,
       )
         return summarizePackageDiff(diff);
     });
+  }
+
+  /**
+   * The events a person reads in one Task's record, oldest first: the Task's
+   * own events, its executions' run and environment events, the Concierge
+   * actions authorized for it, and the Concierge task-failure signals (with
+   * their wait reasons) that covered it. Package diffs are reassembled.
+   */
+  taskTimelineEvents(taskId: string): {
+    events: readonly TaskTimelineEvent[];
+    earlierAttemptsOmitted: boolean;
+    attemptEventsOmitted: boolean;
+  } {
+    return this.#read(() => {
+      const id = this.#taskId(identifier(taskId));
+      type Row = {
+        id: string;
+        position: number;
+        at: string;
+        kind: string;
+        subjectId: string;
+        data: string;
+        sessionId: string | null;
+        executionId: string | null;
+        actor: string | null;
+        mode: string | null;
+      };
+      const columns = `e.id, e.rowid AS position, e.at, e.kind, e.subject_id AS subjectId, e.data,
+        e.session_id AS sessionId, e.execution_id AS executionId`;
+      const own = this.#db
+        .query<Row>(
+          `SELECT ${columns}, NULL AS actor, NULL AS mode FROM events e
+           WHERE e.subject_id = ?1 AND e.subject_kind = 'task' AND e.kind IN (${sqlList(taskTimelineTaskKinds)})`,
+        )
+        .all(id);
+      const runs = this.#db
+        .query<Row>(
+          `SELECT ${columns}, x.actor, x.mode FROM executions x
+           JOIN events e ON e.subject_id = x.id AND e.subject_kind = 'execution'
+           WHERE x.task_id = ?1 AND e.kind IN (${sqlList(taskTimelineExecutionKinds)})`,
+        )
+        .all(id);
+      const actions = this.#db
+        .query<Row>(
+          `SELECT ${columns}, NULL AS actor, NULL AS mode FROM events e
+           WHERE e.subject_id = 'Concierge' AND e.subject_kind = 'actor'
+             AND e.kind = 'concierge.action-authorized'
+             AND json_extract(e.data, '$.taskId') = ?1`,
+        )
+        .all(id);
+      const parse = ({
+        data,
+        ...row
+      }: Row | TaskTimelineEvent): TaskTimelineEvent => ({
+        ...row,
+        data: typeof data === "string" ? JSON.parse(data) : data,
+      });
+      const taskEvents = own.map(parse);
+      const firstFailure = taskEvents.reduce(
+        (first, row) =>
+          row.kind === "task.status" && row.data.status === "failed"
+            ? Math.min(first, row.position)
+            : first,
+        Infinity,
+      );
+      const related: TaskTimelineEvent[] = [];
+      if (Number.isFinite(firstFailure)) {
+        const sessionRows = this.#db
+          .query<Row>(
+            `SELECT ${columns}, NULL AS actor, NULL AS mode FROM events e
+             WHERE e.rowid > ?1 AND e.subject_kind = 'session'
+               AND e.subject_id IN (SELECT id FROM actor_sessions WHERE actor = 'Concierge')
+               AND e.kind IN ('concierge.task-failure-signal', 'concierge.signal-blocked')
+             ORDER BY e.rowid`,
+          )
+          .all(firstFailure);
+        const signals = new Set<string>();
+        for (const raw of sessionRows) {
+          const row = parse(raw);
+          const { data } = row;
+          const namesTask =
+            Array.isArray(data.taskIds) && data.taskIds.includes(id);
+          if (row.kind === "concierge.signal-blocked") {
+            // Older waits without task IDs have no reliable Task attribution.
+            if (data.reason === "task-failure" && namesTask) related.push(row);
+          } else if (typeof data.signalId === "string") {
+            const key = `${row.subjectId}/${data.signalId}`;
+            if (namesTask) signals.add(key);
+            if (signals.has(key)) related.push(row);
+          }
+        }
+      }
+      const rows = [...taskEvents, ...runs, ...actions, ...related].sort(
+        (a, b) => a.position - b.position,
+      );
+      const retries = rows.flatMap(({ kind }, index) =>
+        kind === "task.retried" ? [index] : [],
+      );
+      const cutoff = Math.max(0, rows.length - taskTimelineEventLimit);
+      const start =
+        cutoff === 0
+          ? 0
+          : (retries.find((index) => index >= cutoff) ?? retries.at(-1) ?? 0);
+      const attemptEventsOmitted = rows.length - start > taskTimelineEventLimit;
+      let kept = rows.slice(start);
+      if (attemptEventsOmitted) {
+        // Keep the opening boundary and the latest outcome even if the tail
+        // consists entirely of later events such as Concierge waits.
+        const outcome = kept.findLastIndex(
+          ({ kind, data }) =>
+            kind === "task.withdrawn" ||
+            kind === "task.superseded" ||
+            (kind === "task.status" &&
+              typeof data !== "string" &&
+              ["failed", "succeeded", "cancelled"].includes(
+                String(data.status),
+              )),
+        );
+        const recent = kept.length - taskTimelineEventLimit + 1;
+        kept =
+          outcome > 0 && outcome < recent
+            ? [kept[0]!, kept[outcome]!, ...kept.slice(recent + 1)]
+            : [kept[0]!, ...kept.slice(recent)];
+      }
+      return freeze({
+        earlierAttemptsOmitted: start > 0,
+        attemptEventsOmitted,
+        events: freeze(
+          kept.map(parse).map((row) =>
+            freeze(
+              row.kind === "environment.package-diff"
+                ? {
+                    ...row,
+                    data: {
+                      packageDiff: this.#packageDiff(row.subjectId, row.data),
+                    },
+                  }
+                : row,
+            ),
+          ),
+        ),
+      });
+    });
+  }
+
+  #packageDiff(
+    executionId: string,
+    evidence: { packageDiff?: unknown; snapshot?: unknown },
+  ): PackageDiffSummary | undefined {
+    try {
+      let diff = evidence.packageDiff as PackageDiff | undefined;
+      if (typeof evidence.snapshot === "string") {
+        const parts = this.#db
+          .query<{ text: string }>(
+            `SELECT json_extract(data, '$.text') AS text FROM events
+             WHERE subject_kind = 'execution' AND subject_id = ? AND kind = 'environment.package-diff-part'
+               AND json_extract(data, '$.snapshot') = ?
+             ORDER BY rowid`,
+          )
+          .all(executionId, evidence.snapshot);
+        diff = JSON.parse(parts.map(({ text }) => text).join(""));
+      }
+      return diff && summarizePackageDiff(diff);
+    } catch {
+      // The record stays readable without an unreadable diff.
+    }
   }
 
   latestReviewConcernAnswer(taskId: string): string | undefined {

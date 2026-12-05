@@ -361,6 +361,49 @@ async function loopbackBlocked() {
   });
 }
 
+test("preview serves the Workplace shell at app paths", async (t) => {
+  type ServeOptions = {
+    fetch(request: Request, server: { port: number }): Response;
+  };
+  const { Bun } = globalThis as unknown as {
+    Bun: {
+      serve(options: ServeOptions): { port: number; stop(): Promise<void> };
+    };
+  };
+  const server = { port: 8050, async stop() {} };
+  const serve = t.mock.method(Bun, "serve", () => server);
+  const preview = await startWorkplacePreview(0);
+  try {
+    const { fetch } = serve.mock.calls[0]!.arguments[0]!;
+    const get = (path: string) =>
+      fetch(
+        {
+          url: `http://127.0.0.1:8050${path}`,
+          method: "GET",
+          headers: new Headers({ host: "127.0.0.1:8050" }),
+        } as Request,
+        server,
+      );
+    const index = get("/");
+    const detail = get("/tasks/G1-7/");
+    assert.equal(detail.status, 200);
+    assert.equal(get("/goals/").status, 200);
+    assert.equal(
+      detail.headers.get("content-type"),
+      index.headers.get("content-type"),
+    );
+    assert.equal(
+      detail.headers.get("content-security-policy"),
+      index.headers.get("content-security-policy"),
+    );
+    assert.equal(await detail.text(), await index.text());
+    assert.equal(get("/tasks/%2e%2e").status, 404);
+    assert.equal(get("/tasks/a/b").status, 404);
+  } finally {
+    await preview.close();
+  }
+});
+
 test(
   "preview serves the Workplace and answers an authenticated inbox request",
   { timeout: 5000 },

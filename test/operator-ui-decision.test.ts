@@ -607,7 +607,7 @@ test("Task operation menus reach retry, replacement, withdrawal, policy, consult
     folds.children.map(({ visibleText, open }) => [visibleText, open]),
     [
       ["情報", false],
-      ["記録", false],
+      ["失敗の詳細", false],
     ],
   );
   for (const [label, key, danger] of [
@@ -4268,7 +4268,7 @@ test("Task detail shows Verification verdicts and keeps earlier output collapsed
   const detail = goals.find(
     (node) =>
       node.tag === "details" &&
-      node.querySelector(":scope > summary")?.textContent === "記録",
+      node.querySelector(":scope > summary")?.textContent === "検証結果",
   );
   assert.ok(detail);
   detail.open = true;
@@ -7104,7 +7104,7 @@ test("Goal attention cards open the existing Task, review, and publish actions",
   assert.equal(findAction("attention-task:task-G1-5", goals), undefined);
   click("task-G1-5", goals);
   await settle();
-  assert.match(goals.textContent, /やり直しの履歴/);
+  assert.match(goals.textContent, /やり直しの指示/);
   assert.ok(
     goals
       .querySelectorAll("pre.model-content")
@@ -8598,16 +8598,20 @@ test("memory panel protects drafts, isolates text, and supports recovery actions
 
 function sessionHistory() {
   const entries: unknown[] = [];
+  const paths: string[] = [];
   let index = -1;
   const history: ViewHistory = {
-    push(state) {
+    push(state, path) {
       entries.splice(index + 1);
+      paths.splice(index + 1);
       entries.push(structuredClone(state));
+      paths.push(path);
       index++;
     },
-    replace(state) {
+    replace(state, path) {
       if (index < 0) index = 0;
       entries[index] = structuredClone(state);
+      paths[index] = path;
     },
   };
   const screens = () =>
@@ -8615,16 +8619,19 @@ function sessionHistory() {
   return {
     history,
     screens,
+    paths,
     get index() {
       return index;
     },
-    back(host: { restore(state: unknown): void }) {
+    back(host: { restore(state: unknown, path?: string): void }) {
       assert.ok(index > 0);
-      host.restore(structuredClone(entries[--index]));
+      index--;
+      host.restore(structuredClone(entries[index]), paths[index]);
     },
-    forward(host: { restore(state: unknown): void }) {
+    forward(host: { restore(state: unknown, path?: string): void }) {
       assert.ok(index < entries.length - 1);
-      host.restore(structuredClone(entries[++index]));
+      index++;
+      host.restore(structuredClone(entries[index]), paths[index]);
     },
   };
 }
@@ -8669,6 +8676,7 @@ test("browser back and forward move between Goal list, Goal, Task, and tabs", as
     { tab: "goals", goalId: "goal-G1" },
     { tab: "goals", goalId: "goal-G1", taskId: task.id },
   ]);
+  assert.deepEqual(session.paths, ["/goals", "/goals/G1", "/tasks/G1-7"]);
   const heading = () => goals.querySelector("h1")?.visibleText ?? "";
   assert.equal(heading(), task.title);
 
@@ -8721,11 +8729,126 @@ test("browser back and forward move between Goal list, Goal, Task, and tabs", as
   assert.equal(elements.get("problems")!.hidden, false);
   assert.equal(session.screens().length, 5);
 
-  // Settings are not a screen of their own.
   elements.get("settings-toggle")!.dispatchEvent(new Event("click"));
-  host.closeSettings();
-  assert.equal(session.screens().length, 5);
+  elements.get("settings-display")!.dispatchEvent(new Event("click"));
+  assert.equal(elements.get("display-settings")!.hidden, false);
+  assert.equal(host.closeSettings(), true);
+  assert.deepEqual(session.paths, [
+    "/goals",
+    "/goals/G1",
+    "/decisions",
+    "/decisions/history",
+    "/problems",
+    "/settings/delegation",
+    "/settings/display",
+    "/problems",
+  ]);
+  session.back(host);
+  assert.equal(elements.get("display-settings")!.hidden, false);
+  session.back(host);
+  assert.equal(elements.get("delegation")!.hidden, false);
+  session.forward(host);
+  session.forward(host);
+  assert.equal(elements.get("settings")!.hidden, true);
+  assert.equal(elements.get("problems")!.hidden, false);
+  assert.equal(session.screens().length, 8);
   assert.ok(!requests.includes("goal.discard"));
+});
+
+test("a deep link keeps its screen before connecting and resolves refs and ids in place", async (t) => {
+  const { elements } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const session = sessionHistory();
+  const reads: string[] = [];
+  const host = createHostPanel(
+    {
+      socket: { readyState: 1 },
+      async request<M extends keyof Methods>(
+        method: M,
+        params: Methods[M]["params"],
+      ) {
+        if (method === "goal.get" || method === "task.get")
+          reads.push((params as { id: string }).id);
+        return methods[method](params);
+      },
+    } as unknown as WorkplaceChannel,
+    undefined,
+    undefined,
+    session.history,
+    undefined,
+    { tab: "goals", goalId: "goal-G1" },
+  );
+  assert.deepEqual(session.paths, ["/goals/goal-G1"]);
+  assert.deepEqual(reads, []);
+  host.connect();
+  await settle();
+  assert.deepEqual(session.paths, ["/goals/G1"]);
+
+  host.show({ tab: "goals", taskId: "G1-7" });
+  assert.deepEqual(session.paths, ["/goals/G1", "/tasks/G1-7"]);
+  await settle();
+  const task = methods["task.get"]({ id: "G1-7" });
+  assert.deepEqual(session.screens(), [
+    { tab: "goals", goalId: "goal-G1" },
+    { tab: "goals", taskId: task.id },
+  ]);
+  assert.deepEqual(session.paths, ["/goals/G1", "/tasks/G1-7"]);
+  assert.equal(
+    elements.get("goal-content")!.querySelector("h1")?.visibleText,
+    task.title,
+  );
+  await host.refresh();
+  assert.deepEqual(reads, ["goal-G1", "G1-7", task.id]);
+});
+
+test("a host-check deep link keeps its path while deferring the proposal read", async (t) => {
+  const { click, elements } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const id = "proposal-host-check-1";
+  const { digest } = methods["proposal.get"]({ id });
+  const initial = {
+    tab: "decisions",
+    hostCheck: { id, digest, back: { tab: "decisions" } },
+  } as const;
+  const session = sessionHistory();
+  const requests: (keyof Methods)[] = [];
+  const host = createHostPanel(
+    {
+      socket: { readyState: 1 },
+      allowHostChecks: true,
+      async request<M extends keyof Methods>(
+        method: M,
+        params: Methods[M]["params"],
+      ) {
+        requests.push(method);
+        return methods[method](params);
+      },
+    } as unknown as WorkplaceChannel,
+    undefined,
+    undefined,
+    session.history,
+    undefined,
+    initial,
+  );
+  const detail = elements.get("host-check-detail")!;
+  const path = `/decisions/host-checks/${id}/${digest}`;
+  assert.deepEqual(session.paths, [path]);
+  assert.ok(detail.hidden);
+  assert.equal(requests.length, 0);
+  host.connect();
+  host.show(initial);
+  await settle();
+  assert.equal(detail.hidden, false);
+  assert.ok(requests.includes("proposal.get"));
+  assert.deepEqual(session.paths, [path]);
+  click("host-check:back", detail);
+  assert.deepEqual(session.paths, [path, "/decisions"]);
 });
 
 test("browser history falls back to the Goal list for unknown screens", async (t) => {
@@ -9318,4 +9441,101 @@ test("replacement requests, takeover, and the row comparison use the task draft"
   );
   assert.equal(row().querySelector("button.primary"), undefined);
   assert.equal(methods["task.get"]({ id: "G32-2" }).status, "running");
+});
+
+test("Task detail shows the record by attempt with text-only Concierge reasons and output", async (t) => {
+  const { elements, click } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "G31-1" });
+  const reason = "<img src=x onerror=alert(1)> scope fixed";
+  const concierge = task.timeline.attempts[2]!.events[0]!;
+  concierge.reason = reason;
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  host.connect();
+  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  await settle();
+  const goals = elements.get("goal-content")!;
+  click(task.goalId, goals);
+  await settle();
+  click(task.id, goals);
+  await settle();
+
+  const record = goals.querySelector(".task-record")!;
+  assert.equal(record.getAttribute("aria-label"), "記録");
+  const toggles = record.querySelectorAll("button.record-attempt");
+  assert.deepEqual(
+    toggles.map((toggle) => toggle.getAttribute("aria-expanded")),
+    ["true", "false", "false", "false"],
+  );
+  assert.ok(toggles[0]!.visibleText.includes("4 回目"));
+  assert.ok(toggles[0]!.visibleText.includes("あなた · 上限を超えて"));
+  assert.ok(toggles[2]!.visibleText.includes("Concierge"));
+  assert.ok(toggles[3]!.visibleText.includes("置き換えで登録"));
+  const lists = record.querySelectorAll("ol.record-events");
+  assert.deepEqual(
+    lists.map(({ hidden }) => hidden),
+    [false, true, true, true],
+  );
+  // The failing event is bold, its dot red, and has a text equivalent.
+  const failed = lists[0]!
+    .querySelectorAll("span.record-dot")
+    .find((dot) => dot.dataset.tone === "failed")!;
+  const event = failed.parent!;
+  assert.ok(event.querySelector("p.strong"));
+  assert.ok(event.textContent.includes("失敗: "));
+  const output = event.querySelector("details.record-details")!;
+  assert.match(output.querySelector("summary")!.textContent, /最後の 4 行/);
+  assert.match(output.querySelector("pre")!.textContent, /Cannot stat/);
+  // Expanding an older attempt shows the Concierge reason as text only.
+  toggles[2]!.dispatchEvent(new Event("click"));
+  assert.equal(toggles[2]!.getAttribute("aria-expanded"), "true");
+  assert.equal(lists[2]!.hidden, false);
+  assert.ok(lists[2]!.visibleText.includes(reason));
+  assert.equal(record.querySelector("img"), undefined);
+  // Only status icons and dots carry the failure color, never the text.
+  assert.equal(record.querySelectorAll(".danger").length, 0);
+});
+
+test("a single-attempt Task record lists its events without attempt groups", async (t) => {
+  const { elements, click } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "G1-1" });
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  host.connect();
+  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  await settle();
+  const goals = elements.get("goal-content")!;
+  click(task.goalId, goals);
+  await settle();
+  click(task.id, goals);
+  await settle();
+  const record = goals.querySelector(".task-record")!;
+  assert.equal(record.querySelectorAll("button.record-attempt").length, 0);
+  assert.equal(
+    record.querySelectorAll("li.record-event").length,
+    task.timeline.attempts[0]!.events.length,
+  );
+  assert.ok(!record.visibleText.includes("回ごと"));
 });

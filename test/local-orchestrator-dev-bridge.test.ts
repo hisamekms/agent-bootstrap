@@ -20,6 +20,7 @@ import { operatorStatus } from "../src/local-orchestrator/operator-read.ts";
 import { parseWorkplaceArgs } from "../src/local-orchestrator/workplace.ts";
 import { createDeviceRegistry } from "../src/operator-ui/push/devices.ts";
 import { loadWorkplaceAssets } from "../src/operator-ui/assets.ts";
+import { bridgeAuthTimeoutCode } from "../src/operator-ui/session-end.ts";
 import type { TerminalExit } from "../src/sandbox-runtime.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
 
@@ -59,7 +60,7 @@ async function http(
     headers: import("node:http").IncomingHttpHeaders;
     body: string;
   }>((resolve, reject) => {
-    const client = request(new URL(path, url), { method, headers });
+    const client = request(url, { path, method, headers });
     client.on("response", (response) => {
       response.setEncoding("utf8");
       let body = "";
@@ -171,6 +172,127 @@ test("bridge enables WebSocket keepalive with a finite idle timeout", async (t) 
   const bridge = startDevBridge({ api: "/unused.sock", assets: new Map() });
   await bridge.close();
   assert.equal(serve.mock.callCount(), 1);
+});
+
+test("bridge gives auth timeouts a different close code from credential rejection", async (t) => {
+  type Socket = { data: object; close(code: number): void };
+  type ServeOptions = {
+    websocket: {
+      open(socket: Socket): void;
+      message(socket: Socket, message: string): void;
+      close(socket: Socket): void;
+    };
+  };
+  const { Bun } = globalThis as unknown as {
+    Bun: {
+      serve(options: ServeOptions): { port: number; stop(): Promise<void> };
+    };
+  };
+  const serve = t.mock.method(Bun, "serve", () => ({
+    port: 8050,
+    async stop() {},
+  }));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const bridge = startDevBridge({ api: "/unused.sock", assets: new Map() });
+  try {
+    const { websocket } = serve.mock.calls[0]!.arguments[0]!;
+    const codes: number[] = [];
+    const client = (): Socket => ({
+      data: {},
+      close(code) {
+        codes.push(code);
+        websocket.close(this);
+      },
+    });
+    const idle = client();
+    const invalid = client();
+    websocket.open(idle);
+    websocket.open(invalid);
+    websocket.message(invalid, JSON.stringify({ token: "wrong" }));
+    assert.deepEqual(codes, [1008]);
+    t.mock.timers.tick(5000);
+    assert.deepEqual(codes, [1008, bridgeAuthTimeoutCode]);
+  } finally {
+    await bridge.close();
+    t.mock.timers.reset();
+  }
+});
+
+test("bridge serves the Workplace shell only for app paths and prefers real assets", async (t) => {
+  type ServeOptions = {
+    fetch(request: Request, server: { port: number }): Response;
+  };
+  const { Bun } = globalThis as unknown as {
+    Bun: {
+      serve(options: ServeOptions): { port: number; stop(): Promise<void> };
+    };
+  };
+  const server = { port: 8050, async stop() {} };
+  const serve = t.mock.method(Bun, "serve", () => server);
+  const assets = new Map(await loadWorkplaceAssets());
+  assets.set("/goals/asset", {
+    body: new TextEncoder().encode("real asset"),
+    contentType: "text/plain",
+  });
+  const bridge = startDevBridge({ api: "/unused.sock", assets });
+  try {
+    const { fetch } = serve.mock.calls[0]!.arguments[0]!;
+    const get = (path: string, method = "GET") =>
+      fetch(
+        {
+          url: `http://127.0.0.1:8050${path}`,
+          method,
+          headers: new Headers({ host: "127.0.0.1:8050" }),
+        } as Request,
+        server,
+      );
+    const index = get("/index.html");
+    const html = await index.text();
+    for (const path of [
+      "/",
+      "/goals/G20",
+      "/goals/",
+      "/tasks/G20-2",
+      "/tasks/G31-1/",
+      "/decisions/history",
+      "/decisions/host-checks/proposal/digest",
+      "/settings/connection",
+      "/problems",
+      "/?view=decisions",
+    ]) {
+      const response = get(path);
+      assert.equal(response.status, 200, path);
+      assert.match(response.headers.get("content-type") ?? "", /^text\/html/);
+      assert.equal(
+        response.headers.get("content-security-policy"),
+        index.headers.get("content-security-policy"),
+      );
+      assert.match(
+        response.headers.get("content-security-policy") ?? "",
+        /default-src 'none'/,
+      );
+      assert.equal(await response.text(), html);
+    }
+    for (const path of [
+      "/../etc/passwd",
+      "/tasks/a/b",
+      "/tasks/%2e%2e",
+      "/goals/../problems",
+      "/foo",
+      "/index.html/x",
+    ])
+      assert.equal(get(path).status, 404, path);
+    const asset = get("/goals/asset");
+    assert.equal(asset.headers.get("content-type"), "text/plain");
+    assert.equal(await asset.text(), "real asset");
+    assert.match(
+      get("/app.js").headers.get("content-type") ?? "",
+      /javascript/,
+    );
+    assert.equal(get("/goals/G20", "POST").status, 405);
+  } finally {
+    await bridge.close();
+  }
 });
 
 test("bridge parses canonical HTTPS DNS origins", () => {
@@ -337,6 +459,14 @@ test(
       for (const { response, status } of [
         { response: await http(url, "/", "GET"), status: 200 },
         { response: await http(url, "/index.html", "GET"), status: 200 },
+        { response: await http(url, "/tasks/G20-2", "GET"), status: 200 },
+        // The server normalizes dot segments before routing: this is "/".
+        { response: await http(url, "/tasks/%2e%2e", "GET"), status: 200 },
+        { response: await http(url, "/tasks/a%2fb", "GET"), status: 404 },
+        { response: await http(url, "/tasks/G20-2/x", "GET"), status: 404 },
+        { response: await http(url, "/goals/", "GET"), status: 200 },
+        { response: await http(url, "/goals//", "GET"), status: 404 },
+        { response: await http(url, "/index.html/x", "GET"), status: 404 },
         { response: await http(url, "/missing", "GET"), status: 404 },
         { response: await http(url, "/ws", "GET"), status: 404 },
         { response: await http(url, "/", "HEAD"), status: 405 },
@@ -621,7 +751,7 @@ test(
         client.ws.send(first);
         assert.equal(await client.closed, 1008);
       }
-      assert.equal(await idle.closed, 1008);
+      assert.equal(await idle.closed, bridgeAuthTimeoutCode);
     } finally {
       await bridge.close();
     }

@@ -1,4 +1,4 @@
-import { workplaceEndedCode } from "../session-end.ts";
+import { bridgeAuthTimeoutCode, workplaceEndedCode } from "../session-end.ts";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import { resumeAction, WorkplaceChannel } from "./channel.ts";
@@ -20,14 +20,22 @@ import {
   type Methods,
 } from "./protocol.ts";
 import { installTerminalTouch } from "./terminal-touch.ts";
-import { browserViewHistory } from "./view-history.ts";
+import { clearSessionToken, readSessionToken } from "./session-token.ts";
+import { browserViewHistory, type View } from "./view-history.ts";
+import { viewFromPath, viewPath } from "./view-path.ts";
 
-const token = location.hash.slice(1);
+const token = readSessionToken(location.hash);
 const url = new URL(location.href);
-let pendingView = notificationView(url.searchParams.get("view"));
-url.searchParams.delete("view");
-url.hash = "";
-history.replaceState(history.state, "", url);
+const notified = notificationView(url.searchParams.get("view"));
+const initialView = notified ? { tab: notified } : viewFromPath(url.pathname);
+let pendingView: View | undefined = initialView?.hostCheck
+  ? initialView
+  : undefined;
+if (url.hash || url.search) {
+  url.hash = "";
+  url.search = "";
+  history.replaceState(null, "", url);
+}
 
 const remote =
   location.protocol === "https:" && location.hostname !== "127.0.0.1";
@@ -48,7 +56,7 @@ if ("serviceWorker" in navigator) {
     if (!view) return;
     if (connected) panel.show(view);
     else {
-      pendingView = view;
+      pendingView = { tab: view };
       checkConnection?.();
     }
   });
@@ -177,6 +185,13 @@ type TerminalState =
   | "unavailable"
   | "restarting";
 let terminalOwner = false;
+const terminalSettleMs = 250;
+let terminalReplayUntil = Infinity;
+/** Output after attachment settles is new; the redraw right after it is not. */
+function settleReplay() {
+  if (terminalReplayUntil === Infinity)
+    terminalReplayUntil = performance.now() + terminalSettleMs;
+}
 let terminalState: TerminalState = "attaching";
 const terminalLabels: Record<TerminalState, string> = {
   attaching: "接続しています",
@@ -213,6 +228,7 @@ function terminalAttached({
 }: Methods["concierge.attach"]["result"]) {
   terminalOwner = true;
   term.write(decodeBase64(replay));
+  settleReplay();
   lastSize = undefined;
   setTerminalState(
     status === "terminal-restarting"
@@ -305,10 +321,12 @@ term.onBinary((bytes) =>
   sendInput(Uint8Array.from(bytes, (byte) => byte.charCodeAt(0))),
 );
 
+const bridgeReadySockets = new WeakSet<WebSocket>();
 function openChannel() {
   return new WorkplaceChannel(({ method, params }) => {
     switch (method) {
       case "bridge.ready":
+        if (channel) bridgeReadySockets.add(channel.socket);
         notifications.setAuth(
           params.auth === "token" || params.auth === "device"
             ? params.auth
@@ -321,6 +339,7 @@ function openChannel() {
         break;
       case "concierge.output":
         term.write(decodeBase64(params.data));
+        if (performance.now() >= terminalReplayUntil) drawer.notice("output");
         break;
       case "concierge.exit":
         setTerminalState("ended");
@@ -330,6 +349,7 @@ function openChannel() {
             : `Concierge が終了しました（コード: ${params.exitCode}）。`;
         break;
       case "concierge.notice":
+        if (params.code !== "terminal-ready") drawer.notice("notice");
         switch (params.code) {
           case "input-transferred":
             transferInput();
@@ -345,6 +365,7 @@ function openChannel() {
             break;
           case "terminal-ready":
           case "recycle-finished":
+            settleReplay();
             setTerminalState(terminalOwner ? "interactive" : "read-only");
             lastSize = undefined;
             fitTerminal();
@@ -381,11 +402,15 @@ const panel = createHostPanel(
   notifications.open,
   browserViewHistory(history),
   takeConciergeInput,
+  initialView,
 );
 // Entries hold only the screen; the token stays out of the URL and the state.
 // Each screen sets its own scroll position.
 history.scrollRestoration = "manual";
-window.addEventListener("popstate", ({ state }) => panel.restore(state));
+window.addEventListener("popstate", ({ state }) => {
+  pendingView = undefined;
+  panel.restore(state, location.pathname);
+});
 
 function connectionState(
   state: "connecting" | "connected" | "disconnected",
@@ -425,6 +450,8 @@ if (channel) {
     reconnect.disabled = true;
     lastSize = undefined;
     terminalOwner = false;
+    // Initial terminal output can include the redraw triggered by attachment.
+    terminalReplayUntil = Infinity;
     resetTerminalTouch();
     term.reset();
     terminalNotice.textContent = "";
@@ -463,7 +490,8 @@ if (channel) {
       }
     }
 
-    function showDisconnected(ended = false) {
+    function showDisconnected(code?: number) {
+      const ended = code === workplaceEndedCode;
       if (disconnected && !ended) return;
       disconnected = true;
       connected = false;
@@ -474,7 +502,11 @@ if (channel) {
       if (ended && !isDevice) panel.sessionEnded();
       connectionState(
         "disconnected",
-        ended ? "Workplace は終了しました。" : "切断されました",
+        ended
+          ? "Workplace は終了しました。"
+          : code === bridgeAuthTimeoutCode
+            ? "接続の認証が時間切れになりました。"
+            : "切断されました",
       );
     }
 
@@ -527,6 +559,7 @@ if (channel) {
         })
         .catch(() => {
           if (current()) {
+            settleReplay();
             setTerminalState("unavailable");
             terminalNotice.textContent = "Concierge に接続できませんでした。";
           }
@@ -534,7 +567,9 @@ if (channel) {
     });
     socket.addEventListener("close", ({ code }) => {
       if (socket !== workplaceChannel.socket) return;
-      showDisconnected(code === workplaceEndedCode);
+      if (token && code === 1008 && !bridgeReadySockets.has(socket))
+        clearSessionToken();
+      showDisconnected(code);
       if (isDevice) retry.schedule();
       if (isDevice && code === 1008)
         void readDeviceStatus().then((status) => {
@@ -572,10 +607,9 @@ if (channel) {
       button.disabled = true;
       const status = await readDeviceStatus();
       if (status === "paired") {
-        if (pendingView) {
-          url.searchParams.set("view", pendingView);
-          location.replace(url);
-        } else location.reload();
+        const path = pendingView && viewPath(pendingView);
+        if (path && path !== location.pathname) location.replace(path);
+        else location.reload();
         return;
       }
       button.disabled = false;

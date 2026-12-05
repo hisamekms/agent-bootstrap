@@ -79,21 +79,24 @@ import {
   type TaskDetail,
   type TaskSummary,
   type VerificationRound,
+  type TaskTimelineAttempt,
+  type TaskTimelineEntry,
 } from "./protocol.ts";
 
 import { icon, visual, workStateMark } from "./icons.ts";
 import {
   normalize,
   tabs,
-  viewFromState,
   viewKey,
   viewState,
   type BaseView,
   type HostCheckView,
+  type SettingsSection,
   type Tab,
   type View,
   type ViewHistory,
 } from "./view-history.ts";
+import { restoreView, viewPath } from "./view-path.ts";
 import {
   compareWorkStates,
   goalProgressFraction,
@@ -4992,6 +4995,253 @@ function verificationResults(rounds: readonly VerificationRound[]) {
   );
 }
 
+// Which attempts of a Task record the person opened or closed, by Task.
+const recordOpen = new Map<string, boolean>();
+const recordTime = new Intl.DateTimeFormat("ja-JP", {
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23",
+});
+const recordDay = new Intl.DateTimeFormat("ja-JP", {
+  month: "numeric",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+const recordTones: Record<TaskTimelineEntry["tone"], string> = {
+  failed: "失敗",
+  success: "成功",
+  waiting: "待ち",
+  concierge: "Concierge の操作",
+  neutral: "",
+};
+
+function recordClock(at: string, format: Intl.DateTimeFormat) {
+  const time = Date.parse(at);
+  const node = textElement(
+    "time",
+    Number.isFinite(time) ? format.format(time) : "—",
+    "record-time",
+  );
+  node.dateTime = at;
+  return node;
+}
+
+function recordOrigin(attempt: TaskTimelineAttempt) {
+  const who = {
+    operator: "あなた",
+    concierge: "Concierge",
+    host: "自動",
+    supersede: "置き換えで登録",
+    plan: "計画から登録",
+  }[attempt.origin];
+  return attempt.beyondLimit ? `${who} · 上限を超えて` : who;
+}
+
+function recordEntry(task: TaskDetail, entry: TaskTimelineEntry) {
+  const dot = textElement("span", "", "record-dot");
+  dot.dataset.tone = entry.tone;
+  dot.setAttribute("aria-hidden", "true");
+  const tone = recordTones[entry.tone];
+  const text = group(
+    "p",
+    `record-text${entry.tone === "failed" ? " strong" : ""}`,
+    ...(tone ? [textElement("span", `${tone}: `, "sr-only")] : []),
+    document.createTextNode(entry.text),
+  );
+  const body = group("div", "record-body", text);
+  if (entry.note) body.append(textElement("p", entry.note, "meta"));
+  if (entry.reason !== undefined)
+    body.append(
+      group(
+        "p",
+        "record-reason model-content",
+        textElement("span", "Concierge の理由（AI の記述）: ", "sr-only"),
+        textElement("span", "理由：", "meta"),
+        textElement("bdi", entry.reason),
+      ),
+    );
+  else if (entry.reasonWithheld)
+    body.append(
+      textElement("p", "理由は秘密情報の可能性があるため伏せました", "meta"),
+    );
+  if (entry.retryNote !== undefined) {
+    const note = task.retryHistory.find(
+      ({ attempt }) => attempt === entry.retryNote,
+    )?.note;
+    if (note)
+      body.append(
+        group(
+          "details",
+          "record-details",
+          textElement("summary", "やり直しの指示を見る"),
+          textElement("pre", note, "model-content"),
+        ),
+      );
+  }
+  if (entry.output) {
+    const { tail, withheld, lines, path, truncated } = entry.output;
+    body.append(
+      withheld
+        ? textElement(
+            "p",
+            "VM の出力は秘密情報の可能性があるため伏せました",
+            "meta",
+          )
+        : group(
+            "details",
+            "record-details",
+            textElement(
+              "summary",
+              `VM の出力を見る（最後の ${lines} 行${truncated ? "・途中から" : ""}）`,
+            ),
+            textElement("pre", tail ?? "", "record-log"),
+            textElement("p", `全体: ${path}`, "meta"),
+          ),
+    );
+  }
+  if (entry.verificationRound !== undefined) {
+    const round = task.verificationRounds.find(
+      ({ round }) => round === entry.verificationRound,
+    );
+    if (round) {
+      const [label] = verificationVerdicts[round.verdict];
+      text.append(document.createTextNode(`（${round.round} 回目: ${label}）`));
+      if (round.note || round.steps || round.failedStep)
+        body.append(
+          group(
+            "details",
+            "record-details",
+            textElement("summary", "検証の結果を見る"),
+            verificationResults([round]),
+          ),
+        );
+    }
+  }
+  return group(
+    "li",
+    "record-event",
+    recordClock(entry.at, recordTime),
+    dot,
+    body,
+  );
+}
+
+function recordEvents(task: TaskDetail, attempt: TaskTimelineAttempt) {
+  const list = group(
+    "ol",
+    "record-events",
+    ...attempt.events.map((entry) => recordEntry(task, entry)),
+  );
+  return list;
+}
+
+/** The Task record: attempts newest first, the latest one open. */
+function taskRecord(task: TaskDetail) {
+  const { attempts, earlierAttemptsOmitted, attemptEventsOmitted } =
+    task.timeline;
+  const heading = group(
+    "div",
+    "record-heading",
+    textElement("h2", "記録", "work-heading"),
+    ...(attempts.length > 1
+      ? [textElement("span", "回ごと · 新しい順", "meta")]
+      : []),
+  );
+  const aside = group("section", "work-side task-record", heading);
+  aside.setAttribute("aria-label", "記録");
+  // Results the record could not place in an attempt stay readable below it.
+  const placed = attempts.flatMap(({ events }) => events);
+  const rounds = task.verificationRounds.filter(
+    ({ round }) =>
+      !placed.some(({ verificationRound }) => verificationRound === round),
+  );
+  const notes = task.retryHistory.filter(
+    ({ attempt, note }) =>
+      note !== null && !placed.some(({ retryNote }) => retryNote === attempt),
+  );
+  const extras = [
+    ...(earlierAttemptsOmitted
+      ? [textElement("p", "これより前の回は省略しました", "meta")]
+      : []),
+    ...(attemptEventsOmitted
+      ? [textElement("p", "最新の回の記録を一部省略しました", "meta")]
+      : []),
+    ...(rounds.length
+      ? [
+          group(
+            "details",
+            "record-details",
+            textElement("summary", "検証結果"),
+            verificationResults(rounds),
+          ),
+        ]
+      : []),
+    ...notes.map(({ attempt, at, note }) =>
+      group(
+        "details",
+        "record-details",
+        textElement(
+          "summary",
+          `やり直しの指示（${attempt + 1} 回目 · ${formatTimestamp(at)}）`,
+        ),
+        textElement("pre", note ?? "", "model-content"),
+      ),
+    ),
+  ];
+  if (!attempts.length) {
+    aside.append(textElement("p", "記録はまだありません。", "meta"), ...extras);
+    return aside;
+  }
+  if (attempts.length === 1 && !earlierAttemptsOmitted) {
+    aside.append(recordEvents(task, attempts[0]!), ...extras);
+    return aside;
+  }
+  const list = group("div", "record-attempts");
+  attempts.forEach((attempt, index) => {
+    const key = `${task.id}:${attempt.attempt}`;
+    const open = recordOpen.get(key) ?? index === 0;
+    const events = recordEvents(task, attempt);
+    events.id = `record-${task.id}-${attempt.attempt}`.replace(
+      /[^A-Za-z0-9_-]/g,
+      "-",
+    );
+    events.hidden = !open;
+    const toggle = group(
+      "button",
+      "record-attempt",
+      group(
+        "span",
+        "record-attempt-main",
+        group(
+          "span",
+          "",
+          textElement("span", `${attempt.attempt} 回目`, "strong"),
+          textElement("span", ` · ${recordOrigin(attempt)}`, "meta"),
+        ),
+        textElement("span", attempt.summary, "meta record-summary"),
+      ),
+      recordClock(attempt.startedAt, recordDay),
+      icon("chevron"),
+    );
+    toggle.type = "button";
+    toggle.dataset.focusKey = `record:${key}`;
+    toggle.setAttribute("aria-expanded", String(open));
+    toggle.setAttribute("aria-controls", events.id);
+    toggle.addEventListener("click", () => {
+      const next = events.hidden === true;
+      events.hidden = !next;
+      toggle.setAttribute("aria-expanded", String(next));
+      recordOpen.set(key, next);
+    });
+    list.append(group("div", "record-attempt-group", toggle, events));
+  });
+  aside.append(list, ...extras);
+  return aside;
+}
+
 function taskDetail(
   task: TaskDetail,
   delegation: HTMLElement,
@@ -5292,7 +5542,7 @@ function taskDetail(
         ]
       : []),
   ]);
-  const record = detailFold("記録", `task-record:${task.id}`, [
+  const situationItems: Node[] = [
     // Another Task's block still stops this one; keep its controls reachable.
     ...(hostCheckClear && !ownClear ? [hostCheckClear] : []),
     ...(!attention && decision ? [decision] : []),
@@ -5310,88 +5560,75 @@ function taskDetail(
         ]
       : []),
     ...hostCheckResults(task),
-    ...(task.verificationRounds?.length
-      ? [sectionTitle("検証結果"), verificationResults(task.verificationRounds)]
-      : task.verificationNote
-        ? [
-            sectionTitle("検証の失敗出力"),
-            group(
-              "details",
-              "",
-              textElement("summary", "検証の出力", "meta"),
-              textElement("pre", task.verificationNote, "model-content"),
-            ),
-          ]
-        : []),
-    ...(task.retryHistory.length
+    ...(!task.verificationRounds?.length && task.verificationNote
       ? [
-          sectionTitle("やり直しの履歴"),
-          ...task.retryHistory.map(({ attempt, at, note }) =>
-            group(
-              "div",
-              "stack",
-              textElement(
-                "p",
-                `やり直し ${attempt}（${formatTimestamp(at)}）`,
-                "meta",
-              ),
-              note === null
-                ? textElement("p", "指示なし", "meta")
-                : textElement("pre", note, "model-content"),
-            ),
+          sectionTitle("検証の失敗出力"),
+          group(
+            "details",
+            "",
+            textElement("summary", "検証の出力", "meta"),
+            textElement("pre", task.verificationNote, "model-content"),
           ),
         ]
       : []),
-    sectionTitle("最近の実行"),
-    ...(task.executions.length
-      ? task.executions.map(
-          ({
-            actor,
-            mode,
-            status,
-            startedAt,
-            finishedAt,
-            tokens,
-            harness,
-            model,
-            environment,
-            projectInstructionsVersion,
-            code,
-            next,
-          }) =>
-            group(
-              "div",
-              "stack",
-              textElement(
-                "p",
-                `${actor === "Planner" ? "AI が計画" : actor === "Reviewer" ? "AI が検証・レビュー" : "AI が実行"}${harness === "codex" ? "（Codex）" : ""}${model ? ` / ${model}` : ""} / ${mode} / ${status} · ${formatTimestamp(startedAt)} → ${formatTimestamp(finishedAt)}${environment ? ` · 環境 ${environment.key}（${environment.failure ? failureReason(environment.failure) : environment.cacheHit ? "キャッシュ" : "ビルド"}）` : ""}`,
-                "meta",
+  ];
+  if (!situationItems.length)
+    situationItems.push(
+      textElement("p", "いま対応することはありません。", "meta"),
+    );
+  // The record is history; what still needs action stays in the main column.
+  const record = detailFold(
+    task.failure ? "失敗の詳細" : "いまの状況",
+    `task-record:${task.id}`,
+    situationItems,
+  );
+  info
+    .querySelector(".work-fold-content")
+    ?.append(
+      sectionTitle("最近の実行"),
+      ...(task.executions.length
+        ? task.executions.map(
+            ({
+              actor,
+              mode,
+              status,
+              startedAt,
+              finishedAt,
+              tokens,
+              harness,
+              model,
+              environment,
+              projectInstructionsVersion,
+              code,
+              next,
+            }) =>
+              group(
+                "div",
+                "stack",
+                textElement(
+                  "p",
+                  `${actor === "Planner" ? "AI が計画" : actor === "Reviewer" ? "AI が検証・レビュー" : "AI が実行"}${harness === "codex" ? "（Codex）" : ""}${model ? ` / ${model}` : ""} / ${mode} / ${status} · ${formatTimestamp(startedAt)} → ${formatTimestamp(finishedAt)}${environment ? ` · 環境 ${environment.key}（${environment.failure ? failureReason(environment.failure) : environment.cacheHit ? "キャッシュ" : "ビルド"}）` : ""}`,
+                  "meta",
+                ),
+                ...(projectInstructionsVersion === undefined
+                  ? []
+                  : [
+                      textElement(
+                        "p",
+                        `プロジェクト指示 バージョン ${projectInstructionsVersion}`,
+                        "meta",
+                      ),
+                    ]),
+                ...tokenBudget(tokens, task.budgets.maxTokens),
+                ...(code ? [textElement("code", code)] : []),
+                ...(next ? [textElement("p", next, "meta")] : []),
               ),
-              ...(projectInstructionsVersion === undefined
-                ? []
-                : [
-                    textElement(
-                      "p",
-                      `プロジェクト指示 バージョン ${projectInstructionsVersion}`,
-                      "meta",
-                    ),
-                  ]),
-              ...tokenBudget(tokens, task.budgets.maxTokens),
-              ...(code ? [textElement("code", code)] : []),
-              ...(next ? [textElement("p", next, "meta")] : []),
-            ),
-        )
-      : [textElement("p", "実行はありません。", "meta")]),
-    sectionTitle("最近のイベント"),
-    ...(task.events.length
-      ? task.events.map(({ kind, at }) =>
-          textElement("p", `${formatTimestamp(at)} · ${kind}`, "meta"),
-        )
-      : [textElement("p", "イベントはありません。", "meta")]),
-  ]);
-  const root = group(
+          )
+        : [textElement("p", "実行はありません。", "meta")]),
+    );
+  const main = group(
     "div",
-    "task-detail work-detail",
+    "work-main",
     header,
     group(
       "div",
@@ -5400,6 +5637,12 @@ function taskDetail(
       stages,
     ),
     group("div", "work-detail-folds", info, record),
+  );
+  const root = group(
+    "div",
+    "task-detail work-detail work-split",
+    main,
+    taskRecord(task),
   );
   header.append(
     workMenu(root, "Task", task.id, taskOperations(task, root, delegation)),
@@ -9675,8 +9918,7 @@ const settingsSections = {
   connection: "connection-settings",
   notifications: "notification-settings",
   workplace: "workplace-settings",
-} as const;
-type SettingsSection = keyof typeof settingsSections;
+} satisfies Record<SettingsSection, string>;
 
 const handoffFailureReasons: Readonly<Record<string, string>> = {
   "operator-input": "入力中だったため",
@@ -9720,6 +9962,7 @@ export function createHostPanel(
   openNotifications = () => {},
   viewHistory?: ViewHistory,
   takeConciergeInput = async () => false,
+  initialView?: View,
 ) {
   if (channel) conciergeTakeovers.set(channel, takeConciergeInput);
   const notice = element("inbox-notice");
@@ -9880,6 +10123,7 @@ export function createHostPanel(
   // The screen of the current history entry, so an unchanged screen is not
   // pushed twice, and the screen restored from history until it has loaded.
   let historyKey = viewKey(view);
+  let historyPath: string = viewPath(view);
   let restoredView: View | undefined;
   let settings: SettingsSection | undefined;
   let settingsTrigger: HTMLElement | undefined;
@@ -9943,6 +10187,7 @@ export function createHostPanel(
   let goals: GoalSummary[] = [];
   let problems: Problem[][] = [];
   let lastGoal: GoalDetail | undefined;
+  let lastTask: Methods["task.get"]["result"] | undefined;
   const exportMessages = new Map<string, string>();
   const publishMessages = new Map<string, string>();
   let prMessage = "";
@@ -11104,6 +11349,7 @@ export function createHostPanel(
   function openSettings(
     section: SettingsSection,
     trigger = document.activeElement,
+    record: "push" | "none" = "push",
   ) {
     now.close(false);
     if (!settings && trigger instanceof HTMLElement) settingsTrigger = trigger;
@@ -11112,6 +11358,8 @@ export function createHostPanel(
       if (section === "workplace") notice.textContent = "";
     }
     settings = section;
+    view.settings = section;
+    recordView(view, record);
     updateVisibility();
     element(`settings-${section}`).focus();
     if (section === "notifications") openNotifications();
@@ -11141,6 +11389,8 @@ export function createHostPanel(
     if (!settings) return false;
     leaveWorkplaceSettings();
     settings = undefined;
+    delete view.settings;
+    recordView(view, "push");
     updateVisibility();
     const target =
       settingsTrigger?.isConnected && !settingsTrigger.closest("[hidden]")
@@ -11288,17 +11538,41 @@ export function createHostPanel(
     return [nav];
   }
 
+  function pathFor(next: View) {
+    return viewPath(next, {
+      goalRef:
+        next.goalId === lastGoal?.id
+          ? lastGoal?.ref
+          : (goals.find(({ id }) => id === next.goalId)?.ref ??
+            (next.goalId === lastTask?.goalId ? lastTask?.goalRef : undefined)),
+      taskRef:
+        next.taskId === lastTask?.id
+          ? lastTask?.ref
+          : lastGoal?.tasks.find(({ id }) => id === next.taskId)?.ref,
+    });
+  }
+
+  function recordView(next: View, record: "push" | "replace" | "none") {
+    const key = viewKey(next);
+    if (record === "replace" || (record === "push" && key !== historyKey)) {
+      const path = pathFor(next);
+      viewHistory?.[record](viewState(next), path);
+      historyPath = path;
+    }
+    historyKey = key;
+  }
+
   function navigate(
     next: View,
     decisionId?: string,
     fromGoalSwitcher = false,
     record: "push" | "replace" | "none" = "push",
   ) {
-    const key = viewKey(next);
-    if (record === "replace") viewHistory?.replace(viewState(next));
-    else if (record === "push" && key !== historyKey)
-      viewHistory?.push(viewState(next));
-    historyKey = key;
+    if (next.settings) {
+      const { settings: _settings, ...base } = next;
+      next = base;
+    }
+    recordView(next, record);
     restoredView = undefined;
     now.close(false);
     leaveWorkplaceSettings();
@@ -11400,21 +11674,22 @@ export function createHostPanel(
       !settings &&
       !disconnected &&
       channel.socket === socket &&
-      (source.goalId
-        ? goals.some(
-            ({ id, nextAction }) =>
-              id === source.goalId &&
-              nextAction?.kind === "host-check" &&
-              nextAction.proposal.id === expected.id &&
-              nextAction.proposal.digest === expected.digest,
-          )
-        : pendingDecisions(items).some(
+      ((source.itemId === undefined &&
+        goals.some(
+          ({ id, nextAction }) =>
+            (source.goalId === undefined || id === source.goalId) &&
+            nextAction?.kind === "host-check" &&
+            nextAction.proposal.id === expected.id &&
+            nextAction.proposal.digest === expected.digest,
+        )) ||
+        (!source.goalId &&
+          pendingDecisions(items).some(
             (row) =>
               "answer" in row &&
               row.answer.kind === "host-check" &&
               row.answer.id === expected.id &&
               row.answer.digest === expected.digest,
-          ));
+          )));
     try {
       const proposal = await channel.request("proposal.get", {
         id: expected.id,
@@ -11761,6 +12036,23 @@ export function createHostPanel(
             (task.status === "fulfilled" && task.value))
         )
           restoredView = undefined;
+        const loadedGoal = goal.status === "fulfilled" ? goal.value : undefined;
+        const loadedTask = task.status === "fulfilled" ? task.value : undefined;
+        if (loadedGoal || loadedTask) {
+          if (loadedGoal) lastGoal = loadedGoal;
+          if (loadedTask) lastTask = loadedTask;
+          const resolved: View = {
+            ...current,
+            ...(loadedGoal && { goalId: loadedGoal.id }),
+            ...(loadedTask && {
+              taskId: loadedTask.id,
+              ...(current.goalId && { goalId: loadedTask.goalId }),
+            }),
+          };
+          if (viewKey(resolved) !== historyKey) view = resolved;
+          if (view !== current || pathFor(view) !== historyPath)
+            recordView(view, "replace");
+        }
         updateHostCheck?.();
         if (reads.some(({ status }) => status === "rejected"))
           notice.textContent = "作業の状況を一部更新できませんでした。";
@@ -11848,7 +12140,7 @@ export function createHostPanel(
             );
           }
         } else if (goal.status === "fulfilled" && goal.value) {
-          const detail = (lastGoal = goal.value);
+          const detail = goal.value;
           const exportMessage = exportMessages.get(detail.id) ?? "";
           const publishMessage = publishMessages.get(detail.id) ?? "";
           const tasks = new Set(detail.tasks.map(({ id }) => id));
@@ -12261,48 +12553,54 @@ export function createHostPanel(
     document.addEventListener("visibilitychange", () => void refresh());
   }
   // Shows the screen of a history entry that the browser moved to.
-  function restore(state: unknown) {
+  function restore(state: unknown, path?: string) {
     // Leaving a screen through history never answers what it was confirming.
     inbox?.cancelConfirmation(element("decisions"));
-    const restored = viewFromState(state);
+    const restored = restoreView(state, path);
     if (!restored) {
       navigate({ tab: "goals" }, undefined, false, "replace");
       return;
     }
-    if (restored.hostCheck) {
-      const { back, itemId, goalId } = restored.hostCheck;
-      if (!channel) navigate(back, undefined, false, "replace");
-      else
-        void showHostCheck(
-          restored.hostCheck,
-          back,
-          {
-            ...(itemId !== undefined && { itemId }),
-            ...(goalId !== undefined && { goalId }),
-          },
-          "none",
-        );
-      return;
-    }
-    navigate(restored, undefined, false, "none");
+    historyPath = path ?? pathFor(restored);
+    showView(restored, "none");
     if (restored.goalId || restored.taskId) restoredView = view;
   }
 
+  function showView(next: View, record: "push" | "none") {
+    if (next.settings) recordView(next, record);
+    const navigation = next.settings ? "none" : record;
+    if (next.hostCheck && channel && !disconnected) {
+      const { back, itemId, goalId } = next.hostCheck;
+      void showHostCheck(
+        next.hostCheck,
+        back,
+        {
+          ...(itemId !== undefined && { itemId }),
+          ...(goalId !== undefined && { goalId }),
+        },
+        navigation,
+      );
+    } else navigate(normalize(next), undefined, false, navigation);
+    if (next.settings) openSettings(next.settings, undefined, "none");
+  }
+
+  if (initialView) showView(initialView.hostCheck?.back ?? initialView, "none");
   updateVisibility();
-  viewHistory?.replace(viewState(view));
+  recordView(initialView ?? view, "replace");
   return {
     refresh,
     closeSettings,
     closeNow: now.close,
     restore,
-    show(tab: "goals" | "decisions" | "problems") {
-      navigate({ tab });
+    show(screen: Tab | View) {
+      showView(typeof screen === "string" ? { tab: screen } : screen, "push");
     },
     connect() {
       disconnected = false;
       if (settings === "memory") void memory?.search();
       inbox?.invalidate();
-      void refresh();
+      if (view.hostCheck) showView(view, "none");
+      else void refresh();
     },
     disconnect() {
       if (failureWake !== undefined) previousView = "";

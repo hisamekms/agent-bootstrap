@@ -19,6 +19,8 @@ test("history entries keep only the screen and read back unchanged", () => {
     { tab: "decisions" },
     { tab: "decisions", history: true },
     { tab: "problems" },
+    { tab: "problems", settings: "connection" },
+    { tab: "goals", goalId: "goal-G1", settings: "memory" },
     {
       tab: "decisions",
       hostCheck: {
@@ -27,6 +29,7 @@ test("history entries keep only the screen and read back unchanged", () => {
         itemId: "inbox-proposal-host-check-1",
         back: { tab: "decisions" },
       },
+      settings: "display",
     },
     {
       tab: "decisions",
@@ -94,6 +97,8 @@ test("unexpected history state is rejected", () => {
     { workplaceView: { tab: "goals", goalId: "x".repeat(257) } },
     { workplaceView: { tab: "goals", taskId: "line\nbreak" } },
     { workplaceView: { tab: "goals", goalId: "ゴール" } },
+    { workplaceView: { tab: "goals", settings: "other" } },
+    { workplaceView: { tab: "goals", settings: true } },
     { workplaceView: { tab: "goals", history: true } },
     { workplaceView: { tab: "decisions", history: "yes" } },
     { workplaceView: { tab: "decisions", goalId: "goal-G1" } },
@@ -143,16 +148,24 @@ test("a host check opened from another one returns where the first returned", ()
   });
 });
 
-test("browser history entries leave the URL alone", () => {
+test("browser history records each screen's path", () => {
   const calls: unknown[][] = [];
   const history = browserViewHistory({
     pushState: (...args: unknown[]) => calls.push(["push", ...args]),
     replaceState: (...args: unknown[]) => calls.push(["replace", ...args]),
   } as unknown as History);
-  history.push({ workplaceView: { tab: "goals", goalId: "goal-G1" } });
-  history.replace({ workplaceView: { tab: "goals" } });
+  history.push(
+    { workplaceView: { tab: "goals", goalId: "goal-G1" } },
+    "/goals/G1",
+  );
+  history.replace({ workplaceView: { tab: "goals" } }, "/goals");
   assert.deepEqual(calls, [
-    ["push", { workplaceView: { tab: "goals", goalId: "goal-G1" } }, ""],
-    ["replace", { workplaceView: { tab: "goals" } }, ""],
+    [
+      "push",
+      { workplaceView: { tab: "goals", goalId: "goal-G1" } },
+      "",
+      "/goals/G1",
+    ],
+    ["replace", { workplaceView: { tab: "goals" } }, "", "/goals"],
   ]);
 });

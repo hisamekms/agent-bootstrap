@@ -12,7 +12,27 @@ export function createConciergeDrawer(
   onChange: (collapsed: boolean) => void,
   storage: () => Pick<Storage, "getItem" | "setItem"> = () => localStorage,
 ) {
-  const glyph = toggle.querySelector("span");
+  const glyph = toggle.querySelector(".drawer-glyph");
+  const pip = toggle.querySelector<HTMLElement>(".rail-pip");
+  // New Concierge notices and output while the drawer is closed.
+  let unseenNotices = 0;
+  let unseenOutput = false;
+  const unseen = () => unseenNotices + (unseenOutput ? 1 : 0);
+
+  function label() {
+    const count = unseen();
+    const text = collapsed
+      ? count
+        ? `Concierge を開く（新しい知らせ ${count} 件）`
+        : "Concierge を開く"
+      : "Concierge をたたむ";
+    toggle.setAttribute("aria-label", text);
+    toggle.title = text;
+    if (pip) {
+      pip.hidden = !collapsed || !count;
+      pip.textContent = count > 99 ? "99+" : String(count);
+    }
+  }
   let collapsed = overlay.matches;
   if (!overlay.matches) {
     try {
@@ -33,10 +53,12 @@ export function createConciergeDrawer(
   function setCollapsed(value: boolean) {
     collapsed = content.hidden = value;
     drawer.dataset.collapsed = String(value);
-    const label = value ? "Concierge を開く" : "Concierge をたたむ";
+    if (!value) {
+      unseenNotices = 0;
+      unseenOutput = false;
+    }
     toggle.setAttribute("aria-expanded", String(!value));
-    toggle.setAttribute("aria-label", label);
-    toggle.title = label;
+    label();
     if (glyph) glyph.textContent = value ? "←" : "→";
     updateOverlay();
     onChange(value);
@@ -81,6 +103,13 @@ export function createConciergeDrawer(
     },
     close() {
       setUserChoice(true);
+    },
+    /** Count Concierge activity the person has not seen in the closed drawer. */
+    notice(kind: "notice" | "output") {
+      if (!collapsed) return;
+      if (kind === "output") unseenOutput = true;
+      else unseenNotices++;
+      label();
     },
     updateOverlay,
   };

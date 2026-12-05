@@ -2,14 +2,31 @@
 // the screen (tab and record ids), never the connection token, and a restored
 // entry is validated before the panel uses it.
 
+import type { WorkplacePath } from "./view-path.ts";
+
 export const tabs = ["goals", "decisions", "problems"] as const;
 export type Tab = (typeof tabs)[number];
+
+export const settingsSectionNames = [
+  "delegation",
+  "memory",
+  "display",
+  "connection",
+  "notifications",
+  "workplace",
+] as const;
+export type SettingsSection = (typeof settingsSectionNames)[number];
+
+function isSettingsSection(value: unknown): value is SettingsSection {
+  return settingsSectionNames.includes(value as SettingsSection);
+}
 
 export type BaseView = {
   tab: Tab;
   goalId?: string;
   taskId?: string;
   history?: true;
+  settings?: SettingsSection;
 };
 export type HostCheckView = {
   id: string;
@@ -22,13 +39,13 @@ export type View = BaseView & { hostCheck?: HostCheckView };
 
 export type ViewHistoryState = { workplaceView: View };
 export type ViewHistory = {
-  push(state: ViewHistoryState): void;
-  replace(state: ViewHistoryState): void;
+  push(state: ViewHistoryState, path: WorkplacePath): void;
+  replace(state: ViewHistoryState, path: WorkplacePath): void;
 };
 
 const maxId = 256;
 
-function id(value: unknown) {
+export function viewId(value: unknown) {
   return typeof value === "string" &&
     value.length > 0 &&
     value.length <= maxId &&
@@ -39,7 +56,7 @@ function id(value: unknown) {
 
 function optionalId(record: Record<string, unknown>, key: string) {
   if (!(key in record) || record[key] === undefined) return { ok: true };
-  const value = id(record[key]);
+  const value = viewId(record[key]);
   return value ? { ok: true, value } : { ok: false };
 }
 
@@ -57,6 +74,8 @@ function baseView(value: unknown): BaseView | undefined {
   const taskId = optionalId(entry, "taskId");
   if (!goalId.ok || !taskId.ok) return;
   if (entry.history !== undefined && entry.history !== true) return;
+  const settings = entry.settings;
+  if (settings !== undefined && !isSettingsSection(settings)) return;
   if (tab !== "goals" && (goalId.value || taskId.value)) return;
   if (tab !== "decisions" && entry.history) return;
   return normalize({
@@ -64,14 +83,15 @@ function baseView(value: unknown): BaseView | undefined {
     ...(goalId.value && { goalId: goalId.value }),
     ...(taskId.value && { taskId: taskId.value }),
     ...(entry.history === true && { history: true as const }),
+    ...(settings && { settings }),
   });
 }
 
 function hostCheckView(value: unknown): HostCheckView | undefined {
   const entry = record(value);
   if (!entry) return;
-  const proposal = id(entry.id);
-  const digest = id(entry.digest);
+  const proposal = viewId(entry.id);
+  const digest = viewId(entry.digest);
   const itemId = optionalId(entry, "itemId");
   const goalId = optionalId(entry, "goalId");
   const back = baseView(entry.back);
@@ -93,6 +113,7 @@ export function normalize(view: View): View {
     ...(view.goalId !== undefined && { goalId: view.goalId }),
     ...(view.taskId !== undefined && { taskId: view.taskId }),
     ...(view.history && { history: true as const }),
+    ...(isSettingsSection(view.settings) && { settings: view.settings }),
     ...(host && {
       hostCheck: {
         id: host.id,
@@ -124,17 +145,17 @@ export function viewFromState(state: unknown): View | undefined {
   if (base.tab !== "decisions" || base.goalId || base.taskId || base.history)
     return;
   const hostCheck = hostCheckView(value.hostCheck);
-  return hostCheck && { tab: "decisions", hostCheck };
+  return hostCheck && { ...base, hostCheck };
 }
 
-/** Uses the browser's session history and leaves the URL as it is. */
+/** Records the screen at its path, dropping the previous query and fragment. */
 export function browserViewHistory(history: History): ViewHistory {
   return {
-    push(state) {
-      history.pushState(state, "");
+    push(state, path) {
+      history.pushState(state, "", path);
     },
-    replace(state) {
-      history.replaceState(state, "");
+    replace(state, path) {
+      history.replaceState(state, "", path);
     },
   };
 }

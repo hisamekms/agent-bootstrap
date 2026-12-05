@@ -684,6 +684,39 @@ test("Worker notes are withheld when the whole response fails screening", async 
   assert.equal(checked, 2);
 });
 
+test("a combined Task reply scan withholds guest output in the failure and timeline", async () => {
+  const guestOutput = { path: "/guest.log", tail: "first fragment" };
+  const entry = {
+    output: { path: "/older.log", tail: "second fragment", lines: 1 },
+  };
+  const result = {
+    failure: { code: "env-build-failed", guestOutput },
+    timeline: { attempts: [{ events: [entry] }] },
+  };
+  const scans: string[] = [];
+  await screenOperatorReadReply(
+    "task.get",
+    result,
+    JSON.stringify(result),
+    async (source) => {
+      const reply = String(source);
+      scans.push(reply);
+      if (reply.includes("first fragment") && reply.includes("second fragment"))
+        throw new Error("fixture rejects the fragments when combined");
+    },
+  );
+  assert.equal(scans.length, 2);
+  assert.deepEqual(result.failure.guestOutput, {
+    path: "/guest.log",
+    withheld: true,
+  });
+  assert.deepEqual(entry.output, {
+    path: "/older.log",
+    lines: 1,
+    withheld: true,
+  });
+});
+
 test("Reviewer findings display JSON notes and still screen the envelope", async () => {
   const notes = "1. Check the output.\r\n\tAdd a test.";
   const envelope = JSON.stringify({ review: "invalid", notes });

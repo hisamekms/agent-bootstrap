@@ -275,6 +275,13 @@ terminal is in a drawer on the right. **Concierge をたたむ** collapses it to
 a rail, and **Concierge を開く** expands it. Your choice is saved in the
 browser. On narrow screens, the open drawer overlays the work area.
 
+The Workplace tab keeps the link token in `sessionStorage` until the tab
+closes or Workplace restarts. Reloading the tab uses the stored token to
+reconnect. Workplace removes the token from the URL, keeps it out of history
+state and paths, and clears it when the host rejects it. Screens have URL
+paths such as `/goals/G20` and `/tasks/G20-2`. Opening one starts at that
+screen after connecting.
+
 Open **いま** to see running work, queued work, and items that need your
 attention. Each card opens the relevant Task, Goal, decision, or problem.
 **Goal** groups work by whose turn it is. **あなたの番** lists
@@ -378,8 +385,7 @@ Read these before you use it:
   access to the Mac with tailnet ACLs.
 - The token in the URL fragment is the credential. Do not share it. Move the
   URL to the phone by a direct channel rather than a synced clipboard, notes,
-  or messages, and delete any copy afterwards. Reloading the page drops the
-  token, so open the URL again.
+  or messages, and delete any copy afterwards.
 - Do not serve anything else on the same `<host>.<tailnet>.ts.net` host name.
   Browsers send the device cookie to every HTTPS port and path on that host.
 - `--bg` keeps serving after Workplace exits and across restarts. Stop it with

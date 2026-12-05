@@ -286,11 +286,31 @@ function withholdReplyModelNotes(method: string, result: unknown) {
         nextAction?.kind === "failed" && withhold(nextAction.task ?? undefined)
       );
     }
-    case "task.get":
-      return withhold(
-        (result as NonNullable<Awaited<ReturnType<typeof readOperatorTask>>>)
-          .failure,
-      );
+    case "task.get": {
+      const task = result as NonNullable<
+        Awaited<ReturnType<typeof readOperatorTask>>
+      >;
+      let changed = withhold(task.failure);
+      if (task.failure?.guestOutput && "tail" in task.failure.guestOutput) {
+        const { tail: _tail, ...output } = task.failure.guestOutput;
+        task.failure.guestOutput = { ...output, withheld: true };
+        changed = true;
+      }
+      for (const { events } of task.timeline?.attempts ?? [])
+        for (const entry of events) {
+          if (entry.reason !== undefined) {
+            delete entry.reason;
+            entry.reasonWithheld = true;
+            changed = true;
+          }
+          if (entry.output?.tail !== undefined) {
+            const { tail: _tail, ...output } = entry.output;
+            entry.output = { ...output, withheld: true };
+            changed = true;
+          }
+        }
+      return changed;
+    }
     case "problem.list": {
       let changed = false;
       for (const problem of result as Awaited<
