@@ -275,11 +275,12 @@ terminal is in a drawer on the right. **Concierge をたたむ** collapses it to
 a rail, and **Concierge を開く** expands it. Your choice is saved in the
 browser. On narrow screens, the open drawer overlays the work area.
 
-The Workplace tab keeps the connection token in `sessionStorage` for the
-life of the tab so a reload reconnects. Workplace removes the token from the
-URL, keeps it out of history state and paths, and clears it when the host
-rejects it. Screens have URL paths such as `/goals/G20` and `/tasks/G20-2`.
-Opening one starts at that screen after connecting.
+The Workplace tab keeps the link token in `sessionStorage` until the tab
+closes or Workplace restarts. Reloading the tab uses the stored token to
+reconnect. Workplace removes the token from the URL, keeps it out of history
+state and paths, and clears it when the host rejects it. Screens have URL
+paths such as `/goals/G20` and `/tasks/G20-2`. Opening one starts at that
+screen after connecting.
 
 Open **いま** to see running work, queued work, and items that need your
 attention. Each card opens the relevant Task, Goal, decision, or problem.

@@ -33,6 +33,7 @@ test("malformed tokens are rejected from the fragment and from storage", () => {
     token + "\n",
     token.slice(1),
   ]) {
+    assert.equal(readSessionToken(`#${token}`, session), token);
     assert.equal(readSessionToken(`#${invalid}`, session), undefined);
     assert.equal(readSessionToken("", session), undefined);
     assert.equal(

@@ -53,7 +53,11 @@ export function viewFromPath(
     /[^\x21-\x7e]|[\\?#]/.test(pathname)
   )
     return;
-  const [tab, key, proposal, digest, ...extra] = pathname.slice(1).split("/");
+  const path =
+    pathname.length > 2 && pathname.endsWith("/")
+      ? pathname.slice(0, -1)
+      : pathname;
+  const [tab, key, proposal, digest, ...extra] = path.slice(1).split("/");
   let candidate: unknown;
   if (key === undefined) {
     candidate = { tab: tab === "" ? "goals" : tab };
@@ -90,6 +94,13 @@ export function viewFromPath(
   const notified =
     search && notificationView(new URLSearchParams(search).get("view"));
   return view && notified ? { tab: notified } : view;
+}
+
+export function restoreView(state: unknown, path?: string): View | undefined {
+  return (
+    viewFromState(state) ??
+    (path === undefined ? undefined : viewFromPath(path))
+  );
 }
 
 export function isWorkplaceAppPath(pathname: string): boolean {

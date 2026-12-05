@@ -291,14 +291,24 @@ function withholdReplyModelNotes(method: string, result: unknown) {
         Awaited<ReturnType<typeof readOperatorTask>>
       >;
       let changed = withhold(task.failure);
-      // Concierge reasons in the record are model text too.
+      if (task.failure?.guestOutput && "tail" in task.failure.guestOutput) {
+        const { tail: _tail, ...output } = task.failure.guestOutput;
+        task.failure.guestOutput = { ...output, withheld: true };
+        changed = true;
+      }
       for (const { events } of task.timeline?.attempts ?? [])
-        for (const entry of events)
+        for (const entry of events) {
           if (entry.reason !== undefined) {
             delete entry.reason;
             entry.reasonWithheld = true;
             changed = true;
           }
+          if (entry.output?.tail !== undefined) {
+            const { tail: _tail, ...output } = entry.output;
+            entry.output = { ...output, withheld: true };
+            changed = true;
+          }
+        }
       return changed;
     }
     case "problem.list": {

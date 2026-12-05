@@ -20,6 +20,7 @@ import { operatorStatus } from "../src/local-orchestrator/operator-read.ts";
 import { parseWorkplaceArgs } from "../src/local-orchestrator/workplace.ts";
 import { createDeviceRegistry } from "../src/operator-ui/push/devices.ts";
 import { loadWorkplaceAssets } from "../src/operator-ui/assets.ts";
+import { bridgeAuthTimeoutCode } from "../src/operator-ui/session-end.ts";
 import type { TerminalExit } from "../src/sandbox-runtime.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
 
@@ -173,6 +174,50 @@ test("bridge enables WebSocket keepalive with a finite idle timeout", async (t) 
   assert.equal(serve.mock.callCount(), 1);
 });
 
+test("bridge gives auth timeouts a different close code from credential rejection", async (t) => {
+  type Socket = { data: object; close(code: number): void };
+  type ServeOptions = {
+    websocket: {
+      open(socket: Socket): void;
+      message(socket: Socket, message: string): void;
+      close(socket: Socket): void;
+    };
+  };
+  const { Bun } = globalThis as unknown as {
+    Bun: {
+      serve(options: ServeOptions): { port: number; stop(): Promise<void> };
+    };
+  };
+  const serve = t.mock.method(Bun, "serve", () => ({
+    port: 8050,
+    async stop() {},
+  }));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const bridge = startDevBridge({ api: "/unused.sock", assets: new Map() });
+  try {
+    const { websocket } = serve.mock.calls[0]!.arguments[0]!;
+    const codes: number[] = [];
+    const client = (): Socket => ({
+      data: {},
+      close(code) {
+        codes.push(code);
+        websocket.close(this);
+      },
+    });
+    const idle = client();
+    const invalid = client();
+    websocket.open(idle);
+    websocket.open(invalid);
+    websocket.message(invalid, JSON.stringify({ token: "wrong" }));
+    assert.deepEqual(codes, [1008]);
+    t.mock.timers.tick(5000);
+    assert.deepEqual(codes, [1008, bridgeAuthTimeoutCode]);
+  } finally {
+    await bridge.close();
+    t.mock.timers.reset();
+  }
+});
+
 test("bridge serves the Workplace shell only for app paths and prefers real assets", async (t) => {
   type ServeOptions = {
     fetch(request: Request, server: { port: number }): Response;
@@ -206,7 +251,9 @@ test("bridge serves the Workplace shell only for app paths and prefers real asse
     for (const path of [
       "/",
       "/goals/G20",
+      "/goals/",
       "/tasks/G20-2",
+      "/tasks/G31-1/",
       "/decisions/history",
       "/decisions/host-checks/proposal/digest",
       "/settings/connection",
@@ -417,7 +464,8 @@ test(
         { response: await http(url, "/tasks/%2e%2e", "GET"), status: 200 },
         { response: await http(url, "/tasks/a%2fb", "GET"), status: 404 },
         { response: await http(url, "/tasks/G20-2/x", "GET"), status: 404 },
-        { response: await http(url, "/goals/", "GET"), status: 404 },
+        { response: await http(url, "/goals/", "GET"), status: 200 },
+        { response: await http(url, "/goals//", "GET"), status: 404 },
         { response: await http(url, "/index.html/x", "GET"), status: 404 },
         { response: await http(url, "/missing", "GET"), status: 404 },
         { response: await http(url, "/ws", "GET"), status: 404 },
@@ -703,7 +751,7 @@ test(
         client.ws.send(first);
         assert.equal(await client.closed, 1008);
       }
-      assert.equal(await idle.closed, 1008);
+      assert.equal(await idle.closed, bridgeAuthTimeoutCode);
     } finally {
       await bridge.close();
     }

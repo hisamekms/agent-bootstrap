@@ -8,7 +8,10 @@ function validToken(token: string | null): token is string {
 export function readSessionToken(hash: string, storage?: TokenStorage) {
   if (hash) {
     const token = hash.startsWith("#") ? hash.slice(1) : null;
-    if (!validToken(token)) return;
+    if (!validToken(token)) {
+      clearSessionToken(storage);
+      return;
+    }
     try {
       (storage ?? sessionStorage).setItem(tokenKey, token);
     } catch {

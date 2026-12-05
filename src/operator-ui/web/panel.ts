@@ -87,7 +87,6 @@ import { icon, visual, workStateMark } from "./icons.ts";
 import {
   normalize,
   tabs,
-  viewFromState,
   viewKey,
   viewState,
   type BaseView,
@@ -97,7 +96,7 @@ import {
   type View,
   type ViewHistory,
 } from "./view-history.ts";
-import { viewPath } from "./view-path.ts";
+import { restoreView, viewPath } from "./view-path.ts";
 import {
   compareWorkStates,
   goalProgressFraction,
@@ -5141,7 +5140,8 @@ function recordEvents(task: TaskDetail, attempt: TaskTimelineAttempt) {
 
 /** The Task record: attempts newest first, the latest one open. */
 function taskRecord(task: TaskDetail) {
-  const { attempts } = task.timeline;
+  const { attempts, earlierAttemptsOmitted, attemptEventsOmitted } =
+    task.timeline;
   const heading = group(
     "div",
     "record-heading",
@@ -5163,6 +5163,12 @@ function taskRecord(task: TaskDetail) {
       note !== null && !placed.some(({ retryNote }) => retryNote === attempt),
   );
   const extras = [
+    ...(earlierAttemptsOmitted
+      ? [textElement("p", "これより前の回は省略しました", "meta")]
+      : []),
+    ...(attemptEventsOmitted
+      ? [textElement("p", "最新の回の記録を一部省略しました", "meta")]
+      : []),
     ...(rounds.length
       ? [
           group(
@@ -5189,7 +5195,7 @@ function taskRecord(task: TaskDetail) {
     aside.append(textElement("p", "記録はまだありません。", "meta"), ...extras);
     return aside;
   }
-  if (attempts.length === 1) {
+  if (attempts.length === 1 && !earlierAttemptsOmitted) {
     aside.append(recordEvents(task, attempts[0]!), ...extras);
     return aside;
   }
@@ -12550,7 +12556,7 @@ export function createHostPanel(
   function restore(state: unknown, path?: string) {
     // Leaving a screen through history never answers what it was confirming.
     inbox?.cancelConfirmation(element("decisions"));
-    const restored = viewFromState(state);
+    const restored = restoreView(state, path);
     if (!restored) {
       navigate({ tab: "goals" }, undefined, false, "replace");
       return;

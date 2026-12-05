@@ -943,6 +943,9 @@ const executionBaselineSchema = `
   CREATE INDEX IF NOT EXISTS executions_succeeded_actor_mode
     ON executions(actor, mode) WHERE status = 'succeeded';
 `;
+const executionTaskIndexSchema = `
+  CREATE INDEX IF NOT EXISTS executions_task ON executions(task_id);
+`;
 const hostCheckRunsSchema = `
   CREATE TABLE IF NOT EXISTS host_check_runs (${hostCheckRunColumns}) STRICT;
   CREATE UNIQUE INDEX IF NOT EXISTS host_check_job ON host_check_runs ((1))
@@ -1857,6 +1860,7 @@ export class OrchestratorStore {
           connection.exec(hostCheckInputsSchema);
           connection.exec(hostCheckRunsSchema);
           connection.exec(executionBaselineSchema);
+          connection.exec(executionTaskIndexSchema);
           connection.exec(operatorDeviceSchema);
           // Version 13: durable automatic Goal decomposition.
           if (version < 13) {
@@ -11330,6 +11334,14 @@ ${result.tail}`,
     this.#write((at) => {
       if (!this.isActiveConciergeSession(id))
         throw new OrchestratorStoreError("session-inactive");
+      const floor =
+        signal === "task-failure" ? this.#taskFailureSignalFloor() : undefined;
+      const taskIds =
+        floor === undefined
+          ? []
+          : this.#newTaskFailures(floor)
+              .slice(0, 20)
+              .map(({ id }) => id);
       this.#event(
         at,
         "concierge.signal-blocked",
@@ -11338,6 +11350,7 @@ ${result.tail}`,
         {
           reason: signal,
           blockReason,
+          ...(taskIds.length && { taskIds }),
           ...(screenReason && { screenReason }),
         },
         { sessionId: id },
@@ -12565,7 +12578,11 @@ ${result.tail}`,
    * actions authorized for it, and the Concierge task-failure signals (with
    * their wait reasons) that covered it. Package diffs are reassembled.
    */
-  taskTimelineEvents(taskId: string): readonly TaskTimelineEvent[] {
+  taskTimelineEvents(taskId: string): {
+    events: readonly TaskTimelineEvent[];
+    earlierAttemptsOmitted: boolean;
+    attemptEventsOmitted: boolean;
+  } {
     return this.#read(() => {
       const id = this.#taskId(identifier(taskId));
       type Row = {
@@ -12603,76 +12620,98 @@ ${result.tail}`,
              AND json_extract(e.data, '$.taskId') = ?1`,
         )
         .all(id);
-      // Signals live on the Concierge session; keep those that named this Task.
-      const sessionRows = this.#db
-        .query<Row>(
-          `SELECT ${columns}, NULL AS actor, NULL AS mode FROM events e
-           WHERE e.subject_kind = 'session'
-             AND e.subject_id IN (SELECT id FROM actor_sessions WHERE actor = 'Concierge')
-             AND e.kind IN ('concierge.task-failure-signal', 'concierge.signal-blocked')
-           ORDER BY e.rowid`,
-        )
-        .all();
-      const signals = new Set<string>();
-      const signal = new Map<string, Row[]>();
-      for (const row of sessionRows) {
-        if (row.kind !== "concierge.task-failure-signal") continue;
-        const data = JSON.parse(row.data) as {
-          signalId?: unknown;
-          taskIds?: unknown;
-        };
-        if (typeof data.signalId !== "string") continue;
-        const key = `${row.subjectId}/${data.signalId}`;
-        signal.set(key, [...(signal.get(key) ?? []), row]);
-        if (Array.isArray(data.taskIds) && data.taskIds.includes(id))
-          signals.add(key);
-      }
-      const related: Row[] = [];
-      const settled: number[] = [];
-      for (const key of signals)
-        for (const row of signal.get(key)!) {
-          related.push(row);
-          const { outcome } = JSON.parse(row.data);
-          if (outcome === "delivered" || outcome === "aborted")
-            settled.push(row.position);
-        }
-      // A wait is recorded before the signal is sent. It belongs to this Task
-      // while the Task is still failed and no signal covering it has settled.
-      const failures: number[] = [];
-      const leaves: number[] = [];
-      for (const row of own) {
-        if (row.kind === "task.retried") leaves.push(row.position);
-        else if (row.kind === "task.status")
-          (JSON.parse(row.data).status === "failed" ? failures : leaves).push(
-            row.position,
-          );
-      }
-      for (const row of sessionRows) {
-        if (row.kind !== "concierge.signal-blocked") continue;
-        if (JSON.parse(row.data).reason !== "task-failure") continue;
-        const failed = failures.findLast((position) => position < row.position);
-        if (
-          failed !== undefined &&
-          ![...leaves, ...settled].some(
-            (position) => position > failed && position < row.position,
-          )
-        )
-          related.push(row);
-      }
-      const rows = [...own, ...runs, ...actions, ...related]
-        .sort((a, b) => a.position - b.position)
-        .slice(-taskTimelineEventLimit);
-      return freeze(
-        rows.map(({ data, ...row }) => {
-          let eventData = JSON.parse(data) as Record<string, unknown>;
-          if (row.kind === "environment.package-diff") {
-            eventData = {
-              packageDiff: this.#packageDiff(row.subjectId, eventData),
-            };
-          }
-          return freeze({ ...row, data: eventData });
-        }),
+      const parse = ({
+        data,
+        ...row
+      }: Row | TaskTimelineEvent): TaskTimelineEvent => ({
+        ...row,
+        data: typeof data === "string" ? JSON.parse(data) : data,
+      });
+      const taskEvents = own.map(parse);
+      const firstFailure = taskEvents.reduce(
+        (first, row) =>
+          row.kind === "task.status" && row.data.status === "failed"
+            ? Math.min(first, row.position)
+            : first,
+        Infinity,
       );
+      const related: TaskTimelineEvent[] = [];
+      if (Number.isFinite(firstFailure)) {
+        const sessionRows = this.#db
+          .query<Row>(
+            `SELECT ${columns}, NULL AS actor, NULL AS mode FROM events e
+             WHERE e.rowid > ?1 AND e.subject_kind = 'session'
+               AND e.subject_id IN (SELECT id FROM actor_sessions WHERE actor = 'Concierge')
+               AND e.kind IN ('concierge.task-failure-signal', 'concierge.signal-blocked')
+             ORDER BY e.rowid`,
+          )
+          .all(firstFailure);
+        const signals = new Set<string>();
+        for (const raw of sessionRows) {
+          const row = parse(raw);
+          const { data } = row;
+          const namesTask =
+            Array.isArray(data.taskIds) && data.taskIds.includes(id);
+          if (row.kind === "concierge.signal-blocked") {
+            // Older waits without task IDs have no reliable Task attribution.
+            if (data.reason === "task-failure" && namesTask) related.push(row);
+          } else if (typeof data.signalId === "string") {
+            const key = `${row.subjectId}/${data.signalId}`;
+            if (namesTask) signals.add(key);
+            if (signals.has(key)) related.push(row);
+          }
+        }
+      }
+      const rows = [...taskEvents, ...runs, ...actions, ...related].sort(
+        (a, b) => a.position - b.position,
+      );
+      const retries = rows.flatMap(({ kind }, index) =>
+        kind === "task.retried" ? [index] : [],
+      );
+      const cutoff = Math.max(0, rows.length - taskTimelineEventLimit);
+      const start =
+        cutoff === 0
+          ? 0
+          : (retries.find((index) => index >= cutoff) ?? retries.at(-1) ?? 0);
+      const attemptEventsOmitted = rows.length - start > taskTimelineEventLimit;
+      let kept = rows.slice(start);
+      if (attemptEventsOmitted) {
+        // Keep the opening boundary and the latest outcome even if the tail
+        // consists entirely of later events such as Concierge waits.
+        const outcome = kept.findLastIndex(
+          ({ kind, data }) =>
+            kind === "task.withdrawn" ||
+            kind === "task.superseded" ||
+            (kind === "task.status" &&
+              typeof data !== "string" &&
+              ["failed", "succeeded", "cancelled"].includes(
+                String(data.status),
+              )),
+        );
+        const recent = kept.length - taskTimelineEventLimit + 1;
+        kept =
+          outcome > 0 && outcome < recent
+            ? [kept[0]!, kept[outcome]!, ...kept.slice(recent + 1)]
+            : [kept[0]!, ...kept.slice(recent)];
+      }
+      return freeze({
+        earlierAttemptsOmitted: start > 0,
+        attemptEventsOmitted,
+        events: freeze(
+          kept.map(parse).map((row) =>
+            freeze(
+              row.kind === "environment.package-diff"
+                ? {
+                    ...row,
+                    data: {
+                      packageDiff: this.#packageDiff(row.subjectId, row.data),
+                    },
+                  }
+                : row,
+            ),
+          ),
+        ),
+      });
     });
   }
 

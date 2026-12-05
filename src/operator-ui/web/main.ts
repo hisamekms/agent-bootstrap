@@ -1,4 +1,4 @@
-import { workplaceEndedCode } from "../session-end.ts";
+import { bridgeAuthTimeoutCode, workplaceEndedCode } from "../session-end.ts";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import { resumeAction, WorkplaceChannel } from "./channel.ts";
@@ -185,6 +185,13 @@ type TerminalState =
   | "unavailable"
   | "restarting";
 let terminalOwner = false;
+const terminalSettleMs = 250;
+let terminalReplayUntil = Infinity;
+/** Output after attachment settles is new; the redraw right after it is not. */
+function settleReplay() {
+  if (terminalReplayUntil === Infinity)
+    terminalReplayUntil = performance.now() + terminalSettleMs;
+}
 let terminalState: TerminalState = "attaching";
 const terminalLabels: Record<TerminalState, string> = {
   attaching: "接続しています",
@@ -221,6 +228,7 @@ function terminalAttached({
 }: Methods["concierge.attach"]["result"]) {
   terminalOwner = true;
   term.write(decodeBase64(replay));
+  settleReplay();
   lastSize = undefined;
   setTerminalState(
     status === "terminal-restarting"
@@ -331,7 +339,7 @@ function openChannel() {
         break;
       case "concierge.output":
         term.write(decodeBase64(params.data));
-        drawer.notice("output");
+        if (performance.now() >= terminalReplayUntil) drawer.notice("output");
         break;
       case "concierge.exit":
         setTerminalState("ended");
@@ -357,6 +365,7 @@ function openChannel() {
             break;
           case "terminal-ready":
           case "recycle-finished":
+            settleReplay();
             setTerminalState(terminalOwner ? "interactive" : "read-only");
             lastSize = undefined;
             fitTerminal();
@@ -441,6 +450,8 @@ if (channel) {
     reconnect.disabled = true;
     lastSize = undefined;
     terminalOwner = false;
+    // Initial terminal output can include the redraw triggered by attachment.
+    terminalReplayUntil = Infinity;
     resetTerminalTouch();
     term.reset();
     terminalNotice.textContent = "";
@@ -479,7 +490,8 @@ if (channel) {
       }
     }
 
-    function showDisconnected(ended = false) {
+    function showDisconnected(code?: number) {
+      const ended = code === workplaceEndedCode;
       if (disconnected && !ended) return;
       disconnected = true;
       connected = false;
@@ -490,7 +502,11 @@ if (channel) {
       if (ended && !isDevice) panel.sessionEnded();
       connectionState(
         "disconnected",
-        ended ? "Workplace は終了しました。" : "切断されました",
+        ended
+          ? "Workplace は終了しました。"
+          : code === bridgeAuthTimeoutCode
+            ? "接続の認証が時間切れになりました。"
+            : "切断されました",
       );
     }
 
@@ -543,6 +559,7 @@ if (channel) {
         })
         .catch(() => {
           if (current()) {
+            settleReplay();
             setTerminalState("unavailable");
             terminalNotice.textContent = "Concierge に接続できませんでした。";
           }
@@ -552,7 +569,7 @@ if (channel) {
       if (socket !== workplaceChannel.socket) return;
       if (token && code === 1008 && !bridgeReadySockets.has(socket))
         clearSessionToken();
-      showDisconnected(code === workplaceEndedCode);
+      showDisconnected(code);
       if (isDevice) retry.schedule();
       if (isDevice && code === 1008)
         void readDeviceStatus().then((status) => {

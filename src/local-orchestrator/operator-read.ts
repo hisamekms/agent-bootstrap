@@ -2826,10 +2826,16 @@ export type TaskTimelineAttempt = {
   events: TaskTimelineEntry[];
 };
 
-export type TaskTimeline = { attempts: TaskTimelineAttempt[] };
+export type TaskTimeline = {
+  attempts: TaskTimelineAttempt[];
+  earlierAttemptsOmitted?: true;
+  attemptEventsOmitted?: true;
+};
 
 export type TaskTimelineInputs = {
   events: readonly TaskTimelineEvent[];
+  earlierAttemptsOmitted?: boolean;
+  attemptEventsOmitted?: boolean;
   status: Task["status"];
   supersedesRef?: string;
   replacementRef?: string;
@@ -3110,6 +3116,9 @@ export function taskTimeline(inputs: TaskTimelineInputs): TaskTimeline {
         });
         break;
       }
+      case "host-check.passed":
+        add(at, { tone: "success", text: "ホストでの確認を通った" });
+        break;
       case "host-check.skipped":
         add(at, {
           tone: "neutral",
@@ -3241,6 +3250,8 @@ export function taskTimeline(inputs: TaskTimelineInputs): TaskTimeline {
   }
   const latest = attempts.at(-1);
   return {
+    ...(inputs.earlierAttemptsOmitted && { earlierAttemptsOmitted: true }),
+    ...(inputs.attemptEventsOmitted && { attemptEventsOmitted: true }),
     attempts: attempts
       .map((draft) => {
         const {
@@ -3288,19 +3299,27 @@ const timelineOutputLimit = 3;
 export async function readTaskTimeline(
   store: OrchestratorStore,
   directory: string,
-  input: Omit<TaskTimelineInputs, "events" | "outputs" | "reasons"> & {
+  input: Omit<
+    TaskTimelineInputs,
+    | "events"
+    | "outputs"
+    | "reasons"
+    | "earlierAttemptsOmitted"
+    | "attemptEventsOmitted"
+  > & {
     id: string;
     scan?: CredentialScanner | undefined;
   },
 ): Promise<TaskTimeline> {
   const { id, scan, ...rest } = input;
-  let events: readonly TaskTimelineEvent[];
+  let history: ReturnType<OrchestratorStore["taskTimelineEvents"]>;
   try {
-    events = store.taskTimelineEvents(id);
+    history = store.taskTimelineEvents(id);
   } catch {
     // Task detail remains available without its record.
     return { attempts: [] };
   }
+  const { events } = history;
   const reasons = new Map<string, string | null>();
   const outputs = new Map<string, NonNullable<TaskTimelineEntry["output"]>>();
   await Promise.all([
@@ -3352,5 +3371,5 @@ export async function readTaskTimeline(
         }
       }),
   ]);
-  return taskTimeline({ events, ...rest, outputs, reasons });
+  return taskTimeline({ ...rest, ...history, outputs, reasons });
 }

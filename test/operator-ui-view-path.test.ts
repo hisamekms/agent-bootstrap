@@ -6,6 +6,7 @@ import {
 } from "../src/operator-ui/web/view-history.ts";
 import {
   isWorkplaceAppPath,
+  restoreView,
   viewFromPath,
   viewPath,
 } from "../src/operator-ui/web/view-path.ts";
@@ -34,6 +35,8 @@ test("Workplace screen paths round-trip", () => {
     assert.equal(viewPath(view), path);
     assert.deepEqual(viewFromPath(path), view);
     assert.ok(isWorkplaceAppPath(path), path);
+    assert.deepEqual(viewFromPath(`${path}/`), view);
+    assert.ok(isWorkplaceAppPath(`${path}/`), path);
   }
   assert.deepEqual(viewFromPath("/"), { tab: "goals" });
   assert.deepEqual(viewFromPath("/tasks/G20-2", "?view=decisions"), {
@@ -73,11 +76,11 @@ test("Workplace paths reject unknown routes and unsafe or malformed segments", (
     "/foo",
     "/../etc/passwd",
     "/index.html/x",
-    "/goals/",
+    "/goals//",
     "/goals//id",
     "/tasks",
     "/tasks/a/b",
-    "/tasks/id/",
+    "/tasks/id//",
     "/tasks/.",
     "/tasks/..",
     "/tasks/%2e%2e",
@@ -100,9 +103,20 @@ test("Workplace paths reject unknown routes and unsafe or malformed segments", (
     `/decisions/host-checks/${"%21".repeat(256)}/${"%21".repeat(256)}`,
     "/decisions/history/junk",
     "/settings/unknown",
-    "/settings/memory/",
+    "/settings/memory//",
   ]) {
     assert.equal(viewFromPath(path), undefined, JSON.stringify(path));
     assert.equal(isWorkplaceAppPath(path), false, JSON.stringify(path));
   }
+});
+
+test("history restoration prefers valid state and otherwise reads the path", () => {
+  const path = "/tasks/G31-1/";
+  const task = { tab: "goals", taskId: "G31-1" };
+  assert.deepEqual(restoreView(null, path), task);
+  assert.deepEqual(restoreView({ workplaceView: { tab: "bad" } }, path), task);
+  assert.deepEqual(restoreView({ workplaceView: { tab: "decisions" } }, path), {
+    tab: "decisions",
+  });
+  assert.equal(restoreView(null, "/unrecognized"), undefined);
 });

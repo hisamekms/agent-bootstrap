@@ -8,7 +8,10 @@ import {
   pairDevice,
   type BridgeDevices,
 } from "../operator-ui/push/bridge.ts";
-import { workplaceEndedCode } from "../operator-ui/session-end.ts";
+import {
+  bridgeAuthTimeoutCode,
+  workplaceEndedCode,
+} from "../operator-ui/session-end.ts";
 import {
   isWorkplaceAppPath,
   workplaceRequestPath,
@@ -362,7 +365,10 @@ export function startDevBridge(options: {
         browsers.add(ws);
         ws.data.pending = true;
         unauthenticated++;
-        ws.data.timer = setTimeout(() => reject(ws, 1008), authTimeoutMs);
+        ws.data.timer = setTimeout(
+          () => reject(ws, bridgeAuthTimeoutCode),
+          authTimeoutMs,
+        );
       },
       message(ws, message) {
         if (ws.data.rejected) return;

@@ -1377,7 +1377,19 @@ function validTimelineEntry(value: unknown) {
 
 /** The Task record: attempts newest first, each with bounded host text. */
 export function validTaskTimeline(value: unknown) {
-  if (!record(value) || !keys(value, ["attempts"])) return false;
+  if (
+    !record(value) ||
+    !keys(value, [
+      "attempts",
+      "earlierAttemptsOmitted",
+      "attemptEventsOmitted",
+    ]) ||
+    (Object.hasOwn(value, "earlierAttemptsOmitted") &&
+      value.earlierAttemptsOmitted !== true) ||
+    (Object.hasOwn(value, "attemptEventsOmitted") &&
+      value.attemptEventsOmitted !== true)
+  )
+    return false;
   const { attempts } = value;
   if (!Array.isArray(attempts) || attempts.length > 100) return false;
   let events = 0;

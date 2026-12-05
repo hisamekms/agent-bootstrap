@@ -10,7 +10,10 @@ import {
   isWorkplaceAppPath,
   workplaceRequestPath,
 } from "../../src/operator-ui/web/view-path.ts";
-import { workplaceEndedCode } from "../../src/operator-ui/session-end.ts";
+import {
+  bridgeAuthTimeoutCode,
+  workplaceEndedCode,
+} from "../../src/operator-ui/session-end.ts";
 import type { Methods, Push } from "../../src/operator-ui/web/protocol.ts";
 import { createPreviewMethods, PreviewError } from "./preview-fixtures.ts";
 
@@ -155,7 +158,10 @@ export async function startWorkplacePreview(port = 0) {
       idleTimeout: 0,
       open(ws) {
         clients.add(ws);
-        ws.data.authTimer = setTimeout(() => ws.close(1008), 5000);
+        ws.data.authTimer = setTimeout(
+          () => ws.close(bridgeAuthTimeoutCode),
+          5000,
+        );
       },
       message(ws, message) {
         if (typeof message !== "string") {

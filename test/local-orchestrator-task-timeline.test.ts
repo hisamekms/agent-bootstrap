@@ -225,6 +225,91 @@ test("the Task record groups events by attempt with origins, Concierge reasons a
   );
 });
 
+test("a long Task record keeps retry boundaries and real attempt numbers", async () => {
+  const { state, store, register } = setup("lo-timeline-truncated-");
+  using _state = state;
+  const session = store.startSession("Concierge", "test-runtime").id;
+  store.recordConciergeActionsSetting(["recovery"]);
+  const id = register();
+  assert.ok(store.claimTask(id));
+  store.failTask(id, "no-changes");
+
+  for (let i = 0; i < 600; i++)
+    store.recordConciergeSignalBlocked(
+      session,
+      "operator-active",
+      undefined,
+      "task-failure",
+    );
+
+  const first = (await readOperatorTask(store, state.root, id))!.timeline;
+  assert.ok(validTaskTimeline(first));
+  assert.equal(first.attemptEventsOmitted, true);
+  assert.equal(first.earlierAttemptsOmitted, undefined);
+  assert.equal(first.attempts[0]?.events[0]?.text, "計画から登録した");
+  assert.equal(first.attempts[0]?.outcome, "failed");
+
+  await store.retryTask(id, 0);
+  assert.ok(store.claimTask(id));
+  store.failTask(id, "no-changes");
+  await store.retryTask(id, 1);
+
+  const { events } = store.taskTimelineEvents(id);
+  assert.equal(events[0]?.kind, "task.retried");
+  const retried = (await readOperatorTask(store, state.root, id))!.timeline;
+  assert.ok(validTaskTimeline(retried));
+  assert.equal(retried.earlierAttemptsOmitted, true);
+  assert.equal(retried.attemptEventsOmitted, undefined);
+  assert.deepEqual(
+    retried.attempts.map(({ attempt, origin, outcome }) => [
+      attempt,
+      origin,
+      outcome,
+    ]),
+    [
+      [3, "operator", "active"],
+      [2, "operator", "failed"],
+    ],
+  );
+  assert.ok(
+    retried.attempts.every(
+      ({ events }) => events[0]?.text === "やり直しを始めた",
+    ),
+  );
+});
+
+test("a Concierge wait only appears on the failed Task covered by the wait", async () => {
+  const { state, store, register } = setup("lo-timeline-signal-block-");
+  using _state = state;
+  const session = store.startSession("Concierge", "test-runtime").id;
+  const older = register();
+  assert.ok(store.claimTask(older));
+  store.failTask(older, "no-changes");
+
+  // Recovery only signals failures recorded since it was enabled.
+  store.recordConciergeActionsSetting(["recovery"]);
+  const newer = register();
+  assert.ok(store.claimTask(newer));
+  store.failTask(newer, "no-changes");
+  store.recordConciergeSignalBlocked(
+    session,
+    "operator-active",
+    undefined,
+    "task-failure",
+  );
+
+  const waits = async (id: string) =>
+    (await readOperatorTask(
+      store,
+      state.root,
+      id,
+    ))!.timeline.attempts[0]!.events.filter(
+      ({ text }) => text === "Concierge への知らせを待たせた",
+    );
+  assert.equal((await waits(older)).length, 0);
+  assert.equal((await waits(newer)).length, 1);
+});
+
 test("a single-attempt Task has one attempt and a withheld reason stays withheld", () => {
   const at = (minute: number) =>
     `2026-12-05T10:${String(minute).padStart(2, "0")}:00.000Z`;
@@ -265,6 +350,7 @@ test("a single-attempt Task has one attempt and a withheld reason stays withheld
           totals: { added: 0, removed: 0, changed: 173 },
         },
       }),
+      event("host-check.passed", 4),
       event("task.status", 4, { status: "succeeded" }),
       event("task.integrated", 4),
     ],
@@ -279,6 +365,7 @@ test("a single-attempt Task has one attempt and a withheld reason stays withheld
       "AI が実行を始めた",
       "依存の更新を始めた（domaintrail）",
       "依存の更新が終わった",
+      "ホストでの確認を通った",
       "完了した",
       "Goal のブランチに統合した",
     ],
@@ -286,6 +373,11 @@ test("a single-attempt Task has one attempt and a withheld reason stays withheld
   assert.equal(
     attempts[0]!.events[3]!.note,
     "domaintrail 0.16.0 → 0.17.0、ほか 172 件",
+  );
+  assert.equal(
+    attempts[0]!.events.find(({ text }) => text === "ホストでの確認を通った")
+      ?.tone,
+    "success",
   );
   assert.equal(attempts[0]!.outcome, "succeeded");
   assert.ok(validTaskTimeline({ attempts }));
@@ -366,6 +458,8 @@ test("the Task record validation is strict", () => {
   for (const invalid of [
     undefined,
     { attempts: [attempt], extra: 1 },
+    { attempts: [attempt], earlierAttemptsOmitted: "true" },
+    { attempts: [attempt], attemptEventsOmitted: false },
     { attempts: [{ ...attempt, origin: "someone" }] },
     { attempts: [{ ...attempt, outcome: "active" }] },
     { attempts: [{ ...attempt, attempt: 0 }] },

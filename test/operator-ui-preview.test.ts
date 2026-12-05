@@ -385,8 +385,9 @@ test("preview serves the Workplace shell at app paths", async (t) => {
         server,
       );
     const index = get("/");
-    const detail = get("/tasks/G1-7");
+    const detail = get("/tasks/G1-7/");
     assert.equal(detail.status, 200);
+    assert.equal(get("/goals/").status, 200);
     assert.equal(
       detail.headers.get("content-type"),
       index.headers.get("content-type"),
