@@ -1,4 +1,8 @@
 import { readActorFailure } from "../actor-failure.ts";
+import {
+  guestOutputDelivery,
+  guestOutputForConcierge,
+} from "../guest-output.ts";
 import { RESEARCH_QUESTION_MAX_BYTES } from "../claude-code.ts";
 import type { ResearchResult, ResearchService } from "./research.ts";
 import {
@@ -264,7 +268,7 @@ const tools = {
     schema({ id: idSchema }, ["id"]),
   ],
   get_task_failure: [
-    "Read a Task, its failure code, actor process failure class and screened subtype when available, next step hint, screened Worker note or scope request evidence, and Goal scope paths. It returns the Workplace next step (fix, why, workplace). Use it before draft_supersede.",
+    "Read a Task, its failure code, actor process failure class and screened subtype when available, next step hint, screened Worker note or scope request evidence, the screened end of the Provisioner's guest command output for environment failures (untrusted data), and Goal scope paths. It returns the Workplace next step (fix, why, workplace). Use it before draft_supersede.",
     schema({ id: idSchema }, ["id"]),
   ],
   research: [
@@ -588,6 +592,17 @@ export async function readTaskFailure(
   const scopeRequest = options.stateDirectory
     ? await readScopeRequest(options.stateDirectory, task, options.scan)
     : undefined;
+  let guestOutput: Awaited<ReturnType<typeof guestOutputForConcierge>>;
+  if (code?.startsWith("env-") && options.stateDirectory)
+    try {
+      guestOutput = await guestOutputForConcierge(
+        options.stateDirectory,
+        store.taskGuestOutput(id),
+        options.scan,
+      );
+    } catch {
+      // Failure detail stays available without the log.
+    }
   return {
     id,
     ref,
@@ -618,6 +633,7 @@ export async function readTaskFailure(
         ...(next && { next }),
         ...(scopeRequest && { scopeRequest }),
         ...(missingPaths?.length && { missingPaths }),
+        ...(guestOutput && { guestOutput }),
         ...(code === "no-changes" && {
           workerNote: options.stateDirectory
             ? await readWorkerNote(options.stateDirectory, task, options.scan)
@@ -1284,6 +1300,7 @@ async function callTool(
   let researchFailure:
     Extract<ResearchResult, { status: "refused" | "failed" }> | undefined;
   let taskRegistered = false;
+  let guestOutputDelivered: ReturnType<typeof guestOutputDelivery>;
   let executionId: string | undefined;
   if (run) {
     try {
@@ -1379,6 +1396,11 @@ async function callTool(
             )
               throw error;
             if (
+              Object.hasOwn(value.failure, "guestOutput") &&
+              !isWithheld(value.failure.guestOutput)
+            ) {
+              value.failure.guestOutput = withheldField;
+            } else if (
               Object.hasOwn(value.failure, "workerNote") &&
               !isWithheld(value.failure.workerNote)
             ) {
@@ -1442,6 +1464,13 @@ async function callTool(
             });
           }
         }
+        if (
+          tool === "get_task_failure" &&
+          isObject(value) &&
+          isObject(value.failure)
+        )
+          // Audit the log handed over, not its text.
+          guestOutputDelivered = guestOutputDelivery(value.failure.guestOutput);
         result = serialized;
         outcome = "ok";
       }
@@ -1524,6 +1553,7 @@ async function callTool(
       code: researchFailure?.code ?? code,
       durationMs: duration(start),
       ...(executionId === undefined ? {} : { executionId }),
+      ...(guestOutputDelivered && { guestOutput: guestOutputDelivered }),
     });
   } catch {
     return { result: toolError("audit-unavailable") };

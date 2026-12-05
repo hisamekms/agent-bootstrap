@@ -1,7 +1,24 @@
 import { withVmJob } from "../local-orchestrator/vm-job.ts";
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
-import { loadConfig, projectConfigDirectory } from "../config/layers.ts";
+import {
+  loadConfig,
+  projectConfigDirectory,
+  projectStateDirectory,
+} from "../config/layers.ts";
+import {
+  DEFAULT_GUEST_OUTPUT_MODE,
+  guestOutputPath,
+  readGuestOutputTail,
+  type GuestOutputSink,
+} from "../guest-output.ts";
+import {
+  CredentialScanIncomplete,
+  builtInCredentialScanner,
+  configuredCredentialScanner,
+  type CredentialScanner,
+} from "../local-orchestrator/credential-scan.ts";
+import { escapeTerminalControls } from "../local-orchestrator/display-text.ts";
 import { type Project } from "../config/projects.ts";
 import { resolveMsbHome } from "../config/msb-home.ts";
 import {
@@ -327,6 +344,64 @@ export async function environmentResponsibilityShown(store: EnvironmentStore) {
   return true;
 }
 
+/** Screened guest output for a host-started build, in the project state. */
+export function environmentGuestOutput(
+  target: Target,
+  env: NodeJS.ProcessEnv,
+  config: Pick<ReturnType<typeof loadConfig>["config"], "diagnostics">,
+): GuestOutputSink {
+  const stateDirectory = projectStateDirectory(target.project.name, env);
+  let scan: CredentialScanner;
+  try {
+    scan =
+      configuredCredentialScanner(
+        stateDirectory,
+        () => {},
+        env,
+        undefined,
+        target.configDirectory ??
+          projectConfigDirectory(target.project.name, env),
+      ) ?? builtInCredentialScanner;
+  } catch {
+    // Without the configured patterns, keep nothing rather than less screening.
+    scan = async () => {
+      throw new CredentialScanIncomplete();
+    };
+  }
+  return {
+    stateDirectory,
+    mode: config.diagnostics?.guestOutput ?? DEFAULT_GUEST_OUTPUT_MODE,
+    scan,
+  };
+}
+
+/** The stored guest output of a failed build, for the terminal. */
+export async function guestOutputSummary(
+  target: Target,
+  env: NodeJS.ProcessEnv,
+  error: unknown,
+  lines = 20,
+) {
+  if (!(error instanceof EnvironmentError) || !error.guestOutput) return;
+  const stateDirectory = projectStateDirectory(target.project.name, env);
+  const read = await readGuestOutputTail(stateDirectory, error.guestOutput.id, {
+    lines,
+    bytes: 8 * 1024,
+  });
+  const path = guestOutputPath(stateDirectory, error.guestOutput.id);
+  return [
+    `Guest command output (screened for credentials): ${path}`,
+    ...(read
+      ? read.tail
+          .split("\n")
+          .map(
+            (line) =>
+              `  ${escapeTerminalControls(line.replaceAll("\t", "    "))}`,
+          )
+      : []),
+  ].join("\n");
+}
+
 export async function buildEnvironment(
   target: BuildTarget,
   profile: ProfileLockEntry,
@@ -375,6 +450,7 @@ export async function buildEnvironment(
         env: host.env,
         store,
         profileResources: config.profileResources,
+        guestOutput: environmentGuestOutput(target, host.env, config),
         ...(target.bootstrapRoot && { bootstrapRoot: target.bootstrapRoot }),
         ...(signal && { signal }),
         ...(host.openGateway && { openGateway: host.openGateway }),
@@ -437,7 +513,15 @@ export async function runEnvironmentCommand(
   const result = await buildEnvironment(target, profile, host, {
     store,
     showResponsibility: (notice) => io.stderr.write(`${notice}\n`),
-  }).finally(release);
+  })
+    .catch(async (error: unknown) => {
+      const summary = await guestOutputSummary(target, host.env, error).catch(
+        () => undefined,
+      );
+      if (summary) io.stderr.write(`${summary}\n`);
+      throw error;
+    })
+    .finally(release);
   const { key, cacheHit, size, warning } = result;
   if (json) print(result);
   else {

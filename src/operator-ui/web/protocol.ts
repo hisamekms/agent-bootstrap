@@ -1274,6 +1274,36 @@ export function validProjectInstructions(
   );
 }
 
+/** Screened guest command output: plain text lines and a host path. */
+export function validTaskGuestOutput(failure: unknown) {
+  if (!record(failure) || !Object.hasOwn(failure, "guestOutput")) return true;
+  const output = failure.guestOutput;
+  return (
+    record(output) &&
+    typeof failure.code === "string" &&
+    failure.code.startsWith("env-") &&
+    keys(output, [
+      "path",
+      "tail",
+      "truncated",
+      "redactions",
+      "withheld",
+      "withheldStreams",
+    ]) &&
+    plainText(output.path) &&
+    output.path.startsWith("/") &&
+    output.path.length <= 4096 &&
+    (Object.hasOwn(output, "withheld")
+      ? output.withheld === true && !Object.hasOwn(output, "tail")
+      : typeof output.tail === "string" &&
+        output.tail.length <= 64 * 1024 &&
+        multilineText(output.tail)) &&
+    (!Object.hasOwn(output, "truncated") || output.truncated === true) &&
+    (!Object.hasOwn(output, "redactions") || count(output.redactions)) &&
+    (!Object.hasOwn(output, "withheldStreams") || count(output.withheldStreams))
+  );
+}
+
 export function validTaskChanges(method: keyof Methods, value: unknown) {
   switch (method) {
     case "task.get":
@@ -1305,7 +1335,8 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
         ) &&
         (!Object.hasOwn(value, "supersedeDraft") ||
           (value.status === "failed" &&
-            validSupersedeDraft(value.supersedeDraft)))
+            validSupersedeDraft(value.supersedeDraft))) &&
+        validTaskGuestOutput(value.failure)
       );
     case "task.list":
       return Array.isArray(value) && value.every(validTaskRetirement);

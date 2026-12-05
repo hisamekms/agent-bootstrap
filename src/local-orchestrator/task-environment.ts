@@ -417,6 +417,8 @@ export function taskEnvironment(
         durationMs: Math.round(performance.now() - started),
         size: 0,
         failure,
+        ...(error instanceof EnvironmentError &&
+          error.guestOutput && { guestOutput: error.guestOutput }),
       });
       if (!key && !(error instanceof EnvironmentError))
         throw new EnvironmentError(failure);
@@ -488,7 +490,10 @@ export function taskEnvironment(
       durationMs: Math.round(performance.now() - started),
       size: result?.size ?? 0,
       ...(failure
-        ? { failure: failure.code }
+        ? {
+            failure: failure.code,
+            ...(failure.guestOutput && { guestOutput: failure.guestOutput }),
+          }
         : {
             ...(operation === "update" && { packageDiff: result!.packageDiff }),
           }),

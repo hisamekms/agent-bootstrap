@@ -7,6 +7,10 @@ import {
 } from "../local-orchestrator/concierge-actions.ts";
 import { isOutputLanguage, type OutputLanguage } from "../output-language.ts";
 import {
+  isGuestOutputMode,
+  type GuestOutputMode,
+} from "../guest-output-record.ts";
+import {
   checkArtifactsConfig,
   checkMiseConfig,
   type EnvironmentLayers,
@@ -153,6 +157,8 @@ export interface Config {
   review?: { humanPaths: readonly string[] };
   commits?: CommitConvention;
   language?: { output?: OutputLanguage };
+  /** Private debugging settings, local.json only. */
+  diagnostics?: { guestOutput?: GuestOutputMode };
   concierge?: {
     lifetimeMinutes?: number;
     baseTreesMaxBytes?: number;
@@ -801,7 +807,7 @@ export function parseConfig(
     );
   if (layer === "user")
     keys.push("volumes", "secrets", "microsandbox", "repositories");
-  if (layer === "local") keys.push("hostChecks", "review");
+  if (layer === "local") keys.push("hostChecks", "review", "diagnostics");
   if (layer !== "user") keys.push("commits");
   const raw = record(value, key, next);
   if (Object.hasOwn(raw, "research")) {
@@ -815,6 +821,23 @@ export function parseConfig(
     invalid("hostChecks", "Allowed only in private local.json.", next);
   if (Object.hasOwn(raw, "review") && layer !== "local")
     invalid("review.humanPaths", "Allowed only in private local.json.", next);
+  if (Object.hasOwn(raw, "diagnostics")) {
+    // Guest output is private debugging data about this machine's runs.
+    if (layer !== "local")
+      invalid("diagnostics", "Allowed only in private local.json.", next);
+    const diagnostics = record(raw.diagnostics, "diagnostics", next, [
+      "guestOutput",
+    ]);
+    if (
+      Object.hasOwn(diagnostics, "guestOutput") &&
+      !isGuestOutputMode(diagnostics.guestOutput)
+    )
+      invalid(
+        "diagnostics.guestOutput",
+        'Expected "full", "tail" or "off".',
+        next,
+      );
+  }
   if (Object.hasOwn(raw, "concierge"))
     parseConciergeSettings(raw.concierge, layer, next);
   validateActorConfig(raw, layer !== "approved", next);
@@ -1382,6 +1405,10 @@ export function mergeConfig(
   if (local.review) {
     config.review = local.review;
     sources["review.humanPaths"] = "local";
+  }
+  if (local.diagnostics?.guestOutput !== undefined) {
+    config.diagnostics = { guestOutput: local.diagnostics.guestOutput };
+    sources["diagnostics.guestOutput"] = "local";
   }
   if (local.hostChecks) {
     validateLocalHostChecks(local.hostChecks, user, env, directory);

@@ -450,6 +450,7 @@ export function proposalCredentialCheck(
   scan: CredentialScanner,
   displayDigest?: string,
   options = scannerOptions.get(scan),
+  signal?: AbortSignal,
 ) {
   const cached = new Map<string, readonly Match[] | null>();
   return async (
@@ -493,7 +494,7 @@ export function proposalCredentialCheck(
         else if (
           fresh.reduce((size, text) => size + text.length, 0) <= maxScanSize
         ) {
-          const result = await customScan(fresh, patterns, true);
+          const result = await customScan(fresh, patterns, true, signal);
           if (Array.isArray(result)) custom = result;
         }
       } catch {}
@@ -524,6 +525,7 @@ export async function maskCredentials(
   source: string | Uint8Array,
   patterns: readonly string[] = [],
   scan: CredentialScanner = builtInCredentialScanner,
+  signal?: AbortSignal,
 ) {
   try {
     const input =
@@ -531,14 +533,23 @@ export async function maskCredentials(
         ? source
         : new TextDecoder("utf-8", { fatal: true }).decode(source);
     const options = scannerOptions.get(scan);
-    const check = proposalCredentialCheck(builtInCredentialScanner, undefined, {
-      patterns: [...patterns, ...(options?.patterns ?? [])],
-      ...(options?.evidence ? { evidence: options.evidence } : {}),
-    });
+    const check = proposalCredentialCheck(
+      builtInCredentialScanner,
+      undefined,
+      {
+        patterns: [...patterns, ...(options?.patterns ?? [])],
+        ...(options?.evidence ? { evidence: options.evidence } : {}),
+      },
+      signal,
+    );
     const [result] = await check([[input]]);
+    signal?.throwIfAborted();
     const matches = result?.[0];
     const masked = matches && maskCredentialSpans(input, matches);
-    if (masked && !options) await scan(masked.text);
+    if (masked && !options)
+      await (signal && scan.withSignal
+        ? scan.withSignal(signal, masked.text)
+        : scan(masked.text));
     return (
       (masked && { text: masked.text, masked: masked.spans.length }) || null
     );

@@ -1,7 +1,7 @@
 import { writeWorkspaceTar } from "../src/oci-image.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   lstat,
   lutimes,
@@ -1380,4 +1380,107 @@ test("manifest write-back keeps base bytes around changed dependency values", ()
     checkDeclaration(Buffer.from(base), Buffer.from(guest), { names: ["pkg"] }),
     Buffer.from(base.replace("^1.0.0", "^1.2.0")),
   );
+});
+
+test("Provisioner stores screened guest output and links it to the failure", async (t) => {
+  const { root, env, store } = await fixture(t);
+  const stateDirectory = join(root, "project-state");
+  const token = `sk-ant-${"q".repeat(32)}`;
+  const steps: string[] = [];
+  const error = await provisionEnvironment(input, {
+    env,
+    store,
+    guestOutput: { stateDirectory, mode: "full" },
+    async run(args) {
+      if (args[0] !== "exec") return { code: 0, stdout: "" };
+      steps.push(args.join(" "));
+      if (args.join(" ").includes("--network-concurrency"))
+        return {
+          code: 1,
+          stdout: "resolving packages\n",
+          stderr: `error: postinstall failed with ${token}\n\u001b[31mexit 1\u001b[0m\n`,
+        };
+      return { code: 0, stdout: "", stderr: "setup note\n" };
+    },
+    openGateway: stoppingGateway().openGateway,
+  }).then(
+    () => assert.fail("build must fail"),
+    (caught: unknown) => caught,
+  );
+  assert.ok(error instanceof EnvironmentError);
+  assert.equal(error.code, "env-build-failed");
+  const record = error.guestOutput;
+  assert.ok(record);
+  assert.equal(record.redactions, 1);
+  assert.equal(record.withheld, 0);
+  const path = join(stateDirectory, "guest-output", `${record.id}.log`);
+  const bytes = await readFile(path);
+  assert.equal(bytes.length, record.bytes);
+  assert.equal(createHash("sha256").update(bytes).digest("hex"), record.sha256);
+  const text = bytes.toString("utf8");
+  assert.ok(!text.includes(token));
+  assert.match(text, /== setup {2}exit 0 ==\n-- stderr --\n\| setup note/);
+  assert.match(text, /== package-command {2}exit 1 ==/);
+  assert.match(text, /resolving packages/);
+  assert.match(text, /postinstall failed with ［伏せ字］/);
+  // Terminal controls are escaped, so reading the file cannot drive a terminal.
+  assert.ok(!text.includes("\u001b"));
+  assert.match(text, /\\u001b\[31mexit 1/);
+  assert.equal((await lstat(path)).mode & 0o777, 0o600);
+  assert.equal(
+    (await lstat(join(stateDirectory, "guest-output"))).mode & 0o777,
+    0o700,
+  );
+  // The audit records the reference and digest, never the output.
+  const [name] = (await readdir(store.directory)).filter((file) =>
+    file.endsWith(".finished.json"),
+  );
+  const body = await readFile(join(store.directory, name!), "utf8");
+  assert.deepEqual(
+    parseEnvironmentEvidence(JSON.parse(body)).guestOutput,
+    record,
+  );
+  assert.ok(!body.includes("postinstall") && !body.includes(token));
+  const audit = new SqliteAudit(join(store.directory, "audit.sqlite"), {
+    readonly: true,
+  });
+  try {
+    const finished = audit
+      .read(JSON.parse(body).invocationId)
+      .find(({ kind }) => kind === "environment.finished");
+    assert.deepEqual(
+      (finished?.detail as { guestOutput?: unknown } | undefined)?.guestOutput,
+      record,
+    );
+  } finally {
+    audit.close();
+  }
+});
+
+test("Provisioner keeps no guest output when the setting is off or absent", async (t) => {
+  for (const guestOutput of [
+    undefined,
+    { stateDirectory: "", mode: "off" as const },
+  ]) {
+    const { root, env, store } = await fixture(t);
+    const stateDirectory = join(root, "project-state");
+    const error = await provisionEnvironment(input, {
+      env,
+      store,
+      ...(guestOutput && { guestOutput: { ...guestOutput, stateDirectory } }),
+      async run(args) {
+        return args[0] === "exec" &&
+          args.join(" ").includes("--network-concurrency")
+          ? { code: 1, stdout: "", stderr: "failed\n" }
+          : { code: 0, stdout: "" };
+      },
+      openGateway: stoppingGateway().openGateway,
+    }).then(
+      () => assert.fail("build must fail"),
+      (caught: unknown) => caught,
+    );
+    assert.ok(error instanceof EnvironmentError);
+    assert.equal(error.guestOutput, undefined);
+    await assert.rejects(lstat(join(stateDirectory, "guest-output")));
+  }
 });

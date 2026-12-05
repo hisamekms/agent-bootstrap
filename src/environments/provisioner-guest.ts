@@ -71,15 +71,26 @@ export async function readOutput(path: string, limit: number) {
 
 type WriteAudit = (event: Omit<AuditInput, "invocationId" | "role">) => void;
 type Run = (args: string[], timeout: number) => Promise<string>;
+/** The guest command a following exec runs, for the guest output log. */
+export type GuestStep =
+  | "setup"
+  | "package-command"
+  | "archive"
+  | "lock"
+  | "declarations"
+  | "layer-output";
+export type LabelStep = (step: GuestStep | undefined) => void;
 
-function auditedGuest(write: WriteAudit, run: Run) {
+function auditedGuest(write: WriteAudit, run: Run, label?: LabelStep) {
   return async (
     operation: "sandbox.exec" | "sandbox.collect",
     args: string[],
     timeout: number,
+    step?: GuestStep,
   ) => {
     write({ kind: "operation.requested", operation });
     write({ kind: "operation.allowed", operation });
+    label?.(operation === "sandbox.exec" ? step : undefined);
     let outcome: "ok" | "failed" = "failed";
     try {
       const output = await run(args, timeout);
@@ -117,11 +128,12 @@ export async function runProvisionerGuest(
   write: (event: Omit<AuditInput, "invocationId" | "role">) => void,
   run: (args: string[], timeout: number) => Promise<string>,
   packagePhase: (active: boolean) => void,
+  label?: LabelStep,
 ): Promise<GuestOutput> {
   const result: GuestOutput = {};
   const response = join(staging, "outputs.tar");
   const responseLock = join(staging, "bun.lock");
-  const audited = auditedGuest(write, run);
+  const audited = auditedGuest(write, run, label);
   const outputs = roots.map(quote).join(" ");
   const manifests = declarations.map(quote).join(" ");
   const parents = [...new Set(declarations.map((path) => posix.dirname(path)))]
@@ -163,7 +175,12 @@ export async function runProvisionerGuest(
         ]
       : []),
   ].join("\n");
-  await audited("sandbox.exec", execArgs(name, setup, minute), minute * 2);
+  await audited(
+    "sandbox.exec",
+    execArgs(name, setup, minute),
+    minute * 2,
+    "setup",
+  );
   const command = step.argv.map(quote).join(" ");
   packagePhase(true);
   try {
@@ -171,6 +188,7 @@ export async function runProvisionerGuest(
       "sandbox.exec",
       execArgs(name, asGuest(`exec ${command}`), 10 * minute),
       11 * minute,
+      "package-command",
     );
     if (step.reportsOutdated) result.outdated = commandOutput;
   } finally {
@@ -189,6 +207,7 @@ export async function runProvisionerGuest(
         minute,
       ),
       minute * 2,
+      "archive",
     );
     await audited(
       "sandbox.collect",
@@ -216,6 +235,7 @@ if [ -f bun.lock ]; then cat bun.lock; fi`,
         minute,
       ),
       minute * 2,
+      "lock",
     );
     await audited(
       "sandbox.collect",
@@ -235,6 +255,7 @@ if [ -f bun.lock ]; then cat bun.lock; fi`,
         minute,
       ),
       minute * 2,
+      "declarations",
     );
     await audited(
       "sandbox.collect",
@@ -270,10 +291,16 @@ export async function runLayerGuest(
   write: WriteAudit,
   run: Run,
   packagePhase: (active: boolean) => void,
+  label?: LabelStep,
 ) {
-  const audited = auditedGuest(write, run);
-  const exec = (script: string, timeout = minute) =>
-    audited("sandbox.exec", execArgs(name, script, timeout), timeout + minute);
+  const audited = auditedGuest(write, run, label);
+  const exec = (script: string, step: GuestStep, timeout = minute) =>
+    audited(
+      "sandbox.exec",
+      execArgs(name, script, timeout),
+      timeout + minute,
+      step,
+    );
   await exec(
     [
       "mkdir -m 0755 /tmp/environment-work",
@@ -292,10 +319,15 @@ export async function runLayerGuest(
           ]
         : []),
     ].join("\n"),
+    "setup",
   );
   packagePhase(true);
   try {
-    await exec(asGuest(`exec ${step.argv.map(quote).join(" ")}`), 10 * minute);
+    await exec(
+      asGuest(`exec ${step.argv.map(quote).join(" ")}`),
+      "package-command",
+      10 * minute,
+    );
   } finally {
     packagePhase(false);
   }
@@ -307,6 +339,7 @@ export async function runLayerGuest(
       "layer-output",
       toolsArchiveLimit,
     ),
+    "layer-output",
   );
   const output = join(staging, "layer-output");
   await audited(

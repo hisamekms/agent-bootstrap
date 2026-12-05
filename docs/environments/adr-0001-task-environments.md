@@ -213,6 +213,14 @@ so this path needs no new channel.
   build results.
 - **Reviewer.** The Reviewer gets the code diff and the package-diff
   summary.
+- **Guest output.** (Added later.) The Provisioner keeps the screened
+  stdout and stderr of its guest commands in a private log under the
+  project state directory, and `environment.finished` records the log ID,
+  size, SHA-256 and the counts of masked spans and withheld streams. A
+  failed Task links the log: Task detail shows its last 60 lines and path,
+  `get_task_failure` returns its last 8 KiB as untrusted data, and a failed
+  `environment build` prints the path and last lines. See
+  [Guest command output](../trust-model.md#guest-command-output).
 
 ### E9. Requests through the Concierge
 

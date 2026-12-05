@@ -118,6 +118,14 @@ agent-bootstrap environment prune --target /path/to/project --keep 3
 agent-bootstrap environment prune --target /path/to/project --max-age-days 30
 ```
 
+When a build fails, the CLI prints the path of the Provisioner's guest
+output log and its last lines, and Task detail in Workplace shows the last
+60 lines with the path. The host screens the output for credentials before
+writing it and keeps logs for 30 days in the private project state
+directory. Set `"diagnostics": { "guestOutput": "tail" }` or `"off"` in the
+target's private `local.json` to keep less. See
+[Guest command output](../trust-model.md#guest-command-output).
+
 Prune defaults to keeping the three newest entries per adapter. With both flags it removes
 entries beyond either limit. Held entries are retained. Cache entries and build
 events live in the per-target directory under
