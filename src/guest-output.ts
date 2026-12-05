@@ -43,6 +43,8 @@ export const GUEST_OUTPUT_DISPLAY_LINES = 60;
 /** Bytes Concierge receives from the end of a log. */
 export const GUEST_OUTPUT_TOOL_BYTES = 8 * 1024;
 export const GUEST_OUTPUT_SCREEN_TIMEOUT_MS = 30_000;
+/** Screening for one log stops after this; later streams are withheld. */
+export const GUEST_OUTPUT_SCREEN_BUDGET_MS = 120_000;
 
 const logName = /^([0-9a-f-]{36})\.log$/;
 const withheldNote =
@@ -112,9 +114,17 @@ async function screen(
   timeoutMs: number,
 ): Promise<{ text: string; masked: number } | null> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const check = async () => {
+    const masked = await maskCredentials(text, [], scan);
+    if (!masked) return null;
+    // Keep only text that passes the scanner after masking.
+    await scan(masked.text);
+    return masked;
+  };
+  if (timeoutMs <= 0) return null;
   try {
     return await Promise.race([
-      maskCredentials(text, [], scan),
+      check(),
       new Promise<null>((resolve) => {
         timer = setTimeout(() => resolve(null), timeoutMs);
       }),
@@ -198,6 +208,8 @@ export function createGuestOutputLog(sink: GuestOutputSink | undefined) {
       await pruneGuestOutput(sink.stateDirectory, now);
       const scan = sink.scan ?? builtInCredentialScanner;
       const timeout = sink.screenTimeoutMs ?? GUEST_OUTPUT_SCREEN_TIMEOUT_MS;
+      const deadline =
+        performance.now() + Math.max(timeout, GUEST_OUTPUT_SCREEN_BUDGET_MS);
       const streams = entries.flatMap((entry) =>
         (["stdout", "stderr"] as const).filter((name) => entry[name].length),
       ).length;
@@ -226,7 +238,11 @@ export function createGuestOutputLog(sink: GuestOutputSink | undefined) {
             share,
             sink.mode === "tail" ? 0 : 0.25,
           ).text;
-          const screened = await screen(capped, scan, timeout);
+          const screened = await screen(
+            capped,
+            scan,
+            Math.min(timeout, deadline - performance.now()),
+          );
           parts.push(`-- ${name} --`);
           if (!screened) {
             withheld++;

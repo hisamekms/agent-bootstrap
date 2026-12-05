@@ -262,8 +262,9 @@ untrusted and possibly sensitive:
 
 - Before writing anything, the host screens each stream with the credential
   scanner, including private leak patterns, and replaces each match with
-  ［伏せ字］. If screening fails or takes longer than 30 seconds, the host
-  keeps nothing from that stream and notes that it withheld it.
+  ［伏せ字］. The host checks the masked text again. If screening fails or a
+  stream takes longer than 30 seconds (two minutes for the whole log), the
+  host keeps nothing from that stream and notes that it withheld it.
 - The host also escapes terminal control characters, so viewing the file
   cannot drive a terminal. Binary captures go to their files as before; the
   log keeps only their stderr, step name and exit code.
