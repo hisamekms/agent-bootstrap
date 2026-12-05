@@ -14,7 +14,10 @@ import {
   conciergeCommand,
   conciergeRecoveryGuide,
 } from "../src/local-orchestrator/concierge.ts";
-import { operatorOnlyFailure } from "../src/local-orchestrator/concierge-actions.ts";
+import {
+  localConfigFingerprint,
+  operatorOnlyFailure,
+} from "../src/local-orchestrator/concierge-actions.ts";
 import { createConciergeRecycleController } from "../src/local-orchestrator/concierge-recycle.ts";
 import {
   conciergeTerminalSize,
@@ -1043,6 +1046,7 @@ test("the Concierge leaves stops for the operator to investigate", async (t) => 
     );
     const preview = (await client.call("preview_withdraw_task", { taskId }))
       .data;
+    assert.equal(preview.conciergeMayWithdraw, false, code);
     assert.partialDeepStrictEqual(
       await client.call("withdraw_task", {
         taskId,
@@ -1203,21 +1207,90 @@ test("get_inbox reports a task-failure signal ID only once", async (t) => {
   );
 });
 
-test("saving local.json after a Workplace stop turns the same grant on again", (t) => {
+test("only an operator-started launch after a rewrite of local.json lifts a Workplace stop", async (t) => {
   const { store } = fixture(t);
   store.recordConciergeActionsSetting(["recovery"]);
-  store.stopConciergeActions("operator-ui");
+  const before = Date.now() - 60_000;
+  const file = { ino: 7, size: 40, ctimeMs: before };
+  store.stopConciergeActions("operator-ui", file);
   const stoppedAt = Date.parse(store.conciergeActionsState().at!);
-  // A recycle with the file unchanged since before the stop keeps it off.
-  store.recordConciergeActionsSetting(["recovery"], stoppedAt - 1000);
-  assert.equal(store.conciergeActionsEnabled("recovery"), false);
+  const rewritten = { ino: 8, size: 40, ctimeMs: stoppedAt + 1 };
+  const off = () => store.conciergeActionsEnabled("recovery") === false;
+  // An unchanged file, even when started by the operator, keeps it off.
+  store.recordConciergeActionsSetting(["recovery"], {
+    operatorStarted: true,
+    file,
+  });
+  assert.ok(off());
+  // A lifetime recycle never lifts it, even after a rewrite.
+  store.recordConciergeActionsSetting(["recovery"], {
+    operatorStarted: false,
+    file: rewritten,
+  });
+  assert.ok(off());
+  // A copy with the stop's change time, or a change time from before the
+  // stop or ahead of the clock, does not count as a rewrite.
+  for (const ctimeMs of [before - 1, stoppedAt - 1, Date.now() + 60 * 60_000])
+    store.recordConciergeActionsSetting(["recovery"], {
+      operatorStarted: true,
+      file: { ino: 9, size: 41, ctimeMs },
+    });
+  assert.ok(off());
+  // No launch information keeps it off.
   store.recordConciergeActionsSetting(["recovery"]);
-  assert.equal(store.conciergeActionsEnabled("recovery"), false);
-  store.recordConciergeActionsSetting(["recovery"], stoppedAt + 1000);
+  assert.ok(off());
+  // Let the clock pass the rewrite's change time.
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  store.recordConciergeActionsSetting(["recovery"], {
+    operatorStarted: true,
+    file: rewritten,
+  });
+  assert.equal(store.conciergeActionsEnabled("recovery"), true);
+
+  // A stop without a fingerprint lifts only when the value changes.
+  store.stopConciergeActions("operator-ui");
+  store.recordConciergeActionsSetting(["recovery"], {
+    operatorStarted: true,
+    file: { ino: 10, size: 50, ctimeMs: Date.now() },
+  });
+  assert.ok(off());
+  store.recordConciergeActionsSetting(["recovery", "planning"], {
+    operatorStarted: false,
+    file: null,
+  });
   assert.equal(store.conciergeActionsEnabled("recovery"), true);
   assert.throws(() =>
-    store.recordConciergeActionsSetting(["recovery"], Number.NaN),
+    store.recordConciergeActionsSetting(["recovery"], {
+      operatorStarted: true,
+      file: { ino: 1, size: 1, ctimeMs: Number.NaN },
+    }),
   );
+});
+
+test("the Workplace stop records local.json and the session start reads it", async (t) => {
+  const { store, root } = fixture(t);
+  const { writeFileSync, statSync } = await import("node:fs");
+  const localConfigFile = join(root, "local.json");
+  writeFileSync(localConfigFile, '{"version":1}');
+  store.recordConciergeActionsSetting(["recovery"]);
+  await dispatchPolicy(store, "concierge.stopActions", {}, undefined, {
+    stateDirectory: root,
+    target: root,
+    localConfigFile,
+  });
+  const stat = statSync(localConfigFile);
+  // The same file at an operator-started launch keeps the stop.
+  store.recordConciergeActionsSetting(["recovery"], {
+    operatorStarted: true,
+    file: localConfigFingerprint(localConfigFile),
+  });
+  assert.equal(store.conciergeActionsEnabled("recovery"), false);
+  assert.deepEqual(localConfigFingerprint(localConfigFile), {
+    ino: stat.ino,
+    size: stat.size,
+    ctimeMs: stat.ctimeMs,
+  });
+  assert.equal(localConfigFingerprint(join(root, "missing.json")), null);
 });
 
 test("operator-only failures follow Workplace's investigate class", () => {

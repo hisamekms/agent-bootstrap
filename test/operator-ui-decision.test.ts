@@ -8078,7 +8078,7 @@ test("Concierge actions show the audit and stop immediately without accepting a 
   assert.equal(button.disabled, true);
   assert.ok(
     root.textContent.includes(
-      "いま：オフ（Workplace で止めました。もう一度オンにするには、local.json を保存し直してから Concierge を再起動します）",
+      "いま：オフ（Workplace で止めました。自動の入れ替えでは戻りません。もう一度オンにするには、local.json を保存し直してから、ここから Concierge を再起動するか Workplace を起動し直します）",
     ),
   );
   assert.equal(root.querySelectorAll("li").length, 2);

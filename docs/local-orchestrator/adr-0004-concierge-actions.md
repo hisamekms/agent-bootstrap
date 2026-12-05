@@ -59,8 +59,13 @@ Concierge の権限を戻す、と決めた。この ADR は、その一時的�
 2. **host は Concierge の起動時に許可を監査に書く。** 値が変わったときだけ
    `concierge.actions-enabled`（群の一覧）か `concierge.actions-disabled` を書く。
    人は Workplace の「Concierge の操作を止める」でいつでも `disabled` を書ける。
-   止めたあとは、local.json を止めた時刻より後に保存し直す（値を変えるか、
-   同じ値のまま保存する）まで、Concierge の起動や自動の入れ替えがあってもオフのままである。
+   止めたときに host は local.json の inode、大きさ、変更時刻（ctime）を記録する。
+   止めたあとは、人が始めた起動（Workplace の最初の起動か、Workplace からの
+   Concierge の再起動）で、local.json がその記録と違い、ctime が停止より後で今より
+   先でないときだけオンに戻る。寿命による自動の入れ替えでは戻らない。ctime は
+   書き込みのたびに kernel が付けるので、`cp -p` や復元、同期の道具で古い mtime の
+   ファイルを置いても、時計が先に飛んでも、黙って戻ることはない。値を外す
+   （オフが記録される）か群を変えれば、記録に関係なく値に従う。
    Workplace からオンにする手段（再開のボタン）は作らない。operator ソケットは
    host 上のほかのプロセスもなりすませる（trust-model の「Task scope and retirement」）ので、
    そこから権限を広げられるようにすると、local.json だけが広げるという前提が崩れる。

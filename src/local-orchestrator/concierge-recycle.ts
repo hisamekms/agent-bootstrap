@@ -74,6 +74,8 @@ export type RestartError =
 export interface ConciergeSessionOptions {
   signal: AbortSignal;
   resume: boolean;
+  /** The recycle that started this session; absent for the first launch. */
+  recycleReason?: RecycleReason;
   recycleHandoffDue(): HandoffDue | undefined;
   onSession(id: string): void;
   onSandboxStarted(startedAt: number, lifetimeMs: number): void;
@@ -586,6 +588,7 @@ export function createConciergeRecycleController({
             result = await launch({
               signal: sessionSignal,
               resume,
+              ...(currentAttempt && { recycleReason: currentAttempt.reason }),
               onRunnerDrain(drain, lifetimeExpired) {
                 drainPending = true;
                 if (

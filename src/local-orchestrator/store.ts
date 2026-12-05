@@ -80,6 +80,9 @@ import { MAX_REVISIONS } from "../integration-journal.ts";
 import { strictSources } from "./proposal-screening.ts";
 import {
   CONCIERGE_ACTIONS,
+  parseLocalConfigFingerprint,
+  type ConciergeActionsLaunch,
+  type LocalConfigFingerprint,
   operatorOnlyFailure,
   isConciergeActionGroup,
   normalizeConciergeActionGroups,
@@ -8450,7 +8453,11 @@ ${result.tail}`,
       )
       .get();
     if (!row) return;
-    const data = JSON.parse(row.data) as { groups?: unknown; source?: unknown };
+    const data = JSON.parse(row.data) as {
+      groups?: unknown;
+      source?: unknown;
+      file?: unknown;
+    };
     const groups = Array.isArray(data.groups)
       ? normalizeConciergeActionGroups(
           data.groups.filter(isConciergeActionGroup),
@@ -8463,6 +8470,8 @@ ${result.tail}`,
       enabled: row.kind === "concierge.actions-enabled" && groups.length > 0,
       groups,
       source: data.source === "workplace" ? "workplace" : "local",
+      // local.json as it was when the operator pressed stop, if known.
+      file: parseLocalConfigFingerprint(data.file),
     } as const;
   }
 
@@ -8493,16 +8502,20 @@ ${result.tail}`,
 
   /**
    * Record the private local.json grant when a Concierge session starts.
-   * A Workplace stop stays in force until local.json is saved after it or
-   * its value changes. `savedAt` is the file's modification time.
+   * A Workplace stop stays in force until the value changes, or until the
+   * operator starts the Concierge after rewriting local.json. A rewrite means
+   * the file's inode, size or change time differs from the stop, and its
+   * change time lies between the stop and now.
    */
   recordConciergeActionsSetting(
     groups: readonly ConciergeActionGroup[],
-    savedAt?: number,
+    launch?: ConciergeActionsLaunch,
   ) {
     if (
       !groups.every(isConciergeActionGroup) ||
-      (savedAt !== undefined && !Number.isFinite(savedAt))
+      (launch !== undefined &&
+        (typeof launch.operatorStarted !== "boolean" ||
+          parseLocalConfigFingerprint(launch.file) === undefined))
     )
       throw new ContractError();
     const wanted = normalizeConciergeActionGroups(groups);
@@ -8525,7 +8538,7 @@ ${result.tail}`,
           !current.enabled &&
           current.source === "workplace" &&
           same &&
-          !(savedAt !== undefined && savedAt > Date.parse(current.at))
+          !this.#localConfigRewritten(current, launch, at)
         )
       )
         this.#event(at, "concierge.actions-enabled", "project", "project", {
@@ -8536,8 +8549,35 @@ ${result.tail}`,
     });
   }
 
-  /** Human-only: turn every Concierge action off until local.json changes. */
-  stopConciergeActions(channel: SettingsOrigin) {
+  #localConfigRewritten(
+    stop: { at: string; file: LocalConfigFingerprint | undefined },
+    launch: ConciergeActionsLaunch | undefined,
+    at: string,
+  ) {
+    if (!launch?.operatorStarted || !launch.file || stop.file === undefined)
+      return false;
+    const { file } = launch;
+    const changed =
+      stop.file === null ||
+      file.ino !== stop.file.ino ||
+      file.size !== stop.file.size ||
+      file.ctimeMs !== stop.file.ctimeMs;
+    // A change time ahead of the clock or before the stop is not a rewrite.
+    return (
+      changed &&
+      file.ctimeMs > Date.parse(stop.at) &&
+      file.ctimeMs <= Date.parse(at)
+    );
+  }
+
+  /**
+   * Human-only: turn every Concierge action off. `file` is local.json as it
+   * is now, so only a later rewrite can lift the stop.
+   */
+  stopConciergeActions(channel: SettingsOrigin, file?: LocalConfigFingerprint) {
+    const recorded =
+      file === undefined ? undefined : parseLocalConfigFingerprint(file);
+    if (file !== undefined && recorded === undefined) throw new ContractError();
     return this.#write((at) => {
       const current = this.#latestConciergeActionsGrant();
       if (!current?.enabled) return freeze({ stopped: false });
@@ -8545,6 +8585,7 @@ ${result.tail}`,
         source: "workplace",
         groups: current.groups,
         origin: { kind: "operator", channel },
+        ...(recorded !== undefined && { file: recorded }),
       });
       return freeze({ stopped: true });
     });

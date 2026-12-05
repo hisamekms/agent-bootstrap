@@ -1166,10 +1166,14 @@ In Workplace, open **任せ方** and find **Concierge に任せる操作**. It s
 whether the actions are on, lists **Concierge がしたこと** with each action's
 time, Task, result, reason and basis, and offers **Concierge の操作を止める**.
 The button turns every Concierge action off at once and records
-`concierge.actions-disabled`. It stays usable when the panel cannot load. The
-stop lasts across Concierge restarts and recycles until you save `local.json`
-again after the stop, with the same or a changed value, and restart the
-Concierge. Workplace has no resume button, because any process on the host can
+`concierge.actions-disabled` with the inode, size and change time of
+`local.json`. It stays usable when the panel cannot load. Automatic lifetime
+recycles never lift the stop. To turn the same value on again, rewrite
+`local.json` after the stop (for example, save it in an editor), then restart
+the Concierge from Workplace or start the Workplace again. The host lifts the
+stop only when the file differs from the recorded one and its change time lies
+between the stop and now. Removing `concierge.actions` or changing its groups
+also takes effect at the next start. Workplace has no resume button, because any process on the host can
 reach the operator socket and only `local.json` may widen the Concierge's
 authority.
 

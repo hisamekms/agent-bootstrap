@@ -113,7 +113,7 @@ export function conciergeActionsPanel(
       effective.textContent = state.enabled
         ? `いま：オン（${state.groups.map((name) => groupLabels[name]).join("・")}）`
         : state.source === "workplace"
-          ? "いま：オフ（Workplace で止めました。もう一度オンにするには、local.json を保存し直してから Concierge を再起動します）"
+          ? "いま：オフ（Workplace で止めました。自動の入れ替えでは戻りません。もう一度オンにするには、local.json を保存し直してから、ここから Concierge を再起動するか Workplace を起動し直します）"
           : "いま：オフ";
       history.replaceChildren(
         ...(value.actions.length

@@ -1,4 +1,8 @@
 import { OUTPUT_LANGUAGES } from "../output-language.ts";
+import {
+  localConfigFingerprint,
+  type LocalConfigFingerprint,
+} from "./concierge-actions.ts";
 import type {
   ConciergeLifecycleStatus,
   RestartError,
@@ -135,6 +139,8 @@ import {
 
 interface OperatorApiOptions extends InboxSource {
   stateDirectory: string;
+  /** The target's private local.json, fingerprinted when actions stop. */
+  localConfigFile?: string;
   tryHostCheckRecoverySlot?: () => (() => void) | undefined;
   repository?: { project: string; repositoryPath: string };
   scan?: CredentialScanner;
@@ -1209,7 +1215,10 @@ export async function dispatchPolicy(
   method: string,
   params: unknown,
   scan?: CredentialScanner,
-  target?: Pick<OperatorApiOptions, "stateDirectory" | "target">,
+  target?: Pick<
+    OperatorApiOptions,
+    "stateDirectory" | "target" | "localConfigFile"
+  >,
 ): Promise<Reply | undefined> {
   const origin = "operator-ui";
   try {
@@ -1249,9 +1258,19 @@ export async function dispatchPolicy(
         );
         return { result: { state: store.conciergeActionsState(), actions } };
       }
-      case "concierge.stopActions":
+      case "concierge.stopActions": {
         fields(params, []);
-        return { result: store.stopConciergeActions(origin) };
+        let file: LocalConfigFingerprint | undefined;
+        try {
+          file =
+            target?.localConfigFile === undefined
+              ? undefined
+              : localConfigFingerprint(target.localConfigFile);
+        } catch {
+          // Stop anyway. Without a fingerprint only a value change lifts it.
+        }
+        return { result: store.stopConciergeActions(origin, file) };
+      }
       case "settings.setOutputLanguage": {
         const { language } = fields(params, ["language"]);
         store.setOutputLanguage(

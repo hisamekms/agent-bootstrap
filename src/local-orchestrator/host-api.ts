@@ -721,6 +721,17 @@ function prepareTool(
         const task = store.getTask(taskId);
         if (!task) return null;
         const preview = store.previewWithdrawTask(task.id);
+        let handled = true;
+        try {
+          store.assertConciergeMayHandle(task.id);
+        } catch (error) {
+          if (
+            !(error instanceof OrchestratorStoreError) ||
+            error.code !== "concierge-action-refused"
+          )
+            throw error;
+          handled = false;
+        }
         return {
           ...preview,
           dependents: preview.dependents.map((dependent) => ({
@@ -728,6 +739,7 @@ function prepareTool(
             title: escapeTerminalControls(dependent.title),
           })),
           conciergeMayWithdraw:
+            handled &&
             task.status === "failed" &&
             preview.dependents.length === 0 &&
             preview.goalOutcome === "others-remain",

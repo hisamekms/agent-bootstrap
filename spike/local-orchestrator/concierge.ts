@@ -26,7 +26,6 @@ import { GitIntegrationError } from "../../src/git-integration.ts";
 import { InstructionLayerError } from "../../src/instruction-layers.ts";
 import { execFile } from "node:child_process";
 import { access, readFile, realpath } from "node:fs/promises";
-import { statSync } from "node:fs";
 import { userInfo } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
@@ -48,6 +47,8 @@ import {
   startConcierge,
   type ConciergeOptions,
 } from "../../src/local-orchestrator/concierge.ts";
+import type { RecycleReason } from "../../src/local-orchestrator/concierge-recycle.ts";
+import { localConfigFingerprint } from "../../src/local-orchestrator/concierge-actions.ts";
 import {
   openWorkplaceLifeline,
   parseWorkplaceArgs,
@@ -706,6 +707,7 @@ async function launchConcierge(
       store,
       publisher,
       stateDirectory: directory,
+      localConfigFile: join(configDirectory, "local.json"),
       target: repoRoot,
       tryHostCheckRecoverySlot: () => tryLockVmJob(target.env),
       repository: {
@@ -739,7 +741,7 @@ async function launchConcierge(
         | "stopOperatorWrites"
         | "workplaceHandoffDue"
         | "onSandboxStarted"
-      > = {},
+      > & { recycleReason?: RecycleReason } = {},
     ) => {
       setStage("launch or clean up session");
       sessionOptions.signal?.throwIfAborted();
@@ -838,13 +840,14 @@ async function launchConcierge(
           ...sessionOptions,
           lifetimeMs: lifetime * 60_000,
           conciergeActions: localConcierge?.actions ?? [],
-          // Saving local.json after a Workplace stop turns the grant on again.
-          conciergeActionsSavedAt: statSync(
-            join(configDirectory, "local.json"),
-            {
-              throwIfNoEntry: false,
-            },
-          )?.mtimeMs,
+          // Only an operator-started launch can lift a Workplace stop: the
+          // first launch or a Workplace restart, never a lifetime recycle.
+          conciergeActionsLaunch: {
+            operatorStarted:
+              sessionOptions.recycleReason === undefined ||
+              sessionOptions.recycleReason === "manual-retry",
+            file: localConfigFingerprint(join(configDirectory, "local.json")),
+          },
           repoRoot,
           target,
           onLiveBase(current) {

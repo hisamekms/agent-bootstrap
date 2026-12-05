@@ -100,7 +100,10 @@ import {
 } from "./claude-config.ts";
 import { orchestratorMcp, SECRET_EXECUTOR_SHELL } from "./claude-policy.ts";
 import { HostApiServer, type HostApiOptions } from "./host-api.ts";
-import type { ConciergeActionGroup } from "./concierge-actions.ts";
+import type {
+  ConciergeActionGroup,
+  ConciergeActionsLaunch,
+} from "./concierge-actions.ts";
 import {
   conciergeTerminalSize,
   type ConciergeTerminalHub,
@@ -288,8 +291,11 @@ export interface ConciergeOptions {
    * each session start. Defaults to the loaded configuration.
    */
   readonly conciergeActions?: readonly ConciergeActionGroup[];
-  /** When local.json was last saved, in milliseconds since the epoch. */
-  readonly conciergeActionsSavedAt?: number | undefined;
+  /**
+   * How this session started and local.json at launch. Only an operator-
+   * started launch after a rewrite of local.json lifts a Workplace stop.
+   */
+  readonly conciergeActionsLaunch?: ConciergeActionsLaunch | undefined;
   readonly onSession?: (sessionId: string) => void;
   readonly onLiveBase?: (current: (() => Promise<string>) | undefined) => void;
   readonly workplaceSignal?: AbortSignal;
@@ -1296,7 +1302,7 @@ export async function startConcierge(
     // Record the grant before the Host API can list or run an action tool.
     const actions = store.recordConciergeActionsSetting(
       options.conciergeActions ?? config.concierge?.actions ?? [],
-      options.conciergeActionsSavedAt,
+      options.conciergeActionsLaunch,
     );
     if (actions.enabled)
       deps.note?.(
@@ -1304,7 +1310,7 @@ export async function startConcierge(
       );
     else if (actions.stoppedGroups)
       deps.note?.(
-        "Concierge actions stay off after the Workplace stop. Save local.json again, then restart the Concierge to turn them on.",
+        "Concierge actions stay off after the Workplace stop. Rewrite local.json, then restart the Concierge from Workplace or start it again to turn them on.",
       );
     server = await (deps.listen ?? HostApiServer.listen)({
       ...(scan ? { scan } : {}),

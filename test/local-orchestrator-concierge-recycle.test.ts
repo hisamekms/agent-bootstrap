@@ -303,6 +303,9 @@ test("signals when PTY and actors become idle and recycles after a same-session 
     await setImmediate();
     assert.equal(f.sessions[1]!.options.resume, true);
     assert.equal(f.sessions[1]!.options.recycleHandoffDue(), undefined);
+    // A lifetime recycle is not an operator start (ADR 0004 stop).
+    assert.equal(first.options.recycleReason, undefined);
+    assert.equal(f.sessions[1]!.options.recycleReason, "lifetime");
     assert.deepEqual(
       f.audit.map(({ phase, reason, previous, result }) => [
         phase,

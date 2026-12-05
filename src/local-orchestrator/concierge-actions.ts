@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import { failureGuide } from "./operator-attention.ts";
 
 // Temporary Concierge powers (ADR 0004). The human turns groups on in the
@@ -89,3 +90,47 @@ export function validateConciergeReason(value: unknown): string {
     throw new ConciergeReasonError();
   return value;
 }
+
+/**
+ * Identity of the private local.json at a point in time. `null` means the
+ * file does not exist. The change time is set by the kernel on every write
+ * or metadata change, so copying a file with its old times still changes it.
+ */
+export type LocalConfigFingerprint = {
+  readonly ino: number;
+  readonly size: number;
+  readonly ctimeMs: number;
+} | null;
+
+export function localConfigFingerprint(path: string): LocalConfigFingerprint {
+  const stat = statSync(path, { throwIfNoEntry: false });
+  return stat
+    ? { ino: stat.ino, size: stat.size, ctimeMs: stat.ctimeMs }
+    : null;
+}
+
+export function parseLocalConfigFingerprint(
+  value: unknown,
+): LocalConfigFingerprint | undefined {
+  if (value === null) return null;
+  if (typeof value !== "object" || Array.isArray(value)) return;
+  const { ino, size, ctimeMs } = value as Record<string, unknown>;
+  if (
+    Object.keys(value).length !== 3 ||
+    !Number.isSafeInteger(ino) ||
+    !Number.isSafeInteger(size) ||
+    typeof ctimeMs !== "number" ||
+    !Number.isFinite(ctimeMs)
+  )
+    return;
+  return { ino: ino as number, size: size as number, ctimeMs };
+}
+
+/**
+ * How a Concierge session started. Only a launch the operator started can
+ * lift a Workplace stop, never an automatic lifetime recycle.
+ */
+export type ConciergeActionsLaunch = {
+  readonly operatorStarted: boolean;
+  readonly file: LocalConfigFingerprint;
+};
