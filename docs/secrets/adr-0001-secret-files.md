@@ -542,34 +542,35 @@ Concierge に知らせる。貼り付けは人の入力中、出力中、下書�
 実運用では 1 件届いて 5 件が止まった。秘密ファイル方式の Concierge は Bash を持ち、
 固定 CLI 2.1.332 の Monitor を使える。Monitor は Bash と同じ権限検査と
 bubblewrap サンドボックスでコマンドを動かし、出力の各行を CLI が安全な時点で
-モデルに渡す。端末には触れない。そこで秘密ファイル方式の Concierge では
-Monitor を主な経路にし、貼り付けは Monitor が待ち受けていないときの予備に残す。
+モデルに渡す。端末には触れない。秘密ファイル方式で、起動時に Concierge actions の
+`recovery` が有効なセッションでは、Monitor を主な経路にし、貼り付けを予備に残す。
 
 **`/lo-events`。** ホストはセッションのスナップショット用ディレクトリの隣に
 `events` を作り（0755）、`/lo-events` に読み取り専用の virtiofs で付ける。
 書くのはホストだけで、中身は次の 2 つに限る。
 
 - `token`: セッションごとの 32 文字（`a` から `p`）。起動時に一度書く。
-- `latest`: 最新の知らせ 1 行。`task-failure <signalId>` に最大 8 個の
-  Task ref（`G<n>-<n>`）を続ける。
+- `latest`: 配達待ちの知らせ 1 行。先頭から `task-failure <signalId>` と Task ref
+  （`G<n>-<n>`）を並べ、200 バイトに収まる分まで ref を載せる。監査には最大
+  20 件の Task ID を残す。
 
 どちらも一時ファイルに書いてから rename で置き換え、追記はしない。ホストが生成した
 ID と ref だけを書き、秘密、Task の題名や失敗のコード、モデルや人の文章は書かない。
-1 行は 200 バイトまでとし、ホストと監視コマンドの両方で形を検査する。
+ホストと監視コマンドの両方で 200 バイトの上限と形を検査する。
+配達または中止を確認したら、ホストは `latest` を空ファイルで置き換える。
 マウントは Microsandbox の引数と封じ込めの指紋に含めるため、Concierge の合格記録は
 取り直しになる。
 
 **監視コマンド。** ランチャーは root のうちに `/usr/local/libexec/lo-watch` を
-root 所有、0555 で置く。引数と環境変数を読まない。`token` を検査して
-`lo-watch ready <token>` を出し、起動時点の `latest` を既読として扱う。
-以後 2 秒ごとに `latest` を読み、変わっていて形が正しい行だけを出す。
-再起動で古い知らせを繰り返さない。
+root 所有、0555 で置く。引数と環境変数を読まない。起動時に `date +%s` で
+10 桁の時刻を取り、`token` を検査して `lo-watch ready <token>-<start>` を出す。
+直後に `latest` に正しい行があれば出し、以後は 2 秒ごとに読み、前の読み取りから
+変わった正しい行を出す。張り直したときも配達待ちの知らせを受け取れる。
 
-**権限。** 管理設定の許可に `Monitor(/usr/local/libexec/lo-watch)` と
-`Bash(/usr/local/libexec/lo-watch)` だけを足し、`--tools` に Monitor を加える。
-Bash は PR 2 ですでにサンドボックス内で許しているため、Monitor が増やすのは
-同じサンドボックスで長く動くコマンドの出力をモデルに渡す経路だけである。
-サンドボックスの書き込み拒否に `/lo-events` を加える。読み取りは許す。
+**権限。** 管理設定の許可に `Monitor(/usr/local/libexec/lo-watch)` を足し、
+`--tools` に Monitor を加える。Bash は PR 2 ですでにサンドボックス内で許している。
+`lo-watch` 専用の Bash 許可は設けない。サンドボックスの書き込み拒否に
+`/lo-events` を加える。読み取りは許す。
 `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` により権限モードは `default` のままである。
 
 **待ち受けの確認と張り直し。** ホストはゲストのプロセスを直接見られないため、
@@ -578,42 +579,51 @@ Bash は PR 2 ですでにサンドボックス内で許しているため、Mon
 1. Concierge は対話の最初の番と、Monitor が終わるか失敗したときに、
    `lo-watch` を `timeout_ms 1800000`、`persistent false` で起動する。
    Monitor は最長 30 分で終わるので張り直しが要る。
-2. 最初の行 `lo-watch ready <token>` を受けたら、`get_inbox` の `monitor` に
-   token を渡す。ホストは token の一致を確かめ、`concierge.monitor`（`armed`）を
-   書いてから、28 分間を待ち受け中とみなす。監査を書けなければ待ち受け中にしない。
+2. 最初の行を受けたら `get_inbox` を呼び、監視中は毎回 `monitor` に
+   `<token>-<start>` をそのまま渡す。ホストは token の一致を確かめ、
+   起動時刻の 25 分後とホストの現在時刻の 25 分後のうち早い方を期限にする。
+   起動時刻がホストより 60 秒を超えて先なら `monitor-clock-skew`、期限を過ぎて
+   いれば `monitor-expired` を返す。有効な申告ごとに `concierge.monitor`
+   （`armed`）を書いて待ち受けを張り直す。監査を書けなければ待ち受け中にしない。
 3. 待ち受け中なら、ホストは失敗の知らせを `latest` に書く。人の入力、出力、
    下書き、Concierge の実行中は妨げにならない。引き継ぎの時間帯と
    書き込み受付の停止後は送らない。
-4. 知らせは `get_inbox` で `delivered` になって初めて届いたとみなす。
-   3 分以内に届かなければ `aborted`（`monitor-undelivered`）と
-   `concierge.monitor`（`disarmed`）を書き、待ち受けを解く。
+4. 3 分以内に届かなければ `aborted`（`monitor-undelivered`）と
+   `concierge.monitor`（`disarmed`）を書き、待ち受けを解く。配達なしで
+   3 回続けて配達待ちが切れたら、そのセッションでは `disabled`
+   （`rearm-limit`）を一度記録し、以降の申告には `monitor-disabled` を返す。
+   Monitor で配達できたら連続回数を 0 に戻す。
 
 token はモデルが Bash で読める。申告は信頼せず、配達の記録で確かめる。
-誤った申告で失うのは最大 3 分の遅れである。
 
-`delivered` は `get_inbox` が知らせを返したことを示すだけで、モデルが Monitor の行を
-受けたことまでは示さない。Monitor が止まったまま運用者の番で `get_inbox` が呼ばれると、
-知らせは届いた扱いになり、貼り付けで知らせ直さない。Concierge は受けていない
-signalId の `taskFailures` では後始末を始めず、失敗した Task の ref を運用者に 1 行で
-伝える。`get_inbox` が signalId を受け取って照合する形は後続で検討する。
+**知らせの照合。** Monitor の行でも端末の貼り付けでも、Concierge は受け取った
+ID を `get_inbox` の `taskFailureSignal` に渡す。そのセッションで、その ID の
+最新の記録が復旧の許可より後の `pending` または `submitted` であり、対象の
+失敗の位置（`watermark`）が許可以降に全セッションで配達済みの最大値より後に
+あるときだけ、`delivered` を記録して `taskFailures` を一度返す。ID を添えない
+呼び出しでは知らせを返さず、配達も記録しない。中止済みの ID が遅れて届いても、
+貼り付けの知らせはその別の ID で受け取れる。Concierge は戻り値の
+`taskFailures.signalId` が受け取った ID と一致したときだけ後始末に進む。
 
 **貼り付けへの切り替え。** 待ち受けていない、書き込みに失敗した、配達を確認できない
 ときは、従来の貼り付け、表示の確認、人の入力中の抑止で同じ Task 群を知らせる。
-秘密ファイル方式の Concierge は `default` モードで動くため、Monitor の経路を持つ
-セッションに限り、失敗の知らせの貼り付けを `default` モードでも許す。
+確定の直前にも端末が 500 ミリ秒静かなことを確かめる。ほかの知らせですでに届いた
+範囲の貼り付けは `signal-covered` で中止する。
+秘密ファイル方式の Concierge は `default` モードで動く。起動時に Monitor を使う
+条件を満たしたセッションでは、失敗の知らせの貼り付けを `default` モードでも許す。
+経路の作成に失敗した場合は `disabled`（`setup-failed`）を記録し、
+`/lo-events` のマウントと Monitor の案内を省いて貼り付けで知らせる。
 寿命の引き継ぎの貼り付けは従来どおり `auto` モードだけで使う。
-Monitor の経路がない Concierge は変わらない。
 
 **監査。** `concierge.task-failure-signal` に `delivery`（`monitor` か `paste`）を
 加える。`pending` を書いてから `latest` を置き換え、続けて `submitted` を書く。
-Monitor の知らせの `submitted` は次の知らせの起点を進めない。起点は
-貼り付けの `submitted` か、`watermark` と `delivery` を持つ `delivered` で進む。
-これにより、届かなかった Monitor の知らせの Task も貼り付けで知らせ直す。
-`concierge.monitor` は `armed`（`armedUntil`）と `disarmed`（`undelivered` か
-`write-failed`）を記録する。中止の理由に `monitor-undelivered` と
-`monitor-write-failed` を加える。export は `delivery` と `concierge.monitor` の
-既知の値だけを出す。Workplace の状態は、Monitor の経路があるセッションで
-待ち受けの有無、期限、直近の届け方を示す。
+置き換えか `submitted` の記録が失敗したら `monitor-write-failed` で中止し、
+`write-failed` で待ち受けを解く。Monitor の `submitted` は次の知らせの起点を
+進めない。起点は貼り付けの `submitted` か、`watermark` と `delivery` を持つ
+`delivered` で進む。これにより、届かなかった Monitor の知らせの Task も
+貼り付けで知らせ直す。export は `delivery` と `concierge.monitor` の既知の値だけを
+出す。Workplace の状態は、Monitor の経路があるセッションで待ち受けの有無、
+期限、直近の届け方を示す。
 
 **止める、許す、記録する。**
 
