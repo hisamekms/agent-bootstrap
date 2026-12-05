@@ -58,11 +58,11 @@ export const GUEST_OUTPUT_EXTRA_PATTERNS = [
   "gh[pousr]_[a-z0-9]{36,}",
   "github_pat_[a-z0-9_]{40,}",
   "npm_[a-z0-9]{36}",
-  "(?=[^\\s\"'［])(?<=_auth(?:token)?\\s*=\\s*)[^\\s\"']+",
-  "(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://[^/\\s:@]+:[^/\\s@]+@",
+  "(?!［伏せ字］)(?=[^\\s\"'])(?<=_auth(?:token)?\\s*=\\s*[\"']?)[^\\s\"']+",
+  "://[^/\\s:@]+:[^/\\s@]+@",
   "akia[0-9a-z]{16}",
   "xox[abprs]-[a-z0-9-]{10,}",
-  "-----BEGIN [a-z ]*PRIVATE KEY-----",
+  "-----BEGIN[ \\t][a-z \\t]*PRIVATE KEY-----",
 ] as const;
 export const GUEST_OUTPUT_SCREEN_TIMEOUT_MS = 30_000;
 /** Screening for one log stops after this; later streams are withheld. */
