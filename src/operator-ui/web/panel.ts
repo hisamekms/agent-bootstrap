@@ -4125,7 +4125,7 @@ function goalDetail(
   otherActions: Node[],
   delegation: Node,
   activity: PanelInboxItem[],
-  selectTask: (id: string) => void,
+  open: (view: View) => void,
   dependencies: HTMLElement[],
   watch: Watch,
   supplementary: Node[],
@@ -4214,7 +4214,9 @@ function goalDetail(
       group(
         "div",
         "work-detail-folds",
-        taskFlow(goal, tasks, selectTask),
+        taskFlow(goal, tasks, (taskId) =>
+          open({ tab: "goals", goalId: goal.id, taskId }),
+        ),
         detailFold("情報", `goal-info:${goal.id}`, [sections]),
       ),
     ),
@@ -4223,7 +4225,7 @@ function goalDetail(
     "div",
     "goal-detail work-detail work-split",
     main,
-    goalRecord(goal, selectTask),
+    goalRecord(goal, open),
   );
   header.append(workMenu(root, "Goal", goal.id, goalOperations(root, goal)));
   return [root];
@@ -5096,11 +5098,12 @@ function goalRecordClock(at: string, today: string) {
 
 function recordRefLink(
   ref: string,
-  kind: "goalId" | "taskId",
-  open: () => void,
+  view: View,
+  refs: Parameters<typeof viewPath>[1],
+  open: (view: View) => void,
 ) {
   const link = textElement("a", ref, "record-link");
-  link.setAttribute("href", viewPath({ tab: "goals", [kind]: ref }));
+  link.setAttribute("href", viewPath(view, refs));
   link.addEventListener("click", (event) => {
     if (
       event.button > 0 ||
@@ -5111,7 +5114,7 @@ function recordRefLink(
     )
       return;
     event.preventDefault();
-    open();
+    open(view);
   });
   return link;
 }
@@ -5127,8 +5130,8 @@ function linkedRecordText(text: string, link: HTMLAnchorElement) {
   ];
 }
 
-function goalRecord(goal: GoalDetail, selectTask: (id: string) => void) {
-  const { entries, earlierEventsOmitted } = goal.record;
+function goalRecord(goal: GoalDetail, open: (view: View) => void) {
+  const { entries, earlierEventsOmitted, unavailable } = goal.record;
   const today = new Date().toDateString();
   const taskIds = new Map(goal.tasks.map(({ ref, id }) => [ref, id]));
   const aside = group(
@@ -5140,15 +5143,22 @@ function goalRecord(goal: GoalDetail, selectTask: (id: string) => void) {
       textElement("h2", "記録", "work-heading"),
       textElement("span", "新しい順", "meta"),
     ),
-    entries.length
+    !unavailable && entries.length
       ? group(
           "ol",
           "record-events",
           ...entries.map((entry) => {
             const { at, tone, taskRef, note, reason, reasonWithheld } = entry;
             const link = taskRef
-              ? recordRefLink(taskRef, "taskId", () =>
-                  selectTask(taskIds.get(taskRef) ?? taskRef),
+              ? recordRefLink(
+                  taskRef,
+                  {
+                    tab: "goals",
+                    goalId: goal.id,
+                    taskId: taskIds.get(taskRef) ?? taskRef,
+                  },
+                  { goalRef: goal.ref, taskRef },
+                  open,
                 )
               : undefined;
             const body = group(
@@ -5170,7 +5180,11 @@ function goalRecord(goal: GoalDetail, selectTask: (id: string) => void) {
             return recordEvent(at, tone, body, goalRecordClock(at, today));
           }),
         )
-      : textElement("p", "まだ出来事はありません。", "meta"),
+      : textElement(
+          "p",
+          unavailable ? "記録を読めませんでした" : "まだ出来事はありません。",
+          "meta",
+        ),
   );
   aside.setAttribute("aria-label", "記録");
   if (earlierEventsOmitted)
@@ -5197,13 +5211,12 @@ function recentGoalRecord(
             const { at, tone, goalRef, taskRef } = entry;
             const goal = byRef.get(goalRef);
             const goalId = goal?.id ?? goalRef;
-            const link = taskRef
-              ? recordRefLink(taskRef, "taskId", () =>
-                  open({ tab: "goals", goalId, taskId: taskRef }),
-                )
-              : recordRefLink(goalRef, "goalId", () =>
-                  open({ tab: "goals", goalId }),
-                );
+            const link = recordRefLink(
+              taskRef ?? goalRef,
+              { tab: "goals", goalId, ...(taskRef && { taskId: taskRef }) },
+              { goalRef, taskRef },
+              open,
+            );
             const body = group(
               "div",
               "record-body",
@@ -12416,7 +12429,7 @@ export function createHostPanel(
                 otherActions,
                 goalDelegation(detail, channel, savedPolicy),
                 recent,
-                openTask,
+                (next) => navigate(next),
                 goalDependencies(
                   channel,
                   detail,

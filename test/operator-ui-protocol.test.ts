@@ -45,6 +45,7 @@ test("Workplace validates Goal records and their Task links", () => {
   const valid = (record: unknown) =>
     validGoalRecords("goal.get", { ...detail, record });
   assert.equal(valid({ entries: [] }), true);
+  assert.equal(valid({ entries: [], unavailable: true }), true);
   assert.equal(
     valid({
       entries: [
@@ -69,6 +70,10 @@ test("Workplace validates Goal records and their Task links", () => {
     { entries: Array(101).fill(milestone) },
     { entries: [], earlierEventsOmitted: false },
     { entries: [], earlierEventsOmitted: undefined },
+    { entries: [], unavailable: false },
+    { entries: [], unavailable: undefined },
+    { entries: [milestone], unavailable: true },
+    { entries: [], unavailable: true, earlierEventsOmitted: true },
     { entries: [], events: [] },
   ])
     assert.equal(valid(record), false);
@@ -162,6 +167,7 @@ test("Workplace limits recent Goal events to their compact projection", () => {
     { goalRef: "G02" },
     { goalRef: "G2\n" },
     { taskRef: "G20-1" },
+    { taskRef: "G1-3", text: "Integrated G1-3" },
     { taskRef: "G2-0" },
     { taskRef: undefined },
     { text: "Integrated\nTask" },

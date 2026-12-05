@@ -1387,11 +1387,15 @@ function linkedTaskRef(
 export function validGoalTimeline(value: unknown, goalRef?: string) {
   return (
     record(value) &&
-    keys(value, ["entries", "earlierEventsOmitted"]) &&
+    keys(value, ["entries", "earlierEventsOmitted", "unavailable"]) &&
     (!Object.hasOwn(value, "earlierEventsOmitted") ||
       value.earlierEventsOmitted === true) &&
     Array.isArray(value.entries) &&
     value.entries.length <= 100 &&
+    (!Object.hasOwn(value, "unavailable") ||
+      (value.unavailable === true &&
+        value.entries.length === 0 &&
+        !Object.hasOwn(value, "earlierEventsOmitted"))) &&
     value.entries.every(
       (entry: unknown) =>
         record(entry) &&

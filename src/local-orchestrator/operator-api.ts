@@ -335,6 +335,17 @@ function withholdReplyModelNotes(method: string, result: unknown) {
       return false;
   }
 }
+
+function withholdGoalRecordNotes({ record }: OperatorGoalDetail) {
+  let changed = false;
+  for (const entry of record?.entries ?? []) {
+    if (entry.note === undefined) continue;
+    delete entry.note;
+    changed = true;
+  }
+  return changed;
+}
+
 export async function screenOperatorReadReply(
   method: string,
   result: unknown,
@@ -360,6 +371,25 @@ export async function screenOperatorReadReply(
     await check?.(serialized);
   } catch (error) {
     // A credential pattern can span model text and adjacent response fields.
+    if (method === "goal.get") {
+      if (withholdReplyModelNotes(method, result)) {
+        try {
+          await check?.(JSON.stringify(result));
+          return;
+        } catch {
+          // Goal record notes may still match in the serialized reply.
+        }
+      }
+      if (withholdGoalRecordNotes(result as OperatorGoalDetail)) {
+        try {
+          await check?.(JSON.stringify(result));
+          return;
+        } catch {
+          throw error;
+        }
+      }
+      throw error;
+    }
     if (method === "task.get") {
       const task = result as Awaited<ReturnType<typeof readOperatorTask>>;
       if (task?.supersedeDraft) {

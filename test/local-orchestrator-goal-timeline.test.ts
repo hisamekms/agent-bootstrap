@@ -9,18 +9,26 @@ import {
 import { failureReason } from "../src/local-orchestrator/operator-attention.ts";
 import {
   goalTimeline,
+  readGoalTimeline,
   readOperatorRecentGoalEvents,
 } from "../src/local-orchestrator/operator-read.ts";
-import type {
-  GoalTimelineEvent,
-  OrchestratorStore,
+import {
+  goalTimelineSql,
+  recentGoalEventsSql,
+  type GoalTimelineEvent,
+  type OrchestratorStore,
 } from "../src/local-orchestrator/store.ts";
 import { validGoalRecords } from "../src/operator-ui/web/protocol.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
 
 const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
   Database: new (filename: string) => {
-    query(sql: string): { run(...params: (string | number)[]): unknown };
+    query<Row = unknown>(
+      sql: string,
+    ): {
+      run(...params: (string | number)[]): { lastInsertRowid: number | bigint };
+      all(...params: (string | number)[]): Row[];
+    };
     close(): void;
   };
 };
@@ -246,11 +254,13 @@ test("Goal store bounds milestones, attaches plans and keeps Goal histories sepa
   const bTask = registerTask(store, b.goalId);
   assert.ok(store.claimTask(aTask.taskId));
   store.failTask(aTask.taskId, "no-changes");
+  store.recordGoalPublish(a.goalId, "publish.pr-opened", null, {
+    prNumber: 11,
+  });
   store.recordGoalPublish(b.goalId, "publish.pr-opened", null, {
     prNumber: 12,
   });
 
-  // Simulate the publish journal from an automatic merge and a later observation.
   const db = new Database(fixture.filename);
   try {
     const append = db.query(
@@ -271,24 +281,39 @@ test("Goal store bounds milestones, attaches plans and keeps Goal histories sepa
         id,
         JSON.stringify(data),
       );
-    for (const position of [1, 2])
+    for (let position = 1; position <= 251; position++)
       audit(position, "publish.polled", "goal", b.goalId, {
         record: { pr: { number: 12, state: "merged" } },
       });
-    audit(3, "task.scope-requested", "task", bTask.taskId, {
+    audit(252, "task.scope-requested", "task", bTask.taskId, {
       reason: "model text",
     });
-    audit(4, "task.status", "task", bTask.taskId, {
+    audit(253, "task.status", "task", bTask.taskId, {
       status: "awaiting-host-check",
     });
 
+    const published = goalTimeline(store.goalTimelineEvents(b.ref));
+    assert.equal(published.earlierEventsOmitted, undefined);
+    assert.deepEqual(
+      published.entries
+        .map(({ text }) => text)
+        .filter(
+          (text) => text.startsWith("PR #") || text === "Goal を登録した",
+        ),
+      ["PR #12 がマージされた", "PR #12 を作った", "Goal を登録した"],
+    );
     const history = store.goalTimelineEvents(a.ref);
     assert.equal(history.earlierEventsOmitted, false);
     assert.deepEqual(
       new Set(history.events.flatMap(({ taskRef }) => taskRef ?? [])),
       new Set([aTask.ref]),
     );
-    assert.ok(!history.events.some(({ kind }) => kind.startsWith("publish.")));
+    assert.deepEqual(
+      history.events
+        .filter(({ kind }) => kind.startsWith("publish."))
+        .map(({ data }) => data.prNumber),
+      [11],
+    );
     assert.ok(history.events.some(({ kind }) => kind === "proposal.decided"));
     assert.ok(
       history.events.some(
@@ -332,8 +357,11 @@ test("Goal store bounds milestones, attaches plans and keeps Goal histories sepa
     assert.ok(!JSON.stringify(recent).includes("model text"));
     assert.ok(
       recent.entries.some(
-        ({ goalRef, tone }) => goalRef === a.ref && tone === "failed",
+        ({ taskRef, tone }) => taskRef === aTask.ref && tone === "failed",
       ),
+    );
+    assert.ok(
+      recent.entries.some(({ text }) => text === `${a.ref} で PR #11 を作った`),
     );
     db.query("UPDATE goals SET status = 'cancelled' WHERE id = ?").run(
       b.goalId,
@@ -342,15 +370,36 @@ test("Goal store bounds milestones, attaches plans and keeps Goal histories sepa
       store.recentGoalEvents(10).every(({ goalRef }) => goalRef === a.ref),
     );
 
-    for (let i = 0; i < 205; i++)
-      audit(i + 5, "task.status", "task", aTask.taskId, {
+    for (let i = 254; i < 259; i++)
+      audit(i, "task.status", "task", aTask.taskId, {
         status: "awaiting-integration",
       });
+    audit(259, "task.retried", "task", aTask.taskId, {});
+    audit(260, "goal.auto-merge-set", "goal", a.goalId, { autoMerge: "off" });
+    const start = audit(261, "task.status", "task", aTask.taskId, {
+      status: "running",
+    });
+    for (let i = 262; i <= 460; i++)
+      audit(i, "task.status", "task", aTask.taskId, {
+        status: "awaiting-integration",
+      });
+    audit(461, "goal.exported", "goal", a.goalId, {});
     const bounded = store.goalTimelineEvents(a.ref);
     assert.equal(bounded.events.filter(({ taskRef }) => taskRef).length, 200);
     assert.equal(bounded.earlierEventsOmitted, true);
+    assert.equal(
+      bounded.events.at(-1)?.position,
+      Number(start.lastInsertRowid),
+    );
+    assert.ok(
+      bounded.events.every(
+        ({ position }) => position >= Number(start.lastInsertRowid),
+      ),
+    );
+    assert.equal(bounded.events[0]?.kind, "goal.exported");
     const projected = goalTimeline(bounded);
     assert.equal(projected.earlierEventsOmitted, true);
+    assert.equal(projected.entries.at(-1)?.text, `${aTask.ref} を始めた`);
     assert.equal(
       projected.entries.filter(({ tone }) => tone === "waiting").length,
       1,
@@ -358,6 +407,177 @@ test("Goal store bounds milestones, attaches plans and keeps Goal histories sepa
   } finally {
     db.close();
   }
+});
+
+test("Goal record and recent queries seek into the event journal", () => {
+  using fixture = orchestratorFixture("lo-goal-timeline-plan-");
+  const { goalId } = registerGoal(fixture.store);
+  const db = new Database(fixture.filename);
+  try {
+    for (const [sql, key] of [
+      ...Object.values(goalTimelineSql).map((sql) => [sql, goalId] as const),
+      ...Object.values(recentGoalEventsSql).map((sql) => [sql, 10] as const),
+    ]) {
+      const plan = db
+        .query<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`)
+        .all(key, 201)
+        .map(({ detail }) => detail)
+        .join("\n");
+      assert.doesNotMatch(plan, /\bSCAN (?:e|events|prior|a)\b/);
+      if (sql === goalTimelineSql.own || sql === recentGoalEventsSql.goals)
+        assert.match(plan, /SEARCH prior USING INDEX events_goal_pr_state_v1/);
+    }
+  } finally {
+    db.close();
+  }
+});
+
+test("Goal record bounds plans by completion order", () => {
+  using fixture = orchestratorFixture("lo-goal-timeline-plans-");
+  const { store } = fixture;
+  const { goalId } = registerGoal(store);
+  const plans = Array.from({ length: 202 }, () =>
+    store.createExecution({
+      actor: "Planner",
+      mode: "task-decomposition",
+      requestedBy: { kind: "host" },
+      goalId,
+    }),
+  );
+  for (const { id } of plans.toReversed()) {
+    store.startExecution(id);
+    store.finishExecution(id, id === plans[0]!.id ? "succeeded" : "failed");
+  }
+  const { events, earlierEventsOmitted } = store.goalTimelineEvents(goalId);
+  assert.equal(earlierEventsOmitted, true);
+  assert.equal(events.length, 200);
+  assert.ok(events.every(({ kind }) => kind === "goal.decomposition-finished"));
+  assert.equal(events[0]?.data.status, "succeeded");
+});
+
+test("a failed Goal record read is unavailable", async () => {
+  using fixture = orchestratorFixture("lo-goal-timeline-unavailable-");
+  const { goalId } = registerGoal(fixture.store);
+  fixture.store.close();
+  assert.deepEqual(await readGoalTimeline(fixture.store, goalId), {
+    entries: [],
+    unavailable: true,
+  });
+});
+
+test("Goal detail withholds a host-check name that fails screening", async () => {
+  using fixture = orchestratorFixture("lo-goal-timeline-host-check-");
+  const { store, root } = fixture;
+  const { goalId } = registerGoal(store);
+  const { taskId, ref } = registerTask(store, goalId);
+  const name = `${ref}  withheld name`;
+  const displayed = `${ref} withheld name`;
+  const db = new Database(fixture.filename);
+  try {
+    db.query(
+      `INSERT INTO events (id, at, kind, subject_kind, subject_id, data)
+       VALUES (?, ?, 'host-check.finished', 'task', ?, ?)`,
+    ).run(
+      randomUUID(),
+      clock(1),
+      taskId,
+      JSON.stringify({ name, exitStatus: 0 }),
+    );
+  } finally {
+    db.close();
+  }
+  const refuse =
+    (value: string) =>
+    async (...sources: readonly (string | Uint8Array)[]) => {
+      if (sources.some((source) => String(source).includes(value)))
+        throw new Error("fixture refuses the host-check name");
+    };
+  const scan = refuse(name);
+  const record = await readGoalTimeline(store, goalId, scan);
+  assert.deepEqual(record.entries[0], {
+    at: clock(1),
+    tone: "success",
+    text: `${ref} がホスト検査を通った`,
+    taskRef: ref,
+  });
+  assert.deepEqual(
+    await readGoalTimeline(store, goalId, refuse(displayed)),
+    record,
+  );
+  const detail = await readOperatorGoal(store, root, goalId, {
+    target: root,
+    scan,
+  });
+  assert.ok(detail);
+  assert.deepEqual(detail.record, record);
+  await screenOperatorReadReply(
+    "goal.get",
+    detail,
+    JSON.stringify(detail),
+    scan,
+  );
+  assert.ok(validGoalRecords("goal.get", detail));
+});
+
+test("Goal reply screening can remove record notes and preserves the original failure", async () => {
+  const detail = {
+    title: "Goal title",
+    record: {
+      entries: [
+        { text: "Task finished", note: "refused note" },
+        { text: "Task started", note: "other note", reason: "model reason" },
+      ],
+    },
+  };
+  const scan = async (source: string | Uint8Array) => {
+    if (String(source).includes("refused note"))
+      throw new Error("fixture refuses the record note");
+  };
+  const refused = structuredClone(detail);
+  const original = new Error("original reply refused");
+  await assert.rejects(
+    screenOperatorReadReply(
+      "goal.get",
+      refused,
+      JSON.stringify(refused),
+      async (source) => {
+        const text = String(source);
+        if (text.includes("refused note")) throw original;
+        if (text.includes(refused.title))
+          throw new Error("title still refused");
+      },
+    ),
+    (error) => error === original,
+  );
+  await screenOperatorReadReply(
+    "goal.get",
+    detail,
+    JSON.stringify(detail),
+    scan,
+  );
+  assert.deepEqual(detail.record.entries, [
+    { text: "Task finished" },
+    { text: "Task started", reasonWithheld: true },
+  ]);
+
+  // The recent list holds no model text to withhold, so a match refuses it.
+  const recent = {
+    entries: [
+      { at: clock(1), tone: "success", text: "G1-1 が完了した", goalRef: "G1" },
+    ],
+  };
+  const recentRefusal = new Error("fixture refuses the recent reply");
+  await assert.rejects(
+    screenOperatorReadReply(
+      "goal.recent",
+      recent,
+      JSON.stringify(recent),
+      async () => {
+        throw recentRefusal;
+      },
+    ),
+    (error) => error === recentRefusal,
+  );
 });
 
 test("Goal detail screens the executed Concierge authorization and withholds reasons on a reply match", async () => {

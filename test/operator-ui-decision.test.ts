@@ -33,6 +33,7 @@ import type {
   ViewHistory,
   ViewHistoryState,
 } from "../src/operator-ui/web/view-history.ts";
+import { viewFromPath } from "../src/operator-ui/web/view-path.ts";
 import {
   aiPending,
   countYourTurn,
@@ -9546,6 +9547,22 @@ test("a single-attempt Task record lists its events without attempt groups", asy
   assert.ok(!record.visibleText.includes("回ごと"));
 });
 
+test("Goal detail shows when the record could not be read", async (t) => {
+  const { elements, click } = hostDocument(t);
+  const goal = fixtureGoal("goal-1", "G1");
+  goal.record = { entries: [], unavailable: true };
+  const host = createHostPanel(goalChannel([goal]));
+  host.connect();
+  await settle();
+  const goals = elements.get("goal-content")!;
+  click(goal.id, goals);
+  await settle();
+  const record = goals.querySelector(".goal-record")!;
+  assert.match(record.visibleText, /記録を読めませんでした/);
+  assert.doesNotMatch(record.visibleText, /まだ出来事はありません。/);
+  assert.equal(record.querySelector("ol"), undefined);
+});
+
 test("Goal detail renders record events, screened reasons, and a Task link", async (t) => {
   const { elements, click } = hostDocument(t);
   const methods = createPreviewMethods(
@@ -9580,16 +9597,23 @@ test("Goal detail renders record events, screened reasons, and a Task link", asy
     ],
   };
   const taskReads: string[] = [];
-  const host = createHostPanel({
-    socket: { readyState: 1 },
-    async request<M extends keyof Methods>(
-      method: M,
-      params: Methods[M]["params"],
-    ) {
-      if (method === "task.get") taskReads.push((params as { id: string }).id);
-      return methods[method](params);
-    },
-  } as unknown as WorkplaceChannel);
+  const session = sessionHistory();
+  const host = createHostPanel(
+    {
+      socket: { readyState: 1 },
+      async request<M extends keyof Methods>(
+        method: M,
+        params: Methods[M]["params"],
+      ) {
+        if (method === "task.get")
+          taskReads.push((params as { id: string }).id);
+        return methods[method](params);
+      },
+    } as unknown as WorkplaceChannel,
+    undefined,
+    undefined,
+    session.history,
+  );
   host.connect();
   await settle();
   const goals = elements.get("goal-content")!;
@@ -9625,6 +9649,7 @@ test("Goal detail renders record events, screened reasons, and a Task link", asy
   const link = failed!.querySelector("a.record-link")!;
   assert.equal(link.textContent, task.ref);
   assert.equal(link.getAttribute("href"), `/tasks/${task.ref}`);
+  const hrefView = viewFromPath(link.getAttribute("href")!);
   assert.equal(
     link.dispatchEvent(
       Object.assign(new Event("click", { cancelable: true }), { button: 1 }),
@@ -9638,6 +9663,12 @@ test("Goal detail renders record events, screened reasons, and a Task link", asy
   );
   await settle();
   assert.deepEqual(taskReads, [task.id]);
+  const clicked = session.screens().at(-1);
+  assert.deepEqual(clicked, { tab: "goals", goalId: goal.id, taskId: task.id });
+  assert.equal(
+    methods["task.get"]({ id: hrefView!.taskId! }).id,
+    clicked?.taskId,
+  );
   assert.ok(goals.querySelector(".task-record"));
 });
 
@@ -9652,17 +9683,23 @@ test("Goal list refreshes recent events and links Goal and Task references", asy
   const at = new Date().toISOString();
   let recent: Methods["goal.recent"]["result"] = { entries: [] };
   const requests: (keyof Methods)[] = [];
-  const host = createHostPanel({
-    socket: { readyState: 1 },
-    async request<M extends keyof Methods>(
-      method: M,
-      params: Methods[M]["params"],
-    ) {
-      requests.push(method);
-      if (method === "goal.recent") return recent as Methods[M]["result"];
-      return methods[method](params);
-    },
-  } as unknown as WorkplaceChannel);
+  const session = sessionHistory();
+  const host = createHostPanel(
+    {
+      socket: { readyState: 1 },
+      async request<M extends keyof Methods>(
+        method: M,
+        params: Methods[M]["params"],
+      ) {
+        requests.push(method);
+        if (method === "goal.recent") return recent as Methods[M]["result"];
+        return methods[method](params);
+      },
+    } as unknown as WorkplaceChannel,
+    undefined,
+    undefined,
+    session.history,
+  );
   host.connect();
   await settle();
   const goals = elements.get("goal-content")!;
@@ -9717,4 +9754,22 @@ test("Goal list refreshes recent events and links Goal and Task references", asy
   await settle();
   assert.ok(goals.querySelector(".goal-record"));
   assert.equal(requests.filter((method) => method === "goal.recent").length, 2);
+
+  session.back(host);
+  await settle();
+  const taskLink = aside().querySelector("a.record-link")!;
+  const hrefView = viewFromPath(taskLink.getAttribute("href")!);
+  taskLink.click();
+  await settle();
+  const clicked = session.screens().at(-1);
+  assert.deepEqual(clicked, {
+    tab: "goals",
+    goalId: goal.id,
+    taskId: task.id,
+  });
+  assert.equal(
+    methods["task.get"]({ id: hrefView!.taskId! }).id,
+    methods["task.get"]({ id: clicked!.taskId! }).id,
+  );
+  assert.ok(goals.querySelector(".task-record"));
 });

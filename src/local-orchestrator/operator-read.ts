@@ -2916,7 +2916,7 @@ function hostCheckOutcome(data: Readonly<Record<string, unknown>>) {
     return `終了コード ${data.exitStatus}`;
 }
 
-/** One Goal-level milestone. Only `reason` holds model text. */
+/** One Goal-level milestone. */
 export type GoalTimelineEntry = {
   at: string;
   tone: TimelineTone;
@@ -2929,6 +2929,7 @@ export type GoalTimelineEntry = {
 export type GoalTimeline = {
   entries: GoalTimelineEntry[];
   earlierEventsOmitted?: true;
+  unavailable?: true;
 };
 export type RecentGoalEvents = {
   entries: (Pick<GoalTimelineEntry, "at" | "tone" | "text" | "taskRef"> & {
@@ -2939,6 +2940,7 @@ export type GoalTimelineInputs = {
   events: readonly GoalTimelineEvent[];
   earlierEventsOmitted?: boolean;
   reasons?: ReadonlyMap<string, string | null>;
+  hostCheckNames?: ReadonlyMap<string, string | null>;
 };
 
 function taskMilestone(
@@ -3075,7 +3077,7 @@ function goalMilestone(
 
 function goalTaskMilestone(
   event: GoalTimelineEvent,
-  reasons: GoalTimelineInputs["reasons"],
+  { reasons, hostCheckNames }: GoalTimelineInputs,
 ): GoalTimelineEntry | undefined {
   const { at, kind, data, taskRef, replacementRef } = event;
   if (!taskRef) return;
@@ -3128,7 +3130,9 @@ function goalTaskMilestone(
     }
     case "host-check.finished": {
       const passed = hostCheckPassed(data);
-      const name = timelineText(data.name, 80);
+      const name = hostCheckNames
+        ? hostCheckNames.get(event.id)
+        : timelineText(data.name, 80);
       const label =
         name && !name.includes(taskRef)
           ? `ホスト検査「${name}」`
@@ -3166,7 +3170,7 @@ export function goalTimeline(inputs: GoalTimelineInputs): GoalTimeline {
         if (data.status === "running") lastTaskEvents.set(taskRef, kind);
         continue;
       }
-      entry = goalTaskMilestone(event, inputs.reasons);
+      entry = goalTaskMilestone(event, inputs);
       if (entry) lastTaskEvents.set(taskRef, kind);
     } else {
       const milestone = goalMilestone(event);
@@ -3202,7 +3206,7 @@ export async function readGoalTimeline(
     history = store.goalTimelineEvents(id);
   } catch {
     // Goal detail remains available without its record.
-    return { entries: [] };
+    return { entries: [], unavailable: true };
   }
   const reasons = new Map<string, string | null>();
   await Promise.all(
@@ -3219,7 +3223,20 @@ export async function readGoalTimeline(
         : [],
     ),
   );
-  return goalTimeline({ ...history, reasons });
+  const hostCheckNames = new Map<string, string | null>();
+  // Scan names in sequence so custom patterns can reuse the evaluator.
+  for (const { id: eventId, kind, data } of history.events) {
+    if (kind !== "host-check.finished" || typeof data.name !== "string")
+      continue;
+    const name = timelineText(data.name, 80);
+    try {
+      await checkWorkplaceText(scan, data.name, name);
+      hostCheckNames.set(eventId, name);
+    } catch {
+      hostCheckNames.set(eventId, null);
+    }
+  }
+  return goalTimeline({ ...history, reasons, hostCheckNames });
 }
 
 export function readOperatorRecentGoalEvents(

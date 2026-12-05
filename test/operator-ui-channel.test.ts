@@ -67,6 +67,20 @@ test("Workplace times out only the bounded request and removes it from pending",
   });
   await assert.rejects(actions, { message: "invalid-response" });
 
+  const recent = channel.request("goal.recent", {});
+  reply(6, {
+    entries: [
+      {
+        at: "2026-12-01T08:00:00Z",
+        tone: "success",
+        text: "G1-3 が完了した",
+        goalRef: "G2",
+        taskRef: "G1-3",
+      },
+    ],
+  });
+  await assert.rejects(recent, { message: "invalid-response" });
+
   const abandoned = channel.request("status", {});
   channel.reconnect();
   await assert.rejects(abandoned, { message: "disconnected" });
