@@ -399,6 +399,8 @@ test("cleans the isolated repository after a Git failure with the temporary ref 
   f.write("task", "change");
   const candidate = f.commit("task");
   f.git("switch", "--quiet", "main");
+  f.write("upstream", "main");
+  const onto = f.commit("upstream");
   const refs = f.refs();
   const worktrees = f.worktrees();
   const binary = join(f.root, "fail-merge");
@@ -416,7 +418,7 @@ exec /usr/bin/git "$@"
     { mode: 0o700 },
   );
   await assert.rejects(
-    f.prepare(base, candidate, base, { gitBinary: binary }),
+    f.prepare(base, candidate, onto, { gitBinary: binary }),
     (error: unknown) =>
       error instanceof GitIntegrationError &&
       error.code === "git-failed" &&
@@ -557,9 +559,52 @@ test("rejects an invalid commit message or Git without verbatim patch ID", async
 test("streams a patch larger than the candidate diff buffer limit", async (t) => {
   const f = fixture(t);
   const base = f.commit("base");
+  f.git("switch", "--quiet", "-c", "task");
   f.write("large", "a".repeat(63).concat("\n").repeat(270_000));
   const candidate = f.commit("large task");
+  f.git("switch", "--quiet", "main");
+  f.write("upstream", "main\n");
+  const onto = f.commit("upstream");
+  const result = await f.prepare(base, candidate, onto);
+  assert.equal(result.result, "clean");
+  assert.notEqual(result.rebasedCommit, candidate);
+  assert.equal(result.sameIdentity, true);
+});
+
+test("keeps a candidate already on top of current main without rewriting it", async (t) => {
+  const f = fixture(t);
+  f.write("task", "base\n");
+  const base = f.commit("base");
+  f.git("switch", "--quiet", "-c", "task");
+  f.write("task", "step 1\n");
+  const first = f.commit("task step 1");
+  f.write("task", "step 2\n");
+  const candidate = f.commit("task step 2");
+  const before = f.refs();
   const result = await f.prepare(base, candidate, base);
   assert.equal(result.result, "clean");
+  assert.equal(result.rebasedCommit, candidate);
+  assert.equal(result.patchIdAfter, result.patchIdBefore);
   assert.equal(result.sameIdentity, true);
+  const approval = {
+    kind: "review",
+    base,
+    head: candidate,
+    patchId: result.patchIdBefore,
+    ...approvalVersions,
+  };
+  assert.deepEqual(
+    decideMergeQueueResult(result, { approvals: [approval], versions }),
+    { next: "check", carriedApprovals: [approval], rerunGateChecks: true },
+  );
+  // ontoMain inside the Task history: unchanged head, identity of the rest.
+  const partial = await f.prepare(base, candidate, first);
+  assert.equal(partial.result, "clean");
+  assert.equal(partial.rebasedCommit, candidate);
+  assert.equal(partial.sameIdentity, false);
+  assert.equal(
+    (await f.prepare(base, candidate, candidate)).result,
+    "already-applied",
+  );
+  assert.equal(f.refs(), before);
 });

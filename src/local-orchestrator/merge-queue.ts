@@ -51,6 +51,11 @@ const objectId = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
  * A clean rebasedCommit is unreferenced and Git GC may prune it. The caller
  * must pin it with a ref (e.g. refs/agent-bootstrap/queue/<task>) before writing
  * audit. Updating the PR branch with this commit is a force push.
+ * When ontoMain is already an ancestor of the candidate (for example
+ * ontoMain === baseMain), the candidate itself is returned unchanged so its
+ * head SHA, and approvals bound to it, stay valid. Otherwise the rewrite is
+ * deterministic for the same inputs only if the caller passes the same
+ * commit message (author and committer dates are fixed).
  */
 export async function prepareMergeQueueCandidate({
   repository,
@@ -226,6 +231,28 @@ export async function prepareMergeQueueCandidate({
     }
 
     const patchIdBefore = await patchId(baseMain, candidate);
+    const upToDate = await git(
+      ["merge-base", "--is-ancestor", ontoMain, candidate],
+      { allowExitOne: true },
+    );
+    if (upToDate.exitCode === 0) {
+      // Already on top of ontoMain: keep the candidate rather than rewrite it.
+      const ontoTree = (await git(["rev-parse", `${ontoMain}^{tree}`])).stdout;
+      if (ontoTree.equals(candidateTree))
+        return { result: "already-applied", ontoMain };
+      const patchIdAfter =
+        ontoMain === baseMain
+          ? patchIdBefore
+          : await patchId(ontoMain, candidate);
+      return {
+        result: "clean",
+        ontoMain,
+        rebasedCommit: candidate,
+        patchIdBefore,
+        patchIdAfter,
+        sameIdentity: patchIdBefore === patchIdAfter,
+      };
+    }
     const ref = "refs/heads/candidate";
     await git(["update-ref", ref, candidate]);
     const { output: merge, exitCode } = await streamLocalGit(
