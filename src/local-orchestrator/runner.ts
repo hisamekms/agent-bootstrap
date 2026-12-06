@@ -4,6 +4,8 @@ import { outputLanguageInstruction } from "../output-language.ts";
 import { GitIntegrationError } from "../git-integration.ts";
 import {
   AGENTS_INSTRUCTION_PATH,
+  CODEX_INSTRUCTION_LITERAL_MAX_BYTES,
+  INSTRUCTION_LAYERS_MAX_BYTES,
   instructionLayerFiles,
   InstructionLayerError,
   instructionLayersRecord,
@@ -136,21 +138,35 @@ const plannerModes = [
 ] as const;
 const plannerBriefLimit = 20_000;
 
+function briefTruncationMarker(omitted: number) {
+  return ` … [truncated: ${omitted} more characters; full text in goal.content]`;
+}
+
 function truncateBrief(text: string, limit: number) {
-  return text.slice(0, limit).replace(/[\uD800-\uDBFF]$/u, "");
+  if (text.length <= limit) return text;
+  const excerpt = text
+    .slice(0, Math.max(0, limit - briefTruncationMarker(text.length).length))
+    .replace(/[\uD800-\uDBFF]$/u, "");
+  return excerpt + briefTruncationMarker(text.length - excerpt.length);
 }
 
 function decompositionBrief({ title, acceptance, description }: GoalContent) {
   const header = `Decompose the approved Goal into Tasks: ${title}`;
   const labels = acceptance.map((_, index) => `\nAcceptance ${index + 1}: `);
   const descriptionLabel = "\nDescription: ";
+  const descriptionReserve = Math.min(
+    description.length,
+    briefTruncationMarker(description.length).length,
+  );
   let remaining =
     plannerBriefLimit -
     header.length -
     descriptionLabel.length -
     labels.reduce((total, label) => total + label.length, 0);
   const criteria = acceptance.map((item, index) => {
-    const limit = Math.floor(remaining / (acceptance.length - index));
+    const limit = Math.floor(
+      (remaining - descriptionReserve) / (acceptance.length - index),
+    );
     const excerpt = truncateBrief(item, limit);
     remaining -= excerpt.length;
     return labels[index] + excerpt;
@@ -161,6 +177,123 @@ function decompositionBrief({ title, acceptance, description }: GoalContent) {
     descriptionLabel +
     truncateBrief(description, remaining)
   );
+}
+
+function plannerTaskFiles(tasks: readonly unknown[], allowance: number) {
+  const { fileBytes } = MICROSANDBOX_LIMITS;
+  const files: SandboxFile[] = [];
+  let entries: string[] = [];
+  let bytes = 2; // Array brackets.
+  const flush = () => {
+    allowance -= bytes;
+    if (allowance < 0) throw new RunnerError("planner-input-too-large");
+    files.push({
+      path:
+        files.length === 0 ? "tasks.json" : `tasks-${files.length + 1}.json`,
+      bytes: Buffer.from(`[${entries.join(",")}]`),
+    });
+    entries = [];
+    bytes = 2;
+  };
+  for (const task of tasks) {
+    const entry = JSON.stringify(task);
+    const size = Buffer.byteLength(entry);
+    if (size + 2 > fileBytes) throw new RunnerError("planner-input-too-large");
+    if (bytes + 1 + size > fileBytes && entries.length) flush();
+    bytes += size + (entries.length ? 1 : 0);
+    entries.push(entry);
+  }
+  flush();
+  return files;
+}
+
+function plannerInputFiles(
+  request: Record<string, unknown> & {
+    goal?: unknown;
+    tasks?: readonly unknown[];
+  },
+  context: readonly SandboxFile[],
+  hostFileCount: number,
+) {
+  const { fileBytes, files, workspaceBytes } = MICROSANDBOX_LIMITS;
+  const { goal, tasks, ...rest } = request;
+  if (goal === undefined || tasks === undefined) {
+    const inline = jsonFile("request.json", request);
+    if (inline.bytes.byteLength > fileBytes)
+      throw new RunnerError("planner-input-too-large");
+    return [inline, ...context];
+  }
+  const goalFile = jsonFile("goal.json", goal);
+  if (goalFile.bytes.byteLength > fileBytes)
+    throw new RunnerError("planner-input-too-large");
+  // A retry can reassemble different instruction bytes. Reserve both maxima.
+  const allowance =
+    workspaceBytes -
+    INSTRUCTION_LAYERS_MAX_BYTES -
+    CODEX_INSTRUCTION_LITERAL_MAX_BYTES;
+  const taskFiles = plannerTaskFiles(
+    tasks,
+    allowance - goalFile.bytes.byteLength,
+  );
+  const inputs = [goalFile, ...taskFiles];
+  const inputBytes = inputs.reduce(
+    (size, file) => size + file.bytes.byteLength,
+    0,
+  );
+  // Serialize the combined request only when its Goal and Tasks fit together.
+  if (inputBytes <= fileBytes) {
+    const inline = jsonFile("request.json", request);
+    if (inline.bytes.byteLength <= fileBytes) return [inline, ...context];
+  }
+  const referencedRequest = {
+    ...rest,
+    goal: { file: goalFile.path },
+    tasks: {
+      files: taskFiles.map(({ path }) => path),
+      count: tasks.length,
+    },
+    inputFiles:
+      "Read the referenced Goal and Task files under /review/. The Task files list Tasks that are already registered.",
+  };
+  const retained = new Set(context);
+  const reversed = [...context].reverse();
+  const optional = [
+    ...reversed.filter(({ path }) =>
+      /^repo\/docs\/local-orchestrator\/[a-zA-Z0-9._-]+\.md$/.test(path),
+    ),
+    ...reversed.filter(({ path }) => path === "repo/README.md"),
+    ...reversed.filter(({ path }) => /^repo\/files(?:-\d+)?\.txt$/.test(path)),
+  ];
+  const omittedContext: { path: string; reason: "budget" }[] = [];
+  let payloadBytes = context.reduce(
+    (size, file) => size + file.bytes.byteLength,
+    inputBytes,
+  );
+  for (let index = 0; ; index++) {
+    const requestFile = jsonFile(
+      "request.json",
+      omittedContext.length
+        ? {
+            ...referencedRequest,
+            omittedContext,
+            contextNote:
+              "The repository context manifest describes the files before the removals listed in omittedContext.",
+          }
+        : referencedRequest,
+    );
+    if (
+      requestFile.bytes.byteLength <= fileBytes &&
+      payloadBytes + requestFile.bytes.byteLength <= allowance &&
+      retained.size + inputs.length + hostFileCount <= files
+    )
+      return [requestFile, ...inputs, ...retained];
+    const drop = optional[index];
+    if (requestFile.bytes.byteLength > fileBytes || !drop)
+      throw new RunnerError("planner-input-too-large");
+    retained.delete(drop);
+    payloadBytes -= drop.bytes.byteLength;
+    omittedContext.push({ path: drop.path, reason: "budget" });
+  }
 }
 
 type ConciergePlannerRequest = {
@@ -187,7 +320,11 @@ type Completion = {
 
 class RunnerError extends Error {
   readonly code:
-    "queue-full" | "file-limits" | "invalid-context-path" | "base-unavailable";
+    | "queue-full"
+    | "file-limits"
+    | "invalid-context-path"
+    | "base-unavailable"
+    | "planner-input-too-large";
 
   constructor(code: RunnerError["code"]) {
     super(code);
@@ -1095,8 +1232,8 @@ export class ActorRunner {
     const hostFileCount = plannerHarness.harness === "codex" ? 3 : 2;
     if (context.length > MICROSANDBOX_LIMITS.files - hostFileCount)
       throw new RunnerError("file-limits");
-    const files = [
-      jsonFile("request.json", {
+    const files = plannerInputFiles(
+      {
         mode,
         brief,
         ...(commit === null ? {} : { repositoryCommit: commit }),
@@ -1120,9 +1257,10 @@ export class ActorRunner {
                 store.toolchainProfile,
                 this.#deps.executorRequiresBase,
               ),
-      }),
-      ...context.map(({ path, bytes }) => ({ path: `repo/${path}`, bytes })),
-    ];
+      },
+      context.map(({ path, bytes }) => ({ path: `repo/${path}`, bytes })),
+      hostFileCount,
+    );
     const existingIds = new Set(tasks.map((task) => task.id));
     let code = "actor-failed";
     let failure: ActorFailure | undefined;

@@ -264,6 +264,17 @@ export const failureGuides: ReadonlyMap<string, FailureGuide> = new Map([
     }),
   ],
   [
+    "planner-input-too-large",
+    guide({
+      label: "Planner への入力が大きすぎる",
+      fix: "change-task",
+      summary: "Planner の入力上限を超えました",
+      why: "Goal の内容と登録済みの Task 一覧が Planner の入力上限に収まりません。",
+      outcome: "Concierge に Goal を短くするか分ける案を頼む下書きを入れます。",
+      ask: "は Planner の入力上限を超えました。Goal の説明や完了条件を短くするか、Goal を分ける案を作ってください。",
+    }),
+  ],
+  [
     "actor-unavailable",
     guide({
       label: researcherUnavailable,

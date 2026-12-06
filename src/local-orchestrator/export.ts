@@ -100,6 +100,7 @@ const failureCodes = [
   "needs-scope",
   "not-found",
   "path-violation",
+  "planner-input-too-large",
   "policy-loosening",
   "prompt-too-large",
   "worker-path-rules-too-large",

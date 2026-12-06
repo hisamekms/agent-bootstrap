@@ -1650,6 +1650,7 @@ test("Concierge drains the active Planner and cancels only session-owned queued 
               plan.sandbox.readOnlyFiles?.map(({ path }) => path),
               [
                 "request.json",
+                "repo/context-manifest.json",
                 "repo/files.txt",
                 "repo/README.md",
                 "instruction-layers.txt",
@@ -2352,7 +2353,11 @@ test("snapshot uses committed local main, skips .local, and keeps directories pr
       await assert.rejects(lstat(join(snapshot.dir, path)), { code: "ENOENT" });
     assert.deepEqual(
       (await conciergeContext(snapshot)).map(({ path }) => path),
-      ["files.txt", "docs/local-orchestrator/stage1.md"],
+      [
+        "context-manifest.json",
+        "files.txt",
+        "docs/local-orchestrator/stage1.md",
+      ],
     );
     assert.ok(!snapshot.files.includes(".local/secret"));
     assert.ok(!snapshot.files.includes("docs/local-orchestrator/feature.md"));
@@ -2401,27 +2406,91 @@ test("Planner selection reserves space for request.json and instruction layers a
         writeFile(
           join(dir, path),
           Buffer.alloc(
-            index === 0 ? fileBytes + 1 : index <= 3 ? fileBytes : 0,
+            index === 0
+              ? fileBytes + 1
+              : index === 1
+                ? 16 * 1024
+                : index <= 3
+                  ? fileBytes
+                  : 0,
           ),
         ),
       ),
     );
     await writeFile(join(dir, "AGENTS.md"), Buffer.alloc(fileBytes));
     const listing = Array.from(
-      { length: 1200 },
+      { length: 2400 },
       (_, n) => `src/${"a".repeat(230)}${n}`,
     );
+    const longPath = `${docs}/${"x".repeat(220)}.md`;
+    const link = `${docs}/link.md`;
+    await symlink("001.md", join(dir, link));
+    const oddPath = 'src/odd\n"path".ts';
+    const tracked = [
+      "AGENTS.md",
+      oddPath,
+      longPath,
+      link,
+      ...names,
+      ...listing,
+    ];
     const context = await conciergeContext({
       dir,
-      files: [".local/private", "AGENTS.md", ...names, ...listing],
+      files: [".local/private", ...tracked],
     });
     assert.equal(context.length, files - 3);
-    const index = context[0]!;
-    assert.equal(index.path, "files.txt");
-    const indexText = Buffer.from(index.bytes).toString("utf8");
-    assert.ok(indexText.endsWith("\n"));
-    assert.ok(!indexText.includes(".local/"));
-    assert.ok(!indexText.includes(listing.at(-1)!));
+    const [manifestFile] = context;
+    assert.equal(manifestFile!.path, "context-manifest.json");
+    const manifest = JSON.parse(Buffer.from(manifestFile!.bytes).toString());
+    const indexes = context.filter(({ path }) =>
+      /^files(?:-\d+)?\.txt$/.test(path),
+    );
+    assert.ok(indexes.length >= 2);
+    assert.ok(
+      indexes.reduce((bytes, index) => bytes + index.bytes.byteLength, 0) <=
+        2 * fileBytes,
+    );
+    const indexFiles = indexes.map(({ path, bytes }, index) => {
+      assert.equal(path, index === 0 ? "files.txt" : `files-${index + 1}.txt`);
+      const lines = Buffer.from(bytes).toString().split("\n");
+      assert.equal(lines.pop(), "");
+      const marker = index === indexes.length - 1 ? lines.pop() : undefined;
+      return { path, lines, marker };
+    });
+    const indexed = indexFiles.flatMap(({ lines }) => lines);
+    const omittedPaths = tracked.length - indexed.length;
+    assert.ok(omittedPaths > 0);
+    assert.equal(
+      indexFiles.at(-1)!.marker,
+      `... truncated: ${omittedPaths} more paths`,
+    );
+    assert.deepEqual(
+      indexed,
+      tracked
+        .slice(0, indexed.length)
+        .map((path) => (path === oddPath ? JSON.stringify(path) : path)),
+    );
+    assert.partialDeepStrictEqual(manifest, {
+      totalPaths: tracked.length,
+      indexedPaths: indexed.length,
+      truncated: true,
+      omittedPaths,
+      indexFiles: indexFiles.map(({ path, lines }) => ({
+        path,
+        pathCount: lines.length,
+      })),
+      included: context.slice(1 + indexes.length).map(({ path }) => path),
+    });
+    const reasons = new Map(
+      manifest.omitted.map(
+        ({ path, reason }: { path: string; reason: string }) => [path, reason],
+      ),
+    );
+    assert.equal(reasons.get(names[0]), "too-large");
+    assert.equal(reasons.get(names[2]), "budget");
+    assert.equal(reasons.get(names.at(-1)), "budget");
+    assert.equal(reasons.get(link), "not-regular-file");
+    assert.equal(reasons.get(longPath), "path-too-long");
     assert.ok(context.every(({ bytes }) => bytes.byteLength <= fileBytes));
     assert.ok(!context.some(({ path }) => path === names[0]));
     assert.ok(context.some(({ path }) => path === names[1]));

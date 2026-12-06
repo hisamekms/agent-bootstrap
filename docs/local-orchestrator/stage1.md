@@ -308,12 +308,18 @@ isolation, egress policy, and approval authority.
 Each accepted Planner request triggers the serial actor runner. Its
 provisional repository context for new Goals comes from the same
 snapshot. Existing Goals use their pinned commit as described in
-[Stage 2](stage2.md). The context
-includes regular files at `AGENTS.md`, `README.md` and
-`docs/local-orchestrator/*.md` where they fit, plus a truncated
-`files.txt` index of tracked paths. It reserves space for the runner's
-`request.json` within the adapter's 64-file, 256 KiB per-file and 1 MiB
-aggregate limits.
+[Stage 2](stage2.md). The host assembles `AGENTS.md` into the instruction
+layer and includes tracked `README.md` and `docs/local-orchestrator/*.md`
+when they fit. The tracked-path index is split at line boundaries into
+`files.txt`, `files-2.txt`, and successive chunks as needed. The index uses
+at most 512 KiB to leave space for documentation. If paths are omitted,
+the final chunk ends with `... truncated: N more paths`.
+`context-manifest.json` lists the index chunks and their path counts,
+the included context files, and the reasons for omitting README or docs
+candidates. Context selection reserves space for `request.json` and the
+instruction layers within the adapter's 64-file, 256 KiB per-file and
+1 MiB aggregate limits. When a request needs separate Goal and Task files,
+`request.json` also lists any context files removed to make room.
 
 The launcher ends the session, closes the Host API, cancels queued Planner
 jobs and gives an in-flight Planner invocation up to 21 minutes to
