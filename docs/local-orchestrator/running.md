@@ -895,6 +895,34 @@ ref points elsewhere, inspect it and its journal before continuing. With a
 custom `--db`, pass `--target <path>` before `reconcile` so it can locate the
 target's private repository.
 
+### Resume a v2 Executor Task
+
+After a gate fails, the Conductor returns its results for that candidate
+in one feedback bundle. AI review waits for the gates to pass. When the
+AI Reviewer requests changes, the bundle combines their findings and
+advisory Check results for the reviewed candidate. A Task holds for the
+operator at `min(budgets.maxRetries, MAX_REVISIONS)` round trips. Collisions
+use a separate counter.
+
+The host keeps one private WorkSession snapshot per Task under
+`work-sessions/` in the project state directory. Claude Code resumes by
+default. Codex resumes when the adapter is constructed with
+`workSessionEnabled: true`. Runs with secret-file delivery, Executor mounts,
+or an active Research MCP use fresh conversations. The audit records why a
+missing, oversized, invalid, or owner-mismatched snapshot starts fresh.
+The Executor still receives the Task fields and any pending feedback.
+If the credential scanner finds a match or cannot finish scanning the
+snapshot or feedback, the Task holds as `credential-leak`.
+
+For a long Task, the Executor can end a turn with
+`.agent-bootstrap-progress.json` in the workspace. It contains three
+strings, `verified`, `remaining`, and `next`, within 2 KiB. The host saves
+a private Git checkpoint from the collected workspace and stores the
+screened note with the Task. A malformed or oversized note is discarded.
+The next Executor turn starts from that checkpoint, including after crash
+recovery. The note is framed as untrusted data. Checks, AI review, and
+publishing use the final pinned candidate.
+
 ## Diagnose and retry a failed Task
 
 In Workplace, open the Task and expand **Task の詳細** to see recent

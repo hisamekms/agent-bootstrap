@@ -63,6 +63,10 @@ export interface WorkSessionAdapter {
 const missing = { reason: "session-state-missing" } as const;
 const tooLarge = { reason: "session-state-too-large" } as const;
 const screenBlocked = "session-state-screen-blocked";
+
+export function executorWorkSessionId(taskId: string) {
+  return "executor-" + createHash("sha256").update(taskId).digest("hex");
+}
 const maxFrameBytes = WORK_SESSION_HEADER_BYTES + WORK_SESSION_MAX_BYTES;
 const digestBytes = 65;
 const maxOwnerBytes = 97;
@@ -136,9 +140,8 @@ async function decodeFrame(
   const reason = workSessionReasons.find((reason) => reason === header);
   if (reason) {
     if (body.length) return invalid;
-    // Only the host screen assigns screen-blocked, so a frame carrying it is
-    // forged. Start fresh and keep the claim visible to the audit.
-    return reason === screenBlocked
+    // Only the host can determine screening failures or owner mismatches.
+    return reason === screenBlocked || reason === "session-state-owner-mismatch"
       ? { reason: "session-state-invalid", detail: "forged-reason" }
       : { reason };
   }
@@ -199,8 +202,9 @@ export function workSessionAdapter(
       const launch = { workSessionId: expectedId };
       if ("reason" in result) return { launch, reason: result.reason };
       const transcript = workSessionTranscript(result.state);
-      return transcript?.harness === harness &&
-        transcript.workSessionId === expectedId
+      if (transcript && transcript.workSessionId !== expectedId)
+        return { launch, reason: "session-state-owner-mismatch" };
+      return transcript?.harness === harness
         ? { launch: { ...launch, resume: result.state } }
         : { launch, ...invalid };
     },
@@ -265,11 +269,13 @@ export class WorkSessionStore {
     id: string,
     harness: WorkSessionHarness,
     run: ExecResult,
+    beforeSave?: (result: WorkSessionResult) => void,
   ): Promise<WorkSessionResult> {
     const result = await workSessionAdapter(
       harness,
       this.#scan,
     ).captureSessionState(id, run);
+    beforeSave?.(result);
     if (capturedFrame(run) === undefined || !validWorkSessionId(id))
       return result;
     const blocked = "reason" in result && result.reason === screenBlocked;
@@ -378,7 +384,8 @@ export class WorkSessionStore {
         )
           return invalid;
         const owner = Buffer.from(id + "\n");
-        if (!frame.subarray(0, owner.length).equals(owner)) return invalid;
+        if (!frame.subarray(0, owner.length).equals(owner))
+          return { reason: "session-state-owner-mismatch" };
         const payload = frame.subarray(owner.length);
         for (const detail of ["credential-hit", "scanner-error"] as const) {
           if (payload.equals(Buffer.from(`${screenBlocked} ${detail}\n`)))

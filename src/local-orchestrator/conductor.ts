@@ -18,6 +18,7 @@ export type ConductorEvent =
       type:
         | "started"
         | "base-retry"
+        | "checkpoint-saved"
         | "candidate-pinned"
         | "candidate-rejected"
         | "check-approved"
@@ -58,6 +59,7 @@ const rules: Partial<
 > = {
   plan: { started: { stage: "implement" } },
   implement: {
+    "checkpoint-saved": { stage: "implement" },
     "candidate-pinned": { stage: "check" },
     "candidate-rejected": { stage: "implement", roundTripDelta: 1 },
   },

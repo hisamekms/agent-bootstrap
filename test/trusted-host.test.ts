@@ -6821,3 +6821,97 @@ test("a failed Claude Reviewer captures its result and separately screens the ne
   assert.deepEqual(timed.failure, { class: "timeout", redacted: true });
   assert.deepEqual(callbacks, [new Uint8Array()]);
 });
+
+test("WorkSession frames cross the fake sandbox boundary only for an audited Worker", async (t) => {
+  const frame = Buffer.from("opaque transcript fixture");
+  const command = {
+    ...plan.command,
+    workSession: {
+      capture: "fixture capture",
+      restore: Buffer.from("previous frame"),
+    },
+  };
+  const { host, calls } = observedFixture(t, {
+    async exec(_handle, received) {
+      assert.deepEqual(received.workSession, command.workSession);
+      return {
+        status: "exited",
+        exitCode: 0,
+        stdout: Buffer.from('{"tool":"collect"}'),
+        stderr: Buffer.alloc(0),
+        workSession: frame,
+      };
+    },
+  });
+  const run = await host.runWorker({ ...plan, command });
+  assert.equal(run.outcome, "ok");
+  assert.deepEqual(run.workSession, frame);
+  const starts = calls.filter((call) => call === "create").length;
+  await assert.rejects(
+    host.runReviewer({ sandbox: plan.sandbox, command }),
+    /Only Worker/,
+  );
+  assert.equal(calls.filter((call) => call === "create").length, starts);
+
+  const fault = observedFixture(
+    t,
+    undefined,
+    "operation.allowed sandbox.create",
+  );
+  await assert.rejects(
+    fault.host.runWorker({ ...plan, command }),
+    HostAuditError,
+  );
+  assert.ok(!fault.calls.includes("create"));
+});
+
+test("WorkSession feedback sources screen decoded Reviewer notes with the active matcher", async (t) => {
+  const secret = secretRunFixture(t);
+  const escaped = Array.from(
+    secret.fragment,
+    (byte) => "\\u00" + byte.toString(16).padStart(2, "0"),
+  ).join("");
+  const response = Buffer.from(
+    '{"result":"Revision requested","structured_output":{"review":"revise","notes":"' +
+      escaped +
+      '"}}',
+  );
+  assert.ok(!response.includes(secret.fragment));
+  const command = claudeCodeCommand(
+    {
+      role: "Reviewer",
+      model: "fixture",
+      prompt: "Review the proposal",
+      timeoutMs: 20_000,
+      maxTurns: 2,
+    },
+    { mode: "secret-file", variable: secret.channel.variable },
+  );
+  const { host } = observedFixture(
+    t,
+    {
+      async exec() {
+        await secret.deliver();
+        return {
+          status: "exited",
+          exitCode: 0,
+          stdout: response,
+          stderr: Buffer.alloc(0),
+        };
+      },
+    },
+    undefined,
+    { claude: secret.policy },
+  );
+  const run = await host.runReviewer(
+    { sandbox: { claude: true }, command },
+    undefined,
+    undefined,
+    { secretFile: secret.channel, secretTest: "passed" },
+  );
+  assert.partialDeepStrictEqual(run, {
+    outcome: "failed",
+    code: "credential-leak",
+  });
+  assert.equal(run.response, undefined);
+});

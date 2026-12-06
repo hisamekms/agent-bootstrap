@@ -1,3 +1,9 @@
+import {
+  EXECUTOR_PROGRESS_PATH,
+  frameExecutorProgress,
+  feedbackDataStrings,
+} from "./local-orchestrator/feedback-bundle.ts";
+import { CredentialScanIncomplete } from "./local-orchestrator/credential-scan.ts";
 import { candidateReviewFiles } from "./candidate-review-files.ts";
 import { ClaudeRunError } from "./local-orchestrator/claude-errors.ts";
 import { allowsPath } from "./local-orchestrator/model.ts";
@@ -63,6 +69,7 @@ import {
   type SandboxFile,
   type SandboxEnvironment,
   type SandboxSpec,
+  REVIEW_NOTES_MAX_BYTES,
 } from "./sandbox-runtime.ts";
 import {
   builtInCredentialScanner,
@@ -396,7 +403,15 @@ type EnvironmentCandidate = {
   implicitPaths?: readonly string[];
 };
 
+export class WorkerCheckpointSaved extends Error {}
+
 type Plan = {
+  readonly executorCheckpoint?: {
+    readonly previous: () => string | undefined;
+    readonly authorize: (note: string | undefined, bytes: number) => void;
+    readonly withhold: () => void;
+    readonly save: (commit: string, note: string | undefined) => void;
+  };
   readonly operatorInstruction?: Uint8Array;
   /** Host-framed Task fields for the Worker and Reviewer, as data. */
   readonly taskFields?: Uint8Array;
@@ -947,6 +962,9 @@ export class ReviewedIntegration {
         ? { ensureEnvironment: plan.ensureEnvironment }
         : {}),
       worker: copy(plan.worker),
+      ...(plan.executorCheckpoint && {
+        executorCheckpoint: plan.executorCheckpoint,
+      }),
       reviewer: copy(plan.reviewer),
       verification,
       ...(plan.allowUnverified ? { allowUnverified: true } : {}),
@@ -1514,11 +1532,11 @@ export class ReviewedIntegration {
     const profile =
       this.#plan.workerSandbox?.profile ?? this.#plan.verification?.profile;
     const allReadOnly = await this.#workerFiles(readOnlyFiles, instructions);
+    const checkpoint = this.#plan.executorCheckpoint;
+    const startingCommit = checkpoint?.previous() ?? previous ?? executorBase;
     const prepared = await this.#git.prepareWorkspace({
       base,
-      ...((previous ?? executorBase) !== base
-        ? { previous: previous ?? executorBase }
-        : {}),
+      ...(startingCommit !== base ? { previous: startingCommit } : {}),
       ...(scope ? { sparsePaths: scope.map((p) => p.replace(/\/$/, "")) } : {}),
     });
     let held: Awaited<ReturnType<EnsureTaskEnvironment>> | undefined;
@@ -1547,6 +1565,16 @@ export class ReviewedIntegration {
         };
       }
       const baseFiles = parseLsTree(await this.#git.listTree(base));
+      // A repository may already use this name. Preserve its tracked file.
+      const progress =
+        checkpoint &&
+        !baseFiles.has(EXECUTOR_PROGRESS_PATH) &&
+        ![...baseFiles.keys()].some((path) =>
+          path.startsWith(EXECUTOR_PROGRESS_PATH + "/"),
+        )
+          ? workspace.get(EXECUTOR_PROGRESS_PATH)
+          : undefined;
+      if (progress) workspace.delete(EXECUTOR_PROGRESS_PATH);
       if (baseOutputs) {
         // A revision must be able to unpack the same base environment over
         // the candidate, including on case-insensitive filesystems.
@@ -1652,7 +1680,7 @@ export class ReviewedIntegration {
         ...result.changes,
         ...result.deletions.map((path) => ({ path, deleted: true as const })),
       ];
-      return { changes, flagged: result.protected.length };
+      return { changes, flagged: result.protected.length, progress };
     };
     const changeSources = (changes: TreeChange[]) =>
       changes.flatMap((change) =>
@@ -1660,16 +1688,23 @@ export class ReviewedIntegration {
       );
     let inspected: Awaited<ReturnType<typeof readChanges>> | undefined;
     const scan = this.#plan.scanCandidate;
-    const options = scan
-      ? {
-          ...this.#workerOptions(),
-          async inspectWorkerTree(tree: Uint8Array) {
-            const result = await readChanges(tree);
-            if (result.changes) await scan(...changeSources(result.changes));
-            inspected = result;
-          },
-        }
-      : this.#workerOptions();
+    const options: TrustedHostRunOptions | undefined =
+      scan || checkpoint
+        ? {
+            ...this.#workerOptions(),
+            async inspectWorkerTree(tree, screenSecret) {
+              const result = await readChanges(tree);
+              if (result.changes && scan)
+                await scan(...changeSources(result.changes));
+              if (screenSecret && result.progress) {
+                const note = frameExecutorProgress(result.progress.bytes);
+                if (note)
+                  await screenSecret(note, ...feedbackDataStrings(note));
+              }
+              inspected = result;
+            },
+          }
+        : this.#workerOptions();
     try {
       // Revisions keep the environment selected for the first Executor attempt.
       held = await this.#plan.ensureEnvironment?.({
@@ -1728,6 +1763,39 @@ export class ReviewedIntegration {
           notes,
         });
         throw new WorkerScopeViolationError(collected.violations);
+      }
+      if (checkpoint && collected?.changes && collected.progress) {
+        const { bytes, mode } = collected.progress;
+        const note =
+          mode === "120000" ? undefined : frameExecutorProgress(bytes);
+        try {
+          const fields = feedbackDataStrings(note ?? "");
+          await builtInCredentialScanner(bytes, note ?? "", ...fields);
+          if (scan && scan !== builtInCredentialScanner)
+            await scan(bytes, note ?? "", ...fields);
+          if (!inspected && collected.changes.length)
+            await (scan ?? builtInCredentialScanner)(
+              ...changeSources(collected.changes),
+            );
+        } catch (error) {
+          checkpoint.withhold();
+          if (
+            error instanceof ClaudeRunError &&
+            error.code === "credential-leak"
+          )
+            throw error;
+          throw new CredentialScanIncomplete();
+        }
+        checkpoint.authorize(note, bytes.byteLength);
+        const commit = collected.changes.length
+          ? await this.#git.createCandidateTree(
+              base,
+              collected.changes,
+              "Executor checkpoint",
+            )
+          : base;
+        checkpoint.save(commit, note);
+        throw new WorkerCheckpointSaved();
       }
       if (!collected?.changes?.length) {
         const reason =
@@ -1925,7 +1993,9 @@ export class ReviewedIntegration {
       checkNotes !== undefined
         ? await this.#journal.saveNote(
             checkNotes,
-            VERIFICATION_NOTE_LIMIT_BYTES,
+            checkFeedback
+              ? REVIEW_NOTES_MAX_BYTES
+              : VERIFICATION_NOTE_LIMIT_BYTES,
           )
         : rejected
           ? last.notes
@@ -1966,11 +2036,13 @@ export class ReviewedIntegration {
               path: "review-notes.txt",
               bytes: await this.#journal.readNote(
                 notes,
-                verificationFailed || checkNotes !== undefined
-                  ? VERIFICATION_NOTE_LIMIT_BYTES
-                  : rejected
-                    ? EXECUTOR_PATHS_NOTE_LIMIT_BYTES
-                    : NOTE_LIMIT_BYTES,
+                checkFeedback
+                  ? REVIEW_NOTES_MAX_BYTES
+                  : verificationFailed || checkNotes !== undefined
+                    ? VERIFICATION_NOTE_LIMIT_BYTES
+                    : rejected
+                      ? EXECUTOR_PATHS_NOTE_LIMIT_BYTES
+                      : NOTE_LIMIT_BYTES,
               ),
             },
           ];
@@ -2312,12 +2384,27 @@ export class ReviewedIntegration {
             outcome: reviewer.outcome,
             ...(response ? { response } : {}),
           });
-    if (notes !== undefined)
+    if (notes !== undefined) {
+      const scan = this.#plan.scanCandidate;
+      if (review === "revise" && scan) {
+        try {
+          await builtInCredentialScanner(notes);
+          if (scan !== builtInCredentialScanner) await scan(notes);
+        } catch (error) {
+          if (
+            error instanceof ClaudeRunError &&
+            error.code === "credential-leak"
+          )
+            throw error;
+          throw new CredentialScanIncomplete();
+        }
+      }
       await append({
         kind: "review.noted",
         run: reviewer.id,
         notes: await this.#journal.saveNote(notes),
       });
+    }
     await append({
       kind: "review.submitted",
       run: reviewer.id,

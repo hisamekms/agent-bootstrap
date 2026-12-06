@@ -1239,6 +1239,11 @@ export async function startConcierge(
               runReviewer,
               runVerification: host.runVerification.bind(host),
             },
+            allowsWorkSession: (command) =>
+              !(deps.research && command.researchArgv) &&
+              !Object.values(config.mounts ?? {}).some(({ actors }) =>
+                actors.includes("Executor"),
+              ),
             worker(profile) {
               if (codexOptions && executorTools)
                 return codexRoleHarness(

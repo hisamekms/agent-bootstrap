@@ -1,6 +1,6 @@
 # ADR 0006: 作業を 5 つの段階で進め、1 Task を 1 PR にする
 
-- Status: proposed (draft)
+- Status: proposed (draft). PR 4 の v2 Executor 部分は実装済み。
 - Date: 2026-12-06
 - 追記: 2026-12-06（D14〜D16、PR 4.5。担い手、知識の範囲、うまく行かない時の対応は
   [v2 の担い手、知識の範囲、うまく行かない時の対応](v2-actors-and-recovery.md)にまとめる）
@@ -213,10 +213,9 @@ Conductor は host にある決定的な状態機械である。LLM を使わな
 - 往復の回数に上限を置く。上限に達したら Operator に回す。Operator が引き取りを終えたら、
   Conductor は Planner を呼んで計画し直す（D8）。
 - Collision（D13）は別に数える。実装の不合格の回数には入れない。
-- 今は `revise` のたびに Executor を新しい実行として起動する（`runTask` のループ）。
-  今の上限は `min(budgets.maxRetries, MAX_REVISIONS)` である（`tasks.ts`、
-  `MAX_REVISIONS` は `src/integration-journal.ts`）。セッションの再開は
-  `src/claude-code.ts` と `src/codex-exec.ts` のアダプターに足す。
+- v2 は Claude Code で WorkSession を既定で再開する。Codex は
+  `workSessionEnabled: true` を指定したアダプターだけで再開する。往復の上限は
+  `min(budgets.maxRetries, MAX_REVISIONS)`。
 - **長い Task は、途中のコミットと短い進捗メモを残してよい（PR 4）。** 作業ツリーは実行の
   たびに固定したコミットから作り直すので、候補を固定する前に中断すると、コミットして
   いない作業は戻らない。Executor は意味のある区切りで、公開しない途中のコミットと短い
@@ -532,8 +531,8 @@ Conductor は host にある決定的な状態機械である。LLM を使わな
   合図である。新しいセッションで黙って続けない。
 - 知識のマトリクス、Goal ノートの節、会話の範囲の詳しい決まりは
   [v2 の担い手、知識の範囲、うまく行かない時の対応](v2-actors-and-recovery.md)に書く。
-- PR 5a で入れる。Executor の会話の状態の保存と検査は PR 4 で入れる。途中のコミットと
-  進捗メモ（D4）も PR 4 で入れる。
+- Executor の会話の保存と検査、途中のコミットと進捗メモ（D4）は PR 4 で実装した。
+  Goal ノートと Planner の会話の継続は PR 5a で入れる。
 
 ### D15. 保留になった Task は Investigator が診断し、Conductor が振り分ける
 
@@ -907,6 +906,8 @@ Pacing、Investigator、取り下げ、Goal の中の並行、Concierge の変�
   再起動のあと、送り直さずに host の状態だけが進む（D17）。
 - **PR 3。** Check の定義は同じで、呼ばれるスクリプトだけを変えた候補。基点の版で
   採点されるか、CheckApproval で止まる（D5 の 6）。
+- **PR 4。** ゲート不合格と AI の `revise` が、それぞれ候補にひも付く 1 通の差し戻しで
+  同じ Executor セッションに戻る。途中のコミットを保存後、再起動しても実装から続ける。
 - **PR 5b。** 枠が 1 つの環境で、Executor の質問から戻れる（D11、D16）。
 - **PR 7。** 検査と承認のあと、マージの直前に main が進んだ。マージされずに列に戻り、
   新しい先頭で検査とレビューを通し直す（D13）。

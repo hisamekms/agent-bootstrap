@@ -1,4 +1,21 @@
 import {
+  WorkSessionStore,
+  executorWorkSessionId,
+  workSessionAdapter,
+  type WorkSessionResult,
+} from "../work-session.ts";
+import {
+  EXECUTOR_PROGRESS_MAX_BYTES,
+  EXECUTOR_PROGRESS_PATH,
+  feedbackDataStrings,
+} from "./feedback-bundle.ts";
+import {
+  saveExecutorCheckpoint,
+  v2ExecutorCheckpoint,
+  v2Task,
+  type WorkflowAudit,
+} from "./workflow-store.ts";
+import {
   VerificationCheckError,
   type VerificationCheckRunner,
 } from "./check-runner.ts";
@@ -114,6 +131,7 @@ import {
 } from "../reviewed-integration.ts";
 import {
   TASK_EXECUTION_LIMIT_MS,
+  type SandboxCommand,
   TASK_FIELDS_FILE,
   TASK_FIELDS_LIMIT,
   WORKER_MESSAGE_PATH,
@@ -764,6 +782,8 @@ export function createTaskExecutor(options: {
   };
   environment?: TaskEnvironmentOptions;
   scan?: CredentialScanner;
+  /** The final host configuration may require mounts or a Research MCP. */
+  allowsWorkSession?: (command: SandboxCommand) => boolean;
 }): TaskExecutor & V2TaskExecutor {
   const { directory, repoRoot, store, host, scan, commits } = options;
   if (options.protectedPaths)
@@ -842,13 +862,13 @@ export function createTaskExecutor(options: {
     // Read once so the prompts and the audit record use the same language.
     const languageChoice = store.outputLanguageChoice();
     const language = languageChoice?.language;
-    const workerCommand = worker.command({
-      role: "Worker",
+    const workerInput = {
+      role: "Worker" as const,
       timeoutMs,
-      scopeRequest: true,
-      taskFields: true,
+      scopeRequest: true as const,
+      taskFields: true as const,
       ...(options.environment ? { environment: true } : {}),
-      ...(commits ? { commitMessageRequired: true } : {}),
+      ...(commits ? { commitMessageRequired: true as const } : {}),
       prompt:
         "Edit in place under /workspace. Task paths are the plan and Goal paths describe the Goal’s intent. Start with Task paths. Read /review/human-path-rules.json before editing outside the Task paths. When scopeGrowthOff is true, scope growth is off: request scope for any file outside the Task paths instead of editing it. Otherwise, follow the needs-scope rules below before editing other files. Write a commit message explaining any changes outside the Task or Goal paths. Add or remove dependencies only when necessary. " +
         (operatorInstruction
@@ -860,6 +880,9 @@ export function createTaskExecutor(options: {
             ? `If you propose a commit message, answer with one JSON object {"commitMessage":"..."} with a subject at most 72 characters and an optional body. Keep ${workerCommitMessageBudget}.\n`
             : `You may create /tmp/agent-bootstrap and write a short commit message (subject at most 72 characters, optional body) to ${WORKER_MESSAGE_PATH}. Keep ${workerCommitMessageBudget}. The host treats it as untrusted data.\n`) +
         taskFieldsNote +
+        (v2
+          ? `\nFor an intermediate checkpoint, leave your changes in /workspace and write ${EXECUTOR_PROGRESS_PATH} there as a JSON object with string fields verified, remaining, and next. Use at most ${EXECUTOR_PROGRESS_MAX_BYTES} UTF-8 bytes. End the turn after writing it. The host saves a private checkpoint commit and starts another Executor turn. Leave the progress file absent when the candidate is ready for Checks.\n`
+          : "") +
         (language
           ? "\n" +
             outputLanguageInstruction(
@@ -868,7 +891,8 @@ export function createTaskExecutor(options: {
             ).trimStart() +
             " Commit messages follow only the commit rules above."
           : ""),
-    });
+    };
+    const workerCommand = worker.command(workerInput);
     const reviewerCommand = reviewer.command({
       role: "Reviewer",
       timeoutMs,
@@ -897,14 +921,135 @@ export function createTaskExecutor(options: {
       )
     )
       throw new TaskError("prompt-too-large");
+    const state = v2 ? store.v2Task(task.id) : null;
+    const checkpoint =
+      state && store.workflowRead((db) => v2ExecutorCheckpoint(db, state));
+    const sessionId = executorWorkSessionId(task.id);
+    const sessions = new WorkSessionStore(directory, scanCandidate);
+    const auditSession = (
+      kind: Parameters<WorkflowAudit["append"]>[0],
+      id: string | undefined,
+      data: object,
+    ) => {
+      store.workflowWrite((db, audit) => {
+        if (v2Task(db, task.id)?.revision !== state?.revision)
+          throw new Error("stale-task-stage");
+        audit.append(kind, "task", task.id, {
+          executionId: id,
+          workSessionId: sessionId,
+          revision: state?.revision,
+          ...data,
+        });
+      });
+    };
+    const screenProgress = async (note: string) => {
+      try {
+        const fields = feedbackDataStrings(note);
+        await builtInCredentialScanner(note, ...fields);
+        if (scan && scan !== builtInCredentialScanner)
+          await scan(note, ...fields);
+      } catch {
+        auditSession("task.progress-withheld", undefined, {
+          reason: "credential-leak",
+        });
+        throw new ClaudeRunError("credential-leak");
+      }
+    };
     const integration = new ReviewedIntegration(
       git,
       {
         async runWorker(plan, id, context, runOptions) {
-          const run = await host.runWorker(plan, id, context, {
-            ...runOptions,
-            taskExecution: true,
-          });
+          let readOnlyFiles = plan.sandbox.readOnlyFiles;
+          if (checkpoint?.note) {
+            await screenProgress(checkpoint.note);
+            auditSession("task.progress-authorized", id, {
+              commit: checkpoint.commit,
+            });
+            const note = Buffer.from("\n" + checkpoint.note);
+            readOnlyFiles = readOnlyFiles?.map((file) =>
+              file.path === TASK_FIELDS_FILE
+                ? { ...file, bytes: Buffer.concat([file.bytes, note]) }
+                : file,
+            );
+          }
+          let command = plan.command;
+          const adapter =
+            worker.workSessionEnabled &&
+            v2 &&
+            !runOptions?.research &&
+            !runOptions?.secretFile &&
+            (options.allowsWorkSession?.(command) ?? true)
+              ? workSessionAdapter(worker.harness)
+              : undefined;
+          if (adapter) {
+            const result = await sessions.load(sessionId, worker.harness);
+            const restored = adapter.restoreArgs(sessionId, result);
+            if ("detail" in restored) {
+              auditSession("task.work-session-withheld", id, restored);
+              throw new ClaudeRunError("credential-leak");
+            }
+            command = worker.command({
+              ...workerInput,
+              workSession: restored.launch,
+            });
+            auditSession("task.work-session-authorized", id, {
+              mode: command.workSession?.restore ? "resume" : "fresh",
+              ...(restored.reason && { reason: restored.reason }),
+              ...(command.workSessionReason && {
+                reason: command.workSessionReason,
+              }),
+            });
+          }
+          const run = await host.runWorker(
+            {
+              ...plan,
+              command,
+              sandbox: {
+                ...plan.sandbox,
+                ...(readOnlyFiles && { readOnlyFiles }),
+              },
+            },
+            id,
+            context,
+            {
+              ...runOptions,
+              taskExecution: true,
+            },
+          );
+          if (command.workSession) {
+            let blocked = false;
+            const recordCapture = (result: WorkSessionResult) => {
+              if (
+                "reason" in result &&
+                result.reason === "session-state-screen-blocked"
+              ) {
+                auditSession("task.work-session-withheld", id, result);
+                blocked = true;
+              } else
+                auditSession(
+                  "task.work-session-capture",
+                  id,
+                  "reason" in result ? result : { status: "screened" },
+                );
+            };
+            try {
+              await sessions.capture(
+                sessionId,
+                worker.harness,
+                {
+                  status: "exited",
+                  exitCode: 0,
+                  stdout: new Uint8Array(),
+                  stderr: new Uint8Array(),
+                  ...(run.workSession && { workSession: run.workSession }),
+                },
+                recordCapture,
+              );
+            } catch (error) {
+              if (!blocked) throw error;
+            }
+            if (blocked) throw new ClaudeRunError("credential-leak");
+          }
           Object.assign(workerResult, run.claudeMetrics);
           workerResult.failure = run.failure;
           workerResult.outcome = run.outcome;
@@ -919,11 +1064,22 @@ export function createTaskExecutor(options: {
             ...runOptions,
             taskExecution: true,
           });
-          if (run.response)
-            await scanCandidate?.(
-              run.response,
-              parseClaudeCodeResult(run.response)?.text ?? "",
-            );
+          if (run.response) {
+            try {
+              await scanCandidate?.(
+                run.response,
+                parseClaudeCodeResult(run.response)?.text ?? "",
+              );
+            } catch (error) {
+              if (
+                !v2 ||
+                (error instanceof ClaudeRunError &&
+                  error.code === "credential-leak")
+              )
+                throw error;
+              throw new CredentialScanIncomplete();
+            }
+          }
           reviewerResponse = run.response;
           reviewerResult.failure = run.failure;
           reviewerResult.outcome = run.outcome;
@@ -1005,6 +1161,38 @@ export function createTaskExecutor(options: {
           }),
         ...(scanCandidate && { scanCandidate }),
         worker: workerCommand,
+        ...(state && {
+          executorCheckpoint: {
+            previous: () => checkpoint?.commit,
+            authorize(note: string | undefined, bytes: number) {
+              auditSession(
+                "task.checkpoint-authorized",
+                workerResult.invocationId,
+                {
+                  ...(checkpoint && { previous: checkpoint.commit }),
+                  noteBytes: bytes,
+                  noteStatus: note === undefined ? "discarded" : "screened",
+                },
+              );
+            },
+            withhold() {
+              auditSession(
+                "task.progress-withheld",
+                workerResult.invocationId,
+                {
+                  reason: "credential-leak",
+                },
+              );
+            },
+            save(commit: string, note: string | undefined) {
+              store.workflowWrite((db, audit) => {
+                if (v2Task(db, task.id)?.revision !== state.revision)
+                  throw new Error("stale-task-stage");
+                saveExecutorCheckpoint(db, audit, state, commit, note ?? null);
+              });
+            },
+          },
+        }),
         reviewer: reviewerCommand,
         workerSandbox: { ...worker.sandbox, profile: task.content.profile },
         onWorkerStderr(bytes) {

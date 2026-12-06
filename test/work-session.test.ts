@@ -392,7 +392,9 @@ test("disk snapshots and in-memory resumes are bound to the expected WorkSession
   const copied = join(root, "work-B", "snapshot");
   await copyFile(join(root, "work-A", "snapshot"), copied);
   const invalid = { reason: "session-state-invalid" };
-  assert.deepEqual(await store.load("work-B", "claude"), invalid);
+  assert.deepEqual(await store.load("work-B", "claude"), {
+    reason: "session-state-owner-mismatch",
+  });
   const relabelled = (await readFile(copied, "utf8")).replace(
     "work-A\n",
     "work-B\n",
@@ -415,7 +417,7 @@ test("disk snapshots and in-memory resumes are bound to the expected WorkSession
   );
   assert.deepEqual(adapter.restoreArgs("work-B", captured), {
     launch: { workSessionId: "work-B" },
-    ...invalid,
+    reason: "session-state-owner-mismatch",
   });
 });
 

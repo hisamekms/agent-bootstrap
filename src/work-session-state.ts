@@ -3,6 +3,7 @@ export const workSessionReasons = [
   "session-state-missing",
   "session-state-too-large",
   "session-state-invalid",
+  "session-state-owner-mismatch",
   "session-state-screen-blocked",
 ] as const;
 export type WorkSessionReason = (typeof workSessionReasons)[number];
