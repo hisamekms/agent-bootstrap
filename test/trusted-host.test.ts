@@ -190,7 +190,12 @@ test("only Worker delivers the bounded stderr tail to an opt-in host callback", 
     },
   };
   const worker = await host.runWorker(plan, undefined, undefined, options);
-  const reviewer = await host.runReviewer(plan, undefined, undefined, options);
+  const reviewer = await host.runReviewer(
+    { sandbox: plan.sandbox, command: plan.command },
+    undefined,
+    undefined,
+    options,
+  );
   const defaultWorker = await host.runWorker(plan);
   assert.equal(worker.outcome, "failed");
   assert.equal(reviewer.outcome, "failed");
@@ -983,9 +988,15 @@ test("Verification distinguishes runtime errors from guest-reported failures", a
     const run = await verify();
     assert.equal(run.outcome, "failed");
     assert.deepEqual(run.infrastructureFailure, expected);
+    assert.equal(run.runtimeCode, code.includes(" ") ? undefined : code);
   }
   assert.ok(!calls.includes("collect"));
-  assert.ok(!("infrastructureFailure" in (await host.runReviewer(plan))));
+  assert.ok(
+    !(
+      "infrastructureFailure" in
+      (await host.runReviewer({ sandbox: {}, ...quick }))
+    ),
+  );
 
   const exec = adapter('{"review":"pass"}').runtime.exec;
   runtime.exec = async (...args) => ({ ...(await exec(...args)), exitCode: 1 });
@@ -1021,6 +1032,95 @@ test("Verification distinguishes runtime errors from guest-reported failures", a
   const cleanup = await verify();
   assert.equal(cleanup.outcome, "failed");
   assert.deepEqual(cleanup.infrastructureFailure, { code: "cleanup-failed" });
+});
+
+test("Verification audits create-stage invalid-input in both modes and treats it as infrastructure in tree mode", async (t) => {
+  const audit = new SqliteAudit(fixture(t));
+  t.after(() => audit.close());
+  const { runtime, calls } = adapter('{"review":"pass"}');
+  runtime.create = async () => {
+    throw new SandboxRuntimeError("invalid-input");
+  };
+  const host = new TrustedHost(audit, runtime, profiles);
+  const repository = { gitDir: "/x/git", tree: "/x/tree.tar" };
+  for (const sandbox of [{ repository }, {}]) {
+    const run = await host.runVerification({ sandbox, ...quick });
+    assert.equal(run.outcome, "failed");
+    assert.deepEqual(
+      run.infrastructureFailure,
+      sandbox.repository ? { code: "invalid-input" } : undefined,
+    );
+    assert.equal(run.runtimeCode, "invalid-input");
+    const create = audit
+      .read(run.id)
+      .find(
+        ({ kind, operation }) =>
+          kind === "operation.finished" && operation === "sandbox.create",
+      );
+    assert.equal(create?.outcome, "failed");
+    assert.deepEqual(create.detail, { code: "invalid-input" });
+  }
+  assert.deepEqual(calls, []);
+});
+
+test("Reviewer accepts an uncollected checkout and other read-only roles refuse it", async (t) => {
+  const audit = new SqliteAudit(fixture(t));
+  t.after(() => audit.close());
+  const { specs, runtime } = recorder();
+  const host = new TrustedHost(audit, runtime, profiles);
+  const repository = {
+    gitDir: "/x/git",
+    tree: "/x/tree.tar",
+    baseTree: "/x/base-tree.tar",
+  };
+  const review = { ...quick, sandbox: { repository } };
+  assert.equal((await host.runReviewer(review)).outcome, "ok");
+  assert.deepEqual(specs[0]?.repository, repository);
+  assert.equal(specs[0]?.reviewerRepository, true);
+  assert.equal(specs[0]?.profile, "base");
+  await assert.rejects(host.runPlanner(review), /may use a repository/);
+  await assert.rejects(
+    host.runVerification(review),
+    /requires a Reviewer repository/,
+  );
+  await assert.rejects(
+    host.runWorker({ ...review, collectPaths: [] }),
+    /requires a Reviewer repository/,
+  );
+  await assert.rejects(
+    host.runReviewer({
+      ...review,
+      sandbox: { repository: { ...repository, baseTree: "base-tree.tar" } },
+    }),
+    /absolute path/,
+  );
+  await assert.rejects(
+    host.runCoordinator({
+      ...review,
+      sandbox: {
+        repository,
+        readOnlyFiles: [{ path: "control.json", bytes: Buffer.from("{}") }],
+      },
+    }),
+    /requires one host-prepared control.json/,
+  );
+  await assert.rejects(
+    host.runReviewer({
+      ...review,
+      sandbox: { repository, environment: {} } as never,
+    }),
+    /may use an environment/,
+  );
+  // A Reviewer never collects: extra collection fields are dropped.
+  for (const collection of [{ collectTree: true }, { collectPaths: ["a"] }]) {
+    const run = await host.runReviewer({ ...review, ...collection } as never);
+    assert.equal(run.outcome, "ok");
+    assert.equal(
+      audit.read(run.id).some((event) => event.operation === "sandbox.collect"),
+      false,
+    );
+  }
+  assert.equal(specs.length, 3);
 });
 
 test("runVerification refuses provider, tools and hostTcpPort without auditing", async (t) => {
@@ -1429,7 +1529,6 @@ test("collectTree with paths and repository on other roles are refused before an
   );
   const sandbox = { repository } as never;
   const command = plan.command;
-  await assert.rejects(host.runReviewer({ sandbox, command }), /repository/);
   await assert.rejects(host.runPlanner({ sandbox, command }), /repository/);
   await assert.rejects(
     host.runCoordinator({ sandbox, command }),
@@ -1717,29 +1816,32 @@ test("only Researcher managed settings enable built-in web tools", () => {
 });
 
 test("secret-file managed settings retain pre-S11 containment bytes for existing actors", () => {
-  for (const [commits, research, digest] of [
+  for (const [commits, research, priorDigest, digest] of [
     [
       false,
       false,
-      "7f55c30e96991a1ebec32d35caf100c0d188a624f3e3adc1ed0ddb5f64a4bf15",
+      "d07f8dee346b5aff88d5904be30e6ba3761c68377c1a49002511f8a45084cbbe",
+      "9b587137a0fe81af2b21616dff789eb38676a1f3eae688e9c07394a74a24868a",
     ],
     [
       false,
       true,
-      "4dc11210c2b5b3b963575066a391bb97c8efacf04b332ad09a8eb2e251682cbc",
+      "08b71cefa64009fa560203b3d08eb33bb61f358bfdd2da7dd31873dc15d6cd72",
+      "7683c124555986d50574b235be1c4ce3870978191aed64cbe073cb51d9bcec72",
     ],
     [
       true,
       false,
-      "fe758af20421c379cecd34151943622b9906763df87c16ea179f0af6a8a74ec3",
+      "9dd180acbf7e1de4382a2f7d381a70c95fd7f8cb61fa776842c7672e1da7b97a",
+      "6188065786187d57e8e33829d8c953fd543168d2a7834d8bdce06cd83bd360b3",
     ],
     [
       true,
       true,
-      "8a8ffd11e618f38336f82140c97df0e40e377038e5d35659eadb45e589d6142f",
+      "138f8571d02ff4ffe06829c8d92c753058c4d600594a2a50177903c907856098",
+      "e090ba0a1856b538ea18e551f4feb8c017e53cdc8297900530646f4e7b0b8702",
     ],
   ] as const) {
-    // Hashes captured from ca93b6b using the settings arguments in containment().
     const settings = (
       ["Planner", "Executor", "Reviewer", "Researcher"] as const
     ).map((actor) =>
@@ -1755,10 +1857,33 @@ test("secret-file managed settings retain pre-S11 containment bytes for existing
           : undefined,
       ),
     );
-    assert.equal(
-      createHash("sha256").update(JSON.stringify(settings)).digest("hex"),
-      digest,
+    const json = JSON.stringify(settings);
+    const rule = "Read(//review-notes/review-notes.txt)";
+    assert.equal(json.split(rule).length, 2);
+    // Restore the previous permissions before checking the containment bytes.
+    const reviewer = settings[2]!;
+    const baseRules = ["Read", "Glob", "Grep"].map(
+      (tool) => `${tool}(//workspace-base/**)`,
     );
+    for (const baseRule of baseRules)
+      assert.ok(reviewer.permissions.allow.includes(baseRule));
+    const prior = JSON.stringify(
+      settings.map((setting, index) =>
+        index === 2
+          ? {
+              ...setting,
+              permissions: {
+                ...setting.permissions,
+                allow: setting.permissions.allow.filter(
+                  (entry) => !baseRules.includes(entry),
+                ),
+              },
+            }
+          : setting,
+      ),
+    ).replace(rule, "Read(//review/review-notes.txt)");
+    assert.equal(createHash("sha256").update(prior).digest("hex"), priorDigest);
+    assert.equal(createHash("sha256").update(json).digest("hex"), digest);
   }
 });
 
@@ -3183,6 +3308,51 @@ test("Verification, Coordinator and Researcher have no research client", async (
     /Research is unavailable/,
   );
   assert.deepEqual(observed.calls, []);
+});
+
+test("secret-file Reviewer refuses an unsafe base archive before runtime creation", async (t) => {
+  const secret = secretRunFixture(t);
+  const root = dirname(fixture(t));
+  const tree = join(root, "candidate.tar");
+  const baseTree = join(root, "base.tar");
+  writeFileSync(tree, writeWorkspaceTar([]));
+  writeFileSync(
+    baseTree,
+    writeWorkspaceTar([
+      {
+        path: "escape",
+        type: "symlink",
+        mode: 0o777,
+        linkname: "../outside",
+        data: Buffer.alloc(0),
+      },
+    ]),
+  );
+  const command = claudeCodeCommand(
+    {
+      role: "Reviewer",
+      model: "fixture",
+      prompt: "Review the proposal",
+      timeoutMs: 20_000,
+      maxTurns: 2,
+    },
+    { mode: "secret-file", variable: secret.channel.variable },
+  );
+  const { host, calls } = observedFixture(t, undefined, undefined, {
+    claude: secret.policy,
+  });
+  const run = await host.runReviewer(
+    {
+      sandbox: { claude: true, repository: { gitDir: root, tree, baseTree } },
+      command,
+    },
+    undefined,
+    undefined,
+    { secretFile: secret.channel, secretTest: "passed" },
+  );
+  assert.equal(run.outcome, "failed");
+  assert.ok(!calls.includes("create"));
+  assert.ok(!secret.history.includes("armed"));
 });
 
 test("secret-file runs omit the research host service, client and tool by default", async (t) => {

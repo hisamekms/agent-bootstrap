@@ -60,6 +60,7 @@ import { SqliteAudit } from "../src/audit.ts";
 import { TrustedHost } from "../src/trusted-host.ts";
 import { ProfileCatalog } from "../src/sandbox-profiles.ts";
 import {
+  SandboxRuntimeError,
   TASK_EXECUTION_LIMIT_MS,
   TASK_LIFETIME_GRACE_MS,
   VERIFICATION_FAILURE_VERDICT,
@@ -629,6 +630,73 @@ test("agent policy requests dedicated approval with the candidate diff under the
     },
   });
   assert.equal(store.getTask(taskId)?.status, "awaiting-integration");
+});
+
+test("large integration approval passes bounded patches and a summary without a checkout", async () => {
+  using state = orchestratorFixture("lo-tasks-");
+  const { store } = state;
+  task(store, goal(store, { integration: "agent" }));
+  const { executor } = fixture({
+    async verify() {
+      return true;
+    },
+    async changes() {
+      return ["docs/a.md", "docs/b.md"].map((path) => ({
+        path,
+        newMode: "100644",
+      }));
+    },
+  });
+  const patch = (path: string) =>
+    Buffer.from(
+      `diff --git a/${path} b/${path}\nnew file mode 100644\n` +
+        "+text\n".repeat(24_000),
+    );
+  const first = patch("docs/a.md");
+  const second = patch("docs/b.md");
+  const work = runner(
+    store,
+    {
+      ...executor,
+      async diff() {
+        return Buffer.concat([first, second]);
+      },
+    },
+    {
+      async runReviewer(plan, id) {
+        assert.equal(plan.sandbox.repository, undefined);
+        const files = new Map(
+          plan.sandbox.readOnlyFiles?.map(({ path, bytes }) => [
+            path,
+            Buffer.from(bytes),
+          ]),
+        );
+        assert.equal(files.has("candidate.diff"), false);
+        assert.deepEqual(files.get("candidate-diff/0001.diff"), first);
+        assert.deepEqual(files.get("candidate-diff/0002.diff"), second);
+        const summary = JSON.parse(
+          files.get("candidate.summary.json")!.toString(),
+        );
+        assert.equal(summary.checkout, undefined);
+        assert.equal(summary.fullDiff, false);
+        assert.equal(summary.changes.length, 2);
+        assert.match(plan.command.argv[4]!, /candidate\.summary\.json/);
+        return {
+          id,
+          outcome: "ok",
+          response: Buffer.from(
+            JSON.stringify({ result: '{"decision":"approve","reasons":[]}' }),
+          ),
+        };
+      },
+    },
+  );
+  await work.drain();
+  assert.ok(
+    store
+      .listProposals({ status: "approved" })
+      .some(({ kind }) => kind === "integration"),
+  );
 });
 
 test("integration approval shows the explicit default and omits superseded Goal and Task policies", async () => {
@@ -2720,8 +2788,18 @@ testActorOutputLanguage(
           assertTaskFields(plan);
           assert.match(
             instructions!,
-            /\/review\/candidate\.diff and \/review\/candidate\.message/,
+            /^Read \/review\/candidate\.summary\.json first\./,
           );
+          assert.match(instructions!, /candidate-diff\//);
+          assert.match(
+            instructions!,
+            /base and work refs are in \/workspace\/.git/,
+          );
+          assert.match(
+            instructions!,
+            /compare \/workspace-base\/<path> with \/workspace\/<path>/,
+          );
+          assert.ok(plan.command.argv.every((arg) => arg.length < 8192));
           assert.match(instructions!, /Do not edit anything/);
           assert.match(
             truncation!,
@@ -2729,7 +2807,7 @@ testActorOutputLanguage(
           );
           assert.doesNotMatch(
             plan.command.argv[4]!,
-            /\/workspace|review-notes|\/tmp\/agent-bootstrap|write a (?:short )?commit message/,
+            /review-notes|\/tmp\/agent-bootstrap|write a (?:short )?commit message/,
           );
           assert.equal(
             noteLimit,
@@ -4760,6 +4838,7 @@ function stage3Fixture(
     | "pass"
     | "deny-integration"
     | "revise-review"
+    | "invalid-verification-checkout"
     | "executor-infrastructure"
     | "integration-infrastructure",
   runnerOverrides?: Parameters<typeof runner>[2],
@@ -4806,6 +4885,38 @@ function stage3Fixture(
   if (link) symlinkSync("a.md", join(scratch, "docs/link.md"));
   let workers = 0;
   const verificationIds: string[] = [];
+  const audit =
+    verification === "invalid-verification-checkout"
+      ? new SqliteAudit(join(root, "verification.sqlite"))
+      : undefined;
+  const verifier =
+    audit &&
+    new TrustedHost(
+      audit,
+      {
+        async create(spec) {
+          assert.equal(spec.verification, true);
+          assert.ok(spec.repository);
+          throw new SandboxRuntimeError("invalid-input");
+        },
+        async exec() {
+          return assert.fail("Verification must not exec after create fails");
+        },
+        async collect() {
+          return assert.fail(
+            "Verification must not collect after create fails",
+          );
+        },
+        async destroy() {
+          assert.fail(
+            "Verification must not destroy a sandbox that never started",
+          );
+        },
+      },
+      new ProfileCatalog({
+        base: { image: `fixture.invalid/alpine@sha256:${"a".repeat(64)}` },
+      }),
+    );
   const executor = createTaskExecutor({
     repoRoot: f.repoRoot,
     directory: f.directory,
@@ -4889,6 +5000,13 @@ function stage3Fixture(
       async runVerification(_plan, id) {
         verificationIds.push(id!);
         onVerification?.(verificationIds.length);
+        if (verifier) {
+          try {
+            return await verifier.runVerification(_plan, id);
+          } finally {
+            audit.close();
+          }
+        }
         if (
           (verification === "executor-infrastructure" &&
             verificationIds.length === 1) ||
@@ -8079,6 +8197,36 @@ for (const phase of ["executor", "integration"] as const) {
     },
   );
 }
+
+test(
+  "an invalid Verification checkout stops the Task and exposes the runtime code",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-tasks-");
+    const { store } = state;
+    const f = stage3Fixture(state, undefined, "invalid-verification-checkout");
+    await f.work.drain();
+
+    assert.equal(f.workerAttempts(), 1);
+    assert.equal(f.verifications(), 1);
+    assert.deepEqual(failure(store, f.taskId), {
+      status: "failed",
+      code: "verification-infrastructure",
+    });
+    assert.ok(
+      !(await f.journal.read()).some(
+        ({ kind }) => kind === "revision.requested",
+      ),
+    );
+    const detail = await readOperatorTask(store, f.directory, f.taskId);
+    assert.equal(detail?.verificationRounds?.length, 1);
+    assert.partialDeepStrictEqual(detail.verificationRounds[0], {
+      verdict: "concern",
+      failure: "infrastructure",
+      runtimeCode: "invalid-input",
+    });
+  },
+);
 
 test(
   "a deterministic M5 decision failure leaves the Goal schedulable",
@@ -11439,7 +11587,7 @@ for (const worker of [
             if (worker.harness === "claude")
               assert.match(
                 plan.command.argv[2]!,
-                /cat \/review\/review-notes\.txt/,
+                /Revision feedback for this attempt is in \/review-notes\/review-notes\.txt/,
               );
             const i = workerIds.length;
             workerIds.push(id!);

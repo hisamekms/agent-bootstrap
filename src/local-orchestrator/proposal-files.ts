@@ -1,4 +1,9 @@
-import { blobPrefixLimit, type GitDiffFile } from "../git-integration.ts";
+import {
+  blobPrefixLimit,
+  gitDiffSections,
+  quoteGitPath,
+  type GitDiffFile,
+} from "../git-integration.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
 import {
   builtInCredentialScanner,
@@ -107,34 +112,6 @@ function diffMismatch(): never {
   throw new Error("Pinned diff metadata mismatch");
 }
 
-// Git C-quotes the entire prefixed path if any byte needs escaping.
-function quoteGitPath(path: string) {
-  if (!/[^ -~]|["\\]/u.test(path)) return path;
-  const escapes: Record<number, string> = {
-    7: "\\a",
-    8: "\\b",
-    9: "\\t",
-    10: "\\n",
-    11: "\\v",
-    12: "\\f",
-    13: "\\r",
-    34: '\\"',
-    92: "\\\\",
-  };
-  return (
-    '"' +
-    Array.from(
-      Buffer.from(path),
-      (byte) =>
-        escapes[byte] ??
-        (byte < 32 || byte >= 127
-          ? "\\" + byte.toString(8).padStart(3, "0")
-          : String.fromCharCode(byte)),
-    ).join("") +
-    '"'
-  );
-}
-
 function decodeText(bytes: Uint8Array) {
   try {
     return {
@@ -161,12 +138,7 @@ function bindSections(
   entries: GitDiffFile[],
 ): PinnedFile[] {
   const sectionStart = "diff --git ";
-  const sections: Buffer[] = [];
-  for (let start = 0; start < diff.length;) {
-    const next = diff.indexOf("\n" + sectionStart, start) + 1 || diff.length;
-    sections.push(diff.subarray(start, next));
-    start = next;
-  }
+  const sections = [...gitDiffSections(diff)];
   if (sections.length !== entries.length) diffMismatch();
   let offset = 0;
   const files = entries.map((entry, i) => {

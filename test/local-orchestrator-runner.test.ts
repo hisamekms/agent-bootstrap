@@ -1,6 +1,12 @@
 import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync, symlinkSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { readTargetInstructionLayers } from "../src/local-orchestrator/concierge.ts";
 import {
@@ -23,8 +29,10 @@ import {
 } from "../src/local-orchestrator/runner.ts";
 import {
   canonicalJson,
+  goalBranch,
   validateTaskContent,
 } from "../src/local-orchestrator/model.ts";
+import { GitIntegrationError } from "../src/git-integration.ts";
 import {
   OrchestratorStore,
   OrchestratorStoreError,
@@ -649,7 +657,19 @@ test("a Goal approval Reviewer receives readable dependencies with the stored di
     plannerOrigin,
   );
   const work = runner(store, {
+    tasks: {
+      async open() {
+        assert.fail("unexpected Task run");
+      },
+      async diff() {
+        assert.fail("unexpected diff");
+      },
+      async prepareReviewWorkspace() {
+        assert.fail("unexpected checkout");
+      },
+    },
     async runReviewer(plan, id) {
+      assert.equal(plan.sandbox.repository, undefined);
       assert.partialDeepStrictEqual(JSON.parse(file(plan, "proposal.json")), {
         digest: proposal.digest,
         content: { dependsOn: [dependency] },
@@ -1922,6 +1942,7 @@ test("Reviewer sees only digest-bound approval files and registers an approved t
     },
     limits: { approvalTimeoutMs: 3456 },
     runReviewer: async (plan, id) => {
+      assert.equal(plan.sandbox.repository, undefined);
       assert.equal(store.getExecution(id)?.status, "running");
       assert.equal(plan.command.timeoutMs, 3456);
       assert.ok(
@@ -1984,6 +2005,211 @@ test("Reviewer sees only digest-bound approval files and registers an approved t
     },
   );
 });
+
+for (const scenario of [
+  "large",
+  "small",
+  "git failure",
+  "large diff and git failure",
+  "large diff and missing base",
+  "small diff and missing base",
+  "omitted paths",
+  "chunked paths",
+  "cleanup failure",
+  "Reviewer and cleanup failure",
+]) {
+  test(`integration approval evidence and cleanup with ${scenario}`, async () => {
+    using state = orchestratorFixture("local-runner-");
+    const { store, root } = state;
+    const goalId = registerGoal(store, {
+      ...goal,
+      policies: { integration: "agent" },
+    });
+    const wide = scenario === "omitted paths" || scenario === "chunked paths";
+    const registration = store.proposeTask(
+      {
+        ...task,
+        goalId,
+        ...(wide && { paths: ["src/"] }),
+      },
+      operator,
+    );
+    assert.equal(registration.status, "registered");
+    const { taskId } = registration;
+    assert.ok(store.claimTask(taskId));
+    const path = task.paths[0]!;
+    const gitFails = scenario.includes("git failure");
+    const large = scenario.startsWith("large");
+    const missingBase = scenario.includes("missing base");
+    const cleanupFails = scenario.includes("cleanup failure");
+    const reviewerFails = scenario.includes("Reviewer");
+    const insufficientEvidence =
+      (large && (gitFails || missingBase)) || scenario === "omitted paths";
+    const addition = large ? "x".repeat(256 * 1024) : "small";
+    const diff = Buffer.from(
+      `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-old\n+${addition}\n`,
+    );
+    const pin = {
+      base: "a".repeat(40),
+      candidate: "b".repeat(40),
+      digest: createHash("sha256").update(diff).digest("hex"),
+    };
+    const { id: review } = store.createExecution({
+      taskId,
+      actor: "Reviewer",
+      mode: "review",
+      requestedBy: { kind: "host" },
+    });
+    store.startExecution(review);
+    store.finishExecution(review, "succeeded", { review: "pass", pin });
+    const content = {
+      ...pin,
+      goalId,
+      taskId,
+      branch: goalBranch(goalId),
+      changedPaths: wide
+        ? [
+            path,
+            ...Array.from(
+              { length: scenario === "omitted paths" ? 6400 : 4800 },
+              (_, i) =>
+                `src/${i}/${"a".repeat(scenario === "omitted paths" ? 150 : 48)}.md`,
+            ),
+          ]
+        : [path],
+      review: { result: "pass" as const },
+      symlinks: [],
+      verified: true,
+    };
+    const proposal = store.proposeIntegration(content, review, {
+      changedFiles: content.changedPaths.length,
+      changedLines: 2,
+    });
+    const workspace = join(root, "approval-workspace");
+    const repository = {
+      gitDir: join(workspace, ".git"),
+      tree: join(workspace, "tree.tar"),
+      ...(!missingBase && { baseTree: join(workspace, "base-tree.tar") }),
+    };
+    let prepared = 0;
+    let cleaned = 0;
+    let reviewed = 0;
+    const work = runner(store, {
+      tasks: {
+        async open() {
+          assert.fail("unexpected Task run");
+        },
+        async diff(input) {
+          assert.partialDeepStrictEqual(input, content);
+          return diff;
+        },
+        async prepareReviewWorkspace(input) {
+          assert.partialDeepStrictEqual(input, content);
+          prepared++;
+          if (gitFails) throw new GitIntegrationError("git-failed");
+          mkdirSync(workspace);
+          if (repository.baseTree)
+            writeFileSync(repository.baseTree, "base tar");
+          return {
+            repository,
+            ...(missingBase && { baseTreeFailure: "output-limit" }),
+            async cleanup() {
+              rmSync(workspace, { recursive: true });
+              cleaned++;
+              if (cleanupFails) throw new Error("fixture cleanup failed");
+            },
+          };
+        },
+      },
+      async runReviewer(plan, id) {
+        assert.ok(
+          !insufficientEvidence,
+          "Reviewer must not run with incomplete evidence",
+        );
+        const hasCheckout = !gitFails;
+        assert.equal(existsSync(workspace), hasCheckout);
+        assert.deepEqual(
+          plan.sandbox.repository,
+          hasCheckout ? repository : undefined,
+        );
+        const summary = JSON.parse(file(plan, "candidate.summary.json"));
+        assert.equal(summary.checkout, hasCheckout ? "/workspace" : undefined);
+        assert.equal(
+          summary.baseCheckout,
+          hasCheckout && !missingBase ? "/workspace-base" : undefined,
+        );
+        assert.deepEqual(
+          summary.baseCheckoutUnavailable,
+          hasCheckout && missingBase ? { reason: "output-limit" } : undefined,
+        );
+        if (hasCheckout && repository.baseTree)
+          assert.ok(existsSync(repository.baseTree));
+        assert.match(
+          plan.command.argv.join("\n"),
+          /compare \/workspace-base\/<path> with \/workspace\/<path>/,
+        );
+        assert.ok(plan.command.argv.every((arg) => arg.length < 8192));
+        assert.equal(summary.fullDiff, !large);
+        if (wide) {
+          const proposal = JSON.parse(file(plan, "proposal.json"));
+          assert.equal(proposal.content.changedPaths, undefined);
+          assert.equal(proposal.changedPathsFile, "candidate.summary.json");
+          assert.equal(summary.omitted, undefined);
+          assert.deepEqual(
+            summary.pathFiles.flatMap((entry: string) =>
+              JSON.parse(file(plan, entry)).map(
+                ({ path }: { path: string }) => path,
+              ),
+            ),
+            content.changedPaths,
+          );
+        } else {
+          assert.deepEqual(summary.changes, [
+            { path, status: "modified", diffDelivered: !large },
+          ]);
+        }
+        if (large)
+          assert.ok(
+            !plan.sandbox.readOnlyFiles?.some(
+              ({ path }) => path === "candidate.diff",
+            ),
+          );
+        else assert.equal(file(plan, "candidate.diff"), diff.toString());
+        reviewed++;
+        if (reviewerFails)
+          throw new OrchestratorStoreError("invalid-transition");
+        return response(id, {
+          decision: "approve",
+          reasons: ["Fits the goal"],
+        });
+      },
+    });
+    const id = await work.requestApproval(proposal.id);
+    await work.drain();
+    const attempts = reviewerFails || insufficientEvidence ? 2 : 1;
+    assert.equal(prepared, attempts);
+    assert.equal(reviewed, insufficientEvidence ? 0 : attempts);
+    assert.equal(cleaned, gitFails ? 0 : attempts);
+    assert.equal(existsSync(workspace), false);
+    if (repository.baseTree) assert.ok(!existsSync(repository.baseTree));
+    if (insufficientEvidence)
+      assert.partialDeepStrictEqual(store.getExecution(id)?.result, {
+        code: "file-limits",
+      });
+    if (reviewerFails)
+      assert.partialDeepStrictEqual(store.getExecution(id)?.result, {
+        code: "invalid-transition",
+      });
+    assert.equal(
+      store.getExecution(id)?.status,
+      reviewerFails || insufficientEvidence ? "failed" : "succeeded",
+    );
+    assert.equal(
+      store.getProposal(proposal.id)?.status,
+      reviewerFails || insufficientEvidence ? "pending" : "approved",
+    );
+  });
+}
 
 test("Reviewer refuses human policy and honors an explicit operator default over proposal content", async () => {
   using state = orchestratorFixture("local-runner-");

@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import {
   AuditStoreError,
@@ -18,6 +18,8 @@ import {
   type NetworkInput,
   type SandboxBindingInput,
 } from "../src/audit.ts";
+
+import { exportAuditChecked } from "../src/audit-export.ts";
 
 interface Db {
   exec(sql: string): unknown;
@@ -153,7 +155,7 @@ function v5Appends(audit: SqliteAudit): (() => void)[] {
   ];
 }
 
-test("fresh v12 stores and reopens every kind of evidence", (t) => {
+test("fresh v12 stores and reopens every kind of evidence", async (t) => {
   const filename = fixture(t);
   const audit = new SqliteAudit(filename);
   t.after(() => audit.close());
@@ -162,6 +164,23 @@ test("fresh v12 stores and reopens every kind of evidence", (t) => {
   audit.append(started);
   audit.claimRequest(claim);
   for (const append of v5Appends(audit)) append();
+  const failedCreate = {
+    invocationId,
+    kind: "operation.finished",
+    operation: "sandbox.create",
+    outcome: "failed",
+    detail: { code: "invalid-input" },
+  } as const;
+  for (const detail of [
+    { code: "bad code" },
+    { code: "x".repeat(49) },
+    { code: "invalid-input", extra: true },
+  ])
+    assert.throws(
+      () => audit.append({ ...failedCreate, detail }),
+      errorCode("invalid-event"),
+    );
+  audit.append(failedCreate);
   audit.close();
 
   withDb(filename, (db) => {
@@ -191,6 +210,29 @@ test("fresh v12 stores and reopens every kind of evidence", (t) => {
       assert.equal(new Date(recordedAt).toISOString(), recordedAt);
       return fields;
     });
+  assert.deepEqual(data(execution.auditEvents).at(-1), failedCreate);
+  const projected: {
+    action: string;
+    phase: string;
+    result: string;
+    attributes: { code?: string };
+  }[] = [];
+  await exportAuditChecked(
+    filename,
+    join(realpathSync(dirname(filename)), "observability"),
+    async (batch) => {
+      projected.push(...batch.split("\n").map((line) => JSON.parse(line)));
+    },
+  );
+  assert.ok(
+    projected.some(
+      ({ action, phase, result, attributes }) =>
+        action === "sandbox.create" &&
+        phase === "outcome" &&
+        result === "failed" &&
+        attributes.code === "invalid-input",
+    ),
+  );
   assert.deepEqual(data(execution.executionContexts), [
     { ...context, traceContext: { traceparent } },
   ]);

@@ -2122,6 +2122,8 @@ export function operatorTask(
 export type VerificationRound = {
   round: number;
   verdict: "pass" | "revise" | "concern";
+  failure?: "infrastructure" | "no-result";
+  runtimeCode?: string;
   timedOut?: true;
   totalDurationMs?: number;
   candidate?: string;
@@ -2284,6 +2286,14 @@ async function readVerificationHistory(
               ? finished.review
               : "concern",
           ...(finished.failure === "timed-out" && { timedOut: true }),
+          ...(finished.failure === "infrastructure"
+            ? { failure: "infrastructure" as const }
+            : finished.review === "concern" &&
+                finished.failure === undefined &&
+                !finished.failedStep
+              ? { failure: "no-result" as const }
+              : {}),
+          ...(finished.runtimeCode && { runtimeCode: finished.runtimeCode }),
           ...(finished.cleanupFailedSandboxId && {
             cleanupFailedSandboxId: finished.cleanupFailedSandboxId,
           }),

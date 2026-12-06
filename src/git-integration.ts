@@ -17,6 +17,7 @@ import {
   type InstructionLayerPath,
 } from "./instruction-layers.ts";
 import {
+  checkSecretWorkspaceArchive,
   checkTreeCollisions,
   foldTreePath,
   isSafeSymlinkTarget,
@@ -215,6 +216,43 @@ const changeByteLimit = 256 * 1024 * 1024;
 export const CANDIDATE_COMMIT_MESSAGE_LIMIT = 4096;
 const environmentMessageLimit = 64 * 1024;
 const sparseLimit = 256;
+
+/** File sections from the host's no-renames Git diff, retaining exact bytes. */
+export function* gitDiffSections(diff: Buffer) {
+  for (let start = 0; start < diff.length;) {
+    const end = diff.indexOf("\ndiff --git ", start) + 1 || diff.length;
+    yield diff.subarray(start, end);
+    start = end;
+  }
+}
+
+// Git C-quotes the entire prefixed path if any byte needs escaping.
+export function quoteGitPath(path: string) {
+  if (!/[^ -~]|["\\]/u.test(path)) return path;
+  const escapes: Record<number, string> = {
+    7: "\\a",
+    8: "\\b",
+    9: "\\t",
+    10: "\\n",
+    11: "\\v",
+    12: "\\f",
+    13: "\\r",
+    34: '\\"',
+    92: "\\\\",
+  };
+  return (
+    '"' +
+    Array.from(
+      Buffer.from(path),
+      (byte) =>
+        escapes[byte] ??
+        (byte < 32 || byte >= 127
+          ? "\\" + byte.toString(8).padStart(3, "0")
+          : String.fromCharCode(byte)),
+    ).join("") +
+    '"'
+  );
+}
 
 /** Relative repository path: no traversal, empty parts, backslashes, NUL, or
  * any component that a case-insensitive, HFS+ or NTFS checkout would treat as
@@ -1827,23 +1865,63 @@ export class LocalGitIntegration {
         });
       },
       async pack(output: string) {
-        if (
-          entries.length > workspaceFileLimit ||
-          entries.reduce((total, entry) => total + entry.size, 0) >
-            workspaceByteLimit
-        )
-          throw new GitIntegrationError("output-limit");
-        for (const entry of entries) {
-          treePath(entry.path);
-          if (!["100644", "100755", "120000"].includes(entry.mode))
-            throw new GitIntegrationError("unsupported-entry");
-        }
-        await git.#checkInputSymlinks(
-          entries.filter(({ mode }) => mode === "120000"),
-        );
-        await git.#tar(repository, repository, output, entries);
+        await git.#packFullTree(repository, repository, output, entries);
       },
     };
+  }
+
+  async #packFullTree(
+    gitDir: string,
+    cwd: string,
+    output: string,
+    entries: readonly TreeEntry[],
+  ): Promise<void> {
+    if (
+      entries.length > workspaceFileLimit ||
+      entries.reduce((total, entry) => total + entry.size, 0) >
+        workspaceByteLimit
+    )
+      throw new GitIntegrationError("output-limit");
+    for (const entry of entries) {
+      treePath(entry.path);
+      if (!["100644", "100755", "120000"].includes(entry.mode))
+        throw new GitIntegrationError("unsupported-entry");
+    }
+    await this.#checkInputSymlinks(
+      entries.filter(({ mode }) => mode === "120000"),
+    );
+    await this.#tar(gitDir, cwd, output, entries);
+  }
+
+  /** Keep both archives in the same private directory for cleanup. */
+  async prepareReviewWorkspace(
+    base: string,
+    candidate: string,
+  ): Promise<
+    PreparedWorkspace & {
+      readonly baseTree?: string;
+      readonly baseTreeFailure?: string;
+    }
+  > {
+    const workspace = await this.prepareWorkspace({
+      base,
+      previous: candidate,
+    });
+    const { gitDir, directory } = workspace;
+    const baseTree = join(directory, "base-tree.tar");
+    try {
+      const entries = await this.#entries(gitDir, directory, oid(base));
+      await this.#packFullTree(gitDir, directory, baseTree, entries);
+      await checkSecretWorkspaceArchive(baseTree);
+      return { ...workspace, baseTree };
+    } catch (error) {
+      // A missing base archive leaves the candidate and any diffs available,
+      // and the reason travels to the Reviewer summary.
+      const reason =
+        error instanceof GitIntegrationError ? error.code : "base-tree-failed";
+      console.warn("Reviewer base tree unavailable", reason);
+      return { ...workspace, baseTreeFailure: reason };
+    }
   }
 
   /**

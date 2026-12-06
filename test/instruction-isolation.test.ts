@@ -5,6 +5,7 @@ import {
   mkdtempDisposableSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -168,10 +169,11 @@ test("Claude Coordinator and Concierge disable instruction loading", async () =>
   assert.match(secretScript, /--permission-mode default/);
 });
 
-test("Claude sends layers in the system prompt and keeps task and notes in the user prompt", () => {
+test("Claude sends layers in the system prompt and points Workers to revision notes", () => {
   using directory = mkdtempDisposableSync(join(tmpdir(), "ab-claude-layers-"));
   const root = directory.path;
   const review = join(root, "review");
+  const reviewNotes = join(root, "review-notes");
   const workspace = join(root, "workspace");
   const capture = join(root, "capture");
   const layersPath = join(review, INSTRUCTION_LAYERS_FILE);
@@ -179,18 +181,21 @@ test("Claude sends layers in the system prompt and keeps task and notes in the u
   mkdirSync(workspace);
   writeFileSync(join(review, "candidate.diff"), "fixture diff");
   writeFileSync(join(review, "control.json"), "fixture control");
-  writeFileSync(join(review, "review-notes.txt"), note);
+  writeFileSync(join(review, "review-notes.txt"), note, { mode: 0o600 });
   writeFileSync(join(review, "operator-instruction.txt"), operatorNote);
   writeFileSync(layersPath, layers);
   writeFileSync(
     join(root, "claude"),
     `#!/bin/sh -e
 system_prompt=
+additional_directory=
 for arg do
   if [ "${"$"}{last:-}" = --append-system-prompt ]; then system_prompt=$arg; fi
+  if [ "${"$"}{last:-}" = --add-dir ]; then additional_directory=$arg; fi
   last=$arg
 done
 printf '%s' "$system_prompt" > "${capture}.system"
+printf '%s' "$additional_directory" > "${capture}.directory"
 printf '%s' "$last" > "${capture}"
 printf '%s' '{"result":"fixture","is_error":false}'
 `,
@@ -212,7 +217,7 @@ printf '%s' '{"result":"fixture","is_error":false}'
     body = body
       .replaceAll(/\/tmp\/(claude(?:-out\.json|-err)?)/g, '"$FIXTURE_ROOT/$1"')
       .replaceAll(
-        /\/(review|workspace)(?!\.)(\/[a-z.-]+)?/g,
+        /\/(review-notes|review|workspace)(?!\.)(\/[a-z.-]+)?/g,
         '"$FIXTURE_ROOT/$1$2"',
       );
     return spawnSync(
@@ -247,12 +252,20 @@ ${body}`,
       assert.ok(seen.startsWith(prompt), `${role} ${auth.mode}`);
       assert.ok(!seen.includes(layers));
       assert.equal(readFileSync(capture + ".system", "utf8"), layers);
+      assert.ok(!seen.includes(note));
       if (role === "Worker") {
         assert.ok(seen.indexOf(operatorNote) > seen.indexOf(prompt));
-        if (auth === external || auth === secretFile) {
-          assert.ok(seen.indexOf(note) > seen.indexOf(prompt));
-          assert.ok(seen.indexOf(operatorNote) > seen.indexOf(note));
-        }
+        assert.ok(seen.includes("Revision feedback for this attempt is in "));
+        assert.equal(readFileSync(capture + ".directory", "utf8"), reviewNotes);
+        const copy = join(reviewNotes, "review-notes.txt");
+        assert.equal(readFileSync(copy, "utf8"), note);
+        assert.equal(statSync(reviewNotes).mode & 0o777, 0o755);
+        assert.equal(statSync(copy).mode & 0o777, 0o444);
+        assert.equal(
+          statSync(join(review, "review-notes.txt")).mode & 0o777,
+          0o600,
+        );
+        rmSync(reviewNotes, { recursive: true });
       }
     }
   }
@@ -286,6 +299,12 @@ test("Claude managed settings disable memory and restrict the AGENTS.md plugin",
       for (const mounts of [[], ["/mnt/fixture"]]) {
         for (const auth of [undefined, "secret-file"] as const) {
           const settings = managedClaudeSettings(actor, shell, mounts, auth);
+          assert.equal(
+            settings.permissions.allow.includes(
+              "Read(//review-notes/review-notes.txt)",
+            ),
+            actor === "Executor",
+          );
           assert.equal(settings.autoMemoryEnabled, false);
           assert.deepEqual(
             settings.pluginConfigs,

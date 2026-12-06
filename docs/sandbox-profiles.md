@@ -27,6 +27,10 @@ history from the read-only repository snapshot. The front PoC's vsock check
 uses `concierge` when it is locked and falls back to `base` otherwise. The
 check records the selected profile in its evidence.
 
+Tree-mode Reviewers use the `base` profile with a staged candidate checkout
+under `/workspace`. The checkout is read-only by instruction. The host collects
+the review JSON and never collects changes to that checkout.
+
 ## Private resource overrides
 
 Run `agent-bootstrap config edit` for user defaults or

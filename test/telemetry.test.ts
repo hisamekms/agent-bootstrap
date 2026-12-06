@@ -258,9 +258,18 @@ test("sandbox creation failure has no process or destroy span", async () => {
       durationMs: 2,
       profile: "base",
       runtimeKind: "microsandbox",
+      code: "invalid-input",
     });
     run.emit("execution.finished", { outcome: "failed", durationMs: 10 });
     await telemetry.shutdown();
+    assert.equal(
+      exporters.traces
+        .getFinishedSpans()
+        .find(({ name }) => name === "sandbox.create")?.attributes[
+        "agent_bootstrap.runtime_code"
+      ],
+      "invalid-input",
+    );
     assert.deepEqual(
       exporters.traces
         .getFinishedSpans()

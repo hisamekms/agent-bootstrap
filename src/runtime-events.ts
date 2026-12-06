@@ -92,6 +92,7 @@ export interface RuntimeEventPayloads {
     Duration & {
       readonly profile: ProfileName;
       readonly runtimeKind: string;
+      readonly code?: string;
     };
   readonly "sandbox.destroyed": EffectOutcome & Duration;
   /** Reserved. In v0.1 create also starts the sandbox. */

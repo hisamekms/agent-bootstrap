@@ -24,7 +24,7 @@ import {
 } from "./local-orchestrator/model.ts";
 import type { VerificationStepResult } from "./local-orchestrator/verification-steps.ts";
 import {
-  VERIFICATION_TAIL_LIMIT,
+  NOTE_LIMIT_BYTES,
   VERIFICATION_TIMEOUT_LIMIT_MS,
   WORKER_MESSAGE_LIMIT,
   WORKER_SCOPE_REQUEST_LIMIT,
@@ -36,12 +36,13 @@ import {
   uuidPattern,
 } from "./private-journal.ts";
 
-/** Review notes are untrusted text; only their digest enters the journal. */
-export const NOTE_LIMIT_BYTES = 2048;
-export const VERIFICATION_NOTE_LIMIT_BYTES = VERIFICATION_TAIL_LIMIT + 128;
+export {
+  EXECUTOR_PATHS_NOTE_LIMIT_BYTES,
+  NOTE_LIMIT_BYTES,
+  VERIFICATION_NOTE_LIMIT_BYTES,
+} from "./sandbox-runtime.ts";
+
 export const EXECUTOR_REPORT_LIMIT_BYTES = 8 * 1024;
-// Twenty escaped paths may exceed the journal's per-event limit.
-export const EXECUTOR_PATHS_NOTE_LIMIT_BYTES = 32 * 1024;
 export const executorFailureReasons = [
   "no-changes",
   "path-violation",
@@ -150,6 +151,7 @@ type EventDetails = {
       | "infrastructure"
       | "timed-out";
     readonly sandboxOutcome?: "failed" | "cancelled";
+    readonly runtimeCode?: string;
     readonly tests?: { readonly passed: number; readonly failed: number };
     readonly tailDigest?: string;
     readonly notes?: string;
@@ -413,6 +415,14 @@ function decode(value: unknown): IntegrationEvent {
               data.failure !== "env-output-collision"))
   )
     throw new Error("Invalid integration event fields");
+  const hasRuntimeCode =
+    kind === "verification.finished" && Object.hasOwn(data, "runtimeCode");
+  if (
+    hasRuntimeCode &&
+    (typeof data.runtimeCode !== "string" ||
+      !/^[a-z][a-z0-9-]{0,47}$/.test(data.runtimeCode))
+  )
+    throw new Error("Invalid integration event fields");
   const hasTests =
     kind === "verification.finished" && Object.hasOwn(data, "tests");
   const hasTailDigest =
@@ -445,7 +455,11 @@ function decode(value: unknown): IntegrationEvent {
         typeof data.tailDigest !== "string" ||
         !fields.digest.test(data.tailDigest))) ||
     (hasVerificationNotes &&
-      ((!hasTailDigest && !timedOut && !infrastructure && !hasFailedStep) ||
+      ((!hasTailDigest &&
+        !timedOut &&
+        !infrastructure &&
+        !hasFailedStep &&
+        data.review !== "concern") ||
         typeof data.notes !== "string" ||
         !fields.notes.test(data.notes))) ||
     (hasExecutorNotes &&
@@ -542,6 +556,7 @@ function decode(value: unknown): IntegrationEvent {
     hasImplicitPaths,
     hasFailure,
     hasSandboxOutcome,
+    hasRuntimeCode,
     hasTests,
     hasTailDigest,
     hasVerificationNotes,

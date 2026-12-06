@@ -1558,6 +1558,22 @@ export function validTaskTimeline(value: unknown) {
   });
 }
 
+function validVerificationRounds(value: unknown) {
+  return (
+    Array.isArray(value) &&
+    value.every(
+      (round: unknown) =>
+        record(round) &&
+        (!Object.hasOwn(round, "failure") ||
+          round.failure === "infrastructure" ||
+          round.failure === "no-result") &&
+        (!Object.hasOwn(round, "runtimeCode") ||
+          (typeof round.runtimeCode === "string" &&
+            /^[a-z][a-z0-9-]{0,47}$/.test(round.runtimeCode))),
+    )
+  );
+}
+
 export function validTaskChanges(method: keyof Methods, value: unknown) {
   switch (method) {
     case "task.get":
@@ -1565,6 +1581,8 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
         record(value) &&
         validTaskTimeline(value.timeline) &&
         validTaskRetirement(value) &&
+        (!Object.hasOwn(value, "verificationRounds") ||
+          validVerificationRounds(value.verificationRounds)) &&
         (!Object.hasOwn(value, "attention") ||
           (value.status === "registered" &&
             value.actor === "Researcher" &&

@@ -47,17 +47,25 @@ The host derives role and invocation identity from the authenticated sandbox
 session, validates inputs and artifact grants, and applies capability checks
 before calling any privileged implementation.
 
-| Role        | Repository access                 | Other capabilities                                                                     |
-| ----------- | --------------------------------- | -------------------------------------------------------------------------------------- |
-| Coordinator | None                              | Delegate, inspect task and invocation status, ask a human, submit integration requests |
-| Planner     | Read-only snapshot                | Writable scratch and plan evidence                                                     |
-| Worker      | One writable isolated workspace   | Local tests and a local commit or receipt                                              |
-| Reviewer    | Read-only pinned diff or snapshot | Writable scratch and structured review evidence                                        |
+| Role        | Repository access                                      | Other capabilities                                                                     |
+| ----------- | ------------------------------------------------------ | -------------------------------------------------------------------------------------- |
+| Coordinator | None                                                   | Delegate, inspect task and invocation status, ask a human, submit integration requests |
+| Planner     | Read-only snapshot                                     | Writable scratch and plan evidence                                                     |
+| Worker      | One writable isolated workspace                        | Local tests and a local commit or receipt                                              |
+| Reviewer    | Read-only pinned diff, snapshot, or candidate checkout | Writable scratch and structured review evidence                                        |
 
 Each role runs in a separate sandbox. Direct Git integration belongs to
 the host. Claude guest access depends on the configured authentication mode. Worker cannot push. The host binds explicit
 human approval to the request and pinned candidate and base. Before integrating,
 it rechecks the expected base, review evidence, and verification results.
+
+In tree mode, the task Reviewer and integration approval Reviewer receive
+the full candidate checkout at `/workspace` with Git history and, when
+available, the base tree at `/workspace-base` without Git history. Review
+instructions require read-only use, and the host collects only the review
+response. A Reviewer running on a different provider or harness from the
+Executor can disclose the repository contents and history to that Reviewer's
+provider as well.
 
 **Host check.** A host check executes untrusted candidate code outside every
 VM, with the host user's access to files, network, and Keychain. An undelegated operator approval pins the candidate and

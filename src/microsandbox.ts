@@ -235,6 +235,7 @@ export const MICROSANDBOX_LIMITS = {
 
 const COLLECT_GUEST = "/tmp/agent-bootstrap-collect.tar";
 const TREE_GUEST = "/tmp/agent-bootstrap-tree.tar";
+const BASE_TREE_GUEST = "/tmp/agent-bootstrap-base-tree.tar";
 const ENVIRONMENT_GUEST = "/tmp/agent-bootstrap-environment.tar";
 const ENVIRONMENT_SETUP_GUEST = "/tmp/agent-bootstrap-environment.sh";
 
@@ -333,20 +334,22 @@ async function plainTreeBytes(root: string): Promise<number> {
   return total;
 }
 
-async function checkRepository(repository: {
-  gitDir: string;
-  tree: string;
-}): Promise<void> {
-  const { gitDir, tree } = repository;
-  for (const path of [gitDir, tree]) {
+async function checkRepository(
+  repository: NonNullable<SandboxSpec["repository"]>,
+): Promise<void> {
+  const { gitDir, tree, baseTree } = repository;
+  const archives = baseTree === undefined ? [tree] : [tree, baseTree];
+  for (const path of [gitDir, ...archives]) {
     if (typeof path !== "string" || !isAbsolute(path) || /[\0:\r\n]/.test(path))
       invalid();
   }
   const git = await lstat(gitDir).catch(() => null);
   if (!git?.isDirectory()) invalid();
-  const archive = await lstat(tree).catch(() => null);
-  if (!archive?.isFile() || archive.size > MICROSANDBOX_LIMITS.treeBytes)
-    invalid();
+  for (const path of archives) {
+    const archive = await lstat(path).catch(() => null);
+    if (!archive?.isFile() || archive.size > MICROSANDBOX_LIMITS.treeBytes)
+      invalid();
+  }
   await plainTreeBytes(gitDir);
 }
 
@@ -1209,6 +1212,19 @@ export class MicrosandboxRuntime implements SandboxRuntime {
       spec.maxLifetimeMs ?? MICROSANDBOX_LIMITS.defaultLifetimeMs;
     const requestedInteractive = spec.interactive;
     const verification = spec.verification === true;
+    const reviewerRepository = spec.reviewerRepository === true;
+    if (
+      spec.reviewerRepository !== undefined &&
+      (!reviewerRepository ||
+        profileName !== "base" ||
+        !spec.repository ||
+        spec.environment !== undefined ||
+        spec.files !== undefined ||
+        spec.debugMounts !== undefined ||
+        requestedInteractive !== undefined ||
+        verification)
+    )
+      invalid();
     const taskExecution = spec.taskExecution === true;
     const researcher = spec.researcher === true;
     const researcherDeadline = spec.researcherDeadline;
@@ -1299,10 +1315,20 @@ export class MicrosandboxRuntime implements SandboxRuntime {
       spec.expectedNetRuleDigest !== netRuleDigest
     )
       invalid();
+    const baseTree = spec.repository?.baseTree;
     const repository = spec.repository
-      ? { gitDir: spec.repository.gitDir, tree: spec.repository.tree }
+      ? {
+          gitDir: spec.repository.gitDir,
+          tree: spec.repository.tree,
+          ...(baseTree !== undefined && { baseTree }),
+        }
       : undefined;
-    if (spec.repository !== undefined && (!repository || spec.files?.length))
+    if (
+      spec.repository !== undefined &&
+      (!repository ||
+        spec.files?.length ||
+        (repository.baseTree !== undefined && !reviewerRepository))
+    )
       invalid();
     const environment = spec.environment && {
       ...spec.environment,
@@ -1463,6 +1489,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
           for (const dir of reviewDirs) await chmod(dir, 0o755);
       }
       let stagedTree: string | undefined;
+      let stagedBaseTree: string | undefined;
       let stagedManaged: string | undefined;
       if ((secretSocket || researcher) && managed) {
         checkClaudeManagedSettings(managed);
@@ -1496,17 +1523,23 @@ export class MicrosandboxRuntime implements SandboxRuntime {
           await writeFile(path, trusted ?? workerGitConfig());
         }
         stagedTree = join(directory, "tree.tar");
-        await copyFile(repository.tree, stagedTree);
-        const info = await lstat(stagedTree);
-        if (!info.isFile() || info.size > MICROSANDBOX_LIMITS.treeBytes)
-          invalid();
-        if (secretSocket || verification) {
-          // Refuse escaping links and unsafe archive entries before root
-          // extracts the candidate into the staged workspace.
-          try {
-            await checkSecretWorkspaceArchive(stagedTree);
-          } catch {
+        const trees = [[repository.tree, stagedTree] as const];
+        if (repository.baseTree !== undefined) {
+          stagedBaseTree = join(directory, "base-tree.tar");
+          trees.push([repository.baseTree, stagedBaseTree]);
+        }
+        for (const [source, staged] of trees) {
+          await copyFile(source, staged);
+          const info = await lstat(staged);
+          if (!info.isFile() || info.size > MICROSANDBOX_LIMITS.treeBytes)
             invalid();
+          if (secretSocket || verification || reviewerRepository) {
+            // Refuse unsafe archive entries before root extracts the tree.
+            try {
+              await checkSecretWorkspaceArchive(staged);
+            } catch {
+              invalid();
+            }
           }
         }
       }
@@ -1633,6 +1666,9 @@ export class MicrosandboxRuntime implements SandboxRuntime {
           `${staged[index]}:${tool.guestPath}`,
         ]),
         ...(stagedTree ? ["--copy-file", `${stagedTree}:${TREE_GUEST}`] : []),
+        ...(stagedBaseTree
+          ? ["--copy-file", `${stagedBaseTree}:${BASE_TREE_GUEST}`]
+          : []),
         ...(stagedEnvironment
           ? ["--copy-file", `${stagedEnvironment}:${ENVIRONMENT_GUEST}`]
           : []),
@@ -1658,6 +1694,9 @@ export class MicrosandboxRuntime implements SandboxRuntime {
             "/bin/sh",
             "-ec",
             `tar -xf ${TREE_GUEST} -C /workspace && rm -f ${TREE_GUEST} && test -d /workspace/.git` +
+              (stagedBaseTree
+                ? ` && mkdir /workspace-base && tar -xf ${BASE_TREE_GUEST} -C /workspace-base && rm -f ${BASE_TREE_GUEST}`
+                : "") +
               (stagedEnvironment
                 ? ` && tar -xf ${ENVIRONMENT_GUEST} -C /workspace && rm -f ${ENVIRONMENT_GUEST}`
                 : "") +

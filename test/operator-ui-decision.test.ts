@@ -4254,6 +4254,19 @@ test("Task detail shows Verification verdicts and keeps earlier output collapsed
       note: tail,
     },
     { round: 2, verdict: "revise", note: "second failure" },
+    {
+      round: 1,
+      verdict: "concern",
+      failure: "infrastructure",
+      runtimeCode: "invalid-input",
+    },
+    {
+      round: 5,
+      verdict: "concern",
+      failure: "no-result",
+      runtimeCode: "output-limit",
+    },
+    { round: 6, verdict: "concern", failure: "infrastructure" },
   ];
   const host = createHostPanel({
     socket: { readyState: 1 },
@@ -4281,7 +4294,7 @@ test("Task detail shows Verification verdicts and keeps earlier output collapsed
   assert.ok(detail);
   detail.open = true;
   const rounds = detail.querySelector("ol")!.children;
-  assert.equal(rounds.length, 3);
+  assert.equal(rounds.length, 6);
   assert.match(
     rounds[0]!.visibleText,
     /検証 4 回目✓通過（最新）所要（全体） 2 秒aaaaaabbbbbb/,
@@ -4295,6 +4308,18 @@ test("Task detail shows Verification verdicts and keeps earlier output collapsed
     /検証サンドボックスの削除に失敗しました。 sandbox-fixture/,
   );
   assert.match(rounds[2]!.visibleText, /検証 2 回目▲要修正/);
+  assert.match(
+    rounds[3]!.visibleText,
+    /検証用の VM を起動できませんでした（invalid-input）。テストの結果ではありません。/,
+  );
+  assert.match(
+    rounds[4]!.visibleText,
+    /検証は結果を返しませんでした（output-limit）。/,
+  );
+  assert.match(
+    rounds[5]!.visibleText,
+    /検証環境の失敗。テストの結果ではありません。/,
+  );
   const output = rounds[1]!.querySelector("details")!;
   assert.equal(output.open, false);
   assert.equal(output.visibleText, "検証の出力");

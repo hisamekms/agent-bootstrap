@@ -1000,6 +1000,32 @@ test("Workplace validates Task change previews, receipts, and retirement fields"
   const task = methods["task.get"]({ id });
   const problem = methods["problem.list"]({})[0]!;
   assert.equal(validTaskChanges("task.get", task), true);
+  const round = { round: 1, verdict: "concern" };
+  for (const fields of [
+    { failure: "infrastructure", runtimeCode: "invalid-input" },
+    { failure: "no-result", runtimeCode: "output-limit" },
+    {},
+  ])
+    assert.equal(
+      validTaskChanges("task.get", {
+        ...task,
+        verificationRounds: [{ ...round, ...fields }],
+      }),
+      true,
+    );
+  for (const fields of [
+    { failure: "unknown" },
+    { runtimeCode: "unsafe code" },
+    { runtimeCode: "x".repeat(49) },
+    { runtimeCode: null },
+  ])
+    assert.equal(
+      validTaskChanges("task.get", {
+        ...task,
+        verificationRounds: [{ ...round, ...fields }],
+      }),
+      false,
+    );
   assert.equal(
     validTaskChanges("task.get", { ...task, canSupersede: undefined }),
     false,

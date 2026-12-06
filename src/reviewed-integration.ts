@@ -1,3 +1,4 @@
+import { candidateReviewFiles } from "./candidate-review-files.ts";
 import { ClaudeRunError } from "./local-orchestrator/claude-errors.ts";
 import { allowsPath } from "./local-orchestrator/model.ts";
 import {
@@ -178,6 +179,7 @@ type IntegrationGit = Pick<
   | "advance"
   | "targetId"
   | "prepareWorkspace"
+  | "prepareReviewWorkspace"
   | "cleanupWorkspace"
   | "createCandidateTree"
   | "candidateMessage"
@@ -1151,11 +1153,15 @@ export class ReviewedIntegration {
     instructions: RunInstructions | undefined,
     id?: string,
   ) {
-    const files = await this.#candidateFiles(pin, diff);
+    const tree = this.#plan.tree;
+    const files = tree ? [] : await this.#candidateFiles(pin, diff);
     if (instructions) files.push(...instructions.files);
     const goalPaths = this.#plan.scopeGrowthGoalPaths;
+    const changes =
+      tree || goalPaths
+        ? await this.#git.candidateChanges(pin.base, pin.candidate)
+        : [];
     if (goalPaths) {
-      const changes = await this.#git.candidateChanges(pin.base, pin.candidate);
       const paths = changes
         .map(({ path }) => path)
         .filter((path) => !allowsPath(goalPaths, path));
@@ -1196,26 +1202,74 @@ export class ReviewedIntegration {
         });
       }
     }
-    await this.#recordInstructionLayers("Reviewer", instructions);
-    return this.#host.runReviewer(
-      {
-        sandbox: {
-          ...this.#plan.reviewerSandbox,
-          maxLifetimeMs: taskLifetimeMs(this.#plan.reviewer.timeoutMs),
-          readOnlyFiles: files,
+    let omitted = 0;
+    let undeterminable = 0;
+    const prepared = tree
+      ? await this.#git.prepareReviewWorkspace(pin.base, pin.candidate)
+      : undefined;
+    try {
+      if (prepared) {
+        const paths = changes.map(({ path }) => path);
+        const review = candidateReviewFiles({
+          ...pin,
+          checkout: true,
+          ...(prepared.baseTree && { baseCheckout: true }),
+          ...(prepared.baseTreeFailure && {
+            baseCheckoutUnavailable: prepared.baseTreeFailure,
+          }),
+          paths,
+          diff,
+          otherFiles: files,
+        });
+        await (this.#plan.scanCandidate ?? builtInCredentialScanner)(
+          ...review.files.slice(0, 1).map(({ bytes }) => bytes),
+          ...paths,
+        );
+        files.unshift(...review.files);
+        omitted = review.omitted;
+        // Without a base tree, a path with no delivered diff cannot be
+        // compared, as in the approval path.
+        if (!omitted && !prepared.baseTree && !review.completeDiff)
+          undeterminable = paths.length;
+      }
+      await this.#recordInstructionLayers("Reviewer", instructions);
+      const run = await this.#host.runReviewer(
+        {
+          sandbox: {
+            ...this.#plan.reviewerSandbox,
+            maxLifetimeMs: taskLifetimeMs(this.#plan.reviewer.timeoutMs),
+            readOnlyFiles: files,
+            ...(prepared
+              ? {
+                  repository: {
+                    gitDir: prepared.gitDir,
+                    tree: prepared.tree,
+                    ...(prepared.baseTree && { baseTree: prepared.baseTree }),
+                  },
+                }
+              : {}),
+          },
+          command: this.#plan.reviewer,
         },
-        command: this.#plan.reviewer,
-      },
-      id,
-      undefined,
-      this.#plan.reviewerHostServices
-        ? { hostServices: this.#plan.reviewerHostServices }
-        : undefined,
-    );
+        id,
+        undefined,
+        this.#plan.reviewerHostServices
+          ? { hostServices: this.#plan.reviewerHostServices }
+          : undefined,
+      );
+      return { run, omitted, undeterminable };
+    } finally {
+      if (prepared)
+        await this.#cleanup(prepared, () =>
+          console.warn(
+            "Task Reviewer checkout cleanup failed",
+            id ?? this.#journal.id,
+          ),
+        );
+    }
   }
 
   async #candidateFiles(pin: PinnedCandidate, diff: Uint8Array) {
-    if (this.#plan.tree) return [{ path: "candidate.diff", bytes: diff }];
     const bytes = await this.#git.snapshot(pin.candidate, this.#plan.path!);
     return [
       { path: "candidate.diff", bytes: diff },
@@ -1759,11 +1813,15 @@ export class ReviewedIntegration {
     }
   }
 
-  async #cleanup(prepared: PreparedWorkspace): Promise<void> {
+  async #cleanup(
+    prepared: PreparedWorkspace,
+    onFailure?: () => void,
+  ): Promise<void> {
     try {
       await this.#git.cleanupWorkspace(prepared.directory);
     } catch {
       // A leftover private directory must not mask the run's own outcome.
+      onFailure?.();
     }
   }
 
@@ -2149,15 +2207,33 @@ export class ReviewedIntegration {
         instructionLayers: { reviewer: instructionLayersRecord(instructions) },
       }),
     });
-    const reviewer = await this.#review(pin, diff, instructions, id);
-    const transformed = this.#plan.reviewerOutput
-      ? this.#plan.reviewerOutput(reviewer.response)
-      : reviewer.response;
-    const { review, notes } = reviewResult({
-      id: reviewer.id,
-      outcome: reviewer.outcome,
-      ...(transformed ? { response: transformed } : {}),
-    });
+    const {
+      run: reviewer,
+      omitted,
+      undeterminable,
+    } = await this.#review(pin, diff, instructions, id);
+    const response =
+      omitted || undeterminable
+        ? undefined
+        : this.#plan.reviewerOutput
+          ? this.#plan.reviewerOutput(reviewer.response)
+          : reviewer.response;
+    const { review, notes } = omitted
+      ? {
+          review: "concern" as const,
+          notes: `Review evidence omitted ${omitted} changed paths.`,
+        }
+      : undeterminable
+        ? {
+            review: "concern" as const,
+            notes:
+              "Review evidence is incomplete: the base tree was unavailable and some changed paths had no delivered diff.",
+          }
+        : reviewResult({
+            id: reviewer.id,
+            outcome: reviewer.outcome,
+            ...(response ? { response } : {}),
+          });
     if (notes !== undefined)
       await append({
         kind: "review.noted",
@@ -2443,7 +2519,7 @@ export class ReviewedIntegration {
     await append({ kind: "verification.authorized", ...pin });
     const { profile } = plan;
     const files = [
-      ...(await this.#candidateFiles(pin, diff)),
+      ...(this.#plan.tree ? [] : await this.#candidateFiles(pin, diff)),
       ...this.#suiteFiles(),
       ...(selectedCommand?.files ?? []),
     ];
@@ -2570,6 +2646,15 @@ export class ReviewedIntegration {
       );
       if (screened) note = prefix + screened;
     }
+    const runtimeCode = infrastructure?.code ?? verification.runtimeCode;
+    if (
+      !note &&
+      verified === "concern" &&
+      !infrastructure &&
+      !timedOut &&
+      !stepResults?.failedStep
+    )
+      note = `Verification produced no usable result${runtimeCode ? ` (runtime: ${runtimeCode})` : ""}.`;
     const notes = note
       ? await this.#journal.saveNote(note, VERIFICATION_NOTE_LIMIT_BYTES)
       : undefined;
@@ -2588,6 +2673,7 @@ export class ReviewedIntegration {
       ...(hostTimedOut && verification.cleanupFailedSandboxId
         ? { cleanupFailedSandboxId: verification.cleanupFailedSandboxId }
         : {}),
+      ...(runtimeCode ? { runtimeCode } : {}),
       ...(tests && !selection ? { tests } : {}),
       ...(stepResults && {
         steps: stepResults.steps,

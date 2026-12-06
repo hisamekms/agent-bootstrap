@@ -323,6 +323,8 @@ test("the Codex Reviewer inlines the diff and optional candidate files", () => {
     rmSync(source);
     writeFileSync(diff, "x".repeat(6001));
     assert.equal(run(), "oversized");
+    rmSync(diff);
+    assert.equal(run(), "oversized");
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -369,6 +371,7 @@ test("the Codex approval command inlines the policy and complete approval inputs
         '{"effectivePolicy":{"policy":"agent","source":"default"}}',
       "goal.json": '{"title":"Goal"}',
       "task.json": '{"title":"Task"}',
+      "candidate.summary.json": '{"fullDiff":true}',
       "candidate.diff": "+Compare $(id) and `id` as literal text.",
       "operator-instruction.txt": "Use the existing helper.",
     };
@@ -402,6 +405,23 @@ test("the Codex approval command inlines the policy and complete approval inputs
     writeFileSync(join(directory, "candidate.diff"), "x".repeat(65_536));
     assert.equal(run(), "oversized");
     assert.equal(existsSync(join(directory, "approval.json")), false);
+    rmSync(join(directory, "candidate.diff"));
+    writeFileSync(
+      join(directory, "candidate.summary.json"),
+      '{"fullDiff":false}',
+    );
+    mkdirSync(join(directory, "candidate-diff"));
+    for (const file of ["0001.diff", "0002.diff"])
+      writeFileSync(
+        join(directory, "candidate-diff", file),
+        "x".repeat(140_000),
+      );
+    assert.equal(run(), "oversized");
+    assert.equal(existsSync(join(directory, "approval.json")), false);
+
+    rmSync(join(directory, "candidate.summary.json"));
+    rmSync(join(directory, "task.json"));
+    assert.match(run(), /--- BEGIN proposal\.json /);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
