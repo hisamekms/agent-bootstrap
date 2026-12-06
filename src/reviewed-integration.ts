@@ -1853,6 +1853,7 @@ export class ReviewedIntegration {
   async revise(
     id?: string,
     hostCheck?: { pin: PinnedCandidate; notes: string },
+    checkFeedback?: { pin: PinnedCandidate; notes: string },
   ): Promise<PinnedCandidate> {
     const events = await this.#journal.read();
     const target = await this.#target();
@@ -1886,7 +1887,9 @@ export class ReviewedIntegration {
     const verificationFailed =
       verification !== undefined && verification.review !== "pass";
     const review =
-      rejected || verificationFailed ? undefined : latestPin(events, target);
+      rejected || verificationFailed || checkFeedback
+        ? undefined
+        : latestPin(events, target);
     if (rejected && last.digest !== pin.digest)
       throw new Error("Candidate evidence does not match its durable pin");
     const rounds = events.filter(
@@ -1901,8 +1904,11 @@ export class ReviewedIntegration {
       hostCheck.pin.digest === pin.digest;
     if (hostCheck && !hostCheckFailed)
       throw new Error("Host check evidence does not match its durable pin");
+    if (checkFeedback && !samePin(checkFeedback.pin, pin))
+      throw new Error("Check evidence does not match its durable pin");
     if (
       !rejected &&
+      !checkFeedback &&
       !hostCheckFailed &&
       !verificationFailed &&
       (last?.kind !== "review.submitted" || review?.review === "pass")
@@ -1913,30 +1919,33 @@ export class ReviewedIntegration {
     if (rounds >= MAX_REVISIONS) throw new Error("Revision limit reached");
     // Notes count only when recorded immediately before this review.
     const noted = events.at(-2);
-    const notes = hostCheckFailed
-      ? await this.#journal.saveNote(
-          hostCheck.notes,
-          VERIFICATION_NOTE_LIMIT_BYTES,
-        )
-      : rejected
-        ? last.notes
-        : verificationFailed
-          ? (verification.notes ??
-            (await this.#journal.saveNote(
-              verification.failure === "env-lock-mismatch"
-                ? environmentLockMismatchNote
-                : verification.failure === "env-output-collision"
-                  ? environmentOutputCollisionNote
-                  : "The host verification suite failed for the previous candidate. Revise the candidate before verification is run again.",
-            )))
-          : noted?.kind === "review.noted" &&
-              noted.run === review?.run &&
-              !(
-                review?.review === "concern" &&
-                DIAGNOSTIC_NOTES.has(noted.notes)
-              )
-            ? noted.notes
-            : NO_NOTES;
+    const checkNotes =
+      checkFeedback?.notes ?? (hostCheckFailed ? hostCheck.notes : undefined);
+    const notes =
+      checkNotes !== undefined
+        ? await this.#journal.saveNote(
+            checkNotes,
+            VERIFICATION_NOTE_LIMIT_BYTES,
+          )
+        : rejected
+          ? last.notes
+          : verificationFailed
+            ? (verification.notes ??
+              (await this.#journal.saveNote(
+                verification.failure === "env-lock-mismatch"
+                  ? environmentLockMismatchNote
+                  : verification.failure === "env-output-collision"
+                    ? environmentOutputCollisionNote
+                    : "The host verification suite failed for the previous candidate. Revise the candidate before verification is run again.",
+              )))
+            : noted?.kind === "review.noted" &&
+                noted.run === review?.run &&
+                !(
+                  review?.review === "concern" &&
+                  DIAGNOSTIC_NOTES.has(noted.notes)
+                )
+              ? noted.notes
+              : NO_NOTES;
     const append = this.#writer(events.length);
     const instructions = await this.#readInstructions("Worker");
     // This sequence CAS wins before any snapshot or Worker VM.
@@ -1957,7 +1966,7 @@ export class ReviewedIntegration {
               path: "review-notes.txt",
               bytes: await this.#journal.readNote(
                 notes,
-                verificationFailed || hostCheckFailed
+                verificationFailed || checkNotes !== undefined
                   ? VERIFICATION_NOTE_LIMIT_BYTES
                   : rejected
                     ? EXECUTOR_PATHS_NOTE_LIMIT_BYTES

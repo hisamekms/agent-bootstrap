@@ -310,6 +310,18 @@ test("switching to v1 leaves completed v2 Goal history without requiring a v2 ru
   assert.equal(store.hasV2Workflow(), false);
 });
 
+test("v1 configuration holds unfinished v2 Tasks with the workflow-specific reason", () => {
+  using state = orchestratorFixture("conductor-store-");
+  const { store } = state;
+  store.configureWorkflow("v2");
+  const goalId = registerGoal(store);
+  const [task] = store.listTasks(goalId);
+  store.configureWorkflow("v1");
+  store.holdSuspendedV2Tasks("workflow-v1-configured");
+  assert.equal(store.v2Task(task!.id)?.holdReason, "workflow-v1-configured");
+  assert.equal(store.nextStartableV2Task(), null);
+});
+
 test("startup recovery leaves live and v1 executions alone", () => {
   using state = orchestratorFixture("conductor-store-");
   const { store } = state;

@@ -1,26 +1,74 @@
 import { readDeclarationAtCommit } from "../config/projects.ts";
 import { gradingInputChanges, gradingInputDigest } from "./check-inputs.ts";
-import { checksContent, type CheckDefinition } from "./checks.ts";
+import type { ProfileName } from "../sandbox-profiles.ts";
+import {
+  checksContent,
+  resolveChecks,
+  type ChecksConfig,
+  type CheckDefinition,
+} from "./checks.ts";
 import { canonicalJson, contentDigest } from "./model.ts";
 
 function declaredInputs(definitions: readonly CheckDefinition[]) {
   return definitions.flatMap(({ inputs }) => inputs ?? []);
 }
 
-/** Detect changes using only declarations committed to the repository. */
+export interface CheckConfiguration {
+  gitDir: string;
+  readLocal(): {
+    checks?: ChecksConfig | undefined;
+    hostChecks?: readonly { name: string }[] | undefined;
+    profile?: ProfileName | undefined;
+  };
+}
+
+export function pinnedCheckConfiguration(
+  config: CheckConfiguration,
+  base: string,
+  candidate = base,
+) {
+  const before = readDeclarationAtCommit(config.gitDir, base)?.checks;
+  const after =
+    candidate === base
+      ? before
+      : readDeclarationAtCommit(config.gitDir, candidate)?.checks;
+  const { checks, hostChecks, profile } = config.readLocal();
+  const baseChecks = resolveChecks(before, checks, hostChecks, profile);
+  const candidateChecks = resolveChecks(after, checks, hostChecks, profile);
+  const beforeContent = before ? checksContent(before) : null;
+  const afterContent = after ? checksContent(after) : null;
+  const definitionChanged =
+    canonicalJson(beforeContent) !== canonicalJson(afterContent);
+  return {
+    baseChecks,
+    candidateChecks,
+    definitionChanged,
+    definitionDiff: definitionChanged
+      ? { before: beforeContent, after: afterContent }
+      : null,
+    configVersion: contentDigest({
+      base: baseChecks?.digest ?? null,
+      candidate: candidateChecks?.digest ?? null,
+      declaration: afterContent,
+    }),
+  };
+}
+
+/** Compare the declared grading inputs of the trusted and proposed layers. */
 export async function detectCheckApproval(
   gitDir: string,
   base: string,
   candidate: string,
+  config = pinnedCheckConfiguration(
+    { gitDir, readLocal: () => ({}) },
+    base,
+    candidate,
+  ),
 ) {
-  const before = readDeclarationAtCommit(gitDir, base)?.checks ?? null;
-  const after = readDeclarationAtCommit(gitDir, candidate)?.checks ?? null;
-  const definitionChanged = canonicalJson(before) !== canonicalJson(after);
-  const baseInputs = declaredInputs(before?.definitions ?? []);
-  const candidateInputs = declaredInputs(after?.definitions ?? []);
-  const approvedChecks = after ? checksContent(after) : null;
-  // Taking inputs from the approved base is deferred to a later PR.
-  // For now, treat declared inputs as protected files in the candidate.
+  const { baseChecks, candidateChecks, definitionChanged, configVersion } =
+    config;
+  const baseInputs = declaredInputs(baseChecks?.definitions ?? []);
+  const candidateInputs = declaredInputs(candidateChecks?.definitions ?? []);
   const [inputsChanged, inputDigest] = await Promise.all([
     gradingInputChanges(gitDir, base, candidate, [
       ...new Set([...baseInputs, ...candidateInputs]),
@@ -29,17 +77,14 @@ export async function detectCheckApproval(
       gitDir,
       candidate,
       candidateInputs,
-      contentDigest(approvedChecks),
+      candidateChecks?.digest ?? contentDigest(null),
     ),
   ]);
   return {
     required: definitionChanged || inputsChanged.length > 0,
     definitionChanged,
     inputsChanged,
-    approvalDigest: contentDigest({
-      checks: approvedChecks,
-      gradingInputDigest: inputDigest,
-    }),
+    approvalDigest: contentDigest({ configVersion, inputDigest }),
   };
 }
 
@@ -54,7 +99,7 @@ export function matchesCheckApprovalBinding(
   approved: CheckApprovalBinding,
   current: CheckApprovalBinding,
 ): boolean {
-  const fullSha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
+  const fullSha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
   return (
     approved.base === current.base &&
     approved.head === current.head &&

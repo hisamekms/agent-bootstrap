@@ -41,12 +41,7 @@ import {
   SCOPE_GROWTH_MODES,
   type ScopeGrowthMode,
 } from "./scope-growth-settings.ts";
-import {
-  loadConfig,
-  mergeConfig,
-  readLayer,
-  resolvedChecks,
-} from "../config/layers.ts";
+import { loadConfig, mergeConfig, readLayer } from "../config/layers.ts";
 import { ConfigError } from "../config/messages.ts";
 import {
   configuredCredentialScanner,
@@ -152,7 +147,7 @@ const usage = `Usage: bun run src/local-orchestrator/cli.ts [--db <path>] [--tar
   status
   inbox [--all] [--json]
   watch
-  task-review <taskId> <approve|withdraw|accept-merged|close-as-withdrawn>
+  task-review <taskId> <approve|withdraw|accept-merged|close-as-withdrawn|approve-checks|reject-checks>
   task-review <taskId> revise --note-file <path>
   task-resume <taskId>
   retry-task <taskId>  (up to ${MAX_TASK_RETRIES} regular retries per Task)
@@ -195,7 +190,9 @@ type Command =
         | "revise"
         | "withdraw"
         | "accept-merged"
-        | "close-as-withdrawn";
+        | "close-as-withdrawn"
+        | "approve-checks"
+        | "reject-checks";
       noteFile?: string;
     }
   | {
@@ -324,6 +321,8 @@ function parseCommand([kind, ...args]: readonly string[]): Command {
         "withdraw",
         "accept-merged",
         "close-as-withdrawn",
+        "approve-checks",
+        "reject-checks",
       ] as const);
       if (action === "revise") {
         if (args.length !== 4 || args[2] !== "--note-file" || !args[3]) break;
@@ -1418,6 +1417,18 @@ export async function runCli(
         );
       store.configureWorkflow(config.workflow ?? "v1");
       store.configureGoalPublishing(publishConfig);
+      if (directory && config.workflow === "v2")
+        store.configureV2Checks({
+          gitDir: join(directory, "repository.git"),
+          readLocal() {
+            const current = loadConfig(env, target?.configDirectory);
+            return {
+              checks: current.local.checks,
+              hostChecks: current.config.hostChecks,
+              profile: current.config.verification?.profile,
+            };
+          },
+        });
       store.configureV2MergeVersions(
         () => {
           if (!config.verification) return { checkVersion: null };
@@ -1425,8 +1436,7 @@ export async function runCli(
             configuredVerification(config.verification),
           );
           return {
-            checkVersion:
-              resolvedChecks({ config })?.digest ?? verificationVersion,
+            checkVersion: verificationVersion,
             verificationVersion,
           };
         },

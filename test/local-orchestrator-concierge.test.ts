@@ -2809,7 +2809,7 @@ test("Concierge starts with v1 configuration and holds a persisted v2 Task for t
                       (row) =>
                         row.kind === "task-v2-held" &&
                         row.taskId === task.id &&
-                        row.code === "publish-disabled",
+                        row.code === "workflow-v1-configured",
                     ),
                 );
                 return { exitCode: 0 };
@@ -2826,7 +2826,7 @@ test("Concierge starts with v1 configuration and holds a persisted v2 Task for t
     assert.equal(attached, true);
     assert.equal(store.goalWorkflow(goalId), "v2");
     const state = store.v2Task(task.id)!;
-    assert.equal(state.holdReason, "publish-disabled");
+    assert.equal(state.holdReason, "workflow-v1-configured");
     assert.equal(
       store.operatorV2TaskAction(
         task.id,

@@ -10,12 +10,16 @@ import { contentDigest } from "./model.ts";
 export const GRADING_INPUT_PATH_LIMIT = 1024;
 const gitOutputLimit = 8 * 1024 * 1024;
 
-function git(gitDir: string, args: readonly string[]) {
+function git(
+  gitDir: string,
+  args: readonly string[],
+  maxBuffer = gitOutputLimit,
+) {
   const directory = resolve(gitDir);
   return runLocalGit("/usr/bin/git", args, {
     cwd: directory,
     gitDir: directory,
-    maxBuffer: gitOutputLimit,
+    maxBuffer,
   });
 }
 
@@ -164,4 +168,39 @@ export async function gradingInputChanges(
   const changed = humanReviewMatcher(inputs)(gitRecords(stdout)).sort();
   checkPathCount(changed.length);
   return changed;
+}
+
+/** Read a bounded patch for display. Approval still binds all input changes. */
+export async function gradingInputPatch(
+  gitDir: string,
+  base: string,
+  candidate: string,
+  paths: readonly string[],
+) {
+  validateCheckCommitId(base);
+  validateCheckCommitId(candidate);
+  try {
+    const { stdout } = await git(
+      gitDir,
+      [
+        "--literal-pathspecs",
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--no-renames",
+        "--ignore-submodules=none",
+        base,
+        candidate,
+        "--",
+        ...paths,
+      ],
+      32 * 1024,
+    );
+    return stdout;
+  } catch (error) {
+    if (error instanceof GitIntegrationError && error.code === "output-limit")
+      return null;
+    throw error;
+  }
 }

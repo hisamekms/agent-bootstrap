@@ -1,3 +1,7 @@
+import type {
+  CheckApprovalBinding,
+  pinnedCheckConfiguration,
+} from "./check-approval.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { stages, type Stage } from "./conductor.ts";
 import {
@@ -242,6 +246,10 @@ type WorkflowEvent =
   | "pacing.resolved"
   | "check.run-started"
   | "check.run-finished"
+  | "check.vm-authorized"
+  | "task.check-approval-required"
+  | "task.check-feedback"
+  | "task.checks-passed"
   | "task.verification-pinned"
   | "task.stage-started"
   | "task.stage-changed"
@@ -616,6 +624,21 @@ export function beginCheckRun(
   const rerun = input.rerun ?? false;
   if (typeof rerun !== "boolean") throw new ContractError();
   if (executionId !== undefined) identifier(executionId);
+  audit.append(
+    "check.run-started",
+    "task",
+    taskId,
+    checkRunEvidence({
+      runId,
+      name,
+      location,
+      mode,
+      point,
+      commit,
+      rerun: Number(rerun),
+      digest: digest ?? null,
+    }),
+  );
   db.query(
     `INSERT INTO check_runs
     (id, task_id, check_name, check_digest, location, mode, point, commit_oid, rerun, status, execution_id, started_at)
@@ -632,21 +655,6 @@ export function beginCheckRun(
     Number(rerun),
     executionId ?? null,
     audit.at,
-  );
-  audit.append(
-    "check.run-started",
-    "task",
-    taskId,
-    checkRunEvidence({
-      runId,
-      name,
-      location,
-      mode,
-      point,
-      commit,
-      rerun: Number(rerun),
-      digest: digest ?? null,
-    }),
   );
   return runId;
 }
@@ -780,6 +788,112 @@ export function v2PlannedVerificationDigest(db: Connection, taskId: string) {
        AND kind = 'task.verification-pinned' ORDER BY rowid DESC LIMIT 1`,
     )
     .get(taskId)?.digest;
+}
+
+export type V2CheckApprovalRequest = CheckApprovalBinding & {
+  configVersion: string;
+  definitionDiff: ReturnType<typeof pinnedCheckConfiguration>["definitionDiff"];
+  inputsChanged: string[];
+  inputsOmitted: number;
+  inputPatch: string | null;
+  inputPatchOmitted: boolean;
+  revision: number;
+};
+
+// Additive storage for bounded approval displays and revise inputs.
+export const checkEvidenceSchema = `
+  CREATE TABLE IF NOT EXISTS v2_check_evidence (
+    task_id TEXT NOT NULL REFERENCES task_stages(task_id),
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    kind TEXT NOT NULL CHECK (kind IN ('approval', 'feedback')),
+    data TEXT NOT NULL CHECK (json_valid(data) AND length(CAST(data AS BLOB)) <= 262144),
+    PRIMARY KEY (task_id, revision, kind)
+  ) STRICT;
+`;
+
+export function saveV2CheckEvidence(
+  db: Connection,
+  taskId: string,
+  revision: number,
+  kind: "approval" | "feedback",
+  data: object,
+) {
+  db.query("INSERT INTO v2_check_evidence VALUES (?, ?, ?, ?)").run(
+    taskId,
+    revision,
+    kind,
+    canonicalJson(data, 256 * 1024),
+  );
+}
+
+function v2CheckEvidence(
+  db: Connection,
+  state: V2Task,
+  kind: "approval" | "feedback",
+) {
+  const row = db
+    .query<{ data: string }>(
+      "SELECT data FROM v2_check_evidence WHERE task_id = ? AND revision = ? AND kind = ?",
+    )
+    .get(state.taskId, state.revision, kind);
+  return row ? JSON.parse(row.data) : null;
+}
+
+export function v2CheckFeedback(db: Connection, state: V2Task) {
+  return v2CheckEvidence(db, state, "feedback")?.notes as string | undefined;
+}
+
+export function v2CheckApprovalRequest(db: Connection, state: V2Task) {
+  if (state.holdReason !== "check-approval-required") return null;
+  return v2CheckEvidence(
+    db,
+    state,
+    "approval",
+  ) as V2CheckApprovalRequest | null;
+}
+
+export function v2ApprovedChecks(db: Connection, taskId: string) {
+  const row = db
+    .query<{ data: string }>(
+      `SELECT a.data FROM events a WHERE a.subject_id = ? AND a.kind = 'task.operator-action'
+      AND json_extract(a.data, '$.action') IN ('approve-checks', 'reject-checks')
+      AND NOT EXISTS (
+        SELECT 1 FROM events later WHERE later.subject_id = a.subject_id AND later.rowid > a.rowid
+        AND (later.kind = 'task.check-approval-required' OR
+          (later.kind = 'task.stage-changed' AND
+            (json_extract(later.data, '$.base') IS NOT json_extract(a.data, '$.checkApproval.base') OR
+             json_extract(later.data, '$.candidate') IS NOT json_extract(a.data, '$.checkApproval.head'))))
+      )
+      ORDER BY a.rowid DESC LIMIT 1`,
+    )
+    .get(taskId);
+  const action = row && JSON.parse(row.data);
+  return action?.action === "approve-checks"
+    ? (action.checkApproval as CheckApprovalBinding)
+    : null;
+}
+
+export function v2CheckGateEvidence(db: Connection, state: V2Task) {
+  const row = db
+    .query<{ data: string }>(
+      `SELECT data FROM events WHERE subject_id = ? AND kind = 'task.checks-passed'
+      AND json_extract(data, '$.head') = ? AND json_extract(data, '$.base') = ?
+      AND json_extract(data, '$.checkDefinitionVersion') = ?
+      ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get(
+      state.taskId,
+      state.candidateCommit,
+      state.baseMainCommit,
+      state.checkDigest,
+    );
+  return row
+    ? (JSON.parse(row.data) as CheckApprovalBinding & {
+        configVersion: string;
+        approvalRequired: boolean;
+        gates: string[];
+      })
+    : null;
 }
 
 export function v2ChecksCurrent(

@@ -234,6 +234,7 @@ function fixture() {
     head = candidate,
     diff = digest,
     version = checkVersion,
+    legacyCheck = true,
   ) {
     store.transitionV2Task(taskId, stage().revision, {
       stage: "human-review",
@@ -245,7 +246,7 @@ function fixture() {
       candidateDigest: diff,
       checkDigest: version,
     });
-    checkPassed(head);
+    if (legacyCheck) checkPassed(head);
   }
   return {
     ...db,
@@ -618,6 +619,8 @@ test("v2 startup requires both verification and publish opt-in", () => {
 test("Task operator commands refuse non-interactive CLI invocations", async () => {
   for (const argv of [
     ["task-review", "task-1", "approve"],
+    ["task-review", "task-1", "approve-checks"],
+    ["task-review", "task-1", "reject-checks"],
     ["task-resume", "task-1"],
   ]) {
     let diagnostic = "";
@@ -1369,8 +1372,7 @@ for (const changed of [
         .find(({ kind }) => kind === "task.operator-action");
       assert.partialDeepStrictEqual(approval?.data, {
         checkVersion,
-        reviewRulesVersion: f.store.v2MergeVersions(f.goalId)
-          .reviewRulesVersion,
+        reviewRulesVersion: f.store.v2ReviewRulesVersion(f.goalId),
       });
       await publisher.tick();
       assert.equal(f.store.v2TaskOperatorView(f.taskId)?.mergeReady, true);
@@ -1653,7 +1655,7 @@ test("an old merge observation authorization does not start the reconciliation d
   assert.equal(f.stage().holdReason, null);
 });
 
-test("resuming stale review rules returns an open PR to the operator for a new approval", async () => {
+test("resuming stale review rules returns an open PR candidate to AI review", async () => {
   using f = fixture();
   f.ready();
   const publisher = f.publisher();
@@ -1664,14 +1666,15 @@ test("resuming stale review rules returns an open PR to the operator for a new a
   await publisher.tick();
   assert.equal(f.stage().holdReason, "approval-stale");
   f.action("resume");
-  assert.equal(f.stage().stage, "human-review");
-  f.action("approve");
-  assert.equal(f.store.v2TaskOperatorView(f.taskId)?.mergeReady, false);
-  await publisher.tick();
-  assert.equal(f.store.v2TaskOperatorView(f.taskId)?.mergeReady, true);
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: "ai-review",
+    candidateCommit: candidate,
+    holdReason: null,
+  });
+  assert.throws(() => f.action("approve"), { code: "invalid-transition" });
 });
 
-test("resuming a stale Check config repins the version and returns the Task to implementation", async () => {
+test("resuming a stale Check config keeps the candidate and reruns its Check stage", async () => {
   using f = fixture();
   f.ready();
   const publisher = f.publisher();
@@ -1685,10 +1688,11 @@ test("resuming a stale Check config repins the version and returns the Task to i
   assert.equal(f.stage().holdReason, "approval-stale");
   f.action("resume");
   assert.partialDeepStrictEqual(f.stage(), {
-    stage: "implement",
+    stage: "check",
     holdReason: null,
-    checkDigest: digest,
-    candidateCommit: null,
+    checkDigest: null,
+    candidateCommit: candidate,
+    candidateDigest: before.candidateDigest,
     journalAttempt: before.journalAttempt + 1,
   });
   assert.partialDeepStrictEqual(
@@ -1697,7 +1701,7 @@ test("resuming a stale Check config repins the version and returns the Task to i
       verificationDigest: digest,
     },
   );
-  assert.equal(f.store.nextStartableV2Task()?.stage, "implement");
+  assert.equal(f.store.nextStartableV2Task()?.stage, "check");
   // Even if the new attempt happens to return the same head, the previous
   // attempt's publication cannot make it ready for approval.
   f.ready(main, candidate, digest, digest);
@@ -1723,6 +1727,35 @@ test("a candidate with unverified merge tree evidence is held even on the approv
     f.events().find(({ kind }) => kind === "task.publish-result")?.data,
     {
       detail: "unsupported-merge-method",
+    },
+  );
+});
+
+test("publication binds the Check batch version and uses its passed gate names", async () => {
+  using f = fixture();
+  f.ready(main, candidate, digest, checkVersion, false);
+  f.store.workflowWrite((_, audit) =>
+    audit.append("task.checks-passed", "task", f.taskId, {
+      base: main,
+      head: candidate,
+      checkDefinitionVersion: checkVersion,
+      reviewRuleVersion: f.store.v2ReviewRulesVersion(f.goalId),
+      configVersion: digest,
+      approvalRequired: false,
+      gates: ["unit", "acceptance"],
+    }),
+  );
+  const publisher = f.publisher();
+  await publisher.tick();
+  assert.match(f.body(), /unit: passed/);
+  assert.match(f.body(), new RegExp(`Check version: .${checkVersion}`));
+  f.action("approve");
+  assert.partialDeepStrictEqual(
+    f.events().find(({ kind }) => kind === "task.operator-action")?.data,
+    {
+      checkVersion,
+      head: candidate,
+      base: main,
     },
   );
 });

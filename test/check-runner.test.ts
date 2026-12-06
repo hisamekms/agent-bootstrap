@@ -334,8 +334,10 @@ test("CheckApproval binding requires each of the four values to match", () => {
       assert.equal(matchesCheckApprovalBinding(invalid, invalid), false);
     }
   }
-  const sha256 = { ...binding, base: "a".repeat(64), head: "B".repeat(64) };
+  const sha256 = { ...binding, base: "a".repeat(64), head: "b".repeat(64) };
   assert.equal(matchesCheckApprovalBinding(sha256, sha256), true);
+  const uppercase = { ...sha256, head: "B".repeat(64) };
+  assert.equal(matchesCheckApprovalBinding(uppercase, uppercase), false);
 });
 
 test("CheckApproval covers profile and protected paths and detects declaration removal", async (t) => {

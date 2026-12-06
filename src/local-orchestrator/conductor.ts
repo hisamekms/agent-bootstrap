@@ -20,6 +20,8 @@ export type ConductorEvent =
         | "base-retry"
         | "candidate-pinned"
         | "candidate-rejected"
+        | "check-approved"
+        | "check-retry"
         | "check-passed"
         | "check-failed"
         | "check-infra"
@@ -60,6 +62,8 @@ const rules: Partial<
     "candidate-rejected": { stage: "implement", roundTripDelta: 1 },
   },
   check: {
+    "check-approved": { stage: "check" },
+    "check-retry": { stage: "check" },
     "check-passed": { stage: "ai-review" },
     "check-failed": { stage: "implement", roundTripDelta: 1 },
     "check-infra": { stage: "check", hold: "verification-infrastructure" },

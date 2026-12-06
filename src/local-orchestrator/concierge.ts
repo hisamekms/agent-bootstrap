@@ -1,3 +1,4 @@
+import type { CheckConfiguration } from "./check-approval.ts";
 import { requireV2Publish } from "../publish/tasks.ts";
 import { Conductor, conductorErrorCode } from "./conductor-runtime.ts";
 import type { ResolvedChecks } from "./checks.ts";
@@ -280,6 +281,7 @@ export interface ConciergeDeps {
     ResolvedChecks,
     "digest" | "protectedPaths"
   > | null;
+  readonly checkConfiguration?: CheckConfiguration;
   readonly taskEnvironment?: Omit<TaskEnvironmentOptions, "autoBuild">;
   readonly listen?: (
     ...args: Parameters<typeof HostApiServer.listen>
@@ -942,16 +944,13 @@ export async function startConcierge(
     );
   requireV2Publish(
     v2,
-    v2 && (deps.readVerification ? deps.readVerification() : deps.verification),
+    v2 &&
+      ((deps.readVerification ? deps.readVerification() : deps.verification) ??
+        deps.config.checks),
     config.publish,
   );
   store.configureWorkflow(config.workflow ?? "v1");
-  if (!v2)
-    store.holdSuspendedV2Tasks(
-      config.publish?.enabled && !deps.verification && !deps.readVerification
-        ? "verification-unconfigured"
-        : "publish-disabled",
-    );
+  if (!v2) store.holdSuspendedV2Tasks("workflow-v1-configured");
   const state = userStateDirectory(options.target?.env ?? process.env);
   const conciergeVariable = requireConciergeSecretLaunch(
     config,
@@ -1380,6 +1379,9 @@ export async function startConcierge(
             tryVmJobSlot,
             canContinue: () => !isStopping(),
             readChecks: deps.readChecks,
+            ...(deps.checkConfiguration && {
+              checkConfiguration: deps.checkConfiguration,
+            }),
             onTaskError: (taskId, code) =>
               console.error("concierge-conductor-task-failed", taskId, code),
           })

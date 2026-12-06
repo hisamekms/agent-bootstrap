@@ -2158,3 +2158,36 @@ default, a missing key fails the Task with `env-missing` before the
 corresponding VM starts. Verification remains offline. See the
 [Bun environment guide](../environments/README.md) for allowed destinations
 and cache management.
+
+### v2 Checks and CheckApproval
+
+Before AI review, v2 runs the `before-ai-review` Checks on the pinned
+candidate. The host reads Check definitions from the Task's base declaration
+and private `local.json`. Projects without configured Checks use legacy
+verification. A project with configured Checks and no gate at this point
+holds at `no-gates`.
+
+A change to Check definitions or declared grading inputs holds the Task at
+`check-approval-required`. The Workplace Task detail and the operator CLI show
+the definitions before and after the change, the grading-input paths, and a
+bounded patch of the grading-input changes.
+A terminal on stdin and stdout is required for these CLI actions.
+
+```sh
+agent-bootstrap task-review <taskId> approve-checks
+agent-bootstrap task-review <taskId> reject-checks
+```
+
+Approval binds the base, candidate head, effective Check and grading-input
+digest, and review-rule version. Rejection returns the candidate to
+implementation and spends one round trip. If the displayed approval request
+becomes stale, use `task-resume` to reevaluate the pinned candidate. Resuming
+stale publish approval returns to Check when grading evidence changed and to AI
+review when only review rules changed. A stale CheckApproval requires another
+Check stage.
+
+Verification-VM Checks run offline. A required host Check holds the Task at
+`host-check-required`. Host advisory Checks are recorded as skipped, and the
+VM gates still determine the result. Use the Task status to see the hold reason.
+With workflow v1 configured, unfinished v2 Tasks eligible to run are held at
+`workflow-v1-configured`.

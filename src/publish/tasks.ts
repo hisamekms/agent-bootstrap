@@ -32,6 +32,7 @@ import {
   recordCollision,
   transitionV2Task,
   v2Task,
+  v2CheckGateEvidence,
   v2MergeApproval,
   v2PublishReady,
   type V2Task,
@@ -774,7 +775,7 @@ export class TaskPublisher {
 
   #approval(state: V2Task) {
     const { store } = this.#o;
-    const versions = store.v2MergeVersions(state.goalId);
+    const versions = store.v2MergeVersions(state);
     return store.workflowRead((db) => v2MergeApproval(db, state, versions));
   }
 
@@ -1071,15 +1072,21 @@ export class TaskPublisher {
 
   async #prText(task: Task, state: Candidate) {
     const subject = await this.#o.git.screen(state, this.#scan);
-    const check = this.#o.store.workflowRead((db) =>
-      db
+    const check = this.#o.store.workflowRead((db) => {
+      const gates = v2CheckGateEvidence(db, state)?.gates;
+      if (gates?.length)
+        return {
+          status: "passed",
+          result: gates.map((name) => `- ${name}: passed`).join("\n"),
+        };
+      return db
         .query<{ status: string; result: string | null }>(
           `SELECT status, result_json AS result FROM check_runs WHERE task_id = ? AND commit_oid = ?
        AND check_name = 'verification' AND status = 'passed' AND check_digest IS ?
        ORDER BY rowid DESC LIMIT 1`,
         )
-        .get(task.id, state.candidateCommit, state.checkDigest),
-    );
+        .get(task.id, state.candidateCommit, state.checkDigest);
+    });
     if (!check) throw new PublishError("publish-not-ready");
     const { title: taskTitle, description, acceptance } = task.content;
     let title = display(subject);
