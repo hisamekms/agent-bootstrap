@@ -1897,7 +1897,12 @@ export class LocalGitIntegration {
   async prepareReviewWorkspace(
     base: string,
     candidate: string,
-  ): Promise<PreparedWorkspace & { readonly baseTree?: string }> {
+  ): Promise<
+    PreparedWorkspace & {
+      readonly baseTree?: string;
+      readonly baseTreeFailure?: string;
+    }
+  > {
     const workspace = await this.prepareWorkspace({
       base,
       previous: candidate,
@@ -1909,9 +1914,13 @@ export class LocalGitIntegration {
       await this.#packFullTree(gitDir, directory, baseTree, entries);
       await checkSecretWorkspaceArchive(baseTree);
       return { ...workspace, baseTree };
-    } catch {
-      // A missing base archive leaves the candidate and any diffs available.
-      return workspace;
+    } catch (error) {
+      // A missing base archive leaves the candidate and any diffs available,
+      // and the reason travels to the Reviewer summary.
+      const reason =
+        error instanceof GitIntegrationError ? error.code : "base-tree-failed";
+      console.warn("Reviewer base tree unavailable", reason);
+      return { ...workspace, baseTreeFailure: reason };
     }
   }
 

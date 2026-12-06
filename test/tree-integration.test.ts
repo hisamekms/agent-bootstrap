@@ -561,16 +561,20 @@ test("a padded candidate exposes both versions of a path whose diff is too large
   await assert.rejects(lstat(reviewer.repository.baseTree), { code: "ENOENT" });
 });
 
-test("base archive preparation failure leaves the candidate and diff availability in the task review", async (t) => {
-  const f = await fixture(t, {}, [
-    '{"review":"revise","notes":"The README.md change could not be determined."}',
-  ]);
-  f.edits.push((dir) =>
-    writeFile(
+test("a padded candidate without a base archive is a concern even when the Reviewer passes", async (t) => {
+  const f = await fixture(t, {}, ['{"review":"pass"}']);
+  f.edits.push(async (dir) => {
+    await writeFile(
       join(dir, "README.md"),
       "x".repeat(MICROSANDBOX_LIMITS.fileBytes),
-    ),
-  );
+    );
+    await Promise.all(
+      Array.from({ length: 65 }, (_, i) =>
+        writeFile(join(dir, "docs", `padding-${i}.md`), "padding\n"),
+      ),
+    );
+  });
+  const warn = t.mock.method(console, "warn", () => {});
   const prepareWorkspace = f.integration.prepareWorkspace.bind(f.integration);
   f.integration.prepareWorkspace = async (options) => {
     const workspace = await prepareWorkspace(options);
@@ -582,7 +586,7 @@ test("base archive preparation failure leaves the candidate and diff availabilit
   };
 
   const pin = await f.flow.prepare();
-  assert.equal(pin.review, "revise");
+  assert.equal(pin.review, "concern");
   const reviewer = f.specs[1]!;
   assert.ok(reviewer.repository?.tree);
   assert.equal(reviewer.repository.baseTree, undefined);
@@ -591,7 +595,21 @@ test("base archive preparation failure leaves the candidate and diff availabilit
   );
   assert.equal(summary.checkout, "/workspace");
   assert.equal(summary.baseCheckout, undefined);
-  assert.equal(summary.changes[0].diffDelivered, false);
+  assert.equal(typeof summary.baseCheckoutUnavailable?.reason, "string");
+  assert.equal(
+    summary.changes.find(({ path }: { path: string }) => path === "README.md")
+      ?.diffDelivered,
+    false,
+  );
+  assert.ok(
+    warn.mock.calls.some(
+      ({ arguments: [message] }) =>
+        message === "Reviewer base tree unavailable",
+    ),
+  );
+  const events = await f.journal.read();
+  const noted = events.find(({ kind }) => kind === "review.noted");
+  assert.equal(noted?.kind, "review.noted");
   assert.equal(await f.leftovers(), 0);
 });
 
@@ -1457,4 +1475,32 @@ test("review files budget the summary, exact whole patches, and other inputs", (
     ) <=
       limits.workspaceBytes - 1024,
   );
+});
+
+test("review files with no room deliver nothing and count every path as omitted", () => {
+  const otherFiles = Array.from(
+    { length: MICROSANDBOX_LIMITS.files },
+    (_, i) => ({
+      path: `other-${i}`,
+      bytes: Buffer.from("x"),
+    }),
+  );
+  const review = candidateReviewFiles({
+    base: "a".repeat(40),
+    candidate: "b".repeat(40),
+    paths: ["a.txt", "b.txt"],
+    diff: Buffer.from("diff --git a/a.txt b/a.txt\n+a\n"),
+    otherFiles,
+  });
+  assert.deepEqual(review.files, []);
+  assert.equal(review.omitted, 2);
+  assert.equal(review.completeDiff, false);
+  const empty = candidateReviewFiles({
+    base: "a".repeat(40),
+    candidate: "b".repeat(40),
+    paths: [],
+    diff: Buffer.alloc(0),
+    otherFiles,
+  });
+  assert.equal(empty.omitted, 1);
 });

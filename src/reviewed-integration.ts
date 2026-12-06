@@ -1203,6 +1203,7 @@ export class ReviewedIntegration {
       }
     }
     let omitted = 0;
+    let undeterminable = 0;
     const prepared = tree
       ? await this.#git.prepareReviewWorkspace(pin.base, pin.candidate)
       : undefined;
@@ -1213,6 +1214,9 @@ export class ReviewedIntegration {
           ...pin,
           checkout: true,
           ...(prepared.baseTree && { baseCheckout: true }),
+          ...(prepared.baseTreeFailure && {
+            baseCheckoutUnavailable: prepared.baseTreeFailure,
+          }),
           paths,
           diff,
           otherFiles: files,
@@ -1223,6 +1227,10 @@ export class ReviewedIntegration {
         );
         files.unshift(...review.files);
         omitted = review.omitted;
+        // Without a base tree, a path with no delivered diff cannot be
+        // compared, as in the approval path.
+        if (!omitted && !prepared.baseTree && !review.completeDiff)
+          undeterminable = paths.length;
       }
       await this.#recordInstructionLayers("Reviewer", instructions);
       const run = await this.#host.runReviewer(
@@ -1249,7 +1257,7 @@ export class ReviewedIntegration {
           ? { hostServices: this.#plan.reviewerHostServices }
           : undefined,
       );
-      return { run, omitted };
+      return { run, omitted, undeterminable };
     } finally {
       if (prepared)
         await this.#cleanup(prepared, () =>
@@ -2199,27 +2207,33 @@ export class ReviewedIntegration {
         instructionLayers: { reviewer: instructionLayersRecord(instructions) },
       }),
     });
-    const { run: reviewer, omitted } = await this.#review(
-      pin,
-      diff,
-      instructions,
-      id,
-    );
-    const response = omitted
-      ? undefined
-      : this.#plan.reviewerOutput
-        ? this.#plan.reviewerOutput(reviewer.response)
-        : reviewer.response;
+    const {
+      run: reviewer,
+      omitted,
+      undeterminable,
+    } = await this.#review(pin, diff, instructions, id);
+    const response =
+      omitted || undeterminable
+        ? undefined
+        : this.#plan.reviewerOutput
+          ? this.#plan.reviewerOutput(reviewer.response)
+          : reviewer.response;
     const { review, notes } = omitted
       ? {
           review: "concern" as const,
           notes: `Review evidence omitted ${omitted} changed paths.`,
         }
-      : reviewResult({
-          id: reviewer.id,
-          outcome: reviewer.outcome,
-          ...(response ? { response } : {}),
-        });
+      : undeterminable
+        ? {
+            review: "concern" as const,
+            notes:
+              "Review evidence is incomplete: the base tree was unavailable and some changed paths had no delivered diff.",
+          }
+        : reviewResult({
+            id: reviewer.id,
+            outcome: reviewer.outcome,
+            ...(response ? { response } : {}),
+          });
     if (notes !== undefined)
       await append({
         kind: "review.noted",

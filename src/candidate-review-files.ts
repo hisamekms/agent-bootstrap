@@ -22,12 +22,22 @@ export function candidateReviewFiles(input: {
   candidate: string;
   checkout?: true;
   baseCheckout?: true;
+  /** Why the base tree was not delivered, when a build was attempted. */
+  baseCheckoutUnavailable?: string;
   paths: readonly string[];
   diff: Uint8Array;
   otherFiles: readonly SandboxFile[];
 }) {
-  const { base, candidate, checkout, baseCheckout, paths, diff, otherFiles } =
-    input;
+  const {
+    base,
+    candidate,
+    checkout,
+    baseCheckout,
+    baseCheckoutUnavailable,
+    paths,
+    diff,
+    otherFiles,
+  } = input;
   const { fileBytes } = MICROSANDBOX_LIMITS;
   const remaining =
     reviewBytes -
@@ -74,6 +84,10 @@ export function candidateReviewFiles(input: {
     candidate,
     ...(checkout && { checkout: "/workspace" }),
     ...(baseCheckout && { baseCheckout: "/workspace-base" }),
+    ...(!baseCheckout &&
+      baseCheckoutUnavailable && {
+        baseCheckoutUnavailable: { reason: baseCheckoutUnavailable },
+      }),
     changes: [] as Change[],
     fullDiff: false,
     omitted: undefined as number | undefined,
@@ -233,6 +247,9 @@ export function candidateReviewFiles(input: {
           })),
           ...diffs,
         ];
+  // Nothing delivered: every path is unseen, so callers fail closed.
+  if (!files.length)
+    return { files, omitted: Math.max(paths.length, 1), completeDiff: false };
   return {
     files,
     omitted,

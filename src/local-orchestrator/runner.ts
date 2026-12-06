@@ -1466,6 +1466,9 @@ export class ActorRunner {
           ...proposal.content,
           ...(workspace && { checkout: true }),
           ...(workspace?.repository.baseTree && { baseCheckout: true }),
+          ...(workspace?.baseTreeFailure && {
+            baseCheckoutUnavailable: workspace.baseTreeFailure,
+          }),
           paths: proposal.content.changedPaths,
           diff,
           otherFiles: [...files, ...instructionFiles],

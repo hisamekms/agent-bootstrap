@@ -216,6 +216,7 @@ export interface TaskFlow {
 
 export interface ReviewWorkspace {
   readonly repository: NonNullable<ReviewerPlan["sandbox"]["repository"]>;
+  readonly baseTreeFailure?: string;
   cleanup(): Promise<void>;
 }
 
@@ -1427,10 +1428,12 @@ export function createTaskExecutor(options: {
         gitDir,
         tree,
         baseTree,
+        baseTreeFailure,
         directory: workspace,
       } = await git.prepareReviewWorkspace(content.base, content.candidate);
       return {
         repository: { gitDir, tree, ...(baseTree && { baseTree }) },
+        ...(baseTreeFailure && { baseTreeFailure }),
         cleanup: () => git.cleanupWorkspace(workspace),
       };
     },

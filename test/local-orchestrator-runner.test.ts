@@ -2112,6 +2112,7 @@ for (const scenario of [
             writeFileSync(repository.baseTree, "base tar");
           return {
             repository,
+            ...(missingBase && { baseTreeFailure: "output-limit" }),
             async cleanup() {
               rmSync(workspace, { recursive: true });
               cleaned++;
@@ -2136,6 +2137,10 @@ for (const scenario of [
         assert.equal(
           summary.baseCheckout,
           hasCheckout && !missingBase ? "/workspace-base" : undefined,
+        );
+        assert.deepEqual(
+          summary.baseCheckoutUnavailable,
+          hasCheckout && missingBase ? { reason: "output-limit" } : undefined,
         );
         if (hasCheckout && repository.baseTree)
           assert.ok(existsSync(repository.baseTree));
