@@ -1266,7 +1266,7 @@ Tasks.
 
 The Host API checks the final serialized tool result after any applicable
 reply scan and Task failure evidence withholding. Results over 100,000 bytes
-return an audited `response-too-large` error with a `next` hint. For
+return an audited `response-too-large` error with a `next` hint.
 `get_inbox` reserves space for lifecycle fields and fits inbox items in order
 within 64 KiB. A shortened list includes `itemsTruncated` and `itemsOmitted`.
 A shortened Task failure notice includes `tasksOmitted`. The configured scanner

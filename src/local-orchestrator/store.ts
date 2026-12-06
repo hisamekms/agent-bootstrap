@@ -1579,7 +1579,9 @@ function storedGoalTextTooLarge(contentJson: string | null) {
     return false;
   } catch (error) {
     if (error instanceof GoalTextTooLargeError) return true;
-    throw error;
+    // Older content that no longer parses keeps its retry; the retry itself
+    // reports the real problem instead of this read throwing.
+    return false;
   }
 }
 
