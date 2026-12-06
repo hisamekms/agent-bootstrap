@@ -120,6 +120,7 @@ export class VerificationCheckError extends Error {
 export type CheckRunStart = CheckPin & {
   readonly location: "verification-vm" | "host";
   readonly rerun: boolean;
+  readonly retryOf?: Pick<CheckResultSummary, "code" | "exitCode">;
   readonly skipped?: true;
 };
 
@@ -339,13 +340,19 @@ export class CheckRunner {
     }: (typeof prepared)[number]): Promise<
       [CheckRun, ...CheckRun[]] | undefined
     > => {
-      const run = (rerun: boolean) =>
+      const run = (retryOf?: CheckRun) =>
         this.#slots.run(check.slots, async () => {
           const pin = {
             ...check.pin,
             digest: inputDigest,
             location: "verification-vm" as const,
-            rerun,
+            rerun: retryOf !== undefined,
+            ...(retryOf && {
+              retryOf: {
+                code: retryOf.result.code,
+                exitCode: retryOf.result.exitCode,
+              },
+            }),
           };
           const id = recorder?.start(
             hardStop ? { ...pin, skipped: true } : pin,
@@ -359,7 +366,7 @@ export class CheckRunner {
             taskId,
             profile,
             inputDigest,
-            rerun,
+            pin.rerun,
             scan,
           );
           if (id)
@@ -375,13 +382,13 @@ export class CheckRunner {
           hardStop ||= attempt.classification === "boundary-violation";
           return attempt;
         });
-      const first = await run(false);
+      const first = await run();
       if (!first) return;
       const retry =
         check.flaky === "retry-once" &&
         first.classification === "check" &&
         first.status !== "passed";
-      const second = retry ? await run(true) : undefined;
+      const second = retry ? await run(first) : undefined;
       return second ? [first, second] : [first];
     };
     const completed = [];

@@ -950,6 +950,53 @@ safely after a partial failure.
 
 ## Diagnose and retry a failed Task
 
+Workflow v2 retries a stage when the trusted host's `network_events` show
+a transient failure for that invocation. It retries up to twice per stage
+run, after 30 and 120 seconds, with at most 10 minutes of retry backoff per
+Task. Verification infrastructure failures can also retry Check twice per
+stage run. Those retries use the stage limit and Task recovery budget.
+`budgets.maxRetries` no longer applies to verification infrastructure
+failures. A Check marked flaky can rerun once after a test failure. The
+host records the charge before authorizing recovery work.
+
+A Task defaults to 24 automatic recovery attempts and six hours of active
+recovery work. Only time spent on recovery attempts, including retried runs
+and re-executed stages, counts toward that budget. Auto-resume waits, human
+holds, and normal Executor work are excluded. When the Operator resumes a
+`task-budget` or `stage-retry-limit` hold, the Task and stage counters reset.
+The `task.recovery-budget-reset` event retains the previous usage. To
+override the defaults, add `recovery` to the target's private `local.json`
+and restart Workplace.
+
+```json
+{
+  "version": 1,
+  "recovery": {
+    "maxAttempts": 24,
+    "maxElapsedMs": 21600000,
+    "deadlineMs": 1800000
+  }
+}
+```
+
+Workplace shows when a wait started, what will resume it, and its deadline.
+Waiting releases the VM slot. The current gateway records individual
+network failures. The Conductor exposes `observeHostRecovery` for verified
+outage, recovery, and reset-time signals. Production wiring is pending in
+`concierge.ts` after `feat/vm-hook-split`.
+
+`recovery.deadlineMs` applies to waits for host outages, provider usage
+resets, and transient stage retries. The default is 30 minutes and the
+maximum is 24 hours. A usage limit that resets in hours goes to the
+Operator unless the configured deadline allows enough time for the reset.
+A usage limit without a verified reset time also goes to the Operator.
+An expired wait becomes a `recovery-deadline-passed` hold. The Operator
+can also resume before the deadline to cancel the wait. The wait and budget
+holds have a resume action in Workplace. Review `task.recovery-attempt`,
+`task.recovery-duration`, and `task.recovery-exhausted` for measured usage.
+Invalid private recovery settings pause the Conductor and report a
+configuration error. Correct the settings and restart Workplace to resume.
+
 In Workplace, open the Task and expand **Task の詳細** to see recent
 execution result codes, guidance for known failures, and the environment
 key and cache/build status when available. Use **やり直す** in **問題**

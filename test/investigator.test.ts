@@ -10,6 +10,7 @@ import type {
   DiagnosisResult,
   DiagnosisState,
 } from "../src/local-orchestrator/investigator.ts";
+import { classifyStop } from "../src/local-orchestrator/stop-reasons.ts";
 
 const noHit = () => false;
 const evidence = [{ kind: "check-run", ref: "check-1" }];
@@ -69,6 +70,64 @@ const state: DiagnosisState = {
 const fix = parseDiagnosis(valid, noHit);
 const replan = parseDiagnosis({ ...valid, recommended: "replan" }, noHit);
 const retry = parseDiagnosis({ ...valid, recommended: "retry-stage" }, noHit);
+
+test("Investigator can route a diagnosis for an actionable hold", () => {
+  for (const code of [
+    "actor-failed",
+    "no-changes",
+    "needs-scope",
+    "verification-infrastructure",
+    "verification-failed",
+    "timed-out",
+    "env-build-failed",
+    "review-concern",
+    "candidate-failed",
+  ]) {
+    const stop = classifyStop({ code }, 0);
+    assert.deepEqual(stop, { kind: "human-only", code, diagnosable: true });
+    assert.deepEqual(routeDiagnosis(fix, { ...state, stop }), {
+      action: "executor-fix",
+      reason: "recommended-executor-fix",
+      roundTrips: 2,
+    });
+  }
+});
+
+test("Investigator uses the wait policy for a verified usage-limit reset", () => {
+  const stop = classifyStop(
+    {
+      code: "rate-limited",
+      deadlineMs: 300,
+      hostResponse: { id: "response-1", retryAtMs: 120 },
+    },
+    0,
+  );
+  assert.deepEqual(routeDiagnosis(fix, { ...state, stop }), {
+    action: "use-resume-policy",
+    reason: "recoverable-stop",
+  });
+});
+
+test("Investigator defers to the Operator for human decisions and protected boundaries", () => {
+  for (const [code, reason] of [
+    ["scope-change", "human-only-stop"],
+    ["human-review-required", "human-only-stop"],
+    ["siwc-rejected", "human-only-stop"],
+    ["rate-limited", "human-only-stop"],
+    ["publish-disabled", "human-only-stop"],
+    ["recovery-deadline-passed", "human-only-stop"],
+    ["config-tampered", "hard-stop"],
+    ["integration-uncertain", "hard-stop"],
+    ["revision-limit", "revision-limit"],
+  ] as const) {
+    assert.deepEqual(
+      routeDiagnosis(fix, { ...state, stop: classifyStop({ code }, 0) }),
+      { action: "human", reason },
+      code,
+    );
+  }
+});
+
 const routes: readonly [
   string,
   DiagnosisResult | "failed",

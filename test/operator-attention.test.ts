@@ -12,6 +12,45 @@ import {
   failureGuides,
   replacementRequest,
 } from "../src/local-orchestrator/operator-attention.ts";
+import { classifyStop } from "../src/local-orchestrator/stop-reasons.ts";
+
+test("D19 maps every guided failure and explicit workflow hold", () => {
+  const codes = new Set(failureGuides.keys());
+  for (const name of [
+    "conductor-runtime",
+    "conductor",
+    "store",
+    "workflow-store",
+  ]) {
+    const source = readFileSync(
+      new URL(`../src/local-orchestrator/${name}.ts`, import.meta.url),
+      "utf8",
+    );
+    // Include literal arms of conditional hold expressions.
+    for (const [, expression = ""] of source.matchAll(
+      /(?:\bhold(?:Reason)?:|\bactorFailed\()\s*([^,\n)]+)/g,
+    )) {
+      for (const [, code] of expression.matchAll(
+        /(?:^|[?:]\s*)["']([a-z0-9-]+)["'](?=\s*(?:$|[}:]))/g,
+      )) {
+        if (code) codes.add(code);
+      }
+    }
+  }
+  assert.deepEqual(
+    [...codes].filter(
+      (code) => classifyStop({ code }, 100).code === "unknown-stop",
+    ),
+    [],
+  );
+});
+
+test("Workplace distinguishes a recovery deadline from the original hold", () => {
+  const expired = failureGuide("recovery-deadline-passed");
+  assert.equal(expired.fix, "investigate");
+  assert.match(expired.summary, /期限を過ぎた/);
+  assert.equal(failureGuide("rate-limit"), failureGuide("rate-limited"));
+});
 
 test("every known Task failure has a guide", () => {
   const tasks = readFileSync(

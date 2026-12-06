@@ -158,23 +158,13 @@ test("correlates provider failures with the earlier allow decision in the same s
   for (const outcome of [
     finished,
     { ...finished, result: "timeout" as const },
-    {
-      ...finished,
-      result: "timeout" as const,
-      endReason: "idle-timeout" as const,
-    },
-    {
-      ...finished,
-      result: "connected" as const,
-      endReason: "idle-timeout" as const,
-    },
   ]) {
     assert.deepEqual(classify([decided, outcome]), {
       kind: "network-transient",
       evidence: {
         servfail: 0,
-        connectFailed: outcome.endReason === "idle-timeout" ? 0 : 1,
-        idleTimeouts: outcome.endReason === "idle-timeout" ? 1 : 0,
+        connectFailed: 1,
+        idleTimeouts: 0,
         window: { fromMs: end - 30_000, toMs: end },
       },
     });
@@ -204,6 +194,25 @@ test("correlates provider failures with the earlier allow decision in the same s
       kind: "not-transient",
       reason: "no-network-failure",
     });
+});
+
+test("idle timeouts alone do not establish a transient network failure", () => {
+  for (const result of ["connected", "timeout"] as const) {
+    const idle = { ...finished, result, endReason: "idle-timeout" } as const;
+    assert.deepEqual(classify([decided, idle]), {
+      kind: "not-transient",
+      reason: "no-network-failure",
+    });
+    assert.deepEqual(classify([dns, decided, idle]), {
+      kind: "network-transient",
+      evidence: {
+        servfail: 1,
+        connectFailed: 0,
+        idleTimeouts: 1,
+        window: { fromMs: end - 30_000, toMs: end },
+      },
+    });
+  }
 });
 
 test("quarantine, mismatched invocation, and unreadable evidence fail closed", () => {

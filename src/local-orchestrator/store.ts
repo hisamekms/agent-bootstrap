@@ -9,6 +9,11 @@ import { goalAcceptanceTask, type NextTaskSource } from "./next-task.ts";
 import {
   beginCheckRun,
   beginV2Stage,
+  finishV2RecoveryWait,
+  resetV2RecoveryBudget,
+  v2RecoveryWait,
+  v2RecordedRecoveryUsage,
+  waitingV2TaskIds,
   completeV2Goal,
   goalWorkflow,
   initV2Task,
@@ -2533,11 +2538,15 @@ export class OrchestratorStore {
       const state = v2Task(db, this.#taskId(identifier(taskId)));
       const mergedObservation = state && v2HeldMerge(db, state);
       const checkApproval = state && v2CheckApprovalRequest(db, state);
+      const recoveryWait = state && v2RecoveryWait(db, state);
+      const recoveryUsage = state && v2RecordedRecoveryUsage(db, state.taskId);
       return (
         state && {
           ...state,
           ...(mergedObservation && { mergedObservation }),
           ...(checkApproval && { checkApproval }),
+          ...(recoveryWait && { recoveryWait }),
+          ...(recoveryUsage && { recoveryUsage }),
           ...(state.stage === "merge-queue" && {
             mergeReady:
               !state.holdReason &&
@@ -2813,6 +2822,23 @@ export class OrchestratorStore {
         ...(recheck && { checkDigest: null, patchId: null }),
       });
     }
+    const wait = v2RecoveryWait(db, current);
+    if (wait) {
+      const now = Date.parse(audit.at);
+      finishV2RecoveryWait(
+        db,
+        audit,
+        taskId,
+        wait,
+        now,
+        now < wait.stop.deadlineMs ? "operator-cancelled" : "operator-resumed",
+      );
+    }
+    if (
+      current.holdReason === "task-budget" ||
+      current.holdReason === "stage-retry-limit"
+    )
+      resetV2RecoveryBudget(db, audit, taskId, current.holdReason);
     const resetSession =
       stage === "implement" &&
       (current.holdReason === "credential-leak" ||
@@ -2849,6 +2875,16 @@ export class OrchestratorStore {
         startableV2TaskIds(db, this.#maxActiveTasksPerGoal),
       );
     });
+  }
+
+  waitingV2Tasks() {
+    return this.workflowRead((db) =>
+      waitingV2TaskIds(db).flatMap(({ taskId }) => {
+        const state = v2Task(db, taskId);
+        const wait = state && v2RecoveryWait(db, state);
+        return state && wait ? [{ state, wait }] : [];
+      }),
+    );
   }
 
   nextRetryableV2Plan(before: string) {

@@ -5439,18 +5439,92 @@ function checkApprovalControls(
   channel: OperatorRequest,
   refresh: () => void,
 ) {
-  const request = task.workflow?.checkApproval;
+  const workflow = task.workflow;
+  if (!workflow) return;
+  const resumeControls = (label: string) => {
+    const feedback = textElement("p", "", "meta");
+    feedback.setAttribute("role", "status");
+    const resume = action(label, `recovery-resume:${task.id}`, () => {
+      resume.disabled = true;
+      void channel
+        .request("task.review", {
+          id: task.id,
+          revision: workflow.revision,
+          action: "resume",
+        })
+        .then(refresh, (error: unknown) => {
+          feedback.textContent =
+            error instanceof Error ? error.message : "操作に失敗しました";
+          resume.disabled = false;
+        });
+    });
+    return [resume, feedback];
+  };
+  const wait = workflow.recoveryWait;
+  if (wait) {
+    const { condition, deadlineMs } = wait.stop;
+    return group(
+      "section",
+      "card stack",
+      sectionTitle("自動再開を待っています"),
+      facts([
+        ["待機開始", new Date(wait.startedAtMs).toLocaleString()],
+        [
+          "再開条件",
+          condition.kind === "time"
+            ? new Date(condition.retryAtMs).toLocaleString()
+            : "ホストが通信の復旧を確認",
+        ],
+        ["待機期限", new Date(deadlineMs).toLocaleString()],
+      ]),
+      ...resumeControls("待機を解除して再開"),
+    );
+  }
+  const request = workflow.checkApproval;
   if (!request) {
-    const hold = task.workflow?.holdReason;
+    const hold = workflow.holdReason;
+    if (hold === "host-check-required" && task.hostCheckJob?.taskId === task.id)
+      return;
     if (hold === "host-check-required")
       return textElement(
         "p",
         "ホストでの検査が必要です。実行機能は後続の PR で追加されます。",
         "meta",
       );
-    return hold && task.workflow?.stage === "check"
-      ? textElement("p", `検査を保留中 (${hold})`, "meta")
-      : undefined;
+    if (!hold) return;
+    const guide = failureGuide(hold);
+    const message =
+      hold === task.failure?.code
+        ? []
+        : [
+            textElement(
+              "p",
+              `${guide.summary} (${hold})。 ${guide.why}`,
+              "meta",
+            ),
+          ];
+    const atBudgetLimit =
+      hold === "task-budget" || hold === "stage-retry-limit";
+    if (!atBudgetLimit && hold !== "recovery-deadline-passed")
+      return message[0];
+    const usage = workflow.recoveryUsage;
+    return group(
+      "section",
+      "card stack",
+      ...message,
+      ...(usage && atBudgetLimit
+        ? [
+            facts([
+              ["自動回復の試行回数", usage.attempts.toLocaleString()],
+              [
+                "自動回復の経過時間",
+                `${Math.floor(usage.elapsedMs / 1_000).toLocaleString()} 秒`,
+              ],
+            ]),
+          ]
+        : []),
+      ...resumeControls("再開"),
+    );
   }
   const feedback = textElement("p", "", "meta");
   feedback.setAttribute("role", "status");
