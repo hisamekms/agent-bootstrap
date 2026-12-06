@@ -4,6 +4,7 @@ import {
   matchesAnswer,
   objectField,
   stringField,
+  toTransportSchema,
 } from "./policy-answer-schema.ts";
 import type { AnswerValue } from "./policy-answer-schema.ts";
 import { sameRecoveryCause } from "./stop-reasons.ts";
@@ -27,6 +28,11 @@ export const investigatorAnswerSchema = objectField({
   ),
   recommended: enumField("executor-fix", "replan", "retry-stage", "human"),
 });
+
+/** Pass this schema to `--json-schema`. The host parser always enforces the full bounds. */
+export const investigatorAnswerTransportSchema = toTransportSchema(
+  investigatorAnswerSchema,
+);
 
 export type Diagnosis = AnswerValue<typeof investigatorAnswerSchema>;
 export type DiagnosisResult =
@@ -138,14 +144,8 @@ export function routeDiagnosis(
     return { action: "human", reason: stop.code };
   if (state.taskBudgetExhausted)
     return { action: "human", reason: "task-budget" };
-  if (state.roundTrips >= state.roundTripLimit)
-    return { action: "human", reason: "round-trip-limit" };
   if (state.collisions >= state.collisionLimit)
     return { action: "human", reason: "collision-limit" };
-  if (state.consecutiveReplans >= 2)
-    return { action: "human", reason: "replan-limit" };
-  if (state.stageRetries >= state.stageRetryLimit)
-    return { action: "human", reason: "stage-retry-limit" };
   if (stop?.kind === "recoverable")
     return { action: "use-resume-policy", reason: "recoverable-stop" };
 
@@ -176,16 +176,22 @@ export function routeDiagnosis(
 
   switch (diagnosis.recommended) {
     case "executor-fix":
+      if (state.roundTrips >= state.roundTripLimit)
+        return { action: "human", reason: "round-trip-limit" };
       return {
         action: "executor-fix",
         reason: "recommended-executor-fix",
         roundTrips: state.roundTrips + 1,
       };
     case "replan":
+      if (state.consecutiveReplans >= 2)
+        return { action: "human", reason: "replan-limit" };
       return state.mayReplaceTask
         ? { action: "replan", reason: "recommended-replan" }
         : { action: "human", reason: "replacement-requires-human" };
     case "retry-stage":
+      if (state.stageRetries >= state.stageRetryLimit)
+        return { action: "human", reason: "stage-retry-limit" };
       return {
         action: "retry-stage",
         reason: "recommended-retry-stage",

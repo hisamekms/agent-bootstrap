@@ -427,16 +427,22 @@ export interface GoalNoteSliceContext {
 }
 
 type QaEntry = GoalNoteSections["qa"][number];
-type NonQuestionSection = Exclude<GoalNoteSection, "qa">;
+type OtherSection = Exclude<GoalNoteSection, "qa" | "decisions">;
 
 type GoalNoteRecord =
   | {
-      [K in NonQuestionSection]: {
+      [K in OtherSection]: {
         readonly section: K;
         readonly entry: GoalNoteSections[K][number];
         readonly treatment: "context" | "data";
       };
-    }[NonQuestionSection]
+    }[OtherSection]
+  | {
+      readonly section: "decisions";
+      readonly entry: GoalNoteSections["decisions"][number];
+      readonly authority: "human" | "ai";
+      readonly treatment: "context";
+    }
   | {
       readonly section: "qa";
       readonly part: "question";
@@ -476,7 +482,14 @@ export function sliceForActor(
     });
   }
   for (const entry of content.decisions) {
-    records.push({ section: "decisions", treatment: "context", entry });
+    records.push({
+      section: "decisions",
+      treatment: "context",
+      authority: isAuthor(entry.provenance, "human", "canonical")
+        ? "human"
+        : "ai",
+      entry,
+    });
   }
   for (const entry of content.qa) {
     if (

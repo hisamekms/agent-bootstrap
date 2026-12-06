@@ -75,9 +75,9 @@ const routes: readonly [
   DiagnosisDecision,
 ][] = [
   [
-    "counts Executor round trip",
+    "counts Executor round trip with unrelated limits reached",
     fix,
-    {},
+    { consecutiveReplans: 2, stageRetries: 1 },
     {
       action: "executor-fix",
       reason: "recommended-executor-fix",
@@ -85,9 +85,9 @@ const routes: readonly [
     },
   ],
   [
-    "accepts a second replan",
+    "accepts a second replan with unrelated limits reached",
     replan,
-    { consecutiveReplans: 1 },
+    { consecutiveReplans: 1, roundTrips: 3, stageRetries: 1 },
     { action: "replan", reason: "recommended-replan" },
   ],
   [
@@ -103,9 +103,9 @@ const routes: readonly [
     { action: "human", reason: "replacement-requires-human" },
   ],
   [
-    "allows stage retry in budget",
+    "allows stage retry with unrelated limits reached",
     retry,
-    {},
+    { consecutiveReplans: 2, roundTrips: 3 },
     {
       action: "retry-stage",
       reason: "recommended-retry-stage",
@@ -128,21 +128,36 @@ const routes: readonly [
     { action: "human", reason: "hard-stop" },
   ],
   [
+    "checks human-only stops ahead of action limits",
+    replan,
+    {
+      consecutiveReplans: 2,
+      stop: { kind: "human-only", code: "scope-change" },
+    },
+    { action: "human", reason: "human-only-stop" },
+  ],
+  [
+    "honors an existing budget-exhausted stop ahead of the recommendation",
+    retry,
+    { stop: { kind: "budget-exhausted", code: "round-trip-limit" } },
+    { action: "human", reason: "round-trip-limit" },
+  ],
+  [
     "checks total budget before routing",
     fix,
     { taskBudgetExhausted: true },
     { action: "human", reason: "task-budget" },
   ],
   [
-    "checks round trips ahead of routing",
-    replan,
+    "bounds Executor round trips",
+    fix,
     { roundTrips: 3 },
     { action: "human", reason: "round-trip-limit" },
   ],
   [
     "checks Collisions ahead of routing",
     fix,
-    { collisions: 3 },
+    { collisions: 3, roundTrips: 3 },
     { action: "human", reason: "collision-limit" },
   ],
   [

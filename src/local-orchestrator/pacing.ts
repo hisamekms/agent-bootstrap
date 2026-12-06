@@ -19,8 +19,10 @@ export interface PacingSnapshot {
   readonly maxWaitMs?: number;
   /** Host queue order. Apply each result before arbitrating the next candidate. */
   readonly pending: readonly PacingCandidate[];
-  /** Tasks already started and still active, including Tasks on hold. */
+  /** Tasks counted toward the per-Goal and global active-Task caps, including Tasks on hold. */
   readonly running: readonly PacingTask[];
+  /** Host-provided VM availability for new starts, independent of the active-Task counts. */
+  readonly vmSlots: { readonly available: number };
   readonly goals: ReadonlyMap<
     string,
     {
@@ -63,7 +65,7 @@ export type PacingDecision =
   | (PacingTask &
       StartIntent & {
         readonly action: "at-capacity";
-        readonly reason: "global-limit" | "goal-limit";
+        readonly reason: "global-limit" | "goal-limit" | "vm-slots";
       });
 
 export function arbitratePacing(snapshot: PacingSnapshot): PacingDecision {
@@ -81,13 +83,16 @@ export function arbitratePacing(snapshot: PacingSnapshot): PacingDecision {
       snapshot.nowMs,
       maxWaitMs,
       snapshot.globalConcurrencyLimit,
+      snapshot.vmSlots.available,
       goalLimit,
       waitingSinceMs,
       deadlineMs,
     ].some((value) => !Number.isSafeInteger(value) || value < 0) ||
     waitingSinceMs > snapshot.nowMs
   ) {
-    throw new RangeError("Invalid pacing time or concurrency limit");
+    throw new RangeError(
+      "Invalid pacing time, concurrency limit, or VM availability",
+    );
   }
   const task = { goalId, taskId };
   if (
@@ -156,6 +161,9 @@ export function arbitratePacing(snapshot: PacingSnapshot): PacingDecision {
   ).length;
   if (goalRunning >= goalLimit) {
     return { ...task, ...intent, action: "at-capacity", reason: "goal-limit" };
+  }
+  if (snapshot.vmSlots.available < 1) {
+    return { ...task, ...intent, action: "at-capacity", reason: "vm-slots" };
   }
   return { ...task, ...intent, action: "start" };
 }

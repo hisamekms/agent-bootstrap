@@ -32,6 +32,7 @@ const base: PacingSnapshot = {
   nowMs: 100,
   pending: [aWaits],
   running: [],
+  vmSlots: { available: 1 },
   goals,
   globalConcurrencyLimit: 2,
 };
@@ -40,7 +41,7 @@ const cases: readonly [string, Partial<PacingSnapshot>, object][] = [
   ["missing target", {}, { action: "start", startReason: "inactive-target" }],
   [
     "active target including a hold",
-    { running: [b] },
+    { running: [b], vmSlots: { available: 0 } },
     {
       action: "wait",
       target: b,
@@ -54,6 +55,15 @@ const cases: readonly [string, Partial<PacingSnapshot>, object][] = [
     { action: "start", startReason: "inactive-target" },
   ],
   [
+    "no VM slots even with no active Tasks",
+    { vmSlots: { available: 0 } },
+    {
+      action: "at-capacity",
+      startReason: "inactive-target",
+      reason: "vm-slots",
+    },
+  ],
+  [
     "wait timeout at exact deadline",
     {
       pending: [{ ...aWaits, waitingSinceMs: 50 }],
@@ -63,7 +73,7 @@ const cases: readonly [string, Partial<PacingSnapshot>, object][] = [
     { action: "start", startReason: "wait-timeout" },
   ],
   [
-    "timeout still respects capacity",
+    "timeout still counts a held Task toward global capacity with a VM slot free",
     {
       pending: [{ ...aWaits, waitingSinceMs: 50 }],
       running: [b],
@@ -92,7 +102,7 @@ const cases: readonly [string, Partial<PacingSnapshot>, object][] = [
     { action: "start", startReason: "planner-failed" },
   ],
   [
-    "invalid Pacing and saturated Goal",
+    "invalid Pacing and a held Task at Goal capacity with a VM slot free",
     {
       pending: [{ ...aWaits, proposal: "invalid-pacing" }],
       running: [{ ...a, taskId: "active-a" }],
@@ -189,6 +199,7 @@ test("Pacing accepts one candidate at a time and pending candidates cannot form 
 for (const override of [
   { globalConcurrencyLimit: NaN },
   { maxWaitMs: -1 },
+  { vmSlots: { available: -1 } },
   { pending: [{ ...aWaits, waitingSinceMs: base.nowMs + 1 }] },
 ]) {
   test("Pacing refuses invalid snapshot configuration", () => {

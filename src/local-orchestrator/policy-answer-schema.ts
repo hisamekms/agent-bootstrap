@@ -69,6 +69,105 @@ export function objectField<
   } as const;
 }
 
+type ObjectAnswerSchema = Extract<AnswerSchema, { type: "object" }>;
+
+interface TransportObjectSchema {
+  readonly type: "object";
+  readonly properties: Readonly<Record<string, TransportSchema>>;
+  readonly required: readonly string[];
+  readonly additionalProperties: false;
+}
+
+type TransportSchema =
+  | TransportObjectSchema
+  | { readonly type: "string" | "integer" | "null" }
+  | { readonly type: "string"; readonly enum: readonly string[] }
+  | {
+      readonly type: "array";
+      readonly items: TransportSchema;
+      readonly maxItems: number;
+    };
+
+type FieldVariant = Exclude<AnswerSchema, { anyOf: readonly AnswerSchema[] }>;
+
+function fieldVariants(schema: AnswerSchema): readonly FieldVariant[] {
+  return "anyOf" in schema ? schema.anyOf.flatMap(fieldVariants) : [schema];
+}
+
+function isNullVariant(schema: FieldVariant): boolean {
+  return "type" in schema && schema.type === "null";
+}
+
+function transportObject(
+  variants: readonly ObjectAnswerSchema[],
+): TransportObjectSchema {
+  const fields = new Map<string, FieldVariant[]>();
+  for (const variant of variants) {
+    for (const [name, schema] of Object.entries(variant.properties)) {
+      const alternatives = fields.get(name) ?? [];
+      alternatives.push(...fieldVariants(schema));
+      fields.set(name, alternatives);
+    }
+  }
+  const required: string[] = [];
+  const properties = Object.fromEntries(
+    Array.from(fields, ([name, alternatives]) => {
+      if (
+        variants.every((variant) => variant.required.includes(name)) &&
+        !alternatives.some(isNullVariant)
+      ) {
+        required.push(name);
+      }
+      return [name, transportField(alternatives)];
+    }),
+  );
+  return { type: "object", properties, required, additionalProperties: false };
+}
+
+function transportField(
+  alternatives: readonly FieldVariant[],
+): TransportSchema {
+  const variants = alternatives.filter((schema) => !isNullVariant(schema));
+  if (variants.length === 0) return { type: "null" };
+  if (variants.every((schema) => "enum" in schema)) {
+    return {
+      type: "string",
+      enum: [...new Set(variants.flatMap((schema) => schema.enum))],
+    };
+  }
+  if (
+    variants.every((schema) => "type" in schema && schema.type === "object")
+  ) {
+    return transportObject(variants);
+  }
+  if (variants.every((schema) => "type" in schema && schema.type === "array")) {
+    return {
+      type: "array",
+      items: transportField(
+        variants.flatMap((schema) => fieldVariants(schema.items)),
+      ),
+      maxItems: Math.max(...variants.map((schema) => schema.maxItems)),
+    };
+  }
+  const first = variants[0];
+  if (
+    first &&
+    "type" in first &&
+    (first.type === "string" || first.type === "integer") &&
+    variants.every((schema) => "type" in schema && schema.type === first.type)
+  ) {
+    return { type: first.type };
+  }
+  throw new TypeError("Incompatible answer schema variants for transport");
+}
+
+/** Derive a CLI object schema using the supported transport keywords. */
+export function toTransportSchema(
+  schema: ObjectAnswerSchema,
+): TransportObjectSchema {
+  return transportObject([schema]);
+}
+
 function matches(schema: AnswerSchema, value: unknown): boolean {
   if ("anyOf" in schema)
     return schema.anyOf.some((variant) => matches(variant, value));

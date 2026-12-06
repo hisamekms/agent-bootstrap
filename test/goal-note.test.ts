@@ -126,6 +126,25 @@ function create(input: unknown = notes) {
   return result.note;
 }
 
+test("rendered Reviewer decisions identify human and AI authority", () => {
+  const rendered = renderGoalNote(sliceForActor(create(), "reviewer"));
+  const decisions = rendered
+    .split("\n")
+    .slice(2, 4)
+    .map((line) => JSON.parse(line));
+  assert.deepEqual(
+    decisions.map(({ section, authority, entry }) => ({
+      section,
+      authority,
+      text: entry.text,
+    })),
+    [
+      { section: "decisions", authority: "human", text: "One repository" },
+      { section: "decisions", authority: "ai", text: "Reuse helper" },
+    ],
+  );
+});
+
 const actorCases = [
   [
     "planner",

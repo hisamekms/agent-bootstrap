@@ -4,6 +4,7 @@ import {
   matchesAnswer,
   objectField,
   stringField,
+  toTransportSchema,
 } from "./policy-answer-schema.ts";
 import type { AnswerValue } from "./policy-answer-schema.ts";
 
@@ -63,8 +64,12 @@ export const plannerAnswerSchema = objectField({
         kind: enumField("complete"),
         evidence: arrayField(evidence, 64, 1),
       }),
-      objectField({ kind: enumField("answer"), answer: text }),
-      objectField({ kind: enumField("escalate"), reason: text }),
+      objectField({ kind: enumField("answer"), questionId: id, answer: text }),
+      objectField({
+        kind: enumField("escalate"),
+        questionId: id,
+        reason: text,
+      }),
       objectField({
         kind: enumField("withdraw-and-next"),
         taskId: id,
@@ -74,6 +79,10 @@ export const plannerAnswerSchema = objectField({
     ],
   },
 });
+
+/** Pass this schema to `--json-schema`. The host parser always enforces the full bounds. */
+export const plannerAnswerTransportSchema =
+  toTransportSchema(plannerAnswerSchema);
 
 type PlannerAnswerEnvelope = AnswerValue<typeof plannerAnswerSchema>;
 /** The validated decision with its context fields available directly to callers. */
@@ -96,7 +105,7 @@ export function parsePlannerAnswer(
   let value = input;
   if (typeof input === "string") {
     // Bound the raw transport independently of the decoded field limits.
-    if (Buffer.byteLength(input) > 32 * 1024 * 1024)
+    if (Buffer.byteLength(input) > 1024 * 1024)
       return { ok: false, error: "invalid-answer" };
     try {
       value = JSON.parse(input);

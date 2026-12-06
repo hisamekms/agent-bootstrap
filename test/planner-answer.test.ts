@@ -1,10 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { investigatorAnswerSchema } from "../src/local-orchestrator/investigator.ts";
+import { CLAUDE_ANSWER_SCHEMAS } from "../src/claude-code.ts";
+import {
+  investigatorAnswerSchema,
+  investigatorAnswerTransportSchema,
+  parseDiagnosis,
+} from "../src/local-orchestrator/investigator.ts";
 import {
   parsePlannerAnswer,
   plannerAnswerSchema,
+  plannerAnswerTransportSchema,
 } from "../src/local-orchestrator/planner-answer.ts";
+import {
+  objectField,
+  stringField,
+  toTransportSchema,
+} from "../src/local-orchestrator/policy-answer-schema.ts";
 
 const context = { readNoteVersion: 2, triggerEventId: "event-1" };
 const envelope = (decision: object) => ({ ...context, decision });
@@ -31,6 +42,16 @@ const complete = {
     },
   ],
 };
+const answer = {
+  kind: "answer",
+  questionId: "question-1",
+  answer: "Reuse the helper",
+};
+const escalation = {
+  kind: "escalate",
+  questionId: "question-2",
+  reason: "Scope decision",
+};
 
 for (const decision of [
   next,
@@ -46,8 +67,8 @@ for (const decision of [
     ],
   },
   complete,
-  { kind: "answer", answer: "Reuse the helper" },
-  { kind: "escalate", reason: "Scope decision" },
+  answer,
+  escalation,
   { ...next, kind: "withdraw-and-next", taskId: "old-task" },
 ] as const) {
   const taskCount =
@@ -57,6 +78,7 @@ for (const decision of [
       ok: true,
       answer: { ...context, ...decision },
     });
+    assertTransportShape(plannerAnswerTransportSchema, envelope(decision));
   });
 }
 
@@ -99,6 +121,22 @@ const bad = [
   ],
   ["empty evidence", envelope({ ...complete, evidence: [] })],
   [
+    "answer without question ID",
+    envelope({ kind: "answer", answer: answer.answer }),
+  ],
+  [
+    "escalation without question ID",
+    envelope({ kind: "escalate", reason: escalation.reason }),
+  ],
+  [
+    "answer with oversized question ID",
+    envelope({ ...answer, questionId: "x".repeat(257) }),
+  ],
+  [
+    "escalation with blank question ID",
+    envelope({ ...escalation, questionId: " " }),
+  ],
+  [
     "empty references",
     envelope({ ...complete, evidence: [{ criterionId: "a", refs: [] }] }),
   ],
@@ -127,7 +165,7 @@ for (const [name, input, error = "invalid-answer"] of bad) {
   });
 }
 
-test("Planner and Investigator schemas serialize as object-root schemas for the model CLI", () => {
+test("Planner and Investigator full schemas retain their object roots and variant constraints", () => {
   for (const schema of [plannerAnswerSchema, investigatorAnswerSchema]) {
     assert.equal(schema.type, "object");
     assert.deepEqual(JSON.parse(JSON.stringify(schema)), schema);
@@ -145,6 +183,118 @@ test("Planner and Investigator schemas serialize as object-root schemas for the 
     assert.equal(Object.hasOwn(variant.properties, "readNoteVersion"), false);
     assert.equal(Object.hasOwn(variant.properties, "triggerEventId"), false);
   }
+});
+
+test("Planner limits raw answers to 1 MiB of UTF-8", () => {
+  const decision = { ...answer, answer: "回答" };
+  const json = JSON.stringify(envelope(decision));
+  const limit = 1024 * 1024;
+  const atLimit = json.padEnd(limit - Buffer.byteLength(json) + json.length);
+  assert.equal(Buffer.byteLength(atLimit), limit);
+  assert.deepEqual(parsePlannerAnswer(atLimit), {
+    ok: true,
+    answer: { ...context, ...decision },
+  });
+  assert.deepEqual(parsePlannerAnswer(atLimit + " "), {
+    ok: false,
+    error: "invalid-answer",
+  });
+});
+
+function collectKeywords(schema: unknown, keywords: Set<string>): void {
+  assert.ok(schema && typeof schema === "object");
+  Object.keys(schema).forEach((key) => keywords.add(key));
+  if ("properties" in schema) {
+    assert.ok(schema.properties && typeof schema.properties === "object");
+    for (const field of Object.values(schema.properties))
+      collectKeywords(field, keywords);
+  }
+  if ("items" in schema) collectKeywords(schema.items, keywords);
+}
+
+type TransportSchema = ReturnType<
+  typeof toTransportSchema
+>["properties"][string];
+
+function assertTransportShape(schema: TransportSchema, value: unknown): void {
+  if (schema.type === "object") {
+    assert.ok(value && typeof value === "object");
+    for (const name of schema.required)
+      assert.ok(Object.hasOwn(value, name), name);
+    for (const [name, field] of Object.entries(value)) {
+      const property = schema.properties[name];
+      assert.ok(Object.hasOwn(schema.properties, name) && property, name);
+      assertTransportShape(property, field);
+    }
+  } else if (schema.type === "array") {
+    assert.ok(Array.isArray(value) && value.length <= schema.maxItems);
+    for (const item of value) assertTransportShape(schema.items, item);
+  } else if ("enum" in schema) {
+    assert.ok(typeof value === "string" && schema.enum.includes(value));
+  }
+}
+
+test("transport schemas use only Claude CLI keywords", () => {
+  const supported = new Set<string>();
+  for (const json of Object.values(CLAUDE_ANSWER_SCHEMAS)) {
+    collectKeywords(JSON.parse(json), supported);
+  }
+  const used = new Set<string>();
+  for (const schema of [
+    plannerAnswerTransportSchema,
+    investigatorAnswerTransportSchema,
+  ]) {
+    assert.equal(schema.type, "object");
+    collectKeywords(JSON.parse(JSON.stringify(schema)), used);
+  }
+  assert.deepEqual(
+    [...used].filter((keyword) => !supported.has(keyword)),
+    [],
+  );
+
+  const decision = plannerAnswerTransportSchema.properties.decision;
+  assert.ok(decision?.type === "object");
+  assert.deepEqual(decision.required, ["kind"]);
+  assert.equal(decision.additionalProperties, false);
+  assert.deepEqual(decision.properties.kind, {
+    type: "string",
+    enum: ["next", "complete", "answer", "escalate", "withdraw-and-next"],
+  });
+
+  const diagnosis = {
+    class: "flaky",
+    evidence: [{ kind: "check-run", ref: "check-1" }],
+    recommended: "retry-stage",
+  };
+  assert.equal(parseDiagnosis(diagnosis).ok, true);
+  assertTransportShape(investigatorAnswerTransportSchema, diagnosis);
+});
+
+test("transport schema represents a nullable object alternative as an optional property", () => {
+  assert.deepEqual(
+    toTransportSchema(
+      objectField({
+        id: stringField(256),
+        response: {
+          anyOf: [objectField({ text: stringField(4096) }), { type: "null" }],
+        },
+      }),
+    ),
+    {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        response: {
+          type: "object",
+          properties: { text: { type: "string" } },
+          required: ["text"],
+          additionalProperties: false,
+        },
+      },
+      required: ["id"],
+      additionalProperties: false,
+    },
+  );
 });
 
 test("Planner rejects non-JSON object properties without invoking getters", () => {
