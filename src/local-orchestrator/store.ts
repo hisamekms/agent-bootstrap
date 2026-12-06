@@ -2354,6 +2354,8 @@ export class OrchestratorStore {
     }
   }
 
+  // allowBusyAtStart is only for record-only writes. Never pass it for a
+  // privileged write or for an audit write that a side effect depends on.
   #write<T>(write: (at: string) => T, allowBusyAtStart = false): T {
     if (this.#closed) throw new OrchestratorStoreError("closed");
     if (this.#writeFailed || this.#changingGoalBranch)
