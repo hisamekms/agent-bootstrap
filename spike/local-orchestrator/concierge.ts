@@ -22,6 +22,7 @@ import {
   DEFAULT_CONCIERGE_LIFETIME_MINUTES,
   loadConfig,
   readLayer,
+  resolvedChecks,
 } from "../../src/config/layers.ts";
 import { ActorConfigError, ConfigError } from "../../src/config/messages.ts";
 import { MsbHomeError, requireMsbHome } from "../../src/config/msb-home.ts";
@@ -221,6 +222,20 @@ export function conciergeFailure(stage: string, error: unknown): string {
         : "Check the pinned runtime with agent-bootstrap doctor.",
     );
   return message;
+}
+
+export function recordWorkplaceCheckConfiguration(
+  store: Pick<OrchestratorStore, "recordCheckConfiguration">,
+  layers: Pick<ReturnType<typeof loadConfig>, "config" | "approved">,
+  log: (message: string) => void = console.error,
+): void {
+  const checks = resolvedChecks(layers);
+  if (!checks) return;
+  try {
+    store.recordCheckConfiguration(checks, layers.approved?.commit);
+  } catch {
+    log("checks-configuration-record-failed");
+  }
 }
 
 async function main(args: readonly string[]) {
@@ -569,6 +584,8 @@ async function launchConcierge(
         () => readLiveBase?.() ?? localMainCommit(repoRoot, true),
         verificationConfig?.profile,
       );
+    store?.configureWorkflow(layers.config.workflow ?? "v1");
+    if (workplace && store) recordWorkplaceCheckConfiguration(store, layers);
     console.log(`Audit database ${displayedAuditPath}`);
     if (!volumeShell && !workplace)
       console.log(

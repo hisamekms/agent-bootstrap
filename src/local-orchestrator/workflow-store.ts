@@ -1,0 +1,814 @@
+import { createHash, randomUUID } from "node:crypto";
+import {
+  CHECK_CONFIG_BYTES,
+  CHECK_MODES,
+  CHECK_WHEN,
+  CHECK_WHERE,
+  checksConfigJson,
+  checksDigest,
+  type CheckWhen,
+  type CheckWhere,
+  type ResolvedChecks,
+} from "./checks.ts";
+import {
+  canonicalJson,
+  contentDigest,
+  ContractError,
+  gitCommit,
+  identifier,
+  integer,
+  oneOf,
+  scopePath,
+  string,
+  verificationStepName,
+} from "./model.ts";
+import type { Connection } from "./store.ts";
+
+export const WORKFLOWS = ["v1", "v2"] as const;
+export type Workflow = (typeof WORKFLOWS)[number];
+const stages = [
+  "plan",
+  "implement",
+  "check",
+  "ai-review",
+  "human-review",
+  "merge-queue",
+  "done",
+  "withdrawn",
+] as const;
+const candidateStages: readonly Stage[] = [
+  "human-review",
+  "merge-queue",
+  "done",
+];
+type Stage = (typeof stages)[number];
+const stagesWithoutBase: readonly Stage[] = ["plan", "withdrawn"];
+const terminalStages: readonly Stage[] = ["done", "withdrawn"];
+const footprintKinds = ["predicted", "actual"] as const;
+const pacingActions = ["start", "wait", "start-with-caution"] as const;
+const pacingRules = [
+  "accepted",
+  "no-planner",
+  "fallback-invalid",
+  "fallback-failed",
+  "wait-target-idle",
+  "wait-timeout",
+] as const;
+const overlaps = ["high", "mid", "low"] as const;
+const finishedStatuses = [
+  "passed",
+  "failed",
+  "timed-out",
+  "error",
+  "interrupted",
+  "skipped",
+] as const;
+const maxPaths = 1024;
+const maxPathListBytes = 256 * 1024;
+const maxResultBytes = 4096;
+const maxInteger = Number.MAX_SAFE_INTEGER;
+const branchPattern = /^lo\/task-[0-9a-f]{8}$/;
+const holdPattern = /^[a-z0-9-]{1,64}$/;
+const digestPattern = /^[0-9a-f]{64}$/;
+
+function sqlList(values: readonly string[]) {
+  return values.map((value) => `'${value}'`).join(", ");
+}
+
+function hexCheck(column: string, lengths: string) {
+  return `length(${column}) IN (${lengths}) AND instr(${column}, char(0)) = 0 AND ${column} NOT GLOB '*[^0-9a-f]*'`;
+}
+
+function shortTextCheck(column: string) {
+  return `length(${column}) BETWEEN 1 AND 200 AND instr(${column}, char(0)) = 0`;
+}
+
+function appendOnly(table: string, id: string, update = true, unique?: string) {
+  return `
+    ${
+      update
+        ? `CREATE TRIGGER IF NOT EXISTS ${table}_no_update BEFORE UPDATE ON ${table}
+      BEGIN SELECT RAISE(ABORT, 'append-only'); END;`
+        : ""
+    }
+    CREATE TRIGGER IF NOT EXISTS ${table}_no_delete BEFORE DELETE ON ${table}
+      BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+    CREATE TRIGGER IF NOT EXISTS ${table}_no_replace BEFORE INSERT ON ${table}
+      WHEN EXISTS (SELECT 1 FROM ${table} WHERE ${id} = NEW.${id} OR rowid = NEW.rowid${unique ? ` OR ${unique} = NEW.${unique}` : ""})
+      BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+  `;
+}
+
+export const workflowSchema = `
+  CREATE TABLE IF NOT EXISTS goal_workflows (
+    goal_id TEXT PRIMARY KEY REFERENCES goals(id),
+    workflow TEXT NOT NULL CHECK (workflow IN (${sqlList(WORKFLOWS)})),
+    at TEXT NOT NULL
+  ) STRICT;
+  ${appendOnly("goal_workflows", "goal_id")}
+
+  CREATE TABLE IF NOT EXISTS task_stages (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id),
+    goal_id TEXT NOT NULL REFERENCES goals(id),
+    stage TEXT NOT NULL CHECK (stage IN (${sqlList(stages)})),
+    hold_reason TEXT CHECK (hold_reason IS NULL OR
+      (length(hold_reason) BETWEEN 1 AND 64 AND instr(hold_reason, char(0)) = 0
+        AND hold_reason <> 'undefined' AND hold_reason NOT GLOB '*[^a-z0-9-]*')),
+    branch TEXT UNIQUE CHECK (branch IS NULL OR
+      (length(branch) = 16 AND instr(branch, char(0)) = 0 AND branch GLOB 'lo/task-${"[0-9a-f]".repeat(8)}')),
+    base_main_commit TEXT CHECK (${hexCheck("base_main_commit", "40, 64")}),
+    candidate_commit TEXT CHECK (${hexCheck("candidate_commit", "40, 64")}),
+    candidate_digest TEXT CHECK (${shortTextCheck("candidate_digest")}),
+    patch_id TEXT CHECK (${shortTextCheck("patch_id")}),
+    journal_attempt INTEGER NOT NULL DEFAULT 0 CHECK (journal_attempt BETWEEN 0 AND 64),
+    pr_number INTEGER CHECK (pr_number IS NULL OR pr_number > 0),
+    round_trips INTEGER NOT NULL DEFAULT 0 CHECK (round_trips >= 0),
+    collisions INTEGER NOT NULL DEFAULT 0 CHECK (collisions >= 0),
+    work_session_id TEXT CHECK (${shortTextCheck("work_session_id")}),
+    check_digest TEXT CHECK (${hexCheck("check_digest", "64")}),
+    revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+    updated_at TEXT NOT NULL,
+    CHECK (stage IN (${sqlList(stagesWithoutBase)}) OR base_main_commit IS NOT NULL),
+    CHECK (stage NOT IN (${sqlList(candidateStages)}) OR candidate_commit IS NOT NULL)
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS task_stages_goal_stage ON task_stages(goal_id, stage);
+  ${appendOnly("task_stages", "task_id", false, "branch")}
+  CREATE TRIGGER IF NOT EXISTS task_stages_revision_update BEFORE UPDATE ON task_stages
+    WHEN NEW.revision <> OLD.revision + 1 OR NEW.task_id IS NOT OLD.task_id
+      OR NEW.goal_id IS NOT OLD.goal_id OR NEW.rowid IS NOT OLD.rowid
+    BEGIN SELECT RAISE(ABORT, 'invalid stage update'); END;
+  CREATE TRIGGER IF NOT EXISTS task_stages_no_branch_replace BEFORE UPDATE ON task_stages
+    WHEN NEW.branch IS NOT OLD.branch AND EXISTS (
+      SELECT 1 FROM task_stages WHERE branch = NEW.branch AND rowid <> OLD.rowid
+    )
+    BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+
+  CREATE TABLE IF NOT EXISTS check_configs (
+    digest TEXT PRIMARY KEY CHECK (${hexCheck("digest", "64")}),
+    definitions_json TEXT NOT NULL CHECK (json_valid(definitions_json) AND
+      length(CAST(definitions_json AS BLOB)) <= ${CHECK_CONFIG_BYTES}),
+    sources_json TEXT NOT NULL CHECK (json_valid(sources_json)),
+    approved_commit TEXT CHECK (${hexCheck("approved_commit", "40, 64")}),
+    first_seen_at TEXT NOT NULL
+  ) STRICT;
+  ${appendOnly("check_configs", "digest")}
+
+  CREATE TABLE IF NOT EXISTS footprints (
+    id INTEGER PRIMARY KEY,
+    goal_id TEXT NOT NULL REFERENCES goals(id),
+    task_id TEXT REFERENCES tasks(id),
+    kind TEXT NOT NULL CHECK (kind IN (${sqlList(footprintKinds)})),
+    commit_oid TEXT CHECK (${hexCheck("commit_oid", "40, 64")}),
+    paths_json TEXT NOT NULL CHECK (json_valid(paths_json) AND json_type(paths_json) = 'array'
+      AND json_array_length(paths_json) <= ${maxPaths}
+      AND length(CAST(paths_json AS BLOB)) <= ${maxPathListBytes}),
+    paths_count INTEGER NOT NULL CHECK (paths_count >= json_array_length(paths_json)),
+    truncated INTEGER NOT NULL CHECK (truncated IN (0, 1)),
+    at TEXT NOT NULL,
+    CHECK (kind = 'predicted' OR (task_id IS NOT NULL AND commit_oid IS NOT NULL))
+  ) STRICT;
+  ${appendOnly("footprints", "id")}
+
+  CREATE TABLE IF NOT EXISTS collisions (
+    id INTEGER PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    base_main_commit TEXT NOT NULL CHECK (${hexCheck("base_main_commit", "40, 64")}),
+    onto_main_commit TEXT NOT NULL CHECK (${hexCheck("onto_main_commit", "40, 64")}),
+    candidate_commit TEXT NOT NULL CHECK (${hexCheck("candidate_commit", "40, 64")}),
+    files_json TEXT NOT NULL CHECK (json_valid(files_json) AND json_type(files_json) = 'array'
+      AND json_array_length(files_json) <= ${maxPaths}
+      AND length(CAST(files_json AS BLOB)) <= ${maxPathListBytes}),
+    files_count INTEGER NOT NULL CHECK (files_count >= json_array_length(files_json)),
+    truncated INTEGER NOT NULL CHECK (truncated IN (0, 1)),
+    extra_round_trips INTEGER NOT NULL DEFAULT 0 CHECK (extra_round_trips >= 0),
+    at TEXT NOT NULL
+  ) STRICT;
+  ${appendOnly("collisions", "id")}
+
+  CREATE TABLE IF NOT EXISTS pacing_decisions (
+    id INTEGER PRIMARY KEY,
+    goal_id TEXT NOT NULL REFERENCES goals(id),
+    task_id TEXT REFERENCES tasks(id),
+    planner_execution_id TEXT REFERENCES executions(id),
+    proposed TEXT CHECK (proposed IN (${sqlList(pacingActions)})),
+    wait_goal_id TEXT REFERENCES goals(id),
+    overlap TEXT CHECK (overlap IN (${sqlList(overlaps)})),
+    impact TEXT CHECK (impact IS NULL OR (length(impact) <= 2000 AND instr(impact, char(0)) = 0)),
+    caution TEXT CHECK (caution IS NULL OR (length(caution) <= 2000 AND instr(caution, char(0)) = 0)),
+    resolved TEXT NOT NULL CHECK (resolved IN (${sqlList(pacingActions)})),
+    rule TEXT NOT NULL CHECK (rule IN (${sqlList(pacingRules)})),
+    waited_ms INTEGER NOT NULL DEFAULT 0,
+    at TEXT NOT NULL
+  ) STRICT;
+  ${appendOnly("pacing_decisions", "id")}
+
+  CREATE TABLE IF NOT EXISTS check_runs (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    check_name TEXT NOT NULL CHECK (length(check_name) BETWEEN 1 AND 64
+      AND instr(check_name, char(0)) = 0 AND check_name GLOB '[a-z0-9]*'
+      AND check_name NOT GLOB '*[^a-z0-9._-]*'),
+    check_digest TEXT CHECK (${hexCheck("check_digest", "64")}),
+    location TEXT NOT NULL CHECK (location IN (${sqlList(CHECK_WHERE)})),
+    mode TEXT NOT NULL CHECK (mode IN (${sqlList(CHECK_MODES)})),
+    point TEXT NOT NULL CHECK (point IN (${sqlList(CHECK_WHEN)})),
+    commit_oid TEXT NOT NULL CHECK (${hexCheck("commit_oid", "40, 64")}),
+    rerun INTEGER NOT NULL DEFAULT 0 CHECK (rerun IN (0, 1)),
+    status TEXT NOT NULL CHECK (status IN (${sqlList(["running", ...finishedStatuses])})),
+    execution_id TEXT REFERENCES executions(id),
+    result_json TEXT CHECK (result_json IS NULL OR (json_valid(result_json) AND
+      length(CAST(result_json AS BLOB)) <= ${maxResultBytes})),
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    CHECK ((finished_at IS NULL) = (status = 'running'))
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS check_runs_task_name ON check_runs(task_id, check_name);
+  ${appendOnly("check_runs", "id", false)}
+  CREATE TRIGGER IF NOT EXISTS check_runs_finish_only BEFORE UPDATE ON check_runs
+    WHEN OLD.status <> 'running' OR NEW.status = 'running'
+      OR NEW.rowid IS NOT OLD.rowid OR NEW.id IS NOT OLD.id OR NEW.task_id IS NOT OLD.task_id
+      OR NEW.check_name IS NOT OLD.check_name OR NEW.check_digest IS NOT OLD.check_digest
+      OR NEW.location IS NOT OLD.location OR NEW.mode IS NOT OLD.mode OR NEW.point IS NOT OLD.point
+      OR NEW.commit_oid IS NOT OLD.commit_oid OR NEW.rerun IS NOT OLD.rerun
+      OR NEW.started_at IS NOT OLD.started_at
+    BEGIN SELECT RAISE(ABORT, 'finish-only'); END;
+`;
+
+type WorkflowEvent =
+  | "goal.workflow-set"
+  | "checks.configured"
+  | "footprint.recorded"
+  | "collision.recorded"
+  | "pacing.resolved"
+  | "check.run-started"
+  | "check.run-finished"
+  | "task.stage-changed";
+
+export interface WorkflowAudit {
+  at: string;
+  append(
+    kind: WorkflowEvent,
+    subject: "goal" | "task" | "project",
+    id: string,
+    data: object,
+  ): void;
+}
+
+function digest64(value: string) {
+  if (!digestPattern.test(value)) throw new ContractError();
+  return value;
+}
+
+function count(value: number) {
+  return integer(value, 0, maxInteger);
+}
+
+function requireTaskGoal(db: Connection, taskId: string, goalId: string) {
+  if (
+    !db
+      .query("SELECT 1 FROM tasks WHERE id = ? AND goal_id = ?")
+      .get(taskId, goalId)
+  )
+    throw new ContractError();
+}
+
+export function goalWorkflow(db: Connection, goalId: string): Workflow {
+  return (
+    db
+      .query<{ workflow: Workflow }>(
+        "SELECT workflow FROM goal_workflows WHERE goal_id = ?",
+      )
+      .get(goalId)?.workflow ?? "v1"
+  );
+}
+
+export function recordGoalWorkflow(
+  db: Connection,
+  audit: WorkflowAudit,
+  goalId: string,
+  workflow: Workflow,
+) {
+  oneOf(workflow, WORKFLOWS);
+  if (
+    db
+      .query("SELECT 1 FROM goal_workflows WHERE goal_id = ?")
+      .get(identifier(goalId))
+  )
+    return false;
+  db.query(
+    "INSERT INTO goal_workflows (goal_id, workflow, at) VALUES (?, ?, ?)",
+  ).run(goalId, workflow, audit.at);
+  audit.append("goal.workflow-set", "goal", goalId, { workflow });
+  return true;
+}
+
+export function recordCheckConfiguration(
+  db: Connection,
+  audit: WorkflowAudit,
+  checks: ResolvedChecks,
+  approvedCommit?: string,
+) {
+  const { digest, definitions } = checks;
+  if (digest64(digest) !== checksDigest(checks)) throw new ContractError();
+  if (db.query("SELECT 1 FROM check_configs WHERE digest = ?").get(digest))
+    return false;
+  const commit =
+    approvedCommit === undefined ? null : gitCommit(approvedCommit);
+  const sources = Object.fromEntries(
+    definitions.map(({ name, source }) => [name, source]),
+  );
+  db.query(
+    `INSERT INTO check_configs
+    (digest, definitions_json, sources_json, approved_commit, first_seen_at) VALUES (?, ?, ?, ?, ?)`,
+  ).run(
+    digest,
+    checksConfigJson(checks),
+    canonicalJson(sources),
+    commit,
+    audit.at,
+  );
+  audit.append("checks.configured", "project", "project", {
+    digest,
+    count: definitions.length,
+    sources,
+    ...(commit && { approvedCommit: commit }),
+  });
+  return true;
+}
+
+type FootprintInput = {
+  goalId: string;
+  paths: readonly string[];
+} & (
+  | { kind: "predicted"; taskId?: string; commit?: string }
+  | { kind: "actual"; taskId: string; commit: string }
+);
+
+function boundedPathJson(paths: readonly string[]) {
+  const encoded: string[] = [];
+  let bytes = 2;
+  for (const path of paths) {
+    const json = JSON.stringify(path);
+    bytes += Buffer.byteLength(json) + Number(encoded.length > 0);
+    if (encoded.length === maxPaths || bytes > maxPathListBytes) break;
+    encoded.push(json);
+  }
+  return {
+    json: `[${encoded.join(",")}]`,
+    truncated: encoded.length < paths.length,
+  };
+}
+
+export function recordFootprint(
+  db: Connection,
+  audit: WorkflowAudit,
+  input: FootprintInput,
+) {
+  const { kind, goalId, taskId, commit } = input;
+  oneOf(kind, footprintKinds);
+  identifier(goalId);
+  if (taskId !== undefined) requireTaskGoal(db, identifier(taskId), goalId);
+  if (commit !== undefined) gitCommit(commit);
+  if (kind === "actual" && (taskId === undefined || commit === undefined))
+    throw new ContractError();
+
+  const paths = input.paths.map(scopePath);
+  const { json, truncated } = boundedPathJson(paths);
+  const { id } = db
+    .query<{ id: number }>(
+      `INSERT INTO footprints
+    (goal_id, task_id, kind, commit_oid, paths_json, paths_count, truncated, at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+    )
+    .get(
+      goalId,
+      taskId ?? null,
+      kind,
+      commit ?? null,
+      json,
+      paths.length,
+      Number(truncated),
+      audit.at,
+    )!;
+  audit.append(
+    "footprint.recorded",
+    taskId ? "task" : "goal",
+    taskId ?? goalId,
+    {
+      kind,
+      ...(taskId && { taskId }),
+      ...(commit && { commit }),
+      pathsDigest: contentDigest(paths),
+      count: paths.length,
+      truncated,
+    },
+  );
+  return id;
+}
+
+function collisionPreview(files: readonly string[]) {
+  const preview = files.slice(0, 8);
+  if (Buffer.byteLength(JSON.stringify(preview)) <= 3072) return preview;
+  return preview.map((path) => {
+    if (Buffer.byteLength(JSON.stringify(path)) <= 380) return path;
+    let prefix = "";
+    let bytes = 5; // Quotes and the ellipsis.
+    for (const character of path) {
+      bytes += Buffer.byteLength(JSON.stringify(character)) - 2;
+      if (bytes > 380) break;
+      prefix += character;
+    }
+    return prefix + "…";
+  });
+}
+
+type CollisionInput = {
+  taskId: string;
+  baseMainCommit: string;
+  ontoMainCommit: string;
+  candidateCommit: string;
+  files: readonly string[];
+  extraRoundTrips?: number;
+};
+
+export function recordCollision(
+  db: Connection,
+  audit: WorkflowAudit,
+  input: CollisionInput,
+) {
+  const files = input.files.map(scopePath);
+  const { json, truncated } = boundedPathJson(files);
+  const extraRoundTrips = count(input.extraRoundTrips ?? 0);
+  const { id } = db
+    .query<{ id: number }>(
+      `INSERT INTO collisions
+    (task_id, base_main_commit, onto_main_commit, candidate_commit, files_json, files_count, truncated, extra_round_trips, at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+    )
+    .get(
+      identifier(input.taskId),
+      gitCommit(input.baseMainCommit),
+      gitCommit(input.ontoMainCommit),
+      gitCommit(input.candidateCommit),
+      json,
+      files.length,
+      Number(truncated),
+      extraRoundTrips,
+      audit.at,
+    )!;
+  audit.append("collision.recorded", "task", input.taskId, {
+    id,
+    filesDigest: contentDigest(files),
+    files: collisionPreview(files),
+    count: files.length,
+    truncated,
+    extraRoundTrips,
+  });
+  return id;
+}
+
+type PacingInput = {
+  goalId: string;
+  taskId?: string;
+  plannerExecutionId?: string;
+  proposed?: (typeof pacingActions)[number];
+  waitGoalId?: string;
+  overlap?: (typeof overlaps)[number];
+  impact?: string;
+  caution?: string;
+  resolved: (typeof pacingActions)[number];
+  rule: (typeof pacingRules)[number];
+  waitedMs?: number;
+};
+
+export function recordPacing(
+  db: Connection,
+  audit: WorkflowAudit,
+  input: PacingInput,
+) {
+  const {
+    goalId,
+    taskId,
+    plannerExecutionId,
+    proposed,
+    waitGoalId,
+    overlap,
+    impact,
+    caution,
+    resolved,
+    rule,
+  } = input;
+  identifier(goalId);
+  if (taskId !== undefined) requireTaskGoal(db, identifier(taskId), goalId);
+  if (plannerExecutionId !== undefined) identifier(plannerExecutionId);
+  if (proposed !== undefined) oneOf(proposed, pacingActions);
+  if (waitGoalId !== undefined) identifier(waitGoalId);
+  if (overlap !== undefined) oneOf(overlap, overlaps);
+  if (impact !== undefined) string(impact, 0, 2000);
+  if (caution !== undefined) string(caution, 0, 2000);
+  const waitedMs = count(input.waitedMs ?? 0);
+  const { id } = db
+    .query<{ id: number }>(
+      `INSERT INTO pacing_decisions
+    (goal_id, task_id, planner_execution_id, proposed, wait_goal_id, overlap, impact, caution, resolved, rule, waited_ms, at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+    )
+    .get(
+      goalId,
+      taskId ?? null,
+      plannerExecutionId ?? null,
+      proposed ?? null,
+      waitGoalId ?? null,
+      overlap ?? null,
+      impact ?? null,
+      caution ?? null,
+      oneOf(resolved, pacingActions),
+      oneOf(rule, pacingRules),
+      waitedMs,
+      audit.at,
+    )!;
+  audit.append("pacing.resolved", "goal", goalId, {
+    id,
+    resolved,
+    rule,
+    ...(proposed && { proposed }),
+    ...(waitGoalId && { waitGoalId }),
+    ...(overlap && { overlap }),
+    ...(impact !== undefined && {
+      impactSha256: createHash("sha256").update(impact).digest("hex"),
+    }),
+    waitedMs,
+  });
+  return id;
+}
+
+type CheckRunInput = {
+  taskId: string;
+  name: string;
+  digest?: string;
+  location: CheckWhere;
+  mode: (typeof CHECK_MODES)[number];
+  point: CheckWhen;
+  commit: string;
+  rerun?: boolean;
+  executionId?: string;
+};
+
+type CheckRunEvidence = {
+  runId: string;
+  name: string;
+  location: CheckWhere;
+  mode: CheckRunInput["mode"];
+  point: CheckWhen;
+  commit: string;
+  rerun: number;
+  digest: string | null;
+};
+
+function checkRunEvidence({ digest, rerun, ...run }: CheckRunEvidence) {
+  return { ...run, rerun: Boolean(rerun), ...(digest !== null && { digest }) };
+}
+
+export function beginCheckRun(
+  db: Connection,
+  audit: WorkflowAudit,
+  input: CheckRunInput,
+) {
+  const runId = randomUUID();
+  const { taskId, name, location, mode, point, commit, digest, executionId } =
+    input;
+  const rerun = input.rerun ?? false;
+  if (typeof rerun !== "boolean") throw new ContractError();
+  if (executionId !== undefined) identifier(executionId);
+  db.query(
+    `INSERT INTO check_runs
+    (id, task_id, check_name, check_digest, location, mode, point, commit_oid, rerun, status, execution_id, started_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)`,
+  ).run(
+    runId,
+    identifier(taskId),
+    verificationStepName(name),
+    digest === undefined ? null : digest64(digest),
+    oneOf(location, CHECK_WHERE),
+    oneOf(mode, CHECK_MODES),
+    oneOf(point, CHECK_WHEN),
+    gitCommit(commit),
+    Number(rerun),
+    executionId ?? null,
+    audit.at,
+  );
+  audit.append(
+    "check.run-started",
+    "task",
+    taskId,
+    checkRunEvidence({
+      runId,
+      name,
+      location,
+      mode,
+      point,
+      commit,
+      rerun: Number(rerun),
+      digest: digest ?? null,
+    }),
+  );
+  return runId;
+}
+
+type FinishCheckRunInput = {
+  runId: string;
+  status: (typeof finishedStatuses)[number];
+  executionId?: string;
+  result?: unknown;
+};
+
+export function finishCheckRun(
+  db: Connection,
+  audit: WorkflowAudit,
+  input: FinishCheckRunInput,
+) {
+  const { status, runId, executionId, result } = input;
+  const row = db
+    .query<CheckRunEvidence & { taskId: string }>(
+      `UPDATE check_runs
+    SET status = ?, execution_id = coalesce(?, execution_id), result_json = ?, finished_at = ?
+    WHERE id = ? AND status = 'running'
+    RETURNING task_id AS taskId, id AS runId, check_name AS name, check_digest AS digest,
+      location, mode, point, commit_oid AS "commit", rerun`,
+    )
+    .get(
+      oneOf(status, finishedStatuses),
+      executionId === undefined ? null : identifier(executionId),
+      result === undefined ? null : canonicalJson(result, maxResultBytes),
+      audit.at,
+      identifier(runId),
+    );
+  if (!row) return false;
+  const { taskId, ...run } = row;
+  audit.append("check.run-finished", "task", taskId, {
+    ...checkRunEvidence(run),
+    status,
+  });
+  return true;
+}
+
+interface TaskStageFields {
+  stage: Stage;
+  holdReason: string | null;
+  branch: string | null;
+  baseMainCommit: string | null;
+  candidateCommit: string | null;
+  candidateDigest: string | null;
+  patchId: string | null;
+  journalAttempt: number;
+  prNumber: number | null;
+  roundTrips: number;
+  collisions: number;
+  workSessionId: string | null;
+  checkDigest: string | null;
+}
+
+export interface V2Task extends TaskStageFields {
+  taskId: string;
+  goalId: string;
+  revision: number;
+  updatedAt: string;
+}
+
+export function v2Task(db: Connection, taskId: string): V2Task | null {
+  return db
+    .query<V2Task>(
+      `SELECT task_id AS taskId, goal_id AS goalId, stage, hold_reason AS holdReason,
+    branch, base_main_commit AS baseMainCommit, candidate_commit AS candidateCommit, candidate_digest AS candidateDigest,
+    patch_id AS patchId, journal_attempt AS journalAttempt, pr_number AS prNumber, round_trips AS roundTrips,
+    collisions, work_session_id AS workSessionId, check_digest AS checkDigest, revision, updated_at AS updatedAt
+    FROM task_stages WHERE task_id = ?`,
+    )
+    .get(taskId);
+}
+
+function auditStage(
+  audit: WorkflowAudit,
+  from: Stage | null,
+  task: V2Task,
+  reason: string,
+) {
+  audit.append("task.stage-changed", "task", task.taskId, {
+    from,
+    to: task.stage,
+    reason,
+    ...(task.holdReason !== null && { hold: task.holdReason }),
+    roundTrips: task.roundTrips,
+    collisions: task.collisions,
+    attempt: task.journalAttempt,
+    ...(task.baseMainCommit !== null && { base: task.baseMainCommit }),
+    ...(task.candidateCommit !== null && { candidate: task.candidateCommit }),
+    ...(task.prNumber !== null && { prNumber: task.prNumber }),
+  });
+}
+
+export function initV2Task(
+  db: Connection,
+  audit: WorkflowAudit,
+  taskId: string,
+  goalId: string,
+) {
+  requireTaskGoal(db, identifier(taskId), identifier(goalId));
+  const { changes } = db
+    .query(
+      `INSERT INTO task_stages (task_id, goal_id, stage, updated_at)
+    SELECT ?1, ?2, 'plan', ?3 WHERE NOT EXISTS (
+      SELECT 1 FROM task_stages WHERE task_id = ?1
+    )`,
+    )
+    .run(taskId, goalId, audit.at);
+  const task = v2Task(db, taskId)!;
+  if (changes) auditStage(audit, null, task, "initialized");
+  return task;
+}
+
+export function transitionV2Task(
+  db: Connection,
+  audit: WorkflowAudit,
+  taskId: string,
+  revision: number,
+  change: { [K in keyof TaskStageFields]?: TaskStageFields[K] | undefined } & {
+    stage: Stage;
+    reason: string;
+  },
+): V2Task | null {
+  const current = v2Task(db, identifier(taskId));
+  if (!current || current.revision !== count(revision)) return null;
+  const {
+    reason,
+    stage,
+    holdReason = current.holdReason,
+    branch = current.branch,
+    baseMainCommit = current.baseMainCommit,
+    candidateCommit = current.candidateCommit,
+    candidateDigest = current.candidateDigest,
+    patchId = current.patchId,
+    journalAttempt = current.journalAttempt,
+    prNumber = current.prNumber,
+    roundTrips = current.roundTrips,
+    collisions = current.collisions,
+    workSessionId = current.workSessionId,
+    checkDigest = current.checkDigest,
+  } = change;
+  oneOf(stage, stages);
+  if (stage !== current.stage && terminalStages.includes(current.stage))
+    throw new ContractError();
+  string(reason, 1, 256);
+  if (
+    holdReason !== null &&
+    (holdReason === "undefined" || !holdPattern.test(string(holdReason, 1, 64)))
+  )
+    throw new ContractError();
+  if (branch !== null && !branchPattern.test(branch)) throw new ContractError();
+  if (baseMainCommit !== null) gitCommit(baseMainCommit);
+  if (candidateCommit !== null) gitCommit(candidateCommit);
+  if (checkDigest !== null) digest64(checkDigest);
+  if (!stagesWithoutBase.includes(stage) && baseMainCommit === null)
+    throw new ContractError();
+  if (candidateStages.includes(stage) && candidateCommit === null)
+    throw new ContractError();
+  if (
+    branch !== null &&
+    db
+      .query("SELECT 1 FROM task_stages WHERE branch = ? AND task_id <> ?")
+      .get(branch, taskId)
+  )
+    throw new ContractError();
+  if (candidateDigest !== null) string(candidateDigest, 1, 200);
+  if (patchId !== null) string(patchId, 1, 200);
+  if (workSessionId !== null) identifier(workSessionId);
+  const { changes } = db
+    .query(
+      `UPDATE task_stages SET stage = ?, hold_reason = ?, branch = ?, base_main_commit = ?,
+    candidate_commit = ?, candidate_digest = ?, patch_id = ?, journal_attempt = ?, pr_number = ?, round_trips = ?,
+    collisions = ?, work_session_id = ?, check_digest = ?, revision = revision + 1, updated_at = ?
+    WHERE task_id = ? AND revision = ?`,
+    )
+    .run(
+      stage,
+      holdReason,
+      branch,
+      baseMainCommit,
+      candidateCommit,
+      candidateDigest,
+      patchId,
+      integer(journalAttempt, 0, 64),
+      prNumber === null ? null : integer(prNumber, 1, maxInteger),
+      count(roundTrips),
+      count(collisions),
+      workSessionId,
+      checkDigest,
+      audit.at,
+      taskId,
+      revision,
+    );
+  if (!changes) return null;
+  const task = v2Task(db, taskId)!;
+  auditStage(audit, current.stage, task, reason);
+  return task;
+}

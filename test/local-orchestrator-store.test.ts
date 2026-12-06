@@ -1,3 +1,17 @@
+import {
+  parseChecksConfig,
+  resolveChecks,
+} from "../src/local-orchestrator/checks.ts";
+import {
+  beginCheckRun,
+  finishCheckRun,
+  initV2Task,
+  recordCollision,
+  recordFootprint,
+  recordPacing,
+  transitionV2Task,
+  v2Task,
+} from "../src/local-orchestrator/workflow-store.ts";
 import { INSTRUCTION_LAYER_MAX_BYTES } from "../src/instruction-layers.ts";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
@@ -58,6 +72,7 @@ const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
     query(sql: string): {
       get(...values: string[]): unknown;
       all(...values: string[]): unknown[];
+      run(...values: (string | number)[]): unknown;
     };
     close(): void;
   };
@@ -132,7 +147,7 @@ test("upgrades v10 state without host-check run tables", () => {
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 25,
+      user_version: 26,
     });
     assert.deepEqual(upgraded.query("PRAGMA foreign_key_check").all(), []);
   } finally {
@@ -197,7 +212,7 @@ test("upgrades v11 host-check runs and preserves their result foreign keys", () 
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 25,
+      user_version: 26,
     });
     assert.deepEqual(upgraded.query(runs).all(), previousRuns);
     assert.deepEqual(upgraded.query(results).all(), previousResults);
@@ -914,7 +929,7 @@ test("Migration from version 22 adds the Researcher schema and preserves audit",
     store = OrchestratorStore.open(filename, null);
     assert.deepEqual(db.query(journal).all(), before);
     assert.deepEqual(db.query("PRAGMA user_version").get(), {
-      user_version: 25,
+      user_version: 26,
     });
     assert.deepEqual(db.query("PRAGMA foreign_key_check").all(), []);
     assert.equal(store.getTask(taskId)?.status, "running");
@@ -992,7 +1007,7 @@ for (const version of [23, 24]) {
       );
       store = OrchestratorStore.open(filename, null);
       assert.deepEqual(db.query("PRAGMA user_version").get(), {
-        user_version: 25,
+        user_version: 26,
       });
       assert.deepEqual(store.researchCall(id), expected);
       assert.deepEqual(store.researchCall(pending), expectedPending);
@@ -1633,7 +1648,7 @@ test("v20 migrates to the same dependency release schema as a fresh store", () =
   try {
     assert.deepEqual(upgraded.query(schema).all(), fresh);
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 25,
+      user_version: 26,
     });
     assert.deepEqual(upgraded.query("PRAGMA foreign_key_check").all(), []);
     assert.partialDeepStrictEqual(
@@ -2893,7 +2908,7 @@ test("version 12 upgrades to 13 by adding only the decomposition table", () => {
   const migrated = new Database(filename);
   try {
     assert.deepEqual(migrated.query("PRAGMA user_version").get(), {
-      user_version: 25,
+      user_version: 26,
     });
     assert.deepEqual(
       [schema, runs, results].map((sql) => migrated.query(sql).all()),
@@ -2933,7 +2948,7 @@ test("upgrades v13 state and preserves existing Tasks and retry events", async (
   const migrated = new Database(filename);
   try {
     assert.deepEqual(migrated.query("PRAGMA user_version").get(), {
-      user_version: 25,
+      user_version: 26,
     });
     assert.deepEqual(migrated.query("PRAGMA foreign_key_check").all(), []);
   } finally {
@@ -3579,7 +3594,7 @@ test("migrates v16 without carry-over records or changes to existing evidence", 
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 25,
+      user_version: 26,
     });
     assert.deepEqual(
       upgraded.query("SELECT * FROM host_check_carry_overs").all(),
@@ -5609,7 +5624,7 @@ test("migrates version 17 state with no project instructions", () => {
   const upgraded = new Database(filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 25,
+      user_version: 26,
     });
     assert.throws(() =>
       upgraded.exec("DELETE FROM project_instruction_versions"),
@@ -5649,4 +5664,775 @@ test("Research refuses a disallowed scrub without stopping store writes", async 
     /invalid-transition/,
   );
   requestResearch({ callerExecutionId: "third-caller" });
+});
+
+const workflowTables = [
+  "goal_workflows",
+  "task_stages",
+  "check_configs",
+  "footprints",
+  "collisions",
+  "pacing_decisions",
+  "check_runs",
+];
+
+function workflowTask(goal = goalId()) {
+  const receipt = store.proposeTask({ ...task, goalId: goal }, operator);
+  assert.equal(receipt.status, "registered");
+  return { goal, taskId: receipt.taskId };
+}
+
+test("v25 upgrades additively to the fresh v26 schema and reopens without changes", () => {
+  const { goal, taskId } = workflowTask();
+  const schema =
+    "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name";
+  const snapshot = (db: InstanceType<typeof Database>) =>
+    ["goals", "tasks", "events"].map((table) =>
+      db.query(`SELECT rowid, * FROM ${table} ORDER BY rowid`).all(),
+    );
+  store.close();
+  const fresh = new Database(filename);
+  let expectedSchema: unknown[];
+  let existingRows: unknown[];
+  try {
+    expectedSchema = fresh.query(schema).all();
+    existingRows = snapshot(fresh);
+    for (const table of workflowTables) {
+      assert.deepEqual(
+        fresh
+          .query("SELECT strict FROM pragma_table_list WHERE name = ?")
+          .get(table),
+        { strict: 1 },
+      );
+      fresh.exec(`DROP TABLE ${table}`);
+    }
+    fresh.exec("PRAGMA user_version=25");
+  } finally {
+    fresh.close();
+  }
+
+  for (let reopen = 0; reopen < 2; reopen++) {
+    store = OrchestratorStore.open(filename, null);
+    assert.equal(store.goalWorkflow(goal), "v1");
+    assert.equal(
+      store.workflowRead((db) => v2Task(db, taskId)),
+      null,
+    );
+    assert.deepEqual(
+      store.workflowRead((db) =>
+        workflowTables.map((table) =>
+          db.query(`SELECT COUNT(*) AS count FROM ${table}`).get(),
+        ),
+      ),
+      workflowTables.map(() => ({ count: 0 })),
+    );
+    store.close();
+
+    const upgraded = new Database(filename);
+    try {
+      assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
+        user_version: 26,
+      });
+      assert.deepEqual(upgraded.query(schema).all(), expectedSchema);
+      assert.deepEqual(snapshot(upgraded), existingRows);
+      assert.deepEqual(upgraded.query("PRAGMA foreign_key_check").all(), []);
+    } finally {
+      upgraded.close();
+    }
+  }
+});
+
+test("v2 stage rows enforce stage invariants and transition by revision", () => {
+  const { goal, taskId } = workflowTask();
+  assert.equal(store.goalWorkflow(goal), "v1");
+  store.configureWorkflow("v2");
+  assert.equal(store.goalWorkflow(goal), "v1");
+  assert.equal(store.recordGoalWorkflow(goal), true);
+  store.configureWorkflow("v1");
+  assert.equal(store.recordGoalWorkflow(goal), false);
+  assert.equal(store.goalWorkflow(goal), "v2");
+
+  const created = store.workflowWrite((db, audit) =>
+    initV2Task(db, audit, taskId, goal),
+  );
+  assert.equal(created.revision, 0);
+  assert.equal(created.stage, "plan");
+  assert.deepEqual(
+    store.workflowWrite((db, audit) => initV2Task(db, audit, taskId, goal)),
+    created,
+  );
+  const db = new Database(filename);
+  try {
+    for (const sql of [
+      "branch = 'wrong'",
+      "branch = 'lo/task-deadbeef' || char(0) || 'extra'",
+      "base_main_commit = 'BAD'",
+      `base_main_commit = '${"a".repeat(40)}' || char(0) || 'extra'`,
+      "hold_reason = 'BAD'",
+      "hold_reason = 'undefined'",
+      "hold_reason = 'valid' || char(0) || 'extra'",
+      "check_digest = 'bad'",
+      ...["candidate_digest", "patch_id", "work_session_id"].flatMap((field) =>
+        ["''", "'valid' || char(0) || 'extra'", `'${"a".repeat(201)}'`].map(
+          (value) => `${field} = ${value}`,
+        ),
+      ),
+      "journal_attempt = 65",
+      "pr_number = 0",
+      "stage = 'implement'",
+      ...["human-review", "merge-queue", "done"].map(
+        (stage) => `stage = '${stage}', base_main_commit = '${"a".repeat(40)}'`,
+      ),
+    ])
+      assert.throws(
+        () => db.exec(`UPDATE task_stages SET revision = revision + 1, ${sql}`),
+        /CHECK constraint failed/,
+        sql,
+      );
+  } finally {
+    db.close();
+  }
+
+  const transition = (
+    revision: number,
+    patch: Parameters<typeof transitionV2Task>[4],
+  ) =>
+    store.workflowWrite((db, audit) =>
+      transitionV2Task(db, audit, taskId, revision, patch),
+    );
+  assert.throws(() => transition(0, { stage: "implement", reason: "start" }), {
+    code: "invalid-params",
+  });
+  const baseMainCommit = "a".repeat(40);
+  const branch = "lo/task-deadbeef";
+  const next = transition(0, {
+    stage: "implement",
+    baseMainCommit,
+    branch,
+    reason: "start",
+  });
+  assert.equal(next?.revision, 1);
+  assert.equal(next?.baseMainCommit, baseMainCommit);
+  assert.equal(next?.branch, branch);
+  const before = store.listEvents({ limit: 20 });
+  assert.equal(transition(0, { stage: "implement", reason: "stale" }), null);
+  assert.deepEqual(store.listEvents({ limit: 20 }), before);
+  assert.equal(
+    transition(1, {
+      stage: "human-review",
+      candidateCommit: "b".repeat(64),
+      reason: "review",
+    })?.revision,
+    2,
+  );
+  assert.equal(
+    store.workflowRead((db) => v2Task(db, taskId))?.stage,
+    "human-review",
+  );
+  assert.deepEqual(
+    store
+      .listEvents({ limit: 20 })
+      .filter(({ kind }) => kind === "task.stage-changed")
+      .map(({ data }) => data),
+    [
+      {
+        from: "implement",
+        to: "human-review",
+        reason: "review",
+        roundTrips: 0,
+        collisions: 0,
+        attempt: 0,
+        base: baseMainCommit,
+        candidate: "b".repeat(64),
+      },
+      {
+        from: "plan",
+        to: "implement",
+        reason: "start",
+        roundTrips: 0,
+        collisions: 0,
+        attempt: 0,
+        base: baseMainCommit,
+      },
+      {
+        from: null,
+        to: "plan",
+        reason: "initialized",
+        roundTrips: 0,
+        collisions: 0,
+        attempt: 0,
+      },
+    ],
+  );
+});
+
+test("v2 task stages cannot be deleted, replaced or updated without the next revision", () => {
+  const first = workflowTask();
+  const second = workflowTask();
+  store.workflowWrite((db, audit) => {
+    initV2Task(db, audit, first.taskId, first.goal);
+    initV2Task(db, audit, second.taskId, second.goal);
+    transitionV2Task(db, audit, first.taskId, 0, {
+      stage: "plan",
+      branch: "lo/task-deadbeef",
+      reason: "assigned",
+    });
+  });
+  const db = new Database(filename);
+  try {
+    const before = db.query("SELECT rowid, * FROM task_stages ORDER BY rowid");
+    const original = before.all();
+    for (const assignments of [
+      "updated_at = 'changed'",
+      "revision = revision + 2",
+      "revision = revision + 1, rowid = rowid + 10",
+      "revision = revision + 1, task_id = 'changed'",
+      "revision = revision + 1, goal_id = 'changed'",
+    ])
+      assert.throws(
+        () => db.exec(`UPDATE task_stages SET ${assignments}`),
+        /invalid stage update/,
+      );
+    for (const sql of [
+      "DELETE FROM task_stages",
+      "INSERT OR REPLACE INTO task_stages SELECT * FROM task_stages",
+      `INSERT OR REPLACE INTO task_stages (task_id, goal_id, stage, branch, updated_at)
+       VALUES ('other', 'other', 'plan', 'lo/task-deadbeef', 'now')`,
+      `INSERT OR REPLACE INTO task_stages (rowid, task_id, goal_id, stage, updated_at)
+       SELECT rowid, 'other', 'other', 'plan', 'now' FROM task_stages LIMIT 1`,
+      `UPDATE OR REPLACE task_stages SET branch = 'lo/task-deadbeef', revision = revision + 1
+       WHERE branch IS NULL`,
+    ])
+      assert.throws(() => db.exec(sql), /append-only/, sql);
+    assert.throws(
+      () =>
+        db.exec(`INSERT INTO task_stages (task_id, goal_id, stage, revision, updated_at)
+                 VALUES ('other', 'other', 'plan', -1, 'now')`),
+      /CHECK constraint failed/,
+    );
+    assert.deepEqual(before.all(), original);
+  } finally {
+    db.close();
+  }
+});
+
+test("plan can be withdrawn without a base and terminal stages cannot be left", () => {
+  for (const stage of ["withdrawn", "done"] as const) {
+    const { goal, taskId } = workflowTask();
+    const transition = (patch: Parameters<typeof transitionV2Task>[4]) =>
+      store.workflowWrite((db, audit) =>
+        transitionV2Task(db, audit, taskId, 1, patch),
+      );
+    const terminal = store.workflowWrite((db, audit) => {
+      initV2Task(db, audit, taskId, goal);
+      const commit = "a".repeat(40);
+      return transitionV2Task(db, audit, taskId, 0, {
+        stage,
+        ...(stage === "done" && {
+          baseMainCommit: commit,
+          candidateCommit: commit,
+        }),
+        reason: "finished",
+      });
+    })!;
+    assert.equal(terminal.stage, stage);
+    assert.equal(
+      terminal.baseMainCommit,
+      stage === "withdrawn" ? null : "a".repeat(40),
+    );
+    const before = store.listEvents({ limit: 20 });
+    assert.throws(() => transition({ stage: "plan", reason: "reopen" }), {
+      code: "invalid-params",
+    });
+    assert.deepEqual(
+      store.workflowRead((db) => v2Task(db, taskId)),
+      terminal,
+    );
+    assert.deepEqual(store.listEvents({ limit: 20 }), before);
+  }
+});
+
+test("undefined stage fields preserve current values and null clears nullable fields", () => {
+  const { goal, taskId } = workflowTask();
+  store.workflowWrite((db, audit) => {
+    initV2Task(db, audit, taskId, goal);
+    const held = transitionV2Task(db, audit, taskId, 0, {
+      stage: "implement",
+      reason: "held",
+      baseMainCommit: "a".repeat(40),
+      holdReason: "waiting",
+      roundTrips: 2,
+    })!;
+    const next = transitionV2Task(db, audit, taskId, 1, {
+      stage: "implement",
+      reason: "still-waiting",
+      holdReason: undefined,
+      baseMainCommit: undefined,
+      branch: undefined,
+      candidateCommit: undefined,
+      candidateDigest: undefined,
+      patchId: undefined,
+      journalAttempt: undefined,
+      prNumber: undefined,
+      roundTrips: undefined,
+      collisions: undefined,
+      workSessionId: undefined,
+      checkDigest: undefined,
+    });
+    assert.deepEqual(next, { ...held, revision: 2 });
+    assert.throws(
+      () =>
+        transitionV2Task(db, audit, taskId, 2, {
+          stage: "implement",
+          reason: "invalid-hold",
+          holdReason: "undefined",
+        }),
+      ContractError,
+    );
+    assert.deepEqual(v2Task(db, taskId), next);
+    assert.equal(
+      transitionV2Task(db, audit, taskId, 2, {
+        stage: "implement",
+        reason: "released",
+        holdReason: null,
+      })?.holdReason,
+      null,
+    );
+  });
+});
+
+test("a stage change rolls back if the event cannot be appended", () => {
+  const { goal, taskId } = workflowTask();
+  const saved = store.workflowWrite((db, audit) =>
+    initV2Task(db, audit, taskId, goal),
+  );
+  const before = store.listEvents({ limit: 20 });
+  const db = new Database(filename);
+  try {
+    db.exec(`CREATE TRIGGER refuse_stage_audit BEFORE INSERT ON events WHEN NEW.kind = 'task.stage-changed'
+      BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END;`);
+    assert.throws(
+      () =>
+        store.workflowWrite((connection, audit) =>
+          transitionV2Task(connection, audit, taskId, 0, {
+            stage: "implement",
+            baseMainCommit: "a".repeat(40),
+            reason: "start",
+          }),
+        ),
+      { code: "write-failed" },
+    );
+    assert.deepEqual(
+      store.workflowRead((connection) => v2Task(connection, taskId)),
+      saved,
+    );
+    assert.deepEqual(store.listEvents({ limit: 20 }), before);
+  } finally {
+    db.close();
+  }
+});
+
+test("Check configuration write failures leave ordinary audited writes available", () => {
+  const checks = resolveChecks(
+    parseChecksConfig(
+      {
+        definitions: [
+          {
+            name: "unit",
+            argv: ["bun", "test"],
+            where: "verification-vm",
+            mode: "gate",
+            when: ["before-pr"],
+          },
+        ],
+      },
+      "approved",
+    ),
+  )!;
+  const db = new Database(filename);
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      assert.throws(() => store.recordCheckConfiguration(checks), {
+        code: "write-failed",
+      });
+    } finally {
+      db.exec("ROLLBACK");
+    }
+    workflowTask();
+    db.exec(`CREATE TRIGGER refuse_check_configuration_audit BEFORE INSERT ON events
+      WHEN NEW.kind = 'checks.configured' BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END`);
+    const before = store.listEvents({ limit: 20 });
+    assert.throws(() => store.recordCheckConfiguration(checks), {
+      code: "write-failed",
+    });
+    assert.deepEqual(db.query("SELECT * FROM check_configs").all(), []);
+    assert.deepEqual(store.listEvents({ limit: 20 }), before);
+    workflowTask();
+    assert.ok(store.listEvents({ limit: 20 }).length > before.length);
+    db.exec("DROP TRIGGER refuse_check_configuration_audit");
+    assert.equal(store.recordCheckConfiguration(checks), true);
+  } finally {
+    db.close();
+  }
+});
+
+test("workflow evidence remains append-only and Check configuration is deduplicated", () => {
+  const { goal, taskId } = workflowTask();
+  const commit = "a".repeat(40);
+  store.configureWorkflow("v2");
+  store.recordGoalWorkflow(goal);
+  const checks = resolveChecks(
+    parseChecksConfig(
+      {
+        definitions: [
+          {
+            name: "unit",
+            argv: ["bun", "test"],
+            where: "verification-vm",
+            mode: "gate",
+            when: ["before-pr"],
+          },
+        ],
+      },
+      "approved",
+    ),
+  )!;
+  assert.equal(store.recordCheckConfiguration(checks, commit), true);
+  const before = store.listEvents({ limit: 20 });
+  assert.equal(store.recordCheckConfiguration(checks, "b".repeat(40)), false);
+  assert.deepEqual(store.listEvents({ limit: 20 }), before);
+  const footprint = store.workflowWrite((db, audit) =>
+    recordFootprint(db, audit, {
+      kind: "actual",
+      goalId: goal,
+      taskId,
+      commit,
+      paths: ["README.md"],
+    }),
+  );
+  store.workflowWrite((db, audit) =>
+    recordCollision(db, audit, {
+      taskId,
+      baseMainCommit: commit,
+      ontoMainCommit: commit,
+      candidateCommit: commit,
+      files: ["README.md"],
+    }),
+  );
+  store.workflowWrite((db, audit) =>
+    recordPacing(db, audit, {
+      goalId: goal,
+      resolved: "start",
+      rule: "no-planner",
+    }),
+  );
+  const runId = store.workflowWrite((db, audit) =>
+    beginCheckRun(db, audit, {
+      taskId,
+      name: "unit",
+      digest: checks.digest,
+      location: "verification-vm",
+      mode: "gate",
+      point: "before-pr",
+      commit,
+    }),
+  );
+  const db = new Database(filename);
+  try {
+    assert.deepEqual(
+      db.query("SELECT approved_commit, sources_json FROM check_configs").get(),
+      { approved_commit: commit, sources_json: '{"unit":"approved"}' },
+    );
+    assert.deepEqual(
+      db
+        .query(
+          "SELECT paths_json, paths_count, truncated FROM footprints WHERE id = ?",
+        )
+        .get(String(footprint)),
+      {
+        paths_json: '["README.md"]',
+        paths_count: 1,
+        truncated: 0,
+      },
+    );
+    assert.deepEqual(
+      db
+        .query("SELECT files_json, files_count, truncated FROM collisions")
+        .get(),
+      { files_json: '["README.md"]', files_count: 1, truncated: 0 },
+    );
+    const insertCollision = db.query(
+      `INSERT INTO collisions
+       (task_id, base_main_commit, onto_main_commit, candidate_commit, files_json, files_count, truncated, extra_round_trips, at)
+       SELECT task_id, base_main_commit, onto_main_commit, candidate_commit, ?, ?, 0, ?, at
+       FROM collisions`,
+    );
+    for (const [files, count, trips] of [
+      ["{}", 0, 0],
+      [JSON.stringify(Array<string>(1025).fill("x")), 1025, 0],
+      [JSON.stringify(["漢".repeat(90_000)]), 1, 0],
+      ['["x"]', 0, 0],
+      ["[]", 0, -1],
+    ] as const)
+      assert.throws(
+        () => insertCollision.run(files, count, trips),
+        /CHECK constraint failed/,
+      );
+    assert.throws(
+      () =>
+        db.exec(`INSERT INTO footprints (goal_id, kind, paths_json, paths_count, truncated, at)
+                 SELECT goal_id, 'predicted', '["README.md"]', 0, 0, at FROM footprints`),
+      /CHECK constraint failed/,
+    );
+    for (const [name, point] of [
+      ["'unit'", "'unknown'"],
+      ["''", "'before-pr'"],
+      ["'-unit'", "'before-pr'"],
+      ["'unit!'", "'before-pr'"],
+      ["'unit' || char(0)", "'before-pr'"],
+      [`'${"x".repeat(65)}'`, "'before-pr'"],
+    ]) {
+      assert.throws(
+        () =>
+          db.exec(`INSERT INTO check_runs (id, task_id, check_name, location, mode, point, commit_oid, status, started_at)
+                   SELECT 'invalid', task_id, ${name}, location, mode, ${point}, commit_oid, 'running', started_at FROM check_runs`),
+        /CHECK constraint failed/,
+      );
+    }
+    assert.throws(
+      () => db.exec("UPDATE check_runs SET check_name = 'altered'"),
+      /finish-only/,
+    );
+    assert.equal(
+      store.workflowWrite((connection, audit) =>
+        finishCheckRun(connection, audit, {
+          runId,
+          status: "passed",
+          result: { exitCode: 0 },
+        }),
+      ),
+      true,
+    );
+    assert.deepEqual(
+      db
+        .query(
+          "SELECT status, result_json, finished_at IS NOT NULL AS finished FROM check_runs",
+        )
+        .get(),
+      {
+        status: "passed",
+        result_json: '{"exitCode":0}',
+        finished: 1,
+      },
+    );
+    const finished = store.listEvents({ limit: 20 });
+    assert.equal(
+      store.workflowWrite((connection, audit) =>
+        finishCheckRun(connection, audit, { runId, status: "failed" }),
+      ),
+      false,
+    );
+    assert.deepEqual(store.listEvents({ limit: 20 }), finished);
+    assert.throws(
+      () => db.exec("UPDATE check_runs SET status = 'failed'"),
+      /finish-only/,
+    );
+    for (const table of workflowTables.filter(
+      (table) => table !== "task_stages",
+    )) {
+      assert.throws(
+        () => db.exec(`DELETE FROM ${table}`),
+        /append-only/,
+        table,
+      );
+      assert.throws(
+        () => db.exec(`INSERT OR REPLACE INTO ${table} SELECT * FROM ${table}`),
+        /append-only/,
+        table,
+      );
+      if (table !== "check_runs")
+        assert.throws(
+          () => db.exec(`UPDATE ${table} SET rowid = rowid`),
+          /append-only/,
+          table,
+        );
+    }
+    assert.deepEqual(db.query("PRAGMA foreign_key_check").all(), []);
+  } finally {
+    db.close();
+  }
+});
+
+test("every new audit payload stays within 4096 bytes at field limits", () => {
+  const { goal, taskId } = workflowTask();
+  const waitGoal = goalId();
+  const commit = "a".repeat(64);
+  const max = Number.MAX_SAFE_INTEGER;
+  const digest = "b".repeat(64);
+  const longName = "n".repeat(64);
+  const fullPaths = Array.from(
+    { length: 1025 },
+    (_, index) => `source/${index}`,
+  );
+  const widePaths = Array.from(
+    { length: 64 },
+    (_, i) => `${i}/${'漢"'.repeat(2045)}`,
+  );
+  store.configureWorkflow("v2");
+  store.recordGoalWorkflow(goal);
+
+  const layer = (prefix: string) => ({
+    definitions: Array.from({ length: 16 }, (_, i) => ({
+      name: `${prefix}${i.toString().padStart(2, "0")}${"n".repeat(61)}`,
+      argv: ["bun", "test"],
+      where: "verification-vm",
+      mode: "gate",
+      when: ["before-pr"],
+    })),
+  });
+  const checks = resolveChecks(
+    parseChecksConfig(layer("a"), "approved"),
+    parseChecksConfig(layer("b"), "local"),
+  )!;
+  assert.equal(checks.definitions.length, 32);
+  store.recordCheckConfiguration(checks, commit);
+  store.workflowWrite((db, audit) => {
+    const countLimited = recordFootprint(db, audit, {
+      kind: "actual",
+      goalId: goal,
+      taskId,
+      commit,
+      paths: fullPaths,
+    });
+    const bytesLimited = recordFootprint(db, audit, {
+      kind: "predicted",
+      goalId: goal,
+      taskId,
+      commit,
+      paths: widePaths,
+    });
+    const footprint = (id: number) =>
+      db
+        .query<{
+          stored: number;
+          bytes: number;
+          paths_count: number;
+          truncated: number;
+        }>(
+          `SELECT
+      json_array_length(paths_json) AS stored, length(CAST(paths_json AS BLOB)) AS bytes, paths_count, truncated
+      FROM footprints WHERE id = ?`,
+        )
+        .get(id)!;
+    const byCount = footprint(countLimited);
+    assert.equal(byCount.stored, 1024);
+    assert.equal(byCount.paths_count, fullPaths.length);
+    assert.equal(byCount.truncated, 1);
+    const byBytes = footprint(bytesLimited);
+    assert.ok(byBytes.stored < widePaths.length);
+    assert.ok(byBytes.bytes <= 256 * 1024);
+    assert.equal(byBytes.paths_count, widePaths.length);
+    assert.equal(byBytes.truncated, 1);
+
+    const collision = (files: readonly string[]) =>
+      recordCollision(db, audit, {
+        taskId,
+        baseMainCommit: commit,
+        ontoMainCommit: commit,
+        candidateCommit: commit,
+        files,
+        extraRoundTrips: max,
+      });
+    const readCollision = (id: number) =>
+      db
+        .query<{ files_json: string; files_count: number; truncated: number }>(
+          "SELECT files_json, files_count, truncated FROM collisions WHERE id = ?",
+        )
+        .get(id)!;
+    const wideCollision = readCollision(collision(widePaths));
+    const retained = JSON.parse(wideCollision.files_json);
+    assert.ok(retained.length > 0 && retained.length < widePaths.length);
+    assert.ok(Buffer.byteLength(wideCollision.files_json) <= 256 * 1024);
+    assert.deepEqual(retained, widePaths.slice(0, retained.length));
+    assert.equal(wideCollision.files_count, widePaths.length);
+    assert.equal(wideCollision.truncated, 1);
+    const fullCollision = readCollision(collision(fullPaths));
+    assert.deepEqual(
+      JSON.parse(fullCollision.files_json),
+      fullPaths.slice(0, 1024),
+    );
+    assert.equal(fullCollision.files_count, fullPaths.length);
+    assert.equal(fullCollision.truncated, 1);
+    recordPacing(db, audit, {
+      goalId: goal,
+      taskId,
+      proposed: "start-with-caution",
+      waitGoalId: waitGoal,
+      overlap: "high",
+      impact: "漢".repeat(2000),
+      caution: "漢".repeat(2000),
+      resolved: "start-with-caution",
+      rule: "wait-target-idle",
+      waitedMs: max,
+    });
+    const runId = beginCheckRun(db, audit, {
+      taskId,
+      name: longName,
+      location: "verification-vm",
+      mode: "advisory",
+      point: "before-ai-review",
+      commit,
+      digest,
+      rerun: true,
+    });
+    assert.throws(
+      () =>
+        finishCheckRun(db, audit, {
+          runId,
+          status: "interrupted",
+          result: "x".repeat(4095),
+        }),
+      ContractError,
+    );
+    finishCheckRun(db, audit, {
+      runId,
+      status: "interrupted",
+      result: "x".repeat(4094),
+    });
+    initV2Task(db, audit, taskId, goal);
+    transitionV2Task(db, audit, taskId, 0, {
+      stage: "human-review",
+      reason: "\u0001".repeat(256),
+      holdReason: "h".repeat(64),
+      roundTrips: max,
+      collisions: max,
+      journalAttempt: 64,
+      prNumber: max,
+      baseMainCommit: commit,
+      candidateCommit: commit,
+      checkDigest: digest,
+    });
+  });
+
+  const events = store.workflowRead((db) =>
+    db
+      .query<{ kind: string; data: string }>(
+        `SELECT kind, data FROM events WHERE kind IN (
+      'goal.workflow-set', 'checks.configured', 'footprint.recorded', 'collision.recorded',
+      'pacing.resolved', 'check.run-started', 'check.run-finished', 'task.stage-changed'
+    ) ORDER BY rowid`,
+      )
+      .all(),
+  );
+  assert.equal(new Set(events.map(({ kind }) => kind)).size, 8);
+  for (const { kind, data } of events)
+    assert.ok(Buffer.byteLength(data) <= 4096, kind);
+  const collision = JSON.parse(
+    events.find(({ kind }) => kind === "collision.recorded")!.data,
+  );
+  assert.equal(collision.files.length, 8);
+  assert.equal(collision.count, widePaths.length);
+  assert.equal(collision.filesDigest, contentDigest(widePaths));
+  assert.equal(collision.truncated, true);
 });

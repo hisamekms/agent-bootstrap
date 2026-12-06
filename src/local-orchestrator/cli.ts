@@ -1328,6 +1328,7 @@ export async function runCli(
                 ?.humanPaths ?? [],
           ),
         );
+      store.configureWorkflow(config.workflow ?? "v1");
       store.configureGoalPublishing(publishConfig);
       const language = config.language?.output;
       const source = sources["language.output"];

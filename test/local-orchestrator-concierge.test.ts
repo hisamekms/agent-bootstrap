@@ -1,4 +1,8 @@
 import { createRequire } from "node:module";
+import {
+  parseChecksConfig,
+  resolveChecks,
+} from "../src/local-orchestrator/checks.ts";
 import { claudeResult } from "./local-orchestrator-fixture.ts";
 import { addProject } from "../src/config/projects.ts";
 import { EnvironmentStore } from "../src/environments/store.ts";
@@ -78,7 +82,10 @@ import {
   type BoundSandboxRuntime,
 } from "../src/trusted-host.ts";
 import { fakeGateway } from "./fake-gateway.ts";
-import { conciergeFailure } from "../spike/local-orchestrator/concierge.ts";
+import {
+  conciergeFailure,
+  recordWorkplaceCheckConfiguration,
+} from "../spike/local-orchestrator/concierge.ts";
 import { userStateDirectory } from "../src/local-orchestrator/claude-config.ts";
 import { createSecretScreen } from "../src/secret-file.ts";
 import {
@@ -95,6 +102,66 @@ const auth = {
   variable: "ANTHROPIC_API_KEY",
   header: "x-api-key",
 } as const;
+
+test("Workplace records configured Checks and continues when the evidence write fails", () => {
+  const checks = resolveChecks(
+    parseChecksConfig(
+      {
+        definitions: [
+          {
+            name: "unit",
+            argv: ["bun", "test"],
+            where: "verification-vm",
+            mode: "gate",
+            when: ["before-pr"],
+          },
+        ],
+      },
+      "approved",
+    ),
+  )!;
+  const defaults = {
+    version: 1 as const,
+    research: { concurrency: 1, standby: 0, queue: 0 },
+  };
+  const config = { ...defaults, checks };
+  const approved = {
+    version: 1 as const,
+    commit: "a".repeat(40),
+    blob: "b".repeat(40),
+    config,
+  };
+  const calls: unknown[][] = [];
+  const messages: string[] = [];
+  const store = {
+    recordCheckConfiguration(...args: unknown[]) {
+      calls.push(args);
+      return true;
+    },
+  };
+  const log = (message: string) => void messages.push(message);
+  recordWorkplaceCheckConfiguration(
+    store,
+    { config: defaults, approved: undefined },
+    log,
+  );
+  assert.deepEqual(calls, []);
+  recordWorkplaceCheckConfiguration(store, { config, approved }, log);
+  assert.deepEqual(calls, [[checks, approved.commit]]);
+  assert.deepEqual(messages, []);
+  assert.doesNotThrow(() =>
+    recordWorkplaceCheckConfiguration(
+      {
+        recordCheckConfiguration() {
+          throw new Error("database details");
+        },
+      },
+      { config, approved },
+      log,
+    ),
+  );
+  assert.deepEqual(messages, ["checks-configuration-record-failed"]);
+});
 const install = {
   binary: "/host/untrusted; binary",
   packageDir: "/host/untrusted packages",

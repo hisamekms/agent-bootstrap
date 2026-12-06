@@ -1058,7 +1058,7 @@ test("v15 rebuilds Task retirements from events when reopening v14", async () =>
     [db.query(supersessions).all(), db.query(withdrawals).all()],
     original,
   );
-  assert.deepEqual(db.query("PRAGMA user_version").get(), { user_version: 25 });
+  assert.deepEqual(db.query("PRAGMA user_version").get(), { user_version: 26 });
   assert.deepEqual(db.query("PRAGMA foreign_key_check").all(), []);
   assert.deepEqual(reopened.store.taskDependency(id, old), {
     ref: receipt.replacementRef,
@@ -1623,7 +1623,7 @@ test("v17 migrates v15 and keeps one pending draft across store reopens", async 
     );
     return preview;
   })();
-  assert.deepEqual(db.query("PRAGMA user_version").get(), { user_version: 25 });
+  assert.deepEqual(db.query("PRAGMA user_version").get(), { user_version: 26 });
   assert.equal(db.query("SELECT * FROM task_supersede_drafts").all().length, 1);
   using reopened = openTestStore(state.filename);
   const draft = reopened.store.taskSupersedeDraft(id);

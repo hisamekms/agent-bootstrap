@@ -51,7 +51,11 @@ export class VerificationConfigError extends ContractError {
   }
 }
 
-function verificationField<T>(key: string, hint: string, parse: () => T): T {
+export function verificationField<T>(
+  key: string,
+  hint: string,
+  parse: () => T,
+): T {
   try {
     return parse();
   } catch (error) {
@@ -60,7 +64,7 @@ function verificationField<T>(key: string, hint: string, parse: () => T): T {
   }
 }
 
-function parseArgv(value: unknown, key: string): string[] {
+export function parseArgv(value: unknown, key: string): string[] {
   return verificationField(
     key,
     "Provide a nonempty command and valid argument list.",

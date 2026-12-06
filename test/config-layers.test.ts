@@ -29,6 +29,7 @@ import {
   projectConfigDirectory,
   projectStateDirectory,
   privatePath,
+  resolvedChecks,
   userConfigPath,
   userStateDirectory,
   writePrivateConfig,
@@ -1780,4 +1781,123 @@ test("Concierge actions are a private local.json grant only", () => {
       /distinct groups/,
     );
   assert.equal(mergeConfig(base, undefined, base).config.concierge, undefined);
+});
+
+test("workflow is private and this build accepts only v1", () => {
+  const config = { version: 1, workflow: "v1" };
+  assert.equal(parseConfig(config, "local").workflow, "v1");
+  for (const layer of ["user", "approved"] as const)
+    assert.throws(
+      () => parseConfig(config, layer),
+      /workflow.*Allowed only in private local\.json/,
+    );
+  assert.throws(
+    () => parseConfig({ ...config, workflow: "v2" }, "local"),
+    /workflow v2 is not available in this build/,
+  );
+  assert.throws(
+    () => parseConfig({ ...config, workflow: "v3" }, "local"),
+    /Expected "v1" or "v2"/,
+  );
+  assert.equal(
+    mergeConfig({ version: 1 }, undefined, parseConfig(config, "local")).sources
+      .workflow,
+    "local",
+  );
+});
+
+test("loaded Checks come from approved main and local settings, with their sources", async (t) => {
+  const { repo, env } = fixture(t);
+  const project = addProject(repo, undefined, env);
+  const directory = projectConfigDirectory(project.name, env);
+  const approvedCheck = {
+    name: "unit",
+    argv: ["bun", "test"],
+    when: ["before-pr"],
+    where: "verification-vm",
+    mode: "gate",
+  };
+  const projectConfig = {
+    version: 1,
+    verification: { profile: "bun-glibc", argv: ["bun", "verify"] },
+    checks: { definitions: [approvedCheck] },
+  };
+  assert.throws(
+    () => parseConfig(projectConfig, "user"),
+    /checks.*Allowed only in approved project/,
+  );
+  commitDeclaration(repo, JSON.stringify(projectConfig));
+  await approveProject(project.name, env, {
+    isTTY: true,
+    write() {},
+    confirm: async () => project.name,
+  });
+  const approved = loadConfig(env, directory);
+  assert.equal(approved.sources.checks, "approved");
+  assert.equal(resolvedChecks(approved)?.profile, "bun-glibc");
+
+  const localConfig = {
+    version: 1,
+    workflow: "v1",
+    checks: {
+      definitions: [
+        {
+          name: "e2e",
+          where: "host",
+          when: ["before-pr"],
+          mode: "gate",
+          hostCheck: "e2e",
+        },
+      ],
+    },
+  };
+  const save = (data: object) =>
+    writePrivateConfig(join(directory, "local.json"), configRoot(env), data);
+  save(localConfig);
+  assert.throws(
+    () => loadConfig(env, directory),
+    /checks\.definitions\[0\]\.hostCheck/,
+  );
+  save({
+    ...localConfig,
+    hostChecks: [
+      { name: "e2e", argv: ["/bin/echo", "test"], timeoutMs: 1000, vmCount: 0 },
+    ],
+  });
+
+  // Main's next declaration is ignored until the operator approves it.
+  commitDeclaration(
+    repo,
+    JSON.stringify({
+      ...projectConfig,
+      checks: { definitions: [{ ...approvedCheck, name: "next" }] },
+    }),
+  );
+  assert.match(
+    driftWarning(project, approved.approved)!,
+    /Added requests: checks/,
+  );
+  const loaded = loadConfig(env, directory);
+  assert.equal(loaded.config.workflow, "v1");
+  assert.equal(loaded.sources.workflow, "local");
+  assert.deepEqual(loaded.sources.checks, ["approved", "local"]);
+  assert.deepEqual(
+    resolvedChecks(loaded)?.definitions.map(({ name, source }) => [
+      name,
+      source,
+    ]),
+    [
+      ["e2e", "local"],
+      ["unit", "approved"],
+    ],
+  );
+  const approvalOutput: string[] = [];
+  await approveProject(project.name, env, {
+    isTTY: true,
+    write: (text) => approvalOutput.push(text),
+    confirm: async () => project.name,
+  });
+  assert.match(approvalOutput.join(""), /\+ checks/);
+  assert.doesNotMatch(approvalOutput.join(""), /No changes/);
+  assert.equal(resolvedChecks(loadConfig(env)), null);
 });
