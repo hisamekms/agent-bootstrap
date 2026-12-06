@@ -354,3 +354,18 @@ for (const [label, currentCause, replaced, expected] of [
     );
   });
 }
+
+for (const [label, input] of [
+  ["unparseable raw text", "CANARY {not json"],
+  ["oversized raw text", "CANARY" + " ".repeat(256 * 1024)],
+] as const) {
+  test(`Investigator screens ${label} before size and parse checks`, () => {
+    const scan = (text: string) => text.includes("CANARY");
+    const result = parseDiagnosis(input, scan);
+    assert.deepEqual(result, { ok: false, error: "credential-leak" });
+    assert.deepEqual(routeDiagnosis(result, state), {
+      action: "human",
+      reason: "hard-stop",
+    });
+  });
+}

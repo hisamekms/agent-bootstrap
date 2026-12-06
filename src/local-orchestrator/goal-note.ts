@@ -287,12 +287,18 @@ function preservesEntries<T>(
   next: readonly T[],
   provenanceOf: (entry: T) => GoalNoteProvenance | undefined,
 ): boolean {
-  const protectedIds = new Set<string>();
-  for (const entry of previous) {
-    const provenance = provenanceOf(entry);
-    if (provenance && isAuthor(provenance, "human", "canonical"))
-      protectedIds.add(provenance.sourceRecordId);
-  }
+  const humanIds = (entries: readonly T[]) => {
+    const ids = new Set<string>();
+    for (const entry of entries) {
+      const provenance = provenanceOf(entry);
+      if (provenance && isAuthor(provenance, "human", "canonical"))
+        ids.add(provenance.sourceRecordId);
+    }
+    return ids;
+  };
+  const protectedIds = humanIds(previous);
+  // A non-human author may not introduce new human records.
+  for (const id of humanIds(next)) if (!protectedIds.has(id)) return false;
   const protectedContent = (entries: readonly T[]) =>
     entries
       .filter((entry) => {
@@ -431,6 +437,9 @@ export function createGoalNote(
   )
     return { ok: false, error: "invalid-provenance" };
   const preserveHuman = !isAuthor(author, "human", "canonical");
+  // The first version carries the human-approved purpose, so only a human creates it.
+  if (!previous && preserveHuman)
+    return { ok: false, error: "invalid-provenance" };
   const names = Object.keys(GOAL_NOTE_LIMITS) as GoalNoteSection[];
   if (input !== null && typeof input === "object") {
     const candidate = input as Record<string, unknown>;

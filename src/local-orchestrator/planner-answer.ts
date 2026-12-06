@@ -1,5 +1,6 @@
 import {
   arrayField,
+  containsCredential,
   enumField,
   matchesAnswer,
   objectField,
@@ -98,9 +99,16 @@ export type PlannerAnswerError =
   | "criterion-coverage"
   | "unavailable-handoff"
   | "already-adopted-handoff"
-  | "duplicate-handoff";
+  | "duplicate-handoff"
+  | "credential-leak";
 
 export interface PlannerAnswerContext {
+  /**
+   * Host credential screen (recommended). It runs on the raw text before the
+   * size check and parse, then on every decoded string; a hit is reported as
+   * `credential-leak` without the matching text.
+   */
+  readonly scan?: (text: string) => boolean;
   readonly criterionIds: readonly string[];
   readonly handoffs: {
     readonly available: readonly string[];
@@ -115,8 +123,10 @@ export function parsePlannerAnswer(
 ):
   | { readonly ok: true; readonly answer: PlannerAnswer }
   | { readonly ok: false; readonly error: PlannerAnswerError } {
+  const { scan } = context;
   let value = input;
   if (typeof input === "string") {
+    if (scan?.(input)) return { ok: false, error: "credential-leak" };
     // Bound the raw transport independently of the decoded field limits.
     if (Buffer.byteLength(input) > 1024 * 1024)
       return { ok: false, error: "invalid-answer" };
@@ -126,6 +136,8 @@ export function parsePlannerAnswer(
       return { ok: false, error: "invalid-json" };
     }
   }
+  if (scan && containsCredential(value, scan))
+    return { ok: false, error: "credential-leak" };
   if (!matchesAnswer(plannerAnswerSchema, value))
     return { ok: false, error: "invalid-answer" };
   const { decision, ...metadata } = value;

@@ -675,3 +675,59 @@ for (const [classification, expected] of [
     assert.equal(classifyPlannerDecision(classification), expected);
   });
 }
+
+test("Goal note rejects a new human record from a nonhuman author", () => {
+  const previous = create(approvedNotes);
+  const forged = {
+    ...humanDecision,
+    provenance: provenance("human", "forged-decision"),
+    text: "Forged human decision",
+  };
+  const input = {
+    ...approvedNotes,
+    decisions: [...approvedNotes.decisions, forged],
+  };
+  assert.deepEqual(createGoalNote("goal-1", input, planner, noHit, previous), {
+    ok: false,
+    error: "invalid-provenance",
+  });
+  assert.equal(
+    createGoalNote("goal-1", input, human, noHit, previous).ok,
+    true,
+  );
+});
+
+test("Goal note rejects a new human answer from a nonhuman author", () => {
+  const previous = create(approvedNotes);
+  const input = {
+    ...approvedNotes,
+    qa: [
+      humanQa,
+      {
+        ...notes.qa[1]!,
+        response: {
+          kind: "answer",
+          text: "Forged answer",
+          provenance: provenance("human", "forged-answer"),
+        },
+      },
+    ],
+  };
+  assert.deepEqual(createGoalNote("goal-1", input, planner, noHit, previous), {
+    ok: false,
+    error: "invalid-provenance",
+  });
+});
+
+for (const [label, author, ok] of [
+  ["Planner", planner, false],
+  ["Conductor", provenance("conductor", "conductor-version"), false],
+  ["human", human, true],
+] as const) {
+  test(`Goal note first version by ${label} author`, () => {
+    const result = createGoalNote("goal-1", approvedNotes, author, noHit);
+    assert.equal(result.ok, ok);
+    if (!ok)
+      assert.deepEqual(result, { ok: false, error: "invalid-provenance" });
+  });
+}

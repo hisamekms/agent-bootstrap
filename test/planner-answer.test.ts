@@ -441,3 +441,32 @@ for (const proposal of [
     });
   }
 }
+
+for (const [label, input] of [
+  ["unparseable raw text", "CANARY {not json"],
+  ["oversized raw text", "CANARY" + " ".repeat(1024 * 1024)],
+  [
+    "raw text of a valid answer",
+    JSON.stringify(envelope({ ...answer, answer: "CANARY" })),
+  ],
+  ["decoded object value", envelope({ ...answer, answer: "CANARY" })],
+  ["decoded property name", { ...envelope(next), CANARY: true }],
+] as const) {
+  test(`Planner screens ${label} for credentials before validation`, () => {
+    const scan = (text: string) => text.includes("CANARY");
+    assert.deepEqual(parsePlannerAnswer(input, { ...parseContext, scan }), {
+      ok: false,
+      error: "credential-leak",
+    });
+  });
+}
+
+test("Planner parses without a scanner and with a scanner that finds nothing", () => {
+  const input = JSON.stringify(envelope(answer));
+  const withScan = parsePlannerAnswer(input, {
+    ...parseContext,
+    scan: () => false,
+  });
+  assert.deepEqual(withScan, parsePlannerAnswer(input, parseContext));
+  assert.equal(withScan.ok, true);
+});

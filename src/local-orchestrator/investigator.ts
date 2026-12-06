@@ -50,6 +50,8 @@ export function parseDiagnosis(
 ): DiagnosisResult {
   let value = input;
   if (typeof input === "string") {
+    // Screen the raw text first: oversized or unparseable text is still screened.
+    if (scan(input)) return { ok: false, error: "credential-leak" };
     if (Buffer.byteLength(input) > 256 * 1024)
       return { ok: false, error: "invalid-diagnosis" };
     try {
