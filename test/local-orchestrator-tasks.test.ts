@@ -111,6 +111,7 @@ import {
   configRoot,
   projectStateDirectory,
   projectConfigDirectory,
+  userConfigPath,
   writePrivateConfig,
   userStateDirectory,
 } from "../src/config/layers.ts";
@@ -7369,13 +7370,17 @@ for (const kind of ["passed row", "passed event", "failure event"] as const) {
 }
 
 test(
-  "startup marks a dead host check interrupted and keeps the slot blocked until operator clear",
+  "startup marks a dead host check interrupted and blocks every slot until operator clear",
   gitTestOptions,
   async () => {
     using root = mkdtempDisposableSync(
       join(realpathSync(tmpdir()), "lo-vm-slot-"),
     );
     const env = configEnv(root.path);
+    writePrivateConfig(userConfigPath(env), configRoot(env), {
+      version: 1,
+      vmJobs: { slots: 2 },
+    });
     const projects = join(userStateDirectory(env), "projects");
     mkdirSync(projects, { recursive: true, mode: 0o700 });
     using state = orchestratorFixture("lo-host-interrupted-", projects);
@@ -7390,7 +7395,7 @@ test(
     const gate = await f.gate();
     authorizeHostRun(state.store, gate);
     const msbHome = join(state.root, "leftover-vms");
-    const release = tryStartVmJob(env);
+    const release = tryStartVmJob(env, { exclusive: true });
     assert.ok(release);
     state.store.beginHostCheck(gate.id, 0, msbHome);
     state.store.recordHostCheck(gate.id, checkPassed, false);

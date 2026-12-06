@@ -506,6 +506,37 @@ export async function doctor(
       );
     }
     layers = loadConfig(host.env, target?.configDirectory, host.actorHarnesses);
+    let vmJobs: ReturnType<typeof vmJobHeld> | undefined;
+    try {
+      vmJobs = vmJobHeld(host.env);
+      add(
+        check(
+          "vm-job-slots",
+          "ok",
+          `${vmJobs.configuredSlots} configured. ${vmJobs.slots
+            .map(
+              ({ slot, held, retired }) =>
+                `Slot ${slot} ${held ? "held" : "free"}${retired ? " (retired)" : ""}`,
+            )
+            .join(", ")}.`,
+        ),
+        false,
+      );
+    } catch (error) {
+      add(
+        check(
+          "vm-job-slots",
+          "wrong",
+          `VM job slots cannot be inspected: ${error instanceof Error ? error.message : String(error)}`,
+          [
+            "Fix the VM job lock files in the user state directory, then rerun agent-bootstrap doctor.",
+          ],
+          false,
+          true,
+        ),
+        false,
+      );
+    }
     if (!concierge && lock) {
       if (target) add(await environmentDoctor(target, lock), false);
       if (path === undefined) {
@@ -555,7 +586,14 @@ export async function doctor(
         !valid,
       );
       if (job?.status === "running" || job?.status === "interrupted") {
-        const live = job.status === "running" && vmJobHeld(target.env);
+        // Host checks hold every configured slot, so a partial hold is not
+        // the running check. target.env is host.env for doctor.
+        const live =
+          job.status === "running" &&
+          !!vmJobs &&
+          vmJobs.slots
+            .filter(({ retired }) => !retired)
+            .every(({ held }) => held);
         if (!live) {
           const listing =
             job.msbHome && isAbsolute(job.msbHome)

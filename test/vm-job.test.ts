@@ -1,0 +1,351 @@
+import assert from "node:assert/strict";
+import {
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempDisposableSync,
+  realpathSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import {
+  configRoot,
+  loadConfig,
+  parseConfig,
+  userConfigPath,
+  userStateDirectory,
+  writePrivateConfig,
+  type VmJobsConfig,
+} from "../src/config/layers.ts";
+import {
+  tryLockVmJob,
+  tryStartVmJob,
+  vmJobHeld,
+  withVmJob,
+} from "../src/local-orchestrator/vm-job.ts";
+import { ConfigError } from "../src/config/messages.ts";
+import { configEnv } from "./config-fixture.ts";
+
+declare const Bun: {
+  spawn(
+    argv: string[],
+    options: { env: NodeJS.ProcessEnv; stdout: "pipe"; stderr: "inherit" },
+  ): {
+    stdout: ReadableStream<Uint8Array>;
+    kill(signal: NodeJS.Signals): void;
+    exited: Promise<number>;
+  };
+};
+
+function fixture() {
+  const root = mkdtempDisposableSync(join(realpathSync(tmpdir()), "vm-slots-"));
+  const env = configEnv(root.path);
+  return {
+    env,
+    state: userStateDirectory(env),
+    configure(vmJobs: VmJobsConfig) {
+      writePrivateConfig(userConfigPath(env), configRoot(env), {
+        version: 1,
+        vmJobs,
+      });
+    },
+    [Symbol.dispose]: () => root.remove(),
+  };
+}
+
+const held = (env: NodeJS.ProcessEnv) =>
+  vmJobHeld(env)
+    .slots.filter(({ retired }) => !retired)
+    .map(({ held }) => held);
+const shared = { exclusive: false } as const;
+
+test("defaults to slot zero and status inspection leaves unused state absent", () => {
+  using state = fixture();
+  assert.deepEqual(vmJobHeld(state.env), {
+    configuredSlots: 1,
+    slots: [{ slot: 0, held: false, retired: false }],
+  });
+  assert.equal(lstatSync(state.state, { throwIfNoEntry: false }), undefined);
+  const release = tryStartVmJob(state.env);
+  assert.ok(release);
+  try {
+    assert.deepEqual(held(state.env), [true]);
+    assert.equal(
+      lstatSync(join(state.state, "vm-job.sqlite")).mode & 0o777,
+      0o600,
+    );
+    assert.equal(tryStartVmJob(state.env), undefined);
+  } finally {
+    release();
+  }
+  assert.deepEqual(held(state.env), [false]);
+});
+
+test("two slots admit two jobs and reuse the first free slot", () => {
+  using state = fixture();
+  state.configure({ slots: 2 });
+  const first = tryStartVmJob(state.env, shared);
+  assert.ok(first);
+  try {
+    const second = tryStartVmJob(state.env, shared);
+    assert.ok(second);
+    try {
+      assert.deepEqual(held(state.env), [true, true]);
+      assert.equal(tryStartVmJob(state.env, shared), undefined);
+      first();
+      assert.deepEqual(held(state.env), [false, true]);
+      const next = tryStartVmJob(state.env, shared);
+      assert.ok(next);
+      next();
+    } finally {
+      second();
+    }
+  } finally {
+    first();
+  }
+});
+
+test("both budget dimensions are enforced and released with the slot", () => {
+  using state = fixture();
+  state.configure({ slots: 2, memoryMiB: 2048, cpus: 3 });
+  const first = tryStartVmJob(state.env, {
+    exclusive: false,
+    weight: { memoryMiB: 1024, cpus: 2 },
+  });
+  assert.ok(first);
+  try {
+    assert.equal(
+      tryStartVmJob(state.env, {
+        exclusive: false,
+        weight: { memoryMiB: 1025, cpus: 1 },
+      }),
+      undefined,
+    );
+    assert.equal(
+      tryStartVmJob(state.env, {
+        exclusive: false,
+        weight: { memoryMiB: 1024, cpus: 2 },
+      }),
+      undefined,
+    );
+    assert.equal(
+      tryStartVmJob(state.env, {
+        exclusive: false,
+        weight: { memoryMiB: 1024 },
+      }),
+      undefined,
+    );
+    const second = tryStartVmJob(state.env, {
+      exclusive: false,
+      weight: { memoryMiB: 1024, cpus: 1 },
+    });
+    assert.ok(second);
+    second();
+  } finally {
+    first();
+  }
+  const whole = tryStartVmJob(state.env, {
+    exclusive: false,
+    weight: { memoryMiB: 2048, cpus: 3 },
+  });
+  assert.ok(whole);
+  whole();
+});
+
+test("exclusive host checks and recovery wait for all slots and cover config increases", () => {
+  using state = fixture();
+  state.configure({ slots: 2 });
+  const first = tryStartVmJob(state.env, shared);
+  assert.ok(first);
+  const second = tryStartVmJob(state.env, shared);
+  first();
+  assert.ok(second);
+  try {
+    assert.deepEqual(held(state.env), [false, true]);
+    assert.equal(tryStartVmJob(state.env, { exclusive: true }), undefined);
+    assert.equal(tryLockVmJob(state.env), undefined);
+    state.configure({ slots: 1 });
+    assert.equal(tryStartVmJob(state.env, shared), undefined);
+    state.configure({ slots: 2 });
+  } finally {
+    second();
+  }
+  const check = tryStartVmJob(state.env, { exclusive: true });
+  assert.ok(check);
+  try {
+    assert.deepEqual(held(state.env), [true, true]);
+    state.configure({ slots: 3 });
+    assert.deepEqual(held(state.env), [true, true, true]);
+    assert.equal(tryStartVmJob(state.env, shared), undefined);
+  } finally {
+    check();
+  }
+  const recovery = tryLockVmJob(state.env);
+  assert.ok(recovery);
+  recovery();
+});
+
+test("a launcher crash frees the OS lock and its recorded resources", async () => {
+  using state = fixture();
+  state.configure({ slots: 2, cpus: 2 });
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "-e",
+      `
+      import { tryStartVmJob } from ${JSON.stringify(new URL("../src/local-orchestrator/vm-job.ts", import.meta.url).href)};
+      const release = tryStartVmJob(process.env, { exclusive: false, weight: { cpus: 2 } });
+      if (!release) process.exit(2);
+      process.once("SIGTERM", () => {
+        release();
+        process.exit(0);
+      });
+      setInterval(() => {}, 1000);
+      console.log("locked");
+    `,
+    ],
+    { env: state.env, stdout: "pipe", stderr: "inherit" },
+  );
+  const stdout = child.stdout.getReader();
+  try {
+    const line = await stdout.read();
+    assert.equal(new TextDecoder().decode(line.value).trim(), "locked");
+    assert.deepEqual(held(state.env), [true, false]);
+    assert.equal(
+      tryStartVmJob(state.env, { exclusive: false, weight: { cpus: 1 } }),
+      undefined,
+    );
+    child.kill("SIGKILL");
+    await child.exited;
+    assert.deepEqual(held(state.env), [false, false]);
+    const next = tryStartVmJob(state.env, {
+      exclusive: false,
+      weight: { cpus: 2 },
+    });
+    assert.ok(next);
+    next();
+  } finally {
+    child.kill("SIGKILL");
+    stdout.releaseLock();
+    await child.exited;
+  }
+});
+
+test("slot configuration is user-only and validates limits", () => {
+  using state = fixture();
+  state.configure({ slots: 8, memoryMiB: 4096, cpus: 4 });
+  const layers = loadConfig(state.env);
+  assert.deepEqual(layers.config.vmJobs, {
+    slots: 8,
+    memoryMiB: 4096,
+    cpus: 4,
+  });
+  assert.equal(layers.sources.vmJobs, "user");
+  assert.deepEqual(
+    parseConfig({ version: 1, vmJobs: { cpus: 2 } }, "user").vmJobs,
+    { slots: 1, cpus: 2 },
+  );
+  for (const layer of ["approved", "local"] as const)
+    assert.throws(
+      () => parseConfig({ version: 1, vmJobs: { slots: 2 } }, layer),
+      /: vmJobs\. Allowed only in user configuration/,
+    );
+  for (const [vmJobs, key] of [
+    [{ slots: 0 }, "vmJobs.slots"],
+    [{ slots: 9 }, "vmJobs.slots"],
+    [{ slots: 1.5 }, "vmJobs.slots"],
+    [{ slots: null }, "vmJobs.slots"],
+    [{ memoryMiB: 0 }, "vmJobs.memoryMiB"],
+    [{ cpus: "2" }, "vmJobs.cpus"],
+    [{ extra: true }, "vmJobs"],
+  ] as const)
+    assert.throws(() => parseConfig({ version: 1, vmJobs }, "user"), {
+      message: new RegExp(`: ${key.replace(".", "\\.")}\\.`),
+    });
+});
+
+test("unsafe lock files are refused even if the first slot is available", () => {
+  using state = fixture();
+  state.configure({ slots: 2 });
+  mkdirSync(state.state, { recursive: true, mode: 0o700 });
+  const slot = join(state.state, "vm-job-1.sqlite");
+  writeFileSync(slot, "", { mode: 0o644 });
+  assert.throws(() => tryStartVmJob(state.env, shared), /Unsafe VM job lock/);
+  chmodSync(slot, 0o600);
+  symlinkSync(slot, join(state.state, "vm-job-2.sqlite"));
+  state.configure({ slots: 3 });
+  assert.throws(() => tryStartVmJob(state.env, shared), /Unsafe VM job lock/);
+});
+
+test("exclusive jobs skip the budget and shared jobs without a weight are a configuration error", async () => {
+  using state = fixture();
+  state.configure({ slots: 2, memoryMiB: 512, cpus: 1 });
+  // Legacy exclusive callers (sandbox shell, environment, secret test,
+  // profile build) declare no weight and still run alone.
+  assert.equal(await withVmJob(state.env, async () => "ran"), "ran");
+  const alone = tryStartVmJob(state.env, {
+    exclusive: true,
+    weight: { memoryMiB: 4096, cpus: 8 },
+  });
+  assert.ok(alone);
+  alone();
+  await assert.rejects(
+    withVmJob(state.env, async () => "never", shared),
+    (error) =>
+      error instanceof ConfigError && /vmJobs\.memoryMiB/.test(error.message),
+  );
+  const big = tryStartVmJob(state.env, {
+    exclusive: false,
+    weight: { memoryMiB: 1024, cpus: 1 },
+  });
+  assert.equal(big, undefined);
+});
+
+test("the default start is exclusive and doctor inspection lists held retired slots", () => {
+  using state = fixture();
+  state.configure({ slots: 3 });
+  const first = tryStartVmJob(state.env, shared);
+  assert.ok(first);
+  try {
+    assert.equal(tryStartVmJob(state.env), undefined);
+    state.configure({ slots: 1 });
+    const second = tryStartVmJob(state.env);
+    assert.equal(second, undefined);
+  } finally {
+    first();
+  }
+  state.configure({ slots: 3 });
+  const a = tryStartVmJob(state.env, shared);
+  const b = tryStartVmJob(state.env, shared);
+  assert.ok(a && b);
+  try {
+    state.configure({ slots: 1 });
+    assert.deepEqual(vmJobHeld(state.env), {
+      configuredSlots: 1,
+      slots: [
+        { slot: 0, held: true, retired: false },
+        { slot: 1, held: true, retired: true },
+      ],
+    });
+  } finally {
+    a();
+    b();
+  }
+});
+
+test("the unsafe lock error names the file and the fix", () => {
+  using state = fixture();
+  mkdirSync(state.state, { recursive: true, mode: 0o700 });
+  const slot = join(state.state, "vm-job.sqlite");
+  writeFileSync(slot, "", { mode: 0o644 });
+  assert.throws(
+    () => tryStartVmJob(state.env),
+    (error) =>
+      error instanceof Error &&
+      error.message.includes(JSON.stringify(slot)) &&
+      /chmod 600/.test(error.message),
+  );
+});

@@ -146,6 +146,13 @@ export interface SecretEnvGrant {
   readonly research?: boolean;
 }
 export const DEFAULT_CONCIERGE_LIFETIME_MINUTES = 480;
+export const MAX_VM_JOB_SLOTS = 8;
+
+export interface VmJobsConfig {
+  slots: number;
+  memoryMiB?: number;
+  cpus?: number;
+}
 
 export interface ResearchSettings {
   concurrency: number;
@@ -160,6 +167,7 @@ export interface Config {
   actors?: { Executor?: Harness };
   codex?: { model: string; auth: "siwc" };
   microsandbox?: { home: string };
+  vmJobs?: VmJobsConfig;
   repositories?: { root: string };
   verification?: VerificationConfig;
   review?: { humanPaths: readonly string[] };
@@ -823,11 +831,39 @@ export function parseConfig(
       "research",
     );
   if (layer === "user")
-    keys.push("volumes", "secrets", "microsandbox", "repositories");
+    keys.push("volumes", "secrets", "microsandbox", "repositories", "vmJobs");
   if (layer === "local")
     keys.push("hostChecks", "review", "diagnostics", "workflow");
   if (layer !== "user") keys.push("commits", "checks");
   const raw = record(value, key, next);
+  let vmJobs: VmJobsConfig | undefined;
+  if (Object.hasOwn(raw, "vmJobs")) {
+    if (layer !== "user")
+      invalid("vmJobs", "Allowed only in user configuration.", next);
+    const jobs = record(raw.vmJobs, "vmJobs", next, [
+      "slots",
+      "memoryMiB",
+      "cpus",
+    ]);
+    for (const field of ["slots", "memoryMiB", "cpus"] as const) {
+      if (!Object.hasOwn(jobs, field)) continue;
+      const value = jobs[field];
+      const max =
+        field === "slots" ? MAX_VM_JOB_SLOTS : Number.MAX_SAFE_INTEGER;
+      if (
+        typeof value !== "number" ||
+        !Number.isSafeInteger(value) ||
+        value < 1 ||
+        value > max
+      )
+        invalid(
+          `vmJobs.${field}`,
+          `Expected an integer from 1 to ${max}.`,
+          next,
+        );
+    }
+    vmJobs = { ...jobs, slots: jobs.slots ?? 1 } as VmJobsConfig;
+  }
   validateWorkflow(raw, layer, next);
   let checks: ChecksConfig | undefined;
   if (Object.hasOwn(raw, "checks")) {
@@ -1339,6 +1375,7 @@ export function parseConfig(
   }
   return {
     ...config,
+    ...(vmJobs && { vmJobs }),
     ...(checks && { checks }),
     ...(Object.hasOwn(raw, "hostChecks") && {
       hostChecks: parseHostChecks(raw.hostChecks, next),
@@ -1417,6 +1454,10 @@ export function mergeConfig(
 ) {
   const config: Omit<Config, "checks"> = { version: 1 };
   const sources: Record<string, Layer | Layer[]> = Object.create(null);
+  if (user.vmJobs) {
+    config.vmJobs = user.vmJobs;
+    sources.vmJobs = "user";
+  }
   if (user.microsandbox) {
     config.microsandbox = user.microsandbox;
     sources["microsandbox.home"] = "user";
@@ -1439,6 +1480,12 @@ export function mergeConfig(
     ["approved", approved],
     ["local", local],
   ] as const) {
+    if (layer !== "user" && settings && Object.hasOwn(settings, "vmJobs"))
+      invalid(
+        "vmJobs",
+        "Allowed only in user configuration.",
+        layerFile(layer, env, directory),
+      );
     if (settings)
       validateWorkflow(settings, layer, layerFile(layer, env, directory));
   }

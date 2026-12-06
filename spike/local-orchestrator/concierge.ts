@@ -705,8 +705,12 @@ async function launchConcierge(
     setStage("launch or clean up session");
     if (volumeShell) {
       const { host } = observed;
-      const result = await withVmJob(target.env, () =>
-        host.runVolumeShell(volumeShell),
+      // The audited volume shell carries no provider credentials and can
+      // share the pool with other volume shells.
+      const result = await withVmJob(
+        target.env,
+        () => host.runVolumeShell(volumeShell),
+        { exclusive: false, weight: conciergeProfile },
       );
       if (result.code) console.error(result.code);
       if (result.outcome !== "ok" || result.terminal?.exitCode !== 0)
@@ -915,7 +919,9 @@ async function launchConcierge(
           hostCheckPaths: {
             agentHome: home,
             auditRoot: config.directory,
-            tryJobSlot: () => tryStartVmJob(target.env),
+            // Host checks, boot, ActorRunner and Conductor share this hook,
+            // so it stays exclusive until scheduled work gets its own hook.
+            tryJobSlot: () => tryStartVmJob(target.env, { exclusive: true }),
             tryRecoverySlot: () => tryLockVmJob(target.env),
           },
           readChecks: () =>
