@@ -175,12 +175,18 @@ Task の外のファイルへの参照など）、人が Workplace で置き換�
    Concierge が下書きして人が承認した Task も AI の Task である。
 2. **続けての置き換えは系統をさかのぼって数える。** `task_supersessions` を置き換え先から
    もとへたどり、提案の出どころが Concierge の置き換えを数える。Concierge 以外の置き換えで
-   数え直す。2 回続いたら 3 回目は人に回す。
+   数え直す。2 回続いたら 3 回目は人に回す。ただし Concierge 以外の置き換えは
+   人が確定したものだけで、その Task は `human-task` で人に残るので、数え直しは
+   実際には起きない。
 3. **拒否は理由で区別する。** ワイヤーのコードは今までどおり `concierge-action-refused` で、
    結果に `reason` と短い説明を足す。理由は `host-api.call` の監査にも書く。
    既存の拒否にも理由を付ける（`policy-loosening`、`human-review-path`、`excluded-file`、
    `operator-only-failure`、`retry-note-or-beyond-limit`、`withdraw-not-cleanup`、
-   `not-own-draft`）。理由の一覧は `src/local-orchestrator/concierge-refusals.ts` にある。
+   `not-current-draft`）。理由の一覧は `src/local-orchestrator/concierge-refusals.ts` にある。
+   人の Task の取り下げも `human-task` で人に残す。
+   Goal の範囲の外には、パスのほか、Goal の `scope.profiles` にないプロファイルと
+   `scope.actors` にないアクター（置き換えは Executor になる）も含める。
+   Task の数の上限は置き換えの既存の検査に残す。
 4. **下書きの前に分かるようにする。** `recovery` がオンのとき、`get_task_failure` は
    Task だけで決まる拒否（人の Task、続けての置き換え、人が調べる失敗）を返す。
    `draft_supersede` は下書きを保存したうえで、Concierge が確定できるか
@@ -191,7 +197,14 @@ Task の外のファイルへの参照など）、人が Workplace で置き換�
    拒否の理由、Concierge の理由と basis）を書く。許可のあとで断った操作は、許可の記録と
    `host-api.call` の `reason` で分かる。どちらも「Concierge がしたこと」に
    「人に回した理由」として日本語で出す。export には理由の本文を出さず、
-   SHA-256 と長さだけを出す。
+   SHA-256 と長さだけを出す。拒否の記録には最初は回数の上限を付けない（決定 6 と同じく、
+   記録を見て決める）。止まったセッションの拒否は記録しない。
 6. **指示を変える。** Concierge の後始末の指示は、Planner が登録した Task が中身や範囲の誤りで
    失敗したら自分で書き直して確定し、上の表で人に回すものと製品の仕様の判断だけを人に
    伝える、とする。拒否の理由が返ったら回り道をせず、理由を人に伝える。
+7. **非対称は意図したものである。** Concierge が `draft_task` で出す Task の提案は、
+   これまでどおり必ず人が承認する。一方、AI の Task を Concierge が置き換えるときは、
+   Goal の範囲の中なら説明と完了条件を人なしで書き換えられる。置き換えの結果は
+   Reviewer、検証、human-review-paths の検査を通る。範囲を広げる新しい Task は人が見て、
+   範囲の中の書き直しは記録して許す。これは「本当に危ないものだけを止め、ほかは許して
+   記録する」という設計の原則に従う。

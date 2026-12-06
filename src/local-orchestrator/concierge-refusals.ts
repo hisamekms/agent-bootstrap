@@ -8,7 +8,7 @@ export const CONCIERGE_REFUSAL_REASONS = [
   "outside-goal-scope",
   "retry-note-or-beyond-limit",
   "withdraw-not-cleanup",
-  "not-own-draft",
+  "not-current-draft",
 ] as const;
 
 export type ConciergeRefusalReason = (typeof CONCIERGE_REFUSAL_REASONS)[number];
@@ -24,7 +24,7 @@ export const CONCIERGE_REFUSAL_LABELS = {
   "outside-goal-scope": "Goal の範囲の外のパスが要るため",
   "retry-note-or-beyond-limit": "指示付き、または上限を超える再試行のため",
   "withdraw-not-cleanup": "人の判断が必要な取り下げのため",
-  "not-own-draft": "Concierge 自身の現在の案ではないため",
+  "not-current-draft": "今の置き換えの案ではないため",
 } as const satisfies Record<ConciergeRefusalReason, string>;
 
 export function isConciergeRefusalReason(

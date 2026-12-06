@@ -445,7 +445,7 @@ const actionTools = {
     schema({ taskId: idSchema }, ["taskId"]),
   ],
   withdraw_task: [
-    "Withdraw a failed Task with confirm and revision from preview_withdraw_task. A withdrawal that would end the Goal, and Tasks stopped for the operator to investigate, stay with the operator.",
+    "Withdraw a failed Task with confirm and revision from preview_withdraw_task. A withdrawal that would end the Goal, Tasks a human registered or replaced, and Tasks stopped for the operator to investigate stay with the operator.",
     schema(
       {
         taskId: idSchema,
@@ -818,7 +818,7 @@ function prepareTool(
         const preview = store.previewWithdrawTask(task.id);
         let handled = true;
         try {
-          store.assertConciergeMayHandle(task.id);
+          store.assertConciergeMayWithdraw(task.id);
         } catch (error) {
           if (!(error instanceof ConciergeActionRefused)) throw error;
           handled = false;
@@ -855,7 +855,7 @@ function prepareTool(
         // Recovery withdraws failed Tasks only, and never the last ones.
         if (task.status !== "failed" || preview.goalOutcome !== "others-remain")
           throw new ConciergeActionRefused("withdraw-not-cleanup");
-        store.assertConciergeMayHandle(task.id);
+        store.assertConciergeMayWithdraw(task.id);
         const channel = authorize(
           "task.withdraw",
           task.id,
