@@ -11,6 +11,8 @@ import { allowsPath, scopePath } from "./model.ts";
 import type { PathViolationReason } from "./path-violations.ts";
 
 export const scopeGrowthReasons = {
+  "human-review": "A human-review path or rule applies to the candidate.",
+  protected: "The candidate changes a protected Check path.",
   deletion: "A regular file can be restored through Git.",
   "executable-mode":
     "Execution remains subject to the VM or a host-check approval.",
@@ -144,6 +146,7 @@ export function classifyScopeGrowth(
   humanReview: ReadonlySet<string>,
   priorGrants: number,
   policyFor: (path: string) => ScopeGrowthPolicy,
+  options?: { v2: true },
 ) {
   const grants: ScopeGrant[] = [];
   const denied: { path: string; reason: PathViolationReason }[] = [];
@@ -153,20 +156,27 @@ export function classifyScopeGrowth(
     const policy = stop ? undefined : policyFor(path);
     const reason =
       stop ??
-      (policy?.disabled
-        ? "scope-growth-off"
-        : humanReview.has(path)
-          ? "human-review"
-          : facts.protectedPaths?.has(path)
-            ? "protected"
-            : policy?.humanRule
-              ? "human-rule"
-              : undefined);
+      (options?.v2
+        ? undefined
+        : policy?.disabled
+          ? "scope-growth-off"
+          : humanReview.has(path)
+            ? "human-review"
+            : facts.protectedPaths?.has(path)
+              ? "protected"
+              : policy?.humanRule
+                ? "human-rule"
+                : undefined);
     if (reason) {
       denied.push({ path, reason });
       continue;
     }
     const categories: ScopeGrowthCategory[] = [];
+    if (options?.v2) {
+      if (humanReview.has(path) || policy?.humanRule)
+        categories.push("human-review");
+      if (facts.protectedPaths?.has(path)) categories.push("protected");
+    }
     if (!allowsPath(goalPaths, path)) categories.push("goal-scope-outside");
     if (newMode === "000000") categories.push("deletion");
     if (

@@ -1,3 +1,5 @@
+import { Conductor, conductorErrorCode } from "./conductor-runtime.ts";
+import type { ResolvedChecks } from "./checks.ts";
 import {
   createConciergeEventChannel,
   type ConciergeEventChannel,
@@ -273,6 +275,10 @@ export interface ConciergeDeps {
   readonly note?: (message: string) => void;
   readonly verification?: Verification;
   readonly readVerification?: () => Verification | undefined;
+  readonly readChecks?: () => Pick<
+    ResolvedChecks,
+    "digest" | "protectedPaths"
+  > | null;
   readonly taskEnvironment?: Omit<TaskEnvironmentOptions, "autoBuild">;
   readonly listen?: (
     ...args: Parameters<typeof HostApiServer.listen>
@@ -923,6 +929,23 @@ export async function startConcierge(
 ) {
   const { host, store, auth, install } = deps;
   const { config, baseImage, conciergeProfile } = deps;
+  const v2 = store.hasV2Workflow();
+  const tryVmJobSlot = deps.hostCheckPaths?.tryJobSlot;
+  if (v2 && !tryVmJobSlot)
+    throw new ConfigError(
+      "workflow",
+      "Workflow v2 requires a VM job slot provider.",
+      "Start Concierge with a host that supplies a VM job slot.",
+    );
+  if (
+    v2 &&
+    !(deps.readVerification ? deps.readVerification() : deps.verification)
+  )
+    throw new ConfigError(
+      "verification",
+      "Workflow v2 requires a verification suite.",
+      "Configure verification before starting the v2 workflow.",
+    );
   const state = userStateDirectory(options.target?.env ?? process.env);
   const conciergeVariable = requireConciergeSecretLaunch(
     config,
@@ -1294,9 +1317,7 @@ export async function startConcierge(
       ...(tasks ? { tasks } : {}),
       autoApproveRegistrations: true,
       canScheduleTasks: () => !isStopping(),
-      ...(deps.hostCheckPaths && {
-        tryVmJobSlot: deps.hostCheckPaths.tryJobSlot,
-      }),
+      ...(tryVmJobSlot && { tryVmJobSlot }),
       runPlanner: (...args) => {
         if (isStopping()) throw new Error("Concierge session ended");
         return runPlanner(...args);
@@ -1337,6 +1358,27 @@ export async function startConcierge(
         }
       },
     });
+    if (v2 && !tasks)
+      throw new ConfigError(
+        "workflow",
+        "Workflow v2 requires Executor and verification support.",
+        "Start Concierge with a host that supports both.",
+      );
+    const conductor =
+      v2 && tasks && tryVmJobSlot
+        ? new Conductor({
+            store,
+            tasks,
+            currentMain,
+            scan,
+            tryVmJobSlot,
+            canContinue: () => !isStopping(),
+            readChecks: deps.readChecks,
+            onTaskError: (taskId, code) =>
+              console.error("concierge-conductor-task-failed", taskId, code),
+          })
+        : undefined;
+    let nextConductorTick = 0;
     let drainRequested = false;
     let conciergeStarted = false;
     const scheduleDrain = () => {
@@ -1345,6 +1387,22 @@ export async function startConcierge(
       if (drain) return;
       drainRequested = false;
       drain = runner.drain();
+      if (conductor) {
+        drain = drain.then(async () => {
+          if (isStopping() || performance.now() < nextConductorTick) return;
+          try {
+            const transitioned = store.hasV2Work() && (await conductor.tick());
+            nextConductorTick = transitioned ? 0 : performance.now() + 15_000;
+            drainRequested ||= transitioned;
+          } catch (error) {
+            console.error(
+              "concierge-conductor-tick-failed",
+              conductorErrorCode(error),
+            );
+            throw error;
+          }
+        });
+      }
       void drain.then(
         () => {
           drain = undefined;
@@ -1648,18 +1706,30 @@ export async function startConcierge(
             failure.error instanceof SandboxRuntimeError &&
             failure.error.cleanupFailed
           )));
-    await cleanup("concierge-end-session-failed", () =>
-      store.endSession(sessionId, {
-        mode,
-        status: recycled
-          ? "cancelled"
-          : !failure && outcome === "ok" && exitCode === 0
-            ? "succeeded"
-            : "failed",
-        exitCode,
-        ...(recycled ? { code: "recycled" } : code ? { code } : {}),
-      }),
-    );
+    if (v2 && drain) {
+      // Recovery treats an active Concierge session as the owner of live work.
+      options.onRunnerDrain?.(drain, code === "lifetime-expired");
+      drainError = await waitForDrain(drain);
+      if (drainError && !options.workplaceSignal)
+        cleanupErrors.push(drainError);
+    }
+    if (drainError === "concierge-drain-pending")
+      await cleanup("concierge-record-drain-pending-failed", () =>
+        store.recordConciergeDrainPending(sessionId),
+      );
+    else
+      await cleanup("concierge-end-session-failed", () =>
+        store.endSession(sessionId, {
+          mode,
+          status: recycled
+            ? "cancelled"
+            : !failure && outcome === "ok" && exitCode === 0
+              ? "succeeded"
+              : "failed",
+          exitCode,
+          ...(recycled ? { code: "recycled" } : code ? { code } : {}),
+        }),
+      );
     const closing = cleanup("concierge-close-api-failed", () =>
       server?.close(),
     );
@@ -1667,7 +1737,7 @@ export async function startConcierge(
       for (const id of queued) cancelQueued(id);
     });
     await closing;
-    if (drain) {
+    if (!v2 && drain) {
       options.onRunnerDrain?.(drain, code === "lifetime-expired");
       drainError = await waitForDrain(drain, options.workplaceSignal);
       if (drainError && !options.workplaceSignal)
@@ -1690,8 +1760,8 @@ export async function startConcierge(
   if (
     drainError &&
     options.workplaceSignal &&
-    code !== "cleanup-failed" &&
-    code !== "concierge-cleanup-required"
+    ((v2 && drainError === "concierge-drain-pending") ||
+      (code !== "cleanup-failed" && code !== "concierge-cleanup-required"))
   )
     return {
       sessionId,

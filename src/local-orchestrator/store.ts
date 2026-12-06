@@ -1,9 +1,23 @@
+import { decide } from "./conductor.ts";
 import type { ResolvedChecks } from "./checks.ts";
+import { goalAcceptanceTask, type NextTaskSource } from "./next-task.ts";
 import {
+  beginCheckRun,
+  beginV2Stage,
+  completeV2Goal,
   goalWorkflow,
+  initV2Task,
+  isStartableV2Task,
   recordCheckConfiguration,
+  recordFootprint,
   recordGoalWorkflow,
+  retryableV2PlanIds,
+  startableV2TaskIds,
+  terminalStageTrigger,
+  transitionV2Task,
+  v2Task,
   workflowSchema,
+  type V2TaskChange,
   type Workflow,
   type WorkflowAudit,
 } from "./workflow-store.ts";
@@ -351,6 +365,7 @@ export type StoreErrorCode =
   | "goal-export-record-failed"
   | "export-head-mismatch"
   | "task-constraints"
+  | "workflow-v2"
   | "actor-unavailable"
   | "toolchain-profile"
   | "context-mismatch"
@@ -443,6 +458,12 @@ export class OrchestratorStoreError extends Error {
     );
     this.name = "OrchestratorStoreError";
     this.code = code;
+  }
+}
+
+export class GoalBranchChangeInProgressError extends OrchestratorStoreError {
+  constructor() {
+    super("write-failed");
   }
 }
 
@@ -705,6 +726,10 @@ const researchCallsIndexes = `
 export interface ResearchLimits {
   readonly maxCalls?: number;
   readonly maxConcurrent?: number;
+}
+interface StoreOptions {
+  readonly researchLimits?: ResearchLimits;
+  readonly maxActiveTasksPerGoal?: number;
 }
 const defaultResearchLimits = { maxCalls: 32, maxConcurrent: 1 } as const;
 const processStartedAt = new Date(performance.timeOrigin).toISOString();
@@ -1434,6 +1459,11 @@ const interruptedExecution = `status IN ('queued', 'running')
   AND (status = 'running' OR NOT EXISTS (
     SELECT 1 FROM goal_decompositions WHERE execution_id = executions.id
   ))`;
+const interruptedV2Execution = `status IN ('queued', 'running')
+  AND task_id IN (
+    SELECT s.task_id FROM task_stages s
+    JOIN goal_workflows w ON w.goal_id = s.goal_id AND w.workflow = 'v2'
+  )`;
 const executionAgentColumns = ["harness", "model"]
   .map(
     (field) => `(SELECT json_extract(data, '$.${field}') FROM events
@@ -1885,6 +1915,7 @@ export class OrchestratorStore {
   readonly #readLocalMain: LocalMainReader;
   readonly #toolchainProfile: BunProfileName;
   readonly #researchLimits: Required<ResearchLimits>;
+  readonly #maxActiveTasksPerGoal: number;
   #closed = false;
   #writeFailed = false;
   #changingGoalBranch = false;
@@ -1898,17 +1929,24 @@ export class OrchestratorStore {
     | undefined;
   #publishConfig: PublishConfig = publishDefaults;
   #workflow: Workflow = "v1";
+  #nextTaskSource: NextTaskSource = { next: goalAcceptanceTask };
   #outputLanguageConfig: OutputLanguageConfig | null = null;
 
   private constructor(
     db: Connection,
     readLocalMain: LocalMainReader,
     verificationProfile?: ProfileName,
-    researchLimits?: ResearchLimits,
+    options?: StoreOptions,
   ) {
+    const { maxActiveTasksPerGoal = 1, researchLimits } = options ?? {};
     this.#db = db;
     this.#readLocalMain = readLocalMain;
     this.#toolchainProfile = targetToolchainProfile(verificationProfile);
+    this.#maxActiveTasksPerGoal = integer(
+      maxActiveTasksPerGoal,
+      1,
+      Number.MAX_SAFE_INTEGER,
+    );
     this.#researchLimits = {
       maxCalls: integer(
         researchLimits?.maxCalls ?? defaultResearchLimits.maxCalls,
@@ -1927,7 +1965,7 @@ export class OrchestratorStore {
     filename: string,
     readLocalMain: LocalMainReader,
     verificationProfile?: ProfileName,
-    options?: { readonly researchLimits?: ResearchLimits },
+    options?: StoreOptions,
   ): OrchestratorStore {
     let db: Connection | undefined;
     try {
@@ -2226,6 +2264,9 @@ export class OrchestratorStore {
               ${researchCallsIndexes}
             `);
           if (version < 26) connection.exec(workflowSchema);
+          // This constraint also applies to workflow rows created by the
+          // original v26 schema. Install it under the schema write lock.
+          connection.exec(terminalStageTrigger);
           if (version < schemaVersion)
             connection.exec(`PRAGMA user_version=${schemaVersion}`);
         })
@@ -2241,7 +2282,7 @@ export class OrchestratorStore {
         connection,
         readLocalMain,
         verificationProfile,
-        options?.researchLimits,
+        options,
       );
     } catch {
       try {
@@ -2290,18 +2331,22 @@ export class OrchestratorStore {
     return this.#workflowWrite(write);
   }
 
+  #workflowAudit(at: string): WorkflowAudit {
+    return {
+      at,
+      append: (kind, subject, id, data) => {
+        this.#event(at, kind, subject, id, data);
+      },
+    };
+  }
+
   #workflowWrite<T>(
     write: (db: Connection, audit: WorkflowAudit) => T,
     allowBusyAtStart = false,
   ): T {
     return this.#write((at) => {
       try {
-        return write(this.#db, {
-          at,
-          append: (kind, subject, id, data) => {
-            this.#event(at, kind, subject, id, data);
-          },
-        });
+        return write(this.#db, this.#workflowAudit(at));
       } catch (error) {
         if (error instanceof ContractError)
           throw new OrchestratorStoreError("invalid-params");
@@ -2314,8 +2359,219 @@ export class OrchestratorStore {
     this.#workflow = mode;
   }
 
+  configureNextTaskSource(source: NextTaskSource): void {
+    this.#nextTaskSource = source;
+  }
+
+  hasV2Workflow(): boolean {
+    return (
+      this.#workflow === "v2" ||
+      this.#read(
+        () =>
+          this.#db
+            .query(
+              `SELECT 1 FROM goal_workflows w JOIN goals g ON g.id = w.goal_id
+               WHERE w.workflow = 'v2' AND g.status = 'active' LIMIT 1`,
+            )
+            .get() !== null,
+      )
+    );
+  }
+
   goalWorkflow(id: string): Workflow {
-    return this.workflowRead((db) => goalWorkflow(db, id));
+    return this.workflowRead((db) => goalWorkflow(db, this.#goalId(id)));
+  }
+
+  v2Task(taskId: string) {
+    return this.workflowRead((db) =>
+      v2Task(db, this.#taskId(identifier(taskId))),
+    );
+  }
+
+  transitionV2Task(taskId: string, revision: number, change: V2TaskChange) {
+    return this.workflowWrite((db, audit) =>
+      transitionV2Task(db, audit, taskId, revision, change),
+    );
+  }
+
+  resumeV2Task(taskId: string, revision: number) {
+    return this.workflowWrite((db, audit) => {
+      const task = taskRecord(required(this.#task(identifier(taskId))));
+      if (goalWorkflow(db, task.goalId) !== "v2")
+        throw new OrchestratorStoreError("invalid-transition");
+      const current = v2Task(db, task.id);
+      if (!current || current.revision !== revision) return null;
+      if (
+        !current.holdReason ||
+        current.stage === "done" ||
+        current.stage === "withdrawn"
+      )
+        throw new OrchestratorStoreError("invalid-transition");
+      const { stage, reason } = decide(
+        current,
+        { type: "operator-resume" },
+        task.content.budgets,
+      );
+      const rerun =
+        stage === "implement" || stage === "check" || stage === "ai-review";
+      return transitionV2Task(db, audit, task.id, revision, {
+        stage,
+        reason,
+        holdReason: null,
+        ...(rerun && { journalAttempt: current.journalAttempt + 1 }),
+        ...(stage === "implement" && {
+          candidateCommit: null,
+          candidateDigest: null,
+          patchId: null,
+        }),
+      });
+    });
+  }
+
+  nextStartableV2Task() {
+    return this.workflowRead((db) => {
+      // A recorded host check pauses the target, including host-only stages.
+      if (this.#hostCheckJob()) return null;
+      return this.#firstV2Task(
+        startableV2TaskIds(db, this.#maxActiveTasksPerGoal),
+      );
+    });
+  }
+
+  nextRetryableV2Plan(before: string) {
+    return this.workflowRead((db) => {
+      if (this.#hostCheckJob()) return null;
+      return this.#firstV2Task(
+        retryableV2PlanIds(db, before, this.#maxActiveTasksPerGoal),
+      );
+    });
+  }
+
+  #firstV2Task(rows: readonly { taskId: string }[]) {
+    for (const { taskId } of rows) {
+      const task = v2Task(this.#db, taskId);
+      if (task && !this.#goalWaiting(task.goalId)) return task;
+    }
+    return null;
+  }
+
+  hasV2Work(): boolean {
+    return this.#read(
+      () =>
+        this.#db
+          .query(
+            `SELECT 1 FROM goals AS g
+        JOIN goal_workflows AS w ON w.goal_id = g.id
+        WHERE g.status = 'active' AND w.workflow = 'v2'
+        LIMIT 1`,
+          )
+          .get() !== null,
+    );
+  }
+
+  beginV2Stage(taskId: string, revision: number): boolean {
+    return this.workflowWrite((db, audit) => {
+      const task = v2Task(db, taskId);
+      if (!task || this.#hostCheckJob() || this.#goalWaiting(task.goalId))
+        return false;
+      if (
+        !beginV2Stage(db, audit, taskId, revision, this.#maxActiveTasksPerGoal)
+      )
+        return false;
+      if (task.stage === "implement") {
+        const project = this.#scopeGrowthProject().scopeGrowth;
+        const goal = this.#scopeGrowthGoal(task.goalId);
+        if (project === "off" || goal === "off")
+          this.#event(
+            audit.at,
+            "task.scope-growth-overridden",
+            "task",
+            taskId,
+            {
+              workflow: "v2",
+              project,
+              goal,
+              effective: "on",
+            },
+          );
+      }
+      return true;
+    });
+  }
+
+  beginCheckRun(input: Parameters<typeof beginCheckRun>[2]) {
+    return this.workflowWrite((db, audit) => beginCheckRun(db, audit, input));
+  }
+
+  completeV2Goal(goalId: string): boolean {
+    return this.workflowWrite((db, audit) =>
+      completeV2Goal(db, audit, this.#goalId(goalId)),
+    );
+  }
+
+  v2TaskOwnsBranch(taskId: string): boolean {
+    return this.#read(
+      () =>
+        this.#db
+          .query<{ id: string }>(
+            `
+        SELECT t.id FROM tasks AS t JOIN goal_workflows AS w ON w.goal_id = t.goal_id
+        WHERE w.workflow = 'v2' AND substr(t.id, 1, 8) = substr(?, 1, 8)
+        ORDER BY t.rowid LIMIT 1
+      `,
+          )
+          .get(identifier(taskId))?.id === taskId,
+    );
+  }
+
+  recoverInterruptedV2Executions(): number {
+    const needed = this.#read(() =>
+      this.#db
+        .query(
+          `SELECT 1 FROM executions WHERE ${interruptedV2Execution} LIMIT 1`,
+        )
+        .get(),
+    );
+    if (!needed) return 0;
+    return this.#write((at) => {
+      // The launcher opens this store before it acquires the exclusive
+      // Concierge session. Another launcher may still own live executions.
+      // Stale sessions follow the regular operator reconciliation path.
+      if (
+        this.#db
+          .query(
+            `
+        SELECT 1 FROM actor_sessions WHERE actor = 'Concierge' AND status = 'active'
+      `,
+          )
+          .get()
+      )
+        return 0;
+      const executions = this.#db
+        .query<{ id: string }>(
+          `
+        UPDATE executions SET status = 'failed', finished_at = ?,
+          result_json = '{"code":"interrupted"}'
+        WHERE ${interruptedV2Execution}
+        RETURNING id
+      `,
+        )
+        .all(at);
+      for (const { id } of executions)
+        this.#event(
+          at,
+          "execution.finished",
+          "execution",
+          id,
+          {
+            status: "failed",
+            code: "interrupted",
+            origin: "host",
+          },
+          { executionId: id },
+        );
+      return executions.length;
+    });
   }
 
   recordGoalWorkflow(id: string): boolean {
@@ -2358,8 +2614,8 @@ export class OrchestratorStore {
   // privileged write or for an audit write that a side effect depends on.
   #write<T>(write: (at: string) => T, allowBusyAtStart = false): T {
     if (this.#closed) throw new OrchestratorStoreError("closed");
-    if (this.#writeFailed || this.#changingGoalBranch)
-      throw new OrchestratorStoreError("write-failed");
+    if (this.#writeFailed) throw new OrchestratorStoreError("write-failed");
+    if (this.#changingGoalBranch) throw new GoalBranchChangeInProgressError();
     let started = false;
     try {
       return this.#db
@@ -3552,7 +3808,9 @@ export class OrchestratorStore {
     oneOf(value, TASK_POLICIES);
     oneOf(origin, ["cli", "operator-ui"]);
     this.#write((at) => {
-      const { id } = required(this.#task(identifier(taskId)));
+      const { id, goalId } = required(this.#task(identifier(taskId)));
+      if (goalWorkflow(this.#db, goalId) === "v2")
+        throw new OrchestratorStoreError("workflow-v2");
       const before = this.#taskPolicyOverride(id);
       if (expected !== undefined && expected !== before)
         throw new OrchestratorStoreError("stale-policy");
@@ -3700,13 +3958,19 @@ export class OrchestratorStore {
     task: ReturnType<typeof taskRecord>,
     path: string,
     diffSize?: DiffSize,
+    options?: { v2: true },
   ) {
-    return this.#read(() => this.#scopeGrowthPolicy(task, path, diffSize));
+    return this.#read(() =>
+      this.#scopeGrowthPolicy(task, path, diffSize, options),
+    );
   }
 
-  scopeGrowthRules(task: ReturnType<typeof taskRecord>) {
+  scopeGrowthRules(
+    task: ReturnType<typeof taskRecord>,
+    options?: { v2: true },
+  ) {
     return this.#read(() => {
-      const { rules, ...policy } = this.#scopeGrowthRules(task);
+      const { rules, ...policy } = this.#scopeGrowthRules(task, options);
       return {
         ...policy,
         rules: rules.map(({ gate, action, conditions, bindsScopeGrowth }) => ({
@@ -3719,11 +3983,15 @@ export class OrchestratorStore {
     });
   }
 
-  #scopeGrowthRules(task: ReturnType<typeof taskRecord>) {
+  #scopeGrowthRules(
+    task: ReturnType<typeof taskRecord>,
+    options?: { v2: true },
+  ) {
     const project = this.#scopeGrowthProject();
     const scopeGrowthOff =
-      project.scopeGrowth === "off" ||
-      this.#scopeGrowthGoal(task.goalId) === "off";
+      !(options?.v2 && goalWorkflow(this.#db, task.goalId) === "v2") &&
+      (project.scopeGrowth === "off" ||
+        this.#scopeGrowthGoal(task.goalId) === "off");
     const taskRegistrationHuman =
       task.content.policies?.["task-registration"] === "human";
     const maxTokens = task.content.budgets.maxTokens;
@@ -3771,6 +4039,7 @@ export class OrchestratorStore {
     task: ReturnType<typeof taskRecord>,
     path: string,
     diffSize?: DiffSize,
+    options?: { v2: true },
   ) {
     const {
       scopeGrowthOff: disabled,
@@ -3779,7 +4048,7 @@ export class OrchestratorStore {
       category,
       gates,
       rules,
-    } = this.#scopeGrowthRules(task);
+    } = this.#scopeGrowthRules(task, options);
     if (disabled || taskRegistrationHuman)
       return { disabled, humanRule: !disabled, unmarkedUniformGate: false };
     const facts: RuleFacts = {
@@ -4140,6 +4409,8 @@ export class OrchestratorStore {
     if (goal.status !== "active") return "goal-inactive";
     if (
       task.supersedes !== undefined ||
+      (goalWorkflow(this.#db, goal.id) === "v2" &&
+        (task.actor !== "Executor" || task.dependsOn.length > 0)) ||
       taskLimitReasons(goal.content, task, this.#taskCount(task.goalId))
         .length !== 0 ||
       !this.#hasDependencies(task)
@@ -4167,6 +4438,16 @@ export class OrchestratorStore {
       at,
       `${goalRef}-${sequence}`,
     );
+    if (goalWorkflow(this.#db, task.goalId) === "v2") {
+      const audit = this.#workflowAudit(at);
+      initV2Task(this.#db, audit, id, task.goalId);
+      recordFootprint(this.#db, audit, {
+        goalId: task.goalId,
+        taskId: id,
+        kind: "predicted",
+        paths: task.paths,
+      });
+    }
     return id;
   }
 
@@ -4175,7 +4456,20 @@ export class OrchestratorStore {
     origin: Origin,
     expectedPlanningCommit?: string,
   ): PendingReceipt | RegisteredReceipt {
+    const input = this.#validateTaskProposal(content);
+    const source = parseOrigin(origin);
+    return this.#write((at) =>
+      this.#proposeTask(at, input, source, { expectedPlanningCommit }),
+    );
+  }
+
+  #validateTaskProposal(content: unknown): TaskContent {
     const input = validateTaskContent(content);
+    if (
+      input.actor === "Researcher" &&
+      this.goalWorkflow(input.goalId) === "v2"
+    )
+      throw new OrchestratorStoreError("task-constraints");
     assertAvailableProposalActor(input);
     if (input.supersedes !== undefined || taskContentTooLarge(input))
       throw new OrchestratorStoreError("task-constraints");
@@ -4183,91 +4477,105 @@ export class OrchestratorStore {
     // configured, so registration never stores text that looks like a
     // credential. The code names the refusal without the value.
     assertNoBuiltInCredential(input);
-    const source = parseOrigin(origin);
-    return this.#write((at) => {
-      const {
-        id: goalId,
-        baseCommit,
-        planningCommit,
-      } = required(this.#goal(input.goalId));
-      if (this.#goalWaiting(goalId))
-        throw new OrchestratorStoreError("goal-waiting");
-      this.assertToolchainProfile(input.profile);
-      if (
-        expectedPlanningCommit !== undefined &&
-        (baseCommit ?? planningCommit) !== expectedPlanningCommit
-      )
-        throw new OrchestratorStoreError("context-mismatch");
-      this.#assertGoalPrAllowsChanges(goalId);
-      this.#assertGoalNotClosing(goalId);
-      const dependsOn = input.dependsOn.map((id) => this.#task(id)?.id ?? id);
-      if (new Set(dependsOn).size !== dependsOn.length)
-        throw new OrchestratorStoreError("task-constraints");
-      const task = { ...input, goalId, dependsOn };
-      const goal = this.#activeGoal(goalId);
-      const scope = fitsScope(goal, task, this.#taskCount(task.goalId));
-      const { gate, loosening, ...policy } = this.#taskPolicy(
-        task,
-        goal,
-        source,
-        scope.ok,
-      );
-      const reasons = scope.ok ? [] : scope.reasons;
-      if (this.#proposalInvariant(source) === "concierge-proposal")
-        reasons.push("concierge-proposal");
-      if (!this.#hasDependencies(task)) reasons.push("dependsOn");
-      if (loosening.length !== 0) reasons.push("policy-loosening");
-      if (
-        reasons.length === 0 &&
-        (policy.source === "operator-goal" ||
-          this.#explicitDefaults().includes(gate) ||
-          this.#rules().some((rule) => rule.enabled && rule.gate === gate))
-      )
-        reasons.push("operator-delegation");
-      if (reasons.length === 0) {
-        const row = this.#newProposal("task", task, source, "registered", at);
-        const taskId = this.#registerTask(row, task, at);
-        this.#event(
-          at,
-          "task.auto-registered",
-          "task",
-          taskId,
-          {
-            proposalId: row.id,
-            goalId: task.goalId,
-            digest: row.digest,
-            size: taskSizeRecord(task),
-          },
-          source.kind === "actor" ? source : {},
-        );
-        return freeze({
-          id: row.id,
-          digest: row.digest,
-          status: "registered",
-          taskId,
-          ref: required(this.#task(taskId)).ref,
-          autoRegistered: true,
-          reason: "in-scope",
-        });
-      }
-      const row = this.#newProposal("task", task, source, "pending", at);
+    return input;
+  }
+
+  #proposeTask(
+    at: string,
+    input: TaskContent,
+    source: Origin,
+    options: {
+      expectedPlanningCommit?: string | undefined;
+      initialV2Task?: boolean;
+    },
+  ): PendingReceipt | RegisteredReceipt {
+    const {
+      id: goalId,
+      baseCommit,
+      planningCommit,
+    } = required(this.#goal(input.goalId));
+    if (
+      goalWorkflow(this.#db, goalId) === "v2" &&
+      (input.actor !== "Executor" || input.dependsOn.length > 0)
+    )
+      throw new OrchestratorStoreError("task-constraints");
+    if (!options.initialV2Task && this.#goalWaiting(goalId))
+      throw new OrchestratorStoreError("goal-waiting");
+    this.assertToolchainProfile(input.profile);
+    if (
+      options.expectedPlanningCommit !== undefined &&
+      (baseCommit ?? planningCommit) !== options.expectedPlanningCommit
+    )
+      throw new OrchestratorStoreError("context-mismatch");
+    this.#assertGoalPrAllowsChanges(goalId);
+    this.#assertGoalNotClosing(goalId);
+    const dependsOn = input.dependsOn.map((id) => this.#task(id)?.id ?? id);
+    if (new Set(dependsOn).size !== dependsOn.length)
+      throw new OrchestratorStoreError("task-constraints");
+    const task = { ...input, goalId, dependsOn };
+    const goal = this.#activeGoal(goalId);
+    const scope = fitsScope(goal, task, this.#taskCount(task.goalId));
+    const { gate, loosening, ...policy } = this.#taskPolicy(
+      task,
+      goal,
+      source,
+      scope.ok,
+    );
+    const reasons = scope.ok ? [] : scope.reasons;
+    if (this.#proposalInvariant(source) === "concierge-proposal")
+      reasons.push("concierge-proposal");
+    if (!this.#hasDependencies(task)) reasons.push("dependsOn");
+    if (loosening.length !== 0) reasons.push("policy-loosening");
+    if (
+      reasons.length === 0 &&
+      (policy.source === "operator-goal" ||
+        this.#explicitDefaults().includes(gate) ||
+        this.#rules().some((rule) => rule.enabled && rule.gate === gate))
+    )
+      reasons.push("operator-delegation");
+    if (reasons.length === 0) {
+      const row = this.#newProposal("task", task, source, "registered", at);
+      const taskId = this.#registerTask(row, task, at);
       this.#event(
         at,
-        "task.proposed",
-        "proposal",
-        row.id,
-        { digest: row.digest, gate, ...policy, loosening, reasons },
+        "task.auto-registered",
+        "task",
+        taskId,
+        {
+          proposalId: row.id,
+          goalId: task.goalId,
+          digest: row.digest,
+          size: taskSizeRecord(task),
+        },
         source.kind === "actor" ? source : {},
       );
       return freeze({
         id: row.id,
         digest: row.digest,
-        status: "pending",
-        gate,
-        ...policy,
-        loosening,
-        reasons,
+        status: "registered",
+        taskId,
+        ref: required(this.#task(taskId)).ref,
+        autoRegistered: true,
+        reason: "in-scope",
       });
+    }
+    const row = this.#newProposal("task", task, source, "pending", at);
+    this.#event(
+      at,
+      "task.proposed",
+      "proposal",
+      row.id,
+      { digest: row.digest, gate, ...policy, loosening, reasons },
+      source.kind === "actor" ? source : {},
+    );
+    return freeze({
+      id: row.id,
+      digest: row.digest,
+      status: "pending",
+      gate,
+      ...policy,
+      loosening,
+      reasons,
     });
   }
 
@@ -4286,7 +4594,11 @@ export class OrchestratorStore {
     expectedRule?: ExpectedDecisionRule,
   ): Promise<DecisionReceipt> {
     let localMain: string | undefined;
-    if (this.#readLocalMain && answer.decision === "approve") {
+    if (
+      this.#workflow === "v1" &&
+      this.#readLocalMain &&
+      answer.decision === "approve"
+    ) {
       const proposal = this.#read(() => {
         const row = this.#proposal(identifier(proposalId));
         if (
@@ -4608,6 +4920,7 @@ export class OrchestratorStore {
       if (
         decision === "approve" &&
         proposal.kind === "goal" &&
+        this.#workflow === "v1" &&
         !dependsOn &&
         this.#readLocalMain !== null &&
         conciergeCommit === null &&
@@ -4795,16 +5108,46 @@ export class OrchestratorStore {
         },
         correlation,
       );
-      const executionId = randomUUID();
-      this.#run(
-        "INSERT INTO goal_decompositions (goal_id, reserved_id) VALUES (?, ?)",
-        goalId,
-        executionId,
-      );
-      this.#event(at, "goal.decomposition-requested", "goal", goalId, {
-        origin: "host",
-        executionId,
-      });
+      if (this.#workflow === "v2") {
+        const goal = goalRecord(required(this.#goal(goalId)));
+        const audit = this.#workflowAudit(at);
+        recordGoalWorkflow(this.#db, audit, goalId, "v2");
+        recordFootprint(this.#db, audit, {
+          goalId,
+          kind: "predicted",
+          paths: goal.content.scope.paths,
+        });
+        const task = this.#nextTaskSource.next(goal);
+        if (task.profile === undefined) {
+          this.#event(at, "goal.v2-held", "goal", goalId, {
+            reason: "task-constraints",
+          });
+        } else if (taskContentTooLarge(task) || task.acceptance.length > 32) {
+          this.#event(at, "goal.v2-held", "goal", goalId, {
+            reason: "task-too-large",
+          });
+        } else {
+          if (task.goalId !== goalId)
+            throw new OrchestratorStoreError("context-mismatch");
+          this.#proposeTask(
+            at,
+            this.#validateTaskProposal(task),
+            { kind: "host" },
+            { initialV2Task: true },
+          );
+        }
+      } else {
+        const executionId = randomUUID();
+        this.#run(
+          "INSERT INTO goal_decompositions (goal_id, reserved_id) VALUES (?, ?)",
+          goalId,
+          executionId,
+        );
+        this.#event(at, "goal.decomposition-requested", "goal", goalId, {
+          origin: "host",
+          executionId,
+        });
+      }
       return freeze({
         status,
         goalId,
@@ -4823,6 +5166,7 @@ export class OrchestratorStore {
       task.status === "registered" &&
       task.content.actor === "Executor" &&
       goal?.status === "active" &&
+      goalWorkflow(this.#db, task.goalId) !== "v2" &&
       (goal.planningCommit !== null ||
         goal.baseCommit !== null ||
         !waitingForBase?.has(task.goalId)) &&
@@ -4876,9 +5220,11 @@ export class OrchestratorStore {
     missingEnvironmentRole?: InboxRow["missingEnvironmentRole"],
     failureExecutionId?: string,
   ) {
+    const task = required(this.#task(id));
+    this.#assertV1Task(task);
     if (
       status !== "awaiting-host-check" &&
-      this.#task(id)?.status === "awaiting-host-check"
+      task.status === "awaiting-host-check"
     ) {
       const lapsed = this.#db
         .query<{ id: string; digest: string }>(
@@ -5517,6 +5863,7 @@ export class OrchestratorStore {
     const key = identifier(taskId);
     return this.#write((at) => {
       const task = required(this.#task(key));
+      this.#assertV1Task(task);
       const { id, ref } = task;
       const origin = this.#taskChangeOrigin(channel, "task.retry", id);
       if (origin.kind === "actor") this.#assertConciergeMayHandle(task);
@@ -5594,6 +5941,7 @@ export class OrchestratorStore {
 
   #taskChangeSource(taskId: string) {
     const task = required(this.#task(identifier(taskId)));
+    this.#assertV1Task(task);
     const goal = this.#activeGoal(task.goalId);
     this.#assertGoalPrAllowsChanges(task.goalId);
     if (task.status !== "registered" && task.status !== "failed")
@@ -6003,12 +6351,13 @@ export class OrchestratorStore {
       reasonBytes,
       humanReviewPaths,
     }: TaskScopeRequest,
+    options?: { v2: true },
   ): boolean {
     return this.#write((at) => {
       const task = required(this.#task(identifier(taskId)));
       const execution = required(this.#execution(identifier(executionId)));
       if (
-        task.status !== "running" ||
+        !this.#taskImplementing(task, options) ||
         task.retries !== attempt ||
         execution.taskId !== task.id ||
         execution.actor !== "Executor" ||
@@ -6430,13 +6779,15 @@ export class OrchestratorStore {
     changes: readonly ScopeChange[],
     facts: ScopeGrowthFacts,
     diffSize?: DiffSize,
+    options?: { v2: true },
   ) {
     const outside = changes.filter(
       ({ path }) => !allowsPath(task.content.paths, path),
     );
     const goal = this.#activeGoal(task.goalId);
+    const classified = options?.v2 ? changes : outside;
     const review = new Set(
-      this.matchHumanReviewPaths(outside.map(({ path }) => path)),
+      this.matchHumanReviewPaths(classified.map(({ path }) => path)),
     );
     const { count } = required(
       this.#db
@@ -6448,13 +6799,24 @@ export class OrchestratorStore {
         .get(task.id, task.retries, pin.base, pin.candidate, pin.digest),
     );
     const result = classifyScopeGrowth(
-      outside,
+      classified,
       goal.scope.paths,
       facts,
       review,
       count,
-      (path) => this.#scopeGrowthPolicy(task, path, diffSize),
+      (path) => this.#scopeGrowthPolicy(task, path, diffSize, options),
+      options,
     );
+    if (options?.v2)
+      return {
+        denied: result.denied,
+        grants: result.grants.filter(
+          ({ path, categories }) =>
+            !allowsPath(task.content.paths, path) ||
+            categories.includes("human-review") ||
+            categories.includes("protected"),
+        ),
+      };
     for (const change of changes) {
       if (
         allowsPath(task.content.paths, change.path) &&
@@ -6473,10 +6835,11 @@ export class OrchestratorStore {
     changes: readonly ScopeChange[],
     facts: ScopeGrowthFacts,
     diffSize?: DiffSize,
+    options?: { v2: true },
   ) {
     return this.#write((at) => {
       const task = taskRecord(required(this.#task(taskId)));
-      if (task.status !== "running")
+      if (!this.#taskImplementing(task, options))
         throw new OrchestratorStoreError("invalid-transition");
       const { grants, denied } = this.#classifyScopeCandidate(
         task,
@@ -6484,6 +6847,7 @@ export class OrchestratorStore {
         changes,
         facts,
         diffSize,
+        options,
       );
       if (denied.length || !grants.length) return { grants: [], denied };
       const existing = this.#scopeGrants(task.id, task.retries, pin);
@@ -6560,11 +6924,28 @@ export class OrchestratorStore {
     });
   }
 
+  #taskImplementing(
+    task: Pick<TaskRow, "id" | "status" | "goalId">,
+    options?: { v2: true },
+  ) {
+    if (!options?.v2) return task.status === "running";
+    const stage = v2Task(this.#db, task.id);
+    return (
+      task.status === "registered" &&
+      stage?.stage === "implement" &&
+      stage.holdReason === null &&
+      goalWorkflow(this.#db, task.goalId) === "v2" &&
+      this.#goal(task.goalId)?.status === "active"
+    );
+  }
+
   #assertIntegrationProposal(
     task: ReturnType<typeof taskRecord>,
     content: IntegrationContent,
     evidence?: ScopeIntegrationEvidence,
   ) {
+    if (goalWorkflow(this.#db, task.goalId) === "v2")
+      throw new OrchestratorStoreError("workflow-v2");
     const changedPaths =
       evidence?.changes.map(({ path }) => path) ?? content.changedPaths;
     if (
@@ -9211,8 +9592,14 @@ ${result.tail}`,
   }
 
   #assertConciergeMayHandle(task: TaskRow) {
+    this.#assertV1Task(task);
     if (this.#operatorOnlyTaskFailure(task))
       throw new ConciergeActionRefused("operator-only-failure");
+  }
+
+  #assertV1Task(task: TaskRow) {
+    if (goalWorkflow(this.#db, task.goalId) === "v2")
+      throw new OrchestratorStoreError("workflow-v2");
   }
 
   #operatorOnlyTaskFailure(task: TaskRow) {
@@ -9696,6 +10083,9 @@ ${result.tail}`,
       const awaiting = this.#db
         .query<{ id: string; status: GoalRow["status"] }>(
           `SELECT g.id, g.status FROM goals g WHERE g.status != 'cancelled'
+           AND NOT EXISTS (
+             SELECT 1 FROM goal_workflows w WHERE w.goal_id = g.id AND w.workflow = 'v2'
+           )
            AND (g.status = 'done' OR EXISTS (
              SELECT 1 FROM tasks t JOIN events e ON e.subject_id = t.id
              WHERE t.goal_id = g.id AND e.subject_kind = 'task'
@@ -9904,7 +10294,12 @@ ${result.tail}`,
 
   goalIsPublishReady(id: string) {
     const goal = this.getGoal(id);
-    if (!goal || goal.status === "cancelled") return false;
+    if (
+      !goal ||
+      goal.status === "cancelled" ||
+      this.goalWorkflow(goal.id) === "v2"
+    )
+      return false;
     return this.#goalPublishReady(
       goal.status,
       this.#goalTurnFacts([goal.id], true).get(goal.id)!,
@@ -10590,7 +10985,27 @@ ${result.tail}`,
         )
           throw new OrchestratorStoreError("invalid-transition");
       }
-      if (
+      const v2 = task && goalWorkflow(this.#db, task.goalId) === "v2";
+      if (v2) {
+        const stage =
+          actor === "Executor" && mode === "task"
+            ? "implement"
+            : actor === "Reviewer" && mode === "verification"
+              ? "check"
+              : actor === "Reviewer" && mode === "review"
+                ? "ai-review"
+                : null;
+        if (!stage || origin.kind !== "host")
+          throw new OrchestratorStoreError("workflow-v2");
+        this.assertToolchainProfile(taskRecord(task).content.profile);
+        if (
+          this.#hostCheckJob() ||
+          this.#goalWaiting(task.goalId) ||
+          !isStartableV2Task(this.#db, task.id, this.#maxActiveTasksPerGoal) ||
+          v2Task(this.#db, task.id)?.stage !== stage
+        )
+          throw new OrchestratorStoreError("invalid-transition");
+      } else if (
         (actor === "Executor" && mode === "task") ||
         mode === "verification"
       ) {
@@ -10628,6 +11043,12 @@ ${result.tail}`,
     id: string = randomUUID(),
   ) {
     if (goalId !== null) {
+      if (
+        actor === "Planner" &&
+        mode !== "goal-design" &&
+        goalWorkflow(this.#db, goalId) === "v2"
+      )
+        throw new OrchestratorStoreError("workflow-v2");
       if (
         actor === "Planner" &&
         mode !== "goal-design" &&
@@ -11364,6 +11785,8 @@ ${result.tail}`,
   }
 
   #eligibleGoalBase(id: string, branchless: boolean): string | null {
+    if (goalWorkflow(this.#db, id) === "v2")
+      throw new OrchestratorStoreError("workflow-v2");
     const goal = this.#goal(id);
     if (goal && this.#goalWaiting(goal.id))
       throw new OrchestratorStoreError("goal-waiting");
@@ -11553,6 +11976,8 @@ ${result.tail}`,
     channel: SettingsOrigin,
     publisher?: GoalDiscardPublisherAttestation | null,
   ): void {
+    if (goalWorkflow(this.#db, id) === "v2")
+      throw new OrchestratorStoreError("workflow-v2");
     const { expectedClosedPrNumber, withoutPr } = binding ?? {};
     const record = this.goalPublishRecord(id);
     const pending = record?.closeDiscard;
@@ -11802,8 +12227,8 @@ ${result.tail}`,
     recordError: "goal-base-record-failed" | "goal-discard-record-failed",
   ): Promise<void> {
     if (this.#closed) throw new OrchestratorStoreError("closed");
-    if (this.#writeFailed || this.#changingGoalBranch)
-      throw new OrchestratorStoreError("write-failed");
+    if (this.#writeFailed) throw new OrchestratorStoreError("write-failed");
+    if (this.#changingGoalBranch) throw new GoalBranchChangeInProgressError();
 
     // Hold the SQLite writer lock from the final eligibility check through
     // the Git CAS and audit commit. This prevents a concurrent Task claim.
@@ -11831,6 +12256,22 @@ ${result.tail}`,
     } finally {
       this.#changingGoalBranch = false;
     }
+  }
+
+  recordConciergeDrainPending(sessionId: string): void {
+    const id = identifier(sessionId);
+    this.#write((at) => {
+      if (!this.isActiveConciergeSession(id))
+        throw new OrchestratorStoreError("session-inactive");
+      this.#event(
+        at,
+        "concierge.drain-pending",
+        "session",
+        id,
+        { code: "concierge-drain-pending" },
+        { sessionId: id },
+      );
+    });
   }
 
   endSession(
@@ -14094,6 +14535,32 @@ ${result.tail}`,
           WHERE x.finished_at IS NOT NULL AND x.started_at IS NOT NULL
             AND ${executionOverBudget}
           UNION ALL
+          SELECT 'task-v2-held', CAST(s.revision AS TEXT), s.updated_at, s.goal_id, s.task_id,
+                 NULL, NULL, json_extract(t.content_json, '$.title'),
+                 0, s.hold_reason, NULL, 0, 0, NULL, NULL
+          FROM task_stages s JOIN tasks t ON t.id = s.task_id
+          JOIN goal_workflows w ON w.goal_id = s.goal_id AND w.workflow = 'v2'
+          WHERE s.hold_reason IS NOT NULL AND s.stage NOT IN ('done', 'withdrawn')
+          UNION ALL
+          SELECT 'goal-v2-held', e.id, e.at, e.subject_id, NULL,
+                 NULL, NULL, json_extract(g.content_json, '$.title'),
+                 0, json_extract(e.data, '$.reason'), NULL, 0, 0, e.rowid, NULL
+          FROM events e JOIN goals g ON g.id = e.subject_id
+          JOIN goal_workflows w ON w.goal_id = g.id AND w.workflow = 'v2'
+          WHERE e.kind = 'goal.v2-held' AND e.subject_kind = 'goal'
+            AND e.rowid = (SELECT max(newer.rowid) FROM events newer
+              WHERE newer.subject_id = g.id AND newer.subject_kind = 'goal'
+                AND newer.kind = 'goal.v2-held')
+          UNION ALL
+          SELECT 'goal-v2-held', w.goal_id, max(s.updated_at), w.goal_id, NULL,
+                 NULL, NULL, json_extract(g.content_json, '$.title'),
+                 0, 'all-tasks-withdrawn', NULL, 0, 0, NULL, NULL
+          FROM goal_workflows w JOIN goals g ON g.id = w.goal_id
+          JOIN task_stages s ON s.goal_id = w.goal_id
+          WHERE w.workflow = 'v2'
+          GROUP BY w.goal_id
+          HAVING count(*) FILTER (WHERE s.stage <> 'withdrawn') = 0
+          UNION ALL
           SELECT 'goal-completed', g.id, coalesce((
                    SELECT e.at FROM events AS e WHERE e.subject_id = g.id
                      AND e.subject_kind = 'goal' AND e.kind = 'goal.status'
@@ -14113,7 +14580,8 @@ ${result.tail}`,
           FROM goals AS g ${goalDependencyJoins}
           WHERE NOT ?3 AND dependency.status = 'cancelled'
         ), items AS (
-          SELECT history.*, CASE WHEN NOT ?3 THEN wasResolved OR coalesce(g.status = 'cancelled', 0)
+          SELECT history.*, CASE WHEN kind IN ('task-v2-held', 'goal-v2-held') THEN g.status <> 'active'
+            WHEN NOT ?3 THEN wasResolved OR coalesce(g.status = 'cancelled', 0)
             WHEN g.status IS NOT 'active' OR t.status IN ('succeeded', 'cancelled') THEN 1
             WHEN kind = 'execution-over-budget' OR code = 'actor-unavailable' THEN wasResolved
             WHEN executionId IS NOT NULL THEN wasResolved
@@ -14121,7 +14589,7 @@ ${result.tail}`,
           END AS resolved
           FROM history LEFT JOIN goals AS g ON history.goalId = g.id
             LEFT JOIN tasks AS t ON ?3 AND history.taskId = t.id
-          WHERE NOT ?3 OR kind IN ('task-failed', 'execution-over-budget')
+          WHERE NOT ?3 OR kind IN ('task-failed', 'execution-over-budget', 'task-v2-held', 'goal-v2-held')
         ), ranked AS (
           SELECT *, ${
             problemsOnly
@@ -14135,7 +14603,7 @@ ${result.tail}`,
           FROM items WHERE (?1 OR NOT resolved)
             AND (?3 OR NOT info OR at >= ?2 OR (kind = 'task-running' AND NOT resolved))
         )
-        SELECT kind || ':' || CASE WHEN kind IN ('task-failed', 'task-succeeded', 'task-running')
+        SELECT kind || ':' || CASE WHEN kind IN ('task-failed', 'task-succeeded', 'task-running', 'task-v2-held')
                                    THEN taskId || ':' ELSE '' END || version AS id,
                kind, at, goalId, taskId, proposalId, executionId, modelText, resolved, code,
                rejectedCount, canRetry, rejectedPathsJson,

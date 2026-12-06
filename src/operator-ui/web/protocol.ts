@@ -95,6 +95,8 @@ export const scopeGrowthLabels = {
   deletion: "削除",
   "executable-mode": "実行モード変更",
   "environment-key": "環境の鍵ファイル",
+  "human-review": "人の確認対象",
+  protected: "保護ファイル",
   "many-grants": "付与が多数",
   "goal-scope-outside": "Goal の範囲外",
   "unmarked-uniform-gate": "印のない一律ゲート",

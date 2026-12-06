@@ -2022,10 +2022,37 @@ export class ReviewedIntegration {
     return candidatePin(await this.#journal.read(), await this.#target());
   }
 
+  /** Seed a fresh v2 journal with the Task's already-screened pinned candidate. */
+  async restoreCandidateForResume(pin: PinnedCandidate): Promise<void> {
+    const events = await this.#journal.read();
+    if (events.length > 1) return;
+    const target = await this.#target();
+    const requested = events[0];
+    if (
+      requested &&
+      (requested.kind !== "requested" ||
+        requested.target !== target ||
+        requested.base !== pin.base)
+    )
+      throw new Error("candidate-mismatch");
+    const diff = await this.#checkedDiff(pin, "candidate-mismatch");
+    const message = await this.#git.candidateMessage(pin.candidate);
+    await this.#plan.scanCandidate?.(diff, message);
+    const append = this.#writer(events.length);
+    if (!requested) await append({ kind: "requested", target, base: pin.base });
+    await append({
+      kind: "candidate.created",
+      candidate: pin.candidate,
+      digest: pin.digest,
+      messageDigest: sha256(message),
+    });
+  }
+
   async #recordTreeCandidate(
     append: (event: Event) => Promise<void>,
     base: string,
     candidate: string,
+    resolved?: true,
   ) {
     const diff = await this.#git.diff(base, candidate);
     const message = await this.#git.candidateMessage(candidate);
@@ -2036,6 +2063,7 @@ export class ReviewedIntegration {
       candidate,
       digest: pin.digest,
       messageDigest: sha256(message),
+      ...(resolved && { resolved }),
     });
     return pin;
   }
@@ -2045,6 +2073,7 @@ export class ReviewedIntegration {
     events: IntegrationEvent[],
     append: (event: Event) => Promise<void>,
     id: string,
+    recordCompletion?: true,
   ) {
     const resolved = await this.#plan.resolveCandidate!(
       pin,
@@ -2061,12 +2090,13 @@ export class ReviewedIntegration {
     try {
       return {
         pin:
-          resolved.candidate === pin.candidate
+          resolved.candidate === pin.candidate && !recordCompletion
             ? pin
             : await this.#recordTreeCandidate(
                 append,
                 pin.base,
                 resolved.candidate,
+                recordCompletion,
               ),
         held: resolved.held,
       };
@@ -2076,7 +2106,7 @@ export class ReviewedIntegration {
     }
   }
 
-  async resolveCandidate(id: string): Promise<void> {
+  async resolveCandidate(id: string, recordCompletion?: true): Promise<void> {
     const events = await this.#journal.read();
     const pin = candidatePin(events, await this.#target());
     if (
@@ -2086,17 +2116,29 @@ export class ReviewedIntegration {
     )
       throw new Error("Candidate cannot be resolved");
     await this.#checkedDiff(pin);
+    const append = this.#writer(events.length);
+    if (recordCompletion)
+      await append({
+        kind: "environment.resolve-authorized",
+        run: id,
+        digest: pin.digest,
+      });
     const resolved = await this.#resolve(
       pin,
       events,
-      this.#writer(events.length),
+      append,
       id,
+      recordCompletion,
     );
     resolved.held?.release();
   }
 
-  /** Verify the pinned candidate before review when a host suite is configured. */
-  async verifyCandidate(id?: string): Promise<VerificationResult> {
+  /** Verify the pinned candidate. With a separate resolve stage, keep the
+   * candidate immutable and let verification load its resolved environment. */
+  async verifyCandidate(
+    id?: string,
+    options?: { resolved: true },
+  ): Promise<VerificationResult> {
     if (!this.#plan.verification) return { passed: false };
     const events = await this.#journal.read();
     let pin = candidatePin(events, await this.#target());
@@ -2109,7 +2151,7 @@ export class ReviewedIntegration {
     let diff = await this.#checkedDiff(pin);
     let held: Awaited<ReturnType<EnsureTaskEnvironment>> | undefined;
     try {
-      if (id && this.#plan.resolveCandidate) {
+      if (id && this.#plan.resolveCandidate && !options?.resolved) {
         try {
           const original = pin.candidate;
           ({ pin, held } = await this.#resolve(pin, events, append, id));
@@ -2144,14 +2186,16 @@ export class ReviewedIntegration {
     }
   }
 
-  async #checkedDiff(pin: PinnedCandidate) {
+  async #checkedDiff(
+    pin: PinnedCandidate,
+    mismatch = "Candidate evidence does not match its durable pin",
+  ) {
     const diff = await this.#git.diff(
       pin.base,
       pin.candidate,
       this.#fileExpectation(),
     );
-    if (sha256(diff) !== pin.digest)
-      throw new Error("Candidate evidence does not match its durable pin");
+    if (sha256(diff) !== pin.digest) throw new Error(mismatch);
     return diff;
   }
 

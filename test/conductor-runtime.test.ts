@@ -1,0 +1,1040 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { test } from "node:test";
+import { BASE_PROTECTED_PATHS } from "../src/local-orchestrator/checks.ts";
+import { ConfigError } from "../src/config/messages.ts";
+import { InstructionLayerError } from "../src/instruction-layers.ts";
+import {
+  IntegrationJournalWriteError,
+  type IntegrationEvent,
+} from "../src/integration-journal.ts";
+import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
+import { Conductor } from "../src/local-orchestrator/conductor-runtime.ts";
+import { RELEASABLE_MAIN } from "../src/local-orchestrator/next-task.ts";
+import type { ScopeChange } from "../src/local-orchestrator/scope-growth.ts";
+import {
+  openTestStore,
+  orchestratorFixture,
+} from "./local-orchestrator-fixture.ts";
+
+const base = "a".repeat(40);
+const candidate = "b".repeat(40);
+const digest = "c".repeat(64);
+const checkDigest = "d".repeat(64);
+const patchId = "e".repeat(40);
+const at = "2026-12-06T00:00:00.000Z";
+const pin = { base, candidate, digest };
+
+type Options = {
+  maxRetries?: number;
+  paths?: string[];
+  profile?: "bun";
+  changes?: ScopeChange[];
+  check?: "pass" | "revise" | "infra";
+  review?: "pass" | "revise" | "concern";
+  verification?: boolean;
+  verificationFingerprint?: string;
+  resolvedChecksDigest?: string;
+  noSlot?: boolean;
+  branchCollision?: boolean;
+  branchError?: Error;
+  workerError?: Error;
+  mainUnavailable?: boolean;
+  resolve?: boolean;
+  stopAfterResolve?: boolean;
+  clock?: () => number;
+  rejectionEvidence?: Uint8Array;
+};
+
+function fixture(options: Options = {}) {
+  const database = orchestratorFixture(
+    "conductor-",
+    undefined,
+    options.profile,
+  );
+  const { store } = database;
+  try {
+    store.configureWorkflow("v2");
+    const goal = store.proposeGoal(
+      {
+        title: "Update the docs",
+        description: "",
+        acceptance: ["Explain the fixture"],
+        scope: {
+          actors: ["Executor"],
+          profiles: [options.profile ?? "base"],
+          paths: options.paths ?? ["docs/"],
+          maxTasks: 3,
+          budgets: {
+            maxRetries: options.maxRetries ?? 3,
+            maxTokens: 500,
+            maxExecutionMs: 1000,
+          },
+        },
+      },
+      { kind: "operator" },
+    );
+    const { goalId } = store.decide(goal.id, {
+      decision: "approve",
+      answerer: { kind: "human" },
+      digest: goal.digest,
+    });
+    const state = () => store.nextStartableV2Task();
+    const taskId = state()!.taskId;
+    const stage = () => store.v2Task(taskId)!;
+    const journals = new Map<string, IntegrationEvent[]>();
+    const calls: string[] = [];
+    const errors: { taskId: string; code: string }[] = [];
+    let slot = false;
+    let canContinue = true;
+    const optionsForRuntime: ConstructorParameters<typeof Conductor>[0] = {
+      store,
+      canContinue: () => canContinue,
+      onTaskError: (taskId, code) => errors.push({ taskId, code }),
+      ...(options.clock && { clock: options.clock }),
+      readChecks: () =>
+        options.resolvedChecksDigest
+          ? { digest: options.resolvedChecksDigest, protectedPaths: [] }
+          : null,
+      async currentMain(fresh) {
+        assert.deepEqual(fresh, { fresh: true });
+        calls.push("current-main");
+        if (options.mainUnavailable) throw new Error("fresh-main-unavailable");
+        return base;
+      },
+      async scan(value) {
+        if (value === "elsewhere/credential-marker")
+          throw new ClaudeRunError("credential-leak");
+      },
+      tryVmJobSlot() {
+        if (options.noSlot) return;
+        assert.equal(slot, false);
+        slot = true;
+        return () => {
+          slot = false;
+        };
+      },
+      tasks: {
+        readV2VerificationDigest: () =>
+          options.verification === false
+            ? undefined
+            : (options.verificationFingerprint ?? checkDigest),
+        async initializeV2(task, target) {
+          assert.equal(target.branch, `lo/task-${task.id.slice(0, 8)}`);
+          assert.equal(target.base, base);
+          calls.push("initialize");
+          if (options.branchError) throw options.branchError;
+          return !options.branchCollision;
+        },
+        async openV2(task, target) {
+          const key = `${task.id}:${target.attempt}`;
+          const events = journals.get(key) ?? [];
+          journals.set(key, events);
+          if (target.resumePin && !events.length) {
+            assert.deepEqual(target.resumePin, pin);
+            events.push({ kind: "candidate.created", candidate, digest, at });
+          }
+          return {
+            patchId: async () => patchId,
+            journal: {
+              read: async () => [...events],
+              ...(options.rejectionEvidence && {
+                readNote: async (hash) => {
+                  assert.equal(hash, digest);
+                  return options.rejectionEvidence!;
+                },
+              }),
+            },
+            flow: {
+              async worker(run, revise) {
+                assert.equal(slot, true);
+                assert.equal(store.getExecution(run)?.status, "running");
+                assert.equal(store.getTask(task.id)?.status, "registered");
+                if (options.workerError) throw options.workerError;
+                calls.push(revise ? "revise" : "worker");
+                events.push({
+                  kind: "candidate.created",
+                  candidate,
+                  digest,
+                  at,
+                });
+                return pin;
+              },
+              async verify(run, observed) {
+                assert.equal(slot, true);
+                assert.equal(store.getExecution(run)?.status, "running");
+                calls.push("verify");
+                events.push({ kind: "verification.authorized", ...pin, at });
+                const review = options.check ?? "pass";
+                if (review === "infra") {
+                  observed.code = "verification-infrastructure";
+                  events.push({
+                    kind: "verification.finished",
+                    run,
+                    digest,
+                    review: "concern",
+                    failure: "infrastructure",
+                    at,
+                  });
+                } else {
+                  events.push({
+                    kind: "verification.finished",
+                    run,
+                    digest,
+                    review,
+                    at,
+                  });
+                }
+                return review === "pass";
+              },
+              async review(run) {
+                assert.equal(slot, true);
+                assert.equal(store.getExecution(run)?.status, "running");
+                calls.push("review");
+                events.push({ kind: "review.authorized", ...pin, at });
+                const review = options.review ?? "pass";
+                events.push({
+                  kind: "review.submitted",
+                  run,
+                  digest,
+                  review,
+                  at,
+                });
+                return { ...pin, review };
+              },
+              async reject() {
+                calls.push("reject");
+                events.push({
+                  kind: "candidate.rejected",
+                  digest,
+                  notes: digest,
+                  at,
+                });
+              },
+              async changes() {
+                return (
+                  options.changes ?? [
+                    { path: "docs/example.md", newMode: "100644" },
+                  ]
+                );
+              },
+              async currentCandidate() {
+                return pin;
+              },
+              ...(options.resolve && {
+                async resolve() {
+                  calls.push("resolve");
+                  events.push({
+                    kind: "candidate.created",
+                    candidate,
+                    digest,
+                    resolved: true,
+                    at,
+                  });
+                  if (options.stopAfterResolve) canContinue = false;
+                },
+              }),
+              async journalScopeGrant(granted, grant) {
+                events.push({ kind: "scope.granted", ...granted, grant, at });
+              },
+            },
+          };
+        },
+      },
+    };
+    const stageEvents = () =>
+      store.workflowRead((db) =>
+        db
+          .query<{ data: string }>(
+            "SELECT data FROM events WHERE kind = 'task.stage-changed' AND subject_id = ? ORDER BY rowid",
+          )
+          .all(taskId)
+          .map(({ data }) => JSON.parse(data)),
+      );
+    const journal = (attempt = 0) => {
+      const key = `${taskId}:${attempt}`;
+      if (!journals.has(key)) journals.set(key, []);
+      return journals.get(key)!;
+    };
+    return {
+      ...database,
+      goalId: goalId!,
+      taskId,
+      stage,
+      stageEvents,
+      calls,
+      errors,
+      journal,
+      resumeScheduling: () => {
+        canContinue = true;
+      },
+      conductor: (activeStore = store) =>
+        new Conductor({ ...optionsForRuntime, store: activeStore }),
+    };
+  } catch (error) {
+    database[Symbol.dispose]();
+    throw error;
+  }
+}
+
+test("v2 Task goes from approval to a pinned candidate awaiting human review", async () => {
+  using f = fixture();
+  const { store, taskId } = f;
+  const initial = store.getTask(taskId)!;
+  assert.ok(initial.content.acceptance.includes(RELEASABLE_MAIN));
+  store.workflowRead((db) =>
+    db.exec(`
+    CREATE TRIGGER require_current_audit BEFORE UPDATE ON task_stages
+    WHEN NOT EXISTS (
+      SELECT 1 FROM events WHERE rowid = (SELECT max(rowid) FROM events)
+        AND kind = 'task.stage-changed' AND subject_id = NEW.task_id
+        AND json_extract(data, '$.from') = OLD.stage
+        AND json_extract(data, '$.to') = NEW.stage
+    )
+    BEGIN SELECT RAISE(ABORT, 'missing audit preceding stage update'); END;
+  `),
+  );
+  const conductor = f.conductor();
+  for (const step of ["implement", "check", "ai-review", "human-review"]) {
+    await conductor.tick();
+    assert.equal(f.stage().stage, step);
+    assert.equal(store.getTask(taskId)?.status, "registered");
+  }
+  await conductor.tick();
+  assert.deepEqual(f.calls, [
+    "current-main",
+    "initialize",
+    "worker",
+    "verify",
+    "review",
+  ]);
+  assert.equal(f.stage().candidateCommit, candidate);
+  assert.equal(f.stage().candidateDigest, digest);
+  assert.equal(f.stage().patchId, patchId);
+  assert.equal(f.stage().checkDigest, checkDigest);
+  assert.deepEqual(
+    f.stageEvents().map(({ to }) => to),
+    ["plan", "plan", "implement", "check", "ai-review", "human-review"],
+  );
+  assert.deepEqual(
+    store.workflowRead((db) =>
+      db
+        .query(
+          "SELECT check_name, commit_oid, location, mode, point, status FROM check_runs",
+        )
+        .all(),
+    ),
+    [
+      {
+        check_name: "verification",
+        commit_oid: candidate,
+        location: "verification-vm",
+        mode: "gate",
+        point: "before-ai-review",
+        status: "passed",
+      },
+    ],
+  );
+});
+
+test("a stage audit injection rolls back the row and fences the verification side effect", async () => {
+  using f = fixture();
+  const conductor = f.conductor();
+  await conductor.tick();
+  f.store.workflowRead((db) =>
+    db.exec(`
+    CREATE TRIGGER reject_check_audit BEFORE INSERT ON events
+    WHEN NEW.kind = 'task.stage-changed' AND json_extract(NEW.data, '$.to') = 'check'
+    BEGIN SELECT RAISE(ABORT, 'injected stage audit failure'); END;
+  `),
+  );
+  await assert.rejects(conductor.tick());
+  assert.equal(f.stage().stage, "implement");
+  await assert.rejects(conductor.tick());
+  assert.deepEqual(f.calls, ["current-main", "initialize", "worker"]);
+  assert.ok(!f.stageEvents().some(({ to }) => to === "check"));
+  assert.equal(
+    f.store.workflowRead((db) => db.query("SELECT 1 FROM check_runs").get()),
+    null,
+  );
+});
+
+test("stage start audit injection prevents Worker launch", async () => {
+  using f = fixture();
+  const conductor = f.conductor();
+  await conductor.tick();
+  f.store.workflowRead((db) =>
+    db.exec(`
+    CREATE TRIGGER reject_stage_start BEFORE INSERT ON events
+    WHEN NEW.kind = 'task.stage-started'
+    BEGIN SELECT RAISE(ABORT, 'injected start audit failure'); END;
+  `),
+  );
+  await assert.rejects(conductor.tick());
+  assert.deepEqual(f.calls, ["current-main", "initialize"]);
+});
+
+test("a CheckRun audit injection prevents verification from starting", async () => {
+  using f = fixture();
+  const conductor = f.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  f.store.workflowRead((db) =>
+    db.exec(`
+    CREATE TRIGGER reject_check_run_audit BEFORE INSERT ON events
+    WHEN NEW.kind = 'check.run-started'
+    BEGIN SELECT RAISE(ABORT, 'injected check run audit failure'); END;
+  `),
+  );
+  await assert.rejects(conductor.tick());
+  assert.equal(f.stage().stage, "check");
+  assert.ok(!f.calls.includes("verify"));
+  assert.equal(
+    f.store.workflowRead((db) => db.query("SELECT 1 FROM check_runs").get()),
+    null,
+  );
+});
+
+test("fresh-main failures persist a hold and honor the backoff across a restart", async () => {
+  let now = Date.now();
+  const options = { mainUnavailable: true, clock: () => now };
+  using f = fixture(options);
+  await f.conductor().tick();
+  assert.equal(f.stage().holdReason, "base-unavailable");
+  assert.equal(f.store.nextStartableV2Task(), null);
+  const heldAt = Date.parse(f.stage().updatedAt);
+  const resumed = f.conductor();
+  options.mainUnavailable = false;
+  now = heldAt + 14_999;
+  await resumed.tick();
+  assert.deepEqual(f.calls, ["current-main"]);
+  now = heldAt + 15_000;
+  await resumed.tick();
+  assert.deepEqual(f.calls, ["current-main", "current-main", "initialize"]);
+  assert.equal(f.stage().stage, "implement");
+  assert.equal(f.stage().holdReason, null);
+});
+
+test("Conductor refuses missing verification and waits for the shared VM slot", async () => {
+  using missing = fixture({ verification: false });
+  assert.throws(missing.conductor, ConfigError);
+  using busy = fixture({ noSlot: true });
+  const conductor = busy.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  assert.equal(busy.stage().stage, "implement");
+  assert.deepEqual(busy.calls, ["current-main", "initialize"]);
+});
+
+test("changing the legacy verification suite cannot reuse an unchanged effective Check digest", async () => {
+  const options = {
+    resolvedChecksDigest: "f".repeat(64),
+    verificationFingerprint: checkDigest,
+  };
+  using f = fixture(options);
+  const conductor = f.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  assert.equal(f.stage().checkDigest, options.resolvedChecksDigest);
+  options.verificationFingerprint = "f".repeat(64);
+  await f.conductor().tick();
+  assert.equal(f.stage().stage, "check");
+  assert.equal(f.stage().holdReason, "verification-config-changed");
+  assert.ok(!f.calls.includes("verify"));
+});
+
+test("a v2 Task registered for a previous Bun toolchain holds before it can launch", async () => {
+  using f = fixture({ profile: "bun" });
+  await f.conductor().tick();
+  using reconfigured = openTestStore(f.filename, "bun-glibc");
+  await f.conductor(reconfigured.store).tick();
+  assert.equal(f.stage().stage, "implement");
+  assert.equal(f.stage().holdReason, "toolchain-profile");
+  assert.deepEqual(f.calls, ["current-main", "initialize"]);
+});
+
+test("a private Task branch prefix collision holds the plan before running a Worker", async () => {
+  using f = fixture({ branchCollision: true });
+  const conductor = f.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  assert.equal(f.stage().holdReason, "branch-collision");
+  assert.deepEqual(f.calls, ["current-main", "initialize"]);
+});
+
+test("unreadable pinned instructions put the Task on a durable hold", async () => {
+  using f = fixture({
+    branchError: new InstructionLayerError(
+      "instruction-layer-unreadable",
+      "AGENTS.md",
+      "target",
+    ),
+  });
+  const conductor = f.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  assert.equal(f.stage().stage, "plan");
+  assert.equal(f.stage().holdReason, "instruction-layer-unreadable");
+  assert.deepEqual(f.calls, ["current-main", "initialize"]);
+});
+
+test("check and review failures consume round trips and use the earlier journal as revision context", async () => {
+  for (const stage of ["check", "review"] as const) {
+    using f = fixture({ [stage]: "revise", maxRetries: 2 });
+    const conductor = f.conductor();
+    await conductor.tick();
+    for (let i = 0; i < 2; i++) {
+      await conductor.tick();
+      await conductor.tick();
+      if (stage === "review") await conductor.tick();
+      assert.equal(f.stage().stage, "implement");
+      assert.equal(f.stage().roundTrips, i + 1);
+    }
+    assert.equal(f.stage().holdReason, "round-trip-limit");
+    assert.equal(f.stage().journalAttempt, 0);
+    assert.equal(f.calls.filter((call) => call === "revise").length, 1);
+  }
+});
+
+test("verification infrastructure failures and review concerns hold their own stage", async () => {
+  using broken = fixture({ check: "infra" });
+  const checking = broken.conductor();
+  for (let i = 0; i < 3; i++) await checking.tick();
+  assert.equal(broken.stage().stage, "check");
+  assert.equal(broken.stage().holdReason, "verification-infrastructure");
+  assert.equal(broken.stage().roundTrips, 0);
+  using concern = fixture({ review: "concern" });
+  const reviewing = concern.conductor();
+  for (let i = 0; i < 4; i++) await reviewing.tick();
+  assert.equal(concern.stage().stage, "ai-review");
+  assert.equal(concern.stage().holdReason, "review-concern");
+});
+
+for (const [path, newMode, reason] of [
+  [".git/config", "100644", "path-violation"],
+  [".github/workflows/build.yaml", "100644", "path-violation"],
+  ["elsewhere/link", "120000", "path-violation"],
+  ["elsewhere/credential-marker", "100644", "credential-leak"],
+] as const) {
+  test(`forced v2 scope growth holds ${path}`, async () => {
+    using f = fixture({ changes: [{ path, newMode }] });
+    f.store.setScopeGrowth("off", "cli");
+    f.store.setScopeGrowth("off", "cli", f.goalId);
+    const conductor = f.conductor();
+    await conductor.tick();
+    await conductor.tick();
+    await conductor.tick();
+    assert.equal(f.stage().holdReason, reason);
+    assert.equal(f.stage().stage, "implement");
+    assert.deepEqual(f.calls, [
+      "current-main",
+      "initialize",
+      "worker",
+      "reject",
+    ]);
+  });
+}
+
+test("v2 records a forced scope grant and classifies human-review and protected paths", async () => {
+  using allowed = fixture({
+    changes: [{ path: "elsewhere/explanation.md", newMode: "100644" }],
+  });
+  const { store, taskId } = allowed;
+  store.setScopeGrowth("off", "cli");
+  store.setScopeGrowth("off", "cli", allowed.goalId);
+  const conductor = allowed.conductor();
+  for (let i = 0; i < 4; i++) await conductor.tick();
+  assert.equal(allowed.stage().stage, "human-review");
+  assert.ok(
+    store.workflowRead((db) =>
+      db
+        .query(
+          "SELECT 1 FROM events WHERE subject_id = ? AND kind = 'task.scope-growth-overridden'",
+        )
+        .get(taskId),
+    ),
+  );
+  assert.ok(
+    store.workflowRead((db) =>
+      db
+        .query(
+          "SELECT 1 FROM task_scope_grants WHERE task_id = ? AND path = ? AND journaled = 1",
+        )
+        .get(taskId, "elsewhere/explanation.md"),
+    ),
+  );
+
+  using protectedScope = fixture({
+    changes: [{ path: "AGENTS.md", newMode: "100644" }],
+  });
+  protectedScope.store.setScopeGrowth("off", "cli");
+  const outside = protectedScope.conductor();
+  await outside.tick();
+  await outside.tick();
+  assert.equal(protectedScope.stage().stage, "check");
+  assert.deepEqual(
+    protectedScope.store.taskScopeGrants(protectedScope.taskId, pin),
+    [
+      {
+        path: "AGENTS.md",
+        categories: [
+          "human-review",
+          "goal-scope-outside",
+          "unmarked-uniform-gate",
+        ],
+      },
+    ],
+  );
+
+  using reviewed = fixture({
+    paths: ["src/", ...BASE_PROTECTED_PATHS],
+    changes: [
+      { path: "src/credentials.ts", newMode: "100644" },
+      { path: BASE_PROTECTED_PATHS[0]!, newMode: "100644" },
+    ],
+  });
+  reviewed.store.setRules(
+    [
+      {
+        id: "review-credentials",
+        name: "Credential boundary",
+        action: "human",
+        gate: "integration",
+        enabled: true,
+        order: 0,
+        conditions: { pathsWithin: ["src/credentials.ts"] },
+      },
+    ],
+    "cli",
+  );
+  const inside = reviewed.conductor();
+  for (let i = 0; i < 4; i++) await inside.tick();
+  assert.equal(reviewed.stage().stage, "human-review");
+  const grants = new Map(
+    reviewed.store
+      .taskScopeGrants(reviewed.taskId, pin)
+      .map(({ path, categories }) => [path, categories]),
+  );
+  assert.ok(grants.get(BASE_PROTECTED_PATHS[0]!)?.includes("human-review"));
+  assert.ok(grants.get(BASE_PROTECTED_PATHS[0]!)?.includes("protected"));
+  assert.ok(grants.get("src/credentials.ts")?.includes("human-review"));
+});
+
+test("recovery advances a durable candidate without launching another Worker", async () => {
+  using f = fixture();
+  await f.conductor().tick();
+  f.journal().push({ kind: "candidate.created", candidate, digest, at });
+  const resumed = f.conductor();
+  await resumed.tick();
+  assert.equal(f.stage().stage, "check");
+  assert.deepEqual(f.calls, ["current-main", "initialize"]);
+});
+
+test("recovery retains the credential hard-stop code from screened journal evidence", async () => {
+  using f = fixture({
+    rejectionEvidence: Buffer.from(
+      JSON.stringify([
+        { path: "[withheld]", symlink: false, reason: "credential" },
+      ]),
+    ),
+  });
+  await f.conductor().tick();
+  f.journal().push(
+    { kind: "candidate.created", candidate, digest, at },
+    { kind: "denied", reason: "path-violation", paths: digest, at },
+    { kind: "candidate.rejected", digest, notes: digest, at },
+  );
+  await f.conductor().tick();
+  assert.equal(f.stage().stage, "implement");
+  assert.equal(f.stage().holdReason, "credential-leak");
+  assert.deepEqual(f.calls, ["current-main", "initialize"]);
+});
+
+function interruptedActor(
+  f: ReturnType<typeof fixture>,
+  mode: "verification" | "review",
+) {
+  const { id } = f.store.createExecution({
+    actor: "Reviewer",
+    mode,
+    taskId: f.taskId,
+    requestedBy: { kind: "host" },
+  });
+  f.store.startExecution(id);
+  return id;
+}
+
+test("recovery holds a durable Reviewer credential failure left after authorization", async () => {
+  using f = fixture();
+  const conductor = f.conductor();
+  for (let i = 0; i < 3; i++) await conductor.tick();
+  const run = interruptedActor(f, "review");
+  f.journal().push({ kind: "review.authorized", ...pin, at });
+  f.store.finishExecution(run, "failed", { code: "credential-leak" });
+  const restarted = f.conductor();
+  await restarted.tick();
+  await restarted.tick();
+  assert.equal(f.stage().stage, "ai-review");
+  assert.equal(f.stage().holdReason, "credential-leak");
+  assert.equal(f.stage().journalAttempt, 0);
+  assert.deepEqual(f.calls, ["current-main", "initialize", "worker", "verify"]);
+});
+
+test("recovery holds a durable Executor failure that preceded journal authorization", async () => {
+  using f = fixture();
+  await f.conductor().tick();
+  const { id } = f.store.createExecution({
+    actor: "Executor",
+    mode: "task",
+    taskId: f.taskId,
+    requestedBy: { kind: "host" },
+  });
+  f.store.startExecution(id);
+  f.store.finishExecution(id, "failed", {
+    code: "instruction-layer-unavailable",
+  });
+  await f.conductor().tick();
+  assert.equal(f.stage().holdReason, "instruction-layer-unavailable");
+  assert.deepEqual(f.calls, ["current-main", "initialize"]);
+});
+
+test("recovery reruns verification on the candidate when interrupted before authorization", async () => {
+  using f = fixture();
+  const conductor = f.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  const run = f.store.beginCheckRun({
+    taskId: f.taskId,
+    name: "verification",
+    commit: candidate,
+    digest: checkDigest,
+    location: "verification-vm",
+    mode: "gate",
+    point: "before-ai-review",
+  });
+  interruptedActor(f, "verification");
+  assert.equal(f.store.recoverInterruptedV2Executions(), 1);
+  const restarted = f.conductor();
+  await restarted.tick();
+  assert.equal(f.stage().stage, "check");
+  assert.equal(f.stage().candidateCommit, candidate);
+  assert.equal(f.stage().journalAttempt, 0);
+  assert.equal(
+    f.store.workflowRead((db) =>
+      db
+        .query<{ status: string }>("SELECT status FROM check_runs WHERE id = ?")
+        .get(run),
+    )?.status,
+    "interrupted",
+  );
+  await restarted.tick();
+  assert.equal(f.stage().stage, "ai-review");
+  assert.deepEqual(f.calls, ["current-main", "initialize", "worker", "verify"]);
+});
+
+for (const review of ["pass", "revise"] as const) {
+  test(`recovery advances stored verification ${review} and closes its CheckRun`, async () => {
+    using f = fixture();
+    const conductor = f.conductor();
+    await conductor.tick();
+    await conductor.tick();
+    const runId = f.store.beginCheckRun({
+      taskId: f.taskId,
+      name: "verification",
+      commit: candidate,
+      digest: checkDigest,
+      location: "verification-vm",
+      mode: "gate",
+      point: "before-ai-review",
+    });
+    const run = interruptedActor(f, "verification");
+    f.journal().push(
+      { kind: "verification.authorized", ...pin, at },
+      { kind: "verification.finished", run, digest, review, at },
+    );
+    assert.equal(f.store.recoverInterruptedV2Executions(), 1);
+    await f.conductor().tick();
+    assert.equal(
+      f.stage().stage,
+      review === "pass" ? "ai-review" : "implement",
+    );
+    assert.ok(!f.calls.includes("verify"));
+    assert.equal(
+      f.store.workflowRead(
+        (db) =>
+          db
+            .query<{ status: string }>(
+              "SELECT status FROM check_runs WHERE id = ?",
+            )
+            .get(runId)?.status,
+      ),
+      review === "pass" ? "passed" : "failed",
+    );
+  });
+
+  test(`recovery advances stored AI review ${review} without another Reviewer`, async () => {
+    using f = fixture();
+    const conductor = f.conductor();
+    for (let i = 0; i < 3; i++) await conductor.tick();
+    const run = interruptedActor(f, "review");
+    f.journal().push(
+      { kind: "review.authorized", ...pin, at },
+      { kind: "review.submitted", run, digest, review, at },
+    );
+    assert.equal(f.store.recoverInterruptedV2Executions(), 1);
+    await f.conductor().tick();
+    assert.equal(
+      f.stage().stage,
+      review === "pass" ? "human-review" : "implement",
+    );
+    assert.ok(!f.calls.includes("review"));
+  });
+}
+
+for (const [ticks, tail] of [
+  [1, { kind: "requested", base, target: randomUUID() }],
+  [1, { kind: "candidate.authorized", run: randomUUID(), digest }],
+  [1, { kind: "environment.resolve-authorized", run: randomUUID(), digest }],
+  [2, { kind: "verification.authorized", ...pin }],
+  [3, { kind: "review.authorized", ...pin }],
+  [3, { kind: "review.noted", run: randomUUID(), notes: digest }],
+] as const) {
+  test(`recovery starts a new journal after an uncertain ${tail.kind}`, async () => {
+    using f = fixture();
+    const conductor = f.conductor();
+    for (let i = 0; i < ticks; i++) await conductor.tick();
+    f.journal().push({ ...tail, at });
+    const count = f.calls.length;
+    const resumed = f.conductor();
+    await resumed.tick();
+    const state = f.stage();
+    assert.equal(state.stage, "implement");
+    assert.equal(state.baseMainCommit, base);
+    assert.equal(state.journalAttempt, 1);
+    assert.equal(state.roundTrips, 0);
+    assert.equal(f.calls.length, count);
+    await resumed.tick();
+    assert.equal(f.stage().stage, "check");
+    assert.equal(f.calls.at(-1), "worker");
+  });
+}
+
+test("a persistent Task error holds only that Task and leaves another Goal runnable", async () => {
+  using f = fixture();
+  const { store } = f;
+  const first = store.getGoal(f.goalId)!;
+  const proposal = store.proposeGoal(
+    { ...first.content, title: "Second Goal" },
+    { kind: "operator" },
+  );
+  const { goalId } = store.decide(proposal.id, {
+    decision: "approve",
+    answerer: { kind: "human" },
+    digest: proposal.digest,
+  });
+  const second = store.listTasks(goalId!)[0]!;
+  store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "implement",
+    baseMainCommit: base,
+    reason: "test-missing-branch",
+  });
+  const conductor = f.conductor();
+  assert.equal(await conductor.tick(), true);
+  assert.equal(f.stage().holdReason, "conductor-error");
+  assert.equal(f.stageEvents().at(-1)?.reason, "missing-v2-base");
+  assert.equal(store.v2Task(second.id)?.stage, "implement");
+
+  store.resumeV2Task(f.taskId, f.stage().revision);
+  assert.equal(await conductor.tick(), true);
+  assert.equal(f.stage().holdReason, "conductor-error");
+  assert.equal(store.v2Task(second.id)?.stage, "check");
+  assert.deepEqual(f.errors, [
+    { taskId: f.taskId, code: "missing-v2-base" },
+    { taskId: f.taskId, code: "missing-v2-base" },
+  ]);
+});
+
+test("a mismatched journal candidate holds the pinned check without verifying", async () => {
+  using f = fixture();
+  await f.conductor().tick();
+  await f.conductor().tick();
+  f.journal().push({ kind: "candidate.created", candidate: base, digest, at });
+  await f.conductor().tick();
+  assert.equal(f.stage().stage, "check");
+  assert.equal(f.stage().candidateCommit, candidate);
+  assert.equal(f.stage().holdReason, "conductor-error");
+  assert.deepEqual(f.errors, [
+    { taskId: f.taskId, code: "candidate-mismatch" },
+  ]);
+  assert.ok(!f.calls.includes("verify"));
+});
+
+test("an integration journal write failure propagates through the v2 actor", async () => {
+  using f = fixture({
+    workerError: new IntegrationJournalWriteError(
+      new Error("injected journal write failure"),
+    ),
+  });
+  await f.conductor().tick();
+  await assert.rejects(f.conductor().tick(), { code: "journal-write-failed" });
+  assert.equal(f.stage().stage, "implement");
+  assert.equal(f.stage().holdReason, null);
+  assert.deepEqual(f.errors, [
+    { taskId: f.taskId, code: "journal-write-failed" },
+  ]);
+});
+
+test("a Goal branch change skips the Conductor tick and the next tick advances", async () => {
+  using f = fixture();
+  const { store } = f;
+  const v2Goal = store.getGoal(f.goalId)!;
+  store.configureWorkflow("v1");
+  const proposal = store.proposeGoal(
+    { ...v2Goal.content, title: "Discard a legacy Goal" },
+    { kind: "operator" },
+  );
+  const { goalId } = store.decide(proposal.id, {
+    decision: "approve",
+    answerer: { kind: "human" },
+    digest: proposal.digest,
+  });
+  assert.ok(goalId);
+  store.configureWorkflow("v2");
+
+  const changing = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const discard = store.discardGoal(goalId, null, async () => {
+    changing.resolve();
+    await finish.promise;
+  });
+  const conductor = f.conductor();
+  try {
+    await Promise.race([changing.promise, discard]);
+    assert.equal(await conductor.tick(), false);
+    assert.equal(f.stage().stage, "plan");
+    assert.equal(f.stage().holdReason, null);
+    assert.deepEqual(f.errors, []);
+  } finally {
+    finish.resolve();
+    await discard;
+  }
+  assert.equal(await conductor.tick(), true);
+  assert.equal(f.stage().stage, "implement");
+});
+
+test("Conductor still rejects ticks after a stage audit failure quarantines the store", async () => {
+  using f = fixture();
+  const conductor = f.conductor();
+  f.store.workflowRead((db) =>
+    db.exec(`
+    CREATE TRIGGER reject_stage_start BEFORE INSERT ON events
+    WHEN NEW.kind = 'task.stage-started'
+    BEGIN SELECT RAISE(ABORT, 'injected stage audit failure'); END;
+  `),
+  );
+  await assert.rejects(conductor.tick(), { code: "write-failed" });
+  f.store.workflowRead((db) => db.exec("DROP TRIGGER reject_stage_start"));
+  await assert.rejects(conductor.tick(), { code: "write-failed" });
+  assert.equal(f.stage().stage, "plan");
+  assert.equal(f.stage().holdReason, null);
+});
+
+test("a failed conductor-error audit rolls back the hold and blocks subsequent work", async () => {
+  using f = fixture();
+  f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "implement",
+    baseMainCommit: base,
+    reason: "test-missing-branch",
+  });
+  f.store.workflowRead((db) =>
+    db.exec(`
+    CREATE TRIGGER reject_error_hold BEFORE INSERT ON events
+    WHEN json_extract(NEW.data, '$.hold') = 'conductor-error'
+    BEGIN SELECT RAISE(ABORT, 'injected hold audit failure'); END;
+  `),
+  );
+  await assert.rejects(f.conductor().tick(), { code: "write-failed" });
+  assert.equal(f.stage().holdReason, null);
+});
+
+for (const { stage, hold, ticks, action, after } of [
+  {
+    stage: "implement",
+    hold: "path-violation",
+    ticks: 2,
+    action: "worker",
+    after: "check",
+  },
+  {
+    stage: "check",
+    hold: "verification-infrastructure",
+    ticks: 3,
+    action: "verify",
+    after: "ai-review",
+  },
+  {
+    stage: "ai-review",
+    hold: "review-concern",
+    ticks: 4,
+    action: "review",
+    after: "human-review",
+  },
+] as const) {
+  test(`operator resume reruns ${stage} in a new journal`, async () => {
+    const options: Options = {
+      ...(stage === "implement" && {
+        changes: [{ path: ".github/workflows/test.yml", newMode: "100644" }],
+      }),
+      ...(stage === "check" && { check: "infra" }),
+      ...(stage === "ai-review" && { review: "concern" }),
+    };
+    using f = fixture(options);
+    for (let i = 0; i < ticks; i++) await f.conductor().tick();
+    assert.equal(f.stage().holdReason, hold);
+    assert.equal(f.stage().stage, stage);
+    assert.equal(f.calls.filter((call) => call === action).length, 1);
+    const before = f.stage();
+    const resumed = f.store.resumeV2Task(f.taskId, before.revision)!;
+    assert.equal(resumed.journalAttempt, before.journalAttempt + 1);
+    assert.equal(resumed.candidateCommit, before.candidateCommit);
+    assert.equal(resumed.candidateDigest, before.candidateDigest);
+    assert.equal(resumed.holdReason, null);
+    delete options.changes;
+    delete options.check;
+    delete options.review;
+    await f.conductor().tick();
+    assert.equal(f.stage().stage, after);
+    assert.equal(f.calls.filter((call) => call === action).length, 2);
+    assert.equal(f.stage().candidateCommit, candidate);
+  });
+}
+
+test("two consecutive interrupted attempts hold the Task without consuming round trips", async () => {
+  using f = fixture();
+  await f.conductor().tick();
+  const interruption = { kind: "requested", base, target: digest, at } as const;
+  f.journal().push(interruption);
+  await f.conductor().tick();
+  assert.equal(f.stage().journalAttempt, 1);
+  f.journal(1).push(interruption);
+  await f.conductor().tick();
+  assert.equal(f.stage().holdReason, "interrupted-limit");
+  assert.equal(f.stage().roundTrips, 0);
+  assert.equal(f.stage().journalAttempt, 1);
+  assert.equal(await f.conductor().tick(), false);
+  assert.ok(!f.calls.includes("worker"));
+});
+
+test("recovery pins a completed resolve without running it again", async () => {
+  using f = fixture({ resolve: true, stopAfterResolve: true });
+  await f.conductor().tick();
+  await f.conductor().tick();
+  assert.equal(f.stage().stage, "implement");
+  assert.equal(f.calls.filter((call) => call === "resolve").length, 1);
+
+  f.resumeScheduling();
+  await f.conductor().tick();
+  assert.equal(f.stage().stage, "check");
+  assert.equal(f.calls.filter((call) => call === "resolve").length, 1);
+  assert.equal(f.calls.filter((call) => call === "worker").length, 1);
+});

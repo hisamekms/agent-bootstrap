@@ -168,6 +168,7 @@ type EventDetails = {
     readonly protectedCount?: number;
     /** SHA-256 of the exact tree candidate commit message. */
     readonly messageDigest?: string;
+    readonly resolved?: true;
     /** UTF-8 byte counts of the Worker text before and after the host cut it.
      * The candidate message then carries the host truncation marker. */
     readonly messageTruncated?: { readonly from: number; readonly to: number };
@@ -481,6 +482,10 @@ function decode(value: unknown): IntegrationEvent {
     kind === "candidate.created" && Object.hasOwn(data, "protectedCount");
   const hasMessageDigest =
     kind === "candidate.created" && Object.hasOwn(data, "messageDigest");
+  const hasResolved =
+    kind === "candidate.created" && Object.hasOwn(data, "resolved");
+  if (hasResolved && data.resolved !== true)
+    throw new Error("Invalid integration event fields");
   const hasMessageTruncated =
     kind === "candidate.created" && Object.hasOwn(data, "messageTruncated");
   const hasProtectedDigest =
@@ -572,6 +577,7 @@ function decode(value: unknown): IntegrationEvent {
     hasCleanupFailedSandboxId,
     hasProtectedCount,
     hasMessageDigest,
+    hasResolved,
     hasMessageTruncated,
     hasProtectedDigest,
     hasApprovalId,
@@ -632,14 +638,25 @@ function decode(value: unknown): IntegrationEvent {
 // integration, plus a possible lock write-back in each revision.
 const eventLimit = 24 + 14 * MAX_REVISIONS;
 
+export class IntegrationJournalWriteError extends Error {
+  readonly code = "journal-write-failed";
+
+  constructor(cause: unknown) {
+    super("Integration journal write failed", { cause });
+    this.name = "IntegrationJournalWriteError";
+  }
+}
+
 export class IntegrationJournal {
   readonly #journal: PrivateJournal<IntegrationEvent>;
   readonly #root: string;
+  readonly #requireAudit: boolean;
   readonly id: string;
 
-  constructor(root: string, id: string) {
+  constructor(root: string, id: string, options?: { requireAudit: true }) {
     this.#journal = new PrivateJournal(root, id, decode, eventLimit);
     this.#root = root;
+    this.#requireAudit = options?.requireAudit ?? false;
     this.id = id;
   }
 
@@ -694,9 +711,14 @@ export class IntegrationJournal {
   }
 
   append(priorCount: number, event: Event): Promise<void> {
-    return this.#journal.append(priorCount, {
+    const write = this.#journal.append(priorCount, {
       ...event,
       at: new Date().toISOString(),
     });
+    return this.#requireAudit
+      ? write.catch((cause: unknown) => {
+          throw new IntegrationJournalWriteError(cause);
+        })
+      : write;
   }
 }

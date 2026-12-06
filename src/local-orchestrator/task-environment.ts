@@ -603,6 +603,7 @@ export function taskEnvironmentPlan({
   verificationProfile,
   scan,
   protectedPaths = () => [],
+  v2,
 }: {
   options: TaskEnvironmentOptions | undefined;
   repository: string;
@@ -613,6 +614,7 @@ export function taskEnvironmentPlan({
   scan: CredentialScanner | undefined;
   /** Live host-protected paths, read when an update changes key files. */
   protectedPaths?: () => readonly string[];
+  v2?: true;
 }) {
   const {
     paths,
@@ -727,9 +729,10 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
         denied.push([path, undefined]);
         continue;
       }
+      if (v2) continue; // The Conductor classifies the resulting candidate.
       // Fail before the Executor when the scope-growth check would deny it,
       // in the same order as classifyScopeGrowth.
-      const policy = store.scopeGrowthPolicy(task, path);
+      const policy = store.scopeGrowthPolicy(task, path, undefined);
       const reason: PathViolationReason | undefined = policy.disabled
         ? "scope-growth-off"
         : review.has(path)
@@ -864,9 +867,16 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
             }
           }
           if (!autoBuild) throw new EnvironmentError("env-missing");
-          const allowLock = store
-            .taskScopeGrants(task.id, pin)
-            .some(({ path }) => path === bunAdapter.lockPath);
+          if (v2)
+            await updateScope(
+              [bunAdapter.lockPath],
+              new Set([bunAdapter.lockPath]),
+            );
+          const allowLock =
+            v2 ||
+            store
+              .taskScopeGrants(task.id, pin)
+              .some(({ path }) => path === bunAdapter.lockPath);
           assertAllowed([bunAdapter.lockPath], allowLock);
           await authorize([bunAdapter.lockPath]);
           try {

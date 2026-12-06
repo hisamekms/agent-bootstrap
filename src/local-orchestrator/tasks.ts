@@ -1,3 +1,5 @@
+import { BASE_PROTECTED_PATHS } from "./checks.ts";
+import { humanReviewMatcher } from "./human-review-paths.ts";
 import { outputLanguageInstruction } from "../output-language.ts";
 import {
   scopeCollisions,
@@ -84,6 +86,7 @@ import {
 } from "../git-integration.ts";
 import {
   IntegrationJournal,
+  IntegrationJournalWriteError,
   MAX_REVISIONS,
   NOTE_LIMIT_BYTES,
 } from "../integration-journal.ts";
@@ -116,7 +119,11 @@ import {
   type CommitConvention,
 } from "../commit-convention.ts";
 import type { GoalPublisher } from "../publish/goals.ts";
-import type { ReviewerPlan, TrustedHost } from "../trusted-host.ts";
+import {
+  HostAuditError,
+  type ReviewerPlan,
+  type TrustedHost,
+} from "../trusted-host.ts";
 import { isBunProfile, type ProfileName } from "../sandbox-profiles.ts";
 import {
   allowsPath,
@@ -157,7 +164,7 @@ type TaskHost = Pick<
   TrustedHost,
   "runWorker" | "runReviewer" | "runVerification"
 >;
-type ActorResult = Partial<ReturnType<typeof readClaudeRunMetrics>> & {
+export type ActorResult = Partial<ReturnType<typeof readClaudeRunMetrics>> & {
   maxTurns?: number;
   failure?: ActorFailure | undefined;
   outcome?: string;
@@ -206,6 +213,7 @@ export interface TaskFlow {
     changes: readonly ScopeChange[],
   ): Promise<ScopeGrowthFacts>;
   journalScopeGrant?(candidate: PinnedCandidate, grant: string): Promise<void>;
+  readonly checkProtectedPaths?: readonly string[];
   hostChecks?: {
     declarations: readonly HostCheckDeclaration[];
     git?: Pick<LocalGitIntegration, "commitTreeEntries" | "commitTreeChanges">;
@@ -222,6 +230,9 @@ export interface ReviewWorkspace {
 
 export interface TaskExecutor {
   open(task: Task): Promise<TaskFlow>;
+  initializeV2?: V2TaskExecutor["initializeV2"];
+  openV2?: V2TaskExecutor["openV2"];
+  readV2VerificationDigest?: V2TaskExecutor["readV2VerificationDigest"];
   existingBase?(goalId: string): Promise<string | null>;
   diff(content: IntegrationContent): Promise<Uint8Array>;
   prepareReviewWorkspace?(
@@ -229,6 +240,33 @@ export interface TaskExecutor {
   ): Promise<ReviewWorkspace>;
   integrate?(proposalId: string): Promise<void | "deferred">;
   resumeHostChecks?(): Promise<void>;
+}
+
+type V2TaskBranch = { branch: string; base: string };
+
+export interface V2TaskExecutor {
+  initializeV2(task: Task, target: V2TaskBranch): Promise<boolean>;
+  openV2(
+    task: Task,
+    target: V2TaskBranch & {
+      attempt: number;
+      resumePin?: PinnedCandidate;
+      checkProtectedPaths?: readonly string[];
+    },
+  ): Promise<{
+    flow: TaskFlow;
+    integration: ReviewedIntegration;
+    journal: IntegrationJournal;
+    verificationDigest?: string;
+    patchId(pin: PinnedCandidate): Promise<string>;
+  }>;
+  readV2VerificationDigest(): string | undefined;
+}
+
+export function taskBranch(taskId: string): string {
+  if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(taskId))
+    throw new GitIntegrationError("invalid-input");
+  return `lo/task-${taskId.slice(0, 8)}`;
 }
 
 const sha256 = (bytes: Uint8Array) =>
@@ -574,6 +612,8 @@ export async function previewGoalBranchExport(
   const goal = store.getGoal(id);
   if (!goal) throw new OrchestratorStoreError("not-found");
   const goalId = goal.id;
+  if (store.goalWorkflow(goalId) === "v2")
+    throw new OrchestratorStoreError("workflow-v2");
   if (goal.status === "cancelled")
     throw new OrchestratorStoreError("goal-inactive");
   store.assertGoalScheduling(goalId);
@@ -643,7 +683,7 @@ function gitCommandHistory(directory: string, base: string, head: string) {
 
 export async function pinnedDiff(
   git: LocalGitIntegration,
-  content: IntegrationContent,
+  content: PinnedCandidate,
 ) {
   const diff = await git.diff(content.base, content.candidate);
   if (sha256(diff) !== content.digest)
@@ -673,6 +713,19 @@ function verificationConfigDigest(verification: Verification | undefined) {
   ]);
 }
 
+function v2VerificationDigest(verification: Verification) {
+  const { profile, command, identityArgv, suite } = verification;
+  return contentDigest({
+    profile: profile ?? "base",
+    argv: command.argv,
+    timeoutMs: command.timeoutMs,
+    input: command.input ? sha256(command.input) : null,
+    identityArgv: identityArgv ?? null,
+    steps: verificationConfigDigest(verification) ?? null,
+    suite: (suite ?? []).map(({ path, bytes }) => [path, sha256(bytes)]),
+  });
+}
+
 export function createTaskExecutor(options: {
   repoRoot: string;
   directory: string;
@@ -696,7 +749,7 @@ export function createTaskExecutor(options: {
   };
   environment?: TaskEnvironmentOptions;
   scan?: CredentialScanner;
-}): TaskExecutor {
+}): TaskExecutor & V2TaskExecutor {
   const { directory, repoRoot, store, host, scan, commits } = options;
   if (options.protectedPaths)
     store.configureIntegrationProtectedPaths(options.protectedPaths);
@@ -720,15 +773,25 @@ export function createTaskExecutor(options: {
 
   function taskFlow(
     task: Task,
-    git: LocalGitIntegration,
+    branch: string,
+    instructionLayersBase: string | null,
     journal: IntegrationJournal,
     declarations: readonly HostCheckDeclaration[] = [],
-    { verification } = { verification: readVerification() },
+    {
+      verification,
+      v2,
+      checkProtectedPaths,
+    }: {
+      verification: Verification | undefined;
+      v2?: true;
+      checkProtectedPaths?: readonly string[];
+    } = {
+      verification: readVerification(),
+    },
   ) {
+    const git = localGit(directory, branch);
     const goal = store.getGoal(task.goalId);
     const goalPaths = goal?.content.scope.paths ?? [];
-    const instructionLayersBase =
-      goal?.baseCommit ?? store.goalIntegrationBase(task.goalId);
     const worker = options.worker(task.content.profile);
     const { reviewer } = options;
     const timeoutMs = taskCommandTimeoutMs(task.content.budgets.maxExecutionMs);
@@ -746,6 +809,7 @@ export function createTaskExecutor(options: {
     let reviewerResult: ActorResult = {};
     let reviewerResponse: Uint8Array | undefined;
     let verificationResult: ActorResult = {};
+    const scanCandidate = scan ?? (v2 ? builtInCredentialScanner : undefined);
     const environmentPlan = taskEnvironmentPlan({
       options: options.environment,
       repository: join(directory, "repository.git"),
@@ -753,7 +817,8 @@ export function createTaskExecutor(options: {
       task,
       store,
       verificationProfile: verification?.profile,
-      scan,
+      scan: scanCandidate,
+      ...(v2 && { v2 }),
       ...(options.protectedPaths && { protectedPaths: options.protectedPaths }),
     });
     // Read once so the prompts and the audit record use the same language.
@@ -837,7 +902,7 @@ export function createTaskExecutor(options: {
             taskExecution: true,
           });
           if (run.response)
-            await scan?.(
+            await scanCandidate?.(
               run.response,
               parseClaudeCodeResult(run.response)?.text ?? "",
             );
@@ -893,14 +958,19 @@ export function createTaskExecutor(options: {
           return paths.filter((path) => {
             if (review.has(path) || matchesTreePaths(path, protectedPaths))
               return true;
-            const { disabled, humanRule } = store.scopeGrowthPolicy(task, path);
+            const { disabled, humanRule } = store.scopeGrowthPolicy(
+              task,
+              path,
+              undefined,
+              v2 ? { v2 } : undefined,
+            );
             return disabled || humanRule;
           });
         },
         workerHumanPathRules: () => ({
           humanReview: store.humanReviewPathRules(),
           protectedPaths: options.protectedPaths?.() ?? [],
-          ...store.scopeGrowthRules(task),
+          ...store.scopeGrowthRules(task, v2 ? { v2 } : undefined),
         }),
         scopeGrowthGoalPaths: goalPaths,
         scopeGrants: (pin) => store.taskScopeGrants(task.id, pin),
@@ -915,7 +985,7 @@ export function createTaskExecutor(options: {
           environmentPlan.prepareEnvironmentUpdate && {
             previousAttempt: taskJournal(directory, task.id, task.retries - 1),
           }),
-        ...(scan ? { scanCandidate: scan } : {}),
+        ...(scanCandidate && { scanCandidate }),
         worker: workerCommand,
         reviewer: reviewerCommand,
         workerSandbox: { ...worker.sandbox, profile: task.content.profile },
@@ -988,7 +1058,10 @@ export function createTaskExecutor(options: {
             async verify(id, observed) {
               verificationResult = observed;
               const { passed, failure, selection, actorFailure } =
-                await integration.verifyCandidate(id);
+                await integration.verifyCandidate(
+                  id,
+                  v2 ? { resolved: true } : undefined,
+                );
               observed.failure = actorFailure;
               if (selection) observed.verificationSelection = selection;
               if (failure) observed.code = failure;
@@ -1021,11 +1094,12 @@ export function createTaskExecutor(options: {
             },
           }
         : {}),
-      ...(environmentPlan.resolveCandidate && {
+      ...((v2 || environmentPlan.resolveCandidate) && {
         currentCandidate: () => integration.currentCandidate(),
-        ...(!verification && {
-          resolve: (id: string) => integration.resolveCandidate(id),
-        }),
+        ...(environmentPlan.resolveCandidate &&
+          (v2 || !verification) && {
+            resolve: (id: string) => integration.resolveCandidate(id, v2),
+          }),
       }),
       reject: (candidate, paths) =>
         integration.rejectCandidate(candidate, paths),
@@ -1042,7 +1116,9 @@ export function createTaskExecutor(options: {
           scan ?? builtInCredentialScanner,
           options.environment,
           verification?.profile,
+          v2,
         ),
+      ...(checkProtectedPaths && { checkProtectedPaths }),
       async journalScopeGrant(pin, grant) {
         const events = await journal.read();
         await journal.append(events.length, {
@@ -1065,8 +1141,78 @@ export function createTaskExecutor(options: {
     return { flow, integration };
   }
 
+  const instructionLayersBaseFor = (task: Task) =>
+    store.getGoal(task.goalId)?.baseCommit ??
+    store.goalIntegrationBase(task.goalId);
+
   return {
     existingBase: (goalId) => readGoalBranchHead(directory, goalId),
+    readV2VerificationDigest() {
+      const verification = readVerification();
+      return verification && v2VerificationDigest(verification);
+    },
+    async initializeV2(task, { branch, base }) {
+      if (branch !== taskBranch(task.id))
+        throw new GitIntegrationError("invalid-input");
+      await ensurePrivateRepository(directory);
+      const git = localGit(directory, branch);
+      await git.targetId();
+      await importGoalBase(repoRoot, repository, base, "target");
+      try {
+        await git.initializePrivateBranch(base, task.id);
+      } catch (error) {
+        if (
+          error instanceof GitIntegrationError &&
+          error.code === "branch-collision"
+        )
+          return false;
+        throw error;
+      }
+      return true;
+    },
+    async openV2(
+      task,
+      { branch, base, attempt, resumePin, checkProtectedPaths },
+    ) {
+      if (
+        branch !== taskBranch(task.id) ||
+        !Number.isSafeInteger(attempt) ||
+        attempt < 0
+      )
+        throw new GitIntegrationError("invalid-input");
+      const verification = readVerification();
+      if (!verification) throw new TaskError("verification-infrastructure");
+      const git = localGit(directory, branch);
+      await git.assertTaskBranchBase(task.id, base);
+      const root = join(directory, "integrations");
+      const taskRoot = join(root, task.id);
+      const attemptRoot = join(taskRoot, `v2-${attempt}`);
+      await privateDirectory(root);
+      await privateDirectory(taskRoot);
+      await privateDirectory(attemptRoot);
+      await privateDirectory(join(directory, "worktrees"));
+      const journal = new IntegrationJournal(attemptRoot, task.id, {
+        requireAudit: true,
+      });
+      const opened = taskFlow(task, branch, base, journal, [], {
+        verification,
+        v2: true,
+        ...(checkProtectedPaths && { checkProtectedPaths }),
+      });
+      if (resumePin) {
+        if (resumePin.base !== base) throw new Error("candidate-mismatch");
+        await opened.integration.restoreCandidateForResume(resumePin);
+      }
+      return {
+        ...opened,
+        journal,
+        verificationDigest: v2VerificationDigest(verification),
+        async patchId(pin) {
+          if (pin.base !== base) throw new GitIntegrationError("stale-base");
+          return git.patchId(await pinnedDiff(git, pin));
+        },
+      };
+    },
     async open(task) {
       const branch = goalBranch(task.goalId);
       const git = localGit(directory, branch);
@@ -1138,7 +1284,8 @@ export function createTaskExecutor(options: {
 
       return taskFlow(
         task,
-        git,
+        branch,
+        instructionLayersBaseFor(task),
         taskJournal(directory, task.id, task.retries),
         readHostChecks(),
       ).flow;
@@ -1163,9 +1310,14 @@ export function createTaskExecutor(options: {
           if (base !== content.base) return { reason: "stale-base" } as const;
           const journal = taskJournal(directory, task.id, task.retries);
           const verification = readVerification();
-          const { integration } = taskFlow(task, git, journal, [], {
-            verification,
-          });
+          const { integration } = taskFlow(
+            task,
+            content.branch,
+            instructionLayersBaseFor(task),
+            journal,
+            [],
+            { verification },
+          );
           if (
             !sameVerificationSelection(
               await integration.verificationSelection(content),
@@ -1376,8 +1528,15 @@ export function createTaskExecutor(options: {
         directory,
         proposalId,
         verification !== undefined,
-        (task, git, journal) =>
-          taskFlow(task, git, journal, [], { verification }).integration,
+        (task, _git, journal) =>
+          taskFlow(
+            task,
+            goalBranch(task.goalId),
+            instructionLayersBaseFor(task),
+            journal,
+            [],
+            { verification },
+          ).integration,
         scan,
         options.environment?.autoBuild === true
           ? async (task, git, content) => {
@@ -1452,11 +1611,14 @@ async function candidateScopeFacts(
   scan: CredentialScanner,
   environment?: TaskEnvironmentOptions,
   verificationProfile?: ProfileName,
+  v2?: true,
 ): Promise<ScopeGrowthFacts> {
-  const outside = changes.filter(
-    ({ path }) =>
-      !allowsPath(task.content.paths, path) || !allowsPath(goalPaths, path),
-  );
+  const outside = v2
+    ? changes
+    : changes.filter(
+        ({ path }) =>
+          !allowsPath(task.content.paths, path) || !allowsPath(goalPaths, path),
+      );
   if (!outside.length) return {};
   const [entries, tree] = await Promise.all([
     git.commitTreeEntries(pin.base),
@@ -1540,6 +1702,306 @@ export function taskCommandTimeoutMs(maxExecutionMs: number) {
   return Math.min(maxExecutionMs, TASK_EXECUTION_LIMIT_MS);
 }
 
+type TaskActorRun<T> = (
+  id: string,
+  observed: ActorResult,
+) => Promise<{
+  value: T;
+  code?: string;
+  result?: Record<string, unknown> & { rejectedPaths?: PathViolation[] };
+}>;
+
+export async function runTaskActor<T>(
+  store: OrchestratorStore,
+  task: Task,
+  actor: "Executor" | "Reviewer",
+  mode: TaskRunMode,
+  agent: Pick<RoleHarness, "harness" | "model"> | undefined,
+  run: TaskActorRun<T>,
+  ctx: {
+    missingEnvironmentRole?: () => "Executor" | "Verification";
+    v2?: true;
+  } = {},
+) {
+  const { id, retries } = task;
+  const { id: executionId } = store.createExecution({
+    actor,
+    mode,
+    taskId: id,
+    requestedBy: { kind: "host" },
+  });
+  store.startExecution(executionId, agent);
+  const observed: ActorResult = {
+    ...(mode !== "verification" && {
+      recordInstructionLayers: (layers, outputLanguage) =>
+        store.recordExecutionInstructionLayers(
+          executionId,
+          executionId,
+          layers,
+          outputLanguage,
+        ),
+    }),
+  };
+  let completion: Awaited<ReturnType<typeof run>> | undefined;
+  let failure: string | undefined;
+  let next: string | undefined;
+  let errorClass: string | undefined;
+  let preflightViolations: PathViolation[] | undefined;
+  let scopeRequest: WorkerNeedsScopeError["scopeRequest"] | undefined;
+  try {
+    completion = await run(executionId, observed);
+    failure = completion.code;
+  } catch (error) {
+    if (
+      ctx.v2 &&
+      (error instanceof HostAuditError ||
+        error instanceof IntegrationJournalWriteError ||
+        (error instanceof OrchestratorStoreError &&
+          error.code === "write-failed"))
+    )
+      throw error;
+    failure =
+      error instanceof ClaudeRunError ||
+      error instanceof CommitMessageError ||
+      error instanceof WorkerNoChangesError ||
+      error instanceof WorkerScopeViolationError ||
+      error instanceof WorkerPathRulesTooLargeError ||
+      error instanceof EnvironmentError ||
+      error instanceof InstructionLayerError ||
+      error instanceof SecretTestRequiredError ||
+      (error instanceof GitIntegrationError &&
+        (error.code === "unsafe-input-symlink" || error.code === "stale-base"))
+        ? error.code
+        : observed.outcome === "ok" && mode === "task"
+          ? "candidate-failed"
+          : "host-error";
+    if (failure === "candidate-failed" || failure === "host-error") {
+      try {
+        if (error instanceof Error)
+          errorClass = safeErrorClass(error.constructor.name);
+      } catch {
+        // An unknown thrown value may have an unreadable constructor.
+      }
+    }
+    if (
+      error instanceof WorkerScopeViolationError ||
+      error instanceof EnvironmentScopeError
+    )
+      preflightViolations = error.violations;
+    if (error instanceof WorkerNeedsScopeError)
+      scopeRequest = error.scopeRequest;
+    if (error instanceof SecretTestRequiredError) next = error.next;
+    if (error instanceof InstructionLayerError) next = error.next;
+    if (error instanceof DeclarationError) next = error.message;
+    if (error instanceof CommitMessageError) next = error.message;
+  }
+  const timedOut = mode !== "verification" && observed.outcome === "timed-out";
+  if (mode !== "verification") {
+    if (observed.code) failure = observed.code;
+    else if (timedOut) failure = "timed-out";
+    else if (
+      (observed.outcome && observed.outcome !== "ok") ||
+      observed.isError
+    )
+      failure = "actor-failed";
+  }
+  if (failure === "needs-scope") {
+    let humanReviewPaths: readonly string[] | undefined;
+    try {
+      if (scopeRequest)
+        humanReviewPaths = store.matchHumanReviewPaths(scopeRequest.paths);
+    } catch {
+      // Review settings are optional context for this evidence.
+    }
+    try {
+      if (scopeRequest) {
+        if (
+          !store.recordTaskScopeRequest(
+            id,
+            {
+              attempt: retries,
+              executionId,
+              ...scopeRequest,
+              ...(humanReviewPaths && { humanReviewPaths }),
+            },
+            ctx.v2 ? { v2: true } : undefined,
+          ) &&
+          !ctx.v2
+        )
+          failure = "no-changes";
+      } else if (!ctx.v2) {
+        failure = "no-changes";
+      }
+    } catch {
+      if (!ctx.v2) failure = "no-changes";
+    }
+  }
+  const actorFailure =
+    observed.failure ??
+    (observed.outcome === "timed-out"
+      ? { class: "timeout" as const }
+      : observed.outcome === "failed" ||
+          (observed.outcome === "ok" && failure === "review-concern")
+        ? { class: "unknown" as const }
+        : undefined);
+  store.finishExecution(
+    executionId,
+    timedOut ? "timed-out" : failure ? "failed" : "succeeded",
+    {
+      ...completion?.result,
+      ...(preflightViolations && { rejectedPaths: preflightViolations }),
+      ...(actorFailure && { failure: actorFailure }),
+      ...(failure ? { code: failure } : {}),
+      ...(errorClass &&
+        (failure === "candidate-failed" || failure === "host-error") && {
+          errorClass,
+        }),
+      ...(failure === "unsafe-input-symlink"
+        ? { next: unsafeInputSymlinkNext }
+        : failure === "no-changes"
+          ? { next: workerNoChangesReason }
+          : failure === "needs-scope"
+            ? { next: workerNeedsScopeReason }
+            : failure === "env-update-disabled"
+              ? { next: environmentUpdateDisabledReason }
+              : failure === "env-missing"
+                ? {
+                    next: environmentMissingReason(
+                      mode === "verification" ||
+                        ctx.missingEnvironmentRole?.() === "Verification",
+                    ),
+                  }
+                : isCodexFailureCode(failure)
+                  ? { next: codexFailureActions[failure] }
+                  : (failure === "invalid-commit-subject" ||
+                        failure === "secret-test-required" ||
+                        failure === "env-build-failed" ||
+                        isInstructionLayerCode(failure)) &&
+                      next
+                    ? { next }
+                    : {}),
+      ...(observed.revision === undefined
+        ? {}
+        : { revision: observed.revision }),
+      ...readClaudeRunMetrics(observed),
+      ...(observed.maxTurns !== undefined && { maxTurns: observed.maxTurns }),
+      tokens: mode === "verification" ? 0 : (observed.tokens ?? null),
+      usage:
+        mode === "verification"
+          ? emptyTokenUsage
+          : (observed.usage ??
+            (observed.tokens === 0 ? emptyTokenUsage : "unavailable")),
+      ...(observed.invocationId && observed.invocationId !== executionId
+        ? { invocationId: observed.invocationId }
+        : {}),
+    },
+  );
+  return {
+    executionId,
+    actorFailure,
+    value: completion?.value,
+    failure,
+    rejectedPaths: completion?.result?.rejectedPaths ?? preflightViolations,
+  };
+}
+
+export async function assessCandidateScope(
+  store: OrchestratorStore,
+  task: Task,
+  flow: TaskFlow,
+  pin: PinnedCandidate,
+  changes: readonly ScopeChange[],
+  scan: CredentialScanner = builtInCredentialScanner,
+  opts?: { v2: true },
+) {
+  const {
+    id: taskId,
+    goalId,
+    content: { paths },
+  } = task;
+  const goalPaths = store.getGoal(goalId)?.content.scope.paths ?? [];
+  const outside = changes.filter(
+    ({ path }) => !allowsPath(paths, path) || !allowsPath(goalPaths, path),
+  );
+  const reasons = new Map<string, PathViolationReason>();
+  if (!opts?.v2) {
+    for (const { path, newMode, target } of changes) {
+      if (
+        allowsPath(paths, path) &&
+        newMode === "120000" &&
+        !allowsSymlinkTarget(paths, path, target)
+      )
+        reasons.set(path, "symlink-target");
+    }
+  }
+  if (opts?.v2 || (outside.length && !reasons.size && flow.journalScopeGrant)) {
+    const facts = (await flow.scopeFacts?.(pin, changes)) ?? {};
+    const size = await flow.diffSize?.(pin).catch(() => undefined);
+    // Screen paths even when the TaskFlow supplies no Git metadata.
+    const credentials = new Set(facts.credentials);
+    for (const { path } of opts?.v2 ? changes : outside) {
+      try {
+        await scan(path);
+      } catch (error) {
+        if (
+          !(error instanceof ClaudeRunError) ||
+          error.code !== "credential-leak"
+        )
+          throw error;
+        credentials.add(path);
+      }
+    }
+    if (opts?.v2) {
+      for (const change of changes) {
+        const stop = scopeStop(change, { ...facts, credentials });
+        if (stop) reasons.set(change.path, stop);
+      }
+      if (reasons.size) return scopeViolations(changes, reasons, scan);
+      const checkProtected = humanReviewMatcher([
+        ...BASE_PROTECTED_PATHS,
+        ...(flow.checkProtectedPaths ?? []),
+      ]);
+      facts.protectedPaths = new Set([
+        ...(facts.protectedPaths ?? []),
+        ...checkProtected(changes.map(({ path }) => path)),
+      ]);
+    }
+    if (!flow.journalScopeGrant) {
+      if (opts?.v2) throw new Error("missing-v2-scope-journal");
+      return [];
+    }
+    const result = store.recordScopeGrants(
+      taskId,
+      pin,
+      changes,
+      { ...facts, credentials },
+      size,
+      opts,
+    );
+    if ("grantId" in result && result.grantId) {
+      try {
+        await flow.journalScopeGrant(pin, result.grantId);
+      } catch (error) {
+        store.finishScopeGrant(taskId, result.grantId, false);
+        throw error;
+      }
+      store.finishScopeGrant(taskId, result.grantId, true);
+    }
+    for (const { path, reason } of result.denied) reasons.set(path, reason);
+  } else {
+    for (const change of outside) {
+      const stop = scopeStop(change, {});
+      if (stop || !allowsPath(paths, change.path))
+        reasons.set(change.path, stop ?? "candidate-denied");
+    }
+  }
+  if (!reasons.size) return [];
+  for (const { path } of outside)
+    if (!allowsPath(paths, path) && !reasons.has(path))
+      reasons.set(path, "candidate-denied");
+  return scopeViolations(changes, reasons, scan);
+}
+
 export async function runTask(
   store: OrchestratorStore,
   executor: TaskExecutor,
@@ -1550,269 +2012,25 @@ export async function runTask(
   const revision = store.hostCheckRevision(id);
   const task = store.claimTask(id);
   if (!task) return;
-  const { budgets, paths } = task.content;
-  const { retries, goalId, id: taskId } = task;
+  const { budgets } = task.content;
   const maxRetries = Math.min(budgets.maxRetries, MAX_REVISIONS);
   let code = "host-error";
   let rejectedPaths: PathViolation[] | undefined;
   let missingEnvironmentRole: "Executor" | "Verification" = "Executor";
-  const begin = (
-    actor: "Executor" | "Reviewer",
-    mode: TaskRunMode,
-    agent?: Pick<RoleHarness, "harness" | "model">,
-  ) => {
-    const { id: execution } = store.createExecution({
-      actor,
-      mode,
-      taskId: task.id,
-      requestedBy: { kind: "host" },
-    });
-    store.startExecution(execution, agent);
-    return execution;
-  };
-
-  async function execute<T>(
+  const execute = <T>(
     actor: "Executor" | "Reviewer",
     mode: TaskRunMode,
     agent: Pick<RoleHarness, "harness" | "model"> | undefined,
-    run: (
-      id: string,
-      observed: ActorResult,
-    ) => Promise<{
-      value: T;
-      code?: string;
-      result?: Record<string, unknown> & { rejectedPaths?: PathViolation[] };
-    }>,
-  ) {
-    const executionId = begin(actor, mode, agent);
-    const observed: ActorResult = {
-      ...(mode !== "verification" && {
-        recordInstructionLayers: (layers, outputLanguage) =>
-          store.recordExecutionInstructionLayers(
-            executionId,
-            executionId,
-            layers,
-            outputLanguage,
-          ),
-      }),
-    };
-    let completion: Awaited<ReturnType<typeof run>> | undefined;
-    let failure: string | undefined;
-    let next: string | undefined;
-    let errorClass: string | undefined;
-    let preflightViolations: PathViolation[] | undefined;
-    let scopeRequest: WorkerNeedsScopeError["scopeRequest"] | undefined;
-    try {
-      completion = await run(executionId, observed);
-      failure = completion.code;
-    } catch (error) {
-      failure =
-        error instanceof ClaudeRunError ||
-        error instanceof CommitMessageError ||
-        error instanceof WorkerNoChangesError ||
-        error instanceof WorkerScopeViolationError ||
-        error instanceof WorkerPathRulesTooLargeError ||
-        error instanceof EnvironmentError ||
-        error instanceof InstructionLayerError ||
-        error instanceof SecretTestRequiredError ||
-        (error instanceof GitIntegrationError &&
-          (error.code === "unsafe-input-symlink" ||
-            error.code === "stale-base"))
-          ? error.code
-          : observed.outcome === "ok" && mode === "task"
-            ? "candidate-failed"
-            : "host-error";
-      if (failure === "candidate-failed" || failure === "host-error") {
-        try {
-          if (error instanceof Error)
-            errorClass = safeErrorClass(error.constructor.name);
-        } catch {
-          // An unknown thrown value may have an unreadable constructor.
-        }
-      }
-      if (
-        error instanceof WorkerScopeViolationError ||
-        error instanceof EnvironmentScopeError
-      )
-        preflightViolations = error.violations;
-      if (error instanceof WorkerNeedsScopeError)
-        scopeRequest = error.scopeRequest;
-      if (error instanceof SecretTestRequiredError) next = error.next;
-      if (error instanceof InstructionLayerError) next = error.next;
-      if (error instanceof DeclarationError) next = error.message;
-      if (error instanceof CommitMessageError) next = error.message;
-    }
-    const timedOut =
-      mode !== "verification" && observed.outcome === "timed-out";
-    if (mode !== "verification") {
-      if (observed.code) failure = observed.code;
-      else if (timedOut) failure = "timed-out";
-      else if (
-        (observed.outcome && observed.outcome !== "ok") ||
-        observed.isError
-      )
-        failure = "actor-failed";
-    }
-    if (failure === "needs-scope") {
-      let humanReviewPaths: readonly string[] | undefined;
-      try {
-        if (scopeRequest)
-          humanReviewPaths = store.matchHumanReviewPaths(scopeRequest.paths);
-      } catch {
-        // Review settings are optional context for this evidence.
-      }
-      try {
-        if (scopeRequest) {
-          if (
-            !store.recordTaskScopeRequest(id, {
-              attempt: retries,
-              executionId,
-              ...scopeRequest,
-              ...(humanReviewPaths && { humanReviewPaths }),
-            })
-          )
-            failure = "no-changes";
-        } else {
-          failure = "no-changes";
-        }
-      } catch {
-        failure = "no-changes";
-      }
-    }
-    const actorFailure =
-      observed.failure ??
-      (observed.outcome === "timed-out"
-        ? { class: "timeout" as const }
-        : observed.outcome === "failed" ||
-            (observed.outcome === "ok" && failure === "review-concern")
-          ? { class: "unknown" as const }
-          : undefined);
-    store.finishExecution(
-      executionId,
-      timedOut ? "timed-out" : failure ? "failed" : "succeeded",
-      {
-        ...completion?.result,
-        ...(preflightViolations && { rejectedPaths: preflightViolations }),
-        ...(actorFailure && { failure: actorFailure }),
-        ...(failure ? { code: failure } : {}),
-        ...(errorClass &&
-          (failure === "candidate-failed" || failure === "host-error") && {
-            errorClass,
-          }),
-        ...(failure === "unsafe-input-symlink"
-          ? { next: unsafeInputSymlinkNext }
-          : failure === "no-changes"
-            ? { next: workerNoChangesReason }
-            : failure === "needs-scope"
-              ? { next: workerNeedsScopeReason }
-              : failure === "env-update-disabled"
-                ? { next: environmentUpdateDisabledReason }
-                : failure === "env-missing"
-                  ? {
-                      next: environmentMissingReason(
-                        mode === "verification" ||
-                          missingEnvironmentRole === "Verification",
-                      ),
-                    }
-                  : isCodexFailureCode(failure)
-                    ? { next: codexFailureActions[failure] }
-                    : (failure === "invalid-commit-subject" ||
-                          failure === "secret-test-required" ||
-                          failure === "env-build-failed" ||
-                          isInstructionLayerCode(failure)) &&
-                        next
-                      ? { next }
-                      : {}),
-        ...(observed.revision === undefined
-          ? {}
-          : { revision: observed.revision }),
-        ...readClaudeRunMetrics(observed),
-        ...(observed.maxTurns !== undefined && { maxTurns: observed.maxTurns }),
-        tokens: mode === "verification" ? 0 : (observed.tokens ?? null),
-        usage:
-          mode === "verification"
-            ? emptyTokenUsage
-            : (observed.usage ??
-              (observed.tokens === 0 ? emptyTokenUsage : "unavailable")),
-        ...(observed.invocationId && observed.invocationId !== executionId
-          ? { invocationId: observed.invocationId }
-          : {}),
-      },
-    );
-    return {
-      executionId,
-      actorFailure,
-      value: completion?.value,
-      failure,
-      rejectedPaths: completion?.result?.rejectedPaths ?? preflightViolations,
-    };
-  }
-
-  async function assessScope(
+    run: TaskActorRun<T>,
+  ) =>
+    runTaskActor(store, task, actor, mode, agent, run, {
+      missingEnvironmentRole: () => missingEnvironmentRole,
+    });
+  const assessScope = (
     flow: TaskFlow,
     pin: PinnedCandidate,
     changes: ScopeChange[],
-  ) {
-    const goalPaths = store.getGoal(goalId)?.content.scope.paths ?? [];
-    const outside = changes.filter(
-      ({ path }) => !allowsPath(paths, path) || !allowsPath(goalPaths, path),
-    );
-    const reasons = new Map<string, PathViolationReason>();
-    for (const { path, newMode, target } of changes) {
-      if (
-        allowsPath(paths, path) &&
-        newMode === "120000" &&
-        !allowsSymlinkTarget(paths, path, target)
-      )
-        reasons.set(path, "symlink-target");
-    }
-    if (outside.length && !reasons.size && flow.journalScopeGrant) {
-      const facts = (await flow.scopeFacts?.(pin, changes)) ?? {};
-      const size = await flow.diffSize?.(pin).catch(() => undefined);
-      // Screen paths even when the TaskFlow supplies no Git metadata.
-      const credentials = new Set(facts.credentials);
-      for (const { path } of outside) {
-        try {
-          await (scan ?? builtInCredentialScanner)(path);
-        } catch (error) {
-          if (
-            !(error instanceof ClaudeRunError) ||
-            error.code !== "credential-leak"
-          )
-            throw error;
-          credentials.add(path);
-        }
-      }
-      const result = store.recordScopeGrants(
-        taskId,
-        pin,
-        changes,
-        { ...facts, credentials },
-        size,
-      );
-      if ("grantId" in result && result.grantId) {
-        try {
-          await flow.journalScopeGrant(pin, result.grantId);
-        } catch (error) {
-          store.finishScopeGrant(taskId, result.grantId, false);
-          throw error;
-        }
-        store.finishScopeGrant(taskId, result.grantId, true);
-      }
-      for (const { path, reason } of result.denied) reasons.set(path, reason);
-    } else {
-      for (const change of outside) {
-        const stop = scopeStop(change, {});
-        if (stop || !allowsPath(paths, change.path))
-          reasons.set(change.path, stop ?? "candidate-denied");
-      }
-    }
-    if (!reasons.size) return [];
-    for (const { path } of outside)
-      if (!allowsPath(paths, path) && !reasons.has(path))
-        reasons.set(path, "candidate-denied");
-    return scopeViolations(changes, reasons, scan ?? builtInCredentialScanner);
-  }
+  ) => assessCandidateScope(store, task, flow, pin, changes, scan);
 
   let failureExecutionId: string | undefined;
   try {

@@ -167,6 +167,7 @@ import {
   type InstructionLayersRecord,
 } from "../src/instruction-layers.ts";
 import { runCli } from "../src/local-orchestrator/cli.ts";
+import { Conductor } from "../src/local-orchestrator/conductor-runtime.ts";
 import {
   goalBaseBlockReason,
   goalPublishAction,
@@ -205,6 +206,7 @@ import {
   previewGoalBranchExport,
   previewGoalDiscard,
   runTask,
+  taskBranch,
   taskCommandTimeoutMs,
   taskJournal,
   type TaskExecutor,
@@ -4850,6 +4852,260 @@ test("approval keeps usage when a human answers while the Reviewer runs", async 
   assert.equal(store.taskBudgetTokens(taskId), 11);
   assert.equal(store.taskTokens(taskId), 11);
 });
+
+test(
+  "v2 real Git pins fresh main, reruns both gates, and reviews a classified candidate",
+  gitTestOptions,
+  async () => {
+    using state = orchestratorFixture("lo-v2-git-");
+    const { root, store } = state;
+    const repoRoot = join(root, "checkout");
+    const directory = join(root, "workplace");
+    mkdirSync(join(repoRoot, "docs"), { recursive: true });
+    mkdirSync(directory, { mode: 0o700 });
+    const git = (...args: string[]) =>
+      String(command("/usr/bin/git", repoRoot, args, "utf8")).trim();
+    git("init", "--template=", "--initial-branch=main");
+    writeFileSync(join(repoRoot, AGENTS_INSTRUCTION_PATH), "Original rule\n");
+    writeFileSync(join(repoRoot, "docs/a.md"), "Original docs\n");
+    git("add", ".");
+    git("commit", "-m", "original main");
+    const original = git("rev-parse", "HEAD");
+    store.configureWorkflow("v2");
+    store.setScopeGrowth("off", "cli");
+    const goalId = goal(store);
+    const taskId = store.nextStartableV2Task()!.taskId;
+    const branch = taskBranch(taskId);
+
+    writeFileSync(join(repoRoot, AGENTS_INSTRUCTION_PATH), "Pinned rule\n");
+    git("add", AGENTS_INSTRUCTION_PATH);
+    git("commit", "-m", "fresh main");
+    const base = git("rev-parse", "HEAD");
+    store.setRules(
+      [
+        {
+          id: "credentials-review",
+          name: "Review credential boundary changes",
+          action: "human",
+          gate: "integration",
+          enabled: true,
+          order: 0,
+          conditions: { pathsWithin: ["docs/credentials.ts"] },
+        },
+      ],
+      "cli",
+    );
+    const roles: string[] = [];
+    let verificationRuns = 0;
+    let reviewRuns = 0;
+    let reviewerFiles: readonly { path: string; bytes: Uint8Array }[] = [];
+    const readOnly = (
+      files: readonly { path: string; bytes: Uint8Array }[],
+      path: string,
+    ) =>
+      Buffer.from(files.find((file) => file.path === path)!.bytes).toString();
+    const checkLayers = (
+      role: string,
+      files: readonly { path: string; bytes: Uint8Array }[],
+    ) => {
+      roles.push(role);
+      const layers = readOnly(files, INSTRUCTION_LAYERS_FILE);
+      assert.match(layers, /Pinned rule/);
+      assert.doesNotMatch(layers, /Original rule|Later rule/);
+    };
+    const executor = createTaskExecutor({
+      repoRoot,
+      directory,
+      store,
+      snapshotCommit: original,
+      worker: () => harness,
+      reviewer: harness,
+      verification: { command: { argv: ["verify"], timeoutMs: 1000 } },
+      host: {
+        async runWorker(plan, id) {
+          checkLayers("Executor", plan.sandbox.readOnlyFiles ?? []);
+          const files = Object.entries({
+            [AGENTS_INSTRUCTION_PATH]: "Pinned rule\n",
+            "docs/a.md": "Candidate docs\n",
+            "outside.txt": "Needed for the Task\n",
+            "docs/credentials.ts": "export const fixture = true;\n",
+          });
+          return {
+            id: id!,
+            outcome: "ok",
+            artifacts: {
+              files: [],
+              tree: writeWorkspaceTar([
+                {
+                  path: "docs",
+                  type: "directory",
+                  mode: 0o755,
+                  linkname: "",
+                  data: Buffer.alloc(0),
+                },
+                ...files.map(([path, data]) => ({
+                  path,
+                  type: "file" as const,
+                  mode: 0o644,
+                  linkname: "",
+                  data: Buffer.from(data),
+                })),
+              ]),
+            },
+          };
+        },
+        async runVerification(_plan, id) {
+          roles.push("Verification");
+          if (++verificationRuns === 1) return { id: id!, outcome: "failed" };
+          return {
+            id: id!,
+            outcome: "ok",
+            response: Buffer.from('{"review":"pass"}'),
+          };
+        },
+        async runReviewer(plan, id) {
+          reviewerFiles = plan.sandbox.readOnlyFiles ?? [];
+          checkLayers("Reviewer", reviewerFiles);
+          return {
+            id: id!,
+            outcome: "ok",
+            response: Buffer.from(
+              claudeResult({
+                result:
+                  ++reviewRuns === 1
+                    ? "Unstructured response"
+                    : '{"review":"pass"}',
+              }),
+            ),
+          };
+        },
+      },
+    });
+    const conductor = new Conductor({
+      store,
+      tasks: executor,
+      tryVmJobSlot: () => () => {},
+      readChecks: () => ({
+        digest: "d".repeat(64),
+        protectedPaths: ["docs/*.md"],
+      }),
+      async currentMain(options) {
+        assert.deepEqual(options, { fresh: true });
+        return git("rev-parse", "main");
+      },
+    });
+    await conductor.tick();
+    assert.partialDeepStrictEqual(store.v2Task(taskId), {
+      stage: "implement",
+      baseMainCommit: base,
+      branch,
+    });
+    writeFileSync(join(repoRoot, AGENTS_INSTRUCTION_PATH), "Later rule\n");
+    git("add", AGENTS_INSTRUCTION_PATH);
+    git("commit", "-m", "advance main after plan");
+    await conductor.tick();
+    const implemented = store.v2Task(taskId)!;
+    assert.equal(implemented.stage, "check");
+    assert.ok(
+      store
+        .listEvents({ subjectId: taskId, limit: 20 })
+        .some(({ kind }) => kind === "task.scope-growth-overridden"),
+    );
+    await conductor.tick();
+    const checkHold = store.v2Task(taskId)!;
+    assert.equal(checkHold.stage, "check");
+    assert.equal(checkHold.holdReason, "verification-infrastructure");
+    assert.equal(
+      store.resumeV2Task(taskId, checkHold.revision)?.journalAttempt,
+      1,
+    );
+    await conductor.tick();
+    assert.equal(store.v2Task(taskId)?.stage, "ai-review");
+    await conductor.tick();
+    const reviewHold = store.v2Task(taskId)!;
+    assert.equal(reviewHold.holdReason, "review-concern");
+    assert.equal(
+      store.resumeV2Task(taskId, reviewHold.revision)?.journalAttempt,
+      2,
+    );
+    await conductor.tick();
+    assert.partialDeepStrictEqual(store.v2Task(taskId), {
+      stage: "human-review",
+      candidateCommit: implemented.candidateCommit,
+      candidateDigest: implemented.candidateDigest,
+    });
+    assert.equal(store.getTask(taskId)?.status, "registered");
+    assert.deepEqual(roles, [
+      "Executor",
+      "Verification",
+      "Verification",
+      "Reviewer",
+      "Reviewer",
+    ]);
+    assert.deepEqual(
+      store.workflowRead((db) =>
+        db
+          .query(
+            'SELECT commit_oid AS "commit", rerun FROM check_runs WHERE task_id = ? ORDER BY rowid',
+          )
+          .all(taskId),
+      ),
+      [
+        { commit: implemented.candidateCommit, rerun: 0 },
+        { commit: implemented.candidateCommit, rerun: 1 },
+      ],
+    );
+    const grants = new Map<string, string[]>(
+      JSON.parse(readOnly(reviewerFiles, "scope-grants.json")).map(
+        ({ path, categories }: { path: string; categories: string[] }) => [
+          path,
+          categories,
+        ],
+      ),
+    );
+    assert.ok(grants.get("outside.txt")?.includes("goal-scope-outside"));
+    assert.ok(grants.get("docs/a.md")?.includes("protected"));
+    assert.ok(grants.get("docs/credentials.ts")?.includes("human-review"));
+    const { candidateCommit, patchId } = store.v2Task(taskId)!;
+    assert.ok(candidateCommit);
+    assert.match(patchId ?? "", /^[a-f0-9]{40}$/);
+    const bare = join(directory, "repository.git");
+    assert.equal(
+      git(`--git-dir=${bare}`, "rev-parse", `${candidateCommit}^`),
+      base,
+    );
+    assert.equal(
+      git(`--git-dir=${bare}`, "rev-parse", `refs/heads/${branch}`),
+      base,
+    );
+    assert.equal(
+      git(`--git-dir=${bare}`, "for-each-ref", "refs/heads/lo/goal-*"),
+      "",
+    );
+    assert.equal(store.getGoal(goalId)?.baseCommit, null);
+    const journal = new IntegrationJournal(
+      join(directory, "integrations", taskId, "v2-0"),
+      taskId,
+    );
+    const events = await journal.read();
+    assert.partialDeepStrictEqual(events[0], {
+      kind: "requested",
+      base,
+      instructionLayers: { worker: { base } },
+    });
+    assert.partialDeepStrictEqual(
+      (
+        await new IntegrationJournal(
+          join(directory, "integrations", taskId, "v2-2"),
+          taskId,
+        ).read()
+      ).find(({ kind }) => kind === "review.authorized"),
+      {
+        instructionLayers: { reviewer: { base } },
+      },
+    );
+  },
+);
 
 function stage3Fixture(
   state: TaskState,

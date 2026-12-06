@@ -2641,6 +2641,14 @@ function operatorProblemRows(
       ...(goalId &&
         discardableByGoal.get(goalId) && { goalDiscardable: true as const }),
     };
+    if (row.kind === "task-v2-held" || row.kind === "goal-v2-held") {
+      return {
+        ...problem,
+        kind: row.kind,
+        code: row.code ?? "unknown",
+        detail: `ワークフロー v2 の保留 (${row.code})`,
+      };
+    }
     if (row.kind === "execution-over-budget") {
       return {
         ...problem,

@@ -1475,6 +1475,8 @@ function prepareTool(
       const content = validateTaskContent(input.content);
       if (content.supersedes !== undefined) throw new ContractError();
       return async () => {
+        if (store.goalWorkflow(content.goalId) === "v2")
+          throw new OrchestratorStoreError("workflow-v2");
         assertAvailableProposalActor(content);
         store.assertGoalPlanningReady(content.goalId);
         if (scopeTree) {
@@ -1604,6 +1606,7 @@ const reportedStoreCodes = [
   "scope-grant-invalid",
   "task-supersede-unchanged",
   "task-constraints",
+  "workflow-v2",
   "session-busy",
   "host-check-blocked",
   "goal-inactive",
@@ -1640,6 +1643,7 @@ const actionCodes = [
   "task-has-dependents",
   "task-supersede-unchanged",
   "task-constraints",
+  "workflow-v2",
   "toolchain-profile",
   "stale-digest",
   "supersede-source-invalid",
@@ -2385,6 +2389,9 @@ async function callTool(
                         ((tool === "request_planner" ||
                           tool === "draft_task") &&
                           reported === "goal-waiting") ||
+                        ((tool === "request_planner" ||
+                          tool === "draft_task") &&
+                          reported === "workflow-v2") ||
                         tool.startsWith("memory_") ||
                         legacyStoreCodes.includes(reported)),
                   ) ?? "tool-failed")
