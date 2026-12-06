@@ -323,18 +323,31 @@ export interface SandboxCommand {
   readonly secretFileProbe?: true;
   /** Alternate argv that reads the host-staged research configuration. */
   readonly researchArgv?: readonly string[];
+  /** Host-side status to audit when a requested session was not attached. */
+  readonly workSessionReason?:
+    "session-state-missing" | "session-state-invalid";
+  /** Host-built Worker command with private stdin and a post-run capture. */
+  readonly workSession?: {
+    readonly restore?: Uint8Array;
+    readonly capture: string;
+  };
 }
 
 /** Host-supplied exec input. Holds a JSON-wrapped 8 KiB research question
  * even when every character needs a two-byte JSON escape. */
 export const SANDBOX_COMMAND_INPUT_LIMIT = 32 * 1024;
 export const RESEARCH_QUESTION_MAX_BYTES = 8 * 1024;
+// Keep a whole transcript within the existing credential scanner's budget.
+export const WORK_SESSION_MAX_BYTES = 8 * 1024 * 1024;
+export const WORK_SESSION_HEADER_BYTES = 256;
 
 export interface ExecResult {
   readonly status: "exited" | "timed-out" | "cancelled";
   readonly exitCode: number | null;
   readonly stdout: Uint8Array;
   readonly stderr: Uint8Array;
+  /** Untrusted, bounded guest data. Never use as a response or diagnostic. */
+  readonly workSession?: Uint8Array;
 }
 
 /** Named bounded files, a workspace tar, or the fixed Verification diagnostic.

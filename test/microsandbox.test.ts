@@ -61,6 +61,8 @@ import {
   VERIFICATION_TAIL_PATH,
   VERIFICATION_TIMEOUT_LIMIT_MS,
   WORKER_SCOPE_REQUEST_PATH,
+  WORK_SESSION_HEADER_BYTES,
+  WORK_SESSION_MAX_BYTES,
   type SandboxSpec,
   type TerminalCommand,
 } from "../src/sandbox-runtime.ts";
@@ -199,6 +201,11 @@ if (args[0] === '--version') {
   else if (command[0] === 'fixture-stdin') {
     if (args.includes('--no-stdin')) process.stdout.write('stdin disabled');
     else for await (const chunk of process.stdin) process.stdout.write(chunk);
+  }
+  else if (command[2] === 'fixture-work-session') {
+    if (mode === 'work-session-fail') fail();
+    if (mode === 'work-session-oversize') process.stdout.write(Buffer.alloc(${WORK_SESSION_MAX_BYTES + WORK_SESSION_HEADER_BYTES + 1}));
+    else process.stdout.write('session-state-missing\\n');
   }
   else if (command[0] === 'fixture-fail') { process.stderr.write('synthetic guest failure'); process.exitCode = 7; }
   else if (command[0] === 'fixture-sleep') await new Promise(resolve => setTimeout(resolve, 30000));
@@ -732,6 +739,58 @@ test("exec forwards bounded stdin bytes and closes the pipe only when input is s
       execs[1]!.args,
     );
     assert.deepEqual(execs[1]!.args, execs[2]!.args);
+  } finally {
+    await f.runtime.destroy(handle);
+  }
+});
+
+test("WorkSession uses exec pipes and capture failure leaves the Worker result intact", async (t) => {
+  const f = await fixture(t);
+  const handle = await f.runtime.create({});
+  try {
+    const restore = Buffer.alloc(SANDBOX_COMMAND_INPUT_LIMIT + 1, 120);
+    const command = {
+      argv: ["fixture-stdin"],
+      timeoutMs: 1000,
+      workSession: { restore, capture: "fixture-work-session" },
+    };
+    await assert.rejects(
+      f.runtime.exec(handle, { ...command, input: Buffer.alloc(1) }),
+      /invalid-input/,
+    );
+    await assert.rejects(
+      f.runtime.exec(handle, {
+        ...command,
+        workSession: {
+          ...command.workSession,
+          restore: Buffer.alloc(WORK_SESSION_MAX_BYTES + 1),
+        },
+      }),
+      /invalid-input/,
+    );
+    for (const [mode, reason] of [
+      ["normal", "session-state-missing"],
+      ["work-session-fail", undefined],
+      ["work-session-oversize", "session-state-too-large"],
+    ] as const) {
+      await f.setMode(mode);
+      const result = await f.runtime.exec(handle, command);
+      assert.equal(result.exitCode, 0);
+      assert.deepEqual(result.stdout, restore);
+      assert.equal(
+        result.workSession && Buffer.from(result.workSession).toString(),
+        reason && reason + "\n",
+      );
+    }
+    const events = await f.events();
+    const create = events.find(({ args }) => args[0] === "create");
+    assert.ok(create);
+    assert.ok(!create.args.some((arg) => arg.startsWith("--mount")));
+    const execs = events.filter(({ args }) => args[0] === "exec");
+    assert.deepEqual(
+      execs.map(({ args }) => args.includes("--no-stdin")),
+      [false, true, false, true, false, true],
+    );
   } finally {
     await f.runtime.destroy(handle);
   }

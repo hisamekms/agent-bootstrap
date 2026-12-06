@@ -3099,11 +3099,16 @@ for (const role of ["Planner", "Worker", "Reviewer"] as const) {
         prompt: "Complete the task",
         timeoutMs: 1000,
         maxTurns: 2,
+        ...(role === "Worker" && { workSession: { workSessionId: "work-A" } }),
       };
       const command =
         harness === "claude"
           ? claudeCodeCommand(task, { mode: "external" })
-          : codexRoleCommand(task, fixtureCodex);
+          : codexRoleCommand(task, {
+              ...fixtureCodex,
+              workSessionEnabled: true,
+            });
+      if (role === "Worker") assert.ok(command.workSession);
       const sandbox = harness === "claude" ? { claude: true as const } : {};
       const id = randomUUID();
       const executionId = role === "Planner" ? randomUUID() : id;
@@ -3121,6 +3126,16 @@ for (const role of ["Planner", "Worker", "Reviewer"] as const) {
             return ruleDigest;
           },
           async exec(_handle, launched) {
+            assert.equal(launched.workSession, undefined);
+            if (role === "Worker") {
+              assert.equal(launched.workSessionReason, "session-state-missing");
+              assert.match(
+                launched.argv[2]!,
+                harness === "claude"
+                  ? /--no-session-persistence/
+                  : /--ephemeral/,
+              );
+            }
             const [service] = observed.fake.opened!.policy.hostServices;
             assert.ok(service);
             assert.equal(observed.fake.opened!.policy.hostServices.length, 1);
