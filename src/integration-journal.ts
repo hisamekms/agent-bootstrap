@@ -140,6 +140,10 @@ type EventDetails = {
     readonly notes?: string;
     readonly paths?: string;
   };
+  "candidate.failed": {
+    /** Why the host could not build the candidate, e.g. output-limit. */
+    readonly runtimeCode?: string;
+  };
   "environment.updated": EnvironmentPaths;
   "environment.executor-base": EnvironmentPaths;
   "environment.resolve-authorized": EnvironmentPaths;
@@ -416,7 +420,8 @@ function decode(value: unknown): IntegrationEvent {
   )
     throw new Error("Invalid integration event fields");
   const hasRuntimeCode =
-    kind === "verification.finished" && Object.hasOwn(data, "runtimeCode");
+    (kind === "verification.finished" || kind === "candidate.failed") &&
+    Object.hasOwn(data, "runtimeCode");
   if (
     hasRuntimeCode &&
     (typeof data.runtimeCode !== "string" ||

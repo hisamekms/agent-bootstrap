@@ -566,6 +566,24 @@ test("diff and advance accept multi-file candidates and listTree lists the base"
   assert.equal(git(repository, ["rev-parse", "main"]), candidate);
 });
 
+test("candidate diff is built past the 1 MiB git output cap", async (t) => {
+  const { integration, c3 } = await fixture(t);
+  // Several generated-size files, about 1.5 MiB of diff in total.
+  const lines = (seed: string) =>
+    Buffer.from(
+      Array.from({ length: 6000 }, (_, i) => `${seed} line ${i}\n`).join(""),
+    );
+  const changes = Array.from({ length: 12 }, (_, i) => ({
+    path: `src/generated/g${i}.ts`,
+    mode: "100644" as const,
+    bytes: lines(`export const value${i} =`),
+  }));
+  const candidate = await integration.createCandidateTree(c3, changes, "m");
+  const diff = await integration.diff(c3, candidate);
+  assert.ok(diff.byteLength > 1024 * 1024);
+  assert.match(Buffer.from(diff).toString(), /src\/generated\/g11\.ts/);
+});
+
 test("review diff shows text even when base attributes mark it binary", async (t) => {
   const { integration, repository, c3 } = await fixture(t);
   const base = await integration.createCandidateTree(
