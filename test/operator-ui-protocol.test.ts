@@ -1352,6 +1352,11 @@ test("Workplace validates Concierge action state, history and stop replies", () 
     { ...view, actions: [{ ...actions[0], basis: "human" }] },
     { ...view, actions: [{ ...actions[0], outcome: "done" }] },
     { ...view, actions: [{ ...actions[0], reason: 1 }] },
+    { ...view, actions: [{ ...actions[0], refusal: "other" }] },
+    {
+      ...view,
+      actions: [{ ...actions[0], code: null, refusal: "human-task" }],
+    },
     { ...view, actions: Array.from({ length: 101 }, () => actions[0]) },
   ])
     assert.equal(validConciergeActions(get, reply), false);

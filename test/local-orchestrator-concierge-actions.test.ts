@@ -772,6 +772,28 @@ test("an outside-scope Concierge draft stays with the operator and records the r
     reason: "outside-goal-scope",
   });
   assert.equal(Object.hasOwn(calls.at(-2)?.data, "reason"), false);
+  // The refusal came before authorization, so the host records it for Workplace.
+  const [refused, ...more] = events(store, ["concierge.action-refused"])(
+    filename,
+  );
+  assert.equal(more.length, 0);
+  assert.partialDeepStrictEqual(refused?.data, {
+    origin: { kind: "actor", actor: "Concierge", sessionId },
+    action: "task.supersede",
+    taskId,
+    callId: calls.at(-1)?.data.callId,
+    refusal: "outside-goal-scope",
+    basis: intent.basis,
+    reason: intent.reason,
+  });
+  assert.partialDeepStrictEqual(store.conciergeActionRecords()[0], {
+    action: "task.supersede",
+    taskId,
+    outcome: "error",
+    code: "concierge-action-refused",
+    refusal: "outside-goal-scope",
+    reason: intent.reason,
+  });
 
   const { confirm, revision, digest } = store.previewSupersedeTask(
     taskId,
@@ -804,6 +826,32 @@ test("an outside-scope Concierge draft stays with the operator and records the r
     reason: "outside-goal-scope",
   });
   assert.equal(store.getTask(taskId)?.status, "failed");
+  // A refusal after authorization stays on the authorization's call result.
+  store.recordConciergeActionRefused({
+    sessionId,
+    callId: "direct-supersede",
+    action: "task.supersede",
+    taskId,
+    ...intent,
+    basis: "operator-request",
+    refusal: "outside-goal-scope",
+  });
+  assert.equal(events(store, ["concierge.action-refused"])(filename).length, 1);
+  store.recordApiCall(sessionId, {
+    kind: "call",
+    callId: "direct-supersede",
+    tool: "confirm_supersede",
+    outcome: "error",
+    code: "concierge-action-refused",
+    reason: "outside-goal-scope",
+    durationMs: 1,
+  });
+  assert.partialDeepStrictEqual(store.conciergeActionRecords()[0], {
+    action: "task.supersede",
+    basis: "operator-request",
+    code: "concierge-action-refused",
+    refusal: "outside-goal-scope",
+  });
   const replacement = await store.supersedeTask(taskId, input, "operator-ui");
   assert.equal(store.taskRetirement(taskId)?.kind, "superseded");
   assert.equal(

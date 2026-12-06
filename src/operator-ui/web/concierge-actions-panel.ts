@@ -1,3 +1,4 @@
+import { CONCIERGE_REFUSAL_LABELS } from "../../local-orchestrator/concierge-refusals.ts";
 import type { WorkplaceChannel } from "./channel.ts";
 import { action, group, sectionTitle, textElement } from "./dom.ts";
 import type {
@@ -79,7 +80,17 @@ export function conciergeActionsPanel(
   }
 
   function actionRow(record: ConciergeActionRecord) {
-    const { at, action, taskRef, title, outcome, code, basis, reason } = record;
+    const {
+      at,
+      action,
+      taskRef,
+      title,
+      outcome,
+      code,
+      basis,
+      reason,
+      refusal,
+    } = record;
     const time = textElement("time", formatTimestamp(at));
     time.dateTime = at;
     const task = taskRef === null ? title : `${taskRef} ${title}`;
@@ -94,6 +105,15 @@ export function conciergeActionsPanel(
         time,
         textElement("span", ` · ${actionLabels[action]} · ${task} · ${result}`),
       ),
+      ...(refusal
+        ? [
+            textElement(
+              "p",
+              `人に回した理由：${CONCIERGE_REFUSAL_LABELS[refusal]}`,
+              "meta",
+            ),
+          ]
+        : []),
       textElement("p", basisLabels[basis], "meta"),
       group(
         "div",

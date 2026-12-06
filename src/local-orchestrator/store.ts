@@ -96,7 +96,10 @@ import {
   type ConciergeActionBasis,
   type ConciergeActionGroup,
 } from "./concierge-actions.ts";
-import type { ConciergeRefusalReason } from "./concierge-refusals.ts";
+import {
+  isConciergeRefusalReason,
+  type ConciergeRefusalReason,
+} from "./concierge-refusals.ts";
 import { findSupersedeContradictions } from "./supersede-contradictions.ts";
 import type { HostCheckOutcome } from "./host-check-run.ts";
 import {
@@ -807,6 +810,7 @@ const eventDataLimits = new Map([
   ["session.memory", MEMORY_STARTUP_BYTES],
   // A reason holds up to 500 characters of model text.
   ["concierge.action-authorized", 8192],
+  ["concierge.action-refused", 8192],
 ]);
 const refsMigration = `
   ALTER TABLE goals ADD COLUMN ref TEXT NOT NULL DEFAULT '';
@@ -8954,6 +8958,61 @@ ${result.tail}`,
     });
   }
 
+  /**
+   * Record a Concierge action the host refused before authorizing it, so
+   * Workplace can show why it stays with the operator. A refusal after the
+   * authorization is already on the authorization's Host API result.
+   */
+  recordConciergeActionRefused(input: {
+    sessionId: string;
+    callId: string;
+    action: ConciergeAction;
+    taskId: string;
+    reason: string;
+    basis: ConciergeActionBasis;
+    refusal: ConciergeRefusalReason;
+  }) {
+    const sessionId = identifier(input.sessionId);
+    const callId = identifier(input.callId);
+    const taskKey = identifier(input.taskId);
+    const { action, reason, basis, refusal } = input;
+    if (!CONCIERGE_ACTIONS[action] || !isConciergeRefusalReason(refusal))
+      throw new ContractError();
+    this.#write((at) => {
+      const task = this.#task(taskKey);
+      if (
+        !task ||
+        this.#db
+          .query(
+            `SELECT 1 FROM events WHERE kind = 'concierge.action-authorized'
+               AND session_id = ? AND json_extract(data, '$.callId') = ? LIMIT 1`,
+          )
+          .get(sessionId, callId)
+      )
+        return;
+      this.#event(
+        at,
+        "concierge.action-refused",
+        "actor",
+        "Concierge",
+        {
+          origin: { kind: "actor", actor: "Concierge", sessionId },
+          action,
+          group: CONCIERGE_ACTIONS[action],
+          taskId: task.id,
+          goalId: task.goalId,
+          callId,
+          refusal,
+          basis,
+          reason,
+          reasonSha256: createHash("sha256").update(reason).digest("hex"),
+          reasonLength: Array.from(reason).length,
+        },
+        { sessionId },
+      );
+    });
+  }
+
   /** Resolve the event origin for a Task change and check a Concierge grant. */
   #taskChangeOrigin(
     channel: TaskChangeChannel,
@@ -9422,6 +9481,7 @@ ${result.tail}`,
           data: string;
           outcome: string | null;
           code: string | null;
+          refusal: string | null;
           taskRef: string | null;
           goalRef: string | null;
           title: string | null;
@@ -9429,6 +9489,8 @@ ${result.tail}`,
           `SELECT a.id, a.at, a.data,
              json_extract(c.data, '$.outcome') AS outcome,
              json_extract(c.data, '$.code') AS code,
+             coalesce(json_extract(a.data, '$.refusal'),
+               json_extract(c.data, '$.reason')) AS refusal,
              t.ref AS taskRef, g.ref AS goalRef,
              json_extract(t.content_json, '$.title') AS title
            FROM events a
@@ -9437,7 +9499,7 @@ ${result.tail}`,
              AND json_extract(c.data, '$.callId') = json_extract(a.data, '$.callId')
            LEFT JOIN tasks t ON t.id = json_extract(a.data, '$.taskId')
            LEFT JOIN goals g ON g.id = t.goal_id
-           WHERE a.kind = 'concierge.action-authorized'
+           WHERE a.kind IN ('concierge.action-authorized', 'concierge.action-refused')
            ORDER BY a.rowid DESC LIMIT ?`,
         )
         .all(count)
@@ -9457,6 +9519,10 @@ ${result.tail}`,
             outcome: (row.outcome ?? "pending") as
               "ok" | "denied" | "error" | "pending",
             code: row.code === "ok" ? null : row.code,
+            ...(row.code === "concierge-action-refused" &&
+              isConciergeRefusalReason(row.refusal) && {
+                refusal: row.refusal,
+              }),
           });
         }),
     );

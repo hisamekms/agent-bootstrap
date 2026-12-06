@@ -2421,6 +2421,7 @@ export function createPreviewMethods(
         reason: "別の Task と作業が重複していると判断しました。",
         outcome: "denied",
         code: "concierge-action-refused",
+        refusal: "withdraw-not-cleanup",
       },
     ],
   };

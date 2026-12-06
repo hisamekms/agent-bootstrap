@@ -761,6 +761,31 @@ function prepareTool(
       binding,
       ...intent,
     });
+  // Record a refusal before authorization so Workplace shows why the action
+  // stays with the operator. A failed write reports audit-unavailable.
+  const recordRefusal =
+    (
+      action: ConciergeAction,
+      taskId: string,
+      intent: ReturnType<typeof actionIntent>,
+      run: () => unknown,
+    ) =>
+    async () => {
+      try {
+        return await run();
+      } catch (error) {
+        if (error instanceof ConciergeActionRefused)
+          store.recordConciergeActionRefused({
+            sessionId,
+            callId,
+            action,
+            taskId,
+            ...intent,
+            refusal: error.reason,
+          });
+        throw error;
+      }
+    };
   switch (tool) {
     case "retry_task": {
       const taskId = identifier(input.taskId);
@@ -770,7 +795,7 @@ function prepareTool(
         MAX_TASK_RETRIES,
       );
       const intent = actionIntent(input);
-      return () => {
+      return recordRefusal("task.retry", taskId, intent, () => {
         requireRecovery();
         const task = store.getTask(taskId);
         if (!task) return null;
@@ -782,7 +807,7 @@ function prepareTool(
           intent,
         );
         return store.retryTask(task.id, expectedRetries, channel);
-      };
+      });
     }
     case "preview_withdraw_task": {
       const taskId = identifier(input.taskId);
@@ -818,7 +843,7 @@ function prepareTool(
       if (typeof confirm !== "string" || typeof revision !== "string")
         throw new ContractError();
       const intent = actionIntent(input);
-      return () => {
+      return recordRefusal("task.withdraw", taskId, intent, () => {
         requireRecovery();
         const task = store.getTask(taskId);
         if (!task) return null;
@@ -838,7 +863,7 @@ function prepareTool(
           intent,
         );
         return store.withdrawTask(task.id, { confirm, revision }, channel);
-      };
+      });
     }
     case "confirm_supersede": {
       const taskId = identifier(input.taskId);
@@ -846,7 +871,7 @@ function prepareTool(
       if (typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest))
         throw new ContractError();
       const intent = actionIntent(input);
-      return async () => {
+      return recordRefusal("task.supersede", taskId, intent, async () => {
         requireRecovery();
         const task = store.getTask(taskId);
         if (!task) return null;
@@ -890,7 +915,7 @@ function prepareTool(
           channel,
           options.scan ?? builtInCredentialScanner,
         );
-      };
+      });
     }
     case "research": {
       const question = validateResearchQuestion(input.question);

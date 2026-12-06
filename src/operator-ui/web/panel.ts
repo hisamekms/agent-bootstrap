@@ -1,7 +1,7 @@
 import { memoryPanel } from "./memory-panel.ts";
 import { outputLanguageSetting } from "./output-language-setting.ts";
 import { conciergeActionsPanel } from "./concierge-actions-panel.ts";
-import type { ConciergeRefusalReason } from "../../local-orchestrator/concierge-refusals.ts";
+import { CONCIERGE_REFUSAL_LABELS } from "../../local-orchestrator/concierge-refusals.ts";
 import { escapeTerminalControls } from "../../local-orchestrator/display-text.ts";
 import { commitSubjectLimit } from "../../commit-convention.ts";
 import {
@@ -9070,19 +9070,6 @@ function failureOutcome(
   return guide.outcome;
 }
 
-const conciergeRefusalLabels = {
-  "operator-only-failure": "人が調べる失敗のため",
-  "human-task": "人が登録・置き換えた Task のため",
-  "replacement-limit": "Concierge がすでに 2 回続けて置き換えたため",
-  "policy-loosening": "方針を緩めるため",
-  "human-review-path": "人が確認するパスを含むため",
-  "excluded-file": "説明が追加ファイルを除外しているように見えるため",
-  "outside-goal-scope": "Goal の範囲の外のパスが要るため",
-  "retry-note-or-beyond-limit": "指示付き、または上限を超える再試行のため",
-  "withdraw-not-cleanup": "人の判断が必要な取り下げのため",
-  "not-own-draft": "Concierge 自身の現在の案ではないため",
-} satisfies Record<ConciergeRefusalReason, string>;
-
 function replacementCompare(
   channel: OperatorRequest,
   id: string,
@@ -9218,7 +9205,7 @@ function replacementCompare(
       content.append(
         textElement(
           "p",
-          `Concierge は自分で確定せず、あなたに回しました：${conciergeRefusalLabels[draft.conciergeRefusal]}`,
+          `Concierge は自分で確定せず、あなたに回しました：${CONCIERGE_REFUSAL_LABELS[draft.conciergeRefusal]}`,
         ),
       );
     const apply = action(

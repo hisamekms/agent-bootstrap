@@ -187,6 +187,11 @@ Task の外のファイルへの参照など）、人が Workplace で置き換�
    （`conciergeMayConfirm`）と理由を返す。下書きは人が Workplace で確定できるので残す。
 5. **Workplace で理由を見せる。** Concierge が確定できない下書きは、案の比較に
    「Concierge は自分で確定せず、あなたに回しました」と理由を出す。
+   許可の前に断った操作は、host が `concierge.action-refused`（操作、Task、callId、
+   拒否の理由、Concierge の理由と basis）を書く。許可のあとで断った操作は、許可の記録と
+   `host-api.call` の `reason` で分かる。どちらも「Concierge がしたこと」に
+   「人に回した理由」として日本語で出す。export には理由の本文を出さず、
+   SHA-256 と長さだけを出す。
 6. **指示を変える。** Concierge の後始末の指示は、Planner が登録した Task が中身や範囲の誤りで
    失敗したら自分で書き直して確定し、上の表で人に回すものと製品の仕様の判断だけを人に
    伝える、とする。拒否の理由が返ったら回り道をせず、理由を人に伝える。

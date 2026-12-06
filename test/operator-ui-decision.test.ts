@@ -8075,6 +8075,11 @@ test("Concierge actions show the audit and stop immediately without accepting a 
     /取り下げ · 領収書のサンプルを整理する · 断られた（concierge-action-refused）/,
   );
   assert.match(withdraw.textContent, /Concierge の判断（Concierge の申告）/);
+  assert.match(
+    withdraw.textContent,
+    /人に回した理由：人の判断が必要な取り下げのため/,
+  );
+  assert.doesNotMatch(retry.textContent, /人に回した理由/);
 
   nextRead = stale.promise;
   const pending = panel.load();
