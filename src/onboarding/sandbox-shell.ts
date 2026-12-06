@@ -173,14 +173,17 @@ export async function runSandboxShell(
     profiles,
   });
   try {
-    return await withVmJob(host.env, () =>
-      observed.host.runSandboxShell(
-        plan.profile,
-        plan.allow,
-        mounts,
-        undefined,
-        command,
-      ),
+    return await withVmJob(
+      host.env,
+      () =>
+        observed.host.runSandboxShell(
+          plan.profile,
+          plan.allow,
+          mounts,
+          undefined,
+          command,
+        ),
+      { exclusive: true, weight: profiles.get(plan.profile) },
     );
   } finally {
     await observed.close();

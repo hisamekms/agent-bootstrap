@@ -128,8 +128,23 @@ async function main(): Promise<void> {
     memoryMiB: recipe.memoryMiB,
     cpus: recipe.cpus,
     env: process.env,
+    home,
     run,
   };
+  await withVmJob(vm.env, () => buildProfile(profile, recipe, vm), {
+    exclusive: true,
+    weight: vm,
+  });
+}
+
+async function buildProfile(
+  profile: string,
+  recipe: ReturnType<typeof recipeFor>,
+  vm: Pick<
+    Parameters<typeof withBuildSandbox>[0],
+    "profile" | "memoryMiB" | "cpus" | "env" | "home" | "run"
+  >,
+) {
   const expected = locked
     ? parseProfileLock(await readFile(join(root, PROFILE_LOCK_PATH), "utf8"))
         .profiles[profile]
@@ -184,34 +199,32 @@ async function main(): Promise<void> {
     const base = readOciLayout(await readFile(join(work, "base.tar")));
 
     stage = "build VM";
-    await withVmJob(vm.env, () =>
-      withBuildSandbox({
-        ...vm,
-        image: recipe.base.reference,
-        digest: recipe.base.reference.slice(-64),
-        ...(packageDir === undefined ? {} : { packageDir }),
-        use: async (name, run) => {
-          await guestExec(run, name, BUILD_SCRIPT(profile), 10 * MINUTE);
-          stage = "root filesystem export";
+    await withBuildSandbox({
+      ...vm,
+      image: recipe.base.reference,
+      digest: recipe.base.reference.slice(-64),
+      ...(packageDir === undefined ? {} : { packageDir }),
+      use: async (name, run) => {
+        await guestExec(run, name, BUILD_SCRIPT(profile), 10 * MINUTE);
+        stage = "root filesystem export";
+        await run(
+          ["copy", `${name}:/tmp/rootfs.tar`, join(work, "rootfs.tar")],
+          5 * MINUTE,
+        );
+        if (recipe.base.kind === "debian-snapshot") {
+          stage = "package list export";
+          const listPath = join(work, "packages.txt");
           await run(
-            ["copy", `${name}:/tmp/rootfs.tar`, join(work, "rootfs.tar")],
-            5 * MINUTE,
+            ["copy", `${name}:/etc/agent-bootstrap-packages.txt`, listPath],
+            MINUTE,
           );
-          if (recipe.base.kind === "debian-snapshot") {
-            stage = "package list export";
-            const listPath = join(work, "packages.txt");
-            await run(
-              ["copy", `${name}:/etc/agent-bootstrap-packages.txt`, listPath],
-              MINUTE,
-            );
-            packages = (await readFile(listPath, "utf8"))
-              .split("\n")
-              .filter((l) => l !== "")
-              .sort();
-          }
-        },
-      }),
-    );
+          packages = (await readFile(listPath, "utf8"))
+            .split("\n")
+            .filter((l) => l !== "")
+            .sort();
+        }
+      },
+    });
 
     stage = "image assembly";
     const rootfsPath = join(work, "rootfs.tar");
@@ -276,15 +289,13 @@ async function main(): Promise<void> {
 
     stage = "smoke test";
     const smoke = smokeTest(profile);
-    const output = await withVmJob(vm.env, () =>
-      withBuildSandbox({
-        ...vm,
-        image: smokeReference,
-        digest,
-        smoke: true,
-        use: (name, run) => guestExec(run, name, smoke.script, 5 * MINUTE),
-      }),
-    );
+    const output = await withBuildSandbox({
+      ...vm,
+      image: smokeReference,
+      digest,
+      smoke: true,
+      use: (name, run) => guestExec(run, name, smoke.script, 5 * MINUTE),
+    });
     const lines = output.split("\n").filter((l) => l !== "");
     if (lines.join("\n") !== smoke.expected.join("\n")) {
       // The smoke script prints only fixed markers and tool versions.

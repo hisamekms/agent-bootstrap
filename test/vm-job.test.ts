@@ -21,6 +21,7 @@ import {
   type VmJobsConfig,
 } from "../src/config/layers.ts";
 import {
+  createExclusiveVmJobWaiter,
   tryLockVmJob,
   tryStartVmJob,
   vmJobHeld,
@@ -66,7 +67,12 @@ test("defaults to slot zero and status inspection leaves unused state absent", (
   using state = fixture();
   assert.deepEqual(vmJobHeld(state.env), {
     configuredSlots: 1,
-    slots: [{ slot: 0, held: false, retired: false }],
+    slots: Array.from({ length: 8 }, (_, slot) => ({
+      slot,
+      held: false,
+      retired: slot > 0,
+    })),
+    legacyLauncher: false,
   });
   assert.equal(lstatSync(state.state, { throwIfNoEntry: false }), undefined);
   const release = tryStartVmJob(state.env);
@@ -188,6 +194,95 @@ test("exclusive host checks and recovery wait for all slots and cover config inc
   recovery();
 });
 
+test("exclusive turns drain shared jobs and keep their order across polls", () => {
+  using state = fixture();
+  state.configure({ slots: 3 });
+  const first = tryStartVmJob(state.env, shared);
+  assert.ok(first);
+  const waiter = createExclusiveVmJobWaiter(state.env);
+  const later = createExclusiveVmJobWaiter(state.env);
+  try {
+    assert.equal(waiter.tryStart(), undefined);
+    assert.equal(later.tryStart(), undefined);
+    assert.equal(tryStartVmJob(state.env, shared), undefined);
+    first();
+    assert.equal(tryStartVmJob(state.env, shared), undefined);
+    assert.equal(later.tryStart(), undefined);
+    const exclusive = waiter.tryStart();
+    assert.ok(exclusive);
+    exclusive();
+    assert.equal(tryStartVmJob(state.env, shared), undefined);
+    later.cancel();
+    const next = tryStartVmJob(state.env, shared);
+    assert.ok(next);
+    next();
+  } finally {
+    first();
+    waiter.cancel();
+    later.cancel();
+  }
+});
+
+test("an exclusive scheduling poll releases a queued turn when its work disappears", async () => {
+  using state = fixture();
+  state.configure({ slots: 2 });
+  const first = tryStartVmJob(state.env, shared);
+  const waiter = createExclusiveVmJobWaiter(state.env);
+  assert.ok(first);
+  try {
+    await waiter.poll(async () => {
+      assert.equal(waiter.tryStart(), undefined);
+    });
+    assert.equal(waiter.pending, true);
+    assert.equal(tryStartVmJob(state.env, shared), undefined);
+    await waiter.poll(async () => {});
+    assert.equal(waiter.pending, false);
+    const second = tryStartVmJob(state.env, shared);
+    assert.ok(second);
+    second();
+  } finally {
+    waiter.cancel();
+    first();
+  }
+});
+
+test("a crashed exclusive waiter stops blocking the shared pool", async () => {
+  using state = fixture();
+  state.configure({ slots: 2 });
+  const first = tryStartVmJob(state.env, shared);
+  assert.ok(first);
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "-e",
+      `
+      import { createExclusiveVmJobWaiter } from ${JSON.stringify(new URL("../src/local-orchestrator/vm-job.ts", import.meta.url).href)};
+      const waiter = createExclusiveVmJobWaiter(process.env);
+      if (waiter.tryStart()) process.exit(2);
+      console.log("waiting");
+      setInterval(() => {}, 1000);
+    `,
+    ],
+    { env: state.env, stdout: "pipe", stderr: "inherit" },
+  );
+  const stdout = child.stdout.getReader();
+  try {
+    const line = await stdout.read();
+    assert.equal(new TextDecoder().decode(line.value).trim(), "waiting");
+    assert.equal(tryStartVmJob(state.env, shared), undefined);
+    child.kill("SIGKILL");
+    await child.exited;
+    const second = tryStartVmJob(state.env, shared);
+    assert.ok(second);
+    second();
+  } finally {
+    child.kill("SIGKILL");
+    stdout.releaseLock();
+    await child.exited;
+    first();
+  }
+});
+
 test("a launcher crash frees the OS lock and its recorded resources", async () => {
   using state = fixture();
   state.configure({ slots: 2, cpus: 2 });
@@ -297,11 +392,12 @@ test("exclusive jobs skip the budget and shared jobs without a weight are a conf
     (error) =>
       error instanceof ConfigError && /vmJobs\.memoryMiB/.test(error.message),
   );
-  const big = tryStartVmJob(state.env, {
-    exclusive: false,
-    weight: { memoryMiB: 1024, cpus: 1 },
-  });
-  assert.equal(big, undefined);
+  const big = { exclusive: false, weight: { memoryMiB: 1024, cpus: 1 } };
+  assert.throws(() => tryStartVmJob(state.env, big), ConfigError);
+  await assert.rejects(
+    withVmJob(state.env, async () => "never", big),
+    /exceeding the shared budget/,
+  );
 });
 
 test("the default start is exclusive and doctor inspection lists held retired slots", () => {
@@ -325,10 +421,12 @@ test("the default start is exclusive and doctor inspection lists held retired sl
     state.configure({ slots: 1 });
     assert.deepEqual(vmJobHeld(state.env), {
       configuredSlots: 1,
-      slots: [
-        { slot: 0, held: true, retired: false },
-        { slot: 1, held: true, retired: true },
-      ],
+      slots: Array.from({ length: 8 }, (_, slot) => ({
+        slot,
+        held: slot < 2,
+        retired: slot > 0,
+      })),
+      legacyLauncher: false,
     });
   } finally {
     a();

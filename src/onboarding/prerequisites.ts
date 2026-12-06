@@ -522,6 +522,18 @@ export async function doctor(
         ),
         false,
       );
+      if (vmJobs.legacyLauncher)
+        add(
+          check(
+            "vm-job-legacy-launcher",
+            "wrong",
+            "Slot 0 is held without a current launcher lease. A slot-0-only or older launcher may be running.",
+            ["Stop older launchers before using multiple VM job slots."],
+            false,
+            true,
+          ),
+          false,
+        );
     } catch (error) {
       add(
         check(

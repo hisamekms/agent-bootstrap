@@ -838,29 +838,32 @@ export async function runSecretTest(
         "The Concierge grant needs exactly one dedicated read-write mount for Concierge without env, and the pinned Concierge image.",
         "Review agent-bootstrap help secrets and the Concierge mount, then retry.",
       );
-    const conciergeReport = await withVmJob(host.env, async () =>
-      withThrowawayRoot(await secretSocketRoot(), async (root) => {
-        const value = await (options.readSecret ?? readKeychainSecret)(
-          definition.keychainService,
-        );
-        try {
-          return await runConciergeSecretTest({
-            checkout,
-            root,
-            config: effective.config,
-            variable,
-            value,
-            model: resolveClaudeModel(effective),
-            profiles,
-            msb: { binary, home },
-            ...(options.note && { note: options.note }),
-            ...(options.onOutput && { onOutput: options.onOutput }),
-            ...(options.onConfigDir && { onConfigDir: options.onConfigDir }),
-          });
-        } finally {
-          value.fill(0);
-        }
-      }),
+    const conciergeReport = await withVmJob(
+      host.env,
+      async () =>
+        withThrowawayRoot(await secretSocketRoot(), async (root) => {
+          const value = await (options.readSecret ?? readKeychainSecret)(
+            definition.keychainService,
+          );
+          try {
+            return await runConciergeSecretTest({
+              checkout,
+              root,
+              config: effective.config,
+              variable,
+              value,
+              model: resolveClaudeModel(effective),
+              profiles,
+              msb: { binary, home },
+              ...(options.note && { note: options.note }),
+              ...(options.onOutput && { onOutput: options.onOutput }),
+              ...(options.onConfigDir && { onConfigDir: options.onConfigDir }),
+            });
+          } finally {
+            value.fill(0);
+          }
+        }),
+      { exclusive: true, weight: conciergeProfile },
     );
     // Only root and host evidence from the run above can create the pass.
     finishConciergeSecretTest(conciergeReport, () =>
@@ -874,37 +877,41 @@ export async function runSecretTest(
     if (!runs.worker || !conciergeReport.pass)
       return { ...conciergeReport, actor: "Concierge" as const };
   }
-  return withVmJob(host.env, async () => {
-    const root = await mkdtemp(join(await secretSocketRoot(), "ab-test-"));
-    try {
-      const value = await readKeychainSecret(definition.keychainService);
+  return withVmJob(
+    host.env,
+    async () => {
+      const root = await mkdtemp(join(await secretSocketRoot(), "ab-test-"));
       try {
-        const report = await runProbe(
-          root,
-          checkout,
-          { binary, home },
-          resolveClaudeModel(effective),
-          profiles,
-          variable,
-          value,
-          commitMessageRequired,
-          research,
-        );
-        if (report.pass)
-          recordSecretTestPass(
-            userStateDirectory(host.env),
+        const value = await readKeychainSecret(definition.keychainService);
+        try {
+          const report = await runProbe(
+            root,
+            checkout,
+            { binary, home },
+            resolveClaudeModel(effective),
+            profiles,
             variable,
-            undefined,
-            baseImage,
+            value,
             commitMessageRequired,
             research,
           );
-        return report;
+          if (report.pass)
+            recordSecretTestPass(
+              userStateDirectory(host.env),
+              variable,
+              undefined,
+              baseImage,
+              commitMessageRequired,
+              research,
+            );
+          return report;
+        } finally {
+          value.fill(0);
+        }
       } finally {
-        value.fill(0);
+        await rm(root, { recursive: true, force: true });
       }
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
+    },
+    { exclusive: true, weight: profiles.get("base") },
+  );
 }

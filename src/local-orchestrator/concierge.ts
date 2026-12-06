@@ -15,7 +15,7 @@ import {
   userConfigPath,
 } from "../config/layers.ts";
 import { LocalHostCheckRunner } from "./host-check-run.ts";
-import { vmJobWaitReason } from "./vm-job.ts";
+import { vmJobWaitReason, type createExclusiveVmJobWaiter } from "./vm-job.ts";
 import type { TaskEnvironmentOptions } from "./task-environment.ts";
 import { createHash } from "node:crypto";
 import { codexExecutorOptions, readCodexExecutor } from "./codex-executor.ts";
@@ -68,7 +68,7 @@ import {
 } from "../instruction-layers.ts";
 import { isSafeSymlinkTarget } from "../workspace-tree.ts";
 import type { HostApiSecretRefusal } from "../audit.ts";
-import type { SandboxProfile } from "../sandbox-profiles.ts";
+import type { ProfileResources, SandboxProfile } from "../sandbox-profiles.ts";
 import { CONCIERGE_MCP_PORT, MICROSANDBOX_LIMITS } from "../microsandbox.ts";
 import {
   INTERACTIVE_MAX_LIFETIME_MS,
@@ -271,6 +271,9 @@ export interface ConciergeDeps {
     auditRoot: string;
     tryJobSlot: () => (() => void) | undefined;
     tryRecoverySlot: () => (() => void) | undefined;
+    exclusiveWaiter?: (
+      weight?: ProfileResources,
+    ) => ReturnType<typeof createExclusiveVmJobWaiter>;
   };
   readonly baseImage: string;
   readonly conciergeProfile?: SandboxProfile;
@@ -1131,6 +1134,12 @@ export async function startConcierge(
   let drainFailed = false;
   let scheduler: ReturnType<typeof setInterval> | undefined;
   let releaseConciergeBoot: (() => void) | undefined;
+  const hostCheckWaiter = deps.hostCheckPaths?.exclusiveWaiter?.();
+  const bootWaiter = deps.hostCheckPaths?.exclusiveWaiter?.(conciergeProfile);
+  const actorWaiter = deps.hostCheckPaths?.exclusiveWaiter?.();
+  const conductorWaiter = v2
+    ? deps.hostCheckPaths?.exclusiveWaiter?.()
+    : undefined;
   let stopping = false;
   const isStopping = () => stopping || options.signal?.aborted === true;
   let failure: { error: unknown } | undefined;
@@ -1293,7 +1302,10 @@ export async function startConcierge(
             ...(deps.hostCheckPaths && {
               hostCheckRun: {
                 agentHome: deps.hostCheckPaths.agentHome,
-                tryJobSlot: deps.hostCheckPaths.tryJobSlot,
+                tryJobSlot: hostCheckWaiter
+                  ? () =>
+                      isStopping() ? undefined : hostCheckWaiter.tryStart()
+                  : deps.hostCheckPaths.tryJobSlot,
                 configFiles: [
                   join(target.configDirectory, "local.json"),
                   userConfigPath(env),
@@ -1332,7 +1344,11 @@ export async function startConcierge(
       ...(tasks ? { tasks } : {}),
       autoApproveRegistrations: true,
       canScheduleTasks: () => !isStopping(),
-      ...(tryVmJobSlot && { tryVmJobSlot }),
+      ...(tryVmJobSlot && {
+        tryVmJobSlot: actorWaiter
+          ? () => (isStopping() ? undefined : actorWaiter.tryStart())
+          : tryVmJobSlot,
+      }),
       runPlanner: (...args) => {
         if (isStopping()) throw new Error("Concierge session ended");
         return runPlanner(...args);
@@ -1386,7 +1402,9 @@ export async function startConcierge(
             tasks,
             currentMain,
             scan,
-            tryVmJobSlot,
+            tryVmJobSlot: conductorWaiter
+              ? () => (isStopping() ? undefined : conductorWaiter.tryStart())
+              : tryVmJobSlot,
             canContinue: () => !isStopping(),
             readChecks: deps.readChecks,
             ...(deps.checkConfiguration && {
@@ -1404,13 +1422,25 @@ export async function startConcierge(
       drainRequested = true;
       if (drain) return;
       drainRequested = false;
-      drain = runner.drain();
+      drain = Promise.resolve().then(() => {
+        if (hostCheckWaiter && !store.hasApprovedHostCheck())
+          hostCheckWaiter.cancel();
+        return actorWaiter
+          ? actorWaiter.poll(() => runner.drain())
+          : runner.drain();
+      });
       if (conductor) {
         drain = drain.then(async () => {
           if (isStopping() || performance.now() < nextConductorTick) return;
           try {
-            const transitioned = store.hasV2Work() && (await conductor.tick());
-            nextConductorTick = transitioned ? 0 : performance.now() + 15_000;
+            const tick = async () =>
+              store.hasV2Work() && (await conductor.tick());
+            const transitioned = await (conductorWaiter
+              ? conductorWaiter.poll(tick)
+              : tick());
+            nextConductorTick = transitioned
+              ? 0
+              : performance.now() + (conductorWaiter?.pending ? 1_000 : 15_000);
             drainRequested ||= transitioned;
             if (transitioned) options.wakeTaskPublisher?.();
           } catch (error) {
@@ -1429,6 +1459,9 @@ export async function startConcierge(
         },
         () => {
           drainFailed = true;
+          hostCheckWaiter?.cancel();
+          actorWaiter?.cancel();
+          conductorWaiter?.cancel();
           console.error("concierge-runner-failed");
         },
       );
@@ -1537,12 +1570,14 @@ export async function startConcierge(
     if (!conciergeVariable) await host.prepareConciergeVolume(stateVolume);
     options.signal?.throwIfAborted();
     if (deps.hostCheckPaths) {
-      releaseConciergeBoot = deps.hostCheckPaths.tryJobSlot();
+      const tryBootSlot =
+        bootWaiter?.tryStart ?? deps.hostCheckPaths.tryJobSlot;
+      releaseConciergeBoot = tryBootSlot();
       if (!releaseConciergeBoot)
         deps.note?.(`Waiting to start Concierge. ${vmJobWaitReason(env)}`);
       while (!releaseConciergeBoot) {
         await delay(250, undefined, { signal: options.signal });
-        releaseConciergeBoot = deps.hostCheckPaths.tryJobSlot();
+        releaseConciergeBoot = tryBootSlot();
       }
     }
     const layers = await base.currentLayers();
@@ -1697,6 +1732,10 @@ export async function startConcierge(
     failure = { error };
   } finally {
     stopping = true;
+    hostCheckWaiter?.cancel();
+    bootWaiter?.cancel();
+    actorWaiter?.cancel();
+    conductorWaiter?.cancel();
     const stoppedBase = liveBase?.stop();
     releaseConciergeBoot?.();
     clearInterval(scheduler);

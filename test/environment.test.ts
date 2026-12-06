@@ -722,6 +722,7 @@ test("Provisioner rejects secret, mount, provider and agent configuration fields
         {
           env,
           store,
+          msbHome: env.XDG_STATE_HOME,
           async run() {
             assert.fail("unexpected backend execution");
           },
@@ -742,6 +743,7 @@ test("Provisioner fences VM creation when its durable audit write fails", async 
     provisionEnvironment(input, {
       env,
       store,
+      msbHome: env.XDG_STATE_HOME,
       async run() {
         assert.fail("unexpected backend execution");
       },
@@ -792,6 +794,7 @@ test("Provisioner boots the selected Debian Bun image with private resources", a
     {
       env,
       store,
+      msbHome: env.XDG_STATE_HOME,
       invocationId,
       profileResources: { "bun-glibc": { memoryMiB: 768 } },
       async run(args) {
@@ -850,6 +853,7 @@ test("Provisioner reports typed failures and never caches rejected output", asyn
       provisionEnvironment(input, {
         env,
         store,
+        msbHome: env.XDG_STATE_HOME,
         async run(args) {
           if (args[0] === "exec" && args.at(-1)?.includes("install") && stderr)
             return { code: 1, stdout: "", stderr };
@@ -896,6 +900,7 @@ test("Provisioner audits gateway reaches, packs outputs and records lock fallbac
   const result = await provisionEnvironment(input, {
     env,
     store,
+    msbHome: env.XDG_STATE_HOME,
     async run(args, _, extra) {
       calls.push(args[0]!);
       if (args[0] === "create") {
@@ -985,6 +990,7 @@ test("Provisioner audits gateway reaches, packs outputs and records lock fallbac
   const cached = await provisionEnvironment(input, {
     env,
     store,
+    msbHome: env.XDG_STATE_HOME,
     async run() {
       assert.fail("cache hit must not run a VM");
     },
@@ -1053,6 +1059,7 @@ async function failingInstall(
   const error = await provisionEnvironment(input, {
     env,
     store,
+    msbHome: env.XDG_STATE_HOME,
     async run(args) {
       if (
         args[0] === "exec" &&
@@ -1279,6 +1286,7 @@ test("Provisioner rejects hostile declaration archives and unauthorized declarat
       {
         env,
         store,
+        msbHome: env.XDG_STATE_HOME,
         ...stoppingGateway(),
         async run(args) {
           if (args[0] === "copy")
@@ -1390,6 +1398,7 @@ test("Provisioner stores screened guest output and links it to the failure", asy
   const error = await provisionEnvironment(input, {
     env,
     store,
+    msbHome: env.XDG_STATE_HOME,
     guestOutput: { stateDirectory, mode: "full" },
     async run(args) {
       if (args[0] !== "exec") return { code: 0, stdout: "" };
@@ -1467,6 +1476,7 @@ test("Provisioner keeps no guest output when the setting is off or absent", asyn
     const error = await provisionEnvironment(input, {
       env,
       store,
+      msbHome: env.XDG_STATE_HOME,
       ...(guestOutput && { guestOutput: { ...guestOutput, stateDirectory } }),
       async run(args) {
         return args[0] === "exec" &&

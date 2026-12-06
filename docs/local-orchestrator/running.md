@@ -723,12 +723,27 @@ and neither may contain the other.
 `agent-bootstrap doctor --target <path>` reports whether the executable and
 declared Microsandbox home are available, along with trigger and VM counts
 and Keychain item names. Matching Tasks run the checks in declaration order
-after approval. The checks reserve the shared local VM job slot to validate
-and run an approved batch. Product launchers sharing a user state directory
-coordinate through that slot. The `sandbox shell`, `environment build`,
-`secrets test`, and `build-profile` commands refuse to start while the runner
-holds the slot for any job. Direct developer smoke scripts follow the
-repository's one-VM rule. Each check receives a fresh export of the pinned
+after approval. An approved host check reserves an exclusive turn in the
+user-wide VM job pool. Jobs holding leases can finish while the check waits.
+Later shared starts wait behind the reserved turn. A cancelled waiter or an
+exited launcher releases the reservation. Concierge boot uses the same
+admission queue and releases its lease when its terminal is ready. Recovery
+can still claim an exclusive lease to reconcile a durable host-check block.
+
+Doctor lists all slots, including free and held retired slots after a
+configuration decrease. It warns when slot 0 is held without a current
+launcher lease. Stop older launchers before enabling more than one slot.
+Only the audited volume shell currently shares the pool. The `sandbox
+shell`, `environment build`, `secrets test`, and `build-profile` commands
+take an exclusive lease. Direct developer smoke scripts follow the
+repository's one-VM rule.
+
+Multiple slots are experimental until at least two real VMs have been
+created and removed concurrently under the same `MSB_HOME`, with separate
+egress, audit correlation, and credential delivery verified.
+See [Sandbox profiles](../sandbox-profiles.md#vm-job-admission).
+
+Each check receives a fresh export of the pinned
 commit, a fresh home and temporary directory, and the cached environment
 from Verification when one was pinned. Cached artifact layers go into the fresh
 home. The approval also pins mise tool layers. Those Linux tools are used in

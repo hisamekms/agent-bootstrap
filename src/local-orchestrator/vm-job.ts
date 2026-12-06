@@ -1,4 +1,11 @@
-import { closeSync, lstatSync, openSync, readdirSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+  closeSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  unlinkSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import {
@@ -16,8 +23,9 @@ import { OrchestratorStore } from "./store.ts";
 interface Connection {
   exec(sql: string): void;
   query<T>(sql: string): {
-    get(slot: number): T | null;
-    run(...values: (number | null)[]): void;
+    get(...values: (number | string)[]): T | null;
+    all(): T[];
+    run(...values: (number | string | null)[]): void;
   };
   close(): void;
 }
@@ -77,26 +85,116 @@ const resources = ["memoryMiB", "cpus"] as const;
 const ADMISSION_WAIT_MS = 1500;
 type WeightRow = Record<(typeof resources)[number], number | null>;
 
+function admissionPath(root: string) {
+  return join(root, "vm-job-admission.sqlite");
+}
+
+function slotZeroOwnerPath(root: string) {
+  return join(root, "vm-job-slot-zero-owner.sqlite");
+}
+
+function waiterPath(root: string, token: string) {
+  return join(root, `vm-job-wait-${token}.sqlite`);
+}
+
+type ExclusiveTurn = { token: string; lease?: Connection };
+
+// Waiters hold OS locks separate from the admission transaction so a crash
+// frees the turn. Rows preserve arrival order across polling launchers.
+function firstExclusiveTurn(
+  root: string,
+  admission: Connection,
+  turn?: ExclusiveTurn,
+): string | undefined {
+  admission.exec(`
+    CREATE TABLE IF NOT EXISTS exclusive_waiters (
+      position INTEGER PRIMARY KEY, token TEXT NOT NULL UNIQUE
+    )
+  `);
+  if (turn && !turn.lease) {
+    const lease = lockedDatabase(waiterPath(root, turn.token), true);
+    if (!lease) throw new Error("Cannot reserve exclusive VM job turn");
+    turn.lease = lease;
+    admission
+      .query("INSERT INTO exclusive_waiters (token) VALUES (?)")
+      .run(turn.token);
+  }
+  for (const { token } of admission
+    .query<{ token: string }>(
+      "SELECT token FROM exclusive_waiters ORDER BY position",
+    )
+    .all()) {
+    if (!/^[a-f0-9-]{36}$/.test(token))
+      throw new Error("Invalid exclusive VM job turn");
+    const path = waiterPath(root, token);
+    const lock = lockedDatabase(path, false);
+    if (lock === undefined) return token;
+    admission.query("DELETE FROM exclusive_waiters WHERE token = ?").run(token);
+    if (lock) {
+      lock.close();
+      unlinkSync(path);
+    }
+  }
+}
+
+function validateWeight(
+  config: VmJobsConfig,
+  { weight, exclusive }: VmJobOptions,
+  requireWeight = false,
+) {
+  for (const resource of resources) {
+    const requested = weight?.[resource];
+    if (
+      requested !== undefined &&
+      (!Number.isSafeInteger(requested) || requested < 1)
+    )
+      throw new Error(`Invalid VM job weight for ${resource}`);
+    const limit = config[resource];
+    if (exclusive || limit === undefined) continue;
+    if (requested !== undefined && requested > limit)
+      throw new ConfigError(
+        `vmJobs.${resource}`,
+        `The selected profile requests ${requested}, exceeding the shared budget of ${limit}.`,
+        "Choose a lighter sandbox profile or increase the user VM job budget.",
+      );
+    if (requireWeight && requested === undefined)
+      throw new ConfigError(
+        `vmJobs.${resource}`,
+        "A shared VM job must declare every resource the user budget caps.",
+        "Set the resource in the job's sandbox profile, or remove the cap from the user VM job settings.",
+      );
+  }
+}
+
 function reserveVmJob(
   env: NodeJS.ProcessEnv,
   config: VmJobsConfig,
-  { weight, exclusive }: VmJobOptions,
+  options: VmJobOptions,
   recovery = false,
+  turn?: ExclusiveTurn,
 ): (() => void) | undefined {
+  validateWeight(config, options);
+  const { weight, exclusive } = options;
   const root = userStateDirectory(env);
   privatePath(root, root, true);
   // Serialize the slot probes and the resource reservation across processes.
   // A short wait lets a shared start ride out another launcher's probe.
   const admission = lockedDatabase(
-    join(root, "vm-job-admission.sqlite"),
+    admissionPath(root),
     true,
     ADMISSION_WAIT_MS,
   );
   if (!admission) return;
   const leases = new Map<number, Connection>();
   let admitted = false;
+  let failed = false;
+  let slotZeroOwner: Connection | undefined;
   try {
     if (!recovery && blockingHostCheckTarget(env)) return;
+    const first = firstExclusiveTurn(root, admission, turn);
+    // Commit queue maintenance even if there is no available slot.
+    // The finally block handles that case while the admission lock is held.
+    if (!recovery && first && first !== turn?.token) return;
     admission.exec(`
       CREATE TABLE IF NOT EXISTS weights (
         slot INTEGER PRIMARY KEY, memoryMiB INTEGER, cpus INTEGER
@@ -115,6 +213,14 @@ function reserveVmJob(
     }
 
     if (exclusive ? held.length > 0 : held.length >= config.slots) return;
+    if (held.includes(0)) {
+      const owner = lockedDatabase(slotZeroOwnerPath(root), false);
+      // Older launchers hold slot zero without the companion lease.
+      if (owner !== undefined) {
+        if (owner) owner.close();
+        return;
+      }
+    }
     const slot = [...leases.keys()].find((index) => index < config.slots);
     if (slot === undefined) return;
     const lookup = admission.query<WeightRow>(
@@ -124,16 +230,10 @@ function reserveVmJob(
     for (const resource of resources) {
       const limit = config[resource];
       const requested = weight?.[resource];
-      if (
-        requested !== undefined &&
-        (!Number.isSafeInteger(requested) || requested < 1)
-      )
-        throw new Error(`Invalid VM job weight for ${resource}`);
       // Exclusive work runs alone, so the budget cannot be shared.
       if (exclusive || limit === undefined) continue;
       if (requested === undefined) return;
       let remaining = limit - requested;
-      if (remaining < 0) return;
       for (const row of weights) {
         const used = row?.[resource];
         if (used == null || !Number.isSafeInteger(used) || used < 1) return;
@@ -153,15 +253,32 @@ function reserveVmJob(
     admission
       .query("INSERT OR REPLACE INTO weights VALUES (?, ?, ?)")
       .run(slot, weight?.memoryMiB ?? null, weight?.cpus ?? null);
+    if (leases.has(0)) {
+      slotZeroOwner =
+        lockedDatabase(slotZeroOwnerPath(root), true) || undefined;
+      if (!slotZeroOwner) return;
+    }
     admission.exec("COMMIT");
     admitted = true;
     return () => {
+      slotZeroOwner?.close();
+      slotZeroOwner = undefined;
       for (const lock of leases.values()) lock.close();
       leases.clear();
     };
+  } catch (error) {
+    failed = true;
+    throw error;
   } finally {
-    admission.close();
-    if (!admitted) for (const lock of leases.values()) lock.close();
+    try {
+      if (!admitted && !failed) admission.exec("COMMIT");
+    } finally {
+      admission.close();
+      if (!admitted) {
+        slotZeroOwner?.close();
+        for (const lock of leases.values()) lock.close();
+      }
+    }
   }
 }
 
@@ -171,9 +288,59 @@ export function tryLockVmJob(env: NodeJS.ProcessEnv): (() => void) | undefined {
 }
 
 /**
- * Inspect leases without creating state for an unused target. Retired slots
- * above the configured count are listed only while a job still holds them.
+ * Keep an exclusive turn between attempts. Polling callers own cancellation
+ * as soon as the request goes away; one-shot callers use tryStartVmJob.
  */
+export function createExclusiveVmJobWaiter(
+  env: NodeJS.ProcessEnv,
+  weight?: ProfileResources,
+) {
+  let turn: ExclusiveTurn = { token: randomUUID() };
+  let attempts = 0;
+  const cancel = () => {
+    if (!turn.lease) return;
+    turn.lease.close();
+    turn = { token: randomUUID() };
+  };
+  return {
+    cancel,
+    get pending() {
+      return turn.lease !== undefined;
+    },
+    // Scheduled polls can discover that their previous work no longer
+    // needs a VM. Release an unused turn without waiting for session exit.
+    async poll<T>(run: () => Promise<T>): Promise<T> {
+      const before = attempts;
+      try {
+        return await run();
+      } catch (error) {
+        cancel();
+        throw error;
+      } finally {
+        if (attempts === before) cancel();
+      }
+    },
+    tryStart() {
+      attempts++;
+      try {
+        const release = reserveVmJob(
+          env,
+          vmJobs(env),
+          { exclusive: true, ...(weight && { weight }) },
+          false,
+          turn,
+        );
+        if (release) cancel();
+        return release;
+      } catch (error) {
+        cancel();
+        throw error;
+      }
+    },
+  };
+}
+
+/** Inspect the entire slot range without creating state for an unused target. */
 export function vmJobHeld(env: NodeJS.ProcessEnv) {
   const { slots: configuredSlots } = vmJobs(env);
   const root = userStateDirectory(env);
@@ -182,11 +349,20 @@ export function vmJobHeld(env: NodeJS.ProcessEnv) {
   for (let slot = 0; slot < MAX_VM_JOB_SLOTS; slot++) {
     const lock = lockedDatabase(slotPath(root, slot), false);
     if (lock) lock.close();
-    const retired = slot >= configuredSlots;
-    if (!retired || lock === undefined)
-      slots.push({ slot, held: lock === undefined, retired });
+    slots.push({
+      slot,
+      held: lock === undefined,
+      retired: slot >= configuredSlots,
+    });
   }
-  return { configuredSlots, slots };
+  const owner =
+    slots[0]?.held && lockedDatabase(slotZeroOwnerPath(root), false);
+  if (owner) owner.close();
+  return {
+    configuredSlots,
+    slots,
+    legacyLauncher: !!slots[0]?.held && owner !== undefined,
+  };
 }
 
 function blockingHostCheckTarget(env: NodeJS.ProcessEnv) {
@@ -260,18 +436,7 @@ export async function withVmJob<T>(
   options: VmJobOptions = { exclusive: true },
 ): Promise<T> {
   const config = vmJobs(env);
-  if (!options.exclusive)
-    for (const resource of resources) {
-      if (
-        config[resource] !== undefined &&
-        options.weight?.[resource] === undefined
-      )
-        throw new ConfigError(
-          `vmJobs.${resource}`,
-          "A shared VM job must declare every resource the user budget caps.",
-          "Set the resource in the job's sandbox profile, or remove the cap from the user VM job settings.",
-        );
-    }
+  validateWeight(config, options, true);
   const release = reserveVmJob(env, config, options);
   if (!release) {
     const { reason, clear } = vmJobWait(env);

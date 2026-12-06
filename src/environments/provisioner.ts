@@ -74,6 +74,7 @@ interface ProvisionerInput {
 export interface ProvisionerHost {
   readonly invocationId?: string;
   readonly env: NodeJS.ProcessEnv;
+  readonly msbHome: string;
   readonly store: EnvironmentStore;
   readonly profileResources?: ProfileResourceOverrides | undefined;
   readonly bootstrapRoot?: string;
@@ -356,6 +357,7 @@ export async function provisionEnvironment(
           memoryMiB: resources?.memoryMiB ?? profile.memoryMiB,
           cpus: resources?.cpus ?? profile.cpus,
           env,
+          home: host.msbHome,
           ...(signal && { signal }),
           provisioner: {
             audit,

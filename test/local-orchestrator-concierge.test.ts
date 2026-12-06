@@ -1621,6 +1621,7 @@ for (const autoBuild of [undefined, false, true]) {
         allow: [],
         requireAudit() {},
         host: {
+          msbHome: target.directory,
           env: target.env,
           store: new EnvironmentStore(target.project.id, target.env),
           async run(): Promise<never> {

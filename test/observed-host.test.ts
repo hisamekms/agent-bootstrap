@@ -11,6 +11,7 @@ import {
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -262,6 +263,112 @@ test("required mode creates the durably bound sandbox and samples its original h
   assert.deepEqual(passedLimits, [limits, limits]);
   await observed.close();
   assert.equal(observed.audit.isV5Writable, false);
+});
+
+test("two launchers persist separate bindings in one target audit when telemetry drops", async (t) => {
+  const f = await fixture(t);
+  const ids: string[] = [randomUUID(), randomUUID()];
+  const bothOpening = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const openings: string[] = [];
+  let dropped = 0;
+  const options: ObservedHostOptions = {
+    ...f.options,
+    observers: [
+      {
+        observe() {
+          dropped++;
+          throw new Error("fixture telemetry drop");
+        },
+      },
+    ],
+    async openGateway(options) {
+      if (ids.includes(options.executionId)) {
+        openings.push(options.executionId);
+        if (openings.length === 2) bothOpening.resolve();
+        await release.promise;
+      }
+      return f.options.openGateway(options);
+    },
+  };
+  const first = await createObservedHost(options);
+  const second = await createObservedHost(options);
+  t.after(async () => {
+    release.resolve();
+    await Promise.all([first.close(), second.close()]);
+  });
+  const runs = Promise.all(
+    [first, second].map((launcher, index) =>
+      launcher.host.runWorker(plan, ids[index], undefined, { hostServices }),
+    ),
+  );
+  await Promise.race([
+    bothOpening.promise,
+    runs.then(() => assert.fail("jobs must overlap")),
+  ]);
+  release.resolve();
+  assert.deepEqual(
+    (await runs).map(({ outcome }) => outcome),
+    ["ok", "ok"],
+  );
+  assert.ok(dropped > 0);
+  const bindings = ids.map((id) => {
+    const { auditEvents, sandboxBindings } = first.audit.readExecution(id);
+    assert.equal(auditEvents.at(-1)?.kind, "invocation.finished");
+    assert.equal(auditEvents.at(-1)?.outcome, "ok");
+    for (const operation of [
+      "sandbox.create",
+      "sandbox.exec",
+      "sandbox.destroy",
+    ])
+      assert.ok(
+        auditEvents.some(
+          (row) =>
+            row.operation === operation && row.kind === "operation.allowed",
+        ),
+      );
+    assert.equal(sandboxBindings.length, 1);
+    return sandboxBindings[0]!.sandboxId;
+  });
+  assert.equal(new Set(bindings).size, 2);
+  const starts = (await f.events()).filter(({ args }) => args[0] === "create");
+  assert.equal(starts.length, 2);
+  assert.ok(starts.every(({ durableBinding }) => durableBinding));
+});
+
+test("a competing writer on the same target audit fences the losing launcher's create", async (t) => {
+  const f = await fixture(t);
+  const first = await createObservedHost(f.options);
+  const second = await createObservedHost(f.options);
+  t.after(async () => {
+    await Promise.all([first.close(), second.close()]);
+  });
+  const good = await first.host.runWorker(plan, undefined, undefined, {
+    hostServices,
+  });
+  assert.equal(good.outcome, "ok");
+  const before = await f.events();
+  const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
+    Database: new (path: string) => { exec(sql: string): void; close(): void };
+  };
+  const writer = new Database(f.options.auditPath);
+  const blockedId = randomUUID();
+  writer.exec("BEGIN IMMEDIATE");
+  try {
+    await assert.rejects(
+      second.host.runWorker(plan, blockedId, undefined, { hostServices }),
+      /audit/i,
+    );
+    assert.equal(second.audit.isV5Writable, false);
+    assert.deepEqual(await f.events(), before);
+  } finally {
+    writer.close();
+  }
+  assert.deepEqual(first.audit.readExecution(blockedId).sandboxBindings, []);
+  assert.equal(
+    first.audit.readExecution(good.id).auditEvents.at(-1)?.outcome,
+    "ok",
+  );
 });
 
 test("one required host routes provider bindings to isolated credentials", async (t) => {

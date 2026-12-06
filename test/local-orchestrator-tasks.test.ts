@@ -9694,6 +9694,7 @@ test("Task environment records failures when the profile or commit is unavailabl
         assert.equal(id, executionId);
       },
       host: {
+        msbHome: fixture.root,
         env,
         store: new EnvironmentStore("a".repeat(12), env),
         async run() {
@@ -9861,6 +9862,7 @@ for (const change of [
           allow: [],
           requireAudit() {},
           host: {
+            msbHome: directory,
             env,
             store: cache,
             async run() {
@@ -10298,6 +10300,7 @@ for (const scenario of [
               throw new Error("audit unavailable");
           },
           host: {
+            msbHome: directory,
             env,
             store: cache,
             async run(args) {
@@ -11249,6 +11252,7 @@ for (const scenario of [
           allow: [],
           requireAudit() {},
           host: {
+            msbHome: directory,
             env,
             store: cache,
             async run(args) {

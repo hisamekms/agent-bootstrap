@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { rm } from "node:fs/promises";
+import { reserveMicrosandboxName } from "./microsandbox-name.ts";
 import { join } from "node:path";
 import { SqliteAudit, type AuditInput } from "./audit.ts";
 import { EgressGateway, type EgressGatewayOptions } from "./egress-gateway.ts";
@@ -34,6 +36,7 @@ export async function withBuildSandbox<T>({
   packageDir,
   smoke = false,
   env,
+  home,
   run,
   use,
   openGateway = EgressGateway.open,
@@ -48,6 +51,7 @@ export async function withBuildSandbox<T>({
   packageDir?: string;
   smoke?: boolean;
   env: NodeJS.ProcessEnv;
+  home: string;
   run: Run;
   use: (name: string, run: Run) => Promise<T>;
   signal?: AbortSignal;
@@ -92,7 +96,10 @@ export async function withBuildSandbox<T>({
     write({ kind: "operation.allowed", operation });
   };
   let gateway: HostGateway | undefined;
+  let reservation:
+    Awaited<ReturnType<typeof reserveMicrosandboxName>> | undefined;
   let created = false;
+  let createConfirmed = false;
   let outcome: "ok" | "failed" = "failed";
   const abort = new AbortController();
   const runSignal = signal
@@ -109,7 +116,10 @@ export async function withBuildSandbox<T>({
 
   const remove = async () => {
     try {
-      await run(["rm", "--force", sandboxId], 60_000);
+      await run(["rm", "--force", "--label", reservation!.label], 60_000);
+      if (!createConfirmed)
+        throw new Error("Cannot confirm that the backend create stopped");
+      created = false;
     } catch (error) {
       write({
         kind: "operation.finished",
@@ -138,7 +148,12 @@ export async function withBuildSandbox<T>({
     try {
       if (created) await destroy();
     } finally {
-      await gateway?.close();
+      try {
+        if (reservation && !created)
+          await rm(reservation.path, { force: true });
+      } finally {
+        await gateway?.close();
+      }
     }
   };
 
@@ -155,6 +170,7 @@ export async function withBuildSandbox<T>({
       },
     });
     runSignal.throwIfAborted();
+    reservation = await reserveMicrosandboxName(home, sandboxId);
     if (!smoke)
       gateway = await openGateway({
         executionId: invocationId,
@@ -205,6 +221,8 @@ export async function withBuildSandbox<T>({
             sandboxId,
             "--label",
             `agent-bootstrap-invocation=${invocationId}`,
+            "--label",
+            reservation.label,
             "--pull",
             "never",
             ...args,
@@ -227,6 +245,7 @@ export async function withBuildSandbox<T>({
           password === undefined ? {} : { [passwordEnv]: password },
           runSignal,
         );
+        createConfirmed = true;
       } catch (error) {
         write({
           kind: "operation.finished",

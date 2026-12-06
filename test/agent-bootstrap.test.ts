@@ -4,6 +4,7 @@ import { mkdtempDisposableSync, realpathSync } from "node:fs";
 import { addProject } from "../src/config/projects.ts";
 import { configEnv, fixtureGit, initConfigRepo } from "./config-fixture.ts";
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { describe, test } from "node:test";
@@ -38,7 +39,10 @@ import {
   userConfigPath,
 } from "../src/config/layers.ts";
 import { recordSecretTestPass } from "../src/local-orchestrator/secret-test-record.ts";
-import { tryLockVmJob } from "../src/local-orchestrator/vm-job.ts";
+import {
+  tryLockVmJob,
+  tryStartVmJob,
+} from "../src/local-orchestrator/vm-job.ts";
 import { secretSocketRoot } from "../src/secret-file.ts";
 
 const checkout = fileURLToPath(new URL("..", import.meta.url));
@@ -146,6 +150,54 @@ async function invoke(
   const code = await runBootstrap(args, root, result.io, host);
   return { code, stdout: result.stdout(), stderr: result.stderr() };
 }
+
+test("doctor warns about a slot-zero-only launcher and includes free retired slots", async () => {
+  using temp = mkdtempDisposableSync(
+    join(realpathSync(tmpdir()), "doctor-vm-slots-"),
+  );
+  const root = await prepareFixture(temp.path);
+  const { host } = fakeHost(root);
+  writePrivateConfig(userConfigPath(host.env), configRoot(host.env), {
+    version: 1,
+    vmJobs: { slots: 2 },
+  });
+  const state = userStateDirectory(host.env);
+  // Create the slot files with the current launcher, then emulate a launcher
+  // which acquires only the historical lock.
+  const initialize = tryLockVmJob(host.env);
+  assert.ok(initialize);
+  initialize();
+  const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
+    Database: new (path: string) => { exec(sql: string): void; close(): void };
+  };
+  const db = new Database(join(state, "vm-job.sqlite"));
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    assert.equal(tryStartVmJob(host.env, { exclusive: false }), undefined);
+    const result = await invoke(["doctor", "--json"], root, host);
+    const checks = JSON.parse(result.stdout) as Check[];
+    const warning = checks.find(({ id }) => id === "vm-job-legacy-launcher");
+    assert.equal(warning?.status, "wrong");
+    assert.match(warning.detail, /slot-0-only/);
+    const slots = checks.find(({ id }) => id === "vm-job-slots");
+    assert.match(
+      slots!.detail,
+      /2 configured. Slot 0 held, Slot 1 free, Slot 2 free \(retired\)/,
+    );
+    assert.match(slots!.detail, /Slot 7 free \(retired\)/);
+  } finally {
+    db.close();
+  }
+  const current = tryStartVmJob(host.env, { exclusive: false });
+  assert.ok(current);
+  try {
+    const result = await invoke(["doctor", "--json"], root, host);
+    const checks = JSON.parse(result.stdout) as Check[];
+    assert.ok(!checks.some(({ id }) => id === "vm-job-legacy-launcher"));
+  } finally {
+    current();
+  }
+});
 
 const topics = [
   "start",

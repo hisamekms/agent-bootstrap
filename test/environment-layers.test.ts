@@ -711,6 +711,7 @@ test("the pinned release checks, Java archive lock and artifact reach Task deliv
   let calls = 0;
   const host = {
     env,
+    msbHome: root,
     store,
     bootstrapRoot: root,
     async openGateway({

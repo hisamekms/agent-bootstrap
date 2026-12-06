@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, realpath, rm, writeFile, mkdir } from "node:fs/promises";
+import {
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+  mkdir,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -30,14 +37,22 @@ test("builds bind the recipe gateway to durable create, DNS, connection and dest
     memoryMiB: 1024,
     cpus: 1,
     env,
+    home: root,
   };
   let id = "";
+  let cleanupLabel: string | undefined;
   let report = () => {};
   await withBuildSandbox({
     ...base,
     async run(args, _timeout, extraEnv) {
       calls.push(args[0]!);
+      if (args[0] === "rm")
+        assert.deepEqual(args, ["rm", "--force", "--label", cleanupLabel]);
       if (args[0] === "create") {
+        cleanupLabel = args.find((arg) =>
+          arg.startsWith("agent-bootstrap-create="),
+        );
+        assert.ok(cleanupLabel);
         assert.ok(args.includes("--no-net"));
         assert.equal(args[args.indexOf("--net-rule") + 1], GATEWAY_NET_RULES);
         assert.equal(
@@ -166,6 +181,45 @@ test("builds bind the recipe gateway to durable create, DNS, connection and dest
   );
 });
 
+test("a failed build create retains its reservation and cleans up only by exact label", async (t) => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "build-partial-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const digest = "c".repeat(64);
+  const env = { XDG_STATE_HOME: root };
+  let label: string | undefined;
+  let name: string | undefined;
+  await assert.rejects(
+    withBuildSandbox({
+      profile: "browser",
+      image: `example.invalid/browser@sha256:${digest}`,
+      digest,
+      memoryMiB: 1024,
+      cpus: 1,
+      smoke: true,
+      env,
+      home: root,
+      async run(args) {
+        if (args[0] === "create") {
+          name = args[args.indexOf("--name") + 1];
+          label = args.find((arg) => arg.startsWith("agent-bootstrap-create="));
+          throw new Error("fixture backend stopped before returning");
+        }
+        assert.deepEqual(args, ["rm", "--force", "--label", label]);
+        return "";
+      },
+      async use() {
+        assert.fail("build must not run");
+      },
+    }),
+    /Cannot confirm that the backend create stopped/,
+  );
+  assert.ok(name && label);
+  const owner = JSON.parse(
+    await readFile(join(root, `.agent-bootstrap-create-${name}`), "utf8"),
+  );
+  assert.equal(owner.label, label);
+});
+
 test("smoke tests run with no network and open no gateway", async (t) => {
   const root = await mkdtemp(join(await realpath(tmpdir()), "build-smoke-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -181,6 +235,7 @@ test("smoke tests run with no network and open no gateway", async (t) => {
     cpus: 1,
     smoke: true,
     env,
+    home: root,
     async run(args, _timeout, extraEnv) {
       if (args[0] === "create") {
         creates.push(args);
