@@ -74,6 +74,7 @@ import {
 import {
   builtInCredentialScanner,
   maskCredentials,
+  credentialHoldReason,
 } from "./local-orchestrator/credential-scan.ts";
 import {
   validateScopeRequest,
@@ -103,12 +104,13 @@ import {
   verificationSectionTailBytes,
   verificationTailHeader,
 } from "./verification-output.ts";
-import type {
-  ReviewerRun,
-  TrustedHost,
-  TrustedHostRunOptions,
-  VerificationRun,
-  WorkerRun,
+import {
+  HostAuditError,
+  type ReviewerRun,
+  type TrustedHost,
+  type TrustedHostRunOptions,
+  type VerificationRun,
+  type WorkerRun,
 } from "./trusted-host.ts";
 import {
   diffWorkspace,
@@ -409,7 +411,7 @@ type Plan = {
   readonly executorCheckpoint?: {
     readonly previous: () => string | undefined;
     readonly authorize: (note: string | undefined, bytes: number) => void;
-    readonly withhold: () => void;
+    readonly withhold: (reason: "credential-leak" | "scan-incomplete") => void;
     readonly save: (commit: string, note: string | undefined) => void;
   };
   readonly operatorInstruction?: Uint8Array;
@@ -427,6 +429,7 @@ type Plan = {
   >;
   readonly ensureEnvironment?: EnsureTaskEnvironment;
   readonly previousAttempt?: IntegrationJournal;
+  readonly continuationEnvironment?: EnvironmentCandidate;
   readonly prepareEnvironmentUpdate?: (
     base: string,
     id: string,
@@ -962,6 +965,9 @@ export class ReviewedIntegration {
         ? { ensureEnvironment: plan.ensureEnvironment }
         : {}),
       worker: copy(plan.worker),
+      ...(plan.continuationEnvironment && {
+        continuationEnvironment: plan.continuationEnvironment,
+      }),
       ...(plan.executorCheckpoint && {
         executorCheckpoint: plan.executorCheckpoint,
       }),
@@ -1401,6 +1407,19 @@ export class ReviewedIntegration {
         instructionLayers: { worker: instructionLayersRecord(instructions) },
       }),
     });
+    const continuation = this.#plan.continuationEnvironment;
+    if (continuation) {
+      await append({ kind: "environment.executor-base", ...continuation });
+      return this.#produceTree(
+        append,
+        base,
+        undefined,
+        [],
+        instructions,
+        id,
+        continuation.candidate,
+      );
+    }
     if (this.#plan.rebaseEnvironment || this.#plan.prepareEnvironmentUpdate) {
       if (!id) throw new EnvironmentError();
       if (this.#plan.rebaseEnvironment) {
@@ -1533,6 +1552,7 @@ export class ReviewedIntegration {
       this.#plan.workerSandbox?.profile ?? this.#plan.verification?.profile;
     const allReadOnly = await this.#workerFiles(readOnlyFiles, instructions);
     const checkpoint = this.#plan.executorCheckpoint;
+    // The round's checkpoint includes work after the feedback candidate.
     const startingCommit = checkpoint?.previous() ?? previous ?? executorBase;
     const prepared = await this.#git.prepareWorkspace({
       base,
@@ -1687,6 +1707,20 @@ export class ReviewedIntegration {
         "deleted" in change ? [change.path] : [change.path, change.bytes],
       );
     let inspected: Awaited<ReturnType<typeof readChanges>> | undefined;
+    let inspectionAuditError: unknown;
+    const refuseInspection = (error: unknown): never => {
+      if (!checkpoint || error instanceof HostAuditError) throw error;
+      const reason = credentialHoldReason(error);
+      try {
+        checkpoint.withhold(reason);
+      } catch (error) {
+        // The host turns inspection exceptions into run results. Preserve a
+        // workflow audit failure for the Conductor even through that boundary.
+        inspectionAuditError = error;
+        throw error;
+      }
+      throw new ClaudeRunError(reason);
+    };
     const scan = this.#plan.scanCandidate;
     const options: TrustedHostRunOptions | undefined =
       scan || checkpoint
@@ -1694,12 +1728,24 @@ export class ReviewedIntegration {
             ...this.#workerOptions(),
             async inspectWorkerTree(tree, screenSecret) {
               const result = await readChanges(tree);
-              if (result.changes && scan)
-                await scan(...changeSources(result.changes));
+              if (result.changes) {
+                try {
+                  await (scan ?? builtInCredentialScanner)(
+                    ...changeSources(result.changes),
+                  );
+                } catch (error) {
+                  refuseInspection(error);
+                }
+              }
               if (screenSecret && result.progress) {
                 const note = frameExecutorProgress(result.progress.bytes);
-                if (note)
-                  await screenSecret(note, ...feedbackDataStrings(note));
+                if (note) {
+                  try {
+                    await screenSecret(note, ...feedbackDataStrings(note));
+                  } catch (error) {
+                    refuseInspection(error);
+                  }
+                }
               }
               inspected = result;
             },
@@ -1736,6 +1782,7 @@ export class ReviewedIntegration {
         undefined,
         options,
       );
+      if (inspectionAuditError) throw inspectionAuditError;
       const failure = workerFailure(worker);
       let collected: Awaited<ReturnType<typeof readChanges>> | undefined;
       if (!failure && worker.artifacts?.tree) {
@@ -1778,13 +1825,9 @@ export class ReviewedIntegration {
               ...changeSources(collected.changes),
             );
         } catch (error) {
-          checkpoint.withhold();
-          if (
-            error instanceof ClaudeRunError &&
-            error.code === "credential-leak"
-          )
-            throw error;
-          throw new CredentialScanIncomplete();
+          const reason = credentialHoldReason(error);
+          checkpoint.withhold(reason);
+          throw new ClaudeRunError(reason);
         }
         checkpoint.authorize(note, bytes.byteLength);
         const commit = collected.changes.length
@@ -1792,6 +1835,8 @@ export class ReviewedIntegration {
               base,
               collected.changes,
               "Executor checkpoint",
+              base,
+              "checkpoint",
             )
           : base;
         checkpoint.save(commit, note);
@@ -2106,7 +2151,7 @@ export class ReviewedIntegration {
   /** Seed a fresh v2 journal with the Task's already-screened pinned candidate. */
   async restoreCandidateForResume(pin: PinnedCandidate): Promise<void> {
     const events = await this.#journal.read();
-    if (events.length > 1) return;
+    if (events.some(({ kind }) => kind === "candidate.created")) return;
     const target = await this.#target();
     const requested = events[0];
     if (
@@ -2121,6 +2166,12 @@ export class ReviewedIntegration {
     await this.#plan.scanCandidate?.(diff, message);
     const append = this.#writer(events.length);
     if (!requested) await append({ kind: "requested", target, base: pin.base });
+    const continuation = this.#plan.continuationEnvironment;
+    if (
+      continuation &&
+      !events.some(({ kind }) => kind === "environment.executor-base")
+    )
+      await append({ kind: "environment.executor-base", ...continuation });
     await append({
       kind: "candidate.created",
       candidate: pin.candidate,

@@ -6,6 +6,7 @@ import { previewGoalBranchExport } from "../src/local-orchestrator/tasks.ts";
 import { operatorProblems } from "../src/local-orchestrator/operator-read.ts";
 import {
   boundV2CheckApprovalRequest,
+  MAX_V2_JOURNAL_ATTEMPT,
   saveV2CheckEvidence,
   v2CheckApprovalRequest,
 } from "../src/local-orchestrator/workflow-store.ts";
@@ -792,5 +793,48 @@ test("aggregate Check approval evidence drops the patch, paths, then definition 
       inputPatch: null,
       inputPatchOmitted: true,
     },
+  );
+});
+
+test("an exhausted v2 journal cannot reserve a retry note for attempt 64", () => {
+  using state = orchestratorFixture("conductor-store-");
+  const { store } = state;
+  const { first } = registerV2Task(store);
+  const candidate = "b".repeat(40);
+  store.transitionV2Task(first.id, 0, {
+    stage: "human-review",
+    reason: "fixture",
+    baseMainCommit: base,
+    candidateCommit: candidate,
+    journalAttempt: MAX_V2_JOURNAL_ATTEMPT,
+    prNumber: 1,
+  });
+  store.workflowWrite((_, audit) =>
+    audit.append("task.publish-ready", "task", first.id, {
+      head: candidate,
+      base,
+      number: 1,
+      journalAttempt: MAX_V2_JOURNAL_ATTEMPT,
+    }),
+  );
+  for (const note of ["First revision", "Second revision"]) {
+    const result = store.operatorV2TaskAction(
+      first.id,
+      store.v2Task(first.id)!.revision,
+      "revise",
+      "cli",
+      note,
+    );
+    assert.equal(result?.journalAttempt, MAX_V2_JOURNAL_ATTEMPT);
+    assert.equal(result?.holdReason, "journal-attempt-limit");
+    store.resumeV2Task(first.id, result!.revision, "cli");
+  }
+  assert.equal(
+    store.workflowRead((db) =>
+      db
+        .query("SELECT 1 FROM task_retry_notes WHERE task_id = ?")
+        .get(first.id),
+    ),
+    null,
   );
 });

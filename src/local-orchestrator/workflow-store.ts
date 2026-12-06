@@ -261,6 +261,9 @@ type WorkflowEvent =
   | "task.checkpoint-authorized"
   | "task.checkpoint-saved"
   | "task.progress-authorized"
+  | "task.progress-dropped"
+  | "task.work-session-reset-requested"
+  | "task.work-session-reset"
   | "task.progress-withheld"
   | "task.work-session-authorized"
   | "task.work-session-capture"
@@ -875,21 +878,41 @@ export interface ExecutorCheckpoint {
   readonly note: string | null;
 }
 
+export const MAX_EXECUTOR_CHECKPOINTS_PER_ROUND = 8;
+export const MAX_V2_JOURNAL_ATTEMPT = 63;
+
+export function v2ImplementationRoundStart(db: Connection, state: V2Task) {
+  return (
+    db
+      .query<{ revision: number }>(
+        `
+    SELECT json_extract(data, '$.revision') AS revision FROM events
+    WHERE kind = 'task.stage-changed' AND subject_kind = 'task' AND subject_id = ?
+      AND json_extract(data, '$.to') = 'implement'
+      AND (json_extract(data, '$.from') IS NOT 'implement'
+        OR json_extract(data, '$.reason') = 'candidate-rejected')
+    ORDER BY rowid DESC LIMIT 1
+  `,
+      )
+      .get(state.taskId)?.revision ?? 0
+  );
+}
+
 export function v2ExecutorCheckpoint(db: Connection, state: V2Task) {
   if (state.stage !== "implement") return null;
   return db
-    .query<ExecutorCheckpoint>(
-      `SELECT attempt, commit_oid AS "commit", note FROM v2_executor_checkpoints
-      WHERE task_id = ? AND base = ? AND revision <= ?
-        AND revision >= COALESCE((
-          SELECT json_extract(data, '$.revision') FROM events
-          WHERE kind = 'task.stage-changed' AND subject_kind = 'task' AND subject_id = ?
-            AND json_extract(data, '$.from') IS NOT 'implement'
-          ORDER BY rowid DESC LIMIT 1
-        ), 0)
-      ORDER BY attempt DESC LIMIT 1`,
+    .query<ExecutorCheckpoint & { count: number }>(
+      `SELECT attempt, commit_oid AS "commit", note, count(*) OVER () AS count
+       FROM v2_executor_checkpoints
+       WHERE task_id = ? AND base = ? AND revision BETWEEN ? AND ?
+       ORDER BY attempt DESC LIMIT 1`,
     )
-    .get(state.taskId, state.baseMainCommit, state.revision, state.taskId);
+    .get(
+      state.taskId,
+      state.baseMainCommit,
+      v2ImplementationRoundStart(db, state),
+      state.revision,
+    );
 }
 
 export function saveExecutorCheckpoint(
@@ -943,17 +966,61 @@ function v2CheckEvidence(
 }
 
 export function v2CheckFeedback(db: Connection, state: V2Task) {
-  const current = v2CheckEvidence(db, state, "feedback");
+  // Checkpoints, interrupts, and holds can advance the stage revision inside
+  // the same implementation round. The original candidate still binds feedback.
+  const latest =
+    state.stage === "implement"
+      ? db
+          .query<{ revision: number }>(
+            `
+      SELECT revision FROM v2_check_evidence
+      WHERE task_id = ? AND kind = 'feedback' AND revision BETWEEN ? AND ?
+      ORDER BY revision DESC LIMIT 1
+    `,
+          )
+          .get(
+            state.taskId,
+            v2ImplementationRoundStart(db, state),
+            state.revision,
+          )?.revision
+      : undefined;
+  const currentRevision = latest ?? state.revision;
+  const current = v2CheckEvidence(
+    db,
+    { ...state, revision: currentRevision },
+    "feedback",
+  );
   const revision =
     Number.isSafeInteger(current?.fromRevision) &&
     current.fromRevision >= 0 &&
-    current.fromRevision < state.revision
+    current.fromRevision < currentRevision
       ? (current.fromRevision as number)
-      : state.revision;
+      : currentRevision;
   const evidence =
-    revision === state.revision
+    revision === currentRevision
       ? current
       : v2CheckEvidence(db, { ...state, revision }, "feedback");
+  if (!evidence && state.stage === "implement" && state.candidateCommit) {
+    const start = v2ImplementationRoundStart(db, state);
+    const rejection = db
+      .query(
+        `
+      SELECT 1 FROM events WHERE kind = 'task.stage-changed'
+        AND subject_kind = 'task' AND subject_id = ?
+        AND json_extract(data, '$.revision') = ?
+        AND json_extract(data, '$.reason') = 'reject-checks'
+        AND json_extract(data, '$.candidate') = ?
+        AND json_extract(data, '$.candidateDigest') = ?
+    `,
+      )
+      .get(state.taskId, start, state.candidateCommit, state.candidateDigest);
+    if (rejection)
+      return {
+        notes:
+          "The operator rejected changes to the Check definitions or grading inputs. Revise the candidate to address the rejection.",
+        revision: start,
+      };
+  }
   if (!evidence) return undefined;
   if (
     evidence.candidate !== undefined &&
@@ -1310,6 +1377,16 @@ export function transitionV2Task(
 ): V2Task | null {
   const current = v2Task(db, identifier(taskId));
   if (!current || current.revision !== count(revision)) return null;
+  if (
+    change.journalAttempt !== undefined &&
+    change.journalAttempt > current.journalAttempt &&
+    change.journalAttempt > MAX_V2_JOURNAL_ATTEMPT
+  )
+    change = {
+      stage: current.stage,
+      reason: "journal-attempt-limit",
+      holdReason: "journal-attempt-limit",
+    };
   const {
     reason,
     stage,

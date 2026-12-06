@@ -4,10 +4,9 @@ import { lstat, mkdir, open, realpath, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import {
   builtInCredentialScanner,
-  CredentialScanIncomplete,
+  credentialHoldReason,
   type CredentialScanner,
 } from "./local-orchestrator/credential-scan.ts";
-import { ClaudeRunError } from "./local-orchestrator/claude-errors.ts";
 import {
   WORK_SESSION_HEADER_BYTES,
   WORK_SESSION_MAX_BYTES,
@@ -70,6 +69,8 @@ export function executorWorkSessionId(taskId: string) {
 const maxFrameBytes = WORK_SESSION_HEADER_BYTES + WORK_SESSION_MAX_BYTES;
 const digestBytes = 65;
 const maxOwnerBytes = 97;
+const feedbackPrefix = "feedback ";
+const feedbackKeyPattern = /^[a-f0-9]{64}$/;
 
 /** Select before building argv, using the final sandbox spec and command
  * attributes. The caller audits a refusal and builds an ordinary command. */
@@ -157,9 +158,7 @@ async function decodeFrame(
     return {
       reason: screenBlocked,
       detail:
-        error instanceof ClaudeRunError &&
-        !(error instanceof CredentialScanIncomplete) &&
-        error.code === "credential-leak"
+        credentialHoldReason(error) === "credential-leak"
           ? "credential-hit"
           : "scanner-error",
     };
@@ -265,11 +264,27 @@ export class WorkSessionStore {
     );
   }
 
+  async discard(id: string): Promise<void> {
+    try {
+      const directory = await this.#directory(id, false);
+      await rm(join(directory, "snapshot"), { force: true });
+      const handle = await open(directory, "r");
+      try {
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+    } catch (error) {
+      if (!noEntry(error)) throw error;
+    }
+  }
+
   async capture(
     id: string,
     harness: WorkSessionHarness,
     run: ExecResult,
     beforeSave?: (result: WorkSessionResult) => void,
+    feedbackKey?: string,
   ): Promise<WorkSessionResult> {
     const result = await workSessionAdapter(
       harness,
@@ -295,6 +310,9 @@ export class WorkSessionStore {
         const transcript = workSessionTranscript(result.state)!;
         frame = Buffer.concat([
           owner,
+          ...(feedbackKey && feedbackKeyPattern.test(feedbackKey)
+            ? [Buffer.from(feedbackPrefix + feedbackKey + "\n")]
+            : []),
           Buffer.from(transcript.path + "\n"),
           transcript.bytes,
         ]);
@@ -344,7 +362,7 @@ export class WorkSessionStore {
   async load(
     id: string,
     harness: WorkSessionHarness,
-  ): Promise<WorkSessionResult> {
+  ): Promise<WorkSessionResult & { feedbackKey?: string }> {
     try {
       const path = join(await this.#directory(id, false), "snapshot");
       const info = await lstat(path);
@@ -361,7 +379,14 @@ export class WorkSessionStore {
           (opened.mode & 0o7777) !== 0o600
         )
           return invalid;
-        if (opened.size > maxFrameBytes + digestBytes + maxOwnerBytes)
+        if (
+          opened.size >
+          maxFrameBytes +
+            digestBytes +
+            maxOwnerBytes +
+            feedbackPrefix.length +
+            65
+        )
           return tooLarge;
         // Bound the read even if a local process changes the size after stat.
         const data = Buffer.alloc(opened.size + 1);
@@ -391,7 +416,24 @@ export class WorkSessionStore {
           if (payload.equals(Buffer.from(`${screenBlocked} ${detail}\n`)))
             return { reason: screenBlocked, detail };
         }
-        return decodeFrame(id, harness, payload, this.#scan);
+        if (
+          payload.subarray(0, feedbackPrefix.length).toString() !==
+          feedbackPrefix
+        )
+          return decodeFrame(id, harness, payload, this.#scan);
+        const end = feedbackPrefix.length + 64;
+        const feedbackKey = payload
+          .subarray(feedbackPrefix.length, end)
+          .toString();
+        if (!feedbackKeyPattern.test(feedbackKey) || payload[end] !== 10)
+          return invalid;
+        const result = await decodeFrame(
+          id,
+          harness,
+          payload.subarray(end + 1),
+          this.#scan,
+        );
+        return "state" in result ? { ...result, feedbackKey } : result;
       } finally {
         await file.close();
       }

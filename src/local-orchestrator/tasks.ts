@@ -10,6 +10,7 @@ import {
   feedbackDataStrings,
 } from "./feedback-bundle.ts";
 import {
+  MAX_EXECUTOR_CHECKPOINTS_PER_ROUND,
   saveExecutorCheckpoint,
   v2ExecutorCheckpoint,
   v2Task,
@@ -19,7 +20,10 @@ import {
   VerificationCheckError,
   type VerificationCheckRunner,
 } from "./check-runner.ts";
-import { CredentialScanIncomplete } from "./credential-scan.ts";
+import {
+  CredentialScanIncomplete,
+  credentialHoldReason,
+} from "./credential-scan.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { BASE_PROTECTED_PATHS } from "./checks.ts";
 import { humanReviewMatcher } from "./human-review-paths.ts";
@@ -736,6 +740,9 @@ export async function candidateDiffStat(
 }
 
 class TaskError extends Error {}
+class ExecutorCheckpointLimitError extends Error {
+  readonly code = "checkpoint-limit";
+}
 
 function verificationConfigDigest(verification: Verification | undefined) {
   if (!verification?.steps) return;
@@ -816,8 +823,14 @@ export function createTaskExecutor(options: {
       verification,
       v2,
       checkProtectedPaths,
+      continuationEnvironment,
     }: {
       verification: Verification | undefined;
+      continuationEnvironment?: {
+        candidate: string;
+        changedPaths: readonly string[];
+        implicitPaths?: readonly string[];
+      };
       v2?: true;
       checkProtectedPaths?: readonly string[];
     } = {
@@ -926,33 +939,33 @@ export function createTaskExecutor(options: {
       state && store.workflowRead((db) => v2ExecutorCheckpoint(db, state));
     const sessionId = executorWorkSessionId(task.id);
     const sessions = new WorkSessionStore(directory, scanCandidate);
+    let feedbackKey: string | undefined;
     const auditSession = (
       kind: Parameters<WorkflowAudit["append"]>[0],
       id: string | undefined,
       data: object,
     ) => {
       store.workflowWrite((db, audit) => {
-        if (v2Task(db, task.id)?.revision !== state?.revision)
-          throw new Error("stale-task-stage");
+        if (!state || v2Task(db, task.id)?.revision !== state.revision)
+          throw new OrchestratorStoreError("stale-task-stage");
         audit.append(kind, "task", task.id, {
-          executionId: id,
+          ...(id !== undefined && { executionId: id }),
           workSessionId: sessionId,
-          revision: state?.revision,
+          revision: state.revision,
           ...data,
         });
       });
     };
-    const screenProgress = async (note: string) => {
+    const screenProgress = async (note: string, id: string | undefined) => {
       try {
         const fields = feedbackDataStrings(note);
         await builtInCredentialScanner(note, ...fields);
         if (scan && scan !== builtInCredentialScanner)
           await scan(note, ...fields);
-      } catch {
-        auditSession("task.progress-withheld", undefined, {
-          reason: "credential-leak",
-        });
-        throw new ClaudeRunError("credential-leak");
+      } catch (error) {
+        const reason = credentialHoldReason(error);
+        auditSession("task.progress-withheld", id, { reason });
+        throw new ClaudeRunError(reason);
       }
     };
     const integration = new ReviewedIntegration(
@@ -960,18 +973,6 @@ export function createTaskExecutor(options: {
       {
         async runWorker(plan, id, context, runOptions) {
           let readOnlyFiles = plan.sandbox.readOnlyFiles;
-          if (checkpoint?.note) {
-            await screenProgress(checkpoint.note);
-            auditSession("task.progress-authorized", id, {
-              commit: checkpoint.commit,
-            });
-            const note = Buffer.from("\n" + checkpoint.note);
-            readOnlyFiles = readOnlyFiles?.map((file) =>
-              file.path === TASK_FIELDS_FILE
-                ? { ...file, bytes: Buffer.concat([file.bytes, note]) }
-                : file,
-            );
-          }
           let command = plan.command;
           const adapter =
             worker.workSessionEnabled &&
@@ -981,12 +982,37 @@ export function createTaskExecutor(options: {
             (options.allowsWorkSession?.(command) ?? true)
               ? workSessionAdapter(worker.harness)
               : undefined;
+          const reset =
+            state &&
+            store.workflowRead((db) =>
+              db
+                .query<{ kind: string; reason: string }>(
+                  `
+              SELECT kind, json_extract(data, '$.reason') AS reason FROM events
+              WHERE subject_kind = 'task' AND subject_id = ?
+                AND kind IN ('task.work-session-reset-requested', 'task.work-session-reset')
+              ORDER BY rowid DESC LIMIT 1
+            `,
+                )
+                .get(task.id),
+            );
+          if (reset?.kind === "task.work-session-reset-requested") {
+            await sessions.discard(sessionId);
+            auditSession("task.work-session-reset", id, {
+              reason: reset.reason,
+              decision: "operator-resume",
+            });
+          }
           if (adapter) {
             const result = await sessions.load(sessionId, worker.harness);
             const restored = adapter.restoreArgs(sessionId, result);
             if ("detail" in restored) {
               auditSession("task.work-session-withheld", id, restored);
-              throw new ClaudeRunError("credential-leak");
+              throw new ClaudeRunError(
+                restored.detail === "credential-hit"
+                  ? "credential-leak"
+                  : "scan-incomplete",
+              );
             }
             command = worker.command({
               ...workerInput,
@@ -999,6 +1025,49 @@ export function createTaskExecutor(options: {
                 reason: command.workSessionReason,
               }),
             });
+            if (
+              feedbackKey &&
+              command.workSession?.restore &&
+              result.feedbackKey === feedbackKey
+            )
+              readOnlyFiles = readOnlyFiles?.filter(
+                ({ path }) => path !== "review-notes.txt",
+              );
+          }
+          if (feedbackKey && checkpoint && !command.workSession?.restore)
+            readOnlyFiles = readOnlyFiles?.map((file) => {
+              if (file.path !== "review-notes.txt") return file;
+              const text = Buffer.from(file.bytes).toString("utf8");
+              return {
+                ...file,
+                bytes: Buffer.from(
+                  text.startsWith("Revise the implementation")
+                    ? text.replace(/^.*\n/, "Same feedback as before.\n")
+                    : "Same feedback as before.\n" + text,
+                ),
+              };
+            });
+          const fields = readOnlyFiles?.find(
+            ({ path }) => path === TASK_FIELDS_FILE,
+          );
+          if (fields && checkpoint?.note) {
+            const note = Buffer.from("\n" + checkpoint.note);
+            if (fields.bytes.byteLength + note.byteLength > TASK_FIELDS_LIMIT) {
+              auditSession("task.progress-dropped", id, {
+                commit: checkpoint.commit,
+                reason: "task-fields-limit",
+              });
+            } else {
+              await screenProgress(checkpoint.note, id);
+              readOnlyFiles = readOnlyFiles?.map((file) =>
+                file === fields
+                  ? { ...file, bytes: Buffer.concat([file.bytes, note]) }
+                  : file,
+              );
+              auditSession("task.progress-authorized", id, {
+                commit: checkpoint.commit,
+              });
+            }
           }
           const run = await host.runWorker(
             {
@@ -1017,14 +1086,17 @@ export function createTaskExecutor(options: {
             },
           );
           if (command.workSession) {
-            let blocked = false;
+            let blocked: "credential-leak" | "scan-incomplete" | undefined;
             const recordCapture = (result: WorkSessionResult) => {
               if (
                 "reason" in result &&
                 result.reason === "session-state-screen-blocked"
               ) {
                 auditSession("task.work-session-withheld", id, result);
-                blocked = true;
+                blocked =
+                  result.detail === "credential-hit"
+                    ? "credential-leak"
+                    : "scan-incomplete";
               } else
                 auditSession(
                   "task.work-session-capture",
@@ -1044,11 +1116,12 @@ export function createTaskExecutor(options: {
                   ...(run.workSession && { workSession: run.workSession }),
                 },
                 recordCapture,
+                feedbackKey,
               );
             } catch (error) {
               if (!blocked) throw error;
             }
-            if (blocked) throw new ClaudeRunError("credential-leak");
+            if (blocked) throw new ClaudeRunError(blocked);
           }
           Object.assign(workerResult, run.claudeMetrics);
           workerResult.failure = run.failure;
@@ -1155,6 +1228,7 @@ export function createTaskExecutor(options: {
           readProtectedPaths: options.protectedPaths,
         }),
         ...environmentPlan,
+        ...(continuationEnvironment && { continuationEnvironment }),
         ...(task.retries > 0 &&
           environmentPlan.prepareEnvironmentUpdate && {
             previousAttempt: taskJournal(directory, task.id, task.retries - 1),
@@ -1165,6 +1239,11 @@ export function createTaskExecutor(options: {
           executorCheckpoint: {
             previous: () => checkpoint?.commit,
             authorize(note: string | undefined, bytes: number) {
+              if (
+                checkpoint &&
+                checkpoint.count >= MAX_EXECUTOR_CHECKPOINTS_PER_ROUND
+              )
+                throw new ExecutorCheckpointLimitError();
               auditSession(
                 "task.checkpoint-authorized",
                 workerResult.invocationId,
@@ -1175,19 +1254,17 @@ export function createTaskExecutor(options: {
                 },
               );
             },
-            withhold() {
+            withhold(reason) {
               auditSession(
                 "task.progress-withheld",
                 workerResult.invocationId,
-                {
-                  reason: "credential-leak",
-                },
+                { reason },
               );
             },
             save(commit: string, note: string | undefined) {
               store.workflowWrite((db, audit) => {
                 if (v2Task(db, task.id)?.revision !== state.revision)
-                  throw new Error("stale-task-stage");
+                  throw new OrchestratorStoreError("stale-task-stage");
                 saveExecutorCheckpoint(db, audit, state, commit, note ?? null);
               });
             },
@@ -1236,6 +1313,14 @@ export function createTaskExecutor(options: {
       reviewerAgent: reviewer,
       async worker(id, revise, observed, checkFeedback) {
         workerResult = observed;
+        feedbackKey =
+          state && checkFeedback
+            ? contentDigest([
+                state.roundTrips,
+                checkFeedback.pin,
+                checkFeedback.notes,
+              ])
+            : undefined;
         return revise
           ? integration.revise(id, observed.hostCheckRevision, checkFeedback)
           : integration.prepareCandidate(id);
@@ -1469,9 +1554,43 @@ export function createTaskExecutor(options: {
       const journal = new IntegrationJournal(attemptRoot, task.id, {
         requireAudit: true,
       });
+      // An interruption can open an attempt without writing a journal event.
+      // Find the latest recorded Executor environment for this pinned base.
+      let continuationEnvironment;
+      for (let prior = attempt - 1; prior >= 0; prior--) {
+        const priorRoot = join(taskRoot, `v2-${prior}`);
+        try {
+          await lstat(priorRoot);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+          throw error;
+        }
+        const [request, ...events] = await new IntegrationJournal(
+          priorRoot,
+          task.id,
+          { requireAudit: true },
+        ).read();
+        if (!request) continue;
+        if (request.kind !== "requested" || request.base !== base) break;
+        const selection = events.find(
+          (event) =>
+            event.kind === "environment.updated" ||
+            event.kind === "environment.executor-base",
+        );
+        if (selection) {
+          const { candidate, changedPaths, implicitPaths } = selection;
+          continuationEnvironment = {
+            candidate,
+            changedPaths: changedPaths ?? [],
+            ...(implicitPaths && { implicitPaths }),
+          };
+          break;
+        }
+      }
       const opened = taskFlow(task, branch, base, journal, [], {
         verification,
         v2: true,
+        ...(continuationEnvironment && { continuationEnvironment }),
         ...(checkProtectedPaths && { checkProtectedPaths }),
       });
       if (resumePin) {
@@ -2043,10 +2162,13 @@ export async function runTaskActor<T>(
       error instanceof CommitMessageError ||
       error instanceof WorkerNoChangesError ||
       error instanceof WorkerScopeViolationError ||
+      error instanceof ExecutorCheckpointLimitError ||
       error instanceof WorkerPathRulesTooLargeError ||
       error instanceof EnvironmentError ||
       error instanceof InstructionLayerError ||
       error instanceof SecretTestRequiredError ||
+      (error instanceof OrchestratorStoreError &&
+        error.code === "stale-task-stage") ||
       (error instanceof GitIntegrationError &&
         (error.code === "unsafe-input-symlink" || error.code === "stale-base"))
         ? error.code
@@ -2074,7 +2196,7 @@ export async function runTaskActor<T>(
     if (error instanceof CommitMessageError) next = error.message;
   }
   const timedOut = mode !== "verification" && observed.outcome === "timed-out";
-  if (mode !== "verification") {
+  if (mode !== "verification" && failure !== "stale-task-stage") {
     if (observed.code) failure = observed.code;
     else if (timedOut) failure = "timed-out";
     else if (

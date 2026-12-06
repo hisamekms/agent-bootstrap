@@ -1528,7 +1528,7 @@ for (const scenario of [
         ["error", "error", "error"],
       ],
       boundary: ["check", "credential-leak", ["error", "skipped"]],
-      "scan-incomplete": ["check", "credential-leak", ["error"]],
+      "scan-incomplete": ["check", "scan-incomplete", ["error"]],
       "no-gates": ["check", "no-gates", ["passed"]],
       host: ["check", "host-check-required", ["skipped"]],
     }[scenario];
@@ -1879,7 +1879,10 @@ for (const refusal of ["configured", "incomplete"] as const)
     const conductor = await implement(f);
     await conductor.tick();
     assert.equal(f.stage().stage, "check");
-    assert.equal(f.stage().holdReason, "credential-leak");
+    assert.equal(
+      f.stage().holdReason,
+      refusal === "incomplete" ? "scan-incomplete" : "credential-leak",
+    );
     assert.ok(scanned);
     const audit = f.store
       .listEvents({ subjectId: f.taskId, limit: 5 })
