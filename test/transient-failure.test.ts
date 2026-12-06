@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -13,6 +14,13 @@ import {
   readTransientNetworkEvidence,
   type StageFailure,
 } from "../src/transient-failure.ts";
+
+const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
+  Database: new (filename: string) => {
+    query(sql: string): { run(...bindings: string[]): unknown };
+    close(): void;
+  };
+};
 
 const end = Date.parse("2026-12-06T12:00:00.000Z");
 const at = (ms: number) => new Date(ms).toISOString();
@@ -69,6 +77,11 @@ test("classifies an allowed DNS SERVFAIL in the end window using only host evide
     noMatch,
   );
   assert.deepEqual(classify([{ ...dns, responseCode: "NXDOMAIN" }]), noMatch);
+  assert.deepEqual(classify([{ ...dns, reasonCode: "public-https" }]), noMatch);
+  assert.equal(
+    classify([{ ...dns, reasonCode: "host-service" }]).kind,
+    "network-transient",
+  );
   assert.deepEqual(
     classify([{ ...dns, recordedAt: at(end - 30_001) }]),
     noMatch,
@@ -94,6 +107,8 @@ test("excludes non-failures, coded failures, timeouts, and terminal failure clas
         "credential-leak",
         "path-violation",
         "timeout",
+        "overloaded",
+        "rate-limited",
       ] as const
     ).map((failureClass) => ({ failureClass })),
   ])
@@ -101,6 +116,11 @@ test("excludes non-failures, coded failures, timeouts, and terminal failure clas
       classify([dns], { ...failed, ...mutation }),
       expected,
       JSON.stringify(mutation),
+    );
+  for (const failureClass of [undefined, "unknown", "exit-nonzero"] as const)
+    assert.equal(
+      classify([dns], { ...failed, failureClass }).kind,
+      "network-transient",
     );
 });
 
@@ -160,7 +180,6 @@ test("correlates provider failures with the earlier allow decision in the same s
     });
   }
   for (const events of [
-    [finished],
     [{ ...decided, channel: "egress" as const }, finished],
     [
       {
@@ -170,7 +189,6 @@ test("correlates provider failures with the earlier allow decision in the same s
       },
       finished,
     ],
-    [decided, { ...finished, sandboxId: `bootstrap-${randomUUID()}` }],
     [decided, { ...finished, recordedAt: at(end - 30_001) }],
     [decided, { ...finished, result: "refused" as const }],
     [
@@ -203,6 +221,15 @@ test("quarantine, mismatched invocation, and unreadable evidence fail closed", (
     quarantined,
   );
   const unreadable = { kind: "not-transient", reason: "audit-unreadable" };
+  assert.deepEqual(classify([dns, finished]), unreadable);
+  assert.deepEqual(
+    classify([
+      dns,
+      decided,
+      { ...finished, sandboxId: `bootstrap-${randomUUID()}` },
+    ]),
+    unreadable,
+  );
   assert.deepEqual(
     classifyTransientFailure(failed, undefined, end),
     unreadable,
@@ -251,31 +278,114 @@ test("reads one invocation from a real read-only audit database", (t) => {
   }
 });
 
-test("missing, closed, and over-limit audits supply no retry evidence", (t) => {
+test("missing and closed audits supply no retry evidence", (t) => {
   assert.equal(
     readTransientNetworkEvidence(undefined, invocationId, false),
     undefined,
   );
   const audit = new SqliteAudit(auditFixture(t));
-  try {
-    for (let i = 0; i < 1024; i++)
-      audit.appendDnsQuery({ ...dnsInput, queryId: randomUUID() });
-    assert.equal(
-      readTransientNetworkEvidence(audit, invocationId, false)?.events.length,
-      1024,
-    );
-    audit.appendDnsQuery(dnsInput);
-    assert.equal(
-      readTransientNetworkEvidence(audit, invocationId, false),
-      undefined,
-    );
-  } finally {
-    audit.close();
-  }
+  audit.close();
   assert.equal(
     readTransientNetworkEvidence(audit, invocationId, false),
     undefined,
   );
+});
+
+test("reads failures in a bounded audit tail and retrieves an older decision", (t) => {
+  const audit = new SqliteAudit(auditFixture(t));
+  t.after(() => audit.close());
+  const {
+    sequence: _sequence,
+    recordedAt: _recordedAt,
+    phase: _phase,
+    protocol: _protocol,
+    ...grant
+  } = decided;
+  const {
+    sequence: _finishSequence,
+    recordedAt: _finishAt,
+    phase: _finishPhase,
+    protocol: _finishProtocol,
+    ...outcome
+  } = finished;
+  const noFailure = { ...dnsInput, responseCode: "NOERROR" } as const;
+  try {
+    t.mock.timers.enable({ apis: ["Date"], now: end - 40_000 });
+    audit.appendNetwork(grant);
+    for (let i = 0; i < 1024; i++)
+      audit.appendDnsQuery({ ...noFailure, queryId: randomUUID() });
+    t.mock.timers.setTime(end - 2_000);
+    audit.appendNetworkFinished(outcome);
+    const evidence = readTransientNetworkEvidence(audit, invocationId, false);
+    assert.equal(evidence?.events.length, 1025);
+    assert.deepEqual(classifyTransientFailure(failed, evidence, end), {
+      kind: "network-transient",
+      evidence: {
+        servfail: 0,
+        connectFailed: 1,
+        idleTimeouts: 0,
+        window: { fromMs: end - 30_000, toMs: end },
+      },
+    });
+    assert.deepEqual(classifyTransientFailure(failed, evidence, end - 10_000), {
+      kind: "not-transient",
+      reason: "audit-unreadable",
+    });
+
+    const quarantinedId = randomUUID();
+    t.mock.timers.setTime(end - 40_000);
+    audit.appendNetwork({ ...grant, invocationId: quarantinedId });
+    for (let i = 0; i < 1024; i++)
+      audit.appendDnsQuery({
+        ...noFailure,
+        invocationId: quarantinedId,
+        queryId: randomUUID(),
+      });
+    t.mock.timers.setTime(end - 2_000);
+    audit.appendNetworkFinished({
+      ...outcome,
+      invocationId: quarantinedId,
+      endReason: "audit-failure",
+    });
+    assert.deepEqual(
+      classifyTransientFailure(
+        failed,
+        readTransientNetworkEvidence(audit, quarantinedId, false),
+        end,
+      ),
+      { kind: "not-transient", reason: "gateway-quarantined" },
+    );
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("an orphan finish in the audit window invalidates even good DNS evidence", (t) => {
+  const filename = auditFixture(t);
+  const audit = new SqliteAudit(filename);
+  t.after(() => audit.close());
+  const raw = new Database(filename);
+  try {
+    raw
+      .query(
+        `INSERT INTO network_events (
+      recorded_at, invocation_id, sandbox_id, flow_id, phase, protocol,
+      result, end_reason, bytes_sent, bytes_received, duration_ms
+    ) VALUES (?, ?, ?, ?, 'finished', 'tcp', 'connect-failed', 'error', 0, 0, 0)`,
+      )
+      .run(at(end), invocationId, sandboxId, randomUUID());
+    t.mock.timers.enable({ apis: ["Date"], now: end });
+    audit.appendDnsQuery(dnsInput);
+    const evidence = readTransientNetworkEvidence(audit, invocationId, false);
+    assert.equal(evidence?.events.length, 2);
+    assert.deepEqual(classifyTransientFailure(failed, evidence, end), {
+      kind: "not-transient",
+      reason: "audit-unreadable",
+    });
+  } finally {
+    raw.close();
+    t.mock.timers.reset();
+  }
 });
 
 test("retry policy schedules two waits and caps cumulative waiting across stages", () => {
@@ -319,4 +429,16 @@ test("the host pause waits for a successful probe and doubles failed probe delay
     await probeNetworkPause(state, state.probeAt, async () => true),
     null,
   );
+});
+
+test("network pause helpers reject non-finite timestamps before probing", async () => {
+  for (const now of [NaN, Infinity, -Infinity]) {
+    assert.throws(() => pauseForNetwork(now), RangeError);
+    await assert.rejects(
+      probeNetworkPause(pauseForNetwork(0), now, () =>
+        assert.fail("invalid time must not reach the probe"),
+      ),
+      RangeError,
+    );
+  }
 });

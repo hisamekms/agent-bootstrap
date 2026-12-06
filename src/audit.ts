@@ -2550,18 +2550,61 @@ export class SqliteAudit implements AuditSink {
     }));
   }
 
-  /** Read one invocation's network evidence or fail if it exceeds the bound. */
-  readNetworkEvents(id: string): NetworkEvent[] {
+  /** Read the last 1024 events and up to 1024 earlier connection decisions. */
+  readNetworkEvents(id: string): {
+    events: NetworkEvent[];
+    coveredAfterMs?: number;
+  } {
     const validated = invocationId(id);
     return this.#readSnapshot(() => {
       if (this.#version < 5) throw new AuditStoreError("read-failed");
-      const rows = this.#database
+      const events = this.#database
         .query(
-          "SELECT * FROM network_events WHERE invocation_id = ? LIMIT 1025",
+          "SELECT * FROM network_events WHERE invocation_id = ? ORDER BY sequence DESC LIMIT 1024",
         )
-        .all(validated);
-      if (rows.length > 1024) throw new AuditStoreError("read-failed");
-      return rows.map(parseNetworkRow).sort((a, b) => a.sequence - b.sequence);
+        .all(validated)
+        .map(parseNetworkRow);
+      const oldest = events.at(-1);
+      let coveredAfterMs: number | undefined;
+      if (events.length === 1024 && oldest) {
+        // A wall-clock adjustment can put older sequences inside the window.
+        // Check omitted timestamps without loading the omitted events.
+        const { newest_omitted: newestOmitted } = record(
+          this.#database
+            .query(
+              `SELECT MAX(unixepoch(recorded_at, 'subsec')) AS newest_omitted
+               FROM network_events WHERE invocation_id = ? AND sequence < ?`,
+            )
+            .get(validated, oldest.sequence),
+        );
+        if (typeof newestOmitted === "number")
+          coveredAfterMs = Math.max(
+            Date.parse(oldest.recordedAt),
+            Math.round(newestOmitted * 1000),
+          );
+      }
+
+      const decisions = new Set(
+        events.filter((event) => event.phase === "decided").map(connectionKey),
+      );
+      const supplemental: NetworkEvent[] = [];
+      for (const event of events) {
+        if (event.phase !== "finished" || decisions.has(connectionKey(event)))
+          continue;
+        const row = this.#database
+          .query(
+            `SELECT * FROM network_events WHERE invocation_id = ? AND sandbox_id = ?
+             AND flow_id = ? AND phase = 'decided' AND sequence < ?`,
+          )
+          .get(validated, event.sandboxId, event.connectionId, event.sequence);
+        if (row) supplemental.push(parseNetworkRow(row));
+      }
+      return {
+        events: [...events, ...supplemental].sort(
+          (a, b) => a.sequence - b.sequence,
+        ),
+        ...(coveredAfterMs !== undefined && { coveredAfterMs }),
+      };
     });
   }
 

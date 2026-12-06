@@ -14,6 +14,8 @@ interface NetworkAuditEvidence {
   /** Trusted gateway state for the invocation, including audit health. */
   readonly gatewayQuarantined: boolean | undefined;
   readonly events: readonly NetworkEvent[];
+  /** A truncated tail covers windows starting strictly after this time. */
+  readonly coveredAfterMs?: number;
 }
 
 export type TransientFailure =
@@ -35,14 +37,12 @@ export type TransientFailure =
         | "no-network-failure";
     };
 
-const excludedFailures = new Set<StageFailure["failureClass"]>([
-  "auth",
-  "usage-limit",
-  "prompt-too-long",
-  "max-turns",
-  "credential-leak",
-  "path-violation",
-  "timeout",
+// Actor diagnostics can classify overloaded and rate-limited from agent output.
+// Leave those classes outside the host network-evidence retry policy.
+const eligibleFailures = new Set<StageFailure["failureClass"]>([
+  undefined,
+  "unknown",
+  "exit-nonzero",
 ]);
 const tailWindowMs = 30_000;
 
@@ -55,7 +55,7 @@ export function classifyTransientFailure(
     failure.outcome !== "failed" ||
     failure.runCode != null ||
     failure.timedOut !== false ||
-    excludedFailures.has(failure.failureClass)
+    !eligibleFailures.has(failure.failureClass)
   )
     return { kind: "not-transient", reason: "ineligible-failure" };
 
@@ -68,7 +68,10 @@ export function classifyTransientFailure(
   if (audit.gatewayQuarantined)
     return { kind: "not-transient", reason: "gateway-quarantined" };
 
-  const providerFlows = new Map<string, number>();
+  const decisions = new Map<
+    string,
+    Extract<NetworkEvent, { phase: "decided" }>
+  >();
   const flowKey = (
     event: Extract<NetworkEvent, { phase: "decided" | "finished" }>,
   ) => `${event.sandboxId}/${event.connectionId}`;
@@ -80,15 +83,15 @@ export function classifyTransientFailure(
       return { kind: "not-transient", reason: "audit-unreadable" };
     if (event.phase === "finished" && event.endReason === "audit-failure")
       return { kind: "not-transient", reason: "gateway-quarantined" };
-    if (
-      event.phase === "decided" &&
-      event.decision === "allow" &&
-      event.channel === "provider-egress"
-    )
-      providerFlows.set(flowKey(event), event.sequence);
+    if (event.phase === "decided") decisions.set(flowKey(event), event);
   }
 
   const window = { fromMs: endedAtMs - tailWindowMs, toMs: endedAtMs };
+  if (
+    audit.coveredAfterMs !== undefined &&
+    !(audit.coveredAfterMs < window.fromMs)
+  )
+    return { kind: "not-transient", reason: "audit-unreadable" };
   let servfail = 0;
   let connectFailed = 0;
   let idleTimeouts = 0;
@@ -98,12 +101,17 @@ export function classifyTransientFailure(
     if (
       event.phase === "dns" &&
       event.decision === "allow" &&
+      (event.reasonCode === "allowlisted-host" ||
+        event.reasonCode === "host-service") &&
       event.responseCode === "SERVFAIL"
     )
       servfail++;
     if (event.phase !== "finished") continue;
-    const decision = providerFlows.get(flowKey(event));
-    if (decision === undefined || decision >= event.sequence) continue;
+    const decision = decisions.get(flowKey(event));
+    if (!decision || decision.sequence >= event.sequence)
+      return { kind: "not-transient", reason: "audit-unreadable" };
+    if (decision.decision !== "allow" || decision.channel !== "provider-egress")
+      continue;
     if (event.endReason === "idle-timeout") idleTimeouts++;
     else if (event.result === "connect-failed" || event.result === "timeout")
       connectFailed++;
@@ -118,8 +126,8 @@ export function classifyTransientFailure(
 }
 
 /**
- * Query the host's open audit store without reopening or scanning the database.
- * An unreadable, invalid, or over-limit snapshot supplies no evidence.
+ * Query one invocation in the open audit store. The query may scan matching
+ * rows, but only loads a bounded tail and its matching connection decisions.
  */
 export function readTransientNetworkEvidence(
   audit: Pick<SqliteAudit, "readNetworkEvents"> | undefined,
@@ -131,7 +139,7 @@ export function readTransientNetworkEvidence(
     return {
       invocationId,
       gatewayQuarantined,
-      events: audit.readNetworkEvents(invocationId),
+      ...audit.readNetworkEvents(invocationId),
     };
   } catch {
     return undefined;
@@ -165,21 +173,25 @@ export interface NetworkPause {
   readonly probeAt: number;
 }
 
-/** Keep one pause per host. Stage retry budgets are independent of this state. */
+/** Keep one pause per host, independent of stage retry budgets. Throws for non-finite now. */
 export function pauseForNetwork(
   now: number,
   previous?: NetworkPause,
 ): NetworkPause {
+  if (!Number.isFinite(now))
+    throw new RangeError("Network pause time must be finite");
   const waitMs = previous ? Math.min(2 * previous.waitMs, waitCapMs) : 15_000;
   return { waitMs, probeAt: now + waitMs };
 }
 
-/** The caller supplies a host-side resolution probe for its provider name. */
+/** Probe the provider from the host. Rejects non-finite now before probing. */
 export async function probeNetworkPause(
   pause: NetworkPause,
   now: number,
   probe: () => boolean | Promise<boolean>,
 ): Promise<NetworkPause | null> {
+  if (!Number.isFinite(now))
+    throw new RangeError("Network pause time must be finite");
   if (now < pause.probeAt) return pause;
   try {
     if (await probe()) return null;

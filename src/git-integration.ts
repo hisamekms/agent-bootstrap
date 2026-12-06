@@ -11,6 +11,8 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
+import type { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import {
   InstructionLayerError,
   type InstructionFile,
@@ -32,6 +34,8 @@ export type GitIntegrationCode =
   | "unsafe-snapshot-git-entry"
   | "snapshot-too-large"
   | "invalid-object"
+  | "invalid-ancestry"
+  | "unsupported-git-version"
   | "invalid-candidate"
   | "stale-base"
   | "ambiguous-update"
@@ -51,7 +55,11 @@ export class GitIntegrationError extends Error {
   readonly code: GitIntegrationCode;
   readonly cleanupFailed: boolean;
 
-  constructor(code: GitIntegrationCode, cleanupFailed = false) {
+  constructor(
+    code: GitIntegrationCode,
+    cleanupFailed = false,
+    options?: ErrorOptions,
+  ) {
     const next =
       code === "unsafe-input-symlink"
         ? unsafeInputSymlinkNext
@@ -60,6 +68,7 @@ export class GitIntegrationError extends Error {
           : undefined;
     super(
       `Local Git integration: ${code}${cleanupFailed ? "; cleanup failed" : ""}${next ? `. ${next}` : ""}`,
+      options,
     );
     this.name = "GitIntegrationError";
     this.code = code;
@@ -215,34 +224,44 @@ const gitEnv: Record<string, string> = {
   GIT_COMMITTER_DATE: "2000-01-01T00:00:00Z",
 };
 
+type LocalGitOptions = {
+  gitDir?: string;
+  cwd: string;
+  env?: Record<string, string>;
+  maxBuffer?: number;
+  timeout?: number;
+};
+
+function localGitArgs(args: readonly string[], gitDir: string | undefined) {
+  return [
+    ...(gitDir ? [`--git-dir=${gitDir}`] : []),
+    "--no-pager",
+    ...gitConfigArgs,
+    ...args,
+  ];
+}
+
+function localGitProcessOptions(options: LocalGitOptions) {
+  return {
+    cwd: options.cwd,
+    env: { ...gitEnv, ...options.env },
+    timeout: options.timeout ?? 10_000,
+    killSignal: "SIGKILL" as const,
+  };
+}
+
 /** Run host-controlled Git arguments with the integration environment. */
 export function runLocalGit(
   binary: string,
   args: readonly string[],
-  options: {
-    gitDir?: string;
-    cwd: string;
-    env?: Record<string, string>;
-    input?: Uint8Array;
-    maxBuffer?: number;
-    timeout?: number;
-    allowExitOne?: boolean;
-  },
+  options: LocalGitOptions & { input?: Uint8Array; allowExitOne?: boolean },
 ): Promise<{ stdout: Buffer; exitCode: 0 | 1 }> {
   return new Promise((resolve, reject) => {
     const child = execFile(
       binary,
-      [
-        ...(options.gitDir ? [`--git-dir=${options.gitDir}`] : []),
-        "--no-pager",
-        ...gitConfigArgs,
-        ...args,
-      ],
+      localGitArgs(args, options.gitDir),
       {
-        cwd: options.cwd,
-        env: { ...gitEnv, ...options.env },
-        timeout: options.timeout ?? 10_000,
-        killSignal: "SIGKILL",
+        ...localGitProcessOptions(options),
         maxBuffer: options.maxBuffer ?? outputLimit,
         encoding: "buffer",
       },
@@ -267,6 +286,83 @@ export function runLocalGit(
     });
     child.stdin?.end(options.input ? Buffer.from(options.input) : undefined);
   });
+}
+
+/** Consume a Git command's output incrementally and require a clean exit. */
+export async function streamLocalGit<T>(
+  binary: string,
+  args: readonly string[],
+  options: LocalGitOptions & { allowExitOne?: boolean },
+  consume: (stdout: Readable) => Promise<T>,
+): Promise<{ output: T; exitCode: 0 | 1 }> {
+  const child = spawn(binary, localGitArgs(args, options.gitDir), {
+    ...localGitProcessOptions(options),
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  const closed = new Promise<0 | 1>((resolve, reject) => {
+    child.once("error", () => reject(new GitIntegrationError("git-failed")));
+    child.once("close", (code) =>
+      code === 0 || (options.allowExitOne && code === 1)
+        ? resolve(code)
+        : reject(new GitIntegrationError("git-failed")),
+    );
+  });
+  const operations = [
+    closed,
+    Promise.resolve().then(() => consume(child.stdout)),
+  ] as const;
+  try {
+    const [exitCode, output] = await Promise.all(operations);
+    return { output, exitCode };
+  } catch (error) {
+    child.kill("SIGKILL");
+    child.stdout.destroy();
+    await Promise.allSettled(operations);
+    if (error instanceof GitIntegrationError) throw error;
+    throw new GitIntegrationError("git-failed");
+  }
+}
+
+/** Stream Git output into another Git command and require both to succeed. */
+export async function pipeLocalGit(
+  binary: string,
+  sourceArgs: readonly string[],
+  sinkArgs: readonly string[],
+  options: LocalGitOptions,
+): Promise<Buffer> {
+  const sinkDone = Promise.withResolvers<Buffer>();
+  const sink = execFile(
+    binary,
+    localGitArgs(sinkArgs, options.gitDir),
+    {
+      ...localGitProcessOptions(options),
+      maxBuffer: options.maxBuffer ?? outputLimit,
+      encoding: "buffer",
+    },
+    (error, stdout) =>
+      error
+        ? sinkDone.reject(new GitIntegrationError("git-failed"))
+        : sinkDone.resolve(stdout),
+  );
+  const streamed = streamLocalGit(
+    binary,
+    sourceArgs,
+    options,
+    async (stdout) => {
+      const [result] = await Promise.all([
+        sinkDone.promise,
+        pipeline(stdout, sink.stdin!),
+      ]);
+      return result;
+    },
+  );
+  try {
+    return (await streamed).output;
+  } catch (error) {
+    sink.kill("SIGKILL");
+    await Promise.allSettled([sinkDone.promise]);
+    throw error;
+  }
 }
 
 const pathLimit = 4096;
@@ -354,7 +450,7 @@ function sparsePath(value: unknown): string {
   return text;
 }
 
-function commitMessage(
+export function commitMessage(
   value: unknown,
   limit = CANDIDATE_COMMIT_MESSAGE_LIMIT,
 ): Buffer {

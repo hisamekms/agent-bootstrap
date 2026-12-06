@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -15,11 +16,21 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { GitIntegrationError } from "../src/git-integration.ts";
 import {
+  carriesMergeQueueApproval,
   decideMergeQueueResult,
   nextMergeQueueEntry,
   prepareMergeQueueCandidate,
   type MergeQueueInput,
+  type MergeQueueResult,
 } from "../src/local-orchestrator/merge-queue.ts";
+
+const message = "Rebased task\n\nCo-authored-by: Test <test@example.invalid>\n";
+const versions = { checkDefinition: "checks-v1", reviewRule: "review-v1" };
+const approvalVersions = {
+  checkDefinitionVersion: versions.checkDefinition,
+  reviewRuleVersion: versions.reviewRule,
+};
+const defaultDecision = { approvals: [], versions };
 
 function fixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "merge-queue-test-"));
@@ -66,6 +77,7 @@ function fixture(t: TestContext) {
       baseMain,
       candidate,
       ontoMain,
+      commitMessage: message,
       ...options,
     });
   return {
@@ -104,18 +116,102 @@ test("rebases a multi-commit Task with the same patch ID and keeps refs and a di
 
   const result = await f.prepare(base, candidate, onto);
   assert.equal(result.result, "clean");
-  assert.match(result.patchIdBefore!, /^[0-9a-f]{40}$/);
+  assert.match(result.patchIdBefore, /^[0-9a-f]{64}$/);
   assert.equal(result.patchIdAfter, result.patchIdBefore);
   assert.equal(result.sameIdentity, true);
   assert.equal(f.git("rev-parse", `${result.rebasedCommit}^`), onto);
   assert.equal(f.git("show", `${result.rebasedCommit}:task`), "task step 1");
   assert.equal(f.git("show", `${result.rebasedCommit}:second`), "task step 2");
   assert.equal(f.git("show", `${result.rebasedCommit}:upstream`), "main");
-  assert.deepEqual(decideMergeQueueResult(result), {
-    next: "check",
-    carryApprovals: true,
+  assert.equal(
+    f.git("show", "-s", "--format=%B", result.rebasedCommit),
+    message.trimEnd(),
+  );
+  const approval = {
+    kind: "review",
+    head: candidate,
+    base,
+    patchId: result.patchIdBefore,
+    ...approvalVersions,
+  };
+  const stale = { ...approval, kind: "check", patchId: "stale" };
+  assert.deepEqual(
+    decideMergeQueueResult(result, {
+      approvals: [approval],
+      versions,
+      carries: carriesMergeQueueApproval,
+    }),
+    { next: "check", carriedApprovals: [approval], rerunGateChecks: true },
+  );
+  assert.deepEqual(
+    decideMergeQueueResult(result, {
+      approvals: [approval, stale],
+      versions,
+      carries: carriesMergeQueueApproval,
+    }),
+    { next: "review", carriedApprovals: [], rerunGateChecks: true },
+  );
+  assert.deepEqual(
+    decideMergeQueueResult(result, {
+      approvals: [approval],
+      versions,
+    }),
+    { next: "review", carriedApprovals: [], rerunGateChecks: true },
+  );
+  assert.deepEqual(decideMergeQueueResult(result, defaultDecision), {
+    next: "review",
+    carriedApprovals: [],
     rerunGateChecks: true,
   });
+  const currentApproval = {
+    ...approval,
+    base: result.ontoMain,
+    head: result.rebasedCommit,
+    patchId: result.patchIdAfter,
+  };
+  const currentApprovals = [
+    currentApproval,
+    { ...currentApproval, kind: "check" },
+  ];
+  assert.deepEqual(
+    decideMergeQueueResult(result, {
+      approvals: currentApprovals,
+      versions,
+    }),
+    {
+      next: "check",
+      carriedApprovals: currentApprovals,
+      rerunGateChecks: true,
+    },
+  );
+  for (const staleApproval of [
+    { ...currentApproval, base },
+    { ...currentApproval, head: candidate },
+  ]) {
+    assert.deepEqual(
+      decideMergeQueueResult(result, { approvals: [staleApproval], versions }),
+      { next: "review", carriedApprovals: [], rerunGateChecks: true },
+    );
+  }
+  for (const changedVersions of [
+    { ...versions, checkDefinition: "checks-v2" },
+    { ...versions, reviewRule: "review-v2" },
+  ]) {
+    const options = { approvals: [currentApproval], versions: changedVersions };
+    const review = {
+      next: "review",
+      carriedApprovals: [],
+      rerunGateChecks: true,
+    };
+    assert.deepEqual(decideMergeQueueResult(result, options), review);
+    assert.deepEqual(
+      decideMergeQueueResult(result, {
+        ...options,
+        carries: carriesMergeQueueApproval,
+      }),
+      review,
+    );
+  }
   assert.equal(f.git("symbolic-ref", "HEAD"), "refs/heads/main");
   assert.equal(f.git("status", "--porcelain=v1"), status);
   assert.equal(f.git("show", ":task"), "user's staged edit");
@@ -147,24 +243,41 @@ test("partial and complete upstream absorption change approval identity", async 
   assert.ok(partial.patchIdBefore);
   assert.ok(partial.patchIdAfter);
   assert.equal(partial.sameIdentity, false);
-  assert.deepEqual(decideMergeQueueResult(partial), {
-    next: "implement",
-    carryApprovals: false,
-    rerunGateChecks: false,
-    collision: "patch-identity-changed",
-  });
+  const options = {
+    approvals: [
+      {
+        kind: "review",
+        base: partial.ontoMain,
+        head: partial.rebasedCommit,
+        patchId: partial.patchIdAfter,
+        ...approvalVersions,
+      },
+    ],
+    versions,
+  };
+  const review = {
+    next: "review",
+    carriedApprovals: [],
+    rerunGateChecks: true,
+  };
+  assert.deepEqual(decideMergeQueueResult(partial, options), review);
+  assert.deepEqual(
+    decideMergeQueueResult(partial, {
+      ...options,
+      carries: carriesMergeQueueApproval,
+    }),
+    review,
+  );
 
   f.write("second", "second\n");
   const absorbed = f.commit("absorbed second");
   const complete = await f.prepare(base, candidate, absorbed);
-  assert.equal(complete.result, "clean");
-  assert.equal(complete.rebasedCommit, absorbed);
-  assert.equal(complete.patchIdAfter, null);
-  assert.equal(complete.sameIdentity, false);
+  assert.deepEqual(complete, { result: "already-applied", ontoMain: absorbed });
+  assertNoOp(complete);
   assert.deepEqual(readdirSync(f.stagingRoot), []);
 });
 
-test("an upstream rename that collides in stable patch ID still invalidates approvals", async (t) => {
+test("an upstream rename invalidates approvals", async (t) => {
   const f = fixture(t);
   f.write("ab", "old line\n");
   const base = f.commit("base");
@@ -177,12 +290,12 @@ test("an upstream rename that collides in stable patch ID still invalidates appr
   const result = await f.prepare(base, candidate, onto);
   assert.equal(result.result, "clean");
   assert.equal(f.git("show", `${result.rebasedCommit}:a b`), "edited line");
-  assert.equal(result.patchIdBefore, result.patchIdAfter);
+  assert.notEqual(result.patchIdBefore, result.patchIdAfter);
   assert.equal(result.sameIdentity, false);
-  assert.equal(decideMergeQueueResult(result).next, "implement");
+  assert.equal(decideMergeQueueResult(result, defaultDecision).next, "review");
 });
 
-test("an initially empty Task delta retains its empty identity on current main", async (t) => {
+test("an initially empty Task delta is a no-op on current main", async (t) => {
   const f = fixture(t);
   const base = f.commit("base");
   f.git("switch", "--quiet", "-c", "task");
@@ -190,13 +303,9 @@ test("an initially empty Task delta retains its empty identity on current main",
   f.git("switch", "--quiet", "main");
   f.write("upstream", "main");
   const onto = f.commit("upstream");
-  assert.deepEqual(await f.prepare(base, candidate, onto), {
-    result: "clean",
-    rebasedCommit: onto,
-    patchIdBefore: null,
-    patchIdAfter: null,
-    sameIdentity: true,
-  });
+  const result = await f.prepare(base, candidate, onto);
+  assert.deepEqual(result, { result: "empty" });
+  assertNoOp(result);
 });
 
 test("reports sorted unique conflict paths including literal whitespace and cleans staging", async (t) => {
@@ -217,13 +326,13 @@ test("reports sorted unique conflict paths including literal whitespace and clea
   assert.deepEqual(result, {
     result: "conflict",
     files: paths.sort(),
+    truncated: false,
     ontoMain: onto,
   });
-  assert.deepEqual(decideMergeQueueResult(result), {
+  assert.deepEqual(decideMergeQueueResult(result, defaultDecision), {
     next: "implement",
-    carryApprovals: false,
+    carriedApprovals: [],
     rerunGateChecks: false,
-    collision: "conflict",
   });
   assert.equal(f.git("status", "--porcelain=v1"), "");
   assert.equal(f.refs(), refs);
@@ -258,6 +367,7 @@ for (const longPaths of [false, true]) {
       Math.floor((256 * 1024) / (Buffer.byteLength(filenames[0]!) + 1)),
     );
     assert.deepEqual(result.files, filenames.slice(0, max));
+    assert.equal(result.truncated, true);
     assert.deepEqual(readdirSync(f.stagingRoot), []);
   });
 }
@@ -328,11 +438,128 @@ test("orders eligible entries by enqueue time and skips busy repositories", () =
     { repository: "b", enqueuedAt: 20, id: "second" },
     { repository: "c", enqueuedAt: 18 },
   ];
-  assert.equal(nextMergeQueueEntry(entries, new Set()), entries[3]);
+  const invalid = [NaN, Infinity, -Infinity].map((enqueuedAt) => ({
+    repository: "invalid",
+    enqueuedAt,
+  }));
+  assert.equal(nextMergeQueueEntry(invalid, new Set()), undefined);
+  assert.equal(
+    nextMergeQueueEntry([...invalid, ...entries], new Set()),
+    entries[3],
+  );
   assert.equal(nextMergeQueueEntry(entries, new Set(["c"])), entries[1]);
   assert.equal(nextMergeQueueEntry(entries, new Set(["c", "b"])), entries[0]);
   assert.equal(
     nextMergeQueueEntry(entries, new Set(["a", "b", "c"])),
     undefined,
   );
+});
+
+function assertNoOp(result: MergeQueueResult) {
+  assert.deepEqual(
+    decideMergeQueueResult(result, {
+      approvals: [
+        {
+          kind: "review",
+          head: "head",
+          base: "base",
+          patchId: "id",
+          ...approvalVersions,
+        },
+      ],
+      versions,
+      carries: () => assert.fail("no-op cannot carry approvals"),
+    }),
+    { next: "no-op", carriedApprovals: [], rerunGateChecks: false },
+  );
+}
+
+test("binds file modes even when upstream only changes the executable bit", async (t) => {
+  const f = fixture(t);
+  f.write("task", "base\n");
+  const base = f.commit("base");
+  f.git("switch", "-c", "task");
+  f.write("task", "candidate\n");
+  const candidate = f.commit("task");
+  f.git("switch", "main");
+  chmodSync(join(f.repository, "task"), 0o755);
+  const onto = f.commit("make task executable");
+  const result = await f.prepare(base, candidate, onto);
+  assert.equal(result.result, "clean");
+  assert.equal(result.sameIdentity, false);
+  assert.match(f.git("ls-tree", result.rebasedCommit, "task"), /^100755 blob /);
+});
+
+test("distinguishes whitespace-only differences in approval identity", async (t) => {
+  const f = fixture(t);
+  f.write("task", "base\n");
+  const base = f.commit("base");
+  f.git("switch", "-c", "task");
+  f.write("task", "new text\n");
+  const candidate = f.commit("task");
+  f.write("task", "new  text\n");
+  const whitespaceCandidate = f.commit("task with different whitespace");
+  const original = await f.prepare(base, candidate, base);
+  const changed = await f.prepare(base, whitespaceCandidate, base);
+  assert.equal(original.result, "clean");
+  assert.equal(changed.result, "clean");
+  assert.notEqual(original.patchIdBefore, changed.patchIdBefore);
+  assert.equal(
+    decideMergeQueueResult(changed, {
+      approvals: [
+        {
+          kind: "review",
+          base,
+          head: candidate,
+          patchId: original.patchIdBefore,
+          ...approvalVersions,
+        },
+      ],
+      versions,
+      carries: carriesMergeQueueApproval,
+    }).next,
+    "review",
+  );
+});
+
+test("rejects unrelated bases on either side of the replay", async (t) => {
+  const f = fixture(t);
+  const root = f.commit("root");
+  const base = f.commit("base");
+  f.git("switch", "-c", "other", root);
+  const other = f.commit("other");
+  for (const [candidate, onto] of [
+    [other, base],
+    [base, other],
+  ] as const)
+    await assert.rejects(f.prepare(base, candidate, onto), {
+      code: "invalid-ancestry",
+    });
+  assert.deepEqual(readdirSync(f.stagingRoot), []);
+});
+
+test("rejects an invalid commit message or Git without verbatim patch ID", async (t) => {
+  const f = fixture(t);
+  const base = f.commit("base");
+  for (const commitMessage of ["", " \n", "with\0nul", "a".repeat(4097)])
+    await assert.rejects(f.prepare(base, base, base, { commitMessage }), {
+      code: "invalid-input",
+    });
+  const gitBinary = join(f.root, "old-git");
+  writeFileSync(gitBinary, '#!/bin/sh\nprintf "git version 2.40.9\\n"\n', {
+    mode: 0o700,
+  });
+  await assert.rejects(f.prepare(base, base, base, { gitBinary }), {
+    code: "unsupported-git-version",
+  });
+});
+
+test("streams a patch larger than the candidate diff buffer limit", async (t) => {
+  const f = fixture(t);
+  const base = f.commit("base");
+  f.write("large", "a".repeat(63).concat("\n").repeat(270_000));
+  const candidate = f.commit("large task");
+  const result = await f.prepare(base, candidate, base);
+  assert.equal(result.result, "clean");
+  assert.equal(result.sameIdentity, true);
 });
