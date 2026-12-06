@@ -23,6 +23,7 @@ import {
   CONCIERGE_ACTION_GROUPS,
   CONCIERGE_ACTION_NAMES,
 } from "./concierge-actions.ts";
+import { CONCIERGE_REFUSAL_REASONS } from "./concierge-refusals.ts";
 import { SIGNAL_BLOCK_REASONS } from "./concierge-terminal.ts";
 import { SCREEN_UNTRUSTED_REASONS } from "./terminal-screen.ts";
 import { safeErrorClass } from "./execution-display.ts";
@@ -305,6 +306,16 @@ function eventFields(kind: unknown, data: Row) {
         action: known(data.action, CONCIERGE_ACTION_NAMES),
         task_id: label(data.taskId),
         call_id: label(data.callId),
+        basis: known(data.basis, CONCIERGE_ACTION_BASES),
+        reason_sha256: label(data.reasonSha256, /^[a-f0-9]{64}$/),
+        reason_length: nonnegativeInteger(data.reasonLength),
+      };
+    case "concierge.action-refused":
+      return {
+        action: known(data.action, CONCIERGE_ACTION_NAMES),
+        task_id: label(data.taskId),
+        call_id: label(data.callId),
+        refusal: known(data.refusal, CONCIERGE_REFUSAL_REASONS),
         basis: known(data.basis, CONCIERGE_ACTION_BASES),
         reason_sha256: label(data.reasonSha256, /^[a-f0-9]{64}$/),
         reason_length: nonnegativeInteger(data.reasonLength),

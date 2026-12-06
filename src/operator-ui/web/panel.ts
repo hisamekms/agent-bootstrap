@@ -1,6 +1,7 @@
 import { memoryPanel } from "./memory-panel.ts";
 import { outputLanguageSetting } from "./output-language-setting.ts";
 import { conciergeActionsPanel } from "./concierge-actions-panel.ts";
+import { CONCIERGE_REFUSAL_LABELS } from "../../local-orchestrator/concierge-refusals.ts";
 import { escapeTerminalControls } from "../../local-orchestrator/display-text.ts";
 import { commitSubjectLimit } from "../../commit-convention.ts";
 import {
@@ -9200,6 +9201,13 @@ function replacementCompare(
       sectionTitle("追加するファイル"),
       ...supersedeFiles(preview, true),
     );
+    if (draft.conciergeRefusal)
+      content.append(
+        textElement(
+          "p",
+          `Concierge は自分で確定せず、あなたに回しました：${CONCIERGE_REFUSAL_LABELS[draft.conciergeRefusal]}`,
+        ),
+      );
     const apply = action(
       "置き換える",
       `compare:${id}:apply`,

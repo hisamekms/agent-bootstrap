@@ -1088,11 +1088,16 @@ test("Only Task detail carries model draft text and failed problem rows carry it
   const validDraft = (supersedeDraft: unknown) =>
     validTaskChanges("task.get", { ...task, supersedeDraft });
   assert.equal(validDraft(draft), true);
+  assert.equal(
+    validDraft({ ...draft, conciergeRefusal: "outside-goal-scope" }),
+    true,
+  );
   assert.equal(validDraft({ addedFiles: [], at: draft.at }), true);
   for (const invalid of [
     true,
     null,
     { ...draft, digest: "unexpected" },
+    { ...draft, conciergeRefusal: "unexpected" },
     { ...draft, at: 1 },
     { ...draft, addedFiles: undefined },
     { ...draft, addedFiles: [1] },
@@ -1347,6 +1352,11 @@ test("Workplace validates Concierge action state, history and stop replies", () 
     { ...view, actions: [{ ...actions[0], basis: "human" }] },
     { ...view, actions: [{ ...actions[0], outcome: "done" }] },
     { ...view, actions: [{ ...actions[0], reason: 1 }] },
+    { ...view, actions: [{ ...actions[0], refusal: "other" }] },
+    {
+      ...view,
+      actions: [{ ...actions[0], code: null, refusal: "human-task" }],
+    },
     { ...view, actions: Array.from({ length: 101 }, () => actions[0]) },
   ])
     assert.equal(validConciergeActions(get, reply), false);

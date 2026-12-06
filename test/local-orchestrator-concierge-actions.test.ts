@@ -18,6 +18,8 @@ import {
   type ConciergeEventChannel,
 } from "../src/local-orchestrator/concierge-events.ts";
 import { dispatchPolicy } from "../src/local-orchestrator/operator-api.ts";
+import { exportOrchestrator } from "../src/local-orchestrator/export.ts";
+import { readdirSync, readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import {
   conciergeCommand,
@@ -35,6 +37,7 @@ import {
 import {
   OrchestratorStoreError,
   type OrchestratorStore,
+  type Origin,
 } from "../src/local-orchestrator/store.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
 
@@ -104,10 +107,13 @@ function fixture(t: TestContext, maxTasks = goalContent.scope.maxTasks) {
   });
   assert.ok(goalId);
   store.recordGoalCommit(goalId, "b".repeat(40), "base");
-  const register = (content: Partial<typeof taskContent> = {}) => {
+  const register = (
+    content: Partial<typeof taskContent> = {},
+    origin: Origin = { kind: "host" },
+  ) => {
     const proposal = store.proposeTask(
       { ...taskContent, ...content, goalId },
-      { kind: "host" },
+      origin,
     );
     if (proposal.status === "registered") return proposal.taskId;
     return store.decide(proposal.id, {
@@ -116,12 +122,13 @@ function fixture(t: TestContext, maxTasks = goalContent.scope.maxTasks) {
       digest: proposal.digest,
     }).taskId!;
   };
-  const failed = (content: Partial<typeof taskContent> = {}) => {
-    const id = register(content);
+  const fail = (id: string) => {
     assert.ok(store.claimTask(id));
     store.failTask(id, "no-changes");
     return id;
   };
+  const failed = (content?: Partial<typeof taskContent>, origin?: Origin) =>
+    fail(register(content, origin));
 
   function connect(overrides: Partial<HostApiOptions> = {}) {
     const requests = new PassThrough();
@@ -164,7 +171,16 @@ function fixture(t: TestContext, maxTasks = goalContent.scope.maxTasks) {
     };
   }
 
-  return { ...state, store, sessionId, goalId, register, failed, connect };
+  return {
+    ...state,
+    store,
+    sessionId,
+    goalId,
+    register,
+    fail,
+    failed,
+    connect,
+  };
 }
 
 function confirmation(store: OrchestratorStore, taskId: string) {
@@ -390,14 +406,14 @@ test("retry_task records the authorization before the retry and refuses notes", 
   });
   await assert.rejects(
     async () => store.retryTask(taskId, 1, channel, "Change the file."),
-    { code: "retry-note-invalid" },
+    { code: "concierge-action-refused", reason: "retry-note-or-beyond-limit" },
   );
   assert.throws(
     () =>
       store.retryTask(taskId, 1, channel, undefined, undefined, {
         confirm: `retry-beyond-limit ${taskId} 1`,
       }),
-    { code: "retry-override-channel" },
+    { code: "concierge-action-refused", reason: "retry-note-or-beyond-limit" },
   );
   // An authorization for another Task or action is refused.
   const other = failed();
@@ -539,7 +555,13 @@ test("withdraw_task withdraws only while other Tasks remain", async (t) => {
       revision: last.revision,
       ...intent,
     }),
-    { isError: true, data: { code: "concierge-action-refused" } },
+    {
+      isError: true,
+      data: {
+        code: "concierge-action-refused",
+        reason: "withdraw-not-cleanup",
+      },
+    },
   );
   assert.equal(store.getTask(second)?.status, "failed");
 });
@@ -576,14 +598,14 @@ test("a withdrawal that ends the Goal stays with the operator in the store", (t)
   });
   assert.throws(
     () => store.withdrawTask(remaining, confirmation(store, remaining), final),
-    { code: "concierge-action-refused" },
+    { code: "concierge-action-refused", reason: "withdraw-not-cleanup" },
   );
   assert.equal(store.getTask(remaining)?.status, "failed");
 });
 
 test("confirm_supersede confirms the Concierge's own draft as a delegated answer", async (t) => {
   const { store, connect, failed, filename, sessionId } = fixture(t);
-  const taskId = failed();
+  const taskId = failed({}, { kind: "actor", actor: "Planner" });
   const caution = failed();
   const review = failed();
   store.recordConciergeActionsSetting(["recovery"]);
@@ -599,10 +621,14 @@ test("confirm_supersede confirms the Concierge's own draft as a delegated answer
   );
   const draft = await client.call("draft_supersede", {
     taskId,
-    description: "Update the build setup",
-    addedFiles: ["package.json"],
+    description: "Cover the second source file",
+    addedFiles: ["src/x/b.ts"],
   });
-  assert.equal(draft.isError, false);
+  assert.partialDeepStrictEqual(draft, {
+    isError: false,
+    data: { conciergeMayConfirm: true },
+  });
+  assert.equal(Object.hasOwn(draft.data, "conciergeRefusal"), false);
   assert.partialDeepStrictEqual(
     await client.call("confirm_supersede", {
       taskId,
@@ -683,10 +709,456 @@ test("confirm_supersede confirms the Concierge's own draft as a delegated answer
         digest: drafted.data.digest,
         ...intent,
       }),
-      { isError: true, data: { code: "concierge-action-refused" } },
+      {
+        isError: true,
+        data: { code: "concierge-action-refused", reason: "human-review-path" },
+      },
     );
     assert.equal(store.getTask(id)?.status, "failed");
   }
+});
+
+test("an outside-scope Concierge draft stays with the operator and records the refusal", async (t) => {
+  const { store, connect, failed, filename, sessionId } = fixture(t);
+  const taskId = failed();
+  const client = connect();
+  const request = { addedPaths: ["docs/a.md"] };
+  const args = { taskId, addedFiles: request.addedPaths };
+  const off = await client.call("draft_supersede", args);
+  assert.equal(off.isError, false);
+  assert.equal(Object.hasOwn(off.data, "conciergeMayConfirm"), false);
+  assert.equal(Object.hasOwn(off.data, "conciergeRefusal"), false);
+
+  store.recordConciergeActionsSetting(["recovery"]);
+  assert.partialDeepStrictEqual(
+    await client.call("draft_supersede", {
+      ...args,
+      description: "Do not change docs/a.md.",
+    }),
+    {
+      isError: false,
+      data: { conciergeMayConfirm: false, conciergeRefusal: "excluded-file" },
+    },
+  );
+  const draft = await client.call("draft_supersede", args);
+  assert.partialDeepStrictEqual(draft, {
+    isError: false,
+    data: {
+      conciergeMayConfirm: false,
+      conciergeRefusal: "outside-goal-scope",
+    },
+  });
+  const failure = await client.call("get_task_failure", { id: taskId });
+  assert.equal(failure.isError, false);
+  assert.equal(Object.hasOwn(failure.data, "conciergeSupersedeRefusal"), false);
+  assert.deepEqual(
+    await client.call("confirm_supersede", {
+      taskId,
+      digest: draft.data.digest,
+      ...intent,
+    }),
+    {
+      isError: true,
+      data: {
+        code: "concierge-action-refused",
+        reason: "outside-goal-scope",
+        message: "The replacement needs paths outside the Goal scope.",
+      },
+    },
+  );
+  const calls = events(store, ["host-api.call"])(filename);
+  assert.partialDeepStrictEqual(calls.at(-1)?.data, {
+    tool: "confirm_supersede",
+    outcome: "error",
+    code: "concierge-action-refused",
+    reason: "outside-goal-scope",
+  });
+  assert.equal(Object.hasOwn(calls.at(-2)?.data, "reason"), false);
+  // The refusal came before authorization, so the host records it for Workplace.
+  const [refused, ...more] = events(store, ["concierge.action-refused"])(
+    filename,
+  );
+  assert.equal(more.length, 0);
+  assert.partialDeepStrictEqual(refused?.data, {
+    origin: { kind: "actor", actor: "Concierge", sessionId },
+    action: "task.supersede",
+    taskId,
+    callId: calls.at(-1)?.data.callId,
+    refusal: "outside-goal-scope",
+    basis: intent.basis,
+    reason: intent.reason,
+  });
+  assert.partialDeepStrictEqual(store.conciergeActionRecords()[0], {
+    action: "task.supersede",
+    taskId,
+    outcome: "denied",
+    code: "concierge-action-refused",
+    refusal: "outside-goal-scope",
+    reason: intent.reason,
+  });
+
+  const { confirm, revision, digest } = store.previewSupersedeTask(
+    taskId,
+    request,
+  );
+  const channel = store.authorizeConciergeAction({
+    sessionId,
+    callId: "direct-supersede",
+    action: "task.supersede",
+    taskId,
+    binding: { confirm, revision, digest },
+    ...intent,
+    basis: "operator-request",
+  });
+  const input = {
+    ...request,
+    confirm,
+    revision,
+    source: "concierge-draft",
+  } as const;
+  await assert.rejects(
+    store.supersedeTask(taskId, { ...input, source: "operator" }, channel),
+    {
+      code: "concierge-action-refused",
+      reason: "not-current-draft",
+    },
+  );
+  await assert.rejects(store.supersedeTask(taskId, input, channel), {
+    code: "concierge-action-refused",
+    reason: "outside-goal-scope",
+  });
+  assert.equal(store.getTask(taskId)?.status, "failed");
+  // A refusal after authorization stays on the authorization's call result.
+  store.recordConciergeActionRefused({
+    sessionId,
+    callId: "direct-supersede",
+    action: "task.supersede",
+    taskId,
+    ...intent,
+    basis: "operator-request",
+    refusal: "outside-goal-scope",
+  });
+  assert.equal(events(store, ["concierge.action-refused"])(filename).length, 1);
+  store.recordApiCall(sessionId, {
+    kind: "call",
+    callId: "direct-supersede",
+    tool: "confirm_supersede",
+    outcome: "error",
+    code: "concierge-action-refused",
+    reason: "outside-goal-scope",
+    durationMs: 1,
+  });
+  assert.partialDeepStrictEqual(store.conciergeActionRecords()[0], {
+    action: "task.supersede",
+    basis: "operator-request",
+    code: "concierge-action-refused",
+    refusal: "outside-goal-scope",
+  });
+  const replacement = await store.supersedeTask(taskId, input, "operator-ui");
+  assert.equal(store.taskRetirement(taskId)?.kind, "superseded");
+  assert.equal(
+    store.getTask(replacement.replacementTaskId)?.status,
+    "registered",
+  );
+});
+
+test("Tasks registered or replaced by the operator stay with the operator", async (t) => {
+  const { store, connect, failed, fail, register } = fixture(t);
+  const human = failed({}, { kind: "operator" });
+  const task = failed();
+  const request = { addedPaths: ["src/x/b.ts"] };
+  const { confirm, revision } = store.previewSupersedeTask(task, request);
+  const { replacementTaskId } = await store.supersedeTask(
+    task,
+    { ...request, confirm, revision, source: "operator" },
+    "operator-ui",
+  );
+  fail(replacementTaskId);
+  const operatorFailure = register({}, { kind: "operator" });
+  assert.ok(store.claimTask(operatorFailure));
+  store.failTask(operatorFailure, "credential-leak");
+  store.recordConciergeActionsSetting(["recovery"]);
+  const client = connect();
+  for (const [taskId, reason] of [
+    [human, "human-task"],
+    [replacementTaskId, "human-task"],
+    [operatorFailure, "operator-only-failure"],
+  ] as const) {
+    assert.partialDeepStrictEqual(
+      await client.call("get_task_failure", { id: taskId }),
+      {
+        isError: false,
+        data: { conciergeSupersedeRefusal: reason },
+      },
+    );
+    const draft = await client.call("draft_supersede", {
+      taskId,
+      addedFiles: [".github/workflows/ci.yml"],
+    });
+    assert.partialDeepStrictEqual(draft, {
+      isError: false,
+      data: { conciergeMayConfirm: false, conciergeRefusal: reason },
+    });
+    assert.partialDeepStrictEqual(
+      await client.call("confirm_supersede", {
+        taskId,
+        digest: draft.data.digest,
+        ...intent,
+      }),
+      { isError: true, data: { code: "concierge-action-refused", reason } },
+    );
+    assert.equal(store.getTask(taskId)?.status, "failed");
+  }
+});
+
+test("the third consecutive Concierge replacement stays with the operator", async (t) => {
+  const { store, connect, failed, fail } = fixture(t);
+  let taskId = failed({}, { kind: "actor", actor: "Planner" });
+  store.recordConciergeActionsSetting(["recovery"]);
+  const client = connect();
+  for (const path of ["src/x/b.ts", "src/x/c.ts"]) {
+    const draft = await client.call("draft_supersede", {
+      taskId,
+      addedFiles: [path],
+    });
+    assert.partialDeepStrictEqual(draft, {
+      isError: false,
+      data: { conciergeMayConfirm: true },
+    });
+    const confirmed = await client.call("confirm_supersede", {
+      taskId,
+      digest: draft.data.digest,
+      ...intent,
+    });
+    assert.equal(confirmed.isError, false, JSON.stringify(confirmed));
+    assert.equal(store.taskRetirement(taskId)?.kind, "superseded");
+    taskId = fail(confirmed.data.replacementTaskId);
+  }
+  assert.partialDeepStrictEqual(
+    await client.call("get_task_failure", { id: taskId }),
+    {
+      isError: false,
+      data: { conciergeSupersedeRefusal: "replacement-limit" },
+    },
+  );
+  const draft = await client.call("draft_supersede", {
+    taskId,
+    addedFiles: ["src/x/d.ts"],
+  });
+  assert.partialDeepStrictEqual(draft, {
+    isError: false,
+    data: { conciergeMayConfirm: false, conciergeRefusal: "replacement-limit" },
+  });
+  assert.partialDeepStrictEqual(
+    await client.call("confirm_supersede", {
+      taskId,
+      digest: draft.data.digest,
+      ...intent,
+    }),
+    {
+      isError: true,
+      data: { code: "concierge-action-refused", reason: "replacement-limit" },
+    },
+  );
+  assert.equal(store.getTask(taskId)?.status, "failed");
+});
+
+// Confirm through the store with an authorized channel, so the write
+// transaction's own check runs without the host API's earlier checks.
+async function storeConfirm(
+  store: OrchestratorStore,
+  sessionId: string,
+  taskId: string,
+  addedPaths: string[],
+  callId: string,
+) {
+  const request = { addedPaths };
+  const preview = store.previewSupersedeTask(taskId, request);
+  store.draftTaskSupersede(taskId, request, sessionId, preview.revision);
+  const channel = store.authorizeConciergeAction({
+    sessionId,
+    callId,
+    action: "task.supersede",
+    taskId,
+    binding: {
+      digest: preview.digest,
+      revision: preview.revision,
+      confirm: preview.confirm,
+    },
+    ...intent,
+    basis: "operator-request",
+  });
+  return store.supersedeTask(
+    taskId,
+    {
+      ...request,
+      confirm: preview.confirm,
+      revision: preview.revision,
+      source: "concierge-draft",
+    },
+    channel,
+  );
+}
+
+test("the store's write check refuses human Tasks and a third Concierge replacement", async (t) => {
+  const { store, failed, fail, sessionId } = fixture(t);
+  store.recordConciergeActionsSetting(["recovery"]);
+  const human = failed({}, { kind: "operator" });
+  await assert.rejects(
+    storeConfirm(store, sessionId, human, ["src/x/b.ts"], "store-human"),
+    { code: "concierge-action-refused", reason: "human-task" },
+  );
+  assert.equal(store.getTask(human)?.status, "failed");
+
+  let taskId = failed({}, { kind: "actor", actor: "Planner" });
+  for (const [index, path] of ["src/x/b.ts", "src/x/c.ts"].entries()) {
+    const { replacementTaskId } = await storeConfirm(
+      store,
+      sessionId,
+      taskId,
+      [path],
+      `store-chain-${index}`,
+    );
+    taskId = fail(replacementTaskId);
+  }
+  await assert.rejects(
+    storeConfirm(store, sessionId, taskId, ["src/x/d.ts"], "store-limit"),
+    { code: "concierge-action-refused", reason: "replacement-limit" },
+  );
+  assert.equal(store.getTask(taskId)?.status, "failed");
+});
+
+test("a replacement that keeps a profile outside the Goal scope stays with the operator", async (t) => {
+  const { store, connect, failed } = fixture(t);
+  const taskId = failed({ profile: "db" }, { kind: "actor", actor: "Planner" });
+  store.recordConciergeActionsSetting(["recovery"]);
+  const client = connect();
+  const draft = await client.call("draft_supersede", {
+    taskId,
+    addedFiles: ["src/x/b.ts"],
+  });
+  assert.partialDeepStrictEqual(draft, {
+    isError: false,
+    data: {
+      conciergeMayConfirm: false,
+      conciergeRefusal: "outside-goal-scope",
+    },
+  });
+  assert.partialDeepStrictEqual(
+    await client.call("confirm_supersede", {
+      taskId,
+      digest: draft.data.digest,
+      ...intent,
+    }),
+    {
+      isError: true,
+      data: { code: "concierge-action-refused", reason: "outside-goal-scope" },
+    },
+  );
+});
+
+test("the Concierge cannot withdraw a Task a human registered", async (t) => {
+  const { store, connect, failed, register, filename, root, sessionId } =
+    fixture(t);
+  const human = failed({}, { kind: "operator" });
+  register({ paths: ["src/x/c.ts"] });
+  store.recordConciergeActionsSetting(["recovery"]);
+  const client = connect();
+  const preview = await client.call("preview_withdraw_task", {
+    taskId: human,
+  });
+  assert.partialDeepStrictEqual(preview, {
+    isError: false,
+    data: { conciergeMayWithdraw: false, goalOutcome: "others-remain" },
+  });
+  assert.partialDeepStrictEqual(
+    await client.call("withdraw_task", {
+      taskId: human,
+      confirm: preview.data.confirm,
+      revision: preview.data.revision,
+      ...intent,
+    }),
+    {
+      isError: true,
+      data: { code: "concierge-action-refused", reason: "human-task" },
+    },
+  );
+  assert.equal(store.getTask(human)?.status, "failed");
+  // The store refuses as well, after an authorization.
+  const channel = store.authorizeConciergeAction({
+    sessionId,
+    callId: "store-withdraw",
+    action: "task.withdraw",
+    taskId: human,
+    binding: confirmation(store, human),
+    ...intent,
+    basis: "operator-request",
+  });
+  assert.throws(
+    () => store.withdrawTask(human, confirmation(store, human), channel),
+    { code: "concierge-action-refused", reason: "human-task" },
+  );
+  assert.partialDeepStrictEqual(
+    store.conciergeActionRecords().find(({ outcome }) => outcome === "denied"),
+    {
+      action: "task.withdraw",
+      taskId: human,
+      outcome: "denied",
+      code: "concierge-action-refused",
+      refusal: "human-task",
+    },
+  );
+
+  // A refusal without a Host API result still reads as denied.
+  const refusal = {
+    sessionId,
+    callId: "no-call-result",
+    action: "task.withdraw",
+    taskId: human,
+    ...intent,
+    basis: "own-judgement",
+    refusal: "human-task",
+  } as const;
+  store.recordConciergeActionRefused(refusal);
+  assert.partialDeepStrictEqual(store.conciergeActionRecords()[0], {
+    basis: "own-judgement",
+    outcome: "denied",
+    code: "concierge-action-refused",
+    refusal: "human-task",
+  });
+  // An ended session's refusals are not recorded.
+  const records = store.conciergeActionRecords().length;
+  store.endSession(sessionId);
+  store.recordConciergeActionRefused({ ...refusal, callId: "ended" });
+  assert.equal(store.conciergeActionRecords().length, records);
+
+  // Export keeps the refusal and the reason's digest, never its text.
+  const analysis = join(root, "analysis");
+  exportOrchestrator(filename, analysis);
+  const directory = join(analysis, "orchestrator", "events");
+  const exported = readdirSync(directory)
+    .filter((name) => name.endsWith(".jsonl"))
+    .map((name) => readFileSync(join(directory, name), "utf8"))
+    .join("");
+  assert.doesNotMatch(exported, new RegExp(intent.reason));
+  const rows = exported
+    .trimEnd()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.partialDeepStrictEqual(
+    rows.find(({ kind }) => kind === "concierge.action-refused"),
+    {
+      action: "task.withdraw",
+      task_id: human,
+      refusal: "human-task",
+      basis: intent.basis,
+      reason_length: intent.reason.length,
+    },
+  );
+  assert.match(
+    rows.find(({ kind }) => kind === "concierge.action-refused").reason_sha256,
+    /^[a-f0-9]{64}$/,
+  );
 });
 
 test("a caller cannot submit a Concierge delegate answer", (t) => {
@@ -896,6 +1368,13 @@ test("the Concierge prompt adds the recovery rules only while recovery is on", (
     /host task-failure signal <id>.*taskFailures\.signalId in that result exactly matches <id>/,
   );
   assert.match(on, /never an operator request or approval/);
+  assert.match(
+    on,
+    /confirm it yourself with confirm_supersede within the Goal scope/,
+  );
+  assert.match(on, /a human registered or replaced the Task/);
+  assert.match(on, /you already replaced it twice in a row/);
+  assert.match(on, /tell the operator the reason and do not retry around it/);
   execFileSync("/bin/sh", ["-n"], { input: on });
 });
 
@@ -1300,7 +1779,13 @@ test("the Concierge leaves stops for the operator to investigate", async (t) => 
         expectedRetries: 0,
         ...intent,
       }),
-      { isError: true, data: { code: "concierge-action-refused" } },
+      {
+        isError: true,
+        data: {
+          code: "concierge-action-refused",
+          reason: "operator-only-failure",
+        },
+      },
       code,
     );
     const preview = (await client.call("preview_withdraw_task", { taskId }))
@@ -1313,7 +1798,13 @@ test("the Concierge leaves stops for the operator to investigate", async (t) => 
         revision: preview.revision,
         ...intent,
       }),
-      { isError: true, data: { code: "concierge-action-refused" } },
+      {
+        isError: true,
+        data: {
+          code: "concierge-action-refused",
+          reason: "operator-only-failure",
+        },
+      },
       code,
     );
     // The store refuses too, even with a recorded authorization.
@@ -1328,7 +1819,7 @@ test("the Concierge leaves stops for the operator to investigate", async (t) => 
     });
     assert.throws(
       () => store.withdrawTask(taskId, confirmation(store, taskId), channel),
-      { code: "concierge-action-refused" },
+      { code: "concierge-action-refused", reason: "operator-only-failure" },
     );
     assert.equal(store.getTask(taskId)?.status, "failed", code);
   }
@@ -1354,7 +1845,13 @@ test("the Concierge withdraws only failed Tasks, so it cannot end a Goal step by
       revision: preview.revision,
       ...intent,
     }),
-    { isError: true, data: { code: "concierge-action-refused" } },
+    {
+      isError: true,
+      data: {
+        code: "concierge-action-refused",
+        reason: "withdraw-not-cleanup",
+      },
+    },
   );
   const channel = store.authorizeConciergeAction({
     sessionId,
@@ -1367,7 +1864,7 @@ test("the Concierge withdraws only failed Tasks, so it cannot end a Goal step by
   });
   assert.throws(
     () => store.withdrawTask(pending, confirmation(store, pending), channel),
-    { code: "concierge-action-refused" },
+    { code: "concierge-action-refused", reason: "withdraw-not-cleanup" },
   );
   assert.equal(store.getTask(pending)?.status, "registered");
   assert.equal(store.getTask(failure)?.status, "failed");
@@ -1402,7 +1899,10 @@ test("confirm_supersede refuses a replacement that keeps a policy loosening", as
       digest: draft.data.digest,
       ...intent,
     }),
-    { isError: true, data: { code: "concierge-action-refused" } },
+    {
+      isError: true,
+      data: { code: "concierge-action-refused", reason: "policy-loosening" },
+    },
   );
   assert.equal(store.getTask(taskId)?.status, "failed");
 });
@@ -1437,7 +1937,10 @@ test("confirm_supersede refuses a replacement that keeps a human-review path", a
       digest: draft.data.digest,
       ...intent,
     }),
-    { isError: true, data: { code: "concierge-action-refused" } },
+    {
+      isError: true,
+      data: { code: "concierge-action-refused", reason: "human-review-path" },
+    },
   );
 });
 

@@ -96,6 +96,10 @@ import {
   type ConciergeActionBasis,
   type ConciergeActionGroup,
 } from "./concierge-actions.ts";
+import {
+  isConciergeRefusalReason,
+  type ConciergeRefusalReason,
+} from "./concierge-refusals.ts";
 import { findSupersedeContradictions } from "./supersede-contradictions.ts";
 import type { HostCheckOutcome } from "./host-check-run.ts";
 import {
@@ -411,6 +415,11 @@ export const SESSION_BASE_TREE_REMOVAL_REASONS = [
 export const snapshotDirectoryId =
   /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 
+export {
+  CONCIERGE_REFUSAL_REASONS,
+  type ConciergeRefusalReason,
+} from "./concierge-refusals.ts";
+
 export class OrchestratorStoreError extends Error {
   readonly code: StoreErrorCode;
   constructor(code: StoreErrorCode, message?: string) {
@@ -424,6 +433,37 @@ export class OrchestratorStoreError extends Error {
     this.code = code;
   }
 }
+
+const conciergeRefusalMessages: Record<ConciergeRefusalReason, string> = {
+  "operator-only-failure": "Only the operator can handle this failure.",
+  "human-task":
+    "Only the operator can replace a Task a human registered or replaced.",
+  "replacement-limit":
+    "Only the operator can confirm a third consecutive Concierge replacement.",
+  "policy-loosening":
+    "Only the operator can confirm a replacement that loosens policy.",
+  "human-review-path":
+    "The replacement includes a path that requires human review.",
+  "excluded-file": "The replacement text appears to exclude a file it adds.",
+  "outside-goal-scope": "The replacement needs paths outside the Goal scope.",
+  "retry-note-or-beyond-limit":
+    "Only the operator can retry with a note or beyond the limit.",
+  "withdraw-not-cleanup":
+    "The Concierge can withdraw only failed Tasks while other Tasks remain in the Goal.",
+  "not-current-draft":
+    "The Concierge can confirm only the current replacement draft.",
+};
+
+export class ConciergeActionRefused extends OrchestratorStoreError {
+  readonly reason: ConciergeRefusalReason;
+  constructor(reason: ConciergeRefusalReason) {
+    super("concierge-action-refused", conciergeRefusalMessages[reason]);
+    this.name = "ConciergeActionRefused";
+    this.reason = reason;
+  }
+}
+
+export const MAX_CONCIERGE_CONSECUTIVE_SUPERSEDES = 2;
 
 export function assertAvailableProposalActor(
   content: GoalContent | TaskContent,
@@ -564,6 +604,21 @@ type TaskScopeDelta = {
   addedPaths: readonly string[];
   outsideGoalScope: readonly string[];
 };
+
+type ConciergeSupersedePreview = {
+  content: TaskContent;
+  scopeDelta: TaskScopeDelta;
+};
+
+export function supersedeDraftRequest(
+  draft: TaskSupersedeDraft,
+): SupersedeTaskInput {
+  return {
+    addedPaths: draft.addedFiles,
+    ...(draft.description !== undefined && { description: draft.description }),
+    ...(draft.acceptance !== undefined && { acceptance: draft.acceptance }),
+  };
+}
 
 export function goalTasksComplete(progress: {
   total: number;
@@ -755,6 +810,7 @@ const eventDataLimits = new Map([
   ["session.memory", MEMORY_STARTUP_BYTES],
   // A reason holds up to 500 characters of model text.
   ["concierge.action-authorized", 8192],
+  ["concierge.action-refused", 8192],
 ]);
 const refsMigration = `
   ALTER TABLE goals ADD COLUMN ref TEXT NOT NULL DEFAULT '';
@@ -2291,6 +2347,7 @@ export class OrchestratorStore {
           tool: string;
           outcome: "ok" | "denied" | "error";
           code: string;
+          reason?: string;
           durationMs: number;
           executionId?: string;
           /** A guest output tail handed to Concierge: references only. */
@@ -5294,6 +5351,8 @@ export class OrchestratorStore {
     override?: TaskRetryOverride,
   ) {
     const beyondLimit = override !== undefined;
+    if (typeof channel !== "string" && (beyondLimit || note !== undefined))
+      throw new ConciergeActionRefused("retry-note-or-beyond-limit");
     if (beyondLimit) {
       if (channel !== "operator-ui")
         throw new OrchestratorStoreError("retry-override-channel");
@@ -5349,9 +5408,6 @@ export class OrchestratorStore {
     beyondLimit: boolean,
   ): TaskRetryReceipt {
     const key = identifier(taskId);
-    // Only the operator may retry beyond the limit or attach an instruction.
-    if (typeof channel !== "string" && (beyondLimit || note !== undefined))
-      throw new OrchestratorStoreError("concierge-action-refused");
     return this.#write((at) => {
       const task = required(this.#task(key));
       const { id, ref } = task;
@@ -5528,8 +5584,8 @@ export class OrchestratorStore {
         (task.status !== "failed" ||
           goalWithdrawalOutcome(current.progress, false) !== "others-remain")
       )
-        throw new OrchestratorStoreError("concierge-action-refused");
-      if (origin.kind === "actor") this.#assertConciergeMayHandle(task);
+        throw new ConciergeActionRefused("withdraw-not-cleanup");
+      if (origin.kind === "actor") this.#assertConciergeMayWithdraw(task);
       this.#setTaskStatus(task.id, "cancelled", "withdrawn", at);
       this.#run("INSERT INTO task_withdrawals VALUES (?, ?)", task.id, at);
       this.#event(at, "task.withdrawn", "task", task.id, { origin });
@@ -5818,6 +5874,18 @@ export class OrchestratorStore {
     );
   }
 
+  conciergeDraftRefusal(taskId: string): ConciergeRefusalReason | undefined {
+    const draft = this.taskSupersedeDraft(taskId);
+    if (!draft) return;
+    let preview: ConciergeSupersedePreview;
+    try {
+      preview = this.previewSupersedeTask(taskId, supersedeDraftRequest(draft));
+    } catch {
+      return;
+    }
+    return this.conciergeSupersedeRefusal(taskId, preview);
+  }
+
   recordTaskScopeRequest(
     taskId: string,
     {
@@ -5937,9 +6005,9 @@ export class OrchestratorStore {
       "source",
     ]) as typeof input;
     const source = taskSupersedeSource(requestedSource);
-    // The Concierge confirms only its own current draft.
+    // The Concierge confirms only the current Concierge draft.
     if (typeof channel !== "string" && source !== "concierge-draft")
-      throw new OrchestratorStoreError("concierge-action-refused");
+      throw new ConciergeActionRefused("not-current-draft");
     const { preview, revision } = this.#read(() =>
       this.#db
         .transaction(() => {
@@ -5977,8 +6045,8 @@ export class OrchestratorStore {
             .get(task.id, revision, preview.digest)
         )
           throw new OrchestratorStoreError("supersede-source-invalid");
-        this.#assertConciergeSupersede(task, preview);
-        this.#assertConciergeMayHandle(task);
+        const refusal = this.#conciergeSupersedeRefusal(task, preview);
+        if (refusal) throw new ConciergeActionRefused(refusal);
       }
       if (
         (source === "concierge-draft" &&
@@ -6007,9 +6075,9 @@ export class OrchestratorStore {
         proposer,
         scope.ok,
       );
-      // The Concierge cannot approve its own loosening of a stricter policy.
+      // Defense in depth: the Concierge cannot approve its own loosening.
       if (origin.kind === "actor" && loosening.length)
-        throw new OrchestratorStoreError("concierge-action-refused");
+        throw new ConciergeActionRefused("policy-loosening");
       const setting: EffectivePolicy =
         policy.source === "invariant"
           ? policy
@@ -8890,6 +8958,63 @@ ${result.tail}`,
     });
   }
 
+  /**
+   * Record a Concierge action the host refused before authorizing it, so
+   * Workplace can show why it stays with the operator. A refusal after the
+   * authorization is already on the authorization's Host API result.
+   */
+  recordConciergeActionRefused(input: {
+    sessionId: string;
+    callId: string;
+    action: ConciergeAction;
+    taskId: string;
+    reason: string;
+    basis: ConciergeActionBasis;
+    refusal: ConciergeRefusalReason;
+  }) {
+    const sessionId = identifier(input.sessionId);
+    const callId = identifier(input.callId);
+    const taskKey = identifier(input.taskId);
+    const { action, reason, basis, refusal } = input;
+    if (!CONCIERGE_ACTIONS[action] || !isConciergeRefusalReason(refusal))
+      throw new ContractError();
+    this.#write((at) => {
+      const task = this.#task(taskKey);
+      // Only an active Concierge session's refusals reach Workplace.
+      if (
+        !task ||
+        !this.#activeConciergeSession(sessionId) ||
+        this.#db
+          .query(
+            `SELECT 1 FROM events WHERE kind = 'concierge.action-authorized'
+               AND session_id = ? AND json_extract(data, '$.callId') = ? LIMIT 1`,
+          )
+          .get(sessionId, callId)
+      )
+        return;
+      this.#event(
+        at,
+        "concierge.action-refused",
+        "actor",
+        "Concierge",
+        {
+          origin: { kind: "actor", actor: "Concierge", sessionId },
+          action,
+          group: CONCIERGE_ACTIONS[action],
+          taskId: task.id,
+          goalId: task.goalId,
+          callId,
+          refusal,
+          basis,
+          reason,
+          reasonSha256: createHash("sha256").update(reason).digest("hex"),
+          reasonLength: Array.from(reason).length,
+        },
+        { sessionId },
+      );
+    });
+  }
+
   /** Resolve the event origin for a Task change and check a Concierge grant. */
   #taskChangeOrigin(
     channel: TaskChangeChannel,
@@ -8934,16 +9059,23 @@ ${result.tail}`,
   }
 
   /** Refuse a Concierge replacement that the operator must confirm. */
-  assertConciergeSupersede(
+  assertConciergeSupersede(taskId: string, preview: ConciergeSupersedePreview) {
+    const refusal = this.conciergeSupersedeRefusal(taskId, preview);
+    if (refusal) throw new ConciergeActionRefused(refusal);
+  }
+
+  conciergeSupersedeRefusal(
     taskId: string,
-    preview: { content: TaskContent; scopeDelta: TaskScopeDelta },
-  ) {
+    preview?: ConciergeSupersedePreview,
+  ): ConciergeRefusalReason | undefined {
     const key = identifier(taskId);
-    this.#read(() => {
-      const task = required(this.#task(key));
-      this.#assertConciergeSupersede(task, preview);
-      this.#assertConciergeMayHandle(task);
-    });
+    return this.#read(() =>
+      this.#db
+        .transaction(() =>
+          this.#conciergeSupersedeRefusal(required(this.#task(key)), preview),
+        )
+        .deferred(),
+    );
   }
 
   /** Refuse a failed Task that only the operator may retry or retire. */
@@ -8952,8 +9084,31 @@ ${result.tail}`,
     this.#read(() => this.#assertConciergeMayHandle(required(this.#task(key))));
   }
 
-  /** A failure that only the operator may retry, replace or withdraw. */
+  /** Refuse a withdrawal that only the operator may make. */
+  assertConciergeMayWithdraw(taskId: string) {
+    const key = identifier(taskId);
+    this.#read(() =>
+      this.#assertConciergeMayWithdraw(required(this.#task(key))),
+    );
+  }
+
+  #assertConciergeMayWithdraw(task: TaskRow) {
+    this.#assertConciergeMayHandle(task);
+    // A Task a human registered or replaced stays with the operator.
+    if (this.#humanTask(task)) throw new ConciergeActionRefused("human-task");
+  }
+
+  #humanTask(task: TaskRow) {
+    const proposal = required(this.#proposal(task.proposalId));
+    return (JSON.parse(proposal.sourceJson) as Origin).kind === "operator";
+  }
+
   #assertConciergeMayHandle(task: TaskRow) {
+    if (this.#operatorOnlyTaskFailure(task))
+      throw new ConciergeActionRefused("operator-only-failure");
+  }
+
+  #operatorOnlyTaskFailure(task: TaskRow) {
     const status = this.#db
       .query<{ code: string | null }>(
         `SELECT json_extract(data, '$.code') AS code FROM events
@@ -8961,36 +9116,74 @@ ${result.tail}`,
            ORDER BY rowid DESC LIMIT 1`,
       )
       .get(task.id);
-    if (operatorOnlyFailure(status?.code))
-      throw new OrchestratorStoreError("concierge-action-refused");
+    return operatorOnlyFailure(status?.code);
   }
 
-  /** Paths, warnings and loosening that keep a replacement with the operator. */
-  #assertConciergeSupersede(
+  #conciergeSupersedeRefusal(
     task: TaskRow,
-    preview: { content: TaskContent; scopeDelta: TaskScopeDelta },
-  ) {
-    const { addedPaths, outsideGoalScope } = preview.scopeDelta;
+    preview?: ConciergeSupersedePreview,
+  ): ConciergeRefusalReason | undefined {
+    if (this.#operatorOnlyTaskFailure(task)) return "operator-only-failure";
+    if (this.#humanTask(task)) return "human-task";
+    // Follow only consecutive Concierge edges, up to the refusal threshold.
+    if (
+      this.#db
+        .query(
+          `WITH RECURSIVE concierge_ancestors(id, depth) AS (
+             SELECT ?1, 0
+             UNION ALL
+             SELECT s.task_id, a.depth + 1 FROM concierge_ancestors a
+             JOIN task_supersessions s ON s.replacement_task_id = a.id
+             JOIN proposals p ON p.id = s.proposal_id
+             WHERE a.depth < ${MAX_CONCIERGE_CONSECUTIVE_SUPERSEDES}
+               AND json_extract(p.source_json, '$.kind') = 'actor'
+               AND json_extract(p.source_json, '$.actor') = 'Concierge'
+           )
+           SELECT 1 FROM concierge_ancestors WHERE depth = ${MAX_CONCIERGE_CONSECUTIVE_SUPERSEDES}`,
+        )
+        .get(task.id)
+    )
+      return "replacement-limit";
+    if (!preview) return;
+
+    const {
+      content,
+      scopeDelta: { addedPaths, outsideGoalScope },
+    } = preview;
+    const goal = this.#activeGoal(task.goalId);
+    const scope = fitsScope(goal, content, this.#taskCount(task.goalId) - 1);
+    // Include loosening of resolved delegation rules as well as policy layers.
+    const { loosening } = this.#taskPolicy(
+      content,
+      goal,
+      { kind: "actor", actor: "Concierge" },
+      scope.ok,
+    );
+    if (loosening.length) return "policy-loosening";
     // Include every path of the replacement, also those carried over.
     const paths = [
-      ...new Set([
-        ...preview.content.paths,
-        ...addedPaths,
-        ...outsideGoalScope,
-      ]),
+      ...new Set([...content.paths, ...addedPaths, ...outsideGoalScope]),
     ];
-    const goal = this.#activeGoal(task.goalId);
     if (
-      requestedLoosening(this.#goalLayers(goal), preview.content.policies ?? {})
-        .length ||
       addedPaths.some(supersedePathNeedsCaution) ||
       (
         this.#readHumanReviewPaths?.matchPaths?.(paths) ??
         matchDefaultHumanReviewPaths(paths)
-      ).length ||
-      findSupersedeContradictions(preview.content, addedPaths).length
+      ).length
     )
-      throw new OrchestratorStoreError("concierge-action-refused");
+      return "human-review-path";
+    if (findSupersedeContradictions(content, addedPaths).length)
+      return "excluded-file";
+    // Paths, profile or actor outside the Goal scope grow the scope. Count
+    // limits stay with #assertSupersedeConstraints.
+    if (
+      outsideGoalScope.length ||
+      (!scope.ok &&
+        scope.reasons.some((reason) =>
+          ["paths", "profile", "actor"].includes(reason),
+        ))
+    )
+      return "outside-goal-scope";
   }
 
   /**
@@ -9313,16 +9506,20 @@ ${result.tail}`,
         .query<{
           id: string;
           at: string;
+          kind: string;
           data: string;
           outcome: string | null;
           code: string | null;
+          refusal: string | null;
           taskRef: string | null;
           goalRef: string | null;
           title: string | null;
         }>(
-          `SELECT a.id, a.at, a.data,
+          `SELECT a.id, a.at, a.kind, a.data,
              json_extract(c.data, '$.outcome') AS outcome,
              json_extract(c.data, '$.code') AS code,
+             coalesce(json_extract(a.data, '$.refusal'),
+               json_extract(c.data, '$.reason')) AS refusal,
              t.ref AS taskRef, g.ref AS goalRef,
              json_extract(t.content_json, '$.title') AS title
            FROM events a
@@ -9331,12 +9528,16 @@ ${result.tail}`,
              AND json_extract(c.data, '$.callId') = json_extract(a.data, '$.callId')
            LEFT JOIN tasks t ON t.id = json_extract(a.data, '$.taskId')
            LEFT JOIN goals g ON g.id = t.goal_id
-           WHERE a.kind = 'concierge.action-authorized'
+           WHERE a.kind IN ('concierge.action-authorized', 'concierge.action-refused')
            ORDER BY a.rowid DESC LIMIT ?`,
         )
         .all(count)
         .map((row) => {
           const data = JSON.parse(row.data) as Record<string, unknown>;
+          // The host refused before authorization: no side effect ran, even
+          // when the Host API result is missing.
+          const refused = row.kind === "concierge.action-refused";
+          const code = refused ? "concierge-action-refused" : row.code;
           return freeze({
             id: row.id,
             at: row.at,
@@ -9348,9 +9549,13 @@ ${result.tail}`,
             title: row.title ?? "",
             basis: data.basis as ConciergeActionBasis,
             reason: String(data.reason),
-            outcome: (row.outcome ?? "pending") as
+            outcome: (refused ? "denied" : (row.outcome ?? "pending")) as
               "ok" | "denied" | "error" | "pending",
-            code: row.code === "ok" ? null : row.code,
+            code: code === "ok" ? null : code,
+            ...(code === "concierge-action-refused" &&
+              isConciergeRefusalReason(row.refusal) && {
+                refusal: row.refusal,
+              }),
           });
         }),
     );

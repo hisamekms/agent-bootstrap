@@ -1614,6 +1614,24 @@ test("Workplace reads Task retirements, replacement links, and change availabili
   ]);
 });
 
+test("Workplace shows why a Concierge draft stays with the operator while recovery is enabled", async () => {
+  using fixture = orchestratorFixture("lo-read-concierge-draft-");
+  const { store, root } = fixture;
+  const id = setup(store).task("Failed");
+  assert.ok(store.claimTask(id));
+  store.failTask(id, "no-changes");
+  const session = store.startSession("Concierge", "test-runtime");
+  store.draftTaskSupersede(id, { addedPaths: ["docs/a.md"] }, session.id);
+  const off = (await readOperatorTask(store, root, id))?.supersedeDraft;
+  assert.ok(off);
+  assert.equal(Object.hasOwn(off, "conciergeRefusal"), false);
+  store.recordConciergeActionsSetting(["recovery"]);
+  assert.partialDeepStrictEqual(
+    (await readOperatorTask(store, root, id))?.supersedeDraft,
+    { conciergeRefusal: "outside-goal-scope", addedFiles: ["docs/a.md"] },
+  );
+});
+
 test("Workplace reads the verification environment next step on every failure surface", () => {
   using fixture = orchestratorFixture("lo-read-failure-guide-");
   const { store } = fixture;

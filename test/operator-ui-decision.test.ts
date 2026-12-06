@@ -8075,6 +8075,11 @@ test("Concierge actions show the audit and stop immediately without accepting a 
     /取り下げ · 領収書のサンプルを整理する · 断られた（concierge-action-refused）/,
   );
   assert.match(withdraw.textContent, /Concierge の判断（Concierge の申告）/);
+  assert.match(
+    withdraw.textContent,
+    /人に回した理由：人の判断が必要な取り下げのため/,
+  );
+  assert.doesNotMatch(retry.textContent, /人に回した理由/);
 
   nextRead = stale.promise;
   const pending = panel.load();
@@ -9389,6 +9394,7 @@ test("replacement requests, takeover, and the row comparison use the task draft"
     acceptance: ["新条件"],
     addedFiles: ["package.json"],
     at: new Date().toISOString(),
+    conciergeRefusal: "excluded-file",
   };
   await host.refresh();
   assert.equal(row().querySelector("button.primary")?.textContent, "案を確認");
@@ -9419,6 +9425,10 @@ test("replacement requests, takeover, and the row comparison use the task draft"
   assert.match(
     row().querySelector(".failure-compare")!.visibleText,
     /禁じています.*グレー・Goal の範囲外.*人の確認が必要/,
+  );
+  assert.match(
+    row().querySelector(".failure-compare")!.visibleText,
+    /Concierge は自分で確定せず、あなたに回しました：説明が追加ファイルを除外しているように見えるため/,
   );
   assert.match(
     row().querySelector(".failure-compare-acceptance")!.visibleText,

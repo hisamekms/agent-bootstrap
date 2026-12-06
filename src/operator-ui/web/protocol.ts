@@ -1,5 +1,9 @@
 import type { ConciergeLifecycleStatus } from "../../local-orchestrator/concierge-recycle.ts";
 import type { ConciergeNoticeCode } from "../../local-orchestrator/concierge-terminal.ts";
+import {
+  isConciergeRefusalReason,
+  type ConciergeRefusalReason,
+} from "../../local-orchestrator/concierge-refusals.ts";
 import type {
   HandoffDue,
   MemoryEntry,
@@ -181,6 +185,8 @@ export interface ConciergeActionRecord {
   reason: string;
   outcome: "ok" | "denied" | "error" | "pending";
   code: string | null;
+  /** Why the host left the action to the operator. */
+  refusal?: ConciergeRefusalReason;
 }
 
 export interface ConciergeActionsView {
@@ -1007,7 +1013,15 @@ function taskText(value: unknown): value is string {
 function validSupersedeDraft(value: unknown) {
   return (
     record(value) &&
-    keys(value, ["description", "acceptance", "addedFiles", "at"]) &&
+    keys(value, [
+      "description",
+      "acceptance",
+      "addedFiles",
+      "at",
+      "conciergeRefusal",
+    ]) &&
+    (!Object.hasOwn(value, "conciergeRefusal") ||
+      isConciergeRefusalReason(value.conciergeRefusal)) &&
     (!Object.hasOwn(value, "description") || taskText(value.description)) &&
     (!Object.hasOwn(value, "acceptance") ||
       textList(value.acceptance, 32, 0, taskText)) &&
@@ -1201,6 +1215,7 @@ function validConciergeAction(value: unknown) {
       "reason",
       "outcome",
       "code",
+      "refusal",
     ]) &&
     typeof value.id === "string" &&
     typeof value.at === "string" &&
@@ -1213,7 +1228,10 @@ function validConciergeAction(value: unknown) {
     choice(value.basis, ["operator-request", "own-judgement"]) &&
     typeof value.reason === "string" &&
     choice(value.outcome, ["ok", "denied", "error", "pending"]) &&
-    (value.code === null || typeof value.code === "string")
+    (value.code === null || typeof value.code === "string") &&
+    (!Object.hasOwn(value, "refusal") ||
+      (value.code === "concierge-action-refused" &&
+        isConciergeRefusalReason(value.refusal)))
   );
 }
 
