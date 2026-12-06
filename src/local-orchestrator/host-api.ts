@@ -121,6 +121,8 @@ const requestMetaLimit = 4 * 1024;
 const mib = 1024 * 1024;
 const waitLimits = { minimum: 1, maximum: 60, default: 30 };
 const inactiveSession = Symbol();
+export const CONCIERGE_RESPONSE_BUDGET_BYTES = 64 * 1024;
+const pageLimit = { minimum: 1, maximum: 200, default: 50 };
 
 export interface ExecutionRequester {
   /** Queue a Planner execution and return its execution ID. */
@@ -174,6 +176,8 @@ function currentInstructionLayers(options: HostApiOptions, refresh = false) {
 
 class LayerOutputTooLarge extends Error {}
 class LayerScanFailed extends Error {}
+class ResponseTooLarge extends Error {}
+class InvalidPageCursor extends ContractError {}
 
 function layerReadError(error: unknown) {
   if (error instanceof LayerOutputTooLarge)
@@ -196,11 +200,111 @@ function schema(
   return { type: "object", properties, required, additionalProperties: false };
 }
 
+function pageInput(input: Record<string, unknown>) {
+  return {
+    limit: Object.hasOwn(input, "limit")
+      ? integer(input.limit, pageLimit.minimum, pageLimit.maximum)
+      : pageLimit.default,
+    cursor: Object.hasOwn(input, "cursor")
+      ? identifier(input.cursor)
+      : undefined,
+  };
+}
+
+function pageMetadata(nextCursor?: string) {
+  return {
+    truncated: nextCursor !== undefined,
+    ...(nextCursor && { nextCursor }),
+  };
+}
+
+type PageRow = { id: string; ref: string | null; status: string };
+type BudgetStub = PageRow & {
+  omitted: { reason: "response-budget"; bytes: number };
+};
+
+function responsePage<Row extends PageRow, Item, Reply>(
+  rows: readonly Row[],
+  { limit, cursor }: ReturnType<typeof pageInput>,
+  project: (row: Row) => Item,
+  reply: (items: (Item | BudgetStub)[], nextCursor?: string) => Reply,
+  goalHeader?: {
+    cursor: string;
+    compactBytes: (nextCursor?: string) => number;
+  },
+): Reply {
+  const previous =
+    cursor === undefined ? -1 : rows.findIndex(({ id }) => id === cursor);
+  if (cursor !== undefined && previous === -1) throw new InvalidPageCursor();
+  const items: (Item | BudgetStub)[] = [];
+  if (goalHeader && rows.length > 0) {
+    const headerOnly = reply([], goalHeader.cursor);
+    if (
+      Buffer.byteLength(JSON.stringify(headerOnly)) >
+      CONCIERGE_RESPONSE_BUDGET_BYTES
+    )
+      return headerOnly;
+  }
+
+  let itemBytes = 0;
+  let nextCursor: string | undefined;
+  const end = Math.min(rows.length, previous + 1 + limit);
+  for (let index = previous + 1; index < end; index++) {
+    const row = rows[index]!;
+    const item = project(row);
+    const bytes = Buffer.byteLength(JSON.stringify(item));
+    const after = index + 1 < rows.length ? row.id : undefined;
+    // The empty array provides the brackets. Entries add their JSON bytes and commas.
+    const envelope = Buffer.byteLength(JSON.stringify(reply([], after)));
+    const separator = items.length > 0 ? 1 : 0;
+    if (
+      envelope + itemBytes + separator + bytes <=
+      CONCIERGE_RESPONSE_BUDGET_BYTES
+    ) {
+      items.push(item);
+      itemBytes += separator + bytes;
+    } else {
+      if (items.length > 0) break;
+      const { id, ref, status } = row;
+      const stub: BudgetStub = {
+        id,
+        ref,
+        status,
+        omitted: { reason: "response-budget", bytes },
+      };
+      if (
+        goalHeader &&
+        (goalHeader.compactBytes(after) + bytes <=
+          CONCIERGE_RESPONSE_BUDGET_BYTES ||
+          envelope + Buffer.byteLength(JSON.stringify(stub)) >
+            CONCIERGE_RESPONSE_BUDGET_BYTES)
+      )
+        return reply([], goalHeader.cursor);
+      items.push(stub);
+      itemBytes += Buffer.byteLength(JSON.stringify(stub));
+    }
+    nextCursor = after;
+  }
+  return reply(items, nextCursor);
+}
+
 const idSchema = {
   type: "string",
   minLength: 1,
   maxLength: 200,
   pattern: "^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$",
+};
+const pageProperties = {
+  limit: {
+    type: "integer",
+    ...pageLimit,
+    description:
+      "Maximum items in this page. The output budget may reduce this.",
+  },
+  cursor: {
+    ...idSchema,
+    description: "Pass nextCursor from the previous page with the same query.",
+  },
 };
 const contentSchema = { type: "object" };
 const memoryKeySchema = { type: "string", pattern: MEMORY_KEY_PATTERN };
@@ -295,20 +399,23 @@ const tools = {
     ),
   ],
   list_proposals: [
-    "List proposals",
-    schema({ status: { type: "string", enum: proposalStatuses } }),
+    "List proposals in insertion order with limit and cursor. When truncated is true, pass nextCursor to continue. For a budget stub (omitted.reason is response-budget), use get_proposal with its ID.",
+    schema({
+      ...pageProperties,
+      status: { type: "string", enum: proposalStatuses },
+    }),
   ],
   get_proposal: [
     "Read a proposal and its approval policy",
     schema({ id: idSchema }, ["id"]),
   ],
   list_goals: [
-    "List registered goals with automatic Task decomposition status and execution IDs",
-    schema(),
+    "List registered Goals in insertion order with automatic Task decomposition status and execution IDs. Use limit and cursor. When truncated is true, pass nextCursor to continue. For a budget stub (omitted.reason is response-budget), use get_goal with its ID.",
+    schema(pageProperties),
   ],
   get_goal: [
-    "Read a registered goal by ID or ref, and its tasks",
-    schema({ id: idSchema }, ["id"]),
+    "Read a registered Goal by ID or ref and page its Tasks in insertion order with limit and cursor. When tasksPage.truncated is true, call again with the same Goal and tasksPage.nextCursor. Continuation pages include a compact Goal header. For a Task budget stub (omitted.reason is response-budget), use get_task_failure with its ID.",
+    schema({ id: idSchema, ...pageProperties }, ["id"]),
   ],
   get_task_failure: [
     "Read a Task, its failure code, actor process failure class and screened subtype when available, next step hint, screened Worker note or scope request evidence, the screened end of the Provisioner's guest command output for environment failures (untrusted data), and Goal scope paths. It returns the Workplace next step (fix, why, workplace). Use it before draft_supersede.",
@@ -994,21 +1101,31 @@ function prepareTool(
       const filter = Object.hasOwn(input, "status")
         ? { status: oneOf(input.status, proposalStatuses) }
         : {};
+      const page = pageInput(input);
       return () =>
-        store.listProposals(filter).map((proposal) => ({
-          id: proposal.id,
-          kind: proposal.kind,
-          status: proposal.status,
-          ref: proposal.ref,
-          goalRef: proposal.goalRef,
-          taskRef: proposal.taskRef,
-          ...(proposal.kind === "integration" || proposal.kind === "host-check"
-            ? {
-                goalId: proposal.content.goalId,
-                taskId: proposal.content.taskId,
-              }
-            : { title: proposal.content.title }),
-        }));
+        responsePage(
+          store.listProposals(filter),
+          page,
+          (proposal) => ({
+            id: proposal.id,
+            kind: proposal.kind,
+            status: proposal.status,
+            ref: proposal.ref,
+            goalRef: proposal.goalRef,
+            taskRef: proposal.taskRef,
+            ...(proposal.kind === "integration" ||
+            proposal.kind === "host-check"
+              ? {
+                  goalId: proposal.content.goalId,
+                  taskId: proposal.content.taskId,
+                }
+              : { title: proposal.content.title }),
+          }),
+          (proposals, nextCursor) => ({
+            proposals,
+            ...pageMetadata(nextCursor),
+          }),
+        );
     }
     case "get_proposal": {
       const id = identifier(input.id);
@@ -1040,41 +1157,85 @@ function prepareTool(
         };
       };
     }
-    case "list_goals":
-      return () => {
-        const goals = store.listGoals();
-        const ids = goals.map(({ id }) => id);
-        const byGoal = store.goalTurnFacts(ids);
-        const dependencies = store.goalDependenciesByGoal(ids);
-        return goals.map((goal) => {
-          const facts = byGoal.get(goal.id)!;
-          const decomposition = store.goalDecomposition(goal.id);
-          return {
-            id: goal.id,
-            ref: goal.ref,
-            title: goal.content.title,
-            status: goal.status,
-            ...(facts.progress.retired && { progress: facts.progress }),
-            decomposition,
-            turn: operatorGoalTurn(
-              store,
-              goal,
-              facts,
+    case "list_goals": {
+      const page = pageInput(input);
+      return () =>
+        responsePage(
+          store.listGoals(),
+          page,
+          (goal) => {
+            const facts = store.goalTurnFacts([goal.id]).get(goal.id)!;
+            const decomposition = store.goalDecomposition(goal.id);
+            return {
+              id: goal.id,
+              ref: goal.ref,
+              title: goal.content.title,
+              status: goal.status,
+              ...(facts.progress.retired && { progress: facts.progress }),
               decomposition,
-              dependencies.get(goal.id) ?? [],
-            ),
-          };
-        });
-      };
+              turn: operatorGoalTurn(
+                store,
+                goal,
+                facts,
+                decomposition,
+                store.goalDependencies(goal.id),
+              ),
+            };
+          },
+          (goals, nextCursor) => ({ goals, ...pageMetadata(nextCursor) }),
+        );
+    }
     case "get_goal": {
       const id = identifier(input.id);
+      const page = pageInput(input);
       return () => {
         const goal = store.getGoal(id);
-        if (!goal) return null;
+        if (!goal) {
+          if (page.cursor !== undefined) throw new InvalidPageCursor();
+          return null;
+        }
+        const headerCursor = `header:${goal.id}`;
+        const compactHeader = {
+          id: goal.id,
+          ref: goal.ref,
+          status: goal.status,
+          headerOmitted: true,
+        };
+        const tasks = store.listTasks(goal.id);
+        const taskPage = (task: (typeof tasks)[number]) => {
+          const usage = store.taskUsage(task.id);
+          return {
+            ...task,
+            ...usage,
+            budgetTokens: usage.tokens,
+            totalTokens: store.taskTokens(task.id),
+          };
+        };
+        const compactReply = (
+          tasks: (ReturnType<typeof taskPage> | BudgetStub)[],
+          nextCursor?: string,
+        ) => ({
+          ...compactHeader,
+          tasks,
+          tasksPage: pageMetadata(nextCursor),
+        });
+        if (page.cursor !== undefined) {
+          if (page.cursor === headerCursor && tasks.length === 0)
+            throw new InvalidPageCursor();
+          return responsePage(
+            tasks,
+            {
+              ...page,
+              cursor: page.cursor === headerCursor ? undefined : page.cursor,
+            },
+            taskPage,
+            compactReply,
+          );
+        }
         const facts = store.goalTurnFacts([goal.id]).get(goal.id)!;
         const decomposition = store.goalDecomposition(goal.id);
         const dependencies = store.goalDependencies(goal.id);
-        return {
+        const header = {
           ...goal,
           decomposition,
           ...(dependencies.length > 0 && { dependencies }),
@@ -1086,17 +1247,23 @@ function prepareTool(
             dependencies,
           ),
           ...(facts.progress.retired && { progress: facts.progress }),
-          tasks: store.listTasks(goal.id).map((task) => {
-            const usage = store.taskUsage(task.id);
-            return {
-              ...task,
-              ...usage,
-              budgetTokens: usage.tokens,
-              totalTokens: store.taskTokens(task.id),
-            };
-          }),
           pendingIntegrations: store.pendingIntegrations(goal.id),
         };
+        return responsePage(
+          tasks,
+          page,
+          taskPage,
+          (tasks, nextCursor) => ({
+            ...header,
+            tasks,
+            tasksPage: pageMetadata(nextCursor),
+          }),
+          {
+            cursor: headerCursor,
+            compactBytes: (nextCursor) =>
+              Buffer.byteLength(JSON.stringify(compactReply([], nextCursor))),
+          },
+        );
       };
     }
     case "get_execution": {
@@ -1312,6 +1479,7 @@ type ToolCode =
   | "invalid-request"
   | "wait-in-progress"
   | "research-limit"
+  | "response-too-large"
   | "directory-path"
   | "tool-failed"
   | "audit-unavailable";
@@ -1336,7 +1504,9 @@ function toolError(
     JSON.stringify(
       code === "goal-pr-open"
         ? { code, message: goalPrOpenGuidance }
-        : { code, ...(reason && { reason }), ...(message && { message }) },
+        : code === "response-too-large"
+          ? { code, next: message }
+          : { code, ...(reason && { reason }), ...(message && { message }) },
     ),
     true,
   );
@@ -1578,6 +1748,15 @@ async function callTool(
           deliveredLayers = layers;
         } else {
           serialized = JSON.stringify(value);
+          // These replies are either screened as written or rejected in full.
+          if (
+            (tool === "list_goals" ||
+              tool === "list_proposals" ||
+              tool === "get_goal" ||
+              tool === "get_proposal") &&
+            Buffer.byteLength(serialized) > CONCIERGE_MCP_OUTPUT_TOKENS
+          )
+            throw new ResponseTooLarge();
           // Failure evidence can include model text, so always screen the reply.
           const scanReply =
             tool === "get_task_failure"
@@ -1704,6 +1883,16 @@ async function callTool(
         const failed = layerReadError(error);
         code = failed.error;
         errorMessage = failed.next;
+      } else if (error instanceof InvalidPageCursor) {
+        code = "invalid-arguments";
+        errorMessage =
+          "Cursor is unknown or stale. Restart without a cursor using the same query.";
+      } else if (error instanceof ResponseTooLarge) {
+        code = "response-too-large";
+        errorMessage =
+          tool === "get_goal" || tool === "list_goals"
+            ? "Read a Goal summary with list_goals or inspect its details in the host panel or CLI."
+            : "Read a proposal summary with list_proposals or inspect its details in the host panel or CLI.";
       } else if (error instanceof ScopePathError) {
         code = error.code;
         errorMessage =

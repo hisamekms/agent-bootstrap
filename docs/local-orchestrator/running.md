@@ -1239,6 +1239,21 @@ records. The Concierge
 dependency arguments, and `get_task_failure` and `draft_supersede` Task
 arguments also take short refs.
 
+The Concierge Host API pages `list_goals`, `list_proposals`, and the Tasks in
+`get_goal` in insertion order. `limit` accepts 1–200 items and defaults to 50.
+When a list reports `truncated: true` or `get_goal` reports
+`tasksPage.truncated: true`, pass the corresponding `nextCursor` as `cursor`
+with the same Goal or proposal filter. Omit `cursor` to start again after an
+`invalid-arguments` error for an unknown or stale cursor. Task continuation
+pages repeat the Goal ID, ref, and status and mark the full header as omitted.
+
+Pages target 64 KiB of serialized UTF-8 JSON. If an item cannot fit on its own,
+the page includes its ID and an `omitted.reason` of `response-budget`. Use
+`get_goal`, `get_proposal`, or `get_task_failure` for details. A large initial
+Goal header may use its own page, with a cursor for the Tasks. The full Goal
+header and a single `get_proposal` result can exceed 64 KiB. A response over
+100,000 bytes returns an audited `response-too-large` error with a `next` hint.
+
 ## Order Goals
 
 Add `"dependsOn": ["G17", "G18"]` to a Goal proposal to run its work

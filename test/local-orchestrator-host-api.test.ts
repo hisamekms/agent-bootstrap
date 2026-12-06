@@ -22,11 +22,13 @@ import { createInterface } from "node:readline";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+  CONCIERGE_RESPONSE_BUDGET_BYTES,
   HostApiServer,
   serveHostApiConnection,
   type ExecutionRequester,
   type HostApiOptions,
 } from "../src/local-orchestrator/host-api.ts";
+import { CONCIERGE_MCP_OUTPUT_TOKENS } from "../src/instruction-layer-limits.ts";
 import {
   assembleInstructionLayers,
   InstructionLayerError,
@@ -1064,6 +1066,225 @@ test("drops oversized lines even before receiving a newline", async (t) => {
   assert.equal(apiCalls().length, 0);
 });
 
+test("pages Goals and proposals in insertion order and rejects stale cursors", async (t) => {
+  const { store, connectInMemory } = hostFixture(t);
+  const client = connectInMemory({});
+  const goals = ["First", "Second", "Third"].map((title) => {
+    const proposal = store.proposeGoal(
+      { ...goalContent, title },
+      { kind: "operator" },
+    );
+    const { goalId } = store.decide(proposal.id, {
+      decision: "approve",
+      digest: proposal.digest,
+      answerer: { kind: "human" },
+    });
+    assert.ok(goalId);
+    return goalId;
+  });
+  const proposals = ["One", "Two", "Three"].map(
+    (title) =>
+      store.proposeGoal({ ...goalContent, title }, { kind: "operator" }).id,
+  );
+  for (const [tool, field, ids, filter] of [
+    ["list_goals", "goals", goals, {}],
+    ["list_proposals", "proposals", proposals, { status: "pending" }],
+  ] as const) {
+    const first = await client.call(tool, filter);
+    assert.equal(first.isError, false);
+    assert.deepEqual(
+      first.data[field].map(({ id }: { id: string }) => id),
+      ids,
+    );
+    assert.equal(first.data.truncated, false);
+    let cursor: string | undefined;
+    for (const [index, id] of ids.entries()) {
+      const { isError, data } = await client.call(tool, {
+        ...filter,
+        limit: 1,
+        cursor,
+      });
+      assert.equal(isError, false);
+      assert.deepEqual(
+        data[field].map(({ id }: { id: string }) => id),
+        [id],
+      );
+      assert.equal(data.truncated, index < ids.length - 1);
+      assert.equal(Object.hasOwn(data, "nextCursor"), data.truncated);
+      if (data.truncated) assert.equal(typeof data.nextCursor, "string");
+      cursor = data.nextCursor;
+    }
+    assert.partialDeepStrictEqual(
+      await client.call(tool, { ...filter, cursor: "unknown" }),
+      {
+        isError: true,
+        data: {
+          code: "invalid-arguments",
+          message:
+            "Cursor is unknown or stale. Restart without a cursor using the same query.",
+        },
+      },
+    );
+    for (const args of [
+      { limit: 0 },
+      { limit: 201 },
+      { limit: 1.5 },
+      { cursor: null },
+    ]) {
+      assert.deepEqual(await client.call(tool, { ...filter, ...args }), {
+        isError: true,
+        data: { code: "invalid-arguments" },
+      });
+    }
+  }
+});
+
+test("pages Goal Tasks by serialized UTF-8 bytes and makes progress past a budget stub", async (t) => {
+  const { store, connectInMemory } = hostFixture(t);
+  const client = connectInMemory({});
+  const proposal = store.proposeGoal(
+    { ...goalContent, scope: { ...goalContent.scope, maxTasks: 4 } },
+    { kind: "operator" },
+  );
+  const { goalId } = store.decide(proposal.id, {
+    decision: "approve",
+    digest: proposal.digest,
+    answerer: { kind: "human" },
+  });
+  assert.ok(goalId);
+  store.recordGoalCommit(goalId, "a".repeat(40), "base");
+  const descriptions = [
+    "🛠".repeat(9000),
+    "🛠".repeat(9000),
+    "\u0001".repeat(10_900),
+    "Small Task",
+  ];
+  const ids = descriptions.map((description, index) => {
+    const task = store.proposeTask(
+      { ...taskContent, title: `Task ${index}`, description, goalId },
+      { kind: "host" },
+    );
+    assert.equal(task.status, "registered");
+    return task.taskId;
+  });
+
+  const delivered: string[] = [];
+  let cursor: string | undefined;
+  for (let index = 0; index < ids.length; index++) {
+    const { result } = await client.request("tools/call", {
+      name: "get_goal",
+      arguments: { id: goalId, limit: 4, cursor },
+    });
+    assert.equal(result.isError, undefined);
+    const text = result.content[0].text;
+    assert.ok(Buffer.byteLength(text) <= CONCIERGE_RESPONSE_BUDGET_BYTES);
+    const data = JSON.parse(text);
+    assert.equal(data.id, goalId);
+    if (index === 0) {
+      assert.equal(data.tasks.length, 1);
+      assert.deepEqual(data.content.title, goalContent.title);
+    } else {
+      assert.equal(data.headerOmitted, true);
+    }
+    for (const task of data.tasks) {
+      if (task.id === ids[2]) {
+        assert.equal(task.omitted.reason, "response-budget");
+        assert.ok(task.omitted.bytes > CONCIERGE_RESPONSE_BUDGET_BYTES);
+        assert.equal(Object.hasOwn(task, "content"), false);
+      } else {
+        assert.equal(
+          task.content.description,
+          descriptions[ids.indexOf(task.id)],
+        );
+        assert.equal(task.totalTokens, 0);
+      }
+      delivered.push(task.id);
+    }
+    assert.equal(
+      Object.hasOwn(data.tasksPage, "nextCursor"),
+      data.tasksPage.truncated,
+    );
+    assert.equal(data.tasksPage.truncated, delivered.length < ids.length);
+    if (!data.tasksPage.truncated) break;
+    assert.equal(typeof data.tasksPage.nextCursor, "string");
+    assert.notEqual(data.tasksPage.nextCursor, cursor);
+    cursor = data.tasksPage.nextCursor;
+  }
+  assert.deepEqual(delivered, ids);
+  assert.partialDeepStrictEqual(
+    await client.call("get_goal", { id: goalId, cursor: "unknown" }),
+    {
+      isError: true,
+      data: { code: "invalid-arguments" },
+    },
+  );
+});
+
+test("delivers large Goal headers and proposals below the hard cap and audits oversized replies as errors", async (t) => {
+  const { store, apiCalls, connectInMemory } = hostFixture(t);
+  const client = connectInMemory({});
+  for (const [length, oversized] of [
+    [12_000, false],
+    [18_000, true],
+  ] as const) {
+    const description = "\u0001".repeat(length);
+    const proposal = store.proposeGoal(
+      { ...goalContent, description },
+      { kind: "operator" },
+    );
+    const { goalId } = store.decide(proposal.id, {
+      decision: "approve",
+      digest: proposal.digest,
+      answerer: { kind: "human" },
+    });
+    assert.ok(goalId);
+    if (!oversized) {
+      store.recordGoalCommit(goalId, "a".repeat(40), "base");
+      assert.equal(
+        store.proposeTask({ ...taskContent, goalId }, { kind: "host" }).status,
+        "registered",
+      );
+    }
+    for (const [tool, id] of [
+      ["get_proposal", proposal.id],
+      ["get_goal", goalId],
+    ] as const) {
+      const { result } = await client.request("tools/call", {
+        name: tool,
+        arguments: { id },
+      });
+      const text = result.content[0].text;
+      const data = JSON.parse(text);
+      if (oversized) {
+        assert.equal(result.isError, true);
+        assert.equal(data.code, "response-too-large");
+        assert.equal(typeof data.next, "string");
+        assert.partialDeepStrictEqual(apiCalls().at(-1)?.data, {
+          tool,
+          outcome: "error",
+          code: "response-too-large",
+        });
+      } else {
+        assert.equal(result.isError, undefined);
+        assert.equal(data.content.description, description);
+        assert.ok(Buffer.byteLength(text) > CONCIERGE_RESPONSE_BUDGET_BYTES);
+        assert.ok(Buffer.byteLength(text) <= CONCIERGE_MCP_OUTPUT_TOKENS);
+        if (tool === "get_goal") {
+          assert.deepEqual(data.tasks, []);
+          assert.equal(data.tasksPage.truncated, true);
+          const next = await client.call(tool, {
+            id,
+            cursor: data.tasksPage.nextCursor,
+          });
+          assert.equal(next.isError, false);
+          assert.equal(next.data.tasks.length, 1);
+          assert.deepEqual(next.data.tasksPage, { truncated: false });
+        }
+      }
+    }
+  }
+});
+
 test("returns fixed protocol errors and disconnects after the third", async (t) => {
   const { listen } = hostFixture(t);
   const client = await listen();
@@ -1099,17 +1320,20 @@ test("handles split UTF-8 and exercises each tool against the real store", async
       "The operator can answer this proposal in the host panel or with the host CLI.",
   });
   const pending = await client.call("list_proposals", { status: "pending" });
-  assert.deepEqual(pending.data, [
-    {
-      id: receipt.id,
-      kind: "goal",
-      title: goalContent.title,
-      status: "pending",
-      ref: null,
-      goalRef: null,
-      taskRef: null,
-    },
-  ]);
+  assert.deepEqual(pending.data, {
+    truncated: false,
+    proposals: [
+      {
+        id: receipt.id,
+        kind: "goal",
+        title: goalContent.title,
+        status: "pending",
+        ref: null,
+        goalRef: null,
+        taskRef: null,
+      },
+    ],
+  });
   assert.partialDeepStrictEqual(
     (await client.call("get_proposal", { id: receipt.id })).data,
     {
@@ -1131,21 +1355,24 @@ test("handles split UTF-8 and exercises each tool against the real store", async
     answerer: { kind: "human" },
   });
   assert.ok(goalId);
-  assert.deepEqual((await client.call("list_goals")).data, [
-    {
-      id: goalId,
-      ref: "G1",
-      title: goalContent.title,
-      status: "active",
-      decomposition: {
-        executionId: null,
-        blockedReason: null,
-        status: null,
-        retryable: false,
+  assert.deepEqual((await client.call("list_goals")).data, {
+    truncated: false,
+    goals: [
+      {
+        id: goalId,
+        ref: "G1",
+        title: goalContent.title,
+        status: "active",
+        decomposition: {
+          executionId: null,
+          blockedReason: null,
+          status: null,
+          retryable: false,
+        },
+        turn: { owner: "ai", reason: { kind: "decomposing" } },
       },
-      turn: { owner: "ai", reason: { kind: "decomposing" } },
-    },
-  ]);
+    ],
+  });
 
   const task = await client.call("draft_task", {
     content: { ...taskContent, goalId: "g1" },
@@ -1185,6 +1412,7 @@ test("handles split UTF-8 and exercises each tool against the real store", async
       ref: "G1",
       content: goalContent,
       baseCommit,
+      tasksPage: { truncated: false },
       tasks: [
         {
           id: taskId,
@@ -1328,6 +1556,7 @@ test("handles split UTF-8 and exercises each tool against the real store", async
     (await client.call("get_goal", { id: "G1" })).data,
     {
       decomposition: { executionId, status: "queued" },
+      tasksPage: { truncated: false },
     },
   );
   assert.partialDeepStrictEqual(
