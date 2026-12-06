@@ -15,9 +15,11 @@ agent-bootstrap doctor --json
 ```
 
 Follow the first required fix. The pinned Microsandbox command uses mise.
-Create the default home at `$HOME/.msb`. The directory's real path must fit
-in 40 bytes. Set `microsandbox.home` with `agent-bootstrap config edit` to
-use a different absolute path. A nonempty `MSB_HOME` overrides both.
+Create the default home at `$HOME/.msb`. The directory must be owned by
+the current user and have no group or other write permissions. Its real
+path must fit in 40 bytes. Set `microsandbox.home` with
+`agent-bootstrap config edit` to use a different absolute path. A nonempty
+`MSB_HOME` overrides both.
 
 ```sh
 mise --no-config --no-env --no-hooks install microsandbox@0.7.16

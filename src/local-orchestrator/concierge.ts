@@ -1417,41 +1417,45 @@ export async function startConcierge(
     let nextConductorTick = 0;
     let drainRequested = false;
     let conciergeStarted = false;
+    const runScheduledWork = async () => {
+      const pollActors = () =>
+        actorWaiter ? actorWaiter.poll(() => runner.drain()) : runner.drain();
+      await (hostCheckWaiter ? hostCheckWaiter.poll(pollActors) : pollActors());
+      if (!conductor || isStopping() || performance.now() < nextConductorTick)
+        return;
+      try {
+        const tick = async () => store.hasV2Work() && (await conductor.tick());
+        const transitioned = await (conductorWaiter
+          ? conductorWaiter.poll(tick)
+          : tick());
+        nextConductorTick = transitioned
+          ? 0
+          : performance.now() + (conductorWaiter?.pending ? 1_000 : 15_000);
+        drainRequested ||= transitioned;
+        if (transitioned) options.wakeTaskPublisher?.();
+      } catch (error) {
+        console.error(
+          "concierge-conductor-tick-failed",
+          conductorErrorCode(error),
+        );
+        throw error;
+      }
+    };
+    // One scheduler stage can delay polling the others for a full turn.
+    const drainWithTurns = [
+      hostCheckWaiter,
+      actorWaiter,
+      conductorWaiter,
+    ].reduceRight(
+      (run, waiter) => (waiter ? () => waiter.whileBusy(run) : run),
+      runScheduledWork,
+    );
     const scheduleDrain = () => {
       if (isStopping() || drainFailed || !conciergeStarted) return;
       drainRequested = true;
       if (drain) return;
       drainRequested = false;
-      drain = Promise.resolve().then(() => {
-        const pollActors = () =>
-          actorWaiter ? actorWaiter.poll(() => runner.drain()) : runner.drain();
-        return hostCheckWaiter
-          ? hostCheckWaiter.poll(pollActors)
-          : pollActors();
-      });
-      if (conductor) {
-        drain = drain.then(async () => {
-          if (isStopping() || performance.now() < nextConductorTick) return;
-          try {
-            const tick = async () =>
-              store.hasV2Work() && (await conductor.tick());
-            const transitioned = await (conductorWaiter
-              ? conductorWaiter.poll(tick)
-              : tick());
-            nextConductorTick = transitioned
-              ? 0
-              : performance.now() + (conductorWaiter?.pending ? 1_000 : 15_000);
-            drainRequested ||= transitioned;
-            if (transitioned) options.wakeTaskPublisher?.();
-          } catch (error) {
-            console.error(
-              "concierge-conductor-tick-failed",
-              conductorErrorCode(error),
-            );
-            throw error;
-          }
-        });
-      }
+      drain = Promise.resolve().then(drainWithTurns);
       void drain.then(
         () => {
           drain = undefined;

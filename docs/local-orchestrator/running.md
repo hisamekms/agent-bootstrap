@@ -726,17 +726,20 @@ declared Microsandbox home are available, along with trigger and VM counts
 and Keychain item names. Matching Tasks run the checks in declaration order
 after approval. An approved host check reserves an exclusive turn in the
 user-wide VM job pool. Jobs holding leases can finish while the check waits.
-Later starts wait behind the reserved turn while its owner polls at least
-once every 10 seconds. An idle turn stops blocking admission. A cancelled
-waiter or an exited launcher releases its turn. One-shot callers such as
-sandbox shell, secret test, environment or image build, and volume shell
-do not queue, so a continuously polling exclusive waiter goes first.
+Later starts wait behind the reserved turn while its owner refreshes it at
+least once every 10 seconds. Busy scheduling polls refresh a pending turn
+every 3 seconds when admission is available. An idle turn stops blocking
+admission. A cancelled waiter or an exited launcher releases its turn.
+One-shot callers such as sandbox shell, secret test, environment or image
+build, and volume shell do not queue, so a continuously polling exclusive
+waiter goes first.
 Recovery can still claim an exclusive lease to reconcile a durable
 host-check block.
 
 Doctor lists configured slots and held retired slots individually and
-summarizes free retired slots. It warns when slot 0 is held without a current
-launcher lease. Stop older launchers before enabling more than one slot.
+summarizes free slots above the configured count as not configured. It
+warns when slot 0 is held without a current launcher lease. Stop older
+launchers before enabling more than one slot.
 Only the audited volume shell currently shares the pool. The `sandbox
 shell`, `environment build`, `secrets test`, and `build-profile` commands
 take an exclusive lease. Direct developer smoke scripts follow the

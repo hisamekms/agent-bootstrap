@@ -1,6 +1,9 @@
+// Set MSB_HOME to a dedicated, canonical directory reserved for this check.
+// With that directory selected, create the operator marker before running:
+//   touch "${MSB_HOME:?}/.agent-bootstrap-label-check"
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { realpath, mkdtemp, rm } from "node:fs/promises";
+import { lstat, realpath, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { ALPINE_3_23 } from "../../src/image-recipes.ts";
@@ -25,6 +28,14 @@ assert.ok(
     (await realpath(home)) === home &&
     Buffer.byteLength(home) <= 40,
   "Set a short, dedicated, canonical MSB_HOME with the pinned Alpine image already cached",
+);
+
+const marker = await lstat(join(home, ".agent-bootstrap-label-check")).catch(
+  () => undefined,
+);
+assert.ok(
+  marker?.isFile() && marker.uid === process.getuid?.(),
+  'Create a user-owned regular marker with touch "${MSB_HOME:?}/.agent-bootstrap-label-check" in the dedicated home',
 );
 
 await withVmJob(process.env, async () => {

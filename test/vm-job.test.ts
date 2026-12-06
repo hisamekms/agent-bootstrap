@@ -501,6 +501,62 @@ test("an exclusive turn expires for one-shot callers and polling refreshes it", 
   }
 });
 
+test("a busy waiter skips a locked heartbeat and keeps its turn across a long drain", async (t) => {
+  using state = fixture();
+  state.configure({ slots: 2 });
+  const release = tryStartVmJob(state.env, shared);
+  assert.ok(release);
+  const waiter = createExclusiveVmJobWaiter(state.env);
+  const later = createExclusiveVmJobWaiter(state.env);
+  const drained = Promise.withResolvers<void>();
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now });
+  const poll = waiter.poll(async () => {
+    assert.equal(waiter.tryStart(), undefined);
+    await drained.promise;
+  });
+  try {
+    const admission = new TestVmDatabase(
+      join(state.state, "vm-job-admission.sqlite"),
+    );
+    const timestamps = () =>
+      admission.query("SELECT last_poll_ms FROM exclusive_waiters").all();
+    try {
+      admission.exec("BEGIN IMMEDIATE");
+      t.mock.timers.tick(3_000);
+      assert.deepEqual(timestamps(), [{ last_poll_ms: now }]);
+      admission.exec("ROLLBACK");
+      t.mock.timers.tick(9_000);
+      assert.deepEqual(timestamps(), [{ last_poll_ms: now + 12_000 }]);
+    } finally {
+      admission.close();
+    }
+    drained.resolve();
+    await poll;
+    // Concierge holds the Conductor turn while draining other actors before
+    // the Conductor has a chance to call tryStart again.
+    await waiter.whileBusy(async () => {
+      t.mock.timers.tick(12_000);
+      assert.equal(later.tryStart(), undefined);
+      release();
+      assert.equal(later.tryStart(), undefined);
+      assert.equal(tryStartVmJob(state.env, shared), undefined);
+    });
+    // A live but idle owner no longer refreshes its turn.
+    t.mock.timers.tick(10_001);
+    const next = tryStartVmJob(state.env, shared);
+    assert.ok(next);
+    next();
+  } finally {
+    drained.resolve();
+    await poll.catch(() => {});
+    release();
+    later.cancel();
+    waiter.cancel();
+    t.mock.timers.reset();
+  }
+});
+
 test("queue maintenance removes malformed rows and unlocked orphan leases", () => {
   using state = fixture();
   const initialize = tryLockVmJob(state.env);

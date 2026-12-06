@@ -515,11 +515,11 @@ export async function doctor(
           ({ slot, held, retired }) =>
             `Slot ${slot} ${held ? "held" : "free"}${retired ? " (retired)" : ""}`,
         );
-      const freeRetired = vmJobs.slots.filter(
+      const unconfigured = vmJobs.slots.filter(
         ({ held, retired }) => retired && !held,
       );
       const ranges: { start: number; end: number }[] = [];
-      for (const { slot } of freeRetired) {
+      for (const { slot } of unconfigured) {
         const previous = ranges.at(-1);
         if (previous?.end === slot - 1) previous.end = slot;
         else ranges.push({ start: slot, end: slot });
@@ -527,14 +527,14 @@ export async function doctor(
       const summaries = ranges.map(({ start, end }) =>
         start === end ? String(start) : `${start}–${end}`,
       );
-      const retiredSummary = summaries.length
-        ? ` ${freeRetired.length === 1 ? "Slot" : "Slots"} ${summaries.join(", ")} retired, free.`
+      const unconfiguredSummary = summaries.length
+        ? ` ${unconfigured.length === 1 ? "Slot" : "Slots"} ${summaries.join(", ")} not configured.`
         : "";
       add(
         check(
           "vm-job-slots",
           "ok",
-          `${vmJobs.configuredSlots} configured. ${visible.join(", ")}.${retiredSummary}`,
+          `${vmJobs.configuredSlots} configured. ${visible.join(", ")}.${unconfiguredSummary}`,
         ),
         false,
       );

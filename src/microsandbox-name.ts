@@ -17,13 +17,17 @@ export const MICROSANDBOX_CREATE_LABEL =
 
 export async function checkMicrosandboxHome(home: string): Promise<void> {
   const info = await lstat(home).catch(() => undefined);
-  if (
-    !info?.isDirectory() ||
-    info.uid !== process.getuid?.() ||
-    (info.mode & 0o7777) !== 0o700
-  )
+  if (!info?.isDirectory())
     throw new SandboxRuntimeError(
-      "unsafe-msb-home (MSB_HOME must be a directory owned by the current user with mode 0700)",
+      "unsafe-msb-home (MSB_HOME must be a directory)",
+    );
+  if (info.uid !== process.getuid?.())
+    throw new SandboxRuntimeError(
+      "unsafe-msb-home (MSB_HOME must be owned by the current user, use chown)",
+    );
+  if ((info.mode & 0o022) !== 0)
+    throw new SandboxRuntimeError(
+      "unsafe-msb-home (MSB_HOME must not be writable by group or others, use chmod go-w on MSB_HOME)",
     );
 }
 
@@ -116,7 +120,8 @@ export async function readMicrosandboxOwner(
   }
 }
 
-async function removeStaleStaging(home: string) {
+export async function removeStaleStaging(home: string) {
+  // Directory mtimes are wall-clock timestamps that survive launcher exits.
   const cutoff = Date.now() - STAGING_MAX_AGE_MS;
   for (const entry of await readdir(home, { withFileTypes: true })) {
     if (
@@ -189,6 +194,7 @@ export async function reserveMicrosandboxName(
   await removeStaleStaging(home);
   const path = microsandboxNameReservation(home, id);
   const label = `agent-bootstrap-create=${randomUUID()}`;
+  // Store wall time so a later launcher can compare it after a restart.
   let recordedAt = Date.now();
   const publish = async (replace: boolean, created: boolean) => {
     const staging = await mkdtemp(
@@ -226,6 +232,7 @@ export async function reserveMicrosandboxName(
     kind,
     label,
     markCreating: () => {
+      // Refresh the persisted wall-clock timestamp when the backend create starts.
       recordedAt = Date.now();
       return publish(true, false);
     },

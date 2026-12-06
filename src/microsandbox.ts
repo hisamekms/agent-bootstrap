@@ -6,6 +6,7 @@ import {
   microsandboxNameReservation,
   microsandboxOwnerAlive,
   readMicrosandboxOwner,
+  removeStaleStaging,
   reserveMicrosandboxName,
 } from "./microsandbox-name.ts";
 import { CONCIERGE_EVENTS_GUEST } from "./concierge-events-guest.ts";
@@ -2556,6 +2557,8 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     await checkMicrosandboxHome(home);
     const unlock = await lockMicrosandboxRecovery(home);
     try {
+      // A crashed publisher can still have a hard link in its staging directory.
+      await removeStaleStaging(home);
       const ownerPath = microsandboxNameReservation(home, sandboxId);
       let owner = await readMicrosandboxOwner(ownerPath);
       if (owner === undefined) {
@@ -2606,6 +2609,8 @@ export class MicrosandboxRuntime implements SandboxRuntime {
       if (await this.#hasSandbox(sandboxId))
         throw new SandboxRuntimeError("researcher-owner-unknown");
       // A crashed create can remain in flight up to the backend VM lifetime.
+      // Persisted wall time supports comparisons across launches. Missing or
+      // future timestamps do not establish that the lifetime elapsed.
       if (
         !created &&
         (recordedAt === undefined ||
@@ -2618,7 +2623,8 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     }
   }
 
-  /** Host-only live compatibility check for pinned CLI label semantics. */
+  // Test-only compatibility hook. Never call from production paths. Bun
+  // auto-loads .env files, so the env gate alone is not a security boundary.
   async removeByLabelForCheck(handle: SandboxHandle, selector: string) {
     const state = this.#states.get(handle);
     if (
@@ -2638,6 +2644,8 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     return { code, stderr: stderr.toString("utf8"), failure };
   }
 
+  // Test-only inventory hook. Never call from production paths. Bun
+  // auto-loads .env files, so the env gate alone is not a security boundary.
   async checkLiveLabelInventory(expectedId?: string) {
     if (process.env.AGENT_BOOTSTRAP_LIVE_LABEL_CHECK !== "1") invalid();
     await checkMicrosandboxHome(this.#config.home);

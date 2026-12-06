@@ -736,7 +736,7 @@ test("absent VMs are reconciled after a nonzero exact-label removal", async (t) 
   );
 });
 
-test("same-process Researcher orphans can be reconciled and EPERM owners stay live", async (t) => {
+test("same-process Researcher orphans can be reconciled and expired EPERM owners stay live", async (t) => {
   const f = await fixture(t);
   const record = async (pid: number) => {
     const id = `bootstrap-${randomUUID()}`;
@@ -748,7 +748,7 @@ test("same-process Researcher orphans can be reconciled and EPERM owners stay li
         pid,
         label: `agent-bootstrap-create=${randomUUID()}`,
         created: true,
-        recordedAt: Date.now(),
+        recordedAt: Date.now() - RESEARCH_STANDBY_LIFETIME_MS - 1,
       }),
       { mode: 0o600 },
     );
@@ -779,10 +779,12 @@ test("unsafe homes and owner records fail closed before a backend call", async (
   const f = await fixture(t);
   const id = `bootstrap-${randomUUID()}`;
   const path = join(f.home, `.agent-bootstrap-create-${id}`);
+  for (const mode of [0o775, 0o757]) {
+    await chmod(f.home, mode);
+    await assert.rejects(f.runtime.create({}), /MSB_HOME.*chmod go-w/);
+    await assert.rejects(f.runtime.reapResearcher(id), /MSB_HOME.*chmod go-w/);
+  }
   await chmod(f.home, 0o755);
-  await assert.rejects(f.runtime.create({}), /MSB_HOME.*0700/);
-  await assert.rejects(f.runtime.reapResearcher(id), /MSB_HOME.*0700/);
-  await chmod(f.home, 0o700);
   const target = join(f.home, "canary");
   await writeFile(target, "private", { mode: 0o600 });
   await symlink(target, path);
@@ -828,6 +830,50 @@ test("reservation staging sweep keeps fresh and live-owner directories", async (
   } finally {
     await f.runtime.destroy(handle);
   }
+});
+
+test("Researcher recovery sweeps a crashed publisher's stale hard link before reading its owner", async (t) => {
+  const f = await fixture(t);
+  await chmod(f.home, 0o755);
+  const id = `bootstrap-${randomUUID()}`;
+  const pid = 2147483647;
+  const label = `agent-bootstrap-create=${randomUUID()}`;
+  const path = join(f.home, `.agent-bootstrap-create-${id}`);
+  const stage = await mkdtemp(join(f.home, `.agent-bootstrap-reserve-${pid}-`));
+  const stagedOwner = join(stage, "owner");
+  const past = new Date(Date.now() - RESEARCH_STANDBY_LIFETIME_MS - 1);
+  await writeFile(
+    stagedOwner,
+    JSON.stringify({
+      kind: "researcher",
+      pid,
+      label,
+      created: false,
+      recordedAt: past.getTime(),
+    }),
+    { mode: 0o600 },
+  );
+  await link(stagedOwner, path);
+  await utimes(stage, past, past);
+  assert.equal((await lstat(path)).nlink, 2);
+  await mkdir(join(f.guests, id));
+  await writeFile(
+    join(f.guests, id, ".fixture-labels"),
+    JSON.stringify([label]),
+  );
+
+  await f.runtime.reapResearcher(id);
+
+  await assert.rejects(lstat(stage), { code: "ENOENT" });
+  await assert.rejects(lstat(path), { code: "ENOENT" });
+  assert.deepEqual(await readdir(f.guests), []);
+  assert.deepEqual(
+    (await f.events()).map(({ args }) => args),
+    [
+      ["rm", "--force", "--label", label],
+      ["list", "--format", "json"],
+    ],
+  );
 });
 
 test("a legacy Researcher reservation stays fenced without owner evidence", async (t) => {

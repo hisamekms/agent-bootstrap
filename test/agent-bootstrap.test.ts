@@ -151,7 +151,7 @@ async function invoke(
   return { code, stdout: result.stdout(), stderr: result.stderr() };
 }
 
-test("doctor warns about a slot-zero-only launcher and includes free retired slots", async () => {
+test("doctor warns about a slot-zero-only launcher and summarizes unconfigured slots", async () => {
   using temp = mkdtempDisposableSync(
     join(realpathSync(tmpdir()), "doctor-vm-slots-"),
   );
@@ -182,10 +182,22 @@ test("doctor warns about a slot-zero-only launcher and includes free retired slo
     const slots = checks.find(({ id }) => id === "vm-job-slots");
     assert.match(
       slots!.detail,
-      /2 configured\. Slot 0 held, Slot 1 free\. Slots 2–7 retired, free\./,
+      /2 configured\. Slot 0 held, Slot 1 free\. Slots 2–7 not configured\./,
     );
   } finally {
     db.close();
+  }
+  const retired = new Database(join(state, "vm-job-2.sqlite"));
+  retired.exec("BEGIN IMMEDIATE");
+  try {
+    const result = await invoke(["doctor", "--json"], root, host);
+    const checks = JSON.parse(result.stdout) as Check[];
+    assert.match(
+      checks.find(({ id }) => id === "vm-job-slots")!.detail,
+      /Slot 2 held \(retired\)\. Slots 3–7 not configured\./,
+    );
+  } finally {
+    retired.close();
   }
   const current = tryStartVmJob(host.env, { exclusive: false });
   assert.ok(current);

@@ -117,34 +117,50 @@ test("every Microsandbox home source validates the directory and its real path",
   }
 });
 
-test("missing home guidance quotes shell syntax and suppresses terminal controls", async (t) => {
+test("home guidance quotes shell syntax and suppresses terminal controls", async (t) => {
   const root = await realpath(await mkdtemp("/tmp/ab-home-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const quoted = await resolveMsbHome({ MSB_HOME: join(root, "a'b $c") }, {});
   assert.ok("fix" in quoted);
   assert.deepEqual(quoted.fix, [`mkdir -m 700 -p '${root}/a'"'"'b $c'`]);
-  const control = await resolveMsbHome(
-    { MSB_HOME: join(root, "\u001b[2J") },
-    {},
-  );
+  const path = join(root, "\u001b[2J");
+  const control = await resolveMsbHome({ MSB_HOME: path }, {});
   assert.ok("fix" in control);
   assert.deepEqual(control.fix, ['mkdir -m 700 -p "$MSB_HOME"']);
+  await mkdir(path);
+  await chmod(path, 0o775);
+  const writable = await resolveMsbHome({ MSB_HOME: path }, {});
+  assert.ok("fix" in writable);
+  assert.deepEqual(writable.fix, ['chmod go-w "$MSB_HOME"']);
 });
 
-test("a Microsandbox home readable by other users is rejected with a chmod fix", async (t) => {
+test("a Microsandbox home may be readable, but group and other write each require a chmod fix", async (t) => {
   const root = await realpath(await mkdtemp("/tmp/ab-home-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const home = join(root, "msb");
   await mkdir(home, { mode: 0o700 });
   await chmod(home, 0o755);
-  const result = await resolveMsbHome({ HOME: root, MSB_HOME: home }, {});
-  assert.ok("status" in result);
-  assert.equal(result.status, "wrong");
-  assert.match(result.detail, /mode 0700/);
-  assert.deepEqual(result.fix, [`chmod 700 ${home}`]);
-  await chmod(home, 0o700);
-  assert.deepEqual(await resolveMsbHome({ HOME: root, MSB_HOME: home }, {}), {
+  const resolve = () => resolveMsbHome({ HOME: root, MSB_HOME: home }, {});
+  assert.deepEqual(await resolve(), {
     path: home,
     source: "env",
   });
+  for (const mode of [0o775, 0o757]) {
+    await chmod(home, mode);
+    const result = await resolve();
+    assert.ok("status" in result);
+    assert.equal(result.status, "wrong");
+    assert.match(result.detail, /writable by group or others/);
+    assert.deepEqual(result.fix, [`chmod go-w ${home}`]);
+  }
+  await chmod(home, 0o755);
+  assert.ok(process.getuid);
+  const unixProcess = process as NodeJS.Process & { getuid(): number };
+  const uid = unixProcess.getuid();
+  t.mock.method(unixProcess, "getuid", () => uid + 1);
+  const result = await resolve();
+  assert.ok("status" in result);
+  assert.equal(result.status, "wrong");
+  assert.match(result.detail, /owned by the current user/);
+  assert.match(result.fix.join(" "), /chown/);
 });

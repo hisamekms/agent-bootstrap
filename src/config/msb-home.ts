@@ -15,6 +15,7 @@ export type MsbHomeResolution = { path: string; source: Source } | Failure;
 const editHome =
   "Run agent-bootstrap config edit and set microsandbox.home to a short absolute directory.";
 const envFix = ['mkdir -m 700 -p "$HOME/.msb"', 'export MSB_HOME="$HOME/.msb"'];
+const terminalControls = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
 
 export function msbHomeCandidate(
   env: NodeJS.ProcessEnv,
@@ -72,17 +73,31 @@ export async function resolveMsbHome(
           "The Microsandbox home must be at most 40 bytes after realpath.",
         fix,
       };
-    // VM name reservations live here, so other users must not reach it.
-    if (info.uid !== process.getuid?.() || (info.mode & 0o7777) !== 0o700)
+    const shellPath = terminalControls.test(path)
+      ? { env: '"$MSB_HOME"', user: undefined, default: '"$HOME/.msb"' }[source]
+      : /^[\w./-]+$/.test(path)
+        ? path
+        : "'" + path.replaceAll("'", "'\"'\"'") + "'";
+    if (info.uid !== process.getuid?.())
+      return {
+        source,
+        status: "wrong",
+        detail: "The Microsandbox home must be owned by the current user.",
+        fix: [
+          `Use chown to assign ${shellPath ?? "the directory set in microsandbox.home"} to the current user.`,
+        ],
+      };
+    // VM name reservations live here, so other users cannot be allowed to write.
+    if ((info.mode & 0o022) !== 0)
       return {
         source,
         status: "wrong",
         detail:
-          "The Microsandbox home must be owned by the current user with mode 0700.",
+          "The Microsandbox home must not be writable by group or others.",
         fix: [
-          /^[\w./-]+$/.test(path)
-            ? `chmod 700 ${path}`
-            : `chmod 700 '${path.replaceAll("'", "'\"'\"'")}'`,
+          shellPath
+            ? `chmod go-w ${shellPath}`
+            : "Run chmod go-w on the directory set in microsandbox.home.",
         ],
       };
     return { path, source };
@@ -91,7 +106,7 @@ export async function resolveMsbHome(
       const shellPath = /^[\w./-]+$/.test(candidate)
         ? candidate
         : "'" + candidate.replaceAll("'", "'\"'\"'") + "'";
-      const create = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(candidate)
+      const create = terminalControls.test(candidate)
         ? {
             env: 'mkdir -m 700 -p "$MSB_HOME"',
             user: "Use mkdir -m 700 -p to create the directory set in microsandbox.home.",

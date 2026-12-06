@@ -82,20 +82,20 @@ budget.
 
 VM creates under one `MSB_HOME` atomically reserve a name and carry a
 create-specific cleanup label. Use a directory owned by the launching user
-with mode `0700`. Private adapter, builder and Provisioner staging is per
-create or build. A stopped create releases its reservation once the backend
-listing confirms absence after exact-label cleanup. Cleanup retains the
-reservation when the create could still be in flight or when absence cannot
-be confirmed.
+with no group or other write permissions. Private adapter, builder and
+Provisioner staging is per create or build. A stopped create releases its
+reservation once the backend listing confirms absence after exact-label
+cleanup. Cleanup retains the reservation when the create could still be in
+flight or when absence cannot be confirmed.
 
 Researcher recovery checks owner records and uses the exact create label.
 It can resolve an uncertain create after its owner has stopped and the
-maximum backend Researcher lifetime has elapsed,
-provided the VM is absent after cleanup. With no owner record it fences
-the name first, then can remove an older launcher's VM by its legacy
-Researcher label. A standby create that loses this race retries with a fresh
-name. The launcher sweeps abandoned reservation staging directories after
-five minutes when it can rule out an active writer.
+maximum backend Researcher lifetime has elapsed, provided the VM is absent
+after cleanup. With no owner record it fences the name first, then can
+remove an older launcher's VM by its legacy Researcher label. A standby
+create that loses this race retries with a fresh name. The launcher sweeps
+abandoned reservation staging directories after five minutes when it can
+rule out an active writer.
 
 If recovery lacks enough evidence, stop all launchers and confirm backend
 work has stopped and the VMs in question are absent. Then remove the
@@ -103,10 +103,11 @@ corresponding `.agent-bootstrap-create-*` files under that `MSB_HOME`
 manually. Older launchers may have left reservation directories under
 those names.
 
-An exclusive waiter keeps its priority while it polls at least once every
-10 seconds. One-shot callers such as sandbox shell, secret test, environment
-or image build, and volume shell do not queue. A continuously polling
-exclusive waiter goes first.
+An exclusive waiter keeps its priority while it refreshes its turn at least
+once every 10 seconds. A busy scheduling poll refreshes a pending turn every
+3 seconds when admission is available. One-shot callers such as sandbox
+shell, secret test, environment or image build, and volume shell do not
+queue. A continuously polling exclusive waiter goes first.
 
 Gateway instances, ephemeral loopback ports, DNS pins, audit binding and
 correlation IDs, child-process credential placeholders, and one-shot

@@ -85,6 +85,7 @@ const resources = ["memoryMiB", "cpus"] as const;
 const ADMISSION_WAIT_MS = 1500;
 const DOCTOR_ADMISSION_WAIT_MS = 100;
 const TURN_POLL_MAX_AGE_MS = 10_000;
+const TURN_HEARTBEAT_MS = 3_000;
 const WAITER_TOKEN = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 type WeightRow = Record<(typeof resources)[number], number | null>;
 
@@ -124,6 +125,8 @@ function firstExclusiveTurn(
     admission.exec(
       "ALTER TABLE exclusive_waiters ADD COLUMN last_poll_ms INTEGER NOT NULL DEFAULT 0",
     );
+  // SQLite rows are shared by launchers, so expiry uses wall time. Skipping
+  // future timestamps keeps a clock rollback from blocking other jobs.
   const now = Date.now();
   if (turn) {
     if (!turn.lease) {
@@ -181,6 +184,24 @@ function firstExclusiveTurn(
     }
   }
   return first;
+}
+
+function refreshExclusiveTurn(root: string, token: string): void {
+  // Use a zero busy timeout so a heartbeat never waits on admission.
+  let admission: ReturnType<typeof lockedDatabase>;
+  try {
+    admission = lockedDatabase(admissionPath(root), false);
+    if (!admission) return;
+    // Use the same wall clock as the cross-process expiry check.
+    admission
+      .query("UPDATE exclusive_waiters SET last_poll_ms = ? WHERE token = ?")
+      .run(Date.now(), token);
+    admission.exec("COMMIT");
+  } catch (error) {
+    if ((error as { code?: string }).code !== "SQLITE_BUSY") throw error;
+  } finally {
+    if (admission) admission.close();
+  }
 }
 
 function validateWeight(
@@ -348,13 +369,45 @@ export function createExclusiveVmJobWaiter(
   let turn: ExclusiveTurn = { token: randomUUID() };
   let attempts = 0;
   let queuedBehindAnother = false;
+  let busy = 0;
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
+  const stopHeartbeat = () => {
+    clearInterval(heartbeat);
+    heartbeat = undefined;
+  };
+  const startHeartbeat = () => {
+    if (!busy || !turn.lease || heartbeat) return;
+    const root = userStateDirectory(env);
+    heartbeat = setInterval(() => {
+      try {
+        refreshExclusiveTurn(root, turn.token);
+      } catch {
+        console.error("exclusive-vm-job-heartbeat-failed");
+        stopHeartbeat();
+      }
+    }, TURN_HEARTBEAT_MS);
+    heartbeat.unref();
+  };
   const cancel = () => {
+    stopHeartbeat();
     if (!turn.lease) return;
     turn.lease.close();
     turn = { token: randomUUID() };
   };
+  const whileBusy = async <T>(run: () => Promise<T>): Promise<T> => {
+    busy++;
+    try {
+      startHeartbeat();
+      return await run();
+    } finally {
+      if (--busy === 0) stopHeartbeat();
+    }
+  };
   return {
     cancel,
+    // Cover busy work outside the admission poll without treating it as
+    // a poll that discovered the turn was unused.
+    whileBusy,
     get pending() {
       return turn.lease !== undefined;
     },
@@ -363,7 +416,7 @@ export function createExclusiveVmJobWaiter(
     async poll<T>(run: () => Promise<T>): Promise<T> {
       const before = attempts;
       try {
-        return await run();
+        return await whileBusy(run);
       } catch (error) {
         cancel();
         throw error;
@@ -389,6 +442,7 @@ export function createExclusiveVmJobWaiter(
           },
         );
         if (release) cancel();
+        else startHeartbeat();
         return release;
       } catch (error) {
         cancel();
