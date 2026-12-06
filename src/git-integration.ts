@@ -39,6 +39,7 @@ export type GitIntegrationCode =
   | "output-limit"
   | "unsupported-entry"
   | "cleanup-failed"
+  | "branch-collision"
   | "export-head-mismatch"
   | "branch-checked-out"
   | "non-fast-forward"
@@ -88,6 +89,10 @@ export const blobPrefixLimit = 8 * 1024 * 1024;
 const oidPattern = /^[a-f0-9]{40}$/;
 const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const pendingGoalExports = new Map<string, Promise<void>>();
+
+function privateBranch(branch: string): boolean {
+  return /^lo\/(goal|task)-[a-f0-9]{8}$/.test(branch);
+}
 export type GitDiffFile = {
   path: string;
   oldMode: string;
@@ -666,9 +671,8 @@ export class LocalGitIntegration {
     }
     if (
       typeof config.branch !== "string" ||
-      !/^(?:[A-Za-z][A-Za-z0-9_-]{0,63}|lo\/goal-[a-f0-9]{8})$/.test(
-        config.branch,
-      )
+      (!/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(config.branch) &&
+        !privateBranch(config.branch))
     )
       throw new GitIntegrationError("invalid-input");
     this.#config = { ...config };
@@ -1478,19 +1482,83 @@ export class LocalGitIntegration {
     ).toString("utf8");
   }
 
-  /** Initialize an absent direct Goal ref without moving an existing branch. */
-  async initializeGoalBranch(base: string): Promise<void> {
-    if (!/^lo\/goal-[a-f0-9]{8}$/.test(this.#config.branch))
+  /** Initialize an absent direct private ref without moving an existing branch. */
+  async initializePrivateBranch(
+    base: string,
+    taskOwner?: string,
+  ): Promise<void> {
+    if (!privateBranch(this.#config.branch))
       throw new GitIntegrationError("invalid-input");
     await this.#repository();
     await this.#commit(base);
+    if (taskOwner !== undefined) {
+      const ownerRef = this.#taskOwnerRef(taskOwner);
+      const check = async () => {
+        const [head, owner] = await Promise.all([
+          this.#reference(this.#ref),
+          this.#reference(ownerRef),
+        ]);
+        if (head === null && owner === null) return false;
+        if (head === base && owner === base) return true;
+        throw new GitIntegrationError("branch-collision");
+      };
+      if (await check()) return;
+      try {
+        // An existing ref at the same base cannot establish Task ownership.
+        await this.#git(["update-ref", "--stdin"], undefined, {
+          transaction: {
+            input: [
+              "start",
+              "option no-deref",
+              `create ${this.#ref} ${base}`,
+              `create ${ownerRef} ${base}`,
+              "prepare",
+              "",
+            ].join("\n"),
+            validate: async () => {
+              if (await check())
+                throw new GitIntegrationError("branch-collision");
+            },
+          },
+        });
+      } catch (error) {
+        // A concurrent initializer or an interrupted acknowledgement can
+        // only be accepted after both refs prove this Task owns the branch.
+        if (!(await check())) throw error;
+      }
+      return;
+    }
     if ((await this.#reference(this.#ref)) === null)
       await this.#compareAndSwap(this.#ref, base, null);
   }
 
-  /** Move a direct Goal branch only if it still points to the recorded base. */
+  initializeGoalBranch(base: string): Promise<void> {
+    return this.initializePrivateBranch(base);
+  }
+
+  #taskOwnerRef(taskOwner: string): string {
+    if (
+      !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(taskOwner) ||
+      this.#config.branch !== `lo/task-${taskOwner.slice(0, 8)}`
+    )
+      throw new GitIntegrationError("invalid-input");
+    return `refs/agent-bootstrap/task-owners/${taskOwner}`;
+  }
+
+  async assertTaskBranchBase(taskOwner: string, base: string): Promise<void> {
+    const ownerRef = this.#taskOwnerRef(taskOwner);
+    await this.#repository();
+    await this.#commit(base);
+    if (
+      (await this.#reference(ownerRef)) !== base ||
+      (await this.#reference(this.#ref)) !== base
+    )
+      throw new GitIntegrationError("branch-collision");
+  }
+
+  /** Move a direct private branch only if it still points to the recorded base. */
   async updateGoalBranch(from: string, to: string): Promise<void> {
-    if (!/^lo\/goal-[a-f0-9]{8}$/.test(this.#config.branch))
+    if (!privateBranch(this.#config.branch))
       throw new GitIntegrationError("invalid-input");
     oid(from);
     await this.#repository();
@@ -1498,9 +1566,9 @@ export class LocalGitIntegration {
     await this.#changeGoalBranch(from, to);
   }
 
-  /** Delete a direct Goal branch at the confirmed head or verify its absence. */
+  /** Delete a direct private branch at the confirmed head or verify its absence. */
   async deleteGoalBranch(expectedHead: string | null): Promise<void> {
-    if (!/^lo\/goal-[a-f0-9]{8}$/.test(this.#config.branch))
+    if (!privateBranch(this.#config.branch))
       throw new GitIntegrationError("invalid-input");
     if (expectedHead !== null) oid(expectedHead);
     await this.#repository();
@@ -1538,12 +1606,9 @@ export class LocalGitIntegration {
       throw new GitIntegrationError("branch-checked-out");
   }
 
-  /** Fetch a pinned Goal head and CAS only its corresponding local branch. */
+  /** Fetch a pinned private head and CAS only its corresponding local branch. */
   async previewGoalExport(checkout: string, to: string | null) {
-    if (
-      !/^lo\/goal-[a-f0-9]{8}$/.test(this.#config.branch) ||
-      !isAbsolute(checkout)
-    )
+    if (!privateBranch(this.#config.branch) || !isAbsolute(checkout))
       throw new GitIntegrationError("invalid-input");
     if (to === null) throw new GitIntegrationError("export-head-mismatch");
     const requireSourceHead = async () => {
@@ -1709,6 +1774,19 @@ export class LocalGitIntegration {
       undefined,
       { maxBuffer: CANDIDATE_DIFF_MAX_BYTES, timeout: 60_000 },
     );
+  }
+
+  async patchId(diff: Uint8Array): Promise<string> {
+    await this.#repository();
+    const result = await this.#run(["patch-id", "--stable"], {
+      gitDir: this.#config.repository,
+      cwd: this.#config.repository,
+      input: diff,
+      timeout: 60_000,
+    });
+    const match = /^([a-f0-9]{40}) 0{40}\n$/.exec(result.toString("utf8"));
+    if (!match) throw new GitIntegrationError("invalid-candidate");
+    return match[1]!;
   }
 
   async advance(

@@ -8,8 +8,14 @@ import type { ProfileName } from "../src/sandbox-profiles.ts";
 export function openTestStore(
   filename: string,
   verificationProfile?: ProfileName,
+  options?: Parameters<typeof OrchestratorStore.open>[3],
 ) {
-  const store = OrchestratorStore.open(filename, null, verificationProfile);
+  const store = OrchestratorStore.open(
+    filename,
+    null,
+    verificationProfile,
+    options,
+  );
   return { store, [Symbol.dispose]: () => store.close() };
 }
 

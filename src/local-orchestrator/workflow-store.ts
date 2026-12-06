@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { stages, type Stage } from "./conductor.ts";
 import {
   CHECK_CONFIG_BYTES,
   CHECK_MODES,
@@ -26,24 +27,16 @@ import type { Connection } from "./store.ts";
 
 export const WORKFLOWS = ["v1", "v2"] as const;
 export type Workflow = (typeof WORKFLOWS)[number];
-const stages = [
-  "plan",
-  "implement",
-  "check",
-  "ai-review",
-  "human-review",
-  "merge-queue",
-  "done",
-  "withdrawn",
-] as const;
 const candidateStages: readonly Stage[] = [
   "human-review",
   "merge-queue",
   "done",
 ];
-type Stage = (typeof stages)[number];
+export type { Stage } from "./conductor.ts";
 const stagesWithoutBase: readonly Stage[] = ["plan", "withdrawn"];
 const terminalStages: readonly Stage[] = ["done", "withdrawn"];
+const terminalStageList = sqlList(terminalStages);
+const runnableStageList = sqlList(["plan", "implement", "check", "ai-review"]);
 const footprintKinds = ["predicted", "actual"] as const;
 const pacingActions = ["start", "wait", "start-with-caution"] as const;
 const pacingRules = [
@@ -98,6 +91,12 @@ function appendOnly(table: string, id: string, update = true, unique?: string) {
       BEGIN SELECT RAISE(ABORT, 'append-only'); END;
   `;
 }
+
+export const terminalStageTrigger = `
+  CREATE TRIGGER IF NOT EXISTS task_stages_no_terminal_update BEFORE UPDATE ON task_stages
+    WHEN OLD.stage IN (${terminalStageList})
+    BEGIN SELECT RAISE(ABORT, 'terminal stage'); END;
+`;
 
 export const workflowSchema = `
   CREATE TABLE IF NOT EXISTS goal_workflows (
@@ -236,12 +235,15 @@ export const workflowSchema = `
 
 type WorkflowEvent =
   | "goal.workflow-set"
+  | "goal.v2-completed"
   | "checks.configured"
   | "footprint.recorded"
   | "collision.recorded"
   | "pacing.resolved"
   | "check.run-started"
   | "check.run-finished"
+  | "task.verification-pinned"
+  | "task.stage-started"
   | "task.stage-changed";
 
 export interface WorkflowAudit {
@@ -280,6 +282,30 @@ export function goalWorkflow(db: Connection, goalId: string): Workflow {
       )
       .get(goalId)?.workflow ?? "v1"
   );
+}
+
+export function completeV2Goal(
+  db: Connection,
+  audit: WorkflowAudit,
+  goalId: string,
+) {
+  if (
+    !db
+      .query(
+        `SELECT 1 FROM goals AS g
+    JOIN goal_workflows AS w ON w.goal_id = g.id AND w.workflow = 'v2'
+    WHERE g.id = ?1 AND g.status = 'active'
+      AND EXISTS (SELECT 1 FROM task_stages WHERE goal_id = ?1 AND stage = 'done')
+      AND NOT EXISTS (
+        SELECT 1 FROM task_stages WHERE goal_id = ?1 AND stage NOT IN (${terminalStageList})
+      )`,
+      )
+      .get(identifier(goalId))
+  )
+    return false;
+  audit.append("goal.v2-completed", "goal", goalId, {});
+  db.query("UPDATE goals SET status = 'done' WHERE id = ?").run(goalId);
+  return true;
 }
 
 export function recordGoalWorkflow(
@@ -652,7 +678,7 @@ export function finishCheckRun(
   return true;
 }
 
-interface TaskStageFields {
+export interface TaskStageFields {
   stage: Stage;
   holdReason: string | null;
   branch: string | null;
@@ -675,6 +701,10 @@ export interface V2Task extends TaskStageFields {
   updatedAt: string;
 }
 
+export type V2TaskChange = {
+  [K in keyof TaskStageFields]?: TaskStageFields[K] | undefined;
+} & { stage: Stage; reason: string };
+
 export function v2Task(db: Connection, taskId: string): V2Task | null {
   return db
     .query<V2Task>(
@@ -685,6 +715,86 @@ export function v2Task(db: Connection, taskId: string): V2Task | null {
     FROM task_stages WHERE task_id = ?`,
     )
     .get(taskId);
+}
+
+function firstV2Tasks() {
+  return `
+    SELECT s.task_id AS taskId FROM task_stages AS s
+    JOIN tasks AS t ON t.id = s.task_id
+    JOIN goals AS g ON g.id = s.goal_id AND g.id = t.goal_id
+    JOIN goal_workflows AS w ON w.goal_id = g.id AND w.workflow = 'v2'
+    WHERE g.status = 'active' AND t.status = 'registered'
+      AND (
+        SELECT COUNT(*) FROM task_stages AS earlier
+        JOIN tasks AS prior ON prior.id = earlier.task_id
+        WHERE earlier.goal_id = s.goal_id AND earlier.stage NOT IN (${terminalStageList})
+          AND prior.rowid < t.rowid
+      ) < ?
+      AND NOT EXISTS (
+        SELECT 1 FROM executions AS e WHERE e.task_id = s.task_id
+          AND e.status IN ('queued', 'running')
+      )`;
+}
+
+const runnableV2Stage = `s.stage IN (${runnableStageList}) AND s.hold_reason IS NULL`;
+
+export function startableV2TaskIds(
+  db: Connection,
+  maxActiveTasksPerGoal: number,
+) {
+  return db
+    .query<{ taskId: string }>(
+      `${firstV2Tasks()} AND ${runnableV2Stage} ORDER BY t.rowid`,
+    )
+    .all(maxActiveTasksPerGoal);
+}
+
+export function isStartableV2Task(
+  db: Connection,
+  taskId: string,
+  maxActiveTasksPerGoal: number,
+) {
+  return (
+    db
+      .query(`${firstV2Tasks()} AND ${runnableV2Stage} AND s.task_id = ?`)
+      .get(maxActiveTasksPerGoal, taskId) !== null
+  );
+}
+
+export function retryableV2PlanIds(
+  db: Connection,
+  before: string,
+  maxActiveTasksPerGoal: number,
+) {
+  return db
+    .query<{ taskId: string }>(
+      `${firstV2Tasks()}
+    AND s.stage = 'plan' AND s.hold_reason = 'base-unavailable' AND s.updated_at <= ?
+    ORDER BY t.rowid`,
+    )
+    .all(maxActiveTasksPerGoal, before);
+}
+
+export function beginV2Stage(
+  db: Connection,
+  audit: WorkflowAudit,
+  taskId: string,
+  revision: number,
+  maxActiveTasksPerGoal: number,
+) {
+  const task = v2Task(db, identifier(taskId));
+  if (
+    !task ||
+    task.revision !== count(revision) ||
+    !isStartableV2Task(db, taskId, maxActiveTasksPerGoal)
+  )
+    return false;
+  audit.append("task.stage-started", "task", taskId, {
+    stage: task.stage,
+    revision,
+    attempt: task.journalAttempt,
+  });
+  return true;
 }
 
 function auditStage(
@@ -703,6 +813,14 @@ function auditStage(
     attempt: task.journalAttempt,
     ...(task.baseMainCommit !== null && { base: task.baseMainCommit }),
     ...(task.candidateCommit !== null && { candidate: task.candidateCommit }),
+    ...(task.candidateDigest !== null && {
+      candidateDigest: task.candidateDigest,
+    }),
+    ...(task.patchId !== null && { patchId: task.patchId }),
+    ...(task.checkDigest !== null && {
+      checkDigest: task.checkDigest,
+      ...(task.branch !== null && { branch: task.branch }),
+    }),
     ...(task.prNumber !== null && { prNumber: task.prNumber }),
   });
 }
@@ -714,16 +832,32 @@ export function initV2Task(
   goalId: string,
 ) {
   requireTaskGoal(db, identifier(taskId), identifier(goalId));
-  const { changes } = db
-    .query(
-      `INSERT INTO task_stages (task_id, goal_id, stage, updated_at)
-    SELECT ?1, ?2, 'plan', ?3 WHERE NOT EXISTS (
-      SELECT 1 FROM task_stages WHERE task_id = ?1
-    )`,
-    )
-    .run(taskId, goalId, audit.at);
-  const task = v2Task(db, taskId)!;
-  if (changes) auditStage(audit, null, task, "initialized");
+  const existing = v2Task(db, taskId);
+  if (existing) return existing;
+  const task: V2Task = {
+    taskId,
+    goalId,
+    stage: "plan",
+    holdReason: null,
+    branch: null,
+    baseMainCommit: null,
+    candidateCommit: null,
+    candidateDigest: null,
+    patchId: null,
+    journalAttempt: 0,
+    prNumber: null,
+    roundTrips: 0,
+    collisions: 0,
+    workSessionId: null,
+    checkDigest: null,
+    revision: 0,
+    updatedAt: audit.at,
+  };
+  auditStage(audit, null, task, "initialized");
+  db.query(
+    `INSERT INTO task_stages (task_id, goal_id, stage, updated_at)
+       VALUES (?, ?, 'plan', ?)`,
+  ).run(taskId, goalId, audit.at);
   return task;
 }
 
@@ -732,10 +866,7 @@ export function transitionV2Task(
   audit: WorkflowAudit,
   taskId: string,
   revision: number,
-  change: { [K in keyof TaskStageFields]?: TaskStageFields[K] | undefined } & {
-    stage: Stage;
-    reason: string;
-  },
+  change: V2TaskChange,
 ): V2Task | null {
   const current = v2Task(db, identifier(taskId));
   if (!current || current.revision !== count(revision)) return null;
@@ -756,8 +887,7 @@ export function transitionV2Task(
     checkDigest = current.checkDigest,
   } = change;
   oneOf(stage, stages);
-  if (stage !== current.stage && terminalStages.includes(current.stage))
-    throw new ContractError();
+  if (terminalStages.includes(current.stage)) throw new ContractError();
   string(reason, 1, 256);
   if (
     holdReason !== null &&
@@ -782,6 +912,29 @@ export function transitionV2Task(
   if (candidateDigest !== null) string(candidateDigest, 1, 200);
   if (patchId !== null) string(patchId, 1, 200);
   if (workSessionId !== null) identifier(workSessionId);
+  integer(journalAttempt, 0, 64);
+  if (prNumber !== null) integer(prNumber, 1, maxInteger);
+  count(roundTrips);
+  count(collisions);
+  const task: V2Task = {
+    ...current,
+    stage,
+    holdReason,
+    branch,
+    baseMainCommit,
+    candidateCommit,
+    candidateDigest,
+    patchId,
+    journalAttempt,
+    prNumber,
+    roundTrips,
+    collisions,
+    workSessionId,
+    checkDigest,
+    revision: revision + 1,
+    updatedAt: audit.at,
+  };
+  auditStage(audit, current.stage, task, reason);
   const { changes } = db
     .query(
       `UPDATE task_stages SET stage = ?, hold_reason = ?, branch = ?, base_main_commit = ?,
@@ -797,18 +950,31 @@ export function transitionV2Task(
       candidateCommit,
       candidateDigest,
       patchId,
-      integer(journalAttempt, 0, 64),
-      prNumber === null ? null : integer(prNumber, 1, maxInteger),
-      count(roundTrips),
-      count(collisions),
+      journalAttempt,
+      prNumber,
+      roundTrips,
+      collisions,
       workSessionId,
       checkDigest,
       audit.at,
       taskId,
       revision,
     );
-  if (!changes) return null;
-  const task = v2Task(db, taskId)!;
-  auditStage(audit, current.stage, task, reason);
+  if (changes !== 1)
+    throw new Error("Stage revision changed during transaction");
+  if (goalWorkflow(db, task.goalId) === "v2") {
+    const status =
+      stage === "done"
+        ? "succeeded"
+        : stage === "withdrawn"
+          ? "cancelled"
+          : "registered";
+    db.query("UPDATE tasks SET status = ? WHERE id = ? AND status <> ?").run(
+      status,
+      taskId,
+      status,
+    );
+    if (terminalStages.includes(stage)) completeV2Goal(db, audit, task.goalId);
+  }
   return task;
 }

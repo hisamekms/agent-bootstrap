@@ -2095,8 +2095,12 @@ export class ReviewedIntegration {
     resolved.held?.release();
   }
 
-  /** Verify the pinned candidate before review when a host suite is configured. */
-  async verifyCandidate(id?: string): Promise<VerificationResult> {
+  /** Verify the pinned candidate. With a separate resolve stage, keep the
+   * candidate immutable and let verification load its resolved environment. */
+  async verifyCandidate(
+    id?: string,
+    options?: { resolved: true },
+  ): Promise<VerificationResult> {
     if (!this.#plan.verification) return { passed: false };
     const events = await this.#journal.read();
     let pin = candidatePin(events, await this.#target());
@@ -2109,7 +2113,7 @@ export class ReviewedIntegration {
     let diff = await this.#checkedDiff(pin);
     let held: Awaited<ReturnType<EnsureTaskEnvironment>> | undefined;
     try {
-      if (id && this.#plan.resolveCandidate) {
+      if (id && this.#plan.resolveCandidate && !options?.resolved) {
         try {
           const original = pin.candidate;
           ({ pin, held } = await this.#resolve(pin, events, append, id));

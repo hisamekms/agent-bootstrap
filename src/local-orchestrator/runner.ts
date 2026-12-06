@@ -742,8 +742,14 @@ export class ActorRunner {
       value.goalId === undefined ? undefined : identifier(value.goalId);
     if (mode !== "goal-design" && goalId === undefined)
       throw new ContractError();
-    const goal = goalId === undefined ? undefined : this.#activeGoal(goalId);
     const { store } = this.#deps;
+    if (
+      mode !== "goal-design" &&
+      goalId !== undefined &&
+      store.goalWorkflow(goalId) === "v2"
+    )
+      throw new OrchestratorStoreError("workflow-v2");
+    const goal = goalId === undefined ? undefined : this.#activeGoal(goalId);
     if (mode !== "goal-design" && goal) store.assertGoalPlanningReady(goal.id);
     if (mode === "task-decomposition" && goal) {
       const id = store.unresolvedGoalDecompositionExecution(goal.id);

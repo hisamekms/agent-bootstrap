@@ -584,6 +584,7 @@ async function launchConcierge(
         () => readLiveBase?.() ?? localMainCommit(repoRoot, true),
         verificationConfig?.profile,
       );
+    store?.recoverInterruptedV2Executions();
     store?.configureWorkflow(layers.config.workflow ?? "v1");
     if (workplace && store) recordWorkplaceCheckConfiguration(store, layers);
     console.log(`Audit database ${displayedAuditPath}`);
@@ -847,6 +848,10 @@ async function launchConcierge(
             tryJobSlot: () => tryStartVmJob(target.env),
             tryRecoverySlot: () => tryLockVmJob(target.env),
           },
+          readChecksDigest: () =>
+            resolvedChecks(
+              loadConfig({ ...process.env, MSB_HOME: home }, configDirectory),
+            )?.digest,
           readHostChecks: () =>
             loadConfig({ ...process.env, MSB_HOME: home }, configDirectory)
               .config.hostChecks ?? [],

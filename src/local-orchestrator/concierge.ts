@@ -1,3 +1,4 @@
+import { Conductor } from "./conductor-runtime.ts";
 import {
   createConciergeEventChannel,
   type ConciergeEventChannel,
@@ -273,6 +274,7 @@ export interface ConciergeDeps {
   readonly note?: (message: string) => void;
   readonly verification?: Verification;
   readonly readVerification?: () => Verification | undefined;
+  readonly readChecksDigest?: () => string | undefined;
   readonly taskEnvironment?: Omit<TaskEnvironmentOptions, "autoBuild">;
   readonly listen?: (
     ...args: Parameters<typeof HostApiServer.listen>
@@ -923,6 +925,23 @@ export async function startConcierge(
 ) {
   const { host, store, auth, install } = deps;
   const { config, baseImage, conciergeProfile } = deps;
+  const v2 = store.hasV2Workflow();
+  const tryVmJobSlot = deps.hostCheckPaths?.tryJobSlot;
+  if (v2 && !tryVmJobSlot)
+    throw new ConfigError(
+      "workflow",
+      "Workflow v2 requires a VM job slot provider.",
+      "Start Concierge with a host that supplies a VM job slot.",
+    );
+  if (
+    v2 &&
+    !(deps.readVerification ? deps.readVerification() : deps.verification)
+  )
+    throw new ConfigError(
+      "verification",
+      "Workflow v2 requires a verification suite.",
+      "Configure verification before starting the v2 workflow.",
+    );
   const state = userStateDirectory(options.target?.env ?? process.env);
   const conciergeVariable = requireConciergeSecretLaunch(
     config,
@@ -1294,9 +1313,7 @@ export async function startConcierge(
       ...(tasks ? { tasks } : {}),
       autoApproveRegistrations: true,
       canScheduleTasks: () => !isStopping(),
-      ...(deps.hostCheckPaths && {
-        tryVmJobSlot: deps.hostCheckPaths.tryJobSlot,
-      }),
+      ...(tryVmJobSlot && { tryVmJobSlot }),
       runPlanner: (...args) => {
         if (isStopping()) throw new Error("Concierge session ended");
         return runPlanner(...args);
@@ -1337,6 +1354,25 @@ export async function startConcierge(
         }
       },
     });
+    if (v2 && !tasks)
+      throw new ConfigError(
+        "workflow",
+        "Workflow v2 requires Executor and verification support.",
+        "Start Concierge with a host that supports both.",
+      );
+    const conductor =
+      v2 && tasks && tryVmJobSlot
+        ? new Conductor({
+            store,
+            tasks,
+            currentMain,
+            scan,
+            tryVmJobSlot,
+            canContinue: () => !isStopping(),
+            readChecksDigest: deps.readChecksDigest,
+          })
+        : undefined;
+    let nextConductorTick = 0;
     let drainRequested = false;
     let conciergeStarted = false;
     const scheduleDrain = () => {
@@ -1345,6 +1381,18 @@ export async function startConcierge(
       if (drain) return;
       drainRequested = false;
       drain = runner.drain();
+      if (conductor) {
+        drain = drain.then(async () => {
+          if (isStopping() || performance.now() < nextConductorTick) return;
+          try {
+            if (store.hasV2Work()) await conductor.tick();
+          } catch {
+            console.error("concierge-conductor-tick-failed");
+          } finally {
+            nextConductorTick = performance.now() + 15_000;
+          }
+        });
+      }
       void drain.then(
         () => {
           drain = undefined;

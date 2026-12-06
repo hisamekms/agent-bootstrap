@@ -456,6 +456,7 @@ export class GoalPublisher {
       const block = this.#store.hostCheckJob();
       if (this.#stopped || block?.status === "running") return;
       const { id } = goal;
+      if (this.#store.goalWorkflow(id) === "v2") continue;
       const record = this.#store.goalPublishRecord(id);
       if (block && record?.pr?.state !== "open") continue;
       const opening = record?.pendingMutation?.step === "open-pr";
@@ -695,6 +696,8 @@ export class GoalPublisher {
       throw new PublishError("publish-busy");
     if (!this.#config.enabled) throw new PublishError("publish-disabled");
     if (!goal) throw new OrchestratorStoreError("not-found");
+    if (this.#store.goalWorkflow(goal.id) === "v2")
+      throw new OrchestratorStoreError("workflow-v2");
     await this.#publish(goal, expectedHead, true, expectedPr, operatorTitle);
     return publishView(
       this.#config,
@@ -1148,6 +1151,8 @@ export class GoalPublisher {
     try {
       const goal = this.#store.getGoal(id);
       if (!goal) throw new OrchestratorStoreError("not-found");
+      if (this.#store.goalWorkflow(goal.id) === "v2")
+        throw new OrchestratorStoreError("workflow-v2");
       let record = this.#store.goalPublishRecord(goal.id);
       if (record?.closeDiscard) throw new PublishError("publish-busy");
       const pr = record?.pr;

@@ -155,6 +155,35 @@ async function rejects(promise: Promise<unknown>, code: string) {
   );
 }
 
+test("private Task branch persists ownership and rejects same-base prefix collisions", async (t) => {
+  const { root, repository, c1, c2 } = await fixture(t);
+  const branch = new LocalGitIntegration({
+    binary: gitBinary,
+    repository,
+    stagingRoot: join(root, "staging"),
+    branch: "lo/task-01234567",
+  });
+  const owner = "01234567-0000-4000-8000-000000000001";
+  const collidingOwner = "01234567-0000-4000-8000-000000000002";
+  await branch.initializePrivateBranch(c1, owner);
+  await branch.initializePrivateBranch(c1, owner);
+  await branch.assertTaskBranchBase(owner, c1);
+  await rejects(
+    branch.initializePrivateBranch(c1, collidingOwner),
+    "branch-collision",
+  );
+  await rejects(branch.initializePrivateBranch(c2, owner), "branch-collision");
+  await rejects(
+    branch.assertTaskBranchBase(collidingOwner, c1),
+    "branch-collision",
+  );
+  assert.equal(await branch.branchHead(), c1);
+  assert.match(
+    await branch.patchId(await branch.diff(c1, c2)),
+    /^[a-f0-9]{40}$/,
+  );
+});
+
 test("workspace has full history, work/base refs, no remotes and a HEAD index", async (t) => {
   const { integration, c1, c3 } = await fixture(t);
   const ws = await integration.prepareWorkspace({ base: c3 });

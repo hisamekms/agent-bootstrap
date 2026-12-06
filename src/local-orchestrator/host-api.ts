@@ -1604,6 +1604,7 @@ const reportedStoreCodes = [
   "scope-grant-invalid",
   "task-supersede-unchanged",
   "task-constraints",
+  "workflow-v2",
   "session-busy",
   "host-check-blocked",
   "goal-inactive",
@@ -1640,6 +1641,7 @@ const actionCodes = [
   "task-has-dependents",
   "task-supersede-unchanged",
   "task-constraints",
+  "workflow-v2",
   "toolchain-profile",
   "stale-digest",
   "supersede-source-invalid",
@@ -2385,6 +2387,8 @@ async function callTool(
                         ((tool === "request_planner" ||
                           tool === "draft_task") &&
                           reported === "goal-waiting") ||
+                        (tool === "request_planner" &&
+                          reported === "workflow-v2") ||
                         tool.startsWith("memory_") ||
                         legacyStoreCodes.includes(reported)),
                   ) ?? "tool-failed")
