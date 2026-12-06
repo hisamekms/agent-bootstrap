@@ -2550,6 +2550,21 @@ export class SqliteAudit implements AuditSink {
     }));
   }
 
+  /** Read one invocation's network evidence or fail if it exceeds the bound. */
+  readNetworkEvents(id: string): NetworkEvent[] {
+    const validated = invocationId(id);
+    return this.#readSnapshot(() => {
+      if (this.#version < 5) throw new AuditStoreError("read-failed");
+      const rows = this.#database
+        .query(
+          "SELECT * FROM network_events WHERE invocation_id = ? LIMIT 1025",
+        )
+        .all(validated);
+      if (rows.length > 1024) throw new AuditStoreError("read-failed");
+      return rows.map(parseNetworkRow).sort((a, b) => a.sequence - b.sequence);
+    });
+  }
+
   /** Rows follow table order, then sequence. Request claims are task-scoped
    * private deduplication state and are excluded from execution exports. */
   readSince(sequenceWatermark: AuditSequenceWatermark): AuditExportRecord[] {
