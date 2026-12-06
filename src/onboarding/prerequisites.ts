@@ -506,6 +506,17 @@ export async function doctor(
       );
     }
     layers = loadConfig(host.env, target?.configDirectory, host.actorHarnesses);
+    const vmJobs = vmJobHeld(host.env);
+    add(
+      check(
+        "vm-job-slots",
+        "ok",
+        `${vmJobs.configuredSlots} configured. ${vmJobs.slots
+          .map(({ slot, held }) => `Slot ${slot} ${held ? "held" : "free"}`)
+          .join(", ")}.`,
+      ),
+      false,
+    );
     if (!concierge && lock) {
       if (target) add(await environmentDoctor(target, lock), false);
       if (path === undefined) {
@@ -555,7 +566,7 @@ export async function doctor(
         !valid,
       );
       if (job?.status === "running" || job?.status === "interrupted") {
-        const live = job.status === "running" && vmJobHeld(target.env);
+        const live = job.status === "running" && vmJobs.slots[0]?.held;
         if (!live) {
           const listing =
             job.msbHome && isAbsolute(job.msbHome)

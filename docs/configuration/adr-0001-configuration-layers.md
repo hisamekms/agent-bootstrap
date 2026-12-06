@@ -46,6 +46,59 @@ A declaration never takes effect by itself. The operator imports it into
 approved permissions with the CLI. Changes that agents make to the
 repository can therefore only cause a drift warning (C4).
 
+#### VM job slots
+
+Set `vmJobs` only in the user config. The settings apply across all targets
+using the same user state directory. For example:
+
+```json
+{
+  "version": 1,
+  "vmJobs": { "slots": 2, "memoryMiB": 4096, "cpus": 4 }
+}
+```
+
+`slots` accepts 1 through 8 and defaults to 1. Slot 0 keeps the existing
+`vm-job.sqlite` path. Optional positive integer `memoryMiB` and `cpus` cap
+the sum of the declared profile resources for jobs holding slots. Each job
+must declare every resource with a cap. With no caps, the pool uses the slot
+count alone for admission. Doctor reports the configured count and the
+observed state of each slot. A launcher exit frees its slot and budget.
+Stop older launchers before enabling multiple slots. Older versions only
+coordinate through slot 0.
+
+The audited volume shell uses the pool with its Concierge profile weight.
+Scheduled tasks, Concierge boot and host checks currently share one
+acquisition callback that reserves the entire pool. That callback uses the
+maximum declared resource in the runtime catalog for each capped dimension.
+Set a `profileResources.base` override for every capped dimension because
+the base profile otherwise uses backend defaults. Legacy standalone callers
+without a profile weight run exclusively with slot-only configuration. With
+a budget they need a declared weight to start. Targets that use host checks
+require slot-only configuration because target-owned tooling has no declared
+sandbox profile. Host-check recovery can
+reserve the pool despite a durable host-check block, which otherwise
+prevents admission across all targets until cleared.
+
+The budget covers jobs holding leases. Concierge releases its boot lease
+when the terminal is ready, and research uses its existing pool. Those VMs
+can remain live outside this budget. The D11 rule still requires releasing
+the lease before waiting once Executor question and resume support lands.
+
+The concurrent volume shells can share `MSB_HOME` and a target audit
+database. Their audited invocations use unique sandbox names, private staging
+directories and SQLite audit writes. The target's JSONL telemetry exporter
+enforces one writer and reports dropped telemetry on contention. The required
+SQLite audit and its fail-closed authorization are independent of telemetry.
+Encrypted mounts retain their own lease checks. Egress policy and audit identity are bound to the invocation and
+gateway listeners use OS-assigned loopback ports. Secret-file delivery uses
+a private Unix socket per delivery, and credential placeholders are passed
+to individual sandbox creates. Scheduled jobs that exercise these credential
+paths keep the exclusive lease while their shared callback is in use.
+See [D16](../local-orchestrator/adr-0006-five-stage-workflow.md#d16-vm-の枠を複数にする)
+for the independent review and real-VM evidence required to widen
+concurrency.
+
 ### C2. Projects are registered by name
 
 `agent-bootstrap project add <path> [--name <name>]` registers a project.

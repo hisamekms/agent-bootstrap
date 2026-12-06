@@ -53,6 +53,7 @@ import {
   type ClaudeCodeAuth,
 } from "../../src/claude-code.ts";
 import { ALPINE_3_23 } from "../../src/image-recipes.ts";
+import { PROFILE_NAMES } from "../../src/sandbox-profiles.ts";
 import { escapeTerminalControls } from "../../src/local-orchestrator/analysis.ts";
 import {
   conciergeCommand,
@@ -244,6 +245,21 @@ export function recordWorkplaceCheckConfiguration(
   }
 }
 
+function hostChecksWithinVmBudget(layers: ReturnType<typeof loadConfig>) {
+  const checks = layers.config.hostChecks ?? [];
+  const limits = layers.user.vmJobs;
+  if (
+    checks.length &&
+    (limits?.memoryMiB !== undefined || limits?.cpus !== undefined)
+  )
+    throw new ConfigError(
+      "vmJobs",
+      "Host checks run target-owned tools without a declared sandbox profile.",
+      "Use a slot-only VM job configuration for targets that run host checks.",
+    );
+  return checks;
+}
+
 async function main(args: readonly string[]) {
   if (args[0] === "workplace") {
     let flags: ReturnType<typeof parseWorkplaceArgs>;
@@ -394,6 +410,30 @@ async function launchConcierge(
       );
   if (!conciergeProfile)
     throw new Error("The profile lock must include the Concierge image");
+  // The shared hook can start any of these profiles. Until the caller can
+  // supply the selected profile, reserve the largest declared resources.
+  const jobProfiles = PROFILE_NAMES.filter((name) => profiles.has(name)).map(
+    (name) => profiles.get(name),
+  );
+  const sharedJobWeight: { memoryMiB?: number; cpus?: number } = {};
+  for (const resource of ["memoryMiB", "cpus"] as const) {
+    const values = jobProfiles.map((profile) => profile[resource] ?? 0);
+    if (values.every((value) => value > 0))
+      sharedJobWeight[resource] = Math.max(...values);
+  }
+  if (!volumeShell) {
+    hostChecksWithinVmBudget(layers);
+    for (const resource of ["memoryMiB", "cpus"] as const) {
+      const limit = layers.user.vmJobs?.[resource];
+      const weight = sharedJobWeight[resource];
+      if (limit !== undefined && (weight === undefined || weight > limit))
+        throw new ConfigError(
+          `vmJobs.${resource}`,
+          "Concierge scheduling needs explicit resources for every runtime profile within the configured budget.",
+          "Check the base profile resource override and user VM job budget.",
+        );
+    }
+  }
   setStage("configure Concierge");
   const model = resolveClaudeModel(effective);
   const mode = flags.mode ?? (conciergeVariable ? "default" : "auto");
@@ -705,8 +745,10 @@ async function launchConcierge(
     setStage("launch or clean up session");
     if (volumeShell) {
       const { host } = observed;
-      const result = await withVmJob(target.env, () =>
-        host.runVolumeShell(volumeShell),
+      const result = await withVmJob(
+        target.env,
+        () => host.runVolumeShell(volumeShell),
+        { weight: conciergeProfile },
       );
       if (result.code) console.error(result.code);
       if (result.outcome !== "ok" || result.terminal?.exitCode !== 0)
@@ -915,7 +957,12 @@ async function launchConcierge(
           hostCheckPaths: {
             agentHome: home,
             auditRoot: config.directory,
-            tryJobSlot: () => tryStartVmJob(target.env),
+            // Host checks, boot, ActorRunner and Conductor share this hook.
+            tryJobSlot: () =>
+              tryStartVmJob(target.env, {
+                exclusive: true,
+                weight: sharedJobWeight,
+              }),
             tryRecoverySlot: () => tryLockVmJob(target.env),
           },
           readChecks: () =>
@@ -923,8 +970,9 @@ async function launchConcierge(
               loadConfig({ ...process.env, MSB_HOME: home }, configDirectory),
             ),
           readHostChecks: () =>
-            loadConfig({ ...process.env, MSB_HOME: home }, configDirectory)
-              .config.hostChecks ?? [],
+            hostChecksWithinVmBudget(
+              loadConfig({ ...process.env, MSB_HOME: home }, configDirectory),
+            ),
           ...(!volumeShell && {
             readVerification,
           }),
