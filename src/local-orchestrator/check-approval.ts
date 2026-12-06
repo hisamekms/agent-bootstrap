@@ -1,6 +1,6 @@
 import { readDeclarationAtCommit } from "../config/projects.ts";
 import { gradingInputChanges, gradingInputDigest } from "./check-inputs.ts";
-import type { CheckDefinition } from "./checks.ts";
+import { checksContent, type CheckDefinition } from "./checks.ts";
 import { canonicalJson, contentDigest } from "./model.ts";
 
 function declaredInputs(definitions: readonly CheckDefinition[]) {
@@ -18,7 +18,10 @@ export async function detectCheckApproval(
   const definitionChanged = canonicalJson(before) !== canonicalJson(after);
   const baseInputs = declaredInputs(before?.definitions ?? []);
   const candidateInputs = declaredInputs(after?.definitions ?? []);
-  const [inputsChanged, approvalDigest] = await Promise.all([
+  const approvedChecks = after ? checksContent(after) : null;
+  // Taking inputs from the approved base is deferred to a later PR.
+  // For now, treat declared inputs as protected files in the candidate.
+  const [inputsChanged, inputDigest] = await Promise.all([
     gradingInputChanges(gitDir, base, candidate, [
       ...new Set([...baseInputs, ...candidateInputs]),
     ]),
@@ -26,14 +29,17 @@ export async function detectCheckApproval(
       gitDir,
       candidate,
       candidateInputs,
-      contentDigest(after?.definitions ?? []),
+      contentDigest(approvedChecks),
     ),
   ]);
   return {
     required: definitionChanged || inputsChanged.length > 0,
     definitionChanged,
     inputsChanged,
-    approvalDigest,
+    approvalDigest: contentDigest({
+      checks: approvedChecks,
+      gradingInputDigest: inputDigest,
+    }),
   };
 }
 
@@ -48,10 +54,16 @@ export function matchesCheckApprovalBinding(
   approved: CheckApprovalBinding,
   current: CheckApprovalBinding,
 ): boolean {
+  const fullSha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
   return (
     approved.base === current.base &&
     approved.head === current.head &&
     approved.checkDefinitionVersion === current.checkDefinitionVersion &&
-    approved.reviewRuleVersion === current.reviewRuleVersion
+    approved.reviewRuleVersion === current.reviewRuleVersion &&
+    fullSha.test(current.base) &&
+    fullSha.test(current.head) &&
+    [current.checkDefinitionVersion, current.reviewRuleVersion].every(
+      (version) => typeof version === "string" && version.trim().length > 0,
+    )
   );
 }

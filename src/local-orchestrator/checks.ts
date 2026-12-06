@@ -306,13 +306,11 @@ export function parseChecksConfig(
   };
 }
 
-type ChecksContent = Omit<ResolvedChecks, "digest">;
-
-function checksContent({
+export function checksContent<Definition extends CheckDefinition>({
   profile,
   protectedPaths,
   definitions,
-}: ChecksContent) {
+}: Omit<ChecksConfig, "definitions"> & { definitions: readonly Definition[] }) {
   return {
     v: 1,
     ...(profile !== undefined && { profile }),
@@ -323,13 +321,14 @@ function checksContent({
   };
 }
 
-export function checksDigest(checks: ChecksContent): string {
-  // This effective configuration digest includes source and the defaulted profile.
-  // PR 3 must derive the CheckApproval digest from approved-layer definitions only.
+export function checksDigest(checks: Omit<ResolvedChecks, "digest">): string {
+  // The effective configuration includes source and the defaulted profile.
   return contentDigest(checksContent(checks));
 }
 
-export function checksConfigJson(checks: ChecksContent): string {
+export function checksConfigJson(
+  checks: Omit<ResolvedChecks, "digest">,
+): string {
   return canonicalJson(checksContent(checks), CHECK_CONFIG_BYTES);
 }
 

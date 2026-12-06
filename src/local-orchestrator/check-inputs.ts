@@ -1,5 +1,9 @@
 import { resolve } from "node:path";
-import { runLocalGit } from "../git-integration.ts";
+import {
+  GitIntegrationError,
+  runLocalGit,
+  streamLocalGit,
+} from "../git-integration.ts";
 import { humanReviewMatcher } from "./human-review-paths.ts";
 import { contentDigest } from "./model.ts";
 
@@ -37,6 +41,38 @@ function gitRecords(stdout: Buffer) {
   return records;
 }
 
+async function* streamedGitRecords(stdout: AsyncIterable<Buffer>) {
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  let pending: Buffer[] = [];
+  let pendingBytes = 0;
+  for await (const chunk of stdout) {
+    let start = 0;
+    for (
+      let end = chunk.indexOf(0);
+      end !== -1;
+      end = chunk.indexOf(0, start)
+    ) {
+      const part = chunk.subarray(start, end);
+      const size = pendingBytes + part.length;
+      if (size > gitOutputLimit) throw new GitIntegrationError("output-limit");
+      yield decoder.decode(
+        pending.length ? Buffer.concat([...pending, part], size) : part,
+      );
+      pending = [];
+      pendingBytes = 0;
+      start = end + 1;
+    }
+    if (start < chunk.length) {
+      pendingBytes += chunk.length - start;
+      // Bound a single malformed or oversized record without limiting the tree.
+      if (pendingBytes > gitOutputLimit)
+        throw new GitIntegrationError("output-limit");
+      pending.push(chunk.subarray(start));
+    }
+  }
+  if (pendingBytes) throw new Error("Invalid Git path listing");
+}
+
 function checkPathCount(count: number) {
   if (count > GRADING_INPUT_PATH_LIMIT)
     throw new Error("Grading inputs exceed the 1024-path limit");
@@ -53,20 +89,34 @@ export async function gradingInputDigest(
   const patterns = [...new Set(inputs)].sort();
   const entries = new Map<string, [mode: string, oid: string]>();
   if (patterns.length) {
-    const { stdout } = await git(gitDir, ["ls-tree", "-r", "-z", commit]);
+    const directory = resolve(gitDir);
     const matchInputs = humanReviewMatcher(patterns);
-    for (const record of gitRecords(stdout)) {
-      const entry = /^(\d{6}) (blob|commit) ([0-9a-f]+)\t([^\0]+)$/u.exec(
-        record,
+    try {
+      await streamLocalGit(
+        "/usr/bin/git",
+        ["ls-tree", "-r", "-z", commit],
+        { cwd: directory, gitDir: directory },
+        async (stdout) => {
+          for await (const record of streamedGitRecords(stdout)) {
+            const entry = /^(\d{6}) (blob|commit) ([0-9a-f]+)\t([^\0]+)$/u.exec(
+              record,
+            );
+            if (!entry || entry[3]!.length !== commit.length)
+              throw new Error("Invalid Git tree entry");
+            const [, mode, type, oid, path] = entry;
+            if (!mode || !oid || !path)
+              throw new Error("Invalid Git tree entry");
+            if (!matchInputs([path]).length) continue;
+            if (type !== "blob")
+              throw new Error("Grading inputs must be Git blobs");
+            if (entries.has(path)) throw new Error("Duplicate Git tree path");
+            entries.set(path, [mode, oid]);
+            checkPathCount(entries.size);
+          }
+        },
       );
-      if (!entry || entry[3]!.length !== commit.length)
-        throw new Error("Invalid Git tree entry");
-      const [, mode, type, oid, path] = entry;
-      if (!mode || !oid || !path) throw new Error("Invalid Git tree entry");
-      if (!matchInputs([path]).length) continue;
-      if (type !== "blob") throw new Error("Grading inputs must be Git blobs");
-      if (entries.has(path)) throw new Error("Duplicate Git tree path");
-      entries.set(path, [mode, oid]);
+    } finally {
+      // Preserve the path-limit diagnostic after the Git stream is closed.
       checkPathCount(entries.size);
     }
   }

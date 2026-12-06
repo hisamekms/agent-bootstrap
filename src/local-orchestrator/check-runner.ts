@@ -8,7 +8,12 @@ import {
 import { ROLE_PROFILES, type ProfileName } from "../sandbox-profiles.ts";
 import { gradingInputDigest, validateCheckCommitId } from "./check-inputs.ts";
 import type { CheckWhen, ResolvedChecks } from "./checks.ts";
-import { builtInCredentialMatch } from "./credential-scan.ts";
+import { ClaudeRunError } from "./claude-errors.ts";
+import {
+  builtInCredentialScanner,
+  CredentialScanIncomplete,
+} from "./credential-scan.ts";
+import { escapeTerminalControls } from "./display-text.ts";
 import type { HostCheckRunner } from "./host-check-run.ts";
 import { contentDigest } from "./model.ts";
 
@@ -104,17 +109,28 @@ export class VerificationCheckError extends Error {
 }
 
 type Outcome =
-  | { status: "passed"; code: "passed" }
-  | { status: "failed"; code: "check-failed" }
-  | { status: "timed-out"; code: "runner-timeout" }
-  | { status: "interrupted"; code: "runner-cancelled" }
+  | { classification: "check"; status: "passed"; code: "passed" }
+  | { classification: "check"; status: "failed"; code: "check-failed" }
+  | { classification: "check"; status: "timed-out"; code: "check-timeout" }
   | {
+      classification: "infrastructure";
+      status: "timed-out";
+      code: "runner-timeout";
+    }
+  | {
+      classification: "infrastructure";
+      status: "interrupted";
+      code: "runner-cancelled";
+    }
+  | {
+      classification: "infrastructure";
       status: "error";
-      code:
-        | "vm-start-failed"
-        | "command-not-found"
-        | "runner-error"
-        | "credential-leak";
+      code: "vm-start-failed" | "command-not-found" | "runner-error";
+    }
+  | {
+      classification: "boundary-violation";
+      status: "error";
+      code: "credential-leak" | "scan-incomplete";
     };
 
 type CheckResultSummary = {
@@ -129,6 +145,7 @@ export interface CheckRun extends CheckPin {
   readonly taskId: string;
   readonly location: "verification-vm";
   readonly rerun: boolean;
+  readonly classification: Outcome["classification"];
   readonly status: Outcome["status"];
   readonly startedAt: string;
   readonly finishedAt: string;
@@ -137,7 +154,8 @@ export interface CheckRun extends CheckPin {
 }
 
 export interface CheckBatchResult {
-  readonly status: "pass" | "fail" | "pending-host";
+  readonly status: "pass" | "fail" | "pending-host" | "no-gates";
+  readonly hardStop: boolean;
   readonly gateRuns: readonly CheckRun[];
   readonly advisoryRuns: readonly CheckRun[];
   readonly hostRequests: readonly HostCheckRequest[];
@@ -145,6 +163,11 @@ export interface CheckBatchResult {
 
 const maxResultBytes = 4096;
 const maxLastLines = 10;
+const runnerTimeout = {
+  classification: "infrastructure",
+  status: "timed-out",
+  code: "runner-timeout",
+} as const satisfies Outcome;
 
 function outputLines(bytes: Uint8Array) {
   return new TextDecoder()
@@ -166,16 +189,26 @@ function runnerOutcome(
   result: Awaited<ReturnType<VerificationCheckRunner["run"]>>,
 ): Outcome {
   if (result.status === "timed-out")
-    return { status: "timed-out", code: "runner-timeout" };
+    return {
+      classification: "check",
+      status: "timed-out",
+      code: "check-timeout",
+    };
   if (result.status === "cancelled")
-    return { status: "interrupted", code: "runner-cancelled" };
-  // The sandbox's direct command wrapper uses the conventional exec status.
-  if (result.exitCode === 127)
-    return { status: "error", code: "command-not-found" };
-  if (result.exitCode === 0) return { status: "passed", code: "passed" };
+    return {
+      classification: "infrastructure",
+      status: "interrupted",
+      code: "runner-cancelled",
+    };
+  if (result.exitCode === 0)
+    return { classification: "check", status: "passed", code: "passed" };
   if (result.exitCode === null)
-    return { status: "error", code: "runner-error" };
-  return { status: "failed", code: "check-failed" };
+    return {
+      classification: "infrastructure",
+      status: "error",
+      code: "runner-error",
+    };
+  return { classification: "check", status: "failed", code: "check-failed" };
 }
 
 /** Share one instance across CheckRunner invocations on the host. */
@@ -258,29 +291,53 @@ export class CheckRunner {
       );
       prepared.push({ check, inputDigest });
     }
-    const groups = await Promise.all(
-      prepared.map(
-        async ({ check, inputDigest }): Promise<[CheckRun, ...CheckRun[]]> => {
-          const run = (rerun: boolean) =>
-            this.#slots.run(check.slots, () =>
-              this.#attempt(check, taskId, profile, inputDigest, rerun),
-            );
-          const first = await run(false);
-          return check.flaky === "retry-once" && first.status === "failed"
-            ? [first, await run(true)]
-            : [first];
-        },
-      ),
-    );
+    let hardStop = false;
+    const groups = (
+      await Promise.all(
+        prepared.map(
+          async ({
+            check,
+            inputDigest,
+          }): Promise<[CheckRun, ...CheckRun[]] | undefined> => {
+            const run = (rerun: boolean) =>
+              this.#slots.run(check.slots, async () => {
+                if (hardStop) return;
+                const attempt = await this.#attempt(
+                  check,
+                  taskId,
+                  profile,
+                  inputDigest,
+                  rerun,
+                );
+                // Mark the batch before releasing the slot so queued work can stop.
+                hardStop ||= attempt.classification === "boundary-violation";
+                return attempt;
+              });
+            const first = await run(false);
+            if (!first) return;
+            const retry =
+              check.flaky === "retry-once" &&
+              first.classification === "check" &&
+              first.status !== "passed";
+            const second = retry ? await run(true) : undefined;
+            return second ? [first, second] : [first];
+          },
+        ),
+      )
+    ).filter((runs) => runs !== undefined);
     const gateRuns = groups.filter(([run]) => run.mode === "gate");
     const advisoryRuns = groups.filter(([run]) => run.mode === "advisory");
-    const status = gateRuns.some((runs) => runs.at(-1)!.status !== "passed")
-      ? "fail"
-      : hostRequests.some(({ mode }) => mode === "gate")
-        ? "pending-host"
-        : "pass";
+    const status =
+      hardStop || gateRuns.some((runs) => runs.at(-1)!.status !== "passed")
+        ? "fail"
+        : hostRequests.some(({ mode }) => mode === "gate")
+          ? "pending-host"
+          : gateRuns.length
+            ? "pass"
+            : "no-gates";
     return {
       status,
+      hardStop,
       gateRuns: gateRuns.flat(),
       advisoryRuns: advisoryRuns.flat(),
       hostRequests,
@@ -301,6 +358,7 @@ export class CheckRunner {
     const maxLifetimeMs = timeoutMs + VERIFICATION_LIFETIME_GRACE_MS;
     const signal = AbortSignal.timeout(maxLifetimeMs);
     let outcome: Outcome;
+    let resultReceived = false;
     let exitCode: number | null = null;
     let lastLines: string[] = [];
     try {
@@ -309,33 +367,42 @@ export class CheckRunner {
         sandbox: { profile, verification: true, maxLifetimeMs },
         command: { argv: [...check.argv], timeoutMs, signal },
       });
-      outcome = runnerOutcome(result);
+      resultReceived = true;
+      outcome = signal.aborted ? runnerTimeout : runnerOutcome(result);
       exitCode = result.exitCode;
-      if (builtInCredentialMatch(result.stdout, result.stderr)) {
-        outcome = { status: "error", code: "credential-leak" };
-      } else {
-        lastLines = [
-          ...outputLines(result.stdout),
-          ...outputLines(result.stderr),
-        ]
+      try {
+        const { stdout, stderr } = result;
+        await builtInCredentialScanner(stdout, stderr);
+        lastLines = [...outputLines(stdout), ...outputLines(stderr)]
           .filter(Boolean)
-          .slice(-maxLastLines);
+          .slice(-maxLastLines)
+          .map(escapeTerminalControls);
+      } catch (error) {
+        outcome = {
+          classification: "boundary-violation",
+          status: "error",
+          code:
+            error instanceof ClaudeRunError &&
+            !(error instanceof CredentialScanIncomplete) &&
+            error.code === "credential-leak"
+              ? "credential-leak"
+              : "scan-incomplete",
+        };
       }
     } catch (error) {
       const code =
         error instanceof VerificationCheckError ? error.code : "runner-error";
       outcome =
-        code === "runner-timeout"
-          ? { status: "timed-out", code }
-          : { status: "error", code };
+        code === "runner-timeout" || (!resultReceived && signal.aborted)
+          ? runnerTimeout
+          : { classification: "infrastructure", status: "error", code };
     }
-    if (signal.aborted && outcome.code !== "credential-leak")
-      outcome = { status: "timed-out", code: "runner-timeout" };
     return {
       ...pin,
       taskId,
       location: "verification-vm",
       rerun,
+      classification: outcome.classification,
       status: outcome.status,
       startedAt,
       finishedAt: new Date().toISOString(),

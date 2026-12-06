@@ -35,11 +35,12 @@ import type { ExecResult } from "../src/sandbox-runtime.ts";
 function repository(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "check-runner-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const git = (...args: string[]) =>
+  const gitWithInput = (input: string | undefined, ...args: string[]) =>
     execFileSync("/usr/bin/git", args, {
       cwd: root,
       encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
+      input,
+      stdio: ["pipe", "pipe", "pipe"],
       env: {
         PATH: "/usr/bin:/bin",
         GIT_CONFIG_NOSYSTEM: "1",
@@ -51,6 +52,7 @@ function repository(t: TestContext) {
         GIT_COMMITTER_EMAIL: "fixture@example.test",
       },
     }).trim();
+  const git = (...args: string[]) => gitWithInput(undefined, ...args);
   git("init", "-q", "-b", "main", "--template=");
   function write(path: string, text: string) {
     const file = join(root, path);
@@ -62,7 +64,7 @@ function repository(t: TestContext) {
     git("commit", "-qm", "fixture", "--allow-empty");
     return git("rev-parse", "HEAD");
   }
-  return { root, git, gitDir: join(root, ".git"), write, commit };
+  return { root, git, gitWithInput, gitDir: join(root, ".git"), write, commit };
 }
 
 const check = {
@@ -182,6 +184,49 @@ test("grading input listing and diff fail closed above the path limit", async (t
   );
 });
 
+test("grading input digest streams tree listings above 8 MiB", async (t) => {
+  const repo = repository(t);
+  repo.write("package.json", "{}");
+  const base = repo.commit();
+  const blob = repo.git("rev-parse", "HEAD:package.json");
+  // Reuse a subtree to create 44,800 long paths without writing checkout files.
+  const subtree = repo.gitWithInput(
+    Array.from(
+      { length: 224 },
+      (_, index) => `100644 blob ${blob}\t${"x".repeat(200)}-${index}\n`,
+    ).join(""),
+    "mktree",
+  );
+  const tree = repo.gitWithInput(
+    `100644 blob ${blob}\tpackage.json\n` +
+      Array.from(
+        { length: 200 },
+        (_, index) => `040000 tree ${subtree}\tunrelated-${index}\n`,
+      ).join(""),
+    "mktree",
+  );
+  const large = repo.git("commit-tree", tree, "-p", base, "-m", "large tree");
+  const digest = (commit: string) =>
+    gradingInputDigest(repo.gitDir, commit, ["package.json"], "definition");
+  assert.equal(await digest(large), await digest(base));
+});
+
+test("grading input digest rejects an oversized individual tree record", async (t) => {
+  const repo = repository(t);
+  repo.write("package.json", "{}");
+  const base = repo.commit();
+  const blob = repo.git("rev-parse", "HEAD:package.json");
+  const tree = repo.gitWithInput(
+    `100644 blob ${blob}\t${"é".repeat(4 * 1024 * 1024)}\n`,
+    "mktree",
+  );
+  const commit = repo.git("commit-tree", tree, "-p", base, "-m", "long path");
+  await assert.rejects(
+    gradingInputDigest(repo.gitDir, commit, ["package.json"], "definition"),
+    { code: "output-limit" },
+  );
+});
+
 test("CheckApproval compares parsed declarations and catches a changed callee with the same definition", async (t) => {
   const repo = repository(t);
   const declarationPath = ".agent-bootstrap/project.json";
@@ -277,6 +322,44 @@ test("CheckApproval binding requires each of the four values to match", () => {
       }),
       false,
     );
+  for (const key of ["base", "head"] as const) {
+    for (const value of ["", "abcd", "g".repeat(40), "a".repeat(41)]) {
+      const invalid = { ...binding, [key]: value };
+      assert.equal(matchesCheckApprovalBinding(invalid, invalid), false);
+    }
+  }
+  for (const key of ["checkDefinitionVersion", "reviewRuleVersion"] as const) {
+    for (const value of ["", " "]) {
+      const invalid = { ...binding, [key]: value };
+      assert.equal(matchesCheckApprovalBinding(invalid, invalid), false);
+    }
+  }
+  const sha256 = { ...binding, base: "a".repeat(64), head: "B".repeat(64) };
+  assert.equal(matchesCheckApprovalBinding(sha256, sha256), true);
+});
+
+test("CheckApproval covers profile and protected paths and detects declaration removal", async (t) => {
+  const repo = repository(t);
+  const path = ".agent-bootstrap/project.json";
+  const checks = { definitions: [check] };
+  function declare(checks?: object) {
+    repo.write(path, JSON.stringify({ version: 1, checks }));
+    return repo.commit();
+  }
+  const base = declare(checks);
+  const before = await detectCheckApproval(repo.gitDir, base, base);
+  const profile = declare({ ...checks, profile: "bun" });
+  const paths = declare({ ...checks, protectedPaths: ["test/**"] });
+  const withoutChecks = declare();
+  rmSync(join(repo.root, path));
+  const withoutFile = repo.commit();
+  for (const candidate of [profile, paths, withoutChecks, withoutFile]) {
+    const approval = await detectCheckApproval(repo.gitDir, base, candidate);
+    assert.equal(approval.required, true);
+    assert.equal(approval.definitionChanged, true);
+    assert.deepEqual(approval.inputsChanged, []);
+    assert.notEqual(approval.approvalDigest, before.approvalDigest);
+  }
 });
 
 const exits = (exitCode = 0, stdout = "", stderr = ""): ExecResult => ({
@@ -349,6 +432,33 @@ test("plans the configured point, keeps session Checks out, and defers host gate
   assert.equal(batch.hostRequests[0]?.commit, commit);
   assert.equal(batch.hostRequests[0]?.location, "host");
   assert.deepEqual(batch.gateRuns, []);
+});
+
+test("advisory-only and empty Check batches report no gates", async (t) => {
+  const repo = repository(t);
+  const commit = repo.commit();
+  const runner = new CheckRunner(
+    {
+      async run() {
+        return exits(1);
+      },
+    },
+    new CheckSlots(1),
+  );
+  const checks = localChecks({ ...check, mode: "advisory" });
+  const input = { taskId: "task", gitDir: repo.gitDir, checks, commit };
+  const advisory = await runner.run({ ...input, point: "before-ai-review" });
+  assert.equal(advisory.status, "no-gates");
+  assert.equal(advisory.hardStop, false);
+  assert.deepEqual(advisory.gateRuns, []);
+  assert.equal(advisory.advisoryRuns[0]?.result.code, "check-failed");
+  assert.deepEqual(await runner.run({ ...input, point: "before-pr" }), {
+    status: "no-gates",
+    hardStop: false,
+    gateRuns: [],
+    advisoryRuns: [],
+    hostRequests: [],
+  });
 });
 
 test("VM runner receives the pin, offline profile, argv and per-Check timeout; only flaky Check failures rerun", async (t) => {
@@ -429,13 +539,21 @@ test("VM runner receives the pin, offline profile, argv and per-Check timeout; o
 test("records distinct infrastructure and Check failure codes with bounded JSON evidence", async (t) => {
   const repo = repository(t);
   const commit = repo.commit();
-  const cases = ["broken", "missing", "startup", "timeout"] as const;
+  const cases = [
+    "broken",
+    "command-not-found",
+    "exit-127",
+    "flaky-timeout",
+    "runner-timeout",
+    "startup",
+    "timeout",
+  ] as const;
   const checks = localChecks(
     ...cases.map((name) => ({
       ...check,
       name,
       argv: [name],
-      flaky: name === "broken" ? "none" : "retry-once",
+      flaky: name === "broken" || name === "timeout" ? "none" : "retry-once",
     })),
   );
   const runner = new CheckRunner(
@@ -444,15 +562,20 @@ test("records distinct infrastructure and Check failure codes with bounded JSON 
         switch (command.argv[0]) {
           case "startup":
             throw new VerificationCheckError("vm-start-failed");
-          case "missing":
+          case "command-not-found":
+            throw new VerificationCheckError("command-not-found");
+          case "runner-timeout":
+            throw new VerificationCheckError("runner-timeout");
+          case "exit-127":
             return exits(127);
+          case "flaky-timeout":
           case "timeout":
             return { ...exits(), status: "timed-out", exitCode: null };
           default:
             return exits(
               1,
               "earlier\n",
-              "\u0000".repeat(10_000) + "雪fixture\n",
+              "\u0000".repeat(10_000) + "\u001b[31m\r\u009b\u202e雪fixture\n",
             );
         }
       },
@@ -467,24 +590,137 @@ test("records distinct infrastructure and Check failure codes with bounded JSON 
     point: "before-ai-review",
   });
   assert.equal(batch.status, "fail");
+  assert.equal(batch.hardStop, false);
   assert.deepEqual(
-    batch.gateRuns.map(({ status, rerun, result }) => [
+    batch.gateRuns.map(({ classification, status, rerun, result }) => [
+      classification,
       status,
       rerun,
       result.code,
     ]),
     [
-      ["failed", false, "check-failed"],
-      ["error", false, "command-not-found"],
-      ["error", false, "vm-start-failed"],
-      ["timed-out", false, "runner-timeout"],
+      ["check", "failed", false, "check-failed"],
+      ["infrastructure", "error", false, "command-not-found"],
+      ["check", "failed", false, "check-failed"],
+      ["check", "failed", true, "check-failed"],
+      ["check", "timed-out", false, "check-timeout"],
+      ["check", "timed-out", true, "check-timeout"],
+      ["infrastructure", "timed-out", false, "runner-timeout"],
+      ["infrastructure", "error", false, "vm-start-failed"],
+      ["check", "timed-out", false, "check-timeout"],
     ],
   );
   const evidence = batch.gateRuns[0]!.result;
   assert.equal(evidence.exitCode, 1);
   assert.ok(evidence.durationMs >= 0);
-  assert.ok(evidence.lastLines.at(-1)?.endsWith("雪fixture"));
+  assert.ok(
+    evidence.lastLines
+      .at(-1)
+      ?.endsWith("\\u001b[31m\\u000d\\u009b\\u202e雪fixture"),
+  );
   assert.ok(Buffer.byteLength(JSON.stringify(evidence)) <= 4096);
+});
+
+test("outer timeout applies only before the runner result is received", async (t) => {
+  const repo = repository(t);
+  const commit = repo.commit();
+  const controller = new AbortController();
+  t.mock.method(AbortSignal, "timeout", () => controller.signal);
+  const input = {
+    taskId: "task",
+    gitDir: repo.gitDir,
+    checks: localChecks({ ...check, flaky: "retry-once" }),
+    commit,
+    point: "before-ai-review" as const,
+  };
+  const lateAbort = new CheckRunner(
+    {
+      async run() {
+        return {
+          ...exits(),
+          get stdout() {
+            controller.abort();
+            return Buffer.from("finished");
+          },
+        };
+      },
+    },
+    new CheckSlots(1),
+  );
+  const passed = await lateAbort.run(input);
+  assert.equal(passed.status, "pass");
+  assert.equal(passed.gateRuns[0]?.result.code, "passed");
+
+  // The signal is already aborted when these results arrive or reject.
+  for (const reject of [false, true]) {
+    const earlyAbort = new CheckRunner(
+      {
+        async run() {
+          if (reject) throw controller.signal.reason;
+          return { ...exits(), status: "timed-out", exitCode: null };
+        },
+      },
+      new CheckSlots(1),
+    );
+    const timedOut = await earlyAbort.run(input);
+    assert.equal(timedOut.status, "fail");
+    assert.deepEqual(
+      timedOut.gateRuns.map(({ classification, rerun, result }) => [
+        classification,
+        rerun,
+        result.code,
+      ]),
+      [["infrastructure", false, "runner-timeout"]],
+    );
+  }
+});
+
+test("a credential match or incomplete scan hard-stops even an advisory Check", async (t) => {
+  const repo = repository(t);
+  const commit = repo.commit();
+  const cases = [
+    ["credential-leak", exits(0, "details", `Bearer ${"x".repeat(24)}`)],
+    [
+      "scan-incomplete",
+      { ...exits(0, "details"), stderr: Buffer.alloc(16 * 1024 * 1024) },
+    ],
+  ] as const;
+  for (const [code, result] of cases) {
+    const started: string[] = [];
+    const runner = new CheckRunner(
+      {
+        async run({ command }) {
+          started.push(command.argv[0]!);
+          return result;
+        },
+      },
+      new CheckSlots(1),
+    );
+    const batch = await runner.run({
+      taskId: "task",
+      gitDir: repo.gitDir,
+      checks: localChecks(
+        { ...check, argv: ["leak"], mode: "advisory", flaky: "retry-once" },
+        { ...check, name: "z-queued", argv: ["queued"] },
+      ),
+      commit,
+      point: "before-ai-review",
+    });
+    assert.equal(batch.status, "fail");
+    assert.equal(batch.hardStop, true);
+    assert.deepEqual(started, ["leak"]);
+    assert.deepEqual(batch.gateRuns, []);
+    assert.deepEqual(
+      batch.advisoryRuns.map(({ classification, status, rerun, result }) => [
+        classification,
+        status,
+        rerun,
+        result.code,
+        result.lastLines,
+      ]),
+      [["boundary-violation", "error", false, code, []]],
+    );
+  }
 });
 
 test(
