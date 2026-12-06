@@ -90,9 +90,12 @@ import {
 } from "./scope-directories.ts";
 import {
   assertAvailableProposalActor,
+  ConciergeActionRefused,
   MAX_TASK_RETRIES,
   OrchestratorStoreError,
   proposalStatuses,
+  supersedeDraftRequest,
+  type ConciergeRefusalReason,
   type OrchestratorStore,
 } from "./store.ts";
 import {
@@ -377,7 +380,7 @@ const tools = {
     ),
   ],
   draft_supersede: [
-    "Draft a replacement for a failed Task with up to eight exact files to add and optional new description and acceptance criteria. Use individual files with no trailing slash. Only the operator can confirm the replacement in Workplace.",
+    "Draft a replacement for a failed Task with up to eight exact files to add and optional new description and acceptance criteria. Use individual files with no trailing slash.",
     schema(
       {
         taskId: idSchema,
@@ -455,7 +458,7 @@ const actionTools = {
     ),
   ],
   confirm_supersede: [
-    "Confirm your current draft_supersede replacement for a failed Task. Pass the draft digest. A draft that touches human-review paths, .github/, .gitmodules or .gitattributes, or whose text appears to exclude an added file, stays with the operator.",
+    "Confirm your current draft_supersede replacement for a failed Task. Pass the draft digest. The replacement must stay inside the Goal scope. Tasks a human registered or replaced, and a third consecutive Concierge replacement, stay with the operator. A draft that touches human-review paths, .github/, .gitmodules or .gitattributes, or whose text appears to exclude an added file, also stays with the operator. A refusal returns a reason.",
     schema(
       {
         taskId: idSchema,
@@ -490,8 +493,10 @@ const toolList = ({ store, secretFile }: HostApiOptions) => {
   ].map(([name, [description, inputSchema]]) => ({
     name,
     description:
-      name === "draft_supersede" && recovery
-        ? `${description} While Concierge actions are on, you can also confirm it with confirm_supersede.`
+      name === "draft_supersede"
+        ? recovery
+          ? `${description} You can use confirm_supersede within the Goal scope. Tasks a human registered or replaced, and a third consecutive Concierge replacement, stay with the operator. The result reports whether you can confirm and gives a reason if you cannot.`
+          : `${description} Only the operator can confirm the replacement in Workplace.`
         : name === "draft_goal"
           ? `${description} When scope.profiles is omitted it defaults to [${targetTaskProfiles(store.toolchainProfile).join(", ")}]. Use ${store.toolchainProfile} for Bun work on this target.`
           : name === "draft_task"
@@ -602,6 +607,10 @@ export async function readTaskFailure(
   } = task;
   const goalScopePaths = store.getGoal(goalId)!.content.scope.paths;
   const supersedeDraft = store.taskSupersedeDraft(id);
+  const conciergeSupersedeRefusal =
+    status === "failed" && recoveryEnabled(store)
+      ? store.conciergeSupersedeRefusal(id)
+      : undefined;
   const code = failure?.code;
   const failureExecutionId = failure && store.taskFailureExecutionId(id);
   const execution = failureExecutionId
@@ -659,6 +668,7 @@ export async function readTaskFailure(
     paths,
     goalScopePaths,
     canDraftSupersede: status === "failed" && task.canSupersede,
+    ...(conciergeSupersedeRefusal && { conciergeSupersedeRefusal }),
     ...(failure && {
       failure: {
         code: failure.code,
@@ -785,11 +795,7 @@ function prepareTool(
         try {
           store.assertConciergeMayHandle(task.id);
         } catch (error) {
-          if (
-            !(error instanceof OrchestratorStoreError) ||
-            error.code !== "concierge-action-refused"
-          )
-            throw error;
+          if (!(error instanceof ConciergeActionRefused)) throw error;
           handled = false;
         }
         return {
@@ -823,7 +829,7 @@ function prepareTool(
           throw new OrchestratorStoreError("task-has-dependents");
         // Recovery withdraws failed Tasks only, and never the last ones.
         if (task.status !== "failed" || preview.goalOutcome !== "others-remain")
-          throw new OrchestratorStoreError("concierge-action-refused");
+          throw new ConciergeActionRefused("withdraw-not-cleanup");
         store.assertConciergeMayHandle(task.id);
         const channel = authorize(
           "task.withdraw",
@@ -847,15 +853,7 @@ function prepareTool(
         const draft = store.taskSupersedeDraft(task.id);
         if (!draft)
           throw new OrchestratorStoreError("supersede-source-invalid");
-        const request = {
-          addedPaths: [...draft.addedFiles],
-          ...(draft.description !== undefined && {
-            description: draft.description,
-          }),
-          ...(draft.acceptance !== undefined && {
-            acceptance: [...draft.acceptance],
-          }),
-        };
+        const request = supersedeDraftRequest(draft);
         const preview = store.previewSupersedeTask(task.id, request);
         if (preview.digest !== digest)
           throw new OrchestratorStoreError("confirmation-mismatch");
@@ -1202,7 +1200,22 @@ function prepareTool(
           );
         }
         if (!store.isActiveConciergeSession(sessionId)) return inactiveSession;
-        return store.draftTaskSupersede(task.id, request, sessionId, revision);
+        const draft = store.draftTaskSupersede(
+          task.id,
+          request,
+          sessionId,
+          revision,
+        );
+        if (!recoveryEnabled(store)) return draft;
+        const conciergeRefusal = store.conciergeSupersedeRefusal(task.id, {
+          content,
+          scopeDelta,
+        });
+        return {
+          ...draft,
+          conciergeMayConfirm: conciergeRefusal === undefined,
+          ...(conciergeRefusal && { conciergeRefusal }),
+        };
       };
     }
   }
@@ -1289,12 +1302,16 @@ function toolResult(text: string, isError = false) {
   return { content: [{ type: "text", text }], ...(isError ? { isError } : {}) };
 }
 
-function toolError(code: ToolCode, message?: string) {
+function toolError(
+  code: ToolCode,
+  message?: string,
+  reason?: ConciergeRefusalReason,
+) {
   return toolResult(
     JSON.stringify(
       code === "goal-pr-open"
         ? { code, message: goalPrOpenGuidance }
-        : { code, ...(message && { message }) },
+        : { code, ...(reason && { reason }), ...(message && { message }) },
     ),
     true,
   );
@@ -1452,6 +1469,7 @@ async function callTool(
   let result: string | undefined;
   let deliveredLayers: DeliveredInstructionLayers | undefined;
   let errorMessage: string | undefined;
+  let refusalReason: ConciergeRefusalReason | undefined;
   let memoryWithheld: MemoryWithheld | undefined;
   let researchFailure:
     Extract<ResearchResult, { status: "refused" | "failed" }> | undefined;
@@ -1669,6 +1687,13 @@ async function callTool(
             : error.message;
       } else if (
         isActionTool(tool) &&
+        error instanceof ConciergeActionRefused
+      ) {
+        code = "concierge-action-refused";
+        refusalReason = error.reason;
+        errorMessage = error.message;
+      } else if (
+        isActionTool(tool) &&
         error instanceof OrchestratorStoreError &&
         !(error.code === "scope-grant-directory")
       ) {
@@ -1729,6 +1754,7 @@ async function callTool(
       tool,
       outcome,
       code: researchFailure?.code ?? code,
+      ...(refusalReason && { reason: refusalReason }),
       durationMs: duration(start),
       ...(executionId === undefined ? {} : { executionId }),
       ...(guestOutputDelivered && { guestOutput: guestOutputDelivered }),
@@ -1752,7 +1778,7 @@ async function callTool(
       ),
     };
   return result === undefined
-    ? { result: toolError(code, errorMessage) }
+    ? { result: toolError(code, errorMessage, refusalReason) }
     : { result: toolResult(result) };
 }
 

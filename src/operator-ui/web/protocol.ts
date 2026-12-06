@@ -1,5 +1,6 @@
 import type { ConciergeLifecycleStatus } from "../../local-orchestrator/concierge-recycle.ts";
 import type { ConciergeNoticeCode } from "../../local-orchestrator/concierge-terminal.ts";
+import { CONCIERGE_REFUSAL_REASONS } from "../../local-orchestrator/concierge-refusals.ts";
 import type {
   HandoffDue,
   MemoryEntry,
@@ -1007,7 +1008,17 @@ function taskText(value: unknown): value is string {
 function validSupersedeDraft(value: unknown) {
   return (
     record(value) &&
-    keys(value, ["description", "acceptance", "addedFiles", "at"]) &&
+    keys(value, [
+      "description",
+      "acceptance",
+      "addedFiles",
+      "at",
+      "conciergeRefusal",
+    ]) &&
+    (!Object.hasOwn(value, "conciergeRefusal") ||
+      CONCIERGE_REFUSAL_REASONS.some(
+        (reason) => reason === value.conciergeRefusal,
+      )) &&
     (!Object.hasOwn(value, "description") || taskText(value.description)) &&
     (!Object.hasOwn(value, "acceptance") ||
       textList(value.acceptance, 32, 0, taskText)) &&

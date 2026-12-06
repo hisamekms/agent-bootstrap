@@ -151,3 +151,42 @@ Concierge の権限を戻す、と決めた。この ADR は、その一時的�
 | 1   | この ADR、設定、止めるボタン、「Concierge がしたこと」、後始末のツール、失敗の合図 |
 | 2   | 計画まわり（分割のやり直し、依存を外す、ベースの更新）                             |
 | 3   | 判断待ちへの回答と統合の差分の読み出し                                             |
+
+## 追補: AI が登録した Task は Concierge が置き換える（2026-12-06）
+
+Planner が登録した Task が中身や範囲の誤りで失敗すると（`no-changes`、範囲からの逸脱、
+Task の外のファイルへの参照など）、人が Workplace で置き換えを確定するまで Goal が止まっていた。
+人は、AI が登録した Task は AI が置き換えてよいと決めた。Concierge は自分で書き直して
+`confirm_supersede` で確定し、人を待たない。範囲は host が置き換えの確定ごとに強制する。
+
+| 場合                                                                                | 扱い                                     | 拒否の理由（`reason`）               |
+| ----------------------------------------------------------------------------------- | ---------------------------------------- | ------------------------------------ |
+| Planner か Concierge が登録した Task を、Goal の範囲の中で置き換える                | Concierge が確定する（記録と表示は既存） | —                                    |
+| 置き換えに Goal の範囲の外のパスが要る（`scopeDelta.outsideGoalScope` が空でない）  | 人に回す（範囲の拡大と同じ）             | `outside-goal-scope`                 |
+| 人が登録した Task、人が確定した置き換え（提案の出どころが `operator`）              | 人に回す                                 | `human-task`                         |
+| 同じ系統の Task を Concierge がすでに 2 回続けて置き換えた                          | 人に回す（堂々めぐりを止める）           | `replacement-limit`                  |
+| 人が調べる失敗、方針の緩め、human-review-paths と注意のパス、追加ファイルを除く記述 | 人に回す（既存）                         | `operator-only-failure` ほか（下記） |
+| 製品の仕様の判断                                                                    | 人に回す（指示の上の決まり）             | —（host は判定しない）               |
+
+1. **人が登録したかは提案の出どころで決める。** Task の提案（`tasks.proposal_id` の
+   `proposals.source_json`）が `operator` なら人の Task とする。人が Workplace で確定した
+   置き換えも出どころは `operator` になる。Task の中身は置き換えでしか変わらないので、
+   「人が編集した」もこれで表せる。Planner、Concierge、host の提案は AI の Task として扱う。
+   Concierge が下書きして人が承認した Task も AI の Task である。
+2. **続けての置き換えは系統をさかのぼって数える。** `task_supersessions` を置き換え先から
+   もとへたどり、提案の出どころが Concierge の置き換えを数える。Concierge 以外の置き換えで
+   数え直す。2 回続いたら 3 回目は人に回す。
+3. **拒否は理由で区別する。** ワイヤーのコードは今までどおり `concierge-action-refused` で、
+   結果に `reason` と短い説明を足す。理由は `host-api.call` の監査にも書く。
+   既存の拒否にも理由を付ける（`policy-loosening`、`human-review-path`、`excluded-file`、
+   `operator-only-failure`、`retry-note-or-beyond-limit`、`withdraw-not-cleanup`、
+   `not-own-draft`）。理由の一覧は `src/local-orchestrator/concierge-refusals.ts` にある。
+4. **下書きの前に分かるようにする。** `recovery` がオンのとき、`get_task_failure` は
+   Task だけで決まる拒否（人の Task、続けての置き換え、人が調べる失敗）を返す。
+   `draft_supersede` は下書きを保存したうえで、Concierge が確定できるか
+   （`conciergeMayConfirm`）と理由を返す。下書きは人が Workplace で確定できるので残す。
+5. **Workplace で理由を見せる。** Concierge が確定できない下書きは、案の比較に
+   「Concierge は自分で確定せず、あなたに回しました」と理由を出す。
+6. **指示を変える。** Concierge の後始末の指示は、Planner が登録した Task が中身や範囲の誤りで
+   失敗したら自分で書き直して確定し、上の表で人に回すものと製品の仕様の判断だけを人に
+   伝える、とする。拒否の理由が返ったら回り道をせず、理由を人に伝える。

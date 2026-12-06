@@ -1,3 +1,4 @@
+import type { ConciergeRefusalReason } from "./concierge-refusals.ts";
 import {
   GUEST_OUTPUT_DISPLAY_LINES,
   guestOutputForOperator,
@@ -2487,6 +2488,13 @@ export async function readOperatorTask(
           : escapeMultilineText(note.replaceAll("\t", "    ")),
     }));
   let supersedeDraft = store.taskSupersedeDraft(task.id);
+  let conciergeRefusal: ConciergeRefusalReason | undefined;
+  try {
+    if (supersedeDraft && store.conciergeActionsEnabled("recovery"))
+      conciergeRefusal = store.conciergeDraftRefusal(task.id);
+  } catch {
+    // The draft stays readable without the Concierge's view of it.
+  }
   if (supersedeDraft) {
     try {
       await checkWorkplaceText(scan, ...strictSources(supersedeDraft));
@@ -2538,7 +2546,12 @@ export async function readOperatorTask(
     retryHistory,
     timeline,
     ...(scopeGrants.length && { scopeGrants, scopeGrantsOmitted }),
-    ...(supersedeDraft && { supersedeDraft }),
+    ...(supersedeDraft && {
+      supersedeDraft: {
+        ...supersedeDraft,
+        ...(conciergeRefusal && { conciergeRefusal }),
+      },
+    }),
     ...(failure && {
       failure: {
         ...failure,

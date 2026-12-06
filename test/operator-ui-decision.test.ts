@@ -9389,6 +9389,7 @@ test("replacement requests, takeover, and the row comparison use the task draft"
     acceptance: ["新条件"],
     addedFiles: ["package.json"],
     at: new Date().toISOString(),
+    conciergeRefusal: "excluded-file",
   };
   await host.refresh();
   assert.equal(row().querySelector("button.primary")?.textContent, "案を確認");
@@ -9419,6 +9420,10 @@ test("replacement requests, takeover, and the row comparison use the task draft"
   assert.match(
     row().querySelector(".failure-compare")!.visibleText,
     /禁じています.*グレー・Goal の範囲外.*人の確認が必要/,
+  );
+  assert.match(
+    row().querySelector(".failure-compare")!.visibleText,
+    /Concierge は自分で確定せず、あなたに回しました：説明が追加ファイルを除外しているように見えるため/,
   );
   assert.match(
     row().querySelector(".failure-compare-acceptance")!.visibleText,

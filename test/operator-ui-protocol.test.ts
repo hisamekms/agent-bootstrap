@@ -1088,11 +1088,16 @@ test("Only Task detail carries model draft text and failed problem rows carry it
   const validDraft = (supersedeDraft: unknown) =>
     validTaskChanges("task.get", { ...task, supersedeDraft });
   assert.equal(validDraft(draft), true);
+  assert.equal(
+    validDraft({ ...draft, conciergeRefusal: "outside-goal-scope" }),
+    true,
+  );
   assert.equal(validDraft({ addedFiles: [], at: draft.at }), true);
   for (const invalid of [
     true,
     null,
     { ...draft, digest: "unexpected" },
+    { ...draft, conciergeRefusal: "unexpected" },
     { ...draft, at: 1 },
     { ...draft, addedFiles: undefined },
     { ...draft, addedFiles: [1] },
