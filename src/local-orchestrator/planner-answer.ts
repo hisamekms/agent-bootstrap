@@ -37,6 +37,8 @@ const task = objectField({
   pacing,
   overlap: enumField("high", "mid", "low"),
   impact: text,
+  adoptedHandoffIds: arrayField(id, 32),
+  rationale: text,
 });
 
 const evidence = objectField({
@@ -93,12 +95,23 @@ export type PlannerAnswerError =
   | "invalid-json"
   | "invalid-answer"
   | "duplicate-criterion"
-  | "criterion-coverage";
+  | "criterion-coverage"
+  | "unavailable-handoff"
+  | "already-adopted-handoff"
+  | "duplicate-handoff";
 
-/** Pass the pinned Goal's criterion IDs to check complete answers before host evidence verification. */
+export interface PlannerAnswerContext {
+  readonly criterionIds: readonly string[];
+  readonly handoffs: {
+    readonly available: readonly string[];
+    readonly alreadyAdopted: readonly string[];
+  };
+}
+
+/** Check the answer against the host's pinned Goal criteria and handoff state. */
 export function parsePlannerAnswer(
   input: unknown,
-  expectedCriterionIds?: readonly string[],
+  context: PlannerAnswerContext,
 ):
   | { readonly ok: true; readonly answer: PlannerAnswer }
   | { readonly ok: false; readonly error: PlannerAnswerError } {
@@ -115,22 +128,35 @@ export function parsePlannerAnswer(
   }
   if (!matchesAnswer(plannerAnswerSchema, value))
     return { ok: false, error: "invalid-answer" };
-  const { decision, ...context } = value;
+  const { decision, ...metadata } = value;
   if (decision.kind === "complete") {
     const covered = new Set(
       decision.evidence.map(({ criterionId }) => criterionId),
     );
     if (covered.size !== decision.evidence.length)
       return { ok: false, error: "duplicate-criterion" };
-    if (expectedCriterionIds) {
-      const expected = new Set(expectedCriterionIds);
-      if (
-        covered.size !== expected.size ||
-        [...covered].some((id) => !expected.has(id))
-      ) {
-        return { ok: false, error: "criterion-coverage" };
+    const expected = new Set(context.criterionIds);
+    if (
+      covered.size !== expected.size ||
+      [...covered].some((id) => !expected.has(id))
+    ) {
+      return { ok: false, error: "criterion-coverage" };
+    }
+  }
+  if (decision.kind === "next" || decision.kind === "withdraw-and-next") {
+    const available = new Set(context.handoffs.available);
+    const alreadyAdopted = new Set(context.handoffs.alreadyAdopted);
+    const adopted = new Set<string>();
+    for (const { adoptedHandoffIds } of decision.tasks) {
+      for (const id of adoptedHandoffIds) {
+        if (alreadyAdopted.has(id))
+          return { ok: false, error: "already-adopted-handoff" };
+        if (!available.has(id))
+          return { ok: false, error: "unavailable-handoff" };
+        if (adopted.has(id)) return { ok: false, error: "duplicate-handoff" };
+        adopted.add(id);
       }
     }
   }
-  return { ok: true, answer: { ...context, ...decision } };
+  return { ok: true, answer: { ...metadata, ...decision } };
 }

@@ -239,4 +239,26 @@ export function matchesAnswer<const S extends AnswerSchema>(
   return matches(schema, value);
 }
 
+/** Screen decoded data and its keys without invoking getters. */
+export function containsCredential(
+  value: unknown,
+  scan: (text: string) => boolean,
+): boolean {
+  const pending: unknown[] = [value];
+  const seen = new WeakSet<object>();
+  while (pending.length) {
+    const item = pending.pop();
+    if (typeof item === "string" && scan(item)) return true;
+    if (item === null || typeof item !== "object" || seen.has(item)) continue;
+    seen.add(item);
+    for (const key of Object.getOwnPropertyNames(item)) {
+      if (Array.isArray(item) && key === "length") continue;
+      if (scan(key)) return true;
+      const field = Object.getOwnPropertyDescriptor(item, key);
+      if (field && "value" in field) pending.push(field.value);
+    }
+  }
+  return false;
+}
+
 export type { AnswerValue };

@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   adoptHandoff,
   classifyDecisionChange,
+  classifyPlannerDecision,
   createGoalNote,
   GOAL_NOTE_LIMITS,
   handoffSource,
@@ -120,8 +121,10 @@ const notes: GoalNoteSections = {
 };
 
 const noHit = () => false;
+const human = provenance("human", "human-version");
+const planner = provenance("planner", "planner-version");
 function create(input: unknown = notes) {
-  const result = createGoalNote("goal-1", input, noHit);
+  const result = createGoalNote("goal-1", input, human, noHit);
   if (!result.ok) throw new Error(result.error);
   return result.note;
 }
@@ -263,7 +266,7 @@ test("adoption and summaries retain original provenance, and snapshots are detac
   );
   assert.notEqual(note.sections, input);
   assert.notEqual(note.sections.decisions[1], input.decisions[1]);
-  const next = createGoalNote("goal-1", notes, noHit, note);
+  const next = createGoalNote("goal-1", notes, planner, noHit, note);
   assert.equal(next.ok && next.note.version, 2);
   assert.notEqual(next.ok && next.note.digest, note.digest);
   assert.equal(
@@ -376,10 +379,13 @@ const invalidCases = [
 
 for (const [name, input, error] of invalidCases) {
   test(`Goal note rejects ${name}`, () => {
-    assert.partialDeepStrictEqual(createGoalNote("goal-1", input, noHit), {
-      ok: false,
-      error,
-    });
+    assert.partialDeepStrictEqual(
+      createGoalNote("goal-1", input, human, noHit),
+      {
+        ok: false,
+        error,
+      },
+    );
   });
 }
 
@@ -394,6 +400,7 @@ test("Goal note classifies changes and screens credentials without returning the
   const result = createGoalNote(
     "goal-1",
     { ...notes, "findings-handoff": [{ ...handoff, text: secret }] },
+    human,
     (text) => text.includes(secret),
   );
   assert.deepEqual(result, {
@@ -433,6 +440,7 @@ test("credential screening takes precedence over section validation", () => {
     createGoalNote(
       "goal-1",
       { ...notes, "findings-handoff": entries },
+      human,
       (text) => text === "credential canary",
     ),
     { ok: false, error: "credential-leak", kind: "boundary-violation" },
@@ -447,6 +455,7 @@ test("changing approved purpose requires a new approval record", () => {
     createGoalNote(
       "goal-1",
       { ...notes, "purpose-acceptance": [next] },
+      human,
       noHit,
       previous,
     ),
@@ -461,6 +470,7 @@ test("changing approved purpose requires a new approval record", () => {
           { ...next, provenance: provenance("human", "new-approval", null) },
         ],
       },
+      human,
       noHit,
       previous,
     ).ok,
@@ -473,6 +483,7 @@ test("cited adoption must agree with the handoff when both records are present",
     createGoalNote(
       "goal-1",
       { ...notes, "findings-handoff": [handoff, diagnosis] },
+      human,
       noHit,
     ),
     { ok: false, error: "invalid-provenance" },
@@ -490,6 +501,7 @@ test("cited adoption must agree with the handoff when both records are present",
           diagnosis,
         ],
       },
+      human,
       noHit,
     ),
     { ok: false, error: "invalid-provenance" },
@@ -498,6 +510,7 @@ test("cited adoption must agree with the handoff when both records are present",
     createGoalNote(
       "goal-1",
       { ...notes, "findings-handoff": [diagnosis] },
+      human,
       noHit,
     ).ok,
     true,
@@ -510,8 +523,155 @@ test("screening includes credential hits in malformed field names", () => {
     createGoalNote(
       "goal-1",
       { ...notes, [key]: "unused" },
+      human,
       (text) => text === key,
     ),
     { ok: false, error: "credential-leak", kind: "boundary-violation" },
   );
 });
+
+const humanQa = {
+  ...notes.qa[0]!,
+  response: {
+    kind: "answer",
+    text: "Use this one",
+    provenance: provenance("human", "operator-answer"),
+  },
+} as const;
+const approvedNotes = { ...notes, qa: [humanQa, notes.qa[1]!] };
+const approvedPurpose = approvedNotes["purpose-acceptance"][0]!;
+const humanDecision = approvedNotes.decisions[0]!;
+const plannerDecision = approvedNotes.decisions[1]!;
+
+for (const [label, replacement, humanMayApply] of [
+  ["removed decision", { decisions: [plannerDecision] }, true],
+  [
+    "changed decision",
+    { decisions: [{ ...humanDecision, text: "Two repositories" }] },
+    true,
+  ],
+  [
+    "conflicting duplicate decision using the human source ID",
+    {
+      decisions: [
+        humanDecision,
+        { ...humanDecision, text: "Conflicting decision" },
+      ],
+    },
+    true,
+  ],
+  [
+    "changed decision source ID",
+    {
+      decisions: [
+        { ...humanDecision, provenance: provenance("human", "new-decision") },
+      ],
+    },
+    true,
+  ],
+  ["removed Q&A", { qa: [] }, true],
+  ["removed answer", { qa: [{ ...humanQa, response: null }] }, true],
+  [
+    "changed answer",
+    {
+      qa: [
+        {
+          ...humanQa,
+          response: { ...humanQa.response, text: "Use another one" },
+        },
+      ],
+    },
+    true,
+  ],
+  [
+    "changed question for a human answer",
+    {
+      qa: [
+        {
+          ...humanQa,
+          question: { ...humanQa.question, text: "A different question?" },
+        },
+      ],
+    },
+    true,
+  ],
+  [
+    "changed answer visibility",
+    { qa: [{ ...humanQa, relevantTaskIds: [] }] },
+    true,
+  ],
+  ["removed purpose", { "purpose-acceptance": [] }, false],
+  [
+    "changed purpose with a new approval",
+    {
+      "purpose-acceptance": [
+        {
+          ...approvedPurpose,
+          purpose: "Change purpose",
+          provenance: provenance("human", "new-approval", null),
+        },
+      ],
+    },
+    true,
+  ],
+] as const) {
+  test(`Goal note protects human records for a nonhuman author: ${label}`, () => {
+    const previous = create(approvedNotes);
+    const input = { ...approvedNotes, ...replacement };
+    assert.deepEqual(
+      createGoalNote("goal-1", input, planner, noHit, previous),
+      {
+        ok: false,
+        error: "invalid-provenance",
+      },
+    );
+    assert.equal(
+      createGoalNote("goal-1", input, human, noHit, previous).ok,
+      humanMayApply,
+    );
+  });
+}
+
+for (const author of [
+  planner,
+  provenance("conductor", "conductor-version"),
+  human,
+]) {
+  test(`Goal note accepts unchanged human records for ${author.writer} across object key order`, () => {
+    const previous = create(approvedNotes);
+    const { provenance, ...content } = humanDecision;
+    const next = {
+      ...approvedNotes,
+      decisions: [plannerDecision, { ...content, provenance }],
+    };
+    assert.equal(
+      createGoalNote("goal-1", next, author, noHit, previous).ok,
+      true,
+    );
+  });
+}
+
+for (const [label, author] of [
+  ["noncanonical human", { ...human, trust: "ai-judgment" }],
+  ["forged canonical Planner", { ...planner, trust: "canonical" }],
+  ["missing Planner execution", { ...planner, executionId: null }],
+  ["blank record ID", { ...human, sourceRecordId: "" }],
+] as const) {
+  test(`Goal note rejects a version author with ${label}`, () => {
+    assert.deepEqual(createGoalNote("goal-1", approvedNotes, author, noHit), {
+      ok: false,
+      error: "invalid-provenance",
+    });
+  });
+}
+
+for (const [classification, expected] of [
+  [undefined, "needs-human"],
+  ["implementation", "allowed"],
+  ["specification", "needs-human"],
+  ["scope", "needs-human"],
+] as const) {
+  test(`Planner-derived decision with host classification ${classification}`, () => {
+    assert.equal(classifyPlannerDecision(classification), expected);
+  });
+}

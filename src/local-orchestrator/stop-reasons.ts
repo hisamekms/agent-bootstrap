@@ -34,6 +34,8 @@ export interface TaskRecoveryBudget {
 export interface TaskRecoverySnapshot {
   /** Host timestamp when automatic recovery began for this Task. */
   readonly startedAtMs: number;
+  /** Host-measured time spent in time- or condition-recoverable waits. */
+  readonly pausedMs: number;
   readonly attempts: readonly RecoveryAttempt[];
 }
 
@@ -43,10 +45,14 @@ export function assessRecoveryBudget(
   nowMs: number,
 ) {
   const attempts = snapshot.attempts.length;
-  const elapsedMs = nowMs - snapshot.startedAtMs;
+  const wallElapsedMs = nowMs - snapshot.startedAtMs;
+  const { pausedMs } = snapshot;
   if (
-    !Number.isSafeInteger(elapsedMs) ||
-    elapsedMs < 0 ||
+    !Number.isSafeInteger(wallElapsedMs) ||
+    wallElapsedMs < 0 ||
+    !Number.isSafeInteger(pausedMs) ||
+    pausedMs < 0 ||
+    pausedMs > wallElapsedMs ||
     !Number.isSafeInteger(budget.maxAttempts) ||
     budget.maxAttempts < 0 ||
     !Number.isSafeInteger(budget.maxElapsedMs) ||
@@ -54,6 +60,7 @@ export function assessRecoveryBudget(
   ) {
     throw new RangeError("Invalid Task recovery budget or elapsed time");
   }
+  const elapsedMs = wallElapsedMs - pausedMs;
   return {
     attempts,
     elapsedMs,
@@ -159,6 +166,11 @@ export type StopInput =
 
 export type StopReason =
   | { readonly kind: "boundary-violation"; readonly code: BoundaryStop }
+  | {
+      readonly kind: "boundary-violation";
+      readonly code: "unknown-stop";
+      readonly originalCode?: string;
+    }
   | { readonly kind: "human-only"; readonly code: HumanStop }
   | { readonly kind: "budget-exhausted"; readonly code: BudgetStop }
   | {
@@ -173,27 +185,55 @@ export type StopReason =
       readonly deadlineMs: number;
     };
 
-export function classifyStop(input: StopInput, nowMs: number): StopReason {
-  const { code } = input;
+export const DEFAULT_MAX_STOP_DEADLINE_MS = 24 * 60 * 60 * 1000;
+
+function stopField(input: unknown, key: string): unknown {
+  if (input === null || typeof input !== "object") return undefined;
+  return Object.getOwnPropertyDescriptor(input, key)?.value;
+}
+
+export function classifyStop(
+  input: unknown,
+  nowMs: number,
+  maxDeadlineMs = DEFAULT_MAX_STOP_DEADLINE_MS,
+): StopReason {
+  const code = stopField(input, "code");
   if (code !== "rate-limit" && code !== "host-network-outage") {
-    return { kind: fixedStops[code], code } as StopReason;
+    if (typeof code === "string" && Object.hasOwn(fixedStops, code)) {
+      const knownCode = code as keyof typeof fixedStops;
+      return { kind: fixedStops[knownCode], code: knownCode } as StopReason;
+    }
+    return {
+      kind: "boundary-violation",
+      code: "unknown-stop",
+      ...(typeof code === "string" ? { originalCode: code.slice(0, 256) } : {}),
+    };
   }
 
-  const { deadlineMs } = input;
+  if (!Number.isSafeInteger(maxDeadlineMs) || maxDeadlineMs < 0)
+    throw new RangeError("Invalid maximum stop deadline");
+  const requestedDeadline = stopField(input, "deadlineMs");
   if (
     !Number.isSafeInteger(nowMs) ||
-    !Number.isSafeInteger(deadlineMs) ||
-    nowMs >= deadlineMs
+    typeof requestedDeadline !== "number" ||
+    !Number.isSafeInteger(requestedDeadline)
   ) {
     return { kind: "human-only", code, reason: "deadline-expired" };
   }
+  const deadlineMs = Math.min(requestedDeadline, nowMs + maxDeadlineMs);
+  if (nowMs >= deadlineMs)
+    return { kind: "human-only", code, reason: "deadline-expired" };
 
   if (code === "rate-limit") {
-    const response = input.hostResponse;
+    const response = stopField(input, "hostResponse");
+    const hostResponseId = stopField(response, "id");
+    const retryAtMs = stopField(response, "retryAtMs");
     if (
-      response?.id.trim() &&
-      Number.isSafeInteger(response.retryAtMs) &&
-      response.retryAtMs < deadlineMs
+      typeof hostResponseId === "string" &&
+      hostResponseId.trim() &&
+      typeof retryAtMs === "number" &&
+      Number.isSafeInteger(retryAtMs) &&
+      retryAtMs < deadlineMs
     ) {
       return {
         kind: "recoverable",
@@ -201,18 +241,21 @@ export function classifyStop(input: StopInput, nowMs: number): StopReason {
         deadlineMs,
         condition: {
           kind: "time",
-          retryAtMs: response.retryAtMs,
-          hostResponseId: response.id,
+          retryAtMs,
+          hostResponseId,
         },
       };
     }
-  } else if (input.networkEvent?.id.trim()) {
-    return {
-      kind: "recoverable",
-      code,
-      deadlineMs,
-      condition: { kind: "condition", outageEventId: input.networkEvent.id },
-    };
+  } else {
+    const outageEventId = stopField(stopField(input, "networkEvent"), "id");
+    if (typeof outageEventId === "string" && outageEventId.trim()) {
+      return {
+        kind: "recoverable",
+        code,
+        deadlineMs,
+        condition: { kind: "condition", outageEventId },
+      };
+    }
   }
   return { kind: "human-only", code, reason: "unverified-resume" };
 }

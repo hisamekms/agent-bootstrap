@@ -1,5 +1,6 @@
 import {
   arrayField,
+  containsCredential,
   enumField,
   matchesAnswer,
   objectField,
@@ -7,6 +8,7 @@ import {
   toTransportSchema,
 } from "./policy-answer-schema.ts";
 import type { AnswerValue } from "./policy-answer-schema.ts";
+import type { GoalNoteCredentialScanner } from "./goal-note.ts";
 import { sameRecoveryCause } from "./stop-reasons.ts";
 import type { RecoveryCause, StopReason } from "./stop-reasons.ts";
 
@@ -39,10 +41,13 @@ export type DiagnosisResult =
   | { readonly ok: true; readonly diagnosis: Diagnosis }
   | {
       readonly ok: false;
-      readonly error: "invalid-json" | "invalid-diagnosis";
+      readonly error: "invalid-json" | "invalid-diagnosis" | "credential-leak";
     };
 
-export function parseDiagnosis(input: unknown): DiagnosisResult {
+export function parseDiagnosis(
+  input: unknown,
+  scan: GoalNoteCredentialScanner,
+): DiagnosisResult {
   let value = input;
   if (typeof input === "string") {
     if (Buffer.byteLength(input) > 256 * 1024)
@@ -53,6 +58,8 @@ export function parseDiagnosis(input: unknown): DiagnosisResult {
       return { ok: false, error: "invalid-json" };
     }
   }
+  if (containsCredential(value, scan))
+    return { ok: false, error: "credential-leak" };
   return matchesAnswer(investigatorAnswerSchema, value)
     ? { ok: true, diagnosis: value }
     : { ok: false, error: "invalid-diagnosis" };
@@ -136,7 +143,10 @@ export function routeDiagnosis(
   state: DiagnosisState,
 ): DiagnosisDecision {
   const { stop, holds } = state;
-  if (stop?.kind === "boundary-violation")
+  if (
+    stop?.kind === "boundary-violation" ||
+    (result !== "failed" && !result.ok && result.error === "credential-leak")
+  )
     return { action: "human", reason: "hard-stop" };
   if (stop?.kind === "human-only")
     return { action: "human", reason: "human-only-stop" };
@@ -171,10 +181,7 @@ export function routeDiagnosis(
     holds.policy === "pr5"
       ? holds.replacedTaskClass === diagnosis.class
       : holds.replacedTaskDiagnosis?.class === diagnosis.class &&
-        sameRecoveryCause(
-          holds.replacedTaskDiagnosis.cause,
-          holds.currentCause,
-        );
+        holds.replacedTaskDiagnosis.cause.stage === holds.currentCause.stage;
   if (repeatedReplacement)
     return { action: "human", reason: "repeat-replacement-class" };
 

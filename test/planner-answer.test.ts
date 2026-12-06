@@ -18,6 +18,10 @@ import {
 } from "../src/local-orchestrator/policy-answer-schema.ts";
 
 const context = { readNoteVersion: 2, triggerEventId: "event-1" };
+const parseContext = {
+  criterionIds: ["a"],
+  handoffs: { available: ["memo-1", "memo-2"], alreadyAdopted: ["old-memo"] },
+};
 const envelope = (decision: object) => ({ ...context, decision });
 const task = {
   title: "Try it",
@@ -27,6 +31,8 @@ const task = {
   pacing: { kind: "start" },
   overlap: "low",
   impact: "Limited impact",
+  adoptedHandoffIds: [],
+  rationale: "Unblocks the next Task",
 };
 const next = { kind: "next", tasks: [task], remaining: [] };
 const complete = {
@@ -74,10 +80,13 @@ for (const decision of [
   const taskCount =
     "tasks" in decision ? ` with ${decision.tasks.length} tasks` : "";
   test(`Planner accepts ${decision.kind}${taskCount}`, () => {
-    assert.deepEqual(parsePlannerAnswer(JSON.stringify(envelope(decision))), {
-      ok: true,
-      answer: { ...context, ...decision },
-    });
+    assert.deepEqual(
+      parsePlannerAnswer(JSON.stringify(envelope(decision)), parseContext),
+      {
+        ok: true,
+        answer: { ...context, ...decision },
+      },
+    );
     assertTransportShape(plannerAnswerTransportSchema, envelope(decision));
   });
 }
@@ -161,7 +170,10 @@ const bad = [
 
 for (const [name, input, error = "invalid-answer"] of bad) {
   test(`Planner rejects ${name}`, () => {
-    assert.deepEqual(parsePlannerAnswer(input), { ok: false, error });
+    assert.deepEqual(parsePlannerAnswer(input, parseContext), {
+      ok: false,
+      error,
+    });
   });
 }
 
@@ -191,11 +203,11 @@ test("Planner limits raw answers to 1 MiB of UTF-8", () => {
   const limit = 1024 * 1024;
   const atLimit = json.padEnd(limit - Buffer.byteLength(json) + json.length);
   assert.equal(Buffer.byteLength(atLimit), limit);
-  assert.deepEqual(parsePlannerAnswer(atLimit), {
+  assert.deepEqual(parsePlannerAnswer(atLimit, parseContext), {
     ok: true,
     answer: { ...context, ...decision },
   });
-  assert.deepEqual(parsePlannerAnswer(atLimit + " "), {
+  assert.deepEqual(parsePlannerAnswer(atLimit + " ", parseContext), {
     ok: false,
     error: "invalid-answer",
   });
@@ -266,7 +278,7 @@ test("transport schemas use only Claude CLI keywords", () => {
     evidence: [{ kind: "check-run", ref: "check-1" }],
     recommended: "retry-stage",
   };
-  assert.equal(parseDiagnosis(diagnosis).ok, true);
+  assert.equal(parseDiagnosis(diagnosis, () => false).ok, true);
   assertTransportShape(investigatorAnswerTransportSchema, diagnosis);
 });
 
@@ -315,7 +327,7 @@ test("Planner rejects non-JSON object properties without invoking getters", () =
     envelope(nestedGetter),
     { ...envelope(next), [Symbol("extra")]: true },
   ]) {
-    assert.deepEqual(parsePlannerAnswer(input), {
+    assert.deepEqual(parsePlannerAnswer(input, parseContext), {
       ok: false,
       error: "invalid-answer",
     });
@@ -326,13 +338,106 @@ for (const [criteria, accepted] of [
   [["a"], true],
   [["a", "b"], false],
   [["b"], false],
+  [[], false],
 ] as const) {
   test(`Planner checks evidence coverage for ${criteria.join(",")}`, () => {
     assert.deepEqual(
-      parsePlannerAnswer(envelope(complete), criteria),
+      parsePlannerAnswer(envelope(complete), {
+        ...parseContext,
+        criterionIds: criteria,
+      }),
       accepted
         ? { ok: true, answer: { ...context, ...complete } }
         : { ok: false, error: "criterion-coverage" },
     );
   });
+}
+
+for (const proposal of [
+  next,
+  { ...next, kind: "withdraw-and-next", taskId: "old-task" },
+]) {
+  const maxIds = Array.from({ length: 32 }, (_, index) => `memo-${index + 1}`);
+  const { rationale, adoptedHandoffIds, ...otherFields } = task;
+  for (const [label, tasks, error] of [
+    ["no adoptions", [task], null],
+    [
+      "valid adoptions on two Tasks",
+      [
+        { ...task, adoptedHandoffIds: ["memo-1"] },
+        { ...task, adoptedHandoffIds: ["memo-2"] },
+      ],
+      null,
+    ],
+    [
+      "field limits",
+      [{ ...task, adoptedHandoffIds: maxIds, rationale: "x".repeat(4096) }],
+      null,
+    ],
+    [
+      "unavailable handoff",
+      [{ ...task, adoptedHandoffIds: ["missing"] }],
+      "unavailable-handoff",
+    ],
+    [
+      "previously adopted handoff",
+      [{ ...task, adoptedHandoffIds: ["old-memo"] }],
+      "already-adopted-handoff",
+    ],
+    [
+      "duplicate within a Task",
+      [{ ...task, adoptedHandoffIds: ["memo-1", "memo-1"] }],
+      "duplicate-handoff",
+    ],
+    [
+      "duplicate across Tasks",
+      Array(2).fill({ ...task, adoptedHandoffIds: ["memo-1"] }),
+      "duplicate-handoff",
+    ],
+    [
+      "missing adoption list",
+      [{ ...otherFields, rationale }],
+      "invalid-answer",
+    ],
+    [
+      "too many handoffs",
+      [{ ...task, adoptedHandoffIds: [...maxIds, "memo-33"] }],
+      "invalid-answer",
+    ],
+    [
+      "oversized handoff ID",
+      [{ ...task, adoptedHandoffIds: ["x".repeat(257)] }],
+      "invalid-answer",
+    ],
+    [
+      "missing rationale",
+      [{ ...otherFields, adoptedHandoffIds }],
+      "invalid-answer",
+    ],
+    ["blank rationale", [{ ...task, rationale: " " }], "invalid-answer"],
+    [
+      "oversized rationale",
+      [{ ...task, rationale: "x".repeat(4097) }],
+      "invalid-answer",
+    ],
+  ] as const) {
+    test(`Planner ${proposal.kind} checks ${label}`, () => {
+      const decision = { ...proposal, tasks };
+      const hostContext = {
+        ...parseContext,
+        handoffs: {
+          ...parseContext.handoffs,
+          available: [...maxIds, "old-memo"],
+        },
+      };
+      assert.deepEqual(
+        parsePlannerAnswer(envelope(decision), hostContext),
+        error
+          ? { ok: false, error }
+          : { ok: true, answer: { ...context, ...decision } },
+      );
+      if (!error)
+        assertTransportShape(plannerAnswerTransportSchema, envelope(decision));
+    });
+  }
 }

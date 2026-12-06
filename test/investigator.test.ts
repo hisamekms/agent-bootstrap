@@ -11,6 +11,7 @@ import type {
   DiagnosisState,
 } from "../src/local-orchestrator/investigator.ts";
 
+const noHit = () => false;
 const evidence = [{ kind: "check-run", ref: "check-1" }];
 const valid = { class: "task-content", evidence, recommended: "executor-fix" };
 
@@ -49,7 +50,7 @@ for (const [name, input, expected] of [
   ],
 ] as const) {
   test(`Investigator parses ${name}`, () =>
-    assert.deepEqual(parseDiagnosis(input), expected));
+    assert.deepEqual(parseDiagnosis(input, noHit), expected));
 }
 
 const cause = { stage: "check", target: "test", evidence: "sha256:a" };
@@ -65,9 +66,9 @@ const state: DiagnosisState = {
   mayReplaceTask: true,
   holds: { policy: "pr5", previouslyDiagnosed: false },
 };
-const fix = parseDiagnosis(valid);
-const replan = parseDiagnosis({ ...valid, recommended: "replan" });
-const retry = parseDiagnosis({ ...valid, recommended: "retry-stage" });
+const fix = parseDiagnosis(valid, noHit);
+const replan = parseDiagnosis({ ...valid, recommended: "replan" }, noHit);
+const retry = parseDiagnosis({ ...valid, recommended: "retry-stage" }, noHit);
 const routes: readonly [
   string,
   DiagnosisResult | "failed",
@@ -168,7 +169,7 @@ const routes: readonly [
   ],
   [
     "sends a human recommendation at the round-trip limit as the limit",
-    parseDiagnosis({ ...valid, recommended: "human" }),
+    parseDiagnosis({ ...valid, recommended: "human" }, noHit),
     { roundTrips: 3 },
     { action: "human", reason: "round-trip-limit" },
   ],
@@ -186,13 +187,13 @@ const routes: readonly [
   ],
   [
     "handles invalid diagnosis",
-    parseDiagnosis({}),
+    parseDiagnosis({}, noHit),
     {},
     { action: "human", reason: "invalid-diagnosis" },
   ],
   [
     "handles unknown class",
-    parseDiagnosis({ ...valid, class: "unknown" }),
+    parseDiagnosis({ ...valid, class: "unknown" }, noHit),
     {},
     { action: "human", reason: "unknown-class" },
   ],
@@ -227,12 +228,12 @@ const routes: readonly [
     { action: "human", reason: "repeat-hold" },
   ],
   [
-    "stops same class and cause in PR 6",
+    "stops same class and stage on a different replacement Task in PR 6",
     fix,
     {
       holds: {
         policy: "pr6",
-        currentCause: cause,
+        currentCause: { ...cause, target: "replacement", evidence: "sha256:b" },
         previouslyDiagnosedCauses: [],
         replacedTaskDiagnosis: { class: "task-content", cause },
       },
@@ -257,14 +258,13 @@ const routes: readonly [
     },
   ],
   [
-    "allows changed evidence in PR 6",
+    "allows changed evidence on the same Task in PR 6",
     fix,
     {
       holds: {
         policy: "pr6",
         currentCause: { ...cause, evidence: "sha256:b" },
         previouslyDiagnosedCauses: [cause],
-        replacedTaskDiagnosis: { class: "task-content", cause },
       },
     },
     {
@@ -290,3 +290,67 @@ test("merging resets the Goal's consecutive replan count", () => {
   );
   assert.equal(nextConsecutiveReplans(2, "merged"), 0);
 });
+
+for (const [label, input] of [
+  [
+    "decoded evidence value",
+    { ...valid, evidence: [{ kind: "trace", ref: "CANARY" }] },
+  ],
+  [
+    "JSON escape in a property name",
+    '{"evidence":[{"C\\u0041NARY":"unused"}]}',
+  ],
+  ["nested value in an invalid answer", { nested: [{ unused: "CANARY" }] }],
+  ["key on a malformed array", Object.assign([], { CANARY: "unused" })],
+] as const) {
+  test(`Investigator screens ${label} before validation`, () => {
+    const result = parseDiagnosis(input, (text) => text === "CANARY");
+    assert.deepEqual(result, { ok: false, error: "credential-leak" });
+    assert.deepEqual(
+      routeDiagnosis(result, {
+        ...state,
+        taskBudgetExhausted: true,
+        stop: { kind: "human-only", code: "scope-change" },
+      }),
+      { action: "human", reason: "hard-stop" },
+    );
+  });
+}
+
+for (const [label, currentCause, replaced, expected] of [
+  [
+    "different replacement stage",
+    { ...cause, stage: "review", target: "replacement" },
+    true,
+    "recommended-executor-fix",
+  ],
+  [
+    "different target on the same Task",
+    { ...cause, target: "lint" },
+    false,
+    "recommended-executor-fix",
+  ],
+  [
+    "different stage on the same Task",
+    { ...cause, stage: "review" },
+    false,
+    "recommended-executor-fix",
+  ],
+] as const) {
+  test(`Investigator allows ${label} in PR 6`, () => {
+    assert.equal(
+      routeDiagnosis(fix, {
+        ...state,
+        holds: {
+          policy: "pr6",
+          currentCause,
+          previouslyDiagnosedCauses: replaced ? [] : [cause],
+          ...(replaced
+            ? { replacedTaskDiagnosis: { class: "task-content", cause } }
+            : {}),
+        },
+      }).reason,
+      expected,
+    );
+  });
+}

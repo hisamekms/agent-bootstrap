@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   arrayField,
+  containsCredential,
   enumField,
   matchesAnswer,
   objectField,
@@ -53,6 +54,7 @@ const purposeAcceptance = objectField({
 });
 const decision = objectField({
   provenance,
+  /** Classified by the trusted host or a human. AI output never supplies this field. */
   change: enumField("implementation", "specification", "scope"),
   text: prose,
   sources: arrayField(source, 32),
@@ -113,6 +115,7 @@ export type GoalNoteSections = AnswerValue<typeof sections>;
 export type GoalNoteProvenance = AnswerValue<typeof provenance>;
 export type GoalNoteHandoff = AnswerValue<typeof handoff>;
 export type GoalNoteSource = AnswerValue<typeof source>;
+export type GoalNoteDecisionChange = AnswerValue<typeof decision>["change"];
 type GoalNoteSection = keyof GoalNoteSections;
 
 export interface GoalNote {
@@ -125,10 +128,20 @@ export interface GoalNote {
 /** Supply the host's credential screen. A hit is indicated without the matching text. */
 export type GoalNoteCredentialScanner = (text: string) => boolean;
 
+/** Apply a classification determined by the trusted host or a human. Never use a classification from AI output. */
 export function classifyDecisionChange(
-  change: AnswerValue<typeof decision>["change"],
+  change: GoalNoteDecisionChange,
 ): "allowed" | "needs-human" {
   return change === "implementation" ? "allowed" : "needs-human";
+}
+
+/** Planner-derived decisions require human review unless the host classifies the change as implementation. */
+export function classifyPlannerDecision(
+  hostClassification?: GoalNoteDecisionChange,
+): "allowed" | "needs-human" {
+  return hostClassification === undefined
+    ? "needs-human"
+    : classifyDecisionChange(hostClassification);
 }
 
 function isAuthor(
@@ -269,24 +282,54 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
-function containsCredential(
-  value: unknown,
-  scan: GoalNoteCredentialScanner,
+function preservesEntries<T>(
+  previous: readonly T[],
+  next: readonly T[],
+  provenanceOf: (entry: T) => GoalNoteProvenance | undefined,
 ): boolean {
-  const pending: unknown[] = [value];
-  const seen = new WeakSet<object>();
-  while (pending.length) {
-    const item = pending.pop();
-    if (typeof item === "string" && scan(item)) return true;
-    if (item === null || typeof item !== "object" || seen.has(item)) continue;
-    seen.add(item);
-    for (const key of Object.keys(item)) {
-      if (!Array.isArray(item) && scan(key)) return true;
-      const field = Object.getOwnPropertyDescriptor(item, key);
-      if (field && "value" in field) pending.push(field.value);
-    }
+  const protectedIds = new Set<string>();
+  for (const entry of previous) {
+    const provenance = provenanceOf(entry);
+    if (provenance && isAuthor(provenance, "human", "canonical"))
+      protectedIds.add(provenance.sourceRecordId);
   }
-  return false;
+  const protectedContent = (entries: readonly T[]) =>
+    entries
+      .filter((entry) => {
+        const provenance = provenanceOf(entry);
+        return provenance && protectedIds.has(provenance.sourceRecordId);
+      })
+      .map(canonicalJson)
+      .sort();
+  const before = protectedContent(previous);
+  const after = protectedContent(next);
+  return (
+    before.length === after.length &&
+    before.every((entry, i) => entry === after[i])
+  );
+}
+
+function preservesHumanEntries(
+  previous: GoalNoteSections,
+  next: GoalNoteSections,
+): boolean {
+  return (
+    preservesEntries(
+      previous["purpose-acceptance"],
+      next["purpose-acceptance"],
+      (entry) => entry.provenance,
+    ) &&
+    preservesEntries(
+      previous.decisions,
+      next.decisions,
+      (entry) => entry.provenance,
+    ) &&
+    preservesEntries(
+      previous.qa,
+      next.qa,
+      (entry) => entry.response?.provenance,
+    )
+  );
 }
 
 function keepsSourceIdentity(
@@ -359,21 +402,35 @@ export type GoalNoteResult =
       readonly kind: "boundary-violation";
     };
 
-/** Build the next immutable snapshot from host-attributed records. Persist prior versions in the host. */
+/** Build the next immutable snapshot. The trusted host supplies the version author and persists prior versions. */
 export function createGoalNote(
   goalId: string,
   input: unknown,
+  author: GoalNoteProvenance,
   scan: GoalNoteCredentialScanner,
   previous?: GoalNote,
 ): GoalNoteResult {
   if (
     (typeof goalId === "string" && scan(goalId)) ||
-    containsCredential(input, scan)
+    containsCredential(input, scan) ||
+    containsCredential(author, scan)
   ) {
     return { ok: false, error: "credential-leak", kind: "boundary-violation" };
   }
   if (!matchesAnswer(id, goalId) || (previous && previous.goalId !== goalId))
     return { ok: false, error: "invalid-note" };
+  if (
+    !matchesAnswer(provenance, author) ||
+    !(
+      humanOrPlanner(author) ||
+      agentData(author) ||
+      isAuthor(author, "reviewer", "ai-judgment") ||
+      isAuthor(author, "conductor", "ai-judgment") ||
+      isAuthor(author, "conductor", "host-record")
+    )
+  )
+    return { ok: false, error: "invalid-provenance" };
+  const preserveHuman = !isAuthor(author, "human", "canonical");
   const names = Object.keys(GOAL_NOTE_LIMITS) as GoalNoteSection[];
   if (input !== null && typeof input === "object") {
     const candidate = input as Record<string, unknown>;
@@ -382,6 +439,14 @@ export function createGoalNote(
         candidate,
         name,
       )?.value;
+      if (
+        previous &&
+        preserveHuman &&
+        name === "purpose-acceptance" &&
+        (entries === undefined ||
+          (Array.isArray(entries) && entries.length === 0))
+      )
+        return { ok: false, error: "invalid-provenance" };
       if (
         Array.isArray(entries) &&
         entries.length > GOAL_NOTE_LIMITS[name].entries
@@ -392,7 +457,13 @@ export function createGoalNote(
   }
   if (!matchesAnswer(sections, input))
     return { ok: false, error: "invalid-note" };
-  if (!validAuthors(input) || !keepsSourceIdentity(input, previous))
+  if (
+    !validAuthors(input) ||
+    !keepsSourceIdentity(input, previous) ||
+    (previous &&
+      preserveHuman &&
+      !preservesHumanEntries(previous.sections, input))
+  )
     return { ok: false, error: "invalid-provenance" };
   for (const name of names) {
     if (

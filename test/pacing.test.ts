@@ -146,24 +146,29 @@ for (const [name, override, expected] of cases) {
 }
 
 test("Pacing uses the context and proposal from a parsed Planner answer", () => {
-  const result = parsePlannerAnswer({
-    ...metadata,
-    decision: {
-      kind: "next",
-      tasks: [
-        {
-          title: "Update the example",
-          description: "Refresh the example output",
-          acceptance: ["The example matches the expected output"],
-          predictedPaths: ["src/example.ts"],
-          pacing: aWaits.proposal,
-          overlap: "low",
-          impact: "Example output",
-        },
-      ],
-      remaining: [],
+  const result = parsePlannerAnswer(
+    {
+      ...metadata,
+      decision: {
+        kind: "next",
+        tasks: [
+          {
+            title: "Update the example",
+            description: "Refresh the example output",
+            acceptance: ["The example matches the expected output"],
+            predictedPaths: ["src/example.ts"],
+            pacing: aWaits.proposal,
+            overlap: "low",
+            impact: "Example output",
+            adoptedHandoffIds: [],
+            rationale: "Keeps the example up to date",
+          },
+        ],
+        remaining: [],
+      },
     },
-  });
+    { criterionIds: [], handoffs: { available: [], alreadyAdopted: [] } },
+  );
   assert.ok(result.ok);
   const { kind, readNoteVersion, triggerEventId } = result.answer;
   assert.equal(kind, "next");
@@ -199,10 +204,104 @@ test("Pacing accepts one candidate at a time and pending candidates cannot form 
 for (const override of [
   { globalConcurrencyLimit: NaN },
   { maxWaitMs: -1 },
+  { maxReEvaluations: -1 },
   { vmSlots: { available: -1 } },
   { pending: [{ ...aWaits, waitingSinceMs: base.nowMs + 1 }] },
+  { pending: [{ ...aWaits, reEvaluations: 0.5 }] },
 ]) {
   test("Pacing refuses invalid snapshot configuration", () => {
     assert.throws(() => arbitratePacing({ ...base, ...override }), RangeError);
+  });
+}
+
+const stale = { ...aWaits, readNoteVersion: 1 };
+const superseded = { ...aWaits, triggerEventId: "old-event" };
+for (const proposal of ["planner-failed", "invalid-pacing"] as const) {
+  for (const [label, override, expected] of [
+    [
+      "with capacity",
+      { running: [b] },
+      { action: "start", startReason: proposal },
+    ],
+    [
+      "at the global cap",
+      { globalConcurrencyLimit: 0 },
+      { action: "at-capacity", startReason: proposal, reason: "global-limit" },
+    ],
+    [
+      "at the Goal cap",
+      { running: [{ ...a, taskId: "active-a" }] },
+      { action: "at-capacity", startReason: proposal, reason: "goal-limit" },
+    ],
+    [
+      "without a VM slot",
+      { vmSlots: { available: 0 } },
+      { action: "at-capacity", startReason: proposal, reason: "vm-slots" },
+    ],
+    [
+      "after the Goal disappears",
+      { goals: new Map() },
+      { action: "drop", reason: "unknown-goal" },
+    ],
+  ] as const) {
+    test(`Pacing falls back from stale and superseded ${proposal} ${label}`, () => {
+      assert.partialDeepStrictEqual(
+        arbitratePacing({
+          ...base,
+          ...override,
+          pending: [
+            { ...stale, triggerEventId: superseded.triggerEventId, proposal },
+          ],
+        }),
+        { ...a, ...expected },
+      );
+    });
+  }
+}
+
+for (const [label, config, expected] of [
+  [
+    "below the default limit",
+    { pending: [{ ...stale, reEvaluations: 2 }] },
+    { action: "re-evaluate", reason: "stale-note" },
+  ],
+  [
+    "at the default limit",
+    { pending: [{ ...stale, reEvaluations: 3 }], running: [b] },
+    { action: "start", startReason: "re-evaluation-limit" },
+  ],
+  [
+    "above the default limit with no VM slot",
+    {
+      pending: [{ ...superseded, reEvaluations: 4 }],
+      vmSlots: { available: 0 },
+    },
+    {
+      action: "at-capacity",
+      startReason: "re-evaluation-limit",
+      reason: "vm-slots",
+    },
+  ],
+  [
+    "at a configured limit with the default count",
+    { pending: [superseded], maxReEvaluations: 0 },
+    { action: "start", startReason: "re-evaluation-limit" },
+  ],
+  [
+    "fresh candidate at the limit",
+    { pending: [{ ...aWaits, reEvaluations: 3 }], running: [b] },
+    { action: "wait", target: b },
+  ],
+  [
+    "missing Goal with a fresh answer",
+    { goals: new Map() },
+    { action: "drop", reason: "unknown-goal" },
+  ],
+] as const) {
+  test(`Pacing handles a candidate ${label}`, () => {
+    assert.partialDeepStrictEqual(arbitratePacing({ ...base, ...config }), {
+      ...a,
+      ...expected,
+    });
   });
 }
