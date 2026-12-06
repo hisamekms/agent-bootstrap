@@ -1,0 +1,197 @@
+import {
+  arrayField,
+  enumField,
+  matchesAnswer,
+  objectField,
+  stringField,
+} from "./policy-answer-schema.ts";
+import type { AnswerValue } from "./policy-answer-schema.ts";
+import { sameRecoveryCause } from "./stop-reasons.ts";
+import type { RecoveryCause, StopReason } from "./stop-reasons.ts";
+
+export const investigatorAnswerSchema = objectField({
+  class: enumField(
+    "task-content",
+    "environment",
+    "flaky",
+    "infrastructure",
+    "unknown",
+  ),
+  evidence: arrayField(
+    objectField({
+      kind: enumField("check-run", "trace", "log"),
+      ref: stringField(1024),
+    }),
+    32,
+    1,
+  ),
+  recommended: enumField("executor-fix", "replan", "retry-stage", "human"),
+});
+
+export type Diagnosis = AnswerValue<typeof investigatorAnswerSchema>;
+export type DiagnosisResult =
+  | { readonly ok: true; readonly diagnosis: Diagnosis }
+  | {
+      readonly ok: false;
+      readonly error: "invalid-json" | "invalid-diagnosis";
+    };
+
+export function parseDiagnosis(input: unknown): DiagnosisResult {
+  let value = input;
+  if (typeof input === "string") {
+    if (Buffer.byteLength(input) > 256 * 1024)
+      return { ok: false, error: "invalid-diagnosis" };
+    try {
+      value = JSON.parse(input);
+    } catch {
+      return { ok: false, error: "invalid-json" };
+    }
+  }
+  return matchesAnswer(investigatorAnswerSchema, value)
+    ? { ok: true, diagnosis: value }
+    : { ok: false, error: "invalid-diagnosis" };
+}
+
+type PriorHolds =
+  | {
+      readonly policy: "pr5";
+      readonly previouslyDiagnosed: boolean;
+      readonly replacedTaskClass?: Diagnosis["class"];
+    }
+  | {
+      readonly policy: "pr6";
+      readonly previouslyDiagnosedCauses: readonly RecoveryCause[];
+      readonly currentCause: RecoveryCause;
+      readonly replacedTaskDiagnosis?: {
+        readonly class: Diagnosis["class"];
+        readonly cause: RecoveryCause;
+      };
+    };
+
+export interface DiagnosisState {
+  readonly stop?: StopReason;
+  readonly taskBudgetExhausted: boolean;
+  readonly roundTrips: number;
+  readonly roundTripLimit: number;
+  readonly collisions: number;
+  readonly collisionLimit: number;
+  readonly stageRetries: number;
+  readonly stageRetryLimit: number;
+  readonly consecutiveReplans: number;
+  /** Host eligibility includes Task origin and whether replacement stays within the Goal. */
+  readonly mayReplaceTask: boolean;
+  readonly holds: PriorHolds;
+}
+
+export type DiagnosisDecision =
+  | {
+      readonly action: "human";
+      readonly reason:
+        | "hard-stop"
+        | "human-only-stop"
+        | "task-budget"
+        | "round-trip-limit"
+        | "collision-limit"
+        | "replan-limit"
+        | "stage-retry-limit"
+        | "repeat-hold"
+        | "investigator-failed"
+        | "invalid-diagnosis"
+        | "unknown-class"
+        | "repeat-replacement-class"
+        | "replacement-requires-human"
+        | "recommended-human";
+    }
+  | {
+      readonly action: "use-resume-policy";
+      readonly reason: "recoverable-stop";
+    }
+  | {
+      readonly action: "executor-fix";
+      readonly reason: "recommended-executor-fix";
+      readonly roundTrips: number;
+    }
+  | { readonly action: "replan"; readonly reason: "recommended-replan" }
+  | {
+      readonly action: "retry-stage";
+      readonly reason: "recommended-retry-stage";
+      readonly stageRetries: number;
+    };
+
+export function nextConsecutiveReplans(
+  count: number,
+  event: "merged" | "replanned",
+): number {
+  return event === "merged" ? 0 : count + 1;
+}
+
+export function routeDiagnosis(
+  result: DiagnosisResult | "failed",
+  state: DiagnosisState,
+): DiagnosisDecision {
+  const { stop, holds } = state;
+  if (stop?.kind === "boundary-violation")
+    return { action: "human", reason: "hard-stop" };
+  if (stop?.kind === "human-only")
+    return { action: "human", reason: "human-only-stop" };
+  if (stop?.kind === "budget-exhausted")
+    return { action: "human", reason: stop.code };
+  if (state.taskBudgetExhausted)
+    return { action: "human", reason: "task-budget" };
+  if (state.roundTrips >= state.roundTripLimit)
+    return { action: "human", reason: "round-trip-limit" };
+  if (state.collisions >= state.collisionLimit)
+    return { action: "human", reason: "collision-limit" };
+  if (state.consecutiveReplans >= 2)
+    return { action: "human", reason: "replan-limit" };
+  if (state.stageRetries >= state.stageRetryLimit)
+    return { action: "human", reason: "stage-retry-limit" };
+  if (stop?.kind === "recoverable")
+    return { action: "use-resume-policy", reason: "recoverable-stop" };
+
+  const repeatHold =
+    holds.policy === "pr5"
+      ? holds.previouslyDiagnosed
+      : holds.previouslyDiagnosedCauses.some((cause) =>
+          sameRecoveryCause(cause, holds.currentCause),
+        );
+  if (repeatHold) return { action: "human", reason: "repeat-hold" };
+  if (result === "failed")
+    return { action: "human", reason: "investigator-failed" };
+  if (!result.ok) return { action: "human", reason: "invalid-diagnosis" };
+
+  const diagnosis = result.diagnosis;
+  if (diagnosis.class === "unknown")
+    return { action: "human", reason: "unknown-class" };
+  const repeatedReplacement =
+    holds.policy === "pr5"
+      ? holds.replacedTaskClass === diagnosis.class
+      : holds.replacedTaskDiagnosis?.class === diagnosis.class &&
+        sameRecoveryCause(
+          holds.replacedTaskDiagnosis.cause,
+          holds.currentCause,
+        );
+  if (repeatedReplacement)
+    return { action: "human", reason: "repeat-replacement-class" };
+
+  switch (diagnosis.recommended) {
+    case "executor-fix":
+      return {
+        action: "executor-fix",
+        reason: "recommended-executor-fix",
+        roundTrips: state.roundTrips + 1,
+      };
+    case "replan":
+      return state.mayReplaceTask
+        ? { action: "replan", reason: "recommended-replan" }
+        : { action: "human", reason: "replacement-requires-human" };
+    case "retry-stage":
+      return {
+        action: "retry-stage",
+        reason: "recommended-retry-stage",
+        stageRetries: state.stageRetries + 1,
+      };
+    case "human":
+      return { action: "human", reason: "recommended-human" };
+  }
+}

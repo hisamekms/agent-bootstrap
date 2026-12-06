@@ -1,0 +1,259 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  nextConsecutiveReplans,
+  parseDiagnosis,
+  routeDiagnosis,
+} from "../src/local-orchestrator/investigator.ts";
+import type {
+  DiagnosisDecision,
+  DiagnosisResult,
+  DiagnosisState,
+} from "../src/local-orchestrator/investigator.ts";
+
+const evidence = [{ kind: "check-run", ref: "check-1" }];
+const valid = { class: "task-content", evidence, recommended: "executor-fix" };
+
+for (const [name, input, expected] of [
+  [
+    "serialized diagnosis",
+    JSON.stringify(valid),
+    { ok: true, diagnosis: valid },
+  ],
+  ["decoded diagnosis", valid, { ok: true, diagnosis: valid }],
+  ["bad JSON", "[", { ok: false, error: "invalid-json" }],
+  [
+    "unknown classification",
+    { ...valid, class: "mystery" },
+    { ok: false, error: "invalid-diagnosis" },
+  ],
+  [
+    "missing evidence",
+    { ...valid, evidence: [] },
+    { ok: false, error: "invalid-diagnosis" },
+  ],
+  [
+    "oversized evidence list",
+    { ...valid, evidence: Array(33).fill(evidence[0]) },
+    { ok: false, error: "invalid-diagnosis" },
+  ],
+  [
+    "oversized reference",
+    { ...valid, evidence: [{ kind: "trace", ref: "i".repeat(1025) }] },
+    { ok: false, error: "invalid-diagnosis" },
+  ],
+  [
+    "unknown nested field",
+    { ...valid, evidence: [{ kind: "trace", ref: "x", extra: true }] },
+    { ok: false, error: "invalid-diagnosis" },
+  ],
+] as const) {
+  test(`Investigator parses ${name}`, () =>
+    assert.deepEqual(parseDiagnosis(input), expected));
+}
+
+const cause = { stage: "check", target: "test", evidence: "sha256:a" };
+const state: DiagnosisState = {
+  taskBudgetExhausted: false,
+  roundTrips: 1,
+  roundTripLimit: 3,
+  collisions: 0,
+  collisionLimit: 3,
+  stageRetries: 0,
+  stageRetryLimit: 1,
+  consecutiveReplans: 0,
+  mayReplaceTask: true,
+  holds: { policy: "pr5", previouslyDiagnosed: false },
+};
+const fix = parseDiagnosis(valid);
+const replan = parseDiagnosis({ ...valid, recommended: "replan" });
+const retry = parseDiagnosis({ ...valid, recommended: "retry-stage" });
+const routes: readonly [
+  string,
+  DiagnosisResult | "failed",
+  Partial<DiagnosisState>,
+  DiagnosisDecision,
+][] = [
+  [
+    "counts Executor round trip",
+    fix,
+    {},
+    {
+      action: "executor-fix",
+      reason: "recommended-executor-fix",
+      roundTrips: 2,
+    },
+  ],
+  [
+    "accepts a second replan",
+    replan,
+    { consecutiveReplans: 1 },
+    { action: "replan", reason: "recommended-replan" },
+  ],
+  [
+    "bounds consecutive replans",
+    replan,
+    { consecutiveReplans: 2 },
+    { action: "human", reason: "replan-limit" },
+  ],
+  [
+    "preserves Operator withdrawal authority",
+    replan,
+    { mayReplaceTask: false },
+    { action: "human", reason: "replacement-requires-human" },
+  ],
+  [
+    "allows stage retry in budget",
+    retry,
+    {},
+    {
+      action: "retry-stage",
+      reason: "recommended-retry-stage",
+      stageRetries: 1,
+    },
+  ],
+  [
+    "bounds stage retries",
+    retry,
+    { stageRetries: 1 },
+    { action: "human", reason: "stage-retry-limit" },
+  ],
+  [
+    "checks hard stops ahead of limits",
+    "failed",
+    {
+      taskBudgetExhausted: true,
+      stop: { kind: "boundary-violation", code: "credential-leak" },
+    },
+    { action: "human", reason: "hard-stop" },
+  ],
+  [
+    "checks total budget before routing",
+    fix,
+    { taskBudgetExhausted: true },
+    { action: "human", reason: "task-budget" },
+  ],
+  [
+    "checks round trips ahead of routing",
+    replan,
+    { roundTrips: 3 },
+    { action: "human", reason: "round-trip-limit" },
+  ],
+  [
+    "checks Collisions ahead of routing",
+    fix,
+    { collisions: 3 },
+    { action: "human", reason: "collision-limit" },
+  ],
+  [
+    "handles Investigator failure",
+    "failed",
+    {},
+    { action: "human", reason: "investigator-failed" },
+  ],
+  [
+    "handles invalid diagnosis",
+    parseDiagnosis({}),
+    {},
+    { action: "human", reason: "invalid-diagnosis" },
+  ],
+  [
+    "handles unknown class",
+    parseDiagnosis({ ...valid, class: "unknown" }),
+    {},
+    { action: "human", reason: "unknown-class" },
+  ],
+  [
+    "stops a repeated hold",
+    fix,
+    { holds: { policy: "pr5", previouslyDiagnosed: true } },
+    { action: "human", reason: "repeat-hold" },
+  ],
+  [
+    "stops same-class replacement in PR 5",
+    fix,
+    {
+      holds: {
+        policy: "pr5",
+        previouslyDiagnosed: false,
+        replacedTaskClass: "task-content",
+      },
+    },
+    { action: "human", reason: "repeat-replacement-class" },
+  ],
+  [
+    "stops same-cause hold in PR 6",
+    fix,
+    {
+      holds: {
+        policy: "pr6",
+        currentCause: cause,
+        previouslyDiagnosedCauses: [{ ...cause }],
+      },
+    },
+    { action: "human", reason: "repeat-hold" },
+  ],
+  [
+    "stops same class and cause in PR 6",
+    fix,
+    {
+      holds: {
+        policy: "pr6",
+        currentCause: cause,
+        previouslyDiagnosedCauses: [],
+        replacedTaskDiagnosis: { class: "task-content", cause },
+      },
+    },
+    { action: "human", reason: "repeat-replacement-class" },
+  ],
+  [
+    "allows different class on replacement in PR 6",
+    fix,
+    {
+      holds: {
+        policy: "pr6",
+        currentCause: cause,
+        previouslyDiagnosedCauses: [],
+        replacedTaskDiagnosis: { class: "flaky", cause },
+      },
+    },
+    {
+      action: "executor-fix",
+      reason: "recommended-executor-fix",
+      roundTrips: 2,
+    },
+  ],
+  [
+    "allows changed evidence in PR 6",
+    fix,
+    {
+      holds: {
+        policy: "pr6",
+        currentCause: { ...cause, evidence: "sha256:b" },
+        previouslyDiagnosedCauses: [cause],
+        replacedTaskDiagnosis: { class: "task-content", cause },
+      },
+    },
+    {
+      action: "executor-fix",
+      reason: "recommended-executor-fix",
+      roundTrips: 2,
+    },
+  ],
+];
+
+for (const [name, diagnosis, override, expected] of routes) {
+  test(`Investigator routing ${name}`, () =>
+    assert.deepEqual(
+      routeDiagnosis(diagnosis, { ...state, ...override }),
+      expected,
+    ));
+}
+
+test("merging resets the Goal's consecutive replan count", () => {
+  assert.equal(
+    nextConsecutiveReplans(nextConsecutiveReplans(0, "replanned"), "replanned"),
+    2,
+  );
+  assert.equal(nextConsecutiveReplans(2, "merged"), 0);
+});
