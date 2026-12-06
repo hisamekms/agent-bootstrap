@@ -28,6 +28,7 @@ import {
   parseConfig,
   projectConfigDirectory,
   projectStateDirectory,
+  readProjectRecoverySettings,
   privatePath,
   resolvedChecks,
   userConfigPath,
@@ -1948,4 +1949,47 @@ test("v2 recovery settings are validated and available only in private local con
         ),
       /recovery.maxAttempts/,
     );
+});
+
+test("recovery deadline validation accepts 24 hours and rejects larger settings", () => {
+  const hours24 = 24 * 60 * 60 * 1000;
+  assert.equal(
+    parseConfig({ version: 1, recovery: { deadlineMs: hours24 } }, "local")
+      .recovery?.deadlineMs,
+    hours24,
+  );
+  assert.throws(
+    () =>
+      parseConfig(
+        { version: 1, recovery: { deadlineMs: hours24 + 1 } },
+        "local",
+      ),
+    (error) =>
+      error instanceof ConfigError &&
+      /recovery.deadlineMs.*24 hours/.test(error.message),
+  );
+});
+
+test("project recovery reads the private configuration through canonical state paths", (t) => {
+  const { root, env } = fixture(t);
+  const state = projectStateDirectory("sample", env);
+  mkdirSync(state, { recursive: true, mode: 0o700 });
+  const alias = join(root, "state-alias");
+  symlinkSync(userStateDirectory(env), alias);
+  const alternateState = join(alias, "projects", "sample");
+  const otherState = join(root, "unrelated", "sample");
+  mkdirSync(otherState, { recursive: true, mode: 0o700 });
+  const file = join(projectConfigDirectory("sample", env), "local.json");
+  const recovery = { maxAttempts: 2, deadlineMs: 45_000 };
+  writePrivateConfig(file, configRoot(env), { version: 1, recovery });
+  assert.deepEqual(readProjectRecoverySettings(alternateState, env), recovery);
+  assert.equal(readProjectRecoverySettings(otherState, env), undefined);
+  writeFileSync(file, "{");
+  assert.throws(
+    () => readProjectRecoverySettings(alternateState, env),
+    (error) =>
+      error instanceof ConfigError &&
+      error.message.includes(file) &&
+      /valid UTF-8 JSON/.test(error.message),
+  );
 });

@@ -41,27 +41,25 @@ export const DEFAULT_RECOVERY_DEADLINE_MS = 30 * 60 * 1000;
 export const CHECK_INFRASTRUCTURE_RETRIES = 2;
 
 export interface TaskRecoverySnapshot {
-  /** Host timestamp when automatic recovery began for this Task. */
-  readonly startedAtMs: number;
-  /** Host-measured time spent in time- or condition-recoverable waits. */
-  readonly pausedMs: number;
+  /** Completed time spent executing automatic recovery work. */
+  readonly elapsedMs: number;
   readonly attempts: readonly RecoveryAttempt[];
 }
+
+export const EMPTY_RECOVERY_SNAPSHOT: TaskRecoverySnapshot = {
+  elapsedMs: 0,
+  attempts: [],
+};
 
 export function assessRecoveryBudget(
   budget: TaskRecoveryBudget,
   snapshot: TaskRecoverySnapshot,
-  nowMs: number,
 ) {
   const attempts = snapshot.attempts.length;
-  const wallElapsedMs = nowMs - snapshot.startedAtMs;
-  const { pausedMs } = snapshot;
+  const { elapsedMs } = snapshot;
   if (
-    !Number.isSafeInteger(wallElapsedMs) ||
-    wallElapsedMs < 0 ||
-    !Number.isSafeInteger(pausedMs) ||
-    pausedMs < 0 ||
-    pausedMs > wallElapsedMs ||
+    !Number.isSafeInteger(elapsedMs) ||
+    elapsedMs < 0 ||
     !Number.isSafeInteger(budget.maxAttempts) ||
     budget.maxAttempts < 0 ||
     !Number.isSafeInteger(budget.maxElapsedMs) ||
@@ -69,7 +67,6 @@ export function assessRecoveryBudget(
   ) {
     throw new RangeError("Invalid Task recovery budget or elapsed time");
   }
-  const elapsedMs = wallElapsedMs - pausedMs;
   return {
     attempts,
     elapsedMs,
@@ -86,150 +83,168 @@ export function accountRecoveryAttempt(
   budget: TaskRecoveryBudget,
   snapshot: TaskRecoverySnapshot,
   attempt: RecoveryAttempt,
-  nowMs: number,
 ) {
-  const usage = assessRecoveryBudget(budget, snapshot, nowMs);
+  const usage = assessRecoveryBudget(budget, snapshot);
   if (usage.exhaustion !== null) return { ok: false, usage } as const;
   const next = { ...snapshot, attempts: [...snapshot.attempts, attempt] };
   return {
     ok: true,
     snapshot: next,
-    usage: assessRecoveryBudget(budget, next, nowMs),
+    usage: assessRecoveryBudget(budget, next),
   } as const;
 }
 
-export type BoundaryStop =
-  | "credential-leak"
-  | "path-violation"
-  | "unauthorized-network"
-  | "scan-incomplete"
-  | "vm-boundary"
-  | "audit-write-failed"
-  | "check-approval-required"
-  | "unauthorized-external-effect"
-  | "authority-escalation"
-  | "unsafe-input-symlink"
-  | "publish-screen-blocked"
-  | "publish-audit-failed"
-  | "host-audit-unavailable"
-  | "publish-destination-changed"
-  | "publish-stale-head";
-
-type HumanStop =
-  | "specification"
-  | "scope-change"
-  | "human-review"
-  | "authentication-failed"
-  | "secret-test-required"
-  | "publish-disabled"
-  | "unexpected-pr-state";
-
-type BudgetStop =
-  | "stage-retry-limit"
-  | "task-budget"
-  | "round-trip-limit"
-  | "collision-limit"
-  | "replan-limit"
-  | "checkpoint-limit"
-  | "journal-attempt-limit"
-  | "interrupted-limit"
-  | "clean-rebase-limit";
-
-// Existing workflow codes retain their UI and operator action semantics.
-const existingHumanStops = [
-  "actor-failed",
-  "auth-required",
-  "rate-limited",
-  "config-invalid",
-  "instruction-layer-unreadable",
-  "instruction-layer-too-large",
-  "volume-quarantined",
-  "publish-poll-failed",
-  "publish-push-failed",
-  "publish-pr-failed",
-  "publish-invalid-title",
-  "publish-close-unconfirmed",
-  "approval-stale",
-  "attempt-open-failed",
-  "base-import-failed",
-  "base-unavailable",
-  "branch-collision",
-  "candidate-failed",
-  "check-config-invalid",
-  "conductor-error",
-  "no-changes",
-  "needs-scope",
-  "scope-request-unrecorded",
-  "host-error",
-  "verification-infrastructure",
-  "verification-failed",
-  "verification-unconfigured",
-  "verification-config-changed",
-  "host-check-required",
-  "timed-out",
-  "review-concern",
-  "no-gates",
-  "toolchain-profile",
-  "stale-base",
-  "mount-busy",
-  "volume-detached",
-  "env-missing",
-  "env-build-failed",
-  "env-update-disabled",
-  "env-output-collision",
-  "env-unconfigured",
-  "pr-closed",
-  "merged-unbound",
-  "publish-not-ready",
-  "rebase-empty",
-  "remote-head-mismatch",
-  "publish-remote-head-changed",
-  "foreign-head",
-  "auto-merge-enabled",
-  "withdraw-pending",
-  "workflow-v1-configured",
-  "codex-auth",
-  "publish-unavailable",
-  "publish-failed",
-] as const;
-type ExistingHumanStop = (typeof existingHumanStops)[number];
-
+// A diagnosable hold has no verified resume condition. The Investigator
+// may propose a recovery, subject to the same host checks and budgets.
 const fixedStops = {
-  "credential-leak": "boundary-violation",
-  "path-violation": "boundary-violation",
-  "unauthorized-network": "boundary-violation",
-  "scan-incomplete": "boundary-violation",
-  "vm-boundary": "boundary-violation",
-  "audit-write-failed": "boundary-violation",
-  "check-approval-required": "boundary-violation",
-  "unauthorized-external-effect": "boundary-violation",
-  "unsafe-input-symlink": "boundary-violation",
-  "publish-screen-blocked": "boundary-violation",
-  "publish-audit-failed": "boundary-violation",
-  "host-audit-unavailable": "boundary-violation",
-  "publish-destination-changed": "boundary-violation",
-  "publish-stale-head": "boundary-violation",
-  "authority-escalation": "boundary-violation",
-  specification: "human-only",
-  "scope-change": "human-only",
-  "human-review": "human-only",
+  "approval-inputs-unavailable": "human-only",
+  "approval-stale": "human-only",
+  "auth-required": "human-only",
   "authentication-failed": "human-only",
-  "secret-test-required": "human-only",
+  "auto-merge-enabled": "human-only",
+  "check-config-invalid": "human-only",
+  "codex-auth": "human-only",
+  "config-invalid": "human-only",
+  "credentials-detached": "human-only",
+  "env-unconfigured": "human-only",
+  "env-update-disabled": "human-only",
+  "foreign-head": "human-only",
+  "goal-dependency-invalid": "human-only",
+  "goal-text-too-large": "human-only",
+  "goal-waiting": "human-only",
+  "host-check-required": "human-only",
+  "human-review": "human-only",
+  "human-review-diff-unavailable": "human-only",
+  "human-review-required": "human-only",
+  "instruction-layer-invalid": "human-only",
+  "instruction-layer-too-large": "human-only",
+  "instruction-layer-unreadable": "human-only",
+  "merged-unbound": "human-only",
+  "no-gates": "human-only",
+  "planner-input-too-large": "human-only",
+  "pr-closed": "human-only",
+  "publish-close-unconfirmed": "human-only",
   "publish-disabled": "human-only",
+  "publish-failed": "human-only",
+  "publish-invalid-title": "human-only",
+  "publish-not-ready": "human-only",
+  "publish-poll-failed": "human-only",
+  "publish-pr-failed": "human-only",
+  "publish-push-failed": "human-only",
+  "publish-remote-head-changed": "human-only",
+  "publish-unavailable": "human-only",
+  "recovery-deadline-passed": "human-only",
+  "remote-head-mismatch": "human-only",
+  "scope-change": "human-only",
+  "secret-test-required": "human-only",
+  "siwc-missing": "human-only",
+  "siwc-rejected": "human-only",
+  "siwc-unavailable": "human-only",
+  specification: "human-only",
+  "toolchain-profile": "human-only",
   "unexpected-pr-state": "human-only",
+  "usage-limit": "human-only",
+  "verification-config-changed": "human-only",
+  "verification-unconfigured": "human-only",
+  "withdraw-pending": "human-only",
+  "worker-path-rules-too-large": "human-only",
+  "workflow-v1-configured": "human-only",
+
+  "actor-failed": "diagnosable",
+  "actor-unavailable": "diagnosable",
+  "attempt-open-failed": "diagnosable",
+  "base-import-failed": "diagnosable",
+  "base-unavailable": "diagnosable",
+  "branch-collision": "diagnosable",
+  "candidate-failed": "diagnosable",
+  "conductor-error": "diagnosable",
+  "context-mismatch": "diagnosable",
+  "contract-violation": "diagnosable",
+  "directory-path": "diagnosable",
+  "env-build-failed": "diagnosable",
+  "env-fetch-failed": "diagnosable",
+  "env-missing": "diagnosable",
+  "env-output-collision": "diagnosable",
+  "env-update-out-of-scope": "diagnosable",
+  "file-limits": "diagnosable",
+  "goal-base-mismatch": "diagnosable",
+  "host-check-verification-required": "diagnosable",
+  "host-error": "diagnosable",
+  "integration-interrupted": "diagnosable",
+  "integration-rejected": "diagnosable",
+  interrupted: "diagnosable",
+  "invalid-commit-subject": "diagnosable",
+  "invalid-transition": "diagnosable",
+  "mount-busy": "diagnosable",
+  "needs-scope": "diagnosable",
+  "no-changes": "diagnosable",
+  "prompt-too-large": "diagnosable",
+  "queue-full": "diagnosable",
+  "read-failed": "diagnosable",
+  "rebase-empty": "diagnosable",
+  recycled: "diagnosable",
+  "review-concern": "diagnosable",
+  "scope-request-unrecorded": "diagnosable",
+  "session-busy": "diagnosable",
+  "session-ended": "diagnosable",
+  "shell-disabled": "diagnosable",
+  "stale-base": "diagnosable",
+  "task-constraints": "diagnosable",
+  "timed-out": "diagnosable",
+  "verification-diff-unavailable": "diagnosable",
+  "verification-failed": "diagnosable",
+  "verification-infrastructure": "diagnosable",
+  "verification-selection-changed": "diagnosable",
+  "volume-detached": "diagnosable",
+  "write-failed": "diagnosable",
+
+  "audit-write-failed": "boundary-violation",
+  "authority-escalation": "boundary-violation",
+  "candidate-mismatch": "boundary-violation",
+  "check-approval-required": "boundary-violation",
+  "config-tampered": "boundary-violation",
+  "credential-leak": "boundary-violation",
+  "env-lock-mismatch": "boundary-violation",
+  "host-audit-unavailable": "boundary-violation",
+  "integration-evidence": "boundary-violation",
+  "integration-uncertain": "boundary-violation",
+  "path-violation": "boundary-violation",
+  "publish-audit-failed": "boundary-violation",
+  "publish-destination-changed": "boundary-violation",
+  "publish-screen-blocked": "boundary-violation",
+  "publish-stale-head": "boundary-violation",
+  "scan-incomplete": "boundary-violation",
+  "unauthorized-external-effect": "boundary-violation",
+  "unauthorized-network": "boundary-violation",
+  "unsafe-input-symlink": "boundary-violation",
+  "vm-boundary": "boundary-violation",
+  "volume-quarantined": "boundary-violation",
+
+  "budget-exceeded": "budget-exhausted",
+  "checkpoint-limit": "budget-exhausted",
+  "clean-rebase-limit": "budget-exhausted",
+  "collision-limit": "budget-exhausted",
+  "interrupted-limit": "budget-exhausted",
+  "journal-attempt-limit": "budget-exhausted",
+  "replan-limit": "budget-exhausted",
+  "revision-limit": "budget-exhausted",
+  "round-trip-limit": "budget-exhausted",
   "stage-retry-limit": "budget-exhausted",
   "task-budget": "budget-exhausted",
-  "round-trip-limit": "budget-exhausted",
-  "collision-limit": "budget-exhausted",
-  "replan-limit": "budget-exhausted",
-  "checkpoint-limit": "budget-exhausted",
-  "journal-attempt-limit": "budget-exhausted",
-  "interrupted-limit": "budget-exhausted",
-  "clean-rebase-limit": "budget-exhausted",
-} as const satisfies Record<BoundaryStop | HumanStop | BudgetStop, string>;
+} as const;
 
-type RecoverableCode =
-  "rate-limit" | "host-network-outage" | "transient-stage-retry";
+type FixedStop = keyof typeof fixedStops;
+type FixedStopOf<Kind extends (typeof fixedStops)[FixedStop]> = {
+  [Code in FixedStop]: (typeof fixedStops)[Code] extends Kind ? Code : never;
+}[FixedStop];
+
+export type BoundaryStop = FixedStopOf<"boundary-violation">;
+
+type TimedRecoveryCode =
+  // "rate-limit" remains readable in audit records written before the rename.
+  "rate-limited" | "rate-limit" | "transient-stage-retry";
+
+type RecoverableCode = TimedRecoveryCode | "host-network-outage";
 
 export type ResumeCondition =
   | {
@@ -240,10 +255,10 @@ export type ResumeCondition =
   | { readonly kind: "condition"; readonly outageEventId: string };
 
 export type StopInput =
-  | { readonly code: keyof typeof fixedStops }
+  | { readonly code: FixedStop }
   | {
-      readonly code: "rate-limit" | "transient-stage-retry";
-      readonly deadlineMs: number;
+      readonly code: TimedRecoveryCode;
+      readonly deadlineMs?: number;
       readonly hostResponse?: {
         readonly id: string;
         readonly retryAtMs: number;
@@ -251,7 +266,7 @@ export type StopInput =
     }
   | {
       readonly code: "host-network-outage";
-      readonly deadlineMs: number;
+      readonly deadlineMs?: number;
       readonly networkEvent?: { readonly id: string };
     };
 
@@ -264,12 +279,22 @@ export type StopReason =
     }
   | {
       readonly kind: "human-only";
-      readonly code: HumanStop | ExistingHumanStop;
+      readonly code: FixedStopOf<"human-only">;
+      readonly diagnosable?: never;
     }
-  | { readonly kind: "budget-exhausted"; readonly code: BudgetStop }
+  | {
+      readonly kind: "human-only";
+      readonly code: FixedStopOf<"diagnosable">;
+      readonly diagnosable: true;
+    }
+  | {
+      readonly kind: "budget-exhausted";
+      readonly code: FixedStopOf<"budget-exhausted">;
+    }
   | {
       readonly kind: "human-only";
       readonly code: RecoverableCode;
+      readonly diagnosable?: never;
       readonly reason: "deadline-expired" | "unverified-resume";
     }
   | {
@@ -291,18 +316,22 @@ export function classifyStop(
   nowMs: number,
   maxDeadlineMs = DEFAULT_MAX_STOP_DEADLINE_MS,
 ): StopReason {
-  const code = stopField(input, "code");
+  const observedCode = stopField(input, "code");
+  const code = observedCode === "rate-limit" ? "rate-limited" : observedCode;
   if (
-    code !== "rate-limit" &&
+    code !== "rate-limited" &&
     code !== "transient-stage-retry" &&
     code !== "host-network-outage"
   ) {
     if (typeof code === "string" && Object.hasOwn(fixedStops, code)) {
-      const knownCode = code as keyof typeof fixedStops;
-      return { kind: fixedStops[knownCode], code: knownCode } as StopReason;
+      const knownCode = code as FixedStop;
+      const kind = fixedStops[knownCode];
+      return (
+        kind === "diagnosable"
+          ? { kind: "human-only", code: knownCode, diagnosable: true }
+          : { kind, code: knownCode }
+      ) as StopReason;
     }
-    const existing = existingHumanStops.find((entry) => entry === code);
-    if (existing) return { kind: "human-only", code: existing };
     return {
       kind: "boundary-violation",
       code: "unknown-stop",
@@ -313,6 +342,8 @@ export function classifyStop(
   if (!Number.isSafeInteger(maxDeadlineMs) || maxDeadlineMs < 0)
     throw new RangeError("Invalid maximum stop deadline");
   const requestedDeadline = stopField(input, "deadlineMs");
+  if (requestedDeadline === undefined)
+    return { kind: "human-only", code, reason: "unverified-resume" };
   if (
     !Number.isSafeInteger(nowMs) ||
     typeof requestedDeadline !== "number" ||
@@ -336,7 +367,7 @@ export function classifyStop(
       hostResponseId.trim() &&
       typeof retryAtMs === "number" &&
       Number.isSafeInteger(retryAtMs) &&
-      retryAtMs < deadlineMs
+      (code === "transient-stage-retry" || retryAtMs < deadlineMs)
     ) {
       return {
         kind: "recoverable",

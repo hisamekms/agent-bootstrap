@@ -4,7 +4,10 @@ import {
   type ChecksConfig,
   type ResolvedChecks,
 } from "../local-orchestrator/checks.ts";
-import type { TaskRecoveryBudget } from "../local-orchestrator/stop-reasons.ts";
+import {
+  DEFAULT_MAX_STOP_DEADLINE_MS,
+  type TaskRecoveryBudget,
+} from "../local-orchestrator/stop-reasons.ts";
 import { INTERACTIVE_MAX_LIFETIME_MS } from "../sandbox-runtime.ts";
 import {
   CONCIERGE_ACTION_GROUPS,
@@ -49,6 +52,7 @@ import {
   mkdirSync,
   openSync,
   readdirSync,
+  realpathSync,
   readSync,
   renameSync,
   statSync,
@@ -828,6 +832,12 @@ function validateRecovery(settings: object, layer: Layer, next: ConfigFix) {
     const value = values[field];
     if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
       invalid(`recovery.${field}`, "Expected a nonnegative integer.", next);
+    if (field === "deadlineMs" && value > DEFAULT_MAX_STOP_DEADLINE_MS)
+      invalid(
+        "recovery.deadlineMs",
+        "Use at most 24 hours (86400000 ms).",
+        next,
+      );
   }
 }
 
@@ -1427,10 +1437,25 @@ export function readProjectRecoverySettings(
   stateDirectory: string,
   env = process.env,
 ): RecoverySettings | undefined {
-  const name = basename(stateDirectory);
+  function canonical(path: string) {
+    try {
+      return realpathSync(path);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+      throw new ConfigError(
+        "project.stateDirectory",
+        "Could not resolve the project state directory.",
+        "Check the project state directory and restart Workplace.",
+      );
+    }
+  }
+  const actual = canonical(stateDirectory);
+  if (!actual) return;
+  const name = basename(actual);
   if (
     !projectName.test(name) ||
-    stateDirectory !== projectStateDirectory(name, env)
+    actual !== canonical(projectStateDirectory(name, env))
   )
     return;
   return readLayer("local", projectConfigDirectory(name, env), env).recovery;

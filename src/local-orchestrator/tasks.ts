@@ -1184,8 +1184,13 @@ export function createTaskExecutor(options: {
             const digest = deliveredEnvironmentDigest(environment);
             if (digest) verificationResult.environmentArchiveDigest = digest;
           }
-          const run = await host.runVerification(...args);
+          const [plan, id, context, runOptions] = args;
+          const run = await host.runVerification(plan, id, context, {
+            ...runOptions,
+            ...(v2 && { taskExecution: true }),
+          });
           verificationResult.outcome = run.outcome;
+          verificationResult.networkTransient = run.networkTransient;
           verificationResult.invocationId = run.id;
           if (run.id !== args[1])
             throw new Error("Verification invocation mismatch");
@@ -2257,7 +2262,7 @@ export async function runTaskActor<T>(
     ...(actorFailure && { failure: actorFailure }),
     ...(ctx.v2 &&
       observed.networkTransient && {
-        networkTransient: observed.networkTransient.evidence,
+        networkTransient: observed.networkTransient,
       }),
     ...(failure ? { code: failure } : {}),
     ...(errorClass &&

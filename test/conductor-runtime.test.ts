@@ -17,6 +17,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { BASE_PROTECTED_PATHS } from "../src/local-orchestrator/checks.ts";
+import { parseConfig } from "../src/config/layers.ts";
 import { ConfigError } from "../src/config/messages.ts";
 import { InstructionLayerError } from "../src/instruction-layers.ts";
 import {
@@ -63,6 +64,12 @@ type Options = {
   branchError?: Error;
   workerError?: Error;
   workerObservation?: (id: string, observed: ActorResult) => void;
+  verifyObservation?: (id: string, observed: ActorResult) => void;
+  readRecoverySettings?: NonNullable<
+    ConstructorParameters<
+      typeof Conductor
+    >[0]["tasks"]["readV2RecoverySettings"]
+  >;
   reviewerObservation?: (id: string, observed: ActorResult) => void;
   recovery?: Pick<
     ConstructorParameters<typeof Conductor>[0],
@@ -123,6 +130,7 @@ function fixture(options: Options = {}) {
     const calls: string[] = [];
     const errors: { taskId: string; code: string }[] = [];
     let slot = false;
+    let slotRequests = 0;
     let canContinue = true;
     const optionsForRuntime: ConstructorParameters<typeof Conductor>[0] = {
       store,
@@ -153,6 +161,7 @@ function fixture(options: Options = {}) {
             throw new ClaudeRunError("credential-leak");
         }),
       tryVmJobSlot() {
+        slotRequests++;
         if (options.noSlot) return;
         assert.equal(slot, false);
         slot = true;
@@ -161,6 +170,7 @@ function fixture(options: Options = {}) {
         };
       },
       tasks: {
+        readV2RecoverySettings: () => options.readRecoverySettings?.(),
         readV2VerificationDigest: () =>
           options.verification === false
             ? undefined
@@ -237,6 +247,19 @@ function fixture(options: Options = {}) {
                 assert.equal(store.getExecution(run)?.status, "running");
                 calls.push("verify");
                 events.push({ kind: "verification.authorized", ...pin, at });
+                options.verifyObservation?.(run, observed);
+                if (observed.outcome === "failed") {
+                  observed.code = "verification-infrastructure";
+                  events.push({
+                    kind: "verification.finished",
+                    run,
+                    digest,
+                    review: "concern",
+                    failure: "infrastructure",
+                    at,
+                  });
+                  return false;
+                }
                 const review = options.check ?? "pass";
                 if (review === "infra") {
                   observed.code = "verification-infrastructure";
@@ -339,6 +362,7 @@ function fixture(options: Options = {}) {
       stage,
       stageEvents,
       calls,
+      slotRequests: () => slotRequests,
       errors,
       feedback,
       changePin(next: typeof pin) {
@@ -2193,12 +2217,18 @@ test("only host network evidence retries the failed stage and the wait releases 
   assert.equal(f.stage().holdReason, "transient-stage-retry");
   const waiting = f.store.v2TaskOperatorView(f.taskId)?.recoveryWait;
   assert.deepEqual(waiting?.stop.condition.kind, "time");
-  assert.equal(await conductor.tick(), false);
+  const slotRequests = f.slotRequests();
+  using reopened = openTestStore(f.filename);
+  reopened.store.configureWorkflow("v2");
+  const resumed = f.conductor(reopened.store);
+  assert.equal(await resumed.tick(), false);
+  assert.equal(f.slotRequests(), slotRequests);
   assert.deepEqual(f.calls, ["current-main", "initialize", "worker"]);
   now += 30_000;
   delete options.workerObservation;
-  await conductor.tick();
-  await conductor.tick();
+  await resumed.tick();
+  assert.equal(f.slotRequests(), slotRequests);
+  await resumed.tick();
   assert.equal(f.stage().stage, "check");
   assert.deepEqual(f.calls, ["current-main", "initialize", "worker", "worker"]);
   assert.equal(
@@ -2219,6 +2249,29 @@ test("only host network evidence retries the failed stage and the wait releases 
   await claimed.conductor().tick();
   assert.equal(claimed.stage().holdReason, "actor-failed");
   assert.deepEqual(recoveryEvents(claimed, "task.recovery-attempt"), []);
+});
+
+test("stored idle-only evidence cannot schedule a transient retry", async () => {
+  using f = fixture({
+    workerObservation(_, observed) {
+      observed.outcome = "failed";
+      observed.failure = { class: "exit-nonzero", tail: "fixture failure" };
+      observed.networkTransient = {
+        kind: "network-transient",
+        evidence: {
+          servfail: 0,
+          connectFailed: 0,
+          idleTimeouts: 2,
+          window: { fromMs: Date.parse(at) - 30_000, toMs: Date.parse(at) },
+        },
+      };
+    },
+  });
+  const conductor = f.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  assert.equal(f.stage().holdReason, "actor-failed");
+  assert.deepEqual(recoveryEvents(f, "task.recovery-attempt"), []);
 });
 
 for (const expires of [false, true]) {
@@ -2251,7 +2304,7 @@ for (const expires of [false, true]) {
     await conductor.tick();
     assert.equal(
       reopened.store.v2Task(f.taskId)?.holdReason,
-      expires ? "host-network-outage" : null,
+      expires ? "recovery-deadline-passed" : null,
     );
     assert.equal(
       reopened.store.v2TaskOperatorView(f.taskId)?.recoveryWait,
@@ -2261,23 +2314,32 @@ for (const expires of [false, true]) {
       f.stageEvents().at(-1).stop?.kind,
       expires ? "human-only" : undefined,
     );
+    assert.equal(f.slotRequests(), 0);
+    assert.equal(
+      recoveryEvents(f, "task.recovery-wait-finished")[0].originalCode,
+      "host-network-outage",
+    );
     assert.deepEqual(recoveryEvents(f, "task.recovery-attempt"), []);
     if (!expires) await conductor.tick();
     assert.deepEqual(f.calls, expires ? [] : ["current-main", "initialize"]);
   });
 }
 
-for (const verified of [false, true]) {
-  test(`usage limit ${verified ? "waits for the host reset time" : "requires an operator without a host reset time"}`, async () => {
+for (const reset of ["verified", "unknown", "too-late", "expired"] as const) {
+  test(`usage limit with a ${reset} reset time`, async () => {
     let now = Date.parse(at);
     const options: Options = {
       clock: () => now,
       recovery: {
         observeHostRecovery: () => ({
           usageLimit: () =>
-            verified
-              ? { id: "host-response-1", retryAtMs: now + 1_000 }
-              : undefined,
+            reset === "unknown"
+              ? undefined
+              : {
+                  id: "host-response-1",
+                  retryAtMs:
+                    now + (reset === "too-late" ? 2 * 3_600_000 : 1_000),
+                },
         }),
       },
       workerObservation(_, observed) {
@@ -2289,18 +2351,40 @@ for (const verified of [false, true]) {
     const conductor = f.conductor();
     await conductor.tick();
     await conductor.tick();
-    assert.equal(f.stage().holdReason, "rate-limit");
+    assert.equal(f.stage().holdReason, "rate-limited");
+    const waits = reset === "verified" || reset === "expired";
     assert.equal(
       f.stageEvents().at(-1).stop.kind,
-      verified ? "recoverable" : "human-only",
+      waits ? "recoverable" : "human-only",
     );
-    assert.equal(await conductor.tick(), false);
-    now += 1_000;
+    using reopened = openTestStore(f.filename);
+    reopened.store.configureWorkflow("v2");
+    const resumed = f.conductor(reopened.store);
+    const slotRequests = f.slotRequests();
+    assert.equal(await resumed.tick(), false);
+    assert.equal(f.slotRequests(), slotRequests);
+    now += reset === "expired" ? 30 * 60_000 : 1_000;
     delete options.workerObservation;
-    assert.equal(await conductor.tick(), verified);
-    if (verified) {
-      await conductor.tick();
+    assert.equal(await resumed.tick(), waits);
+    assert.equal(f.slotRequests(), slotRequests);
+    assert.equal(
+      f.stage().holdReason,
+      reset === "verified"
+        ? null
+        : reset === "expired"
+          ? "recovery-deadline-passed"
+          : "rate-limited",
+    );
+    if (reset === "verified") {
+      await resumed.tick();
       assert.equal(f.stage().stage, "check");
+    } else if (reset === "expired") {
+      assert.equal(
+        recoveryEvents(f, "task.recovery-wait-finished")[0].originalCode,
+        "rate-limited",
+      );
+      assert.equal(await resumed.tick(), false);
+      assert.equal(f.slotRequests(), slotRequests);
     }
     assert.deepEqual(recoveryEvents(f, "task.recovery-attempt"), []);
   });
@@ -2309,23 +2393,28 @@ for (const verified of [false, true]) {
 for (const limit of ["attempts", "elapsed-time", "stage"] as const) {
   test(`recovery enforces the ${limit} limit and records repeated cause evidence`, async () => {
     let now = Date.parse(at);
+    const elapsedMs = 6 * 3_600_000;
+    let runDuration = 0;
     using f = fixture({
       clock: () => now,
       recovery: {
         recoveryBudget: {
           maxAttempts: limit === "attempts" ? 1 : 24,
-          maxElapsedMs: limit === "elapsed-time" ? 5 : 60_000,
+          maxElapsedMs: elapsedMs,
         },
       },
-      workerObservation: transientWorker(() => now),
+      workerObservation(id, observed) {
+        now += runDuration;
+        transientWorker(() => now)(id, observed);
+      },
     });
     const conductor = f.conductor();
     await conductor.tick();
     await conductor.tick();
-    const activeDelay = limit === "elapsed-time" ? 5 : 0;
     now += 30_000;
     await conductor.tick();
-    now += activeDelay;
+    now += 12 * 3_600_000; // The retry is queued, with no VM running.
+    runDuration = limit === "elapsed-time" ? elapsedMs : 0;
     await conductor.tick();
     if (limit === "stage") {
       now += 120_000;
@@ -2436,4 +2525,295 @@ test("flaky Check retries require a durable budget charge before runner launch",
   );
   await assert.rejects(conductor.tick(), { code: "write-failed" });
   assert.equal(runs, 1);
+});
+
+test("a flaky Check charges only its rerun duration", async () => {
+  let now = Date.parse(at);
+  let runs = 0;
+  using repo = checkRepository();
+  const checks = parseChecksConfig(
+    { definitions: [{ ...vmGate, flaky: "retry-once" }] },
+    "local",
+  );
+  using f = fixture({
+    clock: () => now,
+    candidatePin: repo.candidatePin,
+    checkConfiguration: {
+      gitDir: repo.gitDir,
+      readLocal: () => ({ checks }),
+    },
+    async runCheck() {
+      if (++runs === 1) {
+        now += 7 * 3_600_000;
+        return checkExit(1, "fixture failure");
+      }
+      now += 60_000;
+      return checkExit(0, "fixture success");
+    },
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  assert.equal(f.stage().stage, "ai-review");
+  assert.equal(runs, 2);
+  assert.deepEqual(f.store.v2TaskOperatorView(f.taskId)?.recoveryUsage, {
+    attempts: 1,
+    elapsedMs: 60_000,
+  });
+});
+
+test("overnight human holds and normal Executor work do not consume the six-hour recovery budget", async () => {
+  let now = Date.parse(at);
+  const minute = 60_000;
+  const failure = transientWorker(() => now);
+  const options: Options = { clock: () => now, workerObservation: failure };
+  using f = fixture(options);
+  const conductor = f.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  now += 30_000;
+  await conductor.tick();
+  options.workerObservation = (_, observed) => {
+    now += minute;
+    observed.outcome = "failed";
+    observed.failure = { class: "exit-nonzero", tail: "fixture error" };
+  };
+  await conductor.tick();
+  assert.equal(f.stage().holdReason, "actor-failed");
+  now += 12 * 60 * minute;
+  f.store.resumeV2Task(f.taskId, f.stage().revision, "operator-ui");
+  options.workerObservation = (id, observed) => {
+    now += 7 * 60 * minute; // The Operator requested this run.
+    failure(id, observed);
+  };
+  await conductor.tick();
+  assert.equal(f.stage().holdReason, "transient-stage-retry");
+  assert.deepEqual(f.store.v2TaskOperatorView(f.taskId)?.recoveryUsage, {
+    attempts: 2,
+    elapsedMs: minute,
+  });
+});
+
+for (const hold of ["task-budget", "stage-retry-limit"] as const) {
+  test(`resuming a ${hold} hold audits the prior usage and enables recovery again`, async () => {
+    let now = Date.parse(at);
+    const failure = transientWorker(() => now);
+    let duration = 0;
+    using f = fixture({
+      clock: () => now,
+      recovery: {
+        recoveryBudget: {
+          maxAttempts: hold === "task-budget" ? 1 : 24,
+          maxElapsedMs: 6 * 3_600_000,
+        },
+      },
+      workerObservation(id, observed) {
+        now += duration;
+        failure(id, observed);
+      },
+    });
+    const conductor = f.conductor();
+    await conductor.tick();
+    await conductor.tick();
+    duration = 60_000;
+    now += 30_000;
+    await conductor.tick();
+    await conductor.tick();
+    if (hold === "stage-retry-limit") {
+      now += 120_000;
+      await conductor.tick();
+      await conductor.tick();
+    }
+    assert.equal(f.stage().holdReason, hold);
+    const prior = f.store.v2TaskOperatorView(f.taskId)?.recoveryUsage;
+    assert.deepEqual(prior, {
+      attempts: hold === "task-budget" ? 1 : 2,
+      elapsedMs: hold === "task-budget" ? duration : 2 * duration,
+    });
+    now += 12 * 3_600_000;
+    if (hold === "task-budget") {
+      using reopened = openTestStore(f.filename);
+      reopened.store.configureWorkflow("v2");
+      reopened.store.workflowRead((db) =>
+        db.exec(`CREATE TEMP TRIGGER reject_reset_audit BEFORE INSERT ON events
+          WHEN NEW.kind = 'task.recovery-budget-reset'
+          BEGIN SELECT RAISE(ABORT, 'injected reset audit failure'); END`),
+      );
+      const before = f.stage();
+      assert.throws(
+        () =>
+          reopened.store.resumeV2Task(f.taskId, before.revision, "operator-ui"),
+        { code: "write-failed" },
+      );
+      assert.deepEqual(f.stage(), before);
+      assert.deepEqual(
+        f.store.v2TaskOperatorView(f.taskId)?.recoveryUsage,
+        prior,
+      );
+    }
+    f.store.resumeV2Task(f.taskId, f.stage().revision, "operator-ui");
+    assert.partialDeepStrictEqual(
+      recoveryEvents(f, "task.recovery-budget-reset")[0],
+      {
+        reason: hold,
+        previousUsage: prior,
+      },
+    );
+    assert.deepEqual(f.store.v2TaskOperatorView(f.taskId)?.recoveryUsage, {
+      attempts: 0,
+      elapsedMs: 0,
+    });
+    await conductor.tick();
+    assert.equal(f.stage().holdReason, "transient-stage-retry");
+  });
+}
+
+test("Check retries with host transient evidence and preserves the candidate", async () => {
+  let now = Date.parse(at);
+  const options: Options = {
+    clock: () => now,
+    verifyObservation: transientWorker(() => now),
+  };
+  using f = fixture(options);
+  const conductor = await implement(f);
+  await conductor.tick();
+  assert.equal(f.stage().stage, "check");
+  assert.equal(f.stage().holdReason, "transient-stage-retry");
+  const slotRequests = f.slotRequests();
+  assert.equal(await conductor.tick(), false);
+  assert.equal(f.slotRequests(), slotRequests);
+  now += 30_000;
+  delete options.verifyObservation;
+  await conductor.tick();
+  await conductor.tick();
+  assert.equal(f.stage().stage, "ai-review");
+  assert.equal(f.stage().candidateCommit, candidate);
+  assert.equal(f.calls.filter((call) => call === "verify").length, 2);
+  assert.equal(f.calls.filter((call) => call === "worker").length, 1);
+});
+
+test("a zero transient wait deadline produces a deadline hold without a budget charge", async () => {
+  const now = Date.parse(at);
+  using f = fixture({
+    clock: () => now,
+    recovery: { recoveryDeadlineMs: 0 },
+    workerObservation: transientWorker(() => now),
+  });
+  const conductor = f.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  assert.equal(f.stage().holdReason, "recovery-deadline-passed");
+  assert.deepEqual(recoveryEvents(f, "task.recovery-attempt"), []);
+  assert.partialDeepStrictEqual(
+    recoveryEvents(f, "task.recovery-wait-finished")[0],
+    {
+      result: "human",
+      originalCode: "transient-stage-retry",
+    },
+  );
+});
+
+test("an infrastructure retry allowance belongs to the current Check visit", async () => {
+  const options: Options = { check: "infra", maxRetries: 1 };
+  using f = fixture(options);
+  const conductor = await implement(f);
+  await conductor.tick();
+  options.check = "pass";
+  await conductor.tick();
+  assert.equal(f.stage().stage, "ai-review");
+
+  const reviewed = f.stage();
+  f.store.transitionV2Task(
+    f.taskId,
+    reviewed.revision,
+    restartV2CheckChange(reviewed),
+  );
+  options.check = "infra";
+  await conductor.tick();
+  await conductor.tick();
+  assert.equal(f.stage().holdReason, null);
+  await conductor.tick();
+  assert.equal(f.stage().holdReason, "stage-retry-limit");
+  assert.equal(f.stage().candidateCommit, candidate);
+  assert.equal(recoveryEvents(f, "task.recovery-attempt").length, 3);
+});
+
+test("transient waits honor the configured deadline across a backwards clock adjustment", async () => {
+  let now = Date.parse(at);
+  const started = now;
+  using f = fixture({
+    clock: () => now,
+    recovery: { recoveryDeadlineMs: 10_000 },
+    workerObservation: transientWorker(() => now),
+  });
+  const conductor = f.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  const wait = f.store.v2TaskOperatorView(f.taskId)!.recoveryWait!;
+  assert.equal(wait.stop.deadlineMs, started + 10_000);
+  const slotRequests = f.slotRequests();
+  now = started - 5_000;
+  assert.equal(await conductor.tick(), false);
+  now = started + 9_999;
+  assert.equal(await conductor.tick(), false);
+  now++;
+  assert.equal(await conductor.tick(), true);
+  assert.equal(f.stage().holdReason, "recovery-deadline-passed");
+  assert.equal(f.slotRequests(), slotRequests);
+  assert.equal(
+    recoveryEvents(f, "task.recovery-wait-finished")[0].originalCode,
+    "transient-stage-retry",
+  );
+});
+
+for (const expired of [false, true]) {
+  test(`the Operator can resume a recovery wait ${expired ? "after" : "before"} its deadline`, async () => {
+    let now = Date.now() + (expired ? -5 : 5) * 60_000;
+    const options: Options = {
+      clock: () => now,
+      recovery: { recoveryDeadlineMs: 90_000 },
+      workerObservation: transientWorker(() => now),
+    };
+    using f = fixture(options);
+    const conductor = f.conductor();
+    await conductor.tick();
+    await conductor.tick();
+    f.store.resumeV2Task(f.taskId, f.stage().revision, "operator-ui");
+    assert.equal(f.stage().holdReason, null);
+    assert.equal(f.store.v2TaskOperatorView(f.taskId)?.recoveryWait, undefined);
+    assert.partialDeepStrictEqual(
+      recoveryEvents(f, "task.recovery-wait-finished")[0],
+      {
+        result: expired ? "operator-resumed" : "operator-cancelled",
+        originalCode: "transient-stage-retry",
+      },
+    );
+    now += expired ? 90_000 : 0;
+    delete options.workerObservation;
+    await conductor.tick();
+    assert.equal(f.stage().stage, "check");
+  });
+}
+
+test("invalid private recovery settings surface once and leave the Conductor disabled", async () => {
+  let reads = 0;
+  using f = fixture({
+    readRecoverySettings() {
+      reads++;
+      return parseConfig({ version: 1, recovery: { deadlineMs: -1 } }, "local")
+        .recovery;
+    },
+  });
+  const conductor = f.conductor();
+  await assert.rejects(
+    conductor.tick(),
+    (error) =>
+      error instanceof ConfigError &&
+      /local.json.*recovery.deadlineMs/.test(error.message),
+  );
+  assert.equal(await conductor.tick(), false);
+  assert.equal(await conductor.tick(), false);
+  assert.equal(reads, 1);
+  assert.equal(f.stage().stage, "plan");
+  assert.equal(f.slotRequests(), 0);
+  assert.deepEqual(f.calls, []);
 });

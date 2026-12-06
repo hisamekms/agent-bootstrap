@@ -9,6 +9,8 @@ import { goalAcceptanceTask, type NextTaskSource } from "./next-task.ts";
 import {
   beginCheckRun,
   beginV2Stage,
+  finishV2RecoveryWait,
+  resetV2RecoveryBudget,
   v2RecoveryWait,
   v2RecordedRecoveryUsage,
   waitingV2TaskIds,
@@ -2665,7 +2667,6 @@ export class OrchestratorStore {
       if (
         action === "resume" &&
         (!state.holdReason ||
-          v2RecoveryWait(db, state) ||
           (state.stage === "check" &&
             ["credential-leak", "scan-incomplete"].includes(state.holdReason)))
       )
@@ -2821,6 +2822,23 @@ export class OrchestratorStore {
         ...(recheck && { checkDigest: null, patchId: null }),
       });
     }
+    const wait = v2RecoveryWait(db, current);
+    if (wait) {
+      const now = Date.parse(audit.at);
+      finishV2RecoveryWait(
+        db,
+        audit,
+        taskId,
+        wait,
+        now,
+        now < wait.stop.deadlineMs ? "operator-cancelled" : "operator-resumed",
+      );
+    }
+    if (
+      current.holdReason === "task-budget" ||
+      current.holdReason === "stage-retry-limit"
+    )
+      resetV2RecoveryBudget(db, audit, taskId, current.holdReason);
     const resetSession =
       stage === "implement" &&
       (current.holdReason === "credential-leak" ||

@@ -146,7 +146,7 @@ export function routeDiagnosis(
     (result !== "failed" && !result.ok && result.error === "credential-leak")
   )
     return { action: "human", reason: "hard-stop" };
-  if (stop?.kind === "human-only")
+  if (stop?.kind === "human-only" && !stop.diagnosable)
     return { action: "human", reason: "human-only-stop" };
   if (stop?.kind === "budget-exhausted")
     return { action: "human", reason: stop.code };

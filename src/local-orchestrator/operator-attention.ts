@@ -179,6 +179,14 @@ export function environmentUpdateOutOfScopeNext(
 export const workerPathRulesTooLargeReason =
   "Worker のパスルールが 64 KiB を超えています。保護パス、human-review のパターン、または委任ルールを減らして再試行してください。";
 
+const rateLimitedGuide = guide({
+  label: "利用頻度の上限",
+  fix: "wait",
+  summary: "利用上限に達した",
+  why: "AI の利用上限に達しました。ホストが待機期限内の再開時刻を確認できた場合は、自動で再開します。それ以外は利用状況を確認して、再開を判断してください。",
+  waitMinutes: 10,
+});
+
 /**
  * Every known Task failure code. prompt-too-large stays for past records even
  * after the launch limit changes.
@@ -566,16 +574,9 @@ const guides = new Map<string, FailureGuide>([
     ),
   ],
   // Wait, then retry.
-  [
-    "rate-limited",
-    guide({
-      label: "利用頻度の上限",
-      fix: "wait",
-      summary: "利用上限に達した",
-      why: "AI の利用上限に達しました。少し待てば戻ります。",
-      waitMinutes: 10,
-    }),
-  ],
+  ["rate-limited", rateLimitedGuide],
+  // Alias for waits persisted before the code rename.
+  ["rate-limit", rateLimitedGuide],
   [
     "base-unavailable",
     guide({
@@ -927,14 +928,14 @@ for (const [code, label, why] of [
     "ホストの認証を確認してください。",
   ],
   [
-    "rate-limit",
-    "利用上限に達した",
-    "再開できる時刻を確かめられなかったか、待機の期限を過ぎました。",
+    "recovery-deadline-passed",
+    "自動回復の待機期限を過ぎた",
+    "待機期限までに再開できなかったため保留しています。待機した理由を実行の記録で確認し、原因が解消してから Task を再開してください。",
   ],
   [
     "host-network-outage",
     "ホストの通信障害",
-    "待機の期限を過ぎました。ホストの通信を確認してください。",
+    "ホストの通信障害を確認しました。通信の復旧を確認してから Task を再開できます。",
   ],
   [
     "transient-stage-retry",

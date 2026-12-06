@@ -33,7 +33,7 @@ import {
 } from "./model.ts";
 import {
   accountRecoveryAttempt,
-  assessRecoveryBudget,
+  EMPTY_RECOVERY_SNAPSHOT,
   sameRecoveryCause,
   type RecoveryAttempt,
   type StopReason,
@@ -282,6 +282,8 @@ type WorkflowEvent =
   | "task.recovery-attempt"
   | "task.recovery-exhausted"
   | "task.recovery-wait-finished"
+  | "task.recovery-duration"
+  | "task.recovery-budget-reset"
   | "task.stage-started"
   | "task.stage-changed"
   | "task.operator-action"
@@ -762,6 +764,7 @@ export type V2TaskChange = {
 export type RecoveryWait = {
   readonly startedAtMs: number;
   readonly stop: Extract<StopReason, { kind: "recoverable" }>;
+  readonly resumeRecovery?: true;
   readonly retryFields?: Pick<V2TaskChange, "journalAttempt">;
 };
 
@@ -786,22 +789,20 @@ export function v2RecoverySnapshot(
   const row = db
     .query<{ data: string }>("SELECT data FROM v2_recovery WHERE task_id = ?")
     .get(taskId);
-  return row ? (JSON.parse(row.data) as TaskRecoverySnapshot) : null;
+  if (!row) return null;
+  const snapshot = JSON.parse(row.data) as TaskRecoverySnapshot;
+  // Older snapshots recorded wall time, which cannot establish active duration.
+  return { attempts: snapshot.attempts, elapsedMs: snapshot.elapsedMs ?? 0 };
 }
 
 export function v2RecordedRecoveryUsage(db: Connection, taskId: string) {
-  return db
-    .query<{ attempts: number; elapsedMs: number }>(
-      `
-    SELECT json_extract(data, '$.attempts') AS attempts,
-           json_extract(data, '$.elapsedMs') AS elapsedMs
-    FROM events WHERE subject_kind = 'task' AND subject_id = ?
-      AND kind IN ('task.recovery-attempt', 'task.recovery-wait-finished', 'task.recovery-exhausted')
-      AND json_type(data, '$.elapsedMs') = 'integer'
-    ORDER BY rowid DESC LIMIT 1
-  `,
-    )
-    .get(taskId);
+  const snapshot = v2RecoverySnapshot(db, taskId);
+  return (
+    snapshot && {
+      attempts: snapshot.attempts.length,
+      elapsedMs: snapshot.elapsedMs,
+    }
+  );
 }
 
 function saveRecovery(
@@ -822,17 +823,12 @@ export function recordV2RecoveryAttempt(
   taskId: string,
   budget: TaskRecoveryBudget,
   attempt: RecoveryAttempt,
-  now: number,
 ) {
-  const snapshot = v2RecoverySnapshot(db, taskId) ?? {
-    startedAtMs: now,
-    pausedMs: 0,
-    attempts: [],
-  };
+  const snapshot = v2RecoverySnapshot(db, taskId) ?? EMPTY_RECOVERY_SNAPSHOT;
   const sameCause = snapshot.attempts.some(({ cause }) =>
     sameRecoveryCause(cause, attempt.cause),
   );
-  const result = accountRecoveryAttempt(budget, snapshot, attempt, now);
+  const result = accountRecoveryAttempt(budget, snapshot, attempt);
   audit.append(
     result.ok ? "task.recovery-attempt" : "task.recovery-exhausted",
     "task",
@@ -848,28 +844,59 @@ export function recordV2RecoveryAttempt(
   return result;
 }
 
+export function recordV2RecoveryDuration(
+  db: Connection,
+  audit: WorkflowAudit,
+  state: V2Task,
+  durationMs: number,
+) {
+  const snapshot =
+    v2RecoverySnapshot(db, state.taskId) ?? EMPTY_RECOVERY_SNAPSHOT;
+  const elapsedMs = snapshot.elapsedMs + durationMs;
+  audit.append("task.recovery-duration", "task", state.taskId, {
+    revision: state.revision,
+    stage: state.stage,
+    durationMs,
+    attempts: snapshot.attempts.length,
+    elapsedMs,
+  });
+  saveRecovery(db, state.taskId, { ...snapshot, elapsedMs });
+}
+
+export function resetV2RecoveryBudget(
+  db: Connection,
+  audit: WorkflowAudit,
+  taskId: string,
+  reason: string,
+) {
+  const previous = v2RecoverySnapshot(db, taskId) ?? EMPTY_RECOVERY_SNAPSHOT;
+  audit.append("task.recovery-budget-reset", "task", taskId, {
+    reason,
+    previous,
+    previousUsage: {
+      attempts: previous.attempts.length,
+      elapsedMs: previous.elapsedMs,
+    },
+  });
+  saveRecovery(db, taskId, EMPTY_RECOVERY_SNAPSHOT);
+}
+
 export function finishV2RecoveryWait(
   db: Connection,
   audit: WorkflowAudit,
   taskId: string,
-  wait: RecoveryWait,
+  wait: Pick<RecoveryWait, "startedAtMs"> & {
+    stop: Pick<RecoveryWait["stop"], "code" | "deadlineMs">;
+  },
   now: number,
-  budget: TaskRecoveryBudget,
-  result: "resume" | "human",
+  result: "resume" | "human" | "operator-cancelled" | "operator-resumed",
 ) {
-  const snapshot = v2RecoverySnapshot(db, taskId);
-  const pausedMs = Math.max(0, now - wait.startedAtMs);
-  const updated = snapshot && {
-    ...snapshot,
-    pausedMs:
-      snapshot.pausedMs +
-      Math.max(0, now - Math.max(wait.startedAtMs, snapshot.startedAtMs)),
-  };
-  if (updated) saveRecovery(db, taskId, updated);
   audit.append("task.recovery-wait-finished", "task", taskId, {
     result,
-    pausedMs,
-    ...(updated && assessRecoveryBudget(budget, updated, now)),
+    originalCode: wait.stop.code,
+    deadlineMs: wait.stop.deadlineMs,
+    pausedMs: Math.max(0, now - wait.startedAtMs),
+    ...v2RecordedRecoveryUsage(db, taskId),
   });
 }
 
@@ -878,7 +905,7 @@ export function waitingV2TaskIds(db: Connection) {
     .query<{ taskId: string }>(
       `SELECT s.task_id AS taskId FROM task_stages s
       JOIN goals g ON g.id = s.goal_id AND g.status = 'active'
-      WHERE s.hold_reason IN ('transient-stage-retry', 'rate-limit', 'host-network-outage')
+      WHERE s.hold_reason IN ('transient-stage-retry', 'rate-limit', 'rate-limited', 'host-network-outage')
       ORDER BY s.updated_at, s.task_id`,
     )
     .all();

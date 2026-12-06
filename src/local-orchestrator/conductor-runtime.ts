@@ -6,6 +6,7 @@ import {
   DEFAULT_RECOVERY_DEADLINE_MS,
   DEFAULT_MAX_STOP_DEADLINE_MS,
   DEFAULT_TASK_RECOVERY_BUDGET,
+  EMPTY_RECOVERY_SNAPSHOT,
   evaluateResume,
   type RecoveryAttempt,
   type StopInput,
@@ -67,12 +68,14 @@ import {
   assessCandidateScope,
   runTaskActor,
   taskBranch,
+  type ActorResult,
   type V2TaskExecutor,
 } from "./tasks.ts";
 import {
   beginCheckRun,
   finishV2RecoveryWait,
   recordV2RecoveryAttempt,
+  recordV2RecoveryDuration,
   v2RecoverySnapshot,
   type RecoveryWait,
   boundV2CheckApprovalRequest,
@@ -108,7 +111,10 @@ type StageFailure = {
   id: string;
   code: string;
   usageLimited?: boolean;
-  evidence?: string;
+  evidence?: Pick<
+    NonNullable<ActorResult["networkTransient"]>["evidence"],
+    "servfail" | "connectFailed" | "idleTimeouts"
+  >;
 };
 
 const CHECK_CONFIG_PROBLEM_LIMIT = 1024;
@@ -221,6 +227,8 @@ function actorFailed(code: string): ConductorEvent {
 
 export function conductorErrorCode(error: unknown) {
   if (error instanceof HostAuditError) return "host-audit-unavailable";
+  if (error instanceof ConfigError)
+    return escapeTerminalControls(error.message);
   const code =
     error instanceof Error && ("code" in error ? error.code : error.message);
   return typeof code === "string" && /^[a-z0-9-]{1,64}$/.test(code)
@@ -285,6 +293,9 @@ export class Conductor {
   readonly #checkSlots = new CheckSlots(8);
   readonly #recoveryBudget: TaskRecoveryBudget;
   readonly #recoveryDeadlineMs: number;
+  readonly #recoveryConfigError: ConfigError | undefined;
+  #reportedRecoveryConfigError = false;
+  #activeRecovery: { state: V2Task; startedAt: number } | undefined;
 
   #now() {
     return (this.#options.clock ?? Date.now)();
@@ -293,31 +304,35 @@ export class Conductor {
   constructor(options: ConductorOptions) {
     this.#options = options;
     const { store, tasks, nextTask, checkConfiguration } = options;
-    const settings = tasks.readV2RecoverySettings?.();
+    let settings;
+    try {
+      settings = tasks.readV2RecoverySettings?.();
+    } catch (error) {
+      if (!(error instanceof ConfigError)) throw error;
+      this.#recoveryConfigError = error;
+    }
     this.#recoveryBudget = options.recoveryBudget ?? {
       maxAttempts:
         settings?.maxAttempts ?? DEFAULT_TASK_RECOVERY_BUDGET.maxAttempts,
       maxElapsedMs:
         settings?.maxElapsedMs ?? DEFAULT_TASK_RECOVERY_BUDGET.maxElapsedMs,
     };
-    assessRecoveryBudget(
-      this.#recoveryBudget,
-      { startedAtMs: 0, pausedMs: 0, attempts: [] },
-      0,
-    );
+    assessRecoveryBudget(this.#recoveryBudget, EMPTY_RECOVERY_SNAPSHOT);
     const deadlineMs =
       options.recoveryDeadlineMs ??
       settings?.deadlineMs ??
       DEFAULT_RECOVERY_DEADLINE_MS;
-    if (!Number.isSafeInteger(deadlineMs) || deadlineMs < 0)
+    if (
+      !Number.isSafeInteger(deadlineMs) ||
+      deadlineMs < 0 ||
+      deadlineMs > DEFAULT_MAX_STOP_DEADLINE_MS
+    )
       throw new RangeError("Invalid recovery deadline");
-    this.#recoveryDeadlineMs = Math.min(
-      deadlineMs,
-      DEFAULT_MAX_STOP_DEADLINE_MS,
-    );
+    this.#recoveryDeadlineMs = deadlineMs;
 
     if (checkConfiguration) store.configureV2Checks(checkConfiguration);
     if (
+      !this.#recoveryConfigError &&
       store.configuredWorkflow === "v2" &&
       !checkConfiguration &&
       !tasks.readV2VerificationDigest()
@@ -349,45 +364,37 @@ export class Conductor {
       onTaskError,
       tryVmJobSlot,
     } = this.#options;
+    if (this.#recoveryConfigError) {
+      if (this.#reportedRecoveryConfigError) return false;
+      this.#reportedRecoveryConfigError = true;
+      throw this.#recoveryConfigError;
+    }
     if (!this.#canContinue()) return false;
     const observation = this.#options.observeHostRecovery?.();
     for (const { state, wait } of store.waitingV2Tasks()) {
       const now = this.#now();
-      if (now < wait.startedAtMs) continue;
       const result = evaluateResume(
         wait.stop,
         now,
         observation?.recoveredOutageEventIds,
       );
-      if (result === "wait" || (result === "resume" && observation?.outage))
+      if (
+        result === "wait" ||
+        (result === "resume" && (now < wait.startedAtMs || observation?.outage))
+      )
         continue;
       const changed = store.workflowWrite((db, audit) => {
         if (v2Task(db, state.taskId)?.revision !== state.revision) return null;
-        finishV2RecoveryWait(
-          db,
-          audit,
-          state.taskId,
-          wait,
-          now,
-          this.#recoveryBudget,
-          result,
-        );
-        const stop =
-          result === "human"
-            ? classifyStop(
-                {
-                  code: wait.stop.code,
-                  deadlineMs: wait.stop.deadlineMs,
-                },
-                now,
-              )
-            : undefined;
+        finishV2RecoveryWait(db, audit, state.taskId, wait, now, result);
         return transitionV2Task(db, audit, state.taskId, state.revision, {
           stage: state.stage,
           reason:
-            result === "resume" ? "recovery-resumed" : "recovery-deadline",
-          holdReason: result === "resume" ? null : wait.stop.code,
-          ...(stop && { stop }),
+            result === "human"
+              ? "recovery-deadline-passed"
+              : wait.retryFields || wait.resumeRecovery
+                ? "recovery-resumed"
+                : "host-recovery-resumed",
+          holdReason: result === "resume" ? null : "recovery-deadline-passed",
           ...(result === "resume" && wait.retryFields),
         });
       });
@@ -418,7 +425,10 @@ export class Conductor {
         );
       } catch (error) {
         if (error instanceof GoalBranchChangeInProgressError) throw error;
-        const code = conductorErrorCode(error);
+        const code =
+          error instanceof ConfigError
+            ? "config-invalid"
+            : conductorErrorCode(error);
         onTaskError?.(taskId, code);
         if (
           code === "write-failed" ||
@@ -463,13 +473,13 @@ export class Conductor {
       ? this.#advance(task, scheduled, { type: "base-retry" })
       : scheduled;
     if (!state) return;
-    if (
-      ["check-retry", "recovery-resumed"].includes(
-        this.#lastStageReason(task.id) ?? "",
-      ) &&
-      this.#holdExpiredRecovery(state)
-    )
-      return;
+    const lastStageReason = this.#lastStageReason(task.id);
+    const recoveryReason =
+      lastStageReason === "interrupted"
+        ? this.#lastStageReason(task.id, { skipInterruptedRetry: true })
+        : lastStageReason;
+    const recovering =
+      recoveryReason === "check-retry" || recoveryReason === "recovery-resumed";
     if (state.stage === "check" && state.candidateCommit) {
       // A recorded boundary failure takes precedence over new approval or
       // configuration handling after an interrupted Check batch.
@@ -646,13 +656,13 @@ export class Conductor {
     );
     const rebasedCandidate =
       rebase?.head != null && rebase.head === state.candidateCommit;
-    const lastStageReason = this.#lastStageReason(task.id);
     const resumingPinnedStage =
       (state.stage === "check" || state.stage === "ai-review") &&
       [
         "operator-resume",
         "check-binding-changed",
         "recovery-resumed",
+        "host-recovery-resumed",
         "check-retry",
       ].includes(lastStageReason ?? "");
     const revisingCheckedCandidate =
@@ -737,14 +747,17 @@ export class Conductor {
       return;
     }
     if (!this.#canContinue()) return;
+    if (recovering && this.#holdExpiredRecovery(state)) return;
     if (outage) {
-      this.#waitForHostOutage(state, outage);
+      this.#waitForHostOutage(state, outage, recovering);
       return;
     }
     const release = tryVmJobSlot();
     if (!release) return;
     try {
       if (!store.beginV2Stage(task.id, state.revision)) return;
+      if (recovering)
+        this.#activeRecovery = { state, startedAt: this.#durationNow() };
       switch (state.stage) {
         case "implement":
           await this.#implement(task, state, attempt, tail);
@@ -757,13 +770,42 @@ export class Conductor {
           break;
       }
     } finally {
-      release();
+      try {
+        this.#finishActiveRecovery();
+      } finally {
+        release();
+      }
+    }
+  }
+
+  #durationNow() {
+    return this.#options.clock?.() ?? performance.now();
+  }
+
+  #chargeRecovery() {
+    const active = this.#activeRecovery;
+    if (!active) return;
+    const now = this.#durationNow();
+    const durationMs = Math.floor(now - active.startedAt);
+    if (!(durationMs > 0)) return;
+    this.#options.store.workflowWrite((db, audit) =>
+      recordV2RecoveryDuration(db, audit, active.state, durationMs),
+    );
+    active.startedAt += durationMs;
+  }
+
+  #finishActiveRecovery() {
+    try {
+      this.#chargeRecovery();
+    } finally {
+      this.#activeRecovery = undefined;
     }
   }
 
   #waitForHostOutage(
     state: V2Task,
     outage: NonNullable<HostRecoveryObservations["outage"]>,
+    resumeRecovery = false,
   ) {
     const now = this.#now();
     const stop = classifyStop(
@@ -781,7 +823,11 @@ export class Conductor {
       holdReason: stop.code,
       stop,
       ...(stop.kind === "recoverable" && {
-        recoveryWait: { startedAtMs: now, stop },
+        recoveryWait: {
+          startedAtMs: now,
+          stop,
+          ...(resumeRecovery && { resumeRecovery }),
+        },
       }),
     });
   }
@@ -798,6 +844,7 @@ export class Conductor {
     before?: (db: Connection, audit: WorkflowAudit) => void,
   ) {
     const result = decide(state, event, task.content.budgets);
+    this.#finishActiveRecovery();
     return this.#options.store.workflowWrite((db, audit) => {
       if (v2Task(db, task.id)?.revision !== state.revision) return null;
       before?.(db, audit);
@@ -916,12 +963,10 @@ export class Conductor {
         }>(
           `SELECT x.id, x.status, json_extract(x.result_json, '$.code') AS code,
                 json_extract(x.result_json, '$.rejectedPaths') AS paths,
-                CASE WHEN json_type(x.result_json, '$.networkTransient') = 'object'
-            THEN json_array(
-              json_extract(x.result_json, '$.networkTransient.servfail'),
-              json_extract(x.result_json, '$.networkTransient.connectFailed'),
-              json_extract(x.result_json, '$.networkTransient.idleTimeouts')
-            ) END AS transient,
+                COALESCE(
+                  json_extract(x.result_json, '$.networkTransient.evidence'),
+                  json_extract(x.result_json, '$.networkTransient')
+                ) AS transient,
                 json_extract(x.result_json, '$.failure.class') AS failureClass
          FROM executions x JOIN events q ON q.subject_id = x.id
            AND q.subject_kind = 'execution' AND q.kind = 'execution.queued'
@@ -939,6 +984,23 @@ export class Conductor {
       const paths = row.paths
         ? readPathViolations(JSON.parse(row.paths))
         : undefined;
+      const transient = row.transient
+        ? (JSON.parse(row.transient) as StageFailure["evidence"])
+        : undefined;
+      const evidence =
+        transient &&
+        [
+          transient.servfail,
+          transient.connectFailed,
+          transient.idleTimeouts,
+        ].every((count) => Number.isSafeInteger(count) && count >= 0) &&
+        (transient.servfail > 0 || transient.connectFailed > 0)
+          ? {
+              servfail: transient.servfail,
+              connectFailed: transient.connectFailed,
+              idleTimeouts: transient.idleTimeouts,
+            }
+          : undefined;
       return {
         id: row.id,
         code: paths
@@ -949,9 +1011,7 @@ export class Conductor {
                 row.code === "host-error")
             ? "authentication-failed"
             : (row.code ?? "actor-failed"),
-        ...(!paths &&
-          row.status === "failed" &&
-          row.transient && { evidence: row.transient }),
+        ...(!paths && row.status === "failed" && evidence && { evidence }),
         ...(!paths &&
           row.status === "failed" && {
             usageLimited:
@@ -1014,11 +1074,9 @@ export class Conductor {
     return store.workflowWrite((db, audit) => {
       if (v2Task(db, state.taskId)?.revision !== state.revision) return false;
       const snapshot = v2RecoverySnapshot(db, state.taskId);
-      if (!snapshot) return false;
       const usage = assessRecoveryBudget(
         this.#recoveryBudget,
-        snapshot,
-        this.#now(),
+        snapshot ?? EMPTY_RECOVERY_SNAPSHOT,
       );
       if (usage.elapsedMs < this.#recoveryBudget.maxElapsedMs) return false;
       audit.append("task.recovery-exhausted", "task", state.taskId, {
@@ -1034,12 +1092,22 @@ export class Conductor {
     });
   }
 
-  #stageRun(state: V2Task) {
-    return contentDigest([
-      state.stage,
-      state.roundTrips,
-      state.candidateCommit,
-    ]);
+  #stageRun(db: Connection, state: V2Task) {
+    const entry = db
+      .query<{ revision: number }>(
+        `SELECT json_extract(data, '$.revision') AS revision FROM events
+         WHERE subject_kind = 'task' AND subject_id = ?
+           AND kind = 'task.stage-changed'
+           AND (json_extract(data, '$.from') IS NOT json_extract(data, '$.to')
+             OR json_extract(data, '$.reason') = 'check-binding-changed')
+         ORDER BY rowid DESC LIMIT 1`,
+      )
+      .get(state.taskId);
+    const binding = [state.stage, state.roundTrips, state.candidateCommit];
+    return {
+      stageRun: contentDigest([...binding, entry?.revision ?? 0]),
+      legacyStageRun: contentDigest(binding),
+    };
   }
 
   #retryCheckInfrastructure(
@@ -1049,10 +1117,11 @@ export class Conductor {
     before?: (db: Connection, audit: WorkflowAudit) => void,
   ) {
     const { store } = this.#options;
+    this.#finishActiveRecovery();
     store.workflowWrite((db, audit) => {
       if (v2Task(db, state.taskId)?.revision !== state.revision) return;
       before?.(db, audit);
-      const stageRun = this.#stageRun(state);
+      const { stageRun, legacyStageRun } = this.#stageRun(db, state);
       const attempt = {
         kind: "infrastructure-retry",
         cause: {
@@ -1074,7 +1143,9 @@ export class Conductor {
         (snapshot) =>
           snapshot.attempts.filter(
             (entry) =>
-              entry.kind === attempt.kind && entry.stageRun === stageRun,
+              entry.kind === attempt.kind &&
+              (entry.stageRun === stageRun ||
+                entry.stageRun === legacyStageRun),
           ).length >= CHECK_INFRASTRUCTURE_RETRIES,
       );
     });
@@ -1090,13 +1161,9 @@ export class Conductor {
       snapshot: NonNullable<ReturnType<typeof v2RecoverySnapshot>>,
     ) => boolean,
   ) {
-    const now = this.#now();
-    const snapshot = v2RecoverySnapshot(db, state.taskId) ?? {
-      startedAtMs: now,
-      pausedMs: 0,
-      attempts: [],
-    };
-    const usage = assessRecoveryBudget(this.#recoveryBudget, snapshot, now);
+    const snapshot =
+      v2RecoverySnapshot(db, state.taskId) ?? EMPTY_RECOVERY_SNAPSHOT;
+    const usage = assessRecoveryBudget(this.#recoveryBudget, snapshot);
     const journalAttempt =
       change.journalAttempt ?? change.recoveryWait?.retryFields?.journalAttempt;
     const limit = usage.exhaustion
@@ -1113,7 +1180,6 @@ export class Conductor {
         state.taskId,
         this.#recoveryBudget,
         attempt,
-        now,
       );
     } else if (!limit) {
       const recorded = recordV2RecoveryAttempt(
@@ -1122,7 +1188,6 @@ export class Conductor {
         state.taskId,
         this.#recoveryBudget,
         attempt,
-        now,
       );
       if (recorded.ok)
         return transitionV2Task(db, audit, state.taskId, state.revision, {
@@ -1151,9 +1216,14 @@ export class Conductor {
   ) {
     const { store } = this.#options;
     if (
-      !["actor-failed", "host-error", "rate-limited", "usage-limit"].includes(
-        failure.code,
-      )
+      ![
+        "actor-failed",
+        "host-error",
+        "rate-limited",
+        "usage-limit",
+        "verification-failed",
+        "verification-infrastructure",
+      ].includes(failure.code)
     )
       return false;
     const hostResponse = this.#options
@@ -1163,6 +1233,7 @@ export class Conductor {
       return false;
     const now = this.#now();
     const deadlineMs = now + this.#recoveryDeadlineMs;
+    this.#finishActiveRecovery();
     const retryFields = { journalAttempt: state.journalAttempt + 1 };
     store.workflowWrite((db, audit) => {
       if (v2Task(db, state.taskId)?.revision !== state.revision) return;
@@ -1175,7 +1246,7 @@ export class Conductor {
         });
       if (hostResponse || failure.usageLimited) {
         const input: StopInput = {
-          code: "rate-limit",
+          code: "rate-limited",
           deadlineMs,
           ...(hostResponse && { hostResponse }),
         };
@@ -1202,15 +1273,17 @@ export class Conductor {
         });
         return;
       }
-      const stageRun = this.#stageRun(state);
+      const { stageRun, legacyStageRun } = this.#stageRun(db, state);
       const attempts = v2RecoverySnapshot(db, state.taskId)?.attempts ?? [];
       const history = attempts.filter(
         ({ kind }) => kind === "transient-stage-retry",
       );
       const retry = nextRetry(
         {
-          stageRetries: history.filter((entry) => entry.stageRun === stageRun)
-            .length,
+          stageRetries: history.filter(
+            (entry) =>
+              entry.stageRun === stageRun || entry.stageRun === legacyStageRun,
+          ).length,
           totalWaitMs: history.reduce(
             (total, entry) => total + (entry.waitMs ?? 0),
             0,
@@ -1223,7 +1296,7 @@ export class Conductor {
         classifyStop(
           {
             code: "transient-stage-retry",
-            deadlineMs: now + DEFAULT_RECOVERY_DEADLINE_MS,
+            deadlineMs,
             hostResponse: { id: failure.id, retryAtMs: retry.retryAt },
           },
           now,
@@ -1256,6 +1329,24 @@ export class Conductor {
           },
           () => false,
         );
+      } else if (stop) {
+        const holdReason = "recovery-deadline-passed";
+        finishV2RecoveryWait(
+          db,
+          audit,
+          state.taskId,
+          {
+            startedAtMs: now,
+            stop: { code: "transient-stage-retry", deadlineMs },
+          },
+          now,
+          "human",
+        );
+        transitionV2Task(db, audit, state.taskId, state.revision, {
+          stage: state.stage,
+          reason: holdReason,
+          holdReason,
+        });
       } else {
         this.#scheduleRecovery(
           db,
@@ -1507,6 +1598,12 @@ export class Conductor {
     const run = this.#runningCheck(task.id);
     if (!run || run.commit !== state.candidateCommit)
       throw new Error("missing-v2-check-run");
+    const failure = this.#stageFailure(state);
+    if (
+      failure?.id === event.run &&
+      this.#recoverActorFailure(state, failure, run)
+    )
+      return;
     const outcome = verificationEvent(event);
     const status =
       outcome.type === "check-passed"
@@ -1709,14 +1806,13 @@ export class Conductor {
       return;
     }
     if (!checked.failure) throw new Error("missing-v2-verification-evidence");
-    this.#finishCheck(
+    this.#recordActorFailure(
       task,
       state,
-      actorFailed(checked.failure),
-      { id: run.id },
-      "error",
-      { code: checked.failure },
-      checked.executionId,
+      this.#stageFailure(state) ?? {
+        id: checked.executionId,
+        code: checked.failure,
+      },
     );
   }
 
@@ -1804,6 +1900,7 @@ export class Conductor {
     let configAtStart = config;
     let rulesAtStart = reviewRuleVersion;
     const advisoryRunIds = new Map<string, string>();
+    let flakyRecovery: { id: string; startedAt: number } | undefined;
     let result;
     try {
       result = await new CheckRunner(runner, this.#checkSlots).run({
@@ -1824,6 +1921,7 @@ export class Conductor {
                 base,
                 head,
               );
+            if (runsInVm && run.rerun) this.#chargeRecovery();
             const runId = store.workflowWrite((db, audit) => {
               if (
                 !this.#canContinue() ||
@@ -1852,7 +1950,6 @@ export class Conductor {
                       evidence: contentDigest([run.digest, run.retryOf]),
                     },
                   },
-                  this.#now(),
                 );
                 if (!result.ok) {
                   transitionV2Task(db, audit, task.id, state.revision, {
@@ -1888,6 +1985,8 @@ export class Conductor {
                 throw new CheckRecoveryExhausted();
               throw new CheckStartCancelled();
             }
+            if (runsInVm && run.rerun && !this.#activeRecovery)
+              flakyRecovery = { id: runId, startedAt: this.#durationNow() };
             if (run.mode === "advisory" && !run.skipped)
               advisoryRunIds.set(run.name, runId);
             return runId;
@@ -1895,6 +1994,14 @@ export class Conductor {
           finish: (id, status, result) =>
             store.workflowWrite((db, audit) => {
               finishCheckRun(db, audit, { runId: id, status, result });
+              if (flakyRecovery?.id === id) {
+                const durationMs = Math.floor(
+                  this.#durationNow() - flakyRecovery.startedAt,
+                );
+                if (durationMs > 0)
+                  recordV2RecoveryDuration(db, audit, state, durationMs);
+                flakyRecovery = undefined;
+              }
             }),
         },
       });
@@ -2343,16 +2450,19 @@ export class Conductor {
     );
   }
 
-  #lastStageReason(taskId: string) {
+  #lastStageReason(taskId: string, options?: { skipInterruptedRetry: true }) {
     return this.#options.store.workflowRead(
       (db) =>
         db
           .query<{ reason: string }>(
             `SELECT json_extract(data, '$.reason') AS reason FROM events
-         WHERE subject_kind = 'task' AND subject_id = ? AND kind = 'task.stage-changed'
+         WHERE subject_kind = 'task' AND subject_id = ?1 AND kind = 'task.stage-changed'
+           AND (?2 = 0 OR json_extract(data, '$.reason') IS NOT 'interrupted'
+             OR json_extract(data, '$.hold') IS NOT NULL
+             OR json_extract(data, '$.from') IS NOT json_extract(data, '$.to'))
          ORDER BY rowid DESC LIMIT 1`,
           )
-          .get(taskId)?.reason,
+          .get(taskId, options?.skipInterruptedRetry ? 1 : 0)?.reason,
     );
   }
 

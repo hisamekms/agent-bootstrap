@@ -117,7 +117,9 @@ export function classifyTransientFailure(
       connectFailed++;
   }
 
-  return servfail || connectFailed || idleTimeouts
+  // A guest can leave a connection idle. Record idle timeouts only as context
+  // for independently observed DNS or connection failures.
+  return servfail || connectFailed
     ? {
         kind: "network-transient",
         evidence: { servfail, connectFailed, idleTimeouts, window },
