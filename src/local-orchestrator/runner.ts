@@ -1,4 +1,5 @@
 import type { ActorFailure } from "../actor-failure.ts";
+import { candidateReviewFiles } from "../candidate-review-files.ts";
 import { outputLanguageInstruction } from "../output-language.ts";
 import { GitIntegrationError } from "../git-integration.ts";
 import {
@@ -209,7 +210,7 @@ const APPROVAL_PROMPT =
   "The effectivePolicy field is informational. Do not approve or reject based on who answers. " +
   "Judge the proposal on its acceptance criteria, scope, risks, and test evidence. " +
   "requestedLoosening, if supplied, lists gates the proposal asks to delegate to AI; it is a request, not an effective policy. Reject it if the delegation is not justified. " +
-  "For integration, also read /review/task.json and /review/candidate.diff. Review the need for changes listed in /review/outside-goal.json when present. Answer only with " +
+  "For integration, also read /review/task.json and /review/candidate.summary.json, then /review/candidate.diff if present or the per-file diffs named in the summary. Review the need for changes listed in /review/outside-goal.json when present. Answer only with " +
   'one JSON object {"decision":"approve"|"reject","reasons":[string]}. ' +
   "Each reason must be at most 500 characters. The host truncates longer reasons. " +
   "The reasons array must contain at most 16 entries or the host discards the whole answer. " +
@@ -1405,10 +1406,7 @@ export class ActorRunner {
       task = store.getTask(proposal.content.taskId);
       if (!task || !this.#deps.tasks)
         throw new OrchestratorStoreError("not-found");
-      files.push(jsonFile("task.json", reviewContent(task.content)), {
-        path: "candidate.diff",
-        bytes: await this.#deps.tasks.diff(proposal.content),
-      });
+      files.push(jsonFile("task.json", reviewContent(task.content)));
       const outsideGoal = proposal.content.changedPaths.filter(
         (path) => goal && !allowsPath(goal.content.scope.paths, path),
       );
@@ -1427,20 +1425,32 @@ export class ActorRunner {
         });
       }
     }
+    const instructionFiles = instructionLayerFiles(
+      layers,
+      harness.harness,
+      base || goal?.planningCommit ? "goal-base" : "target",
+    );
+    if (proposal.kind === "integration" && this.#deps.tasks) {
+      const diff = await this.#deps.tasks.diff(proposal.content);
+      const review = candidateReviewFiles({
+        ...proposal.content,
+        paths: proposal.content.changedPaths,
+        diff,
+        otherFiles: [...files, ...instructionFiles],
+      });
+      await (this.#deps.scan ?? builtInCredentialScanner)(
+        review[0]!.bytes,
+        ...proposal.content.changedPaths,
+      );
+      files.push(...review);
+    }
     if (this.#deps.scan)
       await this.#deps.scan(...files.map(({ bytes }) => bytes), layers.bytes);
     else await builtInCredentialScanner(layers.bytes);
     const outputLanguage = store.outputLanguageChoice();
     const plan = this.#plan(
       "Reviewer",
-      boundedFiles([
-        ...files,
-        ...instructionLayerFiles(
-          layers,
-          harness.harness,
-          base || goal?.planningCommit ? "goal-base" : "target",
-        ),
-      ]),
+      boundedFiles([...files, ...instructionFiles]),
       task?.content.budgets.maxExecutionMs,
       APPROVAL_PROMPT +
         (operatorInstruction ? APPROVAL_OPERATOR_INSTRUCTION : "") +

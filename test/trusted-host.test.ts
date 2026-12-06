@@ -190,7 +190,12 @@ test("only Worker delivers the bounded stderr tail to an opt-in host callback", 
     },
   };
   const worker = await host.runWorker(plan, undefined, undefined, options);
-  const reviewer = await host.runReviewer(plan, undefined, undefined, options);
+  const reviewer = await host.runReviewer(
+    { sandbox: plan.sandbox, command: plan.command },
+    undefined,
+    undefined,
+    options,
+  );
   const defaultWorker = await host.runWorker(plan);
   assert.equal(worker.outcome, "failed");
   assert.equal(reviewer.outcome, "failed");
@@ -983,9 +988,15 @@ test("Verification distinguishes runtime errors from guest-reported failures", a
     const run = await verify();
     assert.equal(run.outcome, "failed");
     assert.deepEqual(run.infrastructureFailure, expected);
+    assert.equal(run.runtimeCode, code.includes(" ") ? undefined : code);
   }
   assert.ok(!calls.includes("collect"));
-  assert.ok(!("infrastructureFailure" in (await host.runReviewer(plan))));
+  assert.ok(
+    !(
+      "infrastructureFailure" in
+      (await host.runReviewer({ sandbox: {}, ...quick }))
+    ),
+  );
 
   const exec = adapter('{"review":"pass"}').runtime.exec;
   runtime.exec = async (...args) => ({ ...(await exec(...args)), exitCode: 1 });
@@ -1021,6 +1032,70 @@ test("Verification distinguishes runtime errors from guest-reported failures", a
   const cleanup = await verify();
   assert.equal(cleanup.outcome, "failed");
   assert.deepEqual(cleanup.infrastructureFailure, { code: "cleanup-failed" });
+});
+
+test("Verification classifies create-stage invalid-input as infrastructure and audits the code", async (t) => {
+  const audit = new SqliteAudit(fixture(t));
+  t.after(() => audit.close());
+  const { runtime, calls } = adapter('{"review":"pass"}');
+  runtime.create = async () => {
+    throw new SandboxRuntimeError("invalid-input");
+  };
+  const host = new TrustedHost(audit, runtime, profiles);
+  const run = await host.runVerification({ sandbox: {}, ...quick });
+  assert.equal(run.outcome, "failed");
+  assert.deepEqual(run.infrastructureFailure, { code: "invalid-input" });
+  assert.equal(run.runtimeCode, "invalid-input");
+  const create = audit
+    .read(run.id)
+    .find(
+      ({ kind, operation }) =>
+        kind === "operation.finished" && operation === "sandbox.create",
+    );
+  assert.equal(create?.outcome, "failed");
+  assert.deepEqual(create.detail, { code: "invalid-input" });
+  assert.deepEqual(calls, []);
+});
+
+test("Reviewer accepts an uncollected checkout and other read-only roles refuse it", async (t) => {
+  const audit = new SqliteAudit(fixture(t));
+  t.after(() => audit.close());
+  const { specs, runtime } = recorder();
+  const host = new TrustedHost(audit, runtime, profiles);
+  const repository = { gitDir: "/x/git", tree: "/x/tree.tar" };
+  const review = { ...quick, sandbox: { repository } };
+  assert.equal((await host.runReviewer(review)).outcome, "ok");
+  assert.deepEqual(specs[0]?.repository, repository);
+  assert.equal(specs[0]?.reviewerRepository, true);
+  assert.equal(specs[0]?.profile, "base");
+  await assert.rejects(host.runPlanner(review), /may use a repository/);
+  await assert.rejects(
+    host.runCoordinator({
+      ...review,
+      sandbox: {
+        repository,
+        readOnlyFiles: [{ path: "control.json", bytes: Buffer.from("{}") }],
+      },
+    }),
+    /requires one host-prepared control.json/,
+  );
+  await assert.rejects(
+    host.runReviewer({
+      ...review,
+      sandbox: { repository, environment: {} } as never,
+    }),
+    /may use an environment/,
+  );
+  // A Reviewer never collects: extra collection fields are dropped.
+  for (const collection of [{ collectTree: true }, { collectPaths: ["a"] }]) {
+    const run = await host.runReviewer({ ...review, ...collection } as never);
+    assert.equal(run.outcome, "ok");
+    assert.equal(
+      audit.read(run.id).some((event) => event.operation === "sandbox.collect"),
+      false,
+    );
+  }
+  assert.equal(specs.length, 3);
 });
 
 test("runVerification refuses provider, tools and hostTcpPort without auditing", async (t) => {
@@ -1429,7 +1504,6 @@ test("collectTree with paths and repository on other roles are refused before an
   );
   const sandbox = { repository } as never;
   const command = plan.command;
-  await assert.rejects(host.runReviewer({ sandbox, command }), /repository/);
   await assert.rejects(host.runPlanner({ sandbox, command }), /repository/);
   await assert.rejects(
     host.runCoordinator({ sandbox, command }),

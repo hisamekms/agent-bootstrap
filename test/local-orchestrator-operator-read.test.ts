@@ -1017,6 +1017,47 @@ test("Task detail reads and returns at most eight Verification notes of at most 
   );
 });
 
+test("Verification history exposes infrastructure and no-result runtime codes", async () => {
+  using state = orchestratorFixture("lo-read-");
+  const { root, store } = state;
+  const id = setup(store).task("Verification runtime codes");
+  mkdirSync(join(root, "integrations", id), { recursive: true, mode: 0o700 });
+  const journal = taskJournal(root, id, 0);
+  const finished = {
+    kind: "verification.finished",
+    run: randomUUID(),
+    digest: "d".repeat(64),
+    review: "concern",
+  } as const;
+  for (const runtimeCode of ["Invalid-input", "unsafe code", "x".repeat(49)])
+    await assert.rejects(
+      journal.append(0, { ...finished, runtimeCode }),
+      /Invalid integration event fields/,
+    );
+  await journal.append(0, { ...finished, runtimeCode: "output-limit" });
+  await journal.append(1, {
+    ...finished,
+    failure: "infrastructure",
+    sandboxOutcome: "failed",
+    runtimeCode: "invalid-input",
+  });
+  const task = await readOperatorTask(store, root, id);
+  assert.deepEqual(task?.verificationRounds, [
+    {
+      round: 2,
+      verdict: "concern",
+      failure: "infrastructure",
+      runtimeCode: "invalid-input",
+    },
+    {
+      round: 1,
+      verdict: "concern",
+      failure: "no-result",
+      runtimeCode: "output-limit",
+    },
+  ]);
+});
+
 test("Verification journal decodes a timeout with evidence and requires concern", async () => {
   using state = orchestratorFixture("lo-read-");
   const { root, store } = state;

@@ -257,6 +257,12 @@ test("the CLI command takes the prompt only as one argv entry, with fixed flags"
     assert.ok(script.includes(item.sha256));
   const reviewer = claudeCodeCommand({ ...task, role: "Reviewer" }).argv[2]!;
   assert.match(reviewer, /cd \/review/);
+  assert.ok(
+    reviewer.includes(
+      'if test -d /workspace; then set -- "$@" --add-dir /workspace; fi',
+    ),
+  );
+  assert.doesNotMatch(script, /--add-dir/);
   assert.match(
     reviewer,
     /--tools 'Read,Glob,Grep' --allowedTools 'Read,Glob,Grep'/,

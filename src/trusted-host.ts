@@ -219,6 +219,7 @@ export interface ReviewerPlan {
     | "hostTcpPort"
     | "profile"
     | "claude"
+    | "repository"
   >;
   readonly command: SandboxCommand;
 }
@@ -318,6 +319,7 @@ export interface VerificationPlan {
 }
 
 export interface VerificationRun extends ReviewerRun {
+  readonly runtimeCode?: string;
   readonly infrastructureFailure?: {
     readonly code?: (typeof verificationRuntimeCodes)[number];
   };
@@ -325,7 +327,14 @@ export interface VerificationRun extends ReviewerRun {
   readonly cleanupFailedSandboxId?: string;
 }
 
-// Only known host codes may be included in a Verification journal note.
+function sandboxRuntimeCode(error: unknown): string | undefined {
+  return error instanceof SandboxRuntimeError &&
+    /^[a-z][a-z0-9-]{0,47}$/.test(error.code)
+    ? error.code
+    : undefined;
+}
+
+// Only known infrastructure codes may be included in a Verification journal note.
 const verificationRuntimeCodes = [
   "backend-failure",
   "busy",
@@ -335,6 +344,7 @@ const verificationRuntimeCodes = [
   "env-lock-mismatch",
   "env-missing",
   "env-update-disabled",
+  "invalid-input",
   "lifetime-expired",
   "name-collision",
   "timed-out",
@@ -1569,15 +1579,20 @@ export class TrustedHost {
     // Verification never copies egress or tools, even from a non-enumerable
     // property that the key check in runVerification cannot see.
     if (
-      ("repository" in plan.sandbox || "environment" in plan.sandbox) &&
-      role !== "Verification"
+      "repository" in plan.sandbox &&
+      role !== "Verification" &&
+      role !== "Reviewer"
     )
-      throw new Error("Only Worker may use a repository");
+      throw new Error(
+        "Only Worker, Reviewer or Verification may use a repository",
+      );
+    if ("environment" in plan.sandbox && role !== "Verification")
+      throw new Error("Only Worker or Verification may use an environment");
     const wide: ReviewerPlan["sandbox"] =
       role === "Verification" ? {} : (plan.sandbox as ReviewerPlan["sandbox"]);
     const repository =
-      role === "Verification"
-        ? (plan.sandbox as VerificationPlan["sandbox"]).repository
+      role === "Verification" || role === "Reviewer"
+        ? plan.sandbox.repository
         : undefined;
     const environment =
       role === "Verification"
@@ -1636,14 +1651,20 @@ export class TrustedHost {
     context: ExecutionContext | undefined,
     options: TrustedHostRunOptions | undefined,
   ): Promise<WorkerRun & VerificationRun> {
-    // Only Worker may carry a repository or collect the tree. Refused before
-    // any audit write.
+    if (
+      plan.sandbox.repository !== undefined &&
+      role !== "Worker" &&
+      role !== "Verification" &&
+      role !== "Reviewer"
+    )
+      throw new Error(
+        "Only Worker, Reviewer or Verification may use a repository",
+      );
     if (
       role !== "Worker" &&
-      ((plan.sandbox.repository !== undefined && role !== "Verification") ||
-        plan.collectTree !== undefined)
+      (plan.collectTree !== undefined || plan.collectPaths.length > 0)
     )
-      throw new Error("Only Worker may use a repository");
+      throw new Error("Only Worker may collect workspace changes");
     if (
       plan.collectTree !== undefined &&
       (plan.collectTree !== true || plan.collectPaths.length > 0)
@@ -1752,6 +1773,7 @@ export class TrustedHost {
       actorFailure,
       claudeMetrics,
       infrastructureFailure,
+      runtimeCode,
       failureTail,
       cleanupFailedSandboxId,
     } = run;
@@ -1771,6 +1793,7 @@ export class TrustedHost {
         ? { response }
         : {}),
       ...(infrastructureFailure ? { infrastructureFailure } : {}),
+      ...(runtimeCode ? { runtimeCode } : {}),
       ...(failureTail &&
       (outcome === "ok" || outcome === "timed-out" || infrastructureFailure)
         ? { failureTail }
@@ -1789,6 +1812,7 @@ export class TrustedHost {
     claudeMetrics?: ClaudeActorMetrics;
     response?: Uint8Array;
     infrastructureFailure?: VerificationRun["infrastructureFailure"];
+    runtimeCode?: string;
     failureTail?: Uint8Array;
     cleanupFailedSandboxId?: string;
     value?: unknown;
@@ -1811,6 +1835,8 @@ export class TrustedHost {
       throw new Error(
         "Verification sandboxes are assigned by the trusted host",
       );
+    if ("reviewerRepository" in sandbox)
+      throw new Error("Reviewer repositories are assigned by the trusted host");
     if ("taskExecution" in sandbox)
       throw new Error(
         "Task execution sandboxes are assigned by the trusted host",
@@ -1828,6 +1854,8 @@ export class TrustedHost {
         : url;
     }
     if (role === "Verification" && "plan" in input) sandbox.verification = true;
+    if (role === "Reviewer" && sandbox.repository)
+      sandbox.reviewerRepository = true;
     if (role === "Researcher") {
       sandbox.researcher = true;
       if (input.researchDeadline !== undefined)
@@ -2312,8 +2340,17 @@ export class TrustedHost {
           : { kind: "operation.denied", operation, outcome: "denied" },
       );
     };
-    const finish = (operation: Operation, outcome: Outcome) =>
-      append({ kind: "operation.finished", operation, outcome });
+    const finish = (
+      operation: Operation,
+      outcome: Outcome,
+      runtimeCode?: string,
+    ) =>
+      append({
+        kind: "operation.finished",
+        operation,
+        outcome,
+        ...(runtimeCode ? { detail: { code: runtimeCode } } : {}),
+      });
     const closeGateway = async () => {
       if (!gateway || gatewayClosed) return;
       gatewayClosed = true;
@@ -2335,6 +2372,7 @@ export class TrustedHost {
     let cleanupFailedSandboxId: string | undefined;
     let value: unknown;
     let failure: { error: unknown } | undefined;
+    let createFailed = false;
     let guestReportedNonzeroExit = false;
     let verificationCleanupError: unknown;
     let providerGranted = false;
@@ -2851,6 +2889,7 @@ export class TrustedHost {
             interactiveFailure = "concierge-cleanup-required";
           } else recordConciergeError(error);
           failure = { error };
+          createFailed = true;
           if (
             siwcWorker &&
             error instanceof SandboxRuntimeError &&
@@ -2859,7 +2898,10 @@ export class TrustedHost {
           )
             code = error.code;
         }
-        await finish("sandbox.create", handle ? "ok" : "failed");
+        const createCode = handle
+          ? undefined
+          : sandboxRuntimeCode(failure?.error);
+        await finish("sandbox.create", handle ? "ok" : "failed", createCode);
         emit(
           "sandbox.created",
           {
@@ -2867,6 +2909,7 @@ export class TrustedHost {
             durationMs: performance.now() - createStarted,
             profile,
             runtimeKind: "microsandbox",
+            ...(createCode ? { code: createCode } : {}),
           },
           operationId,
         );
@@ -4032,6 +4075,7 @@ export class TrustedHost {
             outcome = "failed";
           } else if (role === "Verification" && outcome === "timed-out") {
             cleanupFailedSandboxId = handle.id;
+            verificationCleanupError = error;
           } else if ("plan" in input || outcome === "ok") {
             outcome = "failed";
             if (role === "Verification") verificationCleanupError = error;
@@ -4121,28 +4165,24 @@ export class TrustedHost {
       )
         throw new EnvironmentError(failure.error.code);
       let infrastructureFailure: VerificationRun["infrastructureFailure"];
+      const cleanupCode = sandboxRuntimeCode(verificationCleanupError);
+      const runtimeCode =
+        role === "Verification" && outcome !== "ok"
+          ? (sandboxRuntimeCode(failure?.error) ?? cleanupCode)
+          : undefined;
       if (
         role === "Verification" &&
         (outcome === "failed" || outcome === "cancelled") &&
         !guestReportedNonzeroExit &&
-        // Candidate output or an oversized candidate tree causes these.
-        !(
-          failure?.error instanceof SandboxRuntimeError &&
-          (failure.error.code === "output-limit" ||
-            failure.error.code === "invalid-input" ||
-            failure.error.code === "collection-limit")
-        )
+        runtimeCode !== "output-limit" &&
+        runtimeCode !== "collection-limit" &&
+        // A create rejection concerns host-assembled input, before guest execution.
+        (runtimeCode !== "invalid-input" || createFailed)
       ) {
-        const primary = failure?.error;
-        const cleanup = verificationCleanupError;
         const knownCode =
+          verificationRuntimeCodes.find((code) => code === runtimeCode) ??
           verificationRuntimeCodes.find(
-            (code) =>
-              primary instanceof SandboxRuntimeError && code === primary.code,
-          ) ??
-          verificationRuntimeCodes.find(
-            (code) =>
-              cleanup instanceof SandboxRuntimeError && code === cleanup.code,
+            (code) => code !== "invalid-input" && code === cleanupCode,
           );
         infrastructureFailure = knownCode ? { code: knownCode } : {};
       }
@@ -4158,6 +4198,7 @@ export class TrustedHost {
         ...(actorFailure ? { actorFailure } : {}),
         ...(claudeMetrics ? { claudeMetrics } : {}),
         ...(infrastructureFailure ? { infrastructureFailure } : {}),
+        ...(runtimeCode ? { runtimeCode } : {}),
         ...(failureTail ? { failureTail } : {}),
         ...(cleanupFailedSandboxId ? { cleanupFailedSandboxId } : {}),
         ...(value !== undefined ? { value } : {}),

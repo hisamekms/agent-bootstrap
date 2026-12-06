@@ -1209,6 +1209,19 @@ export class MicrosandboxRuntime implements SandboxRuntime {
       spec.maxLifetimeMs ?? MICROSANDBOX_LIMITS.defaultLifetimeMs;
     const requestedInteractive = spec.interactive;
     const verification = spec.verification === true;
+    const reviewerRepository = spec.reviewerRepository === true;
+    if (
+      spec.reviewerRepository !== undefined &&
+      (!reviewerRepository ||
+        profileName !== "base" ||
+        !spec.repository ||
+        spec.environment !== undefined ||
+        spec.files !== undefined ||
+        spec.debugMounts !== undefined ||
+        requestedInteractive !== undefined ||
+        verification)
+    )
+      invalid();
     const taskExecution = spec.taskExecution === true;
     const researcher = spec.researcher === true;
     const researcherDeadline = spec.researcherDeadline;
@@ -1500,7 +1513,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         const info = await lstat(stagedTree);
         if (!info.isFile() || info.size > MICROSANDBOX_LIMITS.treeBytes)
           invalid();
-        if (secretSocket || verification) {
+        if (secretSocket || verification || reviewerRepository) {
           // Refuse escaping links and unsafe archive entries before root
           // extracts the candidate into the staged workspace.
           try {

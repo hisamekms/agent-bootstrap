@@ -138,7 +138,7 @@ type AuditDetail =
       readonly managedPath: typeof CLAUDE_MANAGED_PATH;
       readonly mounts?: readonly AuditMount[];
     }
-  | { readonly code: ClaudeFailureCode | CodexFailureCode }
+  | { readonly code: string }
   | (ClaudeActorMetrics & {
       readonly code?: ClaudeFailureCode | CodexFailureCode;
     })
@@ -199,7 +199,7 @@ export type AuditInput = {
   readonly profile?: ProfileName;
   /** Schema v4. Lowercase hex SHA-256 digest of the sandbox image. */
   readonly image?: string;
-  /** Schema v6. Host-owned channel or session-volume evidence. */
+  /** Schema v6 and later. Host-owned operation evidence. */
   readonly detail?: AuditDetail;
 };
 
@@ -918,6 +918,17 @@ function parseAuditDetail(
   stored: boolean,
 ): AuditDetail | LegacyAuditDetail | undefined {
   const { kind, operation, role, profile, outcome } = event;
+  if (
+    present &&
+    kind === "operation.finished" &&
+    operation === "sandbox.create" &&
+    outcome === "failed"
+  ) {
+    const { code } = dataFields(value, ["code"]);
+    if (typeof code !== "string" || !/^[a-z][a-z0-9-]{0,47}$/.test(code))
+      return invalidEvent();
+    return { code };
+  }
   if (kind === "policy.gray-allowed") {
     if (!present) return invalidEvent();
     const fields = dataFields(value, [

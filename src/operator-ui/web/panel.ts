@@ -4954,6 +4954,8 @@ function verificationResults(rounds: readonly VerificationRound[]) {
         {
           round,
           verdict,
+          failure,
+          runtimeCode,
           timedOut,
           totalDurationMs,
           candidate,
@@ -4965,6 +4967,15 @@ function verificationResults(rounds: readonly VerificationRound[]) {
         index,
       ) => {
         const [label, tone] = verificationVerdicts[verdict];
+        const code = runtimeCode ? `（${runtimeCode}）` : "";
+        const warning =
+          failure === "infrastructure"
+            ? runtimeCode === "invalid-input"
+              ? "検証用の VM を起動できませんでした（invalid-input）。テストの結果ではありません。"
+              : `検証環境の失敗${code}。テストの結果ではありません。`
+            : failure === "no-result"
+              ? `検証は結果を返しませんでした${code}。`
+              : undefined;
         const duration =
           totalDurationMs === undefined
             ? "—"
@@ -4988,6 +4999,7 @@ function verificationResults(rounds: readonly VerificationRound[]) {
             textElement("span", `所要（全体） ${duration}`, "meta"),
             ...(candidate ? [textElement("code", candidate, "meta")] : []),
           ),
+          ...(warning ? [textElement("p", warning, "warning")] : []),
           ...(cleanupFailedSandboxId
             ? [verificationCleanupFailure(cleanupFailedSandboxId)]
             : []),
@@ -5285,7 +5297,7 @@ function taskRecordEntry(task: TaskDetail, entry: TaskTimelineEntry) {
     if (round) {
       const [label] = verificationVerdicts[round.verdict];
       text.append(document.createTextNode(`（${round.round} 回目: ${label}）`));
-      if (round.note || round.steps || round.failedStep)
+      if (round.note || round.steps || round.failedStep || round.failure)
         body.append(
           group(
             "details",

@@ -1,3 +1,4 @@
+import { candidateReviewFiles } from "./candidate-review-files.ts";
 import { ClaudeRunError } from "./local-orchestrator/claude-errors.ts";
 import { allowsPath } from "./local-orchestrator/model.ts";
 import {
@@ -1151,11 +1152,15 @@ export class ReviewedIntegration {
     instructions: RunInstructions | undefined,
     id?: string,
   ) {
-    const files = await this.#candidateFiles(pin, diff);
+    const tree = this.#plan.tree;
+    const files = tree ? [] : await this.#candidateFiles(pin, diff);
     if (instructions) files.push(...instructions.files);
     const goalPaths = this.#plan.scopeGrowthGoalPaths;
+    const changes =
+      tree || goalPaths
+        ? await this.#git.candidateChanges(pin.base, pin.candidate)
+        : [];
     if (goalPaths) {
-      const changes = await this.#git.candidateChanges(pin.base, pin.candidate);
       const paths = changes
         .map(({ path }) => path)
         .filter((path) => !allowsPath(goalPaths, path));
@@ -1196,26 +1201,53 @@ export class ReviewedIntegration {
         });
       }
     }
+    if (tree) {
+      const paths = changes.map(({ path }) => path);
+      const review = candidateReviewFiles({
+        ...pin,
+        checkout: true,
+        paths,
+        diff,
+        otherFiles: files,
+      });
+      await (this.#plan.scanCandidate ?? builtInCredentialScanner)(
+        review[0]!.bytes,
+        ...paths,
+      );
+      files.unshift(...review);
+    }
     await this.#recordInstructionLayers("Reviewer", instructions);
-    return this.#host.runReviewer(
-      {
-        sandbox: {
-          ...this.#plan.reviewerSandbox,
-          maxLifetimeMs: taskLifetimeMs(this.#plan.reviewer.timeoutMs),
-          readOnlyFiles: files,
+    const prepared = tree
+      ? await this.#git.prepareWorkspace({
+          base: pin.base,
+          previous: pin.candidate,
+        })
+      : undefined;
+    try {
+      return await this.#host.runReviewer(
+        {
+          sandbox: {
+            ...this.#plan.reviewerSandbox,
+            maxLifetimeMs: taskLifetimeMs(this.#plan.reviewer.timeoutMs),
+            readOnlyFiles: files,
+            ...(prepared
+              ? { repository: { gitDir: prepared.gitDir, tree: prepared.tree } }
+              : {}),
+          },
+          command: this.#plan.reviewer,
         },
-        command: this.#plan.reviewer,
-      },
-      id,
-      undefined,
-      this.#plan.reviewerHostServices
-        ? { hostServices: this.#plan.reviewerHostServices }
-        : undefined,
-    );
+        id,
+        undefined,
+        this.#plan.reviewerHostServices
+          ? { hostServices: this.#plan.reviewerHostServices }
+          : undefined,
+      );
+    } finally {
+      if (prepared) await this.#cleanup(prepared);
+    }
   }
 
   async #candidateFiles(pin: PinnedCandidate, diff: Uint8Array) {
-    if (this.#plan.tree) return [{ path: "candidate.diff", bytes: diff }];
     const bytes = await this.#git.snapshot(pin.candidate, this.#plan.path!);
     return [
       { path: "candidate.diff", bytes: diff },
@@ -2443,7 +2475,7 @@ export class ReviewedIntegration {
     await append({ kind: "verification.authorized", ...pin });
     const { profile } = plan;
     const files = [
-      ...(await this.#candidateFiles(pin, diff)),
+      ...(this.#plan.tree ? [] : await this.#candidateFiles(pin, diff)),
       ...this.#suiteFiles(),
       ...(selectedCommand?.files ?? []),
     ];
@@ -2570,6 +2602,15 @@ export class ReviewedIntegration {
       );
       if (screened) note = prefix + screened;
     }
+    const runtimeCode = infrastructure?.code ?? verification.runtimeCode;
+    if (
+      !note &&
+      verified === "concern" &&
+      !infrastructure &&
+      !timedOut &&
+      !stepResults?.failedStep
+    )
+      note = `Verification produced no usable result${runtimeCode ? ` (runtime: ${runtimeCode})` : ""}.`;
     const notes = note
       ? await this.#journal.saveNote(note, VERIFICATION_NOTE_LIMIT_BYTES)
       : undefined;
@@ -2588,6 +2629,7 @@ export class ReviewedIntegration {
       ...(hostTimedOut && verification.cleanupFailedSandboxId
         ? { cleanupFailedSandboxId: verification.cleanupFailedSandboxId }
         : {}),
+      ...(runtimeCode ? { runtimeCode } : {}),
       ...(tests && !selection ? { tests } : {}),
       ...(stepResults && {
         steps: stepResults.steps,

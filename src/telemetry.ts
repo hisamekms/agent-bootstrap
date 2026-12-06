@@ -484,13 +484,14 @@ export function createTelemetry(
 
     switch (event.eventType) {
       case "sandbox.created": {
-        const { outcome, durationMs } = event.payload;
+        const { outcome, durationMs, code } = event.payload;
         const span = spanFor(
           execution,
           "sandbox.create",
           now - durationMs,
           event.sandboxId,
         );
+        if (code) span.setAttribute("agent_bootstrap.runtime_code", code);
         finishSpan(span, outcome, now);
         startupDuration.record(durationMs, { ...execution.labels, outcome });
         if (event.sandboxId !== undefined) {

@@ -150,6 +150,7 @@ type EventDetails = {
       | "infrastructure"
       | "timed-out";
     readonly sandboxOutcome?: "failed" | "cancelled";
+    readonly runtimeCode?: string;
     readonly tests?: { readonly passed: number; readonly failed: number };
     readonly tailDigest?: string;
     readonly notes?: string;
@@ -413,6 +414,14 @@ function decode(value: unknown): IntegrationEvent {
               data.failure !== "env-output-collision"))
   )
     throw new Error("Invalid integration event fields");
+  const hasRuntimeCode =
+    kind === "verification.finished" && Object.hasOwn(data, "runtimeCode");
+  if (
+    hasRuntimeCode &&
+    (typeof data.runtimeCode !== "string" ||
+      !/^[a-z][a-z0-9-]{0,47}$/.test(data.runtimeCode))
+  )
+    throw new Error("Invalid integration event fields");
   const hasTests =
     kind === "verification.finished" && Object.hasOwn(data, "tests");
   const hasTailDigest =
@@ -445,7 +454,11 @@ function decode(value: unknown): IntegrationEvent {
         typeof data.tailDigest !== "string" ||
         !fields.digest.test(data.tailDigest))) ||
     (hasVerificationNotes &&
-      ((!hasTailDigest && !timedOut && !infrastructure && !hasFailedStep) ||
+      ((!hasTailDigest &&
+        !timedOut &&
+        !infrastructure &&
+        !hasFailedStep &&
+        data.review !== "concern") ||
         typeof data.notes !== "string" ||
         !fields.notes.test(data.notes))) ||
     (hasExecutorNotes &&
@@ -542,6 +555,7 @@ function decode(value: unknown): IntegrationEvent {
     hasImplicitPaths,
     hasFailure,
     hasSandboxOutcome,
+    hasRuntimeCode,
     hasTests,
     hasTailDigest,
     hasVerificationNotes,

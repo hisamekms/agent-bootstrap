@@ -2070,7 +2070,7 @@ test("Non-Verification exec passes the command directly without --user", async (
   }
 });
 
-test("Verification refuses escaping candidate links before backend create", async (t) => {
+test("Verification and Reviewer refuse escaping candidate links before backend create", async (t) => {
   const f = await fixture(t);
   const repository = await repoFixture(f);
   for (const linkname of ["/tmp/outside", "../outside"]) {
@@ -2086,10 +2086,14 @@ test("Verification refuses escaping candidate links before backend create", asyn
         },
       ]),
     );
-    await assert.rejects(
-      f.runtime.create({ verification: true, repository }),
-      /invalid-input/,
-    );
+    for (const role of [
+      { verification: true },
+      { reviewerRepository: true },
+    ] as const)
+      await assert.rejects(
+        f.runtime.create({ ...role, repository }),
+        /invalid-input/,
+      );
   }
   assert.ok(!(await f.events()).some(({ args }) => args[0] === "create"));
 });

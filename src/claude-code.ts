@@ -928,6 +928,7 @@ ${RESEARCH_TOOL_INSTRUCTION}"`
       set -- "$@" --append-system-prompt "$instruction_layers_text"
     fi`
     }
+    ${task.role === "Reviewer" ? 'if test -d /workspace; then set -- "$@" --add-dir /workspace; fi' : ""}
     claude_status=0
     env -i PATH=${secretFile ? path : guestPath} HOME="$claude_home" \\
       ${secretFile && task.environment ? `AGENT_BOOTSTRAP_CLAUDE_PATH=${guestPath}` : ""} \\

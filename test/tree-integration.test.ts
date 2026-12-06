@@ -17,6 +17,8 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { candidateReviewFiles } from "../src/candidate-review-files.ts";
+import { MICROSANDBOX_LIMITS } from "../src/microsandbox.ts";
 import { SqliteAudit } from "../src/audit.ts";
 import {
   validCommitSubject,
@@ -32,6 +34,7 @@ import {
 } from "../src/reviewed-integration.ts";
 import { ProfileCatalog } from "../src/sandbox-profiles.ts";
 import {
+  SandboxRuntimeError,
   WORKER_COMMIT_MESSAGE_BYTES,
   WORKER_MESSAGE_LIMIT,
   type SandboxRuntime,
@@ -213,11 +216,29 @@ async function fixture(
   const extracted = new Map<string, string>();
   const policies: EgressPolicy[] = [];
   let workerOutcome = 0;
+  let verificationCode: string | undefined;
+  const reviewCheckouts: { base: string; head: string; work: string }[] = [];
   let scopeRequest: Uint8Array | undefined;
   let scopeRequestUnavailable = false;
   const digest = "a".repeat(64);
   const create = async (spec: SandboxSpec, id: string = randomUUID()) => {
     specs.push(spec);
+    const files = spec.readOnlyFiles ?? [];
+    if (
+      files.some(
+        ({ bytes }) => bytes.byteLength > MICROSANDBOX_LIMITS.fileBytes,
+      )
+    )
+      throw new SandboxRuntimeError("invalid-input");
+    if (spec.reviewerRepository && spec.repository) {
+      const ref = (name: string) =>
+        git(root, [`--git-dir=${spec.repository!.gitDir}`, "rev-parse", name]);
+      reviewCheckouts.push({
+        base: ref("refs/heads/base"),
+        head: ref("HEAD"),
+        work: ref("refs/heads/work"),
+      });
+    }
     if (spec.repository) {
       const dir = join(root, `vm-${id}`);
       await mkdir(dir);
@@ -236,6 +257,8 @@ async function fixture(
     netRuleDigest: () => digest,
     async exec(handle, command) {
       const entry = command.argv[0];
+      if (entry === "verify" && verificationCode)
+        throw new SandboxRuntimeError(verificationCode);
       const dir = extracted.get(handle.id);
       if (entry === "worker") {
         const edit = edits.shift();
@@ -324,6 +347,8 @@ async function fixture(
     policies,
     seen,
     leftovers,
+    reviewCheckouts,
+    failVerification: (code: string) => (verificationCode = code),
     fail: () => (workerOutcome = 1),
     signal: (bytes: Uint8Array | "unavailable") => {
       if (bytes === "unavailable") scopeRequestUnavailable = true;
@@ -401,7 +426,7 @@ test("a multi-file candidate (add, modify, delete, mode change) is reviewed, ver
   );
   // run.sh is protected; docs/ is untouched.
   assert.equal(created?.protectedCount, 1);
-  // Worker got the repository and no loose files; Reviewer got the diff and message.
+  // The Reviewer got the candidate checkout and review files.
   assert.ok(f.specs[0]?.repository);
   assert.equal(f.specs[0]?.files, undefined);
   assert.deepEqual(
@@ -410,12 +435,12 @@ test("a multi-file candidate (add, modify, delete, mode change) is reviewed, ver
   );
   assert.deepEqual(
     f.specs[1]?.readOnlyFiles?.map((file) => file.path),
-    ["candidate.diff", "candidate.message"],
+    ["candidate.summary.json", "candidate.diff", "candidate.message"],
   );
   await f.flow.decide(pin, "approve", { acknowledgeProtected: ["run.sh"] });
   assert.equal(await f.flow.integrate(), "completed");
   assert.equal(await f.integration.head(), pin.candidate);
-  // Verification got the whole candidate tree plus diff and suite.
+  // Verification got the whole candidate tree and the suite.
   const verify = f.specs[2];
   assert.ok(verify?.repository);
   assert.ok(f.specs[0]?.egressGateway);
@@ -427,9 +452,71 @@ test("a multi-file candidate (add, modify, delete, mode change) is reviewed, ver
   );
   assert.deepEqual(
     verify.readOnlyFiles?.map((file) => file.path),
-    ["candidate.diff", "suite/t.test.ts"],
+    ["suite/t.test.ts"],
   );
   assert.equal(await f.leftovers(), 0);
+});
+
+test("large tree reviews use pinned refs and bounded files and clean up the checkout", async (t) => {
+  const f = await fixture(t, {});
+  f.edits.push(async (dir) => {
+    await writeFile(
+      join(dir, "README.md"),
+      "large file contents\n".repeat(16_000),
+    );
+    await writeFile(join(dir, "docs/d.md"), "small change\n");
+  });
+  const pin = await f.flow.prepare();
+  assert.equal(pin.review, "pass");
+  assert.deepEqual(f.reviewCheckouts, [
+    { base: pin.base, head: pin.candidate, work: pin.candidate },
+  ]);
+  const files = f.specs[1]!.readOnlyFiles!;
+  const summary = JSON.parse(Buffer.from(files[0]!.bytes).toString());
+  assert.deepEqual(summary, {
+    base: pin.base,
+    candidate: pin.candidate,
+    checkout: "/workspace",
+    fullDiff: false,
+    changes: [
+      { path: "README.md", status: "modified" },
+      {
+        path: "docs/d.md",
+        status: "modified",
+        diff: "candidate-diff/0002.diff",
+      },
+    ],
+  });
+  assert.ok(files.some(({ path }) => path === "candidate-diff/0002.diff"));
+  assert.equal(await f.leftovers(), 0);
+  await f.flow.decide(pin, "approve");
+  assert.equal(await f.flow.integrate(), "completed");
+  assert.deepEqual(
+    f.specs[2]?.readOnlyFiles?.map(({ path }) => path),
+    ["suite/t.test.ts"],
+  );
+  assert.equal(await f.leftovers(), 0);
+});
+
+test("verification without a result records its runtime code and a note", async (t) => {
+  const f = await fixture(t, {});
+  f.edits.push((dir) => writeFile(join(dir, "README.md"), "changed\n"));
+  f.failVerification("invalid-input");
+  const pin = await f.flow.prepare();
+  await f.flow.decide(pin, "approve");
+  await f.flow.integrate();
+  const finished = (await f.journal.read()).find(
+    ({ kind }) => kind === "verification.finished",
+  );
+  assert.equal(finished?.kind, "verification.finished");
+  assert.equal(finished.review, "concern");
+  assert.equal(finished.failure, undefined);
+  assert.equal(finished.runtimeCode, "invalid-input");
+  assert.ok(finished.notes);
+  assert.match(
+    Buffer.from(await f.journal.readNote(finished.notes)).toString(),
+    /Verification produced no usable result \(runtime: invalid-input\)/,
+  );
 });
 
 test("tree commits and reviews use the same bounded, sanitized Worker message", async (t) => {
@@ -1054,4 +1141,100 @@ test("plans need exactly one mode and a valid tree", async (t) => {
   make({
     tree: { scope: ["src/", "README.md"], protectedPaths: ["run.sh"] },
   })();
+});
+
+test("review files budget the summary, exact whole patches, and other inputs", () => {
+  const limits = MICROSANDBOX_LIMITS;
+  const patch = (name: string, size = 1) =>
+    Buffer.from(
+      `diff --git a/${name} b/${name}\nnew file mode 100644\n+${"a".repeat(size)}\n`,
+    );
+  const pin = { base: "a".repeat(40), candidate: "b".repeat(40) };
+  const a = patch("a", limits.fileBytes);
+  const b = patch("b");
+  const c = patch("c");
+  const small = candidateReviewFiles({
+    ...pin,
+    diff: b,
+    paths: ["b"],
+    otherFiles: [],
+  });
+  assert.deepEqual(
+    small.map(({ path }) => path),
+    ["candidate.summary.json", "candidate.diff"],
+  );
+  assert.deepEqual(small[1]?.bytes, b);
+  const summary = (files: typeof small) =>
+    JSON.parse(Buffer.from(files[0]!.bytes).toString());
+  assert.deepEqual(summary(small), {
+    ...pin,
+    fullDiff: true,
+    changes: [{ path: "b", status: "added" }],
+  });
+  const diff = Buffer.concat([a, b, c]);
+  const otherFiles = Array.from({ length: limits.files - 3 }, (_, i) => ({
+    path: `context-${i}`,
+    bytes: Buffer.alloc(i < 3 ? limits.fileBytes : 0),
+  }));
+  const bounded = candidateReviewFiles({
+    ...pin,
+    checkout: true,
+    diff,
+    paths: ["a", "b", "c"],
+    otherFiles,
+  });
+  assert.deepEqual(
+    bounded.map(({ path }) => path),
+    ["candidate.summary.json", "candidate-diff/0002.diff"],
+  );
+  assert.deepEqual(bounded[1]?.bytes, b);
+  assert.deepEqual(summary(bounded).changes, [
+    { path: "a", status: "added" },
+    { path: "b", status: "added", diff: "candidate-diff/0002.diff" },
+    { path: "c", status: "added" },
+  ]);
+  const allFiles = [...otherFiles, ...bounded];
+  assert.ok(allFiles.length < limits.files);
+  assert.ok(allFiles.every(({ bytes }) => bytes.length <= limits.fileBytes));
+  assert.ok(
+    allFiles.reduce((total, { bytes }) => total + bytes.length, 0) <=
+      limits.workspaceBytes - 1024,
+  );
+  const prior = Buffer.from(
+    "diff --git a/b b/b\ndeleted file mode 120000\n-link\n",
+  );
+  const occupied = [0, 1, 2, 3].map((i) => ({
+    path: `input-${i}`,
+    bytes: Buffer.alloc(i === 3 ? limits.fileBytes - 2048 : limits.fileBytes),
+  }));
+  const byBytes = candidateReviewFiles({
+    ...pin,
+    diff: Buffer.concat([a, prior, b, patch("c", 2048)]),
+    paths: ["a", "b", "c"],
+    otherFiles: occupied,
+  });
+  assert.deepEqual(
+    byBytes.map(({ path }) => path),
+    ["candidate.summary.json", "candidate-diff/0002.diff"],
+  );
+  assert.deepEqual(byBytes[1]?.bytes, Buffer.concat([prior, b]));
+  assert.equal(summary(byBytes).changes[1].status, "type-changed");
+  assert.ok(
+    [...occupied, ...byBytes].reduce(
+      (total, { bytes }) => total + bytes.length,
+      0,
+    ) <=
+      limits.workspaceBytes - 1024,
+  );
+  const paths = Array.from(
+    { length: 6000 },
+    (_, i) => `dir-long-${i}/file.txt`,
+  );
+  const wide = candidateReviewFiles({ ...pin, diff, paths, otherFiles: [] });
+  assert.ok(wide[0]!.bytes.length <= 64 * 1024);
+  assert.ok(summary(wide).omitted > 0);
+  assert.equal(
+    summary(wide).changes.length + summary(wide).omitted,
+    paths.length,
+  );
 });

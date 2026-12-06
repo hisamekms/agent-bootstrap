@@ -270,6 +270,8 @@ export interface SandboxSpec {
   readonly maxLifetimeMs?: number;
   /** Assigned by the trusted host for an offline Verification command. */
   readonly verification?: true;
+  /** Assigned by the trusted host for a Reviewer candidate checkout. */
+  readonly reviewerRepository?: true;
   /** Assigned by the trusted host for a mount-free Researcher VM. */
   readonly researcher?: true;
   /** Monotonic host deadline for a Researcher launched by another invocation. */

@@ -216,6 +216,43 @@ export const CANDIDATE_COMMIT_MESSAGE_LIMIT = 4096;
 const environmentMessageLimit = 64 * 1024;
 const sparseLimit = 256;
 
+/** File sections from the host's no-renames Git diff, retaining exact bytes. */
+export function* gitDiffSections(diff: Buffer) {
+  for (let start = 0; start < diff.length;) {
+    const end = diff.indexOf("\ndiff --git ", start) + 1 || diff.length;
+    yield diff.subarray(start, end);
+    start = end;
+  }
+}
+
+// Git C-quotes the entire prefixed path if any byte needs escaping.
+export function quoteGitPath(path: string) {
+  if (!/[^ -~]|["\\]/u.test(path)) return path;
+  const escapes: Record<number, string> = {
+    7: "\\a",
+    8: "\\b",
+    9: "\\t",
+    10: "\\n",
+    11: "\\v",
+    12: "\\f",
+    13: "\\r",
+    34: '\\"',
+    92: "\\\\",
+  };
+  return (
+    '"' +
+    Array.from(
+      Buffer.from(path),
+      (byte) =>
+        escapes[byte] ??
+        (byte < 32 || byte >= 127
+          ? "\\" + byte.toString(8).padStart(3, "0")
+          : String.fromCharCode(byte)),
+    ).join("") +
+    '"'
+  );
+}
+
 /** Relative repository path: no traversal, empty parts, backslashes, NUL, or
  * any component that a case-insensitive, HFS+ or NTFS checkout would treat as
  * the Git control directory. */
