@@ -1,3 +1,4 @@
+import { v2VerificationDigest } from "../../src/local-orchestrator/tasks.ts";
 import {
   requireV2Publish,
   TaskPublisher,
@@ -599,11 +600,12 @@ async function launchConcierge(
       );
     store?.recoverInterruptedV2Executions();
     store?.configureWorkflow(layers.config.workflow ?? "v1");
-    requireV2Publish(
-      store?.hasV2Workflow() === true,
-      verificationConfig,
-      effective.config.publish,
-    );
+    if (store && layers.config.workflow !== "v2")
+      store.holdSuspendedV2Tasks(
+        effective.config.publish?.enabled && !verificationConfig
+          ? "verification-unconfigured"
+          : "publish-disabled",
+      );
     if (workplace && store) recordWorkplaceCheckConfiguration(store, layers);
     console.log(`Audit database ${displayedAuditPath}`);
     if (!volumeShell && !workplace)
@@ -768,6 +770,44 @@ async function launchConcierge(
           }).review?.humanPaths ?? [],
       ),
     );
+    function readVerification() {
+      const current = loadConfig(
+        { ...process.env, MSB_HOME: home },
+        configDirectory,
+      ).config.verification;
+      if (current?.steps) verificationStepsSeen = true;
+      // Legacy single-command sessions keep their startup command.
+      const verification =
+        layers.config.workflow === "v2" || verificationStepsSeen
+          ? current
+          : verificationConfig;
+      if (!verification) return;
+      if (!profiles.has(verification.profile))
+        throw new Error(
+          "The profile lock must include the configured Verification profile",
+        );
+      return configuredVerification(verification);
+    }
+    store.configureV2MergeVersions(
+      () => {
+        const current = loadConfig(
+          { ...process.env, MSB_HOME: home },
+          configDirectory,
+        );
+        const verification = current.config.verification;
+        if (!verification) return { checkVersion: null };
+        const verificationVersion = v2VerificationDigest(
+          configuredVerification(verification),
+        );
+        return {
+          checkVersion: resolvedChecks(current)?.digest ?? verificationVersion,
+          verificationVersion,
+        };
+      },
+      () =>
+        loadConfig({ ...process.env, MSB_HOME: home }, configDirectory).config
+          .publish?.autoMerge,
+    );
     const publishProvider = githubGh(repoRoot, target.env, undefined, scan);
     publisher = new GoalPublisher(
       store,
@@ -886,23 +926,7 @@ async function launchConcierge(
             loadConfig({ ...process.env, MSB_HOME: home }, configDirectory)
               .config.hostChecks ?? [],
           ...(!volumeShell && {
-            readVerification() {
-              const current = loadConfig(
-                { ...process.env, MSB_HOME: home },
-                configDirectory,
-              ).config.verification;
-              if (current?.steps) verificationStepsSeen = true;
-              // Single-command sessions keep their startup command.
-              const verification = verificationStepsSeen
-                ? current
-                : verificationConfig;
-              if (!verification) return;
-              if (!profiles.has(verification.profile))
-                throw new Error(
-                  "The profile lock must include the configured Verification profile",
-                );
-              return configuredVerification(verification);
-            },
+            readVerification,
           }),
           baseImage,
           conciergeProfile,

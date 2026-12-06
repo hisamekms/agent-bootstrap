@@ -720,7 +720,7 @@ function verificationConfigDigest(verification: Verification | undefined) {
   ]);
 }
 
-function v2VerificationDigest(verification: Verification) {
+export function v2VerificationDigest(verification: Verification) {
   const { profile, command, identityArgv, suite } = verification;
   return contentDigest({
     profile: profile ?? "base",
@@ -1733,6 +1733,7 @@ export async function runTaskActor<T>(
   ctx: {
     missingEnvironmentRole?: () => "Executor" | "Verification";
     v2?: true;
+    finishRetryDelay?: ((ms: number) => Promise<unknown>) | undefined;
   } = {},
 ) {
   const { id, retries } = task;
@@ -1899,18 +1900,25 @@ export async function runTaskActor<T>(
       ? { invocationId: observed.invocationId }
       : {}),
   };
-  for (let retry = 0; ; retry++) {
+  for (let backoff = 250, remaining = 30_000; ; backoff *= 2) {
     try {
       store.finishExecution(executionId, status, result);
       break;
     } catch (error) {
-      if (
-        !ctx.v2 ||
-        !(error instanceof GoalBranchChangeInProgressError) ||
-        retry === 4
-      )
+      if (!ctx.v2 || !(error instanceof GoalBranchChangeInProgressError))
         throw error;
-      await delay(50);
+      if (remaining === 0) {
+        failure = error.code;
+        await store.failExecutionAfterGoalBranchChange(executionId, {
+          ...result,
+          code: failure,
+        });
+        completion = undefined;
+        break;
+      }
+      const wait = Math.min(backoff, remaining);
+      await (ctx.finishRetryDelay ?? delay)(wait);
+      remaining -= wait;
     }
   }
   return {

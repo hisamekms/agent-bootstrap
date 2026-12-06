@@ -72,6 +72,8 @@ export interface PublishPullRequest extends PublishPrFacts {
   contentDigest?: string;
   mergeCommit?: string;
   mergeBase?: string;
+  mergeMethod?: "squash" | "merge" | "unverified";
+  baseChanged?: boolean;
   mergedAt?: string;
   checks?: PublishChecks;
   autoMerge: AutoMerge;
@@ -118,6 +120,15 @@ export class PublishError extends Error {
     super(code);
     this.code = code;
   }
+}
+
+export function normalizePublishMergedAt(value: unknown): string {
+  if (typeof value !== "string" || value.length > 64)
+    throw new PublishError("publish-pr-failed");
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime()))
+    throw new PublishError("publish-pr-failed");
+  return date.toISOString();
 }
 
 export interface PublishProvider {

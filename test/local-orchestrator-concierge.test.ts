@@ -1785,7 +1785,7 @@ for (const drainTimesOut of [false, true])
         const running = startConcierge(
           {
             store,
-            config: { version: 1, publish: { enabled: true } },
+            config: { version: 1, workflow: "v2", publish: { enabled: true } },
             createLiveBase: ({ publish: _publish, ...liveOptions }) =>
               new LiveBase(liveOptions),
             baseImage: ALPINE_3_23.reference,
@@ -2751,6 +2751,90 @@ test("Planner selection reserves space for request.json and instruction layers a
           INSTRUCTION_LAYERS_MAX_BYTES +
           CODEX_INSTRUCTION_LITERAL_MAX_BYTES,
       ) <= workspaceBytes,
+    );
+  });
+});
+
+test("Concierge starts with v1 configuration and holds a persisted v2 Task for the operator", async () => {
+  await fixture(async (repoRoot, store, target) => {
+    store.configureWorkflow("v2");
+    const proposal = store.proposeGoal(
+      {
+        title: "Finish a previously registered v2 Goal",
+        description: "",
+        acceptance: ["Pass"],
+        scope: {
+          paths: ["README.md"],
+          profiles: ["base"],
+          actors: ["Executor"],
+          maxTasks: 1,
+          budgets: { maxExecutionMs: 1000, maxRetries: 0, maxTokens: 500 },
+        },
+      },
+      { kind: "operator" },
+    );
+    const { goalId } = await store.decideAsync(proposal.id, {
+      digest: proposal.digest,
+      decision: "approve",
+      answerer: { kind: "human" },
+    });
+    assert.ok(goalId);
+    const task = store.listTasks(goalId)[0]!;
+    store.configureWorkflow("v1");
+    const unavailable = async () => assert.fail("unexpected actor");
+    let attached = false;
+    await startConcierge(
+      {
+        store,
+        config: { version: 1, workflow: "v1" },
+        baseImage: ALPINE_3_23.reference,
+        auth,
+        install,
+        snapshot: snapshotConciergeRepo,
+        async listen() {
+          return { async close() {} };
+        },
+        host: {
+          async prepareConciergeVolume() {
+            return { reused: false };
+          },
+          async runConcierge(_plan, id, use) {
+            const value = await use({
+              async attach() {
+                attached = true;
+                assert.ok(
+                  store
+                    .inboxRows(false, "", true)
+                    .some(
+                      (row) =>
+                        row.kind === "task-v2-held" &&
+                        row.taskId === task.id &&
+                        row.code === "publish-disabled",
+                    ),
+                );
+                return { exitCode: 0 };
+              },
+            });
+            return { id, outcome: "ok", value };
+          },
+          runPlanner: unavailable,
+          runReviewer: unavailable,
+        },
+      },
+      { repoRoot, target, model, mode: "plan" },
+    );
+    assert.equal(attached, true);
+    assert.equal(store.goalWorkflow(goalId), "v2");
+    const state = store.v2Task(task.id)!;
+    assert.equal(state.holdReason, "publish-disabled");
+    assert.equal(
+      store.operatorV2TaskAction(
+        task.id,
+        state.revision,
+        "withdraw",
+        "operator-ui",
+      )?.holdReason,
+      "withdraw-pending",
     );
   });
 });

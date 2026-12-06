@@ -1255,10 +1255,14 @@ export class LocalGitIntegration {
     return { bytes, size };
   }
 
-  async candidateMessage(commit: string): Promise<Uint8Array> {
+  async candidateCommitObject(commit: string): Promise<Buffer> {
     oid(commit);
     await this.#repository();
-    const object = await this.#git(["cat-file", "commit", commit]);
+    return this.#git(["cat-file", "commit", commit]);
+  }
+
+  async candidateMessage(commit: string): Promise<Uint8Array> {
+    const object = await this.candidateCommitObject(commit);
     const separator = object.indexOf("\n\n");
     if (
       separator < 0 ||

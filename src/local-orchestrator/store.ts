@@ -17,7 +17,10 @@ import {
   terminalStageTrigger,
   transitionV2Task,
   v2Task,
+  v2ChecksCurrent,
+  v2HeldMerge,
   v2MergeApproval,
+  v2PublishReady,
   workflowSchema,
   type V2TaskChange,
   type Workflow,
@@ -1921,6 +1924,12 @@ export class OrchestratorStore {
   #closed = false;
   #writeFailed = false;
   #changingGoalBranch = false;
+  #goalBranchWriteDone: Promise<void> | undefined;
+  #readV2CheckVersions?: () => {
+    checkVersion: string | null;
+    verificationVersion?: string;
+  };
+  #readV2AutoMergeRule?: () => string | undefined;
   #readHumanReviewPaths?: HumanReviewReader;
   #readIntegrationProtectedPaths?: () => readonly string[];
   #reviewSnapshot:
@@ -2365,6 +2374,61 @@ export class OrchestratorStore {
     this.#nextTaskSource = source;
   }
 
+  get configuredWorkflow(): Workflow {
+    return this.#workflow;
+  }
+
+  configureV2MergeVersions(
+    readCheckVersions: () => {
+      checkVersion: string | null;
+      verificationVersion?: string;
+    },
+    readAutoMergeRule: () => string | undefined,
+  ) {
+    this.#readV2CheckVersions = readCheckVersions;
+    this.#readV2AutoMergeRule = readAutoMergeRule;
+  }
+
+  v2MergeVersions(goalId: string) {
+    return {
+      ...(this.#readV2CheckVersions?.() ?? { checkVersion: null }),
+      reviewRulesVersion: this.#v2ReviewRulesVersion(goalId),
+    };
+  }
+
+  #v2ReviewRulesVersion(goalId: string) {
+    return contentDigest({
+      humanReviewPaths: this.humanReviewPathRules(),
+      autoMerge: this.#readV2AutoMergeRule?.() ?? "off",
+      goalAutoMerge: this.goalAutoMerge(goalId).method,
+    });
+  }
+
+  holdSuspendedV2Tasks(
+    reason: "publish-disabled" | "verification-unconfigured",
+  ) {
+    if (!this.hasV2Work()) return;
+    this.workflowWrite((db, audit) => {
+      for (const state of db
+        .query<{
+          taskId: string;
+          stage: V2TaskChange["stage"];
+          revision: number;
+        }>(
+          `SELECT s.task_id AS taskId, s.stage, s.revision FROM task_stages s
+         JOIN goals g ON g.id = s.goal_id WHERE g.status = 'active'
+          AND s.stage NOT IN ('done', 'withdrawn') AND s.hold_reason IS NULL`,
+        )
+        .all()) {
+        transitionV2Task(db, audit, state.taskId, state.revision, {
+          stage: state.stage,
+          reason,
+          holdReason: reason,
+        });
+      }
+    });
+  }
+
   hasV2Workflow(): boolean {
     return (
       this.#workflow === "v2" ||
@@ -2393,12 +2457,16 @@ export class OrchestratorStore {
   v2TaskOperatorView(taskId: string) {
     return this.workflowRead((db) => {
       const state = v2Task(db, this.#taskId(identifier(taskId)));
+      const mergedObservation = state && v2HeldMerge(db, state);
       return (
         state && {
           ...state,
+          ...(mergedObservation && { mergedObservation }),
           ...(state.stage === "merge-queue" && {
             mergeReady:
-              !state.holdReason && v2MergeApproval(db, state)?.ready === 1,
+              !state.holdReason &&
+              v2MergeApproval(db, state, this.v2MergeVersions(state.goalId))
+                ?.ready === 1,
           }),
         }
       );
@@ -2416,7 +2484,9 @@ export class OrchestratorStore {
       (db) =>
         db
           .query<{ note: string }>(
-            "SELECT note FROM task_retry_notes WHERE task_id = ? ORDER BY attempt DESC LIMIT 1",
+            `SELECT n.note FROM task_retry_notes n JOIN task_stages s
+             ON s.task_id = n.task_id AND s.journal_attempt = n.attempt
+             WHERE n.task_id = ?`,
           )
           .get(taskId)?.note,
     );
@@ -2425,13 +2495,26 @@ export class OrchestratorStore {
   operatorV2TaskAction(
     taskId: string,
     revision: number,
-    action: "approve" | "revise" | "withdraw" | "resume",
+    action:
+      | "approve"
+      | "revise"
+      | "withdraw"
+      | "resume"
+      | "accept-merged"
+      | "close-as-withdrawn",
     channel: unknown,
     note?: string,
   ) {
     if (channel !== "cli" && channel !== "operator-ui")
       throw new OrchestratorStoreError("approval-forbidden");
-    oneOf(action, ["approve", "revise", "withdraw", "resume"] as const);
+    oneOf(action, [
+      "approve",
+      "revise",
+      "withdraw",
+      "resume",
+      "accept-merged",
+      "close-as-withdrawn",
+    ] as const);
     if (action === "revise") {
       const instruction = validateRetryNote(note);
       if (!instruction) throw new OrchestratorStoreError("retry-note-invalid");
@@ -2458,21 +2541,17 @@ export class OrchestratorStore {
         (state.stage !== "human-review" ||
           state.holdReason ||
           !state.prNumber ||
-          !db
-            .query(
-              `SELECT 1 FROM events WHERE subject_id = ? AND kind = 'task.publish-ready'
-             AND json_extract(data, '$.head') = ? AND json_extract(data, '$.number') = ?
-               AND json_extract(data, '$.base') = ?`,
-            )
-            .get(
-              task.id,
-              state.candidateCommit,
-              state.prNumber,
-              state.baseMainCommit,
-            ))
+          !v2PublishReady(db, state))
       )
         throw new OrchestratorStoreError("invalid-transition");
       if (action === "resume" && !state.holdReason)
+        throw new OrchestratorStoreError("invalid-transition");
+      const resolvingMerge =
+        action === "accept-merged" || action === "close-as-withdrawn";
+      if (resolvingMerge !== (state.holdReason === "merged-unbound"))
+        throw new OrchestratorStoreError("invalid-transition");
+      const observed = resolvingMerge ? v2HeldMerge(db, state) : null;
+      if (resolvingMerge && !observed)
         throw new OrchestratorStoreError("invalid-transition");
       audit.append("task.operator-action", "task", task.id, {
         action,
@@ -2482,12 +2561,32 @@ export class OrchestratorStore {
         head: state.candidateCommit,
         base: state.baseMainCommit,
         prNumber: state.prNumber,
+        ...(action === "approve" && {
+          journalAttempt: state.journalAttempt,
+          checkVersion: state.checkDigest,
+          reviewRulesVersion: this.#v2ReviewRulesVersion(state.goalId),
+        }),
+        ...observed,
         ...(note !== undefined && { instructionDigest: contentDigest(note) }),
       });
       if (note !== undefined)
         db.query(
           "INSERT INTO task_retry_notes (task_id, attempt, note) VALUES (?, ?, ?)",
         ).run(task.id, state.journalAttempt + 1, note);
+      if (observed)
+        return transitionV2Task(db, audit, task.id, revision, {
+          stage: action === "accept-merged" ? "done" : "withdrawn",
+          reason: action,
+          holdReason: null,
+          ...(action === "accept-merged" && {
+            candidateCommit: observed.head,
+            ...(state.candidateCommit !== observed.head && {
+              candidateDigest: null,
+              patchId: null,
+              checkDigest: null,
+            }),
+          }),
+        });
       if (action === "resume") return this.#resumeV2Task(db, audit, state);
       if (action === "withdraw")
         return transitionV2Task(db, audit, task.id, revision, {
@@ -2538,6 +2637,28 @@ export class OrchestratorStore {
         reason: "operator-resume",
         holdReason: "withdraw-pending",
       });
+    if (stage === "merge-queue" && current.holdReason === "approval-stale") {
+      const versions = this.#readV2CheckVersions?.();
+      if (!versions?.checkVersion)
+        throw new OrchestratorStoreError("invalid-transition");
+      const recheck = !v2ChecksCurrent(db, current, versions);
+      if (recheck && versions.verificationVersion)
+        audit.append("task.verification-pinned", "task", taskId, {
+          verificationDigest: versions.verificationVersion,
+        });
+      return transitionV2Task(db, audit, taskId, revision, {
+        stage: recheck ? "implement" : "human-review",
+        reason: "operator-resume",
+        holdReason: null,
+        ...(recheck && {
+          checkDigest: versions.checkVersion,
+          journalAttempt: current.journalAttempt + 1,
+          candidateCommit: null,
+          candidateDigest: null,
+          patchId: null,
+        }),
+      });
+    }
     const rerun =
       stage === "implement" || stage === "check" || stage === "ai-review";
     return transitionV2Task(db, audit, taskId, revision, {
@@ -11534,6 +11655,24 @@ ${result.tail}`,
     status: FinalExecutionStatus,
     result?: unknown,
   ): void {
+    this.#finishExecution(executionId, status, result);
+  }
+
+  async failExecutionAfterGoalBranchChange(
+    executionId: string,
+    result: Record<string, unknown>,
+  ) {
+    // The open branch transaction owns SQLite's writer. Finish as soon as it
+    // settles, without taking a Goal branch lock or retrying the original result.
+    while (this.#goalBranchWriteDone) await this.#goalBranchWriteDone;
+    this.#finishExecution(executionId, "failed", result);
+  }
+
+  #finishExecution(
+    executionId: string,
+    status: FinalExecutionStatus,
+    result?: unknown,
+  ): void {
     const id = identifier(executionId);
     const requested = oneOf(status, finalExecutionStatuses);
     if (
@@ -12377,6 +12516,8 @@ ${result.tail}`,
       throw new OrchestratorStoreError("write-failed");
     }
     this.#changingGoalBranch = true;
+    const settled = Promise.withResolvers<void>();
+    this.#goalBranchWriteDone = settled.promise;
     let changed = false;
     try {
       check(new Date().toISOString());
@@ -12394,6 +12535,8 @@ ${result.tail}`,
       throw error;
     } finally {
       this.#changingGoalBranch = false;
+      this.#goalBranchWriteDone = undefined;
+      settled.resolve();
     }
   }
 

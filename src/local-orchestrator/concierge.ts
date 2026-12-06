@@ -932,7 +932,7 @@ export async function startConcierge(
 ) {
   const { host, store, auth, install } = deps;
   const { config, baseImage, conciergeProfile } = deps;
-  const v2 = store.hasV2Workflow();
+  const v2 = config.workflow === "v2";
   const tryVmJobSlot = deps.hostCheckPaths?.tryJobSlot;
   if (v2 && !tryVmJobSlot)
     throw new ConfigError(
@@ -945,6 +945,13 @@ export async function startConcierge(
     v2 && (deps.readVerification ? deps.readVerification() : deps.verification),
     config.publish,
   );
+  store.configureWorkflow(config.workflow ?? "v1");
+  if (!v2)
+    store.holdSuspendedV2Tasks(
+      config.publish?.enabled && !deps.verification && !deps.readVerification
+        ? "verification-unconfigured"
+        : "publish-disabled",
+    );
   const state = userStateDirectory(options.target?.env ?? process.env);
   const conciergeVariable = requireConciergeSecretLaunch(
     config,

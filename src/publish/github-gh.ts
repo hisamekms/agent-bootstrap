@@ -15,6 +15,7 @@ import {
 import { delimiter, isAbsolute, join, relative, sep } from "node:path";
 import {
   autoMergeMethods,
+  normalizePublishMergedAt,
   validPublishRemote,
   validPublishRef,
   PublishError,
@@ -230,9 +231,11 @@ async function pullRequest(
   {
     anyBase = false,
     detectRetarget = false,
+    taskDetails = false,
   }: {
     anyBase?: boolean;
     detectRetarget?: boolean;
+    taskDetails?: boolean;
   } = {},
 ): Promise<PublishPullRequest> {
   if (!value || typeof value !== "object")
@@ -263,7 +266,8 @@ async function pullRequest(
     row.isCrossRepository !== false
   )
     throw new PublishError("publish-pr-failed");
-  if (!anyBase && row.baseRefName !== destination.base)
+  const baseChanged = !anyBase && row.baseRefName !== destination.base;
+  if (baseChanged && !(taskDetails && state !== "open"))
     throw new PublishError(
       detectRetarget ? "publish-destination-changed" : "publish-pr-failed",
     );
@@ -296,6 +300,7 @@ async function pullRequest(
         baseHead: baseRefOid,
       }),
     state,
+    ...(baseChanged && { baseChanged }),
     ...checkResults,
     mergeable: mergeability(row, checkResults.checks, review),
     review,
@@ -756,30 +761,49 @@ export function githubGh(
         const commit = row.mergeCommit?.oid;
         if (typeof commit !== "string" || !headPattern.test(commit))
           throw new PublishError("publish-pr-failed");
-        const result = json(
-          output(
-            await gh([
-              "api",
-              `repos/${destination.repository}/git/commits/${commit}`,
-            ]),
-            "publish-poll-failed",
-          ),
-        ) as { sha?: unknown; parents?: { sha?: unknown }[] } | null;
-        const parent = result?.parents?.[0]?.sha;
-        if (
-          result?.sha !== commit ||
-          typeof parent !== "string" ||
-          !headPattern.test(parent)
-        )
+        pr.mergedAt = normalizePublishMergedAt(row.mergedAt);
+        const commitFacts = async (sha: string) => {
+          const result = json(
+            output(
+              await gh([
+                "api",
+                `repos/${destination.repository}/git/commits/${sha}`,
+              ]),
+              "publish-poll-failed",
+            ),
+          ) as {
+            sha?: unknown;
+            parents?: { sha?: unknown }[];
+            tree?: { sha?: unknown };
+          } | null;
+          if (result?.sha !== sha) throw new PublishError("publish-pr-failed");
+          return result;
+        };
+        const result = await commitFacts(commit);
+        const parents = result.parents;
+        const parent = Array.isArray(parents) ? parents[0]?.sha : undefined;
+        if (!parents || typeof parent !== "string" || !headPattern.test(parent))
           throw new PublishError("publish-pr-failed");
-        if (
-          typeof row.mergedAt !== "string" ||
-          !Number.isFinite(Date.parse(row.mergedAt))
-        )
-          throw new PublishError("publish-pr-failed");
-        pr.mergedAt = row.mergedAt;
         pr.mergeCommit = commit;
         pr.mergeBase = parent;
+        pr.mergeMethod = "unverified";
+        const method =
+          parents.length === 1
+            ? "squash"
+            : parents.length === 2 && parents[1]?.sha === pr.head
+              ? "merge"
+              : null;
+        if (method) {
+          const head = await commitFacts(pr.head);
+          const tree = result.tree?.sha;
+          // On the approved base, the only accepted result is the head's tree.
+          if (
+            typeof tree === "string" &&
+            headPattern.test(tree) &&
+            head.tree?.sha === tree
+          )
+            pr.mergeMethod = method;
+        }
       }
       return pr;
     },

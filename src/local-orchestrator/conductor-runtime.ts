@@ -32,6 +32,7 @@ import {
   recordFootprint,
   recordPacing,
   transitionV2Task,
+  v2PlannedVerificationDigest,
   v2Task,
   type TaskStageFields,
   type V2Task,
@@ -70,6 +71,7 @@ interface ConductorOptions {
   tryVmJobSlot: () => (() => void) | undefined;
   canContinue?: () => boolean;
   nextTask?: NextTaskSource;
+  finishRetryDelay?: (ms: number) => Promise<unknown>;
   readChecks?:
     | (() => Pick<ResolvedChecks, "digest" | "protectedPaths"> | null)
     | undefined;
@@ -171,7 +173,7 @@ export class Conductor {
   constructor(options: ConductorOptions) {
     this.#options = options;
     const { store, tasks, nextTask } = options;
-    if (store.hasV2Workflow() && !tasks.readV2VerificationDigest())
+    if (store.configuredWorkflow === "v2" && !tasks.readV2VerificationDigest())
       throw new ConfigError(
         "verification",
         "Workflow v2 requires a verification suite.",
@@ -509,15 +511,8 @@ export class Conductor {
   }
 
   #plannedVerificationDigest(taskId: string) {
-    return this.#options.store.workflowRead(
-      (db) =>
-        db
-          .query<{ digest: string }>(
-            `SELECT json_extract(data, '$.verificationDigest') AS digest
-         FROM events WHERE subject_kind = 'task' AND subject_id = ?
-           AND kind = 'task.verification-pinned' ORDER BY rowid DESC LIMIT 1`,
-          )
-          .get(taskId)?.digest,
+    return this.#options.store.workflowRead((db) =>
+      v2PlannedVerificationDigest(db, taskId),
     );
   }
 
@@ -699,7 +694,7 @@ export class Conductor {
         }
         return { value };
       },
-      { v2: true },
+      { v2: true, finishRetryDelay: this.#options.finishRetryDelay },
     );
     if (worker.failure) {
       if (worker.failure === "invalid-commit-subject") {
@@ -880,7 +875,7 @@ export class Conductor {
           observed.code ?? (value ? undefined : "verification-failed");
         return { value, ...(code && { code }) };
       },
-      { v2: true },
+      { v2: true, finishRetryDelay: this.#options.finishRetryDelay },
     );
     const events = await attempt.journal.read();
     const result = workTail(events);
@@ -1002,7 +997,7 @@ export class Conductor {
           ...(review === "concern" && { code: "review-concern" }),
         };
       },
-      { v2: true },
+      { v2: true, finishRetryDelay: this.#options.finishRetryDelay },
     );
     if (reviewed.value) assertPin(state, reviewed.value);
     const events = await attempt.journal.read();

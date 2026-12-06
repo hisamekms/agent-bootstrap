@@ -499,7 +499,15 @@ export interface Methods extends GoalPublishMethods {
   "task.review": {
     params: { id: string; revision: number } & (
       | { action: "revise"; note: string }
-      | { action: "approve" | "withdraw" | "resume"; note?: never }
+      | {
+          action:
+            | "approve"
+            | "withdraw"
+            | "resume"
+            | "accept-merged"
+            | "close-as-withdrawn";
+          note?: never;
+        }
     );
     result: ReturnType<OrchestratorStore["operatorV2TaskAction"]>;
   };

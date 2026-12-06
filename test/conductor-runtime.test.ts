@@ -46,6 +46,7 @@ type Options = {
   stopAfterResolve?: boolean;
   clock?: () => number;
   rejectionEvidence?: Uint8Array;
+  finishRetryDelay?: (ms: number) => Promise<unknown>;
 };
 
 function fixture(options: Options = {}) {
@@ -94,6 +95,9 @@ function fixture(options: Options = {}) {
       canContinue: () => canContinue,
       onTaskError: (taskId, code) => errors.push({ taskId, code }),
       ...(options.clock && { clock: options.clock }),
+      ...(options.finishRetryDelay && {
+        finishRetryDelay: options.finishRetryDelay,
+      }),
       readChecks: () =>
         options.resolvedChecksDigest
           ? { digest: options.resolvedChecksDigest, protectedPaths: [] }
@@ -1046,7 +1050,12 @@ test("recovery pins a completed resolve without running it again", async () => {
 });
 
 test("v2 Executor retries a busy execution finish and leaves a completed execution", async () => {
-  using f = fixture();
+  const delays: number[] = [];
+  using f = fixture({
+    finishRetryDelay: async (ms) => {
+      delays.push(ms);
+    },
+  });
   const conductor = f.conductor();
   await conductor.tick();
   const finish = f.store.finishExecution.bind(f.store);
@@ -1057,8 +1066,31 @@ test("v2 Executor retries a busy execution finish and leaves a completed executi
   };
   await conductor.tick();
   assert.equal(attempts, 3);
+  assert.deepEqual(delays, [250, 500]);
   assert.equal(f.stage().stage, "check");
   assert.equal(f.store.recentTaskExecutions(f.taskId)[0]?.status, "succeeded");
+});
+
+test("v2 Executor exhausts the branch-write retry budget and records a failed execution", async () => {
+  const delays: number[] = [];
+  using f = fixture({
+    finishRetryDelay: async (ms) => {
+      delays.push(ms);
+    },
+  });
+  const conductor = f.conductor();
+  await conductor.tick();
+  f.store.finishExecution = () => {
+    throw new GoalBranchChangeInProgressError();
+  };
+  await conductor.tick();
+  assert.deepEqual(delays, [250, 500, 1000, 2000, 4000, 8000, 14_250]);
+  const code = new GoalBranchChangeInProgressError().code;
+  assert.equal(f.stage().holdReason, code);
+  assert.partialDeepStrictEqual(f.store.recentTaskExecutions(f.taskId)[0], {
+    status: "failed",
+    result: { code },
+  });
 });
 
 test("v2 holds when the scope request evidence cannot be recorded", async () => {

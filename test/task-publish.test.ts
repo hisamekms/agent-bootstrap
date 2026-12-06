@@ -17,6 +17,7 @@ import {
 } from "../src/local-orchestrator/tasks.ts";
 import { finishCheckRun } from "../src/local-orchestrator/workflow-store.ts";
 import {
+  normalizePublishMergedAt,
   PublishError,
   type PublishProvider,
   type PublishPullRequest,
@@ -35,6 +36,7 @@ import {
 const main = "a".repeat(40);
 const candidate = "b".repeat(40);
 const digest = "c".repeat(64);
+const checkVersion = "f".repeat(64);
 const mergedHead = "d".repeat(40);
 const newMain = "e".repeat(40);
 const subject = "feat(docs): Update the guide";
@@ -75,6 +77,20 @@ function fixture() {
   assert.ok(task);
   const taskId = task.id;
   const stage = () => store.v2Task(taskId)!;
+  let currentCheck = checkVersion;
+  let autoMergeRule = "off";
+  let verificationVersion: string | undefined;
+  let now = Date.now();
+  let wakes = 0;
+  const configureVersions = (activeStore = store) =>
+    activeStore.configureV2MergeVersions(
+      () => ({
+        checkVersion: currentCheck,
+        ...(verificationVersion && { verificationVersion }),
+      }),
+      () => autoMergeRule,
+    );
+  configureVersions();
   let remoteMain = main;
   let remoteHead: string | null = null;
   let pull: PublishPullRequest | null = null;
@@ -203,6 +219,7 @@ function fixture() {
       mode: "gate",
       point: "before-ai-review",
       commit: head,
+      digest: stage().checkDigest!,
     });
     store.workflowWrite((db, audit) =>
       finishCheckRun(db, audit, {
@@ -212,7 +229,12 @@ function fixture() {
       }),
     );
   }
-  function ready(base = main, head = candidate, diff = digest) {
+  function ready(
+    base = main,
+    head = candidate,
+    diff = digest,
+    version = checkVersion,
+  ) {
     store.transitionV2Task(taskId, stage().revision, {
       stage: "human-review",
       reason: "review-pass",
@@ -221,6 +243,7 @@ function fixture() {
       baseMainCommit: base,
       candidateCommit: head,
       candidateDigest: diff,
+      checkDigest: version,
     });
     checkPassed(head);
   }
@@ -256,12 +279,13 @@ function fixture() {
         state: "merged",
         mergeBase: main,
         mergeCommit: mergedHead,
+        mergeMethod: "squash",
         mergedAt: new Date(Date.now() + 1000).toISOString(),
         ...changes,
       };
     },
     action: (
-      action: "approve" | "revise" | "withdraw" | "resume",
+      action: Parameters<typeof store.operatorV2TaskAction>[2],
       note?: string,
     ) =>
       store.operatorV2TaskAction(
@@ -271,14 +295,36 @@ function fixture() {
         "operator-ui",
         note,
       ),
-    publisher: (activeStore = store, taskGit = git, enabled = true) =>
-      new TaskPublisher({
+    remote: (head: string | null) => {
+      remoteHead = head;
+    },
+    advanceClock: (ms: number) => {
+      now += ms;
+    },
+    checkVersion: (version: string) => {
+      currentCheck = version;
+    },
+    verificationVersion: (version: string) => {
+      verificationVersion = version;
+    },
+    changeAutoMergeRule: (rule: string) => {
+      autoMergeRule = rule;
+    },
+    wakes: () => wakes,
+    publisher: (activeStore = store, taskGit = git, enabled = true) => {
+      configureVersions(activeStore);
+      return new TaskPublisher({
         store: activeStore,
         provider,
         git: taskGit,
         directory: root,
         config: { enabled, autoMerge: "squash" },
-      }),
+        clock: () => now,
+        wakeConductor: () => {
+          wakes++;
+        },
+      });
+    },
   };
 }
 
@@ -406,7 +452,10 @@ for (const failure of [
         ...(failure === "wrong-tip" && { mergeCommit: newMain }),
       });
     await f.publisher().tick();
-    assert.equal(f.stage().holdReason, "pr-closed");
+    assert.equal(
+      f.stage().holdReason,
+      failure === "closed" ? "pr-closed" : "merged-unbound",
+    );
     assert.equal(f.store.getGoal(f.goalId)?.status, "active");
   });
 
@@ -416,7 +465,7 @@ test("merge success before restart advances local state without a remote mutatio
   await f.publisher().tick();
   f.action("approve");
   await f.publisher().tick();
-  f.merge();
+  f.merge({ mergeMethod: "merge" });
   const before = [...f.mutations];
   using reopened = openTestStore(f.filename);
   await f.publisher(reopened.store).tick();
@@ -621,18 +670,29 @@ function gitCheckout(root: string) {
 }
 
 const fakeCredential = ["ghp_", "1234567890".repeat(4)].join("");
-for (const location of ["commit message", "diff"] as const)
+for (const location of ["commit message", "commit header", "diff"] as const)
   test(`credentials in the Git ${location} prevent Task push`, async () => {
     using f = fixture();
     const checkout = gitCheckout(f.root);
     checkout.write("guide", "old");
     const base = checkout.commit("docs: initialize");
     checkout.write("guide", location === "diff" ? fakeCredential : "new");
-    const head = checkout.commit(
+    checkout.git("add", "-A");
+    checkout.git(
+      ...(location === "commit header"
+        ? ["-c", `user.email=${fakeCredential}@example.invalid`]
+        : []),
+      "commit",
+      "--quiet",
+      "-m",
       location === "commit message"
         ? `${subject}\n\n${fakeCredential}`
         : subject,
+      ...(location === "commit header"
+        ? ["--author", `Test <${fakeCredential}@example.invalid>`]
+        : []),
     );
+    const head = checkout.git("rev-parse", "HEAD");
     const branch = taskBranch(f.taskId);
     const repository = await ensurePrivateRepository(f.root);
     await importGoalBase(checkout.checkout, repository, head);
@@ -711,7 +771,7 @@ test("the local Git rebase pins a new candidate and exports it with an expected 
   assert.equal(checkout.git("show", `${branch}:guide`), "new");
 });
 
-test("an interrupted merge observation reuses its intent after reopening the store", async () => {
+test("an interrupted merge observation records one authorization when it advances after reopening the store", async () => {
   using f = fixture();
   f.ready();
   await f.publisher().tick();
@@ -735,11 +795,7 @@ test("an interrupted merge observation reuses its intent after reopening the sto
     .filter(({ data }) => (data as { step?: string }).step === "observe-merge");
   assert.deepEqual(
     observation.map(({ kind }) => kind),
-    [
-      "task.publish-result",
-      "task.publish-authorized",
-      "task.publish-authorized",
-    ],
+    ["task.publish-result", "task.publish-authorized"],
   );
   assert.equal(
     new Set(
@@ -855,7 +911,7 @@ test("Conductor sends a rebased Task through verification and both reviews witho
     tryVmJobSlot: () => () => {},
     tasks: {
       initializeV2: async () => true,
-      readV2VerificationDigest: () => digest,
+      readV2VerificationDigest: () => checkVersion,
       async openV2(_, target) {
         const { resumePin, base, attempt } = target;
         const pin = resumePin ?? {
@@ -960,7 +1016,7 @@ test("a merge before local approval is held even if the operator has since appro
   f.merge({ mergedAt: "2000-01-01T00:00:00Z" });
   f.action("approve");
   await f.publisher().tick();
-  assert.equal(f.stage().holdReason, "pr-closed");
+  assert.equal(f.stage().holdReason, "merged-unbound");
 });
 
 test("a v2 revise instruction containing a credential is neither saved nor mounted", async () => {
@@ -990,12 +1046,14 @@ test("withdrawal cannot close a PR whose head was changed outside the publisher"
   await f.publisher().tick();
   f.action("withdraw");
   f.prState({ head: newMain });
+  f.remote(newMain);
   await f.publisher().tick();
-  assert.equal(f.stage().holdReason, "pr-closed");
+  assert.equal(f.stage().holdReason, "foreign-head");
   assert.ok(!f.mutations.includes("close-pr"));
   f.action("resume");
   assert.equal(f.stage().holdReason, "withdraw-pending");
   f.prState({ head: candidate });
+  f.remote(candidate);
   await f.publisher().tick();
   assert.equal(f.stage().stage, "withdrawn");
 });
@@ -1033,9 +1091,10 @@ test("a PR that changes head during metadata update receives no success acknowle
   f.provider.updatePullRequest = async (...args) => {
     await update(...args);
     f.prState({ head: newMain });
+    f.remote(newMain);
   };
   await f.publisher().tick();
-  assert.equal(f.stage().holdReason, "pr-closed");
+  assert.equal(f.stage().holdReason, "foreign-head");
   assert.ok(
     !f
       .events()
@@ -1058,7 +1117,7 @@ test("a PR that changes head during close receives no success acknowledgement", 
     f.prState({ head: newMain });
   };
   await f.publisher().tick();
-  assert.equal(f.stage().holdReason, "pr-closed");
+  assert.equal(f.stage().holdReason, "foreign-head");
   assert.ok(
     !f
       .events()
@@ -1107,4 +1166,563 @@ test("a Task without configured commit rules still gets a conventional PR title"
   f.git.screen = async () => "Updated the guide";
   await f.publisher().tick();
   assert.equal(f.title(), "chore: Update the guide");
+});
+
+for (const action of ["accept-merged", "close-as-withdrawn"] as const) {
+  test(`${action} requires a human and a current revision, and preserves observed facts`, async () => {
+    using f = fixture();
+    f.ready();
+    const publisher = f.publisher();
+    await publisher.tick();
+    const beforeMerge = f.stage().revision;
+    const observed = {
+      number: prIdentity.number,
+      head: newMain,
+      mergeCommit: mergedHead,
+      mergeBase: main,
+      main: mergedHead,
+    };
+    f.merge({ head: newMain });
+    await publisher.tick();
+    assert.equal(f.stage().holdReason, "merged-unbound");
+    assert.partialDeepStrictEqual(
+      f.store.v2TaskOperatorView(f.taskId)?.mergedObservation,
+      observed,
+    );
+    assert.partialDeepStrictEqual(
+      f
+        .events()
+        .find(
+          ({ kind }) =>
+            kind === "task.publish-result" &&
+            f.stage().holdReason === "merged-unbound",
+        )?.data,
+      observed,
+    );
+    const params = { id: f.taskId, revision: f.stage().revision, action };
+    for (const channel of ["concierge", "agent", { kind: "human" }]) {
+      assert.deepEqual(await taskReviewAction(f.store, params, channel), {
+        error: { code: "approval-forbidden" },
+      });
+      assert.throws(
+        () =>
+          f.store.operatorV2TaskAction(
+            f.taskId,
+            params.revision,
+            action,
+            channel,
+          ),
+        { code: "approval-forbidden" },
+      );
+    }
+    assert.deepEqual(
+      await taskReviewAction(
+        f.store,
+        { ...params, revision: beforeMerge },
+        "operator-ui",
+      ),
+      {
+        error: { code: "invalid-transition" },
+      },
+    );
+    const reply = await taskReviewAction(f.store, params, "operator-ui");
+    assert.ok("result" in reply);
+    const accepting = action === "accept-merged";
+    assert.equal(f.stage().stage, accepting ? "done" : "withdrawn");
+    assert.equal(
+      f.store.getGoal(f.goalId)?.status,
+      accepting ? "done" : "active",
+    );
+    assert.partialDeepStrictEqual(
+      f.events().find(({ kind }) => kind === "task.operator-action")?.data,
+      {
+        ...observed,
+        action,
+        answerer: { kind: "human" },
+        origin: "operator-ui",
+      },
+    );
+    assert.deepEqual(f.mutations, ["export", "push", "create-pr"]);
+  });
+}
+
+for (const stage of ["implement", "check", "ai-review"] as const) {
+  for (const state of ["merged", "closed"] as const) {
+    test(`an old PR going ${state} holds and wakes a Task in ${stage} even with a live execution`, async () => {
+      using f = fixture();
+      f.ready();
+      const publisher = f.publisher();
+      await publisher.tick();
+      f.action("revise", "Add a concrete example.");
+      if (stage !== "implement")
+        f.store.transitionV2Task(f.taskId, f.stage().revision, {
+          stage,
+          reason: "test-rerun",
+          candidateCommit: newMain,
+          candidateDigest: digest,
+        });
+      const execution = f.store.createExecution({
+        actor: stage === "implement" ? "Executor" : "Reviewer",
+        mode:
+          stage === "implement"
+            ? "task"
+            : stage === "check"
+              ? "verification"
+              : "review",
+        taskId: f.taskId,
+        requestedBy: { kind: "host" },
+      });
+      f.store.startExecution(execution.id);
+      const before = f.wakes();
+      if (state === "merged") f.merge();
+      else f.prState({ state });
+      await publisher.tick();
+      assert.equal(f.stage().stage, stage);
+      assert.equal(
+        f.stage().holdReason,
+        state === "merged" ? "merged-unbound" : "pr-closed",
+      );
+      assert.equal(f.wakes(), before + 1);
+      await publisher.tick();
+      assert.equal(f.wakes(), before + 1);
+    });
+  }
+}
+
+test("an old PR merged during check after a clean rebase is held as merged-unbound", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.action("approve");
+  await publisher.tick();
+  f.main(newMain);
+  await publisher.tick();
+  assert.equal(f.stage().stage, "check");
+  f.merge();
+  await publisher.tick();
+  assert.equal(f.stage().holdReason, "merged-unbound");
+});
+
+for (const reason of [
+  "foreign-head",
+  "auto-merge-enabled",
+  "remote-head-mismatch",
+] as const) {
+  test(`an open PR holds with ${reason}`, async () => {
+    using f = fixture();
+    f.ready();
+    const publisher = f.publisher();
+    await publisher.tick();
+    if (reason === "auto-merge-enabled") {
+      f.prState({ autoMerge: "squash" });
+    } else {
+      f.remote(newMain);
+      if (reason === "foreign-head") f.prState({ head: newMain });
+    }
+    const before = [...f.mutations];
+    await publisher.tick();
+    if (reason === "remote-head-mismatch") {
+      assert.equal(f.stage().holdReason, null);
+      await publisher.tick();
+      assert.equal(f.stage().holdReason, null);
+      f.advanceClock(15_000);
+      await publisher.tick();
+    }
+    assert.equal(f.stage().holdReason, reason);
+    assert.deepEqual(f.mutations, before);
+  });
+}
+
+test("a transient PR and remote head mismatch clears on the next poll", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.action("approve");
+  f.remote(newMain);
+  await publisher.tick();
+  assert.equal(f.store.v2TaskOperatorView(f.taskId)?.mergeReady, false);
+  f.remote(candidate);
+  f.advanceClock(15_000);
+  await publisher.tick();
+  assert.equal(f.store.v2TaskOperatorView(f.taskId)?.mergeReady, true);
+});
+
+for (const changed of [
+  "check config",
+  "recorded check",
+  "verification suite",
+  "human-review paths",
+  "auto-merge rule",
+  "Goal auto-merge rule",
+] as const) {
+  for (const merged of [false, true]) {
+    test(`changing ${changed} invalidates the bound approval for an ${merged ? "already merged" : "open"} PR`, async () => {
+      using f = fixture();
+      const publisher = f.publisher();
+      f.ready();
+      await publisher.tick();
+      f.action("approve");
+      const approval = f
+        .events()
+        .find(({ kind }) => kind === "task.operator-action");
+      assert.partialDeepStrictEqual(approval?.data, {
+        checkVersion,
+        reviewRulesVersion: f.store.v2MergeVersions(f.goalId)
+          .reviewRulesVersion,
+      });
+      await publisher.tick();
+      assert.equal(f.store.v2TaskOperatorView(f.taskId)?.mergeReady, true);
+      if (changed === "check config") f.checkVersion(digest);
+      if (changed === "recorded check")
+        f.store.transitionV2Task(f.taskId, f.stage().revision, {
+          stage: "merge-queue",
+          reason: "check-config-changed",
+          checkDigest: digest,
+        });
+      if (changed === "verification suite") {
+        f.store.workflowWrite((_db, audit) =>
+          audit.append("task.verification-pinned", "task", f.taskId, {
+            verificationDigest: checkVersion,
+          }),
+        );
+        f.verificationVersion(digest);
+      }
+      if (changed === "human-review paths")
+        f.store.configureHumanReview(
+          Object.assign(() => [], { privatePatterns: () => ["docs/"] }),
+        );
+      if (changed === "auto-merge rule") f.changeAutoMergeRule("squash");
+      if (changed === "Goal auto-merge rule")
+        f.store.setGoalAutoMerge(
+          f.goalId,
+          "squash",
+          f.store.goalAutoMergeConfirmations(f.goalId).squash,
+          "cli",
+        );
+      assert.equal(f.store.v2TaskOperatorView(f.taskId)?.mergeReady, false);
+      if (merged) f.merge();
+      await publisher.tick();
+      assert.equal(
+        f.stage().holdReason,
+        merged ? "merged-unbound" : "approval-stale",
+      );
+    });
+  }
+}
+
+test("a rebased commit chain lacks the approved squash parent", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.action("approve");
+  await publisher.tick();
+  // The final tree matches the PR head, but its parent is another rebased
+  // commit rather than the approved main commit.
+  f.merge({ mergeBase: newMain });
+  await publisher.tick();
+  assert.equal(f.stage().holdReason, "merged-unbound");
+  assert.partialDeepStrictEqual(
+    f.events().find(({ kind }) => kind === "task.publish-result")?.data,
+    {
+      detail: "merge-base-mismatch-or-rebase-merge",
+    },
+  );
+});
+
+test("no merge observation authorization is written on repeat polls", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.action("approve");
+  for (let i = 0; i < 3; i++) await publisher.tick();
+  assert.equal(
+    f.events().filter(({ kind }) => kind === "task.merge-ready").length,
+    1,
+  );
+  assert.equal(
+    f
+      .events()
+      .filter(
+        ({ data }) => (data as { step?: string }).step === "observe-merge",
+      ).length,
+    0,
+  );
+  f.merge();
+  await publisher.tick();
+  await publisher.tick();
+  assert.equal(
+    f
+      .events()
+      .filter(
+        ({ kind, data }) =>
+          kind === "task.publish-authorized" &&
+          (data as { step?: string }).step === "observe-merge",
+      ).length,
+    1,
+  );
+});
+
+test("a clean rebase after resuming starts a fresh rebase count", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  for (const [index, onto] of [
+    newMain,
+    "1".repeat(40),
+    "2".repeat(40),
+    "3".repeat(40),
+  ].entries()) {
+    await publisher.tick();
+    f.action("approve");
+    f.main(onto);
+    await publisher.tick();
+    if (index === 2) {
+      assert.equal(f.stage().holdReason, "clean-rebase-limit");
+      f.action("resume");
+    } else assert.equal(f.stage().holdReason, null);
+    if (index < 3) f.ready(onto, f.stage().candidateCommit!);
+  }
+  assert.partialDeepStrictEqual(
+    f.events().find(({ kind }) => kind === "task.base-updated")?.data,
+    { consecutiveReruns: 1 },
+  );
+});
+
+test("revise notes only apply to the attempt created by that operator decision", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.action("revise", "Only for attempt one");
+  assert.equal(f.store.v2OperatorNote(f.taskId), "Only for attempt one");
+  f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "implement",
+    reason: "worker-failed",
+    journalAttempt: f.stage().journalAttempt + 1,
+  });
+  assert.equal(f.store.v2OperatorNote(f.taskId), undefined);
+  f.ready(main, "f".repeat(40));
+  await publisher.tick();
+  f.action("revise", "Only for attempt three");
+  assert.equal(f.store.v2OperatorNote(f.taskId), "Only for attempt three");
+});
+
+test("a large verification result is screened and marked as truncated in the published body", async () => {
+  using f = fixture();
+  f.ready();
+  // Simulate a stored result larger than the current check-run limit.
+  const runId = f.store.beginCheckRun({
+    taskId: f.taskId,
+    name: "verification",
+    location: "verification-vm",
+    mode: "gate",
+    point: "before-ai-review",
+    commit: candidate,
+    digest: f.stage().checkDigest!,
+  });
+  f.store.workflowWrite((db, audit) => {
+    db.exec("PRAGMA ignore_check_constraints = ON");
+    try {
+      db.query(
+        "UPDATE check_runs SET result_json = ?, status = 'passed', finished_at = ? WHERE id = ?",
+      ).run(
+        JSON.stringify({ tests: "😀".repeat(35_000) + " tail" }),
+        audit.at,
+        runId,
+      );
+    } finally {
+      db.exec("PRAGMA ignore_check_constraints = OFF");
+    }
+  });
+  await f.publisher().tick();
+  assert.ok(f.body().length <= 60_000);
+  assert.match(f.body(), /## Verification/);
+  assert.ok(f.body().endsWith("[PR body truncated]"));
+  assert.ok(!f.body().includes(" tail"));
+  assert.ok(f.body().isWellFormed());
+});
+
+for (const action of ["accept-merged", "close-as-withdrawn"] as const) {
+  test(`the CLI confirms ${action} and takes revise notes from a file`, async () => {
+    using f = fixture();
+    f.ready();
+    const publisher = f.publisher();
+    await publisher.tick();
+    const noteFile = join(f.root, "operator-note.txt");
+    writeFileSync(noteFile, "Add a second example.\n");
+    const run = async (args: string[], phrase: string) => {
+      let diagnostic = "";
+      const result = await runCli(
+        ["--db", f.filename, "task-review", f.taskId, ...args],
+        {
+          stdin: process.stdin,
+          stdout: { write() {} },
+          stderr: {
+            write: (line) => {
+              diagnostic += line;
+            },
+          },
+          isTTY: true,
+          prompt: () => phrase,
+        },
+        f.root,
+      );
+      return { result, diagnostic };
+    };
+    const revise = `task-revise ${f.taskId} ${f.stage().revision}`;
+    assert.notEqual((await run(["revise", "note in argv"], revise)).result, 0);
+    assert.equal(f.store.v2OperatorNote(f.taskId), undefined);
+    assert.deepEqual(await run(["revise", "--note-file", noteFile], revise), {
+      result: 0,
+      diagnostic: "",
+    });
+    assert.equal(f.store.v2OperatorNote(f.taskId), "Add a second example.\n");
+    f.merge();
+    await publisher.tick();
+    const confirm = `task-${action} ${f.taskId} ${f.stage().revision}`;
+    assert.notEqual((await run([action], "bad confirmation")).result, 0);
+    assert.deepEqual(await run([action], confirm), {
+      result: 0,
+      diagnostic: "",
+    });
+    assert.equal(
+      f.stage().stage,
+      action === "accept-merged" ? "done" : "withdrawn",
+    );
+  });
+}
+
+test("merge timestamps are normalized and invalid or oversized inputs are refused", () => {
+  assert.equal(
+    normalizePublishMergedAt("2026-12-07T09:30:00+09:00"),
+    "2026-12-07T00:30:00.000Z",
+  );
+  for (const input of ["not a date", " ".repeat(64) + "2026-12-07", null]) {
+    assert.throws(() => normalizePublishMergedAt(input), {
+      code: "publish-pr-failed",
+    });
+  }
+});
+
+test("accepting a merged-unbound Task releases the next registered Task", async () => {
+  using f = fixture();
+  f.store.setProjectDefaults({ "task-registration": "human" }, operator);
+  const proposal = f.store.proposeTask(
+    { ...f.store.getTask(f.taskId)!.content, title: "Write the next guide" },
+    { kind: "host" },
+  );
+  f.store.decide(proposal.id, {
+    decision: "approve",
+    answerer: human,
+    digest: proposal.digest,
+  });
+  const next = f.store.listTasks(f.goalId).find(({ id }) => id !== f.taskId)!;
+  assert.ok(next);
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.merge();
+  await publisher.tick();
+  f.action("accept-merged");
+  assert.equal(f.store.getGoal(f.goalId)?.status, "active");
+  assert.equal(f.store.nextStartableV2Task()?.taskId, next.id);
+});
+
+test("an old merge observation authorization does not start the reconciliation deadline", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.action("approve");
+  f.store.workflowWrite((_db, audit) =>
+    audit.append("task.publish-authorized", "task", f.taskId, {
+      revision: f.stage().revision,
+      operationId: digest,
+      step: "observe-merge",
+    }),
+  );
+  f.advanceClock(11 * 60_000);
+  f.provider.readPullRequest = async () => {
+    throw new PublishError("publish-poll-failed");
+  };
+  await publisher.tick();
+  assert.equal(f.stage().holdReason, null);
+});
+
+test("resuming stale review rules returns an open PR to the operator for a new approval", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.action("approve");
+  await publisher.tick();
+  f.changeAutoMergeRule("squash");
+  await publisher.tick();
+  assert.equal(f.stage().holdReason, "approval-stale");
+  f.action("resume");
+  assert.equal(f.stage().stage, "human-review");
+  f.action("approve");
+  assert.equal(f.store.v2TaskOperatorView(f.taskId)?.mergeReady, false);
+  await publisher.tick();
+  assert.equal(f.store.v2TaskOperatorView(f.taskId)?.mergeReady, true);
+});
+
+test("resuming a stale Check config repins the version and returns the Task to implementation", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.action("approve");
+  await publisher.tick();
+  const before = f.stage();
+  f.checkVersion(digest);
+  f.verificationVersion(digest);
+  await publisher.tick();
+  assert.equal(f.stage().holdReason, "approval-stale");
+  f.action("resume");
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: "implement",
+    holdReason: null,
+    checkDigest: digest,
+    candidateCommit: null,
+    journalAttempt: before.journalAttempt + 1,
+  });
+  assert.partialDeepStrictEqual(
+    f.events().find(({ kind }) => kind === "task.verification-pinned")?.data,
+    {
+      verificationDigest: digest,
+    },
+  );
+  assert.equal(f.store.nextStartableV2Task()?.stage, "implement");
+  // Even if the new attempt happens to return the same head, the previous
+  // attempt's publication cannot make it ready for approval.
+  f.ready(main, candidate, digest, digest);
+  assert.throws(() => f.action("approve"), { code: "invalid-transition" });
+  await publisher.tick();
+  assert.match(f.body(), new RegExp(`Check version: .${digest}`));
+  f.action("approve");
+  await publisher.tick();
+  assert.equal(f.store.v2TaskOperatorView(f.taskId)?.mergeReady, true);
+});
+
+test("a candidate with unverified merge tree evidence is held even on the approved base", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.action("approve");
+  await publisher.tick();
+  f.merge({ mergeMethod: "unverified" });
+  await publisher.tick();
+  assert.equal(f.stage().holdReason, "merged-unbound");
+  assert.partialDeepStrictEqual(
+    f.events().find(({ kind }) => kind === "task.publish-result")?.data,
+    {
+      detail: "unsupported-merge-method",
+    },
+  );
 });

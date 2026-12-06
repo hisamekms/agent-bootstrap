@@ -1,3 +1,5 @@
+import { v2VerificationDigest } from "./tasks.ts";
+import { configuredVerification } from "./verification.ts";
 import { guestOutputForOperator } from "../guest-output.ts";
 import { isInstructionLayerCode } from "../instruction-layers.ts";
 import { isBunProfile } from "../sandbox-profiles.ts";
@@ -39,7 +41,12 @@ import {
   SCOPE_GROWTH_MODES,
   type ScopeGrowthMode,
 } from "./scope-growth-settings.ts";
-import { loadConfig, mergeConfig, readLayer } from "../config/layers.ts";
+import {
+  loadConfig,
+  mergeConfig,
+  readLayer,
+  resolvedChecks,
+} from "../config/layers.ts";
 import { ConfigError } from "../config/messages.ts";
 import {
   configuredCredentialScanner,
@@ -49,6 +56,7 @@ import {
 import { readPathViolations, type PathViolation } from "./path-violations.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
 import { readFileSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   PROFILE_LOCK_PATH,
@@ -144,7 +152,8 @@ const usage = `Usage: bun run src/local-orchestrator/cli.ts [--db <path>] [--tar
   status
   inbox [--all] [--json]
   watch
-  task-review <taskId> <approve|revise|withdraw> [note]
+  task-review <taskId> <approve|withdraw|accept-merged|close-as-withdrawn>
+  task-review <taskId> revise --note-file <path>
   task-resume <taskId>
   retry-task <taskId>  (up to ${MAX_TASK_RETRIES} regular retries per Task)
   update-goal-base <goalId>
@@ -181,8 +190,13 @@ type Command =
   | {
       kind: "task-review";
       id: string;
-      action: "approve" | "revise" | "withdraw";
-      note?: string;
+      action:
+        | "approve"
+        | "revise"
+        | "withdraw"
+        | "accept-merged"
+        | "close-as-withdrawn";
+      noteFile?: string;
     }
   | {
       kind:
@@ -304,13 +318,21 @@ function parseCommand([kind, ...args]: readonly string[]): Command {
         return { kind, status: oneOf(args[1], statuses) };
       break;
     case "task-review": {
-      const action = oneOf(args[1], ["approve", "revise", "withdraw"] as const);
-      if (args.length !== (action === "revise" ? 3 : 2)) break;
+      const action = oneOf(args[1], [
+        "approve",
+        "revise",
+        "withdraw",
+        "accept-merged",
+        "close-as-withdrawn",
+      ] as const);
+      if (action === "revise") {
+        if (args.length !== 4 || args[2] !== "--note-file" || !args[3]) break;
+      } else if (args.length !== 2) break;
       return {
         kind,
         id: identifier(args[0]),
         action,
-        ...(args[2] !== undefined && { note: args[2] }),
+        ...(action === "revise" && { noteFile: args[3]! }),
       };
     }
     case "task-resume":
@@ -773,21 +795,37 @@ async function execute(
     }
     case "task-review":
     case "task-resume": {
-      const state = store.v2Task(command.id);
+      const state = store.v2TaskOperatorView(command.id);
       if (!state) return refuse(io, "not-found");
       const action = command.kind === "task-review" ? command.action : "resume";
       await writeCheckedJson({ action, ...state });
       const phrase = `task-${action} ${command.id} ${state.revision}`;
       if ((await io.prompt(`Type "${phrase}" to confirm: `)) !== phrase)
         return refuse(io, "Confirmation did not match. Operation cancelled.");
+      let note: string | undefined;
+      if (command.kind === "task-review" && command.noteFile) {
+        try {
+          await using file = await open(command.noteFile, "r");
+          const stat = await file.stat();
+          if (!stat.isFile() || stat.size > 8000)
+            return refuse(io, "retry-note-invalid");
+          const bytes = Buffer.alloc(8001);
+          const { bytesRead } = await file.read(bytes);
+          if (bytesRead > 8000) return refuse(io, "retry-note-invalid");
+          note = new TextDecoder("utf-8", { fatal: true }).decode(
+            bytes.subarray(0, bytesRead),
+          );
+        } catch {
+          return refuse(io, "retry-note-invalid");
+        }
+      }
       const reply = await taskReviewAction(
         store,
         {
           id: state.taskId,
           revision: state.revision,
           action,
-          ...(command.kind === "task-review" &&
-            command.note !== undefined && { note: command.note }),
+          ...(note !== undefined && { note }),
         },
         "cli",
         scan,
@@ -1380,6 +1418,20 @@ export async function runCli(
         );
       store.configureWorkflow(config.workflow ?? "v1");
       store.configureGoalPublishing(publishConfig);
+      store.configureV2MergeVersions(
+        () => {
+          if (!config.verification) return { checkVersion: null };
+          const verificationVersion = v2VerificationDigest(
+            configuredVerification(config.verification),
+          );
+          return {
+            checkVersion:
+              resolvedChecks({ config })?.digest ?? verificationVersion,
+            verificationVersion,
+          };
+        },
+        () => publishConfig?.autoMerge,
+      );
       const language = config.language?.output;
       const source = sources["language.output"];
       store.configureOutputLanguage(

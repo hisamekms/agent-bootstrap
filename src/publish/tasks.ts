@@ -33,6 +33,7 @@ import {
   transitionV2Task,
   v2Task,
   v2MergeApproval,
+  v2PublishReady,
   type V2Task,
   type V2TaskChange,
   type WorkflowAudit,
@@ -125,7 +126,11 @@ export function taskPublishGit(
       let subject = "";
       for (const commit of stdout.trim().split("\n").map(gitCommit)) {
         const message = await git.candidateMessage(commit);
-        await screen(scan, message, await git.diff(previous, commit));
+        await screen(
+          scan,
+          await git.candidateCommitObject(commit),
+          await git.diff(previous, commit),
+        );
         subject = new TextDecoder("utf-8", { fatal: true })
           .decode(message)
           .split("\n", 1)[0]!;
@@ -208,6 +213,12 @@ interface TaskPublisherOptions {
   onError?: (error: unknown) => void;
 }
 
+class RemoteHeadMismatch extends PublishError {
+  constructor() {
+    super("publish-poll-failed");
+  }
+}
+
 class ChangedTask extends OrchestratorStoreError {
   constructor() {
     super("invalid-transition");
@@ -258,7 +269,13 @@ export class TaskPublisher {
   #abortCleanup: (() => void) | undefined;
   readonly #wait = new Map<
     string,
-    { revision: number; first: number; next: number; delay: number }
+    {
+      revision: number;
+      first: number;
+      next: number;
+      delay: number;
+      mismatch?: boolean;
+    }
   >();
 
   constructor(options: TaskPublisherOptions) {
@@ -309,26 +326,27 @@ export class TaskPublisher {
     try {
       const states = store.workflowRead((db) =>
         db
-          .query<{ id: string }>(
-            `SELECT s.task_id AS id FROM task_stages s JOIN goals g ON g.id = s.goal_id
-           WHERE g.status = 'active' AND
-            ((s.stage IN ('human-review','merge-queue') AND s.hold_reason IS NULL)
-             OR s.hold_reason = 'withdraw-pending')
-           AND NOT EXISTS (SELECT 1 FROM executions e WHERE e.task_id = s.task_id
-             AND e.status IN ('queued','running')) ORDER BY s.rowid`,
+          .query<{ id: string; busy: number }>(
+            `SELECT s.task_id AS id, EXISTS (
+              SELECT 1 FROM executions e WHERE e.task_id = s.task_id
+                AND e.status IN ('queued','running')
+            ) AS busy FROM task_stages s JOIN goals g ON g.id = s.goal_id
+            WHERE g.status = 'active' AND s.stage NOT IN ('done','withdrawn')
+              AND (s.pr_number IS NOT NULL OR s.hold_reason = 'withdraw-pending'
+                   OR (s.stage IN ('human-review','merge-queue') AND s.hold_reason IS NULL))
+            ORDER BY s.rowid`,
           )
           .all()
-          .map(({ id }) => v2Task(db, id)!),
+          .map(({ id, busy }) => ({ state: v2Task(db, id)!, busy: !!busy })),
       );
-      for (const state of states) {
+      for (const { state, busy } of states) {
         const now = (this.#o.clock ?? Date.now)();
         const previous = this.#wait.get(state.taskId);
         const wait =
           previous?.revision === state.revision ? previous : undefined;
         if (wait && now < wait.next) continue;
         try {
-          store.assertGoalScheduling(state.goalId);
-          await this.#process(state);
+          await this.#process(state, busy, wait?.mismatch === true);
           this.#wait.delete(state.taskId);
         } catch (error) {
           if (error instanceof ChangedTask) continue;
@@ -337,7 +355,10 @@ export class TaskPublisher {
             waitingFailures.has(error.code)
           ) {
             const first = wait?.first ?? this.#firstUnresolved(state) ?? now;
-            if (now - first >= reconcileDeadlineMs) {
+            if (
+              now - first >= reconcileDeadlineMs &&
+              !(error instanceof RemoteHeadMismatch)
+            ) {
               this.#hold(
                 state,
                 state.holdReason === "withdraw-pending"
@@ -352,6 +373,9 @@ export class TaskPublisher {
                 first,
                 next: now + delay,
                 delay,
+                mismatch:
+                  wait?.mismatch === true ||
+                  error instanceof RemoteHeadMismatch,
               });
             }
           } else if (
@@ -400,7 +424,7 @@ export class TaskPublisher {
 
   #transition(
     state: V2Task,
-    change: V2TaskChange,
+    change: V2TaskChange | ((audit: WorkflowAudit) => V2TaskChange),
     before?: (audit: WorkflowAudit) => void,
   ) {
     const { store } = this.#o;
@@ -408,14 +432,28 @@ export class TaskPublisher {
       if (v2Task(db, state.taskId)?.revision !== state.revision) return null;
       if (store.hostCheckJob()) return null;
       before?.(audit);
-      return transitionV2Task(db, audit, state.taskId, state.revision, change);
+      const resolved = typeof change === "function" ? change(audit) : change;
+      return transitionV2Task(
+        db,
+        audit,
+        state.taskId,
+        state.revision,
+        resolved,
+      );
     });
     if (changed) this.#o.wakeConductor?.();
     return changed;
   }
 
   #hold(state: V2Task, reason: string) {
+    if (state.holdReason === "merged-unbound" || state.holdReason === reason)
+      return;
     this.#transition(state, { stage: state.stage, reason, holdReason: reason });
+  }
+
+  #headMismatch(state: V2Task, repeated: boolean) {
+    if (!repeated) throw new RemoteHeadMismatch();
+    this.#hold(state, "remote-head-mismatch");
   }
 
   #firstUnresolved(state: V2Task) {
@@ -425,7 +463,7 @@ export class TaskPublisher {
           `SELECT min(a.at) AS at FROM events a
        WHERE a.subject_id = ? AND a.kind = 'task.publish-authorized'
         AND json_extract(a.data, '$.revision') = ?
-        AND json_extract(a.data, '$.step') IN ('push', 'create-pr', 'update-pr', 'close-pr', 'observe-merge')
+        AND json_extract(a.data, '$.step') IN ('push', 'create-pr', 'update-pr', 'close-pr')
         AND NOT EXISTS (SELECT 1 FROM events r WHERE r.subject_id = a.subject_id
           AND r.kind = 'task.publish-result' AND
           json_extract(r.data, '$.operationId') = json_extract(a.data, '$.operationId'))`,
@@ -451,27 +489,39 @@ export class TaskPublisher {
     const operationId = createHash("sha256")
       .update(JSON.stringify([state.taskId, data]))
       .digest("hex");
-    const known = (kind: string) =>
+    const known = (kind: string, currentAttempt = false) =>
       this.#o.store.workflowRead(
         (db) =>
           !!db
             .query(
               `SELECT 1 FROM events WHERE subject_id = ? AND kind = ?
-         AND json_extract(data, '$.operationId') = ? LIMIT 1`,
+         AND json_extract(data, '$.operationId') = ?
+         AND (? = 0 OR (json_extract(data, '$.journalAttempt') = ?
+           AND json_extract(data, '$.checkVersion') IS ?)) LIMIT 1`,
             )
-            .get(state.taskId, kind, operationId),
+            .get(
+              state.taskId,
+              kind,
+              operationId,
+              Number(currentAttempt),
+              state.journalAttempt,
+              state.checkDigest,
+            ),
       );
+    const authorize = (audit: WorkflowAudit) =>
+      audit.append("task.publish-authorized", "task", state.taskId, {
+        operationId,
+        ...data,
+        revision: state.revision,
+        journalAttempt: state.journalAttempt,
+        checkVersion: state.checkDigest,
+      });
     return {
       intended: () => known("task.publish-authorized"),
+      intendedForAttempt: () => known("task.publish-authorized", true),
       finished: () => known("task.publish-result"),
-      authorize: () =>
-        this.#write(state, (audit) => {
-          audit.append("task.publish-authorized", "task", state.taskId, {
-            operationId,
-            ...data,
-            revision: state.revision,
-          });
-        }),
+      authorize: () => this.#write(state, authorize),
+      recordObservation: authorize,
       result: (evidence: object, audit?: WorkflowAudit) => {
         const append = (target: WorkflowAudit) =>
           target.append("task.publish-result", "task", state.taskId, {
@@ -523,12 +573,20 @@ export class TaskPublisher {
     return result ? (JSON.parse(result.value) as PublishDestination) : null;
   }
 
-  async #process(state: V2Task) {
+  async #process(state: V2Task, busy: boolean, repeatedMismatch: boolean) {
     const { provider, store } = this.#o;
+    if (state.holdReason === "merged-unbound") return;
     const task = store.getTask(state.taskId)!;
     const withdrawing = state.holdReason === "withdraw-pending";
+    const publishing =
+      !state.holdReason &&
+      (state.stage === "human-review" || state.stage === "merge-queue");
+    const canAct = !busy && (withdrawing || publishing);
+    if (!state.prNumber && !canAct) return;
+
     const bound = this.#boundDestination(state);
     if (withdrawing && !bound && !state.prNumber) {
+      store.assertGoalScheduling(state.goalId);
       this.#transition(state, {
         stage: "withdrawn",
         holdReason: null,
@@ -550,10 +608,48 @@ export class TaskPublisher {
           bound.branch !== branch))
     )
       throw new PublishError("publish-destination-changed");
-    if (withdrawing) {
-      await this.#withdraw(state, destination);
+
+    if (withdrawing && canAct) {
+      store.assertGoalScheduling(state.goalId);
+      await this.#withdraw(task, state, destination, repeatedMismatch);
       return;
     }
+    const found =
+      state.prNumber !== null
+        ? { number: state.prNumber }
+        : state.candidateCommit &&
+          (await provider.findPullRequest(
+            destination,
+            state.candidateCommit,
+            0,
+            taskLookup,
+          ));
+    const pr = found
+      ? await provider.readPullRequest(destination, found.number, detailOptions)
+      : null;
+    if (pr && pr.state !== "open") {
+      await this.#observeTerminal(task, state, destination, pr);
+      return;
+    }
+    if (pr?.autoMerge && pr.autoMerge !== "off") {
+      this.#hold(state, "auto-merge-enabled");
+      return;
+    }
+    const remoteHead = await provider.remoteHead(destination);
+    if (pr && remoteHead !== pr.head) {
+      this.#headMismatch(state, repeatedMismatch);
+      return;
+    }
+    if (remoteHead && !this.#wasPushed(state, remoteHead)) {
+      const push = this.#operation(state, destination, "push");
+      if (remoteHead !== state.candidateCommit || !push.intended()) {
+        this.#hold(state, "foreign-head");
+        return;
+      }
+      if (canAct && !push.finished()) push.result({ remoteHead });
+    }
+    if (!canAct) return;
+    store.assertGoalScheduling(state.goalId);
     if (
       !state.branch ||
       state.branch !== taskBranch(state.taskId) ||
@@ -569,71 +665,16 @@ export class TaskPublisher {
       candidateCommit: state.candidateCommit,
       candidateDigest: state.candidateDigest,
     };
-    let pr: PublishPullRequest | null;
-    try {
-      const found =
-        state.prNumber === null
-          ? await provider.findPullRequest(
-              destination,
-              candidate.candidateCommit,
-              0,
-              taskLookup,
-            )
-          : { number: state.prNumber };
-      pr = found
-        ? await provider.readPullRequest(
-            destination,
-            found.number,
-            detailOptions,
-          )
-        : null;
-    } catch (error) {
-      if (
-        error instanceof PublishError &&
-        error.code === "publish-destination-changed"
-      ) {
-        this.#hold(state, "pr-closed");
-        return;
-      }
-      throw error;
-    }
     const main = await provider.remoteHead({ ...destination, branch: base });
     if (!main) throw new PublishError("publish-poll-failed");
-    if (pr && (state.stage === "merge-queue" || pr.state !== "open")) {
-      if (
-        pr.state === "open" &&
-        pr.head === candidate.candidateCommit &&
-        (await provider.remoteHead(destination)) !== candidate.candidateCommit
-      ) {
-        this.#hold(state, "pr-closed");
-        return;
-      }
-      await this.#observe(task, candidate, destination, pr, main);
-      if (
-        state.stage === "merge-queue" &&
-        pr.state === "open" &&
-        pr.head === state.candidateCommit &&
-        pr.autoMerge === "off" &&
-        main !== state.baseMainCommit
-      )
-        await this.#rebase(candidate, destination, main);
-      return;
-    }
-    if (state.stage === "merge-queue") {
-      this.#hold(state, "pr-closed");
-      return;
-    }
-    if (
-      pr &&
-      (pr.autoMerge !== "off" ||
-        (pr.head !== candidate.candidateCommit &&
-          !this.#wasPushed(state, pr.head)))
-    ) {
-      this.#hold(state, "pr-closed");
-      return;
-    }
-    const remoteHead = await provider.remoteHead(destination);
     const currentBase = main === state.baseMainCommit;
+    if (state.stage === "merge-queue") {
+      if (!pr || pr.head !== state.candidateCommit)
+        throw new PublishError("publish-not-ready");
+      if (!this.#observeApproval(candidate, pr, main)) return;
+      if (!currentBase) await this.#rebase(candidate, destination, main);
+      return;
+    }
     if (
       this.#reconcilePublish(
         candidate,
@@ -648,25 +689,18 @@ export class TaskPublisher {
       await this.#rebase(candidate, destination, main);
       return;
     }
-    await this.#publish(task, candidate, destination, pr, remoteHead);
+    await this.#publish(
+      task,
+      candidate,
+      destination,
+      pr,
+      remoteHead,
+      repeatedMismatch,
+    );
   }
 
   #published(state: Candidate) {
-    return this.#o.store.workflowRead(
-      (db) =>
-        !!db
-          .query(
-            `SELECT 1 FROM events WHERE subject_id = ? AND kind = 'task.publish-ready'
-       AND json_extract(data, '$.head') = ? AND json_extract(data, '$.base') = ?
-       AND json_extract(data, '$.number') = ?`,
-          )
-          .get(
-            state.taskId,
-            state.candidateCommit,
-            state.baseMainCommit,
-            state.prNumber,
-          ),
-    );
+    return this.#o.store.workflowRead((db) => v2PublishReady(db, state));
   }
 
   #recordPr(
@@ -689,6 +723,8 @@ export class TaskPublisher {
             number: pr.number,
             head: pr.head,
             base: state.baseMainCommit,
+            journalAttempt: state.journalAttempt,
+            checkVersion: state.checkDigest,
           });
       },
     );
@@ -717,7 +753,7 @@ export class TaskPublisher {
       },
     );
     if (pr.head !== head || !pr.contentDigest || !op.intended()) {
-      if (creating) this.#hold(state, "pr-closed");
+      if (creating) this.#hold(state, "publish-not-ready");
       return creating;
     }
     if (remoteHead !== head) {
@@ -725,89 +761,163 @@ export class TaskPublisher {
       return true;
     }
     const evidence = { number: pr.number, state: pr.state, remoteHead: head };
-    if (!currentBase && !creating) {
+    const ready = currentBase && op.intendedForAttempt();
+    if (!creating && (!ready || this.#published(state))) {
       if (!op.finished()) op.result(evidence);
       return false;
     }
-    if (this.#published(state)) return false;
-    this.#recordPr(state, pr, currentBase, (audit) => {
+    this.#recordPr(state, pr, ready, (audit) => {
       if (!op.finished()) op.result(evidence, audit);
     });
     return true;
   }
 
-  async #observe(
+  #approval(state: V2Task) {
+    const { store } = this.#o;
+    const versions = store.v2MergeVersions(state.goalId);
+    return store.workflowRead((db) => v2MergeApproval(db, state, versions));
+  }
+
+  #observeApproval(state: Candidate, pr: PublishPullRequest, main: string) {
+    const approval = this.#approval(state);
+    if (!approval) {
+      this.#hold(state, "approval-stale");
+      return false;
+    }
+    if (!approval.ready && main === state.baseMainCommit) {
+      // Observing an open PR after the durable decision proves the ordering
+      // without comparing clocks.
+      this.#write(state, (audit) => {
+        audit.append("task.merge-ready", "task", state.taskId, {
+          approvalId: approval.id,
+          number: pr.number,
+          head: pr.head,
+          base: main,
+        });
+      });
+    }
+    return true;
+  }
+
+  async #observeTerminal(
+    task: Task,
+    state: V2Task,
+    destination: PublishDestination,
+    pr: PublishPullRequest,
+    allowAcceptance = true,
+  ) {
+    if (pr.state === "closed") {
+      if (state.holdReason !== "pr-closed")
+        this.#transition(state, {
+          stage: state.stage,
+          reason: "pr-closed",
+          holdReason: "pr-closed",
+          prNumber: pr.number,
+        });
+      return;
+    }
+    const { provider } = this.#o;
+    const main = await provider.remoteHead({
+      ...destination,
+      branch: destination.base,
+    });
+    const onMain =
+      !this.#unboundMergeReason(state, pr, allowAcceptance) &&
+      !!main &&
+      !!pr.mergeCommit &&
+      (pr.mergeCommit === main ||
+        (await provider.containsCommit?.(destination, pr.mergeCommit, main)) ===
+          true);
+    const operation = this.#operation(state, destination, "observe-merge", {
+      number: pr.number,
+    });
+    this.#transition(state, (audit) => {
+      // Recheck approval inside the same transaction that advances the Task.
+      const detail =
+        this.#unboundMergeReason(state, pr, allowAcceptance) ??
+        (onMain ? null : "merge-not-on-main");
+      const result =
+        detail === null
+          ? decide(state, { type: "pr-merged" }, task.content.budgets)
+          : null;
+      operation.recordObservation(audit);
+      operation.result(
+        {
+          number: pr.number,
+          head: pr.head,
+          remoteHead: pr.head,
+          state: pr.state,
+          main,
+          mergedAt: pr.mergedAt ?? null,
+          mergeBase: pr.mergeBase ?? null,
+          mergeCommit: pr.mergeCommit ?? null,
+          mergeMethod: pr.mergeMethod ?? null,
+          detail,
+          ...(!result && { heldRevision: state.revision + 1 }),
+        },
+        audit,
+      );
+      return {
+        stage: result?.stage ?? state.stage,
+        reason: result ? "pr-merged" : "merged-unbound",
+        holdReason: result ? null : "merged-unbound",
+        prNumber: pr.number,
+      };
+    });
+  }
+
+  #unboundMergeReason(
+    state: V2Task,
+    pr: PublishPullRequest,
+    allowAcceptance: boolean,
+  ) {
+    if (pr.baseChanged) return "pr-retargeted";
+    if (pr.mergeMethod !== "merge" && pr.mergeMethod !== "squash")
+      return "unsupported-merge-method";
+    if (pr.mergeBase !== state.baseMainCommit)
+      return pr.mergeMethod === "squash"
+        ? "merge-base-mismatch-or-rebase-merge"
+        : "merge-base-mismatch";
+    if (pr.autoMerge !== "off") return "auto-merge-enabled";
+    if (!this.#wasPushed(state, pr.head)) return "foreign-head";
+    if (
+      !allowAcceptance ||
+      state.holdReason ||
+      state.prNumber !== pr.number ||
+      pr.head !== state.candidateCommit ||
+      this.#approval(state)?.ready !== 1
+    )
+      return "approval-not-bound";
+    return null;
+  }
+
+  async #confirmPublishedPr(
     task: Task,
     state: Candidate,
     destination: PublishDestination,
     pr: PublishPullRequest,
-    main: string,
+    repeatedMismatch: boolean,
   ) {
-    const approval = this.#o.store.workflowRead((db) =>
-      v2MergeApproval(db, state),
-    );
-    if (
-      pr.state === "open" &&
-      pr.head === state.candidateCommit &&
-      pr.autoMerge === "off"
-    ) {
-      if (approval && !approval.ready && main === state.baseMainCommit) {
-        // A fresh observation of an open PR after the durable human decision
-        // establishes approval-before-merge without comparing clocks.
-        this.#write(state, (audit) => {
-          audit.append("task.merge-ready", "task", state.taskId, {
-            approvalId: approval.id,
-            number: pr.number,
-            head: pr.head,
-            base: main,
-          });
-        });
-      }
-      return;
+    if (pr.state !== "open") {
+      await this.#observeTerminal(task, state, destination, pr);
+      return false;
     }
-    // GitHub advances the base ref as part of a merge. The merge's first
-    // parent proves which main was current when it integrated the PR.
-    const merged =
-      approval?.ready === 1 &&
-      pr.state === "merged" &&
-      state.prNumber === pr.number &&
-      pr.head === state.candidateCommit &&
-      pr.mergeBase === state.baseMainCommit &&
-      !!pr.mergeCommit &&
-      (pr.mergeCommit === main ||
-        (await this.#o.provider.containsCommit?.(
-          destination,
-          pr.mergeCommit,
-          main,
-        )) === true);
-    const operation = this.#operation(state, destination, "observe-merge", {
-      number: pr.number,
-    });
-    operation.authorize();
-    const result = merged
-      ? decide(state, { type: "pr-merged" }, task.content.budgets)
-      : null;
-    this.#transition(
-      state,
-      {
-        stage: result?.stage ?? state.stage,
-        reason: merged ? "pr-merged" : "pr-closed",
-        holdReason: merged ? null : "pr-closed",
-      },
-      (audit) =>
-        operation.result(
-          {
-            number: pr.number,
-            remoteHead: pr.head,
-            state: pr.state,
-            main,
-            mergedAt: pr.mergedAt ?? null,
-            mergeBase: pr.mergeBase ?? null,
-            mergeCommit: pr.mergeCommit ?? null,
-          },
-          audit,
-        ),
-    );
+    if (pr.autoMerge !== "off") {
+      this.#hold(state, "auto-merge-enabled");
+      return false;
+    }
+    const remoteHead = await this.#o.provider.remoteHead(destination);
+    if (pr.head !== remoteHead) {
+      this.#headMismatch(state, repeatedMismatch);
+      return false;
+    }
+    if (!this.#wasPushed(state, pr.head)) {
+      this.#hold(state, "foreign-head");
+      return false;
+    }
+    if (pr.head !== state.candidateCommit)
+      throw new PublishError("publish-remote-head-changed");
+    return true;
   }
 
   async #publish(
@@ -816,6 +926,7 @@ export class TaskPublisher {
     destination: PublishDestination,
     pr: PublishPullRequest | null,
     remoteHead: string | null,
+    repeatedMismatch: boolean,
   ) {
     const { provider, git } = this.#o;
     const head = state.candidateCommit;
@@ -894,15 +1005,15 @@ export class TaskPublisher {
         detailOptions,
       );
       if (
-        pr.state === "open" &&
-        pr.head !== head &&
-        this.#wasPushed(state, pr.head)
+        !(await this.#confirmPublishedPr(
+          task,
+          state,
+          destination,
+          pr,
+          repeatedMismatch,
+        ))
       )
-        throw new PublishError("publish-pr-failed");
-      if (pr.state !== "open" || pr.head !== head || pr.autoMerge !== "off") {
-        this.#hold(state, "pr-closed");
         return;
-      }
       if (pr.contentDigest !== content) {
         update.authorize();
         await provider.updatePullRequest(destination, pr.number, title, body);
@@ -912,22 +1023,38 @@ export class TaskPublisher {
           detailOptions,
         );
       }
-      if (pr.state !== "open" || pr.head !== head || pr.autoMerge !== "off") {
-        this.#hold(state, "pr-closed");
+      if (
+        !(await this.#confirmPublishedPr(
+          task,
+          state,
+          destination,
+          pr,
+          repeatedMismatch,
+        ))
+      )
         return;
-      }
       if (pr.contentDigest !== content)
         throw new PublishError("publish-pr-failed");
-      update.result({
+      const evidence = {
         number: pr.number,
         state: pr.state,
         remoteHead: pr.head,
-      });
-    }
-    if (pr.state !== "open" || pr.head !== head || pr.autoMerge !== "off") {
-      this.#hold(state, "pr-closed");
+      };
+      this.#recordPr(state, pr, true, (audit) =>
+        update.result(evidence, audit),
+      );
       return;
     }
+    if (
+      !(await this.#confirmPublishedPr(
+        task,
+        state,
+        destination,
+        pr,
+        repeatedMismatch,
+      ))
+    )
+      return;
     if (pr.contentDigest !== content)
       throw new PublishError("publish-pr-failed");
     const { number } = pr;
@@ -948,9 +1075,10 @@ export class TaskPublisher {
       db
         .query<{ status: string; result: string | null }>(
           `SELECT status, result_json AS result FROM check_runs WHERE task_id = ? AND commit_oid = ?
-       AND check_name = 'verification' AND status = 'passed' ORDER BY rowid DESC LIMIT 1`,
+       AND check_name = 'verification' AND status = 'passed' AND check_digest IS ?
+       ORDER BY rowid DESC LIMIT 1`,
         )
-        .get(task.id, state.candidateCommit),
+        .get(task.id, state.candidateCommit, state.checkDigest),
     );
     if (!check) throw new PublishError("publish-not-ready");
     const { title: taskTitle, description, acceptance } = task.content;
@@ -960,11 +1088,16 @@ export class TaskPublisher {
       const summary = display(taskTitle).replace(/\s+/gu, " ").trim();
       title = `chore: ${Array.from(summary).slice(0, 65).join("").trimEnd() || task.ref}`;
     }
-    const body = [
+    let body = [
       `## Task ${task.ref}\n\n${display(taskTitle)}\n\n${display(description)}`,
       `## Acceptance criteria\n\n${acceptance.map((line) => `- ${display(line)}`).join("\n")}`,
-      `## Verification\n\n${check.status} at \`${state.candidateCommit}\`\n\n${display(check.result ?? "")}`,
+      `## Verification\n\n${check.status} at \`${state.candidateCommit}\`${state.checkDigest ? `\n\nCheck version: \`${state.checkDigest}\`` : ""}\n\n${display(check.result ?? "")}`,
     ].join("\n\n");
+    const truncation = "\n\n[PR body truncated]";
+    if (body.length > 60_000) {
+      body =
+        body.slice(0, 60_000 - truncation.length).toWellFormed() + truncation;
+    }
     await screen(
       this.#scan,
       subject,
@@ -1016,8 +1149,10 @@ export class TaskPublisher {
           .query<{ count: number }>(
             `SELECT count(*) AS count FROM events WHERE subject_id = ?1 AND kind = 'task.base-updated'
          AND json_extract(data, '$.head') IS NOT NULL AND rowid > coalesce((
-           SELECT max(rowid) FROM events WHERE subject_id = ?1 AND kind = 'task.stage-changed'
-             AND json_extract(data, '$.to') = 'implement'), 0)`,
+           SELECT max(rowid) FROM events WHERE subject_id = ?1 AND (
+             (kind = 'task.stage-changed' AND json_extract(data, '$.to') = 'implement')
+             OR (kind = 'task.operator-action' AND json_extract(data, '$.action') = 'resume')
+           )), 0)`,
           )
           .get(state.taskId)!.count + 1;
       if (!clean)
@@ -1039,6 +1174,7 @@ export class TaskPublisher {
       return transitionV2Task(db, audit, state.taskId, state.revision, {
         stage: clean ? "check" : "implement",
         reason: clean ? "clean-rebase" : "rebase-collision",
+        // ADR 0006 D13.9: hold at three until PR 6 adds the total budget.
         holdReason: clean && reruns >= 3 ? "clean-rebase-limit" : null,
         baseMainCommit: main,
         candidateCommit: head,
@@ -1051,7 +1187,12 @@ export class TaskPublisher {
     if (changed) this.#o.wakeConductor?.();
   }
 
-  async #withdraw(state: V2Task, destination: PublishDestination) {
+  async #withdraw(
+    task: Task,
+    state: V2Task,
+    destination: PublishDestination,
+    repeatedMismatch: boolean,
+  ) {
     const { provider, store } = this.#o;
     const prior = store.workflowRead((db) =>
       db
@@ -1096,8 +1237,19 @@ export class TaskPublisher {
       : head === prior?.head &&
         !!prior.content &&
         pr.contentDigest === prior.content;
-    if (pr.state === "merged" || !trusted) {
-      this.#hold(state, "pr-closed");
+    if (pr.state === "merged") {
+      await this.#observeTerminal(task, state, destination, pr, false);
+      return;
+    }
+    if (
+      pr.state === "open" &&
+      (await provider.remoteHead(destination)) !== head
+    ) {
+      this.#headMismatch(state, repeatedMismatch);
+      return;
+    }
+    if (!trusted) {
+      this.#hold(state, "foreign-head");
       return;
     }
     const { number } = pr;
@@ -1106,16 +1258,16 @@ export class TaskPublisher {
       remoteHead: pr.head,
     });
     if (pr.state === "open") {
-      if ((await provider.remoteHead(destination)) !== head) {
-        this.#hold(state, "pr-closed");
-        return;
-      }
       close.authorize();
       await provider.closePullRequest(destination, number);
       pr = await provider.readPullRequest(destination, number, detailOptions);
     }
-    if (pr.state === "merged" || pr.head !== head) {
-      this.#hold(state, "pr-closed");
+    if (pr.state === "merged") {
+      await this.#observeTerminal(task, state, destination, pr, false);
+      return;
+    }
+    if (pr.head !== head) {
+      this.#hold(state, "foreign-head");
       return;
     }
     if (pr.state !== "closed")
