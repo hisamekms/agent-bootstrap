@@ -365,7 +365,9 @@ async function launchConcierge(
   if (!volumeShell)
     requireV2Publish(
       layers.config.workflow === "v2",
-      layers.config.verification ?? layers.config.checks,
+      layers.config.verification ??
+        resolvedChecks(layers) ??
+        layers.local.checks,
       effective.config.publish,
     );
   const auth: ClaudeCodeAuth =

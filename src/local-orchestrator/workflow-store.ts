@@ -793,12 +793,36 @@ export function v2PlannedVerificationDigest(db: Connection, taskId: string) {
 export type V2CheckApprovalRequest = CheckApprovalBinding & {
   configVersion: string;
   definitionDiff: ReturnType<typeof pinnedCheckConfiguration>["definitionDiff"];
+  definitionDiffDigest?: string;
+  definitionDiffOmitted?: boolean;
   inputsChanged: string[];
   inputsOmitted: number;
+  inputsChangedDigest?: string;
   inputPatch: string | null;
   inputPatchOmitted: boolean;
   revision: number;
 };
+
+const maxCheckEvidenceBytes = 256 * 1024;
+
+export function boundV2CheckApprovalRequest(
+  request: V2CheckApprovalRequest,
+  allInputsChanged: readonly string[],
+): V2CheckApprovalRequest {
+  if (Buffer.byteLength(canonicalJson(request)) <= maxCheckEvidenceBytes)
+    return request;
+  return {
+    ...request,
+    definitionDiff: null,
+    definitionDiffDigest: contentDigest(request.definitionDiff),
+    definitionDiffOmitted: request.definitionDiff !== null,
+    inputsChanged: [],
+    inputsOmitted: allInputsChanged.length,
+    inputsChangedDigest: contentDigest(allInputsChanged),
+    inputPatch: null,
+    inputPatchOmitted: allInputsChanged.length > 0,
+  };
+}
 
 // Additive storage for bounded approval displays and revise inputs.
 export const checkEvidenceSchema = `
@@ -806,7 +830,7 @@ export const checkEvidenceSchema = `
     task_id TEXT NOT NULL REFERENCES task_stages(task_id),
     revision INTEGER NOT NULL CHECK (revision >= 0),
     kind TEXT NOT NULL CHECK (kind IN ('approval', 'feedback')),
-    data TEXT NOT NULL CHECK (json_valid(data) AND length(CAST(data AS BLOB)) <= 262144),
+    data TEXT NOT NULL CHECK (json_valid(data) AND length(CAST(data AS BLOB)) <= ${maxCheckEvidenceBytes}),
     PRIMARY KEY (task_id, revision, kind)
   ) STRICT;
 `;
@@ -822,7 +846,7 @@ export function saveV2CheckEvidence(
     taskId,
     revision,
     kind,
-    canonicalJson(data, 256 * 1024),
+    canonicalJson(data, maxCheckEvidenceBytes),
   );
 }
 
@@ -845,11 +869,15 @@ export function v2CheckFeedback(db: Connection, state: V2Task) {
 
 export function v2CheckApprovalRequest(db: Connection, state: V2Task) {
   if (state.holdReason !== "check-approval-required") return null;
-  return v2CheckEvidence(
+  const request = v2CheckEvidence(
     db,
     state,
     "approval",
   ) as V2CheckApprovalRequest | null;
+  // Older evidence could contain a patch for only the displayed subset of paths.
+  return request?.inputsOmitted
+    ? { ...request, inputPatch: null, inputPatchOmitted: true }
+    : request;
 }
 
 export function v2ApprovedChecks(db: Connection, taskId: string) {
@@ -894,6 +922,29 @@ export function v2CheckGateEvidence(db: Connection, state: V2Task) {
         gates: string[];
       })
     : null;
+}
+
+export function v2LegacyVerificationReviewRules(db: Connection, state: V2Task) {
+  return db
+    .query<{ version: string }>(
+      `SELECT json_extract(data, '$.reviewRuleVersion') AS version
+       FROM events WHERE subject_id = ? AND kind = 'check.vm-authorized'
+         AND json_extract(data, '$.legacyVerification') = 1
+         AND json_extract(data, '$.head') = ?
+         AND json_extract(data, '$.base') = ?
+         AND json_extract(data, '$.checkDefinitionVersion') = ?
+         AND EXISTS (
+           SELECT 1 FROM check_runs r
+           WHERE r.id = json_extract(events.data, '$.runId') AND r.status = 'passed'
+         )
+       ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get(
+      state.taskId,
+      state.candidateCommit,
+      state.baseMainCommit,
+      state.checkDigest,
+    )?.version;
 }
 
 export function v2ChecksCurrent(

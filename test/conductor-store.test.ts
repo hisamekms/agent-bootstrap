@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { goalBranch } from "../src/local-orchestrator/model.ts";
+import { contentDigest, goalBranch } from "../src/local-orchestrator/model.ts";
 import { RELEASABLE_MAIN } from "../src/local-orchestrator/next-task.ts";
 import { previewGoalBranchExport } from "../src/local-orchestrator/tasks.ts";
 import { operatorProblems } from "../src/local-orchestrator/operator-read.ts";
+import {
+  boundV2CheckApprovalRequest,
+  saveV2CheckEvidence,
+  v2CheckApprovalRequest,
+} from "../src/local-orchestrator/workflow-store.ts";
 import { GoalPublisher } from "../src/publish/goals.ts";
 import type { PublishProvider } from "../src/publish/port.ts";
 import {
@@ -689,4 +694,75 @@ test("v2 execution creation requires the host, a matching stage and a runnable T
       { code: "workflow-v2" },
     );
   }
+});
+
+test("aggregate Check approval evidence falls back to digests at the 256 KiB limit", () => {
+  using f = orchestratorFixture("conductor-store-");
+  const { first } = registerV2Task(f.store);
+  const held = f.store.transitionV2Task(
+    first.id,
+    f.store.v2Task(first.id)!.revision,
+    {
+      stage: "check",
+      reason: "check-approval-required",
+      holdReason: "check-approval-required",
+      baseMainCommit: base,
+      branch: `lo/task-${first.id.slice(0, 8)}`,
+      candidateCommit: "b".repeat(40),
+    },
+  )!;
+  const content = {
+    v: 1 as const,
+    protectedPaths: Array.from(
+      { length: 800 },
+      (_, i) => `inputs/${i}/${"移".repeat(55)}`,
+    ),
+    definitions: [],
+  };
+  const diff = {
+    before: content,
+    after: {
+      ...content,
+      protectedPaths: [...content.protectedPaths].reverse(),
+    },
+  };
+  const inputs = ["grading/launch.sh"];
+  const request = {
+    revision: held.revision,
+    base,
+    head: "b".repeat(40),
+    checkDefinitionVersion: "c".repeat(64),
+    configVersion: "d".repeat(64),
+    reviewRuleVersion: "e".repeat(64),
+    definitionDiff: diff,
+    inputsChanged: inputs,
+    inputsOmitted: 0,
+    inputPatch: "+fixture patch",
+    inputPatchOmitted: false,
+  };
+  const small = { ...request, definitionDiff: null };
+  assert.deepEqual(boundV2CheckApprovalRequest(small, inputs), small);
+  assert.ok(Buffer.byteLength(JSON.stringify(request)) > 256 * 1024);
+  const bounded = boundV2CheckApprovalRequest(request, inputs);
+  f.store.workflowWrite((db, audit) => {
+    audit.append("task.check-approval-required", "task", first.id, {
+      revision: held.revision,
+      checkDefinitionVersion: request.checkDefinitionVersion,
+    });
+    saveV2CheckEvidence(db, first.id, held.revision, "approval", bounded);
+  });
+  assert.partialDeepStrictEqual(
+    f.store.workflowRead((db) => v2CheckApprovalRequest(db, held)),
+    {
+      checkDefinitionVersion: request.checkDefinitionVersion,
+      definitionDiff: null,
+      definitionDiffDigest: contentDigest(diff),
+      definitionDiffOmitted: true,
+      inputsChanged: [],
+      inputsChangedDigest: contentDigest(inputs),
+      inputsOmitted: 1,
+      inputPatch: null,
+      inputPatchOmitted: true,
+    },
+  );
 });

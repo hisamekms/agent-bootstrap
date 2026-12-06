@@ -1816,6 +1816,7 @@ test("loaded Checks come from approved main and local settings, with their sourc
     when: ["before-pr"],
     where: "verification-vm",
     mode: "gate",
+    inputs: ["package.json"],
   };
   const projectConfig = {
     version: 1,
@@ -1900,4 +1901,24 @@ test("loaded Checks come from approved main and local settings, with their sourc
   assert.match(approvalOutput.join(""), /\+ checks/);
   assert.doesNotMatch(approvalOutput.join(""), /No changes/);
   assert.equal(resolvedChecks(loadConfig(env)), null);
+});
+
+test("config parsing rejects Verification VM gates without grading inputs", () => {
+  const gate = {
+    name: "unit",
+    argv: ["bun", "test"],
+    when: ["before-ai-review"],
+    where: "verification-vm",
+    mode: "gate",
+  };
+  for (const layer of ["approved", "local"] as const)
+    for (const definition of [gate, { ...gate, inputs: [] }])
+      assert.throws(
+        () =>
+          parseConfig(
+            { version: 1, checks: { definitions: [definition] } },
+            layer,
+          ),
+        /checks\.definitions\[0\]\.inputs.*at least one grading input/,
+      );
 });

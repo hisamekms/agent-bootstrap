@@ -6042,6 +6042,7 @@ test("Check configuration write failures leave ordinary audited writes available
             argv: ["bun", "test"],
             where: "verification-vm",
             mode: "gate",
+            inputs: ["package.json"],
             when: ["before-pr"],
           },
         ],
@@ -6091,6 +6092,7 @@ test("workflow evidence remains append-only and Check configuration is deduplica
             argv: ["bun", "test"],
             where: "verification-vm",
             mode: "gate",
+            inputs: ["package.json"],
             when: ["before-pr"],
           },
         ],
@@ -6288,6 +6290,7 @@ test("every new audit payload stays within 4096 bytes at field limits", () => {
       argv: ["bun", "test"],
       where: "verification-vm",
       mode: "gate",
+      inputs: ["package.json"],
       when: ["before-pr"],
     })),
   });

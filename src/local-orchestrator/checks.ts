@@ -198,6 +198,15 @@ function parseCheck(
       "Allowed only in private local.json.",
     );
 
+  const inputs = Object.hasOwn(check, "inputs")
+    ? parseCheckPaths(`${key}.inputs`, check.inputs).sort()
+    : undefined;
+  if (mode === "gate" && where === "verification-vm" && !inputs?.length)
+    throw new VerificationConfigError(
+      `${key}.inputs`,
+      "Verification VM gates require at least one grading input path.",
+    );
+
   const common = {
     name,
     mode,
@@ -229,9 +238,7 @@ function parseCheck(
         () => triggerPaths(check.triggers).sort(),
       ),
     }),
-    ...(Object.hasOwn(check, "inputs") && {
-      inputs: parseCheckPaths(`${key}.inputs`, check.inputs).sort(),
-    }),
+    ...(inputs && { inputs }),
   };
   if (where === "host") {
     if (layer !== "local")

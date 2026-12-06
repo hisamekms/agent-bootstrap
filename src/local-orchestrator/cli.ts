@@ -140,6 +140,7 @@ type ProposalDetails = NonNullable<
 >;
 type ProposalStatus = ProposalDetails["status"];
 const statuses = ["pending", "approved", "rejected", "registered"] as const;
+const hostCheckHoldNext = "Host Check execution will be wired in a later PR.";
 const usage = `Usage: bun run src/local-orchestrator/cli.ts [--db <path>] [--target <path>] <command>
   bun run src/local-orchestrator/cli.ts [--target <path> | --all-targets] analyze [--audit <file>] [--out <dir>] [--sql <file>]
   bun run src/local-orchestrator/cli.ts [--target <path> | --all-targets] denials [--since <iso>] [--limit <1-1000>]
@@ -506,11 +507,11 @@ function parseScopeGrowthBindingFlag([flag, value]: readonly string[]) {
   return { bindsScopeGrowth: oneOf(value, ["true", "false"]) === "true" };
 }
 
-function writeJson(io: CliIo, value: unknown): void {
+function writeJson(io: CliIo, value: unknown, boundStrings = true): void {
   const json = JSON.stringify(
     value,
     (_key: string, field: unknown) =>
-      typeof field === "string" ? boundField(field) : field,
+      boundStrings && typeof field === "string" ? boundField(field) : field,
     2,
   );
   // JSON escapes ASCII control characters. Escape C1 and Unicode formatting
@@ -797,7 +798,38 @@ async function execute(
       const state = store.v2TaskOperatorView(command.id);
       if (!state) return refuse(io, "not-found");
       const action = command.kind === "task-review" ? command.action : "resume";
-      await writeCheckedJson({ action, ...state });
+      const { checkApproval } = state;
+      if (checkApproval) {
+        const { inputPatch, ...evidence } = checkApproval;
+        const preview = { action, ...state };
+        await scan?.(JSON.stringify(preview));
+        // Stored approval evidence already has display limits. Show every
+        // retained line without applying the CLI's generic field limit.
+        if (io.json) writeJson(io, preview, false);
+        else {
+          writeJson(io, { ...preview, checkApproval: evidence }, false);
+          if (inputPatch !== null)
+            io.stdout.write(
+              `Grading input diff\n${inputPatch.split("\n").map(escapeTerminalControls).join("\n")}\n`,
+            );
+        }
+        if (checkApproval.inputPatchOmitted)
+          io.stdout.write(
+            "The grading input diff exceeds the display limit. Inspect the pinned changes in Workplace before approving.\n",
+          );
+        if (checkApproval.definitionDiffOmitted)
+          io.stdout.write(
+            "The Check definition diff exceeds the display limit.\n",
+          );
+      } else {
+        await writeCheckedJson({
+          action,
+          ...state,
+          ...(state.holdReason === "host-check-required" && {
+            next: hostCheckHoldNext,
+          }),
+        });
+      }
       const phrase = `task-${action} ${command.id} ${state.revision}`;
       if ((await io.prompt(`Type "${phrase}" to confirm: `)) !== phrase)
         return refuse(io, "Confirmation did not match. Operation cancelled.");
@@ -1039,7 +1071,14 @@ async function execute(
             }
           await writeCheckedJson({
             ...task,
-            ...(workflow && { workflow }),
+            ...(workflow && {
+              workflow: {
+                ...workflow,
+                ...(workflow.holdReason === "host-check-required" && {
+                  next: hostCheckHoldNext,
+                }),
+              },
+            }),
             ...usage,
             ...(hostChecks.length && { hostChecks }),
             ...(hostCheckJob && { hostCheckJob }),

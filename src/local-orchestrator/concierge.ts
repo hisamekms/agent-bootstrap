@@ -942,13 +942,18 @@ export async function startConcierge(
       "Workflow v2 requires a VM job slot provider.",
       "Start Concierge with a host that supplies a VM job slot.",
     );
-  requireV2Publish(
-    v2,
-    v2 &&
-      ((deps.readVerification ? deps.readVerification() : deps.verification) ??
-        deps.config.checks),
-    config.publish,
-  );
+  if (v2) {
+    const verification = deps.readVerification
+      ? deps.readVerification()
+      : deps.verification;
+    requireV2Publish(
+      v2,
+      verification ??
+        config.checks ??
+        deps.checkConfiguration?.readLocal().checks,
+      config.publish,
+    );
+  }
   store.configureWorkflow(config.workflow ?? "v1");
   if (!v2) store.holdSuspendedV2Tasks("workflow-v1-configured");
   const state = userStateDirectory(options.target?.env ?? process.env);

@@ -1,4 +1,8 @@
-import { readDeclarationAtCommit } from "../config/projects.ts";
+import {
+  ProjectDeclarationReadError,
+  readDeclarationAtCommit,
+} from "../config/projects.ts";
+import { ConfigError } from "../config/messages.ts";
 import { gradingInputChanges, gradingInputDigest } from "./check-inputs.ts";
 import type { ProfileName } from "../sandbox-profiles.ts";
 import {
@@ -8,6 +12,7 @@ import {
   type CheckDefinition,
 } from "./checks.ts";
 import { canonicalJson, contentDigest } from "./model.ts";
+import { VerificationConfigError } from "./verification.ts";
 
 function declaredInputs(definitions: readonly CheckDefinition[]) {
   return definitions.flatMap(({ inputs }) => inputs ?? []);
@@ -22,19 +27,38 @@ export interface CheckConfiguration {
   };
 }
 
+export class CandidateCheckDeclarationError extends Error {}
+
 export function pinnedCheckConfiguration(
   config: CheckConfiguration,
   base: string,
   candidate = base,
 ) {
   const before = readDeclarationAtCommit(config.gitDir, base)?.checks;
-  const after =
-    candidate === base
-      ? before
-      : readDeclarationAtCommit(config.gitDir, candidate)?.checks;
   const { checks, hostChecks, profile } = config.readLocal();
   const baseChecks = resolveChecks(before, checks, hostChecks, profile);
-  const candidateChecks = resolveChecks(after, checks, hostChecks, profile);
+  let after = before;
+  let candidateChecks = baseChecks;
+  if (candidate !== base) {
+    try {
+      after = readDeclarationAtCommit(config.gitDir, candidate)?.checks;
+      candidateChecks = resolveChecks(after, checks, hostChecks, profile);
+    } catch (error) {
+      if (
+        error instanceof ConfigError &&
+        !(error instanceof ProjectDeclarationReadError)
+      )
+        throw new CandidateCheckDeclarationError(error.message, {
+          cause: error,
+        });
+      if (error instanceof VerificationConfigError)
+        throw new CandidateCheckDeclarationError(
+          `${error.key}. ${error.hint}`,
+          { cause: error },
+        );
+      throw error;
+    }
+  }
   const beforeContent = before ? checksContent(before) : null;
   const afterContent = after ? checksContent(after) : null;
   const definitionChanged =

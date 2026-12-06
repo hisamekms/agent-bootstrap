@@ -287,7 +287,13 @@ test("CheckApproval compares parsed declarations and catches a changed callee wi
     JSON.stringify({
       version: 1,
       checks: {
-        definitions: [{ ...check, argv: ["bun", "run", "other"], inputs: [] }],
+        definitions: [
+          {
+            ...check,
+            argv: ["bun", "run", "other"],
+            inputs: ["scripts/other.sh"],
+          },
+        ],
       },
     }),
   );

@@ -4,6 +4,13 @@ import {
   resolveChecks,
 } from "../src/local-orchestrator/checks.ts";
 import { claudeResult } from "./local-orchestrator-fixture.ts";
+import {
+  configRoot,
+  loadConfig,
+  resolvedChecks,
+  writePrivateConfig,
+} from "../src/config/layers.ts";
+import { requireV2Publish } from "../src/publish/tasks.ts";
 import { addProject } from "../src/config/projects.ts";
 import { EnvironmentStore } from "../src/environments/store.ts";
 import { resolveTarget } from "../src/local-orchestrator/target.ts";
@@ -86,7 +93,10 @@ import {
   conciergeFailure,
   recordWorkplaceCheckConfiguration,
 } from "../spike/local-orchestrator/concierge.ts";
-import { userStateDirectory } from "../src/local-orchestrator/claude-config.ts";
+import {
+  loadClaudeConfig,
+  userStateDirectory,
+} from "../src/local-orchestrator/claude-config.ts";
 import { createSecretScreen } from "../src/secret-file.ts";
 import {
   conciergeContainmentFingerprint,
@@ -113,6 +123,7 @@ test("Workplace records configured Checks and continues when the evidence write 
             argv: ["bun", "test"],
             where: "verification-vm",
             mode: "gate",
+            inputs: ["package.json"],
             when: ["before-pr"],
           },
         ],
@@ -1782,17 +1793,56 @@ for (const drainTimesOut of [false, true])
         const stop = new AbortController();
         let sessionId: string | undefined;
         let runnerDrain: Promise<void> | undefined;
+        writePrivateConfig(
+          join(target.configDirectory, "local.json"),
+          configRoot(target.env),
+          {
+            version: 1,
+            workflow: "v2",
+            publish: { enabled: true },
+            checks: {
+              definitions: [
+                {
+                  name: "unit",
+                  argv: ["fixture-check"],
+                  where: "verification-vm",
+                  mode: "gate",
+                  when: ["before-ai-review"],
+                  inputs: ["scripts/check.sh"],
+                },
+              ],
+            },
+          },
+        );
+        const layers = loadConfig(target.env, target.configDirectory);
+        const effective = loadClaudeConfig(
+          target.env,
+          target.configDirectory,
+          undefined,
+          layers,
+        );
+        assert.equal(layers.config.verification, undefined);
+        assert.equal(resolvedChecks(layers)?.definitions[0]?.name, "unit");
+        requireV2Publish(
+          layers.config.workflow === "v2",
+          layers.config.verification ?? resolvedChecks(layers),
+          effective.config.publish,
+        );
+        const { checks: _checks, ...configWithoutChecks } = effective.config;
         const running = startConcierge(
           {
             store,
-            config: { version: 1, workflow: "v2", publish: { enabled: true } },
+            config: drainTimesOut ? configWithoutChecks : effective.config,
+            checkConfiguration: {
+              gitDir: join(target.directory, "repository.git"),
+              readLocal: () => ({ checks: layers.local.checks }),
+            },
             createLiveBase: ({ publish: _publish, ...liveOptions }) =>
               new LiveBase(liveOptions),
             baseImage: ALPINE_3_23.reference,
             auth,
             install,
             snapshot: snapshotConciergeRepo,
-            verification: { command: { argv: ["verify"], timeoutMs: 1000 } },
             hostCheckPaths: {
               agentHome: target.directory,
               auditRoot: target.directory,

@@ -27,6 +27,7 @@ import {
   v2CheckApprovalRequest,
   type V2Task,
   v2HeldMerge,
+  v2LegacyVerificationReviewRules,
   v2MergeApproval,
   v2PublishReady,
   workflowSchema,
@@ -2428,8 +2429,7 @@ export class OrchestratorStore {
         ) {
           const checkVersion =
             evidence?.configVersion === current.configVersion &&
-            (!evidence.approvalRequired ||
-              evidence.reviewRuleVersion === reviewRulesVersion)
+            evidence.reviewRuleVersion === reviewRulesVersion
               ? state.checkDigest
               : null;
           // The legacy verification suite is not used by configured Checks.
@@ -2439,8 +2439,16 @@ export class OrchestratorStore {
         return { checkVersion: null, reviewRulesVersion };
       }
     }
+    const legacy = this.#readV2CheckVersions?.() ?? { checkVersion: null };
+    const checkedUnder = this.workflowRead((db) =>
+      v2LegacyVerificationReviewRules(db, state),
+    );
     return {
-      ...(this.#readV2CheckVersions?.() ?? { checkVersion: null }),
+      ...legacy,
+      ...(checkedUnder &&
+        checkedUnder !== reviewRulesVersion && {
+          checkVersion: null,
+        }),
       reviewRulesVersion,
     };
   }
@@ -2669,6 +2677,8 @@ export class OrchestratorStore {
             checkDefinitionVersion: checkApproval.checkDefinitionVersion,
             reviewRuleVersion: checkApproval.reviewRuleVersion,
           },
+          ...(action === "approve-checks" &&
+            checkApproval.inputPatchOmitted && { inputPatchDisplayed: false }),
         }),
         ...observed,
         ...(note !== undefined && { instructionDigest: contentDigest(note) }),
@@ -2759,7 +2769,17 @@ export class OrchestratorStore {
       });
     if (stage === "merge-queue" && current.holdReason === "approval-stale") {
       const versions = this.v2MergeVersions(current);
-      const recheck = !v2ChecksCurrent(db, current, versions);
+      const approvedReviewRules = db
+        .query<{ version: string | null }>(
+          `SELECT json_extract(data, '$.reviewRulesVersion') AS version
+           FROM events WHERE subject_id = ? AND kind = 'task.operator-action'
+             AND json_extract(data, '$.action') = 'approve'
+           ORDER BY rowid DESC LIMIT 1`,
+        )
+        .get(taskId)?.version;
+      const recheck =
+        !v2ChecksCurrent(db, current, versions) ||
+        approvedReviewRules !== versions.reviewRulesVersion;
       if (recheck) {
         const legacy = this.#readV2CheckVersions?.();
         audit.append("task.verification-pinned", "task", taskId, {

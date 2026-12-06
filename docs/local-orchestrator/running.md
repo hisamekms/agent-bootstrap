@@ -2169,8 +2169,12 @@ holds at `no-gates`.
 
 A change to Check definitions or declared grading inputs holds the Task at
 `check-approval-required`. The Workplace Task detail and the operator CLI show
-the definitions before and after the change, the grading-input paths, and a
-bounded patch of the grading-input changes.
+the definitions before and after the change, the grading-input paths, and the
+full patch when it fits the display limit. Patches over 32 KiB are omitted from
+the approval display and approved by digest. The approval audit then records
+`inputPatchDisplayed: false`. If the combined evidence exceeds 256 KiB, the
+request keeps the binding and digests and flags the omitted details. Review
+omitted changes against the pinned base and head shown in Workplace.
 A terminal on stdin and stdout is required for these CLI actions.
 
 ```sh
@@ -2182,12 +2186,23 @@ Approval binds the base, candidate head, effective Check and grading-input
 digest, and review-rule version. Rejection returns the candidate to
 implementation and spends one round trip. If the displayed approval request
 becomes stale, use `task-resume` to reevaluate the pinned candidate. Resuming
-stale publish approval returns to Check when grading evidence changed and to AI
-review when only review rules changed. A stale CheckApproval requires another
-Check stage.
+stale publish approval returns to Check when grading evidence or the review
+rules changed. A change to the review rules before AI review also reruns the
+gates. If the candidate still requires CheckApproval, the operator approves
+the new binding before the gates run.
+
+The `configureV2MergeVersions` update may put v2 Tasks already in the merge
+queue on an `approval-stale` hold. Resume the Task to refresh its evidence
+and review.
+
+Every verification-VM gate must declare a nonempty `inputs` list, including
+its launcher scripts and test selection. Undeclared callees, including
+scripts, tests, and symlink targets, use the candidate's version. Changes to
+those callees go undetected by CheckApproval.
 
 Verification-VM Checks run offline. A required host Check holds the Task at
-`host-check-required`. Host advisory Checks are recorded as skipped, and the
-VM gates still determine the result. Use the Task status to see the hold reason.
+`host-check-required`. A later PR will wire host Check execution into the v2
+Check stage. Host advisory Checks are recorded as skipped, and the VM gates
+still determine the result.
 With workflow v1 configured, unfinished v2 Tasks eligible to run are held at
 `workflow-v1-configured`.

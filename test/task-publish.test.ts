@@ -15,7 +15,10 @@ import {
   localGit,
   taskBranch,
 } from "../src/local-orchestrator/tasks.ts";
-import { finishCheckRun } from "../src/local-orchestrator/workflow-store.ts";
+import {
+  finishCheckRun,
+  saveV2CheckEvidence,
+} from "../src/local-orchestrator/workflow-store.ts";
 import {
   normalizePublishMergedAt,
   PublishError,
@@ -1598,6 +1601,79 @@ for (const action of ["accept-merged", "close-as-withdrawn"] as const) {
   });
 }
 
+test("the CLI displays the full Check approval patch or warns before confirmation", async () => {
+  using f = fixture();
+  const patch = `--- a/docs/check.ts\n+++ b/docs/check.ts\n+${"a".repeat(6000)}\n+tail \u202e\u001b\n`;
+  for (const inputPatch of [patch, null]) {
+    const held = f.store.transitionV2Task(f.taskId, f.stage().revision, {
+      stage: "check",
+      reason: "check-approval-required",
+      holdReason: "check-approval-required",
+      baseMainCommit: main,
+      candidateCommit: candidate,
+    });
+    assert.ok(held);
+    const { revision } = held;
+    f.store.workflowWrite((db) =>
+      saveV2CheckEvidence(db, f.taskId, revision, "approval", {
+        revision,
+        base: main,
+        head: candidate,
+        configVersion: digest,
+        checkDefinitionVersion: checkVersion,
+        reviewRuleVersion: digest,
+        definitionDiff: null,
+        definitionDiffOmitted: inputPatch === null,
+        inputsChanged: ["docs/check.ts"],
+        inputsOmitted: 0,
+        inputPatch,
+        inputPatchOmitted: inputPatch === null,
+      }),
+    );
+    for (const json of [false, true]) {
+      let stdout = "";
+      let serialized = "";
+      let prompted = false;
+      const code = await runCli(
+        ["--db", f.filename, "task-review", f.taskId, "approve-checks"],
+        {
+          stdin: process.stdin,
+          stdout: { write: (line) => (stdout += line) },
+          stderr: { write() {} },
+          ...(json && { json: (value: string) => (serialized = value) }),
+          isTTY: true,
+          prompt() {
+            prompted = true;
+            return "cancel";
+          },
+        },
+        f.root,
+      );
+      assert.equal(code, 1);
+      assert.ok(prompted);
+      if (json) {
+        assert.equal(
+          JSON.parse(serialized).checkApproval.inputPatch,
+          inputPatch,
+        );
+        assert.ok(
+          !serialized.includes("\u202e") && !serialized.includes("\u001b"),
+        );
+      }
+      if (inputPatch === null) {
+        assert.match(stdout, /grading input diff exceeds the display limit/);
+        assert.match(stdout, /Inspect the pinned changes in Workplace/);
+        assert.match(stdout, /Check definition diff exceeds the display limit/);
+      } else if (!json) {
+        assert.ok(
+          stdout.includes(inputPatch.replace("\u202e\u001b", "\\u202e\\u001b")),
+        );
+        assert.ok(!stdout.includes("\u202e") && !stdout.includes("\u001b"));
+      }
+    }
+  }
+});
+
 test("merge timestamps are normalized and invalid or oversized inputs are refused", () => {
   assert.equal(
     normalizePublishMergedAt("2026-12-07T09:30:00+09:00"),
@@ -1655,7 +1731,7 @@ test("an old merge observation authorization does not start the reconciliation d
   assert.equal(f.stage().holdReason, null);
 });
 
-test("resuming stale review rules returns an open PR candidate to AI review", async () => {
+test("resuming stale review rules returns an open PR candidate to Check", async () => {
   using f = fixture();
   f.ready();
   const publisher = f.publisher();
@@ -1667,9 +1743,10 @@ test("resuming stale review rules returns an open PR candidate to AI review", as
   assert.equal(f.stage().holdReason, "approval-stale");
   f.action("resume");
   assert.partialDeepStrictEqual(f.stage(), {
-    stage: "ai-review",
+    stage: "check",
     candidateCommit: candidate,
     holdReason: null,
+    checkDigest: null,
   });
   assert.throws(() => f.action("approve"), { code: "invalid-transition" });
 });

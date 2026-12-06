@@ -4873,7 +4873,10 @@ function v2RealGitCase(configured: boolean) {
     const original = git("rev-parse", "HEAD");
     store.configureWorkflow("v2");
     store.setScopeGrowth("off", "cli");
-    const goalId = goal(store);
+    const goalId = goal(store, undefined, "base", "Goal", undefined, {
+      ...budgets,
+      maxRetries: 1,
+    });
     const taskId = store.nextStartableV2Task()!.taskId;
     const branch = taskBranch(taskId);
 
@@ -5035,6 +5038,7 @@ function v2RealGitCase(configured: boolean) {
                         mode: "gate",
                         when: ["before-ai-review"],
                         argv: ["fixture-check"],
+                        inputs: ["package.json"],
                       },
                     ],
                   },

@@ -6539,6 +6539,84 @@ test("Workplace Goal attention and Task detail confirm an offered retry override
   );
 });
 
+test("Workplace escapes Check definition diff controls and displays evidence limits", async (t) => {
+  const { elements, click } = hostDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const id = "task-G1-8";
+  const getTask = methods["task.get"];
+  const task = getTask({ id });
+  const held = task.workflow!;
+  const changed = (argument: string) => ({
+    v: 1,
+    protectedPaths: [],
+    definitions: [
+      {
+        name: "grading",
+        when: ["before-ai-review" as const],
+        where: "verification-vm" as const,
+        argv: ["run-check", argument],
+        needs: [],
+        mode: "gate" as const,
+        slots: 1,
+        flaky: "none" as const,
+      },
+    ],
+  });
+  methods["task.get"] = (params) =>
+    params.id === id
+      ? {
+          ...task,
+          workflow: {
+            ...held,
+            stage: "check",
+            holdReason: "check-approval-required",
+            checkApproval: {
+              base: "a".repeat(40),
+              head: "b".repeat(40),
+              configVersion: "c".repeat(64),
+              reviewRuleVersion: "d".repeat(64),
+              checkDefinitionVersion: "e".repeat(64),
+              revision: held.revision,
+              definitionDiff: {
+                before: changed("before\u202e"),
+                after: changed("after\u2066"),
+              },
+              inputsChanged: ["checks.ts"],
+              inputsOmitted: 0,
+              inputPatch: null,
+              inputPatchOmitted: true,
+            },
+          },
+        }
+      : getTask(params);
+  const host = createHostPanel({
+    socket: { readyState: 1 },
+    async request<M extends keyof Methods>(
+      method: M,
+      params: Methods[M]["params"],
+    ) {
+      return methods[method](params);
+    },
+  } as unknown as WorkplaceChannel);
+  host.connect();
+  elements.get("tab-goals")!.dispatchEvent(new Event("click"));
+  await settle();
+  const goals = elements.get("goal-content")!;
+  click(task.goalId, goals);
+  await settle();
+  click(id, goals);
+  await settle();
+
+  const situation = openWorkFold(goals, `task-record:${id}`);
+  assert.match(situation.visibleText, /before\\u202e/);
+  assert.match(situation.visibleText, /after\\u2066/);
+  assert.doesNotMatch(situation.visibleText, /[\u202e\u2066]/);
+  assert.match(situation.visibleText, /採点入力の差分が表示上限を超えました/);
+});
+
 async function mountReviewFailure(
   t: TestContext,
   initialFindings: ReviewFindings,

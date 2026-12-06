@@ -21,6 +21,7 @@ const check = {
   where: "verification-vm",
   when: ["before-ai-review"],
   mode: "gate",
+  inputs: ["package.json"],
 };
 const host = {
   name: "e2e",
@@ -371,7 +372,7 @@ test("the Check digest is independent of set and definition order and covers eve
     when: ["before-pr"],
     needs: ["db"],
     triggers: ["a/"],
-    inputs: ["package.json"],
+    inputs: ["scripts/test.sh"],
     slots: 2,
     flaky: "retry-once",
     mode: "advisory",
@@ -449,4 +450,22 @@ test("rejects merged Check config that cannot fit the journal's 64 KiB definitio
     () => resolveChecks(undefined, local),
     invalid("checks.definitions"),
   );
+});
+
+test("Verification VM gates require nonempty declared grading inputs in both layers", () => {
+  const { inputs: _, ...withoutInputs } = check;
+  for (const layer of ["approved", "local"] as const) {
+    for (const definition of [withoutInputs, { ...check, inputs: [] }]) {
+      assert.throws(
+        () => parseChecksConfig({ definitions: [definition] }, layer),
+        invalid("checks.definitions[0].inputs"),
+      );
+    }
+    assert.doesNotThrow(() =>
+      parseChecksConfig(
+        { definitions: [{ ...withoutInputs, mode: "advisory" }] },
+        layer,
+      ),
+    );
+  }
 });

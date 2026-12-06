@@ -5438,6 +5438,12 @@ function checkApprovalControls(
   const request = task.workflow?.checkApproval;
   if (!request) {
     const hold = task.workflow?.holdReason;
+    if (hold === "host-check-required")
+      return textElement(
+        "p",
+        "ホストでの検査が必要です。実行機能は後続の PR で追加されます。",
+        "meta",
+      );
     return hold && task.workflow?.stage === "check"
       ? textElement("p", `検査を保留中 (${hold})`, "meta")
       : undefined;
@@ -5464,6 +5470,8 @@ function checkApprovalControls(
         });
     }),
   );
+  const displayDiff = (text: string) =>
+    text.split("\n").map(escapeTerminalControls).join("\n");
   return group(
     "section",
     "card stack",
@@ -5477,14 +5485,17 @@ function checkApprovalControls(
           textElement("h4", "変更前の検査定義"),
           textElement(
             "pre",
-            JSON.stringify(request.definitionDiff.before, null, 2),
+            displayDiff(JSON.stringify(request.definitionDiff.before, null, 2)),
           ),
           textElement("h4", "変更後の検査定義"),
           textElement(
             "pre",
-            JSON.stringify(request.definitionDiff.after, null, 2),
+            displayDiff(JSON.stringify(request.definitionDiff.after, null, 2)),
           ),
         ]
+      : []),
+    ...(request.definitionDiffOmitted
+      ? [textElement("p", "検査定義の差分が表示上限を超えました", "meta")]
       : []),
     ...(request.inputsChanged.length
       ? [
@@ -5498,16 +5509,8 @@ function checkApprovalControls(
           ),
         ]
       : []),
-    ...(request.inputPatch
-      ? [
-          textElement(
-            "pre",
-            request.inputPatch
-              .split("\n")
-              .map(escapeTerminalControls)
-              .join("\n"),
-          ),
-        ]
+    ...(request.inputPatch !== null
+      ? [textElement("pre", displayDiff(request.inputPatch))]
       : []),
     ...(request.inputPatchOmitted
       ? [textElement("p", "採点入力の差分が表示上限を超えました", "meta")]
