@@ -7,7 +7,7 @@ import type {
   pinnedCheckConfiguration,
 } from "./check-approval.ts";
 import { createHash, randomUUID } from "node:crypto";
-import { stages, type Stage } from "./conductor.ts";
+import { classifyConductorHold, stages, type Stage } from "./conductor.ts";
 import {
   CHECK_CONFIG_BYTES,
   CHECK_MODES,
@@ -31,6 +31,15 @@ import {
   string,
   verificationStepName,
 } from "./model.ts";
+import {
+  accountRecoveryAttempt,
+  assessRecoveryBudget,
+  sameRecoveryCause,
+  type RecoveryAttempt,
+  type StopReason,
+  type TaskRecoveryBudget,
+  type TaskRecoverySnapshot,
+} from "./stop-reasons.ts";
 import type { Connection } from "./store.ts";
 
 export const WORKFLOWS = ["v1", "v2"] as const;
@@ -270,6 +279,9 @@ type WorkflowEvent =
   | "task.work-session-withheld"
   | "task.checks-passed"
   | "task.verification-pinned"
+  | "task.recovery-attempt"
+  | "task.recovery-exhausted"
+  | "task.recovery-wait-finished"
   | "task.stage-started"
   | "task.stage-changed"
   | "task.operator-action"
@@ -740,7 +752,137 @@ export interface V2Task extends TaskStageFields {
 
 export type V2TaskChange = {
   [K in keyof TaskStageFields]?: TaskStageFields[K] | undefined;
-} & { stage: Stage; reason: string };
+} & {
+  stage: Stage;
+  reason: string;
+  recoveryWait?: RecoveryWait;
+  stop?: StopReason;
+};
+
+export type RecoveryWait = {
+  readonly startedAtMs: number;
+  readonly stop: Extract<StopReason, { kind: "recoverable" }>;
+  readonly retryFields?: Pick<V2TaskChange, "journalAttempt">;
+};
+
+export function v2RecoveryWait(
+  db: Connection,
+  task: V2Task,
+): RecoveryWait | null {
+  const row = db
+    .query<{ wait: string | null }>(
+      `SELECT json_extract(data, '$.recoveryWait') AS wait
+       FROM events WHERE subject_kind = 'task' AND subject_id = ?
+       AND kind = 'task.stage-changed' ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get(task.taskId);
+  return row?.wait ? (JSON.parse(row.wait) as RecoveryWait) : null;
+}
+
+export function v2RecoverySnapshot(
+  db: Connection,
+  taskId: string,
+): TaskRecoverySnapshot | null {
+  const row = db
+    .query<{ data: string }>("SELECT data FROM v2_recovery WHERE task_id = ?")
+    .get(taskId);
+  return row ? (JSON.parse(row.data) as TaskRecoverySnapshot) : null;
+}
+
+export function v2RecordedRecoveryUsage(db: Connection, taskId: string) {
+  return db
+    .query<{ attempts: number; elapsedMs: number }>(
+      `
+    SELECT json_extract(data, '$.attempts') AS attempts,
+           json_extract(data, '$.elapsedMs') AS elapsedMs
+    FROM events WHERE subject_kind = 'task' AND subject_id = ?
+      AND kind IN ('task.recovery-attempt', 'task.recovery-wait-finished', 'task.recovery-exhausted')
+      AND json_type(data, '$.elapsedMs') = 'integer'
+    ORDER BY rowid DESC LIMIT 1
+  `,
+    )
+    .get(taskId);
+}
+
+function saveRecovery(
+  db: Connection,
+  taskId: string,
+  snapshot: TaskRecoverySnapshot,
+) {
+  db.query(
+    `INSERT INTO v2_recovery (task_id, data) VALUES (?, ?)
+    ON CONFLICT(task_id) DO UPDATE SET data = excluded.data`,
+  ).run(taskId, canonicalJson(snapshot));
+}
+
+/** Call in the transaction that authorizes the recovery action. */
+export function recordV2RecoveryAttempt(
+  db: Connection,
+  audit: WorkflowAudit,
+  taskId: string,
+  budget: TaskRecoveryBudget,
+  attempt: RecoveryAttempt,
+  now: number,
+) {
+  const snapshot = v2RecoverySnapshot(db, taskId) ?? {
+    startedAtMs: now,
+    pausedMs: 0,
+    attempts: [],
+  };
+  const sameCause = snapshot.attempts.some(({ cause }) =>
+    sameRecoveryCause(cause, attempt.cause),
+  );
+  const result = accountRecoveryAttempt(budget, snapshot, attempt, now);
+  audit.append(
+    result.ok ? "task.recovery-attempt" : "task.recovery-exhausted",
+    "task",
+    taskId,
+    {
+      ...attempt,
+      ...result.usage,
+      sameCause,
+      budget,
+    },
+  );
+  saveRecovery(db, taskId, result.ok ? result.snapshot : snapshot);
+  return result;
+}
+
+export function finishV2RecoveryWait(
+  db: Connection,
+  audit: WorkflowAudit,
+  taskId: string,
+  wait: RecoveryWait,
+  now: number,
+  budget: TaskRecoveryBudget,
+  result: "resume" | "human",
+) {
+  const snapshot = v2RecoverySnapshot(db, taskId);
+  const pausedMs = Math.max(0, now - wait.startedAtMs);
+  const updated = snapshot && {
+    ...snapshot,
+    pausedMs:
+      snapshot.pausedMs +
+      Math.max(0, now - Math.max(wait.startedAtMs, snapshot.startedAtMs)),
+  };
+  if (updated) saveRecovery(db, taskId, updated);
+  audit.append("task.recovery-wait-finished", "task", taskId, {
+    result,
+    pausedMs,
+    ...(updated && assessRecoveryBudget(budget, updated, now)),
+  });
+}
+
+export function waitingV2TaskIds(db: Connection) {
+  return db
+    .query<{ taskId: string }>(
+      `SELECT s.task_id AS taskId FROM task_stages s
+      JOIN goals g ON g.id = s.goal_id AND g.status = 'active'
+      WHERE s.hold_reason IN ('transient-stage-retry', 'rate-limit', 'host-network-outage')
+      ORDER BY s.updated_at, s.task_id`,
+    )
+    .all();
+}
 
 export function v2Task(db: Connection, taskId: string): V2Task | null {
   return db
@@ -854,6 +996,10 @@ export function boundV2CheckApprovalRequest(
 
 // Additive storage for bounded approval displays and revise inputs.
 export const checkEvidenceSchema = `
+  CREATE TABLE IF NOT EXISTS v2_recovery (
+    task_id TEXT PRIMARY KEY REFERENCES task_stages(task_id) ON DELETE CASCADE,
+    data TEXT NOT NULL CHECK(json_valid(data))
+  ) STRICT;
   CREATE TABLE IF NOT EXISTS v2_check_evidence (
     task_id TEXT NOT NULL REFERENCES task_stages(task_id),
     revision INTEGER NOT NULL CHECK (revision >= 0),
@@ -1299,13 +1445,26 @@ function auditStage(
   from: Stage | null,
   task: V2Task,
   reason: string,
+  recoveryWait?: RecoveryWait,
+  stop?: StopReason,
 ) {
+  const classified =
+    stop ??
+    recoveryWait?.stop ??
+    classifyConductorHold(
+      task.holdReason,
+      task.stage,
+      from,
+      Date.parse(audit.at),
+    );
   audit.append("task.stage-changed", "task", task.taskId, {
     from,
     to: task.stage,
     revision: task.revision,
     reason,
     ...(task.holdReason !== null && { hold: task.holdReason }),
+    ...(classified && { stop: classified }),
+    ...(recoveryWait && { recoveryWait }),
     roundTrips: task.roundTrips,
     collisions: task.collisions,
     attempt: task.journalAttempt,
@@ -1451,7 +1610,14 @@ export function transitionV2Task(
     revision: revision + 1,
     updatedAt: audit.at,
   };
-  auditStage(audit, current.stage, task, reason);
+  auditStage(
+    audit,
+    current.stage,
+    task,
+    reason,
+    change.recoveryWait,
+    change.stop,
+  );
   const { changes } = db
     .query(
       `UPDATE task_stages SET stage = ?, hold_reason = ?, branch = ?, base_main_commit = ?,

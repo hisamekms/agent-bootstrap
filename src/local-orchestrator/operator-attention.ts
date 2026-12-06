@@ -183,7 +183,7 @@ export const workerPathRulesTooLargeReason =
  * Every known Task failure code. prompt-too-large stays for past records even
  * after the launch limit changes.
  */
-export const failureGuides: ReadonlyMap<string, FailureGuide> = new Map([
+const guides = new Map<string, FailureGuide>([
   // Change the Task: the same content fails the same way.
   [
     "prompt-too-large",
@@ -894,6 +894,58 @@ export const failureGuides: ReadonlyMap<string, FailureGuide> = new Map([
     }),
   ],
 ]);
+
+for (const [code, label, why] of [
+  [
+    "task-budget",
+    "回復の総予算を使い切った",
+    "Task の自動回復で試行回数か経過時間の上限に達しました。",
+  ],
+  [
+    "stage-retry-limit",
+    "段階の再試行上限に達した",
+    "同じ段階を自動でやり直せる上限に達しました。",
+  ],
+  [
+    "checkpoint-limit",
+    "チェックポイントの上限に達した",
+    "この実装の往復で保存できるチェックポイントを使い切りました。",
+  ],
+  [
+    "journal-attempt-limit",
+    "作業履歴の試行上限に達した",
+    "Task の作業履歴に新しい試行を作れる上限に達しました。",
+  ],
+  [
+    "interrupted-limit",
+    "中断からの回復上限に達した",
+    "作業が繰り返し中断されたため保留しています。",
+  ],
+  [
+    "authentication-failed",
+    "認証に失敗した",
+    "ホストの認証を確認してください。",
+  ],
+  [
+    "rate-limit",
+    "利用上限に達した",
+    "再開できる時刻を確かめられなかったか、待機の期限を過ぎました。",
+  ],
+  [
+    "host-network-outage",
+    "ホストの通信障害",
+    "待機の期限を過ぎました。ホストの通信を確認してください。",
+  ],
+  [
+    "transient-stage-retry",
+    "段階の再試行を待っている",
+    "ホストが通信障害を確認しました。待機中は VM の枠を返しています。",
+  ],
+] as const) {
+  guides.set(code, guide({ label, fix: "investigate", summary: label, why }));
+}
+
+export const failureGuides: ReadonlyMap<string, FailureGuide> = guides;
 
 const unknownGuide = guide({
   label: "実行エラー",

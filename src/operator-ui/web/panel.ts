@@ -5439,6 +5439,25 @@ function checkApprovalControls(
   channel: OperatorRequest,
   refresh: () => void,
 ) {
+  const wait = task.workflow?.recoveryWait;
+  if (wait) {
+    const { condition, deadlineMs } = wait.stop;
+    return group(
+      "section",
+      "card stack",
+      sectionTitle("自動再開を待っています"),
+      facts([
+        ["待機開始", new Date(wait.startedAtMs).toLocaleString()],
+        [
+          "再開条件",
+          condition.kind === "time"
+            ? new Date(condition.retryAtMs).toLocaleString()
+            : "ホストが通信の復旧を確認",
+        ],
+        ["待機期限", new Date(deadlineMs).toLocaleString()],
+      ]),
+    );
+  }
   const request = task.workflow?.checkApproval;
   if (!request) {
     const hold = task.workflow?.holdReason;
@@ -5448,9 +5467,28 @@ function checkApprovalControls(
         "ホストでの検査が必要です。実行機能は後続の PR で追加されます。",
         "meta",
       );
-    return hold && task.workflow?.stage === "check"
-      ? textElement("p", `検査を保留中 (${hold})`, "meta")
-      : undefined;
+    if (!hold) return;
+    const guide = failureGuide(hold);
+    const message = textElement(
+      "p",
+      `${guide.summary} (${hold})。 ${guide.why}`,
+      "meta",
+    );
+    const usage = task.workflow?.recoveryUsage;
+    if (!usage || (hold !== "task-budget" && hold !== "stage-retry-limit"))
+      return message;
+    return group(
+      "section",
+      "card stack",
+      message,
+      facts([
+        ["自動回復の試行回数", usage.attempts.toLocaleString()],
+        [
+          "自動回復の経過時間",
+          `${Math.floor(usage.elapsedMs / 1_000).toLocaleString()} 秒`,
+        ],
+      ]),
+    );
   }
   const feedback = textElement("p", "", "meta");
   feedback.setAttribute("role", "status");

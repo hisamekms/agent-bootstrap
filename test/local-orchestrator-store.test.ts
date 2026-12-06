@@ -5845,6 +5845,7 @@ test("v2 stage rows enforce stage invariants and transition by revision", () => 
         attempt: 0,
         base: baseMainCommit,
         candidate: "b".repeat(64),
+        stop: { kind: "human-only", code: "human-review" },
       },
       {
         from: "plan",

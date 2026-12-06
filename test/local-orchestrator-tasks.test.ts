@@ -4989,7 +4989,7 @@ function v2RealGitCase(configured: boolean) {
                 .listEvents({ subjectId: taskId, limit: 2 })
                 .some(({ kind }) => kind === "check.vm-authorized"),
             );
-            if (++verificationRuns <= 2)
+            if (++verificationRuns <= 3)
               return {
                 id: "fixture",
                 outcome: "failed",
@@ -5006,7 +5006,7 @@ function v2RealGitCase(configured: boolean) {
               },
             };
           }
-          if (++verificationRuns === 1) return { id: id!, outcome: "failed" };
+          if (++verificationRuns <= 3) return { id: id!, outcome: "failed" };
           return {
             id: id!,
             outcome: "ok",
@@ -5092,13 +5092,21 @@ function v2RealGitCase(configured: boolean) {
       assert.equal(store.v2Task(taskId)?.holdReason, null);
       await conductor.tick();
     }
+    // Check infrastructure failures retry inside the Task recovery budget.
+    for (
+      let retry = 0;
+      retry < 8 && store.v2Task(taskId)?.holdReason === null;
+      retry++
+    )
+      await conductor.tick();
     const checkHold = store.v2Task(taskId)!;
     assert.equal(checkHold.stage, "check");
-    assert.equal(checkHold.holdReason, "verification-infrastructure");
+    assert.equal(checkHold.holdReason, "stage-retry-limit");
+    assert.equal(checkHold.journalAttempt, 2);
     assert.equal(
       store.resumeV2Task(taskId, checkHold.revision, "operator-ui")
         ?.journalAttempt,
-      1,
+      3,
     );
     await conductor.tick();
     assert.equal(store.v2Task(taskId)?.stage, "ai-review");
@@ -5108,7 +5116,7 @@ function v2RealGitCase(configured: boolean) {
     assert.equal(
       store.resumeV2Task(taskId, reviewHold.revision, "operator-ui")
         ?.journalAttempt,
-      2,
+      4,
     );
     await conductor.tick();
     assert.partialDeepStrictEqual(store.v2Task(taskId), {
@@ -5121,7 +5129,8 @@ function v2RealGitCase(configured: boolean) {
       "Executor",
       "Verification",
       "Verification",
-      ...(configured ? ["Verification"] : []),
+      "Verification",
+      "Verification",
       "Reviewer",
       "Reviewer",
     ]);
@@ -5136,9 +5145,8 @@ function v2RealGitCase(configured: boolean) {
       [
         { commit: implemented.candidateCommit, rerun: 0 },
         { commit: implemented.candidateCommit, rerun: 1 },
-        ...(configured
-          ? [{ commit: implemented.candidateCommit, rerun: 1 }]
-          : []),
+        { commit: implemented.candidateCommit, rerun: 1 },
+        { commit: implemented.candidateCommit, rerun: 1 },
       ],
     );
     const grants = new Map<string, string[]>(
@@ -5182,7 +5190,7 @@ function v2RealGitCase(configured: boolean) {
     assert.partialDeepStrictEqual(
       (
         await new IntegrationJournal(
-          join(directory, "integrations", taskId, "v2-2"),
+          join(directory, "integrations", taskId, "v2-4"),
           taskId,
         ).read()
       ).find(({ kind }) => kind === "review.authorized"),

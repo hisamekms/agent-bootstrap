@@ -9,6 +9,9 @@ import { goalAcceptanceTask, type NextTaskSource } from "./next-task.ts";
 import {
   beginCheckRun,
   beginV2Stage,
+  v2RecoveryWait,
+  v2RecordedRecoveryUsage,
+  waitingV2TaskIds,
   completeV2Goal,
   goalWorkflow,
   initV2Task,
@@ -2533,11 +2536,15 @@ export class OrchestratorStore {
       const state = v2Task(db, this.#taskId(identifier(taskId)));
       const mergedObservation = state && v2HeldMerge(db, state);
       const checkApproval = state && v2CheckApprovalRequest(db, state);
+      const recoveryWait = state && v2RecoveryWait(db, state);
+      const recoveryUsage = state && v2RecordedRecoveryUsage(db, state.taskId);
       return (
         state && {
           ...state,
           ...(mergedObservation && { mergedObservation }),
           ...(checkApproval && { checkApproval }),
+          ...(recoveryWait && { recoveryWait }),
+          ...(recoveryUsage && { recoveryUsage }),
           ...(state.stage === "merge-queue" && {
             mergeReady:
               !state.holdReason &&
@@ -2658,6 +2665,7 @@ export class OrchestratorStore {
       if (
         action === "resume" &&
         (!state.holdReason ||
+          v2RecoveryWait(db, state) ||
           (state.stage === "check" &&
             ["credential-leak", "scan-incomplete"].includes(state.holdReason)))
       )
@@ -2849,6 +2857,16 @@ export class OrchestratorStore {
         startableV2TaskIds(db, this.#maxActiveTasksPerGoal),
       );
     });
+  }
+
+  waitingV2Tasks() {
+    return this.workflowRead((db) =>
+      waitingV2TaskIds(db).flatMap(({ taskId }) => {
+        const state = v2Task(db, taskId);
+        const wait = state && v2RecoveryWait(db, state);
+        return state && wait ? [{ state, wait }] : [];
+      }),
+    );
   }
 
   nextRetryableV2Plan(before: string) {

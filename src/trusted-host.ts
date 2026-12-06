@@ -73,8 +73,14 @@ import type {
   ResearchStandbyDiscardReason,
   SandboxBindingInput,
   SecretLeakSink,
+  SqliteAudit,
 } from "./audit.ts";
 import type { EgressGatewayOptions } from "./egress-gateway.ts";
+import {
+  classifyTransientFailure,
+  readTransientNetworkEvidence,
+  type TransientFailure,
+} from "./transient-failure.ts";
 import {
   SECRET_FILE_DEADLINE_MS,
   CONCIERGE_SECRET_DEADLINE_MS,
@@ -177,6 +183,11 @@ type ConciergeCleanup = {
   recovery?: Promise<boolean>;
 };
 
+type NetworkTransient = Extract<
+  TransientFailure,
+  { kind: "network-transient" }
+>;
+
 type RunFailureCode = ClaudeFailureCode | CodexFailureCode;
 
 type Outcome = NonNullable<AuditInput["outcome"]>;
@@ -206,6 +217,7 @@ export interface WorkerRun {
   readonly workSession?: Uint8Array;
   readonly id: string;
   readonly outcome: Outcome;
+  readonly networkTransient?: NetworkTransient;
   readonly artifacts?: CollectedArtifacts;
   readonly code?: RunFailureCode;
   readonly failure?: ActorFailure;
@@ -231,6 +243,7 @@ export interface ReviewerPlan {
 export interface ReviewerRun {
   readonly id: string;
   readonly outcome: Outcome;
+  readonly networkTransient?: NetworkTransient;
   readonly response?: Uint8Array;
   readonly code?: RunFailureCode;
   readonly failure?: ActorFailure;
@@ -368,6 +381,7 @@ type InvocationCollection = Pick<
   Pick<VerificationPlan, "captureFailureTail" | "captureCheckResult">;
 
 export interface HostObservabilityAudit extends AuditSink {
+  readNetworkEvents?: SqliteAudit["readNetworkEvents"];
   readonly isV5Writable: boolean;
   onV5Unwritable?(listener: () => void): () => void;
   appendExecutionContext(context: ExecutionContext): void | Promise<void>;
@@ -1816,6 +1830,7 @@ export class TrustedHost {
       code,
       collectionFailed,
       actorFailure,
+      networkTransient,
       claudeMetrics,
       infrastructureFailure,
       runtimeCode,
@@ -1830,6 +1845,7 @@ export class TrustedHost {
       ...(code ? { code } : {}),
       ...(collectionFailed ? { collectionFailed } : {}),
       ...(actorFailure ? { failure: actorFailure } : {}),
+      ...(networkTransient && { networkTransient }),
       ...(claudeMetrics ? { claudeMetrics } : {}),
       ...(outcome === "ok" && artifacts ? { artifacts } : {}),
       ...(response &&
@@ -1859,6 +1875,7 @@ export class TrustedHost {
     artifacts?: CollectedArtifacts;
     collectionFailed?: true;
     actorFailure?: ActorFailure;
+    networkTransient?: NetworkTransient;
     claudeMetrics?: ClaudeActorMetrics;
     response?: Uint8Array;
     infrastructureFailure?: VerificationRun["infrastructureFailure"];
@@ -2426,6 +2443,8 @@ export class TrustedHost {
     let workSession: Uint8Array | undefined;
     let failureTail: Uint8Array | undefined;
     let actorFailure: ActorFailure | undefined;
+    let networkTransient: NetworkTransient | undefined;
+    let processEndedAtMs: number | undefined;
     let claudeMetrics: ClaudeActorMetrics | undefined;
     let cleanupFailedSandboxId: string | undefined;
     let value: unknown;
@@ -3609,6 +3628,7 @@ export class TrustedHost {
           ensureAudit,
           () => emit("process.started", { outcome: "started" }, operationId),
         ).finally(async () => {
+          processEndedAtMs = Date.now();
           clearInterval(monitor);
           try {
             if (input.researchEndpoint) {
@@ -4127,8 +4147,33 @@ export class TrustedHost {
       }
 
       if (conciergeSecret) await closeDelivery();
+      const gatewayQuarantined = gateway?.quarantined;
       // Stop egress and drain its audit writes before authorizing VM removal.
       await closeGateway();
+      if (
+        options?.taskExecution &&
+        outcome === "failed" &&
+        processEndedAtMs !== undefined &&
+        gatewayQuarantined === false &&
+        audit?.readNetworkEvents
+      ) {
+        const transient = classifyTransientFailure(
+          {
+            outcome,
+            runCode: code,
+            timedOut: false,
+            failureClass: actorFailure?.class,
+          },
+          readTransientNetworkEvidence(
+            { readNetworkEvents: audit.readNetworkEvents.bind(audit) },
+            id,
+            gatewayQuarantined,
+          ),
+          processEndedAtMs,
+        );
+        if (transient.kind === "network-transient")
+          networkTransient = transient;
+      }
       if (conciergeSecret && secretLeak) {
         await secretLeakAudit;
         report(new ClaudeRunError("credential-leak"));
@@ -4292,6 +4337,7 @@ export class TrustedHost {
         ...(collectionFailed ? { collectionFailed } : {}),
         ...(response ? { response } : {}),
         ...(actorFailure ? { actorFailure } : {}),
+        ...(networkTransient && destroyed === "ok" && { networkTransient }),
         ...(claudeMetrics ? { claudeMetrics } : {}),
         ...(infrastructureFailure ? { infrastructureFailure } : {}),
         ...(runtimeCode ? { runtimeCode } : {}),

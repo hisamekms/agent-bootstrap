@@ -24,12 +24,21 @@ export type RecoveryAttemptKind =
 export interface RecoveryAttempt {
   readonly kind: RecoveryAttemptKind;
   readonly cause: RecoveryCause;
+  readonly stageRun?: string;
+  readonly waitMs?: number;
 }
 
 export interface TaskRecoveryBudget {
   readonly maxAttempts: number;
   readonly maxElapsedMs: number;
 }
+
+export const DEFAULT_TASK_RECOVERY_BUDGET: TaskRecoveryBudget = {
+  maxAttempts: 24,
+  maxElapsedMs: 6 * 60 * 60 * 1000,
+};
+export const DEFAULT_RECOVERY_DEADLINE_MS = 30 * 60 * 1000;
+export const CHECK_INFRASTRUCTURE_RETRIES = 2;
 
 export interface TaskRecoverySnapshot {
   /** Host timestamp when automatic recovery began for this Task. */
@@ -93,11 +102,18 @@ export type BoundaryStop =
   | "credential-leak"
   | "path-violation"
   | "unauthorized-network"
+  | "scan-incomplete"
   | "vm-boundary"
   | "audit-write-failed"
   | "check-approval-required"
   | "unauthorized-external-effect"
-  | "authority-escalation";
+  | "authority-escalation"
+  | "unsafe-input-symlink"
+  | "publish-screen-blocked"
+  | "publish-audit-failed"
+  | "host-audit-unavailable"
+  | "publish-destination-changed"
+  | "publish-stale-head";
 
 type HumanStop =
   | "specification"
@@ -113,16 +129,86 @@ type BudgetStop =
   | "task-budget"
   | "round-trip-limit"
   | "collision-limit"
-  | "replan-limit";
+  | "replan-limit"
+  | "checkpoint-limit"
+  | "journal-attempt-limit"
+  | "interrupted-limit"
+  | "clean-rebase-limit";
+
+// Existing workflow codes retain their UI and operator action semantics.
+const existingHumanStops = [
+  "actor-failed",
+  "auth-required",
+  "rate-limited",
+  "config-invalid",
+  "instruction-layer-unreadable",
+  "instruction-layer-too-large",
+  "volume-quarantined",
+  "publish-poll-failed",
+  "publish-push-failed",
+  "publish-pr-failed",
+  "publish-invalid-title",
+  "publish-close-unconfirmed",
+  "approval-stale",
+  "attempt-open-failed",
+  "base-import-failed",
+  "base-unavailable",
+  "branch-collision",
+  "candidate-failed",
+  "check-config-invalid",
+  "conductor-error",
+  "no-changes",
+  "needs-scope",
+  "scope-request-unrecorded",
+  "host-error",
+  "verification-infrastructure",
+  "verification-failed",
+  "verification-unconfigured",
+  "verification-config-changed",
+  "host-check-required",
+  "timed-out",
+  "review-concern",
+  "no-gates",
+  "toolchain-profile",
+  "stale-base",
+  "mount-busy",
+  "volume-detached",
+  "env-missing",
+  "env-build-failed",
+  "env-update-disabled",
+  "env-output-collision",
+  "env-unconfigured",
+  "pr-closed",
+  "merged-unbound",
+  "publish-not-ready",
+  "rebase-empty",
+  "remote-head-mismatch",
+  "publish-remote-head-changed",
+  "foreign-head",
+  "auto-merge-enabled",
+  "withdraw-pending",
+  "workflow-v1-configured",
+  "codex-auth",
+  "publish-unavailable",
+  "publish-failed",
+] as const;
+type ExistingHumanStop = (typeof existingHumanStops)[number];
 
 const fixedStops = {
   "credential-leak": "boundary-violation",
   "path-violation": "boundary-violation",
   "unauthorized-network": "boundary-violation",
+  "scan-incomplete": "boundary-violation",
   "vm-boundary": "boundary-violation",
   "audit-write-failed": "boundary-violation",
   "check-approval-required": "boundary-violation",
   "unauthorized-external-effect": "boundary-violation",
+  "unsafe-input-symlink": "boundary-violation",
+  "publish-screen-blocked": "boundary-violation",
+  "publish-audit-failed": "boundary-violation",
+  "host-audit-unavailable": "boundary-violation",
+  "publish-destination-changed": "boundary-violation",
+  "publish-stale-head": "boundary-violation",
   "authority-escalation": "boundary-violation",
   specification: "human-only",
   "scope-change": "human-only",
@@ -136,11 +222,16 @@ const fixedStops = {
   "round-trip-limit": "budget-exhausted",
   "collision-limit": "budget-exhausted",
   "replan-limit": "budget-exhausted",
+  "checkpoint-limit": "budget-exhausted",
+  "journal-attempt-limit": "budget-exhausted",
+  "interrupted-limit": "budget-exhausted",
+  "clean-rebase-limit": "budget-exhausted",
 } as const satisfies Record<BoundaryStop | HumanStop | BudgetStop, string>;
 
-type RecoverableCode = "rate-limit" | "host-network-outage";
+type RecoverableCode =
+  "rate-limit" | "host-network-outage" | "transient-stage-retry";
 
-type ResumeCondition =
+export type ResumeCondition =
   | {
       readonly kind: "time";
       readonly retryAtMs: number;
@@ -151,7 +242,7 @@ type ResumeCondition =
 export type StopInput =
   | { readonly code: keyof typeof fixedStops }
   | {
-      readonly code: "rate-limit";
+      readonly code: "rate-limit" | "transient-stage-retry";
       readonly deadlineMs: number;
       readonly hostResponse?: {
         readonly id: string;
@@ -171,7 +262,10 @@ export type StopReason =
       readonly code: "unknown-stop";
       readonly originalCode?: string;
     }
-  | { readonly kind: "human-only"; readonly code: HumanStop }
+  | {
+      readonly kind: "human-only";
+      readonly code: HumanStop | ExistingHumanStop;
+    }
   | { readonly kind: "budget-exhausted"; readonly code: BudgetStop }
   | {
       readonly kind: "human-only";
@@ -198,11 +292,17 @@ export function classifyStop(
   maxDeadlineMs = DEFAULT_MAX_STOP_DEADLINE_MS,
 ): StopReason {
   const code = stopField(input, "code");
-  if (code !== "rate-limit" && code !== "host-network-outage") {
+  if (
+    code !== "rate-limit" &&
+    code !== "transient-stage-retry" &&
+    code !== "host-network-outage"
+  ) {
     if (typeof code === "string" && Object.hasOwn(fixedStops, code)) {
       const knownCode = code as keyof typeof fixedStops;
       return { kind: fixedStops[knownCode], code: knownCode } as StopReason;
     }
+    const existing = existingHumanStops.find((entry) => entry === code);
+    if (existing) return { kind: "human-only", code: existing };
     return {
       kind: "boundary-violation",
       code: "unknown-stop",
@@ -220,11 +320,14 @@ export function classifyStop(
   ) {
     return { kind: "human-only", code, reason: "deadline-expired" };
   }
-  const deadlineMs = Math.min(requestedDeadline, nowMs + maxDeadlineMs);
+  const deadlineMs = Math.min(
+    requestedDeadline,
+    nowMs + Math.min(maxDeadlineMs, DEFAULT_MAX_STOP_DEADLINE_MS),
+  );
   if (nowMs >= deadlineMs)
     return { kind: "human-only", code, reason: "deadline-expired" };
 
-  if (code === "rate-limit") {
+  if (code !== "host-network-outage") {
     const response = stopField(input, "hostResponse");
     const hostResponseId = stopField(response, "id");
     const retryAtMs = stopField(response, "retryAtMs");

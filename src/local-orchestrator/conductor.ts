@@ -1,4 +1,5 @@
 import { MAX_REVISIONS } from "../integration-journal.ts";
+import { classifyStop } from "./stop-reasons.ts";
 
 export const stages = [
   "plan",
@@ -12,6 +13,18 @@ export const stages = [
 ] as const;
 
 export type Stage = (typeof stages)[number];
+
+export function classifyConductorHold(
+  hold: string | null,
+  stage: Stage,
+  from: Stage | null,
+  now: number,
+) {
+  if (hold) return classifyStop({ code: hold }, now);
+  if (stage === "human-review" && from !== stage)
+    return classifyStop({ code: "human-review" }, now);
+  return null;
+}
 
 export type ConductorEvent =
   | {

@@ -1,3 +1,4 @@
+import { readProjectRecoverySettings } from "../config/layers.ts";
 import {
   WorkSessionStore,
   executorWorkSessionId,
@@ -197,6 +198,11 @@ export type ActorResult = Partial<ReturnType<typeof readClaudeRunMetrics>> & {
   maxTurns?: number;
   failure?: ActorFailure | undefined;
   outcome?: string;
+  networkTransient?:
+    | NonNullable<
+        Awaited<ReturnType<TaskHost["runWorker"]>>["networkTransient"]
+      >
+    | undefined;
   code?: string;
   invocationId?: string;
   recordInstructionLayers?: (
@@ -294,6 +300,7 @@ export interface V2TaskExecutor {
     patchId(pin: PinnedCandidate): Promise<string>;
   }>;
   readV2VerificationDigest(): string | undefined;
+  readV2RecoverySettings?(): ReturnType<typeof readProjectRecoverySettings>;
 }
 
 export function taskBranch(taskId: string): string {
@@ -1126,6 +1133,7 @@ export function createTaskExecutor(options: {
           Object.assign(workerResult, run.claudeMetrics);
           workerResult.failure = run.failure;
           workerResult.outcome = run.outcome;
+          workerResult.networkTransient = run.networkTransient;
           if (run.code) workerResult.code = run.code;
           workerResult.invocationId = run.id;
           return run.outcome === "ok" && workerResult.isError
@@ -1156,6 +1164,7 @@ export function createTaskExecutor(options: {
           reviewerResponse = run.response;
           reviewerResult.failure = run.failure;
           reviewerResult.outcome = run.outcome;
+          reviewerResult.networkTransient = run.networkTransient;
           if (run.code) reviewerResult.code = run.code;
           reviewerResult.invocationId = run.id;
           if (reviewer.harness === "claude") {
@@ -1510,6 +1519,7 @@ export function createTaskExecutor(options: {
       const verification = readVerification();
       return verification && v2VerificationDigest(verification);
     },
+    readV2RecoverySettings: () => readProjectRecoverySettings(directory),
     async initializeV2(task, { branch, base }) {
       if (branch !== taskBranch(task.id))
         throw new GitIntegrationError("invalid-input");
@@ -2245,6 +2255,10 @@ export async function runTaskActor<T>(
     ...completion?.result,
     ...(preflightViolations && { rejectedPaths: preflightViolations }),
     ...(actorFailure && { failure: actorFailure }),
+    ...(ctx.v2 &&
+      observed.networkTransient && {
+        networkTransient: observed.networkTransient.evidence,
+      }),
     ...(failure ? { code: failure } : {}),
     ...(errorClass &&
       (failure === "candidate-failed" || failure === "host-error") && {

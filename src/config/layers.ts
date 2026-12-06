@@ -4,6 +4,7 @@ import {
   type ChecksConfig,
   type ResolvedChecks,
 } from "../local-orchestrator/checks.ts";
+import type { TaskRecoveryBudget } from "../local-orchestrator/stop-reasons.ts";
 import { INTERACTIVE_MAX_LIFETIME_MS } from "../sandbox-runtime.ts";
 import {
   CONCIERGE_ACTION_GROUPS,
@@ -160,9 +161,14 @@ export interface ResearchSettings {
   queue: number;
 }
 
+export type RecoverySettings = Partial<TaskRecoveryBudget> & {
+  readonly deadlineMs?: number;
+};
+
 export interface Config {
   version: 1;
   workflow?: "v1" | "v2";
+  recovery?: RecoverySettings;
   checks?: ChecksConfig;
   actors?: { Executor?: Harness };
   codex?: { model: string; auth: "siwc" };
@@ -810,6 +816,21 @@ function validateWorkflow(settings: object, layer: Layer, next: ConfigFix) {
     invalid("workflow", 'Expected "v1" or "v2".', next);
 }
 
+function validateRecovery(settings: object, layer: Layer, next: ConfigFix) {
+  if (!Object.hasOwn(settings, "recovery")) return;
+  if (layer !== "local")
+    invalid("recovery", "Allowed only in private local.json.", next);
+  const { recovery } = settings as { recovery: unknown };
+  const fields = ["maxAttempts", "maxElapsedMs", "deadlineMs"] as const;
+  const values = record(recovery, "recovery", next, fields);
+  for (const field of fields) {
+    if (!Object.hasOwn(values, field)) continue;
+    const value = values[field];
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
+      invalid(`recovery.${field}`, "Expected a nonnegative integer.", next);
+  }
+}
+
 export function parseConfig(
   value: unknown,
   layer: Layer,
@@ -833,7 +854,7 @@ export function parseConfig(
   if (layer === "user")
     keys.push("volumes", "secrets", "microsandbox", "repositories", "vmJobs");
   if (layer === "local")
-    keys.push("hostChecks", "review", "diagnostics", "workflow");
+    keys.push("hostChecks", "review", "diagnostics", "workflow", "recovery");
   if (layer !== "user") keys.push("commits", "checks");
   const raw = record(value, key, next);
   let vmJobs: VmJobsConfig | undefined;
@@ -865,6 +886,7 @@ export function parseConfig(
     vmJobs = { ...jobs, slots: jobs.slots ?? 1 } as VmJobsConfig;
   }
   validateWorkflow(raw, layer, next);
+  validateRecovery(raw, layer, next);
   let checks: ChecksConfig | undefined;
   if (Object.hasOwn(raw, "checks")) {
     try {
@@ -1400,6 +1422,20 @@ export function readLayer(
   return value === undefined ? { version: 1 } : parseConfig(value, layer, fix);
 }
 
+/** Map the launcher's private project state directory back to its config layer. */
+export function readProjectRecoverySettings(
+  stateDirectory: string,
+  env = process.env,
+): RecoverySettings | undefined {
+  const name = basename(stateDirectory);
+  if (
+    !projectName.test(name) ||
+    stateDirectory !== projectStateDirectory(name, env)
+  )
+    return;
+  return readLayer("local", projectConfigDirectory(name, env), env).recovery;
+}
+
 export function readApproved(
   directory: string,
   env = process.env,
@@ -1486,8 +1522,11 @@ export function mergeConfig(
         "Allowed only in user configuration.",
         layerFile(layer, env, directory),
       );
-    if (settings)
-      validateWorkflow(settings, layer, layerFile(layer, env, directory));
+    if (settings) {
+      const next = layerFile(layer, env, directory);
+      validateWorkflow(settings, layer, next);
+      validateRecovery(settings, layer, next);
+    }
   }
   if (Object.hasOwn(user, "checks"))
     invalid(
@@ -1495,6 +1534,10 @@ export function mergeConfig(
       "Allowed only in approved project or private local configuration.",
       layerFile("user", env, directory),
     );
+  if (local.recovery) {
+    config.recovery = local.recovery;
+    sources.recovery = "local";
+  }
   if (local.workflow) {
     config.workflow = local.workflow;
     sources.workflow = "local";

@@ -1641,6 +1641,7 @@ function observedFixture(
     appendNetwork: db.appendNetwork.bind(db),
     appendNetworkFinished: db.appendNetworkFinished.bind(db),
     appendDnsQuery: db.appendDnsQuery.bind(db),
+    readNetworkEvents: db.readNetworkEvents.bind(db),
   };
   let binding: SandboxEgressGateway | undefined;
   const runtime: BoundSandboxRuntime = {
@@ -6914,4 +6915,45 @@ test("WorkSession feedback sources screen decoded Reviewer notes with the active
     code: "credential-leak",
   });
   assert.equal(run.response, undefined);
+});
+
+test("task runs surface transient evidence only from audited gateway events", async (t) => {
+  for (const witnessed of [false, true]) {
+    const invocationId = randomUUID();
+    const observed = observedFixture(t, {
+      async exec(handle) {
+        if (witnessed)
+          observed.db.appendDnsQuery({
+            invocationId,
+            sandboxId: handle.id,
+            queryId: randomUUID(),
+            protocol: "udp",
+            qname: provider.host,
+            qtype: 1,
+            decision: "allow",
+            policyId: observed.fake.opened!.policy.policyId,
+            reasonCode: "allowlisted-host",
+            answerIps: [],
+            responseCode: "SERVFAIL",
+          });
+        return {
+          status: "exited",
+          exitCode: 1,
+          stdout: Buffer.alloc(0),
+          stderr: Buffer.from("fixture claims DNS SERVFAIL"),
+        };
+      },
+    });
+    const run = await observed.host.runWorker(
+      providerPlan,
+      invocationId,
+      undefined,
+      { taskExecution: true },
+    );
+    assert.equal(run.outcome, "failed");
+    assert.equal(
+      run.networkTransient?.evidence.servfail,
+      witnessed ? 1 : undefined,
+    );
+  }
 });

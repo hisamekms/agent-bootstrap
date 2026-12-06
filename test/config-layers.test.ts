@@ -1921,3 +1921,31 @@ test("v1 config layers parse Verification VM gates without grading inputs", () =
         gate.name,
       );
 });
+
+test("v2 recovery settings are validated and available only in private local configuration", () => {
+  const recovery = {
+    maxAttempts: 10,
+    maxElapsedMs: 60_000,
+    deadlineMs: 30_000,
+  };
+  const config = { version: 1, recovery };
+  const local = parseConfig(config, "local");
+  assert.deepEqual(local.recovery, recovery);
+  const merged = mergeConfig({ version: 1 }, undefined, local);
+  assert.deepEqual(merged.config.recovery, recovery);
+  assert.equal(merged.sources.recovery, "local");
+  for (const layer of ["user", "approved"] as const)
+    assert.throws(() => parseConfig(config, layer), /recovery/);
+  for (const value of [-1, 0.5, "100", Number.MAX_SAFE_INTEGER + 1])
+    assert.throws(
+      () =>
+        parseConfig(
+          {
+            version: 1,
+            recovery: { maxAttempts: value },
+          },
+          "local",
+        ),
+      /recovery.maxAttempts/,
+    );
+});

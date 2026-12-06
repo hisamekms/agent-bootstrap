@@ -104,11 +104,7 @@ export type DiagnosisDecision =
       readonly reason:
         | "hard-stop"
         | "human-only-stop"
-        | "task-budget"
-        | "round-trip-limit"
-        | "collision-limit"
-        | "replan-limit"
-        | "stage-retry-limit"
+        | Extract<StopReason, { kind: "budget-exhausted" }>["code"]
         | "repeat-hold"
         | "investigator-failed"
         | "invalid-diagnosis"
