@@ -5505,8 +5505,7 @@ function checkApprovalControls(
             "検査定義の差分が表示上限を超えました。承認前に、対象の状態ディレクトリにある repository.git で差分を確認してください。",
             "meta",
           ),
-          textElement(
-            "pre",
+          ...diffHint(
             gitDiffCommand(request.base, request.head, [declarationPath]),
           ),
         ]
@@ -5533,8 +5532,7 @@ function checkApprovalControls(
             "採点入力の差分が表示上限を超えました。承認前に、対象の状態ディレクトリにある repository.git で差分を確認してください。",
             "meta",
           ),
-          textElement(
-            "pre",
+          ...diffHint(
             gitDiffCommand(
               request.base,
               request.head,
@@ -12980,4 +12978,8 @@ export function createHostPanel(
       notice.textContent = "Workplace は終了しました。";
     },
   };
+}
+
+function diffHint(command: string | null) {
+  return command === null ? [] : [textElement("pre", command)];
 }

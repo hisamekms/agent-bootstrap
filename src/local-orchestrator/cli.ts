@@ -817,11 +817,11 @@ async function execute(
         }
         if (checkApproval.inputPatchOmitted)
           io.stdout.write(
-            `The grading input diff exceeds the display limit. Review it in repository.git in the target state directory before approving.\n${gitDiffCommand(checkApproval.base, checkApproval.head, checkApproval.inputsOmitted ? [] : checkApproval.inputsChanged)}\n`,
+            `The grading input diff exceeds the display limit. Review it in repository.git in the target state directory before approving.\n${diffHint(gitDiffCommand(checkApproval.base, checkApproval.head, checkApproval.inputsOmitted ? [] : checkApproval.inputsChanged))}`,
           );
         if (checkApproval.definitionDiffOmitted)
           io.stdout.write(
-            `The Check definition diff exceeds the display limit. Review it in repository.git in the target state directory before approving.\n${gitDiffCommand(checkApproval.base, checkApproval.head, [CHECK_DEFINITION_FILE])}\n`,
+            `The Check definition diff exceeds the display limit. Review it in repository.git in the target state directory before approving.\n${diffHint(gitDiffCommand(checkApproval.base, checkApproval.head, [CHECK_DEFINITION_FILE]))}`,
           );
       } else {
         await writeCheckedJson({
@@ -1744,4 +1744,8 @@ if (import.meta.main) {
     isTTY: process.stdin.isTTY === true && process.stdout.isTTY === true,
     prompt: promptOnTerminal,
   });
+}
+
+function diffHint(command: string | null) {
+  return command === null ? "" : `${command}\n`;
 }

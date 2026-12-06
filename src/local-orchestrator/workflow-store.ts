@@ -248,6 +248,7 @@ type WorkflowEvent =
   | "check.run-finished"
   | "check.vm-authorized"
   | "task.check-approval-required"
+  | "task.check-config-invalid"
   | "task.check-feedback"
   | "task.checks-passed"
   | "task.verification-pinned"

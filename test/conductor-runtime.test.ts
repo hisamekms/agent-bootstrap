@@ -1860,6 +1860,13 @@ for (const layer of ["base", "local"] as const)
     assert.equal(f.stage().holdReason, "check-config-invalid");
     assert.deepEqual(f.errors, []);
     assert.deepEqual(recordedChecks(f), []);
+    const problem = f.store
+      .listEvents({ subjectId: f.taskId, limit: 20 })
+      .find(({ kind }) => kind === "task.check-config-invalid");
+    assert.ok(problem);
+    const detail = JSON.stringify(problem);
+    assert.match(detail, /inputs/);
+    assert.match(detail, /at least one grading input path/);
     const revision = f.stage().revision;
     await conductor.tick();
     assert.equal(f.stage().revision, revision);

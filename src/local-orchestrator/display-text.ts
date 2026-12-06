@@ -14,28 +14,30 @@ export function escapeTerminalControls(text: string): string {
   );
 }
 
+const fullSha = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+// Paths are pasted into an unknown shell (POSIX, fish, ...). Only characters
+// that no common shell treats specially are emitted, and nothing is quoted.
+const shellSafePath = /^[A-Za-z0-9._/@+=,-]+$/;
+
+export const GIT_DIFF_PATHS_OMITTED = "パスに特殊な文字があるため省略";
+
+/**
+ * A copyable `git diff` command for an operator, or null when the commits are
+ * not full lowercase object IDs. Candidate-controlled paths are listed only
+ * when every path is shell-safe unquoted; otherwise all paths are dropped and
+ * a separate note line comes first.
+ */
 export function gitDiffCommand(
   base: string,
   head: string,
   paths: readonly string[],
-) {
-  const quote = (arg: string) =>
-    /^[a-zA-Z0-9_./-]+$/.test(arg)
-      ? arg
-      : "'" + arg.replaceAll("'", "'\\''") + "'";
-  const displayable = paths.every(
-    (path) => !terminalControlPattern().test(path),
+): string | null {
+  if (!fullSha.test(base) || !fullSha.test(head)) return null;
+  const listed = paths.every(
+    (path) => shellSafePath.test(path) && !path.startsWith("-"),
   );
-  const pathspecs = displayable
-    ? paths.map((path) =>
-        /^:|[*?[\\]/.test(path) ? `:(literal)${path}` : path,
-      )
-    : [];
-  return [
-    "git diff",
-    quote(base),
-    quote(head),
-    "--",
-    ...pathspecs.map(quote),
-  ].join(" ");
+  const command = ["git diff", base, head, "--", ...(listed ? paths : [])].join(
+    " ",
+  );
+  return listed ? command : `${GIT_DIFF_PATHS_OMITTED}\n${command}`;
 }

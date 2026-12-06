@@ -17,6 +17,8 @@ import { ClaudeRunError } from "./claude-errors.ts";
 import { contentDigest } from "./model.ts";
 import { HostAuditError } from "../trusted-host.ts";
 import { ConfigError } from "../config/messages.ts";
+import { escapeTerminalControls } from "./display-text.ts";
+import { VerificationConfigError } from "./verification.ts";
 import { GitIntegrationError } from "../git-integration.ts";
 import { InstructionLayerError } from "../instruction-layers.ts";
 import {
@@ -72,6 +74,36 @@ const withheldCheckFeedback = JSON.stringify([
 ]);
 
 class CheckStartCancelled extends Error {}
+
+const CHECK_CONFIG_PROBLEM_LIMIT = 1024;
+
+/** Bounded, escaped key and hint so the operator can see what to fix. */
+function checkConfigProblem(error: BaseCheckConfigurationError) {
+  const cause = error.cause;
+  const [key, hint] =
+    cause instanceof VerificationConfigError
+      ? [cause.key, cause.hint]
+      : cause instanceof ConfigError
+        ? [null, cause.message]
+        : [null, null];
+  const bound = (text: string | null) => {
+    if (text === null) return null;
+    const escaped = escapeTerminalControls(text);
+    const bytes = Buffer.from(escaped);
+    if (bytes.length <= CHECK_CONFIG_PROBLEM_LIMIT) return escaped;
+    // Cut on a code point boundary so the audit stays valid UTF-8.
+    return [...escaped]
+      .reduce(
+        (kept, character) =>
+          Buffer.byteLength(kept + character) <= CHECK_CONFIG_PROBLEM_LIMIT - 3
+            ? kept + character
+            : kept,
+        "",
+      )
+      .concat("...");
+  };
+  return { key: bound(key), hint: bound(hint) };
+}
 
 type Task = NonNullable<ReturnType<OrchestratorStore["getTask"]>>;
 type OpenedAttempt = Awaited<ReturnType<V2TaskExecutor["openV2"]>>;
@@ -355,10 +387,19 @@ export class Conductor {
         );
     } catch (error) {
       if (error instanceof BaseCheckConfigurationError) {
-        store.transitionV2Task(task.id, state.revision, {
-          stage: state.stage,
-          reason: error.message,
-          holdReason: error.message,
+        store.workflowWrite((db, audit) => {
+          if (v2Task(db, task.id)?.revision !== state.revision) return null;
+          audit.append(
+            "task.check-config-invalid",
+            "task",
+            task.id,
+            checkConfigProblem(error),
+          );
+          return transitionV2Task(db, audit, task.id, state.revision, {
+            stage: state.stage,
+            reason: error.message,
+            holdReason: error.message,
+          });
         });
         return;
       }
@@ -1272,7 +1313,19 @@ export class Conductor {
       }
       if (error instanceof BaseCheckConfigurationError) {
         if (this.#canContinue())
-          this.#advance(task, state, actorFailed(error.message));
+          this.#advance(
+            task,
+            state,
+            actorFailed(error.message),
+            {},
+            (_, audit) =>
+              audit.append(
+                "task.check-config-invalid",
+                "task",
+                task.id,
+                checkConfigProblem(error),
+              ),
+          );
         return;
       }
       if (!(error instanceof CheckStartCancelled)) throw error;
