@@ -287,7 +287,13 @@ test("CheckApproval compares parsed declarations and catches a changed callee wi
     JSON.stringify({
       version: 1,
       checks: {
-        definitions: [{ ...check, argv: ["bun", "run", "other"], inputs: [] }],
+        definitions: [
+          {
+            ...check,
+            argv: ["bun", "run", "other"],
+            inputs: ["scripts/other.sh"],
+          },
+        ],
       },
     }),
   );
@@ -334,8 +340,10 @@ test("CheckApproval binding requires each of the four values to match", () => {
       assert.equal(matchesCheckApprovalBinding(invalid, invalid), false);
     }
   }
-  const sha256 = { ...binding, base: "a".repeat(64), head: "B".repeat(64) };
+  const sha256 = { ...binding, base: "a".repeat(64), head: "b".repeat(64) };
   assert.equal(matchesCheckApprovalBinding(sha256, sha256), true);
+  const uppercase = { ...sha256, head: "B".repeat(64) };
+  assert.equal(matchesCheckApprovalBinding(uppercase, uppercase), false);
 });
 
 test("CheckApproval covers profile and protected paths and detects declaration removal", async (t) => {
@@ -432,6 +440,19 @@ test("plans the configured point, keeps session Checks out, and defers host gate
   assert.equal(batch.hostRequests[0]?.commit, commit);
   assert.equal(batch.hostRequests[0]?.location, "host");
   assert.deepEqual(batch.gateRuns, []);
+});
+
+test("v2 Check planning refuses an input-less Verification VM gate", () => {
+  const { inputs: _inputs, ...withoutInputs } = check;
+  assert.throws(
+    () =>
+      planChecks(
+        localChecks(withoutInputs),
+        "before-ai-review",
+        "a".repeat(40),
+      ),
+    { key: "checks.definitions[0].inputs" },
+  );
 });
 
 test("advisory-only and empty Check batches report no gates", async (t) => {

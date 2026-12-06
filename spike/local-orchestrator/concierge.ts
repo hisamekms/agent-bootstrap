@@ -367,6 +367,8 @@ async function launchConcierge(
       layers.config.workflow === "v2",
       layers.config.verification,
       effective.config.publish,
+      layers.approved?.config.checks,
+      layers.local.checks,
     );
   const auth: ClaudeCodeAuth =
     effective.auth === "external"
@@ -601,11 +603,7 @@ async function launchConcierge(
     store?.recoverInterruptedV2Executions();
     store?.configureWorkflow(layers.config.workflow ?? "v1");
     if (store && layers.config.workflow !== "v2")
-      store.holdSuspendedV2Tasks(
-        effective.config.publish?.enabled && !verificationConfig
-          ? "verification-unconfigured"
-          : "publish-disabled",
-      );
+      store.holdSuspendedV2Tasks("workflow-v1-configured");
     if (workplace && store) recordWorkplaceCheckConfiguration(store, layers);
     console.log(`Audit database ${displayedAuditPath}`);
     if (!volumeShell && !workplace)
@@ -792,6 +790,22 @@ async function launchConcierge(
         );
       return configuredVerification(verification);
     }
+    const checkConfiguration = {
+      gitDir: join(directory, "repository.git"),
+      readLocal() {
+        const current = loadConfig(
+          { ...process.env, MSB_HOME: home },
+          configDirectory,
+        );
+        return {
+          checks: current.local.checks,
+          hostChecks: current.config.hostChecks,
+          profile: current.config.verification?.profile,
+        };
+      },
+    };
+    if (layers.config.workflow === "v2")
+      store.configureV2Checks(checkConfiguration);
     store.configureV2MergeVersions(
       () => {
         const current = loadConfig(
@@ -804,7 +818,7 @@ async function launchConcierge(
           configuredVerification(verification),
         );
         return {
-          checkVersion: resolvedChecks(current)?.digest ?? verificationVersion,
+          checkVersion: verificationVersion,
           verificationVersion,
         };
       },
@@ -924,10 +938,7 @@ async function launchConcierge(
             tryJobSlot: () => tryStartVmJob(target.env, { exclusive: true }),
             tryRecoverySlot: () => tryLockVmJob(target.env),
           },
-          readChecks: () =>
-            resolvedChecks(
-              loadConfig({ ...process.env, MSB_HOME: home }, configDirectory),
-            ),
+          checkConfiguration,
           readHostChecks: () =>
             loadConfig({ ...process.env, MSB_HOME: home }, configDirectory)
               .config.hostChecks ?? [],

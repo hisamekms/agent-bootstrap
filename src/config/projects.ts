@@ -52,6 +52,8 @@ export interface Project {
   id: string;
 }
 
+export class ProjectDeclarationReadError extends ConfigError {}
+
 const registryFix =
   "Run agent-bootstrap project list and check the project registration.";
 const maxDeclarationBytes = 64 * 1024;
@@ -378,14 +380,22 @@ function treeEntry(
 ) {
   const result = git(identity, ["ls-tree", "-z", tree, "--", name], true);
   if (result.status !== 0)
-    return declarationError("Git could not read the declaration tree.", fix);
+    throw new ProjectDeclarationReadError(
+      "$",
+      "Git could not read the declaration tree.",
+      fix,
+    );
   const value = result.stdout.toString("utf8");
   if (value === "") return undefined;
   const match = /^(\d+) (tree|blob|commit) ([a-f0-9]+)\t([^\0]+)\0$/.exec(
     value,
   );
   if (!match || !oid.test(match[3]!) || match[4] !== name)
-    return declarationError("Git returned an invalid declaration entry.", fix);
+    throw new ProjectDeclarationReadError(
+      "$",
+      "Git returned an invalid declaration entry.",
+      fix,
+    );
   return { mode: match[1], type: match[2], oid: match[3]! };
 }
 
@@ -447,14 +457,18 @@ function declarationConfig(
 ): Config {
   const size = git(identity, ["cat-file", "-s", blob], true);
   const bytes = size.status === 0 ? line(size.stdout) : "";
-  if (!/^\d+$/.test(bytes) || Number(bytes) > maxDeclarationBytes)
-    return declarationError(
-      "The declaration must be accessible and at most 64 KiB.",
+  if (!/^\d+$/.test(bytes))
+    throw new ProjectDeclarationReadError(
+      "$",
+      "Git could not read the declaration size.",
       fix,
     );
+  if (Number(bytes) > maxDeclarationBytes)
+    return declarationError("The declaration must be at most 64 KiB.", fix);
   const result = git(identity, ["cat-file", "blob", blob], true);
   if (result.status !== 0 || result.stdout.length !== Number(bytes))
-    return declarationError(
+    throw new ProjectDeclarationReadError(
+      "$",
       "Git could not read the complete declaration blob.",
       fix,
     );
@@ -477,10 +491,18 @@ export function readDeclaration({ identity, name }: Project) {
 export function readDeclarationAtCommit(identity: string, commit: string) {
   const fix = layerFix("declaration", { path: declarationPath });
   if (!oid.test(commit))
-    return declarationError("Provide a full Git commit ID.", fix);
+    throw new ProjectDeclarationReadError(
+      "$",
+      "Provide a full Git commit ID.",
+      fix,
+    );
   const type = git(identity, ["cat-file", "-t", commit], true);
   if (type.status !== 0 || line(type.stdout) !== "commit")
-    return declarationError("Git could not read the pinned commit.", fix);
+    throw new ProjectDeclarationReadError(
+      "$",
+      "Git could not read the pinned commit.",
+      fix,
+    );
   const { blob } = declarationAt(identity, commit, fix);
   return blob ? declarationConfig(identity, blob, fix) : undefined;
 }

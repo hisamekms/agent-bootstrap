@@ -1,17 +1,22 @@
+import { HostAuditError } from "../trusted-host.ts";
 import {
   MODEL_COMMAND_TIMEOUT_MS,
   VERIFICATION_LIFETIME_GRACE_MS,
   type SandboxCommand,
   type SandboxRuntime,
-  type SandboxSpec,
 } from "../sandbox-runtime.ts";
 import { ROLE_PROFILES, type ProfileName } from "../sandbox-profiles.ts";
 import { gradingInputDigest, validateCheckCommitId } from "./check-inputs.ts";
-import type { CheckWhen, ResolvedChecks } from "./checks.ts";
+import {
+  requireV2CheckInputs,
+  type CheckWhen,
+  type ResolvedChecks,
+} from "./checks.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
 import {
   builtInCredentialScanner,
   CredentialScanIncomplete,
+  type CredentialScanner,
 } from "./credential-scan.ts";
 import { escapeTerminalControls } from "./display-text.ts";
 import type { HostCheckRunner } from "./host-check-run.ts";
@@ -19,7 +24,7 @@ import { contentDigest } from "./model.ts";
 
 type Check = ResolvedChecks["definitions"][number];
 
-interface CheckPin {
+export interface CheckPin {
   readonly name: string;
   readonly mode: Check["mode"];
   readonly commit: string;
@@ -39,6 +44,7 @@ interface PlannedVerification extends Pick<
 export interface HostCheckRequest extends CheckPin {
   readonly location: "host";
   /** Resolve through the private host-check declarations and approval flow. */
+  readonly inputs: readonly string[];
   readonly hostCheck: Parameters<HostCheckRunner["run"]>[0]["check"]["name"];
 }
 
@@ -48,6 +54,7 @@ export function planChecks(
   commit: string,
 ) {
   validateCheckCommitId(commit);
+  requireV2CheckInputs(checks);
   const verification: PlannedVerification[] = [];
   const hostRequests: HostCheckRequest[] = [];
   if (point === "implement") return { verification, hostRequests };
@@ -74,6 +81,7 @@ export function planChecks(
         ...pin,
         location: "host",
         hostCheck: check.hostCheck,
+        inputs: [...(check.inputs ?? [])],
       });
     }
   }
@@ -82,7 +90,8 @@ export function planChecks(
 
 export interface VerificationCheckRequest {
   readonly commit: string;
-  readonly sandbox: Pick<SandboxSpec, "maxLifetimeMs"> & {
+  readonly sandbox: {
+    readonly maxLifetimeMs: number;
     readonly profile: ProfileName;
     readonly verification: true;
   };
@@ -106,6 +115,21 @@ export class VerificationCheckError extends Error {
     super(code);
     this.code = code;
   }
+}
+
+export type CheckRunStart = CheckPin & {
+  readonly location: "verification-vm" | "host";
+  readonly rerun: boolean;
+  readonly skipped?: true;
+};
+
+interface CheckRunRecorder {
+  start(run: CheckRunStart): string;
+  finish(
+    id: string,
+    status: CheckRun["status"] | "skipped",
+    result: unknown,
+  ): void;
 }
 
 type Outcome =
@@ -175,7 +199,7 @@ function outputLines(bytes: Uint8Array) {
     .split(/\r?\n/);
 }
 
-function boundResult(summary: CheckResultSummary) {
+function boundResult<T extends CheckResultSummary>(summary: T) {
   const { lastLines } = summary;
   while (Buffer.byteLength(JSON.stringify(summary)) > maxResultBytes) {
     if (lastLines.length > 1) lastLines.shift();
@@ -268,19 +292,25 @@ export class CheckRunner {
     checks,
     commit,
     point,
+    recorder,
+    scan = builtInCredentialScanner,
+    serial = false,
   }: {
     taskId: string;
     gitDir: string;
     checks: Pick<ResolvedChecks, "definitions" | "profile">;
     commit: string;
     point: CheckWhen;
+    recorder?: CheckRunRecorder;
+    scan?: CredentialScanner;
+    serial?: boolean;
   }): Promise<CheckBatchResult> {
     const { verification, hostRequests } = planChecks(checks, point, commit);
     const profile = checks.profile ?? "base";
     if (verification.length && !ROLE_PROFILES.Verification.includes(profile))
       throw new Error("Check profile is outside the Verification allowlist");
     // Establish all grading evidence before sending any command to a runner.
-    const prepared = [];
+    const prepared: { check: PlannedVerification; inputDigest: string }[] = [];
     for (const check of verification) {
       this.#slots.validate(check.slots);
       const inputDigest = await gradingInputDigest(
@@ -291,42 +321,89 @@ export class CheckRunner {
       );
       prepared.push({ check, inputDigest });
     }
-    let hardStop = false;
-    const groups = (
-      await Promise.all(
-        prepared.map(
-          async ({
-            check,
-            inputDigest,
-          }): Promise<[CheckRun, ...CheckRun[]] | undefined> => {
-            const run = (rerun: boolean) =>
-              this.#slots.run(check.slots, async () => {
-                if (hardStop) return;
-                const attempt = await this.#attempt(
-                  check,
-                  taskId,
-                  profile,
-                  inputDigest,
-                  rerun,
-                );
-                // Mark the batch before releasing the slot so queued work can stop.
-                hardStop ||= attempt.classification === "boundary-violation";
-                return attempt;
-              });
-            const first = await run(false);
-            if (!first) return;
-            const retry =
-              check.flaky === "retry-once" &&
-              first.classification === "check" &&
-              first.status !== "passed";
-            const second = retry ? await run(true) : undefined;
-            return second ? [first, second] : [first];
-          },
+    const hosts = await Promise.all(
+      hostRequests.map(async (request) => ({
+        ...request,
+        digest: await gradingInputDigest(
+          gitDir,
+          commit,
+          request.inputs,
+          request.digest,
         ),
-      )
-    ).filter((runs) => runs !== undefined);
+      })),
+    );
+    let hardStop = false;
+    const runCheck = async ({
+      check,
+      inputDigest,
+    }: (typeof prepared)[number]): Promise<
+      [CheckRun, ...CheckRun[]] | undefined
+    > => {
+      const run = (rerun: boolean) =>
+        this.#slots.run(check.slots, async () => {
+          const pin = {
+            ...check.pin,
+            digest: inputDigest,
+            location: "verification-vm" as const,
+            rerun,
+          };
+          const id = recorder?.start(
+            hardStop ? { ...pin, skipped: true } : pin,
+          );
+          if (hardStop) {
+            if (id) recorder!.finish(id, "skipped", { code: "hard-stop" });
+            return;
+          }
+          const attempt = await this.#attempt(
+            check,
+            taskId,
+            profile,
+            inputDigest,
+            rerun,
+            scan,
+          );
+          if (id)
+            recorder!.finish(
+              id,
+              attempt.status,
+              boundResult({
+                ...attempt.result,
+                classification: attempt.classification,
+              }),
+            );
+          // Mark the batch before releasing the slot so queued work can stop.
+          hardStop ||= attempt.classification === "boundary-violation";
+          return attempt;
+        });
+      const first = await run(false);
+      if (!first) return;
+      const retry =
+        check.flaky === "retry-once" &&
+        first.classification === "check" &&
+        first.status !== "passed";
+      const second = retry ? await run(true) : undefined;
+      return second ? [first, second] : [first];
+    };
+    const completed = [];
+    if (serial) {
+      for (const item of prepared) completed.push(await runCheck(item));
+    } else {
+      const results = await Promise.allSettled(prepared.map(runCheck));
+      for (const result of results) {
+        if (result.status === "rejected") throw result.reason;
+        completed.push(result.value);
+      }
+    }
+    const groups = completed.filter((runs) => runs !== undefined);
     const gateRuns = groups.filter(([run]) => run.mode === "gate");
     const advisoryRuns = groups.filter(([run]) => run.mode === "advisory");
+    for (const { inputs: _, hostCheck: __, ...pin } of hosts) {
+      const id = recorder?.start({ ...pin, rerun: false, skipped: true });
+      if (id)
+        recorder!.finish(id, "skipped", {
+          code: hardStop ? "hard-stop" : "host-check-required",
+        });
+    }
     const status =
       hardStop || gateRuns.some((runs) => runs.at(-1)!.status !== "passed")
         ? "fail"
@@ -340,7 +417,7 @@ export class CheckRunner {
       hardStop,
       gateRuns: gateRuns.flat(),
       advisoryRuns: advisoryRuns.flat(),
-      hostRequests,
+      hostRequests: hardStop ? [] : hosts,
     };
   }
 
@@ -350,6 +427,7 @@ export class CheckRunner {
     profile: ProfileName,
     inputDigest: string,
     rerun: boolean,
+    scan: CredentialScanner,
   ): Promise<CheckRun> {
     const startedAt = new Date().toISOString();
     const { pin } = check;
@@ -373,6 +451,7 @@ export class CheckRunner {
       try {
         const { stdout, stderr } = result;
         await builtInCredentialScanner(stdout, stderr);
+        if (scan !== builtInCredentialScanner) await scan(stdout, stderr);
         lastLines = [...outputLines(stdout), ...outputLines(stderr)]
           .filter(Boolean)
           .slice(-maxLastLines)
@@ -390,12 +469,22 @@ export class CheckRunner {
         };
       }
     } catch (error) {
+      if (error instanceof HostAuditError) throw error;
       const code =
         error instanceof VerificationCheckError ? error.code : "runner-error";
       outcome =
-        code === "runner-timeout" || (!resultReceived && signal.aborted)
-          ? runnerTimeout
-          : { classification: "infrastructure", status: "error", code };
+        error instanceof ClaudeRunError && error.code === "credential-leak"
+          ? {
+              classification: "boundary-violation",
+              status: "error",
+              code:
+                error instanceof CredentialScanIncomplete
+                  ? "scan-incomplete"
+                  : "credential-leak",
+            }
+          : code === "runner-timeout" || (!resultReceived && signal.aborted)
+            ? runnerTimeout
+            : { classification: "infrastructure", status: "error", code };
     }
     return {
       ...pin,

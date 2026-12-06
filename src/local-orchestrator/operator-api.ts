@@ -997,6 +997,8 @@ export async function taskReviewAction(
       "resume",
       "accept-merged",
       "close-as-withdrawn",
+      "approve-checks",
+      "reject-checks",
     ] as const);
     if (note !== undefined && choice !== "revise") throw new ContractError();
     const instruction =

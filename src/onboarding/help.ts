@@ -355,6 +355,17 @@ export const operatorOutputs = {
     json: "One execution record with available outcome and usage.",
     next: "Use agent-bootstrap help troubleshoot for a failed execution.",
   },
+  "task-review": {
+    usage:
+      "task-review <taskId> <approve|withdraw|accept-merged|close-as-withdrawn|approve-checks|reject-checks> | task-review <taskId> revise --note-file <path>",
+    json: "Task review preview followed by a separate result object after confirmation.",
+    next: "Use show <taskId> to inspect the current Task stage.",
+  },
+  "task-resume": {
+    usage: "task-resume <taskId>",
+    json: "Held Task preview followed by a separate resume result object after confirmation.",
+    next: "Use show <taskId> to inspect the current Task stage.",
+  },
   "retry-task": {
     usage: "retry-task <taskId>",
     json: "Updated Task record. Each Task allows up to six regular retries.",

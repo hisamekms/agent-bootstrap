@@ -88,6 +88,13 @@ and for Task supersession and withdrawal. Processes with that
 access can impersonate the operator. A human presence check such as Touch ID
 is deferred.
 
+**v2 Check grading inputs.** Verification-VM gates must declare a nonempty
+`inputs` list covering their launcher scripts and test selection. CheckApproval
+detects changes to declared paths. Undeclared callees, including scripts, tests,
+and symlink targets, use the candidate's version, and changes to them go
+undetected by CheckApproval. Declare the target paths of symlinks used to grade
+the candidate.
+
 | Threat                                         | Intended control and evidence                                                                                                                                                                                 |
 | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Hostile repository instructions                | Disable harness instruction autoloading for every role. Treat file content as data. Capability checks and sandbox permissions still apply.                                                                    |

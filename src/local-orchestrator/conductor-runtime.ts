@@ -1,9 +1,30 @@
+import { gradingInputPatch } from "./check-inputs.ts";
+import {
+  BaseCheckConfigurationError,
+  CandidateCheckDeclarationError,
+  detectCheckApproval,
+  matchesCheckApprovalBinding,
+  pinnedCheckConfiguration,
+  type CheckApprovalBinding,
+  type CheckConfiguration,
+} from "./check-approval.ts";
+import { CheckRunner, CheckSlots, type CheckRunStart } from "./check-runner.ts";
+import {
+  builtInCredentialScanner,
+  CredentialScanIncomplete,
+} from "./credential-scan.ts";
+import { ClaudeRunError } from "./claude-errors.ts";
+import { contentDigest } from "./model.ts";
 import { HostAuditError } from "../trusted-host.ts";
 import { ConfigError } from "../config/messages.ts";
+import { escapeTerminalControls } from "./display-text.ts";
+import { VerificationConfigError } from "./verification.ts";
 import { GitIntegrationError } from "../git-integration.ts";
 import { InstructionLayerError } from "../instruction-layers.ts";
 import {
   EXECUTOR_PATHS_NOTE_LIMIT_BYTES,
+  MAX_REVISIONS,
+  VERIFICATION_NOTE_LIMIT_BYTES,
   IntegrationJournalWriteError,
   type IntegrationEvent,
 } from "../integration-journal.ts";
@@ -28,11 +49,18 @@ import {
 } from "./tasks.ts";
 import {
   beginCheckRun,
+  boundV2CheckApprovalRequest,
   finishCheckRun,
   recordFootprint,
   recordPacing,
+  restartV2CheckChange,
   transitionV2Task,
   v2PlannedVerificationDigest,
+  v2ApprovedChecks,
+  v2CheckGateEvidence,
+  saveV2CheckEvidence,
+  v2CheckFeedback,
+  v2LegacyVerificationReviewRules,
   v2Task,
   type TaskStageFields,
   type V2Task,
@@ -40,6 +68,42 @@ import {
 } from "./workflow-store.ts";
 
 const BASE_RETRY_MS = 15_000;
+const NO_VERIFICATION = contentDigest(null);
+const withheldCheckFeedback = JSON.stringify([
+  "Check feedback was withheld by credential screening.",
+]);
+
+class CheckStartCancelled extends Error {}
+
+const CHECK_CONFIG_PROBLEM_LIMIT = 1024;
+
+/** Bounded, escaped key and hint so the operator can see what to fix. */
+function checkConfigProblem(error: BaseCheckConfigurationError) {
+  const cause = error.cause;
+  const [key, hint] =
+    cause instanceof VerificationConfigError
+      ? [cause.key, cause.hint]
+      : cause instanceof ConfigError
+        ? [null, cause.message]
+        : [null, null];
+  const bound = (text: string | null) => {
+    if (text === null) return null;
+    const escaped = escapeTerminalControls(text);
+    const bytes = Buffer.from(escaped);
+    if (bytes.length <= CHECK_CONFIG_PROBLEM_LIMIT) return escaped;
+    // Cut on a code point boundary so the audit stays valid UTF-8.
+    return [...escaped]
+      .reduce(
+        (kept, character) =>
+          Buffer.byteLength(kept + character) <= CHECK_CONFIG_PROBLEM_LIMIT - 3
+            ? kept + character
+            : kept,
+        "",
+      )
+      .concat("...");
+  };
+  return { key: bound(key), hint: bound(hint) };
+}
 
 type Task = NonNullable<ReturnType<OrchestratorStore["getTask"]>>;
 type OpenedAttempt = Awaited<ReturnType<V2TaskExecutor["openV2"]>>;
@@ -75,6 +139,7 @@ interface ConductorOptions {
   readChecks?:
     | (() => Pick<ResolvedChecks, "digest" | "protectedPaths"> | null)
     | undefined;
+  checkConfiguration?: CheckConfiguration;
   clock?: () => number;
   onTaskError?: (taskId: string, code: string) => void;
 }
@@ -169,11 +234,17 @@ export class Conductor {
   #pending: Promise<boolean> | undefined;
 
   readonly #options: ConductorOptions;
+  readonly #checkSlots = new CheckSlots(8);
 
   constructor(options: ConductorOptions) {
     this.#options = options;
-    const { store, tasks, nextTask } = options;
-    if (store.configuredWorkflow === "v2" && !tasks.readV2VerificationDigest())
+    const { store, tasks, nextTask, checkConfiguration } = options;
+    if (checkConfiguration) store.configureV2Checks(checkConfiguration);
+    if (
+      store.configuredWorkflow === "v2" &&
+      !checkConfiguration &&
+      !tasks.readV2VerificationDigest()
+    )
       throw new ConfigError(
         "verification",
         "Workflow v2 requires a verification suite.",
@@ -263,6 +334,24 @@ export class Conductor {
       ? this.#advance(task, scheduled, { type: "base-retry" })
       : scheduled;
     if (!state) return;
+    if (state.stage === "check" && state.candidateCommit) {
+      // A recorded boundary failure takes precedence over new approval or
+      // configuration handling after an interrupted Check batch.
+      const boundary = store.workflowRead((db) =>
+        db
+          .query<{ code: string }>(
+            `SELECT json_extract(result_json, '$.code') AS code FROM check_runs
+             WHERE task_id = ? AND commit_oid = ?
+               AND json_extract(result_json, '$.classification') = 'boundary-violation'
+             ORDER BY rowid DESC LIMIT 1`,
+          )
+          .get(task.id, state.candidateCommit),
+      );
+      if (boundary) {
+        this.#advance(task, state, actorFailed(boundary.code));
+        return;
+      }
+    }
     const priorFailure =
       state.stage === "plan" ? null : this.#stageFailure(state);
     try {
@@ -285,17 +374,96 @@ export class Conductor {
     if (!state.branch || !state.baseMainCommit)
       throw new Error("missing-v2-base");
     const verificationDigest = tasks.readV2VerificationDigest();
-    const checks = this.#options.readChecks?.();
+    const configuration = this.#options.checkConfiguration;
+    let pinned: ReturnType<typeof pinnedCheckConfiguration> | undefined;
+    try {
+      if (configuration)
+        pinned = pinnedCheckConfiguration(
+          configuration,
+          state.baseMainCommit,
+          state.stage === "implement"
+            ? undefined
+            : (state.candidateCommit ?? undefined),
+        );
+    } catch (error) {
+      if (error instanceof BaseCheckConfigurationError) {
+        store.workflowWrite((db, audit) => {
+          if (v2Task(db, task.id)?.revision !== state.revision) return null;
+          audit.append(
+            "task.check-config-invalid",
+            "task",
+            task.id,
+            checkConfigProblem(error),
+          );
+          return transitionV2Task(db, audit, task.id, state.revision, {
+            stage: state.stage,
+            reason: error.message,
+            holdReason: error.message,
+          });
+        });
+        return;
+      }
+      if (!(error instanceof CandidateCheckDeclarationError)) throw error;
+      if (state.stage === "check")
+        await this.#recordCheckFeedback(task, state, [
+          `Invalid candidate Check declaration. ${error.message}`,
+        ]);
+      else
+        store.transitionV2Task(
+          task.id,
+          state.revision,
+          restartV2CheckChange(state),
+        );
+      return;
+    }
+    const checks = pinned ? pinned.baseChecks : this.#options.readChecks?.();
+    const configuredChecks =
+      pinned &&
+      (pinned.baseChecks || pinned.candidateChecks || pinned.definitionChanged);
     if (
-      !verificationDigest ||
-      verificationDigest !== this.#plannedVerificationDigest(task.id) ||
-      (checks?.digest ?? verificationDigest) !== state.checkDigest
+      !configuredChecks &&
+      ((!configuration && !verificationDigest) ||
+        (verificationDigest ?? NO_VERIFICATION) !==
+          this.#plannedVerificationDigest(task.id) ||
+        (!configuration &&
+          state.checkDigest !== null &&
+          (checks?.digest ?? verificationDigest) !== state.checkDigest))
     ) {
       if (priorFailure && priorFailure.code !== "interrupted")
         this.#recordActorFailure(task, state, priorFailure);
       else
         this.#advance(task, state, actorFailed("verification-config-changed"));
       return;
+    }
+    if (
+      configuration &&
+      state.stage === "ai-review" &&
+      (configuredChecks ||
+        store.workflowRead((db) => v2CheckGateEvidence(db, state))) &&
+      store.v2MergeVersions(state).checkVersion !== state.checkDigest
+    ) {
+      store.transitionV2Task(
+        task.id,
+        state.revision,
+        restartV2CheckChange(state),
+      );
+      return;
+    }
+    if (state.stage === "ai-review" && !configuredChecks) {
+      const checkedUnder = store.workflowRead((db) =>
+        v2LegacyVerificationReviewRules(db, state),
+      );
+      if (
+        checkedUnder &&
+        checkedUnder !== store.v2ReviewRulesVersion(state.goalId)
+      ) {
+        store.transitionV2Task(
+          task.id,
+          state.revision,
+          restartV2CheckChange(state),
+        );
+        return;
+      }
     }
     const rebase = store.workflowRead((db) =>
       db
@@ -309,9 +477,17 @@ export class Conductor {
     );
     const rebasedCandidate =
       rebase?.head != null && rebase.head === state.candidateCommit;
+    const lastStageReason = this.#lastStageReason(task.id);
     const resumingPinnedStage =
       (state.stage === "check" || state.stage === "ai-review") &&
-      this.#lastStageReason(task.id) === "operator-resume";
+      ["operator-resume", "check-binding-changed"].includes(
+        lastStageReason ?? "",
+      );
+    const revisingCheckedCandidate =
+      state.stage === "implement" &&
+      (lastStageReason === "reject-checks" ||
+        (lastStageReason === "check-failed" &&
+          store.workflowRead((db) => v2CheckFeedback(db, state))));
     let attempt: Attempt;
     try {
       attempt = await tasks.openV2(task, {
@@ -321,6 +497,7 @@ export class Conductor {
         ...(checks && { checkProtectedPaths: checks.protectedPaths }),
         ...(rebase && { previousBase: rebase.previousBase }),
         ...((resumingPinnedStage ||
+          revisingCheckedCandidate ||
           (rebasedCandidate && state.stage === "check")) &&
           state.candidateCommit &&
           state.candidateDigest && {
@@ -398,7 +575,7 @@ export class Conductor {
           await this.#implement(task, state, attempt, tail);
           break;
         case "check":
-          await this.#check(task, state, attempt, rebasedCandidate);
+          await this.#check(task, state, attempt, rebasedCandidate, pinned);
           break;
         case "ai-review":
           await this.#review(task, state, attempt);
@@ -447,12 +624,13 @@ export class Conductor {
       }
       if (!this.#canContinue()) return;
       const verificationDigest = tasks.readV2VerificationDigest();
-      if (!verificationDigest) {
+      const configuration = this.#options.checkConfiguration;
+      const checks = this.#options.readChecks?.();
+      if (!verificationDigest && !configuration) {
         this.#advance(task, state, actorFailed("verification-unconfigured"));
         return;
       }
-      const checkDigest =
-        this.#options.readChecks?.()?.digest ?? verificationDigest;
+      const checkDigest = checks?.digest ?? verificationDigest ?? null;
       const branch = taskBranch(task.id);
       const planned = store.workflowWrite((db, audit) => {
         if (v2Task(db, task.id)?.revision !== state.revision) return null;
@@ -473,7 +651,7 @@ export class Conductor {
           rule: "no-planner",
         });
         audit.append("task.verification-pinned", "task", task.id, {
-          verificationDigest,
+          verificationDigest: verificationDigest ?? NO_VERIFICATION,
         });
         return transitionV2Task(db, audit, task.id, state.revision, {
           stage: state.stage,
@@ -659,6 +837,29 @@ export class Conductor {
   ) {
     const { store } = this.#options;
     const { flow } = attempt;
+    const checkFeedback = this.#checkFeedback(state, tail);
+    if (checkFeedback) {
+      const notes = await this.#screenCheckFeedback(checkFeedback.notes);
+      if (
+        !this.#canContinue() ||
+        store.v2Task(task.id)?.revision !== state.revision
+      )
+        return;
+      if (notes !== checkFeedback.notes) {
+        store.workflowWrite((db, audit) => {
+          audit.append("task.check-feedback", "task", task.id, {
+            revision: state.revision,
+            notesDigest: contentDigest(notes),
+            redacted: true,
+            phase: "delivery",
+          });
+          db.query(
+            "UPDATE v2_check_evidence SET data = ? WHERE task_id = ? AND revision = ? AND kind = 'feedback'",
+          ).run(JSON.stringify({ notes }), task.id, state.revision);
+        });
+        checkFeedback.notes = notes;
+      }
+    }
     const worker = await runTaskActor(
       store,
       task,
@@ -668,9 +869,14 @@ export class Conductor {
       async (id, observed) => {
         observed.revision = state.roundTrips > 0;
         let pin =
-          tail?.kind === "candidate.created"
+          tail?.kind === "candidate.created" && !checkFeedback
             ? await flow.currentCandidate!()
-            : await flow.worker(id, tail !== undefined, observed);
+            : await flow.worker(
+                id,
+                tail !== undefined,
+                observed,
+                checkFeedback,
+              );
         let { changes, paths } = await this.#assess(task, attempt, pin);
         if (!paths.length && flow.resolve && this.#canContinue()) {
           await flow.resolve(id);
@@ -742,8 +948,8 @@ export class Conductor {
   #runningCheck(taskId: string) {
     return this.#options.store.workflowRead((db) =>
       db
-        .query<{ id: string; commit: string }>(
-          `SELECT id, commit_oid AS "commit" FROM check_runs
+        .query<{ id: string; commit: string; digest: string | null }>(
+          `SELECT id, commit_oid AS "commit", check_digest AS digest FROM check_runs
          WHERE task_id = ? AND status = 'running' AND check_name = 'verification'
          ORDER BY rowid DESC LIMIT 1`,
         )
@@ -805,15 +1011,24 @@ export class Conductor {
       status,
       checkSummary(event),
       event.run,
+      {
+        checkDigest: run.digest ?? state.checkDigest,
+      },
     );
   }
 
-  async #check(task: Task, state: V2Task, attempt: Attempt, rebased: boolean) {
+  async #check(
+    task: Task,
+    state: V2Task,
+    attempt: Attempt,
+    rebased: boolean,
+    config: ReturnType<typeof pinnedCheckConfiguration> | undefined,
+  ) {
     const { store } = this.#options;
     const { flow } = attempt;
     const verify = flow.verify;
     const commit = state.candidateCommit;
-    if (!verify || !commit) throw new Error("missing-v2-verification");
+    if (!commit) throw new Error("missing-v2-candidate");
     const pin = await flow.currentCandidate!();
     assertPin(state, pin);
     if (rebased) {
@@ -833,10 +1048,36 @@ export class Conductor {
           });
       });
     }
+    if (
+      config &&
+      (config.baseChecks || config.candidateChecks || config.definitionChanged)
+    ) {
+      await this.#runChecks(task, state, attempt, pin, config);
+      return;
+    }
+    if (!verify) {
+      this.#advance(task, state, actorFailed("verification-unconfigured"));
+      return;
+    }
+    if (!this.#canContinue()) return;
+    const verificationDigest = this.#options.tasks.readV2VerificationDigest();
+    if (
+      !verificationDigest ||
+      verificationDigest !== this.#plannedVerificationDigest(task.id) ||
+      (attempt.verificationDigest &&
+        attempt.verificationDigest !== verificationDigest)
+    ) {
+      this.#advance(task, state, actorFailed("verification-config-changed"));
+      return;
+    }
     const previous = this.#runningCheck(task.id);
     const run = {
       id: store.workflowWrite((db, audit) => {
-        if (v2Task(db, task.id)?.revision !== state.revision) return null;
+        if (
+          !this.#canContinue() ||
+          v2Task(db, task.id)?.revision !== state.revision
+        )
+          return null;
         if (previous)
           finishCheckRun(db, audit, {
             runId: previous.id,
@@ -850,16 +1091,27 @@ export class Conductor {
            AND commit_oid = ? LIMIT 1`,
             )
             .get(task.id, commit);
-        return beginCheckRun(db, audit, {
+        const digest =
+          this.#options.readChecks?.()?.digest ?? verificationDigest;
+        const id = beginCheckRun(db, audit, {
           taskId: task.id,
           name: "verification",
           location: "verification-vm",
           point: "before-ai-review",
           mode: "gate",
           commit,
-          ...(state.checkDigest && { digest: state.checkDigest }),
+          digest,
           rerun,
         });
+        audit.append("check.vm-authorized", "task", task.id, {
+          runId: id,
+          legacyVerification: true,
+          base: pin.base,
+          head: commit,
+          checkDefinitionVersion: digest,
+          reviewRuleVersion: store.v2ReviewRulesVersion(task.goalId),
+        });
+        return id;
       }),
     };
     if (!run.id) return;
@@ -900,6 +1152,405 @@ export class Conductor {
       { code: checked.failure },
       checked.executionId,
     );
+  }
+
+  #checkFeedback(state: V2Task, tail?: IntegrationEvent) {
+    if (
+      !state.baseMainCommit ||
+      !state.candidateCommit ||
+      !state.candidateDigest ||
+      tail?.kind !== "candidate.created" ||
+      tail.candidate !== state.candidateCommit ||
+      tail.digest !== state.candidateDigest
+    )
+      return undefined;
+    const reason = this.#lastStageReason(state.taskId);
+    if (reason !== "check-failed" && reason !== "reject-checks")
+      return undefined;
+    const { store } = this.#options;
+    const notes =
+      reason === "reject-checks"
+        ? "The operator rejected changes to the Check definitions or grading inputs. Revise the candidate to address the rejection."
+        : store.workflowRead((db) => v2CheckFeedback(db, state));
+    return notes
+      ? {
+          pin: {
+            base: state.baseMainCommit,
+            candidate: state.candidateCommit,
+            digest: state.candidateDigest,
+          },
+          notes,
+        }
+      : undefined;
+  }
+
+  async #runChecks(
+    task: Task,
+    state: V2Task,
+    attempt: Attempt,
+    pin: PinnedCandidate,
+    config: ReturnType<typeof pinnedCheckConfiguration>,
+  ) {
+    const {
+      store,
+      checkConfiguration,
+      scan = builtInCredentialScanner,
+    } = this.#options;
+    const { base, candidate: head } = pin;
+    const gitDir = checkConfiguration!.gitDir;
+    const reviewRuleVersion = store.v2ReviewRulesVersion(state.goalId);
+    const approval = await detectCheckApproval(gitDir, base, head, config);
+    const binding = {
+      base,
+      head,
+      checkDefinitionVersion: approval.approvalDigest,
+      reviewRuleVersion,
+    };
+    const approved = store.workflowRead((db) => v2ApprovedChecks(db, task.id));
+    if (
+      approval.required &&
+      (!approved || !matchesCheckApprovalBinding(approved, binding))
+    ) {
+      await this.#requestCheckApproval(task, state, config, approval, binding);
+      return;
+    }
+    const checks = approval.required
+      ? config.candidateChecks
+      : config.baseChecks;
+    if (!checks) {
+      this.#advance(task, state, actorFailed("no-gates"));
+      return;
+    }
+    const runner = attempt.flow.verificationCheckRunner;
+    if (!runner) throw new Error("missing-v2-check-runner");
+    const recover = store.workflowWrite((db, audit) => {
+      if (
+        !this.#canContinue() ||
+        v2Task(db, task.id)?.revision !== state.revision
+      )
+        return false;
+      for (const { id } of db
+        .query<{ id: string }>(
+          "SELECT id FROM check_runs WHERE task_id = ? AND status = 'running'",
+        )
+        .all(task.id)) {
+        finishCheckRun(db, audit, { runId: id, status: "interrupted" });
+      }
+      return true;
+    });
+    if (!recover) return;
+    let configAtStart = config;
+    let rulesAtStart = reviewRuleVersion;
+    let result;
+    try {
+      result = await new CheckRunner(runner, this.#checkSlots).run({
+        taskId: task.id,
+        gitDir,
+        checks,
+        commit: head,
+        point: "before-ai-review",
+        scan,
+        serial: true,
+        recorder: {
+          start: (run: CheckRunStart) => {
+            if (!this.#canContinue()) throw new CheckStartCancelled();
+            const runsInVm = run.location === "verification-vm" && !run.skipped;
+            if (runsInVm)
+              configAtStart = pinnedCheckConfiguration(
+                checkConfiguration!,
+                base,
+                head,
+              );
+            const runId = store.workflowWrite((db, audit) => {
+              if (
+                !this.#canContinue() ||
+                v2Task(db, task.id)?.revision !== state.revision
+              )
+                return null;
+              if (runsInVm) {
+                rulesAtStart = store.v2ReviewRulesVersion(state.goalId);
+                if (
+                  rulesAtStart !== reviewRuleVersion ||
+                  configAtStart.configVersion !== config.configVersion
+                )
+                  return null;
+              }
+              const rerun =
+                run.rerun ||
+                !!db
+                  .query(
+                    `SELECT 1 FROM check_runs WHERE task_id = ? AND check_name = ?
+            AND point = ? AND commit_oid = ? LIMIT 1`,
+                  )
+                  .get(task.id, run.name, run.point, head);
+              const id = beginCheckRun(db, audit, {
+                ...run,
+                taskId: task.id,
+                rerun,
+              });
+              if (runsInVm)
+                audit.append("check.vm-authorized", "task", task.id, {
+                  runId: id,
+                  ...binding,
+                });
+              return id;
+            });
+            if (!runId) throw new CheckStartCancelled();
+            return runId;
+          },
+          finish: (id, status, result) =>
+            store.workflowWrite((db, audit) => {
+              finishCheckRun(db, audit, { runId: id, status, result });
+            }),
+        },
+      });
+    } catch (error) {
+      if (error instanceof CandidateCheckDeclarationError) {
+        await this.#recordCheckFeedback(task, state, [
+          `Invalid candidate Check declaration. ${error.message}`,
+        ]);
+        return;
+      }
+      if (error instanceof BaseCheckConfigurationError) {
+        if (this.#canContinue())
+          this.#advance(
+            task,
+            state,
+            actorFailed(error.message),
+            {},
+            (_, audit) =>
+              audit.append(
+                "task.check-config-invalid",
+                "task",
+                task.id,
+                checkConfigProblem(error),
+              ),
+          );
+        return;
+      }
+      if (!(error instanceof CheckStartCancelled)) throw error;
+      if (
+        !this.#canContinue() ||
+        store.v2Task(task.id)?.revision !== state.revision
+      )
+        return;
+      const currentApproval = await detectCheckApproval(
+        gitDir,
+        base,
+        head,
+        configAtStart,
+      );
+      if (approval.required || currentApproval.required)
+        await this.#requestCheckApproval(
+          task,
+          state,
+          configAtStart,
+          currentApproval,
+          {
+            base,
+            head,
+            checkDefinitionVersion: currentApproval.approvalDigest,
+            reviewRuleVersion: rulesAtStart,
+          },
+        );
+      return;
+    }
+    if (!this.#canContinue()) return;
+    const boundary = [...result.gateRuns, ...result.advisoryRuns].find(
+      (run) => run.classification === "boundary-violation",
+    );
+    if (boundary) {
+      this.#advance(task, state, actorFailed(boundary.result.code));
+      return;
+    }
+    const lastGate = [
+      ...new Map(result.gateRuns.map((run) => [run.name, run])).values(),
+    ];
+    if (lastGate.some((run) => run.classification === "infrastructure")) {
+      const retries = store.workflowRead(
+        (db) =>
+          db
+            .query<{ count: number }>(
+              `SELECT count(*) AS count FROM events
+           WHERE subject_kind = 'task' AND subject_id = ? AND kind = 'task.stage-changed'
+           AND json_extract(data, '$.reason') = 'check-retry'`,
+            )
+            .get(task.id)!.count,
+      );
+      this.#advance(task, state, {
+        type:
+          retries < Math.min(task.content.budgets.maxRetries, MAX_REVISIONS)
+            ? "check-retry"
+            : "check-infra",
+      });
+      return;
+    }
+    if (result.status === "fail") {
+      const lines = lastGate
+        .filter((run) => run.status !== "passed")
+        .flatMap(({ name, status, result: { code, lastLines } }) => [
+          { name, status, code },
+          ...lastLines,
+        ]);
+      await this.#recordCheckFeedback(task, state, lines);
+      return;
+    }
+    if (result.status !== "pass") {
+      this.#advance(
+        task,
+        state,
+        actorFailed(
+          result.status === "pending-host" ? "host-check-required" : "no-gates",
+        ),
+      );
+      return;
+    }
+    this.#advance(
+      task,
+      state,
+      { type: "check-passed" },
+      { checkDigest: approval.approvalDigest },
+      (_, audit) => {
+        audit.append("task.checks-passed", "task", task.id, {
+          ...binding,
+          configVersion: config.configVersion,
+          approvalRequired: approval.required,
+          gates: lastGate.map(({ name }) => name),
+        });
+      },
+    );
+  }
+
+  async #requestCheckApproval(
+    task: Task,
+    state: V2Task,
+    config: ReturnType<typeof pinnedCheckConfiguration>,
+    approval: Awaited<ReturnType<typeof detectCheckApproval>>,
+    binding: CheckApprovalBinding,
+  ) {
+    const { checkConfiguration, scan = builtInCredentialScanner } =
+      this.#options;
+    const { base, head } = binding;
+    const gitDir = checkConfiguration!.gitDir;
+    const inputsChanged = [];
+    let bytes = 0;
+    for (const path of approval.inputsChanged) {
+      bytes += Buffer.byteLength(JSON.stringify(path)) + 1;
+      if (bytes > 64 * 1024) break;
+      inputsChanged.push(path);
+    }
+    const patch =
+      inputsChanged.length &&
+      inputsChanged.length === approval.inputsChanged.length
+        ? await gradingInputPatch(gitDir, base, head, inputsChanged)
+        : null;
+    const inputPatch = patch?.toString("utf8") ?? null;
+    const patchFits =
+      inputPatch !== null &&
+      Buffer.byteLength(JSON.stringify(inputPatch)) <= 32 * 1024;
+    const diff = {
+      definitionDiff: config.definitionDiff,
+      inputsChanged,
+      inputsOmitted: approval.inputsChanged.length - inputsChanged.length,
+      inputPatch: patchFits ? inputPatch : null,
+      inputPatchOmitted: approval.inputsChanged.length > 0 && !patchFits,
+    };
+    try {
+      const json = JSON.stringify({
+        ...diff,
+        inputsChanged: approval.inputsChanged,
+      });
+      await builtInCredentialScanner(json, patch ?? "");
+      if (scan !== builtInCredentialScanner) await scan(json, patch ?? "");
+    } catch (error) {
+      const code =
+        error instanceof ClaudeRunError &&
+        error.code === "credential-leak" &&
+        !(error instanceof CredentialScanIncomplete)
+          ? "credential-leak"
+          : "scan-incomplete";
+      this.#advance(task, state, actorFailed(code));
+      return;
+    }
+    if (!this.#canContinue()) return;
+    this.#advance(
+      task,
+      state,
+      actorFailed("check-approval-required"),
+      {},
+      (db, audit) => {
+        const revision = state.revision + 1;
+        const request = {
+          ...binding,
+          revision,
+          configVersion: config.configVersion,
+        };
+        const evidence = boundV2CheckApprovalRequest(
+          { ...request, ...diff },
+          approval.inputsChanged,
+        );
+        audit.append("task.check-approval-required", "task", task.id, {
+          ...request,
+          diffDigest: contentDigest({
+            ...diff,
+            inputsChanged: approval.inputsChanged,
+          }),
+        });
+        saveV2CheckEvidence(db, task.id, revision, "approval", evidence);
+      },
+    );
+  }
+
+  async #recordCheckFeedback(
+    task: Task,
+    state: V2Task,
+    lines: (string | { name: string; status: string; code: string })[],
+  ) {
+    const kept: string[] = [];
+    const omission = JSON.stringify("[Additional Check output omitted]");
+    let bytes = Buffer.byteLength(omission) + 4;
+    for (const entry of lines) {
+      const line = JSON.stringify(entry);
+      bytes += Buffer.byteLength(line) + 2;
+      if (bytes > VERIFICATION_NOTE_LIMIT_BYTES) {
+        kept.push(omission);
+        break;
+      }
+      kept.push(line);
+    }
+    const original = `[\n${kept.join(",\n")}\n]`;
+    const sources = lines.map((line) =>
+      typeof line === "string" ? line : JSON.stringify(line),
+    );
+    const notes = await this.#screenCheckFeedback(original, ...sources);
+    if (!this.#canContinue()) return;
+    this.#advance(task, state, { type: "check-failed" }, {}, (db, audit) => {
+      const revision = state.revision + 1;
+      audit.append("task.check-feedback", "task", task.id, {
+        revision,
+        notesDigest: contentDigest(notes),
+        ...(notes !== original && { redacted: true }),
+      });
+      saveV2CheckEvidence(db, task.id, revision, "feedback", { notes });
+    });
+  }
+
+  async #screenCheckFeedback(notes: string, ...sources: string[]) {
+    const { scan = builtInCredentialScanner } = this.#options;
+    try {
+      if (!sources.length && notes.startsWith("[")) {
+        const entries: unknown = JSON.parse(notes);
+        if (Array.isArray(entries))
+          sources = entries.filter(
+            (entry): entry is string => typeof entry === "string",
+          );
+      }
+      await builtInCredentialScanner(notes, ...sources);
+      if (scan !== builtInCredentialScanner) await scan(notes, ...sources);
+      return notes;
+    } catch {
+      return withheldCheckFeedback;
+    }
   }
 
   #reviewerExecution(task: Task, id: string, mode: "verification" | "review") {
@@ -1058,7 +1709,11 @@ export class Conductor {
     }
     const awaitingReviewer =
       state.stage === "check" ||
-      (state.stage === "ai-review" && resumingPinnedStage);
+      (state.stage === "ai-review" &&
+        (resumingPinnedStage ||
+          this.#options.store.workflowRead((db) =>
+            v2CheckGateEvidence(db, state),
+          )));
     if (awaitingReviewer && tail.kind === "candidate.created") {
       if (
         tail.candidate !== state.candidateCommit ||
@@ -1076,6 +1731,7 @@ export class Conductor {
       return true;
     }
     if (tail.kind === "candidate.created" && state.stage === "implement") {
+      if (this.#checkFeedback(state, tail)) return false;
       const previous = workTail(events.slice(0, events.lastIndexOf(tail)));
       const resolved =
         tail.resolved || previous?.kind === "environment.resolve-authorized";

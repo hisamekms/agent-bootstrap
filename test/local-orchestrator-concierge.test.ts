@@ -4,6 +4,13 @@ import {
   resolveChecks,
 } from "../src/local-orchestrator/checks.ts";
 import { claudeResult } from "./local-orchestrator-fixture.ts";
+import {
+  configRoot,
+  loadConfig,
+  resolvedChecks,
+  writePrivateConfig,
+} from "../src/config/layers.ts";
+import { requireV2Publish } from "../src/publish/tasks.ts";
 import { addProject } from "../src/config/projects.ts";
 import { EnvironmentStore } from "../src/environments/store.ts";
 import { resolveTarget } from "../src/local-orchestrator/target.ts";
@@ -86,7 +93,10 @@ import {
   conciergeFailure,
   recordWorkplaceCheckConfiguration,
 } from "../spike/local-orchestrator/concierge.ts";
-import { userStateDirectory } from "../src/local-orchestrator/claude-config.ts";
+import {
+  loadClaudeConfig,
+  userStateDirectory,
+} from "../src/local-orchestrator/claude-config.ts";
 import { createSecretScreen } from "../src/secret-file.ts";
 import {
   conciergeContainmentFingerprint,
@@ -113,6 +123,7 @@ test("Workplace records configured Checks and continues when the evidence write 
             argv: ["bun", "test"],
             where: "verification-vm",
             mode: "gate",
+            inputs: ["package.json"],
             when: ["before-pr"],
           },
         ],
@@ -226,6 +237,84 @@ async function fixture<T>(
     await rm(root, { recursive: true, force: true });
   }
 }
+
+test("input-less VM gates load and start Concierge in v1 but prevent v2 startup", async () => {
+  await fixture(async (repoRoot, store, target) => {
+    const unavailable = async () => assert.fail("unexpected host operation");
+    const file = join(target.configDirectory, "local.json");
+    let launched = false;
+    for (const workflow of ["v1", "v2"] as const) {
+      writePrivateConfig(file, configRoot(target.env), {
+        version: 1,
+        workflow,
+        publish: { enabled: true },
+        checks: {
+          definitions: [
+            {
+              name: "unit",
+              argv: ["fixture-check"],
+              where: "verification-vm",
+              mode: "gate",
+              when: ["before-ai-review"],
+            },
+          ],
+        },
+      });
+      const { config } = loadConfig(target.env, target.configDirectory);
+      assert.equal(config.checks?.definitions[0]?.inputs, undefined);
+      const running = startConcierge(
+        {
+          store,
+          config:
+            workflow === "v1"
+              ? { ...config, publish: { enabled: false } }
+              : config,
+          baseImage: ALPINE_3_23.reference,
+          auth,
+          install,
+          snapshot: snapshotConciergeRepo,
+          hostCheckPaths: {
+            agentHome: target.directory,
+            auditRoot: target.directory,
+            tryJobSlot: () => () => {},
+            tryRecoverySlot: () => () => {},
+          },
+          async listen() {
+            return { async close() {} };
+          },
+          host: {
+            async prepareConciergeVolume() {
+              return { reused: false };
+            },
+            async runConcierge(_plan, id, use) {
+              launched = true;
+              await use({
+                async attach() {
+                  return { exitCode: 0 };
+                },
+              });
+              return { id, outcome: "ok" };
+            },
+            runPlanner: unavailable,
+            runReviewer: unavailable,
+          },
+        },
+        { repoRoot, target, model },
+      );
+      if (workflow === "v1") {
+        await running;
+        assert.ok(launched);
+        launched = false;
+      } else {
+        await assert.rejects(
+          running,
+          /checks\.definitions\[0\]\.inputs.*at least one grading input/,
+        );
+        assert.equal(launched, false);
+      }
+    }
+  });
+});
 
 test("Concierge secret grants refuse launch before touching the host", async () => {
   await fixture(async (repoRoot, store, target) => {
@@ -1782,17 +1871,57 @@ for (const drainTimesOut of [false, true])
         const stop = new AbortController();
         let sessionId: string | undefined;
         let runnerDrain: Promise<void> | undefined;
+        writePrivateConfig(
+          join(target.configDirectory, "local.json"),
+          configRoot(target.env),
+          {
+            version: 1,
+            workflow: "v2",
+            publish: { enabled: true },
+            checks: {
+              definitions: [
+                {
+                  name: "unit",
+                  argv: ["fixture-check"],
+                  where: "verification-vm",
+                  mode: "gate",
+                  when: ["before-ai-review"],
+                  inputs: ["scripts/check.sh"],
+                },
+              ],
+            },
+          },
+        );
+        const layers = loadConfig(target.env, target.configDirectory);
+        const effective = loadClaudeConfig(
+          target.env,
+          target.configDirectory,
+          undefined,
+          layers,
+        );
+        assert.equal(layers.config.verification, undefined);
+        assert.equal(resolvedChecks(layers)?.definitions[0]?.name, "unit");
+        requireV2Publish(
+          layers.config.workflow === "v2",
+          layers.config.verification,
+          effective.config.publish,
+          resolvedChecks(layers),
+        );
+        const { checks: _checks, ...configWithoutChecks } = effective.config;
         const running = startConcierge(
           {
             store,
-            config: { version: 1, workflow: "v2", publish: { enabled: true } },
+            config: drainTimesOut ? configWithoutChecks : effective.config,
+            checkConfiguration: {
+              gitDir: join(target.directory, "repository.git"),
+              readLocal: () => ({ checks: layers.local.checks }),
+            },
             createLiveBase: ({ publish: _publish, ...liveOptions }) =>
               new LiveBase(liveOptions),
             baseImage: ALPINE_3_23.reference,
             auth,
             install,
             snapshot: snapshotConciergeRepo,
-            verification: { command: { argv: ["verify"], timeoutMs: 1000 } },
             hostCheckPaths: {
               agentHome: target.directory,
               auditRoot: target.directory,
@@ -2809,7 +2938,7 @@ test("Concierge starts with v1 configuration and holds a persisted v2 Task for t
                       (row) =>
                         row.kind === "task-v2-held" &&
                         row.taskId === task.id &&
-                        row.code === "publish-disabled",
+                        row.code === "workflow-v1-configured",
                     ),
                 );
                 return { exitCode: 0 };
@@ -2826,7 +2955,7 @@ test("Concierge starts with v1 configuration and holds a persisted v2 Task for t
     assert.equal(attached, true);
     assert.equal(store.goalWorkflow(goalId), "v2");
     const state = store.v2Task(task.id)!;
-    assert.equal(state.holdReason, "publish-disabled");
+    assert.equal(state.holdReason, "workflow-v1-configured");
     assert.equal(
       store.operatorV2TaskAction(
         task.id,

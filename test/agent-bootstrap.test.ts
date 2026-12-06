@@ -455,6 +455,8 @@ describe("agent-bootstrap", () => {
       "policy",
       "events",
       "show-execution",
+      "task-review",
+      "task-resume",
       "retry-task",
       "reconcile",
       "update-goal-base",
@@ -482,6 +484,20 @@ describe("agent-bootstrap", () => {
       assert.deepEqual(JSON.parse(selected.stdout).topics, {
         [topic]: schema.topics[topic],
       });
+    }
+    assert.deepEqual(calls, []);
+  });
+
+  test("the launcher routes Check review and resume to the operator CLI", async () => {
+    const { host, calls } = fakeHost(checkout, "/nonexistent");
+    for (const args of [
+      ["task-review", "task-1", "approve-checks"],
+      ["task-review", "task-1", "reject-checks"],
+      ["task-resume", "task-1"],
+    ]) {
+      const result = await invoke(args, checkout, host);
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, /requires a terminal on stdin and stdout/);
     }
     assert.deepEqual(calls, []);
   });

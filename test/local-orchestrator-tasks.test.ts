@@ -1,3 +1,4 @@
+import { parseChecksConfig } from "../src/local-orchestrator/checks.ts";
 import {
   scopeCollisions,
   scopeTreeTypeChanges,
@@ -4854,10 +4855,8 @@ test("approval keeps usage when a human answers while the Reviewer runs", async 
   assert.equal(store.taskTokens(taskId), 11);
 });
 
-test(
-  "v2 real Git pins fresh main, reruns both gates, and reviews a classified candidate",
-  gitTestOptions,
-  async () => {
+function v2RealGitCase(configured: boolean) {
+  return async () => {
     using state = orchestratorFixture("lo-v2-git-");
     const { root, store } = state;
     const repoRoot = join(root, "checkout");
@@ -4874,7 +4873,10 @@ test(
     const original = git("rev-parse", "HEAD");
     store.configureWorkflow("v2");
     store.setScopeGrowth("off", "cli");
-    const goalId = goal(store);
+    const goalId = goal(store, undefined, "base", "Goal", undefined, {
+      ...budgets,
+      maxRetries: 1,
+    });
     const taskId = store.nextStartableV2Task()!.taskId;
     const branch = taskBranch(taskId);
 
@@ -4955,8 +4957,43 @@ test(
             },
           };
         },
-        async runVerification(_plan, id) {
+        async runVerification(plan, id) {
           roles.push("Verification");
+          if (configured) {
+            assert.equal(plan.captureCheckResult, true);
+            assert.equal(plan.sandbox.profile, "base");
+            assert.deepEqual(plan.command.argv, ["fixture-check"]);
+            const pinned = store.v2Task(taskId)!.candidateCommit;
+            assert.equal(
+              git(
+                `--git-dir=${plan.sandbox.repository!.gitDir}`,
+                "rev-parse",
+                "HEAD",
+              ),
+              pinned,
+            );
+            assert.ok(
+              store
+                .listEvents({ subjectId: taskId, limit: 2 })
+                .some(({ kind }) => kind === "check.vm-authorized"),
+            );
+            if (++verificationRuns <= 2)
+              return {
+                id: "fixture",
+                outcome: "failed",
+                infrastructureFailure: {},
+              };
+            return {
+              id: "fixture",
+              outcome: "ok",
+              checkResult: {
+                status: "exited",
+                exitCode: 0,
+                stdout: Buffer.from("passed"),
+                stderr: Buffer.alloc(0),
+              },
+            };
+          }
           if (++verificationRuns === 1) return { id: id!, outcome: "failed" };
           return {
             id: id!,
@@ -4986,10 +5023,36 @@ test(
       store,
       tasks: executor,
       tryVmJobSlot: () => () => {},
-      readChecks: () => ({
-        digest: "d".repeat(64),
-        protectedPaths: ["docs/*.md"],
-      }),
+      ...(configured
+        ? {
+            checkConfiguration: {
+              gitDir: join(directory, "repository.git"),
+              readLocal: () => ({
+                checks: parseChecksConfig(
+                  {
+                    protectedPaths: ["docs/*.md"],
+                    definitions: [
+                      {
+                        name: "fixture",
+                        where: "verification-vm",
+                        mode: "gate",
+                        when: ["before-ai-review"],
+                        argv: ["fixture-check"],
+                        inputs: ["package.json"],
+                      },
+                    ],
+                  },
+                  "local",
+                ),
+              }),
+            },
+          }
+        : {
+            readChecks: () => ({
+              digest: "d".repeat(64),
+              protectedPaths: ["docs/*.md"],
+            }),
+          }),
       async currentMain(options) {
         assert.deepEqual(options, { fresh: true });
         return git("rev-parse", "main");
@@ -5013,6 +5076,10 @@ test(
         .some(({ kind }) => kind === "task.scope-growth-overridden"),
     );
     await conductor.tick();
+    if (configured) {
+      assert.equal(store.v2Task(taskId)?.holdReason, null);
+      await conductor.tick();
+    }
     const checkHold = store.v2Task(taskId)!;
     assert.equal(checkHold.stage, "check");
     assert.equal(checkHold.holdReason, "verification-infrastructure");
@@ -5042,6 +5109,7 @@ test(
       "Executor",
       "Verification",
       "Verification",
+      ...(configured ? ["Verification"] : []),
       "Reviewer",
       "Reviewer",
     ]);
@@ -5056,6 +5124,9 @@ test(
       [
         { commit: implemented.candidateCommit, rerun: 0 },
         { commit: implemented.candidateCommit, rerun: 1 },
+        ...(configured
+          ? [{ commit: implemented.candidateCommit, rerun: 1 }]
+          : []),
       ],
     );
     const grants = new Map<string, string[]>(
@@ -5107,8 +5178,16 @@ test(
         instructionLayers: { reviewer: { base } },
       },
     );
-  },
-);
+  };
+}
+
+for (const configured of [false, true]) {
+  test(
+    `v2 real Git pins fresh main and reviews a classified candidate after ${configured ? "configured Checks" : "legacy verification"}`,
+    gitTestOptions,
+    v2RealGitCase(configured),
+  );
+}
 
 function stage3Fixture(
   state: TaskState,

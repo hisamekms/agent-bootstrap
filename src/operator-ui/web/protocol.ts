@@ -505,7 +505,9 @@ export interface Methods extends GoalPublishMethods {
             | "withdraw"
             | "resume"
             | "accept-merged"
-            | "close-as-withdrawn";
+            | "close-as-withdrawn"
+            | "approve-checks"
+            | "reject-checks";
           note?: never;
         }
     );

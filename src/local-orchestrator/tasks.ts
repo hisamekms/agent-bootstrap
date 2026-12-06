@@ -1,3 +1,8 @@
+import {
+  VerificationCheckError,
+  type VerificationCheckRunner,
+} from "./check-runner.ts";
+import { CredentialScanIncomplete } from "./credential-scan.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { BASE_PROTECTED_PATHS } from "./checks.ts";
 import { humanReviewMatcher } from "./human-review-paths.ts";
@@ -196,12 +201,15 @@ type CandidateReview = PinnedCandidate & {
 };
 
 export interface TaskFlow {
+  readonly verificationCheckRunner?: VerificationCheckRunner;
+
   readonly workerAgent?: Pick<RoleHarness, "harness" | "model">;
   readonly reviewerAgent?: Pick<RoleHarness, "harness" | "model">;
   worker(
     id: string,
     revise: boolean,
     observed: ActorResult,
+    checkFeedback?: { pin: PinnedCandidate; notes: string },
   ): Promise<PinnedCandidate>;
   review(id: string, observed: ActorResult): Promise<CandidateReview>;
   verify?: (id: string, observed: ActorResult) => Promise<boolean>;
@@ -1038,12 +1046,80 @@ export function createTaskExecutor(options: {
     const flow: TaskFlow = {
       workerAgent: worker,
       reviewerAgent: reviewer,
-      async worker(id, revise, observed) {
+      async worker(id, revise, observed, checkFeedback) {
         workerResult = observed;
         return revise
-          ? integration.revise(id, observed.hostCheckRevision)
+          ? integration.revise(id, observed.hostCheckRevision, checkFeedback)
           : integration.prepareCandidate(id);
       },
+      ...(v2 && {
+        verificationCheckRunner: {
+          async run({ commit, command, sandbox }) {
+            const { candidate } = await integration.currentCandidate();
+            if (commit !== candidate)
+              throw new GitIntegrationError("stale-base");
+            if (command.signal.aborted)
+              throw new VerificationCheckError("runner-timeout");
+            const prepared = await git.prepareWorkspace({ base: commit });
+            try {
+              if (command.signal.aborted)
+                throw new VerificationCheckError("runner-timeout");
+              const result = await host.runVerification({
+                sandbox: {
+                  profile: sandbox.profile,
+                  maxLifetimeMs: sandbox.maxLifetimeMs,
+                  repository: { gitDir: prepared.gitDir, tree: prepared.tree },
+                },
+                command,
+                captureCheckResult: true,
+              });
+              if (result.code === "credential-leak")
+                throw new ClaudeRunError("credential-leak");
+              if (result.runtimeCode === "output-limit")
+                throw new CredentialScanIncomplete();
+              const infrastructure =
+                result.cleanupFailedSandboxId ||
+                result.infrastructureFailure ||
+                result.outcome === "denied" ||
+                (result.outcome === "failed" &&
+                  result.checkResult?.exitCode === 0);
+              const missingCommand =
+                result.checkResult?.exitCode === 126 ||
+                result.checkResult?.exitCode === 127;
+              if (result.checkResult) {
+                if (!infrastructure && !missingCommand)
+                  return result.checkResult;
+                const { stdout, stderr } = result.checkResult;
+                try {
+                  await builtInCredentialScanner(stdout, stderr);
+                  if (scan && scan !== builtInCredentialScanner)
+                    await scan(stdout, stderr);
+                } catch (error) {
+                  if (
+                    error instanceof ClaudeRunError &&
+                    error.code === "credential-leak"
+                  )
+                    throw error;
+                  throw new CredentialScanIncomplete();
+                }
+              }
+              if (infrastructure)
+                throw new VerificationCheckError("vm-start-failed");
+              if (missingCommand)
+                throw new VerificationCheckError("command-not-found");
+              if (result.outcome === "timed-out")
+                throw new VerificationCheckError("runner-timeout");
+              throw new VerificationCheckError("vm-start-failed");
+            } finally {
+              try {
+                await git.cleanupWorkspace(prepared.directory);
+              } catch {
+                // A private staging directory must not mask the VM outcome.
+              }
+            }
+          },
+        } satisfies VerificationCheckRunner,
+      }),
       async review(id, observed) {
         reviewerResult = observed;
         reviewerResponse = undefined;
@@ -1191,7 +1267,6 @@ export function createTaskExecutor(options: {
       )
         throw new GitIntegrationError("invalid-input");
       const verification = readVerification();
-      if (!verification) throw new TaskError("verification-infrastructure");
       const git = localGit(directory, branch);
       if (previousBase)
         await git.updateTaskBranchBase(task.id, previousBase, base);
@@ -1218,7 +1293,9 @@ export function createTaskExecutor(options: {
       return {
         ...opened,
         journal,
-        verificationDigest: v2VerificationDigest(verification),
+        ...(verification && {
+          verificationDigest: v2VerificationDigest(verification),
+        }),
         async patchId(pin) {
           if (pin.base !== base) throw new GitIntegrationError("stale-base");
           return git.patchId(await pinnedDiff(git, pin));

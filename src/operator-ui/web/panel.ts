@@ -2,7 +2,11 @@ import { memoryPanel } from "./memory-panel.ts";
 import { outputLanguageSetting } from "./output-language-setting.ts";
 import { conciergeActionsPanel } from "./concierge-actions-panel.ts";
 import { CONCIERGE_REFUSAL_LABELS } from "../../local-orchestrator/concierge-refusals.ts";
-import { escapeTerminalControls } from "../../local-orchestrator/display-text.ts";
+import {
+  escapeTerminalControls,
+  gitDiffCommand,
+} from "../../local-orchestrator/display-text.ts";
+import { declarationPath } from "../../config/project-declaration.ts";
 import { commitSubjectLimit } from "../../commit-convention.ts";
 import {
   proposalWithheldFields,
@@ -5430,6 +5434,121 @@ function taskRecord(task: TaskDetail) {
   return aside;
 }
 
+function checkApprovalControls(
+  task: TaskDetail,
+  channel: OperatorRequest,
+  refresh: () => void,
+) {
+  const request = task.workflow?.checkApproval;
+  if (!request) {
+    const hold = task.workflow?.holdReason;
+    if (hold === "host-check-required")
+      return textElement(
+        "p",
+        "ホストでの検査が必要です。実行機能は後続の PR で追加されます。",
+        "meta",
+      );
+    return hold && task.workflow?.stage === "check"
+      ? textElement("p", `検査を保留中 (${hold})`, "meta")
+      : undefined;
+  }
+  const feedback = textElement("p", "", "meta");
+  feedback.setAttribute("role", "status");
+  const choices = [
+    ["approve-checks", "検査の変更を承認"],
+    ["reject-checks", "検査の変更を差し戻す"],
+  ] as const;
+  const buttons = choices.map(([choice, label]) =>
+    action(label, `${choice}:${task.id}`, () => {
+      buttons.forEach((button) => (button.disabled = true));
+      void channel
+        .request("task.review", {
+          id: task.id,
+          revision: request.revision,
+          action: choice,
+        })
+        .then(refresh, (error: unknown) => {
+          feedback.textContent =
+            error instanceof Error ? error.message : "操作に失敗しました";
+          buttons.forEach((button) => (button.disabled = false));
+        });
+    }),
+  );
+  const displayDiff = (text: string) =>
+    text.split("\n").map(escapeTerminalControls).join("\n");
+  return group(
+    "section",
+    "card stack",
+    sectionTitle("検査の変更を確認"),
+    facts([
+      ["基点", request.base],
+      ["候補", request.head],
+    ]),
+    ...(request.definitionDiff
+      ? [
+          textElement("h4", "変更前の検査定義"),
+          textElement(
+            "pre",
+            displayDiff(JSON.stringify(request.definitionDiff.before, null, 2)),
+          ),
+          textElement("h4", "変更後の検査定義"),
+          textElement(
+            "pre",
+            displayDiff(JSON.stringify(request.definitionDiff.after, null, 2)),
+          ),
+        ]
+      : []),
+    ...(request.definitionDiffOmitted
+      ? [
+          textElement(
+            "p",
+            "検査定義の差分が表示上限を超えました。承認前に、対象の状態ディレクトリにある repository.git で差分を確認してください。",
+            "meta",
+          ),
+          ...diffHint(
+            gitDiffCommand(request.base, request.head, [declarationPath]),
+          ),
+        ]
+      : []),
+    ...(request.inputsChanged.length
+      ? [
+          textElement("h4", "変更された採点入力"),
+          group(
+            "ul",
+            "stack",
+            ...request.inputsChanged.map((path) =>
+              textElement("li", escapeTerminalControls(path)),
+            ),
+          ),
+        ]
+      : []),
+    ...(request.inputPatch !== null
+      ? [textElement("pre", displayDiff(request.inputPatch))]
+      : []),
+    ...(request.inputPatchOmitted
+      ? [
+          textElement(
+            "p",
+            "採点入力の差分が表示上限を超えました。承認前に、対象の状態ディレクトリにある repository.git で差分を確認してください。",
+            "meta",
+          ),
+          ...diffHint(
+            gitDiffCommand(
+              request.base,
+              request.head,
+              request.inputsOmitted ? [] : request.inputsChanged,
+            ),
+          ),
+        ]
+      : []),
+    ...(request.inputsOmitted
+      ? [textElement("p", `ほか ${request.inputsOmitted} 件`, "meta")]
+      : []),
+    group("div", "rowline", ...buttons),
+    feedback,
+  );
+}
+
 function taskDetail(
   task: TaskDetail,
   delegation: HTMLElement,
@@ -5440,6 +5559,7 @@ function taskDetail(
   hostCheckClear: HTMLElement | undefined,
   renderFindings: ModelNoteRenderer,
   openTask: (id: string) => void,
+  checkControls?: HTMLElement,
 ) {
   const needsDecision = Boolean(pending && !aiPending(pending));
   // A blocked host check stops all work, but only its own Task failed.
@@ -5731,6 +5851,7 @@ function taskDetail(
       : []),
   ]);
   const situationItems: Node[] = [
+    ...(checkControls ? [checkControls] : []),
     // Another Task's block still stops this one; keep its controls reachable.
     ...(hostCheckClear && !ownClear ? [hostCheckClear] : []),
     ...(!attention && decision ? [decision] : []),
@@ -12625,6 +12746,7 @@ export function createHostPanel(
                   : undefined,
                 renderReviewFindings,
                 (taskId) => navigate({ tab: "goals", taskId }),
+                checkApprovalControls(detail, channel, () => void refresh()),
               ),
             detail,
           );
@@ -12856,4 +12978,8 @@ export function createHostPanel(
       notice.textContent = "Workplace は終了しました。";
     },
   };
+}
+
+function diffHint(command: string | null) {
+  return command === null ? [] : [textElement("pre", command)];
 }

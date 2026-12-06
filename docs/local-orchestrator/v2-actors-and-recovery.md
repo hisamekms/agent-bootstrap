@@ -343,6 +343,11 @@ Task には関わらない。
 
 補足は次のとおりである。
 
+- **PR 3 の Check の保留。** ゲートが失敗すると、その CheckRun の要約を添えて
+  実装に戻す。検証 VM の基盤障害では、再試行が許されていれば段階を 1 回やり直し、
+  解消しなければ `verification-infrastructure` で保留する。host ゲートは
+  `host-check-required`、設定済みの Check にゲートがない場合は `no-gates` で保留する。
+  CheckApproval は定義または採点入力の変更を検査前に止める。
 - **往復に数えるもの。** 検査の失敗、AI レビューの `revise`、人のレビューの差し戻し、
   CheckApproval の却下、Investigator の `executor-fix` は往復に数える。Collision は別に数える。
   一時的な障害でのやり直し、基盤の失敗、セッションの切り替えは数えない。main が進んだ

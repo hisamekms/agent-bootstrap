@@ -1,3 +1,15 @@
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import type { CheckConfiguration } from "../src/local-orchestrator/check-approval.ts";
+import {
+  VerificationCheckError,
+  type VerificationCheckRunner,
+} from "../src/local-orchestrator/check-runner.ts";
+import { parseChecksConfig } from "../src/local-orchestrator/checks.ts";
+import { taskReviewAction } from "../src/local-orchestrator/operator-api.ts";
+import type { ExecResult } from "../src/sandbox-runtime.ts";
 import { GoalBranchChangeInProgressError } from "../src/local-orchestrator/store.ts";
 import { WorkerNeedsScopeError } from "../src/reviewed-integration.ts";
 import assert from "node:assert/strict";
@@ -8,10 +20,16 @@ import { ConfigError } from "../src/config/messages.ts";
 import { InstructionLayerError } from "../src/instruction-layers.ts";
 import {
   IntegrationJournalWriteError,
+  VERIFICATION_NOTE_LIMIT_BYTES,
   type IntegrationEvent,
 } from "../src/integration-journal.ts";
 import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
+import {
+  CredentialScanIncomplete,
+  type CredentialScanner,
+} from "../src/local-orchestrator/credential-scan.ts";
 import { Conductor } from "../src/local-orchestrator/conductor-runtime.ts";
+import { restartV2CheckChange } from "../src/local-orchestrator/workflow-store.ts";
 import { RELEASABLE_MAIN } from "../src/local-orchestrator/next-task.ts";
 import type { ScopeChange } from "../src/local-orchestrator/scope-growth.ts";
 import {
@@ -36,6 +54,7 @@ type Options = {
   review?: "pass" | "revise" | "concern";
   verification?: boolean;
   verificationFingerprint?: string;
+  onCurrentCandidate?: () => void;
   resolvedChecksDigest?: string;
   noSlot?: boolean;
   branchCollision?: boolean;
@@ -47,6 +66,10 @@ type Options = {
   clock?: () => number;
   rejectionEvidence?: Uint8Array;
   finishRetryDelay?: (ms: number) => Promise<unknown>;
+  checkConfiguration?: CheckConfiguration;
+  candidatePin?: typeof pin;
+  runCheck?: VerificationCheckRunner["run"];
+  scan?: CredentialScanner;
 };
 
 function fixture(options: Options = {}) {
@@ -56,6 +79,9 @@ function fixture(options: Options = {}) {
     options.profile,
   );
   const { store } = database;
+  let currentPin = options.candidatePin ?? pin;
+  const feedback: string[] = [];
+
   try {
     store.configureWorkflow("v2");
     const goal = store.proposeGoal(
@@ -92,6 +118,9 @@ function fixture(options: Options = {}) {
     let canContinue = true;
     const optionsForRuntime: ConstructorParameters<typeof Conductor>[0] = {
       store,
+      ...(options.checkConfiguration && {
+        checkConfiguration: options.checkConfiguration,
+      }),
       canContinue: () => canContinue,
       onTaskError: (taskId, code) => errors.push({ taskId, code }),
       ...(options.clock && { clock: options.clock }),
@@ -106,12 +135,14 @@ function fixture(options: Options = {}) {
         assert.deepEqual(fresh, { fresh: true });
         calls.push("current-main");
         if (options.mainUnavailable) throw new Error("fresh-main-unavailable");
-        return base;
+        return currentPin.base;
       },
-      async scan(value) {
-        if (value === "elsewhere/credential-marker")
-          throw new ClaudeRunError("credential-leak");
-      },
+      scan:
+        options.scan ??
+        (async (value) => {
+          if (value === "elsewhere/credential-marker")
+            throw new ClaudeRunError("credential-leak");
+        }),
       tryVmJobSlot() {
         if (options.noSlot) return;
         assert.equal(slot, false);
@@ -127,12 +158,14 @@ function fixture(options: Options = {}) {
             : (options.verificationFingerprint ?? checkDigest),
         async initializeV2(task, target) {
           assert.equal(target.branch, `lo/task-${task.id.slice(0, 8)}`);
-          assert.equal(target.base, base);
+          assert.equal(target.base, currentPin.base);
           calls.push("initialize");
           if (options.branchError) throw options.branchError;
           return !options.branchCollision;
         },
         async openV2(task, target) {
+          const { base, candidate, digest } = currentPin;
+          const pin = { base, candidate, digest };
           const key = `${task.id}:${target.attempt}`;
           const events = journals.get(key) ?? [];
           journals.set(key, events);
@@ -152,7 +185,28 @@ function fixture(options: Options = {}) {
               }),
             },
             flow: {
-              async worker(run, revise) {
+              ...(options.runCheck && {
+                verificationCheckRunner: {
+                  async run(request) {
+                    assert.equal(slot, true);
+                    assert.equal(request.commit, candidate);
+                    assert.equal(request.sandbox.verification, true);
+                    assert.ok(
+                      store
+                        .listEvents({ subjectId: task.id, limit: 2 })
+                        .some(({ kind }) => kind === "check.vm-authorized"),
+                    );
+                    calls.push("configured-check");
+                    return options.runCheck!(request);
+                  },
+                },
+              }),
+              async worker(run, revise, _, checkFeedback) {
+                if (checkFeedback) {
+                  assert.deepEqual(checkFeedback.pin, pin);
+                  feedback.push(checkFeedback.notes);
+                }
+
                 assert.equal(slot, true);
                 assert.equal(store.getExecution(run)?.status, "running");
                 assert.equal(store.getTask(task.id)?.status, "registered");
@@ -225,6 +279,7 @@ function fixture(options: Options = {}) {
                 );
               },
               async currentCandidate() {
+                options.onCurrentCandidate?.();
                 return pin;
               },
               ...(options.resolve && {
@@ -270,7 +325,14 @@ function fixture(options: Options = {}) {
       stageEvents,
       calls,
       errors,
+      feedback,
+      changePin(next: typeof pin) {
+        currentPin = next;
+      },
       journal,
+      stopScheduling: () => {
+        canContinue = false;
+      },
       resumeScheduling: () => {
         canContinue = true;
       },
@@ -1111,3 +1173,955 @@ test("v2 holds when the scope request evidence cannot be recorded", async () => 
     result: { code: "scope-request-unrecorded" },
   });
 });
+
+const vmGate = {
+  name: "gate",
+  argv: ["test-fixture"],
+  mode: "gate",
+  where: "verification-vm",
+  when: ["before-ai-review"],
+  inputs: ["grading/launch.sh"],
+};
+
+function checkRepository(
+  change:
+    | "none"
+    | "definition"
+    | "input"
+    | "invalid"
+    | "invalid-base"
+    | "large-patch" = "none",
+) {
+  const root = mkdtempSync(join(tmpdir(), "conductor-checks-"));
+  const git = (...args: string[]) =>
+    execFileSync("/usr/bin/git", args, {
+      cwd: root,
+      encoding: "utf8",
+      env: {
+        PATH: "/usr/bin:/bin",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_ALLOW_PROTOCOL: "",
+        GIT_AUTHOR_NAME: "Fixture",
+        GIT_AUTHOR_EMAIL: "fixture@example.test",
+        GIT_COMMITTER_NAME: "Fixture",
+        GIT_COMMITTER_EMAIL: "fixture@example.test",
+      },
+    }).trim();
+  const write = (path: string, content: string) => {
+    const filename = join(root, path);
+    mkdirSync(dirname(filename), { recursive: true });
+    writeFileSync(filename, content);
+  };
+  const commit = () => {
+    git("add", "-A");
+    git("commit", "-qm", "fixture");
+    return git("rev-parse", "HEAD");
+  };
+  git("init", "--quiet", "--template=");
+  const declaration = (definition: object) =>
+    write(
+      ".agent-bootstrap/project.json",
+      JSON.stringify({
+        version: 1,
+        checks: { definitions: [definition] },
+      }),
+    );
+  if (change !== "none")
+    declaration(change === "invalid-base" ? { ...vmGate, inputs: [] } : vmGate);
+  write("grading/launch.sh", "echo enabled");
+  const base = commit();
+  if (change === "definition")
+    declaration({ ...vmGate, argv: ["changed-check"] });
+  if (change === "input") write("grading/launch.sh", "echo changed");
+  if (change === "invalid") declaration({ ...vmGate, inputs: [] });
+  if (change === "large-patch")
+    write("grading/launch.sh", "echo changed for the fixture\n".repeat(1300));
+  write("docs/example.md", "Candidate");
+  const candidate = commit();
+  return {
+    base,
+    candidatePin: { base, candidate, digest },
+    gitDir: join(root, ".git"),
+    commitHead() {
+      write("docs/example.md", "New candidate");
+      return commit();
+    },
+    [Symbol.dispose]() {
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
+const checkExit = (exitCode = 0, stdout = ""): ExecResult => ({
+  status: "exited",
+  exitCode,
+  stdout: Buffer.from(stdout),
+  stderr: new Uint8Array(),
+});
+
+function recordedChecks(f: ReturnType<typeof fixture>) {
+  return f.store.workflowRead((db) =>
+    db
+      .query<{
+        name: string;
+        status: string;
+        commit: string;
+        digest: string;
+        location: string;
+        mode: string;
+        point: string;
+        rerun: number;
+        code: string | null;
+      }>(
+        `SELECT check_name AS name, status, commit_oid AS "commit", check_digest AS digest,
+      location, mode, point, rerun, json_extract(result_json, '$.code') AS code
+      FROM check_runs WHERE task_id = ? ORDER BY rowid`,
+      )
+      .all(f.taskId),
+  );
+}
+
+async function implement(f: ReturnType<typeof fixture>) {
+  const conductor = f.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  assert.equal(f.stage().stage, "check");
+  return conductor;
+}
+
+for (const change of ["definition", "input"] as const) {
+  test(`a changed Check ${change} waits for human approval before running the pinned candidate`, async () => {
+    using repo = checkRepository(change);
+    const commands: string[][] = [];
+    using f = fixture({
+      candidatePin: repo.candidatePin,
+      verification: false,
+      checkConfiguration: { gitDir: repo.gitDir, readLocal: () => ({}) },
+      async runCheck({ command }) {
+        commands.push([...command.argv]);
+        return checkExit();
+      },
+    });
+    const conductor = await implement(f);
+    await conductor.tick();
+    const request = f.store.v2TaskOperatorView(f.taskId)?.checkApproval;
+    assert.ok(request);
+    assert.equal(f.stage().holdReason, "check-approval-required");
+    assert.equal(request.head, repo.candidatePin.candidate);
+    assert.equal(request.base, repo.base);
+    assert.equal(Boolean(request.definitionDiff), change === "definition");
+    assert.deepEqual(
+      request.inputsChanged,
+      change === "input" ? ["grading/launch.sh"] : [],
+    );
+    if (change === "input") {
+      assert.match(request.inputPatch!, /-echo enabled/);
+      assert.match(request.inputPatch!, /\+echo changed/);
+    }
+    assert.deepEqual(recordedChecks(f), []);
+    for (const action of ["approve-checks", "reject-checks"] as const) {
+      for (const origin of [
+        "concierge",
+        "host-api",
+        "agent",
+        { kind: "actor", actor: "Executor" },
+      ]) {
+        const revision: number = request.revision;
+        assert.deepEqual(
+          await taskReviewAction(
+            f.store,
+            { id: f.taskId, revision, action },
+            origin,
+          ),
+          { error: { code: "approval-forbidden" } },
+        );
+        assert.throws(
+          () =>
+            f.store.operatorV2TaskAction(f.taskId, revision, action, origin),
+          { code: "approval-forbidden" },
+        );
+      }
+    }
+    const params = {
+      id: f.taskId,
+      revision: request.revision,
+      action: "approve-checks",
+    };
+    assert.deepEqual(
+      await taskReviewAction(
+        f.store,
+        { ...params, revision: request.revision - 1 },
+        "operator-ui",
+      ),
+      {
+        error: { code: "invalid-transition" },
+      },
+    );
+    assert.ok(
+      "result" in (await taskReviewAction(f.store, params, "operator-ui")),
+    );
+    await conductor.tick();
+    assert.equal(f.stage().stage, "ai-review");
+    assert.equal(f.stage().checkDigest, request.checkDefinitionVersion);
+    assert.equal(
+      f.store.v2MergeVersions(f.stage()).checkVersion,
+      request.checkDefinitionVersion,
+    );
+    assert.deepEqual(commands, [
+      change === "definition" ? ["changed-check"] : vmGate.argv,
+    ]);
+    assert.partialDeepStrictEqual(recordedChecks(f)[0], {
+      name: "gate",
+      status: "passed",
+      location: "verification-vm",
+      mode: "gate",
+      point: "before-ai-review",
+      commit: request.head,
+    });
+    assert.match(recordedChecks(f)[0]!.digest, /^[a-f0-9]{64}$/);
+    await conductor.tick();
+    assert.equal(f.stage().stage, "human-review");
+    assert.equal(f.calls.includes("verify"), false);
+  });
+}
+
+test("rejecting CheckApproval spends one round trip and feeds the rejection into revision", async () => {
+  using repo = checkRepository("definition");
+  using f = fixture({
+    candidatePin: repo.candidatePin,
+    checkConfiguration: { gitDir: repo.gitDir, readLocal: () => ({}) },
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  f.store.operatorV2TaskAction(
+    f.taskId,
+    f.stage().revision,
+    "reject-checks",
+    "cli",
+  );
+  assert.equal(f.stage().stage, "implement");
+  assert.equal(f.stage().roundTrips, 1);
+  await conductor.tick();
+  assert.ok(f.calls.includes("revise"));
+  assert.match(f.feedback[0]!, /operator rejected/);
+});
+
+test("approval is invalidated on a new head or effective Check configuration", async () => {
+  for (const change of ["head", "config"] as const) {
+    using repo = checkRepository("input");
+    let local = parseChecksConfig(
+      { definitions: [{ ...vmGate, name: "local" }] },
+      "local",
+    );
+    using f = fixture({
+      candidatePin: repo.candidatePin,
+      checkConfiguration: {
+        gitDir: repo.gitDir,
+        readLocal: () => ({ checks: local }),
+      },
+      async runCheck() {
+        throw new Error("Unapproved check started");
+      },
+    });
+    const conductor = await implement(f);
+    await conductor.tick();
+    const old = f.store.v2TaskOperatorView(f.taskId)!.checkApproval!;
+    f.store.operatorV2TaskAction(
+      f.taskId,
+      old.revision,
+      "approve-checks",
+      "cli",
+    );
+    if (change === "head") {
+      const newPin = { ...repo.candidatePin, candidate: repo.commitHead() };
+      f.changePin(newPin);
+      f.store.transitionV2Task(f.taskId, f.stage().revision, {
+        stage: "check",
+        reason: "operator-resume",
+        journalAttempt: 1,
+        candidateCommit: newPin.candidate,
+      });
+    } else {
+      local = parseChecksConfig(
+        {
+          definitions: [{ ...vmGate, name: "local", argv: ["changed-local"] }],
+        },
+        "local",
+      );
+    }
+    await conductor.tick();
+    const next = f.store.v2TaskOperatorView(f.taskId)!.checkApproval!;
+    assert.ok(next);
+    if (change === "head") assert.notEqual(next.head, old.head);
+    else
+      assert.notEqual(next.checkDefinitionVersion, old.checkDefinitionVersion);
+    assert.deepEqual(recordedChecks(f), []);
+  }
+});
+
+for (const scenario of [
+  "fail",
+  "flaky",
+  "infra",
+  "boundary",
+  "scan-incomplete",
+  "no-gates",
+  "host",
+] as const) {
+  test(`configured Check stage handles ${scenario} with durable evidence`, async () => {
+    using repo = checkRepository();
+    const definitions: object[] =
+      scenario === "host"
+        ? [{ ...vmGate, argv: undefined, where: "host", hostCheck: "native" }]
+        : [
+            {
+              ...vmGate,
+              ...(scenario === "no-gates" || scenario === "boundary"
+                ? { mode: "advisory" }
+                : {}),
+              ...(scenario === "flaky" ? { flaky: "retry-once" } : {}),
+            },
+          ];
+    if (scenario === "host") Reflect.deleteProperty(definitions[0]!, "argv");
+    if (scenario === "boundary") definitions.push({ ...vmGate, name: "later" });
+    const checks = parseChecksConfig({ definitions }, "local");
+    let runs = 0;
+    using f = fixture({
+      candidatePin: repo.candidatePin,
+      maxRetries: 2,
+      checkConfiguration: {
+        gitDir: repo.gitDir,
+        readLocal: () => ({ checks, hostChecks: [{ name: "native" }] }),
+      },
+      async runCheck() {
+        runs++;
+        if (scenario === "infra")
+          throw new VerificationCheckError("vm-start-failed");
+        if (scenario === "boundary")
+          return checkExit(0, `Bearer ${"x".repeat(24)}`);
+        if (scenario === "scan-incomplete")
+          return {
+            ...checkExit(0, "partial"),
+            stderr: Buffer.alloc(16 * 1024 * 1024),
+          };
+        return scenario === "fail" || (scenario === "flaky" && runs === 1)
+          ? checkExit(1, "fixture assertion failed")
+          : checkExit();
+      },
+    });
+    const conductor = await implement(f);
+    await conductor.tick();
+    if (scenario === "infra") {
+      for (let retry = 0; retry < 2; retry++) {
+        assert.equal(f.stage().holdReason, null);
+        await f.conductor().tick();
+      }
+      assert.equal(f.stage().roundTrips, 0);
+    }
+    const expected = {
+      fail: ["implement", null, ["failed"]],
+      flaky: ["ai-review", null, ["failed", "passed"]],
+      infra: [
+        "check",
+        "verification-infrastructure",
+        ["error", "error", "error"],
+      ],
+      boundary: ["check", "credential-leak", ["error", "skipped"]],
+      "scan-incomplete": ["check", "scan-incomplete", ["error"]],
+      "no-gates": ["check", "no-gates", ["passed"]],
+      host: ["check", "host-check-required", ["skipped"]],
+    }[scenario];
+    assert.deepEqual(
+      [
+        f.stage().stage,
+        f.stage().holdReason,
+        recordedChecks(f).map(({ status }) => status),
+      ],
+      expected,
+    );
+    assert.ok(!f.calls.includes("review"));
+    assert.ok(!f.calls.includes("verify"));
+    if (scenario === "boundary") assert.equal(runs, 1);
+    if (scenario === "host") assert.equal(runs, 0);
+    if (scenario === "flaky" || scenario === "infra")
+      assert.deepEqual(
+        recordedChecks(f).map(({ rerun }) => rerun),
+        scenario === "infra" ? [0, 1, 1] : [0, 1],
+      );
+    if (scenario === "fail") {
+      await conductor.tick();
+      assert.match(f.feedback[0]!, /fixture assertion failed/);
+      assert.ok(f.calls.includes("revise"));
+    }
+  });
+}
+
+test("configured Check audit faults prevent VM starts and roll back operator approval", async () => {
+  for (const event of [
+    "check.run-started",
+    "check.vm-authorized",
+    "task.operator-action",
+  ]) {
+    using repo = checkRepository(
+      event === "task.operator-action" ? "definition" : "none",
+    );
+    const checks = parseChecksConfig({ definitions: [vmGate] }, "local");
+    using f = fixture({
+      candidatePin: repo.candidatePin,
+      checkConfiguration: {
+        gitDir: repo.gitDir,
+        readLocal: () => ({ checks }),
+      },
+      async runCheck() {
+        throw new Error("VM started without audit");
+      },
+    });
+    const conductor = await implement(f);
+    if (event === "task.operator-action") await conductor.tick();
+    const revision = f.stage().revision;
+    f.store.workflowRead((db) =>
+      db.exec(
+        `CREATE TEMP TRIGGER reject_check_audit BEFORE INSERT ON events
+        WHEN NEW.kind = '${event}' BEGIN SELECT RAISE(ABORT, 'fixture fault'); END;`,
+      ),
+    );
+    if (event === "task.operator-action")
+      assert.throws(
+        () =>
+          f.store.operatorV2TaskAction(
+            f.taskId,
+            revision,
+            "approve-checks",
+            "cli",
+          ),
+        { code: "write-failed" },
+      );
+    else await assert.rejects(conductor.tick(), { code: "write-failed" });
+    assert.equal(f.stage().revision, revision);
+    assert.deepEqual(recordedChecks(f), []);
+    assert.ok(!f.calls.includes("configured-check"));
+  }
+});
+
+for (const reason of ["check-failed", "reject-checks"] as const) {
+  test(`restart pins a new journal candidate after ${reason} without reusing feedback`, async () => {
+    using repo = checkRepository(
+      reason === "reject-checks" ? "definition" : "none",
+    );
+    const checks = parseChecksConfig({ definitions: [vmGate] }, "local");
+    using f = fixture({
+      candidatePin: repo.candidatePin,
+      checkConfiguration: {
+        gitDir: repo.gitDir,
+        readLocal: () => (reason === "check-failed" ? { checks } : {}),
+      },
+      async runCheck() {
+        return checkExit(1, "fixture assertion failed");
+      },
+    });
+    const conductor = await implement(f);
+    await conductor.tick();
+    if (reason === "reject-checks")
+      f.store.operatorV2TaskAction(
+        f.taskId,
+        f.stage().revision,
+        "reject-checks",
+        "cli",
+      );
+    assert.equal(f.stage().stage, "implement");
+    const next = { ...repo.candidatePin, candidate: repo.commitHead() };
+    f.changePin(next);
+    f.journal().push({
+      kind: "candidate.created",
+      candidate: next.candidate,
+      digest,
+      at,
+    });
+
+    using reopened = openTestStore(f.filename);
+    await f.conductor(reopened.store).tick();
+    assert.partialDeepStrictEqual(reopened.store.v2Task(f.taskId), {
+      stage: "check",
+      candidateCommit: next.candidate,
+    });
+    assert.deepEqual(f.feedback, []);
+    assert.equal(f.calls.includes("revise"), false);
+  });
+}
+
+for (const drift of ["review-rules", "config", "shutdown"] as const) {
+  test(`approved Check handles ${drift} between approval matching and gate start`, async () => {
+    using repo = checkRepository("input");
+    let localReads = 0;
+    let changeAt = Infinity;
+    let local = parseChecksConfig(
+      { definitions: [{ ...vmGate, name: "local" }] },
+      "local",
+    );
+    using f = fixture({
+      candidatePin: repo.candidatePin,
+      verification: false,
+      checkConfiguration: {
+        gitDir: repo.gitDir,
+        readLocal() {
+          if (++localReads === changeAt) {
+            if (drift === "shutdown") f.stopScheduling();
+            if (drift === "config")
+              local = parseChecksConfig(
+                {
+                  definitions: [
+                    { ...vmGate, name: "local", argv: ["different"] },
+                  ],
+                },
+                "local",
+              );
+          }
+          return { checks: local };
+        },
+      },
+      async runCheck() {
+        assert.fail("Runner started without a current binding");
+      },
+    });
+    const conductor = await implement(f);
+    await conductor.tick();
+    const before = f.store.v2TaskOperatorView(f.taskId)!.checkApproval!;
+    f.store.operatorV2TaskAction(
+      f.taskId,
+      before.revision,
+      "approve-checks",
+      "cli",
+    );
+    const afterApproval = f.stage().revision;
+    if (drift === "review-rules") {
+      const readReviewRules = f.store.v2ReviewRulesVersion.bind(f.store);
+      let reads = 0;
+      f.store.v2ReviewRulesVersion = (goalId) => {
+        if (++reads === 2)
+          f.store.configureV2MergeVersions(
+            () => ({ checkVersion: null }),
+            () => "squash",
+          );
+        return readReviewRules(goalId);
+      };
+    } else {
+      changeAt = localReads + 2;
+    }
+
+    await conductor.tick();
+    assert.deepEqual(recordedChecks(f), []);
+    assert.deepEqual(f.errors, []);
+    if (drift === "shutdown") {
+      assert.equal(f.stage().revision, afterApproval);
+      assert.equal(f.stage().holdReason, null);
+      return;
+    }
+    const after = f.store.v2TaskOperatorView(f.taskId)!.checkApproval!;
+    assert.ok(after.revision > afterApproval);
+    assert.match(after.inputPatch!, /\+echo changed/);
+    assert.notEqual(
+      drift === "review-rules" ? after.reviewRuleVersion : after.configVersion,
+      drift === "review-rules"
+        ? before.reviewRuleVersion
+        : before.configVersion,
+    );
+  });
+}
+
+test("an invalid candidate Check declaration is audited and fed back to the Worker", async () => {
+  using repo = checkRepository("invalid");
+  using f = fixture({
+    candidatePin: repo.candidatePin,
+    verification: false,
+    checkConfiguration: { gitDir: repo.gitDir, readLocal: () => ({}) },
+    async runCheck() {
+      assert.fail("Invalid declaration started a Check");
+    },
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  assert.equal(f.stage().stage, "implement");
+  assert.equal(f.stage().roundTrips, 1);
+  assert.equal(f.stage().holdReason, null);
+  assert.deepEqual(recordedChecks(f), []);
+  assert.ok(
+    f.store
+      .listEvents({ subjectId: f.taskId, limit: 5 })
+      .some(({ kind }) => kind === "task.check-feedback"),
+  );
+
+  await conductor.tick();
+  assert.match(f.feedback[0]!, /Invalid candidate Check declaration/);
+  assert.match(
+    f.feedback[0]!,
+    /checks\.definitions\[0\]\.inputs.*at least one grading input/,
+  );
+  assert.ok(f.calls.includes("revise"));
+});
+
+for (const stage of ["human-review", "merge-queue"] as const)
+  test(`restarting Check from ${stage} restores the pin for invalid candidate feedback`, async () => {
+    using repo = checkRepository("invalid");
+    using f = fixture({
+      candidatePin: repo.candidatePin,
+      verification: false,
+      checkConfiguration: { gitDir: repo.gitDir, readLocal: () => ({}) },
+    });
+    const conductor = await implement(f);
+    const publishing = f.store.transitionV2Task(f.taskId, f.stage().revision, {
+      stage,
+      reason: "test-publish-stage",
+    })!;
+    f.store.transitionV2Task(
+      f.taskId,
+      publishing.revision,
+      restartV2CheckChange(publishing),
+    );
+    await conductor.tick();
+    assert.equal(f.stage().stage, "implement");
+    await conductor.tick();
+    assert.match(f.feedback[0]!, /Invalid candidate Check declaration/);
+    assert.ok(f.calls.includes("revise"));
+    assert.deepEqual(f.errors, []);
+  });
+
+test("the Worker only receives screened feedback from an earlier Check revision", async () => {
+  using repo = checkRepository("invalid");
+  using f = fixture({
+    candidatePin: repo.candidatePin,
+    verification: false,
+    checkConfiguration: { gitDir: repo.gitDir, readLocal: () => ({}) },
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  const marker = ["sk", "ant", "fixture".repeat(5)].join("-");
+  const revision = f.stage().revision;
+  f.store.workflowWrite((db) =>
+    db
+      .query(
+        "UPDATE v2_check_evidence SET data = ? WHERE task_id = ? AND revision = ? AND kind = 'feedback'",
+      )
+      .run(
+        JSON.stringify({ notes: JSON.stringify([marker]) }),
+        f.taskId,
+        revision,
+      ),
+  );
+  await conductor.tick();
+  assert.deepEqual(JSON.parse(f.feedback[0]!), [
+    "Check feedback was withheld by credential screening.",
+  ]);
+  const audit = f.store
+    .listEvents({ subjectId: f.taskId, limit: 30 })
+    .find(
+      ({ kind, data }) =>
+        kind === "task.check-feedback" &&
+        typeof data === "object" &&
+        data !== null &&
+        "phase" in data,
+    );
+  assert.partialDeepStrictEqual(audit?.data, {
+    phase: "delivery",
+    redacted: true,
+  });
+  const evidence = f.store.workflowRead((db) =>
+    db
+      .query<{ data: string }>(
+        "SELECT data FROM v2_check_evidence WHERE task_id = ? AND revision = ? AND kind = 'feedback'",
+      )
+      .get(f.taskId, revision),
+  );
+  assert.ok(evidence);
+  assert.deepEqual(JSON.parse(evidence.data), { notes: f.feedback[0] });
+});
+
+for (const layer of ["base", "local"] as const)
+  test(`v2 holds when the ${layer} Verification VM gate has no grading inputs`, async () => {
+    using repo = checkRepository(layer === "base" ? "invalid-base" : "none");
+    const checks =
+      layer === "local"
+        ? parseChecksConfig(
+            { definitions: [{ ...vmGate, inputs: [] }] },
+            "local",
+          )
+        : undefined;
+    using f = fixture({
+      candidatePin: repo.candidatePin,
+      verification: false,
+      checkConfiguration: {
+        gitDir: repo.gitDir,
+        readLocal: () => ({ checks }),
+      },
+    });
+    const conductor = f.conductor();
+    await conductor.tick();
+    await conductor.tick();
+    assert.equal(f.stage().holdReason, "check-config-invalid");
+    assert.deepEqual(f.errors, []);
+    assert.deepEqual(recordedChecks(f), []);
+    const problem = f.store
+      .listEvents({ subjectId: f.taskId, limit: 20 })
+      .find(({ kind }) => kind === "task.check-config-invalid");
+    assert.ok(problem);
+    const detail = JSON.stringify(problem);
+    assert.match(detail, /inputs/);
+    assert.match(detail, /at least one grading input path/);
+    const revision = f.stage().revision;
+    await conductor.tick();
+    assert.equal(f.stage().revision, revision);
+  });
+
+for (const refusal of ["configured", "incomplete"] as const)
+  test(`invalid candidate feedback is withheld after a ${refusal} scan refusal`, async () => {
+    const marker = "at least one grading input";
+    using repo = checkRepository("invalid");
+    let scanned = false;
+    using f = fixture({
+      candidatePin: repo.candidatePin,
+      verification: false,
+      checkConfiguration: { gitDir: repo.gitDir, readLocal: () => ({}) },
+      async scan(...sources) {
+        if (
+          !sources.some(
+            (source) => typeof source === "string" && source.includes(marker),
+          )
+        )
+          return;
+        scanned = true;
+        if (refusal === "configured")
+          throw new ClaudeRunError("credential-leak");
+        if (refusal === "incomplete") throw new CredentialScanIncomplete();
+      },
+    });
+    const conductor = await implement(f);
+    await conductor.tick();
+    assert.equal(f.stage().stage, "implement");
+    assert.ok(scanned);
+    const audit = f.store
+      .listEvents({ subjectId: f.taskId, limit: 5 })
+      .find(({ kind }) => kind === "task.check-feedback");
+    assert.partialDeepStrictEqual(audit?.data, { redacted: true });
+    assert.ok(!JSON.stringify(audit).includes(marker));
+    const stored = f.store.workflowRead(
+      (db) =>
+        db
+          .query<{ data: string }>(
+            "SELECT data FROM v2_check_evidence WHERE task_id = ? AND kind = 'feedback'",
+          )
+          .get(f.taskId)?.data,
+    );
+    assert.ok(stored);
+    assert.ok(stored.includes("withheld by credential screening"));
+    assert.ok(!stored.includes(marker));
+    await conductor.tick();
+    assert.deepEqual(JSON.parse(f.feedback[0]!), [
+      "Check feedback was withheld by credential screening.",
+    ]);
+  });
+
+test("human approval audit identifies omitted input patches and definition diffs", async () => {
+  using repo = checkRepository("large-patch");
+  using f = fixture({
+    candidatePin: repo.candidatePin,
+    verification: false,
+    checkConfiguration: { gitDir: repo.gitDir, readLocal: () => ({}) },
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  const request = f.store.v2TaskOperatorView(f.taskId)!.checkApproval!;
+  assert.deepEqual(request.inputsChanged, ["grading/launch.sh"]);
+  assert.equal(request.inputPatch, null);
+  assert.equal(request.inputPatchOmitted, true);
+  // Exercise the operator audit with a stored request whose definition diff
+  // was also omitted. The binding must still match the live configuration.
+  f.store.workflowWrite((db) =>
+    db
+      .query(
+        "UPDATE v2_check_evidence SET data = json_set(data, '$.definitionDiffOmitted', json('true')) WHERE task_id = ? AND revision = ? AND kind = 'approval'",
+      )
+      .run(f.taskId, request.revision),
+  );
+  f.store.operatorV2TaskAction(
+    f.taskId,
+    request.revision,
+    "approve-checks",
+    "cli",
+  );
+  const approval = f.store
+    .listEvents({ subjectId: f.taskId, limit: 5 })
+    .find(({ kind }) => kind === "task.operator-action");
+  assert.partialDeepStrictEqual(approval?.data, {
+    action: "approve-checks",
+    inputPatchDisplayed: false,
+    definitionDiffDisplayed: false,
+    checkApproval: { checkDefinitionVersion: request.checkDefinitionVersion },
+  });
+});
+
+test("review-rule drift before AI review reruns gates even without CheckApproval", async () => {
+  using repo = checkRepository();
+  const checks = parseChecksConfig({ definitions: [vmGate] }, "local");
+  using f = fixture({
+    candidatePin: repo.candidatePin,
+    verification: false,
+    checkConfiguration: { gitDir: repo.gitDir, readLocal: () => ({ checks }) },
+    async runCheck() {
+      return checkExit();
+    },
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  const before = f.stage();
+  assert.equal(before.stage, "ai-review");
+
+  f.store.configureV2MergeVersions(
+    () => ({ checkVersion: null }),
+    () => "squash",
+  );
+  await conductor.tick();
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: "check",
+    checkDigest: null,
+    candidateCommit: before.candidateCommit,
+    journalAttempt: before.journalAttempt + 1,
+  });
+  assert.ok(!f.calls.includes("review"));
+  await conductor.tick();
+  assert.equal(f.stage().stage, "ai-review");
+  assert.deepEqual(
+    recordedChecks(f).map(({ status, rerun }) => [status, rerun]),
+    [
+      ["passed", 0],
+      ["passed", 1],
+    ],
+  );
+});
+
+test("failed Check feedback omits whole lines while preserving JSON and Unicode", async () => {
+  using repo = checkRepository();
+  const definitions = Array.from({ length: 8 }, (_, index) => ({
+    ...vmGate,
+    name: `gate-${index}`,
+  }));
+  const checks = parseChecksConfig({ definitions }, "local");
+  using f = fixture({
+    candidatePin: repo.candidatePin,
+    verification: false,
+    checkConfiguration: { gitDir: repo.gitDir, readLocal: () => ({ checks }) },
+    async runCheck() {
+      return checkExit(1, '🧪\\"'.repeat(550));
+    },
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  await conductor.tick();
+  const [notes] = f.feedback;
+  assert.ok(notes);
+  assert.ok(Buffer.byteLength(notes) <= VERIFICATION_NOTE_LIMIT_BYTES);
+  assert.doesNotMatch(notes, /�/);
+  const lines = JSON.parse(notes);
+  assert.deepEqual(lines[0], {
+    name: "gate-0",
+    status: "failed",
+    code: "check-failed",
+  });
+  assert.match(lines.at(-1), /output omitted/);
+});
+
+test("v2 legacy verification reruns after review-rule drift before AI review", async () => {
+  using f = fixture();
+  const conductor = await implement(f);
+  await conductor.tick();
+  assert.equal(f.stage().stage, "ai-review");
+
+  f.store.configureV2MergeVersions(
+    () => ({ checkVersion: checkDigest }),
+    () => "squash",
+  );
+  await conductor.tick();
+  assert.equal(f.stage().stage, "check");
+  assert.equal(f.stage().checkDigest, null);
+  assert.ok(!f.calls.includes("review"));
+
+  await conductor.tick();
+  assert.equal(f.stage().stage, "ai-review");
+  assert.equal(f.calls.filter((call) => call === "verify").length, 2);
+});
+
+test("restart restores a Check boundary hold before reevaluating stale approval", async () => {
+  using repo = checkRepository("input");
+  using f = fixture({
+    candidatePin: repo.candidatePin,
+    verification: false,
+    checkConfiguration: { gitDir: repo.gitDir, readLocal: () => ({}) },
+    async runCheck() {
+      f.stopScheduling();
+      return checkExit(0, `Bearer ${"x".repeat(24)}`);
+    },
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  f.store.operatorV2TaskAction(
+    f.taskId,
+    f.stage().revision,
+    "approve-checks",
+    "cli",
+  );
+  await conductor.tick();
+  assert.equal(f.stage().holdReason, null);
+  assert.partialDeepStrictEqual(recordedChecks(f)[0], {
+    code: "credential-leak",
+  });
+
+  f.resumeScheduling();
+  using reopened = openTestStore(f.filename);
+  reopened.store.configureV2MergeVersions(
+    () => ({ checkVersion: null }),
+    () => "squash",
+  );
+  await f.conductor(reopened.store).tick();
+  assert.equal(reopened.store.v2Task(f.taskId)?.holdReason, "credential-leak");
+  assert.equal(
+    reopened.store.v2TaskOperatorView(f.taskId)?.checkApproval,
+    undefined,
+  );
+  assert.equal(f.calls.filter((call) => call === "configured-check").length, 1);
+});
+
+test("an unreadable pinned candidate is a host error without Worker feedback", async () => {
+  using repo = checkRepository();
+  using f = fixture({
+    candidatePin: { ...repo.candidatePin, candidate: "f".repeat(40) },
+    checkConfiguration: { gitDir: repo.gitDir, readLocal: () => ({}) },
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: "check",
+    holdReason: "conductor-error",
+    roundTrips: 0,
+  });
+  assert.deepEqual(f.feedback, []);
+  assert.deepEqual(recordedChecks(f), []);
+});
+
+for (const change of ["shutdown", "verification-config"] as const) {
+  test(`v2 legacy verification rejects ${change} during candidate loading before authorization`, async () => {
+    const options: Options = {};
+    using f = fixture(options);
+    const conductor = await implement(f);
+    options.onCurrentCandidate = () => {
+      if (change === "shutdown") f.stopScheduling();
+      else options.verificationFingerprint = "f".repeat(64);
+    };
+    await conductor.tick();
+    assert.equal(f.stage().stage, "check");
+    assert.equal(
+      f.stage().holdReason,
+      change === "shutdown" ? null : "verification-config-changed",
+    );
+    assert.deepEqual(recordedChecks(f), []);
+    assert.ok(!f.calls.includes("verify"));
+  });
+}

@@ -1,26 +1,128 @@
-import { readDeclarationAtCommit } from "../config/projects.ts";
+import {
+  ProjectDeclarationReadError,
+  readDeclarationAtCommit,
+} from "../config/projects.ts";
+import { ConfigError } from "../config/messages.ts";
 import { gradingInputChanges, gradingInputDigest } from "./check-inputs.ts";
-import { checksContent, type CheckDefinition } from "./checks.ts";
+import type { ProfileName } from "../sandbox-profiles.ts";
+import {
+  checksContent,
+  requireV2CheckInputs,
+  resolveChecks,
+  type ChecksConfig,
+  type CheckDefinition,
+} from "./checks.ts";
 import { canonicalJson, contentDigest } from "./model.ts";
+import { VerificationConfigError } from "./verification.ts";
 
 function declaredInputs(definitions: readonly CheckDefinition[]) {
   return definitions.flatMap(({ inputs }) => inputs ?? []);
 }
 
-/** Detect changes using only declarations committed to the repository. */
+export interface CheckConfiguration {
+  gitDir: string;
+  readLocal(): {
+    checks?: ChecksConfig | undefined;
+    hostChecks?: readonly { name: string }[] | undefined;
+    profile?: ProfileName | undefined;
+  };
+}
+
+export class CandidateCheckDeclarationError extends Error {}
+
+export class BaseCheckConfigurationError extends Error {}
+
+function invalidCheckConfiguration(
+  error: unknown,
+): error is ConfigError | VerificationConfigError {
+  return (
+    error instanceof VerificationConfigError ||
+    (error instanceof ConfigError &&
+      !(error instanceof ProjectDeclarationReadError))
+  );
+}
+
+export function pinnedCheckConfiguration(
+  config: CheckConfiguration,
+  base: string,
+  candidate = base,
+) {
+  let before: ChecksConfig | undefined;
+  let local: ReturnType<CheckConfiguration["readLocal"]>;
+  let baseChecks: ReturnType<typeof resolveChecks>;
+  try {
+    before = readDeclarationAtCommit(config.gitDir, base)?.checks;
+    local = config.readLocal();
+    requireV2CheckInputs(before);
+    requireV2CheckInputs(local.checks);
+    baseChecks = resolveChecks(
+      before,
+      local.checks,
+      local.hostChecks,
+      local.profile,
+    );
+  } catch (error) {
+    if (invalidCheckConfiguration(error))
+      throw new BaseCheckConfigurationError("check-config-invalid", {
+        cause: error,
+      });
+    throw error;
+  }
+  let after = before;
+  let candidateChecks = baseChecks;
+  if (candidate !== base) {
+    try {
+      after = readDeclarationAtCommit(config.gitDir, candidate)?.checks;
+      requireV2CheckInputs(after);
+      candidateChecks = resolveChecks(
+        after,
+        local.checks,
+        local.hostChecks,
+        local.profile,
+      );
+    } catch (error) {
+      if (!invalidCheckConfiguration(error)) throw error;
+      const message =
+        error instanceof VerificationConfigError
+          ? `${error.key}. ${error.hint}`
+          : error.message;
+      throw new CandidateCheckDeclarationError(message, { cause: error });
+    }
+  }
+  const beforeContent = before ? checksContent(before) : null;
+  const afterContent = after ? checksContent(after) : null;
+  const definitionChanged =
+    canonicalJson(beforeContent) !== canonicalJson(afterContent);
+  return {
+    baseChecks,
+    candidateChecks,
+    definitionChanged,
+    definitionDiff: definitionChanged
+      ? { before: beforeContent, after: afterContent }
+      : null,
+    configVersion: contentDigest({
+      base: baseChecks?.digest ?? null,
+      candidate: candidateChecks?.digest ?? null,
+      declaration: afterContent,
+    }),
+  };
+}
+
+/** Compare the declared grading inputs of the trusted and proposed layers. */
 export async function detectCheckApproval(
   gitDir: string,
   base: string,
   candidate: string,
+  config = pinnedCheckConfiguration(
+    { gitDir, readLocal: () => ({}) },
+    base,
+    candidate,
+  ),
 ) {
-  const before = readDeclarationAtCommit(gitDir, base)?.checks ?? null;
-  const after = readDeclarationAtCommit(gitDir, candidate)?.checks ?? null;
-  const definitionChanged = canonicalJson(before) !== canonicalJson(after);
-  const baseInputs = declaredInputs(before?.definitions ?? []);
-  const candidateInputs = declaredInputs(after?.definitions ?? []);
-  const approvedChecks = after ? checksContent(after) : null;
-  // Taking inputs from the approved base is deferred to a later PR.
-  // For now, treat declared inputs as protected files in the candidate.
+  const { baseChecks, candidateChecks, definitionChanged, configVersion } =
+    config;
+  const baseInputs = declaredInputs(baseChecks?.definitions ?? []);
+  const candidateInputs = declaredInputs(candidateChecks?.definitions ?? []);
   const [inputsChanged, inputDigest] = await Promise.all([
     gradingInputChanges(gitDir, base, candidate, [
       ...new Set([...baseInputs, ...candidateInputs]),
@@ -29,17 +131,14 @@ export async function detectCheckApproval(
       gitDir,
       candidate,
       candidateInputs,
-      contentDigest(approvedChecks),
+      candidateChecks?.digest ?? contentDigest(null),
     ),
   ]);
   return {
     required: definitionChanged || inputsChanged.length > 0,
     definitionChanged,
     inputsChanged,
-    approvalDigest: contentDigest({
-      checks: approvedChecks,
-      gradingInputDigest: inputDigest,
-    }),
+    approvalDigest: contentDigest({ configVersion, inputDigest }),
   };
 }
 
@@ -54,7 +153,7 @@ export function matchesCheckApprovalBinding(
   approved: CheckApprovalBinding,
   current: CheckApprovalBinding,
 ): boolean {
-  const fullSha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
+  const fullSha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
   return (
     approved.base === current.base &&
     approved.head === current.head &&

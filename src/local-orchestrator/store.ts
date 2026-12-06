@@ -1,3 +1,7 @@
+import {
+  pinnedCheckConfiguration,
+  type CheckConfiguration,
+} from "./check-approval.ts";
 import { containsCredentialToken } from "../outbound-screen.ts";
 import { decide } from "./conductor.ts";
 import type { ResolvedChecks } from "./checks.ts";
@@ -15,10 +19,15 @@ import {
   retryableV2PlanIds,
   startableV2TaskIds,
   terminalStageTrigger,
+  checkEvidenceSchema,
   transitionV2Task,
   v2Task,
   v2ChecksCurrent,
+  v2CheckGateEvidence,
+  v2CheckApprovalRequest,
+  type V2Task,
   v2HeldMerge,
+  v2LegacyVerificationReviewRules,
   v2MergeApproval,
   v2PublishReady,
   workflowSchema,
@@ -1929,6 +1938,7 @@ export class OrchestratorStore {
     checkVersion: string | null;
     verificationVersion?: string;
   };
+  #v2CheckConfiguration?: CheckConfiguration;
   #readV2AutoMergeRule?: () => string | undefined;
   #readHumanReviewPaths?: HumanReviewReader;
   #readIntegrationProtectedPaths?: () => readonly string[];
@@ -2275,6 +2285,7 @@ export class OrchestratorStore {
               ${researchCallsIndexes}
             `);
           if (version < 26) connection.exec(workflowSchema);
+          connection.exec(checkEvidenceSchema);
           // This constraint also applies to workflow rows created by the
           // original v26 schema. Install it under the schema write lock.
           connection.exec(terminalStageTrigger);
@@ -2389,10 +2400,65 @@ export class OrchestratorStore {
     this.#readV2AutoMergeRule = readAutoMergeRule;
   }
 
-  v2MergeVersions(goalId: string) {
+  configureV2Checks(configuration: CheckConfiguration) {
+    this.#v2CheckConfiguration = configuration;
+  }
+
+  v2ReviewRulesVersion(goalId: string) {
+    return this.#v2ReviewRulesVersion(goalId);
+  }
+
+  v2PinnedCheckConfiguration(state: V2Task) {
+    if (
+      this.#v2CheckConfiguration &&
+      state.baseMainCommit &&
+      state.candidateCommit
+    )
+      return pinnedCheckConfiguration(
+        this.#v2CheckConfiguration,
+        state.baseMainCommit,
+        state.candidateCommit,
+      );
+  }
+
+  v2MergeVersions(state: V2Task) {
+    const reviewRulesVersion = this.#v2ReviewRulesVersion(state.goalId);
+    const configuration = this.#v2CheckConfiguration;
+    if (configuration && state.baseMainCommit && state.candidateCommit) {
+      const evidence = this.workflowRead((db) =>
+        v2CheckGateEvidence(db, state),
+      );
+      try {
+        const current = this.v2PinnedCheckConfiguration(state)!;
+        if (
+          evidence ||
+          current.baseChecks ||
+          current.candidateChecks ||
+          current.definitionChanged
+        ) {
+          const checkVersion =
+            evidence?.configVersion === current.configVersion &&
+            evidence.reviewRuleVersion === reviewRulesVersion
+              ? state.checkDigest
+              : null;
+          // The legacy verification suite is not used by configured Checks.
+          return { checkVersion, reviewRulesVersion };
+        }
+      } catch {
+        return { checkVersion: null, reviewRulesVersion };
+      }
+    }
+    const legacy = this.#readV2CheckVersions?.() ?? { checkVersion: null };
+    const checkedUnder = this.workflowRead((db) =>
+      v2LegacyVerificationReviewRules(db, state),
+    );
     return {
-      ...(this.#readV2CheckVersions?.() ?? { checkVersion: null }),
-      reviewRulesVersion: this.#v2ReviewRulesVersion(goalId),
+      ...legacy,
+      ...(checkedUnder &&
+        checkedUnder !== reviewRulesVersion && {
+          checkVersion: null,
+        }),
+      reviewRulesVersion,
     };
   }
 
@@ -2405,7 +2471,10 @@ export class OrchestratorStore {
   }
 
   holdSuspendedV2Tasks(
-    reason: "publish-disabled" | "verification-unconfigured",
+    reason:
+      | "publish-disabled"
+      | "verification-unconfigured"
+      | "workflow-v1-configured",
   ) {
     if (!this.hasV2Work()) return;
     this.workflowWrite((db, audit) => {
@@ -2417,9 +2486,11 @@ export class OrchestratorStore {
         }>(
           `SELECT s.task_id AS taskId, s.stage, s.revision FROM task_stages s
          JOIN goals g ON g.id = s.goal_id WHERE g.status = 'active'
-          AND s.stage NOT IN ('done', 'withdrawn') AND s.hold_reason IS NULL`,
+          AND s.stage NOT IN ('done', 'withdrawn')
+          AND (s.hold_reason IS NULL OR (? = 'workflow-v1-configured'
+            AND s.hold_reason IN ('publish-disabled', 'verification-unconfigured')))`,
         )
-        .all()) {
+        .all(reason)) {
         transitionV2Task(db, audit, state.taskId, state.revision, {
           stage: state.stage,
           reason,
@@ -2458,15 +2529,17 @@ export class OrchestratorStore {
     return this.workflowRead((db) => {
       const state = v2Task(db, this.#taskId(identifier(taskId)));
       const mergedObservation = state && v2HeldMerge(db, state);
+      const checkApproval = state && v2CheckApprovalRequest(db, state);
       return (
         state && {
           ...state,
           ...(mergedObservation && { mergedObservation }),
+          ...(checkApproval && { checkApproval }),
           ...(state.stage === "merge-queue" && {
             mergeReady:
               !state.holdReason &&
-              v2MergeApproval(db, state, this.v2MergeVersions(state.goalId))
-                ?.ready === 1,
+              v2MergeApproval(db, state, this.v2MergeVersions(state))?.ready ===
+                1,
           }),
         }
       );
@@ -2501,7 +2574,9 @@ export class OrchestratorStore {
       | "withdraw"
       | "resume"
       | "accept-merged"
-      | "close-as-withdrawn",
+      | "close-as-withdrawn"
+      | "approve-checks"
+      | "reject-checks",
     channel: unknown,
     note?: string,
   ) {
@@ -2514,6 +2589,8 @@ export class OrchestratorStore {
       "resume",
       "accept-merged",
       "close-as-withdrawn",
+      "approve-checks",
+      "reject-checks",
     ] as const);
     if (action === "revise") {
       const instruction = validateRetryNote(note);
@@ -2544,7 +2621,43 @@ export class OrchestratorStore {
           !v2PublishReady(db, state))
       )
         throw new OrchestratorStoreError("invalid-transition");
-      if (action === "resume" && !state.holdReason)
+      const decidingChecks =
+        action === "approve-checks" || action === "reject-checks";
+      const checkApproval = decidingChecks
+        ? v2CheckApprovalRequest(db, state)
+        : null;
+      if (
+        decidingChecks &&
+        (!checkApproval ||
+          state.stage !== "check" ||
+          !this.#v2CheckConfiguration ||
+          checkApproval.head !== state.candidateCommit ||
+          checkApproval.base !== state.baseMainCommit)
+      ) {
+        throw new OrchestratorStoreError("invalid-transition");
+      }
+      if (action === "approve-checks" && checkApproval) {
+        let current = false;
+        try {
+          current =
+            checkApproval.reviewRuleVersion ===
+              this.#v2ReviewRulesVersion(state.goalId) &&
+            pinnedCheckConfiguration(
+              this.#v2CheckConfiguration!,
+              checkApproval.base,
+              checkApproval.head,
+            ).configVersion === checkApproval.configVersion;
+        } catch {
+          // A changed or unreadable configuration makes the displayed request stale.
+        }
+        if (!current) throw new OrchestratorStoreError("invalid-transition");
+      }
+      if (
+        action === "resume" &&
+        (!state.holdReason ||
+          (state.stage === "check" &&
+            ["credential-leak", "scan-incomplete"].includes(state.holdReason)))
+      )
         throw new OrchestratorStoreError("invalid-transition");
       const resolvingMerge =
         action === "accept-merged" || action === "close-as-withdrawn";
@@ -2565,6 +2678,20 @@ export class OrchestratorStore {
           journalAttempt: state.journalAttempt,
           checkVersion: state.checkDigest,
           reviewRulesVersion: this.#v2ReviewRulesVersion(state.goalId),
+        }),
+        ...(checkApproval && {
+          checkApproval: {
+            base: checkApproval.base,
+            head: checkApproval.head,
+            checkDefinitionVersion: checkApproval.checkDefinitionVersion,
+            reviewRuleVersion: checkApproval.reviewRuleVersion,
+          },
+          ...(action === "approve-checks" &&
+            checkApproval.inputPatchOmitted && { inputPatchDisplayed: false }),
+          ...(action === "approve-checks" &&
+            checkApproval.definitionDiffOmitted && {
+              definitionDiffDisplayed: false,
+            }),
         }),
         ...observed,
         ...(note !== undefined && { instructionDigest: contentDigest(note) }),
@@ -2588,6 +2715,22 @@ export class OrchestratorStore {
           }),
         });
       if (action === "resume") return this.#resumeV2Task(db, audit, state);
+      if (decidingChecks) {
+        const result = decide(
+          { ...state, holdReason: null },
+          {
+            type:
+              action === "reject-checks" ? "check-failed" : "check-approved",
+          },
+          task.content.budgets,
+        );
+        return transitionV2Task(db, audit, task.id, revision, {
+          stage: result.stage,
+          reason: action,
+          holdReason: result.hold ?? null,
+          roundTrips: state.roundTrips + result.roundTripDelta,
+        });
+      }
       if (action === "withdraw")
         return transitionV2Task(db, audit, task.id, revision, {
           stage: state.stage,
@@ -2638,25 +2781,33 @@ export class OrchestratorStore {
         holdReason: "withdraw-pending",
       });
     if (stage === "merge-queue" && current.holdReason === "approval-stale") {
-      const versions = this.#readV2CheckVersions?.();
-      if (!versions?.checkVersion)
-        throw new OrchestratorStoreError("invalid-transition");
-      const recheck = !v2ChecksCurrent(db, current, versions);
-      if (recheck && versions.verificationVersion)
+      const versions = this.v2MergeVersions(current);
+      const approvedReviewRules = db
+        .query<{ version: string | null }>(
+          `SELECT json_extract(data, '$.reviewRulesVersion') AS version
+           FROM events WHERE subject_id = ? AND kind = 'task.operator-action'
+             AND json_extract(data, '$.action') = 'approve'
+           ORDER BY rowid DESC LIMIT 1`,
+        )
+        .get(taskId)?.version;
+      const recheck =
+        !v2ChecksCurrent(db, current, versions) ||
+        approvedReviewRules !== versions.reviewRulesVersion;
+      if (recheck) {
+        const legacy = this.#readV2CheckVersions?.();
         audit.append("task.verification-pinned", "task", taskId, {
-          verificationDigest: versions.verificationVersion,
+          verificationDigest:
+            legacy?.verificationVersion ??
+            legacy?.checkVersion ??
+            contentDigest(null),
         });
+      }
       return transitionV2Task(db, audit, taskId, revision, {
-        stage: recheck ? "implement" : "human-review",
+        stage: recheck ? "check" : "ai-review",
         reason: "operator-resume",
         holdReason: null,
-        ...(recheck && {
-          checkDigest: versions.checkVersion,
-          journalAttempt: current.journalAttempt + 1,
-          candidateCommit: null,
-          candidateDigest: null,
-          patchId: null,
-        }),
+        journalAttempt: current.journalAttempt + 1,
+        ...(recheck && { checkDigest: null, patchId: null }),
       });
     }
     const rerun =

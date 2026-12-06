@@ -437,6 +437,8 @@ Provision the configured Keychain entry and authorize model API access before ru
 - `agent-bootstrap policy show | policy set <gate> <human|agent> | policy rules set --file <json> | policy goal <goalId> <task-registration|integration> <inherit|human|agent> | policy task <taskId> <rule|human|agent>` → Gate defaults, ordered rules with recent hits, and Goal and Task overrides for show.
 - `agent-bootstrap events [--subject <id>] [--limit <1-1000>]` → Array of event records.
 - `agent-bootstrap show-execution <executionId>` → One execution record with available outcome and usage.
+- `agent-bootstrap task-review <taskId> <approve|withdraw|accept-merged|close-as-withdrawn|approve-checks|reject-checks> | task-review <taskId> revise --note-file <path>` → Task review preview followed by a separate result object after confirmation.
+- `agent-bootstrap task-resume <taskId>` → Held Task preview followed by a separate resume result object after confirmation.
 - `agent-bootstrap retry-task <taskId>` → Updated Task record. Each Task allows up to six regular retries.
 - `agent-bootstrap reconcile` → { reconciled } with sessions, executions, and tasks.
 - `agent-bootstrap update-goal-base <goalId>` → { preview, result } with old and new commits and updated Goal.

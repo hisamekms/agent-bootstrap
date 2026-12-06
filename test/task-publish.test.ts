@@ -15,7 +15,10 @@ import {
   localGit,
   taskBranch,
 } from "../src/local-orchestrator/tasks.ts";
-import { finishCheckRun } from "../src/local-orchestrator/workflow-store.ts";
+import {
+  finishCheckRun,
+  saveV2CheckEvidence,
+} from "../src/local-orchestrator/workflow-store.ts";
 import {
   normalizePublishMergedAt,
   PublishError,
@@ -234,6 +237,7 @@ function fixture() {
     head = candidate,
     diff = digest,
     version = checkVersion,
+    legacyCheck = true,
   ) {
     store.transitionV2Task(taskId, stage().revision, {
       stage: "human-review",
@@ -245,7 +249,7 @@ function fixture() {
       candidateDigest: diff,
       checkDigest: version,
     });
-    checkPassed(head);
+    if (legacyCheck) checkPassed(head);
   }
   return {
     ...db,
@@ -618,6 +622,8 @@ test("v2 startup requires both verification and publish opt-in", () => {
 test("Task operator commands refuse non-interactive CLI invocations", async () => {
   for (const argv of [
     ["task-review", "task-1", "approve"],
+    ["task-review", "task-1", "approve-checks"],
+    ["task-review", "task-1", "reject-checks"],
     ["task-resume", "task-1"],
   ]) {
     let diagnostic = "";
@@ -668,6 +674,59 @@ function gitCheckout(root: string) {
   };
   return { checkout, git, write, commit };
 }
+
+for (const stage of ["human-review", "merge-queue"] as const)
+  test(`an invalid candidate Check declaration restarts Check from ${stage}`, async () => {
+    using f = fixture();
+    const repo = gitCheckout(f.root);
+    repo.write("README", "base");
+    const base = repo.commit("docs: initialize");
+    mkdirSync(join(repo.checkout, ".agent-bootstrap"));
+    repo.write(
+      ".agent-bootstrap/project.json",
+      JSON.stringify({
+        version: 1,
+        checks: {
+          definitions: [
+            {
+              name: "unit",
+              argv: ["check"],
+              mode: "gate",
+              where: "verification-vm",
+              when: ["before-ai-review"],
+            },
+          ],
+        },
+      }),
+    );
+    const head = repo.commit(subject);
+    f.main(base);
+    f.ready(base, head);
+    const publisher = f.publisher();
+    if (stage === "merge-queue") {
+      await publisher.tick();
+      f.action("approve");
+    }
+    assert.equal(f.stage().stage, stage);
+    const previous = f.stage();
+    const mutationCount = f.mutations.length;
+    f.store.configureV2Checks({
+      gitDir: join(repo.checkout, ".git"),
+      readLocal: () => ({}),
+    });
+    await publisher.tick();
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: "check",
+      holdReason: null,
+      journalAttempt: previous.journalAttempt + 1,
+      checkDigest: null,
+      candidateCommit: head,
+    });
+    assert.equal(f.mutations.length, mutationCount);
+    assert.partialDeepStrictEqual(f.events()[0]?.data, {
+      reason: "check-binding-changed",
+    });
+  });
 
 const fakeCredential = ["ghp_", "1234567890".repeat(4)].join("");
 for (const location of ["commit message", "commit header", "diff"] as const)
@@ -1369,8 +1428,7 @@ for (const changed of [
         .find(({ kind }) => kind === "task.operator-action");
       assert.partialDeepStrictEqual(approval?.data, {
         checkVersion,
-        reviewRulesVersion: f.store.v2MergeVersions(f.goalId)
-          .reviewRulesVersion,
+        reviewRulesVersion: f.store.v2ReviewRulesVersion(f.goalId),
       });
       await publisher.tick();
       assert.equal(f.store.v2TaskOperatorView(f.taskId)?.mergeReady, true);
@@ -1596,6 +1654,92 @@ for (const action of ["accept-merged", "close-as-withdrawn"] as const) {
   });
 }
 
+test("the CLI displays the full Check approval patch or warns before confirmation", async () => {
+  using f = fixture();
+  const patch = `--- a/docs/check.ts\n+++ b/docs/check.ts\n+${"a".repeat(6000)}\n+tail \u202e\u001b\n`;
+  for (const { inputPatch, inputsOmitted } of [
+    { inputPatch: patch, inputsOmitted: 0 },
+    { inputPatch: null, inputsOmitted: 0 },
+    { inputPatch: null, inputsOmitted: 1 },
+  ]) {
+    const held = f.store.transitionV2Task(f.taskId, f.stage().revision, {
+      stage: "check",
+      reason: "check-approval-required",
+      holdReason: "check-approval-required",
+      baseMainCommit: main,
+      candidateCommit: candidate,
+    });
+    assert.ok(held);
+    const { revision } = held;
+    f.store.workflowWrite((db) =>
+      saveV2CheckEvidence(db, f.taskId, revision, "approval", {
+        revision,
+        base: main,
+        head: candidate,
+        configVersion: digest,
+        checkDefinitionVersion: checkVersion,
+        reviewRuleVersion: digest,
+        definitionDiff: null,
+        definitionDiffOmitted: inputPatch === null,
+        inputsChanged: ["docs/check.ts"],
+        inputsOmitted,
+        inputPatch,
+        inputPatchOmitted: inputPatch === null,
+      }),
+    );
+    for (const json of [false, true]) {
+      let stdout = "";
+      let serialized = "";
+      let prompted = false;
+      const code = await runCli(
+        ["--db", f.filename, "task-review", f.taskId, "approve-checks"],
+        {
+          stdin: process.stdin,
+          stdout: { write: (line) => (stdout += line) },
+          stderr: { write() {} },
+          ...(json && { json: (value: string) => (serialized = value) }),
+          isTTY: true,
+          prompt() {
+            prompted = true;
+            return "cancel";
+          },
+        },
+        f.root,
+      );
+      assert.equal(code, 1);
+      assert.ok(prompted);
+      if (json) {
+        assert.equal(
+          JSON.parse(serialized).checkApproval.inputPatch,
+          inputPatch,
+        );
+        assert.ok(
+          !serialized.includes("\u202e") && !serialized.includes("\u001b"),
+        );
+      }
+      if (inputPatch === null) {
+        assert.match(stdout, /grading input diff exceeds the display limit/);
+        assert.ok(
+          stdout.includes(
+            `git diff ${main} ${candidate} --${inputsOmitted ? "" : " docs/check.ts"}\n`,
+          ),
+        );
+        assert.match(stdout, /Check definition diff exceeds the display limit/);
+        assert.ok(
+          stdout.includes(
+            `git diff ${main} ${candidate} -- .agent-bootstrap/project.json\n`,
+          ),
+        );
+      } else if (!json) {
+        assert.ok(
+          stdout.includes(inputPatch.replace("\u202e\u001b", "\\u202e\\u001b")),
+        );
+        assert.ok(!stdout.includes("\u202e") && !stdout.includes("\u001b"));
+      }
+    }
+  }
+});
+
 test("merge timestamps are normalized and invalid or oversized inputs are refused", () => {
   assert.equal(
     normalizePublishMergedAt("2026-12-07T09:30:00+09:00"),
@@ -1653,7 +1797,7 @@ test("an old merge observation authorization does not start the reconciliation d
   assert.equal(f.stage().holdReason, null);
 });
 
-test("resuming stale review rules returns an open PR to the operator for a new approval", async () => {
+test("resuming stale review rules returns an open PR candidate to Check", async () => {
   using f = fixture();
   f.ready();
   const publisher = f.publisher();
@@ -1664,14 +1808,16 @@ test("resuming stale review rules returns an open PR to the operator for a new a
   await publisher.tick();
   assert.equal(f.stage().holdReason, "approval-stale");
   f.action("resume");
-  assert.equal(f.stage().stage, "human-review");
-  f.action("approve");
-  assert.equal(f.store.v2TaskOperatorView(f.taskId)?.mergeReady, false);
-  await publisher.tick();
-  assert.equal(f.store.v2TaskOperatorView(f.taskId)?.mergeReady, true);
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: "check",
+    candidateCommit: candidate,
+    holdReason: null,
+    checkDigest: null,
+  });
+  assert.throws(() => f.action("approve"), { code: "invalid-transition" });
 });
 
-test("resuming a stale Check config repins the version and returns the Task to implementation", async () => {
+test("resuming a stale Check config keeps the candidate and reruns its Check stage", async () => {
   using f = fixture();
   f.ready();
   const publisher = f.publisher();
@@ -1685,10 +1831,11 @@ test("resuming a stale Check config repins the version and returns the Task to i
   assert.equal(f.stage().holdReason, "approval-stale");
   f.action("resume");
   assert.partialDeepStrictEqual(f.stage(), {
-    stage: "implement",
+    stage: "check",
     holdReason: null,
-    checkDigest: digest,
-    candidateCommit: null,
+    checkDigest: null,
+    candidateCommit: candidate,
+    candidateDigest: before.candidateDigest,
     journalAttempt: before.journalAttempt + 1,
   });
   assert.partialDeepStrictEqual(
@@ -1697,7 +1844,7 @@ test("resuming a stale Check config repins the version and returns the Task to i
       verificationDigest: digest,
     },
   );
-  assert.equal(f.store.nextStartableV2Task()?.stage, "implement");
+  assert.equal(f.store.nextStartableV2Task()?.stage, "check");
   // Even if the new attempt happens to return the same head, the previous
   // attempt's publication cannot make it ready for approval.
   f.ready(main, candidate, digest, digest);
@@ -1723,6 +1870,35 @@ test("a candidate with unverified merge tree evidence is held even on the approv
     f.events().find(({ kind }) => kind === "task.publish-result")?.data,
     {
       detail: "unsupported-merge-method",
+    },
+  );
+});
+
+test("publication binds the Check batch version and uses its passed gate names", async () => {
+  using f = fixture();
+  f.ready(main, candidate, digest, checkVersion, false);
+  f.store.workflowWrite((_, audit) =>
+    audit.append("task.checks-passed", "task", f.taskId, {
+      base: main,
+      head: candidate,
+      checkDefinitionVersion: checkVersion,
+      reviewRuleVersion: f.store.v2ReviewRulesVersion(f.goalId),
+      configVersion: digest,
+      approvalRequired: false,
+      gates: ["unit", "acceptance"],
+    }),
+  );
+  const publisher = f.publisher();
+  await publisher.tick();
+  assert.match(f.body(), /unit: passed/);
+  assert.match(f.body(), new RegExp(`Check version: .${checkVersion}`));
+  f.action("approve");
+  assert.partialDeepStrictEqual(
+    f.events().find(({ kind }) => kind === "task.operator-action")?.data,
+    {
+      checkVersion,
+      head: candidate,
+      base: main,
     },
   );
 });

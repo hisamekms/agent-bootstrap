@@ -317,9 +317,12 @@ export interface VerificationPlan {
   readonly command: SandboxCommand;
   /** Opt in to the configured command wrapper's fixed failure diagnostic. */
   readonly captureFailureTail?: true;
+  /** Return the command result to the trusted Check Runner for screening. */
+  readonly captureCheckResult?: true;
 }
 
 export interface VerificationRun extends ReviewerRun {
+  readonly checkResult?: ExecResult;
   readonly runtimeCode?: string;
   readonly infrastructureFailure?: {
     readonly code?: (typeof verificationRuntimeCodes)[number];
@@ -359,7 +362,7 @@ type InvocationCollection = Pick<
   WorkerPlan,
   "collectPaths" | "collectTree" | "commitMessageFileOnly"
 > &
-  Pick<VerificationPlan, "captureFailureTail">;
+  Pick<VerificationPlan, "captureFailureTail" | "captureCheckResult">;
 
 export interface HostObservabilityAudit extends AuditSink {
   readonly isV5Writable: boolean;
@@ -840,6 +843,10 @@ export class TrustedHost {
       throw new Error(
         "Verification accepts only files, lifetime, profile, repository and environment",
       );
+    if (plan.captureCheckResult) {
+      id ??= randomUUID();
+      this.requireTaskEnvironmentAudit(id);
+    }
     return this.#readOnly("Verification", plan, id, context, options);
   }
 
@@ -1646,6 +1653,10 @@ export class TrustedHost {
         (plan as VerificationPlan).captureFailureTail === true
           ? { captureFailureTail: true }
           : {}),
+        ...(role === "Verification" &&
+        (plan as VerificationPlan).captureCheckResult
+          ? { captureCheckResult: true }
+          : {}),
       },
       id,
       context,
@@ -1655,7 +1666,8 @@ export class TrustedHost {
 
   async #run(
     role: "Worker" | "Reviewer" | "Planner" | "Coordinator" | "Verification",
-    plan: WorkerPlan & Pick<VerificationPlan, "captureFailureTail">,
+    plan: WorkerPlan &
+      Pick<VerificationPlan, "captureFailureTail" | "captureCheckResult">,
     id: string | undefined,
     context: ExecutionContext | undefined,
     options: TrustedHostRunOptions | undefined,
@@ -1773,6 +1785,9 @@ export class TrustedHost {
           ...(role === "Verification" && plan.captureFailureTail
             ? { captureFailureTail: true }
             : {}),
+          ...(role === "Verification" && plan.captureCheckResult
+            ? { captureCheckResult: true }
+            : {}),
         },
         context: validated,
         options,
@@ -1800,6 +1815,7 @@ export class TrustedHost {
       runtimeCode,
       failureTail,
       cleanupFailedSandboxId,
+      checkResult,
     } = run;
     return {
       id: invocationId,
@@ -1823,6 +1839,7 @@ export class TrustedHost {
         ? { failureTail }
         : {}),
       ...(cleanupFailedSandboxId ? { cleanupFailedSandboxId } : {}),
+      ...(checkResult && { checkResult }),
     };
   }
 
@@ -1840,6 +1857,7 @@ export class TrustedHost {
     failureTail?: Uint8Array;
     cleanupFailedSandboxId?: string;
     value?: unknown;
+    checkResult?: ExecResult;
   }> {
     const { id, role, options } = input;
     const preparation = input.researchPreparation;
@@ -2390,6 +2408,7 @@ export class TrustedHost {
     let artifacts: CollectedArtifacts | undefined;
     let collectionFailed: true | undefined;
     let response: Uint8Array | undefined;
+    let checkResult: ExecResult | undefined;
     let failureTail: Uint8Array | undefined;
     let actorFailure: ActorFailure | undefined;
     let claudeMetrics: ClaudeActorMetrics | undefined;
@@ -3611,6 +3630,12 @@ export class TrustedHost {
           exit.exitCode !== null &&
           exit.exitCode !== 0;
         let { result } = process;
+        if (
+          role === "Verification" &&
+          "plan" in input &&
+          input.plan.captureCheckResult
+        )
+          checkResult = result;
         let diagnosticStderr: Uint8Array | undefined;
         let diagnosticWithheld = false;
         if (
@@ -4229,6 +4254,7 @@ export class TrustedHost {
         ...(failureTail ? { failureTail } : {}),
         ...(cleanupFailedSandboxId ? { cleanupFailedSandboxId } : {}),
         ...(value !== undefined ? { value } : {}),
+        ...(checkResult && { checkResult }),
       };
     } catch (error) {
       if (error instanceof HostAuditError) {
