@@ -766,6 +766,27 @@ test("Concierge drafting schemas omit Researcher and the host rejects its propos
   assert.deepEqual(store.listTasks(goalId!), []);
 });
 
+test("Concierge draft_task refuses a v2 Goal", async (t) => {
+  const { store, connectInMemory } = hostFixture(t, undefined, tmpdir());
+  store.configureWorkflow("v2");
+  const draft = store.proposeGoal(goalContent, { kind: "operator" });
+  const { goalId } = store.decide(draft.id, {
+    decision: "approve",
+    answerer: { kind: "human" },
+    digest: draft.digest,
+  });
+  const proposals = store.listProposals();
+  const client = connectInMemory({});
+  assert.deepEqual(
+    await client.call("draft_task", { content: { ...taskContent, goalId } }),
+    {
+      isError: true,
+      data: { code: "workflow-v2" },
+    },
+  );
+  assert.deepEqual(store.listProposals(), proposals);
+});
+
 test("Concierge cannot draft a Task with supersedes or call Task retirement tools", async (t) => {
   const { store, listen } = hostFixture(t);
   const draft = store.proposeGoal(goalContent, { kind: "operator" });

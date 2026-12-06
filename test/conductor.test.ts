@@ -55,6 +55,7 @@ test("Conductor maps typed events deterministically and refuses every other tabl
 
 test("Conductor applies hard stops and the smaller of the Task and journal round-trip limits", () => {
   for (const code of [
+    "path-violation",
     "credential-leak",
     "codex-auth",
     "codex-usage-limit",
@@ -97,14 +98,6 @@ test("Conductor applies hard stops and the smaller of the Task and journal round
     ).hold,
     "path-violation",
   );
-  assert.equal(
-    decide(
-      { stage: "implement", roundTrips: 0 },
-      { type: "actor-failed", code: "path-violation", hardStop: true },
-      limits,
-    ).hold,
-    "path-violation",
-  );
 });
 
 test("Conductor restarts interrupted work without consuming a trip and only resumes held work", () => {
@@ -130,6 +123,15 @@ test("Conductor restarts interrupted work without consuming a trip and only resu
   assert.equal(
     decide(held, { type: "operator-resume" }, limits).stage,
     "check",
+  );
+  assert.deepEqual(
+    decide(held, { type: "interrupted", restartImplementation: true }, limits),
+    {
+      stage: "check",
+      hold: "verification-infrastructure",
+      reason: "interrupted",
+      roundTripDelta: 0,
+    },
   );
   for (const stage of stages) {
     const withdraw = () =>

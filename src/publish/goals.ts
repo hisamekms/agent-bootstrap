@@ -846,6 +846,8 @@ export class GoalPublisher {
         this.#assertNoHostCheck();
         const goal = this.#store.getGoal(id);
         if (!goal) throw new OrchestratorStoreError("not-found");
+        if (this.#store.goalWorkflow(goal.id) === "v2")
+          throw new OrchestratorStoreError("workflow-v2");
         const record = this.#store.goalPublishRecord(goal.id);
         if (
           record?.closeDiscard ||

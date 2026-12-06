@@ -34,8 +34,12 @@ export type ConductorEvent =
         | "pr-merged"
         | "pr-closed";
     }
-  | { type: "actor-failed"; code: string; hardStop?: boolean }
-  | { type: "interrupted"; restartImplementation?: boolean };
+  | { type: "actor-failed"; code: string }
+  | {
+      type: "interrupted";
+      restartImplementation?: boolean;
+      limitReached?: boolean;
+    };
 
 export interface ConductorDecision {
   stage: Stage;
@@ -95,26 +99,28 @@ export function decide(
     if (stage !== "plan" || holdReason !== "base-unavailable") throw invalid();
     return { stage, reason: type, roundTripDelta: 0 };
   }
-  if (holdReason) throw invalid();
   if (type === "interrupted") {
+    if (holdReason)
+      return { stage, hold: holdReason, reason: type, roundTripDelta: 0 };
     if (stage === "human-review" || stage === "merge-queue") throw invalid();
     if (event.restartImplementation && stage === "plan") throw invalid();
+    if (event.limitReached)
+      return {
+        stage,
+        hold: "interrupted-limit",
+        reason: type,
+        roundTripDelta: 0,
+      };
     return {
       stage: event.restartImplementation ? "implement" : stage,
       reason: type,
       roundTripDelta: 0,
     };
   }
+  if (holdReason) throw invalid();
   const limit = Math.min(limits.maxRetries, MAX_REVISIONS);
   if (type === "actor-failed") {
     if (stage === "human-review" || stage === "merge-queue") throw invalid();
-    if (
-      !event.hardStop &&
-      event.code === "path-violation" &&
-      stage === "implement" &&
-      roundTrips < limit
-    )
-      return decide(state, { type: "candidate-rejected" }, limits);
     return {
       stage,
       hold: event.code,

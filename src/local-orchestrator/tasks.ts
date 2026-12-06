@@ -1,3 +1,5 @@
+import { BASE_PROTECTED_PATHS } from "./checks.ts";
+import { humanReviewMatcher } from "./human-review-paths.ts";
 import { outputLanguageInstruction } from "../output-language.ts";
 import {
   scopeCollisions,
@@ -84,6 +86,7 @@ import {
 } from "../git-integration.ts";
 import {
   IntegrationJournal,
+  IntegrationJournalWriteError,
   MAX_REVISIONS,
   NOTE_LIMIT_BYTES,
 } from "../integration-journal.ts";
@@ -116,7 +119,11 @@ import {
   type CommitConvention,
 } from "../commit-convention.ts";
 import type { GoalPublisher } from "../publish/goals.ts";
-import type { ReviewerPlan, TrustedHost } from "../trusted-host.ts";
+import {
+  HostAuditError,
+  type ReviewerPlan,
+  type TrustedHost,
+} from "../trusted-host.ts";
 import { isBunProfile, type ProfileName } from "../sandbox-profiles.ts";
 import {
   allowsPath,
@@ -206,6 +213,7 @@ export interface TaskFlow {
     changes: readonly ScopeChange[],
   ): Promise<ScopeGrowthFacts>;
   journalScopeGrant?(candidate: PinnedCandidate, grant: string): Promise<void>;
+  readonly checkProtectedPaths?: readonly string[];
   hostChecks?: {
     declarations: readonly HostCheckDeclaration[];
     git?: Pick<LocalGitIntegration, "commitTreeEntries" | "commitTreeChanges">;
@@ -240,7 +248,11 @@ export interface V2TaskExecutor {
   initializeV2(task: Task, target: V2TaskBranch): Promise<boolean>;
   openV2(
     task: Task,
-    target: V2TaskBranch & { attempt: number },
+    target: V2TaskBranch & {
+      attempt: number;
+      resumePin?: PinnedCandidate;
+      checkProtectedPaths?: readonly string[];
+    },
   ): Promise<{
     flow: TaskFlow;
     integration: ReviewedIntegration;
@@ -600,6 +612,8 @@ export async function previewGoalBranchExport(
   const goal = store.getGoal(id);
   if (!goal) throw new OrchestratorStoreError("not-found");
   const goalId = goal.id;
+  if (store.goalWorkflow(goalId) === "v2")
+    throw new OrchestratorStoreError("workflow-v2");
   if (goal.status === "cancelled")
     throw new OrchestratorStoreError("goal-inactive");
   store.assertGoalScheduling(goalId);
@@ -766,7 +780,12 @@ export function createTaskExecutor(options: {
     {
       verification,
       v2,
-    }: { verification: Verification | undefined; v2?: true } = {
+      checkProtectedPaths,
+    }: {
+      verification: Verification | undefined;
+      v2?: true;
+      checkProtectedPaths?: readonly string[];
+    } = {
       verification: readVerification(),
     },
   ) {
@@ -1079,7 +1098,7 @@ export function createTaskExecutor(options: {
         currentCandidate: () => integration.currentCandidate(),
         ...(environmentPlan.resolveCandidate &&
           (v2 || !verification) && {
-            resolve: (id: string) => integration.resolveCandidate(id),
+            resolve: (id: string) => integration.resolveCandidate(id, v2),
           }),
       }),
       reject: (candidate, paths) =>
@@ -1099,6 +1118,7 @@ export function createTaskExecutor(options: {
           verification?.profile,
           v2,
         ),
+      ...(checkProtectedPaths && { checkProtectedPaths }),
       async journalScopeGrant(pin, grant) {
         const events = await journal.read();
         await journal.append(events.length, {
@@ -1150,7 +1170,10 @@ export function createTaskExecutor(options: {
       }
       return true;
     },
-    async openV2(task, { branch, base, attempt }) {
+    async openV2(
+      task,
+      { branch, base, attempt, resumePin, checkProtectedPaths },
+    ) {
       if (
         branch !== taskBranch(task.id) ||
         !Number.isSafeInteger(attempt) ||
@@ -1168,12 +1191,20 @@ export function createTaskExecutor(options: {
       await privateDirectory(taskRoot);
       await privateDirectory(attemptRoot);
       await privateDirectory(join(directory, "worktrees"));
-      const journal = new IntegrationJournal(attemptRoot, task.id);
+      const journal = new IntegrationJournal(attemptRoot, task.id, {
+        requireAudit: true,
+      });
+      const opened = taskFlow(task, branch, base, journal, [], {
+        verification,
+        v2: true,
+        ...(checkProtectedPaths && { checkProtectedPaths }),
+      });
+      if (resumePin) {
+        if (resumePin.base !== base) throw new Error("candidate-mismatch");
+        await opened.integration.restoreCandidateForResume(resumePin);
+      }
       return {
-        ...taskFlow(task, branch, base, journal, [], {
-          verification,
-          v2: true,
-        }),
+        ...opened,
         journal,
         verificationDigest: v2VerificationDigest(verification),
         async patchId(pin) {
@@ -1721,6 +1752,14 @@ export async function runTaskActor<T>(
     completion = await run(executionId, observed);
     failure = completion.code;
   } catch (error) {
+    if (
+      ctx.v2 &&
+      (error instanceof HostAuditError ||
+        error instanceof IntegrationJournalWriteError ||
+        (error instanceof OrchestratorStoreError &&
+          error.code === "write-failed"))
+    )
+      throw error;
     failure =
       error instanceof ClaudeRunError ||
       error instanceof CommitMessageError ||
@@ -1918,9 +1957,19 @@ export async function assessCandidateScope(
         if (stop) reasons.set(change.path, stop);
       }
       if (reasons.size) return scopeViolations(changes, reasons, scan);
-      if (!outside.length) return [];
+      const checkProtected = humanReviewMatcher([
+        ...BASE_PROTECTED_PATHS,
+        ...(flow.checkProtectedPaths ?? []),
+      ]);
+      facts.protectedPaths = new Set([
+        ...(facts.protectedPaths ?? []),
+        ...checkProtected(changes.map(({ path }) => path)),
+      ]);
     }
-    if (!flow.journalScopeGrant) return [];
+    if (!flow.journalScopeGrant) {
+      if (opts?.v2) throw new Error("missing-v2-scope-journal");
+      return [];
+    }
     const result = store.recordScopeGrants(
       taskId,
       pin,

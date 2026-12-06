@@ -4854,7 +4854,7 @@ test("approval keeps usage when a human answers while the Reviewer runs", async 
 });
 
 test(
-  "v2 real Git pins fresh main and reviews a screened Task candidate",
+  "v2 real Git pins fresh main, reruns both gates, and reviews a classified candidate",
   gitTestOptions,
   async () => {
     using state = orchestratorFixture("lo-v2-git-");
@@ -4881,7 +4881,23 @@ test(
     git("add", AGENTS_INSTRUCTION_PATH);
     git("commit", "-m", "fresh main");
     const base = git("rev-parse", "HEAD");
+    store.setRules(
+      [
+        {
+          id: "credentials-review",
+          name: "Review credential boundary changes",
+          action: "human",
+          gate: "integration",
+          enabled: true,
+          order: 0,
+          conditions: { pathsWithin: ["docs/credentials.ts"] },
+        },
+      ],
+      "cli",
+    );
     const roles: string[] = [];
+    let verificationRuns = 0;
+    let reviewRuns = 0;
     let reviewerFiles: readonly { path: string; bytes: Uint8Array }[] = [];
     const readOnly = (
       files: readonly { path: string; bytes: Uint8Array }[],
@@ -4912,6 +4928,7 @@ test(
             [AGENTS_INSTRUCTION_PATH]: "Pinned rule\n",
             "docs/a.md": "Candidate docs\n",
             "outside.txt": "Needed for the Task\n",
+            "docs/credentials.ts": "export const fixture = true;\n",
           });
           return {
             id: id!,
@@ -4939,6 +4956,7 @@ test(
         },
         async runVerification(_plan, id) {
           roles.push("Verification");
+          if (++verificationRuns === 1) return { id: id!, outcome: "failed" };
           return {
             id: id!,
             outcome: "ok",
@@ -4952,7 +4970,12 @@ test(
             id: id!,
             outcome: "ok",
             response: Buffer.from(
-              claudeResult({ result: '{"review":"pass"}' }),
+              claudeResult({
+                result:
+                  ++reviewRuns === 1
+                    ? "Unstructured response"
+                    : '{"review":"pass"}',
+              }),
             ),
           };
         },
@@ -4962,6 +4985,10 @@ test(
       store,
       tasks: executor,
       tryVmJobSlot: () => () => {},
+      readChecks: () => ({
+        digest: "d".repeat(64),
+        protectedPaths: ["docs/*.md"],
+      }),
       async currentMain(options) {
         assert.deepEqual(options, { fresh: true });
         return git("rev-parse", "main");
@@ -4976,20 +5003,69 @@ test(
     writeFileSync(join(repoRoot, AGENTS_INSTRUCTION_PATH), "Later rule\n");
     git("add", AGENTS_INSTRUCTION_PATH);
     git("commit", "-m", "advance main after plan");
-    for (const stage of ["check", "ai-review", "human-review"]) {
-      await conductor.tick();
-      assert.equal(
-        store.v2Task(taskId)?.stage,
-        stage,
-        JSON.stringify(store.listEvents({ subjectId: taskId, limit: 5 })),
-      );
-      assert.equal(store.getTask(taskId)?.status, "registered");
-    }
-    assert.deepEqual(roles, ["Executor", "Verification", "Reviewer"]);
-    const grants = JSON.parse(readOnly(reviewerFiles, "scope-grants.json"));
-    assert.equal(grants.length, 1);
-    assert.equal(grants[0].path, "outside.txt");
-    assert.ok(grants[0].categories.includes("goal-scope-outside"));
+    await conductor.tick();
+    const implemented = store.v2Task(taskId)!;
+    assert.equal(implemented.stage, "check");
+    assert.ok(
+      store
+        .listEvents({ subjectId: taskId, limit: 20 })
+        .some(({ kind }) => kind === "task.scope-growth-overridden"),
+    );
+    await conductor.tick();
+    const checkHold = store.v2Task(taskId)!;
+    assert.equal(checkHold.stage, "check");
+    assert.equal(checkHold.holdReason, "verification-infrastructure");
+    assert.equal(
+      store.resumeV2Task(taskId, checkHold.revision)?.journalAttempt,
+      1,
+    );
+    await conductor.tick();
+    assert.equal(store.v2Task(taskId)?.stage, "ai-review");
+    await conductor.tick();
+    const reviewHold = store.v2Task(taskId)!;
+    assert.equal(reviewHold.holdReason, "review-concern");
+    assert.equal(
+      store.resumeV2Task(taskId, reviewHold.revision)?.journalAttempt,
+      2,
+    );
+    await conductor.tick();
+    assert.partialDeepStrictEqual(store.v2Task(taskId), {
+      stage: "human-review",
+      candidateCommit: implemented.candidateCommit,
+      candidateDigest: implemented.candidateDigest,
+    });
+    assert.equal(store.getTask(taskId)?.status, "registered");
+    assert.deepEqual(roles, [
+      "Executor",
+      "Verification",
+      "Verification",
+      "Reviewer",
+      "Reviewer",
+    ]);
+    assert.deepEqual(
+      store.workflowRead((db) =>
+        db
+          .query(
+            'SELECT commit_oid AS "commit", rerun FROM check_runs WHERE task_id = ? ORDER BY rowid',
+          )
+          .all(taskId),
+      ),
+      [
+        { commit: implemented.candidateCommit, rerun: 0 },
+        { commit: implemented.candidateCommit, rerun: 1 },
+      ],
+    );
+    const grants = new Map<string, string[]>(
+      JSON.parse(readOnly(reviewerFiles, "scope-grants.json")).map(
+        ({ path, categories }: { path: string; categories: string[] }) => [
+          path,
+          categories,
+        ],
+      ),
+    );
+    assert.ok(grants.get("outside.txt")?.includes("goal-scope-outside"));
+    assert.ok(grants.get("docs/a.md")?.includes("protected"));
+    assert.ok(grants.get("docs/credentials.ts")?.includes("human-review"));
     const { candidateCommit, patchId } = store.v2Task(taskId)!;
     assert.ok(candidateCommit);
     assert.match(patchId ?? "", /^[a-f0-9]{40}$/);
@@ -5018,15 +5094,15 @@ test(
       instructionLayers: { worker: { base } },
     });
     assert.partialDeepStrictEqual(
-      events.find(({ kind }) => kind === "review.authorized"),
+      (
+        await new IntegrationJournal(
+          join(directory, "integrations", taskId, "v2-2"),
+          taskId,
+        ).read()
+      ).find(({ kind }) => kind === "review.authorized"),
       {
         instructionLayers: { reviewer: { base } },
       },
-    );
-    assert.ok(
-      store
-        .listEvents({ subjectId: taskId, limit: 20 })
-        .some(({ kind }) => kind === "task.scope-growth-overridden"),
     );
   },
 );

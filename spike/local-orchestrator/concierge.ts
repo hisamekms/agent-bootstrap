@@ -848,10 +848,10 @@ async function launchConcierge(
             tryJobSlot: () => tryStartVmJob(target.env),
             tryRecoverySlot: () => tryLockVmJob(target.env),
           },
-          readChecksDigest: () =>
+          readChecks: () =>
             resolvedChecks(
               loadConfig({ ...process.env, MSB_HOME: home }, configDirectory),
-            )?.digest,
+            ),
           readHostChecks: () =>
             loadConfig({ ...process.env, MSB_HOME: home }, configDirectory)
               .config.hostChecks ?? [],

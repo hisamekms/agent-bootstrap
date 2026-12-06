@@ -26,6 +26,8 @@ type Kind =
   | "integration"
   | "host-check"
   | "task-failed"
+  | "task-v2-held"
+  | "goal-v2-held"
   | "execution-over-budget"
   | "pr-merge"
   | "pr-auto-merge"
@@ -238,6 +240,11 @@ export function projectInbox(
         next = `${canRetry ? "retry-task" : "show"} ${taskId}`;
         break;
       }
+      case "task-v2-held":
+      case "goal-v2-held":
+        title = `${task ? `Task ${task}` : `Goal ${goalRef ?? goalId?.slice(0, 8)}`} held (${row.code})`;
+        next = `show ${taskId ?? goalId}`;
+        break;
       case "execution-over-budget":
         title = `Execution ${executionId?.slice(0, 8)} exceeded its budget`;
         next = `show-execution ${executionId}`;

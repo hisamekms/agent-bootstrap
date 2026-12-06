@@ -1,4 +1,5 @@
-import { Conductor } from "./conductor-runtime.ts";
+import { Conductor, conductorErrorCode } from "./conductor-runtime.ts";
+import type { ResolvedChecks } from "./checks.ts";
 import {
   createConciergeEventChannel,
   type ConciergeEventChannel,
@@ -274,7 +275,10 @@ export interface ConciergeDeps {
   readonly note?: (message: string) => void;
   readonly verification?: Verification;
   readonly readVerification?: () => Verification | undefined;
-  readonly readChecksDigest?: () => string | undefined;
+  readonly readChecks?: () => Pick<
+    ResolvedChecks,
+    "digest" | "protectedPaths"
+  > | null;
   readonly taskEnvironment?: Omit<TaskEnvironmentOptions, "autoBuild">;
   readonly listen?: (
     ...args: Parameters<typeof HostApiServer.listen>
@@ -1369,7 +1373,9 @@ export async function startConcierge(
             scan,
             tryVmJobSlot,
             canContinue: () => !isStopping(),
-            readChecksDigest: deps.readChecksDigest,
+            readChecks: deps.readChecks,
+            onTaskError: (taskId, code) =>
+              console.error("concierge-conductor-task-failed", taskId, code),
           })
         : undefined;
     let nextConductorTick = 0;
@@ -1385,11 +1391,15 @@ export async function startConcierge(
         drain = drain.then(async () => {
           if (isStopping() || performance.now() < nextConductorTick) return;
           try {
-            if (store.hasV2Work()) await conductor.tick();
-          } catch {
-            console.error("concierge-conductor-tick-failed");
-          } finally {
-            nextConductorTick = performance.now() + 15_000;
+            const transitioned = store.hasV2Work() && (await conductor.tick());
+            nextConductorTick = transitioned ? 0 : performance.now() + 15_000;
+            drainRequested ||= transitioned;
+          } catch (error) {
+            console.error(
+              "concierge-conductor-tick-failed",
+              conductorErrorCode(error),
+            );
+            throw error;
           }
         });
       }
@@ -1696,6 +1706,16 @@ export async function startConcierge(
             failure.error instanceof SandboxRuntimeError &&
             failure.error.cleanupFailed
           )));
+    if (v2 && drain) {
+      // Recovery treats an active Concierge session as the owner of live work.
+      options.onRunnerDrain?.(drain, code === "lifetime-expired");
+      try {
+        await drain;
+      } catch {
+        drainError = "concierge-drain-failed";
+        if (!options.workplaceSignal) cleanupErrors.push(drainError);
+      }
+    }
     await cleanup("concierge-end-session-failed", () =>
       store.endSession(sessionId, {
         mode,
@@ -1715,7 +1735,7 @@ export async function startConcierge(
       for (const id of queued) cancelQueued(id);
     });
     await closing;
-    if (drain) {
+    if (!v2 && drain) {
       options.onRunnerDrain?.(drain, code === "lifetime-expired");
       drainError = await waitForDrain(drain, options.workplaceSignal);
       if (drainError && !options.workplaceSignal)

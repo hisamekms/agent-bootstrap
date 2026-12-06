@@ -1,11 +1,14 @@
+import { HostAuditError } from "../trusted-host.ts";
 import { ConfigError } from "../config/messages.ts";
 import { GitIntegrationError } from "../git-integration.ts";
 import { InstructionLayerError } from "../instruction-layers.ts";
 import {
   EXECUTOR_PATHS_NOTE_LIMIT_BYTES,
+  IntegrationJournalWriteError,
   type IntegrationEvent,
 } from "../integration-journal.ts";
 import type { PinnedCandidate } from "../reviewed-integration.ts";
+import type { ResolvedChecks } from "./checks.ts";
 import type { CredentialScanner } from "./credential-scan.ts";
 import { decide, type ConductorEvent } from "./conductor.ts";
 import type { ReadCurrentMain } from "./live-base.ts";
@@ -66,8 +69,11 @@ interface ConductorOptions {
   tryVmJobSlot: () => (() => void) | undefined;
   canContinue?: () => boolean;
   nextTask?: NextTaskSource;
-  readChecksDigest?: (() => string | undefined) | undefined;
+  readChecks?:
+    | (() => Pick<ResolvedChecks, "digest" | "protectedPaths"> | null)
+    | undefined;
   clock?: () => number;
+  onTaskError?: (taskId: string, code: string) => void;
 }
 
 function workTail(events: readonly IntegrationEvent[]) {
@@ -94,8 +100,16 @@ function actorFailed(code: string): ConductorEvent {
       code !== "undefined" && /^[a-z0-9-]{1,64}$/.test(code)
         ? code
         : "actor-failed",
-    hardStop: code === "path-violation",
   };
+}
+
+export function conductorErrorCode(error: unknown) {
+  if (error instanceof HostAuditError) return "host-audit-unavailable";
+  const code =
+    error instanceof Error && ("code" in error ? error.code : error.message);
+  return typeof code === "string" && /^[a-z0-9-]{1,64}$/.test(code)
+    ? code
+    : "unexpected-error";
 }
 
 function taskHostFailure(error: unknown, fallback: string) {
@@ -149,7 +163,7 @@ function assertPin(state: V2Task, pin: PinnedCandidate) {
 }
 
 export class Conductor {
-  #pending: Promise<void> | undefined;
+  #pending: Promise<boolean> | undefined;
 
   readonly #options: ConductorOptions;
 
@@ -165,7 +179,7 @@ export class Conductor {
     if (nextTask) store.configureNextTaskSource(nextTask);
   }
 
-  tick(): Promise<void> {
+  tick(): Promise<boolean> {
     this.#pending ??= this.#tick().finally(() => {
       this.#pending = undefined;
     });
@@ -173,16 +187,64 @@ export class Conductor {
   }
 
   async #tick() {
-    const { store, tasks, clock = Date.now } = this.#options;
-    if (!this.#canContinue()) return;
-    const scheduled =
-      store.nextStartableV2Task() ??
-      store.nextRetryableV2Plan(
-        new Date(clock() - BASE_RETRY_MS).toISOString(),
-      );
-    if (!scheduled) return;
-    const task = store.getTask(scheduled.taskId);
-    if (!task) throw new Error("missing-v2-task");
+    const {
+      store,
+      clock = Date.now,
+      onTaskError,
+      tryVmJobSlot,
+    } = this.#options;
+    let transitioned = false;
+    let usedVmSlot = false;
+    while (!usedVmSlot && this.#canContinue()) {
+      const scheduled =
+        store.nextStartableV2Task() ??
+        store.nextRetryableV2Plan(
+          new Date(clock() - BASE_RETRY_MS).toISOString(),
+        );
+      if (!scheduled) break;
+      const { taskId, revision } = scheduled;
+      try {
+        const task = store.getTask(taskId);
+        if (!task) throw new Error("missing-v2-task");
+        await this.#tickTask(task, scheduled, () => {
+          const release = tryVmJobSlot();
+          usedVmSlot = release !== undefined;
+          return release;
+        });
+      } catch (error) {
+        const code = conductorErrorCode(error);
+        onTaskError?.(taskId, code);
+        if (
+          code === "write-failed" ||
+          code === "closed" ||
+          error instanceof HostAuditError ||
+          error instanceof IntegrationJournalWriteError
+        )
+          throw error;
+        const current = store.v2Task(taskId);
+        if (
+          !current ||
+          !store.transitionV2Task(taskId, current.revision, {
+            stage: current.stage,
+            reason: code,
+            holdReason: "conductor-error",
+          })
+        )
+          throw error;
+        transitioned = true;
+        continue;
+      }
+      return transitioned || store.v2Task(taskId)?.revision !== revision;
+    }
+    return transitioned;
+  }
+
+  async #tickTask(
+    task: Task,
+    scheduled: V2Task,
+    tryVmJobSlot: ConductorOptions["tryVmJobSlot"],
+  ) {
+    const { store, tasks } = this.#options;
     const state = scheduled.holdReason
       ? this.#advance(task, scheduled, { type: "base-retry" })
       : scheduled;
@@ -197,7 +259,8 @@ export class Conductor {
         error.code !== "toolchain-profile"
       )
         throw error;
-      if (priorFailure) this.#recordActorFailure(task, state, priorFailure);
+      if (priorFailure && priorFailure.code !== "interrupted")
+        this.#recordActorFailure(task, state, priorFailure);
       else this.#advance(task, state, actorFailed(error.code));
       return;
     }
@@ -208,26 +271,46 @@ export class Conductor {
     if (!state.branch || !state.baseMainCommit)
       throw new Error("missing-v2-base");
     const verificationDigest = tasks.readV2VerificationDigest();
+    const checks = this.#options.readChecks?.();
     if (
       !verificationDigest ||
       verificationDigest !== this.#plannedVerificationDigest(task.id) ||
-      (this.#options.readChecksDigest?.() ?? verificationDigest) !==
-        state.checkDigest
+      (checks?.digest ?? verificationDigest) !== state.checkDigest
     ) {
-      if (priorFailure) this.#recordActorFailure(task, state, priorFailure);
+      if (priorFailure && priorFailure.code !== "interrupted")
+        this.#recordActorFailure(task, state, priorFailure);
       else
         this.#advance(task, state, actorFailed("verification-config-changed"));
       return;
     }
+    const resumingPinnedStage =
+      (state.stage === "check" || state.stage === "ai-review") &&
+      this.#lastStageReason(task.id) === "operator-resume";
     let attempt: Attempt;
     try {
       attempt = await tasks.openV2(task, {
         branch: state.branch,
         base: state.baseMainCommit,
         attempt: state.journalAttempt,
+        ...(checks && { checkProtectedPaths: checks.protectedPaths }),
+        ...(resumingPinnedStage &&
+          state.candidateCommit &&
+          state.candidateDigest && {
+            resumePin: {
+              base: state.baseMainCommit,
+              candidate: state.candidateCommit,
+              digest: state.candidateDigest,
+            },
+          }),
       });
     } catch (error) {
-      if (priorFailure) this.#recordActorFailure(task, state, priorFailure);
+      if (!(
+        error instanceof GitIntegrationError ||
+        error instanceof InstructionLayerError
+      ))
+        throw error;
+      if (priorFailure && priorFailure.code !== "interrupted")
+        this.#recordActorFailure(task, state, priorFailure);
       else
         this.#advance(
           task,
@@ -240,7 +323,8 @@ export class Conductor {
       attempt.verificationDigest &&
       attempt.verificationDigest !== verificationDigest
     ) {
-      if (priorFailure) this.#recordActorFailure(task, state, priorFailure);
+      if (priorFailure && priorFailure.code !== "interrupted")
+        this.#recordActorFailure(task, state, priorFailure);
       else
         this.#advance(task, state, actorFailed("verification-config-changed"));
       return;
@@ -248,14 +332,36 @@ export class Conductor {
     const events = await attempt.journal.read();
     const tail = workTail(events);
     if (!this.#canContinue()) return;
-    if (priorFailure && !this.#hasStageResult(state, tail, priorFailure)) {
+    if (
+      priorFailure &&
+      priorFailure.code !== "interrupted" &&
+      !this.#hasStageResult(state, tail, priorFailure)
+    ) {
       this.#recordActorFailure(task, state, priorFailure);
       return;
     }
-    if (tail && (await this.#recover(task, state, attempt, tail, events)))
+    if (
+      tail &&
+      (await this.#recover(
+        task,
+        state,
+        attempt,
+        tail,
+        events,
+        resumingPinnedStage,
+      ))
+    )
       return;
+    if (priorFailure?.code === "interrupted") {
+      // An interrupted resolve may still have a usable Worker candidate if
+      // resolve itself was never authorized.
+      const reuseCandidate =
+        state.stage === "implement" && tail?.kind === "candidate.created";
+      this.#restartInterrupted(task, state, reuseCandidate);
+      return;
+    }
     if (!this.#canContinue()) return;
-    const release = this.#options.tryVmJobSlot();
+    const release = tryVmJobSlot();
     if (!release) return;
     try {
       if (!store.beginV2Stage(task.id, state.revision)) return;
@@ -318,7 +424,7 @@ export class Conductor {
         return;
       }
       const checkDigest =
-        this.#options.readChecksDigest?.() ?? verificationDigest;
+        this.#options.readChecks?.()?.digest ?? verificationDigest;
       const branch = taskBranch(task.id);
       const planned = store.workflowWrite((db, audit) => {
         if (v2Task(db, task.id)?.revision !== state.revision) return null;
@@ -419,11 +525,7 @@ export class Conductor {
          ORDER BY q.rowid DESC LIMIT 1`,
         )
         .get(state.taskId, mode);
-      if (
-        !row ||
-        (row.status !== "failed" && row.status !== "timed-out") ||
-        row.code === "interrupted"
-      )
+      if (!row || (row.status !== "failed" && row.status !== "timed-out"))
         return null;
       const paths = row.paths
         ? readPathViolations(JSON.parse(row.paths))
@@ -696,6 +798,12 @@ export class Conductor {
             runId: previous.id,
             status: "interrupted",
           });
+        const rerun = !!db
+          .query(
+            `SELECT 1 FROM check_runs WHERE task_id = ? AND check_name = 'verification'
+           AND commit_oid = ? LIMIT 1`,
+          )
+          .get(task.id, commit);
         return beginCheckRun(db, audit, {
           taskId: task.id,
           name: "verification",
@@ -704,7 +812,7 @@ export class Conductor {
           mode: "gate",
           commit,
           ...(state.checkDigest && { digest: state.checkDigest }),
-          rerun: previous !== null,
+          rerun,
         });
       }),
     };
@@ -830,7 +938,6 @@ export class Conductor {
       flow.reviewerAgent,
       async (id, observed) => {
         const value = await flow.review(id, observed);
-        assertPin(state, value);
         const { base, candidate, digest, review } = value;
         return {
           value,
@@ -846,6 +953,7 @@ export class Conductor {
       },
       { v2: true },
     );
+    if (reviewed.value) assertPin(state, reviewed.value);
     const events = await attempt.journal.read();
     const result = workTail(events);
     if (
@@ -859,30 +967,59 @@ export class Conductor {
     this.#advance(task, state, actorFailed(reviewed.failure));
   }
 
+  #lastStageReason(taskId: string) {
+    return this.#options.store.workflowRead(
+      (db) =>
+        db
+          .query<{ reason: string }>(
+            `SELECT json_extract(data, '$.reason') AS reason FROM events
+         WHERE subject_kind = 'task' AND subject_id = ? AND kind = 'task.stage-changed'
+         ORDER BY rowid DESC LIMIT 1`,
+          )
+          .get(taskId)?.reason,
+    );
+  }
+
+  #restartInterrupted(task: Task, state: V2Task, reuseCandidate = false) {
+    const limitReached = this.#lastStageReason(task.id) === "interrupted";
+    this.#finishCheck(
+      task,
+      state,
+      {
+        type: "interrupted",
+        restartImplementation: !reuseCandidate,
+        limitReached,
+      },
+      this.#runningCheck(task.id),
+      "interrupted",
+      undefined,
+      undefined,
+      limitReached || reuseCandidate ? {} : this.#freshAttempt(state),
+    );
+  }
+
   async #recover(
     task: Task,
     state: V2Task,
     attempt: Attempt,
     tail: IntegrationEvent,
     events: readonly IntegrationEvent[],
+    resumingPinnedStage: boolean,
   ) {
-    if (
-      uncertain(tail) ||
-      (state.stage === "check" &&
-        tail.kind === "candidate.created" &&
-        tail.candidate !== state.candidateCommit)
-    ) {
-      this.#finishCheck(
-        task,
-        state,
-        { type: "interrupted", restartImplementation: true },
-        this.#runningCheck(task.id),
-        "interrupted",
-        undefined,
-        undefined,
-        this.#freshAttempt(state),
-      );
+    if (uncertain(tail)) {
+      this.#restartInterrupted(task, state);
       return true;
+    }
+    const awaitingReviewer =
+      state.stage === "check" ||
+      (state.stage === "ai-review" && resumingPinnedStage);
+    if (awaitingReviewer && tail.kind === "candidate.created") {
+      if (
+        tail.candidate !== state.candidateCommit ||
+        tail.digest !== state.candidateDigest
+      )
+        throw new Error("candidate-mismatch");
+      return false;
     }
     if (tail.kind === "verification.finished" && state.stage === "check") {
       this.#recordVerification(task, state, tail, events);
@@ -893,7 +1030,10 @@ export class Conductor {
       return true;
     }
     if (tail.kind === "candidate.created" && state.stage === "implement") {
-      if (attempt.flow.resolve) return false;
+      const previous = workTail(events.slice(0, events.lastIndexOf(tail)));
+      const resolved =
+        tail.resolved || previous?.kind === "environment.resolve-authorized";
+      if (attempt.flow.resolve && !resolved) return false;
       const pin = await attempt.flow.currentCandidate!();
       const { changes, paths } = await this.#assess(task, attempt, pin);
       if (paths.length) {
@@ -968,8 +1108,7 @@ export class Conductor {
       (state.stage === "ai-review" &&
         tail.kind === "verification.finished" &&
         tail.review === "pass" &&
-        tail.digest === state.candidateDigest) ||
-      (state.stage === "check" && tail.kind === "candidate.created")
+        tail.digest === state.candidateDigest)
     )
       return false;
     throw new Error("invalid-v2-journal-stage");

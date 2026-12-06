@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { goalBranch } from "../src/local-orchestrator/model.ts";
 import { RELEASABLE_MAIN } from "../src/local-orchestrator/next-task.ts";
+import { previewGoalBranchExport } from "../src/local-orchestrator/tasks.ts";
+import { operatorProblems } from "../src/local-orchestrator/operator-read.ts";
 import { GoalPublisher } from "../src/publish/goals.ts";
 import type { PublishProvider } from "../src/publish/port.ts";
 import {
@@ -489,4 +492,189 @@ test("the legacy Goal publisher skips stamped v2 Goals", async () => {
   await publisher.tick();
   assert.ok(visited.includes(legacy));
   assert.ok(!visited.includes(id));
+});
+
+test("v2 holds and Goals whose Tasks are all withdrawn appear in operator attention", () => {
+  using state = orchestratorFixture("conductor-store-");
+  const { store } = state;
+  const held = registerV2Task(store);
+  const withdrawn = registerV2Task(store);
+  const healthy = registerV2Task(store);
+  store.configureWorkflow("v2");
+  const oversized = registerGoal(store, {
+    ...goal,
+    acceptance: Array.from({ length: 32 }, (_, n) => `Criterion ${n}`),
+  });
+  store.transitionV2Task(held.first.id, 0, {
+    stage: "plan",
+    holdReason: "base-unavailable",
+    reason: "base-unavailable",
+  });
+  store.transitionV2Task(withdrawn.first.id, 0, {
+    stage: "withdrawn",
+    reason: "operator-withdraw",
+  });
+  const rows = (problemsOnly: boolean) =>
+    store
+      .inboxRows(false, "", problemsOnly)
+      .filter(({ kind }) => kind === "goal-v2-held" || kind === "task-v2-held");
+  for (const problemsOnly of [false, true]) {
+    const actual = rows(problemsOnly);
+    assert.equal(actual.length, 3);
+    assert.ok(actual.every(({ goalId }) => goalId !== healthy.id));
+    const byGoal = new Map(actual.map((row) => [row.goalId, row]));
+    assert.partialDeepStrictEqual(byGoal.get(held.id), {
+      kind: "task-v2-held",
+      code: "base-unavailable",
+      taskId: held.first.id,
+      resolved: 0,
+      canRetry: 0,
+    });
+    assert.partialDeepStrictEqual(byGoal.get(withdrawn.id), {
+      kind: "goal-v2-held",
+      code: "all-tasks-withdrawn",
+      taskId: null,
+    });
+    assert.partialDeepStrictEqual(byGoal.get(oversized), {
+      kind: "goal-v2-held",
+      code: "task-too-large",
+      taskId: null,
+    });
+  }
+  assert.equal(
+    operatorProblems(store).filter(({ kind }) => kind.endsWith("-v2-held"))
+      .length,
+    3,
+  );
+  store.resumeV2Task(held.first.id, 1);
+  assert.ok(rows(true).every(({ goalId }) => goalId !== held.id));
+});
+
+test("GoalPublisher and legacy Goal APIs refuse v2 publication, export, base update and discard", async () => {
+  using state = orchestratorFixture("conductor-store-");
+  const { store } = state;
+  const { id, first } = registerV2Task(store);
+  const provider = new Proxy({} as PublishProvider, {
+    get() {
+      assert.fail("unexpected provider access");
+    },
+  });
+  const publisher = new GoalPublisher(store, state.root, state.root, provider, {
+    enabled: true,
+  });
+  const refusal = { code: "workflow-v2" };
+  await assert.rejects(
+    publisher.publish(id, base, undefined, "operator-ui"),
+    refusal,
+  );
+  await assert.rejects(
+    publisher.actOnPullRequest(id, "close", "", "operator-ui"),
+    refusal,
+  );
+  await assert.rejects(
+    publisher.closePrAndDiscard(id, "", "operator-ui"),
+    refusal,
+  );
+  await assert.rejects(
+    previewGoalBranchExport(store, state.root, state.root, id),
+    refusal,
+  );
+  assert.throws(() => store.goalBaseForUpdate(id), refusal);
+  assert.throws(() => store.goalBaseForUpdate(id, true), refusal);
+  assert.throws(
+    () => store.assertGoalDiscardable(id, { withoutPr: true }, "operator-ui"),
+    refusal,
+  );
+  assert.throws(
+    () => store.setTaskIntegrationPolicy(first.id, "human", "cli"),
+    refusal,
+  );
+  assert.throws(
+    () =>
+      store.proposeIntegration(
+        {
+          goalId: id,
+          taskId: first.id,
+          branch: goalBranch(id),
+          base,
+          candidate: "b".repeat(40),
+          digest: "c".repeat(64),
+          changedPaths: ["src/example.ts"],
+          review: { result: "pass" },
+        },
+        "review-run",
+      ),
+    refusal,
+  );
+
+  store.transitionV2Task(first.id, 0, {
+    stage: "done",
+    reason: "pr-merged",
+    baseMainCommit: base,
+    candidateCommit: "b".repeat(40),
+  });
+  assert.equal(store.getGoal(id)?.status, "done");
+  assert.equal(store.goalIsPublishReady(id), false);
+});
+
+test("v2 execution creation requires the host, a matching stage and a runnable Task", () => {
+  using state = orchestratorFixture("conductor-store-");
+  const { store } = state;
+  const { id, first } = registerV2Task(store);
+  const session = store.startSession("Concierge", "guard-test");
+  const execute = {
+    actor: "Executor",
+    mode: "task",
+    taskId: first.id,
+    requestedBy: host,
+  } as const;
+  assert.throws(() => store.createExecution(execute), {
+    code: "invalid-transition",
+  });
+  const revision = store.transitionV2Task(first.id, 0, {
+    stage: "implement",
+    reason: "started",
+    baseMainCommit: base,
+  })!.revision;
+  assert.throws(
+    () =>
+      store.createExecution({
+        ...execute,
+        requestedBy: {
+          kind: "actor",
+          actor: "Concierge",
+          sessionId: session.id,
+        },
+      }),
+    { code: "workflow-v2" },
+  );
+  assert.throws(
+    () =>
+      store.createExecution({
+        ...execute,
+        actor: "Reviewer",
+        mode: "verification",
+      }),
+    { code: "invalid-transition" },
+  );
+  store.transitionV2Task(first.id, revision, {
+    stage: "implement",
+    reason: "no-changes",
+    holdReason: "no-changes",
+  });
+  assert.throws(() => store.createExecution(execute), {
+    code: "invalid-transition",
+  });
+  for (const mode of ["task-decomposition", "replanning"]) {
+    assert.throws(
+      () =>
+        store.createExecution({
+          actor: "Planner",
+          mode,
+          goalId: id,
+          requestedBy: host,
+        }),
+      { code: "workflow-v2" },
+    );
+  }
 });

@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
+import { BASE_PROTECTED_PATHS } from "../src/local-orchestrator/checks.ts";
 import { ConfigError } from "../src/config/messages.ts";
 import { InstructionLayerError } from "../src/instruction-layers.ts";
-import type { IntegrationEvent } from "../src/integration-journal.ts";
+import {
+  IntegrationJournalWriteError,
+  type IntegrationEvent,
+} from "../src/integration-journal.ts";
 import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
 import { Conductor } from "../src/local-orchestrator/conductor-runtime.ts";
 import { RELEASABLE_MAIN } from "../src/local-orchestrator/next-task.ts";
@@ -34,7 +38,10 @@ type Options = {
   noSlot?: boolean;
   branchCollision?: boolean;
   branchError?: Error;
+  workerError?: Error;
   mainUnavailable?: boolean;
+  resolve?: boolean;
+  stopAfterResolve?: boolean;
   clock?: () => number;
   rejectionEvidence?: Uint8Array;
 };
@@ -75,13 +82,20 @@ function fixture(options: Options = {}) {
     const state = () => store.nextStartableV2Task();
     const taskId = state()!.taskId;
     const stage = () => store.v2Task(taskId)!;
-    const journals = new Map<number, IntegrationEvent[]>();
+    const journals = new Map<string, IntegrationEvent[]>();
     const calls: string[] = [];
+    const errors: { taskId: string; code: string }[] = [];
     let slot = false;
+    let canContinue = true;
     const optionsForRuntime: ConstructorParameters<typeof Conductor>[0] = {
       store,
+      canContinue: () => canContinue,
+      onTaskError: (taskId, code) => errors.push({ taskId, code }),
       ...(options.clock && { clock: options.clock }),
-      readChecksDigest: () => options.resolvedChecksDigest,
+      readChecks: () =>
+        options.resolvedChecksDigest
+          ? { digest: options.resolvedChecksDigest, protectedPaths: [] }
+          : null,
       async currentMain(fresh) {
         assert.deepEqual(fresh, { fresh: true });
         calls.push("current-main");
@@ -112,9 +126,14 @@ function fixture(options: Options = {}) {
           if (options.branchError) throw options.branchError;
           return !options.branchCollision;
         },
-        async openV2(_task, target) {
-          const events = journals.get(target.attempt) ?? [];
-          journals.set(target.attempt, events);
+        async openV2(task, target) {
+          const key = `${task.id}:${target.attempt}`;
+          const events = journals.get(key) ?? [];
+          journals.set(key, events);
+          if (target.resumePin && !events.length) {
+            assert.deepEqual(target.resumePin, pin);
+            events.push({ kind: "candidate.created", candidate, digest, at });
+          }
           return {
             patchId: async () => patchId,
             journal: {
@@ -130,7 +149,8 @@ function fixture(options: Options = {}) {
               async worker(run, revise) {
                 assert.equal(slot, true);
                 assert.equal(store.getExecution(run)?.status, "running");
-                assert.equal(store.getTask(taskId)?.status, "registered");
+                assert.equal(store.getTask(task.id)?.status, "registered");
+                if (options.workerError) throw options.workerError;
                 calls.push(revise ? "revise" : "worker");
                 events.push({
                   kind: "candidate.created",
@@ -201,6 +221,19 @@ function fixture(options: Options = {}) {
               async currentCandidate() {
                 return pin;
               },
+              ...(options.resolve && {
+                async resolve() {
+                  calls.push("resolve");
+                  events.push({
+                    kind: "candidate.created",
+                    candidate,
+                    digest,
+                    resolved: true,
+                    at,
+                  });
+                  if (options.stopAfterResolve) canContinue = false;
+                },
+              }),
               async journalScopeGrant(granted, grant) {
                 events.push({ kind: "scope.granted", ...granted, grant, at });
               },
@@ -219,8 +252,9 @@ function fixture(options: Options = {}) {
           .map(({ data }) => JSON.parse(data)),
       );
     const journal = (attempt = 0) => {
-      if (!journals.has(attempt)) journals.set(attempt, []);
-      return journals.get(attempt)!;
+      const key = `${taskId}:${attempt}`;
+      if (!journals.has(key)) journals.set(key, []);
+      return journals.get(key)!;
     };
     return {
       ...database,
@@ -229,7 +263,11 @@ function fixture(options: Options = {}) {
       stage,
       stageEvents,
       calls,
+      errors,
       journal,
+      resumeScheduling: () => {
+        canContinue = true;
+      },
       conductor: (activeStore = store) =>
         new Conductor({ ...optionsForRuntime, store: activeStore }),
     };
@@ -497,7 +535,7 @@ for (const [path, newMode, reason] of [
   });
 }
 
-test("v2 records a forced scope grant and retains the human-review path rule", async () => {
+test("v2 records a forced scope grant and classifies human-review and protected paths", async () => {
   using allowed = fixture({
     changes: [{ path: "elsewhere/explanation.md", newMode: "100644" }],
   });
@@ -533,16 +571,53 @@ test("v2 records a forced scope grant and retains the human-review path rule", a
   const outside = protectedScope.conductor();
   await outside.tick();
   await outside.tick();
-  assert.equal(protectedScope.stage().holdReason, "path-violation");
-  assert.ok(protectedScope.calls.includes("reject"));
+  assert.equal(protectedScope.stage().stage, "check");
+  assert.deepEqual(
+    protectedScope.store.taskScopeGrants(protectedScope.taskId, pin),
+    [
+      {
+        path: "AGENTS.md",
+        categories: [
+          "human-review",
+          "goal-scope-outside",
+          "unmarked-uniform-gate",
+        ],
+      },
+    ],
+  );
 
   using reviewed = fixture({
-    paths: ["AGENTS.md"],
-    changes: [{ path: "AGENTS.md", newMode: "100644" }],
+    paths: ["src/", ...BASE_PROTECTED_PATHS],
+    changes: [
+      { path: "src/credentials.ts", newMode: "100644" },
+      { path: BASE_PROTECTED_PATHS[0]!, newMode: "100644" },
+    ],
   });
+  reviewed.store.setRules(
+    [
+      {
+        id: "review-credentials",
+        name: "Credential boundary",
+        action: "human",
+        gate: "integration",
+        enabled: true,
+        order: 0,
+        conditions: { pathsWithin: ["src/credentials.ts"] },
+      },
+    ],
+    "cli",
+  );
   const inside = reviewed.conductor();
   for (let i = 0; i < 4; i++) await inside.tick();
   assert.equal(reviewed.stage().stage, "human-review");
+  const grants = new Map(
+    reviewed.store
+      .taskScopeGrants(reviewed.taskId, pin)
+      .map(({ path, categories }) => [path, categories]),
+  );
+  assert.ok(grants.get(BASE_PROTECTED_PATHS[0]!)?.includes("human-review"));
+  assert.ok(grants.get(BASE_PROTECTED_PATHS[0]!)?.includes("protected"));
+  assert.ok(grants.get("src/credentials.ts")?.includes("human-review"));
 });
 
 test("recovery advances a durable candidate without launching another Worker", async () => {
@@ -709,3 +784,168 @@ for (const [ticks, tail] of [
     assert.equal(f.calls.at(-1), "worker");
   });
 }
+
+test("a persistent Task error holds only that Task and leaves another Goal runnable", async () => {
+  using f = fixture();
+  const { store } = f;
+  const first = store.getGoal(f.goalId)!;
+  const proposal = store.proposeGoal(
+    { ...first.content, title: "Second Goal" },
+    { kind: "operator" },
+  );
+  const { goalId } = store.decide(proposal.id, {
+    decision: "approve",
+    answerer: { kind: "human" },
+    digest: proposal.digest,
+  });
+  const second = store.listTasks(goalId!)[0]!;
+  store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "implement",
+    baseMainCommit: base,
+    reason: "test-missing-branch",
+  });
+  const conductor = f.conductor();
+  assert.equal(await conductor.tick(), true);
+  assert.equal(f.stage().holdReason, "conductor-error");
+  assert.equal(f.stageEvents().at(-1)?.reason, "missing-v2-base");
+  assert.equal(store.v2Task(second.id)?.stage, "implement");
+
+  store.resumeV2Task(f.taskId, f.stage().revision);
+  assert.equal(await conductor.tick(), true);
+  assert.equal(f.stage().holdReason, "conductor-error");
+  assert.equal(store.v2Task(second.id)?.stage, "check");
+  assert.deepEqual(f.errors, [
+    { taskId: f.taskId, code: "missing-v2-base" },
+    { taskId: f.taskId, code: "missing-v2-base" },
+  ]);
+});
+
+test("a mismatched journal candidate holds the pinned check without verifying", async () => {
+  using f = fixture();
+  await f.conductor().tick();
+  await f.conductor().tick();
+  f.journal().push({ kind: "candidate.created", candidate: base, digest, at });
+  await f.conductor().tick();
+  assert.equal(f.stage().stage, "check");
+  assert.equal(f.stage().candidateCommit, candidate);
+  assert.equal(f.stage().holdReason, "conductor-error");
+  assert.deepEqual(f.errors, [
+    { taskId: f.taskId, code: "candidate-mismatch" },
+  ]);
+  assert.ok(!f.calls.includes("verify"));
+});
+
+test("an integration journal write failure propagates through the v2 actor", async () => {
+  using f = fixture({
+    workerError: new IntegrationJournalWriteError(
+      new Error("injected journal write failure"),
+    ),
+  });
+  await f.conductor().tick();
+  await assert.rejects(f.conductor().tick(), { code: "journal-write-failed" });
+  assert.equal(f.stage().stage, "implement");
+  assert.equal(f.stage().holdReason, null);
+  assert.deepEqual(f.errors, [
+    { taskId: f.taskId, code: "journal-write-failed" },
+  ]);
+});
+
+test("a failed conductor-error audit rolls back the hold and blocks subsequent work", async () => {
+  using f = fixture();
+  f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "implement",
+    baseMainCommit: base,
+    reason: "test-missing-branch",
+  });
+  f.store.workflowRead((db) =>
+    db.exec(`
+    CREATE TRIGGER reject_error_hold BEFORE INSERT ON events
+    WHEN json_extract(NEW.data, '$.hold') = 'conductor-error'
+    BEGIN SELECT RAISE(ABORT, 'injected hold audit failure'); END;
+  `),
+  );
+  await assert.rejects(f.conductor().tick(), { code: "write-failed" });
+  assert.equal(f.stage().holdReason, null);
+});
+
+for (const { stage, hold, ticks, action, after } of [
+  {
+    stage: "implement",
+    hold: "path-violation",
+    ticks: 2,
+    action: "worker",
+    after: "check",
+  },
+  {
+    stage: "check",
+    hold: "verification-infrastructure",
+    ticks: 3,
+    action: "verify",
+    after: "ai-review",
+  },
+  {
+    stage: "ai-review",
+    hold: "review-concern",
+    ticks: 4,
+    action: "review",
+    after: "human-review",
+  },
+] as const) {
+  test(`operator resume reruns ${stage} in a new journal`, async () => {
+    const options: Options = {
+      ...(stage === "implement" && {
+        changes: [{ path: ".github/workflows/test.yml", newMode: "100644" }],
+      }),
+      ...(stage === "check" && { check: "infra" }),
+      ...(stage === "ai-review" && { review: "concern" }),
+    };
+    using f = fixture(options);
+    for (let i = 0; i < ticks; i++) await f.conductor().tick();
+    assert.equal(f.stage().holdReason, hold);
+    assert.equal(f.stage().stage, stage);
+    assert.equal(f.calls.filter((call) => call === action).length, 1);
+    const before = f.stage();
+    const resumed = f.store.resumeV2Task(f.taskId, before.revision)!;
+    assert.equal(resumed.journalAttempt, before.journalAttempt + 1);
+    assert.equal(resumed.candidateCommit, before.candidateCommit);
+    assert.equal(resumed.candidateDigest, before.candidateDigest);
+    assert.equal(resumed.holdReason, null);
+    delete options.changes;
+    delete options.check;
+    delete options.review;
+    await f.conductor().tick();
+    assert.equal(f.stage().stage, after);
+    assert.equal(f.calls.filter((call) => call === action).length, 2);
+    assert.equal(f.stage().candidateCommit, candidate);
+  });
+}
+
+test("two consecutive interrupted attempts hold the Task without consuming round trips", async () => {
+  using f = fixture();
+  await f.conductor().tick();
+  const interruption = { kind: "requested", base, target: digest, at } as const;
+  f.journal().push(interruption);
+  await f.conductor().tick();
+  assert.equal(f.stage().journalAttempt, 1);
+  f.journal(1).push(interruption);
+  await f.conductor().tick();
+  assert.equal(f.stage().holdReason, "interrupted-limit");
+  assert.equal(f.stage().roundTrips, 0);
+  assert.equal(f.stage().journalAttempt, 1);
+  assert.equal(await f.conductor().tick(), false);
+  assert.ok(!f.calls.includes("worker"));
+});
+
+test("recovery pins a completed resolve without running it again", async () => {
+  using f = fixture({ resolve: true, stopAfterResolve: true });
+  await f.conductor().tick();
+  await f.conductor().tick();
+  assert.equal(f.stage().stage, "implement");
+  assert.equal(f.calls.filter((call) => call === "resolve").length, 1);
+
+  f.resumeScheduling();
+  await f.conductor().tick();
+  assert.equal(f.stage().stage, "check");
+  assert.equal(f.calls.filter((call) => call === "resolve").length, 1);
+  assert.equal(f.calls.filter((call) => call === "worker").length, 1);
+});

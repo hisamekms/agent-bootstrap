@@ -284,6 +284,8 @@ export function goalWorkflow(db: Connection, goalId: string): Workflow {
   );
 }
 
+// Interim rule. PR 5 replaces it with an explicit "complete" decision that
+// accounts for pending proposals and Goals whose Tasks were all withdrawn.
 export function completeV2Goal(
   db: Connection,
   audit: WorkflowAudit,

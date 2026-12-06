@@ -1,3 +1,4 @@
+import { decide } from "./conductor.ts";
 import type { ResolvedChecks } from "./checks.ts";
 import { goalAcceptanceTask, type NextTaskSource } from "./next-task.ts";
 import {
@@ -2387,6 +2388,40 @@ export class OrchestratorStore {
     );
   }
 
+  resumeV2Task(taskId: string, revision: number) {
+    return this.workflowWrite((db, audit) => {
+      const task = taskRecord(required(this.#task(identifier(taskId))));
+      if (goalWorkflow(db, task.goalId) !== "v2")
+        throw new OrchestratorStoreError("invalid-transition");
+      const current = v2Task(db, task.id);
+      if (!current || current.revision !== revision) return null;
+      if (
+        !current.holdReason ||
+        current.stage === "done" ||
+        current.stage === "withdrawn"
+      )
+        throw new OrchestratorStoreError("invalid-transition");
+      const { stage, reason } = decide(
+        current,
+        { type: "operator-resume" },
+        task.content.budgets,
+      );
+      const rerun =
+        stage === "implement" || stage === "check" || stage === "ai-review";
+      return transitionV2Task(db, audit, task.id, revision, {
+        stage,
+        reason,
+        holdReason: null,
+        ...(rerun && { journalAttempt: current.journalAttempt + 1 }),
+        ...(stage === "implement" && {
+          candidateCommit: null,
+          candidateDigest: null,
+          patchId: null,
+        }),
+      });
+    });
+  }
+
   nextStartableV2Task() {
     return this.workflowRead((db) => {
       // A recorded host check pauses the target, including host-only stages.
@@ -3767,7 +3802,9 @@ export class OrchestratorStore {
     oneOf(value, TASK_POLICIES);
     oneOf(origin, ["cli", "operator-ui"]);
     this.#write((at) => {
-      const { id } = required(this.#task(identifier(taskId)));
+      const { id, goalId } = required(this.#task(identifier(taskId)));
+      if (goalWorkflow(this.#db, goalId) === "v2")
+        throw new OrchestratorStoreError("workflow-v2");
       const before = this.#taskPolicyOverride(id);
       if (expected !== undefined && expected !== before)
         throw new OrchestratorStoreError("stale-policy");
@@ -6742,8 +6779,9 @@ export class OrchestratorStore {
       ({ path }) => !allowsPath(task.content.paths, path),
     );
     const goal = this.#activeGoal(task.goalId);
+    const classified = options?.v2 ? changes : outside;
     const review = new Set(
-      this.matchHumanReviewPaths(outside.map(({ path }) => path)),
+      this.matchHumanReviewPaths(classified.map(({ path }) => path)),
     );
     const { count } = required(
       this.#db
@@ -6755,17 +6793,28 @@ export class OrchestratorStore {
         .get(task.id, task.retries, pin.base, pin.candidate, pin.digest),
     );
     const result = classifyScopeGrowth(
-      outside,
+      classified,
       goal.scope.paths,
       facts,
       review,
       count,
       (path) => this.#scopeGrowthPolicy(task, path, diffSize, options),
+      options,
     );
+    if (options?.v2)
+      return {
+        denied: result.denied,
+        grants: result.grants.filter(
+          ({ path, categories }) =>
+            !allowsPath(task.content.paths, path) ||
+            categories.includes("human-review") ||
+            categories.includes("protected"),
+        ),
+      };
     for (const change of changes) {
       if (
         allowsPath(task.content.paths, change.path) &&
-        (options?.v2 || !allowsPath(goal.scope.paths, change.path))
+        !allowsPath(goal.scope.paths, change.path)
       ) {
         const reason = scopeStop(change, facts);
         if (reason) result.denied.push({ path: change.path, reason });
@@ -6889,6 +6938,8 @@ export class OrchestratorStore {
     content: IntegrationContent,
     evidence?: ScopeIntegrationEvidence,
   ) {
+    if (goalWorkflow(this.#db, task.goalId) === "v2")
+      throw new OrchestratorStoreError("workflow-v2");
     const changedPaths =
       evidence?.changes.map(({ path }) => path) ?? content.changedPaths;
     if (
@@ -14462,6 +14513,32 @@ ${result.tail}`,
           WHERE x.finished_at IS NOT NULL AND x.started_at IS NOT NULL
             AND ${executionOverBudget}
           UNION ALL
+          SELECT 'task-v2-held', CAST(s.revision AS TEXT), s.updated_at, s.goal_id, s.task_id,
+                 NULL, NULL, json_extract(t.content_json, '$.title'),
+                 0, s.hold_reason, NULL, 0, 0, NULL, NULL
+          FROM task_stages s JOIN tasks t ON t.id = s.task_id
+          JOIN goal_workflows w ON w.goal_id = s.goal_id AND w.workflow = 'v2'
+          WHERE s.hold_reason IS NOT NULL AND s.stage NOT IN ('done', 'withdrawn')
+          UNION ALL
+          SELECT 'goal-v2-held', e.id, e.at, e.subject_id, NULL,
+                 NULL, NULL, json_extract(g.content_json, '$.title'),
+                 0, json_extract(e.data, '$.reason'), NULL, 0, 0, e.rowid, NULL
+          FROM events e JOIN goals g ON g.id = e.subject_id
+          JOIN goal_workflows w ON w.goal_id = g.id AND w.workflow = 'v2'
+          WHERE e.kind = 'goal.v2-held' AND e.subject_kind = 'goal'
+            AND e.rowid = (SELECT max(newer.rowid) FROM events newer
+              WHERE newer.subject_id = g.id AND newer.subject_kind = 'goal'
+                AND newer.kind = 'goal.v2-held')
+          UNION ALL
+          SELECT 'goal-v2-held', w.goal_id, max(s.updated_at), w.goal_id, NULL,
+                 NULL, NULL, json_extract(g.content_json, '$.title'),
+                 0, 'all-tasks-withdrawn', NULL, 0, 0, NULL, NULL
+          FROM goal_workflows w JOIN goals g ON g.id = w.goal_id
+          JOIN task_stages s ON s.goal_id = w.goal_id
+          WHERE w.workflow = 'v2'
+          GROUP BY w.goal_id
+          HAVING count(*) FILTER (WHERE s.stage <> 'withdrawn') = 0
+          UNION ALL
           SELECT 'goal-completed', g.id, coalesce((
                    SELECT e.at FROM events AS e WHERE e.subject_id = g.id
                      AND e.subject_kind = 'goal' AND e.kind = 'goal.status'
@@ -14481,7 +14558,8 @@ ${result.tail}`,
           FROM goals AS g ${goalDependencyJoins}
           WHERE NOT ?3 AND dependency.status = 'cancelled'
         ), items AS (
-          SELECT history.*, CASE WHEN NOT ?3 THEN wasResolved OR coalesce(g.status = 'cancelled', 0)
+          SELECT history.*, CASE WHEN kind IN ('task-v2-held', 'goal-v2-held') THEN g.status <> 'active'
+            WHEN NOT ?3 THEN wasResolved OR coalesce(g.status = 'cancelled', 0)
             WHEN g.status IS NOT 'active' OR t.status IN ('succeeded', 'cancelled') THEN 1
             WHEN kind = 'execution-over-budget' OR code = 'actor-unavailable' THEN wasResolved
             WHEN executionId IS NOT NULL THEN wasResolved
@@ -14489,7 +14567,7 @@ ${result.tail}`,
           END AS resolved
           FROM history LEFT JOIN goals AS g ON history.goalId = g.id
             LEFT JOIN tasks AS t ON ?3 AND history.taskId = t.id
-          WHERE NOT ?3 OR kind IN ('task-failed', 'execution-over-budget')
+          WHERE NOT ?3 OR kind IN ('task-failed', 'execution-over-budget', 'task-v2-held', 'goal-v2-held')
         ), ranked AS (
           SELECT *, ${
             problemsOnly
@@ -14503,7 +14581,7 @@ ${result.tail}`,
           FROM items WHERE (?1 OR NOT resolved)
             AND (?3 OR NOT info OR at >= ?2 OR (kind = 'task-running' AND NOT resolved))
         )
-        SELECT kind || ':' || CASE WHEN kind IN ('task-failed', 'task-succeeded', 'task-running')
+        SELECT kind || ':' || CASE WHEN kind IN ('task-failed', 'task-succeeded', 'task-running', 'task-v2-held')
                                    THEN taskId || ':' ELSE '' END || version AS id,
                kind, at, goalId, taskId, proposalId, executionId, modelText, resolved, code,
                rejectedCount, canRetry, rejectedPathsJson,

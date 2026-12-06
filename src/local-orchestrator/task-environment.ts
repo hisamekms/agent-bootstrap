@@ -729,14 +729,10 @@ Agent-Bootstrap-Provisioner-Run: ${result.invocationId}
         denied.push([path, undefined]);
         continue;
       }
+      if (v2) continue; // The Conductor classifies the resulting candidate.
       // Fail before the Executor when the scope-growth check would deny it,
       // in the same order as classifyScopeGrowth.
-      const policy = store.scopeGrowthPolicy(
-        task,
-        path,
-        undefined,
-        v2 ? { v2 } : undefined,
-      );
+      const policy = store.scopeGrowthPolicy(task, path, undefined);
       const reason: PathViolationReason | undefined = policy.disabled
         ? "scope-growth-off"
         : review.has(path)
