@@ -215,6 +215,60 @@ const gitEnv: Record<string, string> = {
   GIT_COMMITTER_DATE: "2000-01-01T00:00:00Z",
 };
 
+/** Run host-controlled Git arguments with the integration environment. */
+export function runLocalGit(
+  binary: string,
+  args: readonly string[],
+  options: {
+    gitDir?: string;
+    cwd: string;
+    env?: Record<string, string>;
+    input?: Uint8Array;
+    maxBuffer?: number;
+    timeout?: number;
+    allowExitOne?: boolean;
+  },
+): Promise<{ stdout: Buffer; exitCode: 0 | 1 }> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      binary,
+      [
+        ...(options.gitDir ? [`--git-dir=${options.gitDir}`] : []),
+        "--no-pager",
+        ...gitConfigArgs,
+        ...args,
+      ],
+      {
+        cwd: options.cwd,
+        env: { ...gitEnv, ...options.env },
+        timeout: options.timeout ?? 10_000,
+        killSignal: "SIGKILL",
+        maxBuffer: options.maxBuffer ?? outputLimit,
+        encoding: "buffer",
+      },
+      (error, stdout) => {
+        if (
+          error &&
+          !(options.allowExitOne && (error as { code?: unknown }).code === 1)
+        )
+          reject(
+            new GitIntegrationError(
+              (error as NodeJS.ErrnoException).code ===
+                "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"
+                ? "output-limit"
+                : "git-failed",
+            ),
+          );
+        else resolve({ stdout, exitCode: error ? 1 : 0 });
+      },
+    );
+    child.stdin?.on("error", () => {
+      /* Process completion reports a fixed diagnostic. */
+    });
+    child.stdin?.end(options.input ? Buffer.from(options.input) : undefined);
+  });
+}
+
 const pathLimit = 4096;
 const workspaceFileLimit = 200_000;
 const workspaceByteLimit = 512 * 1024 * 1024;
@@ -1739,56 +1793,11 @@ export class LocalGitIntegration {
       throw new GitIntegrationError("git-failed");
     }
   }
-  #run(
+  async #run(
     args: readonly string[],
-    options: {
-      gitDir?: string;
-      cwd: string;
-      env?: Record<string, string>;
-      input?: Uint8Array;
-      maxBuffer?: number;
-      timeout?: number;
-      allowExitOne?: boolean;
-    },
+    options: Parameters<typeof runLocalGit>[2],
   ): Promise<Buffer> {
-    return new Promise((resolve, reject) => {
-      const child = execFile(
-        this.#config.binary,
-        [
-          ...(options.gitDir ? [`--git-dir=${options.gitDir}`] : []),
-          "--no-pager",
-          ...gitConfigArgs,
-          ...args,
-        ],
-        {
-          cwd: options.cwd,
-          env: { ...gitEnv, ...options.env },
-          timeout: options.timeout ?? 10_000,
-          killSignal: "SIGKILL",
-          maxBuffer: options.maxBuffer ?? outputLimit,
-          encoding: "buffer",
-        },
-        (error, stdout) => {
-          if (
-            error &&
-            !(options.allowExitOne && (error as { code?: unknown }).code === 1)
-          )
-            reject(
-              new GitIntegrationError(
-                (error as NodeJS.ErrnoException).code ===
-                  "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"
-                  ? "output-limit"
-                  : "git-failed",
-              ),
-            );
-          else resolve(stdout);
-        },
-      );
-      child.stdin?.on("error", () => {
-        /* Process completion reports a fixed diagnostic. */
-      });
-      child.stdin?.end(options.input ? Buffer.from(options.input) : undefined);
-    });
+    return (await runLocalGit(this.#config.binary, args, options)).stdout;
   }
 
   async #stage(prefix: string): Promise<string> {
