@@ -598,6 +598,7 @@ function changes(before?: Config, after?: Config) {
   }
   for (const key of [
     "verification",
+    "checks",
     "profiles",
     "commits",
     "language",

@@ -1,3 +1,12 @@
+import type { ResolvedChecks } from "./checks.ts";
+import {
+  goalWorkflow,
+  recordCheckConfiguration,
+  recordGoalWorkflow,
+  workflowSchema,
+  type Workflow,
+  type WorkflowAudit,
+} from "./workflow-store.ts";
 import {
   classifyScopeGrowth,
   scopeStop,
@@ -273,7 +282,7 @@ export type Answerer =
   | { kind: "agent"; executionId: string; model: string };
 
 type Binding = string | number | null;
-interface Connection {
+export interface Connection {
   exec(sql: string): unknown;
   query<T>(sql: string): {
     get(...values: Binding[]): T | null;
@@ -662,7 +671,7 @@ export function validateRetryNote(value: unknown): string | undefined {
 }
 
 const applicationId = 0x4c4f5231;
-const schemaVersion = 25;
+const schemaVersion = 26;
 const researchCallsTable = (
   table: "research_calls" | "next_research_calls",
   questionChecks: string,
@@ -1888,6 +1897,7 @@ export class OrchestratorStore {
       }
     | undefined;
   #publishConfig: PublishConfig = publishDefaults;
+  #workflow: Workflow = "v1";
   #outputLanguageConfig: OutputLanguageConfig | null = null;
 
   private constructor(
@@ -2015,6 +2025,7 @@ export class OrchestratorStore {
               version !== 22 &&
               version !== 23 &&
               version !== 24 &&
+              version !== 25 &&
               version !== schemaVersion
             ) {
               throw new Error();
@@ -2214,6 +2225,7 @@ export class OrchestratorStore {
               ALTER TABLE next_research_calls RENAME TO research_calls;
               ${researchCallsIndexes}
             `);
+          if (version < 26) connection.exec(workflowSchema);
           if (version < schemaVersion)
             connection.exec(`PRAGMA user_version=${schemaVersion}`);
         })
@@ -2266,6 +2278,51 @@ export class OrchestratorStore {
       write(this.#db, (kind, id, data) => {
         this.#event(at, kind, "operator-device", id, data);
       }),
+    );
+  }
+
+  workflowRead<T>(read: (db: Connection) => T): T {
+    return this.#read(() => read(this.#db));
+  }
+
+  /** Workflow records and their audit events share the journal transaction. */
+  workflowWrite<T>(write: (db: Connection, audit: WorkflowAudit) => T): T {
+    return this.#write((at) => {
+      try {
+        return write(this.#db, {
+          at,
+          append: (kind, subject, id, data) => {
+            this.#event(at, kind, subject, id, data);
+          },
+        });
+      } catch (error) {
+        if (error instanceof ContractError)
+          throw new OrchestratorStoreError("invalid-params");
+        throw error;
+      }
+    });
+  }
+
+  configureWorkflow(mode: Workflow): void {
+    this.#workflow = mode;
+  }
+
+  goalWorkflow(id: string): Workflow {
+    return this.workflowRead((db) => goalWorkflow(db, id));
+  }
+
+  recordGoalWorkflow(id: string): boolean {
+    return this.workflowWrite((db, audit) =>
+      recordGoalWorkflow(db, audit, id, this.#workflow),
+    );
+  }
+
+  recordCheckConfiguration(
+    checks: ResolvedChecks,
+    approvedCommit?: string,
+  ): boolean {
+    return this.workflowWrite((db, audit) =>
+      recordCheckConfiguration(db, audit, checks, approvedCommit),
     );
   }
 

@@ -22,6 +22,7 @@ import {
   DEFAULT_CONCIERGE_LIFETIME_MINUTES,
   loadConfig,
   readLayer,
+  resolvedChecks,
 } from "../../src/config/layers.ts";
 import { ActorConfigError, ConfigError } from "../../src/config/messages.ts";
 import { MsbHomeError, requireMsbHome } from "../../src/config/msb-home.ts";
@@ -569,6 +570,12 @@ async function launchConcierge(
         () => readLiveBase?.() ?? localMainCommit(repoRoot, true),
         verificationConfig?.profile,
       );
+    store?.configureWorkflow(layers.config.workflow ?? "v1");
+    if (workplace && store) {
+      const checks = resolvedChecks(layers);
+      if (checks)
+        store.recordCheckConfiguration(checks, layers.approved?.commit);
+    }
     console.log(`Audit database ${displayedAuditPath}`);
     if (!volumeShell && !workplace)
       console.log(

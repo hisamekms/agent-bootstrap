@@ -1,3 +1,9 @@
+import {
+  parseChecksConfig,
+  resolveChecks,
+  type ChecksConfig,
+  type ResolvedChecks,
+} from "../local-orchestrator/checks.ts";
 import { INTERACTIVE_MAX_LIFETIME_MS } from "../sandbox-runtime.ts";
 import {
   CONCIERGE_ACTION_GROUPS,
@@ -149,6 +155,8 @@ export interface ResearchSettings {
 
 export interface Config {
   version: 1;
+  workflow?: "v1" | "v2";
+  checks?: ChecksConfig;
   actors?: { Executor?: Harness };
   codex?: { model: string; auth: "siwc" };
   microsandbox?: { home: string };
@@ -785,6 +793,16 @@ function parseConciergeSettings(value: unknown, layer: Layer, next: ConfigFix) {
   return result;
 }
 
+function validateWorkflow(settings: object, layer: Layer, next: ConfigFix) {
+  if (!Object.hasOwn(settings, "workflow")) return;
+  if (layer !== "local")
+    invalid("workflow", "Allowed only in private local.json.", next);
+  const { workflow } = settings as { workflow: unknown };
+  if (workflow === "v2")
+    invalid("workflow", "workflow v2 is not available in this build", next);
+  if (workflow !== "v1") invalid("workflow", 'Expected "v1" or "v2".', next);
+}
+
 export function parseConfig(
   value: unknown,
   layer: Layer,
@@ -807,9 +825,20 @@ export function parseConfig(
     );
   if (layer === "user")
     keys.push("volumes", "secrets", "microsandbox", "repositories");
-  if (layer === "local") keys.push("hostChecks", "review", "diagnostics");
-  if (layer !== "user") keys.push("commits");
+  if (layer === "local")
+    keys.push("hostChecks", "review", "diagnostics", "workflow");
+  if (layer !== "user") keys.push("commits", "checks");
   const raw = record(value, key, next);
+  validateWorkflow(raw, layer, next);
+  let checks: ChecksConfig | undefined;
+  if (Object.hasOwn(raw, "checks")) {
+    try {
+      checks = parseChecksConfig(raw.checks, layer);
+    } catch (error) {
+      if (!(error instanceof VerificationConfigError)) throw error;
+      invalid(error.key, error.hint, next);
+    }
+  }
   if (Object.hasOwn(raw, "research")) {
     if (layer === "approved") rejectSharedResearch(next);
     parseResearchSettings(raw.research, next);
@@ -1309,9 +1338,13 @@ export function parseConfig(
       );
     }
   }
-  return Object.hasOwn(raw, "hostChecks")
-    ? { ...config, hostChecks: parseHostChecks(raw.hostChecks, next) }
-    : config;
+  return {
+    ...config,
+    ...(checks && { checks }),
+    ...(Object.hasOwn(raw, "hostChecks") && {
+      hostChecks: parseHostChecks(raw.hostChecks, next),
+    }),
+  };
 }
 
 export function readLayer(
@@ -1383,7 +1416,7 @@ export function mergeConfig(
   directory?: string,
   harnesses = localActorHarnesses,
 ) {
-  const config: Config = { version: 1 };
+  const config: Omit<Config, "checks"> = { version: 1 };
   const sources: Record<string, Layer | Layer[]> = Object.create(null);
   if (user.microsandbox) {
     config.microsandbox = user.microsandbox;
@@ -1401,6 +1434,24 @@ export function mergeConfig(
         "Allowed only in private local.json.",
         layerFile(layer, env, directory),
       );
+  }
+  for (const [layer, settings] of [
+    ["user", user],
+    ["approved", approved],
+    ["local", local],
+  ] as const) {
+    if (settings)
+      validateWorkflow(settings, layer, layerFile(layer, env, directory));
+  }
+  if (Object.hasOwn(user, "checks"))
+    invalid(
+      "checks",
+      "Allowed only in approved project or private local configuration.",
+      layerFile("user", env, directory),
+    );
+  if (local.workflow) {
+    config.workflow = local.workflow;
+    sources.workflow = "local";
   }
   if (local.review) {
     config.review = local.review;
@@ -1706,11 +1757,44 @@ export function mergeConfig(
       directory,
     ),
   );
+  let checks: ResolvedChecks | null;
+  try {
+    checks = resolveChecks(
+      approved?.checks,
+      local.checks,
+      config.hostChecks,
+      config.verification?.profile,
+    );
+  } catch (error) {
+    if (!(error instanceof VerificationConfigError)) throw error;
+    invalid(
+      error.key,
+      error.hint,
+      layerFile(local.checks ? "local" : "approved", env, directory),
+    );
+  }
+  if (checks)
+    sources.checks =
+      approved?.checks && local.checks
+        ? ["approved", "local"]
+        : local.checks
+          ? "local"
+          : "approved";
   return {
-    config: { ...config, research: { concurrency, standby, queue } },
+    config: {
+      ...config,
+      ...(checks && { checks }),
+      research: { concurrency, standby, queue },
+    },
     sources,
     actorHarnesses,
   };
+}
+
+export function resolvedChecks(
+  loaded: Pick<ReturnType<typeof mergeConfig>, "config">,
+): ResolvedChecks | null {
+  return loaded.config.checks ?? null;
 }
 
 function validateSecretGrants(
