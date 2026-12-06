@@ -8,6 +8,15 @@ import {
 } from "../commit-convention.ts";
 import { ConfigError } from "../config/messages.ts";
 import { GitIntegrationError } from "../git-integration.ts";
+import {
+  BaseCheckConfigurationError,
+  CandidateCheckDeclarationError,
+} from "../local-orchestrator/check-approval.ts";
+import {
+  requireV2CheckInputs,
+  type ChecksConfig,
+} from "../local-orchestrator/checks.ts";
+import { VerificationConfigError } from "../local-orchestrator/verification.ts";
 import { decide } from "../local-orchestrator/conductor.ts";
 import {
   builtInCredentialScanner,
@@ -30,6 +39,7 @@ import {
 } from "../local-orchestrator/tasks.ts";
 import {
   recordCollision,
+  restartV2CheckChange,
   transitionV2Task,
   v2Task,
   v2CheckGateEvidence,
@@ -185,13 +195,26 @@ export function requireV2Publish(
   v2: boolean,
   verification: unknown,
   publish?: Partial<PublishConfig>,
+  ...checks: (ChecksConfig | null | undefined)[]
 ) {
   if (!v2) return;
-  if (!verification)
+  for (const config of checks) {
+    try {
+      requireV2CheckInputs(config);
+    } catch (error) {
+      if (!(error instanceof VerificationConfigError)) throw error;
+      throw new ConfigError(
+        error.key,
+        error.hint,
+        "Declare grading inputs in the Check configuration.",
+      );
+    }
+  }
+  if (!verification && !checks.some((config) => config?.definitions.length))
     throw new ConfigError(
       "verification",
-      "Workflow v2 requires verification.",
-      "Configure a verification suite.",
+      "Workflow v2 requires verification or Checks.",
+      "Configure a verification suite or Checks.",
     );
   if (!publish?.enabled)
     throw new ConfigError(
@@ -574,6 +597,20 @@ export class TaskPublisher {
     return result ? (JSON.parse(result.value) as PublishDestination) : null;
   }
 
+  #restartInvalidChecks(state: V2Task) {
+    try {
+      this.#o.store.v2PinnedCheckConfiguration(state);
+      return false;
+    } catch (error) {
+      if (error instanceof CandidateCheckDeclarationError)
+        this.#transition(state, restartV2CheckChange(state));
+      else if (error instanceof BaseCheckConfigurationError)
+        this.#hold(state, "check-config-invalid");
+      else throw error;
+      return true;
+    }
+  }
+
   async #process(state: V2Task, busy: boolean, repeatedMismatch: boolean) {
     const { provider, store } = this.#o;
     if (state.holdReason === "merged-unbound") return;
@@ -596,6 +633,11 @@ export class TaskPublisher {
       return;
     }
     if (!this.#config.enabled) throw new PublishError("publish-disabled");
+    const unpublished = publishing && !state.prNumber && !bound;
+    if (canAct && unpublished) {
+      store.assertGoalScheduling(state.goalId);
+      if (this.#restartInvalidChecks(state)) return;
+    }
     const { remote, base } = this.#config;
     const branch = `ab/${task.ref.toLowerCase()}-${state.taskId.slice(0, 8)}`;
     const repository = await provider.repository(remote);
@@ -651,6 +693,7 @@ export class TaskPublisher {
     }
     if (!canAct) return;
     store.assertGoalScheduling(state.goalId);
+    if (!unpublished && this.#restartInvalidChecks(state)) return;
     if (
       !state.branch ||
       state.branch !== taskBranch(state.taskId) ||

@@ -238,6 +238,84 @@ async function fixture<T>(
   }
 }
 
+test("input-less VM gates load and start Concierge in v1 but prevent v2 startup", async () => {
+  await fixture(async (repoRoot, store, target) => {
+    const unavailable = async () => assert.fail("unexpected host operation");
+    const file = join(target.configDirectory, "local.json");
+    let launched = false;
+    for (const workflow of ["v1", "v2"] as const) {
+      writePrivateConfig(file, configRoot(target.env), {
+        version: 1,
+        workflow,
+        publish: { enabled: true },
+        checks: {
+          definitions: [
+            {
+              name: "unit",
+              argv: ["fixture-check"],
+              where: "verification-vm",
+              mode: "gate",
+              when: ["before-ai-review"],
+            },
+          ],
+        },
+      });
+      const { config } = loadConfig(target.env, target.configDirectory);
+      assert.equal(config.checks?.definitions[0]?.inputs, undefined);
+      const running = startConcierge(
+        {
+          store,
+          config:
+            workflow === "v1"
+              ? { ...config, publish: { enabled: false } }
+              : config,
+          baseImage: ALPINE_3_23.reference,
+          auth,
+          install,
+          snapshot: snapshotConciergeRepo,
+          hostCheckPaths: {
+            agentHome: target.directory,
+            auditRoot: target.directory,
+            tryJobSlot: () => () => {},
+            tryRecoverySlot: () => () => {},
+          },
+          async listen() {
+            return { async close() {} };
+          },
+          host: {
+            async prepareConciergeVolume() {
+              return { reused: false };
+            },
+            async runConcierge(_plan, id, use) {
+              launched = true;
+              await use({
+                async attach() {
+                  return { exitCode: 0 };
+                },
+              });
+              return { id, outcome: "ok" };
+            },
+            runPlanner: unavailable,
+            runReviewer: unavailable,
+          },
+        },
+        { repoRoot, target, model },
+      );
+      if (workflow === "v1") {
+        await running;
+        assert.ok(launched);
+        launched = false;
+      } else {
+        await assert.rejects(
+          running,
+          /checks\.definitions\[0\]\.inputs.*at least one grading input/,
+        );
+        assert.equal(launched, false);
+      }
+    }
+  });
+});
+
 test("Concierge secret grants refuse launch before touching the host", async () => {
   await fixture(async (repoRoot, store, target) => {
     const unavailable = async () => assert.fail("The host was touched");
@@ -1825,8 +1903,9 @@ for (const drainTimesOut of [false, true])
         assert.equal(resolvedChecks(layers)?.definitions[0]?.name, "unit");
         requireV2Publish(
           layers.config.workflow === "v2",
-          layers.config.verification ?? resolvedChecks(layers),
+          layers.config.verification,
           effective.config.publish,
+          resolvedChecks(layers),
         );
         const { checks: _checks, ...configWithoutChecks } = effective.config;
         const running = startConcierge(

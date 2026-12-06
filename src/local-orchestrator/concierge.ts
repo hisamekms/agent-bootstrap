@@ -948,10 +948,10 @@ export async function startConcierge(
       : deps.verification;
     requireV2Publish(
       v2,
-      verification ??
-        config.checks ??
-        deps.checkConfiguration?.readLocal().checks,
+      verification,
       config.publish,
+      config.checks,
+      deps.checkConfiguration?.readLocal().checks,
     );
   }
   store.configureWorkflow(config.workflow ?? "v1");

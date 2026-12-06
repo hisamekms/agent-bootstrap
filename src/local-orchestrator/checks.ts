@@ -201,12 +201,6 @@ function parseCheck(
   const inputs = Object.hasOwn(check, "inputs")
     ? parseCheckPaths(`${key}.inputs`, check.inputs).sort()
     : undefined;
-  if (mode === "gate" && where === "verification-vm" && !inputs?.length)
-    throw new VerificationConfigError(
-      `${key}.inputs`,
-      "Verification VM gates require at least one grading input path.",
-    );
-
   const common = {
     name,
     mode,
@@ -311,6 +305,20 @@ export function parseChecksConfig(
         ),
     ),
   };
+}
+
+export function requireV2CheckInputs(
+  checks?: Pick<ChecksConfig, "definitions"> | null,
+) {
+  for (const [index, { mode, where, inputs }] of (
+    checks?.definitions ?? []
+  ).entries()) {
+    if (mode === "gate" && where === "verification-vm" && !inputs?.length)
+      throw new VerificationConfigError(
+        `checks.definitions[${index}].inputs`,
+        "Verification VM gates require at least one grading input path.",
+      );
+  }
 }
 
 export function checksContent<Definition extends CheckDefinition>({

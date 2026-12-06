@@ -442,6 +442,19 @@ test("plans the configured point, keeps session Checks out, and defers host gate
   assert.deepEqual(batch.gateRuns, []);
 });
 
+test("v2 Check planning refuses an input-less Verification VM gate", () => {
+  const { inputs: _inputs, ...withoutInputs } = check;
+  assert.throws(
+    () =>
+      planChecks(
+        localChecks(withoutInputs),
+        "before-ai-review",
+        "a".repeat(40),
+      ),
+    { key: "checks.definitions[0].inputs" },
+  );
+});
+
 test("advisory-only and empty Check batches report no gates", async (t) => {
   const repo = repository(t);
   const commit = repo.commit();

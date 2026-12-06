@@ -696,7 +696,7 @@ test("v2 execution creation requires the host, a matching stage and a runnable T
   }
 });
 
-test("aggregate Check approval evidence falls back to digests at the 256 KiB limit", () => {
+test("aggregate Check approval evidence drops the patch, paths, then definition diff", () => {
   using f = orchestratorFixture("conductor-store-");
   const { first } = registerV2Task(f.store);
   const held = f.store.transitionV2Task(
@@ -742,6 +742,34 @@ test("aggregate Check approval evidence falls back to digests at the 256 KiB lim
   };
   const small = { ...request, definitionDiff: null };
   assert.deepEqual(boundV2CheckApprovalRequest(small, inputs), small);
+  const patchOverflow = { ...small, inputPatch: "語".repeat(90_000) };
+  assert.deepEqual(boundV2CheckApprovalRequest(patchOverflow, inputs), {
+    ...small,
+    inputPatch: null,
+    inputPatchOmitted: true,
+  });
+  const smallerDiff = {
+    before: {
+      ...content,
+      protectedPaths: content.protectedPaths.slice(0, 640),
+    },
+    after: { ...content, protectedPaths: content.protectedPaths.slice(160) },
+  };
+  const longPaths = content.protectedPaths.slice(0, 400);
+  const pathsOverflow = {
+    ...request,
+    definitionDiff: smallerDiff,
+    inputsChanged: longPaths,
+  };
+  assert.ok(Buffer.byteLength(JSON.stringify(pathsOverflow)) > 256 * 1024);
+  assert.deepEqual(boundV2CheckApprovalRequest(pathsOverflow, longPaths), {
+    ...pathsOverflow,
+    inputsChanged: [],
+    inputsOmitted: longPaths.length,
+    inputsChangedDigest: contentDigest(longPaths),
+    inputPatch: null,
+    inputPatchOmitted: true,
+  });
   assert.ok(Buffer.byteLength(JSON.stringify(request)) > 256 * 1024);
   const bounded = boundV2CheckApprovalRequest(request, inputs);
   f.store.workflowWrite((db, audit) => {

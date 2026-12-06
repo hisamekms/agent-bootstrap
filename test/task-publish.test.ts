@@ -675,6 +675,59 @@ function gitCheckout(root: string) {
   return { checkout, git, write, commit };
 }
 
+for (const stage of ["human-review", "merge-queue"] as const)
+  test(`an invalid candidate Check declaration restarts Check from ${stage}`, async () => {
+    using f = fixture();
+    const repo = gitCheckout(f.root);
+    repo.write("README", "base");
+    const base = repo.commit("docs: initialize");
+    mkdirSync(join(repo.checkout, ".agent-bootstrap"));
+    repo.write(
+      ".agent-bootstrap/project.json",
+      JSON.stringify({
+        version: 1,
+        checks: {
+          definitions: [
+            {
+              name: "unit",
+              argv: ["check"],
+              mode: "gate",
+              where: "verification-vm",
+              when: ["before-ai-review"],
+            },
+          ],
+        },
+      }),
+    );
+    const head = repo.commit(subject);
+    f.main(base);
+    f.ready(base, head);
+    const publisher = f.publisher();
+    if (stage === "merge-queue") {
+      await publisher.tick();
+      f.action("approve");
+    }
+    assert.equal(f.stage().stage, stage);
+    const previous = f.stage();
+    const mutationCount = f.mutations.length;
+    f.store.configureV2Checks({
+      gitDir: join(repo.checkout, ".git"),
+      readLocal: () => ({}),
+    });
+    await publisher.tick();
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: "check",
+      holdReason: null,
+      journalAttempt: previous.journalAttempt + 1,
+      checkDigest: null,
+      candidateCommit: head,
+    });
+    assert.equal(f.mutations.length, mutationCount);
+    assert.partialDeepStrictEqual(f.events()[0]?.data, {
+      reason: "check-binding-changed",
+    });
+  });
+
 const fakeCredential = ["ghp_", "1234567890".repeat(4)].join("");
 for (const location of ["commit message", "commit header", "diff"] as const)
   test(`credentials in the Git ${location} prevent Task push`, async () => {
@@ -1604,7 +1657,11 @@ for (const action of ["accept-merged", "close-as-withdrawn"] as const) {
 test("the CLI displays the full Check approval patch or warns before confirmation", async () => {
   using f = fixture();
   const patch = `--- a/docs/check.ts\n+++ b/docs/check.ts\n+${"a".repeat(6000)}\n+tail \u202e\u001b\n`;
-  for (const inputPatch of [patch, null]) {
+  for (const { inputPatch, inputsOmitted } of [
+    { inputPatch: patch, inputsOmitted: 0 },
+    { inputPatch: null, inputsOmitted: 0 },
+    { inputPatch: null, inputsOmitted: 1 },
+  ]) {
     const held = f.store.transitionV2Task(f.taskId, f.stage().revision, {
       stage: "check",
       reason: "check-approval-required",
@@ -1625,7 +1682,7 @@ test("the CLI displays the full Check approval patch or warns before confirmatio
         definitionDiff: null,
         definitionDiffOmitted: inputPatch === null,
         inputsChanged: ["docs/check.ts"],
-        inputsOmitted: 0,
+        inputsOmitted,
         inputPatch,
         inputPatchOmitted: inputPatch === null,
       }),
@@ -1662,8 +1719,17 @@ test("the CLI displays the full Check approval patch or warns before confirmatio
       }
       if (inputPatch === null) {
         assert.match(stdout, /grading input diff exceeds the display limit/);
-        assert.match(stdout, /Inspect the pinned changes in Workplace/);
+        assert.ok(
+          stdout.includes(
+            `git diff ${main} ${candidate} --${inputsOmitted ? "" : " docs/check.ts"}\n`,
+          ),
+        );
         assert.match(stdout, /Check definition diff exceeds the display limit/);
+        assert.ok(
+          stdout.includes(
+            `git diff ${main} ${candidate} -- .agent-bootstrap/project.json\n`,
+          ),
+        );
       } else if (!json) {
         assert.ok(
           stdout.includes(inputPatch.replace("\u202e\u001b", "\\u202e\\u001b")),

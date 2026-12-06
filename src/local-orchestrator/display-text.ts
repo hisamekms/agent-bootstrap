@@ -13,3 +13,29 @@ export function escapeTerminalControls(text: string): string {
       .join(""),
   );
 }
+
+export function gitDiffCommand(
+  base: string,
+  head: string,
+  paths: readonly string[],
+) {
+  const quote = (arg: string) =>
+    /^[a-zA-Z0-9_./-]+$/.test(arg)
+      ? arg
+      : "'" + arg.replaceAll("'", "'\\''") + "'";
+  const displayable = paths.every(
+    (path) => !terminalControlPattern().test(path),
+  );
+  const pathspecs = displayable
+    ? paths.map((path) =>
+        /^:|[*?[\\]/.test(path) ? `:(literal)${path}` : path,
+      )
+    : [];
+  return [
+    "git diff",
+    quote(base),
+    quote(head),
+    "--",
+    ...pathspecs.map(quote),
+  ].join(" ");
+}

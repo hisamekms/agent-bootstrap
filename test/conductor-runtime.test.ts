@@ -24,7 +24,12 @@ import {
   type IntegrationEvent,
 } from "../src/integration-journal.ts";
 import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
+import {
+  CredentialScanIncomplete,
+  type CredentialScanner,
+} from "../src/local-orchestrator/credential-scan.ts";
 import { Conductor } from "../src/local-orchestrator/conductor-runtime.ts";
+import { restartV2CheckChange } from "../src/local-orchestrator/workflow-store.ts";
 import { RELEASABLE_MAIN } from "../src/local-orchestrator/next-task.ts";
 import type { ScopeChange } from "../src/local-orchestrator/scope-growth.ts";
 import {
@@ -64,6 +69,7 @@ type Options = {
   checkConfiguration?: CheckConfiguration;
   candidatePin?: typeof pin;
   runCheck?: VerificationCheckRunner["run"];
+  scan?: CredentialScanner;
 };
 
 function fixture(options: Options = {}) {
@@ -131,10 +137,12 @@ function fixture(options: Options = {}) {
         if (options.mainUnavailable) throw new Error("fresh-main-unavailable");
         return currentPin.base;
       },
-      async scan(value) {
-        if (value === "elsewhere/credential-marker")
-          throw new ClaudeRunError("credential-leak");
-      },
+      scan:
+        options.scan ??
+        (async (value) => {
+          if (value === "elsewhere/credential-marker")
+            throw new ClaudeRunError("credential-leak");
+        }),
       tryVmJobSlot() {
         if (options.noSlot) return;
         assert.equal(slot, false);
@@ -1176,7 +1184,13 @@ const vmGate = {
 };
 
 function checkRepository(
-  change: "none" | "definition" | "input" | "invalid" | "large-patch" = "none",
+  change:
+    | "none"
+    | "definition"
+    | "input"
+    | "invalid"
+    | "invalid-base"
+    | "large-patch" = "none",
 ) {
   const root = mkdtempSync(join(tmpdir(), "conductor-checks-"));
   const git = (...args: string[]) =>
@@ -1213,7 +1227,8 @@ function checkRepository(
         checks: { definitions: [definition] },
       }),
     );
-  if (change !== "none") declaration(vmGate);
+  if (change !== "none")
+    declaration(change === "invalid-base" ? { ...vmGate, inputs: [] } : vmGate);
   write("grading/launch.sh", "echo enabled");
   const base = commit();
   if (change === "definition")
@@ -1745,7 +1760,160 @@ test("an invalid candidate Check declaration is audited and fed back to the Work
   assert.ok(f.calls.includes("revise"));
 });
 
-test("an oversized input patch is omitted and human approval records that it was not displayed", async () => {
+for (const stage of ["human-review", "merge-queue"] as const)
+  test(`restarting Check from ${stage} restores the pin for invalid candidate feedback`, async () => {
+    using repo = checkRepository("invalid");
+    using f = fixture({
+      candidatePin: repo.candidatePin,
+      verification: false,
+      checkConfiguration: { gitDir: repo.gitDir, readLocal: () => ({}) },
+    });
+    const conductor = await implement(f);
+    const publishing = f.store.transitionV2Task(f.taskId, f.stage().revision, {
+      stage,
+      reason: "test-publish-stage",
+    })!;
+    f.store.transitionV2Task(
+      f.taskId,
+      publishing.revision,
+      restartV2CheckChange(publishing),
+    );
+    await conductor.tick();
+    assert.equal(f.stage().stage, "implement");
+    await conductor.tick();
+    assert.match(f.feedback[0]!, /Invalid candidate Check declaration/);
+    assert.ok(f.calls.includes("revise"));
+    assert.deepEqual(f.errors, []);
+  });
+
+test("the Worker only receives screened feedback from an earlier Check revision", async () => {
+  using repo = checkRepository("invalid");
+  using f = fixture({
+    candidatePin: repo.candidatePin,
+    verification: false,
+    checkConfiguration: { gitDir: repo.gitDir, readLocal: () => ({}) },
+  });
+  const conductor = await implement(f);
+  await conductor.tick();
+  const marker = ["sk", "ant", "fixture".repeat(5)].join("-");
+  const revision = f.stage().revision;
+  f.store.workflowWrite((db) =>
+    db
+      .query(
+        "UPDATE v2_check_evidence SET data = ? WHERE task_id = ? AND revision = ? AND kind = 'feedback'",
+      )
+      .run(
+        JSON.stringify({ notes: JSON.stringify([marker]) }),
+        f.taskId,
+        revision,
+      ),
+  );
+  await conductor.tick();
+  assert.deepEqual(JSON.parse(f.feedback[0]!), [
+    "Check feedback was withheld by credential screening.",
+  ]);
+  const audit = f.store
+    .listEvents({ subjectId: f.taskId, limit: 30 })
+    .find(
+      ({ kind, data }) =>
+        kind === "task.check-feedback" &&
+        typeof data === "object" &&
+        data !== null &&
+        "phase" in data,
+    );
+  assert.partialDeepStrictEqual(audit?.data, {
+    phase: "delivery",
+    redacted: true,
+  });
+  const evidence = f.store.workflowRead((db) =>
+    db
+      .query<{ data: string }>(
+        "SELECT data FROM v2_check_evidence WHERE task_id = ? AND revision = ? AND kind = 'feedback'",
+      )
+      .get(f.taskId, revision),
+  );
+  assert.ok(evidence);
+  assert.deepEqual(JSON.parse(evidence.data), { notes: f.feedback[0] });
+});
+
+for (const layer of ["base", "local"] as const)
+  test(`v2 holds when the ${layer} Verification VM gate has no grading inputs`, async () => {
+    using repo = checkRepository(layer === "base" ? "invalid-base" : "none");
+    const checks =
+      layer === "local"
+        ? parseChecksConfig(
+            { definitions: [{ ...vmGate, inputs: [] }] },
+            "local",
+          )
+        : undefined;
+    using f = fixture({
+      candidatePin: repo.candidatePin,
+      verification: false,
+      checkConfiguration: {
+        gitDir: repo.gitDir,
+        readLocal: () => ({ checks }),
+      },
+    });
+    const conductor = f.conductor();
+    await conductor.tick();
+    await conductor.tick();
+    assert.equal(f.stage().holdReason, "check-config-invalid");
+    assert.deepEqual(f.errors, []);
+    assert.deepEqual(recordedChecks(f), []);
+    const revision = f.stage().revision;
+    await conductor.tick();
+    assert.equal(f.stage().revision, revision);
+  });
+
+for (const refusal of ["configured", "incomplete"] as const)
+  test(`invalid candidate feedback is withheld after a ${refusal} scan refusal`, async () => {
+    const marker = "at least one grading input";
+    using repo = checkRepository("invalid");
+    let scanned = false;
+    using f = fixture({
+      candidatePin: repo.candidatePin,
+      verification: false,
+      checkConfiguration: { gitDir: repo.gitDir, readLocal: () => ({}) },
+      async scan(...sources) {
+        if (
+          !sources.some(
+            (source) => typeof source === "string" && source.includes(marker),
+          )
+        )
+          return;
+        scanned = true;
+        if (refusal === "configured")
+          throw new ClaudeRunError("credential-leak");
+        if (refusal === "incomplete") throw new CredentialScanIncomplete();
+      },
+    });
+    const conductor = await implement(f);
+    await conductor.tick();
+    assert.equal(f.stage().stage, "implement");
+    assert.ok(scanned);
+    const audit = f.store
+      .listEvents({ subjectId: f.taskId, limit: 5 })
+      .find(({ kind }) => kind === "task.check-feedback");
+    assert.partialDeepStrictEqual(audit?.data, { redacted: true });
+    assert.ok(!JSON.stringify(audit).includes(marker));
+    const stored = f.store.workflowRead(
+      (db) =>
+        db
+          .query<{ data: string }>(
+            "SELECT data FROM v2_check_evidence WHERE task_id = ? AND kind = 'feedback'",
+          )
+          .get(f.taskId)?.data,
+    );
+    assert.ok(stored);
+    assert.ok(stored.includes("withheld by credential screening"));
+    assert.ok(!stored.includes(marker));
+    await conductor.tick();
+    assert.deepEqual(JSON.parse(f.feedback[0]!), [
+      "Check feedback was withheld by credential screening.",
+    ]);
+  });
+
+test("human approval audit identifies omitted input patches and definition diffs", async () => {
   using repo = checkRepository("large-patch");
   using f = fixture({
     candidatePin: repo.candidatePin,
@@ -1758,6 +1926,15 @@ test("an oversized input patch is omitted and human approval records that it was
   assert.deepEqual(request.inputsChanged, ["grading/launch.sh"]);
   assert.equal(request.inputPatch, null);
   assert.equal(request.inputPatchOmitted, true);
+  // Exercise the operator audit with a stored request whose definition diff
+  // was also omitted. The binding must still match the live configuration.
+  f.store.workflowWrite((db) =>
+    db
+      .query(
+        "UPDATE v2_check_evidence SET data = json_set(data, '$.definitionDiffOmitted', json('true')) WHERE task_id = ? AND revision = ? AND kind = 'approval'",
+      )
+      .run(f.taskId, request.revision),
+  );
   f.store.operatorV2TaskAction(
     f.taskId,
     request.revision,
@@ -1770,6 +1947,7 @@ test("an oversized input patch is omitted and human approval records that it was
   assert.partialDeepStrictEqual(approval?.data, {
     action: "approve-checks",
     inputPatchDisplayed: false,
+    definitionDiffDisplayed: false,
     checkApproval: { checkDefinitionVersion: request.checkDefinitionVersion },
   });
 });

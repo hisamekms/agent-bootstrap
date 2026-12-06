@@ -7,6 +7,7 @@ import { gradingInputChanges, gradingInputDigest } from "./check-inputs.ts";
 import type { ProfileName } from "../sandbox-profiles.ts";
 import {
   checksContent,
+  requireV2CheckInputs,
   resolveChecks,
   type ChecksConfig,
   type CheckDefinition,
@@ -29,34 +30,63 @@ export interface CheckConfiguration {
 
 export class CandidateCheckDeclarationError extends Error {}
 
+export class BaseCheckConfigurationError extends Error {}
+
+function invalidCheckConfiguration(
+  error: unknown,
+): error is ConfigError | VerificationConfigError {
+  return (
+    error instanceof VerificationConfigError ||
+    (error instanceof ConfigError &&
+      !(error instanceof ProjectDeclarationReadError))
+  );
+}
+
 export function pinnedCheckConfiguration(
   config: CheckConfiguration,
   base: string,
   candidate = base,
 ) {
-  const before = readDeclarationAtCommit(config.gitDir, base)?.checks;
-  const { checks, hostChecks, profile } = config.readLocal();
-  const baseChecks = resolveChecks(before, checks, hostChecks, profile);
+  let before: ChecksConfig | undefined;
+  let local: ReturnType<CheckConfiguration["readLocal"]>;
+  let baseChecks: ReturnType<typeof resolveChecks>;
+  try {
+    before = readDeclarationAtCommit(config.gitDir, base)?.checks;
+    local = config.readLocal();
+    requireV2CheckInputs(before);
+    requireV2CheckInputs(local.checks);
+    baseChecks = resolveChecks(
+      before,
+      local.checks,
+      local.hostChecks,
+      local.profile,
+    );
+  } catch (error) {
+    if (invalidCheckConfiguration(error))
+      throw new BaseCheckConfigurationError("check-config-invalid", {
+        cause: error,
+      });
+    throw error;
+  }
   let after = before;
   let candidateChecks = baseChecks;
   if (candidate !== base) {
     try {
       after = readDeclarationAtCommit(config.gitDir, candidate)?.checks;
-      candidateChecks = resolveChecks(after, checks, hostChecks, profile);
+      requireV2CheckInputs(after);
+      candidateChecks = resolveChecks(
+        after,
+        local.checks,
+        local.hostChecks,
+        local.profile,
+      );
     } catch (error) {
-      if (
-        error instanceof ConfigError &&
-        !(error instanceof ProjectDeclarationReadError)
-      )
-        throw new CandidateCheckDeclarationError(error.message, {
-          cause: error,
-        });
-      if (error instanceof VerificationConfigError)
-        throw new CandidateCheckDeclarationError(
-          `${error.key}. ${error.hint}`,
-          { cause: error },
-        );
-      throw error;
+      if (!invalidCheckConfiguration(error)) throw error;
+      const message =
+        error instanceof VerificationConfigError
+          ? `${error.key}. ${error.hint}`
+          : error.message;
+      throw new CandidateCheckDeclarationError(message, { cause: error });
     }
   }
   const beforeContent = before ? checksContent(before) : null;

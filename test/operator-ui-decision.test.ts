@@ -6615,6 +6615,11 @@ test("Workplace escapes Check definition diff controls and displays evidence lim
   assert.match(situation.visibleText, /after\\u2066/);
   assert.doesNotMatch(situation.visibleText, /[\u202e\u2066]/);
   assert.match(situation.visibleText, /採点入力の差分が表示上限を超えました/);
+  assert.ok(
+    situation.visibleText.includes(
+      `git diff ${"a".repeat(40)} ${"b".repeat(40)} -- checks.ts`,
+    ),
+  );
 });
 
 async function mountReviewFailure(

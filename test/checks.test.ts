@@ -7,6 +7,7 @@ import {
   checksContent,
   checksDigest,
   parseChecksConfig,
+  requireV2CheckInputs,
   resolveChecks,
 } from "../src/local-orchestrator/checks.ts";
 import { declarationPath } from "../src/config/project-declaration.ts";
@@ -452,16 +453,17 @@ test("rejects merged Check config that cannot fit the journal's 64 KiB definitio
   );
 });
 
-test("Verification VM gates require nonempty declared grading inputs in both layers", () => {
+test("shared Check parsing accepts input-less gates and v2 validation rejects them", () => {
   const { inputs: _, ...withoutInputs } = check;
   for (const layer of ["approved", "local"] as const) {
     for (const definition of [withoutInputs, { ...check, inputs: [] }]) {
+      const config = parseChecksConfig({ definitions: [definition] }, layer);
       assert.throws(
-        () => parseChecksConfig({ definitions: [definition] }, layer),
+        () => requireV2CheckInputs(config),
         invalid("checks.definitions[0].inputs"),
       );
     }
-    assert.doesNotThrow(() =>
+    requireV2CheckInputs(
       parseChecksConfig(
         { definitions: [{ ...withoutInputs, mode: "advisory" }] },
         layer,

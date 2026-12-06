@@ -1,5 +1,7 @@
 import { v2VerificationDigest } from "./tasks.ts";
 import { configuredVerification } from "./verification.ts";
+import { CHECK_DEFINITION_FILE } from "./checks.ts";
+import { gitDiffCommand } from "./display-text.ts";
 import { guestOutputForOperator } from "../guest-output.ts";
 import { isInstructionLayerCode } from "../instruction-layers.ts";
 import { isBunProfile } from "../sandbox-profiles.ts";
@@ -815,11 +817,11 @@ async function execute(
         }
         if (checkApproval.inputPatchOmitted)
           io.stdout.write(
-            "The grading input diff exceeds the display limit. Inspect the pinned changes in Workplace before approving.\n",
+            `The grading input diff exceeds the display limit. Review it in repository.git in the target state directory before approving.\n${gitDiffCommand(checkApproval.base, checkApproval.head, checkApproval.inputsOmitted ? [] : checkApproval.inputsChanged)}\n`,
           );
         if (checkApproval.definitionDiffOmitted)
           io.stdout.write(
-            "The Check definition diff exceeds the display limit.\n",
+            `The Check definition diff exceeds the display limit. Review it in repository.git in the target state directory before approving.\n${gitDiffCommand(checkApproval.base, checkApproval.head, [CHECK_DEFINITION_FILE])}\n`,
           );
       } else {
         await writeCheckedJson({

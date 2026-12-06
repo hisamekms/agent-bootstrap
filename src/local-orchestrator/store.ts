@@ -2408,6 +2408,19 @@ export class OrchestratorStore {
     return this.#v2ReviewRulesVersion(goalId);
   }
 
+  v2PinnedCheckConfiguration(state: V2Task) {
+    if (
+      this.#v2CheckConfiguration &&
+      state.baseMainCommit &&
+      state.candidateCommit
+    )
+      return pinnedCheckConfiguration(
+        this.#v2CheckConfiguration,
+        state.baseMainCommit,
+        state.candidateCommit,
+      );
+  }
+
   v2MergeVersions(state: V2Task) {
     const reviewRulesVersion = this.#v2ReviewRulesVersion(state.goalId);
     const configuration = this.#v2CheckConfiguration;
@@ -2416,11 +2429,7 @@ export class OrchestratorStore {
         v2CheckGateEvidence(db, state),
       );
       try {
-        const current = pinnedCheckConfiguration(
-          configuration,
-          state.baseMainCommit,
-          state.candidateCommit,
-        );
+        const current = this.v2PinnedCheckConfiguration(state)!;
         if (
           evidence ||
           current.baseChecks ||
@@ -2679,6 +2688,10 @@ export class OrchestratorStore {
           },
           ...(action === "approve-checks" &&
             checkApproval.inputPatchOmitted && { inputPatchDisplayed: false }),
+          ...(action === "approve-checks" &&
+            checkApproval.definitionDiffOmitted && {
+              definitionDiffDisplayed: false,
+            }),
         }),
         ...observed,
         ...(note !== undefined && { instructionDigest: contentDigest(note) }),

@@ -809,18 +809,27 @@ export function boundV2CheckApprovalRequest(
   request: V2CheckApprovalRequest,
   allInputsChanged: readonly string[],
 ): V2CheckApprovalRequest {
-  if (Buffer.byteLength(canonicalJson(request)) <= maxCheckEvidenceBytes)
-    return request;
-  return {
+  const fits = (evidence: V2CheckApprovalRequest) =>
+    Buffer.byteLength(canonicalJson(evidence)) <= maxCheckEvidenceBytes;
+  if (fits(request)) return request;
+  const withoutPatch = {
     ...request,
-    definitionDiff: null,
-    definitionDiffDigest: contentDigest(request.definitionDiff),
-    definitionDiffOmitted: request.definitionDiff !== null,
+    inputPatch: null,
+    inputPatchOmitted: request.inputPatchOmitted || request.inputPatch !== null,
+  };
+  if (fits(withoutPatch)) return withoutPatch;
+  const withoutPaths = {
+    ...withoutPatch,
     inputsChanged: [],
     inputsOmitted: allInputsChanged.length,
     inputsChangedDigest: contentDigest(allInputsChanged),
-    inputPatch: null,
-    inputPatchOmitted: allInputsChanged.length > 0,
+  };
+  if (fits(withoutPaths)) return withoutPaths;
+  return {
+    ...withoutPaths,
+    definitionDiff: null,
+    definitionDiffDigest: contentDigest(request.definitionDiff),
+    definitionDiffOmitted: true,
   };
 }
 
@@ -1150,6 +1159,15 @@ export function initV2Task(
        VALUES (?, ?, 'plan', ?)`,
   ).run(taskId, goalId, audit.at);
   return task;
+}
+
+export function restartV2CheckChange(state: V2Task): V2TaskChange {
+  return {
+    stage: "check",
+    reason: "check-binding-changed",
+    journalAttempt: state.journalAttempt + 1,
+    checkDigest: null,
+  };
 }
 
 export function transitionV2Task(

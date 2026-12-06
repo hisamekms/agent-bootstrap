@@ -7,7 +7,11 @@ import {
 } from "../sandbox-runtime.ts";
 import { ROLE_PROFILES, type ProfileName } from "../sandbox-profiles.ts";
 import { gradingInputDigest, validateCheckCommitId } from "./check-inputs.ts";
-import type { CheckWhen, ResolvedChecks } from "./checks.ts";
+import {
+  requireV2CheckInputs,
+  type CheckWhen,
+  type ResolvedChecks,
+} from "./checks.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
 import {
   builtInCredentialScanner,
@@ -50,6 +54,7 @@ export function planChecks(
   commit: string,
 ) {
   validateCheckCommitId(commit);
+  requireV2CheckInputs(checks);
   const verification: PlannedVerification[] = [];
   const hostRequests: HostCheckRequest[] = [];
   if (point === "implement") return { verification, hostRequests };

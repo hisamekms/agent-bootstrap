@@ -365,10 +365,10 @@ async function launchConcierge(
   if (!volumeShell)
     requireV2Publish(
       layers.config.workflow === "v2",
-      layers.config.verification ??
-        resolvedChecks(layers) ??
-        layers.local.checks,
+      layers.config.verification,
       effective.config.publish,
+      layers.approved?.config.checks,
+      layers.local.checks,
     );
   const auth: ClaudeCodeAuth =
     effective.auth === "external"

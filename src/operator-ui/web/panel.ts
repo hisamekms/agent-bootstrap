@@ -2,7 +2,11 @@ import { memoryPanel } from "./memory-panel.ts";
 import { outputLanguageSetting } from "./output-language-setting.ts";
 import { conciergeActionsPanel } from "./concierge-actions-panel.ts";
 import { CONCIERGE_REFUSAL_LABELS } from "../../local-orchestrator/concierge-refusals.ts";
-import { escapeTerminalControls } from "../../local-orchestrator/display-text.ts";
+import {
+  escapeTerminalControls,
+  gitDiffCommand,
+} from "../../local-orchestrator/display-text.ts";
+import { declarationPath } from "../../config/project-declaration.ts";
 import { commitSubjectLimit } from "../../commit-convention.ts";
 import {
   proposalWithheldFields,
@@ -5495,7 +5499,17 @@ function checkApprovalControls(
         ]
       : []),
     ...(request.definitionDiffOmitted
-      ? [textElement("p", "検査定義の差分が表示上限を超えました", "meta")]
+      ? [
+          textElement(
+            "p",
+            "検査定義の差分が表示上限を超えました。承認前に、対象の状態ディレクトリにある repository.git で差分を確認してください。",
+            "meta",
+          ),
+          textElement(
+            "pre",
+            gitDiffCommand(request.base, request.head, [declarationPath]),
+          ),
+        ]
       : []),
     ...(request.inputsChanged.length
       ? [
@@ -5513,7 +5527,21 @@ function checkApprovalControls(
       ? [textElement("pre", displayDiff(request.inputPatch))]
       : []),
     ...(request.inputPatchOmitted
-      ? [textElement("p", "採点入力の差分が表示上限を超えました", "meta")]
+      ? [
+          textElement(
+            "p",
+            "採点入力の差分が表示上限を超えました。承認前に、対象の状態ディレクトリにある repository.git で差分を確認してください。",
+            "meta",
+          ),
+          textElement(
+            "pre",
+            gitDiffCommand(
+              request.base,
+              request.head,
+              request.inputsOmitted ? [] : request.inputsChanged,
+            ),
+          ),
+        ]
       : []),
     ...(request.inputsOmitted
       ? [textElement("p", `ほか ${request.inputsOmitted} 件`, "meta")]
