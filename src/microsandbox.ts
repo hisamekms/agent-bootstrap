@@ -60,6 +60,8 @@ import {
   RESEARCH_STANDBY_LIFETIME_MS,
   sameProvider,
   SANDBOX_COMMAND_INPUT_LIMIT,
+  WORK_SESSION_HEADER_BYTES,
+  WORK_SESSION_MAX_BYTES,
   SandboxRuntimeError,
   VERIFICATION_LIFETIME_GRACE_MS,
   VERIFICATION_TAIL_LIMIT,
@@ -368,6 +370,7 @@ type State = {
   interactive: boolean;
   verification: boolean;
   taskExecution: boolean;
+  workSessionAllowed: boolean;
   timedOut?: true;
   environment?: { outputs: readonly string[]; toolsPath: string; path: string };
   terminal?: { stop(): void; finished: Promise<{ exitCode: number | null }> };
@@ -1608,6 +1611,14 @@ export class MicrosandboxRuntime implements SandboxRuntime {
           requestedInteractive !== undefined || spec.debugMounts !== undefined,
         verification,
         taskExecution,
+        workSessionAllowed: !(
+          requestedInteractive ||
+          spec.debugMounts ||
+          mounts?.length ||
+          secretSocket ||
+          researcher ||
+          verification
+        ),
         ...(environment
           ? {
               environment: {
@@ -1797,11 +1808,23 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     command: SandboxCommand,
   ): Promise<ExecResult> {
     const state = this.#state(handle);
-    const input = command.input;
+    const workSession = command.workSession;
+    const input = workSession?.restore ?? command.input;
+    if (
+      workSession &&
+      (!state.workSessionAllowed ||
+        command.input !== undefined ||
+        typeof workSession.capture !== "string" ||
+        !workSession.capture ||
+        workSession.capture.length > 8192 ||
+        workSession.capture.includes("\0"))
+    )
+      invalid();
     if (
       input !== undefined &&
       (!(input instanceof Uint8Array) ||
-        input.byteLength > SANDBOX_COMMAND_INPUT_LIMIT)
+        input.byteLength >
+          (workSession ? WORK_SESSION_MAX_BYTES : SANDBOX_COMMAND_INPUT_LIMIT))
     )
       invalid();
     boundedInteger(
@@ -1880,6 +1903,32 @@ export class MicrosandboxRuntime implements SandboxRuntime {
         if (!state.verification) await this.#destroy(state);
       } else if (result.status !== "exited" || result.exitCode !== 0) {
         await this.#destroy(state);
+      } else if (workSession) {
+        // The Worker has already finished. Collection failure must not
+        // change its result or prevent collecting its workspace.
+        let frame = Buffer.from("session-state-invalid\n");
+        try {
+          const captured = await this.#execute(
+            state,
+            ["/bin/sh", "-ec", workSession.capture],
+            10_000,
+            command.signal,
+            WORK_SESSION_MAX_BYTES + WORK_SESSION_HEADER_BYTES,
+          );
+          if (
+            captured.status === "exited" &&
+            captured.exitCode === 0 &&
+            captured.stderr.byteLength === 0
+          )
+            return { ...result, workSession: captured.stdout };
+        } catch (error) {
+          if (
+            error instanceof SandboxRuntimeError &&
+            error.code === "output-limit"
+          )
+            frame = Buffer.from("session-state-too-large\n");
+        }
+        return { ...result, workSession: frame };
       }
       return result;
     } catch (error) {

@@ -1,4 +1,7 @@
+import { randomUUID } from "node:crypto";
 import { conciergeWatchInstall } from "./concierge-events-guest.ts";
+import { claudeSessionRoot, guestWorkSession } from "./work-session-guest.ts";
+import type { WorkSessionLaunch } from "./work-session.ts";
 import {
   conciergeObserverReport,
   conciergeObserverStart,
@@ -13,7 +16,6 @@ import {
   REVIEW_NOTES_GUEST_PATH,
   REVIEW_NOTES_MAX_BYTES,
   REVIEW_NOTES_PATH,
-  SANDBOX_COMMAND_INPUT_LIMIT,
   taskFieldsPrompt,
   workerHumanPathRulesPrompt,
   workerScopeRequestInstruction,
@@ -338,6 +340,7 @@ export type ClaudeCodeTask = ClaudePrompt & {
   readonly reportWorkerUsage?: boolean;
   /** Enable aggregate launcher diagnostics for an operator validation run. */
   readonly secretFileProbe?: boolean;
+  readonly workSession?: WorkSessionLaunch;
 };
 
 /** Verify the staged CLI and packages, install offline, and check the placeholder. */
@@ -794,6 +797,22 @@ export function claudeCodeCommand(
   guest: GuestKind = "alpine",
   research = false,
 ): SandboxCommand {
+  return buildClaudeCodeCommand(
+    task,
+    auth,
+    guest,
+    research,
+    task.workSession ? randomUUID() : undefined,
+  );
+}
+
+function buildClaudeCodeCommand(
+  task: ClaudeCodeTask,
+  auth: ClaudeCodeAuth,
+  guest: GuestKind,
+  research: boolean,
+  freshSessionId: string | undefined,
+): SandboxCommand {
   if (guest !== "alpine" && guest !== "debian")
     throw new Error("Invalid guest kind");
   const schema = task.answerSchema;
@@ -825,6 +844,8 @@ export function claudeCodeCommand(
   if (!Object.hasOwn(roleTools, task.role)) throw new Error("Invalid role");
   if (task.secretFileProbe && (!secretFile || task.role !== "Worker"))
     throw new Error("Secret self-test requires a Worker with a secret file");
+  if (task.workSession && (task.role !== "Worker" || task.secretFileProbe))
+    throw new Error("WorkSession requires a Worker");
   if (!/^[a-z0-9][a-z0-9.-]{0,80}$/.test(task.model))
     throw new Error("Invalid Claude model");
   const maxTurns =
@@ -884,6 +905,20 @@ export function claudeCodeCommand(
 ${workerScopeRequestInstruction}'`
           : promptAssignment;
   const worker = task.role === "Worker";
+  // Secret-file runs receive a real credential in the CLI process and must
+  // keep their no-persistent-state guarantee (secret files ADR, S6).
+  const session =
+    task.workSession && !secretFile
+      ? guestWorkSession(
+          "claude",
+          task.workSession,
+          claudeSessionRoot,
+          freshSessionId,
+        )
+      : undefined;
+  const sessionFlags = session
+    ? `${session.transport.restore ? "--resume" : "--session-id"} "$id"`
+    : "--no-session-persistence";
   const configWorker = worker && (auth.mode === "external" || secretFile);
   // Managed Workers can read Task files in /workspace. Use the guest wrapper
   // to pass the framed operator instruction without expanding tool permissions.
@@ -909,6 +944,10 @@ $(cat /review/operator-instruction.txt)"
     ? `printf '%s' '{"tool":"collect"}'`
     : `head -c ${resultBytes} /tmp/claude-out.json`;
   const placeholderCleanup = secretFile && worker;
+  // Pass the restore script separately so it fits the backend's argv bound.
+  const sessionSetup = session
+    ? `id=$2${session.restore ? '\n/bin/sh -ec "$3"' : ""}`
+    : "";
   const baseUrl = placeholderCleanup ? '"$tool_base_url"' : `'${task.baseUrl}'`;
   const path = "/usr/bin:/bin:/usr/sbin:/sbin";
   const guestPath = task.environment
@@ -945,12 +984,13 @@ ${
     ? secretFileSetup(cwd, worker, task.role === "Reviewer")
     : `
     claude_home=$(mktemp -d)
-    claude_config="\${LO_MOUNT_CONFIG_DIR:-$(mktemp -d)}"
+    ${session ? `claude_config=${claudeSessionRoot}; mkdir -m 700 "$claude_config"` : 'claude_config="${LO_MOUNT_CONFIG_DIR:-$(mktemp -d)}"'}
     test -z "$(ls -A "$claude_home")"
     test -d "$claude_config"
 `
 }`
 }
+    ${sessionSetup}
     ${
       worker && task.environment
         ? `if test -f ${CLAUDE_ENVIRONMENT_SETUP}; then
@@ -1016,7 +1056,7 @@ ${RESEARCH_TOOL_INSTRUCTION}"`
       DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 \\
       ${researcher ? "CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 " : ""}${CLAUDE_CODE_INSTRUCTION_ENV.join(" ")} \\
       ${secretFile ? `${secretFileLaunch(auth.variable, task.secretFileProbe === true, worker, researcher)} ` : ""}${CLAUDE_CODE.guestPath} -p ${credential?.bare ? "--bare " : ""}--strict-mcp-config --setting-sources '' \\
-        --disable-slash-commands --no-session-persistence --output-format json \\
+        --disable-slash-commands ${sessionFlags} --output-format json \\
         --model '${task.model}' --max-turns ${maxTurns} ${schema ? '--json-schema "$answer_schema" ' : ""}\\
         --permission-mode "$permission_mode" \\
         ${researcher ? `--append-system-prompt '${researcherInstruction}' ` : ""}\\
@@ -1046,12 +1086,22 @@ ${RESEARCH_TOOL_INSTRUCTION}"`
       ...(placeholderCleanup ? [secretFilePlaceholderCleanup(cwd)] : []),
       ...(placeholderCleanup && task.baseUrl ? [task.baseUrl] : []),
       ...(placeholderCleanup ? [guestSetup] : []),
+      ...(session
+        ? [session.sessionId!, ...(session.restore ? [session.restore] : [])]
+        : []),
     ],
     timeoutMs: task.timeoutMs,
+    ...(session && { workSession: session.transport }),
     claudeMaxTurns: maxTurns,
     ...(canResearch &&
       !research && {
-        researchArgv: claudeCodeCommand(task, auth, guest, true).argv,
+        researchArgv: buildClaudeCodeCommand(
+          task,
+          auth,
+          guest,
+          true,
+          freshSessionId,
+        ).argv,
       }),
     ...(secretFile ? { claudeSecretVariable: auth.variable } : {}),
     ...(task.shell ? { claudeShell: true } : {}),

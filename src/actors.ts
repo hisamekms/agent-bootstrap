@@ -12,6 +12,7 @@ import {
   type CodexOptions,
 } from "./codex-exec.ts";
 import type { ProfileName } from "./sandbox-profiles.ts";
+import type { WorkSessionLaunch } from "./work-session.ts";
 import type {
   SandboxCommand,
   SandboxSpec,
@@ -91,6 +92,7 @@ export interface RoleHarness {
     readonly scopeRequest?: true;
     /** The guest prepends /review/task-fields.txt to the prompt. */
     readonly taskFields?: true;
+    readonly workSession?: WorkSessionLaunch;
   }): SandboxCommand;
   readonly reviewerOutput?: (
     response: Uint8Array | undefined,
@@ -171,6 +173,7 @@ export function claudeRoleHarness(options: {
             : {}),
           ...(task.scopeRequest ? { scopeRequest: true } : {}),
           ...(task.taskFields ? { taskFields: true } : {}),
+          ...(task.workSession ? { workSession: task.workSession } : {}),
           ...(baseUrl ? { baseUrl } : {}),
           ...(options.shell && task.role === "Worker" ? { shell: true } : {}),
           ...(options.reportWorkerUsage && task.role === "Worker"
