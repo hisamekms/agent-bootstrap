@@ -91,6 +91,10 @@ export function managedClaudeSettings(
             .slice(0, actor === "Executor" ? 5 : 3)
             .map((tool) => `${tool}(/${scope}/**)`),
           ...(actor === "Executor" ? [`Read(/${REVIEW_NOTES_PATH})`] : []),
+          // A tree-mode Reviewer reads the candidate checkout; nothing is collected.
+          ...(actor === "Reviewer"
+            ? fileTools.slice(0, 3).map((tool) => `${tool}(//workspace/**)`)
+            : []),
           ...(actor === "Executor" && commitMessageFileOnly
             ? ["Read", "Edit", "Write"].map(
                 (tool) => `${tool}(/${WORKER_MESSAGE_PATH})`,

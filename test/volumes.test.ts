@@ -1549,11 +1549,19 @@ test("managed settings keep mounts outside file-tool scopes and remove shell too
     assert.equal(settings.allowManagedPermissionRulesOnly, true);
     assert.equal(settings.permissions.allow.includes("Bash"), false);
     assert.ok(settings.permissions.deny.includes("Bash"));
+    // Besides its scope, the Executor reads revision notes and the Reviewer
+    // reads the candidate checkout.
+    const extra =
+      actor === "Executor"
+        ? ["Read(//review/review-notes.txt)"]
+        : ["Read", "Glob", "Grep"].map((tool) => `${tool}(//workspace/**)`);
     assert.ok(
-      settings.permissions.allow.every((rule) =>
-        rule.includes(`//${scope}/**`),
+      settings.permissions.allow.every(
+        (rule) => rule.includes(`//${scope}/**`) || extra.includes(rule),
       ),
     );
+    for (const rule of extra)
+      assert.ok(settings.permissions.allow.includes(rule), rule);
     for (const tool of ["Read", "Glob", "Grep", "Edit", "Write"]) {
       assert.ok(settings.permissions.deny.includes(`${tool}(/${mount.path})`));
       assert.ok(

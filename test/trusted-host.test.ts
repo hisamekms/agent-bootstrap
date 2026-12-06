@@ -1795,25 +1795,27 @@ test("secret-file managed settings retain pre-S11 containment bytes for existing
     [
       false,
       false,
-      "7f55c30e96991a1ebec32d35caf100c0d188a624f3e3adc1ed0ddb5f64a4bf15",
+      "d07f8dee346b5aff88d5904be30e6ba3761c68377c1a49002511f8a45084cbbe",
     ],
     [
       false,
       true,
-      "4dc11210c2b5b3b963575066a391bb97c8efacf04b332ad09a8eb2e251682cbc",
+      "08b71cefa64009fa560203b3d08eb33bb61f358bfdd2da7dd31873dc15d6cd72",
     ],
     [
       true,
       false,
-      "fe758af20421c379cecd34151943622b9906763df87c16ea179f0af6a8a74ec3",
+      "9dd180acbf7e1de4382a2f7d381a70c95fd7f8cb61fa776842c7672e1da7b97a",
     ],
     [
       true,
       true,
-      "8a8ffd11e618f38336f82140c97df0e40e377038e5d35659eadb45e589d6142f",
+      "138f8571d02ff4ffe06829c8d92c753058c4d600594a2a50177903c907856098",
     ],
   ] as const) {
-    // Hashes captured from ca93b6b using the settings arguments in containment().
+    // Hashes captured from ca93b6b using the settings arguments in containment(),
+    // plus the Executor's Read of review-notes.txt and the Reviewer's reads of
+    // the candidate checkout under /workspace.
     const settings = (
       ["Planner", "Executor", "Reviewer", "Researcher"] as const
     ).map((actor) =>
