@@ -71,14 +71,14 @@ export function objectField<
 
 type ObjectAnswerSchema = Extract<AnswerSchema, { type: "object" }>;
 
-interface TransportObjectSchema {
+export interface TransportObjectSchema {
   readonly type: "object";
   readonly properties: Readonly<Record<string, TransportSchema>>;
   readonly required: readonly string[];
   readonly additionalProperties: false;
 }
 
-type TransportSchema =
+export type TransportSchema =
   | TransportObjectSchema
   | { readonly type: "string" | "integer" | "null" }
   | { readonly type: "string"; readonly enum: readonly string[] }
