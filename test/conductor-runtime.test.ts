@@ -698,6 +698,40 @@ test("recovery holds a durable Executor failure that preceded journal authorizat
   assert.deepEqual(f.calls, ["current-main", "initialize"]);
 });
 
+test("recovery reruns verification on the candidate when interrupted before authorization", async () => {
+  using f = fixture();
+  const conductor = f.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  const run = f.store.beginCheckRun({
+    taskId: f.taskId,
+    name: "verification",
+    commit: candidate,
+    digest: checkDigest,
+    location: "verification-vm",
+    mode: "gate",
+    point: "before-ai-review",
+  });
+  interruptedActor(f, "verification");
+  assert.equal(f.store.recoverInterruptedV2Executions(), 1);
+  const restarted = f.conductor();
+  await restarted.tick();
+  assert.equal(f.stage().stage, "check");
+  assert.equal(f.stage().candidateCommit, candidate);
+  assert.equal(f.stage().journalAttempt, 0);
+  assert.equal(
+    f.store.workflowRead((db) =>
+      db
+        .query<{ status: string }>("SELECT status FROM check_runs WHERE id = ?")
+        .get(run),
+    )?.status,
+    "interrupted",
+  );
+  await restarted.tick();
+  assert.equal(f.stage().stage, "ai-review");
+  assert.deepEqual(f.calls, ["current-main", "initialize", "worker", "verify"]);
+});
+
 for (const review of ["pass", "revise"] as const) {
   test(`recovery advances stored verification ${review} and closes its CheckRun`, async () => {
     using f = fixture();
@@ -848,6 +882,61 @@ test("an integration journal write failure propagates through the v2 actor", asy
   assert.deepEqual(f.errors, [
     { taskId: f.taskId, code: "journal-write-failed" },
   ]);
+});
+
+test("a Goal branch change skips the Conductor tick and the next tick advances", async () => {
+  using f = fixture();
+  const { store } = f;
+  const v2Goal = store.getGoal(f.goalId)!;
+  store.configureWorkflow("v1");
+  const proposal = store.proposeGoal(
+    { ...v2Goal.content, title: "Discard a legacy Goal" },
+    { kind: "operator" },
+  );
+  const { goalId } = store.decide(proposal.id, {
+    decision: "approve",
+    answerer: { kind: "human" },
+    digest: proposal.digest,
+  });
+  assert.ok(goalId);
+  store.configureWorkflow("v2");
+
+  const changing = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const discard = store.discardGoal(goalId, null, async () => {
+    changing.resolve();
+    await finish.promise;
+  });
+  const conductor = f.conductor();
+  try {
+    await Promise.race([changing.promise, discard]);
+    assert.equal(await conductor.tick(), false);
+    assert.equal(f.stage().stage, "plan");
+    assert.equal(f.stage().holdReason, null);
+    assert.deepEqual(f.errors, []);
+  } finally {
+    finish.resolve();
+    await discard;
+  }
+  assert.equal(await conductor.tick(), true);
+  assert.equal(f.stage().stage, "implement");
+});
+
+test("Conductor still rejects ticks after a stage audit failure quarantines the store", async () => {
+  using f = fixture();
+  const conductor = f.conductor();
+  f.store.workflowRead((db) =>
+    db.exec(`
+    CREATE TRIGGER reject_stage_start BEFORE INSERT ON events
+    WHEN NEW.kind = 'task.stage-started'
+    BEGIN SELECT RAISE(ABORT, 'injected stage audit failure'); END;
+  `),
+  );
+  await assert.rejects(conductor.tick(), { code: "write-failed" });
+  f.store.workflowRead((db) => db.exec("DROP TRIGGER reject_stage_start"));
+  await assert.rejects(conductor.tick(), { code: "write-failed" });
+  assert.equal(f.stage().stage, "plan");
+  assert.equal(f.stage().holdReason, null);
 });
 
 test("a failed conductor-error audit rolls back the hold and blocks subsequent work", async () => {

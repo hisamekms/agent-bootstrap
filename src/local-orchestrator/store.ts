@@ -461,6 +461,12 @@ export class OrchestratorStoreError extends Error {
   }
 }
 
+export class GoalBranchChangeInProgressError extends OrchestratorStoreError {
+  constructor() {
+    super("write-failed");
+  }
+}
+
 const conciergeRefusalMessages: Record<ConciergeRefusalReason, string> = {
   "operator-only-failure": "Only the operator can handle this failure.",
   "human-task":
@@ -2608,8 +2614,8 @@ export class OrchestratorStore {
   // privileged write or for an audit write that a side effect depends on.
   #write<T>(write: (at: string) => T, allowBusyAtStart = false): T {
     if (this.#closed) throw new OrchestratorStoreError("closed");
-    if (this.#writeFailed || this.#changingGoalBranch)
-      throw new OrchestratorStoreError("write-failed");
+    if (this.#writeFailed) throw new OrchestratorStoreError("write-failed");
+    if (this.#changingGoalBranch) throw new GoalBranchChangeInProgressError();
     let started = false;
     try {
       return this.#db
@@ -12221,8 +12227,8 @@ ${result.tail}`,
     recordError: "goal-base-record-failed" | "goal-discard-record-failed",
   ): Promise<void> {
     if (this.#closed) throw new OrchestratorStoreError("closed");
-    if (this.#writeFailed || this.#changingGoalBranch)
-      throw new OrchestratorStoreError("write-failed");
+    if (this.#writeFailed) throw new OrchestratorStoreError("write-failed");
+    if (this.#changingGoalBranch) throw new GoalBranchChangeInProgressError();
 
     // Hold the SQLite writer lock from the final eligibility check through
     // the Git CAS and audit commit. This prevents a concurrent Task claim.
@@ -12250,6 +12256,22 @@ ${result.tail}`,
     } finally {
       this.#changingGoalBranch = false;
     }
+  }
+
+  recordConciergeDrainPending(sessionId: string): void {
+    const id = identifier(sessionId);
+    this.#write((at) => {
+      if (!this.isActiveConciergeSession(id))
+        throw new OrchestratorStoreError("session-inactive");
+      this.#event(
+        at,
+        "concierge.drain-pending",
+        "session",
+        id,
+        { code: "concierge-drain-pending" },
+        { sessionId: id },
+      );
+    });
   }
 
   endSession(

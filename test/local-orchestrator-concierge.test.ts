@@ -1744,148 +1744,176 @@ test("Concierge drains the active Planner and cancels only session-owned queued 
   });
 });
 
-test(
-  "Concierge keeps its v2 session active until the Worker drains",
-  { timeout: 15_000 },
-  async () => {
-    await fixture(async (repoRoot, store, target) => {
-      await writeFile(join(repoRoot, "README.md"), "Worker context");
-      fixtureGit(repoRoot, "add", "README.md");
-      fixtureGit(repoRoot, "commit", "-m", "Worker context");
-      store.configureWorkflow("v2");
-      const proposal = store.proposeGoal(
-        {
-          title: "Run a v2 Task",
-          description: "",
-          acceptance: ["Pass"],
-          scope: {
-            paths: ["README.md"],
-            profiles: ["base"],
-            actors: ["Executor"],
-            maxTasks: 1,
-            budgets: { maxExecutionMs: 1000, maxRetries: 0, maxTokens: 500 },
-          },
-        },
-        { kind: "operator" },
-      );
-      const { goalId } = await store.decideAsync(proposal.id, {
-        digest: proposal.digest,
-        decision: "approve",
-        answerer: { kind: "human" },
-      });
-      const entered = Promise.withResolvers<string>();
-      const finish = Promise.withResolvers<void>();
-      const draining = Promise.withResolvers<void>();
-      const stop = new AbortController();
-      let sessionId: string | undefined;
-      const running = startConcierge(
-        {
-          store,
-          config: { version: 1 },
-          baseImage: ALPINE_3_23.reference,
-          auth,
-          install,
-          snapshot: snapshotConciergeRepo,
-          verification: { command: { argv: ["verify"], timeoutMs: 1000 } },
-          hostCheckPaths: {
-            agentHome: target.directory,
-            auditRoot: target.directory,
-            tryJobSlot: () => () => {},
-            tryRecoverySlot: () => () => {},
-          },
-          async listen(options) {
-            sessionId = options.sessionId;
-            return { async close() {} };
-          },
-          host: {
-            async prepareConciergeVolume() {
-              return { reused: false };
-            },
-            async runConcierge(_plan, id, use) {
-              await use({
-                async attach() {
-                  await entered.promise;
-                  return { exitCode: 0 };
-                },
-              });
-              return { id, outcome: "ok" };
-            },
-            async runWorker(_plan, id) {
-              entered.resolve(id!);
-              await finish.promise;
-              return { id: id!, outcome: "failed" };
-            },
-            async runVerification() {
-              throw new Error("unexpected Verification");
-            },
-            async runPlanner() {
-              throw new Error("unexpected Planner");
-            },
-            async runReviewer() {
-              throw new Error("unexpected Reviewer");
+for (const drainTimesOut of [false, true])
+  test(
+    drainTimesOut
+      ? "Concierge leaves the v2 session active when the Worker drain times out"
+      : "Concierge keeps its v2 session active until the Worker drains",
+    { timeout: 15_000 },
+    async (t) => {
+      await fixture(async (repoRoot, store, target) => {
+        await writeFile(join(repoRoot, "README.md"), "Worker context");
+        fixtureGit(repoRoot, "add", "README.md");
+        fixtureGit(repoRoot, "commit", "-m", "Worker context");
+        store.configureWorkflow("v2");
+        const proposal = store.proposeGoal(
+          {
+            title: "Run a v2 Task",
+            description: "",
+            acceptance: ["Pass"],
+            scope: {
+              paths: ["README.md"],
+              profiles: ["base"],
+              actors: ["Executor"],
+              maxTasks: 1,
+              budgets: { maxExecutionMs: 1000, maxRetries: 0, maxTokens: 500 },
             },
           },
-        },
-        {
-          repoRoot,
-          target,
-          model,
-          mode: "plan",
-          signal: stop.signal,
-          onRunnerDrain: () => draining.resolve(),
-        },
-      );
-      const deadline = setTimeout(() => {
-        const error = new Error(
-          "Conductor did not advance from plan to implement promptly",
+          { kind: "operator" },
         );
-        entered.reject(error);
-        draining.reject(error);
-      }, 8000);
-      try {
-        const [id] = await Promise.race([
-          Promise.all([entered.promise, draining.promise]),
-          running.then(() => {
-            throw new Error("Concierge exited before the Worker drained");
-          }),
-        ]);
-        assert.ok(sessionId);
-        assert.equal(store.getExecution(id)?.status, "running");
-        const other = OrchestratorStore.open(
-          join(dirname(repoRoot), "state.db"),
-          null,
-        );
-        try {
-          assert.equal(other.isActiveConciergeSession(sessionId), true);
-          assert.equal(other.recoverInterruptedV2Executions(), 0);
-          assert.equal(other.getExecution(id)?.status, "running");
-          assert.throws(
-            () => other.startSession("Concierge", "second-launcher", true),
-            {
-              code: "session-busy",
+        const { goalId } = await store.decideAsync(proposal.id, {
+          digest: proposal.digest,
+          decision: "approve",
+          answerer: { kind: "human" },
+        });
+        const entered = Promise.withResolvers<string>();
+        const finish = Promise.withResolvers<void>();
+        const draining = Promise.withResolvers<void>();
+        const stop = new AbortController();
+        let sessionId: string | undefined;
+        let runnerDrain: Promise<void> | undefined;
+        const running = startConcierge(
+          {
+            store,
+            config: { version: 1 },
+            baseImage: ALPINE_3_23.reference,
+            auth,
+            install,
+            snapshot: snapshotConciergeRepo,
+            verification: { command: { argv: ["verify"], timeoutMs: 1000 } },
+            hostCheckPaths: {
+              agentHome: target.directory,
+              auditRoot: target.directory,
+              tryJobSlot: () => () => {},
+              tryRecoverySlot: () => () => {},
             },
+            async listen(options) {
+              sessionId = options.sessionId;
+              return { async close() {} };
+            },
+            host: {
+              async prepareConciergeVolume() {
+                return { reused: false };
+              },
+              async runConcierge(_plan, id, use) {
+                await use({
+                  async attach() {
+                    await entered.promise;
+                    return { exitCode: 0 };
+                  },
+                });
+                return { id, outcome: "ok" };
+              },
+              async runWorker(_plan, id) {
+                entered.resolve(id!);
+                await finish.promise;
+                return { id: id!, outcome: "failed" };
+              },
+              async runVerification() {
+                throw new Error("unexpected Verification");
+              },
+              async runPlanner() {
+                throw new Error("unexpected Planner");
+              },
+              async runReviewer() {
+                throw new Error("unexpected Reviewer");
+              },
+            },
+          },
+          {
+            repoRoot,
+            target,
+            model,
+            mode: "plan",
+            signal: stop.signal,
+            ...(drainTimesOut && { workplaceSignal: stop.signal }),
+            onRunnerDrain: (drain) => {
+              runnerDrain = drain;
+              if (drainTimesOut) t.mock.timers.enable({ apis: ["setTimeout"] });
+              draining.resolve();
+            },
+          },
+        );
+        const deadline = setTimeout(() => {
+          const error = new Error(
+            "Conductor did not advance from plan to implement promptly",
           );
-          finish.resolve();
-          await running;
-          assert.equal(other.isActiveConciergeSession(sessionId), false);
-          assert.equal(other.recoverInterruptedV2Executions(), 0);
-          assert.equal(other.getExecution(id)?.status, "failed");
-          assert.notDeepEqual(other.getExecution(id)?.result, {
-            code: "interrupted",
-          });
-          assert.ok(store.listTasks(goalId!)[0]);
+          entered.reject(error);
+          draining.reject(error);
+        }, 8000);
+        try {
+          const [id] = await Promise.race([
+            Promise.all([entered.promise, draining.promise]),
+            running.then(() => {
+              throw new Error("Concierge exited before the Worker drained");
+            }),
+          ]);
+          assert.ok(sessionId);
+          assert.equal(store.getExecution(id)?.status, "running");
+          const other = OrchestratorStore.open(
+            join(dirname(repoRoot), "state.db"),
+            null,
+          );
+          try {
+            assert.equal(other.isActiveConciergeSession(sessionId), true);
+            assert.equal(other.recoverInterruptedV2Executions(), 0);
+            assert.equal(other.getExecution(id)?.status, "running");
+            assert.throws(
+              () => other.startSession("Concierge", "second-launcher", true),
+              {
+                code: "session-busy",
+              },
+            );
+            if (drainTimesOut) {
+              t.mock.timers.tick(MICROSANDBOX_LIMITS.maxLifetimeMs + 60_000);
+              assert.partialDeepStrictEqual(await running, {
+                outcome: "failed",
+                code: "concierge-drain-pending",
+              });
+              assert.equal(other.isActiveConciergeSession(sessionId), true);
+              assert.equal(other.recoverInterruptedV2Executions(), 0);
+              assert.equal(other.getExecution(id)?.status, "running");
+              assert.deepEqual(
+                other
+                  .listEvents({ subjectId: sessionId, limit: 20 })
+                  .find(({ kind }) => kind === "concierge.drain-pending")?.data,
+                { code: "concierge-drain-pending" },
+              );
+              return;
+            }
+            finish.resolve();
+            await running;
+            assert.equal(other.isActiveConciergeSession(sessionId), false);
+            assert.equal(other.recoverInterruptedV2Executions(), 0);
+            assert.equal(other.getExecution(id)?.status, "failed");
+            assert.notDeepEqual(other.getExecution(id)?.result, {
+              code: "interrupted",
+            });
+            assert.ok(store.listTasks(goalId!)[0]);
+          } finally {
+            other.close();
+          }
         } finally {
-          other.close();
+          if (drainTimesOut) t.mock.timers.reset();
+          clearTimeout(deadline);
+          stop.abort();
+          finish.resolve();
+          await running.catch(() => {});
+          await runnerDrain?.catch(() => {});
         }
-      } finally {
-        clearTimeout(deadline);
-        stop.abort();
-        finish.resolve();
-        await running.catch(() => {});
-      }
-    });
-  },
-);
+      });
+    },
+  );
 
 test("Concierge refuses further Planner work after a failed execution audit write", async () => {
   await fixture(async (repoRoot, store, target) => {

@@ -15,6 +15,7 @@ import type { ReadCurrentMain } from "./live-base.ts";
 import type { NextTaskSource } from "./next-task.ts";
 import { readPathViolations } from "./path-violations.ts";
 import {
+  GoalBranchChangeInProgressError,
   OrchestratorStoreError,
   type Connection,
   type OrchestratorStore,
@@ -180,9 +181,14 @@ export class Conductor {
   }
 
   tick(): Promise<boolean> {
-    this.#pending ??= this.#tick().finally(() => {
-      this.#pending = undefined;
-    });
+    this.#pending ??= this.#tick()
+      .catch((error: unknown) => {
+        if (error instanceof GoalBranchChangeInProgressError) return false;
+        throw error;
+      })
+      .finally(() => {
+        this.#pending = undefined;
+      });
     return this.#pending;
   }
 
@@ -212,6 +218,7 @@ export class Conductor {
           return release;
         });
       } catch (error) {
+        if (error instanceof GoalBranchChangeInProgressError) throw error;
         const code = conductorErrorCode(error);
         onTaskError?.(taskId, code);
         if (
@@ -353,10 +360,10 @@ export class Conductor {
     )
       return;
     if (priorFailure?.code === "interrupted") {
-      // An interrupted resolve may still have a usable Worker candidate if
-      // resolve itself was never authorized.
+      // The pinned candidate is reusable if the next action was never authorized.
       const reuseCandidate =
-        state.stage === "implement" && tail?.kind === "candidate.created";
+        (state.stage === "implement" || state.stage === "check") &&
+        tail?.kind === "candidate.created";
       this.#restartInterrupted(task, state, reuseCandidate);
       return;
     }

@@ -1709,25 +1709,27 @@ export async function startConcierge(
     if (v2 && drain) {
       // Recovery treats an active Concierge session as the owner of live work.
       options.onRunnerDrain?.(drain, code === "lifetime-expired");
-      try {
-        await drain;
-      } catch {
-        drainError = "concierge-drain-failed";
-        if (!options.workplaceSignal) cleanupErrors.push(drainError);
-      }
+      drainError = await waitForDrain(drain);
+      if (drainError && !options.workplaceSignal)
+        cleanupErrors.push(drainError);
     }
-    await cleanup("concierge-end-session-failed", () =>
-      store.endSession(sessionId, {
-        mode,
-        status: recycled
-          ? "cancelled"
-          : !failure && outcome === "ok" && exitCode === 0
-            ? "succeeded"
-            : "failed",
-        exitCode,
-        ...(recycled ? { code: "recycled" } : code ? { code } : {}),
-      }),
-    );
+    if (drainError === "concierge-drain-pending")
+      await cleanup("concierge-record-drain-pending-failed", () =>
+        store.recordConciergeDrainPending(sessionId),
+      );
+    else
+      await cleanup("concierge-end-session-failed", () =>
+        store.endSession(sessionId, {
+          mode,
+          status: recycled
+            ? "cancelled"
+            : !failure && outcome === "ok" && exitCode === 0
+              ? "succeeded"
+              : "failed",
+          exitCode,
+          ...(recycled ? { code: "recycled" } : code ? { code } : {}),
+        }),
+      );
     const closing = cleanup("concierge-close-api-failed", () =>
       server?.close(),
     );
@@ -1758,8 +1760,8 @@ export async function startConcierge(
   if (
     drainError &&
     options.workplaceSignal &&
-    code !== "cleanup-failed" &&
-    code !== "concierge-cleanup-required"
+    ((v2 && drainError === "concierge-drain-pending") ||
+      (code !== "cleanup-failed" && code !== "concierge-cleanup-required"))
   )
     return {
       sessionId,
