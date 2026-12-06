@@ -230,6 +230,11 @@ export class Conductor {
           throw error;
         const current = store.v2Task(taskId);
         if (
+          current?.stage === "withdrawn" ||
+          current?.holdReason === "withdraw-pending"
+        )
+          return true;
+        if (
           !current ||
           !store.transitionV2Task(taskId, current.revision, {
             stage: current.stage,
@@ -290,6 +295,18 @@ export class Conductor {
         this.#advance(task, state, actorFailed("verification-config-changed"));
       return;
     }
+    const rebase = store.workflowRead((db) =>
+      db
+        .query<{ previousBase: string; head: string | null }>(
+          `SELECT json_extract(data, '$.previousBase') AS previousBase,
+              json_extract(data, '$.head') AS head FROM events
+       WHERE subject_id = ? AND kind = 'task.base-updated'
+         AND json_extract(data, '$.base') = ? ORDER BY rowid DESC LIMIT 1`,
+        )
+        .get(task.id, state.baseMainCommit),
+    );
+    const rebasedCandidate =
+      rebase?.head != null && rebase.head === state.candidateCommit;
     const resumingPinnedStage =
       (state.stage === "check" || state.stage === "ai-review") &&
       this.#lastStageReason(task.id) === "operator-resume";
@@ -300,7 +317,9 @@ export class Conductor {
         base: state.baseMainCommit,
         attempt: state.journalAttempt,
         ...(checks && { checkProtectedPaths: checks.protectedPaths }),
-        ...(resumingPinnedStage &&
+        ...(rebase && { previousBase: rebase.previousBase }),
+        ...((resumingPinnedStage ||
+          (rebasedCandidate && state.stage === "check")) &&
           state.candidateCommit &&
           state.candidateDigest && {
             resumePin: {
@@ -377,7 +396,7 @@ export class Conductor {
           await this.#implement(task, state, attempt, tail);
           break;
         case "check":
-          await this.#check(task, state, attempt);
+          await this.#check(task, state, attempt, rebasedCandidate);
           break;
         case "ai-review":
           await this.#review(task, state, attempt);
@@ -592,7 +611,12 @@ export class Conductor {
     );
   }
 
-  async #assess(task: Task, attempt: Attempt, pin: PinnedCandidate) {
+  async #assess(
+    task: Task,
+    attempt: Attempt,
+    pin: PinnedCandidate,
+    rebased?: true,
+  ) {
     const { store, scan } = this.#options;
     const changes = await attempt.flow.changes(pin);
     const paths = await assessCandidateScope(
@@ -602,7 +626,7 @@ export class Conductor {
       pin,
       changes,
       scan,
-      { v2: true },
+      { v2: true, ...(rebased && { rebased }) },
     );
     return { changes, paths };
   }
@@ -789,13 +813,31 @@ export class Conductor {
     );
   }
 
-  async #check(task: Task, state: V2Task, attempt: Attempt) {
+  async #check(task: Task, state: V2Task, attempt: Attempt, rebased: boolean) {
     const { store } = this.#options;
     const { flow } = attempt;
     const verify = flow.verify;
     const commit = state.candidateCommit;
     if (!verify || !commit) throw new Error("missing-v2-verification");
-    assertPin(state, await flow.currentCandidate!());
+    const pin = await flow.currentCandidate!();
+    assertPin(state, pin);
+    if (rebased) {
+      const { changes, paths } = await this.#assess(task, attempt, pin, true);
+      if (paths.length) {
+        this.#advance(task, state, actorFailed(rejectedCode(paths)));
+        return;
+      }
+      store.workflowWrite((db, audit) => {
+        if (v2Task(db, task.id)?.revision === state.revision)
+          recordFootprint(db, audit, {
+            kind: "actual",
+            taskId: task.id,
+            goalId: task.goalId,
+            commit,
+            paths: changes.map(({ path }) => path),
+          });
+      });
+    }
     const previous = this.#runningCheck(task.id);
     const run = {
       id: store.workflowWrite((db, audit) => {
@@ -805,12 +847,14 @@ export class Conductor {
             runId: previous.id,
             status: "interrupted",
           });
-        const rerun = !!db
-          .query(
-            `SELECT 1 FROM check_runs WHERE task_id = ? AND check_name = 'verification'
+        const rerun =
+          rebased ||
+          !!db
+            .query(
+              `SELECT 1 FROM check_runs WHERE task_id = ? AND check_name = 'verification'
            AND commit_oid = ? LIMIT 1`,
-          )
-          .get(task.id, commit);
+            )
+            .get(task.id, commit);
         return beginCheckRun(db, audit, {
           taskId: task.id,
           name: "verification",

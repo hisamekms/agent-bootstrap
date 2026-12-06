@@ -5016,7 +5016,8 @@ test(
     assert.equal(checkHold.stage, "check");
     assert.equal(checkHold.holdReason, "verification-infrastructure");
     assert.equal(
-      store.resumeV2Task(taskId, checkHold.revision)?.journalAttempt,
+      store.resumeV2Task(taskId, checkHold.revision, "operator-ui")
+        ?.journalAttempt,
       1,
     );
     await conductor.tick();
@@ -5025,7 +5026,8 @@ test(
     const reviewHold = store.v2Task(taskId)!;
     assert.equal(reviewHold.holdReason, "review-concern");
     assert.equal(
-      store.resumeV2Task(taskId, reviewHold.revision)?.journalAttempt,
+      store.resumeV2Task(taskId, reviewHold.revision, "operator-ui")
+        ?.journalAttempt,
       2,
     );
     await conductor.tick();

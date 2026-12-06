@@ -1,0 +1,1110 @@
+import { pullRequestContentDigest } from "../src/publish/pr-content.ts";
+import { Conductor } from "../src/local-orchestrator/conductor-runtime.ts";
+import type { IntegrationEvent } from "../src/integration-journal.ts";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+import { taskReviewAction } from "../src/local-orchestrator/operator-api.ts";
+import { runCli } from "../src/local-orchestrator/cli.ts";
+import {
+  ensurePrivateRepository,
+  importGoalBase,
+  localGit,
+  taskBranch,
+} from "../src/local-orchestrator/tasks.ts";
+import { finishCheckRun } from "../src/local-orchestrator/workflow-store.ts";
+import {
+  PublishError,
+  type PublishProvider,
+  type PublishPullRequest,
+} from "../src/publish/port.ts";
+import {
+  requireV2Publish,
+  TaskPublisher,
+  taskPublishGit,
+  type TaskPublishGit,
+} from "../src/publish/tasks.ts";
+import {
+  orchestratorFixture,
+  openTestStore,
+} from "./local-orchestrator-fixture.ts";
+
+const main = "a".repeat(40);
+const candidate = "b".repeat(40);
+const digest = "c".repeat(64);
+const mergedHead = "d".repeat(40);
+const newMain = "e".repeat(40);
+const subject = "feat(docs): Update the guide";
+const prIdentity = {
+  number: 7,
+  url: "https://github.com/example/docs/pull/7",
+  autoMerge: "off",
+} as const;
+const operator = { kind: "operator" } as const;
+const human = { kind: "human" } as const;
+
+function fixture() {
+  const db = orchestratorFixture("task-publish-");
+  const { store, root } = db;
+  store.configureWorkflow("v2");
+  const proposal = store.proposeGoal(
+    {
+      title: "Update the guide",
+      description: "Explain the configuration.",
+      acceptance: ["Document the default."],
+      scope: {
+        paths: ["docs/"],
+        profiles: ["base"],
+        actors: ["Executor"],
+        maxTasks: 3,
+        budgets: { maxExecutionMs: 1000, maxRetries: 3, maxTokens: 500 },
+      },
+    },
+    operator,
+  );
+  const { goalId } = store.decide(proposal.id, {
+    decision: "approve",
+    answerer: human,
+    digest: proposal.digest,
+  });
+  assert.ok(goalId);
+  const [task] = store.listTasks(goalId);
+  assert.ok(task);
+  const taskId = task.id;
+  const stage = () => store.v2Task(taskId)!;
+  let remoteMain = main;
+  let remoteHead: string | null = null;
+  let pull: PublishPullRequest | null = null;
+  let crash: string | undefined;
+  const mutations: string[] = [];
+  const events = (s = store) =>
+    s.listEvents({ subjectId: taskId, limit: 1000 });
+  const expectedStep = (step: string) => {
+    const last = events()[0]!;
+    assert.equal(last.kind, "task.publish-authorized");
+    assert.partialDeepStrictEqual(last.data, {
+      step,
+      destination: {
+        branch: `ab/${task.ref.toLowerCase()}-${taskId.slice(0, 8)}`,
+        base: "main",
+      },
+    });
+    mutations.push(step);
+  };
+  const after = (step: string) => {
+    if (crash === step) {
+      crash = undefined;
+      throw new Error("simulated crash after remote success");
+    }
+  };
+  let text = { title: "", body: "" };
+  const provider: PublishProvider = {
+    async repository() {
+      return "example/docs";
+    },
+    async remoteHead(dest) {
+      return dest.branch === dest.base ? remoteMain : remoteHead;
+    },
+    async deleteBranch() {
+      throw new Error("unexpected branch deletion");
+    },
+    async push(_, head, previous, options) {
+      expectedStep("push");
+      assert.equal(remoteHead, previous);
+      assert.equal(options?.taskLease, true);
+      remoteHead = head;
+      if (pull?.state === "open") pull = { ...pull, head };
+      after("push");
+    },
+    async ensureReviewBase(_, _repo, oid, authorize) {
+      assert.equal(oid, remoteMain);
+      authorize(true);
+      expectedStep("refresh-base");
+    },
+    async findPullRequest() {
+      return pull;
+    },
+    async findOpenBranchPullRequest() {
+      return pull?.state === "open" ? pull : null;
+    },
+    async readPullRequest(_, number) {
+      assert.ok(pull);
+      assert.equal(number, pull.number);
+      return { ...pull };
+    },
+    async openPullRequest(_, title, body) {
+      expectedStep("create-pr");
+      assert.ok(remoteHead);
+      assert.equal(pull, null);
+      text = { title, body };
+      pull = {
+        ...prIdentity,
+        state: "open",
+        head: remoteHead,
+        contentDigest: pullRequestContentDigest(title, body),
+      };
+      after("create-pr");
+    },
+    async updatePullRequest(_, number, title, body) {
+      expectedStep("update-pr");
+      assert.ok(pull);
+      assert.equal(pull.number, number);
+      text = { title, body };
+      pull = { ...pull, contentDigest: pullRequestContentDigest(title, body) };
+      after("update-pr");
+    },
+    async mergePullRequest() {
+      throw new Error("v2 must never merge");
+    },
+    async setAutoMerge() {
+      throw new Error("v2 must never arm auto-merge");
+    },
+    async closePullRequest(_, number) {
+      expectedStep("close-pr");
+      assert.ok(pull);
+      assert.equal(pull.number, number);
+      pull = { ...pull, state: "closed" };
+      after("close-pr");
+    },
+  };
+  const git: TaskPublishGit = {
+    async screen() {
+      return subject;
+    },
+    async export(_, __, authorize) {
+      authorize();
+      expectedStep("export");
+    },
+    async repository() {
+      return root;
+    },
+    async rebase(_, onto, authorize) {
+      authorize();
+      expectedStep("rebase");
+      return {
+        result: "clean",
+        ontoMain: onto,
+        sameIdentity: true,
+        rebasedCommit: createHash("sha1").update(onto).digest("hex"),
+        patchIdBefore: digest,
+        patchIdAfter: digest,
+        digest,
+      };
+    },
+  };
+  function checkPassed(head: string) {
+    const runId = store.beginCheckRun({
+      taskId,
+      name: "verification",
+      location: "verification-vm",
+      mode: "gate",
+      point: "before-ai-review",
+      commit: head,
+    });
+    store.workflowWrite((db, audit) =>
+      finishCheckRun(db, audit, {
+        runId,
+        status: "passed",
+        result: { tests: "All tests passed" },
+      }),
+    );
+  }
+  function ready(base = main, head = candidate, diff = digest) {
+    store.transitionV2Task(taskId, stage().revision, {
+      stage: "human-review",
+      reason: "review-pass",
+      holdReason: null,
+      branch: taskBranch(taskId),
+      baseMainCommit: base,
+      candidateCommit: head,
+      candidateDigest: diff,
+    });
+    checkPassed(head);
+  }
+  return {
+    ...db,
+    provider,
+    git,
+    title: () => text.title,
+    body: () => text.body,
+    goalId,
+    taskId,
+    stage,
+    events,
+    mutations,
+    ready,
+    checkPassed,
+    crashAfter: (step: string) => {
+      crash = step;
+    },
+    main: (head: string) => {
+      remoteMain = head;
+    },
+    pr: () => pull,
+    prState: (pr: Partial<PublishPullRequest>) => {
+      assert.ok(pull);
+      pull = { ...pull, ...pr };
+    },
+    merge: (changes: Partial<PublishPullRequest> = {}) => {
+      assert.ok(pull);
+      remoteMain = mergedHead;
+      pull = {
+        ...pull,
+        state: "merged",
+        mergeBase: main,
+        mergeCommit: mergedHead,
+        mergedAt: new Date(Date.now() + 1000).toISOString(),
+        ...changes,
+      };
+    },
+    action: (
+      action: "approve" | "revise" | "withdraw" | "resume",
+      note?: string,
+    ) =>
+      store.operatorV2TaskAction(
+        taskId,
+        stage().revision,
+        action,
+        "operator-ui",
+        note,
+      ),
+    publisher: (activeStore = store, taskGit = git, enabled = true) =>
+      new TaskPublisher({
+        store: activeStore,
+        provider,
+        git: taskGit,
+        directory: root,
+        config: { enabled, autoMerge: "squash" },
+      }),
+  };
+}
+
+test("Task publication audits each mutation, includes review evidence, and completes the Goal after a human merge", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  assert.deepEqual(f.mutations, ["export", "push", "create-pr"]);
+  assert.equal(f.title(), subject);
+  assert.match(
+    f.body(),
+    /## Task.*Update the guide.*## Acceptance criteria.*Document the default.*## Verification.*All tests passed/s,
+  );
+  assert.equal(f.stage().prNumber, prIdentity.number);
+  assert.equal(f.stage().stage, "human-review");
+  assert.deepEqual(
+    await taskReviewAction(
+      f.store,
+      {
+        id: f.taskId,
+        action: "approve",
+        revision: f.stage().revision,
+      },
+      { kind: "actor", actor: "Executor" },
+    ),
+    { error: { code: "approval-forbidden" } },
+  );
+  for (const action of ["approve", "revise", "withdraw", "resume"] as const)
+    assert.throws(
+      () =>
+        f.store.operatorV2TaskAction(f.taskId, f.stage().revision, action, {
+          kind: "actor",
+          actor: "Concierge",
+        }),
+      { code: "approval-forbidden" },
+    );
+  f.action("approve");
+  assert.equal(f.stage().stage, "merge-queue");
+  assert.equal(f.store.v2TaskOperatorView(f.taskId)?.mergeReady, false);
+  await publisher.tick();
+  assert.equal(f.store.v2TaskOperatorView(f.taskId)?.mergeReady, true);
+  assert.partialDeepStrictEqual(
+    f.events().find(({ kind }) => kind === "task.operator-action")?.data,
+    {
+      answerer: { kind: "human" },
+      head: candidate,
+      base: main,
+    },
+  );
+  f.merge();
+  await publisher.tick();
+  assert.equal(f.stage().stage, "done");
+  assert.equal(f.store.getTask(f.taskId)?.status, "succeeded");
+  assert.equal(f.store.getGoal(f.goalId)?.status, "done");
+  assert.ok(
+    f
+      .events()
+      .some(
+        ({ kind, data }) =>
+          kind === "task.publish-authorized" &&
+          (data as { step?: string }).step === "observe-merge",
+      ),
+  );
+});
+
+for (const step of ["push", "create-pr", "update-pr", "close-pr"] as const)
+  test(`restart reconciles a crash immediately after ${step} succeeds remotely`, async () => {
+    using f = fixture();
+    f.ready();
+    if (step === "update-pr" || step === "close-pr") {
+      await f.publisher().tick();
+      if (step === "update-pr") {
+        f.action("revise", "Add an example.");
+        assert.equal(f.store.v2OperatorNote(f.taskId), "Add an example.");
+        f.ready(main, "f".repeat(40));
+      } else f.action("withdraw");
+    }
+    f.crashAfter(step);
+    await assert.rejects(f.publisher().tick(), /simulated crash/);
+    using reopened = openTestStore(f.filename);
+    await f.publisher(reopened.store).tick();
+    const state = reopened.store.v2Task(f.taskId)!;
+    assert.equal(state.prNumber, prIdentity.number);
+    assert.equal(
+      state.stage,
+      step === "close-pr" ? "withdrawn" : "human-review",
+    );
+    assert.equal(f.mutations.filter((value) => value === step).length, 1);
+    const audit = f
+      .events(reopened.store)
+      .filter(
+        ({ kind, data }) =>
+          kind.startsWith("task.publish-") &&
+          (data as { step?: string }).step === step,
+      );
+    assert.equal(audit[0]?.kind, "task.publish-result");
+    assert.equal(audit[1]?.kind, "task.publish-authorized");
+    assert.equal(
+      (audit[0]!.data as { operationId: string }).operationId,
+      (audit[1]!.data as { operationId: string }).operationId,
+    );
+  });
+
+for (const failure of [
+  "closed",
+  "stale-base",
+  "wrong-head",
+  "wrong-tip",
+  "unapproved",
+] as const)
+  test(`holds a Task on ${failure} merge evidence`, async () => {
+    using f = fixture();
+    f.ready();
+    await f.publisher().tick();
+    if (failure !== "unapproved") {
+      f.action("approve");
+      await f.publisher().tick();
+    }
+    if (failure === "closed") f.prState({ state: "closed" });
+    else
+      f.merge({
+        ...(failure === "stale-base" && { mergeBase: newMain }),
+        ...(failure === "wrong-head" && { head: newMain }),
+        ...(failure === "wrong-tip" && { mergeCommit: newMain }),
+      });
+    await f.publisher().tick();
+    assert.equal(f.stage().holdReason, "pr-closed");
+    assert.equal(f.store.getGoal(f.goalId)?.status, "active");
+  });
+
+test("merge success before restart advances local state without a remote mutation", async () => {
+  using f = fixture();
+  f.ready();
+  await f.publisher().tick();
+  f.action("approve");
+  await f.publisher().tick();
+  f.merge();
+  const before = [...f.mutations];
+  using reopened = openTestStore(f.filename);
+  await f.publisher(reopened.store).tick();
+  assert.equal(reopened.store.v2Task(f.taskId)?.stage, "done");
+  assert.deepEqual(f.mutations, before);
+});
+
+test("three clean rebases return to check without a round trip and the third asks the operator", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  for (const [index, onto] of [
+    newMain,
+    "1".repeat(40),
+    "2".repeat(40),
+  ].entries()) {
+    await publisher.tick();
+    f.action("approve");
+    const old = f.stage();
+    f.main(onto);
+    await publisher.tick();
+    const state = f.stage();
+    assert.equal(state.stage, "check");
+    assert.equal(state.holdReason, index === 2 ? "clean-rebase-limit" : null);
+    assert.equal(state.baseMainCommit, onto);
+    assert.notEqual(state.candidateCommit, old.candidateCommit);
+    assert.equal(state.roundTrips, 0);
+    assert.equal(state.collisions, 0);
+    assert.equal(state.journalAttempt, index + 1);
+    assert.equal(
+      f.store.nextStartableV2Task()?.stage,
+      index === 2 ? undefined : "check",
+    );
+    if (index < 2) f.ready(onto, state.candidateCommit!);
+  }
+  assert.equal(f.mutations.filter((step) => step === "push").length, 3);
+  assert.equal(f.mutations.filter((step) => step === "create-pr").length, 1);
+  assert.equal(f.mutations.filter((step) => step === "update-pr").length, 2);
+});
+
+test("publish intent failure prevents the matching side effect", async () => {
+  for (const step of [
+    "export",
+    "push",
+    "create-pr",
+    "update-pr",
+    "close-pr",
+    "observe-merge",
+  ]) {
+    using f = fixture();
+    f.ready();
+    if (
+      step === "update-pr" ||
+      step === "close-pr" ||
+      step === "observe-merge"
+    ) {
+      await f.publisher().tick();
+      if (step === "update-pr") {
+        f.action("revise", "Add an example.");
+        f.ready(main, "f".repeat(40));
+      } else if (step === "close-pr") {
+        f.action("withdraw");
+      } else {
+        f.action("approve");
+        await f.publisher().tick();
+        f.merge();
+      }
+    }
+    f.store.workflowRead((db) =>
+      db.exec(`
+      CREATE TRIGGER refuse_publish BEFORE INSERT ON events
+      WHEN NEW.kind = 'task.publish-authorized' AND json_extract(NEW.data, '$.step') = '${step}'
+      BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END;
+    `),
+    );
+    await assert.rejects(f.publisher().tick(), { code: "write-failed" });
+    assert.ok(!f.mutations.includes(step));
+    assert.notEqual(f.stage().stage, "done");
+    assert.notEqual(f.stage().stage, "withdrawn");
+  }
+});
+
+test("a pending Task proposal prevents Goal completion and shows operator attention", async () => {
+  using f = fixture();
+  f.ready();
+  await f.publisher().tick();
+  f.action("approve");
+  await f.publisher().tick();
+  f.store.setProjectDefaults({ "task-registration": "human" }, operator);
+  const content = f.store.getTask(f.taskId)!.content;
+  const next = f.store.proposeTask(
+    { ...content, title: "Follow-up" },
+    { kind: "host" },
+  );
+  assert.equal(next.status, "pending");
+  f.merge();
+  await f.publisher().tick();
+  assert.equal(f.stage().stage, "done");
+  assert.equal(f.store.getGoal(f.goalId)?.status, "active");
+  assert.ok(
+    f.store
+      .inboxRows(false, "", true)
+      .some(
+        ({ goalId, code }) =>
+          goalId === f.goalId && code === "pending-task-proposal",
+      ),
+  );
+  f.store.decide(next.id, {
+    decision: "reject",
+    answerer: human,
+    digest: next.digest,
+  });
+  await f.publisher().tick();
+  assert.equal(f.store.getGoal(f.goalId)?.status, "done");
+});
+
+test("withdrawal closes the PR and a withdrawn-only Goal remains visible", async () => {
+  using f = fixture();
+  f.ready();
+  await f.publisher().tick();
+  f.action("withdraw");
+  assert.equal(f.stage().holdReason, "withdraw-pending");
+  await f.publisher().tick();
+  assert.equal(f.pr()?.state, "closed");
+  assert.equal(f.stage().stage, "withdrawn");
+  assert.equal(f.store.getGoal(f.goalId)?.status, "active");
+  assert.ok(
+    f.store
+      .inboxRows(false, "", true)
+      .some(
+        ({ goalId, code }) =>
+          goalId === f.goalId && code === "all-tasks-withdrawn",
+      ),
+  );
+});
+
+test("v2 startup requires both verification and publish opt-in", () => {
+  assert.throws(
+    () => requireV2Publish(true, undefined, { enabled: true }),
+    /verification/,
+  );
+  assert.throws(
+    () => requireV2Publish(true, {}, { enabled: false }),
+    /publish.enabled/,
+  );
+  requireV2Publish(true, {}, { enabled: true });
+  requireV2Publish(false, undefined);
+});
+
+test("Task operator commands refuse non-interactive CLI invocations", async () => {
+  for (const argv of [
+    ["task-review", "task-1", "approve"],
+    ["task-resume", "task-1"],
+  ]) {
+    let diagnostic = "";
+    const result = await runCli(argv, {
+      stdin: process.stdin,
+      stdout: { write() {} },
+      stderr: {
+        write(text) {
+          diagnostic += text;
+        },
+      },
+      isTTY: false,
+      prompt() {
+        throw new Error("unexpected prompt");
+      },
+    });
+    assert.notEqual(result, 0);
+    assert.match(diagnostic, /requires a terminal/);
+  }
+});
+
+function gitCheckout(root: string) {
+  const checkout = join(root, "checkout");
+  mkdirSync(checkout);
+  mkdirSync(join(root, "worktrees"));
+  const git = (...args: string[]) =>
+    execFileSync("/usr/bin/git", args, {
+      cwd: checkout,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        PATH: "/usr/bin:/bin",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_AUTHOR_NAME: "Test",
+        GIT_AUTHOR_EMAIL: "test@example.invalid",
+        GIT_COMMITTER_NAME: "Test",
+        GIT_COMMITTER_EMAIL: "test@example.invalid",
+      },
+    }).trimEnd();
+  git("init", "--quiet", "-b", "main", "--template=");
+  const write = (file: string, data: string) =>
+    writeFileSync(join(checkout, file), data);
+  const commit = (message: string) => {
+    git("add", "-A");
+    git("commit", "--quiet", "-m", message);
+    return git("rev-parse", "HEAD");
+  };
+  return { checkout, git, write, commit };
+}
+
+const fakeCredential = ["ghp_", "1234567890".repeat(4)].join("");
+for (const location of ["commit message", "diff"] as const)
+  test(`credentials in the Git ${location} prevent Task push`, async () => {
+    using f = fixture();
+    const checkout = gitCheckout(f.root);
+    checkout.write("guide", "old");
+    const base = checkout.commit("docs: initialize");
+    checkout.write("guide", location === "diff" ? fakeCredential : "new");
+    const head = checkout.commit(
+      location === "commit message"
+        ? `${subject}\n\n${fakeCredential}`
+        : subject,
+    );
+    const branch = taskBranch(f.taskId);
+    const repository = await ensurePrivateRepository(f.root);
+    await importGoalBase(checkout.checkout, repository, head);
+    const git = localGit(f.root, branch);
+    await git.initializePrivateBranch(base, f.taskId);
+    await git.pinTaskCandidate(f.taskId, base, head);
+    const candidateDigest = createHash("sha256")
+      .update(await git.diff(base, head))
+      .digest("hex");
+    f.ready(base, head, candidateDigest);
+    f.main(base);
+    await f
+      .publisher(f.store, taskPublishGit(f.root, checkout.checkout))
+      .tick();
+    assert.equal(f.stage().holdReason, "publish-screen-blocked");
+    assert.deepEqual(f.mutations, []);
+  });
+
+test("the local Git rebase pins a new candidate and exports it with an expected previous head", async () => {
+  using f = fixture();
+  const checkout = gitCheckout(f.root);
+  checkout.write("guide", "old");
+  const base = checkout.commit("docs: Initialize");
+  checkout.git("switch", "--quiet", "-c", "work");
+  checkout.write("guide", "new");
+  const head = checkout.commit(subject);
+  checkout.git("switch", "--quiet", "main");
+  checkout.write("another", "upstream");
+  const onto = checkout.commit("docs: Advance main");
+  const branch = taskBranch(f.taskId);
+  const repository = await ensurePrivateRepository(f.root);
+  for (const commit of [head, onto])
+    await importGoalBase(checkout.checkout, repository, commit);
+  const git = localGit(f.root, branch);
+  await git.initializePrivateBranch(base, f.taskId);
+  await git.pinTaskCandidate(f.taskId, base, head);
+  const candidateDigest = createHash("sha256")
+    .update(await git.diff(base, head))
+    .digest("hex");
+  const adapter = taskPublishGit(f.root, checkout.checkout);
+  f.ready(base, head, candidateDigest);
+  const pin = () => {
+    const state = f.stage();
+    return {
+      ...state,
+      branch,
+      baseMainCommit: state.baseMainCommit!,
+      candidateCommit: state.candidateCommit!,
+      candidateDigest: state.candidateDigest!,
+    };
+  };
+  await adapter.export(pin(), [], () => {});
+  assert.equal(checkout.git("rev-parse", branch), head);
+  let authorization = 0;
+  const rebased = await adapter.rebase(pin(), onto, () => {
+    authorization++;
+  });
+  assert.equal(authorization, 1);
+  assert.equal(rebased.result, "clean");
+  assert.ok(rebased.digest);
+  const newHead = rebased.rebasedCommit;
+  await git.updateTaskBranchBase(f.taskId, base, onto);
+  await git.updateTaskBranchBase(f.taskId, base, onto); // Recovery after the ref transaction committed.
+  f.ready(onto, newHead, rebased.digest);
+  await assert.rejects(
+    adapter.export(pin(), [], () => assert.fail()),
+    { code: "stale-base" },
+  );
+  await adapter.export(pin(), [head], () => {
+    authorization++;
+  });
+  assert.equal(authorization, 2);
+  assert.equal(checkout.git("rev-parse", branch), newHead);
+  assert.equal(checkout.git("rev-parse", `${branch}^`), onto);
+  assert.equal(checkout.git("rev-parse", "main"), onto);
+  assert.equal(checkout.git("show", `${branch}:guide`), "new");
+});
+
+test("an interrupted merge observation reuses its intent after reopening the store", async () => {
+  using f = fixture();
+  f.ready();
+  await f.publisher().tick();
+  f.action("approve");
+  await f.publisher().tick();
+  f.merge();
+  f.store.workflowRead((db) =>
+    db.exec(`
+    CREATE TEMP TRIGGER fail_merge_ack BEFORE INSERT ON events
+    WHEN NEW.kind = 'task.publish-result' AND json_extract(NEW.data, '$.step') = 'observe-merge'
+    BEGIN SELECT RAISE(ABORT, 'observation interrupted'); END;
+  `),
+  );
+  await assert.rejects(f.publisher().tick(), { code: "write-failed" });
+  assert.equal(f.stage().stage, "merge-queue");
+  using reopened = openTestStore(f.filename);
+  await f.publisher(reopened.store).tick();
+  assert.equal(reopened.store.v2Task(f.taskId)?.stage, "done");
+  const observation = f
+    .events(reopened.store)
+    .filter(({ data }) => (data as { step?: string }).step === "observe-merge");
+  assert.deepEqual(
+    observation.map(({ kind }) => kind),
+    [
+      "task.publish-result",
+      "task.publish-authorized",
+      "task.publish-authorized",
+    ],
+  );
+  assert.equal(
+    new Set(
+      observation.map(
+        ({ data }) => (data as { operationId: string }).operationId,
+      ),
+    ).size,
+    1,
+  );
+});
+
+test("an unreadable remote never resends push, and confirmed absence retries the same intent", async () => {
+  using f = fixture();
+  f.ready();
+  const originalPush = f.provider.push;
+  const pushes: string[] = [];
+  f.provider.push = async (...args) => {
+    const latest = f.events()[0]!;
+    assert.equal(latest.kind, "task.publish-authorized");
+    pushes.push((latest.data as { operationId: string }).operationId);
+    if (pushes.length === 1) throw new PublishError("publish-push-failed");
+    await originalPush(...args);
+  };
+  await f.publisher().tick();
+  const originalRead = f.provider.remoteHead;
+  f.provider.remoteHead = async (destination) => {
+    if (destination.branch !== destination.base)
+      throw new PublishError("publish-poll-failed");
+    return originalRead(destination);
+  };
+  await f.publisher().tick();
+  assert.equal(pushes.length, 1);
+  f.provider.remoteHead = originalRead;
+  await f.publisher().tick();
+  assert.equal(pushes.length, 2);
+  assert.equal(new Set(pushes).size, 1);
+  assert.equal(f.stage().prNumber, prIdentity.number);
+});
+
+test("fresh main after a crash reconciles the existing PR before rebasing", async () => {
+  using f = fixture();
+  f.ready();
+  f.crashAfter("create-pr");
+  await assert.rejects(f.publisher().tick(), /simulated crash/);
+  f.main(newMain);
+  await f.publisher().tick();
+  assert.equal(f.stage().prNumber, prIdentity.number);
+  await f.publisher().tick();
+  assert.equal(f.stage().stage, "check");
+  assert.equal(f.stage().baseMainCommit, newMain);
+  assert.equal(f.mutations.filter((step) => step === "create-pr").length, 1);
+});
+
+test("disabling the publisher holds waiting Tasks before any remote mutation", async () => {
+  using f = fixture();
+  f.ready();
+  await f.publisher(f.store, f.git, false).tick();
+  assert.equal(f.stage().holdReason, "publish-disabled");
+  assert.deepEqual(f.mutations, []);
+});
+
+test("TTY Task review and resume bind the operator response to the displayed revision", async () => {
+  using f = fixture();
+  f.ready();
+  await f.publisher().tick();
+  const run = async (args: string[], confirmation: string) => {
+    let diagnostic = "";
+    const result = await runCli(
+      ["--db", f.filename, ...args],
+      {
+        stdin: process.stdin,
+        stdout: { write() {} },
+        stderr: {
+          write(text) {
+            diagnostic += text;
+          },
+        },
+        isTTY: true,
+        prompt: () => confirmation,
+      },
+      f.root,
+    );
+    assert.equal(result, 0, diagnostic);
+  };
+  await run(
+    ["task-review", f.taskId, "approve"],
+    `task-approve ${f.taskId} ${f.stage().revision}`,
+  );
+  f.prState({ state: "closed" });
+  await f.publisher().tick();
+  assert.equal(f.stage().holdReason, "pr-closed");
+  await run(
+    ["task-resume", f.taskId],
+    `task-resume ${f.taskId} ${f.stage().revision}`,
+  );
+  assert.equal(f.stage().holdReason, null);
+  assert.ok(
+    f
+      .events()
+      .filter(({ kind }) => kind === "task.operator-action")
+      .every(({ data }) => (data as { origin?: string }).origin === "cli"),
+  );
+});
+
+test("Conductor sends a rebased Task through verification and both reviews without a second Executor run", async () => {
+  using f = fixture();
+  const runs: string[] = [];
+  const journals = new Map<number, IntegrationEvent[]>();
+  const at = "2026-12-06T00:00:00.000Z";
+  const conductor = new Conductor({
+    store: f.store,
+    currentMain: async () => main,
+    tryVmJobSlot: () => () => {},
+    tasks: {
+      initializeV2: async () => true,
+      readV2VerificationDigest: () => digest,
+      async openV2(_, target) {
+        const { resumePin, base, attempt } = target;
+        const pin = resumePin ?? {
+          base,
+          candidate: f.stage().candidateCommit ?? candidate,
+          digest,
+        };
+        const journal = journals.get(attempt) ?? [];
+        journals.set(attempt, journal);
+        const created = () =>
+          journal.push({
+            kind: "candidate.created",
+            candidate: pin.candidate,
+            digest,
+            at,
+          });
+        if (resumePin && !journal.length) {
+          assert.equal(target.previousBase, main);
+          created();
+        }
+        return {
+          patchId: async () => digest,
+          journal: { read: async () => [...journal] },
+          flow: {
+            async worker() {
+              runs.push("Executor");
+              created();
+              return pin;
+            },
+            async verify(run) {
+              runs.push("check");
+              journal.push({ kind: "verification.authorized", ...pin, at });
+              journal.push({
+                kind: "verification.finished",
+                run,
+                digest,
+                review: "pass",
+                at,
+              });
+              return true;
+            },
+            async review(run) {
+              runs.push("review");
+              journal.push({ kind: "review.authorized", ...pin, at });
+              journal.push({
+                kind: "review.submitted",
+                run,
+                digest,
+                review: "pass",
+                at,
+              });
+              return { ...pin, review: "pass" };
+            },
+            async changes() {
+              return [{ path: "docs/guide.md", newMode: "100644" }];
+            },
+            async reject() {
+              assert.fail("candidate unexpectedly rejected");
+            },
+            async currentCandidate() {
+              return pin;
+            },
+            async journalScopeGrant(on, grant) {
+              journal.push({ kind: "scope.granted", grant, ...on, at });
+            },
+          },
+        };
+      },
+    },
+  });
+  for (const stage of ["implement", "check", "ai-review", "human-review"]) {
+    await conductor.tick();
+    assert.equal(f.stage().stage, stage);
+  }
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.action("approve");
+  f.main(newMain);
+  await publisher.tick();
+  assert.equal(f.stage().stage, "check");
+  const updated = f.stage().candidateCommit;
+  await conductor.tick();
+  assert.equal(f.stage().stage, "ai-review");
+  await conductor.tick();
+  assert.equal(f.stage().stage, "human-review");
+  assert.throws(() => f.action("approve"), { code: "invalid-transition" });
+  await publisher.tick();
+  assert.equal(f.pr()?.head, updated);
+  assert.deepEqual(runs, ["Executor", "check", "review", "check", "review"]);
+  f.action("approve");
+  await publisher.tick();
+  f.merge({ mergeBase: newMain });
+  await publisher.tick();
+  assert.equal(f.stage().stage, "done");
+  assert.equal(f.store.getGoal(f.goalId)?.status, "done");
+});
+
+test("a merge before local approval is held even if the operator has since approved", async () => {
+  using f = fixture();
+  f.ready();
+  await f.publisher().tick();
+  f.merge({ mergedAt: "2000-01-01T00:00:00Z" });
+  f.action("approve");
+  await f.publisher().tick();
+  assert.equal(f.stage().holdReason, "pr-closed");
+});
+
+test("a v2 revise instruction containing a credential is neither saved nor mounted", async () => {
+  using f = fixture();
+  f.ready();
+  await f.publisher().tick();
+  assert.deepEqual(
+    await taskReviewAction(
+      f.store,
+      {
+        id: f.taskId,
+        revision: f.stage().revision,
+        action: "revise",
+        note: fakeCredential,
+      },
+      "operator-ui",
+    ),
+    { error: { code: "retry-note-credential" } },
+  );
+  assert.equal(f.store.v2OperatorNote(f.taskId), undefined);
+  assert.equal(f.stage().stage, "human-review");
+});
+
+test("withdrawal cannot close a PR whose head was changed outside the publisher", async () => {
+  using f = fixture();
+  f.ready();
+  await f.publisher().tick();
+  f.action("withdraw");
+  f.prState({ head: newMain });
+  await f.publisher().tick();
+  assert.equal(f.stage().holdReason, "pr-closed");
+  assert.ok(!f.mutations.includes("close-pr"));
+  f.action("resume");
+  assert.equal(f.stage().holdReason, "withdraw-pending");
+  f.prState({ head: candidate });
+  await f.publisher().tick();
+  assert.equal(f.stage().stage, "withdrawn");
+});
+
+test("an update acknowledged remotely is recorded before restarting on fresh main", async () => {
+  using f = fixture();
+  f.ready();
+  await f.publisher().tick();
+  f.action("revise", "Add an example.");
+  f.ready(main, "f".repeat(40));
+  f.crashAfter("update-pr");
+  await assert.rejects(f.publisher().tick(), /simulated crash/);
+  f.main(newMain);
+  await f.publisher().tick();
+  assert.equal(f.stage().stage, "check");
+  assert.equal(f.mutations.filter((step) => step === "update-pr").length, 1);
+  assert.ok(
+    f
+      .events()
+      .some(
+        ({ kind, data }) =>
+          kind === "task.publish-result" &&
+          (data as { step?: string }).step === "update-pr",
+      ),
+  );
+});
+
+test("a PR that changes head during metadata update receives no success acknowledgement", async () => {
+  using f = fixture();
+  f.ready();
+  await f.publisher().tick();
+  f.action("revise", "Add an example.");
+  f.ready(main, "f".repeat(40));
+  const update = f.provider.updatePullRequest!;
+  f.provider.updatePullRequest = async (...args) => {
+    await update(...args);
+    f.prState({ head: newMain });
+  };
+  await f.publisher().tick();
+  assert.equal(f.stage().holdReason, "pr-closed");
+  assert.ok(
+    !f
+      .events()
+      .some(
+        ({ kind, data }) =>
+          kind === "task.publish-result" &&
+          (data as { step?: string }).step === "update-pr",
+      ),
+  );
+});
+
+test("a PR that changes head during close receives no success acknowledgement", async () => {
+  using f = fixture();
+  f.ready();
+  await f.publisher().tick();
+  f.action("withdraw");
+  const close = f.provider.closePullRequest;
+  f.provider.closePullRequest = async (...args) => {
+    await close(...args);
+    f.prState({ head: newMain });
+  };
+  await f.publisher().tick();
+  assert.equal(f.stage().holdReason, "pr-closed");
+  assert.ok(
+    !f
+      .events()
+      .some(
+        ({ kind, data }) =>
+          kind === "task.publish-result" &&
+          (data as { step?: string }).step === "close-pr",
+      ),
+  );
+});
+
+test("a stale-base collision returns to implementation with audited paths", async () => {
+  using f = fixture();
+  f.ready();
+  await f.publisher().tick();
+  f.action("approve");
+  f.main(newMain);
+  f.git.rebase = async (_, onto, authorize) => {
+    authorize();
+    return {
+      result: "conflict",
+      ontoMain: onto,
+      truncated: false,
+      files: ["docs/guide.md"],
+    };
+  };
+  await f.publisher().tick();
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: "implement",
+    baseMainCommit: newMain,
+    candidateCommit: null,
+    collisions: 1,
+    roundTrips: 0,
+  });
+  assert.partialDeepStrictEqual(
+    f.events().find(({ kind }) => kind === "collision.recorded")?.data,
+    {
+      files: ["docs/guide.md"],
+    },
+  );
+});
+
+test("a Task without configured commit rules still gets a conventional PR title", async () => {
+  using f = fixture();
+  f.ready();
+  f.git.screen = async () => "Updated the guide";
+  await f.publisher().tick();
+  assert.equal(f.title(), "chore: Update the guide");
+});

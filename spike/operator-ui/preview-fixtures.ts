@@ -21,6 +21,10 @@ import {
 import {
   allowsPath,
   contentDigest,
+  fields,
+  identifier,
+  integer,
+  oneOf,
   validateTaskContent,
 } from "../../src/local-orchestrator/model.ts";
 import { hostCheckExposure } from "../../src/local-orchestrator/host-checks.ts";
@@ -33,6 +37,8 @@ import {
   goalWithdrawalOutcome,
   MAX_TASK_RETRIES,
   MAX_TASK_RETRY_OVERRIDES,
+  OrchestratorStoreError,
+  validateRetryNote,
 } from "../../src/local-orchestrator/store.ts";
 import { remoteGoalBranch } from "../../src/publish/journal.ts";
 import {
@@ -1125,6 +1131,31 @@ export function createPreviewMethods(
   verifying.elapsedMs = verifying.slow.elapsedMs;
   const waiting = task(main, 6, "エラーの表示を更新する", "registered");
   waiting.waitingFor = [failed.ref];
+  const reviewTask = task(
+    main,
+    4,
+    "インポートの列名を照合する",
+    "awaiting-integration",
+  );
+  reviewTask.workflow = {
+    taskId: reviewTask.id,
+    goalId: reviewTask.goalId,
+    stage: "human-review",
+    holdReason: null,
+    branch: "lo/task-g1-4",
+    baseMainCommit: baseCommit,
+    candidateCommit: candidate,
+    candidateDigest: null,
+    patchId: null,
+    journalAttempt: 0,
+    prNumber: 19,
+    roundTrips: 0,
+    collisions: 0,
+    workSessionId: null,
+    checkDigest: null,
+    revision: 0,
+    updatedAt: minutesAgo(2),
+  };
   const tasks = [
     stoppedTask,
     scopeStoppedTask,
@@ -1133,7 +1164,7 @@ export function createPreviewMethods(
     task(main, 1, "サンプル CSV を追加する", "done"),
     task(main, 2, "空欄の扱いを確認する", "running"),
     task(main, 3, "列の並び順を検証する", "review"),
-    task(main, 4, "インポートの列名を照合する", "awaiting-integration"),
+    reviewTask,
     failed,
     waiting,
     verifying,
@@ -2831,6 +2862,57 @@ export function createPreviewMethods(
     },
     "activity.get": activity,
     "activity.subscribe": () => ({ subscribed: true }),
+    "task.review": (params) => {
+      const input = fields(params, ["id", "revision", "action", "note"]);
+      const id = identifier(input.id);
+      const revision = integer(input.revision, 0, Number.MAX_SAFE_INTEGER);
+      const action = oneOf(input.action, [
+        "approve",
+        "revise",
+        "withdraw",
+        "resume",
+      ]);
+      if (action === "revise") {
+        try {
+          if (!validateRetryNote(input.note))
+            throw new PreviewError("invalid-params");
+        } catch (error) {
+          if (error instanceof OrchestratorStoreError)
+            throw new PreviewError(error.code);
+          throw error;
+        }
+      } else if (input.note !== undefined) {
+        throw new PreviewError("invalid-params");
+      }
+      const entry = find(tasks, id);
+      const current = entry.workflow;
+      if (
+        !current ||
+        current.revision !== revision ||
+        current.holdReason === "withdraw-pending" ||
+        (action === "resume" && !current.holdReason) ||
+        ((action === "approve" || action === "revise") &&
+          (current.stage !== "human-review" || current.holdReason))
+      )
+        throw new PreviewError("invalid-transition");
+      const next = {
+        ...current,
+        revision: revision + 1,
+        updatedAt: new Date().toISOString(),
+      };
+      if (action === "approve") next.stage = "merge-queue";
+      if (action === "revise") {
+        next.stage = "implement";
+        next.journalAttempt++;
+        next.roundTrips++;
+        next.candidateCommit = next.candidateDigest = next.patchId = null;
+      }
+      if (action === "withdraw") next.holdReason = "withdraw-pending";
+      if (action === "resume") next.holdReason = null;
+      entry.workflow = next;
+      changed();
+      return next;
+    },
     "task.retry": ({ id, expectedRetries, note, beyondLimit, confirm }) => {
       const entry = find(tasks, id);
       if (

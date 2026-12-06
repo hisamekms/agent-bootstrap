@@ -1706,6 +1706,32 @@ export class LocalGitIntegration {
       throw new GitIntegrationError("branch-collision");
   }
 
+  async updateTaskBranchBase(taskOwner: string, from: string, to: string) {
+    const ownerRef = this.#taskOwnerRef(taskOwner);
+    await this.#repository();
+    await this.#commit(to);
+    const matches = async (base: string) =>
+      (await this.#reference(ownerRef)) === base &&
+      (await this.#reference(this.#ref)) === base;
+    if (await matches(to)) return;
+    if (!(await matches(from))) throw new GitIntegrationError("stale-base");
+    await this.#git(["update-ref", "--stdin"], undefined, {
+      transaction: {
+        input: `start\noption no-deref\nupdate ${ownerRef} ${to} ${from}\nupdate ${this.#ref} ${to} ${from}\nprepare\n`,
+        validate: async () => {
+          if (!(await matches(from)))
+            throw new GitIntegrationError("stale-base");
+        },
+      },
+    });
+  }
+
+  async pinTaskCandidate(taskOwner: string, base: string, candidate: string) {
+    await this.assertTaskBranchBase(taskOwner, base);
+    await this.#commit(candidate);
+    await this.#pin(candidate);
+  }
+
   /** Move a direct private branch only if it still points to the recorded base. */
   async updateGoalBranch(from: string, to: string): Promise<void> {
     if (!privateBranch(this.#config.branch))
@@ -1757,11 +1783,25 @@ export class LocalGitIntegration {
   }
 
   /** Fetch a pinned private head and CAS only its corresponding local branch. */
-  async previewGoalExport(checkout: string, to: string | null) {
+  async previewGoalExport(
+    checkout: string,
+    to: string | null,
+    task?: { id: string; base: string; previous: readonly string[] },
+  ) {
     if (!privateBranch(this.#config.branch) || !isAbsolute(checkout))
       throw new GitIntegrationError("invalid-input");
     if (to === null) throw new GitIntegrationError("export-head-mismatch");
     const requireSourceHead = async () => {
+      if (task) {
+        await this.assertTaskBranchBase(task.id, task.base);
+        if (
+          (await this.#reference(
+            `refs/agent-bootstrap/candidates/${oid(to)}`,
+          )) !== to
+        )
+          throw new GitIntegrationError("export-head-mismatch");
+        return;
+      }
       const head = await this.head().catch((error: unknown) => {
         if (
           error instanceof GitIntegrationError &&
@@ -1784,7 +1824,9 @@ export class LocalGitIntegration {
       throw new GitIntegrationError("invalid-input");
     const from = await this.#reference(this.#ref, checkout);
     if (from !== to) await this.#requireBranchNotCheckedOut(checkout);
-    if (from !== null && from !== to) {
+    if (task && from !== null && from !== to && !task.previous.includes(from))
+      throw new GitIntegrationError("stale-base");
+    if (!task && from !== null && from !== to) {
       // The trusted source has the complete ancestry of 'to'. A local
       // object missing there cannot be its ancestor.
       const history = await this.#git([

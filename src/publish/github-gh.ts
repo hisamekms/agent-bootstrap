@@ -1,3 +1,4 @@
+import { pullRequestContentDigest } from "./pr-content.ts";
 import { execFile } from "node:child_process";
 import { accessSync, constants, realpathSync } from "node:fs";
 import { homedir } from "node:os";
@@ -560,19 +561,34 @@ export function githubGh(
       }
       return "deleted";
     },
-    async push(destination, head, expectedRemoteHead) {
+    async push(destination, head, expectedRemoteHead, options) {
       if (
         !headPattern.test(head) ||
         (expectedRemoteHead !== null && !headPattern.test(expectedRemoteHead))
       )
         throw new PublishError("publish-stale-head");
       if (
+        !options?.taskLease &&
         expectedRemoteHead &&
         !(await git(["merge-base", "--is-ancestor", expectedRemoteHead, head]))
           .ok
       )
         throw new PublishError("publish-non-fast-forward");
-      const result = await pushRef(destination, `${head}:${ref(destination)}`);
+      if (
+        options?.taskLease &&
+        (!validPublishRef(destination.branch) ||
+          !destination.branch.startsWith("ab/") ||
+          destination.branch === destination.base)
+      )
+        throw new PublishError("publish-destination-invalid");
+      const branchRef = ref(destination);
+      const result = await pushRef(
+        destination,
+        `${head}:${branchRef}`,
+        options?.taskLease
+          ? `${branchRef}:${expectedRemoteHead ?? ""}`
+          : undefined,
+      );
       if (!result.ok) {
         const rejected =
           /^!\t[^\t\n]+\t\[rejected\] \((?:non-fast-forward|fetch first)\)\r?$/m.test(
@@ -677,10 +693,16 @@ export function githubGh(
       output(await local(["update-ref", "--no-deref", ref, baseHead]), code);
       if (!(await isPinned())) throw new PublishError(code);
     },
-    async findPullRequest(destination, recoveringHead, afterPrNumber = 0) {
+    async findPullRequest(
+      destination,
+      recoveringHead,
+      afterPrNumber = 0,
+      options,
+    ) {
       const value = await listPullRequests(
         destination,
         recoveringHead ? "all" : "open",
+        options?.taskLookup,
       );
       const candidates = value.filter(
         (item) =>
@@ -689,7 +711,11 @@ export function githubGh(
       const candidate =
         candidates.find((item) => item.state === "OPEN") ??
         candidates.find((item) => item.headRefOid === recoveringHead);
-      return candidate ? pullRequest(candidate, destination, scan) : null;
+      return candidate
+        ? pullRequest(candidate, destination, scan, {
+            detectRetarget: options?.taskLookup === true,
+          })
+        : null;
     },
     async findOpenBranchPullRequest(destination) {
       await checkDestination(destination);
@@ -700,26 +726,80 @@ export function githubGh(
         : null;
     },
     async readPullRequest(destination, number, options) {
-      const pr = await pullRequest(
-        json(
+      const details = options?.taskDetails;
+      const raw = json(
+        output(
+          await gh([
+            "pr",
+            "view",
+            String(number),
+            ...repo(destination),
+            "--json",
+            details ? `${prFields},title,body,mergeCommit,mergedAt` : prFields,
+          ]),
+          "publish-pr-failed",
+        ),
+      );
+      const pr = await pullRequest(raw, destination, scan, options);
+      if (pr.number !== number) throw new PublishError("publish-pr-failed");
+      if (!details) return pr;
+      const row = raw as {
+        title?: unknown;
+        body?: unknown;
+        mergeCommit?: { oid?: unknown };
+        mergedAt?: unknown;
+      };
+      if (typeof row.title !== "string" || typeof row.body !== "string")
+        throw new PublishError("publish-pr-failed");
+      pr.contentDigest = pullRequestContentDigest(row.title, row.body);
+      if (pr.state === "merged") {
+        const commit = row.mergeCommit?.oid;
+        if (typeof commit !== "string" || !headPattern.test(commit))
+          throw new PublishError("publish-pr-failed");
+        const result = json(
           output(
             await gh([
-              "pr",
-              "view",
-              String(number),
-              ...repo(destination),
-              "--json",
-              prFields,
+              "api",
+              `repos/${destination.repository}/git/commits/${commit}`,
             ]),
-            "publish-pr-failed",
+            "publish-poll-failed",
           ),
-        ),
-        destination,
-        scan,
-        options,
-      );
-      if (pr.number !== number) throw new PublishError("publish-pr-failed");
+        ) as { sha?: unknown; parents?: { sha?: unknown }[] } | null;
+        const parent = result?.parents?.[0]?.sha;
+        if (
+          result?.sha !== commit ||
+          typeof parent !== "string" ||
+          !headPattern.test(parent)
+        )
+          throw new PublishError("publish-pr-failed");
+        if (
+          typeof row.mergedAt !== "string" ||
+          !Number.isFinite(Date.parse(row.mergedAt))
+        )
+          throw new PublishError("publish-pr-failed");
+        pr.mergedAt = row.mergedAt;
+        pr.mergeCommit = commit;
+        pr.mergeBase = parent;
+      }
       return pr;
+    },
+    async containsCommit(destination, ancestor, head) {
+      if (!headPattern.test(ancestor) || !headPattern.test(head))
+        throw new PublishError("publish-stale-head");
+      const result = json(
+        output(
+          await gh([
+            "api",
+            `repos/${destination.repository}/compare/${ancestor}...${head}?per_page=1`,
+          ]),
+          "publish-poll-failed",
+        ),
+      ) as { status?: unknown } | null;
+      if (result?.status === "ahead" || result?.status === "identical")
+        return true;
+      if (result?.status === "behind" || result?.status === "diverged")
+        return false;
+      throw new PublishError("publish-poll-failed");
     },
     async openPullRequest(destination, title, body) {
       output(
@@ -732,6 +812,23 @@ export function githubGh(
             destination.branch,
             "--base",
             destination.base,
+            `--title=${title}`,
+            "--body-file",
+            "-",
+          ],
+          body,
+        ),
+        "publish-pr-failed",
+      );
+    },
+    async updatePullRequest(destination, number, title, body) {
+      output(
+        await gh(
+          [
+            "pr",
+            "edit",
+            String(number),
+            ...repo(destination),
             `--title=${title}`,
             "--body-file",
             "-",

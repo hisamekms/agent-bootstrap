@@ -244,7 +244,13 @@ type WorkflowEvent =
   | "check.run-finished"
   | "task.verification-pinned"
   | "task.stage-started"
-  | "task.stage-changed";
+  | "task.stage-changed"
+  | "task.operator-action"
+  | "task.publish-authorized"
+  | "task.publish-result"
+  | "task.publish-ready"
+  | "task.merge-ready"
+  | "task.base-updated";
 
 export interface WorkflowAudit {
   at: string;
@@ -285,7 +291,7 @@ export function goalWorkflow(db: Connection, goalId: string): Workflow {
 }
 
 // Interim rule. PR 5 replaces it with an explicit "complete" decision that
-// accounts for pending proposals and Goals whose Tasks were all withdrawn.
+// verifies evidence for every acceptance criterion.
 export function completeV2Goal(
   db: Connection,
   audit: WorkflowAudit,
@@ -298,6 +304,8 @@ export function completeV2Goal(
     JOIN goal_workflows AS w ON w.goal_id = g.id AND w.workflow = 'v2'
     WHERE g.id = ?1 AND g.status = 'active'
       AND EXISTS (SELECT 1 FROM task_stages WHERE goal_id = ?1 AND stage = 'done')
+      AND NOT EXISTS (SELECT 1 FROM proposals WHERE kind = 'task' AND status = 'pending'
+        AND json_extract(content_json, '$.goalId') = ?1)
       AND NOT EXISTS (
         SELECT 1 FROM task_stages WHERE goal_id = ?1 AND stage NOT IN (${terminalStageList})
       )`,
@@ -717,6 +725,29 @@ export function v2Task(db: Connection, taskId: string): V2Task | null {
     FROM task_stages WHERE task_id = ?`,
     )
     .get(taskId);
+}
+
+export function v2MergeApproval(db: Connection, state: V2Task) {
+  if (state.stage !== "merge-queue" || !state.prNumber) return null;
+  return db
+    .query<{ id: string; ready: number }>(
+      `SELECT a.id, EXISTS (
+       SELECT 1 FROM events r WHERE r.subject_id = a.subject_id
+        AND r.kind = 'task.merge-ready' AND json_extract(r.data, '$.approvalId') = a.id
+     ) AS ready FROM events a
+     WHERE a.subject_id = ? AND a.kind = 'task.operator-action'
+       AND json_extract(a.data, '$.action') = 'approve'
+       AND json_extract(a.data, '$.head') = ?
+       AND json_extract(a.data, '$.base') = ?
+       AND json_extract(a.data, '$.prNumber') = ?
+     ORDER BY a.rowid DESC LIMIT 1`,
+    )
+    .get(
+      state.taskId,
+      state.candidateCommit,
+      state.baseMainCommit,
+      state.prNumber,
+    );
 }
 
 function firstV2Tasks() {

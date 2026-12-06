@@ -1783,7 +1783,7 @@ test("Concierge actions are a private local.json grant only", () => {
   assert.equal(mergeConfig(base, undefined, base).config.concierge, undefined);
 });
 
-test("workflow is private and this build accepts only v1", () => {
+test("workflow is private and supports v1 and v2", () => {
   const config = { version: 1, workflow: "v1" };
   assert.equal(parseConfig(config, "local").workflow, "v1");
   for (const layer of ["user", "approved"] as const)
@@ -1791,9 +1791,9 @@ test("workflow is private and this build accepts only v1", () => {
       () => parseConfig(config, layer),
       /workflow.*Allowed only in private local\.json/,
     );
-  assert.throws(
-    () => parseConfig({ ...config, workflow: "v2" }, "local"),
-    /workflow v2 is not available in this build/,
+  assert.equal(
+    parseConfig({ ...config, workflow: "v2" }, "local").workflow,
+    "v2",
   );
   assert.throws(
     () => parseConfig({ ...config, workflow: "v3" }, "local"),

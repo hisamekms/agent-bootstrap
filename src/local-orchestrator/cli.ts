@@ -10,6 +10,7 @@ import {
   goalPrOpenGuidance,
   goalPublishConfirmation,
 } from "../publish/protocol.ts";
+import { taskReviewAction } from "./operator-api.ts";
 import { GoalPublisher } from "../publish/goals.ts";
 import { githubGh } from "../publish/github-gh.ts";
 import {
@@ -143,6 +144,8 @@ const usage = `Usage: bun run src/local-orchestrator/cli.ts [--db <path>] [--tar
   status
   inbox [--all] [--json]
   watch
+  task-review <taskId> <approve|revise|withdraw> [note]
+  task-resume <taskId>
   retry-task <taskId>  (up to ${MAX_TASK_RETRIES} regular retries per Task)
   update-goal-base <goalId>
   discard-goal <goalId>
@@ -174,6 +177,13 @@ type Command =
   | AnalysisCommand
   | { kind: "proposals"; status?: ProposalStatus }
   | { kind: "show"; id: string }
+  | { kind: "task-resume"; id: string }
+  | {
+      kind: "task-review";
+      id: string;
+      action: "approve" | "revise" | "withdraw";
+      note?: string;
+    }
   | {
       kind:
         | "show-execution"
@@ -293,6 +303,17 @@ function parseCommand([kind, ...args]: readonly string[]): Command {
       if (args.length === 2 && args[0] === "--status")
         return { kind, status: oneOf(args[1], statuses) };
       break;
+    case "task-review": {
+      const action = oneOf(args[1], ["approve", "revise", "withdraw"] as const);
+      if (args.length !== (action === "revise" ? 3 : 2)) break;
+      return {
+        kind,
+        id: identifier(args[0]),
+        action,
+        ...(args[2] !== undefined && { note: args[2] }),
+      };
+    }
+    case "task-resume":
     case "show":
     case "show-execution":
     case "retry-task":
@@ -750,6 +771,31 @@ async function execute(
       io.stdout.write(`Exported ${branch} into the operator checkout.\n`);
       return 0;
     }
+    case "task-review":
+    case "task-resume": {
+      const state = store.v2Task(command.id);
+      if (!state) return refuse(io, "not-found");
+      const action = command.kind === "task-review" ? command.action : "resume";
+      await writeCheckedJson({ action, ...state });
+      const phrase = `task-${action} ${command.id} ${state.revision}`;
+      if ((await io.prompt(`Type "${phrase}" to confirm: `)) !== phrase)
+        return refuse(io, "Confirmation did not match. Operation cancelled.");
+      const reply = await taskReviewAction(
+        store,
+        {
+          id: state.taskId,
+          revision: state.revision,
+          action,
+          ...(command.kind === "task-review" &&
+            command.note !== undefined && { note: command.note }),
+        },
+        "cli",
+        scan,
+      );
+      if ("error" in reply) return refuse(io, reply.error.code);
+      await writeCheckedJson(reply.result);
+      return 0;
+    }
     case "retry-task": {
       const task = store.getTask(command.id);
       if (!task) return refuse(io, "Task was not found.");
@@ -920,6 +966,7 @@ async function execute(
         }
         const task = store.getTask(command.id);
         if (task) {
+          const workflow = store.v2TaskOperatorView(task.id);
           const usage = store.taskUsage(task.id);
           const failure =
             task.status === "failed"
@@ -955,6 +1002,7 @@ async function execute(
             }
           await writeCheckedJson({
             ...task,
+            ...(workflow && { workflow }),
             ...usage,
             ...(hostChecks.length && { hostChecks }),
             ...(hostCheckJob && { hostCheckJob }),
@@ -1232,6 +1280,8 @@ export async function runCli(
       "policy-task",
       "reconcile",
       "retry-task",
+      "task-review",
+      "task-resume",
       "update-goal-base",
       "discard-goal",
       "export-goal-branch",

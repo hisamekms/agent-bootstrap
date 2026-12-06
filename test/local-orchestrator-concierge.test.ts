@@ -1747,7 +1747,7 @@ test("Concierge drains the active Planner and cancels only session-owned queued 
 for (const drainTimesOut of [false, true])
   test(
     drainTimesOut
-      ? "Concierge leaves the v2 session active when the Worker drain times out"
+      ? "Concierge closes a v2 session after a timed-out drain finishes"
       : "Concierge keeps its v2 session active until the Worker drains",
     { timeout: 15_000 },
     async (t) => {
@@ -1785,7 +1785,9 @@ for (const drainTimesOut of [false, true])
         const running = startConcierge(
           {
             store,
-            config: { version: 1 },
+            config: { version: 1, publish: { enabled: true } },
+            createLiveBase: ({ publish: _publish, ...liveOptions }) =>
+              new LiveBase(liveOptions),
             baseImage: ALPINE_3_23.reference,
             auth,
             install,
@@ -1889,6 +1891,10 @@ for (const drainTimesOut of [false, true])
                   .find(({ kind }) => kind === "concierge.drain-pending")?.data,
                 { code: "concierge-drain-pending" },
               );
+              finish.resolve();
+              await runnerDrain;
+              assert.equal(other.isActiveConciergeSession(sessionId), false);
+              assert.equal(other.getExecution(id)?.status, "failed");
               return;
             }
             finish.resolve();

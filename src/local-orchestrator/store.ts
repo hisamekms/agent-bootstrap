@@ -1,3 +1,4 @@
+import { containsCredentialToken } from "../outbound-screen.ts";
 import { decide } from "./conductor.ts";
 import type { ResolvedChecks } from "./checks.ts";
 import { goalAcceptanceTask, type NextTaskSource } from "./next-task.ts";
@@ -16,6 +17,7 @@ import {
   terminalStageTrigger,
   transitionV2Task,
   v2Task,
+  v2MergeApproval,
   workflowSchema,
   type V2TaskChange,
   type Workflow,
@@ -2388,43 +2390,166 @@ export class OrchestratorStore {
     );
   }
 
+  v2TaskOperatorView(taskId: string) {
+    return this.workflowRead((db) => {
+      const state = v2Task(db, this.#taskId(identifier(taskId)));
+      return (
+        state && {
+          ...state,
+          ...(state.stage === "merge-queue" && {
+            mergeReady:
+              !state.holdReason && v2MergeApproval(db, state)?.ready === 1,
+          }),
+        }
+      );
+    });
+  }
+
   transitionV2Task(taskId: string, revision: number, change: V2TaskChange) {
     return this.workflowWrite((db, audit) =>
       transitionV2Task(db, audit, taskId, revision, change),
     );
   }
 
-  resumeV2Task(taskId: string, revision: number) {
+  v2OperatorNote(taskId: string) {
+    return this.workflowRead(
+      (db) =>
+        db
+          .query<{ note: string }>(
+            "SELECT note FROM task_retry_notes WHERE task_id = ? ORDER BY attempt DESC LIMIT 1",
+          )
+          .get(taskId)?.note,
+    );
+  }
+
+  operatorV2TaskAction(
+    taskId: string,
+    revision: number,
+    action: "approve" | "revise" | "withdraw" | "resume",
+    channel: unknown,
+    note?: string,
+  ) {
+    if (channel !== "cli" && channel !== "operator-ui")
+      throw new OrchestratorStoreError("approval-forbidden");
+    oneOf(action, ["approve", "revise", "withdraw", "resume"] as const);
+    if (action === "revise") {
+      const instruction = validateRetryNote(note);
+      if (!instruction) throw new OrchestratorStoreError("retry-note-invalid");
+      if (
+        builtInCredentialMatch(instruction) ||
+        containsCredentialToken(instruction)
+      )
+        throw new OrchestratorStoreError("retry-note-credential");
+    } else if (note !== undefined) throw new ContractError();
     return this.workflowWrite((db, audit) => {
       const task = taskRecord(required(this.#task(identifier(taskId))));
-      if (goalWorkflow(db, task.goalId) !== "v2")
-        throw new OrchestratorStoreError("invalid-transition");
-      const current = v2Task(db, task.id);
-      if (!current || current.revision !== revision) return null;
+      const state = v2Task(db, task.id);
       if (
-        !current.holdReason ||
-        current.stage === "done" ||
-        current.stage === "withdrawn"
+        !state ||
+        state.revision !== revision ||
+        state.stage === "done" ||
+        state.stage === "withdrawn" ||
+        state.holdReason === "withdraw-pending" ||
+        this.#hostCheckJob()
       )
         throw new OrchestratorStoreError("invalid-transition");
-      const { stage, reason } = decide(
-        current,
-        { type: "operator-resume" },
+      if (
+        (action === "approve" || action === "revise") &&
+        (state.stage !== "human-review" ||
+          state.holdReason ||
+          !state.prNumber ||
+          !db
+            .query(
+              `SELECT 1 FROM events WHERE subject_id = ? AND kind = 'task.publish-ready'
+             AND json_extract(data, '$.head') = ? AND json_extract(data, '$.number') = ?
+               AND json_extract(data, '$.base') = ?`,
+            )
+            .get(
+              task.id,
+              state.candidateCommit,
+              state.prNumber,
+              state.baseMainCommit,
+            ))
+      )
+        throw new OrchestratorStoreError("invalid-transition");
+      if (action === "resume" && !state.holdReason)
+        throw new OrchestratorStoreError("invalid-transition");
+      audit.append("task.operator-action", "task", task.id, {
+        action,
+        answerer: { kind: "human" },
+        origin: channel,
+        revision,
+        head: state.candidateCommit,
+        base: state.baseMainCommit,
+        prNumber: state.prNumber,
+        ...(note !== undefined && { instructionDigest: contentDigest(note) }),
+      });
+      if (note !== undefined)
+        db.query(
+          "INSERT INTO task_retry_notes (task_id, attempt, note) VALUES (?, ?, ?)",
+        ).run(task.id, state.journalAttempt + 1, note);
+      if (action === "resume") return this.#resumeV2Task(db, audit, state);
+      if (action === "withdraw")
+        return transitionV2Task(db, audit, task.id, revision, {
+          stage: state.stage,
+          reason: "operator-withdraw",
+          holdReason: "withdraw-pending",
+        });
+      const result = decide(
+        state,
+        { type: action === "approve" ? "operator-approve" : "operator-revise" },
         task.content.budgets,
       );
-      const rerun =
-        stage === "implement" || stage === "check" || stage === "ai-review";
       return transitionV2Task(db, audit, task.id, revision, {
-        stage,
-        reason,
-        holdReason: null,
-        ...(rerun && { journalAttempt: current.journalAttempt + 1 }),
-        ...(stage === "implement" && {
+        stage: result.stage,
+        reason: result.reason,
+        holdReason: result.hold ?? null,
+        roundTrips: state.roundTrips + result.roundTripDelta,
+        ...(action === "revise" && {
+          journalAttempt: state.journalAttempt + 1,
           candidateCommit: null,
           candidateDigest: null,
           patchId: null,
         }),
       });
+    });
+  }
+
+  resumeV2Task(taskId: string, revision: number, channel: unknown) {
+    return this.operatorV2TaskAction(taskId, revision, "resume", channel);
+  }
+
+  #resumeV2Task(
+    db: Connection,
+    audit: WorkflowAudit,
+    current: NonNullable<ReturnType<typeof v2Task>>,
+  ) {
+    const { stage, taskId, revision } = current;
+    if (
+      db
+        .query(
+          `SELECT 1 FROM events WHERE subject_id = ? AND kind = 'task.operator-action'
+       AND json_extract(data, '$.action') = 'withdraw'`,
+        )
+        .get(taskId)
+    )
+      return transitionV2Task(db, audit, taskId, revision, {
+        stage,
+        reason: "operator-resume",
+        holdReason: "withdraw-pending",
+      });
+    const rerun =
+      stage === "implement" || stage === "check" || stage === "ai-review";
+    return transitionV2Task(db, audit, taskId, revision, {
+      stage,
+      reason: "operator-resume",
+      holdReason: null,
+      ...(rerun && { journalAttempt: current.journalAttempt + 1 }),
+      ...(stage === "implement" && {
+        candidateCommit: null,
+        candidateDigest: null,
+        patchId: null,
+      }),
     });
   }
 
@@ -6835,11 +6960,25 @@ export class OrchestratorStore {
     changes: readonly ScopeChange[],
     facts: ScopeGrowthFacts,
     diffSize?: DiffSize,
-    options?: { v2: true },
+    options?: { v2: true; rebased?: true },
   ) {
     return this.#write((at) => {
       const task = taskRecord(required(this.#task(taskId)));
-      if (!this.#taskImplementing(task, options))
+      const state = options?.rebased ? v2Task(this.#db, task.id) : null;
+      const checkingRebase =
+        state?.stage === "check" &&
+        !state.holdReason &&
+        state.baseMainCommit === pin.base &&
+        state.candidateCommit === pin.candidate &&
+        state.candidateDigest === pin.digest &&
+        this.#goal(task.goalId)?.status === "active" &&
+        this.#db
+          .query(
+            `SELECT 1 FROM events WHERE subject_id = ? AND kind = 'task.base-updated'
+          AND json_extract(data, '$.base') = ? AND json_extract(data, '$.head') = ?`,
+          )
+          .get(task.id, pin.base, pin.candidate) !== null;
+      if (!checkingRebase && !this.#taskImplementing(task, options))
         throw new OrchestratorStoreError("invalid-transition");
       const { grants, denied } = this.#classifyScopeCandidate(
         task,
@@ -14557,9 +14696,16 @@ ${result.tail}`,
                  0, 'all-tasks-withdrawn', NULL, 0, 0, NULL, NULL
           FROM goal_workflows w JOIN goals g ON g.id = w.goal_id
           JOIN task_stages s ON s.goal_id = w.goal_id
-          WHERE w.workflow = 'v2'
+          WHERE w.workflow = 'v2' AND g.status = 'active'
           GROUP BY w.goal_id
           HAVING count(*) FILTER (WHERE s.stage <> 'withdrawn') = 0
+          UNION ALL
+          SELECT 'goal-v2-held', p.id, p.created_at, g.id, NULL,
+                 p.id, NULL, json_extract(g.content_json, '$.title'),
+                 0, 'pending-task-proposal', NULL, 0, 0, NULL, NULL
+          FROM proposals p JOIN goals g ON g.id = json_extract(p.content_json, '$.goalId')
+          JOIN goal_workflows w ON w.goal_id = g.id AND w.workflow = 'v2'
+          WHERE p.kind = 'task' AND p.status = 'pending' AND g.status = 'active'
           UNION ALL
           SELECT 'goal-completed', g.id, coalesce((
                    SELECT e.at FROM events AS e WHERE e.subject_id = g.id

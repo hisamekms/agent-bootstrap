@@ -319,7 +319,7 @@ function boundedText(value: string, bytes: number) {
   return `${prefix.trimEnd()}…`;
 }
 
-function lockPublisher(directory: string) {
+export function lockPublisher(directory: string) {
   // This lock database has its own writer slot. It does not hold the Goal
   // journal's writer across subprocesses, and SQLite releases it on exit.
   const path = join(directory, "publish.lock.db");

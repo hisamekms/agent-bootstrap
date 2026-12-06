@@ -157,6 +157,7 @@ interface OperatorApiOptions extends InboxSource {
   restartConcierge?: () => RestartError | undefined;
   memoryLifetimeHandoffDue?: () => HandoffDue | undefined;
   environment?: WorkplaceEnvironment;
+  taskPublisher?: { wake(): void };
   publisher?: Pick<GoalPublisher, "publish"> &
     Partial<
       Pick<
@@ -430,6 +431,7 @@ const maxTerminalInputBytes = 16 * 1024;
 const maxDraftCharacters = 2000;
 const shutdownBlockedMethods = new Set([
   "task.retry",
+  "task.review",
   "task.withdraw",
   "task.supersede",
   "hostCheck.clearInterrupted",
@@ -970,6 +972,50 @@ export async function operatorAction(
         ? "read-failed"
         : "write-failed",
     );
+  }
+}
+
+export async function taskReviewAction(
+  store: OrchestratorStore,
+  params: unknown,
+  channel: unknown,
+  scan: CredentialScanner = builtInCredentialScanner,
+): Promise<Reply> {
+  try {
+    if (channel !== "cli" && channel !== "operator-ui")
+      return failure("approval-forbidden");
+    const { id, action, note, revision } = fields(params, [
+      "id",
+      "action",
+      "note",
+      "revision",
+    ]);
+    const choice = oneOf(action, [
+      "approve",
+      "revise",
+      "withdraw",
+      "resume",
+    ] as const);
+    if (note !== undefined && choice !== "revise") throw new ContractError();
+    const instruction =
+      choice === "revise" ? validateRetryNote(note) : undefined;
+    if (choice === "revise" && !instruction) throw new ContractError();
+    if (instruction !== undefined) await scan(instruction);
+    return {
+      result: store.operatorV2TaskAction(
+        identifier(id),
+        integer(revision, 0, Number.MAX_SAFE_INTEGER),
+        choice,
+        channel,
+        instruction,
+      ),
+    };
+  } catch (error) {
+    if (error instanceof OrchestratorStoreError) return failure(error.code);
+    if (error instanceof ContractError) return failure("invalid-params");
+    if (error instanceof ClaudeRunError && error.code === "credential-leak")
+      return failure("credential-leak");
+    return failure("write-failed");
   }
 }
 
@@ -1685,6 +1731,16 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
         case "goal.export":
         case "goal.updateBase":
           return operatorAction(store, stateDirectory, method, params, options);
+        case "task.review": {
+          const reply = await taskReviewAction(
+            store,
+            params,
+            "operator-ui",
+            scan,
+          );
+          if ("result" in reply) options.taskPublisher?.wake();
+          return reply;
+        }
         case "goal.publish":
         case "goal.completeAfterMerge":
         case "goal.setAutoMerge":
