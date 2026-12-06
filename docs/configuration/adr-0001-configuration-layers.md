@@ -60,25 +60,28 @@ using the same user state directory. For example:
 
 `slots` accepts 1 through 8 and defaults to 1. Slot 0 keeps the existing
 `vm-job.sqlite` path. Optional positive integer `memoryMiB` and `cpus` cap
-the sum of the declared profile resources for jobs holding slots. Each job
-must declare every resource with a cap. With no caps, the pool uses the slot
-count alone for admission. Doctor reports the configured count and the
-observed state of each slot. A launcher exit frees its slot and budget.
-Stop older launchers before enabling multiple slots. Older versions only
-coordinate through slot 0.
+the sum of the declared profile resources for jobs sharing the pool. A
+shared job must declare every capped resource; otherwise the launcher
+reports a configuration error. With no caps, the slot count alone limits
+admission. Doctor reports the configured count, each slot's state, and any
+retired slot above the count that a job still holds. A launcher exit frees
+its slot and budget. Stop older launchers before enabling multiple slots,
+because older versions only coordinate through slot 0. An unsafe lock file
+(not a regular file owned by the user with mode 0600 and one link) stops
+admission with its path and the fix.
 
-The audited volume shell uses the pool with its Concierge profile weight.
-Scheduled tasks, Concierge boot and host checks currently share one
-acquisition callback that reserves the entire pool. That callback uses the
-maximum declared resource in the runtime catalog for each capped dimension.
-Set a `profileResources.base` override for every capped dimension because
-the base profile otherwise uses backend defaults. Legacy standalone callers
-without a profile weight run exclusively with slot-only configuration. With
-a budget they need a declared weight to start. Targets that use host checks
-require slot-only configuration because target-owned tooling has no declared
-sandbox profile. Host-check recovery can
-reserve the pool despite a durable host-check block, which otherwise
-prevents admission across all targets until cleared.
+A VM job is exclusive unless its caller asks for a shared slot. An exclusive
+job holds every slot, runs alone and is not checked against the budget.
+Exclusive acquisition therefore creates `vm-job-1.sqlite` through
+`vm-job-7.sqlite` and `vm-job-admission.sqlite` even with one configured
+slot. Only the audited volume shell shares the pool today, weighted by its
+Concierge profile. Host checks, Concierge boot, ActorRunner and Conductor
+share one acquisition callback, so scheduled work still runs one VM at a
+time until it gets its own weighted callback. Standalone commands (sandbox
+shell, environment checks, the secret test and profile builds) also stay
+exclusive. Host-check recovery can reserve the pool despite a durable
+host-check block, which otherwise prevents admission across all targets
+until cleared.
 
 The budget covers jobs holding leases. Concierge releases its boot lease
 when the terminal is ready, and research uses its existing pool. Those VMs
@@ -94,7 +97,8 @@ Encrypted mounts retain their own lease checks. Egress policy and audit identity
 gateway listeners use OS-assigned loopback ports. Secret-file delivery uses
 a private Unix socket per delivery, and credential placeholders are passed
 to individual sandbox creates. Scheduled jobs that exercise these credential
-paths keep the exclusive lease while their shared callback is in use.
+paths keep the exclusive lease while their shared callback is in use. A
+shared start waits up to 1.5 seconds for another launcher's admission probe.
 See [D16](../local-orchestrator/adr-0006-five-stage-workflow.md#d16-vm-の枠を複数にする)
 for the independent review and real-VM evidence required to widen
 concurrency.
