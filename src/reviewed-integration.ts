@@ -25,6 +25,7 @@ import {
 import type { HostService } from "./egress-policy.ts";
 import {
   CANDIDATE_COMMIT_MESSAGE_LIMIT,
+  GitIntegrationError,
   type LocalGitIntegration,
   type PreparedWorkspace,
   type TreeChange,
@@ -1778,9 +1779,20 @@ export class ReviewedIntegration {
           ?.cleanupFailed
           ? "unknown"
           : "complete";
-        await append({ kind: "candidate.failed", cleanup });
+        const runtimeCode =
+          error instanceof GitIntegrationError &&
+          /^[a-z][a-z0-9-]{0,47}$/.test(error.code)
+            ? error.code
+            : undefined;
+        await append({
+          kind: "candidate.failed",
+          cleanup,
+          ...(runtimeCode && { runtimeCode }),
+        });
         await this.#denyWorker(append, "collection-failed");
-        throw new Error("Could not create a review candidate");
+        throw new Error(
+          `Could not create a review candidate${runtimeCode ? ` (${runtimeCode})` : ""}`,
+        );
       }
       await this.#plan.scanCandidate?.(diff);
       const pin = { base, candidate, digest: sha256(diff) };

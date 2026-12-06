@@ -77,6 +77,8 @@ export interface LocalGitIntegrationConfig {
 
 const fileLimit = 256 * 1024;
 const outputLimit = 1024 * 1024;
+/** Largest candidate diff the host builds for review and verification. */
+export const CANDIDATE_DIFF_MAX_BYTES = 64 * 1024 * 1024;
 export const blobPrefixLimit = 8 * 1024 * 1024;
 const oidPattern = /^[a-f0-9]{40}$/;
 const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -675,6 +677,8 @@ export class LocalGitIntegration {
       allowExitOne?: boolean;
       rejectStderr?: boolean;
       transaction?: { input: string; validate: () => Promise<void> };
+      maxBuffer?: number;
+      timeout?: number;
     } = {},
   ): Promise<Buffer> {
     const { allowExitOne, rejectStderr, transaction } = options;
@@ -692,9 +696,9 @@ export class LocalGitIntegration {
         {
           cwd: this.#config.repository,
           env: gitEnv,
-          timeout: 10_000,
+          timeout: options.timeout ?? 10_000,
           killSignal: "SIGKILL",
-          maxBuffer: outputLimit,
+          maxBuffer: options.maxBuffer ?? outputLimit,
           encoding: "buffer",
         },
         (error, stdout, stderr) => {
@@ -1669,23 +1673,30 @@ export class LocalGitIntegration {
     oid(candidate);
     await this.#repository();
     await this.#candidate(base, candidate, expectation);
-    return this.#git([
-      "-c",
-      `attr.tree=${emptyTree}`,
-      "-c",
-      "core.quotePath=true",
-      "diff",
-      "--no-ext-diff",
-      "--no-textconv",
-      "--no-renames",
-      "--no-color",
-      "--text",
-      "--full-index",
-      "--src-prefix=a/",
-      "--dst-prefix=b/",
-      base,
-      candidate,
-    ]);
+    // Reviewers read large changes from checkouts, so the candidate diff is
+    // bounded by the collected change limits rather than the 1 MiB git
+    // output cap.
+    return this.#git(
+      [
+        "-c",
+        `attr.tree=${emptyTree}`,
+        "-c",
+        "core.quotePath=true",
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--no-color",
+        "--text",
+        "--full-index",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        base,
+        candidate,
+      ],
+      undefined,
+      { maxBuffer: CANDIDATE_DIFF_MAX_BYTES, timeout: 60_000 },
+    );
   }
 
   async advance(
