@@ -7,6 +7,8 @@ import test from "node:test";
 import { seed } from "../spike/m3/integration-smoke.ts";
 import { SqliteAudit } from "../src/audit.ts";
 import type { EgressPolicy } from "../src/egress-policy.ts";
+import { writeWorkspaceTar } from "../src/oci-image.ts";
+import { EXECUTOR_PROGRESS_PATH } from "../src/local-orchestrator/feedback-bundle.ts";
 import { LocalGitIntegration } from "../src/git-integration.ts";
 import { IntegrationJournal } from "../src/integration-journal.ts";
 import {
@@ -916,4 +918,54 @@ test("verification must be configured unless the caller explicitly opts out", as
   await flow.decide(pin, "approve");
   await assert.rejects(flow.integrate(), /Verification is not configured/);
   assert.equal(await git.head(), pin.base);
+});
+
+test("checkpoint inspection screens changed files with the built-in scanner", async (t) => {
+  const { git, journal, plan, host } = await fixture(t);
+  const tree = writeWorkspaceTar([
+    {
+      path: "hello.txt",
+      type: "file",
+      mode: 0o644,
+      linkname: "",
+      data: Buffer.from(["sk", "ant", "fixture".repeat(5)].join("-")),
+    },
+    {
+      path: EXECUTOR_PROGRESS_PATH,
+      type: "file",
+      mode: 0o644,
+      linkname: "",
+      data: Buffer.from(
+        JSON.stringify({ verified: "", remaining: "", next: "Continue" }),
+      ),
+    },
+  ]);
+  const integration = new ReviewedIntegration(
+    git,
+    {
+      runReviewer: host.runReviewer.bind(host),
+      runVerification: host.runVerification.bind(host),
+      async runWorker(_plan, id, _context, options) {
+        assert.ok(options?.inspectWorkerTree);
+        await options.inspectWorkerTree(tree);
+        return { id: id!, outcome: "ok", artifacts: { files: [], tree } };
+      },
+    },
+    journal,
+    {
+      worker: plan.worker,
+      reviewer: plan.reviewer,
+      allowUnverified: true,
+      tree: {},
+      executorCheckpoint: {
+        previous: () => undefined,
+        authorize: () => assert.fail("Should refuse the checkpoint"),
+        save: () => assert.fail("Should refuse the checkpoint"),
+        withhold() {},
+      },
+    },
+  );
+  await assert.rejects(integration.prepareCandidate(), {
+    code: "credential-leak",
+  });
 });

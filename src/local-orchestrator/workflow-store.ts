@@ -1,3 +1,7 @@
+import {
+  EXECUTOR_PROGRESS_FRAME_MAX_BYTES,
+  type FeedbackBundleInput,
+} from "./feedback-bundle.ts";
 import type {
   CheckApprovalBinding,
   pinnedCheckConfiguration,
@@ -250,6 +254,20 @@ type WorkflowEvent =
   | "task.check-approval-required"
   | "task.check-config-invalid"
   | "task.check-feedback"
+  | "task.feedback-authorized"
+  | "task.feedback-withheld"
+  | "task.feedback-carried"
+  | "task.review-feedback"
+  | "task.checkpoint-authorized"
+  | "task.checkpoint-saved"
+  | "task.progress-authorized"
+  | "task.progress-dropped"
+  | "task.work-session-reset-requested"
+  | "task.work-session-reset"
+  | "task.progress-withheld"
+  | "task.work-session-authorized"
+  | "task.work-session-capture"
+  | "task.work-session-withheld"
   | "task.checks-passed"
   | "task.verification-pinned"
   | "task.stage-started"
@@ -843,7 +861,81 @@ export const checkEvidenceSchema = `
     data TEXT NOT NULL CHECK (json_valid(data) AND length(CAST(data AS BLOB)) <= ${maxCheckEvidenceBytes}),
     PRIMARY KEY (task_id, revision, kind)
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS v2_executor_checkpoints (
+    task_id TEXT NOT NULL REFERENCES task_stages(task_id),
+    attempt INTEGER NOT NULL,
+    revision INTEGER NOT NULL,
+    base TEXT NOT NULL,
+    commit_oid TEXT NOT NULL,
+    note TEXT CHECK (length(CAST(note AS BLOB)) <= ${EXECUTOR_PROGRESS_FRAME_MAX_BYTES}),
+    PRIMARY KEY (task_id, attempt)
+  ) STRICT;
 `;
+
+export interface ExecutorCheckpoint {
+  readonly attempt: number;
+  readonly commit: string;
+  readonly note: string | null;
+}
+
+export const MAX_EXECUTOR_CHECKPOINTS_PER_ROUND = 8;
+export const MAX_V2_JOURNAL_ATTEMPT = 63;
+
+export function v2ImplementationRoundStart(db: Connection, state: V2Task) {
+  return (
+    db
+      .query<{ revision: number }>(
+        `
+    SELECT json_extract(data, '$.revision') AS revision FROM events
+    WHERE kind = 'task.stage-changed' AND subject_kind = 'task' AND subject_id = ?
+      AND json_extract(data, '$.to') = 'implement'
+      AND (json_extract(data, '$.from') IS NOT 'implement'
+        OR json_extract(data, '$.reason') = 'candidate-rejected')
+    ORDER BY rowid DESC LIMIT 1
+  `,
+      )
+      .get(state.taskId)?.revision ?? 0
+  );
+}
+
+export function v2ExecutorCheckpoint(db: Connection, state: V2Task) {
+  if (state.stage !== "implement") return null;
+  return db
+    .query<ExecutorCheckpoint & { count: number }>(
+      `SELECT attempt, commit_oid AS "commit", note, count(*) OVER () AS count
+       FROM v2_executor_checkpoints
+       WHERE task_id = ? AND base = ? AND revision BETWEEN ? AND ?
+       ORDER BY attempt DESC LIMIT 1`,
+    )
+    .get(
+      state.taskId,
+      state.baseMainCommit,
+      v2ImplementationRoundStart(db, state),
+      state.revision,
+    );
+}
+
+export function saveExecutorCheckpoint(
+  db: Connection,
+  audit: WorkflowAudit,
+  state: V2Task,
+  commit: string,
+  note: string | null,
+) {
+  audit.append("task.checkpoint-saved", "task", state.taskId, {
+    attempt: state.journalAttempt,
+    commit,
+    noteBytes: note === null ? 0 : Buffer.byteLength(note),
+  });
+  db.query("INSERT INTO v2_executor_checkpoints VALUES (?, ?, ?, ?, ?, ?)").run(
+    state.taskId,
+    state.journalAttempt,
+    state.revision,
+    state.baseMainCommit,
+    commit,
+    note,
+  );
+}
 
 export function saveV2CheckEvidence(
   db: Connection,
@@ -874,7 +966,111 @@ function v2CheckEvidence(
 }
 
 export function v2CheckFeedback(db: Connection, state: V2Task) {
-  return v2CheckEvidence(db, state, "feedback")?.notes as string | undefined;
+  // Checkpoints, interrupts, and holds can advance the stage revision inside
+  // the same implementation round. The original candidate still binds feedback.
+  const latest =
+    state.stage === "implement"
+      ? db
+          .query<{ revision: number }>(
+            `
+      SELECT revision FROM v2_check_evidence
+      WHERE task_id = ? AND kind = 'feedback' AND revision BETWEEN ? AND ?
+      ORDER BY revision DESC LIMIT 1
+    `,
+          )
+          .get(
+            state.taskId,
+            v2ImplementationRoundStart(db, state),
+            state.revision,
+          )?.revision
+      : undefined;
+  const currentRevision = latest ?? state.revision;
+  const current = v2CheckEvidence(
+    db,
+    { ...state, revision: currentRevision },
+    "feedback",
+  );
+  const revision =
+    Number.isSafeInteger(current?.fromRevision) &&
+    current.fromRevision >= 0 &&
+    current.fromRevision < currentRevision
+      ? (current.fromRevision as number)
+      : currentRevision;
+  const evidence =
+    revision === currentRevision
+      ? current
+      : v2CheckEvidence(db, { ...state, revision }, "feedback");
+  if (!evidence && state.stage === "implement" && state.candidateCommit) {
+    const start = v2ImplementationRoundStart(db, state);
+    const rejection = db
+      .query(
+        `
+      SELECT 1 FROM events WHERE kind = 'task.stage-changed'
+        AND subject_kind = 'task' AND subject_id = ?
+        AND json_extract(data, '$.revision') = ?
+        AND json_extract(data, '$.reason') = 'reject-checks'
+        AND json_extract(data, '$.candidate') = ?
+        AND json_extract(data, '$.candidateDigest') = ?
+    `,
+      )
+      .get(state.taskId, start, state.candidateCommit, state.candidateDigest);
+    if (rejection)
+      return {
+        notes:
+          "The operator rejected changes to the Check definitions or grading inputs. Revise the candidate to address the rejection.",
+        revision: start,
+      };
+  }
+  if (!evidence) return undefined;
+  if (
+    evidence.candidate !== undefined &&
+    (evidence.candidate !== state.candidateCommit ||
+      evidence.digest !== state.candidateDigest)
+  )
+    return undefined;
+  return typeof evidence.notes === "string"
+    ? { notes: evidence.notes, revision }
+    : undefined;
+}
+
+export function v2AdvisoryChecks(
+  db: Connection,
+  state: V2Task,
+): NonNullable<FeedbackBundleInput["advisoryChecks"]> {
+  const evidence = db
+    .query<{ ids: string }>(
+      `SELECT json_extract(data, '$.advisoryCheckRunIds') AS ids
+       FROM v2_check_evidence
+       WHERE task_id = ? AND revision <= ? AND kind = 'feedback'
+         AND json_type(data, '$.advisoryCheckRunIds') = 'array'
+         AND json_extract(data, '$.candidate') = ?
+         AND json_extract(data, '$.digest') = ?
+       ORDER BY revision DESC LIMIT 1`,
+    )
+    .get(
+      state.taskId,
+      state.revision,
+      state.candidateCommit,
+      state.candidateDigest,
+    );
+  if (!evidence) return [];
+  return db
+    .query<{
+      name: string;
+      location: "verification-vm" | "host" | "session-vm";
+      status: string;
+      result: string;
+    }>(
+      `SELECT check_name AS name, location, status, result_json AS result FROM check_runs
+         WHERE task_id = ? AND commit_oid = ? AND mode = 'advisory' AND point = 'before-ai-review'
+         AND status NOT IN ('running', 'skipped')
+         AND id IN (SELECT value FROM json_each(?)) ORDER BY rowid`,
+    )
+    .all(state.taskId, state.candidateCommit, evidence.ids)
+    .map(({ result, ...run }) => {
+      const { exitCode = null, lastLines = [] } = JSON.parse(result ?? "{}");
+      return { ...run, exitCode, tail: lastLines.join("\n") };
+    });
 }
 
 export function v2CheckApprovalRequest(db: Connection, state: V2Task) {
@@ -1107,6 +1303,7 @@ function auditStage(
   audit.append("task.stage-changed", "task", task.taskId, {
     from,
     to: task.stage,
+    revision: task.revision,
     reason,
     ...(task.holdReason !== null && { hold: task.holdReason }),
     roundTrips: task.roundTrips,
@@ -1180,6 +1377,16 @@ export function transitionV2Task(
 ): V2Task | null {
   const current = v2Task(db, identifier(taskId));
   if (!current || current.revision !== count(revision)) return null;
+  if (
+    change.journalAttempt !== undefined &&
+    change.journalAttempt > current.journalAttempt &&
+    change.journalAttempt > MAX_V2_JOURNAL_ATTEMPT
+  )
+    change = {
+      stage: current.stage,
+      reason: "journal-attempt-limit",
+      holdReason: "journal-attempt-limit",
+    };
   const {
     reason,
     stage,

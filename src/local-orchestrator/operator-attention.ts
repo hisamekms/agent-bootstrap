@@ -818,6 +818,17 @@ export const failureGuides: ReadonlyMap<string, FailureGuide> = new Map([
     }),
   ],
   [
+    "scan-incomplete",
+    guide({
+      label: "機密情報の検査が未完了",
+      fix: "investigate",
+      summary: "機密情報の検査を終えられずに止めた",
+      why: "機密情報の検査を最後まで終えられなかったので、安全のために止めました。検査の失敗の原因を確かめてから再開してください。",
+      outcome:
+        "Task の詳細を開き、検査が終わらなかった場所と理由を確かめます。再開すると、保存した会話を捨てて新しいセッションで始めます。",
+    }),
+  ],
+  [
     "unsafe-input-symlink",
     guide({
       label: "入力のシンボリックリンクが不正",

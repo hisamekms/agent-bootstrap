@@ -241,6 +241,19 @@ credential scanner when no scanner is configured. It requires durable
 instruction-layer audit evidence before actor launch or Concierge text
 delivery.
 
+## v2 Executor WorkSession
+
+The host binds a bounded transcript to the Task's Executor using an
+owner identifier and a private snapshot. It screens the transcript on
+capture and restore and audits each decision before saving or launching.
+Revision feedback is bound to the checked or reviewed candidate and
+screened before persistence and delivery. A credential match holds the Task
+as `credential-leak`. An incomplete screen holds it as `scan-incomplete`.
+An Operator resume from either implement-stage hold authorizes discarding
+the stored conversation before a fresh launch. An interim Git checkpoint
+stays under the private repository's checkpoint refs. The bounded progress note resumes only
+with the same Task and is delivered as untrusted data.
+
 ## Runtime observability
 
 The SQLite database is the authoritative audit store. Its current audit

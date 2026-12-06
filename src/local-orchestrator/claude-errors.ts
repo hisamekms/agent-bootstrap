@@ -70,6 +70,7 @@ export function claudeNext(code: ClaudeFailureCode): string {
     case "shell-disabled":
       return "Run shell commands through host verification.";
     case "credential-leak":
+    case "scan-incomplete":
       return "Inspect the host evidence before retrying.";
     case "mount-busy":
       return "Wait for the current mount holder to finish, then retry.";

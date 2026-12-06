@@ -1,3 +1,4 @@
+import { FEEDBACK_BUNDLE_MAX_BYTES } from "../src/local-orchestrator/feedback-bundle.ts";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -20,7 +21,6 @@ import { ConfigError } from "../src/config/messages.ts";
 import { InstructionLayerError } from "../src/instruction-layers.ts";
 import {
   IntegrationJournalWriteError,
-  VERIFICATION_NOTE_LIMIT_BYTES,
   type IntegrationEvent,
 } from "../src/integration-journal.ts";
 import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
@@ -1809,31 +1809,13 @@ test("the Worker only receives screened feedback from an earlier Check revision"
       ),
   );
   await conductor.tick();
-  assert.deepEqual(JSON.parse(f.feedback[0]!), [
-    "Check feedback was withheld by credential screening.",
-  ]);
+  assert.deepEqual(f.feedback, []);
+  assert.equal(f.stage().holdReason, "credential-leak");
   const audit = f.store
     .listEvents({ subjectId: f.taskId, limit: 30 })
-    .find(
-      ({ kind, data }) =>
-        kind === "task.check-feedback" &&
-        typeof data === "object" &&
-        data !== null &&
-        "phase" in data,
-    );
-  assert.partialDeepStrictEqual(audit?.data, {
-    phase: "delivery",
-    redacted: true,
-  });
-  const evidence = f.store.workflowRead((db) =>
-    db
-      .query<{ data: string }>(
-        "SELECT data FROM v2_check_evidence WHERE task_id = ? AND revision = ? AND kind = 'feedback'",
-      )
-      .get(f.taskId, revision),
-  );
-  assert.ok(evidence);
-  assert.deepEqual(JSON.parse(evidence.data), { notes: f.feedback[0] });
+    .find(({ kind }) => kind === "task.feedback-withheld");
+  assert.partialDeepStrictEqual(audit?.data, { phase: "delivery" });
+  assert.ok(!JSON.stringify(audit).includes(marker));
 });
 
 for (const layer of ["base", "local"] as const)
@@ -1896,28 +1878,27 @@ for (const refusal of ["configured", "incomplete"] as const)
     });
     const conductor = await implement(f);
     await conductor.tick();
-    assert.equal(f.stage().stage, "implement");
+    assert.equal(f.stage().stage, "check");
+    assert.equal(
+      f.stage().holdReason,
+      refusal === "incomplete" ? "scan-incomplete" : "credential-leak",
+    );
     assert.ok(scanned);
     const audit = f.store
       .listEvents({ subjectId: f.taskId, limit: 5 })
-      .find(({ kind }) => kind === "task.check-feedback");
-    assert.partialDeepStrictEqual(audit?.data, { redacted: true });
+      .find(({ kind }) => kind === "task.feedback-withheld");
+    assert.partialDeepStrictEqual(audit?.data, { phase: "capture" });
     assert.ok(!JSON.stringify(audit).includes(marker));
-    const stored = f.store.workflowRead(
-      (db) =>
-        db
-          .query<{ data: string }>(
-            "SELECT data FROM v2_check_evidence WHERE task_id = ? AND kind = 'feedback'",
-          )
-          .get(f.taskId)?.data,
+    const stored = f.store.workflowRead((db) =>
+      db
+        .query(
+          "SELECT data FROM v2_check_evidence WHERE task_id = ? AND kind = 'feedback'",
+        )
+        .get(f.taskId),
     );
-    assert.ok(stored);
-    assert.ok(stored.includes("withheld by credential screening"));
-    assert.ok(!stored.includes(marker));
+    assert.equal(stored, null);
     await conductor.tick();
-    assert.deepEqual(JSON.parse(f.feedback[0]!), [
-      "Check feedback was withheld by credential screening.",
-    ]);
+    assert.deepEqual(f.feedback, []);
   });
 
 test("human approval audit identifies omitted input patches and definition diffs", async () => {
@@ -2000,7 +1981,7 @@ test("review-rule drift before AI review reruns gates even without CheckApproval
 
 test("failed Check feedback omits whole lines while preserving JSON and Unicode", async () => {
   using repo = checkRepository();
-  const definitions = Array.from({ length: 8 }, (_, index) => ({
+  const definitions = Array.from({ length: 12 }, (_, index) => ({
     ...vmGate,
     name: `gate-${index}`,
   }));
@@ -2010,7 +1991,7 @@ test("failed Check feedback omits whole lines while preserving JSON and Unicode"
     verification: false,
     checkConfiguration: { gitDir: repo.gitDir, readLocal: () => ({ checks }) },
     async runCheck() {
-      return checkExit(1, '🧪\\"'.repeat(550));
+      return checkExit(1, "🧪".repeat(800) + '\\"');
     },
   });
   const conductor = await implement(f);
@@ -2018,15 +1999,20 @@ test("failed Check feedback omits whole lines while preserving JSON and Unicode"
   await conductor.tick();
   const [notes] = f.feedback;
   assert.ok(notes);
-  assert.ok(Buffer.byteLength(notes) <= VERIFICATION_NOTE_LIMIT_BYTES);
+  assert.ok(Buffer.byteLength(notes) <= FEEDBACK_BUNDLE_MAX_BYTES);
   assert.doesNotMatch(notes, /�/);
-  const lines = JSON.parse(notes);
-  assert.deepEqual(lines[0], {
+  const lines = notes
+    .split("\n")
+    .filter((line) => line.startsWith("{"))
+    .map((line) => JSON.parse(line));
+  assert.partialDeepStrictEqual(lines[0], {
+    type: "failed-check",
     name: "gate-0",
-    status: "failed",
-    code: "check-failed",
+    location: "verification-vm",
+    exitCode: 1,
   });
-  assert.match(lines.at(-1), /output omitted/);
+  assert.ok(lines.some(({ tailTruncated }) => tailTruncated));
+  assert.match(notes, /\[Feedback truncated\]/);
 });
 
 test("v2 legacy verification reruns after review-rule drift before AI review", async () => {

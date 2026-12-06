@@ -983,8 +983,11 @@ export class LocalGitIntegration {
     });
   }
 
-  async #pin(candidate: string): Promise<void> {
-    const ref = `refs/agent-bootstrap/candidates/${candidate}`;
+  async #pin(
+    candidate: string,
+    namespace: "candidates" | "checkpoints" = "candidates",
+  ): Promise<void> {
+    const ref = `refs/agent-bootstrap/${namespace}/${candidate}`;
     const existing = await this.#reference(ref);
     if (existing === candidate) return;
     if (existing !== null) throw new GitIntegrationError("invalid-candidate");
@@ -2469,7 +2472,7 @@ export class LocalGitIntegration {
     changes: readonly TreeChange[],
     message: string,
     startingTree = base,
-    messageKind?: "environment",
+    messageKind?: "environment" | "checkpoint",
   ): Promise<string> {
     oid(base);
     const text = commitMessage(
@@ -2596,7 +2599,10 @@ export class LocalGitIntegration {
           .toString("utf8")
           .trim(),
       );
-      await this.#pin(candidate);
+      await this.#pin(
+        candidate,
+        messageKind === "checkpoint" ? "checkpoints" : "candidates",
+      );
     } catch (error) {
       failure =
         error instanceof GitIntegrationError

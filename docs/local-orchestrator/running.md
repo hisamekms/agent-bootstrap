@@ -895,6 +895,59 @@ ref points elsewhere, inspect it and its journal before continuing. With a
 custom `--db`, pass `--target <path>` before `reconcile` so it can locate the
 target's private repository.
 
+### Resume a v2 Executor Task
+
+After a gate fails, the Conductor returns its results for that candidate
+in one feedback bundle. AI review waits for the gates to pass. When the
+AI Reviewer requests changes, the bundle combines their findings and
+advisory Check results for the reviewed candidate. A Task holds for the
+operator at `min(budgets.maxRetries, MAX_REVISIONS)` round trips. Collisions
+use a separate counter.
+
+The host keeps one private WorkSession snapshot per Task under
+`work-sessions/` in the project state directory. Claude Code resumes by
+default. Codex resumes when the adapter is constructed with
+`workSessionEnabled: true`. Runs with secret-file delivery, Executor mounts,
+or an active Research MCP use fresh conversations. The audit records why a
+missing, oversized, invalid, or owner-mismatched snapshot starts fresh.
+The Executor receives the Task fields and any pending feedback. A resumed
+conversation that already received the round's feedback continues without a
+repeat. A fresh conversation after a checkpoint receives the bundle labeled
+“Same feedback as before.”
+
+A credential match holds the Task as `credential-leak`. An unfinished scan
+holds it as `scan-incomplete`. After addressing the screening problem, the
+Operator can resume an `implement` hold. Before the next Executor launch, the
+host discards the stored snapshot, including its screen-blocked marker,
+and audits the reset and the Operator's decision. The Executor starts a
+fresh conversation and any pending feedback is screened before delivery.
+
+For a long Task, the Executor can end a turn with
+`.agent-bootstrap-progress.json` in the workspace. It contains three
+strings, `verified`, `remaining`, and `next`, within 2 KiB. The host saves
+a private Git checkpoint under `refs/agent-bootstrap/checkpoints/` and stores
+the screened note with the Task. A malformed or oversized note is discarded.
+If appending the framed note would exceed the Task fields limit, the host
+records `task.progress-dropped` and sends the Task fields alone.
+
+The next Executor turn starts from that round's checkpoint, including after
+crash recovery, and retains the journal's Executor base and environment.
+Within a round, the checkpoint contains the Executor's latest changes on
+top of the candidate that received feedback. A candidate rejection that
+starts a new round closes the old round's checkpoints. Checks, AI review,
+and publishing use the final pinned candidate.
+
+After eight checkpoints in an implementation round, the Task holds with
+`checkpoint-limit`. The Operator can resume to let the Executor finish the
+round from the last checkpoint. Further checkpoint requests hold again.
+A restart that discovers a saved checkpoint counts toward `interrupted-limit`. The host holds with `journal-attempt-limit`
+when another journal would exceed the Task's available attempts.
+
+Terminal Tasks currently retain their private snapshots, checkpoint rows,
+and refs. Automatic cleanup requires coordinating the state directory,
+SQLite, and the private Git repository so recovery can finish cleanup
+safely after a partial failure.
+
 ## Diagnose and retry a failed Task
 
 In Workplace, open the Task and expand **Task の詳細** to see recent

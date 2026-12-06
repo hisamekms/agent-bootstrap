@@ -32,6 +32,7 @@ export const CLAUDE_FAILURE_CODES = [
   "mount-busy",
   "shell-disabled",
   "credential-leak",
+  "scan-incomplete",
 ] as const;
 // Keep these codes readable in pre-existing stores.
 export const RETIRED_CLAUDE_FAILURE_CODES = [

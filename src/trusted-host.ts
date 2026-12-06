@@ -56,6 +56,7 @@ import {
   screenResearchText,
   type CredentialScanner,
 } from "./local-orchestrator/credential-scan.ts";
+import { feedbackDataStrings } from "./local-orchestrator/feedback-bundle.ts";
 import { openResearchEndpoint } from "./local-orchestrator/research-http.ts";
 import type { ResearchService } from "./local-orchestrator/research.ts";
 import { createHash, randomUUID } from "node:crypto";
@@ -201,6 +202,8 @@ export interface WorkerPlan {
 }
 
 export interface WorkerRun {
+  /** Untrusted guest transcript frame, available only to the Worker caller. */
+  readonly workSession?: Uint8Array;
   readonly id: string;
   readonly outcome: Outcome;
   readonly artifacts?: CollectedArtifacts;
@@ -498,7 +501,10 @@ export interface TrustedHostRunOptions {
   /** Host authorization for delivery based on the self-test record or probe. */
   readonly secretTest?: "passed" | "running";
   /** Host-owned inspection of the changed files in a collected tree. */
-  readonly inspectWorkerTree?: (tree: Uint8Array) => Promise<void>;
+  readonly inspectWorkerTree?: (
+    tree: Uint8Array,
+    screenSecret?: (...data: (string | Uint8Array)[]) => Promise<void>,
+  ) => Promise<void>;
   /** Best-effort host callback for the last 66 KiB of Worker stderr. */
   readonly onWorkerStderr?: (bytes: Uint8Array, invocationId: string) => void;
   /** Host-owned marker for a Task Worker or Task Reviewer command, which the
@@ -1816,6 +1822,7 @@ export class TrustedHost {
       failureTail,
       cleanupFailedSandboxId,
       checkResult,
+      workSession,
     } = run;
     return {
       id: invocationId,
@@ -1840,11 +1847,13 @@ export class TrustedHost {
         : {}),
       ...(cleanupFailedSandboxId ? { cleanupFailedSandboxId } : {}),
       ...(checkResult && { checkResult }),
+      ...(workSession && { workSession }),
     };
   }
 
   async #invoke(input: Invoke): Promise<{
     outcome: Outcome;
+    workSession?: Uint8Array;
     code?: RunFailureCode;
     interactiveFailure?: InteractiveFailure;
     artifacts?: CollectedArtifacts;
@@ -1860,6 +1869,11 @@ export class TrustedHost {
     checkResult?: ExecResult;
   }> {
     const { id, role, options } = input;
+    if ("command" in input && input.command.workSession) {
+      if (role !== "Worker")
+        throw new Error("Only Worker may use a WorkSession");
+      this.requireTaskEnvironmentAudit(id);
+    }
     const preparation = input.researchPreparation;
     let research = input.research;
     let discardResearcher: ResearchStandbyDiscardReason | undefined;
@@ -2409,6 +2423,7 @@ export class TrustedHost {
     let collectionFailed: true | undefined;
     let response: Uint8Array | undefined;
     let checkResult: ExecResult | undefined;
+    let workSession: Uint8Array | undefined;
     let failureTail: Uint8Array | undefined;
     let actorFailure: ActorFailure | undefined;
     let claudeMetrics: ClaudeActorMetrics | undefined;
@@ -3631,6 +3646,14 @@ export class TrustedHost {
           exit.exitCode !== 0;
         let { result } = process;
         if (
+          role === "Worker" &&
+          "command" in input &&
+          input.command.workSession &&
+          result?.status === "exited" &&
+          result.exitCode === 0
+        )
+          workSession = result.workSession;
+        if (
           role === "Verification" &&
           "plan" in input &&
           input.plan.captureCheckResult
@@ -3700,11 +3723,25 @@ export class TrustedHost {
             if (failure) await screenError(failure.error);
             if (result) {
               await screen("guest-output", result.stdout, result.stderr);
+              const answer = parseResult(result.stdout, true);
+              const structured = answer?.structuredOutput;
+              const notes =
+                structured &&
+                typeof structured === "object" &&
+                "notes" in structured
+                  ? structured.notes
+                  : undefined;
               await screen(
                 "result-envelope",
-                parseResult(result.stdout, true)?.text ?? "",
+                answer?.text ?? "",
                 parseClaudeWorkerResult(result.stderr, true)?.text ?? "",
                 claudeWorkerMessage(result.stderr) ?? "",
+                ...(role === "Reviewer"
+                  ? [
+                      ...(typeof notes === "string" ? [notes] : []),
+                      ...feedbackDataStrings(answer?.text ?? ""),
+                    ]
+                  : []),
               );
             }
             if (outcome === "ok" && !secretFile.acknowledged)
@@ -4026,11 +4063,18 @@ export class TrustedHost {
                   message ?? "",
                   ...files.flatMap(({ path, bytes }) => [path, bytes]),
                 );
-              if (claude?.scan && tree) {
-                if (input.options?.inspectWorkerTree)
-                  await input.options.inspectWorkerTree(tree);
-                else await claude.scan(tree);
-              }
+              if (
+                tree &&
+                input.options?.inspectWorkerTree &&
+                (secretFile || claude?.scan)
+              )
+                await input.options.inspectWorkerTree(
+                  tree,
+                  secretFile
+                    ? (...data) => screen("collection", ...data)
+                    : undefined,
+                );
+              else if (tree && claude?.scan) await claude.scan(tree);
               artifacts = {
                 files,
                 ...(tree ? { tree } : {}),
@@ -4255,6 +4299,7 @@ export class TrustedHost {
         ...(cleanupFailedSandboxId ? { cleanupFailedSandboxId } : {}),
         ...(value !== undefined ? { value } : {}),
         ...(checkResult && { checkResult }),
+        ...(workSession && { workSession }),
       };
     } catch (error) {
       if (error instanceof HostAuditError) {

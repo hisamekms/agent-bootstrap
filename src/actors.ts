@@ -74,6 +74,7 @@ export function guestOf(profile: ProfileName): GuestKind {
  * the collect request, Reviewer yields a review or approval verdict, and
  * Planner yields its plan. `reviewerOutput` unwraps Claude's role answers. */
 export interface RoleHarness {
+  readonly workSessionEnabled?: boolean;
   readonly harness: Harness;
   readonly model: string;
   readonly sandbox: Pick<
@@ -108,6 +109,7 @@ export function codexRoleHarness(
   const provider = codexProvider(options.endpoint);
   return {
     harness: "codex",
+    workSessionEnabled: options.workSessionEnabled === true,
     model: options.model,
     sandbox: {
       tools,
@@ -146,6 +148,7 @@ export function claudeRoleHarness(options: {
     : undefined;
   return {
     harness: "claude",
+    workSessionEnabled: options.auth.mode !== "secret-file",
     model: options.model,
     sandbox: {
       tools: options.tools,

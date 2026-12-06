@@ -31,6 +31,14 @@ export class CredentialScanIncomplete extends ClaudeRunError {
   }
 }
 
+export function credentialHoldReason(error: unknown) {
+  return error instanceof ClaudeRunError &&
+    !(error instanceof CredentialScanIncomplete) &&
+    error.code === "credential-leak"
+    ? "credential-leak"
+    : "scan-incomplete";
+}
+
 export type CredentialSpan = [start: number, end: number];
 type Span = CredentialSpan;
 type Match = { span: Span; wholeValue?: true };

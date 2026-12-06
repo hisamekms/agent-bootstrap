@@ -1,8 +1,29 @@
 import {
+  WorkSessionStore,
+  executorWorkSessionId,
+  workSessionAdapter,
+  type WorkSessionResult,
+} from "../work-session.ts";
+import {
+  EXECUTOR_PROGRESS_MAX_BYTES,
+  EXECUTOR_PROGRESS_PATH,
+  feedbackDataStrings,
+} from "./feedback-bundle.ts";
+import {
+  MAX_EXECUTOR_CHECKPOINTS_PER_ROUND,
+  saveExecutorCheckpoint,
+  v2ExecutorCheckpoint,
+  v2Task,
+  type WorkflowAudit,
+} from "./workflow-store.ts";
+import {
   VerificationCheckError,
   type VerificationCheckRunner,
 } from "./check-runner.ts";
-import { CredentialScanIncomplete } from "./credential-scan.ts";
+import {
+  CredentialScanIncomplete,
+  credentialHoldReason,
+} from "./credential-scan.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { BASE_PROTECTED_PATHS } from "./checks.ts";
 import { humanReviewMatcher } from "./human-review-paths.ts";
@@ -114,6 +135,7 @@ import {
 } from "../reviewed-integration.ts";
 import {
   TASK_EXECUTION_LIMIT_MS,
+  type SandboxCommand,
   TASK_FIELDS_FILE,
   TASK_FIELDS_LIMIT,
   WORKER_MESSAGE_PATH,
@@ -718,6 +740,9 @@ export async function candidateDiffStat(
 }
 
 class TaskError extends Error {}
+class ExecutorCheckpointLimitError extends Error {
+  readonly code = "checkpoint-limit";
+}
 
 function verificationConfigDigest(verification: Verification | undefined) {
   if (!verification?.steps) return;
@@ -764,6 +789,8 @@ export function createTaskExecutor(options: {
   };
   environment?: TaskEnvironmentOptions;
   scan?: CredentialScanner;
+  /** The final host configuration may require mounts or a Research MCP. */
+  allowsWorkSession?: (command: SandboxCommand) => boolean;
 }): TaskExecutor & V2TaskExecutor {
   const { directory, repoRoot, store, host, scan, commits } = options;
   if (options.protectedPaths)
@@ -796,8 +823,14 @@ export function createTaskExecutor(options: {
       verification,
       v2,
       checkProtectedPaths,
+      continuationEnvironment,
     }: {
       verification: Verification | undefined;
+      continuationEnvironment?: {
+        candidate: string;
+        changedPaths: readonly string[];
+        implicitPaths?: readonly string[];
+      };
       v2?: true;
       checkProtectedPaths?: readonly string[];
     } = {
@@ -842,13 +875,13 @@ export function createTaskExecutor(options: {
     // Read once so the prompts and the audit record use the same language.
     const languageChoice = store.outputLanguageChoice();
     const language = languageChoice?.language;
-    const workerCommand = worker.command({
-      role: "Worker",
+    const workerInput = {
+      role: "Worker" as const,
       timeoutMs,
-      scopeRequest: true,
-      taskFields: true,
+      scopeRequest: true as const,
+      taskFields: true as const,
       ...(options.environment ? { environment: true } : {}),
-      ...(commits ? { commitMessageRequired: true } : {}),
+      ...(commits ? { commitMessageRequired: true as const } : {}),
       prompt:
         "Edit in place under /workspace. Task paths are the plan and Goal paths describe the Goal’s intent. Start with Task paths. Read /review/human-path-rules.json before editing outside the Task paths. When scopeGrowthOff is true, scope growth is off: request scope for any file outside the Task paths instead of editing it. Otherwise, follow the needs-scope rules below before editing other files. Write a commit message explaining any changes outside the Task or Goal paths. Add or remove dependencies only when necessary. " +
         (operatorInstruction
@@ -860,6 +893,9 @@ export function createTaskExecutor(options: {
             ? `If you propose a commit message, answer with one JSON object {"commitMessage":"..."} with a subject at most 72 characters and an optional body. Keep ${workerCommitMessageBudget}.\n`
             : `You may create /tmp/agent-bootstrap and write a short commit message (subject at most 72 characters, optional body) to ${WORKER_MESSAGE_PATH}. Keep ${workerCommitMessageBudget}. The host treats it as untrusted data.\n`) +
         taskFieldsNote +
+        (v2
+          ? `\nFor an intermediate checkpoint, leave your changes in /workspace and write ${EXECUTOR_PROGRESS_PATH} there as a JSON object with string fields verified, remaining, and next. Use at most ${EXECUTOR_PROGRESS_MAX_BYTES} UTF-8 bytes. End the turn after writing it. The host saves a private checkpoint commit and starts another Executor turn. Leave the progress file absent when the candidate is ready for Checks.\n`
+          : "") +
         (language
           ? "\n" +
             outputLanguageInstruction(
@@ -868,7 +904,8 @@ export function createTaskExecutor(options: {
             ).trimStart() +
             " Commit messages follow only the commit rules above."
           : ""),
-    });
+    };
+    const workerCommand = worker.command(workerInput);
     const reviewerCommand = reviewer.command({
       role: "Reviewer",
       timeoutMs,
@@ -897,14 +934,195 @@ export function createTaskExecutor(options: {
       )
     )
       throw new TaskError("prompt-too-large");
+    const state = v2 ? store.v2Task(task.id) : null;
+    const checkpoint =
+      state && store.workflowRead((db) => v2ExecutorCheckpoint(db, state));
+    const sessionId = executorWorkSessionId(task.id);
+    const sessions = new WorkSessionStore(directory, scanCandidate);
+    let feedbackKey: string | undefined;
+    const auditSession = (
+      kind: Parameters<WorkflowAudit["append"]>[0],
+      id: string | undefined,
+      data: object,
+    ) => {
+      store.workflowWrite((db, audit) => {
+        if (!state || v2Task(db, task.id)?.revision !== state.revision)
+          throw new OrchestratorStoreError("stale-task-stage");
+        audit.append(kind, "task", task.id, {
+          ...(id !== undefined && { executionId: id }),
+          workSessionId: sessionId,
+          revision: state.revision,
+          ...data,
+        });
+      });
+    };
+    const screenProgress = async (note: string, id: string | undefined) => {
+      try {
+        const fields = feedbackDataStrings(note);
+        await builtInCredentialScanner(note, ...fields);
+        if (scan && scan !== builtInCredentialScanner)
+          await scan(note, ...fields);
+      } catch (error) {
+        const reason = credentialHoldReason(error);
+        auditSession("task.progress-withheld", id, { reason });
+        throw new ClaudeRunError(reason);
+      }
+    };
     const integration = new ReviewedIntegration(
       git,
       {
         async runWorker(plan, id, context, runOptions) {
-          const run = await host.runWorker(plan, id, context, {
-            ...runOptions,
-            taskExecution: true,
-          });
+          let readOnlyFiles = plan.sandbox.readOnlyFiles;
+          let command = plan.command;
+          const adapter =
+            worker.workSessionEnabled &&
+            v2 &&
+            !runOptions?.research &&
+            !runOptions?.secretFile &&
+            (options.allowsWorkSession?.(command) ?? true)
+              ? workSessionAdapter(worker.harness)
+              : undefined;
+          const reset =
+            state &&
+            store.workflowRead((db) =>
+              db
+                .query<{ kind: string; reason: string }>(
+                  `
+              SELECT kind, json_extract(data, '$.reason') AS reason FROM events
+              WHERE subject_kind = 'task' AND subject_id = ?
+                AND kind IN ('task.work-session-reset-requested', 'task.work-session-reset')
+              ORDER BY rowid DESC LIMIT 1
+            `,
+                )
+                .get(task.id),
+            );
+          if (reset?.kind === "task.work-session-reset-requested") {
+            await sessions.discard(sessionId);
+            auditSession("task.work-session-reset", id, {
+              reason: reset.reason,
+              decision: "operator-resume",
+            });
+          }
+          if (adapter) {
+            const result = await sessions.load(sessionId, worker.harness);
+            const restored = adapter.restoreArgs(sessionId, result);
+            if ("detail" in restored) {
+              auditSession("task.work-session-withheld", id, restored);
+              throw new ClaudeRunError(
+                restored.detail === "credential-hit"
+                  ? "credential-leak"
+                  : "scan-incomplete",
+              );
+            }
+            command = worker.command({
+              ...workerInput,
+              workSession: restored.launch,
+            });
+            auditSession("task.work-session-authorized", id, {
+              mode: command.workSession?.restore ? "resume" : "fresh",
+              ...(restored.reason && { reason: restored.reason }),
+              ...(command.workSessionReason && {
+                reason: command.workSessionReason,
+              }),
+            });
+            if (
+              feedbackKey &&
+              command.workSession?.restore &&
+              result.feedbackKey === feedbackKey
+            )
+              readOnlyFiles = readOnlyFiles?.filter(
+                ({ path }) => path !== "review-notes.txt",
+              );
+          }
+          if (feedbackKey && checkpoint && !command.workSession?.restore)
+            readOnlyFiles = readOnlyFiles?.map((file) => {
+              if (file.path !== "review-notes.txt") return file;
+              const text = Buffer.from(file.bytes).toString("utf8");
+              return {
+                ...file,
+                bytes: Buffer.from(
+                  text.startsWith("Revise the implementation")
+                    ? text.replace(/^.*\n/, "Same feedback as before.\n")
+                    : "Same feedback as before.\n" + text,
+                ),
+              };
+            });
+          const fields = readOnlyFiles?.find(
+            ({ path }) => path === TASK_FIELDS_FILE,
+          );
+          if (fields && checkpoint?.note) {
+            const note = Buffer.from("\n" + checkpoint.note);
+            if (fields.bytes.byteLength + note.byteLength > TASK_FIELDS_LIMIT) {
+              auditSession("task.progress-dropped", id, {
+                commit: checkpoint.commit,
+                reason: "task-fields-limit",
+              });
+            } else {
+              await screenProgress(checkpoint.note, id);
+              readOnlyFiles = readOnlyFiles?.map((file) =>
+                file === fields
+                  ? { ...file, bytes: Buffer.concat([file.bytes, note]) }
+                  : file,
+              );
+              auditSession("task.progress-authorized", id, {
+                commit: checkpoint.commit,
+              });
+            }
+          }
+          const run = await host.runWorker(
+            {
+              ...plan,
+              command,
+              sandbox: {
+                ...plan.sandbox,
+                ...(readOnlyFiles && { readOnlyFiles }),
+              },
+            },
+            id,
+            context,
+            {
+              ...runOptions,
+              taskExecution: true,
+            },
+          );
+          if (command.workSession) {
+            let blocked: "credential-leak" | "scan-incomplete" | undefined;
+            const recordCapture = (result: WorkSessionResult) => {
+              if (
+                "reason" in result &&
+                result.reason === "session-state-screen-blocked"
+              ) {
+                auditSession("task.work-session-withheld", id, result);
+                blocked =
+                  result.detail === "credential-hit"
+                    ? "credential-leak"
+                    : "scan-incomplete";
+              } else
+                auditSession(
+                  "task.work-session-capture",
+                  id,
+                  "reason" in result ? result : { status: "screened" },
+                );
+            };
+            try {
+              await sessions.capture(
+                sessionId,
+                worker.harness,
+                {
+                  status: "exited",
+                  exitCode: 0,
+                  stdout: new Uint8Array(),
+                  stderr: new Uint8Array(),
+                  ...(run.workSession && { workSession: run.workSession }),
+                },
+                recordCapture,
+                feedbackKey,
+              );
+            } catch (error) {
+              if (!blocked) throw error;
+            }
+            if (blocked) throw new ClaudeRunError(blocked);
+          }
           Object.assign(workerResult, run.claudeMetrics);
           workerResult.failure = run.failure;
           workerResult.outcome = run.outcome;
@@ -919,11 +1137,22 @@ export function createTaskExecutor(options: {
             ...runOptions,
             taskExecution: true,
           });
-          if (run.response)
-            await scanCandidate?.(
-              run.response,
-              parseClaudeCodeResult(run.response)?.text ?? "",
-            );
+          if (run.response) {
+            try {
+              await scanCandidate?.(
+                run.response,
+                parseClaudeCodeResult(run.response)?.text ?? "",
+              );
+            } catch (error) {
+              if (
+                !v2 ||
+                (error instanceof ClaudeRunError &&
+                  error.code === "credential-leak")
+              )
+                throw error;
+              throw new CredentialScanIncomplete();
+            }
+          }
           reviewerResponse = run.response;
           reviewerResult.failure = run.failure;
           reviewerResult.outcome = run.outcome;
@@ -999,12 +1228,48 @@ export function createTaskExecutor(options: {
           readProtectedPaths: options.protectedPaths,
         }),
         ...environmentPlan,
+        ...(continuationEnvironment && { continuationEnvironment }),
         ...(task.retries > 0 &&
           environmentPlan.prepareEnvironmentUpdate && {
             previousAttempt: taskJournal(directory, task.id, task.retries - 1),
           }),
         ...(scanCandidate && { scanCandidate }),
         worker: workerCommand,
+        ...(state && {
+          executorCheckpoint: {
+            previous: () => checkpoint?.commit,
+            authorize(note: string | undefined, bytes: number) {
+              if (
+                checkpoint &&
+                checkpoint.count >= MAX_EXECUTOR_CHECKPOINTS_PER_ROUND
+              )
+                throw new ExecutorCheckpointLimitError();
+              auditSession(
+                "task.checkpoint-authorized",
+                workerResult.invocationId,
+                {
+                  ...(checkpoint && { previous: checkpoint.commit }),
+                  noteBytes: bytes,
+                  noteStatus: note === undefined ? "discarded" : "screened",
+                },
+              );
+            },
+            withhold(reason) {
+              auditSession(
+                "task.progress-withheld",
+                workerResult.invocationId,
+                { reason },
+              );
+            },
+            save(commit: string, note: string | undefined) {
+              store.workflowWrite((db, audit) => {
+                if (v2Task(db, task.id)?.revision !== state.revision)
+                  throw new OrchestratorStoreError("stale-task-stage");
+                saveExecutorCheckpoint(db, audit, state, commit, note ?? null);
+              });
+            },
+          },
+        }),
         reviewer: reviewerCommand,
         workerSandbox: { ...worker.sandbox, profile: task.content.profile },
         onWorkerStderr(bytes) {
@@ -1048,6 +1313,14 @@ export function createTaskExecutor(options: {
       reviewerAgent: reviewer,
       async worker(id, revise, observed, checkFeedback) {
         workerResult = observed;
+        feedbackKey =
+          state && checkFeedback
+            ? contentDigest([
+                state.roundTrips,
+                checkFeedback.pin,
+                checkFeedback.notes,
+              ])
+            : undefined;
         return revise
           ? integration.revise(id, observed.hostCheckRevision, checkFeedback)
           : integration.prepareCandidate(id);
@@ -1281,9 +1554,43 @@ export function createTaskExecutor(options: {
       const journal = new IntegrationJournal(attemptRoot, task.id, {
         requireAudit: true,
       });
+      // An interruption can open an attempt without writing a journal event.
+      // Find the latest recorded Executor environment for this pinned base.
+      let continuationEnvironment;
+      for (let prior = attempt - 1; prior >= 0; prior--) {
+        const priorRoot = join(taskRoot, `v2-${prior}`);
+        try {
+          await lstat(priorRoot);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+          throw error;
+        }
+        const [request, ...events] = await new IntegrationJournal(
+          priorRoot,
+          task.id,
+          { requireAudit: true },
+        ).read();
+        if (!request) continue;
+        if (request.kind !== "requested" || request.base !== base) break;
+        const selection = events.find(
+          (event) =>
+            event.kind === "environment.updated" ||
+            event.kind === "environment.executor-base",
+        );
+        if (selection) {
+          const { candidate, changedPaths, implicitPaths } = selection;
+          continuationEnvironment = {
+            candidate,
+            changedPaths: changedPaths ?? [],
+            ...(implicitPaths && { implicitPaths }),
+          };
+          break;
+        }
+      }
       const opened = taskFlow(task, branch, base, journal, [], {
         verification,
         v2: true,
+        ...(continuationEnvironment && { continuationEnvironment }),
         ...(checkProtectedPaths && { checkProtectedPaths }),
       });
       if (resumePin) {
@@ -1855,10 +2162,13 @@ export async function runTaskActor<T>(
       error instanceof CommitMessageError ||
       error instanceof WorkerNoChangesError ||
       error instanceof WorkerScopeViolationError ||
+      error instanceof ExecutorCheckpointLimitError ||
       error instanceof WorkerPathRulesTooLargeError ||
       error instanceof EnvironmentError ||
       error instanceof InstructionLayerError ||
       error instanceof SecretTestRequiredError ||
+      (error instanceof OrchestratorStoreError &&
+        error.code === "stale-task-stage") ||
       (error instanceof GitIntegrationError &&
         (error.code === "unsafe-input-symlink" || error.code === "stale-base"))
         ? error.code
@@ -1886,7 +2196,7 @@ export async function runTaskActor<T>(
     if (error instanceof CommitMessageError) next = error.message;
   }
   const timedOut = mode !== "verification" && observed.outcome === "timed-out";
-  if (mode !== "verification") {
+  if (mode !== "verification" && failure !== "stale-task-stage") {
     if (observed.code) failure = observed.code;
     else if (timedOut) failure = "timed-out";
     else if (

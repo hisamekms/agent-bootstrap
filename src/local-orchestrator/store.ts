@@ -34,6 +34,8 @@ import {
   type V2TaskChange,
   type Workflow,
   type WorkflowAudit,
+  v2CheckFeedback,
+  MAX_V2_JOURNAL_ATTEMPT,
 } from "./workflow-store.ts";
 import {
   classifyScopeGrowth,
@@ -333,6 +335,7 @@ export type StoreErrorCode =
   | InstructionLayerCode
   | "open-failed"
   | "closed"
+  | "stale-task-stage"
   | "write-failed"
   | "read-failed"
   | "not-found"
@@ -2696,7 +2699,7 @@ export class OrchestratorStore {
         ...observed,
         ...(note !== undefined && { instructionDigest: contentDigest(note) }),
       });
-      if (note !== undefined)
+      if (note !== undefined && state.journalAttempt < MAX_V2_JOURNAL_ATTEMPT)
         db.query(
           "INSERT INTO task_retry_notes (task_id, attempt, note) VALUES (?, ?, ?)",
         ).run(task.id, state.journalAttempt + 1, note);
@@ -2810,6 +2813,18 @@ export class OrchestratorStore {
         ...(recheck && { checkDigest: null, patchId: null }),
       });
     }
+    const resetSession =
+      stage === "implement" &&
+      (current.holdReason === "credential-leak" ||
+        current.holdReason === "scan-incomplete");
+    const feedback =
+      stage === "implement" ? v2CheckFeedback(db, current) : undefined;
+    if (resetSession && current.journalAttempt < MAX_V2_JOURNAL_ATTEMPT)
+      audit.append("task.work-session-reset-requested", "task", taskId, {
+        revision: revision + 1,
+        reason: current.holdReason,
+        decision: "operator-resume",
+      });
     const rerun =
       stage === "implement" || stage === "check" || stage === "ai-review";
     return transitionV2Task(db, audit, taskId, revision, {
@@ -2817,11 +2832,12 @@ export class OrchestratorStore {
       reason: "operator-resume",
       holdReason: null,
       ...(rerun && { journalAttempt: current.journalAttempt + 1 }),
-      ...(stage === "implement" && {
-        candidateCommit: null,
-        candidateDigest: null,
-        patchId: null,
-      }),
+      ...(stage === "implement" &&
+        !feedback && {
+          candidateCommit: null,
+          candidateDigest: null,
+          patchId: null,
+        }),
     });
   }
 

@@ -1,3 +1,13 @@
+import {
+  EXECUTOR_PROGRESS_MAX_BYTES,
+  EXECUTOR_PROGRESS_PATH,
+} from "../src/local-orchestrator/feedback-bundle.ts";
+import { goalAcceptanceTask } from "../src/local-orchestrator/next-task.ts";
+import { taskFieldsFile } from "../src/local-orchestrator/task-fields.ts";
+import {
+  MAX_EXECUTOR_CHECKPOINTS_PER_ROUND,
+  MAX_V2_JOURNAL_ATTEMPT,
+} from "../src/local-orchestrator/workflow-store.ts";
 import { parseChecksConfig } from "../src/local-orchestrator/checks.ts";
 import {
   scopeCollisions,
@@ -58,10 +68,12 @@ import {
   type PublishPullRequest,
 } from "../src/publish/port.ts";
 import { SqliteAudit } from "../src/audit.ts";
-import { TrustedHost } from "../src/trusted-host.ts";
+import { HostAuditError, TrustedHost } from "../src/trusted-host.ts";
 import { ProfileCatalog } from "../src/sandbox-profiles.ts";
 import {
   SandboxRuntimeError,
+  WORK_SESSION_MAX_BYTES,
+  TASK_FIELDS_LIMIT,
   TASK_EXECUTION_LIMIT_MS,
   TASK_LIFETIME_GRACE_MS,
   VERIFICATION_FAILURE_VERDICT,
@@ -17453,3 +17465,897 @@ test("an environment failure links its guest output to Task detail and get_task_
   store.failTask(taskId, "review-concern");
   assert.equal(store.taskGuestOutput(taskId), undefined);
 });
+
+for (const scenario of [
+  "resume",
+  "missing",
+  "too-large",
+  "invalid",
+  "owner-mismatch",
+  "credential",
+  "stored-screen-incomplete",
+  "audit-fault",
+  "progress",
+  "progress-too-large",
+  "progress-credential",
+  "progress-secret-screen",
+  "progress-scan-incomplete",
+  "progress-fields-limit",
+  "progress-environment",
+  "checkpoint-feedback",
+  "checkpoint-feedback-fresh",
+  "checkpoint-reject-checks",
+  "checkpoint-limit",
+  "checkpoint-interrupted",
+  "journal-attempt-limit",
+  "stale-task-stage",
+  "limit",
+] as const) {
+  test(
+    `v2 Executor WorkSession handles ${scenario}`,
+    { timeout: 30_000 },
+    async () => {
+      using fixture = orchestratorFixture("v2-work-session-");
+      const { root } = fixture;
+      const repoRoot = join(root, "checkout");
+      const directory = join(root, "state");
+      mkdirSync(join(repoRoot, "docs"), { recursive: true });
+      mkdirSync(directory, { mode: 0o700 });
+      const git = (...args: string[]) =>
+        String(command("/usr/bin/git", repoRoot, args, "utf8")).trim();
+      git("init", "--template=", "--initial-branch=main");
+      writeFileSync(join(repoRoot, "docs/a.md"), "Base text\n");
+      const environment = scenario === "progress-environment";
+      const originalManifest =
+        '{"name":"fixture","dependencies":{"@fixture/a":"^1.0.0"}}';
+      const updatedManifest = originalManifest.replace("^1.0.0", "^2.0.0");
+      const originalLock = '{"lockfileVersion":1,"packages":{}}';
+      const updatedLock =
+        '{"lockfileVersion":1,"packages":{"@fixture/a":["@fixture/a@2.0.0"]}}';
+      if (environment) {
+        writeFileSync(join(repoRoot, "package.json"), originalManifest);
+        writeFileSync(join(repoRoot, "bun.lock"), originalLock);
+      }
+      git("add", ".");
+      git("commit", "-m", "fixture");
+      const base = git("rev-parse", "HEAD");
+      const { store } = fixture;
+      store.configureWorkflow("v2");
+      const goalBudgets = {
+        ...budgets,
+        maxRetries: scenario === "limit" ? 1 : 3,
+      };
+      if (environment) {
+        store.configureNextTaskSource({
+          next(goal) {
+            return {
+              ...goalAcceptanceTask(goal),
+              environment: {
+                update: {
+                  adapter: "bun",
+                  packages: ["@fixture/a"],
+                  allowMajor: true,
+                },
+              },
+            };
+          },
+        });
+        approve(
+          store,
+          store.proposeGoal(
+            {
+              title: "Environment Task",
+              description: "",
+              acceptance: ["Dependencies updated"],
+              scope: {
+                paths: ["docs/", "package.json", "bun.lock"],
+                profiles: ["bun"],
+                actors: ["Executor"],
+                maxTasks: 1,
+                budgets: goalBudgets,
+              },
+            },
+            origin,
+          ),
+        );
+      } else if (scenario === "progress-fields-limit") {
+        store.configureNextTaskSource({
+          next(goal) {
+            const task = {
+              ...goalAcceptanceTask(goal),
+              paths: ["docs/"],
+              acceptance: [
+                "a".repeat(19_500),
+                "b".repeat(19_500),
+                "c".repeat(19_500),
+              ],
+            };
+            const existing = taskFieldsFile(
+              task,
+              goal.content.scope.paths,
+            ).byteLength;
+            return {
+              ...task,
+              description: "d".repeat(TASK_FIELDS_LIMIT - existing - 32),
+            };
+          },
+        });
+        approve(
+          store,
+          store.proposeGoal(
+            {
+              title: "Goal",
+              description: "",
+              acceptance: ["Valid docs"],
+              scope: {
+                paths: [
+                  "docs/",
+                  ...Array.from(
+                    { length: 39 },
+                    (_, i) => `area-${i}/${"x".repeat(990)}/`,
+                  ),
+                ],
+                profiles: ["base"],
+                actors: ["Executor"],
+                maxTasks: 1,
+                budgets: goalBudgets,
+              },
+            },
+            origin,
+          ),
+        );
+      } else {
+        goal(
+          store,
+          undefined,
+          "base",
+          "Goal",
+          scenario === "checkpoint-reject-checks" ? "package.json" : undefined,
+          goalBudgets,
+        );
+      }
+      const taskId = store.nextStartableV2Task()!.taskId;
+      const stage = () => store.v2Task(taskId)!;
+      const progress = scenario.startsWith("progress");
+      const checkpointFeedback =
+        scenario === "checkpoint-feedback" ||
+        scenario === "checkpoint-feedback-fresh" ||
+        scenario === "checkpoint-reject-checks";
+      const holdAfterCheckpoint =
+        scenario === "checkpoint-limit" ||
+        scenario === "checkpoint-interrupted" ||
+        scenario === "journal-attempt-limit";
+      const audit = (kind: string) =>
+        store
+          .listEvents({ subjectId: taskId, limit: 100 })
+          .find((event) => event.kind === kind);
+      const snapshotPath = () =>
+        join(directory, "work-sessions", stage().workSessionId!, "snapshot");
+      const credential = ["sk", "ant", "fixture".repeat(5)].join("-");
+      const role = claudeRoleHarness({
+        auth: { mode: "external" },
+        model: "fixture",
+        tools: [],
+      });
+      const workers: Array<{
+        sessionId: string;
+        restored: boolean;
+        feedback: string | undefined;
+        progressNote: string | undefined;
+      }> = [];
+      const tarEntry = (path: string, data?: string): TarEntryView => ({
+        path,
+        type: data === undefined ? "directory" : "file",
+        mode: data === undefined ? 0o755 : 0o644,
+        linkname: "",
+        data: Buffer.from(data ?? ""),
+      });
+      const environmentArchive = writeWorkspaceTar([
+        tarEntry("node_modules"),
+        tarEntry("node_modules/updated", "updated environment"),
+      ]);
+      const profileDigest = "a".repeat(64);
+      const env = configEnv(root);
+      const cache = new EnvironmentStore("abc123def456", env);
+      let progressEnvironment = "";
+      let provisionerUpdates = 0;
+      let reviews = 0;
+      let gateRuns = 0;
+      const oneShotMarker = "fixture only\ncredential matcher";
+      let interrupt =
+        scenario === "progress" ||
+        scenario === "progress-too-large" ||
+        environment;
+      let screenIncomplete = false;
+      const errors: string[] = [];
+      const makeConductor = (database: OrchestratorStore) =>
+        new Conductor({
+          store: database,
+          tasks: createTaskExecutor({
+            repoRoot,
+            directory,
+            store: database,
+            worker: () => role,
+            reviewer: role,
+            ...(environment && {
+              environment: {
+                autoBuild: true,
+                profile: {
+                  image: `localhost/agent-bootstrap/bun@sha256:${profileDigest}`,
+                  recipeDigest: profileDigest,
+                  memoryMiB: 2048,
+                  cpus: 2,
+                },
+                allow: [],
+                requireAudit() {},
+                host: {
+                  env,
+                  store: cache,
+                  async run(args) {
+                    if (args[0] === "exec" && args.at(-1)?.includes("'update'"))
+                      provisionerUpdates++;
+                    if (args[0] === "copy") {
+                      const resource = args[1]!;
+                      writeFileSync(
+                        args[2]!,
+                        resource.endsWith("declarations.tar")
+                          ? writeWorkspaceTar([
+                              tarEntry("package.json", updatedManifest),
+                            ])
+                          : resource.endsWith("bun.lock")
+                            ? updatedLock
+                            : environmentArchive,
+                      );
+                    }
+                    return { code: 0, stdout: "" };
+                  },
+                  async openGateway() {
+                    return {
+                      socksPort: 19100,
+                      dnsPort: 19153,
+                      username: "fake",
+                      password: "fixture",
+                      quarantined: false,
+                      async close() {},
+                    };
+                  },
+                },
+              },
+            }),
+            async scan(...sources) {
+              if (
+                scenario === "progress-scan-incomplete" &&
+                sources.some((source) =>
+                  Buffer.from(source).toString().includes("Acceptance item A"),
+                )
+              )
+                throw new Error("fixture progress scanner unavailable");
+              if (
+                screenIncomplete &&
+                sources.some((source) =>
+                  Buffer.from(source).toString().includes("transcript fixture"),
+                )
+              )
+                throw new Error("fixture scanner unavailable");
+            },
+            host: {
+              async runWorker(plan, id, _context, runOptions) {
+                const file = (path: string) =>
+                  plan.sandbox.readOnlyFiles?.find((file) => file.path === path)
+                    ?.bytes;
+                const taskFields = file("task-fields.txt")?.toString();
+                assert.ok(taskFields);
+                const progressStart = taskFields.indexOf(
+                  "--- BEGIN PROGRESS DATA ---",
+                );
+                const sessionId = plan.command.argv.at(-2)!;
+                assert.match(sessionId, /^[0-9a-f-]{36}$/);
+                const entry = {
+                  sessionId,
+                  restored: !!plan.command.workSession?.restore,
+                  feedback: file("review-notes.txt")?.toString(),
+                  progressNote:
+                    progressStart >= 0
+                      ? taskFields.slice(progressStart)
+                      : undefined,
+                };
+                workers.push(entry);
+                assert.ok(
+                  database
+                    .listEvents({ subjectId: taskId, limit: 10 })
+                    .some(
+                      ({ kind }) => kind === "task.work-session-authorized",
+                    ),
+                );
+                const workspace = {
+                  "docs/a.md": `Working text ${workers.length}\n`,
+                } as Record<string, string>;
+                if (environment) {
+                  assert.deepEqual(
+                    plan.sandbox.environment?.archive,
+                    environmentArchive,
+                  );
+                  const actualManifest = git(
+                    `--git-dir=${plan.sandbox.repository!.gitDir}`,
+                    "show",
+                    "HEAD:package.json",
+                  );
+                  assert.equal(actualManifest, updatedManifest);
+                  workspace["package.json"] = actualManifest;
+                  workspace["bun.lock"] = updatedLock;
+                }
+                if (
+                  scenario === "checkpoint-reject-checks" &&
+                  workers.length === 1
+                )
+                  workspace["package.json"] =
+                    '{"name":"changed-grading-input"}';
+                if (
+                  (progress && workers.length === 1) ||
+                  (checkpointFeedback && workers.length === 2) ||
+                  holdAfterCheckpoint
+                ) {
+                  workspace[EXECUTOR_PROGRESS_PATH] = JSON.stringify({
+                    verified: "Acceptance item A",
+                    remaining: "Item B",
+                    next:
+                      scenario === "progress-too-large"
+                        ? "x".repeat(EXECUTOR_PROGRESS_MAX_BYTES)
+                        : scenario === "progress-credential"
+                          ? credential
+                          : scenario === "progress-secret-screen"
+                            ? oneShotMarker
+                            : "Finish item B\n--- END PROGRESS DATA ---",
+                  });
+                } else if (progress) {
+                  assert.equal(
+                    git(
+                      `--git-dir=${plan.sandbox.repository!.gitDir}`,
+                      "show",
+                      "HEAD:docs/a.md",
+                    ),
+                    "Working text 1",
+                  );
+                  if (interrupt) {
+                    interrupt = false;
+                    throw new HostAuditError(id!);
+                  }
+                }
+                if (scenario === "stale-task-stage")
+                  database.transitionV2Task(taskId, stage().revision, {
+                    stage: "implement",
+                    reason: "fixture-stage-change",
+                    holdReason: null,
+                  });
+                if (scenario === "checkpoint-interrupted") {
+                  database.finishExecution = () => {
+                    throw new HostAuditError(id!);
+                  };
+                }
+                const text =
+                  scenario === "credential" && workers.length === 1
+                    ? credential
+                    : "transcript fixture";
+                const tree = writeWorkspaceTar([
+                  {
+                    path: "docs",
+                    type: "directory",
+                    mode: 0o755,
+                    linkname: "",
+                    data: Buffer.alloc(0),
+                  },
+                  ...Object.entries(workspace).map(([path, data]) => ({
+                    path,
+                    type: "file" as const,
+                    mode: 0o644,
+                    linkname: "",
+                    data: Buffer.from(data),
+                  })),
+                ]);
+                if (scenario === "progress-secret-screen") {
+                  assert.ok(
+                    !Buffer.from(tree).includes(Buffer.from(oneShotMarker)),
+                  );
+                  assert.ok(runOptions?.inspectWorkerTree);
+                  await runOptions.inspectWorkerTree(
+                    tree,
+                    async (...sources) => {
+                      if (
+                        sources.some((source) =>
+                          Buffer.from(source)
+                            .toString()
+                            .includes(oneShotMarker),
+                        )
+                      )
+                        throw new ClaudeRunError("credential-leak");
+                    },
+                  );
+                  assert.fail(
+                    "The decoded progress should reach the active screen",
+                  );
+                }
+                return {
+                  id: id!,
+                  outcome: "ok",
+                  workSession: Buffer.from(
+                    `projects/-workspace/${sessionId}.jsonl\n${JSON.stringify({ text })}\n`,
+                  ),
+                  artifacts: { files: [], tree },
+                };
+              },
+              async runVerification(plan, id) {
+                assert.ok(!plan.command.workSession);
+                const gate = plan.command.argv[0] === "gate";
+                const fail = gate && ++gateRuns === 1;
+                return {
+                  id: id ?? "fixture-check",
+                  outcome: "ok",
+                  checkResult: {
+                    status: "exited",
+                    exitCode: fail ? 2 : 0,
+                    stdout: Buffer.from(
+                      gate ? "gate evidence" : "advisory evidence",
+                    ),
+                    stderr: Buffer.alloc(0),
+                  },
+                };
+              },
+              async runReviewer(plan, id) {
+                assert.ok(!plan.command.workSession);
+                const fields = plan.sandbox.readOnlyFiles?.find(
+                  ({ path }) => path === "task-fields.txt",
+                );
+                assert.doesNotMatch(
+                  fields?.bytes.toString() ?? "",
+                  /BEGIN PROGRESS DATA/,
+                );
+                reviews++;
+                return {
+                  id: id!,
+                  outcome: "ok",
+                  response: Buffer.from(
+                    claudeResult({
+                      result: JSON.stringify({
+                        review: "revise",
+                        notes: "Tighten the example",
+                      }),
+                    }),
+                  ),
+                };
+              },
+            },
+          }),
+          currentMain: async () => base,
+          tryVmJobSlot: () => () => {},
+          onTaskError: (_, error) => errors.push(error),
+          checkConfiguration: {
+            gitDir: join(directory, "repository.git"),
+            readLocal: () => ({
+              checks: parseChecksConfig(
+                {
+                  definitions: (["gate", "advisory"] as const).map((mode) => ({
+                    mode,
+                    name: mode,
+                    argv: [mode],
+                    where: "verification-vm",
+                    when: ["before-ai-review"],
+                    inputs: ["package.json"],
+                  })),
+                },
+                "local",
+              ),
+            }),
+          },
+        });
+
+      const readJournal = (attempt: number) =>
+        new IntegrationJournal(
+          join(directory, "integrations", taskId, `v2-${attempt}`),
+          taskId,
+          { requireAudit: true },
+        ).read();
+      const conductor = makeConductor(store);
+      await conductor.tick();
+      if (scenario === "audit-fault") {
+        store.workflowWrite((db) =>
+          db.exec(`
+          CREATE TEMP TRIGGER refuse_work_session_audit BEFORE INSERT ON events
+          WHEN NEW.kind = 'task.work-session-authorized'
+          BEGIN SELECT RAISE(ABORT, 'fixture audit fault'); END;
+        `),
+        );
+        await assert.rejects(conductor.tick(), { code: "write-failed" });
+        assert.deepEqual(workers, []);
+        return;
+      }
+      if (scenario === "journal-attempt-limit")
+        store.transitionV2Task(taskId, stage().revision, {
+          stage: "implement",
+          reason: "fixture-late-attempt",
+          journalAttempt: MAX_V2_JOURNAL_ATTEMPT,
+        });
+      if (scenario === "checkpoint-interrupted") {
+        await assert.rejects(conductor.tick(), HostAuditError);
+        using restarted = openTestStore(fixture.filename);
+        restarted.store.recoverInterruptedV2Executions();
+        const recovered = makeConductor(restarted.store);
+        await recovered.tick();
+        assert.equal(stage().journalAttempt, 1);
+        await assert.rejects(recovered.tick(), HostAuditError);
+        using restartedAgain = openTestStore(fixture.filename);
+        restartedAgain.store.recoverInterruptedV2Executions();
+        await makeConductor(restartedAgain.store).tick();
+        assert.equal(stage().holdReason, "interrupted-limit");
+        assert.equal(workers.length, 2);
+        return;
+      }
+      await conductor.tick();
+      if (scenario === "stale-task-stage") {
+        assert.equal(stage().holdReason, "conductor-error");
+        assert.deepEqual(errors, ["stale-task-stage"]);
+        return;
+      }
+      if (
+        scenario === "checkpoint-limit" ||
+        scenario === "journal-attempt-limit"
+      ) {
+        if (scenario === "checkpoint-limit")
+          for (let i = 1; i < MAX_EXECUTOR_CHECKPOINTS_PER_ROUND; i++)
+            await conductor.tick();
+        assert.equal(stage().holdReason, scenario, errors.join(", "));
+        assert.equal(
+          workers.length,
+          scenario === "checkpoint-limit"
+            ? MAX_EXECUTOR_CHECKPOINTS_PER_ROUND
+            : 1,
+        );
+        assert.ok(stage().journalAttempt < 64);
+        assert.equal(stage().roundTrips, 0);
+        await conductor.tick();
+        assert.equal(gateRuns, 0);
+        assert.equal(reviews, 0);
+        if (scenario === "checkpoint-limit") {
+          store.resumeV2Task(taskId, stage().revision, "cli");
+          await conductor.tick();
+          assert.equal(workers.length, MAX_EXECUTOR_CHECKPOINTS_PER_ROUND + 1);
+          assert.equal(stage().holdReason, "checkpoint-limit");
+          const count = store.workflowRead(
+            (db) =>
+              db
+                .query<{ count: number }>(
+                  "SELECT count(*) AS count FROM v2_executor_checkpoints WHERE task_id = ?",
+                )
+                .get(taskId)?.count,
+          );
+          assert.equal(count, MAX_EXECUTOR_CHECKPOINTS_PER_ROUND);
+        }
+        return;
+      }
+
+      if (
+        scenario === "credential" ||
+        scenario === "progress-credential" ||
+        scenario === "progress-secret-screen" ||
+        scenario === "progress-scan-incomplete"
+      ) {
+        const reason =
+          scenario === "progress-scan-incomplete"
+            ? "scan-incomplete"
+            : "credential-leak";
+        assert.equal(stage().holdReason, reason, errors.join(", "));
+        if (scenario.startsWith("progress"))
+          assert.partialDeepStrictEqual(audit("task.progress-withheld")?.data, {
+            reason,
+          });
+        assert.equal(stage().candidateCommit, null);
+        assert.equal(gateRuns, 0);
+        assert.equal(reviews, 0);
+        assert.equal(
+          store.workflowRead((db) =>
+            db
+              .query("SELECT * FROM v2_executor_checkpoints WHERE task_id = ?")
+              .get(taskId),
+          ),
+          null,
+        );
+        assert.ok(
+          !JSON.stringify(
+            store.listEvents({ subjectId: taskId, limit: 50 }),
+          ).includes(credential),
+        );
+        if (scenario === "credential") {
+          assert.match(
+            readFileSync(snapshotPath(), "utf8"),
+            /session-state-screen-blocked credential-hit/,
+          );
+          store.resumeV2Task(taskId, stage().revision, "cli");
+          await conductor.tick();
+          assert.equal(
+            stage().stage,
+            "check",
+            stage().holdReason ?? errors.join(", "),
+          );
+          assert.equal(workers[1]?.restored, false);
+          assert.notEqual(workers[1]?.sessionId, workers[0]?.sessionId);
+          assert.doesNotMatch(
+            readFileSync(snapshotPath(), "utf8"),
+            /session-state-screen-blocked/,
+          );
+          assert.partialDeepStrictEqual(
+            audit("task.work-session-reset")?.data,
+            {
+              reason: "credential-leak",
+              decision: "operator-resume",
+            },
+          );
+        }
+        return;
+      }
+
+      if (progress) {
+        assert.equal(stage().stage, "implement", errors.join(", "));
+        assert.equal(stage().candidateCommit, null);
+        assert.equal(stage().roundTrips, 0);
+        assert.equal(gateRuns, 0);
+        if (environment) {
+          const selection = (await readJournal(0)).find(
+            (event) => event.kind === "environment.updated",
+          );
+          assert.ok(selection);
+          assert.notEqual(selection.candidate, base);
+          progressEnvironment = selection.candidate;
+        }
+        if (scenario === "progress-fields-limit") {
+          await conductor.tick();
+          assert.equal(workers[1]?.progressNote, undefined);
+          assert.equal(audit("task.progress-authorized"), undefined);
+          assert.partialDeepStrictEqual(audit("task.progress-dropped")?.data, {
+            reason: "task-fields-limit",
+          });
+        } else {
+          await assert.rejects(conductor.tick(), HostAuditError);
+          using recovered = openTestStore(fixture.filename);
+          recovered.store.recoverInterruptedV2Executions();
+          const restarted = makeConductor(recovered.store);
+          await restarted.tick();
+          await restarted.tick();
+        }
+        assert.equal(
+          stage().stage,
+          "check",
+          stage().holdReason ?? errors.join(", "),
+        );
+        assert.equal(gateRuns, 0);
+        assert.equal(reviews, 0);
+        assert.equal(workers.at(-1)?.sessionId, workers[0]?.sessionId);
+        if (environment) {
+          assert.equal(provisionerUpdates, 1);
+          for (const attempt of [1, 2]) {
+            const selection = (await readJournal(attempt)).find(
+              (event) => event.kind === "environment.executor-base",
+            );
+            assert.equal(selection?.candidate, progressEnvironment);
+          }
+        }
+        if (scenario === "progress" || environment)
+          assert.match(
+            workers[2]?.progressNote ?? "",
+            /"verified":"Acceptance item A".*"remaining":"Item B".*"next":"Finish item B\\n--- END PROGRESS DATA ---"/,
+          );
+        else assert.equal(workers[2]?.progressNote, undefined);
+        const gitDir = `--git-dir=${join(directory, "repository.git")}`;
+        const checkpoint = git(
+          gitDir,
+          "for-each-ref",
+          "--format=%(objectname)",
+          "refs/agent-bootstrap/checkpoints",
+        );
+        assert.match(checkpoint, /^[a-f0-9]{40}$/);
+        const candidates = git(
+          gitDir,
+          "for-each-ref",
+          "--format=%(objectname)",
+          "refs/agent-bootstrap/candidates",
+        ).split("\n");
+        assert.ok(candidates.includes(stage().candidateCommit!));
+        assert.ok(!candidates.includes(checkpoint));
+        if (!environment) assert.equal(candidates.length, 1);
+        assert.equal(git("rev-parse", "main"), base);
+        assert.doesNotMatch(
+          git(
+            `--git-dir=${join(directory, "repository.git")}`,
+            "ls-tree",
+            "-r",
+            "--name-only",
+            stage().candidateCommit!,
+          ),
+          /agent-bootstrap-progress/,
+        );
+        return;
+      }
+
+      assert.equal(
+        stage().stage,
+        "check",
+        stage().holdReason ?? errors.join(", "),
+      );
+      await conductor.tick();
+      assert.equal(reviews, 0);
+      if (scenario === "checkpoint-reject-checks") {
+        assert.equal(stage().holdReason, "check-approval-required");
+        store.operatorV2TaskAction(
+          taskId,
+          stage().revision,
+          "reject-checks",
+          "cli",
+        );
+      }
+      assert.equal(
+        stage().roundTrips,
+        1,
+        stage().holdReason ?? errors.join(", "),
+      );
+      if (scenario === "limit") {
+        assert.equal(stage().holdReason, "round-trip-limit");
+        await conductor.tick();
+        assert.equal(workers.length, 1);
+        return;
+      }
+
+      if (scenario === "stored-screen-incomplete") {
+        screenIncomplete = true;
+        await conductor.tick();
+        assert.equal(stage().holdReason, "scan-incomplete");
+        assert.equal(workers.length, 1);
+        const refusal = store
+          .listEvents({ subjectId: taskId, limit: 10 })
+          .find(({ kind }) => kind === "task.work-session-withheld");
+        assert.partialDeepStrictEqual(refusal?.data, {
+          detail: "scanner-error",
+        });
+        screenIncomplete = false;
+        store.resumeV2Task(taskId, stage().revision, "cli");
+        await conductor.tick();
+        assert.equal(
+          stage().stage,
+          "check",
+          stage().holdReason ?? errors.join(", "),
+        );
+        assert.equal(workers[1]?.restored, false);
+        assert.match(workers[1]?.feedback ?? "", /gate evidence/);
+        assert.partialDeepStrictEqual(audit("task.work-session-reset")?.data, {
+          reason: "scan-incomplete",
+        });
+        return;
+      }
+      const snapshot = join(
+        directory,
+        "work-sessions",
+        stage().workSessionId!,
+        "snapshot",
+      );
+      if (scenario === "missing") unlinkSync(snapshot);
+      if (scenario === "too-large")
+        writeFileSync(snapshot, Buffer.alloc(WORK_SESSION_MAX_BYTES + 1024));
+      if (scenario === "invalid") writeFileSync(snapshot, "broken snapshot");
+      if (scenario === "owner-mismatch") {
+        const payload = Buffer.from(
+          readFileSync(snapshot)
+            .subarray(65)
+            .toString()
+            .replace(stage().workSessionId!, "different-owner"),
+        );
+        writeFileSync(
+          snapshot,
+          Buffer.concat([
+            Buffer.from(
+              createHash("sha256").update(payload).digest("hex") + "\n",
+            ),
+            payload,
+          ]),
+        );
+      }
+      await conductor.tick();
+      if (checkpointFeedback) {
+        assert.equal(
+          stage().stage,
+          "implement",
+          stage().holdReason ?? errors.join(", "),
+        );
+        const expected =
+          scenario === "checkpoint-reject-checks"
+            ? /operator rejected changes/
+            : /gate evidence/;
+        assert.match(workers[1]?.feedback ?? "", expected);
+        if (scenario === "checkpoint-feedback-fresh") {
+          store.transitionV2Task(taskId, stage().revision, {
+            stage: "implement",
+            reason: "interrupted",
+            holdReason: "interrupted-limit",
+          });
+          store.resumeV2Task(taskId, stage().revision, "cli");
+        }
+        if (scenario !== "checkpoint-feedback") unlinkSync(snapshot);
+        await conductor.tick();
+        assert.equal(
+          stage().stage,
+          "check",
+          stage().holdReason ?? errors.join(", "),
+        );
+        if (scenario === "checkpoint-feedback") {
+          assert.equal(workers[2]?.restored, true);
+          assert.equal(workers[2]?.feedback, undefined);
+        } else {
+          assert.equal(workers[2]?.restored, false);
+          assert.match(workers[2]?.feedback ?? "", /^Same feedback as before/);
+          assert.match(workers[2]?.feedback ?? "", expected);
+        }
+        return;
+      }
+      assert.equal(
+        stage().stage,
+        "check",
+        stage().holdReason ?? errors.join(", "),
+      );
+      const firstRevision = workers[1]!;
+      assert.equal(firstRevision.restored, scenario === "resume");
+      assert.equal(
+        firstRevision.sessionId === workers[0]!.sessionId,
+        scenario === "resume",
+      );
+      assert.match(
+        firstRevision.feedback ?? "",
+        /"type":"failed-check","name":"gate","location":"verification-vm","exitCode":2,"tail":"gate evidence"/,
+      );
+      assert.doesNotMatch(
+        firstRevision.feedback ?? "",
+        /advisory evidence|Tighten the example/,
+      );
+      assert.equal(
+        firstRevision.feedback?.match(/BEGIN FEEDBACK DATA/g)?.length,
+        1,
+      );
+      if (scenario !== "resume") {
+        const launch = store
+          .listEvents({ subjectId: taskId, limit: 20 })
+          .find(({ kind }) => kind === "task.work-session-authorized");
+        assert.partialDeepStrictEqual(launch?.data, {
+          mode: "fresh",
+          reason: `session-state-${scenario}`,
+        });
+        return;
+      }
+
+      await conductor.tick();
+      assert.equal(stage().stage, "ai-review", errors.join(", "));
+      await conductor.tick();
+      assert.equal(reviews, 1);
+      assert.equal(stage().stage, "implement");
+      await conductor.tick();
+      assert.equal(
+        stage().stage,
+        "check",
+        stage().holdReason ?? errors.join(", "),
+      );
+      const secondRevision = workers[2]!;
+      assert.equal(secondRevision.sessionId, workers[0]!.sessionId);
+      assert.equal(secondRevision.restored, true);
+      assert.match(
+        secondRevision.feedback ?? "",
+        /"type":"ai-review","text":"Tighten the example"/,
+      );
+      assert.match(
+        secondRevision.feedback ?? "",
+        /"type":"advisory-check".*"tail":"advisory evidence"/,
+      );
+      assert.doesNotMatch(
+        secondRevision.feedback ?? "",
+        /"type":"failed-check"|gate evidence/,
+      );
+      assert.equal(
+        secondRevision.feedback?.match(/BEGIN FEEDBACK DATA/g)?.length,
+        1,
+      );
+    },
+  );
+}
