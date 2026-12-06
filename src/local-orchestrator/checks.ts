@@ -55,6 +55,7 @@ export type CheckDefinition = {
   slots: number;
   flaky: "none" | "retry-once";
   triggers?: string[];
+  inputs?: string[];
 } & (
   | { where: "host"; hostCheck: string; argv?: never }
   | {
@@ -104,6 +105,14 @@ function parseWeight(value: unknown, key: string) {
   return result;
 }
 
+function parseCheckPaths(key: string, value: unknown) {
+  return verificationField(
+    key,
+    "Use up to 64 distinct relative patterns of at most 160 characters. ** must occupy a whole path segment.",
+    () => validateHumanReviewPatterns(value),
+  );
+}
+
 function parseCheck(
   value: unknown,
   key: string,
@@ -126,6 +135,7 @@ function parseCheck(
         "slots",
         "flaky",
         "triggers",
+        "inputs",
         "hostCheck",
       ]),
   );
@@ -219,6 +229,9 @@ function parseCheck(
         () => triggerPaths(check.triggers).sort(),
       ),
     }),
+    ...(Object.hasOwn(check, "inputs") && {
+      inputs: parseCheckPaths(`${key}.inputs`, check.inputs).sort(),
+    }),
   };
   if (where === "host") {
     if (layer !== "local")
@@ -280,11 +293,7 @@ export function parseChecksConfig(
       ),
     }),
     protectedPaths: Object.hasOwn(checks, "protectedPaths")
-      ? verificationField(
-          "checks.protectedPaths",
-          "Use up to 64 distinct relative patterns of at most 160 characters. ** must occupy a whole path segment.",
-          () => validateHumanReviewPatterns(checks.protectedPaths),
-        )
+      ? parseCheckPaths("checks.protectedPaths", checks.protectedPaths)
       : [],
     definitions: verificationField(
       "checks.definitions",
