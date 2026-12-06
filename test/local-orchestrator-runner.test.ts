@@ -2863,6 +2863,37 @@ test("Reviewer and Planner answers wrapped in one JSON code fence are accepted",
   assert.equal(store.getProposal(proposal.id)?.status, "approved");
 });
 
+for (const format of ["structured output", "trailing JSON"] as const) {
+  test(`Planner and approval Reviewer accept ${format}`, async () => {
+    using state = orchestratorFixture("local-runner-");
+    const { store } = state;
+    const goalId = registerGoal(store);
+    enableGoalAgentApproval(store);
+    const answer = (id: string, value: unknown): ReviewerRun => ({
+      id,
+      outcome: "ok",
+      response: Buffer.from(
+        JSON.stringify(
+          format === "structured output"
+            ? { result: "Here is my answer.", structured_output: value }
+            : { result: `Here is my answer.\n\n${JSON.stringify(value)}` },
+        ),
+      ),
+    });
+    const work = runner(store, {
+      runPlanner: async (_, id) => answer(id, { tasks: [task] }),
+      runReviewer: async (_, id) =>
+        answer(id, { decision: "approve", reasons: ["Fits the goal"] }),
+    });
+    const proposal = store.proposeGoal(goal, plannerOrigin);
+    const approval = await work.requestApproval(proposal.id);
+    await work.drain();
+    assert.equal(store.goalDecomposition(goalId)?.status, "succeeded");
+    assert.equal(store.getExecution(approval)?.status, "succeeded");
+    assert.equal(store.getProposal(proposal.id)?.status, "approved");
+  });
+}
+
 for (const humanApprovalRequired of [false, true]) {
   const outcome = humanApprovalRequired
     ? "human-approval-required"

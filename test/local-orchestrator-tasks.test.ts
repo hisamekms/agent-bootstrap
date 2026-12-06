@@ -3044,16 +3044,16 @@ test(
       ]),
     );
     const taskId = task(store, goal(store));
-    const prose = 'Here is the verdict: {"review":"pass"}'.padEnd(4094, "x");
-    const longNotes = JSON.stringify({
+    const prose = "Here is the verdict.".padEnd(4094, "x");
+    const longNotes = {
       review: "revise",
       notes: "é".repeat(1100),
-    });
+    };
     const answers = [
       prose + "😀",
       longNotes,
       null,
-      '\n```\n{"review":"pass"}\n```  ',
+      'I found no problems in this change.\n\n{"review":"pass"}',
     ];
     const reviewerIds: string[] = [];
     const actorFailure = {
@@ -3062,9 +3062,10 @@ test(
       exitCode: 1,
       tail: "<error>API Error: 529</error>",
     };
-    const claudeResult = (result: string) =>
+    const claudeResult = (result: string, structured_output?: unknown) =>
       JSON.stringify({
         result,
+        structured_output,
         usage: {
           input_tokens: 1,
           output_tokens: 1,
@@ -3096,7 +3097,11 @@ test(
           return {
             id: id!,
             outcome: "ok",
-            response: Buffer.from(claudeResult(answer)),
+            response: Buffer.from(
+              typeof answer === "string"
+                ? claudeResult(answer)
+                : claudeResult("", answer),
+            ),
           };
         },
         async runVerification() {
@@ -3105,16 +3110,28 @@ test(
       },
     });
     const work = runner(store, executor);
-    for (const [index, rawAnswer] of [prose, longNotes].entries()) {
+    const rawAnswers = [prose, JSON.stringify(longNotes)];
+    for (const [index, rawAnswer] of rawAnswers.entries()) {
       await work.drain();
+      const notes = "Reviewer answer was not valid review JSON.";
       assert.deepEqual(failure(store, taskId), {
         status: "failed",
         code: "review-concern",
       });
       assert.partialDeepStrictEqual(store.getExecution(reviewerIds[index]!), {
         status: "failed",
-        result: { review: "concern", rawAnswer },
+        result: { review: "concern", notes, rawAnswer },
       });
+      const journal = taskJournal(directory, taskId, index);
+      const noted = (await journal.read()).find(
+        (event) => event.kind === "review.noted",
+      );
+      assert.ok(noted);
+      assert.equal(noted.run, reviewerIds[index]);
+      assert.equal(
+        Buffer.from(await journal.readNote(noted.notes)).toString(),
+        notes,
+      );
       store.retryTask(taskId, index);
     }
     await work.drain();

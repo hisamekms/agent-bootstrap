@@ -70,8 +70,8 @@ export function guestOf(profile: ProfileName): GuestKind {
 
 /** Sandbox inputs and the guest command for one Planner, Worker or Reviewer
  * invocation. Every harness follows the same output contract: Worker prints
- * the collect request, Reviewer yields `{"review", "notes"}` JSON (after
- * `reviewerOutput`), Planner prints its plan. */
+ * the collect request, Reviewer yields a review or approval verdict, and
+ * Planner yields its plan. `reviewerOutput` unwraps Claude's role answers. */
 export interface RoleHarness {
   readonly harness: Harness;
   readonly model: string;
@@ -157,6 +157,10 @@ export function claudeRoleHarness(options: {
           model: options.model,
           maxTurns: options.maxTurns ?? CLAUDE_MAX_TURNS,
           timeoutMs: task.timeoutMs,
+          ...(task.role === "Reviewer" && {
+            answerSchema: task.mode === "approval" ? "approval" : "review",
+          }),
+          ...(task.role === "Planner" && { answerSchema: "plan" }),
           ...(task.environment ? { environment: true } : {}),
           ...(task.commitMessageRequired
             ? { commitMessageRequired: true }
@@ -172,12 +176,14 @@ export function claudeRoleHarness(options: {
         options.auth,
         guest,
       ),
-    // The CLI prints a result object; the review JSON is its text.
     reviewerOutput: (response) => {
       const result = parseClaudeCodeResult(response);
-      return result && !result.isError
-        ? Buffer.from(result.text.trim())
-        : undefined;
+      if (!result || result.isError) return undefined;
+      return Buffer.from(
+        result.structuredOutput !== undefined
+          ? JSON.stringify(result.structuredOutput)
+          : result.text.trim(),
+      );
     },
   };
 }

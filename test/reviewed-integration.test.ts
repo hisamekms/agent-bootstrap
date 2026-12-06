@@ -794,6 +794,30 @@ for (const scenario of [
   });
 }
 
+for (const [answer, notes] of [
+  [undefined, "Reviewer returned no answer."],
+  ['{"review":"unknown"}', "Reviewer answer was not valid review JSON."],
+] as const) {
+  test(`an ok Reviewer with ${answer ? "an invalid answer" : "no answer"} journals a concern`, async (t) => {
+    const { plan, git, host, journal } = await fixture(t);
+    const flow = new ReviewedIntegration(git, host, journal, {
+      ...plan,
+      reviewerOutput: () =>
+        answer === undefined ? undefined : Buffer.from(answer),
+    });
+    await flow.prepareCandidate();
+    assert.equal((await flow.reviewCandidate()).review, "concern");
+    const [noted, submitted] = (await journal.read()).slice(-2);
+    assert.equal(noted?.kind, "review.noted");
+    assert.equal(submitted?.kind, "review.submitted");
+    assert.equal(noted.run, submitted.run);
+    assert.equal(
+      Buffer.from(await journal.readNote(noted.notes)).toString(),
+      notes,
+    );
+  });
+}
+
 test("a failed authorization write prevents the integration ref update", async (t) => {
   const { plan, git, host, journal, journalDir } = await fixture(t);
   const flow = new ReviewedIntegration(git, host, journal, plan);

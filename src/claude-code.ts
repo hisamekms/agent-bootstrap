@@ -277,6 +277,41 @@ const roleTools = {
   },
 } as const;
 
+export const CLAUDE_ANSWER_SCHEMAS = Object.freeze({
+  review: JSON.stringify({
+    type: "object",
+    properties: {
+      review: { type: "string", enum: ["pass", "revise"] },
+      notes: { type: "string" },
+    },
+    required: ["review"],
+    additionalProperties: false,
+  }),
+  approval: JSON.stringify({
+    type: "object",
+    properties: {
+      decision: { type: "string", enum: ["approve", "reject"] },
+      reasons: { type: "array", items: { type: "string" }, maxItems: 16 },
+    },
+    required: ["decision", "reasons"],
+    additionalProperties: false,
+  }),
+  plan: JSON.stringify({
+    type: "object",
+    properties: {
+      goals: { type: "array", items: { type: "object" } },
+      tasks: { type: "array", items: { type: "object" } },
+    },
+    minProperties: 1,
+    maxProperties: 1,
+    additionalProperties: false,
+  }),
+});
+
+for (const schema of Object.values(CLAUDE_ANSWER_SCHEMAS)) {
+  if (schema.includes("'")) throw new Error("Invalid answer schema");
+}
+
 type ClaudePrompt =
   | { readonly role: "Researcher"; readonly prompt?: never }
   | {
@@ -286,6 +321,7 @@ type ClaudePrompt =
     };
 
 export type ClaudeCodeTask = ClaudePrompt & {
+  readonly answerSchema?: keyof typeof CLAUDE_ANSWER_SCHEMAS;
   readonly model: string;
   readonly maxTurns?: number;
   readonly timeoutMs: number;
@@ -762,6 +798,17 @@ export function claudeCodeCommand(
 ): SandboxCommand {
   if (guest !== "alpine" && guest !== "debian")
     throw new Error("Invalid guest kind");
+  const schema = task.answerSchema;
+  if (
+    schema !== undefined &&
+    (!Object.hasOwn(CLAUDE_ANSWER_SCHEMAS, schema) ||
+      !(
+        (task.role === "Reviewer" &&
+          (schema === "review" || schema === "approval")) ||
+        (task.role === "Planner" && schema === "plan")
+      ))
+  )
+    throw new Error("Invalid answer schema");
   const secretFile = auth.mode === "secret-file";
   const researcher = task.role === "Researcher";
   const canResearch = !researcher && task.role !== "Coordinator";
@@ -969,7 +1016,7 @@ ${RESEARCH_TOOL_INSTRUCTION}"`
       ${researcher ? "CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 " : ""}${CLAUDE_CODE_INSTRUCTION_ENV.join(" ")} \\
       ${secretFile ? `${secretFileLaunch(auth.variable, task.secretFileProbe === true, worker, researcher)} ` : ""}${CLAUDE_CODE.guestPath} -p ${credential?.bare ? "--bare " : ""}--strict-mcp-config --setting-sources '' \\
         --disable-slash-commands --no-session-persistence --output-format json \\
-        --model '${task.model}' --max-turns ${maxTurns} \\
+        --model '${task.model}' --max-turns ${maxTurns} ${schema ? `--json-schema '${CLAUDE_ANSWER_SCHEMAS[schema]}' ` : ""}\\
         --permission-mode "$permission_mode" \\
         ${researcher ? `--append-system-prompt '${researcherInstruction}' ` : ""}\\
         "$@" \\
@@ -1018,6 +1065,7 @@ export interface ClaudeActorMetrics {
 
 export interface ClaudeCodeResult {
   readonly text: string;
+  readonly structuredOutput?: unknown;
   readonly isError: boolean;
   readonly subtype?: string;
   readonly apiErrorStatus?: number;
@@ -1139,6 +1187,7 @@ export function parseClaudeCodeResult(
       (value.is_error === true || typeof value.api_error_status === "number") &&
       value.type === "result";
     if (typeof value.result !== "string" && !errorEnvelope) return null;
+    const structuredOutput = value.structured_output;
     const usage = value.usage as Record<string, unknown> | undefined;
     const count = (key: string) => {
       const number = usage?.[key];
@@ -1158,6 +1207,9 @@ export function parseClaudeCodeResult(
                 )
               : undefined) ?? ""),
       isError: value.is_error === true,
+      ...(structuredOutput !== null &&
+        typeof structuredOutput === "object" &&
+        !Array.isArray(structuredOutput) && { structuredOutput }),
       ...(typeof value.subtype === "string" && { subtype: value.subtype }),
       ...(typeof value.api_error_status === "number" &&
         Number.isInteger(value.api_error_status) && {

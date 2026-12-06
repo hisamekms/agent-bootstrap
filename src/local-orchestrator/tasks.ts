@@ -969,18 +969,19 @@ export function createTaskExecutor(options: {
         reviewerResponse = undefined;
         const result = await integration.reviewCandidate(id);
         const note = (await journal.read()).at(-2);
-        if (note?.kind === "review.noted")
-          return {
-            ...result,
+        const rawAnswer =
+          result.review === "concern"
+            ? rawReviewerAnswer(reviewer, reviewerResponse)
+            : undefined;
+        return {
+          ...result,
+          ...(note?.kind === "review.noted" && {
             notes: Buffer.from(await journal.readNote(note.notes)).toString(
               "utf8",
             ),
-          };
-        if (result.review === "concern") {
-          const rawAnswer = rawReviewerAnswer(reviewer, reviewerResponse);
-          if (rawAnswer !== undefined) return { ...result, rawAnswer };
-        }
-        return result;
+          }),
+          ...(rawAnswer !== undefined && { rawAnswer }),
+        };
       },
       ...(verification
         ? {

@@ -23,7 +23,10 @@ import {
   codexRoleHarness,
   parseActorHarnesses,
 } from "../src/actors.ts";
-import { CLAUDE_CODE_BUILDS } from "../src/claude-code.ts";
+import {
+  CLAUDE_ANSWER_SCHEMAS,
+  CLAUDE_CODE_BUILDS,
+} from "../src/claude-code.ts";
 import { ClaudeCodeCoordinator } from "../src/claude-coordinator.ts";
 import {
   codexAuthExitCode,
@@ -37,6 +40,7 @@ import {
   parseCodexWorkerReport,
 } from "../src/codex-exec.ts";
 import { EgressPolicy, HOST_SERVICE_NAME } from "../src/egress-policy.ts";
+import { taskReviewerOutput } from "../src/local-orchestrator/reviewer-answer.ts";
 import {
   workerHumanPathRulesPrompt,
   workerScopeRequestInstruction,
@@ -147,7 +151,50 @@ test("Claude role commands default to 50 turns", () => {
     });
     assert.equal(command.claudeMaxTurns, 50);
     assert.match(command.argv[2]!, /--max-turns 50 /);
+    if (role === "Worker")
+      assert.doesNotMatch(command.argv[2]!, /--json-schema/);
+    else {
+      const schema =
+        CLAUDE_ANSWER_SCHEMAS[role === "Planner" ? "plan" : "review"];
+      assert.ok(command.argv[2]!.includes(`--json-schema '${schema}'`));
+    }
   }
+  const approval = harness.command({
+    role: "Reviewer",
+    mode: "approval",
+    prompt: "fixture",
+    timeoutMs: 1000,
+  });
+  assert.ok(
+    approval.argv[2]!.includes(
+      `--json-schema '${CLAUDE_ANSWER_SCHEMAS.approval}'`,
+    ),
+  );
+});
+
+test("Claude role answers prefer structured output and recover JSON", () => {
+  const harness = claudeRoleHarness({
+    auth: { mode: "external" },
+    model: "fixture",
+    tools: [],
+  });
+  const unwrap = (result: string, structured_output?: unknown) => {
+    const response = Buffer.from(JSON.stringify({ result, structured_output }));
+    return Buffer.from(taskReviewerOutput(harness, response)!).toString();
+  };
+  const answer = '{"review":"pass"}';
+  assert.equal(unwrap('{"review":"revise"}', { review: "pass" }), answer);
+  assert.equal(unwrap(`The change looks good.\n\n\t${answer}`), answer);
+  assert.equal(
+    unwrap(`Prose\n\`\`\`\nexample\n\`\`\`\n\n\`\`\`json\n${answer}\n\`\`\``),
+    answer,
+  );
+  const outer = '{"tasks":[\n  {"title":"Example"}\n]}';
+  assert.equal(unwrap(`Prose\n{example}\n${outer}`), outer);
+  assert.equal(unwrap("Prose\n```json\n[]\n```"), "Prose\n```json\n[]\n```");
+  assert.equal(unwrap("Prose\n{}\nExtra text"), "Prose\n{}\nExtra text");
+  const tooMany = "Prose\n" + "{invalid}\n".repeat(64) + answer;
+  assert.equal(unwrap(tooMany), tooMany);
 });
 
 test("Codex Worker diagnostics preserve the default command and report bounded failure stderr", (t) => {
