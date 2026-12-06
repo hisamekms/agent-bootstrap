@@ -4176,8 +4176,9 @@ export class TrustedHost {
         !guestReportedNonzeroExit &&
         runtimeCode !== "output-limit" &&
         runtimeCode !== "collection-limit" &&
-        // A create rejection concerns host-assembled input, before guest execution.
-        (runtimeCode !== "invalid-input" || createFailed)
+        // A tree-mode create rejection concerns the host-assembled checkout.
+        (runtimeCode !== "invalid-input" ||
+          (createFailed && sandbox.repository))
       ) {
         const knownCode =
           verificationRuntimeCodes.find((code) => code === runtimeCode) ??

@@ -498,6 +498,50 @@ test("large tree reviews use pinned refs and bounded files and clean up the chec
   assert.equal(await f.leftovers(), 0);
 });
 
+test("a task review records concern when the path budget omits changes", async (t) => {
+  const f = await fixture(t, {});
+  f.edits.push((dir) => writeFile(join(dir, "README.md"), "changed\n"));
+  f.integration.candidateChanges = async () =>
+    Array.from({ length: 6000 }, (_, index) => ({
+      path: `docs/${index}/${"a".repeat(180)}.md`,
+      oldMode: "100644",
+      newMode: "100644",
+      target: undefined,
+    }));
+  const pin = await f.flow.prepare();
+  assert.equal(pin.review, "concern");
+  const summary = JSON.parse(
+    Buffer.from(f.specs[1]!.readOnlyFiles![0]!.bytes).toString(),
+  );
+  assert.ok(summary.omitted > 0);
+  const events = await f.journal.read();
+  const submitted = events.find(({ kind }) => kind === "review.submitted");
+  const noted = events.find(({ kind }) => kind === "review.noted");
+  assert.equal(submitted?.kind, "review.submitted");
+  assert.equal(noted?.kind, "review.noted");
+  assert.equal(submitted.review, "concern");
+  assert.equal(noted.run, submitted.run);
+  assert.match(
+    Buffer.from(await f.journal.readNote(noted.notes)).toString(),
+    /Review evidence omitted \d+ changed paths/,
+  );
+});
+
+test("Reviewer checkout cleanup failure preserves a task review pass", async (t) => {
+  const f = await fixture(t, {});
+  f.edits.push((dir) => writeFile(join(dir, "README.md"), "changed\n"));
+  const cleanup = f.integration.cleanupWorkspace.bind(f.integration);
+  let calls = 0;
+  f.integration.cleanupWorkspace = async (directory) => {
+    await cleanup(directory);
+    if (++calls === 2) throw new Error("fixture cleanup failed");
+  };
+  const pin = await f.flow.prepare();
+  assert.equal(calls, 2);
+  assert.equal(pin.review, "pass");
+  assert.equal(await f.leftovers(), 0);
+});
+
 test("verification without a result records its runtime code and a note", async (t) => {
   const f = await fixture(t, {});
   f.edits.push((dir) => writeFile(join(dir, "README.md"), "changed\n"));
@@ -1153,7 +1197,7 @@ test("review files budget the summary, exact whole patches, and other inputs", (
   const a = patch("a", limits.fileBytes);
   const b = patch("b");
   const c = patch("c");
-  const small = candidateReviewFiles({
+  const { files: small } = candidateReviewFiles({
     ...pin,
     diff: b,
     paths: ["b"],
@@ -1176,7 +1220,7 @@ test("review files budget the summary, exact whole patches, and other inputs", (
     path: `context-${i}`,
     bytes: Buffer.alloc(i < 3 ? limits.fileBytes : 0),
   }));
-  const bounded = candidateReviewFiles({
+  const { files: bounded } = candidateReviewFiles({
     ...pin,
     checkout: true,
     diff,
@@ -1207,7 +1251,7 @@ test("review files budget the summary, exact whole patches, and other inputs", (
     path: `input-${i}`,
     bytes: Buffer.alloc(i === 3 ? limits.fileBytes - 2048 : limits.fileBytes),
   }));
-  const byBytes = candidateReviewFiles({
+  const { files: byBytes } = candidateReviewFiles({
     ...pin,
     diff: Buffer.concat([a, prior, b, patch("c", 2048)]),
     paths: ["a", "b", "c"],
@@ -1226,15 +1270,85 @@ test("review files budget the summary, exact whole patches, and other inputs", (
     ) <=
       limits.workspaceBytes - 1024,
   );
-  const paths = Array.from(
-    { length: 6000 },
-    (_, i) => `dir-long-${i}/file.txt`,
-  );
+  const paths = [
+    ...Array.from(
+      { length: 6000 },
+      (_, i) => `dir-long-${i}/path-with-long-name.txt`,
+    ),
+    "a",
+    "b",
+    "c",
+  ];
   const wide = candidateReviewFiles({ ...pin, diff, paths, otherFiles: [] });
-  assert.ok(wide[0]!.bytes.length <= 64 * 1024);
-  assert.ok(summary(wide).omitted > 0);
+  const metadata = summary(wide.files);
+  assert.ok(wide.files[0]!.bytes.length <= 64 * 1024);
+  assert.equal(wide.omitted, 0);
+  assert.equal(metadata.omitted, undefined);
+  assert.equal(wide.completeDiff, false);
+  assert.deepEqual(metadata.changes, []);
+  assert.deepEqual(metadata.pathFiles, [
+    "candidate-paths/0001.json",
+    "candidate-paths/0002.json",
+  ]);
+  const listed = (review: typeof wide) =>
+    summary(review.files).pathFiles.flatMap((path: string) =>
+      JSON.parse(
+        Buffer.from(
+          review.files.find((file) => file.path === path)!.bytes,
+        ).toString(),
+      ),
+    );
+  const changes = listed(wide);
+  assert.deepEqual(
+    changes.map(({ path }: { path: string }) => path),
+    paths,
+  );
+  for (const [path, patch] of [
+    ["b", b],
+    ["c", c],
+  ] as const) {
+    const ref = changes.find(
+      (change: { path: string }) => change.path === path,
+    )?.diff;
+    assert.ok(ref);
+    assert.deepEqual(
+      wide.files.find((file) => file.path === ref)?.bytes,
+      patch,
+    );
+  }
+  assert.ok(wide.files.every(({ bytes }) => bytes.length <= limits.fileBytes));
+
+  const noPatchSlots = Array.from({ length: limits.files - 4 }, (_, i) => ({
+    path: `context-${i}`,
+    bytes: Buffer.alloc(0),
+  }));
+  const pathsFirst = candidateReviewFiles({
+    ...pin,
+    diff,
+    paths,
+    otherFiles: noPatchSlots,
+  });
+  assert.equal(pathsFirst.omitted, 0);
+  assert.equal(listed(pathsFirst).length, paths.length);
+  assert.equal(pathsFirst.files.length, 3);
+
+  const tight = candidateReviewFiles({
+    ...pin,
+    diff,
+    paths,
+    otherFiles: occupied,
+  });
+  assert.ok(tight.omitted > 0);
+  assert.equal(summary(tight.files).omitted, tight.omitted);
   assert.equal(
-    summary(wide).changes.length + summary(wide).omitted,
+    summary(tight.files).changes.length + tight.omitted,
     paths.length,
+  );
+  assert.ok(
+    [...occupied, ...tight.files].reduce(
+      (total, { bytes }) => total + bytes.length,
+      0,
+    ) <=
+      limits.workspaceBytes - 1024,
   );
 });

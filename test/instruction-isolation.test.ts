@@ -173,6 +173,7 @@ test("Claude sends layers in the system prompt and points Workers to revision no
   using directory = mkdtempDisposableSync(join(tmpdir(), "ab-claude-layers-"));
   const root = directory.path;
   const review = join(root, "review");
+  const reviewNotes = join(root, "review-notes");
   const workspace = join(root, "workspace");
   const capture = join(root, "capture");
   const layersPath = join(review, INSTRUCTION_LAYERS_FILE);
@@ -216,7 +217,7 @@ printf '%s' '{"result":"fixture","is_error":false}'
     body = body
       .replaceAll(/\/tmp\/(claude(?:-out\.json|-err)?)/g, '"$FIXTURE_ROOT/$1"')
       .replaceAll(
-        /\/(review|workspace)(?!\.)(\/[a-z.-]+)?/g,
+        /\/(review-notes|review|workspace)(?!\.)(\/[a-z.-]+)?/g,
         '"$FIXTURE_ROOT/$1$2"',
       );
     return spawnSync(
@@ -255,12 +256,16 @@ ${body}`,
       if (role === "Worker") {
         assert.ok(seen.indexOf(operatorNote) > seen.indexOf(prompt));
         assert.ok(seen.includes("Revision feedback for this attempt is in "));
-        assert.equal(readFileSync(capture + ".directory", "utf8"), review);
-        if (auth === secretFile)
-          assert.equal(
-            statSync(join(review, "review-notes.txt")).mode & 0o777,
-            0o644,
-          );
+        assert.equal(readFileSync(capture + ".directory", "utf8"), reviewNotes);
+        const copy = join(reviewNotes, "review-notes.txt");
+        assert.equal(readFileSync(copy, "utf8"), note);
+        assert.equal(statSync(reviewNotes).mode & 0o777, 0o755);
+        assert.equal(statSync(copy).mode & 0o777, 0o444);
+        assert.equal(
+          statSync(join(review, "review-notes.txt")).mode & 0o777,
+          0o600,
+        );
+        rmSync(reviewNotes, { recursive: true });
       }
     }
   }
@@ -296,7 +301,7 @@ test("Claude managed settings disable memory and restrict the AGENTS.md plugin",
           const settings = managedClaudeSettings(actor, shell, mounts, auth);
           assert.equal(
             settings.permissions.allow.includes(
-              "Read(//review/review-notes.txt)",
+              "Read(//review-notes/review-notes.txt)",
             ),
             actor === "Executor",
           );

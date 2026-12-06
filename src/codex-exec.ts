@@ -393,6 +393,10 @@ ${workerScopeRequestInstruction}'
       : task.role === "Reviewer" && task.mode === "approval"
         ? `${nonce}
     test -f proposal.json
+    if [ -f candidate.summary.json ] && [ ! -f candidate.diff ]; then
+      printf '%s' 'oversized'
+      exit 0
+    fi
     # Bound the combined evidence size in bytes before inlining it.
     approval_bytes=0
     approval_prompt="$prompt

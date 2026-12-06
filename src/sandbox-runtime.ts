@@ -407,6 +407,8 @@ export const VERIFICATION_LIFETIME_GRACE_MS = 150_000;
 export const VERIFICATION_TAIL_PATH = "/tmp/agent-bootstrap-verification/tail";
 export const VERIFICATION_TAIL_LIMIT = 16 * 1024;
 export const REVIEW_NOTES_PATH = "/review/review-notes.txt";
+export const REVIEW_NOTES_GUEST_DIR = "/review-notes";
+export const REVIEW_NOTES_GUEST_PATH = `${REVIEW_NOTES_GUEST_DIR}/review-notes.txt`;
 /** Review notes are untrusted text; only their digest enters the journal. */
 export const NOTE_LIMIT_BYTES = 2048;
 export const VERIFICATION_NOTE_LIMIT_BYTES = VERIFICATION_TAIL_LIMIT + 128;

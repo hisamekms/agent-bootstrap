@@ -405,6 +405,23 @@ test("the Codex approval command inlines the policy and complete approval inputs
     writeFileSync(join(directory, "candidate.diff"), "x".repeat(65_536));
     assert.equal(run(), "oversized");
     assert.equal(existsSync(join(directory, "approval.json")), false);
+    rmSync(join(directory, "candidate.diff"));
+    writeFileSync(
+      join(directory, "candidate.summary.json"),
+      '{"fullDiff":false}',
+    );
+    mkdirSync(join(directory, "candidate-diff"));
+    for (const file of ["0001.diff", "0002.diff"])
+      writeFileSync(
+        join(directory, "candidate-diff", file),
+        "x".repeat(140_000),
+      );
+    assert.equal(run(), "oversized");
+    assert.equal(existsSync(join(directory, "approval.json")), false);
+
+    rmSync(join(directory, "candidate.summary.json"));
+    rmSync(join(directory, "task.json"));
+    assert.match(run(), /--- BEGIN proposal\.json /);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

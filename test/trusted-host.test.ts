@@ -1034,7 +1034,7 @@ test("Verification distinguishes runtime errors from guest-reported failures", a
   assert.deepEqual(cleanup.infrastructureFailure, { code: "cleanup-failed" });
 });
 
-test("Verification classifies create-stage invalid-input as infrastructure and audits the code", async (t) => {
+test("Verification audits create-stage invalid-input in both modes and treats it as infrastructure in tree mode", async (t) => {
   const audit = new SqliteAudit(fixture(t));
   t.after(() => audit.close());
   const { runtime, calls } = adapter('{"review":"pass"}');
@@ -1042,18 +1042,24 @@ test("Verification classifies create-stage invalid-input as infrastructure and a
     throw new SandboxRuntimeError("invalid-input");
   };
   const host = new TrustedHost(audit, runtime, profiles);
-  const run = await host.runVerification({ sandbox: {}, ...quick });
-  assert.equal(run.outcome, "failed");
-  assert.deepEqual(run.infrastructureFailure, { code: "invalid-input" });
-  assert.equal(run.runtimeCode, "invalid-input");
-  const create = audit
-    .read(run.id)
-    .find(
-      ({ kind, operation }) =>
-        kind === "operation.finished" && operation === "sandbox.create",
+  const repository = { gitDir: "/x/git", tree: "/x/tree.tar" };
+  for (const sandbox of [{ repository }, {}]) {
+    const run = await host.runVerification({ sandbox, ...quick });
+    assert.equal(run.outcome, "failed");
+    assert.deepEqual(
+      run.infrastructureFailure,
+      sandbox.repository ? { code: "invalid-input" } : undefined,
     );
-  assert.equal(create?.outcome, "failed");
-  assert.deepEqual(create.detail, { code: "invalid-input" });
+    assert.equal(run.runtimeCode, "invalid-input");
+    const create = audit
+      .read(run.id)
+      .find(
+        ({ kind, operation }) =>
+          kind === "operation.finished" && operation === "sandbox.create",
+      );
+    assert.equal(create?.outcome, "failed");
+    assert.deepEqual(create.detail, { code: "invalid-input" });
+  }
   assert.deepEqual(calls, []);
 });
 
@@ -1791,31 +1797,32 @@ test("only Researcher managed settings enable built-in web tools", () => {
 });
 
 test("secret-file managed settings retain pre-S11 containment bytes for existing actors", () => {
-  for (const [commits, research, digest] of [
+  for (const [commits, research, priorDigest, digest] of [
     [
       false,
       false,
       "d07f8dee346b5aff88d5904be30e6ba3761c68377c1a49002511f8a45084cbbe",
+      "3511a1057b95a76313490be16f12a0300266412507ae6473d96010653b6d4a2c",
     ],
     [
       false,
       true,
       "08b71cefa64009fa560203b3d08eb33bb61f358bfdd2da7dd31873dc15d6cd72",
+      "21052154e3cd1a55d58bfc4f8fdfb1073a0288ca8556aa74d752926b2567eb81",
     ],
     [
       true,
       false,
       "9dd180acbf7e1de4382a2f7d381a70c95fd7f8cb61fa776842c7672e1da7b97a",
+      "6698bf5f5d03eb3ac359d946b14435a5101ddb0c096e09e51e7306d91a102d86",
     ],
     [
       true,
       true,
       "138f8571d02ff4ffe06829c8d92c753058c4d600594a2a50177903c907856098",
+      "97527c761d9e6361e7f8bfd1dbafbef09471b26e00b1f0c5c4bf05d45c58c4ed",
     ],
   ] as const) {
-    // Hashes captured from ca93b6b using the settings arguments in containment(),
-    // plus the Executor's Read of review-notes.txt and the Reviewer's reads of
-    // the candidate checkout under /workspace.
     const settings = (
       ["Planner", "Executor", "Reviewer", "Researcher"] as const
     ).map((actor) =>
@@ -1831,10 +1838,13 @@ test("secret-file managed settings retain pre-S11 containment bytes for existing
           : undefined,
       ),
     );
-    assert.equal(
-      createHash("sha256").update(JSON.stringify(settings)).digest("hex"),
-      digest,
-    );
+    const json = JSON.stringify(settings);
+    const rule = "Read(//review-notes/review-notes.txt)";
+    assert.equal(json.split(rule).length, 2);
+    // Restoring the previous Read rule must reproduce the previous JSON bytes.
+    const prior = json.replace(rule, "Read(//review/review-notes.txt)");
+    assert.equal(createHash("sha256").update(prior).digest("hex"), priorDigest);
+    assert.equal(createHash("sha256").update(json).digest("hex"), digest);
   }
 });
 

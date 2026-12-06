@@ -31,7 +31,7 @@ import { leaseConciergeVolume } from "../volumes/concierge.ts";
 import { SECRET_TOOL_DIRS } from "../secret-file.ts";
 import { RESEARCH_MCP_TOOL } from "../research-tool.ts";
 import {
-  REVIEW_NOTES_PATH,
+  REVIEW_NOTES_GUEST_PATH,
   WORKER_MESSAGE_PATH,
   WORKER_SCOPE_REQUEST_PATH,
 } from "../sandbox-runtime.ts";
@@ -90,7 +90,9 @@ export function managedClaudeSettings(
           ...fileTools
             .slice(0, actor === "Executor" ? 5 : 3)
             .map((tool) => `${tool}(/${scope}/**)`),
-          ...(actor === "Executor" ? [`Read(/${REVIEW_NOTES_PATH})`] : []),
+          ...(actor === "Executor"
+            ? [`Read(/${REVIEW_NOTES_GUEST_PATH})`]
+            : []),
           // A tree-mode Reviewer reads the candidate checkout; nothing is collected.
           ...(actor === "Reviewer"
             ? fileTools.slice(0, 3).map((tool) => `${tool}(//workspace/**)`)

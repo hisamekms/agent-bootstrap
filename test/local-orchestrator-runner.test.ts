@@ -2006,7 +2006,16 @@ test("Reviewer sees only digest-bound approval files and registers an approved t
   );
 });
 
-for (const scenario of ["large", "small", "git failure", "Reviewer failure"]) {
+for (const scenario of [
+  "large",
+  "small",
+  "git failure",
+  "large diff and git failure",
+  "omitted paths",
+  "chunked paths",
+  "cleanup failure",
+  "Reviewer and cleanup failure",
+]) {
   test(`integration approval evidence and cleanup with ${scenario}`, async () => {
     using state = orchestratorFixture("local-runner-");
     const { store, root } = state;
@@ -2014,12 +2023,26 @@ for (const scenario of ["large", "small", "git failure", "Reviewer failure"]) {
       ...goal,
       policies: { integration: "agent" },
     });
-    const registration = store.proposeTask({ ...task, goalId }, operator);
+    const wide = scenario === "omitted paths" || scenario === "chunked paths";
+    const registration = store.proposeTask(
+      {
+        ...task,
+        goalId,
+        ...(wide && { paths: ["src/"] }),
+      },
+      operator,
+    );
     assert.equal(registration.status, "registered");
     const { taskId } = registration;
     assert.ok(store.claimTask(taskId));
     const path = task.paths[0]!;
-    const addition = scenario === "large" ? "x".repeat(256 * 1024) : "small";
+    const gitFails = scenario.includes("git failure");
+    const large = scenario.startsWith("large");
+    const cleanupFails = scenario.includes("cleanup failure");
+    const reviewerFails = scenario.includes("Reviewer");
+    const insufficientEvidence =
+      scenario === "large diff and git failure" || scenario === "omitted paths";
+    const addition = large ? "x".repeat(256 * 1024) : "small";
     const diff = Buffer.from(
       `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-old\n+${addition}\n`,
     );
@@ -2041,13 +2064,22 @@ for (const scenario of ["large", "small", "git failure", "Reviewer failure"]) {
       goalId,
       taskId,
       branch: goalBranch(goalId),
-      changedPaths: [path],
+      changedPaths: wide
+        ? [
+            path,
+            ...Array.from(
+              { length: scenario === "omitted paths" ? 6400 : 4800 },
+              (_, i) =>
+                `src/${i}/${"a".repeat(scenario === "omitted paths" ? 150 : 48)}.md`,
+            ),
+          ]
+        : [path],
       review: { result: "pass" as const },
       symlinks: [],
       verified: true,
     };
     const proposal = store.proposeIntegration(content, review, {
-      changedFiles: 1,
+      changedFiles: content.changedPaths.length,
       changedLines: 2,
     });
     const workspace = join(root, "approval-workspace");
@@ -2070,20 +2102,24 @@ for (const scenario of ["large", "small", "git failure", "Reviewer failure"]) {
         async prepareReviewWorkspace(input) {
           assert.partialDeepStrictEqual(input, content);
           prepared++;
-          if (scenario === "git failure")
-            throw new GitIntegrationError("git-failed");
+          if (gitFails) throw new GitIntegrationError("git-failed");
           mkdirSync(workspace);
           return {
             repository,
             async cleanup() {
               rmSync(workspace, { recursive: true });
               cleaned++;
+              if (cleanupFails) throw new Error("fixture cleanup failed");
             },
           };
         },
       },
       async runReviewer(plan, id) {
-        const hasCheckout = scenario !== "git failure";
+        assert.ok(
+          !insufficientEvidence,
+          "Reviewer must not run with incomplete evidence",
+        );
+        const hasCheckout = !gitFails;
         assert.equal(existsSync(workspace), hasCheckout);
         assert.deepEqual(
           plan.sandbox.repository,
@@ -2091,9 +2127,24 @@ for (const scenario of ["large", "small", "git failure", "Reviewer failure"]) {
         );
         const summary = JSON.parse(file(plan, "candidate.summary.json"));
         assert.equal(summary.checkout, hasCheckout ? "/workspace" : undefined);
-        assert.equal(summary.fullDiff, scenario !== "large");
-        assert.deepEqual(summary.changes, [{ path, status: "modified" }]);
-        if (scenario === "large")
+        assert.equal(summary.fullDiff, !large);
+        if (wide) {
+          const proposal = JSON.parse(file(plan, "proposal.json"));
+          assert.equal(proposal.content.changedPaths, undefined);
+          assert.equal(proposal.changedPathsFile, "candidate.summary.json");
+          assert.equal(summary.omitted, undefined);
+          assert.deepEqual(
+            summary.pathFiles.flatMap((entry: string) =>
+              JSON.parse(file(plan, entry)).map(
+                ({ path }: { path: string }) => path,
+              ),
+            ),
+            content.changedPaths,
+          );
+        } else {
+          assert.deepEqual(summary.changes, [{ path, status: "modified" }]);
+        }
+        if (large)
           assert.ok(
             !plan.sandbox.readOnlyFiles?.some(
               ({ path }) => path === "candidate.diff",
@@ -2101,7 +2152,8 @@ for (const scenario of ["large", "small", "git failure", "Reviewer failure"]) {
           );
         else assert.equal(file(plan, "candidate.diff"), diff.toString());
         reviewed++;
-        if (scenario === "Reviewer failure") throw new Error("launch failed");
+        if (reviewerFails)
+          throw new OrchestratorStoreError("invalid-transition");
         return response(id, {
           decision: "approve",
           reasons: ["Fits the goal"],
@@ -2110,18 +2162,26 @@ for (const scenario of ["large", "small", "git failure", "Reviewer failure"]) {
     });
     const id = await work.requestApproval(proposal.id);
     await work.drain();
-    const attempts = scenario === "Reviewer failure" ? 2 : 1;
+    const attempts = reviewerFails || insufficientEvidence ? 2 : 1;
     assert.equal(prepared, attempts);
-    assert.equal(reviewed, attempts);
-    assert.equal(cleaned, scenario === "git failure" ? 0 : attempts);
+    assert.equal(reviewed, insufficientEvidence ? 0 : attempts);
+    assert.equal(cleaned, gitFails ? 0 : attempts);
     assert.equal(existsSync(workspace), false);
+    if (insufficientEvidence)
+      assert.partialDeepStrictEqual(store.getExecution(id)?.result, {
+        code: "file-limits",
+      });
+    if (reviewerFails)
+      assert.partialDeepStrictEqual(store.getExecution(id)?.result, {
+        code: "invalid-transition",
+      });
     assert.equal(
       store.getExecution(id)?.status,
-      scenario === "Reviewer failure" ? "failed" : "succeeded",
+      reviewerFails || insufficientEvidence ? "failed" : "succeeded",
     );
     assert.equal(
       store.getProposal(proposal.id)?.status,
-      scenario === "Reviewer failure" ? "pending" : "approved",
+      reviewerFails || insufficientEvidence ? "pending" : "approved",
     );
   });
 }

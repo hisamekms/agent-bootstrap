@@ -1553,7 +1553,7 @@ test("managed settings keep mounts outside file-tool scopes and remove shell too
     // reads the candidate checkout.
     const extra =
       actor === "Executor"
-        ? ["Read(//review/review-notes.txt)"]
+        ? ["Read(//review-notes/review-notes.txt)"]
         : ["Read", "Glob", "Grep"].map((tool) => `${tool}(//workspace/**)`);
     assert.ok(
       settings.permissions.allow.every(

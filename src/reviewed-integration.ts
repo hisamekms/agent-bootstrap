@@ -1201,6 +1201,7 @@ export class ReviewedIntegration {
         });
       }
     }
+    let omitted = 0;
     if (tree) {
       const paths = changes.map(({ path }) => path);
       const review = candidateReviewFiles({
@@ -1211,10 +1212,11 @@ export class ReviewedIntegration {
         otherFiles: files,
       });
       await (this.#plan.scanCandidate ?? builtInCredentialScanner)(
-        review[0]!.bytes,
+        ...review.files.slice(0, 1).map(({ bytes }) => bytes),
         ...paths,
       );
-      files.unshift(...review);
+      files.unshift(...review.files);
+      omitted = review.omitted;
     }
     await this.#recordInstructionLayers("Reviewer", instructions);
     const prepared = tree
@@ -1224,7 +1226,7 @@ export class ReviewedIntegration {
         })
       : undefined;
     try {
-      return await this.#host.runReviewer(
+      const run = await this.#host.runReviewer(
         {
           sandbox: {
             ...this.#plan.reviewerSandbox,
@@ -1242,8 +1244,15 @@ export class ReviewedIntegration {
           ? { hostServices: this.#plan.reviewerHostServices }
           : undefined,
       );
+      return { run, omitted };
     } finally {
-      if (prepared) await this.#cleanup(prepared);
+      if (prepared)
+        await this.#cleanup(prepared, () =>
+          console.warn(
+            "Task Reviewer checkout cleanup failed",
+            id ?? this.#journal.id,
+          ),
+        );
     }
   }
 
@@ -1791,11 +1800,15 @@ export class ReviewedIntegration {
     }
   }
 
-  async #cleanup(prepared: PreparedWorkspace): Promise<void> {
+  async #cleanup(
+    prepared: PreparedWorkspace,
+    onFailure?: () => void,
+  ): Promise<void> {
     try {
       await this.#git.cleanupWorkspace(prepared.directory);
     } catch {
       // A leftover private directory must not mask the run's own outcome.
+      onFailure?.();
     }
   }
 
@@ -2181,15 +2194,27 @@ export class ReviewedIntegration {
         instructionLayers: { reviewer: instructionLayersRecord(instructions) },
       }),
     });
-    const reviewer = await this.#review(pin, diff, instructions, id);
-    const transformed = this.#plan.reviewerOutput
-      ? this.#plan.reviewerOutput(reviewer.response)
-      : reviewer.response;
-    const { review, notes } = reviewResult({
-      id: reviewer.id,
-      outcome: reviewer.outcome,
-      ...(transformed ? { response: transformed } : {}),
-    });
+    const { run: reviewer, omitted } = await this.#review(
+      pin,
+      diff,
+      instructions,
+      id,
+    );
+    const response = omitted
+      ? undefined
+      : this.#plan.reviewerOutput
+        ? this.#plan.reviewerOutput(reviewer.response)
+        : reviewer.response;
+    const { review, notes } = omitted
+      ? {
+          review: "concern" as const,
+          notes: `Review evidence omitted ${omitted} changed paths.`,
+        }
+      : reviewResult({
+          id: reviewer.id,
+          outcome: reviewer.outcome,
+          ...(response ? { response } : {}),
+        });
     if (notes !== undefined)
       await append({
         kind: "review.noted",
