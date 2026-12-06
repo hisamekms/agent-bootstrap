@@ -116,7 +116,7 @@ import {
   type CommitConvention,
 } from "../commit-convention.ts";
 import type { GoalPublisher } from "../publish/goals.ts";
-import type { TrustedHost } from "../trusted-host.ts";
+import type { ReviewerPlan, TrustedHost } from "../trusted-host.ts";
 import { isBunProfile, type ProfileName } from "../sandbox-profiles.ts";
 import {
   allowsPath,
@@ -214,10 +214,18 @@ export interface TaskFlow {
   };
 }
 
+export interface ReviewWorkspace {
+  readonly repository: NonNullable<ReviewerPlan["sandbox"]["repository"]>;
+  cleanup(): Promise<void>;
+}
+
 export interface TaskExecutor {
   open(task: Task): Promise<TaskFlow>;
   existingBase?(goalId: string): Promise<string | null>;
   diff(content: IntegrationContent): Promise<Uint8Array>;
+  prepareReviewWorkspace?(
+    content: IntegrationContent,
+  ): Promise<ReviewWorkspace>;
   integrate?(proposalId: string): Promise<void | "deferred">;
   resumeHostChecks?(): Promise<void>;
 }
@@ -1413,6 +1421,21 @@ export function createTaskExecutor(options: {
       const diff = await pinnedDiff(git, content);
       if (scan) await scan(diff, await git.candidateMessage(content.candidate));
       return diff;
+    },
+    async prepareReviewWorkspace(content) {
+      const git = localGit(directory, content.branch);
+      const {
+        gitDir,
+        tree,
+        directory: workspace,
+      } = await git.prepareWorkspace({
+        base: content.base,
+        previous: content.candidate,
+      });
+      return {
+        repository: { gitDir, tree },
+        cleanup: () => git.cleanupWorkspace(workspace),
+      };
     },
   };
 }

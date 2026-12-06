@@ -1,6 +1,12 @@
 import { ClaudeRunError } from "../src/local-orchestrator/claude-errors.ts";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync, symlinkSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { readTargetInstructionLayers } from "../src/local-orchestrator/concierge.ts";
 import {
@@ -23,8 +29,10 @@ import {
 } from "../src/local-orchestrator/runner.ts";
 import {
   canonicalJson,
+  goalBranch,
   validateTaskContent,
 } from "../src/local-orchestrator/model.ts";
+import { GitIntegrationError } from "../src/git-integration.ts";
 import {
   OrchestratorStore,
   OrchestratorStoreError,
@@ -649,7 +657,19 @@ test("a Goal approval Reviewer receives readable dependencies with the stored di
     plannerOrigin,
   );
   const work = runner(store, {
+    tasks: {
+      async open() {
+        assert.fail("unexpected Task run");
+      },
+      async diff() {
+        assert.fail("unexpected diff");
+      },
+      async prepareReviewWorkspace() {
+        assert.fail("unexpected checkout");
+      },
+    },
     async runReviewer(plan, id) {
+      assert.equal(plan.sandbox.repository, undefined);
       assert.partialDeepStrictEqual(JSON.parse(file(plan, "proposal.json")), {
         digest: proposal.digest,
         content: { dependsOn: [dependency] },
@@ -1922,6 +1942,7 @@ test("Reviewer sees only digest-bound approval files and registers an approved t
     },
     limits: { approvalTimeoutMs: 3456 },
     runReviewer: async (plan, id) => {
+      assert.equal(plan.sandbox.repository, undefined);
       assert.equal(store.getExecution(id)?.status, "running");
       assert.equal(plan.command.timeoutMs, 3456);
       assert.ok(
@@ -1984,6 +2005,126 @@ test("Reviewer sees only digest-bound approval files and registers an approved t
     },
   );
 });
+
+for (const scenario of ["large", "small", "git failure", "Reviewer failure"]) {
+  test(`integration approval evidence and cleanup with ${scenario}`, async () => {
+    using state = orchestratorFixture("local-runner-");
+    const { store, root } = state;
+    const goalId = registerGoal(store, {
+      ...goal,
+      policies: { integration: "agent" },
+    });
+    const registration = store.proposeTask({ ...task, goalId }, operator);
+    assert.equal(registration.status, "registered");
+    const { taskId } = registration;
+    assert.ok(store.claimTask(taskId));
+    const path = task.paths[0]!;
+    const addition = scenario === "large" ? "x".repeat(256 * 1024) : "small";
+    const diff = Buffer.from(
+      `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-old\n+${addition}\n`,
+    );
+    const pin = {
+      base: "a".repeat(40),
+      candidate: "b".repeat(40),
+      digest: createHash("sha256").update(diff).digest("hex"),
+    };
+    const { id: review } = store.createExecution({
+      taskId,
+      actor: "Reviewer",
+      mode: "review",
+      requestedBy: { kind: "host" },
+    });
+    store.startExecution(review);
+    store.finishExecution(review, "succeeded", { review: "pass", pin });
+    const content = {
+      ...pin,
+      goalId,
+      taskId,
+      branch: goalBranch(goalId),
+      changedPaths: [path],
+      review: { result: "pass" as const },
+      symlinks: [],
+      verified: true,
+    };
+    const proposal = store.proposeIntegration(content, review, {
+      changedFiles: 1,
+      changedLines: 2,
+    });
+    const workspace = join(root, "approval-workspace");
+    const repository = {
+      gitDir: join(workspace, ".git"),
+      tree: join(workspace, "tree.tar"),
+    };
+    let prepared = 0;
+    let cleaned = 0;
+    let reviewed = 0;
+    const work = runner(store, {
+      tasks: {
+        async open() {
+          assert.fail("unexpected Task run");
+        },
+        async diff(input) {
+          assert.partialDeepStrictEqual(input, content);
+          return diff;
+        },
+        async prepareReviewWorkspace(input) {
+          assert.partialDeepStrictEqual(input, content);
+          prepared++;
+          if (scenario === "git failure")
+            throw new GitIntegrationError("git-failed");
+          mkdirSync(workspace);
+          return {
+            repository,
+            async cleanup() {
+              rmSync(workspace, { recursive: true });
+              cleaned++;
+            },
+          };
+        },
+      },
+      async runReviewer(plan, id) {
+        const hasCheckout = scenario !== "git failure";
+        assert.equal(existsSync(workspace), hasCheckout);
+        assert.deepEqual(
+          plan.sandbox.repository,
+          hasCheckout ? repository : undefined,
+        );
+        const summary = JSON.parse(file(plan, "candidate.summary.json"));
+        assert.equal(summary.checkout, hasCheckout ? "/workspace" : undefined);
+        assert.equal(summary.fullDiff, scenario !== "large");
+        assert.deepEqual(summary.changes, [{ path, status: "modified" }]);
+        if (scenario === "large")
+          assert.ok(
+            !plan.sandbox.readOnlyFiles?.some(
+              ({ path }) => path === "candidate.diff",
+            ),
+          );
+        else assert.equal(file(plan, "candidate.diff"), diff.toString());
+        reviewed++;
+        if (scenario === "Reviewer failure") throw new Error("launch failed");
+        return response(id, {
+          decision: "approve",
+          reasons: ["Fits the goal"],
+        });
+      },
+    });
+    const id = await work.requestApproval(proposal.id);
+    await work.drain();
+    const attempts = scenario === "Reviewer failure" ? 2 : 1;
+    assert.equal(prepared, attempts);
+    assert.equal(reviewed, attempts);
+    assert.equal(cleaned, scenario === "git failure" ? 0 : attempts);
+    assert.equal(existsSync(workspace), false);
+    assert.equal(
+      store.getExecution(id)?.status,
+      scenario === "Reviewer failure" ? "failed" : "succeeded",
+    );
+    assert.equal(
+      store.getProposal(proposal.id)?.status,
+      scenario === "Reviewer failure" ? "pending" : "approved",
+    );
+  });
+}
 
 test("Reviewer refuses human policy and honors an explicit operator default over proposal content", async () => {
   using state = orchestratorFixture("local-runner-");

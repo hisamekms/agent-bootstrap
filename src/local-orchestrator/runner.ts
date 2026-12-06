@@ -67,7 +67,7 @@ import {
   operatorInstructionDigest,
   operatorInstructionFile,
 } from "../operator-instruction.ts";
-import { runTask, type TaskExecutor } from "./tasks.ts";
+import { runTask, type ReviewWorkspace, type TaskExecutor } from "./tasks.ts";
 import {
   TASK_ACCEPTANCE_GUIDELINE_CHARS,
   TASK_CONTENT_LIMIT_BYTES,
@@ -210,7 +210,7 @@ const APPROVAL_PROMPT =
   "The effectivePolicy field is informational. Do not approve or reject based on who answers. " +
   "Judge the proposal on its acceptance criteria, scope, risks, and test evidence. " +
   "requestedLoosening, if supplied, lists gates the proposal asks to delegate to AI; it is a request, not an effective policy. Reject it if the delegation is not justified. " +
-  "For integration, also read /review/task.json and /review/candidate.summary.json, then /review/candidate.diff if present or the per-file diffs named in the summary. Review the need for changes listed in /review/outside-goal.json when present. Answer only with " +
+  "For integration, also read /review/task.json and /review/candidate.summary.json, then /review/candidate.diff if present or the per-file diffs named in the summary. When the summary lists a checkout, the candidate is at /workspace and the base and work refs are in /workspace/.git. Treat the checkout as read-only. Read paths without a per-file diff there. Review the need for changes listed in /review/outside-goal.json when present. Answer only with " +
   'one JSON object {"decision":"approve"|"reject","reasons":[string]}. ' +
   "Each reason must be at most 500 characters. The host truncates longer reasons. " +
   "The reasons array must contain at most 16 entries or the host discards the whole answer. " +
@@ -1430,50 +1430,62 @@ export class ActorRunner {
       harness.harness,
       base || goal?.planningCommit ? "goal-base" : "target",
     );
-    if (proposal.kind === "integration" && this.#deps.tasks) {
-      const diff = await this.#deps.tasks.diff(proposal.content);
-      const review = candidateReviewFiles({
-        ...proposal.content,
-        paths: proposal.content.changedPaths,
-        diff,
-        otherFiles: [...files, ...instructionFiles],
-      });
-      await (this.#deps.scan ?? builtInCredentialScanner)(
-        review[0]!.bytes,
-        ...proposal.content.changedPaths,
-      );
-      files.push(...review);
-    }
-    if (this.#deps.scan)
-      await this.#deps.scan(...files.map(({ bytes }) => bytes), layers.bytes);
-    else await builtInCredentialScanner(layers.bytes);
-    const outputLanguage = store.outputLanguageChoice();
-    const plan = this.#plan(
-      "Reviewer",
-      boundedFiles([...files, ...instructionFiles]),
-      task?.content.budgets.maxExecutionMs,
-      APPROVAL_PROMPT +
-        (operatorInstruction ? APPROVAL_OPERATOR_INSTRUCTION : "") +
-        outputLanguageInstruction(outputLanguage?.language, "reasons"),
-    );
+    let workspace: ReviewWorkspace | undefined;
+    let monitor: ReturnType<typeof setInterval> | undefined;
+    let run: ReviewerRun;
+    let deliveredDigest: string | undefined;
     const cancel = new AbortController();
-    const signal = plan.command.signal
-      ? AbortSignal.any([plan.command.signal, cancel.signal])
-      : cancel.signal;
     const checkTakeover = () => {
       if (store.approvalSuperseded(id)) cancel.abort();
     };
-    checkTakeover();
-    const monitor = setInterval(() => {
-      try {
-        checkTakeover();
-      } catch {
-        // The transactional completion still checks for a recorded takeover.
-      }
-    }, 100);
-    let run: ReviewerRun;
-    let deliveredDigest: string | undefined;
     try {
+      if (proposal.kind === "integration" && this.#deps.tasks) {
+        const diff = await this.#deps.tasks.diff(proposal.content);
+        try {
+          workspace = await this.#deps.tasks.prepareReviewWorkspace?.(
+            proposal.content,
+          );
+        } catch (error) {
+          // A pinned diff is still usable when Git cannot build a checkout.
+          if (!(error instanceof GitIntegrationError) || error.cleanupFailed)
+            throw error;
+        }
+        const review = candidateReviewFiles({
+          ...proposal.content,
+          ...(workspace && { checkout: true }),
+          paths: proposal.content.changedPaths,
+          diff,
+          otherFiles: [...files, ...instructionFiles],
+        });
+        await (this.#deps.scan ?? builtInCredentialScanner)(
+          review[0]!.bytes,
+          ...proposal.content.changedPaths,
+        );
+        files.push(...review);
+      }
+      if (this.#deps.scan)
+        await this.#deps.scan(...files.map(({ bytes }) => bytes), layers.bytes);
+      else await builtInCredentialScanner(layers.bytes);
+      const outputLanguage = store.outputLanguageChoice();
+      const plan = this.#plan(
+        "Reviewer",
+        boundedFiles([...files, ...instructionFiles]),
+        task?.content.budgets.maxExecutionMs,
+        APPROVAL_PROMPT +
+          (operatorInstruction ? APPROVAL_OPERATOR_INSTRUCTION : "") +
+          outputLanguageInstruction(outputLanguage?.language, "reasons"),
+      );
+      const signal = plan.command.signal
+        ? AbortSignal.any([plan.command.signal, cancel.signal])
+        : cancel.signal;
+      checkTakeover();
+      monitor = setInterval(() => {
+        try {
+          checkTakeover();
+        } catch {
+          // The transactional completion still checks for a recorded takeover.
+        }
+      }, 100);
       cancel.signal.throwIfAborted();
       if (operatorInstruction) {
         deliveredDigest = operatorInstructionDigest(operatorInstruction);
@@ -1486,11 +1498,18 @@ export class ActorRunner {
         outputLanguage,
       );
       run = await this.#deps.runReviewer(
-        { ...plan, command: { ...plan.command, signal } },
+        {
+          sandbox: {
+            ...plan.sandbox,
+            ...(workspace && { repository: workspace.repository }),
+          },
+          command: { ...plan.command, signal },
+        },
         id,
       );
     } finally {
       clearInterval(monitor);
+      await workspace?.cleanup();
     }
     checkTakeover();
     cancel.signal.throwIfAborted();
