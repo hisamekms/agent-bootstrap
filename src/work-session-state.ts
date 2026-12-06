@@ -31,9 +31,16 @@ export type ScreenBlocked = {
   readonly reason: "session-state-screen-blocked";
   readonly detail: "credential-hit" | "scanner-error";
 };
+/** A guest frame claimed a reason only the host may assign. Start fresh and
+ * audit the forged claim. */
+export type ForgedReason = {
+  readonly reason: "session-state-invalid";
+  readonly detail: "forged-reason";
+};
 export type WorkSessionResult =
   | { readonly state: WorkSessionState }
   | { readonly reason: OrdinaryReason }
+  | ForgedReason
   | ScreenBlocked;
 
 export interface WorkSessionLaunch {

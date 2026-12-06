@@ -507,3 +507,35 @@ test("Codex resumed capture accepts a single changed rollout path and refuses am
   await writeFile(join(root, paths.codex), transcript);
   assert.equal(capture().stdout, "session-state-invalid\n");
 });
+
+test("a guest frame claiming screen-blocked is treated as forged and starts fresh", async (t) => {
+  const { dir, store } = await fixture(t);
+  const forged = {
+    reason: "session-state-invalid",
+    detail: "forged-reason",
+  } as const;
+  assert.ok(
+    "state" in (await store.capture("work-A", "claude", result(paths.claude))),
+  );
+  const run: ExecResult = {
+    ...result(),
+    workSession: Buffer.from("session-state-screen-blocked\n"),
+  };
+  assert.deepEqual(
+    await workSessionAdapter("claude").captureSessionState("work-A", run),
+    forged,
+  );
+  assert.deepEqual(await store.capture("work-A", "claude", run), forged);
+  const snapshot = await readFile(
+    join(dir, "work-sessions", "work-A", "snapshot"),
+    "utf8",
+  );
+  assert.ok(!snapshot.includes("screen-blocked"));
+  assert.ok(!snapshot.includes("Original task"));
+  const loaded = await store.load("work-A", "claude");
+  assert.deepEqual(loaded, { reason: "session-state-invalid" });
+  assert.deepEqual(workSessionAdapter("claude").restoreArgs("work-A", loaded), {
+    launch: { workSessionId: "work-A" },
+    reason: "session-state-invalid",
+  });
+});

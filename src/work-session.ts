@@ -136,9 +136,10 @@ async function decodeFrame(
   const reason = workSessionReasons.find((reason) => reason === header);
   if (reason) {
     if (body.length) return invalid;
-    // A guest frame cannot identify a trusted scanner's finding.
+    // Only the host screen assigns screen-blocked, so a frame carrying it is
+    // forged. Start fresh and keep the claim visible to the audit.
     return reason === screenBlocked
-      ? { reason, detail: "scanner-error" }
+      ? { reason: "session-state-invalid", detail: "forged-reason" }
       : { reason };
   }
   const sessionId = transcriptPaths[harness].exec(header)?.[1];
