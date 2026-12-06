@@ -296,21 +296,19 @@ export const CLAUDE_ANSWER_SCHEMAS = Object.freeze({
     required: ["decision", "reasons"],
     additionalProperties: false,
   }),
-  plan: JSON.stringify({
+  goals: JSON.stringify({
     type: "object",
-    properties: {
-      goals: { type: "array", items: { type: "object" } },
-      tasks: { type: "array", items: { type: "object" } },
-    },
-    minProperties: 1,
-    maxProperties: 1,
+    properties: { goals: { type: "array", items: { type: "object" } } },
+    required: ["goals"],
+    additionalProperties: false,
+  }),
+  tasks: JSON.stringify({
+    type: "object",
+    properties: { tasks: { type: "array", items: { type: "object" } } },
+    required: ["tasks"],
     additionalProperties: false,
   }),
 });
-
-for (const schema of Object.values(CLAUDE_ANSWER_SCHEMAS)) {
-  if (schema.includes("'")) throw new Error("Invalid answer schema");
-}
 
 type ClaudePrompt =
   | { readonly role: "Researcher"; readonly prompt?: never }
@@ -805,7 +803,7 @@ export function claudeCodeCommand(
       !(
         (task.role === "Reviewer" &&
           (schema === "review" || schema === "approval")) ||
-        (task.role === "Planner" && schema === "plan")
+        (task.role === "Planner" && (schema === "goals" || schema === "tasks"))
       ))
   )
     throw new Error("Invalid answer schema");
@@ -928,8 +926,11 @@ $(cat /review/operator-instruction.txt)"
     : guestSetup;
   // Bootstrap and secret delivery use the system PATH. The tool PATH starts
   // at the CLI, after the privilege drop in secret-file mode.
+  // The schema is its own argument, $2, so the script keeps its margin under
+  // the per-argument limit. Only Reviewer and Planner take it, and the
+  // secret-file Worker's extra arguments never coexist with it.
   const script = `
-${task.environment ? `    export PATH=${path}\n` : ""}
+${schema ? `    answer_schema="$2"\n` : ""}${task.environment ? `    export PATH=${path}\n` : ""}
 ${
   researcher
     ? secretFile
@@ -1016,7 +1017,7 @@ ${RESEARCH_TOOL_INSTRUCTION}"`
       ${researcher ? "CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 " : ""}${CLAUDE_CODE_INSTRUCTION_ENV.join(" ")} \\
       ${secretFile ? `${secretFileLaunch(auth.variable, task.secretFileProbe === true, worker, researcher)} ` : ""}${CLAUDE_CODE.guestPath} -p ${credential?.bare ? "--bare " : ""}--strict-mcp-config --setting-sources '' \\
         --disable-slash-commands --no-session-persistence --output-format json \\
-        --model '${task.model}' --max-turns ${maxTurns} ${schema ? `--json-schema '${CLAUDE_ANSWER_SCHEMAS[schema]}' ` : ""}\\
+        --model '${task.model}' --max-turns ${maxTurns} ${schema ? '--json-schema "$answer_schema" ' : ""}\\
         --permission-mode "$permission_mode" \\
         ${researcher ? `--append-system-prompt '${researcherInstruction}' ` : ""}\\
         "$@" \\
@@ -1041,6 +1042,7 @@ ${RESEARCH_TOOL_INSTRUCTION}"`
       script,
       "claude-code",
       ...(researcher ? [] : [task.prompt]),
+      ...(schema ? [CLAUDE_ANSWER_SCHEMAS[schema]] : []),
       ...(placeholderCleanup ? [secretFilePlaceholderCleanup(cwd)] : []),
       ...(placeholderCleanup && task.baseUrl ? [task.baseUrl] : []),
       ...(placeholderCleanup ? [guestSetup] : []),

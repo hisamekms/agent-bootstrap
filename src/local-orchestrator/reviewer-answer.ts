@@ -34,7 +34,9 @@ export function taskReviewerOutput(
   return unfenceAnswer(harness, answer);
 }
 
-/** Unwraps a whole Claude Code answer or extracts a trailing JSON object. */
+/** Unwraps a whole Claude Code answer or extracts a trailing JSON object.
+ * Role harnesses with a schema pass only the CLI-validated object here; the
+ * text recovery serves only answers produced without a schema. */
 export function unfenceAnswer(
   harness: RoleHarness,
   answer: Uint8Array | undefined,
@@ -52,7 +54,7 @@ export function unfenceAnswer(
     JSON.parse(unfenced);
     return Buffer.from(unfenced);
   } catch {
-    // Older CLI answers can include prose before the JSON.
+    // An answer without a schema can include prose before the JSON.
   }
   let attempts = 0;
   // Pair opening and closing fences in order, including blocks with other tags.

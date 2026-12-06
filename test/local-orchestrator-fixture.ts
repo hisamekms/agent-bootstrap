@@ -69,3 +69,22 @@ export function seedLegacyTaskText(
     db.close();
   }
 }
+
+/** A Claude Code `--output-format json` result. Like the CLI run with
+ * `--json-schema`, a result text that is one JSON object also arrives as
+ * `structured_output`; prose does not. */
+export function claudeResult(fields: {
+  readonly result: string;
+  readonly [key: string]: unknown;
+}): string {
+  let structured: unknown;
+  try {
+    structured = JSON.parse(fields.result);
+  } catch {}
+  return JSON.stringify({
+    ...(structured !== null &&
+      typeof structured === "object" &&
+      !Array.isArray(structured) && { structured_output: structured }),
+    ...fields,
+  });
+}

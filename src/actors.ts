@@ -82,6 +82,8 @@ export interface RoleHarness {
   command(task: {
     readonly role: "Planner" | "Worker" | "Reviewer";
     readonly mode?: "approval";
+    /** The Planner answer's top-level key: goal design or Task plans. */
+    readonly answer?: "goals" | "tasks";
     readonly prompt: string;
     readonly timeoutMs: number;
     readonly environment?: boolean;
@@ -160,7 +162,9 @@ export function claudeRoleHarness(options: {
           ...(task.role === "Reviewer" && {
             answerSchema: task.mode === "approval" ? "approval" : "review",
           }),
-          ...(task.role === "Planner" && { answerSchema: "plan" }),
+          ...(task.role === "Planner" && {
+            answerSchema: task.answer ?? "tasks",
+          }),
           ...(task.environment ? { environment: true } : {}),
           ...(task.commitMessageRequired
             ? { commitMessageRequired: true }
@@ -176,14 +180,13 @@ export function claudeRoleHarness(options: {
         options.auth,
         guest,
       ),
+    // Reviewer and Planner commands carry a JSON schema, so only the
+    // CLI-validated object counts. Prose, even with JSON in it, is no answer.
     reviewerOutput: (response) => {
       const result = parseClaudeCodeResult(response);
-      if (!result || result.isError) return undefined;
-      return Buffer.from(
-        result.structuredOutput !== undefined
-          ? JSON.stringify(result.structuredOutput)
-          : result.text.trim(),
-      );
+      return result && !result.isError && result.structuredOutput !== undefined
+        ? Buffer.from(JSON.stringify(result.structuredOutput))
+        : undefined;
     },
   };
 }

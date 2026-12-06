@@ -151,39 +151,72 @@ test("Claude role commands default to 50 turns", () => {
     });
     assert.equal(command.claudeMaxTurns, 50);
     assert.match(command.argv[2]!, /--max-turns 50 /);
-    if (role === "Worker")
+    if (role === "Worker") {
       assert.doesNotMatch(command.argv[2]!, /--json-schema/);
-    else {
-      const schema =
-        CLAUDE_ANSWER_SCHEMAS[role === "Planner" ? "plan" : "review"];
-      assert.ok(command.argv[2]!.includes(`--json-schema '${schema}'`));
+      assert.equal(command.argv.length, 5);
+    } else {
+      assert.match(command.argv[2]!, /--json-schema "\$answer_schema" /);
+      assert.equal(
+        command.argv[5],
+        CLAUDE_ANSWER_SCHEMAS[role === "Planner" ? "tasks" : "review"],
+      );
     }
   }
-  const approval = harness.command({
-    role: "Reviewer",
-    mode: "approval",
-    prompt: "fixture",
-    timeoutMs: 1000,
-  });
-  assert.ok(
-    approval.argv[2]!.includes(
-      `--json-schema '${CLAUDE_ANSWER_SCHEMAS.approval}'`,
-    ),
-  );
+  for (const [task, schema] of [
+    [{ role: "Reviewer", mode: "approval" }, "approval"],
+    [{ role: "Planner", answer: "goals" }, "goals"],
+    [{ role: "Planner", answer: "tasks" }, "tasks"],
+  ] as const)
+    assert.equal(
+      harness.command({ ...task, prompt: "fixture", timeoutMs: 1000 }).argv[5],
+      CLAUDE_ANSWER_SCHEMAS[schema],
+    );
 });
 
-test("Claude role answers prefer structured output and recover JSON", () => {
+test("Claude role answers come only from structured output", () => {
   const harness = claudeRoleHarness({
     auth: { mode: "external" },
     model: "fixture",
     tools: [],
   });
-  const unwrap = (result: string, structured_output?: unknown) => {
-    const response = Buffer.from(JSON.stringify({ result, structured_output }));
-    return Buffer.from(taskReviewerOutput(harness, response)!).toString();
-  };
+  const result = (result: string, structured_output?: unknown) =>
+    Buffer.from(JSON.stringify({ result, structured_output }));
   const answer = '{"review":"pass"}';
-  assert.equal(unwrap('{"review":"revise"}', { review: "pass" }), answer);
+  assert.equal(
+    Buffer.from(
+      taskReviewerOutput(
+        harness,
+        result('{"review":"revise"}', { review: "pass" }),
+      )!,
+    ).toString(),
+    answer,
+  );
+  for (const text of [answer, `The change looks good.\n\n${answer}`])
+    assert.equal(taskReviewerOutput(harness, result(text)), undefined);
+  assert.equal(
+    taskReviewerOutput(
+      harness,
+      Buffer.from(
+        JSON.stringify({
+          result: answer,
+          structured_output: { review: "pass" },
+          is_error: true,
+        }),
+      ),
+    ),
+    undefined,
+  );
+});
+
+test("Claude answers without a schema recover a trailing JSON object", () => {
+  const { reviewerOutput: _, ...harness } = claudeRoleHarness({
+    auth: { mode: "external" },
+    model: "fixture",
+    tools: [],
+  });
+  const unwrap = (text: string) =>
+    Buffer.from(taskReviewerOutput(harness, Buffer.from(text))!).toString();
+  const answer = '{"review":"pass"}';
   assert.equal(unwrap(`The change looks good.\n\n\t${answer}`), answer);
   assert.equal(
     unwrap(`Prose\n\`\`\`\nexample\n\`\`\`\n\n\`\`\`json\n${answer}\n\`\`\``),
@@ -572,7 +605,10 @@ test("the Claude Coordinator turns the CLI answer into one proposal for the rout
     Buffer.from(
       reviewer.reviewerOutput!(
         Buffer.from(
-          JSON.stringify({ result: ' {"review":"pass","notes":""} ' }),
+          JSON.stringify({
+            result: "No problems found.",
+            structured_output: { review: "pass", notes: "" },
+          }),
         ),
       )!,
     ).toString(),

@@ -51,8 +51,16 @@ test("Claude schemas fit normal and research argv in every auth mode", () => {
     { mode: "external" },
     { mode: "secret-file", variable: "CLAUDE_CODE_OAUTH_TOKEN" },
   ] as const) {
-    for (const answerSchema of ["review", "approval", "plan"] as const) {
-      const role = answerSchema === "plan" ? "Planner" : "Reviewer";
+    for (const answerSchema of [
+      "review",
+      "approval",
+      "goals",
+      "tasks",
+    ] as const) {
+      const role =
+        answerSchema === "review" || answerSchema === "approval"
+          ? "Reviewer"
+          : "Planner";
       const command = claudeCodeCommand(
         {
           ...task,
@@ -64,8 +72,13 @@ test("Claude schemas fit normal and research argv in every auth mode", () => {
       );
       assert.ok(command.researchArgv);
       for (const argv of [command.argv, command.researchArgv]) {
-        const flag = `--json-schema '${CLAUDE_ANSWER_SCHEMAS[answerSchema]}'`;
-        assert.ok(argv[2]!.includes(`--max-turns 4 ${flag} `));
+        assert.ok(
+          argv[2]!.includes('--max-turns 4 --json-schema "$answer_schema" '),
+        );
+        assert.match(argv[2]!, /^\s*answer_schema="\$2"\n/);
+        assert.equal(argv[4], task.prompt);
+        assert.equal(argv[5], CLAUDE_ANSWER_SCHEMAS[answerSchema]);
+        assert.equal(argv.length, 6);
         for (const [index, arg] of argv.entries())
           assert.ok(
             arg.length <= 8192,
@@ -86,8 +99,9 @@ test("Claude rejects unknown schema keys and role mismatches", () => {
   for (const [role, answerSchema] of [
     ["Coordinator", "review"],
     ["Worker", "review"],
-    ["Reviewer", "plan"],
+    ["Reviewer", "tasks"],
     ["Planner", "approval"],
+    ["Planner", "plan"],
     ["Reviewer", "unknown"],
     ["Reviewer", "constructor"],
   ] as const) {
