@@ -42,6 +42,8 @@ const candidateStages: readonly Stage[] = [
   "done",
 ];
 type Stage = (typeof stages)[number];
+const stagesWithoutBase: readonly Stage[] = ["plan", "withdrawn"];
+const terminalStages: readonly Stage[] = ["done", "withdrawn"];
 const footprintKinds = ["predicted", "actual"] as const;
 const pacingActions = ["start", "wait", "start-with-caution"] as const;
 const pacingRules = [
@@ -62,7 +64,7 @@ const finishedStatuses = [
   "skipped",
 ] as const;
 const maxPaths = 1024;
-const maxFootprintBytes = 256 * 1024;
+const maxPathListBytes = 256 * 1024;
 const maxResultBytes = 4096;
 const maxInteger = Number.MAX_SAFE_INTEGER;
 const branchPattern = /^lo\/task-[0-9a-f]{8}$/;
@@ -77,7 +79,11 @@ function hexCheck(column: string, lengths: string) {
   return `length(${column}) IN (${lengths}) AND instr(${column}, char(0)) = 0 AND ${column} NOT GLOB '*[^0-9a-f]*'`;
 }
 
-function appendOnly(table: string, id: string, update = true) {
+function shortTextCheck(column: string) {
+  return `length(${column}) BETWEEN 1 AND 200 AND instr(${column}, char(0)) = 0`;
+}
+
+function appendOnly(table: string, id: string, update = true, unique?: string) {
   return `
     ${
       update
@@ -88,7 +94,7 @@ function appendOnly(table: string, id: string, update = true) {
     CREATE TRIGGER IF NOT EXISTS ${table}_no_delete BEFORE DELETE ON ${table}
       BEGIN SELECT RAISE(ABORT, 'append-only'); END;
     CREATE TRIGGER IF NOT EXISTS ${table}_no_replace BEFORE INSERT ON ${table}
-      WHEN EXISTS (SELECT 1 FROM ${table} WHERE ${id} = NEW.${id} OR rowid = NEW.rowid)
+      WHEN EXISTS (SELECT 1 FROM ${table} WHERE ${id} = NEW.${id} OR rowid = NEW.rowid${unique ? ` OR ${unique} = NEW.${unique}` : ""})
       BEGIN SELECT RAISE(ABORT, 'append-only'); END;
   `;
 }
@@ -106,25 +112,36 @@ export const workflowSchema = `
     goal_id TEXT NOT NULL REFERENCES goals(id),
     stage TEXT NOT NULL CHECK (stage IN (${sqlList(stages)})),
     hold_reason TEXT CHECK (hold_reason IS NULL OR
-      (length(hold_reason) BETWEEN 1 AND 64 AND instr(hold_reason, char(0)) = 0 AND hold_reason NOT GLOB '*[^a-z0-9-]*')),
+      (length(hold_reason) BETWEEN 1 AND 64 AND instr(hold_reason, char(0)) = 0
+        AND hold_reason <> 'undefined' AND hold_reason NOT GLOB '*[^a-z0-9-]*')),
     branch TEXT UNIQUE CHECK (branch IS NULL OR
       (length(branch) = 16 AND instr(branch, char(0)) = 0 AND branch GLOB 'lo/task-${"[0-9a-f]".repeat(8)}')),
     base_main_commit TEXT CHECK (${hexCheck("base_main_commit", "40, 64")}),
     candidate_commit TEXT CHECK (${hexCheck("candidate_commit", "40, 64")}),
-    candidate_digest TEXT,
-    patch_id TEXT,
+    candidate_digest TEXT CHECK (${shortTextCheck("candidate_digest")}),
+    patch_id TEXT CHECK (${shortTextCheck("patch_id")}),
     journal_attempt INTEGER NOT NULL DEFAULT 0 CHECK (journal_attempt BETWEEN 0 AND 64),
     pr_number INTEGER CHECK (pr_number IS NULL OR pr_number > 0),
     round_trips INTEGER NOT NULL DEFAULT 0 CHECK (round_trips >= 0),
     collisions INTEGER NOT NULL DEFAULT 0 CHECK (collisions >= 0),
-    work_session_id TEXT,
+    work_session_id TEXT CHECK (${shortTextCheck("work_session_id")}),
     check_digest TEXT CHECK (${hexCheck("check_digest", "64")}),
-    revision INTEGER NOT NULL DEFAULT 0,
+    revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
     updated_at TEXT NOT NULL,
-    CHECK (stage = 'plan' OR base_main_commit IS NOT NULL),
+    CHECK (stage IN (${sqlList(stagesWithoutBase)}) OR base_main_commit IS NOT NULL),
     CHECK (stage NOT IN (${sqlList(candidateStages)}) OR candidate_commit IS NOT NULL)
   ) STRICT;
   CREATE INDEX IF NOT EXISTS task_stages_goal_stage ON task_stages(goal_id, stage);
+  ${appendOnly("task_stages", "task_id", false, "branch")}
+  CREATE TRIGGER IF NOT EXISTS task_stages_revision_update BEFORE UPDATE ON task_stages
+    WHEN NEW.revision <> OLD.revision + 1 OR NEW.task_id IS NOT OLD.task_id
+      OR NEW.goal_id IS NOT OLD.goal_id OR NEW.rowid IS NOT OLD.rowid
+    BEGIN SELECT RAISE(ABORT, 'invalid stage update'); END;
+  CREATE TRIGGER IF NOT EXISTS task_stages_no_branch_replace BEFORE UPDATE ON task_stages
+    WHEN NEW.branch IS NOT OLD.branch AND EXISTS (
+      SELECT 1 FROM task_stages WHERE branch = NEW.branch AND rowid <> OLD.rowid
+    )
+    BEGIN SELECT RAISE(ABORT, 'append-only'); END;
 
   CREATE TABLE IF NOT EXISTS check_configs (
     digest TEXT PRIMARY KEY CHECK (${hexCheck("digest", "64")}),
@@ -144,8 +161,8 @@ export const workflowSchema = `
     commit_oid TEXT CHECK (${hexCheck("commit_oid", "40, 64")}),
     paths_json TEXT NOT NULL CHECK (json_valid(paths_json) AND json_type(paths_json) = 'array'
       AND json_array_length(paths_json) <= ${maxPaths}
-      AND length(CAST(paths_json AS BLOB)) <= ${maxFootprintBytes}),
-    paths_count INTEGER NOT NULL,
+      AND length(CAST(paths_json AS BLOB)) <= ${maxPathListBytes}),
+    paths_count INTEGER NOT NULL CHECK (paths_count >= json_array_length(paths_json)),
     truncated INTEGER NOT NULL CHECK (truncated IN (0, 1)),
     at TEXT NOT NULL,
     CHECK (kind = 'predicted' OR (task_id IS NOT NULL AND commit_oid IS NOT NULL))
@@ -158,8 +175,12 @@ export const workflowSchema = `
     base_main_commit TEXT NOT NULL CHECK (${hexCheck("base_main_commit", "40, 64")}),
     onto_main_commit TEXT NOT NULL CHECK (${hexCheck("onto_main_commit", "40, 64")}),
     candidate_commit TEXT NOT NULL CHECK (${hexCheck("candidate_commit", "40, 64")}),
-    files_json TEXT NOT NULL CHECK (json_valid(files_json)),
-    extra_round_trips INTEGER NOT NULL DEFAULT 0,
+    files_json TEXT NOT NULL CHECK (json_valid(files_json) AND json_type(files_json) = 'array'
+      AND json_array_length(files_json) <= ${maxPaths}
+      AND length(CAST(files_json AS BLOB)) <= ${maxPathListBytes}),
+    files_count INTEGER NOT NULL CHECK (files_count >= json_array_length(files_json)),
+    truncated INTEGER NOT NULL CHECK (truncated IN (0, 1)),
+    extra_round_trips INTEGER NOT NULL DEFAULT 0 CHECK (extra_round_trips >= 0),
     at TEXT NOT NULL
   ) STRICT;
   ${appendOnly("collisions", "id")}
@@ -184,11 +205,13 @@ export const workflowSchema = `
   CREATE TABLE IF NOT EXISTS check_runs (
     id TEXT PRIMARY KEY,
     task_id TEXT NOT NULL REFERENCES tasks(id),
-    check_name TEXT NOT NULL,
+    check_name TEXT NOT NULL CHECK (length(check_name) BETWEEN 1 AND 64
+      AND instr(check_name, char(0)) = 0 AND check_name GLOB '[a-z0-9]*'
+      AND check_name NOT GLOB '*[^a-z0-9._-]*'),
     check_digest TEXT CHECK (${hexCheck("check_digest", "64")}),
     location TEXT NOT NULL CHECK (location IN (${sqlList(CHECK_WHERE)})),
     mode TEXT NOT NULL CHECK (mode IN (${sqlList(CHECK_MODES)})),
-    point TEXT NOT NULL,
+    point TEXT NOT NULL CHECK (point IN (${sqlList(CHECK_WHEN)})),
     commit_oid TEXT NOT NULL CHECK (${hexCheck("commit_oid", "40, 64")}),
     rerun INTEGER NOT NULL DEFAULT 0 CHECK (rerun IN (0, 1)),
     status TEXT NOT NULL CHECK (status IN (${sqlList(["running", ...finishedStatuses])})),
@@ -321,6 +344,21 @@ type FootprintInput = {
   | { kind: "actual"; taskId: string; commit: string }
 );
 
+function boundedPathJson(paths: readonly string[]) {
+  const encoded: string[] = [];
+  let bytes = 2;
+  for (const path of paths) {
+    const json = JSON.stringify(path);
+    bytes += Buffer.byteLength(json) + Number(encoded.length > 0);
+    if (encoded.length === maxPaths || bytes > maxPathListBytes) break;
+    encoded.push(json);
+  }
+  return {
+    json: `[${encoded.join(",")}]`,
+    truncated: encoded.length < paths.length,
+  };
+}
+
 export function recordFootprint(
   db: Connection,
   audit: WorkflowAudit,
@@ -335,15 +373,7 @@ export function recordFootprint(
     throw new ContractError();
 
   const paths = input.paths.map(scopePath);
-  const encoded: string[] = [];
-  let bytes = 2;
-  for (const path of paths) {
-    const json = JSON.stringify(path);
-    bytes += Buffer.byteLength(json) + Number(encoded.length > 0);
-    if (encoded.length === maxPaths || bytes > maxFootprintBytes) break;
-    encoded.push(json);
-  }
-  const truncated = encoded.length < paths.length;
+  const { json, truncated } = boundedPathJson(paths);
   const { id } = db
     .query<{ id: number }>(
       `INSERT INTO footprints
@@ -355,7 +385,7 @@ export function recordFootprint(
       taskId ?? null,
       kind,
       commit ?? null,
-      `[${encoded.join(",")}]`,
+      json,
       paths.length,
       Number(truncated),
       audit.at,
@@ -407,19 +437,22 @@ export function recordCollision(
   input: CollisionInput,
 ) {
   const files = input.files.map(scopePath);
+  const { json, truncated } = boundedPathJson(files);
   const extraRoundTrips = count(input.extraRoundTrips ?? 0);
   const { id } = db
     .query<{ id: number }>(
       `INSERT INTO collisions
-    (task_id, base_main_commit, onto_main_commit, candidate_commit, files_json, extra_round_trips, at)
-    VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+    (task_id, base_main_commit, onto_main_commit, candidate_commit, files_json, files_count, truncated, extra_round_trips, at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
     )
     .get(
       identifier(input.taskId),
       gitCommit(input.baseMainCommit),
       gitCommit(input.ontoMainCommit),
       gitCommit(input.candidateCommit),
-      canonicalJson(files),
+      json,
+      files.length,
+      Number(truncated),
       extraRoundTrips,
       audit.at,
     )!;
@@ -428,6 +461,7 @@ export function recordCollision(
     filesDigest: contentDigest(files),
     files: collisionPreview(files),
     count: files.length,
+    truncated,
     extraRoundTrips,
   });
   return id;
@@ -683,7 +717,9 @@ export function initV2Task(
   const { changes } = db
     .query(
       `INSERT INTO task_stages (task_id, goal_id, stage, updated_at)
-    VALUES (?, ?, 'plan', ?) ON CONFLICT(task_id) DO NOTHING`,
+    SELECT ?1, ?2, 'plan', ?3 WHERE NOT EXISTS (
+      SELECT 1 FROM task_stages WHERE task_id = ?1
+    )`,
     )
     .run(taskId, goalId, audit.at);
   const task = v2Task(db, taskId)!;
@@ -696,36 +732,44 @@ export function transitionV2Task(
   audit: WorkflowAudit,
   taskId: string,
   revision: number,
-  change: Partial<TaskStageFields> & { stage: Stage; reason: string },
+  change: { [K in keyof TaskStageFields]?: TaskStageFields[K] | undefined } & {
+    stage: Stage;
+    reason: string;
+  },
 ): V2Task | null {
   const current = v2Task(db, identifier(taskId));
   if (!current || current.revision !== count(revision)) return null;
-  const { reason, ...patch } = change;
-  string(reason, 1, 256);
-  const next = { ...current, ...patch };
   const {
+    reason,
     stage,
-    holdReason,
-    branch,
-    baseMainCommit,
-    candidateCommit,
-    candidateDigest,
-    patchId,
-    journalAttempt,
-    prNumber,
-    roundTrips,
-    collisions,
-    workSessionId,
-    checkDigest,
-  } = next;
+    holdReason = current.holdReason,
+    branch = current.branch,
+    baseMainCommit = current.baseMainCommit,
+    candidateCommit = current.candidateCommit,
+    candidateDigest = current.candidateDigest,
+    patchId = current.patchId,
+    journalAttempt = current.journalAttempt,
+    prNumber = current.prNumber,
+    roundTrips = current.roundTrips,
+    collisions = current.collisions,
+    workSessionId = current.workSessionId,
+    checkDigest = current.checkDigest,
+  } = change;
   oneOf(stage, stages);
-  if (holdReason !== null && !holdPattern.test(holdReason))
+  if (stage !== current.stage && terminalStages.includes(current.stage))
+    throw new ContractError();
+  string(reason, 1, 256);
+  if (
+    holdReason !== null &&
+    (holdReason === "undefined" || !holdPattern.test(string(holdReason, 1, 64)))
+  )
     throw new ContractError();
   if (branch !== null && !branchPattern.test(branch)) throw new ContractError();
   if (baseMainCommit !== null) gitCommit(baseMainCommit);
   if (candidateCommit !== null) gitCommit(candidateCommit);
   if (checkDigest !== null) digest64(checkDigest);
-  if (stage !== "plan" && baseMainCommit === null) throw new ContractError();
+  if (!stagesWithoutBase.includes(stage) && baseMainCommit === null)
+    throw new ContractError();
   if (candidateStages.includes(stage) && candidateCommit === null)
     throw new ContractError();
   if (

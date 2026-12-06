@@ -1,3 +1,4 @@
+import { declarationPath } from "../config/project-declaration.ts";
 import { VERIFICATION_TIMEOUT_LIMIT_MS } from "../sandbox-runtime.ts";
 import {
   PROFILE_RESOURCE_BOUNDS,
@@ -25,7 +26,8 @@ import {
   verificationField,
 } from "./verification.ts";
 
-export const CHECK_DEFINITION_FILE = ".agent-bootstrap/project.json";
+export const CHECK_DEFINITION_FILE = declarationPath;
+export const BASE_PROTECTED_PATHS = Object.freeze([declarationPath]);
 export const CHECK_CONFIG_BYTES = 65_536;
 export const CHECK_WHEN = [
   "implement",
@@ -69,6 +71,7 @@ export interface ChecksConfig {
 }
 
 export interface ResolvedChecks extends ChecksConfig {
+  /** Up to 32 definitions after merging the two layers of up to 16 each. */
   definitions: (CheckDefinition & { source: CheckSource })[];
   digest: string;
 }
@@ -312,6 +315,8 @@ function checksContent({
 }
 
 export function checksDigest(checks: ChecksContent): string {
+  // This effective configuration digest includes source and the defaulted profile.
+  // PR 3 must derive the CheckApproval digest from approved-layer definitions only.
   return contentDigest(checksContent(checks));
 }
 
@@ -339,7 +344,9 @@ export function resolveChecks(
       )
         throw new VerificationConfigError(
           `checks.definitions[${index}].hostCheck`,
-          "Name an existing local host check.",
+          source === "local"
+            ? "Name an existing host check in the local layer."
+            : "Host checks can only be defined in the local layer. Remove this reference from the approved layer.",
         );
       definitions.set(definition.name, { ...definition, source });
     }
@@ -349,7 +356,7 @@ export function resolveChecks(
     ...(profile !== undefined && { profile }),
     protectedPaths: [
       ...new Set([
-        CHECK_DEFINITION_FILE,
+        ...BASE_PROTECTED_PATHS,
         ...(approved?.protectedPaths ?? []),
         ...(local?.protectedPaths ?? []),
       ]),

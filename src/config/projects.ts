@@ -43,6 +43,7 @@ import {
   type Config,
 } from "./layers.ts";
 import { ConfigError, invalid, type ConfigFix } from "./messages.ts";
+import { declarationPath } from "./project-declaration.ts";
 
 export interface Project {
   version: 1;
@@ -53,7 +54,6 @@ export interface Project {
 
 const registryFix =
   "Run agent-bootstrap project list and check the project registration.";
-const declarationPath = ".agent-bootstrap/project.json";
 const maxDeclarationBytes = 64 * 1024;
 
 function git(directory: string, args: string[], common = false) {

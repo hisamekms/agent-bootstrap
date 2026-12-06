@@ -2287,6 +2287,13 @@ export class OrchestratorStore {
 
   /** Workflow records and their audit events share the journal transaction. */
   workflowWrite<T>(write: (db: Connection, audit: WorkflowAudit) => T): T {
+    return this.#workflowWrite(write);
+  }
+
+  #workflowWrite<T>(
+    write: (db: Connection, audit: WorkflowAudit) => T,
+    allowBusyAtStart = false,
+  ): T {
     return this.#write((at) => {
       try {
         return write(this.#db, {
@@ -2300,7 +2307,7 @@ export class OrchestratorStore {
           throw new OrchestratorStoreError("invalid-params");
         throw error;
       }
-    });
+    }, allowBusyAtStart);
   }
 
   configureWorkflow(mode: Workflow): void {
@@ -2321,9 +2328,20 @@ export class OrchestratorStore {
     checks: ResolvedChecks,
     approvedCommit?: string,
   ): boolean {
-    return this.workflowWrite((db, audit) =>
-      recordCheckConfiguration(db, audit, checks, approvedCommit),
-    );
+    return this.#workflowWrite((db, audit) => {
+      try {
+        return recordCheckConfiguration(db, audit, checks, approvedCommit);
+      } catch (error) {
+        if (
+          error instanceof ContractError ||
+          error instanceof OrchestratorStoreError
+        )
+          throw error;
+        // This optional startup record can fail after rollback. Errors during
+        // commit or rollback still reach the writer's quarantine handling.
+        throw new OrchestratorStoreError("write-failed");
+      }
+    }, true);
   }
 
   #read<T>(read: () => T): T {
@@ -2336,13 +2354,17 @@ export class OrchestratorStore {
     }
   }
 
-  #write<T>(write: (at: string) => T): T {
+  #write<T>(write: (at: string) => T, allowBusyAtStart = false): T {
     if (this.#closed) throw new OrchestratorStoreError("closed");
     if (this.#writeFailed || this.#changingGoalBranch)
       throw new OrchestratorStoreError("write-failed");
+    let started = false;
     try {
       return this.#db
-        .transaction(() => write(new Date().toISOString()))
+        .transaction(() => {
+          started = true;
+          return write(new Date().toISOString());
+        })
         .immediate();
     } catch (error) {
       if (
@@ -2351,7 +2373,12 @@ export class OrchestratorStore {
       )
         throw error;
       // SQLite rolls back callback failures. Quarantine the writer if a commit failed ambiguously.
-      this.#writeFailed = true;
+      if (!(
+        allowBusyAtStart &&
+        !started &&
+        (error as { code?: string } | null)?.code === "SQLITE_BUSY"
+      ))
+        this.#writeFailed = true;
       throw new OrchestratorStoreError("write-failed");
     }
   }

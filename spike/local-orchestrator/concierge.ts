@@ -224,6 +224,20 @@ export function conciergeFailure(stage: string, error: unknown): string {
   return message;
 }
 
+export function recordWorkplaceCheckConfiguration(
+  store: Pick<OrchestratorStore, "recordCheckConfiguration">,
+  layers: Pick<ReturnType<typeof loadConfig>, "config" | "approved">,
+  log: (message: string) => void = console.error,
+): void {
+  const checks = resolvedChecks(layers);
+  if (!checks) return;
+  try {
+    store.recordCheckConfiguration(checks, layers.approved?.commit);
+  } catch {
+    log("checks-configuration-record-failed");
+  }
+}
+
 async function main(args: readonly string[]) {
   if (args[0] === "workplace") {
     let flags: ReturnType<typeof parseWorkplaceArgs>;
@@ -571,11 +585,7 @@ async function launchConcierge(
         verificationConfig?.profile,
       );
     store?.configureWorkflow(layers.config.workflow ?? "v1");
-    if (workplace && store) {
-      const checks = resolvedChecks(layers);
-      if (checks)
-        store.recordCheckConfiguration(checks, layers.approved?.commit);
-    }
+    if (workplace && store) recordWorkplaceCheckConfiguration(store, layers);
     console.log(`Audit database ${displayedAuditPath}`);
     if (!volumeShell && !workplace)
       console.log(

@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  BASE_PROTECTED_PATHS,
   CHECK_DEFINITION_FILE,
   CHECK_WHEN,
   checksDigest,
   parseChecksConfig,
   resolveChecks,
 } from "../src/local-orchestrator/checks.ts";
+import { declarationPath } from "../src/config/project-declaration.ts";
 import { VerificationConfigError } from "../src/local-orchestrator/verification.ts";
 import { VERIFICATION_STEP_LIMIT } from "../src/local-orchestrator/model.ts";
 import { PROFILE_RESOURCE_BOUNDS } from "../src/sandbox-profiles.ts";
@@ -220,7 +222,10 @@ test("host Checks require a local declaration and disallow argv", () => {
   const local = parseChecksConfig({ definitions: [host] }, "local");
   assert.throws(
     () => resolveChecks(undefined, local, [{ name: "wrong" }]),
-    invalid("checks.definitions[0].hostCheck"),
+    (error: unknown) =>
+      error instanceof VerificationConfigError &&
+      error.key === "checks.definitions[0].hostCheck" &&
+      error.hint.includes("local layer"),
   );
   assert.equal(
     resolveChecks(undefined, local, [{ name: "-e2e" }])?.definitions[0]?.source,
@@ -230,6 +235,7 @@ test("host Checks require a local declaration and disallow argv", () => {
 
 test("Check layers merge by name, preserve source, and use the effective Verification profile by default", () => {
   assert.equal(resolveChecks(), null);
+  assert.deepEqual(BASE_PROTECTED_PATHS, [declarationPath]);
   const approved = parseChecksConfig(
     {
       profile: "db",
