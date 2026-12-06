@@ -210,7 +210,7 @@ const APPROVAL_PROMPT =
   "The effectivePolicy field is informational. Do not approve or reject based on who answers. " +
   "Judge the proposal on its acceptance criteria, scope, risks, and test evidence. " +
   "requestedLoosening, if supplied, lists gates the proposal asks to delegate to AI; it is a request, not an effective policy. Reject it if the delegation is not justified. " +
-  "For integration, also read /review/task.json and /review/candidate.summary.json, then /review/candidate.diff if present or the per-file diffs named in the summary and its pathFiles, if present. When the summary lists a checkout, the candidate is at /workspace and the base and work refs are in /workspace/.git. Treat the checkout as read-only. Use the checkout for paths the supplied diffs do not cover. If a changed path has no diff and its change cannot be determined from the available files, reject. Review the need for changes listed in /review/outside-goal.json when present. Answer only with " +
+  "For integration, also read /review/task.json and /review/candidate.summary.json, then /review/candidate.diff if present or the per-file diffs named in the summary and its pathFiles, if present. When the summary lists a checkout, the candidate is at /workspace and the base and work refs are in /workspace/.git. Treat the checkouts as read-only. For a changed path without a delivered diff, compare /workspace-base/<path> with /workspace/<path> when the summary lists both checkouts. An added file exists only under /workspace and a deleted file only under /workspace-base. If a changed path has no diff and its change cannot be determined from the available files, reject. Review the need for changes listed in /review/outside-goal.json when present. Answer only with " +
   'one JSON object {"decision":"approve"|"reject","reasons":[string]}. ' +
   "Each reason must be at most 500 characters. The host truncates longer reasons. " +
   "The reasons array must contain at most 16 entries or the host discards the whole answer. " +
@@ -1465,6 +1465,7 @@ export class ActorRunner {
         const review = candidateReviewFiles({
           ...proposal.content,
           ...(workspace && { checkout: true }),
+          ...(workspace?.repository.baseTree && { baseCheckout: true }),
           paths: proposal.content.changedPaths,
           diff,
           otherFiles: [...files, ...instructionFiles],
@@ -1472,7 +1473,7 @@ export class ActorRunner {
         if (
           !review.files.length ||
           review.omitted ||
-          (!workspace && !review.completeDiff)
+          (!workspace?.repository.baseTree && !review.completeDiff)
         )
           return { status: "failed", result: { code: "file-limits" } };
         await (this.#deps.scan ?? builtInCredentialScanner)(

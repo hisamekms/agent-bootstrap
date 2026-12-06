@@ -59,6 +59,7 @@ import {
 import { openResearchEndpoint } from "./local-orchestrator/research-http.ts";
 import type { ResearchService } from "./local-orchestrator/research.ts";
 import { createHash, randomUUID } from "node:crypto";
+import { isAbsolute } from "node:path";
 import { types } from "node:util";
 import type {
   AuditInput,
@@ -1624,7 +1625,15 @@ export class TrustedHost {
         ? { profile: plan.sandbox.profile }
         : {}),
       ...(repository !== undefined
-        ? { repository: { gitDir: repository.gitDir, tree: repository.tree } }
+        ? {
+            repository: {
+              gitDir: repository.gitDir,
+              tree: repository.tree,
+              ...(repository.baseTree !== undefined && {
+                baseTree: repository.baseTree,
+              }),
+            },
+          }
         : {}),
     };
     return this.#run(
@@ -1659,6 +1668,16 @@ export class TrustedHost {
     )
       throw new Error(
         "Only Worker, Reviewer or Verification may use a repository",
+      );
+    const baseTree = plan.sandbox.repository?.baseTree;
+    if (
+      baseTree !== undefined &&
+      (role !== "Reviewer" ||
+        typeof baseTree !== "string" ||
+        !isAbsolute(baseTree))
+    )
+      throw new Error(
+        "A base tree requires a Reviewer repository and an absolute path",
       );
     if (
       role !== "Worker" &&
@@ -2516,6 +2535,8 @@ export class TrustedHost {
       if (!failure && secretFile && sandbox.repository) {
         try {
           await checkSecretWorkspaceArchive(sandbox.repository.tree);
+          if (sandbox.repository.baseTree !== undefined)
+            await checkSecretWorkspaceArchive(sandbox.repository.baseTree);
         } catch {
           const error = new ConfigError(
             "secretEnv",

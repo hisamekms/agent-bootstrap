@@ -17,6 +17,7 @@ import {
   type InstructionLayerPath,
 } from "./instruction-layers.ts";
 import {
+  checkSecretWorkspaceArchive,
   checkTreeCollisions,
   foldTreePath,
   isSafeSymlinkTarget,
@@ -1864,23 +1865,54 @@ export class LocalGitIntegration {
         });
       },
       async pack(output: string) {
-        if (
-          entries.length > workspaceFileLimit ||
-          entries.reduce((total, entry) => total + entry.size, 0) >
-            workspaceByteLimit
-        )
-          throw new GitIntegrationError("output-limit");
-        for (const entry of entries) {
-          treePath(entry.path);
-          if (!["100644", "100755", "120000"].includes(entry.mode))
-            throw new GitIntegrationError("unsupported-entry");
-        }
-        await git.#checkInputSymlinks(
-          entries.filter(({ mode }) => mode === "120000"),
-        );
-        await git.#tar(repository, repository, output, entries);
+        await git.#packFullTree(repository, repository, output, entries);
       },
     };
+  }
+
+  async #packFullTree(
+    gitDir: string,
+    cwd: string,
+    output: string,
+    entries: readonly TreeEntry[],
+  ): Promise<void> {
+    if (
+      entries.length > workspaceFileLimit ||
+      entries.reduce((total, entry) => total + entry.size, 0) >
+        workspaceByteLimit
+    )
+      throw new GitIntegrationError("output-limit");
+    for (const entry of entries) {
+      treePath(entry.path);
+      if (!["100644", "100755", "120000"].includes(entry.mode))
+        throw new GitIntegrationError("unsupported-entry");
+    }
+    await this.#checkInputSymlinks(
+      entries.filter(({ mode }) => mode === "120000"),
+    );
+    await this.#tar(gitDir, cwd, output, entries);
+  }
+
+  /** Keep both archives in the same private directory for cleanup. */
+  async prepareReviewWorkspace(
+    base: string,
+    candidate: string,
+  ): Promise<PreparedWorkspace & { readonly baseTree?: string }> {
+    const workspace = await this.prepareWorkspace({
+      base,
+      previous: candidate,
+    });
+    const { gitDir, directory } = workspace;
+    const baseTree = join(directory, "base-tree.tar");
+    try {
+      const entries = await this.#entries(gitDir, directory, oid(base));
+      await this.#packFullTree(gitDir, directory, baseTree, entries);
+      await checkSecretWorkspaceArchive(baseTree);
+      return { ...workspace, baseTree };
+    } catch {
+      // A missing base archive leaves the candidate and any diffs available.
+      return workspace;
+    }
   }
 
   /**

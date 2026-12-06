@@ -2011,6 +2011,8 @@ for (const scenario of [
   "small",
   "git failure",
   "large diff and git failure",
+  "large diff and missing base",
+  "small diff and missing base",
   "omitted paths",
   "chunked paths",
   "cleanup failure",
@@ -2038,10 +2040,11 @@ for (const scenario of [
     const path = task.paths[0]!;
     const gitFails = scenario.includes("git failure");
     const large = scenario.startsWith("large");
+    const missingBase = scenario.includes("missing base");
     const cleanupFails = scenario.includes("cleanup failure");
     const reviewerFails = scenario.includes("Reviewer");
     const insufficientEvidence =
-      scenario === "large diff and git failure" || scenario === "omitted paths";
+      (large && (gitFails || missingBase)) || scenario === "omitted paths";
     const addition = large ? "x".repeat(256 * 1024) : "small";
     const diff = Buffer.from(
       `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-old\n+${addition}\n`,
@@ -2086,6 +2089,7 @@ for (const scenario of [
     const repository = {
       gitDir: join(workspace, ".git"),
       tree: join(workspace, "tree.tar"),
+      ...(!missingBase && { baseTree: join(workspace, "base-tree.tar") }),
     };
     let prepared = 0;
     let cleaned = 0;
@@ -2104,6 +2108,8 @@ for (const scenario of [
           prepared++;
           if (gitFails) throw new GitIntegrationError("git-failed");
           mkdirSync(workspace);
+          if (repository.baseTree)
+            writeFileSync(repository.baseTree, "base tar");
           return {
             repository,
             async cleanup() {
@@ -2127,6 +2133,17 @@ for (const scenario of [
         );
         const summary = JSON.parse(file(plan, "candidate.summary.json"));
         assert.equal(summary.checkout, hasCheckout ? "/workspace" : undefined);
+        assert.equal(
+          summary.baseCheckout,
+          hasCheckout && !missingBase ? "/workspace-base" : undefined,
+        );
+        if (hasCheckout && repository.baseTree)
+          assert.ok(existsSync(repository.baseTree));
+        assert.match(
+          plan.command.argv.join("\n"),
+          /compare \/workspace-base\/<path> with \/workspace\/<path>/,
+        );
+        assert.ok(plan.command.argv.every((arg) => arg.length < 8192));
         assert.equal(summary.fullDiff, !large);
         if (wide) {
           const proposal = JSON.parse(file(plan, "proposal.json"));
@@ -2142,7 +2159,9 @@ for (const scenario of [
             content.changedPaths,
           );
         } else {
-          assert.deepEqual(summary.changes, [{ path, status: "modified" }]);
+          assert.deepEqual(summary.changes, [
+            { path, status: "modified", diffDelivered: !large },
+          ]);
         }
         if (large)
           assert.ok(
@@ -2167,6 +2186,7 @@ for (const scenario of [
     assert.equal(reviewed, insufficientEvidence ? 0 : attempts);
     assert.equal(cleaned, gitFails ? 0 : attempts);
     assert.equal(existsSync(workspace), false);
+    if (repository.baseTree) assert.ok(!existsSync(repository.baseTree));
     if (insufficientEvidence)
       assert.partialDeepStrictEqual(store.getExecution(id)?.result, {
         code: "file-limits",

@@ -2098,6 +2098,83 @@ test("Verification and Reviewer refuse escaping candidate links before backend c
   assert.ok(!(await f.events()).some(({ args }) => args[0] === "create"));
 });
 
+test("Reviewer alone stages and validates the base archive before extracting both trees", async (t) => {
+  const f = await fixture(t);
+  const candidate = await repoFixture(f);
+  const baseTree = join(dirname(candidate.tree), "base-tree.tar");
+  const repository = { ...candidate, baseTree };
+  const safe = writeWorkspaceTar([
+    {
+      path: "file.txt",
+      type: "file",
+      mode: 0o644,
+      linkname: "",
+      data: bytes("safe"),
+    },
+  ]);
+  await writeFile(repository.tree, safe);
+  await writeFile(baseTree, safe);
+  for (const role of [{}, { verification: true }] as const) {
+    await assert.rejects(
+      f.runtime.create({ ...role, repository }),
+      /invalid-input/,
+    );
+  }
+  const reviewer = { reviewerRepository: true } as const;
+  await assert.rejects(
+    f.runtime.create({
+      ...reviewer,
+      repository: { ...repository, baseTree: "base-tree.tar" },
+    }),
+    /invalid-input/,
+  );
+  await writeFile(
+    baseTree,
+    writeWorkspaceTar([
+      {
+        path: "escape",
+        type: "symlink",
+        mode: 0o777,
+        linkname: "../outside",
+        data: bytes(""),
+      },
+    ]),
+  );
+  await assert.rejects(
+    f.runtime.create({ ...reviewer, repository }),
+    /invalid-input/,
+  );
+  assert.ok(!(await f.events()).some(({ args }) => args[0] === "create"));
+  await writeFile(baseTree, safe);
+  const handle = await f.runtime.create({ ...reviewer, repository });
+  try {
+    const events = await f.events();
+    const create = events.find(({ args }) => args[0] === "create");
+    assert.ok(create);
+    assert.deepEqual(create.stagedPaths, [".git/HEAD", ".git/objects/x"]);
+    assert.equal(create.copyFiles?.length, 2);
+    assert.match(
+      create.copyFiles![1]!,
+      /\/base-tree\.tar:\/tmp\/agent-bootstrap-base-tree\.tar$/,
+    );
+    const extraction = events.filter(({ args }) => args[0] === "exec");
+    assert.equal(extraction.length, 1);
+    const script = extraction[0]!.args.join(" ");
+    assert.match(
+      script,
+      /tar -xf \/tmp\/agent-bootstrap-tree\.tar -C \/workspace/,
+    );
+    assert.match(
+      script,
+      /mkdir \/workspace-base && tar -xf \/tmp\/agent-bootstrap-base-tree\.tar -C \/workspace-base/,
+    );
+    assert.doesNotMatch(script, /chmod 1777 \/workspace-base/);
+  } finally {
+    await f.runtime.destroy(handle);
+  }
+  await assertCleanup(f);
+});
+
 test("Verification destroys the guest when user or workspace setup fails", async (t) => {
   const f = await fixture(t);
   await f.setMode("verification-setup-fail");

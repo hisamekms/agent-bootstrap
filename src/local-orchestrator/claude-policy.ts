@@ -93,9 +93,13 @@ export function managedClaudeSettings(
           ...(actor === "Executor"
             ? [`Read(/${REVIEW_NOTES_GUEST_PATH})`]
             : []),
-          // A tree-mode Reviewer reads the candidate checkout; nothing is collected.
+          // A tree-mode Reviewer can read both checkouts.
           ...(actor === "Reviewer"
-            ? fileTools.slice(0, 3).map((tool) => `${tool}(//workspace/**)`)
+            ? ["workspace", "workspace-base"].flatMap((directory) =>
+                fileTools
+                  .slice(0, 3)
+                  .map((tool) => `${tool}(//${directory}/**)`),
+              )
             : []),
           ...(actor === "Executor" && commitMessageFileOnly
             ? ["Read", "Edit", "Write"].map(

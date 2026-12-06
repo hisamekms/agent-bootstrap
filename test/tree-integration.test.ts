@@ -67,13 +67,13 @@ function git(dir: string, args: string[], input = "", env = {}): string {
   return result.stdout.trim();
 }
 
-function seed(repository: string) {
+function seed(repository: string, readme = "readme\n") {
   git(repository, ["init", "--bare", "--template=", "--initial-branch=main"]);
   const blob = (text: string) =>
     git(repository, ["hash-object", "-w", "--stdin"], text);
   const index = join(repository, "seed-index");
   const entries: [string, string, string][] = [
-    ["100644", "README.md", "readme\n"],
+    ["100644", "README.md", readme],
     ["100755", "run.sh", "#!/bin/sh\n"],
     ["120000", "link", "README.md"],
     ["100644", "src/a.ts", "a\n"],
@@ -193,6 +193,7 @@ async function fixture(
     loopbackPort: number;
   }[],
   commits?: CommitConvention,
+  readme?: string,
 ) {
   const root = await mkdtemp(join(await realpath(tmpdir()), "bootstrap-tree-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -201,7 +202,7 @@ async function fixture(
   const stagingRoot = join(root, "staging");
   await mkdir(repository, { mode: 0o700 });
   await mkdir(journalDir, { mode: 0o700 });
-  const base = seed(repository);
+  const base = seed(repository, readme);
   const integration = new LocalGitIntegration({
     binary: "/usr/bin/git",
     repository,
@@ -217,6 +218,7 @@ async function fixture(
   const policies: EgressPolicy[] = [];
   let workerOutcome = 0;
   let verificationCode: string | undefined;
+  const reviewTrees: { base: string; candidate: string }[] = [];
   const reviewCheckouts: { base: string; head: string; work: string }[] = [];
   let scopeRequest: Uint8Array | undefined;
   let scopeRequestUnavailable = false;
@@ -244,6 +246,12 @@ async function fixture(
       await mkdir(dir);
       await extract(spec.repository.tree, dir);
       extracted.set(id, dir);
+      if (spec.repository.baseTree) {
+        const baseDir = join(root, `vm-base-${id}`);
+        await mkdir(baseDir);
+        await extract(spec.repository.baseTree, baseDir);
+        reviewTrees.push({ base: baseDir, candidate: dir });
+      }
       // The git directory is a host-prepared object store with a base ref.
       assert.ok((await lstat(spec.repository.gitDir)).isDirectory());
     }
@@ -348,6 +356,7 @@ async function fixture(
     seen,
     leftovers,
     reviewCheckouts,
+    reviewTrees,
     failVerification: (code: string) => (verificationCode = code),
     fail: () => (workerOutcome = 1),
     signal: (bytes: Uint8Array | "unavailable") => {
@@ -477,12 +486,14 @@ test("large tree reviews use pinned refs and bounded files and clean up the chec
     base: pin.base,
     candidate: pin.candidate,
     checkout: "/workspace",
+    baseCheckout: "/workspace-base",
     fullDiff: false,
     changes: [
-      { path: "README.md", status: "modified" },
+      { path: "README.md", status: "modified", diffDelivered: false },
       {
         path: "docs/d.md",
         status: "modified",
+        diffDelivered: true,
         diff: "candidate-diff/0002.diff",
       },
     ],
@@ -495,6 +506,92 @@ test("large tree reviews use pinned refs and bounded files and clean up the chec
     f.specs[2]?.readOnlyFiles?.map(({ path }) => path),
     ["suite/t.test.ts"],
   );
+  assert.equal(await f.leftovers(), 0);
+});
+
+test("a padded candidate exposes both versions of a path whose diff is too large", async (t) => {
+  const longLine = "x".repeat(140 * 1024);
+  const oldText = `old ${longLine}\nlast line\n`;
+  const newText = `new ${longLine}\nlast line\n`;
+  const f = await fixture(
+    t,
+    {},
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    oldText,
+  );
+  f.edits.push(async (dir) => {
+    await writeFile(join(dir, "README.md"), newText);
+    await Promise.all(
+      Array.from({ length: 65 }, (_, i) =>
+        writeFile(join(dir, "docs", `padding-${i}.md`), "padding\n"),
+      ),
+    );
+  });
+
+  const pin = await f.flow.prepare();
+  assert.equal(pin.review, "pass");
+  const reviewer = f.specs[1]!;
+  assert.equal(reviewer.reviewerRepository, true);
+  assert.ok(reviewer.repository?.tree);
+  assert.ok(reviewer.repository.baseTree);
+  const [trees] = f.reviewTrees;
+  assert.ok(trees);
+  assert.equal(await readFile(join(trees.base, "README.md"), "utf8"), oldText);
+  assert.equal(
+    await readFile(join(trees.candidate, "README.md"), "utf8"),
+    newText,
+  );
+  assert.ok(!(await readdir(trees.base)).includes(".git"));
+  const summary = JSON.parse(
+    Buffer.from(reviewer.readOnlyFiles![0]!.bytes).toString(),
+  );
+  assert.equal(summary.baseCheckout, "/workspace-base");
+  assert.equal(summary.fullDiff, false);
+  assert.equal(summary.omitted, undefined);
+  assert.equal(summary.changes.length, 66);
+  assert.deepEqual(summary.changes[0], {
+    path: "README.md",
+    status: "modified",
+    diffDelivered: false,
+  });
+  await assert.rejects(lstat(reviewer.repository.tree), { code: "ENOENT" });
+  await assert.rejects(lstat(reviewer.repository.baseTree), { code: "ENOENT" });
+});
+
+test("base archive preparation failure leaves the candidate and diff availability in the task review", async (t) => {
+  const f = await fixture(t, {}, [
+    '{"review":"revise","notes":"The README.md change could not be determined."}',
+  ]);
+  f.edits.push((dir) =>
+    writeFile(
+      join(dir, "README.md"),
+      "x".repeat(MICROSANDBOX_LIMITS.fileBytes),
+    ),
+  );
+  const prepareWorkspace = f.integration.prepareWorkspace.bind(f.integration);
+  f.integration.prepareWorkspace = async (options) => {
+    const workspace = await prepareWorkspace(options);
+    if (options.previous) {
+      // Simulate a base archive write failure while leaving the candidate intact.
+      await mkdir(join(workspace.directory, "base-tree.tar"));
+    }
+    return workspace;
+  };
+
+  const pin = await f.flow.prepare();
+  assert.equal(pin.review, "revise");
+  const reviewer = f.specs[1]!;
+  assert.ok(reviewer.repository?.tree);
+  assert.equal(reviewer.repository.baseTree, undefined);
+  const summary = JSON.parse(
+    Buffer.from(reviewer.readOnlyFiles![0]!.bytes).toString(),
+  );
+  assert.equal(summary.checkout, "/workspace");
+  assert.equal(summary.baseCheckout, undefined);
+  assert.equal(summary.changes[0].diffDelivered, false);
   assert.equal(await f.leftovers(), 0);
 });
 
@@ -1213,7 +1310,7 @@ test("review files budget the summary, exact whole patches, and other inputs", (
   assert.deepEqual(summary(small), {
     ...pin,
     fullDiff: true,
-    changes: [{ path: "b", status: "added" }],
+    changes: [{ path: "b", status: "added", diffDelivered: true }],
   });
   const diff = Buffer.concat([a, b, c]);
   const otherFiles = Array.from({ length: limits.files - 3 }, (_, i) => ({
@@ -1233,9 +1330,14 @@ test("review files budget the summary, exact whole patches, and other inputs", (
   );
   assert.deepEqual(bounded[1]?.bytes, b);
   assert.deepEqual(summary(bounded).changes, [
-    { path: "a", status: "added" },
-    { path: "b", status: "added", diff: "candidate-diff/0002.diff" },
-    { path: "c", status: "added" },
+    { path: "a", status: "added", diffDelivered: false },
+    {
+      path: "b",
+      status: "added",
+      diffDelivered: true,
+      diff: "candidate-diff/0002.diff",
+    },
+    { path: "c", status: "added", diffDelivered: false },
   ]);
   const allFiles = [...otherFiles, ...bounded];
   assert.ok(allFiles.length < limits.files);
@@ -1289,6 +1391,7 @@ test("review files budget the summary, exact whole patches, and other inputs", (
   assert.deepEqual(metadata.pathFiles, [
     "candidate-paths/0001.json",
     "candidate-paths/0002.json",
+    "candidate-paths/0003.json",
   ]);
   const listed = (review: typeof wide) =>
     summary(review.files).pathFiles.flatMap((path: string) =>
@@ -1299,6 +1402,7 @@ test("review files budget the summary, exact whole patches, and other inputs", (
       ),
     );
   const changes = listed(wide);
+  assert.equal(changes[0].diffDelivered, false);
   assert.deepEqual(
     changes.map(({ path }: { path: string }) => path),
     paths,
@@ -1307,10 +1411,12 @@ test("review files budget the summary, exact whole patches, and other inputs", (
     ["b", b],
     ["c", c],
   ] as const) {
-    const ref = changes.find(
+    const change = changes.find(
       (change: { path: string }) => change.path === path,
-    )?.diff;
+    );
+    const ref = change?.diff;
     assert.ok(ref);
+    assert.equal(change.diffDelivered, true);
     assert.deepEqual(
       wide.files.find((file) => file.path === ref)?.bytes,
       patch,
@@ -1318,7 +1424,7 @@ test("review files budget the summary, exact whole patches, and other inputs", (
   }
   assert.ok(wide.files.every(({ bytes }) => bytes.length <= limits.fileBytes));
 
-  const noPatchSlots = Array.from({ length: limits.files - 4 }, (_, i) => ({
+  const noPatchSlots = Array.from({ length: limits.files - 5 }, (_, i) => ({
     path: `context-${i}`,
     bytes: Buffer.alloc(0),
   }));
@@ -1330,7 +1436,7 @@ test("review files budget the summary, exact whole patches, and other inputs", (
   });
   assert.equal(pathsFirst.omitted, 0);
   assert.equal(listed(pathsFirst).length, paths.length);
-  assert.equal(pathsFirst.files.length, 3);
+  assert.equal(pathsFirst.files.length, 4);
 
   const tight = candidateReviewFiles({
     ...pin,

@@ -1068,13 +1068,32 @@ test("Reviewer accepts an uncollected checkout and other read-only roles refuse 
   t.after(() => audit.close());
   const { specs, runtime } = recorder();
   const host = new TrustedHost(audit, runtime, profiles);
-  const repository = { gitDir: "/x/git", tree: "/x/tree.tar" };
+  const repository = {
+    gitDir: "/x/git",
+    tree: "/x/tree.tar",
+    baseTree: "/x/base-tree.tar",
+  };
   const review = { ...quick, sandbox: { repository } };
   assert.equal((await host.runReviewer(review)).outcome, "ok");
   assert.deepEqual(specs[0]?.repository, repository);
   assert.equal(specs[0]?.reviewerRepository, true);
   assert.equal(specs[0]?.profile, "base");
   await assert.rejects(host.runPlanner(review), /may use a repository/);
+  await assert.rejects(
+    host.runVerification(review),
+    /requires a Reviewer repository/,
+  );
+  await assert.rejects(
+    host.runWorker({ ...review, collectPaths: [] }),
+    /requires a Reviewer repository/,
+  );
+  await assert.rejects(
+    host.runReviewer({
+      ...review,
+      sandbox: { repository: { ...repository, baseTree: "base-tree.tar" } },
+    }),
+    /absolute path/,
+  );
   await assert.rejects(
     host.runCoordinator({
       ...review,
@@ -1802,25 +1821,25 @@ test("secret-file managed settings retain pre-S11 containment bytes for existing
       false,
       false,
       "d07f8dee346b5aff88d5904be30e6ba3761c68377c1a49002511f8a45084cbbe",
-      "3511a1057b95a76313490be16f12a0300266412507ae6473d96010653b6d4a2c",
+      "9b587137a0fe81af2b21616dff789eb38676a1f3eae688e9c07394a74a24868a",
     ],
     [
       false,
       true,
       "08b71cefa64009fa560203b3d08eb33bb61f358bfdd2da7dd31873dc15d6cd72",
-      "21052154e3cd1a55d58bfc4f8fdfb1073a0288ca8556aa74d752926b2567eb81",
+      "7683c124555986d50574b235be1c4ce3870978191aed64cbe073cb51d9bcec72",
     ],
     [
       true,
       false,
       "9dd180acbf7e1de4382a2f7d381a70c95fd7f8cb61fa776842c7672e1da7b97a",
-      "6698bf5f5d03eb3ac359d946b14435a5101ddb0c096e09e51e7306d91a102d86",
+      "6188065786187d57e8e33829d8c953fd543168d2a7834d8bdce06cd83bd360b3",
     ],
     [
       true,
       true,
       "138f8571d02ff4ffe06829c8d92c753058c4d600594a2a50177903c907856098",
-      "97527c761d9e6361e7f8bfd1dbafbef09471b26e00b1f0c5c4bf05d45c58c4ed",
+      "e090ba0a1856b538ea18e551f4feb8c017e53cdc8297900530646f4e7b0b8702",
     ],
   ] as const) {
     const settings = (
@@ -1841,8 +1860,28 @@ test("secret-file managed settings retain pre-S11 containment bytes for existing
     const json = JSON.stringify(settings);
     const rule = "Read(//review-notes/review-notes.txt)";
     assert.equal(json.split(rule).length, 2);
-    // Restoring the previous Read rule must reproduce the previous JSON bytes.
-    const prior = json.replace(rule, "Read(//review/review-notes.txt)");
+    // Restore the previous permissions before checking the containment bytes.
+    const reviewer = settings[2]!;
+    const baseRules = ["Read", "Glob", "Grep"].map(
+      (tool) => `${tool}(//workspace-base/**)`,
+    );
+    for (const baseRule of baseRules)
+      assert.ok(reviewer.permissions.allow.includes(baseRule));
+    const prior = JSON.stringify(
+      settings.map((setting, index) =>
+        index === 2
+          ? {
+              ...setting,
+              permissions: {
+                ...setting.permissions,
+                allow: setting.permissions.allow.filter(
+                  (entry) => !baseRules.includes(entry),
+                ),
+              },
+            }
+          : setting,
+      ),
+    ).replace(rule, "Read(//review/review-notes.txt)");
     assert.equal(createHash("sha256").update(prior).digest("hex"), priorDigest);
     assert.equal(createHash("sha256").update(json).digest("hex"), digest);
   }
@@ -3269,6 +3308,51 @@ test("Verification, Coordinator and Researcher have no research client", async (
     /Research is unavailable/,
   );
   assert.deepEqual(observed.calls, []);
+});
+
+test("secret-file Reviewer refuses an unsafe base archive before runtime creation", async (t) => {
+  const secret = secretRunFixture(t);
+  const root = dirname(fixture(t));
+  const tree = join(root, "candidate.tar");
+  const baseTree = join(root, "base.tar");
+  writeFileSync(tree, writeWorkspaceTar([]));
+  writeFileSync(
+    baseTree,
+    writeWorkspaceTar([
+      {
+        path: "escape",
+        type: "symlink",
+        mode: 0o777,
+        linkname: "../outside",
+        data: Buffer.alloc(0),
+      },
+    ]),
+  );
+  const command = claudeCodeCommand(
+    {
+      role: "Reviewer",
+      model: "fixture",
+      prompt: "Review the proposal",
+      timeoutMs: 20_000,
+      maxTurns: 2,
+    },
+    { mode: "secret-file", variable: secret.channel.variable },
+  );
+  const { host, calls } = observedFixture(t, undefined, undefined, {
+    claude: secret.policy,
+  });
+  const run = await host.runReviewer(
+    {
+      sandbox: { claude: true, repository: { gitDir: root, tree, baseTree } },
+      command,
+    },
+    undefined,
+    undefined,
+    { secretFile: secret.channel, secretTest: "passed" },
+  );
+  assert.equal(run.outcome, "failed");
+  assert.ok(!calls.includes("create"));
+  assert.ok(!secret.history.includes("armed"));
 });
 
 test("secret-file runs omit the research host service, client and tool by default", async (t) => {

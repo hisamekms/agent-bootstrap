@@ -419,6 +419,10 @@ function secretFileSetup(
         ? `if test -d /workspace; then
       chown -hR root:root /workspace
       chmod -R a+rX,a-w,u-s,g-s /workspace
+    fi
+    if test -d /workspace-base; then
+      chown -hR root:root /workspace-base
+      chmod -R a+rX,a-w,u-s,g-s /workspace-base
     fi`
         : `if test -d /workspace/.git; then
       chown -hR root:root /workspace/.git
@@ -946,7 +950,12 @@ ${RESEARCH_TOOL_INSTRUCTION}"`
       set -- "$@" --append-system-prompt "$instruction_layers_text"
     fi`
     }
-    ${task.role === "Reviewer" ? 'if test -d /workspace; then set -- "$@" --add-dir /workspace; fi' : ""}
+    ${
+      task.role === "Reviewer"
+        ? `if test -d /workspace; then set -- "$@" --add-dir /workspace; fi
+    if test -d /workspace-base; then set -- "$@" --add-dir /workspace-base; fi`
+        : ""
+    }
     claude_status=0
     env -i PATH=${secretFile ? path : guestPath} HOME="$claude_home" \\
       ${secretFile && task.environment ? `AGENT_BOOTSTRAP_CLAUDE_PATH=${guestPath}` : ""} \\

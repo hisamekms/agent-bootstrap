@@ -60,10 +60,12 @@ human approval to the request and pinned candidate and base. Before integrating,
 it rechecks the expected base, review evidence, and verification results.
 
 In tree mode, the task Reviewer and integration approval Reviewer receive
-the full candidate checkout with Git history. Review instructions require
-read-only use, and the host collects only the review response. A Reviewer
-running on a different provider or harness from the Executor can disclose
-the repository contents and history to that Reviewer's provider as well.
+the full candidate checkout at `/workspace` with Git history and, when
+available, the base tree at `/workspace-base` without Git history. Review
+instructions require read-only use, and the host collects only the review
+response. A Reviewer running on a different provider or harness from the
+Executor can disclose the repository contents and history to that Reviewer's
+provider as well.
 
 **Host check.** A host check executes untrusted candidate code outside every
 VM, with the host user's access to files, network, and Keychain. An undelegated operator approval pins the candidate and

@@ -240,6 +240,8 @@ export interface SandboxSpec {
   readonly repository?: {
     readonly gitDir: string;
     readonly tree: string;
+    /** Reviewer-only base tree tar, extracted at /workspace-base. */
+    readonly baseTree?: string;
   };
   readonly environment?: SandboxEnvironment;
   readonly tools?: readonly SandboxTool[];

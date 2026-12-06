@@ -274,6 +274,11 @@ test("the CLI command takes the prompt only as one argv entry, with fixed flags"
       'if test -d /workspace; then set -- "$@" --add-dir /workspace; fi',
     ),
   );
+  assert.ok(
+    reviewer.includes(
+      'if test -d /workspace-base; then set -- "$@" --add-dir /workspace-base; fi',
+    ),
+  );
   assert.doesNotMatch(script, /--add-dir \/workspace/);
   assert.match(
     reviewer,
@@ -762,17 +767,19 @@ test("secret-file Reviewer keeps the checkout readable and removes write access 
     { ...task, role: "Reviewer" },
     { mode: "secret-file", variable: "FIXTURE_KEY" },
   ).argv[2]!;
-  const ownership = "chown -hR root:root /workspace";
-  const permissions = "chmod -R a+rX,a-w,u-s,g-s /workspace";
-  assert.ok(script.includes(ownership));
-  assert.ok(script.indexOf(ownership) < script.indexOf(permissions));
-  assert.ok(
-    script.indexOf(permissions) <
-      script.indexOf("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1"),
-  );
-  assert.ok(
-    secretFileLauncherTemplate().some((part) => part.includes(permissions)),
-  );
+  for (const directory of ["/workspace", "/workspace-base"]) {
+    const guard = `if test -d ${directory}; then`;
+    const ownership = `chown -hR root:root ${directory}`;
+    const permissions = `chmod -R a+rX,a-w,u-s,g-s ${directory}`;
+    assert.ok(script.includes([guard, ownership, permissions].join("\n")));
+    assert.ok(
+      script.indexOf(permissions) <
+        script.indexOf("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1"),
+    );
+    assert.ok(
+      secretFileLauncherTemplate().some((part) => part.includes(permissions)),
+    );
+  }
   assert.doesNotMatch(
     script,
     /chmod 1777 \/workspace|chown [^\n]*agent:agent \/workspace/,

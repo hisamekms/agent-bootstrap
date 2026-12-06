@@ -7,7 +7,12 @@ const summaryLimit = 64 * 1024;
 const reviewBytes = MICROSANDBOX_LIMITS.workspaceBytes - 1024;
 const reviewCount = MICROSANDBOX_LIMITS.files - 1;
 
-type Change = { path: string; status: string; diff?: string };
+type Change = {
+  path: string;
+  status: string;
+  diffDelivered: boolean;
+  diff?: string;
+};
 type PathList = { changes: Change[]; bytes: number };
 const numberedFile = (directory: string, index: number, extension: string) =>
   `${directory}/${String(index + 1).padStart(4, "0")}.${extension}`;
@@ -16,11 +21,13 @@ export function candidateReviewFiles(input: {
   base: string;
   candidate: string;
   checkout?: true;
+  baseCheckout?: true;
   paths: readonly string[];
   diff: Uint8Array;
   otherFiles: readonly SandboxFile[];
 }) {
-  const { base, candidate, checkout, paths, diff, otherFiles } = input;
+  const { base, candidate, checkout, baseCheckout, paths, diff, otherFiles } =
+    input;
   const { fileBytes } = MICROSANDBOX_LIMITS;
   const remaining =
     reviewBytes -
@@ -52,7 +59,7 @@ export function candidateReviewFiles(input: {
           : modeHeader?.startsWith("deleted file mode ")
             ? "deleted"
             : "modified";
-    const change: Change = { path, status };
+    const change: Change = { path, status, diffDelivered: false };
     return {
       change,
       entryBytes: Buffer.byteLength(JSON.stringify(change)),
@@ -66,6 +73,7 @@ export function candidateReviewFiles(input: {
     base,
     candidate,
     ...(checkout && { checkout: "/workspace" }),
+    ...(baseCheckout && { baseCheckout: "/workspace-base" }),
     changes: [] as Change[],
     fullDiff: false,
     omitted: undefined as number | undefined,
@@ -74,6 +82,7 @@ export function candidateReviewFiles(input: {
   const summaryBytes = Buffer.byteLength(JSON.stringify(summary));
   const omissionBytes = Buffer.byteLength(`,"omitted":${paths.length}`);
   const inlineLimit = Math.min(summaryLimit, remaining) - summaryBytes;
+  // Pack with diffDelivered: false, the longer of the two values.
   const refBytes = (path: string) => Buffer.byteLength(`,"diff":"${path}"`);
   const packInline = (limit: number) => {
     const list: PathList = { changes: [], bytes: 0 };
@@ -177,6 +186,8 @@ export function candidateReviewFiles(input: {
 
   const diffs: SandboxFile[] = [];
   if (summary.fullDiff) {
+    for (let index = 0; index < listed; index++)
+      entries[index]!.change.diffDelivered = true;
     diffs.push({ path: "candidate.diff", bytes });
   } else {
     let index = 0;
@@ -187,7 +198,8 @@ export function candidateReviewFiles(input: {
       for (const change of list.changes) {
         if (diffs.length + chunks.length + 1 >= slots) break;
         const { parts, patchBytes, diffPath } = entries[index++]!;
-        const extra = refBytes(diffPath);
+        // Switching diffDelivered from false to true saves one byte.
+        const extra = refBytes(diffPath) - 1;
         if (
           !parts ||
           patchBytes > fileBytes ||
@@ -196,6 +208,7 @@ export function candidateReviewFiles(input: {
         )
           continue;
         change.diff = diffPath;
+        change.diffDelivered = true;
         list.bytes += extra;
         used += extra + patchBytes;
         diffs.push({

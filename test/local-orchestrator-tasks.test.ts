@@ -2795,6 +2795,11 @@ testActorOutputLanguage(
             instructions!,
             /base and work refs are in \/workspace\/.git/,
           );
+          assert.match(
+            instructions!,
+            /compare \/workspace-base\/<path> with \/workspace\/<path>/,
+          );
+          assert.ok(plan.command.argv.every((arg) => arg.length < 8192));
           assert.match(instructions!, /Do not edit anything/);
           assert.match(
             truncation!,

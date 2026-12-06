@@ -179,6 +179,7 @@ type IntegrationGit = Pick<
   | "advance"
   | "targetId"
   | "prepareWorkspace"
+  | "prepareReviewWorkspace"
   | "cleanupWorkspace"
   | "createCandidateTree"
   | "candidateMessage"
@@ -1202,30 +1203,28 @@ export class ReviewedIntegration {
       }
     }
     let omitted = 0;
-    if (tree) {
-      const paths = changes.map(({ path }) => path);
-      const review = candidateReviewFiles({
-        ...pin,
-        checkout: true,
-        paths,
-        diff,
-        otherFiles: files,
-      });
-      await (this.#plan.scanCandidate ?? builtInCredentialScanner)(
-        ...review.files.slice(0, 1).map(({ bytes }) => bytes),
-        ...paths,
-      );
-      files.unshift(...review.files);
-      omitted = review.omitted;
-    }
-    await this.#recordInstructionLayers("Reviewer", instructions);
     const prepared = tree
-      ? await this.#git.prepareWorkspace({
-          base: pin.base,
-          previous: pin.candidate,
-        })
+      ? await this.#git.prepareReviewWorkspace(pin.base, pin.candidate)
       : undefined;
     try {
+      if (prepared) {
+        const paths = changes.map(({ path }) => path);
+        const review = candidateReviewFiles({
+          ...pin,
+          checkout: true,
+          ...(prepared.baseTree && { baseCheckout: true }),
+          paths,
+          diff,
+          otherFiles: files,
+        });
+        await (this.#plan.scanCandidate ?? builtInCredentialScanner)(
+          ...review.files.slice(0, 1).map(({ bytes }) => bytes),
+          ...paths,
+        );
+        files.unshift(...review.files);
+        omitted = review.omitted;
+      }
+      await this.#recordInstructionLayers("Reviewer", instructions);
       const run = await this.#host.runReviewer(
         {
           sandbox: {
@@ -1233,7 +1232,13 @@ export class ReviewedIntegration {
             maxLifetimeMs: taskLifetimeMs(this.#plan.reviewer.timeoutMs),
             readOnlyFiles: files,
             ...(prepared
-              ? { repository: { gitDir: prepared.gitDir, tree: prepared.tree } }
+              ? {
+                  repository: {
+                    gitDir: prepared.gitDir,
+                    tree: prepared.tree,
+                    ...(prepared.baseTree && { baseTree: prepared.baseTree }),
+                  },
+                }
               : {}),
           },
           command: this.#plan.reviewer,
