@@ -70,8 +70,8 @@ export function guestOf(profile: ProfileName): GuestKind {
 
 /** Sandbox inputs and the guest command for one Planner, Worker or Reviewer
  * invocation. Every harness follows the same output contract: Worker prints
- * the collect request, Reviewer yields `{"review", "notes"}` JSON (after
- * `reviewerOutput`), Planner prints its plan. */
+ * the collect request, Reviewer yields a review or approval verdict, and
+ * Planner yields its plan. `reviewerOutput` unwraps Claude's role answers. */
 export interface RoleHarness {
   readonly harness: Harness;
   readonly model: string;
@@ -82,6 +82,8 @@ export interface RoleHarness {
   command(task: {
     readonly role: "Planner" | "Worker" | "Reviewer";
     readonly mode?: "approval";
+    /** The Planner answer's top-level key: goal design or Task plans. */
+    readonly answer?: "goals" | "tasks";
     readonly prompt: string;
     readonly timeoutMs: number;
     readonly environment?: boolean;
@@ -157,6 +159,12 @@ export function claudeRoleHarness(options: {
           model: options.model,
           maxTurns: options.maxTurns ?? CLAUDE_MAX_TURNS,
           timeoutMs: task.timeoutMs,
+          ...(task.role === "Reviewer" && {
+            answerSchema: task.mode === "approval" ? "approval" : "review",
+          }),
+          ...(task.role === "Planner" && {
+            answerSchema: task.answer ?? "tasks",
+          }),
           ...(task.environment ? { environment: true } : {}),
           ...(task.commitMessageRequired
             ? { commitMessageRequired: true }
@@ -172,11 +180,12 @@ export function claudeRoleHarness(options: {
         options.auth,
         guest,
       ),
-    // The CLI prints a result object; the review JSON is its text.
+    // Reviewer and Planner commands carry a JSON schema, so only the
+    // CLI-validated object counts. Prose, even with JSON in it, is no answer.
     reviewerOutput: (response) => {
       const result = parseClaudeCodeResult(response);
-      return result && !result.isError
-        ? Buffer.from(result.text.trim())
+      return result && !result.isError && result.structuredOutput !== undefined
+        ? Buffer.from(JSON.stringify(result.structuredOutput))
         : undefined;
     },
   };

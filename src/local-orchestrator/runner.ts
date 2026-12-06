@@ -1080,6 +1080,7 @@ export class ActorRunner {
     readOnlyFiles: readonly SandboxFile[],
     taskTimeoutMs: number = MICROSANDBOX_LIMITS.commandTimeoutMs,
     prompt = role === "Planner" ? PLANNER_PROMPT : APPROVAL_PROMPT,
+    answer?: "goals" | "tasks",
   ): ReviewerPlan {
     const { harness, plannerHarness } = this.#deps;
     const selected = role === "Planner" ? (plannerHarness ?? harness) : harness;
@@ -1093,6 +1094,7 @@ export class ActorRunner {
         role,
         prompt,
         ...(role === "Reviewer" && { mode: "approval" }),
+        ...(answer && { answer }),
         timeoutMs:
           role === "Planner"
             ? this.#plannerTimeoutMs
@@ -1415,6 +1417,7 @@ export class ActorRunner {
         ]),
         undefined,
         prompt,
+        mode === "goal-design" ? "goals" : "tasks",
       );
       await (this.#deps.scan ?? builtInCredentialScanner)(layers.bytes);
       store.recordExecutionInstructionLayers(

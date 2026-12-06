@@ -277,6 +277,39 @@ const roleTools = {
   },
 } as const;
 
+export const CLAUDE_ANSWER_SCHEMAS = Object.freeze({
+  review: JSON.stringify({
+    type: "object",
+    properties: {
+      review: { type: "string", enum: ["pass", "revise"] },
+      notes: { type: "string" },
+    },
+    required: ["review"],
+    additionalProperties: false,
+  }),
+  approval: JSON.stringify({
+    type: "object",
+    properties: {
+      decision: { type: "string", enum: ["approve", "reject"] },
+      reasons: { type: "array", items: { type: "string" }, maxItems: 16 },
+    },
+    required: ["decision", "reasons"],
+    additionalProperties: false,
+  }),
+  goals: JSON.stringify({
+    type: "object",
+    properties: { goals: { type: "array", items: { type: "object" } } },
+    required: ["goals"],
+    additionalProperties: false,
+  }),
+  tasks: JSON.stringify({
+    type: "object",
+    properties: { tasks: { type: "array", items: { type: "object" } } },
+    required: ["tasks"],
+    additionalProperties: false,
+  }),
+});
+
 type ClaudePrompt =
   | { readonly role: "Researcher"; readonly prompt?: never }
   | {
@@ -286,6 +319,7 @@ type ClaudePrompt =
     };
 
 export type ClaudeCodeTask = ClaudePrompt & {
+  readonly answerSchema?: keyof typeof CLAUDE_ANSWER_SCHEMAS;
   readonly model: string;
   readonly maxTurns?: number;
   readonly timeoutMs: number;
@@ -762,6 +796,17 @@ export function claudeCodeCommand(
 ): SandboxCommand {
   if (guest !== "alpine" && guest !== "debian")
     throw new Error("Invalid guest kind");
+  const schema = task.answerSchema;
+  if (
+    schema !== undefined &&
+    (!Object.hasOwn(CLAUDE_ANSWER_SCHEMAS, schema) ||
+      !(
+        (task.role === "Reviewer" &&
+          (schema === "review" || schema === "approval")) ||
+        (task.role === "Planner" && (schema === "goals" || schema === "tasks"))
+      ))
+  )
+    throw new Error("Invalid answer schema");
   const secretFile = auth.mode === "secret-file";
   const researcher = task.role === "Researcher";
   const canResearch = !researcher && task.role !== "Coordinator";
@@ -881,8 +926,11 @@ $(cat /review/operator-instruction.txt)"
     : guestSetup;
   // Bootstrap and secret delivery use the system PATH. The tool PATH starts
   // at the CLI, after the privilege drop in secret-file mode.
+  // The schema is its own argument, $2, so the script keeps its margin under
+  // the per-argument limit. Only Reviewer and Planner take it, and the
+  // secret-file Worker's extra arguments never coexist with it.
   const script = `
-${task.environment ? `    export PATH=${path}\n` : ""}
+${schema ? `    answer_schema="$2"\n` : ""}${task.environment ? `    export PATH=${path}\n` : ""}
 ${
   researcher
     ? secretFile
@@ -969,7 +1017,7 @@ ${RESEARCH_TOOL_INSTRUCTION}"`
       ${researcher ? "CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 " : ""}${CLAUDE_CODE_INSTRUCTION_ENV.join(" ")} \\
       ${secretFile ? `${secretFileLaunch(auth.variable, task.secretFileProbe === true, worker, researcher)} ` : ""}${CLAUDE_CODE.guestPath} -p ${credential?.bare ? "--bare " : ""}--strict-mcp-config --setting-sources '' \\
         --disable-slash-commands --no-session-persistence --output-format json \\
-        --model '${task.model}' --max-turns ${maxTurns} \\
+        --model '${task.model}' --max-turns ${maxTurns} ${schema ? '--json-schema "$answer_schema" ' : ""}\\
         --permission-mode "$permission_mode" \\
         ${researcher ? `--append-system-prompt '${researcherInstruction}' ` : ""}\\
         "$@" \\
@@ -994,6 +1042,7 @@ ${RESEARCH_TOOL_INSTRUCTION}"`
       script,
       "claude-code",
       ...(researcher ? [] : [task.prompt]),
+      ...(schema ? [CLAUDE_ANSWER_SCHEMAS[schema]] : []),
       ...(placeholderCleanup ? [secretFilePlaceholderCleanup(cwd)] : []),
       ...(placeholderCleanup && task.baseUrl ? [task.baseUrl] : []),
       ...(placeholderCleanup ? [guestSetup] : []),
@@ -1018,6 +1067,7 @@ export interface ClaudeActorMetrics {
 
 export interface ClaudeCodeResult {
   readonly text: string;
+  readonly structuredOutput?: unknown;
   readonly isError: boolean;
   readonly subtype?: string;
   readonly apiErrorStatus?: number;
@@ -1139,6 +1189,7 @@ export function parseClaudeCodeResult(
       (value.is_error === true || typeof value.api_error_status === "number") &&
       value.type === "result";
     if (typeof value.result !== "string" && !errorEnvelope) return null;
+    const structuredOutput = value.structured_output;
     const usage = value.usage as Record<string, unknown> | undefined;
     const count = (key: string) => {
       const number = usage?.[key];
@@ -1158,6 +1209,9 @@ export function parseClaudeCodeResult(
                 )
               : undefined) ?? ""),
       isError: value.is_error === true,
+      ...(structuredOutput !== null &&
+        typeof structuredOutput === "object" &&
+        !Array.isArray(structuredOutput) && { structuredOutput }),
       ...(typeof value.subtype === "string" && { subtype: value.subtype }),
       ...(typeof value.api_error_status === "number" &&
         Number.isInteger(value.api_error_status) && {

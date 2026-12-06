@@ -20,6 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+  CLAUDE_ANSWER_SCHEMAS,
   CLAUDE_CODE,
   CLAUDE_CODE_BUILDS,
   CLAUDE_CODE_GUEST_PACKAGES,
@@ -43,6 +44,93 @@ const task = {
   maxTurns: 4,
   timeoutMs: 120_000,
 };
+
+test("Claude schemas fit normal and research argv in every auth mode", () => {
+  for (const auth of [
+    { mode: "api-key", credential: "host-secret" },
+    { mode: "external" },
+    { mode: "secret-file", variable: "CLAUDE_CODE_OAUTH_TOKEN" },
+  ] as const) {
+    for (const answerSchema of [
+      "review",
+      "approval",
+      "goals",
+      "tasks",
+    ] as const) {
+      const role =
+        answerSchema === "review" || answerSchema === "approval"
+          ? "Reviewer"
+          : "Planner";
+      const command = claudeCodeCommand(
+        {
+          ...task,
+          role,
+          answerSchema,
+          ...(role === "Reviewer" && { taskFields: true }),
+        },
+        auth,
+      );
+      assert.ok(command.researchArgv);
+      for (const argv of [command.argv, command.researchArgv]) {
+        assert.ok(
+          argv[2]!.includes('--max-turns 4 --json-schema "$answer_schema" '),
+        );
+        assert.match(argv[2]!, /^\s*answer_schema="\$2"\n/);
+        assert.equal(argv[4], task.prompt);
+        assert.equal(argv[5], CLAUDE_ANSWER_SCHEMAS[answerSchema]);
+        assert.equal(argv.length, 6);
+        for (const [index, arg] of argv.entries())
+          assert.ok(
+            arg.length <= 8192,
+            `${auth.mode} ${answerSchema} argv[${index}] is ${arg.length} characters`,
+          );
+      }
+    }
+  }
+});
+
+test("Claude rejects unknown schema keys and role mismatches", () => {
+  for (const role of ["Worker", "Coordinator"] as const) {
+    assert.doesNotMatch(
+      claudeCodeCommand({ ...task, role }).argv[2]!,
+      /--json-schema/,
+    );
+  }
+  for (const [role, answerSchema] of [
+    ["Coordinator", "review"],
+    ["Worker", "review"],
+    ["Reviewer", "tasks"],
+    ["Planner", "approval"],
+    ["Planner", "plan"],
+    ["Reviewer", "unknown"],
+    ["Reviewer", "constructor"],
+  ] as const) {
+    assert.throws(
+      () =>
+        claudeCodeCommand({
+          ...task,
+          role,
+          answerSchema: answerSchema as never,
+        }),
+      { message: "Invalid answer schema" },
+    );
+  }
+});
+
+test("Claude result parsing retains object-valued structured output", () => {
+  const parse = (structured_output: unknown) =>
+    parseClaudeCodeResult(
+      Buffer.from(JSON.stringify({ result: "", structured_output })),
+    );
+  assert.deepEqual(parse({ review: "pass" })?.structuredOutput, {
+    review: "pass",
+  });
+  for (const value of [undefined, null, [], "pass", 0]) {
+    const result = parse(value);
+    assert.ok(result);
+    assert.equal(Object.hasOwn(result, "structuredOutput"), false);
+  }
+});
 
 test("the Concierge launcher accepts only a dedicated config mount", () => {
   for (const path of [

@@ -1,4 +1,5 @@
 import { createRequire } from "node:module";
+import { claudeResult } from "./local-orchestrator-fixture.ts";
 import { addProject } from "../src/config/projects.ts";
 import { EnvironmentStore } from "../src/environments/store.ts";
 import { resolveTarget } from "../src/local-orchestrator/target.ts";
@@ -1339,7 +1340,7 @@ test(
                 id: id!,
                 outcome: "ok",
                 response: Buffer.from(
-                  JSON.stringify({
+                  claudeResult({
                     result: JSON.stringify({ tasks: [task] }),
                   }),
                 ),

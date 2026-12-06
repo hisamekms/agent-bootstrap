@@ -23,7 +23,10 @@ import {
   codexRoleHarness,
   parseActorHarnesses,
 } from "../src/actors.ts";
-import { CLAUDE_CODE_BUILDS } from "../src/claude-code.ts";
+import {
+  CLAUDE_ANSWER_SCHEMAS,
+  CLAUDE_CODE_BUILDS,
+} from "../src/claude-code.ts";
 import { ClaudeCodeCoordinator } from "../src/claude-coordinator.ts";
 import {
   codexAuthExitCode,
@@ -37,6 +40,7 @@ import {
   parseCodexWorkerReport,
 } from "../src/codex-exec.ts";
 import { EgressPolicy, HOST_SERVICE_NAME } from "../src/egress-policy.ts";
+import { taskReviewerOutput } from "../src/local-orchestrator/reviewer-answer.ts";
 import {
   workerHumanPathRulesPrompt,
   workerScopeRequestInstruction,
@@ -147,7 +151,83 @@ test("Claude role commands default to 50 turns", () => {
     });
     assert.equal(command.claudeMaxTurns, 50);
     assert.match(command.argv[2]!, /--max-turns 50 /);
+    if (role === "Worker") {
+      assert.doesNotMatch(command.argv[2]!, /--json-schema/);
+      assert.equal(command.argv.length, 5);
+    } else {
+      assert.match(command.argv[2]!, /--json-schema "\$answer_schema" /);
+      assert.equal(
+        command.argv[5],
+        CLAUDE_ANSWER_SCHEMAS[role === "Planner" ? "tasks" : "review"],
+      );
+    }
   }
+  for (const [task, schema] of [
+    [{ role: "Reviewer", mode: "approval" }, "approval"],
+    [{ role: "Planner", answer: "goals" }, "goals"],
+    [{ role: "Planner", answer: "tasks" }, "tasks"],
+  ] as const)
+    assert.equal(
+      harness.command({ ...task, prompt: "fixture", timeoutMs: 1000 }).argv[5],
+      CLAUDE_ANSWER_SCHEMAS[schema],
+    );
+});
+
+test("Claude role answers come only from structured output", () => {
+  const harness = claudeRoleHarness({
+    auth: { mode: "external" },
+    model: "fixture",
+    tools: [],
+  });
+  const result = (result: string, structured_output?: unknown) =>
+    Buffer.from(JSON.stringify({ result, structured_output }));
+  const answer = '{"review":"pass"}';
+  assert.equal(
+    Buffer.from(
+      taskReviewerOutput(
+        harness,
+        result('{"review":"revise"}', { review: "pass" }),
+      )!,
+    ).toString(),
+    answer,
+  );
+  for (const text of [answer, `The change looks good.\n\n${answer}`])
+    assert.equal(taskReviewerOutput(harness, result(text)), undefined);
+  assert.equal(
+    taskReviewerOutput(
+      harness,
+      Buffer.from(
+        JSON.stringify({
+          result: answer,
+          structured_output: { review: "pass" },
+          is_error: true,
+        }),
+      ),
+    ),
+    undefined,
+  );
+});
+
+test("Claude answers without a schema recover a trailing JSON object", () => {
+  const { reviewerOutput: _, ...harness } = claudeRoleHarness({
+    auth: { mode: "external" },
+    model: "fixture",
+    tools: [],
+  });
+  const unwrap = (text: string) =>
+    Buffer.from(taskReviewerOutput(harness, Buffer.from(text))!).toString();
+  const answer = '{"review":"pass"}';
+  assert.equal(unwrap(`The change looks good.\n\n\t${answer}`), answer);
+  assert.equal(
+    unwrap(`Prose\n\`\`\`\nexample\n\`\`\`\n\n\`\`\`json\n${answer}\n\`\`\``),
+    answer,
+  );
+  const outer = '{"tasks":[\n  {"title":"Example"}\n]}';
+  assert.equal(unwrap(`Prose\n{example}\n${outer}`), outer);
+  assert.equal(unwrap("Prose\n```json\n[]\n```"), "Prose\n```json\n[]\n```");
+  assert.equal(unwrap("Prose\n{}\nExtra text"), "Prose\n{}\nExtra text");
+  const tooMany = "Prose\n" + "{invalid}\n".repeat(64) + answer;
+  assert.equal(unwrap(tooMany), tooMany);
 });
 
 test("Codex Worker diagnostics preserve the default command and report bounded failure stderr", (t) => {
@@ -525,7 +605,10 @@ test("the Claude Coordinator turns the CLI answer into one proposal for the rout
     Buffer.from(
       reviewer.reviewerOutput!(
         Buffer.from(
-          JSON.stringify({ result: ' {"review":"pass","notes":""} ' }),
+          JSON.stringify({
+            result: "No problems found.",
+            structured_output: { review: "pass", notes: "" },
+          }),
         ),
       )!,
     ).toString(),

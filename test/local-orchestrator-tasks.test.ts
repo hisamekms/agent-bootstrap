@@ -211,6 +211,7 @@ import {
   type TaskFlow,
 } from "../src/local-orchestrator/tasks.ts";
 import {
+  claudeResult,
   openTestStore,
   orchestratorFixture,
 } from "./local-orchestrator-fixture.ts";
@@ -605,7 +606,7 @@ test("agent policy requests dedicated approval with the candidate diff under the
         id,
         outcome: "ok",
         response: Buffer.from(
-          JSON.stringify({
+          claudeResult({
             result: '{"decision":"approve","reasons":[]}',
           }),
         ),
@@ -685,7 +686,7 @@ test("large integration approval passes bounded patches and a summary without a 
           id,
           outcome: "ok",
           response: Buffer.from(
-            JSON.stringify({ result: '{"decision":"approve","reasons":[]}' }),
+            claudeResult({ result: '{"decision":"approve","reasons":[]}' }),
           ),
         };
       },
@@ -919,7 +920,7 @@ test("crossing the Task token budget emits one advisory and allows verification,
         id,
         outcome: "ok",
         response: Buffer.from(
-          JSON.stringify({
+          claudeResult({
             result: '{"decision":"approve","reasons":[]}',
             usage: {
               input_tokens: 1,
@@ -1301,7 +1302,7 @@ test(
           id,
           outcome: "ok",
           response: Buffer.from(
-            JSON.stringify({
+            claudeResult({
               result: JSON.stringify({ tasks: [draft] }),
             }),
           ),
@@ -2689,7 +2690,7 @@ testActorOutputLanguage(
             Buffer.from(
               "diagnostic\n" +
                 CLAUDE_WORKER_USAGE_MARKER +
-                JSON.stringify({
+                claudeResult({
                   result: "x".repeat(10_000),
                   usage: {
                     input_tokens: 1,
@@ -2828,9 +2829,10 @@ testActorOutputLanguage(
             id: id!,
             outcome: "ok",
             response: Buffer.from(
-              JSON.stringify({
+              claudeResult({
                 result:
                   '  ```json\n{"review":"pass","notes":"Looks good"}\n```\n',
+                structured_output: { review: "pass", notes: "Looks good" },
                 usage: {
                   input_tokens: 5,
                   output_tokens: 6,
@@ -3044,17 +3046,14 @@ test(
       ]),
     );
     const taskId = task(store, goal(store));
-    const prose = 'Here is the verdict: {"review":"pass"}'.padEnd(4094, "x");
-    const longNotes = JSON.stringify({
+    const prose = "Here is the verdict.".padEnd(4094, "x");
+    const longNotes = {
       review: "revise",
       notes: "é".repeat(1100),
-    });
-    const answers = [
-      prose + "😀",
-      longNotes,
-      null,
-      '\n```\n{"review":"pass"}\n```  ',
-    ];
+    };
+    const answers = [prose + "😀", longNotes, null, { review: "pass" }];
+    const proseAnswer =
+      'I found no problems in this change.\n\n{"review":"pass"}';
     const reviewerIds: string[] = [];
     const actorFailure = {
       class: "overloaded" as const,
@@ -3062,9 +3061,10 @@ test(
       exitCode: 1,
       tail: "<error>API Error: 529</error>",
     };
-    const claudeResult = (result: string) =>
+    const cliResult = (result: string, structured_output?: unknown) =>
       JSON.stringify({
         result,
+        structured_output,
         usage: {
           input_tokens: 1,
           output_tokens: 1,
@@ -3081,9 +3081,7 @@ test(
       host: {
         async runWorker(_plan, id, _context, options) {
           options?.onWorkerStderr?.(
-            Buffer.from(
-              "\n" + CLAUDE_WORKER_USAGE_MARKER + claudeResult("done"),
-            ),
+            Buffer.from("\n" + CLAUDE_WORKER_USAGE_MARKER + cliResult("done")),
             id!,
           );
           return { id: id!, outcome: "ok", artifacts: { files: [], tree } };
@@ -3096,7 +3094,11 @@ test(
           return {
             id: id!,
             outcome: "ok",
-            response: Buffer.from(claudeResult(answer)),
+            response: Buffer.from(
+              typeof answer === "string"
+                ? cliResult(answer)
+                : cliResult(proseAnswer, answer),
+            ),
           };
         },
         async runVerification() {
@@ -3105,16 +3107,34 @@ test(
       },
     });
     const work = runner(store, executor);
-    for (const [index, rawAnswer] of [prose, longNotes].entries()) {
+    // Prose without structured output is no answer, even when it ends in
+    // valid review JSON; a schema-valid object can still break host limits.
+    const rawAnswers = [prose, proseAnswer];
+    const diagnostics = [
+      "Reviewer returned no answer.",
+      "Reviewer answer was not valid review JSON.",
+    ];
+    for (const [index, rawAnswer] of rawAnswers.entries()) {
       await work.drain();
+      const notes = diagnostics[index]!;
       assert.deepEqual(failure(store, taskId), {
         status: "failed",
         code: "review-concern",
       });
       assert.partialDeepStrictEqual(store.getExecution(reviewerIds[index]!), {
         status: "failed",
-        result: { review: "concern", rawAnswer },
+        result: { review: "concern", notes, rawAnswer },
       });
+      const journal = taskJournal(directory, taskId, index);
+      const noted = (await journal.read()).find(
+        (event) => event.kind === "review.noted",
+      );
+      assert.ok(noted);
+      assert.equal(noted.run, reviewerIds[index]);
+      assert.equal(
+        Buffer.from(await journal.readNote(noted.notes)).toString(),
+        notes,
+      );
       store.retryTask(taskId, index);
     }
     await work.drain();
@@ -3380,7 +3400,7 @@ test(
           return {
             id: id!,
             outcome: "ok",
-            response: Buffer.from(JSON.stringify({ result })),
+            response: Buffer.from(claudeResult({ result: result! })),
           };
         },
         async runVerification(plan, id) {
@@ -4086,7 +4106,7 @@ test("missing Task usage is advisory and retries reset the window but preserve h
         id,
         outcome: "ok",
         response: Buffer.from(
-          JSON.stringify({
+          claudeResult({
             result: '{"decision":"approve","reasons":[]}',
             usage: {
               input_tokens: 1,
@@ -4324,7 +4344,7 @@ async function checkIntegrationApprovalRetryNote(language: "ja" | undefined) {
         id,
         outcome: "ok",
         response: Buffer.from(
-          JSON.stringify({
+          claudeResult({
             result: JSON.stringify({ decision, reasons: [] }),
           }),
         ),
@@ -4528,7 +4548,7 @@ for (const scenario of ["queued", "queued with takeover", "running"] as const) {
           id,
           outcome: "ok",
           response: Buffer.from(
-            JSON.stringify({
+            claudeResult({
               result: '{"decision":"approve","reasons":[]}',
             }),
           ),
@@ -4691,7 +4711,7 @@ test("integration approval records the retry digest and preserves reasons and ra
       return {
         id,
         outcome: "ok",
-        response: Buffer.from(JSON.stringify({ result })),
+        response: Buffer.from(claudeResult({ result })),
       };
     },
   });
@@ -4738,7 +4758,7 @@ test("a failed integration approval allows one retry even with missing usage", a
         id,
         outcome: "ok",
         response: Buffer.from(
-          JSON.stringify({
+          claudeResult({
             result: "invalid verdict",
             ...(calls.length === 1
               ? {}
@@ -4804,7 +4824,7 @@ test("approval keeps usage when a human answers while the Reviewer runs", async 
         id,
         outcome: "ok",
         response: Buffer.from(
-          JSON.stringify({
+          claudeResult({
             result: '{"decision":"approve","reasons":[]}',
             usage: {
               input_tokens: 1,
@@ -4986,7 +5006,7 @@ function stage3Fixture(
           id: id!,
           outcome: "ok",
           response: Buffer.from(
-            JSON.stringify({
+            claudeResult({
               result: JSON.stringify({
                 review:
                   verification === "revise-review" && workers === 1
@@ -5145,7 +5165,7 @@ test(
             id: id!,
             outcome: "ok",
             response: Buffer.from(
-              JSON.stringify({ result: '{"review":"pass"}' }),
+              claudeResult({ result: '{"review":"pass"}' }),
             ),
           };
         },
@@ -5390,7 +5410,7 @@ for (const change of ["timeout", "removed"] as const) {
               id: id!,
               outcome: "ok",
               response: Buffer.from(
-                JSON.stringify({ result: '{"review":"pass"}' }),
+                claudeResult({ result: '{"review":"pass"}' }),
               ),
             };
           },
@@ -5520,7 +5540,7 @@ test(
             id: id!,
             outcome: "ok",
             response: Buffer.from(
-              JSON.stringify({
+              claudeResult({
                 result: JSON.stringify(
                   revise
                     ? { review: "revise", notes: "Use the existing helper." }
@@ -6040,7 +6060,7 @@ test(
             : Buffer.from(
                 "\n" +
                   CLAUDE_WORKER_USAGE_MARKER +
-                  JSON.stringify({
+                  claudeResult({
                     result: "Claude final result",
                     ...claudeError,
                   }),
@@ -8298,7 +8318,7 @@ test(
           id,
           outcome: "ok",
           response: Buffer.from(
-            JSON.stringify({
+            claudeResult({
               result: '{"decision":"approve","reasons":[]}',
             }),
           ),
@@ -9065,7 +9085,7 @@ test(
               id: id!,
               outcome: "ok",
               response: Buffer.from(
-                JSON.stringify({
+                claudeResult({
                   result: JSON.stringify({ review: "revise", notes: secret }),
                 }),
               ),
@@ -9532,7 +9552,7 @@ for (const change of [
               id: id!,
               outcome: "ok",
               response: Buffer.from(
-                JSON.stringify({ result: '{"review":"pass"}' }),
+                claudeResult({ result: '{"review":"pass"}' }),
               ),
             };
           },
@@ -10194,7 +10214,7 @@ for (const scenario of [
               id: id!,
               outcome: "ok",
               response: Buffer.from(
-                JSON.stringify({
+                claudeResult({
                   result: JSON.stringify({
                     review: updating && reviewerRuns === 1 ? "revise" : "pass",
                   }),
@@ -10960,7 +10980,7 @@ for (const scenario of [
               id: id!,
               outcome: "ok",
               response: Buffer.from(
-                JSON.stringify({ result: '{"review":"pass"}' }),
+                claudeResult({ result: '{"review":"pass"}' }),
               ),
             };
           },
@@ -11650,7 +11670,7 @@ for (const worker of [
               id: id!,
               outcome: "ok",
               response: Buffer.from(
-                JSON.stringify({ result: '{"review":"pass"}' }),
+                claudeResult({ result: '{"review":"pass"}' }),
               ),
             };
           },
@@ -16442,7 +16462,7 @@ test(
             id,
             outcome: "ok",
             response: Buffer.from(
-              JSON.stringify({ result: '{"decision":"approve","reasons":[]}' }),
+              claudeResult({ result: '{"decision":"approve","reasons":[]}' }),
             ),
           };
         },

@@ -211,7 +211,7 @@ test("a revision is a new candidate that needs its own review and approval", asy
 });
 
 test(
-  "a concern can be revised without notes, and revisions are capped",
+  "a concern can be revised without forwarding its diagnostic note, and revisions are capped",
   { timeout: 30_000 },
   async (t) => {
     const reviews = Array.from({ length: MAX_REVISIONS + 1 }, (_, index) =>
@@ -236,7 +236,7 @@ test(
   },
 );
 
-test("malformed or oversized review notes are a concern without notes", async (t) => {
+test("malformed or oversized review notes are a concern with a host diagnostic note", async (t) => {
   for (const response of [
     JSON.stringify({ review: "revise", notes: "x".repeat(3000) }),
     JSON.stringify({ review: "revise", notes: 7 }),
@@ -245,8 +245,13 @@ test("malformed or oversized review notes are a concern without notes", async (t
     const { flow, journal } = await fixture(t, [response]);
     await flow.prepareCandidate();
     assert.equal((await flow.reviewCandidate()).review, "concern");
-    assert.ok(
-      !(await journal.read()).some((event) => event.kind === "review.noted"),
+    const noted = (await journal.read()).filter(
+      (event) => event.kind === "review.noted",
+    );
+    assert.equal(noted.length, 1);
+    assert.equal(
+      Buffer.from(await journal.readNote(noted[0]!.notes)).toString(),
+      "Reviewer answer was not valid review JSON.",
     );
   }
 });

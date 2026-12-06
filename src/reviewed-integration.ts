@@ -552,6 +552,12 @@ const sha256 = (data: Uint8Array | string) =>
   createHash("sha256").update(data).digest("hex");
 
 const NO_NOTES = sha256("");
+const MISSING_ANSWER_NOTE = "Reviewer returned no answer.";
+const INVALID_ANSWER_NOTE = "Reviewer answer was not valid review JSON.";
+// Diagnostics for the operator. A revision does not forward them to the Worker.
+const DIAGNOSTIC_NOTES = new Set(
+  [MISSING_ANSWER_NOTE, INVALID_ANSWER_NOTE].map((note) => sha256(note)),
+);
 const verificationOutputHeading = "Untrusted Verification output";
 const verificationHeadings = new Set([
   verificationOutputHeading,
@@ -744,21 +750,23 @@ export function verificationResult(run: VerificationRun): {
 }
 
 /** `{"review": "pass" | "revise"}`, optionally with bounded `notes` text for
- * the next Worker; blank notes mean none. Anything else is a concern without
- * notes. */
+ * the next Worker; blank notes mean none. A successful run with a missing or
+ * invalid answer adds a diagnostic note to the concern. */
 function reviewResult(run: ReviewerRun): { review: Review; notes?: string } {
+  if (run.outcome !== "ok") return { review: "concern" };
   const bytes = run.response;
-  if (run.outcome !== "ok" || !bytes || bytes.length > 4096)
-    return { review: "concern" };
+  if (!bytes?.length) return { review: "concern", notes: MISSING_ANSWER_NOTE };
+  const invalid = { review: "concern", notes: INVALID_ANSWER_NOTE } as const;
+  if (bytes.length > 4096) return invalid;
   try {
     const result = JSON.parse(
       new TextDecoder("utf-8", { fatal: true }).decode(bytes),
     );
     if (!result || Array.isArray(result) || typeof result !== "object")
-      return { review: "concern" };
+      return invalid;
     const keys = Object.keys(result);
     const review = result.review;
-    if (review !== "pass" && review !== "revise") return { review: "concern" };
+    if (review !== "pass" && review !== "revise") return invalid;
     if (keys.length === 1) return { review };
     const notes = result.notes;
     // A structured-output schema may require `notes`; blank means none.
@@ -773,9 +781,9 @@ function reviewResult(run: ReviewerRun): { review: Review; notes?: string } {
     )
       return { review, notes };
   } catch {
-    return { review: "concern" };
+    return invalid;
   }
-  return { review: "concern" };
+  return invalid;
 }
 
 function samePin(a: PinnedCandidate, b: PinnedCandidate): boolean {
@@ -1921,7 +1929,12 @@ export class ReviewedIntegration {
                   ? environmentOutputCollisionNote
                   : "The host verification suite failed for the previous candidate. Revise the candidate before verification is run again.",
             )))
-          : noted?.kind === "review.noted" && noted.run === review?.run
+          : noted?.kind === "review.noted" &&
+              noted.run === review?.run &&
+              !(
+                review?.review === "concern" &&
+                DIAGNOSTIC_NOTES.has(noted.notes)
+              )
             ? noted.notes
             : NO_NOTES;
     const append = this.#writer(events.length);
