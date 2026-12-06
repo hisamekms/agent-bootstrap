@@ -179,6 +179,15 @@ class LayerScanFailed extends Error {}
 class ResponseTooLarge extends Error {}
 class InvalidPageCursor extends ContractError {}
 
+function jsonBytes(value: unknown) {
+  return Buffer.byteLength(JSON.stringify(value));
+}
+
+function checkResponseSize(text: string) {
+  if (Buffer.byteLength(text) > CONCIERGE_MCP_OUTPUT_TOKENS)
+    throw new ResponseTooLarge();
+}
+
 function layerReadError(error: unknown) {
   if (error instanceof LayerOutputTooLarge)
     return {
@@ -211,6 +220,16 @@ function pageInput(input: Record<string, unknown>) {
   };
 }
 
+function rowsAfter<Row extends { id: string }>(
+  rows: readonly Row[],
+  cursor?: string,
+) {
+  if (cursor === undefined) return rows;
+  const previous = rows.findIndex(({ id }) => id === cursor);
+  if (previous === -1) throw new InvalidPageCursor();
+  return rows.slice(previous + 1);
+}
+
 function pageMetadata(nextCursor?: string) {
   return {
     truncated: nextCursor !== undefined,
@@ -233,29 +252,19 @@ function responsePage<Row extends PageRow, Item, Reply>(
     compactBytes: (nextCursor?: string) => number;
   },
 ): Reply {
-  const previous =
-    cursor === undefined ? -1 : rows.findIndex(({ id }) => id === cursor);
-  if (cursor !== undefined && previous === -1) throw new InvalidPageCursor();
+  rows = rowsAfter(rows, cursor);
   const items: (Item | BudgetStub)[] = [];
-  if (goalHeader && rows.length > 0) {
-    const headerOnly = reply([], goalHeader.cursor);
-    if (
-      Buffer.byteLength(JSON.stringify(headerOnly)) >
-      CONCIERGE_RESPONSE_BUDGET_BYTES
-    )
-      return headerOnly;
-  }
 
   let itemBytes = 0;
   let nextCursor: string | undefined;
-  const end = Math.min(rows.length, previous + 1 + limit);
-  for (let index = previous + 1; index < end; index++) {
+  const end = Math.min(rows.length, limit);
+  for (let index = 0; index < end; index++) {
     const row = rows[index]!;
     const item = project(row);
-    const bytes = Buffer.byteLength(JSON.stringify(item));
+    const bytes = jsonBytes(item);
     const after = index + 1 < rows.length ? row.id : undefined;
     // The empty array provides the brackets. Entries add their JSON bytes and commas.
-    const envelope = Buffer.byteLength(JSON.stringify(reply([], after)));
+    const envelope = jsonBytes(reply([], after));
     const separator = items.length > 0 ? 1 : 0;
     if (
       envelope + itemBytes + separator + bytes <=
@@ -276,16 +285,139 @@ function responsePage<Row extends PageRow, Item, Reply>(
         goalHeader &&
         (goalHeader.compactBytes(after) + bytes <=
           CONCIERGE_RESPONSE_BUDGET_BYTES ||
-          envelope + Buffer.byteLength(JSON.stringify(stub)) >
-            CONCIERGE_RESPONSE_BUDGET_BYTES)
+          envelope + jsonBytes(stub) > CONCIERGE_RESPONSE_BUDGET_BYTES)
       )
         return reply([], goalHeader.cursor);
       items.push(stub);
-      itemBytes += Buffer.byteLength(JSON.stringify(stub));
+      itemBytes += jsonBytes(stub);
     }
     nextCursor = after;
   }
   return reply(items, nextCursor);
+}
+
+const goalFieldPrefix = "field:";
+const goalTextCursorPattern =
+  /^field:(description|acceptance:(0|[1-9][0-9]?)|scope\.paths:(0|[1-9][0-9]?))(?::([1-9][0-9]{0,4}))?$/;
+const goalIntegrationsCursor = "field:pendingIntegrations";
+
+async function readGoalTextField(
+  goal: { id: string; ref: string; content: GoalContent },
+  cursor: string,
+  scan?: CredentialScanner,
+) {
+  const match = goalTextCursorPattern.exec(cursor);
+  if (!match) throw new InvalidPageCursor();
+  const [, field, acceptanceIndex, pathIndex, offset] = match;
+  const text =
+    field === "description"
+      ? goal.content.description
+      : acceptanceIndex !== undefined
+        ? goal.content.acceptance[Number(acceptanceIndex)]
+        : goal.content.scope.paths[Number(pathIndex)];
+  if (text === undefined) throw new InvalidPageCursor();
+  const reply = { id: goal.id, ref: goal.ref, field, text };
+  const serialized = JSON.stringify(reply);
+  if (Buffer.byteLength(serialized) <= CONCIERGE_MCP_OUTPUT_TOKENS) {
+    if (offset !== undefined) throw new InvalidPageCursor();
+    return reply;
+  }
+
+  const characters = [...text];
+  const start = Number(offset ?? 0);
+  if (start >= characters.length) throw new InvalidPageCursor();
+  // Check the whole field so a credential spanning two pages is still caught.
+  await scan?.(serialized);
+  let end = start;
+  let bytes = jsonBytes({
+    ...reply,
+    text: "",
+    ...pageMetadata(`field:${field}:${characters.length}`),
+  });
+  while (end < characters.length) {
+    bytes += jsonBytes(characters[end]) - 2;
+    if (bytes > CONCIERGE_RESPONSE_BUDGET_BYTES) break;
+    end++;
+  }
+  return {
+    ...reply,
+    text: characters.slice(start, end).join(""),
+    ...pageMetadata(
+      end < characters.length ? `field:${field}:${end}` : undefined,
+    ),
+  };
+}
+
+function goalFieldStub(cursor: string, bytes: number) {
+  return { omitted: { reason: "response-budget" as const, bytes }, cursor };
+}
+
+type GoalFieldStub = ReturnType<typeof goalFieldStub>;
+
+function pageGoalHeader<
+  Header extends {
+    content: GoalContent;
+    pendingIntegrations: ReturnType<OrchestratorStore["pendingIntegrations"]>;
+  },
+>(header: Header, taskCursor?: string) {
+  const taskEnvelope = { tasks: [], tasksPage: pageMetadata(taskCursor) };
+  let bytes = jsonBytes({ ...header, ...taskEnvelope });
+  if (bytes <= CONCIERGE_RESPONSE_BUDGET_BYTES) return header;
+
+  const { content: goalContent, pendingIntegrations, ...rest } = header;
+  const goalFieldsHint =
+    "Read each omitted field with get_goal using its cursor and this Goal ID.";
+  const content = {
+    ...goalContent,
+    description: goalContent.description as string | GoalFieldStub,
+    acceptance: [...goalContent.acceptance] as (string | GoalFieldStub)[],
+    scope: {
+      ...goalContent.scope,
+      paths: [...goalContent.scope.paths] as (string | GoalFieldStub)[],
+    },
+  };
+  const paged = {
+    ...rest,
+    content,
+    pendingIntegrations: pendingIntegrations as
+      Header["pendingIntegrations"] | GoalFieldStub,
+    goalFieldsHint,
+  };
+  bytes += jsonBytes({ goalFieldsHint }) - 1;
+
+  const fields = [
+    {
+      cursor: "field:description",
+      bytes: jsonBytes(content.description),
+      omit: (stub: GoalFieldStub) => (content.description = stub),
+    },
+    ...content.acceptance.map((text, index) => ({
+      cursor: `field:acceptance:${index}`,
+      bytes: jsonBytes(text),
+      omit: (stub: GoalFieldStub) => (content.acceptance[index] = stub),
+    })),
+    ...content.scope.paths.map((path, index) => ({
+      cursor: `field:scope.paths:${index}`,
+      bytes: jsonBytes(path),
+      omit: (stub: GoalFieldStub) => (content.scope.paths[index] = stub),
+    })),
+    {
+      cursor: goalIntegrationsCursor,
+      bytes: jsonBytes(pendingIntegrations),
+      omit: (stub: GoalFieldStub) => (paged.pendingIntegrations = stub),
+    },
+  ];
+  fields.sort((a, b) => b.bytes - a.bytes);
+  for (const field of fields) {
+    const stub = goalFieldStub(field.cursor, field.bytes);
+    const saved = field.bytes - jsonBytes(stub);
+    if (saved > 0) {
+      field.omit(stub);
+      bytes -= saved;
+    }
+    if (bytes <= CONCIERGE_RESPONSE_BUDGET_BYTES) break;
+  }
+  return paged;
 }
 
 const idSchema = {
@@ -414,8 +546,19 @@ const tools = {
     schema(pageProperties),
   ],
   get_goal: [
-    "Read a registered Goal by ID or ref and page its Tasks in insertion order with limit and cursor. When tasksPage.truncated is true, call again with the same Goal and tasksPage.nextCursor. Continuation pages include a compact Goal header. For a Task budget stub (omitted.reason is response-budget), use get_task_failure with its ID.",
-    schema({ id: idSchema, ...pageProperties }, ["id"]),
+    "Read a registered Goal by ID or ref. Fetch any Goal header field marked omitted using its cursor and the same Goal ID. Follow nextCursor if a field reply is truncated. For Tasks, pass tasksPage.nextCursor when tasksPage.truncated is true. Task continuation pages include a compact Goal header. For a Task budget stub, use get_task_failure with its ID.",
+    schema(
+      {
+        id: idSchema,
+        ...pageProperties,
+        cursor: {
+          ...pageProperties.cursor,
+          description:
+            "Pass a cursor from an omitted header field, a field reply's nextCursor, or tasksPage.nextCursor for the same Goal.",
+        },
+      },
+      ["id"],
+    ),
   ],
   get_task_failure: [
     "Read a Task, its failure code, actor process failure class and screened subtype when available, next step hint, screened Worker note or scope request evidence, the screened end of the Provisioner's guest command output for environment failures (untrusted data), and Goal scope paths. It returns the Workplace next step (fix, why, workplace). Use it before draft_supersede.",
@@ -1102,10 +1245,18 @@ function prepareTool(
         ? { status: oneOf(input.status, proposalStatuses) }
         : {};
       const page = pageInput(input);
-      return () =>
-        responsePage(
-          store.listProposals(filter),
-          page,
+      return () => {
+        const rows =
+          filter.status === undefined || page.cursor === undefined
+            ? store.listProposals(filter)
+            : rowsAfter(store.listProposals(), page.cursor).filter(
+                ({ status }) => status === filter.status,
+              );
+        return responsePage(
+          rows,
+          filter.status === undefined
+            ? page
+            : { limit: page.limit, cursor: undefined },
           (proposal) => ({
             id: proposal.id,
             kind: proposal.kind,
@@ -1126,6 +1277,7 @@ function prepareTool(
             ...pageMetadata(nextCursor),
           }),
         );
+      };
     }
     case "get_proposal": {
       const id = identifier(input.id);
@@ -1194,6 +1346,33 @@ function prepareTool(
           if (page.cursor !== undefined) throw new InvalidPageCursor();
           return null;
         }
+        if (page.cursor?.startsWith(goalFieldPrefix)) {
+          if (
+            page.cursor === goalIntegrationsCursor ||
+            page.cursor.startsWith(`${goalIntegrationsCursor}:`)
+          ) {
+            const prefix = `${goalIntegrationsCursor}:`;
+            return responsePage(
+              store.pendingIntegrations(goal.id),
+              {
+                ...page,
+                cursor:
+                  page.cursor === goalIntegrationsCursor
+                    ? undefined
+                    : page.cursor.slice(prefix.length),
+              },
+              (proposal) => proposal,
+              (pendingIntegrations, nextCursor) => ({
+                id: goal.id,
+                ref: goal.ref,
+                field: "pendingIntegrations",
+                pendingIntegrations,
+                ...pageMetadata(nextCursor && prefix + nextCursor),
+              }),
+            );
+          }
+          return readGoalTextField(goal, page.cursor, options.scan);
+        }
         const headerCursor = `header:${goal.id}`;
         const compactHeader = {
           id: goal.id,
@@ -1235,20 +1414,23 @@ function prepareTool(
         const facts = store.goalTurnFacts([goal.id]).get(goal.id)!;
         const decomposition = store.goalDecomposition(goal.id);
         const dependencies = store.goalDependencies(goal.id);
-        const header = {
-          ...goal,
-          decomposition,
-          ...(dependencies.length > 0 && { dependencies }),
-          turn: operatorGoalTurn(
-            store,
-            goal,
-            facts,
+        const header = pageGoalHeader(
+          {
+            ...goal,
             decomposition,
-            dependencies,
-          ),
-          ...(facts.progress.retired && { progress: facts.progress }),
-          pendingIntegrations: store.pendingIntegrations(goal.id),
-        };
+            ...(dependencies.length > 0 && { dependencies }),
+            turn: operatorGoalTurn(
+              store,
+              goal,
+              facts,
+              decomposition,
+              dependencies,
+            ),
+            ...(facts.progress.retired && { progress: facts.progress }),
+            pendingIntegrations: store.pendingIntegrations(goal.id),
+          },
+          tasks.length > 0 ? headerCursor : undefined,
+        );
         return responsePage(
           tasks,
           page,
@@ -1261,7 +1443,7 @@ function prepareTool(
           {
             cursor: headerCursor,
             compactBytes: (nextCursor) =>
-              Buffer.byteLength(JSON.stringify(compactReply([], nextCursor))),
+              jsonBytes(compactReply([], nextCursor)),
           },
         );
       };
@@ -1512,6 +1694,36 @@ function toolError(
   );
 }
 
+function responseTooLargeNext(tool: Tool | "unknown" | "invalid") {
+  switch (tool) {
+    case "list_goals":
+    case "get_goal":
+      return "Use list_goals for Goal summaries or ask the operator to inspect the Goal with the host CLI show command.";
+    case "list_proposals":
+    case "get_proposal":
+      return "Use list_proposals for proposal summaries or ask the operator to inspect the proposal with the host CLI show command.";
+    case "get_task_failure":
+      return "Ask the operator to inspect the Task and its failure evidence in Workplace or with the host CLI show command.";
+    case "get_execution":
+    case "wait_execution":
+      return "Ask the operator to read the execution with the host CLI show-execution command.";
+    case "get_inbox":
+    case "status":
+      return "Use list_goals or list_proposals for summaries, or ask the operator to check the host CLI inbox or status.";
+    case "memory_search":
+      return "Retry memory_search with a smaller limit or a narrower query.";
+    case "memory_get":
+      return "Ask the operator for the relevant excerpt from the saved memory entry.";
+    case "research":
+      return "Ask a narrower research question or request the findings in smaller parts.";
+    case "draft_goal":
+    case "draft_task":
+      return "Review the draft's scope paths in the target and retry with fewer paths.";
+    default:
+      return "Check the operation's state in the host panel or CLI.";
+  }
+}
+
 function duration(start: number) {
   return Math.max(0, performance.now() - start);
 }
@@ -1701,6 +1913,7 @@ async function callTool(
       if (tool === "research") {
         const research = value as ResearchResult;
         if (research.status === "succeeded") {
+          checkResponseSize(research.text);
           result = research.text;
           outcome = "ok";
         } else {
@@ -1748,15 +1961,6 @@ async function callTool(
           deliveredLayers = layers;
         } else {
           serialized = JSON.stringify(value);
-          // These replies are either screened as written or rejected in full.
-          if (
-            (tool === "list_goals" ||
-              tool === "list_proposals" ||
-              tool === "get_goal" ||
-              tool === "get_proposal") &&
-            Buffer.byteLength(serialized) > CONCIERGE_MCP_OUTPUT_TOKENS
-          )
-            throw new ResponseTooLarge();
           // Failure evidence can include model text, so always screen the reply.
           const scanReply =
             tool === "get_task_failure"
@@ -1863,6 +2067,7 @@ async function callTool(
               ...(monitor && { monitor }),
             });
           }
+          checkResponseSize(serialized);
         }
         if (
           tool === "get_task_failure" &&
@@ -1889,10 +2094,7 @@ async function callTool(
           "Cursor is unknown or stale. Restart without a cursor using the same query.";
       } else if (error instanceof ResponseTooLarge) {
         code = "response-too-large";
-        errorMessage =
-          tool === "get_goal" || tool === "list_goals"
-            ? "Read a Goal summary with list_goals or inspect its details in the host panel or CLI."
-            : "Read a proposal summary with list_proposals or inspect its details in the host panel or CLI.";
+        errorMessage = responseTooLargeNext(tool);
       } else if (error instanceof ScopePathError) {
         code = error.code;
         errorMessage =

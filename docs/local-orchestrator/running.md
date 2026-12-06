@@ -1244,15 +1244,34 @@ The Concierge Host API pages `list_goals`, `list_proposals`, and the Tasks in
 When a list reports `truncated: true` or `get_goal` reports
 `tasksPage.truncated: true`, pass the corresponding `nextCursor` as `cursor`
 with the same Goal or proposal filter. Omit `cursor` to start again after an
-`invalid-arguments` error for an unknown or stale cursor. Task continuation
-pages repeat the Goal ID, ref, and status and mark the full header as omitted.
+`invalid-arguments` error for an unknown or stale cursor. A filtered proposal
+list resumes at the same position even if the cursor proposal changes status.
+Task continuation pages repeat the Goal ID, ref, and status and mark the full
+header as omitted.
 
 Pages target 64 KiB of serialized UTF-8 JSON. If an item cannot fit on its own,
 the page includes its ID and an `omitted.reason` of `response-budget`. Use
-`get_goal`, `get_proposal`, or `get_task_failure` for details. A large initial
-Goal header may use its own page, with a cursor for the Tasks. The full Goal
-header and a single `get_proposal` result can exceed 64 KiB. A response over
-100,000 bytes returns an audited `response-too-large` error with a `next` hint.
+`get_goal`, `get_proposal`, or `get_task_failure` for details.
+
+An oversized Goal header marks individual fields with an `omitted.reason` of
+`response-budget`, their serialized byte count, and a `cursor`. Call `get_goal`
+with the same Goal and the field cursor, such as `field:description` or
+`field:acceptance:0`. A text-field reply contains the Goal ID, ref, field name,
+and text. A single field can exceed 64 KiB. If JSON escaping takes it over
+100,000 bytes, concatenate the text from successive pages by following
+`nextCursor` until `truncated` is false. Oversized scope paths and pending
+integrations can also have field cursors. For an integration budget stub, use
+`get_proposal` with its ID. Follow `tasksPage.nextCursor` independently for the
+Tasks.
+
+The Host API checks the final serialized tool result after any applicable
+reply scan and Task failure evidence withholding. Results over 100,000 bytes
+return an audited `response-too-large` error with a `next` hint. For
+`get_inbox`, the configured reply scanner checks the item list and the byte
+limit applies to the assembled inbox. A Task failure notice can be marked as
+delivered even when the inbox exceeds the limit. Successful research reports
+use the same byte limit on their plain text. Instruction layers use their
+existing layer-specific error.
 
 ## Order Goals
 
