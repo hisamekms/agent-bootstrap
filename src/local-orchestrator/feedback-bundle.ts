@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from "node:util";
 import type { CheckWhere } from "./checks.ts";
 
 export const FEEDBACK_BUNDLE_MAX_BYTES = 32 * 1024;
@@ -77,7 +78,8 @@ export function buildFeedbackBundle(input: FeedbackBundleInput): string {
     !Number.isSafeInteger(round) ||
     round < 1 ||
     !Number.isSafeInteger(roundLimit) ||
-    roundLimit < 1
+    roundLimit < 1 ||
+    round > roundLimit
   )
     throw new Error("Invalid feedback round");
 
@@ -96,7 +98,7 @@ export function buildFeedbackBundle(input: FeedbackBundleInput): string {
     ["integration-collision", input.integrationCollision],
   ] as const) {
     if (!value) continue;
-    const note = prefix(value, fieldBytes);
+    const note = prefix(stripVTControlCharacters(value), fieldBytes);
     truncated ||= note.truncated;
     notes.push(dataLine({ type, text: note.text }));
   }
@@ -106,28 +108,36 @@ export function buildFeedbackBundle(input: FeedbackBundleInput): string {
     FEEDBACK_BUNDLE_MAX_BYTES -
     Buffer.byteLength(header + notes.join("") + end + truncation);
   const checks = input.failedChecks.map((check) => {
-    const name = prefix(check.name, 256);
-    const tail = excerpt(check.tail ?? "");
+    const name = prefix(stripVTControlCharacters(check.name), 256);
+    const tail = excerpt(stripVTControlCharacters(check.tail ?? ""));
     truncated ||= name.truncated || tail.truncated;
-    return dataLine({
+    const metadata = {
       type: "failed-check",
       name: name.text,
       location: check.location,
       exitCode: check.exitCode,
-      tail: tail.text,
-      ...(tail.truncated ? { tailTruncated: true } : {}),
-    });
+    };
+    return {
+      full: dataLine({
+        ...metadata,
+        tail: tail.text,
+        ...(tail.truncated ? { tailTruncated: true } : {}),
+      }),
+      withoutTail: dataLine({ ...metadata, tailTruncated: true }),
+    };
   });
-  checks.sort();
+  checks.sort((a, b) => (a.full < b.full ? -1 : a.full > b.full ? 1 : 0));
   const selected: string[] = [];
-  for (const check of checks) {
-    const size = Buffer.byteLength(check);
-    if (size > remaining) {
+  for (const { full, withoutTail } of checks) {
+    let record = full;
+    if (Buffer.byteLength(full) > remaining) {
       truncated = true;
-      continue;
+      record = withoutTail;
     }
+    const size = Buffer.byteLength(record);
+    if (size > remaining) continue;
     remaining -= size;
-    selected.push(check);
+    selected.push(record);
   }
   return (
     header +

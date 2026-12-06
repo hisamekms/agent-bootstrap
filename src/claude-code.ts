@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { conciergeWatchInstall } from "./concierge-events-guest.ts";
 import { claudeSessionRoot, guestWorkSession } from "./work-session-guest.ts";
-import type { WorkSessionLaunch } from "./work-session.ts";
+import type { WorkSessionLaunch } from "./work-session-state.ts";
 import {
   conciergeObserverReport,
   conciergeObserverStart,
@@ -844,8 +844,6 @@ function buildClaudeCodeCommand(
   if (!Object.hasOwn(roleTools, task.role)) throw new Error("Invalid role");
   if (task.secretFileProbe && (!secretFile || task.role !== "Worker"))
     throw new Error("Secret self-test requires a Worker with a secret file");
-  if (task.workSession && (task.role !== "Worker" || task.secretFileProbe))
-    throw new Error("WorkSession requires a Worker");
   if (!/^[a-z0-9][a-z0-9.-]{0,80}$/.test(task.model))
     throw new Error("Invalid Claude model");
   const maxTurns =
@@ -907,14 +905,18 @@ ${workerScopeRequestInstruction}'`
   const worker = task.role === "Worker";
   // Secret-file runs receive a real credential in the CLI process and must
   // keep their no-persistent-state guarantee (secret files ADR, S6).
-  const session =
-    task.workSession && !secretFile
+  const requestedSession =
+    task.workSession && worker && !secretFile && !research
       ? guestWorkSession(
           "claude",
           task.workSession,
           claudeSessionRoot,
           freshSessionId,
         )
+      : undefined;
+  const session =
+    requestedSession && "transport" in requestedSession
+      ? requestedSession
       : undefined;
   const sessionFlags = session
     ? `${session.transport.restore ? "--resume" : "--session-id"} "$id"`
@@ -944,9 +946,11 @@ $(cat /review/operator-instruction.txt)"
     ? `printf '%s' '{"tool":"collect"}'`
     : `head -c ${resultBytes} /tmp/claude-out.json`;
   const placeholderCleanup = secretFile && worker;
-  // Pass the restore script separately so it fits the backend's argv bound.
+  // Read the last two arguments in a subshell so optional arguments before
+  // them cannot change the session id or restore script.
   const sessionSetup = session
-    ? `id=$2${session.restore ? '\n/bin/sh -ec "$3"' : ""}`
+    ? `id=$(shift "$(($# - 2))"; printf '%s' "$1")
+    ${session.restore ? '(shift "$(($# - 2))"; /bin/sh -ec "$2")' : ""}`
     : "";
   const baseUrl = placeholderCleanup ? '"$tool_base_url"' : `'${task.baseUrl}'`;
   const path = "/usr/bin:/bin:/usr/sbin:/sbin";
@@ -1086,12 +1090,17 @@ ${RESEARCH_TOOL_INSTRUCTION}"`
       ...(placeholderCleanup ? [secretFilePlaceholderCleanup(cwd)] : []),
       ...(placeholderCleanup && task.baseUrl ? [task.baseUrl] : []),
       ...(placeholderCleanup ? [guestSetup] : []),
-      ...(session
-        ? [session.sessionId!, ...(session.restore ? [session.restore] : [])]
-        : []),
+      ...(session ? [session.sessionId!, session.restore] : []),
     ],
     timeoutMs: task.timeoutMs,
     ...(session && { workSession: session.transport }),
+    ...(task.workSession &&
+      !session && {
+        workSessionReason:
+          requestedSession && "reason" in requestedSession
+            ? requestedSession.reason
+            : "session-state-missing",
+      }),
     claudeMaxTurns: maxTurns,
     ...(canResearch &&
       !research && {

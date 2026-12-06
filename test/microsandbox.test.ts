@@ -770,14 +770,17 @@ test("WorkSession uses exec pipes and capture failure leaves the Worker result i
     );
     for (const [mode, reason] of [
       ["normal", "session-state-missing"],
-      ["work-session-fail", "session-state-invalid"],
+      ["work-session-fail", undefined],
       ["work-session-oversize", "session-state-too-large"],
     ] as const) {
       await f.setMode(mode);
       const result = await f.runtime.exec(handle, command);
       assert.equal(result.exitCode, 0);
       assert.deepEqual(result.stdout, restore);
-      assert.equal(Buffer.from(result.workSession!).toString(), reason + "\n");
+      assert.equal(
+        result.workSession && Buffer.from(result.workSession).toString(),
+        reason && reason + "\n",
+      );
     }
     const events = await f.events();
     const create = events.find(({ args }) => args[0] === "create");

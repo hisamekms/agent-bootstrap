@@ -1617,7 +1617,8 @@ export class MicrosandboxRuntime implements SandboxRuntime {
           mounts?.length ||
           secretSocket ||
           researcher ||
-          verification
+          verification ||
+          spec.researchMcpConfig !== undefined
         ),
         ...(environment
           ? {
@@ -1906,7 +1907,6 @@ export class MicrosandboxRuntime implements SandboxRuntime {
       } else if (workSession) {
         // The Worker has already finished. Collection failure must not
         // change its result or prevent collecting its workspace.
-        let frame = Buffer.from("session-state-invalid\n");
         try {
           const captured = await this.#execute(
             state,
@@ -1918,7 +1918,8 @@ export class MicrosandboxRuntime implements SandboxRuntime {
           if (
             captured.status === "exited" &&
             captured.exitCode === 0 &&
-            captured.stderr.byteLength === 0
+            captured.stderr.byteLength === 0 &&
+            captured.stdout.byteLength > 0
           )
             return { ...result, workSession: captured.stdout };
         } catch (error) {
@@ -1926,9 +1927,11 @@ export class MicrosandboxRuntime implements SandboxRuntime {
             error instanceof SandboxRuntimeError &&
             error.code === "output-limit"
           )
-            frame = Buffer.from("session-state-too-large\n");
+            return {
+              ...result,
+              workSession: Buffer.from("session-state-too-large\n"),
+            };
         }
-        return { ...result, workSession: frame };
       }
       return result;
     } catch (error) {

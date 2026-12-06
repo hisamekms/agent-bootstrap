@@ -1752,7 +1752,12 @@ export class TrustedHost {
             ),
           research.screenProbeRequest,
         );
-        command = { ...command, argv: researchArgv };
+        const { workSession, ...researchCommand } = command;
+        command = {
+          ...researchCommand,
+          argv: researchArgv,
+          ...(workSession && { workSessionReason: "session-state-missing" }),
+        };
       }
       run = await this.#invoke({
         id: invocationId,

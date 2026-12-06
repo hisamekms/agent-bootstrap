@@ -7,7 +7,7 @@ import {
   workSessionResume,
   type WorkSessionHarness,
   type WorkSessionLaunch,
-} from "./work-session.ts";
+} from "./work-session-state.ts";
 
 export const codexSessionRoot = "/tmp/agent-bootstrap-codex-session";
 export const claudeSessionRoot = "/tmp/agent-bootstrap-claude-session";
@@ -18,12 +18,16 @@ export function guestWorkSession(
   root: string,
   freshClaudeId?: string,
 ) {
-  const resume = workSessionResume(harness, launch);
+  const checked = workSessionResume(harness, launch.workSessionId, launch);
+  if ("reason" in checked) return checked;
+  const resume = checked.transcript;
   const sessionId = resume?.sessionId ?? freshClaudeId;
   const selector =
     harness === "claude"
       ? `projects/-workspace/${sessionId}.jsonl`
-      : "sessions/????/??/??/rollout-*.jsonl";
+      : sessionId
+        ? `sessions/????/??/??/rollout-*-${sessionId}.jsonl`
+        : "sessions/????/??/??/rollout-*.jsonl";
   const capture = `
     reason() { printf '%s\\n' "session-state-$1"; exit 0; }
     root='${root}'
@@ -35,19 +39,20 @@ export function guestWorkSession(
     done
     cd "$root" 2>/dev/null || reason missing
     root=$(pwd -P)
+    # A resumed Codex run may write to a different date or filename.
+    # Require one match for the session id; multiple matches are ambiguous.
     set -- ${selector}
     test "$#" -eq 1 || reason invalid
     path=$1
     test "\${#path}" -lt ${WORK_SESSION_HEADER_BYTES} || reason invalid
-    case "$path" in *[!A-Za-z0-9_./*-]*) reason invalid ;; esac
     parent=$path
     while test "$parent" != "."; do
       test ! -L "$parent" || reason invalid
       case "$parent" in */*) parent=\${parent%/*} ;; *) parent=. ;; esac
     done
     test -e "$path" || reason missing
+    case "$path" in *[!A-Za-z0-9_./-]*) reason invalid ;; esac
     test -f "$path" || reason invalid
-    ${resume ? `test "$path" = '${resume.path}' || reason invalid` : ""}
     exec 3<"$path"
     test -f /proc/$$/fd/3 || reason invalid
     test "$(readlink /proc/$$/fd/3)" = "$root/$path" || reason invalid

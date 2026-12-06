@@ -104,3 +104,59 @@ test("feedback keeps only recent check lines and caps multibyte and escaped evid
     ["ai-review", "human-revise", "integration-collision"],
   );
 });
+
+test("feedback drops oversized tails before dropping check metadata", () => {
+  const failedChecks = Array.from({ length: 12 }, (_, index) => ({
+    name: `check-${String(index).padStart(2, "0")}`,
+    location: "host" as const,
+    exitCode: index + 1,
+    tail: "x".repeat(4096),
+  }));
+  const message = buildFeedbackBundle({
+    round: 1,
+    roundLimit: 1,
+    failedChecks,
+  });
+  const checks = records(message);
+  assert.equal(checks.length, failedChecks.length);
+  assert.equal(checks[0].tail, failedChecks[0]!.tail);
+  assert.deepEqual(checks.at(-1), {
+    type: "failed-check",
+    name: "check-11",
+    location: "host",
+    exitCode: 12,
+    tailTruncated: true,
+  });
+  assert.match(message, /\[Feedback truncated\]\n$/);
+  assert.ok(Buffer.byteLength(message) <= FEEDBACK_BUNDLE_MAX_BYTES);
+});
+
+test("feedback strips terminal formatting and rejects over-limit rounds", () => {
+  const color = (text: string) => `\x1b[31m${text}\x1b[0m`;
+  const input: FeedbackBundleInput = {
+    round: 1,
+    roundLimit: 1,
+    failedChecks: [
+      {
+        name: color("test"),
+        location: "host",
+        exitCode: 1,
+        tail: color("failed"),
+      },
+    ],
+    review: { review: "revise", notes: color("review") },
+    humanReviseNote: color("human"),
+    integrationCollision: color("collision"),
+  };
+  const [check, ...notes] = records(buildFeedbackBundle(input));
+  assert.equal(check.name, "test");
+  assert.equal(check.tail, "failed");
+  assert.deepEqual(
+    notes.map(({ text }) => text),
+    ["review", "human", "collision"],
+  );
+  assert.throws(
+    () => buildFeedbackBundle({ ...input, round: 2 }),
+    /Invalid feedback round/,
+  );
+});

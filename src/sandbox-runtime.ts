@@ -323,6 +323,9 @@ export interface SandboxCommand {
   readonly secretFileProbe?: true;
   /** Alternate argv that reads the host-staged research configuration. */
   readonly researchArgv?: readonly string[];
+  /** Host-side status to audit when a requested session was not attached. */
+  readonly workSessionReason?:
+    "session-state-missing" | "session-state-invalid";
   /** Host-built Worker command with private stdin and a post-run capture. */
   readonly workSession?: {
     readonly restore?: Uint8Array;
