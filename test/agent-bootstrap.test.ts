@@ -182,9 +182,8 @@ test("doctor warns about a slot-zero-only launcher and includes free retired slo
     const slots = checks.find(({ id }) => id === "vm-job-slots");
     assert.match(
       slots!.detail,
-      /2 configured. Slot 0 held, Slot 1 free, Slot 2 free \(retired\)/,
+      /2 configured\. Slot 0 held, Slot 1 free\. Slots 2–7 retired, free\./,
     );
-    assert.match(slots!.detail, /Slot 7 free \(retired\)/);
   } finally {
     db.close();
   }
@@ -226,7 +225,8 @@ describe("agent-bootstrap", () => {
     const { host, calls } = fakeHost(root);
     const target = initConfigRepo(join(root, "target"));
     const project = addProject(target, undefined, host.env);
-    host.env.MSB_HOME = "/tmp";
+    using msbHome = mkdtempDisposableSync("/tmp/ab-msb-");
+    host.env.MSB_HOME = msbHome.path;
     for (const invalid of [
       ["build", "--target", target],
       ["build", "--target", target, "--allow-network", "--allow-network"],
@@ -761,7 +761,8 @@ describe("agent-bootstrap", () => {
       const target = initConfigRepo(join(root, "target"));
       addProject(target, undefined, host.env);
       host.bun = "1.2.0";
-      host.env.MSB_HOME = "/tmp";
+      using msbHome = mkdtempDisposableSync("/tmp/ab-msb-");
+      host.env.MSB_HOME = msbHome.path;
       // /tmp resolves within the limit on macOS and Linux, unlike mkdtemp under macOS TMPDIR.
       const lock = JSON.parse(await readFile(join(root, lockFile), "utf8"));
       images.set(lock.profiles.bun.image, "sha256:" + "f".repeat(64));
@@ -838,7 +839,7 @@ describe("agent-bootstrap", () => {
     const homeRoot = realpathSync(homeDirectory.path);
     const destination = join(homeRoot, "user");
     const fallback = join(homeRoot, ".msb");
-    await mkdir(destination);
+    await mkdir(destination, { mode: 0o700 });
     delete host.env.MSB_HOME;
     host.env.HOME = homeRoot;
 
@@ -865,8 +866,8 @@ describe("agent-bootstrap", () => {
     }
 
     const missing = await inspect("default", "missing");
-    assert.deepEqual(missing.fix, [`mkdir -p ${fallback}`]);
-    assert.equal(missing.stderr, `next: mkdir -p ${fallback}\n`);
+    assert.deepEqual(missing.fix, [`mkdir -m 700 -p ${fallback}`]);
+    assert.equal(missing.stderr, `next: mkdir -m 700 -p ${fallback}\n`);
     await assert.rejects(stat(fallback), { code: "ENOENT" });
     const longPath = join(homeRoot, "x".repeat(40));
     await mkdir(longPath);
@@ -1103,7 +1104,8 @@ describe("agent-bootstrap", () => {
     using temp = mkdtempDisposableSync(join(realpathSync(tmpdir()), "ab-cli-"));
     const root = await prepareFixture(temp.path);
     const { host, calls, images } = fakeHost(root);
-    host.env.MSB_HOME = "/tmp";
+    using msbHome = mkdtempDisposableSync("/tmp/ab-msb-");
+    host.env.MSB_HOME = msbHome.path;
     const plan = await setupPlan(root, false, host.env);
     const original = await readFile(join(root, lockFile), "utf8");
     const command = host.command;
@@ -1370,7 +1372,7 @@ test("sandbox shell resolves the user home before checking protected mounts", as
   const missing = await invoke(args, root, host, { conciergeTTY: true });
   assert.equal(missing.code, 1);
   assert.match(missing.stderr, /source: user/);
-  assert.ok(missing.stderr.includes(`next: mkdir -p ${missingHome}\n`));
+  assert.ok(missing.stderr.includes(`next: mkdir -m 700 -p ${missingHome}\n`));
   assert.deepEqual(calls, []);
 
   configure(home);

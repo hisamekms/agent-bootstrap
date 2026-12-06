@@ -81,19 +81,32 @@ Concierge VM and existing Researcher pool sit outside the scheduled job
 budget.
 
 VM creates under one `MSB_HOME` atomically reserve a name and carry a
-create-specific cleanup label. Private adapter, builder and Provisioner
-staging is per create or build. A crash can leave a reservation, which
-prevents name reuse. Researcher recovery uses the exact create label and
-checks ownership before cleanup. With no owner record, it can reconcile
-an absent VM only after reserving its name. After that reservation, it
-removes a VM an older launcher created by that launcher's Researcher label.
-A live owner, a VM with neither label, or a create that may still be in
-flight leaves the orphan unresolved. A standby create racing with an absence check can
-lose its name reservation. The standby pool retries with a fresh name.
-Older launchers may leave a directory in place of an owner record.
-Confirm that the old launcher and its backend work have stopped before
-resolving such a legacy reservation. The VM's backend lifetime limit
-still applies.
+create-specific cleanup label. Use a directory owned by the launching user
+with mode `0700`. Private adapter, builder and Provisioner staging is per
+create or build. A stopped create releases its reservation once the backend
+listing confirms absence after exact-label cleanup. Cleanup retains the
+reservation when the create could still be in flight or when absence cannot
+be confirmed.
+
+Researcher recovery checks owner records and uses the exact create label.
+It can resolve an uncertain create after its owner has stopped and the
+maximum backend Researcher lifetime has elapsed,
+provided the VM is absent after cleanup. With no owner record it fences
+the name first, then can remove an older launcher's VM by its legacy
+Researcher label. A standby create that loses this race retries with a fresh
+name. The launcher sweeps abandoned reservation staging directories after
+five minutes when it can rule out an active writer.
+
+If recovery lacks enough evidence, stop all launchers and confirm backend
+work has stopped and the VMs in question are absent. Then remove the
+corresponding `.agent-bootstrap-create-*` files under that `MSB_HOME`
+manually. Older launchers may have left reservation directories under
+those names.
+
+An exclusive waiter keeps its priority while it polls at least once every
+10 seconds. One-shot callers such as sandbox shell, secret test, environment
+or image build, and volume shell do not queue. A continuously polling
+exclusive waiter goes first.
 
 Gateway instances, ephemeral loopback ports, DNS pins, audit binding and
 correlation IDs, child-process credential placeholders, and one-shot

@@ -943,6 +943,8 @@ test("secret research opt-in is a boolean available only in operator layers", ()
 
 test("the secret self-test accepts a research-enabled grant before VM setup", async (t) => {
   const { repo, env } = fixture(t);
+  const msbHome = realpathSync(mkdtempSync("/tmp/ab-msb-"));
+  t.after(() => rmSync(msbHome, { recursive: true, force: true }));
   addProject(repo, undefined, env);
   writePrivateConfig(userConfigPath(env), configRoot(env), {
     version: 1,
@@ -955,7 +957,7 @@ test("the secret self-test accepts a research-enabled grant before VM setup", as
       repo,
       {
         ...systemHost,
-        env: { ...env, MSB_HOME: realpathSync("/tmp") },
+        env: { ...env, MSB_HOME: msbHome },
         async command(bin, args) {
           assert.equal(bin, "mise");
           assert.ok(args.includes("where"));

@@ -14,7 +14,7 @@ export type MsbHomeResolution = { path: string; source: Source } | Failure;
 
 const editHome =
   "Run agent-bootstrap config edit and set microsandbox.home to a short absolute directory.";
-const envFix = ['mkdir -p "$HOME/.msb"', 'export MSB_HOME="$HOME/.msb"'];
+const envFix = ['mkdir -m 700 -p "$HOME/.msb"', 'export MSB_HOME="$HOME/.msb"'];
 
 export function msbHomeCandidate(
   env: NodeJS.ProcessEnv,
@@ -56,7 +56,8 @@ export async function resolveMsbHome(
     };
   try {
     const path = await realpath(candidate);
-    if (!(await stat(path)).isDirectory())
+    const info = await stat(path);
+    if (!info.isDirectory())
       return {
         source,
         status: "wrong",
@@ -71,6 +72,19 @@ export async function resolveMsbHome(
           "The Microsandbox home must be at most 40 bytes after realpath.",
         fix,
       };
+    // VM name reservations live here, so other users must not reach it.
+    if (info.uid !== process.getuid?.() || (info.mode & 0o7777) !== 0o700)
+      return {
+        source,
+        status: "wrong",
+        detail:
+          "The Microsandbox home must be owned by the current user with mode 0700.",
+        fix: [
+          /^[\w./-]+$/.test(path)
+            ? `chmod 700 ${path}`
+            : `chmod 700 '${path.replaceAll("'", "'\"'\"'")}'`,
+        ],
+      };
     return { path, source };
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
@@ -79,11 +93,11 @@ export async function resolveMsbHome(
         : "'" + candidate.replaceAll("'", "'\"'\"'") + "'";
       const create = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(candidate)
         ? {
-            env: 'mkdir -p "$MSB_HOME"',
-            user: "Use mkdir -p to create the directory set in microsandbox.home.",
-            default: 'mkdir -p "$HOME/.msb"',
+            env: 'mkdir -m 700 -p "$MSB_HOME"',
+            user: "Use mkdir -m 700 -p to create the directory set in microsandbox.home.",
+            default: 'mkdir -m 700 -p "$HOME/.msb"',
           }[source]
-        : `mkdir -p ${shellPath}`;
+        : `mkdir -m 700 -p ${shellPath}`;
       return {
         source,
         status: "missing",

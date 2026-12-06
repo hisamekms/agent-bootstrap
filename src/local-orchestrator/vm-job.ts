@@ -83,6 +83,9 @@ function lockedDatabase(
 
 const resources = ["memoryMiB", "cpus"] as const;
 const ADMISSION_WAIT_MS = 1500;
+const DOCTOR_ADMISSION_WAIT_MS = 100;
+const TURN_POLL_MAX_AGE_MS = 10_000;
+const WAITER_TOKEN = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 type WeightRow = Record<(typeof resources)[number], number | null>;
 
 function admissionPath(root: string) {
@@ -108,33 +111,76 @@ function firstExclusiveTurn(
 ): string | undefined {
   admission.exec(`
     CREATE TABLE IF NOT EXISTS exclusive_waiters (
-      position INTEGER PRIMARY KEY, token TEXT NOT NULL UNIQUE
+      position INTEGER PRIMARY KEY, token TEXT NOT NULL UNIQUE,
+      last_poll_ms INTEGER NOT NULL DEFAULT 0
     )
   `);
-  if (turn && !turn.lease) {
-    const lease = lockedDatabase(waiterPath(root, turn.token), true);
-    if (!lease) throw new Error("Cannot reserve exclusive VM job turn");
-    turn.lease = lease;
+  if (
+    !admission
+      .query<{ name: string }>("PRAGMA table_info(exclusive_waiters)")
+      .all()
+      .some(({ name }) => name === "last_poll_ms")
+  )
+    admission.exec(
+      "ALTER TABLE exclusive_waiters ADD COLUMN last_poll_ms INTEGER NOT NULL DEFAULT 0",
+    );
+  const now = Date.now();
+  if (turn) {
+    if (!turn.lease) {
+      const lease = lockedDatabase(waiterPath(root, turn.token), true);
+      if (!lease) throw new Error("Cannot reserve exclusive VM job turn");
+      turn.lease = lease;
+    }
     admission
-      .query("INSERT INTO exclusive_waiters (token) VALUES (?)")
-      .run(turn.token);
+      .query(
+        `
+      INSERT INTO exclusive_waiters (token, last_poll_ms) VALUES (?, ?)
+      ON CONFLICT(token) DO UPDATE SET last_poll_ms = excluded.last_poll_ms
+    `,
+      )
+      .run(turn.token, now);
   }
-  for (const { token } of admission
-    .query<{ token: string }>(
-      "SELECT token FROM exclusive_waiters ORDER BY position",
+  const discard = admission.query(
+    "DELETE FROM exclusive_waiters WHERE token = ?",
+  );
+  const referenced = new Set<string>();
+  let first: string | undefined;
+  for (const { token, last_poll_ms } of admission
+    .query<{ token: string; last_poll_ms: number }>(
+      "SELECT token, last_poll_ms FROM exclusive_waiters ORDER BY position",
     )
     .all()) {
-    if (!/^[a-f0-9-]{36}$/.test(token))
-      throw new Error("Invalid exclusive VM job turn");
+    if (!WAITER_TOKEN.test(token)) {
+      discard.run(token);
+      continue;
+    }
     const path = waiterPath(root, token);
     const lock = lockedDatabase(path, false);
-    if (lock === undefined) return token;
-    admission.query("DELETE FROM exclusive_waiters WHERE token = ?").run(token);
+    if (lock === undefined) {
+      referenced.add(token);
+      if (now - last_poll_ms < TURN_POLL_MAX_AGE_MS && last_poll_ms <= now)
+        first ??= token;
+      continue;
+    }
+    discard.run(token);
     if (lock) {
       lock.close();
       unlinkSync(path);
     }
   }
+  for (const filename of readdirSync(root)) {
+    if (!filename.startsWith("vm-job-wait-") || !filename.endsWith(".sqlite"))
+      continue;
+    const token = filename.slice("vm-job-wait-".length, -".sqlite".length);
+    if (!WAITER_TOKEN.test(token) || referenced.has(token)) continue;
+    const path = waiterPath(root, token);
+    const lock = lockedDatabase(path, false);
+    if (lock) {
+      lock.close();
+      unlinkSync(path);
+    }
+  }
+  return first;
 }
 
 function validateWeight(
@@ -172,6 +218,7 @@ function reserveVmJob(
   options: VmJobOptions,
   recovery = false,
   turn?: ExclusiveTurn,
+  onQueued?: () => void,
 ): (() => void) | undefined {
   validateWeight(config, options);
   const { weight, exclusive } = options;
@@ -194,7 +241,10 @@ function reserveVmJob(
     const first = firstExclusiveTurn(root, admission, turn);
     // Commit queue maintenance even if there is no available slot.
     // The finally block handles that case while the admission lock is held.
-    if (!recovery && first && first !== turn?.token) return;
+    if (!recovery && first && first !== turn?.token) {
+      onQueued?.();
+      return;
+    }
     admission.exec(`
       CREATE TABLE IF NOT EXISTS weights (
         slot INTEGER PRIMARY KEY, memoryMiB INTEGER, cpus INTEGER
@@ -261,23 +311,23 @@ function reserveVmJob(
     admission.exec("COMMIT");
     admitted = true;
     return () => {
-      slotZeroOwner?.close();
-      slotZeroOwner = undefined;
       for (const lock of leases.values()) lock.close();
       leases.clear();
+      slotZeroOwner?.close();
+      slotZeroOwner = undefined;
     };
   } catch (error) {
     failed = true;
     throw error;
   } finally {
     try {
-      if (!admitted && !failed) admission.exec("COMMIT");
+      if (!admitted) {
+        for (const lock of leases.values()) lock.close();
+        slotZeroOwner?.close();
+        if (!failed) admission.exec("COMMIT");
+      }
     } finally {
       admission.close();
-      if (!admitted) {
-        slotZeroOwner?.close();
-        for (const lock of leases.values()) lock.close();
-      }
     }
   }
 }
@@ -297,6 +347,7 @@ export function createExclusiveVmJobWaiter(
 ) {
   let turn: ExclusiveTurn = { token: randomUUID() };
   let attempts = 0;
+  let queuedBehindAnother = false;
   const cancel = () => {
     if (!turn.lease) return;
     turn.lease.close();
@@ -320,8 +371,12 @@ export function createExclusiveVmJobWaiter(
         if (attempts === before) cancel();
       }
     },
+    waitReason() {
+      return vmJobWait(env, queuedBehindAnother).reason;
+    },
     tryStart() {
       attempts++;
+      queuedBehindAnother = false;
       try {
         const release = reserveVmJob(
           env,
@@ -329,6 +384,9 @@ export function createExclusiveVmJobWaiter(
           { exclusive: true, ...(weight && { weight }) },
           false,
           turn,
+          () => {
+            queuedBehindAnother = true;
+          },
         );
         if (release) cancel();
         return release;
@@ -345,24 +403,47 @@ export function vmJobHeld(env: NodeJS.ProcessEnv) {
   const { slots: configuredSlots } = vmJobs(env);
   const root = userStateDirectory(env);
   if (lstatSync(root, { throwIfNoEntry: false })) privatePath(root, root);
-  const slots: { slot: number; held: boolean; retired: boolean }[] = [];
-  for (let slot = 0; slot < MAX_VM_JOB_SLOTS; slot++) {
-    const lock = lockedDatabase(slotPath(root, slot), false);
-    if (lock) lock.close();
-    slots.push({
-      slot,
-      held: lock === undefined,
-      retired: slot >= configuredSlots,
-    });
+  const admission = lockedDatabase(
+    admissionPath(root),
+    false,
+    DOCTOR_ADMISSION_WAIT_MS,
+  );
+  try {
+    const slots: { slot: number; held: boolean; retired: boolean }[] = [];
+    for (let slot = 0; slot < MAX_VM_JOB_SLOTS; slot++) {
+      const lock = lockedDatabase(slotPath(root, slot), false);
+      if (lock) lock.close();
+      slots.push({
+        slot,
+        held: lock === undefined,
+        retired: slot >= configuredSlots,
+      });
+    }
+    // A busy admission transaction may still be installing the owner lease.
+    const owner =
+      admission !== undefined &&
+      slots[0]?.held &&
+      lockedDatabase(slotZeroOwnerPath(root), false);
+    if (owner) owner.close();
+    // Slot zero can be released without admission. Verify it is still held
+    // after observing a free owner lease before reporting an older launcher.
+    const slotZero =
+      slots[0]?.held &&
+      owner !== undefined &&
+      admission !== undefined &&
+      lockedDatabase(slotPath(root, 0), false);
+    if (slotZero) slotZero.close();
+    return {
+      configuredSlots,
+      slots,
+      legacyLauncher:
+        slotZero === undefined &&
+        (admission !== false ||
+          !lstatSync(admissionPath(root), { throwIfNoEntry: false })),
+    };
+  } finally {
+    if (admission) admission.close();
   }
-  const owner =
-    slots[0]?.held && lockedDatabase(slotZeroOwnerPath(root), false);
-  if (owner) owner.close();
-  return {
-    configuredSlots,
-    slots,
-    legacyLauncher: !!slots[0]?.held && owner !== undefined,
-  };
 }
 
 function blockingHostCheckTarget(env: NodeJS.ProcessEnv) {
@@ -382,13 +463,14 @@ function blockingHostCheckTarget(env: NodeJS.ProcessEnv) {
   }
 }
 
-function vmJobWait(env: NodeJS.ProcessEnv) {
+function vmJobWait(env: NodeJS.ProcessEnv, queued = false) {
   const block = blockingHostCheckTarget(env);
   if (!block) {
     const config = vmJobs(env);
     return {
-      reason:
-        config.memoryMiB !== undefined || config.cpus !== undefined
+      reason: queued
+        ? "Waiting behind a queued exclusive VM job."
+        : config.memoryMiB !== undefined || config.cpus !== undefined
           ? "No VM job slot is available within the configured resource budget."
           : config.slots === 1
             ? "The shared VM job slot is busy."
@@ -437,9 +519,12 @@ export async function withVmJob<T>(
 ): Promise<T> {
   const config = vmJobs(env);
   validateWeight(config, options, true);
-  const release = reserveVmJob(env, config, options);
+  let queued = false;
+  const release = reserveVmJob(env, config, options, false, undefined, () => {
+    queued = true;
+  });
   if (!release) {
-    const { reason, clear } = vmJobWait(env);
+    const { reason, clear } = vmJobWait(env, queued);
     throw new VmJobBusyError(reason, clear);
   }
   try {

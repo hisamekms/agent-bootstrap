@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import {
   mkdtemp,
   readFile,
+  readdir,
   realpath,
   rm,
   writeFile,
@@ -72,7 +73,7 @@ test("builds bind the recipe gateway to durable create, DNS, connection and dest
           reader.close();
         }
       } else assert.equal(extraEnv, undefined);
-      return "";
+      return args[0] === "list" ? "[]" : "";
     },
     async openGateway({ audit, executionId, sandboxLabel, policy }) {
       id = executionId;
@@ -122,7 +123,7 @@ test("builds bind the recipe gateway to durable create, DNS, connection and dest
       await run(["exec", name], 500);
     },
   });
-  assert.deepEqual(calls, ["create", "exec", "rm", "close"]);
+  assert.deepEqual(calls, ["create", "exec", "rm", "list", "close"]);
   const audit = new SqliteAudit(plan.auditPath, { readonly: true });
   try {
     const { auditEvents, networkEvents } = audit.readExecution(id);
@@ -181,44 +182,105 @@ test("builds bind the recipe gateway to durable create, DNS, connection and dest
   );
 });
 
-test("a failed build create retains its reservation and cleans up only by exact label", async (t) => {
-  const root = await mkdtemp(join(await realpath(tmpdir()), "build-partial-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const digest = "c".repeat(64);
-  const env = { XDG_STATE_HOME: root };
-  let label: string | undefined;
-  let name: string | undefined;
-  await assert.rejects(
-    withBuildSandbox({
-      profile: "browser",
-      image: `example.invalid/browser@sha256:${digest}`,
-      digest,
-      memoryMiB: 1024,
-      cpus: 1,
-      smoke: true,
-      env,
-      home: root,
-      async run(args) {
-        if (args[0] === "create") {
-          name = args[args.indexOf("--name") + 1];
-          label = args.find((arg) => arg.startsWith("agent-bootstrap-create="));
-          throw new Error("fixture backend stopped before returning");
-        }
-        assert.deepEqual(args, ["rm", "--force", "--label", label]);
-        return "";
-      },
-      async use() {
-        assert.fail("build must not run");
-      },
+for (const [kind, createError, uncertain] of [
+  [
+    "nonzero exit",
+    Object.assign(new Error("fixture exited"), { code: 1 }),
+    false,
+  ],
+  [
+    "timeout",
+    Object.assign(new Error("fixture timed out"), {
+      killed: true,
+      signal: "SIGKILL",
+      code: null,
     }),
-    /Cannot confirm that the backend create stopped/,
-  );
-  assert.ok(name && label);
-  const owner = JSON.parse(
-    await readFile(join(root, `.agent-bootstrap-create-${name}`), "utf8"),
-  );
-  assert.equal(owner.label, label);
-});
+    true,
+  ],
+  ["abort", new DOMException("fixture aborted", "AbortError"), true],
+] as const) {
+  test(`build create ${kind} preserves the original error and reserves only uncertain names`, async (t) => {
+    const root = await mkdtemp(
+      join(await realpath(tmpdir()), "build-partial-"),
+    );
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const digest = "c".repeat(64);
+    const env = { XDG_STATE_HOME: root };
+    let label: string | undefined;
+    let name: string | undefined;
+    let invocationId: string | undefined;
+    const calls: string[] = [];
+    await assert.rejects(
+      withBuildSandbox({
+        profile: "browser",
+        image: `example.invalid/browser@sha256:${digest}`,
+        digest,
+        memoryMiB: 1024,
+        cpus: 1,
+        smoke: true,
+        env,
+        home: root,
+        async run(args) {
+          calls.push(args[0]!);
+          if (args[0] === "create") {
+            name = args[args.indexOf("--name") + 1];
+            invocationId = args
+              .find((arg) => arg.startsWith("agent-bootstrap-invocation="))
+              ?.split("=")[1];
+            label = args.find((arg) =>
+              arg.startsWith("agent-bootstrap-create="),
+            );
+            throw createError;
+          }
+          if (args[0] === "rm") {
+            assert.deepEqual(args, ["rm", "--force", "--label", label]);
+            throw Object.assign(
+              new Error("no sandboxes matched the given labels"),
+              { code: 1 },
+            );
+          }
+          assert.deepEqual(args, ["list", "--format", "json"]);
+          return "[]";
+        },
+        async use() {
+          assert.fail("build must not run");
+        },
+      }),
+      (error) => error === createError,
+    );
+    assert.ok(name && label && invocationId);
+    const ownerPath = join(root, `.agent-bootstrap-create-${name}`);
+    if (uncertain) {
+      const owner = JSON.parse(await readFile(ownerPath, "utf8"));
+      assert.equal(owner.label, label);
+    } else {
+      assert.ok(
+        !(await readdir(root)).some((file) =>
+          file.startsWith(".agent-bootstrap-create-"),
+        ),
+      );
+    }
+    assert.deepEqual(
+      calls,
+      uncertain ? ["create", "rm"] : ["create", "rm", "list"],
+    );
+    const audit = new SqliteAudit(buildSandboxPlan("browser", env).auditPath, {
+      readonly: true,
+    });
+    try {
+      const { auditEvents: events } = audit.readExecution(invocationId);
+      assert.ok(
+        events.some(
+          ({ operation, outcome }) =>
+            operation === "sandbox.destroy" &&
+            outcome === (uncertain ? "interrupted" : "ok"),
+        ),
+      );
+    } finally {
+      audit.close();
+    }
+  });
+}
 
 test("smoke tests run with no network and open no gateway", async (t) => {
   const root = await mkdtemp(join(await realpath(tmpdir()), "build-smoke-"));
@@ -241,7 +303,7 @@ test("smoke tests run with no network and open no gateway", async (t) => {
         creates.push(args);
         assert.deepEqual(extraEnv, {});
       }
-      return "";
+      return args[0] === "list" ? "[]" : "";
     },
     openGateway: () => {
       throw new Error("smoke tests must not open a gateway");

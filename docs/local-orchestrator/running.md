@@ -13,7 +13,8 @@ for details.
 - Install Bun and the mise-pinned Microsandbox 0.7.16 tool. Create
   `$HOME/.msb` or use an existing directory via the user config's
   `microsandbox.home` or the `MSB_HOME` override. The real path must be at
-  most 40 bytes.
+  most 40 bytes and the directory must be owned by the launching user
+  with mode `0700`.
   Preload the digest-pinned Concierge image from
   `images/profiles.lock.json` and the pinned Alpine base image in that
   Microsandbox home. The base image serves Planner runs.
@@ -725,13 +726,16 @@ declared Microsandbox home are available, along with trigger and VM counts
 and Keychain item names. Matching Tasks run the checks in declaration order
 after approval. An approved host check reserves an exclusive turn in the
 user-wide VM job pool. Jobs holding leases can finish while the check waits.
-Later shared starts wait behind the reserved turn. A cancelled waiter or an
-exited launcher releases the reservation. Concierge boot uses the same
-admission queue and releases its lease when its terminal is ready. Recovery
-can still claim an exclusive lease to reconcile a durable host-check block.
+Later starts wait behind the reserved turn while its owner polls at least
+once every 10 seconds. An idle turn stops blocking admission. A cancelled
+waiter or an exited launcher releases its turn. One-shot callers such as
+sandbox shell, secret test, environment or image build, and volume shell
+do not queue, so a continuously polling exclusive waiter goes first.
+Recovery can still claim an exclusive lease to reconcile a durable
+host-check block.
 
-Doctor lists all slots, including free and held retired slots after a
-configuration decrease. It warns when slot 0 is held without a current
+Doctor lists configured slots and held retired slots individually and
+summarizes free retired slots. It warns when slot 0 is held without a current
 launcher lease. Stop older launchers before enabling more than one slot.
 Only the audited volume shell currently shares the pool. The `sandbox
 shell`, `environment build`, `secrets test`, and `build-profile` commands

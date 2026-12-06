@@ -21,7 +21,7 @@ use a different absolute path. A nonempty `MSB_HOME` overrides both.
 
 ```sh
 mise --no-config --no-env --no-hooks install microsandbox@0.7.16
-mkdir -p "$HOME/.msb"
+mkdir -m 700 -p "$HOME/.msb"
 agent-bootstrap setup --json
 agent-bootstrap setup --allow-network
 ```

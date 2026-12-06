@@ -509,16 +509,32 @@ export async function doctor(
     let vmJobs: ReturnType<typeof vmJobHeld> | undefined;
     try {
       vmJobs = vmJobHeld(host.env);
+      const visible = vmJobs.slots
+        .filter(({ held, retired }) => held || !retired)
+        .map(
+          ({ slot, held, retired }) =>
+            `Slot ${slot} ${held ? "held" : "free"}${retired ? " (retired)" : ""}`,
+        );
+      const freeRetired = vmJobs.slots.filter(
+        ({ held, retired }) => retired && !held,
+      );
+      const ranges: { start: number; end: number }[] = [];
+      for (const { slot } of freeRetired) {
+        const previous = ranges.at(-1);
+        if (previous?.end === slot - 1) previous.end = slot;
+        else ranges.push({ start: slot, end: slot });
+      }
+      const summaries = ranges.map(({ start, end }) =>
+        start === end ? String(start) : `${start}–${end}`,
+      );
+      const retiredSummary = summaries.length
+        ? ` ${freeRetired.length === 1 ? "Slot" : "Slots"} ${summaries.join(", ")} retired, free.`
+        : "";
       add(
         check(
           "vm-job-slots",
           "ok",
-          `${vmJobs.configuredSlots} configured. ${vmJobs.slots
-            .map(
-              ({ slot, held, retired }) =>
-                `Slot ${slot} ${held ? "held" : "free"}${retired ? " (retired)" : ""}`,
-            )
-            .join(", ")}.`,
+          `${vmJobs.configuredSlots} configured. ${visible.join(", ")}.${retiredSummary}`,
         ),
         false,
       );

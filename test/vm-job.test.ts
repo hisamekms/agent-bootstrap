@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
 import {
   chmodSync,
   lstatSync,
@@ -446,4 +448,111 @@ test("the unsafe lock error names the file and the fix", () => {
       error.message.includes(JSON.stringify(slot)) &&
       /chmod 600/.test(error.message),
   );
+});
+
+const { Database: TestVmDatabase } = createRequire(import.meta.url)(
+  "bun:sqlite",
+) as {
+  Database: new (path: string) => {
+    exec(sql: string): void;
+    query(sql: string): {
+      run(...args: (string | number)[]): void;
+      all(): unknown[];
+    };
+    close(): void;
+  };
+};
+
+test("an exclusive turn expires for one-shot callers and polling refreshes it", async () => {
+  using state = fixture();
+  state.configure({ slots: 2 });
+  const waiter = createExclusiveVmJobWaiter(state.env);
+  const shared = tryStartVmJob(state.env, { exclusive: false });
+  assert.ok(shared);
+  try {
+    assert.equal(waiter.tryStart(), undefined);
+    await assert.rejects(
+      withVmJob(state.env, async () => assert.fail("job ran"), {
+        exclusive: false,
+      }),
+      /Waiting behind a queued exclusive VM job/,
+    );
+    const admission = new TestVmDatabase(
+      join(state.state, "vm-job-admission.sqlite"),
+    );
+    try {
+      admission
+        .query("UPDATE exclusive_waiters SET last_poll_ms = ?")
+        .run(Date.now() - 10_001);
+    } finally {
+      admission.close();
+    }
+    await withVmJob(state.env, async () => {}, { exclusive: false });
+    assert.equal(waiter.tryStart(), undefined);
+    await assert.rejects(
+      withVmJob(state.env, async () => assert.fail("job ran"), {
+        exclusive: false,
+      }),
+      /Waiting behind a queued exclusive VM job/,
+    );
+  } finally {
+    shared();
+    waiter.cancel();
+  }
+});
+
+test("queue maintenance removes malformed rows and unlocked orphan leases", () => {
+  using state = fixture();
+  const initialize = tryLockVmJob(state.env);
+  assert.ok(initialize);
+  initialize();
+  const admission = new TestVmDatabase(
+    join(state.state, "vm-job-admission.sqlite"),
+  );
+  const stale = join(state.state, `vm-job-wait-${randomUUID()}.sqlite`);
+  const held = join(state.state, `vm-job-wait-${randomUUID()}.sqlite`);
+  writeFileSync(stale, "", { mode: 0o600 });
+  writeFileSync(held, "", { mode: 0o600 });
+  const lease = new TestVmDatabase(held);
+  lease.exec("BEGIN IMMEDIATE");
+  try {
+    admission
+      .query("INSERT INTO exclusive_waiters (token) VALUES (?)")
+      .run("../malformed");
+    const release = tryStartVmJob(state.env);
+    assert.ok(release);
+    release();
+    assert.deepEqual(
+      admission.query("SELECT * FROM exclusive_waiters").all(),
+      [],
+    );
+    assert.equal(lstatSync(stale, { throwIfNoEntry: false }), undefined);
+    assert.ok(lstatSync(held));
+  } finally {
+    lease.close();
+    admission.close();
+  }
+  tryStartVmJob(state.env)?.();
+  assert.equal(lstatSync(held, { throwIfNoEntry: false }), undefined);
+});
+
+test("doctor suppresses the legacy warning during slot-zero admission", () => {
+  using state = fixture();
+  const initialize = tryLockVmJob(state.env);
+  assert.ok(initialize);
+  initialize();
+  const admission = new TestVmDatabase(
+    join(state.state, "vm-job-admission.sqlite"),
+  );
+  const slot = new TestVmDatabase(join(state.state, "vm-job.sqlite"));
+  try {
+    admission.exec("BEGIN IMMEDIATE");
+    slot.exec("BEGIN IMMEDIATE");
+    const current = vmJobHeld(state.env);
+    assert.equal(current.slots[0]?.held, true);
+    assert.equal(current.legacyLauncher, false);
+  } finally {
+    admission.close();
+    slot.close();
+  }
 });

@@ -283,6 +283,13 @@ type TaskState = ReturnType<typeof orchestratorFixture>;
 
 const gitTestOptions = { timeout: 30_000 };
 
+// Microsandbox homes must be private (0700) for VM name reservations.
+function privateMsbHome(parent: string): string {
+  const home = join(parent, "msb-home");
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  return home;
+}
+
 function approve(
   store: OrchestratorStore,
   proposal: { id: string; digest: string },
@@ -9862,7 +9869,7 @@ for (const change of [
           allow: [],
           requireAudit() {},
           host: {
-            msbHome: directory,
+            msbHome: privateMsbHome(directory),
             env,
             store: cache,
             async run() {
@@ -10300,10 +10307,11 @@ for (const scenario of [
               throw new Error("audit unavailable");
           },
           host: {
-            msbHome: directory,
+            msbHome: privateMsbHome(directory),
             env,
             store: cache,
             async run(args) {
+              if (args[0] === "list") return { code: 0, stdout: "[]" };
               provisionerCommands++;
               const script = args.at(-1) ?? "";
               if (args[0] === "exec") {
@@ -11252,10 +11260,11 @@ for (const scenario of [
           allow: [],
           requireAudit() {},
           host: {
-            msbHome: directory,
+            msbHome: privateMsbHome(directory),
             env,
             store: cache,
             async run(args) {
+              if (args[0] === "list") return { code: 0, stdout: "[]" };
               const script = args.at(-1) ?? "";
               if (args[0] === "exec" && script.includes("'update'")) {
                 operation = "update";

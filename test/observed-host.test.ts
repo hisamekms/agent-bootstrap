@@ -56,7 +56,7 @@ async function fixture(t: TestContext, version = "msb 0.7.16") {
   const sampled = join(root, "sampled");
   const home = join(root, "home");
   const calls: string[] = [];
-  await mkdir(home);
+  await mkdir(home, { mode: 0o700 });
   await writeFile(
     binary,
     `#!${process.execPath}

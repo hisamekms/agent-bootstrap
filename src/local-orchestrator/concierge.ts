@@ -1423,11 +1423,11 @@ export async function startConcierge(
       if (drain) return;
       drainRequested = false;
       drain = Promise.resolve().then(() => {
-        if (hostCheckWaiter && !store.hasApprovedHostCheck())
-          hostCheckWaiter.cancel();
-        return actorWaiter
-          ? actorWaiter.poll(() => runner.drain())
-          : runner.drain();
+        const pollActors = () =>
+          actorWaiter ? actorWaiter.poll(() => runner.drain()) : runner.drain();
+        return hostCheckWaiter
+          ? hostCheckWaiter.poll(pollActors)
+          : pollActors();
       });
       if (conductor) {
         drain = drain.then(async () => {
@@ -1574,7 +1574,9 @@ export async function startConcierge(
         bootWaiter?.tryStart ?? deps.hostCheckPaths.tryJobSlot;
       releaseConciergeBoot = tryBootSlot();
       if (!releaseConciergeBoot)
-        deps.note?.(`Waiting to start Concierge. ${vmJobWaitReason(env)}`);
+        deps.note?.(
+          `Waiting to start Concierge. ${bootWaiter?.waitReason() ?? vmJobWaitReason(env)}`,
+        );
       while (!releaseConciergeBoot) {
         await delay(250, undefined, { signal: options.signal });
         releaseConciergeBoot = tryBootSlot();

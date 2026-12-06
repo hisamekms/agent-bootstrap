@@ -288,7 +288,7 @@ async function runFixture(
 ) {
   const executionId = randomUUID();
   const home = join(root, executionId);
-  await mkdir(home);
+  await mkdir(home, { mode: 0o700 });
   // The fake backend sees only its workspace and the audit canary query.
   await writeFile(
     join(home, "resources.json"),
