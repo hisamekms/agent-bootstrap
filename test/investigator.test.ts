@@ -87,7 +87,7 @@ const routes: readonly [
   [
     "accepts a second replan with unrelated limits reached",
     replan,
-    { consecutiveReplans: 1, roundTrips: 3, stageRetries: 1 },
+    { consecutiveReplans: 1, stageRetries: 1 },
     { action: "replan", reason: "recommended-replan" },
   ],
   [
@@ -105,7 +105,7 @@ const routes: readonly [
   [
     "allows stage retry with unrelated limits reached",
     retry,
-    { consecutiveReplans: 2, roundTrips: 3 },
+    { consecutiveReplans: 2 },
     {
       action: "retry-stage",
       reason: "recommended-retry-stage",
@@ -155,9 +155,27 @@ const routes: readonly [
     { action: "human", reason: "round-trip-limit" },
   ],
   [
+    "sends a replan at the round-trip limit to the Operator",
+    replan,
+    { roundTrips: 3 },
+    { action: "human", reason: "round-trip-limit" },
+  ],
+  [
+    "sends a stage retry at the round-trip limit to the Operator",
+    retry,
+    { roundTrips: 3 },
+    { action: "human", reason: "round-trip-limit" },
+  ],
+  [
+    "sends a human recommendation at the round-trip limit as the limit",
+    parseDiagnosis({ ...valid, recommended: "human" }),
+    { roundTrips: 3 },
+    { action: "human", reason: "round-trip-limit" },
+  ],
+  [
     "checks Collisions ahead of routing",
     fix,
-    { collisions: 3, roundTrips: 3 },
+    { collisions: 3 },
     { action: "human", reason: "collision-limit" },
   ],
   [

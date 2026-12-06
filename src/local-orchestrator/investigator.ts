@@ -144,6 +144,10 @@ export function routeDiagnosis(
     return { action: "human", reason: stop.code };
   if (state.taskBudgetExhausted)
     return { action: "human", reason: "task-budget" };
+  // Round trips measure the Task's content quality: at the limit the Task
+  // goes to the Operator whatever the diagnosis recommends.
+  if (state.roundTrips >= state.roundTripLimit)
+    return { action: "human", reason: "round-trip-limit" };
   if (state.collisions >= state.collisionLimit)
     return { action: "human", reason: "collision-limit" };
   if (stop?.kind === "recoverable")
@@ -176,8 +180,6 @@ export function routeDiagnosis(
 
   switch (diagnosis.recommended) {
     case "executor-fix":
-      if (state.roundTrips >= state.roundTripLimit)
-        return { action: "human", reason: "round-trip-limit" };
       return {
         action: "executor-fix",
         reason: "recommended-executor-fix",
