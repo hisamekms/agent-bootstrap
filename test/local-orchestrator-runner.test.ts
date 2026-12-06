@@ -2038,6 +2038,66 @@ test("split Goal text files displace optional context at the file count limit", 
   assert.equal(store.getExecution(id)?.status, "succeeded");
 });
 
+test("Planner chunks 1,000 existing Task summaries without omitting paths", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  const goalId = registerGoal(store, {
+    ...goal,
+    scope: { ...goal.scope, maxTasks: 1000 },
+  });
+  const paths = Array.from(
+    { length: 3 },
+    (_, index) => `src/${"a".repeat(75)}/module-${index}.ts`,
+  );
+  for (let index = 0; index < 1000; index++) {
+    assert.equal(
+      store.proposeTask(
+        { ...task, title: `Existing ${index}`, goalId, paths },
+        plannerOrigin,
+      ).status,
+      "registered",
+    );
+  }
+  const summaries = store.listTasks(goalId).map(({ id, content, status }) => ({
+    id,
+    title: content.title,
+    status,
+    paths: content.paths,
+    dependsOn: content.dependsOn,
+  }));
+  const { fileBytes, files, workspaceBytes } = MICROSANDBOX_LIMITS;
+  assert.ok(Buffer.byteLength(JSON.stringify(summaries)) > fileBytes);
+  const work = runner(store, {
+    async runPlanner(plan, id) {
+      const request = JSON.parse(file(plan, "request.json"));
+      assert.equal(request.tasks.count, 1000);
+      assert.deepEqual(request.tasks.files, ["tasks.json", "tasks-2.json"]);
+      assert.deepEqual(
+        request.tasks.files.flatMap((path: string) =>
+          JSON.parse(file(plan, path)),
+        ),
+        summaries,
+      );
+      assert.equal(request.omittedContext, undefined);
+      const inputs = plan.sandbox.readOnlyFiles!;
+      assert.ok(inputs.length <= files);
+      assert.ok(inputs.every(({ bytes }) => bytes.byteLength <= fileBytes));
+      assert.ok(
+        inputs.reduce((size, { bytes }) => size + bytes.byteLength, 0) <=
+          workspaceBytes,
+      );
+      return response(id, { tasks: [task] });
+    },
+  });
+  const id = await work.requestPlanner({
+    ...goalRequest,
+    mode: "replanning",
+    goalId,
+  });
+  await work.drain();
+  assert.equal(store.getExecution(id)?.status, "succeeded");
+});
+
 test("Planner reports a legacy Goal too large to decompose and prevents retry", async () => {
   using state = orchestratorFixture("local-runner-");
   const { store } = state;
@@ -2093,6 +2153,40 @@ test("Planner reports a legacy Goal too large to decompose and prevents retry", 
   );
 });
 
+test("a Goal that fits can retry a historical planner-input-too-large failure", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  const goalId = registerGoal(store);
+  const id = store.enqueueGoalDecomposition(goalId);
+  assert.ok(id);
+  store.startExecution(id);
+  store.finishExecution(id, "failed", { code: "planner-input-too-large" });
+
+  assert.deepEqual(store.goalDecomposition(goalId), {
+    executionId: id,
+    blockedReason: null,
+    status: "failed",
+    retryable: true,
+  });
+  assert.partialDeepStrictEqual(
+    operatorGoalList(store).find(({ id }) => id === goalId),
+    { nextAction: { kind: "retry-decomposition" } },
+  );
+  assert.equal(store.unresolvedGoalDecompositionExecution(goalId), null);
+  const work = runner(store, {
+    runPlanner: async (_, executionId) =>
+      response(executionId, { tasks: [task] }),
+  });
+  const next = await work.requestPlanner({
+    ...goalRequest,
+    mode: "task-decomposition",
+    goalId,
+  });
+  assert.notEqual(next, id);
+  await work.drain();
+  assert.equal(store.getExecution(next)?.status, "succeeded");
+});
+
 test("Goal approval enforces the aggregate text limit for older pending proposals", () => {
   using state = orchestratorFixture("local-runner-");
   const { store } = state;
@@ -2123,6 +2217,56 @@ test("Goal approval enforces the aggregate text limit for older pending proposal
   store.decide(id, { digest, answerer: { kind: "human" }, decision: "reject" });
   assert.equal(store.getProposal(id)?.status, "rejected");
 });
+
+for (const fitsReviewerFile of [true, false]) {
+  test(`Reviewer approval reports goal-text-too-large when a legacy Goal ${fitsReviewerFile ? "fits" : "exceeds"} its input file`, async () => {
+    using state = orchestratorFixture("local-runner-");
+    const { store } = state;
+    enableGoalAgentApproval(store);
+    const proposal = store.proposeGoal(goal, plannerOrigin);
+    // Both path arrays exceed the current limit. Only the smaller one can
+    // reach the Reviewer's verdict and the final store decision.
+    const content = {
+      ...goal,
+      scope: {
+        ...goal.scope,
+        paths: Array.from(
+          { length: fitsReviewerFile ? 32 : 36 },
+          (_, index) => `src/${index}/${'"'.repeat(3900)}`,
+        ),
+      },
+    };
+    const digest = contentDigest(content);
+    using db = new Database(state.filename);
+    db.query(
+      "UPDATE proposals SET content_json = ?, digest = ? WHERE id = ?",
+    ).run(canonicalJson(content), digest, proposal.id);
+
+    let calls = 0;
+    const work = runner(store, {
+      async runReviewer(_, id) {
+        calls++;
+        return response(id, {
+          decision: "approve",
+          reasons: ["Fits the goal"],
+        });
+      },
+    });
+    const id = await work.requestApproval(proposal.id);
+    await work.drain();
+    assert.equal(calls, fitsReviewerFile ? 1 : 0);
+    assert.partialDeepStrictEqual(store.getExecution(id), {
+      status: "failed",
+      result: { code: "goal-text-too-large", proposalId: proposal.id },
+    });
+    assert.equal(store.getProposal(proposal.id)?.status, "pending");
+    const displayed = await operatorProposal(store, state.root, proposal.id);
+    assert.ok(isProposal(displayed));
+    assert.partialDeepStrictEqual(displayed, {
+      approvalFailure: { code: "goal-text-too-large" },
+    });
+  });
+}
 
 for (const existingTasks of [1, 5]) {
   test(`Planner trims paths when ${existingTasks} stored Task summaries exceed the input budget`, async () => {

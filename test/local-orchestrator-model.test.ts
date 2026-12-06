@@ -10,7 +10,9 @@ import {
   ContractError,
   contentDigest,
   fitsScope,
+  GOAL_PATHS_JSON_MAX_BYTES,
   GOAL_TEXT_MAX_BYTES,
+  GoalTextTooLargeError,
   loosens,
   requestedLoosening,
   resolvePolicy,
@@ -50,45 +52,73 @@ describe("orchestrator contracts", () => {
         CODEX_INSTRUCTION_LITERAL_MAX_BYTES <=
         workspaceBytes,
     );
+    const goalScope = { ...scope, paths: ['src/範囲/"quoted".ts'] };
     const acceptance = Array.from(
-      { length: 8 },
-      (_, index) => `${index}${"界".repeat(19_999)}`,
+      { length: 9 },
+      (_, index) => `${index}${"界".repeat(19_000)}`,
     );
     const remaining =
       GOAL_TEXT_MAX_BYTES -
+      Buffer.byteLength(JSON.stringify(goalScope.paths)) -
       acceptance.reduce((bytes, item) => bytes + Buffer.byteLength(item), 0);
-    acceptance.push("界".repeat(Math.floor((remaining - 1) / 3)));
-    const description = "x".repeat(
-      GOAL_TEXT_MAX_BYTES -
-        1 -
-        acceptance.reduce((bytes, item) => bytes + Buffer.byteLength(item), 0),
-    );
+    const description = "x".repeat(remaining);
     assert.equal(
-      validateGoalContent({ ...goal, description, acceptance }).description,
-      description,
-    );
-    assert.doesNotThrow(() =>
       validateGoalContent({
         ...goal,
-        description: description + "x",
+        description,
         acceptance,
-      }),
+        scope: goalScope,
+      }).description,
+      description,
     );
     assert.throws(
       () =>
         validateGoalContent({
           ...goal,
-          description: description + "xx",
+          description: description + "x",
           acceptance,
+          scope: goalScope,
         }),
-      ContractError,
+      GoalTextTooLargeError,
     );
     assert.doesNotThrow(() =>
       validateTaskContent({
         ...task,
-        description: description + "xx",
+        description: description + "x",
         acceptance,
       }),
+    );
+  });
+
+  test("leaves room in goal.json for metadata even when scope paths need JSON escapes", () => {
+    const { fileBytes } = MICROSANDBOX_LIMITS;
+    assert.ok(GOAL_PATHS_JSON_MAX_BYTES + 16 * 1024 <= fileBytes);
+    const paths = Array.from(
+      { length: 32 },
+      (_, index) => `src/${index}/${'"'.repeat(3800)}`,
+    );
+    const remaining =
+      GOAL_PATHS_JSON_MAX_BYTES - Buffer.byteLength(JSON.stringify(paths));
+    paths.push("x".repeat(remaining - 3)); // Comma and two quotes.
+    assert.equal(
+      Buffer.byteLength(JSON.stringify(paths)),
+      GOAL_PATHS_JSON_MAX_BYTES,
+    );
+    const content = validateGoalContent({
+      ...goal,
+      scope: { ...scope, paths },
+    });
+    assert.deepEqual(content.scope.paths, paths);
+    assert.throws(
+      () =>
+        validateGoalContent({
+          ...content,
+          scope: {
+            ...scope,
+            paths: [...paths.slice(0, -1), paths.at(-1) + "x"],
+          },
+        }),
+      GoalTextTooLargeError,
     );
   });
 

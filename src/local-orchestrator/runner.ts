@@ -36,9 +36,12 @@ import type { SandboxFile } from "../sandbox-runtime.ts";
 import type { ReviewerPlan, ReviewerRun } from "../trusted-host.ts";
 import {
   allowsPath,
+  assertGoalTextSize,
   ContractError,
   fields,
+  GOAL_PATHS_JSON_MAX_BYTES,
   GOAL_TEXT_MAX_BYTES,
+  GoalTextTooLargeError,
   identifier,
   integer,
   maxNamedUpdatePackages,
@@ -513,7 +516,7 @@ const goalContract = (toolchain: BunProfileName) => ({
       },
     ],
   },
-  rules: `Return exactly one goal. Description and acceptance together must total at most ${GOAL_TEXT_MAX_BYTES} UTF-8 bytes. Keys marked ? are optional, without the ? in the answer. Use only the specified keys.`,
+  rules: `Return exactly one goal. The description, acceptance and JSON-encoded scope.paths together must total at most ${GOAL_TEXT_MAX_BYTES} UTF-8 bytes. The encoded scope.paths array can use at most ${GOAL_PATHS_JSON_MAX_BYTES} bytes. Keys marked ? are optional, without the ? in the answer. Use only the specified keys.`,
 });
 
 // Bounds every actor answer. A Planner Task above TASK_CONTENT_LIMIT_BYTES
@@ -1157,7 +1160,9 @@ export class ActorRunner {
         error instanceof RunnerError ||
         error instanceof OrchestratorStoreError
           ? error.code
-          : "host-error";
+          : error instanceof GoalTextTooLargeError
+            ? "goal-text-too-large"
+            : "host-error";
       if (
         error instanceof SecretTestRequiredError ||
         error instanceof InstructionLayerError
@@ -1639,6 +1644,11 @@ export class ActorRunner {
       ...(proposal.humanApprovalRequired && { allowedDecisions: ["reject"] }),
     };
     let proposalFile = jsonFile("proposal.json", proposalContext);
+    if (
+      proposal.kind === "goal" &&
+      proposalFile.bytes.byteLength > MICROSANDBOX_LIMITS.fileBytes
+    )
+      assertGoalTextSize(proposal.content);
     if (
       proposal.kind === "integration" &&
       proposalFile.bytes.byteLength > MICROSANDBOX_LIMITS.fileBytes

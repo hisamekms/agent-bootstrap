@@ -67,11 +67,15 @@ export interface GoalContent {
   readonly dependsOn?: readonly string[];
 }
 
-// The 1 MiB Planner workspace leaves 512 KiB for raw Goal text after
-// reserving a full request file, both instruction files, and 80 KiB for
-// Goal metadata and minimal Task summaries. The model test checks this
-// against the adapter limits without making the model depend on the adapter.
+// In the split Planner input, description and acceptance are raw UTF-8 files,
+// while scope.paths stays JSON-encoded in goal.json. Charge the encoded array
+// to both budgets. Its 240 KiB cap leaves 16 KiB in goal.json for the bounded
+// metadata and text file references. The 1 MiB workspace leaves 512 KiB for
+// these Goal fields after reserving a full request file, both instruction
+// files, and 80 KiB for other Goal metadata, Task summaries and context.
+// The model tests check these budgets against the actual adapter limits.
 export const GOAL_TEXT_MAX_BYTES = 512 * 1024;
+export const GOAL_PATHS_JSON_MAX_BYTES = 240 * 1024;
 // Keep the quoted package list within the guest command argument limit.
 export const maxNamedUpdatePackages = 256;
 
@@ -371,7 +375,7 @@ export class ContractError extends Error {
 }
 
 export class GoalTextTooLargeError extends ContractError {
-  override message = `Goal description and acceptance must total at most ${GOAL_TEXT_MAX_BYTES} UTF-8 bytes`;
+  override message = `Goal description, acceptance and JSON-encoded scope.paths must total at most ${GOAL_TEXT_MAX_BYTES} UTF-8 bytes, with at most ${GOAL_PATHS_JSON_MAX_BYTES} bytes for scope.paths`;
 }
 
 export function fields(
@@ -569,11 +573,18 @@ export function validateGoalContent(
   return goal;
 }
 
-export function assertGoalTextSize({ description, acceptance }: GoalContent) {
-  const text = [description, ...acceptance];
+export function assertGoalTextSize({
+  description,
+  acceptance,
+  scope: { paths },
+}: GoalContent) {
+  const pathBytes = Buffer.byteLength(JSON.stringify(paths));
   if (
-    text.reduce((bytes, item) => bytes + Buffer.byteLength(item), 0) >
-    GOAL_TEXT_MAX_BYTES
+    pathBytes > GOAL_PATHS_JSON_MAX_BYTES ||
+    acceptance.reduce(
+      (bytes, item) => bytes + Buffer.byteLength(item),
+      pathBytes + Buffer.byteLength(description),
+    ) > GOAL_TEXT_MAX_BYTES
   )
     throw new GoalTextTooLargeError();
 }

@@ -85,6 +85,7 @@ const failureCodes = [
   "goal-base-mismatch",
   "goal-inactive",
   "goal-dependency-invalid",
+  "goal-text-too-large",
   "goal-waiting",
   "host-error",
   "integration-evidence",

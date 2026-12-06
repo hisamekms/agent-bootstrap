@@ -506,7 +506,7 @@ function answerError(code: string) {
     case "goal-dependency-invalid":
       return "依存先の Goal が見つからないか、取り消されています。依存先の指定を確認してください。";
     case "goal-text-too-large":
-      return "Goal の説明と完了条件の合計が上限を超えています。この提案を却下し、Concierge に内容を短くするか、複数の Goal に分けるよう頼んでください。";
+      return "Goal の説明・完了条件・範囲のパスがサイズ上限を超えています。この提案を却下し、Concierge に内容を短くするか、複数の Goal に分けるよう頼んでください。";
     case "goal-waiting":
       return "依存先の Goal が完了すると Task の計画を始められます。";
     case "not-found":

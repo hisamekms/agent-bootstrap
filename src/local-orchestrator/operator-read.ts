@@ -21,6 +21,7 @@ import {
 } from "../publish/journal.ts";
 import { codexFailureActions, isCodexFailureCode } from "../codex-exec.ts";
 import {
+  approvalFailureDisplay,
   executionDisplay,
   instructionFailureDisplay,
 } from "./execution-display.ts";
@@ -606,9 +607,7 @@ export async function operatorProposal(
   if (displayed.kind === "host-check") return displayed;
   const approvalFailure =
     proposal.status === "pending"
-      ? instructionFailureDisplay(
-          store.latestProposalApprovalResult(proposal.id),
-        )
+      ? approvalFailureDisplay(store.latestProposalApprovalResult(proposal.id))
       : undefined;
   const reply: typeof displayed & {
     approvalFailure?: NonNullable<typeof approvalFailure>;

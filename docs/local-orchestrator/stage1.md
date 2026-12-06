@@ -78,9 +78,11 @@ with the same code.
 The limits are 1,000 registered tasks per goal, 1–3,600,000 ms per
 execution, 0–10 retries per task and 1–10,000,000 model tokens. Accepted
 descriptions and individual acceptance entries are at most 20,000 UTF-16
-code units. A Goal's description and acceptance entries together can use up
-to 512 KiB of UTF-8. The host validates this limit when drafting or approving
-a Goal. Execution results must be JSON and fit within 256 KiB of UTF-8.
+code units. A Goal's description, acceptance entries, and JSON-encoded
+`scope.paths` together can use up to 512 KiB of UTF-8. The encoded paths
+can use up to 240 KiB so they fit in `goal.json` alongside its metadata.
+The host validates these limits when drafting or approving a Goal.
+Execution results must be JSON and fit within 256 KiB of UTF-8.
 
 The store takes caller and answerer identities from trusted host code. The
 Host API and operator CLI own caller authentication and role permissions.
