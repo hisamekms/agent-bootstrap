@@ -55,6 +55,7 @@ export type CheckDefinition = {
   slots: number;
   flaky: "none" | "retry-once";
   triggers?: string[];
+  inputs?: string[];
 } & (
   | { where: "host"; hostCheck: string; argv?: never }
   | {
@@ -104,6 +105,14 @@ function parseWeight(value: unknown, key: string) {
   return result;
 }
 
+function parseCheckPaths(key: string, value: unknown) {
+  return verificationField(
+    key,
+    "Use up to 64 distinct relative patterns of at most 160 characters. ** must occupy a whole path segment.",
+    () => validateHumanReviewPatterns(value),
+  );
+}
+
 function parseCheck(
   value: unknown,
   key: string,
@@ -126,6 +135,7 @@ function parseCheck(
         "slots",
         "flaky",
         "triggers",
+        "inputs",
         "hostCheck",
       ]),
   );
@@ -219,6 +229,9 @@ function parseCheck(
         () => triggerPaths(check.triggers).sort(),
       ),
     }),
+    ...(Object.hasOwn(check, "inputs") && {
+      inputs: parseCheckPaths(`${key}.inputs`, check.inputs).sort(),
+    }),
   };
   if (where === "host") {
     if (layer !== "local")
@@ -280,11 +293,7 @@ export function parseChecksConfig(
       ),
     }),
     protectedPaths: Object.hasOwn(checks, "protectedPaths")
-      ? verificationField(
-          "checks.protectedPaths",
-          "Use up to 64 distinct relative patterns of at most 160 characters. ** must occupy a whole path segment.",
-          () => validateHumanReviewPatterns(checks.protectedPaths),
-        )
+      ? parseCheckPaths("checks.protectedPaths", checks.protectedPaths)
       : [],
     definitions: verificationField(
       "checks.definitions",
@@ -297,13 +306,11 @@ export function parseChecksConfig(
   };
 }
 
-type ChecksContent = Omit<ResolvedChecks, "digest">;
-
-function checksContent({
+export function checksContent<Definition extends CheckDefinition>({
   profile,
   protectedPaths,
   definitions,
-}: ChecksContent) {
+}: Omit<ChecksConfig, "definitions"> & { definitions: readonly Definition[] }) {
   return {
     v: 1,
     ...(profile !== undefined && { profile }),
@@ -314,13 +321,14 @@ function checksContent({
   };
 }
 
-export function checksDigest(checks: ChecksContent): string {
-  // This effective configuration digest includes source and the defaulted profile.
-  // PR 3 must derive the CheckApproval digest from approved-layer definitions only.
+export function checksDigest(checks: Omit<ResolvedChecks, "digest">): string {
+  // The effective configuration includes source and the defaulted profile.
   return contentDigest(checksContent(checks));
 }
 
-export function checksConfigJson(checks: ChecksContent): string {
+export function checksConfigJson(
+  checks: Omit<ResolvedChecks, "digest">,
+): string {
   return canonicalJson(checksContent(checks), CHECK_CONFIG_BYTES);
 }
 

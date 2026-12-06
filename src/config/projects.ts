@@ -418,6 +418,10 @@ function declarationHead(identity: string, fix: ConfigFix) {
       fix,
       "refs/heads/main",
     );
+  return declarationAt(identity, commit, fix);
+}
+
+function declarationAt(identity: string, commit: string, fix: ConfigFix) {
   const tree = treeEntry(identity, commit, ".agent-bootstrap", fix);
   if (!tree) return { commit };
   if (tree.mode !== "040000" || tree.type !== "tree")
@@ -467,6 +471,18 @@ export function readDeclaration({ identity, name }: Project) {
     blob,
     config: blob ? declarationConfig(identity, blob, fix) : undefined,
   };
+}
+
+/** Read the same approved-layer declaration from a pinned local Git commit. */
+export function readDeclarationAtCommit(identity: string, commit: string) {
+  const fix = layerFix("declaration", { path: declarationPath });
+  if (!oid.test(commit))
+    return declarationError("Provide a full Git commit ID.", fix);
+  const type = git(identity, ["cat-file", "-t", commit], true);
+  if (type.status !== 0 || line(type.stdout) !== "commit")
+    return declarationError("Git could not read the pinned commit.", fix);
+  const { blob } = declarationAt(identity, commit, fix);
+  return blob ? declarationConfig(identity, blob, fix) : undefined;
 }
 
 export function escapedJson(value: unknown) {

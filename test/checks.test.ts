@@ -4,6 +4,7 @@ import {
   BASE_PROTECTED_PATHS,
   CHECK_DEFINITION_FILE,
   CHECK_WHEN,
+  checksContent,
   checksDigest,
   parseChecksConfig,
   resolveChecks,
@@ -62,6 +63,7 @@ test("parses Check defaults and the upper bounds for each field", () => {
       cpus: PROFILE_RESOURCE_BOUNDS.cpus.max,
     },
     flaky: "retry-once",
+    inputs: ["scripts/**/run-*", "package.json"],
     triggers: Array.from({ length: 64 }, (_, i) => `src/${i}/`),
   };
   const bounds = parseChecksConfig(
@@ -88,6 +90,7 @@ test("parses Check defaults and the upper bounds for each field", () => {
     ...evaluated,
     when: evaluated.when.sort(),
     triggers: evaluated.triggers.sort(),
+    inputs: evaluated.inputs.sort(),
   });
 });
 
@@ -102,6 +105,29 @@ test("rejects invalid Check keys, list lengths, names and protected patterns", (
       { definitions: Array(VERIFICATION_STEP_LIMIT + 1).fill(check) },
     ],
     ["checks.definitions[1].name", { definitions: [check, check] }],
+    [
+      "checks.definitions[0].inputs",
+      { definitions: [{ ...check, inputs: ["a/**.ts"] }] },
+    ],
+    [
+      "checks.definitions[0].inputs",
+      { definitions: [{ ...check, inputs: ["A", "a"] }] },
+    ],
+    [
+      "checks.definitions[0].inputs",
+      { definitions: [{ ...check, inputs: ["../package.json"] }] },
+    ],
+    [
+      "checks.definitions[0].inputs",
+      {
+        definitions: [
+          {
+            ...check,
+            inputs: Array.from({ length: 65 }, (_, i) => `input-${i}`),
+          },
+        ],
+      },
+    ],
     ["checks.profile", { profile: "concierge", definitions: [check] }],
     ["checks.profile", { profile: null, definitions: [check] }],
     ...[
@@ -345,6 +371,7 @@ test("the Check digest is independent of set and definition order and covers eve
     when: ["before-pr"],
     needs: ["db"],
     triggers: ["a/"],
+    inputs: ["package.json"],
     slots: 2,
     flaky: "retry-once",
     mode: "advisory",
@@ -388,6 +415,28 @@ test("the Check digest is independent of set and definition order and covers eve
       [{ name: hostCheck }],
     )!;
   assert.notEqual(resolveHost("e2e").digest, resolveHost("other").digest);
+});
+
+test("canonical approved Check content has only declared settings", () => {
+  const other = { ...check, name: "integration" };
+  const approved = parseChecksConfig(
+    { definitions: [check, other], protectedPaths: ["z/", "a/"] },
+    "approved",
+  );
+  const canonical = checksContent(approved);
+  assert.deepEqual(canonical, {
+    v: 1,
+    definitions: [...approved.definitions].reverse(),
+    protectedPaths: ["a/", "z/"],
+  });
+  assert.deepEqual(
+    checksContent({
+      ...approved,
+      definitions: [...approved.definitions].reverse(),
+      protectedPaths: [...approved.protectedPaths].reverse(),
+    }),
+    canonical,
+  );
 });
 
 test("rejects merged Check config that cannot fit the journal's 64 KiB definition field", () => {
