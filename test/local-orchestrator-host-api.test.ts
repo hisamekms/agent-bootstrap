@@ -22,11 +22,13 @@ import { createInterface } from "node:readline";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+  CONCIERGE_RESPONSE_BUDGET_BYTES,
   HostApiServer,
   serveHostApiConnection,
   type ExecutionRequester,
   type HostApiOptions,
 } from "../src/local-orchestrator/host-api.ts";
+import { CONCIERGE_MCP_OUTPUT_TOKENS } from "../src/instruction-layer-limits.ts";
 import {
   assembleInstructionLayers,
   InstructionLayerError,
@@ -1064,6 +1066,695 @@ test("drops oversized lines even before receiving a newline", async (t) => {
   assert.equal(apiCalls().length, 0);
 });
 
+test("pages Goals and proposals in insertion order and rejects stale cursors", async (t) => {
+  const { store, connectInMemory } = hostFixture(t);
+  const client = connectInMemory({});
+  const goals = ["First", "Second", "Third"].map((title) => {
+    const proposal = store.proposeGoal(
+      { ...goalContent, title },
+      { kind: "operator" },
+    );
+    const { goalId } = store.decide(proposal.id, {
+      decision: "approve",
+      digest: proposal.digest,
+      answerer: { kind: "human" },
+    });
+    assert.ok(goalId);
+    return goalId;
+  });
+  const proposals = ["One", "Two", "Three"].map(
+    (title) =>
+      store.proposeGoal({ ...goalContent, title }, { kind: "operator" }).id,
+  );
+  for (const [tool, field, ids, filter] of [
+    ["list_goals", "goals", goals, {}],
+    ["list_proposals", "proposals", proposals, { status: "pending" }],
+  ] as const) {
+    const first = await client.call(tool, filter);
+    assert.equal(first.isError, false);
+    assert.deepEqual(
+      first.data[field].map(({ id }: { id: string }) => id),
+      ids,
+    );
+    assert.equal(first.data.truncated, false);
+    let cursor: string | undefined;
+    for (const [index, id] of ids.entries()) {
+      const { isError, data } = await client.call(tool, {
+        ...filter,
+        limit: 1,
+        cursor,
+      });
+      assert.equal(isError, false);
+      assert.deepEqual(
+        data[field].map(({ id }: { id: string }) => id),
+        [id],
+      );
+      assert.equal(data.truncated, index < ids.length - 1);
+      assert.equal(Object.hasOwn(data, "nextCursor"), data.truncated);
+      if (data.truncated) assert.equal(typeof data.nextCursor, "string");
+      cursor = data.nextCursor;
+    }
+    assert.partialDeepStrictEqual(
+      await client.call(tool, { ...filter, cursor: "unknown" }),
+      {
+        isError: true,
+        data: {
+          code: "invalid-arguments",
+          message:
+            "Cursor is unknown or stale. Restart without a cursor using the same query.",
+        },
+      },
+    );
+    for (const args of [
+      { limit: 0 },
+      { limit: 201 },
+      { limit: 1.5 },
+      { cursor: null },
+    ]) {
+      assert.deepEqual(await client.call(tool, { ...filter, ...args }), {
+        isError: true,
+        data: { code: "invalid-arguments" },
+      });
+    }
+  }
+
+  const filter = { status: "pending", limit: 1 };
+  const first = await client.call("list_proposals", filter);
+  assert.equal(first.data.nextCursor, proposals[0]);
+  const cursorProposal = store.getProposal(proposals[0]!)!;
+  store.decide(cursorProposal.id, {
+    decision: "reject",
+    digest: cursorProposal.digest,
+    answerer: { kind: "human" },
+  });
+  const next = await client.call("list_proposals", {
+    ...filter,
+    cursor: first.data.nextCursor,
+  });
+  assert.equal(next.isError, false);
+  assert.deepEqual(
+    next.data.proposals.map(({ id }: { id: string }) => id),
+    [proposals[1]],
+  );
+  assert.equal(next.data.nextCursor, proposals[1]);
+});
+
+test("pages Goal Tasks by serialized UTF-8 bytes and makes progress past a budget stub", async (t) => {
+  const { store, connectInMemory } = hostFixture(t);
+  const client = connectInMemory({});
+  const proposal = store.proposeGoal(
+    { ...goalContent, scope: { ...goalContent.scope, maxTasks: 4 } },
+    { kind: "operator" },
+  );
+  const { goalId } = store.decide(proposal.id, {
+    decision: "approve",
+    digest: proposal.digest,
+    answerer: { kind: "human" },
+  });
+  assert.ok(goalId);
+  store.recordGoalCommit(goalId, "a".repeat(40), "base");
+  const descriptions = [
+    "🛠".repeat(9000),
+    "🛠".repeat(9000),
+    "\u0001".repeat(10_900),
+    "Small Task",
+  ];
+  const ids = descriptions.map((description, index) => {
+    const task = store.proposeTask(
+      { ...taskContent, title: `Task ${index}`, description, goalId },
+      { kind: "host" },
+    );
+    assert.equal(task.status, "registered");
+    return task.taskId;
+  });
+
+  const delivered: string[] = [];
+  let cursor: string | undefined;
+  for (let index = 0; index < ids.length; index++) {
+    const { result } = await client.request("tools/call", {
+      name: "get_goal",
+      arguments: { id: goalId, limit: 4, cursor },
+    });
+    assert.equal(result.isError, undefined);
+    const text = result.content[0].text;
+    assert.ok(Buffer.byteLength(text) <= CONCIERGE_RESPONSE_BUDGET_BYTES);
+    const data = JSON.parse(text);
+    assert.equal(data.id, goalId);
+    if (index === 0) {
+      assert.equal(data.tasks.length, 1);
+      assert.deepEqual(data.content.title, goalContent.title);
+    } else {
+      assert.equal(data.headerOmitted, true);
+    }
+    for (const task of data.tasks) {
+      if (task.id === ids[2]) {
+        assert.equal(task.omitted.reason, "response-budget");
+        assert.ok(task.omitted.bytes > CONCIERGE_RESPONSE_BUDGET_BYTES);
+        assert.equal(Object.hasOwn(task, "content"), false);
+      } else {
+        assert.equal(
+          task.content.description,
+          descriptions[ids.indexOf(task.id)],
+        );
+        assert.equal(task.totalTokens, 0);
+      }
+      delivered.push(task.id);
+    }
+    assert.equal(
+      Object.hasOwn(data.tasksPage, "nextCursor"),
+      data.tasksPage.truncated,
+    );
+    assert.equal(data.tasksPage.truncated, delivered.length < ids.length);
+    if (!data.tasksPage.truncated) break;
+    assert.equal(typeof data.tasksPage.nextCursor, "string");
+    assert.notEqual(data.tasksPage.nextCursor, cursor);
+    cursor = data.tasksPage.nextCursor;
+  }
+  assert.deepEqual(delivered, ids);
+  assert.partialDeepStrictEqual(
+    await client.call("get_goal", { id: goalId, cursor: "unknown" }),
+    {
+      isError: true,
+      data: { code: "invalid-arguments" },
+    },
+  );
+});
+
+test("pages oversized Goal header fields and keeps the header Task cursor", async (t) => {
+  const { store, connectInMemory } = hostFixture(t);
+  const client = connectInMemory({});
+  // JSON escaping can push a single field above the MCP output ceiling.
+  const description = "\u0001".repeat(18_000) + "🛠".repeat(1000);
+  const acceptance = [
+    "\u0002".repeat(12_000),
+    "界".repeat(20_000),
+    "文".repeat(20_000),
+  ];
+  const proposal = store.proposeGoal(
+    { ...goalContent, description, acceptance },
+    { kind: "operator" },
+  );
+  const { goalId } = store.decide(proposal.id, {
+    decision: "approve",
+    digest: proposal.digest,
+    answerer: { kind: "human" },
+  });
+  assert.ok(goalId);
+  store.recordGoalCommit(goalId, "a".repeat(40), "base");
+  const task = store.proposeTask(
+    { ...taskContent, goalId, description: "🛠".repeat(4000) },
+    { kind: "host" },
+  );
+  assert.equal(task.status, "registered");
+
+  async function goalPage(
+    cursor?: string,
+    maxBytes = CONCIERGE_RESPONSE_BUDGET_BYTES,
+  ) {
+    const { result } = await client.request("tools/call", {
+      name: "get_goal",
+      arguments: { id: goalId, cursor },
+    });
+    assert.equal(result.isError, undefined);
+    const text = result.content[0].text;
+    assert.ok(Buffer.byteLength(text) <= maxBytes);
+    return JSON.parse(text);
+  }
+
+  const header = await goalPage();
+  assert.ok(header.goalFieldsHint);
+  assert.deepEqual(header.tasks, []);
+  assert.deepEqual(header.tasksPage, {
+    truncated: true,
+    nextCursor: `header:${goalId}`,
+  });
+  assert.deepEqual(
+    (await goalPage(header.tasksPage.nextCursor)).tasks.map(
+      ({ id }: { id: string }) => id,
+    ),
+    [task.taskId],
+  );
+
+  for (const [field, value, expected] of [
+    ["description", header.content.description, description],
+    ...acceptance.map((text, index) => [
+      `acceptance:${index}`,
+      header.content.acceptance[index],
+      text,
+    ]),
+  ]) {
+    if (typeof value === "string") {
+      assert.equal(value, expected);
+      continue;
+    }
+    assert.deepEqual(value, {
+      omitted: {
+        reason: "response-budget",
+        bytes: Buffer.byteLength(JSON.stringify(expected)),
+      },
+      cursor: `field:${field}`,
+    });
+    let cursor: string | undefined = value.cursor;
+    let reconstructed = "";
+    while (cursor !== undefined) {
+      const data = await goalPage(
+        cursor,
+        field === "description"
+          ? CONCIERGE_RESPONSE_BUDGET_BYTES
+          : CONCIERGE_MCP_OUTPUT_TOKENS,
+      );
+      assert.partialDeepStrictEqual(data, { id: goalId, ref: "G1", field });
+      assert.ok(data.text.isWellFormed());
+      assert.ok(data.text.length > 0);
+      reconstructed += data.text;
+      assert.notEqual(cursor, data.nextCursor);
+      cursor = data.nextCursor;
+    }
+    assert.equal(reconstructed, expected);
+  }
+
+  for (const cursor of [
+    "field:title",
+    "field:description:0",
+    "field:description:20000",
+    "field:description:1:2",
+    "field:acceptance:-1",
+    "field:acceptance:01",
+    "field:acceptance:3",
+    "field:acceptance:32",
+    "field:scope.paths:1",
+    "field:scopeXpaths:0",
+    "field:pendingIntegrations:",
+    "field:pendingIntegrations:unknown",
+  ]) {
+    assert.partialDeepStrictEqual(
+      await client.call("get_goal", { id: goalId, cursor }),
+      { isError: true, data: { code: "invalid-arguments" } },
+    );
+  }
+});
+
+test("delivers proposal details below the hard cap and audits larger replies as errors", async (t) => {
+  const { store, apiCalls, connectInMemory } = hostFixture(t);
+  const client = connectInMemory({});
+  for (const [length, oversized] of [
+    [12_000, false],
+    [18_000, true],
+  ] as const) {
+    const description = "\u0001".repeat(length);
+    const { id } = store.proposeGoal(
+      { ...goalContent, description },
+      { kind: "operator" },
+    );
+    const { result } = await client.request("tools/call", {
+      name: "get_proposal",
+      arguments: { id },
+    });
+    const text = result.content[0].text;
+    const data = JSON.parse(text);
+    if (oversized) {
+      assert.equal(result.isError, true);
+      assert.equal(data.code, "response-too-large");
+      assert.equal(typeof data.next, "string");
+      assert.partialDeepStrictEqual(apiCalls().at(-1)?.data, {
+        tool: "get_proposal",
+        outcome: "error",
+        code: "response-too-large",
+      });
+    } else {
+      assert.equal(result.isError, undefined);
+      assert.equal(data.content.description, description);
+      assert.ok(Buffer.byteLength(text) > CONCIERGE_RESPONSE_BUDGET_BYTES);
+      assert.ok(Buffer.byteLength(text) <= CONCIERGE_MCP_OUTPUT_TOKENS);
+    }
+  }
+});
+
+test("rejects oversized Task failure evidence and screens execution replies before checking size", async (t) => {
+  const { store, apiCalls, connectInMemory } = hostFixture(t);
+  const paths = Array.from(
+    { length: 10 },
+    (_, index) => `src/oversize-${index}/${"界".repeat(3800)}`,
+  );
+  const content = {
+    ...goalContent,
+    scope: {
+      ...goalContent.scope,
+      paths: [...goalContent.scope.paths, ...paths],
+    },
+  };
+  const commit = "a".repeat(40);
+  let taskReplyContainsCredential = false;
+  const client = connectInMemory({
+    currentMain: async () => commit,
+    scopeTree: async () => paths.map((path) => `${path}/child`),
+    async scan(...sources) {
+      if (
+        taskReplyContainsCredential &&
+        sources.some(
+          (source) =>
+            typeof source === "string" &&
+            source.includes('"canDraftSupersede"'),
+        )
+      ) {
+        throw new ClaudeRunError("credential-leak");
+      }
+      await builtInCredentialScanner(...sources);
+    },
+  });
+  const goal = store.proposeGoal(content, { kind: "operator" });
+  const { goalId } = store.decide(goal.id, {
+    decision: "approve",
+    digest: goal.digest,
+    answerer: { kind: "human" },
+  });
+  assert.ok(goalId);
+  store.recordGoalCommit(goalId, commit, "base");
+  const task = store.proposeTask({ ...taskContent, goalId }, { kind: "host" });
+  assert.equal(task.status, "registered");
+  assert.ok(store.claimTask(task.taskId));
+  store.failTask(task.taskId, "no-changes");
+
+  const header = await client.call("get_goal", { id: goalId });
+  assert.equal(header.isError, false);
+  assert.ok(
+    Buffer.byteLength(JSON.stringify(header.data)) <=
+      CONCIERGE_RESPONSE_BUDGET_BYTES,
+  );
+  const scopeStub = header.data.content.scope.paths[1];
+  assert.equal(scopeStub.cursor, "field:scope.paths:1");
+  assert.partialDeepStrictEqual(
+    await client.call("get_goal", { id: goalId, cursor: scopeStub.cursor }),
+    { isError: false, data: { field: "scope.paths:1", text: paths[0] } },
+  );
+
+  const evidence = await client.call("get_task_failure", { id: task.taskId });
+  assert.equal(evidence.isError, true);
+  assert.equal(evidence.data.code, "response-too-large");
+  assert.match(evidence.data.next, /Task/);
+  assert.partialDeepStrictEqual(apiCalls().at(-1)?.data, {
+    tool: "get_task_failure",
+    code: "response-too-large",
+    outcome: "error",
+  });
+
+  taskReplyContainsCredential = true;
+  assert.deepEqual(await client.call("get_task_failure", { id: task.taskId }), {
+    isError: true,
+    data: { code: "credential-leak" },
+  });
+  assert.partialDeepStrictEqual(apiCalls().at(-1)?.data, {
+    tool: "get_task_failure",
+    code: "credential-leak",
+    outcome: "error",
+  });
+
+  for (const [suffix, code] of [
+    ["", "response-too-large"],
+    [" Bearer " + "a".repeat(25), "credential-leak"],
+  ] as const) {
+    const { id } = store.createExecution({
+      actor: "Planner",
+      mode: "goal-design",
+      requestedBy: { kind: "host" },
+    });
+    store.startExecution(id);
+    store.finishExecution(id, "failed", {
+      message: "界".repeat(35_000) + suffix,
+    });
+    for (const tool of ["get_execution", "wait_execution"]) {
+      assert.partialDeepStrictEqual(await client.call(tool, { id }), {
+        isError: true,
+        data: { code },
+      });
+      assert.partialDeepStrictEqual(apiCalls().at(-1), {
+        executionId: id,
+        data: { tool, code, outcome: "error" },
+      });
+    }
+  }
+});
+
+test("audits oversized research output, including its plain text reply", async (t) => {
+  const { apiCalls, connectInMemory } = hostFixture(t);
+  const client = connectInMemory({
+    research: {
+      async research() {
+        return { status: "succeeded", text: "界".repeat(35_000) };
+      },
+    },
+  });
+  assert.partialDeepStrictEqual(
+    await client.call("research", { question: "Fixture question" }),
+    { isError: true, data: { code: "response-too-large" } },
+  );
+  assert.partialDeepStrictEqual(apiCalls().at(-1)?.data, {
+    tool: "research",
+    outcome: "error",
+    code: "response-too-large",
+  });
+});
+
+function failureInboxFixture(t: TestContext) {
+  const fixture = hostFixture(t);
+  const { store, options } = fixture;
+  const { sessionId } = options;
+  store.recordConciergeActionsSetting(["recovery"]);
+  const goal = store.proposeGoal(goalContent, { kind: "operator" });
+  const { goalId } = store.decide(goal.id, {
+    digest: goal.digest,
+    decision: "approve",
+    answerer: { kind: "human" },
+  });
+  assert.ok(goalId);
+  store.recordGoalCommit(goalId, "a".repeat(40), "base");
+  const task = store.proposeTask({ ...taskContent, goalId }, { kind: "host" });
+  assert.equal(task.status, "registered");
+  assert.ok(store.claimTask(task.taskId));
+  store.failTask(task.taskId, "no-changes");
+  const taskFailureSignal = "a".repeat(32);
+  store.recordConciergeTaskFailureSignal(
+    sessionId,
+    taskFailureSignal,
+    "pending",
+    undefined,
+    "monitor",
+  );
+  const notice = store.conciergeTaskFailureNotice(sessionId, taskFailureSignal);
+  assert.ok(notice);
+  const monitorCalls: string[] = [];
+  const until = "2026-12-01T15:25:00.000Z";
+  const monitor = {
+    acknowledge(ready: string) {
+      monitorCalls.push(ready);
+      return { armedUntil: until };
+    },
+    delivered() {
+      monitorCalls.push("delivered");
+    },
+  };
+  const deliveries = () =>
+    store
+      .listEvents({ subjectId: sessionId, limit: 50 })
+      .filter(
+        ({ kind, data }) =>
+          kind === "concierge.task-failure-signal" &&
+          (data as { outcome?: string }).outcome === "delivered",
+      );
+  const args = { taskFailureSignal, monitor: `${"b".repeat(32)}-1796137200` };
+  return { ...fixture, args, monitor, monitorCalls, until, notice, deliveries };
+}
+
+function inboxRows(
+  store: HostApiOptions["store"],
+  modelTexts: readonly string[],
+) {
+  const [row] = store.inboxRows(false, "2020-01-01T00:00:00.000Z", false, 20);
+  assert.ok(row);
+  const rows = modelTexts.map((modelText, index) => ({
+    ...row,
+    kind: "goal-dependency-cancelled" as const,
+    id: `inbox-fixture-${index}`,
+    modelText,
+  }));
+  store.inboxRows = () => rows;
+  return rows;
+}
+
+test("get_inbox fits an ordered prefix and delivers its failure notice once", async (t) => {
+  const {
+    args,
+    monitor,
+    monitorCalls,
+    until,
+    notice,
+    deliveries,
+    store,
+    connectInMemory,
+  } = failureInboxFixture(t);
+  const rows = inboxRows(
+    store,
+    Array.from({ length: 100 }, () => "界".repeat(400)),
+  );
+  const base = "b".repeat(40);
+  const layers = assembleInstructionLayers({
+    role: "Concierge",
+    base,
+    invariants: PRODUCT_INVARIANTS,
+    agents: { state: "absent" },
+    roleFile: { state: "absent" },
+  });
+  const handoffDue = {
+    reason: "workplace-stop",
+    deadline: "2026-12-01T15:00:00.000Z",
+  } as const;
+  const client = connectInMemory({
+    monitor,
+    inboxLayers: { current: () => ({ base, ...layers }) },
+    memoryHandoffDue: () => handoffDue,
+  });
+  const { isError, data } = await client.call("get_inbox", args);
+  assert.equal(isError, false);
+  assert.ok(
+    Buffer.byteLength(JSON.stringify(data)) <= CONCIERGE_RESPONSE_BUDGET_BYTES,
+  );
+  assert.ok(data.items.length > 0 && data.items.length < rows.length);
+  assert.deepEqual(
+    data.items.map(({ id }: { id: string }) => id),
+    rows.slice(0, data.items.length).map(({ id }) => id),
+  );
+  assert.partialDeepStrictEqual(data, {
+    itemsTruncated: true,
+    itemsOmitted: rows.length - data.items.length,
+    instructionLayers: { commit: base, digest: layers.digest },
+    memory: { handoff: null, handoffDue },
+    taskFailures: notice,
+    monitor: { armed: true, until },
+  });
+  assert.deepEqual(monitorCalls, [args.monitor, "delivered"]);
+  assert.equal(deliveries().length, 1);
+  const next = await client.call("get_inbox", args);
+  assert.equal(next.isError, false);
+  assert.equal(Object.hasOwn(next.data, "taskFailures"), false);
+  assert.equal(deliveries().length, 1);
+});
+
+test("get_inbox rejects an oversized final envelope before acknowledging or delivering", async (t) => {
+  const { args, monitor, monitorCalls, deliveries, apiCalls, connectInMemory } =
+    failureInboxFixture(t);
+  const client = connectInMemory({
+    monitor,
+    memoryHandoffDue: () => ({
+      reason: "workplace-stop",
+      deadline: "界".repeat(35_000),
+    }),
+  });
+  assert.partialDeepStrictEqual(await client.call("get_inbox", args), {
+    isError: true,
+    data: { code: "response-too-large" },
+  });
+  assert.partialDeepStrictEqual(apiCalls().at(-1)?.data, {
+    tool: "get_inbox",
+    code: "response-too-large",
+    outcome: "error",
+  });
+  assert.deepEqual(monitorCalls, []);
+  assert.equal(deliveries().length, 0);
+});
+
+test("get_inbox withholds credential-bearing items and keeps lifecycle fields", async (t) => {
+  const {
+    args,
+    monitor,
+    monitorCalls,
+    until,
+    notice,
+    deliveries,
+    store,
+    connectInMemory,
+  } = failureInboxFixture(t);
+  inboxRows(store, ["fixture credential"]);
+  const handoffDue = {
+    reason: "workplace-stop",
+    deadline: "2026-12-01T15:00:00.000Z",
+  } as const;
+  const client = connectInMemory({
+    monitor,
+    memoryHandoffDue: () => handoffDue,
+    async scan(text) {
+      if (String(text).includes("fixture credential"))
+        throw new ClaudeRunError("credential-leak");
+    },
+  });
+  const { isError, data } = await client.call("get_inbox", args);
+  assert.equal(isError, false);
+  assert.partialDeepStrictEqual(data, {
+    items: { withheld: true },
+    instructionLayers: { error: "instruction-layer-unreadable" },
+    memory: { handoff: null, handoffDue },
+    taskFailures: notice,
+    monitor: { armed: true, until },
+  });
+  assert.deepEqual(monitorCalls, [args.monitor, "delivered"]);
+  assert.equal(deliveries().length, 1);
+});
+
+test("get_inbox screens the failure notice and leaves a withheld notice unread", async (t) => {
+  const {
+    args,
+    monitor,
+    monitorCalls,
+    deliveries,
+    store,
+    options,
+    notice,
+    connectInMemory,
+  } = failureInboxFixture(t);
+  const client = connectInMemory({
+    monitor,
+    async scan(text) {
+      if (String(text).includes(args.taskFailureSignal))
+        throw new ClaudeRunError("credential-leak");
+    },
+  });
+  const { isError, data } = await client.call("get_inbox", {
+    taskFailureSignal: args.taskFailureSignal,
+  });
+  assert.equal(isError, false);
+  assert.deepEqual(data.taskFailures, { withheld: true });
+  assert.ok(data.items.length > 0);
+  assert.deepEqual(monitorCalls, []);
+  assert.equal(deliveries().length, 0);
+  assert.deepEqual(
+    store.conciergeTaskFailureNotice(options.sessionId, args.taskFailureSignal),
+    notice,
+  );
+});
+
+test("get_inbox does not take a notice that changes during screening", async (t) => {
+  const { args, deliveries, store, options, notice, connectInMemory } =
+    failureInboxFixture(t);
+  let retried = false;
+  const client = connectInMemory({
+    async scan(text) {
+      if (retried || !String(text).includes(args.taskFailureSignal)) return;
+      retried = true;
+      store.retryTask(notice.tasks[0]!.id, 0);
+    },
+  });
+  const { isError, data } = await client.call("get_inbox", {
+    taskFailureSignal: args.taskFailureSignal,
+  });
+  assert.equal(isError, false);
+  assert.equal(retried, true);
+  assert.deepEqual(data.taskFailures, { error: "read-failed" });
+  assert.equal(deliveries().length, 0);
+  assert.deepEqual(
+    store.conciergeTaskFailureNotice(options.sessionId, args.taskFailureSignal),
+    { signalId: args.taskFailureSignal, tasks: [] },
+  );
+});
+
 test("returns fixed protocol errors and disconnects after the third", async (t) => {
   const { listen } = hostFixture(t);
   const client = await listen();
@@ -1099,17 +1790,20 @@ test("handles split UTF-8 and exercises each tool against the real store", async
       "The operator can answer this proposal in the host panel or with the host CLI.",
   });
   const pending = await client.call("list_proposals", { status: "pending" });
-  assert.deepEqual(pending.data, [
-    {
-      id: receipt.id,
-      kind: "goal",
-      title: goalContent.title,
-      status: "pending",
-      ref: null,
-      goalRef: null,
-      taskRef: null,
-    },
-  ]);
+  assert.deepEqual(pending.data, {
+    truncated: false,
+    proposals: [
+      {
+        id: receipt.id,
+        kind: "goal",
+        title: goalContent.title,
+        status: "pending",
+        ref: null,
+        goalRef: null,
+        taskRef: null,
+      },
+    ],
+  });
   assert.partialDeepStrictEqual(
     (await client.call("get_proposal", { id: receipt.id })).data,
     {
@@ -1131,21 +1825,24 @@ test("handles split UTF-8 and exercises each tool against the real store", async
     answerer: { kind: "human" },
   });
   assert.ok(goalId);
-  assert.deepEqual((await client.call("list_goals")).data, [
-    {
-      id: goalId,
-      ref: "G1",
-      title: goalContent.title,
-      status: "active",
-      decomposition: {
-        executionId: null,
-        blockedReason: null,
-        status: null,
-        retryable: false,
+  assert.deepEqual((await client.call("list_goals")).data, {
+    truncated: false,
+    goals: [
+      {
+        id: goalId,
+        ref: "G1",
+        title: goalContent.title,
+        status: "active",
+        decomposition: {
+          executionId: null,
+          blockedReason: null,
+          status: null,
+          retryable: false,
+        },
+        turn: { owner: "ai", reason: { kind: "decomposing" } },
       },
-      turn: { owner: "ai", reason: { kind: "decomposing" } },
-    },
-  ]);
+    ],
+  });
 
   const task = await client.call("draft_task", {
     content: { ...taskContent, goalId: "g1" },
@@ -1185,6 +1882,7 @@ test("handles split UTF-8 and exercises each tool against the real store", async
       ref: "G1",
       content: goalContent,
       baseCommit,
+      tasksPage: { truncated: false },
       tasks: [
         {
           id: taskId,
@@ -1328,6 +2026,7 @@ test("handles split UTF-8 and exercises each tool against the real store", async
     (await client.call("get_goal", { id: "G1" })).data,
     {
       decomposition: { executionId, status: "queued" },
+      tasksPage: { truncated: false },
     },
   );
   assert.partialDeepStrictEqual(

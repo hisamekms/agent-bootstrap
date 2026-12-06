@@ -206,6 +206,7 @@ import {
   freeze,
   gitCommit,
   goalBranch,
+  GoalTextTooLargeError,
   identifier,
   integer,
   mismatchesToolchain,
@@ -217,6 +218,8 @@ import {
   taskLimitReasons,
   unique,
   validateGoalContent,
+  assertGoalTextSize,
+  parseStoredGoalContent,
   validateIntegrationContent,
   validatePolicies,
   validateResearchQuestion,
@@ -1478,7 +1481,7 @@ function proposalRecord({
         ...row,
         kind,
         source,
-        content: validateGoalContent(raw),
+        content: parseStoredGoalContent(raw),
       });
     case "task":
       return freeze({
@@ -1565,8 +1568,21 @@ export function permitsPanelAnswer(
 function goalRecord({ contentJson, ...row }: GoalRow) {
   return freeze({
     ...row,
-    content: validateGoalContent(JSON.parse(contentJson)),
+    content: parseStoredGoalContent(JSON.parse(contentJson)),
   });
+}
+
+function storedGoalTextTooLarge(contentJson: string | null) {
+  if (contentJson === null) return false;
+  try {
+    assertGoalTextSize(parseStoredGoalContent(JSON.parse(contentJson)));
+    return false;
+  } catch (error) {
+    if (error instanceof GoalTextTooLargeError) return true;
+    // Older content that no longer parses keeps its retry; the retry itself
+    // reports the real problem instead of this read throwing.
+    return false;
+  }
 }
 
 function taskRecord({ contentJson, ...row }: TaskRow) {
@@ -2272,7 +2288,11 @@ export class OrchestratorStore {
         .transaction(() => write(new Date().toISOString()))
         .immediate();
     } catch (error) {
-      if (error instanceof OrchestratorStoreError) throw error;
+      if (
+        error instanceof OrchestratorStoreError ||
+        error instanceof GoalTextTooLargeError
+      )
+        throw error;
       // SQLite rolls back callback failures. Quarantine the writer if a commit failed ambiguously.
       this.#writeFailed = true;
       throw new OrchestratorStoreError("write-failed");
@@ -4473,6 +4493,7 @@ export class OrchestratorStore {
         if (proposal.kind === "goal" || proposal.kind === "task")
           assertAvailableProposalActor(proposal.content);
         if (proposal.kind === "goal") {
+          assertGoalTextSize(proposal.content);
           for (const id of proposal.content.dependsOn ?? []) {
             const dependency = this.#goal(id);
             if (!dependency || dependency.status === "cancelled")
@@ -10564,9 +10585,12 @@ ${result.tail}`,
           blockedReason: "enqueue-failed" | null;
           status: ExecutionStatus | null;
           retryable: 0 | 1;
+          sizeFailureContent: string | null;
         }>(
           `
       SELECT d.execution_id AS executionId, d.blocked_reason AS blockedReason, e.status,
+        CASE WHEN json_extract(e.result_json, '$.code') = 'planner-input-too-large'
+          THEN g.content_json END AS sizeFailureContent,
         CASE WHEN g.status = 'active'
           AND (d.blocked_reason IS NOT NULL OR e.status IN ('failed', 'timed-out'))
           AND NOT EXISTS (SELECT 1 FROM tasks WHERE goal_id = d.goal_id)
@@ -10582,7 +10606,14 @@ ${result.tail}`,
     `,
         )
         .get(id);
-      return row && { ...row, retryable: row.retryable === 1 };
+      if (!row) return null;
+      const { sizeFailureContent, retryable, ...decomposition } = row;
+      const tooLarge = storedGoalTextTooLarge(sizeFailureContent);
+      return {
+        ...decomposition,
+        retryable: retryable === 1 && !tooLarge,
+        ...(tooLarge && { failureCode: "planner-input-too-large" as const }),
+      };
     });
   }
 
@@ -10613,15 +10644,30 @@ ${result.tail}`,
     const id = identifier(goalId);
     return this.#read(() => {
       const intent = this.#db
-        .query<{ id: string; blockedReason: string | null }>(
-          `SELECT d.reserved_id AS id, d.blocked_reason AS blockedReason FROM goal_decompositions d
+        .query<{
+          id: string;
+          blockedReason: string | null;
+          pending: 0 | 1;
+          sizeFailureContent: string | null;
+        }>(
+          `SELECT d.reserved_id AS id, d.blocked_reason AS blockedReason,
+             CASE WHEN d.execution_id IS NULL OR e.status IN ('queued', 'running')
+               THEN 1 ELSE 0 END AS pending,
+             CASE WHEN json_extract(e.result_json, '$.code') = 'planner-input-too-large'
+               THEN g.content_json END AS sizeFailureContent
+           FROM goal_decompositions d JOIN goals g ON g.id = d.goal_id
            LEFT JOIN executions e ON e.id = d.execution_id
-           WHERE d.goal_id = ? AND (d.execution_id IS NULL OR e.status IN ('queued', 'running'))`,
+           WHERE d.goal_id = ?`,
         )
         .get(id);
-      if (intent?.blockedReason)
+      if (
+        !intent ||
+        (!intent.pending && !storedGoalTextTooLarge(intent.sizeFailureContent))
+      )
+        return null;
+      if (intent.blockedReason)
         throw new OrchestratorStoreError("invalid-transition");
-      return intent?.id ?? null;
+      return intent.id;
     });
   }
 

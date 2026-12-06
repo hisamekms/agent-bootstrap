@@ -78,7 +78,11 @@ with the same code.
 The limits are 1,000 registered tasks per goal, 1–3,600,000 ms per
 execution, 0–10 retries per task and 1–10,000,000 model tokens. Accepted
 descriptions and individual acceptance entries are at most 20,000 UTF-16
-code units. Execution results must be JSON and fit within 256 KiB of UTF-8.
+code units. A Goal's description, acceptance entries, and JSON-encoded
+`scope.paths` together can use up to 512 KiB of UTF-8. The encoded paths
+can use up to 240 KiB so they fit in `goal.json` alongside its metadata.
+The host validates these limits when drafting or approving a Goal.
+Execution results must be JSON and fit within 256 KiB of UTF-8.
 
 The store takes caller and answerer identities from trusted host code. The
 Host API and operator CLI own caller authentication and role permissions.
@@ -308,12 +312,22 @@ isolation, egress policy, and approval authority.
 Each accepted Planner request triggers the serial actor runner. Its
 provisional repository context for new Goals comes from the same
 snapshot. Existing Goals use their pinned commit as described in
-[Stage 2](stage2.md). The context
-includes regular files at `AGENTS.md`, `README.md` and
-`docs/local-orchestrator/*.md` where they fit, plus a truncated
-`files.txt` index of tracked paths. It reserves space for the runner's
-`request.json` within the adapter's 64-file, 256 KiB per-file and 1 MiB
-aggregate limits.
+[Stage 2](stage2.md). The host assembles `AGENTS.md` into the instruction
+layer and includes tracked `README.md` and `docs/local-orchestrator/*.md`
+when they fit. The tracked-path index is split at line boundaries into
+`files.txt`, `files-2.txt`, and successive chunks as needed. The index uses
+at most 512 KiB to leave space for documentation. If paths are omitted,
+the final chunk ends with `... truncated: N more paths`.
+`context-manifest.json` lists the index chunks and their path counts,
+the included context files, and the reasons for omitting README or docs
+candidates. Context selection reserves space for `request.json` and the
+instruction layers within the adapter's 64-file, 256 KiB per-file and
+1 MiB aggregate limits. When a request needs separate Goal and Task files,
+`goal.json` references the raw UTF-8 description and each acceptance entry.
+`request.json` lists context files removed to make room and the number of
+omitted paths for each shortened Task summary. If an older approved Goal
+still exceeds the Planner budget, discard it and ask Concierge to propose
+a shorter Goal or split it into multiple Goals.
 
 The launcher ends the session, closes the Host API, cancels queued Planner
 jobs and gives an in-flight Planner invocation up to 21 minutes to

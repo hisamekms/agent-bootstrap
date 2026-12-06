@@ -2283,6 +2283,7 @@ export function isProposal(value: unknown): value is Proposal {
       !record(approvalFailure) ||
       !keys(approvalFailure, ["code", "next"]) ||
       !choice(approvalFailure.code, [
+        "goal-text-too-large",
         "instruction-layer-too-large",
         "instruction-layer-invalid",
         "instruction-layer-unreadable",

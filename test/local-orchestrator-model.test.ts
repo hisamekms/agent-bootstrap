@@ -2,9 +2,17 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { createHash } from "node:crypto";
 import {
+  CODEX_INSTRUCTION_LITERAL_MAX_BYTES,
+  INSTRUCTION_LAYERS_MAX_BYTES,
+} from "../src/instruction-layers.ts";
+import { MICROSANDBOX_LIMITS } from "../src/microsandbox.ts";
+import {
   ContractError,
   contentDigest,
   fitsScope,
+  GOAL_PATHS_JSON_MAX_BYTES,
+  GOAL_TEXT_MAX_BYTES,
+  GoalTextTooLargeError,
   loosens,
   requestedLoosening,
   resolvePolicy,
@@ -34,6 +42,86 @@ const task = {
 };
 
 describe("orchestrator contracts", () => {
+  test("bounds aggregate Goal text by UTF-8 bytes within the Planner workspace", () => {
+    const { fileBytes, workspaceBytes } = MICROSANDBOX_LIMITS;
+    assert.ok(
+      GOAL_TEXT_MAX_BYTES +
+        fileBytes +
+        80 * 1024 +
+        INSTRUCTION_LAYERS_MAX_BYTES +
+        CODEX_INSTRUCTION_LITERAL_MAX_BYTES <=
+        workspaceBytes,
+    );
+    const goalScope = { ...scope, paths: ['src/範囲/"quoted".ts'] };
+    const acceptance = Array.from(
+      { length: 9 },
+      (_, index) => `${index}${"界".repeat(19_000)}`,
+    );
+    const remaining =
+      GOAL_TEXT_MAX_BYTES -
+      Buffer.byteLength(JSON.stringify(goalScope.paths)) -
+      acceptance.reduce((bytes, item) => bytes + Buffer.byteLength(item), 0);
+    const description = "x".repeat(remaining);
+    assert.equal(
+      validateGoalContent({
+        ...goal,
+        description,
+        acceptance,
+        scope: goalScope,
+      }).description,
+      description,
+    );
+    assert.throws(
+      () =>
+        validateGoalContent({
+          ...goal,
+          description: description + "x",
+          acceptance,
+          scope: goalScope,
+        }),
+      GoalTextTooLargeError,
+    );
+    assert.doesNotThrow(() =>
+      validateTaskContent({
+        ...task,
+        description: description + "x",
+        acceptance,
+      }),
+    );
+  });
+
+  test("leaves room in goal.json for metadata even when scope paths need JSON escapes", () => {
+    const { fileBytes } = MICROSANDBOX_LIMITS;
+    assert.ok(GOAL_PATHS_JSON_MAX_BYTES + 16 * 1024 <= fileBytes);
+    const paths = Array.from(
+      { length: 32 },
+      (_, index) => `src/${index}/${'"'.repeat(3800)}`,
+    );
+    const remaining =
+      GOAL_PATHS_JSON_MAX_BYTES - Buffer.byteLength(JSON.stringify(paths));
+    paths.push("x".repeat(remaining - 3)); // Comma and two quotes.
+    assert.equal(
+      Buffer.byteLength(JSON.stringify(paths)),
+      GOAL_PATHS_JSON_MAX_BYTES,
+    );
+    const content = validateGoalContent({
+      ...goal,
+      scope: { ...scope, paths },
+    });
+    assert.deepEqual(content.scope.paths, paths);
+    assert.throws(
+      () =>
+        validateGoalContent({
+          ...content,
+          scope: {
+            ...scope,
+            paths: [...paths.slice(0, -1), paths.at(-1) + "x"],
+          },
+        }),
+      GoalTextTooLargeError,
+    );
+  });
+
   test("Bun Executor tasks fit a goal that grants the bun profile", () => {
     const bunGoal = validateGoalContent({
       ...goal,

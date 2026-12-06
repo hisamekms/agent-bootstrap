@@ -321,13 +321,22 @@ test("external snapshots pin local main and limit Planner context to the target'
     assert.deepEqual(
       context.map(({ path }) => path),
       // AGENTS.md reaches the Planner only as a host-assembled instruction layer.
-      ["files.txt", "README.md"],
+      ["context-manifest.json", "files.txt", "README.md"],
     );
     assert.match(
-      Buffer.from(context[0]!.bytes).toString(),
+      Buffer.from(context[1]!.bytes).toString(),
       /docs\/local-orchestrator\/stage3\.md/,
     );
-    assert.equal(Buffer.from(context[1]!.bytes).toString(), "target readme");
+    assert.equal(Buffer.from(context[2]!.bytes).toString(), "target readme");
+    assert.partialDeepStrictEqual(
+      JSON.parse(Buffer.from(context[0]!.bytes).toString()),
+      {
+        included: ["README.md"],
+        omitted: [],
+        truncated: false,
+        omittedPaths: 0,
+      },
+    );
     assert.equal(existsSync(join(target, ".local")), false);
   }));
 

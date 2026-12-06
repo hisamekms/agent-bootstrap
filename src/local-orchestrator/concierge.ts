@@ -709,22 +709,31 @@ export async function extractConciergeTree(
   );
 }
 
-async function readContextFile(dir: string, path: string, limit: number) {
+async function readContextFile(
+  dir: string,
+  path: string,
+  remainingBytes: number | undefined,
+) {
   // Git can track symlinks. Inspect each parent and open only a regular file.
   const parts = path.split("/");
   for (const part of parts.slice(0, -1)) {
     dir = join(dir, part);
-    if (!(await lstat(dir).catch(missing))?.isDirectory()) return;
+    if (!(await lstat(dir).catch(missing))?.isDirectory())
+      return { reason: "not-regular-file" } as const;
   }
   const filePath = join(dir, parts.at(-1)!);
   const info = await lstat(filePath).catch(missing);
-  if (!info?.isFile() || info.size > limit) return;
+  if (!info?.isFile()) return { reason: "not-regular-file" } as const;
+  if (info.size > MICROSANDBOX_LIMITS.fileBytes)
+    return { reason: "too-large" } as const;
+  if (remainingBytes === undefined || info.size > remainingBytes)
+    return { reason: "budget" } as const;
   const file = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const bytes = Buffer.alloc(info.size + 1);
     const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
     if (bytesRead !== info.size) throw new Error("Concierge snapshot changed");
-    return bytes.subarray(0, bytesRead);
+    return { bytes: bytes.subarray(0, bytesRead) };
   } finally {
     await file.close();
   }
@@ -735,51 +744,153 @@ function missing(error: NodeJS.ErrnoException) {
   return undefined;
 }
 
+// Allow up to two files' worth of index bytes, leaving room for README and docs.
+const contextIndexMaxBytes = 2 * MICROSANDBOX_LIMITS.fileBytes;
+export const contextManifestMaxBytes = 32 * 1024;
+// The rest of the manifest covers the index and at most 60 included paths.
+const contextOmittedMaxBytes = 16 * 1024;
+// Reserve request.json, two instruction files, and the context manifest.
+const contextPayloadMaxFiles = MICROSANDBOX_LIMITS.files - 3 - 1;
+
+function trackedPathIndex(tracked: ReadonlySet<string>, allowance: number) {
+  const { fileBytes } = MICROSANDBOX_LIMITS;
+  const chunks: { lines: string[]; bytes: number }[] = [];
+  let chunk = { lines: [] as string[], bytes: 0 };
+  chunks.push(chunk);
+  let listingBytes = 0;
+  let indexedPaths = 0;
+  for (const path of tracked) {
+    const quoted = JSON.stringify(path);
+    const line = (quoted.slice(1, -1) === path ? path : quoted) + "\n";
+    const bytes = Buffer.byteLength(line);
+    if (bytes > fileBytes || listingBytes + bytes > allowance) break;
+    if (chunk.bytes + bytes > fileBytes) {
+      if (chunks.length >= contextPayloadMaxFiles) break;
+      chunk = { lines: [], bytes: 0 };
+      chunks.push(chunk);
+    }
+    chunk.lines.push(line);
+    chunk.bytes += bytes;
+    listingBytes += bytes;
+    indexedPaths++;
+  }
+  const marker = () =>
+    `... truncated: ${tracked.size - indexedPaths} more paths\n`;
+  if (indexedPaths < tracked.size) {
+    const markerBytes = Buffer.byteLength(marker());
+    if (
+      chunk.bytes + markerBytes > fileBytes &&
+      listingBytes + markerBytes <= allowance &&
+      chunks.length < contextPayloadMaxFiles
+    ) {
+      chunk = { lines: [], bytes: 0 };
+      chunks.push(chunk);
+    }
+    while (
+      chunk.bytes + Buffer.byteLength(marker()) > fileBytes ||
+      listingBytes + Buffer.byteLength(marker()) > allowance
+    ) {
+      const line = chunk.lines.pop();
+      if (line === undefined) {
+        chunks.pop();
+        chunk = chunks.at(-1)!;
+        continue;
+      }
+      const bytes = Buffer.byteLength(line);
+      chunk.bytes -= bytes;
+      listingBytes -= bytes;
+      indexedPaths--;
+    }
+  }
+  const omittedPaths = tracked.size - indexedPaths;
+  return {
+    omittedPaths,
+    indexedPaths,
+    chunks: chunks.map(({ lines }, index) => ({
+      path: index === 0 ? "files.txt" : `files-${index + 1}.txt`,
+      pathCount: lines.length,
+      bytes: Buffer.from(
+        lines.join("") +
+          (omittedPaths && index === chunks.length - 1 ? marker() : ""),
+      ),
+    })),
+  };
+}
+
 /** Provisional Planner context, leaving room for the request and both instruction files. */
 export async function conciergeContext(
   snapshot: Pick<ConciergeSnapshot, "dir" | "files">,
   includeOrchestratorDocs = true,
 ): Promise<SandboxFile[]> {
   const { fileBytes, files, workspaceBytes } = MICROSANDBOX_LIMITS;
-  const listing: string[] = [];
-  let listingBytes = 0;
-  const tracked = new Set(
-    snapshot.files.filter((path) => !/^\.local(?:\/|$)/i.test(path)),
-  );
-  for (const path of tracked) {
-    const quoted = JSON.stringify(path);
-    const line = quoted.slice(1, -1) === path ? path : quoted;
-    listingBytes += Buffer.byteLength(line) + 1;
-    if (listingBytes > fileBytes) break;
-    listing.push(line + "\n");
-  }
-  const context: SandboxFile[] = [
-    { path: "files.txt", bytes: Buffer.from(listing.join("")) },
-  ];
   let remaining =
     workspaceBytes -
     fileBytes -
     INSTRUCTION_LAYERS_MAX_BYTES -
     CODEX_INSTRUCTION_LITERAL_MAX_BYTES -
-    context[0]!.bytes.byteLength;
+    contextManifestMaxBytes;
+  const tracked = new Set(
+    snapshot.files.filter((path) => !/^\.local(?:\/|$)/i.test(path)),
+  );
+  const { chunks, indexedPaths, omittedPaths } = trackedPathIndex(
+    tracked,
+    Math.min(contextIndexMaxBytes, remaining),
+  );
+  const context = chunks.map(({ path, bytes }) => ({ path, bytes }));
+  remaining -= context.reduce((size, { bytes }) => size + bytes.byteLength, 0);
+  const included: string[] = [];
+  const omitted: { path: string; reason: string }[] = [];
+  let omittedCount = 0;
+  let omittedBytes = 0;
   const docs = (includeOrchestratorDocs ? [...tracked] : [])
     .filter((path) =>
       /^docs\/local-orchestrator\/[a-zA-Z0-9._-]+\.md$/.test(path),
     )
     .sort();
   for (const path of ["README.md", ...docs]) {
-    if (context.length >= files - 3) break;
-    if (!tracked.has(path) || path.length > 236) continue;
-    const bytes = await readContextFile(
-      snapshot.dir,
-      path,
-      Math.min(fileBytes, remaining),
-    );
-    if (bytes === undefined) continue;
-    context.push({ path, bytes });
-    remaining -= bytes.byteLength;
+    if (!tracked.has(path)) continue;
+    const result =
+      path.length > 236
+        ? { reason: "path-too-long" }
+        : await readContextFile(
+            snapshot.dir,
+            path,
+            context.length < contextPayloadMaxFiles ? remaining : undefined,
+          );
+    if (result.reason === undefined) {
+      context.push({ path, bytes: result.bytes });
+      included.push(path);
+      remaining -= result.bytes.byteLength;
+    } else {
+      omittedCount++;
+      const entry = { path, reason: result.reason };
+      const size = Buffer.byteLength(JSON.stringify(entry)) + 1;
+      if (
+        omitted.length < files &&
+        omittedBytes + size <= contextOmittedMaxBytes
+      ) {
+        omitted.push(entry);
+        omittedBytes += size;
+      }
+    }
   }
-  return context;
+  const manifest = {
+    indexFiles: chunks.map(({ path, pathCount }) => ({ path, pathCount })),
+    totalPaths: tracked.size,
+    indexedPaths,
+    truncated: omittedPaths > 0,
+    omittedPaths,
+    included,
+    omitted,
+    ...(omittedCount > omitted.length ? { omittedCount } : {}),
+  };
+  return [
+    {
+      path: "context-manifest.json",
+      bytes: Buffer.from(JSON.stringify(manifest)),
+    },
+    ...context,
+  ];
 }
 
 async function waitForDrain(drain: Promise<void>, workplace?: AbortSignal) {

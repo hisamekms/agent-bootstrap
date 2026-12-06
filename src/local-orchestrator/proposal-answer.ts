@@ -1,5 +1,11 @@
 import type { CredentialScanner } from "./credential-scan.ts";
-import { ContractError, fields, identifier, oneOf } from "./model.ts";
+import {
+  ContractError,
+  fields,
+  GoalTextTooLargeError,
+  identifier,
+  oneOf,
+} from "./model.ts";
 import {
   OrchestratorStoreError,
   permitsPanelAnswer,
@@ -96,7 +102,8 @@ export function parsePanelAnswer(params: unknown) {
 
 export type PanelAnswer = ReturnType<typeof parsePanelAnswer>;
 export type PanelAnswerResult =
-  { id: string; ok: true } | { id: string; error: { code: StoreErrorCode } };
+  | { id: string; ok: true }
+  | { id: string; error: { code: StoreErrorCode | "goal-text-too-large" } };
 
 export async function answerManyFromPanel(
   store: OrchestratorStore,
@@ -290,7 +297,11 @@ export async function answerFromPanel(
       id,
       error: {
         code:
-          error instanceof OrchestratorStoreError ? error.code : "write-failed",
+          error instanceof GoalTextTooLargeError
+            ? "goal-text-too-large"
+            : error instanceof OrchestratorStoreError
+              ? error.code
+              : "write-failed",
       },
     };
   }

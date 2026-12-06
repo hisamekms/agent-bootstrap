@@ -21,9 +21,9 @@ import {
   type PublishProvider,
 } from "../publish/port.ts";
 import {
+  approvalFailureDisplay,
   boundField,
   executionDisplay,
-  instructionFailureDisplay,
 } from "./execution-display.ts";
 import {
   GOAL_POLICIES,
@@ -86,6 +86,7 @@ import {
   ContractError,
   contentDigest,
   GATES,
+  GoalTextTooLargeError,
   identifier,
   integer,
   oneOf,
@@ -1043,7 +1044,7 @@ async function execute(
       }
       const approvalFailure =
         command.kind === "show" && proposal.status === "pending"
-          ? instructionFailureDisplay(
+          ? approvalFailureDisplay(
               store.latestProposalApprovalResult(proposal.id),
             )
           : undefined;
@@ -1368,6 +1369,11 @@ export async function runCli(
       store.close();
     }
   } catch (error) {
+    if (error instanceof GoalTextTooLargeError)
+      return refuse(
+        io,
+        `goal-text-too-large: ${error.message}. Reject this proposal and ask Concierge to draft a shorter Goal or split it into several Goals.`,
+      );
     if (
       error instanceof OrchestratorStoreError &&
       error.code === "local-main-unavailable"

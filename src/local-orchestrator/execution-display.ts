@@ -8,6 +8,7 @@ import { commitMessageRevisionNote } from "../commit-convention.ts";
 import { codexFailureActions, isCodexFailureCode } from "../codex-exec.ts";
 import { escapeTerminalControls } from "./analysis.ts";
 import {
+  failureGuide,
   workerNoChangesReason,
   workerNeedsScopeReason,
   workerPathRulesTooLargeReason,
@@ -93,4 +94,13 @@ export function executionDisplay(result: unknown): {
 export function instructionFailureDisplay(result: unknown) {
   const { code, next } = executionDisplay(result);
   if (isInstructionLayerCode(code) && next) return { code, next };
+}
+
+export function approvalFailureDisplay(result: unknown) {
+  if (executionDisplay(result).code === "goal-text-too-large")
+    return {
+      code: "goal-text-too-large" as const,
+      next: failureGuide("goal-text-too-large").outcome,
+    };
+  return instructionFailureDisplay(result);
 }

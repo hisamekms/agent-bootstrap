@@ -78,6 +78,10 @@ test("every Goal next action maps to a work state before the turn fallback", () 
       "failed",
     ],
     "retry-decomposition": [{ kind: "retry-decomposition" }, "failed"],
+    "decomposition-input-too-large": [
+      { kind: "decomposition-input-too-large" },
+      "failed",
+    ],
     "dependency-cancelled": [
       {
         kind: "dependency-cancelled",
@@ -158,6 +162,10 @@ test("every Goal turn reason maps an active Goal without a next action", () => {
     "retry-decomposition": [
       { owner: "human", reason: { kind: "retry-decomposition" } },
       "yours",
+    ],
+    "decomposition-input-too-large": [
+      { owner: "human", reason: { kind: "decomposition-input-too-large" } },
+      "failed",
     ],
     failed: [
       {

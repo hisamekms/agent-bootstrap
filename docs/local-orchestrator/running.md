@@ -1239,6 +1239,42 @@ records. The Concierge
 dependency arguments, and `get_task_failure` and `draft_supersede` Task
 arguments also take short refs.
 
+The Concierge Host API pages `list_goals`, `list_proposals`, and the Tasks in
+`get_goal` in insertion order. `limit` accepts 1–200 items and defaults to 50.
+When a list reports `truncated: true` or `get_goal` reports
+`tasksPage.truncated: true`, pass the corresponding `nextCursor` as `cursor`
+with the same Goal or proposal filter. Omit `cursor` to start again after an
+`invalid-arguments` error for an unknown or stale cursor. A filtered proposal
+list resumes at the same position even if the cursor proposal changes status.
+Task continuation pages repeat the Goal ID, ref, and status and mark the full
+header as omitted.
+
+Pages target 64 KiB of serialized UTF-8 JSON. If an item cannot fit on its own,
+the page includes its ID and an `omitted.reason` of `response-budget`. Use
+`get_goal`, `get_proposal`, or `get_task_failure` for details.
+
+An oversized Goal header marks individual fields with an `omitted.reason` of
+`response-budget`, their serialized byte count, and a `cursor`. Call `get_goal`
+with the same Goal and the field cursor, such as `field:description` or
+`field:acceptance:0`. A text-field reply contains the Goal ID, ref, field name,
+and text. A single field can exceed 64 KiB. If JSON escaping takes it over
+100,000 bytes, concatenate the text from successive pages by following
+`nextCursor` until `truncated` is false. Oversized scope paths and pending
+integrations can also have field cursors. For an integration budget stub, use
+`get_proposal` with its ID. Follow `tasksPage.nextCursor` independently for the
+Tasks.
+
+The Host API checks the final serialized tool result after any applicable
+reply scan and Task failure evidence withholding. Results over 100,000 bytes
+return an audited `response-too-large` error with a `next` hint.
+`get_inbox` reserves space for lifecycle fields and fits inbox items in order
+within 64 KiB. A shortened list includes `itemsTruncated` and `itemsOmitted`.
+A shortened Task failure notice includes `tasksOmitted`. The configured scanner
+checks the assembled inbox and withholds credential-bearing sections. The host
+records Task failure delivery after the notice passes these checks. Successful
+research reports use the 100,000-byte limit on their plain text. Instruction
+layers use their existing layer-specific error.
+
 ## Order Goals
 
 Add `"dependsOn": ["G17", "G18"]` to a Goal proposal to run its work

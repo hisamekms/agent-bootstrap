@@ -39,6 +39,7 @@ function nextActionState(
     case "publish-failed":
     case "pr-closed":
     case "retry-decomposition":
+    case "decomposition-input-too-large":
     case "dependency-cancelled":
       return "failed";
     case "decomposing":
@@ -75,6 +76,8 @@ export function goalWorkState({
     case "pr-open":
       if (owner === "ai" || publish.closeDiscard) return "waiting";
       break;
+    case "decomposition-input-too-large":
+      return "failed";
     case "waiting-for-goals":
     case "dependency-cancelled":
     case "retry-decomposition":
