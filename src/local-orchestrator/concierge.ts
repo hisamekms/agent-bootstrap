@@ -746,7 +746,7 @@ function missing(error: NodeJS.ErrnoException) {
 
 // Allow up to two files' worth of index bytes, leaving room for README and docs.
 const contextIndexMaxBytes = 2 * MICROSANDBOX_LIMITS.fileBytes;
-const contextManifestMaxBytes = 32 * 1024;
+export const contextManifestMaxBytes = 32 * 1024;
 // The rest of the manifest covers the index and at most 60 included paths.
 const contextOmittedMaxBytes = 16 * 1024;
 // Reserve request.json, two instruction files, and the context manifest.

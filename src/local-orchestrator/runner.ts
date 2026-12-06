@@ -38,6 +38,7 @@ import {
   allowsPath,
   ContractError,
   fields,
+  GOAL_TEXT_MAX_BYTES,
   identifier,
   integer,
   maxNamedUpdatePackages,
@@ -150,8 +151,13 @@ function truncateBrief(text: string, limit: number) {
   return excerpt + briefTruncationMarker(text.length - excerpt.length);
 }
 
-function decompositionBrief({ title, acceptance, description }: GoalContent) {
+function decompositionBrief(
+  { title, acceptance, description }: GoalContent,
+  split = false,
+) {
   const header = `Decompose the approved Goal into Tasks: ${title}`;
+  if (split)
+    return `${header}. The full Goal is in goal.json and the referenced files.`;
   const labels = acceptance.map((_, index) => `\nAcceptance ${index + 1}: `);
   const descriptionLabel = "\nDescription: ";
   const descriptionReserve = Math.min(
@@ -179,41 +185,98 @@ function decompositionBrief({ title, acceptance, description }: GoalContent) {
   );
 }
 
-function plannerTaskFiles(tasks: readonly unknown[], allowance: number) {
+type PlannerTaskSummary = {
+  id: string;
+  title: string;
+  status: string;
+  paths: readonly string[];
+  dependsOn: readonly string[];
+};
+
+type PlannerOmission = { path: string; reason: "budget"; omitted?: number };
+
+function plannerTaskFiles(
+  tasks: readonly PlannerTaskSummary[],
+  pathBudget: number,
+  allowance: number,
+) {
   const { fileBytes } = MICROSANDBOX_LIMITS;
   const files: SandboxFile[] = [];
+  const omissions: PlannerOmission[] = [];
   let entries: string[] = [];
   let bytes = 2; // Array brackets.
+  let total = 0;
   const flush = () => {
-    allowance -= bytes;
-    if (allowance < 0) throw new RunnerError("planner-input-too-large");
     files.push({
       path:
         files.length === 0 ? "tasks.json" : `tasks-${files.length + 1}.json`,
       bytes: Buffer.from(`[${entries.join(",")}]`),
     });
+    total += bytes;
     entries = [];
     bytes = 2;
   };
   for (const task of tasks) {
-    const entry = JSON.stringify(task);
+    const pathSizes = task.paths.map((path) =>
+      Buffer.byteLength(JSON.stringify(path)),
+    );
+    const empty = { ...task, paths: [] };
+    const baseSize = Buffer.byteLength(JSON.stringify(empty));
+    const allPathsSize =
+      pathSizes.reduce((size, path) => size + path, 0) +
+      Math.max(0, pathSizes.length - 1);
+    const limit = Math.min(pathBudget, fileBytes - 2 - baseSize);
+    let entry: string;
+    if (allPathsSize <= limit) {
+      entry = JSON.stringify(task);
+    } else {
+      const markerSize =
+        Buffer.byteLength(
+          JSON.stringify({ ...empty, pathsOmitted: task.paths.length }),
+        ) -
+        baseSize -
+        String(task.paths.length).length;
+      let keep = 0;
+      let pathBytes = 0;
+      for (const size of pathSizes) {
+        const next = pathBytes + size + (keep > 0 ? 1 : 0);
+        const omitted = task.paths.length - keep - 1;
+        if (next + markerSize + String(omitted).length > limit) break;
+        pathBytes = next;
+        keep++;
+      }
+      const omitted = task.paths.length - keep;
+      entry = JSON.stringify({
+        ...task,
+        paths: task.paths.slice(0, keep),
+        pathsOmitted: omitted,
+      });
+      omissions.push({
+        path: `tasks.json#${task.id}.paths`,
+        reason: "budget",
+        omitted,
+      });
+    }
     const size = Buffer.byteLength(entry);
-    if (size + 2 > fileBytes) throw new RunnerError("planner-input-too-large");
+    if (size + 2 > fileBytes) return;
     if (bytes + 1 + size > fileBytes && entries.length) flush();
     bytes += size + (entries.length ? 1 : 0);
+    if (total + bytes > allowance) return;
     entries.push(entry);
   }
   flush();
-  return files;
+  return { files, omissions, bytes: total };
 }
 
 function plannerInputFiles(
   request: Record<string, unknown> & {
-    goal?: unknown;
-    tasks?: readonly unknown[];
+    brief: string;
+    goal?: { id: string; content: GoalContent };
+    tasks?: readonly PlannerTaskSummary[];
   },
   context: readonly SandboxFile[],
-  hostFileCount: number,
+  requestAndInstructionFiles: number,
+  automaticDecomposition: boolean,
 ) {
   const { fileBytes, files, workspaceBytes } = MICROSANDBOX_LIMITS;
   const { goal, tasks, ...rest } = request;
@@ -223,39 +286,61 @@ function plannerInputFiles(
       throw new RunnerError("planner-input-too-large");
     return [inline, ...context];
   }
-  const goalFile = jsonFile("goal.json", goal);
-  if (goalFile.bytes.byteLength > fileBytes)
-    throw new RunnerError("planner-input-too-large");
+
   // A retry can reassemble different instruction bytes. Reserve both maxima.
   const allowance =
     workspaceBytes -
     INSTRUCTION_LAYERS_MAX_BYTES -
     CODEX_INSTRUCTION_LITERAL_MAX_BYTES;
-  const taskFiles = plannerTaskFiles(
-    tasks,
-    allowance - goalFile.bytes.byteLength,
-  );
-  const inputs = [goalFile, ...taskFiles];
-  const inputBytes = inputs.reduce(
+  const contextBytes = context.reduce(
     (size, file) => size + file.bytes.byteLength,
     0,
   );
-  // Serialize the combined request only when its Goal and Tasks fit together.
-  if (inputBytes <= fileBytes) {
+  const fullTasks = plannerTaskFiles(tasks, fileBytes, allowance);
+  if (
+    fullTasks &&
+    !fullTasks.omissions.length &&
+    fullTasks.bytes + Buffer.byteLength(JSON.stringify(goal)) <= fileBytes &&
+    context.length + requestAndInstructionFiles <= files
+  ) {
     const inline = jsonFile("request.json", request);
-    if (inline.bytes.byteLength <= fileBytes) return [inline, ...context];
+    if (
+      inline.bytes.byteLength <= fileBytes &&
+      inline.bytes.byteLength + contextBytes <= allowance
+    )
+      return [inline, ...context];
   }
-  const referencedRequest = {
-    ...rest,
-    goal: { file: goalFile.path },
-    tasks: {
-      files: taskFiles.map(({ path }) => path),
-      count: tasks.length,
-    },
-    inputFiles:
-      "Read the referenced Goal and Task files under /review/. The Task files list Tasks that are already registered.",
+
+  const { description, acceptance, ...metadata } = goal.content;
+  if ([description, ...acceptance].some((text) => !text.isWellFormed()))
+    throw new RunnerError("planner-input-too-large");
+  const descriptionFile = {
+    path: "goal-description.md",
+    bytes: Buffer.from(description),
   };
-  const retained = new Set(context);
+  const acceptanceFiles = acceptance.map((text, index) => ({
+    path: `goal-acceptance-${index + 1}.md`,
+    bytes: Buffer.from(text),
+  }));
+  const goalFile = jsonFile("goal.json", {
+    id: goal.id,
+    content: {
+      ...metadata,
+      description: { file: descriptionFile.path },
+      acceptance: acceptanceFiles.map(({ path }) => ({ file: path })),
+    },
+  });
+  const goalFiles = [goalFile, descriptionFile, ...acceptanceFiles];
+  const goalBytes = goalFiles.reduce(
+    (size, file) => size + file.bytes.byteLength,
+    0,
+  );
+  if (
+    goalBytes > allowance ||
+    goalFiles.some(({ bytes }) => bytes.byteLength > fileBytes)
+  )
+    throw new RunnerError("planner-input-too-large");
+
   const reversed = [...context].reverse();
   const optional = [
     ...reversed.filter(({ path }) =>
@@ -264,36 +349,71 @@ function plannerInputFiles(
     ...reversed.filter(({ path }) => path === "repo/README.md"),
     ...reversed.filter(({ path }) => /^repo\/files(?:-\d+)?\.txt$/.test(path)),
   ];
-  const omittedContext: { path: string; reason: "budget" }[] = [];
-  let payloadBytes = context.reduce(
-    (size, file) => size + file.bytes.byteLength,
-    inputBytes,
-  );
-  for (let index = 0; ; index++) {
-    const requestFile = jsonFile(
-      "request.json",
-      omittedContext.length
-        ? {
-            ...referencedRequest,
-            omittedContext,
-            contextNote:
-              "The repository context manifest describes the files before the removals listed in omittedContext.",
-          }
-        : referencedRequest,
-    );
-    if (
-      requestFile.bytes.byteLength <= fileBytes &&
-      payloadBytes + requestFile.bytes.byteLength <= allowance &&
-      retained.size + inputs.length + hostFileCount <= files
-    )
-      return [requestFile, ...inputs, ...retained];
-    const drop = optional[index];
-    if (requestFile.bytes.byteLength > fileBytes || !drop)
-      throw new RunnerError("planner-input-too-large");
-    retained.delete(drop);
-    payloadBytes -= drop.bytes.byteLength;
-    omittedContext.push({ path: drop.path, reason: "budget" });
+  const splitBrief = automaticDecomposition
+    ? decompositionBrief(goal.content, true)
+    : rest.brief;
+  const taskCount = tasks.length;
+  function fit(taskInput: ReturnType<typeof plannerTaskFiles>) {
+    if (!taskInput) return;
+    const inputs = [...goalFiles, ...taskInput.files];
+    const referencedRequest = {
+      ...rest,
+      brief: splitBrief,
+      goal: { file: goalFile.path },
+      tasks: {
+        files: taskInput.files.map(({ path }) => path),
+        count: taskCount,
+      },
+      inputFiles:
+        "Read the referenced Goal and Task files under /review/. In goal.json, description and acceptance reference raw UTF-8 text files. The Task files list Tasks that are already registered.",
+    };
+    const retained = new Set(context);
+    const omittedContext = [...taskInput.omissions];
+    let payloadBytes = goalBytes + taskInput.bytes + contextBytes;
+    for (let index = 0; ; index++) {
+      const requestFile = jsonFile("request.json", {
+        ...referencedRequest,
+        ...(omittedContext.length && { omittedContext }),
+        ...(index > 0 && {
+          contextNote:
+            "The repository context manifest describes the files before the removals listed in omittedContext.",
+        }),
+      });
+      if (requestFile.bytes.byteLength > fileBytes) return;
+      if (
+        payloadBytes + requestFile.bytes.byteLength <= allowance &&
+        retained.size + inputs.length + requestAndInstructionFiles <= files
+      )
+        return [requestFile, ...inputs, ...retained];
+      const drop = optional[index];
+      if (!drop) return;
+      retained.delete(drop);
+      payloadBytes -= drop.bytes.byteLength;
+      omittedContext.push({ path: drop.path, reason: "budget" });
+    }
   }
+
+  const full = fit(fullTasks);
+  if (full) return full;
+  const taskAllowance = allowance - goalBytes;
+  let best = fit(plannerTaskFiles(tasks, 0, taskAllowance));
+  if (!best) throw new RunnerError("planner-input-too-large");
+
+  // Keep as much of each path prefix as a shared per-Task budget permits.
+  // Evaluate the finished request, including split files and omission records.
+  let low = 1;
+  let high = fileBytes - 1;
+  while (low <= high) {
+    const budget = Math.floor((low + high) / 2);
+    const candidate = fit(plannerTaskFiles(tasks, budget, taskAllowance));
+    if (candidate) {
+      best = candidate;
+      low = budget + 1;
+    } else {
+      high = budget - 1;
+    }
+  }
+  return best;
 }
 
 type ConciergePlannerRequest = {
@@ -393,8 +513,7 @@ const goalContract = (toolchain: BunProfileName) => ({
       },
     ],
   },
-  rules:
-    "Return exactly one goal. Keys marked ? are optional, without the ? in the answer. Use only the specified keys.",
+  rules: `Return exactly one goal. Description and acceptance together must total at most ${GOAL_TEXT_MAX_BYTES} UTF-8 bytes. Keys marked ? are optional, without the ? in the answer. Use only the specified keys.`,
 });
 
 // Bounds every actor answer. A Planner Task above TASK_CONTENT_LIMIT_BYTES
@@ -1229,8 +1348,12 @@ export class ActorRunner {
         (layerCommit === commit && initialLayers.goalRepository === true),
     );
     const plannerHarness = this.#deps.plannerHarness ?? harness;
-    const hostFileCount = plannerHarness.harness === "codex" ? 3 : 2;
-    if (context.length > MICROSANDBOX_LIMITS.files - hostFileCount)
+    const requestAndInstructionFiles =
+      plannerHarness.harness === "codex" ? 3 : 2;
+    if (
+      !goal &&
+      context.length > MICROSANDBOX_LIMITS.files - requestAndInstructionFiles
+    )
       throw new RunnerError("file-limits");
     const files = plannerInputFiles(
       {
@@ -1259,7 +1382,8 @@ export class ActorRunner {
               ),
       },
       context.map(({ path, bytes }) => ({ path: `repo/${path}`, bytes })),
-      hostFileCount,
+      requestAndInstructionFiles,
+      sessionId === undefined,
     );
     const existingIds = new Set(tasks.map((task) => task.id));
     let code = "actor-failed";

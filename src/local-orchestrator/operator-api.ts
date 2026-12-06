@@ -219,6 +219,7 @@ type ErrorCode =
   | PublishFailure
   | "invalid-request"
   | "invalid-params"
+  | "goal-text-too-large"
   | "unknown-method"
   | "terminal-unavailable"
   | "terminal-restarting"

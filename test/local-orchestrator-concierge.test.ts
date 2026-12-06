@@ -39,6 +39,7 @@ import {
 import {
   conciergeCommand,
   conciergeContext,
+  contextManifestMaxBytes,
   parseConciergeMode,
   snapshotConciergeRepo,
   startConcierge,
@@ -2441,6 +2442,7 @@ test("Planner selection reserves space for request.json and instruction layers a
     assert.equal(context.length, files - 3);
     const [manifestFile] = context;
     assert.equal(manifestFile!.path, "context-manifest.json");
+    assert.ok(manifestFile!.bytes.byteLength <= contextManifestMaxBytes);
     const manifest = JSON.parse(Buffer.from(manifestFile!.bytes).toString());
     const indexes = context.filter(({ path }) =>
       /^files(?:-\d+)?\.txt$/.test(path),

@@ -505,6 +505,8 @@ function answerError(code: string) {
       return "対象リポジトリのローカル main を読み取れません。main を復元してから再度承認してください。";
     case "goal-dependency-invalid":
       return "依存先の Goal が見つからないか、取り消されています。依存先の指定を確認してください。";
+    case "goal-text-too-large":
+      return "Goal の説明と完了条件の合計が上限を超えています。この提案を却下し、Concierge に内容を短くするか、複数の Goal に分けるよう頼んでください。";
     case "goal-waiting":
       return "依存先の Goal が完了すると Task の計画を始められます。";
     case "not-found":
@@ -2689,6 +2691,8 @@ function turnReason(goal: GoalSummary, prSeparator = " · "): string {
       return "Task に分けています";
     case "retry-decomposition":
       return "Task 分割をやり直す";
+    case "decomposition-input-too-large":
+      return failureGuide("planner-input-too-large").summary;
     case "empty-decomposition":
       return emptyDecompositionAction;
     case "planning":
@@ -3288,6 +3292,8 @@ function nowGoalState(
     return [`${failedTask} の失敗を確認`, "問題", failure?.at];
   }
   const kind = next?.kind ?? reason.kind;
+  if (kind === "decomposition-input-too-large")
+    return [failureGuide("planner-input-too-large").summary, "Task 分割"];
   if (kind === "empty-decomposition" || kind === "retry-decomposition")
     return [
       kind === "retry-decomposition"
@@ -10680,6 +10686,9 @@ export function createHostPanel(
         guidance = "Task 分割をやり直してください。";
         for (const control of decompositionControls(goal)) addPrimary(control);
         break;
+      case "decomposition-input-too-large":
+        guidance = failureGuide("planner-input-too-large").outcome;
+        break;
       case "not-planned":
         guidance = "Concierge に Goal を Task に分ける計画を頼んでください。";
         addPrimary(planButton(goal.ref, goal.title));
@@ -11229,13 +11238,19 @@ export function createHostPanel(
           : []),
         step(
           "AI が Task を分ける",
-          decomposition?.retryable
+          decomposition?.failureCode === "planner-input-too-large"
             ? textElement(
                 "span",
-                "Task 分割を完了できませんでした。Goal の概要からやり直せます。",
+                failureGuide("planner-input-too-large").outcome,
                 "muted",
               )
-            : plannerStatus,
+            : decomposition?.retryable
+              ? textElement(
+                  "span",
+                  "Task 分割を完了できませんでした。Goal の概要からやり直せます。",
+                  "muted",
+                )
+              : plannerStatus,
           Boolean(goal?.progress.total),
         ),
         step(
@@ -12417,6 +12432,14 @@ export function createHostPanel(
               const soleAction = humanDecisions.length === 0;
               if (next?.kind === "retry-decomposition")
                 otherActions.push(...decompositionControls(detail, soleAction));
+              if (next?.kind === "decomposition-input-too-large")
+                otherActions.push(
+                  textElement(
+                    "p",
+                    failureGuide("planner-input-too-large").outcome,
+                    "meta",
+                  ),
+                );
               if (next?.kind === "empty-decomposition")
                 otherActions.push(
                   textElement("p", emptyDecompositionMessage, "meta"),

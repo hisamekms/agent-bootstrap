@@ -2,9 +2,15 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { createHash } from "node:crypto";
 import {
+  CODEX_INSTRUCTION_LITERAL_MAX_BYTES,
+  INSTRUCTION_LAYERS_MAX_BYTES,
+} from "../src/instruction-layers.ts";
+import { MICROSANDBOX_LIMITS } from "../src/microsandbox.ts";
+import {
   ContractError,
   contentDigest,
   fitsScope,
+  GOAL_TEXT_MAX_BYTES,
   loosens,
   requestedLoosening,
   resolvePolicy,
@@ -34,6 +40,58 @@ const task = {
 };
 
 describe("orchestrator contracts", () => {
+  test("bounds aggregate Goal text by UTF-8 bytes within the Planner workspace", () => {
+    const { fileBytes, workspaceBytes } = MICROSANDBOX_LIMITS;
+    assert.ok(
+      GOAL_TEXT_MAX_BYTES +
+        fileBytes +
+        80 * 1024 +
+        INSTRUCTION_LAYERS_MAX_BYTES +
+        CODEX_INSTRUCTION_LITERAL_MAX_BYTES <=
+        workspaceBytes,
+    );
+    const acceptance = Array.from(
+      { length: 8 },
+      (_, index) => `${index}${"界".repeat(19_999)}`,
+    );
+    const remaining =
+      GOAL_TEXT_MAX_BYTES -
+      acceptance.reduce((bytes, item) => bytes + Buffer.byteLength(item), 0);
+    acceptance.push("界".repeat(Math.floor((remaining - 1) / 3)));
+    const description = "x".repeat(
+      GOAL_TEXT_MAX_BYTES -
+        1 -
+        acceptance.reduce((bytes, item) => bytes + Buffer.byteLength(item), 0),
+    );
+    assert.equal(
+      validateGoalContent({ ...goal, description, acceptance }).description,
+      description,
+    );
+    assert.doesNotThrow(() =>
+      validateGoalContent({
+        ...goal,
+        description: description + "x",
+        acceptance,
+      }),
+    );
+    assert.throws(
+      () =>
+        validateGoalContent({
+          ...goal,
+          description: description + "xx",
+          acceptance,
+        }),
+      ContractError,
+    );
+    assert.doesNotThrow(() =>
+      validateTaskContent({
+        ...task,
+        description: description + "xx",
+        acceptance,
+      }),
+    );
+  });
+
   test("Bun Executor tasks fit a goal that grants the bun profile", () => {
     const bunGoal = validateGoalContent({
       ...goal,

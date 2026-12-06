@@ -78,7 +78,9 @@ with the same code.
 The limits are 1,000 registered tasks per goal, 1–3,600,000 ms per
 execution, 0–10 retries per task and 1–10,000,000 model tokens. Accepted
 descriptions and individual acceptance entries are at most 20,000 UTF-16
-code units. Execution results must be JSON and fit within 256 KiB of UTF-8.
+code units. A Goal's description and acceptance entries together can use up
+to 512 KiB of UTF-8. The host validates this limit when drafting or approving
+a Goal. Execution results must be JSON and fit within 256 KiB of UTF-8.
 
 The store takes caller and answerer identities from trusted host code. The
 Host API and operator CLI own caller authentication and role permissions.
@@ -319,7 +321,11 @@ the included context files, and the reasons for omitting README or docs
 candidates. Context selection reserves space for `request.json` and the
 instruction layers within the adapter's 64-file, 256 KiB per-file and
 1 MiB aggregate limits. When a request needs separate Goal and Task files,
-`request.json` also lists any context files removed to make room.
+`goal.json` references the raw UTF-8 description and each acceptance entry.
+`request.json` lists context files removed to make room and the number of
+omitted paths for each shortened Task summary. If an older approved Goal
+still exceeds the Planner budget, discard it and ask Concierge to propose
+a shorter Goal or split it into multiple Goals.
 
 The launcher ends the session, closes the Host API, cancels queued Planner
 jobs and gives an in-flight Planner invocation up to 21 minutes to

@@ -66,6 +66,12 @@ export interface GoalContent {
   readonly policies?: PolicySet;
   readonly dependsOn?: readonly string[];
 }
+
+// The 1 MiB Planner workspace leaves 512 KiB for raw Goal text after
+// reserving a full request file, both instruction files, and 80 KiB for
+// Goal metadata and minimal Task summaries. The model test checks this
+// against the adapter limits without making the model depend on the adapter.
+export const GOAL_TEXT_MAX_BYTES = 512 * 1024;
 // Keep the quoted package list within the guest command argument limit.
 export const maxNamedUpdatePackages = 256;
 
@@ -364,6 +370,10 @@ export class ContractError extends Error {
   }
 }
 
+export class GoalTextTooLargeError extends ContractError {
+  override message = `Goal description and acceptance must total at most ${GOAL_TEXT_MAX_BYTES} UTF-8 bytes`;
+}
+
 export function fields(
   value: unknown,
   allowed: readonly string[],
@@ -547,6 +557,29 @@ function shared(input: Record<string, unknown>) {
 }
 
 export function validateGoalContent(
+  value: unknown,
+  defaultToolchain?: BunProfileName,
+): GoalContent {
+  const goal = parseStoredGoalContent(value, defaultToolchain);
+  if (
+    [goal.description, ...goal.acceptance].some((item) => !item.isWellFormed())
+  )
+    throw new ContractError();
+  assertGoalTextSize(goal);
+  return goal;
+}
+
+export function assertGoalTextSize({ description, acceptance }: GoalContent) {
+  const text = [description, ...acceptance];
+  if (
+    text.reduce((bytes, item) => bytes + Buffer.byteLength(item), 0) >
+    GOAL_TEXT_MAX_BYTES
+  )
+    throw new GoalTextTooLargeError();
+}
+
+/** Preserve historical records so operators can still inspect and discard them. */
+export function parseStoredGoalContent(
   value: unknown,
   defaultToolchain?: BunProfileName,
 ): GoalContent {

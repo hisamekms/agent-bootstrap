@@ -267,11 +267,12 @@ export const failureGuides: ReadonlyMap<string, FailureGuide> = new Map([
     "planner-input-too-large",
     guide({
       label: "Planner への入力が大きすぎる",
-      fix: "change-task",
+      fix: "investigate",
       summary: "Planner の入力上限を超えました",
-      why: "Goal の内容と登録済みの Task 一覧が Planner の入力上限に収まりません。",
-      outcome: "Concierge に Goal を短くするか分ける案を頼む下書きを入れます。",
-      ask: "は Planner の入力上限を超えました。Goal の説明や完了条件を短くするか、Goal を分ける案を作ってください。",
+      why: "承認済みの Goal と登録済みの Task 一覧が Planner の入力上限に収まりません。",
+      outcome:
+        "Goal の詳細でこの Goal を取り消し、Concierge に短い Goal か複数の Goal の案を頼んでください。",
+      ask: "は Planner の入力上限を超えたため取り消しました。説明や完了条件を短くした Goal か、複数に分けた Goal の案を作ってください。",
     }),
   ],
   [
@@ -910,6 +911,7 @@ const workplaceSteps: Readonly<Record<FailureFix, string>> = {
 };
 
 export function workplaceStep(code: string | null | undefined) {
+  if (code === "planner-input-too-large") return failureGuide(code).outcome;
   return workplaceSteps[failureGuide(code).fix];
 }
 
@@ -917,10 +919,14 @@ export function workplaceStep(code: string | null | undefined) {
 export function workplaceActionGuide() {
   const codes = new Map<FailureFix, string[]>();
   for (const [code, { fix }] of failureGuides)
-    codes.set(fix, [...(codes.get(fix) ?? []), code]);
-  return [...codes]
-    .map(([fix, list]) => `${list.join(", ")}: ${workplaceSteps[fix]}.`)
-    .join(" ");
+    if (code !== "planner-input-too-large")
+      codes.set(fix, [...(codes.get(fix) ?? []), code]);
+  return [
+    ...[...codes].map(
+      ([fix, list]) => `${list.join(", ")}: ${workplaceSteps[fix]}.`,
+    ),
+    `planner-input-too-large: ${workplaceStep("planner-input-too-large")}`,
+  ].join(" ");
 }
 
 const failureLabels = new Map<string, string>(

@@ -1342,6 +1342,14 @@ export function operatorGoalTurn(
       owner: "human",
       reason: { kind: "retry-decomposition" },
     } as const;
+  if (
+    goal.status === "active" &&
+    decomposition?.failureCode === "planner-input-too-large"
+  )
+    return {
+      owner: "human",
+      reason: { kind: "decomposition-input-too-large" },
+    } as const;
   if (approvals > 0)
     return {
       owner: "human",
@@ -1645,6 +1653,7 @@ function goalNextAction(
     case "not-planned":
     case "empty-decomposition":
     case "decomposing":
+    case "decomposition-input-too-large":
     case "retry-decomposition":
       return reason;
     case "idle": {
@@ -1697,7 +1706,8 @@ function goalSummary(
   );
   const discardWithoutPr =
     status === "active" &&
-    turn.owner === "done" &&
+    (turn.owner === "done" ||
+      turn.reason.kind === "decomposition-input-too-large") &&
     publish.prNumber === undefined &&
     goalDiscardable(store, id, { withoutPr: true });
   const { lastTaskRef, lastTaskStatus } = facts;

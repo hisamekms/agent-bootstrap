@@ -206,6 +206,7 @@ import {
   freeze,
   gitCommit,
   goalBranch,
+  GoalTextTooLargeError,
   identifier,
   integer,
   mismatchesToolchain,
@@ -217,6 +218,8 @@ import {
   taskLimitReasons,
   unique,
   validateGoalContent,
+  assertGoalTextSize,
+  parseStoredGoalContent,
   validateIntegrationContent,
   validatePolicies,
   validateResearchQuestion,
@@ -1478,7 +1481,7 @@ function proposalRecord({
         ...row,
         kind,
         source,
-        content: validateGoalContent(raw),
+        content: parseStoredGoalContent(raw),
       });
     case "task":
       return freeze({
@@ -1565,7 +1568,7 @@ export function permitsPanelAnswer(
 function goalRecord({ contentJson, ...row }: GoalRow) {
   return freeze({
     ...row,
-    content: validateGoalContent(JSON.parse(contentJson)),
+    content: parseStoredGoalContent(JSON.parse(contentJson)),
   });
 }
 
@@ -2272,7 +2275,11 @@ export class OrchestratorStore {
         .transaction(() => write(new Date().toISOString()))
         .immediate();
     } catch (error) {
-      if (error instanceof OrchestratorStoreError) throw error;
+      if (
+        error instanceof OrchestratorStoreError ||
+        error instanceof GoalTextTooLargeError
+      )
+        throw error;
       // SQLite rolls back callback failures. Quarantine the writer if a commit failed ambiguously.
       this.#writeFailed = true;
       throw new OrchestratorStoreError("write-failed");
@@ -4473,6 +4480,7 @@ export class OrchestratorStore {
         if (proposal.kind === "goal" || proposal.kind === "task")
           assertAvailableProposalActor(proposal.content);
         if (proposal.kind === "goal") {
+          assertGoalTextSize(proposal.content);
           for (const id of proposal.content.dependsOn ?? []) {
             const dependency = this.#goal(id);
             if (!dependency || dependency.status === "cancelled")
@@ -10564,11 +10572,15 @@ ${result.tail}`,
           blockedReason: "enqueue-failed" | null;
           status: ExecutionStatus | null;
           retryable: 0 | 1;
+          failureCode: "planner-input-too-large" | null;
         }>(
           `
       SELECT d.execution_id AS executionId, d.blocked_reason AS blockedReason, e.status,
+        CASE WHEN json_extract(e.result_json, '$.code') = 'planner-input-too-large'
+          THEN 'planner-input-too-large' END AS failureCode,
         CASE WHEN g.status = 'active'
           AND (d.blocked_reason IS NOT NULL OR e.status IN ('failed', 'timed-out'))
+          AND json_extract(e.result_json, '$.code') IS NOT 'planner-input-too-large'
           AND NOT EXISTS (SELECT 1 FROM tasks WHERE goal_id = d.goal_id)
           AND NOT EXISTS (
             SELECT 1 FROM executions AS x WHERE x.goal_id = d.goal_id
@@ -10582,7 +10594,13 @@ ${result.tail}`,
     `,
         )
         .get(id);
-      return row && { ...row, retryable: row.retryable === 1 };
+      if (!row) return null;
+      const { failureCode, ...decomposition } = row;
+      return {
+        ...decomposition,
+        retryable: row.retryable === 1,
+        ...(failureCode && { failureCode }),
+      };
     });
   }
 
@@ -10616,7 +10634,8 @@ ${result.tail}`,
         .query<{ id: string; blockedReason: string | null }>(
           `SELECT d.reserved_id AS id, d.blocked_reason AS blockedReason FROM goal_decompositions d
            LEFT JOIN executions e ON e.id = d.execution_id
-           WHERE d.goal_id = ? AND (d.execution_id IS NULL OR e.status IN ('queued', 'running'))`,
+           WHERE d.goal_id = ? AND (d.execution_id IS NULL OR e.status IN ('queued', 'running')
+             OR json_extract(e.result_json, '$.code') = 'planner-input-too-large')`,
         )
         .get(id);
       if (intent?.blockedReason)

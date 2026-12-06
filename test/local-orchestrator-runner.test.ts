@@ -29,6 +29,8 @@ import {
 } from "../src/local-orchestrator/runner.ts";
 import {
   canonicalJson,
+  contentDigest,
+  ContractError,
   goalBranch,
   validateTaskContent,
 } from "../src/local-orchestrator/model.ts";
@@ -1892,9 +1894,10 @@ test("Planner reads split requests and keeps a record of context removed to fit"
   const { fileBytes, files, workspaceBytes } = MICROSANDBOX_LIMITS;
   const content = {
     ...goal,
+    description: 'Exact description "quoted"\n最後の行\n',
     acceptance: Array.from(
-      { length: 13 },
-      (_, n) => `${n} ${"a".repeat(19_990)}`,
+      { length: 14 },
+      (_, n) => `${n} ${"a".repeat(19_980)}\n確認 "済"\n`,
     ),
     scope: { ...goal.scope, maxTasks: 31 },
   };
@@ -1917,12 +1920,8 @@ test("Planner reads split requests and keeps a record of context removed to fit"
     paths: content.paths,
     dependsOn: content.dependsOn,
   }));
-  const brief = "Plan".repeat(5_000);
   const goalInput = { id: goalId, content };
-  assert.ok(Buffer.byteLength(JSON.stringify(goalInput)) <= fileBytes);
-  assert.ok(
-    Buffer.byteLength(JSON.stringify({ goal: goalInput, brief })) > fileBytes,
-  );
+  assert.ok(Buffer.byteLength(JSON.stringify(goalInput)) > fileBytes);
   const work = runner(store, {
     context: async () => [
       { path: "context-manifest.json", bytes: Buffer.from("{}") },
@@ -1934,13 +1933,28 @@ test("Planner reads split requests and keeps a record of context removed to fit"
     ],
     async runPlanner(plan, id) {
       const request = JSON.parse(file(plan, "request.json"));
-      assert.equal(request.brief, brief);
+      assert.equal(
+        request.brief,
+        "Decompose the approved Goal into Tasks: Goal. The full Goal is in goal.json and the referenced files.",
+      );
       assert.match(
         request.inputFiles,
         /Read the referenced Goal and Task files/,
       );
       assert.deepEqual(request.goal, { file: "goal.json" });
-      assert.deepEqual(JSON.parse(file(plan, request.goal.file)), goalInput);
+      const description = { file: "goal-description.md" };
+      const acceptance = content.acceptance.map((_, index) => ({
+        file: `goal-acceptance-${index + 1}.md`,
+      }));
+      assert.deepEqual(JSON.parse(file(plan, request.goal.file)), {
+        id: goalId,
+        content: { ...content, description, acceptance },
+      });
+      assert.equal(file(plan, description.file), content.description);
+      assert.deepEqual(
+        acceptance.map(({ file: path }) => file(plan, path)),
+        content.acceptance,
+      );
       assert.deepEqual(request.tasks, {
         files: ["tasks.json", "tasks-2.json"],
         count: 30,
@@ -1976,26 +1990,72 @@ test("Planner reads split requests and keeps a record of context removed to fit"
       return response(id, { tasks: [task] });
     },
   });
-  const id = await work.requestPlanner({
-    ...goalRequest,
-    mode: "replanning",
-    goalId,
-    brief,
-  });
+  const id = store.enqueueGoalDecomposition(goalId);
+  assert.ok(id);
   await work.drain();
   assert.equal(store.getExecution(id)?.status, "succeeded");
 });
 
-test("Planner reports when the full Goal cannot fit in goal.json", async () => {
+test("split Goal text files displace optional context at the file count limit", async () => {
   using state = orchestratorFixture("local-runner-");
   const { store } = state;
-  const goalId = registerGoal(store, {
+  const { files } = MICROSANDBOX_LIMITS;
+  const acceptance = Array.from(
+    { length: 32 },
+    (_, index) => `${index} ${"a".repeat(16_300)}`,
+  );
+  const goalId = registerGoal(store, { ...goal, acceptance });
+  const docs = Array.from({ length: 40 }, (_, index) => ({
+    path: `docs/local-orchestrator/${index}.md`,
+    bytes: Buffer.from("doc"),
+  }));
+  const work = runner(store, {
+    context: async () => docs,
+    async runPlanner(plan, id) {
+      const request = JSON.parse(file(plan, "request.json"));
+      const context = plan.sandbox.readOnlyFiles!.filter(({ path }) =>
+        path.startsWith("repo/"),
+      );
+      // The Claude plan includes one instruction file and no extra Goal files.
+      assert.equal(plan.sandbox.readOnlyFiles!.length, files);
+      assert.deepEqual(
+        context.map(({ path }) => path),
+        docs.slice(0, 27).map(({ path }) => `repo/${path}`),
+      );
+      assert.deepEqual(
+        request.omittedContext,
+        docs
+          .slice(27)
+          .reverse()
+          .map(({ path }) => ({ path: `repo/${path}`, reason: "budget" })),
+      );
+      return response(id, { tasks: [task] });
+    },
+  });
+  const id = store.enqueueGoalDecomposition(goalId);
+  assert.ok(id);
+  await work.drain();
+  assert.equal(store.getExecution(id)?.status, "succeeded");
+});
+
+test("Planner reports a legacy Goal too large to decompose and prevents retry", async () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  const goalId = registerGoal(store);
+  // Simulate an approved row from before the aggregate Goal text limit.
+  const content = {
     ...goal,
     acceptance: Array.from(
-      { length: 14 },
-      (_, n) => `${n} ${"a".repeat(19_990)}`,
+      { length: 32 },
+      (_, n) => `${n} ${"界".repeat(19_990)}`,
     ),
-  });
+  };
+  using db = new Database(state.filename);
+  db.query("UPDATE goals SET content_json = ?, digest = ? WHERE id = ?").run(
+    canonicalJson(content),
+    contentDigest(content),
+    goalId,
+  );
   const work = runner(store, {
     runPlanner: async () => assert.fail("unexpected Planner run"),
   });
@@ -2006,7 +2066,134 @@ test("Planner reports when the full Goal cannot fit in goal.json", async () => {
     status: "failed",
     result: { code: "planner-input-too-large", attempts: 0 },
   });
+  assert.partialDeepStrictEqual(store.goalDecomposition(goalId), {
+    retryable: false,
+  });
+  assert.throws(() => store.retryGoalDecomposition(goalId), {
+    code: "invalid-transition",
+  });
+  assert.partialDeepStrictEqual(
+    operatorGoalList(store).find(({ id }) => id === goalId),
+    {
+      decomposition: {
+        failureCode: "planner-input-too-large",
+        retryable: false,
+      },
+      nextAction: { kind: "decomposition-input-too-large" },
+      discardWithoutPr: true,
+    },
+  );
+  assert.equal(
+    await work.requestPlanner({
+      ...goalRequest,
+      mode: "task-decomposition",
+      goalId,
+    }),
+    id,
+  );
 });
+
+test("Goal approval enforces the aggregate text limit for older pending proposals", () => {
+  using state = orchestratorFixture("local-runner-");
+  const { store } = state;
+  const { id } = store.proposeGoal(goal, operator);
+  const content = {
+    ...goal,
+    acceptance: Array.from(
+      { length: 10 },
+      (_, n) => `${n} ${"界".repeat(19_990)}`,
+    ),
+  };
+  const digest = contentDigest(content);
+  using db = new Database(state.filename);
+  db.query(
+    "UPDATE proposals SET content_json = ?, digest = ? WHERE id = ?",
+  ).run(canonicalJson(content), digest, id);
+  assert.throws(() => store.proposeGoal(content, operator), ContractError);
+  assert.throws(
+    () =>
+      store.decide(id, {
+        digest,
+        answerer: { kind: "human" },
+        decision: "approve",
+      }),
+    ContractError,
+  );
+  assert.equal(store.getProposal(id)?.status, "pending");
+  store.decide(id, { digest, answerer: { kind: "human" }, decision: "reject" });
+  assert.equal(store.getProposal(id)?.status, "rejected");
+});
+
+for (const existingTasks of [1, 5]) {
+  test(`Planner trims paths when ${existingTasks} stored Task summaries exceed the input budget`, async () => {
+    using state = orchestratorFixture("local-runner-");
+    const { store } = state;
+    const goalId = registerGoal(store, {
+      ...goal,
+      scope: { ...goal.scope, maxTasks: 6 },
+    });
+    // Current Task registration rejects these sizes. Historical Task rows can
+    // still contain 64 paths whose JSON alone exceeds one input file.
+    const paths = Array.from(
+      { length: 64 },
+      (_, index) => `src/${"界".repeat(1_400)}/${index}.ts`,
+    );
+    assert.ok(
+      Buffer.byteLength(JSON.stringify(paths)) > MICROSANDBOX_LIMITS.fileBytes,
+    );
+    using db = new Database(state.filename);
+    for (let index = 0; index < existingTasks; index++) {
+      const content = { ...task, title: `Existing ${index}`, goalId };
+      assert.equal(
+        store.proposeTask(content, plannerOrigin).status,
+        "registered",
+      );
+      const { id } = store
+        .listTasks(goalId)
+        .find(
+          ({ content: taskContent }) => taskContent.title === content.title,
+        )!;
+      db.query("UPDATE tasks SET content_json = ? WHERE id = ?").run(
+        canonicalJson({ ...content, paths }),
+        id,
+      );
+    }
+    const work = runner(store, {
+      async runPlanner(plan, id) {
+        const request = JSON.parse(file(plan, "request.json"));
+        const summaries = request.tasks.files.flatMap((path: string) =>
+          JSON.parse(file(plan, path)),
+        );
+        assert.equal(summaries.length, existingTasks);
+        for (const summary of summaries) {
+          assert.ok(summary.paths.length > 0);
+          assert.deepEqual(summary.paths, paths.slice(0, summary.paths.length));
+          assert.equal(
+            summary.pathsOmitted,
+            paths.length - summary.paths.length,
+          );
+          assert.ok(summary.pathsOmitted > 0);
+          assert.ok(
+            request.omittedContext.some(
+              (omission: unknown) =>
+                JSON.stringify(omission) ===
+                JSON.stringify({
+                  path: `tasks.json#${summary.id}.paths`,
+                  reason: "budget",
+                  omitted: summary.pathsOmitted,
+                }),
+            ),
+          );
+        }
+        return response(id, { tasks: [task] });
+      },
+    });
+    const id = store.enqueueGoalDecomposition(goalId);
+    assert.ok(id);
+    await work.drain();
+    assert.equal(store.getExecution(id)?.status, "succeeded");
+  });
+}
 
 test("Planner discards answers over 64 KiB after harness extraction", async () => {
   using state = orchestratorFixture("local-runner-");
