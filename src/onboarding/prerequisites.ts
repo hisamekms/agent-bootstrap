@@ -755,8 +755,31 @@ export async function doctor(
   }
   const home =
     resolvedHome && "path" in resolvedHome ? resolvedHome.path : undefined;
-  if (resolvedHome) add(msbHomeCheck(resolvedHome));
-  else
+  if (resolvedHome) {
+    add(msbHomeCheck(resolvedHome));
+    // Gray zone: other users can read Microsandbox state. Allow and report.
+    const mode = home
+      ? (await stat(home).catch(() => undefined))?.mode
+      : undefined;
+    if (home && mode !== undefined && (mode & 0o077) !== 0)
+      add(
+        check(
+          "msb-home-privacy",
+          "wrong",
+          "Other users can read or list the Microsandbox home. VM jobs still run; agent-bootstrap does not verify the permissions Microsandbox sets on files inside it.",
+          [
+            /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(home)
+              ? "Run chmod 700 on the Microsandbox home."
+              : /^[\w./-]+$/.test(home)
+                ? `chmod 700 ${home}`
+                : `chmod 700 '${home.replaceAll("'", "'\"'\"'")}'`,
+          ],
+          false,
+          true,
+        ),
+        false,
+      );
+  } else
     add(
       check(
         "msb-home",

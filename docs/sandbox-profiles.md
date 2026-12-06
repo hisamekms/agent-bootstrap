@@ -82,7 +82,11 @@ budget.
 
 VM creates under one `MSB_HOME` atomically reserve a name and carry a
 create-specific cleanup label. Use a directory owned by the launching user
-with no group or other write permissions. Private adapter, builder and
+with no group or other write permissions; VM jobs refuse anything else.
+Mode 0700 is recommended. When other users can read or list the home,
+doctor reports `msb-home-privacy` with a `chmod 700` fix but VM jobs still
+run. agent-bootstrap does not verify the permissions Microsandbox sets on
+files it writes inside the home. Private adapter, builder and
 Provisioner staging is per create or build. A stopped create releases its
 reservation once the backend listing confirms absence after exact-label
 cleanup. Cleanup retains the reservation when the create could still be in

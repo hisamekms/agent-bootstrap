@@ -86,6 +86,9 @@ const ADMISSION_WAIT_MS = 1500;
 const DOCTOR_ADMISSION_WAIT_MS = 100;
 const TURN_POLL_MAX_AGE_MS = 10_000;
 const TURN_HEARTBEAT_MS = 3_000;
+// A heartbeat only bridges busy work shortly after a real admission attempt.
+// A hung or unrelated long job in the same process must not hold the turn.
+const TURN_HEARTBEAT_CAP_MS = 60_000;
 const WAITER_TOKEN = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 type WeightRow = Record<(typeof resources)[number], number | null>;
 
@@ -370,15 +373,27 @@ export function createExclusiveVmJobWaiter(
   let attempts = 0;
   let queuedBehindAnother = false;
   let busy = 0;
+  // Wall time of the last real admission attempt. A backward clock jump
+  // counts as expired, so a clock change can only shorten the bridge.
+  let lastAttempt = -Infinity;
+  const bridgeExpired = () => {
+    const age = Date.now() - lastAttempt;
+    return !(age >= 0 && age < TURN_HEARTBEAT_CAP_MS);
+  };
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   const stopHeartbeat = () => {
     clearInterval(heartbeat);
     heartbeat = undefined;
   };
   const startHeartbeat = () => {
-    if (!busy || !turn.lease || heartbeat) return;
+    if (!busy || !turn.lease || heartbeat || bridgeExpired()) return;
     const root = userStateDirectory(env);
     heartbeat = setInterval(() => {
+      if (bridgeExpired()) {
+        // Let the turn expire unless the owner attempts admission again.
+        stopHeartbeat();
+        return;
+      }
       try {
         refreshExclusiveTurn(root, turn.token);
       } catch {
@@ -429,6 +444,7 @@ export function createExclusiveVmJobWaiter(
     },
     tryStart() {
       attempts++;
+      lastAttempt = Date.now();
       queuedBehindAnother = false;
       try {
         const release = reserveVmJob(

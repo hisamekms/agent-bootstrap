@@ -14,7 +14,9 @@ for details.
   `$HOME/.msb` or use an existing directory via the user config's
   `microsandbox.home` or the `MSB_HOME` override. The real path must be at
   most 40 bytes and the directory must be owned by the launching user
-  with mode `0700`.
+  with no group or other write permission (`chmod go-w`). Mode `0700` is
+  recommended; doctor warns (`msb-home-privacy`) when other users can read
+  it.
   Preload the digest-pinned Concierge image from
   `images/profiles.lock.json` and the pinned Alpine base image in that
   Microsandbox home. The base image serves Planner runs.

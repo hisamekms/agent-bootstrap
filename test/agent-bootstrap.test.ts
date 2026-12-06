@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { describe, test } from "node:test";
 import { createHash } from "node:crypto";
 import {
+  chmod,
   mkdir,
   readFile,
   readdir,
@@ -895,6 +896,20 @@ describe("agent-bootstrap", () => {
     assert.deepEqual((await inspect("user", "ok")).fix, []);
     const image = calls.find(({ args }) => args.includes("inspect"));
     assert.equal(image?.env?.MSB_HOME, destination);
+    const privacy = async () =>
+      (
+        JSON.parse(
+          (await invoke(["doctor", "--json"], root, host)).stdout,
+        ) as Array<{ id: string; status: string; fix: string[] }>
+      ).find(({ id }) => id === "msb-home-privacy");
+    assert.equal(await privacy(), undefined);
+    // A readable home is allowed and reported, not refused.
+    await chmod(destination, 0o755);
+    assert.equal((await inspect("user", "ok")).status, "ok");
+    const warning = await privacy();
+    assert.equal(warning?.status, "wrong");
+    assert.deepEqual(warning?.fix, [`chmod 700 ${destination}`]);
+    await chmod(destination, 0o700);
     host.env.MSB_HOME = "relative";
     const env = await inspect("env", "wrong");
     assert.ok(env.fix.includes('export MSB_HOME="$HOME/.msb"'));

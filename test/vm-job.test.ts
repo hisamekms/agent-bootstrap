@@ -557,6 +557,40 @@ test("a busy waiter skips a locked heartbeat and keeps its turn across a long dr
   }
 });
 
+test("a hung drain stops refreshing its turn 60 s after its last attempt", async (t) => {
+  using state = fixture();
+  state.configure({ slots: 2 });
+  const release = tryStartVmJob(state.env, shared);
+  assert.ok(release);
+  const waiter = createExclusiveVmJobWaiter(state.env);
+  const hung = Promise.withResolvers<void>();
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now });
+  const poll = waiter.poll(async () => {
+    assert.equal(waiter.tryStart(), undefined);
+    await hung.promise;
+  });
+  try {
+    // Within the bridge, the turn stays fresh and blocks shared starts.
+    t.mock.timers.tick(30_000);
+    assert.equal(tryStartVmJob(state.env, shared), undefined);
+    // After the cap the heartbeat stops, so the turn expires 10 s later
+    // even though the drain is still running.
+    t.mock.timers.tick(31_000);
+    t.mock.timers.tick(10_001);
+    const next = tryStartVmJob(state.env, shared);
+    assert.ok(next);
+    next();
+    assert.equal(waiter.pending, true);
+  } finally {
+    hung.resolve();
+    await poll.catch(() => {});
+    release();
+    waiter.cancel();
+    t.mock.timers.reset();
+  }
+});
+
 test("queue maintenance removes malformed rows and unlocked orphan leases", () => {
   using state = fixture();
   const initialize = tryLockVmJob(state.env);
