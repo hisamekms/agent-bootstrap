@@ -69,6 +69,12 @@ export interface PublishPullRequest extends PublishPrFacts {
   state: "open" | "merged" | "closed";
   head: string;
   baseHead?: string;
+  contentDigest?: string;
+  mergeCommit?: string;
+  mergeBase?: string;
+  mergeMethod?: "squash" | "merge" | "unverified";
+  baseChanged?: boolean;
+  mergedAt?: string;
   checks?: PublishChecks;
   autoMerge: AutoMerge;
 }
@@ -116,6 +122,15 @@ export class PublishError extends Error {
   }
 }
 
+export function normalizePublishMergedAt(value: unknown): string {
+  if (typeof value !== "string" || value.length > 64)
+    throw new PublishError("publish-pr-failed");
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime()))
+    throw new PublishError("publish-pr-failed");
+  return date.toISOString();
+}
+
 export interface PublishProvider {
   repository(remote: string): Promise<string>;
   remoteHead(destination: PublishDestination): Promise<string | null>;
@@ -127,6 +142,7 @@ export interface PublishProvider {
     destination: PublishDestination,
     head: string,
     expectedRemoteHead: string | null,
+    options?: { taskLease: true },
   ): Promise<void>;
   ensureReviewBase(
     destination: PublishDestination,
@@ -138,6 +154,7 @@ export interface PublishProvider {
     destination: PublishDestination,
     recoveringHead?: string,
     afterPrNumber?: number,
+    options?: { taskLookup: true },
   ): Promise<PublishPullRequest | null>;
   findOpenBranchPullRequest(
     destination: PublishDestination,
@@ -145,10 +162,21 @@ export interface PublishProvider {
   readPullRequest(
     destination: PublishDestination,
     number: number,
-    options?: { detectRetarget: true },
+    options?: { detectRetarget: true; taskDetails?: true },
   ): Promise<PublishPullRequest>;
+  containsCommit?(
+    destination: PublishDestination,
+    ancestor: string,
+    head: string,
+  ): Promise<boolean>;
   openPullRequest(
     destination: PublishDestination,
+    title: string,
+    body: string,
+  ): Promise<void>;
+  updatePullRequest?(
+    destination: PublishDestination,
+    number: number,
     title: string,
     body: string,
   ): Promise<void>;

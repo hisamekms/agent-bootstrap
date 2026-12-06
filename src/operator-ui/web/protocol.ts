@@ -496,6 +496,21 @@ export interface Methods extends GoalPublishMethods {
     params: Record<string, never>;
     result: { subscribed: true };
   };
+  "task.review": {
+    params: { id: string; revision: number } & (
+      | { action: "revise"; note: string }
+      | {
+          action:
+            | "approve"
+            | "withdraw"
+            | "resume"
+            | "accept-merged"
+            | "close-as-withdrawn";
+          note?: never;
+        }
+    );
+    result: ReturnType<OrchestratorStore["operatorV2TaskAction"]>;
+  };
   "task.retry": {
     params: { id: string; expectedRetries: number; note?: string } & (
       | { beyondLimit: true; confirm: string }

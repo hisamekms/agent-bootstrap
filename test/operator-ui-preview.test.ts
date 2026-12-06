@@ -650,3 +650,32 @@ test(
     assert.equal(methods["goal.get"]({ id: goal.id }).turn.owner, "ai");
   },
 );
+
+for (const action of ["accept-merged", "close-as-withdrawn"] as const) {
+  test(`preview ${action} resolves the merged-unbound Task at the current revision`, () => {
+    const methods = createPreviewMethods(
+      () => {},
+      () => {},
+    );
+    const id = "task-G1-8";
+    const workflow = methods["task.get"]({ id }).workflow!;
+    assert.equal(workflow.holdReason, "merged-unbound");
+    assert.throws(
+      () =>
+        methods["task.review"]({ id, action, revision: workflow.revision + 1 }),
+      {
+        message: "invalid-transition",
+      },
+    );
+    const result = methods["task.review"]({
+      id,
+      action,
+      revision: workflow.revision,
+    });
+    assert.equal(
+      result?.stage,
+      action === "accept-merged" ? "done" : "withdrawn",
+    );
+    assert.equal(result?.holdReason, null);
+  });
+}

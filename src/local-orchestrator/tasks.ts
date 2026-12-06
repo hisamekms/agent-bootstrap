@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { BASE_PROTECTED_PATHS } from "./checks.ts";
 import { humanReviewMatcher } from "./human-review-paths.ts";
 import { outputLanguageInstruction } from "../output-language.ts";
@@ -147,6 +148,7 @@ import { rawReviewerAnswer, taskReviewerOutput } from "./reviewer-answer.ts";
 import {
   GoalBaseIneligibleError,
   OrchestratorStoreError,
+  GoalBranchChangeInProgressError,
   type OutputLanguageChoice,
   type GoalDiscardBinding,
   type GoalDiscardPublisherAttestation,
@@ -251,6 +253,7 @@ export interface V2TaskExecutor {
     target: V2TaskBranch & {
       attempt: number;
       resumePin?: PinnedCandidate;
+      previousBase?: string;
       checkProtectedPaths?: readonly string[];
     },
   ): Promise<{
@@ -672,7 +675,11 @@ export async function previewGoalBranchExport(
   };
 }
 
-function gitCommandHistory(directory: string, base: string, head: string) {
+export function gitCommandHistory(
+  directory: string,
+  base: string,
+  head: string,
+) {
   return git(join(directory, "repository.git"), [
     "rev-list",
     "--reverse",
@@ -713,7 +720,7 @@ function verificationConfigDigest(verification: Verification | undefined) {
   ]);
 }
 
-function v2VerificationDigest(verification: Verification) {
+export function v2VerificationDigest(verification: Verification) {
   const { profile, command, identityArgv, suite } = verification;
   return contentDigest({
     profile: profile ?? "base",
@@ -795,8 +802,11 @@ export function createTaskExecutor(options: {
     const worker = options.worker(task.content.profile);
     const { reviewer } = options;
     const timeoutMs = taskCommandTimeoutMs(task.content.budgets.maxExecutionMs);
-    const retryNote =
-      task.retries > 0 ? store.taskRetryNote(task.id, task.retries) : undefined;
+    const retryNote = v2
+      ? store.v2OperatorNote(task.id)
+      : task.retries > 0
+        ? store.taskRetryNote(task.id, task.retries)
+        : undefined;
     const operatorInstruction =
       retryNote === undefined ? undefined : operatorInstructionFile(retryNote);
     // Task text travels as a read-only file, not in a host argument. The
@@ -1172,7 +1182,7 @@ export function createTaskExecutor(options: {
     },
     async openV2(
       task,
-      { branch, base, attempt, resumePin, checkProtectedPaths },
+      { branch, base, attempt, resumePin, previousBase, checkProtectedPaths },
     ) {
       if (
         branch !== taskBranch(task.id) ||
@@ -1183,6 +1193,8 @@ export function createTaskExecutor(options: {
       const verification = readVerification();
       if (!verification) throw new TaskError("verification-infrastructure");
       const git = localGit(directory, branch);
+      if (previousBase)
+        await git.updateTaskBranchBase(task.id, previousBase, base);
       await git.assertTaskBranchBase(task.id, base);
       const root = join(directory, "integrations");
       const taskRoot = join(root, task.id);
@@ -1721,6 +1733,7 @@ export async function runTaskActor<T>(
   ctx: {
     missingEnvironmentRole?: () => "Executor" | "Verification";
     v2?: true;
+    finishRetryDelay?: ((ms: number) => Promise<unknown>) | undefined;
   } = {},
 ) {
   const { id, retries } = task;
@@ -1814,26 +1827,22 @@ export async function runTaskActor<T>(
       // Review settings are optional context for this evidence.
     }
     try {
-      if (scopeRequest) {
-        if (
-          !store.recordTaskScopeRequest(
-            id,
-            {
-              attempt: retries,
-              executionId,
-              ...scopeRequest,
-              ...(humanReviewPaths && { humanReviewPaths }),
-            },
-            ctx.v2 ? { v2: true } : undefined,
-          ) &&
-          !ctx.v2
-        )
-          failure = "no-changes";
-      } else if (!ctx.v2) {
-        failure = "no-changes";
-      }
+      const recorded =
+        scopeRequest &&
+        store.recordTaskScopeRequest(
+          id,
+          {
+            attempt: retries,
+            executionId,
+            ...scopeRequest,
+            ...(humanReviewPaths && { humanReviewPaths }),
+          },
+          ctx.v2 ? { v2: true } : undefined,
+        );
+      if (!recorded)
+        failure = ctx.v2 ? "scope-request-unrecorded" : "no-changes";
     } catch {
-      if (!ctx.v2) failure = "no-changes";
+      failure = ctx.v2 ? "scope-request-unrecorded" : "no-changes";
     }
   }
   const actorFailure =
@@ -1844,58 +1853,74 @@ export async function runTaskActor<T>(
           (observed.outcome === "ok" && failure === "review-concern")
         ? { class: "unknown" as const }
         : undefined);
-  store.finishExecution(
-    executionId,
-    timedOut ? "timed-out" : failure ? "failed" : "succeeded",
-    {
-      ...completion?.result,
-      ...(preflightViolations && { rejectedPaths: preflightViolations }),
-      ...(actorFailure && { failure: actorFailure }),
-      ...(failure ? { code: failure } : {}),
-      ...(errorClass &&
-        (failure === "candidate-failed" || failure === "host-error") && {
-          errorClass,
-        }),
-      ...(failure === "unsafe-input-symlink"
-        ? { next: unsafeInputSymlinkNext }
-        : failure === "no-changes"
-          ? { next: workerNoChangesReason }
-          : failure === "needs-scope"
-            ? { next: workerNeedsScopeReason }
-            : failure === "env-update-disabled"
-              ? { next: environmentUpdateDisabledReason }
-              : failure === "env-missing"
-                ? {
-                    next: environmentMissingReason(
-                      mode === "verification" ||
-                        ctx.missingEnvironmentRole?.() === "Verification",
-                    ),
-                  }
-                : isCodexFailureCode(failure)
-                  ? { next: codexFailureActions[failure] }
-                  : (failure === "invalid-commit-subject" ||
-                        failure === "secret-test-required" ||
-                        failure === "env-build-failed" ||
-                        isInstructionLayerCode(failure)) &&
-                      next
-                    ? { next }
-                    : {}),
-      ...(observed.revision === undefined
-        ? {}
-        : { revision: observed.revision }),
-      ...readClaudeRunMetrics(observed),
-      ...(observed.maxTurns !== undefined && { maxTurns: observed.maxTurns }),
-      tokens: mode === "verification" ? 0 : (observed.tokens ?? null),
-      usage:
-        mode === "verification"
-          ? emptyTokenUsage
-          : (observed.usage ??
-            (observed.tokens === 0 ? emptyTokenUsage : "unavailable")),
-      ...(observed.invocationId && observed.invocationId !== executionId
-        ? { invocationId: observed.invocationId }
-        : {}),
-    },
-  );
+  const status = timedOut ? "timed-out" : failure ? "failed" : "succeeded";
+  const result = {
+    ...completion?.result,
+    ...(preflightViolations && { rejectedPaths: preflightViolations }),
+    ...(actorFailure && { failure: actorFailure }),
+    ...(failure ? { code: failure } : {}),
+    ...(errorClass &&
+      (failure === "candidate-failed" || failure === "host-error") && {
+        errorClass,
+      }),
+    ...(failure === "unsafe-input-symlink"
+      ? { next: unsafeInputSymlinkNext }
+      : failure === "no-changes"
+        ? { next: workerNoChangesReason }
+        : failure === "needs-scope"
+          ? { next: workerNeedsScopeReason }
+          : failure === "env-update-disabled"
+            ? { next: environmentUpdateDisabledReason }
+            : failure === "env-missing"
+              ? {
+                  next: environmentMissingReason(
+                    mode === "verification" ||
+                      ctx.missingEnvironmentRole?.() === "Verification",
+                  ),
+                }
+              : isCodexFailureCode(failure)
+                ? { next: codexFailureActions[failure] }
+                : (failure === "invalid-commit-subject" ||
+                      failure === "secret-test-required" ||
+                      failure === "env-build-failed" ||
+                      isInstructionLayerCode(failure)) &&
+                    next
+                  ? { next }
+                  : {}),
+    ...(observed.revision === undefined ? {} : { revision: observed.revision }),
+    ...readClaudeRunMetrics(observed),
+    ...(observed.maxTurns !== undefined && { maxTurns: observed.maxTurns }),
+    tokens: mode === "verification" ? 0 : (observed.tokens ?? null),
+    usage:
+      mode === "verification"
+        ? emptyTokenUsage
+        : (observed.usage ??
+          (observed.tokens === 0 ? emptyTokenUsage : "unavailable")),
+    ...(observed.invocationId && observed.invocationId !== executionId
+      ? { invocationId: observed.invocationId }
+      : {}),
+  };
+  for (let backoff = 250, remaining = 30_000; ; backoff *= 2) {
+    try {
+      store.finishExecution(executionId, status, result);
+      break;
+    } catch (error) {
+      if (!ctx.v2 || !(error instanceof GoalBranchChangeInProgressError))
+        throw error;
+      if (remaining === 0) {
+        failure = error.code;
+        await store.failExecutionAfterGoalBranchChange(executionId, {
+          ...result,
+          code: failure,
+        });
+        completion = undefined;
+        break;
+      }
+      const wait = Math.min(backoff, remaining);
+      await (ctx.finishRetryDelay ?? delay)(wait);
+      remaining -= wait;
+    }
+  }
   return {
     executionId,
     actorFailure,
@@ -1912,7 +1937,7 @@ export async function assessCandidateScope(
   pin: PinnedCandidate,
   changes: readonly ScopeChange[],
   scan: CredentialScanner = builtInCredentialScanner,
-  opts?: { v2: true },
+  opts?: { v2: true; rebased?: true },
 ) {
   const {
     id: taskId,

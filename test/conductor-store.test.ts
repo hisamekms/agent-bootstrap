@@ -546,7 +546,7 @@ test("v2 holds and Goals whose Tasks are all withdrawn appear in operator attent
       .length,
     3,
   );
-  store.resumeV2Task(held.first.id, 1);
+  store.resumeV2Task(held.first.id, 1, "operator-ui");
   assert.ok(rows(true).every(({ goalId }) => goalId !== held.id));
 });
 

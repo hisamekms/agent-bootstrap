@@ -1,3 +1,9 @@
+import { v2VerificationDigest } from "../../src/local-orchestrator/tasks.ts";
+import {
+  requireV2Publish,
+  TaskPublisher,
+  taskPublishGit,
+} from "../../src/publish/tasks.ts";
 import {
   DEFAULT_GUEST_OUTPUT_MODE,
   pruneGuestOutput,
@@ -356,6 +362,12 @@ async function launchConcierge(
     layers,
   );
   const volumeShell = flags.volumeShell;
+  if (!volumeShell)
+    requireV2Publish(
+      layers.config.workflow === "v2",
+      layers.config.verification,
+      effective.config.publish,
+    );
   const auth: ClaudeCodeAuth =
     effective.auth === "external"
       ? { mode: "external" }
@@ -529,6 +541,8 @@ async function launchConcierge(
   let research: ResearchService | undefined;
   let readLiveBase: (() => Promise<string>) | undefined;
   let publisher: GoalPublisher | undefined;
+  let taskPublisher: TaskPublisher | undefined;
+  let wakeConductor: (() => void) | undefined;
   let observed: Awaited<ReturnType<typeof createObservedHost>> | undefined;
   const sessionIds: string[] = [];
   async function exportSessionAudit(ids: readonly string[]) {
@@ -586,6 +600,12 @@ async function launchConcierge(
       );
     store?.recoverInterruptedV2Executions();
     store?.configureWorkflow(layers.config.workflow ?? "v1");
+    if (store && layers.config.workflow !== "v2")
+      store.holdSuspendedV2Tasks(
+        effective.config.publish?.enabled && !verificationConfig
+          ? "verification-unconfigured"
+          : "publish-disabled",
+      );
     if (workplace && store) recordWorkplaceCheckConfiguration(store, layers);
     console.log(`Audit database ${displayedAuditPath}`);
     if (!volumeShell && !workplace)
@@ -750,6 +770,44 @@ async function launchConcierge(
           }).review?.humanPaths ?? [],
       ),
     );
+    function readVerification() {
+      const current = loadConfig(
+        { ...process.env, MSB_HOME: home },
+        configDirectory,
+      ).config.verification;
+      if (current?.steps) verificationStepsSeen = true;
+      // Legacy single-command sessions keep their startup command.
+      const verification =
+        layers.config.workflow === "v2" || verificationStepsSeen
+          ? current
+          : verificationConfig;
+      if (!verification) return;
+      if (!profiles.has(verification.profile))
+        throw new Error(
+          "The profile lock must include the configured Verification profile",
+        );
+      return configuredVerification(verification);
+    }
+    store.configureV2MergeVersions(
+      () => {
+        const current = loadConfig(
+          { ...process.env, MSB_HOME: home },
+          configDirectory,
+        );
+        const verification = current.config.verification;
+        if (!verification) return { checkVersion: null };
+        const verificationVersion = v2VerificationDigest(
+          configuredVerification(verification),
+        );
+        return {
+          checkVersion: resolvedChecks(current)?.digest ?? verificationVersion,
+          verificationVersion,
+        };
+      },
+      () =>
+        loadConfig({ ...process.env, MSB_HOME: home }, configDirectory).config
+          .publish?.autoMerge,
+    );
     const publishProvider = githubGh(repoRoot, target.env, undefined, scan);
     publisher = new GoalPublisher(
       store,
@@ -760,9 +818,21 @@ async function launchConcierge(
       scan,
       effective.config.commits,
     );
+    taskPublisher = new TaskPublisher({
+      store,
+      directory,
+      provider: publishProvider,
+      git: taskPublishGit(directory, repoRoot),
+      ...(effective.config.publish && { config: effective.config.publish }),
+      ...(effective.config.commits && { commits: effective.config.commits }),
+      ...(scan && { scan }),
+      wakeConductor: () => wakeConductor?.(),
+      onError: () => console.error("task-publisher-cycle-failed"),
+    });
     const apiOptions = {
       store,
       publisher,
+      taskPublisher,
       stateDirectory: directory,
       localConfigFile: join(configDirectory, "local.json"),
       target: repoRoot,
@@ -856,23 +926,7 @@ async function launchConcierge(
             loadConfig({ ...process.env, MSB_HOME: home }, configDirectory)
               .config.hostChecks ?? [],
           ...(!volumeShell && {
-            readVerification() {
-              const current = loadConfig(
-                { ...process.env, MSB_HOME: home },
-                configDirectory,
-              ).config.verification;
-              if (current?.steps) verificationStepsSeen = true;
-              // Single-command sessions keep their startup command.
-              const verification = verificationStepsSeen
-                ? current
-                : verificationConfig;
-              if (!verification) return;
-              if (!profiles.has(verification.profile))
-                throw new Error(
-                  "The profile lock must include the configured Verification profile",
-                );
-              return configuredVerification(verification);
-            },
+            readVerification,
           }),
           baseImage,
           conciergeProfile,
@@ -933,6 +987,10 @@ async function launchConcierge(
           },
           repoRoot,
           target,
+          registerConductorWake(wake) {
+            wakeConductor = wake;
+          },
+          wakeTaskPublisher: () => taskPublisher?.wake(),
           onLiveBase(current) {
             readLiveBase = current;
           },
@@ -948,6 +1006,7 @@ async function launchConcierge(
     if (workplace) {
       workplace.signal.throwIfAborted();
       publisher.start(workplace.signal);
+      taskPublisher.start(workplace.signal);
       result = await runRecyclingWorkplace(
         {
           ...apiOptions,
@@ -1002,6 +1061,7 @@ async function launchConcierge(
       process.on("SIGTERM", terminate);
       if (directStop) process.on("SIGHUP", hangup);
       publisher.start();
+      taskPublisher.start();
       result = await launchSession(
         directStop ? { signal: directStop.signal } : undefined,
       );
@@ -1028,6 +1088,7 @@ async function launchConcierge(
     const closed = await Promise.allSettled([
       Promise.resolve().then(() => operator?.close()),
       Promise.resolve().then(() => publisher?.stop()),
+      Promise.resolve().then(() => taskPublisher?.stop()),
       researchClosed,
       continueClosing.then(() => observed?.close()),
       continueClosing.then(() => telemetry.shutdown()),

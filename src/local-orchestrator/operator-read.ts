@@ -2078,13 +2078,16 @@ export function operatorTask(
   const pr = store.goalPublishRecord(goalId)?.pr;
   const taskIntegrationProposal = task.content.policies?.integration;
   const retryBeyondLimit = taskRetryOverride(store, task, goal);
+  const workflow = store.v2TaskOperatorView(id);
   const canChange =
+    !workflow &&
     (task.status === "registered" || task.status === "failed") &&
     taskChangeAllowed(store, goal);
   return {
     ...taskSummary(store, task, context, undefined, waitingForGoals),
     goalId,
     goalRef: goal.ref,
+    ...(workflow && { workflow }),
     canRetry: canRetryTask(task) && goal.status !== "cancelled",
     canWithdraw: canChange,
     canSupersede: canChange,

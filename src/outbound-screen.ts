@@ -83,6 +83,15 @@ const compactTokenPatterns = [
     /-----BEGIN(?:[A-Z0-9]+)?PRIVATEKEY-----(?:(?:MII|b3BlbnNzaC1rZXktdjE)[A-Za-z0-9+/]{13,}|[A-Za-z0-9+/]{16,}={0,2}-----END(?:[A-Z0-9]+)?PRIVATEKEY-----)/,
   ],
 ] as const;
+/** Recognize explicit credential formats in an already bounded text source. */
+export function containsCredentialToken(text: string): boolean {
+  return [
+    ...distinctiveTokenPatterns,
+    ...tokenPatterns,
+    ...compactTokenPatterns,
+  ].some(([, pattern]) => pattern.test(text));
+}
+
 export const OUTBOUND_CREDENTIAL_RULES: readonly string[] = Object.freeze([
   ...new Set([
     ...[

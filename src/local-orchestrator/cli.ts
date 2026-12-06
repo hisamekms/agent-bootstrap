@@ -1,3 +1,5 @@
+import { v2VerificationDigest } from "./tasks.ts";
+import { configuredVerification } from "./verification.ts";
 import { guestOutputForOperator } from "../guest-output.ts";
 import { isInstructionLayerCode } from "../instruction-layers.ts";
 import { isBunProfile } from "../sandbox-profiles.ts";
@@ -10,6 +12,7 @@ import {
   goalPrOpenGuidance,
   goalPublishConfirmation,
 } from "../publish/protocol.ts";
+import { taskReviewAction } from "./operator-api.ts";
 import { GoalPublisher } from "../publish/goals.ts";
 import { githubGh } from "../publish/github-gh.ts";
 import {
@@ -38,7 +41,12 @@ import {
   SCOPE_GROWTH_MODES,
   type ScopeGrowthMode,
 } from "./scope-growth-settings.ts";
-import { loadConfig, mergeConfig, readLayer } from "../config/layers.ts";
+import {
+  loadConfig,
+  mergeConfig,
+  readLayer,
+  resolvedChecks,
+} from "../config/layers.ts";
 import { ConfigError } from "../config/messages.ts";
 import {
   configuredCredentialScanner,
@@ -48,6 +56,7 @@ import {
 import { readPathViolations, type PathViolation } from "./path-violations.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
 import { readFileSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   PROFILE_LOCK_PATH,
@@ -143,6 +152,9 @@ const usage = `Usage: bun run src/local-orchestrator/cli.ts [--db <path>] [--tar
   status
   inbox [--all] [--json]
   watch
+  task-review <taskId> <approve|withdraw|accept-merged|close-as-withdrawn>
+  task-review <taskId> revise --note-file <path>
+  task-resume <taskId>
   retry-task <taskId>  (up to ${MAX_TASK_RETRIES} regular retries per Task)
   update-goal-base <goalId>
   discard-goal <goalId>
@@ -174,6 +186,18 @@ type Command =
   | AnalysisCommand
   | { kind: "proposals"; status?: ProposalStatus }
   | { kind: "show"; id: string }
+  | { kind: "task-resume"; id: string }
+  | {
+      kind: "task-review";
+      id: string;
+      action:
+        | "approve"
+        | "revise"
+        | "withdraw"
+        | "accept-merged"
+        | "close-as-withdrawn";
+      noteFile?: string;
+    }
   | {
       kind:
         | "show-execution"
@@ -293,6 +317,25 @@ function parseCommand([kind, ...args]: readonly string[]): Command {
       if (args.length === 2 && args[0] === "--status")
         return { kind, status: oneOf(args[1], statuses) };
       break;
+    case "task-review": {
+      const action = oneOf(args[1], [
+        "approve",
+        "revise",
+        "withdraw",
+        "accept-merged",
+        "close-as-withdrawn",
+      ] as const);
+      if (action === "revise") {
+        if (args.length !== 4 || args[2] !== "--note-file" || !args[3]) break;
+      } else if (args.length !== 2) break;
+      return {
+        kind,
+        id: identifier(args[0]),
+        action,
+        ...(action === "revise" && { noteFile: args[3]! }),
+      };
+    }
+    case "task-resume":
     case "show":
     case "show-execution":
     case "retry-task":
@@ -750,6 +793,47 @@ async function execute(
       io.stdout.write(`Exported ${branch} into the operator checkout.\n`);
       return 0;
     }
+    case "task-review":
+    case "task-resume": {
+      const state = store.v2TaskOperatorView(command.id);
+      if (!state) return refuse(io, "not-found");
+      const action = command.kind === "task-review" ? command.action : "resume";
+      await writeCheckedJson({ action, ...state });
+      const phrase = `task-${action} ${command.id} ${state.revision}`;
+      if ((await io.prompt(`Type "${phrase}" to confirm: `)) !== phrase)
+        return refuse(io, "Confirmation did not match. Operation cancelled.");
+      let note: string | undefined;
+      if (command.kind === "task-review" && command.noteFile) {
+        try {
+          await using file = await open(command.noteFile, "r");
+          const stat = await file.stat();
+          if (!stat.isFile() || stat.size > 8000)
+            return refuse(io, "retry-note-invalid");
+          const bytes = Buffer.alloc(8001);
+          const { bytesRead } = await file.read(bytes);
+          if (bytesRead > 8000) return refuse(io, "retry-note-invalid");
+          note = new TextDecoder("utf-8", { fatal: true }).decode(
+            bytes.subarray(0, bytesRead),
+          );
+        } catch {
+          return refuse(io, "retry-note-invalid");
+        }
+      }
+      const reply = await taskReviewAction(
+        store,
+        {
+          id: state.taskId,
+          revision: state.revision,
+          action,
+          ...(note !== undefined && { note }),
+        },
+        "cli",
+        scan,
+      );
+      if ("error" in reply) return refuse(io, reply.error.code);
+      await writeCheckedJson(reply.result);
+      return 0;
+    }
     case "retry-task": {
       const task = store.getTask(command.id);
       if (!task) return refuse(io, "Task was not found.");
@@ -920,6 +1004,7 @@ async function execute(
         }
         const task = store.getTask(command.id);
         if (task) {
+          const workflow = store.v2TaskOperatorView(task.id);
           const usage = store.taskUsage(task.id);
           const failure =
             task.status === "failed"
@@ -955,6 +1040,7 @@ async function execute(
             }
           await writeCheckedJson({
             ...task,
+            ...(workflow && { workflow }),
             ...usage,
             ...(hostChecks.length && { hostChecks }),
             ...(hostCheckJob && { hostCheckJob }),
@@ -1232,6 +1318,8 @@ export async function runCli(
       "policy-task",
       "reconcile",
       "retry-task",
+      "task-review",
+      "task-resume",
       "update-goal-base",
       "discard-goal",
       "export-goal-branch",
@@ -1330,6 +1418,20 @@ export async function runCli(
         );
       store.configureWorkflow(config.workflow ?? "v1");
       store.configureGoalPublishing(publishConfig);
+      store.configureV2MergeVersions(
+        () => {
+          if (!config.verification) return { checkVersion: null };
+          const verificationVersion = v2VerificationDigest(
+            configuredVerification(config.verification),
+          );
+          return {
+            checkVersion:
+              resolvedChecks({ config })?.digest ?? verificationVersion,
+            verificationVersion,
+          };
+        },
+        () => publishConfig?.autoMerge,
+      );
       const language = config.language?.output;
       const source = sources["language.output"];
       store.configureOutputLanguage(

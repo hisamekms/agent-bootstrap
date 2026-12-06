@@ -1,3 +1,4 @@
+import { requireV2Publish } from "../publish/tasks.ts";
 import { Conductor, conductorErrorCode } from "./conductor-runtime.ts";
 import type { ResolvedChecks } from "./checks.ts";
 import {
@@ -316,6 +317,8 @@ export interface ConciergeOptions {
   ) => void;
   readonly onTerminalReady?: () => void;
   readonly onTerminalEnded?: () => void;
+  readonly registerConductorWake?: (wake: (() => void) | undefined) => void;
+  readonly wakeTaskPublisher?: () => void;
   readonly onRunnerDrain?: (
     drain: Promise<void>,
     lifetimeExpired: boolean,
@@ -929,7 +932,7 @@ export async function startConcierge(
 ) {
   const { host, store, auth, install } = deps;
   const { config, baseImage, conciergeProfile } = deps;
-  const v2 = store.hasV2Workflow();
+  const v2 = config.workflow === "v2";
   const tryVmJobSlot = deps.hostCheckPaths?.tryJobSlot;
   if (v2 && !tryVmJobSlot)
     throw new ConfigError(
@@ -937,14 +940,17 @@ export async function startConcierge(
       "Workflow v2 requires a VM job slot provider.",
       "Start Concierge with a host that supplies a VM job slot.",
     );
-  if (
-    v2 &&
-    !(deps.readVerification ? deps.readVerification() : deps.verification)
-  )
-    throw new ConfigError(
-      "verification",
-      "Workflow v2 requires a verification suite.",
-      "Configure verification before starting the v2 workflow.",
+  requireV2Publish(
+    v2,
+    v2 && (deps.readVerification ? deps.readVerification() : deps.verification),
+    config.publish,
+  );
+  store.configureWorkflow(config.workflow ?? "v1");
+  if (!v2)
+    store.holdSuspendedV2Tasks(
+      config.publish?.enabled && !deps.verification && !deps.readVerification
+        ? "verification-unconfigured"
+        : "publish-disabled",
     );
   const state = userStateDirectory(options.target?.env ?? process.env);
   const conciergeVariable = requireConciergeSecretLaunch(
@@ -1394,6 +1400,7 @@ export async function startConcierge(
             const transitioned = store.hasV2Work() && (await conductor.tick());
             nextConductorTick = transitioned ? 0 : performance.now() + 15_000;
             drainRequested ||= transitioned;
+            if (transitioned) options.wakeTaskPublisher?.();
           } catch (error) {
             console.error(
               "concierge-conductor-tick-failed",
@@ -1414,6 +1421,12 @@ export async function startConcierge(
         },
       );
     };
+    if (conductor)
+      options.registerConductorWake?.(() => {
+        nextConductorTick = 0;
+        scheduleDrain();
+      });
+
     const inboxLayers: NonNullable<HostApiOptions["inboxLayers"]> = {
       current: (options) => base.resolvedLayers(options),
     };
@@ -1706,30 +1719,55 @@ export async function startConcierge(
             failure.error instanceof SandboxRuntimeError &&
             failure.error.cleanupFailed
           )));
-    if (v2 && drain) {
-      // Recovery treats an active Concierge session as the owner of live work.
-      options.onRunnerDrain?.(drain, code === "lifetime-expired");
-      drainError = await waitForDrain(drain);
-      if (drainError && !options.workplaceSignal)
-        cleanupErrors.push(drainError);
-    }
-    if (drainError === "concierge-drain-pending")
-      await cleanup("concierge-record-drain-pending-failed", () =>
-        store.recordConciergeDrainPending(sessionId),
-      );
-    else
-      await cleanup("concierge-end-session-failed", () =>
-        store.endSession(sessionId, {
-          mode,
-          status: recycled
+    options.registerConductorWake?.(undefined);
+    const endSession = (drainFailed = false) =>
+      store.endSession(sessionId, {
+        mode,
+        status: drainFailed
+          ? "failed"
+          : recycled
             ? "cancelled"
             : !failure && outcome === "ok" && exitCode === 0
               ? "succeeded"
               : "failed",
-          exitCode,
-          ...(recycled ? { code: "recycled" } : code ? { code } : {}),
-        }),
+        exitCode,
+        ...(drainFailed
+          ? { code: "concierge-drain-failed" }
+          : recycled
+            ? { code: "recycled" }
+            : code
+              ? { code }
+              : {}),
+      });
+    const v2DrainCleanup =
+      v2 && drain ? Promise.withResolvers<void>() : undefined;
+    if (v2DrainCleanup && drain) {
+      // The active session owns the execution until the drain and its closing audit settle.
+      options.onRunnerDrain?.(
+        v2DrainCleanup.promise,
+        code === "lifetime-expired",
       );
+      drainError = await waitForDrain(drain);
+      if (drainError && !options.workplaceSignal)
+        cleanupErrors.push(drainError);
+    }
+    if (drain && drainError === "concierge-drain-pending") {
+      await cleanup("concierge-record-drain-pending-failed", () =>
+        store.recordConciergeDrainPending(sessionId),
+      );
+      void drain
+        .then(
+          () => endSession(),
+          () => endSession(true),
+        )
+        .catch(() => console.error("concierge-end-session-failed"))
+        .finally(() => v2DrainCleanup?.resolve());
+    } else {
+      await cleanup("concierge-end-session-failed", () =>
+        endSession(drainError === "concierge-drain-failed"),
+      );
+      v2DrainCleanup?.resolve();
+    }
     const closing = cleanup("concierge-close-api-failed", () =>
       server?.close(),
     );

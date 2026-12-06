@@ -244,7 +244,13 @@ type WorkflowEvent =
   | "check.run-finished"
   | "task.verification-pinned"
   | "task.stage-started"
-  | "task.stage-changed";
+  | "task.stage-changed"
+  | "task.operator-action"
+  | "task.publish-authorized"
+  | "task.publish-result"
+  | "task.publish-ready"
+  | "task.merge-ready"
+  | "task.base-updated";
 
 export interface WorkflowAudit {
   at: string;
@@ -285,7 +291,7 @@ export function goalWorkflow(db: Connection, goalId: string): Workflow {
 }
 
 // Interim rule. PR 5 replaces it with an explicit "complete" decision that
-// accounts for pending proposals and Goals whose Tasks were all withdrawn.
+// verifies evidence for every acceptance criterion.
 export function completeV2Goal(
   db: Connection,
   audit: WorkflowAudit,
@@ -298,6 +304,8 @@ export function completeV2Goal(
     JOIN goal_workflows AS w ON w.goal_id = g.id AND w.workflow = 'v2'
     WHERE g.id = ?1 AND g.status = 'active'
       AND EXISTS (SELECT 1 FROM task_stages WHERE goal_id = ?1 AND stage = 'done')
+      AND NOT EXISTS (SELECT 1 FROM proposals WHERE kind = 'task' AND status = 'pending'
+        AND json_extract(content_json, '$.goalId') = ?1)
       AND NOT EXISTS (
         SELECT 1 FROM task_stages WHERE goal_id = ?1 AND stage NOT IN (${terminalStageList})
       )`,
@@ -717,6 +725,122 @@ export function v2Task(db: Connection, taskId: string): V2Task | null {
     FROM task_stages WHERE task_id = ?`,
     )
     .get(taskId);
+}
+
+export function v2PublishReady(db: Connection, state: V2Task): boolean {
+  return !!db
+    .query(
+      `SELECT 1 FROM events WHERE subject_id = ? AND kind = 'task.publish-ready'
+     AND json_extract(data, '$.head') = ? AND json_extract(data, '$.base') = ?
+     AND json_extract(data, '$.number') = ? AND json_extract(data, '$.journalAttempt') = ?
+     AND json_extract(data, '$.checkVersion') IS ?`,
+    )
+    .get(
+      state.taskId,
+      state.candidateCommit,
+      state.baseMainCommit,
+      state.prNumber,
+      state.journalAttempt,
+      state.checkDigest,
+    );
+}
+
+export function v2HeldMerge(db: Connection, state: V2Task) {
+  if (state.holdReason !== "merged-unbound") return null;
+  return db
+    .query<{
+      number: number;
+      head: string;
+      mergeCommit: string | null;
+      mergeBase: string | null;
+      main: string | null;
+      detail: string;
+    }>(
+      `SELECT json_extract(data, '$.number') AS number,
+      json_extract(data, '$.head') AS head,
+      json_extract(data, '$.mergeCommit') AS mergeCommit,
+      json_extract(data, '$.mergeBase') AS mergeBase,
+      json_extract(data, '$.main') AS main,
+      json_extract(data, '$.detail') AS detail
+    FROM events WHERE subject_id = ? AND kind = 'task.publish-result'
+      AND json_extract(data, '$.step') = 'observe-merge'
+      AND json_extract(data, '$.state') = 'merged'
+      AND json_extract(data, '$.heldRevision') = ?
+      AND json_extract(data, '$.number') = ?
+    ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get(state.taskId, state.revision, state.prNumber);
+}
+
+export function v2PlannedVerificationDigest(db: Connection, taskId: string) {
+  return db
+    .query<{ digest: string }>(
+      `SELECT json_extract(data, '$.verificationDigest') AS digest
+     FROM events WHERE subject_kind = 'task' AND subject_id = ?
+       AND kind = 'task.verification-pinned' ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get(taskId)?.digest;
+}
+
+export function v2ChecksCurrent(
+  db: Connection,
+  state: V2Task,
+  versions: { checkVersion: string | null; verificationVersion?: string },
+) {
+  return (
+    !!versions.checkVersion &&
+    versions.checkVersion === state.checkDigest &&
+    (versions.verificationVersion === undefined ||
+      versions.verificationVersion ===
+        v2PlannedVerificationDigest(db, state.taskId))
+  );
+}
+
+export function v2MergeApproval(
+  db: Connection,
+  state: V2Task,
+  versions: {
+    checkVersion: string | null;
+    verificationVersion?: string;
+    reviewRulesVersion: string;
+  },
+) {
+  if (
+    state.stage !== "merge-queue" ||
+    !state.prNumber ||
+    !v2ChecksCurrent(db, state, versions)
+  )
+    return null;
+  return db
+    .query<{ id: string; ready: number }>(
+      `SELECT a.id, EXISTS (
+       SELECT 1 FROM events r WHERE r.subject_id = a.subject_id
+        AND r.kind = 'task.merge-ready' AND json_extract(r.data, '$.approvalId') = a.id
+     ) AS ready FROM events a
+     WHERE a.subject_id = ? AND a.kind = 'task.operator-action'
+       AND json_extract(a.data, '$.action') = 'approve'
+       AND json_extract(a.data, '$.answerer.kind') = 'human'
+       AND json_extract(a.data, '$.head') = ?
+       AND json_extract(a.data, '$.base') = ?
+       AND json_extract(a.data, '$.prNumber') = ?
+       AND json_extract(a.data, '$.journalAttempt') = ?
+       AND json_extract(a.data, '$.checkVersion') = ?
+       AND json_extract(a.data, '$.reviewRulesVersion') = ?
+       AND a.rowid = (
+         SELECT max(rowid) FROM events WHERE subject_id = a.subject_id
+           AND kind = 'task.operator-action' AND json_extract(data, '$.action') = 'approve'
+       )
+     LIMIT 1`,
+    )
+    .get(
+      state.taskId,
+      state.candidateCommit,
+      state.baseMainCommit,
+      state.prNumber,
+      state.journalAttempt,
+      versions.checkVersion,
+      versions.reviewRulesVersion,
+    );
 }
 
 function firstV2Tasks() {

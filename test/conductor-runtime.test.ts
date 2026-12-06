@@ -1,3 +1,5 @@
+import { GoalBranchChangeInProgressError } from "../src/local-orchestrator/store.ts";
+import { WorkerNeedsScopeError } from "../src/reviewed-integration.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
@@ -44,6 +46,7 @@ type Options = {
   stopAfterResolve?: boolean;
   clock?: () => number;
   rejectionEvidence?: Uint8Array;
+  finishRetryDelay?: (ms: number) => Promise<unknown>;
 };
 
 function fixture(options: Options = {}) {
@@ -92,6 +95,9 @@ function fixture(options: Options = {}) {
       canContinue: () => canContinue,
       onTaskError: (taskId, code) => errors.push({ taskId, code }),
       ...(options.clock && { clock: options.clock }),
+      ...(options.finishRetryDelay && {
+        finishRetryDelay: options.finishRetryDelay,
+      }),
       readChecks: () =>
         options.resolvedChecksDigest
           ? { digest: options.resolvedChecksDigest, protectedPaths: [] }
@@ -844,7 +850,7 @@ test("a persistent Task error holds only that Task and leaves another Goal runna
   assert.equal(f.stageEvents().at(-1)?.reason, "missing-v2-base");
   assert.equal(store.v2Task(second.id)?.stage, "implement");
 
-  store.resumeV2Task(f.taskId, f.stage().revision);
+  store.resumeV2Task(f.taskId, f.stage().revision, "operator-ui");
   assert.equal(await conductor.tick(), true);
   assert.equal(f.stage().holdReason, "conductor-error");
   assert.equal(store.v2Task(second.id)?.stage, "check");
@@ -994,7 +1000,11 @@ for (const { stage, hold, ticks, action, after } of [
     assert.equal(f.stage().stage, stage);
     assert.equal(f.calls.filter((call) => call === action).length, 1);
     const before = f.stage();
-    const resumed = f.store.resumeV2Task(f.taskId, before.revision)!;
+    const resumed = f.store.resumeV2Task(
+      f.taskId,
+      before.revision,
+      "operator-ui",
+    )!;
     assert.equal(resumed.journalAttempt, before.journalAttempt + 1);
     assert.equal(resumed.candidateCommit, before.candidateCommit);
     assert.equal(resumed.candidateDigest, before.candidateDigest);
@@ -1037,4 +1047,67 @@ test("recovery pins a completed resolve without running it again", async () => {
   assert.equal(f.stage().stage, "check");
   assert.equal(f.calls.filter((call) => call === "resolve").length, 1);
   assert.equal(f.calls.filter((call) => call === "worker").length, 1);
+});
+
+test("v2 Executor retries a busy execution finish and leaves a completed execution", async () => {
+  const delays: number[] = [];
+  using f = fixture({
+    finishRetryDelay: async (ms) => {
+      delays.push(ms);
+    },
+  });
+  const conductor = f.conductor();
+  await conductor.tick();
+  const finish = f.store.finishExecution.bind(f.store);
+  let attempts = 0;
+  f.store.finishExecution = (...args) => {
+    if (attempts++ < 2) throw new GoalBranchChangeInProgressError();
+    return finish(...args);
+  };
+  await conductor.tick();
+  assert.equal(attempts, 3);
+  assert.deepEqual(delays, [250, 500]);
+  assert.equal(f.stage().stage, "check");
+  assert.equal(f.store.recentTaskExecutions(f.taskId)[0]?.status, "succeeded");
+});
+
+test("v2 Executor exhausts the branch-write retry budget and records a failed execution", async () => {
+  const delays: number[] = [];
+  using f = fixture({
+    finishRetryDelay: async (ms) => {
+      delays.push(ms);
+    },
+  });
+  const conductor = f.conductor();
+  await conductor.tick();
+  f.store.finishExecution = () => {
+    throw new GoalBranchChangeInProgressError();
+  };
+  await conductor.tick();
+  assert.deepEqual(delays, [250, 500, 1000, 2000, 4000, 8000, 14_250]);
+  const code = new GoalBranchChangeInProgressError().code;
+  assert.equal(f.stage().holdReason, code);
+  assert.partialDeepStrictEqual(f.store.recentTaskExecutions(f.taskId)[0], {
+    status: "failed",
+    result: { code },
+  });
+});
+
+test("v2 holds when the scope request evidence cannot be recorded", async () => {
+  using f = fixture({
+    workerError: new WorkerNeedsScopeError({
+      paths: ["docs/another.md"],
+      reasonDigest: digest,
+      reasonBytes: 30,
+    }),
+  });
+  const conductor = f.conductor();
+  await conductor.tick();
+  f.store.recordTaskScopeRequest = () => false;
+  await conductor.tick();
+  assert.equal(f.stage().holdReason, "scope-request-unrecorded");
+  assert.partialDeepStrictEqual(f.store.recentTaskExecutions(f.taskId)[0], {
+    status: "failed",
+    result: { code: "scope-request-unrecorded" },
+  });
 });

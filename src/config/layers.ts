@@ -798,9 +798,8 @@ function validateWorkflow(settings: object, layer: Layer, next: ConfigFix) {
   if (layer !== "local")
     invalid("workflow", "Allowed only in private local.json.", next);
   const { workflow } = settings as { workflow: unknown };
-  if (workflow === "v2")
-    invalid("workflow", "workflow v2 is not available in this build", next);
-  if (workflow !== "v1") invalid("workflow", 'Expected "v1" or "v2".', next);
+  if (workflow !== "v1" && workflow !== "v2")
+    invalid("workflow", 'Expected "v1" or "v2".', next);
 }
 
 export function parseConfig(
