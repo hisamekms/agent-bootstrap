@@ -1515,15 +1515,141 @@ test("audits oversized research output, including its plain text reply", async (
   });
 });
 
-test("get_inbox rejects an oversized final envelope", async (t) => {
-  const { apiCalls, connectInMemory } = hostFixture(t);
+function failureInboxFixture(t: TestContext) {
+  const fixture = hostFixture(t);
+  const { store, options } = fixture;
+  const { sessionId } = options;
+  store.recordConciergeActionsSetting(["recovery"]);
+  const goal = store.proposeGoal(goalContent, { kind: "operator" });
+  const { goalId } = store.decide(goal.id, {
+    digest: goal.digest,
+    decision: "approve",
+    answerer: { kind: "human" },
+  });
+  assert.ok(goalId);
+  store.recordGoalCommit(goalId, "a".repeat(40), "base");
+  const task = store.proposeTask({ ...taskContent, goalId }, { kind: "host" });
+  assert.equal(task.status, "registered");
+  assert.ok(store.claimTask(task.taskId));
+  store.failTask(task.taskId, "no-changes");
+  const taskFailureSignal = "a".repeat(32);
+  store.recordConciergeTaskFailureSignal(
+    sessionId,
+    taskFailureSignal,
+    "pending",
+    undefined,
+    "monitor",
+  );
+  const notice = store.conciergeTaskFailureNotice(sessionId, taskFailureSignal);
+  assert.ok(notice);
+  const monitorCalls: string[] = [];
+  const until = "2026-12-01T15:25:00.000Z";
+  const monitor = {
+    acknowledge(ready: string) {
+      monitorCalls.push(ready);
+      return { armedUntil: until };
+    },
+    delivered() {
+      monitorCalls.push("delivered");
+    },
+  };
+  const deliveries = () =>
+    store
+      .listEvents({ subjectId: sessionId, limit: 50 })
+      .filter(
+        ({ kind, data }) =>
+          kind === "concierge.task-failure-signal" &&
+          (data as { outcome?: string }).outcome === "delivered",
+      );
+  const args = { taskFailureSignal, monitor: `${"b".repeat(32)}-1796137200` };
+  return { ...fixture, args, monitor, monitorCalls, until, notice, deliveries };
+}
+
+function inboxRows(
+  store: HostApiOptions["store"],
+  modelTexts: readonly string[],
+) {
+  const [row] = store.inboxRows(false, "2020-01-01T00:00:00.000Z", false, 20);
+  assert.ok(row);
+  const rows = modelTexts.map((modelText, index) => ({
+    ...row,
+    kind: "goal-dependency-cancelled" as const,
+    id: `inbox-fixture-${index}`,
+    modelText,
+  }));
+  store.inboxRows = () => rows;
+  return rows;
+}
+
+test("get_inbox fits an ordered prefix and delivers its failure notice once", async (t) => {
+  const {
+    args,
+    monitor,
+    monitorCalls,
+    until,
+    notice,
+    deliveries,
+    store,
+    connectInMemory,
+  } = failureInboxFixture(t);
+  const rows = inboxRows(
+    store,
+    Array.from({ length: 100 }, () => "界".repeat(400)),
+  );
+  const base = "b".repeat(40);
+  const layers = assembleInstructionLayers({
+    role: "Concierge",
+    base,
+    invariants: PRODUCT_INVARIANTS,
+    agents: { state: "absent" },
+    roleFile: { state: "absent" },
+  });
+  const handoffDue = {
+    reason: "workplace-stop",
+    deadline: "2026-12-01T15:00:00.000Z",
+  } as const;
   const client = connectInMemory({
+    monitor,
+    inboxLayers: { current: () => ({ base, ...layers }) },
+    memoryHandoffDue: () => handoffDue,
+  });
+  const { isError, data } = await client.call("get_inbox", args);
+  assert.equal(isError, false);
+  assert.ok(
+    Buffer.byteLength(JSON.stringify(data)) <= CONCIERGE_RESPONSE_BUDGET_BYTES,
+  );
+  assert.ok(data.items.length > 0 && data.items.length < rows.length);
+  assert.deepEqual(
+    data.items.map(({ id }: { id: string }) => id),
+    rows.slice(0, data.items.length).map(({ id }) => id),
+  );
+  assert.partialDeepStrictEqual(data, {
+    itemsTruncated: true,
+    itemsOmitted: rows.length - data.items.length,
+    instructionLayers: { commit: base, digest: layers.digest },
+    memory: { handoff: null, handoffDue },
+    taskFailures: notice,
+    monitor: { armed: true, until },
+  });
+  assert.deepEqual(monitorCalls, [args.monitor, "delivered"]);
+  assert.equal(deliveries().length, 1);
+  const next = await client.call("get_inbox", args);
+  assert.equal(next.isError, false);
+  assert.equal(Object.hasOwn(next.data, "taskFailures"), false);
+  assert.equal(deliveries().length, 1);
+});
+
+test("get_inbox rejects an oversized final envelope before acknowledging or delivering", async (t) => {
+  const { args, monitor, monitorCalls, deliveries, apiCalls, connectInMemory } =
+    failureInboxFixture(t);
+  const client = connectInMemory({
+    monitor,
     memoryHandoffDue: () => ({
       reason: "workplace-stop",
       deadline: "界".repeat(35_000),
     }),
   });
-  assert.partialDeepStrictEqual(await client.call("get_inbox"), {
+  assert.partialDeepStrictEqual(await client.call("get_inbox", args), {
     isError: true,
     data: { code: "response-too-large" },
   });
@@ -1532,6 +1658,101 @@ test("get_inbox rejects an oversized final envelope", async (t) => {
     code: "response-too-large",
     outcome: "error",
   });
+  assert.deepEqual(monitorCalls, []);
+  assert.equal(deliveries().length, 0);
+});
+
+test("get_inbox withholds credential-bearing items and keeps lifecycle fields", async (t) => {
+  const {
+    args,
+    monitor,
+    monitorCalls,
+    until,
+    notice,
+    deliveries,
+    store,
+    connectInMemory,
+  } = failureInboxFixture(t);
+  inboxRows(store, ["fixture credential"]);
+  const handoffDue = {
+    reason: "workplace-stop",
+    deadline: "2026-12-01T15:00:00.000Z",
+  } as const;
+  const client = connectInMemory({
+    monitor,
+    memoryHandoffDue: () => handoffDue,
+    async scan(text) {
+      if (String(text).includes("fixture credential"))
+        throw new ClaudeRunError("credential-leak");
+    },
+  });
+  const { isError, data } = await client.call("get_inbox", args);
+  assert.equal(isError, false);
+  assert.partialDeepStrictEqual(data, {
+    items: { withheld: true },
+    instructionLayers: { error: "instruction-layer-unreadable" },
+    memory: { handoff: null, handoffDue },
+    taskFailures: notice,
+    monitor: { armed: true, until },
+  });
+  assert.deepEqual(monitorCalls, [args.monitor, "delivered"]);
+  assert.equal(deliveries().length, 1);
+});
+
+test("get_inbox screens the failure notice and leaves a withheld notice unread", async (t) => {
+  const {
+    args,
+    monitor,
+    monitorCalls,
+    deliveries,
+    store,
+    options,
+    notice,
+    connectInMemory,
+  } = failureInboxFixture(t);
+  const client = connectInMemory({
+    monitor,
+    async scan(text) {
+      if (String(text).includes(args.taskFailureSignal))
+        throw new ClaudeRunError("credential-leak");
+    },
+  });
+  const { isError, data } = await client.call("get_inbox", {
+    taskFailureSignal: args.taskFailureSignal,
+  });
+  assert.equal(isError, false);
+  assert.deepEqual(data.taskFailures, { withheld: true });
+  assert.ok(data.items.length > 0);
+  assert.deepEqual(monitorCalls, []);
+  assert.equal(deliveries().length, 0);
+  assert.deepEqual(
+    store.conciergeTaskFailureNotice(options.sessionId, args.taskFailureSignal),
+    notice,
+  );
+});
+
+test("get_inbox does not take a notice that changes during screening", async (t) => {
+  const { args, deliveries, store, options, notice, connectInMemory } =
+    failureInboxFixture(t);
+  let retried = false;
+  const client = connectInMemory({
+    async scan(text) {
+      if (retried || !String(text).includes(args.taskFailureSignal)) return;
+      retried = true;
+      store.retryTask(notice.tasks[0]!.id, 0);
+    },
+  });
+  const { isError, data } = await client.call("get_inbox", {
+    taskFailureSignal: args.taskFailureSignal,
+  });
+  assert.equal(isError, false);
+  assert.equal(retried, true);
+  assert.deepEqual(data.taskFailures, { error: "read-failed" });
+  assert.equal(deliveries().length, 0);
+  assert.deepEqual(
+    store.conciergeTaskFailureNotice(options.sessionId, args.taskFailureSignal),
+    { signalId: args.taskFailureSignal, tasks: [] },
+  );
 });
 
 test("returns fixed protocol errors and disconnects after the third", async (t) => {

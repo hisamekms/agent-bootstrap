@@ -1267,11 +1267,13 @@ Tasks.
 The Host API checks the final serialized tool result after any applicable
 reply scan and Task failure evidence withholding. Results over 100,000 bytes
 return an audited `response-too-large` error with a `next` hint. For
-`get_inbox`, the configured reply scanner checks the item list and the byte
-limit applies to the assembled inbox. A Task failure notice can be marked as
-delivered even when the inbox exceeds the limit. Successful research reports
-use the same byte limit on their plain text. Instruction layers use their
-existing layer-specific error.
+`get_inbox` reserves space for lifecycle fields and fits inbox items in order
+within 64 KiB. A shortened list includes `itemsTruncated` and `itemsOmitted`.
+A shortened Task failure notice includes `tasksOmitted`. The configured scanner
+checks the assembled inbox and withholds credential-bearing sections. The host
+records Task failure delivery after the notice passes these checks. Successful
+research reports use the 100,000-byte limit on their plain text. Instruction
+layers use their existing layer-specific error.
 
 ## Order Goals
 

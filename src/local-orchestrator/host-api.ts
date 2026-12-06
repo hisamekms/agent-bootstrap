@@ -43,6 +43,7 @@ import { conciergeInbox, type InboxSource } from "./inbox.ts";
 import { escapeTerminalControls } from "./display-text.ts";
 import {
   builtInCredentialScanner,
+  CredentialScanIncomplete,
   type CredentialScanner,
 } from "./credential-scan.ts";
 import { ClaudeRunError } from "./claude-errors.ts";
@@ -183,9 +184,8 @@ function jsonBytes(value: unknown) {
   return Buffer.byteLength(JSON.stringify(value));
 }
 
-function checkResponseSize(text: string) {
-  if (Buffer.byteLength(text) > CONCIERGE_MCP_OUTPUT_TOKENS)
-    throw new ResponseTooLarge();
+function checkResponseSize(text: string, limit = CONCIERGE_MCP_OUTPUT_TOKENS) {
+  if (Buffer.byteLength(text) > limit) throw new ResponseTooLarge();
 }
 
 function layerReadError(error: unknown) {
@@ -1807,6 +1807,311 @@ async function screenSecretRequest(
   }
 }
 
+type TaskFailureNotice = NonNullable<
+  ReturnType<OrchestratorStore["conciergeTaskFailureNotice"]>
+>;
+const inboxReadFailed = { error: "read-failed" } as const;
+// An expanded-year ISO timestamp is longer than every monitor error reply.
+const inboxMonitorReserve = {
+  armed: true,
+  until: "+275760-09-13T00:00:00.000Z",
+};
+
+function inboxPrefix<T>(
+  entries: readonly T[],
+  envelopeBytes: (omitted: number) => number,
+) {
+  let included = 0;
+  let entryBytes = 0;
+  const listBudget = CONCIERGE_RESPONSE_BUDGET_BYTES - envelopeBytes(0);
+  for (const [index, entry] of entries.entries()) {
+    entryBytes += jsonBytes(entry) + (index > 0 ? 1 : 0);
+    if (entryBytes > listBudget) break;
+    const count = index + 1;
+    if (
+      entryBytes + envelopeBytes(entries.length - count) <=
+      CONCIERGE_RESPONSE_BUDGET_BYTES
+    )
+      included = count;
+  }
+  return entries.slice(0, included);
+}
+
+function inboxItemsOmitted(count: number) {
+  return count > 0 ? { itemsTruncated: true, itemsOmitted: count } : {};
+}
+
+function inboxTasksOmitted(count: number) {
+  return count > 0 ? { tasksOmitted: count } : {};
+}
+
+function fitInboxItems(
+  items: readonly unknown[],
+  envelope: Record<string, unknown>,
+  alreadyOmitted = 0,
+) {
+  const included = inboxPrefix(items, (omitted) =>
+    jsonBytes({
+      items: [],
+      ...inboxItemsOmitted(alreadyOmitted + omitted),
+      ...envelope,
+    }),
+  );
+  return {
+    items: included,
+    ...inboxItemsOmitted(alreadyOmitted + items.length - included.length),
+    ...envelope,
+  };
+}
+
+async function screenInboxReply(
+  reply: Record<string, unknown>,
+  scan: CredentialScanner | undefined,
+) {
+  let serialized = JSON.stringify(reply);
+  checkResponseSize(serialized, CONCIERGE_RESPONSE_BUDGET_BYTES);
+  if (!scan) return { reply, serialized };
+  async function clean(text: string) {
+    try {
+      await scan?.(text);
+      return true;
+    } catch (error) {
+      if (
+        !(error instanceof ClaudeRunError) ||
+        error instanceof CredentialScanIncomplete ||
+        error.code !== "credential-leak"
+      )
+        throw error;
+      return false;
+    }
+  }
+  if (await clean(serialized)) return { reply, serialized };
+
+  let screened = { ...reply };
+  for (const [key, value] of Object.entries(reply)) {
+    if (value === undefined || (await clean(JSON.stringify({ [key]: value }))))
+      continue;
+    screened[key] = withheldField;
+    // Keep the digest or handoff reminder if a neighboring field was flagged.
+    if ((key === "instructionLayers" || key === "memory") && isObject(value)) {
+      const fields = { ...value };
+      for (const [field, part] of Object.entries(value)) {
+        if (
+          part !== undefined &&
+          !(await clean(JSON.stringify({ [field]: part })))
+        )
+          fields[field] = withheldField;
+      }
+      if (await clean(JSON.stringify({ [key]: fields })))
+        screened[key] = fields;
+    }
+  }
+  serialized = JSON.stringify(screened);
+  if (
+    Buffer.byteLength(serialized) > CONCIERGE_RESPONSE_BUDGET_BYTES &&
+    Array.isArray(screened.items)
+  ) {
+    // A marker can be longer than the value it replaced.
+    const {
+      items,
+      itemsTruncated: _itemsTruncated,
+      itemsOmitted,
+      ...lifecycle
+    } = screened;
+    screened = fitInboxItems(
+      items,
+      lifecycle,
+      typeof itemsOmitted === "number" ? itemsOmitted : 0,
+    );
+    serialized = JSON.stringify(screened);
+  }
+  checkResponseSize(serialized, CONCIERGE_RESPONSE_BUDGET_BYTES);
+  if (await clean(serialized)) return { reply: screened, serialized };
+
+  // A pattern may span sections. Preserve lifecycle fields first in that case.
+  const { items, ...lifecycle } = screened;
+  const combined: Record<string, unknown> = Object.fromEntries(
+    Object.keys(screened).map((key) => [key, undefined]),
+  );
+  for (const [key, value] of Object.entries({ ...lifecycle, items })) {
+    if (value === undefined) continue;
+    combined[key] = value;
+    if (!(await clean(JSON.stringify(combined)))) combined[key] = withheldField;
+  }
+  serialized = JSON.stringify(combined);
+  checkResponseSize(serialized, CONCIERGE_RESPONSE_BUDGET_BYTES);
+  await scan(serialized);
+  return { reply: combined, serialized };
+}
+
+async function inboxReply(
+  options: HostApiOptions,
+  items: ReturnType<typeof conciergeInbox>,
+  {
+    monitorReady,
+    taskFailureSignal,
+  }: { monitorReady?: string; taskFailureSignal?: string },
+) {
+  const { store, sessionId, scan, monitor } = options;
+  let instructionLayers:
+    | { commit: DeliveredInstructionLayers["base"]; digest: string }
+    | ReturnType<typeof layerReadError>;
+  try {
+    const { base: commit, digest } = currentInstructionLayers(options, true);
+    instructionLayers = { commit, digest };
+  } catch (error) {
+    instructionLayers = layerReadError(error);
+  }
+  let memory:
+    | {
+        handoff: ReturnType<OrchestratorStore["memoryHandoff"]>;
+        handoffDue: HandoffDue | undefined;
+      }
+    | { error: string; next: string };
+  try {
+    memory = {
+      handoff: store.memoryHandoff(),
+      handoffDue: options.memoryHandoffDue?.(),
+    };
+  } catch (error) {
+    memory = {
+      error:
+        error instanceof OrchestratorStoreError ? error.code : "read-failed",
+      next: "Retry get_inbox to check the handoff again.",
+    };
+  }
+  let monitorReply =
+    monitorReady === undefined
+      ? undefined
+      : monitor
+        ? inboxMonitorReserve
+        : { error: "monitor-unavailable" };
+  let notice: TaskFailureNotice | undefined;
+  let taskFailureError: typeof inboxReadFailed | undefined;
+  if (taskFailureSignal !== undefined) {
+    try {
+      notice = store.conciergeTaskFailureNotice(sessionId, taskFailureSignal);
+    } catch {
+      taskFailureError = inboxReadFailed;
+    }
+  }
+
+  function boundedReply(
+    notice: TaskFailureNotice | undefined,
+    monitorField: unknown,
+  ) {
+    const lifecycle = { instructionLayers, memory, monitor: monitorField };
+    let taskFailures: object | undefined = taskFailureError;
+    if (notice) {
+      const tasks = inboxPrefix(notice.tasks, (omitted) =>
+        jsonBytes({
+          items: [],
+          ...inboxItemsOmitted(items.length),
+          ...lifecycle,
+          taskFailures: {
+            signalId: notice.signalId,
+            tasks: [],
+            ...inboxTasksOmitted(omitted),
+          },
+        }),
+      );
+      taskFailures = {
+        signalId: notice.signalId,
+        tasks,
+        ...inboxTasksOmitted(notice.tasks.length - tasks.length),
+      };
+    }
+    return fitInboxItems(items, { ...lifecycle, taskFailures });
+  }
+
+  let checked = await screenInboxReply(
+    boundedReply(notice, monitorReply),
+    scan,
+  );
+  if (
+    monitorReady !== undefined &&
+    monitor &&
+    !isWithheld(checked.reply.monitor)
+  ) {
+    try {
+      monitorReply = {
+        armed: true,
+        until: monitor.acknowledge(monitorReady).armedUntil,
+      };
+    } catch (error) {
+      monitorReply = {
+        error:
+          error instanceof ConciergeMonitorError
+            ? error.code
+            : "audit-unavailable",
+      };
+    }
+    checked = await screenInboxReply(
+      { ...checked.reply, monitor: monitorReply },
+      scan,
+    );
+  }
+  const screenedNotice = checked.reply.taskFailures;
+  if (
+    notice &&
+    taskFailureSignal !== undefined &&
+    isObject(screenedNotice) &&
+    Array.isArray(screenedNotice.tasks) &&
+    (notice.tasks.length === 0 || screenedNotice.tasks.length > 0)
+  ) {
+    let taken;
+    try {
+      // Screening can yield to another call. Compare again immediately before
+      // taking, with no await between the comparison and the delivery write.
+      const peek = store.conciergeTaskFailureNotice(
+        sessionId,
+        taskFailureSignal,
+      );
+      if (JSON.stringify(peek) === JSON.stringify(notice))
+        taken = store.takeConciergeTaskFailureNotice(
+          sessionId,
+          taskFailureSignal,
+        );
+    } catch {}
+    if (!taken) {
+      checked = await screenInboxReply(
+        { ...checked.reply, taskFailures: inboxReadFailed },
+        scan,
+      );
+    } else {
+      if (JSON.stringify(taken.notice) !== JSON.stringify(notice)) {
+        try {
+          const rebuilt = boundedReply(taken.notice, checked.reply.monitor);
+          checked = await screenInboxReply(rebuilt, scan);
+          if (isWithheld(checked.reply.taskFailures))
+            checked = await screenInboxReply(
+              { ...checked.reply, taskFailures: inboxReadFailed },
+              scan,
+            );
+        } catch {
+          checked = await screenInboxReply(
+            { ...checked.reply, taskFailures: inboxReadFailed },
+            scan,
+          );
+        }
+      }
+      if (
+        taken.delivery === "monitor" &&
+        isObject(checked.reply.taskFailures) &&
+        checked.reply.taskFailures.signalId === taskFailureSignal
+      ) {
+        try {
+          monitor?.delivered();
+        } catch {
+          // A monitor bookkeeping failure cannot retract an audited notice.
+        }
+      }
+    }
+  }
+  checkResponseSize(checked.serialized);
+  return checked.serialized;
+}
+
 async function callTool(
   params: unknown,
   options: HostApiOptions,
@@ -1959,6 +2264,12 @@ async function callTool(
           if (Buffer.byteLength(serialized) > CONCIERGE_MCP_OUTPUT_TOKENS)
             throw new LayerOutputTooLarge();
           deliveredLayers = layers;
+        } else if (tool === "get_inbox") {
+          serialized = await inboxReply(
+            options,
+            value as ReturnType<typeof conciergeInbox>,
+            prepared,
+          );
         } else {
           serialized = JSON.stringify(value);
           // Failure evidence can include model text, so always screen the reply.
@@ -2002,70 +2313,6 @@ async function callTool(
             }
             serialized = JSON.stringify(value);
             await scanReply?.(serialized);
-          }
-          if (tool === "get_inbox") {
-            let instructionLayers;
-            try {
-              const { base: commit, digest } = currentInstructionLayers(
-                options,
-                true,
-              );
-              instructionLayers = { commit, digest };
-            } catch (error) {
-              instructionLayers = layerReadError(error);
-            }
-            let memory;
-            try {
-              memory = {
-                handoff: store.memoryHandoff(),
-                handoffDue: options.memoryHandoffDue?.(),
-              };
-            } catch (error) {
-              memory = {
-                error:
-                  error instanceof OrchestratorStoreError
-                    ? error.code
-                    : "read-failed",
-                next: "Retry get_inbox to check the handoff again.",
-              };
-            }
-            let monitor;
-            if (prepared.monitorReady !== undefined) {
-              try {
-                const ack = options.monitor?.acknowledge(prepared.monitorReady);
-                monitor = ack
-                  ? { armed: true, until: ack.armedUntil }
-                  : { error: "monitor-unavailable" };
-              } catch (error) {
-                monitor = {
-                  error:
-                    error instanceof ConciergeMonitorError
-                      ? error.code
-                      : "audit-unavailable",
-                };
-              }
-            }
-            let taskFailures;
-            if (prepared.taskFailureSignal !== undefined) {
-              try {
-                const result = store.takeConciergeTaskFailureNotice(
-                  sessionId,
-                  prepared.taskFailureSignal,
-                );
-                taskFailures = result?.notice;
-                if (result?.delivery === "monitor")
-                  options.monitor?.delivered();
-              } catch {
-                taskFailures = { error: "read-failed" };
-              }
-            }
-            serialized = JSON.stringify({
-              items: value,
-              instructionLayers,
-              memory,
-              ...(taskFailures && { taskFailures }),
-              ...(monitor && { monitor }),
-            });
           }
           checkResponseSize(serialized);
         }
