@@ -357,7 +357,7 @@ export const TASK_FIELDS_FILE = "task-fields.txt";
 /**
  * Linux bounds one exec argument at 128 KiB, including the trailing NUL.
  * The guest joins this file with the host prompt (8192 characters, the
- * Microsandbox argument bound), review notes (8 KiB), the operator
+ * Microsandbox argument bound), the operator
  * instruction (12 KiB) and, by role, human path rules or review inputs
  * into the one prompt argument of the harness CLI. 96 KiB leaves room for
  * typical inputs. A larger sum fails closed in the guest (E2BIG).
@@ -406,6 +406,17 @@ export function taskLifetimeMs(
 export const VERIFICATION_LIFETIME_GRACE_MS = 150_000;
 export const VERIFICATION_TAIL_PATH = "/tmp/agent-bootstrap-verification/tail";
 export const VERIFICATION_TAIL_LIMIT = 16 * 1024;
+export const REVIEW_NOTES_PATH = "/review/review-notes.txt";
+/** Review notes are untrusted text; only their digest enters the journal. */
+export const NOTE_LIMIT_BYTES = 2048;
+export const VERIFICATION_NOTE_LIMIT_BYTES = VERIFICATION_TAIL_LIMIT + 128;
+// Twenty escaped paths may exceed the journal's per-event limit.
+export const EXECUTOR_PATHS_NOTE_LIMIT_BYTES = 32 * 1024;
+export const REVIEW_NOTES_MAX_BYTES = Math.max(
+  NOTE_LIMIT_BYTES,
+  VERIFICATION_NOTE_LIMIT_BYTES,
+  EXECUTOR_PATHS_NOTE_LIMIT_BYTES,
+);
 export const VERIFICATION_FAILURE_VERDICT =
   '{"review":"revise","tests":{"passed":0,"failed":1,"failures":["Verification command exited unsuccessfully"]}}\n';
 

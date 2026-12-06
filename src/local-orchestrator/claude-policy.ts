@@ -31,6 +31,7 @@ import { leaseConciergeVolume } from "../volumes/concierge.ts";
 import { SECRET_TOOL_DIRS } from "../secret-file.ts";
 import { RESEARCH_MCP_TOOL } from "../research-tool.ts";
 import {
+  REVIEW_NOTES_PATH,
   WORKER_MESSAGE_PATH,
   WORKER_SCOPE_REQUEST_PATH,
 } from "../sandbox-runtime.ts";
@@ -89,6 +90,7 @@ export function managedClaudeSettings(
           ...fileTools
             .slice(0, actor === "Executor" ? 5 : 3)
             .map((tool) => `${tool}(/${scope}/**)`),
+          ...(actor === "Executor" ? [`Read(/${REVIEW_NOTES_PATH})`] : []),
           ...(actor === "Executor" && commitMessageFileOnly
             ? ["Read", "Edit", "Write"].map(
                 (tool) => `${tool}(/${WORKER_MESSAGE_PATH})`,

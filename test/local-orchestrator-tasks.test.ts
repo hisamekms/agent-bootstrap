@@ -11511,7 +11511,7 @@ for (const worker of [
             if (worker.harness === "claude")
               assert.match(
                 plan.command.argv[2]!,
-                /cat \/review\/review-notes\.txt/,
+                /Revision feedback for this attempt is in \/review\/review-notes\.txt/,
               );
             const i = workerIds.length;
             workerIds.push(id!);

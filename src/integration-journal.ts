@@ -24,7 +24,7 @@ import {
 } from "./local-orchestrator/model.ts";
 import type { VerificationStepResult } from "./local-orchestrator/verification-steps.ts";
 import {
-  VERIFICATION_TAIL_LIMIT,
+  NOTE_LIMIT_BYTES,
   VERIFICATION_TIMEOUT_LIMIT_MS,
   WORKER_MESSAGE_LIMIT,
   WORKER_SCOPE_REQUEST_LIMIT,
@@ -36,12 +36,13 @@ import {
   uuidPattern,
 } from "./private-journal.ts";
 
-/** Review notes are untrusted text; only their digest enters the journal. */
-export const NOTE_LIMIT_BYTES = 2048;
-export const VERIFICATION_NOTE_LIMIT_BYTES = VERIFICATION_TAIL_LIMIT + 128;
+export {
+  EXECUTOR_PATHS_NOTE_LIMIT_BYTES,
+  NOTE_LIMIT_BYTES,
+  VERIFICATION_NOTE_LIMIT_BYTES,
+} from "./sandbox-runtime.ts";
+
 export const EXECUTOR_REPORT_LIMIT_BYTES = 8 * 1024;
-// Twenty escaped paths may exceed the journal's per-event limit.
-export const EXECUTOR_PATHS_NOTE_LIMIT_BYTES = 32 * 1024;
 export const executorFailureReasons = [
   "no-changes",
   "path-violation",
