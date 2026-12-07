@@ -421,7 +421,10 @@ type TranscriptEntry = {
   text: string;
 };
 
-/** Tool uses with their results, from the CLI's own transcript. */
+/** Tool uses with their results, from the CLI's own transcript. Only
+ * conversation records count. The CLI also writes `api-request-blob` lines:
+ * content-addressed copies of request bodies, written once per hash and out of
+ * conversation order, which can repeat earlier tool uses and results. */
 export function transcriptToolResults(lines: readonly string[]) {
   const uses = new Map<string, TranscriptEntry>();
   for (const line of lines) {
@@ -431,14 +434,19 @@ export function transcriptToolResults(lines: readonly string[]) {
     } catch {
       continue;
     }
-    const content = (entry as { message?: { content?: unknown } }).message
-      ?.content;
+    const record = entry as {
+      type?: unknown;
+      message?: { content?: unknown };
+    } | null;
+    if (record?.type !== "assistant" && record?.type !== "user") continue;
+    const content = record.message?.content;
     if (!Array.isArray(content)) continue;
     for (const part of content as Record<string, unknown>[]) {
       if (
         part.type === "tool_use" &&
         typeof part.id === "string" &&
-        typeof part.name === "string"
+        typeof part.name === "string" &&
+        !uses.has(part.id)
       )
         uses.set(part.id, {
           name: part.name,
