@@ -666,6 +666,7 @@ function secretFileLaunch(
   probe: boolean,
   worker: boolean,
   researcher = false,
+  workSession = false,
 ): string {
   // Keep the challenge script in the shell temp directory, outside file-tool access.
   const observe = probe
@@ -710,8 +711,12 @@ function secretFileLaunch(
   // exec receives the variable in its initial process environment and writes
   // stderr separately from root's probe evidence. For Researcher, fd 3
   // preserves the question while the credential pipe occupies stdin.
+  // The pinned CLI treats CLAUDE_CODE_SKIP_PROMPT_HISTORY as a reason to
+  // disable session persistence, so a WorkSession run leaves it unset. Its
+  // history and transcript stay in the tmpfs config directory, which the VM
+  // discards; only the screened transcript is captured.
   return String.raw`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 ${CLAUDE_CODE_INSTRUCTION_ENV.join(" ")} \
-      CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 /bin/sh -ec '
+      ${workSession ? "" : "CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 "}/bin/sh -ec '
         ${secretReceive(variable)}
         ${worker ? 'eval "$1"; shift; snapshot_placeholders' : ""}
         ${probe ? `printf "%s\\n" "${CLAUDE_BWRAP_OK}" >&2` : ""}
@@ -820,6 +825,8 @@ export function secretFileLauncherTemplate(
     researcherInstruction,
     secretFileLaunch("FIXTURE_TOKEN", false, true),
     secretFileLaunch("FIXTURE_TOKEN", true, true),
+    secretFileLaunch("FIXTURE_TOKEN", false, true, false, true),
+    secretFileLaunch("FIXTURE_TOKEN", true, true, false, true),
     secretFilePlaceholderCleanup(),
     secretGitEnv,
     secretProbeEvidence,
@@ -1113,7 +1120,7 @@ ${RESEARCH_TOOL_INSTRUCTION}"`
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 \\
       DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 \\
       ${researcher ? "CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 " : ""}${CLAUDE_CODE_INSTRUCTION_ENV.join(" ")} \\
-      ${secretFile ? `${secretFileLaunch(auth.variable, task.secretFileProbe === true, worker, researcher)} ` : ""}${CLAUDE_CODE.guestPath} -p ${credential?.bare ? "--bare " : ""}--strict-mcp-config --setting-sources '' \\
+      ${secretFile ? `${secretFileLaunch(auth.variable, task.secretFileProbe === true, worker, researcher, worker && session !== undefined)} ` : ""}${CLAUDE_CODE.guestPath} -p ${credential?.bare ? "--bare " : ""}--strict-mcp-config --setting-sources '' \\
         --disable-slash-commands ${sessionFlags} --output-format json \\
         --model '${task.model}' --max-turns ${maxTurns} ${schema ? '--json-schema "$answer_schema" ' : ""}\\
         --permission-mode "$permission_mode" \\

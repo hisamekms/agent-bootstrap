@@ -176,7 +176,15 @@ test("Claude secret-file Workers use a volatile WorkSession and keep the probe f
   assert.ok(probe.workSession?.capture);
   assert.equal(probe.workSession.restore, undefined);
   assert.match(probe.argv[2]!, /--session-id "\$id"/);
+  // The pinned CLI disables session persistence under this variable.
+  const skip = /CLAUDE_CODE_SKIP_PROMPT_HISTORY/;
+  const { workSession: _session, ...withoutSession } = input;
+  const plain = claudeCodeCommand(withoutSession, auth);
+  assert.match(plain.argv[2]!, skip);
+  assert.match(plain.argv[2]!, /--no-session-persistence/);
+  assert.doesNotMatch(probe.argv[2]!, skip);
   for (const argv of [command.argv, command.researchArgv!]) {
+    assert.doesNotMatch(argv[2]!, skip);
     assert.match(argv[2]!, /--session-id/);
     assert.match(argv[6]!, /mount -t tmpfs.*size=256m.*claude_config/);
     assert.match(argv[2]!, /\/bin\/sh -ec "\$3"\n +umask 077/);

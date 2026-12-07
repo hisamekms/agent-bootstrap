@@ -223,7 +223,11 @@ mount do.
 The launcher disables auto memory (`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`)
 and prompt history (`CLAUDE_CODE_SKIP_PROMPT_HISTORY=1`). Claude runs use
 `--no-session-persistence` except when an eligible v2 Executor uses a
-WorkSession. That Executor writes its transcript in a guest tmpfs. Only a
+WorkSession. That Executor writes its transcript in a guest tmpfs. The pinned
+CLI also turns session persistence off when prompt history is skipped, so a
+WorkSession run, including the self-test probe, leaves prompt history on. Its
+history stays in the same tmpfs configuration directory, is never captured,
+and is discarded with the VM. Only a
 bounded, screened transcript can outlive the run in private host Task state.
 The host binds the transcript to the delivery mode and variable and applies
 the in-memory screen in S7 before saving or restoring it. A match or an
