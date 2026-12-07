@@ -757,6 +757,7 @@ export type V2TaskChange = {
   reason: string;
   recoveryWait?: RecoveryWait;
   stop?: StopReason;
+  investigatorOriginalHold?: string;
 };
 
 export type RecoveryWait = {
@@ -1496,6 +1497,7 @@ function auditStage(
   reason: string,
   recoveryWait?: RecoveryWait,
   stop?: StopReason,
+  investigatorOriginalHold?: string,
 ) {
   const classified =
     stop ??
@@ -1513,6 +1515,7 @@ function auditStage(
     reason,
     ...(task.holdReason !== null && { hold: task.holdReason }),
     ...(classified && { stop: classified }),
+    ...(investigatorOriginalHold && { investigatorOriginalHold }),
     ...(recoveryWait && { recoveryWait }),
     roundTrips: task.roundTrips,
     collisions: task.collisions,
@@ -1666,6 +1669,7 @@ export function transitionV2Task(
     reason,
     change.recoveryWait,
     change.stop,
+    change.investigatorOriginalHold,
   );
   const { changes } = db
     .query(

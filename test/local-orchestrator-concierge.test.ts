@@ -3486,7 +3486,11 @@ test(
   },
 );
 
-for (const mode of ["base", "secret with a pass", "secret without a pass"]) {
+for (const mode of [
+  "external without a grant",
+  "secret with a pass",
+  "secret without a pass",
+]) {
   test(`v2 Workplace starts Investigator with ${mode}`, async () => {
     await fixture(async (repoRoot, store, target) => {
       await writeFile(join(repoRoot, "README.md"), "Task context");
@@ -3528,7 +3532,7 @@ for (const mode of ["base", "secret with a pass", "secret without a pass"]) {
       const grant = {
         secret: "fixture",
         actors:
-          mode === "base"
+          mode === "external without a grant"
             ? (["Planner"] as const)
             : (["Planner", "Investigator"] as const),
         research: true,
@@ -3549,6 +3553,16 @@ for (const mode of ["base", "secret with a pass", "secret without a pass"]) {
       let calls = 0;
       let closed = 0;
       const unavailable = async () => assert.fail("unexpected host operation");
+      const noGrant = mode === "external without a grant";
+      const hasV2Work = store.hasV2Work.bind(store);
+      let schedulerTicked = false;
+      if (noGrant) {
+        store.hasV2Work = () => {
+          schedulerTicked = true;
+          setImmediate(() => stop.abort());
+          return hasV2Work();
+        };
+      }
       const result = await startConcierge(
         {
           store,
@@ -3612,16 +3626,10 @@ for (const mode of ["base", "secret with a pass", "secret without a pass"]) {
               assert.equal(plan.sandbox.provider, undefined);
               assert.equal(plan.command.researchArgv, undefined);
               assert.equal(plan.command.workSession, undefined);
-              assert.equal(
-                plan.command.claudeSecretVariable,
-                mode === "base" ? undefined : variable,
-              );
-              if (mode === "base") assert.equal(options, undefined);
-              else {
-                assert.equal(options?.secretTest, "passed");
-                assert.equal(options.secretFile?.variable, variable);
-                assert.ok(options.secretFile?.matches(value));
-              }
+              assert.equal(plan.command.claudeSecretVariable, variable);
+              assert.equal(options?.secretTest, "passed");
+              assert.equal(options.secretFile?.variable, variable);
+              assert.ok(options.secretFile?.matches(value));
               return {
                 id: id!,
                 outcome: "ok",
@@ -3652,7 +3660,21 @@ for (const mode of ["base", "secret with a pass", "secret without a pass"]) {
       );
       assert.equal(result.outcome, "ok");
       assert.equal(stop.signal.aborted, true);
-      assert.equal(calls, mode === "secret without a pass" ? 0 : 1);
+      assert.equal(calls, mode === "secret with a pass" ? 1 : 0);
+      if (noGrant) {
+        assert.equal(schedulerTicked, true);
+        assert.equal(store.v2Task(task.id)?.holdReason, "actor-failed");
+        assert.equal(
+          store.workflowRead((db) => v2Diagnosis(db, task.id)),
+          undefined,
+        );
+        assert.ok(
+          !store
+            .listEvents({ subjectId: task.id, limit: 20 })
+            .some(({ kind }) => kind === "task.investigator-started"),
+        );
+        return;
+      }
       assert.equal(reads, mode === "secret with a pass" ? 1 : 0);
       assert.equal(closed, reads);
       assert.equal(

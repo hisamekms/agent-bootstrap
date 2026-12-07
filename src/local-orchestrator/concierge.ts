@@ -1077,7 +1077,9 @@ export async function startConcierge(
   };
   const planner = secretHarness("Planner");
   const reviewer = secretHarness("Reviewer") ?? harness;
-  const investigator = secretHarness("Investigator") ?? harness;
+  const investigator =
+    secretHarness("Investigator") ??
+    (auth.mode === "external" ? undefined : harness);
   const executor = codexOptions ? undefined : secretHarness("Executor");
   function runActor<P extends WorkerPlan | ReviewerPlan, T>(
     run: (
@@ -1120,9 +1122,10 @@ export async function startConcierge(
   }
   const runPlanner = runActor(host.runPlanner.bind(host));
   const runReviewer = runActor(host.runReviewer.bind(host));
-  const runInvestigator = host.runInvestigator
-    ? runActor(host.runInvestigator.bind(host))
-    : undefined;
+  const runInvestigator =
+    investigator && host.runInvestigator
+      ? runActor(host.runInvestigator.bind(host))
+      : undefined;
   if (auth.mode === "external" && !deps.scan)
     throw new Error("Credential screening is required");
   if (deps.scan) {
@@ -1405,13 +1408,14 @@ export async function startConcierge(
         if (isStopping()) throw new Error("Concierge session ended");
         return runPlanner(...args);
       },
-      ...(runInvestigator && {
-        investigatorHarness: investigator,
-        runInvestigator: (...args) => {
-          if (isStopping()) throw new Error("Concierge session ended");
-          return runInvestigator(...args);
-        },
-      }),
+      ...(runInvestigator &&
+        investigator && {
+          investigatorHarness: investigator,
+          runInvestigator: (...args) => {
+            if (isStopping()) throw new Error("Concierge session ended");
+            return runInvestigator(...args);
+          },
+        }),
       runReviewer,
       harness: reviewer,
       ...(planner ? { plannerHarness: planner } : {}),

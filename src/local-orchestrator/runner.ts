@@ -1577,15 +1577,16 @@ export class ActorRunner {
           executionId,
           instructionLayers: instructionLayersRecord(layers),
         });
-        audit.append("goal.planner-session", "goal", input.goalId, {
-          executionId,
-          workSessionId: sessionId,
-          mode: plan.command.workSession?.restore ? "resume" : "fresh",
-          ...(reason && { reason }),
-          ...(plan.command.workSessionReason && {
-            adapterReason: plan.command.workSessionReason,
-          }),
-        });
+        if (!input.replan)
+          audit.append("goal.planner-session", "goal", input.goalId, {
+            executionId,
+            workSessionId: sessionId,
+            mode: plan.command.workSession?.restore ? "resume" : "fresh",
+            ...(reason && { reason }),
+            ...(plan.command.workSessionReason && {
+              adapterReason: plan.command.workSessionReason,
+            }),
+          });
         return null;
       });
       if (authorized) throw new GoalPlannerFailure(authorized);

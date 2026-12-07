@@ -4,6 +4,7 @@ import {
   CLAUDE_MANAGED_PATH,
   CLAUDE_WORKER_USAGE_MARKER,
   claudeCodeCommand,
+  claudeCodeProvider,
 } from "../src/claude-code.ts";
 import {
   createCredentialScanner,
@@ -7339,15 +7340,30 @@ test("question Planner refuses a configured writable mount before acquiring leas
   );
 });
 
+const investigatorTask = {
+  role: "Planner",
+  answerSchema: "investigator",
+  model: "fixture",
+  maxTurns: 2,
+  prompt: "Diagnose the Task hold.",
+  timeoutMs: 1000,
+} as const;
+
+function investigatorPlan() {
+  return {
+    sandbox: {
+      claude: true as const,
+      provider: claudeCodeProvider({
+        mode: "api-key",
+        credential: "host-secret",
+      }),
+    },
+    command: claudeCodeCommand(investigatorTask),
+  };
+}
+
 test("Investigator runs one fresh sandbox with read-only files and its own egress", async (t) => {
-  const command = claudeCodeCommand({
-    role: "Planner",
-    answerSchema: "investigator",
-    model: "fixture",
-    maxTurns: 2,
-    prompt: "Diagnose the Task hold.",
-    timeoutMs: 1000,
-  });
+  const { command } = investigatorPlan();
   const evidence = {
     path: "investigator-trace.txt",
     bytes: Buffer.from("untrusted fixture evidence"),
@@ -7532,7 +7548,7 @@ test("Investigator delivers a passed secret grant in a provider-only run", async
       undefined,
       hostOptions,
     ),
-    /Invalid audited secret-file Investigator run/,
+    /requires a read-only one-shot command/,
   );
   await assert.rejects(
     host.runInvestigator(
@@ -7541,7 +7557,7 @@ test("Investigator delivers a passed secret grant in a provider-only run", async
       undefined,
       { ...hostOptions, secretTest: "running" },
     ),
-    /current secret self-test pass is required/,
+    /requires a read-only one-shot command/,
   );
   assert.ok(!secret.history.includes("armed"));
   const evidenceSecret = secretRunFixture(t);
@@ -7590,28 +7606,89 @@ test("Investigator refuses session and research commands and requires a durable 
     },
     "operation.allowed sandbox.create",
   );
-  const investigation = { sandbox: {}, command: plan.command };
+  const investigation = investigatorPlan();
   await assert.rejects(host.runInvestigator(investigation), HostAuditError);
-  for (const escalation of [
-    { workSession: { capture: "fixture" } },
-    { researchArgv: ["research"] },
-    { researchWorkSession: true },
-    { claudeShell: true },
-    { input: Buffer.from("stdin") },
-  ] as const) {
+  await assert.rejects(
+    host.runInvestigator({
+      sandbox: { claude: true },
+      command: claudeCodeCommand(investigatorTask, { mode: "external" }),
+    }),
+    /requires a read-only one-shot command/,
+  );
+  for (const command of [
+    plan.command,
+    claudeCodeCommand({ ...investigatorTask, answerSchema: "goal-turn" }),
+    { ...investigation.command, argv: ["/bin/sh", "-ec", "true"] },
+    ...(
+      [
+        { workSession: { capture: "fixture" } },
+        { researchArgv: ["research"] },
+        { researchWorkSession: true },
+        { claudeShell: true },
+        { input: Buffer.from("stdin") },
+      ] as const
+    ).map((fields) => ({ ...investigation.command, ...fields })),
+  ]) {
     await assert.rejects(
-      host.runInvestigator({
-        ...investigation,
-        command: { ...plan.command, ...escalation },
-      }),
+      host.runInvestigator({ ...investigation, command }),
       /requires a read-only one-shot command/,
     );
   }
-  const sandbox = { claude: true as const, mounts: [] };
+  for (const fields of [
+    { mounts: [] },
+    {
+      tools: [
+        {
+          hostPath: "/fixture/unverified.apk",
+          guestPath: "/tmp/apk-9.apk",
+          sha256: "a".repeat(64),
+        },
+      ],
+    },
+    { repository: { gitDir: "/fixture/repo", tree: "fixture" } },
+    { interactive: { volumeShell: true } },
+    { provider: { ...investigation.sandbox.provider, host: "other.example" } },
+    {
+      provider: {
+        ...investigation.sandbox.provider,
+        upstreamCaCertPath: "/fixture/ca",
+      },
+    },
+  ] as const) {
+    const sandbox = { ...investigation.sandbox, ...fields };
+    await assert.rejects(
+      host.runInvestigator({ ...investigation, sandbox }),
+      /requires a read-only one-shot command/,
+    );
+  }
+});
+
+test("Investigator accepts the Codex answer command with its bound provider", async (t) => {
+  const endpoint = {
+    kind: "provider",
+    host: "api.openai.com",
+    name: "fixture",
+    secretEnv: "OPENAI_API_KEY",
+  } as const;
+  const provider = { host: endpoint.host, secretEnv: endpoint.secretEnv };
+  const { host } = observedFixture(t, undefined, undefined, {
+    gatewayHosts: [endpoint.host],
+  });
+  const command = codexRoleCommand(
+    {
+      role: "Planner",
+      answer: "investigator",
+      prompt: "Fixture",
+      timeoutMs: 1000,
+    },
+    { model: "fixture", endpoint },
+  );
   await assert.rejects(
-    host.runInvestigator({ ...investigation, sandbox }),
+    host.runInvestigator({ sandbox: {}, command }),
     /requires a read-only one-shot command/,
   );
+  const run = await host.runInvestigator({ sandbox: { provider }, command });
+  assert.equal(run.outcome, "ok");
 });
 
 test("Investigator withholds a credential pattern in the guest response", async (t) => {
@@ -7627,10 +7704,7 @@ test("Investigator withholds a credential pattern in the guest response", async 
       };
     },
   });
-  const run = await host.runInvestigator({
-    sandbox: {},
-    command: plan.command,
-  });
+  const run = await host.runInvestigator(investigatorPlan());
   assert.equal(run.outcome, "failed");
   assert.equal(run.code, "credential-leak");
   assert.equal(run.response, undefined);
@@ -7644,8 +7718,11 @@ test("Investigator refuses credential-bearing evidence before creating a VM", as
       );
     },
   });
+  const plan = investigatorPlan();
   const run = await host.runInvestigator({
+    ...plan,
     sandbox: {
+      ...plan.sandbox,
       readOnlyFiles: [
         {
           path: "investigator-trace.txt",
@@ -7653,7 +7730,6 @@ test("Investigator refuses credential-bearing evidence before creating a VM", as
         },
       ],
     },
-    command: plan.command,
   });
   assert.equal(run.outcome, "failed");
   assert.equal(run.code, "credential-leak");

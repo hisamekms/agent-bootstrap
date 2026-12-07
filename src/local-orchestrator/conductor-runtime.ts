@@ -436,7 +436,10 @@ export class Conductor {
         () => this.#now(),
         () => this.#durationNow(),
         tryVmJobSlot,
-        () => !observation?.outage && this.#canContinue(),
+        () =>
+          this.#canContinue() &&
+          !store.hostCheckJob() &&
+          !this.#options.observeHostRecovery?.().outage,
       )
     )
       return true;

@@ -1011,35 +1011,42 @@ test("v11 network migration preserves rows, sequence and append-only checks", (t
   );
 });
 
-test("v12 audit migration preserves history and permits the Investigator role", (t) => {
-  const filename = fixture(t);
-  legacy(filename, 12);
-  withDb(filename, (db) => {
-    db.query(
-      `INSERT INTO audit_events (sequence, recorded_at, invocation_id, kind, role)
+for (const version of [11, 12] as const)
+  test(`v${version} audit migration preserves history and permits the Investigator role`, (t) => {
+    const filename = fixture(t);
+    legacy(filename, version);
+    withDb(filename, (db) => {
+      db.query(
+        `INSERT INTO audit_events (sequence, recorded_at, invocation_id, kind, role)
        VALUES (25, ?, ?, 'invocation.started', 'Planner')`,
-    ).run(new Date().toISOString(), invocationId);
-    db.exec("UPDATE sqlite_sequence SET seq = 30 WHERE name = 'audit_events'");
-  });
-  const reader = new SqliteAudit(filename, { readonly: true });
-  assert.equal(reader.schemaVersion, 12);
-  const priorEvents = reader.read(invocationId);
-  reader.close();
+      ).run(new Date().toISOString(), invocationId);
+      db.exec(
+        "UPDATE sqlite_sequence SET seq = 30 WHERE name = 'audit_events'",
+      );
+    });
+    const reader = new SqliteAudit(filename, { readonly: true });
+    assert.equal(reader.schemaVersion, version);
+    const priorEvents = reader.read(invocationId);
+    reader.close();
 
-  const writer = new SqliteAudit(filename);
-  t.after(() => writer.close());
-  assert.equal(writer.schemaVersion, 13);
-  assert.deepEqual(writer.read(invocationId), priorEvents);
-  const id = randomUUID();
-  writer.append({
-    invocationId: id,
-    kind: "invocation.started",
-    role: "Investigator",
+    const writer = new SqliteAudit(filename);
+    t.after(() => writer.close());
+    assert.equal(writer.schemaVersion, 13);
+    assert.deepEqual(writer.read(invocationId), priorEvents);
+    const id = randomUUID();
+    writer.append({
+      invocationId: id,
+      kind: "invocation.started",
+      role: "Investigator",
+    });
+    const event = writer.read(id)[0];
+    assert.equal(event?.role, "Investigator");
+    assert.equal(event?.sequence, 31);
+    withDb(filename, (db) => {
+      assert.throws(() => db.exec("DELETE FROM audit_events"), /append-only/);
+      assert.throws(
+        () => db.exec("UPDATE audit_events SET role = 'Reviewer'"),
+        /append-only/,
+      );
+    });
   });
-  const event = writer.read(id)[0];
-  assert.equal(event?.role, "Investigator");
-  assert.equal(event?.sequence, 31);
-  withDb(filename, (db) => {
-    assert.throws(() => db.exec("DELETE FROM audit_events"));
-  });
-});

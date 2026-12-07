@@ -5883,6 +5883,14 @@ function taskWorkflowControls(
               "meta",
             ),
           ];
+    if (workflow.originalHoldReason)
+      message.push(
+        textElement(
+          "p",
+          `元の保留理由 (${workflow.originalHoldReason})`,
+          "meta",
+        ),
+      );
     const atBudgetLimit =
       hold === "task-budget" || hold === "stage-retry-limit";
     const canResume =

@@ -1132,6 +1132,85 @@ test("draft_task schema lists the required Task fields", async (t) => {
     assert.ok(Object.hasOwn(content.properties, key), key);
 });
 
+test("Concierge gets the screened Investigator diagnosis as Task evidence", async (t) => {
+  const { store, connectInMemory } = hostFixture(t);
+  store.configureWorkflow("v2");
+  const goal = store.proposeGoal(goalContent, { kind: "operator" });
+  const { goalId } = store.decide(goal.id, {
+    decision: "approve",
+    answerer: { kind: "human" },
+    digest: goal.digest,
+  });
+  const task = store.proposeTask({ ...taskContent, goalId }, { kind: "host" });
+  assert.equal(task.status, "registered");
+  const { taskId } = task;
+  const state = store.v2Task(taskId)!;
+  store.transitionV2Task(taskId, state.revision, {
+    stage: state.stage,
+    reason: "recommended-human",
+    holdReason: "investigator-human",
+    investigatorOriginalHold: "actor-failed",
+  });
+  const diagnosis = {
+    class: "environment",
+    evidence: [{ kind: "trace", ref: "fixture reference" }],
+    recommended: "human",
+  };
+  const decision = { action: "human", reason: "recommended-human" };
+  const recordDiagnosis = (data: typeof diagnosis) =>
+    store.workflowWrite((db, audit) => {
+      const executionId = randomUUID();
+      audit.append("task.investigator-finished", "task", taskId, {
+        revision: state.revision,
+        executionId,
+        decision,
+      });
+      db.query("INSERT INTO v2_diagnoses VALUES (?, ?, ?)").run(
+        executionId,
+        taskId,
+        JSON.stringify(data),
+      );
+    });
+  recordDiagnosis(diagnosis);
+  const client = connectInMemory({});
+  assert.partialDeepStrictEqual(
+    (await client.call("get_task_failure", { id: taskId })).data,
+    {
+      holdReason: "investigator-human",
+      originalHoldReason: "actor-failed",
+      diagnosis: { diagnosis, decision },
+    },
+  );
+  for (const match of [
+    (source: string) => source === "fixture reference",
+    (source: string) =>
+      source.includes('"holdReason":"investigator-human"') &&
+      source.includes("fixture reference"),
+  ]) {
+    const screened = connectInMemory({
+      async scan(...sources) {
+        if (sources.some((source) => match(String(source))))
+          throw new ClaudeRunError("credential-leak");
+      },
+    });
+    const reply = await screened.call("get_task_failure", { id: taskId });
+    assert.equal(reply.isError, false);
+    assert.deepEqual(reply.data.diagnosis, { decision });
+  }
+  const large = {
+    ...diagnosis,
+    evidence: Array.from({ length: 32 }, () => ({
+      kind: "trace",
+      ref: "\u0001".repeat(1024),
+    })),
+  };
+  recordDiagnosis(large);
+  const oversized = await client.call("get_task_failure", { id: taskId });
+  assert.equal(oversized.isError, false);
+  assert.equal(oversized.data.holdReason, "investigator-human");
+  assert.deepEqual(oversized.data.diagnosis, { decision });
+});
+
 test("Concierge cannot draft a Task with supersedes or call Task retirement tools", async (t) => {
   const { store, listen } = hostFixture(t);
   const draft = store.proposeGoal(goalContent, { kind: "operator" });

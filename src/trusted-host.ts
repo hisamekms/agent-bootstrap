@@ -9,6 +9,7 @@ import {
   codexWorkerStderr,
   codexFailureActions,
   codexProvider,
+  matchesCodexInvestigatorCommand,
   isCodexFailureCode,
   siwcCodexEndpoint,
   type CodexFailureCode,
@@ -16,6 +17,7 @@ import {
 import {
   claudeCodeCommand,
   claudeCodeProvider,
+  matchesClaudeInvestigatorCommand,
   claudeResearcherPrepareCommand,
   claudeMountArgv,
   CLAUDE_MANAGED_PATH,
@@ -910,20 +912,36 @@ export class TrustedHost {
   ): Promise<ReviewerRun> {
     id ??= context?.executionId ?? randomUUID();
     this.requireTaskEnvironmentAudit(id);
-    const { command } = plan;
+    const { command, sandbox } = plan;
+    const matches = sandbox.claude
+      ? matchesClaudeInvestigatorCommand(
+          command,
+          sandbox.provider,
+          sandbox.tools,
+        )
+      : matchesCodexInvestigatorCommand(command, sandbox.provider);
     if (
+      !matches ||
+      "repository" in sandbox ||
+      "interactive" in sandbox ||
       command.workSession !== undefined ||
       command.workSessionReason !== undefined ||
       command.researchArgv !== undefined ||
       command.researchWorkSession !== undefined ||
       command.claudeShell !== undefined ||
       command.input !== undefined ||
-      "mounts" in plan.sandbox ||
-      "debugMounts" in plan.sandbox ||
+      "mounts" in sandbox ||
+      "debugMounts" in sandbox ||
       options?.hostServices?.length
     )
       throw new Error("Investigator requires a read-only one-shot command");
-    return this.#readOnly("Investigator", plan, id, context, options);
+    return this.#readOnly(
+      "Investigator",
+      { command, sandbox },
+      id,
+      context,
+      options,
+    );
   }
 
   readonly #standbys = new WeakMap<

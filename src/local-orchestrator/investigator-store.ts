@@ -84,16 +84,25 @@ export function consecutiveDiagnosisReplans(db: Connection, goalId: string) {
 
 export function diagnosisOrigin(db: Connection, state: V2Task) {
   const row = db
-    .query<{ data: string }>(
-      `SELECT e.data FROM task_supersessions s JOIN events e ON e.subject_id = s.task_id
-      WHERE s.replacement_task_id = ? AND e.subject_kind = 'task'
-        AND e.kind = 'task.diagnosis-withdraw-authorized' ORDER BY e.rowid DESC LIMIT 1`,
+    .query<{ diagnosisClass: Diagnosis["class"]; cause: string }>(
+      `SELECT
+        json_extract(w.data, '$.diagnosisClass') AS diagnosisClass,
+        json_extract(e.data, '$.cause') AS cause
+      FROM task_supersessions s JOIN events w ON w.subject_id = s.task_id
+      JOIN events e ON e.subject_id = s.task_id
+      WHERE s.replacement_task_id = ? AND w.subject_kind = 'task'
+        AND w.kind = 'task.diagnosis-withdraw-authorized'
+        AND json_extract(w.data, '$.replacementTaskId') = s.replacement_task_id
+        AND e.subject_kind = 'task' AND e.kind = 'task.investigator-finished'
+        AND json_extract(e.data, '$.decision.action') = 'replan'
+        AND e.rowid < w.rowid ORDER BY e.rowid DESC LIMIT 1`,
     )
     .get(state.taskId);
-  return row
-    ? (JSON.parse(row.data) as { diagnosisClass: Diagnosis["class"] })
-        .diagnosisClass
-    : undefined;
+  if (row?.cause)
+    return {
+      class: row.diagnosisClass,
+      cause: JSON.parse(row.cause) as RecoveryCause,
+    };
 }
 
 export function plannerCreatedTask(db: Connection, taskId: string) {
@@ -108,6 +117,45 @@ export function plannerCreatedTask(db: Connection, taskId: string) {
           WHERE a.proposal_id = t.proposal_id AND a.answerer_kind = 'human')`,
     )
     .get(taskId);
+}
+
+export function investigatorOriginalHold(
+  db: Connection,
+  state: V2Task,
+  diagnosis?: RecordedDiagnosis,
+) {
+  if (!state.holdReason) return undefined;
+  const holdAt = db.query<{
+    hold: string | null;
+    original: string | null;
+    reason: string;
+  }>(
+    `SELECT json_extract(data, '$.hold') AS hold,
+       json_extract(data, '$.investigatorOriginalHold') AS original,
+       json_extract(data, '$.reason') AS reason
+     FROM events WHERE subject_kind = 'task' AND subject_id = ?
+       AND kind = 'task.stage-changed' AND json_extract(data, '$.revision') = ?
+     ORDER BY rowid DESC LIMIT 1`,
+  );
+  const current = holdAt.get(state.taskId, state.revision);
+  if (current?.original) return current.original;
+  // Older records did not store the original hold on the transition.
+  if (
+    !diagnosis ||
+    diagnosis.revision !== state.revision - 1 ||
+    current?.reason !== diagnosis.decision.reason
+  )
+    return undefined;
+  const prior = holdAt.get(state.taskId, diagnosis.revision);
+  if (prior?.hold === "investigator-replan")
+    return (
+      prior.original ??
+      holdAt.get(state.taskId, diagnosis.revision - 1)?.hold ??
+      undefined
+    );
+  return prior?.hold !== state.holdReason
+    ? (prior?.hold ?? undefined)
+    : undefined;
 }
 
 export function heldDiagnosisContext(
@@ -173,6 +221,16 @@ export function heldDiagnosisContext(
   return { stop, cause, checks, prior };
 }
 
+export function replanAttemptCount(db: Connection, state: V2Task) {
+  return db
+    .query<{ count: number }>(
+      `SELECT count(*) AS count FROM events WHERE subject_id = ? AND subject_kind = 'task'
+       AND kind = 'task.diagnosis-replan-authorized'
+       AND json_extract(data, '$.revision') = ?`,
+    )
+    .get(state.taskId, state.revision)!.count;
+}
+
 export function replanAuthorized(
   db: Connection,
   taskId: string,
@@ -186,7 +244,13 @@ export function replanAuthorized(
       WHERE t.status = 'registered' AND g.status = 'active' AND s.task_id = ? AND s.revision = ? AND s.hold_reason = 'investigator-replan'
         AND e.kind = 'task.diagnosis-replan-authorized' AND e.subject_kind = 'task'
         AND json_extract(e.data, '$.revision') = s.revision
-        AND json_extract(e.data, '$.executionId') = ?`,
+        AND json_extract(e.data, '$.executionId') = ?
+        AND e.rowid = (
+          SELECT max(a.rowid) FROM events a
+          WHERE a.subject_kind = 'task' AND a.subject_id = s.task_id
+            AND a.kind = 'task.diagnosis-replan-authorized'
+            AND json_extract(a.data, '$.revision') = s.revision
+        )`,
     )
     .get(taskId, revision, executionId);
 }

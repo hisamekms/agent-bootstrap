@@ -1,6 +1,7 @@
 import {
   consecutiveDiagnosisReplans,
   plannerCreatedTask,
+  investigatorOriginalHold,
   replanAuthorized,
   v2Diagnosis,
   v2InvestigatorRun,
@@ -2635,6 +2636,8 @@ export class OrchestratorStore {
       const question = state && executorQuestion(db, state);
       const investigator = state && v2InvestigatorRun(db, state);
       const diagnosis = state && v2Diagnosis(db, state.taskId);
+      const originalHoldReason =
+        state && investigatorOriginalHold(db, state, diagnosis ?? undefined);
       const wait =
         state &&
         (() => {
@@ -2711,6 +2714,7 @@ export class OrchestratorStore {
         state && {
           ...state,
           ...(mergedObservation && { mergedObservation }),
+          ...(originalHoldReason && { originalHoldReason }),
           ...(checkApproval && { checkApproval }),
           ...(recoveryWait && { recoveryWait }),
           ...(wait && { wait }),

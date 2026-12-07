@@ -856,6 +856,78 @@ function runner(
   });
 }
 
+test("A diagnosis replan delivers the Goal note without a Planner session audit", async () => {
+  using f = fixture();
+  const goalId = register(f.store);
+  const taskId = addTask(f.store, goalId);
+  const state = f.store.v2Task(taskId)!;
+  const held = f.store.transitionV2Task(taskId, state.revision, {
+    stage: state.stage,
+    reason: "recommended-replan",
+    holdReason: "investigator-replan",
+  })!;
+  const executionId = randomUUID();
+  const staleExecutionId = randomUUID();
+  f.store.workflowWrite((_db, audit) => {
+    for (const id of [staleExecutionId, executionId])
+      audit.append("task.diagnosis-replan-authorized", "task", taskId, {
+        revision: held.revision,
+        executionId: id,
+      });
+  });
+  const note = f.store.getGoalNote(goalId)!;
+  const actor = runner(f.store, async (plan, id) => {
+    assert.equal(plan.command.workSession, undefined);
+    assert.ok(
+      plan.sandbox.readOnlyFiles?.some(
+        ({ path }) => path === "task-diagnosis.json",
+      ),
+    );
+    return {
+      id,
+      outcome: "ok",
+      response: Buffer.from(claudeResult({ result: "{}" })),
+    };
+  });
+  const input: GoalPlannerInput = {
+    goalId,
+    executionId,
+    main,
+    note,
+    replan: {
+      taskId,
+      revision: held.revision,
+      diagnosis: {
+        class: "task-content",
+        evidence: [{ kind: "trace", ref: "fixture evidence" }],
+        recommended: "replan",
+      },
+    },
+    request: {
+      readNoteVersion: note.version,
+      triggerEventId: executionId,
+      main,
+      goalScope: f.store.getGoal(goalId)!.content.scope,
+      tasks: [],
+      evidence: [],
+    },
+  };
+  await assert.rejects(
+    actor.runGoalPlanner(
+      { ...input, executionId: staleExecutionId },
+      f.root,
+      () => true,
+    ),
+    { code: "stale-planner-answer" },
+  );
+  await actor.runGoalPlanner(input, f.root, () => true);
+  const kinds = f.store
+    .listEvents({ subjectId: goalId, limit: 30 })
+    .map(({ kind }) => kind);
+  assert.ok(kinds.includes("goal.note-delivered"));
+  assert.ok(!kinds.includes("goal.planner-session"));
+});
+
 const session = "b912f718-c524-49ba-ae8d-647901e2a0d3";
 const frame = (text = "prior Planner turn") =>
   Buffer.from(

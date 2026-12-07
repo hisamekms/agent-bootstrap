@@ -1070,13 +1070,16 @@ Claude tool policy, no project mounts, no WorkSession, and no Researcher access.
 With external authentication, add `Investigator` to `secretEnv.<VAR>.actors` in
 private configuration to deliver that variable by secret file. Rerun
 `agent-bootstrap secrets test <VAR> --target <path>` after updating the grant.
+Without an Investigator grant, external authentication leaves the Investigator
+disabled and preserves the original Task hold. `agent-bootstrap doctor`
+reports the missing grant for Workflow v2.
 The Investigator requires the same current containment pass as the Planner.
 A matching pass for the same variable, pinned CLI, and containment
 configuration covers both actors.
 
 Secret-file launches use only the built-in provider egress to
-`api.anthropic.com:443`. For a launch without a secret-file grant, put any
-required additional HTTPS destinations under `egress.Investigator`.
+`api.anthropic.com:443`. For an API-key launch, put any required additional
+HTTPS destinations under `egress.Investigator`.
 Investigator receives added egress only from its own actor key.
 
 ## Diagnose and retry a failed Task
