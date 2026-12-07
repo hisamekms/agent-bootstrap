@@ -8,6 +8,7 @@ import {
   linkSync,
   lstatSync,
   readFileSync,
+  readdirSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
@@ -45,6 +46,7 @@ import { OUTBOUND_SCREEN_MAX_INPUT_BYTES } from "../src/outbound-screen.ts";
 import {
   leaseConciergeVolume,
   osOwnedVolumeMetadata,
+  seedConciergeOnboarding,
 } from "../src/volumes/concierge.ts";
 import {
   MountBusy,
@@ -790,8 +792,14 @@ test(
         {
           phase: "post",
           reason: "clean",
-          entries_scanned: 2,
-          bytes_scanned: transcript.length + name.length + "history".length,
+          // The pre-start seed adds history/.claude.json.
+          entries_scanned: 3,
+          bytes_scanned:
+            transcript.length +
+            name.length +
+            "history".length +
+            "history/.claude.json".length +
+            '{"hasCompletedOnboarding":true}'.length,
           finish_mode: "delivered",
         },
       ],
@@ -1141,6 +1149,54 @@ const signedCache = ({
     receivedAt: 1_700_000_000_000,
     ...extra,
   });
+
+test("Concierge marks onboarding done on a fresh dedicated volume", async (t) => {
+  const { volume: makeVolume } = fixture(t);
+  const volume = makeVolume();
+  volume.init();
+  const lease = await leaseConciergeVolume(volume, "history", {
+    ensureAudit: audit,
+  });
+  assert.deepEqual(
+    JSON.parse(readFileSync(join(lease.directory, ".claude.json"), "utf8")),
+    { hasCompletedOnboarding: true },
+  );
+  await lease.finish("unarmed");
+  assert.equal(volume.status().quarantine, undefined);
+});
+
+test("Concierge onboarding seed adds only the flag and leaves other entries alone", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "ab-onboarding-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, ".claude.json");
+  writeFileSync(path, JSON.stringify({ userID: "fixture", projects: {} }));
+  seedConciergeOnboarding(dir);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), {
+    userID: "fixture",
+    projects: {},
+    hasCompletedOnboarding: true,
+  });
+  assert.deepEqual(
+    readdirSync(dir).filter((name) => name !== ".claude.json"),
+    [],
+  );
+  // Already marked: unchanged bytes.
+  const marked = readFileSync(path);
+  seedConciergeOnboarding(dir);
+  assert.deepEqual(readFileSync(path), marked);
+  for (const contents of ["not json", "[]", '"text"']) {
+    writeFileSync(path, contents);
+    seedConciergeOnboarding(dir);
+    assert.equal(readFileSync(path, "utf8"), contents);
+  }
+  // A link is never followed or replaced.
+  rmSync(path);
+  writeFileSync(join(dir, "target.json"), "{}");
+  symlinkSync("target.json", path);
+  seedConciergeOnboarding(dir);
+  assert.equal(lstatSync(path).isSymbolicLink(), true);
+  assert.equal(readFileSync(join(dir, "target.json"), "utf8"), "{}");
+});
 
 test("Concierge skips only root-owned macOS metadata directories at the volume root", () => {
   const stat = (uid: number, directory = true, link = false) => ({
