@@ -247,6 +247,16 @@ alignments of long runs and limits those runs to one decode. The host screens
 relative symlink targets as text. Within the directory mounted in the guest,
 parent traversal can reach only the link's own ancestors in that directory.
 
+After a clean pre-start scan, the host marks the pinned CLI's first-run
+onboarding as done in the dedicated directory (`hasCompletedOnboarding` in
+`.claude.json`). Onboarding checks `platform.claude.com`, which secret-file
+egress does not allow, so a fresh volume would otherwise exit at startup. The
+host only creates the file or adds that flag to a regular JSON object; it
+leaves links and unparsable files alone. The workspace trust prompt for
+`/repo` still appears once for the operator, and the CLI keeps the answer in
+the volume. Its default choice is "No, exit", so move to "Yes, I trust this
+folder" before pressing Enter.
+
 At the volume root, the scan skips the root-owned directories that macOS
 creates on an attached image (`.fseventsd`, `.Spotlight-V100` and `.Trashes`).
 Guests mount only a directory below the root and write as the host user, so

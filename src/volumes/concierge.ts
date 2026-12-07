@@ -1,4 +1,16 @@
-import { constants, type Stats } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+  type Stats,
+} from "node:fs";
+import { randomBytes } from "node:crypto";
 import { lstat, open, readdir, readlink } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import { missing, mountSegment } from "../config/layers.ts";
@@ -635,6 +647,61 @@ async function scanVolume(
   }
 }
 
+const onboardingMaxBytes = 1024 * 1024;
+
+/** Mark the pinned CLI's first-run onboarding as done in a dedicated
+ * Concierge configuration directory. Onboarding checks platform.claude.com,
+ * which secret-file egress does not allow, so a fresh volume would exit there.
+ * The self-test seeds its throwaway directory the same way. Only an absent
+ * file or a regular JSON object without the flag changes; links, other
+ * entries and unparsable files are left for the scans and the CLI. Call it
+ * only while no guest holds the directory. */
+export function seedConciergeOnboarding(directory: string): void {
+  const path = join(directory, ".claude.json");
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  if (!info) {
+    writeFileSync(path, JSON.stringify({ hasCompletedOnboarding: true }), {
+      mode: 0o600,
+      flag: "wx",
+    });
+    return;
+  }
+  if (!info.isFile() || info.size > onboardingMaxBytes) return;
+  let state: unknown;
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const opened = fstatSync(fd);
+    if (opened.dev !== info.dev || opened.ino !== info.ino) return;
+    state = JSON.parse(utf8.decode(readFileSync(fd)));
+  } catch {
+    return;
+  } finally {
+    closeSync(fd);
+  }
+  if (!state || typeof state !== "object" || Array.isArray(state)) return;
+  if (
+    (state as { hasCompletedOnboarding?: unknown }).hasCompletedOnboarding ===
+    true
+  )
+    return;
+  // The same name shape as the CLI's own atomic writes.
+  const temporary = join(
+    directory,
+    `.claude.json.${process.pid}.${randomBytes(6).toString("hex")}.tmp`,
+  );
+  try {
+    writeFileSync(
+      temporary,
+      JSON.stringify({ ...state, hasCompletedOnboarding: true }),
+      { mode: 0o600, flag: "wx" },
+    );
+    renameSync(temporary, path);
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    throw error;
+  }
+}
+
 /** Hold this lease from pre-scan until the VM has stopped and a post-scan
  * completes. Keep the lease quarantined when VM shutdown is unconfirmed. */
 export async function leaseConciergeVolume(
@@ -707,6 +774,7 @@ export async function leaseConciergeVolume(
       ensureOwnership?.();
       try {
         directory = volume.directory(dir, true);
+        seedConciergeOnboarding(directory);
       } catch {
         result.reason = "unreadable-entry";
       }
