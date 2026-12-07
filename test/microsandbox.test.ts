@@ -215,8 +215,9 @@ if (args[0] === '--version') {
     if (args.includes('--no-stdin')) process.stdout.write('stdin disabled');
     else for await (const chunk of process.stdin) process.stdout.write(chunk);
   }
-  else if (command[2] === 'fixture-work-session') {
+  else if (command.at(-1) === 'fixture-work-session') {
     if (mode === 'work-session-fail') fail();
+    if (mode === 'work-session-timeout') await new Promise(resolve => setTimeout(resolve, 30000));
     if (mode === 'work-session-oversize') process.stdout.write(Buffer.alloc(${WORK_SESSION_MAX_BYTES + WORK_SESSION_HEADER_BYTES + 1}));
     else process.stdout.write('session-state-missing\\n');
   }
@@ -1151,6 +1152,14 @@ test("WorkSession uses exec pipes and capture failure leaves the Worker result i
     assert.ok(create);
     assert.ok(!create.args.some((arg) => arg.startsWith("--mount")));
     const execs = events.filter(({ args }) => args[0] === "exec");
+    for (const { args } of execs.filter(
+      ({ args }) => args.at(-1) === "fixture-work-session",
+    )) {
+      const wrapper = args.at(-3)!;
+      const kill = wrapper.indexOf("kill -KILL");
+      assert.ok(kill >= 0 && kill < wrapper.indexOf('exec /bin/sh -ec "$1"'));
+      assert.match(wrapper, /\^Uid:.*1000/);
+    }
     assert.deepEqual(
       execs.map(({ args }) => args.includes("--no-stdin")),
       [false, true, false, true, false, true],
@@ -1889,6 +1898,17 @@ test("research MCP configuration travels in private staging outside the task fil
     const path = join(review, RESEARCH_MCP_CONFIG_FILE);
     assert.equal(await readFile(path, "utf8"), researchMcpConfig);
     assert.equal((await lstat(path)).mode & 0o777, 0o600);
+    const restore = Buffer.from('{"text":"earlier turn"}\n');
+    const run = await runtime.exec(handle, {
+      argv: ["fixture-stdin"],
+      timeoutMs: 1000,
+      workSession: { restore, capture: "fixture-work-session" },
+    });
+    assert.deepEqual(run.stdout, restore);
+    assert.equal(
+      Buffer.from(run.workSession!).toString(),
+      "session-state-missing\n",
+    );
   } finally {
     await runtime.destroy(handle);
   }
@@ -3672,3 +3692,28 @@ test("Microsandbox stages packages after the tree and selects only non-environme
     "packages/a/source",
   ]);
 });
+
+test(
+  "a timed-out WorkSession capture preserves a successful command result",
+  { timeout: 10_000 },
+  async (t) => {
+    const f = await fixture(t);
+    const handle = await f.runtime.create({ maxLifetimeMs: 4000 });
+    try {
+      await f.setMode("work-session-timeout");
+      const result = await f.runtime.exec(handle, {
+        argv: ["fixture-stdin"],
+        timeoutMs: 1000,
+        workSession: { capture: "fixture-work-session" },
+      });
+      assert.equal(result.status, "exited");
+      assert.equal(result.exitCode, 0);
+      assert.equal(
+        Buffer.from(result.workSession!).toString(),
+        "session-state-capture-timeout\n",
+      );
+    } finally {
+      await f.runtime.destroy(handle);
+    }
+  },
+);

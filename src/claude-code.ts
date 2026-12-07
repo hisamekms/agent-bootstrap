@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { conciergeWatchInstall } from "./concierge-events-guest.ts";
 import { claudeSessionRoot, guestWorkSession } from "./work-session-guest.ts";
+import { createWorkSessionState } from "./work-session-state.ts";
 import type { WorkSessionLaunch } from "./work-session-state.ts";
 import {
   conciergeObserverReport,
@@ -436,6 +437,10 @@ const secretAgentSetup = `if verify_uid=$(id -u verify 2>/dev/null); then
 const secretMountSetup = `mkdir -m 700 /run/secrets
     mount -t tmpfs -o mode=0700,nosuid,nodev,noexec,size=64k tmpfs /run/secrets`;
 
+const secretDirectoryVariables = `claude_home=${SECRET_TOOL_DIRS.home}
+    claude_config=${SECRET_TOOL_DIRS.config}
+    claude_tmp=${SECRET_TOOL_DIRS.tmp}`;
+
 function secretFileSetup(
   cwd: string,
   worker: boolean,
@@ -445,10 +450,9 @@ function secretFileSetup(
     ${secretManagedSetup}
     ${secretAgentSetup}
     ${worker ? `chown -hR agent:agent ${cwd}` : `chmod -R a+rX ${cwd}`}
-    claude_home=${SECRET_TOOL_DIRS.home}
-    claude_config=${SECRET_TOOL_DIRS.config}
-    claude_tmp=${SECRET_TOOL_DIRS.tmp}
+    ${secretDirectoryVariables}
     mkdir -p "$claude_home" "$claude_config" "$claude_tmp"
+    ${worker ? `mount -t tmpfs -o mode=0700,nosuid,nodev,noexec,size=256m tmpfs "$claude_config"` : ""}
     chmod 755 /home/agent /home/agent/run
     chown agent:agent "$claude_home" "$claude_config" "$claude_tmp"
     ${
@@ -662,6 +666,7 @@ function secretFileLaunch(
   probe: boolean,
   worker: boolean,
   researcher = false,
+  workSession = false,
 ): string {
   // Keep the challenge script in the shell temp directory, outside file-tool access.
   const observe = probe
@@ -706,8 +711,12 @@ function secretFileLaunch(
   // exec receives the variable in its initial process environment and writes
   // stderr separately from root's probe evidence. For Researcher, fd 3
   // preserves the question while the credential pipe occupies stdin.
+  // The pinned CLI treats CLAUDE_CODE_SKIP_PROMPT_HISTORY as a reason to
+  // disable session persistence, so a WorkSession run leaves it unset. Its
+  // history and transcript stay in the tmpfs config directory, which the VM
+  // discards; only the screened transcript is captured.
   return String.raw`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 ${CLAUDE_CODE_INSTRUCTION_ENV.join(" ")} \
-      CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 /bin/sh -ec '
+      ${workSession ? "" : "CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 "}/bin/sh -ec '
         ${secretReceive(variable)}
         ${worker ? 'eval "$1"; shift; snapshot_placeholders' : ""}
         ${probe ? `printf "%s\\n" "${CLAUDE_BWRAP_OK}" >&2` : ""}
@@ -761,8 +770,51 @@ Revision feedback for this attempt is in ${REVIEW_NOTES_GUEST_PATH}. Read it and
 export function secretFileLauncherTemplate(
   commitMessageRequired = false,
   scopeRequest = false,
+  research = false,
 ) {
+  const sessionId = "00000000-0000-0000-0000-000000000000";
+  const workSessionId = "secret-work-session-template";
+  const secretVariable = "FIXTURE_TOKEN";
+  const auth = { mode: "secret-file", variable: secretVariable } as const;
+  const worker = {
+    role: "Worker",
+    model: "fixture",
+    prompt: "Fixture",
+    maxTurns: 2,
+    timeoutMs: 1000,
+    shell: true,
+    ...(scopeRequest && { scopeRequest: true as const }),
+    ...(commitMessageRequired && { commitMessageRequired: true as const }),
+  } as const;
+  const resume = createWorkSessionState({
+    workSessionId,
+    harness: "claude",
+    sessionId,
+    secretVariable,
+    path: `projects/-workspace/${sessionId}.jsonl`,
+    bytes: new Uint8Array(),
+  });
+  const launches = [
+    { ...worker, workSession: { workSessionId } },
+    { ...worker, workSession: { workSessionId, resume } },
+    { ...worker, workSession: { workSessionId }, secretFileProbe: true },
+    {
+      ...worker,
+      baseUrl: "https://fixture.example",
+      workSession: { workSessionId, resume },
+    },
+  ] as const;
   return [
+    ...launches.map((task) => {
+      const command = buildClaudeCodeCommand(
+        task,
+        auth,
+        "alpine",
+        research,
+        sessionId,
+      );
+      return [command.argv, command.workSession?.capture];
+    }),
     secretFileSetup("/workspace", true),
     secretFileSetup("/review", false),
     secretFileSetup("/review", false, true),
@@ -773,6 +825,8 @@ export function secretFileLauncherTemplate(
     researcherInstruction,
     secretFileLaunch("FIXTURE_TOKEN", false, true),
     secretFileLaunch("FIXTURE_TOKEN", true, true),
+    secretFileLaunch("FIXTURE_TOKEN", false, true, false, true),
+    secretFileLaunch("FIXTURE_TOKEN", true, true, false, true),
     secretFilePlaceholderCleanup(),
     secretGitEnv,
     secretProbeEvidence,
@@ -903,15 +957,16 @@ function buildClaudeCodeCommand(
 ${workerScopeRequestInstruction}'`
           : promptAssignment;
   const worker = task.role === "Worker";
-  // Secret-file runs receive a real credential in the CLI process and must
-  // keep their no-persistent-state guarantee (secret files ADR, S6).
   const requestedSession =
-    task.workSession && worker && !secretFile && !research
+    task.workSession &&
+    worker &&
+    (!task.secretFileProbe || !task.workSession.resume)
       ? guestWorkSession(
           "claude",
           task.workSession,
-          claudeSessionRoot,
+          secretFile ? SECRET_TOOL_DIRS.config : claudeSessionRoot,
           freshSessionId,
+          secretFile ? auth.variable : undefined,
         )
       : undefined;
   const session =
@@ -950,7 +1005,8 @@ $(cat /review/operator-instruction.txt)"
   // them cannot change the session id or restore script.
   const sessionSetup = session
     ? `id=$(shift "$(($# - 2))"; printf '%s' "$1")
-    ${session.restore ? '(shift "$(($# - 2))"; /bin/sh -ec "$2")' : ""}`
+    ${session.restore ? '(shift "$(($# - 2))"; /bin/sh -ec "$2")' : ""}
+    ${session.restore && secretFile ? 'chown -hR agent:agent "$claude_config/projects"' : ""}`
     : "";
   const baseUrl = placeholderCleanup ? '"$tool_base_url"' : `'${task.baseUrl}'`;
   const path = "/usr/bin:/bin:/usr/sbin:/sbin";
@@ -965,8 +1021,13 @@ $(cat /review/operator-instruction.txt)"
   // The secret-file Worker passes the fixed bootstrap after its other
   // arguments so the launcher and bootstrap fit within the per-argument limit.
   const bootstrap = placeholderCleanup
-    ? `    /bin/sh -ec "${task.baseUrl ? "$4" : "$3"}"\n`
-    : guestSetup;
+    ? `    /bin/sh -ec "${task.baseUrl ? "$4" : "$3"}"
+    umask 077
+    ${secretDirectoryVariables}`
+    : `${guestSetup}    test ! -e /root/.claude`;
+  const workerBootstrap = `${guestSetup}
+    test ! -e /root/.claude
+    ${secretFileSetup(cwd, true)}`;
   // Bootstrap and secret delivery use the system PATH. The tool PATH starts
   // at the CLI, after the privilege drop in secret-file mode.
   // The schema is its own argument, $2, so the script keeps its margin under
@@ -977,12 +1038,12 @@ ${schema ? `    answer_schema="$2"\n` : ""}${task.environment ? `    export PATH
 ${
   researcher
     ? secretFile
-      ? `claude_home=${SECRET_TOOL_DIRS.home}
-    claude_config=${SECRET_TOOL_DIRS.config}
-    claude_tmp=${SECRET_TOOL_DIRS.tmp}`
+      ? secretDirectoryVariables
       : `claude_home=${researcherHome}
     claude_config=${researcherConfig}`
-    : `${bootstrap}    test ! -e /root/.claude
+    : placeholderCleanup
+      ? bootstrap
+      : `${bootstrap}
 ${
   secretFile
     ? secretFileSetup(cwd, worker, task.role === "Reviewer")
@@ -1059,7 +1120,7 @@ ${RESEARCH_TOOL_INSTRUCTION}"`
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 \\
       DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 \\
       ${researcher ? "CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 " : ""}${CLAUDE_CODE_INSTRUCTION_ENV.join(" ")} \\
-      ${secretFile ? `${secretFileLaunch(auth.variable, task.secretFileProbe === true, worker, researcher)} ` : ""}${CLAUDE_CODE.guestPath} -p ${credential?.bare ? "--bare " : ""}--strict-mcp-config --setting-sources '' \\
+      ${secretFile ? `${secretFileLaunch(auth.variable, task.secretFileProbe === true, worker, researcher, worker && session !== undefined)} ` : ""}${CLAUDE_CODE.guestPath} -p ${credential?.bare ? "--bare " : ""}--strict-mcp-config --setting-sources '' \\
         --disable-slash-commands ${sessionFlags} --output-format json \\
         --model '${task.model}' --max-turns ${maxTurns} ${schema ? '--json-schema "$answer_schema" ' : ""}\\
         --permission-mode "$permission_mode" \\
@@ -1079,6 +1140,10 @@ ${RESEARCH_TOOL_INSTRUCTION}"`
     fi
     ${output}
   `;
+  const researchCommand =
+    canResearch && !research
+      ? buildClaudeCodeCommand(task, auth, guest, true, freshSessionId)
+      : undefined;
   return {
     argv: [
       "/bin/sh",
@@ -1089,7 +1154,7 @@ ${RESEARCH_TOOL_INSTRUCTION}"`
       ...(schema ? [CLAUDE_ANSWER_SCHEMAS[schema]] : []),
       ...(placeholderCleanup ? [secretFilePlaceholderCleanup(cwd)] : []),
       ...(placeholderCleanup && task.baseUrl ? [task.baseUrl] : []),
-      ...(placeholderCleanup ? [guestSetup] : []),
+      ...(placeholderCleanup ? [workerBootstrap] : []),
       ...(session ? [session.sessionId!, session.restore] : []),
     ],
     timeoutMs: task.timeoutMs,
@@ -1102,16 +1167,10 @@ ${RESEARCH_TOOL_INSTRUCTION}"`
             : "session-state-missing",
       }),
     claudeMaxTurns: maxTurns,
-    ...(canResearch &&
-      !research && {
-        researchArgv: buildClaudeCodeCommand(
-          task,
-          auth,
-          guest,
-          true,
-          freshSessionId,
-        ).argv,
-      }),
+    ...(researchCommand && {
+      researchArgv: researchCommand.argv,
+      ...(researchCommand.workSession && { researchWorkSession: true }),
+    }),
     ...(secretFile ? { claudeSecretVariable: auth.variable } : {}),
     ...(task.shell ? { claudeShell: true } : {}),
     ...(task.secretFileProbe ? { secretFileProbe: true } : {}),

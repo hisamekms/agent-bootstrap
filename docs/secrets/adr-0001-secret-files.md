@@ -84,7 +84,7 @@ one CLI version, not about the name.
 
 - `agent-bootstrap secrets test <variable>` runs the self-test from
   Evidence for one granted variable on the pinned CLI. It records a pass
-  for the pair (variable, CLI version) in the host state.
+  for the variable, CLI version, and containment digest in the host state.
 - The adapter refuses a run with a grant that has no recorded pass for
   the pinned CLI version.
 - A pass is also bound to a containment digest. The digest covers the
@@ -218,13 +218,21 @@ command it runs must be contained. For Claude this means:
 A secret run loses WebFetch, WebSearch, Agent and Skill, as runs with a
 mount do.
 
-### S6. No state outlives the run
+### S6. Guest configuration is discarded with the VM
 
-The launcher turns off persistent tool state that could carry content to
-a later run: for Claude, auto memory (`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`)
-and prompt history (`CLAUDE_CODE_SKIP_PROMPT_HISTORY=1`), together with
-`--no-session-persistence`. The configuration directory is discarded
-with the VM.
+The launcher disables auto memory (`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`)
+and prompt history (`CLAUDE_CODE_SKIP_PROMPT_HISTORY=1`). Claude runs use
+`--no-session-persistence` except when an eligible v2 Executor uses a
+WorkSession. That Executor writes its transcript in a guest tmpfs. The pinned
+CLI also turns session persistence off when prompt history is skipped, so a
+WorkSession run, including the self-test probe, leaves prompt history on. Its
+history stays in the same tmpfs configuration directory, is never captured,
+and is discarded with the VM. Only a
+bounded, screened transcript can outlive the run in private host Task state.
+The host binds the transcript to the delivery mode and variable and applies
+the in-memory screen in S7 before saving or restoring it. A match or an
+incomplete screen stops the Task as `credential-leak`. The Worker self-test
+starts a fresh session and requires a valid, screened capture.
 
 ### S7. The host screens for the value
 
@@ -241,8 +249,14 @@ Screening is best effort. Containment (S4 and S5) is the control.
   instead of keeping a quarantined copy. It records a
   `secret-leak-suspected` event that names the variable and the sink.
 
-Screening does not catch encoded leaks, such as base64, or derived
-credentials that the tool writes. Both stay out of scope.
+The WorkSession screen checks raw bytes and their 16-byte windows,
+standard and URL-safe base64 at all three byte alignments (including after
+removing whitespace and JSON `\n` and `\r` escapes), case-insensitive hex,
+and percent-encoded bytes with or without form-style `+` for spaces.
+It also checks the UTF-8 value, 16-byte windows, base64, and hex after up to
+two passes of JSON unescaping. These in-memory comparisons are best effort
+against adversarial encodings. The other sinks retain their own
+screening rules.
 
 This adds to `claude.leakPatterns`.
 

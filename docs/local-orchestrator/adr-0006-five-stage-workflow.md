@@ -216,7 +216,7 @@ Conductor は host にある決定的な状態機械である。LLM を使わな
   Conductor は Planner を呼んで計画し直す（D8）。
 - Collision（D13）は別に数える。実装の不合格の回数には入れない。
 - v2 は Claude Code で WorkSession を既定で再開する。Codex は
-  `workSessionEnabled: true` を指定したアダプターだけで再開する。往復の上限は
+  ユーザー設定または非公開の `local.json` で `codex.workSession: true` を指定した場合に再開する。往復の上限は
   `min(budgets.maxRetries, MAX_REVISIONS)`。
 - **長い Task は、途中のコミットと短い進捗メモを残してよい（PR 4）。** 作業ツリーは実行の
   たびに固定したコミットから作り直すので、候補を固定する前に中断すると、コミットして

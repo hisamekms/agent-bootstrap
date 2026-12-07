@@ -17490,10 +17490,19 @@ for (const scenario of [
   "resume",
   "missing",
   "too-large",
+  "secret-too-large",
+  "secret-mode-mismatch",
+  "secret-mode-mismatch-audit-fault",
+  "secret-capture-missing",
+  "secret-capture-too-large",
+  "secret-capture-timeout",
+  "research-route-token",
   "invalid",
   "owner-mismatch",
   "credential",
   "stored-screen-incomplete",
+  "secret-stored-screen-incomplete",
+  "secret-session-blocked",
   "audit-fault",
   "progress",
   "progress-too-large",
@@ -17653,7 +17662,9 @@ for (const scenario of [
         join(directory, "work-sessions", stage().workSessionId!, "snapshot");
       const credential = ["sk", "ant", "fixture".repeat(5)].join("-");
       const role = claudeRoleHarness({
-        auth: { mode: "external" },
+        auth: scenario.startsWith("secret-")
+          ? { mode: "secret-file", variable: "FIXTURE_TOKEN" }
+          : { mode: "external" },
         model: "fixture",
         tools: [],
       });
@@ -17789,6 +17800,19 @@ for (const scenario of [
                       ({ kind }) => kind === "task.work-session-authorized",
                     ),
                 );
+                if (scenario === "secret-session-blocked") {
+                  assert.equal(
+                    plan.command.claudeSecretVariable,
+                    "FIXTURE_TOKEN",
+                  );
+                  assert.ok(plan.command.workSession);
+                  return {
+                    id: id!,
+                    outcome: "failed",
+                    code: "credential-leak",
+                    workSessionBlocked: true,
+                  };
+                }
                 const workspace = {
                   "docs/a.md": `Working text ${workers.length}\n`,
                 } as Record<string, string>;
@@ -17896,12 +17920,27 @@ for (const scenario of [
                     "The decoded progress should reach the active screen",
                   );
                 }
+                const firstCapture =
+                  scenario === "secret-capture-missing"
+                    ? undefined
+                    : scenario === "secret-capture-too-large"
+                      ? Buffer.from("session-state-too-large\n")
+                      : scenario === "secret-capture-timeout"
+                        ? Buffer.from("session-state-capture-timeout\n")
+                        : undefined;
+                const workSession =
+                  scenario.startsWith("secret-capture-") && workers.length === 1
+                    ? firstCapture
+                    : Buffer.from(
+                        `projects/-workspace/${sessionId}.jsonl\n${JSON.stringify({ text })}\n`,
+                      );
                 return {
                   id: id!,
                   outcome: "ok",
-                  workSession: Buffer.from(
-                    `projects/-workspace/${sessionId}.jsonl\n${JSON.stringify({ text })}\n`,
-                  ),
+                  ...(scenario === "research-route-token" &&
+                  workers.length === 2
+                    ? { workSessionDiscard: "research-route-token" as const }
+                    : workSession && { workSession }),
                   artifacts: { files: [], tree },
                 };
               },
@@ -18056,6 +18095,7 @@ for (const scenario of [
 
       if (
         scenario === "credential" ||
+        scenario === "secret-session-blocked" ||
         scenario === "progress-credential" ||
         scenario === "progress-secret-screen" ||
         scenario === "progress-scan-incomplete"
@@ -18085,6 +18125,15 @@ for (const scenario of [
             store.listEvents({ subjectId: taskId, limit: 50 }),
           ).includes(credential),
         );
+        if (scenario === "secret-session-blocked") {
+          assert.equal(existsSync(snapshotPath()), false);
+          assert.partialDeepStrictEqual(
+            audit("task.work-session-withheld")?.data,
+            {
+              reason: "session-state-screen-blocked",
+            },
+          );
+        }
         if (scenario === "credential") {
           assert.match(
             readFileSync(snapshotPath(), "utf8"),
@@ -18224,16 +18273,21 @@ for (const scenario of [
         return;
       }
 
-      if (scenario === "stored-screen-incomplete") {
+      if (
+        scenario === "stored-screen-incomplete" ||
+        scenario === "secret-stored-screen-incomplete"
+      ) {
+        const secret = scenario === "secret-stored-screen-incomplete";
+        const reason = secret ? "credential-leak" : "scan-incomplete";
         screenIncomplete = true;
         await conductor.tick();
-        assert.equal(stage().holdReason, "scan-incomplete");
+        assert.equal(stage().holdReason, reason);
         assert.equal(workers.length, 1);
         const refusal = store
           .listEvents({ subjectId: taskId, limit: 10 })
           .find(({ kind }) => kind === "task.work-session-withheld");
         assert.partialDeepStrictEqual(refusal?.data, {
-          detail: "scanner-error",
+          detail: secret ? "secret-file-screen" : "scanner-error",
         });
         screenIncomplete = false;
         store.resumeV2Task(taskId, stage().revision, "cli");
@@ -18246,7 +18300,7 @@ for (const scenario of [
         assert.equal(workers[1]?.restored, false);
         assert.match(workers[1]?.feedback ?? "", /gate evidence/);
         assert.partialDeepStrictEqual(audit("task.work-session-reset")?.data, {
-          reason: "scan-incomplete",
+          reason,
         });
         return;
       }
@@ -18256,8 +18310,62 @@ for (const scenario of [
         stage().workSessionId!,
         "snapshot",
       );
+      if (scenario.startsWith("secret-capture-")) {
+        assert.equal(existsSync(snapshot), false);
+        assert.partialDeepStrictEqual(
+          audit("task.work-session-capture")?.data,
+          {
+            reason: scenario
+              .replace("secret-capture-", "session-state-")
+              .replace("state-timeout", "state-capture-timeout"),
+          },
+        );
+        await conductor.tick();
+        assert.equal(stage().stage, "check");
+        assert.equal(stage().holdReason, null);
+        assert.equal(workers[1]?.restored, false);
+        return;
+      }
+      if (scenario === "research-route-token") {
+        const previous = readFileSync(snapshot);
+        await conductor.tick();
+        assert.equal(stage().stage, "check");
+        assert.equal(workers[1]?.restored, true);
+        assert.deepEqual(readFileSync(snapshot), previous);
+        assert.partialDeepStrictEqual(
+          audit("task.work-session-capture")?.data,
+          {
+            reason: "session-state-invalid",
+            detail: "research-route-token",
+          },
+        );
+        return;
+      }
+      if (scenario.startsWith("secret-mode-mismatch")) {
+        const payload = readFileSync(snapshot)
+          .subarray(65)
+          .toString()
+          .replace("secret-file FIXTURE_TOKEN\n", "plain\n");
+        const previous = Buffer.from(
+          createHash("sha256").update(payload).digest("hex") + "\n" + payload,
+        );
+        writeFileSync(snapshot, previous);
+        if (scenario === "secret-mode-mismatch-audit-fault") {
+          store.workflowWrite((db) =>
+            db.exec(`
+            CREATE TEMP TRIGGER refuse_mode_mismatch_audit BEFORE INSERT ON events
+            WHEN NEW.kind = 'task.work-session-authorized'
+            BEGIN SELECT RAISE(ABORT, 'fixture audit fault'); END;
+          `),
+          );
+          await assert.rejects(conductor.tick(), { code: "write-failed" });
+          assert.equal(workers.length, 1);
+          assert.deepEqual(readFileSync(snapshot), previous);
+          return;
+        }
+      }
       if (scenario === "missing") unlinkSync(snapshot);
-      if (scenario === "too-large")
+      if (scenario === "too-large" || scenario === "secret-too-large")
         writeFileSync(snapshot, Buffer.alloc(WORK_SESSION_MAX_BYTES + 1024));
       if (scenario === "invalid") writeFileSync(snapshot, "broken snapshot");
       if (scenario === "owner-mismatch") {
@@ -18320,6 +18428,10 @@ for (const scenario of [
         stage().holdReason ?? errors.join(", "),
       );
       const firstRevision = workers[1]!;
+      assert.partialDeepStrictEqual(audit("task.work-session-capture")?.data, {
+        status: "screened",
+        bytes: Buffer.byteLength('{"text":"transcript fixture"}\n'),
+      });
       assert.equal(firstRevision.restored, scenario === "resume");
       assert.equal(
         firstRevision.sessionId === workers[0]!.sessionId,
@@ -18343,7 +18455,7 @@ for (const scenario of [
           .find(({ kind }) => kind === "task.work-session-authorized");
         assert.partialDeepStrictEqual(launch?.data, {
           mode: "fresh",
-          reason: `session-state-${scenario}`,
+          reason: `session-state-${scenario.replace(/^secret-/, "")}`,
         });
         return;
       }

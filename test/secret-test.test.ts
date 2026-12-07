@@ -23,6 +23,7 @@ import {
 import {
   createSecretResearchProbe,
   evaluateSecretTest,
+  screenSecretTestWorkSession,
   secretTestPrompt,
 } from "../src/local-orchestrator/secret-test.ts";
 import {
@@ -78,7 +79,7 @@ test("secret self-test records match the variable, pinned CLI version and contai
     assert.equal(researchFacts[0]?.passed, false);
     assert.notEqual(researchFacts[0]?.version, configuredFacts()[0]?.version);
     recordSecretTestPass(state, variable, undefined, undefined, true, true);
-    assert.equal(configuredFacts()[0]?.passed, false);
+    assert.equal(configuredFacts()[0]?.passed, true);
     assert.equal(
       secretTestFacts(withResearch, state, ALPINE_3_23.reference)[0]?.passed,
       true,
@@ -99,7 +100,13 @@ test("secret self-test records match the variable, pinned CLI version and contai
     );
 
     const directory = join(state, "secret-tests", CLAUDE_CODE.version);
-    const path = join(directory, `${variable}.json`);
+    const [version, fingerprint] = secretTestFacts(
+      { secretEnv: config.secretEnv },
+      state,
+      ALPINE_3_23.reference,
+    )[0]!.version.split(":");
+    const path = join(directory, `${variable}.${fingerprint}.json`);
+    assert.equal(version, CLAUDE_CODE.version);
     const pass = await readFile(path);
     assert.equal((await stat(directory)).mode & 0o777, 0o700);
     assert.equal((await stat(path)).mode & 0o777, 0o600);
@@ -269,6 +276,7 @@ function fixture(extraSignals: string[] = []) {
     files,
     audit,
     auditScreened: true,
+    workSessionScreened: true,
     runSucceeded: true,
   };
 }
@@ -481,4 +489,49 @@ test("the secret self-test rejects new empty sandbox placeholders in collected f
   const result = evaluateSecretTest({ ...input, files });
   assert.equal(result.checks.placeholdersCleaned, false);
   assert.equal(result.pass, false);
+});
+
+test("the Worker self-test requires a valid screened WorkSession frame", async () => {
+  const value = Buffer.from("fictional/+ containment marker");
+  const screen = createSecretScreen(value);
+  const input = fixture();
+  const frame = (text: string) =>
+    Buffer.from(
+      "projects/-workspace/12345678-1234-1234-1234-123456789abc.jsonl\n" +
+        JSON.stringify({ text }) +
+        "\n",
+    );
+  try {
+    for (const [captured, expected] of [
+      [frame("ordinary transcript"), true],
+      [undefined, false],
+      [Buffer.from("session-state-capture-timeout\n"), false],
+      [frame(value.toString()), false],
+      [frame(value.toString("base64url")), false],
+      [frame(value.toString("hex").toUpperCase()), false],
+    ] as const) {
+      const workSessionScreened = await screenSecretTestWorkSession(
+        "probe",
+        captured,
+        screen,
+      );
+      assert.equal(workSessionScreened, expected);
+      const report = evaluateSecretTest({ ...input, workSessionScreened });
+      assert.equal(report.checks.workSessionScreened, expected);
+      assert.equal(report.pass, expected);
+      captured?.fill(0);
+    }
+    screen.close();
+    assert.equal(
+      await screenSecretTestWorkSession(
+        "probe",
+        frame("ordinary transcript"),
+        screen,
+      ),
+      false,
+    );
+  } finally {
+    screen.close();
+    value.fill(0);
+  }
 });

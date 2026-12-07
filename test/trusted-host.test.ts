@@ -59,6 +59,7 @@ import {
   SandboxRuntimeError,
   VERIFICATION_FAILURE_VERDICT,
   VERIFICATION_TAIL_PATH,
+  WORK_SESSION_MAX_BYTES,
 } from "../src/sandbox-runtime.ts";
 import {
   HostAuditError,
@@ -2910,10 +2911,12 @@ test("Researcher returns a failure class without guest failure text", async (t) 
   assert.ok(!JSON.stringify(run).includes(credential));
 });
 
-function secretRunFixture(t: { after(fn: () => void): void }) {
+function secretRunFixture(
+  t: { after(fn: () => void): void },
+  value = Buffer.from("fixture-secret-abcdefghijklmnopqrstuvwxyz"),
+) {
   const settings = fixture(t) + ".settings";
   writeFileSync(settings, "{}");
-  const value = Buffer.from("fixture-secret-abcdefghijklmnopqrstuvwxyz");
   const screen = createSecretScreen(value);
   const history: string[] = [];
   let delivery: Parameters<SecretFileDelivery["authorize"]>[0] | undefined;
@@ -2926,6 +2929,7 @@ function secretRunFixture(t: { after(fn: () => void): void }) {
       return acknowledged;
     },
     matches: screen.matches,
+    matchesExact: screen.matchesExact,
     snapshotForResearch: screen.snapshot,
     clearScreen: screen.close,
     authorize(audit) {
@@ -3127,14 +3131,12 @@ for (const role of ["Planner", "Worker", "Reviewer"] as const) {
             return ruleDigest;
           },
           async exec(_handle, launched) {
-            assert.equal(launched.workSession, undefined);
+            assert.deepEqual(launched.workSession, command.workSession);
             if (role === "Worker") {
-              assert.equal(launched.workSessionReason, "session-state-missing");
-              assert.match(
+              assert.equal(launched.workSessionReason, undefined);
+              assert.doesNotMatch(
                 launched.argv[2]!,
-                harness === "claude"
-                  ? /--no-session-persistence/
-                  : /--ephemeral/,
+                /--no-session-persistence|--ephemeral/,
               );
             }
             const [service] = observed.fake.opened!.policy.hostServices;
@@ -6824,7 +6826,9 @@ test("a failed Claude Reviewer captures its result and separately screens the ne
 });
 
 test("WorkSession frames cross the fake sandbox boundary only for an audited Worker", async (t) => {
-  const frame = Buffer.from("opaque transcript fixture");
+  const frame = Buffer.from(
+    'projects/-workspace/12345678-1234-1234-1234-123456789abc.jsonl\n{"text":"fixture"}\n',
+  );
   const command = {
     ...plan.command,
     workSession: {
@@ -6956,4 +6960,350 @@ test("task runs surface transient evidence only from audited gateway events", as
       witnessed ? 1 : undefined,
     );
   }
+});
+
+for (const phase of ["capture", "restore"] as const) {
+  for (const form of [
+    "raw",
+    "base64",
+    "url",
+    "json",
+    "json-unicode",
+    "unavailable",
+  ] as const) {
+    test(`secret-file WorkSession refuses ${form} during ${phase}`, async (t) => {
+      const token =
+        form === "json"
+          ? 'fictional-"\\-opaque-marker'
+          : form === "json-unicode"
+            ? "fictional-λ-opaque-marker"
+            : "fictional/+ opaque-marker";
+      const value = Buffer.from(token);
+      const secret = secretRunFixture(t, value);
+      const text =
+        form === "base64"
+          ? value.toString("base64")
+          : form === "url"
+            ? encodeURIComponent(token).replace("%2F", "%2f")
+            : form === "unavailable"
+              ? "ordinary transcript"
+              : token;
+      const encoded = JSON.stringify({ text }).replace("λ", "\\u03bb");
+      const transcript = Buffer.from(encoded + "\n");
+      const frame = Buffer.concat([
+        Buffer.from(
+          "projects/-workspace/12345678-1234-1234-1234-123456789abc.jsonl\n",
+        ),
+        transcript,
+      ]);
+      if (form === "unavailable") secret.channel.clearScreen();
+      const { host, calls, db } = observedFixture(
+        t,
+        {
+          async exec() {
+            await secret.deliver();
+            return {
+              status: "exited",
+              exitCode: 0,
+              stdout: Buffer.from('{"tool":"collect"}'),
+              stderr: Buffer.alloc(0),
+              workSession: frame,
+            };
+          },
+        },
+        undefined,
+        { claude: { ...secret.policy, auth: "external" } },
+      );
+      const run = await host.runWorker(
+        {
+          ...secret.plan,
+          command: {
+            ...secret.plan.command,
+            workSession: {
+              capture: "fixture capture",
+              ...(phase === "restore" && { restore: transcript }),
+            },
+          },
+        },
+        undefined,
+        undefined,
+        { secretFile: secret.channel, secretTest: "passed" },
+      );
+      assert.equal(run.outcome, "failed");
+      assert.equal(run.code, "credential-leak");
+      assert.equal(run.workSessionBlocked, true);
+      assert.ok(run.workSession === undefined);
+      assert.ok(run.artifacts === undefined);
+      assert.equal(calls.includes("create"), phase === "capture");
+      assert.equal(calls.includes("collect"), false);
+      const audit = JSON.stringify(db.read(run.id));
+      assert.ok(audit.includes('"sink":"work-session"'));
+      assert.ok(!audit.includes(token));
+      assert.ok(!audit.includes(text));
+      frame.fill(0);
+      transcript.fill(0);
+      value.fill(0);
+    });
+  }
+}
+
+test("a clean Claude secret-file transcript can be restored and captured", async (t) => {
+  const secret = secretRunFixture(t);
+  const transcript = Buffer.from('{"text":"ordinary transcript"}\n');
+  const frame = Buffer.concat([
+    Buffer.from(
+      "projects/-workspace/12345678-1234-1234-1234-123456789abc.jsonl\n",
+    ),
+    transcript,
+  ]);
+  const { host } = observedFixture(
+    t,
+    {
+      netRuleDigest(spec) {
+        assert.equal(spec.secretFileWorkSession, true);
+        assert.equal(spec.claudeSecretSocket, secret.channel.hostPath);
+        return ruleDigest;
+      },
+      async exec(_handle, command) {
+        assert.deepEqual(
+          Buffer.from(command.workSession!.restore!),
+          transcript,
+        );
+        await secret.deliver();
+        return {
+          status: "exited",
+          exitCode: 0,
+          stdout: Buffer.from('{"tool":"collect"}'),
+          stderr: Buffer.alloc(0),
+          workSession: frame,
+        };
+      },
+    },
+    undefined,
+    { claude: { ...secret.policy, auth: "external" } },
+  );
+  const run = await host.runWorker(
+    {
+      ...secret.plan,
+      command: {
+        ...secret.plan.command,
+        workSession: { capture: "fixture capture", restore: transcript },
+      },
+    },
+    undefined,
+    undefined,
+    { secretFile: secret.channel, secretTest: "passed" },
+  );
+  assert.equal(run.outcome, "ok");
+  assert.deepEqual(run.workSession, frame);
+});
+
+test("ordinary secret-file capture failures do not hold for a credential leak", async (t) => {
+  const header =
+    "projects/-workspace/12345678-1234-1234-1234-123456789abc.jsonl\n";
+  for (const [getFrame, expected] of [
+    [() => undefined, undefined],
+    [
+      () => Buffer.from("session-state-capture-timeout\n"),
+      "session-state-capture-timeout\n",
+    ],
+    [
+      () => Buffer.from("session-state-too-large\n"),
+      "session-state-too-large\n",
+    ],
+    [
+      () =>
+        Buffer.concat([
+          Buffer.from(header),
+          Buffer.alloc(WORK_SESSION_MAX_BYTES + 1),
+        ]),
+      "session-state-too-large\n",
+    ],
+    [() => Buffer.from("unrecognized header\n"), "session-state-invalid\n"],
+  ] as const) {
+    const secret = secretRunFixture(t);
+    const { host, db } = observedFixture(
+      t,
+      {
+        async exec() {
+          await secret.deliver();
+          const workSession = getFrame();
+          return {
+            status: "exited",
+            exitCode: 0,
+            stdout: Buffer.from('{"tool":"collect"}'),
+            stderr: Buffer.alloc(0),
+            ...(workSession && { workSession }),
+          };
+        },
+      },
+      undefined,
+      { claude: { ...secret.policy, auth: "external" } },
+    );
+    const run = await host.runWorker(
+      {
+        ...secret.plan,
+        command: {
+          ...secret.plan.command,
+          workSession: { capture: "fixture capture" },
+        },
+      },
+      undefined,
+      undefined,
+      { secretFile: secret.channel, secretTest: "passed" },
+    );
+    assert.equal(run.outcome, "ok");
+    assert.equal(run.workSessionBlocked, undefined);
+    assert.equal(
+      run.workSession && Buffer.from(run.workSession).toString(),
+      expected,
+    );
+    assert.ok(
+      !JSON.stringify(db.read(run.id)).includes("secret-leak-suspected"),
+    );
+  }
+});
+
+test("the trusted host honors the Research argv's session capability and discards a route-token capture", async (t) => {
+  const alternate = ["/bin/sh", "-ec", "fixture research"];
+  for (const compatible of [false, true]) {
+    let url: string | undefined;
+    const { host } = observedFixture(
+      t,
+      {
+        netRuleDigest(spec) {
+          url = spec.researchMcpConfig;
+          return ruleDigest;
+        },
+        async exec(_handle, launched) {
+          assert.deepEqual(launched.argv, alternate);
+          assert.equal(launched.workSession !== undefined, compatible);
+          assert.ok(url);
+          const nonce = new URL(url).pathname.split("/").at(-1);
+          return {
+            status: "exited",
+            exitCode: 0,
+            stdout: Buffer.from('{"tool":"collect"}'),
+            stderr: Buffer.alloc(0),
+            workSession: Buffer.from(
+              "sessions/2026/12/07/rollout-2026-12-07T00-00-00-12345678-1234-1234-1234-123456789abc.jsonl\n" +
+                JSON.stringify({ text: nonce }) +
+                "\n",
+            ),
+          };
+        },
+      },
+      undefined,
+      {
+        async researchEndpointFactory() {
+          return {
+            url: "http://192.0.2.11:8080/mcp/" + randomUUID(),
+            service: { ip: "192.0.2.11", port: 8080, loopbackPort: 12345 },
+            activate() {},
+            deactivate() {},
+            async close() {},
+          };
+        },
+      },
+    );
+    const run = await host.runWorker(
+      {
+        ...plan,
+        command: {
+          ...plan.command,
+          researchArgv: alternate,
+          ...(compatible && { researchWorkSession: true }),
+          workSession: {
+            capture: "fixture capture",
+            restore: Buffer.from("{}\n"),
+          },
+        },
+      },
+      undefined,
+      undefined,
+      {
+        research: {
+          async research() {
+            throw new Error("Unexpected research call");
+          },
+        },
+      },
+    );
+    assert.equal(run.outcome, "ok");
+    assert.equal(run.workSession, undefined);
+    assert.equal(
+      run.workSessionDiscard,
+      compatible ? "research-route-token" : "research-argv-incompatible",
+    );
+  }
+});
+
+test("a Worker secret self-test can capture a fresh WorkSession without restoring one", async (t) => {
+  const secret = secretRunFixture(t);
+  const command = claudeCodeCommand(
+    {
+      role: "Worker",
+      model: "fixture",
+      prompt: "Run the probe",
+      timeoutMs: 1000,
+      maxTurns: 2,
+      secretFileProbe: true,
+      workSession: { workSessionId: "probe" },
+    },
+    { mode: "secret-file", variable: secret.channel.variable },
+  );
+  const frame = Buffer.from(
+    `projects/-workspace/${command.argv.at(-2)}.jsonl\n{"text":"ordinary probe transcript"}\n`,
+  );
+  const { host } = observedFixture(
+    t,
+    {
+      netRuleDigest(spec) {
+        assert.equal(spec.secretFileWorkSession, true);
+        return ruleDigest;
+      },
+      async exec(_handle, launched) {
+        assert.match(launched.argv[2]!, /--session-id "\$id"/);
+        assert.ok(launched.workSession?.capture);
+        assert.equal(launched.workSession.restore, undefined);
+        await secret.deliver();
+        return {
+          status: "exited",
+          exitCode: 0,
+          stdout: Buffer.from('{"tool":"collect"}'),
+          stderr: Buffer.alloc(0),
+          workSession: frame,
+        };
+      },
+    },
+    undefined,
+    { claude: { ...secret.policy, auth: "external" } },
+  );
+  const options = {
+    secretFile: secret.channel,
+    secretTest: "running",
+  } as const;
+  await assert.rejects(
+    host.runWorker(
+      {
+        ...secret.plan,
+        command: {
+          ...command,
+          workSession: { capture: "fixture", restore: Buffer.from("{}\n") },
+        },
+      },
+      undefined,
+      undefined,
+      { ...options, secretFile: secretRunFixture(t).channel },
+    ),
+    /WorkSession is unavailable/,
+  );
+  const run = await host.runWorker(
+    { ...secret.plan, command },
+    undefined,
+    undefined,
+    options,
+  );
+  assert.equal(run.outcome, "ok");
+  assert.deepEqual(run.workSession, frame);
 });

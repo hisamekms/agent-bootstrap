@@ -148,7 +148,7 @@ export function claudeRoleHarness(options: {
     : undefined;
   return {
     harness: "claude",
-    workSessionEnabled: options.auth.mode !== "secret-file",
+    workSessionEnabled: true,
     model: options.model,
     sandbox: {
       tools: options.tools,

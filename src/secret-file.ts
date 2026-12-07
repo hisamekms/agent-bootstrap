@@ -198,45 +198,125 @@ export function createSecretScreen(value: Uint8Array) {
     next.writeUInt16BE(offsets.readUInt16BE(slot), 2 * i);
     offsets.writeUInt16BE(i + 1, slot);
   }
+  function matchesBytes(input: Buffer) {
+    if (closed || bytes.length === 0) return false;
+    if (bytes.length <= width) return input.includes(bytes);
+    if (input.length < width) return false;
+    for (let i = 0; i <= input.length - 2; i += width - 1) {
+      let offset = offsets.readUInt16BE(2 * input.readUInt16BE(i));
+      while (offset) {
+        const j = offset - 1;
+        offset = next.readUInt16BE(2 * j);
+        let left = 0;
+        let right = 2;
+        while (
+          left < width - 2 &&
+          i > left &&
+          j > left &&
+          input[i - left - 1] === bytes[j - left - 1]
+        )
+          left++;
+        while (
+          left + right < width &&
+          i + right < input.length &&
+          j + right < bytes.length &&
+          input[i + right] === bytes[j + right]
+        )
+          right++;
+        if (left + right >= width) return true;
+      }
+    }
+    return false;
+  }
+  function matches(data: string | Uint8Array) {
+    if (typeof data !== "string")
+      return matchesBytes(
+        Buffer.from(data.buffer, data.byteOffset, data.byteLength),
+      );
+    const input = Buffer.from(data);
+    try {
+      return matchesBytes(input);
+    } finally {
+      input.fill(0);
+    }
+  }
   return {
     snapshot() {
       if (closed) throw new Error("Secret screen is closed");
       return Buffer.from(bytes);
     },
-    matches(data: string | Uint8Array) {
-      const input =
-        typeof data === "string"
-          ? Buffer.from(data)
-          : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-      if (closed || bytes.length === 0) return false;
-      if (bytes.length <= width) return input.includes(bytes);
-      if (input.length < width) return false;
-      for (let i = 0; i <= input.length - 2; i += width - 1) {
-        let offset = offsets.readUInt16BE(2 * input.readUInt16BE(i));
-        while (offset) {
-          const j = offset - 1;
-          offset = next.readUInt16BE(2 * j);
-          let left = 0;
-          let right = 2;
-          while (
-            left < width - 2 &&
-            i > left &&
-            j > left &&
-            input[i - left - 1] === bytes[j - left - 1]
+    matchesExact(data: Uint8Array) {
+      if (closed || bytes.length === 0)
+        throw new Error("Secret screen is unavailable");
+      const input = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+      if (input.includes(bytes)) return true;
+
+      // Keep decoded transcript forms and comparison values local. JavaScript
+      // strings cannot be zeroized.
+      // The value may start at any byte offset inside a larger encoded
+      // string, so compare the characters it fully determines at each of the
+      // three base64 alignments.
+      const encodings = [0, 1, 2].flatMap((shift) => {
+        const shifted = Buffer.concat([Buffer.alloc(shift), bytes]);
+        const start = Math.ceil((shift * 4) / 3);
+        const end = Math.floor((shifted.length * 4) / 3);
+        const forms = [
+          shifted.toString("base64").slice(start, end),
+          shifted.toString("base64url").slice(start, end),
+        ];
+        shifted.fill(0);
+        return forms;
+      });
+      const raw = bytes.toString("latin1");
+      const view = input.toString("latin1");
+      const hasBase64 = (text: string) => {
+        const joined = text.replace(/\s|\\[nr]/g, "");
+        return encodings.some(
+          (form) => form && (text.includes(form) || joined.includes(form)),
+        );
+      };
+      const hex = bytes.toString("hex");
+      const hasHex = (text: string) => text.toLowerCase().includes(hex);
+      if (hasBase64(view) || hasHex(view)) return true;
+      if (
+        view
+          .replace(/%([\da-f]{2})/gi, (_, hex: string) =>
+            String.fromCharCode(parseInt(hex, 16)),
           )
-            left++;
-          while (
-            left + right < width &&
-            i + right < input.length &&
-            j + right < bytes.length &&
-            input[i + right] === bytes[j + right]
+          .includes(raw) ||
+        view
+          .replace(/\+|%([\da-f]{2})/gi, (_, hex: string | undefined) =>
+            hex ? String.fromCharCode(parseInt(hex, 16)) : " ",
           )
-            right++;
-          if (left + right >= width) return true;
-        }
-      }
-      return false;
+          .includes(raw)
+      )
+        return true;
+
+      // Decode JSON escapes without interpreting objects or retaining parsed
+      // records. One extra pass covers an escaped string inside a JSON record.
+      const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+      const value = utf8.decode(bytes);
+      const text = utf8.decode(input);
+      const unescape = (text: string) =>
+        text.replace(
+          /\\(?:u([\da-fA-F]{4})|["\\/bfnrt])/g,
+          (escape, hex: string | undefined) =>
+            hex
+              ? String.fromCharCode(parseInt(hex, 16))
+              : (JSON.parse('"' + escape + '"') as string),
+        );
+      const decoded = unescape(text);
+      if (decoded === text) return false;
+      const includesValue = (decoded: string) =>
+        decoded.includes(value) ||
+        matches(decoded) ||
+        hasBase64(decoded) ||
+        hasHex(decoded);
+      if (includesValue(decoded)) return true;
+      const twice = unescape(decoded);
+      return twice !== decoded && includesValue(twice);
     },
+    matches,
     close() {
       closed = true;
       bytes.fill(0);
@@ -363,6 +443,7 @@ export async function openSecretFileDelivery(
     hostPath,
     variable,
     matches: screen.matches,
+    matchesExact: screen.matchesExact,
     snapshotForResearch: screen.snapshot,
     clearScreen: screen.close,
     authorize(audit: DeliveryAudit) {

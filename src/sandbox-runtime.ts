@@ -268,6 +268,8 @@ export interface SandboxSpec {
   readonly researchMcpConfig?: string;
   /** Trusted host's one-shot Unix socket, exposed to this guest via vsock. */
   readonly claudeSecretSocket?: string;
+  /** The trusted host screens this Worker’s one-shot secret-file WorkSession. */
+  readonly secretFileWorkSession?: true;
   readonly mounts?: readonly SandboxMount[];
   readonly maxLifetimeMs?: number;
   /** Assigned by the trusted host for an offline Verification command. */
@@ -323,9 +325,13 @@ export interface SandboxCommand {
   readonly secretFileProbe?: true;
   /** Alternate argv that reads the host-staged research configuration. */
   readonly researchArgv?: readonly string[];
+  /** The alternate argv accepts the same WorkSession transport. */
+  readonly researchWorkSession?: true;
   /** Host-side status to audit when a requested session was not attached. */
   readonly workSessionReason?:
-    "session-state-missing" | "session-state-invalid";
+    | "session-state-missing"
+    | "session-state-invalid"
+    | "session-state-mode-mismatch";
   /** Host-built Worker command with private stdin and a post-run capture. */
   readonly workSession?: {
     readonly restore?: Uint8Array;

@@ -254,6 +254,7 @@ export interface ConciergeDeps {
     detail: HostApiSecretRefusal,
   ) => void | Promise<void>;
   readonly liveBaseProvider?: LiveBaseOptions["provider"];
+  readonly readCodexExecutor?: typeof readCodexExecutor;
   readonly createLiveBase?: (options: LiveBaseOptions) => LiveBase;
   readonly snapshot: (
     repoRoot: string,
@@ -1035,7 +1036,10 @@ export async function startConcierge(
     throw new Error("Task environment support unavailable");
   const codexOptions = codexExecutorOptions(config);
   const codexInstall = codexOptions
-    ? await readCodexExecutor(bootstrapRoot, codexOptions)
+    ? await (deps.readCodexExecutor ?? readCodexExecutor)(
+        bootstrapRoot,
+        codexOptions,
+      )
     : undefined;
   const secretHarness = (actor: SecretActor) => {
     const variable = secretVariable(config, actor);
@@ -1248,8 +1252,7 @@ export async function startConcierge(
               runReviewer,
               runVerification: host.runVerification.bind(host),
             },
-            allowsWorkSession: (command) =>
-              !(deps.research && command.researchArgv) &&
+            allowsWorkSession: () =>
               !Object.values(config.mounts ?? {}).some(({ actors }) =>
                 actors.includes("Executor"),
               ),

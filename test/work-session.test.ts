@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
@@ -102,7 +103,7 @@ for (const harness of ["claude", "codex"] as const) {
       assert.ok(id);
       path = `projects/-workspace/${id}.jsonl`;
       assert.ok(fresh.workSession?.capture.includes(path));
-      assert.equal(fresh.researchArgv?.[5], undefined);
+      assert.equal(fresh.researchArgv?.[5], id);
     }
     assert.ok(
       "state" in (await store.capture("work-A", harness, result(path))),
@@ -118,9 +119,11 @@ for (const harness of ["claude", "codex"] as const) {
     });
     assert.match(
       command.researchArgv![2]!,
-      harness === "claude" ? /--no-session-persistence/ : /--ephemeral/,
+      harness === "claude"
+        ? /--resume "\$id"/
+        : /exec --color never -C \/workspace resume .*--ignore-user-config/,
     );
-    assert.ok(!command.researchArgv!.some((arg) => arg.includes(path)));
+    assert.ok(command.researchArgv!.some((arg) => arg.includes(path)));
     assert.deepEqual(Buffer.from(command.workSession!.restore!), transcript);
     assert.ok(command.argv.some((arg) => arg.includes(path)));
     assert.match(
@@ -155,30 +158,83 @@ for (const harness of ["claude", "codex"] as const) {
   });
 }
 
-test("Claude secret-file command keeps session persistence disabled", async () => {
-  const command = claudeCodeCommand(
-    {
-      ...task,
-      model: "claude-sonnet",
-      maxTurns: 50,
-      environment: true,
-      commitMessageRequired: true,
-      scopeRequest: true,
-      taskFields: true,
-      workSession: freshLaunch,
-    },
-    { mode: "secret-file", variable: "FIXTURE_API_KEY" },
-  );
-  assert.equal(command.workSession, undefined);
-  assert.equal(command.workSessionReason, "session-state-missing");
+test("Claude secret-file Workers use a volatile WorkSession and keep the probe fresh", async () => {
+  const input = {
+    ...task,
+    model: "claude-sonnet",
+    maxTurns: 50,
+    environment: true,
+    commitMessageRequired: true as const,
+    scopeRequest: true as const,
+    taskFields: true as const,
+    workSession: freshLaunch,
+  };
+  const auth = { mode: "secret-file", variable: "FIXTURE_API_KEY" } as const;
+  const command = claudeCodeCommand(input, auth);
+  assert.match(command.workSession!.capture, /\/home\/agent\/run\/config/);
+  const probe = claudeCodeCommand({ ...input, secretFileProbe: true }, auth);
+  assert.ok(probe.workSession?.capture);
+  assert.equal(probe.workSession.restore, undefined);
+  assert.match(probe.argv[2]!, /--session-id "\$id"/);
+  // The pinned CLI disables session persistence under this variable.
+  const skip = /CLAUDE_CODE_SKIP_PROMPT_HISTORY/;
+  const { workSession: _session, ...withoutSession } = input;
+  const plain = claudeCodeCommand(withoutSession, auth);
+  assert.match(plain.argv[2]!, skip);
+  assert.match(plain.argv[2]!, /--no-session-persistence/);
+  assert.doesNotMatch(probe.argv[2]!, skip);
   for (const argv of [command.argv, command.researchArgv!]) {
-    assert.match(argv[2]!, /--no-session-persistence/);
+    assert.doesNotMatch(argv[2]!, skip);
+    assert.match(argv[2]!, /--session-id/);
+    assert.match(argv[6]!, /mount -t tmpfs.*size=256m.*claude_config/);
+    assert.match(argv[2]!, /\/bin\/sh -ec "\$3"\n +umask 077/);
     assert.ok(
       argv.every((arg) => arg.length <= 8192),
       argv.map((arg) => arg.length).join(", "),
     );
     assert.equal(spawnSync("/bin/sh", ["-n"], { input: argv[2] }).status, 0);
   }
+  const variable = "V".repeat(58) + "_TOKEN";
+  const adapter = workSessionAdapter("claude", undefined, variable);
+  const state = await adapter.captureSessionState(
+    freshLaunch.workSessionId,
+    result(paths.claude),
+  );
+  const restored = adapter.restoreArgs(freshLaunch.workSessionId, state);
+  assert.ok("launch" in restored);
+  const resumed = claudeCodeCommand(
+    {
+      ...input,
+      baseUrl: "https://" + "a".repeat(253) + ":65535",
+      model: "m".repeat(81),
+      workSession: restored.launch,
+    },
+    { ...auth, variable },
+  );
+  assert.deepEqual(Buffer.from(resumed.workSession!.restore!), transcript);
+  for (const argv of [resumed.argv, resumed.researchArgv!]) {
+    assert.match(argv[2]!, /--resume "\$id"/);
+    const script = argv[2]!;
+    const bootstrap = script.indexOf('/bin/sh -ec "$4"');
+    const umask = script.indexOf("umask 077", bootstrap);
+    const restore = script.indexOf('/bin/sh -ec "$2"', umask);
+    const chown = script.indexOf(
+      'chown -hR agent:agent "$claude_config/projects"',
+    );
+    assert.ok(
+      bootstrap >= 0 && bootstrap < umask && umask < restore && restore < chown,
+    );
+    assert.match(argv[7]!, /mount -t tmpfs.*size=256m.*claude_config/);
+    assert.match(argv.at(-1)!, /cat > .*projects\/-workspace/);
+    assert.ok(argv.every((arg) => arg.length <= 8192));
+    assert.equal(spawnSync("/bin/sh", ["-n"], { input: argv[2] }).status, 0);
+  }
+  const rejected = claudeCodeCommand(
+    { ...input, workSession: restored.launch },
+    auth,
+  );
+  assert.equal(rejected.workSession, undefined);
+  assert.equal(rejected.workSessionReason, "session-state-mode-mismatch");
 });
 
 test("guest staging writes only the selected file and capture rejects linked paths", async (t) => {
@@ -206,6 +262,10 @@ test("guest staging writes only the selected file and capture rejects linked pat
   assert.equal((await lstat(transcriptPath)).mode & 0o777, 0o600);
   if (process.platform === "linux") {
     assert.equal(capture().stdout, paths.claude + "\n" + transcript.toString());
+    const alias = join(root, "hardlink");
+    await link(transcriptPath, alias);
+    assert.equal(capture().stdout, "session-state-invalid\n");
+    await rm(alias);
   }
   const other = join(dir, "other");
   await writeFile(other, transcript);
@@ -217,7 +277,7 @@ test("guest staging writes only the selected file and capture rejects linked pat
   assert.equal(capture().stdout, "session-state-invalid\n");
 });
 
-test("missing, oversize, unsafe and corrupt capture produce fresh-session reasons", async (t) => {
+test("missing, oversize, unsafe and corrupt captures preserve good state", async (t) => {
   const { dir, store } = await fixture(t);
   const harness = "claude";
   assert.deepEqual(await store.load("missing", harness), {
@@ -226,6 +286,10 @@ test("missing, oversize, unsafe and corrupt capture produce fresh-session reason
   for (const [run, reason] of [
     [result("session-state-missing", Buffer.alloc(0)), "session-state-missing"],
     [result("session-state-invalid", Buffer.alloc(0)), "session-state-invalid"],
+    [
+      result("session-state-capture-timeout", Buffer.alloc(0)),
+      "session-state-capture-timeout",
+    ],
     [
       result(paths.claude, Buffer.alloc(WORK_SESSION_MAX_BYTES + 1)),
       "session-state-too-large",
@@ -244,15 +308,13 @@ test("missing, oversize, unsafe and corrupt capture produce fresh-session reason
         .then((value) => "state" in value),
       true,
     );
-    assert.deepEqual(await store.capture("work-A", harness, run), { reason });
+    const invalidCapture = await store.capture("work-A", harness, run);
+    assert.deepEqual(invalidCapture, { reason });
     const loaded = await new WorkSessionStore(dir).load("work-A", harness);
-    assert.deepEqual(loaded, { reason });
+    assert.ok("state" in loaded);
     assert.deepEqual(
-      workSessionAdapter(harness).restoreArgs("work-A", loaded),
-      {
-        launch: freshLaunch,
-        reason,
-      },
+      workSessionAdapter(harness).restoreArgs("work-A", invalidCapture),
+      { launch: freshLaunch, reason },
     );
   }
   assert.deepEqual(
@@ -429,11 +491,9 @@ test("host session selection refuses incompatible sandbox specs and commands", (
     { claudeSecretSocket: "/private/credential.sock" },
     { researcher: true },
     { verification: true },
-    { researchMcpConfig: "/private/research.json" },
   ];
   const commands: Partial<SandboxCommand>[] = [
     { input: Buffer.alloc(0) },
-    { claudeSecretVariable: "FIXTURE_API_KEY" },
     { secretFileProbe: true },
   ];
   const missing = { reason: "session-state-missing" };
@@ -449,7 +509,11 @@ test("host session selection refuses incompatible sandbox specs and commands", (
       missing,
       JSON.stringify(command),
     );
-  assert.deepEqual(selectWorkSession(freshLaunch, {}, {}), {
+  const research: SandboxSpec = { researchMcpConfig: "/private/research.json" };
+  const secret: Partial<SandboxCommand> = {
+    claudeSecretVariable: "FIXTURE_API_KEY",
+  };
+  assert.deepEqual(selectWorkSession(freshLaunch, research, secret), {
     launch: freshLaunch,
   });
   assert.deepEqual(selectWorkSession(undefined, {}, {}), missing);
@@ -510,7 +574,7 @@ test("Codex resumed capture accepts a single changed rollout path and refuses am
   assert.equal(capture().stdout, "session-state-invalid\n");
 });
 
-test("a guest frame claiming screen-blocked is treated as forged and starts fresh", async (t) => {
+test("a forged screen-blocked reason preserves the last good snapshot", async (t) => {
   const { dir, store } = await fixture(t);
   const forged = {
     reason: "session-state-invalid",
@@ -533,11 +597,69 @@ test("a guest frame claiming screen-blocked is treated as forged and starts fres
     "utf8",
   );
   assert.ok(!snapshot.includes("screen-blocked"));
-  assert.ok(!snapshot.includes("Original task"));
-  const loaded = await store.load("work-A", "claude");
-  assert.deepEqual(loaded, { reason: "session-state-invalid" });
-  assert.deepEqual(workSessionAdapter("claude").restoreArgs("work-A", loaded), {
-    launch: { workSessionId: "work-A" },
-    reason: "session-state-invalid",
-  });
+  assert.ok(snapshot.includes("Original task"));
+  assert.ok("state" in (await store.load("work-A", "claude")));
+});
+
+test("snapshots require matching delivery mode and variable on restore", async (t) => {
+  const { dir, store } = await fixture(t);
+  const id = "work-A";
+  const good = result(paths.claude);
+  const mismatch = { reason: "session-state-mode-mismatch" };
+  await store.capture(id, "claude", good);
+  assert.deepEqual(await store.load(id, "claude", "FIXTURE_TOKEN"), mismatch);
+  const path = join(dir, "work-sessions", id, "snapshot");
+  const old = (await readFile(path))
+    .subarray(65)
+    .toString()
+    .replace("plain\n", "");
+  await writeFile(
+    path,
+    createHash("sha256").update(old).digest("hex") + "\n" + old,
+  );
+  assert.deepEqual(await store.load(id, "claude"), mismatch);
+  assert.deepEqual(await store.load(id, "claude", "FIXTURE_TOKEN"), mismatch);
+  await store.capture(
+    id,
+    "claude",
+    good,
+    undefined,
+    undefined,
+    "FIXTURE_TOKEN",
+  );
+  assert.ok("state" in (await store.load(id, "claude", "FIXTURE_TOKEN")));
+  assert.deepEqual(await store.load(id, "claude"), mismatch);
+  assert.deepEqual(await store.load(id, "claude", "OTHER_TOKEN"), mismatch);
+});
+
+test("host screening blocks survive changes to the snapshot delivery mode", async (t) => {
+  const { dir, store } = await fixture(t);
+  const blocked = {
+    reason: "session-state-screen-blocked",
+    detail: "credential-hit",
+  };
+  const id = "work-A";
+  const path = join(dir, "work-sessions", id, "snapshot");
+  const credentialLike = ["sk", "ant", "a".repeat(32)].join("-");
+  assert.deepEqual(
+    await store.capture(
+      id,
+      "claude",
+      result(
+        paths.claude,
+        Buffer.from(JSON.stringify({ text: credentialLike })),
+      ),
+    ),
+    blocked,
+  );
+  assert.deepEqual(await store.load(id, "claude", "FIXTURE_TOKEN"), blocked);
+  const old = (await readFile(path))
+    .subarray(65)
+    .toString()
+    .replace("plain\n", "");
+  await writeFile(
+    path,
+    createHash("sha256").update(old).digest("hex") + "\n" + old,
+  );
+  assert.deepEqual(await store.load(id, "claude", "FIXTURE_TOKEN"), blocked);
 });

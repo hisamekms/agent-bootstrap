@@ -72,10 +72,11 @@ test("secret-file Claude command stages a restricted launcher and drops privileg
   const script = command.argv[2]!;
   assert.equal(command.claudeSecretVariable, auth.variable);
   assert.equal(command.argv[4], task.prompt);
-  assert.equal(
-    command.argv[6],
-    claudeCodeGuestSetup(undefined, "alpine", true),
+  const bootstrap = command.argv[6]!;
+  assert.ok(
+    bootstrap.startsWith(claudeCodeGuestSetup(undefined, "alpine", true)),
   );
+  assert.equal(spawnSync("/bin/sh", ["-n", "-c", bootstrap]).status, 0);
   assert.match(script, /\/bin\/sh -ec "\$3"/);
   for (const part of [
     "--bare",
@@ -116,7 +117,7 @@ test("secret-file Claude command stages a restricted launcher and drops privileg
     "bwrap --ro-bind / / --unshare-all --proc /proc --dev /dev",
     "--tools 'Read,Glob,Grep,Edit,Write,Bash'",
   ])
-    assert.ok(script.includes(part), part);
+    assert.ok(script.includes(part) || bootstrap.includes(part), part);
   const remove = script.indexOf('rm "$file"');
   const unset = script.indexOf("unset secret");
   const drop = script.indexOf('/bin/busybox su -p -s /bin/sh -c "IFS=');
@@ -624,4 +625,77 @@ test("secret-file audit evidence accepts the variable name as delivery metadata"
     audit.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("exact WorkSession screen finds encoded values at any offset", () => {
+  const value = Buffer.from("fictional/+ opaque-marker".repeat(4) + "¾");
+  const screen = createSecretScreen(value);
+  for (let prefix = 0; prefix < 3; prefix++) {
+    const wrapped = Buffer.concat([
+      Buffer.from("xyz".slice(0, prefix)),
+      value,
+      Buffer.from(" tail"),
+    ]);
+    for (const encoding of ["base64", "base64url"] as const) {
+      const text = JSON.stringify({ text: wrapped.toString(encoding) });
+      assert.equal(screen.matchesExact(Buffer.from(text)), true);
+      assert.equal(
+        screen.matchesExact(Buffer.from(text.replaceAll("/", "\\/"))),
+        true,
+      );
+      const encoded = wrapped.toString(encoding);
+      for (const newline of ["\r\n", "\n", " \t ", "\\r\\n"]) {
+        const lines = encoded.slice(0, 76) + newline + encoded.slice(76);
+        const data = Buffer.from(
+          newline.includes("\\")
+            ? '{"text":"' + lines + '"}'
+            : JSON.stringify({ text: lines }),
+        );
+        assert.equal(screen.matchesExact(data), true);
+        data.fill(0);
+      }
+      assert.equal(
+        screen.matchesExact(
+          Buffer.from(encoded.slice(0, 76) + "\n" + encoded.slice(76)),
+        ),
+        true,
+      );
+    }
+    const hex = value.toString("hex");
+    for (const encoded of [
+      hex,
+      hex.toUpperCase(),
+      hex.slice(0, 13).toUpperCase() + hex.slice(13),
+    ]) {
+      const data = Buffer.from("x".repeat(prefix) + encoded + " tail");
+      assert.equal(screen.matchesExact(data), true);
+      data.fill(0);
+    }
+    const window = value.subarray(4, 20);
+    const escaped = Array.from(
+      window,
+      (byte) => "\\u" + byte.toString(16).padStart(4, "0"),
+    ).join("");
+    assert.equal(
+      screen.matchesExact(
+        Buffer.from('{"text":"' + "x".repeat(prefix) + escaped + '"}'),
+      ),
+      true,
+    );
+    assert.equal(
+      screen.matchesExact(
+        Buffer.from(JSON.stringify({ text: "x".repeat(prefix) + escaped })),
+      ),
+      true,
+    );
+  }
+  assert.equal(
+    screen.matchesExact(Buffer.from('{"text":"ordinary transcript"}\n')),
+    false,
+  );
+  screen.close();
+  assert.throws(() => screen.matchesExact(Buffer.from("x")), {
+    message: "Secret screen is unavailable",
+  });
+  value.fill(0);
 });

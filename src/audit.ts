@@ -62,6 +62,7 @@ export const SECRET_LEAK_SINKS = [
   "runtime-event",
   "network-audit",
   "collection",
+  "work-session",
   "terminal",
   "host-api",
 ] as const;
