@@ -1077,8 +1077,13 @@ the other method. An accepted request can still complete on GitHub after
 observes the merge or the PR closes. A request whose outcome is unknown,
 such as one that failed without a recognized reason, also keeps the fence.
 The Task neither rebases nor sends again until GitHub shows the PR merged
-or closed, or a fresh read shows it still open at the same head while main
-still equals the base.
+or closed, or a fresh read shows the PR still open and proves that the
+request did not merge: the PR is at the same head while main still equals
+the base, the PR is at a different head (GitHub only merges the expected
+head), or the PR is still open at the same head ten minutes after the
+request. Closing or merging the PR also clears an unknown outcome. After
+`merge-unconfirmed`, check the PR on GitHub. If it merged, resume to record
+completion. To stop the merge, withdraw the Task or close the PR.
 
 After verifying the merge, Workplace marks the Task `done`. The Goal stays
 active while the Planner replans after the batch is terminal.

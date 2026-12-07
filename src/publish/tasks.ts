@@ -574,10 +574,14 @@ export class TaskPublisher {
 
   /**
    * A merge intent without a result has an unknown outcome: the request may
-   * have reached GitHub. It is settled only by a terminal PR observation or by
-   * a fresh read that shows the PR still open at the intent's head while main
-   * still equals the intent's base. Until then the Task neither rebases nor
-   * sends again, and the intent keeps fencing its base for siblings.
+   * have reached GitHub. A terminal PR observation settles it elsewhere. An
+   * open PR settles it as not merged when the read shows the intent's head on
+   * the intent's base, shows a different head (a merge guarded by the
+   * expected head cannot leave the PR open on another head), or still shows
+   * the intent's head at least the reconcile deadline after the intent, which
+   * is far beyond GitHub's read lag. Until then the Task neither rebases nor
+   * sends again, and the intent keeps fencing its base for siblings. A resume
+   * never settles an intent by itself.
    */
   async #settleUnknownMerges(
     state: V2Task,
@@ -595,31 +599,34 @@ export class TaskPublisher {
       branch: destination.base,
     });
     if (!main) throw new PublishError("publish-poll-failed");
-    const settled = unknown.filter(
-      (intent) => pr.head === intent.head && main === intent.base,
-    );
+    const now = (clock ?? Date.now)();
+    const settlement = (intent: (typeof unknown)[number]) =>
+      pr.head !== intent.head
+        ? "not-merged-head-changed"
+        : main === intent.base
+          ? "not-merged"
+          : now - Date.parse(intent.at) >= reconcileDeadlineMs
+            ? "not-merged-after-deadline"
+            : null;
+    const settled = unknown.flatMap((intent) => {
+      const reason = settlement(intent);
+      return reason ? [{ intent, reason }] : [];
+    });
     if (settled.length)
       store.workflowWrite((_db, audit) => {
-        for (const intent of settled)
+        for (const { intent, reason } of settled)
           recordV2MergeResult(audit, state.taskId, intent, {
             state: "open",
             accepted: false,
-            reason: "not-merged",
+            reason,
             remoteHead: pr.head,
             main,
+            readAt: new Date(now).toISOString(),
           });
       });
-    const pending = unknown.filter((intent) => !settled.includes(intent));
-    if (!pending.length) return false;
+    if (settled.length === unknown.length) return false;
     if (!canAct) return true;
-    const since = Math.max(
-      ...pending.map((intent) => Date.parse(intent.at)),
-      this.#lastHumanResume(state),
-    );
-    if ((clock ?? Date.now)() - since >= reconcileDeadlineMs)
-      this.#hold(state, "merge-unconfirmed");
-    else throw new PublishError("publish-merge-outcome-unknown");
-    return true;
+    throw new PublishError("publish-merge-outcome-unknown");
   }
 
   #acceptedMergeTime(state: V2Task) {

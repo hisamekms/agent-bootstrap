@@ -6124,7 +6124,9 @@ function taskWorkflowControls(
               "p",
               hold === "merge-method-not-allowed"
                 ? `GitHub が選択したマージ方式を許可していません (${hold})。再開して、もう一方の方式を承認してください。`
-                : `${guide.summary} (${hold})。 ${guide.why}`,
+                : hold === "merge-unconfirmed"
+                  ? `送ったマージの結果を確認できていません (${hold})。GitHub で PR を確認してください。マージ済みなら再開すると完了を記録します。マージをやめる場合は Task を取り下げるか PR を閉じてください。それまで同じ基点の他の Task はマージしません。`
+                  : `${guide.summary} (${hold})。 ${guide.why}`,
               "meta",
             ),
           ];
