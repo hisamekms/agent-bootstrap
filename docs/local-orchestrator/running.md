@@ -247,6 +247,14 @@ alignments of long runs and limits those runs to one decode. The host screens
 relative symlink targets as text. Within the directory mounted in the guest,
 parent traversal can reach only the link's own ancestors in that directory.
 
+At the volume root, the scan skips the root-owned directories that macOS
+creates on an attached image (`.fseventsd`, `.Spotlight-V100` and `.Trashes`).
+Guests mount only a directory below the root and write as the host user, so
+they cannot create or reach these. Their contents are not scanned. `.Trashes`
+is root-owned, but `.Trashes/<uid>` belongs to the user, so a host-side move to
+the trash lands there, outside guest reach. The same names owned by the user,
+files and links are still scanned.
+
 Each scan has a 2 GiB total budget for file data, relative paths and symlink
 targets, a 200,000-entry limit and a 30-minute overall deadline. The private
 volume lock database records scan starts, results and quarantine reasons.
