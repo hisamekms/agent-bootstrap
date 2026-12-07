@@ -468,7 +468,7 @@ export class Conductor {
       this.#canContinue() &&
       this.#options.goalPlanner
     ) {
-      const turn = store.nextGoalPlanningTurn();
+      const turn = store.nextGoalPlanningTurn(clock());
       if (!turn) return false;
       const release = tryVmJobSlot();
       if (!release) return false;
@@ -690,6 +690,7 @@ export class Conductor {
         "recovery-resumed",
         "host-recovery-resumed",
         "check-retry",
+        "goal-note-scan-retry",
       ].includes(lastStageReason ?? "");
     const revisingCheckedCandidate =
       state.stage === "implement" &&

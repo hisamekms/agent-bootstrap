@@ -11,8 +11,11 @@ import {
   goalBoundaryHoldRecord,
   goalPlanningSchema,
   goalNoteArchiveSchema,
+  GOAL_NOTE_SCAN_LIMIT,
+  holdForIncompletePlannerScan,
   idlePlanningGoals,
   latestPlannerInvocation,
+  plannerScanFailures,
   planningState,
   plannerRationale,
   planningTrigger,
@@ -3110,8 +3113,12 @@ export class OrchestratorStore {
   }
 
   goalBoundaryHeld(goalKey: string): boolean {
-    return this.#read(() =>
-      Boolean(goalNoteBoundaryHold(this.#db, this.#goalId(goalKey))),
+    return Boolean(this.goalBoundaryHoldReason(goalKey));
+  }
+
+  goalBoundaryHoldReason(goalKey: string) {
+    return this.#read(
+      () => goalNoteBoundaryHold(this.#db, this.#goalId(goalKey)) ?? undefined,
     );
   }
 
@@ -3171,15 +3178,31 @@ export class OrchestratorStore {
     });
   }
 
-  nextGoalPlanningTurn() {
+  nextGoalPlanningTurn(now = Date.now()) {
     if (this.#hostCheckJob()) return;
     for (const { id } of this.#read(() => idlePlanningGoals(this.#db))) {
       if (this.#read(() => this.#goalWaiting(id))) continue;
       const turn = this.#read(() => {
         const event = planningTrigger(this.#db, id);
-        return event && { event, ...planningState(this.#db, id, event) };
+        return (
+          event && {
+            event,
+            ...planningState(this.#db, id, event),
+            scan: plannerScanFailures(this.#db, id),
+          }
+        );
       });
       if (!turn || turn.settled || turn.blocked) continue;
+      const { scan, ...planning } = turn;
+      if (scan.length >= GOAL_NOTE_SCAN_LIMIT) {
+        // A store may already have reached the cap before the upgrade.
+        this.workflowWrite((db, audit) =>
+          holdForIncompletePlannerScan(db, audit, id, turn.event),
+        );
+        continue;
+      }
+      if (scan[0] && now < Date.parse(scan[0].at) + 30_000 * scan.length)
+        continue;
       const goal = this.getGoal(id);
       if (!goal) continue;
       const note =
@@ -3197,7 +3220,7 @@ export class OrchestratorStore {
           return refused ? null : seedGoalNote(db, audit, goal);
         });
       if (!note) continue;
-      return { goal, note, ...turn };
+      return { goal, note, ...planning, scanFailures: scan.length };
     }
   }
 

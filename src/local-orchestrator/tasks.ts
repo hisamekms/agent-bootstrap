@@ -1,4 +1,8 @@
-import { goalNoteBoundaryHold, readGoalNote } from "./goal-planning-store.ts";
+import {
+  GOAL_NOTE_SCAN_LIMIT,
+  goalNoteBoundaryHold,
+  readGoalNote,
+} from "./goal-planning-store.ts";
 import { strictSources } from "./proposal-screening.ts";
 import {
   goalNoteFiles as sliceFiles,
@@ -22,6 +26,7 @@ import {
 import {
   MAX_EXECUTOR_CHECKPOINTS_PER_ROUND,
   saveExecutorCheckpoint,
+  transitionV2Task,
   v2ExecutorCheckpoint,
   v2Task,
   type WorkflowAudit,
@@ -1035,13 +1040,49 @@ export function createTaskExecutor(options: {
           await scanCandidate(text, ...sources, ...progress);
       } catch (error) {
         const reason = credentialHoldReason(error);
-        store.workflowWrite((_db, audit) => {
-          audit.append("goal.note-withheld", "goal", task.goalId, {
+        store.workflowWrite((db, audit) => {
+          if (reason === "credential-leak") {
+            audit.append("goal.note-withheld", "goal", task.goalId, {
+              actor,
+              executionId,
+              reason,
+            });
+            audit.append("goal.v2-held", "goal", task.goalId, { reason });
+            return;
+          }
+          if (!state || v2Task(db, task.id)?.revision !== state.revision)
+            throw new OrchestratorStoreError("stale-task-stage");
+          audit.append("goal.note-withheld", "task", task.id, {
             actor,
             executionId,
             reason,
+            version: note.version,
           });
-          audit.append("goal.v2-held", "goal", task.goalId, { reason });
+          const outcomes = db
+            .query<{ kind: string }>(
+              `SELECT kind FROM events WHERE subject_kind = 'task' AND subject_id = ?
+                AND (kind IN ('goal.note-withheld', 'goal.note-delivered')
+                  OR (kind = 'task.stage-changed' AND json_extract(data, '$.reason') = 'operator-resume'))
+                ORDER BY rowid DESC LIMIT ?`,
+            )
+            .all(task.id, GOAL_NOTE_SCAN_LIMIT);
+          if (
+            outcomes.length === GOAL_NOTE_SCAN_LIMIT &&
+            outcomes.every(({ kind }) => kind === "goal.note-withheld")
+          ) {
+            transitionV2Task(db, audit, task.id, state.revision, {
+              stage: state.stage,
+              reason,
+              holdReason: reason,
+            });
+          } else {
+            transitionV2Task(db, audit, task.id, state.revision, {
+              stage: state.stage,
+              reason: "goal-note-scan-retry",
+              // Leave the previous attempt's authorization in its own journal.
+              journalAttempt: state.journalAttempt + 1,
+            });
+          }
         });
         throw new ClaudeRunError(reason);
       }

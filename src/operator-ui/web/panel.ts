@@ -4156,7 +4156,16 @@ export function goalNoteSection(
         clear.disabled = false;
       });
     });
-    nodes.push(group("div", "stack", clear, status));
+    const reason = goal.goalBoundaryHoldReason;
+    nodes.push(
+      group(
+        "div",
+        "stack",
+        ...(reason ? [textElement("p", `境界保留 · ${reason}`)] : []),
+        clear,
+        status,
+      ),
+    );
   }
   if (goalNote) {
     const { sections, version, digest } = goalNote;

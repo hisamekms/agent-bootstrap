@@ -130,8 +130,9 @@ async function turn(
   store: Store,
   run: GoalPlanner["run"],
   contains: GoalPlanner["contains"] = async () => false,
+  now?: number,
 ) {
-  const input = store.nextGoalPlanningTurn();
+  const input = store.nextGoalPlanningTurn(now);
   assert.ok(input);
   return planGoal(
     store,
@@ -1081,9 +1082,100 @@ test("an incomplete transcript screen is retried without a hold", async () => {
     events.some(({ kind }) => kind === "goal.v2-held"),
     false,
   );
-  assert.equal(f.store.nextGoalPlanningTurn()?.attempts, 0);
-  await turn(f.store, async (input) => answer(input, nextTask()));
+  assert.equal(f.store.nextGoalPlanningTurn(), undefined);
+  assert.equal(f.store.nextGoalPlanningTurn(Infinity)?.attempts, 0);
+  await turn(
+    f.store,
+    async (input) => answer(input, nextTask()),
+    undefined,
+    Infinity,
+  );
   assert.equal(f.store.listTasks(id).length, 1);
+});
+
+test("Planner scan retries back off, survive restart, and hold the Goal until cleared", async () => {
+  using f = fixture();
+  const id = register(f.store);
+  let launches = 0;
+  const incomplete = async () => {
+    launches++;
+    throw new GoalPlannerFailure("scan-incomplete");
+  };
+  const lastFailureAt = (store: Store) =>
+    Date.parse(
+      store
+        .listEvents({ subjectId: id, limit: 10 })
+        .find(({ kind }) => kind === "goal.planner-rejected")!.at,
+    );
+  assert.equal(await turn(f.store, incomplete), false);
+  const secondAt = lastFailureAt(f.store) + 30_000;
+  assert.equal(f.store.nextGoalPlanningTurn(secondAt - 1), undefined);
+  f.store.close();
+  using reopened = openTestStore(f.filename);
+  const { store } = reopened;
+  assert.equal(store.nextGoalPlanningTurn(secondAt)?.scanFailures, 1);
+  assert.equal(await turn(store, incomplete, undefined, secondAt), false);
+  const thirdAt = lastFailureAt(store) + 60_000;
+  assert.equal(store.nextGoalPlanningTurn(thirdAt - 1), undefined);
+  assert.equal(await turn(store, incomplete, undefined, thirdAt), true);
+  assert.equal(launches, 3);
+  assert.equal(store.nextGoalPlanningTurn(Infinity), undefined);
+  assert.equal(store.goalBoundaryHoldReason(id), "scan-incomplete");
+  const detail = await readOperatorGoal(store, f.root, id);
+  assert.equal(detail?.goalBoundaryHeld, true);
+  assert.equal(detail?.goalBoundaryHoldReason, "scan-incomplete");
+  assert.ok(
+    store
+      .inboxRows(false, "", true)
+      .some(({ code }) => code === "scan-incomplete"),
+  );
+  await store.clearGoalBoundaryHold(id, "cli", f.root);
+  assert.equal(store.goalBoundaryHeld(id), false);
+  assert.equal(store.nextGoalPlanningTurn()?.scanFailures, 0);
+  assert.equal(
+    await turn(store, async (input) => answer(input, nextTask())),
+    true,
+  );
+  assert.equal(store.listTasks(id).length, 1);
+});
+
+test("a successful Planner turn resets the Goal scan failure count", async () => {
+  using f = fixture();
+  const id = register(f.store);
+  const incomplete = async () => {
+    throw new GoalPlannerFailure("scan-incomplete");
+  };
+  for (let i = 0; i < 2; i++)
+    await turn(f.store, incomplete, undefined, Infinity);
+  await turn(
+    f.store,
+    async (input) =>
+      answer(input, {
+        kind: "propose-decision",
+        text: "Confirm the example.",
+      }),
+    undefined,
+    Infinity,
+  );
+  const note = f.store.getGoalNote(id)!;
+  assert.equal(note.sections["plan-rationale"].length, 1);
+  assert.equal(
+    f.store.editHumanGoalNote(
+      id,
+      note.version,
+      {
+        text: "Keep the existing example.",
+        change: "specification",
+      },
+      "cli",
+    ),
+    null,
+  );
+  assert.equal(f.store.nextGoalPlanningTurn()?.scanFailures, 0);
+  for (let i = 0; i < 2; i++)
+    await turn(f.store, incomplete, undefined, Infinity);
+  assert.equal(f.store.goalBoundaryHeld(id), false);
+  assert.equal(f.store.nextGoalPlanningTurn(Infinity)?.scanFailures, 2);
 });
 
 test("a human decision unrelated to the acceptance criterion cannot close a Goal", async () => {

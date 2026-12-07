@@ -3140,6 +3140,7 @@ for (const harness of ["claude", "codex"] as const) {
         await writeFile(join(repoRoot, "package.json"), "{}\n");
         fixtureGit(repoRoot, "add", ".");
         fixtureGit(repoRoot, "commit", "-m", "Add README");
+        store.configureNextTaskSource({ next: goalAcceptanceTask });
         store.configureWorkflow("v2");
         const request = store.proposeGoal(
           {

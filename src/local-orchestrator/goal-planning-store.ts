@@ -402,6 +402,40 @@ export function latestPlannerInvocation(
     .get(goalId, triggerEventId)?.id;
 }
 
+export const GOAL_NOTE_SCAN_LIMIT = 3;
+
+export function plannerScanFailures(db: Connection, goalId: string) {
+  const outcomes = db
+    .query<{ at: string; incomplete: number }>(
+      `SELECT at, kind = 'goal.planner-rejected'
+          AND json_extract(data, '$.reason') = 'scan-incomplete' AS incomplete
+        FROM events WHERE subject_kind = 'goal' AND subject_id = ?
+          AND kind IN ('goal.planner-rejected', 'goal.planner-settled', 'goal.boundary-hold-cleared')
+        ORDER BY rowid DESC LIMIT ?`,
+    )
+    .all(goalId, GOAL_NOTE_SCAN_LIMIT);
+  const reset = outcomes.findIndex(({ incomplete }) => !incomplete);
+  return reset < 0 ? outcomes : outcomes.slice(0, reset);
+}
+
+export function holdForIncompletePlannerScan(
+  db: Connection,
+  audit: WorkflowAudit,
+  goalId: string,
+  triggerEventId: string,
+) {
+  if (
+    goalNoteBoundaryHold(db, goalId) ||
+    plannerScanFailures(db, goalId).length < GOAL_NOTE_SCAN_LIMIT
+  )
+    return false;
+  audit.append("goal.v2-held", "goal", goalId, {
+    triggerEventId,
+    reason: "scan-incomplete",
+  });
+  return true;
+}
+
 export function planningState(
   db: Connection,
   goalId: string,

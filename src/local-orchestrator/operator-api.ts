@@ -196,6 +196,9 @@ export type GoalBaseBlockReason =
 type OperatorGoalDetail = Omit<OperatorGoal, "nextAction"> & {
   record: GoalTimeline;
   goalBoundaryHeld?: true;
+  goalBoundaryHoldReason?: ReturnType<
+    OrchestratorStore["goalBoundaryHoldReason"]
+  >;
   goalNote?: NonNullable<ReturnType<OrchestratorStore["getGoalNote"]>>;
   completionEvidence?: NonNullable<
     ReturnType<OrchestratorStore["getGoalCompletionEvidence"]>
@@ -577,11 +580,13 @@ export async function readOperatorGoal(
       goalNote = null;
     }
   }
+  const goalBoundaryHoldReason = store.goalBoundaryHoldReason(summary.id);
   const goal = {
     ...detail,
     record,
-    ...(store.goalBoundaryHeld(summary.id) && {
+    ...(goalBoundaryHoldReason && {
       goalBoundaryHeld: true as const,
+      goalBoundaryHoldReason,
     }),
     ...(goalNote && { goalNote }),
     ...(completionEvidence && { completionEvidence }),

@@ -6,7 +6,9 @@ import {
 } from "./credential-scan.ts";
 import {
   goalEvidenceCandidates,
+  holdForIncompletePlannerScan,
   latestPlannerInvocation,
+  plannerScanFailures,
   planningState,
   plannerRationale,
   screenGoalNoteWrite,
@@ -65,7 +67,8 @@ export async function planGoal(
         executionId,
         reason,
       });
-      if (reason === "scan-incomplete") return;
+      if (reason === "scan-incomplete")
+        return holdForIncompletePlannerScan(db, audit, goal.id, event);
       const boundary = reason === "credential-leak";
       if (
         boundary ||
@@ -81,6 +84,7 @@ export async function planGoal(
         });
         audit.append("goal.v2-held", "goal", goal.id, { ...details, reason });
       }
+      return true;
     });
 
   if (turn.attempts >= 2) {
@@ -108,7 +112,12 @@ export async function planGoal(
     )
       return false;
     const state = planningState(db, goal.id, event);
-    if (state.attempts !== turn.attempts || state.settled || state.blocked)
+    if (
+      state.attempts !== turn.attempts ||
+      state.settled ||
+      state.blocked ||
+      plannerScanFailures(db, goal.id).length !== turn.scanFailures
+    )
       return false;
     audit.append("goal.planner-authorized", "goal", goal.id, {
       ...details,
@@ -132,10 +141,8 @@ export async function planGoal(
   }));
   const handoffs = note.sections["findings-handoff"];
   const criteria = note.sections["purpose-acceptance"][0]!.acceptance;
-  const fail = (reason: string) => {
+  const fail = (reason: string) =>
     reject(executionId, reason, turn.attempts === 1);
-    return reason !== "scan-incomplete";
-  };
   let result: Awaited<ReturnType<GoalPlanner["run"]>>;
   try {
     result = await planner.run({

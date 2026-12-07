@@ -17574,6 +17574,8 @@ for (const scenario of [
   "checkpoint-limit",
   "checkpoint-interrupted",
   "journal-attempt-limit",
+  "executor-goal-note-scan",
+  "reviewer-goal-note-scan",
   "stale-task-stage",
   "limit",
 ] as const) {
@@ -17756,6 +17758,13 @@ for (const scenario of [
         scenario === "progress-too-large" ||
         environment;
       let screenIncomplete = false;
+      const noteScanActor =
+        scenario === "executor-goal-note-scan"
+          ? "executor"
+          : scenario === "reviewer-goal-note-scan"
+            ? "reviewer"
+            : undefined;
+      let failNoteScan = !!noteScanActor;
       const errors: string[] = [];
       const makeConductor = (database: OrchestratorStore) =>
         new Conductor({
@@ -17814,6 +17823,13 @@ for (const scenario of [
               },
             }),
             async scan(...sources) {
+              if (
+                failNoteScan &&
+                Buffer.from(sources[0] ?? "")
+                  .toString()
+                  .includes(`"actor":"${noteScanActor}"`)
+              )
+                throw new Error("fixture Goal note scanner unavailable");
               if (
                 scenario === "progress-scan-incomplete" &&
                 sources.some((source) =>
@@ -18095,6 +18111,50 @@ for (const scenario of [
         ).read();
       const conductor = makeConductor(store);
       await conductor.tick();
+      if (noteScanActor) {
+        const actorStage =
+          noteScanActor === "executor" ? "implement" : "ai-review";
+        for (let i = 0; i < 5 && stage().stage !== actorStage; i++)
+          await conductor.tick();
+        assert.equal(stage().stage, actorStage);
+        const initial = stage();
+        const workerCount = workers.length;
+        assert.equal(reviews, 0);
+        await conductor.tick();
+        assert.equal(stage().holdReason, null);
+        assert.equal(stage().journalAttempt, initial.journalAttempt + 1);
+        using restarted = openTestStore(fixture.filename);
+        const recovering = makeConductor(restarted.store);
+        await recovering.tick();
+        assert.equal(stage().holdReason, null);
+        assert.equal(stage().journalAttempt, initial.journalAttempt + 2);
+        await recovering.tick();
+        assert.equal(stage().holdReason, "scan-incomplete");
+        assert.equal(stage().stage, actorStage);
+        assert.equal(stage().candidateCommit, initial.candidateCommit);
+        assert.partialDeepStrictEqual(audit("goal.note-withheld")?.data, {
+          actor: noteScanActor,
+          reason: "scan-incomplete",
+        });
+        assert.equal(store.goalBoundaryHeld(stage().goalId), false);
+        await recovering.tick();
+        assert.equal(workers.length, workerCount);
+        assert.equal(reviews, 0);
+
+        store.resumeV2Task(taskId, stage().revision, "cli");
+        await recovering.tick();
+        assert.equal(stage().holdReason, null, errors.join(", "));
+        failNoteScan = false;
+        await recovering.tick();
+        assert.equal(stage().holdReason, null, errors.join(", "));
+        assert.equal(
+          workers.length,
+          workerCount + (noteScanActor === "executor" ? 1 : 0),
+        );
+        assert.equal(reviews, noteScanActor === "reviewer" ? 1 : 0);
+        assert.deepEqual(errors, []);
+        return;
+      }
       if (scenario === "audit-fault") {
         store.workflowWrite((db) =>
           db.exec(`

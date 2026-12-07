@@ -9930,6 +9930,7 @@ test("Goal note shows canonical provenance, completion evidence and operator con
     {
       ...goal,
       goalBoundaryHeld: true,
+      goalBoundaryHoldReason: "scan-incomplete",
       goalNote: {
         goalId: goal.id,
         version: 3,
@@ -9971,6 +9972,7 @@ test("Goal note shows canonical provenance, completion evidence and operator con
   const root = new TestElement("div");
   root.append(...nodes);
   assert.match(root.textContent, /Goal ノート · v3/);
+  assert.match(root.textContent, /境界保留 · scan-incomplete/);
   assert.match(root.textContent, /"trust": "canonical"/);
   assert.match(root.textContent, /proposal-ref/);
   assert.match(root.textContent, /check-run check-ref/);

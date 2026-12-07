@@ -2317,22 +2317,37 @@ a fresh session and the host records the reason. Codex `exec resume` has no
 `--output-schema` option. The host applies the strict Planner answer parser
 to resumed answers.
 
-A credential match in a Planner answer or session holds the Goal as
-`credential-leak`. An incomplete scan leaves the turn retryable. A repository
-context file with a credential match is omitted and the host audits the
-omission. To clear a boundary hold, use the Goal detail in Workplace or run
-`bun lo goal-clear-boundary-hold <goalId>` from a terminal. The host audits the
-action and discards the Planner snapshot before reopening planning.
+A credential match in a Planner answer or session holds the Goal immediately
+as `credential-leak`. After an incomplete Planner scan, the second attempt
+waits at least 30 seconds and the third waits at least 60 seconds after the
+second failure. Three consecutive incomplete scans hold the Goal as
+`scan-incomplete`. The count comes from the Goal audit and survives restarts.
+A successful Planner turn resets it. A repository context file with a
+credential match is omitted and the host audits the omission.
+
+Workplace shows the boundary hold and its reason. To clear it, use the Goal
+detail in Workplace or run `bun lo goal-clear-boundary-hold <goalId>`. The
+host audits the action, resets the count and discards the Planner snapshot
+before reopening planning.
+
+Executor and Reviewer Goal-note screens share a count per Task. Three
+consecutive incomplete delivery screens hold that Task as `scan-incomplete`.
+A successful delivery or an operator resume resets the count. Resume the
+Task with `bun lo task-resume <taskId>`. A credential match during delivery
+still holds the Goal immediately as `credential-leak`.
 
 When a Task merges or is withdrawn, its latest saved Executor progress note
 becomes an untrusted handoff. The Planner can select the handoff for the next
 Task. Workplace shows the note, including each record's author, trust level
 and source. On an active Goal, the human operator can edit the purpose and
-acceptance criteria or record a decision. A successful edit creates a new
-planning event when the Goal is ready to plan. A refused edit leaves the note
-version and Goal hold state as they were. When rationale, handoffs, or settled
-review findings reach their limits, the host archives the oldest non-human
-entries with their provenance. The Planner sees the archive count and digest.
+acceptance criteria or record a decision. Editing a criterion's text gives it
+a new ID, so older human decisions that named the old ID no longer count as
+evidence for it. Unchanged criterion text keeps its ID. A successful edit
+creates a new planning event when the Goal is ready to plan. A refused edit
+leaves the note version and Goal hold state as they were. When rationale,
+handoffs, or settled review findings reach their limits, the host archives
+the oldest non-human entries with their provenance. The Planner sees the
+archive count and digest.
 
 The first Goal note is seeded for v2 Goals when a schema-26 store migrates to
 schema 27. Binaries that support schema 26 cannot open a schema-27 store.
