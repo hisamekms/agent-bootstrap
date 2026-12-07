@@ -1,3 +1,4 @@
+import type { CheckRun } from "./check-runner.ts";
 import type { ConciergeRefusalReason } from "./concierge-refusals.ts";
 import {
   GUEST_OUTPUT_DISPLAY_LINES,
@@ -1901,6 +1902,56 @@ function taskSummaries(
   );
 }
 
+function lastPlannerRejection(store: OrchestratorStore, goalId: string) {
+  return store.workflowRead((db) =>
+    db
+      .query<{
+        at: string;
+        reason: string;
+        field: string | null;
+        rule: string | null;
+      }>(
+        `SELECT at, json_extract(data, '$.reason') AS reason,
+              json_extract(data, '$.field') AS field, json_extract(data, '$.rule') AS rule
+       FROM events WHERE subject_kind = 'goal' AND subject_id = ?
+         AND kind = 'goal.planner-rejected' ORDER BY rowid DESC LIMIT 1`,
+      )
+      .get(goalId),
+  );
+}
+
+/**
+ * The last rejection while it still explains the Goal: the Goal is held on
+ * a schema rejection, or no planner turn has settled since the rejection.
+ */
+function currentPlannerRejection(store: OrchestratorStore, goalId: string) {
+  const rejection = lastPlannerRejection(store, goalId);
+  if (!rejection) return null;
+  const current = store.workflowRead((db) =>
+    db
+      .query<{ current: 0 | 1 }>(
+        `WITH rejected AS (
+           SELECT max(rowid) AS rowid FROM events WHERE subject_kind = 'goal'
+             AND subject_id = ?1 AND kind = 'goal.planner-rejected'
+         ), latest AS (
+           SELECT kind, json_extract(data, '$.reason') AS reason FROM events
+           WHERE subject_kind = 'goal' AND subject_id = ?1
+             AND kind IN ('goal.v2-held', 'goal.planner-settled', 'goal.note-human-edited', 'goal.boundary-hold-cleared')
+           ORDER BY rowid DESC LIMIT 1
+         )
+         SELECT (
+           EXISTS (SELECT 1 FROM latest WHERE kind = 'goal.v2-held'
+             AND reason IN ('invalid-answer', 'invalid-json'))
+           OR NOT EXISTS (SELECT 1 FROM events, rejected WHERE subject_kind = 'goal'
+             AND subject_id = ?1 AND kind = 'goal.planner-settled'
+             AND events.rowid > rejected.rowid)
+         ) AS current`,
+      )
+      .get(goalId),
+  );
+  return current?.current ? rejection : null;
+}
+
 export function operatorGoal(
   store: OrchestratorStore,
   key: string,
@@ -1940,6 +1991,8 @@ export function operatorGoal(
   }
   const blocked = store.blockedHostCheck();
   const blockedTask = blocked && store.getTask(blocked.taskId);
+  const rejection =
+    store.goalWorkflow(id) === "v2" ? currentPlannerRejection(store, id) : null;
   return {
     ...summary,
     publish: goalPublishView(store, goal, paths),
@@ -1980,6 +2033,7 @@ export function operatorGoal(
           },
         }
       : {}),
+    ...(rejection && { lastPlannerRejection: rejection }),
     timeline: store.operatorGoalTimeline(id),
   };
 }
@@ -2422,6 +2476,64 @@ export async function screenTaskDiagnosis(
   }
 }
 
+async function readHeldCheckRun(
+  store: OrchestratorStore,
+  taskId: string,
+  commit: string | null,
+  hold: string | null,
+  stage: string | null,
+  scan?: CredentialScanner,
+) {
+  if (
+    !commit ||
+    stage !== "check" ||
+    !(
+      hold === "check-command-not-found" ||
+      hold === "stage-retry-limit" ||
+      hold === "verification-infrastructure" ||
+      hold?.startsWith("env-")
+    )
+  )
+    return;
+  const code =
+    hold === "check-command-not-found"
+      ? "command-not-found"
+      : hold.startsWith("env-")
+        ? "env-unavailable"
+        : null;
+  const row = store.workflowRead((db) =>
+    db
+      .query<{ name: string; result: string }>(
+        `SELECT check_name AS name, result_json AS result FROM check_runs
+       WHERE task_id = ? AND commit_oid = ? AND mode = 'gate'
+         AND status IN ('error', 'interrupted', 'timed-out') AND result_json IS NOT NULL
+         AND (?3 IS NULL OR json_extract(result_json, '$.code') = ?3)
+       ORDER BY rowid DESC LIMIT 1`,
+      )
+      .get(taskId, commit, code),
+  );
+  if (!row) return;
+  const {
+    code: resultCode,
+    exitCode,
+    environmentFailure,
+    lastLines,
+  } = JSON.parse(row.result) as Partial<CheckRun["result"]>;
+  const run = {
+    name: row.name,
+    ...(resultCode && { code: resultCode }),
+    ...(exitCode !== undefined && { exitCode }),
+    ...(environmentFailure && { environmentFailure }),
+  };
+  if (!lastLines?.length) return run;
+  try {
+    await checkWorkplaceText(scan, ...strictSources(lastLines));
+    return { ...run, lastLines };
+  } catch {
+    return run;
+  }
+}
+
 export async function readOperatorTask(
   store: OrchestratorStore,
   directory: string,
@@ -2430,6 +2542,14 @@ export async function readOperatorTask(
 ) {
   const task = operatorTask(store, key);
   if (!task) return null;
+  const heldCheckRun = await readHeldCheckRun(
+    store,
+    task.id,
+    task.workflow?.candidateCommit ?? null,
+    task.workflow?.holdReason ?? null,
+    task.workflow?.stage ?? null,
+    scan,
+  );
   const { failure, ...detail } = task;
   if (detail.workflow?.diagnosis) {
     const diagnosis = await screenTaskDiagnosis(
@@ -2587,6 +2707,7 @@ export async function readOperatorTask(
   });
   return {
     ...detail,
+    ...(heldCheckRun && { heldCheckRun }),
     retryHistory,
     timeline,
     ...(scopeGrants.length && { scopeGrants, scopeGrantsOmitted }),
@@ -2642,6 +2763,41 @@ type OperatorProblem =
       cleanupFailedSandboxIds?: string[];
     });
 
+export function v2HoldGuidance(
+  kind: "task-v2-held" | "goal-v2-held",
+  code: string | null,
+  stage?: string | null,
+): string | undefined {
+  if (kind === "goal-v2-held") {
+    if (code === "invalid-answer" || code === "invalid-json")
+      return "Planner の答えがスキーマに合いませんでした。goal.get と problem.list で理由（goal.planner-rejected の field と rule）を確かめ、計画し直すには Goal ノートを編集してください（goal.editNote。編集が次の計画のきっかけになります）。";
+    return undefined;
+  }
+  switch (code) {
+    case "check-command-not-found":
+      return "Check のコマンドが VM で見つかりませんでした（終了コード 126/127）。Check の最後の出力（task.get の Check 実行）を見て、依存の環境（environment 設定、bun.lock）か Check の argv を直してから再開してください。同じ候補のままの再開は同じ失敗を繰り返します。";
+    case "stage-retry-limit":
+      return stage === "check"
+        ? v2CheckInfrastructureGuidance
+        : "この段階の自動の再試行を使い切りました。task.get の段階と失敗の理由（retryHistory と診断）を確かめ、原因を直してから再開してください。";
+    case "verification-infrastructure":
+      return v2CheckInfrastructureGuidance;
+    case "env-missing":
+    case "env-build-failed":
+    case "env-fetch-failed":
+      return "依存の環境を用意できませんでした。environment 設定（autoBuild、キャッシュ）を確かめてから再開してください。";
+    case "env-update-disabled":
+      return "依存の更新が設定で許されていません。依存を更新するなら、非公開の設定で environment.enabled と environment.autoBuild を有効にしてから再開してください。";
+    case "env-update-out-of-scope":
+      return "依存の更新が Task のパスの外のファイルを変えます。task.get でそのファイルを確かめ、パスに足した Task に置き換えてください。";
+  }
+  if (code?.startsWith("env-"))
+    return `依存の環境の問題で止まりました（${code}）。environment 設定とキャッシュを確かめてから再開してください。`;
+}
+
+const v2CheckInfrastructureGuidance =
+  "検証の基盤の失敗が続きました。Check 実行の結果（code と最後の出力）を確かめ、原因を直してから再開してください。";
+
 function operatorProblemRows(
   store: OrchestratorStore,
   includeResolved: boolean,
@@ -2667,11 +2823,27 @@ function operatorProblemRows(
         discardableByGoal.get(goalId) && { goalDiscardable: true as const }),
     };
     if (row.kind === "task-v2-held" || row.kind === "goal-v2-held") {
+      const guidance = v2HoldGuidance(
+        row.kind,
+        row.code,
+        row.kind === "task-v2-held" && taskId
+          ? store.v2Task(taskId)?.stage
+          : null,
+      );
+      const rejection =
+        row.kind === "goal-v2-held" &&
+        goalId &&
+        (row.code === "invalid-answer" || row.code === "invalid-json")
+          ? lastPlannerRejection(store, goalId)
+          : null;
       return {
         ...problem,
         kind: row.kind,
         code: row.code ?? "unknown",
         detail: `ワークフロー v2 の保留 (${row.code})`,
+        ...(guidance && { guidance }),
+        ...(rejection &&
+          rejection.reason === row.code && { lastPlannerRejection: rejection }),
       };
     }
     if (row.kind === "execution-over-budget") {

@@ -24,15 +24,15 @@ const parseContext = {
 };
 const envelope = (decision: object) => ({ ...context, decision });
 const task = {
-  title: "Try it",
-  description: "Implement it",
-  acceptance: ["Checks pass"],
+  title: "検証を修正する",
+  description: "検証用の依存関係を読み込む。",
+  acceptance: ["既存の検証が通る", "失敗時の出力を記録する"],
   predictedPaths: ["src/example.ts"],
   pacing: { kind: "start" },
   overlap: "low",
   impact: "Limited impact",
-  adoptedHandoffIds: [],
-  rationale: "Unblocks the next Task",
+  adoptedHandoffIds: ["memo-1"],
+  rationale: "次のタスクで検証結果を使うため。",
 };
 const next = { kind: "next", tasks: [task], remaining: [] };
 const complete = {
@@ -51,12 +51,12 @@ const complete = {
 const answer = {
   kind: "answer",
   questionId: "question-1",
-  answer: "Reuse the helper",
+  answer: "既存のヘルパーを再利用してください。",
 };
 const escalation = {
   kind: "escalate",
   questionId: "question-2",
-  reason: "Scope decision",
+  reason: "対象範囲について判断が必要です。",
 };
 
 for (const decision of [
@@ -68,11 +68,16 @@ for (const decision of [
       { ...task, pacing: { kind: "wait", goalId: "goal-2", taskId: "task-2" } },
       {
         ...task,
-        pacing: { kind: "start-with-caution", note: "Watch for overlap" },
+        adoptedHandoffIds: ["memo-2"],
+        pacing: {
+          kind: "start-with-caution",
+          note: "変更箇所の重複に注意する。",
+        },
       },
     ],
   },
   complete,
+  { kind: "propose-decision", text: "検証対象を決めてください。" },
   answer,
   escalation,
   { ...next, kind: "withdraw-and-next", taskId: "old-task" },
@@ -170,7 +175,7 @@ const bad = [
 
 for (const [name, input, error = "invalid-answer"] of bad) {
   test(`Planner rejects ${name}`, () => {
-    assert.deepEqual(parsePlannerAnswer(input, parseContext), {
+    assert.partialDeepStrictEqual(parsePlannerAnswer(input, parseContext), {
       ok: false,
       error,
     });
@@ -213,6 +218,32 @@ test("Planner limits raw answers to 1 MiB of UTF-8", () => {
   });
 });
 
+for (const [decision, field, rule] of [
+  [{ kind: "next", tasks: [task] }, "decision.remaining", "missing-field"],
+  [
+    {
+      ...next,
+      tasks: [{ ...task, pacing: { kind: "start", note: "回答の本文" } }],
+    },
+    "decision.tasks[0].pacing",
+    "unexpected-field",
+  ],
+  [
+    { ...next, tasks: [{ ...task, description: "検".repeat(4097) }] },
+    "decision.tasks[0].description",
+    "too-long",
+  ],
+  [{ kind: "未知の種類" }, "decision.kind", "not-allowed-value"],
+  [{ ...next, 回答の本文: true }, "decision", "unexpected-field"],
+] as const) {
+  test(`Planner reports ${rule} at ${field} without answer content`, () => {
+    assert.deepEqual(
+      parsePlannerAnswer(JSON.stringify(envelope(decision)), parseContext),
+      { ok: false, error: "invalid-answer", field, rule },
+    );
+  });
+}
+
 function collectKeywords(schema: unknown, keywords: Set<string>): void {
   assert.ok(schema && typeof schema === "object");
   Object.keys(schema).forEach((key) => keywords.add(key));
@@ -222,6 +253,10 @@ function collectKeywords(schema: unknown, keywords: Set<string>): void {
       collectKeywords(field, keywords);
   }
   if ("items" in schema) collectKeywords(schema.items, keywords);
+  if ("anyOf" in schema) {
+    assert.ok(Array.isArray(schema.anyOf));
+    for (const variant of schema.anyOf) collectKeywords(variant, keywords);
+  }
 }
 
 type TransportSchema = ReturnType<
@@ -229,7 +264,19 @@ type TransportSchema = ReturnType<
 >["properties"][string];
 
 function assertTransportShape(schema: TransportSchema, value: unknown): void {
-  if (schema.type === "object") {
+  if ("anyOf" in schema) {
+    assert.ok(value && typeof value === "object");
+    const keys = Object.keys(value);
+    const variants = schema.anyOf.filter(
+      (variant) =>
+        "type" in variant &&
+        variant.type === "object" &&
+        keys.length === variant.required.length &&
+        keys.every((key) => variant.required.includes(key)),
+    );
+    assert.equal(variants.length, 1);
+    assertTransportShape(variants[0]!, value);
+  } else if (schema.type === "object") {
     assert.ok(value && typeof value === "object");
     for (const name of schema.required)
       assert.ok(Object.hasOwn(value, name), name);
@@ -241,44 +288,76 @@ function assertTransportShape(schema: TransportSchema, value: unknown): void {
   } else if (schema.type === "array") {
     assert.ok(Array.isArray(value) && value.length <= schema.maxItems);
     for (const item of value) assertTransportShape(schema.items, item);
-  } else if ("enum" in schema) {
-    assert.ok(typeof value === "string" && schema.enum.includes(value));
+  } else if (schema.type === "string") {
+    assert.ok(typeof value === "string");
+    if (schema.enum) assert.ok(schema.enum.includes(value));
+  }
+}
+
+function assertClosedObjects(schema: TransportSchema): void {
+  if ("anyOf" in schema) {
+    assert.deepEqual(Object.keys(schema), ["anyOf"]);
+    for (const variant of schema.anyOf) {
+      assert.ok("type" in variant && variant.type === "object");
+      assertClosedObjects(variant);
+    }
+  } else if (schema.type === "object") {
+    assert.equal(schema.additionalProperties, false);
+    assert.deepEqual(schema.required, Object.keys(schema.properties));
+    for (const field of Object.values(schema.properties))
+      assertClosedObjects(field);
+  } else if (schema.type === "array") {
+    assertClosedObjects(schema.items);
   }
 }
 
 test("transport schemas use only Claude CLI keywords", () => {
-  const supported = new Set<string>();
-  for (const json of Object.values(CLAUDE_ANSWER_SCHEMAS)) {
-    collectKeywords(JSON.parse(json), supported);
-  }
+  const supported = new Set([
+    "type",
+    "properties",
+    "required",
+    "additionalProperties",
+    "items",
+    "maxItems",
+    "enum",
+    "anyOf",
+    "description",
+  ]);
   const used = new Set<string>();
+  for (const json of Object.values(CLAUDE_ANSWER_SCHEMAS))
+    collectKeywords(JSON.parse(json), used);
   for (const schema of [
     plannerAnswerTransportSchema,
     investigatorAnswerTransportSchema,
-  ]) {
-    assert.equal(schema.type, "object");
-    collectKeywords(JSON.parse(JSON.stringify(schema)), used);
-  }
+  ])
+    collectKeywords(schema, used);
   assert.deepEqual(
     [...used].filter((keyword) => !supported.has(keyword)),
     [],
   );
 
+  assertClosedObjects(plannerAnswerTransportSchema);
   const decision = plannerAnswerTransportSchema.properties.decision;
-  assert.ok(decision?.type === "object");
-  assert.deepEqual(decision.required, ["kind"]);
-  assert.equal(decision.additionalProperties, false);
-  assert.deepEqual(decision.properties.kind, {
+  assert.ok(decision && "anyOf" in decision);
+  assert.equal(decision.anyOf.length, 6);
+  const nextVariant = decision.anyOf[0]!;
+  assert.ok("type" in nextVariant && nextVariant.type === "object");
+  assert.deepEqual(nextVariant.properties.kind, {
     type: "string",
-    enum: [
-      "next",
-      "complete",
-      "propose-decision",
-      "answer",
-      "escalate",
-      "withdraw-and-next",
-    ],
+    enum: ["next"],
   });
+  const tasks = nextVariant.properties.tasks;
+  assert.ok(tasks && "type" in tasks && tasks.type === "array");
+  assert.ok("type" in tasks.items && tasks.items.type === "object");
+  const { pacing, title, acceptance } = tasks.items.properties;
+  assert.ok(pacing && "anyOf" in pacing);
+  assert.equal(pacing.anyOf.length, 3);
+  assert.deepEqual(title, {
+    type: "string",
+    description: "1-256 characters, not blank.",
+  });
+  assert.ok(acceptance && "type" in acceptance && acceptance.type === "array");
+  assert.equal(acceptance.description, "At least 1 item. Maximum: 32.");
 
   const diagnosis = {
     class: "flaky",
@@ -302,10 +381,15 @@ test("transport schema represents a nullable object alternative as an optional p
     {
       type: "object",
       properties: {
-        id: { type: "string" },
+        id: { type: "string", description: "1-256 characters, not blank." },
         response: {
           type: "object",
-          properties: { text: { type: "string" } },
+          properties: {
+            text: {
+              type: "string",
+              description: "1-4096 characters, not blank.",
+            },
+          },
           required: ["text"],
           additionalProperties: false,
         },
@@ -334,7 +418,7 @@ test("Planner rejects non-JSON object properties without invoking getters", () =
     envelope(nestedGetter),
     { ...envelope(next), [Symbol("extra")]: true },
   ]) {
-    assert.deepEqual(parsePlannerAnswer(input, parseContext), {
+    assert.partialDeepStrictEqual(parsePlannerAnswer(input, parseContext), {
       ok: false,
       error: "invalid-answer",
     });
@@ -437,12 +521,13 @@ for (const proposal of [
           available: [...maxIds, "old-memo"],
         },
       };
-      assert.deepEqual(
-        parsePlannerAnswer(envelope(decision), hostContext),
-        error
-          ? { ok: false, error }
-          : { ok: true, answer: { ...context, ...decision } },
-      );
+      const parsed = parsePlannerAnswer(envelope(decision), hostContext);
+      if (error) assert.partialDeepStrictEqual(parsed, { ok: false, error });
+      else
+        assert.deepEqual(parsed, {
+          ok: true,
+          answer: { ...context, ...decision },
+        });
       if (!error)
         assertTransportShape(plannerAnswerTransportSchema, envelope(decision));
     });

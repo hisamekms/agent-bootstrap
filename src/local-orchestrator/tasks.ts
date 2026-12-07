@@ -148,6 +148,9 @@ import {
 import { checkPrivateDirectory } from "../private-journal.ts";
 import {
   ReviewedIntegration,
+  environmentLockMismatchNote,
+  environmentOutputCollisionNote,
+  type EnsureTaskEnvironment,
   WorkerNoChangesError,
   WorkerNeedsScopeError,
   WorkerPathRulesTooLargeError,
@@ -1576,25 +1579,60 @@ export function createTaskExecutor(options: {
       },
       ...(v2 && {
         verificationCheckRunner: {
-          async run({ commit, command, sandbox }) {
+          async run({ commit, command, sandbox, outsideTimeout }) {
             const { candidate } = await integration.currentCandidate();
             if (commit !== candidate)
               throw new GitIntegrationError("stale-base");
             if (command.signal.aborted)
               throw new VerificationCheckError("runner-timeout");
             const prepared = await git.prepareWorkspace({ base: commit });
+            let executionId: string | undefined;
+            let held: Awaited<ReturnType<EnsureTaskEnvironment>>;
+            let receivedVerdict = false;
             try {
+              const { ensureEnvironment } = environmentPlan;
+              if (ensureEnvironment) {
+                const { id } = store.createExecution({
+                  actor: "Reviewer",
+                  mode: "verification",
+                  taskId: task.id,
+                  requestedBy: { kind: "host" },
+                });
+                store.startExecution(id);
+                executionId = id;
+                const provision = () =>
+                  ensureEnvironment({
+                    role: "Verification",
+                    commit,
+                    profile: sandbox.profile,
+                    executionId: id,
+                  });
+                // Like the legacy path, provisioning is not part of the Check
+                // command timeout; a slow build is not a runner timeout.
+                held = await (outsideTimeout
+                  ? outsideTimeout(provision)
+                  : provision());
+              }
               if (command.signal.aborted)
                 throw new VerificationCheckError("runner-timeout");
-              const result = await host.runVerification({
-                sandbox: {
-                  profile: sandbox.profile,
-                  maxLifetimeMs: sandbox.maxLifetimeMs,
-                  repository: { gitDir: prepared.gitDir, tree: prepared.tree },
+              const environment = held?.environment;
+              const result = await host.runVerification(
+                {
+                  sandbox: {
+                    profile: sandbox.profile,
+                    maxLifetimeMs: sandbox.maxLifetimeMs,
+                    repository: {
+                      gitDir: prepared.gitDir,
+                      tree: prepared.tree,
+                    },
+                    ...(environment && { environment }),
+                  },
+                  command,
+                  captureCheckResult: true,
                 },
-                command,
-                captureCheckResult: true,
-              });
+                executionId,
+              );
+              receivedVerdict = result.checkResult !== undefined;
               if (result.code === "credential-leak")
                 throw new ClaudeRunError("credential-leak");
               if (result.runtimeCode === "output-limit")
@@ -1626,17 +1664,60 @@ export function createTaskExecutor(options: {
                 }
               }
               if (infrastructure)
-                throw new VerificationCheckError("vm-start-failed");
+                throw new VerificationCheckError("vm-start-failed", {
+                  output: result.checkResult,
+                });
               if (missingCommand)
-                throw new VerificationCheckError("command-not-found");
+                throw new VerificationCheckError("command-not-found", {
+                  output: result.checkResult,
+                });
               if (result.outcome === "timed-out")
                 throw new VerificationCheckError("runner-timeout");
               throw new VerificationCheckError("vm-start-failed");
+            } catch (error) {
+              if (!(error instanceof EnvironmentError)) throw error;
+              const { code } = error;
+              if (
+                code !== "env-lock-mismatch" &&
+                code !== "env-output-collision"
+              )
+                throw new VerificationCheckError("env-unavailable", {
+                  environmentFailure: code,
+                });
+              return {
+                status: "exited",
+                exitCode: 1,
+                environmentFailure: code,
+                stdout: Buffer.from(
+                  code === "env-lock-mismatch"
+                    ? environmentLockMismatchNote
+                    : environmentOutputCollisionNote,
+                ),
+                stderr: Buffer.alloc(0),
+              };
             } finally {
               try {
-                await git.cleanupWorkspace(prepared.directory);
-              } catch {
-                // A private staging directory must not mask the VM outcome.
+                held?.release();
+              } finally {
+                try {
+                  await git.cleanupWorkspace(prepared.directory);
+                } catch {
+                  // A private staging directory must not mask the VM outcome.
+                }
+                if (executionId) {
+                  // A VM result completes the host execution. The Check verdict
+                  // lives in check_runs, including nonzero command exits.
+                  store.finishExecution(
+                    executionId,
+                    receivedVerdict ? "succeeded" : "failed",
+                    {
+                      phase: "check",
+                      tokens: 0,
+                      usage: emptyTokenUsage,
+                      ...readClaudeRunMetrics(null),
+                    },
+                  );
+                }
               }
             }
           },

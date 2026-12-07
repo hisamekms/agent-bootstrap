@@ -62,12 +62,20 @@ export async function planGoal(
 ) {
   const { goal, event } = turn;
   const details = { triggerEventId: event };
-  const reject = (executionId: string | null, reason: string, last: boolean) =>
+  type RejectionDetails = { field?: string; rule?: string };
+  const reject = (
+    executionId: string | null,
+    reason: string,
+    last: boolean,
+    { field, rule }: RejectionDetails = {},
+  ) =>
     store.workflowWrite((db, audit) => {
       audit.append("goal.planner-rejected", "goal", goal.id, {
         ...details,
         executionId,
         reason,
+        ...(field !== undefined && { field }),
+        ...(rule !== undefined && { rule }),
       });
       if (reason === "scan-incomplete")
         return holdForIncompletePlannerScan(db, audit, goal.id, event);
@@ -143,8 +151,8 @@ export async function planGoal(
   }));
   const handoffs = note.sections["findings-handoff"];
   const criteria = note.sections["purpose-acceptance"][0]!.acceptance;
-  const fail = (reason: string) =>
-    reject(executionId, reason, turn.attempts === 1);
+  const fail = (reason: string, mismatch?: RejectionDetails) =>
+    reject(executionId, reason, turn.attempts === 1, mismatch);
   let result: Awaited<ReturnType<GoalPlanner["run"]>>;
   try {
     result = await planner.run({
@@ -198,7 +206,7 @@ export async function planGoal(
     store.getGoalNote(goal.id)?.version !== note.version
   )
     return fail("stale-planner-answer");
-  if (!parsed.ok) return fail(parsed.error);
+  if (!parsed.ok) return fail(parsed.error, parsed);
   const { answer } = parsed;
   if (
     answer.readNoteVersion !== note.version ||

@@ -10633,6 +10633,9 @@ function problemCard(
             ]
           : []),
         document.createTextNode(guidanceWording(row.detail)),
+        ...("guidance" in row && row.guidance
+          ? [textElement("p", row.guidance)]
+          : []),
         ...("cleanupFailedSandboxIds" in row
           ? row.cleanupFailedSandboxIds.map(verificationCleanupFailure)
           : []),

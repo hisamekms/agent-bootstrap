@@ -161,6 +161,7 @@ const fixedStops = {
   "base-unavailable": "diagnosable",
   "branch-collision": "diagnosable",
   "candidate-failed": "diagnosable",
+  "check-command-not-found": "diagnosable",
   "conductor-error": "diagnosable",
   "context-mismatch": "diagnosable",
   "contract-violation": "diagnosable",

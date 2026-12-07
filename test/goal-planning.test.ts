@@ -27,6 +27,7 @@ import {
   readOperatorGoal,
 } from "../src/local-orchestrator/operator-api.ts";
 import { ActorRunner } from "../src/local-orchestrator/runner.ts";
+import { operatorProblems } from "../src/local-orchestrator/operator-read.ts";
 import {
   finishCheckRun,
   saveExecutorCheckpoint,
@@ -1113,6 +1114,77 @@ test("Codex Planner commands use the read-only schema path and a read-only resum
     resume.argv[2]!,
     /--dangerously-bypass-approvals-and-sandbox/,
   );
+});
+
+test("Planner rejection audits the schema field and rule without the answer text", async () => {
+  using f = fixture();
+  const goalId = register(f.store);
+  const privateText = "回答の本文";
+  let executionId: string | undefined;
+  let triggerEventId: string | undefined;
+  const malformed: GoalPlanner["run"] = (input) => {
+    executionId = input.executionId;
+    triggerEventId = input.request.triggerEventId;
+    return Promise.resolve(
+      answer(input, {
+        kind: "next",
+        tasks: [{ ...nextTask().tasks[0], description: privateText }],
+      }),
+    );
+  };
+  await turn(f.store, malformed);
+  // A retry is still pending, so the rejection explains the Goal.
+  assert.equal(
+    (await readOperatorGoal(f.store, f.root, goalId))?.lastPlannerRejection
+      ?.rule,
+    "missing-field",
+  );
+  await turn(f.store, malformed, undefined, Infinity);
+  const rejected = f.store
+    .listEvents({ subjectId: goalId, limit: 10 })
+    .find(({ kind }) => kind === "goal.planner-rejected");
+  assert.deepEqual(rejected?.data, {
+    triggerEventId,
+    executionId,
+    reason: "invalid-answer",
+    field: "decision.remaining",
+    rule: "missing-field",
+  });
+  assert.ok(!JSON.stringify(rejected).includes(privateText));
+  const diagnostic = {
+    reason: "invalid-answer",
+    field: "decision.remaining",
+    rule: "missing-field",
+  };
+  assert.partialDeepStrictEqual(
+    await readOperatorGoal(f.store, f.root, goalId),
+    {
+      lastPlannerRejection: diagnostic,
+    },
+  );
+  assert.partialDeepStrictEqual(
+    operatorProblems(f.store).find((row) => row.goalId === goalId),
+    {
+      lastPlannerRejection: diagnostic,
+    },
+  );
+
+  // A note edit starts a new planning turn: the old rejection no longer
+  // explains the Goal, and an accepted turn keeps it hidden.
+  const edit = await dispatchPolicy(f.store, "goal.editNote", {
+    id: goalId,
+    version: f.store.getGoalNote(goalId)!.version,
+    edit: { text: "Answer with the per-kind shape.", change: "specification" },
+  });
+  assert.ok(edit && "result" in edit);
+  const hidden = async () =>
+    assert.equal(
+      (await readOperatorGoal(f.store, f.root, goalId))?.lastPlannerRejection,
+      undefined,
+    );
+  await hidden();
+  await turn(f.store, async (input) => answer(input, nextTask()));
+  await hidden();
 });
 
 test("an incomplete transcript screen is retried without a hold", async () => {

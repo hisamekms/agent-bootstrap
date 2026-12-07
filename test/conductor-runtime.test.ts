@@ -1681,6 +1681,44 @@ for (const scenario of [
   });
 }
 
+for (const [code, holdReason] of [
+  ["command-not-found", "check-command-not-found"],
+  ["env-unavailable", "env-fetch-failed"],
+] as const) {
+  test(`configured Check holds immediately for ${code}`, async () => {
+    using repo = checkRepository();
+    const checks = parseChecksConfig({ definitions: [vmGate] }, "local");
+    using f = fixture({
+      candidatePin: repo.candidatePin,
+      maxRetries: 2,
+      checkConfiguration: {
+        gitDir: repo.gitDir,
+        readLocal: () => ({ checks }),
+      },
+      async runCheck() {
+        throw new VerificationCheckError(
+          code,
+          code === "env-unavailable"
+            ? { environmentFailure: "env-fetch-failed" }
+            : {},
+        );
+      },
+    });
+    const conductor = await implement(f);
+    await conductor.tick();
+    assert.partialDeepStrictEqual(f.stage(), { stage: "check", holdReason });
+    assert.deepEqual(recoveryEvents(f, "task.recovery-attempt"), []);
+    assert.deepEqual(
+      recordedChecks(f).map(({ status, code, rerun }) => ({
+        status,
+        code,
+        rerun,
+      })),
+      [{ status: "error", code, rerun: 0 }],
+    );
+  });
+}
+
 test("configured Check audit faults prevent VM starts and roll back operator approval", async () => {
   for (const event of [
     "check.run-started",

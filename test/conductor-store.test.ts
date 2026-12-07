@@ -10,6 +10,7 @@ import { screenOperatorReadReply } from "../src/local-orchestrator/operator-api.
 import {
   operatorProblems,
   readOperatorTask,
+  v2HoldGuidance,
 } from "../src/local-orchestrator/operator-read.ts";
 import {
   boundV2CheckApprovalRequest,
@@ -17,6 +18,7 @@ import {
   saveV2CheckEvidence,
   v2CheckApprovalRequest,
 } from "../src/local-orchestrator/workflow-store.ts";
+import { emptyTokenUsage } from "../src/local-orchestrator/token-usage.ts";
 import { GoalPublisher } from "../src/publish/goals.ts";
 import type { PublishProvider } from "../src/publish/port.ts";
 import {
@@ -647,8 +649,8 @@ test("v2 holds appear in operator attention while withdrawn Goals return to plan
   });
   store.transitionV2Task(held.first.id, 0, {
     stage: "plan",
-    holdReason: "base-unavailable",
-    reason: "base-unavailable",
+    holdReason: "check-command-not-found",
+    reason: "check-command-not-found",
   });
   store.transitionV2Task(withdrawn.first.id, 0, {
     stage: "withdrawn",
@@ -665,7 +667,7 @@ test("v2 holds appear in operator attention while withdrawn Goals return to plan
     const byGoal = new Map(actual.map((row) => [row.goalId, row]));
     assert.partialDeepStrictEqual(byGoal.get(held.id), {
       kind: "task-v2-held",
-      code: "base-unavailable",
+      code: "check-command-not-found",
       taskId: held.first.id,
       resolved: 0,
       canRetry: 0,
@@ -677,13 +679,117 @@ test("v2 holds appear in operator attention while withdrawn Goals return to plan
       taskId: null,
     });
   }
-  assert.equal(
-    operatorProblems(store).filter(({ kind }) => kind.endsWith("-v2-held"))
-      .length,
-    2,
+  store.workflowWrite((_db, audit) =>
+    audit.append("goal.v2-held", "goal", oversized, {
+      reason: "invalid-answer",
+    }),
+  );
+  const problems = operatorProblems(store).filter(({ kind }) =>
+    kind.endsWith("-v2-held"),
+  );
+  assert.equal(problems.length, 2);
+  assert.partialDeepStrictEqual(
+    problems.find(({ taskId }) => taskId === held.first.id),
+    {
+      code: "check-command-not-found",
+      detail: "ワークフロー v2 の保留 (check-command-not-found)",
+    },
+  );
+  const taskProblem = problems.find(({ kind }) => kind === "task-v2-held");
+  const goalProblem = problems.find(({ kind }) => kind === "goal-v2-held");
+  assert.ok(taskProblem && "guidance" in taskProblem);
+  assert.ok(goalProblem && "guidance" in goalProblem);
+  assert.match(taskProblem.guidance ?? "", /task\.get.*bun\.lock/);
+  assert.match(
+    goalProblem.guidance ?? "",
+    /goal\.planner-rejected.*field.*rule.*goal\.editNote/,
   );
   store.resumeV2Task(held.first.id, 1, "operator-ui");
   assert.ok(rows(true).every(({ goalId }) => goalId !== held.id));
+});
+
+test("v2 hold guidance names the Check only at the check stage and covers every environment hold", async () => {
+  using state = orchestratorFixture("conductor-store-");
+  const { store, root } = state;
+  const holds = [
+    ["implement", "stage-retry-limit"],
+    ["plan", "env-update-disabled"],
+    ["plan", "env-update-out-of-scope"],
+    ["plan", "env-unconfigured"],
+  ] as const;
+  const tasks = holds.map(([stage, hold]) => {
+    const { first } = registerV2Task(store);
+    store.transitionV2Task(first.id, 0, {
+      stage,
+      holdReason: hold,
+      reason: hold,
+      ...(stage === "implement" && { baseMainCommit: base }),
+    });
+    return first.id;
+  });
+  const problems = operatorProblems(store);
+  const guidance = tasks.map(
+    (id) =>
+      problems.find(({ taskId }) => taskId === id) as
+        { guidance?: string } | undefined,
+  );
+  const [retry, disabled, outside, unconfigured] = guidance.map(
+    (problem) => problem?.guidance ?? "",
+  );
+  assert.match(retry!, /retryHistory/);
+  assert.doesNotMatch(retry!, /Check/);
+  assert.match(disabled!, /environment\.autoBuild/);
+  assert.match(outside!, /パスに足した Task/);
+  assert.match(unconfigured!, /env-unconfigured/);
+  assert.equal(
+    (await readOperatorTask(store, root, tasks[0]!))?.heldCheckRun,
+    undefined,
+  );
+  assert.equal(
+    v2HoldGuidance("task-v2-held", "stage-retry-limit", "check"),
+    v2HoldGuidance("task-v2-held", "verification-infrastructure"),
+  );
+});
+
+test("a v2 Check execution never counts as publish verification evidence", () => {
+  using state = orchestratorFixture("conductor-store-");
+  const { store } = state;
+  const { id: goalId, first } = registerV2Task(store);
+  const finish = (
+    actor: "Executor" | "Reviewer",
+    mode: "task" | "verification",
+    result: Record<string, unknown>,
+  ) => {
+    const { id } = store.createExecution({
+      actor,
+      mode,
+      taskId: first.id,
+      requestedBy: host,
+    });
+    store.startExecution(id);
+    store.finishExecution(id, "succeeded", {
+      tokens: 0,
+      usage: emptyTokenUsage,
+      ...result,
+    });
+  };
+  store.transitionV2Task(first.id, 0, {
+    stage: "implement",
+    reason: "started",
+    baseMainCommit: base,
+  });
+  finish("Executor", "task", {});
+  store.transitionV2Task(first.id, 1, {
+    stage: "check",
+    reason: "candidate-ready",
+    candidateCommit: "b".repeat(40),
+  });
+  // The VM ran and the Check command failed; the execution still succeeded.
+  finish("Reviewer", "verification", { phase: "check" });
+  assert.equal(
+    store.goalPublishEvidence(goalId).get(first.id)?.verification,
+    null,
+  );
 });
 
 test("GoalPublisher and legacy Goal APIs refuse v2 publication, export, base update and discard", async () => {
