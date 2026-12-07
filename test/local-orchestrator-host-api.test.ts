@@ -1100,12 +1100,18 @@ test("v2 Concierge reads Task stage and wait from get_goal and sees no v1 Task t
     audit.append("task.merge-ready", "task", taskId, {
       approvalId: approval.id,
     });
+    audit.append("task.publish-result", "task", taskId, {
+      step: "create-pr",
+      number: 7,
+      destination: { repository: "example/guide" },
+    });
   });
   assert.deepEqual((await read()).wait, {
     waitingFor: "human-merge",
     since: merge.updatedAt,
     nextAutomatic: null,
     prNumber: 7,
+    prUrl: "https://github.com/example/guide/pull/7",
   });
 });
 
@@ -1122,6 +1128,24 @@ test("v1 get_goal Tasks have no v2 field", async (t) => {
   const { data } = await client.call("get_goal", { id: goalId });
   assert.equal(data.tasks.length, 1);
   assert.equal(Object.hasOwn(data.tasks[0], "v2"), false);
+  const [task] = store.listTasks(goalId!);
+  for (const [status, running, awaitingIntegration] of [
+    ["running", 1, 0],
+    ["awaiting-integration", 0, 1],
+  ] as const) {
+    store.workflowWrite((db) =>
+      db
+        .query("UPDATE tasks SET status = ? WHERE id = ?")
+        .run(status, task!.id),
+    );
+    assert.partialDeepStrictEqual(
+      store.goalTurnFacts([goalId!]).get(goalId!)?.progress,
+      {
+        running,
+        awaitingIntegration,
+      },
+    );
+  }
 });
 
 test("draft schemas offer only the target profiles and constrain title and dependsOn", async (t) => {

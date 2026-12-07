@@ -129,7 +129,12 @@ export function conciergeInbox(source: InboxSource) {
     };
     if (kind === "goal-dependency-cancelled") return { ...item, next };
     if (kind === "task-v2-review" || kind === "task-v2-merge")
-      return { ...item, next, prNumber: entry.prNumber };
+      return {
+        ...item,
+        next,
+        prNumber: entry.prNumber,
+        ...(entry.prUrl && { prUrl: entry.prUrl }),
+      };
     if (
       !subject.proposalId ||
       (kind !== "goal-registration" && kind !== "task-registration")
@@ -256,9 +261,8 @@ export function projectInbox(
         next = `show ${taskId ?? goalId}`;
         break;
       case "task-v2-review":
-        title = `Task ${task} waits for your review (PR #${row.prNumber})`;
-        next =
-          "Workplace の task.review で承認 (approve) または修正依頼 (revise) を行ってください。";
+        title = `Task ${task} のレビュー待ち (PR #${row.prNumber})`;
+        next = `CLI で \`agent-bootstrap task-review ${task} approve\` または \`agent-bootstrap task-review ${task} revise --note-file <path>\` を実行してください。API では \`task.review\` を使ってください。`;
         break;
       case "task-v2-merge":
         title = `Task ${task} の PR #${row.prNumber} を GitHub でマージしてください`;

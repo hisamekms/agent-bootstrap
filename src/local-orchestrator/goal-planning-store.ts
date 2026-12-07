@@ -1,7 +1,6 @@
 import type { Connection } from "./store.ts";
 import type { WorkflowAudit } from "./workflow-store.ts";
 import { createHash } from "node:crypto";
-import { githubPullRequestUrl } from "../publish/port.ts";
 import { canonicalJson, type GoalContent } from "./model.ts";
 import {
   createGoalNote,
@@ -512,13 +511,11 @@ export function goalEvidenceCandidates(db: Connection, note: GoalNote) {
       commit: string;
       taskId: string;
       prNumber: number;
-      repository: string | null;
       head: string;
     }>(
       `
     SELECT e.id, json_extract(e.data, '$.mergeCommit') AS "commit", s.task_id AS taskId,
-      s.pr_number AS prNumber, s.candidate_commit AS head,
-      json_extract(e.data, '$.destination.repository') AS repository
+      s.pr_number AS prNumber, s.candidate_commit AS head
     FROM task_stages s JOIN events e ON e.subject_id = s.task_id AND e.subject_kind = 'task'
     JOIN goal_workflows w ON w.goal_id = s.goal_id AND w.workflow = 'v2'
     WHERE s.goal_id = ? AND s.stage = 'done' AND e.kind = 'task.publish-result'
@@ -561,10 +558,7 @@ export function goalEvidenceCandidates(db: Connection, note: GoalNote) {
     if (!mergeByTask.has(merge.taskId)) mergeByTask.set(merge.taskId, merge);
   const criteria = note.sections["purpose-acceptance"][0]!.acceptance;
   return [
-    ...merged.map(({ repository, ...ref }) => {
-      const prUrl = githubPullRequestUrl(repository, ref.prNumber);
-      return { kind: "merged-pr" as const, ...ref, ...(prUrl && { prUrl }) };
-    }),
+    ...merged.map((ref) => ({ kind: "merged-pr" as const, ...ref })),
     ...checks.flatMap((ref) => {
       const merge = mergeByTask.get(ref.taskId);
       return merge?.head === ref.commit

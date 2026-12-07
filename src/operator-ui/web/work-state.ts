@@ -80,6 +80,7 @@ export function goalWorkState({
       return "failed";
     case "waiting-for-goals":
     case "dependency-cancelled":
+    case "task-held":
     case "retry-decomposition":
     case "approvals":
     case "failed":
@@ -126,10 +127,15 @@ type TaskStateFacts = {
 };
 
 export function taskWorkState(
-  { status, stage }: Pick<TaskSummary, "status" | "stage">,
+  {
+    status,
+    stage,
+    workflowHoldReason,
+  }: Pick<TaskSummary, "status" | "stage" | "workflowHoldReason">,
   { needsDecision, blocked, running }: TaskStateFacts,
 ): WorkState {
   if (status === "succeeded" || status === "cancelled") return "done";
+  if (workflowHoldReason != null) return "yours";
   if (blocked || status === "failed") return "failed";
   switch (stage) {
     case "done":

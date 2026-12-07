@@ -2779,6 +2779,47 @@ export class OrchestratorStore {
       return "human-merge";
   }
 
+  #v2InboxMergeReady(db: Connection, state: V2Task) {
+    // The publisher guards the merge-ready write by revision. The stage
+    // journal marks which revision was current when that event was written.
+    return !!db
+      .query(
+        `SELECT 1 FROM events a
+         WHERE a.rowid = (
+           SELECT rowid FROM events WHERE subject_kind = 'task' AND subject_id = ?1
+             AND kind = 'task.operator-action' AND json_extract(data, '$.action') = 'approve'
+           ORDER BY rowid DESC LIMIT 1
+         ) AND json_extract(a.data, '$.answerer.kind') = 'human'
+           AND json_extract(a.data, '$.head') = ?2
+           AND json_extract(a.data, '$.base') = ?3
+           AND json_extract(a.data, '$.prNumber') = ?4
+           AND json_extract(a.data, '$.journalAttempt') = ?5
+           AND json_extract(a.data, '$.checkVersion') = ?6
+           AND EXISTS (
+             SELECT 1 FROM events r
+             WHERE r.subject_kind = 'task' AND r.subject_id = a.subject_id
+               AND r.kind = 'task.merge-ready' AND json_extract(r.data, '$.approvalId') = a.id
+               AND json_extract(r.data, '$.head') = ?2
+               AND json_extract(r.data, '$.base') = ?3
+               AND json_extract(r.data, '$.number') = ?4
+               AND r.rowid > a.rowid AND r.rowid > (
+                 SELECT rowid FROM events WHERE subject_kind = 'task' AND subject_id = ?1
+                   AND kind = 'task.stage-changed' AND json_extract(data, '$.revision') = ?7
+                 ORDER BY rowid DESC LIMIT 1
+               )
+           )`,
+      )
+      .get(
+        state.taskId,
+        state.candidateCommit,
+        state.baseMainCommit,
+        state.prNumber,
+        state.journalAttempt,
+        state.checkDigest,
+        state.revision,
+      );
+  }
+
   #v2TaskPullRequestUrl(db: Connection, state: V2Task) {
     if (!state.prNumber) return undefined;
     const record = db
@@ -15713,6 +15754,7 @@ ${result.tail}`,
           cancelled: number;
           running: number;
           awaitingIntegration: number;
+          heldTasks: number;
           unavailableTaskRef: string | null;
           failedRef: string | null;
           failedCode: string;
@@ -15743,8 +15785,10 @@ ${result.tail}`,
                  THEN s.stage IN ('plan', 'implement', 'check', 'ai-review') AND s.hold_reason IS NULL
                  ELSE t.status = 'running' END) AS running,
                count(*) FILTER (WHERE CASE WHEN g.workflow = 'v2'
-                 THEN s.stage IN ('human-review', 'merge-queue')
+                 THEN s.stage IN ('human-review', 'merge-queue') AND s.hold_reason IS NULL
                  ELSE t.status = 'awaiting-integration' END) AS awaitingIntegration,
+               count(*) FILTER (WHERE s.hold_reason IS NOT NULL
+                 AND s.stage NOT IN ('done', 'withdrawn')) AS heldTasks,
                min(t.rowid) FILTER (WHERE t.status = 'registered'
                  AND json_extract(t.content_json, '$.actor') = 'Researcher') AS firstUnavailable,
                min(t.rowid) FILTER (WHERE t.status = 'failed') AS firstFailed,
@@ -15771,6 +15815,7 @@ ${result.tail}`,
              coalesce(t.retired, 0) AS retired,
              coalesce(t.running, 0) AS running, coalesce(t.cancelled, 0) AS cancelled,
              coalesce(t.awaitingIntegration, 0) AS awaitingIntegration,
+             coalesce(t.heldTasks, 0) AS heldTasks,
              unavailable.ref AS unavailableTaskRef,
              failed.ref AS failedRef, coalesce((
                SELECT json_extract(e.data, '$.code') FROM events e
@@ -15863,17 +15908,27 @@ ${result.tail}`,
             )
             .all()
             .flatMap(({ taskId }) => {
-              const state = v2Task(this.#db, taskId);
-              const wait = state && this.#v2HumanWait(this.#db, state);
-              return state && wait
-                ? [
-                    {
-                      taskId,
-                      revision: state.revision,
-                      prUrl: this.#v2TaskPullRequestUrl(this.#db, state),
-                    },
-                  ]
-                : [];
+              try {
+                const state = v2Task(this.#db, taskId);
+                if (!state?.prNumber || state.holdReason) return [];
+                const ready =
+                  state.stage === "human-review"
+                    ? v2PublishReady(this.#db, state)
+                    : state.stage === "merge-queue" &&
+                      this.#v2InboxMergeReady(this.#db, state);
+                return ready
+                  ? [
+                      {
+                        taskId,
+                        revision: state.revision,
+                        prUrl: this.#v2TaskPullRequestUrl(this.#db, state),
+                      },
+                    ]
+                  : [];
+              } catch {
+                // A Task's display data must not take down the inbox.
+                return [];
+              }
             });
       return this.#db
         .query<InboxRow>(

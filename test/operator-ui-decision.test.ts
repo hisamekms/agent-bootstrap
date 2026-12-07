@@ -983,14 +983,14 @@ test("v2 Task review and merge inbox cards link to the PR and the Task", (t) => 
       ...base,
       id: "task-v2-review:task:3",
       kind: "task-v2-review",
-      title: "Task G1-2 waits for your review (PR #17)",
+      title: "Task G1-2 のレビュー待ち (PR #17)",
       next: "Task の変更をレビューしてください。",
     },
     {
       ...base,
       id: "task-v2-merge:task:4",
       kind: "task-v2-merge",
-      title: "Task G1-2 PR #17 を GitHub でマージしてください",
+      title: "Task G1-2 の PR #17 を GitHub でマージしてください",
       next: "GitHub で squash merge してください。",
     },
   ] satisfies PanelInboxItem[];

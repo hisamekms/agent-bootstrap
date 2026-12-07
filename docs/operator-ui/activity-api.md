@@ -181,8 +181,10 @@ include the current `workflowStage`. The display `status` is `running` in
 `human-review` and `merge-queue`, `succeeded` in `done`, and `cancelled` in
 `withdrawn`. The display `stage` uses the corresponding operator stages.
 In Task summaries and detail, `workflowHoldReason` is null until a hold is set.
+Workplace shows a held Task as the operator's turn. An active Goal with held
+Tasks has a human-owned turn with reason `task-held` and the held Task count.
 Goal progress counts unheld Tasks in the first four stages under `running`
-and Tasks in `human-review` and `merge-queue` under `awaitingIntegration`.
+and unheld Tasks in `human-review` and `merge-queue` under `awaitingIntegration`.
 While an active v2 Goal is between batches and the Planner is due to
 replan, its turn is AI-owned with reason `planning`. Goal publishing in
 `goal.list` and `goal.get` reports `publish.taskPullRequests: true` and
@@ -197,7 +199,8 @@ A diagnosis appears in `workflow.diagnosis` while the hold it describes is curre
 `inbox.list` includes `task-v2-review` when a Task's PR is ready for review
 and `task-v2-merge` when the operator can merge it on GitHub. Both are action
 items and can include a PR link. Each item is bound to the Task revision
-and leaves the open inbox when the Task moves on.
+and leaves the open inbox when the Task moves on or is held. The merge item
+uses the host's recorded approval and merge-ready observation for that revision.
 
 ## Reviewer findings
 

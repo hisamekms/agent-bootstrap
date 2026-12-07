@@ -2715,6 +2715,8 @@ function turnReason(goal: GoalSummary, prSeparator = " · "): string {
   switch (reason.kind) {
     case "approvals":
       return `判断 ${reason.count} 件`;
+    case "task-held":
+      return `Task の保留 ${reason.count} 件`;
     case "cancelled":
       return "取り消し済み";
     case "waiting-for-goals":
@@ -6130,11 +6132,17 @@ function taskDetail(
       ? "ai"
       : investigatorHandoff
         ? "yours"
-        : taskWorkState(task, {
-            blocked: false,
-            needsDecision,
-            running: Boolean(task.runningHostCheck),
-          });
+        : taskWorkState(
+            {
+              ...task,
+              workflowHoldReason: hold ?? task.workflowHoldReason ?? null,
+            },
+            {
+              blocked: false,
+              needsDecision,
+              running: Boolean(task.runningHostCheck),
+            },
+          );
   const current = ownBlock
     ? "awaiting-host-check"
     : (task.failure?.stage ?? task.stage);

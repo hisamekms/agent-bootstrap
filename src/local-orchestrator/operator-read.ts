@@ -1,5 +1,6 @@
 import type { CheckRun } from "./check-runner.ts";
 import type { ConciergeRefusalReason } from "./concierge-refusals.ts";
+import { goalBoundaryHoldRecord } from "./goal-planning-store.ts";
 import {
   GUEST_OUTPUT_DISPLAY_LINES,
   guestOutputForOperator,
@@ -1283,6 +1284,7 @@ export function operatorGoalTurn(
     planned,
     exportable,
     pendingTaskProposals,
+    heldTasks,
   } = facts;
   const v2 = store.goalWorkflow(goal.id) === "v2";
   if (v2 && goal.status === "done")
@@ -1297,6 +1299,11 @@ export function operatorGoalTurn(
     } as const;
   if (goal.status === "cancelled")
     return { owner: "stopped", reason: { kind: "cancelled" } } as const;
+  if (v2 && goal.status === "active" && heldTasks > 0)
+    return {
+      owner: "human",
+      reason: { kind: "task-held", count: heldTasks },
+    } as const;
   if (pr?.state === "merged")
     return {
       owner: goal.status === "done" ? "done" : "stopped",
@@ -1980,6 +1987,7 @@ function lastPlannerRejection(store: OrchestratorStore, goalId: string) {
 function v2GoalHeld(store: OrchestratorStore, goalId: string) {
   return store.workflowRead(
     (db) =>
+      Boolean(goalBoundaryHoldRecord(db, goalId)?.reason) ||
       db
         .query<{ kind: string }>(
           `SELECT kind FROM events WHERE subject_kind = 'goal' AND subject_id = ?

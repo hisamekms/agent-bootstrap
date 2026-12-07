@@ -883,6 +883,14 @@ test("A diagnosis replan delivers the Goal note without a Planner session audit"
   const note = f.store.getGoalNote(goalId)!;
   const actor = runner(f.store, async (plan, id) => {
     assert.equal(plan.command.workSession, undefined);
+    const prompt = plan.command.argv.find((arg) =>
+      arg.includes("If the data supports replanning"),
+    );
+    assert.ok(prompt);
+    assert.match(
+      prompt,
+      /The id of merged-pr evidence is a host record ID\. Use it in evidence refs and cite pull requests in prose as PR #<prNumber>\./,
+    );
     assert.ok(
       plan.sandbox.readOnlyFiles?.some(
         ({ path }) => path === "task-diagnosis.json",
@@ -1258,7 +1266,6 @@ test("v2 Planner gets answer limits, labeled PR evidence and same-trigger retry 
       head: candidate,
       taskId,
       prNumber: 7,
-      prUrl: "https://github.com/owner/repo/pull/7",
     },
   ]);
   assert.equal(f.store.getGoal(goalId)?.status, "done");

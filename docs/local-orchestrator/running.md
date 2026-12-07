@@ -1049,13 +1049,16 @@ Executor questions.
 
 Workplace adds a review item to the inbox when the Task's PR is ready for
 human review. Open the PR and review the changes. Approve the current
-revision with `task.review` or `agent-bootstrap task-review <taskId> approve`.
-Approval moves the Task to `merge-queue`.
+revision with `agent-bootstrap task-review <ref> approve` or use
+`agent-bootstrap task-review <ref> revise --note-file <path>` to request changes.
+API callers use `task.review` for either action. Both actions clear the review
+item. Approval moves the Task to `merge-queue`.
 
 If main has moved, the host rebases first, then repeats verification and
-review on the rebased candidate. Wait for the inbox merge item and
-`workflow.wait.waitingFor: "human-merge"` in Task detail. Until the merge
-queue is wired, open the linked PR in GitHub and squash merge it yourself.
+review on the rebased candidate. The inbox adds a merge item when the host
+records readiness for the current revision. Confirm `workflow.wait.waitingFor:
+"human-merge"` in Task detail, then open the linked PR in GitHub and squash
+merge it yourself.
 Keep the reviewed PR head unchanged.
 
 The host checks for the merge within seconds and moves the Task to
@@ -2201,13 +2204,14 @@ list or allow the recovery tools. For a v2 Goal, `get_goal` always includes
 `progress` and adds a `v2` field to each Task with its stage, hold reason,
 wait (what it waits for, since when, and the next automatic event), and
 Executor question status. A merge-ready Task waits for `human-merge`,
-includes the PR number, and has a null `nextAutomatic`. While the host
-verifies merge readiness, the Task waits for `merge-queue` with
+includes the PR number and link when available, and has a null `nextAutomatic`.
+While the host verifies merge readiness, the Task waits for `merge-queue` with
 `merge-queue-check` as the next automatic event. The Concierge uses the
 host's wait fields and directs the Operator to Workplace for question,
 answer, or escalation text. `get_inbox` can surface `task-v2-review` and
-`task-v2-merge` with the PR number and operator guidance. The tool list
-omits `draft_task`, `draft_supersede` and `wait_execution` in Workflow v2.
+`task-v2-merge` with the PR number, link when available, and operator guidance.
+The tool list omits `draft_task`, `draft_supersede` and `wait_execution` in
+Workflow v2.
 
 The on-demand Concierge that Workplace starts in Workflow v2 has no
 `request_planner` tool, so it drafts a Goal with
