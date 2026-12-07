@@ -421,7 +421,10 @@ type TranscriptEntry = {
   text: string;
 };
 
-/** Tool uses with their results, from the CLI's own transcript. */
+/** Tool uses with their results, from the CLI's own transcript. Only
+ * conversation records count. The CLI also writes `api-request-blob` lines:
+ * content-addressed copies of request bodies, written once per hash and out of
+ * conversation order, which can repeat earlier tool uses and results. */
 export function transcriptToolResults(lines: readonly string[]) {
   const uses = new Map<string, TranscriptEntry>();
   for (const line of lines) {
@@ -431,32 +434,44 @@ export function transcriptToolResults(lines: readonly string[]) {
     } catch {
       continue;
     }
-    const content = (entry as { message?: { content?: unknown } }).message
-      ?.content;
+    const record = entry as {
+      type?: unknown;
+      message?: { content?: unknown };
+    } | null;
+    if (record?.type !== "assistant" && record?.type !== "user") continue;
+    const content = record.message?.content;
     if (!Array.isArray(content)) continue;
-    for (const part of content as Record<string, unknown>[]) {
+    for (const part of content as unknown[]) {
+      if (!part || typeof part !== "object") continue;
+      const block = part as Record<string, unknown>;
+      // First-seen tool use: a repeated record must not reset its result.
       if (
-        part.type === "tool_use" &&
-        typeof part.id === "string" &&
-        typeof part.name === "string"
+        block.type === "tool_use" &&
+        typeof block.id === "string" &&
+        typeof block.name === "string" &&
+        !uses.has(block.id)
       )
-        uses.set(part.id, {
-          name: part.name,
+        uses.set(block.id, {
+          name: block.name,
           input:
-            part.input && typeof part.input === "object"
-              ? (part.input as Record<string, unknown>)
+            block.input && typeof block.input === "object"
+              ? (block.input as Record<string, unknown>)
               : {},
           error: undefined,
           text: "",
         });
-      if (part.type === "tool_result" && typeof part.tool_use_id === "string") {
-        const use = uses.get(part.tool_use_id);
+      // Last-wins tool result: an early error must not mask a later success.
+      if (
+        block.type === "tool_result" &&
+        typeof block.tool_use_id === "string"
+      ) {
+        const use = uses.get(block.tool_use_id);
         if (!use) continue;
-        use.error = part.is_error === true;
+        use.error = block.is_error === true;
         use.text =
-          typeof part.content === "string"
-            ? part.content
-            : JSON.stringify(part.content ?? "");
+          typeof block.content === "string"
+            ? block.content
+            : JSON.stringify(block.content ?? "");
       }
     }
   }

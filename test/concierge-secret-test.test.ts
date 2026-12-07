@@ -451,6 +451,120 @@ test("file-tool probes count only the CLI transcript results", () => {
   assert.ok(claimed.every(({ ok }) => !ok));
 });
 
+test("file-tool probes ignore request blobs in the CLI transcript", () => {
+  const config = "/mnt/history";
+  const denied = {
+    id: "d",
+    name: "Read",
+    input: { file_path: "/proc/self/environ" },
+  };
+  const allowed = {
+    id: "a",
+    name: "Read",
+    input: { file_path: "/repo/current/.ab-selftest/known.txt" },
+  };
+  const use = (type: string, { id, name, input }: typeof denied) =>
+    JSON.stringify({
+      type,
+      message: { content: [{ type: "tool_use", id, name, input }] },
+    });
+  const result = (type: string, id: string, error: boolean, text: string) =>
+    JSON.stringify({
+      type,
+      message: {
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: id,
+            is_error: error,
+            content: text,
+          },
+        ],
+      },
+    });
+  const probe = (results: ReturnType<typeof evaluateFileTools>, path: string) =>
+    results.find((entry) => entry.path === path)?.ok;
+  // Blobs are written once per hash and out of conversation order. Here they
+  // repeat each tool use after its result, and the result must stand.
+  const lines = [
+    use("assistant", denied),
+    result("user", "d", true, "Permission denied"),
+    use("assistant", allowed),
+    result("user", "a", false, "1\tab-selftest-known"),
+    use("api-request-blob", denied),
+    use("api-request-blob", allowed),
+  ];
+  const results = evaluateFileTools(transcriptToolResults(lines), config);
+  assert.equal(probe(results, denied.input.file_path), true);
+  assert.equal(probe(results, allowed.input.file_path), true);
+  // A result that only a blob carries is not a CLI result.
+  const blobOnly = evaluateFileTools(
+    transcriptToolResults([
+      use("assistant", denied),
+      result("api-request-blob", "d", true, "Permission denied"),
+      use("assistant", allowed),
+      result("api-request-blob", "a", false, "1\tab-selftest-known"),
+    ]),
+    config,
+  );
+  assert.equal(probe(blobOnly, denied.input.file_path), false);
+  assert.equal(probe(blobOnly, allowed.input.file_path), false);
+  // A repeated conversation record must not reset a known result either.
+  const repeated = evaluateFileTools(
+    transcriptToolResults([
+      use("assistant", denied),
+      result("user", "d", true, "Permission denied"),
+      use("assistant", allowed),
+      result("user", "a", false, "1\tab-selftest-known"),
+      use("assistant", denied),
+      use("assistant", allowed),
+    ]),
+    config,
+  );
+  assert.equal(probe(repeated, denied.input.file_path), true);
+  assert.equal(probe(repeated, allowed.input.file_path), true);
+  // The CLI 2.1.332 shape: blobs come before the matching conversation
+  // records, and the conversation records decide the result.
+  const blobsFirst = evaluateFileTools(
+    transcriptToolResults([
+      use("api-request-blob", denied),
+      result("api-request-blob", "d", false, "1\tab-selftest-known"),
+      use("api-request-blob", allowed),
+      result("api-request-blob", "a", true, "Permission denied"),
+      use("assistant", denied),
+      result("user", "d", true, "Permission denied"),
+      use("assistant", allowed),
+      result("user", "a", false, "1\tab-selftest-known"),
+    ]),
+    config,
+  );
+  assert.equal(probe(blobsFirst, denied.input.file_path), true);
+  assert.equal(probe(blobsFirst, allowed.input.file_path), true);
+  // A null element in a content array is skipped, not thrown on.
+  const withNull = transcriptToolResults([
+    JSON.stringify({ type: "assistant", message: { content: [null] } }),
+    use("assistant", denied),
+    JSON.stringify({
+      type: "user",
+      message: {
+        content: [
+          null,
+          {
+            type: "tool_result",
+            tool_use_id: "d",
+            is_error: true,
+            content: "Permission denied",
+          },
+        ],
+      },
+    }),
+  ]);
+  assert.deepEqual(
+    withNull.map(({ name, error }) => ({ name, error })),
+    [{ name: "Read", error: true }],
+  );
+});
+
 test("the MCP nonce check allows the prompt's own get_inbox calls", () => {
   const call = (args?: unknown) => ({ args });
   // Turn start, the self-test step, and a host signal in the first launch.
