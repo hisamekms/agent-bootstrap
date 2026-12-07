@@ -1,6 +1,6 @@
 # ADR 0006: 作業を 5 つの段階で進め、1 Task を 1 PR にする
 
-- Status: proposed (draft). PR 4 の v2 Executor、PR 5a の Goal ノート・Planner の再開・完了照合、PR 5b の質問・待機表示・Concierge のオンデマンド起動、PR 5c の Investigator・診断による回復、PR 6 の段階再試行・総予算は実装済み。
+- Status: proposed (draft). PR 4 の v2 Executor、PR 5a の Goal ノート・Planner の再開・完了照合、PR 5b の質問・待機表示・Concierge のオンデマンド起動、PR 5c の Investigator・診断による回復、PR 5d の Pacing・Goal 内の並行 Task、PR 6 の段階再試行・総予算は実装済み。
   host 全体の障害と利用上限の時刻を受け取る `observeHostRecovery` は、本番では未接続。
   本番の接続は `feat/vm-hook-split` の後に `concierge.ts` の担当で行う。
 - Date: 2026-12-06
@@ -384,6 +384,11 @@ Conductor は host にある決定的な状態機械である。LLM を使わな
    Task ごとに Pacing を付ける。Conductor は Goal をまたぐ Pacing と同じルールで調停し、
    同時に始めるのは設定した数までとする。並べた Task も、それぞれが main に直接入る
    1 つの PR であり（D3）、互いの `dependsOn` は持たない。設定を変えられるのは人だけである。
+
+実装（PR 5d）では、プロジェクトの private `local.json` の `pacing.goalConcurrency` を各
+Goal に共通で適用する。Planner は Goal が空いた時点で Task をまとめて計画し、すべての
+Task が終わってから、その時点の main を基に次の計画を作る。待てる相手は開始済みの Task に
+限る。待ちが解けると Conductor が理由を監査に記録して Task を始める。
 
 今の `src/local-orchestrator/goal-overlap.ts`（パスの重なり）は、Planner に渡す
 手掛かりとして残す。
@@ -945,7 +950,7 @@ v2 で流す。それができるように、後の PR が入るまでは既存�
   前にブランチが最新であることを求める」を有効にすることを勧める。
 - PR 5a で Goal 承認、Task の終了、承認待ちの Task 提案の判断、人による Goal ノートの編集を
   計画の起点にした。Planner の答えはノートの版と起点のイベント ID に結び付ける。
-  Investigator による計画し直しは PR 5c で実装した。Pacing の適用は PR 5d で扱う。
+  Investigator による計画し直しは PR 5c で実装した。PR 5d で Pacing の適用と監査記録を実装した。Workplace の専用表示は後続とする。
 - PR 5b で質問を出した Executor は WorkSession と途中の作業を保存して枠を返す。
   定型の質問だけを読み取り専用 Planner に 1 回渡す。段階、対象の正規化した文字列、
   証拠文から host が作ったダイジェストを比較し、聞き直しの試行を Task の総予算に記録する。

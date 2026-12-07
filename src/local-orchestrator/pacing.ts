@@ -1,6 +1,7 @@
 import type { PacingAnswer, PlannerAnswer } from "./planner-answer.ts";
 
 export const DEFAULT_MAX_PACING_WAIT_MS = 60 * 60 * 1000;
+export const MAX_PACING_WAIT_MS = 86_400_000;
 export const DEFAULT_MAX_RE_EVALUATIONS = 3;
 
 interface PacingTask {

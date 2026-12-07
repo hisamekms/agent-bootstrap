@@ -1,3 +1,5 @@
+import type { PacingCandidate } from "./pacing.ts";
+import type { PacingAnswer, PlannerAnswer } from "./planner-answer.ts";
 import { appendTerminalTaskNotes } from "./goal-planning-store.ts";
 import {
   EXECUTOR_PROGRESS_FRAME_MAX_BYTES,
@@ -543,12 +545,149 @@ export function recordCollision(
   return id;
 }
 
+export const taskPacingProposalSchema = `
+  CREATE TABLE IF NOT EXISTS task_pacing_proposals (
+    proposal_id TEXT PRIMARY KEY REFERENCES proposals(id),
+    goal_id TEXT NOT NULL REFERENCES goals(id),
+    planner_execution_id TEXT NOT NULL CHECK (${shortTextCheck("planner_execution_id")}
+      AND substr(planner_execution_id, 1, 1) GLOB '[A-Za-z0-9]'
+      AND planner_execution_id NOT GLOB '*[^A-Za-z0-9._:/@+-]*'),
+    kind TEXT NOT NULL CHECK (kind IN (${sqlList(pacingActions)})),
+    wait_goal_id TEXT,
+    wait_task_id TEXT,
+    caution TEXT CHECK (length(caution) <= 4096 AND instr(caution, char(0)) = 0),
+    overlap TEXT CHECK (overlap IN (${sqlList(overlaps)})),
+    impact TEXT CHECK (length(impact) <= 4096 AND instr(impact, char(0)) = 0),
+    at TEXT NOT NULL,
+    CHECK ((kind = 'wait') = (wait_goal_id IS NOT NULL AND wait_task_id IS NOT NULL)),
+    CHECK ((kind = 'start-with-caution') = (caution IS NOT NULL))
+  ) STRICT;
+  ${appendOnly("task_pacing_proposals", "proposal_id")}
+`;
+
+export function recordTaskPacingProposal(
+  db: Connection,
+  audit: WorkflowAudit,
+  proposalId: string,
+  goalId: string,
+  executionId: string,
+  {
+    pacing,
+    overlap,
+    impact,
+  }: Extract<PlannerAnswer, { kind: "next" }>["tasks"][number],
+) {
+  const caution = pacing.kind === "start-with-caution" ? pacing.note : null;
+  if (impact.includes("\0") || caution?.includes("\0"))
+    throw new ContractError();
+  db.query(
+    `INSERT INTO task_pacing_proposals
+    (proposal_id, goal_id, planner_execution_id, kind, wait_goal_id, wait_task_id, caution, overlap, impact, at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    proposalId,
+    goalId,
+    identifier(executionId),
+    pacing.kind,
+    pacing.kind === "wait" ? pacing.goalId : null,
+    pacing.kind === "wait" ? pacing.taskId : null,
+    caution,
+    overlap,
+    impact,
+    audit.at,
+  );
+}
+
+const runningV2Tasks = `
+  FROM task_stages s
+  JOIN tasks t ON t.id = s.task_id
+  JOIN goals g ON g.id = s.goal_id
+  JOIN goal_workflows w ON w.goal_id = g.id AND w.workflow = 'v2'
+  WHERE g.status = 'active' AND s.stage NOT IN (${terminalStageList})
+    AND s.base_main_commit IS NOT NULL
+`;
+
+export function plannerActiveTasks(db: Connection, goalId: string) {
+  const rows = db
+    .query<{
+      taskId: string;
+      goalId: string;
+      title: string;
+      stage: Stage;
+      paths: string;
+    }>(
+      `SELECT s.task_id AS taskId, s.goal_id AS goalId, s.stage,
+      json_extract(t.content_json, '$.title') AS title,
+      (SELECT json_group_array(value) FROM (
+        SELECT value FROM json_each(t.content_json, '$.paths') LIMIT 32
+      )) AS paths
+    ${runningV2Tasks} AND s.goal_id <> ? ORDER BY t.rowid LIMIT 33`,
+    )
+    .all(goalId);
+  return {
+    activeTasks: rows.slice(0, 32).map(({ paths, ...task }) => ({
+      ...task,
+      predictedPaths: JSON.parse(paths) as string[],
+    })),
+    activeTasksTruncated: rows.length > 32,
+  };
+}
+
+export function v2PacingInput(db: Connection, taskId: string) {
+  const row = db
+    .query<{
+      goalId: string;
+      plannerExecutionId: string;
+      kind: PacingAnswer["kind"];
+      waitGoalId: string | null;
+      waitTaskId: string | null;
+      caution: string | null;
+      overlap: PacingInput["overlap"];
+      impact: string | null;
+      waitedAt: string | null;
+    }>(
+      `SELECT p.goal_id AS goalId, p.planner_execution_id AS plannerExecutionId,
+      p.kind, p.wait_goal_id AS waitGoalId, p.wait_task_id AS waitTaskId,
+      p.caution, p.overlap, p.impact,
+      (SELECT at FROM pacing_decisions
+        WHERE task_id = t.id AND resolved = 'wait' ORDER BY id LIMIT 1) AS waitedAt
+    FROM tasks t JOIN task_pacing_proposals p ON p.proposal_id = t.proposal_id
+    WHERE t.id = ?`,
+    )
+    .get(taskId);
+  if (!row) return null;
+  const proposal: PacingAnswer =
+    row.kind === "wait"
+      ? { kind: row.kind, goalId: row.waitGoalId!, taskId: row.waitTaskId! }
+      : row.kind === "start-with-caution"
+        ? { kind: row.kind, note: row.caution! }
+        : { kind: "start" };
+  const candidate: PacingCandidate = {
+    taskId,
+    goalId: row.goalId,
+    proposal,
+    // Re-evaluation is disabled (maxReEvaluations: 0).
+    readNoteVersion: 0,
+    triggerEventId: "",
+    ...(row.waitedAt !== null && { waitingSinceMs: Date.parse(row.waitedAt) }),
+  };
+  const running = db
+    .query<{ taskId: string; goalId: string }>(
+      `SELECT s.task_id AS taskId, s.goal_id AS goalId ${runningV2Tasks} AND s.task_id <> ?`,
+    )
+    .all(taskId);
+  return { row, candidate, running };
+}
+
 type PacingInput = {
   goalId: string;
   taskId?: string;
   plannerExecutionId?: string;
   proposed?: (typeof pacingActions)[number];
   waitGoalId?: string;
+  waitTaskId?: string;
+  startReason?: string;
+  goalConcurrency?: number;
   overlap?: (typeof overlaps)[number];
   impact?: string;
   caution?: string;
@@ -605,6 +744,16 @@ export function recordPacing(
     )!;
   audit.append("pacing.resolved", "goal", goalId, {
     id,
+    ...(taskId && { taskId }),
+    ...(input.waitTaskId && { waitTaskId: input.waitTaskId }),
+    ...(input.startReason && { startReason: input.startReason }),
+    goalConcurrency: input.goalConcurrency ?? 1,
+    goalActive: db
+      .query<{ count: number }>(
+        `SELECT count(*) AS count FROM task_stages
+       WHERE goal_id = ? AND stage NOT IN (${terminalStageList})`,
+      )
+      .get(goalId)!.count,
     resolved,
     rule,
     ...(proposed && { proposed }),
@@ -1417,13 +1566,14 @@ function firstV2Tasks() {
     JOIN goals AS g ON g.id = s.goal_id AND g.id = t.goal_id
     JOIN goal_workflows AS w ON w.goal_id = g.id AND w.workflow = 'v2'
     WHERE g.status = 'active' AND t.status = 'registered'
-      AND (
-        SELECT COUNT(*) FROM task_stages AS earlier
-        JOIN tasks AS prior ON prior.id = earlier.task_id
-        WHERE earlier.goal_id = s.goal_id AND earlier.stage NOT IN (${terminalStageList})
-          AND earlier.hold_reason IS NOT 'executor-question'
-          AND prior.rowid < t.rowid
-      ) < ?
+      AND (s.base_main_commit IS NOT NULL OR (
+        SELECT COUNT(*) FROM task_stages AS sibling
+        JOIN tasks AS other ON other.id = sibling.task_id
+        WHERE sibling.goal_id = s.goal_id AND sibling.stage NOT IN (${terminalStageList})
+          AND sibling.hold_reason IS NOT 'executor-question'
+          AND sibling.task_id <> s.task_id
+          AND (sibling.base_main_commit IS NOT NULL OR other.rowid < t.rowid)
+      ) < ?)
       AND NOT EXISTS (
         SELECT 1 FROM executions AS e WHERE e.task_id = s.task_id
           AND e.status IN ('queued', 'running')

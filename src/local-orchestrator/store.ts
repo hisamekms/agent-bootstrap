@@ -33,6 +33,8 @@ import {
   plannerScanFailures,
   planningState,
   plannerRationale,
+  plannerRationaleBlocks,
+  plannerRemaining,
   planningTrigger,
   readCompletionEvidence,
   readGoalNote,
@@ -69,6 +71,8 @@ import {
   startableV2TaskIds,
   terminalStageTrigger,
   checkEvidenceSchema,
+  taskPacingProposalSchema,
+  recordTaskPacingProposal,
   transitionV2Task,
   v2Task,
   v2ChecksCurrent,
@@ -246,7 +250,7 @@ import {
   builtInCredentialScanner,
   type CredentialScanner,
 } from "./credential-scan.ts";
-import { environmentDestination } from "../config/layers.ts";
+import { environmentDestination, MAX_VM_JOB_SLOTS } from "../config/layers.ts";
 import {
   GOAL_POLICIES,
   TASK_POLICIES,
@@ -382,6 +386,7 @@ const { Database } = createRequire(import.meta.url)("bun:sqlite") as {
 
 export type StoreErrorCode =
   | InstructionLayerCode
+  | "unexpected-pacing-decision"
   | "open-failed"
   | "closed"
   | "stale-task-stage"
@@ -2019,7 +2024,7 @@ export class OrchestratorStore {
     this.#maxActiveTasksPerGoal = integer(
       maxActiveTasksPerGoal,
       1,
-      Number.MAX_SAFE_INTEGER,
+      MAX_VM_JOB_SLOTS,
     );
     this.#researchLimits = {
       maxCalls: integer(
@@ -2375,6 +2380,7 @@ export class OrchestratorStore {
               seedGoalNote(connection, audit, goalRecord(row));
           }
           connection.exec(checkEvidenceSchema);
+          connection.exec(taskPacingProposalSchema);
           // This constraint also applies to workflow rows created by the
           // original v26 schema. Install it under the schema write lock.
           connection.exec(terminalStageTrigger);
@@ -3131,12 +3137,17 @@ export class OrchestratorStore {
     });
   }
 
-  nextStartableV2Task() {
+  get v2GoalConcurrency(): number {
+    return this.#maxActiveTasksPerGoal;
+  }
+
+  nextStartableV2Task(skip?: ReadonlySet<string>) {
     return this.workflowRead((db) => {
       // A recorded host check pauses the target, including host-only stages.
       if (this.#hostCheckJob()) return null;
       return this.#firstV2Task(
         startableV2TaskIds(db, this.#maxActiveTasksPerGoal),
+        skip,
       );
     });
   }
@@ -3160,8 +3171,12 @@ export class OrchestratorStore {
     });
   }
 
-  #firstV2Task(rows: readonly { taskId: string }[]) {
+  #firstV2Task(
+    rows: readonly { taskId: string }[],
+    skip?: ReadonlySet<string>,
+  ) {
     for (const { taskId } of rows) {
+      if (skip?.has(taskId)) continue;
       const task = v2Task(this.#db, taskId);
       if (
         task &&
@@ -3545,11 +3560,18 @@ export class OrchestratorStore {
     executionId: string,
     invocationId: string,
     answer: Extract<PlannerAnswer, { kind: "next" }>,
-    task: TaskContent,
+    tasks: readonly TaskContent[],
     replacement?: { taskId: string; revision: number; diagnosis: Diagnosis },
   ) {
-    const validated = this.#validateTaskProposal(task);
-    if (validated.goalId !== goalId)
+    const limit = replacement ? 1 : this.v2GoalConcurrency;
+    if (
+      tasks.length !== answer.tasks.length ||
+      tasks.length < 1 ||
+      tasks.length > limit
+    )
+      throw new OrchestratorStoreError("task-constraints");
+    const validated = tasks.map((task) => this.#validateTaskProposal(task));
+    if (validated.some((task) => task.goalId !== goalId))
       throw new OrchestratorStoreError("context-mismatch");
     return this.workflowWrite((db, audit) => {
       const note = readGoalNote(db, goalId);
@@ -3583,12 +3605,11 @@ export class OrchestratorStore {
           consecutiveDiagnosisReplans(db, goalId) >= DIAGNOSIS_REPLAN_LIMIT ||
           !fitsScope(
             this.#activeGoal(goalId),
-            validated,
+            validated[0]!,
             this.#taskCount(goalId) - 1,
           ).ok)
       )
         return "replacement-requires-human";
-      const proposed = answer.tasks[0]!;
       const provenance: GoalNoteProvenance = {
         writer: "planner",
         trust: "ai-judgment",
@@ -3597,12 +3618,41 @@ export class OrchestratorStore {
         executionId: invocationId,
         timestampMs: Date.parse(audit.at),
       };
-      const adopted = new Set(proposed.adoptedHandoffIds);
+      const adopted = new Set(
+        answer.tasks.flatMap(({ adoptedHandoffIds }) => adoptedHandoffIds),
+      );
       const handoffs = note.sections["findings-handoff"].map((entry) =>
         adopted.has(entry.provenance.sourceRecordId)
           ? adoptHandoff(entry, provenance)
           : entry,
       );
+      const sourcesFor = (ids: ReadonlySet<string>) =>
+        handoffs
+          .filter((entry) => ids.has(entry.provenance.sourceRecordId))
+          .map(handoffSource);
+      const rationale = plannerRationale(answer);
+      const sources = sourcesFor(adopted);
+      const rationaleEntries =
+        tasks.length === 1 ||
+        (Array.from(rationale).length <= 8192 && sources.length <= 32)
+          ? [{ provenance, text: rationale, sources }]
+          : [
+              ...plannerRationaleBlocks(answer),
+              plannerRemaining(answer),
+            ].flatMap((block, index) =>
+              (block.match(/[\s\S]{1,8192}/gu) ?? [])
+                .filter((text) => /\S/u.test(text))
+                .map((text, part) => ({
+                  provenance,
+                  text,
+                  sources:
+                    part === 0 && index < tasks.length
+                      ? sourcesFor(
+                          new Set(answer.tasks[index]!.adoptedHandoffIds),
+                        )
+                      : [],
+                })),
+            );
       const result = writeGoalNote(
         db,
         audit,
@@ -3612,24 +3662,36 @@ export class OrchestratorStore {
           "findings-handoff": handoffs,
           "plan-rationale": [
             ...note.sections["plan-rationale"],
-            {
-              provenance,
-              text: plannerRationale(answer),
-              sources: handoffs
-                .filter((entry) => adopted.has(entry.provenance.sourceRecordId))
-                .map(handoffSource),
-            },
+            ...rationaleEntries,
           ],
         },
         provenance,
       );
       if (!result.ok) return result.error;
-      const receipt = this.#proposeTask(
-        audit.at,
-        validated,
-        { kind: "host" },
-        replacement ? { diagnosisReplacement: true } : {},
-      );
+      const receipts = validated.map((task, index) => {
+        const proposed = answer.tasks[index]!;
+        const receipt = this.#proposeTask(
+          audit.at,
+          task,
+          { kind: "host" },
+          replacement ? { diagnosisReplacement: true } : {},
+        );
+        recordTaskPacingProposal(
+          db,
+          audit,
+          receipt.id,
+          goalId,
+          executionId,
+          proposed,
+        );
+        if (proposed.adoptedHandoffIds.length)
+          db.query("INSERT INTO goal_task_handoffs VALUES (?, ?)").run(
+            receipt.id,
+            JSON.stringify(proposed.adoptedHandoffIds),
+          );
+        return receipt;
+      });
+      const receipt = receipts[0]!;
       if (old && replacement) {
         if (receipt.status !== "registered")
           throw new OrchestratorStoreError("replacement-requires-human");
@@ -3664,17 +3726,38 @@ export class OrchestratorStore {
             audit.at,
           );
       }
-      if (adopted.size)
-        db.query("INSERT INTO goal_task_handoffs VALUES (?, ?)").run(
-          receipt.id,
-          JSON.stringify([...adopted]),
-        );
+      let predictedOverlaps = 0;
+      for (const [index, task] of answer.tasks.entries()) {
+        for (const other of answer.tasks.slice(index + 1)) {
+          if (
+            task.predictedPaths.some((path) =>
+              other.predictedPaths.some((candidate) =>
+                pathsOverlap(path, candidate),
+              ),
+            )
+          )
+            predictedOverlaps++;
+        }
+      }
       audit.append("goal.planner-settled", "goal", goalId, {
         triggerEventId: answer.triggerEventId,
         executionId,
         invocationId,
         proposalId: receipt.id,
-        ...(receipt.status === "pending" && { reason: "needs-human" }),
+        ...(receipts.length > 1 && {
+          proposalIds: receipts.map(({ id }) => id),
+        }),
+        ...(receipts.filter(({ status }) => status === "registered").length >
+          1 && {
+          grayZone: "parallel-merge-combination",
+        }),
+        readNoteVersion: answer.readNoteVersion,
+        taskCount: receipts.length,
+        goalConcurrency: this.v2GoalConcurrency,
+        predictedOverlaps,
+        ...(receipts.some(({ status }) => status === "pending") && {
+          reason: "needs-human",
+        }),
       });
       return null;
     });

@@ -57,6 +57,7 @@ import {
 } from "./stop-reasons.ts";
 import { OrchestratorStoreError, type OrchestratorStore } from "./store.ts";
 import {
+  plannerActiveTasks,
   MAX_V2_JOURNAL_ATTEMPT,
   transitionV2Task,
   recordV2RecoveryAttempt,
@@ -728,6 +729,8 @@ async function replan(
         triggerEventId: executionId,
         main,
         goalScope: goal.content.scope,
+        goalConcurrency: store.v2GoalConcurrency,
+        ...store.workflowRead((db) => plannerActiveTasks(db, goal.id)),
         tasks: store.listTasks(goal.id).map(({ id, content, status }) => ({
           id,
           title: content.title,
@@ -783,7 +786,7 @@ async function replan(
       executionId,
       result.invocationId,
       nextAnswer,
-      task,
+      [task],
       replacement,
     );
     return reason ? fail(reason) : true;

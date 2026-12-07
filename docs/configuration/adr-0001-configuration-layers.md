@@ -222,6 +222,11 @@ private `local.json`. The user layer applies to every project and the project
 declaration comes from the repository, so both reject it.
 [ADR 0004](../local-orchestrator/adr-0004-concierge-actions.md)
 
+`pacing` is allowed only in the target's private `local.json`. For Workflow v2,
+`goalConcurrency` is the limit applied to each Goal (1–8, default 1).
+`maxWaitMs` bounds a Task's pacing wait (0–86,400,000 ms, default 3,600,000).
+[Set Task pacing](../local-orchestrator/running.md#set-task-pacing-in-workflow-v2)
+
 `diagnostics.guestOutput` chooses how much Provisioner guest command
 output the host keeps for debugging: `full` (default), `tail` or `off`.
 It is allowed only in the target's private `local.json`.

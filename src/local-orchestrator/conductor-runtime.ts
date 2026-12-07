@@ -1,4 +1,9 @@
 import {
+  arbitratePacing,
+  DEFAULT_MAX_PACING_WAIT_MS,
+  MAX_PACING_WAIT_MS,
+} from "./pacing.ts";
+import {
   tickInvestigator,
   type InvestigatorOptions,
 } from "./investigator-runtime.ts";
@@ -100,6 +105,7 @@ import {
   finishCheckRun,
   recordFootprint,
   recordPacing,
+  v2PacingInput,
   restartV2CheckChange,
   transitionV2Task,
   v2PlannedVerificationDigest,
@@ -118,6 +124,14 @@ import {
   type V2Task,
   type WorkflowAudit,
 } from "./workflow-store.ts";
+
+type PacingResolution = NonNullable<ReturnType<typeof v2PacingInput>> & {
+  decision: Extract<
+    ReturnType<typeof arbitratePacing>,
+    { action: "wait" | "start" }
+  >;
+  waitedMs: number;
+};
 
 const NO_VERIFICATION = contentDigest(null);
 
@@ -218,6 +232,7 @@ interface ConductorOptions extends InvestigatorOptions {
   clock?: () => number;
   recoveryBudget?: TaskRecoveryBudget;
   recoveryDeadlineMs?: number;
+  pacingMaxWaitMs?: number | undefined;
   observeHostRecovery?: () => HostRecoveryObservations;
   onTaskError?: (taskId: string, code: string) => void;
 }
@@ -317,6 +332,7 @@ export class Conductor {
   readonly #checkSlots = new CheckSlots(8);
   readonly #recoveryBudget: TaskRecoveryBudget;
   readonly #recoveryDeadlineMs: number;
+  readonly #pacingMaxWaitMs: number;
   readonly #recoveryConfigError: ConfigError | undefined;
   #reportedRecoveryConfigError = false;
   #activeRecovery: { state: V2Task; startedAt: number } | undefined;
@@ -353,6 +369,14 @@ export class Conductor {
     )
       throw new RangeError("Invalid recovery deadline");
     this.#recoveryDeadlineMs = deadlineMs;
+    const maxWaitMs = options.pacingMaxWaitMs ?? DEFAULT_MAX_PACING_WAIT_MS;
+    if (
+      !Number.isSafeInteger(maxWaitMs) ||
+      maxWaitMs < 0 ||
+      maxWaitMs > MAX_PACING_WAIT_MS
+    )
+      throw new RangeError("Invalid pacing wait limit");
+    this.#pacingMaxWaitMs = maxWaitMs;
 
     if (checkConfiguration) store.configureV2Checks(checkConfiguration);
     if (
@@ -447,9 +471,10 @@ export class Conductor {
       return true;
     let transitioned = false;
     let usedVmSlot = false;
+    const skipped = new Set<string>();
     while (!usedVmSlot && this.#canContinue()) {
       const scheduled =
-        store.nextStartableV2Task() ??
+        store.nextStartableV2Task(skipped) ??
         store.nextRetryableV2Plan(
           new Date(clock() - BASE_RETRY_MS).toISOString(),
         );
@@ -458,6 +483,29 @@ export class Conductor {
       try {
         const task = store.getTask(taskId);
         if (!task) throw new Error("missing-v2-task");
+        if (
+          scheduled.stage === "plan" &&
+          !scheduled.holdReason &&
+          !scheduled.baseMainCommit
+        ) {
+          const pacing = store.workflowRead((db) => this.#pacing(db, taskId));
+          if (pacing?.decision.action === "wait") {
+            if (pacing.candidate.waitingSinceMs === undefined) {
+              const stillWaiting = store.workflowWrite((db, audit) => {
+                const current = v2Task(db, taskId);
+                if (current?.revision !== revision) return false;
+                const latest = this.#pacing(db, taskId);
+                if (latest?.decision.action !== "wait") return false;
+                if (latest.candidate.waitingSinceMs === undefined)
+                  this.#recordPacing(db, audit, current, latest);
+                return true;
+              });
+              if (!stillWaiting) return true;
+            }
+            skipped.add(taskId);
+            continue;
+          }
+        }
         await this.#tickTask(
           task,
           scheduled,
@@ -941,6 +989,110 @@ export class Conductor {
     });
   }
 
+  #pacing(db: Connection, taskId: string): PacingResolution | null {
+    const input = v2PacingInput(db, taskId);
+    if (!input) return null;
+    const { candidate, running } = input;
+    const nowMs = this.#now();
+    const decision = arbitratePacing({
+      nowMs: Math.max(nowMs, candidate.waitingSinceMs ?? nowMs),
+      pending: [candidate],
+      running,
+      vmSlots: { available: 1 },
+      globalConcurrencyLimit: Number.MAX_SAFE_INTEGER,
+      goals: new Map([
+        [
+          candidate.goalId,
+          {
+            noteVersion: candidate.readNoteVersion,
+            currentTriggerEventId: candidate.triggerEventId,
+            concurrencyLimit: Number.MAX_SAFE_INTEGER,
+          },
+        ],
+      ]),
+      maxWaitMs: this.#pacingMaxWaitMs,
+      maxReEvaluations: 0,
+    });
+    if (decision.action !== "start" && decision.action !== "wait")
+      throw new OrchestratorStoreError("unexpected-pacing-decision");
+    return {
+      ...input,
+      decision,
+      waitedMs: Math.max(0, nowMs - (candidate.waitingSinceMs ?? nowMs)),
+    };
+  }
+
+  #recordPacing(
+    db: Connection,
+    audit: WorkflowAudit,
+    state: V2Task,
+    pacing: PacingResolution | null,
+  ) {
+    const common = {
+      goalId: state.goalId,
+      taskId: state.taskId,
+      goalConcurrency: this.#options.store.v2GoalConcurrency,
+    };
+    if (!pacing) {
+      recordPacing(db, audit, {
+        ...common,
+        resolved: "start",
+        rule: "no-planner",
+        startReason: "no-planner",
+      });
+      return;
+    }
+    const { row, decision, waitedMs } = pacing;
+    const waitGoalId =
+      row.waitGoalId &&
+      db.query("SELECT 1 FROM goals WHERE id = ?").get(row.waitGoalId)
+        ? row.waitGoalId
+        : undefined;
+    // Goal Planner launches may have no Task execution row in the legacy table.
+    const plannerExecutionId = db
+      .query("SELECT 1 FROM executions WHERE id = ?")
+      .get(row.plannerExecutionId)
+      ? row.plannerExecutionId
+      : undefined;
+    const evidence = {
+      ...common,
+      ...(waitGoalId && { waitGoalId }),
+      ...(plannerExecutionId && { plannerExecutionId }),
+      proposed: row.kind,
+      ...(row.overlap && { overlap: row.overlap }),
+      ...(row.impact !== null &&
+        row.impact.length <= 2000 && { impact: row.impact }),
+      ...(row.caution !== null &&
+        row.caution.length <= 2000 && { caution: row.caution }),
+    };
+    if (decision.action === "wait") {
+      recordPacing(db, audit, {
+        ...evidence,
+        resolved: "wait",
+        rule: "accepted",
+        waitTaskId: decision.target.taskId,
+      });
+      return;
+    }
+    const rules = {
+      "requested-start": "accepted",
+      "requested-caution": "accepted",
+      "inactive-target": "wait-target-idle",
+      "wait-timeout": "wait-timeout",
+      "self-wait": "fallback-invalid",
+      "invalid-pacing": "fallback-invalid",
+      "planner-failed": "fallback-failed",
+      "re-evaluation-limit": "fallback-invalid",
+    } as const;
+    recordPacing(db, audit, {
+      ...evidence,
+      resolved: "start",
+      rule: rules[decision.startReason],
+      startReason: decision.startReason,
+      waitedMs,
+    });
+  }
+
   async #plan(task: Task, state: V2Task) {
     const { store, tasks, currentMain } = this.#options;
     if (!store.beginV2Stage(task.id, state.revision)) return;
@@ -964,6 +1116,8 @@ export class Conductor {
       const branch = taskBranch(task.id);
       const planned = store.workflowWrite((db, audit) => {
         if (v2Task(db, task.id)?.revision !== state.revision) return null;
+        const pacing = this.#pacing(db, task.id);
+        if (pacing?.decision.action === "wait") return null;
         if (!store.v2TaskOwnsBranch(task.id)) {
           const event = actorFailed("branch-collision");
           const decision = decide(state, event, task.content.budgets);
@@ -974,12 +1128,7 @@ export class Conductor {
           });
           return null;
         }
-        recordPacing(db, audit, {
-          goalId: task.goalId,
-          taskId: task.id,
-          resolved: "start",
-          rule: "no-planner",
-        });
+        this.#recordPacing(db, audit, state, pacing);
         audit.append("task.verification-pinned", "task", task.id, {
           verificationDigest: verificationDigest ?? NO_VERIFICATION,
         });
