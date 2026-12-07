@@ -1615,10 +1615,9 @@ export class MicrosandboxRuntime implements SandboxRuntime {
           requestedInteractive ||
           spec.debugMounts ||
           mounts?.length ||
-          secretSocket ||
+          (secretSocket && spec.secretFileWorkSession !== true) ||
           researcher ||
-          verification ||
-          spec.researchMcpConfig !== undefined
+          verification
         ),
         ...(environment
           ? {
@@ -1819,6 +1818,7 @@ export class MicrosandboxRuntime implements SandboxRuntime {
     if (
       workSession &&
       (!state.workSessionAllowed ||
+        command.secretFileProbe ||
         command.input !== undefined ||
         typeof workSession.capture !== "string" ||
         !workSession.capture ||

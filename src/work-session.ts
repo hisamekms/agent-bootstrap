@@ -84,12 +84,8 @@ export function selectWorkSession(
     | "claudeSecretSocket"
     | "researcher"
     | "verification"
-    | "researchMcpConfig"
   >,
-  command: Pick<
-    SandboxCommand,
-    "input" | "claudeSecretVariable" | "secretFileProbe"
-  >,
+  command: Pick<SandboxCommand, "input" | "secretFileProbe">,
 ) {
   if (
     !launch ||
@@ -99,9 +95,7 @@ export function selectWorkSession(
     spec.claudeSecretSocket !== undefined ||
     spec.researcher ||
     spec.verification ||
-    spec.researchMcpConfig !== undefined ||
     command.input !== undefined ||
-    command.claudeSecretVariable !== undefined ||
     command.secretFileProbe
   )
     return missing;

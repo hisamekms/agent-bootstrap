@@ -35,6 +35,7 @@ import {
   userStateDirectory,
   writePrivateConfig,
 } from "../src/config/layers.ts";
+import { codexExecutorOptions } from "../src/local-orchestrator/codex-executor.ts";
 import { ActorConfigError, ConfigError } from "../src/config/messages.ts";
 import { migrate } from "../src/config/migrate.ts";
 import {
@@ -523,11 +524,12 @@ test("actor harness and Codex settings come from private configuration", (t) => 
 
   for (const [layer, contents, key] of [
     ["approved", { actors: user.actors }, "actors"],
-    ["approved", { codex }, "codex"],
+    ["approved", { codex: { workSession: true } }, "codex"],
     ["user", { actors: { Planner: "codex" } }, "actors"],
     ["local", { actors: { Executor: "PRIVATE VALUE" } }, "actors.Executor"],
     ["user", { codex: { ...codex, model: "PRIVATE VALUE" } }, "codex.model"],
     ["local", { codex: { ...codex, auth: "PRIVATE VALUE" } }, "codex.auth"],
+    ["local", { codex: { workSession: "PRIVATE VALUE" } }, "codex.workSession"],
   ] as const) {
     assert.throws(
       () => parseConfig({ version: 1, ...contents }, layer),
@@ -539,7 +541,35 @@ test("actor harness and Codex settings come from private configuration", (t) => 
         !error.message.includes("PRIVATE VALUE"),
     );
   }
-  commitDeclaration(repo, JSON.stringify(user));
+  const file = join(directory, "local.json");
+  writePrivateConfig(file, configRoot(env), { version: 1 });
+  assert.equal(
+    codexExecutorOptions(loadConfig(env, directory).config)?.workSessionEnabled,
+    false,
+  );
+  writePrivateConfig(userConfigPath(env), configRoot(env), {
+    ...user,
+    codex: { ...codex, workSession: true },
+  });
+  assert.equal(
+    codexExecutorOptions(loadConfig(env, directory).config)?.workSessionEnabled,
+    true,
+  );
+  writePrivateConfig(file, configRoot(env), {
+    version: 1,
+    codex: { workSession: false },
+  });
+  const overridden = loadConfig(env, directory);
+  assert.equal(
+    codexExecutorOptions(overridden.config)?.workSessionEnabled,
+    false,
+  );
+  assert.equal(overridden.sources["codex.model"], "user");
+  assert.equal(overridden.sources["codex.workSession"], "local");
+  commitDeclaration(
+    repo,
+    JSON.stringify({ version: 1, codex: { workSession: true } }),
+  );
   assert.throws(() => readDeclaration(project), ActorConfigError);
 });
 

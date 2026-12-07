@@ -17494,6 +17494,8 @@ for (const scenario of [
   "owner-mismatch",
   "credential",
   "stored-screen-incomplete",
+  "secret-stored-screen-incomplete",
+  "secret-session-blocked",
   "audit-fault",
   "progress",
   "progress-too-large",
@@ -17653,7 +17655,11 @@ for (const scenario of [
         join(directory, "work-sessions", stage().workSessionId!, "snapshot");
       const credential = ["sk", "ant", "fixture".repeat(5)].join("-");
       const role = claudeRoleHarness({
-        auth: { mode: "external" },
+        auth:
+          scenario === "secret-session-blocked" ||
+          scenario === "secret-stored-screen-incomplete"
+            ? { mode: "secret-file", variable: "FIXTURE_TOKEN" }
+            : { mode: "external" },
         model: "fixture",
         tools: [],
       });
@@ -17789,6 +17795,19 @@ for (const scenario of [
                       ({ kind }) => kind === "task.work-session-authorized",
                     ),
                 );
+                if (scenario === "secret-session-blocked") {
+                  assert.equal(
+                    plan.command.claudeSecretVariable,
+                    "FIXTURE_TOKEN",
+                  );
+                  assert.ok(plan.command.workSession);
+                  return {
+                    id: id!,
+                    outcome: "failed",
+                    code: "credential-leak",
+                    workSessionBlocked: true,
+                  };
+                }
                 const workspace = {
                   "docs/a.md": `Working text ${workers.length}\n`,
                 } as Record<string, string>;
@@ -18056,6 +18075,7 @@ for (const scenario of [
 
       if (
         scenario === "credential" ||
+        scenario === "secret-session-blocked" ||
         scenario === "progress-credential" ||
         scenario === "progress-secret-screen" ||
         scenario === "progress-scan-incomplete"
@@ -18085,6 +18105,15 @@ for (const scenario of [
             store.listEvents({ subjectId: taskId, limit: 50 }),
           ).includes(credential),
         );
+        if (scenario === "secret-session-blocked") {
+          assert.equal(existsSync(snapshotPath()), false);
+          assert.partialDeepStrictEqual(
+            audit("task.work-session-withheld")?.data,
+            {
+              reason: "session-state-screen-blocked",
+            },
+          );
+        }
         if (scenario === "credential") {
           assert.match(
             readFileSync(snapshotPath(), "utf8"),
@@ -18224,16 +18253,21 @@ for (const scenario of [
         return;
       }
 
-      if (scenario === "stored-screen-incomplete") {
+      if (
+        scenario === "stored-screen-incomplete" ||
+        scenario === "secret-stored-screen-incomplete"
+      ) {
+        const secret = scenario === "secret-stored-screen-incomplete";
+        const reason = secret ? "credential-leak" : "scan-incomplete";
         screenIncomplete = true;
         await conductor.tick();
-        assert.equal(stage().holdReason, "scan-incomplete");
+        assert.equal(stage().holdReason, reason);
         assert.equal(workers.length, 1);
         const refusal = store
           .listEvents({ subjectId: taskId, limit: 10 })
           .find(({ kind }) => kind === "task.work-session-withheld");
         assert.partialDeepStrictEqual(refusal?.data, {
-          detail: "scanner-error",
+          detail: secret ? "secret-file-screen" : "scanner-error",
         });
         screenIncomplete = false;
         store.resumeV2Task(taskId, stage().revision, "cli");
@@ -18246,7 +18280,7 @@ for (const scenario of [
         assert.equal(workers[1]?.restored, false);
         assert.match(workers[1]?.feedback ?? "", /gate evidence/);
         assert.partialDeepStrictEqual(audit("task.work-session-reset")?.data, {
-          reason: "scan-incomplete",
+          reason,
         });
         return;
       }

@@ -1889,6 +1889,17 @@ test("research MCP configuration travels in private staging outside the task fil
     const path = join(review, RESEARCH_MCP_CONFIG_FILE);
     assert.equal(await readFile(path, "utf8"), researchMcpConfig);
     assert.equal((await lstat(path)).mode & 0o777, 0o600);
+    const restore = Buffer.from('{"text":"earlier turn"}\n');
+    const run = await runtime.exec(handle, {
+      argv: ["fixture-stdin"],
+      timeoutMs: 1000,
+      workSession: { restore, capture: "fixture-work-session" },
+    });
+    assert.deepEqual(run.stdout, restore);
+    assert.equal(
+      Buffer.from(run.workSession!).toString(),
+      "session-state-missing\n",
+    );
   } finally {
     await runtime.destroy(handle);
   }

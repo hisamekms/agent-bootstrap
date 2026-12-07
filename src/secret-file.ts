@@ -203,6 +203,65 @@ export function createSecretScreen(value: Uint8Array) {
       if (closed) throw new Error("Secret screen is closed");
       return Buffer.from(bytes);
     },
+    matchesExact(data: Uint8Array) {
+      if (closed || bytes.length === 0)
+        throw new Error("Secret screen is unavailable");
+      const input = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+      if (input.includes(bytes)) return true;
+
+      // Keep decoded transcript forms and the comparison values local.
+      // The value may start at any byte offset inside a larger encoded
+      // string, so compare the characters it fully determines at each of the
+      // three base64 alignments.
+      const encodings = [0, 1, 2].flatMap((shift) => {
+        const shifted = Buffer.concat([Buffer.alloc(shift), bytes]);
+        const start = Math.ceil((shift * 4) / 3);
+        const end = Math.floor((shifted.length * 4) / 3);
+        const forms = [
+          shifted.toString("base64").slice(start, end),
+          shifted.toString("base64url").slice(start, end),
+        ];
+        shifted.fill(0);
+        return forms;
+      });
+      const raw = bytes.toString("latin1");
+      const view = input.toString("latin1");
+      if (encodings.some((form) => form && view.includes(form))) return true;
+      if (
+        view
+          .replace(/%([\da-f]{2})/gi, (_, hex: string) =>
+            String.fromCharCode(parseInt(hex, 16)),
+          )
+          .includes(raw) ||
+        view
+          .replace(/\+|%([\da-f]{2})/gi, (_, hex: string | undefined) =>
+            hex ? String.fromCharCode(parseInt(hex, 16)) : " ",
+          )
+          .includes(raw)
+      )
+        return true;
+
+      // Decode JSON escapes without interpreting objects or retaining parsed
+      // records. One extra pass covers an escaped string inside a JSON record.
+      const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+      const value = utf8.decode(bytes);
+      const text = utf8.decode(input);
+      const unescape = (text: string) =>
+        text.replace(
+          /\\(?:u([\da-fA-F]{4})|["\\/bfnrt])/g,
+          (escape, hex: string | undefined) =>
+            hex
+              ? String.fromCharCode(parseInt(hex, 16))
+              : (JSON.parse('"' + escape + '"') as string),
+        );
+      const decoded = unescape(text);
+      return (
+        decoded !== text &&
+        (decoded.includes(value) ||
+          encodings.some((form) => form && decoded.includes(form)) ||
+          unescape(decoded).includes(value))
+      );
+    },
     matches(data: string | Uint8Array) {
       const input =
         typeof data === "string"
@@ -363,6 +422,7 @@ export async function openSecretFileDelivery(
     hostPath,
     variable,
     matches: screen.matches,
+    matchesExact: screen.matchesExact,
     snapshotForResearch: screen.snapshot,
     clearScreen: screen.close,
     authorize(audit: DeliveryAudit) {

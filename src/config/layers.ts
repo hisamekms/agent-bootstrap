@@ -175,7 +175,7 @@ export interface Config {
   recovery?: RecoverySettings;
   checks?: ChecksConfig;
   actors?: { Executor?: Harness };
-  codex?: { model: string; auth: "siwc" };
+  codex?: { model?: string; auth?: "siwc"; workSession?: boolean };
   microsandbox?: { home: string };
   vmJobs?: VmJobsConfig;
   repositories?: { root: string };
@@ -624,14 +624,22 @@ function validateActorConfig(
     } else {
       if (
         Object.keys(entry).some(
-          (field) => field !== "model" && field !== "auth",
+          (field) => !["model", "auth", "workSession"].includes(field),
         )
       )
         throw new ActorConfigError(
           key,
-          "Only model and auth are supported.",
+          "Only model, auth and workSession are supported.",
           fix,
         );
+      if ("workSession" in entry && typeof entry.workSession !== "boolean")
+        throw new ActorConfigError(
+          "codex.workSession",
+          "Expected a boolean.",
+          fix,
+        );
+      if ("workSession" in entry && !("model" in entry) && !("auth" in entry))
+        continue;
       if (!validCodexModel(entry.model))
         throw new ActorConfigError(
           "codex.model",
@@ -1628,9 +1636,9 @@ export function mergeConfig(
       sources["actors.Executor"] = layer;
     }
     if (current.codex) {
-      config.codex = current.codex;
-      sources["codex.model"] = layer;
-      sources["codex.auth"] = layer;
+      config.codex = { ...config.codex, ...current.codex };
+      for (const key of Object.keys(current.codex))
+        sources[`codex.${key}`] = layer;
     }
     if (current.verification) {
       config.verification = current.verification;

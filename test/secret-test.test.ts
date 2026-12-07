@@ -78,7 +78,7 @@ test("secret self-test records match the variable, pinned CLI version and contai
     assert.equal(researchFacts[0]?.passed, false);
     assert.notEqual(researchFacts[0]?.version, configuredFacts()[0]?.version);
     recordSecretTestPass(state, variable, undefined, undefined, true, true);
-    assert.equal(configuredFacts()[0]?.passed, false);
+    assert.equal(configuredFacts()[0]?.passed, true);
     assert.equal(
       secretTestFacts(withResearch, state, ALPINE_3_23.reference)[0]?.passed,
       true,
@@ -99,7 +99,13 @@ test("secret self-test records match the variable, pinned CLI version and contai
     );
 
     const directory = join(state, "secret-tests", CLAUDE_CODE.version);
-    const path = join(directory, `${variable}.json`);
+    const [version, fingerprint] = secretTestFacts(
+      { secretEnv: config.secretEnv },
+      state,
+      ALPINE_3_23.reference,
+    )[0]!.version.split(":");
+    const path = join(directory, `${variable}.${fingerprint}.json`);
+    assert.equal(version, CLAUDE_CODE.version);
     const pass = await readFile(path);
     assert.equal((await stat(directory)).mode & 0o777, 0o700);
     assert.equal((await stat(path)).mode & 0o777, 0o600);

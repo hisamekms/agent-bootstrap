@@ -41,6 +41,7 @@ export function codexExecutorOptions(config: Config): CodexOptions | undefined {
     catalog: true,
     classifyAuthFailure: true,
     reportWorkerResult: true,
+    workSessionEnabled: config.codex.workSession === true,
   };
 }
 

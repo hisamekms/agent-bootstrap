@@ -84,7 +84,7 @@ one CLI version, not about the name.
 
 - `agent-bootstrap secrets test <variable>` runs the self-test from
   Evidence for one granted variable on the pinned CLI. It records a pass
-  for the pair (variable, CLI version) in the host state.
+  for the variable, CLI version, and containment digest in the host state.
 - The adapter refuses a run with a grant that has no recorded pass for
   the pinned CLI version.
 - A pass is also bound to a containment digest. The digest covers the
@@ -218,13 +218,16 @@ command it runs must be contained. For Claude this means:
 A secret run loses WebFetch, WebSearch, Agent and Skill, as runs with a
 mount do.
 
-### S6. No state outlives the run
+### S6. Guest configuration is discarded with the VM
 
-The launcher turns off persistent tool state that could carry content to
-a later run: for Claude, auto memory (`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`)
-and prompt history (`CLAUDE_CODE_SKIP_PROMPT_HISTORY=1`), together with
-`--no-session-persistence`. The configuration directory is discarded
-with the VM.
+The launcher disables auto memory (`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`)
+and prompt history (`CLAUDE_CODE_SKIP_PROMPT_HISTORY=1`). Claude runs use
+`--no-session-persistence` except when an eligible v2 Executor uses a
+WorkSession. That Executor writes its transcript in a guest tmpfs. Only a
+bounded, screened transcript can outlive the run in private host Task state.
+The host checks the exact delivery value and common encodings in memory
+before saving or restoring the transcript. A match or an incomplete screen
+stops the Task as `credential-leak`.
 
 ### S7. The host screens for the value
 
@@ -241,8 +244,10 @@ Screening is best effort. Containment (S4 and S5) is the control.
   instead of keeping a quarantined copy. It records a
   `secret-leak-suspected` event that names the variable and the sink.
 
-Screening does not catch encoded leaks, such as base64, or derived
-credentials that the tool writes. Both stay out of scope.
+The WorkSession screen also checks common encodings of the exact value,
+including base64, URL encoding, and JSON escaping. The other sinks retain
+their own screening rules. Derived credentials are outside exact-value
+screening.
 
 This adds to `claude.leakPatterns`.
 

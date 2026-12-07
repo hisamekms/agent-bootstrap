@@ -268,6 +268,8 @@ export interface SandboxSpec {
   readonly researchMcpConfig?: string;
   /** Trusted host's one-shot Unix socket, exposed to this guest via vsock. */
   readonly claudeSecretSocket?: string;
+  /** The trusted host screens this Worker’s one-shot secret-file WorkSession. */
+  readonly secretFileWorkSession?: true;
   readonly mounts?: readonly SandboxMount[];
   readonly maxLifetimeMs?: number;
   /** Assigned by the trusted host for an offline Verification command. */

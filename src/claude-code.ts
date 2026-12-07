@@ -436,6 +436,10 @@ const secretAgentSetup = `if verify_uid=$(id -u verify 2>/dev/null); then
 const secretMountSetup = `mkdir -m 700 /run/secrets
     mount -t tmpfs -o mode=0700,nosuid,nodev,noexec,size=64k tmpfs /run/secrets`;
 
+const secretDirectoryVariables = `claude_home=${SECRET_TOOL_DIRS.home}
+    claude_config=${SECRET_TOOL_DIRS.config}
+    claude_tmp=${SECRET_TOOL_DIRS.tmp}`;
+
 function secretFileSetup(
   cwd: string,
   worker: boolean,
@@ -445,10 +449,9 @@ function secretFileSetup(
     ${secretManagedSetup}
     ${secretAgentSetup}
     ${worker ? `chown -hR agent:agent ${cwd}` : `chmod -R a+rX ${cwd}`}
-    claude_home=${SECRET_TOOL_DIRS.home}
-    claude_config=${SECRET_TOOL_DIRS.config}
-    claude_tmp=${SECRET_TOOL_DIRS.tmp}
+    ${secretDirectoryVariables}
     mkdir -p "$claude_home" "$claude_config" "$claude_tmp"
+    ${worker ? `mount -t tmpfs -o mode=0700,nosuid,nodev,noexec,size=64m tmpfs "$claude_config"` : ""}
     chmod 755 /home/agent /home/agent/run
     chown agent:agent "$claude_home" "$claude_config" "$claude_tmp"
     ${
@@ -903,14 +906,12 @@ function buildClaudeCodeCommand(
 ${workerScopeRequestInstruction}'`
           : promptAssignment;
   const worker = task.role === "Worker";
-  // Secret-file runs receive a real credential in the CLI process and must
-  // keep their no-persistent-state guarantee (secret files ADR, S6).
   const requestedSession =
-    task.workSession && worker && !secretFile && !research
+    task.workSession && worker && !task.secretFileProbe
       ? guestWorkSession(
           "claude",
           task.workSession,
-          claudeSessionRoot,
+          secretFile ? SECRET_TOOL_DIRS.config : claudeSessionRoot,
           freshSessionId,
         )
       : undefined;
@@ -950,7 +951,8 @@ $(cat /review/operator-instruction.txt)"
   // them cannot change the session id or restore script.
   const sessionSetup = session
     ? `id=$(shift "$(($# - 2))"; printf '%s' "$1")
-    ${session.restore ? '(shift "$(($# - 2))"; /bin/sh -ec "$2")' : ""}`
+    ${session.restore ? '(shift "$(($# - 2))"; /bin/sh -ec "$2")' : ""}
+    ${session.restore && secretFile ? 'chown -hR agent:agent "$claude_config/projects"' : ""}`
     : "";
   const baseUrl = placeholderCleanup ? '"$tool_base_url"' : `'${task.baseUrl}'`;
   const path = "/usr/bin:/bin:/usr/sbin:/sbin";
@@ -965,8 +967,13 @@ $(cat /review/operator-instruction.txt)"
   // The secret-file Worker passes the fixed bootstrap after its other
   // arguments so the launcher and bootstrap fit within the per-argument limit.
   const bootstrap = placeholderCleanup
-    ? `    /bin/sh -ec "${task.baseUrl ? "$4" : "$3"}"\n`
-    : guestSetup;
+    ? `    umask 077
+    /bin/sh -ec "${task.baseUrl ? "$4" : "$3"}"
+    ${secretDirectoryVariables}`
+    : `${guestSetup}    test ! -e /root/.claude`;
+  const workerBootstrap = `${guestSetup}
+    test ! -e /root/.claude
+    ${secretFileSetup(cwd, true)}`;
   // Bootstrap and secret delivery use the system PATH. The tool PATH starts
   // at the CLI, after the privilege drop in secret-file mode.
   // The schema is its own argument, $2, so the script keeps its margin under
@@ -977,12 +984,12 @@ ${schema ? `    answer_schema="$2"\n` : ""}${task.environment ? `    export PATH
 ${
   researcher
     ? secretFile
-      ? `claude_home=${SECRET_TOOL_DIRS.home}
-    claude_config=${SECRET_TOOL_DIRS.config}
-    claude_tmp=${SECRET_TOOL_DIRS.tmp}`
+      ? secretDirectoryVariables
       : `claude_home=${researcherHome}
     claude_config=${researcherConfig}`
-    : `${bootstrap}    test ! -e /root/.claude
+    : placeholderCleanup
+      ? bootstrap
+      : `${bootstrap}
 ${
   secretFile
     ? secretFileSetup(cwd, worker, task.role === "Reviewer")
@@ -1089,7 +1096,7 @@ ${RESEARCH_TOOL_INSTRUCTION}"`
       ...(schema ? [CLAUDE_ANSWER_SCHEMAS[schema]] : []),
       ...(placeholderCleanup ? [secretFilePlaceholderCleanup(cwd)] : []),
       ...(placeholderCleanup && task.baseUrl ? [task.baseUrl] : []),
-      ...(placeholderCleanup ? [guestSetup] : []),
+      ...(placeholderCleanup ? [workerBootstrap] : []),
       ...(session ? [session.sessionId!, session.restore] : []),
     ],
     timeoutMs: task.timeoutMs,

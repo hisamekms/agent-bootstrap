@@ -24,6 +24,26 @@ Built-in screening remains active, so keep fixtures that resemble credentials
 out of agent outputs and collected artifacts. Set additional failure mappings in
 `claude.errors`.
 
+## Secret-file Executor WorkSessions
+
+In workflow v2, Claude Executors using a secret-file grant can resume the
+same Task by default. The guest keeps its conversation in a temporary
+memory-backed configuration directory. The host can save a screened
+transcript in the project's private `work-sessions/` directory. Executor
+WorkSessions do not use an encrypted configuration volume.
+
+The host compares the transcript with the exact value delivered for the
+invocation before restoring it to the VM and before accepting a new
+capture. The comparison checks raw bytes, base64, URL encoding, and JSON
+escaping in memory. The existing credential scanner also runs. A match or
+an incomplete secret-file transcript screen blocks the transfer and holds
+the Task as `credential-leak`. Audit evidence names the screening sink and
+the granted variable.
+
+Doctor requires a new secret self-test pass after the Executor containment
+change. Passes are keyed by the containment fingerprint, so targets with
+different Research grants can keep their own passes.
+
 ## Encrypted volumes and mounts
 
 Declare each volume under `volumes` in the user config. A definition has

@@ -102,7 +102,7 @@ for (const harness of ["claude", "codex"] as const) {
       assert.ok(id);
       path = `projects/-workspace/${id}.jsonl`;
       assert.ok(fresh.workSession?.capture.includes(path));
-      assert.equal(fresh.researchArgv?.[5], undefined);
+      assert.equal(fresh.researchArgv?.[5], id);
     }
     assert.ok(
       "state" in (await store.capture("work-A", harness, result(path))),
@@ -118,9 +118,11 @@ for (const harness of ["claude", "codex"] as const) {
     });
     assert.match(
       command.researchArgv![2]!,
-      harness === "claude" ? /--no-session-persistence/ : /--ephemeral/,
+      harness === "claude"
+        ? /--resume "\$id"/
+        : /exec --color never -C \/workspace resume .*--ignore-user-config/,
     );
-    assert.ok(!command.researchArgv!.some((arg) => arg.includes(path)));
+    assert.ok(command.researchArgv!.some((arg) => arg.includes(path)));
     assert.deepEqual(Buffer.from(command.workSession!.restore!), transcript);
     assert.ok(command.argv.some((arg) => arg.includes(path)));
     assert.match(
@@ -155,28 +157,53 @@ for (const harness of ["claude", "codex"] as const) {
   });
 }
 
-test("Claude secret-file command keeps session persistence disabled", async () => {
-  const command = claudeCodeCommand(
-    {
-      ...task,
-      model: "claude-sonnet",
-      maxTurns: 50,
-      environment: true,
-      commitMessageRequired: true,
-      scopeRequest: true,
-      taskFields: true,
-      workSession: freshLaunch,
-    },
-    { mode: "secret-file", variable: "FIXTURE_API_KEY" },
-  );
-  assert.equal(command.workSession, undefined);
-  assert.equal(command.workSessionReason, "session-state-missing");
+test("Claude secret-file Workers use a volatile WorkSession and keep the probe fresh", async () => {
+  const input = {
+    ...task,
+    model: "claude-sonnet",
+    maxTurns: 50,
+    environment: true,
+    commitMessageRequired: true as const,
+    scopeRequest: true as const,
+    taskFields: true as const,
+    workSession: freshLaunch,
+  };
+  const auth = { mode: "secret-file", variable: "FIXTURE_API_KEY" } as const;
+  const command = claudeCodeCommand(input, auth);
+  assert.match(command.workSession!.capture, /\/home\/agent\/run\/config/);
+  const probe = claudeCodeCommand({ ...input, secretFileProbe: true }, auth);
+  assert.equal(probe.workSession, undefined);
+  assert.match(probe.argv[2]!, /--no-session-persistence/);
   for (const argv of [command.argv, command.researchArgv!]) {
-    assert.match(argv[2]!, /--no-session-persistence/);
+    assert.match(argv[2]!, /--session-id/);
+    assert.match(argv[6]!, /mount -t tmpfs.*claude_config/);
     assert.ok(
       argv.every((arg) => arg.length <= 8192),
       argv.map((arg) => arg.length).join(", "),
     );
+    assert.equal(spawnSync("/bin/sh", ["-n"], { input: argv[2] }).status, 0);
+  }
+  const adapter = workSessionAdapter("claude");
+  const state = await adapter.captureSessionState(
+    freshLaunch.workSessionId,
+    result(paths.claude),
+  );
+  const restored = adapter.restoreArgs(freshLaunch.workSessionId, state);
+  assert.ok("launch" in restored);
+  const resumed = claudeCodeCommand(
+    {
+      ...input,
+      baseUrl: "https://" + "a".repeat(253) + ":65535",
+      model: "m".repeat(81),
+      workSession: restored.launch,
+    },
+    { ...auth, variable: "V".repeat(58) + "_TOKEN" },
+  );
+  assert.deepEqual(Buffer.from(resumed.workSession!.restore!), transcript);
+  for (const argv of [resumed.argv, resumed.researchArgv!]) {
+    assert.match(argv[2]!, /--resume "\$id"/);
+    assert.match(argv[2]!, /chown -hR agent:agent "\$claude_config\/projects"/);
+    assert.ok(argv.every((arg) => arg.length <= 8192));
     assert.equal(spawnSync("/bin/sh", ["-n"], { input: argv[2] }).status, 0);
   }
 });
@@ -429,11 +456,9 @@ test("host session selection refuses incompatible sandbox specs and commands", (
     { claudeSecretSocket: "/private/credential.sock" },
     { researcher: true },
     { verification: true },
-    { researchMcpConfig: "/private/research.json" },
   ];
   const commands: Partial<SandboxCommand>[] = [
     { input: Buffer.alloc(0) },
-    { claudeSecretVariable: "FIXTURE_API_KEY" },
     { secretFileProbe: true },
   ];
   const missing = { reason: "session-state-missing" };
@@ -449,7 +474,11 @@ test("host session selection refuses incompatible sandbox specs and commands", (
       missing,
       JSON.stringify(command),
     );
-  assert.deepEqual(selectWorkSession(freshLaunch, {}, {}), {
+  const research: SandboxSpec = { researchMcpConfig: "/private/research.json" };
+  const secret: Partial<SandboxCommand> = {
+    claudeSecretVariable: "FIXTURE_API_KEY",
+  };
+  assert.deepEqual(selectWorkSession(freshLaunch, research, secret), {
     launch: freshLaunch,
   });
   assert.deepEqual(selectWorkSession(undefined, {}, {}), missing);

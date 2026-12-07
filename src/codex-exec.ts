@@ -117,7 +117,7 @@ export interface CodexOptions {
   /** Report an apparent provider credential rejection via a guest exit status. */
   readonly classifyAuthFailure?: boolean;
   readonly reportWorkerResult?: true;
-  /** Experimental until session capture and resume are verified in a dummy VM. */
+  /** Codex 0.172.0 on Linux resumed from the rollout file alone in a VM. */
   readonly workSessionEnabled?: boolean;
   readonly sessionResume?: CodexSessionResume;
 }
@@ -378,8 +378,7 @@ export function codexRoleCommand(
   const requestedSession =
     task.workSession &&
     options.workSessionEnabled === true &&
-    task.role === "Worker" &&
-    !research
+    task.role === "Worker"
       ? guestWorkSession("codex", task.workSession, codexSessionRoot)
       : undefined;
   const session =

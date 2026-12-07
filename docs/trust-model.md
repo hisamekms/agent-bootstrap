@@ -247,8 +247,14 @@ The host binds a bounded transcript to the Task's Executor using an
 owner identifier and a private snapshot. It screens the transcript on
 capture and restore and audits each decision before saving or launching.
 Revision feedback is bound to the checked or reviewed candidate and
-screened before persistence and delivery. A credential match holds the Task
-as `credential-leak`. An incomplete screen holds it as `scan-incomplete`.
+screened before persistence and delivery. For secret-file Executors, the
+guest transcript lives in memory-backed storage. The trusted host compares
+both capture and restore bytes against the value for that delivery, including
+common encodings, before those bytes can cross the WorkSession boundary.
+The exact screen uses memory only. A match or an incomplete secret-file
+transcript screen holds the Task as `credential-leak`. Other incomplete
+screens hold it as `scan-incomplete`. Research receives a new endpoint each
+invocation, independent of the transcript.
 An Operator resume from either implement-stage hold authorizes discarding
 the stored conversation before a fresh launch. An interim Git checkpoint
 stays under the private repository's checkpoint refs. The bounded progress note resumes only

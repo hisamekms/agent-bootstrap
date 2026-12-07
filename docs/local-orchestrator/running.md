@@ -930,17 +930,32 @@ use a separate counter.
 
 The host keeps one private WorkSession snapshot per Task under
 `work-sessions/` in the project state directory. Claude Code resumes by
-default. Codex resumes when the adapter is constructed with
-`workSessionEnabled: true`. Runs with secret-file delivery, Executor mounts,
-or an active Research MCP use fresh conversations. The audit records why a
-missing, oversized, invalid, or owner-mismatched snapshot starts fresh.
+default in v2, including for eligible Executors using secret-file delivery.
+Codex resumes when `codex.workSession` is `true` in the user configuration or
+the target's private `local.json`. The setting defaults to `false`, and the
+repository declaration and approved layer reject it.
+
+Research MCP works during fresh and resumed runs. Each invocation receives a
+new endpoint and route token through a separate guest input. The endpoint
+closes at the end of the run. If a captured transcript contains the route
+token, the host discards the transcript and the next run starts fresh.
+
+Executor mounts, operator debug mounts, interactive runs, Verification,
+Researcher runs, secret self-tests, and commands with separate stdin use fresh
+conversations. The audit records why missing, invalid, or owner-mismatched
+snapshots start fresh. Oversized snapshots also start fresh for ordinary
+runs.
 The Executor receives the Task fields and any pending feedback. A resumed
 conversation that already received the round's feedback continues without a
 repeat. A fresh conversation after a checkpoint receives the bundle labeled
 “Same feedback as before.”
 
-A credential match holds the Task as `credential-leak`. An unfinished scan
-holds it as `scan-incomplete`. After addressing the screening problem, the
+A credential match holds the Task as `credential-leak`. With secret-file
+delivery, the host also compares the transcript against that invocation's
+exact delivered value in memory, on capture and before restore. A match or
+an incomplete secret-file transcript screen holds the Task as
+`credential-leak`. Other incomplete screens hold it as `scan-incomplete`.
+After addressing the screening problem, the
 Operator can resume an `implement` hold. Before the next Executor launch, the
 host discards the stored snapshot, including its screen-blocked marker,
 and audits the reset and the Operator's decision. The Executor starts a

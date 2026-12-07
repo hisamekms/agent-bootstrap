@@ -85,7 +85,7 @@ const recordPath = (
   stateDirectory: string,
   variable: string,
   version: string,
-  commitMessageRequired: boolean,
+  containment: string | undefined,
   actor?: "Concierge",
 ) => {
   if (!isSafeCredentialVariable(variable) || !/^\d+\.\d+\.\d+$/.test(version))
@@ -94,7 +94,7 @@ const recordPath = (
     stateDirectory,
     "secret-tests",
     version,
-    `${variable}${actor ? ".concierge" : commitMessageRequired ? ".commits" : ""}.json`,
+    `${variable}${actor ? ".concierge" : ""}${containment ? "." + containment : ""}.json`,
   );
 };
 
@@ -274,13 +274,16 @@ export function hasConciergeSecretTestPass(
   const containment = conciergeContainment(config, variable, conciergeProfile);
   if (!containment) return false;
   try {
-    const record = readPrivateConfig(
-      recordPath(stateDirectory, variable, version, false, "Concierge"),
-      stateDirectory,
-      "secret-tests",
-      conciergeSecretTestNext,
-      512,
-    );
+    const read = (fingerprint?: string) =>
+      readPrivateConfig(
+        recordPath(stateDirectory, variable, version, fingerprint, "Concierge"),
+        stateDirectory,
+        "secret-tests",
+        conciergeSecretTestNext,
+        512,
+      );
+    // Older Concierge records use the same fingerprint in the file body.
+    const record = read(containment) ?? read();
     return Boolean(
       record &&
       typeof record === "object" &&
@@ -312,7 +315,7 @@ export function recordConciergeSecretTestPass(
   if (!containment)
     throw new Error("Invalid Concierge secret self-test containment");
   writePrivateConfig(
-    recordPath(stateDirectory, variable, version, false, "Concierge"),
+    recordPath(stateDirectory, variable, version, containment, "Concierge"),
     stateDirectory,
     { schema: 2, actor: "Concierge", variable, version, containment },
   );
@@ -327,8 +330,9 @@ export function hasSecretTestPass(
   research = false,
 ): boolean {
   try {
+    const fingerprint = containment(baseImage, commitMessageRequired, research);
     const result = readPrivateConfig(
-      recordPath(stateDirectory, variable, version, commitMessageRequired),
+      recordPath(stateDirectory, variable, version, fingerprint),
       stateDirectory,
       "secret-tests",
       next,
@@ -345,8 +349,7 @@ export function hasSecretTestPass(
       "version" in result &&
       result.version === version &&
       "containment" in result &&
-      result.containment ===
-        containment(baseImage, commitMessageRequired, research),
+      result.containment === fingerprint,
     );
   } catch {
     return false;
@@ -361,14 +364,15 @@ export function recordSecretTestPass(
   commitMessageRequired = false,
   research = false,
 ): void {
+  const fingerprint = containment(baseImage, commitMessageRequired, research);
   writePrivateConfig(
-    recordPath(stateDirectory, variable, version, commitMessageRequired),
+    recordPath(stateDirectory, variable, version, fingerprint),
     stateDirectory,
     {
       schema: 2,
       variable,
       version,
-      containment: containment(baseImage, commitMessageRequired, research),
+      containment: fingerprint,
     },
   );
 }

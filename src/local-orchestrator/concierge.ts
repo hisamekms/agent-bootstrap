@@ -1248,8 +1248,7 @@ export async function startConcierge(
               runReviewer,
               runVerification: host.runVerification.bind(host),
             },
-            allowsWorkSession: (command) =>
-              !(deps.research && command.researchArgv) &&
+            allowsWorkSession: () =>
               !Object.values(config.mounts ?? {}).some(({ actors }) =>
                 actors.includes("Executor"),
               ),

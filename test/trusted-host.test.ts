@@ -2910,10 +2910,12 @@ test("Researcher returns a failure class without guest failure text", async (t) 
   assert.ok(!JSON.stringify(run).includes(credential));
 });
 
-function secretRunFixture(t: { after(fn: () => void): void }) {
+function secretRunFixture(
+  t: { after(fn: () => void): void },
+  value = Buffer.from("fixture-secret-abcdefghijklmnopqrstuvwxyz"),
+) {
   const settings = fixture(t) + ".settings";
   writeFileSync(settings, "{}");
-  const value = Buffer.from("fixture-secret-abcdefghijklmnopqrstuvwxyz");
   const screen = createSecretScreen(value);
   const history: string[] = [];
   let delivery: Parameters<SecretFileDelivery["authorize"]>[0] | undefined;
@@ -2926,6 +2928,7 @@ function secretRunFixture(t: { after(fn: () => void): void }) {
       return acknowledged;
     },
     matches: screen.matches,
+    matchesExact: screen.matchesExact,
     snapshotForResearch: screen.snapshot,
     clearScreen: screen.close,
     authorize(audit) {
@@ -3127,14 +3130,12 @@ for (const role of ["Planner", "Worker", "Reviewer"] as const) {
             return ruleDigest;
           },
           async exec(_handle, launched) {
-            assert.equal(launched.workSession, undefined);
+            assert.deepEqual(launched.workSession, command.workSession);
             if (role === "Worker") {
-              assert.equal(launched.workSessionReason, "session-state-missing");
-              assert.match(
+              assert.equal(launched.workSessionReason, undefined);
+              assert.doesNotMatch(
                 launched.argv[2]!,
-                harness === "claude"
-                  ? /--no-session-persistence/
-                  : /--ephemeral/,
+                /--no-session-persistence|--ephemeral/,
               );
             }
             const [service] = observed.fake.opened!.policy.hostServices;
@@ -6956,4 +6957,140 @@ test("task runs surface transient evidence only from audited gateway events", as
       witnessed ? 1 : undefined,
     );
   }
+});
+
+for (const phase of ["capture", "restore"] as const) {
+  for (const form of [
+    "raw",
+    "base64",
+    "url",
+    "json",
+    "json-unicode",
+    "unavailable",
+  ] as const) {
+    test(`secret-file WorkSession refuses ${form} during ${phase}`, async (t) => {
+      const token =
+        form === "json"
+          ? 'fictional-"\\-opaque-marker'
+          : form === "json-unicode"
+            ? "fictional-λ-opaque-marker"
+            : "fictional/+ opaque-marker";
+      const value = Buffer.from(token);
+      const secret = secretRunFixture(t, value);
+      const text =
+        form === "base64"
+          ? value.toString("base64")
+          : form === "url"
+            ? encodeURIComponent(token).replace("%2F", "%2f")
+            : form === "unavailable"
+              ? "ordinary transcript"
+              : token;
+      const encoded = JSON.stringify({ text }).replace("λ", "\\u03bb");
+      const transcript = Buffer.from(encoded + "\n");
+      const frame = Buffer.concat([
+        Buffer.from(
+          "projects/-workspace/12345678-1234-1234-1234-123456789abc.jsonl\n",
+        ),
+        transcript,
+      ]);
+      if (form === "unavailable") secret.channel.clearScreen();
+      const { host, calls, db } = observedFixture(
+        t,
+        {
+          async exec() {
+            await secret.deliver();
+            return {
+              status: "exited",
+              exitCode: 0,
+              stdout: Buffer.from('{"tool":"collect"}'),
+              stderr: Buffer.alloc(0),
+              workSession: frame,
+            };
+          },
+        },
+        undefined,
+        { claude: { ...secret.policy, auth: "external" } },
+      );
+      const run = await host.runWorker(
+        {
+          ...secret.plan,
+          command: {
+            ...secret.plan.command,
+            workSession: {
+              capture: "fixture capture",
+              ...(phase === "restore" && { restore: transcript }),
+            },
+          },
+        },
+        undefined,
+        undefined,
+        { secretFile: secret.channel, secretTest: "passed" },
+      );
+      assert.equal(run.outcome, "failed");
+      assert.equal(run.code, "credential-leak");
+      assert.equal(run.workSessionBlocked, true);
+      assert.ok(run.workSession === undefined);
+      assert.ok(run.artifacts === undefined);
+      assert.equal(calls.includes("create"), phase === "capture");
+      assert.equal(calls.includes("collect"), false);
+      const audit = JSON.stringify(db.read(run.id));
+      assert.ok(audit.includes('"sink":"work-session"'));
+      assert.ok(!audit.includes(token));
+      assert.ok(!audit.includes(text));
+      frame.fill(0);
+      transcript.fill(0);
+      value.fill(0);
+    });
+  }
+}
+
+test("a clean Claude secret-file transcript can be restored and captured", async (t) => {
+  const secret = secretRunFixture(t);
+  const transcript = Buffer.from('{"text":"ordinary transcript"}\n');
+  const frame = Buffer.concat([
+    Buffer.from(
+      "projects/-workspace/12345678-1234-1234-1234-123456789abc.jsonl\n",
+    ),
+    transcript,
+  ]);
+  const { host } = observedFixture(
+    t,
+    {
+      netRuleDigest(spec) {
+        assert.equal(spec.secretFileWorkSession, true);
+        assert.equal(spec.claudeSecretSocket, secret.channel.hostPath);
+        return ruleDigest;
+      },
+      async exec(_handle, command) {
+        assert.deepEqual(
+          Buffer.from(command.workSession!.restore!),
+          transcript,
+        );
+        await secret.deliver();
+        return {
+          status: "exited",
+          exitCode: 0,
+          stdout: Buffer.from('{"tool":"collect"}'),
+          stderr: Buffer.alloc(0),
+          workSession: frame,
+        };
+      },
+    },
+    undefined,
+    { claude: { ...secret.policy, auth: "external" } },
+  );
+  const run = await host.runWorker(
+    {
+      ...secret.plan,
+      command: {
+        ...secret.plan.command,
+        workSession: { capture: "fixture capture", restore: transcript },
+      },
+    },
+    undefined,
+    undefined,
+    { secretFile: secret.channel, secretTest: "passed" },
+  );
+  assert.equal(run.outcome, "ok");
+  assert.deepEqual(run.workSession, frame);
 });
