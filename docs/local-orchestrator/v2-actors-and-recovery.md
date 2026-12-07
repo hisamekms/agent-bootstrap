@@ -267,8 +267,12 @@ Goal と Task の状態の説明、Executor の質問、CheckApproval、保留�
 扱うための案内を持つ。v1 の Task の分解、Task の下書き、置き換え、後始末の操作、失敗の合図、
 Monitor の案内は持たない。v2 では `concierge.actions` を使わず、設定していれば起動時に
 無視したと知らせる。v1 のときに記録した許可が残っていても、後始末のツールは出さず、呼んでも拒む。
+`get_goal` は v2 の Task ごとに `v2` の欄を返す。欄には、段階、保留の理由、待ち（何を、いつから、
+次に自動で起きること）、Executor の質問の状態を入れる。中身は host のコードと時刻だけで、
+質問、答え、人に回した理由の本文は入れない。本文は Workplace で読む。v2 のツールの一覧には
+`draft_task`、`draft_supersede`、`wait_execution` を出さない。
 
-v2 の Concierge は `request_planner` を持たず、Goal の下書きを `draft_goal` で直接書く。
+Workplace が v2 で必要なときだけ起動する Concierge は `request_planner` を持たず、Goal の下書きを `draft_goal` で直接書く。
 D10 で Concierge は人との対話だけを受け持ち、自動の流れに Planner の実行を足す口を
 持たないためである。Goal 設計だけに絞った `request_planner` を戻すことも考えたが、
 話しかけている間だけ動く Concierge に Planner の VM を起動する経路を足すことになる。

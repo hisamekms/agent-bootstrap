@@ -549,7 +549,7 @@ const tools = {
     schema(pageProperties),
   ],
   get_goal: [
-    "Read a registered Goal by ID or ref. Fetch any Goal header field marked omitted using its cursor and the same Goal ID. Follow nextCursor if a field reply is truncated. For Tasks, pass tasksPage.nextCursor when tasksPage.truncated is true. Task continuation pages include a compact Goal header. For a Task budget stub, use get_task_failure with its ID.",
+    "Read a registered Goal by ID or ref. In Workflow v2, each Task has a v2 field with its stage, holdReason, wait (waitingFor, since, nextAutomatic) and Executor question status. Fetch any Goal header field marked omitted using its cursor and the same Goal ID. Follow nextCursor if a field reply is truncated. For Tasks, pass tasksPage.nextCursor when tasksPage.truncated is true. Task continuation pages include a compact Goal header. For a Task budget stub, use get_task_failure with its ID.",
     schema(
       {
         id: idSchema,
@@ -594,11 +594,11 @@ const tools = {
   ],
   draft_goal: [
     'Draft a Goal proposal for the operator to approve. content needs title, description, acceptance and scope; scope needs paths, actors, maxTasks and budgets (maxExecutionMs, maxRetries, maxTokens). Follow the input schema exactly; unknown fields are rejected. An invalid-arguments result names the field to fix. Available scope.actors are Planner, Executor, and Reviewer. Use a trailing "/" for directories in scope.paths. Optional dependsOn takes 1..8 distinct registered Goal refs (G17) or IDs in this target. This Goal’s Tasks are planned and run only after every listed Goal is done (merged).',
-    schema({ content: goalContentSchema }, ["content"]),
+    schema({ content: goalContentSchema() }, ["content"]),
   ],
   draft_task: [
     'Draft an Executor Task proposal for a Goal that is ready to plan Tasks. Use a trailing "/" for directories in paths. The optional category is a Planner claim. An invalid-arguments result names the field to fix.',
-    schema({ content: taskContentSchema }, ["content"]),
+    schema({ content: taskContentSchema() }, ["content"]),
   ],
   draft_supersede: [
     "Draft a replacement for a failed Task with up to eight exact files to add and optional new description and acceptance criteria. Use individual files with no trailing slash.",
@@ -707,16 +707,26 @@ function recoveryEnabled(store: OrchestratorStore) {
     return false;
   }
 }
+// Workflow v2 Concierge only talks with the operator (ADR 0006 D10). The
+// Conductor owns Tasks, so these v1 tools stay unlisted. Their handlers keep
+// their own refusals.
+const v1OnlyTools: ReadonlySet<string> = new Set([
+  "draft_task",
+  "draft_supersede",
+  "wait_execution",
+]);
 const toolList = ({ store, secretFile, requester }: HostApiOptions) => {
   const recovery = recoveryEnabled(store);
+  const v2 = store.configuredWorkflow === "v2";
   return [
     ...Object.entries(tools).filter(
       ([name]) =>
+        (!v2 || !v1OnlyTools.has(name)) &&
         (name !== "request_planner" || requester !== undefined) &&
         (name !== "research" || !secretFile || secretFile.research === true),
     ),
     ...(recovery ? Object.entries(actionTools) : []),
-  ].map(([name, [description, inputSchema]]) => ({
+  ].map(([name, [description, schema]]) => ({
     name,
     description:
       name === "draft_supersede"
@@ -728,7 +738,19 @@ const toolList = ({ store, secretFile, requester }: HostApiOptions) => {
           : name === "draft_task"
             ? `${description} Choose a profile from [${targetTaskProfiles(store.toolchainProfile).join(", ")}]. Use ${store.toolchainProfile} for Bun work on this target.`
             : description,
-    inputSchema,
+    inputSchema:
+      name === "draft_goal" || name === "draft_task"
+        ? {
+            ...schema,
+            properties: {
+              content: (name === "draft_goal"
+                ? goalContentSchema
+                : taskContentSchema)(
+                targetTaskProfiles(store.toolchainProfile),
+              ),
+            },
+          }
+        : schema,
   }));
 };
 
@@ -749,6 +771,38 @@ function actionIntent(input: Record<string, unknown>) {
   return {
     reason: validateConciergeReason(input.reason),
     basis: oneOf(input.basis, CONCIERGE_ACTION_BASES),
+  };
+}
+
+/**
+ * A compact Workflow v2 state for one Task: stage, hold, wait and Executor
+ * question status. It carries host codes and times only, never question,
+ * answer or escalation text, so the Concierge sends the operator to
+ * Workplace to read and answer a question.
+ */
+function v2TaskSummary(store: OrchestratorStore, taskId: string) {
+  const view = store.v2TaskOperatorView(taskId);
+  if (!view) return undefined;
+  const { question, wait } = view;
+  return {
+    stage: view.stage,
+    holdReason: view.holdReason,
+    ...(wait && {
+      wait: {
+        waitingFor: wait.waitingFor,
+        since: wait.since,
+        nextAutomatic: wait.nextAutomatic,
+      },
+    }),
+    ...(question && {
+      question: {
+        pending: question.pending,
+        operatorCanAnswer: question.canAnswer,
+        answeredBy: question.writer,
+        escalated: question.escalation !== null,
+        reason: question.reason ?? null,
+      },
+    }),
   };
 }
 
@@ -1360,13 +1414,16 @@ function prepareTool(
           headerOmitted: true,
         };
         const tasks = store.listTasks(goal.id);
+        const v2 = store.goalWorkflow(goal.id) === "v2";
         const taskPage = (task: (typeof tasks)[number]) => {
           const usage = store.taskUsage(task.id);
+          const workflow = v2 ? v2TaskSummary(store, task.id) : undefined;
           return {
             ...task,
             ...usage,
             budgetTokens: usage.tokens,
             totalTokens: store.taskTokens(task.id),
+            ...(workflow && { v2: workflow }),
           };
         };
         const compactReply = (

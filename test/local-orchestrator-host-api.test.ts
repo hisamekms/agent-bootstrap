@@ -45,6 +45,10 @@ import {
 } from "../src/local-orchestrator/operator-attention.ts";
 import { goalBranch } from "../src/local-orchestrator/model.ts";
 import { taskJournal } from "../src/local-orchestrator/tasks.ts";
+import {
+  initV2Task,
+  transitionV2Task,
+} from "../src/local-orchestrator/workflow-store.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
 import { createSecretScreen } from "../src/secret-file.ts";
 
@@ -992,6 +996,115 @@ test("draft_goal invalid-arguments names the failing field without echoing it", 
   assert.match(task.data.message, /^content\.budgets\.maxTokens /);
   assert.deepEqual(store.listProposals(), []);
   assert.ok(!JSON.stringify(apiCalls()).includes(marker));
+});
+
+test("v2 Concierge reads Task stage and wait from get_goal and sees no v1 Task tools", async (t) => {
+  const { store, connectInMemory } = hostFixture(t, undefined, tmpdir());
+  store.configureWorkflow("v2");
+  const draft = store.proposeGoal(goalContent, { kind: "operator" });
+  const { goalId } = store.decide(draft.id, {
+    decision: "approve",
+    answerer: { kind: "human" },
+    digest: draft.digest,
+  });
+  assert.ok(goalId);
+  const receipt = store.proposeTask(
+    { ...taskContent, goalId },
+    { kind: "operator" },
+  );
+  assert.equal(receipt.status, "registered");
+  const { taskId } = receipt;
+  store.workflowWrite((db, audit) => {
+    initV2Task(db, audit, taskId, goalId);
+    transitionV2Task(db, audit, taskId, 0, {
+      stage: "plan",
+      branch: "lo/task-deadbeef",
+      reason: "assigned",
+    });
+  });
+  const client = connectInMemory({ requester: undefined });
+  const { result } = await client.request("tools/list");
+  const names = result.tools.map(({ name }: { name: string }) => name);
+  for (const hidden of [
+    "draft_task",
+    "draft_supersede",
+    "wait_execution",
+    "request_planner",
+  ])
+    assert.ok(!names.includes(hidden), hidden);
+  for (const listed of ["draft_goal", "get_goal", "list_goals", "status"])
+    assert.ok(names.includes(listed), listed);
+  // Hidden tools keep their own refusals.
+  assert.equal(
+    (await client.call("draft_task", { content: { ...taskContent, goalId } }))
+      .data.code,
+    "workflow-v2",
+  );
+
+  const read = async () => {
+    const { isError, data } = await client.call("get_goal", { id: goalId });
+    assert.equal(isError, false);
+    const [task] = data.tasks;
+    assert.equal(task.id, taskId);
+    return task.v2;
+  };
+  assert.deepEqual(await read(), { stage: "plan", holdReason: null });
+  store.workflowWrite((db, audit) =>
+    transitionV2Task(db, audit, taskId, 1, {
+      stage: "plan",
+      holdReason: "task-budget",
+      reason: "held",
+    }),
+  );
+  const held = await read();
+  assert.equal(held.stage, "plan");
+  assert.equal(held.holdReason, "task-budget");
+  assert.equal(held.wait.waitingFor, "task-budget");
+  assert.equal(typeof held.wait.since, "string");
+  assert.equal(held.wait.nextAutomatic, null);
+  assert.deepEqual(Object.keys(held).sort(), ["holdReason", "stage", "wait"]);
+});
+
+test("v1 get_goal Tasks have no v2 field", async (t) => {
+  const { store, connectInMemory } = hostFixture(t);
+  const draft = store.proposeGoal(goalContent, { kind: "operator" });
+  const { goalId } = store.decide(draft.id, {
+    decision: "approve",
+    answerer: { kind: "human" },
+    digest: draft.digest,
+  });
+  store.proposeTask({ ...taskContent, goalId: goalId! }, { kind: "operator" });
+  const client = connectInMemory({});
+  const { data } = await client.call("get_goal", { id: goalId });
+  assert.equal(data.tasks.length, 1);
+  assert.equal(Object.hasOwn(data.tasks[0], "v2"), false);
+});
+
+test("draft schemas offer only the target profiles and constrain title and dependsOn", async (t) => {
+  const { connectInMemory } = hostFixture(t, "bun-glibc");
+  const client = connectInMemory({});
+  const { result } = await client.request("tools/list");
+  const schemaOf = (name: string) =>
+    result.tools.find((tool: { name: string }) => tool.name === name)
+      .inputSchema.properties.content;
+  const goal = schemaOf("draft_goal");
+  const task = schemaOf("draft_task");
+  const target = ["base", "db", "browser", "bun-glibc"];
+  assert.deepEqual(
+    goal.properties.scope.properties.profiles.items.enum,
+    target,
+  );
+  assert.deepEqual(task.properties.profile.enum, target);
+  const title = new RegExp(goal.properties.title.pattern, "u");
+  assert.ok(title.test("設定画面 🛠"));
+  assert.ok(!title.test("two\nlines"));
+  assert.ok(!title.test("bell\u0007"));
+  assert.ok(!title.test("c1\u0085"));
+  const dependsOn = new RegExp(goal.properties.dependsOn.items.pattern, "u");
+  assert.ok(dependsOn.test("G17"));
+  assert.ok(dependsOn.test("g3"));
+  assert.ok(dependsOn.test(randomUUID()));
+  assert.ok(!dependsOn.test("Goal 17"));
 });
 
 test("draft_task schema lists the required Task fields", async (t) => {

@@ -2119,9 +2119,15 @@ holds, reviews, merges and publishing. It leaves out the v1 guidance for
 Task decomposition, Task drafts, replacements, recovery actions, failure
 signals and Monitor. Workflow v2 ignores `concierge.actions`: the startup
 notice says so, and a grant recorded by an earlier v1 session does not
-list or allow the recovery tools.
+list or allow the recovery tools. In Workflow v2, `get_goal` adds a `v2`
+field to each Task with its stage, hold reason, wait (what it waits for,
+since when, and the next automatic event) and Executor question status. The
+field holds host codes and times, never question, answer or escalation text,
+so the Concierge sends the Operator to Workplace to read those. The tool list
+omits `draft_task`, `draft_supersede` and `wait_execution` in Workflow v2.
 
-The v2 Concierge has no `request_planner` tool, so it drafts a Goal with
+The on-demand Concierge that Workplace starts in Workflow v2 has no
+`request_planner` tool, so it drafts a Goal with
 `draft_goal` directly. The tool's input schema lists every required field
 and limit: `title`, `description`, `acceptance` (1 to 32 items) and
 `scope` with `paths` (1 to 64), `actors`, `maxTasks` (1 to 1000) and

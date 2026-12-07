@@ -1,4 +1,4 @@
-import { ROLE_PROFILES } from "../sandbox-profiles.ts";
+import { ROLE_PROFILES, type ProfileName } from "../sandbox-profiles.ts";
 import {
   BUDGET_LIMITS,
   CONTENT_TEXT_LIMITS,
@@ -39,6 +39,8 @@ const sharedProperties = {
     type: "string",
     minLength: 1,
     maxLength: limits.title,
+    // Unicode Cc is U+0000..U+001F and U+007F..U+009F.
+    pattern: "^[^\\u0000-\\u001f\\u007f-\\u009f]*$",
     description: "One line with no control characters or line breaks.",
   },
   description: {
@@ -65,7 +67,10 @@ const sharedProperties = {
   },
 };
 
-export const goalContentSchema = {
+/** The draft_goal content schema offering only the target's profiles. */
+export const goalContentSchema = (
+  profiles: readonly ProfileName[] = ROLE_PROFILES.Worker,
+) => ({
   type: "object",
   properties: {
     ...sharedProperties,
@@ -74,7 +79,11 @@ export const goalContentSchema = {
       minItems: 1,
       maxItems: limits.goalDependsOn,
       uniqueItems: true,
-      items: { type: "string", minLength: 1, maxLength: 200 },
+      items: {
+        type: "string",
+        pattern:
+          "^(?:[Gg][0-9]+|[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})$",
+      },
       description:
         "Optional registered Goal refs such as G17 or Goal IDs (UUIDs) in this target. Omit the field when there are none.",
     },
@@ -91,7 +100,9 @@ export const goalContentSchema = {
         profiles: {
           type: "array",
           uniqueItems: true,
-          items: { type: "string", enum: ROLE_PROFILES.Worker },
+          items: { type: "string", enum: profiles },
+          description:
+            "Omit to use the target defaults. Use the target Bun profile for Bun work.",
         },
         actors: {
           type: "array",
@@ -110,9 +121,12 @@ export const goalContentSchema = {
   },
   required: ["title", "description", "acceptance", "scope"],
   additionalProperties: false,
-};
+});
 
-export const taskContentSchema = {
+/** The draft_task content schema offering only the target's profiles. */
+export const taskContentSchema = (
+  profiles: readonly ProfileName[] = ROLE_PROFILES.Worker,
+) => ({
   type: "object",
   properties: {
     goalId: {
@@ -124,7 +138,7 @@ export const taskContentSchema = {
     ...sharedProperties,
     actor: { type: "string", enum: ["Executor"] },
     category: { type: "string", enum: TASK_CATEGORIES },
-    profile: { type: "string", enum: ROLE_PROFILES.Worker },
+    profile: { type: "string", enum: profiles },
     paths: {
       type: "array",
       minItems: 1,
@@ -186,7 +200,7 @@ export const taskContentSchema = {
     "budgets",
   ],
   additionalProperties: false,
-};
+});
 
 /**
  * A fixed message for a rejected draft. It names the field and constraint and
