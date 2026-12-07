@@ -451,6 +451,7 @@ const maxDraftCharacters = 2000;
 const shutdownBlockedMethods = new Set([
   "task.retry",
   "task.review",
+  "task.merge",
   "task.answerQuestion",
   "task.withdraw",
   "task.supersede",
@@ -1058,6 +1059,43 @@ export async function taskQuestionAction(
   }
 }
 
+export function taskMergeAction(
+  store: OrchestratorStore,
+  params: unknown,
+  channel: unknown,
+): Reply {
+  try {
+    if (channel !== "cli" && channel !== "operator-ui")
+      return failure("approval-forbidden");
+    const { id, revision, method, reviewDigest } = fields(params, [
+      "id",
+      "revision",
+      "method",
+      "reviewDigest",
+    ]);
+    if (method === "rebase") return failure("merge-method-unsupported");
+    if (
+      typeof reviewDigest !== "string" ||
+      !/^[a-f0-9]{64}$/.test(reviewDigest)
+    )
+      throw new ContractError();
+    return {
+      result: store.operatorV2TaskMerge(
+        identifier(id),
+        integer(revision, 0, Number.MAX_SAFE_INTEGER),
+        oneOf(method, ["squash", "merge"] as const),
+        channel,
+        reviewDigest,
+      ),
+    };
+  } catch (error) {
+    if (error instanceof OrchestratorStoreError) return failure(error.code);
+    return failure(
+      error instanceof ContractError ? "invalid-params" : "write-failed",
+    );
+  }
+}
+
 export async function taskReviewAction(
   store: OrchestratorStore,
   params: unknown,
@@ -1067,11 +1105,13 @@ export async function taskReviewAction(
   try {
     if (channel !== "cli" && channel !== "operator-ui")
       return failure("approval-forbidden");
-    const { id, action, note, revision } = fields(params, [
+    const { id, action, note, revision, merge, reviewDigest } = fields(params, [
       "id",
       "action",
       "note",
       "revision",
+      "merge",
+      "reviewDigest",
     ]);
     const choice = oneOf(action, [
       "approve",
@@ -1084,6 +1124,19 @@ export async function taskReviewAction(
       "reject-checks",
     ] as const);
     if (note !== undefined && choice !== "revise") throw new ContractError();
+    if (merge !== undefined && choice !== "approve") throw new ContractError();
+    if (merge === "rebase") return failure("merge-method-unsupported");
+    const mergeMethod =
+      merge === undefined
+        ? undefined
+        : oneOf(merge, ["squash", "merge"] as const);
+    if (
+      mergeMethod
+        ? typeof reviewDigest !== "string" ||
+          !/^[a-f0-9]{64}$/.test(reviewDigest)
+        : reviewDigest !== undefined
+    )
+      throw new ContractError();
     const instruction =
       choice === "revise" ? validateRetryNote(note) : undefined;
     if (choice === "revise" && !instruction) throw new ContractError();
@@ -1095,6 +1148,8 @@ export async function taskReviewAction(
         choice,
         channel,
         instruction,
+        mergeMethod,
+        typeof reviewDigest === "string" ? reviewDigest : undefined,
       ),
     };
   } catch (error) {
@@ -1787,6 +1842,33 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
   const project = (includeResolved = false) =>
     operatorInbox(store, projectInbox(options, { includeResolved }));
 
+  // CLI merge authorization is written by a separate process.
+  let mergeWatchCursor = options.taskPublisher
+    ? store.workflowRead(
+        (db) =>
+          db
+            .query<{ row: number }>(
+              "SELECT coalesce(max(rowid), 0) AS row FROM events",
+            )
+            .get()!.row,
+      )
+    : 0;
+  function wakeForCliMerge() {
+    if (!options.taskPublisher || writesStopped) return;
+    const receipt = store.workflowRead((db) =>
+      db
+        .query<{ row: number; authorized: number }>(
+          `SELECT (SELECT coalesce(max(rowid), 0) FROM events) AS row,
+                EXISTS(SELECT 1 FROM events WHERE rowid > ?
+                  AND kind = 'task.merge-authorized'
+                  AND json_extract(data, '$.origin') = 'cli') AS authorized`,
+        )
+        .get(mergeWatchCursor)!,
+    );
+    mergeWatchCursor = receipt.row;
+    if (receipt.authorized) options.taskPublisher.wake();
+  }
+
   function terminalRequest(
     method: string,
     params: unknown,
@@ -1902,6 +1984,11 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
           return operatorAction(store, stateDirectory, method, params, options);
         case "task.answerQuestion":
           return taskQuestionAction(store, params, "operator-ui", scan);
+        case "task.merge": {
+          const reply = taskMergeAction(store, params, "operator-ui");
+          if ("result" in reply) options.taskPublisher?.wake();
+          return reply;
+        }
         case "task.review": {
           const reply = await taskReviewAction(
             store,
@@ -2287,6 +2374,11 @@ export async function listenOperatorApi(options: OperatorApiOptions) {
     if (!identity?.isSocket()) throw new Error("Operator socket unavailable");
     chmodSync(path, 0o600);
     timer = setInterval(() => {
+      try {
+        wakeForCliMerge();
+      } catch {
+        // Retry the journal read on the next tick.
+      }
       if (
         [...clients.values()].some(
           ({ activityRevision }) => activityRevision !== undefined,

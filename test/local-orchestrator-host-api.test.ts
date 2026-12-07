@@ -1034,6 +1034,34 @@ test("v2 Concierge reads Task stage and wait from get_goal and sees no v1 Task t
     assert.ok(!names.includes(hidden), hidden);
   for (const listed of ["draft_goal", "get_goal", "list_goals", "status"])
     assert.ok(names.includes(listed), listed);
+  for (const [method, params] of [
+    [
+      "task.merge",
+      {
+        id: "G1-1",
+        revision: 0,
+        method: "squash",
+        reviewDigest: "a".repeat(64),
+      },
+    ],
+    [
+      "task.review",
+      {
+        id: "G1-1",
+        revision: 0,
+        action: "approve",
+        merge: "squash",
+        reviewDigest: "a".repeat(64),
+      },
+    ],
+  ] as const) {
+    assert.ok(!names.includes(method));
+    assert.equal((await client.request(method, params)).error.code, -32601);
+    assert.deepEqual(await client.call(method, params), {
+      isError: true,
+      data: { code: "unknown-tool" },
+    });
+  }
   // Hidden tools keep their own refusals.
   assert.equal(
     (await client.call("draft_task", { content: { ...taskContent, goalId } }))
@@ -1084,6 +1112,7 @@ test("v2 Concierge reads Task stage and wait from get_goal and sees no v1 Task t
   store.workflowWrite((db, audit) => {
     audit.append("task.operator-action", "task", taskId, {
       action: "approve",
+      origin: "operator-ui",
       answerer: { kind: "human" },
       head,
       base,
@@ -1106,6 +1135,11 @@ test("v2 Concierge reads Task stage and wait from get_goal and sees no v1 Task t
       destination: { repository: "example/guide" },
     });
   });
+  let reviewReads = 0;
+  store.configureHumanReview(() => {
+    reviewReads++;
+    return [];
+  });
   assert.deepEqual((await read()).wait, {
     waitingFor: "human-merge",
     since: merge.updatedAt,
@@ -1113,6 +1147,7 @@ test("v2 Concierge reads Task stage and wait from get_goal and sees no v1 Task t
     prNumber: 7,
     prUrl: "https://github.com/example/guide/pull/7",
   });
+  assert.equal(reviewReads, 0);
 });
 
 test("v1 get_goal Tasks have no v2 field", async (t) => {

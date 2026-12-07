@@ -847,6 +847,9 @@ async function launchConcierge(
       git: taskPublishGit(directory, repoRoot),
       ...(effective.config.publish && { config: effective.config.publish }),
       ...(effective.config.commits && { commits: effective.config.commits }),
+      ...(effective.config.recovery?.deadlineMs !== undefined && {
+        recoveryDeadlineMs: effective.config.recovery.deadlineMs,
+      }),
       ...(scan && { scan }),
       wakeConductor: () => wakeConductor?.(),
       onError: () => console.error("task-publisher-cycle-failed"),

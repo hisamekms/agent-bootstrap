@@ -357,9 +357,14 @@ export const operatorOutputs = {
   },
   "task-review": {
     usage:
-      "task-review <taskId> <approve|withdraw|accept-merged|close-as-withdrawn|approve-checks|reject-checks> | task-review <taskId> revise --note-file <path>",
+      "task-review <taskId> <approve|withdraw|accept-merged|close-as-withdrawn|approve-checks|reject-checks> | task-review <taskId> revise --note-file <path> | task-review <taskId> approve --merge <squash|merge>",
     json: "Task review preview followed by a separate result object after confirmation.",
     next: "Use show <taskId> to inspect the current Task stage.",
+  },
+  "task-merge": {
+    usage: "task-merge <taskId> <squash|merge>",
+    json: "Task merge review evidence followed by the authorization result after confirmation.",
+    next: "Use show <taskId> to check the host merge.",
   },
   "task-resume": {
     usage: "task-resume <taskId>",

@@ -520,12 +520,22 @@ export interface Methods extends GoalPublishMethods {
       ReturnType<OrchestratorStore["operatorAnswerExecutorQuestion"]>
     >;
   };
+  "task.merge": {
+    params: {
+      id: string;
+      revision: number;
+      method: "squash" | "merge";
+      reviewDigest: string;
+    };
+    result: ReturnType<OrchestratorStore["operatorV2TaskMerge"]>;
+  };
   "task.review": {
     params: { id: string; revision: number } & (
       | { action: "revise"; note: string }
+      | { action: "approve"; merge?: never; reviewDigest?: never }
+      | { action: "approve"; merge: "squash" | "merge"; reviewDigest: string }
       | {
           action:
-            | "approve"
             | "withdraw"
             | "resume"
             | "accept-merged"
@@ -1617,8 +1627,77 @@ function validVerificationRounds(value: unknown) {
   );
 }
 
+function validTaskMergeActions(actions: unknown) {
+  return (
+    record(actions) &&
+    keys(actions, ["squash", "merge"]) &&
+    Object.keys(actions).length > 0 &&
+    Object.values(actions).every((allowed) => allowed === true)
+  );
+}
+
+function validTaskMerge(value: unknown) {
+  if (!record(value)) return false;
+  const {
+    authorized,
+    trigger,
+    method,
+    actions,
+    lastPrecheck,
+    remoteEnforcement,
+    defaultMethod,
+    reviewDigest,
+    protectedPaths,
+    humanReviewPaths,
+  } = value;
+  const mergeMethods = ["squash", "merge"];
+  return (
+    typeof authorized === "boolean" &&
+    (trigger === undefined || trigger === "human") &&
+    (method === undefined || choice(method, mergeMethods)) &&
+    (!authorized || (trigger === "human" && choice(method, mergeMethods))) &&
+    (defaultMethod === undefined || choice(defaultMethod, mergeMethods)) &&
+    (reviewDigest === undefined || token(reviewDigest, /^[a-f0-9]{64}$/)) &&
+    (protectedPaths === undefined ||
+      (Array.isArray(protectedPaths) && protectedPaths.every(plainText))) &&
+    (humanReviewPaths === undefined ||
+      (Array.isArray(humanReviewPaths) && humanReviewPaths.every(plainText))) &&
+    (actions === undefined || validTaskMergeActions(actions)) &&
+    (lastPrecheck === undefined ||
+      (record(lastPrecheck) &&
+        keys(lastPrecheck, ["at", "matched", "reason"]) &&
+        timelineTime(lastPrecheck.at) &&
+        typeof lastPrecheck.matched === "boolean" &&
+        (lastPrecheck.reason === undefined ||
+          plainText(lastPrecheck.reason)))) &&
+    (remoteEnforcement === undefined ||
+      choice(remoteEnforcement, ["strict", "not-strict", "unknown"]))
+  );
+}
+
 export function validTaskChanges(method: keyof Methods, value: unknown) {
   switch (method) {
+    case "task.merge":
+      return (
+        record(value) &&
+        keys(value, ["queued", "revision"]) &&
+        value.queued === true &&
+        count(value.revision)
+      );
+    case "inbox.list":
+      return (
+        Array.isArray(value) &&
+        value.every(
+          (item: unknown) =>
+            record(item) &&
+            (item.taskMerge === undefined ||
+              (item.kind === "task-v2-merge" &&
+                record(item.taskMerge) &&
+                keys(item.taskMerge, ["revision", "actions"]) &&
+                count(item.taskMerge.revision) &&
+                validTaskMergeActions(item.taskMerge.actions))),
+        )
+      );
     case "task.get":
       return (
         record(value) &&
@@ -1652,7 +1731,15 @@ export function validTaskChanges(method: keyof Methods, value: unknown) {
         (!Object.hasOwn(value, "supersedeDraft") ||
           (value.status === "failed" &&
             validSupersedeDraft(value.supersedeDraft))) &&
-        validTaskGuestOutput(value.failure)
+        validTaskGuestOutput(value.failure) &&
+        (!record(value.workflow) ||
+          ((value.workflow.merge === undefined ||
+            validTaskMerge(value.workflow.merge)) &&
+            (!record(value.workflow.wait) ||
+              !["remote-checks", "merge-fence"].includes(
+                String(value.workflow.wait.waitingFor),
+              ) ||
+              timelineTime(value.workflow.wait.deadline))))
       );
     case "task.list":
       return Array.isArray(value) && value.every(validTaskRetirement);

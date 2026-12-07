@@ -679,3 +679,74 @@ for (const action of ["accept-merged", "close-as-withdrawn"] as const) {
     assert.equal(result?.holdReason, null);
   });
 }
+
+test("preview supports both Task merge authorization paths", () => {
+  for (const merge of ["merge", undefined] as const) {
+    const methods = createPreviewMethods(
+      () => {},
+      () => {},
+    );
+    const id = "task-G1-4";
+    const task = methods["task.get"]({ id });
+    const revision = task.workflow!.revision;
+    const reviewDigest = task.workflow!.merge!.reviewDigest!;
+    if (merge)
+      assert.throws(
+        () =>
+          methods["task.review"]({
+            id,
+            revision,
+            action: "approve",
+            merge,
+            reviewDigest: "b".repeat(64),
+          }),
+        { message: "confirmation-mismatch" },
+      );
+    const approval = methods["task.review"]({
+      id,
+      revision,
+      action: "approve",
+      ...(merge ? { merge, reviewDigest } : {}),
+    });
+    assert.equal(approval?.stage, "merge-queue");
+    if (!merge) {
+      const [item] = methods["inbox.list"]({}).filter(
+        (item) => item.kind === "task-v2-merge" && item.subject.taskId === id,
+      );
+      assert.ok(item && "taskMerge" in item && item.taskMerge?.actions.squash);
+      assert.throws(
+        () =>
+          methods["task.merge"]({
+            id,
+            revision,
+            method: "squash",
+            reviewDigest,
+          }),
+        {
+          message: "invalid-transition",
+        },
+      );
+      assert.deepEqual(
+        methods["task.merge"]({
+          id,
+          revision: revision + 1,
+          method: "squash",
+          reviewDigest,
+        }),
+        {
+          queued: true,
+          revision: revision + 2,
+        },
+      );
+    }
+    const workflow = methods["task.get"]({ id }).workflow;
+    assert.equal(workflow?.wait?.waitingFor, "host-merge");
+    assert.equal(workflow?.merge?.method, merge ?? "squash");
+    assert.ok(
+      !methods["inbox.list"]({}).some(
+        ({ kind, subject }) =>
+          kind === "task-v2-merge" && subject.taskId === id,
+      ),
+    );
+  }
+});

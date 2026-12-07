@@ -550,7 +550,7 @@ const tools = {
     schema(pageProperties),
   ],
   get_goal: [
-    "Read a registered Goal by ID or ref. In Workflow v2, each Task has a v2 field with its stage, holdReason, wait (waitingFor, since, nextAutomatic) and Executor question status. A human-merge wait gives the PR number and link when available. The operator should merge the Task PR on GitHub. Fetch any Goal header field marked omitted using its cursor and the same Goal ID. Follow nextCursor if a field reply is truncated. For Tasks, pass tasksPage.nextCursor when tasksPage.truncated is true. Task continuation pages include a compact Goal header. For a Task budget stub, use get_task_failure with its ID.",
+    "Read a registered Goal by ID or ref. In Workflow v2, each Task has a v2 field with its stage, holdReason, wait (waitingFor, since, nextAutomatic) and Executor question status. A human-merge wait gives the PR number and link when available. The operator can authorize the host to merge the Task PR or merge it on GitHub. A host-merge wait means the operator already authorized the host. Fetch any Goal header field marked omitted using its cursor and the same Goal ID. Follow nextCursor if a field reply is truncated. For Tasks, pass tasksPage.nextCursor when tasksPage.truncated is true. Task continuation pages include a compact Goal header. For a Task budget stub, use get_task_failure with its ID.",
     schema(
       {
         id: idSchema,
@@ -781,7 +781,7 @@ function actionIntent(input: Record<string, unknown>) {
  * and answer a question using the host's status fields.
  */
 function v2TaskSummary(store: OrchestratorStore, taskId: string) {
-  const view = store.v2TaskOperatorView(taskId);
+  const view = store.v2TaskOperatorView(taskId, { includeMergeReview: false });
   if (!view) return undefined;
   const { question, wait } = view;
   return {
@@ -792,6 +792,7 @@ function v2TaskSummary(store: OrchestratorStore, taskId: string) {
         waitingFor: wait.waitingFor,
         since: wait.since,
         nextAutomatic: wait.nextAutomatic,
+        ...("deadline" in wait && wait.deadline && { deadline: wait.deadline }),
         ...("prNumber" in wait && wait.prNumber && { prNumber: wait.prNumber }),
         ...("prUrl" in wait && wait.prUrl && { prUrl: wait.prUrl }),
       },

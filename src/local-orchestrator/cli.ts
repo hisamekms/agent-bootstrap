@@ -14,7 +14,11 @@ import {
   goalPrOpenGuidance,
   goalPublishConfirmation,
 } from "../publish/protocol.ts";
-import { taskQuestionAction, taskReviewAction } from "./operator-api.ts";
+import {
+  taskMergeAction,
+  taskQuestionAction,
+  taskReviewAction,
+} from "./operator-api.ts";
 import { GoalPublisher } from "../publish/goals.ts";
 import { githubGh } from "../publish/github-gh.ts";
 import {
@@ -46,6 +50,7 @@ import {
 import { loadConfig, mergeConfig, readLayer } from "../config/layers.ts";
 import { ConfigError } from "../config/messages.ts";
 import {
+  checkWorkplaceText,
   configuredCredentialScanner,
   recordedCredentialScanner,
   type CredentialScanner,
@@ -151,6 +156,8 @@ const usage = `Usage: bun run src/local-orchestrator/cli.ts [--db <path>] [--tar
   inbox [--all] [--json]
   watch
   task-review <taskId> <approve|withdraw|accept-merged|close-as-withdrawn|approve-checks|reject-checks>
+  task-review <taskId> approve --merge <squash|merge>
+  task-merge <taskId> <squash|merge>
   task-review <taskId> revise --note-file <path>
   task-resume <taskId>
   task-answer <taskId>
@@ -186,6 +193,7 @@ type Command =
   | AnalysisCommand
   | { kind: "proposals"; status?: ProposalStatus }
   | { kind: "show"; id: string }
+  | { kind: "task-merge"; id: string; method: "squash" | "merge" | "rebase" }
   | { kind: "task-resume" | "task-answer"; id: string }
   | { kind: "goal-clear-boundary-hold"; id: string }
   | {
@@ -200,6 +208,7 @@ type Command =
         | "approve-checks"
         | "reject-checks";
       noteFile?: string;
+      merge?: "squash" | "merge" | "rebase";
     }
   | {
       kind:
@@ -320,6 +329,14 @@ function parseCommand([kind, ...args]: readonly string[]): Command {
       if (args.length === 2 && args[0] === "--status")
         return { kind, status: oneOf(args[1], statuses) };
       break;
+    case "task-merge":
+      if (args.length === 2)
+        return {
+          kind,
+          id: identifier(args[0]),
+          method: oneOf(args[1], mergeMethods),
+        };
+      break;
     case "task-review": {
       const action = oneOf(args[1], [
         "approve",
@@ -330,6 +347,13 @@ function parseCommand([kind, ...args]: readonly string[]): Command {
         "approve-checks",
         "reject-checks",
       ] as const);
+      if (action === "approve" && args.length === 4 && args[2] === "--merge")
+        return {
+          kind,
+          id: identifier(args[0]),
+          action,
+          merge: oneOf(args[3], mergeMethods),
+        };
       if (action === "revise") {
         if (args.length !== 4 || args[2] !== "--note-file" || !args[3]) break;
       } else if (args.length !== 2) break;
@@ -845,13 +869,59 @@ async function execute(
       await writeCheckedJson(reply.result);
       return 0;
     }
+    case "task-merge": {
+      if (command.method === "rebase")
+        return refuse(io, "merge-method-unsupported");
+      const state = store.v2TaskOperatorView(command.id);
+      if (!state) return refuse(io, "not-found");
+      const { merge } = state;
+      if (
+        !merge?.reviewDigest ||
+        (!merge.authorized && !merge.actions?.[command.method])
+      )
+        return refuse(io, "invalid-transition");
+      const preview = {
+        id: state.taskId,
+        revision: state.revision,
+        method: command.method,
+        humanReviewPaths: merge.humanReviewPaths,
+        protectedPaths: merge.protectedPaths,
+        reviewDigest: merge.reviewDigest,
+      };
+      await checkWorkplaceText(scan, JSON.stringify(preview));
+      writeJson(io, preview, false);
+      const phrase = `task-merge ${state.taskId} ${state.revision} ${command.method}`;
+      if ((await io.prompt(`Type "${phrase}" to confirm: `)) !== phrase)
+        return refuse(io, "Confirmation did not match. Operation cancelled.");
+      const reply = taskMergeAction(
+        store,
+        {
+          id: state.taskId,
+          revision: state.revision,
+          method: command.method,
+          reviewDigest: merge.reviewDigest,
+        },
+        "cli",
+      );
+      if ("error" in reply) return refuse(io, reply.error.code);
+      await writeCheckedJson(reply.result);
+      return 0;
+    }
     case "task-review":
     case "task-resume": {
       const state = store.v2TaskOperatorView(command.id);
       if (!state) return refuse(io, "not-found");
       const action = command.kind === "task-review" ? command.action : "resume";
+      const merge = command.kind === "task-review" ? command.merge : undefined;
+      if (merge === "rebase") return refuse(io, "merge-method-unsupported");
+      const reviewDigest = merge ? state.merge?.reviewDigest : undefined;
+      if (merge && !reviewDigest) return refuse(io, "invalid-transition");
       const { checkApproval } = state;
-      if (checkApproval) {
+      if (merge) {
+        const preview = { action, ...state, mergeMethod: merge };
+        await checkWorkplaceText(scan, JSON.stringify(preview));
+        writeJson(io, preview, false);
+      } else if (checkApproval) {
         const { inputPatch, ...evidence } = checkApproval;
         const preview = { action, ...state };
         await scan?.(JSON.stringify(preview));
@@ -882,7 +952,7 @@ async function execute(
           }),
         });
       }
-      const phrase = `task-${action} ${command.id} ${state.revision}`;
+      const phrase = `task-${action} ${command.id} ${state.revision}${merge ? ` --merge ${merge}` : ""}`;
       if ((await io.prompt(`Type "${phrase}" to confirm: `)) !== phrase)
         return refuse(io, "Confirmation did not match. Operation cancelled.");
       let note: string | undefined;
@@ -909,6 +979,7 @@ async function execute(
           revision: state.revision,
           action,
           ...(note !== undefined && { note }),
+          ...(merge && { merge, reviewDigest }),
         },
         "cli",
         scan,
@@ -1414,6 +1485,7 @@ export async function runCli(
       "reconcile",
       "retry-task",
       "task-review",
+      "task-merge",
       "task-resume",
       "task-answer",
       "goal-clear-boundary-hold",
@@ -1530,16 +1602,21 @@ export async function runCli(
         });
       store.configureV2MergeVersions(
         () => {
-          if (!config.verification) return { checkVersion: null };
+          const { verification } = loadConfig(
+            env,
+            target?.configDirectory,
+          ).config;
+          if (!verification) return { checkVersion: null };
           const verificationVersion = v2VerificationDigest(
-            configuredVerification(config.verification),
+            configuredVerification(verification),
           );
           return {
             checkVersion: verificationVersion,
             verificationVersion,
           };
         },
-        () => publishConfig?.autoMerge,
+        () =>
+          loadConfig(env, target?.configDirectory).config.publish?.autoMerge,
       );
       const language = config.language?.output;
       const source = sources["language.output"];

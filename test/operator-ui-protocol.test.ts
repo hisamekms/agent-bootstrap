@@ -1451,3 +1451,96 @@ test("Workplace project instruction protocol validates versioned text and stale 
   assert.partialDeepStrictEqual(cleared, { version: 2, bytes: 0, text: "" });
   assert.equal(validProjectInstructions(get, cleared), true);
 });
+
+test("Task merge protocol validates authorization receipts and inbox actions", () => {
+  assert.equal(
+    validTaskChanges("task.merge", { queued: true, revision: 7 }),
+    true,
+  );
+  for (const invalid of [
+    { queued: false, revision: 7 },
+    { queued: true, revision: -1 },
+    { queued: true, revision: 7, method: "squash" },
+  ]) {
+    assert.equal(validTaskChanges("task.merge", invalid), false);
+  }
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "task-G1-4" });
+  const at = "2026-12-08T00:00:00.000Z";
+  const workflow = {
+    ...task.workflow!,
+    merge: {
+      authorized: true,
+      trigger: "human",
+      method: "squash",
+      reviewDigest: "a".repeat(64),
+      lastPrecheck: { at, matched: true },
+      remoteEnforcement: "strict",
+    },
+    wait: { waitingFor: "remote-checks", deadline: at },
+  };
+  assert.equal(validTaskChanges("task.get", { ...task, workflow }), true);
+  assert.equal(
+    validTaskChanges("task.get", {
+      ...task,
+      workflow: { ...workflow, merge: { ...workflow.merge, method: "rebase" } },
+    }),
+    false,
+  );
+  assert.equal(
+    validTaskChanges("task.get", {
+      ...task,
+      workflow: { ...workflow, wait: { waitingFor: "remote-checks" } },
+    }),
+    false,
+  );
+  assert.equal(
+    validTaskChanges("task.get", {
+      ...task,
+      workflow: {
+        ...workflow,
+        wait: { waitingFor: "merge-fence", deadline: at },
+      },
+    }),
+    true,
+  );
+  assert.equal(
+    validTaskChanges("task.get", {
+      ...task,
+      workflow: { ...workflow, wait: { waitingFor: "merge-fence" } },
+    }),
+    false,
+  );
+  assert.equal(
+    validTaskChanges("task.get", {
+      ...task,
+      workflow: {
+        ...workflow,
+        merge: { ...workflow.merge, reviewDigest: "invalid" },
+      },
+    }),
+    false,
+  );
+  const actions = { squash: true, merge: true };
+  assert.equal(
+    validTaskChanges("inbox.list", [
+      {
+        kind: "task-v2-merge",
+        taskMerge: { revision: 7, actions },
+      },
+    ]),
+    true,
+  );
+  assert.equal(
+    validTaskChanges("inbox.list", [
+      {
+        kind: "task-v2-merge",
+        taskMerge: { revision: 7, actions: { rebase: true } },
+      },
+    ]),
+    false,
+  );
+});

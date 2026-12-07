@@ -1047,23 +1047,46 @@ Executor questions.
 
 ## Merge a v2 Task PR
 
-Workplace adds a review item to the inbox when the Task's PR is ready for
-human review. Open the PR and review the changes. Approve the current
-revision with `agent-bootstrap task-review <ref> approve` or use
-`agent-bootstrap task-review <ref> revise --note-file <path>` to request changes.
-API callers use `task.review` for either action. Both actions clear the review
-item. Approval moves the Task to `merge-queue`.
+Workplace adds a review item to the inbox when the Task's PR is ready. Open
+the PR and review the changes. To approve the revision and authorize the host
+to merge it, choose **承認してマージ** in Workplace or run
+`agent-bootstrap task-review <ref> approve --merge squash`. Use `merge` in
+place of `squash` to request a merge commit. API clients send `task.review`
+with `action: "approve"`, the chosen `merge` method, and the `reviewDigest`
+from `task.get`.
 
-If main has moved, the host rebases first, then repeats verification and
-review on the rebased candidate. The inbox adds a merge item when the host
-records readiness for the current revision. Confirm `workflow.wait.waitingFor:
-"human-merge"` in Task detail, then open the linked PR in GitHub and squash
-merge it yourself.
-Keep the reviewed PR head unchanged.
+Use **承認のみ** or `agent-bootstrap task-review <ref> approve` to approve
+without authorizing the host to merge. Wait for `human-merge` and use
+`agent-bootstrap task-merge <ref> squash` or `task.merge` with the current
+revision, chosen method, and `reviewDigest` from `task.get`. Workplace and
+the CLI display the matched human-review and protected paths before confirmation. The same inbox item links to
+GitHub if you prefer to merge directly there. Keep the reviewed head
+unchanged and confirm the base is current before merging on GitHub. To
+request changes from the review stage, use
+`agent-bootstrap task-review <ref> revise --note-file <path>`.
 
-The host checks for the merge within seconds and moves the Task to
-`done` when it verifies the merge. The Planner replans once the batch
-is terminal. The Goal stays active while the Planner replans.
+If main moves, the host rebases the candidate and repeats verification and
+both reviews. A change to Check or review evidence also invalidates approval
+and restarts the relevant stage. A host-authorized Task shows `host-merge`
+or `remote-checks` with a deadline while GitHub blocks it. A sibling awaiting
+the outcome of another merge on the same base shows `merge-fence` with a
+deadline. After investigating a merge hold, use `task-resume <ref>` for a
+fresh retry window. If GitHub refuses the merge method, resume and authorize
+the other method. An accepted request can still complete on GitHub after
+`merge-unconfirmed`, so it continues to fence that base until the host
+observes the merge or the PR closes. A request whose outcome is unknown,
+such as one that failed without a recognized reason, also keeps the fence.
+The Task neither rebases nor sends again until GitHub shows the PR merged
+or closed, or a fresh read shows the PR still open and proves that the
+request did not merge: the PR is at the same head while main still equals
+the base, the PR is at a different head (GitHub only merges the expected
+head), or the PR is still open at the same head ten minutes after the
+request. Closing or merging the PR also clears an unknown outcome. After
+`merge-unconfirmed`, check the PR on GitHub. If it merged, resume to record
+completion. To stop the merge, withdraw the Task or close the PR.
+
+After verifying the merge, Workplace marks the Task `done`. The Goal stays
+active while the Planner replans after the batch is terminal.
 
 ## Set Task pacing in Workflow v2
 
@@ -1076,11 +1099,12 @@ older binary uses a limit of 1 in registration order, so a later started
 Task in a batch pauses until earlier Tasks finish or the binary is
 upgraded.
 
-Sibling PRs in a batch are each checked against their own base. Until PR 7
-adds a pre-merge check, keep GitHub's **Require branches to be up to date
-before merging** setting enabled for main to account for changes from
-sibling PRs. Task and recovery budgets are spent per Task, so total Goal
-spend can grow with `goalConcurrency`.
+Sibling PRs in a batch are checked against their own base. The host sends
+one merge request per base branch per cycle and waits for a fresh main after
+a sibling merge. Until PR 7b, a direct GitHub merge in the same cycle as a
+host merge relies on GitHub to enforce base freshness. Enable GitHub's
+**Require branches to be up to date before merging** setting to enforce it. Task and recovery budgets are spent per Task, so total
+Goal spend can grow with `goalConcurrency`.
 
 Set `pacing.maxWaitMs` to 0–86,400,000 ms (default 3,600,000) to cap a Task's
 wait for an already-started Task. Set it to 0 to start immediately and record
@@ -2203,10 +2227,11 @@ notice says so, and a grant recorded by an earlier v1 session does not
 list or allow the recovery tools. For a v2 Goal, `get_goal` always includes
 `progress` and adds a `v2` field to each Task with its stage, hold reason,
 wait (what it waits for, since when, and the next automatic event), and
-Executor question status. A merge-ready Task waits for `human-merge`,
-includes the PR number and link when available, and has a null `nextAutomatic`.
-While the host verifies merge readiness, the Task waits for `merge-queue` with
-`merge-queue-check` as the next automatic event. The Concierge uses the
+Executor question status. An approved Task awaiting merge authorization shows `human-merge`, includes
+the PR number and link when available, and has a null `nextAutomatic`. An
+authorized Task shows `host-merge` or `remote-checks`. While the host verifies
+merge readiness, the Task waits for `merge-queue` with `merge-queue-check` as
+the next automatic event. The Concierge uses the
 host's wait fields and directs the Operator to Workplace for question,
 answer, or escalation text. `get_inbox` can surface `task-v2-review` and
 `task-v2-merge` with the PR number, link when available, and operator guidance.
@@ -2572,9 +2597,9 @@ rules changed. A change to the review rules before AI review also reruns the
 gates. If the candidate still requires CheckApproval, the operator approves
 the new binding before the gates run.
 
-After upgrading to this Check Runner release, v2 Tasks already in the merge
-queue may move to an `approval-stale` hold. Resume the Task to refresh its
-evidence and review.
+The publisher records an invalidated approval and restarts the relevant
+stage when a v2 Task is already in the merge queue. Resume a legacy
+`approval-stale` hold to refresh its evidence and review.
 
 Workflow v2 requires every verification-VM gate to declare a nonempty `inputs` list, including
 its launcher scripts and test selection. Undeclared callees, including

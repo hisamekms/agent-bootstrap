@@ -1155,6 +1155,21 @@ export function createPreviewMethods(
     checkDigest: null,
     revision: 0,
     updatedAt: minutesAgo(2),
+    wait: {
+      waitingFor: "human-review",
+      since: minutesAgo(2),
+      lastProgressAt: minutesAgo(2),
+      nextAutomatic: null,
+      prNumber: 19,
+      prUrl: "https://github.com/example/workplace/pull/19",
+    },
+    merge: {
+      authorized: false,
+      defaultMethod: "squash",
+      reviewDigest: "a".repeat(64),
+      humanReviewPaths: ["src/config.ts"],
+      protectedPaths: ["AGENTS.md"],
+    },
   };
   const mergedUnboundTask = task(
     main,
@@ -1178,6 +1193,8 @@ export function createPreviewMethods(
       detail: "approval-not-bound",
     },
   };
+  delete mergedUnboundTask.workflow.wait;
+  delete mergedUnboundTask.workflow.merge;
   const tasks = [
     stoppedTask,
     scopeStoppedTask,
@@ -2750,6 +2767,37 @@ export function createPreviewMethods(
     "decision.history": ({ limit = 20 }) => history.slice(0, limit),
     "inbox.list": ({ includeResolved }) => [
       ...pullRequestRows(),
+      ...tasks.flatMap((entry): PanelInboxItem[] => {
+        const workflow = entry.workflow;
+        if (!workflow?.wait || workflow.wait.waitingFor !== "human-merge")
+          return [];
+        const { prNumber, prUrl } = workflow.wait;
+        return [
+          {
+            id: `task-v2-merge:${entry.id}:${workflow.revision}`,
+            kind: "task-v2-merge",
+            weight: "action",
+            title: `Task ${entry.ref} のマージを承認してください`,
+            next: "GitHub でのマージも可能です。",
+            subject: {
+              taskId: entry.id,
+              taskRef: entry.ref,
+              goalId: entry.goalId,
+              goalRef: entry.goalRef,
+            },
+            state: "open",
+            at: workflow.updatedAt,
+            ...(prNumber && { prNumber }),
+            ...(prUrl && { prUrl }),
+            ...(workflow.merge?.actions && {
+              taskMerge: {
+                revision: workflow.revision,
+                actions: workflow.merge.actions,
+              },
+            }),
+          },
+        ];
+      }),
       ...rows.filter(({ state }) => includeResolved || state !== "resolved"),
     ],
     "inbox.subscribe": () => ({ subscribed: true }),
@@ -2889,8 +2937,66 @@ export function createPreviewMethods(
     },
     "activity.get": activity,
     "activity.subscribe": () => ({ subscribed: true }),
+    "task.merge": (params) => {
+      const input = fields(params, [
+        "id",
+        "revision",
+        "method",
+        "reviewDigest",
+      ]);
+      const id = identifier(input.id);
+      const revision = integer(input.revision, 0, Number.MAX_SAFE_INTEGER);
+      if (input.method === "rebase")
+        throw new PreviewError("merge-method-unsupported");
+      const method = oneOf(input.method, ["squash", "merge"] as const);
+      const entry = find(tasks, id);
+      const current = entry.workflow;
+      if (
+        !current ||
+        current.revision !== revision ||
+        current.stage !== "merge-queue" ||
+        current.holdReason
+      )
+        throw new PreviewError("invalid-transition");
+      if (
+        typeof input.reviewDigest !== "string" ||
+        !/^[a-f0-9]{64}$/.test(input.reviewDigest)
+      )
+        throw new PreviewError("invalid-params");
+      if (input.reviewDigest !== current.merge?.reviewDigest)
+        throw new PreviewError("confirmation-mismatch");
+      if (current.merge.authorized && current.merge.method === method)
+        return { queued: true, revision };
+      if (current.merge.authorized && !current.merge.actions?.[method])
+        throw new PreviewError("merge-in-flight");
+      if (!current.merge?.actions?.[method])
+        throw new PreviewError("invalid-transition");
+      const updatedAt = new Date().toISOString();
+      entry.workflow = {
+        ...current,
+        updatedAt,
+        revision: revision + 1,
+        merge: { ...current.merge, authorized: true, trigger: "human", method },
+        wait: {
+          ...current.wait,
+          waitingFor: "host-merge",
+          nextAutomatic: "host-merge",
+          since: updatedAt,
+          lastProgressAt: updatedAt,
+        },
+      };
+      changed();
+      return { queued: true, revision: revision + 1 };
+    },
     "task.review": (params) => {
-      const input = fields(params, ["id", "revision", "action", "note"]);
+      const input = fields(params, [
+        "id",
+        "revision",
+        "action",
+        "note",
+        "merge",
+        "reviewDigest",
+      ]);
       const id = identifier(input.id);
       const revision = integer(input.revision, 0, Number.MAX_SAFE_INTEGER);
       const action = oneOf(input.action, [
@@ -2901,6 +3007,21 @@ export function createPreviewMethods(
         "accept-merged",
         "close-as-withdrawn",
       ]);
+      if (input.merge !== undefined && action !== "approve")
+        throw new PreviewError("invalid-params");
+      if (input.merge === "rebase")
+        throw new PreviewError("merge-method-unsupported");
+      const merge =
+        input.merge === undefined
+          ? undefined
+          : oneOf(input.merge, ["squash", "merge"] as const);
+      if (
+        merge
+          ? typeof input.reviewDigest !== "string" ||
+            !/^[a-f0-9]{64}$/.test(input.reviewDigest)
+          : input.reviewDigest !== undefined
+      )
+        throw new PreviewError("invalid-params");
       if (action === "revise") {
         try {
           if (!validateRetryNote(input.note))
@@ -2934,12 +3055,32 @@ export function createPreviewMethods(
         revision: revision + 1,
         updatedAt: new Date().toISOString(),
       };
-      if (action === "approve") next.stage = "merge-queue";
+      if (action === "approve") {
+        next.stage = "merge-queue";
+        if (merge && input.reviewDigest !== current.merge?.reviewDigest)
+          throw new PreviewError("confirmation-mismatch");
+        next.merge = {
+          ...current.merge,
+          defaultMethod: current.merge?.defaultMethod ?? "squash",
+          authorized: !!merge,
+          actions: { squash: true, merge: true },
+          ...(merge && { trigger: "human", method: merge }),
+        };
+        next.wait = {
+          ...current.wait,
+          waitingFor: merge ? "host-merge" : "human-merge",
+          nextAutomatic: merge ? "host-merge" : null,
+          since: next.updatedAt,
+          lastProgressAt: next.updatedAt,
+        };
+      }
       if (action === "revise") {
         next.stage = "implement";
         next.journalAttempt++;
         next.roundTrips++;
         next.candidateCommit = next.candidateDigest = next.patchId = null;
+        delete next.wait;
+        delete next.merge;
       }
       if (action === "withdraw") next.holdReason = "withdraw-pending";
       if (action === "resume" || resolvingMerge) next.holdReason = null;

@@ -100,6 +100,13 @@ export function accountRecoveryAttempt(
 const fixedStops = {
   "approval-inputs-unavailable": "human-only",
   "approval-stale": "human-only",
+  "merge-blocked": "human-only",
+  "merge-unconfirmed": "human-only",
+  "merge-rejected": "human-only",
+  "merge-method-not-allowed": "human-only",
+  "remote-checks-failed": "human-only",
+  "remote-merge-queue": "human-only",
+  "pr-retargeted": "human-only",
   "auth-required": "human-only",
   "authentication-failed": "human-only",
   "auto-merge-enabled": "human-only",
