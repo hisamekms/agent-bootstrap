@@ -180,6 +180,10 @@ test("every Goal turn reason maps an active Goal without a next action", () => {
     ],
     decomposing: [{ owner: "ai", reason: { kind: "decomposing" } }, "ai"],
     planning: [{ owner: "ai", reason: { kind: "planning" } }, "ai"],
+    "task-held": [
+      { owner: "human", reason: { kind: "task-held", count: 1 } },
+      "yours",
+    ],
     running: [
       {
         owner: "ai",
@@ -290,6 +294,17 @@ test("Task stages distinguish runs, host blocks, and human decisions", () => {
     const [status, expected] = stages[stage];
     assert.equal(taskWorkState({ stage, status }, taskFacts), expected, stage);
   }
+  assert.equal(
+    taskWorkState(
+      {
+        stage: "running",
+        status: "running",
+        workflowHoldReason: "needs-scope",
+      },
+      { ...taskFacts, running: true },
+    ),
+    "yours",
+  );
   for (const stage of ["awaiting-host-check", "awaiting-integration"] as const)
     assert.equal(
       taskWorkState(

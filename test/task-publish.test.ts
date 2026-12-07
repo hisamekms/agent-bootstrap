@@ -10,6 +10,25 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { taskReviewAction } from "../src/local-orchestrator/operator-api.ts";
+import {
+  conciergeInbox,
+  projectInbox,
+} from "../src/local-orchestrator/inbox.ts";
+import {
+  aiPending,
+  goalListGroup,
+  isPendingDecision,
+} from "../src/local-orchestrator/operator-attention.ts";
+import {
+  operatorGoal,
+  operatorGoalList,
+  operatorInbox,
+  operatorProblems,
+  operatorTask,
+  operatorTaskList,
+} from "../src/local-orchestrator/operator-read.ts";
+import { classify } from "../src/operator-ui/push/notifier.ts";
+import { taskWorkState } from "../src/operator-ui/web/work-state.ts";
 import { runCli } from "../src/local-orchestrator/cli.ts";
 import {
   ensurePrivateRepository,
@@ -337,7 +356,27 @@ function fixture() {
 
 test("Task publication audits each mutation, includes review evidence, and completes the Goal after a human merge", async () => {
   using f = fixture();
+  f.store.configureGoalPublishing({ enabled: true, autoMerge: "squash" });
+  f.store.setGoalAutoMerge(
+    f.goalId,
+    "squash",
+    f.store.goalAutoMergeConfirmations(f.goalId).squash,
+    "cli",
+  );
+  const source = { store: f.store, target: "test" };
+  const taskWaits = () =>
+    operatorInbox(f.store, projectInbox(source)).filter(
+      ({ kind }) => kind === "task-v2-review" || kind === "task-v2-merge",
+    );
+  const goalRow = () =>
+    operatorGoalList(f.store).find(({ id }) => id === f.goalId)!;
+  assert.equal(goalRow().progress.running, 1);
   f.ready();
+  assert.deepEqual(taskWaits(), []);
+  assert.equal(
+    f.store.v2TaskOperatorView(f.taskId)?.wait?.waitingFor,
+    "publisher",
+  );
   const publisher = f.publisher();
   await publisher.tick();
   assert.deepEqual(f.mutations, ["export", "push", "create-pr"]);
@@ -348,6 +387,57 @@ test("Task publication audits each mutation, includes review evidence, and compl
   );
   assert.equal(f.stage().prNumber, prIdentity.number);
   assert.equal(f.stage().stage, "human-review");
+  const [review] = taskWaits();
+  assert.ok(review);
+  assert.partialDeepStrictEqual(review, {
+    id: `task-v2-review:${f.taskId}:${f.stage().revision}`,
+    kind: "task-v2-review",
+    title: `Task ${review.subject.taskRef} のレビュー待ち (PR #${prIdentity.number})`,
+    at: f.stage().updatedAt,
+    prNumber: prIdentity.number,
+    prUrl: prIdentity.url,
+    weight: "action",
+  });
+  assert.ok(
+    review.next.includes(
+      `agent-bootstrap task-review ${review.subject.taskRef} approve`,
+    ),
+  );
+  assert.ok(
+    review.next.includes(
+      `agent-bootstrap task-review ${review.subject.taskRef} revise --note-file <path>`,
+    ),
+  );
+  assert.match(review.next, /API.*task\.review/);
+  const taskSummary = {
+    status: "awaiting-integration",
+    stage: "awaiting-integration",
+    workflowStage: "human-review",
+    workflowHoldReason: null,
+  };
+  assert.partialDeepStrictEqual(operatorTask(f.store, f.taskId), taskSummary);
+  assert.partialDeepStrictEqual(
+    operatorTaskList(f.store, f.goalId)?.[0],
+    taskSummary,
+  );
+  assert.partialDeepStrictEqual(
+    operatorGoal(f.store, f.goalId)?.tasks[0],
+    taskSummary,
+  );
+  assert.ok(!f.store.activityRows().some(({ taskId }) => taskId === f.taskId));
+  assert.equal(f.store.getTask(f.taskId)?.status, "registered");
+  assert.deepEqual(goalRow().progress, {
+    total: 1,
+    done: 0,
+    failed: 0,
+    running: 0,
+    awaitingIntegration: 1,
+  });
+  assert.partialDeepStrictEqual(goalRow().publish, {
+    autoMerge: "off",
+    taskPullRequests: true,
+  });
+  assert.equal(f.store.goalAutoMerge(f.goalId).method, "squash");
   assert.deepEqual(
     await taskReviewAction(
       f.store,
@@ -371,9 +461,48 @@ test("Task publication audits each mutation, includes review evidence, and compl
     );
   f.action("approve");
   assert.equal(f.stage().stage, "merge-queue");
+  assert.deepEqual(taskWaits(), []);
   assert.equal(f.store.v2TaskOperatorView(f.taskId)?.mergeReady, false);
+  assert.partialDeepStrictEqual(f.store.v2TaskOperatorView(f.taskId)?.wait, {
+    waitingFor: "merge-queue",
+    nextAutomatic: "merge-queue-check",
+  });
   await publisher.tick();
   assert.equal(f.store.v2TaskOperatorView(f.taskId)?.mergeReady, true);
+  assert.partialDeepStrictEqual(f.store.v2TaskOperatorView(f.taskId)?.wait, {
+    waitingFor: "human-merge",
+    nextAutomatic: null,
+    prNumber: prIdentity.number,
+    prUrl: prIdentity.url,
+  });
+  const [mergeWait] = taskWaits();
+  assert.ok(mergeWait);
+  assert.partialDeepStrictEqual(mergeWait, {
+    id: `task-v2-merge:${f.taskId}:${f.stage().revision}`,
+    kind: "task-v2-merge",
+    title: `Task ${mergeWait.subject.taskRef} の PR #${prIdentity.number} を GitHub でマージしてください`,
+    at: f.stage().updatedAt,
+    prNumber: prIdentity.number,
+    prUrl: prIdentity.url,
+    weight: "action",
+  });
+  for (const item of [review, mergeWait]) {
+    assert.equal(isPendingDecision(item), true);
+    assert.equal(aiPending(item), false);
+    assert.equal(classify(item), "decision");
+  }
+  assert.ok(
+    conciergeInbox(source).some(
+      (item) =>
+        item.id === mergeWait.id &&
+        "prNumber" in item &&
+        item.prNumber === prIdentity.number &&
+        item.prUrl === prIdentity.url,
+    ),
+  );
+  assert.ok(
+    !operatorProblems(f.store).some(({ taskId }) => taskId === f.taskId),
+  );
   assert.partialDeepStrictEqual(
     f.events().find(({ kind }) => kind === "task.operator-action")?.data,
     {
@@ -387,12 +516,24 @@ test("Task publication audits each mutation, includes review evidence, and compl
   assert.equal(f.stage().stage, "done");
   assert.equal(f.store.getTask(f.taskId)?.status, "succeeded");
   assert.equal(f.store.getGoal(f.goalId)?.status, "active");
+  assert.deepEqual(taskWaits(), []);
+  const goalDuringReplan = goalRow();
+  assert.deepEqual(goalDuringReplan.turn, {
+    owner: "ai",
+    reason: { kind: "planning" },
+  });
+  assert.equal(goalDuringReplan.nextAction, undefined);
+  assert.equal(goalListGroup(goalDuringReplan), "ai");
   const turn = f.store.nextGoalPlanningTurn()!;
   await planGoal(
     f.store,
     async () => mergedHead,
     {
       async run({ request, executionId }) {
+        assert.deepEqual(goalRow().turn, {
+          owner: "ai",
+          reason: { kind: "planning" },
+        });
         const merge = request.evidence.find(({ kind }) => kind === "merged-pr");
         assert.ok(merge, "the Publisher's own bound merge event is evidence");
         return {
@@ -420,6 +561,18 @@ test("Task publication audits each mutation, includes review evidence, and compl
     () => true,
   );
   assert.equal(f.store.getGoal(f.goalId)?.status, "done");
+  assert.deepEqual(goalRow().turn, {
+    owner: "done",
+    reason: { kind: "completed" },
+  });
+  const completed = projectInbox(source).find(
+    ({ kind }) => kind === "goal-completed",
+  );
+  const completion = f.store
+    .listEvents({ subjectId: f.goalId, limit: 50 })
+    .find(({ kind }) => kind === "goal.v2-completed");
+  assert.ok(completion);
+  assert.equal(completed?.at, completion.at);
   assert.ok(
     f
       .events()
@@ -512,6 +665,169 @@ test("merge success before restart advances local state without a remote mutatio
   assert.equal(reopened.store.v2Task(f.taskId)?.stage, "done");
   assert.deepEqual(f.mutations, before);
 });
+
+test("a held v2 Goal between batches is not shown as planning", async () => {
+  using f = fixture();
+  f.ready();
+  await f.publisher().tick();
+  f.action("approve");
+  await f.publisher().tick();
+  f.merge();
+  await f.publisher().tick();
+  assert.equal(f.stage().stage, "done");
+  const turn = () =>
+    operatorGoalList(f.store).find(({ id }) => id === f.goalId)!.turn;
+  assert.deepEqual(turn(), { owner: "ai", reason: { kind: "planning" } });
+  f.store.workflowWrite((_db, audit) => {
+    audit.append("goal.v2-held", "goal", f.goalId, {
+      reason: "invalid-answer",
+    });
+  });
+  assert.notDeepEqual(turn(), { owner: "ai", reason: { kind: "planning" } });
+  assert.notEqual(turn().owner, "done");
+  f.store.workflowWrite((_db, audit) => {
+    audit.append("goal.v2-held", "goal", f.goalId, {
+      reason: "credential-leak",
+    });
+  });
+  assert.equal(
+    f.store.editHumanGoalNote(
+      f.goalId,
+      f.store.getGoalNote(f.goalId)!.version,
+      { text: "Add a concrete example.", change: "implementation" },
+      "operator-ui",
+    ),
+    null,
+  );
+  assert.equal(f.store.goalBoundaryHoldReason(f.goalId), "credential-leak");
+  assert.notDeepEqual(turn(), { owner: "ai", reason: { kind: "planning" } });
+});
+
+test("a v2 Task hold gives the Goal to the human in both implementation and review", () => {
+  using f = fixture();
+  f.ready();
+  for (const stage of ["implement", "human-review"] as const) {
+    f.store.transitionV2Task(f.taskId, f.stage().revision, {
+      stage,
+      reason: "fixture-hold",
+      holdReason: "needs-scope",
+    });
+    const goal = operatorGoalList(f.store).find(({ id }) => id === f.goalId)!;
+    assert.partialDeepStrictEqual(goal.progress, {
+      total: 1,
+      running: 0,
+      awaitingIntegration: 0,
+    });
+    assert.deepEqual(goal.turn, {
+      owner: "human",
+      reason: { kind: "task-held", count: 1 },
+    });
+    assert.equal(goalListGroup(goal), "human");
+  }
+});
+
+for (const hold of [
+  "recovery wait",
+  "investigator-replan",
+  "active Investigator",
+] as const)
+  test(`a v2 ${hold} hold stays with the AI in the Goal turn and Task state`, () => {
+    using f = fixture();
+    f.ready();
+    const now = Date.now();
+    f.store.transitionV2Task(f.taskId, f.stage().revision, {
+      stage: "implement",
+      reason: "fixture-hold",
+      holdReason:
+        hold === "investigator-replan" ? "investigator-replan" : "needs-scope",
+      ...(hold === "recovery wait" && {
+        recoveryWait: {
+          startedAtMs: now,
+          stop: {
+            kind: "recoverable",
+            code: "rate-limited",
+            deadlineMs: now + 3_600_000,
+            condition: { kind: "time", retryAtMs: now + 60_000 },
+          },
+        } as never,
+      }),
+    });
+    if (hold === "active Investigator")
+      f.store.workflowWrite((_db, audit) => {
+        audit.append("task.investigator-started", "task", f.taskId, {
+          revision: f.stage().revision,
+          attachment: false,
+        });
+      });
+    assert.equal(f.store.v2HoldOwnedByAi(f.taskId), true);
+    const goal = operatorGoalList(f.store).find(({ id }) => id === f.goalId)!;
+    assert.notEqual(goal.turn.reason.kind, "task-held");
+    const [task] = operatorGoal(f.store, f.goalId)!.tasks;
+    assert.ok(task);
+    assert.equal(
+      taskWorkState(task, {
+        blocked: false,
+        needsDecision: false,
+        running: false,
+      }),
+      "ai",
+    );
+  });
+
+test("inbox merge waits drop only their own item when live versions fail", async () => {
+  using f = fixture();
+  f.ready();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.action("approve");
+  await publisher.tick();
+  const other = f.store.proposeGoal(
+    f.store.getGoal(f.goalId)!.content,
+    operator,
+  );
+  const inbox = () => projectInbox({ store: f.store, target: "test" });
+  const mergeWaitId = `task-v2-merge:${f.taskId}:${f.stage().revision}`;
+  const otherId = `goal-registration:${other.id}`;
+  assert.ok(inbox().some(({ id }) => id === mergeWaitId));
+  f.store.configureV2MergeVersions(
+    () => assert.fail("live merge check definitions are unavailable"),
+    () => "off",
+  );
+  assert.throws(() => f.store.v2TaskOperatorView(f.taskId), {
+    code: "read-failed",
+  });
+  const items = inbox();
+  assert.ok(items.every(({ id }) => id !== mergeWaitId));
+  assert.ok(items.some(({ id }) => id === otherId));
+
+  f.store.transitionV2Task(f.taskId, f.stage().revision, {
+    stage: "merge-queue",
+    reason: "fixture-hold",
+    holdReason: "publish-disabled",
+  });
+  assert.ok(inbox().some(({ kind }) => kind === "task-v2-held"));
+  f.action("resume");
+  const resumed = inbox();
+  assert.ok(resumed.every(({ kind }) => kind !== "task-v2-merge"));
+  assert.ok(resumed.some(({ id }) => id === otherId));
+});
+
+for (const change of ["review rules", "Check configuration"] as const)
+  test(`the inbox merge item disappears after a ${change} change`, async () => {
+    using f = fixture();
+    f.ready();
+    const publisher = f.publisher();
+    await publisher.tick();
+    f.action("approve");
+    await publisher.tick();
+    const mergeWaitId = `task-v2-merge:${f.taskId}:${f.stage().revision}`;
+    const inbox = () => projectInbox({ store: f.store, target: "test" });
+    assert.ok(inbox().some(({ id }) => id === mergeWaitId));
+    if (change === "review rules") f.changeAutoMergeRule("squash");
+    else f.checkVersion("c".repeat(64));
+    assert.equal(f.store.v2TaskOperatorView(f.taskId)?.mergeReady, false);
+    assert.ok(inbox().every(({ kind }) => kind !== "task-v2-merge"));
+  });
 
 test("three clean rebases return to check without a round trip and the third asks the operator", async () => {
   using f = fixture();
@@ -1580,8 +1896,14 @@ test("revise notes only apply to the attempt created by that operator decision",
   using f = fixture();
   f.ready();
   const publisher = f.publisher();
+  const reviewItems = () =>
+    projectInbox({ store: f.store, target: "test" }).filter(
+      ({ kind }) => kind === "task-v2-review",
+    );
   await publisher.tick();
+  assert.equal(reviewItems().length, 1);
   f.action("revise", "Only for attempt one");
+  assert.deepEqual(reviewItems(), []);
   assert.equal(f.store.v2OperatorNote(f.taskId), "Only for attempt one");
   f.store.transitionV2Task(f.taskId, f.stage().revision, {
     stage: "implement",

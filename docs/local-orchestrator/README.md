@@ -28,9 +28,12 @@ Workplace publishes one PR per Task after verification and AI review. The
 operator can use `task-review <task> approve`, `task-review <task> revise --note-file <path>`,
 or `task-review <task> withdraw` in a terminal. `task-resume <task>` retries a
 held Task. Workplace clients can use `task.review` with the Task revision from
-`task.get`. The operator must merge on GitHub. Wait for `workflow.mergeReady`
-in `show <task>` or `task.get` before merging. That field records that Workplace
-saw the matching PR open on the current base after operator approval.
+`task.get`. The review inbox item appears when the PR is ready for review.
+The operator must merge on GitHub. Wait for the merge inbox item or
+`workflow.mergeReady` in `show <task>` or `task.get` before merging. Task
+detail reports `workflow.wait.waitingFor: "human-merge"` and links to the PR
+when its URL is available. That wait records that Workplace saw the matching
+PR open on the current base after operator approval.
 Allow squash merges and/or merge commits in the target GitHub repository.
 Rebase merges can leave a Task on hold because Workplace cannot bind them to
 the approved base and head. We recommend enabling GitHub branch protection's

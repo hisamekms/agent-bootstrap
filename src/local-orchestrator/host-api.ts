@@ -550,7 +550,7 @@ const tools = {
     schema(pageProperties),
   ],
   get_goal: [
-    "Read a registered Goal by ID or ref. In Workflow v2, each Task has a v2 field with its stage, holdReason, wait (waitingFor, since, nextAutomatic) and Executor question status. Fetch any Goal header field marked omitted using its cursor and the same Goal ID. Follow nextCursor if a field reply is truncated. For Tasks, pass tasksPage.nextCursor when tasksPage.truncated is true. Task continuation pages include a compact Goal header. For a Task budget stub, use get_task_failure with its ID.",
+    "Read a registered Goal by ID or ref. In Workflow v2, each Task has a v2 field with its stage, holdReason, wait (waitingFor, since, nextAutomatic) and Executor question status. A human-merge wait gives the PR number and link when available. The operator should merge the Task PR on GitHub. Fetch any Goal header field marked omitted using its cursor and the same Goal ID. Follow nextCursor if a field reply is truncated. For Tasks, pass tasksPage.nextCursor when tasksPage.truncated is true. Task continuation pages include a compact Goal header. For a Task budget stub, use get_task_failure with its ID.",
     schema(
       {
         id: idSchema,
@@ -777,9 +777,8 @@ function actionIntent(input: Record<string, unknown>) {
 
 /**
  * A compact Workflow v2 state for one Task: stage, hold, wait and Executor
- * question status. It carries host codes and times only, never question,
- * answer or escalation text, so the Concierge sends the operator to
- * Workplace to read and answer a question.
+ * question status. The Concierge sends the operator to Workplace to read
+ * and answer a question using the host's status fields.
  */
 function v2TaskSummary(store: OrchestratorStore, taskId: string) {
   const view = store.v2TaskOperatorView(taskId);
@@ -793,6 +792,8 @@ function v2TaskSummary(store: OrchestratorStore, taskId: string) {
         waitingFor: wait.waitingFor,
         since: wait.since,
         nextAutomatic: wait.nextAutomatic,
+        ...("prNumber" in wait && wait.prNumber && { prNumber: wait.prNumber }),
+        ...("prUrl" in wait && wait.prUrl && { prUrl: wait.prUrl }),
       },
     }),
     ...(question && {
@@ -1472,7 +1473,7 @@ function prepareTool(
               decomposition,
               dependencies,
             ),
-            ...(facts.progress.retired && { progress: facts.progress }),
+            ...((v2 || facts.progress.retired) && { progress: facts.progress }),
             pendingIntegrations: store.pendingIntegrations(goal.id),
           },
           tasks.length > 0 ? headerCursor : undefined,

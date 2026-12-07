@@ -174,6 +174,7 @@ function merge(
       step: "observe-merge",
       state: "merged",
       number: 7,
+      destination: { repository: "owner/repo" },
       head: candidate,
       mergeCommit: commit,
       operationId,
@@ -882,6 +883,14 @@ test("A diagnosis replan delivers the Goal note without a Planner session audit"
   const note = f.store.getGoalNote(goalId)!;
   const actor = runner(f.store, async (plan, id) => {
     assert.equal(plan.command.workSession, undefined);
+    const prompt = plan.command.argv.find((arg) =>
+      arg.includes("If the data supports replanning"),
+    );
+    assert.ok(prompt);
+    assert.match(
+      prompt,
+      /The id of merged-pr evidence is a host record ID\. Use it in evidence refs and cite pull requests in prose as PR #<prNumber>\./,
+    );
     assert.ok(
       plan.sandbox.readOnlyFiles?.some(
         ({ path }) => path === "task-diagnosis.json",
@@ -1191,6 +1200,75 @@ test("Planner rejection audits the schema field and rule without the answer text
   await hidden();
   await turn(f.store, async (input) => answer(input, nextTask()));
   await hidden();
+});
+
+test("v2 Planner gets answer limits, labeled PR evidence and same-trigger retry guidance", async () => {
+  using f = fixture();
+  const goalId = register(f.store);
+  const taskId = addTask(f.store, goalId);
+  const evidenceId = merge(f.store, taskId, candidate);
+  const privateText = "model-generated payload ".repeat(20);
+  const prompts: string[] = [];
+  const requests: GoalPlannerInput["request"][] = [];
+  const run: GoalPlanner["run"] = (input) => {
+    const actor = runner(f.store, async (plan, id) => {
+      const prompt = plan.command.argv.find((arg) =>
+        arg.includes("Wait only for a Task"),
+      );
+      assert.ok(prompt);
+      const request = plan.sandbox.readOnlyFiles?.find(
+        ({ path }) => path === "request.json",
+      );
+      assert.ok(request);
+      prompts.push(prompt);
+      requests.push(JSON.parse(Buffer.from(request.bytes).toString("utf8")));
+      const decision =
+        prompts.length === 1
+          ? { ...nextTask(), remaining: [privateText] }
+          : completion("merged-pr", evidenceId);
+      return {
+        id,
+        outcome: "ok",
+        response: Buffer.from(
+          claudeResult({ result: answer(input, decision).answer }),
+        ),
+      };
+    });
+    return actor.runGoalPlanner(input, f.root, () => false);
+  };
+
+  await turn(f.store, run);
+  await turn(f.store, run, async (commit) => commit === candidate, Infinity);
+  assert.equal(prompts.length, 2);
+  for (const prompt of prompts) {
+    assert.match(prompt, /title of at most 256 characters/);
+    assert.match(prompt, /limited to 4096 characters/);
+    assert.match(prompt, /IDs are limited to 256 characters/);
+    assert.match(
+      prompt,
+      /at most 16 tasks, 64 remaining items, and 32 acceptance items per task/,
+    );
+    assert.match(prompt, /Answers over a limit are rejected/);
+    assert.match(prompt, /host record ID.*PR #<prNumber>/);
+    assert.ok(!prompt.includes(privateText));
+  }
+  assert.doesNotMatch(prompts[0]!, /The previous answer/);
+  assert.match(
+    prompts[1]!,
+    /rejected at decision\.remaining\[0\] \(too-long\)/,
+  );
+  assert.equal(requests[0]?.triggerEventId, requests[1]?.triggerEventId);
+  assert.deepEqual(requests[1]?.evidence, [
+    {
+      kind: "merged-pr",
+      id: evidenceId,
+      commit: candidate,
+      head: candidate,
+      taskId,
+      prNumber: 7,
+    },
+  ]);
+  assert.equal(f.store.getGoal(goalId)?.status, "done");
 });
 
 test("an incomplete transcript screen is retried without a hold", async () => {

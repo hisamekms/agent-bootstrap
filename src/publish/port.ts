@@ -49,6 +49,19 @@ export interface PublishDestination {
   branch: string;
 }
 
+export function githubPullRequestUrl(repository: unknown, number: number) {
+  if (
+    typeof repository !== "string" ||
+    !/^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/(?!\.{1,2}$)[A-Za-z0-9_.-]{1,100}$/.test(
+      repository,
+    ) ||
+    !Number.isSafeInteger(number) ||
+    number < 1
+  )
+    return undefined;
+  return `https://github.com/${repository}/pull/${number}`;
+}
+
 export type PublishChecks =
   "none" | "pending" | "failed" | "passed" | "unknown";
 export type PublishCheckState = "pass" | "pending" | "fail";

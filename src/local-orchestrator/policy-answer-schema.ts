@@ -91,7 +91,7 @@ export type TransportSchema =
     }
   | {
       readonly type: "array";
-      readonly description?: string;
+      readonly description: string;
       readonly items: TransportSchema;
       readonly maxItems: number;
     };
@@ -145,9 +145,10 @@ function transportField(
         variants.flatMap((schema) => fieldVariants(schema.items)),
       ),
       maxItems,
-      ...(minItems > 0 && {
-        description: `At least ${minItems} ${minItems === 1 ? "item" : "items"}. Maximum: ${maxItems}.`,
-      }),
+      description:
+        (minItems > 0
+          ? `At least ${minItems} ${minItems === 1 ? "item" : "items"}. `
+          : "") + `Maximum: ${maxItems} ${maxItems === 1 ? "item" : "items"}.`,
     };
   }
   if (

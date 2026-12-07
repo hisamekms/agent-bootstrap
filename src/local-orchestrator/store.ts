@@ -3,7 +3,7 @@ import {
   plannerCreatedTask,
   investigatorOriginalHold,
   replanAuthorized,
-  v2Diagnosis,
+  currentV2Diagnosis,
   v2InvestigatorRun,
 } from "./investigator-store.ts";
 import { DIAGNOSIS_REPLAN_LIMIT, type Diagnosis } from "./investigator.ts";
@@ -216,6 +216,7 @@ import {
   type HostCheckContent,
 } from "./host-checks.ts";
 import {
+  githubPullRequestUrl,
   publishDefaults,
   autoMergeMethods,
   type AutoMerge,
@@ -1546,6 +1547,22 @@ const executionAgentColumns = ["harness", "model"]
 const eventColumns =
   "id, at, kind, subject_kind AS subjectKind, subject_id AS subjectId, session_id AS sessionId, execution_id AS executionId, data";
 
+// A v2 hold the host or the Investigator is still working on: a replan, a
+// recovery wait with an automatic retry, or an unattached Investigator run.
+const v2AiHold = (s: string) => `(${s}.hold_reason = 'investigator-replan'
+  OR coalesce((SELECT json_type(e.data, '$.recoveryWait') FROM events e
+      WHERE e.subject_kind = 'task' AND e.subject_id = ${s}.task_id
+        AND e.kind = 'task.stage-changed' ORDER BY e.rowid DESC LIMIT 1), 'null') = 'object'
+  OR EXISTS (SELECT 1 FROM events started
+      WHERE started.subject_kind = 'task' AND started.subject_id = ${s}.task_id
+        AND started.kind = 'task.investigator-started'
+        AND json_extract(started.data, '$.revision') = ${s}.revision
+        AND NOT coalesce(json_extract(started.data, '$.attachment'), 0)
+        AND NOT EXISTS (SELECT 1 FROM events finished
+          WHERE finished.subject_kind = 'task' AND finished.subject_id = ${s}.task_id
+            AND finished.kind = 'task.investigator-finished'
+            AND json_extract(finished.data, '$.revision') = ${s}.revision)))`;
+
 // The action count and inbox share the same resolution and budget predicates.
 const laterTaskStatus = `EXISTS (
   SELECT 1 FROM events AS later
@@ -2635,13 +2652,19 @@ export class OrchestratorStore {
   v2TaskOperatorView(taskId: string) {
     return this.workflowRead((db) => {
       const state = v2Task(db, this.#taskId(identifier(taskId)));
+      if (!state || goalWorkflow(db, state.goalId) !== "v2") return null;
       const mergedObservation = state && v2HeldMerge(db, state);
       const checkApproval = state && v2CheckApprovalRequest(db, state);
       const recoveryWait = state && v2RecoveryWait(db, state);
       const recoveryUsage = state && v2RecordedRecoveryUsage(db, state.taskId);
       const question = state && executorQuestion(db, state);
       const investigator = state && v2InvestigatorRun(db, state);
-      const diagnosis = state && v2Diagnosis(db, state.taskId);
+      const diagnosis = currentV2Diagnosis(db, state);
+      const humanWait = this.#v2HumanWait(db, state);
+      const mergeReady = humanWait === "human-merge";
+      const prUrl = mergeReady
+        ? this.#v2TaskPullRequestUrl(db, state)
+        : undefined;
       const originalHoldReason =
         state && investigatorOriginalHold(db, state, diagnosis ?? undefined);
       const wait =
@@ -2660,7 +2683,7 @@ export class OrchestratorStore {
           const publish =
             stage === "human-review" &&
             !holdReason &&
-            (!state.prNumber || !v2PublishReady(db, state));
+            humanWait !== "human-review";
           if (
             !planner &&
             !holdReason &&
@@ -2697,10 +2720,7 @@ export class OrchestratorStore {
                       ? "operator-answer"
                       : publish
                         ? "publisher"
-                        : (holdReason ??
-                          (stage === "human-review"
-                            ? "human-review"
-                            : "merge-queue")),
+                        : (holdReason ?? humanWait ?? "merge-queue"),
             nextAutomatic: recoveryWait
               ? recovery?.kind === "time"
                 ? new Date(recovery.retryAtMs).toISOString()
@@ -2711,9 +2731,14 @@ export class OrchestratorStore {
                   : "planner-turn"
                 : publish
                   ? "publish-task-pr"
-                  : stage === "merge-queue" && !holdReason
+                  : stage === "merge-queue" && !holdReason && !mergeReady
                     ? "merge-queue-check"
                     : null,
+            ...(mergeReady &&
+              state.prNumber && {
+                prNumber: state.prNumber,
+                ...(prUrl && { prUrl }),
+              }),
           };
         })();
       return (
@@ -2753,15 +2778,89 @@ export class OrchestratorStore {
             },
           }),
           ...(recoveryUsage && { recoveryUsage }),
-          ...(state.stage === "merge-queue" && {
-            mergeReady:
-              !state.holdReason &&
-              v2MergeApproval(db, state, this.v2MergeVersions(state))?.ready ===
-                1,
-          }),
+          ...(state.stage === "merge-queue" && { mergeReady }),
         }
       );
     });
+  }
+
+  #v2HumanWait(db: Connection, state: V2Task) {
+    if (state.holdReason || !state.prNumber) return undefined;
+    if (state.stage === "human-review" && v2PublishReady(db, state))
+      return "human-review";
+    if (
+      state.stage === "merge-queue" &&
+      v2MergeApproval(db, state, this.v2MergeVersions(state))?.ready === 1
+    )
+      return "human-merge";
+  }
+
+  /** Whether the current v2 hold is still the host's or Investigator's to resolve. */
+  v2HoldOwnedByAi(taskId: string) {
+    return this.workflowRead(
+      (db) =>
+        !!db
+          .query(
+            `SELECT 1 FROM task_stages s WHERE s.task_id = ?
+               AND s.hold_reason IS NOT NULL AND ${v2AiHold("s")}`,
+          )
+          .get(taskId),
+    );
+  }
+
+  #v2InboxMergeReady(db: Connection, state: V2Task) {
+    // The publisher guards the merge-ready write by revision. The stage
+    // journal marks which revision was current when that event was written.
+    return !!db
+      .query(
+        `SELECT 1 FROM events a
+         WHERE a.rowid = (
+           SELECT rowid FROM events WHERE subject_kind = 'task' AND subject_id = ?1
+             AND kind = 'task.operator-action' AND json_extract(data, '$.action') = 'approve'
+           ORDER BY rowid DESC LIMIT 1
+         ) AND json_extract(a.data, '$.answerer.kind') = 'human'
+           AND json_extract(a.data, '$.head') = ?2
+           AND json_extract(a.data, '$.base') = ?3
+           AND json_extract(a.data, '$.prNumber') = ?4
+           AND json_extract(a.data, '$.journalAttempt') = ?5
+           AND json_extract(a.data, '$.checkVersion') = ?6
+           AND EXISTS (
+             SELECT 1 FROM events r
+             WHERE r.subject_kind = 'task' AND r.subject_id = a.subject_id
+               AND r.kind = 'task.merge-ready' AND json_extract(r.data, '$.approvalId') = a.id
+               AND json_extract(r.data, '$.head') = ?2
+               AND json_extract(r.data, '$.base') = ?3
+               AND json_extract(r.data, '$.number') = ?4
+               AND r.rowid > a.rowid AND r.rowid > (
+                 SELECT rowid FROM events WHERE subject_kind = 'task' AND subject_id = ?1
+                   AND kind = 'task.stage-changed' AND json_extract(data, '$.revision') = ?7
+                 ORDER BY rowid DESC LIMIT 1
+               )
+           )`,
+      )
+      .get(
+        state.taskId,
+        state.candidateCommit,
+        state.baseMainCommit,
+        state.prNumber,
+        state.journalAttempt,
+        state.checkDigest,
+        state.revision,
+      );
+  }
+
+  #v2TaskPullRequestUrl(db: Connection, state: V2Task) {
+    if (!state.prNumber) return undefined;
+    const record = db
+      .query<{ repository: string }>(
+        `SELECT json_extract(data, '$.destination.repository') AS repository
+         FROM events WHERE subject_kind = 'task' AND subject_id = ?
+           AND kind = 'task.publish-result' AND json_extract(data, '$.number') = ?
+           AND json_extract(data, '$.step') IN ('create-pr', 'update-pr')
+         ORDER BY rowid DESC LIMIT 1`,
+      )
+      .get(state.taskId, state.prNumber);
+    return githubPullRequestUrl(record?.repository, state.prNumber);
   }
 
   transitionV2Task(taskId: string, revision: number, change: V2TaskChange) {
@@ -15506,7 +15605,12 @@ ${result.tail}`,
             json_extract(t.content_json, '$.dependsOn'),
             NULL, 1, t.rowid
           FROM tasks t JOIN goals g ON g.id = t.goal_id
+          LEFT JOIN goal_workflows w ON w.goal_id = g.id
+          LEFT JOIN task_stages s ON s.task_id = t.id AND w.workflow = 'v2'
           WHERE t.status = 'registered' AND g.status = 'active'
+            AND (w.workflow IS NOT 'v2' OR (
+              s.stage IN ('plan', 'implement', 'check', 'ai-review') AND s.hold_reason IS NULL
+            ))
             AND t.id NOT IN (SELECT task_id FROM active WHERE task_id IS NOT NULL)
         ) ORDER BY sourceOrder, position
       `,
@@ -15577,6 +15681,15 @@ ${result.tail}`,
           'project.scope-growth-set', 'goal.scope-growth-set', 'project.output-language-set',
           'concierge.supersede-drafted')
           OR (kind = 'publish.authorized' AND json_extract(data, '$.step') = 'close-discard')
+          OR (subject_kind = 'task'
+            AND kind IN ('task.stage-changed', 'task.publish-ready', 'task.merge-ready')
+            AND EXISTS (
+              SELECT 1 FROM task_stages s JOIN goal_workflows w ON w.goal_id = s.goal_id
+              WHERE s.task_id = events.subject_id AND w.workflow = 'v2'
+            ))
+          OR (subject_kind = 'goal' AND kind = 'goal.v2-completed' AND EXISTS (
+              SELECT 1 FROM goal_workflows w WHERE w.goal_id = events.subject_id AND w.workflow = 'v2'
+            ))
       `,
           )
           .get()!.revision,
@@ -15670,6 +15783,7 @@ ${result.tail}`,
           cancelled: number;
           running: number;
           awaitingIntegration: number;
+          heldTasks: number;
           unavailableTaskRef: string | null;
           failedRef: string | null;
           failedCode: string;
@@ -15684,8 +15798,9 @@ ${result.tail}`,
           exportable: 0 | 1;
         }>(
           `WITH selected AS MATERIALIZED (
-             SELECT g.id, g.status, g.base_commit
+             SELECT g.id, g.status, g.base_commit, w.workflow
              FROM json_each(?) AS keys JOIN goals g ON g.id = keys.value
+             LEFT JOIN goal_workflows w ON w.goal_id = g.id AND NOT ?2
            ), task_facts AS (
              SELECT t.goal_id, count(*) AS total,
                count(*) FILTER (WHERE t.status = 'succeeded') AS done,
@@ -15695,14 +15810,23 @@ ${result.tail}`,
                )) AS retired,
                count(*) FILTER (WHERE t.status = 'failed') AS failed,
                count(*) FILTER (WHERE t.status = 'cancelled') AS cancelled,
-               count(*) FILTER (WHERE t.status = 'running') AS running,
-               count(*) FILTER (WHERE t.status = 'awaiting-integration') AS awaitingIntegration,
+               count(*) FILTER (WHERE CASE WHEN g.workflow = 'v2'
+                 THEN s.stage IN ('plan', 'implement', 'check', 'ai-review') AND s.hold_reason IS NULL
+                 ELSE t.status = 'running' END) AS running,
+               count(*) FILTER (WHERE CASE WHEN g.workflow = 'v2'
+                 THEN s.stage IN ('human-review', 'merge-queue') AND s.hold_reason IS NULL
+                 ELSE t.status = 'awaiting-integration' END) AS awaitingIntegration,
+               count(*) FILTER (WHERE s.hold_reason IS NOT NULL
+                 AND s.stage NOT IN ('done', 'withdrawn') AND NOT ${v2AiHold("s")}) AS heldTasks,
                min(t.rowid) FILTER (WHERE t.status = 'registered'
                  AND json_extract(t.content_json, '$.actor') = 'Researcher') AS firstUnavailable,
                min(t.rowid) FILTER (WHERE t.status = 'failed') AS firstFailed,
                min(t.rowid) FILTER (WHERE t.status = 'running') AS firstRunning,
-               max(t.status = 'registered') AS registered
-             FROM selected g JOIN tasks t ON t.goal_id = g.id GROUP BY t.goal_id
+               max(t.status = 'registered' AND (g.workflow IS NOT 'v2' OR
+                 (s.stage IN ('plan', 'implement', 'check', 'ai-review') AND s.hold_reason IS NULL))) AS registered
+             FROM selected g JOIN tasks t ON t.goal_id = g.id
+             LEFT JOIN task_stages s ON s.task_id = t.id AND g.workflow = 'v2'
+             GROUP BY t.goal_id
            ), execution_facts AS (
              SELECT g.id,
                min(x.rowid) FILTER (WHERE x.status = 'running') AS firstRunning,
@@ -15720,6 +15844,7 @@ ${result.tail}`,
              coalesce(t.retired, 0) AS retired,
              coalesce(t.running, 0) AS running, coalesce(t.cancelled, 0) AS cancelled,
              coalesce(t.awaitingIntegration, 0) AS awaitingIntegration,
+             coalesce(t.heldTasks, 0) AS heldTasks,
              unavailable.ref AS unavailableTaskRef,
              failed.ref AS failedRef, coalesce((
                SELECT json_extract(e.data, '$.code') FROM events e
@@ -15757,7 +15882,7 @@ ${result.tail}`,
            LEFT JOIN executions x ON x.rowid = e.firstRunning
            LEFT JOIN tasks xt ON xt.id = x.task_id`,
         )
-        .all(selected);
+        .all(selected, Number(forPublish));
       return new Map(
         rows.map(
           ({
@@ -15799,8 +15924,45 @@ ${result.tail}`,
     problemsOnly = false,
     limit = 200,
   ): InboxRow[] {
-    return this.#read(() =>
-      this.#db
+    return this.#read(() => {
+      const waits = problemsOnly
+        ? []
+        : this.#db
+            .query<{ taskId: string }>(
+              `SELECT s.task_id AS taskId FROM task_stages s
+               JOIN goals g ON g.id = s.goal_id AND g.status = 'active'
+               JOIN goal_workflows w ON w.goal_id = g.id AND w.workflow = 'v2'
+               WHERE s.hold_reason IS NULL AND s.pr_number IS NOT NULL
+                 AND s.stage IN ('human-review', 'merge-queue')`,
+            )
+            .all()
+            .flatMap(({ taskId }) => {
+              try {
+                const state = v2Task(this.#db, taskId);
+                if (!state?.prNumber || state.holdReason) return [];
+                const ready =
+                  state.stage === "human-review"
+                    ? v2PublishReady(this.#db, state)
+                    : state.stage === "merge-queue" &&
+                      // The journal check is a cheap prefilter. The full check
+                      // also binds the current Check and review-rule versions.
+                      this.#v2InboxMergeReady(this.#db, state) &&
+                      this.#v2HumanWait(this.#db, state) === "human-merge";
+                return ready
+                  ? [
+                      {
+                        taskId,
+                        revision: state.revision,
+                        prUrl: this.#v2TaskPullRequestUrl(this.#db, state),
+                      },
+                    ]
+                  : [];
+              } catch {
+                // A Task's display data must not take down the inbox.
+                return [];
+              }
+            });
+      return this.#db
         .query<InboxRow>(
           `
         WITH history(kind, version, at, goalId, taskId, proposalId, executionId,
@@ -15887,6 +16049,14 @@ ${result.tail}`,
           JOIN goal_workflows w ON w.goal_id = s.goal_id AND w.workflow = 'v2'
           WHERE s.hold_reason IS NOT NULL AND s.stage NOT IN ('done', 'withdrawn')
           UNION ALL
+          SELECT CASE s.stage WHEN 'human-review' THEN 'task-v2-review' ELSE 'task-v2-merge' END,
+                 CAST(s.revision AS TEXT), s.updated_at, s.goal_id, s.task_id,
+                 NULL, NULL, NULL, 0, NULL, NULL, 0, 0, NULL, NULL
+          FROM json_each(?5) AS wait
+          JOIN task_stages s ON s.task_id = json_extract(wait.value, '$.taskId')
+            AND s.revision = json_extract(wait.value, '$.revision')
+          JOIN goals g ON g.id = s.goal_id AND g.status = 'active'
+          UNION ALL
           SELECT 'goal-v2-held', e.id, e.at, e.subject_id, NULL,
                  NULL, NULL, json_extract(g.content_json, '$.title'),
                  0, json_extract(e.data, '$.reason'), NULL, 0, 0, e.rowid, NULL
@@ -15913,8 +16083,12 @@ ${result.tail}`,
           UNION ALL
           SELECT 'goal-completed', g.id, coalesce((
                    SELECT e.at FROM events AS e WHERE e.subject_id = g.id
-                     AND e.subject_kind = 'goal' AND e.kind = 'goal.status'
-                     AND json_extract(e.data, '$.status') = 'done' ORDER BY e.rowid DESC LIMIT 1
+                     AND e.subject_kind = 'goal' AND (
+                       (e.kind = 'goal.status' AND json_extract(e.data, '$.status') = 'done')
+                       OR (e.kind = 'goal.v2-completed' AND EXISTS (
+                         SELECT 1 FROM goal_workflows w WHERE w.goal_id = g.id AND w.workflow = 'v2'
+                       ))
+                     ) ORDER BY e.rowid DESC LIMIT 1
                  ), g.created_at),
                  g.id, NULL, NULL, NULL, json_extract(g.content_json, '$.title'), 0, NULL, NULL, 1, 0,
                  NULL, NULL
@@ -15953,10 +16127,18 @@ ${result.tail}`,
           FROM items WHERE (?1 OR NOT resolved)
             AND (?3 OR NOT info OR at >= ?2 OR (kind = 'task-running' AND NOT resolved))
         )
-        SELECT kind || ':' || CASE WHEN kind IN ('task-failed', 'task-succeeded', 'task-running', 'task-v2-held')
+        SELECT kind || ':' || CASE WHEN kind IN ('task-failed', 'task-succeeded', 'task-running',
+                                                 'task-v2-held', 'task-v2-review', 'task-v2-merge')
                                    THEN taskId || ':' ELSE '' END || version AS id,
                kind, at, goalId, taskId, proposalId, executionId, modelText, resolved, code,
                rejectedCount, canRetry, rejectedPathsJson,
+               CASE WHEN kind IN ('task-v2-review', 'task-v2-merge') THEN (
+                 SELECT pr_number FROM task_stages WHERE task_id = ranked.taskId
+               ) END AS prNumber,
+               CASE WHEN kind IN ('task-v2-review', 'task-v2-merge') THEN (
+                 SELECT json_extract(value, '$.prUrl') FROM json_each(?5)
+                 WHERE json_extract(value, '$.taskId') = ranked.taskId
+               ) END AS prUrl,
                CASE WHEN code = 'env-missing' THEN json_extract(
                  (SELECT data FROM events WHERE events.id = ranked.version), '$.missingEnvironmentRole'
                ) END AS missingEnvironmentRole,
@@ -15969,8 +16151,14 @@ ${result.tail}`,
                  CASE WHEN ?3 THEN position END DESC, version DESC LIMIT ?4
       `,
         )
-        .all(Number(includeResolved), cutoff, Number(problemsOnly), limit),
-    );
+        .all(
+          Number(includeResolved),
+          cutoff,
+          Number(problemsOnly),
+          limit,
+          JSON.stringify(waits),
+        );
+    });
   }
 
   inboxSeen(ids: readonly string[]): ReadonlySet<string> {

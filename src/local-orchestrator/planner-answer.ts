@@ -9,10 +9,19 @@ import {
 } from "./policy-answer-schema.ts";
 import type { AnswerValue } from "./policy-answer-schema.ts";
 
-const id = stringField(256);
-const text = stringField(4096);
-const title = stringField(256);
-const acceptance = arrayField(text, 32, 1);
+export const PLANNER_ANSWER_LIMITS = {
+  idCharacters: 256,
+  titleCharacters: 256,
+  textCharacters: 4096,
+  tasks: 16,
+  remaining: 64,
+  acceptance: 32,
+} as const;
+
+const id = stringField(PLANNER_ANSWER_LIMITS.idCharacters);
+const text = stringField(PLANNER_ANSWER_LIMITS.textCharacters);
+const title = stringField(PLANNER_ANSWER_LIMITS.titleCharacters);
+const acceptance = arrayField(text, PLANNER_ANSWER_LIMITS.acceptance, 1);
 const contextFields = {
   readNoteVersion: {
     type: "integer",
@@ -60,8 +69,8 @@ export const plannerAnswerSchema = objectField({
     anyOf: [
       objectField({
         kind: enumField("next"),
-        tasks: arrayField(task, 16),
-        remaining: arrayField(title, 64),
+        tasks: arrayField(task, PLANNER_ANSWER_LIMITS.tasks),
+        remaining: arrayField(title, PLANNER_ANSWER_LIMITS.remaining),
       }),
       objectField({
         kind: enumField("complete"),
@@ -77,8 +86,8 @@ export const plannerAnswerSchema = objectField({
       objectField({
         kind: enumField("withdraw-and-next"),
         taskId: id,
-        tasks: arrayField(task, 16, 1),
-        remaining: arrayField(title, 64),
+        tasks: arrayField(task, PLANNER_ANSWER_LIMITS.tasks, 1),
+        remaining: arrayField(title, PLANNER_ANSWER_LIMITS.remaining),
       }),
     ],
   },

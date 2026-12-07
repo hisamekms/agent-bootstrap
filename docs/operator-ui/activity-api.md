@@ -173,6 +173,35 @@ Task's registration or retry time is available. Registered Task rows also
 include `waitingFor` when prerequisites remain. The 「いま」 popover uses
 these fields to show queue age and unmet dependencies.
 
+## Workflow v2 read models
+
+For a v2 Goal, `goal.get` Task summaries, `task.list`, and `task.get`
+include the current `workflowStage`. The display `status` is `running` in
+`plan`, `implement`, `check`, and `ai-review`, `awaiting-integration` in
+`human-review` and `merge-queue`, `succeeded` in `done`, and `cancelled` in
+`withdrawn`. The display `stage` uses the corresponding operator stages.
+In Task summaries and detail, `workflowHoldReason` is null until a hold is set.
+Workplace shows a held Task as the operator's turn. An active Goal with held
+Tasks has a human-owned turn with reason `task-held` and the held Task count.
+Goal progress counts unheld Tasks in the first four stages under `running`
+and unheld Tasks in `human-review` and `merge-queue` under `awaitingIntegration`.
+While an active v2 Goal is between batches and the Planner is due to
+replan, its turn is AI-owned with reason `planning`. Goal publishing in
+`goal.list` and `goal.get` reports `publish.taskPullRequests: true` and
+`publish.autoMerge: "off"` for v2.
+
+In `task.get`, a merge-ready v2 Task reports `workflow.wait.waitingFor:
+"human-merge"` with `nextAutomatic: null`, the `prNumber`, and `prUrl`
+when available. While the host is still verifying approval and the current
+base, the wait stays `merge-queue` with `nextAutomatic: "merge-queue-check"`.
+A diagnosis appears in `workflow.diagnosis` while the hold it describes is current.
+
+`inbox.list` includes `task-v2-review` when a Task's PR is ready for review
+and `task-v2-merge` when the operator can merge it on GitHub. Both are action
+items and can include a PR link. Each item is bound to the Task revision
+and leaves the open inbox when the Task moves on or is held. The merge item
+uses the host's recorded approval and merge-ready observation for that revision.
+
 ## Reviewer findings
 
 For a `review-concern` failure, `goal.get` includes `reviewFindings` on

@@ -1063,6 +1063,56 @@ test("v2 Concierge reads Task stage and wait from get_goal and sees no v1 Task t
   assert.equal(typeof held.wait.since, "string");
   assert.equal(held.wait.nextAutomatic, null);
   assert.deepEqual(Object.keys(held).sort(), ["holdReason", "stage", "wait"]);
+
+  const head = "a".repeat(40);
+  const base = "b".repeat(40);
+  const checkVersion = "c".repeat(64);
+  store.configureV2MergeVersions(
+    () => ({ checkVersion }),
+    () => "off",
+  );
+  const merge = store.transitionV2Task(taskId, store.v2Task(taskId)!.revision, {
+    stage: "merge-queue",
+    reason: "approved",
+    holdReason: null,
+    candidateCommit: head,
+    baseMainCommit: base,
+    checkDigest: checkVersion,
+    prNumber: 7,
+  })!;
+  assert.equal((await read()).wait.waitingFor, "merge-queue");
+  store.workflowWrite((db, audit) => {
+    audit.append("task.operator-action", "task", taskId, {
+      action: "approve",
+      answerer: { kind: "human" },
+      head,
+      base,
+      prNumber: merge.prNumber,
+      journalAttempt: merge.journalAttempt,
+      checkVersion,
+      reviewRulesVersion: store.v2ReviewRulesVersion(goalId),
+    });
+    const approval = db
+      .query<{ id: string }>(
+        "SELECT id FROM events WHERE subject_id = ? AND kind = 'task.operator-action' ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(taskId)!;
+    audit.append("task.merge-ready", "task", taskId, {
+      approvalId: approval.id,
+    });
+    audit.append("task.publish-result", "task", taskId, {
+      step: "create-pr",
+      number: 7,
+      destination: { repository: "example/guide" },
+    });
+  });
+  assert.deepEqual((await read()).wait, {
+    waitingFor: "human-merge",
+    since: merge.updatedAt,
+    nextAutomatic: null,
+    prNumber: 7,
+    prUrl: "https://github.com/example/guide/pull/7",
+  });
 });
 
 test("v1 get_goal Tasks have no v2 field", async (t) => {
@@ -1078,6 +1128,24 @@ test("v1 get_goal Tasks have no v2 field", async (t) => {
   const { data } = await client.call("get_goal", { id: goalId });
   assert.equal(data.tasks.length, 1);
   assert.equal(Object.hasOwn(data.tasks[0], "v2"), false);
+  const [task] = store.listTasks(goalId!);
+  for (const [status, running, awaitingIntegration] of [
+    ["running", 1, 0],
+    ["awaiting-integration", 0, 1],
+  ] as const) {
+    store.workflowWrite((db) =>
+      db
+        .query("UPDATE tasks SET status = ? WHERE id = ?")
+        .run(status, task!.id),
+    );
+    assert.partialDeepStrictEqual(
+      store.goalTurnFacts([goalId!]).get(goalId!)?.progress,
+      {
+        running,
+        awaitingIntegration,
+      },
+    );
+  }
 });
 
 test("draft schemas offer only the target profiles and constrain title and dependsOn", async (t) => {
@@ -1209,6 +1277,28 @@ test("Concierge gets the screened Investigator diagnosis as Task evidence", asyn
   assert.equal(oversized.isError, false);
   assert.equal(oversized.data.holdReason, "investigator-human");
   assert.deepEqual(oversized.data.diagnosis, { decision });
+
+  store.operatorV2TaskAction(
+    taskId,
+    store.v2Task(taskId)!.revision,
+    "resume",
+    "operator-ui",
+  );
+  assert.equal(store.v2TaskOperatorView(taskId)?.diagnosis, undefined);
+  const resumed = store.v2Task(taskId)!;
+  store.transitionV2Task(taskId, resumed.revision, {
+    stage: resumed.stage,
+    reason: "actor-failed",
+    holdReason: "actor-failed",
+  });
+  const newHold = await client.call("get_task_failure", { id: taskId });
+  assert.equal(newHold.data.holdReason, "actor-failed");
+  assert.equal(newHold.data.diagnosis, undefined);
+  assert.ok(
+    store
+      .listEvents({ subjectId: taskId, limit: 20 })
+      .some(({ kind }) => kind === "task.investigator-finished"),
+  );
 });
 
 test("Concierge cannot draft a Task with supersedes or call Task retirement tools", async (t) => {
