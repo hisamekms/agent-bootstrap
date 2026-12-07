@@ -11881,6 +11881,8 @@ ${result.tail}`,
     return this.#read(() => {
       // Each candidate begins with an Executor run. Prefer the integration
       // verification when it follows the candidate's initial verification.
+      // A v2 Check execution only records the VM run; its verdict lives in
+      // check_runs, so it never counts as verification evidence here.
       const rows = this.#db
         .query<{
           id: string;
@@ -11899,6 +11901,7 @@ ${result.tail}`,
            SELECT a.id, a.revisions,
              (SELECT x.status = 'succeeded' FROM executions x
               WHERE x.task_id = a.id AND x.mode = 'verification' AND x.rowid > a.finalAttempt
+                AND json_extract(x.result_json, '$.phase') IS NOT 'check'
                 AND x.finished_at IS NOT NULL ORDER BY x.rowid DESC LIMIT 1) AS verification,
              (SELECT x.status = 'succeeded' AND json_extract(x.result_json, '$.review') IS 'pass'
               FROM executions x WHERE x.task_id = a.id AND x.mode = 'review'

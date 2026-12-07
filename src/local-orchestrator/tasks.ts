@@ -1579,7 +1579,7 @@ export function createTaskExecutor(options: {
       },
       ...(v2 && {
         verificationCheckRunner: {
-          async run({ commit, command, sandbox }) {
+          async run({ commit, command, sandbox, outsideTimeout }) {
             const { candidate } = await integration.currentCandidate();
             if (commit !== candidate)
               throw new GitIntegrationError("stale-base");
@@ -1600,12 +1600,18 @@ export function createTaskExecutor(options: {
                 });
                 store.startExecution(id);
                 executionId = id;
-                held = await ensureEnvironment({
-                  role: "Verification",
-                  commit,
-                  profile: sandbox.profile,
-                  executionId,
-                });
+                const provision = () =>
+                  ensureEnvironment({
+                    role: "Verification",
+                    commit,
+                    profile: sandbox.profile,
+                    executionId: id,
+                  });
+                // Like the legacy path, provisioning is not part of the Check
+                // command timeout; a slow build is not a runner timeout.
+                held = await (outsideTimeout
+                  ? outsideTimeout(provision)
+                  : provision());
               }
               if (command.signal.aborted)
                 throw new VerificationCheckError("runner-timeout");
@@ -1619,12 +1625,7 @@ export function createTaskExecutor(options: {
                       gitDir: prepared.gitDir,
                       tree: prepared.tree,
                     },
-                    ...(environment && {
-                      environment:
-                        environment.layers && command.argv[3] === "verify-root"
-                          ? { ...environment, artifactHome: "root" }
-                          : environment,
-                    }),
+                    ...(environment && { environment }),
                   },
                   command,
                   captureCheckResult: true,
@@ -1686,6 +1687,7 @@ export function createTaskExecutor(options: {
               return {
                 status: "exited",
                 exitCode: 1,
+                environmentFailure: code,
                 stdout: Buffer.from(
                   code === "env-lock-mismatch"
                     ? environmentLockMismatchNote

@@ -97,6 +97,11 @@ export interface VerificationCheckRequest {
     readonly verification: true;
   };
   readonly command: SandboxCommand & { readonly signal: AbortSignal };
+  /**
+   * Run environment preparation outside the Check timeout, as the legacy
+   * verification path does. The timeout restarts in full after it.
+   */
+  readonly outsideTimeout?: <T>(work: () => Promise<T>) => Promise<T>;
 }
 
 export interface VerificationCheckRunner {
@@ -106,8 +111,22 @@ export interface VerificationCheckRunner {
    * Observe command.signal during startup and execution, and settle after
    * releasing resources so the next Check can use the slot.
    */
-  run(request: VerificationCheckRequest): ReturnType<SandboxRuntime["exec"]>;
+  run(request: VerificationCheckRequest): Promise<VerificationCheckResult>;
 }
+
+/**
+ * A runner result. environmentFailure marks a host-made failure for a
+ * candidate whose dependency environment cannot be used; it is Executor
+ * feedback, not the Check command's own exit.
+ */
+export type VerificationCheckResult = Awaited<
+  ReturnType<SandboxRuntime["exec"]>
+> & {
+  readonly environmentFailure?: Extract<
+    EnvironmentFailure,
+    "env-lock-mismatch" | "env-output-collision"
+  >;
+};
 
 type CheckOutput = { stdout: Uint8Array; stderr: Uint8Array };
 
@@ -464,7 +483,30 @@ export class CheckRunner {
     const started = performance.now();
     const timeoutMs = check.timeoutMs ?? MODEL_COMMAND_TIMEOUT_MS;
     const maxLifetimeMs = timeoutMs + VERIFICATION_LIFETIME_GRACE_MS;
-    const signal = AbortSignal.timeout(maxLifetimeMs);
+    const deadline = new AbortController();
+    const { signal } = deadline;
+    let paused = false;
+    let clock: AbortSignal | undefined;
+    const startClock = () => {
+      const current = AbortSignal.timeout(maxLifetimeMs);
+      clock = current;
+      const expire = () => {
+        if (!paused && clock === current) deadline.abort(current.reason);
+      };
+      if (current.aborted) expire();
+      else current.addEventListener("abort", expire, { once: true });
+    };
+    startClock();
+    const outsideTimeout = async <T>(work: () => Promise<T>): Promise<T> => {
+      if (signal.aborted) return work();
+      paused = true;
+      try {
+        return await work();
+      } finally {
+        paused = false;
+        if (!signal.aborted) startClock();
+      }
+    };
     let outcome: Outcome;
     let output: CheckOutput | undefined;
     let environmentFailure: EnvironmentFailure | undefined;
@@ -475,9 +517,11 @@ export class CheckRunner {
         commit: pin.commit,
         sandbox: { profile, verification: true, maxLifetimeMs },
         command: { argv: [...check.argv], timeoutMs, signal },
+        outsideTimeout,
       });
       outcome = signal.aborted ? runnerTimeout : runnerOutcome(result);
       exitCode = result.exitCode;
+      environmentFailure = result.environmentFailure;
       output = result;
     } catch (error) {
       if (error instanceof HostAuditError) throw error;
@@ -539,8 +583,7 @@ export class CheckRunner {
         exitCode,
         durationMs: Math.round(performance.now() - started),
         lastLines,
-        ...(outcome.code === "env-unavailable" &&
-          environmentFailure && { environmentFailure }),
+        ...(environmentFailure && { environmentFailure }),
         gradingInputDigest: inputDigest,
       }),
     };

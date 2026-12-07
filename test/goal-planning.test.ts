@@ -1133,6 +1133,12 @@ test("Planner rejection audits the schema field and rule without the answer text
     );
   };
   await turn(f.store, malformed);
+  // A retry is still pending, so the rejection explains the Goal.
+  assert.equal(
+    (await readOperatorGoal(f.store, f.root, goalId))?.lastPlannerRejection
+      ?.rule,
+    "missing-field",
+  );
   await turn(f.store, malformed, undefined, Infinity);
   const rejected = f.store
     .listEvents({ subjectId: goalId, limit: 10 })
@@ -1162,6 +1168,23 @@ test("Planner rejection audits the schema field and rule without the answer text
       lastPlannerRejection: diagnostic,
     },
   );
+
+  // A note edit starts a new planning turn: the old rejection no longer
+  // explains the Goal, and an accepted turn keeps it hidden.
+  const edit = await dispatchPolicy(f.store, "goal.editNote", {
+    id: goalId,
+    version: f.store.getGoalNote(goalId)!.version,
+    edit: { text: "Answer with the per-kind shape.", change: "specification" },
+  });
+  assert.ok(edit && "result" in edit);
+  const hidden = async () =>
+    assert.equal(
+      (await readOperatorGoal(f.store, f.root, goalId))?.lastPlannerRejection,
+      undefined,
+    );
+  await hidden();
+  await turn(f.store, async (input) => answer(input, nextTask()));
+  await hidden();
 });
 
 test("an incomplete transcript screen is retried without a hold", async () => {

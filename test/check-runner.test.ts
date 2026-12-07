@@ -747,6 +747,62 @@ test("outer timeout applies only before the runner result is received", async (t
   }
 });
 
+test("environment preparation runs outside the Check timeout, which restarts in full", async (t) => {
+  const repo = repository(t);
+  const commit = repo.commit();
+  const clocks: AbortController[] = [];
+  t.mock.method(AbortSignal, "timeout", () => {
+    const clock = new AbortController();
+    clocks.push(clock);
+    return clock.signal;
+  });
+  const runner = new CheckRunner(
+    {
+      async run({ command, outsideTimeout }) {
+        assert.ok(outsideTimeout);
+        await outsideTimeout(async () => {
+          // The first clock expires while the environment is prepared.
+          clocks[0]!.abort();
+        });
+        assert.equal(command.signal.aborted, false);
+        assert.equal(clocks.length, 2);
+        return exits();
+      },
+    },
+    new CheckSlots(1),
+  );
+  const passed = await runner.run({
+    taskId: "task",
+    gitDir: repo.gitDir,
+    checks: localChecks(check),
+    commit,
+    point: "before-ai-review",
+  });
+  assert.equal(passed.status, "pass");
+  assert.equal(passed.gateRuns[0]?.result.code, "passed");
+
+  // The restarted clock still bounds the VM run.
+  clocks.length = 0;
+  const slow = new CheckRunner(
+    {
+      async run({ outsideTimeout }) {
+        await outsideTimeout!(async () => {});
+        clocks[1]!.abort();
+        return exits();
+      },
+    },
+    new CheckSlots(1),
+  );
+  const timedOut = await slow.run({
+    taskId: "task",
+    gitDir: repo.gitDir,
+    checks: localChecks(check),
+    commit,
+    point: "before-ai-review",
+  });
+  assert.equal(timedOut.gateRuns[0]?.result.code, "runner-timeout");
+});
+
 test("a credential match or incomplete scan hard-stops even an advisory Check", async (t) => {
   const repo = repository(t);
   const commit = repo.commit();

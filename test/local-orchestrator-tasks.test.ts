@@ -5524,6 +5524,24 @@ for (const scenario of [
             lastLines: ["sh: oxlint: command not found"],
           },
         );
+        // The VM execution succeeded, but the failed Check is no verification
+        // evidence for publication.
+        assert.equal(
+          store.goalPublishEvidence(store.getTask(taskId)!.goalId).get(taskId)
+            ?.verification ?? null,
+          null,
+        );
+        // Outside the check stage the same hold shows no Check run.
+        const held = store.v2Task(taskId)!;
+        store.transitionV2Task(taskId, held.revision, {
+          stage: "implement",
+          holdReason: "stage-retry-limit",
+          reason: "stage-retry-limit",
+        });
+        assert.equal(
+          (await readOperatorTask(store, directory, taskId))?.heldCheckRun,
+          undefined,
+        );
       } else if (
         scenario === "env-lock-mismatch" ||
         scenario === "env-output-collision"
@@ -5533,6 +5551,7 @@ for (const scenario of [
         assert.partialDeepStrictEqual(result, {
           classification: "check",
           code: "check-failed",
+          environmentFailure: scenario,
           lastLines: [
             scenario === "env-lock-mismatch"
               ? environmentLockMismatchNote
@@ -5547,6 +5566,10 @@ for (const scenario of [
           code: "env-unavailable",
           environmentFailure: scenario,
         });
+        assert.partialDeepStrictEqual(
+          (await readOperatorTask(store, directory, taskId))?.heldCheckRun,
+          { code: "env-unavailable", environmentFailure: scenario },
+        );
       }
     },
   );

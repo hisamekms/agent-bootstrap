@@ -1920,6 +1920,38 @@ function lastPlannerRejection(store: OrchestratorStore, goalId: string) {
   );
 }
 
+/**
+ * The last rejection while it still explains the Goal: the Goal is held on
+ * a schema rejection, or no planner turn has settled since the rejection.
+ */
+function currentPlannerRejection(store: OrchestratorStore, goalId: string) {
+  const rejection = lastPlannerRejection(store, goalId);
+  if (!rejection) return null;
+  const current = store.workflowRead((db) =>
+    db
+      .query<{ current: 0 | 1 }>(
+        `WITH rejected AS (
+           SELECT max(rowid) AS rowid FROM events WHERE subject_kind = 'goal'
+             AND subject_id = ?1 AND kind = 'goal.planner-rejected'
+         ), latest AS (
+           SELECT kind, json_extract(data, '$.reason') AS reason FROM events
+           WHERE subject_kind = 'goal' AND subject_id = ?1
+             AND kind IN ('goal.v2-held', 'goal.planner-settled', 'goal.note-human-edited', 'goal.boundary-hold-cleared')
+           ORDER BY rowid DESC LIMIT 1
+         )
+         SELECT (
+           EXISTS (SELECT 1 FROM latest WHERE kind = 'goal.v2-held'
+             AND reason IN ('invalid-answer', 'invalid-json'))
+           OR NOT EXISTS (SELECT 1 FROM events, rejected WHERE subject_kind = 'goal'
+             AND subject_id = ?1 AND kind = 'goal.planner-settled'
+             AND events.rowid > rejected.rowid)
+         ) AS current`,
+      )
+      .get(goalId),
+  );
+  return current?.current ? rejection : null;
+}
+
 export function operatorGoal(
   store: OrchestratorStore,
   key: string,
@@ -1960,7 +1992,7 @@ export function operatorGoal(
   const blocked = store.blockedHostCheck();
   const blockedTask = blocked && store.getTask(blocked.taskId);
   const rejection =
-    store.goalWorkflow(id) === "v2" ? lastPlannerRejection(store, id) : null;
+    store.goalWorkflow(id) === "v2" ? currentPlannerRejection(store, id) : null;
   return {
     ...summary,
     publish: goalPublishView(store, goal, paths),
@@ -2449,9 +2481,20 @@ async function readHeldCheckRun(
   taskId: string,
   commit: string | null,
   hold: string | null,
+  stage: string | null,
   scan?: CredentialScanner,
 ) {
-  if (!commit || !hold || !v2HoldGuidance("task-v2-held", hold)) return;
+  if (
+    !commit ||
+    stage !== "check" ||
+    !(
+      hold === "check-command-not-found" ||
+      hold === "stage-retry-limit" ||
+      hold === "verification-infrastructure" ||
+      hold?.startsWith("env-")
+    )
+  )
+    return;
   const code =
     hold === "check-command-not-found"
       ? "command-not-found"
@@ -2504,6 +2547,7 @@ export async function readOperatorTask(
     task.id,
     task.workflow?.candidateCommit ?? null,
     task.workflow?.holdReason ?? null,
+    task.workflow?.stage ?? null,
     scan,
   );
   const { failure, ...detail } = task;
@@ -2722,6 +2766,7 @@ type OperatorProblem =
 export function v2HoldGuidance(
   kind: "task-v2-held" | "goal-v2-held",
   code: string | null,
+  stage?: string | null,
 ): string | undefined {
   if (kind === "goal-v2-held") {
     if (code === "invalid-answer" || code === "invalid-json")
@@ -2732,14 +2777,26 @@ export function v2HoldGuidance(
     case "check-command-not-found":
       return "Check のコマンドが VM で見つかりませんでした（終了コード 126/127）。Check の最後の出力（task.get の Check 実行）を見て、依存の環境（environment 設定、bun.lock）か Check の argv を直してから再開してください。同じ候補のままの再開は同じ失敗を繰り返します。";
     case "stage-retry-limit":
+      return stage === "check"
+        ? v2CheckInfrastructureGuidance
+        : "この段階の自動の再試行を使い切りました。task.get の段階と失敗の理由（retryHistory と診断）を確かめ、原因を直してから再開してください。";
     case "verification-infrastructure":
-      return "検証の基盤の失敗が続きました。Check 実行の結果（code と最後の出力）を確かめ、原因を直してから再開してください。";
+      return v2CheckInfrastructureGuidance;
     case "env-missing":
     case "env-build-failed":
     case "env-fetch-failed":
       return "依存の環境を用意できませんでした。environment 設定（autoBuild、キャッシュ）を確かめてから再開してください。";
+    case "env-update-disabled":
+      return "依存の更新が設定で許されていません。依存を更新するなら、非公開の設定で environment.enabled と environment.autoBuild を有効にしてから再開してください。";
+    case "env-update-out-of-scope":
+      return "依存の更新が Task のパスの外のファイルを変えます。task.get でそのファイルを確かめ、パスに足した Task に置き換えてください。";
   }
+  if (code?.startsWith("env-"))
+    return `依存の環境の問題で止まりました（${code}）。environment 設定とキャッシュを確かめてから再開してください。`;
 }
+
+const v2CheckInfrastructureGuidance =
+  "検証の基盤の失敗が続きました。Check 実行の結果（code と最後の出力）を確かめ、原因を直してから再開してください。";
 
 function operatorProblemRows(
   store: OrchestratorStore,
@@ -2766,7 +2823,13 @@ function operatorProblemRows(
         discardableByGoal.get(goalId) && { goalDiscardable: true as const }),
     };
     if (row.kind === "task-v2-held" || row.kind === "goal-v2-held") {
-      const guidance = v2HoldGuidance(row.kind, row.code);
+      const guidance = v2HoldGuidance(
+        row.kind,
+        row.code,
+        row.kind === "task-v2-held" && taskId
+          ? store.v2Task(taskId)?.stage
+          : null,
+      );
       const rejection =
         row.kind === "goal-v2-held" &&
         goalId &&
