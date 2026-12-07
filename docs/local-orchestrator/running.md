@@ -2112,6 +2112,32 @@ Set `concierge.idleMinutes` to an integer from 1 to 120 in private
 `local.json` and restart Workplace to change the timeout. Automatic
 failure signals and Concierge recovery actions remain available in v1.
 
+The v2 Concierge only talks with the Operator (ADR 0006 D10). Its system
+prompt helps the Operator write Goals, explains Goal and Task state, and
+directs the Operator to Workplace for Executor questions, CheckApproval,
+holds, reviews, merges and publishing. It leaves out the v1 guidance for
+Task decomposition, Task drafts, replacements, recovery actions, failure
+signals and Monitor. Workflow v2 ignores `concierge.actions`: the startup
+notice says so, and a grant recorded by an earlier v1 session does not
+list or allow the recovery tools. In Workflow v2, `get_goal` adds a `v2`
+field to each Task with its stage, hold reason, wait (what it waits for,
+since when, and the next automatic event) and Executor question status. The
+field holds host codes and times, never question, answer or escalation text,
+so the Concierge sends the Operator to Workplace to read those. The tool list
+omits `draft_task`, `draft_supersede` and `wait_execution` in Workflow v2.
+
+The on-demand Concierge that Workplace starts in Workflow v2 has no
+`request_planner` tool, so it drafts a Goal with
+`draft_goal` directly. The tool's input schema lists every required field
+and limit: `title`, `description`, `acceptance` (1 to 32 items) and
+`scope` with `paths` (1 to 64), `actors`, `maxTasks` (1 to 1000) and
+`budgets` (`maxExecutionMs`, `maxRetries`, `maxTokens`). The host still
+validates the draft. A rejected draft returns `invalid-arguments` with a
+fixed message that names the field and its constraint, such as
+`content.scope.maxTasks is required and must be an integer from 1 to 1000`.
+The message never repeats the submitted text. `draft_task` reports its
+fields the same way. The Operator approves every Concierge Goal draft.
+
 Set `concierge.baseTreesMaxBytes` in user configuration or the target's
 private `local.json` to an integer from 0 to 1 TiB in bytes. The target's
 setting takes precedence. For example, a cap of 2 GiB is

@@ -938,6 +938,9 @@ async function waitForDrain(drain: Promise<void>, workplace?: AbortSignal) {
   }
 }
 
+export const conciergeActionsIgnoredInV2 =
+  "concierge.actions is ignored in Workflow v2. The v2 Concierge only talks with the operator and takes no Task actions.";
+
 export async function startConcierge(
   deps: ConciergeDeps,
   options: ConciergeOptions,
@@ -1557,14 +1560,16 @@ export async function startConcierge(
       let sandboxStartedAt: number | undefined;
       let researchCallerDeadline: number | undefined;
       // Record the grant before the Host API can list or run an action tool.
+      // Workflow v2 grants no Concierge actions (ADR 0006 D10), even when an
+      // earlier v1 session recorded a grant.
       const actions = v2
-        ? store.conciergeActionsState()
+        ? undefined
         : store.recordConciergeActionsSetting(
             options.conciergeActions ?? config.concierge?.actions ?? [],
             options.conciergeActionsLaunch,
           );
       const recoveryActions =
-        actions.enabled && actions.groups.includes("recovery");
+        actions?.enabled === true && actions.groups.includes("recovery");
       let channel: ConciergeEventChannel | undefined;
       let monitorSetupFailed = false;
       if (conciergeVariable && recoveryActions) {
@@ -1583,7 +1588,13 @@ export async function startConcierge(
           } catch {}
         }
       }
-      if (actions.enabled)
+      if (!actions) {
+        if (
+          (options.conciergeActions ?? config.concierge?.actions ?? []).length >
+          0
+        )
+          deps.note?.(conciergeActionsIgnoredInV2);
+      } else if (actions.enabled)
         deps.note?.(
           `Concierge actions are on (${actions.groups.join(", ")}). Workplace lists each action and can stop them.`,
         );
@@ -1679,6 +1690,7 @@ export async function startConcierge(
           ...options,
           mode,
           outputLanguage: outputLanguage?.language,
+          workflow: v2 ? "v2" : "v1",
           recoveryActions,
           monitor: channel !== undefined,
           secretResearch,

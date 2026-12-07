@@ -45,6 +45,10 @@ import {
 } from "../src/local-orchestrator/operator-attention.ts";
 import { goalBranch } from "../src/local-orchestrator/model.ts";
 import { taskJournal } from "../src/local-orchestrator/tasks.ts";
+import {
+  initV2Task,
+  transitionV2Task,
+} from "../src/local-orchestrator/workflow-store.ts";
 import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
 import { createSecretScreen } from "../src/secret-file.ts";
 
@@ -801,6 +805,331 @@ test("Concierge draft_task refuses a v2 Goal", async (t) => {
     },
   );
   assert.deepEqual(store.listProposals(), proposals);
+});
+
+// A Goal as an operator would draft it with the on-demand v2 Concierge.
+const japaneseGoal = {
+  title: "設定画面に言語の切り替えを足す",
+  description:
+    "Workplace の設定画面で、表示言語を日本語と英語から選べるようにする。\n選んだ言語は次に開いたときも残す。",
+  acceptance: [
+    "設定画面で日本語と英語を選べる",
+    "選んだ言語が再読み込みの後も残る",
+    "bun test が通る",
+  ],
+  scope: {
+    paths: ["src/operator-ui/web/", "test/operator-ui-settings.test.ts"],
+    actors: ["Planner", "Executor", "Reviewer"],
+    maxTasks: 4,
+    budgets: { maxExecutionMs: 1_800_000, maxRetries: 2, maxTokens: 400_000 },
+  },
+};
+
+test("v2 on-demand Concierge drafts a Japanese Goal from the schema alone", async (t) => {
+  const { store, connectInMemory } = hostFixture(t, undefined, tmpdir());
+  store.configureWorkflow("v2");
+  const client = connectInMemory({ requester: undefined });
+  const { result } = await client.request("tools/list");
+  const names = result.tools.map(({ name }: { name: string }) => name);
+  assert.ok(names.includes("draft_goal"));
+  assert.ok(!names.includes("request_planner"));
+  const { inputSchema } = result.tools.find(
+    ({ name }: { name: string }) => name === "draft_goal",
+  );
+  const content = inputSchema.properties.content;
+  assert.deepEqual(content.required, [
+    "title",
+    "description",
+    "acceptance",
+    "scope",
+  ]);
+  assert.equal(content.additionalProperties, false);
+  assert.deepEqual(content.properties.scope.required, [
+    "paths",
+    "actors",
+    "maxTasks",
+    "budgets",
+  ]);
+  assert.deepEqual(content.properties.scope.properties.maxTasks, {
+    type: "integer",
+    minimum: 1,
+    maximum: 1000,
+  });
+  assert.deepEqual(content.properties.scope.properties.budgets.required, [
+    "maxExecutionMs",
+    "maxRetries",
+    "maxTokens",
+  ]);
+  assert.equal(content.properties.acceptance.maxItems, 32);
+  assert.equal(content.properties.scope.properties.paths.maxItems, 64);
+
+  const { isError, data } = await client.call("draft_goal", {
+    content: japaneseGoal,
+  });
+  assert.equal(isError, false);
+  const { goalId } = store.decide(data.id, {
+    decision: "approve",
+    answerer: { kind: "human" },
+    digest: data.digest,
+  });
+  assert.ok(goalId);
+  const goal = store.getGoal(goalId)!;
+  assert.equal(goal.content.title, japaneseGoal.title);
+  assert.deepEqual(goal.content.acceptance, japaneseGoal.acceptance);
+  assert.equal(goal.content.scope.maxTasks, 4);
+});
+
+test("draft_goal invalid-arguments names the failing field without echoing it", async (t) => {
+  const { store, listen, apiCalls } = hostFixture(t);
+  const client = await listen();
+  const marker = "秘密のマーカー-UNIQUE";
+  const { scope } = japaneseGoal;
+  const without = <T extends object>(value: T, key: keyof T) => {
+    const { [key]: _removed, ...rest } = value;
+    return rest;
+  };
+  const cases: [object, RegExp][] = [
+    [
+      { ...japaneseGoal, note: marker },
+      /^content must be an object with title/,
+    ],
+    [without(japaneseGoal, "title"), /^content\.title is required/],
+    [
+      { ...japaneseGoal, title: `${marker}\n2行目` },
+      /^content\.title .*line breaks/,
+    ],
+    [
+      { ...japaneseGoal, title: "あ".repeat(201) },
+      /^content\.title .*1 to 200 characters/,
+    ],
+    [without(japaneseGoal, "description"), /^content\.description is required/],
+    [without(japaneseGoal, "acceptance"), /^content\.acceptance is required/],
+    [
+      { ...japaneseGoal, acceptance: [] },
+      /^content\.acceptance .*1 to 32 distinct/,
+    ],
+    [
+      { ...japaneseGoal, acceptance: [marker, marker] },
+      /^content\.acceptance .*distinct/,
+    ],
+    [{ ...japaneseGoal, policies: { merge: "agent" } }, /^content\.policies /],
+    [
+      { ...japaneseGoal, dependsOn: [marker] },
+      /^content\.dependsOn .*Goal refs/,
+    ],
+    [without(japaneseGoal, "scope"), /^content\.scope is required/],
+    [
+      { ...japaneseGoal, scope: { ...scope, extra: marker } },
+      /^content\.scope .*no other fields/,
+    ],
+    [
+      { ...japaneseGoal, scope: without(scope, "paths") },
+      /^content\.scope\.paths is required/,
+    ],
+    [
+      { ...japaneseGoal, scope: { ...scope, paths: [`../${marker}`] } },
+      /^content\.scope\.paths .*"\.\."/,
+    ],
+    [
+      { ...japaneseGoal, scope: { ...scope, profiles: [marker] } },
+      /^content\.scope\.profiles .*base/,
+    ],
+    [
+      { ...japaneseGoal, scope: without(scope, "actors") },
+      /^content\.scope\.actors is required/,
+    ],
+    [
+      { ...japaneseGoal, scope: without(scope, "maxTasks") },
+      /^content\.scope\.maxTasks is required and must be an integer from 1 to 1000/,
+    ],
+    [
+      { ...japaneseGoal, scope: { ...scope, maxTasks: 1001 } },
+      /^content\.scope\.maxTasks /,
+    ],
+    [
+      { ...japaneseGoal, scope: without(scope, "budgets") },
+      /^content\.scope\.budgets must be an object/,
+    ],
+    [
+      {
+        ...japaneseGoal,
+        scope: { ...scope, budgets: without(scope.budgets, "maxTokens") },
+      },
+      /^content\.scope\.budgets\.maxTokens is required/,
+    ],
+    [
+      {
+        ...japaneseGoal,
+        scope: { ...scope, budgets: { ...scope.budgets, maxRetries: 11 } },
+      },
+      /^content\.scope\.budgets\.maxRetries .*0 to 10/,
+    ],
+    [
+      {
+        ...japaneseGoal,
+        scope: { ...scope, budgets: { ...scope.budgets, maxExecutionMs: 1.5 } },
+      },
+      /^content\.scope\.budgets\.maxExecutionMs .*integer/,
+    ],
+    [
+      { ...japaneseGoal, description: "\ud800" },
+      /^content\.description must be well-formed/,
+    ],
+  ];
+  for (const [content, message] of cases) {
+    const { isError, data } = await client.call("draft_goal", { content });
+    assert.equal(isError, true);
+    assert.equal(data.code, "invalid-arguments");
+    assert.match(data.message, message);
+    assert.ok(!data.message.includes(marker));
+  }
+  const missing = await client.call("draft_goal", {});
+  assert.match(missing.data.message, /^content must be an object/);
+  const task = await client.call("draft_task", {
+    content: {
+      ...taskContent,
+      goalId: "g1",
+      budgets: { ...budgets, maxTokens: 0 },
+    },
+  });
+  assert.equal(task.data.code, "invalid-arguments");
+  assert.match(task.data.message, /^content\.budgets\.maxTokens /);
+  assert.deepEqual(store.listProposals(), []);
+  assert.ok(!JSON.stringify(apiCalls()).includes(marker));
+});
+
+test("v2 Concierge reads Task stage and wait from get_goal and sees no v1 Task tools", async (t) => {
+  const { store, connectInMemory } = hostFixture(t, undefined, tmpdir());
+  store.configureWorkflow("v2");
+  const draft = store.proposeGoal(goalContent, { kind: "operator" });
+  const { goalId } = store.decide(draft.id, {
+    decision: "approve",
+    answerer: { kind: "human" },
+    digest: draft.digest,
+  });
+  assert.ok(goalId);
+  const receipt = store.proposeTask(
+    { ...taskContent, goalId },
+    { kind: "operator" },
+  );
+  assert.equal(receipt.status, "registered");
+  const { taskId } = receipt;
+  store.workflowWrite((db, audit) => {
+    initV2Task(db, audit, taskId, goalId);
+    transitionV2Task(db, audit, taskId, 0, {
+      stage: "plan",
+      branch: "lo/task-deadbeef",
+      reason: "assigned",
+    });
+  });
+  const client = connectInMemory({ requester: undefined });
+  const { result } = await client.request("tools/list");
+  const names = result.tools.map(({ name }: { name: string }) => name);
+  for (const hidden of [
+    "draft_task",
+    "draft_supersede",
+    "wait_execution",
+    "request_planner",
+  ])
+    assert.ok(!names.includes(hidden), hidden);
+  for (const listed of ["draft_goal", "get_goal", "list_goals", "status"])
+    assert.ok(names.includes(listed), listed);
+  // Hidden tools keep their own refusals.
+  assert.equal(
+    (await client.call("draft_task", { content: { ...taskContent, goalId } }))
+      .data.code,
+    "workflow-v2",
+  );
+
+  const read = async () => {
+    const { isError, data } = await client.call("get_goal", { id: goalId });
+    assert.equal(isError, false);
+    const [task] = data.tasks;
+    assert.equal(task.id, taskId);
+    return task.v2;
+  };
+  assert.deepEqual(await read(), { stage: "plan", holdReason: null });
+  store.workflowWrite((db, audit) =>
+    transitionV2Task(db, audit, taskId, 1, {
+      stage: "plan",
+      holdReason: "task-budget",
+      reason: "held",
+    }),
+  );
+  const held = await read();
+  assert.equal(held.stage, "plan");
+  assert.equal(held.holdReason, "task-budget");
+  assert.equal(held.wait.waitingFor, "task-budget");
+  assert.equal(typeof held.wait.since, "string");
+  assert.equal(held.wait.nextAutomatic, null);
+  assert.deepEqual(Object.keys(held).sort(), ["holdReason", "stage", "wait"]);
+});
+
+test("v1 get_goal Tasks have no v2 field", async (t) => {
+  const { store, connectInMemory } = hostFixture(t);
+  const draft = store.proposeGoal(goalContent, { kind: "operator" });
+  const { goalId } = store.decide(draft.id, {
+    decision: "approve",
+    answerer: { kind: "human" },
+    digest: draft.digest,
+  });
+  store.proposeTask({ ...taskContent, goalId: goalId! }, { kind: "operator" });
+  const client = connectInMemory({});
+  const { data } = await client.call("get_goal", { id: goalId });
+  assert.equal(data.tasks.length, 1);
+  assert.equal(Object.hasOwn(data.tasks[0], "v2"), false);
+});
+
+test("draft schemas offer only the target profiles and constrain title and dependsOn", async (t) => {
+  const { connectInMemory } = hostFixture(t, "bun-glibc");
+  const client = connectInMemory({});
+  const { result } = await client.request("tools/list");
+  const schemaOf = (name: string) =>
+    result.tools.find((tool: { name: string }) => tool.name === name)
+      .inputSchema.properties.content;
+  const goal = schemaOf("draft_goal");
+  const task = schemaOf("draft_task");
+  const target = ["base", "db", "browser", "bun-glibc"];
+  assert.deepEqual(
+    goal.properties.scope.properties.profiles.items.enum,
+    target,
+  );
+  assert.deepEqual(task.properties.profile.enum, target);
+  const title = new RegExp(goal.properties.title.pattern, "u");
+  assert.ok(title.test("設定画面 🛠"));
+  assert.ok(!title.test("two\nlines"));
+  assert.ok(!title.test("bell\u0007"));
+  assert.ok(!title.test("c1\u0085"));
+  const dependsOn = new RegExp(goal.properties.dependsOn.items.pattern, "u");
+  assert.ok(dependsOn.test("G17"));
+  assert.ok(dependsOn.test("g3"));
+  assert.ok(dependsOn.test(randomUUID()));
+  assert.ok(!dependsOn.test("Goal 17"));
+});
+
+test("draft_task schema lists the required Task fields", async (t) => {
+  const { listen } = hostFixture(t);
+  const client = await listen();
+  const { result } = await client.request("tools/list");
+  const { inputSchema } = result.tools.find(
+    ({ name }: { name: string }) => name === "draft_task",
+  );
+  const content = inputSchema.properties.content;
+  assert.equal(content.additionalProperties, false);
+  assert.deepEqual(content.required, [
+    "goalId",
+    "title",
+    "description",
+    "acceptance",
+    "actor",
+    "profile",
+    "paths",
+    "dependsOn",
+    "budgets",
+  ]);
+  assert.ok(!Object.hasOwn(content.properties, "supersedes"));
+  for (const key of Object.keys(taskContent))
+    assert.ok(Object.hasOwn(content.properties, key), key);
 });
 
 test("Concierge cannot draft a Task with supersedes or call Task retirement tools", async (t) => {

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Concierge `draft_goal` and `draft_task` publish the full content schema,
+  and a rejected draft names the failing field and constraint without
+  repeating the draft. The v2 on-demand Concierge can draft valid Goals
+  without `request_planner`.
+- The Workflow v2 Concierge uses an operator-only system prompt for Goal
+  drafting, state explanations and Workplace hand-offs. Workflow v2 ignores
+  `concierge.actions` with a startup notice and does not apply recovery
+  grants recorded by earlier v1 sessions.
 - Workflow v2 Executors can checkpoint and ask a question with a single VM
   slot. The Goal's read-only Planner answers routine questions within the
   Task recovery budget. Workplace keeps human hand-offs across restarts and
