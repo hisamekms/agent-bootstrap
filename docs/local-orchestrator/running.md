@@ -1074,7 +1074,11 @@ deadline. After investigating a merge hold, use `task-resume <ref>` for a
 fresh retry window. If GitHub refuses the merge method, resume and authorize
 the other method. An accepted request can still complete on GitHub after
 `merge-unconfirmed`, so it continues to fence that base until the host
-observes the merge or the PR closes.
+observes the merge or the PR closes. A request whose outcome is unknown,
+such as one that failed without a recognized reason, also keeps the fence.
+The Task neither rebases nor sends again until GitHub shows the PR merged
+or closed, or a fresh read shows it still open at the same head while main
+still equals the base.
 
 After verifying the merge, Workplace marks the Task `done`. The Goal stays
 active while the Planner replans after the batch is terminal.

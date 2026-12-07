@@ -265,6 +265,7 @@ class ChangedTask extends OrchestratorStoreError {
 
 const waitingFailures = new Set([
   "publish-merge-pending",
+  "publish-merge-outcome-unknown",
   "publish-merge-head-changed",
   "publish-merge-base-moved",
   "publish-merge-failed",
@@ -555,24 +556,80 @@ export class TaskPublisher {
     );
   }
 
-  #acceptedMergeTime(state: V2Task) {
-    const { store } = this.#o;
-    const accepted = this.#mergeIntents(state).find(
-      (intent) => intent.acceptedAt,
-    );
-    if (!accepted?.acceptedAt) return undefined;
-    const resumed = store.workflowRead(
+  #lastHumanResume(state: V2Task) {
+    const resumed = this.#o.store.workflowRead(
       (db) =>
         db
           .query<{ at: string }>(
             `SELECT at FROM events WHERE subject_id = ? AND kind = 'task.operator-action'
-       AND json_extract(data, '$.action') = 'resume' ORDER BY rowid DESC LIMIT 1`,
+       AND json_extract(data, '$.action') = 'resume'
+       AND json_extract(data, '$.answerer.kind') = 'human'
+       AND json_extract(data, '$.origin') IN ('cli', 'operator-ui')
+       ORDER BY rowid DESC LIMIT 1`,
           )
           .get(state.taskId)?.at,
     );
+    return resumed ? Date.parse(resumed) : 0;
+  }
+
+  /**
+   * A merge intent without a result has an unknown outcome: the request may
+   * have reached GitHub. It is settled only by a terminal PR observation or by
+   * a fresh read that shows the PR still open at the intent's head while main
+   * still equals the intent's base. Until then the Task neither rebases nor
+   * sends again, and the intent keeps fencing its base for siblings.
+   */
+  async #settleUnknownMerges(
+    state: V2Task,
+    destination: PublishDestination,
+    pr: PublishPullRequest,
+    canAct: boolean,
+  ) {
+    const unknown = this.#mergeIntents(state, pr.number).filter(
+      (intent) => !intent.acceptedAt,
+    );
+    if (!unknown.length) return false;
+    const { provider, store, clock } = this.#o;
+    const main = await provider.remoteHead({
+      ...destination,
+      branch: destination.base,
+    });
+    if (!main) throw new PublishError("publish-poll-failed");
+    const settled = unknown.filter(
+      (intent) => pr.head === intent.head && main === intent.base,
+    );
+    if (settled.length)
+      store.workflowWrite((_db, audit) => {
+        for (const intent of settled)
+          recordV2MergeResult(audit, state.taskId, intent, {
+            state: "open",
+            accepted: false,
+            reason: "not-merged",
+            remoteHead: pr.head,
+            main,
+          });
+      });
+    const pending = unknown.filter((intent) => !settled.includes(intent));
+    if (!pending.length) return false;
+    if (!canAct) return true;
+    const since = Math.max(
+      ...pending.map((intent) => Date.parse(intent.at)),
+      this.#lastHumanResume(state),
+    );
+    if ((clock ?? Date.now)() - since >= reconcileDeadlineMs)
+      this.#hold(state, "merge-unconfirmed");
+    else throw new PublishError("publish-merge-outcome-unknown");
+    return true;
+  }
+
+  #acceptedMergeTime(state: V2Task) {
+    const accepted = this.#mergeIntents(state).find(
+      (intent) => intent.acceptedAt,
+    );
+    if (!accepted?.acceptedAt) return undefined;
     return Math.max(
       Date.parse(accepted.acceptedAt),
-      resumed ? Date.parse(resumed) : 0,
+      this.#lastHumanResume(state),
     );
   }
 
@@ -796,6 +853,8 @@ export class TaskPublisher {
       this.#hold(state, "auto-merge-enabled");
       return;
     }
+    if (pr && (await this.#settleUnknownMerges(state, destination, pr, canAct)))
+      return;
     const acceptedAt = canAct ? this.#acceptedMergeTime(state) : undefined;
     if (acceptedAt !== undefined) {
       if ((this.#o.clock ?? Date.now)() - acceptedAt >= reconcileDeadlineMs)
@@ -1141,6 +1200,8 @@ export class TaskPublisher {
           method,
           remoteEnforcement,
           mergeable: pr.mergeable,
+          // Older gh releases cannot report merge queue membership.
+          remoteMergeQueue: pr.remoteMergeQueueUnknown ? "unknown" : "absent",
           fenceChecked: true,
           matched: true,
         });

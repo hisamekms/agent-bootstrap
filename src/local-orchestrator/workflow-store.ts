@@ -1726,10 +1726,10 @@ export function v2BaseFenced(
        AND json_extract(e.data, '$.base') = ?3
        AND e.subject_id IS NOT ?4
        AND ${unresolvedMergeResult}
-       AND (r.rowid IS NOT NULL OR EXISTS (
+       AND EXISTS (
          SELECT 1 FROM task_stages s WHERE s.task_id = e.subject_id
-           AND s.stage = 'merge-queue' AND s.hold_reason IS NULL
-       ))
+           AND s.stage NOT IN ('done', 'withdrawn')
+       )
      LIMIT 1`,
     )
     .get(destination.repository, destination.base, base, taskId ?? null);
@@ -2044,19 +2044,16 @@ export function transitionV2Task(
     revision: revision + 1,
     updatedAt: audit.at,
   };
+  // A merge intent without a result may already have reached GitHub, and an
+  // accepted one may still complete there. Neither is abandoned while the PR
+  // can still merge: the publisher settles them from a terminal observation
+  // or a fresh read (TaskPublisher #settleUnknownMerges). Once the PR is
+  // closed or the Task is terminal, no outstanding request can merge it.
   if (
-    current.stage === "merge-queue" &&
-    (holdReason !== current.holdReason ||
-      stage !== current.stage ||
-      baseMainCommit !== current.baseMainCommit ||
-      candidateCommit !== current.candidateCommit ||
-      journalAttempt !== current.journalAttempt ||
-      checkDigest !== current.checkDigest ||
-      prNumber !== current.prNumber)
+    (current.stage === "merge-queue" || current.holdReason === "pr-closed") &&
+    (stage === "withdrawn" || stage === "done" || holdReason === "pr-closed")
   ) {
     for (const intent of v2UnresolvedMergeIntents(db, taskId)) {
-      // GitHub may still complete an accepted request. Only a terminal PR
-      // observation can resolve that intent and release its fence.
       if (!intent.acceptedAt)
         recordV2MergeResult(audit, taskId, intent, {
           state: "abandoned",

@@ -2677,6 +2677,10 @@ const publishFailures = {
     "マージ条件を確認中",
     "GitHub で PR のチェック状況を確認できます。",
   ],
+  "publish-merge-outcome-unknown": [
+    "マージの結果を確認中",
+    "GitHub でマージされたかどうかを確認するまで、同じ基点の他の Task はマージしません。",
+  ],
   "publish-close-failed": [
     "PR を閉じられませんでした",
     "GitHub で PR の状態を確認してください。",

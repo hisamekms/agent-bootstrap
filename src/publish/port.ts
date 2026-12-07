@@ -124,6 +124,7 @@ export type PublishFailure =
   | "publish-merge-blocked"
   | "publish-merge-method-not-allowed"
   | "publish-merge-pending"
+  | "publish-merge-outcome-unknown"
   | "pr-retargeted"
   | "publish-close-failed"
   | "publish-close-unconfirmed"

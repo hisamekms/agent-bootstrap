@@ -42,6 +42,7 @@ import {
 import {
   finishCheckRun,
   saveV2CheckEvidence,
+  v2BaseFenced,
 } from "../src/local-orchestrator/workflow-store.ts";
 import {
   normalizePublishMergedAt,
@@ -358,11 +359,19 @@ function fixture(sibling?: {
         "operator-ui",
         note,
         merge,
+        merge && store.v2TaskOperatorView(taskId)?.merge?.reviewDigest,
       ),
     authorizeMerge: (
       method: "squash" | "merge" | "rebase" = "squash",
       revision = stage().revision,
-    ) => store.operatorV2TaskMerge(taskId, revision, method, "operator-ui"),
+    ) =>
+      store.operatorV2TaskMerge(
+        taskId,
+        revision,
+        method,
+        "operator-ui",
+        store.v2TaskOperatorView(taskId)?.merge?.reviewDigest,
+      ),
     remote: (head: string | null) => {
       remoteHead = head;
     },
@@ -2390,6 +2399,7 @@ test("approve with merge durably binds the human authorization before the host s
       main,
       remoteHead: candidate,
       remoteEnforcement: "not-strict",
+      remoteMergeQueue: "absent",
       fenceChecked: true,
       matched: true,
     },
@@ -2482,16 +2492,26 @@ for (const crashedAfterEffect of [true, false]) {
       ),
       Array(count).fill(intent.operationId),
     );
+    const results = mergeAudit(events, "task.publish-result");
+    // A still-open PR at the intent's head and base settles the first intent
+    // as not merged before the host sends again.
     assert.deepEqual(
-      mergeAudit(events, "task.publish-result").map(
-        ({ operationId }) => operationId,
-      ),
-      Array(count).fill(intent.operationId),
+      results.map(({ operationId }) => operationId),
+      Array(crashedAfterEffect ? 1 : 3).fill(intent.operationId),
     );
+    if (!crashedAfterEffect)
+      assert.partialDeepStrictEqual(
+        results.find(({ state }) => state === "open"),
+        {
+          state: "open",
+          accepted: false,
+          reason: "not-merged",
+        },
+      );
   });
 }
 
-test("an unreadable PR with an unresolved merge intent is held after ten minutes", async () => {
+test("an unreadable PR with an unresolved merge intent is held after ten minutes and keeps fencing", async () => {
   using f = fixture();
   f.ready();
   const publisher = f.publisher();
@@ -2499,6 +2519,7 @@ test("an unreadable PR with an unresolved merge intent is held after ten minutes
   f.action("approve", undefined, "squash");
   f.crashAfter("merge-before-effect");
   await assert.rejects(publisher.tick(), /simulated crash/);
+  const read = f.provider.readPullRequest;
   f.provider.readPullRequest = async () => {
     throw new PublishError("publish-poll-failed");
   };
@@ -2509,13 +2530,30 @@ test("an unreadable PR with an unresolved merge intent is held after ten minutes
   await restarted.tick();
   assert.equal(f.stage().holdReason, "merge-unconfirmed");
   assert.equal(f.mergeCalls.length, 1);
-  assert.partialDeepStrictEqual(
-    mergeAudit(f.events(), "task.publish-result")[0],
-    {
-      state: "abandoned",
-      reason: "merge-unconfirmed",
-    },
+  // The outcome is unknown, so the hold neither abandons nor settles it.
+  assert.deepEqual(mergeAudit(f.events(), "task.publish-result"), []);
+  const [intent] = mergeAudit(
+    f.events(),
+    "task.publish-authorized",
+  ) as unknown as {
+    destination: PublishDestination;
+  }[];
+  assert.ok(intent);
+  assert.ok(
+    f.store.workflowRead((db) => v2BaseFenced(db, intent.destination, main)),
   );
+  // A fresh read with the PR open at the same head and base settles it.
+  f.provider.readPullRequest = read;
+  f.action("resume");
+  await restarted.tick();
+  assert.partialDeepStrictEqual(
+    mergeAudit(f.events(), "task.publish-result").find(
+      ({ state }) => state === "open",
+    ),
+    { state: "open", accepted: false, reason: "not-merged" },
+  );
+  assert.equal(f.stage().stage, "done");
+  assert.equal(f.mergeCalls.length, 2);
 });
 
 for (const [evidence, pr, hold] of [
@@ -2595,12 +2633,14 @@ test("resume gives a rejected stable merge operation three fresh attempts", asyn
   const intents = mergeAudit(f.events(), "task.publish-authorized");
   assert.equal(intents.length, 3);
   assert.equal(new Set(intents.map(({ operationId }) => operationId)).size, 1);
+  // Each failed send is settled by a fresh read of the open PR on the same base.
   assert.partialDeepStrictEqual(
     mergeAudit(f.events(), "task.publish-result")[0],
     {
       operationId: intents[0]?.operationId,
-      state: "abandoned",
-      reason: "merge-rejected",
+      state: "open",
+      accepted: false,
+      reason: "not-merged",
     },
   );
   f.action("resume");
@@ -2985,8 +3025,9 @@ for (const accepted of [false, true]) {
         assert.partialDeepStrictEqual(
           mergeAudit(a.events(), "task.publish-result")[0],
           {
-            state: "abandoned",
-            reason: "merge-rejected",
+            state: "open",
+            accepted: false,
+            reason: "not-merged",
           },
         );
       }
@@ -3005,57 +3046,43 @@ for (const accepted of [false, true]) {
   );
 }
 
-for (const reason of [
-  "approval-invalidated",
-  "clean-rebase",
-  "operator-withdraw",
-  "pr-closed",
-  "remote-merge-queue",
-  "remote-checks-failed",
-] as const) {
-  test(`${reason} atomically abandons unresolved intents from every tuple`, async () => {
-    using f = fixture();
-    f.ready();
-    const publisher = f.publisher();
-    await publisher.tick();
-    f.action("approve", undefined, "squash");
-    f.crashAfter("merge-before-effect");
-    await assert.rejects(publisher.tick(), /simulated crash/);
-    const prior = f
-      .events()
-      .find(
-        ({ kind, data }) =>
-          kind === "task.publish-authorized" &&
-          (data as { step?: string }).step === "merge",
-      )!.data as object;
-    f.store.workflowWrite((_db, audit) => {
-      audit.append("task.publish-authorized", "task", f.taskId, {
-        ...prior,
-        operationId: digest,
-        head: newMain,
-        base: mergedHead,
-      });
+function unknownOutcomeFixture() {
+  const f = fixture();
+  f.ready();
+  return f;
+}
+
+async function crashWithForeignIntent(f: ReturnType<typeof fixture>) {
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.action("approve", undefined, "squash");
+  f.crashAfter("merge-before-effect");
+  await assert.rejects(publisher.tick(), /simulated crash/);
+  const prior = f
+    .events()
+    .find(
+      ({ kind, data }) =>
+        kind === "task.publish-authorized" &&
+        (data as { step?: string }).step === "merge",
+    )!.data as { destination: PublishDestination };
+  // An intent from an earlier tuple whose outcome is unknown.
+  f.store.workflowWrite((_db, audit) => {
+    audit.append("task.publish-authorized", "task", f.taskId, {
+      ...prior,
+      operationId: digest,
+      head: newMain,
+      base: mergedHead,
     });
-    switch (reason) {
-      case "approval-invalidated":
-        f.checkVersion(digest);
-        break;
-      case "clean-rebase":
-        f.main(newMain);
-        break;
-      case "operator-withdraw":
-        f.action("withdraw");
-        break;
-      case "pr-closed":
-        f.prState({ state: "closed" });
-        break;
-      case "remote-merge-queue":
-        f.prState({ remoteMergeQueue: true });
-        break;
-      case "remote-checks-failed":
-        f.prState({ mergeable: "blocked", checks: "failed" });
-        break;
-    }
+  });
+  return { publisher, destination: prior.destination };
+}
+
+for (const reason of ["operator-withdraw", "pr-closed"] as const) {
+  test(`${reason} atomically abandons unresolved intents from every tuple`, async () => {
+    using f = unknownOutcomeFixture();
+    const { publisher } = await crashWithForeignIntent(f);
+    if (reason === "operator-withdraw") f.action("withdraw");
+    else f.prState({ state: "closed" });
     await publisher.tick();
     const results = mergeAudit(f.events(), "task.publish-result");
     assert.equal(results.length, 2);
@@ -3068,6 +3095,59 @@ for (const reason of [
           ({ operationId }) => operationId,
         ),
       ),
+    );
+    assert.equal(f.mergeCalls.length, 1);
+  });
+}
+
+for (const change of [
+  "approval-invalidated",
+  "clean-rebase",
+  "remote-merge-queue",
+  "remote-checks-failed",
+] as const) {
+  test(`an unknown merge outcome blocks ${change} and keeps fencing until merge-unconfirmed`, async () => {
+    using f = unknownOutcomeFixture();
+    const { publisher, destination } = await crashWithForeignIntent(f);
+    const before = f.stage();
+    switch (change) {
+      case "approval-invalidated":
+        f.checkVersion(digest);
+        break;
+      case "clean-rebase":
+        f.main(newMain);
+        break;
+      case "remote-merge-queue":
+        f.prState({ remoteMergeQueue: true });
+        break;
+      case "remote-checks-failed":
+        f.prState({ mergeable: "blocked", checks: "failed" });
+        break;
+    }
+    await publisher.tick();
+    // A remote merge queue entry is still held for the human; the outcome
+    // stays unknown and nothing is abandoned.
+    const queued = change === "remote-merge-queue";
+    assert.partialDeepStrictEqual(f.stage(), {
+      stage: before.stage,
+      holdReason: queued ? "remote-merge-queue" : null,
+      baseMainCommit: before.baseMainCommit,
+      candidateCommit: before.candidateCommit,
+      journalAttempt: before.journalAttempt,
+    });
+    f.advanceClock(11 * 60_000);
+    await publisher.tick();
+    assert.equal(
+      f.stage().holdReason,
+      queued ? "remote-merge-queue" : "merge-unconfirmed",
+    );
+    assert.ok(
+      !mergeAudit(f.events(), "task.publish-result").some(
+        ({ state }) => state === "abandoned",
+      ),
+    );
+    assert.ok(
+      f.store.workflowRead((db) => v2BaseFenced(db, destination, mergedHead)),
     );
     assert.equal(f.mergeCalls.length, 1);
   });
@@ -3338,13 +3418,10 @@ test("a failed abandonment audit rolls back the merge-queue transition", async (
       )
       .run(),
   );
-  f.checkVersion(digest);
+  f.prState({ state: "closed" });
   await assert.rejects(publisher.tick());
   assert.deepEqual(f.stage(), before);
   assert.deepEqual(mergeAudit(f.events(), "task.publish-result"), []);
-  assert.ok(
-    !f.events().some(({ kind }) => kind === "task.approval-invalidated"),
-  );
 });
 
 test("GitHub acceptance is recorded even when the following detail read fails", async () => {
@@ -3376,4 +3453,119 @@ test("GitHub acceptance is recorded even when the following detail read fails", 
   await f.publisher().tick();
   assert.equal(sends, 1);
   assert.equal(f.stage().stage, "merge-queue");
+});
+
+test("an unclassified send error after GitHub merged keeps the sibling fenced through a lagging PR read", async () => {
+  using db = orchestratorFixture("task-publish-unknown-outcome-");
+  using active = openTestStore(db.filename, undefined, {
+    maxActiveTasksPerGoal: 2,
+  });
+  const a = fixture({ db: { ...db, store: active.store } });
+  a.store.setProjectDefaults({ "task-registration": "human" }, operator);
+  const proposal = a.store.proposeTask(
+    { ...a.store.getTask(a.taskId)!.content, title: "Write another guide" },
+    { kind: "host" },
+  );
+  a.store.decide(proposal.id, {
+    decision: "approve",
+    answerer: human,
+    digest: proposal.digest,
+  });
+  const other = a.store.listTasks(a.goalId).find(({ id }) => id !== a.taskId);
+  assert.ok(other);
+  const b = fixture({ db: a, goalId: a.goalId, taskId: other.id });
+  const bBranch = `ab/${other.ref.toLowerCase()}-${b.taskId.slice(0, 8)}`;
+  const providerFor = (dest: PublishDestination) =>
+    dest.branch === bBranch ? b.provider : a.provider;
+  let mainSeen = main;
+  let lagging: PublishPullRequest | undefined;
+  let aSends = 0;
+  const provider: PublishProvider = {
+    ...a.provider,
+    async remoteHead(dest) {
+      return dest.branch === dest.base
+        ? mainSeen
+        : providerFor(dest).remoteHead(dest);
+    },
+    async findPullRequest(dest, ...args) {
+      return providerFor(dest).findPullRequest(dest, ...args);
+    },
+    async findOpenBranchPullRequest(dest) {
+      return providerFor(dest).findOpenBranchPullRequest(dest);
+    },
+    async readPullRequest(dest, ...args) {
+      if (providerFor(dest) === a.provider && lagging) return lagging;
+      return providerFor(dest).readPullRequest(dest, ...args);
+    },
+    async openPullRequest(dest, ...args) {
+      return providerFor(dest).openPullRequest(dest, ...args);
+    },
+    async push(dest, ...args) {
+      return providerFor(dest).push(dest, ...args);
+    },
+    // Only B may rebase here; an A rebase would fail B's step check.
+    async ensureReviewBase(dest, ...args) {
+      return b.provider.ensureReviewBase(dest, ...args);
+    },
+    async mergePullRequest(dest, ...args) {
+      if (providerFor(dest) === a.provider) {
+        aSends++;
+        // GitHub merges, but the command reports an unclassified failure and
+        // later PR reads still show the old open state.
+        lagging = a.pr() ?? undefined;
+        a.merge();
+        b.main(mergedHead);
+        mainSeen = mergedHead;
+        throw new PublishError("publish-merge-failed");
+      }
+      await providerFor(dest).mergePullRequest(dest, ...args);
+    },
+  };
+  const git: TaskPublishGit = {
+    ...a.git,
+    async export(state, ...args) {
+      return (state.taskId === b.taskId ? b.git : a.git).export(state, ...args);
+    },
+    async rebase(state, ...args) {
+      return (state.taskId === b.taskId ? b.git : a.git).rebase(state, ...args);
+    },
+  };
+  a.ready();
+  b.ready(main, newMain);
+  const publisher = a.publisher(undefined, git, true, 20 * 60_000, provider);
+  await publisher.tick();
+  a.action("approve", undefined, "squash");
+  b.action("approve", undefined, "squash");
+  for (let i = 0; i < 4; i++) {
+    await publisher.tick();
+    a.advanceClock(61_000);
+  }
+  assert.equal(aSends, 1);
+  assert.deepEqual(b.mergeCalls, []);
+  // A's outcome stays unknown: no settlement, no rebase, and the base stays fenced.
+  assert.deepEqual(mergeAudit(a.events(), "task.publish-result"), []);
+  assert.equal(a.stage().baseMainCommit, main);
+  const [intent] = mergeAudit(
+    a.events(),
+    "task.publish-authorized",
+  ) as unknown as {
+    destination: PublishDestination;
+  }[];
+  assert.ok(intent);
+  assert.ok(
+    a.store.workflowRead((db) =>
+      v2BaseFenced(db, intent.destination, main, b.taskId),
+    ),
+  );
+  a.advanceClock(11 * 60_000);
+  await publisher.tick();
+  assert.equal(a.stage().holdReason, "merge-unconfirmed");
+  assert.deepEqual(b.mergeCalls, []);
+  // Once GitHub's read catches up, the merge is observed and A completes.
+  lagging = undefined;
+  a.action("resume");
+  await publisher.tick();
+  assert.equal(a.stage().stage, "done");
+  assert.equal(aSends, 1);
+  assert.deepEqual(b.mergeCalls, []);
 });

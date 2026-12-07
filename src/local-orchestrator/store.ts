@@ -3083,7 +3083,7 @@ export class OrchestratorStore {
     confirmation?: string,
   ) {
     const review = this.#v2MergeReview(state)!;
-    if (confirmation !== undefined && confirmation !== review.reviewDigest)
+    if (confirmation === undefined || confirmation !== review.reviewDigest)
       throw new OrchestratorStoreError("confirmation-mismatch");
     audit.append("task.merge-authorized", "task", state.taskId, {
       answerer: { kind: "human" },
