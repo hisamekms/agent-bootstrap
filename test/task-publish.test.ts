@@ -3154,6 +3154,29 @@ test("an unknown merge outcome settles after the deadline when main moved extern
   assert.equal(f.mergeCalls.length, 1);
 });
 
+test("an unknown merge outcome is not settled by the deadline when merge queue membership is unknown", async () => {
+  using f = unknownOutcomeFixture();
+  const publisher = f.publisher();
+  await publisher.tick();
+  f.action("approve", undefined, "squash");
+  f.crashAfter("merge-before-effect");
+  await assert.rejects(publisher.tick(), /simulated crash/);
+  f.main(newMain);
+  f.prState({ remoteMergeQueueUnknown: true });
+  const restarted = f.publisher();
+  await restarted.tick();
+  assert.equal(f.stage().holdReason, null);
+  f.advanceClock(11 * 60_000);
+  await restarted.tick();
+  assert.partialDeepStrictEqual(f.stage(), {
+    stage: "merge-queue",
+    holdReason: "merge-unconfirmed",
+    baseMainCommit: main,
+  });
+  assert.deepEqual(mergeAudit(f.events(), "task.publish-result"), []);
+  assert.equal(f.mergeCalls.length, 1);
+});
+
 test("an unknown merge outcome on a foreign PR head settles immediately as not merged", async () => {
   using f = unknownOutcomeFixture();
   await crashWithForeignIntent(f);

@@ -605,7 +605,9 @@ export class TaskPublisher {
         ? "not-merged-head-changed"
         : main === intent.base
           ? "not-merged"
-          : now - Date.parse(intent.at) >= reconcileDeadlineMs
+          : // Without merge queue visibility, an open PR may still be queued.
+            !pr.remoteMergeQueueUnknown &&
+              now - Date.parse(intent.at) >= reconcileDeadlineMs
             ? "not-merged-after-deadline"
             : null;
     const settled = unknown.flatMap((intent) => {
@@ -626,6 +628,16 @@ export class TaskPublisher {
       });
     if (settled.length === unknown.length) return false;
     if (!canAct) return true;
+    const since = Math.max(
+      ...unknown
+        .filter((intent) => !settled.some((entry) => entry.intent === intent))
+        .map((intent) => Date.parse(intent.at)),
+      this.#lastHumanResume(state),
+    );
+    if (now - since >= reconcileDeadlineMs) {
+      this.#hold(state, "merge-unconfirmed");
+      return true;
+    }
     throw new PublishError("publish-merge-outcome-unknown");
   }
 
