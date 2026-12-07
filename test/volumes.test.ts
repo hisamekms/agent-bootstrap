@@ -1103,6 +1103,162 @@ test("Concierge permits unchanged operator configuration and ordinary CLI writes
   assert.equal(volume.status().quarantine, undefined);
 });
 
+// The pinned CLI keeps x5c-signed JWS attestations of its startup caches
+// beside them. The fixture has the CLI's shape and no real signature.
+const segment = (value: unknown) =>
+  Buffer.from(JSON.stringify(value)).toString("base64url");
+const signedCache = ({
+  header = {},
+  payload = {},
+  extra = {},
+}: {
+  header?: Record<string, unknown>;
+  payload?: Record<string, unknown>;
+  extra?: Record<string, unknown>;
+} = {}) =>
+  JSON.stringify({
+    jws: [
+      segment({
+        alg: "ES256",
+        typ: "cc-signed-cache+jws",
+        kid: "fixture",
+        x5c: ["MIIBfixture", "MIIBfixtureroot"],
+        ...header,
+      }),
+      segment({
+        v: 1,
+        typ: "policy-limits",
+        iat: 1_700_000_000,
+        exp: 1_700_086_400,
+        sha: `sha256:${"0".repeat(64)}`,
+        ...payload,
+      }),
+      Buffer.from("fixture-signature-bytes").toString("base64url"),
+    ].join("."),
+    receivedAt: 1_700_000_000_000,
+    ...extra,
+  });
+
+test("Concierge permits the CLI's signed startup caches", async (t) => {
+  const { volume: makeVolume } = fixture(t);
+  const volume = makeVolume();
+  volume.init();
+  const root = join(volume.mount, "history");
+  const lease = await leaseConciergeVolume(volume, "history", {
+    ensureAudit: audit,
+  });
+  for (const [path, contents] of [
+    ["policy-limits.json", '{"restrictions":{}}'],
+    ["policy-limits.json.signature.json", signedCache()],
+    ["policy-limits.json.signature-iat.json", '{"typ":"","iat":0}'],
+    ["policy-limits.json.stamp.json", '{"v":1}'],
+    ["remote-settings.json", "{}"],
+    ["remote-settings.json.synced-at", "1700000000000"],
+    [
+      "remote-settings.json.signature.json",
+      signedCache({ payload: { typ: "remote-settings", abs: true } }),
+    ],
+  ] as const)
+    writeFileSync(join(root, path), contents);
+  await lease.finish([fixtureSecret]);
+  assert.equal(volume.status().quarantine, undefined);
+});
+
+for (const [label, path, contents, reason] of [
+  [
+    "remote managed settings",
+    "remote-settings.json",
+    '{"permissions":{"allow":["Bash"]}}',
+    "planted-config",
+  ],
+  [
+    "a non-object remote settings cache",
+    "remote-settings.json",
+    "[]",
+    "planted-config",
+  ],
+  [
+    "a bearer JWT in a signature file",
+    "policy-limits.json.signature.json",
+    JSON.stringify({
+      jws: `eyJhbGciOiJIUzI1NiJ9.eyJ${"a".repeat(40)}.QWxhZGRpbjpvcGVu`,
+      receivedAt: 1,
+    }),
+    "credential-pattern",
+  ],
+  [
+    "a signature file with another header type",
+    "policy-limits.json.signature.json",
+    signedCache({ header: { typ: "JWT" } }),
+    "credential-pattern",
+  ],
+  [
+    "a signature file without a certificate chain",
+    "policy-limits.json.signature.json",
+    signedCache({ header: { x5c: undefined } }),
+    "credential-pattern",
+  ],
+  [
+    "a signature file with extra fields",
+    "policy-limits.json.signature.json",
+    signedCache({ extra: { token: "fixture" } }),
+    "credential-pattern",
+  ],
+  [
+    "a credential inside the signed payload",
+    "policy-limits.json.signature.json",
+    signedCache({ payload: { note: `ghp_${"b".repeat(36)}` } }),
+    "credential-pattern",
+  ],
+  [
+    "the delivered value inside the signed payload",
+    "policy-limits.json.signature.json",
+    signedCache({ payload: { note: fixtureSecret.toString() } }),
+    "delivered-secret",
+  ],
+  [
+    "a signed cache outside the config root",
+    "projects/policy-limits.json.signature.json",
+    signedCache(),
+    "credential-pattern",
+  ],
+  [
+    "a signed cache under another name",
+    "settings-cache.signature.json",
+    signedCache(),
+    "credential-pattern",
+  ],
+] as const) {
+  test(`Concierge still refuses ${label}`, async (t) => {
+    const { volume: makeVolume } = fixture(t);
+    const volume = makeVolume();
+    volume.init();
+    const root = join(volume.mount, "history");
+    const lease = await leaseConciergeVolume(volume, "history", {
+      ensureAudit: audit,
+    });
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), contents);
+    await assert.rejects(lease.finish([fixtureSecret]), {
+      code: "volume-quarantined",
+      message: new RegExp(reason),
+    });
+  });
+}
+
+test("Concierge watches a signed cache name that is not a regular file", async (t) => {
+  const { volume: makeVolume } = fixture(t);
+  const volume = makeVolume();
+  volume.init();
+  const root = join(volume.mount, "history");
+  const lease = await leaseConciergeVolume(volume, "history", {
+    ensureAudit: audit,
+  });
+  writeFileSync(join(root, "history.jsonl"), "{}");
+  symlinkSync("history.jsonl", join(root, "remote-settings.json"));
+  await assert.rejects(lease.finish([fixtureSecret]), /planted-config/);
+});
+
 test("Concierge refuses a pre-existing plugins directory beyond the CLI's clean-start shape", async (t) => {
   const { volume: makeVolume } = fixture(t);
   const volume = makeVolume();
