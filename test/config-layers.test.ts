@@ -2102,3 +2102,34 @@ test("project recovery reads the private configuration through canonical state p
       /valid UTF-8 JSON/.test(error.message),
   );
 });
+
+test("v2 pacing settings belong to private local.json and enforce their bounds", () => {
+  const pacing = { goalConcurrency: 8, maxWaitMs: 86_400_000 };
+  const settings = { version: 1, pacing };
+  const local = parseConfig(settings, "local");
+  const merged = mergeConfig({ version: 1 }, undefined, local);
+  assert.deepEqual(merged.config.pacing, pacing);
+  assert.equal(merged.sources.pacing, "local");
+  assert.equal(parseConfig({ version: 1 }, "local").pacing, undefined);
+  assert.deepEqual(parseConfig({ version: 1, pacing: {} }, "local").pacing, {});
+  assert.equal(
+    parseConfig({ version: 1, pacing: { maxWaitMs: 0 } }, "local").pacing
+      ?.maxWaitMs,
+    0,
+  );
+  for (const layer of ["user", "approved"] as const)
+    assert.throws(
+      () => parseConfig(settings, layer),
+      /pacing.*private local.json/,
+    );
+  for (const [field, values] of [
+    ["goalConcurrency", [0, 9, 1.5, -1]],
+    ["maxWaitMs", [-1, 0.5, 86_400_001]],
+  ] as const) {
+    for (const value of values)
+      assert.throws(
+        () => parseConfig({ version: 1, pacing: { [field]: value } }, "local"),
+        new RegExp(`pacing\\.${field}`),
+      );
+  }
+});

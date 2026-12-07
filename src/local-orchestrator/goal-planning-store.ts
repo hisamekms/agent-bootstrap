@@ -125,17 +125,32 @@ export function goalSeedText(content: GoalContent) {
   };
 }
 
+export function plannerRationaleBlocks(
+  answer: Extract<PlannerAnswer, { kind: "next" }>,
+) {
+  return answer.tasks.map((proposed, index) =>
+    [
+      ...(answer.tasks.length > 1
+        ? [`Task ${index + 1}: ${proposed.title}`]
+        : []),
+      proposed.rationale,
+      "Pacing: " + JSON.stringify(proposed.pacing),
+    ].join("\n"),
+  );
+}
+
+export function plannerRemaining(
+  answer: Extract<PlannerAnswer, { kind: "next" }>,
+) {
+  return answer.remaining.length
+    ? "Remaining: " + JSON.stringify(answer.remaining)
+    : "";
+}
+
 export function plannerRationale(
   answer: Extract<PlannerAnswer, { kind: "next" }>,
 ) {
-  const proposed = answer.tasks[0]!;
-  return [
-    proposed.rationale,
-    "Pacing: " + JSON.stringify(proposed.pacing),
-    answer.remaining.length
-      ? "Remaining: " + JSON.stringify(answer.remaining)
-      : "",
-  ]
+  return [...plannerRationaleBlocks(answer), plannerRemaining(answer)]
     .filter(Boolean)
     .join("\n");
 }

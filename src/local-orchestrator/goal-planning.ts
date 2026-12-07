@@ -22,6 +22,7 @@ import { parsePlannerAnswer, type PlannerAnswer } from "./planner-answer.ts";
 import { OrchestratorStoreError, type OrchestratorStore } from "./store.ts";
 import { ContractError, type TaskContent } from "./model.ts";
 import { HostAuditError } from "../trusted-host.ts";
+import { plannerActiveTasks } from "./workflow-store.ts";
 import type { ReadCurrentMain } from "./live-base.ts";
 
 export type GoalPlannerInput = {
@@ -37,6 +38,8 @@ export type GoalPlannerInput = {
     goalScope: NonNullable<
       ReturnType<OrchestratorStore["getGoal"]>
     >["content"]["scope"];
+    goalConcurrency: number;
+    activeTasks: ReturnType<typeof plannerActiveTasks>;
     tasks: { id: string; title: string; status: string }[];
     evidence: ReturnType<typeof goalEvidenceCandidates>;
     previousFailure?: string;
@@ -61,6 +64,7 @@ export async function planGoal(
   scan?: CredentialScanner,
 ) {
   const { goal, event } = turn;
+  const goalConcurrency = store.v2GoalConcurrency;
   const details = { triggerEventId: event };
   type RejectionDetails = { field?: string; rule?: string };
   const reject = (
@@ -165,6 +169,10 @@ export async function planGoal(
         ...details,
         main,
         goalScope: goal.content.scope,
+        goalConcurrency,
+        activeTasks: store.workflowRead((db) =>
+          plannerActiveTasks(db, goal.id),
+        ),
         tasks,
         evidence: candidates.slice(0, 512),
         ...(turn.attempts > 0 && {
@@ -241,9 +249,13 @@ export async function planGoal(
 
   if (answer.kind !== "propose-decision" && answer.kind !== "next")
     return fail("unsupported-planner-decision");
-  // PR 5a schedules one Task; later planned work stays in the rationale.
-  if (answer.kind === "next" && answer.tasks.length !== 1)
-    return fail("expected-one-next-task");
+  if (answer.kind === "next") {
+    if (goalConcurrency === 1 || answer.tasks.length === 0) {
+      if (answer.tasks.length !== 1) return fail("expected-one-next-task");
+    } else if (answer.tasks.length > goalConcurrency) {
+      return fail("too-many-next-tasks");
+    }
+  }
   try {
     await screenGoalNoteWrite(
       scan,
@@ -262,19 +274,20 @@ export async function planGoal(
     );
     return reason ? fail(reason) : true;
   }
-  const next = answer.tasks[0]!;
   const profile = goal.content.scope.profiles[0];
   if (!profile) return fail("task-constraints");
   try {
-    const task = plannerTask(goal, next, profile);
-    await planner.validateTask?.(task, main);
+    const planned = answer.tasks.map((next) =>
+      plannerTask(goal, next, profile),
+    );
+    for (const task of planned) await planner.validateTask?.(task, main);
     if (!canContinue()) return false;
     const reason = store.recordPlannerTask(
       goal.id,
       executionId,
       result.invocationId,
       answer,
-      task,
+      planned,
     );
     return reason ? fail(reason) : true;
   } catch (error) {
@@ -312,7 +325,10 @@ export function plannerTask(
     profile,
     dependsOn: [],
     title: next.title,
-    description: next.description,
+    description:
+      next.pacing.kind === "start-with-caution"
+        ? next.description + "\n\nPlanner caution (pacing): " + next.pacing.note
+        : next.description,
     acceptance: next.acceptance.includes(RELEASABLE_MAIN)
       ? next.acceptance
       : [...next.acceptance, RELEASABLE_MAIN],

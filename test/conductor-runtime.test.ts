@@ -1,8 +1,10 @@
+import type { PacingAnswer } from "../src/local-orchestrator/planner-answer.ts";
 import {
   consecutiveDiagnosisReplans,
   v2Diagnosis,
 } from "../src/local-orchestrator/investigator-store.ts";
 import {
+  recordTaskPacingProposal,
   v2CheckFeedback,
   v2RecoverySnapshot,
 } from "../src/local-orchestrator/workflow-store.ts";
@@ -4294,3 +4296,299 @@ test("The final Investigator round trip reaches the limit and hands off without 
   assert.equal(calls, 1);
   assert.ok(!env.calls.includes("worker"));
 });
+
+function pacingFixture(maxWaitMs?: number) {
+  const fixture = orchestratorFixture("conductor-pacing-");
+  const { store } = fixture;
+  store.configureWorkflow("v2");
+  const initialized: string[] = [];
+  let now = Date.now();
+  const conductor = new Conductor({
+    store,
+    currentMain: async () => base,
+    clock: () => now,
+    pacingMaxWaitMs: maxWaitMs,
+    tryVmJobSlot: () =>
+      assert.fail("pacing and base pinning do not use VM slots"),
+    canContinue: () => true,
+    tasks: {
+      readV2VerificationDigest: () => digest,
+      async initializeV2(task) {
+        initialized.push(task.id);
+        return true;
+      },
+      openV2: async () => assert.fail("unexpected Executor"),
+    },
+  });
+  function task(title: string) {
+    const budgets = { maxRetries: 1, maxTokens: 500, maxExecutionMs: 1000 };
+    const paths = ["docs/"];
+    const proposal = store.proposeGoal(
+      {
+        title,
+        description: "",
+        acceptance: ["Document changes"],
+        scope: {
+          actors: ["Executor"],
+          profiles: ["base"],
+          paths,
+          maxTasks: 2,
+          budgets,
+        },
+      },
+      { kind: "operator" },
+    );
+    const { goalId } = store.decide(proposal.id, {
+      decision: "approve",
+      answerer: { kind: "human" },
+      digest: proposal.digest,
+    });
+    const content = {
+      goalId: goalId!,
+      title,
+      description: "Fixture Task",
+      acceptance: ["Document changes"],
+      actor: "Executor",
+      profile: "base",
+      paths,
+      budgets,
+      dependsOn: [],
+    };
+    const receipt = store.proposeTask(content, { kind: "host" });
+    assert.equal(receipt.status, "registered");
+    return {
+      taskId: receipt.taskId,
+      goalId: goalId!,
+      propose(pacing: PacingAnswer, impact = "Docs only") {
+        store.workflowWrite((db, audit) => {
+          const executionId = randomUUID();
+          recordTaskPacingProposal(
+            db,
+            audit,
+            receipt.id,
+            goalId!,
+            executionId,
+            {
+              title,
+              description: content.description,
+              acceptance: content.acceptance,
+              predictedPaths: paths,
+              pacing,
+              impact,
+              overlap: "low",
+              rationale: "Fixture rationale",
+              adoptedHandoffIds: [],
+            },
+          );
+          audit.append("goal.planner-settled", "goal", goalId!, {
+            executionId,
+            readNoteVersion: 1,
+            triggerEventId: "fixture-trigger",
+          });
+        });
+      },
+      holdStarted() {
+        store.transitionV2Task(
+          receipt.taskId,
+          store.v2Task(receipt.taskId)!.revision,
+          {
+            stage: "implement",
+            reason: "fixture-hold",
+            holdReason: "needs-scope",
+            baseMainCommit: base,
+          },
+        );
+      },
+      state: () => store.v2Task(receipt.taskId)!,
+      decisions: () =>
+        store.workflowRead((db) =>
+          db
+            .query<{
+              resolved: string;
+              rule: string;
+              waited_ms: number;
+              wait_goal_id: string | null;
+              impact: string | null;
+              caution: string | null;
+              at: string;
+            }>("SELECT * FROM pacing_decisions WHERE task_id = ? ORDER BY id")
+            .all(receipt.taskId),
+        ),
+    };
+  }
+  return {
+    ...fixture,
+    task,
+    conductor,
+    initialized,
+    setClock(value: number) {
+      now = value;
+    },
+  };
+}
+
+test("pacing logs one wait without starving a later Goal, then starts when its target reaches done", async () => {
+  using f = pacingFixture();
+  const target = f.task("Started wait target");
+  const waiter = f.task("Waiter");
+  const later = f.task("Later Goal");
+  target.holdStarted();
+  waiter.propose({
+    kind: "wait",
+    goalId: target.goalId,
+    taskId: target.taskId,
+  });
+  await f.conductor.tick();
+  assert.deepEqual(f.initialized, [later.taskId]);
+  assert.equal(waiter.state().stage, "plan");
+  assert.equal(waiter.state().baseMainCommit, null);
+  assert.equal(later.decisions()[0]?.rule, "no-planner");
+  const waitingOnWaiter = f.task("Waiting Tasks are not targets");
+  waitingOnWaiter.propose({
+    kind: "wait",
+    goalId: waiter.goalId,
+    taskId: waiter.taskId,
+  });
+  later.holdStarted();
+  await f.conductor.tick();
+  assert.equal(waitingOnWaiter.decisions()[0]?.rule, "wait-target-idle");
+  const [wait] = waiter.decisions();
+  assert.equal(waiter.decisions().length, 1);
+  assert.equal(wait?.resolved, "wait");
+  assert.equal(wait.rule, "accepted");
+  assert.equal(wait.wait_goal_id, target.goalId);
+  const waitEvent = f.store
+    .listEvents({ subjectId: waiter.goalId, limit: 20 })
+    .find(({ kind }) => kind === "pacing.resolved");
+  assert.partialDeepStrictEqual(waitEvent?.data, {
+    taskId: waiter.taskId,
+    waitTaskId: target.taskId,
+    goalConcurrency: 1,
+    goalActive: 1,
+  });
+  waitingOnWaiter.holdStarted();
+  f.store.transitionV2Task(target.taskId, target.state().revision, {
+    stage: "done",
+    reason: "fixture-done",
+    holdReason: null,
+    candidateCommit: candidate,
+  });
+  f.setClock(Date.parse(wait.at) + 30);
+  await f.conductor.tick();
+  assert.equal(waiter.state().baseMainCommit, base);
+  const start = waiter.decisions()[1];
+  assert.equal(start?.rule, "wait-target-idle");
+  assert.equal(start.waited_ms, 30);
+});
+
+for (const [label, maxWaitMs, elapsed, expectedRows] of [
+  ["configured timeout", 100, 100, 2],
+  ["default timeout", undefined, 3_600_000, 2],
+  ["immediate timeout", 0, 0, 1],
+] as const) {
+  test(`pacing starts after the ${label}`, async () => {
+    using f = pacingFixture(maxWaitMs);
+    const target = f.task("Started wait target");
+    const waiter = f.task("Waiter");
+    target.holdStarted();
+    waiter.propose({
+      kind: "wait",
+      goalId: target.goalId,
+      taskId: target.taskId,
+    });
+    await f.conductor.tick();
+    if (elapsed > 0) {
+      assert.equal(waiter.state().baseMainCommit, null);
+      const startOfWait = Date.parse(waiter.decisions()[0]!.at);
+      f.setClock(startOfWait + elapsed - 1);
+      await f.conductor.tick();
+      assert.equal(waiter.state().baseMainCommit, null);
+      f.setClock(startOfWait + elapsed);
+      await f.conductor.tick();
+    }
+    assert.equal(waiter.state().baseMainCommit, base);
+    const decisions = waiter.decisions();
+    assert.equal(decisions.length, expectedRows);
+    assert.equal(decisions.at(-1)?.rule, "wait-timeout");
+    assert.equal(decisions.at(-1)?.waited_ms, elapsed);
+  });
+}
+
+for (const scenario of [
+  "unknown",
+  "self",
+  "caution",
+  "long-caution",
+  "cycle",
+] as const) {
+  test(`pacing resolves ${scenario} before starting`, async () => {
+    using f = pacingFixture();
+    const task = f.task("Candidate");
+    const other = scenario === "cycle" ? f.task("Unstarted target") : undefined;
+    const caution =
+      scenario === "long-caution"
+        ? "A".repeat(2001)
+        : "Check the overlapping docs";
+    switch (scenario) {
+      case "unknown":
+        task.propose({
+          kind: "wait",
+          goalId: "unknown-goal",
+          taskId: "unknown-task",
+        });
+        break;
+      case "self":
+        task.propose({
+          kind: "wait",
+          goalId: task.goalId,
+          taskId: task.taskId,
+        });
+        break;
+      case "caution":
+      case "long-caution":
+        task.propose(
+          { kind: "start-with-caution", note: caution },
+          "B".repeat(2001),
+        );
+        break;
+      case "cycle":
+        task.propose({
+          kind: "wait",
+          goalId: other!.goalId,
+          taskId: other!.taskId,
+        });
+        other!.propose({
+          kind: "wait",
+          goalId: task.goalId,
+          taskId: task.taskId,
+        });
+        break;
+    }
+    await f.conductor.tick();
+    assert.equal(task.state().baseMainCommit, base);
+    const [start] = task.decisions();
+    assert.equal(start?.resolved, "start");
+    assert.equal(
+      start.rule,
+      {
+        unknown: "wait-target-idle",
+        self: "fallback-invalid",
+        caution: "accepted",
+        "long-caution": "accepted",
+        cycle: "wait-target-idle",
+      }[scenario],
+    );
+    if (scenario === "unknown") assert.equal(start.wait_goal_id, null);
+    if (scenario === "caution") {
+      assert.equal(start.caution, caution);
+      assert.equal(start.impact, null);
+    }
+    if (scenario === "long-caution") assert.equal(start.caution, null);
+    if (other) {
+      task.holdStarted();
+      await f.conductor.tick();
+      assert.equal(other.decisions()[0]?.resolved, "wait");
+      assert.equal(other.state().baseMainCommit, null);
+    }
+  });
+}

@@ -1045,6 +1045,19 @@ recovery budget usage. The separate Resume action resets that usage.
 Projects whose Executor configuration disables WorkSession cannot use
 Executor questions.
 
+## Set Task pacing in Workflow v2
+
+In the target's private `local.json`, set `pacing.goalConcurrency` to 1–8
+(default 1) to limit how many Tasks each Goal can have in progress. The Planner
+proposes a batch when the Goal is idle and plans again once that batch is
+terminal. Tasks each open a PR to main and share the exclusive VM lease
+stage by stage. With a limit of 2 or more, enable GitHub's **Require branches
+to be up to date before merging** setting for main.
+
+Set `pacing.maxWaitMs` to 0–86,400,000 ms (default 3,600,000) to cap a Task's
+wait for an already-started Task. Set it to 0 to start immediately and record
+a timeout. The audit timeline records pacing decisions.
+
 ## Read an Investigator diagnosis in Workflow v2
 
 On a diagnosable hold, the Conductor starts a read-only Investigator when a

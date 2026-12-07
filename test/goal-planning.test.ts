@@ -1,3 +1,4 @@
+import { plannerCreatedTask } from "../src/local-orchestrator/investigator-store.ts";
 import { Conductor } from "../src/local-orchestrator/conductor-runtime.ts";
 import { codexRoleCommand } from "../src/codex-exec.ts";
 import { workSessionAdapter } from "../src/work-session.ts";
@@ -909,6 +910,8 @@ test("A diagnosis replan delivers the Goal note without a Planner session audit"
       triggerEventId: executionId,
       main,
       goalScope: f.store.getGoal(goalId)!.content.scope,
+      goalConcurrency: 1,
+      activeTasks: [],
       tasks: [],
       evidence: [],
     },
@@ -1503,4 +1506,291 @@ test("Codex question Planner uses a one-shot read-only schema and preserves the 
     /-s read-only .* --output-schema \/review\/planner-answer-schema.json/,
   );
   assert.match(command.argv[2]!, /head -c 65536 \/tmp\/plan.txt/);
+});
+
+function batchDecision(count: number) {
+  const single = nextTask();
+  return {
+    ...single,
+    tasks: Array.from({ length: count }, (_, index) => ({
+      ...single.tasks[0]!,
+      title: `Example ${index + 1}`,
+      pacing:
+        index === 1
+          ? {
+              kind: "start-with-caution",
+              note: "Coordinate edits to the example.",
+            }
+          : { kind: "start" },
+    })),
+  };
+}
+
+for (const [limit, count, error] of [
+  [1, 2, "expected-one-next-task"],
+  [2, 3, "too-many-next-tasks"],
+  [2, 2, "fixture-validation-failed"],
+] as const) {
+  test(`Planner batch rejection is atomic (${error})`, async () => {
+    using f = fixture();
+    using concurrent = openTestStore(f.filename, undefined, {
+      maxActiveTasksPerGoal: limit,
+    });
+    const { store } = concurrent;
+    store.configureWorkflow("v2");
+    const goalId = register(store);
+    const validated: string[] = [];
+    assert.equal(
+      await planGoal(
+        store,
+        async () => main,
+        {
+          run: async (input) => answer(input, batchDecision(count)),
+          contains: async () => false,
+          async validateTask(task) {
+            validated.push(task.title);
+            if (validated.length === 2)
+              throw new GoalPlannerFailure("fixture-validation-failed");
+          },
+        },
+        store.nextGoalPlanningTurn()!,
+        () => true,
+      ),
+      true,
+    );
+    assert.deepEqual(
+      validated,
+      count === limit ? ["Example 1", "Example 2"] : [],
+    );
+    assert.deepEqual(store.listTasks(goalId), []);
+    assert.equal(
+      store.getGoalNote(goalId)?.sections["plan-rationale"].length,
+      0,
+    );
+    assert.equal(
+      store.workflowRead((db) =>
+        db.query("SELECT * FROM task_pacing_proposals").all(),
+      ).length,
+      0,
+    );
+    assert.equal(store.nextGoalPlanningTurn()?.reason, error);
+  });
+}
+
+test("the Planner registers two overlapping Tasks in answer order and the Conductor pins both within the Goal limit", async () => {
+  using f = fixture();
+  using concurrent = openTestStore(f.filename, undefined, {
+    maxActiveTasksPerGoal: 2,
+  });
+  const { store } = concurrent;
+  store.configureWorkflow("v2");
+  const goalId = register(store);
+  await turn(store, async (input) => {
+    assert.equal(input.request.goalConcurrency, 2);
+    return answer(input, batchDecision(2));
+  });
+  const [first, second] = store.listTasks(goalId);
+  assert.deepEqual(
+    [first?.content.title, second?.content.title],
+    ["Example 1", "Example 2"],
+  );
+  assert.ok(first && second);
+  assert.deepEqual(second.content.dependsOn, []);
+  assert.equal(
+    store.workflowRead((db) => plannerCreatedTask(db, second.id)),
+    true,
+  );
+  assert.equal(
+    second.content.description,
+    taskContent.description +
+      "\n\nPlanner caution (pacing): Coordinate edits to the example.",
+  );
+  assert.deepEqual(
+    store.workflowRead((db) =>
+      db
+        .query("SELECT kind, overlap FROM task_pacing_proposals ORDER BY rowid")
+        .all(),
+    ),
+    [
+      { kind: "start", overlap: "low" },
+      { kind: "start-with-caution", overlap: "low" },
+    ],
+  );
+  const rationale = store
+    .getGoalNote(goalId)
+    ?.sections["plan-rationale"].map(({ text }) => text)
+    .join("\n");
+  assert.match(
+    rationale!,
+    /Task 1: Example 1\nStart with the example\nPacing:.*\nTask 2: Example 2\nStart with the example\nPacing:.*\nRemaining:/,
+  );
+  const settled = store
+    .listEvents({ subjectId: goalId, limit: 20 })
+    .find(({ kind }) => kind === "goal.planner-settled");
+  assert.partialDeepStrictEqual(settled?.data, {
+    taskCount: 2,
+    goalConcurrency: 2,
+    predictedOverlaps: 1,
+  });
+  assert.equal(store.nextGoalPlanningTurn(), undefined);
+
+  const thirdTask = addTask(store, goalId);
+  const initialized: string[] = [];
+  const conductor = new Conductor({
+    store,
+    tasks: {
+      readV2VerificationDigest: () => "f".repeat(64),
+      async initializeV2(task) {
+        initialized.push(task.id);
+        return true;
+      },
+      openV2: async () =>
+        assert.fail("the fixture holds the Tasks after initialization"),
+    },
+    currentMain: async () => main,
+    tryVmJobSlot: () => assert.fail("base pinning requires no VM"),
+    canContinue: () => true,
+  });
+  for (const task of [first, second]) {
+    await conductor.tick();
+    const state = store.v2Task(task.id)!;
+    assert.equal(state.baseMainCommit, main);
+    assert.equal(state.stage, "implement");
+    store.transitionV2Task(task.id, state.revision, {
+      stage: state.stage,
+      holdReason: "needs-scope",
+      reason: "fixture-hold",
+    });
+  }
+  assert.deepEqual(initialized, [first.id, second.id]);
+  assert.equal(store.nextStartableV2Task(), null);
+  assert.equal(store.beginV2Stage(thirdTask, 0), false);
+});
+
+test("Planner request lists only started Tasks of other active Goals and bounds both lists", async () => {
+  using f = fixture();
+  const { store } = f;
+  const goalId = register(store);
+  addTask(store, goalId); // An unstarted Task should never appear as a wait target.
+  const predictedPaths = Array.from(
+    { length: 33 },
+    (_, i) => `docs/file-${i}.md`,
+  );
+  const taskIds: string[] = [];
+  for (let i = 0; i < 33; i++) {
+    const other = register(store);
+    const receipt = store.proposeTask(
+      { ...taskContent, goalId: other, paths: predictedPaths },
+      { kind: "host" },
+    );
+    assert.equal(receipt.status, "registered");
+    taskIds.push(receipt.taskId);
+    store.transitionV2Task(receipt.taskId, 0, {
+      stage: "implement",
+      reason: "fixture-start",
+      baseMainCommit: main,
+    });
+  }
+  const waitingGoal = register(store);
+  const fake = runner(store, async (plan, id) => {
+    assert.ok(
+      plan.command.argv.some((arg) =>
+        arg.includes("Propose exactly one in-scope next Task"),
+      ),
+    );
+    assert.ok(
+      plan.command.argv.some((arg) =>
+        arg.includes("Wait only for a Task listed in request.json activeTasks"),
+      ),
+    );
+    const file = plan.sandbox.readOnlyFiles?.find(
+      ({ path }) => path === "request.json",
+    );
+    assert.ok(file);
+    const request = JSON.parse(Buffer.from(file.bytes).toString());
+    assert.equal(request.goalConcurrency, 1);
+    assert.deepEqual(
+      request.activeTasks.map(({ taskId }: { taskId: string }) => taskId),
+      taskIds.slice(0, 32),
+    );
+    assert.deepEqual(
+      request.activeTasks[0].predictedPaths,
+      predictedPaths.slice(0, 32),
+    );
+    assert.equal(request.activeTasks[0].stage, "implement");
+    return {
+      id,
+      outcome: "ok",
+      response: Buffer.from(claudeResult({ result: "{}" })),
+    };
+  });
+  assert.equal(store.nextGoalPlanningTurn()?.goal.id, waitingGoal);
+  let inspected = false;
+  await turn(store, async (input) => {
+    await fake.runGoalPlanner(input, f.root, () => true);
+    inspected = true;
+    return answer(input, nextTask());
+  });
+  assert.ok(inspected);
+});
+
+test("a batch adopts all handoffs in one Goal note and supplies each Task its own handoff", async () => {
+  using f = fixture();
+  using concurrent = openTestStore(f.filename, undefined, {
+    maxActiveTasksPerGoal: 2,
+  });
+  const { store } = concurrent;
+  store.configureWorkflow("v2");
+  const goalId = register(store);
+  const priorTasks = [addTask(store, goalId), addTask(store, goalId)];
+  for (const [index, taskId] of priorTasks.entries()) {
+    const memo = frameExecutorProgress(
+      Buffer.from(
+        JSON.stringify({
+          verified: `Fixture ${index + 1} passed.`,
+          remaining: "Follow-up docs",
+          next: "Add an example",
+        }),
+      ),
+    )!;
+    store.workflowWrite((db, audit) => {
+      const state = store.v2Task(taskId)!;
+      saveExecutorCheckpoint(
+        db,
+        audit,
+        { ...state, baseMainCommit: main },
+        candidate,
+        memo,
+        randomUUID(),
+      );
+      transitionV2Task(db, audit, taskId, state.revision, {
+        stage: "withdrawn",
+        reason: "operator-withdraw",
+      });
+    });
+  }
+  const previous = store.getGoalNote(goalId)!;
+  const handoffIds = previous.sections["findings-handoff"].map(
+    ({ provenance }) => provenance.sourceRecordId,
+  );
+  assert.equal(handoffIds.length, 2);
+  const decision = batchDecision(2);
+  for (const [index, task] of decision.tasks.entries())
+    task.adoptedHandoffIds = [handoffIds[index]!];
+  await turn(store, async (input) => answer(input, decision));
+  const note = store.getGoalNote(goalId)!;
+  assert.equal(note.version, previous.version + 1);
+  assert.deepEqual(
+    note.sections["findings-handoff"].map(
+      ({ adoption }) => adoption?.sourceRecordId,
+    ),
+    handoffIds,
+  );
+  const tasks = store
+    .listTasks(goalId)
+    .filter(({ id }) => !priorTasks.includes(id));
+  assert.deepEqual(
+    tasks.map(({ id }) => store.selectedGoalHandoffs(id)),
+    handoffIds.map((id) => [id]),
+  );
 });

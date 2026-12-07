@@ -1,3 +1,4 @@
+import { MAX_PACING_WAIT_MS } from "../local-orchestrator/pacing.ts";
 import {
   parseChecksConfig,
   resolveChecks,
@@ -167,6 +168,11 @@ export interface ResearchSettings {
   queue: number;
 }
 
+export interface PacingSettings {
+  readonly goalConcurrency?: number;
+  readonly maxWaitMs?: number;
+}
+
 export type RecoverySettings = Partial<TaskRecoveryBudget> & {
   readonly deadlineMs?: number;
 };
@@ -175,6 +181,7 @@ export interface Config {
   version: 1;
   workflow?: "v1" | "v2";
   recovery?: RecoverySettings;
+  pacing?: PacingSettings;
   checks?: ChecksConfig;
   actors?: { Executor?: Harness };
   codex?: { model?: string; auth?: "siwc"; workSession?: boolean };
@@ -867,6 +874,35 @@ function validateRecovery(settings: object, layer: Layer, next: ConfigFix) {
   }
 }
 
+function validatePacing(settings: object, layer: Layer, next: ConfigFix) {
+  if (!Object.hasOwn(settings, "pacing")) return;
+  if (layer !== "local")
+    invalid("pacing", "Allowed only in private local.json.", next);
+  const { pacing } = settings as { pacing: unknown };
+  const values = record(pacing, "pacing", next, [
+    "goalConcurrency",
+    "maxWaitMs",
+  ]);
+  for (const [field, min, max] of [
+    ["goalConcurrency", 1, MAX_VM_JOB_SLOTS],
+    ["maxWaitMs", 0, MAX_PACING_WAIT_MS],
+  ] as const) {
+    if (!Object.hasOwn(values, field)) continue;
+    const value = values[field];
+    if (
+      typeof value !== "number" ||
+      !Number.isSafeInteger(value) ||
+      value < min ||
+      value > max
+    )
+      invalid(
+        `pacing.${field}`,
+        `Expected an integer from ${min} to ${max}.`,
+        next,
+      );
+  }
+}
+
 export function parseConfig(
   value: unknown,
   layer: Layer,
@@ -890,7 +926,14 @@ export function parseConfig(
   if (layer === "user")
     keys.push("volumes", "secrets", "microsandbox", "repositories", "vmJobs");
   if (layer === "local")
-    keys.push("hostChecks", "review", "diagnostics", "workflow", "recovery");
+    keys.push(
+      "hostChecks",
+      "review",
+      "diagnostics",
+      "workflow",
+      "recovery",
+      "pacing",
+    );
   if (layer !== "user") keys.push("commits", "checks");
   const raw = record(value, key, next);
   let vmJobs: VmJobsConfig | undefined;
@@ -923,6 +966,7 @@ export function parseConfig(
   }
   validateWorkflow(raw, layer, next);
   validateRecovery(raw, layer, next);
+  validatePacing(raw, layer, next);
   let checks: ChecksConfig | undefined;
   if (Object.hasOwn(raw, "checks")) {
     try {
@@ -1577,6 +1621,7 @@ export function mergeConfig(
       const next = layerFile(layer, env, directory);
       validateWorkflow(settings, layer, next);
       validateRecovery(settings, layer, next);
+      validatePacing(settings, layer, next);
     }
   }
   if (Object.hasOwn(user, "checks"))
@@ -1585,6 +1630,10 @@ export function mergeConfig(
       "Allowed only in approved project or private local configuration.",
       layerFile("user", env, directory),
     );
+  if (local.pacing) {
+    config.pacing = local.pacing;
+    sources.pacing = "local";
+  }
   if (local.recovery) {
     config.recovery = local.recovery;
     sources.recovery = "local";

@@ -1461,6 +1461,7 @@ export async function startConcierge(
     const conductor =
       v2 && !interactiveOnly && tasks && tryVmJobSlot
         ? new Conductor({
+            pacingMaxWaitMs: config.pacing?.maxWaitMs,
             store,
             tasks,
             currentMain,

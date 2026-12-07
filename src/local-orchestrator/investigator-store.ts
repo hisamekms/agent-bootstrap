@@ -110,9 +110,12 @@ export function plannerCreatedTask(db: Connection, taskId: string) {
     .query(
       `SELECT 1 FROM tasks t JOIN proposals p ON p.id = t.proposal_id
       WHERE t.id = ? AND p.source_json = '{"kind":"host"}'
-        AND EXISTS (SELECT 1 FROM events e
-          WHERE e.subject_kind = 'goal' AND e.subject_id = t.goal_id AND e.kind = 'goal.planner-settled'
-            AND json_extract(e.data, '$.proposalId') = t.proposal_id)
+        AND (
+          EXISTS (SELECT 1 FROM task_pacing_proposals pacing WHERE pacing.proposal_id = t.proposal_id)
+          OR EXISTS (SELECT 1 FROM events e
+            WHERE e.subject_kind = 'goal' AND e.subject_id = t.goal_id AND e.kind = 'goal.planner-settled'
+              AND json_extract(e.data, '$.proposalId') = t.proposal_id)
+        )
         AND NOT EXISTS (SELECT 1 FROM approvals a
           WHERE a.proposal_id = t.proposal_id AND a.answerer_kind = 'human')`,
     )
