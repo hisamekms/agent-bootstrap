@@ -255,6 +255,13 @@ removed during the lease. The fingerprint covers the device, inode, size,
 modification time and entry type. Guest setup may correct ownership and
 permissions, which the post-scan does not treat as a change. Any other new or
 changed configuration entry quarantines the volume as `planted-config`.
+The pinned CLI's server-fetched caches at the configuration root
+(`policy-limits.json` and its signature and stamps, the `remote-settings.json`
+signature and sync stamp, and a `remote-settings.json` that is exactly `{}`)
+may change. Remote managed settings with content stay watched, so an
+organization that has them gets `planted-config` at every launch. A signature
+file in the exact form the CLI writes is screened with the JWS separators split
+onto separate lines; see `docs/secrets/adr-0001-secret-files.md`.
 Result rows include entries examined, bytes
 screened (counting overlapping file data once) and scan duration in milliseconds.
 Post-scan result rows also record the finish mode as `unarmed` or `delivered`.

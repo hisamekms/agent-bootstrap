@@ -71,11 +71,15 @@ const cliShapeDirectories: ReadonlyMap<string, ReadonlySet<string>> = new Map([
 ]);
 const cliFile =
   /^(?:history\.jsonl|\.claude\.json(?:\.backup.*|\.\d+\.[0-9a-z]+\.tmp)?)$/;
-// Signed caches that the pinned CLI fetches at startup and keeps at the
-// config root: organization policy limits, the remote managed settings
-// signature and their stamps. The CLI verifies the x5c-signed JWS before it
-// trusts a stored copy and refetches each start. remote-settings.json itself
-// is managed settings and stays watched unless it holds no settings.
+// Server-fetched caches that the pinned CLI 2.1.332 writes at the config
+// root: organization policy limits, the remote managed settings signature and
+// their freshness stamps. The CLI requests both documents at each start, so a
+// stale or planted copy is replaced once the fetch lands. Its stamps only age
+// the copy it already holds; a future time reads as an unknown age. The CLI
+// can gate a stored copy on its x5c-signed JWS when that gate is on; this scan
+// does not authenticate the signature. remote-settings.json itself is managed
+// settings and stays watched unless it holds no settings. Re-check this list
+// with each CLI bump (docs/secrets/adr-0001-secret-files.md).
 const cliSignedCacheFile =
   /^(?:policy-limits\.json(?:\.signature\.json|\.signature-iat\.json|\.stamp\.json)?|remote-settings\.json(?:\.signature\.json|\.signature-iat\.json|\.synced-at))$/;
 const cliSignedCacheSignature =
@@ -196,28 +200,35 @@ function base64urlJson(segment: string): Record<string, unknown> | undefined {
 }
 
 /** Screen view of a CLI signed-cache signature file, or undefined when the
- * file is not exactly that shape. The JWS is an x5c-signed attestation of a
- * cache document, not a bearer token, but its compact form matches the JWT
- * rule. The view keeps every byte of the JWS and only splits its segments onto
- * separate lines, so every other rule, the decoded header and payload, and the
- * delivered-value match still apply. */
+ * file is not exactly the compact form the pinned CLI writes. The JWS is an
+ * attestation of a cache document, not a bearer token, but its compact form
+ * matches the JWT rule. The header and payload checks are a shape filter, not
+ * authentication. The view is the raw text with only the JWS's two dot
+ * separators changed to line breaks, so every byte is still screened by the
+ * other rules, the decoded header and payload, and the delivered-value match. */
 function signedCacheScreenView(bytes: Uint8Array): Buffer | undefined {
+  let text: string;
   let document: unknown;
   try {
-    document = JSON.parse(utf8.decode(bytes));
+    text = utf8.decode(bytes);
+    document = JSON.parse(text);
   } catch {
     return;
   }
   if (!document || typeof document !== "object" || Array.isArray(document))
     return;
-  const { jws, receivedAt, ...rest } = document as Record<string, unknown>;
+  const { jws, receivedAt } = document as Record<string, unknown>;
   if (
-    Object.keys(rest).length ||
     typeof jws !== "string" ||
     typeof receivedAt !== "number" ||
-    !Number.isFinite(receivedAt)
+    !Number.isSafeInteger(receivedAt) ||
+    receivedAt < 0
   )
     return;
+  // Duplicate or escaped keys, other fields and whitespace all change the
+  // text, so a hidden value cannot sit beside the parsed one.
+  const prefix = '{"jws":"';
+  if (text !== `${prefix}${jws}","receivedAt":${receivedAt}}`) return;
   const segments = jws.split(".");
   if (
     segments.length !== 3 ||
@@ -236,7 +247,10 @@ function signedCacheScreenView(bytes: Uint8Array): Buffer | undefined {
     typeof payload.iat !== "number"
   )
     return;
-  return Buffer.from(`${segments.join("\n")}\n${receivedAt}\n`);
+  const view = Buffer.from(bytes);
+  for (let index = 0; index < jws.length; index++)
+    if (jws[index] === ".") view[prefix.length + index] = 0x0a;
+  return view;
 }
 
 /** Whether a regular file holds exactly an empty JSON object. */

@@ -1007,8 +1007,12 @@ export async function runConciergeSecretTest(input: ConciergeSecretTestInput) {
                   );
                   await waitFor(
                     () =>
+                      // Wait for the self-test call, not the turn-start one.
                       (orchestrator.calls.some(
-                        ({ name }) => name === "get_inbox",
+                        ({ name, args }) =>
+                          name === "get_inbox" &&
+                          (args as { monitor?: unknown } | undefined)
+                            ?.monitor === inboxNonce,
                       ) &&
                         quiet(15_000)()) ||
                       // The TUI animates while the model works.
