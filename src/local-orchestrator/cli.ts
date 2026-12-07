@@ -14,7 +14,7 @@ import {
   goalPrOpenGuidance,
   goalPublishConfirmation,
 } from "../publish/protocol.ts";
-import { taskReviewAction } from "./operator-api.ts";
+import { taskQuestionAction, taskReviewAction } from "./operator-api.ts";
 import { GoalPublisher } from "../publish/goals.ts";
 import { githubGh } from "../publish/github-gh.ts";
 import {
@@ -153,6 +153,7 @@ const usage = `Usage: bun run src/local-orchestrator/cli.ts [--db <path>] [--tar
   task-review <taskId> <approve|withdraw|accept-merged|close-as-withdrawn|approve-checks|reject-checks>
   task-review <taskId> revise --note-file <path>
   task-resume <taskId>
+  task-answer <taskId>
   goal-clear-boundary-hold <goalId>
   retry-task <taskId>  (up to ${MAX_TASK_RETRIES} regular retries per Task)
   update-goal-base <goalId>
@@ -185,7 +186,7 @@ type Command =
   | AnalysisCommand
   | { kind: "proposals"; status?: ProposalStatus }
   | { kind: "show"; id: string }
-  | { kind: "task-resume"; id: string }
+  | { kind: "task-resume" | "task-answer"; id: string }
   | { kind: "goal-clear-boundary-hold"; id: string }
   | {
       kind: "task-review";
@@ -341,6 +342,7 @@ function parseCommand([kind, ...args]: readonly string[]): Command {
     }
     case "goal-clear-boundary-hold":
     case "task-resume":
+    case "task-answer":
     case "show":
     case "show-execution":
     case "retry-task":
@@ -805,6 +807,42 @@ async function execute(
       io.stdout.write(
         "Goal boundary hold cleared. Planner session discarded.\n",
       );
+      return 0;
+    }
+    case "task-answer": {
+      if (!io.isTTY)
+        return refuse(
+          io,
+          "This command requires a terminal on stdin and stdout.",
+        );
+      const state = store.v2TaskOperatorView(command.id);
+      const question = state?.question;
+      if (!state || !question?.canAnswer)
+        return refuse(io, "invalid-transition");
+      await writeCheckedJson({ id: state.taskId, question, wait: state.wait });
+      const text = await io.prompt(
+        "Answer for the Executor (credential-free): ",
+      );
+      if (text === undefined) return refuse(io, "No answer entered.");
+      const reply = await taskQuestionAction(
+        store,
+        {
+          id: state.taskId,
+          revision: state.revision,
+          questionId: question.id,
+          text,
+        },
+        "cli",
+        scan,
+      );
+      if ("error" in reply)
+        return refuse(
+          io,
+          reply.error.code === "scan-incomplete"
+            ? "scan-incomplete: Credential screening did not complete. The answer was not saved."
+            : reply.error.code,
+        );
+      await writeCheckedJson(reply.result);
       return 0;
     }
     case "task-review":
@@ -1377,6 +1415,7 @@ export async function runCli(
       "retry-task",
       "task-review",
       "task-resume",
+      "task-answer",
       "goal-clear-boundary-hold",
       "update-goal-base",
       "discard-goal",

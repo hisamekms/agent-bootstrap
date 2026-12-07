@@ -23,6 +23,7 @@ type AnswerSchema =
       readonly properties: Readonly<Record<string, AnswerSchema>>;
       readonly required: readonly string[];
       readonly additionalProperties: false;
+      readonly maxJsonBytes?: number;
     }
   | { readonly anyOf: readonly AnswerSchema[] };
 
@@ -214,7 +215,9 @@ function matches(schema: AnswerSchema, value: unknown): boolean {
         Reflect.ownKeys(value).length === schema.required.length &&
         Object.entries(schema.properties).every(([key, field]) =>
           matchesField(field, value, key),
-        )
+        ) &&
+        (schema.maxJsonBytes === undefined ||
+          Buffer.byteLength(JSON.stringify(value)) <= schema.maxJsonBytes)
       );
   }
 }

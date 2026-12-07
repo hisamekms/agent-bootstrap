@@ -1,5 +1,11 @@
 import { plannerWorkSessionId, WorkSessionStore } from "../work-session.ts";
 import {
+  answerExecutorQuestion,
+  escalateQuestion,
+  executorQuestion,
+} from "./executor-question.ts";
+import { validQuestionAnswerText } from "./question-schema.ts";
+import {
   adoptHandoff,
   classifyPlannerDecision,
   handoffSource,
@@ -743,7 +749,7 @@ export function validateRetryNote(value: unknown): string | undefined {
 }
 
 const applicationId = 0x4c4f5231;
-const schemaVersion = 27;
+const schemaVersion = 28;
 const researchCallsTable = (
   table: "research_calls" | "next_research_calls",
   questionChecks: string,
@@ -2123,6 +2129,7 @@ export class OrchestratorStore {
               version !== 24 &&
               version !== 25 &&
               version !== 26 &&
+              version !== 27 &&
               version !== schemaVersion
             ) {
               throw new Error();
@@ -2361,6 +2368,18 @@ export class OrchestratorStore {
           // This constraint also applies to workflow rows created by the
           // original v26 schema. Install it under the schema write lock.
           connection.exec(terminalStageTrigger);
+          if (
+            version < 28 &&
+            !connection
+              .query(
+                "SELECT 1 FROM pragma_table_info('actor_sessions') WHERE name = 'session_kind'",
+              )
+              .get()
+          )
+            connection.exec(`
+              ALTER TABLE actor_sessions ADD COLUMN session_kind TEXT NOT NULL
+                DEFAULT 'resident' CHECK (session_kind IN ('resident', 'interactive', 'scheduler'));
+            `);
           if (version < schemaVersion)
             connection.exec(`PRAGMA user_version=${schemaVersion}`);
         })
@@ -2604,12 +2623,95 @@ export class OrchestratorStore {
       const checkApproval = state && v2CheckApprovalRequest(db, state);
       const recoveryWait = state && v2RecoveryWait(db, state);
       const recoveryUsage = state && v2RecordedRecoveryUsage(db, state.taskId);
+      const question = state && executorQuestion(db, state);
+      const wait =
+        state &&
+        (() => {
+          const { stage, holdReason, updatedAt } = state;
+          const planner = question && question.pending && !holdReason;
+          const operator = holdReason === "executor-question";
+          const publish =
+            stage === "human-review" &&
+            !holdReason &&
+            (!state.prNumber || !v2PublishReady(db, state));
+          if (
+            !planner &&
+            !holdReason &&
+            stage !== "human-review" &&
+            stage !== "merge-queue"
+          )
+            return null;
+          const recovery = recoveryWait?.stop.condition;
+          return {
+            since: operator
+              ? (question?.lastProgressAt ?? updatedAt)
+              : planner
+                ? question.askedAt
+                : recoveryWait
+                  ? new Date(recoveryWait.startedAtMs).toISOString()
+                  : updatedAt,
+            lastProgressAt: question?.pending
+              ? question.lastProgressAt
+              : (db
+                  .query<{ at: string }>(
+                    `SELECT at FROM events WHERE subject_kind = 'task' AND subject_id = ?
+               AND kind = 'task.stage-changed' AND json_extract(data, '$.hold') IS NULL
+               ORDER BY rowid DESC LIMIT 1`,
+                  )
+                  .get(state.taskId)?.at ?? updatedAt),
+            waitingFor:
+              recovery?.kind === "time"
+                ? "retry-time"
+                : recovery
+                  ? "network-recovery"
+                  : planner
+                    ? "planner"
+                    : operator
+                      ? "operator-answer"
+                      : publish
+                        ? "publisher"
+                        : (holdReason ??
+                          (stage === "human-review"
+                            ? "human-review"
+                            : "merge-queue")),
+            nextAutomatic: recoveryWait
+              ? recovery?.kind === "time"
+                ? new Date(recovery.retryAtMs).toISOString()
+                : "host-network-check"
+              : planner
+                ? question.started
+                  ? "planner-result"
+                  : "planner-turn"
+                : publish
+                  ? "publish-task-pr"
+                  : stage === "merge-queue" && !holdReason
+                    ? "merge-queue-check"
+                    : null,
+          };
+        })();
       return (
         state && {
           ...state,
           ...(mergedObservation && { mergedObservation }),
           ...(checkApproval && { checkApproval }),
           ...(recoveryWait && { recoveryWait }),
+          ...(wait && { wait }),
+          ...(question && {
+            question: {
+              id: question.id,
+              text: question.question?.text ?? null,
+              evidence: question.question?.evidence ?? null,
+              escalation: question.escalation,
+              reason: question.reason,
+              response: question.response,
+              writer: question.writer,
+              pending: question.pending,
+              canAnswer:
+                question.pending &&
+                (state.holdReason === "executor-question" ||
+                  state.holdReason === "task-budget"),
+            },
+          }),
           ...(recoveryUsage && { recoveryUsage }),
           ...(state.stage === "merge-queue" && {
             mergeReady:
@@ -2639,6 +2741,51 @@ export class OrchestratorStore {
           )
           .get(taskId)?.note,
     );
+  }
+
+  operatorAnswerExecutorQuestion(
+    taskId: string,
+    revision: number,
+    questionId: string,
+    text: string,
+    origin: "cli" | "operator-ui",
+    credentialHit = false,
+  ) {
+    oneOf(origin, ["cli", "operator-ui"]);
+    if (!credentialHit && !validQuestionAnswerText(text))
+      throw new ContractError();
+    return this.workflowWrite((db, audit) => {
+      const state = v2Task(db, this.#taskId(identifier(taskId)));
+      const question = state && executorQuestion(db, state);
+      if (
+        !state ||
+        state.revision !== revision ||
+        this.#hostCheckJob() ||
+        !question?.pending ||
+        question.id !== questionId ||
+        (state.holdReason !== "executor-question" &&
+          state.holdReason !== "task-budget")
+      )
+        throw new OrchestratorStoreError("invalid-transition");
+      if (
+        credentialHit ||
+        builtInCredentialMatch(text) ||
+        containsCredentialToken(text)
+      ) {
+        transitionV2Task(db, audit, state.taskId, revision, {
+          stage: state.stage,
+          holdReason: "credential-leak",
+          reason: "credential-leak",
+        });
+        return null;
+      }
+      const result = answerExecutorQuestion(db, audit, state, question, text, {
+        writer: "human",
+        origin,
+      });
+      if (!result.ok) throw new OrchestratorStoreError("invalid-transition");
+      return result.next;
+    });
   }
 
   operatorV2TaskAction(
@@ -2731,6 +2878,7 @@ export class OrchestratorStore {
       if (
         action === "resume" &&
         (!state.holdReason ||
+          state.holdReason === "executor-question" ||
           (state.stage === "check" &&
             ["credential-leak", "scan-incomplete"].includes(state.holdReason)))
       )
@@ -2903,6 +3051,24 @@ export class OrchestratorStore {
       current.holdReason === "stage-retry-limit"
     )
       resetV2RecoveryBudget(db, audit, taskId, current.holdReason);
+    if (current.holdReason === "task-budget") {
+      const question = executorQuestion(db, current);
+      if (question?.pending) {
+        if (question.started)
+          return escalateQuestion(
+            db,
+            audit,
+            current,
+            question.id,
+            "planner-task-budget",
+          );
+        return transitionV2Task(db, audit, taskId, revision, {
+          stage,
+          reason: "operator-resume",
+          holdReason: null,
+        });
+      }
+    }
     const resetSession =
       stage === "implement" &&
       (current.holdReason === "credential-leak" ||
@@ -3447,13 +3613,14 @@ export class OrchestratorStore {
     if (!needed) return 0;
     return this.#write((at) => {
       // The launcher opens this store before it acquires the exclusive
-      // Concierge session. Another launcher may still own live executions.
+      // session. Another launcher may still own live executions.
       // Stale sessions follow the regular operator reconciliation path.
       if (
         this.#db
           .query(
             `
         SELECT 1 FROM actor_sessions WHERE actor = 'Concierge' AND status = 'active'
+          AND session_kind <> 'interactive'
       `,
           )
           .get()
@@ -3660,14 +3827,7 @@ export class OrchestratorStore {
 
   isActiveConciergeSession(sessionId: string): boolean {
     const id = identifier(sessionId);
-    return this.#read(
-      () =>
-        this.#db
-          .query(
-            "SELECT id FROM actor_sessions WHERE id = ? AND actor = 'Concierge' AND status = 'active'",
-          )
-          .get(id) !== null,
-    );
+    return this.#read(() => this.#activeConciergeSession(id));
   }
 
   #defaults(): PolicySet {
@@ -10168,7 +10328,19 @@ ${result.tail}`,
     this.#publishConfig = { ...publishDefaults, ...config };
   }
 
+  hasOnDemandConciergeHistory() {
+    return this.#read(
+      () =>
+        !!this.#db
+          .query(
+            "SELECT 1 FROM events WHERE kind = 'concierge.on-demand-ready' LIMIT 1",
+          )
+          .get(),
+    );
+  }
+
   #latestConciergeActionsGrant() {
+    if (this.#workflow === "v2") return;
     const row = this.#db
       .query<{
         id: string;
@@ -10322,13 +10494,14 @@ ${result.tail}`,
     });
   }
 
-  #activeConciergeSession(sessionId: string) {
+  #activeConciergeSession(sessionId: string, includeScheduler = false) {
     return (
       this.#db
         .query(
-          "SELECT id FROM actor_sessions WHERE id = ? AND actor = 'Concierge' AND status = 'active'",
+          `SELECT id FROM actor_sessions WHERE id = ? AND actor = 'Concierge' AND status = 'active'
+            AND (? OR session_kind <> 'scheduler')`,
         )
-        .get(sessionId) !== null
+        .get(sessionId, Number(includeScheduler)) !== null
     );
   }
 
@@ -12469,9 +12642,17 @@ ${result.tail}`,
     });
   }
 
-  startSession(actor: ActorKind, runtimeId: string, exclusive = false) {
+  startSession(
+    actor: ActorKind,
+    runtimeId: string,
+    exclusive: boolean | "interactive" | "scheduler" = false,
+  ) {
     const kind = oneOf(actor, ACTOR_KINDS);
     const runtime = identifier(runtimeId);
+    const sessionKind = typeof exclusive === "boolean" ? "resident" : exclusive;
+    if (sessionKind !== "resident" && kind !== "Concierge")
+      throw new ContractError();
+    const ownsWork = exclusive === true || exclusive === "scheduler";
     const { id, scrubbed } = this.#write((at) => {
       if (
         exclusive &&
@@ -12479,35 +12660,37 @@ ${result.tail}`,
           .query(
             `
         SELECT 1 WHERE EXISTS (
-          SELECT 1 FROM actor_sessions WHERE actor = ? AND status = 'active'
-        ) OR EXISTS (
-          SELECT 1 FROM executions WHERE ${interruptedExecution}
-        ) OR EXISTS (
-          SELECT 1 FROM tasks WHERE status = 'running'
-        )
+          SELECT 1 FROM actor_sessions WHERE actor = ?1 AND status = 'active'
+            AND (session_kind = 'resident' OR ?2 = 'resident' OR session_kind = ?2)
+          ) OR (?3 AND (
+          EXISTS (SELECT 1 FROM executions WHERE ${interruptedExecution})
+          OR EXISTS (SELECT 1 FROM tasks WHERE status = 'running')
+        ))
       `,
           )
-          .get(kind)
+          .get(kind, sessionKind, Number(ownsWork))
       )
         throw new OrchestratorStoreError("session-busy");
       const scrubbed =
-        exclusive &&
+        ownsWork &&
         kind === "Concierge" &&
         this.#recoverInterruptedResearch(at);
       const id = randomUUID();
       this.#run(
-        "INSERT INTO actor_sessions VALUES (?, ?, ?, 'active', ?, NULL, NULL)",
+        `INSERT INTO actor_sessions (id, actor, runtime_id, status, started_at, session_kind)
+          VALUES (?, ?, ?, 'active', ?, ?)`,
         id,
         kind,
         runtime,
         at,
+        sessionKind,
       );
       this.#event(
         at,
         "session.started",
         "session",
         id,
-        { actor: kind },
+        { actor: kind, ...(sessionKind !== "resident" && { sessionKind }) },
         { sessionId: id },
       );
       return { id, scrubbed };
@@ -13220,7 +13403,7 @@ ${result.tail}`,
   recordConciergeDrainPending(sessionId: string): void {
     const id = identifier(sessionId);
     this.#write((at) => {
-      if (!this.isActiveConciergeSession(id))
+      if (!this.#activeConciergeSession(id, true))
         throw new OrchestratorStoreError("session-inactive");
       this.#event(
         at,

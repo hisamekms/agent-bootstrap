@@ -1,4 +1,5 @@
 import { v2VerificationDigest } from "../../src/local-orchestrator/tasks.ts";
+import { DEFAULT_CONCIERGE_IDLE_MINUTES } from "../../src/local-orchestrator/concierge-on-demand.ts";
 import {
   requireV2Publish,
   TaskPublisher,
@@ -548,6 +549,7 @@ async function launchConcierge(
   let wakeConductor: (() => void) | undefined;
   let observed: Awaited<ReturnType<typeof createObservedHost>> | undefined;
   const sessionIds: string[] = [];
+  let schedulerSessionId: string | undefined;
   async function exportSessionAudit(ids: readonly string[]) {
     if (!sessionIds.length || !observed || !store) return;
     let exported = false;
@@ -878,6 +880,7 @@ async function launchConcierge(
     const launchSession = (
       sessionOptions: Pick<
         ConciergeOptions,
+        | "schedulerOnly"
         | "terminal"
         | "signal"
         | "workplaceSignal"
@@ -1017,7 +1020,8 @@ async function launchConcierge(
           onSession: (id) => {
             sessionIds.push(id);
             sessionOptions.onSession?.(id);
-            console.log(`Concierge session ${id}`);
+            if (sessionOptions.schedulerOnly) schedulerSessionId = id;
+            else console.log(`Concierge session ${id}`);
           },
         },
       );
@@ -1033,6 +1037,28 @@ async function launchConcierge(
           bootstrapRoot,
           mode,
           initialResume: flags.continue,
+          ...(effective.config.workflow === "v2" && {
+            onDemand: {
+              idleMs:
+                (effective.config.concierge?.idleMinutes ??
+                  DEFAULT_CONCIERGE_IDLE_MINUTES) * 60_000,
+              async runScheduler(signal: AbortSignal) {
+                let runnerDrain: Promise<void> | undefined;
+                try {
+                  return await launchSession({
+                    signal,
+                    workplaceSignal: signal,
+                    schedulerOnly: true,
+                    onRunnerDrain: (drain) => {
+                      runnerDrain = drain;
+                    },
+                  });
+                } finally {
+                  await runnerDrain;
+                }
+              },
+            },
+          }),
           workplace,
           environment: createWorkplaceEnvironment({
             target,
@@ -1115,7 +1141,9 @@ async function launchConcierge(
     ]);
     try {
       // The final flush can include additional host shutdown evidence.
-      await exportSessionAudit(workplace ? [] : sessionIds);
+      await exportSessionAudit(
+        schedulerSessionId ? [schedulerSessionId] : workplace ? [] : sessionIds,
+      );
     } finally {
       try {
         store?.close();

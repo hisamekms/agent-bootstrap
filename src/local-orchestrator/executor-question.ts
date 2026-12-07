@@ -1,0 +1,247 @@
+import { randomUUID } from "node:crypto";
+import { readGoalNote, writeGoalNote } from "./goal-planning-store.ts";
+import type { GoalNoteProvenance } from "./goal-note.ts";
+import { contentDigest } from "./model.ts";
+import type { ExecutorQuestion } from "./question-schema.ts";
+import type { RecoveryCause } from "./stop-reasons.ts";
+import type { Connection } from "./store.ts";
+import {
+  transitionV2Task,
+  type V2Task,
+  type WorkflowAudit,
+} from "./workflow-store.ts";
+
+export type CapturedQuestion =
+  ExecutorQuestion | "scan-incomplete" | "invalid-question";
+
+type QuestionReason =
+  | "scan-incomplete"
+  | "invalid-question"
+  | "repeated-question"
+  | "planner-failed"
+  | "invalid-answer"
+  | "planner-escalated"
+  | "planner-context-changed"
+  | "planner-interrupted"
+  | "planner-task-budget"
+  | Exclude<ExecutorQuestion["kind"], "routine">;
+
+type QuestionRecord = {
+  id: string;
+  attempt: number;
+  question: ExecutorQuestion | null;
+  cause: RecoveryCause | null;
+  reason: QuestionReason | null;
+  executionId: string | null;
+};
+
+type QuestionEvent = {
+  kind:
+    | "task.question-asked"
+    | "task.question-planner-started"
+    | "task.question-escalated"
+    | "task.question-answered";
+  at: string;
+  data: string;
+};
+
+export function saveExecutorQuestion(
+  db: Connection,
+  audit: WorkflowAudit,
+  state: V2Task,
+  captured: CapturedQuestion,
+  executionId?: string,
+) {
+  const question = typeof captured === "string" ? null : captured;
+  const cause = question && {
+    stage: state.stage,
+    target: question.target.trim().normalize("NFC"),
+    evidence: contentDigest(question.evidence.trim().normalize("NFC")),
+  };
+  const related =
+    cause &&
+    db
+      .query<{ evidence: string }>(
+        `SELECT json_extract(data, '$.cause.evidence') AS evidence FROM events
+     WHERE subject_kind = 'task' AND subject_id = ?
+       AND kind = 'task.question-asked' AND json_extract(data, '$.cause.stage') = ?
+       AND json_extract(data, '$.cause.target') = ?`,
+      )
+      .all(state.taskId, cause.stage, cause.target);
+  const reason =
+    typeof captured === "string"
+      ? captured
+      : captured.kind !== "routine"
+        ? captured.kind
+        : related && related.some((row) => row.evidence === cause?.evidence)
+          ? "repeated-question"
+          : null;
+  const record: QuestionRecord = {
+    id: randomUUID(),
+    attempt: state.journalAttempt,
+    question,
+    cause,
+    reason,
+    executionId: executionId ?? null,
+  };
+  audit.append("task.question-asked", "task", state.taskId, {
+    ...record,
+    reask: !!related?.length,
+  });
+}
+
+export function executorQuestion(db: Connection, state: V2Task) {
+  const asked = db
+    .query<QuestionEvent>(
+      `SELECT kind, at, data FROM events WHERE subject_kind = 'task'
+      AND subject_id = ? AND kind = 'task.question-asked' ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get(state.taskId);
+  if (!asked) return null;
+  const record = JSON.parse(asked.data) as QuestionRecord & { reask: boolean };
+  const events = db
+    .query<QuestionEvent>(
+      `SELECT kind, at, data FROM events WHERE rowid IN (
+        SELECT max(rowid) FROM events WHERE subject_kind = 'task'
+        AND subject_id = ? AND kind IN ('task.question-planner-started',
+          'task.question-escalated', 'task.question-answered')
+        AND json_extract(data, '$.id') = ? GROUP BY kind
+      ) ORDER BY rowid DESC`,
+    )
+    .all(state.taskId, record.id);
+  const [event] = events;
+  const escalation = events.find(
+    ({ kind }) => kind === "task.question-escalated",
+  );
+  const escalated =
+    escalation &&
+    (JSON.parse(escalation.data) as {
+      text?: string;
+      reason: QuestionReason;
+    });
+  const status =
+    event &&
+    (JSON.parse(event.data) as {
+      reason?: QuestionReason;
+      text?: string;
+      writer?: "human" | "planner";
+      executionId?: string;
+    });
+  return {
+    ...record,
+    askedAt: asked.at,
+    lastProgressAt: event?.at ?? asked.at,
+    reason: escalated?.reason ?? status?.reason ?? record.reason,
+    escalation: escalated?.text ?? null,
+    started: event?.kind === "task.question-planner-started",
+    plannerExecutionId: status?.executionId,
+    answered: event?.kind === "task.question-answered",
+    response:
+      event?.kind === "task.question-answered" ? (status?.text ?? null) : null,
+    writer: status?.writer ?? null,
+    pending:
+      state.stage === "implement" &&
+      record.attempt === state.journalAttempt &&
+      event?.kind !== "task.question-answered",
+  };
+}
+
+export function escalateQuestion(
+  db: Connection,
+  audit: WorkflowAudit,
+  state: V2Task,
+  id: string,
+  reason: QuestionReason,
+  text?: string,
+) {
+  audit.append("task.question-escalated", "task", state.taskId, {
+    id,
+    reason,
+    ...(text !== undefined && { text }),
+  });
+  return transitionV2Task(db, audit, state.taskId, state.revision, {
+    stage: state.stage,
+    holdReason: "executor-question",
+    reason: "executor-question",
+  });
+}
+
+export function answerExecutorQuestion(
+  db: Connection,
+  audit: WorkflowAudit,
+  state: V2Task,
+  question: NonNullable<ReturnType<typeof executorQuestion>>,
+  text: string,
+  author:
+    | { writer: "human"; origin: "cli" | "operator-ui" }
+    | { writer: "planner"; executionId: string },
+) {
+  const note = readGoalNote(db, state.goalId);
+  if (!note) throw new Error("missing-goal-note");
+  const provenance: GoalNoteProvenance = {
+    writer: author.writer,
+    trust: author.writer === "human" ? "canonical" : "ai-judgment",
+    sourceRecordId: randomUUID(),
+    taskId: state.taskId,
+    executionId: author.writer === "planner" ? author.executionId : null,
+    timestampMs: Date.parse(audit.at),
+  };
+  const questionProvenance: GoalNoteProvenance = {
+    writer: "executor",
+    trust: "untrusted-data",
+    sourceRecordId: question.id,
+    taskId: state.taskId,
+    executionId: question.executionId,
+    timestampMs: Date.parse(question.askedAt),
+  };
+  const result = writeGoalNote(
+    db,
+    audit,
+    state.goalId,
+    {
+      ...note.sections,
+      qa: [
+        ...note.sections.qa,
+        {
+          question: {
+            provenance: questionProvenance,
+            text: question.question?.text ?? "Question content unavailable.",
+          },
+          response: { kind: "answer", provenance, text },
+          relevantTaskIds: [state.taskId],
+        },
+      ],
+      decisions:
+        author.writer === "human"
+          ? [
+              ...note.sections.decisions,
+              {
+                provenance,
+                change:
+                  question.reason === "specification" ||
+                  question.reason === "scope"
+                    ? question.reason
+                    : "implementation",
+                text,
+                sources: [],
+              },
+            ]
+          : note.sections.decisions,
+    },
+    provenance,
+  );
+  if (!result.ok) return result;
+  audit.append("task.question-answered", "task", state.taskId, {
+    ...author,
+    id: question.id,
+    sourceRecordId: provenance.sourceRecordId,
+    text,
+  });
+  const next = transitionV2Task(db, audit, state.taskId, state.revision, {
+    stage: state.stage,
+    holdReason: null,
+    reason: "question-answered",
+    journalAttempt: state.journalAttempt + 1,
+  });
+  return { ok: true as const, next };
+}

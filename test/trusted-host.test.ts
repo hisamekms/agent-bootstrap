@@ -7307,3 +7307,34 @@ test("a Worker secret self-test can capture a fresh WorkSession without restorin
   assert.equal(run.outcome, "ok");
   assert.deepEqual(run.workSession, frame);
 });
+
+test("question Planner refuses a configured writable mount before acquiring leases", async (t) => {
+  const { host } = observedFixture(
+    t,
+    {
+      async createBound() {
+        assert.fail("unexpected Planner VM");
+      },
+    },
+    undefined,
+    {
+      claude: {
+        managedSettings: () => new URL(import.meta.url).pathname,
+        note() {},
+        mounts: { fixture: { ...plannerMount, mode: "rw" } },
+        async beginMount() {
+          assert.fail("unexpected writable mount");
+        },
+      },
+    },
+  );
+  await assert.rejects(
+    host.runPlanner(
+      { sandbox: { claude: true }, command: plan.command },
+      undefined,
+      undefined,
+      { plannerQuestion: true },
+    ),
+    /requires a read-only Planner/,
+  );
+});

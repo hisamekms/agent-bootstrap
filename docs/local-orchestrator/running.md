@@ -1003,6 +1003,30 @@ and refs. Automatic cleanup requires coordinating the state directory,
 SQLite, and the private Git repository so recovery can finish cleanup
 safely after a partial failure.
 
+## Answer an Executor question in Workflow v2
+
+An Executor with WorkSession enabled can pause at a private checkpoint and
+ask a structured question. Workplace releases its VM slot and uses the
+Goal's read-only Planner for one routine answer, within the Task's recovery
+budget. The question turn has no Researcher endpoint. If the Planner has a writable mount, Workplace hands the question
+to the Operator. A repeat with new evidence can use another attempt. Specification
+decisions, large scope changes, approval, host checks, secrets and repeated
+questions with the same evidence go to the Operator. Planner failures, an
+invalid Planner answer, an interrupted Planner turn and an incomplete
+question or answer screen also go to the Operator. Credential hits hold the
+Task as `credential-leak`.
+
+Open the Task's question in Workplace and enter the answer, or run
+`task-answer <taskId>` in an operator TTY. The question view shows the wait
+target, when it began, the last progress point and the next automatic
+event. An answer is recorded with its provenance and delivered as Goal note
+data to the same Executor WorkSession. Use the dedicated approval and
+host-check controls for those grants. Keep credentials out of the answer.
+Answering during a `task-budget` hold resumes the Executor with its current
+recovery budget usage. The separate Resume action resets that usage.
+Projects whose Executor configuration disables WorkSession cannot use
+Executor questions.
+
 ## Diagnose and retry a failed Task
 
 Workflow v2 retries a stage when the trusted host's `network_events` show
@@ -2061,6 +2085,14 @@ lifetime in this file with `"concierge": { "lifetimeMinutes": 480 }`.
 It accepts an integer from 60 to 720 and defaults to 480 minutes. The host
 reads it at the start of each Concierge session. A change takes effect the
 next time a session starts, including after a Workplace recycle.
+
+In Workflow v2, Workplace runs the Conductor while Concierge is idle.
+Typing into the Concierge terminal or sending it a draft starts the
+Concierge VM. After 10 minutes with no input or output, Workplace stops
+the VM. The next input resumes the conversation with `continue`.
+Set `concierge.idleMinutes` to an integer from 1 to 120 in private
+`local.json` and restart Workplace to change the timeout. Automatic
+failure signals and Concierge recovery actions remain available in v1.
 
 Set `concierge.baseTreesMaxBytes` in user configuration or the target's
 private `local.json` to an integer from 0 to 1 TiB in bytes. The target's

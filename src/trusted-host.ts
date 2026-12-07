@@ -511,6 +511,8 @@ export interface TrustedHostOptions {
 
 export interface TrustedHostRunOptions {
   readonly hostServices?: readonly HostService[];
+  /** Executor questions may use only the Planner's read-only grants. */
+  readonly plannerQuestion?: true;
   /** Host-owned research capability for scheduled Planner, Worker and Reviewer runs. */
   readonly research?: Pick<ResearchService, "research"> & {
     /** Screens probe HTTP request data. Undefined indicates an incomplete body. */
@@ -1754,7 +1756,8 @@ export class TrustedHost {
     const secretRun =
       options?.secretFile || plan.command.claudeSecretVariable !== undefined;
     const research =
-      secretRun && options?.secretResearch !== true
+      options?.plannerQuestion ||
+      (secretRun && options?.secretResearch !== true)
         ? undefined
         : options?.research;
     const researchActor = role === "Worker" ? "Executor" : role;
@@ -2001,6 +2004,16 @@ export class TrustedHost {
         ...mount,
         mode: shellMount ? ("rw" as const) : (mount.mode ?? "ro"),
       }));
+    if (
+      role === "Planner" &&
+      options?.plannerQuestion &&
+      mounted.some(({ mode }) => mode === "rw")
+    )
+      throw new ConfigError(
+        "mounts",
+        "An Executor question requires a read-only Planner.",
+        "Use the Operator question hand-off or configure the Planner mount as read-only.",
+      );
     if (mounted.length && !shellMount && !claude)
       throw new ConfigError(
         `mounts.${mounted[0]!.name}.actors`,
@@ -3874,8 +3887,21 @@ export class TrustedHost {
                 "notes" in structured
                   ? structured.notes
                   : undefined;
+              const questionAnswer =
+                role === "Planner" &&
+                options?.plannerQuestion &&
+                structured &&
+                typeof structured === "object" &&
+                "kind" in structured &&
+                (structured.kind === "answer" ||
+                  structured.kind === "escalate") &&
+                "text" in structured &&
+                typeof structured.text === "string"
+                  ? structured.text
+                  : "";
               await screen(
                 "result-envelope",
+                questionAnswer,
                 answer?.text ?? "",
                 parseClaudeWorkerResult(result.stderr, true)?.text ?? "",
                 claudeWorkerMessage(result.stderr) ?? "",

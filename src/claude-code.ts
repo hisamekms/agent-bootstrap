@@ -1,3 +1,4 @@
+import { plannerQuestionTransportSchema } from "./local-orchestrator/question-schema.ts";
 import { plannerAnswerTransportSchema } from "./local-orchestrator/planner-answer.ts";
 import { randomUUID } from "node:crypto";
 import { conciergeWatchInstall } from "./concierge-events-guest.ts";
@@ -283,6 +284,7 @@ const roleTools = {
 
 export const CLAUDE_ANSWER_SCHEMAS = Object.freeze({
   "goal-turn": JSON.stringify(plannerAnswerTransportSchema),
+  "executor-question": JSON.stringify(plannerQuestionTransportSchema),
   review: JSON.stringify({
     type: "object",
     properties: {
@@ -879,7 +881,10 @@ function buildClaudeCodeCommand(
         (task.role === "Reviewer" &&
           (schema === "review" || schema === "approval")) ||
         (task.role === "Planner" &&
-          (schema === "goals" || schema === "tasks" || schema === "goal-turn"))
+          (schema === "goals" ||
+            schema === "tasks" ||
+            schema === "goal-turn" ||
+            schema === "executor-question"))
       ))
   )
     throw new Error("Invalid answer schema");

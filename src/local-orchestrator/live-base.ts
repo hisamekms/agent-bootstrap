@@ -72,6 +72,11 @@ export interface LiveBaseOptions {
   readonly targetDir: string;
   readonly mountDir: string;
   readonly guestReadable?: true;
+  readonly recordHostBase?: (
+    event:
+      | Parameters<OrchestratorStore["recordSessionBaseEvent"]>[1]
+      | { kind: "snapshot"; commit: string; source: SessionSnapshotSource },
+  ) => void;
   readonly store: Pick<
     OrchestratorStore,
     | "getProjectInstructions"
@@ -281,7 +286,8 @@ export class LiveBase {
   }
 
   async #check(source: SessionSnapshotSource): Promise<string | undefined> {
-    const { store, sessionId, provider, targetDir, readLocal } = this.#options;
+    const { store, sessionId, provider, targetDir, readLocal, recordHostBase } =
+      this.#options;
     let code: SessionBaseFailureCode = "snapshot-record-failed";
     try {
       this.#restore();
@@ -321,7 +327,7 @@ export class LiveBase {
               if (store.hostCheckJob())
                 throw new OrchestratorStoreError("host-check-blocked");
               code = "base-authorization-failed";
-              store.recordSessionBaseEvent(sessionId, {
+              this.#recordBaseEvent({
                 kind: "base-authorized",
                 step: transfer ? "fetch-base" : "pin-base",
                 remote,
@@ -376,7 +382,9 @@ export class LiveBase {
         }
         try {
           code = "snapshot-record-failed";
-          store.recordSessionSnapshot(sessionId, commit, source);
+          if (recordHostBase)
+            recordHostBase({ kind: "snapshot", commit, source });
+          else store.recordSessionSnapshot(sessionId, commit, source);
         } catch (error) {
           this.#rollback = { current, link: rollback };
           this.#restore();
@@ -406,7 +414,7 @@ export class LiveBase {
       )
         return;
       try {
-        store.recordSessionBaseEvent(sessionId, {
+        this.#recordBaseEvent({
           kind: "base-refresh-failed",
           source: source.source,
           code,
@@ -546,12 +554,19 @@ export class LiveBase {
     );
   }
 
+  #recordBaseEvent(
+    event: Parameters<OrchestratorStore["recordSessionBaseEvent"]>[1],
+  ) {
+    const { store, sessionId, recordHostBase } = this.#options;
+    if (recordHostBase) recordHostBase(event);
+    else store.recordSessionBaseEvent(sessionId, event);
+  }
+
   #discardTree(commit: string, bytes: number, reason: "retired" | "over-cap") {
-    const { store, sessionId } = this.#options;
     const path = join(this.#commits, commit);
     try {
       if (ownedDirectory(path)) {
-        store.recordSessionBaseEvent(sessionId, {
+        this.#recordBaseEvent({
           kind: "base-tree-removed",
           reason,
           commit,
@@ -608,7 +623,7 @@ export class LiveBase {
             store.isActiveConciergeSession(entry)
           )
             continue;
-          store.recordSessionBaseEvent(sessionId, {
+          this.#recordBaseEvent({
             kind: "base-tree-removed",
             reason: "previous-run",
             entry,

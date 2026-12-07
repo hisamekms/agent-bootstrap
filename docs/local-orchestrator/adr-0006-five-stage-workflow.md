@@ -1,6 +1,6 @@
 # ADR 0006: 作業を 5 つの段階で進め、1 Task を 1 PR にする
 
-- Status: proposed (draft). PR 4 の v2 Executor、PR 5a の Goal ノート・Planner の再開・完了照合、PR 6 の段階再試行・総予算は実装済み。
+- Status: proposed (draft). PR 4 の v2 Executor、PR 5a の Goal ノート・Planner の再開・完了照合、PR 5b の質問・待機表示・Concierge のオンデマンド起動、PR 6 の段階再試行・総予算は実装済み。
   host 全体の障害と利用上限の時刻を受け取る `observeHostRecovery` は、本番では未接続。
   本番の接続は `feat/vm-hook-split` の後に `concierge.ts` の担当で行う。
 - Date: 2026-12-06
@@ -940,7 +940,12 @@ v2 で流す。それができるように、後の PR が入るまでは既存�
   前にブランチが最新であることを求める」を有効にすることを勧める。
 - PR 5a で Goal 承認、Task の終了、承認待ちの Task 提案の判断、人による Goal ノートの編集を
   計画の起点にした。Planner の答えはノートの版と起点のイベント ID に結び付ける。
-  Pacing の適用、Executor の質問、Investigator による計画し直しは PR 5b〜5d で扱う。
+  Pacing の適用と Investigator による計画し直しは PR 5c〜5d で扱う。
+- PR 5b で質問を出した Executor は WorkSession と途中の作業を保存して枠を返す。
+  定型の質問だけを読み取り専用 Planner に 1 回渡す。段階、対象の正規化した文字列、
+  証拠文から host が作ったダイジェストを比較し、聞き直しの試行を Task の総予算に記録する。
+  人が答える場合は Workplace または TTY の `task-answer` を使う。v2 の Workplace は
+  Concierge への最初の入力まで Concierge VM を起動しない。
 - PR 6 で v2 の停止分類、Check と段階の再試行、Task の総予算、再起動できる待機を接続した。
   D16 の待機は Conductor が VM 枠を取る前に判定する。現行の透過 TLS ゲートウェイは
   個別の通信の証拠を記録する。host 全体の断と利用上限の時刻を受け取る接続口
@@ -1011,8 +1016,8 @@ egress、監査、認証情報のプレースホルダーの分離を対象に�
 - **Investigator の `retry-stage` の上限。** 回数と、D9 のやり直しとの数え分け（D15）。
   PR 5c で決める。どちらも Task の総予算の内側で数える（D19）。
 - **同じ質問の見分け方。** D11 の「同じ質問の 2 回目」を Conductor がどう判定するか。
-  向きは決めた。段階、対象、証拠が変わったかで見る（D19）。証拠の変化を何で比べるかは
-  PR 5b と PR 6 で決める。
+  PR 5b では段階と正規化した対象を結び付け、証拠文の正規化後のダイジェストを比較する。
+  質問本文だけの言い換えでは別の質問にならない。
 
 ## 確かめる指標
 

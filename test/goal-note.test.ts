@@ -224,10 +224,7 @@ for (const [actor, expected] of actorCases) {
     );
     for (const record of slice.records) {
       if (record.section === "qa") {
-        assert.equal(
-          record.treatment,
-          record.part === "question" ? "data" : "context",
-        );
+        assert.equal(record.treatment, "data");
         if (
           record.part === "question" &&
           (actor === "executor" || actor === "investigator")

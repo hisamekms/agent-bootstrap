@@ -180,6 +180,7 @@ host.addEventListener("click", () => {
 type TerminalState =
   | "attaching"
   | "interactive"
+  | "idle"
   | "read-only"
   | "ended"
   | "unavailable"
@@ -196,6 +197,7 @@ let terminalState: TerminalState = "attaching";
 const terminalLabels: Record<TerminalState, string> = {
   attaching: "接続しています",
   interactive: "入力できます",
+  idle: "入力すると Concierge を起動します",
   "read-only": "別の画面で入力中",
   ended: "終了",
   unavailable: "未接続",
@@ -205,7 +207,7 @@ let lastSize: ReturnType<typeof clampSize> | undefined;
 
 function setTerminalState(state: TerminalState) {
   terminalState = state;
-  term.options.disableStdin = state !== "interactive";
+  term.options.disableStdin = state !== "interactive" && state !== "idle";
   element("connection-terminal").textContent = terminalLabels[state];
 }
 
@@ -235,7 +237,9 @@ function terminalAttached({
       ? "restarting"
       : status === "terminal-unavailable"
         ? "unavailable"
-        : "interactive",
+        : status === "terminal-idle"
+          ? "idle"
+          : "interactive",
   );
   fitTerminal();
 }
@@ -253,8 +257,13 @@ export async function takeConciergeInput(): Promise<boolean> {
       terminalNotice.textContent = "Concierge の VM を入れ替え中です。";
       return true;
     }
-    terminalNotice.textContent = attached.status ? error : "";
-    return !attached.status;
+    terminalNotice.textContent =
+      attached.status === "terminal-idle"
+        ? terminalLabels.idle
+        : attached.status
+          ? error
+          : "";
+    return !attached.status || attached.status === "terminal-idle";
   } catch {
     if (channel.socket === socket) {
       if (terminalState === "read-only") showTerminalTakeover(error);
@@ -284,6 +293,7 @@ function transferInput() {
   terminalOwner = false;
   if (
     terminalState !== "interactive" &&
+    terminalState !== "idle" &&
     terminalState !== "attaching" &&
     terminalState !== "read-only"
   )
@@ -301,7 +311,8 @@ function terminalError(error: Error) {
 }
 
 function sendInput(bytes: Uint8Array) {
-  if (!channel || terminalState !== "interactive") return;
+  if (!channel || (terminalState !== "interactive" && terminalState !== "idle"))
+    return;
   for (const chunk of chunkInput(bytes)) {
     void channel
       .request("concierge.input", { data: encodeBase64(chunk) })
@@ -313,7 +324,9 @@ const encoder = new TextEncoder();
 const resetTerminalTouch = installTerminalTouch(
   terminal,
   term,
-  () => terminalState === "interactive" && !term.options.disableStdin,
+  () =>
+    (terminalState === "interactive" || terminalState === "idle") &&
+    !term.options.disableStdin,
   (text) => sendInput(encoder.encode(text)),
 );
 term.onData((text) => sendInput(encoder.encode(text)));
@@ -381,6 +394,10 @@ function openChannel() {
           case "task-failure-signal-stuck":
             terminalNotice.textContent =
               "Concierge に失敗の知らせを 5 分以上届けられていません。下書きを送るか消してください。";
+            break;
+          case "concierge-idle":
+            setTerminalState(terminalOwner ? "idle" : "read-only");
+            terminalNotice.textContent = terminalLabels.idle;
             break;
           case "concierge-stopped":
             setTerminalState("unavailable");

@@ -527,7 +527,7 @@ type GoalNoteRecord =
       readonly section: "decisions";
       readonly entry: GoalNoteSections["decisions"][number];
       readonly authority: "human" | "ai";
-      readonly treatment: "context";
+      readonly treatment: "context" | "data";
     }
   | {
       readonly section: "qa";
@@ -541,7 +541,7 @@ type GoalNoteRecord =
       readonly part: "response";
       readonly questionRecordId: string;
       readonly entry: NonNullable<QaEntry["response"]>;
-      readonly treatment: "context";
+      readonly treatment: "data";
     };
 
 export interface GoalNoteSlice {
@@ -568,10 +568,19 @@ export function sliceForActor(
       entry,
     });
   }
+  const humanAnswerIds = new Set(
+    content.qa.flatMap(({ response }) =>
+      response?.provenance.writer === "human"
+        ? [response.provenance.sourceRecordId]
+        : [],
+    ),
+  );
   for (const entry of content.decisions) {
     records.push({
       section: "decisions",
-      treatment: "context",
+      treatment: humanAnswerIds.has(entry.provenance.sourceRecordId)
+        ? "data"
+        : "context",
       authority: isAuthor(entry.provenance, "human", "canonical")
         ? "human"
         : "ai",
@@ -597,7 +606,7 @@ export function sliceForActor(
         records.push({
           section: "qa",
           part: "response",
-          treatment: "context",
+          treatment: "data",
           entry: entry.response,
           questionRecordId: entry.question.provenance.sourceRecordId,
         });

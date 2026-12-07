@@ -1,3 +1,4 @@
+import { createOnDemandConcierge } from "./concierge-on-demand.ts";
 import { lifetimeHandoffDue, type HandoffDue } from "./memory.ts";
 import { createDeviceRegistry } from "../operator-ui/push/devices.ts";
 import { createPushNotifier } from "../operator-ui/push/notifier.ts";
@@ -185,6 +186,10 @@ export function runRecyclingWorkplace(
     bootstrapRoot: string;
     mode?: ReturnType<typeof parseConciergeMode>;
     initialResume?: boolean;
+    onDemand?: {
+      idleMs: number;
+      runScheduler: (signal: AbortSignal) => Promise<ConciergeSessionResult>;
+    };
   },
   launch: (
     session: ConciergeSessionOptions & {
@@ -195,8 +200,24 @@ export function runRecyclingWorkplace(
   ) => Promise<ConciergeSessionResult>,
   dev?: WorkplaceBridge,
 ) {
-  const terminal = createConciergeTerminalHub({ managed: true });
-  const { bootstrapRoot, mode = "auto", initialResume, ...api } = options;
+  const {
+    bootstrapRoot,
+    mode = "auto",
+    initialResume,
+    onDemand,
+    ...api
+  } = options;
+  let interactive: ReturnType<typeof createOnDemandConcierge> | undefined;
+  const terminal = createConciergeTerminalHub({
+    managed: true,
+    ...(onDemand && {
+      onDemand: () => {
+        const result = interactive?.start();
+        if (!interactive || (result && result !== "concierge-not-stopped"))
+          throw new Error(result ?? "terminal-unavailable");
+      },
+    }),
+  });
   const staleCode = workplaceCodeRevision(bootstrapRoot);
   let controller:
     ReturnType<typeof createConciergeRecycleController> | undefined;
@@ -204,9 +225,13 @@ export function runRecyclingWorkplace(
     {
       ...api,
       terminal,
-      conciergeLifecycle: () => controller?.status(),
+      conciergeLifecycle: () => interactive?.status() ?? controller?.status(),
       restartConcierge: () =>
-        controller ? controller.restart() : "concierge-not-stopped",
+        interactive
+          ? interactive.start()
+          : controller
+            ? controller.restart()
+            : "concierge-not-stopped",
     },
     async (
       _terminal,
@@ -215,6 +240,31 @@ export function runRecyclingWorkplace(
       onSandboxStarted,
       canSignal,
     ) => {
+      if (onDemand) {
+        const shutdown = new AbortController();
+        const signal = AbortSignal.any([api.workplace.signal, shutdown.signal]);
+        interactive = createOnDemandConcierge({
+          terminal,
+          store: api.store,
+          signal,
+          idleMs: onDemand.idleMs,
+          ...(initialResume !== undefined && { initialResume }),
+          launch: (session) =>
+            launch({
+              ...session,
+              terminal,
+              stopOperatorWrites,
+              workplaceHandoffDue: () => undefined,
+            }),
+        });
+        try {
+          return await onDemand.runScheduler(signal);
+        } finally {
+          shutdown.abort();
+          await interactive.close();
+          await stopOperatorWrites();
+        }
+      }
       controller = createConciergeRecycleController({
         terminal,
         store: api.store,

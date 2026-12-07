@@ -187,6 +187,7 @@ export interface Config {
   diagnostics?: { guestOutput?: GuestOutputMode };
   concierge?: {
     lifetimeMinutes?: number;
+    idleMinutes?: number;
     baseTreesMaxBytes?: number;
     actions?: readonly ConciergeActionGroup[];
   };
@@ -749,6 +750,7 @@ function parseResearchSettings(value: unknown, next: ConfigFix) {
 function parseConciergeSettings(value: unknown, layer: Layer, next: ConfigFix) {
   const settings = record(value, "concierge", next, [
     "lifetimeMinutes",
+    "idleMinutes",
     "baseTreesMaxBytes",
     "actions",
   ]);
@@ -774,6 +776,22 @@ function parseConciergeSettings(value: unknown, layer: Layer, next: ConfigFix) {
         next,
       );
     result.lifetimeMinutes = lifetimeMinutes;
+  }
+  if (Object.hasOwn(settings, "idleMinutes")) {
+    const { idleMinutes } = settings;
+    if (
+      layer !== "local" ||
+      typeof idleMinutes !== "number" ||
+      !Number.isInteger(idleMinutes) ||
+      idleMinutes < 1 ||
+      idleMinutes > 120
+    )
+      invalid(
+        "concierge.idleMinutes",
+        "Expected an integer from 1 to 120 in private local.json.",
+        next,
+      );
+    result.idleMinutes = idleMinutes;
   }
   if (Object.hasOwn(settings, "baseTreesMaxBytes")) {
     const { baseTreesMaxBytes } = settings;

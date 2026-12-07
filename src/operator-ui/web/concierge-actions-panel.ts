@@ -42,31 +42,27 @@ export function conciergeActionsPanel(
     "btn danger",
   );
   const history = group("ul", "stack");
+  const title = sectionTitle("Concierge に任せる操作");
+  const historyTitle = textElement("h4", "Concierge がしたこと");
+  const controls = group(
+    "div",
+    "setting",
+    group(
+      "div",
+      "label",
+      textElement(
+        "small",
+        "local.json の concierge.actions で人がオンにしたときだけ、Concierge が失敗した Task の後始末（やり直し・取り下げ・置き換えの確定）をします。止めるのはここから、オンにするのは local.json からです（Workplace からはオンにできません）。",
+      ),
+      effective,
+    ),
+    stopButton,
+  );
   const element = group(
     "section",
     "stack",
-    sectionTitle("Concierge に任せる操作"),
-    group(
-      "div",
-      "card",
-      group(
-        "div",
-        "setting",
-        group(
-          "div",
-          "label",
-          textElement(
-            "small",
-            "local.json の concierge.actions で人がオンにしたときだけ、Concierge が失敗した Task の後始末（やり直し・取り下げ・置き換えの確定）をします。止めるのはここから、オンにするのは local.json からです（Workplace からはオンにできません）。",
-          ),
-          effective,
-        ),
-        stopButton,
-      ),
-      status,
-      textElement("h4", "Concierge がしたこと"),
-      history,
-    ),
+    title,
+    group("div", "card", controls, status, historyTitle, history),
   );
 
   let state: ConciergeActionsView["state"] | undefined;
@@ -130,6 +126,39 @@ export function conciergeActionsPanel(
       const value = await channel.request("concierge.actions", {});
       if (current !== revision) return;
       state = value.state;
+      const events = value.workflowEvents;
+      controls.hidden = events !== undefined;
+      title.textContent = events ? "Workflow v2" : "Concierge に任せる操作";
+      historyTitle.textContent = events
+        ? "Conductor と Planner の記録"
+        : "Concierge がしたこと";
+      if (events) {
+        const kinds: Record<string, string> = {
+          "task.stage-changed": "Conductor が段階を更新",
+          "task.question-asked": "Executor が質問を保存",
+          "task.question-planner-started": "Conductor が Planner に質問",
+          "task.question-escalated": "Conductor が Operator に質問を引き継ぎ",
+          "task.question-answered": "Executor への回答を記録",
+          "goal.planner-authorized": "Conductor が Goal の Planner を起動",
+          "goal.v2-completed": "Conductor が Goal を完了",
+        };
+        history.replaceChildren(
+          ...(events.length
+            ? events.map(({ kind, at, ref }) =>
+                textElement(
+                  "li",
+                  [formatTimestamp(at), ref, kinds[kind] ?? kind]
+                    .filter(Boolean)
+                    .join(" · "),
+                  "meta",
+                ),
+              )
+            : [textElement("li", "まだありません。")]),
+        );
+        status.textContent = "";
+        updateButton();
+        return;
+      }
       effective.textContent = state.enabled
         ? `いま：オン（${state.groups.map((name) => groupLabels[name]).join("・")}）`
         : state.source === "workplace"

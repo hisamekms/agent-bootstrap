@@ -1,3 +1,16 @@
+import { Readable } from "node:stream";
+import { runCli } from "../src/local-orchestrator/cli.ts";
+import { configEnv } from "./config-fixture.ts";
+
+import { HostAuditError } from "../src/trusted-host.ts";
+import { taskQuestionAction } from "../src/local-orchestrator/operator-api.ts";
+import {
+  saveExecutorQuestion,
+  type CapturedQuestion,
+} from "../src/local-orchestrator/executor-question.ts";
+import { GoalPlannerFailure } from "../src/local-orchestrator/goal-planning.ts";
+import { saveExecutorCheckpoint } from "../src/local-orchestrator/workflow-store.ts";
+import { WorkerCheckpointSaved } from "../src/reviewed-integration.ts";
 import { FEEDBACK_BUNDLE_MAX_BYTES } from "../src/local-orchestrator/feedback-bundle.ts";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -53,6 +66,10 @@ const pin = { base, candidate, digest };
 
 type Options = {
   maxRetries?: number;
+  questions?: CapturedQuestion[];
+  plannerQuestion?: NonNullable<
+    ConstructorParameters<typeof Conductor>[0]["askPlanner"]
+  >;
   paths?: string[];
   profile?: "bun";
   changes?: ScopeChange[];
@@ -136,6 +153,7 @@ function fixture(options: Options = {}) {
     let slot = false;
     let slotRequests = 0;
     let canContinue = true;
+    const questionTurns = options.questions?.slice() ?? [];
     const optionsForRuntime: ConstructorParameters<typeof Conductor>[0] = {
       store,
       ...options.recovery,
@@ -143,6 +161,13 @@ function fixture(options: Options = {}) {
         checkConfiguration: options.checkConfiguration,
       }),
       canContinue: () => canContinue,
+      ...(options.plannerQuestion && {
+        async askPlanner(input) {
+          assert.equal(slot, true);
+          calls.push("ask-planner");
+          return options.plannerQuestion!(input);
+        },
+      }),
       onTaskError: (taskId, code) => errors.push({ taskId, code }),
       ...(options.clock && { clock: options.clock }),
       ...(options.finishRetryDelay && {
@@ -236,6 +261,15 @@ function fixture(options: Options = {}) {
                 if (options.workerError) throw options.workerError;
                 calls.push(revise ? "revise" : "worker");
                 options.workerObservation?.(run, observed);
+                const question = questionTurns.shift();
+                if (question) {
+                  const state = stage();
+                  store.workflowWrite((db, audit) => {
+                    saveExecutorCheckpoint(db, audit, state, base, null, run);
+                    saveExecutorQuestion(db, audit, state, question, run);
+                  });
+                  throw new WorkerCheckpointSaved();
+                }
                 if (observed.outcome === "failed")
                   throw new Error("fixture worker failure");
                 events.push({
@@ -367,6 +401,7 @@ function fixture(options: Options = {}) {
       stageEvents,
       calls,
       slotRequests: () => slotRequests,
+      slotHeld: () => slot,
       errors,
       feedback,
       changePin(next: typeof pin) {
@@ -2821,4 +2856,437 @@ test("invalid private recovery settings surface once and leave the Conductor dis
   assert.equal(f.stage().stage, "plan");
   assert.equal(f.slotRequests(), 0);
   assert.deepEqual(f.calls, []);
+});
+
+const routineQuestion = {
+  kind: "routine",
+  target: "example ordering",
+  evidence: "The base uses ascending order.",
+  text: "Which order should the example use?",
+} as const;
+
+test("Executor releases the only slot, then resumes its WorkSession after a Planner answer", async () => {
+  using f = fixture({
+    questions: [routineQuestion],
+    async plannerQuestion(input) {
+      assert.deepEqual(input.question, routineQuestion);
+      assert.equal(input.main, base);
+      assert.equal(input.note.goalId, f.goalId);
+      return { kind: "answer", text: "Use ascending order." };
+    },
+  });
+  const conductor = f.conductor();
+  await conductor.tick();
+  const session = f.stage().workSessionId;
+  await conductor.tick();
+  assert.equal(f.slotHeld(), false);
+  assert.deepEqual(f.calls, ["current-main", "initialize", "worker"]);
+  assert.partialDeepStrictEqual(f.store.v2TaskOperatorView(f.taskId)?.wait, {
+    waitingFor: "planner",
+    nextAutomatic: "planner-turn",
+    since:
+      f.store.v2TaskOperatorView(f.taskId)?.question &&
+      f.store
+        .listEvents({ subjectId: f.taskId, limit: 100 })
+        .find(({ kind }) => kind === "task.question-asked")?.at,
+  });
+  await conductor.tick();
+  assert.equal(f.slotHeld(), false);
+  assert.deepEqual(f.calls.slice(-2), ["worker", "ask-planner"]);
+  const qa = f.store.getGoalNote(f.goalId)?.sections.qa[0];
+  assert.equal(qa?.response?.text, "Use ascending order.");
+  assert.equal(qa?.response?.provenance.writer, "planner");
+  assert.equal(qa?.question.provenance.taskId, f.taskId);
+  assert.ok(qa?.question.provenance.executionId);
+  await conductor.tick();
+  assert.equal(f.stage().stage, "check");
+  assert.equal(f.stage().workSessionId, session);
+  assert.deepEqual(f.calls.slice(-3), ["worker", "ask-planner", "worker"]);
+});
+
+for (const [question, reason] of [
+  [{ ...routineQuestion, kind: "specification" }, "specification"],
+  [{ ...routineQuestion, kind: "scope" }, "scope"],
+  [{ ...routineQuestion, kind: "approval" }, "approval"],
+  [{ ...routineQuestion, kind: "host-check" }, "host-check"],
+  [{ ...routineQuestion, kind: "secrets" }, "secrets"],
+  ["scan-incomplete", "scan-incomplete"],
+  ["invalid-question", "invalid-question"],
+] as const satisfies readonly (readonly [CapturedQuestion, string])[]) {
+  test(`Executor question goes directly to the Operator for ${reason}`, async () => {
+    using f = fixture({
+      questions: [question],
+      plannerQuestion: async () => assert.fail("Planner called"),
+    });
+    const conductor = f.conductor();
+    await conductor.tick();
+    await conductor.tick();
+    const before = f.slotRequests();
+    await conductor.tick();
+    assert.equal(f.slotRequests(), before);
+    assert.equal(f.stage().holdReason, "executor-question");
+    const view = f.store.v2TaskOperatorView(f.taskId)!;
+    assert.equal(view.question?.reason, reason);
+    assert.equal(view.question?.canAnswer, true);
+    assert.equal(view.wait?.waitingFor, "operator-answer");
+    assert.equal(view.wait?.nextAutomatic, null);
+    assert.ok(view.wait?.since);
+    assert.ok(view.wait.lastProgressAt >= view.wait.since);
+  });
+}
+
+for (const [outcome, reason] of [
+  [new Error("unavailable"), "planner-failed"],
+  [new GoalPlannerFailure("scan-incomplete"), "scan-incomplete"],
+  [{ kind: "answer", text: " ", approval: true }, "invalid-answer"],
+  [
+    { kind: "escalate", text: "This needs a spec decision." },
+    "planner-escalated",
+  ],
+] as const) {
+  test(`Planner question hands off to the Operator for ${reason}`, async () => {
+    using f = fixture({
+      questions: [routineQuestion],
+      plannerQuestion: async () => {
+        if (outcome instanceof Error) throw outcome;
+        return outcome;
+      },
+    });
+    const conductor = f.conductor();
+    for (let index = 0; index < 3; index++) await conductor.tick();
+    const view = f.store.v2TaskOperatorView(f.taskId)!;
+    assert.equal(view.holdReason, "executor-question");
+    assert.equal(view.question?.reason, reason);
+    if (reason === "planner-escalated")
+      assert.equal(view.question?.escalation, "This needs a spec decision.");
+    assert.equal(f.slotHeld(), false);
+  });
+}
+
+test("human answer survives reopening the store and resumes only the pending Executor", async () => {
+  using f = fixture({
+    questions: [{ ...routineQuestion, kind: "specification" }],
+  });
+  const conductor = f.conductor();
+  for (let index = 0; index < 3; index++) await conductor.tick();
+  using reopened = openTestStore(f.filename);
+  const store = reopened.store;
+  const restarted = f.conductor(store);
+  const prior = store.v2TaskOperatorView(f.taskId)!;
+  assert.equal(await restarted.tick(), false);
+  const input = {
+    id: f.taskId,
+    revision: prior.revision,
+    questionId: prior.question!.id,
+    text: "Use ascending order.",
+  };
+  assert.deepEqual(await taskQuestionAction(store, input, "automation"), {
+    error: { code: "approval-forbidden" },
+  });
+  assert.deepEqual(
+    await taskQuestionAction(store, input, "operator-ui", async () => {
+      throw new Error("fixture scanner unavailable");
+    }),
+    { error: { code: "scan-incomplete" } },
+  );
+  assert.equal(store.v2TaskOperatorView(f.taskId)?.question?.canAnswer, true);
+  assert.equal(store.getGoalNote(f.goalId)?.sections.qa.length, 0);
+  assert.throws(
+    () => store.resumeV2Task(f.taskId, prior.revision, "cli"),
+    /invalid-transition/,
+  );
+  assert.ok(
+    "result" in (await taskQuestionAction(store, input, "operator-ui")),
+  );
+  assert.ok("error" in (await taskQuestionAction(store, input, "operator-ui")));
+  assert.equal(store.v2TaskOperatorView(f.taskId)?.question?.writer, "human");
+  const note = store.getGoalNote(f.goalId)!;
+  assert.equal(note.sections.decisions.at(-1)?.change, "specification");
+  assert.equal(
+    note.sections.qa.at(-1)?.response?.provenance.trust,
+    "canonical",
+  );
+  await restarted.tick();
+  assert.equal(f.stage().stage, "check");
+  assert.equal(f.stage().workSessionId, prior.workSessionId);
+});
+
+test("a changed evidence record spends another attempt, but repeating the same record goes to the Operator", async () => {
+  const changed = {
+    ...routineQuestion,
+    evidence: "The test fixture expects descending order.",
+  };
+  using f = fixture({
+    questions: [
+      routineQuestion,
+      changed,
+      { ...changed, text: "Please confirm the order again." },
+    ],
+    plannerQuestion: async () => ({
+      kind: "answer",
+      text: "Follow the test fixture.",
+    }),
+  });
+  const conductor = f.conductor();
+  for (let index = 0; index < 7; index++) await conductor.tick();
+  const view = f.store.v2TaskOperatorView(f.taskId)!;
+  assert.equal(view.question?.reason, "repeated-question");
+  assert.equal(view.holdReason, "executor-question");
+  assert.equal(view.recoveryUsage?.attempts, 2);
+  assert.equal(f.calls.filter((call) => call === "ask-planner").length, 2);
+});
+
+test("PR 6 Task budget stops a new-evidence re-ask before Planner launch", async () => {
+  using f = fixture({
+    questions: [
+      routineQuestion,
+      { ...routineQuestion, evidence: "New evidence in fixture." },
+    ],
+    recovery: { recoveryBudget: { maxAttempts: 1, maxElapsedMs: 60_000 } },
+    plannerQuestion: async () => ({
+      kind: "answer",
+      text: "Use the base order.",
+    }),
+  });
+  const conductor = f.conductor();
+  for (let index = 0; index < 5; index++) await conductor.tick();
+  assert.equal(f.stage().holdReason, "task-budget");
+  assert.equal(f.calls.filter((call) => call === "ask-planner").length, 1);
+  assert.equal(f.slotHeld(), false);
+});
+
+test("credential hit in a Planner answer holds the Task without recording the answer", async () => {
+  const marker = "fixture blocked credential";
+  using f = fixture({
+    questions: [routineQuestion],
+    plannerQuestion: async () => ({ kind: "answer", text: marker }),
+    scan: async (...sources) => {
+      if (sources.includes(marker)) throw new ClaudeRunError("credential-leak");
+    },
+  });
+  const conductor = f.conductor();
+  for (let index = 0; index < 3; index++) await conductor.tick();
+  assert.equal(f.stage().holdReason, "credential-leak");
+  assert.equal(f.store.getGoalNote(f.goalId)?.sections.qa.length, 0);
+  assert.ok(
+    !JSON.stringify(
+      f.store.listEvents({ subjectId: f.taskId, limit: 100 }),
+    ).includes(marker),
+  );
+});
+
+test("Planner authorization is durable before launch and a charged turn is not replayed", async () => {
+  using f = fixture({
+    questions: [routineQuestion],
+    plannerQuestion: async () => {
+      throw new HostAuditError("fixture");
+    },
+  });
+  const conductor = f.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  f.store.workflowWrite((db) =>
+    db.exec(`CREATE TEMP TRIGGER refuse_question BEFORE INSERT ON events
+      WHEN NEW.kind = 'task.question-planner-started'
+      BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END`),
+  );
+  await assert.rejects(conductor.tick());
+  assert.equal(f.calls.includes("ask-planner"), false);
+  assert.equal(f.slotHeld(), false);
+  using reopened = openTestStore(f.filename);
+  await assert.rejects(f.conductor(reopened.store).tick(), HostAuditError);
+  using restarted = openTestStore(f.filename);
+  await f.conductor(restarted.store).tick();
+  assert.equal(
+    restarted.store.v2TaskOperatorView(f.taskId)?.question?.reason,
+    "planner-interrupted",
+  );
+  assert.equal(f.calls.filter((call) => call === "ask-planner").length, 1);
+});
+
+test("task-answer requires a TTY and records CLI provenance", async () => {
+  using f = fixture({ questions: [{ ...routineQuestion, kind: "scope" }] });
+  const conductor = f.conductor();
+  for (let index = 0; index < 3; index++) await conductor.tick();
+  const output: string[] = [];
+  const io = {
+    stdin: Readable.from([]),
+    stdout: { write: (message: string) => output.push(message) },
+    stderr: { write: (message: string) => output.push(message) },
+    isTTY: false,
+    prompt: () => "Use the current example scope.",
+  };
+  const args = ["--db", f.filename, "task-answer", f.taskId];
+  assert.equal(await runCli(args, io, f.root, configEnv(f.root)), 1);
+  assert.equal(f.store.v2TaskOperatorView(f.taskId)?.question?.canAnswer, true);
+  assert.equal(
+    await runCli(args, { ...io, isTTY: true }, f.root, configEnv(f.root)),
+    0,
+    output.join("\n"),
+  );
+  assert.ok(output.join("\n").includes(routineQuestion.text));
+  assert.partialDeepStrictEqual(
+    f.store
+      .listEvents({ subjectId: f.taskId, limit: 20 })
+      .find(({ kind }) => kind === "task.question-answered")?.data,
+    { origin: "cli", writer: "human" },
+  );
+  await conductor.tick();
+  assert.equal(f.stage().stage, "check");
+});
+
+test("a pending Operator answer does not prevent another Task from running", async () => {
+  using f = fixture({
+    questions: [{ ...routineQuestion, kind: "specification" }],
+  });
+  const conductor = f.conductor();
+  for (let index = 0; index < 3; index++) await conductor.tick();
+  const otherGoal = f.store.proposeGoal(
+    {
+      ...f.store.getGoal(f.goalId)!.content,
+      title: "The other Goal",
+    },
+    { kind: "operator" },
+  );
+  const approved = f.store.decide(otherGoal.id, {
+    digest: otherGoal.digest,
+    decision: "approve",
+    answerer: { kind: "human" },
+  });
+  const otherTask = f.store.listTasks(approved.goalId!)[0]!;
+  await conductor.tick();
+  await conductor.tick();
+  assert.equal(f.store.v2Task(otherTask.id)?.stage, "check");
+  assert.equal(f.stage().holdReason, "executor-question");
+});
+
+test("a screened Planner answer is recorded while the Conductor drains", async () => {
+  const text = "Use the base order.";
+  const scanned: unknown[] = [];
+  using f = fixture({
+    questions: [routineQuestion],
+    scan: async (...sources) => {
+      scanned.push(...sources);
+    },
+    plannerQuestion: async () => {
+      f.stopScheduling();
+      return { kind: "answer", text };
+    },
+  });
+  const conductor = f.conductor();
+  for (let index = 0; index < 3; index++) await conductor.tick();
+  assert.ok(scanned.includes(text));
+  assert.equal(f.slotHeld(), false);
+  assert.equal(
+    f.store.getGoalNote(f.goalId)?.sections.qa.at(-1)?.response?.text,
+    text,
+  );
+  assert.equal(
+    f.store.v2TaskOperatorView(f.taskId)?.question?.writer,
+    "planner",
+  );
+  assert.equal(f.calls.filter((call) => call === "worker").length, 1);
+  f.resumeScheduling();
+  using restarted = openTestStore(f.filename);
+  await f.conductor(restarted.store).tick();
+  assert.equal(restarted.store.v2Task(f.taskId)?.stage, "check");
+});
+
+test("Planner elapsed time counts against the Task recovery budget", async () => {
+  let time = Date.parse(at);
+  const turnDurationMs = 1100;
+  using f = fixture({
+    questions: [routineQuestion],
+    recovery: { recoveryBudget: { maxAttempts: 24, maxElapsedMs: 2000 } },
+    clock: () => time,
+    plannerQuestion: async () => {
+      time += turnDurationMs;
+      return { kind: "answer", text: "Use the base order." };
+    },
+  });
+  const conductor = f.conductor();
+  await conductor.tick();
+  await conductor.tick();
+  const before =
+    f.store.v2TaskOperatorView(f.taskId)?.recoveryUsage?.elapsedMs ?? 0;
+  await conductor.tick();
+  const after = f.store.v2TaskOperatorView(f.taskId);
+  assert.equal(after?.question?.writer, "planner");
+  assert.equal(after?.recoveryUsage?.elapsedMs, before + turnDurationMs);
+});
+
+for (const action of ["resume", "answer"] as const) {
+  test(`Operator can ${action} when a Planner turn exhausts the Task recovery budget`, async () => {
+    let time = Date.parse(at);
+    using f = fixture({
+      questions: [routineQuestion],
+      recovery: { recoveryBudget: { maxAttempts: 24, maxElapsedMs: 1000 } },
+      clock: () => time,
+      plannerQuestion: async () => {
+        time += 1100;
+        return { kind: "answer", text: "Use the base order." };
+      },
+    });
+    const conductor = f.conductor();
+    for (let index = 0; index < 3; index++) await conductor.tick();
+    assert.equal(f.stage().holdReason, "task-budget");
+    assert.equal(f.store.getGoalNote(f.goalId)?.sections.qa.length, 0);
+    assert.deepEqual(f.store.v2TaskOperatorView(f.taskId)?.recoveryUsage, {
+      attempts: 1,
+      elapsedMs: 1100,
+    });
+    const view = f.store.v2TaskOperatorView(f.taskId)!;
+    if (action === "resume") {
+      f.store.resumeV2Task(f.taskId, view.revision, "cli");
+      await conductor.tick();
+      const resumed = f.store.v2TaskOperatorView(f.taskId)!;
+      assert.equal(resumed.holdReason, "executor-question");
+      assert.equal(resumed.question?.reason, "planner-task-budget");
+      assert.deepEqual(resumed.recoveryUsage, { attempts: 0, elapsedMs: 0 });
+    } else {
+      assert.ok(
+        "result" in
+          (await taskQuestionAction(
+            f.store,
+            {
+              id: f.taskId,
+              revision: view.revision,
+              questionId: view.question!.id,
+              text: "Use the displayed order.",
+            },
+            "cli",
+          )),
+      );
+      const resumed = f.store.v2TaskOperatorView(f.taskId)!;
+      assert.equal(resumed.holdReason, null);
+      assert.equal(resumed.question?.writer, "human");
+      assert.deepEqual(resumed.recoveryUsage, view.recoveryUsage);
+    }
+    assert.equal(f.calls.filter((call) => call === "ask-planner").length, 1);
+  });
+}
+
+test("question history keeps the latest escalation after duplicate answer events", async () => {
+  using f = fixture({
+    questions: [routineQuestion],
+    plannerQuestion: async () => ({
+      kind: "escalate",
+      text: "Ask the Operator.",
+    }),
+  });
+  const conductor = f.conductor();
+  for (let index = 0; index < 3; index++) await conductor.tick();
+  const id = f.store.v2TaskOperatorView(f.taskId)!.question!.id;
+  f.store.workflowWrite((_db, audit) => {
+    for (const text of ["First", "Second", "Latest"])
+      audit.append("task.question-answered", "task", f.taskId, {
+        id,
+        text,
+        writer: "human",
+      });
+  });
+  const question = f.store.v2TaskOperatorView(f.taskId)?.question;
+  assert.equal(question?.response, "Latest");
+  assert.equal(question?.escalation, "Ask the Operator.");
+  assert.equal(question?.reason, "planner-escalated");
 });

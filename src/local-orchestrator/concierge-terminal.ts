@@ -138,6 +138,7 @@ export type ConciergeNoticeCode =
   | "recycle-started"
   | "recycle-finished"
   | "task-failure-signal-stuck"
+  | "concierge-idle"
   | "concierge-stopped";
 
 type TerminalEvent =
@@ -154,7 +155,8 @@ export type ConciergeTerminalHub = ReturnType<
 export function createConciergeTerminalHub({
   managed = false,
   now = Date.now,
-}: { managed?: boolean; now?: () => number } = {}) {
+  onDemand,
+}: { managed?: boolean; now?: () => number; onDemand?: () => void } = {}) {
   let filter = createTerminalFilter();
   const replay = Buffer.alloc(replayLimit);
   const clients = new Set<TerminalClient>();
@@ -163,8 +165,10 @@ export function createConciergeTerminalHub({
   let startupBytes: number | undefined = 0;
   let owner: TerminalClient | undefined;
   let attached: TerminalAttachment | undefined;
+  let dormantInput: { owner: TerminalClient; bytes: Buffer } | undefined;
   let exited = false;
   let restarting = false;
+  let idling = false;
   let stopped = false;
   let lastInputAt = now();
   let lastOutputAt = lastInputAt;
@@ -273,6 +277,27 @@ export function createConciergeTerminalHub({
     get activity() {
       return { lastInputAt, lastOutputAt, pendingDraft };
     },
+    prepareOnDemand() {
+      stopped = false;
+      idling = false;
+      filter = createTerminalFilter();
+      startupBytes = 0;
+      screen.reset();
+    },
+    flushOnDemandInput() {
+      const first = dormantInput;
+      dormantInput = undefined;
+      if (first && first.owner === owner) hub.write(first.bytes);
+    },
+    disableOnDemand() {
+      onDemand = undefined;
+    },
+    beginIdleShutdown() {
+      idling = true;
+    },
+    get hasOnDemandInput() {
+      return dormantInput !== undefined && dormantInput.owner === owner;
+    },
     beginRecycle() {
       stopped = false;
       restarting = true;
@@ -287,12 +312,14 @@ export function createConciergeTerminalHub({
       restarting = false;
       notice("recycle-finished");
     },
-    stopSession() {
+    stopSession(preserveOnDemandInput = false) {
       attached = undefined;
       restarting = false;
+      idling = false;
       if (stopped) return;
       stopped = true;
-      notice("concierge-stopped");
+      if (!preserveOnDemandInput) dormantInput = undefined;
+      notice(onDemand ? "concierge-idle" : "concierge-stopped");
     },
     get screenUntrustedReason() {
       return screen.untrustedReason;
@@ -425,9 +452,11 @@ export function createConciergeTerminalHub({
         ? "terminal-exited"
         : restarting
           ? "terminal-restarting"
-          : attached
+          : attached && !idling
             ? "ready"
-            : "terminal-unavailable";
+            : onDemand
+              ? "terminal-idle"
+              : "terminal-unavailable";
     },
     data(chunk: Uint8Array) {
       if (exited) return;
@@ -496,6 +525,16 @@ export function createConciergeTerminalHub({
       return owner === client;
     },
     write(input: Uint8Array) {
+      if (hub.status === "terminal-idle") {
+        if (!input.length || !owner) return;
+        const queued =
+          dormantInput?.owner === owner ? dormantInput.bytes : Buffer.alloc(0);
+        if (queued.byteLength + input.byteLength > 16 * 1024)
+          throw new Error("Concierge startup input limit exceeded");
+        if (!idling && (stopped || !queued.length)) onDemand?.();
+        dormantInput = { owner, bytes: Buffer.concat([queued, input]) };
+        return;
+      }
       if (hub.status !== "ready") throw new Error(hub.status);
       if (input.length) {
         if (signalPaste) {

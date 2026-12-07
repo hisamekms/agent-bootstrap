@@ -1746,6 +1746,7 @@ test("Concierge drains the active Planner and cancels only session-owned queued 
             status: "failed",
             failureCode: "interrupted",
           });
+          assert.ok(options.requester);
           requester = options.requester;
           return {
             async close() {
@@ -1941,6 +1942,7 @@ for (const drainTimesOut of [false, true])
               tryRecoverySlot: () => () => {},
             },
             async listen(options) {
+              assert.equal(drainTimesOut, false);
               sessionId = options.sessionId;
               return { async close() {} };
             },
@@ -1979,7 +1981,10 @@ for (const drainTimesOut of [false, true])
             model,
             mode: "plan",
             signal: stop.signal,
-            ...(drainTimesOut && { workplaceSignal: stop.signal }),
+            ...(drainTimesOut && {
+              schedulerOnly: true,
+              workplaceSignal: stop.signal,
+            }),
             onRunnerDrain: (drain) => {
               runnerDrain = drain;
               if (drainTimesOut) t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -1995,8 +2000,17 @@ for (const drainTimesOut of [false, true])
           draining.reject(error);
         }, 8000);
         try {
-          const [id] = await Promise.race([
-            Promise.all([entered.promise, draining.promise]),
+          const workerDraining = async () => {
+            const id = await entered.promise;
+            if (drainTimesOut) {
+              [sessionId] = store.reconciliationPreview().sessions;
+              stop.abort();
+            }
+            await draining.promise;
+            return id;
+          };
+          const id = await Promise.race([
+            workerDraining(),
             running.then(() => {
               throw new Error("Concierge exited before the Worker drained");
             }),
@@ -2008,7 +2022,9 @@ for (const drainTimesOut of [false, true])
             null,
           );
           try {
-            assert.equal(other.isActiveConciergeSession(sessionId), true);
+            assert.ok(
+              other.reconciliationPreview().sessions.includes(sessionId),
+            );
             assert.equal(other.recoverInterruptedV2Executions(), 0);
             assert.equal(other.getExecution(id)?.status, "running");
             assert.throws(
@@ -2023,9 +2039,20 @@ for (const drainTimesOut of [false, true])
                 outcome: "failed",
                 code: "concierge-drain-pending",
               });
-              assert.equal(other.isActiveConciergeSession(sessionId), true);
+              assert.ok(
+                other.reconciliationPreview().sessions.includes(sessionId),
+              );
               assert.equal(other.recoverInterruptedV2Executions(), 0);
               assert.equal(other.getExecution(id)?.status, "running");
+              assert.throws(
+                () =>
+                  other.startSession(
+                    "Concierge",
+                    "second-scheduler",
+                    "scheduler",
+                  ),
+                { code: "session-busy" },
+              );
               assert.deepEqual(
                 other
                   .listEvents({ subjectId: sessionId, limit: 20 })
@@ -2034,7 +2061,10 @@ for (const drainTimesOut of [false, true])
               );
               finish.resolve();
               await runnerDrain;
-              assert.equal(other.isActiveConciergeSession(sessionId), false);
+              assert.ok(
+                !other.reconciliationPreview().sessions.includes(sessionId),
+              );
+              assert.equal(other.recoverInterruptedV2Executions(), 0);
               assert.equal(other.getExecution(id)?.status, "failed");
               return;
             }
@@ -2094,6 +2124,7 @@ test("Concierge refuses further Planner work after a failed execution audit writ
                 brief: "plan",
                 sessionId: api.sessionId,
               } as const;
+              assert.ok(api.requester);
               const first = await api.requester.requestPlanner(input);
               await failed.promise;
               await new Promise<void>((resolve) => setImmediate(resolve));
@@ -3339,3 +3370,260 @@ for (const harness of ["claude", "codex"] as const) {
     },
   );
 }
+
+test(
+  "v2 Workplace scheduler runs a Task without booting the interactive Concierge",
+  { timeout: 10_000 },
+  async () => {
+    await fixture(async (repoRoot, store, target) => {
+      await writeFile(join(repoRoot, "README.md"), "Worker context");
+      fixtureGit(repoRoot, "add", "README.md");
+      fixtureGit(repoRoot, "commit", "-m", "Worker context");
+      store.configureNextTaskSource({ next: goalAcceptanceTask });
+      store.configureWorkflow("v2");
+      const goal = store.proposeGoal(
+        {
+          title: "Run while Concierge is idle",
+          description: "",
+          acceptance: ["Read the fixture"],
+          scope: {
+            paths: ["README.md"],
+            actors: ["Executor"],
+            profiles: ["base"],
+            maxTasks: 1,
+            budgets: { maxExecutionMs: 1000, maxRetries: 0, maxTokens: 500 },
+          },
+        },
+        { kind: "operator" },
+      );
+      store.decide(goal.id, {
+        digest: goal.digest,
+        decision: "approve",
+        answerer: { kind: "human" },
+      });
+      writePrivateConfig(
+        join(target.configDirectory, "local.json"),
+        configRoot(target.env),
+        {
+          version: 1,
+          workflow: "v2",
+          concierge: { idleMinutes: 15, actions: ["recovery"] },
+          publish: { enabled: true },
+          checks: {
+            definitions: [
+              {
+                name: "unit",
+                argv: ["fixture-check"],
+                where: "verification-vm",
+                mode: "gate",
+                when: ["before-ai-review"],
+                inputs: ["README.md"],
+              },
+            ],
+          },
+        },
+      );
+      const layers = loadConfig(target.env, target.configDirectory);
+      assert.equal(layers.config.concierge?.idleMinutes, 15);
+      const stop = new AbortController();
+      let workerCalls = 0;
+      const noHostCall = async () => assert.fail("unexpected host operation");
+      const result = await startConcierge(
+        {
+          store,
+          config: layers.config,
+          checkConfiguration: {
+            gitDir: join(target.directory, "repository.git"),
+            readLocal: () => ({ checks: layers.local.checks }),
+          },
+          createLiveBase: ({ publish: _publish, ...options }) =>
+            new LiveBase(options),
+          baseImage: ALPINE_3_23.reference,
+          auth,
+          install,
+          snapshot: snapshotConciergeRepo,
+          hostCheckPaths: {
+            agentHome: target.directory,
+            auditRoot: target.directory,
+            tryJobSlot: () => () => {},
+            tryRecoverySlot: () => () => {},
+          },
+          listen: noHostCall,
+          host: {
+            prepareConciergeVolume: noHostCall,
+            runConcierge: noHostCall,
+            runPlanner: noHostCall,
+            runReviewer: noHostCall,
+            runVerification: noHostCall,
+            async runWorker(_plan, id) {
+              workerCalls++;
+              stop.abort();
+              return { id: id!, outcome: "cancelled" };
+            },
+          },
+        },
+        { repoRoot, target, model, schedulerOnly: true, signal: stop.signal },
+      );
+      assert.equal(result.outcome, "ok");
+      assert.equal(workerCalls, 1);
+      const kinds = store.listEvents({ limit: 100 }).map(({ kind }) => kind);
+      assert.ok(kinds.includes("conductor.base"));
+      assert.deepEqual(
+        store
+          .listEvents({ subjectId: result.sessionId, limit: 20 })
+          .find(({ kind }) => kind === "session.started")?.data,
+        { actor: "Concierge", sessionKind: "scheduler" },
+      );
+      assert.deepEqual(store.reconciliationPreview().sessions, []);
+      assert.equal(store.conciergeActionsEnabled("recovery"), false);
+    });
+  },
+);
+
+test("v2 Workplace refuses a second scheduler and admits the on-demand Concierge", async () => {
+  await fixture(async (repoRoot, store, target) => {
+    const noHostCall = async () => assert.fail("unexpected host operation");
+    const deps: ConciergeDeps = {
+      store,
+      config: {
+        version: 1,
+        workflow: "v2",
+        publish: { enabled: true },
+      },
+      checkConfiguration: {
+        gitDir: join(target.directory, "repository.git"),
+        readLocal: () => ({
+          checks: parseChecksConfig(
+            {
+              definitions: [
+                {
+                  name: "unit",
+                  argv: ["fixture-check"],
+                  where: "verification-vm",
+                  mode: "gate",
+                  when: ["before-ai-review"],
+                  inputs: ["README.md"],
+                },
+              ],
+            },
+            "local",
+          ),
+        }),
+      },
+      createLiveBase: ({ publish: _publish, ...options }) =>
+        new LiveBase(options),
+      baseImage: ALPINE_3_23.reference,
+      auth,
+      install,
+      snapshot: snapshotConciergeRepo,
+      hostCheckPaths: {
+        agentHome: target.directory,
+        auditRoot: target.directory,
+        tryJobSlot: () => () => {},
+        tryRecoverySlot: () => () => {},
+      },
+      listen: noHostCall,
+      host: {
+        prepareConciergeVolume: noHostCall,
+        runConcierge: noHostCall,
+        runWorker: noHostCall,
+        runPlanner: noHostCall,
+        runReviewer: noHostCall,
+        runVerification: noHostCall,
+      },
+    };
+    const other = OrchestratorStore.open(
+      join(dirname(repoRoot), "state.db"),
+      null,
+    );
+    const stop = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const launch = { repoRoot, target, model, workplaceSignal: stop.signal };
+    let schedulerSessionId: string | undefined;
+    const scheduler = {
+      ...launch,
+      schedulerOnly: true,
+      signal: stop.signal,
+    } as const;
+    const running = startConcierge(deps, {
+      ...scheduler,
+      onSession: (id) => {
+        schedulerSessionId = id;
+      },
+      registerConductorWake: (wake) => {
+        if (wake) started.resolve();
+      },
+    });
+    try {
+      await Promise.race([
+        started.promise,
+        running.then(() => assert.fail("scheduler exited early")),
+      ]);
+      const [schedulerId] = store.reconciliationPreview().sessions;
+      assert.ok(schedulerId);
+      assert.equal(schedulerSessionId, schedulerId);
+      await assert.rejects(
+        startConcierge({ ...deps, store: other }, scheduler),
+        {
+          code: "session-busy",
+        },
+      );
+      let interactiveSessionId: string | undefined;
+      const interactive = await startConcierge(
+        {
+          ...deps,
+          store: other,
+          onSessionStarted: noHostCall,
+          async listen({ requester }) {
+            assert.equal(requester, undefined);
+            return { async close() {} };
+          },
+          host: {
+            ...deps.host,
+            async prepareConciergeVolume() {
+              return { reused: false };
+            },
+            async runConcierge(_plan, id, use) {
+              assert.ok(interactiveSessionId);
+              assert.equal(
+                other.isActiveConciergeSession(interactiveSessionId),
+                true,
+              );
+              assert.ok(
+                other.reconciliationPreview().sessions.includes(schedulerId),
+              );
+              await use({
+                async attach() {
+                  return { exitCode: 0 };
+                },
+              });
+              return { id, outcome: "ok" };
+            },
+          },
+        },
+        {
+          ...launch,
+          onSession: (id) => {
+            interactiveSessionId = id;
+          },
+          registerConductorWake: () => assert.fail("unexpected Conductor"),
+        },
+      );
+      assert.equal(interactive.outcome, "ok");
+      assert.deepEqual(other.reconciliationPreview().sessions, [schedulerId]);
+    } finally {
+      stop.abort();
+      try {
+        await running;
+      } finally {
+        other.close();
+      }
+    }
+    assert.deepEqual(store.reconciliationPreview().sessions, []);
+    assert.ok(
+      store
+        .listEvents({ subjectId: schedulerSessionId, limit: 20 })
+        .some(({ kind }) => kind === "session.ended"),
+    );
+  });
+});

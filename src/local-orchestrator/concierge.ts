@@ -123,7 +123,7 @@ import type {
   openSecretFileDelivery,
   SecretFileDelivery,
 } from "../secret-file.ts";
-import type { OrchestratorStore } from "./store.ts";
+import { OrchestratorStoreError, type OrchestratorStore } from "./store.ts";
 import {
   LiveBase,
   type LiveBaseOptions,
@@ -299,6 +299,7 @@ export interface ConciergeOptions {
   readonly model: string;
   readonly mode?: PermissionMode;
   readonly continue?: boolean;
+  readonly schedulerOnly?: true;
   readonly lifetimeMs?: number;
   /**
    * Concierge action groups from the target's private local.json, read at
@@ -522,6 +523,7 @@ export async function readTargetInstructionLayers(
 async function createSnapshotDirectory(
   sessionId: string,
   target: NonNullable<ConciergeOptions["target"]>,
+  schedulerOnly = false,
 ) {
   if (!/^[a-f0-9-]{36}$/.test(sessionId)) throw new Error("Invalid session ID");
   const root = await prepareTargetDirectory(
@@ -529,7 +531,10 @@ async function createSnapshotDirectory(
     target.directory,
     target.env,
   );
-  const parent = join(root, "snapshots");
+  const parent = join(
+    root,
+    schedulerOnly ? "conductor-snapshots" : "snapshots",
+  );
   await mkdir(parent, { recursive: true, mode: 0o700 });
   await checkDirectory(parent);
   const dir = join(parent, sessionId);
@@ -940,6 +945,10 @@ export async function startConcierge(
   const { host, store, auth, install } = deps;
   const { config, baseImage, conciergeProfile } = deps;
   const v2 = config.workflow === "v2";
+  const schedulerOnly = options.schedulerOnly === true;
+  const interactiveOnly = !schedulerOnly && v2 && !!options.workplaceSignal;
+  if (schedulerOnly && !v2)
+    throw new Error("Workplace scheduler requires workflow v2");
   const tryVmJobSlot = deps.hostCheckPaths?.tryJobSlot;
   if (v2 && !tryVmJobSlot)
     throw new ConfigError(
@@ -962,12 +971,9 @@ export async function startConcierge(
   store.configureWorkflow(config.workflow ?? "v1");
   if (!v2) store.holdSuspendedV2Tasks("workflow-v1-configured");
   const state = userStateDirectory(options.target?.env ?? process.env);
-  const conciergeVariable = requireConciergeSecretLaunch(
-    config,
-    auth.mode,
-    state,
-    conciergeProfile,
-  );
+  const conciergeVariable = schedulerOnly
+    ? undefined
+    : requireConciergeSecretLaunch(config, auth.mode, state, conciergeProfile);
   const conciergeAuth = conciergeVariable
     ? { mode: "secret-file" as const, variable: conciergeVariable }
     : auth;
@@ -1112,7 +1118,8 @@ export async function startConcierge(
     );
   }
 
-  store.recoverHostCheck(deps.hostCheckPaths?.tryRecoverySlot);
+  if (!interactiveOnly)
+    store.recoverHostCheck(deps.hostCheckPaths?.tryRecoverySlot);
   const hostCheckJob = store.hostCheckJob();
   if (hostCheckJob?.status === "running")
     throw new Error("Host check job is active");
@@ -1129,7 +1136,11 @@ export async function startConcierge(
   }
   options.signal?.throwIfAborted();
   const invocationId = randomUUID();
-  const { id: sessionId } = store.startSession("Concierge", invocationId, true);
+  const sessionId = store.startSession(
+    "Concierge",
+    invocationId,
+    schedulerOnly ? "scheduler" : interactiveOnly ? "interactive" : true,
+  ).id;
   let snapshotDir: string | undefined;
   let secretDelivery: SecretFileDelivery | undefined;
   let liveBase: LiveBase | undefined;
@@ -1139,12 +1150,19 @@ export async function startConcierge(
   let drainFailed = false;
   let scheduler: ReturnType<typeof setInterval> | undefined;
   let releaseConciergeBoot: (() => void) | undefined;
-  const hostCheckWaiter = deps.hostCheckPaths?.exclusiveWaiter?.();
-  const bootWaiter = deps.hostCheckPaths?.exclusiveWaiter?.(conciergeProfile);
-  const actorWaiter = deps.hostCheckPaths?.exclusiveWaiter?.();
-  const conductorWaiter = v2
-    ? deps.hostCheckPaths?.exclusiveWaiter?.()
-    : undefined;
+  const hostCheckWaiter = interactiveOnly
+    ? undefined
+    : deps.hostCheckPaths?.exclusiveWaiter?.();
+  const bootWaiter = schedulerOnly
+    ? undefined
+    : deps.hostCheckPaths?.exclusiveWaiter?.(conciergeProfile);
+  const actorWaiter = interactiveOnly
+    ? undefined
+    : deps.hostCheckPaths?.exclusiveWaiter?.();
+  const conductorWaiter =
+    v2 && !interactiveOnly
+      ? deps.hostCheckPaths?.exclusiveWaiter?.()
+      : undefined;
   let stopping = false;
   const isStopping = () => stopping || options.signal?.aborted === true;
   let failure: { error: unknown } | undefined;
@@ -1167,9 +1185,13 @@ export async function startConcierge(
 
   try {
     options.onSession?.(sessionId);
-    if (deps.onSessionStarted) await deps.onSessionStarted();
+    if (!interactiveOnly) await deps.onSessionStarted?.();
     options.signal?.throwIfAborted();
-    snapshotDir = await createSnapshotDirectory(sessionId, target);
+    snapshotDir = await createSnapshotDirectory(
+      sessionId,
+      target,
+      schedulerOnly,
+    );
     await chmod(snapshotDir, 0o700);
     const mountDir = conciergeVariable
       ? join(snapshotDir, "export")
@@ -1183,6 +1205,19 @@ export async function startConcierge(
       targetDir: target.directory,
       mountDir,
       ...(conciergeVariable && { guestReadable: true }),
+      ...(schedulerOnly && {
+        recordHostBase: (
+          event: Parameters<NonNullable<LiveBaseOptions["recordHostBase"]>>[0],
+        ) =>
+          store.workflowWrite((_db, audit) => {
+            if (event.kind === "base-authorized" && store.hostCheckJob())
+              throw new OrchestratorStoreError("host-check-blocked");
+            audit.append("conductor.base", "project", "project", {
+              ...event,
+              invocationId,
+            });
+          }),
+      }),
       store,
       ...(config.publish && { publish: config.publish }),
       ...(config.concierge?.baseTreesMaxBytes !== undefined && {
@@ -1218,7 +1253,7 @@ export async function startConcierge(
     await base.start();
     options.signal?.throwIfAborted();
     const currentMain: ReadCurrentMain = (options) => base.current(options);
-    options.onLiveBase?.(currentMain);
+    if (!interactiveOnly) options.onLiveBase?.(currentMain);
     socketDir = await mkdtemp(join(socketRoot(), "lo-"));
     const socket = join(socketDir, "h.sock");
     const scan = deps.scan;
@@ -1400,11 +1435,12 @@ export async function startConcierge(
         "Start Concierge with a host that supports both.",
       );
     const conductor =
-      v2 && tasks && tryVmJobSlot
+      v2 && !interactiveOnly && tasks && tryVmJobSlot
         ? new Conductor({
             store,
             tasks,
             currentMain,
+            askPlanner: (input) => runner.answerExecutorQuestion(input),
             goalPlanner: {
               run: (input) =>
                 runner.runGoalPlanner(
@@ -1436,6 +1472,7 @@ export async function startConcierge(
     let nextConductorTick = 0;
     let drainRequested = false;
     let conciergeStarted = false;
+    const schedulerFailed = Promise.withResolvers<void>();
     const runScheduledWork = async () => {
       const pollActors = () =>
         actorWaiter ? actorWaiter.poll(() => runner.drain()) : runner.drain();
@@ -1486,6 +1523,7 @@ export async function startConcierge(
           actorWaiter?.cancel();
           conductorWaiter?.cancel();
           console.error("concierge-runner-failed");
+          schedulerFailed.resolve();
         },
       );
     };
@@ -1495,264 +1533,290 @@ export async function startConcierge(
         scheduleDrain();
       });
 
-    const inboxLayers: NonNullable<HostApiOptions["inboxLayers"]> = {
-      current: (options) => base.resolvedLayers(options),
-    };
-    let sandboxStartedAt: number | undefined;
-    let researchCallerDeadline: number | undefined;
-    // Record the grant before the Host API can list or run an action tool.
-    const actions = store.recordConciergeActionsSetting(
-      options.conciergeActions ?? config.concierge?.actions ?? [],
-      options.conciergeActionsLaunch,
-    );
-    const recoveryActions =
-      actions.enabled && actions.groups.includes("recovery");
-    let channel: ConciergeEventChannel | undefined;
-    let monitorSetupFailed = false;
-    if (conciergeVariable && recoveryActions) {
-      try {
-        channel = (deps.createEventChannel ?? createConciergeEventChannel)({
-          dir: join(snapshotDir, "events"),
-          sessionId,
-          store,
-        });
-      } catch {
-        monitorSetupFailed = true;
-        try {
-          store.recordConciergeMonitor(sessionId, "disabled", {
-            reason: "setup-failed",
-          });
-        } catch {}
-      }
-    }
-    if (actions.enabled)
-      deps.note?.(
-        `Concierge actions are on (${actions.groups.join(", ")}). Workplace lists each action and can stop them.`,
-      );
-    else if (actions.stoppedGroups)
-      deps.note?.(
-        "Concierge actions stay off after the Workplace stop. Rewrite local.json, then restart the Concierge from Workplace or start it again to turn them on.",
-      );
-    const secretResearch =
-      conciergeVariable !== undefined &&
-      config.secretEnv?.[conciergeVariable]?.research === true;
-    server = await (deps.listen ?? HostApiServer.listen)({
-      ...(scan ? { scan } : {}),
-      ...(channel && { monitor: channel }),
-      ...(conciergeVariable && {
-        secretFile: {
-          delivery: () => secretDelivery,
-          research: secretResearch,
-          recordRefusal: (detail) =>
-            deps.recordSecretRefusal!(invocationId, detail),
-        },
-      }),
-      ...(deps.research && {
-        research: deps.research,
-        researchCallerDeadline: () => researchCallerDeadline,
-      }),
-      store,
-      currentMain,
-      scopeTree,
-      stateDirectory: target.directory,
-      socketPath: socket,
-      sessionId,
-      inboxLayers,
-      memoryHandoffDue: () =>
-        options.workplaceHandoffDue?.() ??
-        options.recycleHandoffDue?.() ??
-        (sandboxStartedAt === undefined
-          ? undefined
-          : lifetimeHandoffDue(sandboxStartedAt, lifetime, Date.now())),
-      inbox: {
-        target: target.repoRoot,
-        secretTests: () =>
-          secretTestFacts(
-            config,
-            userStateDirectory(env),
-            baseImage,
-            conciergeProfile,
-          ),
-      },
-      ...(tasks ? { onTaskRegistered: scheduleDrain } : {}),
-      requester: {
-        async requestPlanner(input) {
-          if (isStopping()) throw new Error("Concierge session ended");
-          if (drainFailed) throw new Error("concierge-runner-failed");
-          for (const id of queued)
-            if (store.getExecution(id)?.status !== "queued") queued.delete(id);
-          const id = await runner.requestPlanner(input);
-          queued.add(id);
-          if (isStopping() || drainFailed) cancelQueued(id);
-          else scheduleDrain();
-          return id;
-        },
-      },
-    });
-    options.signal?.throwIfAborted();
-    if (!conciergeVariable) await host.prepareConciergeVolume(stateVolume);
-    options.signal?.throwIfAborted();
-    if (deps.hostCheckPaths) {
-      const tryBootSlot =
-        bootWaiter?.tryStart ?? deps.hostCheckPaths.tryJobSlot;
-      releaseConciergeBoot = tryBootSlot();
-      if (!releaseConciergeBoot)
-        deps.note?.(
-          `Waiting to start Concierge. ${bootWaiter?.waitReason() ?? vmJobWaitReason(env)}`,
-        );
-      while (!releaseConciergeBoot) {
-        await delay(250, undefined, { signal: options.signal });
-        releaseConciergeBoot = tryBootSlot();
-      }
-    }
-    const layers = await base.currentLayers();
-    options.signal?.throwIfAborted();
-    await (scan ?? builtInCredentialScanner)(layers.text);
-    // Read once so the startup prompt and its audit record agree.
-    const outputLanguage = store.outputLanguageChoice();
-    store.recordSessionInstructionLayers(sessionId, layers, outputLanguage);
-    const startupMemory = await store.conciergeMemoryStartup(sessionId, scan);
-    options.signal?.throwIfAborted();
-    const command = conciergeCommand(
-      {
-        ...options,
-        mode,
-        outputLanguage: outputLanguage?.language,
-        recoveryActions,
-        monitor: channel !== undefined,
-        secretResearch,
-      },
-      conciergeAuth,
-      layers,
-      startupMemory,
-      configPath,
-    );
-    const useTerminal: Parameters<ConciergeHost["runConcierge"]>[2] = async (
-      terminal,
-    ) => {
-      releaseConciergeBoot?.();
-      releaseConciergeBoot = undefined;
-      options.signal?.throwIfAborted();
+    if (schedulerOnly) {
       conciergeStarted = true;
       scheduleDrain();
-      // Operator decisions and policy changes can arrive through state.db.
       scheduler = setInterval(scheduleDrain, 1000);
       scheduler.unref();
-      const attach = async (sink: TerminalSink) => {
-        const attachment = await terminal.attach(
-          {
-            ...command,
-            ...(options.signal && { signal: options.signal }),
-          },
-          sink,
-        );
-        if (!("terminal" in attachment))
-          throw new Error("Concierge PTY attachment unavailable");
-        options.signal?.throwIfAborted();
-        return attachment;
+      const stopped = Promise.withResolvers<void>();
+      const onAbort = () => stopped.resolve();
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+      try {
+        if (!options.signal?.aborted)
+          await Promise.race([stopped.promise, schedulerFailed.promise]);
+      } finally {
+        options.signal?.removeEventListener("abort", onAbort);
+      }
+      outcome = drainFailed ? "failed" : "ok";
+      if (drainFailed) code = "concierge-session-failed";
+      exitCode = drainFailed ? null : 0;
+    } else {
+      const inboxLayers: NonNullable<HostApiOptions["inboxLayers"]> = {
+        current: (options) => base.resolvedLayers(options),
       };
-      if (options.terminal) {
+      let sandboxStartedAt: number | undefined;
+      let researchCallerDeadline: number | undefined;
+      // Record the grant before the Host API can list or run an action tool.
+      const actions = v2
+        ? store.conciergeActionsState()
+        : store.recordConciergeActionsSetting(
+            options.conciergeActions ?? config.concierge?.actions ?? [],
+            options.conciergeActionsLaunch,
+          );
+      const recoveryActions =
+        actions.enabled && actions.groups.includes("recovery");
+      let channel: ConciergeEventChannel | undefined;
+      let monitorSetupFailed = false;
+      if (conciergeVariable && recoveryActions) {
         try {
-          const attachment = await attach({
-            ...conciergeTerminalSize,
-            data(chunk) {
-              if (!options.signal?.aborted) options.terminal?.data(chunk);
-            },
+          channel = (deps.createEventChannel ?? createConciergeEventChannel)({
+            dir: join(snapshotDir, "events"),
+            sessionId,
+            store,
           });
-          options.terminal.start(attachment);
-          options.onTerminalReady?.();
-          ({ exitCode } = await attachment.finished);
-        } finally {
-          options.onTerminalEnded?.();
+        } catch {
+          monitorSetupFailed = true;
+          try {
+            store.recordConciergeMonitor(sessionId, "disabled", {
+              reason: "setup-failed",
+            });
+          } catch {}
         }
-        return;
       }
-      if (conciergeVariable) {
-        const attachConsole = deps.attachConsole ?? attachConciergeConsole;
-        ({ exitCode } = await attachConsole(attach, options.signal));
-        return;
-      }
-      console.error(
-        "Guest output reaches this terminal. Disable OSC 52 clipboard access before use.",
-      );
-      const exit = await terminal.attach(command);
-      if (!("exitCode" in exit))
-        throw new Error("Concierge TTY exit unavailable");
-      ({ exitCode } = exit);
-    };
-    const runConcierge = (
-      secret?: Pick<TrustedHostRunOptions, "secretFile" | "secretTest">,
-    ) => {
-      sandboxStartedAt = Date.now();
-      researchCallerDeadline = performance.now() + lifetime;
-      options.onSandboxStarted?.(sandboxStartedAt, lifetime);
+      if (actions.enabled)
+        deps.note?.(
+          `Concierge actions are on (${actions.groups.join(", ")}). Workplace lists each action and can stop them.`,
+        );
+      else if (actions.stoppedGroups)
+        deps.note?.(
+          "Concierge actions stay off after the Workplace stop. Rewrite local.json, then restart the Concierge from Workplace or start it again to turn them on.",
+        );
+      const secretResearch =
+        conciergeVariable !== undefined &&
+        config.secretEnv?.[conciergeVariable]?.research === true;
+      server = await (deps.listen ?? HostApiServer.listen)({
+        ...(scan ? { scan } : {}),
+        ...(channel && { monitor: channel }),
+        ...(conciergeVariable && {
+          secretFile: {
+            delivery: () => secretDelivery,
+            research: secretResearch,
+            recordRefusal: (detail) =>
+              deps.recordSecretRefusal!(invocationId, detail),
+          },
+        }),
+        ...(deps.research && {
+          research: deps.research,
+          researchCallerDeadline: () => researchCallerDeadline,
+        }),
+        store,
+        currentMain,
+        scopeTree,
+        stateDirectory: target.directory,
+        socketPath: socket,
+        sessionId,
+        inboxLayers,
+        memoryHandoffDue: () =>
+          options.workplaceHandoffDue?.() ??
+          options.recycleHandoffDue?.() ??
+          (sandboxStartedAt === undefined
+            ? undefined
+            : lifetimeHandoffDue(sandboxStartedAt, lifetime, Date.now())),
+        inbox: {
+          target: target.repoRoot,
+          secretTests: () =>
+            secretTestFacts(
+              config,
+              userStateDirectory(env),
+              baseImage,
+              conciergeProfile,
+            ),
+        },
+        ...(tasks ? { onTaskRegistered: scheduleDrain } : {}),
+        ...(!interactiveOnly && {
+          requester: {
+            async requestPlanner(input) {
+              if (isStopping()) throw new Error("Concierge session ended");
+              if (drainFailed) throw new Error("concierge-runner-failed");
+              for (const id of queued)
+                if (store.getExecution(id)?.status !== "queued")
+                  queued.delete(id);
+              const id = await runner.requestPlanner(input);
+              queued.add(id);
+              if (isStopping() || drainFailed) cancelQueued(id);
+              else scheduleDrain();
+              return id;
+            },
+          } satisfies HostApiOptions["requester"],
+        }),
+      });
       options.signal?.throwIfAborted();
-      if (channel || monitorSetupFailed)
-        options.onEventChannel?.(channel, monitorSetupFailed);
-      return host.runConcierge(
+      if (!conciergeVariable) await host.prepareConciergeVolume(stateVolume);
+      options.signal?.throwIfAborted();
+      if (deps.hostCheckPaths) {
+        const tryBootSlot =
+          bootWaiter?.tryStart ?? deps.hostCheckPaths.tryJobSlot;
+        releaseConciergeBoot = tryBootSlot();
+        if (!releaseConciergeBoot)
+          deps.note?.(
+            `Waiting to start Concierge. ${bootWaiter?.waitReason() ?? vmJobWaitReason(env)}`,
+          );
+        while (!releaseConciergeBoot) {
+          await delay(250, undefined, { signal: options.signal });
+          releaseConciergeBoot = tryBootSlot();
+        }
+      }
+      const layers = await base.currentLayers();
+      options.signal?.throwIfAborted();
+      await (scan ?? builtInCredentialScanner)(layers.text);
+      // Read once so the startup prompt and its audit record agree.
+      const outputLanguage = store.outputLanguageChoice();
+      store.recordSessionInstructionLayers(sessionId, layers, outputLanguage);
+      const startupMemory = await store.conciergeMemoryStartup(sessionId, scan);
+      options.signal?.throwIfAborted();
+      const command = conciergeCommand(
         {
-          sandbox: {
-            profile: "concierge",
-            tools: conciergeVariable
-              ? claudeCodeTools(install, "alpine", conciergeAuth)
-              : tools,
-            claude: true,
-            ...(provider ? { provider } : {}),
-            maxLifetimeMs: lifetime,
-            interactive: {
-              vsock: { hostPath: socket, port: CONCIERGE_MCP_PORT },
-              snapshotDir: mountDir,
-              ...(conciergeVariable
-                ? {
-                    secretFile: true,
-                    ...(channel && { eventsDir: channel.dir }),
-                  }
-                : { stateVolume }),
+          ...options,
+          mode,
+          outputLanguage: outputLanguage?.language,
+          recoveryActions,
+          monitor: channel !== undefined,
+          secretResearch,
+        },
+        conciergeAuth,
+        layers,
+        startupMemory,
+        configPath,
+      );
+      const useTerminal: Parameters<ConciergeHost["runConcierge"]>[2] = async (
+        terminal,
+      ) => {
+        releaseConciergeBoot?.();
+        releaseConciergeBoot = undefined;
+        options.signal?.throwIfAborted();
+        if (!interactiveOnly) {
+          conciergeStarted = true;
+          scheduleDrain();
+          // Operator decisions and policy changes can arrive through state.db.
+          scheduler = setInterval(scheduleDrain, 1000);
+          scheduler.unref();
+        }
+        const attach = async (sink: TerminalSink) => {
+          const attachment = await terminal.attach(
+            {
+              ...command,
+              ...(options.signal && { signal: options.signal }),
+            },
+            sink,
+          );
+          if (!("terminal" in attachment))
+            throw new Error("Concierge PTY attachment unavailable");
+          options.signal?.throwIfAborted();
+          return attachment;
+        };
+        if (options.terminal) {
+          try {
+            const attachment = await attach({
+              ...conciergeTerminalSize,
+              data(chunk) {
+                if (!options.signal?.aborted) options.terminal?.data(chunk);
+              },
+            });
+            options.terminal.start(attachment);
+            options.onTerminalReady?.();
+            ({ exitCode } = await attachment.finished);
+          } finally {
+            options.onTerminalEnded?.();
+          }
+          return;
+        }
+        if (conciergeVariable) {
+          const attachConsole = deps.attachConsole ?? attachConciergeConsole;
+          ({ exitCode } = await attachConsole(attach, options.signal));
+          return;
+        }
+        console.error(
+          "Guest output reaches this terminal. Disable OSC 52 clipboard access before use.",
+        );
+        const exit = await terminal.attach(command);
+        if (!("exitCode" in exit))
+          throw new Error("Concierge TTY exit unavailable");
+        ({ exitCode } = exit);
+      };
+      const runConcierge = (
+        secret?: Pick<TrustedHostRunOptions, "secretFile" | "secretTest">,
+      ) => {
+        sandboxStartedAt = Date.now();
+        researchCallerDeadline = performance.now() + lifetime;
+        options.onSandboxStarted?.(sandboxStartedAt, lifetime);
+        options.signal?.throwIfAborted();
+        if (channel || monitorSetupFailed)
+          options.onEventChannel?.(channel, monitorSetupFailed);
+        return host.runConcierge(
+          {
+            sandbox: {
+              profile: "concierge",
+              tools: conciergeVariable
+                ? claudeCodeTools(install, "alpine", conciergeAuth)
+                : tools,
+              claude: true,
+              ...(provider ? { provider } : {}),
+              maxLifetimeMs: lifetime,
+              interactive: {
+                vsock: { hostPath: socket, port: CONCIERGE_MCP_PORT },
+                snapshotDir: mountDir,
+                ...(conciergeVariable
+                  ? {
+                      secretFile: true,
+                      ...(channel && { eventsDir: channel.dir }),
+                    }
+                  : { stateVolume }),
+              },
             },
           },
-        },
-        invocationId,
-        useTerminal,
-        undefined,
-        secret || options.signal
-          ? { ...secret, ...(options.signal && { signal: options.signal }) }
-          : undefined,
-      );
-    };
-    ({ outcome, code } = conciergeVariable
-      ? await withActorSecret(
-          config,
-          userStateDirectory(env),
-          conciergeVariable,
-          baseImage,
-          target.repoRoot,
-          async ({ secretFile, secretTest }) => {
-            secretDelivery = secretFile;
-            try {
-              return await runConcierge({ secretFile, secretTest });
-            } finally {
-              secretDelivery = undefined;
-            }
-          },
-          deps.readSecret,
-          deps.retainSecret,
-          {
-            profile: conciergeProfile!,
-            ...(deps.openSecretDelivery && {
-              openDelivery: deps.openSecretDelivery,
-            }),
-          },
-        )
-      : await runConcierge());
-    if (
-      !options.terminal &&
-      mode === "auto" &&
-      exitCode !== null &&
-      exitCode !== 0
-    )
-      console.error(
-        "Concierge exited in auto mode. Check the CLI message above for an auto-mode rejection, then retry with --mode default if needed.",
-      );
+          invocationId,
+          useTerminal,
+          undefined,
+          secret || options.signal
+            ? { ...secret, ...(options.signal && { signal: options.signal }) }
+            : undefined,
+        );
+      };
+      ({ outcome, code } = conciergeVariable
+        ? await withActorSecret(
+            config,
+            userStateDirectory(env),
+            conciergeVariable,
+            baseImage,
+            target.repoRoot,
+            async ({ secretFile, secretTest }) => {
+              secretDelivery = secretFile;
+              try {
+                return await runConcierge({ secretFile, secretTest });
+              } finally {
+                secretDelivery = undefined;
+              }
+            },
+            deps.readSecret,
+            deps.retainSecret,
+            {
+              profile: conciergeProfile!,
+              ...(deps.openSecretDelivery && {
+                openDelivery: deps.openSecretDelivery,
+              }),
+            },
+          )
+        : await runConcierge());
+      if (
+        !options.terminal &&
+        mode === "auto" &&
+        exitCode !== null &&
+        exitCode !== 0
+      )
+        console.error(
+          "Concierge exited in auto mode. Check the CLI message above for an auto-mode rejection, then retry with --mode default if needed.",
+        );
+    }
   } catch (error) {
     failure = { error };
   } finally {
@@ -1781,7 +1845,7 @@ export async function startConcierge(
       );
     await cleanup("concierge-stop-live-base-failed", async () => {
       await stoppedBase;
-      if (liveBase) options.onLiveBase?.(undefined);
+      if (liveBase && !interactiveOnly) options.onLiveBase?.(undefined);
     });
     // A planned host recycle is not a session failure. Cleanup failures after
     // this point still fail the recycle in the lifecycle audit.
@@ -1795,7 +1859,7 @@ export async function startConcierge(
             failure.error instanceof SandboxRuntimeError &&
             failure.error.cleanupFailed
           )));
-    options.registerConductorWake?.(undefined);
+    if (!interactiveOnly) options.registerConductorWake?.(undefined);
     const endSession = (drainFailed = false) =>
       store.endSession(sessionId, {
         mode,

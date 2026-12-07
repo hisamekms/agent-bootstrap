@@ -58,7 +58,7 @@ test("schema 18 migrates to a usable trigram index and preserves project setting
   const upgraded = new Database(fixture.filename);
   try {
     assert.deepEqual(upgraded.query("PRAGMA user_version").get(), {
-      user_version: 27,
+      user_version: 28,
     });
     assert.match(
       JSON.stringify(

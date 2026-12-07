@@ -200,6 +200,7 @@ export interface ConciergeActionsView {
     stoppedGroups?: ConciergeActionGroup[];
   };
   actions: ConciergeActionRecord[];
+  workflowEvents?: { kind: string; at: string; ref: string | null }[];
 }
 
 type StoredProjectInstructions = NonNullable<
@@ -513,6 +514,12 @@ export interface Methods extends GoalPublishMethods {
     params: Record<string, never>;
     result: { subscribed: true };
   };
+  "task.answerQuestion": {
+    params: { id: string; revision: number; questionId: string; text: string };
+    result: NonNullable<
+      ReturnType<OrchestratorStore["operatorAnswerExecutorQuestion"]>
+    >;
+  };
   "task.review": {
     params: { id: string; revision: number } & (
       | { action: "revise"; note: string }
@@ -625,7 +632,7 @@ export interface Methods extends GoalPublishMethods {
     params: Record<string, never>;
     result: {
       replay: string;
-      status?: "terminal-restarting" | "terminal-unavailable";
+      status?: "terminal-restarting" | "terminal-unavailable" | "terminal-idle";
     };
   };
   "concierge.input": { params: { data: string }; result: object };

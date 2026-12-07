@@ -1,3 +1,6 @@
+import { createOnDemandConcierge } from "../src/local-orchestrator/concierge-on-demand.ts";
+import { orchestratorFixture } from "./local-orchestrator-fixture.ts";
+
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { setImmediate } from "node:timers/promises";
@@ -1247,4 +1250,111 @@ test("the cutoff still stops a busy runner when Workplace stop suppresses the si
   } finally {
     await f.stop();
   }
+});
+
+test("v2 Concierge starts on human input, idles out, and continues on the next message", async () => {
+  using f = orchestratorFixture("concierge-on-demand-");
+  const clock = fakeClock();
+  const stop = new AbortController();
+  const writes: string[] = [];
+  const sessions: ConciergeSessionOptions[] = [];
+  const firstShutdown = Promise.withResolvers<void>();
+  const terminal = createConciergeTerminalHub({
+    managed: true,
+    now: clock.now,
+    onDemand: () => assert.equal(controller.start(), undefined),
+  });
+  const controller = createOnDemandConcierge({
+    terminal,
+    store: f.store,
+    signal: stop.signal,
+    idleMs: minute,
+    now: clock.now,
+    schedule: clock.schedule,
+    async launch(session) {
+      const kinds = f.store.listEvents({ limit: 10 }).map(({ kind }) => kind);
+      assert.ok(kinds.includes("concierge.on-demand-start"));
+      sessions.push(session);
+      const finished = Promise.withResolvers<{ exitCode: number | null }>();
+      const end = Promise.withResolvers<ConciergeSessionResult>();
+      session.onSession(`session-${sessions.length}`);
+      session.signal.addEventListener(
+        "abort",
+        () => {
+          session.onTerminalEnded();
+          finished.resolve({ exitCode: null });
+          const cleaned =
+            sessions.length === 1 ? firstShutdown.promise : Promise.resolve();
+          void cleaned.then(() =>
+            end.resolve({ outcome: "cancelled", exitCode: null }),
+          );
+        },
+        { once: true },
+      );
+      terminal.start({
+        terminal: {
+          write: (data) => writes.push(Buffer.from(data).toString()),
+          resize() {},
+        },
+        finished: finished.promise,
+      });
+      session.onTerminalReady();
+      return end.promise;
+    },
+  });
+  terminal.attach(() => {});
+  assert.equal(terminal.status, "terminal-idle");
+  assert.equal(controller.status().state, "stopped");
+  clock.advance(3 * minute);
+  assert.equal(sessions.length, 0);
+  terminal.write(Buffer.from("Help shape this Goal\r"));
+  await setImmediate();
+  assert.equal(sessions[0]?.resume, false);
+  assert.deepEqual(writes, ["Help shape this Goal\r"]);
+  assert.equal(controller.status().automaticSignalEnabled, false);
+  clock.advance(minute / 2);
+  terminal.data(Buffer.from("A reply"));
+  clock.advance(minute / 2);
+  assert.ok(!sessions[0]?.signal.aborted);
+  clock.advance(minute / 2);
+  assert.equal(sessions[0]?.signal.reason, CONCIERGE_RECYCLE_ABORT);
+  assert.equal(terminal.status, "terminal-idle");
+  terminal.write(Buffer.from("Continue with "));
+  await setImmediate();
+  terminal.write(Buffer.from("the same Goal\r"));
+  assert.deepEqual(writes, ["Help shape this Goal\r"]);
+  assert.equal(sessions.length, 1);
+  assert.ok(
+    f.store
+      .listEvents({ limit: 10 })
+      .some(({ kind }) => kind === "concierge.on-demand-idle"),
+  );
+  firstShutdown.resolve();
+  await setImmediate();
+  assert.equal(sessions[1]?.resume, true);
+  assert.equal(writes.at(-1), "Continue with the same Goal\r");
+  stop.abort();
+  await controller.close();
+});
+
+test("v2 Concierge start fails closed if the lifecycle audit fails", () => {
+  using f = orchestratorFixture("concierge-on-demand-audit-");
+  f.store.workflowWrite((db) =>
+    db.exec(`
+    CREATE TEMP TRIGGER refuse_start BEFORE INSERT ON events
+    WHEN NEW.kind = 'concierge.on-demand-start'
+    BEGIN SELECT RAISE(ABORT, 'write fault'); END
+  `),
+  );
+  const controller = createOnDemandConcierge({
+    terminal: createConciergeTerminalHub({ managed: true }),
+    store: f.store,
+    signal: new AbortController().signal,
+    idleMs: minute,
+    async launch() {
+      assert.fail("unexpected VM start");
+    },
+  });
+  assert.equal(controller.start(), "write-failed");
+  assert.equal(controller.status().state, "stopped");
 });
