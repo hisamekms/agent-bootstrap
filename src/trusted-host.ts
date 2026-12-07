@@ -906,6 +906,7 @@ export class TrustedHost {
     plan: ReviewerPlan,
     id?: string,
     context?: ExecutionContext,
+    options?: TrustedHostRunOptions,
   ): Promise<ReviewerRun> {
     id ??= context?.executionId ?? randomUUID();
     this.requireTaskEnvironmentAudit(id);
@@ -916,12 +917,13 @@ export class TrustedHost {
       command.researchArgv !== undefined ||
       command.researchWorkSession !== undefined ||
       command.claudeShell !== undefined ||
-      command.claudeSecretVariable !== undefined ||
-      command.secretFileProbe !== undefined ||
-      command.input !== undefined
+      command.input !== undefined ||
+      "mounts" in plan.sandbox ||
+      "debugMounts" in plan.sandbox ||
+      options?.hostServices?.length
     )
       throw new Error("Investigator requires a read-only one-shot command");
-    return this.#readOnly("Investigator", plan, id, context);
+    return this.#readOnly("Investigator", plan, id, context, options);
   }
 
   readonly #standbys = new WeakMap<
@@ -2021,14 +2023,10 @@ export class TrustedHost {
       role === "Worker" &&
       !sandbox.claude &&
       sameProvider(sandbox.provider, codexProvider(siwcCodexEndpoint));
-    // The Investigator uses the Planner's read-only Claude tool policy.
-    // It has a separate audit role and receives no actor grants.
+    const egressActor = role === "Worker" ? "Executor" : role;
+    // The Investigator shares the Planner's read-only Claude tool policy.
     const actor =
-      role === "Worker"
-        ? "Executor"
-        : role === "Investigator"
-          ? "Planner"
-          : (role as ClaudeActor);
+      role === "Investigator" ? "Planner" : (egressActor as ClaudeActor);
     const shellMount = input.shellMount;
     const mounted = Object.entries(this.#claude?.mounts ?? {})
       .filter(([name, mount]) =>
@@ -2072,6 +2070,20 @@ export class TrustedHost {
         ? input.command.claudeSecretVariable
         : undefined;
     const secretProbe = "command" in input && input.command.secretFileProbe;
+    if (role === "Investigator") {
+      const grants = Object.entries(this.#claude?.secretEnv ?? {}).filter(
+        ([, grant]) => grant.actors.includes("Investigator"),
+      );
+      if (
+        (grants.length || secretFile || secretVariable !== undefined) &&
+        (configuredAuth !== "external" ||
+          grants.length !== 1 ||
+          !secretFile ||
+          grants[0]?.[0] !== secretVariable ||
+          secretFile.variable !== secretVariable)
+      )
+        throw new Error("Invalid audited secret-file Investigator run");
+    }
     if (role === "Concierge") {
       const grants = Object.entries(claude?.secretEnv ?? {}).filter(
         ([, grant]) => grant.actors.includes("Concierge"),
@@ -2131,6 +2143,7 @@ export class TrustedHost {
           : (role !== "Worker" &&
               role !== "Reviewer" &&
               role !== "Planner" &&
+              role !== "Investigator" &&
               role !== "Researcher") ||
             !("plan" in input) ||
             (sandbox.profile !== undefined && sandbox.profile !== "base") ||
@@ -2153,10 +2166,10 @@ export class TrustedHost {
     if (claude && auth === "external" && sandbox.provider)
       throw new Error("External mode requires plain audited egress");
     const configuredEgress =
-      role === "Verification" || role === "Investigator"
+      role === "Verification"
         ? []
         : (this.#claude?.egress?.[
-            shellMount ? "shell" : (actor as EgressActor)
+            shellMount ? "shell" : (egressActor as EgressActor)
           ] ?? []);
     if (
       auth === "secret-file" &&
@@ -2714,8 +2727,11 @@ export class TrustedHost {
       if (!failure && role === "Investigator") {
         try {
           const files = sandbox.readOnlyFiles ?? [];
+          const evidence = files.flatMap(({ path, bytes }) => [path, bytes]);
+          if (secretFile && evidence.some(matchesSecret))
+            throw new ClaudeRunError("credential-leak");
           const scan = claude?.scan ?? builtInCredentialScanner;
-          await scan(...files.flatMap(({ path, bytes }) => [path, bytes]));
+          await scan(...evidence);
         } catch (error) {
           if (error instanceof HostAuditError) throw error;
           report(error);

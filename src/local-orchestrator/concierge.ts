@@ -1077,6 +1077,7 @@ export async function startConcierge(
   };
   const planner = secretHarness("Planner");
   const reviewer = secretHarness("Reviewer") ?? harness;
+  const investigator = secretHarness("Investigator") ?? harness;
   const executor = codexOptions ? undefined : secretHarness("Executor");
   function runActor<P extends WorkerPlan | ReviewerPlan, T>(
     run: (
@@ -1106,8 +1107,9 @@ export async function startConcierge(
           baseImage,
           target.repoRoot,
           (secret) => run(plan, id, context, { ...researchOptions, ...secret }),
-          undefined,
+          deps.readSecret,
           deps.retainSecret,
+          deps.openSecretDelivery && { openDelivery: deps.openSecretDelivery },
         );
       } catch (error) {
         if (error instanceof ConfigError)
@@ -1118,7 +1120,9 @@ export async function startConcierge(
   }
   const runPlanner = runActor(host.runPlanner.bind(host));
   const runReviewer = runActor(host.runReviewer.bind(host));
-  const runInvestigator = host.runInvestigator?.bind(host);
+  const runInvestigator = host.runInvestigator
+    ? runActor(host.runInvestigator.bind(host))
+    : undefined;
   if (auth.mode === "external" && !deps.scan)
     throw new Error("Credential screening is required");
   if (deps.scan) {
@@ -1402,7 +1406,7 @@ export async function startConcierge(
         return runPlanner(...args);
       },
       ...(runInvestigator && {
-        investigatorHarness: harness,
+        investigatorHarness: investigator,
         runInvestigator: (...args) => {
           if (isStopping()) throw new Error("Concierge session ended");
           return runInvestigator(...args);
@@ -1845,7 +1849,7 @@ export async function startConcierge(
             deps.readSecret,
             deps.retainSecret,
             {
-              profile: conciergeProfile!,
+              conciergeProfile: conciergeProfile!,
               ...(deps.openSecretDelivery && {
                 openDelivery: deps.openSecretDelivery,
               }),

@@ -25,13 +25,17 @@ export const ACTORS = ["Coordinator", "Planner", "Worker", "Reviewer"] as const;
 export type Actor = (typeof ACTORS)[number];
 export type ActorHarnesses = Readonly<Record<Actor, Harness>>;
 export type LocalActorHarnesses = Readonly<
-  Record<"Concierge" | "Planner" | "Executor" | "Reviewer", Harness>
+  Record<
+    "Concierge" | "Planner" | "Investigator" | "Executor" | "Reviewer",
+    Harness
+  >
 >;
 
 // Default harnesses for the local orchestrator.
 export const localActorHarnesses: LocalActorHarnesses = Object.freeze({
   Concierge: "claude",
   Planner: "claude",
+  Investigator: "claude",
   Executor: "claude",
   Reviewer: "claude",
 });

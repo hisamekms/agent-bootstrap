@@ -158,8 +158,12 @@ declared mounts is Claude. A mounted actor loses shell tools, and its
 file tools are limited to working paths with every mount denied.
 Verification receives no mounts. The v2 Investigator uses a fresh base-profile
 VM with bounded, screened read-only evidence files. It has no project mounts,
-WorkSession, Researcher access, or actor-specific egress and secret grants.
-Provider access uses the existing host-managed model route.
+WorkSession, or Researcher access. The trusted host applies the Planner's
+read-only Claude tool policy and looks up added egress under
+`egress.Investigator`. An explicit Investigator secret-file grant requires
+external authentication and a current shared one-shot containment self-test
+pass. The host audits delivery, screens the evidence and output, and limits
+secret-file egress to the pinned provider destination.
 
 The gateway relays TCP without terminating TLS and audits DNS and
 connection decisions. Host-generated managed settings are mounted

@@ -15,6 +15,9 @@
   resume the Executor's WorkSession with feedback, retry the held stage,
   or replace a Planner-created Task within the Goal. Operator guidance appears
   before a follow-up diagnosis on limit holds.
+- Investigator supports external Claude authentication through an explicit
+  `secretEnv` grant and the shared one-shot containment self-test. Non-secret
+  launches use the Investigator's own `egress.Investigator` policy.
 
 - Workflow v2 Executors can checkpoint and ask a question with a single VM
   slot. The Goal's read-only Planner answers routine questions within the

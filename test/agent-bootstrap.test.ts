@@ -438,6 +438,7 @@ describe("agent-bootstrap", () => {
       {
         Concierge: "claude",
         Planner: "claude",
+        Investigator: "claude",
         Executor: "codex",
         Reviewer: "claude",
       },

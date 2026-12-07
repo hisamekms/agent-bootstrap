@@ -1065,11 +1065,19 @@ shows the hold and guidance immediately. A diagnosis can appear later when a
 VM is available and the Task has recovery budget left. Auth failures, usage
 limits, credential hits, and path violations skip diagnosis.
 
-The Investigator uses the base Claude harness through the existing
-model-provider route in a one-shot VM with read-only inputs. It cannot use
-a Planner's private mount, actor-specific egress grants, or role secret-file
-grant. If the harness depends on those grants for authentication, diagnosis
-fails and the Operator receives the hold.
+The Investigator runs in a fresh base-profile VM with the Planner's read-only
+Claude tool policy, no project mounts, no WorkSession, and no Researcher access.
+With external authentication, add `Investigator` to `secretEnv.<VAR>.actors` in
+private configuration to deliver that variable by secret file. Rerun
+`agent-bootstrap secrets test <VAR> --target <path>` after updating the grant.
+The Investigator requires the same current containment pass as the Planner.
+A matching pass for the same variable, pinned CLI, and containment
+configuration covers both actors.
+
+Secret-file launches use only the built-in provider egress to
+`api.anthropic.com:443`. For a launch without a secret-file grant, put any
+required additional HTTPS destinations under `egress.Investigator`.
+Investigator receives added egress only from its own actor key.
 
 ## Diagnose and retry a failed Task
 

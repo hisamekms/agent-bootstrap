@@ -63,6 +63,8 @@ function containment(
           research,
         ),
         workSessionCaptureWrapper,
+        // The Investigator uses the Planner settings with research disabled
+        // and shares the disposable Worker pass for this variable.
         settings: (
           ["Planner", "Executor", "Reviewer", "Researcher"] as const
         ).map((actor) =>

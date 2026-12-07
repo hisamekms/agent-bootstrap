@@ -111,6 +111,7 @@ export const projectName = /^[a-z][a-z0-9-]{0,47}$/;
 const egressActors = [
   "Concierge",
   "Planner",
+  "Investigator",
   "Researcher",
   "Executor",
   "Reviewer",
@@ -140,6 +141,7 @@ export interface SecretDefinition {
 const secretActors = [
   "Concierge",
   "Planner",
+  "Investigator",
   "Executor",
   "Reviewer",
   "Researcher",
@@ -1409,7 +1411,7 @@ export function parseConfig(
       )
         invalid(
           `${path}.actors`,
-          "Expected a nonempty list of distinct Concierge, Planner, Executor, Reviewer or Researcher actors.",
+          `Expected a nonempty list of distinct actors from ${secretActors.join(", ")}.`,
           next,
         );
     }

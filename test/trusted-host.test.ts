@@ -7339,7 +7339,7 @@ test("question Planner refuses a configured writable mount before acquiring leas
   );
 });
 
-test("Investigator runs one fresh sandbox with only read-only files and model egress", async (t) => {
+test("Investigator runs one fresh sandbox with read-only files and its own egress", async (t) => {
   const command = claudeCodeCommand({
     role: "Planner",
     answerSchema: "investigator",
@@ -7366,6 +7366,7 @@ test("Investigator runs one fresh sandbox with only read-only files and model eg
         assert.deepEqual(spec.readOnlyFiles, [evidence]);
         assert.deepEqual(fake.opened?.policy.allow, [
           { hostname: "api.anthropic.com", port: 443 },
+          { hostname: "investigator.example", port: 443 },
         ]);
         assert.deepEqual(fake.opened?.policy.hostServices, []);
         return { id, netRuleDigest: ruleDigest };
@@ -7412,7 +7413,10 @@ test("Investigator runs one fresh sandbox with only read-only files and model eg
         async beginMount() {
           assert.fail("Investigator must not acquire Planner mounts");
         },
-        egress: { Planner: ["extra.example:443"] },
+        egress: {
+          Planner: ["planner.example:443"],
+          Investigator: ["investigator.example:443"],
+        },
       },
     },
   );
@@ -7438,6 +7442,144 @@ test("Investigator runs one fresh sandbox with only read-only files and model eg
   assert.ok(db.read(run.id).every(({ role }) => role === "Investigator"));
 });
 
+test("Investigator delivers a passed secret grant in a provider-only run", async (t) => {
+  const secret = secretRunFixture(t);
+  const variable = secret.channel.variable;
+  const command = claudeCodeCommand(
+    {
+      role: "Planner",
+      answerSchema: "investigator",
+      model: "fixture",
+      maxTurns: 2,
+      prompt: "Diagnose the Task hold.",
+      timeoutMs: 1000,
+    },
+    { mode: "secret-file", variable },
+  );
+  const investigation = { sandbox: { claude: true as const }, command };
+  const hostOptions = {
+    secretFile: secret.channel,
+    secretTest: "passed",
+    secretResearch: true,
+    research: {
+      async research() {
+        return assert.fail("unexpected research");
+      },
+    },
+  } as const;
+  let created = 0;
+  const { host, fake, db } = observedFixture(
+    t,
+    {
+      async createBound(spec, id) {
+        created++;
+        assert.equal(spec.profile, "base");
+        assert.equal(spec.repository, undefined);
+        assert.equal(spec.mounts, undefined);
+        assert.equal(spec.researchMcpConfig, undefined);
+        assert.equal(spec.claudeSecretSocket, secret.channel.hostPath);
+        assert.equal(spec.secretFileWorkSession, undefined);
+        assert.deepEqual(fake.opened?.policy.allow, [
+          { hostname: "api.anthropic.com", port: 443 },
+        ]);
+        assert.deepEqual(fake.opened?.policy.hostServices, []);
+        return { id, netRuleDigest: ruleDigest };
+      },
+      async exec(_handle, launched) {
+        assert.equal(launched.researchArgv, undefined);
+        assert.match(launched.argv[2]!, /--no-session-persistence/);
+        await secret.deliver();
+        return {
+          status: "exited",
+          exitCode: 0,
+          stdout: Buffer.from('{"result":"diagnosis"}'),
+          stderr: Buffer.alloc(0),
+        };
+      },
+    },
+    undefined,
+    {
+      claude: {
+        ...secret.policy,
+        auth: "external",
+        secretEnv: {
+          [variable]: { secret: "fixture", actors: ["Investigator"] },
+        },
+        egress: { Planner: ["planner.example:443"] },
+        managedSettings(actor, shell, mounts, auth, _commit, _tree, research) {
+          assert.equal(actor, "Planner");
+          assert.equal(shell, false);
+          assert.deepEqual(mounts, []);
+          assert.equal(auth, "secret-file");
+          assert.equal(research, undefined);
+          return secret.policy.managedSettings();
+        },
+      },
+    },
+  );
+  const { secretTest: _, ...withoutPass } = hostOptions;
+  await assert.rejects(
+    host.runInvestigator(investigation, undefined, undefined, withoutPass),
+    /current secret self-test pass is required/,
+  );
+  await assert.rejects(
+    host.runInvestigator(
+      {
+        ...investigation,
+        command: { ...command, claudeSecretVariable: "OTHER_TOKEN" },
+      },
+      undefined,
+      undefined,
+      hostOptions,
+    ),
+    /Invalid audited secret-file Investigator run/,
+  );
+  await assert.rejects(
+    host.runInvestigator(
+      { ...investigation, command: { ...command, secretFileProbe: true } },
+      undefined,
+      undefined,
+      { ...hostOptions, secretTest: "running" },
+    ),
+    /current secret self-test pass is required/,
+  );
+  assert.ok(!secret.history.includes("armed"));
+  const evidenceSecret = secretRunFixture(t);
+  const refused = await host.runInvestigator(
+    {
+      ...investigation,
+      sandbox: {
+        ...investigation.sandbox,
+        readOnlyFiles: [{ path: "trace.txt", bytes: evidenceSecret.value }],
+      },
+    },
+    undefined,
+    undefined,
+    { ...hostOptions, secretFile: evidenceSecret.channel },
+  );
+  assert.equal(refused.code, "credential-leak");
+  assert.equal(created, 0);
+  assert.ok(!evidenceSecret.history.includes("armed"));
+  const run = await host.runInvestigator(
+    investigation,
+    undefined,
+    undefined,
+    hostOptions,
+  );
+  assert.equal(run.outcome, "ok");
+  assert.ok(
+    db
+      .read(run.id)
+      .some(
+        ({ role, detail }) =>
+          role === "Investigator" &&
+          detail &&
+          "event" in detail &&
+          detail.event === "secret.served",
+      ),
+  );
+});
+
 test("Investigator refuses session and research commands and requires a durable audit", async (t) => {
   const { host } = observedFixture(
     t,
@@ -7453,7 +7595,9 @@ test("Investigator refuses session and research commands and requires a durable 
   for (const escalation of [
     { workSession: { capture: "fixture" } },
     { researchArgv: ["research"] },
+    { researchWorkSession: true },
     { claudeShell: true },
+    { input: Buffer.from("stdin") },
   ] as const) {
     await assert.rejects(
       host.runInvestigator({
@@ -7463,6 +7607,11 @@ test("Investigator refuses session and research commands and requires a durable 
       /requires a read-only one-shot command/,
     );
   }
+  const sandbox = { claude: true as const, mounts: [] };
+  await assert.rejects(
+    host.runInvestigator({ ...investigation, sandbox }),
+    /requires a read-only one-shot command/,
+  );
 });
 
 test("Investigator withholds a credential pattern in the guest response", async (t) => {

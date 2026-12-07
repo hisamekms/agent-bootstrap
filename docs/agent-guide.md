@@ -404,7 +404,7 @@ agent-bootstrap secrets test "$variable" --target /path/to/project --json
 ```
 
 **Expected output**  
-For Planner, Executor and Reviewer grants, the self-test runs a disposable Worker. It reports check results and counts. A pass applies to the granted variable, pinned CLI version and current containment configuration. A Concierge grant requires one dedicated read-write mount in local.json, with no env or additional mounts. Remove old login state while stopped or prepare an empty dedicated volume. For a Concierge grant, the self-test launches the interactive Concierge twice on a throwaway history directory, the second time with --continue, and records the Concierge pass only from root-side and host-side evidence.
+For Planner, Investigator, Executor, Reviewer and Researcher grants, the self-test runs a disposable Worker. It reports check results and counts. A pass applies to the granted variable, pinned CLI version and current containment configuration. A Concierge grant requires one dedicated read-write mount in local.json, with no env or additional mounts. Remove old login state while stopped or prepare an empty dedicated volume. For a Concierge grant, the self-test launches the interactive Concierge twice on a throwaway history directory, the second time with --continue, and records the Concierge pass only from root-side and host-side evidence.
 
 **Next action**  
 Set $variable to the granted variable name. Use --target for a project-local grant. Repeat the test when doctor reports that a current pass is required.
