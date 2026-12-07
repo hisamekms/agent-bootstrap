@@ -2,7 +2,7 @@ import {
   arrayField,
   containsCredential,
   enumField,
-  matchesAnswer,
+  explainMismatch,
   objectField,
   stringField,
   toTransportSchema,
@@ -123,7 +123,12 @@ export function parsePlannerAnswer(
   context: PlannerAnswerContext,
 ):
   | { readonly ok: true; readonly answer: PlannerAnswer }
-  | { readonly ok: false; readonly error: PlannerAnswerError } {
+  | {
+      readonly ok: false;
+      readonly error: PlannerAnswerError;
+      readonly field?: string;
+      readonly rule?: string;
+    } {
   const { scan } = context;
   let value = input;
   if (typeof input === "string") {
@@ -139,9 +144,15 @@ export function parsePlannerAnswer(
   }
   if (scan && containsCredential(value, scan))
     return { ok: false, error: "credential-leak" };
-  if (!matchesAnswer(plannerAnswerSchema, value))
-    return { ok: false, error: "invalid-answer" };
-  const { decision, ...metadata } = value;
+  const mismatch = explainMismatch(plannerAnswerSchema, value);
+  if (mismatch)
+    return {
+      ok: false,
+      error: "invalid-answer",
+      field: mismatch.path,
+      rule: mismatch.rule,
+    };
+  const { decision, ...metadata } = value as PlannerAnswerEnvelope;
   if (decision.kind === "complete") {
     const covered = new Set(
       decision.evidence.map(({ criterionId }) => criterionId),

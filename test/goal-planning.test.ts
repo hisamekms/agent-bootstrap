@@ -27,6 +27,7 @@ import {
   readOperatorGoal,
 } from "../src/local-orchestrator/operator-api.ts";
 import { ActorRunner } from "../src/local-orchestrator/runner.ts";
+import { operatorProblems } from "../src/local-orchestrator/operator-read.ts";
 import {
   finishCheckRun,
   saveExecutorCheckpoint,
@@ -1112,6 +1113,54 @@ test("Codex Planner commands use the read-only schema path and a read-only resum
   assert.doesNotMatch(
     resume.argv[2]!,
     /--dangerously-bypass-approvals-and-sandbox/,
+  );
+});
+
+test("Planner rejection audits the schema field and rule without the answer text", async () => {
+  using f = fixture();
+  const goalId = register(f.store);
+  const privateText = "回答の本文";
+  let executionId: string | undefined;
+  let triggerEventId: string | undefined;
+  const malformed: GoalPlanner["run"] = (input) => {
+    executionId = input.executionId;
+    triggerEventId = input.request.triggerEventId;
+    return Promise.resolve(
+      answer(input, {
+        kind: "next",
+        tasks: [{ ...nextTask().tasks[0], description: privateText }],
+      }),
+    );
+  };
+  await turn(f.store, malformed);
+  await turn(f.store, malformed, undefined, Infinity);
+  const rejected = f.store
+    .listEvents({ subjectId: goalId, limit: 10 })
+    .find(({ kind }) => kind === "goal.planner-rejected");
+  assert.deepEqual(rejected?.data, {
+    triggerEventId,
+    executionId,
+    reason: "invalid-answer",
+    field: "decision.remaining",
+    rule: "missing-field",
+  });
+  assert.ok(!JSON.stringify(rejected).includes(privateText));
+  const diagnostic = {
+    reason: "invalid-answer",
+    field: "decision.remaining",
+    rule: "missing-field",
+  };
+  assert.partialDeepStrictEqual(
+    await readOperatorGoal(f.store, f.root, goalId),
+    {
+      lastPlannerRejection: diagnostic,
+    },
+  );
+  assert.partialDeepStrictEqual(
+    operatorProblems(f.store).find((row) => row.goalId === goalId),
+    {
+      lastPlannerRejection: diagnostic,
+    },
   );
 });
 
