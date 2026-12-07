@@ -1,3 +1,8 @@
+import type {
+  BaseEnforcement,
+  PublishDestination,
+  TaskMergeMethod,
+} from "../publish/port.ts";
 import type { PacingCandidate } from "./pacing.ts";
 import type { PacingAnswer, PlannerAnswer } from "./planner-answer.ts";
 import { appendTerminalTaskNotes } from "./goal-planning-store.ts";
@@ -320,6 +325,10 @@ type WorkflowEvent =
   | "task.publish-result"
   | "task.publish-ready"
   | "task.merge-ready"
+  | "task.merge-authorized"
+  | "task.merge-precheck"
+  | "task.merge-wait"
+  | "task.approval-invalidated"
   | "task.base-updated";
 
 export interface WorkflowAudit {
@@ -1544,7 +1553,7 @@ export function v2MergeApproval(
        AND json_extract(a.data, '$.reviewRulesVersion') = ?
        AND a.rowid = (
          SELECT max(rowid) FROM events WHERE subject_id = a.subject_id
-           AND kind = 'task.operator-action' AND json_extract(data, '$.action') = 'approve'
+           AND kind = 'task.operator-action' AND json_extract(data, '$.action') IN ('approve', 'revise')
        )
      LIMIT 1`,
     )
@@ -1557,6 +1566,114 @@ export function v2MergeApproval(
       versions.checkVersion,
       versions.reviewRulesVersion,
     );
+}
+
+export function v2MergeTuple(state: V2Task, reviewRulesVersion: string) {
+  return {
+    base: state.baseMainCommit,
+    head: state.candidateCommit,
+    checkVersion: state.checkDigest,
+    reviewRulesVersion,
+    prNumber: state.prNumber,
+    journalAttempt: state.journalAttempt,
+  };
+}
+
+export function v2MergeAuthorization(
+  db: Connection,
+  state: V2Task,
+  versions: Parameters<typeof v2MergeApproval>[2],
+  approval = v2MergeApproval(db, state, versions),
+) {
+  if (!approval) return null;
+  const tuple = v2MergeTuple(state, versions.reviewRulesVersion);
+  return db
+    .query<{ id: string; method: TaskMergeMethod; reviewDigest: string }>(
+      `SELECT id, json_extract(data, '$.method') AS method,
+        json_extract(data, '$.reviewDigest') AS reviewDigest
+      FROM events WHERE subject_id = ? AND kind = 'task.merge-authorized'
+        AND json_extract(data, '$.answerer.kind') = 'human'
+        AND json_extract(data, '$.origin') IN ('cli', 'operator-ui')
+        AND json_extract(data, '$.approvalId') = ?
+        AND json_extract(data, '$.method') IN ('squash', 'merge')
+        AND json_extract(data, '$.tuple.base') = ?
+        AND json_extract(data, '$.tuple.head') = ?
+        AND json_extract(data, '$.tuple.prNumber') = ?
+        AND json_extract(data, '$.tuple.journalAttempt') = ?
+        AND json_extract(data, '$.tuple.checkVersion') = ?
+        AND json_extract(data, '$.tuple.reviewRulesVersion') = ?
+      ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get(
+      state.taskId,
+      approval.id,
+      tuple.base,
+      tuple.head,
+      tuple.prNumber,
+      tuple.journalAttempt,
+      tuple.checkVersion,
+      tuple.reviewRulesVersion,
+    );
+}
+
+export function v2BaseFenced(
+  db: Connection,
+  destination: PublishDestination,
+  base: string,
+  taskId?: string,
+) {
+  return !!db
+    .query(
+      `SELECT 1 FROM events e
+     WHERE json_extract(e.data, '$.destination.repository') = ?1 COLLATE NOCASE
+       AND json_extract(e.data, '$.destination.base') = ?2
+       AND (
+         (e.kind = 'task.publish-result'
+           AND json_extract(e.data, '$.step') IN ('merge', 'observe-merge')
+           AND json_extract(e.data, '$.mergeBase') = ?3)
+         OR (e.kind = 'task.publish-authorized'
+           AND json_extract(e.data, '$.step') = 'merge'
+           AND json_extract(e.data, '$.base') = ?3
+           AND e.subject_id IS NOT ?4
+           AND NOT EXISTS (SELECT 1 FROM events r
+             WHERE r.subject_id = e.subject_id AND r.kind = 'task.publish-result'
+               AND r.rowid > e.rowid
+               AND json_extract(r.data, '$.operationId') = json_extract(e.data, '$.operationId')
+               AND json_extract(r.data, '$.accepted') IS NOT 1))
+       )
+     LIMIT 1`,
+    )
+    .get(destination.repository, destination.base, base, taskId ?? null);
+}
+
+export function v2MergeWait(db: Connection, state: V2Task, activeOnly = true) {
+  return db
+    .query<{ at: string; deadline: string }>(
+      `SELECT at, json_extract(data, '$.deadline') AS deadline FROM events e
+      WHERE subject_id = ? AND kind = 'task.merge-wait'
+        AND json_extract(data, '$.revision') = ?
+        AND (? = 0 OR NOT EXISTS (SELECT 1 FROM events p WHERE p.subject_id = e.subject_id
+          AND p.kind = 'task.merge-precheck' AND p.rowid > e.rowid))
+      ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get(state.taskId, state.revision, Number(activeOnly));
+}
+
+export function v2MergePrecheck(db: Connection, taskId: string) {
+  return db
+    .query<{
+      at: string;
+      matched: number;
+      reason: string | null;
+      remoteEnforcement: BaseEnforcement;
+    }>(
+      `SELECT at, json_extract(data, '$.matched') AS matched,
+        json_extract(data, '$.reason') AS reason,
+        json_extract(data, '$.remoteEnforcement') AS remoteEnforcement
+      FROM events WHERE subject_id = ? AND kind = 'task.merge-precheck'
+      ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get(taskId);
 }
 
 function firstV2Tasks() {

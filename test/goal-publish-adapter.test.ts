@@ -565,3 +565,90 @@ test("the adapter detects a chained URL rewrite using real local Git", async () 
   });
   assert.equal(pushes, 1);
 });
+
+test("GitHub merge classifies rejected sends while matching the expected head", async () => {
+  let response = ok();
+  const provider = githubGh("/checkout", {}, async (_binary, args) => {
+    assert.deepEqual(args, [
+      "pr",
+      "merge",
+      "5",
+      "--repo",
+      "github.com/fixture/project",
+      "--squash",
+      "--match-head-commit",
+      head,
+    ]);
+    return response;
+  });
+  await provider.mergePullRequest(destination, 5, "squash", head);
+  for (const [diagnostic, code] of [
+    [
+      "Head SHA does not match the expected head SHA",
+      "publish-merge-head-changed",
+    ],
+    ["The head branch is not up to date", "publish-merge-base-moved"],
+    ["Base branch policy prohibits the merge", "publish-merge-blocked"],
+    ["Connection timed out", "publish-merge-failed"],
+  ]) {
+    response = failed("", diagnostic!);
+    await assert.rejects(
+      provider.mergePullRequest(destination, 5, "squash", head),
+      { code },
+    );
+  }
+});
+
+test("GitHub reports strict rules or classic protection and preserves uncertainty", async () => {
+  const branch = { ...destination, base: "releases/stable" };
+  let rules = ok(
+    JSON.stringify([
+      {
+        type: "required_status_checks",
+        parameters: { strict_required_status_checks_policy: true },
+      },
+    ]),
+  );
+  let protection = failed("", "HTTP 403");
+  const provider = githubGh("/checkout", {}, async (_binary, args) => {
+    assert.equal(args[0], "api");
+    if (args[1] === "repos/fixture/project/rules/branches/releases%2Fstable")
+      return rules;
+    assert.equal(
+      args[1],
+      "repos/fixture/project/branches/releases%2Fstable/protection",
+    );
+    return protection;
+  });
+  assert.equal(await provider.baseEnforcement?.(branch), "strict");
+  rules = ok("[]");
+  protection = ok(
+    JSON.stringify({ required_status_checks: { strict: false } }),
+  );
+  assert.equal(await provider.baseEnforcement?.(branch), "not-strict");
+  protection = ok(JSON.stringify({ required_status_checks: { strict: true } }));
+  assert.equal(await provider.baseEnforcement?.(branch), "strict");
+  protection = failed("", "HTTP 403");
+  assert.equal(await provider.baseEnforcement?.(branch), "unknown");
+});
+
+test("GitHub Task detail detects a remote merge queue entry", async () => {
+  let isInMergeQueue = true;
+  const provider = githubGh("/checkout", {}, async (_binary, args) => {
+    assert.deepEqual(args.slice(0, 2), ["pr", "view"]);
+    assert.match(args.at(-1) ?? "", /,isInMergeQueue$/);
+    return ok(
+      JSON.stringify({ ...prJson, title: "Title", body: "", isInMergeQueue }),
+    );
+  });
+  const options = { detectRetarget: true, taskDetails: true } as const;
+  assert.equal(
+    (await provider.readPullRequest(destination, 5, options)).remoteMergeQueue,
+    true,
+  );
+  isInMergeQueue = false;
+  assert.equal(
+    (await provider.readPullRequest(destination, 5, options)).remoteMergeQueue,
+    undefined,
+  );
+});

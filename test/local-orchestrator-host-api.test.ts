@@ -1034,6 +1034,20 @@ test("v2 Concierge reads Task stage and wait from get_goal and sees no v1 Task t
     assert.ok(!names.includes(hidden), hidden);
   for (const listed of ["draft_goal", "get_goal", "list_goals", "status"])
     assert.ok(names.includes(listed), listed);
+  for (const [method, params] of [
+    ["task.merge", { id: "G1-1", revision: 0, method: "squash" }],
+    [
+      "task.review",
+      { id: "G1-1", revision: 0, action: "approve", merge: "squash" },
+    ],
+  ] as const) {
+    assert.ok(!names.includes(method));
+    assert.equal((await client.request(method, params)).error.code, -32601);
+    assert.deepEqual(await client.call(method, params), {
+      isError: true,
+      data: { code: "unknown-tool" },
+    });
+  }
   // Hidden tools keep their own refusals.
   assert.equal(
     (await client.call("draft_task", { content: { ...taskContent, goalId } }))

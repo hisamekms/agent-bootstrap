@@ -520,6 +520,24 @@ export function operatorStatus(store: OrchestratorStore) {
 
 export function operatorInbox(store: OrchestratorStore, items: InboxItem[]) {
   return items.map((item) => {
+    if (
+      item.kind === "task-v2-merge" &&
+      item.state !== "resolved" &&
+      item.subject.taskId
+    ) {
+      const workflow = store.v2TaskOperatorView(item.subject.taskId);
+      if (
+        workflow?.merge?.actions &&
+        item.id === `task-v2-merge:${workflow.taskId}:${workflow.revision}`
+      )
+        return {
+          ...item,
+          taskMerge: {
+            revision: workflow.revision,
+            actions: workflow.merge.actions,
+          },
+        };
+    }
     if (item.kind === "pr-merge" || item.kind === "pr-auto-merge") {
       const goal = item.subject.goalId && store.getGoal(item.subject.goalId);
       const record = goal ? store.goalPublishRecord(goal.id) : null;
@@ -2631,6 +2649,29 @@ export async function readOperatorTask(
     scan,
   );
   const { failure, ...detail } = task;
+  const merge = detail.workflow?.merge;
+  if (merge && detail.workflow) {
+    const { humanReviewPaths, protectedPaths, reviewDigest, ...summary } =
+      merge;
+    try {
+      await checkWorkplaceText(
+        scan,
+        ...strictSources({ humanReviewPaths, protectedPaths }),
+      );
+      detail.workflow.merge = {
+        ...summary,
+        ...(reviewDigest && { reviewDigest }),
+        ...(humanReviewPaths && {
+          humanReviewPaths: humanReviewPaths.map(escapeTerminalControls),
+        }),
+        ...(protectedPaths && {
+          protectedPaths: protectedPaths.map(escapeTerminalControls),
+        }),
+      };
+    } catch {
+      detail.workflow.merge = summary;
+    }
+  }
   if (detail.workflow?.diagnosis) {
     const diagnosis = await screenTaskDiagnosis(
       detail.workflow.diagnosis,

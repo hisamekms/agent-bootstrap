@@ -522,6 +522,7 @@ describe("agent-bootstrap", () => {
       "events",
       "show-execution",
       "task-review",
+      "task-merge",
       "task-resume",
       "retry-task",
       "reconcile",

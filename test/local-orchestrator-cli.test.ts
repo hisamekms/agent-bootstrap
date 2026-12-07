@@ -1218,3 +1218,22 @@ test("CLI shows retirement progress, rejects forged supersedes, and has no retir
   ]);
   assert.equal(store.getProposal(pending.id)?.status, "pending");
 });
+
+test("Task merge authorization requires a terminal", async () => {
+  using fixture = orchestratorFixture("lo-cli-task-merge-");
+  for (const args of [
+    ["task-merge", "G1-1", "squash"],
+    ["task-review", "G1-1", "approve", "--merge", "merge"],
+  ]) {
+    const result = await cli(fixture, args);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /requires a terminal/);
+    assert.deepEqual(result.questions, []);
+  }
+  const result = await cli(fixture, ["task-merge", "G1-1", "rebase"], {
+    isTTY: true,
+  });
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /merge-method-unsupported/);
+  assert.deepEqual(result.questions, []);
+});

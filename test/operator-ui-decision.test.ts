@@ -6622,8 +6622,48 @@ test("Workplace Goal attention and Task detail confirm an offered retry override
   );
 });
 
-test("Workplace shows the human merge wait with a link to the approved Task PR", (t) => {
-  decisionDocument(t);
+test("Workplace offers approve-with-merge using the displayed default method and approve only", async (t) => {
+  const { click } = decisionDocument(t);
+  const methods = createPreviewMethods(
+    () => {},
+    () => {},
+  );
+  const task = methods["task.get"]({ id: "task-G1-4" });
+  const workflow = {
+    ...task.workflow!,
+    merge: { authorized: false, defaultMethod: "merge" as const },
+  };
+  const requests: unknown[] = [];
+  for (const choice of ["merge", "only"]) {
+    const controls = checkApprovalControls(
+      { ...task, workflow },
+      {
+        async request(method, params) {
+          requests.push([method, params]);
+          return {} as never;
+        },
+      },
+      () => {},
+    ) as unknown as TestElement;
+    assert.match(controls.visibleText, /承認してマージ/);
+    assert.match(controls.visibleText, /承認のみ/);
+    click(`task-approve:${task.id}:${choice}`, controls);
+    await settle();
+  }
+  const approval = {
+    id: task.id,
+    revision: workflow.revision,
+    action: "approve",
+  };
+  assert.deepEqual(requests, [
+    ["task.review", { ...approval, merge: "merge" }],
+    ["task.review", approval],
+  ]);
+});
+
+test("Workplace shows the human merge wait with a link to the approved Task PR", async (t) => {
+  const { click } = decisionDocument(t);
+  const requests: unknown[] = [];
   const methods = createPreviewMethods(
     () => {},
     () => {},
@@ -6638,6 +6678,11 @@ test("Workplace shows the human merge wait with a link to the approved Task PR",
         ...task.workflow!,
         stage: "merge-queue",
         holdReason: null,
+        merge: {
+          authorized: false,
+          defaultMethod: "squash",
+          actions: { squash: true, merge: true },
+        },
         wait: {
           waitingFor: "human-merge",
           nextAutomatic: null,
@@ -6648,13 +6693,26 @@ test("Workplace shows the human merge wait with a link to the approved Task PR",
         },
       },
     },
-    { request: async () => assert.fail("Unexpected request") },
+    {
+      request: async (method, params) => {
+        requests.push([method, params]);
+        return { queued: true, revision: task.workflow!.revision + 1 } as never;
+      },
+    },
     () => {},
   ) as unknown as TestElement;
-  assert.match(controls.visibleText, /GitHub での人のマージ待ち/);
+  assert.match(controls.visibleText, /Operator によるマージの承認/);
   assert.equal(controls.querySelector("a")?.attributes.get("href"), prUrl);
   assert.equal(controls.querySelector("a")?.textContent, "PR #17");
   assert.doesNotMatch(controls.visibleText, /マージ待ちを確認/);
+  click(`task-merge:${task.id}:merge`, controls);
+  await settle();
+  assert.deepEqual(requests, [
+    [
+      "task.merge",
+      { id: task.id, revision: task.workflow!.revision, method: "merge" },
+    ],
+  ]);
 });
 
 test("Workplace shows the Investigator wait, evidence as text and the actual routing decision", async (t) => {

@@ -1,5 +1,11 @@
 export const mergeMethods = ["squash", "merge", "rebase"] as const;
 export type MergeMethod = (typeof mergeMethods)[number];
+export type TaskMergeMethod = "squash" | "merge";
+export type BaseEnforcement = "strict" | "not-strict" | "unknown";
+
+export function isTaskMergeMethod(value: unknown): value is TaskMergeMethod {
+  return value === "squash" || value === "merge";
+}
 export const autoMergeMethods = ["off", ...mergeMethods] as const;
 export type AutoMerge = (typeof autoMergeMethods)[number];
 
@@ -87,6 +93,7 @@ export interface PublishPullRequest extends PublishPrFacts {
   mergeBase?: string;
   mergeMethod?: "squash" | "merge" | "unverified";
   baseChanged?: boolean;
+  remoteMergeQueue?: boolean;
   mergedAt?: string;
   checks?: PublishChecks;
   autoMerge: AutoMerge;
@@ -111,6 +118,11 @@ export type PublishFailure =
   | "publish-push-failed"
   | "publish-pr-failed"
   | "publish-merge-failed"
+  | "publish-merge-head-changed"
+  | "publish-merge-base-moved"
+  | "publish-merge-blocked"
+  | "publish-merge-pending"
+  | "pr-retargeted"
   | "publish-close-failed"
   | "publish-close-unconfirmed"
   | "publish-branch-delete-failed"
@@ -193,6 +205,7 @@ export interface PublishProvider {
     title: string,
     body: string,
   ): Promise<void>;
+  baseEnforcement?(destination: PublishDestination): Promise<BaseEnforcement>;
   mergePullRequest(
     destination: PublishDestination,
     number: number,

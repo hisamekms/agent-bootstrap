@@ -21,6 +21,11 @@ const cases: readonly [StopInput, string][] = [
   [{ code: "authentication-failed" }, "human-only"],
   [{ code: "publish-disabled" }, "human-only"],
   [{ code: "scope-change" }, "human-only"],
+  [{ code: "merge-blocked" }, "human-only"],
+  [{ code: "merge-unconfirmed" }, "human-only"],
+  [{ code: "merge-rejected" }, "human-only"],
+  [{ code: "remote-checks-failed" }, "human-only"],
+  [{ code: "remote-merge-queue" }, "human-only"],
   [{ code: "rate-limited", deadlineMs: 200 }, "human-only"],
   [
     {

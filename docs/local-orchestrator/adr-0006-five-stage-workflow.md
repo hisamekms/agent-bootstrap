@@ -1,6 +1,6 @@
 # ADR 0006: 作業を 5 つの段階で進め、1 Task を 1 PR にする
 
-- Status: proposed (draft). PR 4 の v2 Executor、PR 5a の Goal ノート・Planner の再開・完了照合、PR 5b の質問・待機表示・Concierge のオンデマンド起動、PR 5c の Investigator・診断による回復、PR 5d の Pacing・Goal 内の並行 Task、PR 6 の段階再試行・総予算は実装済み。
+- Status: proposed (draft). PR 4 の v2 Executor、PR 5a の Goal ノート・Planner の再開・完了照合、PR 5b の質問・待機表示・Concierge のオンデマンド起動、PR 5c の Investigator・診断による回復、PR 5d の Pacing・Goal 内の並行 Task、PR 6 の段階再試行・総予算、PR 7a の人が承認した host マージは実装済み。
   host 全体の障害と利用上限の時刻を受け取る `observeHostRecovery` は、本番では未接続。
   本番の接続は `feat/vm-hook-split` の後に `concierge.ts` の担当で行う。
 - Date: 2026-12-06
@@ -930,24 +930,25 @@ PR 2b では、まず小さな Goal を 1 つ、最初から最後まで v2 で�
 v2 で流す。それができるように、後の PR が入るまでは既存の部品でつなぐ。
 
 - PR 3 が入るまで、検査の段階は今の検証（`verification.ts`）を使う。
-- PR 7 が入るまで、マージは今の Publish が作った PR を人がマージする（または今の
-  Goal ごとの自動マージの設定に従う）。マージキューはまだない。
-- PR 7 が入るまで、main が進んで PR の基点が古くなったときは、Executor をやり直さない。
-  host が PR のブランチを最新の main に追いつかせ、新しい先頭で検査、AI レビュー、
-  人のレビューを通し直す。衝突したときだけ実装に戻す。続けた通し直しは D13 の 9 と
-  同じ回数で数え、3 回で Operator に知らせる。
+- PR 7a から、Operator が Task のマージを明示的に承認すると host がマージする。Workplace の
+  「承認してマージ」、`task-review --merge`、または承認済み Task の `task-merge` を使う。
+  以前の承認にはマージの権限が付かず、GitHub からの直接のマージも引き続き照合する。
+  `publish.autoMerge` と Goal の自動マージは v2 で無効のまま。階層ごとの自動マージは PR 7b に残す。
+- main が進んだら、host は PR のブランチを最新の main に追いつかせ、新しい先頭で検査、
+  AI レビュー、人のレビューを通し直す。衝突したときは実装に戻す。連続する clean rebase の
+  既存の上限と差分が空になった候補の扱いは、PR 7c で見直す。
 - PR 3 で `before-ai-review` の検証 VM、CheckRun、CheckApproval を v2 に接続した。
   採点入力は候補のファイルとして照合する。host のゲートは `host-check-required` で
   保留し、既存の host チェックの実行手順への接続は後続に残す。Check の基盤障害は
   PR 6 から段階ごとの上限と Task の自動回復の総予算の範囲で段階をやり直す。
   認証情報の検出や検査不能ではやり直さず、後続の Check は未実行の記録を残す。
-- 公開の承認が古くなった場合は、候補を保ち、Check またはレビューのルールが変わって
-  いれば検査から通し直す。AI レビューの前にレビューのルールが変わったときも検査に戻る。
-  CheckApproval が失効したときは、ゲートを実行する前に承認を取り直す。
-  D13 の全証拠の照合は PR 7 に残す。
-- PR 7 が入るまで、マージの直前の host の確認（D13 の 6）はまだない。GitHub でマージする
-  人が、PR が最新の main に追いついていることを確かめる。リポジトリの保護で「マージの
-  前にブランチが最新であることを求める」を有効にすることを勧める。
+- マージ待ちの承認が古くなった場合は、失効した項目を記録したうえで候補を保ち、Check
+  またはレビューのルールが変わっていれば検査から、それ以外は AI レビューから通し直す。
+- PR 7a の host はマージ直前に現在の PR、先頭、基点と承認の組を照合する。マージ前に照合と
+  操作 ID を同じトランザクションで記録し、再起動後はリモートを読み直して結果を照合する。
+  GitHub での先頭の一致は要求する。基点についてはルールの状態を記録し、人が承認したマージは
+  状態が不明でも進める。GitHub で「マージの前にブランチが最新であることを求める」を
+  有効にすると、host の照合からマージまでに main が進む場合にも GitHub が保護する。
 - PR 5a で Goal 承認、Task の終了、承認待ちの Task 提案の判断、人による Goal ノートの編集を
   計画の起点にした。Planner の答えはノートの版と起点のイベント ID に結び付ける。
   Investigator による計画し直しは PR 5c で実装した。PR 5d で Pacing の適用と監査記録を実装した。Workplace の専用表示は後続とする。

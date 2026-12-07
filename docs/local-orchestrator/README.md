@@ -29,15 +29,23 @@ operator can use `task-review <task> approve`, `task-review <task> revise --note
 or `task-review <task> withdraw` in a terminal. `task-resume <task>` retries a
 held Task. Workplace clients can use `task.review` with the Task revision from
 `task.get`. The review inbox item appears when the PR is ready for review.
-The operator must merge on GitHub. Wait for the merge inbox item or
-`workflow.mergeReady` in `show <task>` or `task.get` before merging. Task
-detail reports `workflow.wait.waitingFor: "human-merge"` and links to the PR
-when its URL is available. That wait records that Workplace saw the matching
-PR open on the current base after operator approval.
-Allow squash merges and/or merge commits in the target GitHub repository.
-Rebase merges can leave a Task on hold because Workplace cannot bind them to
-the approved base and head. We recommend enabling GitHub branch protection's
-“Require branches to be up to date before merging” setting.
+Choose **承認してマージ** in Workplace or run
+`task-review <task> approve --merge squash` to approve the candidate and
+authorize the host to merge it. With **承認のみ** or an existing approval,
+wait for `workflow.wait.waitingFor: "human-merge"`, then use
+`task-merge <task> squash`, call `task.merge` with the current revision,
+or merge the linked PR on GitHub. Both paths support squash and merge commits.
+A host-authorized Task displays `host-merge`, or `remote-checks` with a
+deadline while GitHub is blocking the merge. Existing approvals remain valid
+when their evidence matches, and still require a separate merge authorization
+for the host path. Workflow v2 ignores project and Goal auto-merge settings.
+
+The host rechecks the approved head and base before each send. GitHub enforces
+the expected head and can enforce that the branch stays current with main
+through **Require branches to be up to date before merging**. The host
+records whether it could verify that server-side base enforcement. A merge
+performed directly on GitHub still needs to use the reviewed head and current
+base for Workplace to recognize it.
 
 If the base moves, Workplace restarts verification and both reviews on the
 rebased candidate. The third consecutive clean rebase waits for the operator
@@ -47,11 +55,10 @@ its Task is back in implementation or verification. A closed PR, an untrusted
 head, or armed auto-merge puts the Task on hold. If Git and GitHub disagree
 about an open PR's head, Workplace retries before holding the Task.
 
-Changes to the Check configuration or review rules invalidate approval.
-Resume an open PR held as `approval-stale` to get a new human approval after
-a review-rule change. A Check configuration change restarts implementation so
-the candidate passes scope assessment, verification, and both reviews under
-the new configuration.
+Changes to the Check configuration, grading inputs, or review rules
+invalidate approval. The host records the change and returns the Task to
+Check or AI review as appropriate. Resume a legacy `approval-stale` hold to
+refresh its evidence and reviews.
 
 A merge that Workplace cannot bind to the approval goes on hold as
 `merged-unbound`. After checking the recorded merge evidence, use
@@ -60,8 +67,8 @@ A merge that Workplace cannot bind to the approval goes on hold as
 waits for Workplace to confirm that the PR is closed.
 
 Workplace checks remote state before retrying interrupted publish operations.
-An unresolved publish or close operation goes on hold after ten minutes of
-failed reconciliation. The operator can resume it after investigating.
+An unresolved merge, publish, or close operation goes on hold after ten
+minutes of failed reconciliation. The operator can resume it after investigating.
 Goals with a pending Task proposal or only withdrawn Tasks appear in operator
 attention.
 

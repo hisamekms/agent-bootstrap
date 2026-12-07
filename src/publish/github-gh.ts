@@ -740,7 +740,9 @@ export function githubGh(
             String(number),
             ...repo(destination),
             "--json",
-            details ? `${prFields},title,body,mergeCommit,mergedAt` : prFields,
+            details
+              ? `${prFields},title,body,mergeCommit,mergedAt,isInMergeQueue`
+              : prFields,
           ]),
           "publish-pr-failed",
         ),
@@ -753,10 +755,13 @@ export function githubGh(
         body?: unknown;
         mergeCommit?: { oid?: unknown };
         mergedAt?: unknown;
+        isInMergeQueue?: unknown;
       };
       if (typeof row.title !== "string" || typeof row.body !== "string")
         throw new PublishError("publish-pr-failed");
       pr.contentDigest = pullRequestContentDigest(row.title, row.body);
+      if (pr.state === "open" && row.isInMergeQueue === true)
+        pr.remoteMergeQueue = true;
       if (pr.state === "merged") {
         const commit = row.mergeCommit?.oid;
         if (typeof commit !== "string" || !headPattern.test(commit))
@@ -862,19 +867,79 @@ export function githubGh(
         "publish-pr-failed",
       );
     },
+    async baseEnforcement(destination) {
+      const branch = encodeURIComponent(destination.base);
+      try {
+        const rules = await gh([
+          "api",
+          `repos/${destination.repository}/rules/branches/${branch}`,
+        ]);
+        let status = undefined;
+        if (rules.ok) {
+          const value = JSON.parse(rules.stdout) as unknown;
+          if (Array.isArray(value)) {
+            const requirements = value
+              .filter((rule) => rule?.type === "required_status_checks")
+              .map(
+                (rule) => rule.parameters?.strict_required_status_checks_policy,
+              );
+            if (requirements.includes(true)) return "strict";
+            if (
+              requirements.length &&
+              requirements.every((required) => required === false)
+            )
+              status = "not-strict" as const;
+          }
+        }
+        const classic = await gh([
+          "api",
+          `repos/${destination.repository}/branches/${branch}/protection`,
+        ]);
+        if (classic.ok) {
+          const value = JSON.parse(classic.stdout) as {
+            required_status_checks?: { strict?: unknown } | null;
+          } | null;
+          const strict = value?.required_status_checks?.strict;
+          if (strict === true) return "strict";
+          if (strict === false || value?.required_status_checks === null)
+            return "not-strict";
+        }
+        return status ?? "unknown";
+      } catch {
+        return "unknown";
+      }
+    },
     async mergePullRequest(destination, number, method, expectedHead) {
-      output(
-        await gh([
-          "pr",
-          "merge",
-          String(number),
-          ...repo(destination),
-          `--${method}`,
-          "--match-head-commit",
-          expectedHead,
-        ]),
-        "publish-merge-failed",
-      );
+      const result = await gh([
+        "pr",
+        "merge",
+        String(number),
+        ...repo(destination),
+        `--${method}`,
+        "--match-head-commit",
+        expectedHead,
+      ]);
+      if (result.ok) return;
+      const diagnostic = result.diagnostic ?? "";
+      if (
+        /head (?:sha|commit|ref|branch).*(?:does not match|changed|modified|doesn.t match)|expected head (?:sha|commit)/i.test(
+          diagnostic,
+        )
+      )
+        throw new PublishError("publish-merge-head-changed");
+      if (
+        /base (?:branch|sha|commit).*(?:changed|modified)|out.of.date|(?:branch|head).*(?:not up to date|is behind)/i.test(
+          diagnostic,
+        )
+      )
+        throw new PublishError("publish-merge-base-moved");
+      if (
+        /base branch policy|branch protection|protected branch|required (?:status|check|review)|not mergeable|merge conflict|merge queue|cannot be cleanly created|merge.*blocked/i.test(
+          diagnostic,
+        )
+      )
+        throw new PublishError("publish-merge-blocked");
+      throw new PublishError("publish-merge-failed");
     },
     async closePullRequest(destination, number) {
       output(

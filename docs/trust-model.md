@@ -59,6 +59,17 @@ the host. Claude guest access depends on the configured authentication mode. Wor
 human approval to the request and pinned candidate and base. Before integrating,
 it rechecks the expected base, review evidence, and verification results.
 
+**v2 Task PR merges.** An Operator can authorize the host to merge a
+specific approved Task PR. The Concierge cannot authorize or send a merge.
+Before sending, the host checks the current PR head and base, the approval
+and its Check and review-rule versions, and the destination's outstanding
+merge intents. The precheck and merge intent must commit in one audit
+transaction. GitHub enforces the expected head. The host records what it
+learns about GitHub's up-to-date branch requirement, which can enforce base
+freshness after the host's check. A human-authorized merge can proceed
+when that requirement is absent or unknown. The host reconciles outstanding
+intents after restart before it sends another request.
+
 In tree mode, the task Reviewer and integration approval Reviewer receive
 the full candidate checkout at `/workspace` with Git history and, when
 available, the base tree at `/workspace-base` without Git history. Review
